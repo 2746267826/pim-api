@@ -3123,7 +3123,7 @@ async def get_version(-) -> Any: ...
 >
 > **幂等账本边界 / Ledger boundary**：当前 requestId 账本是按账号保存在 API 本机存储的 JSON 文件（`mcp-operations/*.json` + 进程内文件锁），只保证**单 API 实例内**的重放幂等，不保证多实例/多节点之间的跨实例幂等。跨实例能力依赖后续 #621 的 PostgreSQL ledger。已完成的请求在 30 天或 200 条后清理；`pending`/`unknown` 不按 30 天清理，容量超限时转为有界 tombstone，之后同一 requestId 会 fail-closed 返回 unknown，而不会作为新操作重放；tombstone 本身也有上限，因此不能替代数据库账本。
 >
-> 写入 requestId 的身份与输入指纹持久保存在 PostgreSQL，按 owner + requestId 唯一，并由所有 API 实例共享。completed/failed/unknown 的身份和指纹不会因 30 天或 200 条清理消失；清理只移除已完成操作的重放响应体，并在成功写入、重放或 operation 查询时尽力执行。即使清理任务未运行，重放路径也会按完成时间拒绝超过 30 天的响应，返回明确 409，不会把它当作新的 mutation 执行；pending/unknown 永远保留并继续 fail closed。为保证旧 requestId 永不重新执行，身份墓碑没有行数上限，表规模随唯一写请求数增长；当前没有自动归档或删除策略，部署方需将其作为存储容量监控项。
+> 写入 requestId 的身份与输入指纹持久保存在 PostgreSQL，按 owner + requestId 唯一，并由所有 API 实例共享。completed/failed/unknown 的身份和指纹不会因响应清理消失；清理只移除已完成操作的响应体。每次成功写入后会尽力清除超过 30 天及超出每个 owner 最近 200 条的响应体，这是 best-effort 容量整理，不是严格的行数上限。Get 和 replay 都独立检查响应是否仍可用：超过 30 天的响应即使清理失败也不会重放，replay 返回 409；Get 返回 `state=succeeded` 和原始 receipt 状态，并说明响应已超过保留期。因 200 条整理而提前移除的响应，Get 仍返回 `state=succeeded`，但提示响应不再保留；replay 同样返回 409。超过 30 天的 Get/replay 会按 owner + requestId 尝试单行响应清理，清理最多等待 2 秒且失败不改变上述 fail-closed 语义。pending/unknown 永远保留并继续 fail closed。为保证旧 requestId 永不重新执行，身份墓碑没有行数上限，表规模随唯一写请求数增长；当前没有自动归档或删除策略，部署方需将其作为存储容量监控项。
 >
 > 本切片未包含：笔记正文 create/update、文件夹/标签管理、彻底删除/清空回收站、ASR 片段级重试、按板块采用。
 
