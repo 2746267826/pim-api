@@ -1,0 +1,693 @@
+import { STORAGE_KEYS, getString, remove, setString, storageKeys } from '@/lib/storage'
+import type { MaterialDraftBlock, SupportedPhotoMime } from './material-model'
+
+export interface NoteDraftScope {
+  readonly ownerId: string
+  readonly serverBinding: string
+  readonly noteId: string
+}
+
+export interface NoteDraftSnapshot {
+  readonly title: string
+  readonly blocks: readonly MaterialDraftBlock[]
+  readonly baseVersionId: string | null
+}
+
+type SavedMarkdownDraftBlock = {
+  readonly kind: 'markdown'
+  readonly id: string
+  readonly text: string
+}
+
+type SavedPhotoDraftBlock = {
+  readonly kind: 'photo'
+  readonly id: string
+  readonly saved: true
+}
+
+type NewPhotoDraftBlock = {
+  readonly kind: 'photo'
+  readonly id: string
+  readonly saved: false
+  readonly assetId: string
+  readonly mimeType: SupportedPhotoMime
+  readonly bytesBase64: string
+}
+
+type SavedInkDraftBlock = {
+  readonly kind: 'ink'
+  readonly id: string
+  readonly saved: true
+}
+
+type NewInkDraftBlock = {
+  readonly kind: 'ink'
+  readonly id: string
+  readonly saved: false
+  readonly ink: Record<string, unknown>
+  readonly bytesBase64: string
+}
+
+export type StoredNoteDraftBlock =
+  | SavedMarkdownDraftBlock
+  | SavedPhotoDraftBlock
+  | NewPhotoDraftBlock
+  | SavedInkDraftBlock
+  | NewInkDraftBlock
+
+export interface StoredNoteDraft {
+  readonly schemaVersion: 1
+  readonly binding: NoteDraftScope
+  readonly title: string
+  readonly blocks: readonly StoredNoteDraftBlock[]
+  readonly baseVersionId: string | null
+  readonly updatedAt: string
+  /** Local compare-and-swap revision; stale writers must not overwrite a newer tab. */
+  readonly localRevision: number
+  readonly localWriteId: string
+  /** Attachments beyond the local-storage budget were omitted, never reported as saved. */
+  readonly omittedAttachmentCount?: number
+}
+
+export type NoteDraftStorageErrorCode =
+  | 'unbound'
+  | 'scope-mismatch'
+  | 'corrupt'
+  | 'too-large'
+  | 'write-failed'
+  | 'cross-tab-conflict'
+
+export interface NoteDraftStorageError {
+  readonly code: NoteDraftStorageErrorCode
+  readonly message: string
+  readonly recoveryKey?: string
+}
+
+export type NoteDraftLoadResult =
+  | { readonly status: 'none' }
+  | { readonly status: 'ok'; readonly draft: StoredNoteDraft }
+  | { readonly status: 'corrupt'; readonly error: NoteDraftStorageError; readonly raw: string }
+
+export type NoteDraftSaveResult =
+  | { readonly ok: true; readonly draft: StoredNoteDraft }
+  | { readonly ok: false; readonly error: NoteDraftStorageError }
+
+export type NoteDraftClearResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly error: NoteDraftStorageError }
+
+export interface RestoredDraftBlocks {
+  readonly blocks: MaterialDraftBlock[]
+  readonly missingBlockCount: number
+}
+
+export interface NoteDraftSummary {
+  readonly draft: StoredNoteDraft
+  readonly storageKey: string
+}
+
+export const NOTE_DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1_000
+export const NOTE_DRAFT_MAX_CHARACTERS = 4_000_000
+const RECOVERY_SEGMENT = 'recovery'
+const discardedDraftEpochs = new Map<string, number>()
+
+function nonEmpty(value: string): boolean {
+  return value.trim().length > 0
+}
+
+export function isUsableNoteDraftScope(scope: NoteDraftScope): boolean {
+  return nonEmpty(scope.ownerId) && nonEmpty(scope.serverBinding) && nonEmpty(scope.noteId)
+}
+
+/** Dynamic draft keys are registered by prefix in STORAGE_KEYS and encode every identity segment. */
+export function noteDraftStorageKey(scope: NoteDraftScope): string | null {
+  if (!isUsableNoteDraftScope(scope)) return null
+  return [
+    STORAGE_KEYS.nativeNoteDraftPrefix,
+    encodeURIComponent(scope.ownerId),
+    encodeURIComponent(scope.serverBinding),
+    encodeURIComponent(scope.noteId),
+  ].join('/')
+}
+
+/** Parent flows that deliberately delete a local draft must suppress the editor's unmount flush. */
+export function noteDraftDiscardEpoch(scope: NoteDraftScope): number {
+  const key = noteDraftStorageKey(scope)
+  return key ? discardedDraftEpochs.get(key) ?? 0 : 0
+}
+
+export function markNoteDraftDiscarded(scope: NoteDraftScope): void {
+  const key = noteDraftStorageKey(scope)
+  if (!key) return
+  discardedDraftEpochs.set(key, (discardedDraftEpochs.get(key) ?? 0) + 1)
+}
+
+function sameScope(left: NoteDraftScope, right: NoteDraftScope): boolean {
+  return left.ownerId === right.ownerId &&
+    left.serverBinding === right.serverBinding &&
+    left.noteId === right.noteId
+}
+
+function newWriteId(): string {
+  const crypto = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto
+  if (typeof crypto?.randomUUID === 'function') return crypto.randomUUID()
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+}
+
+function nowIso(now: Date): string {
+  return now.toISOString()
+}
+
+function safeSet(key: string, value: string): boolean {
+  try {
+    setString(key, value)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function safeGet(key: string): string | null {
+  try {
+    return getString(key)
+  } catch {
+    return null
+  }
+}
+
+function safeRemove(key: string): boolean {
+  try {
+    remove(key)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isBase64(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(value)
+}
+
+function isStoredBlock(value: unknown): value is StoredNoteDraftBlock {
+  if (!isRecord(value) || typeof value.id !== 'string' || !value.id) return false
+  if (value.kind === 'markdown') return typeof value.text === 'string'
+  if (value.kind === 'photo') {
+    if (typeof value.saved !== 'boolean') return false
+    if (value.saved) return true
+    return typeof value.assetId === 'string' && value.assetId.length > 0 &&
+      (value.mimeType === 'image/jpeg' || value.mimeType === 'image/png' || value.mimeType === 'image/webp') &&
+      isBase64(value.bytesBase64)
+  }
+  if (value.kind === 'ink') {
+    if (typeof value.saved !== 'boolean') return false
+    if (value.saved) return true
+    return isRecord(value.ink) && isBase64(value.bytesBase64)
+  }
+  return false
+}
+
+function isStoredDraft(value: unknown): value is StoredNoteDraft {
+  if (!isRecord(value) || value.schemaVersion !== 1) return false
+  if (!isRecord(value.binding) ||
+      typeof value.binding.ownerId !== 'string' ||
+      typeof value.binding.serverBinding !== 'string' ||
+      typeof value.binding.noteId !== 'string') return false
+  if (typeof value.title !== 'string' ||
+      !Array.isArray(value.blocks) ||
+      !value.blocks.every(isStoredBlock) ||
+      (value.baseVersionId !== null && typeof value.baseVersionId !== 'string') ||
+      typeof value.updatedAt !== 'string' ||
+      !Number.isSafeInteger(value.localRevision) ||
+      Number(value.localRevision) < 0 ||
+      typeof value.localWriteId !== 'string' ||
+      !value.localWriteId) return false
+  if (value.omittedAttachmentCount !== undefined &&
+      (!Number.isSafeInteger(value.omittedAttachmentCount) || Number(value.omittedAttachmentCount) < 0)) return false
+  return true
+}
+
+function normalizeLegacyDraft(
+  value: unknown,
+  scope: NoteDraftScope,
+): StoredNoteDraft | null {
+  if (!isRecord(value) || (value.schemaVersion !== undefined && value.schemaVersion !== 0)) return null
+  if (typeof value.title !== 'string' ||
+      !Array.isArray(value.blocks) ||
+      !value.blocks.every(isStoredBlock) ||
+      (value.baseVersionId !== undefined && value.baseVersionId !== null && typeof value.baseVersionId !== 'string') ||
+      typeof value.updatedAt !== 'string') return null
+  return {
+    schemaVersion: 1,
+    binding: scope,
+    title: value.title,
+    blocks: value.blocks,
+    baseVersionId: value.baseVersionId ?? null,
+    updatedAt: value.updatedAt,
+    localRevision: 0,
+    localWriteId: `legacy-${newWriteId()}`,
+  }
+}
+
+function corruptResult(raw: string, key: string): Exclude<NoteDraftLoadResult, { status: 'none' }> {
+  return {
+    status: 'corrupt',
+    raw,
+    error: {
+      code: 'corrupt',
+      message: '本机草稿数据损坏，原始内容已保留且不会被自动覆盖。',
+      recoveryKey: key,
+    },
+  }
+}
+
+function readDraft(
+  scope: NoteDraftScope,
+  key: string,
+  raw: string,
+): Exclude<NoteDraftLoadResult, { status: 'none' }> {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return corruptResult(raw, key)
+  }
+  const normalized = normalizeLegacyDraft(parsed, scope) ?? (isStoredDraft(parsed) ? parsed : null)
+  if (!normalized) return corruptResult(raw, key)
+  if (!sameScope(normalized.binding, scope)) {
+    return {
+      status: 'corrupt',
+      raw,
+      error: {
+        code: 'scope-mismatch',
+        message: '本机草稿与当前账号、服务器或笔记不一致，未载入。',
+        recoveryKey: key,
+      },
+    }
+  }
+  if (!Number.isFinite(Date.parse(normalized.updatedAt))) return corruptResult(raw, key)
+  return { status: 'ok', draft: normalized }
+}
+
+export function loadNoteDraft(scope: NoteDraftScope, now = new Date()): NoteDraftLoadResult {
+  const key = noteDraftStorageKey(scope)
+  if (!key) {
+    return {
+      status: 'corrupt',
+      raw: '',
+      error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，不能读取本机草稿。' },
+    }
+  }
+  const raw = safeGet(key)
+  if (raw == null) return { status: 'none' }
+  const loaded = readDraft(scope, key, raw)
+  if (loaded.status !== 'ok') return loaded
+  if (Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS < now.getTime()) {
+    safeRemove(key)
+    return { status: 'none' }
+  }
+  return loaded
+}
+
+function scopedDraftPrefix(ownerId: string, serverBinding: string): string | null {
+  if (!nonEmpty(ownerId) || !nonEmpty(serverBinding)) return null
+  return [
+    STORAGE_KEYS.nativeNoteDraftPrefix,
+    encodeURIComponent(ownerId),
+    encodeURIComponent(serverBinding),
+  ].join('/') + '/'
+}
+
+/** List recoverable drafts for one owner/server without reading another account's keys. */
+export function listNoteDrafts(
+  ownerId: string,
+  serverBinding: string,
+  now = new Date(),
+): NoteDraftSummary[] {
+  const prefix = scopedDraftPrefix(ownerId, serverBinding)
+  if (!prefix) return []
+  const summaries: NoteDraftSummary[] = []
+  for (const key of storageKeys(prefix)) {
+    if (key.includes(`/${RECOVERY_SEGMENT}/`)) continue
+    const noteSegment = key.slice(prefix.length)
+    if (!noteSegment || noteSegment.includes('/')) continue
+    let noteId: string
+    try {
+      noteId = decodeURIComponent(noteSegment)
+    } catch {
+      continue
+    }
+    const scope = { ownerId, serverBinding, noteId }
+    if (noteDraftStorageKey(scope) !== key) continue
+    const raw = safeGet(key)
+    if (raw == null) continue
+    const loaded = readDraft(scope, key, raw)
+    if (loaded.status !== 'ok') continue
+    if (Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS < now.getTime()) {
+      safeRemove(key)
+      continue
+    }
+    summaries.push({ draft: loaded.draft, storageKey: key })
+  }
+  return summaries.sort((left, right) =>
+    Date.parse(right.draft.updatedAt) - Date.parse(left.draft.updatedAt))
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = ''
+  const chunk = 0x8000
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(offset, Math.min(bytes.length, offset + chunk)))
+  }
+  return btoa(binary)
+}
+
+function base64ToBytes(value: string): Uint8Array {
+  const binary = atob(value)
+  const bytes = new Uint8Array(binary.length)
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index)
+  }
+  return bytes
+}
+
+function serializeBlock(
+  block: MaterialDraftBlock,
+  omitNewAttachments: boolean,
+): StoredNoteDraftBlock | null {
+  if (block.kind === 'markdown') {
+    return { kind: 'markdown', id: block.id, text: block.text }
+  }
+  if ('sha256' in block) {
+    return { kind: block.kind, id: block.id, saved: true }
+  }
+  if (omitNewAttachments) return null
+  if (block.kind === 'photo') {
+    return {
+      kind: 'photo',
+      id: block.id,
+      saved: false,
+      assetId: block.assetId,
+      mimeType: block.mimeType,
+      bytesBase64: bytesToBase64(block.bytes),
+    }
+  }
+  return {
+    kind: 'ink',
+    id: block.id,
+    saved: false,
+    ink: block.ink,
+    bytesBase64: bytesToBase64(block.bytes),
+  }
+}
+
+function serializeSnapshot(
+  snapshot: NoteDraftSnapshot,
+  omitNewAttachments: boolean,
+): { blocks: StoredNoteDraftBlock[]; omittedAttachmentCount: number } {
+  const blocks: StoredNoteDraftBlock[] = []
+  let omittedAttachmentCount = 0
+  for (const block of snapshot.blocks) {
+    const serialized = serializeBlock(block, omitNewAttachments)
+    if (serialized) blocks.push(serialized)
+    else omittedAttachmentCount += 1
+  }
+  return { blocks, omittedAttachmentCount }
+}
+
+function snapshotFingerprint(snapshot: NoteDraftSnapshot): string {
+  return JSON.stringify({
+    title: snapshot.title,
+    blocks: serializeSnapshot(snapshot, false).blocks,
+    baseVersionId: snapshot.baseVersionId,
+  })
+}
+
+function storedDraftFingerprint(draft: StoredNoteDraft): string {
+  return JSON.stringify({
+    title: draft.title,
+    blocks: draft.blocks,
+    baseVersionId: draft.baseVersionId,
+  })
+}
+
+function recoveryKey(key: string, now: Date): string {
+  return `${key}/${RECOVERY_SEGMENT}/${now.getTime()}-${newWriteId()}`
+}
+
+function preserveRecovery(key: string, raw: string, now: Date): string | undefined {
+  const target = recoveryKey(key, now)
+  return safeSet(target, raw) ? target : undefined
+}
+
+function recordFor(
+  scope: NoteDraftScope,
+  snapshot: NoteDraftSnapshot,
+  previous: StoredNoteDraft | null,
+  now: Date,
+  omitNewAttachments: boolean,
+): StoredNoteDraft {
+  const serialized = serializeSnapshot(snapshot, omitNewAttachments)
+  return {
+    schemaVersion: 1,
+    binding: scope,
+    title: snapshot.title,
+    blocks: serialized.blocks,
+    baseVersionId: snapshot.baseVersionId,
+    updatedAt: nowIso(now),
+    localRevision: (previous?.localRevision ?? 0) + 1,
+    localWriteId: newWriteId(),
+    ...(serialized.omittedAttachmentCount > 0
+      ? { omittedAttachmentCount: serialized.omittedAttachmentCount }
+      : {}),
+  }
+}
+
+function tooLargeError(): NoteDraftStorageError {
+  return {
+    code: 'too-large',
+    message: '本机草稿超过浏览器存储上限，未覆盖已保存草稿；请尽快保存到服务器。',
+  }
+}
+
+export function saveNoteDraft(
+  scope: NoteDraftScope,
+  snapshot: NoteDraftSnapshot,
+  expectedRevision?: number,
+  now = new Date(),
+): NoteDraftSaveResult {
+  const key = noteDraftStorageKey(scope)
+  if (!key) {
+    return {
+      ok: false,
+      error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，未写入本机草稿。' },
+    }
+  }
+  const raw = safeGet(key)
+  let previous: StoredNoteDraft | null = null
+  if (raw != null) {
+    const loaded = readDraft(scope, key, raw)
+    if (loaded.status !== 'ok') {
+      const recovery = preserveRecovery(key, raw, now)
+      return {
+        ok: false,
+        error: {
+          ...loaded.error,
+          message: `${loaded.error.message} 新内容未覆盖该键，已另存恢复副本。`,
+          ...(recovery ? { recoveryKey: recovery } : {}),
+        },
+      }
+    }
+    previous = loaded.draft
+  }
+  const revision = previous?.localRevision ?? 0
+  if (expectedRevision !== undefined && expectedRevision !== revision &&
+      (!previous || snapshotFingerprint(snapshot) !== storedDraftFingerprint(previous))) {
+    const recovery = preserveRecovery(key, JSON.stringify({
+      schemaVersion: 1,
+      binding: scope,
+      title: snapshot.title,
+      blocks: serializeSnapshot(snapshot, false).blocks,
+      baseVersionId: snapshot.baseVersionId,
+      updatedAt: nowIso(now),
+      localRevision: revision,
+      localWriteId: newWriteId(),
+    }), now)
+    return {
+      ok: false,
+      error: {
+        code: 'cross-tab-conflict',
+        message: '另一标签页已更新本机草稿；本页内容未覆盖它，已另存恢复副本，请先核对再保存。',
+        ...(recovery ? { recoveryKey: recovery } : {}),
+      },
+    }
+  }
+
+  let next = recordFor(scope, snapshot, previous, now, false)
+  let serialized = JSON.stringify(next)
+  if (serialized.length > NOTE_DRAFT_MAX_CHARACTERS) {
+    const fallback = recordFor(scope, { ...snapshot, blocks: snapshot.blocks }, previous, now, true)
+    const fallbackJson = JSON.stringify(fallback)
+    if (fallbackJson.length > NOTE_DRAFT_MAX_CHARACTERS) {
+      return { ok: false, error: tooLargeError() }
+    }
+    if (raw != null) preserveRecovery(key, raw, now)
+    next = fallback
+    serialized = fallbackJson
+  }
+  if (!safeSet(key, serialized)) {
+    return {
+      ok: false,
+      error: { code: 'write-failed', message: '浏览器未允许写入本机草稿；当前页面内容仍在，可稍后重试。' },
+    }
+  }
+  return { ok: true, draft: next }
+}
+
+export function clearNoteDraft(
+  scope: NoteDraftScope,
+  expectedRevision?: number,
+): NoteDraftClearResult {
+  const key = noteDraftStorageKey(scope)
+  if (!key) {
+    return { ok: false, error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，未清理本机草稿。' } }
+  }
+  const raw = safeGet(key)
+  if (raw == null) return { ok: true }
+  const loaded = readDraft(scope, key, raw)
+  if (loaded.status !== 'ok') {
+    return { ok: false, error: loaded.error }
+  }
+  if (expectedRevision !== undefined && loaded.draft.localRevision !== expectedRevision) {
+    return {
+      ok: false,
+      error: {
+        code: 'cross-tab-conflict',
+        message: '另一标签页已更新本机草稿；为免误删，本页没有清理它。',
+      },
+    }
+  }
+  if (!safeRemove(key)) {
+    return {
+      ok: false,
+      error: { code: 'write-failed', message: '浏览器未允许清理本机草稿；当前内容仍保留在本机。' },
+    }
+  }
+  return { ok: true }
+}
+
+/**
+ * Explicitly release a corrupt draft slot after preserving its raw bytes under a recovery key.
+ * This is only called after the user chooses recovery; automatic writes never overwrite corruption.
+ */
+export function preserveAndClearNoteDraft(
+  scope: NoteDraftScope,
+  now = new Date(),
+): NoteDraftClearResult {
+  const key = noteDraftStorageKey(scope)
+  if (!key) {
+    return { ok: false, error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，不能清理本机草稿。' } }
+  }
+  const raw = safeGet(key)
+  if (raw == null) return { ok: true }
+  const recovery = preserveRecovery(key, raw, now)
+  if (!recovery) {
+    return {
+      ok: false,
+      error: { code: 'write-failed', message: '未能另存损坏草稿的恢复副本，因此没有清理原数据。' },
+    }
+  }
+  if (!safeRemove(key)) {
+    return {
+      ok: false,
+      error: { code: 'write-failed', message: '恢复副本已保存，但浏览器拒绝清理原草稿。' },
+    }
+  }
+  return { ok: true }
+}
+
+export function restoreStoredBlocks(
+  draft: StoredNoteDraft,
+  serverBlocks: readonly MaterialDraftBlock[],
+): RestoredDraftBlocks {
+  const serverById = new Map(serverBlocks.map((block) => [block.id, block]))
+  const blocks: MaterialDraftBlock[] = []
+  let missingBlockCount = 0
+  for (const stored of draft.blocks) {
+    if (stored.kind === 'markdown') {
+      const source = serverById.get(stored.id)
+      blocks.push({
+        kind: 'markdown',
+        id: stored.id,
+        text: stored.text,
+        ...(source?.kind === 'markdown' && source.source ? { source: source.source } : {}),
+      })
+      continue
+    }
+    if (stored.saved) {
+      const source = serverById.get(stored.id)
+      if (source?.kind === stored.kind) {
+        blocks.push(source)
+      } else {
+        missingBlockCount += 1
+      }
+      continue
+    }
+    if (stored.kind === 'photo') {
+      blocks.push({
+        kind: 'photo',
+        id: stored.id,
+        assetId: stored.assetId,
+        mimeType: stored.mimeType,
+        bytes: base64ToBytes(stored.bytesBase64),
+      })
+    } else {
+      blocks.push({
+        kind: 'ink',
+        id: stored.id,
+        ink: stored.ink,
+        bytes: base64ToBytes(stored.bytesBase64),
+      })
+    }
+  }
+  return { blocks, missingBlockCount }
+}
+
+/** Serialize the current editor snapshot for a user-requested local backup. */
+export function serializeNoteDraftSnapshot(
+  scope: NoteDraftScope,
+  snapshot: NoteDraftSnapshot,
+  now = new Date(),
+): string {
+  return JSON.stringify(recordFor(scope, snapshot, null, now, false))
+}
+
+export function draftRestoreWarning(draft: StoredNoteDraft, missingBlockCount: number): string {
+  const omitted = draft.blocks.filter((block) => block.kind !== 'markdown' && !block.saved).length +
+    (draft.omittedAttachmentCount ?? 0)
+  if (omitted > 0 && missingBlockCount > 0) {
+    return `已恢复标题和正文；${omitted} 个新附件与 ${missingBlockCount} 个原版本附件未写入本机草稿，请尽快保存到服务器。`
+  }
+  if (omitted > 0) {
+    return `已恢复标题和正文；${omitted} 个新附件超过本机存储范围，未写入本机草稿，请尽快保存到服务器。`
+  }
+  if (missingBlockCount > 0) {
+    return `已恢复标题和正文；${missingBlockCount} 个原版本附件无法从固定版本还原，请核对后再保存。`
+  }
+  return ''
+}
+
+export function downloadRawDraft(raw: string, noteId: string): void {
+  const url = URL.createObjectURL(new Blob([raw], { type: 'application/json' }))
+  try {
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `pim-note-draft-${noteId}.json`
+    link.click()
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000)
+  }
+}
