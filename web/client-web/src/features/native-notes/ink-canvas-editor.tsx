@@ -80,6 +80,7 @@ type ActiveGesture =
     startHeight: number
     scaleX: number
     scaleY: number
+    maxWidth: number
   }
   | {
     kind: 'erase'
@@ -117,6 +118,11 @@ const DEFAULT_INK: InkDocument = {
 }
 const MIN_ZOOM_WIDTH = 48
 const MAX_ZOOM_MULTIPLE = 4
+const MIN_INK_WIDTH = 80
+const MIN_INK_HEIGHT = 80
+const MAX_INK_WIDTH = 2048
+const MAX_INK_HEIGHT = 4096
+const INK_RESIZE_GUTTER = 12
 
 const BRUSH_COLORS = [
   { label: '墨色', color: INK_COLOR },
@@ -180,6 +186,7 @@ export function InkCanvasEditor({
   const [error, setError] = useState(parsed.error)
   const [saving, setSaving] = useState(false)
   const svgRef = useRef<SVGSVGElement | null>(null)
+  const frameViewportRef = useRef<HTMLDivElement | null>(null)
   const mountedRef = useRef(true)
   const disabledRef = useRef(disabled)
   const sessionActiveRef = useRef(isSessionActive)
@@ -424,17 +431,30 @@ export function InkCanvasEditor({
     const canvas = svgRef.current
     if (!canvas) return
     const bounds = canvas.getBoundingClientRect()
+    const startInk = inkRef.current
+    const availableWidth = frameViewportRef.current?.getBoundingClientRect().width ?? 0
+    const minimum = minimumInkSize(startInk)
+    const maxWidth = availableWidth > 0
+      ? clamp(
+          Math.floor(startInk.width + Math.max(0, availableWidth - bounds.width) *
+            (bounds.width ? startInk.width / bounds.width : 1)),
+          minimum.width,
+          MAX_INK_WIDTH,
+        )
+      : MAX_INK_WIDTH
     gestureRef.current = {
-      kind: 'resize', pointerId: event.pointerId, baseInk: inkRef.current,
+      kind: 'resize', pointerId: event.pointerId, baseInk: startInk,
       startViewBox: viewBoxRef.current,
       startClientX: event.clientX, startClientY: event.clientY,
-      startWidth: inkRef.current.width, startHeight: inkRef.current.height,
-      scaleX: bounds.width ? safeInkRenderDimension(inkRef.current.width) / bounds.width : 1,
-      scaleY: bounds.height ? safeInkRenderDimension(inkRef.current.height) / bounds.height : 1,
+      startWidth: startInk.width, startHeight: startInk.height,
+      scaleX: bounds.width ? startInk.width / bounds.width : 1,
+      scaleY: bounds.height ? startInk.height / bounds.height : 1,
+      maxWidth,
     }
     event.stopPropagation()
     event.currentTarget.setPointerCapture?.(event.pointerId)
     setGestureActive(true)
+    pendingChangeRef.current?.(true)
     event.preventDefault()
   }
 
@@ -556,14 +576,11 @@ export function InkCanvasEditor({
   function updateResize(clientX: number, clientY: number) {
     const gesture = gestureRef.current
     if (gesture?.kind !== 'resize') return
-    const maxX = Math.max(80, ...gesture.baseInk.strokes.flatMap((stroke) =>
-      stroke.points.map((point) => point.x + maximumStrokeRadius(stroke) + 12)))
-    const maxY = Math.max(80, ...gesture.baseInk.strokes.flatMap((stroke) =>
-      stroke.points.map((point) => point.y + maximumStrokeRadius(stroke) + 12)))
-    const width = Math.min(MAX_INK_RENDER_DIMENSION, Math.max(maxX, finiteResizeDimension(gesture.startWidth,
-      (clientX - gesture.startClientX) * gesture.scaleX)))
-    const height = Math.min(MAX_INK_RENDER_DIMENSION, Math.max(maxY, finiteResizeDimension(gesture.startHeight,
-      (clientY - gesture.startClientY) * gesture.scaleY)))
+    const minimum = minimumInkSize(gesture.baseInk)
+    const width = clamp(Math.round(finiteResizeDimension(gesture.startWidth,
+      (clientX - gesture.startClientX) * gesture.scaleX)), minimum.width, gesture.maxWidth)
+    const height = clamp(Math.round(finiteResizeDimension(gesture.startHeight,
+      (clientY - gesture.startClientY) * gesture.scaleY)), minimum.height, MAX_INK_HEIGHT)
     commitInk({ ...gesture.baseInk, width, height })
     if (gesture.startViewBox.width === gesture.startWidth && gesture.startViewBox.height === gesture.startHeight &&
       gesture.startViewBox.x === 0 && gesture.startViewBox.y === 0) {
@@ -583,6 +600,7 @@ export function InkCanvasEditor({
     if (gesture.kind === 'draw' || gesture.kind === 'erase') {
       pendingChangeRef.current?.(false)
     }
+    if (gesture.kind === 'resize') pendingChangeRef.current?.(false)
 
     if (gesture.kind === 'draw') {
       if (gesture.points.length && mountedRef.current) {
@@ -652,6 +670,7 @@ export function InkCanvasEditor({
         currentGesture.startViewBox.x === 0 && currentGesture.startViewBox.y === 0) {
         applyViewBox({ x: 0, y: 0, width: currentGesture.startWidth, height: currentGesture.startHeight })
       }
+      pendingChangeRef.current?.(false)
       return
     }
     if (pointerType === 'touch') {
@@ -793,7 +812,10 @@ export function InkCanvasEditor({
     if (!previous) return
     if (undoStack.length) setUndoStack((current) => current.slice(0, -1))
     else setInitialUndo(null)
+    const restoresFullPaperView = viewBoxRef.current.x === 0 && viewBoxRef.current.y === 0 &&
+      viewBoxRef.current.width === inkRef.current.width && viewBoxRef.current.height === inkRef.current.height
     commitInk(previous)
+    if (restoresFullPaperView) setViewBox({ x: 0, y: 0, width: previous.width, height: previous.height })
     onDirty?.()
   }
 
@@ -998,10 +1020,15 @@ export function InkCanvasEditor({
       </Button>
     </div>
 
-    <div className="relative" data-testid="ink-card-paper">
+    <div ref={frameViewportRef} className="w-full">
+      <div
+        className="relative mr-auto max-w-full"
+        data-testid="ink-canvas-frame"
+        style={{ width: `${ink.width}px`, aspectRatio: `${ink.width} / ${ink.height}` }}
+      >
     <svg
       ref={svgRef}
-      className="block w-full touch-none rounded-ctl border border-border bg-white"
+      className="block h-full w-full touch-none rounded-ctl border border-border bg-white"
       data-testid="ink-canvas"
       role="img"
       aria-label="手写画布"
@@ -1017,7 +1044,7 @@ export function InkCanvasEditor({
       onPointerCancel={handleSvgPointerCancel}
       onLostPointerCapture={handleSvgPointerLostCapture}
     >
-      <rect width={safeInkRenderDimension(ink.width)} height={safeInkRenderDimension(ink.height)} fill="#fff" />
+      <rect width={ink.width} height={ink.height} fill="#fff" />
       {ink.strokes.map((stroke, index) => <InkStrokeView
         key={ink.strokeIds[index] ?? index}
         stroke={stroke}
@@ -1033,7 +1060,7 @@ export function InkCanvasEditor({
         r={ERASER_RADIUS}
         fill="none"
         stroke="#64748b"
-        strokeWidth={Math.max(1, viewBox.width / safeInkRenderDimension(ink.width))}
+        strokeWidth={Math.max(1, viewBox.width / ink.width)}
         strokeDasharray="4 3"
         pointerEvents="none"
       />}
@@ -1044,10 +1071,13 @@ export function InkCanvasEditor({
       onPointerDown={beginResize} onPointerMove={handleResizePointerMove}
       onPointerUp={handleResizePointerUp} onPointerCancel={handleResizePointerCancel}
       onLostPointerCapture={handleResizePointerLostCapture}>⤡</button>
+      </div>
     </div>
 
     <div className="flex flex-wrap items-center gap-2 text-[11px] text-text-3">
       <span>{ink.strokes.length} 笔</span>
+      <span aria-hidden>·</span>
+      <span data-testid="ink-size" aria-live="polite">宽 {formatInkSize(ink.width)} × 高 {formatInkSize(ink.height)}</span>
       <span aria-hidden>·</span>
       <span>中键拖动平移，滚轮缩放</span>
       <div className="ml-auto flex flex-wrap items-center gap-1" role="toolbar" aria-label="手写卡片查看工具">
@@ -1167,6 +1197,26 @@ function readFingerWriting(): boolean {
 
 function maximumStrokeRadius(stroke: InkStroke) {
   return inkStrokeRadius(stroke, 1)
+}
+
+function minimumInkSize(ink: InkDocument): { width: number; height: number } {
+  let right = 0
+  let bottom = 0
+  for (const stroke of ink.strokes) {
+    const radius = maximumStrokeRadius(stroke)
+    for (const point of stroke.points) {
+      right = Math.max(right, point.x + radius)
+      bottom = Math.max(bottom, point.y + radius)
+    }
+  }
+  return {
+    width: clamp(Math.ceil(right + INK_RESIZE_GUTTER), MIN_INK_WIDTH, MAX_INK_WIDTH),
+    height: clamp(Math.ceil(bottom + INK_RESIZE_GUTTER), MIN_INK_HEIGHT, MAX_INK_HEIGHT),
+  }
+}
+
+function formatInkSize(value: number): string {
+  return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(1)))
 }
 
 function finiteResizeDimension(start: number, delta: number): number {
