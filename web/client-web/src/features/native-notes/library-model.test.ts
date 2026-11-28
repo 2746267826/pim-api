@@ -116,4 +116,24 @@ describe('native note library model', () => {
     expect(sortNoteLibrary(entries, 'recent-created').map((item) => item.noteId))
       .toEqual([second.noteId, first.noteId])
   })
+
+  it('keeps old-server rows deterministic when timestamps are absent', () => {
+    const firstLegacy = {
+      noteId: '11111111-1111-4111-8111-111111111111',
+      title: '旧服务甲',
+      currentVersionId: versionId,
+      hasConflict: false,
+    } as unknown as NoteLibrarySource
+    const secondLegacy = {
+      ...firstLegacy,
+      noteId: '22222222-2222-4222-8222-222222222222',
+      title: '旧服务乙',
+    }
+    const entries = groupNoteLibrary([secondLegacy, firstLegacy])
+
+    expect(sortNoteLibrary(entries, 'recent-upload').map((item) => item.noteId))
+      .toEqual([firstLegacy.noteId, secondLegacy.noteId])
+    expect(sortNoteLibrary(entries, 'recent-created').map((item) => item.noteId))
+      .toEqual([firstLegacy.noteId, secondLegacy.noteId])
+  })
 })

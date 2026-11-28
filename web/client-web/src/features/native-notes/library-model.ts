@@ -114,7 +114,9 @@ function validTimestamp(value: string | null | undefined): string | null {
 }
 
 function compareTimestamp(left: string | null, right: string | null): number {
-  return timestampValue(left) - timestampValue(right)
+  const leftValue = timestampValue(left)
+  const rightValue = timestampValue(right)
+  return leftValue === rightValue ? 0 : leftValue - rightValue
 }
 
 function timestampValue(value: string | null): number {
