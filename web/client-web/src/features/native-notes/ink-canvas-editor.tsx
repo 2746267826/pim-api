@@ -76,6 +76,19 @@ type ActiveGesture =
     scaleX: number
     scaleY: number
   }
+  | {
+    kind: 'resize'
+    pointerId: number
+    startClientX: number
+    startClientY: number
+    startInk: InkDocument
+    startViewBox: ViewBox
+    scaleX: number
+    scaleY: number
+    maxWidth: number
+    latestInk: InkDocument
+    fullView: boolean
+  }
 
 const DEFAULT_INK: InkDocument = {
   width: 320,
@@ -87,6 +100,11 @@ const DEFAULT_INK: InkDocument = {
 const MAX_PREVIEW_BYTES = 40 * 1024 * 1024
 const MIN_ZOOM_WIDTH = 48
 const MAX_ZOOM_MULTIPLE = 4
+const MIN_INK_WIDTH = 80
+const MIN_INK_HEIGHT = 80
+const MAX_INK_WIDTH = 2048
+const MAX_INK_HEIGHT = 4096
+const INK_RESIZE_GUTTER = 12
 
 const BRUSH_COLORS = [
   { label: '墨色', color: INK_COLOR },
@@ -144,6 +162,7 @@ export function InkCanvasEditor({
   const [error, setError] = useState(parsed.error)
   const [saving, setSaving] = useState(false)
   const svgRef = useRef<SVGSVGElement | null>(null)
+  const frameViewportRef = useRef<HTMLDivElement | null>(null)
   const mountedRef = useRef(true)
   const disabledRef = useRef(disabled)
   const sessionActiveRef = useRef(isSessionActive)
@@ -306,6 +325,102 @@ export function InkCanvasEditor({
     setGestureActive(true)
   }
 
+  function beginResize(event: ReactPointerEvent<HTMLButtonElement>) {
+    if (!canEdit() || gestureRef.current) return
+    const canvas = svgRef.current
+    if (!canvas) return
+    event.preventDefault()
+    event.stopPropagation()
+    setBrushPanelOpen(false)
+    setEraserPanelOpen(false)
+    const bounds = canvas.getBoundingClientRect()
+    const startInk = inkRef.current
+    const startViewBox = viewBox
+    const scaleX = bounds.width ? startInk.width / bounds.width : 1
+    const availableWidth = frameViewportRef.current?.getBoundingClientRect().width ?? 0
+    const minimum = minimumInkSize(startInk)
+    const maxWidth = availableWidth > 0
+      ? clamp(
+          Math.floor(startInk.width + Math.max(0, availableWidth - bounds.width) * scaleX),
+          minimum.width,
+          MAX_INK_WIDTH,
+        )
+      : MAX_INK_WIDTH
+    gestureRef.current = {
+      kind: 'resize',
+      pointerId: event.pointerId,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      startInk,
+      startViewBox,
+      scaleX,
+      scaleY: bounds.height ? startInk.height / bounds.height : 1,
+      maxWidth,
+      latestInk: startInk,
+      fullView: startViewBox.x === 0 && startViewBox.y === 0 &&
+        startViewBox.width === startInk.width && startViewBox.height === startInk.height,
+    }
+    event.currentTarget.setPointerCapture?.(event.pointerId)
+    setGestureActive(true)
+    pendingChangeRef.current?.(true)
+  }
+
+  function continueResize(event: ReactPointerEvent<HTMLButtonElement>) {
+    const gesture = gestureRef.current
+    if (!gesture || gesture.kind !== 'resize' || gesture.pointerId !== event.pointerId) return
+    event.preventDefault()
+    if (!sessionIsActive()) {
+      restoreResize(gesture)
+      return
+    }
+    const minimum = minimumInkSize(gesture.startInk)
+    const width = clamp(
+      Math.round(gesture.startInk.width + (event.clientX - gesture.startClientX) * gesture.scaleX),
+      minimum.width,
+      gesture.maxWidth,
+    )
+    const height = clamp(
+      Math.round(gesture.startInk.height + (event.clientY - gesture.startClientY) * gesture.scaleY),
+      minimum.height,
+      MAX_INK_HEIGHT,
+    )
+    if (width === gesture.latestInk.width && height === gesture.latestInk.height) return
+    const next = { ...gesture.startInk, width, height }
+    gesture.latestInk = next
+    commitInk(next)
+    if (gesture.fullView) setViewBox({ x: 0, y: 0, width, height })
+  }
+
+  function finishResize(event: ReactPointerEvent<HTMLButtonElement>) {
+    const gesture = gestureRef.current
+    if (!gesture || gesture.kind !== 'resize' || gesture.pointerId !== event.pointerId) return
+    gestureRef.current = null
+    setGestureActive(false)
+    if (!sessionIsActive()) {
+      restoreResize(gesture)
+      return
+    }
+    pendingChangeRef.current?.(false)
+    if (gesture.latestInk.width === gesture.startInk.width &&
+        gesture.latestInk.height === gesture.startInk.height) return
+    recordUndo(gesture.startInk)
+    onDirty?.()
+  }
+
+  function cancelResize(event: ReactPointerEvent<HTMLButtonElement>) {
+    const gesture = gestureRef.current
+    if (!gesture || gesture.kind !== 'resize' || gesture.pointerId !== event.pointerId) return
+    restoreResize(gesture)
+  }
+
+  function restoreResize(gesture: Extract<ActiveGesture, { kind: 'resize' }>) {
+    gestureRef.current = null
+    setGestureActive(false)
+    commitInk(gesture.startInk)
+    if (gesture.fullView) setViewBox(gesture.startViewBox)
+    pendingChangeRef.current?.(false)
+  }
+
   function beginGesture(event: ReactPointerEvent<SVGSVGElement>) {
     if (!canEdit() || gestureRef.current) return
     setBrushPanelOpen(false)
@@ -345,6 +460,7 @@ export function InkCanvasEditor({
       setActivePoints(points)
       return
     }
+    if (gesture.kind !== 'erase') return
     gesture.points = [...gesture.points, point]
     setEraserPoint(point)
     const result = eraseInk(gesture.baseInk, gesture.mode, gesture.points)
@@ -410,7 +526,14 @@ export function InkCanvasEditor({
     if (!previous) return
     if (undoStack.length) setUndoStack((current) => current.slice(0, -1))
     else setInitialUndo(null)
+    const current = inkRef.current
     commitInk(previous)
+    if (previous.width !== current.width || previous.height !== current.height) {
+      if (viewBox.x === 0 && viewBox.y === 0 &&
+          viewBox.width === current.width && viewBox.height === current.height) {
+        setViewBox({ x: 0, y: 0, width: previous.width, height: previous.height })
+      }
+    }
     onDirty?.()
   }
 
@@ -446,6 +569,7 @@ export function InkCanvasEditor({
 
   const activeSession = !disabled && isSessionActive()
   const canUseUndo = (undoStack.length > 0 || Boolean(initialUndo)) && activeSession && !saving && !gestureActive
+  const canResize = activeSession && !saving && !parsed.error
   const currentBrush = BRUSH_COLORS.find((item) => item.color === brush.color)
   return <Card className="relative space-y-3 border-primary/30 p-4" data-testid="ink-canvas-editor" aria-disabled={disabled}>
     <div className="flex flex-wrap items-center gap-2">
@@ -586,46 +710,78 @@ export function InkCanvasEditor({
       </Button>
     </div>
 
-    <svg
-      ref={svgRef}
-      className="block w-full touch-none rounded-ctl border border-border bg-white"
-      data-testid="ink-canvas"
-      role="img"
-      aria-label="手写画布"
-      aria-disabled={disabled}
-      viewBox={`${viewBox.x} ${viewBox.y} ${viewBox.width} ${viewBox.height}`}
-      style={{ pointerEvents: disabled ? 'none' : undefined, cursor: 'crosshair' }}
-      onPointerDown={beginGesture}
-      onPointerMove={continueGesture}
-      onPointerUp={finishGesture}
-      onPointerCancel={cancelGesture}
-      onLostPointerCapture={finishGesture}
-    >
-      <rect width={ink.width} height={ink.height} fill="#fff" />
-      {ink.strokes.map((stroke, index) => <InkStrokeView
-        key={ink.strokeIds[index] ?? index}
-        stroke={stroke}
-        strokeId={ink.strokeIds[index]}
-      />)}
-      {activePoints.length > 0 && <InkStrokeView
-        stroke={{ points: activePoints, color: brush.color, width: brush.width }}
-      />}
-      {eraserPoint && <circle
-        cx={eraserPoint.x}
-        cy={eraserPoint.y}
-        r={ERASER_RADIUS}
-        fill="none"
-        stroke="#64748b"
-        strokeWidth={Math.max(1, viewBox.width / ink.width)}
-        strokeDasharray="4 3"
-        pointerEvents="none"
-      />}
-    </svg>
+    <div ref={frameViewportRef} className="w-full">
+      <div
+        className="relative mr-auto max-w-full"
+        data-testid="ink-canvas-frame"
+        style={{
+          width: `${ink.width}px`,
+          aspectRatio: `${ink.width} / ${ink.height}`,
+        }}
+      >
+      <svg
+        ref={svgRef}
+        className="block h-full w-full touch-none rounded-ctl border border-border bg-white"
+        data-testid="ink-canvas"
+        role="img"
+        aria-label="手写画布"
+        aria-disabled={disabled}
+        viewBox={`${viewBox.x} ${viewBox.y} ${viewBox.width} ${viewBox.height}`}
+        style={{ pointerEvents: disabled ? 'none' : undefined, cursor: 'crosshair' }}
+        onPointerDown={beginGesture}
+        onPointerMove={continueGesture}
+        onPointerUp={finishGesture}
+        onPointerCancel={cancelGesture}
+        onLostPointerCapture={finishGesture}
+      >
+        <rect width={ink.width} height={ink.height} fill="#fff" />
+        {ink.strokes.map((stroke, index) => <InkStrokeView
+          key={ink.strokeIds[index] ?? index}
+          stroke={stroke}
+          strokeId={ink.strokeIds[index]}
+        />)}
+        {activePoints.length > 0 && <InkStrokeView
+          stroke={{ points: activePoints, color: brush.color, width: brush.width }}
+        />}
+        {eraserPoint && <circle
+          cx={eraserPoint.x}
+          cy={eraserPoint.y}
+          r={ERASER_RADIUS}
+          fill="none"
+          stroke="#64748b"
+          strokeWidth={Math.max(1, viewBox.width / ink.width)}
+          strokeDasharray="4 3"
+          pointerEvents="none"
+        />}
+      </svg>
+      <button
+        type="button"
+        aria-label="调整手写卡片尺寸"
+        aria-disabled={!canResize}
+        disabled={!canResize}
+        className="absolute bottom-0 right-0 z-10 grid size-11 touch-none place-items-center rounded-tl-ctl border-l border-t border-border bg-bg/95 text-text-3 shadow-card disabled:cursor-default disabled:opacity-45"
+        style={{ cursor: canResize ? 'nwse-resize' : undefined }}
+        onPointerDown={beginResize}
+        onPointerMove={continueResize}
+        onPointerUp={finishResize}
+        onPointerCancel={cancelResize}
+        onLostPointerCapture={finishResize}
+      >
+        <svg viewBox="0 0 20 20" className="size-5" aria-hidden>
+          <path d="M6 16h10V6M10 16h6v-6M14 16h2v-2" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
+      </div>
+    </div>
 
     <div className="flex flex-wrap items-center gap-2 text-[11px] text-text-3">
       <span>{ink.strokes.length} 笔</span>
       <span aria-hidden>·</span>
+      <span data-testid="ink-size" aria-live="polite">宽 {formatInkSize(ink.width)} × 高 {formatInkSize(ink.height)}</span>
+      <span aria-hidden>·</span>
       <span>中键拖动平移，滚轮缩放</span>
+      <span aria-hidden>·</span>
+      <span>右下角拖动调整尺寸</span>
       <Button
         size="sm"
         variant="ghost"
@@ -735,6 +891,26 @@ function readBrushPreference(): BrushPreference {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function minimumInkSize(ink: InkDocument): { width: number; height: number } {
+  let right = 0
+  let bottom = 0
+  for (const stroke of ink.strokes) {
+    const radius = stroke.width / 2
+    for (const point of stroke.points) {
+      right = Math.max(right, point.x + radius)
+      bottom = Math.max(bottom, point.y + radius)
+    }
+  }
+  return {
+    width: clamp(Math.ceil(right + INK_RESIZE_GUTTER), MIN_INK_WIDTH, MAX_INK_WIDTH),
+    height: clamp(Math.ceil(bottom + INK_RESIZE_GUTTER), MIN_INK_HEIGHT, MAX_INK_HEIGHT),
+  }
+}
+
+function formatInkSize(value: number): string {
+  return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(1)))
 }
 
 function clamp(value: number, minimum: number, maximum: number) {

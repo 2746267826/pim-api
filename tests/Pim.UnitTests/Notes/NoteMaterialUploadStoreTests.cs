@@ -216,6 +216,44 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task CloneAcceptsANewPreviewForTheSameEditableInkBlock()
+    {
+        var original = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, original.Request);
+        await UploadAll(store, original);
+        await store.CompleteAsync(_user, original.Request.VersionId);
+
+        var replacedBlock = EditInkFixture(original, replaceBlockId: true);
+        await Error(40001, () => store.CloneAsync(_user, original.Request.VersionId,
+            new CloneNoteMaterialVersionRequest(original.Request.VersionId, replacedBlock.Request)));
+
+        var next = EditInkFixture(original);
+        var cloned = await store.CloneAsync(_user, original.Request.VersionId,
+            new CloneNoteMaterialVersionRequest(original.Request.VersionId, next.Request));
+        var sourceInkPath = InkPreviewPath(original.Request);
+        var editedInkPath = InkPreviewPath(next.Request);
+        Assert.NotEqual(sourceInkPath, editedInkPath);
+        Assert.DoesNotContain(cloned.Files, file => file.Path == sourceInkPath);
+        Assert.Contains(cloned.Files, file => file.Path == editedInkPath &&
+            file.Kind == "InkPreview" && file.UploadedParts.Count == 0);
+        Assert.All(cloned.Files.Where(file => file.Path != editedInkPath && file.Index > 1),
+            file => Assert.Equal(file.PartCount, file.UploadedParts.Count));
+
+        await UploadPart(store, next, 0, 0);
+        await UploadPart(store, next, 1, 0);
+        await UploadPart(store, next, 3, 0);
+        Assert.True((await store.CompleteAsync(_user, next.Request.VersionId)).IsCurrent);
+
+        var saved = await store.GetAsync(_user, next.Request.VersionId);
+        Assert.Contains(editedInkPath, saved.ManifestJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(sourceInkPath, saved.ManifestJson, StringComparison.Ordinal);
+        using var output = new MemoryStream();
+        await store.ReadFileAsync(_user, next.Request.VersionId, 3, output);
+        Assert.Equal(next.Content[3], output.ToArray());
+    }
+
+    [Fact]
     public async Task RawMaterialJsonPreservesUnknownFieldsAcrossCurrentReadAndClone()
     {
         var fixture = Fixture.Create();
@@ -1123,6 +1161,60 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         await store.UploadPartAsync(_user, fixture.Request.VersionId, file, part, Hash(chunk), new MemoryStream(chunk));
     }
     private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+    private static string InkPreviewPath(BeginNoteMaterialUploadRequest request)
+    {
+        using var manifest = JsonDocument.Parse(request.ManifestJson);
+        return manifest.RootElement.GetProperty("files").EnumerateArray()
+            .Single(file => file.GetProperty("kind").GetString() == "InkPreview")
+            .GetProperty("path").GetString()!;
+    }
+
+    private static Fixture EditInkFixture(Fixture original, bool replaceBlockId = false)
+    {
+        var nextVersionId = Guid.NewGuid();
+        var input = JsonNode.Parse(original.Request.InputJson)!.AsObject();
+        input["id"] = nextVersionId.ToString("D");
+        var note = input["note"]!.AsObject();
+        note["title"] = "手写续写";
+        note["revision"] = note["revision"]!.GetValue<int>() + 1;
+        var inkBlock = note["blocks"]!.AsArray()
+            .Select(block => block!.AsObject())
+            .Single(block => block["kind"]!.GetValue<string>() == "ink");
+        var blockId = replaceBlockId ? Guid.NewGuid() : Guid.Parse(inkBlock["id"]!.GetValue<string>());
+        inkBlock["id"] = blockId.ToString("D");
+        var ink = inkBlock["ink"]!.AsObject();
+        ink["width"] = 480;
+        var noteJson = note.ToJsonString(Json);
+        var inkPath = $"assets/{blockId:D}-{Hash(Encoding.UTF8.GetBytes(ink.ToJsonString(Json)))}.png";
+
+        var content = original.Content.Select(bytes => bytes.ToArray()).ToList();
+        content[0] = Encoding.UTF8.GetBytes(noteJson);
+        using (var sourceManifest = JsonDocument.Parse(original.Request.ManifestJson))
+        {
+            var sourceInkPath = sourceManifest.RootElement.GetProperty("files").EnumerateArray()
+                .Single(file => file.GetProperty("kind").GetString() == "InkPreview")
+                .GetProperty("path").GetString()!;
+            content[1] = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(original.Content[1])
+                .Replace(sourceInkPath, inkPath, StringComparison.Ordinal));
+        }
+
+        var manifest = JsonNode.Parse(original.Request.ManifestJson)!.AsObject();
+        manifest["versionId"] = nextVersionId.ToString("D");
+        manifest["revision"] = note["revision"]!.GetValue<int>();
+        manifest["files"]![3]!["path"] = inkPath;
+        manifest["files"]![3]!["blockId"] = blockId.ToString("D");
+        manifest["files"]![0]!["sha256"] = Hash(content[0]);
+        manifest["files"]![0]!["sizeBytes"] = content[0].LongLength;
+        manifest["files"]![1]!["sha256"] = Hash(content[1]);
+        manifest["files"]![1]!["sizeBytes"] = content[1].LongLength;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(input.ToJsonString(Json)));
+
+        var request = new BeginNoteMaterialUploadRequest(
+            nextVersionId, original.Request.NoteId, original.Request.VersionId,
+            input.ToJsonString(Json), manifest.ToJsonString(Json), true);
+        return new(request, content);
+    }
+
     private static Fixture CloneFixture(Fixture original)
     {
         var nextVersionId = Guid.NewGuid();
