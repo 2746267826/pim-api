@@ -160,7 +160,9 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         Assert.Equal(160, item.Audio.TotalSamples);
         Assert.Equal(10, item.Audio.TotalDurationMilliseconds);
         Assert.Equal("Uploaded", item.Processing.UploadPhase);
-        Assert.Equal(material.CreatedAt, item.Processing.UploadCreatedAt);
+        var version = await Data<NoteMaterialVersionDto>(await client.GetAsync(
+            $"/api/v1/native-notes/versions/{material.VersionId}"));
+        Assert.Equal(version.Upload.CreatedAt, item.Processing.UploadCreatedAt);
         Assert.Equal(started.State, item.Processing.State);
         Assert.Equal(started.Asr.State, item.Processing.TranscriptionState);
         Assert.Equal(started.Derived.State, item.Processing.OrganizationState);
