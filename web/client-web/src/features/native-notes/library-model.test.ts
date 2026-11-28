@@ -1,27 +1,119 @@
 import { describe, expect, it } from 'vitest'
-import { groupNoteLibrary } from './library-model'
+import type { NoteLibrarySource } from './api'
+import { groupNoteLibrary, sortNoteLibrary } from './library-model'
 
 const noteId = '11111111-1111-4111-8111-111111111111'
+const versionId = '33333333-3333-4333-8333-333333333333'
 
-describe('native note library grouping', () => {
-  it('maps the summary DTO without inventing timestamps, recordings, or version counts', () => {
-    const items = groupNoteLibrary([
-      { noteId, currentVersionId: '33333333-3333-4333-8333-333333333333', title: '当前选用标题', hasConflict: true },
-    ])
+function summary(overrides: Partial<NoteLibrarySource> = {}): NoteLibrarySource {
+  return {
+    noteId,
+    title: '课堂笔记',
+    currentVersionId: versionId,
+    hasConflict: false,
+    createdAt: '2026-10-20T09:30:00Z',
+    audio: {
+      recordingCount: 2,
+      totalSamples: 1_040_000,
+      sampleRate: 16_000,
+      totalDurationMilliseconds: 65_000,
+    },
+    processing: {
+      uploadPhase: 'Uploaded',
+      uploadCreatedAt: '2026-11-01T10:00:00Z',
+      state: 'Completed',
+      transcriptionState: 'Succeeded',
+      organizationState: 'Succeeded',
+      transcriptionUpdatedAt: '2026-11-01T10:05:00Z',
+      organizationUpdatedAt: '2026-11-01T10:07:00Z',
+    },
+    ...overrides,
+  }
+}
 
-    expect(items).toEqual([{
+describe('native note library model', () => {
+  it('maps title, creation time, cumulative recording duration and per-note processing states', () => {
+    const [entry] = groupNoteLibrary([summary({ hasConflict: true })])
+
+    expect(entry).toMatchObject({
       noteId,
-      title: '当前选用标题',
-      currentVersionId: '33333333-3333-4333-8333-333333333333',
+      title: '课堂笔记',
+      currentVersionId: versionId,
       hasConflict: true,
-    }])
+      createdAt: '2026-10-20T09:30:00Z',
+      audio: {
+        availability: 'available',
+        recordingCount: 2,
+        totalDurationMilliseconds: 65_000,
+      },
+      processing: {
+        availability: 'known',
+        uploadPhase: 'Uploaded',
+        state: 'Completed',
+        transcriptionState: 'Succeeded',
+        organizationState: 'Succeeded',
+      },
+    })
   })
 
-  it('does not merge different notes with the same title', () => {
+  it('uses the empty recording state instead of inventing a duration', () => {
+    const [entry] = groupNoteLibrary([summary({
+      audio: { recordingCount: 0, totalSamples: 0, sampleRate: 16_000, totalDurationMilliseconds: 0 },
+    })])
+
+    expect(entry?.audio).toEqual({ availability: 'none' })
+  })
+
+  it('keeps old-server rows readable when creation, recording or processing fields are absent', () => {
+    const legacy = {
+      noteId,
+      title: '旧服务笔记',
+      currentVersionId: versionId,
+      hasConflict: false,
+    } as unknown as NoteLibrarySource
+    const [entry] = groupNoteLibrary([legacy])
+
+    expect(entry).toMatchObject({
+      title: '旧服务笔记',
+      createdAt: null,
+      audio: { availability: 'unknown' },
+      processing: { availability: 'unknown' },
+    })
+  })
+
+  it('falls back to a readable title without merging distinct notes', () => {
     const other = '99999999-9999-4999-8999-999999999999'
-    expect(groupNoteLibrary([
-      { noteId, currentVersionId: '22222222-2222-4222-8222-222222222222', title: '课堂笔记', hasConflict: false },
-      { noteId: other, currentVersionId: '33333333-3333-4333-8333-333333333333', title: '课堂笔记', hasConflict: false },
-    ])).toHaveLength(2)
+    const items = groupNoteLibrary([
+      summary({ title: '' }),
+      summary({ noteId: other, title: '课堂笔记' }),
+    ])
+
+    expect(items).toHaveLength(2)
+    expect(items[0]?.title).toBe('未命名笔记')
+  })
+
+  it('sorts by upload time by default and can sort by note creation time', () => {
+    const first = summary({
+      noteId: '11111111-1111-4111-8111-111111111111',
+      createdAt: '2026-10-01T00:00:00Z',
+      processing: {
+        ...summary().processing,
+        uploadCreatedAt: '2026-11-02T00:00:00Z',
+      },
+    })
+    const second = summary({
+      noteId: '22222222-2222-4222-8222-222222222222',
+      createdAt: '2026-10-03T00:00:00Z',
+      processing: {
+        ...summary().processing,
+        uploadCreatedAt: '2026-11-01T00:00:00Z',
+      },
+    })
+    const entries = groupNoteLibrary([first, second])
+
+    expect(sortNoteLibrary(entries, 'recent-upload').map((item) => item.noteId))
+      .toEqual([first.noteId, second.noteId])
+    expect(sortNoteLibrary(entries, 'recent-created').map((item) => item.noteId))
+      .toEqual([second.noteId, first.noteId])
   })
 })

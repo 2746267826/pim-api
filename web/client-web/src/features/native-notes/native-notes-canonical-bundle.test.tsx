@@ -128,11 +128,38 @@ describe('Android golden consumer canonical native-note reading', () => {
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() })
     fixture = await readAndroidGolden()
     cloneReceipt = undefined
-    const { input, material, files, bytesByPath } = fixture
+    const { input, material, manifest, files, bytesByPath } = fixture
     const noteId = input.note.id
     const versionId = input.id
+    const audioFiles = manifest.files.filter((file) => file.kind === 'AudioChunk' && file.samples != null)
+    const totalSamples = audioFiles.reduce((sum, file) => sum + (file.samples ?? 0), 0)
     nativeApi.limits.mockResolvedValue(material.upload.limits)
-    nativeApi.notes.mockResolvedValue({ total: 1, offset: 0, items: [{ noteId, title: input.note.title, currentVersionId: versionId, hasConflict: false }] })
+    nativeApi.notes.mockResolvedValue({
+      total: 1,
+      offset: 0,
+      items: [{
+        noteId,
+        title: input.note.title,
+        currentVersionId: versionId,
+        hasConflict: false,
+        createdAt: new Date(input.note.createdAtMillis).toISOString(),
+        audio: {
+          recordingCount: new Set(audioFiles.map((file) => file.recordingId)).size,
+          totalSamples,
+          sampleRate: 16_000,
+          totalDurationMilliseconds: Math.floor(totalSamples * 1000 / 16_000),
+        },
+        processing: {
+          uploadPhase: material.upload.phase,
+          uploadCreatedAt: material.upload.createdAt,
+          state: 'PendingProcessing',
+          transcriptionState: 'PendingStart',
+          organizationState: 'PendingStart',
+          transcriptionUpdatedAt: null,
+          organizationUpdatedAt: null,
+        },
+      }],
+    })
     nativeApi.current.mockResolvedValue(material)
     nativeApi.versions.mockResolvedValue([material.upload])
     nativeApi.version.mockResolvedValue(material)

@@ -135,8 +135,22 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         var item = Assert.Single(page!.Data!.Items);
         Assert.Equal(fixture.Request.NoteId, item.NoteId);
         Assert.Equal(fixture.Request.VersionId, item.CurrentVersionId);
+        Assert.Equal("研究方法", item.Title);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1), item.CreatedAt);
+        Assert.Equal(1, item.Audio.RecordingCount);
+        Assert.Equal(160, item.Audio.TotalSamples);
+        Assert.Equal(16_000, item.Audio.SampleRate);
+        Assert.Equal(10, item.Audio.TotalDurationMilliseconds);
+        Assert.Equal("Uploaded", item.Processing.UploadPhase);
         var current = await client.GetFromJsonAsync<ApiResponse<NoteMaterialVersionDto>>(
             $"{Root}/{fixture.Request.NoteId}/current");
+        Assert.Equal(current!.Data!.Upload.CreatedAt, item.Processing.UploadCreatedAt);
+        Assert.Equal(NoteProcessingState.PendingProcessing, item.Processing.State);
+        Assert.Equal(NoteProcessingChainState.PendingStart, item.Processing.TranscriptionState);
+        Assert.Equal(NoteProcessingChainState.PendingStart, item.Processing.OrganizationState);
+        var otherPage = await otherClient.GetFromJsonAsync<ApiResponse<NativeNotePageDto>>(
+            Root + "?offset=0&limit=20");
+        Assert.Empty(otherPage!.Data!.Items);
         Assert.Equal(fixture.Request.InputJson, current!.Data!.InputJson);
         Assert.Equal(HttpStatusCode.NotFound,
             (await otherClient.GetAsync($"{Root}/{fixture.Request.NoteId}/current")).StatusCode);

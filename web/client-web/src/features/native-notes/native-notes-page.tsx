@@ -4,6 +4,8 @@ import { useBlocker, useNavigate, useSearchParams } from 'react-router'
 import {
   ArrowRight,
   BookOpenText,
+  ChevronDown,
+  ChevronUp,
   FilePlus2,
   Mic,
   RefreshCw,
@@ -11,13 +13,21 @@ import {
   Upload,
 } from 'lucide-react'
 import { Button, Card, EmptyState, InlineAlert, Input, PageHeader, Skeleton, StatusBadge } from '@/components/ui'
+import type { Tone } from '@/components/ui'
 import { ApiError } from '@/api/client'
 import { getApiBase } from '@/lib/apiBase'
 import { formatTime } from '@/lib/datetime'
 import { useAuth } from '@/features/auth/auth-context'
 import { quickNotesApi } from '@/features/quick-notes/api'
 import type { QuickNoteListItem } from '@/features/quick-notes/types'
-import { groupNoteLibrary, type NoteLibraryEntry } from './library-model'
+import {
+  groupNoteLibrary,
+  sortNoteLibrary,
+  type NoteLibraryAudio,
+  type NoteLibraryEntry,
+  type NoteLibraryProcessing,
+  type NoteLibrarySort,
+} from './library-model'
 import { bindNativeNotesApi } from './api'
 import { createMaterialId, type NoteMaterialUpload } from './material-model'
 import { assertAndroidNotePackageSize, importAndroidNotePackage } from './material-package'
@@ -59,6 +69,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const qc = useQueryClient()
   const [params, setParams] = useSearchParams()
   const [search, setSearch] = useState('')
+  const [sortMode, setSortMode] = useState<NoteLibrarySort>('recent-upload')
+  const [expandedStatus, setExpandedStatus] = useState<string[]>([])
   const [seed, setSeed] = useState<NoteEditorSeed | null>(null)
   const [legacyBusy, setLegacyBusy] = useState('')
   const [packageBusy, setPackageBusy] = useState(false)
@@ -188,7 +200,10 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     queryFn: () => quickNotesApi.list({ status: 'all', page: 1, pageSize: 20 }),
   })
   const allSources = useMemo(() => sources.data?.pages.flatMap((page) => page.items) ?? [], [sources.data])
-  const library = useMemo(() => groupNoteLibrary(allSources), [allSources])
+  const library = useMemo(
+    () => sortNoteLibrary(groupNoteLibrary(allSources), sortMode),
+    [allSources, sortMode],
+  )
   const filtered = useMemo(() => {
     const query = search.trim().toLocaleLowerCase()
     return query ? library.filter((item) => item.title.toLocaleLowerCase().includes(query)) : library
@@ -505,35 +520,67 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             <div className="flex items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold text-text-1">最近笔记</h2>
-                <p className="mt-1 text-xs text-text-3">{canViewVersions ? '按当前材料更新排列' : '按最近更新排列'}</p>
+                <p className="mt-1 text-xs text-text-3">
+                  {sortMode === 'recent-created'
+                    ? '按笔记创建时间排列；最后编辑时间待服务端补充'
+                    : '按材料上传时间排列；最后编辑时间待服务端补充'}
+                </p>
               </div>
-              <Button size="sm" variant="ghost" aria-label="刷新笔记库" onClick={() => void sources.refetch()}><RefreshCw className="size-4" aria-hidden /></Button>
+              <Button size="sm" variant="ghost" aria-label="刷新笔记库" loading={sources.isFetching}
+                onClick={() => void sources.refetch()}><RefreshCw className="size-4" aria-hidden /></Button>
             </div>
-            <Input className="mt-3" aria-label="搜索笔记标题" placeholder="搜索标题…" value={search} onChange={(event) => setSearch(event.target.value)} />
+            <div className="mt-3 flex gap-2">
+              <Input aria-label="搜索笔记标题" placeholder="搜索标题…" value={search} onChange={(event) => setSearch(event.target.value)} />
+              <select
+                className="h-9 shrink-0 rounded-ctl border border-border bg-bg px-2 text-xs text-text-2 outline-none focus:border-primary"
+                aria-label="笔记排序"
+                value={sortMode}
+                onChange={(event) => setSortMode(event.target.value as NoteLibrarySort)}
+              >
+                <option value="recent-upload">最近上传</option>
+                <option value="recent-created">最近创建</option>
+              </select>
+            </div>
           </div>
           <div className="max-h-[min(72vh,52rem)] overflow-y-auto p-2">
-            {sources.isPending ? <div className="space-y-2 p-2">{Array.from({ length: 5 }, (_, index) => <Skeleton key={index} className="h-24" />)}</div>
-              : sources.isError ? <div className="p-3"><InlineAlert tone="crit" title="笔记库读取失败">{errorText(sources.error)}</InlineAlert></div>
-                : !filtered.length ? <EmptyState title={search ? '没有匹配标题' : '还没有原生笔记'} description={search ? '清空搜索可查看全部笔记。' : '从“新建笔记”开始；也可以把旧闪念主动复制为纯文本新笔记。'} action={<Button size="sm" onClick={() => beginNew()}>新建笔记</Button>} />
-                  : <div className="space-y-2">{filtered.map((item) => <button key={item.noteId} type="button" onClick={() => openVersion(item)}
-                    className={`block w-full rounded-ctl border p-3 text-left outline-none transition-colors hover:border-border-strong hover:bg-surface ${selectedSource?.noteId === item.noteId ? 'border-primary bg-primary/5' : 'border-border bg-bg'}`}>
-                    <div className="flex items-start gap-2">
-                      <span className="grid size-8 shrink-0 place-items-center rounded-ctl bg-surface-2 text-primary"><BookOpenText className="size-4" aria-hidden /></span>
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-medium text-text-1">{item.title}</span>
-                        <span className="mt-1 block text-[11px] text-text-4">
-                          {canViewVersions
-                            ? <>当前版本 <span className="mono">{versionShortId(item.currentVersionId)}</span> · 点击打开</>
-                            : '点击打开'}
-                        </span>
-                      </span>
-                      <ArrowRight className="mt-1 size-4 shrink-0 text-text-4" aria-hidden />
-                    </div>
-                    <div className="mt-3 flex flex-wrap gap-1.5">
-                      {item.hasConflict && <StatusBadge tone="warn" dot={false}>有待处理冲突</StatusBadge>}
-                      {!item.hasConflict && <StatusBadge tone="ok" dot={false}>{canViewVersions ? '当前版' : '已同步'}</StatusBadge>}
-                    </div>
-                  </button>)}</div>}
+            {sources.data === undefined && sources.isError
+              ? <div className="p-3">
+                <InlineAlert tone="crit" title="笔记库读取失败">
+                  <p>{errorText(sources.error)}</p>
+                  <Button className="mt-2" size="sm" onClick={() => void sources.refetch()}>重试读取</Button>
+                </InlineAlert>
+              </div>
+              : sources.data === undefined
+                ? <div role="status" className="space-y-2 p-2" aria-label="正在读取笔记库">
+                  {Array.from({ length: 3 }, (_, index) => <Skeleton key={index} className="h-20" />)}
+                  <p className="pt-1 text-center text-xs text-text-3">正在读取笔记库…</p>
+                </div>
+                : <div className="space-y-2">
+                  {sources.error != null && <InlineAlert tone="crit" title="笔记库更新失败">
+                    已保留当前列表与浏览位置。<span className="ml-1">{errorText(sources.error)}</span>
+                    <Button className="mt-2" size="sm" onClick={() => void sources.refetch()}>重试更新</Button>
+                  </InlineAlert>}
+                  {!filtered.length
+                    ? <EmptyState
+                      title={search ? '没有匹配标题' : '还没有原生笔记'}
+                      description={search
+                        ? '清空搜索可查看全部笔记。当前列表已经成功读取。'
+                        : '从“新建笔记”开始；也可以把旧闪念主动复制为纯文本新笔记。'}
+                      action={<Button size="sm" onClick={() => beginNew()}>新建笔记</Button>}
+                    />
+                    : filtered.map((item) => <NoteLibraryCard
+                      key={item.noteId}
+                      item={item}
+                      canViewVersions={canViewVersions}
+                      selected={selectedSource?.noteId === item.noteId}
+                      expanded={expandedStatus.includes(item.noteId)}
+                      onOpen={() => openVersion(item)}
+                      onToggleStatus={() => setExpandedStatus((current) =>
+                        current.includes(item.noteId)
+                          ? current.filter((id) => id !== item.noteId)
+                          : [...current, item.noteId])}
+                    />)}
+                </div>}
           </div>
           {sources.hasNextPage && <div className="border-t border-divider p-3"><Button size="sm" className="w-full" loading={sources.isFetchingNextPage} onClick={() => void sources.fetchNextPage()}>加载更多笔记</Button></div>}
         </Card>
@@ -629,6 +676,170 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       </div>
     </div>
   </div>
+}
+
+function NoteLibraryCard({
+  item,
+  canViewVersions,
+  selected,
+  expanded,
+  onOpen,
+  onToggleStatus,
+}: {
+  item: NoteLibraryEntry
+  canViewVersions: boolean
+  selected: boolean
+  expanded: boolean
+  onOpen: () => void
+  onToggleStatus: () => void
+}) {
+  const primary = primaryLibraryStatus(item)
+  const tags = processingTags(item.processing)
+  return <article
+    data-note-id={item.noteId}
+    className={`rounded-ctl border p-3 transition-colors ${selected ? 'border-primary bg-primary/5' : 'border-border bg-bg'}`}
+  >
+    <div className="flex items-start gap-2">
+      <button
+        type="button"
+        onClick={onOpen}
+        className="flex min-w-0 flex-1 items-start gap-2 rounded-ctl text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+      >
+        <span className="grid size-8 shrink-0 place-items-center rounded-ctl bg-surface-2 text-primary">
+          <BookOpenText className="size-4" aria-hidden />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-sm font-medium text-text-1">{item.title}</span>
+          <span className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-text-4">
+            <span>创建 {formatNoteTime(item.createdAt)}</span>
+            <span>{recordingLabel(item.audio)}</span>
+            {canViewVersions && <span className="mono">版本 {versionShortId(item.currentVersionId)}</span>}
+          </span>
+        </span>
+        <ArrowRight className="mt-1 size-4 shrink-0 text-text-4" aria-hidden />
+      </button>
+      <div className="flex shrink-0 flex-col items-end gap-1">
+        <StatusBadge tone={primary.tone} dot={false} size="xs">{primary.label}</StatusBadge>
+        <button
+          type="button"
+          className="rounded-ctl p-1 text-text-4 outline-none transition-colors hover:bg-surface-2 hover:text-text-2 focus-visible:ring-2 focus-visible:ring-primary/40"
+          aria-expanded={expanded}
+          aria-label={`${expanded ? '收起' : '展开'} ${item.title} 的处理详情`}
+          onClick={onToggleStatus}
+        >
+          {expanded ? <ChevronUp className="size-3.5" aria-hidden /> : <ChevronDown className="size-3.5" aria-hidden />}
+        </button>
+      </div>
+    </div>
+    <div className="mt-3 flex flex-wrap gap-1.5">
+      {tags.map((tag) => <StatusBadge key={tag.key} tone={tag.tone} dot={false} size="xs">{tag.label}</StatusBadge>)}
+    </div>
+    {expanded && <div className="mt-3 rounded-ctl border border-divider bg-surface px-3 py-2 text-[11px] leading-5 text-text-3">
+      <p>最后编辑时间：服务端暂未提供，不能把材料上传时间当作正文编辑时间。</p>
+      {item.processing.availability === 'known'
+        ? <dl className="mt-1 grid gap-0.5">
+          <div className="flex gap-2"><dt className="text-text-4">上传开始</dt><dd>{formatNoteTime(item.processing.uploadCreatedAt)}</dd></div>
+          <div className="flex gap-2"><dt className="text-text-4">转写任务更新</dt><dd>{taskTimeLabel(item.processing.transcriptionUpdatedAt)}</dd></div>
+          <div className="flex gap-2"><dt className="text-text-4">整理任务更新</dt><dd>{taskTimeLabel(item.processing.organizationUpdatedAt)}</dd></div>
+        </dl>
+        : <p className="mt-1">当前服务未返回逐篇处理详情，无法判断该篇的转写和整理结果。</p>}
+    </div>}
+  </article>
+}
+
+function primaryLibraryStatus(item: NoteLibraryEntry): { label: string; tone: Tone } {
+  const processing = item.processing
+  const needsAttention = processing.availability === 'known' &&
+    (processing.state === 'NeedsAttention' ||
+      processing.transcriptionState === 'NeedsAttention' || processing.transcriptionState === 'Stopped' ||
+      processing.organizationState === 'NeedsAttention' || processing.organizationState === 'Stopped')
+  if (item.hasConflict && needsAttention) return { label: '冲突 · 处理异常', tone: 'crit' }
+  if (item.hasConflict) return { label: '有待处理冲突', tone: 'warn' }
+  if (needsAttention) return { label: '处理异常', tone: 'crit' }
+  if (processing.availability === 'unknown') return { label: '状态未知', tone: 'neutral' }
+  if (processing.uploadPhase === 'Uploading') return { label: '上传中', tone: 'info' }
+  if (processing.uploadPhase === 'Conflict') return { label: '内容冲突', tone: 'warn' }
+  switch (processing.state) {
+    case 'Completed': return { label: '已同步', tone: 'ok' }
+    case 'Processing': return { label: '处理中', tone: 'info' }
+    case 'PartiallyCompleted': return { label: '部分完成', tone: 'info' }
+    case 'PendingProcessing': return { label: '待处理', tone: 'neutral' }
+    default: return { label: '状态未知', tone: 'neutral' }
+  }
+}
+
+function processingTags(processing: NoteLibraryProcessing): Array<{ key: string; label: string; tone: Tone }> {
+  if (processing.availability === 'unknown') {
+    return [{ key: 'unknown', label: '处理状态未知', tone: 'neutral' }]
+  }
+  return [
+    {
+      key: 'upload',
+      label: processing.uploadPhase === 'Uploaded' ? '上传完成'
+        : processing.uploadPhase === 'Uploading' ? '上传中'
+          : processing.uploadPhase === 'Conflict' ? '上传冲突' : '上传状态未知',
+      tone: processing.uploadPhase === 'Uploaded' ? 'ok'
+        : processing.uploadPhase === 'Conflict' ? 'warn' : 'neutral',
+    },
+    {
+      key: 'transcription',
+      label: chainStateLabel('转写', processing.transcriptionState),
+      tone: chainStateTone(processing.transcriptionState),
+    },
+    {
+      key: 'organization',
+      label: chainStateLabel('整理', processing.organizationState),
+      tone: chainStateTone(processing.organizationState),
+    },
+  ]
+}
+
+function chainStateLabel(prefix: '转写' | '整理', state: string): string {
+  const label = state === 'NotApplicable' ? '无需处理'
+    : state === 'WaitingForMaterial' ? '等待材料'
+      : state === 'WaitingForAsr' ? '等待转写'
+        : state === 'PendingStart' ? '待开始'
+          : state === 'Queued' ? '排队中'
+            : state === 'Running' ? '进行中'
+              : state === 'Succeeded' ? '已完成'
+                : state === 'NeedsAttention' ? '异常'
+                  : state === 'Stopped' ? '已停止' : '状态未知'
+  return `${prefix}：${label}`
+}
+
+function chainStateTone(state: string): Tone {
+  if (state === 'Succeeded') return 'ok'
+  if (state === 'NeedsAttention' || state === 'Stopped') return 'crit'
+  if (state === 'Running' || state === 'Queued') return 'info'
+  return 'neutral'
+}
+
+function recordingLabel(audio: NoteLibraryAudio): string {
+  if (audio.availability === 'none') return '无录音'
+  if (audio.availability === 'unknown') return '录音时长未知'
+  return `${audio.recordingCount} 段录音 · ${formatRecordingDuration(audio.totalDurationMilliseconds)}`
+}
+
+function formatRecordingDuration(milliseconds: number): string {
+  const totalSeconds = Math.round(milliseconds / 1000)
+  if (totalSeconds < 1) return '不足 1 秒'
+  if (totalSeconds < 60) return `${totalSeconds} 秒`
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  if (minutes < 60) return seconds ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分钟`
+  const hours = Math.floor(minutes / 60)
+  const rest = minutes % 60
+  return rest ? `${hours} 小时 ${rest} 分` : `${hours} 小时`
+}
+
+function formatNoteTime(value: string | null): string {
+  if (!value) return '未知'
+  const parsed = Date.parse(value)
+  return Number.isNaN(parsed) ? '未知' : formatTime(new Date(parsed).toISOString())
+}
+
+function taskTimeLabel(value: string | null): string {
+  return value ? formatNoteTime(value) : '尚无任务更新'
 }
 
 function errorText(error: unknown) {

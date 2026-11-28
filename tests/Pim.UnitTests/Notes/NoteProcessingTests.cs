@@ -140,6 +140,37 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
     }
 
     [Fact]
+    public async Task NativeNoteListProjectsCurrentVersionTaskStatesAndTaskTimes()
+    {
+        var owner = await OwnerAsync("native-list-status");
+        using var client = AuthRegistrationTestHost.Authed(host.Factory, owner.AccessToken);
+        _ = await ConfigureAsync(client, auto: false);
+        var material = await CompleteMaterialAsync(owner, client, withAudio: true);
+        var started = await Data<NoteProcessingStatusDto>(await client.PostAsJsonAsync(
+            Processing + "/start", new StartNoteProcessingRequest(material.NoteId,
+                material.VersionId)));
+
+        var page = await Data<NativeNotePageDto>(
+            await client.GetAsync("/api/v1/native-notes?offset=0&limit=20"));
+        var item = Assert.Single(page.Items);
+        Assert.Equal(material.NoteId, item.NoteId);
+        Assert.Equal(material.VersionId, item.CurrentVersionId);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1), item.CreatedAt);
+        Assert.Equal(1, item.Audio.RecordingCount);
+        Assert.Equal(160, item.Audio.TotalSamples);
+        Assert.Equal(10, item.Audio.TotalDurationMilliseconds);
+        Assert.Equal("Uploaded", item.Processing.UploadPhase);
+        Assert.Equal(material.CreatedAt, item.Processing.UploadCreatedAt);
+        Assert.Equal(started.State, item.Processing.State);
+        Assert.Equal(started.Asr.State, item.Processing.TranscriptionState);
+        Assert.Equal(started.Derived.State, item.Processing.OrganizationState);
+        var asr = await AsrTaskAsync(owner.UserId, started.Asr.TaskId!.Value);
+        var derived = await DerivedTaskAsync(owner.UserId, started.Derived.TaskId!.Value);
+        Assert.Equal(asr.UpdatedAt, item.Processing.TranscriptionUpdatedAt);
+        Assert.Equal(derived.UpdatedAt, item.Processing.OrganizationUpdatedAt);
+    }
+
+    [Fact]
     public async Task AutoEnabledCompletionCreatesBothChildrenOnce_WithoutCallingProviders()
     {
         var owner = await OwnerAsync("auto-on");

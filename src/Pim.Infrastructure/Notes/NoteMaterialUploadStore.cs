@@ -99,11 +99,49 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         return new(await DescribeAsync(userId, versionId, entry, ledger, files, ct), request.InputJson, request.ManifestJson);
     }
 
-    public async Task<NativeNotePageDto> ListNativeNotesAsync(Guid userId, int offset, int limit, CancellationToken ct = default)
+    public async Task<NativeNotePageDto> ListNativeNotesAsync(
+        Guid userId,
+        int offset,
+        int limit,
+        Func<Guid, Guid, Guid, CancellationToken, Task<NativeNoteProcessingSummaryDto>> processing,
+        CancellationToken ct = default)
+    {
+        var notes = await ListForProcessingAsync(userId, offset, limit, ct);
+        var items = new List<NativeNoteSummaryDto>(notes.Items.Count);
+        foreach (var item in notes.Items)
+        {
+            var status = await processing(userId, item.NoteId, item.VersionId, ct);
+            items.Add(new(item.NoteId, item.Title, item.VersionId, item.HasConflict,
+                item.CreatedAt, item.Audio, status));
+        }
+        return new(notes.Total, notes.Offset, items);
+    }
+
+    internal sealed record NativeNoteListEntry(
+        Guid NoteId,
+        string Title,
+        Guid VersionId,
+        bool HasConflict,
+        DateTimeOffset CreatedAt,
+        NativeNoteRecordingSummaryDto Audio);
+
+    internal sealed record NativeNoteListPage(
+        int Total,
+        int Offset,
+        IReadOnlyList<NativeNoteListEntry> Items);
+
+    internal async Task<NativeNoteListPage> ListForProcessingAsync(
+        Guid userId, int offset, int limit, CancellationToken ct = default)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        return await ReadListPageAsync(userId, offset, limit, ct);
+    }
+
+    private async Task<NativeNoteListPage> ReadListPageAsync(
+        Guid userId, int offset, int limit, CancellationToken ct)
     {
         if (offset < 0 || offset > _options.MaxVersionsPerUser || limit is < 1 or > 50)
             throw Invalid("笔记分页范围无效，单页最多50篇且起始位置不得超过账号版本上限");
-        await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
         var conflicts = ledger.Versions.Values.Where(item => item.Phase == "Conflict" || item.HasConflict)
@@ -116,12 +154,28 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
             .Select(item => (NoteId: item.Parsed, VersionId: item.Head.Value, Entry: ledger.Versions[Key(item.Head.Value)],
                 HasConflict: conflicts.Contains(item.Parsed)))
             .OrderByDescending(item => item.Entry.CreatedAt).ThenBy(item => item.NoteId).ToArray();
-        var page = new List<NativeNoteSummaryDto>();
+        var page = new List<NativeNoteListEntry>();
         foreach (var item in candidates.Skip(offset).Take(limit))
         {
             var request = await RequestAsync(userId, item.VersionId, ct);
             _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
-            page.Add(new(item.NoteId, ReadTitle(request.InputJson), item.VersionId, item.HasConflict));
+            using var input = JsonDocument.Parse(request.InputJson);
+            var note = input.RootElement.GetProperty("note");
+            var title = note.GetProperty("title").GetString() ?? "";
+            if (title.Length > 500) throw new InvalidDataException("Invalid native note title metadata");
+            var createdAtMillis = note.GetProperty("createdAtMillis").GetInt64();
+            if (createdAtMillis is < 0 or > 253_402_300_799_999)
+                throw new InvalidDataException("Invalid native note creation time metadata");
+            var createdAt = DateTimeOffset.FromUnixTimeMilliseconds(createdAtMillis);
+            var recordings = input.RootElement.GetProperty("recordings");
+            var totalSamples = recordings.EnumerateArray().Sum(recording =>
+                recording.GetProperty("chunks").EnumerateArray().Sum(chunk => chunk.GetProperty("samples").GetInt64()));
+            var audio = new NativeNoteRecordingSummaryDto(
+                recordings.GetArrayLength(),
+                totalSamples,
+                NoteAsrPlan.SampleRate,
+                totalSamples * 1000L / NoteAsrPlan.SampleRate);
+            page.Add(new(item.NoteId, title, item.VersionId, item.HasConflict, createdAt, audio));
         }
         return new(candidates.Length, offset, page);
     }

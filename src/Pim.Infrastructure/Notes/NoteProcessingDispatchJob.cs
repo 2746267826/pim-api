@@ -36,10 +36,10 @@ public sealed class NoteProcessingDispatchJob(
             {
                 for (var offset = 0; ; offset += PageSize)
                 {
-                    var page = await materials.ListNativeNotesAsync(owner, offset, PageSize, ct);
+                    var page = await materials.ListForProcessingAsync(owner, offset, PageSize, ct);
                     foreach (var note in page.Items)
                         _ = await processing.TryAutoStartAfterCompletionAsync(
-                            owner, note.CurrentVersionId, ct);
+                            owner, note.VersionId, ct);
                     if (offset + page.Items.Count >= page.Total) break;
                 }
             }
