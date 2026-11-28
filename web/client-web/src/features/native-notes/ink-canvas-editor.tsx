@@ -526,7 +526,14 @@ export function InkCanvasEditor({
     if (!previous) return
     if (undoStack.length) setUndoStack((current) => current.slice(0, -1))
     else setInitialUndo(null)
+    const current = inkRef.current
     commitInk(previous)
+    if (previous.width !== current.width || previous.height !== current.height) {
+      if (viewBox.x === 0 && viewBox.y === 0 &&
+          viewBox.width === current.width && viewBox.height === current.height) {
+        setViewBox({ x: 0, y: 0, width: previous.width, height: previous.height })
+      }
+    }
     onDirty?.()
   }
 
