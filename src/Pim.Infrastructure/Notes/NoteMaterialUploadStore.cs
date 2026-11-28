@@ -179,16 +179,27 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
             throw Conflict("当前材料版本已变化或来源不是当前完整版本，请重新读取后再编辑");
         var source = await RequestAsync(userId, sourceVersionId, ct);
         var sourceFiles = NoteMaterialManifestValidator.Validate(source, ReadLimits);
+        using var sourceInput = JsonDocument.Parse(source.InputJson);
+        var sourceInkBlockIds = sourceInput.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray()
+            .Where(block => block.GetProperty("kind").GetString() == "ink")
+            .Select(block => block.GetProperty("id").GetString()!)
+            .ToHashSet(StringComparer.Ordinal);
         var sourceByPath = sourceFiles.Select((file, index) => (File: file, Index: index))
             .ToDictionary(item => item.File.Path, StringComparer.Ordinal);
         foreach (var sourceFile in sourceFiles.Where(file => file.Kind is "AudioChunk" or "RecordingManifest" or "Photo" or "InkPreview"))
         {
-            if (!files.Any(file => file.Path == sourceFile.Path && file.Kind == sourceFile.Kind &&
+            var preserved = files.Any(file => file.Path == sourceFile.Path && file.Kind == sourceFile.Kind &&
                     file.Sha256 == sourceFile.Sha256 && file.SizeBytes == sourceFile.SizeBytes &&
                     file.RecordingId == sourceFile.RecordingId && file.Segment == sourceFile.Segment &&
                     file.ChunkIndex == sourceFile.ChunkIndex && file.Samples == sourceFile.Samples &&
-                    file.BlockId == sourceFile.BlockId && file.AudioFormat == sourceFile.AudioFormat))
-                throw Invalid("续写材料必须完整保留原版本的音频、照片与手写预览；请从当前版本重新载入原稿");
+                    file.BlockId == sourceFile.BlockId && file.AudioFormat == sourceFile.AudioFormat);
+            if (preserved) continue;
+            if (sourceFile.Kind == "InkPreview" && sourceFile.BlockId is { } blockId &&
+                sourceInkBlockIds.Contains(blockId) &&
+                files.Any(file => file.Kind == "InkPreview" && file.BlockId == blockId))
+                continue;
+            throw Invalid("续写材料必须完整保留原版本的音频、照片与手写预览；请从当前版本重新载入原稿");
         }
         var key = Key(request.VersionId);
         if (!ledger.Versions.TryGetValue(key, out var targetEntry))

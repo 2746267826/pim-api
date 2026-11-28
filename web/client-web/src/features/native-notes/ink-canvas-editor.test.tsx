@@ -101,6 +101,51 @@ async function clickSave() {
   await userEvent.click(screen.getByRole('button', { name: '保存手写' }))
 }
 
+function dragResizeHandle(
+  pointerId: number,
+  dx: number,
+  dy: number,
+  pointerType = 'mouse',
+) {
+  const handle = screen.getByRole('button', { name: '调整手写卡片尺寸' })
+  fireEvent.pointerDown(handle, {
+    pointerId,
+    pointerType,
+    isPrimary: true,
+    button: 0,
+    buttons: 1,
+    clientX: 300,
+    clientY: 220,
+  })
+  fireEvent.pointerMove(handle, {
+    pointerId,
+    pointerType,
+    isPrimary: true,
+    button: 0,
+    buttons: 1,
+    clientX: 300 + dx / 2,
+    clientY: 220 + dy / 2,
+  })
+  fireEvent.pointerMove(handle, {
+    pointerId,
+    pointerType,
+    isPrimary: true,
+    button: 0,
+    buttons: 1,
+    clientX: 300 + dx,
+    clientY: 220 + dy,
+  })
+  fireEvent.pointerUp(handle, {
+    pointerId,
+    pointerType,
+    isPrimary: true,
+    button: 0,
+    buttons: 0,
+    clientX: 300 + dx,
+    clientY: 220 + dy,
+  })
+}
+
 describe('InkCanvasEditor', () => {
   it('records schema-v1 coordinates and pressure and creates a PNG preview', async () => {
     stubPngCanvas()
@@ -567,6 +612,145 @@ describe('InkCanvasEditor', () => {
     expect(onPendingChange).not.toHaveBeenCalled()
   })
 
+  it.each(['mouse', 'touch', 'pen'] as const)(
+    'resizes only the paper with a %s drag and restores one undo step',
+    async (pointerType) => {
+      const onDirty = vi.fn()
+      const onPendingChange = vi.fn()
+      const initialInk = {
+        width: 320,
+        height: 240,
+        strokeIds: [STROKE_1],
+        strokeStyles: [{ color: RED, width: 6, platformStyle: { keep: true } }],
+        strokes: [{
+          color: RED,
+          width: 6,
+          points: [{ x: 40, y: 50, pressure: 0.4 }, { x: 120, y: 130, pressure: 0.8 }],
+        }],
+        platformExtension: { keep: true },
+      }
+      render(<InkCanvasEditor
+        initialInk={initialInk}
+        onCancel={vi.fn()}
+        onSave={vi.fn()}
+        onDirty={onDirty}
+        onPendingChange={onPendingChange}
+      />)
+      const canvas = screen.getByTestId('ink-canvas')
+      const pathBefore = canvas.querySelector('path')?.getAttribute('d')
+
+      dragResizeHandle(51, 120, 100, pointerType)
+
+      expect(canvas.getAttribute('viewBox')).toBe('0 0 440 340')
+      expect(screen.getByTestId('ink-size').textContent).toBe('宽 440 × 高 340')
+      expect(screen.getByTestId('ink-canvas-frame').style.width).toBe('440px')
+      expect(screen.getByTestId('ink-canvas-frame').style.aspectRatio).toBe('440 / 340')
+      expect(canvas.querySelector('path')?.getAttribute('d')).toBe(pathBefore)
+      expect(canvas.querySelector('path')?.getAttribute('stroke')).toBe(RED)
+      expect(canvas.querySelector('path')?.getAttribute('stroke-width')).toBe('6')
+      expect(onPendingChange.mock.calls).toEqual([[true], [false]])
+      expect(onDirty).toHaveBeenCalledOnce()
+
+      await userEvent.click(screen.getByRole('button', { name: '撤销最近一笔' }))
+      expect(canvas.getAttribute('viewBox')).toBe('0 0 320 240')
+      expect(screen.getByTestId('ink-size').textContent).toBe('宽 320 × 高 240')
+      expect(screen.getByTestId('ink-canvas-frame').style.width).toBe('320px')
+      expect(screen.getByTestId('ink-canvas-frame').style.aspectRatio).toBe('320 / 240')
+      expect((screen.getByRole('button', { name: '撤销最近一笔' }) as HTMLButtonElement).disabled).toBe(true)
+      expect(canvas.querySelector('path')?.getAttribute('d')).toBe(pathBefore)
+    },
+  )
+
+  it('clamps inward resizing to the complete stroke width plus a 12-unit gutter and persists on reopen', async () => {
+    stubPngCanvas()
+    const onSave = vi.fn()
+    const initialInk = {
+      width: 560,
+      height: 300,
+      strokeIds: [STROKE_1],
+      strokeStyles: [{ color: GREEN, width: 6, platformStyle: { keep: true } }],
+      strokes: [{
+        color: GREEN,
+        width: 6,
+        points: [{ x: 20, y: 30, pressure: 0.3 }, { x: 300, y: 200, pressure: 0.9 }],
+      }],
+      platformExtension: { source: 'android-v1' },
+    }
+    const first = render(<InkCanvasEditor initialInk={initialInk} onCancel={vi.fn()} onSave={onSave} />)
+
+    dragResizeHandle(52, -1000, -1000, 'touch')
+    expect(screen.getByTestId('ink-size').textContent).toBe('宽 315 × 高 215')
+    await clickSave()
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce())
+    const [saved] = onSave.mock.calls[0] as [InkDocument, Uint8Array]
+    expect(saved).toMatchObject({
+      width: 315,
+      height: 215,
+      platformExtension: { source: 'android-v1' },
+      strokeIds: [STROKE_1],
+      strokeStyles: [{ color: GREEN, width: 6, platformStyle: { keep: true } }],
+    })
+    expect(saved.strokes[0]).toMatchObject({
+      color: GREEN,
+      width: 6,
+      points: [{ x: 20, y: 30, pressure: 0.3 }, { x: 300, y: 200, pressure: 0.9 }],
+    })
+
+    first.unmount()
+    const reopenedSave = vi.fn()
+    render(<InkCanvasEditor initialInk={saved} onCancel={vi.fn()} onSave={reopenedSave} />)
+    expect(screen.getByTestId('ink-canvas').getAttribute('viewBox')).toBe('0 0 315 215')
+    expect(screen.getByTestId('ink-size').textContent).toBe('宽 315 × 高 215')
+    expect(screen.getByTestId('ink-canvas-frame').style.width).toBe('315px')
+    expect(screen.getByTestId('ink-canvas-frame').style.aspectRatio).toBe('315 / 215')
+    await clickSave()
+    await waitFor(() => expect(reopenedSave).toHaveBeenCalledOnce())
+    const [reopened] = reopenedSave.mock.calls[0] as [InkDocument, Uint8Array]
+    expect(reopened).toEqual(saved)
+  })
+
+  it('restores the starting size without a dirty change when resize is cancelled', async () => {
+    const onDirty = vi.fn()
+    const onPendingChange = vi.fn()
+    const onSave = vi.fn()
+    stubPngCanvas()
+    render(<InkCanvasEditor
+      onCancel={vi.fn()}
+      onSave={onSave}
+      onDirty={onDirty}
+      onPendingChange={onPendingChange}
+    />)
+    const handle = screen.getByRole('button', { name: '调整手写卡片尺寸' })
+    fireEvent.pointerDown(handle, {
+      pointerId: 53, pointerType: 'pen', isPrimary: true, button: 0, buttons: 1, clientX: 300, clientY: 220,
+    })
+    fireEvent.pointerMove(handle, {
+      pointerId: 53, pointerType: 'pen', isPrimary: true, button: 0, buttons: 1, clientX: 390, clientY: 300,
+    })
+    expect(screen.getByTestId('ink-size').textContent).toBe('宽 410 × 高 320')
+    fireEvent.pointerCancel(handle, {
+      pointerId: 53, pointerType: 'pen', isPrimary: true, button: 0, buttons: 0,
+    })
+
+    expect(screen.getByTestId('ink-size').textContent).toBe('宽 320 × 高 240')
+    expect(screen.getByTestId('ink-canvas').getAttribute('viewBox')).toBe('0 0 320 240')
+    expect(onPendingChange.mock.calls).toEqual([[true], [false]])
+    expect(onDirty).not.toHaveBeenCalled()
+    await clickSave()
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce())
+    const [ink] = onSave.mock.calls[0] as [InkDocument, Uint8Array]
+    expect(ink).toMatchObject({ width: 320, height: 240 })
+  })
+
+  it('clamps outward resizing to the schema-v1 maximum', () => {
+    render(<InkCanvasEditor onCancel={vi.fn()} onSave={vi.fn()} />)
+
+    dragResizeHandle(54, 5000, 5000, 'mouse')
+
+    expect(screen.getByTestId('ink-size').textContent).toBe('宽 2048 × 高 4096')
+    expect(screen.getByTestId('ink-canvas').getAttribute('viewBox')).toBe('0 0 2048 4096')
+  })
+
   it('refuses an invalid stroke identity snapshot instead of rewriting it', () => {
     const onSave = vi.fn()
     render(<InkCanvasEditor
@@ -614,6 +798,7 @@ describe('InkCanvasEditor', () => {
     expect((screen.getByRole('button', { name: '撤销最近一笔' }) as HTMLButtonElement).disabled).toBe(true)
     expect((screen.getByRole('button', { name: '清空手写卡片' }) as HTMLButtonElement).disabled).toBe(true)
     expect((screen.getByRole('button', { name: '取消' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '调整手写卡片尺寸' }) as HTMLButtonElement).disabled).toBe(true)
 
     rerender(<InkCanvasEditor onCancel={onCancel} onSave={onSave} onDirty={onDirty} />)
     const activeCanvas = screen.getByTestId('ink-canvas')
@@ -623,6 +808,7 @@ describe('InkCanvasEditor', () => {
     expect((screen.getByRole('button', { name: '撤销最近一笔' }) as HTMLButtonElement).disabled).toBe(true)
     expect((screen.getByRole('button', { name: '清空手写卡片' }) as HTMLButtonElement).disabled).toBe(true)
     expect((screen.getByRole('button', { name: '取消' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '调整手写卡片尺寸' }) as HTMLButtonElement).disabled).toBe(true)
     expect(onSave).not.toHaveBeenCalled()
     expect(onDirty).toHaveBeenCalledOnce()
     expect(onCancel).not.toHaveBeenCalled()
