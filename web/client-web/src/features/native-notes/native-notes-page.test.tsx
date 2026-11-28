@@ -1509,6 +1509,11 @@ describe('NativeNotesPage', () => {
 
     let releaseOther!: (value: { total: number; offset: number; items: typeof source[] }) => void
     nativeApi.notes.mockReturnValueOnce(new Promise((resolve) => { releaseOther = resolve }))
+    nativeApi.notes.mockResolvedValue({
+      total: 1,
+      offset: 0,
+      items: [{ ...source, noteId: '99999999-9999-4999-8999-999999999999', title: '另一账号的笔记' }],
+    })
     authState.userId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
     const nextRouter = createMemoryRouter([{
       path: '/native-notes',
