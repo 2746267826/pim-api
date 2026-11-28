@@ -1507,28 +1507,39 @@ describe('NativeNotesPage', () => {
     const origin = window.location.origin
     expect(client.getQueryData(['native-notes', oldOwner, origin, 'notes'])).toBeTruthy()
 
+    let releaseOther!: (value: { total: number; offset: number; items: typeof source[] }) => void
+    nativeApi.notes.mockReturnValueOnce(new Promise((resolve) => { releaseOther = resolve }))
     authState.userId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
-    nativeApi.notes.mockResolvedValue({
-      total: 1,
-      offset: 0,
-      items: [{ ...source, noteId: '99999999-9999-4999-8999-999999999999', title: '另一账号的笔记' }],
-    })
     const nextRouter = createMemoryRouter([{
       path: '/native-notes',
       element: <QueryClientProvider client={client}><NativeNotesPage /></QueryClientProvider>,
     }], { initialEntries: ['/native-notes'] })
     view.rerender(<RouterProvider router={nextRouter} />)
+
+    expect(await screen.findByRole('status', { name: '正在读取笔记库' })).toBeTruthy()
+    expect(screen.queryByText('课堂笔记')).toBeNull()
+    releaseOther({
+      total: 1,
+      offset: 0,
+      items: [{ ...source, noteId: '99999999-9999-4999-8999-999999999999', title: '另一账号的笔记' }],
+    })
     expect(await screen.findByText('另一账号的笔记')).toBeTruthy()
-    expect(client.getQueryData(['native-notes', oldOwner, origin, 'notes'])).toBeTruthy()
-    expect(client.getQueryData(['native-notes', authState.userId, origin, 'notes'])).toBeTruthy()
+    expect(client.getQueryData<{ pages: Array<{ items: Array<{ title: string }> }> }>([
+      'native-notes',
+      authState.userId,
+      origin,
+      'notes',
+    ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记')
 
     setApiBase('https://other-server.synthetic.invalid')
-    await waitFor(() => expect(client.getQueryData([
+    await waitFor(() => expect(client.getQueryData<{
+      pages: Array<{ items: Array<{ title: string }> }>
+    }>([
       'native-notes',
       authState.userId,
       'https://other-server.synthetic.invalid',
       'notes',
-    ])).toBeTruthy())
+    ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记'))
     expect(nativeApi.notes).toHaveBeenCalledTimes(3)
   })
 })
