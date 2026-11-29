@@ -371,6 +371,8 @@ describe('GlobalSearchPage', () => {
     await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
     expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
     expect(screen.getByText('已加载 20 / 27 条')).toBeTruthy()
+    await waitFor(() => expect(screen.getByTestId('location').textContent)
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&page=2'))
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
 
