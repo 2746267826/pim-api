@@ -119,5 +119,6 @@ networks:
     driver: bridge
     ipam:
       config:
-        # 固定网段让 API 能推导默认网关；改这里会同步改变可信代理的默认边界。
+        # 固定网段便于把宿主机反代来源写成稳定的 PIM_TRUSTED_PROXIES（默认 172.31.240.1/32）；
+        # API 不再从网段推导代理，改网段时必须同步修改 PIM_TRUSTED_PROXIES。
         - subnet: ${PIM_NETWORK_SUBNET:-172.31.240.0/24}

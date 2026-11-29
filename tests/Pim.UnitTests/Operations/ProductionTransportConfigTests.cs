@@ -50,6 +50,17 @@ public class ProductionTransportConfigTests
     }
 
     [Fact]
+    public void DevCompose_ProductionEnvironmentHasExplicitTrustedProxy()
+    {
+        // docker-compose.yml 以 Production 环境启动，ForwardedHeadersConfigurator
+        // 会 fail-closed 要求显式可信代理；缺少该项时本地开发栈无法启动。
+        var compose = RepoFile("docker-compose.yml");
+
+        Assert.Contains("ASPNETCORE_ENVIRONMENT=Production", compose);
+        Assert.Contains("PIM_TRUSTED_PROXIES=", compose);
+    }
+
+    [Fact]
     public void Prometheus_ProdScrapesMetricsOverHttpWithOpsKey()
     {
         var prometheus = RepoFile("deploy", "prometheus", "prometheus.prod.yml");
