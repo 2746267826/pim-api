@@ -1,5 +1,8 @@
 using Pim.Api.Services;
 using Pim.Core.Common;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Hosting;
+using Npgsql;
 
 namespace Pim.Api.Endpoints;
 
@@ -24,12 +27,16 @@ public static class VersionEndpoints
 {
     public const string MobileItemResultsV1 = "mobileItemResultsV1";
     public const string AndroidEmbedV1 = "androidEmbedV1";
+    public const string B10EnvironmentHeader = "X-PIM-B10-Environment";
+    public const string B10DatabaseHeader = "X-PIM-B10-Database";
     public static IReadOnlyList<string> Capabilities { get; } = [MobileItemResultsV1, AndroidEmbedV1];
 
     public static IEndpointRouteBuilder MapVersionEndpoints(this IEndpointRouteBuilder endpoints)
     {
-        endpoints.MapGet("/api/version", (GitHubReleaseService gh, WebVersionProvider web) =>
+        endpoints.MapGet("/api/version", (HttpContext context, IHostEnvironment environment,
+            IConfiguration configuration, GitHubReleaseService gh, WebVersionProvider web) =>
         {
+            AddB10TestDiagnostics(context, environment, configuration);
             var version = typeof(Program).Assembly
                 .GetCustomAttributes(false)
                 .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
@@ -53,5 +60,32 @@ public static class VersionEndpoints
         .Produces<ApiVersionResponse>(200)
         .Produces<ApiResponse<string>>(500);
         return endpoints;
+    }
+
+    private static void AddB10TestDiagnostics(
+        HttpContext context,
+        IHostEnvironment environment,
+        IConfiguration configuration)
+    {
+        if (!environment.IsEnvironment("Test") ||
+            !bool.TryParse(configuration["PIM_B10_QA_DIAGNOSTICS"], out var enabled) || !enabled)
+            return;
+
+        var connectionString = configuration.GetConnectionString("DefaultConnection");
+        if (string.IsNullOrWhiteSpace(connectionString)) return;
+
+        string databaseName;
+        try
+        {
+            databaseName = new NpgsqlConnectionStringBuilder(connectionString).Database;
+        }
+        catch (ArgumentException)
+        {
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(databaseName)) return;
+
+        context.Response.Headers[B10EnvironmentHeader] = environment.EnvironmentName;
+        context.Response.Headers[B10DatabaseHeader] = databaseName;
     }
 }

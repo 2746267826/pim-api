@@ -5,41 +5,69 @@
  * 不使用页面内 mock；仅对单次 complete 请求注入 503 以验证失败重试。
  *
  * 必需环境变量：
- *   PIM_WEB_BASE       例如 http://127.0.0.1:3321
+ *   PIM_WEB_BASE       必须是 http loopback:3321 根地址，例如 http://127.0.0.1:3321
+ *   PIM_API_TARGET     启动 Vite 时使用的隔离 API 根地址，例如 http://127.0.0.1:58463；
+ *                      必须是另一个显式端口的 http loopback 根地址，且不能命中保留端口
+ *   PIM_B10_DATABASE_NAME  API 必须实际连接的 pim_b10_* 隔离库名
  *   PIM_B10_USER       隔离测试账号
  *   PIM_B10_PASS       隔离测试账号密码
+ * API 同时必须设置 ASPNETCORE_ENVIRONMENT=Test 和 PIM_B10_QA_DIAGNOSTICS=true；
+ * /api/version 只会在这个显式 Test opt-in 下返回实际环境与数据库名。
  * 可选：
  *   PIM_PLAYWRIGHT_CHROMIUM   Chromium 可执行文件
  *   PIM_EVIDENCE_DIR          截图与 report.json 输出目录
+ *
+ * 报告只有在“全部步骤通过 + 唯一注入失败被观测 + 无其它浏览器错误 + 工作树干净 +
+ * head 为完整 SHA”时才记 PASS；否则一律 FAIL，避免把旧证据或脏工作树冒充当前 head。
  */
 import { createHash, randomFillSync } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { deflateSync } from 'node:zlib'
+import {
+  QA_B10_BEGIN_PATH,
+  QA_B10_CLONE_PATH,
+  QA_B10_DATABASE_HEADER,
+  QA_B10_ENVIRONMENT_HEADER,
+  QA_B10_EXPECTED_CONSOLE_ERROR,
+  assertProxyMatchesApi,
+  evaluateDiagnostics,
+  parseIsolatedTargets,
+  validateRetryEvidence,
+} from './qa-b10-evidence.mjs'
 
-const BASE = (process.env.PIM_WEB_BASE ?? '').replace(/\/+$/, '')
+const envFile = path.resolve(process.cwd(), '.env')
+if (existsSync(envFile) && typeof process.loadEnvFile === 'function') process.loadEnvFile(envFile)
+
 const USER = process.env.PIM_B10_USER ?? ''
 const PASS = process.env.PIM_B10_PASS ?? ''
-const OUT = process.env.PIM_EVIDENCE_DIR ?? '/tmp/pim-b10-real-api-evidence'
+const requestedOut = process.env.PIM_EVIDENCE_DIR ?? '/tmp/pim-b10-real-api-evidence'
 const DRAFT_PREFIX = 'pim.nativeNoteDraft.v1'
 const STAMP = Date.now().toString(36)
 const TITLE = `B10 真实浏览器 ${STAMP}`
 
-if (!BASE || !USER || !PASS) {
-  throw new Error('需要 PIM_WEB_BASE、PIM_B10_USER、PIM_B10_PASS；脚本只允许连接隔离测试环境')
+if (!USER || !PASS) {
+  throw new Error('需要 PIM_B10_USER、PIM_B10_PASS；脚本只允许连接隔离测试环境')
 }
 
-const baseUrl = new URL(BASE)
-const baseHost = baseUrl.hostname.replace(/^\[|\]$/g, '')
-const basePort = baseUrl.port || (baseUrl.protocol === 'http:' ? '80' : '443')
-if (
-  baseUrl.protocol !== 'http:' ||
-  !['127.0.0.1', 'localhost', '::1'].includes(baseHost) ||
-  basePort !== '3321' ||
-  baseUrl.href !== `${baseUrl.origin}/`
-) {
-  throw new Error(`拒绝非隔离 B10 Vite 地址 ${BASE}；仅允许 http loopback:3321`)
+const targets = parseIsolatedTargets(process.env)
+const BASE = targets.webBase
+const API_TARGET = targets.apiTarget
+const EXPECTED_DATABASE_NAME = targets.expectedDatabaseName
+
+function gitOutput(args) {
+  const result = spawnSync('git', args, { encoding: 'utf8' })
+  if (result.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr ?? ''}`)
+  return (result.stdout ?? '').trim()
+}
+
+const repositoryRoot = gitOutput(['rev-parse', '--show-toplevel'])
+const OUT = path.resolve(requestedOut)
+const relativeOut = path.relative(repositoryRoot, OUT)
+if (relativeOut === '' || (!relativeOut.startsWith(`..${path.sep}`) && relativeOut !== '..' && !path.isAbsolute(relativeOut))) {
+  throw new Error(`PIM_EVIDENCE_DIR 必须位于仓库之外：${OUT}`)
 }
 
 mkdirSync(OUT, { recursive: true })
@@ -47,9 +75,14 @@ mkdirSync(OUT, { recursive: true })
 const startedAt = new Date().toISOString()
 const steps = []
 const consoleErrors = []
+const pageErrors = []
 const resourceFailures = []
+const failedRequests = []
 const injectedFailures = []
-const expectedConsoleErrorText = 'Failed to load resource: the server responded with a status of 503 (Service Unavailable)'
+let apiVersion = null
+let proxyVersion = null
+let apiRuntime = null
+let proxyRuntime = null
 
 function requestBodyDigest(body) {
   return {
@@ -58,13 +91,13 @@ function requestBodyDigest(body) {
   }
 }
 
-function gitOutput(args) {
-  const result = spawnSync('git', args, { encoding: 'utf8' })
-  return (result.stdout ?? '').trim()
-}
-
 const head = gitOutput(['rev-parse', 'HEAD'])
-const worktreeStatus = gitOutput(['status', '--porcelain'])
+const branch = gitOutput(['rev-parse', '--abbrev-ref', 'HEAD'])
+let worktreeStatus = gitOutput(['status', '--porcelain'])
+let headAtFinish = head
+const scriptSha256 = createHash('sha256')
+  .update(readFileSync(fileURLToPath(import.meta.url)))
+  .digest('hex')
 
 function assert(condition, message) {
   if (!condition) throw new Error(message)
@@ -139,15 +172,22 @@ function wirePage(page) {
   page.on('console', (message) => {
     if (message.type() === 'error') consoleErrors.push(message.text())
   })
-  page.on('pageerror', (error) => consoleErrors.push(String(error)))
+  page.on('pageerror', (error) => pageErrors.push(String(error)))
   page.on('response', (response) => {
-    if (response.status() >= 500) {
+    if (response.status() >= 400) {
       resourceFailures.push({
         status: response.status(),
         method: response.request().method(),
         path: new URL(response.url()).pathname,
       })
     }
+  })
+  page.on('requestfailed', (request) => {
+    failedRequests.push({
+      method: request.method(),
+      path: new URL(request.url()).pathname,
+      errorText: request.failure()?.errorText ?? 'unknown request failure',
+    })
   })
   return page
 }
@@ -156,6 +196,29 @@ async function screenshot(page, name) {
   const file = path.join(OUT, `${name}.png`)
   await page.screenshot({ path: file, fullPage: false })
   return file
+}
+
+async function versionAt(origin, label) {
+  let response
+  try {
+    response = await fetch(`${origin}/api/version`, { signal: AbortSignal.timeout(10_000) })
+  } catch (error) {
+    throw new Error(`读取 ${label} ${origin}/api/version 失败：${error?.message ?? error}`)
+  }
+  assert(response.ok, `读取 ${label} ${origin}/api/version 失败：HTTP ${response.status}`)
+  try {
+    return {
+      body: await response.json(),
+      runtime: {
+        environment: response.headers.get(QA_B10_ENVIRONMENT_HEADER),
+        databaseName: response.headers.get(QA_B10_DATABASE_HEADER),
+      },
+    }
+  } catch {
+    throw new Error(
+      `${label} ${origin}/api/version 没有返回 JSON；Vite 可能没有把 /api 代理到 PIM_API_TARGET`,
+    )
+  }
 }
 
 async function login(page) {
@@ -242,16 +305,36 @@ async function drawInk(page) {
   await page.getByAltText(/手写卡片/).first().waitFor({ timeout: 10_000 })
 }
 
-const { chromium } = await import('playwright')
-const browser = await chromium.launch({
-  ...(process.env.PIM_PLAYWRIGHT_CHROMIUM ? { executablePath: process.env.PIM_PLAYWRIGHT_CHROMIUM } : {}),
-  args: ['--no-sandbox'],
-})
+let browser = null
 let reportWritten = false
 
 try {
+  assert(/^[0-9a-f]{40}$/.test(head), '当前 HEAD 不是完整 Git SHA')
+  assert(worktreeStatus === '', `验收开始前工作树必须干净：${worktreeStatus}`)
+  const { chromium } = await import('playwright')
+  browser = await chromium.launch({
+    ...(process.env.PIM_PLAYWRIGHT_CHROMIUM ? { executablePath: process.env.PIM_PLAYWRIGHT_CHROMIUM } : {}),
+    args: ['--no-sandbox'],
+  })
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, acceptDownloads: true })
   const page = wirePage(await context.newPage())
+
+  await step('verify-isolated-api-through-vite-proxy', async () => {
+    const direct = await versionAt(API_TARGET, 'PIM_API_TARGET')
+    const proxied = await versionAt(BASE, 'PIM_WEB_BASE 代理')
+    const checked = assertProxyMatchesApi(direct, proxied, API_TARGET, EXPECTED_DATABASE_NAME)
+    apiVersion = checked.apiVersion
+    proxyVersion = checked.proxyVersion
+    apiRuntime = checked.apiRuntime
+    proxyRuntime = checked.proxyRuntime
+    return {
+      apiTarget: API_TARGET,
+      version: direct.body.version,
+      capabilities: direct.body.capabilities,
+      runtime: checked.apiRuntime,
+    }
+  })
+
   await login(page)
   await openNotes(page)
 
@@ -338,6 +421,8 @@ try {
     assert((await page.getByLabel('正文块 1').inputValue()) === draftBody, '刷新后正文未恢复')
     await page.getByAltText(/正文照片/).first().waitFor({ timeout: 10_000 })
     await page.getByAltText(/手写卡片/).first().waitFor({ timeout: 10_000 })
+    assert(await page.getByText(/新附件.*(?:未写入本机草稿|超过本机存储范围)/).count() === 0,
+      '恢复后错误提示新照片或手写未写入本机草稿')
     assert(await page.getByText('有未保存更改').count() > 0, '恢复草稿后未标记未保存')
     const reloadShot = await screenshot(page, '03-reload-photo-ink-restored')
 
@@ -393,6 +478,21 @@ try {
     await retryPage.getByLabel('正文块 1').fill('第一次完成请求失败，草稿必须保留。')
     await waitDraftContains(retryPage, retryKey, failedTitle)
 
+    const intentRequests = []
+    retryPage.on('request', (request) => {
+      if (request.method() !== 'POST') return
+      const pathname = new URL(request.url()).pathname
+      const isBegin = pathname === QA_B10_BEGIN_PATH
+      const isClone = QA_B10_CLONE_PATH.test(pathname)
+      if (!isBegin && !isClone) return
+      const body = request.postData() ?? ''
+      intentRequests.push({
+        method: request.method(),
+        path: pathname,
+        body: { text: body, ...requestBodyDigest(body) },
+      })
+    })
+
     let failNext = true
     const completeRequests = []
     await retryPage.route('**/api/v1/native-notes/versions/*/complete', async (route) => {
@@ -400,7 +500,7 @@ try {
       completeRequests.push({
         method: route.request().method(),
         path: new URL(route.request().url()).pathname,
-        body: requestBodyDigest(body),
+        body: { text: body, ...requestBodyDigest(body) },
       })
       if (!failNext) return route.continue()
       failNext = false
@@ -408,6 +508,7 @@ try {
         status: 503,
         method: 'POST',
         path: new URL(route.request().url()).pathname,
+        requestIndex: completeRequests.length - 1,
       })
       await route.fulfill({
         status: 503,
@@ -426,10 +527,7 @@ try {
 
     await retryPage.getByRole('button', { name: '重试同一提交' }).click()
     await waitDraftGone(retryPage, retryKey)
-    assert(completeRequests.length === 2, `预期同一提交发送两次，实际收到 ${completeRequests.length} 次 complete`)
-    assert(completeRequests.every((request) => request.method === 'POST'), '完成请求方法不是 POST')
-    assert(completeRequests[0].path === completeRequests[1].path, '失败重试创建了不同的材料版本')
-    assert(completeRequests[0].body.sha256 === completeRequests[1].body.sha256, '失败重试改变了同一提交的请求体')
+    const retryEvidence = validateRetryEvidence({ intentRequests, completeRequests, injectedFailures })
     await retryPage.reload({ waitUntil: 'domcontentloaded' })
     await retryPage.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
     assert((await retryPage.getByLabel('笔记标题', { exact: true }).inputValue()) === failedTitle, '重试成功后服务器未回读标题')
@@ -438,8 +536,7 @@ try {
     return {
       failedShot,
       retriedShot,
-      completeRequests: completeRequests.map(({ method, path, body }) => ({ method, path, body })),
-      sameSubmission: true,
+      ...retryEvidence,
     }
   })
 
@@ -492,46 +589,43 @@ try {
     return { degradedShot, receiptShot, followUpShot, photoBytes: bigPng.length }
   })
 
-  const remainingInjectedFailures = [...injectedFailures]
-  const unexpectedResourceFailures = resourceFailures.filter((failure) => {
-    const expectedIndex = remainingInjectedFailures.findIndex((injected) =>
-      injected.status === failure.status &&
-      injected.method === failure.method &&
-      injected.path === failure.path)
-    if (expectedIndex < 0) return true
-    remainingInjectedFailures.splice(expectedIndex, 1)
-    return false
+  worktreeStatus = gitOutput(['status', '--porcelain'])
+  headAtFinish = gitOutput(['rev-parse', 'HEAD'])
+  const diagnostics = evaluateDiagnostics({
+    steps,
+    injectedFailures,
+    consoleErrors,
+    pageErrors,
+    failedRequests,
+    resourceFailures,
+    expectedConsoleErrorText: QA_B10_EXPECTED_CONSOLE_ERROR,
+    worktreeStatus,
+    head,
+    headAtFinish,
   })
-  let expectedConsoleErrors = injectedFailures.length
-  const unexpectedConsoleErrors = consoleErrors.filter((message) => {
-    if (expectedConsoleErrors > 0 && message === expectedConsoleErrorText) {
-      expectedConsoleErrors -= 1
-      return false
-    }
-    return true
-  })
-  const diagnostics = {
-    unexpectedConsoleErrors,
-    unexpectedResourceFailures,
-    unmatchedInjectedFailures: remainingInjectedFailures,
-  }
-  const passed = steps.every((item) => item.status === 'PASS') &&
-    injectedFailures.length === 1 &&
-    unexpectedConsoleErrors.length === 0 &&
-    unexpectedResourceFailures.length === 0 &&
-    remainingInjectedFailures.length === 0
+  const passed = diagnostics.passed
   writeFileSync(path.join(OUT, 'report.json'), JSON.stringify({
     status: passed ? 'PASS' : 'FAIL',
     head,
+    headAtFinish,
+    branch,
+    scriptSha256,
     worktreeClean: worktreeStatus === '',
     worktreeStatus,
-    base: BASE,
+    webBase: BASE,
+    apiTarget: API_TARGET,
+    apiVersion,
+    proxyVersion,
+    apiRuntime,
+    proxyRuntime,
     noteId: noteId.id,
     startedAt,
     finishedAt: new Date().toISOString(),
     steps,
     injectedFailures,
     consoleErrors,
+    pageErrors,
+    failedRequests,
     resourceFailures,
     diagnostics,
   }, null, 2))
@@ -543,28 +637,48 @@ try {
   process.stdout.write(`evidence=${OUT}\n`)
 } catch (error) {
   if (!reportWritten) {
+    worktreeStatus = gitOutput(['status', '--porcelain'])
+    headAtFinish = gitOutput(['rev-parse', 'HEAD'])
+    const diagnostics = evaluateDiagnostics({
+      steps,
+      injectedFailures,
+      consoleErrors,
+      pageErrors,
+      failedRequests,
+      resourceFailures,
+      expectedConsoleErrorText: QA_B10_EXPECTED_CONSOLE_ERROR,
+      worktreeStatus,
+      head,
+      headAtFinish,
+    })
     writeFileSync(path.join(OUT, 'report.json'), JSON.stringify({
       status: 'FAIL',
       head,
+      headAtFinish,
+      branch,
+      scriptSha256,
       worktreeClean: worktreeStatus === '',
       worktreeStatus,
-      base: BASE,
+      webBase: BASE,
+      apiTarget: API_TARGET,
+      apiVersion,
+      proxyVersion,
+      apiRuntime,
+      proxyRuntime,
       startedAt,
       finishedAt: new Date().toISOString(),
       steps,
       injectedFailures,
       consoleErrors,
+      pageErrors,
+      failedRequests,
       resourceFailures,
-      diagnostics: {
-        unexpectedConsoleErrors: consoleErrors,
-        unexpectedResourceFailures: resourceFailures,
-        unmatchedInjectedFailures: [],
-      },
+      diagnostics,
       failure: String(error?.stack ?? error),
     }, null, 2))
   }
   process.stderr.write(`\nB10 真实 API 浏览器验收失败：${error?.stack ?? error}\n`)
   process.exitCode = 1
 } finally {
-  await browser.close()
+  await browser?.close()
 }

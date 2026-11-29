@@ -50,6 +50,70 @@ public sealed class VersionEndpointTests
     }
 
     [Fact]
+    public async Task MapVersionEndpoints_ExposesB10DatabaseDiagnosticsOnlyWhenOptedInToTestEnvironment()
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.Environment.EnvironmentName = "Test";
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Configuration["PIM_B10_QA_DIAGNOSTICS"] = "true";
+        builder.Configuration["ConnectionStrings:DefaultConnection"] =
+            "Host=127.0.0.1;Port=58462;Database=pim_b10_acceptance;Username=pim_ci;Password=temporary";
+        builder.Services.AddSingleton(OfflineReleaseService());
+        builder.Services.AddSingleton(AbsentWebVersion());
+        await using var app = builder.Build();
+        app.MapVersionEndpoints();
+        await app.StartAsync();
+        using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+
+        var response = await client.GetAsync("/api/version");
+
+        Assert.Equal("Test", response.Headers.GetValues(VersionEndpoints.B10EnvironmentHeader).Single());
+        Assert.Equal("pim_b10_acceptance", response.Headers.GetValues(VersionEndpoints.B10DatabaseHeader).Single());
+    }
+
+    [Fact]
+    public async Task MapVersionEndpoints_DoesNotExposeB10DatabaseDiagnosticsOutsideTestEnvironment()
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.Environment.EnvironmentName = "Production";
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Configuration["PIM_B10_QA_DIAGNOSTICS"] = "true";
+        builder.Configuration["ConnectionStrings:DefaultConnection"] =
+            "Host=127.0.0.1;Port=5432;Database=unused_test_value;Username=unused;Password=unused";
+        builder.Services.AddSingleton(OfflineReleaseService());
+        builder.Services.AddSingleton(AbsentWebVersion());
+        await using var app = builder.Build();
+        app.MapVersionEndpoints();
+        await app.StartAsync();
+        using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+
+        var response = await client.GetAsync("/api/version");
+
+        Assert.False(response.Headers.Contains(VersionEndpoints.B10EnvironmentHeader));
+        Assert.False(response.Headers.Contains(VersionEndpoints.B10DatabaseHeader));
+    }
+
+    [Fact]
+    public async Task MapVersionEndpoints_DoesNotExposeB10DatabaseDiagnosticsWithoutOptIn()
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.Environment.EnvironmentName = "Test";
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Configuration["ConnectionStrings:DefaultConnection"] = "Host=127.0.0.1;Database=unused_test_value";
+        builder.Services.AddSingleton(OfflineReleaseService());
+        builder.Services.AddSingleton(AbsentWebVersion());
+        await using var app = builder.Build();
+        app.MapVersionEndpoints();
+        await app.StartAsync();
+        using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+
+        var response = await client.GetAsync("/api/version");
+
+        Assert.False(response.Headers.Contains(VersionEndpoints.B10EnvironmentHeader));
+        Assert.False(response.Headers.Contains(VersionEndpoints.B10DatabaseHeader));
+    }
+
+    [Fact]
     public async Task MapVersionEndpoints_ExposesLatestAndCheckedAt()
     {
         // latestVersion 语义为「本服务自身的最新版本」，取程序集版本，不再依赖网络查 release

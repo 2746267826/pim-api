@@ -1,0 +1,313 @@
+/*
+ * B10 真实 API 浏览器验收的纯判定逻辑。
+ *
+ * 与 qa-b10-real-api-browser.mjs 分离，原因有两点：
+ *   1. 地址隔离与证据判定属于安全边界，必须能被单元测试直接覆盖，而不需要浏览器；
+ *   2. 脚本本身要连 Chromium，测试只应该 import 这些纯函数。
+ */
+
+export const QA_B10_WEB_PORT = '3321'
+export const QA_B10_LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '::1']
+export const QA_B10_EXPECTED_CONSOLE_ERROR =
+  'Failed to load resource: the server responded with a status of 503 (Service Unavailable)'
+export const QA_B10_ENVIRONMENT_HEADER = 'x-pim-b10-environment'
+export const QA_B10_DATABASE_HEADER = 'x-pim-b10-database'
+export const QA_B10_BEGIN_PATH = '/api/v1/native-notes/versions'
+export const QA_B10_CLONE_PATH = /^\/api\/v1\/native-notes\/versions\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/clone$/i
+export const QA_B10_COMPLETE_PATH = /^\/api\/v1\/native-notes\/versions\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/complete$/i
+
+/**
+ * API 目标不能落在这些端口上：
+ *   3321 是脚本要求的 Vite 验收端口；
+ *   5858 是本机默认 API 端口，可能连接非隔离数据；
+ *   443 是本机 HTTPS 反向代理的常见生产入口；
+ *   5432/5433 是 PostgreSQL 默认端口，避免把一次 API 探测误指向数据库。
+ */
+export const QA_B10_FORBIDDEN_API_PORTS = new Map([
+  ['3321', 'Vite 验收端口'],
+  ['5858', '本机默认 API 端口（可能连接非隔离数据）'],
+  ['443', '本机 HTTPS 反向代理入口（可能连接生产 API）'],
+  ['5432', 'PostgreSQL 默认端口'],
+  ['5433', 'PostgreSQL 备用端口'],
+])
+
+function parseLoopbackRoot(raw, name) {
+  let url
+  try {
+    url = new URL(raw)
+  } catch {
+    throw new Error(`${name} 不是合法 URL：${raw}`)
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, '')
+  if (url.protocol !== 'http:') throw new Error(`${name} 必须是 http：${raw}`)
+  if (!QA_B10_LOOPBACK_HOSTS.includes(host)) throw new Error(`${name} 必须是 loopback：${raw}`)
+  if (!url.port) throw new Error(`${name} 必须显式指定端口：${raw}`)
+  if (url.href !== `${url.origin}/`) {
+    throw new Error(`${name} 必须是根地址，不能带路径、查询、片段或凭据：${raw}`)
+  }
+  return { host, port: url.port, origin: url.origin }
+}
+
+/**
+ * 只接受两个互相独立的 loopback 根地址：
+ *   PIM_WEB_BASE   = http://127.0.0.1:3321
+ *   PIM_API_TARGET = http://127.0.0.1:<显式端口>
+ * 任何 HTTPS、非 loopback、默认端口、路径、查询、凭据、与 Vite 同源或命中保留端口的
+ * 组合都会在加载 Playwright 之前被拒绝。
+ */
+export function parseIsolatedTargets(env = {}) {
+  const rawBase = String(env.PIM_WEB_BASE ?? '').trim()
+  const rawApi = String(env.PIM_API_TARGET ?? '').trim()
+  const expectedDatabaseName = String(env.PIM_B10_DATABASE_NAME ?? '').trim()
+  if (!rawBase || !rawApi) {
+    throw new Error('需要 PIM_WEB_BASE、PIM_API_TARGET；脚本只允许连接隔离测试环境')
+  }
+  if (!/^pim_b10_[a-z0-9_]+$/.test(expectedDatabaseName)) {
+    throw new Error('PIM_B10_DATABASE_NAME 必须是专用隔离库名，并以 pim_b10_ 开头')
+  }
+  const webBase = parseLoopbackRoot(rawBase, 'PIM_WEB_BASE')
+  const apiTarget = parseLoopbackRoot(rawApi, 'PIM_API_TARGET')
+  if (webBase.port !== QA_B10_WEB_PORT) {
+    throw new Error(`PIM_WEB_BASE 必须使用隔离端口 ${QA_B10_WEB_PORT}：${rawBase}`)
+  }
+  const forbidden = QA_B10_FORBIDDEN_API_PORTS.get(apiTarget.port)
+  if (forbidden) {
+    throw new Error(`PIM_API_TARGET 不能使用端口 ${apiTarget.port}（${forbidden}）：${rawApi}`)
+  }
+  if (apiTarget.origin === webBase.origin) {
+    throw new Error(`PIM_API_TARGET 不能与 Vite 同源：${rawApi}`)
+  }
+  return {
+    webBase: webBase.origin,
+    apiTarget: apiTarget.origin,
+    webHost: webBase.host,
+    webPort: webBase.port,
+    apiHost: apiTarget.host,
+    apiPort: apiTarget.port,
+    expectedDatabaseName,
+  }
+}
+
+/** 比较直连 API 与经 Vite 代理返回的 /api/version；checkedAt 随快照刷新，不参与比较。 */
+export function versionFingerprint(version) {
+  const pick = (key) => version?.[key] ?? null
+  return JSON.stringify({
+    version: pick('version'),
+    latestVersion: pick('latestVersion'),
+    capabilities: pick('capabilities'),
+    error: pick('error'),
+    windowsVersion: pick('windowsVersion'),
+    androidVersion: pick('androidVersion'),
+    shellWindowsVersion: pick('shellWindowsVersion'),
+    shellAndroidVersion: pick('shellAndroidVersion'),
+    webVersion: pick('webVersion'),
+    webSha: pick('webSha'),
+    webBuiltAt: pick('webBuiltAt'),
+  })
+}
+
+/**
+ * 证明浏览器实际访问的是 PIM_API_TARGET：Vite 的 /api 代理必须返回与该地址直连一致的
+ * 版本快照。代理没配置（返回 SPA 的 HTML）或指向别的 API 时都会在这里失败。
+ */
+export function assertProxyMatchesApi(directResult, proxyResult, apiTarget, expectedDatabaseName) {
+  const directVersion = directResult?.body
+  const proxyVersion = proxyResult?.body
+  if (typeof directVersion?.version !== 'string' || directVersion.version.length === 0) {
+    throw new Error(`PIM_API_TARGET ${apiTarget} 没有返回有效的 /api/version`)
+  }
+  if (!Array.isArray(directVersion.capabilities)) {
+    throw new Error(`PIM_API_TARGET ${apiTarget} 的 /api/version 缺少 capabilities`)
+  }
+  assertIsolatedRuntime(directResult?.runtime, expectedDatabaseName, 'PIM_API_TARGET')
+  assertIsolatedRuntime(proxyResult?.runtime, expectedDatabaseName, 'Vite /api 代理')
+  if (versionFingerprint(directVersion) !== versionFingerprint(proxyVersion)) {
+    throw new Error(
+      `Vite 代理没有指向 PIM_API_TARGET ${apiTarget}：代理=${JSON.stringify(proxyVersion)}，直连=${JSON.stringify(directVersion)}`,
+    )
+  }
+  if (JSON.stringify(directResult.runtime) !== JSON.stringify(proxyResult.runtime)) {
+    throw new Error(`Vite 代理的测试环境/数据库标识与 PIM_API_TARGET ${apiTarget} 不一致`)
+  }
+  return {
+    apiVersion: directVersion,
+    proxyVersion,
+    apiRuntime: directResult.runtime,
+    proxyRuntime: proxyResult.runtime,
+  }
+}
+
+export function assertIsolatedRuntime(runtime, expectedDatabaseName, label) {
+  if (runtime?.environment !== 'Test') {
+    throw new Error(`${label} 没有证明 ASPNETCORE_ENVIRONMENT=Test`)
+  }
+  if (runtime?.databaseName !== expectedDatabaseName || !/^pim_b10_[a-z0-9_]+$/.test(runtime.databaseName ?? '')) {
+    throw new Error(`${label} 数据库不是指定的隔离库 ${expectedDatabaseName}`)
+  }
+}
+
+/**
+ * 汇总浏览器诊断并给出最终判定。
+ *
+ * PASS 需要同时满足：全部步骤通过；恰好注入一次失败；该失败被资源记录和控制台错误
+ * 各观测到一次；没有 pageerror、非预期 console error、非预期 5xx、未匹配的注入失败；
+ * 工作树干净且 head 是完整 SHA（否则报告无法绑定到某个提交）。
+ */
+export function evaluateDiagnostics({
+  steps = [],
+  injectedFailures = [],
+  consoleErrors = [],
+  pageErrors = [],
+  failedRequests = [],
+  resourceFailures = [],
+  expectedConsoleErrorText = QA_B10_EXPECTED_CONSOLE_ERROR,
+  worktreeStatus = '',
+  head = '',
+  headAtFinish = head,
+} = {}) {
+  const remainingInjectedFailures = [...injectedFailures]
+  const unexpectedResourceFailures = []
+  let matchedInjectedFailures = 0
+  for (const failure of resourceFailures) {
+    const index = remainingInjectedFailures.findIndex((injected) =>
+      injected.status === failure.status &&
+      injected.method === failure.method &&
+      injected.path === failure.path)
+    if (index < 0) {
+      unexpectedResourceFailures.push(failure)
+      continue
+    }
+    remainingInjectedFailures.splice(index, 1)
+    matchedInjectedFailures += 1
+  }
+
+  let unobservedExpectedConsoleErrors = injectedFailures.length
+  const unexpectedConsoleErrors = []
+  for (const message of consoleErrors) {
+    if (unobservedExpectedConsoleErrors > 0 && message === expectedConsoleErrorText) {
+      unobservedExpectedConsoleErrors -= 1
+      continue
+    }
+    unexpectedConsoleErrors.push(message)
+  }
+
+  const failedSteps = steps.filter((item) => item.status !== 'PASS').map((item) => item.name)
+  const cleanWorktree = worktreeStatus === ''
+  const headBound = typeof head === 'string' && /^[0-9a-f]{40}$/.test(head)
+  const headUnchanged = headAtFinish === head
+  const diagnostics = {
+    unexpectedConsoleErrors,
+    pageErrors: [...pageErrors],
+    failedRequests: [...failedRequests],
+    unexpectedResourceFailures,
+    unmatchedInjectedFailures: remainingInjectedFailures,
+    matchedInjectedFailures,
+    unobservedExpectedConsoleErrors,
+    failedSteps,
+    cleanWorktree,
+    headBound,
+    headUnchanged,
+    worktreeStatus,
+    head,
+    headAtFinish,
+  }
+  const passed = failedSteps.length === 0 &&
+    injectedFailures.length === 1 &&
+    matchedInjectedFailures === 1 &&
+    unexpectedConsoleErrors.length === 0 &&
+    pageErrors.length === 0 &&
+    failedRequests.length === 0 &&
+    unexpectedResourceFailures.length === 0 &&
+    remainingInjectedFailures.length === 0 &&
+    unobservedExpectedConsoleErrors === 0 &&
+    cleanWorktree &&
+    headBound &&
+    headUnchanged
+  return { ...diagnostics, passed }
+}
+
+/**
+ * 校验“重试同一提交”：
+ *   - 初次保存与一次重试会各发一个 begin/clone；两者必须是同一 POST 路径和请求体；
+ *   - 两次 complete 必须方法、路径、请求体逐字节一致；
+ *   - complete 的 versionId 必须等于 begin/clone 请求体里的 versionId；
+ *   - 唯一注入的 503 必须命中第一次 complete。
+ */
+export function validateRetryEvidence({ intentRequests = [], completeRequests = [], injectedFailures = [] } = {}) {
+  if (intentRequests.length !== 2) {
+    throw new Error(`预期初次保存与重试各有一个 begin/clone 请求，实际收到 ${intentRequests.length} 个`)
+  }
+  const firstIntent = intentRequests[0]
+  for (const request of intentRequests) {
+    if (request.method !== 'POST') throw new Error(`begin 请求方法不是 POST：${request.method}`)
+    if (request.path !== QA_B10_BEGIN_PATH && !QA_B10_CLONE_PATH.test(request.path)) {
+      throw new Error(`begin/clone 请求路径异常：${request.path}`)
+    }
+    if (typeof request.body?.text !== 'string' || request.body.text.length === 0) {
+      throw new Error('begin/clone 请求体为空，无法证明重试复用了同一提交')
+    }
+    if (request.path !== firstIntent.path || request.body.text !== firstIntent.body.text) {
+      throw new Error('失败重试改变了同一提交的 begin/clone 请求')
+    }
+  }
+  let intentPayload
+  try {
+    intentPayload = JSON.parse(firstIntent.body.text)
+  } catch {
+    throw new Error('begin/clone 请求体不是 JSON')
+  }
+  const versionId = intentPayload?.versionId ?? intentPayload?.material?.versionId
+  if (typeof versionId !== 'string' || versionId.length === 0) {
+    throw new Error('begin/clone 请求体缺少 versionId')
+  }
+
+  if (completeRequests.length !== 2) {
+    throw new Error(`预期同一提交发送两次 complete，实际收到 ${completeRequests.length} 次`)
+  }
+  const [first, second] = completeRequests
+  for (const request of completeRequests) {
+    if (request.method !== 'POST') throw new Error(`complete 请求方法不是 POST：${request.method}`)
+    if (!QA_B10_COMPLETE_PATH.test(request.path)) throw new Error(`complete 请求路径异常：${request.path}`)
+    if (typeof request.body?.text !== 'string' || request.body.text.length === 0) {
+      throw new Error('complete 请求体为空，无法证明重试复用了同一提交')
+    }
+    try {
+      const payload = JSON.parse(request.body.text)
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw new Error('not an object')
+      }
+    } catch {
+      throw new Error('complete 请求体不是 JSON 对象')
+    }
+  }
+  if (first.path !== second.path) throw new Error('失败重试创建了不同的材料版本')
+  if (first.body.text !== second.body.text) throw new Error('失败重试改变了同一提交的请求体')
+  if (first.body.sha256 !== second.body.sha256 || first.body.bytes !== second.body.bytes) {
+    throw new Error('失败重试改变了同一提交的请求体摘要')
+  }
+  const pathVersionId = first.path.split('/')[5]
+  if (pathVersionId.toLowerCase() !== versionId.toLowerCase()) {
+    throw new Error(`complete 的版本 ${pathVersionId} 与提交的 ${versionId} 不一致`)
+  }
+  if (injectedFailures.length !== 1) {
+    throw new Error(`预期注入 1 次 503，实际 ${injectedFailures.length} 次`)
+  }
+  const injected = injectedFailures[0]
+  if (injected.status !== 503 || injected.method !== 'POST' || injected.path !== first.path || injected.requestIndex !== 0) {
+    throw new Error(`注入的失败与首个 complete 请求不一致：${JSON.stringify(injected)}`)
+  }
+  return {
+    intentRequests: intentRequests.map(({ method, path, body }) => ({
+      method,
+      path,
+      body: { bytes: body.bytes, sha256: body.sha256 },
+    })),
+    completeRequests: completeRequests.map(({ method, path, body }) => ({
+      method,
+      path,
+      body: { bytes: body.bytes, sha256: body.sha256 },
+    })),
+    versionId,
+    sameSubmission: true,
+  }
+}
