@@ -151,8 +151,8 @@ def main() -> int:
 
     status, reg = call("POST", "/api/v1/auth/register", body={
         "username": username,
+        "email": email,
         pw_field: pw_value,
-        "password": password,
         "displayName": "CI Acceptance",
     })
     check("空库引导注册 → 201", status == 201, f"status={status} {brief(reg)}")
