@@ -143,11 +143,17 @@ public sealed class SearchEndpointTests
         var taskId = Guid.NewGuid().ToString();
         var eventId = Guid.NewGuid().ToString();
         var note = new StubProvider("note", _ => Response("note",
-            Hit("note", noteId, "低分", 10, DateTimeOffset.Parse("2026-01-01T00:00:00Z"))));
+            Hit("note", noteId, "低分", 10,
+                updated: DateTimeOffset.Parse("2026-01-05T00:00:00Z"),
+                created: DateTimeOffset.Parse("2026-01-01T00:00:00Z"))));
         var task = new StubProvider("task", _ => Response("task",
-            Hit("task", taskId, "高分", 30, DateTimeOffset.Parse("2026-01-02T00:00:00Z"))));
+            Hit("task", taskId, "高分", 30,
+                updated: DateTimeOffset.Parse("2026-01-04T00:00:00Z"),
+                created: DateTimeOffset.Parse("2026-01-02T00:00:00Z"))));
         var @event = new StubProvider("event", _ => Response("event",
-            Hit("event", eventId, "中分", 20, DateTimeOffset.Parse("2026-01-03T00:00:00Z"),
+            Hit("event", eventId, "中分", 20,
+                updated: DateTimeOffset.Parse("2026-01-03T00:00:00Z"),
+                created: DateTimeOffset.Parse("2026-01-03T00:00:00Z"),
                 recurrenceId: "2026-01-03T09:00:00Z")));
         using var factory = CreateHost(note, task, @event);
         using var client = await AuthedClientAsync(factory, "search-pagination");
@@ -164,7 +170,7 @@ public sealed class SearchEndpointTests
         using var recent = await client.GetAsync(
             $"/api/v1/search?q=%E7%A0%94%E7%A9%B6&page=1&pageSize=10&sort=recent_edited");
         var recentData = await ReadDataAsync(recent);
-        Assert.Equal(new[] { eventId, taskId, noteId },
+        Assert.Equal(new[] { noteId, taskId, eventId },
             recentData.GetProperty("items").EnumerateArray()
                 .Select(x => x.GetProperty("id").GetString()).ToArray());
 
@@ -386,6 +392,7 @@ public sealed class SearchEndpointTests
         string title,
         double score,
         DateTimeOffset? updated = null,
+        DateTimeOffset? created = null,
         string? recurrenceId = null)
     {
         var at = updated ?? DateTimeOffset.Parse("2026-01-01T00:00:00Z");
@@ -407,7 +414,7 @@ public sealed class SearchEndpointTests
                 : null,
             SourceState: "server",
             UpdatedAt: at,
-            CreatedAt: at.AddDays(-1),
+            CreatedAt: created ?? at.AddDays(-1),
             SortKey: $"{domain}|{id}|{recurrenceId ?? string.Empty}");
     }
 
