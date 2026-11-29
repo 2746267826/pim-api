@@ -659,6 +659,7 @@ function LoadedEditor({
     setError('')
     setMessage('')
     persistDraftRef.current({ title, blocks, baseVersionId }, true)
+    draftWritesBlockedRef.current = true
     try {
       let batch = frozen
       if (!batch) {
@@ -694,7 +695,6 @@ function LoadedEditor({
         setProgress,
       )
       assertUploadSessionActive(session)
-      draftWritesBlockedRef.current = true
       const gate = draftGateRef.current
       const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
       if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
