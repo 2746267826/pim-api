@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
+  firstNoteSearchTermPosition,
+  noteSearchTextMatches,
   noteSearchHref,
   parseNoteSearchTarget,
   preferredNoteLocation,
@@ -31,6 +33,26 @@ describe('note search result target', () => {
       { field: 'title', label: '标题' },
     ])
     expect(location?.field).toBe('title')
+  })
+
+  it('prefers body over tags and any other locatable field over tags', () => {
+    expect(preferredNoteLocation([
+      { field: 'tags', label: '标签' },
+      { field: 'body', label: '正文', index: 2 },
+    ])?.field).toBe('body')
+    expect(preferredNoteLocation([
+      { field: 'tags', label: '标签' },
+      { field: 'summary', label: '总结' },
+    ])?.field).toBe('summary')
+    expect(preferredNoteLocation([{ field: 'tags', label: '标签' }])?.field).toBe('tags')
+  })
+
+  it('validates that the current text still contains at least one query term', () => {
+    expect(noteSearchTextMatches('保留原文。', '保留 原文')).toBe(true)
+    expect(noteSearchTextMatches('保留原文。', '梯度 学习率')).toBe(false)
+    expect(noteSearchTextMatches('仅标题命中', '')).toBe(false)
+    expect(firstNoteSearchTermPosition('保留原文。', '原文 保留'))
+      .toEqual({ term: '保留', at: 0 })
   })
 
   it('carries the exact server-declared field and block index without re-searching on the client', () => {

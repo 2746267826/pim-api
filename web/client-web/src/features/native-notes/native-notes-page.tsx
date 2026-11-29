@@ -22,6 +22,7 @@ import {
   noteSearchFieldLabel,
   parseNoteSearchTarget,
   returnToSearchHref,
+  type NoteSearchTargetStatus,
 } from '@/features/search/note-result-target'
 import { groupNoteLibrary, type NoteLibraryEntry } from './library-model'
 import { bindNativeNotesApi } from './api'
@@ -92,6 +93,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const selectedNoteId = params.get('note') ?? ''
   const selectedVersionId = canViewVersions ? params.get('version') ?? '' : ''
   const noteSearchTarget = useMemo(() => parseNoteSearchTarget(params), [params])
+  const [searchTargetStatus, setSearchTargetStatus] = useState<NoteSearchTargetStatus>('idle')
   const fullTextHref = useMemo(() => {
     const next = new URLSearchParams({ scope: 'note' })
     const query = search.trim()
@@ -520,7 +522,11 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
           {noteSearchTarget.index ? ` · 第 ${noteSearchTarget.index} 块` : ''}。
           {noteSearchTarget.field !== 'body' && noteSearchTarget.field !== 'title'
             ? ' 当前编辑页不展示该内容时，会保留命中的准确入口提示。'
-            : ' 已在当前页面试定位并把焦点带到命中位置。'}
+            : searchTargetStatus === 'missing'
+              ? ' 当前内容未找到该关键词，命中位置可能已过期；请按关键词核对。'
+              : searchTargetStatus === 'found'
+                ? ' 已在当前页面试定位并把焦点带到命中位置。'
+                : ' 正在核对命中位置…'}
         </span>
         <Link className="font-medium text-primary hover:underline" to={returnSearchHref}>
           返回搜索结果
@@ -660,6 +666,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
               versionId={selectedVersionId || selectedSource?.versionId || selectedCurrent.data?.upload.versionId}
               seed={seed ?? undefined}
               searchTarget={noteSearchTarget}
+              onSearchTargetStatus={setSearchTargetStatus}
               onDirtyChange={setEditorDirty}
               onSaved={(upload) => void saved(upload)}
               promoteInFlight={promoteInFlight}

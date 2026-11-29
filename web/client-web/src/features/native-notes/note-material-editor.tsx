@@ -19,8 +19,11 @@ import { uploadMaterialBundle, type MaterialUploadProgress } from './upload-engi
 import { InkCanvasEditor } from './ink-canvas-editor'
 import { exportAndroidNotePackage } from './material-package'
 import {
+  firstNoteSearchTermPosition,
   noteSearchFieldLabel,
+  noteSearchTextMatches,
   type NoteSearchTarget,
+  type NoteSearchTargetStatus,
 } from '@/features/search/note-result-target'
 import { useUnsavedDraft } from '@/lib/unsaved-drafts'
 import { noteDraftRegistrations } from './note-draft-protection'
@@ -41,6 +44,7 @@ export interface NoteEditorPaneProps {
   versionId?: string
   seed?: NoteEditorSeed
   searchTarget?: NoteSearchTarget | null
+  onSearchTargetStatus?: (status: NoteSearchTargetStatus) => void
   onDirtyChange?: (dirty: boolean) => void
   onSaved: (upload: NoteMaterialUpload) => void
   promoteInFlight: boolean
@@ -61,6 +65,7 @@ interface LoadedEditorProps {
   sourceInputJson?: string
   legacyNotice?: string
   searchTarget?: NoteSearchTarget | null
+  onSearchTargetStatus?: (status: NoteSearchTargetStatus) => void
   serverBinding: string
   api: NativeNotesClient
   showVersionDetails: boolean
@@ -79,6 +84,7 @@ export function NoteEditorPane({
   versionId,
   seed,
   searchTarget,
+  onSearchTargetStatus,
   onDirtyChange,
   onSaved,
   promoteInFlight,
@@ -119,6 +125,7 @@ export function NoteEditorPane({
       isCurrent
       legacyNotice={seed.legacyNotice}
       searchTarget={searchTarget}
+      onSearchTargetStatus={onSearchTargetStatus}
       serverBinding={serverBinding}
       api={api}
       showVersionDetails={showVersionDetails}
@@ -154,6 +161,7 @@ export function NoteEditorPane({
     preservedFiles={parsed.manifestFiles}
     sourceInputJson={parsed.sourceInputJson}
     searchTarget={searchTarget}
+    onSearchTargetStatus={onSearchTargetStatus}
     serverBinding={serverBinding}
     api={api}
     showVersionDetails={showVersionDetails}
@@ -188,6 +196,7 @@ function LoadedEditor({
   sourceInputJson,
   legacyNotice,
   searchTarget,
+  onSearchTargetStatus,
   serverBinding,
   api,
   showVersionDetails,
@@ -223,12 +232,13 @@ function LoadedEditor({
   const titleRef = useRef<HTMLInputElement>(null)
   const blockRefs = useRef(new Map<string, HTMLTextAreaElement>())
   const targetNoticeRef = useRef<HTMLDivElement>(null)
-  const [targetStatus, setTargetStatus] = useState<'idle' | 'found' | 'missing'>('idle')
+  const [targetStatus, setTargetStatus] = useState<NoteSearchTargetStatus>('idle')
   const canSubmit = editable && blocks.length > 0 && storageConsent && !inkEditor && !inkPending
 
   useEffect(() => {
     if (!searchTarget) {
       setTargetStatus('idle')
+      onSearchTargetStatus?.('idle')
       return
     }
     const field = searchTarget.field
@@ -240,8 +250,21 @@ function LoadedEditor({
     }
     const locate = () => {
       if (field === 'title') {
-        const found = focusElement(titleRef.current)
+        const element = titleRef.current
+        const found = element && noteSearchTextMatches(
+          element.value,
+          searchTarget.query,
+        )
+          ? focusElement(element)
+          : false
         setTargetStatus(found ? 'found' : 'missing')
+        onSearchTargetStatus?.(found ? 'found' : 'missing')
+        if (found && element) {
+          const term = firstNoteSearchTermPosition(element.value, searchTarget.query)
+          if (term) element.setSelectionRange(term.at, term.at + term.term.length)
+        } else {
+          targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+        }
         return
       }
       if (field === 'body') {
@@ -249,29 +272,32 @@ function LoadedEditor({
         if (targetIndex === null) {
           targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
           setTargetStatus('missing')
+          onSearchTargetStatus?.('missing')
           return
         }
         const rawBlock = initialBlocks[targetIndex - 1]
         const block = rawBlock?.kind === 'markdown' ? rawBlock : null
         const element = block ? blockRefs.current.get(block.id) : null
-        const found = focusElement(element)
+        const found = element && noteSearchTextMatches(
+          element.value,
+          searchTarget.query,
+        )
+          ? focusElement(element)
+          : false
         setTargetStatus(found ? 'found' : 'missing')
+        onSearchTargetStatus?.(found ? 'found' : 'missing')
         if (found && element) {
-          const lower = element.value.toLocaleLowerCase()
-          const term = searchTarget.query
-            .split(/\s+/)
-            .map((value) => value.trim())
-            .filter(Boolean)
-            .map((value) => ({ value, at: lower.indexOf(value.toLocaleLowerCase()) }))
-            .filter((value) => value.at >= 0)
-            .sort((left, right) => left.at - right.at)[0]
-          if (term) element.setSelectionRange(term.at, term.at + term.value.length)
+          const term = firstNoteSearchTermPosition(element.value, searchTarget.query)
+          if (term) element.setSelectionRange(term.at, term.at + term.term.length)
           targetNoticeRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+        } else {
+          targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
         }
         return
       }
       targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
-      setTargetStatus('found')
+      setTargetStatus('elsewhere')
+      onSearchTargetStatus?.('elsewhere')
     }
     const frame = window.requestAnimationFrame
       ? window.requestAnimationFrame(locate)
@@ -280,7 +306,7 @@ function LoadedEditor({
       if (window.cancelAnimationFrame) window.cancelAnimationFrame(frame)
       else window.clearTimeout(frame)
     }
-  }, [initialBlocks, searchTarget])
+  }, [initialBlocks, initialTitle, onSearchTargetStatus, searchTarget])
   const noteDrafts = noteDraftRegistrations({
     noteId,
     title,
@@ -592,10 +618,12 @@ function LoadedEditor({
           全文搜索命中：{noteSearchFieldLabel(searchTarget.field)}
           {searchTarget.index ? ` · 第 ${searchTarget.index} 块` : ''}。
           {targetStatus === 'missing'
-            ? ' 当前正文块结构中未找到该位置，请按关键词在正文中核对。'
-            : targetStatus === 'found' && searchTarget.field !== 'title' && searchTarget.field !== 'body'
+            ? ' 当前内容未找到该搜索词，或命中位置已过期；未执行定位，请按关键词核对。'
+            : targetStatus === 'elsewhere'
               ? ' 该内容不在当前正文编辑区展示，已保留命中来源，请到对应处理页面查看。'
-              : ' 已定位到命中位置。'}
+              : targetStatus === 'found'
+                ? ' 已定位到命中位置。'
+                : ' 正在核对命中位置…'}
         </div>
       )}
       {showVersionDetails && (

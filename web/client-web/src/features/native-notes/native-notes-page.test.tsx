@@ -338,6 +338,46 @@ describe('NativeNotesPage', () => {
       .toBe('/search?q=%E4%BF%9D%E7%95%99&scope=note&match=any&sort=recent_created')
   })
 
+  it('locates a title hit only after the current title still contains the query term', async () => {
+    page(`/native-notes?note=${noteId}&q=%E8%AF%BE%E5%A0%82&field=title&scope=note&match=all`)
+
+    expect(await screen.findByText(/全文搜索命中：标题/)).toBeTruthy()
+    const title = screen.getByLabelText('笔记标题') as HTMLInputElement
+    await waitFor(() => expect(document.activeElement).toBe(title))
+    expect(title.selectionStart).toBe(0)
+    expect(screen.getByText(/已在当前页面试定位并把焦点带到命中位置/)).toBeTruthy()
+  })
+
+  it('reports a missing target when the indexed body block no longer contains the query term', async () => {
+    page(`/native-notes?note=${noteId}&q=%E4%B8%8D%E5%AD%98%E5%9C%A8&field=body&index=1&scope=note&match=all`)
+
+    expect(await screen.findByText(/当前内容未找到该搜索词/)).toBeTruthy()
+    expect(screen.getByText(/当前内容未找到该关键词/)).toBeTruthy()
+    const block = screen.getByLabelText('正文块 1') as HTMLTextAreaElement
+    await waitFor(() => expect(document.activeElement).not.toBe(block))
+  })
+
+  it('reports a missing target when a title hit is no longer present in the current title', async () => {
+    page(`/native-notes?note=${noteId}&q=%E4%B8%8D%E5%AD%98%E5%9C%A8&field=title&scope=note&match=all`)
+
+    expect(await screen.findByText(/当前内容未找到该关键词/)).toBeTruthy()
+    const title = screen.getByLabelText('笔记标题') as HTMLInputElement
+    await waitFor(() => expect(document.activeElement).not.toBe(title))
+  })
+
+  it('keeps a non-editor field as a source hint without pretending to locate it', async () => {
+    page(`/native-notes?note=${noteId}&q=%E4%BF%9D%E7%95%99&field=summary&scope=note&match=all`)
+
+    expect(await screen.findByText(/全文搜索命中：总结/)).toBeTruthy()
+    expect(screen.getByText(/该内容不在当前正文编辑区展示/)).toBeTruthy()
+    expect(screen.getByText(/当前编辑页不展示该内容时/)).toBeTruthy()
+    expect(screen.queryByText(/已在当前页面试定位/)).toBeNull()
+    const title = screen.getByLabelText('笔记标题') as HTMLInputElement
+    const block = screen.getByLabelText('正文块 1') as HTMLTextAreaElement
+    await waitFor(() => expect(document.activeElement).not.toBe(title))
+    expect(document.activeElement).not.toBe(block)
+  })
+
   it('does not block reading when upload limits or processing configuration are unavailable', async () => {
     nativeApi.limits.mockRejectedValue(new Error('未配置处理目标'))
     nativeApi.notes.mockResolvedValue({ total: 1, offset: 0, items: [source] })

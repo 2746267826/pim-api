@@ -240,6 +240,219 @@ describe('GlobalSearchPage', () => {
     })
   })
 
+  it('keeps loaded deep-page results and counts when a domain fails on page 2, then retries page 2', async () => {
+    const first = {
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, '第一页笔记', `/native-notes?note=${NOTE_ID}`)], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ]),
+      totalCount: 45,
+      totalPages: 3,
+    }
+    const secondFailed = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 0,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '笔记服务暂时不可用',
+            correlationId: 'corr-page2',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ]),
+      page: 2,
+      totalCount: 45,
+      totalPages: 3,
+    }
+    const secondRecovered = {
+      ...response([
+        group('note', '笔记', [result('note', '77777777-7777-4777-8777-777777777777', '第二页笔记', '/native-notes?note=77777777-7777-4777-8777-777777777777')], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ]),
+      page: 2,
+      totalCount: 45,
+      totalPages: 3,
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(secondFailed)
+      .mockResolvedValueOnce(secondRecovered)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+
+    expect(await screen.findByText('第一页笔记')).toBeTruthy()
+    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
+    expect(screen.getByText(/已保留此前加载的 1 条结果/)).toBeTruthy()
+    expect(screen.getByText(/共 45 条/)).toBeTruthy()
+    expect(screen.getByText('已加载 1 / 45 条')).toBeTruthy()
+    expect(screen.queryByText(/所有领域暂时不可用/)).toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+
+    expect(await screen.findByText('第二页笔记')).toBeTruthy()
+    expect(screen.getByText('第一页笔记')).toBeTruthy()
+    expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
+    expect(screen.getByText('已加载 2 / 45 条')).toBeTruthy()
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({
+      q: '研究',
+      page: 2,
+      pageSize: 20,
+    })
+  })
+
+  it('does not report every domain as failed when page 2 fails after page 1 returned results', async () => {
+    const first = {
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, '第一页笔记', `/native-notes?note=${NOTE_ID}`)], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ]),
+      totalCount: 45,
+      totalPages: 3,
+    }
+    const failedGroup = (
+      domain: 'note' | 'task' | 'event',
+      label: string,
+      message: string,
+    ) => ({
+      domain,
+      label,
+      totalCount: 0,
+      items: [],
+      failure: {
+        code: '50301',
+        message,
+        correlationId: `corr-page2-${domain}`,
+        retryable: true,
+      },
+    })
+    const secondFailed = {
+      ...response([
+        failedGroup('note', '笔记', '笔记服务暂时不可用'),
+        failedGroup('task', '任务', '任务服务暂时不可用'),
+        failedGroup('event', '日程', '日程服务暂时不可用'),
+      ], 2, 3),
+      totalCount: 45,
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(secondFailed)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+
+    expect(await screen.findByText('第一页笔记')).toBeTruthy()
+    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
+    expect(screen.getByText('任务服务暂时不可用')).toBeTruthy()
+    expect(screen.getByText('日程服务暂时不可用')).toBeTruthy()
+    expect(screen.getByText(/已保留此前加载的 1 条结果/)).toBeTruthy()
+    expect(screen.getByText('已加载 1 / 45 条')).toBeTruthy()
+    expect(screen.queryByText(/所有领域暂时不可用/)).toBeNull()
+  })
+
+  it('keeps pages 1 and 2 when page 3 fails, then retries the exact failed page 3', async () => {
+    const hit = (id: string, title: string) => result(
+      'note',
+      id,
+      title,
+      `/native-notes?note=${id}`,
+    )
+    const first = response([
+      group('note', '笔记', [hit(NOTE_ID, '第一页笔记')], 45),
+      group('task', '任务', []),
+      group('event', '日程', []),
+    ], 1, 3)
+    const second = response([
+      group('note', '笔记', [hit('77777777-7777-4777-8777-777777777777', '第二页笔记')], 45),
+      group('task', '任务', []),
+      group('event', '日程', []),
+    ], 2, 3)
+    const thirdFailed = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 0,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '第三页笔记服务暂时不可用',
+            correlationId: 'corr-page3',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 3, 3),
+      totalCount: 45,
+    }
+    const thirdRecovered = response([
+      group('note', '笔记', [hit('88888888-8888-4888-8888-888888888888', '第三页笔记')], 45),
+      group('task', '任务', []),
+      group('event', '日程', []),
+    ], 3, 3)
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(second)
+      .mockResolvedValueOnce(thirdFailed)
+      .mockResolvedValueOnce(thirdRecovered)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&page=3')
+
+    expect(await screen.findByText('第一页笔记')).toBeTruthy()
+    expect(await screen.findByText('第二页笔记')).toBeTruthy()
+    expect(await screen.findByText('第三页笔记服务暂时不可用')).toBeTruthy()
+    expect(screen.getByText(/已保留此前加载的 2 条结果/)).toBeTruthy()
+    expect(screen.getByText(/共 45 条/)).toBeTruthy()
+    expect(screen.getByText('已加载 2 / 45 条')).toBeTruthy()
+    expect(screen.queryByText(/所有领域暂时不可用/)).toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+
+    expect(await screen.findByText('第三页笔记')).toBeTruthy()
+    expect(screen.getByText('第一页笔记')).toBeTruthy()
+    expect(screen.getByText('第二页笔记')).toBeTruthy()
+    expect(screen.queryByText('第三页笔记服务暂时不可用')).toBeNull()
+    expect(screen.getByText('已加载 3 / 45 条')).toBeTruthy()
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({
+      q: '研究',
+      page: 3,
+      pageSize: 20,
+    })
+  })
+
+  it('links a note that hit both body and tags to the body block', async () => {
+    searchApiMock.query.mockResolvedValue(response([
+      group('note', '笔记', [{
+        ...result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`),
+        matchedFields: ['标签', '正文'],
+        fieldLocations: [
+          { field: 'tags', label: '标签' },
+          { field: 'body', label: '正文', index: 2 },
+        ],
+      }], 1),
+      group('task', '任务', []),
+      group('event', '日程', []),
+    ]))
+
+    page()
+
+    expect(await screen.findByText('研究笔记')).toBeTruthy()
+    const href = new URL(
+      screen.getByRole('link', { name: /研究笔记/ }).getAttribute('href')!,
+      'http://pim.local',
+    )
+    expect(href.searchParams.get('field')).toBe('body')
+    expect(href.searchParams.get('index')).toBe('2')
+  })
+
   it('appends the next batch without dropping the first page and sends the next page to the API', async () => {
     const first = {
       ...response([

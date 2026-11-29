@@ -6,6 +6,8 @@ export interface NoteSearchTarget {
   index: number | null
 }
 
+export type NoteSearchTargetStatus = 'idle' | 'found' | 'missing' | 'elsewhere'
+
 export interface NoteSearchContext {
   query: string
   scope: 'all' | 'note' | 'task' | 'event'
@@ -27,16 +29,7 @@ export const NOTE_SEARCH_FIELD_LABELS: Record<string, string> = {
   handwriting: '手写文字',
 }
 
-const FIELD_PRIORITY = [
-  'title',
-  'tags',
-  'body',
-  'summary',
-  'overview',
-  'record',
-  'analysis',
-  'transcript',
-]
+const PRIMARY_FIELDS = ['title', 'body']
 
 export function noteSearchFieldLabel(field: string | null | undefined): string {
   if (!field) return '笔记'
@@ -47,11 +40,40 @@ export function preferredNoteLocation(
   locations: SearchFieldLocation[] | null | undefined,
 ): SearchFieldLocation | null {
   if (!locations?.length) return null
-  for (const field of FIELD_PRIORITY) {
+  for (const field of PRIMARY_FIELDS) {
     const location = locations.find((item) => item.field === field)
     if (location) return location
   }
-  return locations[0] ?? null
+  return locations.find((item) => item.field !== 'tags') ?? locations[0] ?? null
+}
+
+export function noteSearchTerms(query: string): string[] {
+  return query
+    .split(/\s+/)
+    .map((value) => value.trim())
+    .filter(Boolean)
+}
+
+export function noteSearchTextMatches(
+  text: string,
+  query: string,
+): boolean {
+  const terms = noteSearchTerms(query).map((value) => value.toLocaleLowerCase())
+  if (!terms.length) return false
+  const haystack = text.toLocaleLowerCase()
+  return terms.some((term) => haystack.includes(term))
+}
+
+export function firstNoteSearchTermPosition(
+  text: string,
+  query: string,
+): { term: string; at: number } | null {
+  const haystack = text.toLocaleLowerCase()
+  const first = noteSearchTerms(query)
+    .map((value) => ({ value, at: haystack.indexOf(value.toLocaleLowerCase()) }))
+    .filter((term) => term.at >= 0)
+    .sort((left, right) => left.at - right.at)[0] ?? null
+  return first ? { term: first.value, at: first.at } : null
 }
 
 export function noteSearchHref(item: SearchResult, context: NoteSearchContext): string {

@@ -110,12 +110,26 @@ function errorDetails(error: unknown): {
   }
 }
 
-function mergePages(pages: GlobalSearchResult[]): SearchGroup[] {
+interface MergedSearchGroups {
+  groups: SearchGroup[]
+  failurePages: Partial<Record<SearchDomain, number>>
+}
+
+function itemIdentity(item: SearchResult): string {
+  return `${item.id}|${item.eventOccurrence?.recurrenceId ?? ''}`
+}
+
+function mergePages(
+  pages: GlobalSearchResult[],
+  overrides: ReadonlyMap<string, SearchGroup> = new Map(),
+): MergedSearchGroups {
   const order: SearchDomain[] = []
   const groups = new Map<SearchDomain, SearchGroup>()
   const seen = new Map<SearchDomain, Set<string>>()
+  const failurePages: Partial<Record<SearchDomain, number>> = {}
   for (const page of pages) {
-    for (const group of page.groups) {
+    for (const pageGroup of page.groups) {
+      const group = overrides.get(`${pageGroup.domain}:${page.page}`) ?? pageGroup
       let merged = groups.get(group.domain)
       if (!merged) {
         merged = { ...group, items: [] }
@@ -125,19 +139,23 @@ function mergePages(pages: GlobalSearchResult[]): SearchGroup[] {
       }
       merged = groups.get(group.domain)!
       merged.label = group.label
+      if (group.failure) {
+        // A failed domain reports no total or items; keep what earlier pages established.
+        merged.failure ??= group.failure
+        failurePages[group.domain] ??= page.page
+        continue
+      }
       merged.totalCount = group.totalCount
-      merged.failure = group.failure
-      if (group.failure) continue
       const identities = seen.get(group.domain)!
       for (const item of group.items) {
-        const identity = `${item.id}|${item.eventOccurrence?.recurrenceId ?? ''}`
+        const identity = itemIdentity(item)
         if (identities.has(identity)) continue
         identities.add(identity)
         merged.items.push(item)
       }
     }
   }
-  return order.map((domain) => groups.get(domain)!)
+  return { groups: order.map((domain) => groups.get(domain)!), failurePages }
 }
 
 function fieldLocationLabel(label: string, index: number | null | undefined): string {
@@ -221,17 +239,24 @@ function SearchGroupSection({
           </Button>
         )}
       </div>
-      {group.failure ? (
+      {group.failure && (
         <InlineAlert tone="crit">
           <div className="space-y-1">
             <div>{group.failure.message}</div>
             <div className="text-xs text-text-3">
               错误码 {group.failure.code} · 关联编号 <span className="mono">{group.failure.correlationId}</span>
             </div>
+            {group.items.length > 0 && (
+              <div className="text-xs text-text-3">
+                已保留此前加载的 {group.items.length} 条结果
+                {group.totalCount > 0 ? `（共 ${group.totalCount} 条）` : ''}。
+              </div>
+            )}
             {retryError && <div className="text-xs">{retryError}</div>}
           </div>
         </InlineAlert>
-      ) : group.items.length > 0 ? (
+      )}
+      {group.items.length > 0 ? (
         <div className="space-y-2">
           {group.items.map((item) => <SearchResultCard
             key={`${item.domain}-${item.id}-${item.eventOccurrence?.recurrenceId ?? ''}`}
@@ -239,7 +264,7 @@ function SearchGroupSection({
             context={context}
           />)}
         </div>
-      ) : (
+      ) : !group.failure && (
         <p className="rounded-ctl border border-dashed border-border px-3 py-4 text-center text-xs text-text-4">
           {group.totalCount > 0 ? '本页该领域没有结果' : '该领域没有命中'}
         </p>
@@ -257,7 +282,7 @@ export function GlobalSearchPage() {
   const page = parsePage(params.get('page'))
   const [input, setInput] = useState(query)
   const [retryDomain, setRetryDomain] = useState<SearchDomain | null>(null)
-  const [retryResults, setRetryResults] = useState<Partial<Record<SearchDomain, SearchGroup>>>({})
+  const [retryPages, setRetryPages] = useState<Record<string, SearchGroup>>({})
   const [retryError, setRetryError] = useState<{
     domain: SearchDomain
     message: string
@@ -271,7 +296,7 @@ export function GlobalSearchPage() {
     retryGeneration.current += 1
     retryAbort.current?.abort()
     retryAbort.current = null
-    setRetryResults({})
+    setRetryPages({})
     setRetryError(null)
     setRetryDomain(null)
     return () => {
@@ -290,6 +315,10 @@ export function GlobalSearchPage() {
     pageSize: PAGE_SIZE,
   }), [query, scope, match, sort, page])
   const search = useGlobalSearch(searchParams, identity)
+  const pages = search.data?.pages ?? []
+  const merged = mergePages(pages, new Map(Object.entries(retryPages)))
+  const groups = merged.groups
+  const failurePages = merged.failurePages
   const fetchNextPage = search.fetchNextPage
   const loadedPage = search.data?.pages.at(-1)?.page ?? 0
 
@@ -336,6 +365,7 @@ export function GlobalSearchPage() {
 
   async function retry(domain: SearchDomain) {
     if (retryDomain) return
+    const retryPage = failurePages[domain] ?? 1
     const generation = retryGeneration.current
     const controller = new AbortController()
     retryAbort.current?.abort()
@@ -343,9 +373,9 @@ export function GlobalSearchPage() {
     setRetryDomain(domain)
     setRetryError(null)
     try {
-      // The API has no stable snapshot token yet, so re-query the same filters and
-      // replace only the failed group in the UI; concurrent changes may shift results.
-      const result = await searchApi.query({ ...searchParams, page: 1 }, { signal: controller.signal })
+      // The API has no stable snapshot token yet, so re-query the exact failed page
+      // and merge it back by page order; concurrent changes may still shift results.
+      const result = await searchApi.query({ ...searchParams, page: retryPage }, { signal: controller.signal })
       if (generation !== retryGeneration.current || controller.signal.aborted) return
       const group = result.groups.find((item) => item.domain === domain)
       if (!group) throw new Error('重试响应缺少对应领域结果')
@@ -356,7 +386,7 @@ export function GlobalSearchPage() {
         })
         return
       }
-      setRetryResults((current) => ({ ...current, [domain]: group }))
+      setRetryPages((current) => ({ ...current, [`${domain}:${retryPage}`]: group }))
     } catch (error) {
       if (controller.signal.aborted || generation !== retryGeneration.current) return
       const detail = errorDetails(error)
@@ -373,8 +403,6 @@ export function GlobalSearchPage() {
     }
   }
 
-  const pages = search.data?.pages ?? []
-  const groups = mergePages(pages).map((group) => retryResults[group.domain] ?? group)
   const visibleGroups = groups.filter((group) =>
     group.items.length > 0 || group.failure || group.totalCount > 0)
   const effectiveTotal = groups.reduce((sum, group) => sum + group.totalCount, 0)
@@ -389,8 +417,9 @@ export function GlobalSearchPage() {
     sort,
     lastLoadedPage: Math.max(1, lastLoadedPage),
   }), [lastLoadedPage, match, query, scope, sort])
+  const hasAnyResults = groups.some((group) => group.items.length > 0 || group.totalCount > 0)
   const allFailed = query.length > 0 && !search.isPending && !search.isError &&
-    groups.length > 0 && groups.every((group) => group.failure)
+    groups.length > 0 && groups.every((group) => group.failure) && !hasAnyResults
   const globalError = !search.data && search.isError ? errorDetails(search.error) : null
   const appendError = search.isFetchNextPageError ? errorDetails(search.error) : null
 
