@@ -38,6 +38,15 @@ import {
   legacyQuickNotePlainText,
   legacyQuickNoteTitle,
 } from './legacy-quick-note'
+import {
+  clearNoteDraft,
+  listNoteDrafts,
+  loadNoteDraft,
+  markNoteDraftDiscarded,
+  restoreStoredBlocks,
+  type NoteDraftScope,
+  type StoredNoteDraft,
+} from './note-draft-storage'
 
 function currentBinding() {
   return getApiBase() || window.location.origin
@@ -75,6 +84,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const [editorDirty, setEditorDirty] = useState(false)
+  const editorDirtyRef = useRef(false)
+  const [editorVersionState, setEditorVersionState] = useState<{ noteId: string; versionId: string } | null>(null)
+  const [localDraftLibraryVersion, setLocalDraftLibraryVersion] = useState(0)
   const [refreshIssueState, setRefreshIssueState] = useState<{ noteId: string; failed: string[] }>({ noteId: '', failed: [] })
   const [returnNoteId] = useState(() => {
     const key = returnVersionStorageKey(ownerId, serverBinding)
@@ -207,6 +219,15 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     return query ? library.filter((item) => item.title.toLocaleLowerCase().includes(query)) : library
   }, [library, search])
   const selectedSource = selectedCurrent.data?.upload
+  const liveCurrentVersionId = selectedSource?.versionId ?? ''
+  const editorVersionId = selectedVersionId ||
+    (editorDirty && editorVersionState?.noteId === selectedNoteId
+      ? editorVersionState.versionId
+      : liveCurrentVersionId)
+  const currentReadFailedBeforeLoad = selectedCurrent.isError && selectedCurrent.data === undefined
+  const serverVersionMoved = !seed && !selectedVersionId && editorDirty &&
+    Boolean(editorVersionId) && Boolean(liveCurrentVersionId) &&
+    editorVersionId !== liveCurrentVersionId
   const selectedNoteVersions = selectedVersions.data ?? EMPTY_NOTE_VERSIONS
   const conflictVersions = useMemo(
     () => selectedNoteVersions.filter((version) =>
@@ -235,6 +256,26 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   }, [conflictMaterialQueries, conflictVersions])
   const legacyCount = quickNotes.data?.totalCount ?? 0
   const refreshIssue = refreshIssueState.noteId === selectedNoteId ? refreshIssueState.failed : EMPTY_REFRESH_ISSUE
+  const activeEditorNoteId = seed?.noteId ?? selectedNoteId
+  const localDrafts = useMemo(() => {
+    void localDraftLibraryVersion
+    return listNoteDrafts(ownerId, serverBinding)
+      .filter(({ draft }) => draft.binding.noteId !== activeEditorNoteId)
+  }, [activeEditorNoteId, localDraftLibraryVersion, ownerId, serverBinding])
+
+  function updateEditorDirty(dirty: boolean) {
+    const wasDirty = editorDirtyRef.current
+    editorDirtyRef.current = dirty
+    if (!dirty) {
+      setEditorVersionState(null)
+    } else if (!wasDirty && !seed && selectedNoteId) {
+      const visibleVersionId = selectedVersionId || liveCurrentVersionId
+      if (visibleVersionId) {
+        setEditorVersionState({ noteId: selectedNoteId, versionId: visibleVersionId })
+      }
+    }
+    setEditorDirty(dirty)
+  }
 
   function blockNavigationWhilePromoting() {
     if (!promoteInFlightRef.current) return false
@@ -245,14 +286,14 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   }
 
   function confirmDiscardEditor(reason: string) {
-    if (!editorDirty) return true
+    if (!editorDirtyRef.current) return true
     return window.confirm(`${DIRTY_DRAFT_NOTICE}\n\n${reason}`)
   }
 
   function beginNew(initial?: NoteEditorSeed): boolean {
     if (blockNavigationWhilePromoting()) return false
     if (!confirmDiscardEditor(initial?.blocks ? '继续将用笔记包内容替换当前编辑器。' : '继续将切换到一份新的空白材料。')) return false
-    setEditorDirty(false)
+    updateEditorDirty(false)
     setSeed(initial ?? { noteId: createMaterialId(), title: '', body: '' })
     setMessage('')
     setError('')
@@ -331,7 +372,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     if (noteId === selectedNoteId && !seed) return
     if (blockNavigationWhilePromoting()) return
     if (!confirmDiscardEditor('继续将打开另一篇笔记。')) return
-    setEditorDirty(false)
+    updateEditorDirty(false)
     setSeed(null)
     setMessage('')
     setError('')
@@ -341,14 +382,15 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   function openVersionId(versionId: string) {
     if (blockNavigationWhilePromoting()) return
     if (!confirmDiscardEditor('继续查看另一版笔记。')) return
-    setEditorDirty(false)
+    updateEditorDirty(false)
     setSeed(null)
     changeInternalNavigation(() => setParams({ note: selectedNoteId, version: versionId }))
   }
 
   async function saved(upload: NoteMaterialUpload) {
     if (!sessionIsActive()) return
-    setEditorDirty(false)
+    updateEditorDirty(false)
+    setLocalDraftLibraryVersion((current) => current + 1)
     setSeed(null)
     setMessage(canViewVersions
       ? '固定材料版本已保存。页面正在回读实际服务端版本与当前选用状态。'
@@ -473,7 +515,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     if (!selectedVersionId) return
     if (blockNavigationWhilePromoting()) return
     if (!confirmDiscardEditor('继续回到服务器当前版本。')) return
-    setEditorDirty(false)
+    updateEditorDirty(false)
     setSeed(null)
     changeInternalNavigation(() => setParams({ note: selectedNoteId }))
   }
@@ -490,6 +532,57 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     if (canViewVersions && selectedVersionId) {
       changeInternalNavigation(() => setParams({ note: selectedNoteId }))
     }
+  }
+
+  function reloadServerVersion() {
+    if (!serverVersionMoved) return
+    if (!confirmDiscardEditor('载入服务器当前版本会删除本页尚未保存到服务器的本机草稿。')) return
+    const scope: NoteDraftScope = { ownerId, serverBinding, noteId: selectedNoteId }
+    const existing = loadNoteDraft(scope)
+    if (existing.status === 'corrupt') {
+      setError(`本机草稿损坏，未自动删除。请先在编辑器中下载或备份恢复副本：${existing.error.message}`)
+      return
+    }
+    if (existing.status === 'ok') {
+      const cleared = clearNoteDraft(scope, existing.draft.localRevision)
+      if (!cleared.ok) {
+        setError(`无法清理本机草稿：${cleared.error.message}`)
+        return
+      }
+    }
+    markNoteDraftDiscarded(scope)
+    updateEditorDirty(false)
+    setSeed(null)
+    setError('')
+    setMessage('已删除这份本机草稿并切回服务器当前版本。')
+    setLocalDraftLibraryVersion((current) => current + 1)
+  }
+
+  function openLocalDraft(draft: StoredNoteDraft) {
+    if (blockNavigationWhilePromoting()) return
+    if (!confirmDiscardEditor('继续将打开当前浏览器中的未提交草稿。')) return
+    updateEditorDirty(false)
+    setError('')
+    setMessage('')
+    if (draft.baseVersionId) {
+      setSeed(null)
+      setMessage('正在打开本机草稿对应的服务器版本；未提交内容仍只在本机，直到保存成功。')
+      changeInternalNavigation(() => setParams({ note: draft.binding.noteId }))
+      return
+    }
+    const restored = restoreStoredBlocks(draft, [])
+    setSeed({
+      noteId: draft.binding.noteId,
+      title: draft.title,
+      body: '',
+      blocks: restored.blocks,
+      legacyNotice: '已从当前浏览器恢复未提交草稿。内容尚未保存到服务器。',
+    })
+    if (restored.missingBlockCount > 0) {
+      setMessage(`本机草稿有 ${restored.missingBlockCount} 个原版本附件无法还原；请核对后再保存。`)
+    }
+    setLocalDraftLibraryVersion((current) => current + 1)
+    changeInternalNavigation(() => setParams({}, { replace: true }))
   }
 
   return <div className="space-y-4">
@@ -568,6 +661,22 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
           {sources.hasNextPage && <div className="border-t border-divider p-3"><Button size="sm" className="w-full" loading={sources.isFetchingNextPage} onClick={() => void sources.fetchNextPage()}>加载更多笔记</Button></div>}
         </Card>
 
+        {localDrafts.length > 0 && <Card className="mt-3 p-4">
+          <div>
+            <h2 className="text-sm font-semibold text-text-1">本机未提交草稿</h2>
+            <p className="mt-1 text-xs leading-5 text-text-3">按当前账号和服务器隔离保存在此浏览器，尚未保存到服务器。</p>
+          </div>
+          <div className="mt-3 space-y-2">
+            {localDrafts.map(({ draft }) => <div key={draft.binding.noteId} className="flex items-center gap-2 rounded-ctl border border-border bg-bg p-3">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-medium text-text-1">{draft.title.trim() || '未命名笔记'}</p>
+                <p className="mt-0.5 text-[11px] text-text-4">本机草稿 · {formatTime(draft.updatedAt)}</p>
+              </div>
+              <Button size="sm" variant="secondary" onClick={() => openLocalDraft(draft)}>继续编辑</Button>
+            </div>)}
+          </div>
+        </Card>}
+
         <details className="rounded-card border border-border bg-bg px-4 py-3 shadow-card">
           <summary className="cursor-pointer text-sm font-medium text-text-2">更多：旧记录与导入{legacyCount > 0 ? ` · ${legacyCount} 条旧记录` : ''}</summary>
           <div className="mt-4 space-y-4">
@@ -639,22 +748,34 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             onPromote={promoteVersion}
           />
         </div>}
-        {selectedNoteId && !selectedVersionId && selectedCurrent.isPending
+        {serverVersionMoved && <InlineAlert className="mb-3" tone="warn" title="服务器当前版本已更新">
+          <p>当前页面仍保留你的未提交草稿和材料节点，没有自动替换。保存会基于本次载入的版本提交；也可以明确丢弃本机草稿后载入服务器最新版本。</p>
+          <Button className="mt-2" size="sm" variant="secondary" onClick={reloadServerVersion}>
+            载入服务器最新版本
+          </Button>
+        </InlineAlert>}
+        {selectedNoteId && !selectedVersionId && selectedCurrent.isPending && !selectedCurrent.data
           ? <Card className="p-6"><Skeleton className="h-8 w-2/3" /><Skeleton className="mt-4 h-56" /><p className="mt-3 text-xs text-text-3">{canViewVersions ? '正在读取当前版本…' : '正在读取笔记…'}</p></Card>
-          : selectedNoteId && !selectedVersionId && selectedCurrent.isError
-            ? <Card className="p-5"><InlineAlert tone="crit" title={canViewVersions ? '当前版本读取失败' : '笔记读取失败'}>{errorText(selectedCurrent.error)}</InlineAlert></Card>
+          : selectedNoteId && !selectedVersionId && currentReadFailedBeforeLoad
+            ? <Card className="space-y-3 p-5">
+              <InlineAlert tone="crit" title={canViewVersions ? '当前版本读取失败' : '笔记读取失败'}>{errorText(selectedCurrent.error)}</InlineAlert>
+              <Button size="sm" variant="secondary" loading={selectedCurrent.isFetching} onClick={() => void selectedCurrent.refetch()}>就地重试</Button>
+            </Card>
             : <NoteEditorPane
+              key={seed ? `seed/${seed.noteId}` : `note/${selectedNoteId}/${selectedVersionId || editorVersionId || 'pending'}`}
               ownerId={ownerId}
               serverBinding={serverBinding}
               api={requestApi}
               showVersionDetails={canViewVersions}
-              versionId={selectedVersionId || selectedSource?.versionId || selectedCurrent.data?.upload.versionId}
+              versionId={seed ? undefined : editorVersionId || undefined}
               seed={seed ?? undefined}
-              onDirtyChange={setEditorDirty}
+              onDirtyChange={updateEditorDirty}
               onSaved={(upload) => void saved(upload)}
               promoteInFlight={promoteInFlight}
               promotingVersionId={promotingVersionId}
               onPromoteVersion={promoteVersion}
+              onRecoverDraft={openLocalDraft}
+              onLocalDraftChange={() => setLocalDraftLibraryVersion((current) => current + 1)}
             />}
       </div>
     </div>
@@ -867,4 +988,4 @@ interface WorkspaceSession {
   controller: AbortController
 }
 
-const DIRTY_DRAFT_NOTICE = '当前编辑内容尚未保存，离开后会丢失。确定继续吗？'
+const DIRTY_DRAFT_NOTICE = '当前编辑内容尚未保存到服务器，但会作为本机草稿保留。确定继续吗？'

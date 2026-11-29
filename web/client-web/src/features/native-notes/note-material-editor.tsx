@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Camera, Download, ImagePlus, PenLine, Plus, RotateCcw, Save, Trash2 } from 'lucide-react'
 import { Button, Card, InlineAlert, Input, Label, PageHeader, Skeleton, StatusBadge, Textarea } from '@/components/ui'
+import { formatTime } from '@/lib/datetime'
 import {
   buildMaterialBundle,
   createMaterialId,
@@ -9,6 +10,7 @@ import {
   parseMaterialVersion,
   type MaterialBundle,
   type MaterialDraftBlock,
+  type NoteMaterialVersion,
   type NoteMaterialUpload,
   type ParsedNoteMaterial,
   type SupportedPhotoMime,
@@ -20,6 +22,27 @@ import { InkCanvasEditor } from './ink-canvas-editor'
 import { exportAndroidNotePackage } from './material-package'
 import { useUnsavedDraft } from '@/lib/unsaved-drafts'
 import { noteDraftRegistrations } from './note-draft-protection'
+import {
+  clearNoteDraft,
+  clearNoteDraftForSnapshot,
+  downloadRawDraft,
+  draftRestoreWarning,
+  isUsableNoteDraftScope,
+  listNoteDrafts,
+  loadNoteDraft,
+  markNoteDraftDiscarded,
+  noteDraftDiscardEpoch,
+  preserveAndClearNoteDraft,
+  restoreStoredBlocks,
+  saveNoteDraft,
+  serializeNoteDraftSnapshot,
+  type NoteDraftLoadResult,
+  type NoteDraftScope,
+  type NoteDraftSnapshot,
+  type NoteDraftStorageError,
+  type RestoredDraftBlocks,
+  type StoredNoteDraft,
+} from './note-draft-storage'
 
 export interface NoteEditorSeed {
   noteId: string
@@ -41,9 +64,12 @@ export interface NoteEditorPaneProps {
   promoteInFlight: boolean
   promotingVersionId: string
   onPromoteVersion: (versionId: string) => Promise<PromoteVersionOutcome>
+  onRecoverDraft?: (draft: StoredNoteDraft) => void
+  onLocalDraftChange?: () => void
 }
 
 interface LoadedEditorProps {
+  ownerId: string
   noteId: string
   title: string
   blocks: MaterialDraftBlock[]
@@ -63,7 +89,27 @@ interface LoadedEditorProps {
   promoteInFlight: boolean
   promotingVersionId: string
   onPromoteVersion: (versionId: string) => Promise<PromoteVersionOutcome>
+  onLocalDraftChange?: () => void
+  serverTitle?: string
+  serverBlocks?: MaterialDraftBlock[]
+  draftScope?: NoteDraftScope
+  initialDraftGate?: DraftGate
 }
+
+interface AcceptedEditorLoad {
+  versionId: string
+  material: NoteMaterialVersion
+  hydrated: {
+    parsed: ParsedNoteMaterial
+    blocks: MaterialDraftBlock[]
+  }
+}
+
+type DraftGate =
+  | { kind: 'none' }
+  | { kind: 'restored'; draft: StoredNoteDraft; warning: string; missingBlockCount: number }
+  | { kind: 'stale'; draft: StoredNoteDraft }
+  | { kind: 'corrupt'; error: NoteDraftStorageError; raw: string }
 
 export function NoteEditorPane({
   ownerId,
@@ -77,6 +123,8 @@ export function NoteEditorPane({
   promoteInFlight,
   promotingVersionId,
   onPromoteVersion,
+  onRecoverDraft,
+  onLocalDraftChange,
 }: NoteEditorPaneProps) {
   const material = useQuery({
     queryKey: ['native-note-material', ownerId, serverBinding, versionId],
@@ -98,11 +146,35 @@ export function NoteEditorPane({
     },
     enabled: Boolean(material.data),
   })
+  const dirtyRef = useRef(false)
+  const [acceptedLoad, setAcceptedLoad] = useState<AcceptedEditorLoad | null>(null)
+
+  useEffect(() => {
+    if (!versionId || !material.data || !hydrated.data) return
+    setAcceptedLoad((current) => {
+      if (current?.versionId === versionId && dirtyRef.current) return current
+      if (current?.versionId === versionId &&
+          current.material === material.data && current.hydrated === hydrated.data) {
+        return current
+      }
+      return { versionId, material: material.data, hydrated: hydrated.data }
+    })
+  }, [hydrated.data, material.data, versionId])
+
+  const updateDirty = useCallback((dirty: boolean) => {
+    dirtyRef.current = dirty
+    onDirtyChange?.(dirty)
+  }, [onDirtyChange])
 
   if (!versionId) {
-    if (!seed) return <EmptyEditor />
-    return <LoadedEditor
+    if (!seed) return <EmptyEditor
+      ownerId={ownerId}
+      serverBinding={serverBinding}
+      onRecoverDraft={onRecoverDraft}
+    />
+    return <DraftAwareEditor
       key={`seed/${seed.noteId}`}
+      ownerId={ownerId}
       noteId={seed.noteId}
       title={seed.title}
       blocks={seed.blocks ?? [{ id: createMaterialId(), kind: 'markdown', text: seed.body }]}
@@ -114,56 +186,183 @@ export function NoteEditorPane({
       serverBinding={serverBinding}
       api={api}
       showVersionDetails={showVersionDetails}
-      onDirtyChange={onDirtyChange}
+      onDirtyChange={updateDirty}
       onSaved={onSaved}
       promoteInFlight={promoteInFlight}
       promotingVersionId={promotingVersionId}
       onPromoteVersion={onPromoteVersion}
+      onLocalDraftChange={onLocalDraftChange}
     />
   }
 
-  if (material.isPending || hydrated.isPending) {
+  const acceptedForVersion = acceptedLoad?.versionId === versionId ? acceptedLoad : null
+  if (!acceptedForVersion) {
+    if (material.isError) {
+      return <LoadFailureCard
+        title="笔记读取失败"
+        detail={errorText(material.error)}
+        retrying={material.isFetching}
+        onRetry={() => void material.refetch()}
+      />
+    }
+    if (hydrated.isError) {
+      return <LoadFailureCard
+        title={showVersionDetails ? '材料原字节核对失败' : '笔记内容读取失败'}
+        detail={errorText(hydrated.error)}
+        retrying={hydrated.isFetching}
+        onRetry={() => void hydrated.refetch()}
+      />
+    }
     return <Card className="space-y-3 p-5"><Skeleton className="h-9 w-2/3" /><Skeleton className="h-56" /><p className="text-xs text-text-3">{showVersionDetails ? '正在核对固定材料、正文块和图片原字节…' : '正在载入笔记内容…'}</p></Card>
   }
-  if (material.isError) {
-    return <Card className="p-5"><InlineAlert tone="crit" title="笔记读取失败">{errorText(material.error)}</InlineAlert></Card>
-  }
-  if (hydrated.isError || !hydrated.data) {
-    return <Card className="p-5"><InlineAlert tone="crit" title={showVersionDetails ? '材料原字节核对失败' : '笔记内容读取失败'}>{errorText(hydrated.error)}</InlineAlert></Card>
+
+  const parsed = acceptedForVersion.hydrated.parsed
+  const refreshFailures = [
+    material.isError ? `版本：${errorText(material.error)}` : '',
+    hydrated.isError ? `正文材料：${errorText(hydrated.error)}` : '',
+  ].filter(Boolean)
+
+  async function retryRefresh() {
+    if (material.isError) {
+      const result = await material.refetch()
+      if (result.isError) return
+    }
+    if (hydrated.isError) await hydrated.refetch()
   }
 
-  const parsed = hydrated.data.parsed
-  return <LoadedEditor
-    key={`${parsed.versionId}/${parsed.revision}`}
-    noteId={parsed.noteId}
-    title={parsed.title}
-    blocks={hydrated.data.blocks}
-    revision={parsed.revision}
-    noteCreatedAtMillis={parsed.createdAtMillis}
-    baseVersionId={parsed.versionId}
-    isCurrent={material.data.upload.isCurrent}
-    preservedRecordings={parsed.recordingEntries}
-    preservedFiles={parsed.manifestFiles}
-    sourceInputJson={parsed.sourceInputJson}
-    serverBinding={serverBinding}
-    api={api}
-    showVersionDetails={showVersionDetails}
-    onDirtyChange={onDirtyChange}
-    onSaved={onSaved}
-    promoteInFlight={promoteInFlight}
-    promotingVersionId={promotingVersionId}
-    onPromoteVersion={onPromoteVersion}
-  />
+  return <>
+    {refreshFailures.length > 0 && <InlineAlert className="mb-3" tone="crit" title="笔记刷新失败，本机草稿已保留">
+      <p>{refreshFailures.join('；')}。当前正文、材料节点和未确认提交仍保留在本页，没有被替换。</p>
+      <Button
+        className="mt-2"
+        size="sm"
+        variant="secondary"
+        loading={material.isFetching || hydrated.isFetching}
+        onClick={() => void retryRefresh()}
+      >
+        就地重试
+      </Button>
+    </InlineAlert>}
+    <DraftAwareEditor
+      key={`${parsed.versionId}/${parsed.revision}`}
+      ownerId={ownerId}
+      noteId={parsed.noteId}
+      title={parsed.title}
+      blocks={acceptedForVersion.hydrated.blocks}
+      revision={parsed.revision}
+      noteCreatedAtMillis={parsed.createdAtMillis}
+      baseVersionId={parsed.versionId}
+      isCurrent={acceptedForVersion.material.upload.isCurrent}
+      preservedRecordings={parsed.recordingEntries}
+      preservedFiles={parsed.manifestFiles}
+      sourceInputJson={parsed.sourceInputJson}
+      serverBinding={serverBinding}
+      api={api}
+      showVersionDetails={showVersionDetails}
+      onDirtyChange={updateDirty}
+      onSaved={onSaved}
+      promoteInFlight={promoteInFlight}
+      promotingVersionId={promotingVersionId}
+      onPromoteVersion={onPromoteVersion}
+      onLocalDraftChange={onLocalDraftChange}
+    />
+  </>
 }
 
-function EmptyEditor() {
+function EmptyEditor({
+  ownerId,
+  serverBinding,
+  onRecoverDraft,
+}: {
+  ownerId: string
+  serverBinding: string
+  onRecoverDraft?: (draft: StoredNoteDraft) => void
+}) {
+  const [drafts] = useState(() => listNoteDrafts(ownerId, serverBinding))
   return <Card className="min-h-[30rem] p-8">
     <div className="mx-auto flex max-w-sm flex-col items-center justify-center py-20 text-center">
       <span className="grid size-14 place-items-center rounded-full bg-surface-2 text-primary"><ImagePlus className="size-6" aria-hidden /></span>
       <h2 className="mt-4 text-lg font-semibold text-text-1">选一篇笔记或新建笔记</h2>
-      <p className="mt-2 text-sm leading-6 text-text-3">写好标题和内容后保存。保存遇到问题时，当前页面中的内容会保留，可重试。</p>
+      <p className="mt-2 text-sm leading-6 text-text-3">写好标题和内容后保存。未保存内容会作为本机草稿保留；保存遇到问题时可重试。</p>
+      {drafts.length > 0 && onRecoverDraft && <section className="mt-6 w-full space-y-2 border-t border-divider pt-5 text-left" aria-labelledby="local-draft-heading">
+        <h3 id="local-draft-heading" className="text-sm font-semibold text-text-1">本机未提交草稿</h3>
+        <p className="text-xs leading-5 text-text-3">这些内容只保存在当前浏览器，尚未保存到服务器。</p>
+        {drafts.map(({ draft }) => <button
+          key={draft.binding.noteId}
+          type="button"
+          className="flex w-full items-center gap-3 rounded-ctl border border-border bg-surface px-3 py-2 text-left hover:border-border-strong"
+          onClick={() => onRecoverDraft(draft)}
+        >
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-sm font-medium text-text-1">{draft.title.trim() || '未命名笔记'}</span>
+            <span className="mt-0.5 block text-[11px] text-text-4">本机草稿 · {formatTime(draft.updatedAt)}</span>
+          </span>
+          <span className="text-xs text-primary">继续编辑</span>
+        </button>)}
+      </section>}
     </div>
   </Card>
+}
+
+function LoadFailureCard({
+  title,
+  detail,
+  retrying,
+  onRetry,
+}: {
+  title: string
+  detail: string
+  retrying: boolean
+  onRetry: () => void
+}) {
+  return <Card className="space-y-3 p-5">
+    <InlineAlert tone="crit" title={title}>{detail}</InlineAlert>
+    <Button size="sm" variant="secondary" loading={retrying} onClick={onRetry}>就地重试</Button>
+  </Card>
+}
+
+function DraftAwareEditor(props: LoadedEditorProps) {
+  const scope = useMemo<NoteDraftScope>(() => ({
+    ownerId: props.ownerId,
+    serverBinding: props.serverBinding,
+    noteId: props.noteId,
+  }), [props.noteId, props.ownerId, props.serverBinding])
+  const [initialLoad] = useState<NoteDraftLoadResult>(() =>
+    isUsableNoteDraftScope(scope) ? loadNoteDraft(scope) : { status: 'none' })
+  const restored = useMemo<{ draft: StoredNoteDraft; blocks: RestoredDraftBlocks } | null>(() => {
+    if (initialLoad.status !== 'ok') return null
+    if (initialLoad.draft.baseVersionId !== props.baseVersionId) return null
+    return {
+      draft: initialLoad.draft,
+      blocks: restoreStoredBlocks(initialLoad.draft, props.blocks),
+    }
+  }, [initialLoad, props.baseVersionId, props.blocks])
+  const initialGate = useMemo<DraftGate>(() => {
+    if (initialLoad.status === 'none') return { kind: 'none' }
+    if (initialLoad.status === 'corrupt') {
+      return { kind: 'corrupt', error: initialLoad.error, raw: initialLoad.raw }
+    }
+    if (initialLoad.draft.baseVersionId !== props.baseVersionId) {
+      return { kind: 'stale', draft: initialLoad.draft }
+    }
+    const missingBlockCount = restored?.blocks.missingBlockCount ?? 0
+    return {
+      kind: 'restored',
+      draft: initialLoad.draft,
+      missingBlockCount,
+      warning: draftRestoreWarning(initialLoad.draft, missingBlockCount),
+    }
+  }, [initialLoad, props.baseVersionId, restored])
+
+  return <LoadedEditor
+    {...props}
+    title={restored?.draft.title ?? props.title}
+    blocks={restored?.blocks.blocks ?? props.blocks}
+    serverTitle={props.title}
+    serverBlocks={props.blocks}
+    draftScope={scope}
+    initialDraftGate={initialGate}
+  />
 }
 
 function LoadedEditor({
@@ -186,7 +385,13 @@ function LoadedEditor({
   promoteInFlight,
   promotingVersionId,
   onPromoteVersion,
+  onLocalDraftChange,
+  serverTitle: serverDisplayTitle = initialTitle,
+  serverBlocks: serverDisplayBlocks = initialBlocks,
+  draftScope,
+  initialDraftGate = { kind: 'none' },
 }: LoadedEditorProps) {
+  const initialRestoredDraft = initialDraftGate.kind === 'restored' ? initialDraftGate.draft : null
   const [title, setTitle] = useState(initialTitle)
   const [blocks, setBlocks] = useState<MaterialDraftBlock[]>(initialBlocks)
   const [versionId, setVersionId] = useState(createMaterialId)
@@ -198,19 +403,101 @@ function LoadedEditor({
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [storageConsent, setStorageConsent] = useState(false)
-  const [dirty, setDirty] = useState(false)
-  const [textDirty, setTextDirty] = useState(false)
+  const [dirty, setDirty] = useState(Boolean(initialRestoredDraft))
+  const [textDirty, setTextDirty] = useState(Boolean(initialRestoredDraft))
   const [inkPending, setInkPending] = useState(false)
+  const [draftGate, setDraftGate] = useState<DraftGate>(initialDraftGate)
+  const [draftStorageError, setDraftStorageError] = useState<NoteDraftStorageError | null>(null)
+  const [draftLocalSavedAt, setDraftLocalSavedAt] = useState<string | null>(initialRestoredDraft?.updatedAt ?? null)
+  const [draftOmittedCount, setDraftOmittedCount] = useState(initialRestoredDraft?.omittedAttachmentCount ?? 0)
+  const [draftWritesPaused, setDraftWritesPaused] = useState(false)
   const [inkEditor, setInkEditor] = useState<{ id: string; ink: Record<string, unknown>; sessionId: string } | null>(null)
   const inkEditorRef = useRef<{ id: string; ink: Record<string, unknown>; sessionId: string } | null>(null)
   const inkSessionIdRef = useRef<string | null>(null)
   const uploadSessionRef = useRef<EditorUploadSession | null>(null)
+  const draftRevisionRef = useRef(initialRestoredDraft?.localRevision ?? 0)
+  const draftSnapshotRef = useRef<NoteDraftSnapshot>({ title: initialTitle, blocks: initialBlocks, baseVersionId })
+  const draftDirtyRef = useRef(Boolean(initialRestoredDraft))
+  const draftGateRef = useRef<DraftGate>(initialDraftGate)
+  const draftWritesBlockedRef = useRef(false)
+  const draftDiscardEpochAtMountRef = useRef(draftScope ? noteDraftDiscardEpoch(draftScope) : 0)
   const editable = !busy && !exporting && !frozen && isCurrent
   const editableRef = useRef(editable)
   useEffect(() => {
     editableRef.current = editable
   }, [editable])
-  const canSubmit = editable && blocks.length > 0 && storageConsent && !inkEditor && !inkPending
+  useLayoutEffect(() => {
+    draftSnapshotRef.current = { title, blocks, baseVersionId }
+  }, [baseVersionId, blocks, title])
+  useLayoutEffect(() => {
+    draftDirtyRef.current = dirty || inkPending
+  }, [dirty, inkPending])
+  useLayoutEffect(() => {
+    draftGateRef.current = draftGate
+  }, [draftGate])
+  const draftWritesEnabled = Boolean(
+    draftScope && isUsableNoteDraftScope(draftScope) &&
+    (draftGate.kind === 'none' || draftGate.kind === 'restored') &&
+    !draftWritesPaused,
+  )
+  const persistDraft = useCallback((snapshot?: NoteDraftSnapshot, force = false, notify = true) => {
+    if (!draftScope || !isUsableNoteDraftScope(draftScope)) return
+    if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return
+    if (draftWritesBlockedRef.current) return
+    const gate = draftGateRef.current
+    if (gate.kind === 'stale' || gate.kind === 'corrupt') return
+    if (!draftDirtyRef.current && !force) return
+    const current = snapshot ?? draftSnapshotRef.current
+    const result = saveNoteDraft(draftScope, current, draftRevisionRef.current)
+    if (result.ok) {
+      draftRevisionRef.current = result.draft.localRevision
+      if (notify) {
+        setDraftStorageError(null)
+        setDraftLocalSavedAt(result.draft.updatedAt)
+        setDraftOmittedCount(result.draft.omittedAttachmentCount ?? 0)
+        onLocalDraftChange?.()
+      }
+      return
+    }
+    if (notify) setDraftStorageError(result.error)
+    if (result.error.code === 'cross-tab-conflict') {
+      draftWritesBlockedRef.current = true
+      if (notify) setDraftWritesPaused(true)
+    }
+  }, [draftScope, onLocalDraftChange])
+  const persistDraftRef = useRef(persistDraft)
+  useLayoutEffect(() => {
+    persistDraftRef.current = persistDraft
+  }, [persistDraft])
+  const persistOnUnmount = useCallback(() => {
+    if (!draftScope) return
+    if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return
+    persistDraftRef.current(undefined, false, false)
+  }, [draftScope])
+
+  useEffect(() => {
+    if (!dirty || !draftWritesEnabled) return
+    const timer = window.setTimeout(() => persistDraftRef.current(), 450)
+    return () => window.clearTimeout(timer)
+  }, [blocks, dirty, draftWritesEnabled, title])
+
+  useEffect(() => {
+    const flush = () => persistDraftRef.current()
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flush()
+    }
+    window.addEventListener('pagehide', flush)
+    window.addEventListener('beforeunload', flush)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.removeEventListener('pagehide', flush)
+      window.removeEventListener('beforeunload', flush)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      persistOnUnmount()
+    }
+  }, [persistOnUnmount])
+  const canSubmit = !busy && !exporting && isCurrent &&
+    blocks.length > 0 && storageConsent && !inkEditor && !inkPending
   const noteDrafts = noteDraftRegistrations({
     noteId,
     title,
@@ -225,6 +512,77 @@ function LoadedEditor({
   useUnsavedDraft(noteDrafts.photos.active, noteDrafts.photos.descriptor)
   useUnsavedDraft(noteDrafts.ink.active, noteDrafts.ink.descriptor)
   useUnsavedDraft(noteDrafts.material.active, noteDrafts.material.descriptor)
+
+  function downloadCurrentDraft() {
+    if (!draftScope) return
+    downloadRawDraft(serializeNoteDraftSnapshot(draftScope, draftSnapshotRef.current), noteId)
+  }
+
+  function downloadGateDraft(gate: Extract<DraftGate, { kind: 'restored' | 'stale' | 'corrupt' }>) {
+    if (gate.kind === 'corrupt') {
+      downloadRawDraft(gate.raw, noteId)
+      return
+    }
+    downloadRawDraft(JSON.stringify(gate.draft), noteId)
+  }
+
+  function discardGateDraft(gate: Extract<DraftGate, { kind: 'restored' | 'stale' }>) {
+    if (!draftScope || !window.confirm('确认删除这份仅保存在本机的未提交草稿？删除后不能从本机恢复。')) return
+    const result = clearNoteDraft(draftScope, gate.draft.localRevision)
+    if (!result.ok) {
+      setDraftStorageError(result.error)
+      return
+    }
+    draftRevisionRef.current = 0
+    draftWritesBlockedRef.current = false
+    draftGateRef.current = { kind: 'none' }
+    setDraftWritesPaused(false)
+    setDraftGate({ kind: 'none' })
+    setDraftStorageError(null)
+    setDraftOmittedCount(0)
+    setDraftLocalSavedAt(null)
+    if (gate.kind === 'restored') {
+      setTitle(serverDisplayTitle)
+      setBlocks(serverDisplayBlocks)
+      setDirty(false)
+      draftDirtyRef.current = false
+      setTextDirty(false)
+      setFrozen(null)
+      setProgress(null)
+      setMessage('已删除本机未提交草稿，编辑器已回到服务器当前内容。')
+    } else {
+      setMessage('已删除基于旧版本的本机草稿。当前编辑器仍显示服务器当前内容，后续修改会重新写入本机草稿。')
+    }
+    onLocalDraftChange?.()
+  }
+
+  function clearCorruptDraft(gate: Extract<DraftGate, { kind: 'corrupt' }>) {
+    if (!draftScope || !window.confirm('将损坏草稿另存为本机恢复副本并释放草稿键。原始内容仍会保留在恢复副本中，是否继续？')) return
+    const result = preserveAndClearNoteDraft(draftScope)
+    if (!result.ok) {
+      setDraftStorageError(result.error)
+      return
+    }
+    draftRevisionRef.current = 0
+    draftWritesBlockedRef.current = false
+    draftGateRef.current = { kind: 'none' }
+    setDraftWritesPaused(false)
+    setDraftGate({ kind: 'none' })
+    setDraftStorageError(null)
+    setDraftOmittedCount(0)
+    setDraftLocalSavedAt(null)
+    setMessage('损坏草稿已另存为恢复副本，草稿键已释放；当前编辑器内容尚未保存到服务器。')
+    onLocalDraftChange?.()
+    const raw = gate.raw
+    window.setTimeout(() => downloadRawDraft(raw, noteId), 0)
+  }
+
+  function retryDraftWrite() {
+    draftWritesBlockedRef.current = false
+    setDraftWritesPaused(false)
+    setDraftStorageError(null)
+    persistDraftRef.current(undefined, true)
+  }
 
   const requireUploadSession = useCallback(() => {
     const session = uploadSessionRef.current
@@ -303,6 +661,8 @@ function LoadedEditor({
     setBusy(true)
     setError('')
     setMessage('')
+    persistDraftRef.current({ title, blocks, baseVersionId }, true)
+    draftWritesBlockedRef.current = true
     try {
       let batch = frozen
       if (!batch) {
@@ -338,6 +698,29 @@ function LoadedEditor({
         setProgress,
       )
       assertUploadSessionActive(session)
+      const gate = draftGateRef.current
+      const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
+      if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
+        const cleared = clearNoteDraftForSnapshot(draftScope, { title, blocks, baseVersionId })
+        if (cleared.ok) {
+          markNoteDraftDiscarded(draftScope)
+          draftRevisionRef.current = 0
+          draftWritesBlockedRef.current = true
+          draftGateRef.current = { kind: 'none' }
+          setDraftWritesPaused(false)
+          setDraftGate({ kind: 'none' })
+          setDraftLocalSavedAt(null)
+          setDraftOmittedCount(0)
+          setDraftStorageError(null)
+          onLocalDraftChange?.()
+        } else {
+          setDraftStorageError(cleared.error)
+          setDraftWritesPaused(true)
+        }
+      } else {
+        draftWritesBlockedRef.current = false
+      }
+      draftDirtyRef.current = false
       setMessage(upload.hasConflict
         ? '内容已完整保存，但另一端也保存了修改；两份内容均已保留，请选择采用哪一份。'
         : '正文已同步。')
@@ -346,6 +729,8 @@ function LoadedEditor({
       onSaved(upload)
     } catch (failure) {
       if (!isUploadSessionActive(session)) return
+      draftWritesBlockedRef.current = false
+      persistDraftRef.current({ title, blocks, baseVersionId }, true)
       setError(`${errorText(failure)}。本次提交状态已保留，可在本页重试。`)
     } finally {
       if (isUploadSessionActive(session)) setBusy(false)
@@ -510,6 +895,33 @@ function LoadedEditor({
 
     <div className="space-y-4 p-5">
       {legacyNotice && <InlineAlert tone="warn" title="旧闪念兼容副本">{legacyNotice}</InlineAlert>}
+      {draftGate.kind === 'restored' && <InlineAlert tone="warn" title="已恢复本机未提交草稿">
+        <p>
+          这是 {formatTime(draftGate.draft.updatedAt)} 保存在当前浏览器的草稿，尚未保存到服务器；页面显示的内容不是服务器已保存版本。
+        </p>
+        {draftGate.warning && <p className="mt-1">{draftGate.warning}</p>}
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="secondary" onClick={() => downloadGateDraft(draftGate)}>下载原始草稿</Button>
+          <Button size="sm" variant="ghost" onClick={() => discardGateDraft(draftGate)}>放弃本机草稿</Button>
+        </div>
+      </InlineAlert>}
+      {draftGate.kind === 'stale' && <InlineAlert tone="warn" title="本机草稿基于旧版本，未自动载入">
+        <p>
+          服务器上的当前内容已经变化。为避免把旧版本附件混入新版本，编辑器没有自动载入本机草稿；草稿仍完整保留在本机。
+          在下载或放弃它之前，本页对服务器内容的新修改不会覆盖这份草稿槽。
+        </p>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="secondary" onClick={() => downloadGateDraft(draftGate)}>下载原始草稿</Button>
+          <Button size="sm" variant="ghost" onClick={() => discardGateDraft(draftGate)}>放弃本机草稿</Button>
+        </div>
+      </InlineAlert>}
+      {draftGate.kind === 'corrupt' && <InlineAlert tone="crit" title="本机草稿损坏，未自动覆盖">
+        <p>{draftGate.error.message} 损坏原文仍保留在本机，可先下载或另存恢复副本。</p>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="secondary" onClick={() => downloadGateDraft(draftGate)}>下载损坏草稿</Button>
+          <Button size="sm" variant="ghost" onClick={() => clearCorruptDraft(draftGate)}>备份并释放草稿键</Button>
+        </div>
+      </InlineAlert>}
       {lockedReason && <InlineAlert tone={!isCurrent ? 'warn' : 'info'}>{lockedReason}</InlineAlert>}
       {showVersionDetails && (
         <section className="rounded-ctl border border-border bg-surface p-3" aria-labelledby="note-save-identity">
@@ -614,7 +1026,9 @@ function LoadedEditor({
       <section className="space-y-3 rounded-card border border-border bg-surface p-4" aria-labelledby="note-save-heading">
         <div>
           <h2 id="note-save-heading" className="text-sm font-semibold text-text-1">保存与同步</h2>
-          <p className="mt-1 text-xs leading-5 text-text-3">草稿仅保存在当前页面内存中，离开或刷新前请保存到服务器。</p>
+          <p className="mt-1 text-xs leading-5 text-text-3">
+            未保存内容会自动写入当前浏览器的本机草稿，离开或刷新后可在同一账号和服务器下恢复；本机草稿不等于服务器已保存。
+          </p>
         </div>
         <label className="flex items-start gap-2 rounded-ctl border border-border bg-bg p-3 text-xs leading-5 text-text-2">
           <input
@@ -647,6 +1061,27 @@ function LoadedEditor({
             {showVersionDetails ? ` · ${progress.currentPath}` : ''}
           </p>
         </div>}
+        {dirty && draftWritesEnabled && <p className="text-xs leading-5 text-text-3">
+          本机草稿：{draftStorageError
+            ? '写入失败，当前页面内容仍在'
+            : draftLocalSavedAt
+              ? `已于 ${formatTime(draftLocalSavedAt)} 写入浏览器，尚未保存到服务器`
+              : '等待写入浏览器'}
+        </p>}
+        {draftOmittedCount > 0 && <InlineAlert tone="warn" title="部分新附件未写入本机草稿">
+          {draftOmittedCount} 个新附件超过浏览器本机存储范围。它们仍保留在当前页面，请尽快保存到服务器。
+        </InlineAlert>}
+        {draftStorageError && <InlineAlert tone="warn" title="本机草稿写入遇到问题">
+          <p>{draftStorageError.message}</p>
+          {draftStorageError.recoveryKey && <p className="mt-1 break-all text-[11px]">恢复副本键：<span className="mono">{draftStorageError.recoveryKey}</span></p>}
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            {draftStorageError.code !== 'cross-tab-conflict' && <Button size="sm" variant="secondary" onClick={retryDraftWrite}>重试写入本机草稿</Button>}
+            <Button size="sm" variant="ghost" onClick={downloadCurrentDraft}>下载本页草稿</Button>
+          </div>
+          {draftStorageError.code === 'cross-tab-conflict' && <p className="mt-1 text-xs">
+            为免覆盖另一标签页更新，本页已停止自动写入本机草稿。当前页面内容仍在，可直接保存到服务器。
+          </p>}
+        </InlineAlert>}
         {error && <InlineAlert tone="crit" title="未完成">{error}</InlineAlert>}
         {message && <InlineAlert tone={message.includes('选择采用哪一份') ? 'warn' : 'ok'}>{message}</InlineAlert>}
       </section>
