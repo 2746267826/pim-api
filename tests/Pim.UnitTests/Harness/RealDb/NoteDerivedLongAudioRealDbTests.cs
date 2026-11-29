@@ -201,9 +201,14 @@ public sealed class NoteDerivedLongAudioRealDbTests
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
+        await using (var timeout = connection.CreateCommand())
+        {
+            timeout.CommandText = "SET lock_timeout = '300ms'";
+            await timeout.ExecuteNonQueryAsync();
+        }
         await using var command = connection.CreateCommand();
         command.CommandText =
-            "SET lock_timeout = '300ms'; UPDATE ai_request_logs SET response_text = @text WHERE id = @id";
+            "UPDATE ai_request_logs SET response_text = @text WHERE id = @id";
         command.Parameters.AddWithValue("text", text);
         command.Parameters.AddWithValue("id", receiptId);
         try
