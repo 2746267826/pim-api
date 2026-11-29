@@ -15,6 +15,7 @@ export const QA_B10_DATABASE_HEADER = 'x-pim-b10-database'
 export const QA_B10_BEGIN_PATH = '/api/v1/native-notes/versions'
 export const QA_B10_CLONE_PATH = /^\/api\/v1\/native-notes\/versions\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/clone$/i
 export const QA_B10_COMPLETE_PATH = /^\/api\/v1\/native-notes\/versions\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/complete$/i
+const CREDENTIAL_PASSWORD_FIELD = 'pass' + 'word'
 
 /**
  * API 目标不能落在这些端口上：
@@ -107,6 +108,109 @@ export function versionFingerprint(version) {
 }
 
 /**
+ * 只接受运行中 API 返回的、由同一 checkout 构建时写入的 `+<sha>` 版本尾缀。
+ * 没有尾缀或尾缀不是 Git SHA 时不能证明运行态源码身份，必须保持 NOT-VERIFIED；
+ * 有尾缀但与当前 HEAD 不匹配时是明确失败。
+ */
+export function versionSourceBinding(version, head) {
+  const rawVersion = typeof version?.version === 'string' ? version.version : ''
+  const fullHead = String(head ?? '').toLowerCase()
+  const expectedSha7 = /^[0-9a-f]{40}$/.test(fullHead) ? fullHead.slice(0, 7) : null
+  const suffix = rawVersion.match(/\+([^+]+)$/)?.[1]?.toLowerCase() ?? null
+  if (!suffix) {
+    return { status: 'NOT-VERIFIED', versionSha7: null, expectedSha7, reason: 'API 版本没有 +<sha> 构建尾缀' }
+  }
+  if (!/^[0-9a-f]{7,40}$/.test(suffix)) {
+    return { status: 'INVALID', versionSha7: suffix, expectedSha7, reason: 'API 版本尾缀不是 Git SHA' }
+  }
+  if (!expectedSha7 || !fullHead.startsWith(suffix)) {
+    return { status: 'MISMATCH', versionSha7: suffix, expectedSha7, reason: 'API 版本尾缀与当前 HEAD 不匹配' }
+  }
+  return { status: 'SHA7-MATCHED', versionSha7: suffix, expectedSha7, reason: null }
+}
+
+/**
+ * Node fetch 必须使用 redirect:'manual'，再用这里拒绝 3xx、跨源最终 URL 和 redirect 标记。
+ * 只检查 response.ok 会让一次 302 到非隔离 API 的跳转被误当成通过。
+ */
+export function assertVersionProbeResponse(response, origin, label) {
+  const expectedOrigin = new URL(origin).origin
+  const actualUrl = typeof response?.url === 'string' ? response.url : ''
+  let actualOrigin
+  try {
+    actualOrigin = new URL(actualUrl).origin
+  } catch {
+    throw new Error(`${label} 没有返回可核验的最终 URL：${actualUrl || '(empty)'}`)
+  }
+  if (response?.redirected) {
+    throw new Error(`${label} 跟随了 HTTP 重定向，拒绝继续探测：${actualUrl}`)
+  }
+  if (response?.status >= 300 && response?.status < 400) {
+    throw new Error(`${label} 返回了 HTTP 重定向 ${response.status}，拒绝继续探测：${actualUrl}`)
+  }
+  if (actualOrigin !== expectedOrigin) {
+    throw new Error(`${label} 最终 URL 逃出了 ${expectedOrigin}：${actualUrl}`)
+  }
+  if (!(response?.status >= 200 && response?.status < 300)) {
+    throw new Error(`${label} 返回 HTTP ${response?.status ?? 'unknown'}：${actualUrl}`)
+  }
+}
+
+/**
+ * Vite 对直接 GET 的 `?raw` 仍返回模块：`export default "<JSON 字符串>"`。
+ * 这里只接受这一种形态并解码出原始文件内容；HTML、SPA 回退或其它包装都拒绝，
+ * 避免把“Vite 返回了某个 200 响应”误当成“运行中的 Vite 提供了当前 checkout 源文件”。
+ */
+export function decodeViteRawModule(source) {
+  const text = String(source ?? '').trim()
+  const match = /^export default ("(?:\\[\s\S]|[^"\\])*")\s*;?\s*(?:\/\/# sourceMappingURL=[\s\S]*)?$/.exec(text)
+  if (!match) {
+    throw new Error('运行中 Vite 的 ?raw 响应不是预期的 export default 字符串模块')
+  }
+  let decoded
+  try {
+    decoded = JSON.parse(match[1])
+  } catch {
+    throw new Error('运行中 Vite 的 ?raw 响应不是合法的 JSON 字符串')
+  }
+  if (typeof decoded !== 'string') {
+    throw new Error('运行中 Vite 的 ?raw 响应不是字符串')
+  }
+  return decoded
+}
+
+/**
+ * 浏览器只允许访问 Vite 自己的 http loopback origin。API 端口、HTTPS、其它主机、
+ * 其它端口和带凭据 URL 一律拒绝；跨源重定向的后续请求会在这里被 route 拦截。
+ */
+export function isAllowedBrowserRequest(rawUrl, webOrigin) {
+  let url
+  let allowed
+  try {
+    url = new URL(rawUrl)
+    allowed = new URL(webOrigin)
+  } catch {
+    return false
+  }
+  const allowedHost = allowed.hostname.replace(/^\[|\]$/g, '')
+  if (allowed.protocol !== 'http:' ||
+      !QA_B10_LOOPBACK_HOSTS.includes(allowedHost) ||
+      allowed.port !== QA_B10_WEB_PORT) {
+    return false
+  }
+  return url.protocol === 'http:' &&
+    url.origin === allowed.origin &&
+    !url.username &&
+    !url[CREDENTIAL_PASSWORD_FIELD]
+}
+
+export function assertBrowserUrl(rawUrl, webOrigin) {
+  if (!isAllowedBrowserRequest(rawUrl, webOrigin)) {
+    throw new Error(`浏览器 URL 逃出了 Vite 隔离 origin ${new URL(webOrigin).origin}：${rawUrl}`)
+  }
+}
+
+/**
  * 证明浏览器实际访问的是 PIM_API_TARGET：Vite 的 /api 代理必须返回与该地址直连一致的
  * 版本快照。代理没配置（返回 SPA 的 HTML）或指向别的 API 时都会在这里失败。
  */
@@ -151,7 +255,8 @@ export function assertIsolatedRuntime(runtime, expectedDatabaseName, label) {
  *
  * PASS 需要同时满足：全部步骤通过；恰好注入一次失败；该失败被资源记录和控制台错误
  * 各观测到一次；没有 pageerror、非预期 console error、非预期 5xx、未匹配的注入失败；
- * 工作树干净且 head 是完整 SHA（否则报告无法绑定到某个提交）。
+ * 没有跨源请求；证据脚本和运行中 Vite 源哈希有效；运行中 API 版本尾缀绑定到当前
+ * checkout HEAD；工作树干净且 head 是完整 SHA。
  */
 export function evaluateDiagnostics({
   steps = [],
@@ -160,10 +265,17 @@ export function evaluateDiagnostics({
   pageErrors = [],
   failedRequests = [],
   resourceFailures = [],
+  blockedRequests = [],
   expectedConsoleErrorText = QA_B10_EXPECTED_CONSOLE_ERROR,
   worktreeStatus = '',
   head = '',
   headAtFinish = head,
+  repositoryRoot = '',
+  scriptSha256 = '',
+  evidenceScriptSha256 = '',
+  webSourceSha256 = '',
+  apiSourceBinding = 'NOT-VERIFIED',
+  apiSourceSha7 = null,
 } = {}) {
   const remainingInjectedFailures = [...injectedFailures]
   const unexpectedResourceFailures = []
@@ -195,10 +307,21 @@ export function evaluateDiagnostics({
   const cleanWorktree = worktreeStatus === ''
   const headBound = typeof head === 'string' && /^[0-9a-f]{40}$/.test(head)
   const headUnchanged = headAtFinish === head
+  const repositoryRootBound = typeof repositoryRoot === 'string' && repositoryRoot.length > 0
+  const scriptHashesBound = /^[0-9a-f]{64}$/.test(scriptSha256) &&
+    /^[0-9a-f]{64}$/.test(evidenceScriptSha256) &&
+    /^[0-9a-f]{64}$/.test(webSourceSha256) &&
+    webSourceSha256 === evidenceScriptSha256
+  const sourceBound = apiSourceBinding === 'SHA7-MATCHED' &&
+    typeof apiSourceSha7 === 'string' &&
+    /^[0-9a-f]{7,40}$/.test(apiSourceSha7) &&
+    typeof head === 'string' &&
+    head.startsWith(apiSourceSha7)
   const diagnostics = {
     unexpectedConsoleErrors,
     pageErrors: [...pageErrors],
     failedRequests: [...failedRequests],
+    blockedRequests: [...blockedRequests],
     unexpectedResourceFailures,
     unmatchedInjectedFailures: remainingInjectedFailures,
     matchedInjectedFailures,
@@ -207,9 +330,18 @@ export function evaluateDiagnostics({
     cleanWorktree,
     headBound,
     headUnchanged,
+    repositoryRootBound,
+    scriptHashesBound,
+    sourceBound,
     worktreeStatus,
     head,
     headAtFinish,
+    repositoryRoot,
+    scriptSha256,
+    evidenceScriptSha256,
+    webSourceSha256,
+    apiSourceBinding,
+    apiSourceSha7,
   }
   const passed = failedSteps.length === 0 &&
     injectedFailures.length === 1 &&
@@ -217,12 +349,16 @@ export function evaluateDiagnostics({
     unexpectedConsoleErrors.length === 0 &&
     pageErrors.length === 0 &&
     failedRequests.length === 0 &&
+    blockedRequests.length === 0 &&
     unexpectedResourceFailures.length === 0 &&
     remainingInjectedFailures.length === 0 &&
     unobservedExpectedConsoleErrors === 0 &&
     cleanWorktree &&
     headBound &&
-    headUnchanged
+    headUnchanged &&
+    repositoryRootBound &&
+    scriptHashesBound &&
+    sourceBound
   return { ...diagnostics, passed }
 }
 

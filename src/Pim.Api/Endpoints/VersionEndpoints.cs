@@ -1,8 +1,12 @@
+using System.Data;
+using System.Data.Common;
+using Microsoft.EntityFrameworkCore;
 using Pim.Api.Services;
 using Pim.Core.Common;
+using Pim.Infrastructure.Data;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
-using Npgsql;
 
 namespace Pim.Api.Endpoints;
 
@@ -33,10 +37,11 @@ public static class VersionEndpoints
 
     public static IEndpointRouteBuilder MapVersionEndpoints(this IEndpointRouteBuilder endpoints)
     {
-        endpoints.MapGet("/api/version", (HttpContext context, IHostEnvironment environment,
-            IConfiguration configuration, GitHubReleaseService gh, WebVersionProvider web) =>
+        endpoints.MapGet("/api/version", async (HttpContext context, IHostEnvironment environment,
+            IConfiguration configuration, GitHubReleaseService gh, WebVersionProvider web,
+            CancellationToken cancellationToken) =>
         {
-            AddB10TestDiagnostics(context, environment, configuration);
+            await AddB10TestDiagnosticsAsync(context, environment, configuration, cancellationToken);
             var version = typeof(Program).Assembly
                 .GetCustomAttributes(false)
                 .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
@@ -62,30 +67,66 @@ public static class VersionEndpoints
         return endpoints;
     }
 
-    private static void AddB10TestDiagnostics(
+    private static async Task AddB10TestDiagnosticsAsync(
         HttpContext context,
         IHostEnvironment environment,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        CancellationToken cancellationToken)
     {
         if (!environment.IsEnvironment("Test") ||
             !bool.TryParse(configuration["PIM_B10_QA_DIAGNOSTICS"], out var enabled) || !enabled)
             return;
 
-        var connectionString = configuration.GetConnectionString("DefaultConnection");
-        if (string.IsNullOrWhiteSpace(connectionString)) return;
-
-        string databaseName;
         try
         {
-            databaseName = new NpgsqlConnectionStringBuilder(connectionString).Database;
+            var connection = context.RequestServices.GetService<DbConnection>() ??
+                context.RequestServices.GetService<PimDbContext>()?.Database.GetDbConnection();
+            if (connection is null) return;
+
+            var databaseName = await ReadCurrentDatabaseAsync(connection, cancellationToken);
+            if (string.IsNullOrWhiteSpace(databaseName)) return;
+
+            context.Response.Headers[B10EnvironmentHeader] = environment.EnvironmentName;
+            context.Response.Headers[B10DatabaseHeader] = databaseName;
         }
-        catch (ArgumentException)
+        catch
         {
             return;
         }
-        if (string.IsNullOrWhiteSpace(databaseName)) return;
+    }
 
-        context.Response.Headers[B10EnvironmentHeader] = environment.EnvironmentName;
-        context.Response.Headers[B10DatabaseHeader] = databaseName;
+    private static async Task<string?> ReadCurrentDatabaseAsync(
+        DbConnection connection,
+        CancellationToken cancellationToken)
+    {
+        var openedHere = connection.State != ConnectionState.Open;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(3));
+        try
+        {
+            if (openedHere) await connection.OpenAsync(timeout.Token);
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT current_database()";
+            command.CommandTimeout = 3;
+            return await command.ExecuteScalarAsync(timeout.Token) as string;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (openedHere)
+            {
+                try
+                {
+                    await connection.CloseAsync();
+                }
+                catch
+                {
+                    // Diagnostics are best-effort; a close failure must not turn /api/version into 500.
+                }
+            }
+        }
     }
 }

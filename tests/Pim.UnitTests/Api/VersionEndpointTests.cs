@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Data.Common;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Caching.Memory;
@@ -9,6 +10,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Pim.Api.Endpoints;
 using Pim.Api.Services;
+using Pim.UnitTests.Harness;
 using Xunit;
 
 namespace Pim.UnitTests.Api;
@@ -52,12 +54,13 @@ public sealed class VersionEndpointTests
     [Fact]
     public async Task MapVersionEndpoints_ExposesB10DatabaseDiagnosticsOnlyWhenOptedInToTestEnvironment()
     {
-        var builder = WebApplication.CreateBuilder();
-        builder.Environment.EnvironmentName = "Test";
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Test" });
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Configuration["PIM_B10_QA_DIAGNOSTICS"] = "true";
         builder.Configuration["ConnectionStrings:DefaultConnection"] =
-            "Host=127.0.0.1;Port=58462;Database=pim_b10_acceptance;Username=pim_ci;Password=temporary";
+            "Host=127.0.0.1;Port=58462;Database=config_only;Username=pim_ci";
+        var connection = new RecordingDbConnection { ScalarResult = "pim_b10_actual" };
+        builder.Services.AddSingleton<DbConnection>(connection);
         builder.Services.AddSingleton(OfflineReleaseService());
         builder.Services.AddSingleton(AbsentWebVersion());
         await using var app = builder.Build();
@@ -67,19 +70,22 @@ public sealed class VersionEndpointTests
 
         var response = await client.GetAsync("/api/version");
 
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Contains("SELECT current_database()", connection.ExecutedCommands);
         Assert.Equal("Test", response.Headers.GetValues(VersionEndpoints.B10EnvironmentHeader).Single());
-        Assert.Equal("pim_b10_acceptance", response.Headers.GetValues(VersionEndpoints.B10DatabaseHeader).Single());
+        Assert.Equal("pim_b10_actual", response.Headers.GetValues(VersionEndpoints.B10DatabaseHeader).Single());
     }
 
     [Fact]
     public async Task MapVersionEndpoints_DoesNotExposeB10DatabaseDiagnosticsOutsideTestEnvironment()
     {
-        var builder = WebApplication.CreateBuilder();
-        builder.Environment.EnvironmentName = "Production";
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Configuration["PIM_B10_QA_DIAGNOSTICS"] = "true";
         builder.Configuration["ConnectionStrings:DefaultConnection"] =
-            "Host=127.0.0.1;Port=5432;Database=unused_test_value;Username=unused;Password=unused";
+            "Host=127.0.0.1;Port=5432;Database=unused_test_value;Username=unused";
+        var connection = new RecordingDbConnection { ScalarResult = "never_queried" };
+        builder.Services.AddSingleton<DbConnection>(connection);
         builder.Services.AddSingleton(OfflineReleaseService());
         builder.Services.AddSingleton(AbsentWebVersion());
         await using var app = builder.Build();
@@ -91,15 +97,18 @@ public sealed class VersionEndpointTests
 
         Assert.False(response.Headers.Contains(VersionEndpoints.B10EnvironmentHeader));
         Assert.False(response.Headers.Contains(VersionEndpoints.B10DatabaseHeader));
+        Assert.Empty(connection.ExecutedCommands);
     }
 
     [Fact]
     public async Task MapVersionEndpoints_DoesNotExposeB10DatabaseDiagnosticsWithoutOptIn()
     {
-        var builder = WebApplication.CreateBuilder();
-        builder.Environment.EnvironmentName = "Test";
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Test" });
         builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Configuration["PIM_B10_QA_DIAGNOSTICS"] = "false";
         builder.Configuration["ConnectionStrings:DefaultConnection"] = "Host=127.0.0.1;Database=unused_test_value";
+        var connection = new RecordingDbConnection { ScalarResult = "never_queried" };
+        builder.Services.AddSingleton<DbConnection>(connection);
         builder.Services.AddSingleton(OfflineReleaseService());
         builder.Services.AddSingleton(AbsentWebVersion());
         await using var app = builder.Build();
@@ -109,6 +118,32 @@ public sealed class VersionEndpointTests
 
         var response = await client.GetAsync("/api/version");
 
+        Assert.False(response.Headers.Contains(VersionEndpoints.B10EnvironmentHeader));
+        Assert.False(response.Headers.Contains(VersionEndpoints.B10DatabaseHeader));
+        Assert.Empty(connection.ExecutedCommands);
+    }
+
+    [Fact]
+    public async Task MapVersionEndpoints_DatabaseQueryFailureDoesNotFailVersionEndpoint()
+    {
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Test" });
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Configuration["PIM_B10_QA_DIAGNOSTICS"] = "true";
+        var connection = new RecordingDbConnection
+        {
+            ExecuteException = new InvalidOperationException("diagnostics query failed"),
+        };
+        builder.Services.AddSingleton<DbConnection>(connection);
+        builder.Services.AddSingleton(OfflineReleaseService());
+        builder.Services.AddSingleton(AbsentWebVersion());
+        await using var app = builder.Build();
+        app.MapVersionEndpoints();
+        await app.StartAsync();
+        using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+
+        var response = await client.GetAsync("/api/version");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.False(response.Headers.Contains(VersionEndpoints.B10EnvironmentHeader));
         Assert.False(response.Headers.Contains(VersionEndpoints.B10DatabaseHeader));
     }

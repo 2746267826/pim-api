@@ -1,17 +1,22 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import {
+  assertBrowserUrl,
   assertProxyMatchesApi,
+  assertVersionProbeResponse,
+  decodeViteRawModule,
   evaluateDiagnostics,
+  isAllowedBrowserRequest,
   parseIsolatedTargets,
   validateRetryEvidence,
   versionFingerprint,
+  versionSourceBinding,
 } from './qa-b10-evidence.mjs'
 
 const head = 'a'.repeat(40)
 const version = {
-  version: '0.0.0-local',
-  latestVersion: '0.0.0-local',
+  version: `26.11.1478-pr.628+${head.slice(0, 7)}`,
+  latestVersion: `26.11.1478-pr.628+${head.slice(0, 7)}`,
   capabilities: ['mobileItemResultsV1', 'androidEmbedV1'],
   checkedAt: '2026-11-29T09:04:08Z',
   error: null,
@@ -76,6 +81,75 @@ describe('B10 隔离地址', () => {
   ])('拒绝%s', (_name, env, expected) => {
     expect(() => parseIsolatedTargets(env)).toThrow(expected)
   })
+
+  it('只允许浏览器访问 Vite 自己的 http loopback origin', () => {
+    const webBase = 'http://127.0.0.1:3321'
+    expect(isAllowedBrowserRequest(`${webBase}/login`, webBase)).toBe(true)
+    expect(isAllowedBrowserRequest(`${webBase}/api/version`, webBase)).toBe(true)
+    expect(isAllowedBrowserRequest('https://127.0.0.1:3321/login', webBase)).toBe(false)
+    expect(isAllowedBrowserRequest('http://127.0.0.1:58463/api/version', webBase)).toBe(false)
+    expect(isAllowedBrowserRequest('http://localhost:3321/login', webBase)).toBe(false)
+    expect(isAllowedBrowserRequest('http://u:p@127.0.0.1:3321/login', webBase)).toBe(false)
+    expect(() => assertBrowserUrl('http://10.0.0.2:3321/login', webBase)).toThrow(/逃出/)
+  })
+
+  it('拒绝跟随 HTTP 重定向和跨源最终 URL', () => {
+    const apiOrigin = 'http://127.0.0.1:58463'
+    expect(() => assertVersionProbeResponse({
+      status: 200,
+      url: `${apiOrigin}/api/version`,
+      redirected: false,
+    }, apiOrigin, 'PIM_API_TARGET')).not.toThrow()
+    expect(() => assertVersionProbeResponse({
+      status: 302,
+      url: `${apiOrigin}/api/version`,
+      redirected: false,
+    }, apiOrigin, 'PIM_API_TARGET')).toThrow(/重定向/)
+    expect(() => assertVersionProbeResponse({
+      status: 200,
+      url: 'http://10.0.0.2:58463/api/version',
+      redirected: true,
+    }, apiOrigin, 'PIM_API_TARGET')).toThrow(/跟随了/)
+    expect(() => assertVersionProbeResponse({
+      status: 200,
+      url: 'http://10.0.0.2:58463/api/version',
+      redirected: false,
+    }, apiOrigin, 'PIM_API_TARGET')).toThrow(/逃出了/)
+    expect(() => assertVersionProbeResponse({
+      status: 500,
+      url: `${apiOrigin}/api/version`,
+      redirected: false,
+    }, apiOrigin, 'PIM_API_TARGET')).toThrow(/HTTP 500/)
+  })
+})
+
+describe('B10 运行态源码绑定', () => {
+  it('解码 Vite ?raw 模块且拒绝非模块响应', () => {
+    const source = 'line1\nline2 "quoted" \\ slash\n'
+    expect(decodeViteRawModule(`export default ${JSON.stringify(source)}`)).toBe(source)
+    expect(decodeViteRawModule(
+      `export default ${JSON.stringify(source)};\n//# sourceMappingURL=data:application/json;base64,e30=`,
+    )).toBe(source)
+    expect(() => decodeViteRawModule('<html>SPA fallback</html>')).toThrow(/export default/)
+    expect(() => decodeViteRawModule('export default 42')).toThrow(/export default/)
+  })
+
+  it('只接受与当前 HEAD 匹配的版本尾缀', () => {
+    expect(versionSourceBinding({ version: version.version }, head)).toMatchObject({
+      status: 'SHA7-MATCHED',
+      versionSha7: head.slice(0, 7),
+      expectedSha7: head.slice(0, 7),
+    })
+    expect(versionSourceBinding({ version: '0.0.0-local' }, head)).toMatchObject({
+      status: 'NOT-VERIFIED',
+      versionSha7: null,
+    })
+    expect(versionSourceBinding({ version: '26.11.1478-dev+bbbbbbb' }, head)).toMatchObject({
+      status: 'MISMATCH',
+      versionSha7: 'bbbbbbb',
+    })
+    expect(versionSourceBinding({ version: '26.11.1478-dev+not-a-sha' }, head).status).toBe('INVALID')
+  })
 })
 
 describe('B10 代理绑定', () => {
@@ -127,8 +201,15 @@ describe('B10 诊断判定', () => {
     pageErrors: [],
     failedRequests: [],
     resourceFailures: [resourceFailure],
+    blockedRequests: [],
     worktreeStatus: '',
     head,
+    repositoryRoot: '/repo',
+    scriptSha256: '1'.repeat(64),
+    evidenceScriptSha256: '2'.repeat(64),
+    webSourceSha256: '2'.repeat(64),
+    apiSourceBinding: 'SHA7-MATCHED',
+    apiSourceSha7: head.slice(0, 7),
   }
 
   it('唯一注入失败被完整观测且工作树干净时通过', () => {
@@ -139,6 +220,9 @@ describe('B10 诊断判定', () => {
       cleanWorktree: true,
       headBound: true,
       headUnchanged: true,
+      repositoryRootBound: true,
+      scriptHashesBound: true,
+      sourceBound: true,
     })
   })
 
@@ -154,6 +238,13 @@ describe('B10 诊断判定', () => {
     ['脏工作树', { worktreeStatus: ' M script.mjs' }],
     ['head 不是完整 SHA', { head: 'daa7806' }],
     ['运行期间 head 改变', { headAtFinish: 'b'.repeat(40) }],
+    ['被拦截的跨源请求', { blockedRequests: [{ method: 'GET', path: '/api/version', origin: 'http://127.0.0.1:58463' }] }],
+    ['证据脚本哈希无效', { evidenceScriptSha256: 'not-a-hash' }],
+    ['运行中 Vite 源哈希无效', { webSourceSha256: '' }],
+    ['运行中 Vite 源哈希与本地不一致', { webSourceSha256: '3'.repeat(64) }],
+    ['API 源码绑定未验证', { apiSourceBinding: 'NOT-VERIFIED' }],
+    ['API 版本 SHA 与 HEAD 不一致', { apiSourceSha7: 'b'.repeat(7) }],
+    ['缺少 repositoryRoot', { repositoryRoot: '' }],
   ])('在%s时失败', (_name, override) => {
     expect(evaluateDiagnostics({ ...base, ...override }).passed).toBe(false)
   })

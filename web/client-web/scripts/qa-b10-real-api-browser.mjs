@@ -18,7 +18,13 @@
  *   PIM_EVIDENCE_DIR          截图与 report.json 输出目录
  *
  * 报告只有在“全部步骤通过 + 唯一注入失败被观测 + 无其它浏览器错误 + 工作树干净 +
- * head 为完整 SHA”时才记 PASS；否则一律 FAIL，避免把旧证据或脏工作树冒充当前 head。
+ * head 为完整 SHA + 运行中 Vite 提供的 qa-b10-evidence.mjs 与当前 checkout 逐字节一致 +
+ * /api/version 的 +<sha> 版本尾缀与当前 HEAD 匹配”时才记 PASS；否则一律 FAIL。
+ *
+ * 运行态 API 必须用同一 checkout 的 commit-tagged 版本编译/启动，例如先用
+ * scripts/ci/resolve-version.sh 生成 -dev+<sha7>（或 PR 的 -pr.<n>+<sha7>），再把它作为
+ * InformationalVersion / PIM_VERSION 传给 dotnet 或 Docker。本地默认 0.0.0-local 没有
+ * SHA 尾缀，脚本会保持 NOT-VERIFIED 并拒绝记 PASS；旧 head 的报告不能复用。
  */
 import { createHash, randomFillSync } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
@@ -32,10 +38,15 @@ import {
   QA_B10_DATABASE_HEADER,
   QA_B10_ENVIRONMENT_HEADER,
   QA_B10_EXPECTED_CONSOLE_ERROR,
+  assertBrowserUrl,
   assertProxyMatchesApi,
+  assertVersionProbeResponse,
+  decodeViteRawModule,
   evaluateDiagnostics,
+  isAllowedBrowserRequest,
   parseIsolatedTargets,
   validateRetryEvidence,
+  versionSourceBinding,
 } from './qa-b10-evidence.mjs'
 
 const envFile = path.resolve(process.cwd(), '.env')
@@ -56,6 +67,7 @@ const targets = parseIsolatedTargets(process.env)
 const BASE = targets.webBase
 const API_TARGET = targets.apiTarget
 const EXPECTED_DATABASE_NAME = targets.expectedDatabaseName
+const WEB_SOURCE_PATH = 'scripts/qa-b10-evidence.mjs'
 
 function gitOutput(args) {
   const result = spawnSync('git', args, { encoding: 'utf8' })
@@ -78,11 +90,19 @@ const consoleErrors = []
 const pageErrors = []
 const resourceFailures = []
 const failedRequests = []
+const blockedRequests = []
 const injectedFailures = []
 let apiVersion = null
 let proxyVersion = null
 let apiRuntime = null
 let proxyRuntime = null
+let webSource = null
+let apiSourceBinding = {
+  status: 'NOT-VERIFIED',
+  versionSha7: null,
+  expectedSha7: null,
+  reason: '运行尚未取得 API 版本',
+}
 
 function requestBodyDigest(body) {
   return {
@@ -91,13 +111,26 @@ function requestBodyDigest(body) {
   }
 }
 
+function sha256Text(text) {
+  return createHash('sha256').update(text).digest('hex')
+}
+
+function parseUrl(raw) {
+  try {
+    return new URL(raw)
+  } catch {
+    return null
+  }
+}
+
 const head = gitOutput(['rev-parse', 'HEAD'])
 const branch = gitOutput(['rev-parse', '--abbrev-ref', 'HEAD'])
 let worktreeStatus = gitOutput(['status', '--porcelain'])
 let headAtFinish = head
-const scriptSha256 = createHash('sha256')
-  .update(readFileSync(fileURLToPath(import.meta.url)))
-  .digest('hex')
+const scriptPath = fileURLToPath(import.meta.url)
+const evidenceScriptPath = fileURLToPath(new URL('./qa-b10-evidence.mjs', import.meta.url))
+const scriptSha256 = createHash('sha256').update(readFileSync(scriptPath)).digest('hex')
+const evidenceScriptSha256 = createHash('sha256').update(readFileSync(evidenceScriptPath)).digest('hex')
 
 function assert(condition, message) {
   if (!condition) throw new Error(message)
@@ -201,42 +234,115 @@ async function screenshot(page, name) {
 async function versionAt(origin, label) {
   let response
   try {
-    response = await fetch(`${origin}/api/version`, { signal: AbortSignal.timeout(10_000) })
+    response = await fetch(`${origin}/api/version`, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10_000),
+    })
   } catch (error) {
     throw new Error(`读取 ${label} ${origin}/api/version 失败：${error?.message ?? error}`)
   }
-  assert(response.ok, `读取 ${label} ${origin}/api/version 失败：HTTP ${response.status}`)
+  assertVersionProbeResponse(response, origin, label)
+  let body
   try {
-    return {
-      body: await response.json(),
-      runtime: {
-        environment: response.headers.get(QA_B10_ENVIRONMENT_HEADER),
-        databaseName: response.headers.get(QA_B10_DATABASE_HEADER),
-      },
-    }
+    body = await response.json()
   } catch {
     throw new Error(
       `${label} ${origin}/api/version 没有返回 JSON；Vite 可能没有把 /api 代理到 PIM_API_TARGET`,
     )
   }
+  return {
+    body,
+    runtime: {
+      environment: response.headers.get(QA_B10_ENVIRONMENT_HEADER),
+      databaseName: response.headers.get(QA_B10_DATABASE_HEADER),
+    },
+    probe: {
+      status: response.status,
+      url: response.url,
+      redirected: response.redirected,
+    },
+  }
+}
+
+async function bindRunningWebSource() {
+  const localSource = readFileSync(evidenceScriptPath, 'utf8')
+  let response
+  try {
+    response = await fetch(`${BASE}/${WEB_SOURCE_PATH}?raw`, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10_000),
+    })
+  } catch (error) {
+    throw new Error(`读取运行中 Vite 源文件失败：${error?.message ?? error}`)
+  }
+  assertVersionProbeResponse(response, BASE, 'Vite 源文件')
+  let servedSource
+  try {
+    servedSource = decodeViteRawModule(await response.text())
+  } catch (error) {
+    throw new Error(`运行中 Vite 没有返回可读的 qa-b10-evidence.mjs 源文件：${error?.message ?? error}`)
+  }
+  if (servedSource !== localSource) {
+    throw new Error('运行中 Vite 提供的 qa-b10-evidence.mjs 与当前 checkout 不一致')
+  }
+  const sha256 = sha256Text(servedSource)
+  assert(sha256 === evidenceScriptSha256, '运行中 Vite 源文件哈希与本地证据脚本哈希不一致')
+  return { path: WEB_SOURCE_PATH, bytes: Buffer.byteLength(servedSource), sha256 }
+}
+
+async function newGuardedContext(options) {
+  assert(browser, '浏览器尚未启动')
+  const context = await browser.newContext(options)
+  await context.route('**/*', async (route) => {
+    const request = route.request()
+    const rawUrl = request.url()
+    if (isAllowedBrowserRequest(rawUrl, BASE)) {
+      await route.continue()
+      return
+    }
+    const parsed = parseUrl(rawUrl)
+    blockedRequests.push({
+      method: request.method(),
+      origin: parsed?.origin ?? '(invalid)',
+      path: parsed?.pathname ?? '(invalid)',
+      resourceType: request.resourceType(),
+    })
+    try {
+      await route.abort('blockedbyclient')
+    } catch {
+      // The failed request is recorded above and still fails diagnostics.
+    }
+  })
+  return context
+}
+
+async function gotoWeb(page, pathname) {
+  await page.goto(`${BASE}${pathname}`, { waitUntil: 'domcontentloaded' })
+  assertBrowserUrl(page.url(), BASE)
+}
+
+async function reloadWeb(page) {
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  assertBrowserUrl(page.url(), BASE)
 }
 
 async function login(page) {
-  await page.goto(`${BASE}/login`, { waitUntil: 'domcontentloaded' })
+  await gotoWeb(page, '/login')
   await page.getByLabel('用户名或邮箱').fill(USER)
   await page.getByLabel('密码', { exact: true }).fill(PASS)
   await page.getByRole('button', { name: '登录', exact: true }).click()
   await page.waitForURL((url) => !url.pathname.startsWith('/login'), { timeout: 20_000 })
+  assertBrowserUrl(page.url(), BASE)
 }
 
 async function openNotes(page) {
-  await page.goto(`${BASE}/native-notes`, { waitUntil: 'domcontentloaded' })
+  await gotoWeb(page, '/native-notes')
   await page.getByRole('heading', { name: '笔记' }).first().waitFor({ timeout: 20_000 })
   await page.getByRole('button', { name: '新建笔记', exact: true }).first().waitFor({ timeout: 20_000 })
 }
 
 async function openNote(page, noteId) {
-  await page.goto(`${BASE}/native-notes?note=${encodeURIComponent(noteId)}`, { waitUntil: 'domcontentloaded' })
+  await gotoWeb(page, `/native-notes?note=${encodeURIComponent(noteId)}`)
   await page.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
 }
 
@@ -316,8 +422,13 @@ try {
     ...(process.env.PIM_PLAYWRIGHT_CHROMIUM ? { executablePath: process.env.PIM_PLAYWRIGHT_CHROMIUM } : {}),
     args: ['--no-sandbox'],
   })
-  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, acceptDownloads: true })
+  const context = await newGuardedContext({ viewport: { width: 1440, height: 1000 }, acceptDownloads: true })
   const page = wirePage(await context.newPage())
+
+  await step('bind-running-vite-source', async () => {
+    webSource = await bindRunningWebSource()
+    return webSource
+  })
 
   await step('verify-isolated-api-through-vite-proxy', async () => {
     const direct = await versionAt(API_TARGET, 'PIM_API_TARGET')
@@ -327,11 +438,16 @@ try {
     proxyVersion = checked.proxyVersion
     apiRuntime = checked.apiRuntime
     proxyRuntime = checked.proxyRuntime
+    apiSourceBinding = versionSourceBinding(apiVersion, head)
+    if (apiSourceBinding.status !== 'SHA7-MATCHED') {
+      throw new Error(apiSourceBinding.reason)
+    }
     return {
       apiTarget: API_TARGET,
       version: direct.body.version,
       capabilities: direct.body.capabilities,
       runtime: checked.apiRuntime,
+      sourceBinding: apiSourceBinding,
     }
   })
 
@@ -344,6 +460,7 @@ try {
     await page.getByLabel('正文块 1').fill('B10 基线正文。')
     await checkConsentAndSave(page)
     await page.waitForURL((url) => Boolean(url.searchParams.get('note')), { timeout: 30_000 })
+    assertBrowserUrl(page.url(), BASE)
     const id = new URL(page.url()).searchParams.get('note')
     assert(id, '保存后 URL 中没有 note 参数')
     await page.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
@@ -359,7 +476,7 @@ try {
   const key = await currentDraftKey(page, noteId.id)
 
   await step('new-note-draft-library-survives-close', async () => {
-    const draftContext = await browser.newContext({ viewport: { width: 1440, height: 1000 }, storageState: saveState })
+    const draftContext = await newGuardedContext({ viewport: { width: 1440, height: 1000 }, storageState: saveState })
     let draftPage = wirePage(await draftContext.newPage())
     await openNotes(draftPage)
     await draftPage.getByRole('button', { name: '新建笔记', exact: true }).first().click()
@@ -415,7 +532,7 @@ try {
     })
     const backgroundShot = await screenshot(page, '02-background-flush')
 
-    await page.reload({ waitUntil: 'domcontentloaded' })
+    await reloadWeb(page)
     await page.getByText('已恢复本机未提交草稿').waitFor({ timeout: 20_000 })
     assert((await page.getByLabel('笔记标题', { exact: true }).inputValue()) === draftTitle, '刷新后标题未恢复')
     assert((await page.getByLabel('正文块 1').inputValue()) === draftBody, '刷新后正文未恢复')
@@ -429,7 +546,7 @@ try {
     await checkConsentAndSave(page)
     await waitDraftGone(page, key)
     await page.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
-    await page.reload({ waitUntil: 'domcontentloaded' })
+    await reloadWeb(page)
     await page.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
     assert((await page.getByLabel('笔记标题', { exact: true }).inputValue()) === draftTitle, '完整回执后服务器标题未回读')
     assert((await page.getByLabel('正文块 1').inputValue()) === draftBody, '完整回执后服务器正文未回读')
@@ -443,7 +560,7 @@ try {
   await context.close()
 
   await step('cross-tab-conflict-preserves-both-drafts', async () => {
-    const tabContext = await browser.newContext({ viewport: { width: 1440, height: 1000 }, storageState: saveState })
+    const tabContext = await newGuardedContext({ viewport: { width: 1440, height: 1000 }, storageState: saveState })
     const first = wirePage(await tabContext.newPage())
     const second = wirePage(await tabContext.newPage())
     await openNote(first, noteId.id)
@@ -469,7 +586,7 @@ try {
   })
 
   await step('save-failure-keeps-draft-and-retries-same-submission', async () => {
-    const retryContext = await browser.newContext({ viewport: { width: 1440, height: 1000 }, storageState: saveState })
+    const retryContext = await newGuardedContext({ viewport: { width: 1440, height: 1000 }, storageState: saveState })
     const retryPage = wirePage(await retryContext.newPage())
     await openNote(retryPage, noteId.id)
     const retryKey = await currentDraftKey(retryPage, noteId.id)
@@ -502,7 +619,7 @@ try {
         path: new URL(route.request().url()).pathname,
         body: { text: body, ...requestBodyDigest(body) },
       })
-      if (!failNext) return route.continue()
+      if (!failNext) return route.fallback()
       failNext = false
       injectedFailures.push({
         status: 503,
@@ -528,7 +645,7 @@ try {
     await retryPage.getByRole('button', { name: '重试同一提交' }).click()
     await waitDraftGone(retryPage, retryKey)
     const retryEvidence = validateRetryEvidence({ intentRequests, completeRequests, injectedFailures })
-    await retryPage.reload({ waitUntil: 'domcontentloaded' })
+    await reloadWeb(retryPage)
     await retryPage.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
     assert((await retryPage.getByLabel('笔记标题', { exact: true }).inputValue()) === failedTitle, '重试成功后服务器未回读标题')
     const retriedShot = await screenshot(retryPage, '07-retry-saved-and-cleared')
@@ -541,7 +658,7 @@ try {
   })
 
   await step('over-budget-photo-degrades-draft-then-clean-receipt-and-next-save', async () => {
-    const budgetContext = await browser.newContext({ viewport: { width: 1440, height: 1000 }, storageState: saveState })
+    const budgetContext = await newGuardedContext({ viewport: { width: 1440, height: 1000 }, storageState: saveState })
     const budgetPage = wirePage(await budgetContext.newPage())
     await openNote(budgetPage, noteId.id)
     const budgetKey = await currentDraftKey(budgetPage, noteId.id)
@@ -569,7 +686,7 @@ try {
     await waitDraftGone(budgetPage, budgetKey)
     assert(await budgetPage.getByText('本机草稿写入遇到问题').count() === 0, '完整回执后误报本机草稿冲突')
     await budgetPage.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
-    await budgetPage.reload({ waitUntil: 'domcontentloaded' })
+    await reloadWeb(budgetPage)
     await budgetPage.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
     assert((await budgetPage.getByLabel('笔记标题', { exact: true }).inputValue()) === budgetTitle,
       '超预算保存后服务器未回读标题')
@@ -581,7 +698,7 @@ try {
     await waitDraftContains(budgetPage, budgetKey, followUpBody)
     await checkConsentAndSave(budgetPage)
     await waitDraftGone(budgetPage, budgetKey)
-    await budgetPage.reload({ waitUntil: 'domcontentloaded' })
+    await reloadWeb(budgetPage)
     await budgetPage.getByLabel('正文块 1').waitFor({ timeout: 20_000 })
     assert((await budgetPage.getByLabel('正文块 1').inputValue()) === followUpBody, '超预算后的后续保存未回读正文')
     const followUpShot = await screenshot(budgetPage, '10-follow-up-save-cleared')
@@ -598,10 +715,17 @@ try {
     pageErrors,
     failedRequests,
     resourceFailures,
+    blockedRequests,
     expectedConsoleErrorText: QA_B10_EXPECTED_CONSOLE_ERROR,
     worktreeStatus,
     head,
     headAtFinish,
+    repositoryRoot,
+    scriptSha256,
+    evidenceScriptSha256,
+    webSourceSha256: webSource?.sha256 ?? '',
+    apiSourceBinding: apiSourceBinding.status,
+    apiSourceSha7: apiSourceBinding.versionSha7,
   })
   const passed = diagnostics.passed
   writeFileSync(path.join(OUT, 'report.json'), JSON.stringify({
@@ -610,6 +734,10 @@ try {
     headAtFinish,
     branch,
     scriptSha256,
+    evidenceScriptSha256,
+    webSource,
+    repositoryRoot,
+    sourceBinding: apiSourceBinding,
     worktreeClean: worktreeStatus === '',
     worktreeStatus,
     webBase: BASE,
@@ -627,6 +755,7 @@ try {
     pageErrors,
     failedRequests,
     resourceFailures,
+    blockedRequests,
     diagnostics,
   }, null, 2))
   reportWritten = true
@@ -646,10 +775,17 @@ try {
       pageErrors,
       failedRequests,
       resourceFailures,
+      blockedRequests,
       expectedConsoleErrorText: QA_B10_EXPECTED_CONSOLE_ERROR,
       worktreeStatus,
       head,
       headAtFinish,
+      repositoryRoot,
+      scriptSha256,
+      evidenceScriptSha256,
+      webSourceSha256: webSource?.sha256 ?? '',
+      apiSourceBinding: apiSourceBinding.status,
+      apiSourceSha7: apiSourceBinding.versionSha7,
     })
     writeFileSync(path.join(OUT, 'report.json'), JSON.stringify({
       status: 'FAIL',
@@ -657,6 +793,10 @@ try {
       headAtFinish,
       branch,
       scriptSha256,
+      evidenceScriptSha256,
+      webSource,
+      repositoryRoot,
+      sourceBinding: apiSourceBinding,
       worktreeClean: worktreeStatus === '',
       worktreeStatus,
       webBase: BASE,
@@ -673,6 +813,7 @@ try {
       pageErrors,
       failedRequests,
       resourceFailures,
+      blockedRequests,
       diagnostics,
       failure: String(error?.stack ?? error),
     }, null, 2))
