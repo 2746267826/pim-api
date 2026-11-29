@@ -6,8 +6,9 @@ import { Button, Chip, InlineAlert, Input, Label } from '@/components/ui'
 import { detectHostChannel } from '@/lib/host-channel'
 import {
   candidateUrl,
-  getApiBase,
+  getApiBaseIssue,
   getApiBaseHistory,
+  getEditableApiBase,
   setApiBase,
   validateApiBaseInput,
 } from '@/lib/apiBase'
@@ -53,7 +54,7 @@ function failureMessage(err: unknown, url: string): string {
  * 测试连接走匿名端点 GET /api/version；保存后清令牌与查询缓存并重新登录。
  */
 export function ServerForm({ mode }: { mode: 'setup' | 'settings' }) {
-  const [value, setValue] = useState(getApiBase())
+  const [value, setValue] = useState(getEditableApiBase())
   const [testing, setTesting] = useState(false)
   const [saving, setSaving] = useState(false)
   const [result, setResult] = useState<TestResult | null>(null)
@@ -63,6 +64,7 @@ export function ServerForm({ mode }: { mode: 'setup' | 'settings' }) {
   const redirect = params.get('redirect') ?? (mode === 'setup' ? '/login' : undefined)
   const history = getApiBaseHistory()
   const validation = validateApiBaseInput(value)
+  const legacyIssue = getApiBaseIssue()
 
   async function testConnection() {
     const candidate = validateApiBaseInput(value)
@@ -159,6 +161,12 @@ export function ServerForm({ mode }: { mode: 'setup' | 'settings' }) {
           <span className="mono mx-1">/api/v1</span>后缀会自动去掉。
         </p>
       </div>
+
+      {legacyIssue && (
+        <InlineAlert tone="crit">
+          <span role="alert">{legacyIssue.message}</span>
+        </InlineAlert>
+      )}
 
       {!validation.ok && value.trim() && (
         <InlineAlert tone="crit">{validation.message}</InlineAlert>

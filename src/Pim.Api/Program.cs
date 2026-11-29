@@ -306,8 +306,7 @@ var app = builder.Build();
 var forwardedHeadersOptions = ForwardedHeadersConfigurator.Create(
     builder.Configuration[ForwardedHeadersConfigurator.ConfigurationKey]
     ?? Environment.GetEnvironmentVariable(ForwardedHeadersConfigurator.EnvironmentVariable),
-    builder.Configuration[ForwardedHeadersConfigurator.NetworkSubnetEnvironmentVariable]
-    ?? Environment.GetEnvironmentVariable(ForwardedHeadersConfigurator.NetworkSubnetEnvironmentVariable));
+    app.Environment.EnvironmentName);
 var transportSecurityOptions = TransportSecurityOptions.FromConfiguration(
     builder.Configuration,
     app.Environment);

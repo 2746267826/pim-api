@@ -4,21 +4,32 @@ using Microsoft.AspNetCore.HttpOverrides;
 namespace Pim.Api.Infrastructure.Http;
 
 /// <summary>
-/// 反向代理信任边界。默认只信任本机回环；部署时用
-/// <c>ReverseProxy:KnownProxies</c> 或 <c>PIM_TRUSTED_PROXIES</c> 填实际代理 IP/CIDR。
-/// 未显式配置时，额外信任 <c>PIM_NETWORK_SUBNET</c> 推导出的 compose 网关地址，
-/// 这样改网段不会留下旧网关并让所有反代请求失去信任。
-/// 未列出的来源发来的 X-Forwarded-Proto 会被框架忽略。
+/// 反向代理信任边界。生产环境必须用 <c>ReverseProxy:KnownProxies</c> 或
+/// <c>PIM_TRUSTED_PROXIES</c> 显式填写实际代理 IP/CIDR；缺失时启动失败，绝不从
+/// <c>PIM_NETWORK_SUBNET</c> 推导网关或默认信任回环。开发/Test 环境为方便本机调试，
+/// 未显式配置时只信任回环地址。未列出的来源发来的 X-Forwarded-Proto 会被框架忽略。
 /// </summary>
 public static class ForwardedHeadersConfigurator
 {
     public const string ConfigurationKey = "ReverseProxy:KnownProxies";
     public const string EnvironmentVariable = "PIM_TRUSTED_PROXIES";
-    public const string NetworkSubnetEnvironmentVariable = "PIM_NETWORK_SUBNET";
     private const string DefaultTrustedProxies = "127.0.0.1/32,::1/128";
 
-    public static ForwardedHeadersOptions Create(string? configured, string? networkSubnet = null)
+    public static ForwardedHeadersOptions Create(
+        string? configured,
+        string? environmentName = null)
     {
+        var productionLike = environmentName is not null
+            && !string.Equals(environmentName, "Development", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(environmentName, "Test", StringComparison.OrdinalIgnoreCase);
+        if (productionLike && string.IsNullOrWhiteSpace(configured))
+        {
+            throw new InvalidOperationException(
+                "生产环境必须显式配置 PIM_TRUSTED_PROXIES（或 ReverseProxy:KnownProxies）："
+                + "只填写反向代理/负载均衡器的 IP 或 CIDR，例如 172.31.240.1/32。"
+                + "未配置时 API 不会采信任何 X-Forwarded-Proto，避免客户端伪造 HTTPS。");
+        }
+
         var options = new ForwardedHeadersOptions
         {
             ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
@@ -27,8 +38,7 @@ public static class ForwardedHeadersConfigurator
         options.KnownProxies.Clear();
         options.KnownNetworks.Clear();
 
-        var explicitConfiguration = !string.IsNullOrWhiteSpace(configured);
-        var raw = explicitConfiguration ? configured : DefaultTrustedProxies;
+        var raw = string.IsNullOrWhiteSpace(configured) ? DefaultTrustedProxies : configured;
         foreach (var token in raw.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             if (IPAddress.TryParse(token, out var address))
@@ -58,76 +68,11 @@ public static class ForwardedHeadersConfigurator
                 new Microsoft.AspNetCore.HttpOverrides.IPNetwork(networkAddress, prefixLength));
         }
 
-        if (!explicitConfiguration)
-        {
-            var gateway = DeriveGatewayAddress(networkSubnet);
-            if (gateway is not null && !options.KnownProxies.Contains(gateway))
-            {
-                options.KnownProxies.Add(gateway);
-            }
-        }
-
         if (options.KnownProxies.Count == 0 && options.KnownNetworks.Count == 0)
         {
             throw new InvalidOperationException("可信代理列表不能为空。");
         }
 
         return options;
-    }
-
-    /// <summary>
-    /// 从 compose 的固定网段推导默认网关（网络地址 + 1）。Docker 自定义 bridge
-    /// 未显式指定 gateway 时使用该地址；它也是宿主机反代经端口映射进入容器时的来源。
-    /// 无法解析/未配置时返回 null，保持只信任回环。
-    /// </summary>
-    public static IPAddress? DeriveGatewayAddress(string? cidr)
-    {
-        if (string.IsNullOrWhiteSpace(cidr))
-        {
-            return null;
-        }
-
-        var token = cidr.Trim();
-        var slash = token.IndexOf('/');
-        if (slash <= 0
-            || !IPAddress.TryParse(token[..slash], out var address)
-            || !int.TryParse(token[(slash + 1)..], out var prefixLength))
-        {
-            throw new InvalidOperationException(
-                $"{NetworkSubnetEnvironmentVariable} 必须是 CIDR，例如 172.31.240.0/24，当前值为：{cidr}");
-        }
-
-        var bytes = address.GetAddressBytes();
-        var maxPrefix = bytes.Length * 8;
-        if (prefixLength <= 0 || prefixLength > maxPrefix)
-        {
-            throw new InvalidOperationException(
-                $"{NetworkSubnetEnvironmentVariable} 前缀长度无效（{cidr}）；必须是 1-{maxPrefix}。");
-        }
-
-        var network = new byte[bytes.Length];
-        for (var index = 0; index < bytes.Length; index++)
-        {
-            var remainingBits = prefixLength - index * 8;
-            var mask = remainingBits >= 8
-                ? 0xFF
-                : remainingBits <= 0
-                    ? 0
-                    : 0xFF << (8 - remainingBits) & 0xFF;
-            network[index] = (byte)(bytes[index] & mask);
-        }
-
-        if (prefixLength < maxPrefix)
-        {
-            for (var index = network.Length - 1; index >= 0; index--)
-            {
-                if (++network[index] != 0)
-                {
-                    break;
-                }
-            }
-        }
-
-        return new IPAddress(network);
     }
 }

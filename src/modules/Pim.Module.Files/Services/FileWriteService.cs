@@ -527,7 +527,14 @@ public sealed class FileWriteService
         EnsureNotSensitive(item);
         var session = await _sessions.OpenAsync(provider, ct);
         var webUrl = await session.Content.GetWebUrlAsync(item.ExternalFileId, ct);
-        return webUrl ?? throw new DomainException(5333, "网盘暂未返回网页地址，请稍后重试");
+        return webUrl is null
+            ? throw new DomainException(5333, "网盘暂未返回网页地址，请稍后重试")
+            : FileLinkSecurity.EnsureSecure(
+                webUrl,
+                provider.Provider,
+                "网页链接",
+                string.Equals(provider.Provider, "local", StringComparison.OrdinalIgnoreCase),
+                _logger);
     }
 
     private void EnsureNotSensitive(FileItemEntity item)

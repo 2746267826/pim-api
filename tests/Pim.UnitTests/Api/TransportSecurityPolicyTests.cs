@@ -14,59 +14,51 @@ namespace Pim.UnitTests.Api;
 public class TransportSecurityPolicyTests
 {
     [Fact]
-    public void ForwardedHeaders_DefaultTrustsLoopbackOnly()
+    public void ForwardedHeaders_DevelopmentDefaultTrustsLoopbackOnly()
     {
-        var options = ForwardedHeadersConfigurator.Create(null);
+        var options = ForwardedHeadersConfigurator.Create(null, "Development");
 
         Assert.Empty(options.KnownProxies);
         Assert.Equal(2, options.KnownNetworks.Count);
         Assert.Equal(1, options.ForwardLimit);
     }
 
-    [Fact]
-    public void ForwardedHeaders_DerivesComposeGatewayFromConfiguredSubnet()
+    [Theory]
+    [InlineData("Production")]
+    [InlineData("Staging")]
+    public void ForwardedHeaders_ProductionWithoutExplicitTrustFailsClosed(string environmentName)
     {
-        var options = ForwardedHeadersConfigurator.Create(null, "172.31.240.0/24");
+        var error = Assert.Throws<InvalidOperationException>(
+            () => ForwardedHeadersConfigurator.Create(null, environmentName));
 
-        Assert.Contains(IPAddress.Parse("172.31.240.1"), options.KnownProxies);
-        Assert.Equal(2, options.KnownNetworks.Count);
+        Assert.Contains("PIM_TRUSTED_PROXIES", error.Message);
+        Assert.Contains("显式配置", error.Message);
     }
 
     [Fact]
-    public void ForwardedHeaders_ChangingSubnetMovesTheDerivedGateway()
+    public void ForwardedHeaders_BlankProductionConfigurationIsNotTreatedAsTrust()
     {
-        var options = ForwardedHeadersConfigurator.Create(null, "10.77.32.0/20");
-
-        Assert.Contains(IPAddress.Parse("10.77.32.1"), options.KnownProxies);
-        Assert.DoesNotContain(IPAddress.Parse("172.31.240.1"), options.KnownProxies);
+        Assert.Throws<InvalidOperationException>(
+            () => ForwardedHeadersConfigurator.Create("   ", "Production"));
     }
 
     [Fact]
-    public void ForwardedHeaders_ExplicitConfigurationOverridesSubnetDerivation()
+    public void ForwardedHeaders_ExplicitConfigurationIsTheOnlyProductionTrust()
     {
-        var options = ForwardedHeadersConfigurator.Create("10.0.0.5/32", "172.31.240.0/24");
+        var options = ForwardedHeadersConfigurator.Create("10.0.0.5/32", "Production");
 
-        Assert.DoesNotContain(IPAddress.Parse("172.31.240.1"), options.KnownProxies);
+        Assert.Empty(options.KnownProxies);
         Assert.Contains(
             options.KnownNetworks,
             network => network.Prefix.Equals(IPAddress.Parse("10.0.0.5")) && network.PrefixLength == 32);
     }
 
-    [Theory]
-    [InlineData("172.31.240.0")]
-    [InlineData("172.31.240.0/0")]
-    [InlineData("172.31.240.0/33")]
-    [InlineData("not-a-subnet")]
-    public void ForwardedHeaders_RejectsInvalidNetworkSubnet(string subnet)
-    {
-        Assert.Throws<InvalidOperationException>(
-            () => ForwardedHeadersConfigurator.Create(null, subnet));
-    }
-
     [Fact]
     public void ForwardedHeaders_AcceptsExplicitIpAndCidr()
     {
-        var options = ForwardedHeadersConfigurator.Create("127.0.0.1, 172.31.240.0/24, ::1/128");
+        var options = ForwardedHeadersConfigurator.Create(
+            "127.0.0.1, 172.31.240.0/24, ::1/128",
+            "Production");
 
         Assert.Single(options.KnownProxies);
         Assert.Equal(2, options.KnownNetworks.Count);
@@ -80,13 +72,14 @@ public class TransportSecurityPolicyTests
     [InlineData("::/0")]
     public void ForwardedHeaders_RejectsInvalidTrustEntries(string raw)
     {
-        Assert.Throws<InvalidOperationException>(() => ForwardedHeadersConfigurator.Create(raw));
+        Assert.Throws<InvalidOperationException>(
+            () => ForwardedHeadersConfigurator.Create(raw, "Production"));
     }
 
     [Fact]
     public async Task ForwardedHeaders_UntrustedSourceCannotSpoofHttps()
     {
-        var options = ForwardedHeadersConfigurator.Create("10.0.0.1/32");
+        var options = ForwardedHeadersConfigurator.Create("10.0.0.1/32", "Production");
         var context = new DefaultHttpContext();
         context.Connection.RemoteIpAddress = IPAddress.Parse("203.0.113.10");
         context.Request.Scheme = Uri.UriSchemeHttp;
@@ -105,7 +98,7 @@ public class TransportSecurityPolicyTests
     [Fact]
     public async Task ForwardedHeaders_TrustedProxyCanSetHttps()
     {
-        var options = ForwardedHeadersConfigurator.Create("10.0.0.1/32");
+        var options = ForwardedHeadersConfigurator.Create("10.0.0.1/32", "Production");
         var context = new DefaultHttpContext();
         context.Connection.RemoteIpAddress = IPAddress.Parse("10.0.0.1");
         context.Request.Headers["X-Forwarded-Proto"] = "https";
@@ -118,6 +111,17 @@ public class TransportSecurityPolicyTests
         await middleware.Invoke(context);
 
         Assert.Equal(Uri.UriSchemeHttps, context.Request.Scheme);
+    }
+
+    [Fact]
+    public void ForwardedHeaders_ProductionLoopbackProxyMustBeExplicit()
+    {
+        // 生产环境不再把回环作为隐式信任；显式写出后才是可信代理。
+        Assert.Throws<InvalidOperationException>(
+            () => ForwardedHeadersConfigurator.Create(null, "Production"));
+
+        var options = ForwardedHeadersConfigurator.Create("127.0.0.1/32,::1/128", "Production");
+        Assert.Equal(2, options.KnownNetworks.Count);
     }
 
     [Fact]

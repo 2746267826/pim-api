@@ -164,4 +164,16 @@ describe('服务器连接表单传输门禁（Q04）', () => {
     expect(alert.textContent).toContain('域名')
     expect(alert.textContent).toContain('有效期')
   })
+
+  it('已保存的旧远程 HTTP 地址显示迁移阻断而不是静默同源', () => {
+    localStorage.setItem(STORAGE_KEYS.apiBase, 'http://notes.example.com:5858')
+    renderForm()
+
+    expect((screen.getByLabelText('API 地址') as HTMLInputElement).value)
+      .toBe('http://notes.example.com:5858')
+    expect(screen.getAllByRole('alert').map((node) => node.textContent).join('\n'))
+      .toContain('已保存的远程服务器地址')
+    expect((screen.getByRole('button', { name: '测试连接' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '保存并重新登录' }) as HTMLButtonElement).disabled).toBe(true)
+  })
 })

@@ -3,7 +3,9 @@ import {
   apiUrl,
   candidateUrl,
   getApiBase,
+  getApiBaseIssue,
   getApiBaseHistory,
+  getEditableApiBase,
   needsServerSetup,
   normalizeApiBaseInput,
   setApiBase,
@@ -155,7 +157,34 @@ describe('validateApiBaseInput（Q04 传输门禁）', () => {
     ])
 
     expect(getApiBase()).toBe('')
+    expect(getEditableApiBase()).toBe('http://notes.example.com:5858')
+    expect(getApiBaseIssue()).toMatchObject({
+      code: 'legacy-remote-http',
+      storedBase: 'http://notes.example.com:5858',
+    })
+    expect(() => apiUrl('/api/v1/status')).toThrow(/已保存的远程服务器地址/)
     expect(getApiBaseHistory()).toEqual(['https://notes.example.com', 'http://127.0.0.1:5858'])
+  })
+
+  it('修复旧远程 HTTP 地址后恢复正常请求', () => {
+    setString(STORAGE_KEYS.apiBase, 'http://notes.example.com:5858')
+    expect(getApiBaseIssue()).not.toBeNull()
+
+    setApiBase('https://notes.example.com')
+
+    expect(getApiBaseIssue()).toBeNull()
+    expect(getApiBase()).toBe('https://notes.example.com')
+    expect(apiUrl('/api/v1/status')).toBe('https://notes.example.com/api/v1/status')
+  })
+
+  it('本机开发例外与同源不会触发迁移阻断', () => {
+    setApiBase('http://127.0.0.1:5858')
+    expect(getApiBaseIssue()).toBeNull()
+    expect(apiUrl('/api/v1/status')).toBe('http://127.0.0.1:5858/api/v1/status')
+
+    setApiBase('')
+    expect(getApiBaseIssue()).toBeNull()
+    expect(apiUrl('/api/v1/status')).toBe('/api/v1/status')
   })
 })
 

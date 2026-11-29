@@ -85,6 +85,17 @@ def test_http_mode_flag_default_stdio():
     assert s._http_mode() is False
 
 
+def test_http_bind_defaults_to_loopback_cleartext_only():
+    assert s._validate_http_bind("127.0.0.1") == "127.0.0.1"
+    assert s._validate_http_bind("::1") == "::1"
+    assert s._validate_http_bind("localhost") == "localhost"
+    with pytest.raises(RuntimeError, match="PIM_MCP_ALLOW_CLEARTEXT"):
+        s._validate_http_bind("0.0.0.0")
+    with pytest.raises(RuntimeError, match="PIM_MCP_ALLOW_CLEARTEXT"):
+        s._validate_http_bind("203.0.113.8")
+    assert s._validate_http_bind("0.0.0.0", allow_cleartext=True) == "0.0.0.0"
+
+
 def test_summarize_params_truncates():
     summary = s._summarize_params({"title": "x" * 1000})
     assert summary is not None

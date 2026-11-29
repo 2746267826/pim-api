@@ -83,7 +83,10 @@ public sealed class FileContentService
         EnsureNotSensitive(item);
         var session = await _sessions.OpenAsync(provider, ct);
         var link = await session.Content.GetDownloadUrlAsync(item.ExternalFileId, ct);
-        return link ?? throw new DomainException(5333, "网盘暂未返回下载直链，请稍后重试");
+        return link is null
+            ? throw new DomainException(5333, "网盘暂未返回下载直链，请稍后重试")
+            : FileLinkSecurity.EnsureSecure(
+                link, provider.Provider, "下载直链", IsLocalProvider(provider), _logger);
     }
 
     public async Task<string> GetThumbnailLinkAsync(Guid itemId, string size, CancellationToken ct = default)
@@ -92,7 +95,10 @@ public sealed class FileContentService
         EnsureNotSensitive(item);
         var session = await _sessions.OpenAsync(provider, ct);
         var link = await session.Content.GetThumbnailUrlAsync(item.ExternalFileId, size, ct);
-        return link ?? throw new DomainException(5332, "该文件不支持缩略图");
+        return link is null
+            ? throw new DomainException(5332, "该文件不支持缩略图")
+            : FileLinkSecurity.EnsureSecure(
+                link, provider.Provider, "缩略图", IsLocalProvider(provider), _logger);
     }
 
     public async Task<string> GetPreviewLinkAsync(Guid itemId, CancellationToken ct = default)
@@ -102,7 +108,10 @@ public sealed class FileContentService
         EnsureNotSensitive(item);
         var session = await _sessions.OpenAsync(provider, ct);
         var link = await session.Content.GetPreviewUrlAsync(item.ExternalFileId, ct);
-        return link ?? throw new DomainException(5333, "网盘暂未返回预览地址，请稍后重试");
+        return link is null
+            ? throw new DomainException(5333, "网盘暂未返回预览地址，请稍后重试")
+            : FileLinkSecurity.EnsureSecure(
+                link, provider.Provider, "预览", IsLocalProvider(provider), _logger);
     }
 
     /// <summary>
@@ -282,6 +291,9 @@ public sealed class FileContentService
             throw new DomainException(5332, "文件夹没有可下载内容");
         }
     }
+
+    private static bool IsLocalProvider(FileProviderEntity provider)
+        => string.Equals(provider.Provider, "local", StringComparison.OrdinalIgnoreCase);
 
     private static void EnsureTextEditable(FileItemEntity item)
     {

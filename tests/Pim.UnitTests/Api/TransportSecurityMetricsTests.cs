@@ -99,7 +99,8 @@ public class TransportSecurityMetricsTests
                     context.Connection.RemoteIpAddress = IPAddress.Loopback;
                     await next(context);
                 });
-                app.UseForwardedHeaders(ForwardedHeadersConfigurator.Create("127.0.0.1/32,::1/128"));
+                app.UseForwardedHeaders(
+                    ForwardedHeadersConfigurator.Create("127.0.0.1/32,::1/128", "Production"));
                 app.UseMiddleware<TransportSecurityMiddleware>(
                     new TransportSecurityOptions
                     {

@@ -45,31 +45,10 @@ public static class UploadUrlSecurity
 
     public static UploadUrlValidation Validate(string? rawUrl, bool allowRelative)
     {
-        if (string.IsNullOrWhiteSpace(rawUrl))
-        {
-            return new UploadUrlValidation(false, null, "地址为空");
-        }
-
-        if (allowRelative && rawUrl.StartsWith('/') && !rawUrl.StartsWith("//", StringComparison.Ordinal))
-        {
-            return new UploadUrlValidation(true, "same-origin", null);
-        }
-
-        if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri))
-        {
-            return new UploadUrlValidation(false, null, "地址格式无效");
-        }
-
-        if (!string.IsNullOrEmpty(uri.UserInfo))
-        {
-            return new UploadUrlValidation(false, uri.Host, "地址包含账号或密码");
-        }
-
-        if (uri.Scheme != Uri.UriSchemeHttps)
-        {
-            return new UploadUrlValidation(false, uri.Host, "必须使用 HTTPS");
-        }
-
-        return new UploadUrlValidation(true, uri.Host, null);
+        var validation = ProviderUrlSecurity.Validate(rawUrl, allowRelative);
+        return new UploadUrlValidation(
+            validation.IsSecure,
+            validation.Host,
+            validation.Reason);
     }
 }

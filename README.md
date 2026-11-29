@@ -29,10 +29,12 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml ps
 > **HTTPS 边界（Q04）**：生产编排只把 API 端口绑定到 `127.0.0.1:${PIM_HTTP_PORT}`，公网入口由现有
 > OpenResty/1Panel 反代提供。反代必须为所有 PIM 路径设置 `X-Forwarded-Proto: https`，并把实际来源
 > IP/CIDR 填进 `PIM_TRUSTED_PROXIES`（禁止 `0.0.0.0/0`）；API 只采信这些来源的转发头。
-> `PIM_TRUSTED_PROXIES` 留空时，API 默认信任 `127.0.0.1/32`、`::1/128`，并从
-> `PIM_NETWORK_SUBNET` 推导 compose 网关（网络地址 + 1）；修改网段只需改
-> `PIM_NETWORK_SUBNET`。若反代是 `pim-net` 内的另一个容器，或显式覆盖了
-> `PIM_TRUSTED_PROXIES`，必须自行包含实际反代 IP/CIDR，否则所有反代请求都会 426。
+> **生产环境必须显式配置 `PIM_TRUSTED_PROXIES`**，缺失时 API 启动失败（fail closed）；
+> 不会默认信任回环，也不会从 `PIM_NETWORK_SUBNET` 推导网关。使用默认网段
+> `172.31.240.0/24` 且反代经宿主机端口映射进入容器时，来源通常是 `172.31.240.1/32`；
+> 若反代是 `pim-net` 内的另一个容器或修改了网段，必须填实际反代 IP/CIDR。
+> `PIM_NETWORK_SUBNET` 只决定 compose 网络网段，不再是可信代理的隐式输入。
+> 开发/Test 环境未显式配置时只信任 `127.0.0.1/32`、`::1/128` 作为本机调试例外。
 > 生产环境默认对所有明文数据请求（包括回环反代漏传头）返回 `426`、JSON `code=42600`、
 > `X-Pim-Transport: https-required` 和 `Upgrade: TLS/1.2`；仅 `/health`、`/health/live|ready`、
 > `/api/version`、`/.well-known/acme-challenge/` 以及受 OpsKey/admin 鉴权保护的 `/metrics`

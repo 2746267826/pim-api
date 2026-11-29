@@ -8,12 +8,10 @@ services:
     environment:
       - ASPNETCORE_ENVIRONMENT=Production
       - ASPNETCORE_URLS=http://+:5000
-      # 反代/抓取器必须在本机或 pim-net 内，发出的 X-Forwarded-Proto 才会被信任。
-      # 未显式设置 PIM_TRUSTED_PROXIES 时，API 从 PIM_NETWORK_SUBNET 推导网关
-      # （网络地址 + 1）作为可信来源；改网段只需改 PIM_NETWORK_SUBNET，不会留下旧网关。
-      # 若反代是 pim-net 内的另一个容器，需显式填写它的 IP/CIDR；禁止 0.0.0.0/0 或 ::/0。
-      - PIM_NETWORK_SUBNET=${PIM_NETWORK_SUBNET:-172.31.240.0/24}
-      - PIM_TRUSTED_PROXIES=${PIM_TRUSTED_PROXIES:-}
+      # 生产必须显式声明可信反代来源；API 不会默认信任回环，也不再从网段推导网关。
+      # 端口发布到宿主机回环时，连接 API 的来源通常是 pim-net 网关（默认 172.31.240.1/32）。
+      # 若反代是 pim-net 内的另一个容器，填它的 IP/CIDR；禁止 0.0.0.0/0 或 ::/0。
+      - PIM_TRUSTED_PROXIES=${PIM_TRUSTED_PROXIES:?PIM_TRUSTED_PROXIES must be set to the reverse proxy IP/CIDR}
       # 生产默认拒绝所有明文数据请求（含回环反代）；仅健康检查、版本和 ACME 挑战保留明文。
       # 回环反代必须正确发送可信的 X-Forwarded-Proto: https，不能依赖“来源是本机”绕过门禁。
       - PIM_REQUIRE_HTTPS=${PIM_REQUIRE_HTTPS:-true}

@@ -24,6 +24,24 @@ export interface ApiBaseValidation {
   isLoopback: boolean
 }
 
+export type ApiBaseIssueCode = 'legacy-remote-http'
+
+export interface ApiBaseIssue {
+  code: ApiBaseIssueCode
+  storedBase: string
+  message: string
+}
+
+export class ApiBaseBlockedError extends Error {
+  readonly issue: ApiBaseIssue
+
+  constructor(issue: ApiBaseIssue) {
+    super(issue.message)
+    this.name = 'ApiBaseBlockedError'
+    this.issue = issue
+  }
+}
+
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '10.0.2.2'])
 
 /** 本机回环（含 Android 模拟器 10.0.2.2）保留 HTTP 作为开发例外。 */
@@ -117,6 +135,35 @@ export function getApiBase(): string {
   return validation.ok ? validation.value : ''
 }
 
+/**
+ * 表单编辑用：保留已保存的原始（归一化）值，即使它已不再可用。
+ * 这样旧远程 HTTP 地址会显示在输入框里并给出可见错误，而不是被静默清空。
+ */
+export function getEditableApiBase(): string {
+  if (hostChannel()) return ''
+  return normalizeApiBaseInput(getString(STORAGE_KEYS.apiBase) ?? '')
+}
+
+/**
+ * I1：已保存的远程 HTTP 地址必须阻断，不能静默回落到同源。
+ * 同源探测/HTTPS/本机开发例外仍按 validateApiBaseInput 的既有语义处理。
+ */
+export function getApiBaseIssue(): ApiBaseIssue | null {
+  if (hostChannel()) return null
+  const stored = getEditableApiBase()
+  if (!stored) return null
+  const validation = validateApiBaseInput(stored)
+  if (validation.ok || validation.reasonCode !== 'remote-http-blocked') {
+    return null
+  }
+
+  return {
+    code: 'legacy-remote-http',
+    storedBase: stored,
+    message: `已保存的远程服务器地址 ${stored} 使用 HTTP。为防止登录凭据和笔记正文明文传输，已阻止所有数据请求。请改为 HTTPS 地址，或留空使用当前同源部署。`,
+  }
+}
+
 export function getApiBaseHistory(): string[] {
   // 读取时也归一化并重新过传输门禁：旧版本可能存过远程 HTTP 地址
   const raw = getJSON<string[]>(STORAGE_KEYS.apiBaseHistory, [])
@@ -162,6 +209,8 @@ export function setApiBase(raw: string): void {
 export function apiUrl(path: string): string {
   // host 通道：同源相对路径 = 文档 origin（规格 §6.1），不拼 pim.apiBase
   if (hostChannel()) return path
+  const issue = getApiBaseIssue()
+  if (issue) throw new ApiBaseBlockedError(issue)
   const base = getApiBase()
   if (!base) return path
   return path.startsWith('/') ? base + path : `${base}/${path}`
