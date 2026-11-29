@@ -88,7 +88,7 @@ canonical contract 现为 `e38d1991b372174a3a4bac10df0a35eee90de92d268a5f1d35762
 
 - 只有 `NativeNotes:AudioContext:ModelIds` 或 `ModelNames` 命中的模型配置才允许接收原始录音；两个列表默认均为空，未配置时继续要求同版本 ASR，现有纯文本、无录音和 ASR 转写路径不变。
 - 音频只从固定材料版本中已提交的 `AudioChunk` 读取，按 owner、note、version、file index、录音/分片身份、偏移、样本数和文件 SHA-256 绑定；提示词只列录音身份和摘要，不下发任意路径或令牌。
-- 每次 provider 调用仍严格最多 8 MiB、5,000 个上下文片段，原始音频上下文按 60 秒 `SamplesPerCall` 切片（单次本地读取硬上限为 10 分钟）。超出单次调用的音频由下方长音频分批链路处理；单个片段自身超过 8 MiB 时阻断为 `audio_slice_too_large`，不截断、不转码、不发送部分音频。
+- 每次 provider 调用仍严格最多 8 MiB、5,000 个上下文片段，原始音频上下文按 60 秒 `SamplesPerCall` 切片（单次本地读取硬上限为 10 分钟）。超出单次调用的音频由下方长音频分批链路处理；单个片段自身超过 8 MiB、片段数或任务总预算超限时分别阻断为 `audio_slice_too_large`、`audio_slice_limit`、`audio_total_budget_exceeded`，不截断、不转码、不发送部分音频。
 - 音频字节不写入任务 JSON、请求快照或日志；审计只保存 `pim-ai-audio:{index}` 引用、源摘要、数量及 owner/note/version 身份。任务执行前会重新校验模型仍在该白名单，失败时保留阻断状态。
 
 ### 3.2.2 长音频自动分批与汇总

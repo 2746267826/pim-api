@@ -231,6 +231,59 @@ public sealed class NoteDerivedPlanTests
     }
 
     [Fact]
+    public void AudioBatchAndTotalByteBudgetsAllowTheExactBoundaryAndBlockOneByteOver()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        const long samples = (1024 * 1024 - 44) / 2;
+        var audio = Enumerable.Range(0, 9).Select(index => new NoteDerivedAudioInput(
+            index, Guid.NewGuid(), 1, 1, index,
+            $"recordings/recording-{index:D}.wav",
+            NoteDerivedFixture.Digest([(byte)index]), 0, samples,
+            NoteDerivedAudioContext.ByteSize(samples),
+            $"recording-{index:D}.wav")).ToArray();
+        var snapshot = NoteDerivedFixture.Snapshot(material) with { Audio = audio };
+
+        var exact = new NoteDerivedAudioContextOptions
+        {
+            MaxBatchBytes = 1024 * 1024,
+            MaxBatches = 9,
+            MaxTotalBytes = 9L * 1024 * 1024
+        };
+        var exactPlan = new NoteDerivedPlanner(exact).Build(snapshot);
+        Assert.Empty(exactPlan.InitialCoverage.Issues);
+        var exactBatches = exactPlan.Steps
+            .Where(step => step.Kind == NoteDerivedStepKind.AudioBatchEvidence)
+            .ToArray();
+        Assert.Equal(9, exactBatches.Length);
+        Assert.All(exactBatches, batch =>
+            Assert.Equal(1024L * 1024, batch.Audio!.Sum(item => item.SizeBytes)));
+        Assert.Equal(9L * 1024 * 1024,
+            exactBatches.SelectMany(batch => batch.Audio!).Sum(item => item.SizeBytes));
+
+        var oneBatchOver = new NoteDerivedAudioContextOptions
+        {
+            MaxBatchBytes = 1024 * 1024,
+            MaxBatches = 8,
+            MaxTotalBytes = 9L * 1024 * 1024
+        };
+        var batchOverPlan = new NoteDerivedPlanner(oneBatchOver).Build(snapshot);
+        Assert.Contains(batchOverPlan.InitialCoverage.Issues,
+            issue => issue.Code == "audio_batch_limit");
+        Assert.DoesNotContain(batchOverPlan.Steps,
+            step => step.Kind == NoteDerivedStepKind.AudioBatchEvidence);
+
+        var oneByteOver = new NoteDerivedAudioContextOptions
+        {
+            MaxBatchBytes = 1024 * 1024,
+            MaxBatches = 9,
+            MaxTotalBytes = 9L * 1024 * 1024 - 1
+        };
+        var totalOverPlan = new NoteDerivedPlanner(oneByteOver).Build(snapshot);
+        Assert.Contains(totalOverPlan.InitialCoverage.Issues,
+            issue => issue.Code == "audio_total_budget_exceeded");
+    }
+
+    [Fact]
     public void AudioEvidenceBudgetBelowThePerBatchFloorBlocksWithoutTruncation()
     {
         var material = NoteDerivedFixture.CreateMaterial();

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
@@ -391,6 +392,73 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task StopBeforeDispatchCancelsQueuedStepsWithoutCallingTheProvider()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(audioSamples: 16_000 * 181);
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var allowlist = new NoteDerivedAudioContextOptions
+        {
+            ModelNames = ["derived-model"],
+            MaxBatchBytes = 2 * 1024 * 1024,
+            MaxParallelCalls = 2
+        };
+        var task = await StartWithAudioContextAsync(material, allowlist);
+
+        var stopped = await Data<NoteDerivedTaskDto>(await _client.PostAsync(
+            $"{DerivedRoute}/{task.TaskId}/stop", null));
+        Assert.True(stopped.StopRequested);
+
+        await Run(task.TaskId, allowlist);
+
+        using var scope = _factory.Services.CreateScope();
+        var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
+        var state = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        Assert.True(state.StopRequested);
+        Assert.Equal("Stopped", NoteDerivedStore.DescribeTask(state).Phase);
+        Assert.All(state.Steps, step =>
+        {
+            Assert.Equal("Cancelled", step.Current.Status);
+            Assert.Equal("stopped_by_user", step.Current.ErrorCode);
+        });
+        Assert.Equal(0, _calls);
+        Assert.Empty(_visionBodies);
+        Assert.Empty(_audioBatchBodies);
+        Assert.Empty(_recordBodies);
+        Assert.Empty(_analysisBodies);
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        Assert.False(await db.AiRequestLogs.AsNoTracking().AnyAsync(x => x.UserId == _owner));
+    }
+
+    [Fact]
+    public async Task OpusAudioIsBudgetedAsDecodedWavBytesNotCompressedSourceBytes()
+    {
+        const int samples = 1600;
+        var material = NoteDerivedFixture.CreateMaterial(audioSamples: samples,
+            audio: OggOpusTestData.TinyOpus(), audioFormat: "opus");
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var allowlist = new NoteDerivedAudioContextOptions
+        {
+            ModelNames = ["derived-model"],
+            MaxBatchBytes = 2 * 1024 * 1024
+        };
+
+        var task = await StartWithAudioContextAsync(material, allowlist);
+
+        using var scope = _factory.Services.CreateScope();
+        var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
+            .ReadTaskAsync(_owner, task.TaskId, default);
+        var planned = Assert.Single(state.Plan.Input.Audio);
+        Assert.Equal(44L + samples * 2L, planned.SizeBytes);
+        Assert.NotEqual(material.Content[^1].LongLength, planned.SizeBytes);
+        var record = state.Steps.Single(step =>
+            step.Kind == NoteDerivedStepKind.RecordSynthesis);
+        Assert.Equal(planned.SizeBytes, Assert.Single(record.Audio!).SizeBytes);
+        Assert.False(state.Blocked);
+    }
+
+    [Fact]
     public async Task MissingOpusDecoderBlocksRecordSynthesisBeforeProviderWithoutUnknown()
     {
         var material = NoteDerivedFixture.CreateMaterial(audioSamples: 1600,
@@ -487,6 +555,14 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         Assert.Equal(new[] { 1, 2, 3 }, ordered.Select(x => x.Index));
         var payloads = ordered.Select(item => AudioPayloads(item.Body)).ToArray();
         Assert.Equal(new[] { 1, 1, 2 }, payloads.Select(x => x.Count));
+        var payloadBytes = payloads.Select(items => items.Sum(item => (long)item.Length)).ToArray();
+        Assert.All(payloadBytes, bytes => Assert.InRange(bytes, 1, allowlist.MaxBatchBytes));
+        Assert.All(payloads.SelectMany(items => items), wav =>
+        {
+            var dataBytes = BinaryPrimitives.ReadUInt32LittleEndian(wav.AsSpan(40));
+            Assert.Equal(44L + dataBytes, wav.LongLength);
+            Assert.Equal(0u, dataBytes % 2);
+        });
         var pcm = payloads.SelectMany(x => x)
             .SelectMany(wav => wav.AsSpan(44).ToArray()).ToArray();
         var expected = material.Content[^1].AsSpan(44).ToArray();
@@ -645,6 +721,11 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             Assert.Equal(2, _audioBatchAttempts[1]);
             Assert.Equal(1, _audioBatchAttempts[2]);
             Assert.Equal(1, _audioBatchAttempts[3]);
+            var retried = Assert.Single(_audioBatchBodies.Where(item => item.Index == 1));
+            var retriedAudio = Assert.Single(AudioPayloads(retried.Body));
+            Assert.InRange(retriedAudio.LongLength, 1, allowlist.MaxBatchBytes);
+            Assert.Equal(material.Content[^1].AsSpan(44, NoteAsrPlan.SamplesPerCall * 2).ToArray(),
+                retriedAudio.AsSpan(44).ToArray());
             Assert.Equal("Cancelled", state.Steps.Single(x =>
                 x.Key == "record-synthesis").Current.Status);
             Assert.Equal("Cancelled", state.Steps.Single(x =>
