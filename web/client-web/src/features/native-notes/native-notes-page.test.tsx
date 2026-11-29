@@ -328,7 +328,7 @@ describe('NativeNotesPage', () => {
   })
 
   it('locates a server-declared body block and keeps the return search conditions', async () => {
-    page(`/native-notes?note=${noteId}&q=%E4%BF%9D%E7%95%99&field=body&index=1&match=any&sort=recent_created`)
+    page(`/native-notes?note=${noteId}&q=%E4%BF%9D%E7%95%99&field=body&index=1&scope=note&match=any&sort=recent_created`)
 
     expect(await screen.findByText(/全文搜索命中：正文 · 第 1 块/)).toBeTruthy()
     const block = screen.getByLabelText('正文块 1') as HTMLTextAreaElement
