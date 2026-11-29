@@ -369,7 +369,7 @@ describe('NativeNotesPage', () => {
     page(`/native-notes?note=${noteId}&q=%E4%BF%9D%E7%95%99&field=summary&scope=note&match=all`)
 
     expect(await screen.findByText(/全文搜索命中：总结/)).toBeTruthy()
-    expect(screen.getByText(/该内容不在当前正文编辑区展示/)).toBeTruthy()
+    expect(await screen.findByText(/该内容不在当前正文编辑区展示/)).toBeTruthy()
     expect(screen.getByText(/当前编辑页不展示该内容时/)).toBeTruthy()
     expect(screen.queryByText(/已在当前页面试定位/)).toBeNull()
     const title = screen.getByLabelText('笔记标题') as HTMLInputElement
