@@ -73,7 +73,13 @@ jobs:
         run: dotnet restore Pim.sln
 
       - name: Install EF tools
-        run: dotnet tool install --global dotnet-ef
+        # 必须钉版本：不指定会装最新的 9.x/10.x，与 SDK 8.0 不兼容，
+        # 报 "Settings file 'DotnetToolSettings.xml' was not found in the package"。
+        # 这里装完立即验证，避免 `|| true` 把真失败藏起来。
+        run: |
+          dotnet tool install --global dotnet-ef --version 8.0.11 || true
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          dotnet ef --version || { echo "::error::dotnet-ef 安装失败（版本或 PATH 问题）"; exit 1; }
 
       - name: 迁移链
         run: |
