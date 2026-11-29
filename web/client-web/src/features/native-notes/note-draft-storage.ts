@@ -580,6 +580,35 @@ export function clearNoteDraft(
 }
 
 /**
+ * Clear a draft only when its content still matches the snapshot that just reached the server.
+ * A debounce may advance localRevision after the pre-save write; content equality makes that
+ * safe, while a different draft from another tab is preserved.
+ */
+export function clearNoteDraftForSnapshot(
+  scope: NoteDraftScope,
+  snapshot: NoteDraftSnapshot,
+): NoteDraftClearResult {
+  const key = noteDraftStorageKey(scope)
+  if (!key) {
+    return { ok: false, error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，未清理本机草稿。' } }
+  }
+  const raw = safeGet(key)
+  if (raw == null) return { ok: true }
+  const loaded = readDraft(scope, key, raw)
+  if (loaded.status !== 'ok') return { ok: false, error: loaded.error }
+  if (storedDraftFingerprint(loaded.draft) !== snapshotFingerprint(snapshot)) {
+    return {
+      ok: false,
+      error: {
+        code: 'cross-tab-conflict',
+        message: '本机草稿内容已与本次保存不同，未自动清理，请核对后再决定。',
+      },
+    }
+  }
+  return clearNoteDraft(scope, loaded.draft.localRevision)
+}
+
+/**
  * Explicitly release a corrupt draft slot after preserving its raw bytes under a recovery key.
  * This is only called after the user chooses recovery; automatic writes never overwrite corruption.
  */

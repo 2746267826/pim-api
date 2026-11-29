@@ -1492,7 +1492,10 @@ describe('NativeNotesPage', () => {
     await waitFor(() => expect(localStorage.getItem(key)).toContain('保存成功后清理本机草稿'))
 
     await consentToStorage()
-    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
+    const saveButton = screen.getAllByRole('button', { name: '保存笔记' })[0] as HTMLButtonElement
+    expect(saveButton.disabled).toBe(false)
+    await userEvent.click(saveButton)
+    await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
     await waitFor(() => expect(localStorage.getItem(key)).toBeNull())
   })
 

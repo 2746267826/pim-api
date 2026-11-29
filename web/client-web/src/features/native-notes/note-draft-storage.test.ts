@@ -5,6 +5,7 @@ import type { MaterialDraftBlock } from './material-model'
 import {
   NOTE_DRAFT_MAX_AGE_MS,
   clearNoteDraft,
+  clearNoteDraftForSnapshot,
   listNoteDrafts,
   loadNoteDraft,
   noteDraftStorageKey,
@@ -143,6 +144,23 @@ describe('原生笔记本机草稿存储', () => {
 
     expect(clearNoteDraft(scope, 2).ok).toBe(true)
     expect(loadNoteDraft(scope, now).status).toBe('none')
+  })
+
+  it('收到保存回执后，同内容草稿即使被防抖推进 revision 也可安全清理', () => {
+    expect(saveNoteDraft(scope, snapshot('服务器已收到'), undefined, now).ok).toBe(true)
+    expect(saveNoteDraft(scope, snapshot('服务器已收到'), 0, now).ok).toBe(true)
+
+    expect(clearNoteDraftForSnapshot(scope, snapshot('服务器已收到'))).toMatchObject({ ok: true })
+    expect(loadNoteDraft(scope, now).status).toBe('none')
+  })
+
+  it('收到保存回执后，内容不同的草稿不会被误删', () => {
+    expect(saveNoteDraft(scope, snapshot('另一标签页的新内容'), undefined, now).ok).toBe(true)
+
+    const cleared = clearNoteDraftForSnapshot(scope, snapshot('本页刚保存的内容'))
+    expect(cleared.ok).toBe(false)
+    if (!cleared.ok) expect(cleared.error.code).toBe('cross-tab-conflict')
+    expect(loadNoteDraft(scope, now)).toMatchObject({ status: 'ok', draft: { title: '另一标签页的新内容' } })
   })
 
   it('过期草稿在读取和列出时清理', () => {
