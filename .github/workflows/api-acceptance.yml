@@ -1,0 +1,153 @@
+name: api-acceptance
+
+# 接口验收：起一个真的 PIM API（真 PostgreSQL、真迁移链、真 JWT），
+# 然后用 scripts/ci/api-acceptance.py 打真实业务链路。
+#
+# 为什么放在 CI 而不是本地：
+#   本地主机只有 4 核 18G，和生产服务共用。起一次 API 要读几百 MB 的 DLL，
+#   多开几个实例就能把磁盘 IO 打满，连带把 cron / 数据库 / 网关一起拖死。
+#   CI runner 有 4 核 16G 独占，跑完即销毁，不欠任何资源账。
+#
+# 手动触发：gh workflow run api-acceptance.yml
+# 指定分支：gh workflow run api-acceptance.yml --ref <branch>
+#
+# 注意：本工作流只读仓库、只写本次运行的一次性临时库，不接触任何真实环境。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: api-acceptance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  acceptance:
+    name: 接口验收
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: pim_ci
+          POSTGRES_PASSWORD: pim_ci_temporary
+          POSTGRES_DB: pim_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DOTNET_VERSION: '8.0.x'
+      DOTNET_NOLOGO: 'true'
+      DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+      # 本次运行的一次性实例，凭据仅对该临时容器有效
+      PIM_TEST_CONN: "Host=127.0.0.1;Port=5432;Database=pim_ci;Username=pim_ci;Password=pim_ci_temporary"
+      PIM_OPS_KEY: acceptance-temporary-ops-key
+      ACCEPTANCE_BASE: http://127.0.0.1:5999
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Cache NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore Pim.sln
+
+      - name: Install EF tools
+        run: dotnet tool install --global dotnet-ef
+
+      - name: 迁移链
+        run: |
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          dotnet ef database update \
+            --project src/Pim.Infrastructure/Pim.Infrastructure.csproj \
+            --startup-project src/Pim.Api/Pim.Api.csproj \
+            --connection "$PIM_TEST_CONN"
+
+      - name: 启动 API 并等待就绪
+        run: |
+          set -euo pipefail
+          openssl genrsa -out "$RUNNER_TEMP/jwt.pem" 2048
+          export ConnectionStrings__DefaultConnection="$PIM_TEST_CONN"
+          export Jwt__PrivateKeyPath="$RUNNER_TEMP/jwt.pem"
+          export DataProtection__KeysPath="$RUNNER_TEMP/dp_keys"
+          export PIM_OPS_KEY="$PIM_OPS_KEY"
+          export PIM_OPS_RO_CONNECTION="$PIM_TEST_CONN"
+          export ASPNETCORE_ENVIRONMENT=Test
+          export ASPNETCORE_URLS=http://127.0.0.1:5999
+
+          nohup dotnet run --project src/Pim.Api --no-launch-profile --no-restore \
+            > "$RUNNER_TEMP/api.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/api.pid"
+
+          READY=0
+          for _ in $(seq 1 90); do
+            if curl -sf http://127.0.0.1:5999/health >/dev/null 2>&1; then READY=1; break; fi
+            sleep 2
+          done
+
+          if [ "$READY" != "1" ]; then
+            echo "::error::API 未在 180s 内就绪"
+            tail -80 "$RUNNER_TEMP/api.log" || true
+            pkill -f "Pim.Api" 2>/dev/null || true
+            exit 1
+          fi
+          echo "API 已就绪（/health 200）"
+
+      - name: 跑接口验收
+        id: acceptance
+        run: |
+          set +e
+          python3 scripts/ci/api-acceptance.py 2>&1 | tee "$RUNNER_TEMP/acceptance.log"
+          RC=${PIPESTATUS[0]}
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          exit $RC
+
+      - name: 停止 API
+        if: always()
+        run: |
+          pkill -f "Pim.Api" 2>/dev/null || true
+          sleep 2
+          pkill -9 -f "Pim.Api" 2>/dev/null || true
+          echo "API 已停止"
+
+      - name: 上传日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/acceptance.log
+            ${{ runner.temp }}/api.log
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: 结果摘要
+        if: always()
+        run: |
+          echo "### 接口验收结果" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$RUNNER_TEMP/acceptance.log" ]; then
+            grep -E '^(  ✅|  ❌|结果：)' "$RUNNER_TEMP/acceptance.log" >> "$GITHUB_STEP_SUMMARY" || true
+          else
+            echo "未生成验收日志（API 可能没起来）" >> "$GITHUB_STEP_SUMMARY"
+          fi
