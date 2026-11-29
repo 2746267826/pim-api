@@ -203,6 +203,72 @@ public sealed class NoteDerivedPlanTests
     }
 
     [Fact]
+    public void AudioBatchSplitKeepsTheExactPerBatchBudgetAndSingleCallBoundary()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        const long samples = (1024 * 1024 - 44) / 2;
+        NoteDerivedAudioInput Slice(int index) => new(
+            index, Guid.NewGuid(), 1, 1, index,
+            $"recordings/recording-{index:D}.wav",
+            NoteDerivedFixture.Digest([(byte)index]), index * samples, samples,
+            NoteDerivedAudioContext.ByteSize(samples),
+            $"recording-{index:D}-s0001-c000001-o{index * samples:D012}-n{samples}.wav");
+        var options = new NoteDerivedAudioContextOptions { MaxBatchBytes = 2 * 1024 * 1024 };
+
+        var split = new NoteDerivedPlanner(options).Build(
+            NoteDerivedFixture.Snapshot(material) with { Audio = [Slice(0), Slice(1), Slice(2)] });
+        var batches = split.Steps.Where(step =>
+            step.Kind == NoteDerivedStepKind.AudioBatchEvidence).ToArray();
+        Assert.Empty(split.InitialCoverage.Issues);
+        Assert.Equal(2, batches.Length);
+        Assert.Equal(2, batches[0].Audio!.Count);
+        Assert.Equal(2 * 1024 * 1024, batches[0].Audio!.Sum(x => x.SizeBytes));
+        Assert.Single(batches[1].Audio!);
+
+        var single = new NoteDerivedPlanner(options).Build(
+            NoteDerivedFixture.Snapshot(material) with { Audio = [Slice(0), Slice(1)] });
+        Assert.Empty(single.InitialCoverage.Issues);
+        Assert.DoesNotContain(single.Steps, step =>
+            step.Kind == NoteDerivedStepKind.AudioBatchEvidence);
+        var record = single.Steps.Single(step => step.Key == NoteDerivedPrompts.RecordKey);
+        Assert.Equal(2, record.Audio!.Count);
+        Assert.Equal(2 * 1024 * 1024, record.Audio!.Sum(x => x.SizeBytes));
+    }
+
+    [Fact]
+    public void AudioBatchLimitAllowsExactlyTheConfiguredBatchCount()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        const long samples = (1024 * 1024 - 44) / 2;
+        NoteDerivedAudioInput Slice(int index) => new(
+            index, Guid.NewGuid(), 1, 1, index,
+            $"recordings/recording-{index:D}.wav",
+            NoteDerivedFixture.Digest([(byte)(index % 251)]), index * samples, samples,
+            NoteDerivedAudioContext.ByteSize(samples),
+            $"recording-{index:D}-s0001-c000001-o{index * samples:D012}-n{samples}.wav");
+        var options = new NoteDerivedAudioContextOptions
+        {
+            MaxTotalBytes = NoteDerivedAudioContextOptions.HardMaxTotalBytes,
+            MaxBatches = NoteDerivedAudioContextOptions.DefaultMaxBatches
+        };
+
+        var exact = new NoteDerivedPlanner(options).Build(NoteDerivedFixture.Snapshot(material)
+            with { Audio = Enumerable.Range(0, 256).Select(Slice).ToArray() });
+        Assert.DoesNotContain(exact.InitialCoverage.Issues,
+            issue => issue.Code == "audio_batch_limit");
+        Assert.Equal(NoteDerivedAudioContextOptions.DefaultMaxBatches,
+            exact.Steps.Count(step => step.Kind == NoteDerivedStepKind.AudioBatchEvidence));
+
+        var over = new NoteDerivedPlanner(options).Build(NoteDerivedFixture.Snapshot(material)
+            with { Audio = Enumerable.Range(0, 257).Select(Slice).ToArray() });
+        Assert.Contains(over.InitialCoverage.Issues,
+            issue => issue.Code == "audio_batch_limit");
+        Assert.DoesNotContain(over.Steps, step =>
+            step.Kind == NoteDerivedStepKind.AudioBatchEvidence);
+        Assert.False(over.InitialCoverage.Complete);
+    }
+
+    [Fact]
     public void TotalBudgetAndBatchLimitBlockBeforeAnyProviderCall()
     {
         var material = NoteDerivedFixture.CreateMaterial();

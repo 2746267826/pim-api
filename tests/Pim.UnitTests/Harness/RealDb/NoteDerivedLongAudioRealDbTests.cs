@@ -4,11 +4,13 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
 using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data.Entities;
+using Pim.Infrastructure.Notes;
 using Pim.Infrastructure.Secrets;
 using Pim.UnitTests.Ai;
 using Xunit;
@@ -19,6 +21,59 @@ namespace Pim.UnitTests.Harness.RealDb;
 public sealed class NoteDerivedLongAudioRealDbTests
 {
     private const string Key = "h03-real-db-provider-key";
+
+    [SkippableFact]
+    public async Task PublishShareLockBlocksConcurrentReceiptUpdateUntilCommitOnRealPostgres()
+    {
+        await using var database = await TempMigrationDatabase.CreateAsync("h03_publish_lock");
+        await database.MigrateAsync();
+        var db = database.Db;
+        var ownerId = Guid.NewGuid();
+        var receiptId = Guid.NewGuid();
+        db.Users.Add(new UserEntity
+        {
+            Id = ownerId,
+            Username = "h03-publish-lock-owner",
+            Email = "h03-publish-lock@example.invalid",
+            Role = "admin"
+        });
+        db.AiRequestLogs.Add(new AiRequestLogEntity
+        {
+            Id = receiptId,
+            UserId = ownerId,
+            Module = "notes",
+            Purpose = "note.derived.record",
+            SourceObjectType = "native-note-derived-task",
+            SourceObjectId = Guid.NewGuid().ToString("D"),
+            Provider = "openai-compatible",
+            Model = "fixture-model",
+            CorrelationId = Guid.NewGuid().ToString("N"),
+            Status = "succeeded",
+            AttemptNumber = 1,
+            MaxAttempts = 1,
+            ResponseText = "## receipt under share lock"
+        });
+        await db.SaveChangesAsync();
+
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        var locked = await NoteDerivedJob
+            .LockedReceipts(db, ownerId, [receiptId])
+            .ToListAsync();
+        Assert.Single(locked);
+
+        var blocked = await TryUpdateReceiptAsync(database.ConnectionString, receiptId, "tampered");
+        Assert.NotNull(blocked);
+        Assert.Equal(PostgresErrorCodes.LockNotAvailable, blocked!.SqlState);
+
+        await transaction.CommitAsync();
+
+        var (affected, error) = await TryUpdateReceiptAsync(database.ConnectionString, receiptId,
+            "after-commit", throwOnError: false);
+        Assert.Null(error);
+        Assert.Equal(1, affected);
+        Assert.Equal("after-commit", await db.AiRequestLogs.AsNoTracking()
+            .Where(x => x.Id == receiptId).Select(x => x.ResponseText).SingleAsync());
+    }
 
     [SkippableFact]
     public async Task AudioBatchRequestIdReplaysOnceAndConflictsOnDifferentInputAgainstRealPostgres()
@@ -139,6 +194,26 @@ public sealed class NoteDerivedLongAudioRealDbTests
 
     private static string Digest(byte[] bytes) =>
         Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+    private static async Task<(int Affected, PostgresException? Error)> TryUpdateReceiptAsync(
+        string connectionString, Guid receiptId, string text, bool throwOnError = true)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText =
+            "SET lock_timeout = '300ms'; UPDATE ai_request_logs SET response_text = @text WHERE id = @id";
+        command.Parameters.AddWithValue("text", text);
+        command.Parameters.AddWithValue("id", receiptId);
+        try
+        {
+            return (await command.ExecuteNonQueryAsync(), null);
+        }
+        catch (PostgresException error) when (!throwOnError)
+        {
+            return (0, error);
+        }
+    }
 
     private sealed class Owner : ICurrentUserService
     {

@@ -1031,59 +1031,25 @@ public sealed class NoteDerivedJob(
     private async Task<NoteDerivedIssueDto?> PublishSynthesisVersionAsync(Guid owner, Guid taskId,
         string stepKey, Guid requestId, Guid synthesisLogId, string resultText, CancellationToken ct)
     {
-        if (!db.Database.IsRelational())
-            return await PublishSynthesisVersionCoreAsync(owner, taskId, stepKey, requestId,
-                synthesisLogId, resultText, null, ct);
-        var strategy = db.Database.CreateExecutionStrategy();
-        return await strategy.ExecuteAsync(async token =>
-        {
-            db.ChangeTracker.Clear();
-            await using var transaction = await db.Database.BeginTransactionAsync(token);
-            var issue = await PublishSynthesisVersionCoreAsync(owner, taskId, stepKey, requestId,
-                synthesisLogId, resultText, transaction, token);
-            if (issue is null) await transaction.CommitAsync(token);
-            return issue;
-        }, ct);
-    }
-
-    private async Task<NoteDerivedIssueDto?> PublishSynthesisVersionCoreAsync(Guid owner, Guid taskId,
-        string stepKey, Guid requestId, Guid synthesisLogId, string resultText,
-        IDbContextTransaction? transaction, CancellationToken ct)
-    {
         try
         {
-            var state = await tasks.ReadTaskAsync(owner, taskId, ct);
-            var step = state.Steps.SingleOrDefault(x => x.Key == stepKey);
-            if (step is null || step.Current.RequestId != requestId)
-                return Issue("publish_attempt_changed",
-                    "发布前派生尝试已变化；未生成候选版本", stepKey);
-            var first = await ValidatePublishEvidenceAsync(state, step, synthesisLogId,
-                requestId, resultText, lockRows: transaction is not null, ct);
-            if (first.Issue is not null) return first.Issue;
-
-            if (publishBoundaryProbe is { } probe) await probe(ct);
-
-            var finalState = await tasks.ReadTaskAsync(owner, taskId, ct);
-            var finalStep = finalState.Steps.SingleOrDefault(x => x.Key == stepKey);
-            if (finalStep is null || finalStep.Current.RequestId != requestId)
-                return Issue("publish_attempt_changed",
-                    "发布前派生尝试已变化；未生成候选版本", stepKey);
-            if (finalState.StopRequested)
-                return Issue("publish_stopped", "任务已停止，未生成候选版本", stepKey);
-            var final = await ValidatePublishEvidenceAsync(finalState, finalStep, synthesisLogId,
-                requestId, resultText, lockRows: false, ct);
-            if (final.Issue is not null) return final.Issue;
-            if (final.SynthesisReceipt is null ||
-                !string.Equals(final.Fingerprint, first.Fingerprint, StringComparison.Ordinal))
-                return Issue("publish_evidence_changed",
-                    "发布边界内回执或证据指纹发生变化；未生成候选版本", stepKey);
-            var coverage = await BuildCoverageAsync(finalState, ct, stepKey, stepKey);
-            if (!coverage.Coverage.Complete)
-                return Issue("synthesis_coverage_incomplete",
-                    "材料覆盖尚未齐备，模型输出只保留为检查点，不发布为完整版本", stepKey);
-            await AppendVersionAsync(finalState, finalStep, final.SynthesisReceipt, resultText,
-                coverage.Coverage, ct);
-            return null;
+            // The owner lease must cover the final evidence read, coverage reconciliation and
+            // the candidate append. Otherwise a stop/retry checkpoint can land between the last
+            // validation and AppendGeneratedLockedAsync and publish a stale candidate.
+            if (!db.Database.IsRelational())
+                return await tasks.WithOwnerLeaseAsync(owner,
+                    () => PublishSynthesisVersionCoreAsync(owner, taskId, stepKey, requestId,
+                        synthesisLogId, resultText, null, ct), ct);
+            var strategy = db.Database.CreateExecutionStrategy();
+            return await tasks.WithOwnerLeaseAsync(owner, () => strategy.ExecuteAsync(async token =>
+            {
+                db.ChangeTracker.Clear();
+                await using var transaction = await db.Database.BeginTransactionAsync(token);
+                var issue = await PublishSynthesisVersionCoreAsync(owner, taskId, stepKey, requestId,
+                    synthesisLogId, resultText, transaction, token);
+                if (issue is null) await transaction.CommitAsync(token);
+                return issue;
+            }, ct), ct);
         }
         catch (DomainException error)
         {
@@ -1099,23 +1065,85 @@ public sealed class NoteDerivedJob(
         }
     }
 
+    private async Task<NoteDerivedIssueDto?> PublishSynthesisVersionCoreAsync(Guid owner, Guid taskId,
+        string stepKey, Guid requestId, Guid synthesisLogId, string resultText,
+        IDbContextTransaction? transaction, CancellationToken ct)
+    {
+        var state = await tasks.ReadTaskAsync(owner, taskId, ct);
+        var step = state.Steps.SingleOrDefault(x => x.Key == stepKey);
+        if (step is null || step.Current.RequestId != requestId)
+            return Issue("publish_attempt_changed",
+                "发布前派生尝试已变化；未生成候选版本", stepKey);
+        // Resolve ASR checkpoint state before any receipt row lock is taken. ASR writers take
+        // their owner file lock first and only then update receipt rows; taking the row lock
+        // first here would invert that order and deadlock against a concurrent ASR completion.
+        var transcripts = await ValidateTranscriptsAsync(state, ct,
+            shareLockReceipts: transaction is not null);
+        var first = await ValidatePublishEvidenceAsync(state, step, synthesisLogId,
+            requestId, resultText, lockRows: transaction is not null, ct);
+        if (first.Issue is not null) return first.Issue;
+
+        if (publishBoundaryProbe is { } probe) await probe(ct);
+
+        var finalState = await tasks.ReadTaskAsync(owner, taskId, ct);
+        var finalStep = finalState.Steps.SingleOrDefault(x => x.Key == stepKey);
+        if (finalStep is null || finalStep.Current.RequestId != requestId)
+            return Issue("publish_attempt_changed",
+                "发布前派生尝试已变化；未生成候选版本", stepKey);
+        if (finalState.StopRequested)
+            return Issue("publish_stopped", "任务已停止，未生成候选版本", stepKey);
+        var final = await ValidatePublishEvidenceAsync(finalState, finalStep, synthesisLogId,
+            requestId, resultText, lockRows: false, ct);
+        if (final.Issue is not null) return final.Issue;
+        if (final.SynthesisReceipt is null ||
+            !string.Equals(final.Fingerprint, first.Fingerprint, StringComparison.Ordinal))
+            return Issue("publish_evidence_changed",
+                "发布边界内回执或证据指纹发生变化；未生成候选版本", stepKey);
+        var coverage = await BuildCoverageAsync(finalState, ct, stepKey, stepKey, transcripts);
+        if (!coverage.Coverage.Complete)
+            return Issue("synthesis_coverage_incomplete",
+                "材料覆盖尚未齐备，模型输出只保留为检查点，不发布为完整版本", stepKey);
+        await AppendVersionAsync(finalState, finalStep, final.SynthesisReceipt, resultText,
+            coverage.Coverage, ct);
+        return null;
+    }
+
     private async Task<PublishEvidenceCheck> ValidatePublishEvidenceAsync(
         NoteDerivedTaskState state, NoteDerivedStepState step, Guid synthesisLogId,
         Guid requestId, string resultText, bool lockRows, CancellationToken ct)
     {
-        var batches = state.Steps
-            .Where(x => x.Kind == NoteDerivedStepKind.AudioBatchEvidence)
+        var evidenceSteps = state.Steps
+            .Where(x => x.Kind is NoteDerivedStepKind.AudioBatchEvidence or
+                NoteDerivedStepKind.ImageEvidence)
             .OrderBy(x => x.Key, StringComparer.Ordinal)
             .ToArray();
-        var receiptIds = batches.Where(x => x.Current.LogId.HasValue)
+        var receiptIds = evidenceSteps.Where(x => x.Current.LogId.HasValue)
             .Select(x => x.Current.LogId!.Value)
             .Append(synthesisLogId)
             .Distinct()
             .ToArray();
         var receipts = await ReadReceiptsAsync(state.Owner, receiptIds, lockRows, ct);
-        var keyed = new List<(string Key, AiRequestLogEntity Log)>(batches.Length + 1);
-        foreach (var batch in batches)
+        var keyed = new List<(string Key, AiRequestLogEntity Log)>(evidenceSteps.Length + 1);
+        foreach (var batch in evidenceSteps)
         {
+            if (batch.Kind == NoteDerivedStepKind.ImageEvidence)
+            {
+                if (batch.Current.Status != "Succeeded" ||
+                    batch.Current.LogId is not { } imageLogId ||
+                    !receipts.TryGetValue(imageLogId, out var imageReceipt) ||
+                    imageReceipt.Status != "succeeded")
+                    return PublishEvidenceCheck.Failed(Issue("vision_receipt_missing",
+                        "合成发布前找不到仍成功的图片批次回执；不生成候选版本", step.Key));
+                var visionIssues = NoteDerivedReceipts.ValidateImageReceipt(
+                    state, batch, imageReceipt);
+                if (visionIssues.Count > 0) return PublishEvidenceCheck.Failed(visionIssues[0]);
+                var imageText = imageReceipt.ResponseText ?? string.Empty;
+                if (imageText.Length > NoteDerivedLimits.MaxEvidenceCharsPerStep)
+                    return PublishEvidenceCheck.Failed(Issue("vision_output_too_large",
+                        "图片证据超过单步字符预算；不生成候选版本", step.Key));
+                keyed.Add((batch.Key, imageReceipt));
+                continue;
+            }
             if (batch.Current.Status != "Succeeded" ||
                 batch.Current.LogId is not { } logId ||
                 !receipts.TryGetValue(logId, out var batchReceipt) ||
@@ -1175,11 +1203,7 @@ public sealed class NoteDerivedJob(
         if (ids.Length == 0) return new Dictionary<Guid, AiRequestLogEntity>();
         if (lockRows && db.Database.IsRelational())
         {
-            var locked = await db.AiRequestLogs
-                .FromSqlInterpolated(
-                    $"SELECT * FROM ai_request_logs WHERE user_id = {owner} AND id = ANY({ids}) FOR SHARE")
-                .AsNoTracking()
-                .ToListAsync(ct);
+            var locked = await LockedReceipts(db, owner, ids).ToListAsync(ct);
             return locked.ToDictionary(x => x.Id);
         }
         var rows = await db.AiRequestLogs.AsNoTracking()
@@ -1187,6 +1211,17 @@ public sealed class NoteDerivedJob(
             .ToListAsync(ct);
         return rows.ToDictionary(x => x.Id);
     }
+
+    /// <summary>
+    /// Receipt rows the publication path validates. Callers must run this inside the same
+    /// transaction that appends the candidate so PostgreSQL keeps the share locks until commit.
+    /// </summary>
+    internal static IQueryable<AiRequestLogEntity> LockedReceipts(PimDbContext db, Guid owner,
+        Guid[] ids) =>
+        db.AiRequestLogs
+            .FromSqlInterpolated(
+                $"SELECT * FROM ai_request_logs WHERE user_id = {owner} AND id = ANY({ids}) FOR SHARE")
+            .AsNoTracking();
 
     private static string PublishFingerprint(
         IReadOnlyList<(string Key, AiRequestLogEntity Log)> receipts, string resultText,
@@ -1251,8 +1286,9 @@ public sealed class NoteDerivedJob(
             state.Request.Consent.ModelRevision,
             state.Request.Consent.Endpoint,
             coverage);
-        // AppendGenerated only creates a candidate; the store never advances the human head here.
-        _ = await tasks.AppendGeneratedAsync(state.Owner, artifactId, draft, ct);
+        // The caller already holds the owner lease, so the final validation and this candidate
+        // append cannot be interleaved by a retry, stop or receipt rewrite.
+        _ = await tasks.AppendGeneratedLockedAsync(state.Owner, artifactId, draft, ct);
     }
 
     private async Task<SourceCheck> ValidateSourcesAsync(NoteDerivedTaskState state, CancellationToken ct)
@@ -1289,8 +1325,13 @@ public sealed class NoteDerivedJob(
         return new(NoteDerivedCoverage.DistinctIssues(issues), transcripts.CompletedLogIds);
     }
 
+    /// <param name="shareLockReceipts">
+    /// Set on the publication path. Every receipt row the check reads is then taken with
+    /// <c>FOR SHARE</c> inside the publication transaction, so neither a concurrent receipt
+    /// rewrite nor the ASR owner-lock holder (which updates these rows) can interleave.
+    /// </param>
     private async Task<TranscriptCheck> ValidateTranscriptsAsync(NoteDerivedTaskState state,
-        CancellationToken ct)
+        CancellationToken ct, bool shareLockReceipts = false)
     {
         var issues = new List<NoteDerivedIssueDto>();
         var completed = new HashSet<Guid>();
@@ -1323,9 +1364,11 @@ public sealed class NoteDerivedJob(
 
         var bySegment = asr.Steps.ToDictionary(x => x.Index);
         var logIds = state.Plan.Input.Transcripts.Where(x => x.LogId.HasValue).Select(x => x.LogId!.Value).ToArray();
-        var receipts = await db.AiRequestLogs.AsNoTracking()
-            .Where(x => x.UserId == state.Owner && logIds.Contains(x.Id))
-            .ToDictionaryAsync(x => x.Id, ct);
+        var receipts = shareLockReceipts && logIds.Length > 0
+            ? (await LockedReceipts(db, state.Owner, logIds).ToListAsync(ct)).ToDictionary(x => x.Id)
+            : await db.AiRequestLogs.AsNoTracking()
+                .Where(x => x.UserId == state.Owner && logIds.Contains(x.Id))
+                .ToDictionaryAsync(x => x.Id, ct);
         var proofAttempt = asr.AttemptId is { } currentAttemptId
             ? await db.NoteAsrAttempts.AsNoTracking()
                 .SingleOrDefaultAsync(x => x.Id == currentAttemptId && x.OwnerId == state.Owner, ct)
@@ -1397,9 +1440,10 @@ public sealed class NoteDerivedJob(
     }
 
     private async Task<CoverageCheck> BuildCoverageAsync(NoteDerivedTaskState state, CancellationToken ct,
-        string? successfulStepKey = null, string? subjectStepKey = null)
+        string? successfulStepKey = null, string? subjectStepKey = null,
+        TranscriptCheck? transcripts = null)
     {
-        var transcripts = await ValidateTranscriptsAsync(state, ct);
+        transcripts ??= await ValidateTranscriptsAsync(state, ct);
         var issues = new List<NoteDerivedIssueDto>(state.Plan.InitialCoverage.Issues);
         issues.AddRange(transcripts.Issues);
         var relevant = subjectStepKey is null ? null : UpstreamStepKeys(state, subjectStepKey);

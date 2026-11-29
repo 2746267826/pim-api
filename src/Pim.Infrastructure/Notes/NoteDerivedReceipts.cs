@@ -423,6 +423,45 @@ internal static class NoteDerivedReceipts
     }
 
     /// <summary>
+    /// Validates a supposedly successful vision receipt immediately before publication. The
+    /// publish gate re-reads the receipt after the provider call, so a row rewritten in the
+    /// send/apply window must fail here instead of feeding the synthesis candidate.
+    /// </summary>
+    internal static IReadOnlyList<NoteDerivedIssueDto> ValidateImageReceipt(
+        NoteDerivedTaskState state, NoteDerivedStepState step, AiRequestLogEntity log,
+        Guid? pendingLogId = null)
+    {
+        var issues = new List<NoteDerivedIssueDto>();
+        var expectedPrompt = NoteDerivedPrompts.ImageEvidence(step.Key, step.Images);
+        var expectedInput = VisionFingerprint(state, step, expectedPrompt);
+        CheckCommonLog(issues, log, state, step.Current.RequestId,
+            NoteDerivedPrompts.VisionPurpose, "vision", step.Key);
+        if ((step.Current.LogId ?? pendingLogId) != log.Id)
+            AddIssue(issues, "vision_log_id_mismatch",
+                "视觉步骤保存的调用记录标识与实际回执不一致", stepKey: step.Key);
+        if (expectedInput is null || log.InputHash != expectedInput)
+            AddIssue(issues, "vision_input_mismatch",
+                "视觉调用的实际输入指纹与固定提示、模型目标和图片清单不一致", stepKey: step.Key);
+        if (!CompleteVisionWireMetadata(log.MetadataJson))
+            AddIssue(issues, "vision_wire_incomplete",
+                "视觉回执缺少 providerAttempted、requestBodyCaptured、responseBodyComplete 或 imageInputsStored 证据",
+                step.Key);
+        if (string.IsNullOrWhiteSpace(log.ResponseText))
+            AddIssue(issues, "vision_output_missing", "视觉成功回执没有可核验正文", stepKey: step.Key);
+        else
+        {
+            var responseHash = Digest(log.ResponseText);
+            if (log.OutputHash != responseHash)
+                AddIssue(issues, "vision_output_mismatch",
+                    "视觉回执的输出摘要与保存正文不一致", stepKey: step.Key);
+            if (step.Current.ResultSha256 != responseHash)
+                AddIssue(issues, "vision_result_mismatch",
+                    "视觉步骤保存的结果摘要与实际回执正文不一致", stepKey: step.Key);
+        }
+        return issues;
+    }
+
+    /// <summary>
     /// Validates everything about a supposedly successful audio-batch receipt that must hold
     /// before any downstream synthesis call is allowed to consume it. The same checks power
     /// the public receipt verification, so a failure cannot be bypassed by retrying record.

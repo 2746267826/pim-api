@@ -829,6 +829,82 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("metadata", "vision_wire_incomplete")]
+    [InlineData("delete", "vision_receipt_missing")]
+    [InlineData("purpose", "vision_purpose_mismatch")]
+    [InlineData("input", "vision_input_mismatch")]
+    [InlineData("body", "vision_output_mismatch")]
+    public async Task RecordPublishRejectsVisionReceiptChangeInsidePublishBoundary(
+        string corruption, string expectedCode)
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var allowlist = new NoteDerivedAudioContextOptions { ModelNames = ["derived-model"] };
+        var task = await StartWithAudioContextAsync(material, allowlist);
+        var mutated = 0;
+
+        await Run(task.TaskId, allowlist, publishProbe: async _ =>
+        {
+            if (Interlocked.Increment(ref mutated) == 1)
+                await MutateImageReceiptAsync(corruption);
+        });
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
+                .ReadTaskAsync(_owner, task.TaskId, default);
+            var record = state.Steps.Single(x => x.Key == "record-synthesis");
+            Assert.Equal("Blocked", record.Current.Status);
+            Assert.Equal(expectedCode, record.Current.ErrorCode);
+            Assert.Empty(_analysisBodies);
+        }
+        await AssertNoDerivedVersionsAsync(task.TaskId);
+    }
+
+    [Fact]
+    public async Task RecordPublicationHoldsOwnerLeaseUntilCandidateAppend()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var allowlist = new NoteDerivedAudioContextOptions { ModelNames = ["derived-model"] };
+        var task = await StartWithAudioContextAsync(material, allowlist);
+        Task<NoteDerivedTaskState>? concurrentStop = null;
+        var probes = 0;
+
+        await Run(task.TaskId, allowlist, publishProbe: async ct =>
+        {
+            if (Interlocked.Increment(ref probes) != 1) return;
+            // StopAsync persists StopRequested through UpdateTaskAsync, which takes the same
+            // owner lease as publication. It must block until the candidate append commits.
+            concurrentStop = Task.Run(async () =>
+            {
+                using var scope = _factory.Services.CreateScope();
+                return await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
+                    .UpdateTaskAsync(_owner, task.TaskId,
+                        current => current.StopRequested = true, CancellationToken.None);
+            });
+            await Task.WhenAny(concurrentStop, Task.Delay(300, ct));
+            Assert.False(concurrentStop.IsCompleted,
+                "stop must not land between the final evidence check and the candidate append");
+        });
+
+        Assert.NotNull(concurrentStop);
+        await concurrentStop!.WaitAsync(TimeSpan.FromSeconds(10));
+        using var scope = _factory.Services.CreateScope();
+        var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
+        var state = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        Assert.True(state.StopRequested);
+        Assert.Equal("Succeeded",
+            state.Steps.Single(x => x.Key == "record-synthesis").Current.Status);
+        var record = await store.DescribeArtifactAsync(_owner,
+            state.CompleteRecordArtifactId, default);
+        Assert.Single(record.Versions);
+        Assert.Null(record.HeadVersionId);
+    }
+
+    [Theory]
     [InlineData("owner", "synthesis_receipt_missing")]
     [InlineData("delete", "synthesis_receipt_missing")]
     [InlineData("request", "synthesis_request_mismatch")]
@@ -1267,6 +1343,36 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             log.MetadataJson = metadata.ToJsonString();
         }
         else log.MetadataJson = "{}";
+        await db.SaveChangesAsync();
+    }
+
+    private async Task MutateImageReceiptAsync(string corruption)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        var log = await db.AiRequestLogs
+            .SingleAsync(x => x.UserId == _owner &&
+                x.Purpose == NoteDerivedPrompts.VisionPurpose);
+        switch (corruption)
+        {
+            case "metadata":
+                log.MetadataJson = "{}";
+                break;
+            case "delete":
+                db.AiRequestLogs.Remove(log);
+                break;
+            case "purpose":
+                log.Purpose = "note.derived.tampered";
+                break;
+            case "input":
+                log.InputHash = Hash("tampered vision input");
+                break;
+            case "body":
+                log.ResponseText = "视觉证据：被替换的正文。";
+                break;
+            default:
+                throw new InvalidOperationException("unknown vision corruption " + corruption);
+        }
         await db.SaveChangesAsync();
     }
 
