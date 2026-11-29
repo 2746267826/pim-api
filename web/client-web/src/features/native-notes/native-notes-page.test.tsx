@@ -1478,6 +1478,13 @@ describe('NativeNotesPage', () => {
   })
 
   it('clears the persisted draft only after the server save receipt', async () => {
+    nativeApi.complete.mockImplementationOnce(async (id: string) => ({
+      ...material.upload,
+      versionId: id,
+      baseVersionId: versionId,
+      phase: 'Uploaded',
+      isCurrent: true,
+    }))
     page()
     await userEvent.click((await screen.findByText('课堂笔记')).closest('button')!)
     const title = await screen.findByLabelText('笔记标题') as HTMLInputElement
@@ -1496,6 +1503,7 @@ describe('NativeNotesPage', () => {
     expect(saveButton.disabled).toBe(false)
     await userEvent.click(saveButton)
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
+    await screen.findByText(/固定材料版本已保存/)
     await waitFor(() => expect(localStorage.getItem(key)).toBeNull())
   })
 
