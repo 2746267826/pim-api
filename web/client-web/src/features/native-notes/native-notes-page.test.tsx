@@ -1400,6 +1400,68 @@ describe('NativeNotesPage', () => {
     expect(screen.queryByText('正文已同步。')).toBeNull()
   })
 
+  it('restores locatable new photo and ink drafts without a missing-local-draft warning', async () => {
+    saveNoteDraft({
+      ownerId: authState.userId,
+      serverBinding: window.location.origin,
+      noteId,
+    }, {
+      title: '照片和手写都在本机',
+      blocks: [
+        { kind: 'markdown', id: blockId, text: '# 第一课\n\n保留原文。' },
+        {
+          kind: 'photo',
+          id: '55555555-5555-4555-8555-555555555555',
+          assetId: 'asset-photo-new',
+          mimeType: 'image/png',
+          bytes: new Uint8Array([1, 2, 3]),
+        },
+        {
+          kind: 'ink',
+          id: '66666666-6666-4666-8666-666666666666',
+          ink: { width: 320, height: 240, strokes: [] },
+          bytes: new Uint8Array([4, 5, 6]),
+        },
+      ],
+      baseVersionId: versionId,
+    })
+
+    page(`/native-notes?note=${noteId}`)
+    expect(await screen.findByText('已恢复本机未提交草稿')).toBeTruthy()
+    expect((await screen.findByAltText(/正文照片/)).getAttribute('src')).toContain('blob:')
+    expect(await screen.findByAltText(/手写卡片/)).toBeTruthy()
+    expect(screen.queryByText(/未写入本机草稿/)).toBeNull()
+    expect(screen.queryByText(/超过本机存储范围/)).toBeNull()
+  })
+
+  it('keeps the missing-original-attachment warning for a genuinely incomplete draft', async () => {
+    saveNoteDraft({
+      ownerId: authState.userId,
+      serverBinding: window.location.origin,
+      noteId,
+    }, {
+      title: '原附件无法还原',
+      blocks: [
+        { kind: 'markdown', id: blockId, text: '# 第一课\n\n保留原文。' },
+        {
+          kind: 'photo',
+          id: '88888888-8888-4888-8888-888888888888',
+          assetId: 'asset-photo-saved-missing',
+          mimeType: 'image/png',
+          sha256: 'b'.repeat(64),
+          fileIndex: 1,
+          bytes: new Uint8Array([7, 8, 9]),
+        },
+      ],
+      baseVersionId: versionId,
+    })
+
+    page(`/native-notes?note=${noteId}`)
+    expect(await screen.findByText('已恢复本机未提交草稿')).toBeTruthy()
+    expect(await screen.findByText('已恢复标题和正文；1 个原版本附件无法从固定版本还原，请核对后再保存。')).toBeTruthy()
+    expect(screen.queryByText(/个新附件/)).toBeNull()
+  })
+
   it('does not restore another owner draft for the same note id', async () => {
     const view = page()
     await userEvent.click((await screen.findByText('课堂笔记')).closest('button')!)

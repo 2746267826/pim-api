@@ -6,6 +6,7 @@ import {
   NOTE_DRAFT_MAX_AGE_MS,
   clearNoteDraft,
   clearNoteDraftForSnapshot,
+  draftRestoreWarning,
   listNoteDrafts,
   loadNoteDraft,
   noteDraftStorageKey,
@@ -126,6 +127,31 @@ describe('原生笔记本机草稿存储', () => {
     const withoutServerPhoto = restoreStoredBlocks(loaded.draft, [])
     expect(withoutServerPhoto.missingBlockCount).toBe(1)
     expect(withoutServerPhoto.blocks.map((block) => block.id)).toEqual(['text-1', 'photo-new'])
+  })
+
+  it('可恢复的新照片和新手写不产生“未写入本机草稿”恢复警告', () => {
+    const saved = saveNoteDraft(scope, snapshot('可恢复附件草稿', [markdown, newPhoto, newInk]), undefined, now)
+    expect(saved.ok).toBe(true)
+    const loaded = loadNoteDraft(scope, now)
+    if (loaded.status !== 'ok') throw new Error('draft should load')
+
+    const restored = restoreStoredBlocks(loaded.draft, [])
+    expect(restored.missingBlockCount).toBe(0)
+    expect(restored.blocks.map((block) => block.id)).toEqual(['text-1', 'photo-new', 'ink-new'])
+    expect(draftRestoreWarning(loaded.draft, restored.missingBlockCount)).toBe('')
+  })
+
+  it('可恢复的新附件与缺失的原版本附件并存时，只警告缺失的原版本附件', () => {
+    const saved = saveNoteDraft(scope, snapshot('混合附件草稿', [markdown, newPhoto, savedPhoto]), undefined, now)
+    expect(saved.ok).toBe(true)
+    const loaded = loadNoteDraft(scope, now)
+    if (loaded.status !== 'ok') throw new Error('draft should load')
+
+    const restored = restoreStoredBlocks(loaded.draft, [])
+    expect(restored.missingBlockCount).toBe(1)
+    expect(restored.blocks.map((block) => block.id)).toEqual(['text-1', 'photo-new'])
+    expect(draftRestoreWarning(loaded.draft, restored.missingBlockCount))
+      .toBe('已恢复标题和正文；1 个原版本附件无法从固定版本还原，请核对后再保存。')
   })
 
   it('跨标签页 CAS 冲突保留已存草稿并另存恢复副本，不覆盖较新写入', () => {
@@ -255,6 +281,20 @@ describe('原生笔记本机草稿存储', () => {
     if (loaded.status === 'ok') {
       expect(restoreStoredBlocks(loaded.draft, []).blocks.map((block) => block.kind)).toEqual(['markdown'])
     }
+  })
+
+  it('真实超预算省略附件仍产生恢复警告', () => {
+    const result = saveNoteDraft(
+      scope,
+      snapshot('大附件草稿', [markdown, oversizedPhoto('photo-huge', 'asset-huge')]),
+      undefined,
+      now,
+    )
+    expect(result).toMatchObject({ ok: true, draft: { omittedAttachmentCount: 1 } })
+    if (!result.ok) return
+
+    expect(draftRestoreWarning(result.draft, 0))
+      .toBe('已恢复标题和正文；1 个新附件超过本机存储范围，未写入本机草稿，请尽快保存到服务器。')
   })
 
   it('超预算省略附件后，完整快照的成功回执仍能清理本机草稿', () => {
