@@ -371,14 +371,17 @@ export function GlobalSearchPage() {
     updateParams({ q: input.trim() })
   }
 
-  function loadMore() {
+  async function loadMore() {
     if (!search.hasNextPage || search.isFetchingNextPage) return
-    // Keep the URL on the last page that has actually been loaded so a reload
-    // restores the same result window through the page>loadedPage effect above.
-    const nextPage = Math.max(loadedPage, page) + 1
-    if (page !== nextPage) updateParams({ page: nextPage })
-    if (search.isFetchNextPageError) {
-      void search.fetchNextPage().catch(() => undefined)
+    // Always append the page after the last successfully loaded one. On a failed
+    // append the URL must stay on the last loaded page so retry asks for the same
+    // page instead of advancing again (which would also trigger the restore effect).
+    const nextPage = loadedPage + 1
+    try {
+      await search.fetchNextPage()
+      if (page !== nextPage) updateParams({ page: nextPage })
+    } catch {
+      // Keep the current URL window; the inline append error exposes the retry action.
     }
   }
 

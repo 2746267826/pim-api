@@ -564,11 +564,54 @@ describe('GlobalSearchPage', () => {
     expect(await screen.findByText('分批加载超时')).toBeTruthy()
     expect(screen.getByText('研究笔记')).toBeTruthy()
     expect(screen.getByText(/corr-append/)).toBeTruthy()
+    expect(screen.getByTestId('location').textContent).toBe('/search?q=%E7%A0%94%E7%A9%B6')
 
     await userEvent.click(screen.getByRole('button', { name: '重试加载' }))
     expect(await screen.findByText('研究第二篇')).toBeTruthy()
     expect(screen.getByText('研究笔记')).toBeTruthy()
+    await waitFor(() => expect(screen.getByTestId('location').textContent)
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&page=2'))
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
+      .toEqual([1, 2, 2])
+    expect(searchApiMock.query).toHaveBeenCalledTimes(3)
     expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({ page: 2, pageSize: 20 })
+  })
+
+  it('retries the same failed page from a deep link without advancing the URL', async () => {
+    const hit = (id: string, title: string) => result(
+      'note',
+      id,
+      title,
+      `/native-notes?note=${id}`,
+    )
+    const first = response([
+      group('note', '笔记', [hit(NOTE_ID, '第一页笔记')], 45),
+      group('task', '任务', []),
+      group('event', '日程', []),
+    ], 1, 3)
+    const second = response([
+      group('note', '笔记', [hit('77777777-7777-4777-8777-777777777777', '第二页笔记')], 45),
+      group('task', '任务', []),
+      group('event', '日程', []),
+    ], 2, 3)
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new ApiError('第二页加载超时', 50401, 504, null, null, 'corr-deep-append'))
+      .mockResolvedValueOnce(second)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+
+    expect(await screen.findByText('第一页笔记')).toBeTruthy()
+    expect(await screen.findByText('第二页加载超时')).toBeTruthy()
+    expect(screen.getByTestId('location').textContent).toBe('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+
+    await userEvent.click(screen.getByRole('button', { name: '重试加载' }))
+    expect(await screen.findByText('第二页笔记')).toBeTruthy()
+    expect(screen.getByText('第一页笔记')).toBeTruthy()
+    expect(screen.getByTestId('location').textContent).toBe('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
+      .toEqual([1, 2, 2])
+    expect(searchApiMock.query).toHaveBeenCalledTimes(3)
   })
 
   it('shows the server correlation id when the aggregate request fails', async () => {
