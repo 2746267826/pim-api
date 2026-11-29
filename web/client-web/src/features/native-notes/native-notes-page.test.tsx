@@ -1084,7 +1084,7 @@ describe('NativeNotesPage', () => {
 
     expect(await screen.findByText('版本历史读取失败')).toBeTruthy()
     expect(screen.getByText(/当前账号无权读取此笔记/)).toBeTruthy()
-    expect(screen.getByRole('heading', { name: '继续写这篇笔记' })).toBeTruthy()
+    expect(await screen.findByRole('heading', { name: '继续写这篇笔记' })).toBeTruthy()
     expect((screen.getByLabelText('笔记标题') as HTMLInputElement).disabled).toBe(false)
   })
 
