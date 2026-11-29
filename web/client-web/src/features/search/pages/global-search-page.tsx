@@ -345,22 +345,41 @@ export function GlobalSearchPage() {
     search.isPending,
   ])
 
-  function updateParams(patch: Partial<{ q: string; scope: SearchScope; match: SearchMatch; sort: SearchSort }>) {
+  function updateParams(patch: Partial<{
+    q: string
+    scope: SearchScope
+    match: SearchMatch
+    sort: SearchSort
+    page: number
+  }>) {
     const next = new URLSearchParams()
     const nextQuery = patch.q ?? query
     const nextScope = patch.scope ?? scope
     const nextMatch = patch.match ?? match
     const nextSort = patch.sort ?? sort
+    const nextPage = patch.page ?? 1
     if (nextQuery) next.set('q', nextQuery)
     if (nextScope !== 'all') next.set('scope', nextScope)
     if (nextMatch !== 'all') next.set('match', nextMatch)
     if (nextSort !== 'relevance') next.set('sort', nextSort)
+    if (nextPage > 1) next.set('page', String(nextPage))
     setParams(next)
   }
 
   function submit(event: FormEvent) {
     event.preventDefault()
     updateParams({ q: input.trim() })
+  }
+
+  function loadMore() {
+    if (!search.hasNextPage || search.isFetchingNextPage) return
+    // Keep the URL on the last page that has actually been loaded so a reload
+    // restores the same result window through the page>loadedPage effect above.
+    const nextPage = Math.max(loadedPage, page) + 1
+    if (page !== nextPage) updateParams({ page: nextPage })
+    if (search.isFetchNextPageError) {
+      void search.fetchNextPage().catch(() => undefined)
+    }
   }
 
   async function retry(domain: SearchDomain) {
@@ -555,11 +574,7 @@ export function GlobalSearchPage() {
                       {' · 已加载结果仍保留'}
                     </div>
                   </div>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => void search.fetchNextPage().catch(() => undefined)}
-                  >
+                  <Button size="sm" variant="secondary" onClick={loadMore}>
                     <RefreshCw className="size-3.5" aria-hidden /> 重试加载
                   </Button>
                 </div>
@@ -571,7 +586,7 @@ export function GlobalSearchPage() {
                   size="sm"
                   variant="secondary"
                   loading={search.isFetchingNextPage}
-                  onClick={() => void search.fetchNextPage().catch(() => undefined)}
+                  onClick={loadMore}
                 >
                   加载更多搜索结果
                 </Button>

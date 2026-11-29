@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { MemoryRouter, Route, Routes } from 'react-router'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
 import { ApiError } from '@/api/client'
 import { setApiBase } from '@/lib/apiBase'
 import type {
@@ -88,11 +88,16 @@ function page(entry = '/search?q=%E7%A0%94%E7%A9%B6') {
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[entry]}>
         <Routes>
-          <Route path="/search" element={<GlobalSearchPage />} />
+          <Route path="/search" element={<><GlobalSearchPage /><LocationProbe /></>} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
   )
+}
+
+function LocationProbe() {
+  const location = useLocation()
+  return <div data-testid="location">{location.pathname + location.search}</div>
 }
 
 beforeEach(() => {
@@ -490,6 +495,41 @@ describe('GlobalSearchPage', () => {
     expect(await screen.findByText('研究第二篇')).toBeTruthy()
     expect(screen.getByText('研究笔记')).toBeTruthy()
     expect(screen.getByText('已加载 2 / 45 条')).toBeTruthy()
+  })
+
+  it('writes the loaded page back to the URL so a reload restores the same result window', async () => {
+    const first = {
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`)], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ]),
+      totalCount: 45,
+      totalPages: 3,
+    }
+    const second = {
+      ...response([
+        group('note', '笔记', [result('note', '77777777-7777-4777-8777-777777777777', '研究第二篇', '/native-notes?note=77777777-7777-4777-8777-777777777777')], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ]),
+      page: 2,
+      totalCount: 45,
+      totalPages: 3,
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(second)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
+
+    expect(await screen.findByText('研究笔记')).toBeTruthy()
+    expect(screen.getByTestId('location').textContent).toBe('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
+    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+
+    expect(await screen.findByText('研究第二篇')).toBeTruthy()
+    await waitFor(() => expect(screen.getByTestId('location').textContent)
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&scope=note&page=2'))
   })
 
   it('keeps loaded results when appending the next batch fails, then retries the same next page', async () => {
