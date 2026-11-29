@@ -427,6 +427,7 @@ try {
     await retryPage.getByRole('button', { name: '重试同一提交' }).click()
     await waitDraftGone(retryPage, retryKey)
     assert(completeRequests.length === 2, `预期同一提交发送两次，实际收到 ${completeRequests.length} 次 complete`)
+    assert(completeRequests.every((request) => request.method === 'POST'), '完成请求方法不是 POST')
     assert(completeRequests[0].path === completeRequests[1].path, '失败重试创建了不同的材料版本')
     assert(completeRequests[0].body.sha256 === completeRequests[1].body.sha256, '失败重试改变了同一提交的请求体')
     await retryPage.reload({ waitUntil: 'domcontentloaded' })
@@ -512,11 +513,13 @@ try {
   const diagnostics = {
     unexpectedConsoleErrors,
     unexpectedResourceFailures,
+    unmatchedInjectedFailures: remainingInjectedFailures,
   }
   const passed = steps.every((item) => item.status === 'PASS') &&
     injectedFailures.length === 1 &&
     unexpectedConsoleErrors.length === 0 &&
-    unexpectedResourceFailures.length === 0
+    unexpectedResourceFailures.length === 0 &&
+    remainingInjectedFailures.length === 0
   writeFileSync(path.join(OUT, 'report.json'), JSON.stringify({
     status: passed ? 'PASS' : 'FAIL',
     head,
@@ -555,6 +558,7 @@ try {
       diagnostics: {
         unexpectedConsoleErrors: consoleErrors,
         unexpectedResourceFailures: resourceFailures,
+        unmatchedInjectedFailures: [],
       },
       failure: String(error?.stack ?? error),
     }, null, 2))
