@@ -12,12 +12,11 @@
  *   PIM_PLAYWRIGHT_CHROMIUM   Chromium 可执行文件
  *   PIM_EVIDENCE_DIR          截图与 report.json 输出目录
  */
-import { randomFillSync } from 'node:crypto'
+import { createHash, randomFillSync } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { deflateSync } from 'node:zlib'
-import { chromium } from 'playwright'
 
 const BASE = (process.env.PIM_WEB_BASE ?? '').replace(/\/+$/, '')
 const USER = process.env.PIM_B10_USER ?? ''
@@ -31,9 +30,16 @@ if (!BASE || !USER || !PASS) {
   throw new Error('需要 PIM_WEB_BASE、PIM_B10_USER、PIM_B10_PASS；脚本只允许连接隔离测试环境')
 }
 
-const baseHost = new URL(BASE).hostname
-if (!['127.0.0.1', 'localhost', '::1'].includes(baseHost)) {
-  throw new Error(`拒绝连接非 loopback 地址 ${baseHost}；该脚本只用于隔离测试环境`)
+const baseUrl = new URL(BASE)
+const baseHost = baseUrl.hostname.replace(/^\[|\]$/g, '')
+const basePort = baseUrl.port || (baseUrl.protocol === 'http:' ? '80' : '443')
+if (
+  baseUrl.protocol !== 'http:' ||
+  !['127.0.0.1', 'localhost', '::1'].includes(baseHost) ||
+  basePort !== '3321' ||
+  baseUrl.href !== `${baseUrl.origin}/`
+) {
+  throw new Error(`拒绝非隔离 B10 Vite 地址 ${BASE}；仅允许 http loopback:3321`)
 }
 
 mkdirSync(OUT, { recursive: true })
@@ -43,6 +49,14 @@ const steps = []
 const consoleErrors = []
 const resourceFailures = []
 const injectedFailures = []
+const expectedConsoleErrorText = 'Failed to load resource: the server responded with a status of 503 (Service Unavailable)'
+
+function requestBodyDigest(body) {
+  return {
+    bytes: Buffer.byteLength(body),
+    sha256: createHash('sha256').update(body).digest('hex'),
+  }
+}
 
 function gitOutput(args) {
   const result = spawnSync('git', args, { encoding: 'utf8' })
@@ -154,7 +168,7 @@ async function login(page) {
 
 async function openNotes(page) {
   await page.goto(`${BASE}/native-notes`, { waitUntil: 'domcontentloaded' })
-  await page.getByRole('heading', { name: '笔记' }).first().waitFor({ timeout: 20_000 }).catch(() => undefined)
+  await page.getByRole('heading', { name: '笔记' }).first().waitFor({ timeout: 20_000 })
   await page.getByRole('button', { name: '新建笔记', exact: true }).first().waitFor({ timeout: 20_000 })
 }
 
@@ -228,6 +242,7 @@ async function drawInk(page) {
   await page.getByAltText(/手写卡片/).first().waitFor({ timeout: 10_000 })
 }
 
+const { chromium } = await import('playwright')
 const browser = await chromium.launch({
   ...(process.env.PIM_PLAYWRIGHT_CHROMIUM ? { executablePath: process.env.PIM_PLAYWRIGHT_CHROMIUM } : {}),
   args: ['--no-sandbox'],
@@ -379,7 +394,14 @@ try {
     await waitDraftContains(retryPage, retryKey, failedTitle)
 
     let failNext = true
+    const completeRequests = []
     await retryPage.route('**/api/v1/native-notes/versions/*/complete', async (route) => {
+      const body = route.request().postData() ?? ''
+      completeRequests.push({
+        method: route.request().method(),
+        path: new URL(route.request().url()).pathname,
+        body: requestBodyDigest(body),
+      })
       if (!failNext) return route.continue()
       failNext = false
       injectedFailures.push({
@@ -404,12 +426,20 @@ try {
 
     await retryPage.getByRole('button', { name: '重试同一提交' }).click()
     await waitDraftGone(retryPage, retryKey)
+    assert(completeRequests.length === 2, `预期同一提交发送两次，实际收到 ${completeRequests.length} 次 complete`)
+    assert(completeRequests[0].path === completeRequests[1].path, '失败重试创建了不同的材料版本')
+    assert(completeRequests[0].body.sha256 === completeRequests[1].body.sha256, '失败重试改变了同一提交的请求体')
     await retryPage.reload({ waitUntil: 'domcontentloaded' })
     await retryPage.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
     assert((await retryPage.getByLabel('笔记标题', { exact: true }).inputValue()) === failedTitle, '重试成功后服务器未回读标题')
     const retriedShot = await screenshot(retryPage, '07-retry-saved-and-cleared')
     await retryContext.close()
-    return { failedShot, retriedShot }
+    return {
+      failedShot,
+      retriedShot,
+      completeRequests: completeRequests.map(({ method, path, body }) => ({ method, path, body })),
+      sameSubmission: true,
+    }
   })
 
   await step('over-budget-photo-degrades-draft-then-clean-receipt-and-next-save', async () => {
@@ -461,7 +491,32 @@ try {
     return { degradedShot, receiptShot, followUpShot, photoBytes: bigPng.length }
   })
 
-  const passed = steps.every((item) => item.status === 'PASS')
+  const remainingInjectedFailures = [...injectedFailures]
+  const unexpectedResourceFailures = resourceFailures.filter((failure) => {
+    const expectedIndex = remainingInjectedFailures.findIndex((injected) =>
+      injected.status === failure.status &&
+      injected.method === failure.method &&
+      injected.path === failure.path)
+    if (expectedIndex < 0) return true
+    remainingInjectedFailures.splice(expectedIndex, 1)
+    return false
+  })
+  let expectedConsoleErrors = injectedFailures.length
+  const unexpectedConsoleErrors = consoleErrors.filter((message) => {
+    if (expectedConsoleErrors > 0 && message === expectedConsoleErrorText) {
+      expectedConsoleErrors -= 1
+      return false
+    }
+    return true
+  })
+  const diagnostics = {
+    unexpectedConsoleErrors,
+    unexpectedResourceFailures,
+  }
+  const passed = steps.every((item) => item.status === 'PASS') &&
+    injectedFailures.length === 1 &&
+    unexpectedConsoleErrors.length === 0 &&
+    unexpectedResourceFailures.length === 0
   writeFileSync(path.join(OUT, 'report.json'), JSON.stringify({
     status: passed ? 'PASS' : 'FAIL',
     head,
@@ -475,8 +530,12 @@ try {
     injectedFailures,
     consoleErrors,
     resourceFailures,
+    diagnostics,
   }, null, 2))
   reportWritten = true
+  if (!passed) {
+    throw new Error(`浏览器验收诊断失败：${JSON.stringify(diagnostics)}`)
+  }
   process.stdout.write(`\nB10 真实 API 浏览器验收通过：${steps.length}/${steps.length}\n`)
   process.stdout.write(`evidence=${OUT}\n`)
 } catch (error) {
@@ -493,6 +552,10 @@ try {
       injectedFailures,
       consoleErrors,
       resourceFailures,
+      diagnostics: {
+        unexpectedConsoleErrors: consoleErrors,
+        unexpectedResourceFailures: resourceFailures,
+      },
       failure: String(error?.stack ?? error),
     }, null, 2))
   }
