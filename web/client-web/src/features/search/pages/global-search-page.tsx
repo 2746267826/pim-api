@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { useQueryClient, type InfiniteData } from '@tanstack/react-query'
 import {
@@ -77,6 +77,26 @@ function parseSort(value: string | null): SearchSort {
 function parsePage(value: string | null): number {
   const page = Number(value)
   return Number.isInteger(page) && page >= 1 ? page : 1
+}
+
+interface SearchWindow {
+  ownerId: string
+  serverBinding: string
+  query: string
+  scope: SearchScope
+  match: SearchMatch
+  sort: SearchSort
+  page: number
+}
+
+function sameSearchWindow(left: SearchWindow, right: SearchWindow): boolean {
+  return left.ownerId === right.ownerId
+    && left.serverBinding === right.serverBinding
+    && left.query === right.query
+    && left.scope === right.scope
+    && left.match === right.match
+    && left.sort === right.sort
+    && left.page === right.page
 }
 
 function formatResultTime(item: SearchResult): string | null {
@@ -324,6 +344,7 @@ export function GlobalSearchPage() {
     domain: SearchDomain
     message: string
   } | null>(null)
+  const latestSearchWindow = useRef<SearchWindow | null>(null)
   const retryGeneration = useRef(0)
   const retryAbort = useRef<AbortController | null>(null)
   const identity = useSearchIdentity()
@@ -352,6 +373,18 @@ export function GlobalSearchPage() {
     page,
     pageSize: PAGE_SIZE,
   }), [query, scope, match, sort, page])
+  const searchWindow = useMemo<SearchWindow>(() => ({
+    ownerId: identity.ownerId,
+    serverBinding: identity.serverBinding,
+    query,
+    scope,
+    match,
+    sort,
+    page,
+  }), [identity.ownerId, identity.serverBinding, match, page, query, scope, sort])
+  useLayoutEffect(() => {
+    latestSearchWindow.current = searchWindow
+  }, [searchWindow])
   const search = useGlobalSearch(searchParams, identity)
   const pages = search.data?.pages ?? []
   const merged = mergePages(pages, new Map(Object.entries(retryPages)))
@@ -411,6 +444,7 @@ export function GlobalSearchPage() {
 
   async function loadMore() {
     if (!search.hasNextPage || search.isFetchingNextPage) return
+    const requestedWindow = searchWindow
     // Always append the page after the last successfully loaded one. On a failed
     // append the URL must stay on the last loaded page so retry asks for the same
     // page instead of advancing again (which would also trigger the restore effect).
@@ -419,6 +453,11 @@ export function GlobalSearchPage() {
     // URL writeback on the result; a failed append must keep the previous page.
     const result = await search.fetchNextPage()
     if (result.isError) return
+    const currentWindow = latestSearchWindow.current
+    if (!currentWindow || !sameSearchWindow(currentWindow, requestedWindow)) return
+    // A deep link may need several pages; retrying an intermediate page must not
+    // move the URL backwards before the requested page has been restored.
+    if (nextPage <= requestedWindow.page) return
     if (page !== nextPage) updateParams({ page: nextPage })
   }
 

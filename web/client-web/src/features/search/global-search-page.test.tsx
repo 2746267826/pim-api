@@ -610,6 +610,59 @@ describe('GlobalSearchPage', () => {
       .toBe('/search?q=%E7%A0%94%E7%A9%B6&scope=note&page=2'))
   })
 
+  it('does not write an old filter back when a pending append finishes after a filter switch', async () => {
+    let resolveOldPage!: (value: GlobalSearchResult) => void
+    const oldPagePending = new Promise<GlobalSearchResult>((resolve) => {
+      resolveOldPage = resolve
+    })
+    const noteFirst = {
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`)], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ]),
+      totalCount: 45,
+      totalPages: 3,
+    }
+    const noteSecond = {
+      ...response([
+        group('note', '笔记', [result('note', '77777777-7777-4777-8777-777777777777', '研究第二篇', '/native-notes?note=77777777-7777-4777-8777-777777777777')], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ]),
+      page: 2,
+      totalCount: 45,
+      totalPages: 3,
+    }
+    const taskFirst = response([
+      group('note', '笔记', []),
+      group('task', '任务', [result('task', TASK_ID, '研究任务', `/tasks?task=${TASK_ID}`)], 1),
+      group('event', '日程', []),
+    ])
+    searchApiMock.query
+      .mockResolvedValueOnce(noteFirst)
+      .mockImplementationOnce(() => oldPagePending)
+      .mockResolvedValueOnce(taskFirst)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
+
+    expect(await screen.findByText('研究笔记')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(2))
+    await userEvent.click(screen.getByRole('button', { name: '任务' }))
+
+    expect(await screen.findByText('研究任务')).toBeTruthy()
+    expect(screen.getByTestId('location').textContent)
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&scope=task')
+
+    await act(async () => resolveOldPage(noteSecond))
+
+    await waitFor(() => expect(screen.getByTestId('location').textContent)
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&scope=task'))
+    expect(screen.getByText('研究任务')).toBeTruthy()
+    expect(screen.queryByText('研究第二篇')).toBeNull()
+  })
+
   it('keeps loaded results when appending the next batch fails, then retries the same next page', async () => {
     const first = {
       ...response([
@@ -690,6 +743,52 @@ describe('GlobalSearchPage', () => {
     expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
       .toEqual([1, 2, 2])
     expect(searchApiMock.query).toHaveBeenCalledTimes(3)
+  })
+
+  it('restores page 3 after retrying a failed intermediate page 2 without moving the URL back', async () => {
+    const hit = (id: string, title: string) => result(
+      'note',
+      id,
+      title,
+      `/native-notes?note=${id}`,
+    )
+    const first = response([
+      group('note', '笔记', [hit(NOTE_ID, '第一页笔记')], 45),
+      group('task', '任务', []),
+      group('event', '日程', []),
+    ], 1, 3)
+    const second = response([
+      group('note', '笔记', [hit('77777777-7777-4777-8777-777777777777', '第二页笔记')], 45),
+      group('task', '任务', []),
+      group('event', '日程', []),
+    ], 2, 3)
+    const third = response([
+      group('note', '笔记', [hit('88888888-8888-4888-8888-888888888888', '第三页笔记')], 45),
+      group('task', '任务', []),
+      group('event', '日程', []),
+    ], 3, 3)
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new ApiError('第二页加载超时', 50401, 504, null, null, 'corr-deep-page3'))
+      .mockResolvedValueOnce(second)
+      .mockResolvedValueOnce(third)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&page=3')
+
+    expect(await screen.findByText('第一页笔记')).toBeTruthy()
+    expect(await screen.findByText('第二页加载超时')).toBeTruthy()
+    expect(screen.getByTestId('location').textContent)
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&page=3')
+
+    await userEvent.click(screen.getByRole('button', { name: '重试加载' }))
+
+    expect(await screen.findByText('第二页笔记')).toBeTruthy()
+    expect(await screen.findByText('第三页笔记')).toBeTruthy()
+    expect(screen.getByText('第一页笔记')).toBeTruthy()
+    expect(screen.getByTestId('location').textContent)
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&page=3')
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
+      .toEqual([1, 2, 2, 3])
   })
 
   it('re-enables later pages after a failed domain recovers with its full total', async () => {
