@@ -1,0 +1,503 @@
+/*
+ * B10 Web 真实 API + Chromium 验收。
+ *
+ * 该脚本通过真实浏览器入口登录、创建笔记，并经由 Vite 代理连接隔离 Kestrel/PostgreSQL。
+ * 不使用页面内 mock；仅对单次 complete 请求注入 503 以验证失败重试。
+ *
+ * 必需环境变量：
+ *   PIM_WEB_BASE       例如 http://127.0.0.1:3321
+ *   PIM_B10_USER       隔离测试账号
+ *   PIM_B10_PASS       隔离测试账号密码
+ * 可选：
+ *   PIM_PLAYWRIGHT_CHROMIUM   Chromium 可执行文件
+ *   PIM_EVIDENCE_DIR          截图与 report.json 输出目录
+ */
+import { randomFillSync } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import { deflateSync } from 'node:zlib'
+import { chromium } from 'playwright'
+
+const BASE = (process.env.PIM_WEB_BASE ?? '').replace(/\/+$/, '')
+const USER = process.env.PIM_B10_USER ?? ''
+const PASS = process.env.PIM_B10_PASS ?? ''
+const OUT = process.env.PIM_EVIDENCE_DIR ?? '/tmp/pim-b10-real-api-evidence'
+const DRAFT_PREFIX = 'pim.nativeNoteDraft.v1'
+const STAMP = Date.now().toString(36)
+const TITLE = `B10 真实浏览器 ${STAMP}`
+
+if (!BASE || !USER || !PASS) {
+  throw new Error('需要 PIM_WEB_BASE、PIM_B10_USER、PIM_B10_PASS；脚本只允许连接隔离测试环境')
+}
+
+const baseHost = new URL(BASE).hostname
+if (!['127.0.0.1', 'localhost', '::1'].includes(baseHost)) {
+  throw new Error(`拒绝连接非 loopback 地址 ${baseHost}；该脚本只用于隔离测试环境`)
+}
+
+mkdirSync(OUT, { recursive: true })
+
+const startedAt = new Date().toISOString()
+const steps = []
+const consoleErrors = []
+const resourceFailures = []
+const injectedFailures = []
+
+function gitOutput(args) {
+  const result = spawnSync('git', args, { encoding: 'utf8' })
+  return (result.stdout ?? '').trim()
+}
+
+const head = gitOutput(['rev-parse', 'HEAD'])
+const worktreeStatus = gitOutput(['status', '--porcelain'])
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message)
+}
+
+async function step(name, action) {
+  try {
+    const detail = await action()
+    steps.push({ name, status: 'PASS', detail: detail ?? null })
+    process.stdout.write(`PASS ${name}\n`)
+    return detail
+  } catch (error) {
+    steps.push({ name, status: 'FAIL', detail: String(error?.stack ?? error) })
+    throw error
+  }
+}
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256)
+  for (let index = 0; index < 256; index += 1) {
+    let value = index
+    for (let bit = 0; bit < 8; bit += 1) value = (value & 1) ? 0xedb88320 ^ (value >>> 1) : value >>> 1
+    table[index] = value >>> 0
+  }
+  return table
+})()
+
+function crc32(bytes) {
+  let crc = 0xffffffff
+  for (const byte of bytes) crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8)
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+function pngChunk(type, data) {
+  const typeBytes = Buffer.from(type, 'ascii')
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(data.length)
+  const crc = Buffer.alloc(4)
+  crc.writeUInt32BE(crc32(Buffer.concat([typeBytes, data])))
+  return Buffer.concat([length, typeBytes, data, crc])
+}
+
+/** 生成合法 RGBA PNG；level 0 让大图恰好落在 4M 字符草稿预算之外。 */
+function makePng(width, height, noisy, level = 9) {
+  const raw = Buffer.alloc(height * (1 + width * 4))
+  const pixel = Buffer.alloc(width * 4)
+  if (noisy) randomFillSync(pixel)
+  for (let row = 0; row < height; row += 1) {
+    const offset = row * (1 + width * 4)
+    raw[offset] = 0
+    pixel.copy(raw, offset + 1)
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', deflateSync(raw, { level })),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
+function draftKey(ownerId, noteId, serverBinding) {
+  return [DRAFT_PREFIX, encodeURIComponent(ownerId), encodeURIComponent(serverBinding), encodeURIComponent(noteId)]
+    .join('/')
+}
+
+function wirePage(page) {
+  page.on('console', (message) => {
+    if (message.type() === 'error') consoleErrors.push(message.text())
+  })
+  page.on('pageerror', (error) => consoleErrors.push(String(error)))
+  page.on('response', (response) => {
+    if (response.status() >= 500) {
+      resourceFailures.push({
+        status: response.status(),
+        method: response.request().method(),
+        path: new URL(response.url()).pathname,
+      })
+    }
+  })
+  return page
+}
+
+async function screenshot(page, name) {
+  const file = path.join(OUT, `${name}.png`)
+  await page.screenshot({ path: file, fullPage: false })
+  return file
+}
+
+async function login(page) {
+  await page.goto(`${BASE}/login`, { waitUntil: 'domcontentloaded' })
+  await page.getByLabel('用户名或邮箱').fill(USER)
+  await page.getByLabel('密码', { exact: true }).fill(PASS)
+  await page.getByRole('button', { name: '登录', exact: true }).click()
+  await page.waitForURL((url) => !url.pathname.startsWith('/login'), { timeout: 20_000 })
+}
+
+async function openNotes(page) {
+  await page.goto(`${BASE}/native-notes`, { waitUntil: 'domcontentloaded' })
+  await page.getByRole('heading', { name: '笔记' }).first().waitFor({ timeout: 20_000 }).catch(() => undefined)
+  await page.getByRole('button', { name: '新建笔记', exact: true }).first().waitFor({ timeout: 20_000 })
+}
+
+async function openNote(page, noteId) {
+  await page.goto(`${BASE}/native-notes?note=${encodeURIComponent(noteId)}`, { waitUntil: 'domcontentloaded' })
+  await page.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
+}
+
+async function waitDraftContains(page, key, text) {
+  try {
+    await page.waitForFunction(({ storageKey, expected }) => {
+      const raw = localStorage.getItem(storageKey)
+      return Boolean(raw && raw.includes(expected))
+    }, { storageKey: key, expected: text }, { timeout: 15_000 })
+  } catch (error) {
+    const diagnostic = await page.evaluate((storageKey) => ({
+      draft: localStorage.getItem(storageKey)?.slice(0, 2_000),
+      keys: Object.keys(localStorage).filter((item) => item.startsWith('pim.nativeNoteDraft.v1')),
+      text: document.body.innerText.slice(0, 2_000),
+    }), key)
+    throw new Error(`${error.message}\nDIAGNOSTIC ${JSON.stringify(diagnostic)}`)
+  }
+}
+
+async function waitDraftGone(page, key) {
+  try {
+    await page.waitForFunction((storageKey) => localStorage.getItem(storageKey) === null, key, { timeout: 30_000 })
+  } catch (error) {
+    const diagnostic = await page.evaluate((storageKey) => ({
+      draft: localStorage.getItem(storageKey)?.slice(0, 2_000),
+      keys: Object.keys(localStorage).filter((item) => item.startsWith('pim.nativeNoteDraft.v1')),
+      text: document.body.innerText.slice(0, 2_000),
+    }), key)
+    throw new Error(`${error.message}\nDIAGNOSTIC ${JSON.stringify(diagnostic)}`)
+  }
+}
+
+async function currentDraftKey(page, noteId) {
+  const origin = new URL(BASE).origin
+  const me = await page.evaluate(async () => {
+    const response = await fetch('/api/v1/auth/me', {
+      headers: { Authorization: `Bearer ${localStorage.getItem('pim.accessToken') ?? ''}` },
+    })
+    return response.json()
+  })
+  const ownerId = me?.data?.id
+  assert(typeof ownerId === 'string' && ownerId.length > 0, '无法从真实 /auth/me 读取 ownerId')
+  return draftKey(ownerId, noteId, origin)
+}
+
+async function checkConsentAndSave(page, buttonName = '保存笔记') {
+  const consent = page.getByLabel('确认保存到当前服务器')
+  if (!(await consent.isChecked())) await consent.check()
+  await page.getByRole('button', { name: buttonName }).first().click()
+}
+
+async function drawInk(page) {
+  await page.getByRole('button', { name: '添加手写卡片' }).click()
+  const canvas = page.getByTestId('ink-canvas')
+  await canvas.waitFor({ timeout: 10_000 })
+  const box = await canvas.boundingBox()
+  assert(box, '手写画布没有可绘制区域')
+  const startX = box.x + box.width * 0.35
+  const startY = box.y + box.height * 0.45
+  await page.mouse.move(startX, startY)
+  await page.mouse.down()
+  await page.mouse.move(startX + 40, startY + 30, { steps: 8 })
+  await page.mouse.move(startX + 90, startY + 10, { steps: 8 })
+  await page.mouse.up()
+  await page.getByRole('button', { name: '保存手写' }).click()
+  await page.getByAltText(/手写卡片/).first().waitFor({ timeout: 10_000 })
+}
+
+const browser = await chromium.launch({
+  ...(process.env.PIM_PLAYWRIGHT_CHROMIUM ? { executablePath: process.env.PIM_PLAYWRIGHT_CHROMIUM } : {}),
+  args: ['--no-sandbox'],
+})
+let reportWritten = false
+
+try {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, acceptDownloads: true })
+  const page = wirePage(await context.newPage())
+  await login(page)
+  await openNotes(page)
+
+  const noteId = await step('create-note-through-real-ui', async () => {
+    await page.getByRole('button', { name: '新建笔记', exact: true }).first().click()
+    await page.getByLabel('笔记标题', { exact: true }).fill(TITLE)
+    await page.getByLabel('正文块 1').fill('B10 基线正文。')
+    await checkConsentAndSave(page)
+    await page.waitForURL((url) => Boolean(url.searchParams.get('note')), { timeout: 30_000 })
+    const id = new URL(page.url()).searchParams.get('note')
+    assert(id, '保存后 URL 中没有 note 参数')
+    await page.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
+    await page.waitForFunction((expected) => {
+      const input = document.querySelector('input[aria-label="笔记标题"]')
+      return input instanceof HTMLInputElement && input.value === expected
+    }, TITLE, { timeout: 20_000 })
+    const shot = await screenshot(page, '01-created-through-ui')
+    return { id, shot }
+  })
+
+  const saveState = await context.storageState()
+  const key = await currentDraftKey(page, noteId.id)
+
+  await step('new-note-draft-library-survives-close', async () => {
+    const draftContext = await browser.newContext({ viewport: { width: 1440, height: 1000 }, storageState: saveState })
+    let draftPage = wirePage(await draftContext.newPage())
+    await openNotes(draftPage)
+    await draftPage.getByRole('button', { name: '新建笔记', exact: true }).first().click()
+    const newTitle = `${TITLE} 新建草稿`
+    const newBody = '新建笔记关闭后仍应能从本机草稿库继续。'
+    await draftPage.getByLabel('笔记标题', { exact: true }).fill(newTitle)
+    await draftPage.getByLabel('正文块 1').fill(newBody)
+    await draftPage.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+    await draftPage.waitForFunction(({ prefix, expected }) => Object.keys(localStorage)
+      .some((storageKey) => storageKey.startsWith(prefix) && (localStorage.getItem(storageKey) ?? '').includes(expected)),
+    { prefix: DRAFT_PREFIX, expected: newTitle }, { timeout: 15_000 })
+    await draftPage.close()
+
+    draftPage = wirePage(await draftContext.newPage())
+    await openNotes(draftPage)
+    await draftPage.getByText('本机未提交草稿').first().waitFor({ timeout: 20_000 })
+    await draftPage.getByRole('button', { name: '继续编辑' }).first().click()
+    await draftPage.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
+    assert((await draftPage.getByLabel('笔记标题', { exact: true }).inputValue()) === newTitle, '新建草稿标题未恢复')
+    assert((await draftPage.getByLabel('正文块 1').inputValue()) === newBody, '新建草稿正文未恢复')
+    assert(await draftPage.getByText('已从当前浏览器恢复未提交草稿。内容尚未保存到服务器。').count() > 0,
+      '新建草稿未标明仅在本机')
+    const shot = await screenshot(draftPage, '02a-new-note-draft-library')
+    await draftContext.close()
+    return { shot }
+  })
+
+  await step('body-photo-ink-draft-survives-background-and-reload', async () => {
+    const draftTitle = `${TITLE} 本机草稿`
+    const draftBody = '正文、照片和手写都应从浏览器草稿恢复。'
+    await page.getByLabel('笔记标题', { exact: true }).fill(draftTitle)
+    await page.getByLabel('正文块 1').fill(draftBody)
+    const smallPng = makePng(96, 96, true, 6)
+    await page.locator('input[aria-label="添加照片"]').setInputFiles({
+      name: 'b10-small.png',
+      mimeType: 'image/png',
+      buffer: smallPng,
+    })
+    await page.getByAltText(/正文照片/).first().waitFor({ timeout: 10_000 })
+    await drawInk(page)
+    await page.waitForFunction((storageKey) => {
+      const raw = localStorage.getItem(storageKey)
+      return Boolean(raw && raw.includes('"kind":"photo"') && raw.includes('"kind":"ink"'))
+    }, key, { timeout: 15_000 })
+    const raw = await page.evaluate((storageKey) => localStorage.getItem(storageKey), key)
+    assert(raw.includes(draftTitle), '本机草稿没有最新标题')
+    assert(raw?.includes('"kind":"photo"') && raw.includes('"kind":"ink"'), '附件或手写没有进入本机草稿')
+    assert(!raw.includes('accessToken') && !raw.includes('refreshToken'), '草稿包含认证令牌')
+
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    const backgroundShot = await screenshot(page, '02-background-flush')
+
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.getByText('已恢复本机未提交草稿').waitFor({ timeout: 20_000 })
+    assert((await page.getByLabel('笔记标题', { exact: true }).inputValue()) === draftTitle, '刷新后标题未恢复')
+    assert((await page.getByLabel('正文块 1').inputValue()) === draftBody, '刷新后正文未恢复')
+    await page.getByAltText(/正文照片/).first().waitFor({ timeout: 10_000 })
+    await page.getByAltText(/手写卡片/).first().waitFor({ timeout: 10_000 })
+    assert(await page.getByText('有未保存更改').count() > 0, '恢复草稿后未标记未保存')
+    const reloadShot = await screenshot(page, '03-reload-photo-ink-restored')
+
+    await checkConsentAndSave(page)
+    await waitDraftGone(page, key)
+    await page.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
+    assert((await page.getByLabel('笔记标题', { exact: true }).inputValue()) === draftTitle, '完整回执后服务器标题未回读')
+    assert((await page.getByLabel('正文块 1').inputValue()) === draftBody, '完整回执后服务器正文未回读')
+    await page.getByAltText(/正文照片/).first().waitFor({ timeout: 10_000 })
+    await page.getByAltText(/手写卡片/).first().waitFor({ timeout: 10_000 })
+    assert(await page.getByText('已恢复本机未提交草稿').count() === 0, '完整回执后仍恢复本机草稿')
+    const receiptShot = await screenshot(page, '04-full-receipt-cleared-and-readback')
+    return { backgroundShot, reloadShot, receiptShot }
+  })
+
+  await context.close()
+
+  await step('cross-tab-conflict-preserves-both-drafts', async () => {
+    const tabContext = await browser.newContext({ viewport: { width: 1440, height: 1000 }, storageState: saveState })
+    const first = wirePage(await tabContext.newPage())
+    const second = wirePage(await tabContext.newPage())
+    await openNote(first, noteId.id)
+    await openNote(second, noteId.id)
+
+    const firstTitle = `${TITLE} 标签页 A`
+    const secondTitle = `${TITLE} 标签页 B`
+    await first.getByLabel('笔记标题', { exact: true }).fill(firstTitle)
+    await waitDraftContains(first, key, firstTitle)
+    await second.getByLabel('笔记标题', { exact: true }).fill(secondTitle)
+    await second.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+    await second.getByText('本机草稿写入遇到问题').waitFor({ timeout: 15_000 })
+    assert(await second.getByText(/另一标签页已更新本机草稿/).count() > 0, '没有显示跨标签冲突说明')
+    const firstRaw = await first.evaluate((storageKey) => localStorage.getItem(storageKey), key)
+    assert(firstRaw?.includes(firstTitle) && !firstRaw.includes(secondTitle), '跨标签冲突覆盖了较新草稿')
+    const recovery = await second.evaluate(() => Object.keys(localStorage)
+      .filter((storageKey) => storageKey.startsWith('pim.nativeNoteDraft.v1') && storageKey.includes('/recovery/')))
+    assert(recovery.length > 0, '冲突内容没有另存恢复副本')
+    await second.getByText('本机草稿写入遇到问题').scrollIntoViewIfNeeded()
+    const shot = await screenshot(second, '05-cross-tab-conflict')
+    await tabContext.close()
+    return { shot, recoveryCount: recovery.length }
+  })
+
+  await step('save-failure-keeps-draft-and-retries-same-submission', async () => {
+    const retryContext = await browser.newContext({ viewport: { width: 1440, height: 1000 }, storageState: saveState })
+    const retryPage = wirePage(await retryContext.newPage())
+    await openNote(retryPage, noteId.id)
+    const retryKey = await currentDraftKey(retryPage, noteId.id)
+    const failedTitle = `${TITLE} 保存失败重试`
+    await retryPage.getByLabel('笔记标题', { exact: true }).fill(failedTitle)
+    await retryPage.getByLabel('正文块 1').fill('第一次完成请求失败，草稿必须保留。')
+    await waitDraftContains(retryPage, retryKey, failedTitle)
+
+    let failNext = true
+    await retryPage.route('**/api/v1/native-notes/versions/*/complete', async (route) => {
+      if (!failNext) return route.continue()
+      failNext = false
+      injectedFailures.push({
+        status: 503,
+        method: 'POST',
+        path: new URL(route.request().url()).pathname,
+      })
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 50300, message: 'B10 注入的完成请求失败', data: null }),
+      })
+    })
+
+    await checkConsentAndSave(retryPage)
+    await retryPage.getByRole('button', { name: '重试同一提交' }).waitFor({ timeout: 20_000 })
+    assert(await retryPage.getByText(/B10 注入的完成请求失败/).count() > 0, '保存失败原因没有显示')
+    const failedRaw = await retryPage.evaluate((storageKey) => localStorage.getItem(storageKey), retryKey)
+    assert(failedRaw?.includes(failedTitle), '保存失败后本机草稿被清理')
+    await retryPage.getByText(/B10 注入的完成请求失败/).scrollIntoViewIfNeeded()
+    const failedShot = await screenshot(retryPage, '06-save-failure-draft-retained')
+
+    await retryPage.getByRole('button', { name: '重试同一提交' }).click()
+    await waitDraftGone(retryPage, retryKey)
+    await retryPage.reload({ waitUntil: 'domcontentloaded' })
+    await retryPage.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
+    assert((await retryPage.getByLabel('笔记标题', { exact: true }).inputValue()) === failedTitle, '重试成功后服务器未回读标题')
+    const retriedShot = await screenshot(retryPage, '07-retry-saved-and-cleared')
+    await retryContext.close()
+    return { failedShot, retriedShot }
+  })
+
+  await step('over-budget-photo-degrades-draft-then-clean-receipt-and-next-save', async () => {
+    const budgetContext = await browser.newContext({ viewport: { width: 1440, height: 1000 }, storageState: saveState })
+    const budgetPage = wirePage(await budgetContext.newPage())
+    await openNote(budgetPage, noteId.id)
+    const budgetKey = await currentDraftKey(budgetPage, noteId.id)
+    const budgetTitle = `${TITLE} 超预算附件`
+    const budgetBody = '超预算照片不能进入草稿，但正文必须保留。'
+    await budgetPage.getByLabel('笔记标题', { exact: true }).fill(budgetTitle)
+    await budgetPage.getByLabel('正文块 1').fill(budgetBody)
+    const bigPng = makePng(1000, 762, true, 0)
+    assert(bigPng.length > 3_000_000, `大图生成过小：${bigPng.length}`)
+    await budgetPage.locator('input[aria-label="添加照片"]').setInputFiles({
+      name: 'b10-over-budget.png',
+      mimeType: 'image/png',
+      buffer: bigPng,
+    })
+    await budgetPage.getByText('部分新附件未写入本机草稿').waitFor({ timeout: 20_000 })
+    await budgetPage.getByText('部分新附件未写入本机草稿').scrollIntoViewIfNeeded()
+    await waitDraftContains(budgetPage, budgetKey, budgetBody)
+    const degraded = JSON.parse(await budgetPage.evaluate((storageKey) => localStorage.getItem(storageKey), budgetKey))
+    assert(degraded.omittedAttachmentCount === 1, `降级计数异常：${degraded.omittedAttachmentCount}`)
+    assert(!degraded.blocks.some((block) => block.kind === 'photo' && block.saved === false),
+      '超预算的新照片仍被写入草稿')
+    const degradedShot = await screenshot(budgetPage, '08-over-budget-degraded-draft')
+
+    await checkConsentAndSave(budgetPage)
+    await waitDraftGone(budgetPage, budgetKey)
+    assert(await budgetPage.getByText('本机草稿写入遇到问题').count() === 0, '完整回执后误报本机草稿冲突')
+    await budgetPage.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
+    await budgetPage.reload({ waitUntil: 'domcontentloaded' })
+    await budgetPage.getByLabel('笔记标题', { exact: true }).waitFor({ timeout: 20_000 })
+    assert((await budgetPage.getByLabel('笔记标题', { exact: true }).inputValue()) === budgetTitle,
+      '超预算保存后服务器未回读标题')
+    await budgetPage.getByAltText(/正文照片/).last().waitFor({ timeout: 10_000 })
+    const receiptShot = await screenshot(budgetPage, '09-over-budget-receipt-cleared')
+
+    const followUpBody = `${budgetBody} 后续保存仍应成功。`
+    await budgetPage.getByLabel('正文块 1').fill(followUpBody)
+    await waitDraftContains(budgetPage, budgetKey, followUpBody)
+    await checkConsentAndSave(budgetPage)
+    await waitDraftGone(budgetPage, budgetKey)
+    await budgetPage.reload({ waitUntil: 'domcontentloaded' })
+    await budgetPage.getByLabel('正文块 1').waitFor({ timeout: 20_000 })
+    assert((await budgetPage.getByLabel('正文块 1').inputValue()) === followUpBody, '超预算后的后续保存未回读正文')
+    const followUpShot = await screenshot(budgetPage, '10-follow-up-save-cleared')
+    await budgetContext.close()
+    return { degradedShot, receiptShot, followUpShot, photoBytes: bigPng.length }
+  })
+
+  const passed = steps.every((item) => item.status === 'PASS')
+  writeFileSync(path.join(OUT, 'report.json'), JSON.stringify({
+    status: passed ? 'PASS' : 'FAIL',
+    head,
+    worktreeClean: worktreeStatus === '',
+    worktreeStatus,
+    base: BASE,
+    noteId: noteId.id,
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    steps,
+    injectedFailures,
+    consoleErrors,
+    resourceFailures,
+  }, null, 2))
+  reportWritten = true
+  process.stdout.write(`\nB10 真实 API 浏览器验收通过：${steps.length}/${steps.length}\n`)
+  process.stdout.write(`evidence=${OUT}\n`)
+} catch (error) {
+  if (!reportWritten) {
+    writeFileSync(path.join(OUT, 'report.json'), JSON.stringify({
+      status: 'FAIL',
+      head,
+      worktreeClean: worktreeStatus === '',
+      worktreeStatus,
+      base: BASE,
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      steps,
+      injectedFailures,
+      consoleErrors,
+      resourceFailures,
+      failure: String(error?.stack ?? error),
+    }, null, 2))
+  }
+  process.stderr.write(`\nB10 真实 API 浏览器验收失败：${error?.stack ?? error}\n`)
+  process.exitCode = 1
+} finally {
+  await browser.close()
+}
