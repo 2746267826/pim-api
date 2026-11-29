@@ -90,7 +90,7 @@ describe('B10 代理绑定', () => {
     expect(() => assertProxyMatchesApi(versionResult, { body: { ...version, version: '26.11.1400' }, runtime }, 'http://127.0.0.1:58463', 'pim_b10_acceptance'))
       .toThrow(/没有指向/)
     expect(() => assertProxyMatchesApi(versionResult, { body: '<!doctype html>', runtime }, 'http://127.0.0.1:58463', 'pim_b10_acceptance'))
-      .toThrow(/Test/)
+      .toThrow(/没有指向/)
     expect(() => assertProxyMatchesApi({ body: {}, runtime }, versionResult, 'http://127.0.0.1:58463', 'pim_b10_acceptance'))
       .toThrow(/没有返回有效的/)
   })
