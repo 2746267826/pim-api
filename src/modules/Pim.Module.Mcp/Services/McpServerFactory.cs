@@ -25,7 +25,8 @@ public static class McpServerFactory
         services.AddSingleton<McpInProcessDispatcher>();
         services.AddSingleton(sp => new McpInProcessClient(
             sp.GetRequiredService<McpInProcessDispatcher>(),
-            sp.GetRequiredService<IOptions<McpOptions>>().Value.DispatchTimeout));
+            sp.GetRequiredService<IOptions<McpOptions>>().Value.DispatchTimeout,
+            sp.GetService<IHttpContextAccessor>()));
         services.AddSingleton<McpStdioTokenSource>();
 
         // Session mode stays Stateless (SDK default, required for 2025-03-26 streamable HTTP);
