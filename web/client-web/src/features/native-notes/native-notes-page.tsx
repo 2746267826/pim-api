@@ -26,7 +26,6 @@ import {
   type NoteLibraryAudio,
   type NoteLibraryEntry,
   type NoteLibraryProcessing,
-  type NoteLibrarySort,
 } from './library-model'
 import { bindNativeNotesApi } from './api'
 import { createMaterialId, type NoteMaterialUpload } from './material-model'
@@ -69,7 +68,6 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const qc = useQueryClient()
   const [params, setParams] = useSearchParams()
   const [search, setSearch] = useState('')
-  const [sortMode, setSortMode] = useState<NoteLibrarySort>('recent-upload')
   const [expandedStatus, setExpandedStatus] = useState<string[]>([])
   const [seed, setSeed] = useState<NoteEditorSeed | null>(null)
   const [legacyBusy, setLegacyBusy] = useState('')
@@ -201,8 +199,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   })
   const allSources = useMemo(() => sources.data?.pages.flatMap((page) => page.items) ?? [], [sources.data])
   const library = useMemo(
-    () => sortNoteLibrary(groupNoteLibrary(allSources), sortMode),
-    [allSources, sortMode],
+    () => sortNoteLibrary(groupNoteLibrary(allSources)),
+    [allSources],
   )
   const filtered = useMemo(() => {
     const query = search.trim().toLocaleLowerCase()
@@ -520,27 +518,12 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             <div className="flex items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold text-text-1">最近笔记</h2>
-                <p className="mt-1 text-xs text-text-3">
-                  {sortMode === 'recent-created'
-                    ? '按笔记创建时间排列；最后编辑时间待服务端补充'
-                    : '按材料上传时间排列；最后编辑时间待服务端补充'}
-                </p>
+                <p className="mt-1 text-xs text-text-3">按最后修改时间排列</p>
               </div>
               <Button size="sm" variant="ghost" aria-label="刷新笔记库" loading={sources.isFetching}
                 onClick={() => void sources.refetch()}><RefreshCw className="size-4" aria-hidden /></Button>
             </div>
-            <div className="mt-3 flex gap-2">
-              <Input aria-label="搜索笔记标题" placeholder="搜索标题…" value={search} onChange={(event) => setSearch(event.target.value)} />
-              <select
-                className="h-9 shrink-0 rounded-ctl border border-border bg-bg px-2 text-xs text-text-2 outline-none focus:border-primary"
-                aria-label="笔记排序"
-                value={sortMode}
-                onChange={(event) => setSortMode(event.target.value as NoteLibrarySort)}
-              >
-                <option value="recent-upload">最近上传</option>
-                <option value="recent-created">最近创建</option>
-              </select>
-            </div>
+            <Input className="mt-3" aria-label="搜索笔记标题" placeholder="搜索标题…" value={search} onChange={(event) => setSearch(event.target.value)} />
           </div>
           <div className="max-h-[min(72vh,52rem)] overflow-y-auto p-2">
             {sources.data === undefined && sources.isError
@@ -711,7 +694,7 @@ function NoteLibraryCard({
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium text-text-1">{item.title}</span>
           <span className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-text-4">
-            <span>创建 {formatNoteTime(item.createdAt)}</span>
+            <span>最后修改 {formatNoteTime(item.lastModifiedAt)}</span>
             <span>{recordingLabel(item.audio)}</span>
             {canViewVersions && <span className="mono">版本 {versionShortId(item.currentVersionId)}</span>}
           </span>
@@ -735,9 +718,12 @@ function NoteLibraryCard({
       {tags.map((tag) => <StatusBadge key={tag.key} tone={tag.tone} dot={false} size="xs">{tag.label}</StatusBadge>)}
     </div>
     {expanded && <div className="mt-3 rounded-ctl border border-divider bg-surface px-3 py-2 text-[11px] leading-5 text-text-3">
-      <p>最后编辑时间：服务端暂未提供，不能把材料上传时间当作正文编辑时间。</p>
+      <div className="grid gap-0.5">
+        <div className="flex gap-2"><span className="text-text-4">创建</span><span>{formatNoteTime(item.createdAt)}</span></div>
+        <div className="flex gap-2"><span className="text-text-4">最后修改</span><span>{formatNoteTime(item.lastModifiedAt)}</span></div>
+      </div>
       {item.processing.availability === 'known'
-        ? <dl className="mt-1 grid gap-0.5">
+        ? <dl className="mt-1 grid gap-0.5 border-t border-divider pt-1">
           <div className="flex gap-2"><dt className="text-text-4">上传开始</dt><dd>{formatNoteTime(item.processing.uploadCreatedAt)}</dd></div>
           <div className="flex gap-2"><dt className="text-text-4">转写任务更新</dt><dd>{taskTimeLabel(item.processing.transcriptionUpdatedAt)}</dd></div>
           <div className="flex gap-2"><dt className="text-text-4">整理任务更新</dt><dd>{taskTimeLabel(item.processing.organizationUpdatedAt)}</dd></div>

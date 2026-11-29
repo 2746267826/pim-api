@@ -12,6 +12,7 @@ function summary(overrides: Partial<NoteLibrarySource> = {}): NoteLibrarySource 
     currentVersionId: versionId,
     hasConflict: false,
     createdAt: '2026-10-20T09:30:00Z',
+    lastModifiedAt: '2026-11-03T08:00:00Z',
     audio: {
       recordingCount: 2,
       totalSamples: 1_040_000,
@@ -32,7 +33,7 @@ function summary(overrides: Partial<NoteLibrarySource> = {}): NoteLibrarySource 
 }
 
 describe('native note library model', () => {
-  it('maps title, creation time, cumulative recording duration and per-note processing states', () => {
+  it('maps title, creation time, last modification time, cumulative recording duration and per-note processing states', () => {
     const [entry] = groupNoteLibrary([summary({ hasConflict: true })])
 
     expect(entry).toMatchObject({
@@ -41,6 +42,7 @@ describe('native note library model', () => {
       currentVersionId: versionId,
       hasConflict: true,
       createdAt: '2026-10-20T09:30:00Z',
+      lastModifiedAt: '2026-11-03T08:00:00Z',
       audio: {
         availability: 'available',
         recordingCount: 2,
@@ -76,6 +78,7 @@ describe('native note library model', () => {
     expect(entry).toMatchObject({
       title: '旧服务笔记',
       createdAt: null,
+      lastModifiedAt: null,
       audio: { availability: 'unknown' },
       processing: { availability: 'unknown' },
     })
@@ -92,10 +95,11 @@ describe('native note library model', () => {
     expect(items[0]?.title).toBe('未命名笔记')
   })
 
-  it('sorts by upload time by default and can sort by note creation time', () => {
+  it('sorts by last modification time, not by creation or upload time', () => {
     const first = summary({
       noteId: '11111111-1111-4111-8111-111111111111',
-      createdAt: '2026-10-01T00:00:00Z',
+      createdAt: '2026-10-03T00:00:00Z',
+      lastModifiedAt: '2026-11-01T00:00:00Z',
       processing: {
         ...summary().processing,
         uploadCreatedAt: '2026-11-02T00:00:00Z',
@@ -103,7 +107,8 @@ describe('native note library model', () => {
     })
     const second = summary({
       noteId: '22222222-2222-4222-8222-222222222222',
-      createdAt: '2026-10-03T00:00:00Z',
+      createdAt: '2026-10-01T00:00:00Z',
+      lastModifiedAt: '2026-11-03T00:00:00Z',
       processing: {
         ...summary().processing,
         uploadCreatedAt: '2026-11-01T00:00:00Z',
@@ -111,9 +116,7 @@ describe('native note library model', () => {
     })
     const entries = groupNoteLibrary([first, second])
 
-    expect(sortNoteLibrary(entries, 'recent-upload').map((item) => item.noteId))
-      .toEqual([first.noteId, second.noteId])
-    expect(sortNoteLibrary(entries, 'recent-created').map((item) => item.noteId))
+    expect(sortNoteLibrary(entries).map((item) => item.noteId))
       .toEqual([second.noteId, first.noteId])
   })
 
@@ -131,9 +134,7 @@ describe('native note library model', () => {
     }
     const entries = groupNoteLibrary([secondLegacy, firstLegacy])
 
-    expect(sortNoteLibrary(entries, 'recent-upload').map((item) => item.noteId))
-      .toEqual([firstLegacy.noteId, secondLegacy.noteId])
-    expect(sortNoteLibrary(entries, 'recent-created').map((item) => item.noteId))
+    expect(sortNoteLibrary(entries).map((item) => item.noteId))
       .toEqual([firstLegacy.noteId, secondLegacy.noteId])
   })
 })

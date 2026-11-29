@@ -7,6 +7,7 @@ export interface NoteLibraryEntry {
   currentVersionId: string
   hasConflict: boolean
   createdAt: string | null
+  lastModifiedAt: string | null
   audio: NoteLibraryAudio
   processing: NoteLibraryProcessing
 }
@@ -35,8 +36,6 @@ export type NoteLibraryProcessing =
     }
   | { availability: 'unknown' }
 
-export type NoteLibrarySort = 'recent-upload' | 'recent-created'
-
 export function groupNoteLibrary(items: NoteLibrarySource[]): NoteLibraryEntry[] {
   return items.map((item) => ({
     noteId: item.noteId,
@@ -44,26 +43,18 @@ export function groupNoteLibrary(items: NoteLibrarySource[]): NoteLibraryEntry[]
     currentVersionId: item.currentVersionId,
     hasConflict: item.hasConflict,
     createdAt: validTimestamp(item.createdAt),
+    lastModifiedAt: validTimestamp(item.lastModifiedAt),
     audio: mapAudio(item.audio),
     processing: mapProcessing(item.processing),
   }) satisfies NoteLibraryEntry)
 }
 
-export function sortNoteLibrary(
-  items: NoteLibraryEntry[],
-  sort: NoteLibrarySort,
-): NoteLibraryEntry[] {
-  const field = sort === 'recent-created' ? 'createdAt' : null
+export function sortNoteLibrary(items: NoteLibraryEntry[]): NoteLibraryEntry[] {
   return [...items].sort((left, right) => {
-    if (field) {
-      const byCreated = compareTimestamp(right.createdAt, left.createdAt)
-      if (byCreated !== 0) return byCreated
-    }
-    const byUpload = compareTimestamp(
-      right.processing.availability === 'known' ? right.processing.uploadCreatedAt : null,
-      left.processing.availability === 'known' ? left.processing.uploadCreatedAt : null,
-    )
-    if (byUpload !== 0) return byUpload
+    const byModified = compareTimestamp(right.lastModifiedAt, left.lastModifiedAt)
+    if (byModified !== 0) return byModified
+    const byCreated = compareTimestamp(right.createdAt, left.createdAt)
+    if (byCreated !== 0) return byCreated
     return left.noteId.localeCompare(right.noteId)
   })
 }

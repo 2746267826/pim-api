@@ -38,6 +38,7 @@ const expectedManifestSha256 = '31389e894159dc249501cbb7aa65605e6efda58f05482406
 
 interface GoldenInput {
   id: string
+  createdAtMillis: number
   note: { id: string; title: string; revision: number; createdAtMillis: number; blocks: Array<Record<string, unknown>> }
   recordings: unknown[]
 }
@@ -143,6 +144,7 @@ describe('Android golden consumer canonical native-note reading', () => {
         currentVersionId: versionId,
         hasConflict: false,
         createdAt: new Date(input.note.createdAtMillis).toISOString(),
+        lastModifiedAt: new Date(input.createdAtMillis).toISOString(),
         audio: {
           recordingCount: new Set(audioFiles.map((file) => file.recordingId)).size,
           totalSamples,

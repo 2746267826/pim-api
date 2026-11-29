@@ -179,6 +179,63 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task ListAggregatesEveryRecordingChunkAndOrdersByMaterialTime()
+    {
+        var older = Fixture.Create(new[] { 16_000, 8_000 }, noteCreatedAtMillis: 100, inputCreatedAtMillis: 300);
+        var newer = Fixture.Create(new[] { 8_000 }, noteCreatedAtMillis: 200, inputCreatedAtMillis: 400);
+        var store = Store();
+        foreach (var fixture in new[] { older, newer })
+        {
+            await store.BeginAsync(_user, fixture.Request);
+            await UploadAll(store, fixture);
+            await store.CompleteAsync(_user, fixture.Request.VersionId);
+        }
+
+        var page = await store.ListForProcessingAsync(_user, 0, 20);
+
+        Assert.Equal(new[] { newer.Request.NoteId, older.Request.NoteId },
+            page.Items.Select(item => item.NoteId));
+        var olderItem = page.Items.Single(item => item.NoteId == older.Request.NoteId);
+        Assert.Equal(2, olderItem.Audio.RecordingCount);
+        Assert.Equal(24_000, olderItem.Audio.TotalSamples);
+        Assert.Equal(1_500, olderItem.Audio.TotalDurationMilliseconds);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(300), olderItem.LastModifiedAt);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(100), olderItem.CreatedAt);
+    }
+
+    [Fact]
+    public void MetadataClampsMaterialTimeThatPrecedesNoteCreation()
+    {
+        var input = """
+            {
+              "schemaVersion": 1,
+              "id": "11111111-1111-4111-8111-111111111111",
+              "createdAtMillis": 1000,
+              "note": {
+                "schemaVersion": 1,
+                "id": "22222222-2222-4222-8222-222222222222",
+                "revision": 1,
+                "title": "聚合录音",
+                "createdAtMillis": 3000,
+                "blocks": []
+              },
+              "recordings": [
+                { "chunks": [{ "samples": 16000 }, { "samples": 8000 }] },
+                { "chunks": [{ "samples": 8000 }] }
+              ]
+            }
+            """;
+
+        var metadata = NoteMaterialUploadStore.ReadMetadata(input);
+
+        Assert.Equal(2, metadata.Audio.RecordingCount);
+        Assert.Equal(32_000, metadata.Audio.TotalSamples);
+        Assert.Equal(2_000, metadata.Audio.TotalDurationMilliseconds);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(3000), metadata.CreatedAt);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(3000), metadata.LastModifiedAt);
+    }
+
+    [Fact]
     public async Task ClonePreservesAudioPhotoAndEditableInkWhileRequiringNewDocumentUpload()
     {
         var original = Fixture.Create(audioSamples: 160_000);
@@ -1168,9 +1225,17 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     internal sealed record Fixture(BeginNoteMaterialUploadRequest Request, List<byte[]> Content)
     {
         internal static Fixture Create(int audioSamples = 160, Guid? noteId = null, Guid? baseId = null,
-            byte[]? audio = null, string? audioFormat = null, bool includeFormat = true)
+            byte[]? audio = null, string? audioFormat = null, bool includeFormat = true,
+            long noteCreatedAtMillis = 1, long inputCreatedAtMillis = 1)
+            => Create(new[] { audioSamples }, noteId, baseId, audio == null ? null : new[] { audio }, audioFormat,
+                includeFormat, noteCreatedAtMillis, inputCreatedAtMillis);
+
+        internal static Fixture Create(IReadOnlyList<int> recordingSamples, Guid? noteId = null, Guid? baseId = null,
+            IReadOnlyList<byte[]>? audio = null, string? audioFormat = null, bool includeFormat = true,
+            long noteCreatedAtMillis = 1, long inputCreatedAtMillis = 1)
         {
-            var version = Guid.NewGuid(); var note = noteId ?? Guid.NewGuid(); var recording = Guid.NewGuid();
+            var version = Guid.NewGuid(); var note = noteId ?? Guid.NewGuid();
+            var recordings = recordingSamples.Select(_ => Guid.NewGuid()).ToArray();
             var photoBlock = Guid.NewGuid(); var photo = Guid.NewGuid(); var inkBlock = Guid.NewGuid();
             var opus = string.Equals(audioFormat, "opus", StringComparison.Ordinal);
             var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8X8AAAAASUVORK5CYII=");
@@ -1179,7 +1244,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             var text = "## 研究方法\n\n保留全部课堂材料。";
             var noteJson = JsonSerializer.Serialize(new
             {
-                schemaVersion = 1, id = note.ToString("D"), title = "研究方法", revision = 1, createdAtMillis = 1,
+                schemaVersion = 1, id = note.ToString("D"), title = "研究方法", revision = 1,
+                createdAtMillis = noteCreatedAtMillis,
                 blocks = new object[]
                 {
                     new { id = Guid.NewGuid().ToString("D"), kind = "markdown", text },
@@ -1187,41 +1253,49 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
                     new { id = inkBlock.ToString("D"), kind = "ink", ink }
                 }
             }, Json);
-            var chunk = new Dictionary<string, object?>
+            var sessionJson = recordings.Select((recording, index) =>
             {
-                ["segment"] = 1, ["index"] = 1, ["samples"] = audioSamples
-            };
-            if (opus)
-            {
-                if (includeFormat) chunk["format"] = "opus";
-                chunk["mimeType"] = "audio/ogg";
-            }
-            var sessionJson = JsonSerializer.Serialize(new
-            {
-                id = recording.ToString("D"), schemaVersion = 1, createdAtMillis = 1, noteId = note.ToString("D"),
-                phase = "Completed", currentSegment = 1, problem = (string?)null,
-                chunks = new[] { chunk }
-            }, Json);
+                var chunk = new Dictionary<string, object?>
+                {
+                    ["segment"] = 1, ["index"] = 1, ["samples"] = recordingSamples[index]
+                };
+                if (opus)
+                {
+                    if (includeFormat) chunk["format"] = "opus";
+                    chunk["mimeType"] = "audio/ogg";
+                }
+                return JsonSerializer.Serialize(new
+                {
+                    id = recording.ToString("D"), schemaVersion = 1, createdAtMillis = 1, noteId = note.ToString("D"),
+                    phase = "Completed", currentSegment = 1, problem = (string?)null,
+                    chunks = new[] { chunk }
+                }, Json);
+            }).ToArray();
             var input = JsonSerializer.Serialize(new
             {
-                schemaVersion = 1, id = version.ToString("D"), createdAtMillis = 1,
+                schemaVersion = 1, id = version.ToString("D"), createdAtMillis = inputCreatedAtMillis,
                 note = JsonSerializer.Deserialize<JsonElement>(noteJson),
-                recordings = new[] { JsonSerializer.Deserialize<JsonElement>(sessionJson) }
+                recordings = sessionJson.Select(json => JsonSerializer.Deserialize<JsonElement>(json)).ToArray()
             }, Json);
             var markdown = $"{text}\n\n![照片](assets/{photo:D}.png)\n\n![手写卡片]({inkPath})\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->";
-            var audioBytes = audio ?? Wav(audioSamples);
-            var content = new List<byte[]> { Encoding.UTF8.GetBytes(noteJson), Encoding.UTF8.GetBytes(markdown), png, png,
-                Encoding.UTF8.GetBytes(sessionJson), audioBytes };
+            var audioBytes = audio ?? recordingSamples.Select(Wav).ToArray();
+            var content = new List<byte[]> { Encoding.UTF8.GetBytes(noteJson), Encoding.UTF8.GetBytes(markdown), png, png };
+            content.AddRange(sessionJson.Select(json => Encoding.UTF8.GetBytes(json)));
+            content.AddRange(audioBytes);
             var extension = opus ? ".opus" : ".wav";
-            var paths = new[] { "note.json", "document.md", $"assets/{photo:D}.png", inkPath,
-                $"recordings/{recording:D}/manifest.json", $"recordings/{recording:D}/s0001-c000001{extension}" };
-            var kinds = new[] { "Document", "Markdown", "Photo", "InkPreview", "RecordingManifest", "AudioChunk" };
+            var paths = new List<string> { "note.json", "document.md", $"assets/{photo:D}.png", inkPath };
+            paths.AddRange(recordings.Select(recording => $"recordings/{recording:D}/manifest.json"));
+            paths.AddRange(recordings.Select(recording => $"recordings/{recording:D}/s0001-c000001{extension}"));
+            var kinds = new List<string> { "Document", "Markdown", "Photo", "InkPreview" };
+            kinds.AddRange(recordings.Select(_ => "RecordingManifest"));
+            kinds.AddRange(recordings.Select(_ => "AudioChunk"));
             var files = paths.Select((path, i) => new
             {
                 path, kind = kinds[i], sha256 = Hash(content[i]), sizeBytes = content[i].Length,
                 blockId = i == 2 ? photoBlock.ToString("D") : i == 3 ? inkBlock.ToString("D") : null,
-                recordingId = i >= 4 ? recording.ToString("D") : null,
-                segment = i == 5 ? (int?)1 : null, chunkIndex = i == 5 ? (int?)1 : null, samples = i == 5 ? (long?)audioSamples : null
+                recordingId = i >= 4 ? recordings[(i - 4) % recordings.Length].ToString("D") : null,
+                segment = kinds[i] == "AudioChunk" ? (int?)1 : null, chunkIndex = kinds[i] == "AudioChunk" ? (int?)1 : null,
+                samples = kinds[i] == "AudioChunk" ? (long?)recordingSamples[(i - 4) % recordings.Length] : null
             }).ToArray();
             var manifest = JsonSerializer.Serialize(new { schemaVersion = 1, versionId = version.ToString("D"), noteId = note.ToString("D"),
                 revision = 1, inputSha256 = Hash(Encoding.UTF8.GetBytes(input)), files }, Json);

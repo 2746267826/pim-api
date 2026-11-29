@@ -74,6 +74,7 @@ public sealed record NativeNoteSummaryDto(
     Guid CurrentVersionId,
     bool HasConflict,
     DateTimeOffset CreatedAt,
+    DateTimeOffset LastModifiedAt,
     NativeNoteRecordingSummaryDto Audio,
     NativeNoteProcessingSummaryDto Processing);
 

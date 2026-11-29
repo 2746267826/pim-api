@@ -15766,6 +15766,10 @@
           "hasConflict": {
             "type": "boolean"
           },
+          "lastModifiedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
           "noteId": {
             "format": "uuid",
             "type": "string"
@@ -15782,6 +15786,7 @@
           "createdAt",
           "currentVersionId",
           "hasConflict",
+          "lastModifiedAt",
           "noteId",
           "processing",
           "title"
