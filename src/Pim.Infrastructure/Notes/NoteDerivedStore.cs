@@ -78,6 +78,9 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
                 DependsOn = step.DependsOn,
                 Images = step.Images,
                 InputCharacters = step.InputCharacters,
+                Audio = step.Audio ?? [],
+                TranscriptOrdinals = step.TranscriptOrdinals ?? [],
+                MaxOutputCharacters = step.MaxOutputCharacters,
                 Attempts = [new()]
             }).ToList(),
             CompleteRecordArtifactId = record.ArtifactId,
@@ -98,6 +101,12 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         Action<NoteDerivedTaskState> update, CancellationToken ct)
     {
         await using var lease = await LockAsync(owner, ct);
+        return await UpdateTaskUnlockedAsync(owner, taskId, update, ct);
+    }
+
+    private async Task<NoteDerivedTaskState> UpdateTaskUnlockedAsync(Guid owner, Guid taskId,
+        Action<NoteDerivedTaskState> update, CancellationToken ct)
+    {
         var state = await ReadTaskAsync(owner, taskId, ct);
         var before = JsonSerializer.Serialize(state, Json);
         update(state);
@@ -287,6 +296,28 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         NoteDerivedVersionDraft draft, CancellationToken ct)
     {
         await using var lease = await LockAsync(owner, ct);
+        return await AppendGeneratedUnlockedAsync(owner, artifactId, draft, ct);
+    }
+
+    /// <summary>
+    /// Holds the owner-wide derived lock for the whole callback. Publication uses this so the
+    /// final receipt/task checks and the candidate append are one critical section: a retry,
+    /// stop or receipt rewrite cannot slip in between validation and the version write.
+    /// </summary>
+    internal async Task<T> WithOwnerLeaseAsync<T>(Guid owner, Func<Task<T>> action,
+        CancellationToken ct)
+    {
+        await using var lease = await LockAsync(owner, ct);
+        return await action();
+    }
+
+    internal async Task<NoteDerivedVersionState> AppendGeneratedLockedAsync(Guid owner,
+        Guid artifactId, NoteDerivedVersionDraft draft, CancellationToken ct) =>
+        await AppendGeneratedUnlockedAsync(owner, artifactId, draft, ct);
+
+    private async Task<NoteDerivedVersionState> AppendGeneratedUnlockedAsync(Guid owner,
+        Guid artifactId, NoteDerivedVersionDraft draft, CancellationToken ct)
+    {
         var artifact = await ReadArtifactByIdAsync(owner, artifactId, ct);
         if (draft.VersionId == Guid.Empty) throw Invalid("派生版本标识无效");
         if (draft.Kind != artifact.Kind) throw Conflict("派生版本类型与产物不一致");
@@ -491,6 +522,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         step.Key,
         step.Kind,
         step.Current.Status,
+        step.DependsOn,
         step.Attempts.Select(x => new NoteDerivedAttemptDto(
             x.RequestId, x.LogId, x.Status, x.ErrorCode, x.ErrorMessage)).ToArray());
 
