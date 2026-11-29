@@ -61,9 +61,10 @@ public sealed class NoteDerivedLongAudioRealDbTests
             .ToListAsync();
         Assert.Single(locked);
 
-        var blocked = await TryUpdateReceiptAsync(database.ConnectionString, receiptId, "tampered");
-        Assert.NotNull(blocked);
-        Assert.Equal(PostgresErrorCodes.LockNotAvailable, blocked!.SqlState);
+        var blocked = await TryUpdateReceiptAsync(database.ConnectionString, receiptId, "tampered",
+            throwOnError: false);
+        Assert.NotNull(blocked.Error);
+        Assert.Equal(PostgresErrorCodes.LockNotAvailable, blocked.Error!.SqlState);
 
         await transaction.CommitAsync();
 
