@@ -2583,6 +2583,228 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     [SkippableFact]
+    public async Task Retry_source_job_cannot_fan_out_to_multiple_depth_one_siblings()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var route = await AddRouteConfigAsync(seed.Owner, seed.ProfileId, "route-fanout-consent");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var sourceJobId = await SeedFailedSliceSourceJobAsync(seed, "batch-fanout-source-" + suffix);
+        var batchId = "batch-fanout-child-" + suffix;
+        var factory = new SyntheticFactory((request, _) =>
+        {
+            if (request.Method == HttpMethod.Post && request.Path == "/v1/files")
+                return Task.FromResult(UploadOk());
+            if (request.Method == HttpMethod.Post && request.Path == "/v1/batches")
+                return Task.FromResult(BatchOk(batchId, total: 1));
+            throw new InvalidOperationException("unexpected synthetic request " + request.Path);
+        });
+        var firstKey = Guid.NewGuid();
+        Guid firstJobId;
+        await using (var db = NewDb(seed.Owner))
+        {
+            var service = NewService(db, seed.Owner, factory, noteAsr: RealNoteAsr(db, seed.Owner));
+            var first = await service.RetryFailedItemsAsync(
+                RetryRequest(seed, route, sourceJobId, firstKey), CancellationToken.None);
+            firstJobId = first.Job.Id;
+            Assert.Equal(1, first.Job.TotalItems);
+        }
+        await using (var db = NewDb(seed.Owner))
+        {
+            var child = await db.NoteAsrBatchJobs.AsNoTracking()
+                .SingleAsync(x => x.OwnerId == seed.Owner && x.RetrySourceJobId == sourceJobId);
+            Assert.Equal(firstJobId, child.Id);
+            Assert.Equal(firstKey, child.TaskId);
+        }
+
+        // A fresh ClientTaskId is not a license for a second paid sibling from the same source.
+        await using (var db = NewDb(seed.Owner))
+        {
+            var service = NewService(db, seed.Owner, factory, noteAsr: RealNoteAsr(db, seed.Owner));
+            var sibling = await Assert.ThrowsAsync<DomainException>(() => service.RetryFailedItemsAsync(
+                RetryRequest(seed, route, sourceJobId, Guid.NewGuid()), CancellationToken.None));
+            Assert.Equal(40901, sibling.ErrorCode);
+            Assert.Contains("禁止创建同源 sibling", sibling.Message, StringComparison.Ordinal);
+        }
+        Assert.Equal(1, factory.UploadCalls);
+        Assert.Equal(1, factory.CreateCalls);
+
+        // The database constraint is the authority, not the service pre-check alone.
+        await using (var db = NewDb(seed.Owner))
+        {
+            db.NoteAsrBatchJobs.Add(new NoteAsrBatchJobEntity
+            {
+                OwnerId = seed.Owner, TaskId = Guid.NewGuid(), RetrySourceJobId = sourceJobId,
+                Model = "mimo-v2.6-pro", BaseUrl = Origin.AbsoluteUri, ProfileRevision = seed.ProfileRevision,
+                CredentialSecret = "synthetic-key", ConsentRef = "consent-1"
+            });
+            var conflict = await Assert.ThrowsAsync<DbUpdateException>(() => db.SaveChangesAsync());
+            Assert.Equal("23505", (conflict.InnerException as Npgsql.PostgresException)?.SqlState);
+        }
+        await using (var db = NewDb(seed.Owner))
+        {
+            Assert.Equal(1, await db.NoteAsrBatchJobs.CountAsync(x =>
+                x.OwnerId == seed.Owner && x.RetrySourceJobId == sourceJobId));
+        }
+        await CleanupAsync(seed.Owner);
+    }
+
+    [SkippableFact]
+    public async Task Concurrent_retry_with_the_same_client_task_waits_and_replays_one_winner()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var route = await AddRouteConfigAsync(seed.Owner, seed.ProfileId, "route-concurrent-retry");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var sourceJobId = await SeedFailedSliceSourceJobAsync(seed, "batch-concurrent-source-" + suffix);
+        var uploadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseUpload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var uploads = 0;
+        var factory = new SyntheticFactory(async (request, ct) =>
+        {
+            if (request.Method == HttpMethod.Post && request.Path == "/v1/files")
+            {
+                if (Interlocked.Increment(ref uploads) == 1)
+                {
+                    uploadStarted.TrySetResult();
+                    await releaseUpload.Task.WaitAsync(ct);
+                }
+                return UploadOk();
+            }
+            if (request.Method == HttpMethod.Post && request.Path == "/v1/batches")
+                return BatchOk("batch-concurrent-child-" + suffix, total: 1);
+            throw new InvalidOperationException("unexpected synthetic request " + request.Path);
+        });
+        var key = Guid.NewGuid();
+
+        async Task<NoteAsrBatchSubmissionResultDto> SubmitAsync()
+        {
+            await using var db = NewDb(seed.Owner);
+            return await NewService(db, seed.Owner, factory, noteAsr: RealNoteAsr(db, seed.Owner))
+                .RetryFailedItemsAsync(RetryRequest(seed, route, sourceJobId, key), CancellationToken.None);
+        }
+
+        var left = SubmitAsync();
+        var right = SubmitAsync();
+        await uploadStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var loserDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (!left.IsCompleted && !right.IsCompleted)
+        {
+            Assert.True(DateTimeOffset.UtcNow < loserDeadline, "the non-winning retry did not return");
+            await Task.Delay(20);
+        }
+        releaseUpload.TrySetResult();
+        var results = await Task.WhenAll(left, right);
+
+        Assert.Single(results.Select(x => x.Job.Id).Distinct());
+        Assert.Equal(1, factory.UploadCalls);
+        Assert.Equal(1, factory.CreateCalls);
+        await using (var db = NewDb(seed.Owner))
+        {
+            Assert.Equal(1, await db.NoteAsrBatchJobs.CountAsync(x =>
+                x.OwnerId == seed.Owner && x.RetrySourceJobId == sourceJobId));
+        }
+        await CleanupAsync(seed.Owner);
+    }
+
+    [SkippableFact]
+    public async Task Existing_retry_child_with_a_stale_lease_is_replayed_without_new_provider_work()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var route = await AddRouteConfigAsync(seed.Owner, seed.ProfileId, "route-stale-retry");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var sourceJobId = await SeedFailedSliceSourceJobAsync(seed, "batch-stale-source-" + suffix);
+        var factory = new SyntheticFactory((request, _) =>
+        {
+            if (request.Method == HttpMethod.Post && request.Path == "/v1/files")
+                return Task.FromResult(UploadOk());
+            if (request.Method == HttpMethod.Post && request.Path == "/v1/batches")
+                return Task.FromResult(BatchOk("batch-stale-child-" + suffix, total: 1));
+            throw new InvalidOperationException("unexpected synthetic request " + request.Path);
+        });
+        var key = Guid.NewGuid();
+        Guid childJobId;
+        await using (var db = NewDb(seed.Owner))
+        {
+            var result = await NewService(db, seed.Owner, factory, noteAsr: RealNoteAsr(db, seed.Owner))
+                .RetryFailedItemsAsync(RetryRequest(seed, route, sourceJobId, key), CancellationToken.None);
+            childJobId = result.Job.Id;
+        }
+
+        var stalePolledAt = DateTimeOffset.UtcNow.AddDays(-1);
+        Guid connectionId;
+        await using (var db = NewDb(seed.Owner))
+        {
+            var child = await db.NoteAsrBatchJobs.SingleAsync(x => x.Id == childJobId);
+            child.LastPolledAt = stalePolledAt;
+            connectionId = await db.AiModelProfiles.AsNoTracking()
+                .Where(x => x.Id == seed.ProfileId)
+                .Select(x => x.ProviderConnectionId!.Value)
+                .SingleAsync();
+            db.AiUsageLimitLeases.Add(new AiUsageLimitLeaseEntity
+            {
+                ConnectionId = connectionId, RequestKey = "stale-retry-" + suffix,
+                Purpose = NoteAsrBatchService.AuditPurpose,
+                CreatedAt = DateTimeOffset.UtcNow.AddHours(-2),
+                ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1)
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var noProvider = new SyntheticFactory((_, _) =>
+            throw new InvalidOperationException("replay must not call the provider"));
+        await using (var db = NewDb(seed.Owner))
+        {
+            var replay = await NewService(db, seed.Owner, noProvider, noteAsr: RealNoteAsr(db, seed.Owner))
+                .RetryFailedItemsAsync(RetryRequest(seed, route, sourceJobId, key), CancellationToken.None);
+            Assert.Equal(childJobId, replay.Job.Id);
+        }
+        Assert.Empty(noProvider.Requests);
+        Assert.Equal(1, factory.UploadCalls);
+        Assert.Equal(1, factory.CreateCalls);
+        await using (var db = NewDb(seed.Owner))
+        {
+            Assert.Equal(stalePolledAt, await db.NoteAsrBatchJobs.Where(x => x.Id == childJobId)
+                .Select(x => x.LastPolledAt).SingleAsync());
+            Assert.Equal(1, await db.NoteAsrBatchJobs.CountAsync(x =>
+                x.OwnerId == seed.Owner && x.RetrySourceJobId == sourceJobId));
+        }
+        await CleanupAsync(seed.Owner);
+    }
+
+    [SkippableFact]
+    public async Task Legacy_source_audit_without_retry_depth_is_treated_as_depth_zero()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var route = await AddRouteConfigAsync(seed.Owner, seed.ProfileId, "route-legacy-depth");
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var sourceJobId = await SeedFailedSliceSourceJobAsync(seed, "batch-legacy-depth-source-" + suffix,
+            """{"providerAttempted":true}""");
+        var factory = new SyntheticFactory((request, _) =>
+        {
+            if (request.Method == HttpMethod.Post && request.Path == "/v1/files")
+                return Task.FromResult(UploadOk());
+            if (request.Method == HttpMethod.Post && request.Path == "/v1/batches")
+                return Task.FromResult(BatchOk("batch-legacy-depth-child-" + suffix, total: 1));
+            throw new InvalidOperationException("unexpected synthetic request " + request.Path);
+        });
+        await using (var db = NewDb(seed.Owner))
+        {
+            var result = await NewService(db, seed.Owner, factory, noteAsr: RealNoteAsr(db, seed.Owner))
+                .RetryFailedItemsAsync(RetryRequest(seed, route, sourceJobId, Guid.NewGuid()),
+                    CancellationToken.None);
+            var audit = await db.AiRequestLogs.AsNoTracking().SingleAsync(x =>
+                x.UserId == seed.Owner && x.ClientRequestId == result.Job.Id &&
+                x.Purpose == NoteAsrBatchService.AuditPurpose);
+            using var metadata = JsonDocument.Parse(audit.MetadataJson);
+            Assert.Equal(1, metadata.RootElement.GetProperty("batchRetryDepth").GetInt32());
+        }
+        await CleanupAsync(seed.Owner);
+    }
+
+    [SkippableFact]
     public async Task Partial_batch_usage_stays_known_and_failed_items_can_retry_under_the_limit()
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
@@ -2917,6 +3139,53 @@ public sealed class NoteAsrBatchPersistenceTests
 
     private static string BatchResultJson(params string[] customIds) =>
         JsonSerializer.Serialize(MimoBatchResultParser.Reconcile(customIds, SuccessJsonl(customIds)), BatchJson);
+
+    private static async Task<Guid> SeedFailedSliceSourceJobAsync(Seeded seed, string batchId,
+        string auditMetadata = """{"providerAttempted":true,"batchRetryDepth":0}""")
+    {
+        await using var db = NewDb(seed.Owner);
+        var profile = await db.AiModelProfiles.AsNoTracking().SingleAsync(x => x.Id == seed.ProfileId);
+        var now = DateTimeOffset.UtcNow;
+        var job = new NoteAsrBatchJobEntity
+        {
+            OwnerId = seed.Owner, TaskId = seed.TaskId, AttemptId = seed.AttemptId,
+            Status = "Completed", StatusRaw = "completed", BatchId = batchId, InputFileId = "file-source-1",
+            Model = profile.Model, BaseUrl = Origin.AbsoluteUri, ProfileRevision = seed.ProfileRevision,
+            CredentialSecret = "synthetic-key", ConsentRef = "consent-1",
+            ExpectedCustomIdsJson = JsonSerializer.Serialize(new[] { "seg-0", "seg-1" }),
+            TotalItems = 2, CompletedItems = 1, FailedItems = 1,
+            ResultJson = BatchResultJson("seg-0", "seg-1"), OutputImportedAt = now.AddMinutes(-1),
+            CreatedAt = now.AddMinutes(-10), UpdatedAt = now.AddMinutes(-1)
+        };
+        var audit = new AiRequestLogEntity
+        {
+            UserId = seed.Owner, ClientRequestId = job.Id, ProviderConnectionId = profile.ProviderConnectionId,
+            ModelProfileId = profile.Id, ModelProfileName = profile.Name, ModelRevision = profile.Revision,
+            ModelEndpoint = Origin.AbsoluteUri, Module = "notes", Purpose = NoteAsrBatchService.AuditPurpose,
+            SourceObjectType = "note-asr-batch", SourceObjectId = job.Id.ToString("D"),
+            Provider = MimoMultimodalPreset.PresetId, Model = profile.Model,
+            CorrelationId = Guid.NewGuid().ToString("N"), Status = "succeeded", AttemptNumber = 1,
+            MaxAttempts = 1, StartedAt = now.AddMinutes(-10), InitiatedAt = now.AddMinutes(-10),
+            FinishedAt = now.AddMinutes(-1), TotalTokens = 12, MetadataJson = auditMetadata
+        };
+        db.NoteAsrBatchJobs.Add(job);
+        db.AiRequestLogs.Add(audit);
+        await db.SaveChangesAsync();
+
+        // Only seg-0 succeeded in the source attempt; seg-1 is the retry slice.
+        var evidence = new NoteAsrEvidenceService(db, Tasks(seed.Owner), new FixedUser(seed.Owner));
+        await evidence.WriteForPersistedOwnerAsync(seed.Owner, seed.AttemptId, 0, "batch", batchId,
+            "0-1 | A: source success", null, false, CancellationToken.None);
+        return job.Id;
+    }
+
+    private static RetryFailedNoteAsrBatchRequest RetryRequest(Seeded seed, NoteAsrRouteConfigDto route,
+        Guid sourceJobId, Guid clientTaskId, string reason = "retry failed slice") =>
+        new(clientTaskId, sourceJobId, seed.Owner,
+            new NoteAsrReprocessRoute(NoteAsrRoute.CloudMultimodal, route.Revision, route.ConsentVersion,
+                NoteAsrExecutionMode.Batch, true, true),
+            new NoteAsrBatchTarget(seed.ProfileId, seed.ProfileRevision, "consent-1", true, true),
+            new NoteAsrReprocessReason(NoteAsrReprocessReasonKind.Quality, reason));
 
     private static async Task<Guid> SeedTerminalAuditJobAsync(Seeded seed, string providerId,
         DateTimeOffset outputImportedAt, string auditStatus = "running")

@@ -362,6 +362,10 @@ public class PimDbContext : DbContext
         {
             e.Property(x => x.Revision).IsConcurrencyToken();
             e.HasIndex(x => new { x.OwnerId, x.TaskId }).IsUnique();
+            // A failed-slice retry is one durable child per source job. The client task id is
+            // only the replay key for that child; it must never widen the retry fan-out.
+            e.HasIndex(x => new { x.OwnerId, x.RetrySourceJobId }).IsUnique()
+                .HasFilter("\"retry_source_job_id\" IS NOT NULL");
             e.HasIndex(x => new { x.OwnerId, x.Status, x.UpdatedAt });
             e.HasIndex(x => x.BatchId).IsUnique().HasFilter("\"batch_id\" IS NOT NULL");
         });

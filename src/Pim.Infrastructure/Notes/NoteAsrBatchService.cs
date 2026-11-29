@@ -49,11 +49,12 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             x => x.Id == attemptId && x.OwnerId == owner, ct)
             ?? throw new DomainException(40401, "Batch attempt 不存在");
         return await StartCoreAsync(request, jsonl, length, filename,
-            ExpectedCustomIds(attempt.ExpectedSegments), 0, ct);
+            ExpectedCustomIds(attempt.ExpectedSegments), 0, null, ct);
     }
 
     private async Task<NoteAsrBatchJobDto> StartCoreAsync(StartNoteAsrBatchRequest request, Stream jsonl,
-        long length, string filename, string[] expectedCustomIds, int retryDepth, CancellationToken ct)
+        long length, string filename, string[] expectedCustomIds, int retryDepth, Guid? retrySourceJobId,
+        CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
         RequireAudioCapability();
@@ -130,7 +131,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             {
                 job.TaskId = request.TaskId;
                 job.AttemptId = attempt.Id;
-            }, retryDepth, ct);
+            }, retryDepth, retrySourceJobId, ct);
     }
 
     /// <summary>
@@ -156,7 +157,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             var prepared = await PreparedExistingBatchTaskAsync(owner, source, request.Route, request.Target, ct);
             return await SubmitGeneratedAsync(owner, prepared, request.Route.ExpectedConsentVersion,
                 request.Target.CompletionWindow, "initial", request.SourceTaskId,
-                Enumerable.Range(0, prepared.State.Steps.Count).ToArray(), request.Reason, 0, ct);
+                Enumerable.Range(0, prepared.State.Steps.Count).ToArray(), request.Reason, 0, null, ct);
         }
         if (!await ChildTaskExistsAsync(owner, request.ClientTaskId, ct))
         {
@@ -174,7 +175,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         return await SubmitGeneratedAsync(owner, child, request.Route.ExpectedConsentVersion,
             request.Target.CompletionWindow, "full", request.SourceTaskId,
             Enumerable.Range(0, child.State.Steps.Count).ToArray(),
-            request.Reason, 0, ct);
+            request.Reason, 0, null, ct);
     }
 
     /// <summary>
@@ -199,6 +200,13 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             throw new DomainException(40901, "原 Batch 尚未完成失败项导入，不能重试");
         if (sourceJob.Status == "Completed" && sourceJob.FailedItems is 0 && sourceJob.LastErrorCode is null)
             throw new DomainException(40901, "原 Batch 已完整成功，禁止重复付费提交");
+        // The durable child job, not a client-chosen key or a time-based lease, is the fan-out
+        // authority. The same key replays that child; a different key cannot create a sibling.
+        // Legacy rows created before retry_source_job_id existed stay null and cannot be
+        // retroactively deduplicated, which is the explicit upgrade boundary.
+        var existingRetry = await ExistingRetryJobAsync(owner, sourceJob.Id, ct);
+        if (existingRetry is not null)
+            return await ReplayExistingRetryAsync(owner, sourceJob, existingRetry, request.ClientTaskId, ct);
         // Failed-slice retries are a bounded, auditable path. Every child submission carries the
         // depth in its own audit metadata, so a chain cannot grow without limit. The Token rule is
         // still enforced by SubmitFrozenAsync before any upload/create.
@@ -227,9 +235,41 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             throw new DomainException(40901, "原 Batch 没有失败或缺失的分片，禁止重复付费提交");
         var child = await EnsureChildTaskAsync(owner, sourceTask, request.ClientTaskId, request.Route,
             request.Target, request.Reason, preservePlan: true, ct);
+        // Close the race between the pre-check and child creation without doing any inherited
+        // evidence or provider work for a losing sibling.
+        existingRetry = await ExistingRetryJobAsync(owner, sourceJob.Id, ct);
+        if (existingRetry is not null)
+            return await ReplayExistingRetryAsync(owner, sourceJob, existingRetry, request.ClientTaskId, ct);
         return await SubmitGeneratedAsync(owner, child, request.Route.ExpectedConsentVersion,
             request.Target.CompletionWindow, "failed_missing", sourceJob.TaskId, retryIndexes,
-            request.Reason, retryDepth + 1, ct);
+            request.Reason, retryDepth + 1, sourceJob.Id, ct);
+    }
+
+    private Task<NoteAsrBatchJobEntity?> ExistingRetryJobAsync(Guid owner, Guid sourceJobId,
+        CancellationToken ct) =>
+        db.NoteAsrBatchJobs.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.OwnerId == owner && x.RetrySourceJobId == sourceJobId, ct);
+
+    private async Task<NoteAsrBatchSubmissionResultDto> ReplayExistingRetryAsync(Guid owner,
+        NoteAsrBatchJobEntity sourceJob, NoteAsrBatchJobEntity retryJob, Guid clientTaskId,
+        CancellationToken ct)
+    {
+        if (retryJob.TaskId != clientTaskId)
+            throw new DomainException(40901,
+                "该原 Batch 已有失败分片重试任务；请使用原 ClientTaskId 回放，禁止创建同源 sibling");
+        NoteAsrState retryState;
+        try
+        {
+            retryState = await tasks.ReadAsync(owner, retryJob.TaskId, ct);
+        }
+        catch (DomainException error) when (error.ErrorCode == 40401)
+        {
+            throw new DomainException(40901,
+                "该原 Batch 的重试子任务已缺失；请人工核对，禁止创建同源 sibling");
+        }
+        await SyncAuditFromJobAsync(retryJob, ct);
+        return new NoteAsrBatchSubmissionResultDto(Describe(retryJob), NoteAsrTaskStore.Describe(retryState),
+            sourceJob.TaskId, "failed_missing");
     }
 
     private sealed record PreparedChild(NoteAsrState State, NoteAsrAttemptEntity Attempt);
@@ -348,7 +388,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
 
     private async Task<NoteAsrBatchSubmissionResultDto> SubmitGeneratedAsync(Guid owner, PreparedChild child,
         string consentRef, string completionWindow, string scope, Guid parentTaskId, int[] retryIndexes,
-        NoteAsrReprocessReason reason, int retryDepth, CancellationToken ct)
+        NoteAsrReprocessReason reason, int retryDepth, Guid? retrySourceJobId, CancellationToken ct)
     {
         var attempt = child.Attempt;
         if (attempt.ModelId is not { } modelId || attempt.ModelRevision is not { } modelRevision)
@@ -364,7 +404,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             consentRef, true, completionWindow);
         using var budget = new CancellationTokenSource(PersistenceBudget);
         var job = await StartCoreAsync(request, generated.Content, generated.Length,
-            $"pim-{scope}.jsonl", generated.CustomIds, retryDepth, budget.Token);
+            $"pim-{scope}.jsonl", generated.CustomIds, retryDepth, retrySourceJobId, budget.Token);
         var completed = await tasks.ReadAsync(owner, child.State.Request.TaskId, ct);
         return new(job, NoteAsrTaskStore.Describe(completed), parentTaskId, scope);
     }
@@ -454,7 +494,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         NoteAsrState state, NoteMaterialVersionDto material, AiModelProfileEntity profile, Uri baseUri,
         string apiKey, MimoBatchIntent intent, NoteAsrBatchJsonl input, string filename,
         StartNoteAsrBatchRequest request,
-        Action<NoteAsrBatchJobEntity> bind, int retryDepth, CancellationToken ct)
+        Action<NoteAsrBatchJobEntity> bind, int retryDepth, Guid? retrySourceJobId, CancellationToken ct)
     {
         if (db.Database.CurrentTransaction is not null)
             throw new InvalidOperationException("Batch submit must own its durable placeholder transaction");
@@ -474,6 +514,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 Model = profile.Model, BaseUrl = baseUri.AbsoluteUri, ProfileRevision = profile.Revision,
                 CredentialSecret = secrets.Protect(apiKey), ConsentRef = request.ConsentRef,
                 CompletionWindow = request.CompletionWindow,
+                RetrySourceJobId = retrySourceJobId,
                 ExpectedCustomIdsJson = JsonSerializer.Serialize(input.CustomIds),
                 TotalItems = input.CustomIds.Length
             };
@@ -522,6 +563,10 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 var audit = NewAuditRow(owner, jobId, auditCorrelation, attempt, profile, baseUri,
                     input, filename, request, auditStarted, retryDepth);
                 await using var tx = await db.Database.BeginTransactionAsync(ct);
+                // The database lock serializes concurrent submissions of the same attempt. The
+                // winner commits its job before the loser reads it, so the loser waits and replays
+                // instead of racing into a "claimed but no job yet" dead end.
+                await AcquireSubmissionLockAsync(owner, attempt.Id, ct);
                 var claimedAt = DateTimeOffset.UtcNow;
                 var won = await db.NoteAsrAttempts
                     .Where(x => x.Id == attempt.Id && x.OwnerId == owner && x.TaskId == request.TaskId &&
@@ -537,11 +582,9 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 if (won == 0)
                 {
                     await tx.RollbackAsync(ct);
-                    var winner = await db.NoteAsrBatchJobs.AsNoTracking()
-                        .Where(x => x.OwnerId == owner && x.TaskId == attempt.TaskId && x.AttemptId == attempt.Id)
-                        .OrderByDescending(x => x.CreatedAt).ThenBy(x => x.Id).FirstOrDefaultAsync(ct);
+                    var winner = await SubmissionWinnerAsync(owner, candidate, ct);
                     if (winner is not null)
-                        return new FrozenSubmission(winner, false);
+                        return ReplaySubmission(winner, candidate);
                     throw new DomainException(40901, "Batch attempt 已被并发操作占用，请刷新原记录");
                 }
 
@@ -558,12 +601,9 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                     await tx.RollbackAsync(CancellationToken.None);
                     db.Entry(candidate).State = EntityState.Detached;
                     db.Entry(audit).State = EntityState.Detached;
-                    var winner = await db.NoteAsrBatchJobs.AsNoTracking()
-                        .Where(x => x.OwnerId == owner && x.TaskId == attempt.TaskId && x.AttemptId == attempt.Id)
-                        .OrderByDescending(x => x.CreatedAt).ThenBy(x => x.Id)
-                        .FirstOrDefaultAsync(CancellationToken.None);
+                    var winner = await SubmissionWinnerAsync(owner, candidate, CancellationToken.None);
                     if (winner is not null)
-                        return new FrozenSubmission(winner, false);
+                        return ReplaySubmission(winner, candidate);
                     throw;
                 }
             });
@@ -687,6 +727,35 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
     }
 
     private sealed record FrozenSubmission(NoteAsrBatchJobEntity Job, bool Created);
+
+    private async Task AcquireSubmissionLockAsync(Guid owner, Guid attemptId, CancellationToken ct)
+    {
+        if (!db.Database.IsNpgsql()) return;
+        await db.Database.ExecuteSqlRawAsync(
+            "SELECT pg_advisory_xact_lock(hashtextextended({0}, 0))",
+            new object[] { $"note-asr-batch-submit:{owner:D}:{attemptId:D}" }, ct);
+    }
+
+    private async Task<NoteAsrBatchJobEntity?> SubmissionWinnerAsync(Guid owner,
+        NoteAsrBatchJobEntity candidate, CancellationToken ct)
+    {
+        var retrySourceJobId = candidate.RetrySourceJobId;
+        return await db.NoteAsrBatchJobs.AsNoTracking()
+            .Where(x => x.OwnerId == owner &&
+                        (x.TaskId == candidate.TaskId && x.AttemptId == candidate.AttemptId ||
+                         retrySourceJobId != null && x.RetrySourceJobId == retrySourceJobId))
+            .OrderByDescending(x => x.CreatedAt).ThenBy(x => x.Id)
+            .FirstOrDefaultAsync(ct);
+    }
+
+    private static FrozenSubmission ReplaySubmission(NoteAsrBatchJobEntity winner,
+        NoteAsrBatchJobEntity candidate)
+    {
+        if (candidate.RetrySourceJobId is not null && winner.TaskId != candidate.TaskId)
+            throw new DomainException(40901,
+                "该原 Batch 已有失败分片重试任务；请使用原 ClientTaskId 回放，禁止创建同源 sibling");
+        return new FrozenSubmission(winner, false);
+    }
 
     private AiRequestLogEntity NewAuditRow(Guid owner, Guid jobId, string correlation,
         NoteAsrAttemptEntity attempt, AiModelProfileEntity profile, Uri baseUri, NoteAsrBatchJsonl input,
