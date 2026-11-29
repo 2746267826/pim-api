@@ -613,6 +613,18 @@ try {
     let failNext = true
     const completeRequests = []
     await retryPage.route('**/api/v1/native-notes/versions/*/complete', async (route) => {
+      const requestUrl = route.request().url()
+      if (!isAllowedBrowserRequest(requestUrl, BASE)) {
+        const parsed = parseUrl(requestUrl)
+        blockedRequests.push({
+          method: route.request().method(),
+          origin: parsed?.origin ?? '(invalid)',
+          path: parsed?.pathname ?? '(invalid)',
+          resourceType: route.request().resourceType(),
+        })
+        await route.abort('blockedbyclient')
+        return
+      }
       const body = route.request().postData() ?? ''
       completeRequests.push({
         method: route.request().method(),
