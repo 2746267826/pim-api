@@ -20,6 +20,13 @@ import type { PromoteVersionOutcome } from './note-version-panel'
 import { uploadMaterialBundle, type MaterialUploadProgress } from './upload-engine'
 import { InkCanvasEditor } from './ink-canvas-editor'
 import { exportAndroidNotePackage } from './material-package'
+import {
+  firstNoteSearchTermPosition,
+  noteSearchFieldLabel,
+  noteSearchTextMatches,
+  type NoteSearchTarget,
+  type NoteSearchTargetStatus,
+} from '@/features/search/note-result-target'
 import { useUnsavedDraft } from '@/lib/unsaved-drafts'
 import { noteDraftRegistrations } from './note-draft-protection'
 import {
@@ -59,6 +66,8 @@ export interface NoteEditorPaneProps {
   showVersionDetails: boolean
   versionId?: string
   seed?: NoteEditorSeed
+  searchTarget?: NoteSearchTarget | null
+  onSearchTargetStatus?: (status: NoteSearchTargetStatus) => void
   onDirtyChange?: (dirty: boolean) => void
   onSaved: (upload: NoteMaterialUpload) => void
   promoteInFlight: boolean
@@ -81,6 +90,8 @@ interface LoadedEditorProps {
   preservedFiles?: ParsedNoteMaterial['manifestFiles']
   sourceInputJson?: string
   legacyNotice?: string
+  searchTarget?: NoteSearchTarget | null
+  onSearchTargetStatus?: (status: NoteSearchTargetStatus) => void
   serverBinding: string
   api: NativeNotesClient
   showVersionDetails: boolean
@@ -118,6 +129,8 @@ export function NoteEditorPane({
   showVersionDetails,
   versionId,
   seed,
+  searchTarget,
+  onSearchTargetStatus,
   onDirtyChange,
   onSaved,
   promoteInFlight,
@@ -183,6 +196,8 @@ export function NoteEditorPane({
       baseVersionId={null}
       isCurrent
       legacyNotice={seed.legacyNotice}
+      searchTarget={searchTarget}
+      onSearchTargetStatus={onSearchTargetStatus}
       serverBinding={serverBinding}
       api={api}
       showVersionDetails={showVersionDetails}
@@ -256,6 +271,8 @@ export function NoteEditorPane({
       preservedRecordings={parsed.recordingEntries}
       preservedFiles={parsed.manifestFiles}
       sourceInputJson={parsed.sourceInputJson}
+      searchTarget={searchTarget}
+      onSearchTargetStatus={onSearchTargetStatus}
       serverBinding={serverBinding}
       api={api}
       showVersionDetails={showVersionDetails}
@@ -377,6 +394,8 @@ function LoadedEditor({
   preservedFiles = [],
   sourceInputJson,
   legacyNotice,
+  searchTarget,
+  onSearchTargetStatus,
   serverBinding,
   api,
   showVersionDetails,
@@ -426,6 +445,83 @@ function LoadedEditor({
   useEffect(() => {
     editableRef.current = editable
   }, [editable])
+  const titleRef = useRef<HTMLInputElement>(null)
+  const blockRefs = useRef(new Map<string, HTMLTextAreaElement>())
+  const targetNoticeRef = useRef<HTMLDivElement>(null)
+  const [targetStatus, setTargetStatus] = useState<NoteSearchTargetStatus>('idle')
+
+  useEffect(() => {
+    if (!searchTarget) {
+      setTargetStatus('idle')
+      onSearchTargetStatus?.('idle')
+      return
+    }
+    const field = searchTarget.field
+    const focusElement = (element: HTMLElement | null | undefined) => {
+      if (!element) return false
+      element.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+      element.focus({ preventScroll: true })
+      return true
+    }
+    const locate = () => {
+      if (field === 'title') {
+        const element = titleRef.current
+        const found = element && noteSearchTextMatches(
+          element.value,
+          searchTarget.query,
+        )
+          ? focusElement(element)
+          : false
+        setTargetStatus(found ? 'found' : 'missing')
+        onSearchTargetStatus?.(found ? 'found' : 'missing')
+        if (found && element) {
+          const term = firstNoteSearchTermPosition(element.value, searchTarget.query)
+          if (term) element.setSelectionRange(term.at, term.at + term.term.length)
+        } else {
+          targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+        }
+        return
+      }
+      if (field === 'body') {
+        const targetIndex = searchTarget.index
+        if (targetIndex === null) {
+          targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+          setTargetStatus('missing')
+          onSearchTargetStatus?.('missing')
+          return
+        }
+        const rawBlock = initialBlocks[targetIndex - 1]
+        const block = rawBlock?.kind === 'markdown' ? rawBlock : null
+        const element = block ? blockRefs.current.get(block.id) : null
+        const found = element && noteSearchTextMatches(
+          element.value,
+          searchTarget.query,
+        )
+          ? focusElement(element)
+          : false
+        setTargetStatus(found ? 'found' : 'missing')
+        onSearchTargetStatus?.(found ? 'found' : 'missing')
+        if (found && element) {
+          const term = firstNoteSearchTermPosition(element.value, searchTarget.query)
+          if (term) element.setSelectionRange(term.at, term.at + term.term.length)
+          targetNoticeRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+        } else {
+          targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+        }
+        return
+      }
+      targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+      setTargetStatus('elsewhere')
+      onSearchTargetStatus?.('elsewhere')
+    }
+    const frame = window.requestAnimationFrame
+      ? window.requestAnimationFrame(locate)
+      : window.setTimeout(locate, 0)
+    return () => {
+      if (window.cancelAnimationFrame) window.cancelAnimationFrame(frame)
+      else window.clearTimeout(frame)
+    }
+  }, [initialBlocks, initialTitle, onSearchTargetStatus, searchTarget])
   useLayoutEffect(() => {
     draftSnapshotRef.current = { title, blocks, baseVersionId }
   }, [baseVersionId, blocks, title])
@@ -923,6 +1019,25 @@ function LoadedEditor({
         </div>
       </InlineAlert>}
       {lockedReason && <InlineAlert tone={!isCurrent ? 'warn' : 'info'}>{lockedReason}</InlineAlert>}
+      {searchTarget && (
+        <div
+          ref={targetNoticeRef}
+          role="status"
+          aria-label="全文搜索定位"
+          tabIndex={-1}
+          className="rounded-ctl border border-info-border bg-info-soft px-3 py-2 text-xs leading-5 text-text-2 outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          全文搜索命中：{noteSearchFieldLabel(searchTarget.field)}
+          {searchTarget.index ? ` · 第 ${searchTarget.index} 块` : ''}。
+          {targetStatus === 'missing'
+            ? ' 当前内容未找到该搜索词，或命中位置已过期；未执行定位，请按关键词核对。'
+            : targetStatus === 'elsewhere'
+              ? ' 该内容不在当前正文编辑区展示，已保留命中来源，请到对应处理页面查看。'
+              : targetStatus === 'found'
+                ? ' 已定位到命中位置。'
+                : ' 正在核对命中位置…'}
+        </div>
+      )}
       {showVersionDetails && (
         <section className="rounded-ctl border border-border bg-surface p-3" aria-labelledby="note-save-identity">
           <div className="flex flex-wrap items-center gap-2">
@@ -947,7 +1062,7 @@ function LoadedEditor({
       )}
       <div>
         <Label htmlFor="native-note-title">笔记标题</Label>
-        <Input id="native-note-title" aria-label="笔记标题" className="mt-1" maxLength={500} value={title}
+        <Input ref={titleRef} id="native-note-title" aria-label="笔记标题" className="mt-1" maxLength={500} value={title}
           disabled={!editable} onChange={(event) => {
             setTitle(event.target.value)
             setTextDirty(true)
@@ -986,7 +1101,10 @@ function LoadedEditor({
               <Label htmlFor={`native-note-block-${block.id}`}>正文块 {index + 1}</Label>
               <span className="text-[11px] text-text-4">Markdown · {block.text.length.toLocaleString()} 字符</span>
             </div>
-            <Textarea id={`native-note-block-${block.id}`} aria-label={`正文块 ${index + 1}`} className="min-h-64 font-sans text-sm leading-6"
+            <Textarea ref={(element) => {
+              if (element) blockRefs.current.set(block.id, element)
+              else blockRefs.current.delete(block.id)
+            }} id={`native-note-block-${block.id}`} aria-label={`正文块 ${index + 1}`} className="min-h-64 font-sans text-sm leading-6"
               value={block.text} disabled={!editable} onChange={(event) => editMarkdown(block.id, event.target.value)} />
           </div>
           : <MaterialImageBlock key={block.id} block={block} index={index} showTechnicalDetails={showVersionDetails} editable={editable && !('sha256' in block)}

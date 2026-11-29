@@ -62,7 +62,7 @@ describe('useGlobalSearch identity fence', () => {
       return useGlobalSearch(params, identity)
     }, { wrapper })
 
-    await waitFor(() => expect(hook.result.current.data?.query).toBe('账号 A'))
+    await waitFor(() => expect(hook.result.current.data?.pages[0]?.query).toBe('账号 A'))
     authState.userId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
     hook.rerender()
 
@@ -70,8 +70,27 @@ describe('useGlobalSearch identity fence', () => {
     expect(hook.result.current.data).toBeUndefined()
 
     resolveSecond(result('账号 B'))
-    await waitFor(() => expect(hook.result.current.data?.query).toBe('账号 B'))
+    await waitFor(() => expect(hook.result.current.data?.pages[0]?.query).toBe('账号 B'))
     expect(client.getQueryCache().findAll({ queryKey: ['search', 'global'] }))
       .toHaveLength(2)
+  })
+
+  it('starts from server page 1 even when the URL restores a deeper page', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    )
+    searchApiMock.query.mockResolvedValue(result('第一页'))
+
+    const hook = renderHook(() => {
+      const identity = useSearchIdentity()
+      return useGlobalSearch({ ...params, page: 3 }, identity)
+    }, { wrapper })
+
+    await waitFor(() => expect(hook.result.current.data?.pages[0]?.query).toBe('第一页'))
+    expect(searchApiMock.query).toHaveBeenCalledWith(
+      expect.objectContaining({ page: 1 }),
+      expect.anything(),
+    )
   })
 })
