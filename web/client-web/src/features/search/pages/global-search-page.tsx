@@ -159,6 +159,42 @@ function mergePages(
   return { groups: order.map((domain) => groups.get(domain)!), failurePages }
 }
 
+function mergeRetryPageGroups(
+  cachedGroups: readonly SearchGroup[],
+  freshGroups: readonly SearchGroup[],
+): SearchGroup[] {
+  const cachedByDomain = new Map(cachedGroups.map((group) => [group.domain, group]))
+  const freshByDomain = new Map(freshGroups.map((group) => [group.domain, group]))
+  const domains = [
+    ...cachedGroups.map((group) => group.domain),
+    ...freshGroups
+      .map((group) => group.domain)
+      .filter((domain) => !cachedByDomain.has(domain)),
+  ]
+  return domains.map((domain) => {
+    const cached = cachedByDomain.get(domain)
+    const fresh = freshByDomain.get(domain)
+    if (!cached) return fresh!
+    if (!fresh) return cached
+
+    const identities = new Set(cached.items.map(itemIdentity))
+    const items = [...cached.items]
+    for (const item of fresh.items) {
+      const identity = itemIdentity(item)
+      if (identities.has(identity)) continue
+      identities.add(identity)
+      items.push(item)
+    }
+    return {
+      ...cached,
+      label: fresh.label,
+      totalCount: fresh.failure ? cached.totalCount : fresh.totalCount,
+      items,
+      failure: fresh.failure,
+    }
+  })
+}
+
 function fieldLocationLabel(label: string, index: number | null | undefined): string {
   return index && index > 0 ? `${label} · 第 ${index} 块` : label
 }
@@ -409,25 +445,32 @@ export function GlobalSearchPage() {
         })
         return
       }
-      setRetryPages((current) => ({ ...current, [`${domain}:${retryPage}`]: group }))
+      const queryKey = searchKeys.global(identity.ownerId, identity.serverBinding, searchParams)
+      const cached = queryClient.getQueryData<InfiniteData<GlobalSearchResult>>(queryKey)
+      const cachedPage = cached?.pages.find((loaded) => loaded.page === retryPage)
+      const mergedRetryGroups = mergeRetryPageGroups(cachedPage?.groups ?? [], result.groups)
+      setRetryPages((current) => {
+        const next = { ...current }
+        for (const mergedGroup of mergedRetryGroups) {
+          next[`${mergedGroup.domain}:${retryPage}`] = mergedGroup
+        }
+        return next
+      })
       // The API only counts healthy domains, so a recovered domain can turn a
       // collapsed totalPages back into additional pages. Fold the recovered total
       // into the infinite cache so hasNextPage reflects the real result window.
       const pageSize = searchParams.pageSize ?? PAGE_SIZE
       queryClient.setQueryData<InfiniteData<GlobalSearchResult>>(
-        searchKeys.global(identity.ownerId, identity.serverBinding, searchParams),
+        queryKey,
         (current) => {
           if (!current) return current
-          const recoveredTotal = group.totalCount
           const pagesWithTotals = current.pages.map((loaded) => {
             if (loaded.page !== retryPage) return loaded
-            const previousTotal = loaded.groups
-              .find((item) => item.domain === domain)?.totalCount ?? 0
+            const groups = mergeRetryPageGroups(loaded.groups, result.groups)
             return {
               ...loaded,
-              groups: loaded.groups.map((item) =>
-                item.domain === domain ? group : item),
-              totalCount: loaded.totalCount - previousTotal + recoveredTotal,
+              groups,
+              totalCount: groups.reduce((sum, item) => sum + item.totalCount, 0),
             }
           })
           const totalCount = Math.max(

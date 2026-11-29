@@ -313,6 +313,82 @@ describe('GlobalSearchPage', () => {
     })
   })
 
+  it('recovers healthy domains on a failed global page when retrying one domain', async () => {
+    const firstPageNotes = Array.from({ length: 20 }, (_, index) =>
+      result(
+        'note',
+        `44444444-4444-4444-8444-${String(index).padStart(12, '0')}`,
+        `第一页笔记 ${index}`,
+        `/native-notes?note=44444444-4444-4444-8444-${String(index).padStart(12, '0')}`,
+      ))
+    const secondPageNotes = Array.from({ length: 5 }, (_, index) =>
+      result(
+        'note',
+        `55555555-5555-4555-8555-${String(index).padStart(12, '0')}`,
+        `第二页笔记 ${index}`,
+        `/native-notes?note=55555555-5555-4555-8555-${String(index).padStart(12, '0')}`,
+      ))
+    const first = {
+      ...response([
+        group('note', '笔记', firstPageNotes, 25),
+        group('task', '任务', [], 1),
+        group('event', '日程', [], 1),
+      ], 1, 2),
+      totalCount: 27,
+    }
+    const secondFailed = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 0,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '笔记服务暂时不可用',
+            correlationId: 'corr-cross-domain-page2',
+            retryable: true,
+          },
+        },
+        group('task', '任务', [], 1),
+        group('event', '日程', [], 1),
+      ], 2, 1),
+      totalCount: 2,
+    }
+    const secondRecovered = response([
+      group('note', '笔记', secondPageNotes, 25),
+      group('task', '任务', [result('task', TASK_ID, '第二页任务', `/tasks?task=${TASK_ID}`)], 1),
+      group('event', '日程', [result('event', EVENT_ID, '第二页日程', `/calendar?event=${EVENT_ID}`)], 1),
+    ], 2, 2)
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(secondFailed)
+      .mockResolvedValueOnce(secondRecovered)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6')
+
+    expect(await screen.findByText('第一页笔记 0')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
+    expect(screen.getByText('已加载 20 / 27 条')).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+
+    expect(await screen.findByText('第二页笔记 0')).toBeTruthy()
+    expect(screen.getByText('第二页任务')).toBeTruthy()
+    expect(screen.getByText('第二页日程')).toBeTruthy()
+    expect(screen.getByText('已加载 27 / 27 条')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
+      .toEqual([1, 2, 2])
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({
+      q: '研究',
+      scope: 'all',
+      page: 2,
+      pageSize: 20,
+    })
+  })
+
   it('does not report every domain as failed when page 2 fails after page 1 returned results', async () => {
     const first = {
       ...response([
