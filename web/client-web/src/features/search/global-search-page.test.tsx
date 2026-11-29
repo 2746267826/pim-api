@@ -614,6 +614,60 @@ describe('GlobalSearchPage', () => {
     expect(searchApiMock.query).toHaveBeenCalledTimes(3)
   })
 
+  it('re-enables later pages after a failed domain recovers with its full total', async () => {
+    const hit = (id: string, title: string) => result(
+      'note',
+      id,
+      title,
+      `/native-notes?note=${id}`,
+    )
+    // The real API only counts healthy domains, so a failed note domain collapses
+    // totalCount/totalPages for the requested scope instead of reporting 45/3.
+    const collapsedFirst = response([
+      {
+        domain: 'note' as const,
+        label: '笔记',
+        totalCount: 0,
+        items: [],
+        failure: {
+          code: '50301',
+          message: '笔记服务暂时不可用',
+          correlationId: 'corr-collapsed',
+          retryable: true,
+        },
+      },
+    ], 1, 0)
+    const recoveredFirst = response([
+      group('note', '笔记', [hit(NOTE_ID, '研究笔记')], 45),
+    ], 1, 3)
+    const second = response([
+      group('note', '笔记', [hit('77777777-7777-4777-8777-777777777777', '研究第二篇')], 45),
+    ], 2, 3)
+    searchApiMock.query
+      .mockResolvedValueOnce(collapsedFirst)
+      .mockResolvedValueOnce(recoveredFirst)
+      .mockResolvedValueOnce(second)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
+
+    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+
+    expect(await screen.findByText('研究笔记')).toBeTruthy()
+    expect(screen.getByText('已加载 1 / 45 条')).toBeTruthy()
+    const loadMore = await screen.findByRole('button', { name: '加载更多搜索结果' })
+    await userEvent.click(loadMore)
+
+    expect(await screen.findByText('研究第二篇')).toBeTruthy()
+    expect(screen.getByText('已加载 2 / 45 条')).toBeTruthy()
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
+      .toEqual([1, 1, 2])
+    await waitFor(() => expect(screen.getByTestId('location').textContent)
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&scope=note&page=2'))
+  })
+
   it('shows the server correlation id when the aggregate request fails', async () => {
     searchApiMock.query.mockRejectedValue(
       new ApiError('搜索服务暂时不可用', 50001, 503, null, null, 'corr-global-q08'),

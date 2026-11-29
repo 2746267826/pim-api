@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router'
+import { useQueryClient, type InfiniteData } from '@tanstack/react-query'
 import {
   Calendar,
   CheckSquare,
@@ -18,7 +19,7 @@ import {
   PageHeader,
   Skeleton,
 } from '@/components/ui'
-import { useGlobalSearch, useSearchIdentity } from '../queries'
+import { searchKeys, useGlobalSearch, useSearchIdentity } from '../queries'
 import { searchApi } from '../api'
 import { noteSearchHref, type NoteSearchContext } from '../note-result-target'
 import type {
@@ -290,6 +291,7 @@ export function GlobalSearchPage() {
   const retryGeneration = useRef(0)
   const retryAbort = useRef<AbortController | null>(null)
   const identity = useSearchIdentity()
+  const queryClient = useQueryClient()
 
   useEffect(() => setInput(query), [query])
   useEffect(() => {
@@ -377,12 +379,11 @@ export function GlobalSearchPage() {
     // append the URL must stay on the last loaded page so retry asks for the same
     // page instead of advancing again (which would also trigger the restore effect).
     const nextPage = loadedPage + 1
-    try {
-      await search.fetchNextPage()
-      if (page !== nextPage) updateParams({ page: nextPage })
-    } catch {
-      // Keep the current URL window; the inline append error exposes the retry action.
-    }
+    // fetchNextPage resolves with an error result instead of rejecting, so gate the
+    // URL writeback on the result; a failed append must keep the previous page.
+    const result = await search.fetchNextPage()
+    if (result.isError) return
+    if (page !== nextPage) updateParams({ page: nextPage })
   }
 
   async function retry(domain: SearchDomain) {
@@ -409,6 +410,37 @@ export function GlobalSearchPage() {
         return
       }
       setRetryPages((current) => ({ ...current, [`${domain}:${retryPage}`]: group }))
+      // The API only counts healthy domains, so a recovered domain can turn a
+      // collapsed totalPages back into additional pages. Fold the recovered total
+      // into the infinite cache so hasNextPage reflects the real result window.
+      const pageSize = searchParams.pageSize ?? PAGE_SIZE
+      queryClient.setQueryData<InfiniteData<GlobalSearchResult>>(
+        searchKeys.global(identity.ownerId, identity.serverBinding, searchParams),
+        (current) => {
+          if (!current) return current
+          const recoveredTotal = group.totalCount
+          const pagesWithTotals = current.pages.map((loaded) => {
+            if (loaded.page !== retryPage) return loaded
+            const previousTotal = loaded.groups
+              .find((item) => item.domain === domain)?.totalCount ?? 0
+            return {
+              ...loaded,
+              groups: loaded.groups.map((item) =>
+                item.domain === domain ? group : item),
+              totalCount: loaded.totalCount - previousTotal + recoveredTotal,
+            }
+          })
+          const totalCount = Math.max(
+            ...pagesWithTotals.map((loaded) => loaded.totalCount),
+            0,
+          )
+          const totalPages = totalCount === 0 ? 0 : Math.ceil(totalCount / pageSize)
+          return {
+            ...current,
+            pages: pagesWithTotals.map((loaded) => ({ ...loaded, totalPages })),
+          }
+        },
+      )
     } catch (error) {
       if (controller.signal.aborted || generation !== retryGeneration.current) return
       const detail = errorDetails(error)
