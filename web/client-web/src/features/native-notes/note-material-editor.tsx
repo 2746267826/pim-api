@@ -30,6 +30,7 @@ import {
   isUsableNoteDraftScope,
   listNoteDrafts,
   loadNoteDraft,
+  markNoteDraftDiscarded,
   noteDraftDiscardEpoch,
   preserveAndClearNoteDraft,
   restoreStoredBlocks,
@@ -441,6 +442,7 @@ function LoadedEditor({
   )
   const persistDraft = useCallback((snapshot?: NoteDraftSnapshot, force = false, notify = true) => {
     if (!draftScope || !isUsableNoteDraftScope(draftScope)) return
+    if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return
     if (draftWritesBlockedRef.current) return
     const gate = draftGateRef.current
     if (gate.kind === 'stale' || gate.kind === 'corrupt') return
@@ -701,8 +703,9 @@ function LoadedEditor({
       if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
         const cleared = clearNoteDraftForSnapshot(draftScope, { title, blocks, baseVersionId })
         if (cleared.ok) {
+          markNoteDraftDiscarded(draftScope)
           draftRevisionRef.current = 0
-          draftWritesBlockedRef.current = false
+          draftWritesBlockedRef.current = true
           draftGateRef.current = { kind: 'none' }
           setDraftWritesPaused(false)
           setDraftGate({ kind: 'none' })
