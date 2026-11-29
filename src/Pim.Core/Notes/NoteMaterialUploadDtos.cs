@@ -53,6 +53,29 @@ public sealed record CloneNoteMaterialVersionRequest(
     Guid? ExpectedCurrentVersionId,
     BeginNoteMaterialUploadRequest Material);
 
-public sealed record NativeNoteSummaryDto(Guid NoteId, string Title, Guid CurrentVersionId, bool HasConflict);
+public sealed record NativeNoteRecordingSummaryDto(
+    int RecordingCount,
+    long TotalSamples,
+    int SampleRate,
+    long TotalDurationMilliseconds);
+
+public sealed record NativeNoteProcessingSummaryDto(
+    string UploadPhase,
+    DateTimeOffset UploadCreatedAt,
+    NoteProcessingState State,
+    NoteProcessingChainState TranscriptionState,
+    NoteProcessingChainState OrganizationState,
+    DateTimeOffset? TranscriptionUpdatedAt,
+    DateTimeOffset? OrganizationUpdatedAt);
+
+public sealed record NativeNoteSummaryDto(
+    Guid NoteId,
+    string Title,
+    Guid CurrentVersionId,
+    bool HasConflict,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset LastModifiedAt,
+    NativeNoteRecordingSummaryDto Audio,
+    NativeNoteProcessingSummaryDto Processing);
 
 public sealed record NativeNotePageDto(int Total, int Offset, IReadOnlyList<NativeNoteSummaryDto> Items);

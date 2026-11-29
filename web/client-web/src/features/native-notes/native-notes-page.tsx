@@ -4,6 +4,8 @@ import { Link, useBlocker, useNavigate, useSearchParams } from 'react-router'
 import {
   ArrowRight,
   BookOpenText,
+  ChevronDown,
+  ChevronUp,
   FilePlus2,
   Mic,
   RefreshCw,
@@ -12,6 +14,7 @@ import {
   Upload,
 } from 'lucide-react'
 import { Button, Card, EmptyState, InlineAlert, Input, PageHeader, Skeleton, StatusBadge } from '@/components/ui'
+import type { Tone } from '@/components/ui'
 import { ApiError } from '@/api/client'
 import { getApiBase } from '@/lib/apiBase'
 import { formatTime } from '@/lib/datetime'
@@ -24,7 +27,13 @@ import {
   returnToSearchHref,
   type NoteSearchTargetStatus,
 } from '@/features/search/note-result-target'
-import { groupNoteLibrary, type NoteLibraryEntry } from './library-model'
+import {
+  groupNoteLibrary,
+  sortNoteLibrary,
+  type NoteLibraryAudio,
+  type NoteLibraryEntry,
+  type NoteLibraryProcessing,
+} from './library-model'
 import { bindNativeNotesApi } from './api'
 import { createMaterialId, type NoteMaterialUpload } from './material-model'
 import { assertAndroidNotePackageSize, importAndroidNotePackage } from './material-package'
@@ -36,6 +45,15 @@ import {
   legacyQuickNotePlainText,
   legacyQuickNoteTitle,
 } from './legacy-quick-note'
+import {
+  clearNoteDraft,
+  listNoteDrafts,
+  loadNoteDraft,
+  markNoteDraftDiscarded,
+  restoreStoredBlocks,
+  type NoteDraftScope,
+  type StoredNoteDraft,
+} from './note-draft-storage'
 
 function currentBinding() {
   return getApiBase() || window.location.origin
@@ -66,12 +84,16 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const qc = useQueryClient()
   const [params, setParams] = useSearchParams()
   const [search, setSearch] = useState('')
+  const [expandedStatus, setExpandedStatus] = useState<string[]>([])
   const [seed, setSeed] = useState<NoteEditorSeed | null>(null)
   const [legacyBusy, setLegacyBusy] = useState('')
   const [packageBusy, setPackageBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const [editorDirty, setEditorDirty] = useState(false)
+  const editorDirtyRef = useRef(false)
+  const [editorVersionState, setEditorVersionState] = useState<{ noteId: string; versionId: string } | null>(null)
+  const [localDraftLibraryVersion, setLocalDraftLibraryVersion] = useState(0)
   const [refreshIssueState, setRefreshIssueState] = useState<{ noteId: string; failed: string[] }>({ noteId: '', failed: [] })
   const [returnNoteId] = useState(() => {
     const key = returnVersionStorageKey(ownerId, serverBinding)
@@ -204,12 +226,24 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     queryFn: () => quickNotesApi.list({ status: 'all', page: 1, pageSize: 20 }),
   })
   const allSources = useMemo(() => sources.data?.pages.flatMap((page) => page.items) ?? [], [sources.data])
-  const library = useMemo(() => groupNoteLibrary(allSources), [allSources])
+  const library = useMemo(
+    () => sortNoteLibrary(groupNoteLibrary(allSources)),
+    [allSources],
+  )
   const filtered = useMemo(() => {
     const query = search.trim().toLocaleLowerCase()
     return query ? library.filter((item) => item.title.toLocaleLowerCase().includes(query)) : library
   }, [library, search])
   const selectedSource = selectedCurrent.data?.upload
+  const liveCurrentVersionId = selectedSource?.versionId ?? ''
+  const editorVersionId = selectedVersionId ||
+    (editorDirty && editorVersionState?.noteId === selectedNoteId
+      ? editorVersionState.versionId
+      : liveCurrentVersionId)
+  const currentReadFailedBeforeLoad = selectedCurrent.isError && selectedCurrent.data === undefined
+  const serverVersionMoved = !seed && !selectedVersionId && editorDirty &&
+    Boolean(editorVersionId) && Boolean(liveCurrentVersionId) &&
+    editorVersionId !== liveCurrentVersionId
   const selectedNoteVersions = selectedVersions.data ?? EMPTY_NOTE_VERSIONS
   const conflictVersions = useMemo(
     () => selectedNoteVersions.filter((version) =>
@@ -238,6 +272,26 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   }, [conflictMaterialQueries, conflictVersions])
   const legacyCount = quickNotes.data?.totalCount ?? 0
   const refreshIssue = refreshIssueState.noteId === selectedNoteId ? refreshIssueState.failed : EMPTY_REFRESH_ISSUE
+  const activeEditorNoteId = seed?.noteId ?? selectedNoteId
+  const localDrafts = useMemo(() => {
+    void localDraftLibraryVersion
+    return listNoteDrafts(ownerId, serverBinding)
+      .filter(({ draft }) => draft.binding.noteId !== activeEditorNoteId)
+  }, [activeEditorNoteId, localDraftLibraryVersion, ownerId, serverBinding])
+
+  function updateEditorDirty(dirty: boolean) {
+    const wasDirty = editorDirtyRef.current
+    editorDirtyRef.current = dirty
+    if (!dirty) {
+      setEditorVersionState(null)
+    } else if (!wasDirty && !seed && selectedNoteId) {
+      const visibleVersionId = selectedVersionId || liveCurrentVersionId
+      if (visibleVersionId) {
+        setEditorVersionState({ noteId: selectedNoteId, versionId: visibleVersionId })
+      }
+    }
+    setEditorDirty(dirty)
+  }
 
   function blockNavigationWhilePromoting() {
     if (!promoteInFlightRef.current) return false
@@ -248,14 +302,14 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   }
 
   function confirmDiscardEditor(reason: string) {
-    if (!editorDirty) return true
+    if (!editorDirtyRef.current) return true
     return window.confirm(`${DIRTY_DRAFT_NOTICE}\n\n${reason}`)
   }
 
   function beginNew(initial?: NoteEditorSeed): boolean {
     if (blockNavigationWhilePromoting()) return false
     if (!confirmDiscardEditor(initial?.blocks ? '继续将用笔记包内容替换当前编辑器。' : '继续将切换到一份新的空白材料。')) return false
-    setEditorDirty(false)
+    updateEditorDirty(false)
     setSeed(initial ?? { noteId: createMaterialId(), title: '', body: '' })
     setMessage('')
     setError('')
@@ -334,7 +388,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     if (noteId === selectedNoteId && !seed) return
     if (blockNavigationWhilePromoting()) return
     if (!confirmDiscardEditor('继续将打开另一篇笔记。')) return
-    setEditorDirty(false)
+    updateEditorDirty(false)
     setSeed(null)
     setMessage('')
     setError('')
@@ -344,14 +398,15 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   function openVersionId(versionId: string) {
     if (blockNavigationWhilePromoting()) return
     if (!confirmDiscardEditor('继续查看另一版笔记。')) return
-    setEditorDirty(false)
+    updateEditorDirty(false)
     setSeed(null)
     changeInternalNavigation(() => setParams({ note: selectedNoteId, version: versionId }))
   }
 
   async function saved(upload: NoteMaterialUpload) {
     if (!sessionIsActive()) return
-    setEditorDirty(false)
+    updateEditorDirty(false)
+    setLocalDraftLibraryVersion((current) => current + 1)
     setSeed(null)
     setMessage(canViewVersions
       ? '固定材料版本已保存。页面正在回读实际服务端版本与当前选用状态。'
@@ -476,7 +531,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     if (!selectedVersionId) return
     if (blockNavigationWhilePromoting()) return
     if (!confirmDiscardEditor('继续回到服务器当前版本。')) return
-    setEditorDirty(false)
+    updateEditorDirty(false)
     setSeed(null)
     changeInternalNavigation(() => setParams({ note: selectedNoteId }))
   }
@@ -493,6 +548,57 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     if (canViewVersions && selectedVersionId) {
       changeInternalNavigation(() => setParams({ note: selectedNoteId }))
     }
+  }
+
+  function reloadServerVersion() {
+    if (!serverVersionMoved) return
+    if (!confirmDiscardEditor('载入服务器当前版本会删除本页尚未保存到服务器的本机草稿。')) return
+    const scope: NoteDraftScope = { ownerId, serverBinding, noteId: selectedNoteId }
+    const existing = loadNoteDraft(scope)
+    if (existing.status === 'corrupt') {
+      setError(`本机草稿损坏，未自动删除。请先在编辑器中下载或备份恢复副本：${existing.error.message}`)
+      return
+    }
+    if (existing.status === 'ok') {
+      const cleared = clearNoteDraft(scope, existing.draft.localRevision)
+      if (!cleared.ok) {
+        setError(`无法清理本机草稿：${cleared.error.message}`)
+        return
+      }
+    }
+    markNoteDraftDiscarded(scope)
+    updateEditorDirty(false)
+    setSeed(null)
+    setError('')
+    setMessage('已删除这份本机草稿并切回服务器当前版本。')
+    setLocalDraftLibraryVersion((current) => current + 1)
+  }
+
+  function openLocalDraft(draft: StoredNoteDraft) {
+    if (blockNavigationWhilePromoting()) return
+    if (!confirmDiscardEditor('继续将打开当前浏览器中的未提交草稿。')) return
+    updateEditorDirty(false)
+    setError('')
+    setMessage('')
+    if (draft.baseVersionId) {
+      setSeed(null)
+      setMessage('正在打开本机草稿对应的服务器版本；未提交内容仍只在本机，直到保存成功。')
+      changeInternalNavigation(() => setParams({ note: draft.binding.noteId }))
+      return
+    }
+    const restored = restoreStoredBlocks(draft, [])
+    setSeed({
+      noteId: draft.binding.noteId,
+      title: draft.title,
+      body: '',
+      blocks: restored.blocks,
+      legacyNotice: '已从当前浏览器恢复未提交草稿。内容尚未保存到服务器。',
+    })
+    if (restored.missingBlockCount > 0) {
+      setMessage(`本机草稿有 ${restored.missingBlockCount} 个原版本附件无法还原；请核对后再保存。`)
+    }
+    setLocalDraftLibraryVersion((current) => current + 1)
+    changeInternalNavigation(() => setParams({}, { replace: true }))
   }
 
   return <div className="space-y-4">
@@ -541,9 +647,10 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             <div className="flex items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold text-text-1">最近笔记</h2>
-                <p className="mt-1 text-xs text-text-3">{canViewVersions ? '按当前材料更新排列' : '按最近更新排列'}</p>
+                <p className="mt-1 text-xs text-text-3">按最后修改时间排列</p>
               </div>
-              <Button size="sm" variant="ghost" aria-label="刷新笔记库" onClick={() => void sources.refetch()}><RefreshCw className="size-4" aria-hidden /></Button>
+              <Button size="sm" variant="ghost" aria-label="刷新笔记库" loading={sources.isFetching}
+                onClick={() => void sources.refetch()}><RefreshCw className="size-4" aria-hidden /></Button>
             </div>
             <form className="mt-3 space-y-2" onSubmit={(event) => {
               event.preventDefault()
@@ -557,31 +664,63 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             </form>
           </div>
           <div className="max-h-[min(72vh,52rem)] overflow-y-auto p-2">
-            {sources.isPending ? <div className="space-y-2 p-2">{Array.from({ length: 5 }, (_, index) => <Skeleton key={index} className="h-24" />)}</div>
-              : sources.isError ? <div className="p-3"><InlineAlert tone="crit" title="笔记库读取失败">{errorText(sources.error)}</InlineAlert></div>
-                : !filtered.length ? <EmptyState title={search ? '没有匹配标题' : '还没有原生笔记'} description={search ? '清空搜索可查看全部笔记。' : '从“新建笔记”开始；也可以把旧闪念主动复制为纯文本新笔记。'} action={<Button size="sm" onClick={() => beginNew()}>新建笔记</Button>} />
-                  : <div className="space-y-2">{filtered.map((item) => <button key={item.noteId} type="button" onClick={() => openVersion(item)}
-                    className={`block w-full rounded-ctl border p-3 text-left outline-none transition-colors hover:border-border-strong hover:bg-surface ${selectedSource?.noteId === item.noteId ? 'border-primary bg-primary/5' : 'border-border bg-bg'}`}>
-                    <div className="flex items-start gap-2">
-                      <span className="grid size-8 shrink-0 place-items-center rounded-ctl bg-surface-2 text-primary"><BookOpenText className="size-4" aria-hidden /></span>
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-medium text-text-1">{item.title}</span>
-                        <span className="mt-1 block text-[11px] text-text-4">
-                          {canViewVersions
-                            ? <>当前版本 <span className="mono">{versionShortId(item.currentVersionId)}</span> · 点击打开</>
-                            : '点击打开'}
-                        </span>
-                      </span>
-                      <ArrowRight className="mt-1 size-4 shrink-0 text-text-4" aria-hidden />
-                    </div>
-                    <div className="mt-3 flex flex-wrap gap-1.5">
-                      {item.hasConflict && <StatusBadge tone="warn" dot={false}>有待处理冲突</StatusBadge>}
-                      {!item.hasConflict && <StatusBadge tone="ok" dot={false}>{canViewVersions ? '当前版' : '已同步'}</StatusBadge>}
-                    </div>
-                  </button>)}</div>}
+            {sources.data === undefined && sources.isError
+              ? <div className="p-3">
+                <InlineAlert tone="crit" title="笔记库读取失败">
+                  <p>{errorText(sources.error)}</p>
+                  <Button className="mt-2" size="sm" onClick={() => void sources.refetch()}>重试读取</Button>
+                </InlineAlert>
+              </div>
+              : sources.data === undefined
+                ? <div role="status" className="space-y-2 p-2" aria-label="正在读取笔记库">
+                  {Array.from({ length: 3 }, (_, index) => <Skeleton key={index} className="h-20" />)}
+                  <p className="pt-1 text-center text-xs text-text-3">正在读取笔记库…</p>
+                </div>
+                : <div className="space-y-2">
+                  {sources.error != null && <InlineAlert tone="crit" title="笔记库更新失败">
+                    已保留当前列表与浏览位置。<span className="ml-1">{errorText(sources.error)}</span>
+                    <Button className="mt-2" size="sm" onClick={() => void sources.refetch()}>重试更新</Button>
+                  </InlineAlert>}
+                  {!filtered.length
+                    ? <EmptyState
+                      title={search ? '没有匹配标题' : '还没有原生笔记'}
+                      description={search
+                        ? '清空搜索可查看全部笔记。当前列表已经成功读取。'
+                        : '从“新建笔记”开始；也可以把旧闪念主动复制为纯文本新笔记。'}
+                      action={<Button size="sm" onClick={() => beginNew()}>新建笔记</Button>}
+                    />
+                    : filtered.map((item) => <NoteLibraryCard
+                      key={item.noteId}
+                      item={item}
+                      canViewVersions={canViewVersions}
+                      selected={selectedSource?.noteId === item.noteId}
+                      expanded={expandedStatus.includes(item.noteId)}
+                      onOpen={() => openVersion(item)}
+                      onToggleStatus={() => setExpandedStatus((current) =>
+                        current.includes(item.noteId)
+                          ? current.filter((id) => id !== item.noteId)
+                          : [...current, item.noteId])}
+                    />)}
+                </div>}
           </div>
           {sources.hasNextPage && <div className="border-t border-divider p-3"><Button size="sm" className="w-full" loading={sources.isFetchingNextPage} onClick={() => void sources.fetchNextPage()}>加载更多笔记</Button></div>}
         </Card>
+
+        {localDrafts.length > 0 && <Card className="mt-3 p-4">
+          <div>
+            <h2 className="text-sm font-semibold text-text-1">本机未提交草稿</h2>
+            <p className="mt-1 text-xs leading-5 text-text-3">按当前账号和服务器隔离保存在此浏览器，尚未保存到服务器。</p>
+          </div>
+          <div className="mt-3 space-y-2">
+            {localDrafts.map(({ draft }) => <div key={draft.binding.noteId} className="flex items-center gap-2 rounded-ctl border border-border bg-bg p-3">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-medium text-text-1">{draft.title.trim() || '未命名笔记'}</p>
+                <p className="mt-0.5 text-[11px] text-text-4">本机草稿 · {formatTime(draft.updatedAt)}</p>
+              </div>
+              <Button size="sm" variant="secondary" onClick={() => openLocalDraft(draft)}>继续编辑</Button>
+            </div>)}
+          </div>
+        </Card>}
 
         <details className="rounded-card border border-border bg-bg px-4 py-3 shadow-card">
           <summary className="cursor-pointer text-sm font-medium text-text-2">更多：旧记录与导入{legacyCount > 0 ? ` · ${legacyCount} 条旧记录` : ''}</summary>
@@ -654,28 +793,207 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             onPromote={promoteVersion}
           />
         </div>}
-        {selectedNoteId && !selectedVersionId && selectedCurrent.isPending
+        {serverVersionMoved && <InlineAlert className="mb-3" tone="warn" title="服务器当前版本已更新">
+          <p>当前页面仍保留你的未提交草稿和材料节点，没有自动替换。保存会基于本次载入的版本提交；也可以明确丢弃本机草稿后载入服务器最新版本。</p>
+          <Button className="mt-2" size="sm" variant="secondary" onClick={reloadServerVersion}>
+            载入服务器最新版本
+          </Button>
+        </InlineAlert>}
+        {selectedNoteId && !selectedVersionId && selectedCurrent.isPending && !selectedCurrent.data
           ? <Card className="p-6"><Skeleton className="h-8 w-2/3" /><Skeleton className="mt-4 h-56" /><p className="mt-3 text-xs text-text-3">{canViewVersions ? '正在读取当前版本…' : '正在读取笔记…'}</p></Card>
-          : selectedNoteId && !selectedVersionId && selectedCurrent.isError
-            ? <Card className="p-5"><InlineAlert tone="crit" title={canViewVersions ? '当前版本读取失败' : '笔记读取失败'}>{errorText(selectedCurrent.error)}</InlineAlert></Card>
+          : selectedNoteId && !selectedVersionId && currentReadFailedBeforeLoad
+            ? <Card className="space-y-3 p-5">
+              <InlineAlert tone="crit" title={canViewVersions ? '当前版本读取失败' : '笔记读取失败'}>{errorText(selectedCurrent.error)}</InlineAlert>
+              <Button size="sm" variant="secondary" loading={selectedCurrent.isFetching} onClick={() => void selectedCurrent.refetch()}>就地重试</Button>
+            </Card>
             : <NoteEditorPane
+              key={seed ? `seed/${seed.noteId}` : `note/${selectedNoteId}/${selectedVersionId || editorVersionId || 'pending'}`}
               ownerId={ownerId}
               serverBinding={serverBinding}
               api={requestApi}
               showVersionDetails={canViewVersions}
-              versionId={selectedVersionId || selectedSource?.versionId || selectedCurrent.data?.upload.versionId}
+              versionId={seed ? undefined : editorVersionId || undefined}
               seed={seed ?? undefined}
               searchTarget={noteSearchTarget}
               onSearchTargetStatus={setSearchTargetStatus}
-              onDirtyChange={setEditorDirty}
+              onDirtyChange={updateEditorDirty}
               onSaved={(upload) => void saved(upload)}
               promoteInFlight={promoteInFlight}
               promotingVersionId={promotingVersionId}
               onPromoteVersion={promoteVersion}
+              onRecoverDraft={openLocalDraft}
+              onLocalDraftChange={() => setLocalDraftLibraryVersion((current) => current + 1)}
             />}
       </div>
     </div>
   </div>
+}
+
+function NoteLibraryCard({
+  item,
+  canViewVersions,
+  selected,
+  expanded,
+  onOpen,
+  onToggleStatus,
+}: {
+  item: NoteLibraryEntry
+  canViewVersions: boolean
+  selected: boolean
+  expanded: boolean
+  onOpen: () => void
+  onToggleStatus: () => void
+}) {
+  const primary = primaryLibraryStatus(item)
+  const tags = processingTags(item.processing)
+  return <article
+    data-note-id={item.noteId}
+    className={`rounded-ctl border p-3 transition-colors ${selected ? 'border-primary bg-primary/5' : 'border-border bg-bg'}`}
+  >
+    <div className="flex items-start gap-2">
+      <button
+        type="button"
+        onClick={onOpen}
+        className="flex min-w-0 flex-1 items-start gap-2 rounded-ctl text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+      >
+        <span className="grid size-8 shrink-0 place-items-center rounded-ctl bg-surface-2 text-primary">
+          <BookOpenText className="size-4" aria-hidden />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-sm font-medium text-text-1">{item.title}</span>
+          <span className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-text-4">
+            <span>最后修改 {formatNoteTime(item.lastModifiedAt)}</span>
+            <span>{recordingLabel(item.audio)}</span>
+            {canViewVersions && <span className="mono">版本 {versionShortId(item.currentVersionId)}</span>}
+          </span>
+        </span>
+        <ArrowRight className="mt-1 size-4 shrink-0 text-text-4" aria-hidden />
+      </button>
+      <div className="flex shrink-0 flex-col items-end gap-1">
+        <StatusBadge tone={primary.tone} dot={false} size="xs">{primary.label}</StatusBadge>
+        <button
+          type="button"
+          className="rounded-ctl p-1 text-text-4 outline-none transition-colors hover:bg-surface-2 hover:text-text-2 focus-visible:ring-2 focus-visible:ring-primary/40"
+          aria-expanded={expanded}
+          aria-label={`${expanded ? '收起' : '展开'} ${item.title} 的处理详情`}
+          onClick={onToggleStatus}
+        >
+          {expanded ? <ChevronUp className="size-3.5" aria-hidden /> : <ChevronDown className="size-3.5" aria-hidden />}
+        </button>
+      </div>
+    </div>
+    <div className="mt-3 flex flex-wrap gap-1.5">
+      {tags.map((tag) => <StatusBadge key={tag.key} tone={tag.tone} dot={false} size="xs">{tag.label}</StatusBadge>)}
+    </div>
+    {expanded && <div className="mt-3 rounded-ctl border border-divider bg-surface px-3 py-2 text-[11px] leading-5 text-text-3">
+      <div className="grid gap-0.5">
+        <div className="flex gap-2"><span className="text-text-4">创建</span><span>{formatNoteTime(item.createdAt)}</span></div>
+        <div className="flex gap-2"><span className="text-text-4">最后修改</span><span>{formatNoteTime(item.lastModifiedAt)}</span></div>
+      </div>
+      {item.processing.availability === 'known'
+        ? <dl className="mt-1 grid gap-0.5 border-t border-divider pt-1">
+          <div className="flex gap-2"><dt className="text-text-4">上传开始</dt><dd>{formatNoteTime(item.processing.uploadCreatedAt)}</dd></div>
+          <div className="flex gap-2"><dt className="text-text-4">转写任务更新</dt><dd>{taskTimeLabel(item.processing.transcriptionUpdatedAt)}</dd></div>
+          <div className="flex gap-2"><dt className="text-text-4">整理任务更新</dt><dd>{taskTimeLabel(item.processing.organizationUpdatedAt)}</dd></div>
+        </dl>
+        : <p className="mt-1">当前服务未返回逐篇处理详情，无法判断该篇的转写和整理结果。</p>}
+    </div>}
+  </article>
+}
+
+function primaryLibraryStatus(item: NoteLibraryEntry): { label: string; tone: Tone } {
+  const processing = item.processing
+  const needsAttention = processing.availability === 'known' &&
+    (processing.state === 'NeedsAttention' ||
+      processing.transcriptionState === 'NeedsAttention' || processing.transcriptionState === 'Stopped' ||
+      processing.organizationState === 'NeedsAttention' || processing.organizationState === 'Stopped')
+  if (item.hasConflict && needsAttention) return { label: '冲突 · 处理异常', tone: 'crit' }
+  if (item.hasConflict) return { label: '有待处理冲突', tone: 'warn' }
+  if (needsAttention) return { label: '处理异常', tone: 'crit' }
+  if (processing.availability === 'unknown') return { label: '状态未知', tone: 'neutral' }
+  if (processing.uploadPhase === 'Uploading') return { label: '上传中', tone: 'info' }
+  if (processing.uploadPhase === 'Conflict') return { label: '内容冲突', tone: 'warn' }
+  switch (processing.state) {
+    case 'Completed': return { label: '已同步', tone: 'ok' }
+    case 'Processing': return { label: '处理中', tone: 'info' }
+    case 'PartiallyCompleted': return { label: '部分完成', tone: 'info' }
+    case 'PendingProcessing': return { label: '待处理', tone: 'neutral' }
+    default: return { label: '状态未知', tone: 'neutral' }
+  }
+}
+
+function processingTags(processing: NoteLibraryProcessing): Array<{ key: string; label: string; tone: Tone }> {
+  if (processing.availability === 'unknown') {
+    return [{ key: 'unknown', label: '处理状态未知', tone: 'neutral' }]
+  }
+  return [
+    {
+      key: 'upload',
+      label: processing.uploadPhase === 'Uploaded' ? '上传完成'
+        : processing.uploadPhase === 'Uploading' ? '上传中'
+          : processing.uploadPhase === 'Conflict' ? '上传冲突' : '上传状态未知',
+      tone: processing.uploadPhase === 'Uploaded' ? 'ok'
+        : processing.uploadPhase === 'Conflict' ? 'warn' : 'neutral',
+    },
+    {
+      key: 'transcription',
+      label: chainStateLabel('转写', processing.transcriptionState),
+      tone: chainStateTone(processing.transcriptionState),
+    },
+    {
+      key: 'organization',
+      label: chainStateLabel('整理', processing.organizationState),
+      tone: chainStateTone(processing.organizationState),
+    },
+  ]
+}
+
+function chainStateLabel(prefix: '转写' | '整理', state: string): string {
+  const label = state === 'NotApplicable' ? '无需处理'
+    : state === 'WaitingForMaterial' ? '等待材料'
+      : state === 'WaitingForAsr' ? '等待转写'
+        : state === 'PendingStart' ? '待开始'
+          : state === 'Queued' ? '排队中'
+            : state === 'Running' ? '进行中'
+              : state === 'Succeeded' ? '已完成'
+                : state === 'NeedsAttention' ? '异常'
+                  : state === 'Stopped' ? '已停止' : '状态未知'
+  return `${prefix}：${label}`
+}
+
+function chainStateTone(state: string): Tone {
+  if (state === 'Succeeded') return 'ok'
+  if (state === 'NeedsAttention' || state === 'Stopped') return 'crit'
+  if (state === 'Running' || state === 'Queued') return 'info'
+  return 'neutral'
+}
+
+function recordingLabel(audio: NoteLibraryAudio): string {
+  if (audio.availability === 'none') return '无录音'
+  if (audio.availability === 'unknown') return '录音时长未知'
+  return `${audio.recordingCount} 段录音 · ${formatRecordingDuration(audio.totalDurationMilliseconds)}`
+}
+
+function formatRecordingDuration(milliseconds: number): string {
+  const totalSeconds = Math.round(milliseconds / 1000)
+  if (totalSeconds < 1) return '不足 1 秒'
+  if (totalSeconds < 60) return `${totalSeconds} 秒`
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  if (minutes < 60) return seconds ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分钟`
+  const hours = Math.floor(minutes / 60)
+  const rest = minutes % 60
+  return rest ? `${hours} 小时 ${rest} 分` : `${hours} 小时`
+}
+
+function formatNoteTime(value: string | null): string {
+  if (!value) return '未知'
+  const parsed = Date.parse(value)
+  return Number.isNaN(parsed) ? '未知' : formatTime(new Date(parsed).toISOString())
+}
+
+function taskTimeLabel(value: string | null): string {
+  return value ? formatNoteTime(value) : '尚无任务更新'
 }
 
 function errorText(error: unknown) {
@@ -717,4 +1035,4 @@ interface WorkspaceSession {
   controller: AbortController
 }
 
-const DIRTY_DRAFT_NOTICE = '当前编辑内容尚未保存，离开后会丢失。确定继续吗？'
+const DIRTY_DRAFT_NOTICE = '当前编辑内容尚未保存到服务器，但会作为本机草稿保留。确定继续吗？'

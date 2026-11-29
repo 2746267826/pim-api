@@ -56,6 +56,8 @@ export const STORAGE_KEYS = {
   calendarSkin: 'pim.calendarSkin',
   /** 手写画笔上次选择的颜色与粗细（本机偏好） */
   inkBrushPreference: 'pim.inkBrushPreference',
+  /** 原生笔记未提交草稿；动态键按 owner / server / note 隔离。 */
+  nativeNoteDraftPrefix: 'pim.nativeNoteDraft.v1',
 } as const
 
 export function getString(key: string): string | null {

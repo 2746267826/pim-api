@@ -51,6 +51,32 @@ public sealed class NoteProcessingService(
         return await GetForOwnerAsync(owner, state.NoteId, state.VersionId, ct);
     }
 
+    public async Task<NativeNoteProcessingSummaryDto> GetNativeNoteListSummaryAsync(
+        Guid owner, Guid noteId, Guid versionId, CancellationToken ct)
+    {
+        if (Owner != owner) throw new DomainException(40101, "请先登录");
+        await RequireActiveOwnerAsync(owner, ct);
+        var version = await materials.GetAsync(owner, versionId, ct);
+        if (version.Upload.NoteId != noteId)
+            throw new DomainException(40401, "材料版本不存在或不属于当前笔记");
+        var state = await processing.TryReadAsync(owner,
+            NoteProcessingIdentity.Processing(owner, versionId), ct);
+        var hasAudio = HasAudio(version);
+        var asrTaskId = NoteProcessingIdentity.Task(owner, versionId,
+            NoteProcessingTaskKind.Asr);
+        var derivedTaskId = NoteProcessingIdentity.Task(owner, versionId,
+            NoteProcessingTaskKind.Derived);
+        var asrState = hasAudio ? await TryReadAsrAsync(owner, asrTaskId, ct) : null;
+        var derivedState = await TryReadDerivedAsync(owner, derivedTaskId, ct);
+        var asrChain = await DescribeAsrAsync(owner, asrState, hasAudio, version, state, ct);
+        var derivedChain = await DescribeDerivedAsync(owner, derivedState, hasAudio, asrState,
+            version, state, ct);
+        var allRequiredCreated = (!hasAudio || asrState is not null) && derivedState is not null;
+        return new(version.Upload.Phase, version.Upload.CreatedAt,
+            OverallState(version, hasAudio, asrChain, derivedChain, allRequiredCreated),
+            asrChain.State, derivedChain.State, asrState?.UpdatedAt, derivedState?.UpdatedAt);
+    }
+
     public async Task<NoteProcessingStatusDto?> TryAutoStartAfterCompletionAsync(
         Guid owner, Guid versionId, CancellationToken ct)
     {
