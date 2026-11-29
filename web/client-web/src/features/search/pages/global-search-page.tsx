@@ -20,8 +20,10 @@ import {
 } from '@/components/ui'
 import { useGlobalSearch, useSearchIdentity } from '../queries'
 import { searchApi } from '../api'
+import { noteSearchHref, type NoteSearchContext } from '../note-result-target'
 import type {
   GlobalSearchParams,
+  GlobalSearchResult,
   SearchDomain,
   SearchGroup,
   SearchMatch,
@@ -108,13 +110,49 @@ function errorDetails(error: unknown): {
   }
 }
 
-function SearchResultCard({ item }: { item: SearchResult }) {
+function mergePages(pages: GlobalSearchResult[]): SearchGroup[] {
+  const order: SearchDomain[] = []
+  const groups = new Map<SearchDomain, SearchGroup>()
+  const seen = new Map<SearchDomain, Set<string>>()
+  for (const page of pages) {
+    for (const group of page.groups) {
+      let merged = groups.get(group.domain)
+      if (!merged) {
+        merged = { ...group, items: [] }
+        groups.set(group.domain, merged)
+        seen.set(group.domain, new Set())
+        order.push(group.domain)
+      }
+      merged = groups.get(group.domain)!
+      merged.label = group.label
+      merged.totalCount = group.totalCount
+      merged.failure = group.failure
+      if (group.failure) continue
+      const identities = seen.get(group.domain)!
+      for (const item of group.items) {
+        const identity = `${item.id}|${item.eventOccurrence?.recurrenceId ?? ''}`
+        if (identities.has(identity)) continue
+        identities.add(identity)
+        merged.items.push(item)
+      }
+    }
+  }
+  return order.map((domain) => groups.get(domain)!)
+}
+
+function fieldLocationLabel(label: string, index: number | null | undefined): string {
+  return index && index > 0 ? `${label} · 第 ${index} 块` : label
+}
+
+function SearchResultCard({ item, context }: { item: SearchResult; context: NoteSearchContext }) {
   const Icon = DOMAIN_ICON[item.domain] ?? Search
-  const fields = item.fieldLocations?.map((location) => location.label) ?? item.matchedFields ?? []
+  const fields = item.fieldLocations?.map((location) => fieldLocationLabel(location.label, location.index))
+    ?? item.matchedFields
+    ?? []
   const time = formatResultTime(item)
   return (
     <Link
-      to={item.url}
+      to={noteSearchHref(item, context)}
       viewTransition
       className="group block rounded-ctl border border-border bg-bg px-3 py-3 transition-colors hover:border-border-strong hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-primary"
     >
@@ -150,11 +188,13 @@ function SearchResultCard({ item }: { item: SearchResult }) {
 
 function SearchGroupSection({
   group,
+  context,
   retryBusy,
   retryError,
   onRetry,
 }: {
   group: SearchGroup
+  context: NoteSearchContext
   retryBusy: boolean
   retryError: string | null
   onRetry: () => void
@@ -193,7 +233,11 @@ function SearchGroupSection({
         </InlineAlert>
       ) : group.items.length > 0 ? (
         <div className="space-y-2">
-          {group.items.map((item) => <SearchResultCard key={`${item.domain}-${item.id}-${item.eventOccurrence?.recurrenceId ?? ''}`} item={item} />)}
+          {group.items.map((item) => <SearchResultCard
+            key={`${item.domain}-${item.id}-${item.eventOccurrence?.recurrenceId ?? ''}`}
+            item={item}
+            context={context}
+          />)}
         </div>
       ) : (
         <p className="rounded-ctl border border-dashed border-border px-3 py-4 text-center text-xs text-text-4">
@@ -246,25 +290,48 @@ export function GlobalSearchPage() {
     pageSize: PAGE_SIZE,
   }), [query, scope, match, sort, page])
   const search = useGlobalSearch(searchParams, identity)
+  const fetchNextPage = search.fetchNextPage
+  const loadedPage = search.data?.pages.at(-1)?.page ?? 0
 
-  function updateParams(patch: Partial<{ q: string; scope: SearchScope; match: SearchMatch; sort: SearchSort; page: number }>) {
+  useEffect(() => {
+    if (!query
+      || page <= loadedPage
+      || search.isPending
+      || search.isError
+      || search.isFetchNextPageError
+      || search.isFetchingNextPage
+      || !search.hasNextPage) {
+      return
+    }
+    void fetchNextPage().catch(() => undefined)
+  }, [
+    fetchNextPage,
+    loadedPage,
+    page,
+    query,
+    search.hasNextPage,
+    search.isError,
+    search.isFetchNextPageError,
+    search.isFetchingNextPage,
+    search.isPending,
+  ])
+
+  function updateParams(patch: Partial<{ q: string; scope: SearchScope; match: SearchMatch; sort: SearchSort }>) {
     const next = new URLSearchParams()
     const nextQuery = patch.q ?? query
     const nextScope = patch.scope ?? scope
     const nextMatch = patch.match ?? match
     const nextSort = patch.sort ?? sort
-    const nextPage = patch.page ?? (patch.q !== undefined || patch.scope !== undefined || patch.match !== undefined || patch.sort !== undefined ? 1 : page)
     if (nextQuery) next.set('q', nextQuery)
     if (nextScope !== 'all') next.set('scope', nextScope)
     if (nextMatch !== 'all') next.set('match', nextMatch)
     if (nextSort !== 'relevance') next.set('sort', nextSort)
-    if (nextPage > 1) next.set('page', String(nextPage))
     setParams(next)
   }
 
   function submit(event: FormEvent) {
     event.preventDefault()
-    updateParams({ q: input.trim(), page: 1 })
+    updateParams({ q: input.trim() })
   }
 
   async function retry(domain: SearchDomain) {
@@ -278,7 +345,7 @@ export function GlobalSearchPage() {
     try {
       // The API has no stable snapshot token yet, so re-query the same filters and
       // replace only the failed group in the UI; concurrent changes may shift results.
-      const result = await searchApi.query(searchParams, { signal: controller.signal })
+      const result = await searchApi.query({ ...searchParams, page: 1 }, { signal: controller.signal })
       if (generation !== retryGeneration.current || controller.signal.aborted) return
       const group = result.groups.find((item) => item.domain === domain)
       if (!group) throw new Error('重试响应缺少对应领域结果')
@@ -306,19 +373,26 @@ export function GlobalSearchPage() {
     }
   }
 
-  const groups = useMemo(
-    () => (search.data?.groups ?? []).map((group) => retryResults[group.domain] ?? group),
-    [search.data, retryResults],
-  )
+  const pages = search.data?.pages ?? []
+  const groups = mergePages(pages).map((group) => retryResults[group.domain] ?? group)
   const visibleGroups = groups.filter((group) =>
     group.items.length > 0 || group.failure || group.totalCount > 0)
   const effectiveTotal = groups.reduce((sum, group) => sum + group.totalCount, 0)
   const effectivePages = effectiveTotal === 0
     ? 0
     : Math.max(1, Math.ceil(effectiveTotal / PAGE_SIZE))
-  const allFailed = query.length > 0 && !search.isLoading && !search.isError &&
+  const lastLoadedPage = pages.at(-1)?.page ?? 1
+  const resultContext = useMemo<NoteSearchContext>(() => ({
+    query,
+    scope,
+    match,
+    sort,
+    lastLoadedPage: Math.max(1, lastLoadedPage),
+  }), [lastLoadedPage, match, query, scope, sort])
+  const allFailed = query.length > 0 && !search.isPending && !search.isError &&
     groups.length > 0 && groups.every((group) => group.failure)
-  const globalError = search.isError ? errorDetails(search.error) : null
+  const globalError = !search.data && search.isError ? errorDetails(search.error) : null
+  const appendError = search.isFetchNextPageError ? errorDetails(search.error) : null
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -349,7 +423,7 @@ export function GlobalSearchPage() {
               <Chip
                 key={option.value}
                 active={scope === option.value}
-                onClick={() => updateParams({ scope: option.value, page: 1 })}
+                onClick={() => updateParams({ scope: option.value })}
               >
                 {option.label}
               </Chip>
@@ -361,7 +435,7 @@ export function GlobalSearchPage() {
               <Chip
                 key={option.value}
                 active={match === option.value}
-                onClick={() => updateParams({ match: option.value, page: 1 })}
+                onClick={() => updateParams({ match: option.value })}
               >
                 {option.label}
               </Chip>
@@ -373,7 +447,7 @@ export function GlobalSearchPage() {
               <Chip
                 key={option.value}
                 active={sort === option.value}
-                onClick={() => updateParams({ sort: option.value, page: 1 })}
+                onClick={() => updateParams({ sort: option.value })}
               >
                 {option.label}
               </Chip>
@@ -391,7 +465,7 @@ export function GlobalSearchPage() {
             title="输入关键词开始搜索"
             description="任务、日程和笔记会按领域分组显示；点击结果可直接打开对应对象。"
           />
-        ) : search.isLoading ? (
+        ) : search.isPending ? (
           <div className="space-y-3" aria-label="搜索中">
             {[0, 1, 2].map((index) => <Skeleton key={index} className="h-24 w-full" />)}
           </div>
@@ -417,6 +491,7 @@ export function GlobalSearchPage() {
               <SearchGroupSection
                 key={group.domain}
                 group={group}
+                context={resultContext}
                 retryBusy={retryDomain === group.domain}
                 retryError={retryError?.domain === group.domain ? retryError.message : null}
                 onRetry={() => void retry(group.domain)}
@@ -434,34 +509,54 @@ export function GlobalSearchPage() {
               <SearchGroupSection
                 key={group.domain}
                 group={group}
+                context={resultContext}
                 retryBusy={retryDomain === group.domain}
                 retryError={retryError?.domain === group.domain ? retryError.message : null}
                 onRetry={() => void retry(group.domain)}
               />
             ))}
+            {appendError && (
+              <InlineAlert tone="crit">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div>{appendError.message}</div>
+                    <div className="text-xs text-text-3">
+                      {appendError.code ? `错误码 ${appendError.code}` : '未收到可解析的业务错误码'}
+                      {appendError.correlationId ? ` · 关联编号 ${appendError.correlationId}` : ''}
+                      {' · 已加载结果仍保留'}
+                    </div>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void search.fetchNextPage().catch(() => undefined)}
+                  >
+                    <RefreshCw className="size-3.5" aria-hidden /> 重试加载
+                  </Button>
+                </div>
+              </InlineAlert>
+            )}
+            {!appendError && search.hasNextPage && (
+              <div className="flex justify-center border-t border-divider pt-3">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={search.isFetchingNextPage}
+                  onClick={() => void search.fetchNextPage().catch(() => undefined)}
+                >
+                  加载更多搜索结果
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </div>
 
-      {query && !search.isLoading && !search.isError && effectivePages > 1 && (
-        <div className="mt-3 flex items-center justify-end gap-2 border-t border-divider pt-3">
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={page <= 1}
-            onClick={() => updateParams({ page: page - 1 })}
-          >
-            上一页
-          </Button>
-          <span className="tnum text-xs text-text-3">第 {page} / {effectivePages} 页</span>
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={page >= effectivePages}
-            onClick={() => updateParams({ page: page + 1 })}
-          >
-            下一页
-          </Button>
+      {query && !search.isPending && !globalError && effectivePages > 0 && (
+        <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-divider pt-3">
+          <span className="tnum text-xs text-text-3">
+            已加载 {groups.reduce((sum, group) => sum + group.items.length, 0)} / {effectiveTotal} 条
+          </span>
         </div>
       )}
     </div>

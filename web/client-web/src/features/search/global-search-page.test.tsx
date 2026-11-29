@@ -59,14 +59,18 @@ function group(
   return { domain, label, totalCount, items }
 }
 
-function response(groups: SearchGroup[]): GlobalSearchResult {
+function response(
+  groups: SearchGroup[],
+  pageNumber = 1,
+  totalPages = 1,
+): GlobalSearchResult {
   const items = groups.flatMap((item) => item.items)
   return {
     items,
-    page: 1,
+    page: pageNumber,
     pageSize: 20,
     totalCount: groups.reduce((sum, item) => sum + item.totalCount, 0),
-    totalPages: 1,
+    totalPages,
     query: '研究',
     scope: 'all',
     match: 'all',
@@ -103,11 +107,17 @@ afterEach(() => {
 
 describe('GlobalSearchPage', () => {
   it('renders grouped task, event and note hits and links to the exact objects', async () => {
-    searchApiMock.query.mockResolvedValue(response([
-      group('note', '笔记', [result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`)]),
-      group('task', '任务', [result('task', TASK_ID, '研究任务', `/tasks?task=${TASK_ID}`)]),
-      group('event', '日程', [result('event', EVENT_ID, '研究日程', `/calendar?event=${EVENT_ID}`)]),
-    ]))
+    searchApiMock.query
+      .mockResolvedValueOnce(response([
+        group('note', '笔记', [], 43),
+        group('task', '任务', [], 1),
+        group('event', '日程', [], 1),
+      ], 1, 2))
+      .mockResolvedValueOnce(response([
+        group('note', '笔记', [result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`)], 43),
+        group('task', '任务', [result('task', TASK_ID, '研究任务', `/tasks?task=${TASK_ID}`)], 1),
+        group('event', '日程', [result('event', EVENT_ID, '研究日程', `/calendar?event=${EVENT_ID}`)], 1),
+      ], 2, 2))
 
     page('/search?q=%E7%A0%94%E7%A9%B6&match=any&sort=recent_edited&page=2')
 
@@ -119,7 +129,7 @@ describe('GlobalSearchPage', () => {
     expect(screen.getByRole('heading', { name: '日程' })).toBeTruthy()
 
     expect(screen.getByRole('link', { name: /研究笔记/ }).getAttribute('href'))
-      .toBe(`/native-notes?note=${NOTE_ID}`)
+      .toBe(`/native-notes?note=${NOTE_ID}&q=%E7%A0%94%E7%A9%B6&scope=all&match=any&sort=recent_edited&page=2&field=title`)
     expect(screen.getByRole('link', { name: /研究任务/ }).getAttribute('href'))
       .toBe(`/tasks?task=${TASK_ID}`)
     expect(screen.getByRole('link', { name: /研究日程/ }).getAttribute('href'))
@@ -131,11 +141,44 @@ describe('GlobalSearchPage', () => {
         scope: 'all',
         match: 'any',
         sort: 'recent_edited',
-        page: 2,
+        page: 1,
         pageSize: 20,
       },
       expect.anything(),
     )
+    expect(searchApiMock.query).toHaveBeenCalledWith(
+      expect.objectContaining({ page: 2 }),
+      expect.anything(),
+    )
+  })
+
+  it('restores a deep page by loading pages 1, 2 and 3 in order', async () => {
+    const hit = (id: string, title: string) => result(
+      'note',
+      id,
+      title,
+      `/native-notes?note=${id}`,
+    )
+    searchApiMock.query
+      .mockResolvedValueOnce(response([
+        group('note', '笔记', [hit(NOTE_ID, '第一页笔记')], 3),
+      ], 1, 3))
+      .mockResolvedValueOnce(response([
+        group('note', '笔记', [hit('77777777-7777-4777-8777-777777777777', '第二页笔记')], 3),
+      ], 2, 3))
+      .mockResolvedValueOnce(response([
+        group('note', '笔记', [hit('88888888-8888-4888-8888-888888888888', '第三页笔记')], 3),
+      ], 3, 3))
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&page=3')
+
+    expect(await screen.findByText('第三页笔记')).toBeTruthy()
+    expect(screen.getByText('第一页笔记')).toBeTruthy()
+    expect(screen.getByText('第二页笔记')).toBeTruthy()
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
+      .toEqual([1, 2, 3])
+    expect(screen.getByRole('link', { name: /第三页笔记/ }).getAttribute('href'))
+      .toContain('page=3')
   })
 
   it('keeps empty input from querying and distinguishes a true no-match result', async () => {
@@ -197,8 +240,8 @@ describe('GlobalSearchPage', () => {
     })
   })
 
-  it('pages through the aggregated result count and sends the URL page to the API', async () => {
-    searchApiMock.query.mockResolvedValue({
+  it('appends the next batch without dropping the first page and sends the next page to the API', async () => {
+    const first = {
       ...response([
         group('note', '笔记', [result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`)], 45),
         group('task', '任务', []),
@@ -206,18 +249,73 @@ describe('GlobalSearchPage', () => {
       ]),
       totalCount: 45,
       totalPages: 3,
-    })
+    }
+    const second = {
+      ...response([
+        group('note', '笔记', [result('note', '77777777-7777-4777-8777-777777777777', '研究第二篇', '/native-notes?note=77777777-7777-4777-8777-777777777777')], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ]),
+      page: 2,
+      totalCount: 45,
+      totalPages: 3,
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(second)
 
     page('/search?q=%E7%A0%94%E7%A9%B6')
 
     expect(await screen.findByText('研究笔记')).toBeTruthy()
-    expect(screen.getByText('第 1 / 3 页')).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: '下一页' }))
+    expect(screen.getByText('已加载 1 / 45 条')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
 
     await waitFor(() => expect(searchApiMock.query).toHaveBeenLastCalledWith(
       expect.objectContaining({ q: '研究', page: 2, pageSize: 20 }),
       expect.anything(),
     ))
+    expect(await screen.findByText('研究第二篇')).toBeTruthy()
+    expect(screen.getByText('研究笔记')).toBeTruthy()
+    expect(screen.getByText('已加载 2 / 45 条')).toBeTruthy()
+  })
+
+  it('keeps loaded results when appending the next batch fails, then retries the same next page', async () => {
+    const first = {
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`)], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ]),
+      totalCount: 45,
+      totalPages: 3,
+    }
+    const second = {
+      ...response([
+        group('note', '笔记', [result('note', '77777777-7777-4777-8777-777777777777', '研究第二篇', '/native-notes?note=77777777-7777-4777-8777-777777777777')], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ]),
+      page: 2,
+      totalCount: 45,
+      totalPages: 3,
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new ApiError('分批加载超时', 50401, 504, null, null, 'corr-append'))
+      .mockResolvedValueOnce(second)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6')
+
+    expect(await screen.findByText('研究笔记')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+    expect(await screen.findByText('分批加载超时')).toBeTruthy()
+    expect(screen.getByText('研究笔记')).toBeTruthy()
+    expect(screen.getByText(/corr-append/)).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: '重试加载' }))
+    expect(await screen.findByText('研究第二篇')).toBeTruthy()
+    expect(screen.getByText('研究笔记')).toBeTruthy()
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({ page: 2, pageSize: 20 })
   })
 
   it('shows the server correlation id when the aggregate request fails', async () => {

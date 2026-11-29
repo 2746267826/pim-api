@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { createMemoryRouter, RouterProvider, useNavigate } from 'react-router'
+import { createMemoryRouter, RouterProvider, useLocation, useNavigate } from 'react-router'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { navGroupsForRole } from '@/app/nav'
 import { ApiError } from '@/api/client'
@@ -162,6 +162,11 @@ function ProcessingPage() {
   </div>
 }
 
+function SearchPage() {
+  const location = useLocation()
+  return <p>搜索页 {location.pathname}{location.search}</p>
+}
+
 function page(initialEntry = '/native-notes') {
   client = new QueryClient({
     defaultOptions: {
@@ -178,6 +183,7 @@ function page(initialEntry = '/native-notes') {
       </QueryClientProvider>,
     },
     { path: '/native-notes/processing', element: <ProcessingPage /> },
+    { path: '/search', element: <SearchPage /> },
     { path: '/quick-notes', element: <p>旧记录页</p> },
   ], { initialEntries: [initialEntry] })
   return render(<RouterProvider router={testRouter} />)
@@ -296,7 +302,7 @@ describe('NativeNotesPage', () => {
     page()
     await screen.findByText('课堂笔记')
     expect(screen.getByRole('button', { name: /新建笔记/ })).toBeTruthy()
-    expect(screen.getByRole('textbox', { name: '搜索笔记标题' })).toBeTruthy()
+    expect(screen.getByRole('textbox', { name: '筛选已加载笔记标题' })).toBeTruthy()
     const more = screen.getByText(/更多：旧记录与导入/).closest('details')
     expect(more?.open).toBe(false)
 
@@ -308,6 +314,28 @@ describe('NativeNotesPage', () => {
     expect(screen.getByText(/仅用于可选的 Android 文件交换或备份恢复/)).toBeTruthy()
     expect(screen.getByRole('button', { name: '选择笔记包' })).toBeTruthy()
     expect(screen.getByText(/不会自动合并、覆盖或删除旧记录/)).toBeTruthy()
+  })
+
+  it('hands the loaded-title filter to server full-text search with note scope', async () => {
+    page()
+    await screen.findByText('课堂笔记')
+    await userEvent.type(screen.getByLabelText('筛选已加载笔记标题'), '梯度')
+    await userEvent.click(screen.getByRole('button', { name: '全文搜索' }))
+
+    await waitFor(() => expect(testRouter.state.location.pathname).toBe('/search'))
+    expect(testRouter.state.location.search).toBe('?scope=note&q=%E6%A2%AF%E5%BA%A6')
+    expect(await screen.findByText(/搜索页/)).toBeTruthy()
+  })
+
+  it('locates a server-declared body block and keeps the return search conditions', async () => {
+    page(`/native-notes?note=${noteId}&q=%E4%BF%9D%E7%95%99&field=body&index=1&match=any&sort=recent_created`)
+
+    expect(await screen.findByText(/全文搜索命中：正文 · 第 1 块/)).toBeTruthy()
+    const block = screen.getByLabelText('正文块 1') as HTMLTextAreaElement
+    await waitFor(() => expect(document.activeElement).toBe(block))
+    expect(block.selectionStart).toBe(block.value.indexOf('保留'))
+    expect(screen.getByRole('link', { name: '返回搜索结果' }).getAttribute('href'))
+      .toBe('/search?q=%E4%BF%9D%E7%95%99&scope=note&match=any&sort=recent_created')
   })
 
   it('does not block reading when upload limits or processing configuration are unavailable', async () => {

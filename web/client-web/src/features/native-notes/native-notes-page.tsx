@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useBlocker, useNavigate, useSearchParams } from 'react-router'
+import { Link, useBlocker, useNavigate, useSearchParams } from 'react-router'
 import {
   ArrowRight,
   BookOpenText,
   FilePlus2,
   Mic,
   RefreshCw,
+  Search,
   Sparkles,
   Upload,
 } from 'lucide-react'
@@ -17,6 +18,11 @@ import { formatTime } from '@/lib/datetime'
 import { useAuth } from '@/features/auth/auth-context'
 import { quickNotesApi } from '@/features/quick-notes/api'
 import type { QuickNoteListItem } from '@/features/quick-notes/types'
+import {
+  noteSearchFieldLabel,
+  parseNoteSearchTarget,
+  returnToSearchHref,
+} from '@/features/search/note-result-target'
 import { groupNoteLibrary, type NoteLibraryEntry } from './library-model'
 import { bindNativeNotesApi } from './api'
 import { createMaterialId, type NoteMaterialUpload } from './material-model'
@@ -85,6 +91,14 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const allowInternalNavigationRef = useRef(false)
   const selectedNoteId = params.get('note') ?? ''
   const selectedVersionId = canViewVersions ? params.get('version') ?? '' : ''
+  const noteSearchTarget = useMemo(() => parseNoteSearchTarget(params), [params])
+  const fullTextHref = useMemo(() => {
+    const next = new URLSearchParams({ scope: 'note' })
+    const query = search.trim()
+    if (query) next.set('q', query)
+    return `/search?${next.toString()}`
+  }, [search])
+  const returnSearchHref = useMemo(() => returnToSearchHref(params), [params])
   const changeInternalNavigation = useCallback((change: () => void) => {
     allowInternalNavigationRef.current = true
     change()
@@ -498,6 +512,22 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
         : '笔记会保存到服务器。发生真实冲突时，可先比较服务器当前内容与另一份已保存内容，再决定采用哪一份。'}
     </p>
 
+    {noteSearchTarget && selectedNoteId && (
+      <div className="flex flex-wrap items-center gap-2 rounded-card border border-info-border bg-info-soft px-3 py-2 text-xs text-text-2" role="status">
+        <Search className="size-4 shrink-0 text-primary" aria-hidden />
+        <span className="min-w-0 flex-1">
+          来自全文搜索，命中“{noteSearchFieldLabel(noteSearchTarget.field)}”
+          {noteSearchTarget.index ? ` · 第 ${noteSearchTarget.index} 块` : ''}。
+          {noteSearchTarget.field !== 'body' && noteSearchTarget.field !== 'title'
+            ? ' 当前编辑页不展示该内容时，会保留命中的准确入口提示。'
+            : ' 已在当前页面试定位并把焦点带到命中位置。'}
+        </span>
+        <Link className="font-medium text-primary hover:underline" to={returnSearchHref}>
+          返回搜索结果
+        </Link>
+      </div>
+    )}
+
     <div className="grid gap-4 xl:grid-cols-[minmax(260px,.72fr)_minmax(0,1.6fr)]">
       <div className="min-w-0">
         <Card className="overflow-hidden">
@@ -509,7 +539,16 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
               </div>
               <Button size="sm" variant="ghost" aria-label="刷新笔记库" onClick={() => void sources.refetch()}><RefreshCw className="size-4" aria-hidden /></Button>
             </div>
-            <Input className="mt-3" aria-label="搜索笔记标题" placeholder="搜索标题…" value={search} onChange={(event) => setSearch(event.target.value)} />
+            <form className="mt-3 space-y-2" onSubmit={(event) => {
+              event.preventDefault()
+              navigate(fullTextHref)
+            }}>
+              <Input aria-label="筛选已加载笔记标题" placeholder="筛选已加载标题…" value={search} onChange={(event) => setSearch(event.target.value)} />
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="min-w-0 flex-1 text-[11px] leading-4 text-text-4">标题筛选只查已加载列表；全文搜索会检索服务器上的标题、正文、转写、总结、概览和标签。</p>
+                <Button size="sm" variant="secondary" type="submit"><Search className="size-4" aria-hidden />全文搜索</Button>
+              </div>
+            </form>
           </div>
           <div className="max-h-[min(72vh,52rem)] overflow-y-auto p-2">
             {sources.isPending ? <div className="space-y-2 p-2">{Array.from({ length: 5 }, (_, index) => <Skeleton key={index} className="h-24" />)}</div>
@@ -620,6 +659,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
               showVersionDetails={canViewVersions}
               versionId={selectedVersionId || selectedSource?.versionId || selectedCurrent.data?.upload.versionId}
               seed={seed ?? undefined}
+              searchTarget={noteSearchTarget}
               onDirtyChange={setEditorDirty}
               onSaved={(upload) => void saved(upload)}
               promoteInFlight={promoteInFlight}
