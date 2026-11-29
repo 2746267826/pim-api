@@ -418,20 +418,12 @@ function serializeSnapshot(
   return { blocks, omittedAttachmentCount }
 }
 
-function snapshotFingerprint(snapshot: NoteDraftSnapshot): string {
-  return JSON.stringify({
-    title: snapshot.title,
-    blocks: serializeSnapshot(snapshot, false).blocks,
-    baseVersionId: snapshot.baseVersionId,
-  })
-}
-
-function storedDraftFingerprint(draft: StoredNoteDraft): string {
-  return JSON.stringify({
-    title: draft.title,
-    blocks: draft.blocks,
-    baseVersionId: draft.baseVersionId,
-  })
+function storedDraftMatchesSnapshot(draft: StoredNoteDraft, snapshot: NoteDraftSnapshot): boolean {
+  if (draft.title !== snapshot.title || draft.baseVersionId !== snapshot.baseVersionId) return false
+  const omittedAttachmentCount = draft.omittedAttachmentCount ?? 0
+  const serialized = serializeSnapshot(snapshot, omittedAttachmentCount > 0)
+  return serialized.omittedAttachmentCount === omittedAttachmentCount &&
+    JSON.stringify(serialized.blocks) === JSON.stringify(draft.blocks)
 }
 
 function recoveryKey(key: string, now: Date): string {
@@ -505,7 +497,7 @@ export function saveNoteDraft(
   }
   const revision = previous?.localRevision ?? 0
   if (expectedRevision !== undefined && expectedRevision !== revision &&
-      (!previous || snapshotFingerprint(snapshot) !== storedDraftFingerprint(previous))) {
+      (!previous || !storedDraftMatchesSnapshot(previous, snapshot))) {
     const recovery = preserveRecovery(key, JSON.stringify({
       schemaVersion: 1,
       binding: scope,
@@ -580,9 +572,10 @@ export function clearNoteDraft(
 }
 
 /**
- * Clear a draft only when its content still matches the snapshot that just reached the server.
- * A debounce may advance localRevision after the pre-save write; content equality makes that
- * safe, while a different draft from another tab is preserved.
+ * Clear a draft only when its stored content still matches the snapshot that just reached the server.
+ * A debounce may advance localRevision after the pre-save write; content equality makes that safe.
+ * Over-budget drafts persist only the title/body projection, so compare that projection instead of
+ * the full attachment snapshot; a different projection from another tab is preserved.
  */
 export function clearNoteDraftForSnapshot(
   scope: NoteDraftScope,
@@ -596,7 +589,7 @@ export function clearNoteDraftForSnapshot(
   if (raw == null) return { ok: true }
   const loaded = readDraft(scope, key, raw)
   if (loaded.status !== 'ok') return { ok: false, error: loaded.error }
-  if (storedDraftFingerprint(loaded.draft) !== snapshotFingerprint(snapshot)) {
+  if (!storedDraftMatchesSnapshot(loaded.draft, snapshot)) {
     return {
       ok: false,
       error: {

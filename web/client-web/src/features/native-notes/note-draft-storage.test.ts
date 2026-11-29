@@ -49,6 +49,16 @@ function snapshot(title = '标题', blocks: MaterialDraftBlock[] = [markdown]) {
   return { title, blocks, baseVersionId: 'version-1' as string | null }
 }
 
+function oversizedPhoto(id: string, assetId: string): MaterialDraftBlock {
+  return {
+    kind: 'photo',
+    id,
+    assetId,
+    mimeType: 'image/png',
+    bytes: new Uint8Array(3_050_000),
+  }
+}
+
 beforeEach(() => {
   localStorage.clear()
   vi.restoreAllMocks()
@@ -234,13 +244,7 @@ describe('原生笔记本机草稿存储', () => {
   })
 
   it('超出存储预算时省略新附件但保留正文，并记录未持久附件数', () => {
-    const hugePhoto: MaterialDraftBlock = {
-      kind: 'photo',
-      id: 'photo-huge',
-      assetId: 'asset-huge',
-      mimeType: 'image/png',
-      bytes: new Uint8Array(3_050_000),
-    }
+    const hugePhoto = oversizedPhoto('photo-huge', 'asset-huge')
     const result = saveNoteDraft(scope, snapshot('大附件草稿', [markdown, hugePhoto]), undefined, now)
     expect(result.ok).toBe(true)
     if (!result.ok) return
@@ -251,6 +255,71 @@ describe('原生笔记本机草稿存储', () => {
     if (loaded.status === 'ok') {
       expect(restoreStoredBlocks(loaded.draft, []).blocks.map((block) => block.kind)).toEqual(['markdown'])
     }
+  })
+
+  it('超预算省略附件后，完整快照的成功回执仍能清理本机草稿', () => {
+    const oversized = snapshot('大附件草稿', [markdown, oversizedPhoto('photo-huge', 'asset-huge')])
+    expect(saveNoteDraft(scope, oversized, undefined, now)).toMatchObject({
+      ok: true,
+      draft: { omittedAttachmentCount: 1 },
+    })
+    expect(loadNoteDraft(scope, now).status).toBe('ok')
+
+    expect(clearNoteDraftForSnapshot(scope, oversized)).toMatchObject({ ok: true })
+    expect(loadNoteDraft(scope, now).status).toBe('none')
+  })
+
+  it('超预算降级后，另一标签页改写正文仍会保留其草稿', () => {
+    const thisTab = snapshot('本页大附件草稿', [markdown, oversizedPhoto('photo-a', 'asset-a')])
+    expect(saveNoteDraft(scope, thisTab, undefined, now).ok).toBe(true)
+    const otherTab = snapshot('另一标签页大附件草稿', [
+      { kind: 'markdown', id: 'text-1', text: '另一标签页正文' },
+      oversizedPhoto('photo-b', 'asset-b'),
+    ])
+    expect(saveNoteDraft(scope, otherTab, 1, now)).toMatchObject({
+      ok: true,
+      draft: { localRevision: 2, omittedAttachmentCount: 1 },
+    })
+
+    const cleared = clearNoteDraftForSnapshot(scope, thisTab)
+    expect(cleared.ok).toBe(false)
+    if (!cleared.ok) expect(cleared.error.code).toBe('cross-tab-conflict')
+    expect(loadNoteDraft(scope, now)).toMatchObject({
+      status: 'ok',
+      draft: { title: '另一标签页大附件草稿', localRevision: 2 },
+    })
+  })
+
+  it('超预算降级后，省略附件数量变化仍视为跨标签冲突', () => {
+    const oneAttachment = snapshot('同一正文', [markdown, oversizedPhoto('photo-a', 'asset-a')])
+    expect(saveNoteDraft(scope, oneAttachment, undefined, now).ok).toBe(true)
+    const twoAttachments = snapshot('同一正文', [
+      markdown,
+      oversizedPhoto('photo-a', 'asset-a'),
+      oversizedPhoto('photo-b', 'asset-b'),
+    ])
+    expect(saveNoteDraft(scope, twoAttachments, 1, now)).toMatchObject({
+      ok: true,
+      draft: { localRevision: 2, omittedAttachmentCount: 2 },
+    })
+
+    const cleared = clearNoteDraftForSnapshot(scope, oneAttachment)
+    expect(cleared.ok).toBe(false)
+    if (!cleared.ok) expect(cleared.error.code).toBe('cross-tab-conflict')
+    expect(loadNoteDraft(scope, now)).toMatchObject({
+      status: 'ok',
+      draft: { localRevision: 2, omittedAttachmentCount: 2 },
+    })
+  })
+
+  it('超预算降级后，相同完整快照的旧 revision 仍允许幂等写入', () => {
+    const oversized = snapshot('大附件草稿', [markdown, oversizedPhoto('photo-huge', 'asset-huge')])
+    expect(saveNoteDraft(scope, oversized, undefined, now).ok).toBe(true)
+
+    expect(saveNoteDraft(scope, oversized, 0, now)).toMatchObject({
+      ok: true,
+      draft: { localRevision: 2, omittedAttachmentCount: 1 },
+    })
   })
 
   it('本机草稿 JSON 不包含访问令牌或刷新令牌字段', () => {
