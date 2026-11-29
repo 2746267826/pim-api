@@ -2732,7 +2732,10 @@ public sealed class NoteAsrBatchPersistenceTests
             childJobId = result.Job.Id;
         }
 
-        var stalePolledAt = DateTimeOffset.UtcNow.AddDays(-1);
+        // PostgreSQL timestamptz keeps microseconds; round-trip the same truncated value.
+        var staleTicks = DateTimeOffset.UtcNow.AddDays(-1).UtcTicks;
+        var stalePolledAt = new DateTimeOffset(
+            staleTicks - staleTicks % TimeSpan.TicksPerMillisecond, TimeSpan.Zero);
         Guid connectionId;
         await using (var db = NewDb(seed.Owner))
         {
@@ -2912,6 +2915,31 @@ public sealed class NoteAsrBatchPersistenceTests
                 routeConfig.ConsentVersion, NoteAsrExecutionMode.Batch, true, true),
             new NoteAsrBatchTarget(seed.ProfileId, seed.ProfileRevision, "consent-1", true, true),
             new NoteAsrReprocessReason(NoteAsrReprocessReasonKind.Quality, "retry partial slice"));
+
+        // The depth bound is independent from the per-source singleton: an over-deep source with
+        // no retry child yet is rejected before any provider work or durable child job exists.
+        await using (var db = NewDb(seed.Owner))
+        {
+            var audit = await db.AiRequestLogs.SingleAsync(x =>
+                x.UserId == seed.Owner && x.ClientRequestId == parentJobId &&
+                x.Purpose == NoteAsrBatchService.AuditPurpose);
+            audit.MetadataJson = """{"providerAttempted":true,"batchRetryDepth":5}""";
+            await db.SaveChangesAsync();
+            var service = NewService(db, seed.Owner, factory, noteAsr: RealNoteAsr(db, seed.Owner));
+            var bounded = await Assert.ThrowsAsync<DomainException>(() => service.RetryFailedItemsAsync(
+                retryRequest with { ClientTaskId = Guid.NewGuid() }, CancellationToken.None));
+            Assert.Equal(40901, bounded.ErrorCode);
+            Assert.Contains("重试已达上限", bounded.Message, StringComparison.Ordinal);
+            Assert.Equal(0, await db.NoteAsrBatchJobs.CountAsync(x => x.RetrySourceJobId == parentJobId));
+        }
+        await using (var db = NewDb(seed.Owner))
+        {
+            var audit = await db.AiRequestLogs.SingleAsync(x =>
+                x.UserId == seed.Owner && x.ClientRequestId == parentJobId &&
+                x.Purpose == NoteAsrBatchService.AuditPurpose);
+            audit.MetadataJson = """{"providerAttempted":true,"batchRetryDepth":0}""";
+            await db.SaveChangesAsync();
+        }
         await using (var db = NewDb(seed.Owner))
         {
             var service = NewService(db, seed.Owner, factory, noteAsr: RealNoteAsr(db, seed.Owner));
@@ -2971,21 +2999,6 @@ public sealed class NoteAsrBatchPersistenceTests
                 CancellationToken.None);
             Assert.Equal(24L, usageView.TotalTokens);
             Assert.Equal(0, usageView.TokenUnknownRequestCount);
-        }
-
-        // The retry chain is explicitly bounded and auditable.
-        await using (var db = NewDb(seed.Owner))
-        {
-            var audit = await db.AiRequestLogs.SingleAsync(x =>
-                x.UserId == seed.Owner && x.ClientRequestId == parentJobId &&
-                x.Purpose == NoteAsrBatchService.AuditPurpose);
-            audit.MetadataJson = """{"providerAttempted":true,"batchRetryDepth":5}""";
-            await db.SaveChangesAsync();
-            var service = NewService(db, seed.Owner, factory, noteAsr: RealNoteAsr(db, seed.Owner));
-            var bounded = await Assert.ThrowsAsync<DomainException>(() => service.RetryFailedItemsAsync(
-                retryRequest with { ClientTaskId = Guid.NewGuid() }, CancellationToken.None));
-            Assert.Equal(40901, bounded.ErrorCode);
-            Assert.Contains("重试已达上限", bounded.Message, StringComparison.Ordinal);
         }
 
         await CleanupAsync(seed.Owner);
