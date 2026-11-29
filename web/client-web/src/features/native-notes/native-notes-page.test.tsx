@@ -107,6 +107,37 @@ const material: NoteMaterialVersion = {
     files: [],
   },
 }
+function completeMaterialUpload(id: string): NoteMaterialUpload {
+  const begin = nativeApi.begin.mock.calls.at(-1)?.[0] as {
+    noteId?: string
+    baseVersionId?: string | null
+    manifestJson?: string
+  } | undefined
+  const manifest = begin?.manifestJson
+    ? JSON.parse(begin.manifestJson) as {
+      files: Array<{ path: string; kind: string; sha256: string; sizeBytes: number }>
+    }
+    : { files: [] }
+  const partSize = material.upload.limits.partSizeBytes
+  return {
+    ...material.upload,
+    versionId: id,
+    noteId: begin?.noteId ?? noteId,
+    baseVersionId: begin?.baseVersionId ?? null,
+    currentVersionId: id,
+    phase: 'Uploaded',
+    isCurrent: true,
+    files: manifest.files.map((file, index) => {
+      const partCount = Math.ceil(file.sizeBytes / partSize)
+      return {
+        ...file,
+        index,
+        partCount,
+        uploadedParts: Array.from({ length: partCount }, (_, part) => part),
+      }
+    }),
+  }
+}
 const conflictInput = JSON.parse(inputJson) as {
   id: string
   note: { title: string }
@@ -1478,12 +1509,9 @@ describe('NativeNotesPage', () => {
   })
 
   it('clears the persisted draft only after the server save receipt', async () => {
-    nativeApi.complete.mockImplementationOnce(async (id: string) => ({
-      ...material.upload,
-      versionId: id,
-      baseVersionId: versionId,
-      phase: 'Uploaded',
-      isCurrent: true,
+    let resolveComplete!: (upload: NoteMaterialUpload) => void
+    nativeApi.complete.mockImplementationOnce(() => new Promise<NoteMaterialUpload>((resolve) => {
+      resolveComplete = resolve
     }))
     page()
     await userEvent.click((await screen.findByText('课堂笔记')).closest('button')!)
@@ -1503,7 +1531,8 @@ describe('NativeNotesPage', () => {
     expect(saveButton.disabled).toBe(false)
     await userEvent.click(saveButton)
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
-    await screen.findByText(/固定材料版本已保存/)
+    expect(localStorage.getItem(key)).toContain('保存成功后清理本机草稿')
+    resolveComplete(completeMaterialUpload(nativeApi.complete.mock.calls[0]![0] as string))
     await waitFor(() => expect(localStorage.getItem(key)).toBeNull())
   })
 
