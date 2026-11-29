@@ -1,12 +1,15 @@
 import { Navigate, useLocation } from 'react-router'
 import { LazyOutlet } from './lazy-outlet'
 import { useAuth } from '@/features/auth/auth-context'
-import { needsServerSetup } from '@/lib/apiBase'
+import { getApiBaseIssue, needsServerSetup } from '@/lib/apiBase'
+import { ApiBaseMigrationPage } from '@/features/server/api-base-migration-page'
 import { Button, EmptyState, Spinner } from '@/components/ui'
 import { ShieldAlert } from 'lucide-react'
 
 /** 壳内未配置 API 地址 → 强制进入首启向导 */
 export function RequireSetup() {
+  const issue = getApiBaseIssue()
+  if (issue) return <ApiBaseMigrationPage issue={issue} />
   if (needsServerSetup()) return <Navigate to="/setup" replace />
   return <LazyOutlet />
 }

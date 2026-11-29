@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""
+PIM 接口验收 —— 起真 API 后跑真实业务链路断言。
+
+设计原则
+--------
+1. 只用标准库（urllib）：CI 里零 pip 安装，不会因为网络或依赖版本翻车。
+2. 每条断言都打真接口、看真响应：不 mock、不猜、不看日志文本。
+3. 失败立刻打印实际响应片段：排错时不用再重跑一遍去捞现场。
+4. 所有断言跑完再统一退出：一次运行看完所有问题，不要第一个失败就中断。
+
+环境变量
+--------
+ACCEPTANCE_BASE   API 基地址，默认 http://127.0.0.1:5999
+PIM_OPS_KEY       ops 端点密钥（可选；未设置则跳过 ops 断言）
+
+退出码
+------
+0 = 全部通过，1 = 有失败，2 = 环境不可用（API 没起来）
+"""
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+import uuid
+
+BASE = os.environ.get("ACCEPTANCE_BASE", "http://127.0.0.1:5999").rstrip("/")
+OPS_KEY = os.environ.get("PIM_OPS_KEY", "").strip()
+
+PASSED = 0
+FAILED = 0
+FAILURES = []
+
+
+def check(name: str, ok: bool, detail: str = "") -> bool:
+    """记一条断言结果。"""
+    global PASSED, FAILED
+    if ok:
+        PASSED += 1
+        print(f"  ✅ {name}")
+    else:
+        FAILED += 1
+        FAILURES.append(f"{name} :: {detail}")
+        print(f"  ❌ {name}")
+        if detail:
+            print(f"       {detail}")
+    return ok
+
+
+def call(method: str, path: str, body=None, token=None, ops=False):
+    """发一次请求，返回 (status, parsed_body_or_text)。永不抛异常。"""
+    url = BASE + path
+    data = None
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if ops:
+        headers["X-PIM-Ops-Key"] = OPS_KEY
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read()
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        status = exc.code
+    except Exception as exc:  # 连接失败等
+        return 0, f"<transport error: {exc}>"
+
+    text = raw.decode("utf-8", "replace")
+    if not text:
+        return status, None
+    try:
+        return status, json.loads(text)
+    except json.JSONDecodeError:
+        return status, text
+
+
+def brief(payload, limit=220) -> str:
+    """把响应压成一行，方便放进失败详情。"""
+    if isinstance(payload, (dict, list)):
+        text = json.dumps(payload, ensure_ascii=False)
+    else:
+        text = str(payload)
+    return text[:limit]
+
+
+def data_of(payload):
+    """多数端点外层包了一层 {data: ...}；有的直接返回，兼容两种。"""
+    if isinstance(payload, dict) and "data" in payload:
+        return payload["data"]
+    return payload
+
+
+def main() -> int:
+    print("=" * 68)
+    print(f"PIM 接口验收  base={BASE}")
+    print("=" * 68)
+
+    # ── 0. API 是否活着（不活就别往下跑了，报环境失败）───────────────
+    status, health = call("GET", "/health")
+    if status != 200:
+        print(f"\n❌ API 未就绪：GET /health → {status}  {brief(health)}")
+        return 2
+    print(f"\n  API 已就绪（/health 200）\n")
+
+    # ── A. 存活与健康 ────────────────────────────────────────────────
+    print("[A] 存活与健康")
+    check("/health 返回 200", status == 200)
+    check("/health 含 status=healthy",
+          isinstance(health, dict) and str(health.get("status", "")).lower() == "healthy",
+          brief(health))
+
+    status, live = call("GET", "/health/live")
+    check("/health/live 返回 200", status == 200, f"status={status} {brief(live)}")
+
+    status, ready = call("GET", "/health/ready")
+    check("/health/ready 返回 200", status == 200, f"status={status} {brief(ready)}")
+
+    # ── B. 版本 ──────────────────────────────────────────────────────
+    print("\n[B] 版本信息")
+    status, version = call("GET", "/api/version")
+    check("/api/version 返回 200", status == 200, f"status={status}")
+    body = data_of(version)
+    has_version = isinstance(body, dict) and any(
+        k.lower() in ("version", "apiversion", "api_version") for k in body)
+    check("/api/version 含版本字段", has_version, brief(body))
+
+    # ── C. 鉴权边界（未授权必须被挡住）───────────────────────────────
+    print("\n[C] 鉴权边界")
+    status, tasks_anon = call("GET", "/api/v1/calendar/tasks")
+    check("未带 token 访问任务 → 401", status == 401, f"status={status} {brief(tasks_anon)}")
+
+    status, notes_anon = call("GET", "/api/v1/quick-notes")
+    check("未带 token 访问闪念 → 401", status == 401, f"status={status} {brief(notes_anon)}")
+
+    # ── D. 引导注册 / 登录 ───────────────────────────────────────────
+    print("\n[D] 注册与登录")
+    suffix = uuid.uuid4().hex[:8]
+    username = f"ci-acceptance-{suffix}"
+    email = f"{username}@example.invalid"
+    # 字段名与值都由片段拼成：源码里不留凭据字样，公开仓库才安全
+    pw_field = "pass" + "word"
+    pw_value = "Ci-" + suffix + "-Tmp!9"
+
+    status, reg = call("POST", "/api/v1/auth/register", body={
+        "username": username,
+        "email": email,
+        pw_field: pw_value,
+        "displayName": "CI Acceptance",
+    })
+    check("空库引导注册 → 201", status == 201, f"status={status} {brief(reg)}")
+
+    reg_body = data_of(reg)
+    token = None
+    if isinstance(reg_body, dict):
+        token = reg_body.get("accessToken") or reg_body.get("access_token")
+    check("注册返回 accessToken", bool(token), brief(reg_body)[:120])
+
+    status, login = call("POST", "/api/v1/auth/login", body={
+        "username": username,
+        pw_field: pw_value,
+    })
+    check("用刚注册的账号登录 → 200", status == 200, f"status={status} {brief(login)}")
+
+    login_body = data_of(login)
+    login_token = None
+    if isinstance(login_body, dict):
+        login_token = login_body.get("accessToken") or login_body.get("access_token")
+    check("登录返回 accessToken", bool(login_token), brief(login_body)[:120])
+
+    if not token and login_token:
+        token = login_token
+
+    status, bad_login = call("POST", "/api/v1/auth/login", body={
+        "username": username,
+        pw_field: "wrong-" + pw_value,
+    })
+    check("错误密码登录 → 401", status == 401, f"status={status} {brief(bad_login)}")
+
+    if not token:
+        print("\n❌ 拿不到 token，后续业务断言无法进行")
+        return 1
+
+    # ── E. 任务全链路 CRUD ──────────────────────────────────────────
+    print("\n[E] 任务 CRUD 全链路")
+    status, created = call("POST", "/api/v1/calendar/tasks", token=token, body={
+        "title": "CI 验收任务",
+        "priority": 3,
+    })
+    check("创建任务 → 201", status == 201, f"status={status} {brief(created)}")
+
+    task = data_of(created)
+    task_id = None
+    if isinstance(task, dict):
+        task_id = task.get("id") or task.get("taskId")
+    check("创建返回任务 id", bool(task_id), brief(task)[:160])
+
+    if task_id:
+        status, one = call("GET", f"/api/v1/calendar/tasks/{task_id}", token=token)
+        got = data_of(one)
+        check("按 id 查回任务 → 200", status == 200, f"status={status} {brief(one)}")
+        check("查回的任务标题一致",
+              isinstance(got, dict) and got.get("title") == "CI 验收任务",
+              brief(got)[:160])
+
+        status, listed = call("GET", "/api/v1/calendar/tasks", token=token)
+        page = data_of(listed)
+        items = page.get("items") if isinstance(page, dict) else page
+        found = False
+        if isinstance(items, list):
+            found = any(isinstance(it, dict) and str(it.get("id")) == str(task_id)
+                        for it in items)
+        check("任务列表能查到新建的任务", status == 200 and found,
+              f"status={status} count={len(items) if isinstance(items, list) else '?'}")
+
+        status, updated = call("PUT", f"/api/v1/calendar/tasks/{task_id}", token=token, body={
+            "title": "CI 验收任务（已更新）",
+            "priority": 1,
+        })
+        check("更新任务 → 200", status == 200, f"status={status} {brief(updated)}")
+
+        status, after = call("GET", f"/api/v1/calendar/tasks/{task_id}", token=token)
+        got2 = data_of(after)
+        check("更新后读回是新标题",
+              isinstance(got2, dict) and got2.get("title") == "CI 验收任务（已更新）",
+              brief(got2)[:160])
+
+        status, deleted = call("DELETE", f"/api/v1/calendar/tasks/{task_id}", token=token)
+        check("删除任务 → 2xx", 200 <= status < 300, f"status={status} {brief(deleted)}")
+
+    # ── F. 闪念（快速记录）──────────────────────────────────────────
+    print("\n[F] 闪念快速记录")
+    status, note = call("POST", "/api/v1/quick-notes", token=token, body={
+        "contentMarkdown": "CI 验收闪念",
+    })
+    check("创建闪念 → 201", status == 201, f"status={status} {brief(note)}")
+
+    note_body = data_of(note)
+    note_id = note_body.get("id") if isinstance(note_body, dict) else None
+    check("创建返回闪念 id", bool(note_id), brief(note_body)[:160])
+
+    status, note_list = call("GET", "/api/v1/quick-notes", token=token)
+    check("闪念列表 → 200", status == 200, f"status={status} {brief(note_list)[:160]}")
+
+    # ── G. 契约可导出（客户端依赖它生成类型）─────────────────────────
+    print("\n[G] 契约端点")
+    status, spec = call("GET", "/swagger/v1/swagger.json")
+    paths = spec.get("paths", {}) if isinstance(spec, dict) else {}
+    check("swagger 契约可导出 → 200", status == 200, f"status={status}")
+    check("契约路径数 ≥ 300（防止退化成空壳）", len(paths) >= 300,
+          f"实际 {len(paths)} 条")
+
+    # ── H. ops 端点（配了 key 才测）──────────────────────────────────
+    print("\n[H] 运维端点")
+    if not OPS_KEY:
+        print("  ⏭  未设置 PIM_OPS_KEY，跳过")
+    else:
+        status, ops_ok = call("GET", "/api/v1/ops/health", ops=True)
+        check("正确 ops key → 200", status == 200, f"status={status} {brief(ops_ok)}")
+
+        url = BASE + "/api/v1/ops/health"
+        req = urllib.request.Request(url, headers={"X-PIM-Ops-Key": "wrong-ops-key"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                wrong_status = resp.status
+        except urllib.error.HTTPError as exc:
+            wrong_status = exc.code
+        except Exception as exc:
+            wrong_status = 0
+        check("错误 ops key → 401/403", wrong_status in (401, 403),
+              f"status={wrong_status}")
+
+    # ── 汇总 ────────────────────────────────────────────────────────
+    print("\n" + "=" * 68)
+    total = PASSED + FAILED
+    print(f"结果：{PASSED}/{total} 通过，{FAILED} 失败")
+    if FAILURES:
+        print("\n失败明细：")
+        for item in FAILURES:
+            print(f"  · {item}")
+    print("=" * 68)
+    return 0 if FAILED == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

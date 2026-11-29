@@ -1,0 +1,373 @@
+name: api-acceptance
+
+# 接口验收：起一个真的 PIM API（真 PostgreSQL、真迁移链、真 JWT），
+# 然后用 scripts/ci/api-acceptance.py 打真实业务链路。
+#
+# 为什么放在 CI 而不是本地：
+#   本地主机只有 4 核 18G，和生产服务共用。起一次 API 要读几百 MB 的 DLL，
+#   多开几个实例就能把磁盘 IO 打满，连带把 cron / 数据库 / 网关一起拖死。
+#   CI runner 有 4 核 16G 独占，跑完即销毁，不欠任何资源账。
+#
+# 手动触发：gh workflow run api-acceptance.yml
+# 指定分支：gh workflow run api-acceptance.yml --ref <branch>
+#
+# 注意：本工作流只读仓库、只写本次运行的一次性临时库，不接触任何真实环境。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: api-acceptance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  acceptance:
+    name: 接口验收
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: pim_ci
+          POSTGRES_PASSWORD: pim_ci_temporary
+          POSTGRES_DB: pim_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DOTNET_VERSION: '8.0.x'
+      DOTNET_NOLOGO: 'true'
+      DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+      # 本次运行的一次性实例，凭据仅对该临时容器有效
+      PIM_TEST_CONN: "Host=127.0.0.1;Port=5432;Database=pim_ci;Username=pim_ci;Password=pim_ci_temporary"
+      PIM_OPS_KEY: acceptance-temporary-ops-key
+      ACCEPTANCE_BASE: http://127.0.0.1:5999
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Cache NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore Pim.sln
+
+      - name: Install EF tools
+        # 必须钉版本：不指定会装最新的 9.x/10.x，与 SDK 8.0 不兼容，
+        # 报 "Settings file 'DotnetToolSettings.xml' was not found in the package"。
+        # 这里装完立即验证，避免 `|| true` 把真失败藏起来。
+        run: |
+          dotnet tool install --global dotnet-ef --version 8.0.11 || true
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          dotnet ef --version || { echo "::error::dotnet-ef 安装失败（版本或 PATH 问题）"; exit 1; }
+
+      - name: 迁移链
+        run: |
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          dotnet ef database update \
+            --project src/Pim.Infrastructure/Pim.Infrastructure.csproj \
+            --startup-project src/Pim.Api/Pim.Api.csproj \
+            --connection "$PIM_TEST_CONN"
+
+      - name: 启动 API 并等待就绪
+        run: |
+          set -euo pipefail
+          openssl genrsa -out "$RUNNER_TEMP/jwt.pem" 2048
+          export ConnectionStrings__DefaultConnection="$PIM_TEST_CONN"
+          export Jwt__PrivateKeyPath="$RUNNER_TEMP/jwt.pem"
+          export DataProtection__KeysPath="$RUNNER_TEMP/dp_keys"
+          export PIM_OPS_KEY="$PIM_OPS_KEY"
+          export PIM_OPS_RO_CONNECTION="$PIM_TEST_CONN"
+          export ASPNETCORE_ENVIRONMENT=Test
+          export ASPNETCORE_URLS=http://127.0.0.1:5999
+
+          nohup dotnet run --project src/Pim.Api --no-launch-profile --no-restore \
+            > "$RUNNER_TEMP/api.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/api.pid"
+
+          READY=0
+          for _ in $(seq 1 90); do
+            if curl -sf http://127.0.0.1:5999/health >/dev/null 2>&1; then READY=1; break; fi
+            sleep 2
+          done
+
+          if [ "$READY" != "1" ]; then
+            echo "::error::API 未在 180s 内就绪"
+            tail -80 "$RUNNER_TEMP/api.log" || true
+            pkill -f "Pim.Api" 2>/dev/null || true
+            exit 1
+          fi
+          echo "API 已就绪（/health 200）"
+
+      - name: 跑接口验收
+        id: acceptance
+        run: |
+          set +e
+          python3 scripts/ci/api-acceptance.py 2>&1 | tee "$RUNNER_TEMP/acceptance.log"
+          RC=${PIPESTATUS[0]}
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          exit $RC
+
+      - name: 停止 API
+        if: always()
+        run: |
+          pkill -f "Pim.Api" 2>/dev/null || true
+          sleep 2
+          pkill -9 -f "Pim.Api" 2>/dev/null || true
+          echo "API 已停止"
+
+      - name: 上传日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/acceptance.log
+            ${{ runner.temp }}/api.log
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: 结果摘要
+        if: always()
+        run: |
+          echo "### 接口验收结果" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$RUNNER_TEMP/acceptance.log" ]; then
+            grep -E '^(  ✅|  ❌|结果：)' "$RUNNER_TEMP/acceptance.log" >> "$GITHUB_STEP_SUMMARY" || true
+          else
+            echo "未生成验收日志（API 可能没起来）" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # ══════════════════════════════════════════════════════════════════
+  # 前端 + 模拟上游验收
+  #
+  # 复刻「本地那套完整验收」：真 PostgreSQL + 真 API + 模拟 LLM 上游
+  # + 前端构建产物 + preview server，四者同时在线互相打通。
+  #
+  # 本地做这件事的代价：API 读 350-720MB、vite 预构建吃满 CPU、
+  # fake-ai 与浏览器再叠加，实测磁盘读 280 MB/s、IO 99.6%，
+  # 直接把 cron 与网关拖死。CI 上独占 4 核 16G，跑完销毁。
+  # ══════════════════════════════════════════════════════════════════
+  web-acceptance:
+    name: 前端 + 模拟上游
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: pim_ci
+          POSTGRES_PASSWORD: pim_ci_temporary
+          POSTGRES_DB: pim_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DOTNET_VERSION: '8.0.x'
+      NODE_VERSION: '22'
+      DOTNET_NOLOGO: 'true'
+      DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+      PIM_TEST_CONN: "Host=127.0.0.1;Port=5432;Database=pim_ci;Username=pim_ci;Password=pim_ci_temporary"
+      PIM_OPS_KEY: acceptance-temporary-ops-key
+      API_BASE: http://127.0.0.1:5999
+      FAKE_AI_PORT: '55999'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: web/client-web/package-lock.json
+
+      - name: Cache NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore + EF tools
+        run: |
+          dotnet restore Pim.sln
+          dotnet tool install --global dotnet-ef --version 8.0.11 || true
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          dotnet ef --version
+
+      - name: 迁移链
+        run: |
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          dotnet ef database update \
+            --project src/Pim.Infrastructure/Pim.Infrastructure.csproj \
+            --startup-project src/Pim.Api/Pim.Api.csproj \
+            --connection "$PIM_TEST_CONN"
+
+      - name: 起 API + 模拟上游（后台）
+        run: |
+          set -euo pipefail
+          openssl genrsa -out "$RUNNER_TEMP/jwt.pem" 2048
+          export ConnectionStrings__DefaultConnection="$PIM_TEST_CONN"
+          export Jwt__PrivateKeyPath="$RUNNER_TEMP/jwt.pem"
+          export DataProtection__KeysPath="$RUNNER_TEMP/dp_keys"
+          export PIM_OPS_KEY="$PIM_OPS_KEY"
+          export PIM_OPS_RO_CONNECTION="$PIM_TEST_CONN"
+          export ASPNETCORE_ENVIRONMENT=Test
+          export ASPNETCORE_URLS=http://127.0.0.1:5999
+
+          nohup dotnet run --project src/Pim.Api --no-launch-profile --no-restore \
+            > "$RUNNER_TEMP/api.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/api.pid"
+
+          nohup node scripts/ci/fake-ai-server.mjs \
+            > "$RUNNER_TEMP/fake-ai.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/fake-ai.pid"
+
+          # 等 API
+          READY=0
+          for _ in $(seq 1 90); do
+            if curl -sf "$API_BASE/health" >/dev/null 2>&1; then READY=1; break; fi
+            sleep 2
+          done
+          if [ "$READY" != "1" ]; then
+            echo "::error::API 未在 180s 内就绪"
+            tail -60 "$RUNNER_TEMP/api.log" || true
+            exit 1
+          fi
+          echo "✅ API 就绪"
+
+          # 等 fake-ai
+          for _ in $(seq 1 30); do
+            if curl -sf "http://127.0.0.1:$FAKE_AI_PORT/health" >/dev/null 2>&1; then
+              echo "✅ fake-ai-server 就绪"; break
+            fi
+            sleep 1
+          done
+          curl -sf "http://127.0.0.1:$FAKE_AI_PORT/health" >/dev/null || {
+            echo "::error::fake-ai-server 未就绪"; tail -30 "$RUNNER_TEMP/fake-ai.log"; exit 1; }
+
+      - name: 前端安装 + 构建
+        working-directory: web/client-web
+        run: |
+          npm ci
+          npm run build
+
+      - name: 起 preview 并做冒烟检查
+        run: |
+          set -euo pipefail
+          cd web/client-web
+          nohup npm run preview -- --host 127.0.0.1 --port 4173 \
+            > "$RUNNER_TEMP/preview.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/preview.pid"
+
+          READY=0
+          for _ in $(seq 1 45); do
+            if curl -sf http://127.0.0.1:4173/ >/dev/null 2>&1; then READY=1; break; fi
+            sleep 1
+          done
+          if [ "$READY" != "1" ]; then
+            echo "::error::vite preview 未在 45s 内就绪"
+            tail -40 "$RUNNER_TEMP/preview.log" || true
+            exit 1
+          fi
+
+          echo "== 冒烟检查 =="
+          FAIL=0
+          ok() { echo "  ✅ $1"; }
+          bad() { echo "  ❌ $1"; FAIL=1; }
+
+          # 前端首页
+          HTML=$(curl -sf http://127.0.0.1:4173/ || true)
+          [ -n "$HTML" ] && ok "前端首页返回内容（$(echo "$HTML" | wc -c) 字节）" || bad "前端首页为空"
+          echo "$HTML" | grep -qi '<div id="root"' && ok "首页含 React 挂载点" || bad "首页缺 #root 挂载点"
+          echo "$HTML" | grep -qi '<script' && ok "首页含脚本引用" || bad "首页无脚本引用"
+
+          # 前端静态资源可访问
+          ASSET=$(echo "$HTML" | grep -oE '/assets/[^"]+\.js' | head -1 || true)
+          if [ -n "$ASSET" ]; then
+            CODE=$(curl -sf -o /dev/null -w '%{http_code}' "http://127.0.0.1:4173$ASSET" || echo 000)
+            [ "$CODE" = "200" ] && ok "构建产物可访问（$ASSET）" || bad "构建产物 $ASSET 返回 $CODE"
+          else
+            bad "首页里找不到 /assets/*.js 引用"
+          fi
+
+          # 后端仍在线
+          curl -sf "$API_BASE/health" >/dev/null && ok "后端 /health 在线" || bad "后端 /health 失联"
+          curl -sf "$API_BASE/api/version" >/dev/null && ok "后端 /api/version 在线" || bad "后端 /api/version 失联"
+
+          # 模拟上游在线且可控制
+          FH=$(curl -sf "http://127.0.0.1:$FAKE_AI_PORT/health" || true)
+          echo "$FH" | grep -q '"status":"ok"' && ok "fake-ai-server 在线" || bad "fake-ai-server 失联"
+
+          # 打一次模拟上游，确认返回结构正确
+          RESP=$(curl -sf -X POST "http://127.0.0.1:$FAKE_AI_PORT/v1/chat/completions" \
+            -H 'content-type: application/json' \
+            -d '{"model":"fake-text","messages":[{"role":"user","content":"hi"}]}' || true)
+          echo "$RESP" | grep -q 'chat.completion' && ok "模拟上游返回 chat.completion" || bad "模拟上游响应异常：${RESP:0:120}"
+
+          # 四者共存：API + fake-ai + preview 同时在跑
+          pgrep -f 'Pim.Api' >/dev/null && ok "API 进程存活" || bad "API 进程已退出"
+          pgrep -f 'fake-ai-server' >/dev/null && ok "fake-ai 进程存活" || bad "fake-ai 进程已退出"
+          pgrep -f 'vite preview|preview --host' >/dev/null && ok "preview 进程存活" || bad "preview 进程已退出"
+
+          echo
+          if [ "$FAIL" = "1" ]; then echo "::error::冒烟检查有失败项"; exit 1; fi
+          echo "四服务共存冒烟检查全部通过"
+
+      - name: 停止服务
+        if: always()
+        run: |
+          for f in api preview fake-ai; do
+            [ -f "$RUNNER_TEMP/$f.pid" ] && kill "$(cat "$RUNNER_TEMP/$f.pid")" 2>/dev/null || true
+          done
+          pkill -f 'Pim.Api' 2>/dev/null || true
+          pkill -f 'fake-ai-server' 2>/dev/null || true
+          pkill -f 'vite preview' 2>/dev/null || true
+          sleep 2
+          echo "已停止"
+
+      - name: 上传日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-acceptance-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/api.log
+            ${{ runner.temp }}/fake-ai.log
+            ${{ runner.temp }}/preview.log
+          retention-days: 14
+          if-no-files-found: warn
+

@@ -688,8 +688,9 @@ export function serializeNoteDraftSnapshot(
 }
 
 export function draftRestoreWarning(draft: StoredNoteDraft, missingBlockCount: number): string {
-  const omitted = draft.blocks.filter((block) => block.kind !== 'markdown' && !block.saved).length +
-    (draft.omittedAttachmentCount ?? 0)
+  // New photo/ink blocks are restored from the draft itself; only the count recorded at save
+  // time describes attachments that were truly left out of local storage.
+  const omitted = draft.omittedAttachmentCount ?? 0
   if (omitted > 0 && missingBlockCount > 0) {
     return `已恢复标题和正文；${omitted} 个新附件与 ${missingBlockCount} 个原版本附件未写入本机草稿，请尽快保存到服务器。`
   }

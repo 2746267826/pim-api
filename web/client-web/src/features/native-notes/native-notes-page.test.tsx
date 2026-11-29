@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createMemoryRouter, RouterProvider, useNavigate } from 'react-router'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -59,6 +59,23 @@ const source = {
   title: '课堂笔记',
   currentVersionId: versionId,
   hasConflict: false,
+  createdAt: '2026-10-20T09:30:00Z',
+  lastModifiedAt: '2026-10-31T12:00:00Z',
+  audio: {
+    recordingCount: 1,
+    totalSamples: 1_040_000,
+    sampleRate: 16_000,
+    totalDurationMilliseconds: 65_000,
+  },
+  processing: {
+    uploadPhase: 'Uploaded',
+    uploadCreatedAt: '2026-11-01T10:00:00Z',
+    state: 'Completed' as const,
+    transcriptionState: 'Succeeded' as const,
+    organizationState: 'Succeeded' as const,
+    transcriptionUpdatedAt: '2026-11-01T10:05:00Z',
+    organizationUpdatedAt: '2026-11-01T10:07:00Z',
+  },
 }
 const inputJson = JSON.stringify({
   schemaVersion: 1,
@@ -1383,6 +1400,68 @@ describe('NativeNotesPage', () => {
     expect(screen.queryByText('正文已同步。')).toBeNull()
   })
 
+  it('restores locatable new photo and ink drafts without a missing-local-draft warning', async () => {
+    saveNoteDraft({
+      ownerId: authState.userId,
+      serverBinding: window.location.origin,
+      noteId,
+    }, {
+      title: '照片和手写都在本机',
+      blocks: [
+        { kind: 'markdown', id: blockId, text: '# 第一课\n\n保留原文。' },
+        {
+          kind: 'photo',
+          id: '55555555-5555-4555-8555-555555555555',
+          assetId: 'asset-photo-new',
+          mimeType: 'image/png',
+          bytes: new Uint8Array([1, 2, 3]),
+        },
+        {
+          kind: 'ink',
+          id: '66666666-6666-4666-8666-666666666666',
+          ink: { width: 320, height: 240, strokes: [] },
+          bytes: new Uint8Array([4, 5, 6]),
+        },
+      ],
+      baseVersionId: versionId,
+    })
+
+    page(`/native-notes?note=${noteId}`)
+    expect(await screen.findByText('已恢复本机未提交草稿')).toBeTruthy()
+    expect((await screen.findByAltText(/正文照片/)).getAttribute('src')).toContain('blob:')
+    expect(await screen.findByAltText(/手写卡片/)).toBeTruthy()
+    expect(screen.queryByText(/未写入本机草稿/)).toBeNull()
+    expect(screen.queryByText(/超过本机存储范围/)).toBeNull()
+  })
+
+  it('keeps the missing-original-attachment warning for a genuinely incomplete draft', async () => {
+    saveNoteDraft({
+      ownerId: authState.userId,
+      serverBinding: window.location.origin,
+      noteId,
+    }, {
+      title: '原附件无法还原',
+      blocks: [
+        { kind: 'markdown', id: blockId, text: '# 第一课\n\n保留原文。' },
+        {
+          kind: 'photo',
+          id: '88888888-8888-4888-8888-888888888888',
+          assetId: 'asset-photo-saved-missing',
+          mimeType: 'image/png',
+          sha256: 'b'.repeat(64),
+          fileIndex: 1,
+          bytes: new Uint8Array([7, 8, 9]),
+        },
+      ],
+      baseVersionId: versionId,
+    })
+
+    page(`/native-notes?note=${noteId}`)
+    expect(await screen.findByText('已恢复本机未提交草稿')).toBeTruthy()
+    expect(await screen.findByText('已恢复标题和正文；1 个原版本附件无法从固定版本还原，请核对后再保存。')).toBeTruthy()
+    expect(screen.queryByText(/个新附件/)).toBeNull()
+  })
+
   it('does not restore another owner draft for the same note id', async () => {
     const view = page()
     await userEvent.click((await screen.findByText('课堂笔记')).closest('button')!)
@@ -1585,5 +1664,253 @@ describe('NativeNotesPage', () => {
     })
     await waitFor(() => expect(nativeApi.uploadPart).not.toHaveBeenCalled())
     expect(nativeApi.complete).not.toHaveBeenCalled()
+  })
+
+  it('shows title, last modification time, cumulative recording duration and per-note processing states', async () => {
+    page()
+    expect(await screen.findByText('课堂笔记')).toBeTruthy()
+    expect(screen.getByText(/最后修改 10-31/)).toBeTruthy()
+    expect(screen.getByText('1 段录音 · 1 分 5 秒')).toBeTruthy()
+    expect(screen.getByText('已同步')).toBeTruthy()
+    expect(screen.getByText('上传完成')).toBeTruthy()
+    expect(screen.getByText('转写：已完成')).toBeTruthy()
+    expect(screen.getByText('整理：已完成')).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: '展开 课堂笔记 的处理详情' }))
+    expect(screen.getByText('创建')).toBeTruthy()
+    expect(screen.getByText('最后修改')).toBeTruthy()
+    expect(screen.getByText('上传开始')).toBeTruthy()
+    expect(screen.getByText('转写任务更新')).toBeTruthy()
+    expect(screen.getByText('整理任务更新')).toBeTruthy()
+  })
+
+  it('keeps upload, transcription, organization and conflict state attached to each note', async () => {
+    const completedId = '55555555-5555-4555-8555-555555555555'
+    const runningId = '66666666-6666-4666-8666-666666666666'
+    const completed = {
+      ...source,
+      noteId: completedId,
+      title: '已完成笔记',
+      lastModifiedAt: '2026-11-03T10:00:00Z',
+    }
+    const running = {
+      ...source,
+      noteId: runningId,
+      title: '处理中笔记',
+      hasConflict: true,
+      lastModifiedAt: '2026-11-02T10:00:00Z',
+      processing: {
+        ...source.processing,
+        state: 'Processing' as const,
+        transcriptionState: 'Running' as const,
+        organizationState: 'WaitingForAsr' as const,
+        transcriptionUpdatedAt: '2026-11-02T10:03:00Z',
+        organizationUpdatedAt: null,
+      },
+    }
+    nativeApi.notes.mockResolvedValue({ total: 2, offset: 0, items: [running, completed] })
+    page()
+
+    expect(await screen.findByText('已完成笔记')).toBeTruthy()
+    const completedCard = document.querySelector(`[data-note-id="${completedId}"]`) as HTMLElement
+    const runningCard = document.querySelector(`[data-note-id="${runningId}"]`) as HTMLElement
+    expect(within(completedCard).getByText('已同步')).toBeTruthy()
+    expect(within(completedCard).getByText('转写：已完成')).toBeTruthy()
+    expect(within(completedCard).getByText('整理：已完成')).toBeTruthy()
+    expect(within(runningCard).getByText('有待处理冲突')).toBeTruthy()
+    expect(within(runningCard).getByText('转写：进行中')).toBeTruthy()
+    expect(within(runningCard).getByText('整理：等待转写')).toBeTruthy()
+    expect(within(runningCard).queryByText('转写：已完成')).toBeNull()
+    expect(within(completedCard).queryByText('有待处理冲突')).toBeNull()
+  })
+
+  it('renders the cumulative recording duration across multiple recordings', async () => {
+    nativeApi.notes.mockResolvedValue({
+      total: 1,
+      offset: 0,
+      items: [{
+        ...source,
+        audio: {
+          recordingCount: 2,
+          totalSamples: 2_080_000,
+          sampleRate: 16_000,
+          totalDurationMilliseconds: 130_000,
+        },
+      }],
+    })
+    page()
+
+    expect(await screen.findByText('课堂笔记')).toBeTruthy()
+    expect(screen.getByText('2 段录音 · 2 分 10 秒')).toBeTruthy()
+  })
+
+  it('orders notes by last modification time, independent of creation and upload time', async () => {
+    const recentlyModified = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '旧创建后修改',
+      createdAt: '2026-10-01T09:30:00Z',
+      lastModifiedAt: '2026-11-03T10:00:00Z',
+      processing: { ...source.processing, uploadCreatedAt: '2026-11-01T10:00:00Z' },
+    }
+    const recentlyCreated = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '新创建未修改',
+      createdAt: '2026-10-30T09:30:00Z',
+      lastModifiedAt: '2026-10-30T09:30:00Z',
+      processing: { ...source.processing, uploadCreatedAt: '2026-11-04T10:00:00Z' },
+    }
+    nativeApi.notes.mockResolvedValue({
+      total: 2,
+      offset: 0,
+      items: [recentlyCreated, recentlyModified],
+    })
+    page()
+
+    expect(await screen.findByText('旧创建后修改')).toBeTruthy()
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+    expect(cardIds()).toEqual([recentlyModified.noteId, recentlyCreated.noteId])
+    expect(screen.getByText('按最后修改时间排列')).toBeTruthy()
+    expect(screen.queryByRole('combobox', { name: '笔记排序' })).toBeNull()
+  })
+
+  it('shows the empty state only after the server successfully returns no notes', async () => {
+    nativeApi.notes.mockResolvedValue({ total: 0, offset: 0, items: [] })
+    page()
+
+    expect(await screen.findByText('还没有原生笔记')).toBeTruthy()
+    expect(screen.queryByText('笔记库读取失败')).toBeNull()
+  })
+
+  it('uses a compact loading placeholder while the first list read is pending', async () => {
+    let release!: (value: { total: number; offset: number; items: typeof source[] }) => void
+    nativeApi.notes.mockReturnValue(new Promise((resolve) => { release = resolve }))
+    page()
+
+    expect(await screen.findByRole('status', { name: '正在读取笔记库' })).toBeTruthy()
+    expect(screen.getByText('正在读取笔记库…')).toBeTruthy()
+    expect(screen.queryByText('还没有原生笔记')).toBeNull()
+
+    release({ total: 0, offset: 0, items: [] })
+    expect(await screen.findByText('还没有原生笔记')).toBeTruthy()
+  })
+
+  it('shows the concrete first-read failure and retries in place', async () => {
+    nativeApi.notes.mockRejectedValueOnce(new Error('合成网络不可用'))
+    page()
+
+    expect(await screen.findByText('笔记库读取失败')).toBeTruthy()
+    expect(screen.getByText('合成网络不可用')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '重试读取' }))
+
+    expect(await screen.findByText('课堂笔记')).toBeTruthy()
+    expect(screen.queryByText('笔记库读取失败')).toBeNull()
+    expect(nativeApi.notes).toHaveBeenCalledTimes(2)
+  })
+
+  it('shows a permission failure and recovers through the same retry action', async () => {
+    nativeApi.notes.mockRejectedValueOnce(new ApiError('当前账号无权读取笔记库', 40301, 403))
+    page()
+
+    expect(await screen.findByText('笔记库读取失败')).toBeTruthy()
+    expect(screen.getByText('当前账号无权读取笔记库')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '重试读取' }))
+
+    expect(await screen.findByText('课堂笔记')).toBeTruthy()
+    expect(screen.queryByText('笔记库读取失败')).toBeNull()
+  })
+
+  it('keeps existing rows and their DOM when refresh fails, then recovers with retry', async () => {
+    page()
+    expect(await screen.findByText('课堂笔记')).toBeTruthy()
+    const row = document.querySelector(`[data-note-id="${noteId}"]`)
+    expect(row).toBeTruthy()
+
+    nativeApi.notes.mockRejectedValueOnce(new Error('刷新暂时失败'))
+    await userEvent.click(screen.getByRole('button', { name: '刷新笔记库' }))
+
+    expect(await screen.findByText('笔记库更新失败')).toBeTruthy()
+    expect(screen.getByText(/已保留当前列表与浏览位置/)).toBeTruthy()
+    expect(screen.getByText('课堂笔记')).toBeTruthy()
+    expect(document.querySelector(`[data-note-id="${noteId}"]`)).toBe(row)
+
+    await userEvent.click(screen.getByRole('button', { name: '重试更新' }))
+    await waitFor(() => expect(screen.queryByText('笔记库更新失败')).toBeNull())
+    expect(screen.getByText('课堂笔记')).toBeTruthy()
+    expect(document.querySelector(`[data-note-id="${noteId}"]`)).toBe(row)
+  })
+
+  it('renders old-server rows with explicit unknown time, audio and processing state', async () => {
+    nativeApi.notes.mockResolvedValue({
+      total: 1,
+      offset: 0,
+      items: [{ noteId, title: '旧服务笔记', currentVersionId: versionId, hasConflict: false }],
+    })
+    page()
+
+    expect(await screen.findByText('旧服务笔记')).toBeTruthy()
+    expect(screen.getByText('最后修改 未知')).toBeTruthy()
+    expect(screen.getByText('录音时长未知')).toBeTruthy()
+    expect(screen.getByText('状态未知')).toBeTruthy()
+    expect(screen.getByText('处理状态未知')).toBeTruthy()
+  })
+
+  it('distinguishes a search with no matches from a successfully empty library', async () => {
+    page()
+    expect(await screen.findByText('课堂笔记')).toBeTruthy()
+    await userEvent.type(screen.getByRole('textbox', { name: '搜索笔记标题' }), '不存在的标题')
+
+    expect(screen.getByText('没有匹配标题')).toBeTruthy()
+    expect(screen.queryByText('还没有原生笔记')).toBeNull()
+  })
+
+  it('isolates cached list queries by owner and server binding', async () => {
+    const view = page()
+    expect(await screen.findByText('课堂笔记')).toBeTruthy()
+    const oldOwner = authState.userId
+    const origin = window.location.origin
+    expect(client.getQueryData(['native-notes', oldOwner, origin, 'notes'])).toBeTruthy()
+
+    let releaseOther!: (value: { total: number; offset: number; items: typeof source[] }) => void
+    nativeApi.notes.mockReturnValueOnce(new Promise((resolve) => { releaseOther = resolve }))
+    nativeApi.notes.mockResolvedValue({
+      total: 1,
+      offset: 0,
+      items: [{ ...source, noteId: '99999999-9999-4999-8999-999999999999', title: '另一账号的笔记' }],
+    })
+    authState.userId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const nextRouter = createMemoryRouter([{
+      path: '/native-notes',
+      element: <QueryClientProvider client={client}><NativeNotesPage /></QueryClientProvider>,
+    }], { initialEntries: ['/native-notes'] })
+    view.rerender(<RouterProvider router={nextRouter} />)
+
+    expect(await screen.findByRole('status', { name: '正在读取笔记库' })).toBeTruthy()
+    expect(screen.queryByText('课堂笔记')).toBeNull()
+    releaseOther({
+      total: 1,
+      offset: 0,
+      items: [{ ...source, noteId: '99999999-9999-4999-8999-999999999999', title: '另一账号的笔记' }],
+    })
+    expect(await screen.findByText('另一账号的笔记')).toBeTruthy()
+    expect(client.getQueryData<{ pages: Array<{ items: Array<{ title: string }> }> }>([
+      'native-notes',
+      authState.userId,
+      origin,
+      'notes',
+    ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记')
+
+    setApiBase('https://other-server.synthetic.invalid')
+    await waitFor(() => expect(client.getQueryData<{
+      pages: Array<{ items: Array<{ title: string }> }>
+    }>([
+      'native-notes',
+      authState.userId,
+      'https://other-server.synthetic.invalid',
+      'notes',
+    ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记'))
+    expect(nativeApi.notes).toHaveBeenCalledTimes(3)
   })
 })

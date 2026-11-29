@@ -3,10 +3,22 @@ services:
     image: ghcr.io/2746267826/pim-api-server:${PIM_IMAGE_TAG:-latest}
     restart: unless-stopped
     ports:
-      - "0.0.0.0:${PIM_HTTP_PORT:-5858}:5000"
+      # 公网入口只由宿主机反向代理提供；API 端口仅绑定回环地址。
+      - "127.0.0.1:${PIM_HTTP_PORT:-5858}:5000"
     environment:
       - ASPNETCORE_ENVIRONMENT=Production
       - ASPNETCORE_URLS=http://+:5000
+      # 生产必须显式声明可信反代来源；API 不会默认信任回环，也不再从网段推导网关。
+      # 端口发布到宿主机回环时，连接 API 的来源通常是 pim-net 网关（默认 172.31.240.1/32）。
+      # 若反代是 pim-net 内的另一个容器，填它的 IP/CIDR；禁止 0.0.0.0/0 或 ::/0。
+      - PIM_TRUSTED_PROXIES=${PIM_TRUSTED_PROXIES:?PIM_TRUSTED_PROXIES must be set to the reverse proxy IP/CIDR}
+      # 生产默认拒绝所有明文数据请求（含回环反代）；仅健康检查、版本和 ACME 挑战保留明文。
+      # 回环反代必须正确发送可信的 X-Forwarded-Proto: https，不能依赖“来源是本机”绕过门禁。
+      - PIM_REQUIRE_HTTPS=${PIM_REQUIRE_HTTPS:-true}
+      - PIM_ALLOW_LOOPBACK_CLEARTEXT=${PIM_ALLOW_LOOPBACK_CLEARTEXT:-false}
+      - PIM_HSTS_MAX_AGE_SECONDS=${PIM_HSTS_MAX_AGE_SECONDS:-31536000}
+      # 跨域浏览器来源只能是 HTTPS；同源部署无需配置。留空时仅保留本机开发来源。
+      - PIM_CORS_ORIGINS=${PIM_CORS_ORIGINS:-}
       - TZ=Asia/Shanghai
       - ConnectionStrings__DefaultConnection=${PG_CONNECTION}
       - Jwt__PrivateKeyPath=/data/keys/jwt_private.pem
@@ -105,3 +117,8 @@ volumes:
 networks:
   pim-net:
     driver: bridge
+    ipam:
+      config:
+        # 固定网段便于把宿主机反代来源写成稳定的 PIM_TRUSTED_PROXIES（默认 172.31.240.1/32）；
+        # API 不再从网段推导代理，改网段时必须同步修改 PIM_TRUSTED_PROXIES。
+        - subnet: ${PIM_NETWORK_SUBNET:-172.31.240.0/24}

@@ -135,11 +135,65 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         var item = Assert.Single(page!.Data!.Items);
         Assert.Equal(fixture.Request.NoteId, item.NoteId);
         Assert.Equal(fixture.Request.VersionId, item.CurrentVersionId);
+        Assert.Equal("研究方法", item.Title);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1), item.CreatedAt);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1), item.LastModifiedAt);
+        Assert.Equal(1, item.Audio.RecordingCount);
+        Assert.Equal(160, item.Audio.TotalSamples);
+        Assert.Equal(16_000, item.Audio.SampleRate);
+        Assert.Equal(10, item.Audio.TotalDurationMilliseconds);
+        Assert.Equal("Uploaded", item.Processing.UploadPhase);
         var current = await client.GetFromJsonAsync<ApiResponse<NoteMaterialVersionDto>>(
             $"{Root}/{fixture.Request.NoteId}/current");
+        Assert.Equal(current!.Data!.Upload.CreatedAt, item.Processing.UploadCreatedAt);
+        Assert.Equal(NoteProcessingState.PendingProcessing, item.Processing.State);
+        Assert.Equal(NoteProcessingChainState.PendingStart, item.Processing.TranscriptionState);
+        Assert.Equal(NoteProcessingChainState.PendingStart, item.Processing.OrganizationState);
+        var otherPage = await otherClient.GetFromJsonAsync<ApiResponse<NativeNotePageDto>>(
+            Root + "?offset=0&limit=20");
+        Assert.Empty(otherPage!.Data!.Items);
         Assert.Equal(fixture.Request.InputJson, current!.Data!.InputJson);
         Assert.Equal(HttpStatusCode.NotFound,
             (await otherClient.GetAsync($"{Root}/{fixture.Request.NoteId}/current")).StatusCode);
+    }
+
+    [Fact]
+    public async Task ListOrdersNotesByCurrentMaterialLastModifiedTime()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "notes-list-order");
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var older = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteCreatedAtMillis: 100, inputCreatedAtMillis: 300);
+        var newer = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteCreatedAtMillis: 200, inputCreatedAtMillis: 400);
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        foreach (var fixture in new[] { older, newer })
+        {
+            await store.BeginAsync(owner.UserId, fixture.Request);
+            for (var file = 0; file < fixture.Content.Count; file++)
+            {
+                var bytes = fixture.Content[file];
+                for (var part = 0; part < (bytes.Length + NoteMaterialUploadOptions.PartSizeBytes - 1) /
+                     NoteMaterialUploadOptions.PartSizeBytes; part++)
+                {
+                    var start = part * NoteMaterialUploadOptions.PartSizeBytes;
+                    var chunk = bytes.AsSpan(start,
+                        Math.Min(NoteMaterialUploadOptions.PartSizeBytes, bytes.Length - start)).ToArray();
+                    var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(chunk)).ToLowerInvariant();
+                    await store.UploadPartAsync(owner.UserId, fixture.Request.VersionId, file, part, hash,
+                        new MemoryStream(chunk));
+                }
+            }
+            await store.CompleteAsync(owner.UserId, fixture.Request.VersionId);
+        }
+
+        var page = await client.GetFromJsonAsync<ApiResponse<NativeNotePageDto>>(Root + "?offset=0&limit=20");
+        Assert.Equal(new[] { newer.Request.NoteId, older.Request.NoteId },
+            page!.Data!.Items.Select(item => item.NoteId));
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(400), page.Data.Items[0].LastModifiedAt);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(300), page.Data.Items[1].LastModifiedAt);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(200), page.Data.Items[0].CreatedAt);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(100), page.Data.Items[1].CreatedAt);
     }
 
     [Fact]

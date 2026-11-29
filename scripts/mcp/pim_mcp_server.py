@@ -37,6 +37,7 @@ Conventions:
 
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -47,6 +48,7 @@ import contextvars
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 try:
@@ -69,7 +71,32 @@ except ImportError:
     from mcp.server.fastmcp import FastMCP
     _MCP_SDK_V2 = False
 
-PIM_API_URL = os.getenv("PIM_API_URL", "http://127.0.0.1:5858").rstrip("/")
+def _validate_pim_api_url(raw: str) -> str:
+    """Q04：远程 PIM API 必须使用 HTTPS；本机回环 HTTP 仅用于本地开发。"""
+    candidate = (raw or "").strip().rstrip("/")
+    parsed = urlsplit(candidate)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise RuntimeError("PIM_API_URL 必须是 http(s):// 绝对地址")
+    if parsed.username is not None or parsed.password is not None:
+        raise RuntimeError("PIM_API_URL 不能包含账号或密码")
+    if parsed.query or parsed.fragment:
+        raise RuntimeError("PIM_API_URL 不能包含查询参数或片段")
+    if parsed.scheme == "http":
+        host = parsed.hostname.lower()
+        loopback = host == "localhost"
+        if not loopback:
+            try:
+                loopback = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                loopback = False
+        if not loopback:
+            raise RuntimeError(
+                "PIM_API_URL 远程地址必须使用 HTTPS；只有 127.0.0.1、::1、localhost 允许 HTTP"
+            )
+    return candidate
+
+
+PIM_API_URL = _validate_pim_api_url(os.getenv("PIM_API_URL", "http://127.0.0.1:5858"))
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 
 # HTTP transport settings (Streamable HTTP). Only used when PIM_MCP_TRANSPORT=http.
@@ -77,6 +104,9 @@ _MCP_TRANSPORT = os.getenv("PIM_MCP_TRANSPORT", "stdio").strip().lower()
 _MCP_HOST = os.getenv("PIM_MCP_HOST", "0.0.0.0")
 _MCP_PORT = int(os.getenv("PIM_MCP_PORT", "8080"))
 _MCP_PATH = os.getenv("PIM_MCP_PATH", "/mcp")
+_MCP_ALLOW_CLEARTEXT = os.getenv("PIM_MCP_ALLOW_CLEARTEXT", "").strip().lower() in (
+    "1", "true", "yes"
+)
 
 # Token file candidates are checked in order; first existing file wins unless
 # PIM_TOKEN_FILE explicitly points to a path (even if not yet created).
@@ -137,6 +167,27 @@ _WRITE_TOOL_NAMES: set = set()
 
 def _http_mode() -> bool:
     return _MCP_TRANSPORT in ("http", "streamable-http")
+
+
+def _validate_http_bind(host: str, allow_cleartext: bool = False) -> str:
+    """Q04：HTTP 入站默认只允许回环明文；非回环绑定必须显式声明并自行提供 TLS 入口。"""
+    candidate = (host or "").strip()
+    if not candidate:
+        raise RuntimeError("PIM_MCP_HOST 不能为空")
+    if allow_cleartext:
+        return candidate
+    loopback = candidate.lower() == "localhost"
+    if not loopback:
+        try:
+            loopback = ipaddress.ip_address(candidate).is_loopback
+        except ValueError:
+            loopback = False
+    if loopback:
+        return candidate
+    raise RuntimeError(
+        "PIM_MCP_TRANSPORT=http 绑定非回环地址时必须显式设置 PIM_MCP_ALLOW_CLEARTEXT=true，"
+        "并由反向代理提供 HTTPS 入口；否则拒绝启动明文 MCP 服务"
+    )
 
 
 def _get_raw_request_token() -> Optional[str]:
@@ -3337,6 +3388,7 @@ def main() -> None:
     if _http_mode():
         import uvicorn
 
+        _validate_http_bind(_MCP_HOST, _MCP_ALLOW_CLEARTEXT)
         _wrap_tools_for_http()
         uvicorn.run(_build_http_app(), host=_MCP_HOST, port=_MCP_PORT, log_level="info")
     else:
