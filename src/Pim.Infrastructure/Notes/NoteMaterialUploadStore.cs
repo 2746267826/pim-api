@@ -99,11 +99,50 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         return new(await DescribeAsync(userId, versionId, entry, ledger, files, ct), request.InputJson, request.ManifestJson);
     }
 
-    public async Task<NativeNotePageDto> ListNativeNotesAsync(Guid userId, int offset, int limit, CancellationToken ct = default)
+    public async Task<NativeNotePageDto> ListNativeNotesAsync(
+        Guid userId,
+        int offset,
+        int limit,
+        Func<Guid, Guid, Guid, CancellationToken, Task<NativeNoteProcessingSummaryDto>> processing,
+        CancellationToken ct = default)
+    {
+        var notes = await ListForProcessingAsync(userId, offset, limit, ct);
+        var items = new List<NativeNoteSummaryDto>(notes.Items.Count);
+        foreach (var item in notes.Items)
+        {
+            var status = await processing(userId, item.NoteId, item.VersionId, ct);
+            items.Add(new(item.NoteId, item.Title, item.VersionId, item.HasConflict,
+                item.CreatedAt, item.LastModifiedAt, item.Audio, status));
+        }
+        return new(notes.Total, notes.Offset, items);
+    }
+
+    internal sealed record NativeNoteListEntry(
+        Guid NoteId,
+        string Title,
+        Guid VersionId,
+        bool HasConflict,
+        DateTimeOffset CreatedAt,
+        DateTimeOffset LastModifiedAt,
+        NativeNoteRecordingSummaryDto Audio);
+
+    internal sealed record NativeNoteListPage(
+        int Total,
+        int Offset,
+        IReadOnlyList<NativeNoteListEntry> Items);
+
+    internal async Task<NativeNoteListPage> ListForProcessingAsync(
+        Guid userId, int offset, int limit, CancellationToken ct = default)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        return await ReadListPageAsync(userId, offset, limit, ct);
+    }
+
+    private async Task<NativeNoteListPage> ReadListPageAsync(
+        Guid userId, int offset, int limit, CancellationToken ct)
     {
         if (offset < 0 || offset > _options.MaxVersionsPerUser || limit is < 1 or > 50)
             throw Invalid("笔记分页范围无效，单页最多50篇且起始位置不得超过账号版本上限");
-        await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
         var conflicts = ledger.Versions.Values.Where(item => item.Phase == "Conflict" || item.HasConflict)
@@ -114,16 +153,39 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
                 ledger.Versions.TryGetValue(Key(item.Head.Value), out var version) &&
                 version.NoteId == item.Parsed && version.Phase == "Uploaded")
             .Select(item => (NoteId: item.Parsed, VersionId: item.Head.Value, Entry: ledger.Versions[Key(item.Head.Value)],
-                HasConflict: conflicts.Contains(item.Parsed)))
-            .OrderByDescending(item => item.Entry.CreatedAt).ThenBy(item => item.NoteId).ToArray();
-        var page = new List<NativeNoteSummaryDto>();
-        foreach (var item in candidates.Skip(offset).Take(limit))
+                HasConflict: conflicts.Contains(item.Parsed))).ToArray();
+        var metadata = new Dictionary<Guid, NativeNoteMetadata>();
+        var ledgerChanged = false;
+        foreach (var item in candidates)
         {
+            if (item.Entry.LastModifiedAt is not null) continue;
             var request = await RequestAsync(userId, item.VersionId, ct);
             _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
-            page.Add(new(item.NoteId, ReadTitle(request.InputJson), item.VersionId, item.HasConflict));
+            var value = ReadMetadata(request.InputJson);
+            metadata[item.NoteId] = value;
+            ledger.Versions[Key(item.VersionId)] = item.Entry with { LastModifiedAt = value.LastModifiedAt };
+            ledgerChanged = true;
         }
-        return new(candidates.Length, offset, page);
+        if (ledgerChanged) await SaveLedgerAsync(userId, ledger, ct);
+        var ordered = candidates
+            .Select(item => (item.NoteId, item.VersionId, Entry: ledger.Versions[Key(item.VersionId)], item.HasConflict))
+            .OrderByDescending(item => item.Entry.LastModifiedAt ?? item.Entry.CreatedAt)
+            .ThenByDescending(item => item.Entry.CreatedAt)
+            .ThenBy(item => item.NoteId)
+            .ToArray();
+        var page = new List<NativeNoteListEntry>();
+        foreach (var item in ordered.Skip(offset).Take(limit))
+        {
+            if (!metadata.TryGetValue(item.NoteId, out var value))
+            {
+                var request = await RequestAsync(userId, item.VersionId, ct);
+                _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+                value = ReadMetadata(request.InputJson);
+            }
+            page.Add(new(item.NoteId, value.Title, item.VersionId, item.HasConflict,
+                value.CreatedAt, value.LastModifiedAt, value.Audio));
+        }
+        return new(ordered.Length, offset, page);
     }
 
     internal async Task<IReadOnlyList<NativeNoteSearchSource>> ListSearchSourcesAsync(
@@ -1009,11 +1071,30 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
     private static Guid? Current(Ledger ledger, Guid noteId) => ledger.Heads.TryGetValue(Key(noteId), out var id) ? id : null;
     private static string ReadTitle(string inputJson)
     {
+        return ReadMetadata(inputJson).Title;
+    }
+    internal static NativeNoteMetadata ReadMetadata(string inputJson)
+    {
         using var document = JsonDocument.Parse(inputJson);
-        var title = document.RootElement.GetProperty("note").GetProperty("title");
-        var value = title.ValueKind == JsonValueKind.String ? title.GetString() : null;
-        if (value is null || value.Length > 500) throw new InvalidDataException("Invalid native note title metadata");
-        return value;
+        var note = document.RootElement.GetProperty("note");
+        var titleNode = note.GetProperty("title");
+        var title = titleNode.ValueKind == JsonValueKind.String ? titleNode.GetString() : null;
+        if (title is null || title.Length > 500) throw new InvalidDataException("Invalid native note title metadata");
+        var createdAtMillis = note.GetProperty("createdAtMillis").GetInt64();
+        if (createdAtMillis is < 0 or > 253_402_300_799_999)
+            throw new InvalidDataException("Invalid native note creation time metadata");
+        var lastModifiedMillis = document.RootElement.GetProperty("createdAtMillis").GetInt64();
+        if (lastModifiedMillis is < 0 or > 253_402_300_799_999)
+            throw new InvalidDataException("Invalid native note modification time metadata");
+        if (lastModifiedMillis < createdAtMillis) lastModifiedMillis = createdAtMillis;
+        var recordings = document.RootElement.GetProperty("recordings");
+        var totalSamples = recordings.EnumerateArray().Sum(recording =>
+            recording.GetProperty("chunks").EnumerateArray().Sum(chunk => chunk.GetProperty("samples").GetInt64()));
+        return new(title,
+            DateTimeOffset.FromUnixTimeMilliseconds(createdAtMillis),
+            DateTimeOffset.FromUnixTimeMilliseconds(lastModifiedMillis),
+            new NativeNoteRecordingSummaryDto(recordings.GetArrayLength(), totalSamples, NoteAsrPlan.SampleRate,
+                totalSamples * 1000L / NoteAsrPlan.SampleRate));
     }
     private static NoteUploadedMaterial FileAt(IReadOnlyList<NoteUploadedMaterial> files, int index) => index >= 0 && index < files.Count
         ? files[index] : throw new DomainException(40401, "材料文件不存在");
@@ -1026,7 +1107,10 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
     private sealed record Ledger(Dictionary<string, StoredVersion> Versions, Dictionary<string, Guid> Heads,
         HashSet<string> Deletions, int SchemaVersion = 1);
     private sealed record StoredVersion(Guid NoteId, Guid? BaseVersionId, string Fingerprint, long SizeBytes,
-        DateTimeOffset CreatedAt, DateTimeOffset ExpiresAt, string Phase, bool HasConflict = false);
+        DateTimeOffset CreatedAt, DateTimeOffset ExpiresAt, string Phase, bool HasConflict = false,
+        DateTimeOffset? LastModifiedAt = null);
+    internal sealed record NativeNoteMetadata(string Title, DateTimeOffset CreatedAt, DateTimeOffset LastModifiedAt,
+        NativeNoteRecordingSummaryDto Audio);
 }
 
 internal sealed record NativeNoteSearchSource(
