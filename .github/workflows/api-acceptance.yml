@@ -148,30 +148,9 @@ jobs:
       - name: 交接清单摘要（种子模式）
         if: always() && inputs.seed_only
         run: |
-          {
-            echo "### A02/A04 甲乙种子清单"
-            echo ""
-            echo "API 基地址：$ACCEPTANCE_BASE（仅本次 runner 回环，job 结束即销毁）"
-            echo ""
-            echo "| 标题 | 账号 | noteId | 创建 | 正文编辑/整理 |"
-            echo "| --- | --- | --- | --- | --- |"
-            python3 - <<'PY'
-            import json, os
-            path = os.path.join(os.environ["RUNNER_TEMP"], "seed-manifest.json")
-            if not os.path.isfile(path):
-                print("（未生成 seed-manifest.json，接口播种可能失败；见 acceptance.log）")
-                raise SystemExit(0)
-            data = json.load(open(path, encoding="utf-8"))
-            for key, note in (data.get("notes") or {}).items():
-                if not isinstance(note, dict) or "title" not in note:
-                    continue
-                when = note.get("bodyEditedAt") or note.get("materialOnlyAt") or note.get("createdAt")
-                print(f"| {note['title']} | {note.get('account')} | {note.get('noteId')} | "
-                      f"{note.get('createdAt')} | {when} |")
-            print("")
-            print("查询词：", " / ".join(f"{k}={v}" for k, v in (data.get("queries") or {}).items()))
-            PY
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/ci/seed-manifest-summary.py > "$RUNNER_TEMP/seed-summary.md"
+          cat "$RUNNER_TEMP/seed-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/seed-summary.md"
 
       - name: 停止 API
         if: always()
