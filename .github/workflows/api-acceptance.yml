@@ -98,6 +98,8 @@ jobs:
           export DataProtection__KeysPath="$RUNNER_TEMP/dp_keys"
           export PIM_OPS_KEY="$PIM_OPS_KEY"
           export PIM_OPS_RO_CONNECTION="$PIM_TEST_CONN"
+          # 笔记材料落到一次性临时目录，不碰宿主机 /data；仅本次运行有效。
+          export NativeNotes__StorageRoot="$RUNNER_TEMP/native-notes"
           export ASPNETCORE_ENVIRONMENT=Test
           export ASPNETCORE_URLS=http://127.0.0.1:5999
 
@@ -121,6 +123,10 @@ jobs:
 
       - name: 跑接口验收
         id: acceptance
+        env:
+          PIM_NOTES_STORAGE_ROOT: ${{ runner.temp }}/native-notes
+          PIM_ACCEPTANCE_API_LOG: ${{ runner.temp }}/api.log
+          PIM_ACCEPTANCE_EVIDENCE: ${{ runner.temp }}/note-acceptance.json
         run: |
           set +e
           python3 scripts/ci/api-acceptance.py 2>&1 | tee "$RUNNER_TEMP/acceptance.log"
@@ -144,6 +150,7 @@ jobs:
           path: |
             ${{ runner.temp }}/acceptance.log
             ${{ runner.temp }}/api.log
+            ${{ runner.temp }}/note-acceptance.json
           retention-days: 14
           if-no-files-found: warn
 

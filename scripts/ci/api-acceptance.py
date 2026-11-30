@@ -19,10 +19,13 @@ PIM_OPS_KEY       ops 端点密钥（可选；未设置则跳过 ops 断言）
 0 = 全部通过，1 = 有失败，2 = 环境不可用（API 没起来）
 """
 
+import datetime
+import hashlib
 import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -32,6 +35,8 @@ OPS_KEY = os.environ.get("PIM_OPS_KEY", "").strip()
 PASSED = 0
 FAILED = 0
 FAILURES = []
+GAPS = []
+EVIDENCE = {"notes": {}, "search": [], "failures": []}
 
 
 def check(name: str, ok: bool, detail: str = "") -> bool:
@@ -49,14 +54,17 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
     return ok
 
 
-def call(method: str, path: str, body=None, token=None, ops=False):
-    """发一次请求，返回 (status, parsed_body_or_text)。永不抛异常。"""
+def call_full(method: str, path: str, body=None, token=None, ops=False, raw=None, content_type=None):
+    """发一次请求，返回 (status, parsed_body_or_text, headers)。永不抛异常。"""
     url = BASE + path
     data = None
     headers = {"Accept": "application/json"}
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
+    if raw is not None:
+        data = raw
+        headers["Content-Type"] = content_type or "application/octet-stream"
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if ops:
@@ -65,21 +73,29 @@ def call(method: str, path: str, body=None, token=None, ops=False):
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read()
+            raw_body = resp.read()
             status = resp.status
+            response_headers = dict(resp.headers.items())
     except urllib.error.HTTPError as exc:
-        raw = exc.read()
+        raw_body = exc.read()
         status = exc.code
+        response_headers = dict(exc.headers.items()) if exc.headers else {}
     except Exception as exc:  # 连接失败等
-        return 0, f"<transport error: {exc}>"
+        return 0, f"<transport error: {exc}>", {}
 
-    text = raw.decode("utf-8", "replace")
+    text = raw_body.decode("utf-8", "replace")
     if not text:
-        return status, None
+        return status, None, response_headers
     try:
-        return status, json.loads(text)
+        return status, json.loads(text), response_headers
     except json.JSONDecodeError:
-        return status, text
+        return status, text, response_headers
+
+
+def call(method: str, path: str, body=None, token=None, ops=False):
+    """发一次请求，返回 (status, parsed_body_or_text)。永不抛异常。"""
+    status, payload, _ = call_full(method, path, body=body, token=token, ops=ops)
+    return status, payload
 
 
 def brief(payload, limit=220) -> str:
@@ -98,6 +114,657 @@ def data_of(payload):
     return payload
 
 
+# ────────────────────────────────────────────────────────────────────────
+# A02/A04 笔记域合成验收（甲/乙隔离数据）
+#
+# 本段只做两件事：
+#   1. 用真实接口建立合成数据，打印每次执行由环境返回的 ID 与字段值；
+#   2. 按原文要求对照：已达成的用 check() 计入门禁，已知产品缺口用 gap() 记录。
+#
+# 缺口用 gap() 而不是 check(False)：本脚本是取证器，业务 RED 由单元测试 PR
+# 承担（独立复审后才改业务逻辑）。A02A04_STRICT=1 时缺口也会让脚本退出非零。
+# ────────────────────────────────────────────────────────────────────────
+
+NOTE_PART_SIZE = 1024 * 1024
+AUDIO_SAMPLE_RATE = 16000
+PNG_1X1 = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d49444154789c6360000000020001e221bc330000000049454e44ae426082")
+SIX_SOURCE_QUERIES = [
+    ("标题词Q1", "甲·标题词Q1", "标题"),
+    ("正文词Q2", "甲·正文定位", "正文"),
+    ("总结词Q4", "甲·材料定位", "总结"),
+    ("概览词Q5", "甲·材料定位", "概览"),
+    ("标签词Q6", "甲·材料定位", "标签"),
+]
+
+
+def sha256_hex(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def utc_ms(year, month, day, hour=0, minute=0) -> int:
+    return int(datetime.datetime(year, month, day, hour, minute,
+                                 tzinfo=datetime.timezone.utc).timestamp() * 1000)
+
+
+def iso_utc(millis) -> str:
+    return datetime.datetime.fromtimestamp(millis / 1000, datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+def gap(name: str, expected: str, actual: str):
+    """记录一条已知产品缺口：不计入门禁失败，但必须出现在汇总里。"""
+    GAPS.append(f"{name} :: 期望 {expected} :: 实际 {actual}")
+    print(f"  ⚠️  已知缺口：{name}")
+    print(f"       期望：{expected}")
+    print(f"       实际：{actual}")
+
+
+def wav_bytes(samples: int) -> bytes:
+    """16 kHz / 单声道 / 16-bit 的零值 WAV，头部须通过服务端严格校验。"""
+    data_length = samples * 2
+    header = bytearray(44)
+    header[0:4] = b"RIFF"
+    header[4:8] = (36 + data_length).to_bytes(4, "little")
+    header[8:16] = b"WAVEfmt "
+    header[16:20] = (16).to_bytes(4, "little")
+    header[20:22] = (1).to_bytes(2, "little")
+    header[22:24] = (1).to_bytes(2, "little")
+    header[24:28] = AUDIO_SAMPLE_RATE.to_bytes(4, "little")
+    header[28:32] = (AUDIO_SAMPLE_RATE * 2).to_bytes(4, "little")
+    header[32:34] = (2).to_bytes(2, "little")
+    header[34:36] = (16).to_bytes(2, "little")
+    header[36:40] = b"data"
+    header[40:44] = data_length.to_bytes(4, "little")
+    return bytes(header) + bytes(data_length)
+
+
+def compact(value) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def upload_note_version(token, note_id, note_obj, recordings, revision, root_ms,
+                        base_version_id=None, asset_bytes=None):
+    """按真实材料协议建立版本：begin → 分片 PUT → complete。
+
+    返回 (status, payload, failed_path)。失败时 failed_path 标识出问题的文件。
+    """
+    version_id = uuid.uuid4()
+    note_text = compact(note_obj)
+    recording_texts = [compact(item) for item in recordings]
+    input_json = ('{"schemaVersion":1,"id":"' + str(version_id)
+                  + '","createdAtMillis":' + str(root_ms) + ',"note":' + note_text
+                  + ',"recordings":[' + ",".join(recording_texts) + ']}')
+
+    materials = []
+    file_bytes = {}
+    markdown_parts = []
+    for block in note_obj["blocks"]:
+        if block["kind"] == "markdown":
+            markdown_parts.append(block["text"])
+        elif block["kind"] == "photo":
+            extension = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[
+                block["mimeType"]]
+            path = f"assets/{block['assetId']}.{extension}"
+            markdown_parts.append(f"![照片]({path})")
+            raw = (asset_bytes or {})[path]
+            materials.append({"path": path, "kind": "Photo", "sha256": sha256_hex(raw),
+                              "sizeBytes": len(raw), "blockId": block["id"]})
+            file_bytes[path] = raw
+        elif block["kind"] == "ink":
+            ink_text = compact(block["ink"])
+            path = f"assets/{block['id']}-{sha256_hex(ink_text.encode())}.png"
+            markdown_parts.append(
+                f"![手写卡片]({path})\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->")
+            raw = (asset_bytes or {})[path]
+            materials.append({"path": path, "kind": "InkPreview", "sha256": sha256_hex(raw),
+                              "sizeBytes": len(raw), "blockId": block["id"]})
+            file_bytes[path] = raw
+        else:
+            raise ValueError(f"unsupported block kind {block['kind']}")
+
+    markdown = "\n\n".join(markdown_parts).encode("utf-8")
+    note_raw = note_text.encode("utf-8")
+    file_bytes["note.json"] = note_raw
+    file_bytes["document.md"] = markdown
+    all_files = [
+        {"path": "note.json", "kind": "Document", "sha256": sha256_hex(note_raw),
+         "sizeBytes": len(note_raw)},
+        {"path": "document.md", "kind": "Markdown", "sha256": sha256_hex(markdown),
+         "sizeBytes": len(markdown)},
+    ]
+
+    for index, recording in enumerate(recordings):
+        text = recording_texts[index]
+        prefix = f"recordings/{recording['id']}"
+        all_files.append({"path": f"{prefix}/manifest.json", "kind": "RecordingManifest",
+                          "sha256": sha256_hex(text.encode()), "sizeBytes": len(text.encode()),
+                          "recordingId": recording["id"]})
+        file_bytes[f"{prefix}/manifest.json"] = text.encode()
+        for chunk in recording["chunks"]:
+            path = f"{prefix}/s{chunk['segment']:04d}-c{chunk['index']:06d}.wav"
+            raw = wav_bytes(chunk["samples"])
+            all_files.append({"path": path, "kind": "AudioChunk", "sha256": sha256_hex(raw),
+                              "sizeBytes": len(raw), "recordingId": recording["id"],
+                              "segment": chunk["segment"], "chunkIndex": chunk["index"],
+                              "samples": chunk["samples"]})
+            file_bytes[path] = raw
+    all_files.extend(materials)
+
+    manifest = {
+        "schemaVersion": 1,
+        "versionId": str(version_id),
+        "noteId": str(note_id),
+        "revision": revision,
+        "inputSha256": sha256_hex(input_json.encode()),
+        "files": all_files,
+    }
+    status, payload = call("POST", "/api/v1/native-notes/versions", token=token, body={
+        "versionId": str(version_id),
+        "noteId": str(note_id),
+        "baseVersionId": str(base_version_id) if base_version_id else None,
+        "inputJson": input_json,
+        "manifestJson": compact(manifest),
+        "storageConsent": True,
+    })
+    if status != 200:
+        return status, payload, "<begin>"
+    upload = data_of(payload) or {}
+    for item in upload.get("files") or []:
+        raw = file_bytes[item["path"]]
+        for part in range(int(item["partCount"])):
+            piece = raw[part * NOTE_PART_SIZE:(part + 1) * NOTE_PART_SIZE]
+            part_status, part_payload, _ = call_full(
+                "PUT",
+                f"/api/v1/native-notes/versions/{version_id}/files/{item['index']}"
+                f"/parts/{part}?sha256={sha256_hex(piece)}",
+                token=token, raw=piece)
+            if part_status != 200:
+                return part_status, part_payload, item["path"]
+    status, payload = call("POST", f"/api/v1/native-notes/versions/{version_id}/complete",
+                           token=token)
+    return status, payload, None if status == 200 else "<complete>"
+
+
+def list_notes(token, limit=50):
+    status, payload = call("GET", f"/api/v1/native-notes?offset=0&limit={limit}", token=token)
+    return status, data_of(payload) or {}
+
+
+def search_notes(token, q, match="all", sort=None, page=1, page_size=50, scope="note"):
+    params = {"q": q, "scope": scope, "page": page, "pageSize": page_size}
+    if match:
+        params["match"] = match
+    if sort:
+        params["sort"] = sort
+    status, payload, headers = call_full(
+        "GET", "/api/v1/search?" + urllib.parse.urlencode(params), token=token)
+    return status, data_of(payload) or {}, headers
+
+
+def titles_of(items):
+    return [item.get("title") for item in items or []]
+
+
+def by_note(items, note_id):
+    return next((item for item in items or [] if item.get("noteId") == str(note_id)), None)
+
+
+def run_note_domain(admin_token):
+    """A02/A04 首批：真实 API 的甲/乙合成清单与实测取证。"""
+    print("\n[I] 笔记列表 A02（隔离甲/乙合成数据）")
+    status, me = call("GET", "/api/v1/auth/me", token=admin_token)
+    me_body = data_of(me) or {}
+    admin_id = me_body.get("id") or me_body.get("userId") if isinstance(me_body, dict) else None
+    check("甲 读取自身身份", status == 200 and bool(admin_id),
+          f"status={status} {brief(me)[:160]}")
+    if not admin_id:
+        return
+
+    suffix = uuid.uuid4().hex[:8]
+    yi_name = f"ci-note-yi-{suffix}"
+    yi_password = "Yi-" + suffix + "-Tmp!9"
+    status, created_user = call("POST", "/api/v1/admin/users", token=admin_token, body={
+        "username": yi_name,
+        "email": f"{yi_name}@example.invalid",
+        "displayName": "CI 乙",
+        "password": yi_password,
+        "role": "user",
+    })
+    yi_body = data_of(created_user) or {}
+    yi_id = yi_body.get("id") if isinstance(yi_body, dict) else None
+    check("甲以管理员创建隔离账号乙", status == 201 and bool(yi_id),
+          f"status={status} {brief(created_user)[:160]}")
+    status, yi_login = call("POST", "/api/v1/auth/login", body={
+        "username": yi_name, "password": yi_password})
+    yi_data = data_of(yi_login) or {}
+    yi_token = yi_data.get("accessToken") if isinstance(yi_data, dict) else None
+    check("乙独立登录", status == 200 and bool(yi_token), brief(yi_login)[:120])
+    if not yi_token:
+        return
+
+    created_ms = utc_ms(2026, 10, 1, 0, 0)
+    edited_ms = utc_ms(2026, 11, 3, 2, 0)
+    upload_ms = utc_ms(2026, 11, 20, 0, 0)
+    record_ms = utc_ms(2026, 11, 21, 0, 0)
+    material_created_ms = utc_ms(2026, 10, 30, 1, 30)
+    material_ms = utc_ms(2026, 11, 10, 0, 0)
+
+    # N1：正文含「梯度」「学习率」；创建 10-01，正文编辑 11-03，之后仅上传录音 11-20。
+    n1 = uuid.uuid4()
+    block_a, block_b = str(uuid.uuid4()), str(uuid.uuid4())
+    blocks_v1 = [
+        {"id": block_a, "kind": "markdown", "text": "第一块：梯度更新步骤"},
+        {"id": block_b, "kind": "markdown", "text": "第二块：学习率调度"},
+    ]
+    blocks_v2 = [
+        {"id": block_a, "kind": "markdown", "text": "第一块：梯度更新步骤（正文词Q2）"},
+        {"id": block_b, "kind": "markdown", "text": "第二块：学习率调度，复习梯度"},
+    ]
+    n1_v1 = {"schemaVersion": 1, "id": str(n1), "revision": 1, "title": "甲·正文定位",
+             "createdAtMillis": created_ms, "blocks": blocks_v1}
+    status, payload, failed = upload_note_version(admin_token, n1, n1_v1, [], 1, created_ms)
+    v1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·正文定位 创建版本成功", status == 200 and bool(v1),
+          f"status={status} failed={failed} {brief(payload)[:200]}")
+    n1_v2 = dict(n1_v1, revision=2, blocks=blocks_v2)
+    status, payload, failed = upload_note_version(
+        admin_token, n1, n1_v2, [], 2, edited_ms, base_version_id=v1)
+    v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·正文定位 正文编辑版本成功", status == 200 and bool(v2),
+          f"status={status} failed={failed} {brief(payload)[:200]}")
+
+    rec_a, rec_b = str(uuid.uuid4()), str(uuid.uuid4())
+    recordings_65 = [
+        {"schemaVersion": 1, "id": rec_a, "noteId": str(n1), "createdAtMillis": created_ms,
+         "currentSegment": 1, "phase": "Completed",
+         "chunks": [{"segment": 1, "index": 1, "samples": 45 * 60 * AUDIO_SAMPLE_RATE,
+                     "format": "wav", "mimeType": "audio/wav"}]},
+        {"schemaVersion": 1, "id": rec_b, "noteId": str(n1), "createdAtMillis": created_ms,
+         "currentSegment": 1, "phase": "Completed",
+         "chunks": [{"segment": 1, "index": 1, "samples": 20 * 60 * AUDIO_SAMPLE_RATE,
+                     "format": "wav", "mimeType": "audio/wav"}]},
+    ]
+    status, payload, failed = upload_note_version(
+        admin_token, n1, n1_v2, recordings_65, 2, upload_ms, base_version_id=v2)
+    v3 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·正文定位 仅上传录音版本成功", status == 200 and bool(v3),
+          f"status={status} failed={failed} {brief(payload)[:200]}")
+
+    status, page = list_notes(admin_token)
+    item = by_note(page.get("items"), n1)
+    check("列表返回甲·正文定位", status == 200 and bool(item),
+          f"status={status} total={page.get('total')}")
+    if item:
+        audio = item.get("audio") or {}
+        check("A02-03 两段有效录音 45+20 分钟 = 65 分钟（只计一次）",
+              audio.get("recordingCount") == 2
+              and audio.get("totalSamples") == 65 * 60 * AUDIO_SAMPLE_RATE
+              and audio.get("totalDurationMilliseconds") == 65 * 60 * 1000,
+              compact(audio))
+        check("A02-02 创建时间取笔记创建时间（非上传时间）",
+              item.get("createdAt") == iso_utc(created_ms),
+              f"createdAt={item.get('createdAt')} 期望 {iso_utc(created_ms)}")
+        if item.get("lastModifiedAt") == iso_utc(edited_ms):
+            check("A02-02 最后编辑取正文编辑时间（仅上传录音不推进）", True)
+        else:
+            gap("A02-02 最后编辑应为正文编辑时间，只上传录音不得推进",
+                iso_utc(edited_ms),
+                f"lastModifiedAt={item.get('lastModifiedAt')}；"
+                f"上传版本时间={iso_utc(upload_ms)}")
+        EVIDENCE["notes"]["n1"] = {
+            "noteId": str(n1), "editedVersionId": v2, "uploadOnlyVersionId": v3,
+            "recordingIds": [rec_a, rec_b],
+            "createdAt": item.get("createdAt"),
+            "lastModifiedAt": item.get("lastModifiedAt"),
+            "audio": audio,
+        }
+
+        status, page2 = list_notes(admin_token)
+        again = by_note(page2.get("items"), n1) or {}
+        check("A02-03 暂停（不新增样本）累计保持 65 分钟",
+              (again.get("audio") or {}).get("totalDurationMilliseconds") == 65 * 60 * 1000,
+              compact(again.get("audio")))
+
+        recordings_70 = [
+            {"schemaVersion": 1, "id": rec_a, "noteId": str(n1), "createdAtMillis": created_ms,
+             "currentSegment": 2, "phase": "Completed",
+             "chunks": [
+                 {"segment": 1, "index": 1, "samples": 45 * 60 * AUDIO_SAMPLE_RATE,
+                  "format": "wav", "mimeType": "audio/wav"},
+                 {"segment": 2, "index": 1, "samples": 5 * 60 * AUDIO_SAMPLE_RATE,
+                  "format": "wav", "mimeType": "audio/wav"}]},
+            recordings_65[1],
+        ]
+        status, payload, failed = upload_note_version(
+            admin_token, n1, n1_v2, recordings_70, 2, record_ms, base_version_id=v3)
+        v4 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+        check("A02-03 恢复后新增 5 分钟版本成功", status == 200 and bool(v4),
+              f"status={status} failed={failed} {brief(payload)[:200]}")
+        status, page3 = list_notes(admin_token)
+        resumed = by_note(page3.get("items"), n1) or {}
+        check("A02-03 恢复后累计 70 分钟且不叠加历史版本",
+              (resumed.get("audio") or {}).get("totalDurationMilliseconds") == 70 * 60 * 1000,
+              compact(resumed.get("audio")))
+
+    # N2：材料整理来源（总结/概览/标签），创建 10-30，仅整理版本 11-10。
+    n2 = uuid.uuid4()
+    n2_note = {
+        "schemaVersion": 1, "id": str(n2), "revision": 1, "title": "甲·材料定位",
+        "createdAtMillis": material_created_ms,
+        "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown", "text": "材料整理说明"}],
+        "summary": "材料总结：梯度裁剪参数（总结词Q4）",
+        "overview": "概览：梯度概览（概览词Q5）",
+        "tags": ["梯度", "标签词Q6"],
+    }
+    status, payload, failed = upload_note_version(
+        admin_token, n2, n2_note, [], 1, material_created_ms)
+    n2_v1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·材料定位 创建版本成功", status == 200 and bool(n2_v1),
+          f"status={status} failed={failed} {brief(payload)[:200]}")
+    status, payload, failed = upload_note_version(
+        admin_token, n2, n2_note, [], 1, material_ms, base_version_id=n2_v1)
+    n2_v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·材料定位 仅整理版本成功（正文未改）", status == 200 and bool(n2_v2),
+          f"status={status} failed={failed} {brief(payload)[:200]}")
+
+    status, page4 = list_notes(admin_token)
+    n2_item = by_note(page4.get("items"), n2) or {}
+    if n2_item.get("lastModifiedAt") == iso_utc(material_created_ms):
+        check("A02-02 仅整理不推进最后编辑", True)
+    else:
+        gap("A02-02 仅整理不应推进最后编辑",
+            iso_utc(material_created_ms),
+            f"lastModifiedAt={n2_item.get('lastModifiedAt')}；整理版本时间={iso_utc(material_ms)}")
+    EVIDENCE["notes"]["n2"] = {
+        "noteId": str(n2), "materialVersionId": n2_v2,
+        "createdAt": n2_item.get("createdAt"),
+        "lastModifiedAt": n2_item.get("lastModifiedAt"),
+        "audio": n2_item.get("audio"),
+        "fields": {"summary": n2_note["summary"], "overview": n2_note["overview"],
+                   "tags": n2_note["tags"]},
+    }
+    check("A02-04 无录音笔记为明确零记录（不与读取失败混同）",
+          (n2_item.get("audio") or {}).get("recordingCount") == 0
+          and (n2_item.get("audio") or {}).get("totalSamples") == 0,
+          compact(n2_item.get("audio")))
+
+    # N3：只在标题出现的唯一词。
+    n3 = uuid.uuid4()
+    n3_note = {"schemaVersion": 1, "id": str(n3), "revision": 1, "title": "甲·标题词Q1",
+               "createdAtMillis": utc_ms(2026, 9, 1),
+               "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown", "text": "正文不含唯一词"}]}
+    status, payload, failed = upload_note_version(
+        admin_token, n3, n3_note, [], 1, utc_ms(2026, 9, 1))
+    check("甲·标题唯一词笔记创建成功", status == 200,
+          f"status={status} failed={failed} {brief(payload)[:200]}")
+
+    # N4：图片与手写材料（当前 schema 无识别文字字段，只种入材料本体）。
+    n4 = uuid.uuid4()
+    photo_id, ink_id = str(uuid.uuid4()), str(uuid.uuid4())
+    photo_path = f"assets/{photo_id}.png"
+    ink_obj = {"width": 400, "height": 300,
+               "strokes": [{"points": [{"x": 10, "y": 10}, {"x": 120, "y": 90}]}]}
+    ink_path = f"assets/{ink_id}-{sha256_hex(compact(ink_obj).encode())}.png"
+    n4_note = {
+        "schemaVersion": 1, "id": str(n4), "revision": 1, "title": "甲·材料卡片",
+        "createdAtMillis": utc_ms(2026, 9, 2),
+        "blocks": [
+            {"id": str(uuid.uuid4()), "kind": "markdown", "text": "含一张照片和一张手写卡片"},
+            {"id": str(uuid.uuid4()), "kind": "photo", "assetId": photo_id,
+             "mimeType": "image/png", "sha256": sha256_hex(PNG_1X1)},
+            {"id": ink_id, "kind": "ink", "ink": ink_obj},
+        ],
+    }
+    status, payload, failed = upload_note_version(
+        admin_token, n4, n4_note, [], 1, utc_ms(2026, 9, 2),
+        asset_bytes={photo_path: PNG_1X1, ink_path: PNG_1X1})
+    check("甲·图片/手写材料卡片创建成功", status == 200,
+          f"status={status} failed={failed} {brief(payload)[:200]}")
+    EVIDENCE["notes"]["n4_material"] = {
+        "noteId": str(n4), "photoBlockId": n4_note["blocks"][1]["id"],
+        "photoAssetId": photo_id, "photoPath": photo_path,
+        "inkBlockId": ink_id, "inkPath": ink_path,
+    }
+
+    # N5：乙的同词私有笔记。
+    n5 = uuid.uuid4()
+    yi_ms = utc_ms(2026, 11, 2, 11)
+    n5_note = {"schemaVersion": 1, "id": str(n5), "revision": 1, "title": "乙·私有笔记",
+               "createdAtMillis": yi_ms,
+               "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                           "text": "乙的私有内容：梯度"}]}
+    status, payload, failed = upload_note_version(yi_token, n5, n5_note, [], 1, yi_ms)
+    check("乙·私有笔记创建成功（乙令牌）", status == 200,
+          f"status={status} failed={failed} {brief(payload)[:200]}")
+
+    # N6..N8：分页填充（只含「分页词」）。
+    paging_ids = []
+    for index in range(3):
+        note_id = uuid.uuid4()
+        paging_ids.append(str(note_id))
+        created = utc_ms(2026, 8, 1 + index)
+        note = {"schemaVersion": 1, "id": str(note_id), "revision": 1,
+                "title": f"甲·分页{index + 1}", "createdAtMillis": created,
+                "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                            "text": "分页词 样例"}]}
+        status, payload, failed = upload_note_version(
+            admin_token, note_id, note, [], 1, created)
+        check(f"甲·分页{index + 1} 创建成功", status == 200,
+              f"status={status} failed={failed} {brief(payload)[:160]}")
+
+    print("\n[J] 全文搜索 A04（真实 /api/v1/search 笔记域）")
+    status, result, _ = search_notes(admin_token, "梯度")
+    items = result.get("items") or []
+    ids = [item.get("id") for item in items]
+    check("A04-01 甲搜索『梯度』命中正文篇与材料篇",
+          status == 200 and set(ids) == {str(n1), str(n2)},
+          f"status={status} ids={ids} titles={titles_of(items)}")
+    check("A04-04 甲看不到乙的私有笔记",
+          all(item.get("id") != str(n5) for item in items)
+          and "乙·私有笔记" not in titles_of(items),
+          f"titles={titles_of(items)}")
+    for item in items:
+        if item.get("id") == str(n1):
+            check("A04-01 正文命中来源标签=正文",
+                  "正文" in (item.get("matchedFields") or []),
+                  compact(item.get("matchedFields")))
+        if item.get("id") == str(n2):
+            fields = set(item.get("matchedFields") or [])
+            check("A04-01 材料命中来源标签含总结/概览/标签",
+                  {"总结", "概览", "标签"} <= fields, compact(sorted(fields)))
+        if item.get("id") in (str(n1), str(n2)):
+            EVIDENCE["search"].append({
+                "query": "梯度", "account": "甲", "noteId": item.get("id"),
+                "title": item.get("title"), "matchedFields": item.get("matchedFields"),
+                "fieldLocations": item.get("fieldLocations"), "snippet": item.get("snippet"),
+                "score": item.get("score"), "sourceState": item.get("sourceState"),
+                "url": item.get("url"),
+            })
+
+    status, yi_result, _ = search_notes(yi_token, "梯度")
+    yi_items = yi_result.get("items") or []
+    check("A04-01 乙只能搜到自己的私有笔记",
+          status == 200 and [item.get("id") for item in yi_items] == [str(n5)],
+          f"status={status} ids={[item.get('id') for item in yi_items]}")
+    EVIDENCE["search"].append({"query": "梯度", "account": "乙", "noteId": str(n5),
+                               "titles": titles_of(yi_items)})
+
+    for query, expected_title, expected_label in SIX_SOURCE_QUERIES:
+        status, result, _ = search_notes(admin_token, query)
+        items = result.get("items") or []
+        ok = (status == 200 and titles_of(items) == [expected_title]
+              and expected_label in ((items[0].get("matchedFields") if items else []) or []))
+        check(f"A04-01 六类来源：{expected_label}（{query}）", ok,
+              f"status={status} titles={titles_of(items)} "
+              f"fields={[i.get('matchedFields') for i in items]}")
+        if items:
+            EVIDENCE["search"].append({
+                "query": query, "account": "甲", "expectedLabel": expected_label,
+                "noteId": items[0].get("id"), "title": items[0].get("title"),
+                "matchedFields": items[0].get("matchedFields"),
+                "fieldLocations": items[0].get("fieldLocations"),
+                "snippet": items[0].get("snippet"),
+            })
+
+    status, result, _ = search_notes(admin_token, "梯度 学习率", match="all")
+    check("A04-02 全部包含可在同篇不同板块命中",
+          status == 200 and titles_of(result.get("items")) == ["甲·正文定位"],
+          f"titles={titles_of(result.get('items'))}")
+    all_ids = sorted(item.get("id") for item in result.get("items") or [])
+    status, result_any, _ = search_notes(admin_token, "梯度 学习率", match="any")
+    any_ids = sorted(item.get("id") for item in result_any.get("items") or [])
+    check("A04-02 任一包含的结果集包含全部包含的结果",
+          status == 200 and set(all_ids) < set(any_ids),
+          f"all={all_ids} any={any_ids}")
+    EVIDENCE["search"].append({
+        "query": "梯度 学习率", "match": "all", "account": "甲",
+        "titles": titles_of(result.get("items")),
+        "fields": [(i.get("title"), i.get("matchedFields"))
+                   for i in result.get("items") or []],
+    })
+
+    status, result, _ = search_notes(admin_token, "正文词Q2 总结词Q4", match="all")
+    check("A04-02 反例：不同笔记各命中一词不得拼成全部包含",
+          status == 200 and not (result.get("items") or []),
+          f"titles={titles_of(result.get('items'))}")
+    status, result_any, _ = search_notes(admin_token, "正文词Q2 总结词Q4", match="any")
+    check("A04-02 任一包含下两篇分别命中",
+          status == 200
+          and {item.get("title") for item in result_any.get("items") or []}
+          == {"甲·正文定位", "甲·材料定位"},
+          f"titles={titles_of(result_any.get('items'))}")
+
+    gap("A04-02 取消某个内容范围后在其余范围重判",
+        "可在标题/正文/转写/总结/概览/标签中取消一个范围并重判（A04 L308-310）",
+        "当前 /api/v1/search 的 scope 仅是领域（note/task/event），没有内容范围参数；"
+        "Web 搜索页也只有领域筛选，无六类内容范围控件")
+
+    status, result, _ = search_notes(admin_token, "梯度", sort="recent_created")
+    created_order = titles_of(result.get("items"))
+    check("A04-03 最近创建排序：10-30 材料篇在 10-01 正文篇之前",
+          status == 200 and "甲·材料定位" in created_order
+          and "甲·正文定位" in created_order
+          and created_order.index("甲·材料定位") < created_order.index("甲·正文定位"),
+          f"order={created_order}")
+    status, result, _ = search_notes(admin_token, "梯度", sort="recent_edited")
+    edited_order = titles_of(result.get("items"))
+    if (status == 200 and edited_order != created_order
+            and "甲·正文定位" in edited_order and "甲·材料定位" in edited_order
+            and edited_order.index("甲·正文定位") < edited_order.index("甲·材料定位")):
+        check("A04-03 最近编辑与最近创建给出不同顺序", True)
+    else:
+        gap("A04-03 最近编辑排序应按正文最后编辑时间",
+            "甲·正文定位（11-03）在甲·材料定位（10-30）之前，且与最近创建顺序不同",
+            f"recent_edited={edited_order}；recent_created={created_order}；"
+            "NoteSearchProvider 的 updatedAt 取材料版本上传时间")
+    status, result, _ = search_notes(admin_token, "梯度")
+    check("A04-03 默认排序为相关程度",
+          status == 200 and result.get("sort") == "relevance",
+          f"sort={result.get('sort')}")
+
+    for query, label in [("R27", "图片识别"), ("林岚", "手写识别")]:
+        status, result, _ = search_notes(admin_token, query)
+        items = result.get("items") or []
+        if items:
+            check(f"A04-01 {label}文字可检索并定位材料卡片", True)
+        else:
+            gap(f"A04-01 {label}文字检索与材料卡片定位",
+                f"只在{label}文字中的唯一词『{query}』应命中甲·材料卡片，"
+                "来源标图片文字/手写文字并定位材料卡片",
+                "实际 0 命中：note schema 无识别文字字段，"
+                "NoteSearchProvider.ReadFields 不读 photo/ink 块")
+        EVIDENCE["search"].append({"query": query, "account": "甲",
+                                   "expected": label, "resultCount": len(items),
+                                   "titles": titles_of(items)})
+
+    status, result, _ = search_notes(admin_token, "分页词", page=1, page_size=2)
+    page1 = [item.get("id") for item in result.get("items") or []]
+    status2, result2, _ = search_notes(admin_token, "分页词", page=2, page_size=2)
+    page2 = [item.get("id") for item in result2.get("items") or []]
+    status3, result3, _ = search_notes(admin_token, "分页词", page=3, page_size=2)
+    page3 = [item.get("id") for item in result3.get("items") or []]
+    combined = page1 + page2 + page3
+    check("A04-10 分页续读不重复、不遗漏",
+          status == status2 == status3 == 200 and len(combined) == 3
+          and len(set(combined)) == 3 and set(combined) == set(paging_ids),
+          f"p1={page1} p2={page2} p3={page3}")
+    EVIDENCE["search"].append({
+        "query": "分页词", "pages": [page1, page2, page3],
+        "totalCount": result.get("totalCount"), "totalPages": result.get("totalPages"),
+    })
+
+    print("\n[K] A04-11 实际失败 → 关联编号 → 隔离日志 → 重试 → 原编号读回")
+    storage_root = os.environ.get("PIM_NOTES_STORAGE_ROOT", "").strip()
+    api_log = os.environ.get("PIM_ACCEPTANCE_API_LOG", "").strip()
+    ledger_path = os.path.join(storage_root, str(admin_id), "ledger.json") if storage_root else ""
+    if not ledger_path or not os.path.isfile(ledger_path):
+        gap("A04-11 实际失败与关联日志读回",
+            "隔离环境制造一次笔记域失败，记录关联编号与日志，重试成功后仍可按原编号读回",
+            f"缺少可注入的隔离存储（PIM_NOTES_STORAGE_ROOT={storage_root!r}，"
+            f"ledger 存在={os.path.isfile(ledger_path) if ledger_path else False}）")
+    else:
+        with open(ledger_path, "rb") as handle:
+            original = handle.read()
+        try:
+            with open(ledger_path, "wb") as handle:
+                handle.write(b"{not-json")
+            status, broken, headers = search_notes(admin_token, "梯度")
+            correlation_id = (headers.get("X-Correlation-Id")
+                              or headers.get("x-correlation-id") or "")
+            failure = next((group.get("failure") for group in broken.get("groups") or []
+                            if group.get("domain") == "note"), None)
+            check("A04-11 笔记域失败返回具体原因与关联编号",
+                  status == 200 and isinstance(failure, dict)
+                  and failure.get("correlationId") == correlation_id
+                  and failure.get("retryable") is True,
+                  f"status={status} failure={brief(failure, 240)} header={correlation_id}")
+            EVIDENCE["failures"].append({
+                "trigger": "隔离存储 ledger.json 注入非法 JSON",
+                "correlationId": correlation_id, "failure": failure,
+            })
+            if api_log and os.path.isfile(api_log):
+                with open(api_log, "r", encoding="utf-8", errors="replace") as handle:
+                    log_text = handle.read()
+                check("A04-11 隔离日志可按关联编号查到本次失败",
+                      bool(correlation_id) and correlation_id in log_text,
+                      f"correlationId={correlation_id} log={api_log}")
+            else:
+                gap("A04-11 隔离日志读回", "运行日志路径可读",
+                    f"PIM_ACCEPTANCE_API_LOG={api_log!r}")
+            status, broken_list = call("GET", "/api/v1/native-notes?offset=0&limit=20",
+                                       token=admin_token)
+            gap("A10-01 列表读取失败的具体原因与就地重试",
+                "失败时给具体原因并可原地重试",
+                f"status={status} body={brief(broken_list, 200)}")
+        finally:
+            with open(ledger_path, "wb") as handle:
+                handle.write(original)
+        status, recovered, _ = search_notes(admin_token, "梯度")
+        check("A04-11/A04-10 恢复后重试成功且结果集与失败前一致",
+              status == 200
+              and {item.get("id") for item in recovered.get("items") or []}
+              == {str(n1), str(n2)},
+              f"status={status} titles={titles_of(recovered.get('items'))}")
+        if api_log and os.path.isfile(api_log) and EVIDENCE["failures"]:
+            correlation_id = EVIDENCE["failures"][0]["correlationId"]
+            with open(api_log, "r", encoding="utf-8", errors="replace") as handle:
+                check("A04-11 重试成功后原失败记录仍可按原编号读回",
+                      bool(correlation_id) and correlation_id in handle.read(),
+                      f"correlationId={correlation_id}")
+
+    gap("A04-06/A04-07 sourceState 的本地/待同步/冲突表达",
+        "服务端可表达服务器/本地缓存/待同步/冲突待确认的来源状态",
+        "契约 sourceState 为自由字符串；NoteSearchProvider 固定回 'server'，"
+        "冲突只在列表 hasConflict 体现，搜索结果无冲突标记字段")
+
+    EVIDENCE["accounts"] = {"jiaId": admin_id, "yiId": yi_id}
+    evidence_path = os.environ.get("PIM_ACCEPTANCE_EVIDENCE", "").strip()
+    if evidence_path:
+        with open(evidence_path, "w", encoding="utf-8") as handle:
+            json.dump(EVIDENCE, handle, ensure_ascii=False, indent=2)
+        print(f"\n  证据 JSON：{evidence_path}")
 def main() -> int:
     print("=" * 68)
     print(f"PIM 接口验收  base={BASE}")
@@ -277,16 +944,25 @@ def main() -> int:
         check("错误 ops key → 401/403", wrong_status in (401, 403),
               f"status={wrong_status}")
 
+    # ── I/J/K. A02/A04 笔记域（可用 A02A04_NOTES=0 跳过）───────────────
+    if os.environ.get("A02A04_NOTES", "1") != "0":
+        run_note_domain(token)
+
     # ── 汇总 ────────────────────────────────────────────────────────
     print("\n" + "=" * 68)
     total = PASSED + FAILED
     print(f"结果：{PASSED}/{total} 通过，{FAILED} 失败")
+    if GAPS:
+        print(f"\n已知产品缺口：{len(GAPS)} 项（不计入失败；A02A04_STRICT=1 时计入门禁）")
+        for item in GAPS:
+            print(f"  · {item}")
     if FAILURES:
         print("\n失败明细：")
         for item in FAILURES:
             print(f"  · {item}")
     print("=" * 68)
-    return 0 if FAILED == 0 else 1
+    strict_gap = os.environ.get("A02A04_STRICT", "0") == "1" and bool(GAPS)
+    return 0 if FAILED == 0 and not strict_gap else 1
 
 
 if __name__ == "__main__":
