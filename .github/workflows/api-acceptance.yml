@@ -254,6 +254,9 @@ jobs:
           export DataProtection__KeysPath="$RUNNER_TEMP/dp_keys"
           export PIM_OPS_KEY="$PIM_OPS_KEY"
           export PIM_OPS_RO_CONNECTION="$PIM_TEST_CONN"
+          # 笔记材料落到一次性临时目录（默认 /data 在 runner 上不可写），不碰宿主机 /data。
+          export NativeNotes__StorageRoot="$RUNNER_TEMP/native-notes"
+          export ManagedStorage__Root="$RUNNER_TEMP/native-notes/binary"
           export ASPNETCORE_ENVIRONMENT=Test
           export ASPNETCORE_URLS=http://127.0.0.1:5999
 
