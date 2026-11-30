@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import type { NoteLibrarySource } from './api'
+import type { NoteLibraryEntry } from './library-model'
 import { groupNoteLibrary, sortNoteLibrary } from './library-model'
+
+// 断言按目标签名调用；当前实现只接受一个参数，运行期断言失败即为 A02-01 的业务 RED。
+// 这里用窄化声明避免构建期 TS2554 提前中断，让业务差异由运行期断言表达。
+const sortWithOrder = sortNoteLibrary as (
+  items: NoteLibraryEntry[],
+  order?: 'modified' | 'created',
+) => NoteLibraryEntry[]
 
 const noteId = '11111111-1111-4111-8111-111111111111'
 const versionId = '33333333-3333-4333-8333-333333333333'
@@ -151,9 +159,9 @@ describe('native note library model', () => {
     })
     const entries = groupNoteLibrary([createdFirst, createdLast])
 
-    expect(sortNoteLibrary(entries, 'modified').map((item) => item.noteId))
+    expect(sortWithOrder(entries, 'modified').map((item) => item.noteId))
       .toEqual([createdFirst.noteId, createdLast.noteId])
-    expect(sortNoteLibrary(entries, 'created').map((item) => item.noteId))
+    expect(sortWithOrder(entries, 'created').map((item) => item.noteId))
       .toEqual([createdLast.noteId, createdFirst.noteId])
   })
 })
