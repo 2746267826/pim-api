@@ -1840,8 +1840,45 @@ describe('NativeNotesPage', () => {
     const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
       .map((card) => card.getAttribute('data-note-id'))
     expect(cardIds()).toEqual([recentlyModified.noteId, recentlyCreated.noteId])
-    expect(screen.getByText('按最后修改时间排列')).toBeTruthy()
-    expect(screen.queryByRole('combobox', { name: '笔记排序' })).toBeNull()
+    expect(screen.getByText('最近编辑在前')).toBeTruthy()
+    expect(screen.getByRole('tablist', { name: '笔记排序' })).toBeTruthy()
+  })
+
+  it('switches between recent-edited and recent-created order while keeping both times visible', async () => {
+    const earlyCreatedLateEdited = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '甲·早创建晚编辑',
+      createdAt: '2026-10-01T09:30:00Z',
+      lastModifiedAt: '2026-11-03T10:00:00Z',
+    }
+    const lateCreatedUnedited = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '乙·晚创建未编辑',
+      createdAt: '2026-10-30T09:30:00Z',
+      lastModifiedAt: '2026-10-30T09:30:00Z',
+    }
+    nativeApi.notes.mockResolvedValue({
+      total: 2,
+      offset: 0,
+      items: [lateCreatedUnedited, earlyCreatedLateEdited],
+    })
+    page()
+
+    expect(await screen.findByText('甲·早创建晚编辑')).toBeTruthy()
+    expect(screen.getByText(/创建 10-01/)).toBeTruthy()
+    expect(screen.getByText(/最后编辑 11-03/)).toBeTruthy()
+
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+    expect(cardIds()).toEqual([earlyCreatedLateEdited.noteId, lateCreatedUnedited.noteId])
+
+    await userEvent.click(screen.getByRole('radio', { name: '最近创建' }))
+    expect(cardIds()).toEqual([lateCreatedUnedited.noteId, earlyCreatedLateEdited.noteId])
+    expect(screen.getByText('最近创建在前')).toBeTruthy()
+    expect(screen.getByText(/创建 10-01/)).toBeTruthy()
+    expect(screen.getByText(/最后编辑 11-03/)).toBeTruthy()
   })
 
   it('shows the empty state only after the server successfully returns no notes', async () => {

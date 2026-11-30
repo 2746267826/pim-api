@@ -137,4 +137,23 @@ describe('native note library model', () => {
     expect(sortNoteLibrary(entries).map((item) => item.noteId))
       .toEqual([firstLegacy.noteId, secondLegacy.noteId])
   })
+
+  it('orders by creation time when the recent-created order is requested', () => {
+    const createdFirst = summary({
+      noteId: '11111111-1111-4111-8111-111111111111',
+      createdAt: '2026-10-01T00:00:00Z',
+      lastModifiedAt: '2026-11-05T00:00:00Z',
+    })
+    const createdLast = summary({
+      noteId: '22222222-2222-4222-8222-222222222222',
+      createdAt: '2026-10-30T00:00:00Z',
+      lastModifiedAt: '2026-10-30T00:00:00Z',
+    })
+    const entries = groupNoteLibrary([createdFirst, createdLast])
+
+    expect(sortNoteLibrary(entries, 'modified').map((item) => item.noteId))
+      .toEqual([createdFirst.noteId, createdLast.noteId])
+    expect(sortNoteLibrary(entries, 'created').map((item) => item.noteId))
+      .toEqual([createdLast.noteId, createdFirst.noteId])
+  })
 })

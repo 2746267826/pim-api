@@ -236,6 +236,59 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public void MetadataTakesLastEditTimeFromTheNoteNotFromTheMaterialVersion()
+    {
+        var input = """
+            {
+              "schemaVersion": 1,
+              "id": "11111111-1111-4111-8111-111111111111",
+              "createdAtMillis": 5000,
+              "note": {
+                "schemaVersion": 1,
+                "id": "22222222-2222-4222-8222-222222222222",
+                "revision": 2,
+                "title": "双时间笔记",
+                "createdAtMillis": 1000,
+                "updatedAtMillis": 1500,
+                "blocks": []
+              },
+              "recordings": []
+            }
+            """;
+
+        var metadata = NoteMaterialUploadStore.ReadMetadata(input);
+
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1000), metadata.CreatedAt);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1500), metadata.LastModifiedAt);
+    }
+
+    [Fact]
+    public void MetadataDoesNotTreatATranscriptOrUploadOnlyRevisionAsAContentEdit()
+    {
+        var input = """
+            {
+              "schemaVersion": 1,
+              "id": "11111111-1111-4111-8111-111111111111",
+              "createdAtMillis": 9000,
+              "note": {
+                "schemaVersion": 1,
+                "id": "22222222-2222-4222-8222-222222222222",
+                "revision": 5,
+                "title": "仅上传的续写",
+                "createdAtMillis": 1000,
+                "updatedAtMillis": 1200,
+                "blocks": [{ "id": "33333333-3333-4333-8333-333333333333", "kind": "markdown", "text": "正文未改" }]
+              },
+              "recordings": [{ "id": "44444444-4444-4444-8444-444444444444", "chunks": [] }]
+            }
+            """;
+
+        var metadata = NoteMaterialUploadStore.ReadMetadata(input);
+
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1200), metadata.LastModifiedAt);
+    }
+
+    [Fact]
     public async Task ClonePreservesAudioPhotoAndEditableInkWhileRequiringNewDocumentUpload()
     {
         var original = Fixture.Create(audioSamples: 160_000);
