@@ -480,9 +480,15 @@ try {
     await search.screenshot({ path: resolve(out, '05-opened-from-search.png'), fullPage: true })
     await search.getByRole('link', { name: '返回搜索结果' }).click()
     await search.waitForURL(/\/search\?/, { timeout: 25_000 })
-    await search.getByText(NOTES.material.title).waitFor({ state: 'visible', timeout: 25_000 })
     const returned = new URL(search.url())
     assert.equal(returned.searchParams.get('q'), '梯度', '返回后应保留查询')
+    // 返回后搜索页按 URL 里的查询重新加载：等两篇命中都落到位再断言数量。
+    await search.waitForFunction(({ bodyId, materialId }) => {
+      const hrefs = [...document.querySelectorAll('a[href*="/native-notes?note="]')]
+        .map((node) => node.getAttribute('href') ?? '')
+      return hrefs.some((href) => href.includes(bodyId))
+        && hrefs.some((href) => href.includes(materialId))
+    }, { bodyId: NOTES.body.noteId, materialId: NOTES.material.noteId }, { timeout: 25_000 })
     const kept = await search.$$eval('a[href*="/native-notes?note="]', (nodes) => nodes.length)
     assert.equal(kept, 2, '返回后应保留已载入结果')
     await search.screenshot({ path: resolve(out, '06-search-returned.png'), fullPage: true })
