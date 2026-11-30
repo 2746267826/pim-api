@@ -1512,6 +1512,163 @@ def run_note_domain(admin_token):
                           "（SearchEndpoints.cs:191-211）",
     }
 
+    print("\n[O] Windows 95761 六字段与时钟边界")
+    # Windows 95761 NativeNoteClockEvidenceTests L161-L177 证明本机新笔记输出仅六个固定字段；
+    # L128-L157 证明服务端来源包里的候选值与未知字段在导入重组后保留。
+    # 这里在隔离 API 复现两类动作：正文 11/3 保存后 11/20 单独新增材料；00:30 云绑定保存不推进。
+    def read_note_json(token, version_id):
+        status, payload = call("GET", f"/api/v1/native-notes/versions/{version_id}",
+                               token=token)
+        material = data_of(payload) or {}
+        raw = material.get("inputJson")
+        if not isinstance(raw, str):
+            return status, None
+        try:
+            return status, (json.loads(raw) or {}).get("note")
+        except json.JSONDecodeError:
+            return status, None
+
+    win_id = uuid.uuid4()
+    win_created = utc_ms(2026, 11, 1)
+    win_body = utc_ms(2026, 11, 3)
+    win_material = utc_ms(2026, 11, 20, 0, 30)
+    # 本机新笔记形状：只有六个固定字段，没有 updatedAtMillis。
+    win_note_v1 = {"schemaVersion": 1, "id": str(win_id), "revision": 1,
+                   "title": "Windows 时钟边界", "createdAtMillis": win_created,
+                   "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                               "text": "时钟边界初稿"}]}
+    status, payload, failed = upload_note_version(
+        admin_token, win_id, win_note_v1, [], 1, win_created)
+    win_v1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("Windows·时钟边界 v1 成功", status == 200 and bool(win_v1),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    win_note_v2 = {"schemaVersion": 1, "id": str(win_id), "revision": 2,
+                   "title": "Windows 时钟边界", "createdAtMillis": win_created,
+                   "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                               "text": "时钟边界正文已改（11-03）"}]}
+    status, payload, failed = upload_note_version(
+        admin_token, win_id, win_note_v2, [], 2, win_body, base_version_id=win_v1)
+    win_v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("Windows·正文 11-03 保存成功", status == 200 and bool(win_v2),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    win_after_body = {
+        "list": {k: (list_row(admin_token, str(win_id))["row"] or {}).get(k)
+                 for k in ("createdAt", "lastModifiedAt")},
+        "search": {k: (search_row(admin_token, "时钟边界正文已改", str(win_id))["row"] or {}).get(k)
+                   for k in ("createdAt", "updatedAt")},
+    }
+
+    # 11/20 仅新增材料：note 内容与 revision 不变，包根(材料准备时刻)更晚。
+    status, payload, failed = upload_note_version(
+        admin_token, win_id, win_note_v2, [], 2, win_material, base_version_id=win_v2)
+    win_v3 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("Windows·11-20 单独新增材料版本成功", status == 200 and bool(win_v3),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    win_after_material = {
+        "list": {k: (list_row(admin_token, str(win_id))["row"] or {}).get(k)
+                 for k in ("createdAt", "lastModifiedAt")},
+        "search": {k: (search_row(admin_token, "时钟边界正文已改", str(win_id))["row"] or {}).get(k)
+                   for k in ("createdAt", "updatedAt")},
+    }
+    check("Windows 实测对照：11-20 单独新增材料推进列表 lastModifiedAt（与 Windows 实测一致）",
+          same_instant(win_after_material["list"].get("lastModifiedAt"), win_material),
+          f"bodyEditList={win_after_body['list'].get('lastModifiedAt')} "
+          f"afterMaterial={win_after_material['list'].get('lastModifiedAt')} "
+          f"expectedMaterialRoot={iso_utc(win_material)}")
+
+    # 00:30 云绑定保存：内容不变、包根沿用原准备时刻（模拟 Windows 侧无内容变化的保存）。
+    status, payload, failed = upload_note_version(
+        admin_token, win_id, win_note_v2, [], 2, win_material, base_version_id=win_v3)
+    win_v4 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("Windows·00:30 云绑定保存版本成功", status == 200 and bool(win_v4),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    win_after_cloud_bind = {
+        "list": {k: (list_row(admin_token, str(win_id))["row"] or {}).get(k)
+                 for k in ("createdAt", "lastModifiedAt")},
+        "search": {k: (search_row(admin_token, "时钟边界正文已改", str(win_id))["row"] or {}).get(k)
+                   for k in ("createdAt", "updatedAt")},
+    }
+    check("Windows 实测对照：00:30 无内容变化的保存不推进列表 lastModifiedAt",
+          win_after_cloud_bind["list"].get("lastModifiedAt")
+          == win_after_material["list"].get("lastModifiedAt"),
+          f"before={win_after_material['list'].get('lastModifiedAt')} "
+          f"after={win_after_cloud_bind['list'].get('lastModifiedAt')}")
+    check("Windows 实测对照：00:30 保存仍更新搜索 updatedAt（服务端受理时钟）",
+          win_after_cloud_bind["search"].get("updatedAt")
+          != win_after_material["search"].get("updatedAt"),
+          f"before={win_after_material['search'].get('updatedAt')} "
+          f"after={win_after_cloud_bind['search'].get('updatedAt')}")
+
+    # 服务端来源包携带候选 updatedAtMillis + 未知字段，读回确认服务端原样保存。
+    status, win_read_v2 = read_note_json(admin_token, win_v2)
+    check("Windows·本机六字段笔记服务端原样保存（无 updatedAtMillis 等额外字段）",
+          status == 200 and isinstance(win_read_v2, dict)
+          and set(win_read_v2) == {"schemaVersion", "id", "revision", "title",
+                                   "createdAtMillis", "blocks"},
+          f"status={status} fields={sorted(win_read_v2) if isinstance(win_read_v2, dict) else win_read_v2}")
+
+    win_src_id = uuid.uuid4()
+    win_src_created = utc_ms(2026, 11, 5)
+    win_src_candidate = utc_ms(2026, 11, 8)
+    win_src_note = {"schemaVersion": 1, "id": str(win_src_id), "revision": 1,
+                    "title": "Windows 服务端来源包", "createdAtMillis": win_src_created,
+                    "updatedAtMillis": win_src_candidate,
+                    "windowsCloudBinding": {"accountId": "synthetic-binding"},
+                    "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                                "text": "服务端来源包正文"}]}
+    status, payload, failed = upload_note_version(
+        admin_token, win_src_id, win_src_note, [], 1, win_src_created)
+    win_src_v1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("Windows·服务端来源包（候选值+未知字段）上传成功",
+          status == 200 and bool(win_src_v1),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    status, win_src_read = read_note_json(admin_token, win_src_v1)
+    check("Windows·服务端来源包的候选值与未知字段服务端原样保留",
+          status == 200 and isinstance(win_src_read, dict)
+          and win_src_read.get("updatedAtMillis") == win_src_candidate
+          and isinstance(win_src_read.get("windowsCloudBinding"), dict),
+          f"status={status} updatedAtMillis={(win_src_read or {}).get('updatedAtMillis')} "
+          f"keys={sorted(win_src_read) if isinstance(win_src_read, dict) else win_src_read}")
+    # 重组后再上传（Windows 导入重组路径的服务端等价动作），候选值仍随包保留。
+    win_src_note2 = dict(win_src_note)
+    win_src_note2["revision"] = 2
+    win_src_note2["blocks"] = [{"id": str(uuid.uuid4()), "kind": "markdown",
+                                "text": "服务端来源包再编辑"}]
+    status, payload, failed = upload_note_version(
+        admin_token, win_src_id, win_src_note2, [], 2, utc_ms(2026, 11, 9),
+        base_version_id=win_src_v1)
+    win_src_v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("Windows·服务端来源包重组后再上传成功", status == 200 and bool(win_src_v2),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    status, win_src_read2 = read_note_json(admin_token, win_src_v2)
+    check("Windows·重组后再上传仍保留原候选 updatedAtMillis",
+          status == 200 and isinstance(win_src_read2, dict)
+          and win_src_read2.get("updatedAtMillis") == win_src_candidate,
+          f"status={status} updatedAtMillis={(win_src_read2 or {}).get('updatedAtMillis')}")
+    win_src_list = list_row(admin_token, str(win_src_id))["row"] or {}
+    win_src_search = search_row(admin_token, "服务端来源包再编辑", str(win_src_id))["row"] or {}
+    EVIDENCE["windowsClock"] = {
+        "noteId": str(win_id), "versions": {"v1": win_v1, "body11_03": win_v2,
+                                            "material11_20": win_v3, "cloudBind00_30": win_v4},
+        "bodySavedAt": iso_utc(win_body), "materialAddedAt": iso_utc(win_material),
+        "afterBodySave": win_after_body, "afterMaterialOnly": win_after_material,
+        "afterCloudBindSave": win_after_cloud_bind,
+        "serverSourcePackage": {
+            "noteId": str(win_src_id), "versionId": win_src_v1,
+            "candidateUpdatedAtMillis": win_src_candidate,
+            "readBackKeys": sorted(win_src_read) if isinstance(win_src_read, dict) else None,
+            "repackageVersionId": win_src_v2,
+            "repackageReadBackCandidate": (win_src_read2 or {}).get("updatedAtMillis"),
+            "listRow": {"createdAt": win_src_list.get("createdAt"),
+                        "lastModifiedAt": win_src_list.get("lastModifiedAt")},
+            "searchRow": {"createdAt": win_src_search.get("createdAt"),
+                          "updatedAt": win_src_search.get("updatedAt")},
+        },
+        "boundary": "本段为隔离 API 行为；Windows 本机六字段输出与 95761 单元证据见 "
+                    "NativeNoteClockEvidenceTests.cs L161-L177 / L128-L157；"
+                    "旧 EXE 与离线同版本晚传的服务端读回待 Windows 原岗实测。",
+    }
+
     print("\n[K] A04-11 实际失败 → 关联编号 → 隔离日志 → 重试 → 原编号读回")
     if not ledger_path or not os.path.isfile(ledger_path):
         gap("A04-11 实际失败与关联日志读回",
