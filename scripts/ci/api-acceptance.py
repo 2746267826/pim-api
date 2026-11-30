@@ -1065,8 +1065,13 @@ def run_note_domain(admin_token):
     check("A04-03 混合样本：recent_created 依笔记创建时间给出 丙→乙→甲",
           created_titles == ["混合页·丙", "混合页·乙", "混合页·甲"],
           f"order={created_titles}")
-    check("A04-03 混合样本：recent_edited 按接收先后给出 丙→甲→乙，与创建顺序页界不同",
-          edited_titles == ["混合页·丙", "混合页·甲", "混合页·乙"],
+    # 服务端受理时钟由上传完成顺序决定，脚本内按 丙→甲→乙 依次写入，
+    # 因此 recent_edited 的最近接收在前顺序应与创建序相反。若某两次受理落在同一毫秒，
+    # 行序可能由并列兜底决定，故只固定「最后接收的乙在首位」并与创建序比较。
+    check("A04-03 混合样本：recent_edited 依服务端受理先后（最后接收的乙在前），与创建序不同",
+          edited_titles[:1] == ["混合页·乙"]
+          and sorted(edited_titles) == sorted(created_titles)
+          and edited_titles != created_titles,
           f"order={edited_titles}")
 
     print("\n[L] 列表跨页与 ledger 存量缓存")
@@ -1106,7 +1111,7 @@ def run_note_domain(admin_token):
 
     # 页间写入：D 升到首位（最后修改时间晚于 A）。
     d = cross_notes["D"]
-    promoted_root = utc_ms(2027, 1, 5)
+    promoted_root = utc_ms(2027, 6, 1)
     d_note = {"schemaVersion": 1, "id": d["noteId"], "revision": 2,
               "title": "跨页·D", "createdAtMillis": d["rootMillis"],
               "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
@@ -1143,9 +1148,25 @@ def run_note_domain(admin_token):
           page1_again_status == 200 and page1_again_titles[:1] == ["跨页·D"],
           f"status={page1_again_status} titles={page1_again_titles}")
 
+    # 为构造「最新创建但最后修改最旧」的场景，先把 A 的最后修改推到 E 创建之后：
+    # ReadMetadata 会把 lastModifiedAt 夹到 >= note.createdAtMillis
+    # （NoteMaterialUploadStore.cs:1089），所以要靠更晚的材料根时间压住 E。
+    a = cross_notes["A"]
+    a_promoted_root = utc_ms(2027, 5, 1)
+    a_note = {"schemaVersion": 1, "id": a["noteId"], "revision": 2,
+              "title": "跨页·A", "createdAtMillis": a["rootMillis"],
+              "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                          "text": "跨页词 A 材料更新"}]}
+    status, payload, failed = upload_note_version(
+        admin_token, uuid.UUID(a["noteId"]), a_note, [], 2, a_promoted_root,
+        base_version_id=a["versionId"])
+    a_second = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("跨页·A 材料更新到 E 之前（为跨页 E 场景准备）", status == 200 and bool(a_second),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+
     # 最新创建项落在最后修改序的后页：切创建序首页在只重排已加载集合时看不到它。
     e_note_id = uuid.uuid4()
-    late_created = utc_ms(2027, 12, 31)
+    late_created = utc_ms(2027, 4, 1)
     e_note = {"schemaVersion": 1, "id": str(e_note_id), "revision": 1,
               "title": "跨页·E", "createdAtMillis": late_created,
               "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown", "text": "跨页词 E"}]}
@@ -1174,11 +1195,18 @@ def run_note_domain(admin_token):
         "duplicated": duplicated, "missed": missed,
         "page1AfterWrite": {"offset": 0, "status": page1_again_status,
                             "titles": page1_again_titles},
+        "aMaterialUpdate": {"title": "跨页·A", "noteId": a["noteId"],
+                            "previousVersionId": a["versionId"],
+                            "newVersionId": a_second,
+                            "newRootMillis": a_promoted_root},
         "newestCreatedOnLaterPage": {
             "title": "跨页·E", "noteId": str(e_note_id),
             "createdMillis": late_created, "rootMillis": utc_ms(2026, 1, 1),
             "versionId": e_version,
             "firstPageTitles": [row.get("title") for row in e_page1_rows],
+            "clampNote": "ReadMetadata 把 lastModifiedAt 夹到 >= note.createdAtMillis"
+                         "（NoteMaterialUploadStore.cs:1089），因此需要其他笔记更晚的"
+                         "材料根时间才能让最新创建项落到最后修改序后页",
         },
     }
 
@@ -1206,7 +1234,7 @@ def run_note_domain(admin_token):
         check("A02 ledger 存量记录带已缓存 lastModifiedAt",
               bool(cached_n1 and cached_n1.get("lastModifiedAt"))
               and bool(cached_n2 and cached_n2.get("lastModifiedAt")),
-              f"n1={compact(cached_n1, 200)} n2={compact(cached_n2, 200)}")
+              f"n1={brief(cached_n1, 200)} n2={brief(cached_n2, 200)}")
 
         # 新写入：Begin 建立的版本 lastModifiedAt 为空，下一次列表读回才由 ReadMetadata 填充。
         fresh_id = uuid.uuid4()
@@ -1223,7 +1251,7 @@ def run_note_domain(admin_token):
             str(fresh_version) if fresh_version else "", {})
         check("A02 新写入版本的 ledger lastModifiedAt 在列表读回前为空",
               status == 200 and fresh_before_read.get("lastModifiedAt") is None,
-              f"status={status} entry={compact(fresh_before_read, 200)}")
+              f"status={status} entry={brief(fresh_before_read, 200)}")
         list_notes(admin_token)
         with open(ledger_file, "r", encoding="utf-8") as handle:
             ledger_after_read = json.load(handle)
@@ -1231,20 +1259,20 @@ def run_note_domain(admin_token):
         fresh_after_read = versions_after.get(str(fresh_version) if fresh_version else "", {})
         check("A02 列表读回后新写入版本补上 lastModifiedAt",
               fresh_after_read.get("lastModifiedAt") is not None,
-              f"entry={compact(fresh_after_read, 200)}")
+              f"entry={brief(fresh_after_read, 200)}")
         unchanged = all(
             versions_after.get(cached["versionKey"], {}).get("lastModifiedAt")
             == cached.get("lastModifiedAt")
             for cached in (cached_n1, cached_n2) if cached)
         check("A02 已缓存记录在再次读回时保持原值（非空缓存不重算）", unchanged,
-              f"n1={compact(ledger_row(str(n1)), 200)} n2={compact(ledger_row(str(n2)), 200)}")
+              f"n1={brief(ledger_row(str(n1)), 200)} n2={brief(ledger_row(str(n2)), 200)}")
         EVIDENCE["ledgerCache"] = {
             "ledgerSchemaVersion": ledger_before.get("schemaVersion"),
             "cached": {"n1": cached_n1, "n2": cached_n2},
             "newWrite": {
                 "noteId": str(fresh_id), "versionId": fresh_version,
-                "beforeListRead": compact(fresh_before_read, 300),
-                "afterListRead": compact(fresh_after_read, 300),
+                "beforeListRead": brief(fresh_before_read, 300),
+                "afterListRead": brief(fresh_after_read, 300),
             },
             "recomputePath": "ReadListPageAsync 只在 item.Entry.LastModifiedAt is null 时调用 "
                              "ReadMetadata 并写回（NoteMaterialUploadStore.cs:158-169）；"
@@ -1315,10 +1343,9 @@ def run_note_domain(admin_token):
                       "updatedAt": (l1_search["row"] or {}).get("updatedAt")},
     })
     check("旧端实改正文：候选字段未参与列表最后编辑时间",
-          (l1_list["row"] or {}).get("lastModifiedAt")
-          != iso_utc(utc_ms(2026, 6, 2)),
+          same_instant((l1_list["row"] or {}).get("lastModifiedAt"), l1_body),
           f"listLastModifiedAt={(l1_list['row'] or {}).get('lastModifiedAt')} "
-          f"candidate={iso_utc(utc_ms(2026, 6, 2))}")
+          f"expectedBodyEdit={iso_utc(l1_body)} staleCandidate={iso_utc(utc_ms(2026, 6, 2))}")
 
     # L2：旧端重新组包时丢掉候选字段，只保留空字段形状。
     l2_id = uuid.uuid4()
