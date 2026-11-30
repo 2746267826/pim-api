@@ -879,21 +879,32 @@ def run_note_domain(admin_token):
     l2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
     check("甲·旧格式链 正文编辑版本成功", status == 200 and bool(l2),
           f"status={status} failed={failed} {brief(payload)[:160]}")
+    # 正文编辑版本刚成为 head 时先取证：搜索只索引当前 head 版本正文。
+    status, legacy_edit_search, _ = search_notes(admin_token, "旧格式正文已改")
+    legacy_edit_hit = status == 200 and any(item.get("id") == str(n7)
+                                            for item in legacy_edit_search.get("items") or [])
+    check("旧格式正文编辑版本的正文可被当前搜索命中（编辑后、再上传前）",
+          legacy_edit_hit, f"titles={titles_of(legacy_edit_search.get('items'))}")
+    status, legacy_page = list_notes(admin_token)
+    legacy_item = by_note(legacy_page.get("items"), n7) or {}
     status, payload, failed = upload_note_version(
         admin_token, n7, n7_v2, [], 2, legacy_upload, base_version_id=l2)
     l3 = (data_of(payload) or {}).get("versionId") if status == 200 else None
     check("甲·旧格式链 仅上传版本成功", status == 200 and bool(l3),
           f"status={status} failed={failed} {brief(payload)[:160]}")
-    status, legacy_page = list_notes(admin_token)
-    legacy_item = by_note(legacy_page.get("items"), n7) or {}
+    status, legacy_page_after_upload = list_notes(admin_token)
+    legacy_item_after_upload = by_note(legacy_page_after_upload.get("items"), n7) or {}
     legacy_rows = [{
         "shape": "legacy-no-updatedAtMillis",
         "createdVersion": l1, "bodyEditVersion": l2, "uploadOnlyVersion": l3,
         "noteCreatedAtMillis": legacy_created,
         "bodyEditRootMillis": legacy_edit,
         "uploadOnlyRootMillis": legacy_upload,
-        "listCreatedAt": legacy_item.get("createdAt"),
-        "listLastModifiedAt": legacy_item.get("lastModifiedAt"),
+        "bodyEditSearchHit": legacy_edit_hit,
+        "listCreatedAtAfterBodyEdit": legacy_item.get("createdAt"),
+        "listLastModifiedAtAfterBodyEdit": legacy_item.get("lastModifiedAt"),
+        "listCreatedAt": legacy_item_after_upload.get("createdAt"),
+        "listLastModifiedAt": legacy_item_after_upload.get("lastModifiedAt"),
     }]
 
     n7_v4 = dict(n7_v2, revision=3, updatedAtMillis=utc_ms(2026, 9, 25),
@@ -905,6 +916,14 @@ def run_note_domain(admin_token):
     check("甲·旧格式链 新形状（带 updatedAtMillis）正文编辑成功",
           status == 200 and bool(l4),
           f"status={status} failed={failed} {brief(payload)[:160]}")
+    status, new_shape_search, _ = search_notes(admin_token, "新形状正文编辑")
+    new_shape_hit = status == 200 and any(item.get("id") == str(n7)
+                                          for item in new_shape_search.get("items") or [])
+    check("新形状正文编辑文字可被当前搜索命中（编辑后、再上传前）",
+          new_shape_hit, f"titles={titles_of(new_shape_search.get('items'))}")
+    # 旧格式正文在 head 换成新形状后不再可搜：搜索只索引当前 head 版本。
+    status, legacy_gone, _ = search_notes(admin_token, "旧格式正文已改")
+    legacy_gone_count = len(legacy_gone.get("items") or []) if status == 200 else -1
     status, payload, failed = upload_note_version(
         admin_token, n7, n7_v4, [], 3, utc_ms(2026, 9, 30), base_version_id=l4)
     l5 = (data_of(payload) or {}).get("versionId") if status == 200 else None
@@ -919,24 +938,47 @@ def run_note_domain(admin_token):
         "uploadOnlyRootMillis": utc_ms(2026, 9, 30),
         "listCreatedAt": legacy_item2.get("createdAt"),
         "listLastModifiedAt": legacy_item2.get("lastModifiedAt"),
+        "newShapeSearchHit": new_shape_hit,
+        "oldShapeBodyStillSearchableAfterHeadSwap": legacy_gone_count,
     })
     EVIDENCE["legacyChain"] = {
         "noteId": str(n7), "query": "旧格式",
         "readMetadata": "NoteMaterialUploadStore.ReadMetadata 只读根 createdAtMillis，"
                         "不读 note.updatedAtMillis（src/Pim.Infrastructure/Notes/"
                         "NoteMaterialUploadStore.cs:1086）",
+        "versionCreatedAtSource": "ListSearchSourcesAsync 传入的 CreatedAt 是材料版本上传的"
+                                  "服务端时钟时间 StoredVersion.CreatedAt"
+                                  "（NoteMaterialUploadStore.cs:83-85、:205-206），"
+                                  "不是根 createdAtMillis，也不是正文编辑时间",
         "rows": legacy_rows,
     }
-    status, legacy_search, _ = search_notes(admin_token, "旧格式正文已改")
-    check("旧格式正文编辑文字可被当前搜索命中",
-          status == 200 and any(item.get("id") == str(n7)
-                                for item in legacy_search.get("items") or []),
-          f"titles={titles_of(legacy_search.get('items'))}")
-    status, legacy_search2, _ = search_notes(admin_token, "新形状正文编辑")
-    check("新形状正文编辑文字可被当前搜索命中",
-          status == 200 and any(item.get("id") == str(n7)
-                                for item in legacy_search2.get("items") or []),
-          f"titles={titles_of(legacy_search2.get('items'))}")
+
+    # 离线编辑后较晚上传：正文编辑时间早于上一次上传，根时间为上传时间。
+    n7_v6 = dict(n7_v4, revision=4, updatedAtMillis=utc_ms(2026, 10, 5),
+                 blocks=[{"id": str(uuid.uuid4()), "kind": "markdown",
+                          "text": "离线编辑后上传"}])
+    status, payload, failed = upload_note_version(
+        admin_token, n7, n7_v6, [], 4, utc_ms(2026, 10, 20), base_version_id=l5)
+    l6 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·旧格式链 离线编辑后较晚上传版本成功", status == 200 and bool(l6),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    status, legacy_page3 = list_notes(admin_token)
+    legacy_item3 = by_note(legacy_page3.get("items"), n7) or {}
+    legacy_rows.append({
+        "shape": "offline-edit-uploaded-later",
+        "versionId": l6,
+        "offlineEditMillis": utc_ms(2026, 10, 5),
+        "uploadMillis": utc_ms(2026, 10, 20),
+        "listCreatedAt": legacy_item3.get("createdAt"),
+        "listLastModifiedAt": legacy_item3.get("lastModifiedAt"),
+    })
+    status, legacy_sort, _ = search_notes(admin_token, "离线编辑后上传", sort="recent_edited")
+    sorted_rows = legacy_sort.get("items") or []
+    EVIDENCE["legacyChain"]["offlineEditSearchUpdatedAt"] = [
+        {"noteId": item.get("id"), "title": item.get("title"),
+         "updatedAt": item.get("updatedAt"), "createdAt": item.get("createdAt")}
+        for item in sorted_rows
+    ]
 
     print("\n[K] A04-11 实际失败 → 关联编号 → 隔离日志 → 重试 → 原编号读回")
     storage_root = os.environ.get("PIM_NOTES_STORAGE_ROOT", "").strip()
