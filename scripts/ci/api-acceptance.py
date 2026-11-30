@@ -1513,9 +1513,15 @@ def run_note_domain(admin_token):
     }
 
     print("\n[O] Windows 95761 六字段与时钟边界")
-    # Windows 95761 NativeNoteClockEvidenceTests L161-L177 证明本机新笔记输出仅六个固定字段；
-    # L128-L157 证明服务端来源包里的候选值与未知字段在导入重组后保留。
-    # 这里在隔离 API 复现两类动作：正文 11/3 保存后 11/20 单独新增材料；00:30 云绑定保存不推进。
+    # 证据边界（Windows 原岗 95761b65 订正后）：
+    #   L161-L177 只用 CreateAsync/SaveAsync 生成的新笔记组包，输入里没有 updatedAtMillis
+    #   或 futureNoteField，故只证明普通新输出是六个固定字段，不证明「已载入候选字段再
+    #   普通组包会删除字段」，也不证明未知字段往返。
+    #   L128-L157 的 BuildFromServerSource 才真实带入两个字段并读回原值、revision 更新。
+    # 因此下面只对隔离 API 的两种包形状做服务端读回对照；Windows 普通路径丢字段与
+    # 旧 EXE / 离线同版本晚传的服务端读回一律记为未验证，不当作已证缺口。
+    # 另按订正：材料检查点推进本机 updatedAt、上传已有版本写 cloud-bindings.json、
+    # 处理回执暂无独立 note.json 改动证据。
     def read_note_json(token, version_id):
         status, payload = call("GET", f"/api/v1/native-notes/versions/{version_id}",
                                token=token)
@@ -1599,9 +1605,10 @@ def run_note_domain(admin_token):
           f"before={win_after_material['search'].get('updatedAt')} "
           f"after={win_after_cloud_bind['search'].get('updatedAt')}")
 
-    # 服务端来源包携带候选 updatedAtMillis + 未知字段，读回确认服务端原样保存。
+    # 六字段包：隔离 API 的服务端读回形状（对应 L161-L177 的普通新输出形状，
+    # 只证明服务端不追加字段，不证明 Windows 普通路径会删除已载入字段）。
     status, win_read_v2 = read_note_json(admin_token, win_v2)
-    check("Windows·本机六字段笔记服务端原样保存（无 updatedAtMillis 等额外字段）",
+    check("Windows·六字段包在隔离 API 读回仍为六个固定字段",
           status == 200 and isinstance(win_read_v2, dict)
           and set(win_read_v2) == {"schemaVersion", "id", "revision", "title",
                                    "createdAtMillis", "blocks"},
@@ -1619,17 +1626,18 @@ def run_note_domain(admin_token):
     status, payload, failed = upload_note_version(
         admin_token, win_src_id, win_src_note, [], 1, win_src_created)
     win_src_v1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
-    check("Windows·服务端来源包（候选值+未知字段）上传成功",
+    check("Windows·BuildFromServerSource 形状包（候选值+未知字段）上传成功",
           status == 200 and bool(win_src_v1),
           f"status={status} failed={failed} {brief(payload)[:160]}")
     status, win_src_read = read_note_json(admin_token, win_src_v1)
-    check("Windows·服务端来源包的候选值与未知字段服务端原样保留",
+    check("Windows·BuildFromServerSource 形状包的候选值与未知字段服务端原样保留",
           status == 200 and isinstance(win_src_read, dict)
           and win_src_read.get("updatedAtMillis") == win_src_candidate
           and isinstance(win_src_read.get("windowsCloudBinding"), dict),
           f"status={status} updatedAtMillis={(win_src_read or {}).get('updatedAtMillis')} "
           f"keys={sorted(win_src_read) if isinstance(win_src_read, dict) else win_src_read}")
-    # 重组后再上传（Windows 导入重组路径的服务端等价动作），候选值仍随包保留。
+    # 同一形状再次提交（revision 推进），候选值仍随包保留：仅证明服务端按原样存取，
+    # 不等于 Windows 普通组包路径会保留字段。
     win_src_note2 = dict(win_src_note)
     win_src_note2["revision"] = 2
     win_src_note2["blocks"] = [{"id": str(uuid.uuid4()), "kind": "markdown",
@@ -1638,10 +1646,11 @@ def run_note_domain(admin_token):
         admin_token, win_src_id, win_src_note2, [], 2, utc_ms(2026, 11, 9),
         base_version_id=win_src_v1)
     win_src_v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
-    check("Windows·服务端来源包重组后再上传成功", status == 200 and bool(win_src_v2),
+    check("Windows·同一来源包形状再提交（revision 推进）成功",
+          status == 200 and bool(win_src_v2),
           f"status={status} failed={failed} {brief(payload)[:160]}")
     status, win_src_read2 = read_note_json(admin_token, win_src_v2)
-    check("Windows·重组后再上传仍保留原候选 updatedAtMillis",
+    check("Windows·同一来源包形状再提交仍保留原候选 updatedAtMillis（服务端存取语义）",
           status == 200 and isinstance(win_src_read2, dict)
           and win_src_read2.get("updatedAtMillis") == win_src_candidate,
           f"status={status} updatedAtMillis={(win_src_read2 or {}).get('updatedAtMillis')}")
@@ -1665,8 +1674,30 @@ def run_note_domain(admin_token):
                           "updatedAt": win_src_search.get("updatedAt")},
         },
         "boundary": "本段为隔离 API 行为；Windows 本机六字段输出与 95761 单元证据见 "
-                    "NativeNoteClockEvidenceTests.cs L161-L177 / L128-L157；"
-                    "旧 EXE 与离线同版本晚传的服务端读回待 Windows 原岗实测。",
+                    "NativeNoteClockEvidenceTests.cs L161-L177（仅普通新输出六字段）/"
+                    "L128-L157（BuildFromServerSource 真实带入两字段并读回原值）。",
+        "proven": [
+            "隔离 API：六字段包读回仍为六个固定字段（服务端不追加字段）",
+            "隔离 API：BuildFromServerSource 形状包的候选 updatedAtMillis 与未知字段原样保存，再提交仍保留",
+            "隔离 API：11-20 仅新增材料会推进列表 lastModifiedAt（与 Windows 实测一致）",
+            "隔离 API：无内容变化的重复保存不推进列表 lastModifiedAt，但更新搜索 updatedAt",
+        ],
+        "notVerified": [
+            "Windows 普通路径（CreateAsync/SaveAsync）已载入候选字段后再次组包是否删除该字段："
+            "95761b65 的 L161-L177 输入不含候选/未知字段，无法据此判定；未见合法载入路径的单元证据",
+            "未知字段经 Windows 普通路径的往返保留：仅 BuildFromServerSource 有证据",
+        ],
+        "pendingOwnerTest": [
+            "旧 EXE 写入包的服务端读回",
+            "离线同版本晚传后的服务端读回",
+            "材料检查点推进本机 updatedAt 后的实际上传包",
+            "上传已有版本写 cloud-bindings.json 的实际内容与服务端可观察结果",
+        ],
+        "windowsLocalFacts": {
+            "materialCheckpointAdvancesUpdatedAt": True,
+            "uploadExistingVersionWritesCloudBindingsJson": True,
+            "processingReceiptNoteJsonChange": "暂无独立改动证据",
+        },
     }
 
     print("\n[K] A04-11 实际失败 → 关联编号 → 隔离日志 → 重试 → 原编号读回")

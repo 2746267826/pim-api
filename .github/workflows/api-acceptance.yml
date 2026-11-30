@@ -294,6 +294,10 @@ jobs:
           npm ci
           npm run build
 
+      - name: 安装 Playwright 浏览器
+        working-directory: web/client-web
+        run: npx playwright install --with-deps chromium
+
       - name: 起 preview 并做冒烟检查
         run: |
           set -euo pipefail
@@ -356,6 +360,20 @@ jobs:
           if [ "$FAIL" = "1" ]; then echo "::error::冒烟检查有失败项"; exit 1; fi
           echo "四服务共存冒烟检查全部通过"
 
+      # A02/A04 真实浏览器验收：真构建产物 + 真隔离 API（一次性 PostgreSQL）。
+      # 只有搜索结果第 2 页与旧查询迟到两处在浏览器路由层注入故障，其余请求走真实服务。
+      - name: A02/A04 真实浏览器验收（列表双时间 / 切排序 / 搜索 / 后页失败 / 迟到响应）
+        working-directory: web/client-web
+        env:
+          PIM_QA_API_BASE: ${{ env.API_BASE }}
+        run: |
+          set +e
+          node scripts/qa-a02-a04-note-library.mjs "$RUNNER_TEMP/a02-a04-browser" 2>&1 \
+            | tee "$RUNNER_TEMP/a02-a04-browser.log"
+          RC=${PIPESTATUS[0]}
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          exit $RC
+
       - name: 停止服务
         if: always()
         run: |
@@ -377,6 +395,8 @@ jobs:
             ${{ runner.temp }}/api.log
             ${{ runner.temp }}/fake-ai.log
             ${{ runner.temp }}/preview.log
+            ${{ runner.temp }}/a02-a04-browser.log
+            ${{ runner.temp }}/a02-a04-browser
           retention-days: 14
           if-no-files-found: warn
 
