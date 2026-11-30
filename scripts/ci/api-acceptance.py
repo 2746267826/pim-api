@@ -153,6 +153,19 @@ def iso_utc(millis) -> str:
         "%Y-%m-%dT%H:%M:%SZ")
 
 
+def same_instant(value, millis) -> bool:
+    """比较时间点，不比较字符串写法（服务端用 +00:00，测试期望用 Z）。"""
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        return False
+    return parsed.astimezone(datetime.timezone.utc).timestamp() * 1000 == millis
+
+
 def gap(name: str, expected: str, actual: str):
     """记录一条已知产品缺口：不计入门禁失败，但必须出现在汇总里。"""
     GAPS.append(f"{name} :: 期望 {expected} :: 实际 {actual}")
@@ -404,9 +417,9 @@ def run_note_domain(admin_token):
               and audio.get("totalDurationMilliseconds") == 65 * 60 * 1000,
               compact(audio))
         check("A02-02 创建时间取笔记创建时间（非上传时间）",
-              item.get("createdAt") == iso_utc(created_ms),
+              same_instant(item.get("createdAt"), created_ms),
               f"createdAt={item.get('createdAt')} 期望 {iso_utc(created_ms)}")
-        if item.get("lastModifiedAt") == iso_utc(edited_ms):
+        if same_instant(item.get("lastModifiedAt"), edited_ms):
             check("A02-02 最后编辑取正文编辑时间（仅上传录音不推进）", True)
         else:
             gap("A02-02 最后编辑应为正文编辑时间，只上传录音不得推进",
@@ -471,7 +484,7 @@ def run_note_domain(admin_token):
 
     status, page4 = list_notes(admin_token)
     n2_item = by_note(page4.get("items"), n2) or {}
-    if n2_item.get("lastModifiedAt") == iso_utc(material_created_ms):
+    if same_instant(n2_item.get("lastModifiedAt"), material_created_ms):
         check("A02-02 仅整理不推进最后编辑", True)
     else:
         gap("A02-02 仅整理不应推进最后编辑",
@@ -602,6 +615,7 @@ def run_note_domain(admin_token):
         if items:
             EVIDENCE["search"].append({
                 "query": query, "account": "甲", "expectedLabel": expected_label,
+                "request": f"GET /api/v1/search?q={urllib.parse.quote(query)}&scope=note&page=1&pageSize=50",
                 "noteId": items[0].get("id"), "title": items[0].get("title"),
                 "matchedFields": items[0].get("matchedFields"),
                 "fieldLocations": items[0].get("fieldLocations"),
@@ -667,6 +681,17 @@ def run_note_domain(admin_token):
     for query, label in [("R27", "图片识别"), ("林岚", "手写识别")]:
         status, result, _ = search_notes(admin_token, query)
         items = result.get("items") or []
+        EVIDENCE["search"].append({
+            "query": query, "account": "甲", "expected": label,
+            "request": f"GET /api/v1/search?q={urllib.parse.quote(query)}&scope=note&page=1&pageSize=50",
+            "resultCount": len(items), "titles": titles_of(items),
+            "totalCount": result.get("totalCount"),
+            "groups": [{"domain": group.get("domain"), "totalCount": group.get("totalCount"),
+                        "itemCount": len(group.get("items") or [])}
+                       for group in result.get("groups") or []],
+            "matchedFields": [item.get("matchedFields") for item in items],
+            "fieldLocations": [item.get("fieldLocations") for item in items],
+        })
         if items:
             check(f"A04-01 {label}文字可检索并定位材料卡片", True)
         else:
@@ -677,9 +702,76 @@ def run_note_domain(admin_token):
                 "NoteSearchProvider.ReadFields 只读 markdown 标题/正文与 summary/overview/tags，不读 photo/ink 块；"
                 "识别文字只有在派生『完整记录/独立分析』产物含有时才以 record/analysis 来源入索引，"
                 "且不带材料卡片块身份，隔离环境不运行视觉模型")
-        EVIDENCE["search"].append({"query": query, "account": "甲",
-                                   "expected": label, "resultCount": len(items),
-                                   "titles": titles_of(items)})
+
+    # N6：真实冲突版本。先发布 v1、v2，再用过期 base（v1）完成 v3。
+    # 期望：列表 hasConflict=true；v3 的待确认文字不进入当前 head 搜索；
+    # 用过期 expectedCurrentVersionId 提升 v3 应返回 409。
+    n6 = uuid.uuid4()
+    conflict_created = utc_ms(2026, 10, 5)
+    n6_v1 = {"schemaVersion": 1, "id": str(n6), "revision": 1, "title": "甲·冲突笔记",
+             "createdAtMillis": conflict_created,
+             "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown", "text": "冲突基线内容"}]}
+    status, payload, failed = upload_note_version(
+        admin_token, n6, n6_v1, [], 1, conflict_created)
+    c1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·冲突笔记 v1 创建成功", status == 200 and bool(c1),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    n6_v2 = dict(n6_v1, revision=2,
+                 blocks=[{"id": str(uuid.uuid4()), "kind": "markdown",
+                          "text": "冲突云端新版（当前云端内容）"}])
+    status, payload, failed = upload_note_version(
+        admin_token, n6, n6_v2, [], 2, utc_ms(2026, 10, 6), base_version_id=c1)
+    c2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·冲突笔记 v2 创建成功", status == 200 and bool(c2),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    n6_v3 = dict(n6_v1, revision=3,
+                 blocks=[{"id": str(uuid.uuid4()), "kind": "markdown",
+                          "text": "冲突待确认词Q7（本机待确认改动）"}])
+    status, payload, failed = upload_note_version(
+        admin_token, n6, n6_v3, [], 3, utc_ms(2026, 10, 7), base_version_id=c1)
+    c3_body = data_of(payload) or {}
+    c3 = c3_body.get("versionId") if status == 200 else None
+    check("甲·冲突笔记 过期 base 的 v3 完成并标记冲突",
+          status == 200 and c3_body.get("phase") == "Conflict"
+          and c3_body.get("hasConflict") is True,
+          f"status={status} phase={c3_body.get('phase')} "
+          f"hasConflict={c3_body.get('hasConflict')} {brief(payload)[:160]}")
+    status, page5 = list_notes(admin_token)
+    conflict_item = by_note(page5.get("items"), n6) or {}
+    check("A04-07 列表用 hasConflict=true 表达该笔记存在冲突",
+          conflict_item.get("hasConflict") is True,
+          f"hasConflict={conflict_item.get('hasConflict')} "
+          f"currentVersionId={conflict_item.get('currentVersionId')}")
+    status, result, _ = search_notes(admin_token, "冲突待确认词Q7")
+    conflict_items = result.get("items") or []
+    if not conflict_items:
+        gap("A04-07 保留的待确认改动可搜索并标来源",
+            "冲突版本里的『冲突待确认词Q7』应可搜索，并标记冲突待确认",
+            "实际 0 命中：ListSearchSourcesAsync 只取 Phase=Uploaded 的当前 head，"
+            "冲突版本不进入搜索；SearchResult 也没有冲突标记字段")
+    else:
+        check("A04-07 保留的待确认改动可搜索并标来源", True)
+    EVIDENCE["conflict"] = {
+        "noteId": str(n6), "v1": c1, "v2": c2, "v3": c3,
+        "completeResponsePhase": c3_body.get("phase"),
+        "completeResponseHasConflict": c3_body.get("hasConflict"),
+        "listHasConflict": conflict_item.get("hasConflict"),
+        "currentVersionId": conflict_item.get("currentVersionId"),
+        "conflictOnlyQuery": "冲突待确认词Q7",
+        "conflictOnlyResultCount": len(conflict_items),
+        "currentQuery": "冲突云端新版",
+    }
+    status, result, _ = search_notes(admin_token, "冲突云端新版")
+    check("A04-07 冲突笔记的当前云端内容仍可搜索",
+          status == 200 and any(item.get("id") == str(n6)
+                                for item in result.get("items") or []),
+          f"titles={titles_of(result.get('items'))}")
+    status, promote = call("POST", f"/api/v1/native-notes/versions/{c3}/promote",
+                           token=admin_token, body={"expectedCurrentVersionId": c1})
+    check("A04-07 以过期期望版本提升冲突版本 → 409",
+          status == 409, f"status={status} {brief(promote)[:200]}")
+    EVIDENCE["conflict"]["promoteStaleStatus"] = status
+    EVIDENCE["conflict"]["promoteStaleBody"] = promote if isinstance(promote, str) else brief(promote, 300)
 
     status, result, _ = search_notes(admin_token, "分页词", page=1, page_size=2)
     page1 = [item.get("id") for item in result.get("items") or []]
