@@ -500,10 +500,10 @@ try {
   await run('第 2 页失败：保留已载入结果与计数，原位重试后不重复不遗漏', async () => {
     await paging.goto(`${base}/search?q=${encodeURIComponent('分页词')}&scope=note`,
       { waitUntil: 'domcontentloaded' })
-    await paging.getByText(NOTES.paging[0].title, { exact: true }).waitFor({ state: 'visible', timeout: 30_000 })
+    // 相关性排序下不假定某一篇落在首页，直接等真实计数「已加载 20 / 22 条」。
+    await paging.getByText(/已加载 20 \/ 22 条/).waitFor({ state: 'visible', timeout: 30_000 })
     const firstPage = await paging.$$eval('a[href*="/native-notes?note="]', (nodes) => nodes.length)
     assert.equal(firstPage, 20, `首页应为 20 条：${firstPage}`)
-    assert.ok(await paging.getByText(/已加载 20 \/ 22 条/).isVisible(), '应显示已加载 20 / 22 条')
 
     await paging.getByRole('button', { name: '加载更多搜索结果' }).click()
     const alert = paging.getByText('笔记服务暂时不可用（隔离注入）')
@@ -521,7 +521,7 @@ try {
 
     failPageTwo.enabled = false
     await paging.getByRole('button', { name: '重试该领域' }).click()
-    await paging.getByText(NOTES.paging[21].title, { exact: true }).waitFor({ state: 'visible', timeout: 30_000 })
+    await paging.getByText(/已加载 22 \/ 22 条/).waitFor({ state: 'visible', timeout: 30_000 })
     const hrefs = await paging.$$eval('a[href*="/native-notes?note="]', (nodes) => nodes.map((node) => node.getAttribute('href')))
     const unique = new Set(hrefs)
     assert.equal(hrefs.length, 22, `重试后应 22 条：${hrefs.length}`)
