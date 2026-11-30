@@ -100,6 +100,8 @@ jobs:
           export PIM_OPS_RO_CONNECTION="$PIM_TEST_CONN"
           # 笔记材料落到一次性临时目录，不碰宿主机 /data；仅本次运行有效。
           export NativeNotes__StorageRoot="$RUNNER_TEMP/native-notes"
+          # 材料分片走文件模块的 ManagedBinaryStore，同样必须改到临时目录。
+          export ManagedStorage__Root="$RUNNER_TEMP/native-notes/binary"
           export ASPNETCORE_ENVIRONMENT=Test
           export ASPNETCORE_URLS=http://127.0.0.1:5999
 

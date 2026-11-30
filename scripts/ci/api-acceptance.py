@@ -673,8 +673,10 @@ def run_note_domain(admin_token):
             gap(f"A04-01 {label}文字检索与材料卡片定位",
                 f"只在{label}文字中的唯一词『{query}』应命中甲·材料卡片，"
                 "来源标图片文字/手写文字并定位材料卡片",
-                "实际 0 命中：note schema 无识别文字字段，"
-                "NoteSearchProvider.ReadFields 不读 photo/ink 块")
+                "实际 0 命中：note schema 无逐块识别文字字段，"
+                "NoteSearchProvider.ReadFields 只读 markdown 标题/正文与 summary/overview/tags，不读 photo/ink 块；"
+                "识别文字只有在派生『完整记录/独立分析』产物含有时才以 record/analysis 来源入索引，"
+                "且不带材料卡片块身份，隔离环境不运行视觉模型")
         EVIDENCE["search"].append({"query": query, "account": "甲",
                                    "expected": label, "resultCount": len(items),
                                    "titles": titles_of(items)})
