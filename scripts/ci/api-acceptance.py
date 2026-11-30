@@ -835,10 +835,10 @@ def run_note_domain(admin_token):
     })
 
     # 跨页排序：同一查询在 recent_edited 下分两页取回，记录页界与顺序。
-    cross_status, cross1 = search_notes(admin_token, "分页词", sort="recent_edited",
-                                        page=1, page_size=2)
-    cross_status2, cross2 = search_notes(admin_token, "分页词", sort="recent_edited",
-                                         page=2, page_size=2)
+    cross_status, cross1, _ = search_notes(admin_token, "分页词", sort="recent_edited",
+                                           page=1, page_size=2)
+    cross_status2, cross2, _ = search_notes(admin_token, "分页词", sort="recent_edited",
+                                            page=2, page_size=2)
     EVIDENCE["search"].append({
         "query": "分页词", "scope": "note", "sort": "recent_edited",
         "pageSize": 2, "account": "甲", "accountId": admin_id,
