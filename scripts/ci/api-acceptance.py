@@ -664,6 +664,43 @@ def run_note_domain(admin_token):
           f"order={created_order}")
     status, result, _ = search_notes(admin_token, "梯度", sort="recent_edited")
     edited_order = titles_of(result.get("items"))
+
+    # 同一时点：先读列表，再连读两种排序，之后才做冲突版本写入。
+    # 这样列表与两排序对的是同一批版本，可逐行比 createdAt/updatedAt。
+    snapshot_status, snapshot_page = list_notes(admin_token)
+    snapshot_rows = [
+        {
+            "title": row.get("title"), "noteId": row.get("noteId"),
+            "createdAt": row.get("createdAt"), "lastModifiedAt": row.get("lastModifiedAt"),
+            "currentVersionId": row.get("currentVersionId"),
+        }
+        for row in (snapshot_page.get("items") or [])
+        if row.get("noteId") in (str(n1), str(n2))
+    ]
+    sort_evidence = {"query": "梯度", "account": "甲", "accountId": admin_id,
+                     "listRequest": "GET /api/v1/native-notes?offset=0&limit=50",
+                     "listStatus": snapshot_status, "listRows": snapshot_rows}
+    for mode in ("recent_edited", "recent_created"):
+        mode_status, mode_result, mode_headers = search_notes(admin_token, "梯度", sort=mode)
+        sort_evidence[mode] = {
+            "request": f"GET /api/v1/search?q=%E6%A2%AF%E5%BA%A6&scope=note&match=all"
+                       f"&sort={mode}&page=1&pageSize=50",
+            "status": mode_status,
+            "correlationId": mode_headers.get("X-Correlation-Id"),
+            "responseSort": mode_result.get("sort"),
+            "totalCount": mode_result.get("totalCount"),
+            "rows": [
+                {
+                    "position": index + 1,
+                    "title": item.get("title"), "noteId": item.get("id"),
+                    "createdAt": item.get("createdAt"), "updatedAt": item.get("updatedAt"),
+                    "sortKey": item.get("sortKey"), "score": item.get("score"),
+                    "matchedFields": item.get("matchedFields"),
+                }
+                for index, item in enumerate(mode_result.get("items") or [])
+            ],
+        }
+    EVIDENCE["search"].append(sort_evidence)
     if (status == 200 and edited_order != created_order
             and "甲·正文定位" in edited_order and "甲·材料定位" in edited_order
             and edited_order.index("甲·正文定位") < edited_order.index("甲·材料定位")):
@@ -785,9 +822,121 @@ def run_note_domain(admin_token):
           and len(set(combined)) == 3 and set(combined) == set(paging_ids),
           f"p1={page1} p2={page2} p3={page3}")
     EVIDENCE["search"].append({
-        "query": "分页词", "pages": [page1, page2, page3],
+        "query": "分页词", "account": "甲", "accountId": admin_id,
+        "requests": [
+            {"page": page, "status": st, "request":
+                f"GET /api/v1/search?q=%E5%88%86%E9%A1%B5%E8%AF%8D&scope=note&match=all"
+                f"&sort=relevance&page={page}&pageSize=2"}
+            for page, st in ((1, status), (2, status2), (3, status3))
+        ],
+        "pages": [page1, page2, page3],
+        "pageTitles": [titles_of(r.get("items")) for r in (result, result2, result3)],
         "totalCount": result.get("totalCount"), "totalPages": result.get("totalPages"),
     })
+
+    # 跨页排序：同一查询在 recent_edited 下分两页取回，记录页界与顺序。
+    cross_status, cross1 = search_notes(admin_token, "分页词", sort="recent_edited",
+                                        page=1, page_size=2)
+    cross_status2, cross2 = search_notes(admin_token, "分页词", sort="recent_edited",
+                                         page=2, page_size=2)
+    EVIDENCE["search"].append({
+        "query": "分页词", "scope": "note", "sort": "recent_edited",
+        "pageSize": 2, "account": "甲", "accountId": admin_id,
+        "page1": {"status": cross_status, "totalCount": cross1.get("totalCount"),
+                  "totalPages": cross1.get("totalPages"),
+                  "rows": [{"position": i + 1, "title": item.get("title"),
+                            "noteId": item.get("id"), "createdAt": item.get("createdAt"),
+                            "updatedAt": item.get("updatedAt"), "sortKey": item.get("sortKey")}
+                           for i, item in enumerate(cross1.get("items") or [])]},
+        "page2": {"status": cross_status2, "totalCount": cross2.get("totalCount"),
+                  "totalPages": cross2.get("totalPages"),
+                  "rows": [{"position": i + 1, "title": item.get("title"),
+                            "noteId": item.get("id"), "createdAt": item.get("createdAt"),
+                            "updatedAt": item.get("updatedAt"), "sortKey": item.get("sortKey")}
+                           for i, item in enumerate(cross2.get("items") or [])]},
+    })
+
+    # 旧格式版本链：写入端不带 note.updatedAtMillis（旧形状），后续仅上传/整理。
+    # 新形状再补 note.updatedAtMillis，验证当前实现是否读取该字段。
+    n7 = uuid.uuid4()
+    legacy_created = utc_ms(2026, 9, 10)
+    legacy_edit = utc_ms(2026, 9, 12)
+    legacy_upload = utc_ms(2026, 9, 20)
+    n7_v1 = {"schemaVersion": 1, "id": str(n7), "revision": 1, "title": "甲·旧格式链",
+             "createdAtMillis": legacy_created,
+             "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                          "text": "旧格式初稿"}]}
+    status, payload, failed = upload_note_version(
+        admin_token, n7, n7_v1, [], 1, legacy_created)
+    l1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·旧格式链 v1 创建成功", status == 200 and bool(l1),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    n7_v2 = dict(n7_v1, revision=2,
+                 blocks=[{"id": str(uuid.uuid4()), "kind": "markdown",
+                          "text": "旧格式正文已改"}])
+    status, payload, failed = upload_note_version(
+        admin_token, n7, n7_v2, [], 2, legacy_edit, base_version_id=l1)
+    l2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·旧格式链 正文编辑版本成功", status == 200 and bool(l2),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    status, payload, failed = upload_note_version(
+        admin_token, n7, n7_v2, [], 2, legacy_upload, base_version_id=l2)
+    l3 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·旧格式链 仅上传版本成功", status == 200 and bool(l3),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    status, legacy_page = list_notes(admin_token)
+    legacy_item = by_note(legacy_page.get("items"), n7) or {}
+    legacy_rows = [{
+        "shape": "legacy-no-updatedAtMillis",
+        "createdVersion": l1, "bodyEditVersion": l2, "uploadOnlyVersion": l3,
+        "noteCreatedAtMillis": legacy_created,
+        "bodyEditRootMillis": legacy_edit,
+        "uploadOnlyRootMillis": legacy_upload,
+        "listCreatedAt": legacy_item.get("createdAt"),
+        "listLastModifiedAt": legacy_item.get("lastModifiedAt"),
+    }]
+
+    n7_v4 = dict(n7_v2, revision=3, updatedAtMillis=utc_ms(2026, 9, 25),
+                 blocks=[{"id": str(uuid.uuid4()), "kind": "markdown",
+                          "text": "新形状正文编辑"}])
+    status, payload, failed = upload_note_version(
+        admin_token, n7, n7_v4, [], 3, utc_ms(2026, 9, 25), base_version_id=l3)
+    l4 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·旧格式链 新形状（带 updatedAtMillis）正文编辑成功",
+          status == 200 and bool(l4),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    status, payload, failed = upload_note_version(
+        admin_token, n7, n7_v4, [], 3, utc_ms(2026, 9, 30), base_version_id=l4)
+    l5 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·旧格式链 新形状仅上传版本成功", status == 200 and bool(l5),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    status, legacy_page2 = list_notes(admin_token)
+    legacy_item2 = by_note(legacy_page2.get("items"), n7) or {}
+    legacy_rows.append({
+        "shape": "new-with-updatedAtMillis",
+        "bodyEditVersion": l4, "uploadOnlyVersion": l5,
+        "noteUpdatedAtMillis": utc_ms(2026, 9, 25),
+        "uploadOnlyRootMillis": utc_ms(2026, 9, 30),
+        "listCreatedAt": legacy_item2.get("createdAt"),
+        "listLastModifiedAt": legacy_item2.get("lastModifiedAt"),
+    })
+    EVIDENCE["legacyChain"] = {
+        "noteId": str(n7), "query": "旧格式",
+        "readMetadata": "NoteMaterialUploadStore.ReadMetadata 只读根 createdAtMillis，"
+                        "不读 note.updatedAtMillis（src/Pim.Infrastructure/Notes/"
+                        "NoteMaterialUploadStore.cs:1086）",
+        "rows": legacy_rows,
+    }
+    status, legacy_search, _ = search_notes(admin_token, "旧格式正文已改")
+    check("旧格式正文编辑文字可被当前搜索命中",
+          status == 200 and any(item.get("id") == str(n7)
+                                for item in legacy_search.get("items") or []),
+          f"titles={titles_of(legacy_search.get('items'))}")
+    status, legacy_search2, _ = search_notes(admin_token, "新形状正文编辑")
+    check("新形状正文编辑文字可被当前搜索命中",
+          status == 200 and any(item.get("id") == str(n7)
+                                for item in legacy_search2.get("items") or []),
+          f"titles={titles_of(legacy_search2.get('items'))}")
 
     print("\n[K] A04-11 实际失败 → 关联编号 → 隔离日志 → 重试 → 原编号读回")
     storage_root = os.environ.get("PIM_NOTES_STORAGE_ROOT", "").strip()
