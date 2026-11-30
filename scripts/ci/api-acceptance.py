@@ -305,6 +305,12 @@ def list_notes(token, limit=50):
     return status, data_of(payload) or {}
 
 
+def list_notes_page(token, offset, limit):
+    status, payload = call(
+        "GET", f"/api/v1/native-notes?offset={offset}&limit={limit}", token=token)
+    return status, data_of(payload) or {}
+
+
 def search_notes(token, q, match="all", sort=None, page=1, page_size=50, scope="note"):
     params = {"q": q, "scope": scope, "page": page, "pageSize": page_size}
     if match:
@@ -980,10 +986,506 @@ def run_note_domain(admin_token):
         for item in sorted_rows
     ]
 
-    print("\n[K] A04-11 实际失败 → 关联编号 → 隔离日志 → 重试 → 原编号读回")
+    # 混合跨页：同一查询下混入「旧形状缺时钟」与「带候选时钟」两种记录，
+    # 让创建先后与服务端接收先后相反，观察两种排序的页界与行序。
+    mix_query = "混合页词"
+    mix_created = {
+        "混合页·甲": utc_ms(2026, 7, 1),
+        "混合页·乙": utc_ms(2026, 7, 10),
+        "混合页·丙": utc_ms(2026, 7, 20),
+    }
+    # 接收先后：丙(07-20) → 甲(07-01, 旧形状无候选时钟) → 乙(07-10, 候选时钟 07-10)
+    mix_order = ["混合页·丙", "混合页·甲", "混合页·乙"]
+    mix_shapes = {
+        "混合页·甲": {"shape": "legacy-no-clock", "candidateUpdatedAtMillis": None},
+        "混合页·乙": {"shape": "candidate-clock", "candidateUpdatedAtMillis": utc_ms(2026, 7, 10)},
+        "混合页·丙": {"shape": "candidate-clock", "candidateUpdatedAtMillis": utc_ms(2026, 7, 6)},
+    }
+    mix_rows = []
+    for title in mix_order:
+        mix_note_id = uuid.uuid4()
+        mix_note = {"schemaVersion": 1, "id": str(mix_note_id), "revision": 1, "title": title,
+                    "createdAtMillis": mix_created[title],
+                    "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                                "text": f"{mix_query}：{title}"}]}
+        candidate = mix_shapes[title]["candidateUpdatedAtMillis"]
+        if candidate is not None:
+            mix_note["updatedAtMillis"] = candidate
+        status, payload, failed = upload_note_version(
+            admin_token, mix_note_id, mix_note, [], 1, mix_created[title])
+        mix_rows.append({
+            "title": title, "noteId": str(mix_note_id),
+            "shape": mix_shapes[title]["shape"],
+            "noteCreatedAtMillis": mix_created[title],
+            "candidateUpdatedAtMillis": candidate,
+            "versionId": (data_of(payload) or {}).get("versionId") if status == 200 else None,
+            "uploadStatus": status,
+        })
+    check("混合跨页三篇创建成功（旧形状 + 候选时钟形状）",
+          all(row["uploadStatus"] == 200 and row["versionId"] for row in mix_rows),
+          compact([(row["title"], row["uploadStatus"]) for row in mix_rows]))
+
+    def mix_page(mode: str, page: int):
+        status, result, headers = search_notes(
+            admin_token, mix_query, match="all", sort=mode, page=page, page_size=2)
+        return {
+            "mode": mode, "page": page, "status": status,
+            "correlationId": headers.get("X-Correlation-Id"),
+            "request": f"GET /api/v1/search?q={urllib.parse.quote(mix_query)}&scope=note"
+                       f"&match=all&sort={mode}&page={page}&pageSize=2",
+            "totalCount": result.get("totalCount"),
+            "totalPages": result.get("totalPages"),
+            "rows": [
+                {"position": index + 1, "title": item.get("title"), "noteId": item.get("id"),
+                 "createdAt": item.get("createdAt"), "updatedAt": item.get("updatedAt"),
+                 "sortKey": item.get("sortKey")}
+                for index, item in enumerate(result.get("items") or [])
+            ],
+        }
+
+    mix_pages = {}
+    for mode in ("recent_edited", "recent_created"):
+        mix_pages[mode] = [mix_page(mode, 1), mix_page(mode, 2)]
+    status, mix_list = list_notes(admin_token)
+    mix_list_rows = [
+        {"title": row.get("title"), "noteId": row.get("noteId"),
+         "createdAt": row.get("createdAt"), "lastModifiedAt": row.get("lastModifiedAt")}
+        for row in (mix_list.get("items") or [])
+        if row.get("title", "").startswith("混合页·")
+    ]
+    EVIDENCE["mixedPaging"] = {
+        "query": mix_query, "account": "甲", "accountId": admin_id,
+        "pageSize": 2, "uploadOrder": mix_order,
+        "notes": mix_rows, "listRows": mix_list_rows, "pages": mix_pages,
+    }
+    edited_titles = [row["title"] for page in mix_pages["recent_edited"]
+                     for row in page["rows"]]
+    created_titles = [row["title"] for page in mix_pages["recent_created"]
+                      for row in page["rows"]]
+    check("A04-03 混合样本：recent_created 依笔记创建时间给出 丙→乙→甲",
+          created_titles == ["混合页·丙", "混合页·乙", "混合页·甲"],
+          f"order={created_titles}")
+    check("A04-03 混合样本：recent_edited 按接收先后给出 丙→甲→乙，与创建顺序页界不同",
+          edited_titles == ["混合页·丙", "混合页·甲", "混合页·乙"],
+          f"order={edited_titles}")
+
+    print("\n[L] 列表跨页与 ledger 存量缓存")
     storage_root = os.environ.get("PIM_NOTES_STORAGE_ROOT", "").strip()
     api_log = os.environ.get("PIM_ACCEPTANCE_API_LOG", "").strip()
     ledger_path = os.path.join(storage_root, str(admin_id), "ledger.json") if storage_root else ""
+
+    # 四篇按最后修改倒序为 A > B > C > D；limit=2 先取 [A,B]，
+    # 页间把 D 更新到首位，再取 offset=2 观察是否重复/遗漏。
+    cross_notes = {}
+    for name, day in (("A", 4), ("B", 3), ("C", 2), ("D", 1)):
+        note_id = uuid.uuid4()
+        root = utc_ms(2027, 1, day)
+        note = {"schemaVersion": 1, "id": str(note_id), "revision": 1,
+                "title": f"跨页·{name}", "createdAtMillis": root,
+                "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                            "text": f"跨页词 {name}"}]}
+        status, payload, failed = upload_note_version(admin_token, note_id, note, [], 1, root)
+        cross_notes[name] = {
+            "noteId": str(note_id),
+            "versionId": (data_of(payload) or {}).get("versionId") if status == 200 else None,
+            "rootMillis": root, "status": status,
+        }
+        check(f"跨页·{name} 创建成功", status == 200 and bool(cross_notes[name]["versionId"]),
+              f"status={status} failed={failed} {brief(payload)[:160]}")
+
+    page1_status, page1 = list_notes_page(admin_token, 0, 2)
+    page1_rows = [
+        {"position": i + 1, "title": row.get("title"), "noteId": row.get("noteId"),
+         "createdAt": row.get("createdAt"), "lastModifiedAt": row.get("lastModifiedAt")}
+        for i, row in enumerate(page1.get("items") or [])
+    ]
+    check("A02 列表首页按最后修改序返回跨页·A、跨页·B",
+          page1_status == 200 and [row["title"] for row in page1_rows] == ["跨页·A", "跨页·B"],
+          f"status={page1_status} rows={[row['title'] for row in page1_rows]} "
+          f"total={page1.get('total')}")
+
+    # 页间写入：D 升到首位（最后修改时间晚于 A）。
+    d = cross_notes["D"]
+    promoted_root = utc_ms(2027, 1, 5)
+    d_note = {"schemaVersion": 1, "id": d["noteId"], "revision": 2,
+              "title": "跨页·D", "createdAtMillis": d["rootMillis"],
+              "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                          "text": "跨页词 D 页间更新"}]}
+    status, payload, failed = upload_note_version(
+        admin_token, uuid.UUID(d["noteId"]), d_note, [], 2, promoted_root,
+        base_version_id=d["versionId"])
+    d_second = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("跨页·D 页间更新到首位", status == 200 and bool(d_second),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+
+    page2_status, page2 = list_notes_page(admin_token, 2, 2)
+    page2_rows = [
+        {"position": i + 3, "title": row.get("title"), "noteId": row.get("noteId"),
+         "createdAt": row.get("createdAt"), "lastModifiedAt": row.get("lastModifiedAt")}
+        for i, row in enumerate(page2.get("items") or [])
+    ]
+    first_page_ids = [row["noteId"] for row in page1_rows]
+    second_page_ids = [row["noteId"] for row in page2_rows]
+    duplicated = [item for item in second_page_ids if item in first_page_ids]
+    missed = [d["noteId"]] if d["noteId"] not in first_page_ids + second_page_ids else []
+    if duplicated or missed:
+        gap("A02 列表 offset/limit 跨页在页间写入后重复或遗漏",
+            "分页期间写入后下一页仍不重复、不遗漏（或提供稳定续读契约）",
+            f"首页={list(zip([r['title'] for r in page1_rows], first_page_ids))}；"
+            f"第二页={list(zip([r['title'] for r in page2_rows], second_page_ids))}；"
+            f"重复={duplicated}；遗漏={missed}")
+    else:
+        check("A02 列表 offset/limit 跨页在页间写入后不重复、不遗漏", True)
+
+    page1_again_status, page1_again = list_notes_page(admin_token, 0, 2)
+    page1_again_titles = [row.get("title") for row in page1_again.get("items") or []]
+    check("A02 页间更新后重新读首页可见跨页·D 在首位",
+          page1_again_status == 200 and page1_again_titles[:1] == ["跨页·D"],
+          f"status={page1_again_status} titles={page1_again_titles}")
+
+    # 最新创建项落在最后修改序的后页：切创建序首页在只重排已加载集合时看不到它。
+    e_note_id = uuid.uuid4()
+    late_created = utc_ms(2027, 12, 31)
+    e_note = {"schemaVersion": 1, "id": str(e_note_id), "revision": 1,
+              "title": "跨页·E", "createdAtMillis": late_created,
+              "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown", "text": "跨页词 E"}]}
+    status, payload, failed = upload_note_version(
+        admin_token, e_note_id, e_note, [], 1, utc_ms(2026, 1, 1))
+    e_version = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("跨页·E 最新创建但最后修改最旧", status == 200 and bool(e_version),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    e_page_status, e_page1 = list_notes_page(admin_token, 0, 2)
+    e_page1_rows = e_page1.get("items") or []
+    check("跨页·E 不在最后修改序首页：只重排已加载集合时创建序首页看不到它",
+          e_page_status == 200
+          and all(row.get("noteId") != str(e_note_id) for row in e_page1_rows),
+          f"首页={[(row.get('title'), row.get('noteId')) for row in e_page1_rows]}")
+    EVIDENCE["listPaging"] = {
+        "account": "甲", "accountId": admin_id, "pageSize": 2,
+        "request": "GET /api/v1/native-notes?offset={offset}&limit=2",
+        "page1": {"offset": 0, "status": page1_status, "total": page1.get("total"),
+                  "rows": page1_rows},
+        "interleavedWrite": {"title": "跨页·D", "noteId": d["noteId"],
+                            "previousVersionId": d["versionId"],
+                            "newVersionId": d_second,
+                            "newRootMillis": promoted_root},
+        "page2": {"offset": 2, "status": page2_status, "total": page2.get("total"),
+                  "rows": page2_rows},
+        "duplicated": duplicated, "missed": missed,
+        "page1AfterWrite": {"offset": 0, "status": page1_again_status,
+                            "titles": page1_again_titles},
+        "newestCreatedOnLaterPage": {
+            "title": "跨页·E", "noteId": str(e_note_id),
+            "createdMillis": late_created, "rootMillis": utc_ms(2026, 1, 1),
+            "versionId": e_version,
+            "firstPageTitles": [row.get("title") for row in e_page1_rows],
+        },
+    }
+
+    # ledger 存量缓存：列表读回会把材料根时间写入 ledger，之后非空缓存跳过重算。
+    if ledger_path and os.path.isfile(ledger_path):
+        ledger_file = ledger_path
+        with open(ledger_file, "r", encoding="utf-8") as handle:
+            ledger_before = json.load(handle)
+        versions_before = ledger_before.get("versions") or {}
+
+        heads_status, heads_page = list_notes(admin_token)
+        head_version = {row.get("noteId"): row.get("currentVersionId")
+                        for row in heads_page.get("items") or []}
+
+        def ledger_row(note_id):
+            key = head_version.get(note_id)
+            entry = versions_before.get(key or "", {})
+            return ({"versionKey": key, "noteId": entry.get("noteId"),
+                     "phase": entry.get("phase"), "createdAt": entry.get("createdAt"),
+                     "lastModifiedAt": entry.get("lastModifiedAt")}
+                    if entry else None)
+
+        cached_n1 = ledger_row(str(n1))
+        cached_n2 = ledger_row(str(n2))
+        check("A02 ledger 存量记录带已缓存 lastModifiedAt",
+              bool(cached_n1 and cached_n1.get("lastModifiedAt"))
+              and bool(cached_n2 and cached_n2.get("lastModifiedAt")),
+              f"n1={compact(cached_n1, 200)} n2={compact(cached_n2, 200)}")
+
+        # 新写入：Begin 建立的版本 lastModifiedAt 为空，下一次列表读回才由 ReadMetadata 填充。
+        fresh_id = uuid.uuid4()
+        fresh_note = {"schemaVersion": 1, "id": str(fresh_id), "revision": 1,
+                      "title": "缓存·新写入", "createdAtMillis": utc_ms(2026, 11, 25),
+                      "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                                  "text": "缓存词 新写入"}]}
+        status, payload, failed = upload_note_version(
+            admin_token, fresh_id, fresh_note, [], 1, utc_ms(2026, 11, 25))
+        fresh_version = (data_of(payload) or {}).get("versionId") if status == 200 else None
+        with open(ledger_file, "r", encoding="utf-8") as handle:
+            ledger_after_write = json.load(handle)
+        fresh_before_read = (ledger_after_write.get("versions") or {}).get(
+            str(fresh_version) if fresh_version else "", {})
+        check("A02 新写入版本的 ledger lastModifiedAt 在列表读回前为空",
+              status == 200 and fresh_before_read.get("lastModifiedAt") is None,
+              f"status={status} entry={compact(fresh_before_read, 200)}")
+        list_notes(admin_token)
+        with open(ledger_file, "r", encoding="utf-8") as handle:
+            ledger_after_read = json.load(handle)
+        versions_after = ledger_after_read.get("versions") or {}
+        fresh_after_read = versions_after.get(str(fresh_version) if fresh_version else "", {})
+        check("A02 列表读回后新写入版本补上 lastModifiedAt",
+              fresh_after_read.get("lastModifiedAt") is not None,
+              f"entry={compact(fresh_after_read, 200)}")
+        unchanged = all(
+            versions_after.get(cached["versionKey"], {}).get("lastModifiedAt")
+            == cached.get("lastModifiedAt")
+            for cached in (cached_n1, cached_n2) if cached)
+        check("A02 已缓存记录在再次读回时保持原值（非空缓存不重算）", unchanged,
+              f"n1={compact(ledger_row(str(n1)), 200)} n2={compact(ledger_row(str(n2)), 200)}")
+        EVIDENCE["ledgerCache"] = {
+            "ledgerSchemaVersion": ledger_before.get("schemaVersion"),
+            "cached": {"n1": cached_n1, "n2": cached_n2},
+            "newWrite": {
+                "noteId": str(fresh_id), "versionId": fresh_version,
+                "beforeListRead": compact(fresh_before_read, 300),
+                "afterListRead": compact(fresh_after_read, 300),
+            },
+            "recomputePath": "ReadListPageAsync 只在 item.Entry.LastModifiedAt is null 时调用 "
+                             "ReadMetadata 并写回（NoteMaterialUploadStore.cs:158-169）；"
+                             "已有非空缓存直接沿用，改 ReadMetadata 语义也不会回算存量值",
+        }
+    else:
+        gap("A02 ledger 存量缓存读回", "隔离存储可读 ledger.json",
+            f"PIM_NOTES_STORAGE_ROOT={storage_root!r}")
+
+    print("\n[M] 旧写入端形状与三端时钟对照")
+    # 旧端实改正文但保留过期候选 updatedAtMillis；旧端重新组包时丢掉该字段；
+    # 纯材料更新；复用原包晚传。逐条记录 revision、包根、版本受理时钟、列表与搜索读回。
+    def read_version(token, version_id):
+        status, payload = call("GET", f"/api/v1/native-notes/versions/{version_id}",
+                               token=token)
+        body = data_of(payload) or {}
+        upload = body.get("upload") or {}
+        return {"status": status, "uploadCreatedAt": upload.get("createdAt"),
+                "phase": upload.get("phase")}
+
+    def search_row(token, query, note_id):
+        status, result, _ = search_notes(token, query, sort="recent_edited")
+        row = next((item for item in result.get("items") or []
+                    if item.get("id") == note_id), None)
+        return {"status": status, "row": row}
+
+    def list_row(token, note_id):
+        status, page = list_notes(token)
+        row = by_note(page.get("items"), note_id)
+        return {"status": status, "row": row}
+
+    legacy_write_rows = []
+    # L1：旧端实改正文（revision 推进），但 note 里仍带过期候选 updatedAtMillis。
+    l1_id = uuid.uuid4()
+    l1_created = utc_ms(2026, 6, 1)
+    l1_body = utc_ms(2026, 6, 8)
+    l1_note_v1 = {"schemaVersion": 1, "id": str(l1_id), "revision": 1,
+                  "title": "旧端·改正文留旧值", "createdAtMillis": l1_created,
+                  "updatedAtMillis": utc_ms(2026, 6, 2),
+                  "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown", "text": "旧端初稿"}]}
+    status, payload, failed = upload_note_version(admin_token, l1_id, l1_note_v1, [], 1, l1_created)
+    l1_v1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("旧端·改正文留旧值 v1 成功", status == 200 and bool(l1_v1),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    l1_note_v2 = {"schemaVersion": 1, "id": str(l1_id), "revision": 2,
+                  "title": "旧端·改正文留旧值", "createdAtMillis": l1_created,
+                  "updatedAtMillis": utc_ms(2026, 6, 2),
+                  "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                              "text": "旧端正文已改（候选值过期）"}]}
+    status, payload, failed = upload_note_version(
+        admin_token, l1_id, l1_note_v2, [], 2, l1_body, base_version_id=l1_v1)
+    l1_v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("旧端·改正文留旧值 v2 成功", status == 200 and bool(l1_v2),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    l1_list = list_row(admin_token, str(l1_id))
+    l1_search = search_row(admin_token, "候选值过期", str(l1_id))
+    legacy_write_rows.append({
+        "scenario": "旧端实改正文但保留过期候选 updatedAtMillis",
+        "branch": "android de8ad403 / windows 3fe7f98b 的旧端可携带旧值",
+        "noteId": str(l1_id),
+        "versions": {"v1": l1_v1, "v2": l1_v2},
+        "revision": 2, "rootMillis": l1_body,
+        "candidateUpdatedAtMillis": utc_ms(2026, 6, 2),
+        "versionAcceptedClock": read_version(admin_token, l1_v2) if l1_v2 else None,
+        "listRow": {"createdAt": (l1_list["row"] or {}).get("createdAt"),
+                    "lastModifiedAt": (l1_list["row"] or {}).get("lastModifiedAt")},
+        "searchRow": {"createdAt": (l1_search["row"] or {}).get("createdAt"),
+                      "updatedAt": (l1_search["row"] or {}).get("updatedAt")},
+    })
+    check("旧端实改正文：候选字段未参与列表最后编辑时间",
+          (l1_list["row"] or {}).get("lastModifiedAt")
+          != iso_utc(utc_ms(2026, 6, 2)),
+          f"listLastModifiedAt={(l1_list['row'] or {}).get('lastModifiedAt')} "
+          f"candidate={iso_utc(utc_ms(2026, 6, 2))}")
+
+    # L2：旧端重新组包时丢掉候选字段，只保留空字段形状。
+    l2_id = uuid.uuid4()
+    l2_created = utc_ms(2026, 6, 10)
+    l2_body = utc_ms(2026, 6, 15)
+    l2_note_v1 = {"schemaVersion": 1, "id": str(l2_id), "revision": 1,
+                  "title": "旧端·重组建包丢字段", "createdAtMillis": l2_created,
+                  "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown", "text": "重组建包初稿"}]}
+    status, payload, failed = upload_note_version(admin_token, l2_id, l2_note_v1, [], 1, l2_created)
+    l2_v1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("旧端·重组建包丢字段 v1 成功", status == 200 and bool(l2_v1),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    l2_note_v2 = {"schemaVersion": 1, "id": str(l2_id), "revision": 2,
+                  "title": "旧端·重组建包丢字段", "createdAtMillis": l2_created,
+                  "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                              "text": "重组建包后正文已改"}]}
+    status, payload, failed = upload_note_version(
+        admin_token, l2_id, l2_note_v2, [], 2, l2_body, base_version_id=l2_v1)
+    l2_v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("旧端·重组建包丢字段 v2 成功", status == 200 and bool(l2_v2),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    l2_list = list_row(admin_token, str(l2_id))
+    l2_search = search_row(admin_token, "重组建包后正文已改", str(l2_id))
+    legacy_write_rows.append({
+        "scenario": "旧端重新组包时丢弃候选字段",
+        "branch": "windows 3fe7f98b BuildAsync 只写固定字段",
+        "noteId": str(l2_id), "versions": {"v1": l2_v1, "v2": l2_v2},
+        "revision": 2, "rootMillis": l2_body, "candidateUpdatedAtMillis": None,
+        "versionAcceptedClock": read_version(admin_token, l2_v2) if l2_v2 else None,
+        "listRow": {"createdAt": (l2_list["row"] or {}).get("createdAt"),
+                    "lastModifiedAt": (l2_list["row"] or {}).get("lastModifiedAt")},
+        "searchRow": {"createdAt": (l2_search["row"] or {}).get("createdAt"),
+                      "updatedAt": (l2_search["row"] or {}).get("updatedAt")},
+    })
+
+    # L3：纯材料更新（正文与 revision 不变，包根更晚）。
+    l3_id = uuid.uuid4()
+    l3_created = utc_ms(2026, 6, 20)
+    l3_body = utc_ms(2026, 6, 22)
+    l3_material = utc_ms(2026, 6, 28)
+    l3_note_v1 = {"schemaVersion": 1, "id": str(l3_id), "revision": 1,
+                  "title": "纯材料更新", "createdAtMillis": l3_created,
+                  "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown", "text": "材料初稿"}]}
+    status, payload, failed = upload_note_version(admin_token, l3_id, l3_note_v1, [], 1, l3_created)
+    l3_v1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    l3_note_body = {"schemaVersion": 1, "id": str(l3_id), "revision": 2,
+                    "title": "纯材料更新", "createdAtMillis": l3_created,
+                    "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                                "text": "材料正文已改"}]}
+    status, payload, failed = upload_note_version(
+        admin_token, l3_id, l3_note_body, [], 2, l3_body, base_version_id=l3_v1)
+    l3_v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    status, payload, failed = upload_note_version(
+        admin_token, l3_id, l3_note_body, [], 2, l3_material, base_version_id=l3_v2)
+    l3_v3 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("纯材料更新 v3 成功", status == 200 and bool(l3_v3),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    l3_list = list_row(admin_token, str(l3_id))
+    l3_search = search_row(admin_token, "材料正文已改", str(l3_id))
+    legacy_write_rows.append({
+        "scenario": "纯材料更新（正文与 revision 不变，包根更晚）",
+        "noteId": str(l3_id), "versions": {"v1": l3_v1, "body": l3_v2, "material": l3_v3},
+        "revision": 2, "bodyRootMillis": l3_body, "materialRootMillis": l3_material,
+        "versionAcceptedClock": read_version(admin_token, l3_v3) if l3_v3 else None,
+        "listRow": {"createdAt": (l3_list["row"] or {}).get("createdAt"),
+                    "lastModifiedAt": (l3_list["row"] or {}).get("lastModifiedAt")},
+        "searchRow": {"createdAt": (l3_search["row"] or {}).get("createdAt"),
+                      "updatedAt": (l3_search["row"] or {}).get("updatedAt")},
+    })
+
+    # L4：复用原包晚传（同一包根与正文，较晚受理）。
+    l4_id = uuid.uuid4()
+    l4_created = utc_ms(2026, 6, 30)
+    l4_reuse_root = utc_ms(2026, 7, 2)
+    l4_late_root = utc_ms(2026, 7, 25)
+    l4_note = {"schemaVersion": 1, "id": str(l4_id), "revision": 1,
+               "title": "复用原包晚传", "createdAtMillis": l4_created,
+               "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown", "text": "原包正文"}]}
+    status, payload, failed = upload_note_version(
+        admin_token, l4_id, l4_note, [], 1, l4_reuse_root)
+    l4_v1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    status, payload, failed = upload_note_version(
+        admin_token, l4_id, l4_note, [], 1, l4_reuse_root, base_version_id=l4_v1)
+    l4_v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("复用原包晚传 v2 成功", status == 200 and bool(l4_v2),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    l4_list = list_row(admin_token, str(l4_id))
+    l4_search = search_row(admin_token, "原包正文", str(l4_id))
+    legacy_write_rows.append({
+        "scenario": "复用原包晚传（包根沿用原准备时刻，受理更晚）",
+        "noteId": str(l4_id), "versions": {"v1": l4_v1, "lateReuse": l4_v2},
+        "revision": 1, "rootMillis": l4_reuse_root,
+        "lateAcceptedClock": read_version(admin_token, l4_v2) if l4_v2 else None,
+        "listRow": {"createdAt": (l4_list["row"] or {}).get("createdAt"),
+                    "lastModifiedAt": (l4_list["row"] or {}).get("lastModifiedAt")},
+        "searchRow": {"createdAt": (l4_search["row"] or {}).get("createdAt"),
+                      "updatedAt": (l4_search["row"] or {}).get("updatedAt")},
+    })
+    EVIDENCE["legacyWrites"] = legacy_write_rows
+
+    print("\n[N] 同一时间源的并列处理")
+    tie_root = utc_ms(2026, 5, 1)
+    tie_ids = []
+    for index in (1, 2):
+        tie_id = uuid.uuid4()
+        tie_ids.append(str(tie_id))
+        tie_note = {"schemaVersion": 1, "id": str(tie_id), "revision": 1,
+                    "title": f"并列·{index}", "createdAtMillis": tie_root,
+                    "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                                "text": "并列词 同刻"}]}
+        status, payload, failed = upload_note_version(
+            admin_token, tie_id, tie_note, [], 1, tie_root)
+        check(f"并列·{index} 创建成功", status == 200,
+              f"status={status} failed={failed} {brief(payload)[:160]}")
+    tie_list_status, tie_page = list_notes(admin_token)
+    tie_rows = [{"title": row.get("title"), "noteId": row.get("noteId"),
+                 "createdAt": row.get("createdAt"),
+                 "lastModifiedAt": row.get("lastModifiedAt")}
+                for row in (tie_page.get("items") or [])
+                if row.get("noteId") in tie_ids]
+    tie_list_status2, tie_page2 = list_notes(admin_token)
+    tie_rows2 = [row.get("noteId") for row in (tie_page2.get("items") or [])
+                 if row.get("noteId") in tie_ids]
+    tie_search_status, tie_result, tie_headers = search_notes(
+        admin_token, "并列词", sort="recent_created")
+    tie_search_rows = [{"title": item.get("title"), "noteId": item.get("id"),
+                        "createdAt": item.get("createdAt"), "updatedAt": item.get("updatedAt"),
+                        "sortKey": item.get("sortKey")}
+                       for item in (tie_result.get("items") or [])
+                       if item.get("id") in tie_ids]
+    tie_search_status2, tie_result2, _ = search_notes(
+        admin_token, "并列词", sort="recent_created")
+    tie_search_ids2 = [item.get("id") for item in (tie_result2.get("items") or [])
+                       if item.get("id") in tie_ids]
+    check("A02/A04 同一时间并列时列表与搜索重复读取顺序稳定",
+          tie_list_status == tie_list_status2 == 200
+          and [row.get("noteId") for row in tie_rows] == tie_rows2
+          and tie_search_status == tie_search_status2 == 200
+          and [row["noteId"] for row in tie_search_rows] == tie_search_ids2
+          and len(tie_rows) == len(tie_search_rows) == 2,
+          f"list={[row['noteId'] for row in tie_rows]} list2={tie_rows2} "
+          f"search={[row['noteId'] for row in tie_search_rows]} search2={tie_search_ids2}")
+    same_tie_order = ([row["noteId"] for row in tie_rows]
+                      == [row["noteId"] for row in tie_search_rows])
+    if not same_tie_order:
+        gap("A02/A04 同一时间并列时列表与搜索的相对顺序",
+            "列表与搜索对同一批并列记录给出相同相对顺序（同一时间源）",
+            f"list={[row['noteId'] for row in tie_rows]} "
+            f"search={[row['noteId'] for row in tie_search_rows]}；"
+            "列表用 LastModifiedAt→CreatedAt→NoteId，搜索 recent_created 用 "
+            "CreatedAt→UpdatedAt→Domain/Type/Id，UpdatedAt 为版本受理时钟")
+    EVIDENCE["ties"] = {
+        "account": "甲", "rootMillis": tie_root, "noteIds": tie_ids,
+        "listRequest": "GET /api/v1/native-notes?offset=0&limit=50",
+        "listRows": tie_rows,
+        "searchRequest": "GET /api/v1/search?q=%E5%B9%B6%E5%88%97%E8%AF%8D&scope=note"
+                         "&sort=recent_created&page=1&pageSize=50",
+        "searchCorrelationId": tie_headers.get("X-Correlation-Id"),
+        "searchRows": tie_search_rows,
+        "listTieBreak": "OrderByDescending(LastModifiedAt ?? CreatedAt)"
+                        ".ThenByDescending(CreatedAt).ThenBy(NoteId)"
+                        "（NoteMaterialUploadStore.cs:170-175）",
+        "searchTieBreak": "ThenBy(Domain).ThenBy(Type).ThenBy(Id)"
+                          "（SearchEndpoints.cs:191-211）",
+    }
+
+    print("\n[K] A04-11 实际失败 → 关联编号 → 隔离日志 → 重试 → 原编号读回")
     if not ledger_path or not os.path.isfile(ledger_path):
         gap("A04-11 实际失败与关联日志读回",
             "隔离环境制造一次笔记域失败，记录关联编号与日志，重试成功后仍可按原编号读回",

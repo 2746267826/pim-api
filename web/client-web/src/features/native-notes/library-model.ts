@@ -49,12 +49,25 @@ export function groupNoteLibrary(items: NoteLibrarySource[]): NoteLibraryEntry[]
   }) satisfies NoteLibraryEntry)
 }
 
-export function sortNoteLibrary(items: NoteLibraryEntry[]): NoteLibraryEntry[] {
+export type NoteLibraryOrder = 'modified' | 'created'
+
+/**
+ * 列表排序：`modified` 为最近编辑在前（默认），`created` 为最近创建在前。
+ * 两种顺序都以 noteId 兜底，保证同一集合内结果稳定。
+ */
+export function sortNoteLibrary(
+  items: NoteLibraryEntry[],
+  order: NoteLibraryOrder = 'modified',
+): NoteLibraryEntry[] {
   return [...items].sort((left, right) => {
-    const byModified = compareTimestamp(right.lastModifiedAt, left.lastModifiedAt)
-    if (byModified !== 0) return byModified
-    const byCreated = compareTimestamp(right.createdAt, left.createdAt)
-    if (byCreated !== 0) return byCreated
+    const primary = order === 'created'
+      ? compareTimestamp(right.createdAt, left.createdAt)
+      : compareTimestamp(right.lastModifiedAt, left.lastModifiedAt)
+    if (primary !== 0) return primary
+    const secondary = order === 'created'
+      ? compareTimestamp(right.lastModifiedAt, left.lastModifiedAt)
+      : compareTimestamp(right.createdAt, left.createdAt)
+    if (secondary !== 0) return secondary
     return left.noteId.localeCompare(right.noteId)
   })
 }

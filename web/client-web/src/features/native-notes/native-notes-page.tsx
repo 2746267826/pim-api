@@ -13,7 +13,7 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react'
-import { Button, Card, EmptyState, InlineAlert, Input, PageHeader, Skeleton, StatusBadge } from '@/components/ui'
+import { Button, Card, EmptyState, InlineAlert, Input, PageHeader, Segmented, Skeleton, StatusBadge } from '@/components/ui'
 import type { Tone } from '@/components/ui'
 import { ApiError } from '@/api/client'
 import { getApiBase } from '@/lib/apiBase'
@@ -32,6 +32,7 @@ import {
   sortNoteLibrary,
   type NoteLibraryAudio,
   type NoteLibraryEntry,
+  type NoteLibraryOrder,
   type NoteLibraryProcessing,
 } from './library-model'
 import { bindNativeNotesApi } from './api'
@@ -84,6 +85,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const qc = useQueryClient()
   const [params, setParams] = useSearchParams()
   const [search, setSearch] = useState('')
+  const [order, setOrder] = useState<NoteLibraryOrder>('modified')
   const [expandedStatus, setExpandedStatus] = useState<string[]>([])
   const [seed, setSeed] = useState<NoteEditorSeed | null>(null)
   const [legacyBusy, setLegacyBusy] = useState('')
@@ -227,8 +229,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   })
   const allSources = useMemo(() => sources.data?.pages.flatMap((page) => page.items) ?? [], [sources.data])
   const library = useMemo(
-    () => sortNoteLibrary(groupNoteLibrary(allSources)),
-    [allSources],
+    () => sortNoteLibrary(groupNoteLibrary(allSources), order),
+    [allSources, order],
   )
   const filtered = useMemo(() => {
     const query = search.trim().toLocaleLowerCase()
@@ -647,10 +649,27 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             <div className="flex items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold text-text-1">最近笔记</h2>
-                <p className="mt-1 text-xs text-text-3">按最后修改时间排列</p>
+                <p className="mt-1 text-xs text-text-3">
+                  {order === 'created' ? '按笔记创建时间排列' : '按最后修改时间排列'}
+                </p>
               </div>
               <Button size="sm" variant="ghost" aria-label="刷新笔记库" loading={sources.isFetching}
                 onClick={() => void sources.refetch()}><RefreshCw className="size-4" aria-hidden /></Button>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Segmented
+                value={order}
+                onValueChange={(value) => setOrder(value as NoteLibraryOrder)}
+                label="笔记排序"
+                size="sm"
+                options={[
+                  { value: 'modified', label: '最近编辑' },
+                  { value: 'created', label: '最近创建' },
+                ]}
+              />
+              <span className="text-[11px] text-text-4">
+                {order === 'created' ? '最近创建在前' : '最近编辑在前'}
+              </span>
             </div>
             <form className="mt-3 space-y-2" onSubmit={(event) => {
               event.preventDefault()
@@ -862,7 +881,8 @@ function NoteLibraryCard({
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium text-text-1">{item.title}</span>
           <span className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-text-4">
-            <span>最后修改 {formatNoteTime(item.lastModifiedAt)}</span>
+            <span>创建 {formatNoteTime(item.createdAt)}</span>
+            <span>最后编辑 {formatNoteTime(item.lastModifiedAt)}</span>
             <span>{recordingLabel(item.audio)}</span>
             {canViewVersions && <span className="mono">版本 {versionShortId(item.currentVersionId)}</span>}
           </span>
@@ -888,7 +908,7 @@ function NoteLibraryCard({
     {expanded && <div className="mt-3 rounded-ctl border border-divider bg-surface px-3 py-2 text-[11px] leading-5 text-text-3">
       <div className="grid gap-0.5">
         <div className="flex gap-2"><span className="text-text-4">创建</span><span>{formatNoteTime(item.createdAt)}</span></div>
-        <div className="flex gap-2"><span className="text-text-4">最后修改</span><span>{formatNoteTime(item.lastModifiedAt)}</span></div>
+        <div className="flex gap-2"><span className="text-text-4">最后编辑</span><span>{formatNoteTime(item.lastModifiedAt)}</span></div>
       </div>
       {item.processing.availability === 'known'
         ? <dl className="mt-1 grid gap-0.5 border-t border-divider pt-1">

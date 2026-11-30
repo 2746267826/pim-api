@@ -1737,7 +1737,8 @@ describe('NativeNotesPage', () => {
   it('shows title, last modification time, cumulative recording duration and per-note processing states', async () => {
     page()
     expect(await screen.findByText('课堂笔记')).toBeTruthy()
-    expect(screen.getByText(/最后修改 10-31/)).toBeTruthy()
+    expect(screen.getByText(/创建 10-20/)).toBeTruthy()
+    expect(screen.getByText(/最后编辑 10-31/)).toBeTruthy()
     expect(screen.getByText('1 段录音 · 1 分 5 秒')).toBeTruthy()
     expect(screen.getByText('已同步')).toBeTruthy()
     expect(screen.getByText('上传完成')).toBeTruthy()
@@ -1746,7 +1747,7 @@ describe('NativeNotesPage', () => {
 
     await userEvent.click(screen.getByRole('button', { name: '展开 课堂笔记 的处理详情' }))
     expect(screen.getByText('创建')).toBeTruthy()
-    expect(screen.getByText('最后修改')).toBeTruthy()
+    expect(screen.getByText('最后编辑')).toBeTruthy()
     expect(screen.getByText('上传开始')).toBeTruthy()
     expect(screen.getByText('转写任务更新')).toBeTruthy()
     expect(screen.getByText('整理任务更新')).toBeTruthy()
@@ -1839,9 +1840,15 @@ describe('NativeNotesPage', () => {
     expect(await screen.findByText('旧创建后修改')).toBeTruthy()
     const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
       .map((card) => card.getAttribute('data-note-id'))
+
+    // 显式选择两种排序，按笔记身份核相反行序；上传时间不得影响编辑序。
+    await userEvent.click(within(screen.getByRole('tablist', { name: '笔记排序' })).getByText('最近编辑'))
     expect(cardIds()).toEqual([recentlyModified.noteId, recentlyCreated.noteId])
     expect(screen.getByText('最近编辑在前')).toBeTruthy()
-    expect(screen.getByRole('tablist', { name: '笔记排序' })).toBeTruthy()
+
+    await userEvent.click(within(screen.getByRole('tablist', { name: '笔记排序' })).getByText('最近创建'))
+    expect(cardIds()).toEqual([recentlyCreated.noteId, recentlyModified.noteId])
+    expect(screen.getByText('最近创建在前')).toBeTruthy()
   })
 
   it('switches between recent-edited and recent-created order while keeping both times visible', async () => {
@@ -1866,19 +1873,32 @@ describe('NativeNotesPage', () => {
     })
     page()
 
-    expect(await screen.findByText('甲·早创建晚编辑')).toBeTruthy()
-    expect(screen.getByText(/创建 10-01/)).toBeTruthy()
-    expect(screen.getByText(/最后编辑 11-03/)).toBeTruthy()
-
     const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
       .map((card) => card.getAttribute('data-note-id'))
+
+    expect(await screen.findByText('甲·早创建晚编辑')).toBeTruthy()
+    const earlyCard = document.querySelector(`[data-note-id="${earlyCreatedLateEdited.noteId}"]`) as HTMLElement
+    const lateCard = document.querySelector(`[data-note-id="${lateCreatedUnedited.noteId}"]`) as HTMLElement
+    // 同一行分别核两个标签及对应值。
+    expect(within(earlyCard).getByText(/创建 10-01/)).toBeTruthy()
+    expect(within(earlyCard).getByText(/最后编辑 11-03/)).toBeTruthy()
+    expect(within(lateCard).getByText(/创建 10-30/)).toBeTruthy()
+    expect(within(lateCard).getByText(/最后编辑 10-30/)).toBeTruthy()
+
     expect(cardIds()).toEqual([earlyCreatedLateEdited.noteId, lateCreatedUnedited.noteId])
 
-    await userEvent.click(screen.getByRole('radio', { name: '最近创建' }))
+    await userEvent.click(within(earlyCard).getByRole('button', { name: /展开 甲·早创建晚编辑/ }))
+    expect(within(earlyCard).getByRole('button', { name: /收起 甲·早创建晚编辑/ })).toBeTruthy()
+
+    await userEvent.click(within(screen.getByRole('tablist', { name: '笔记排序' })).getByText('最近创建'))
     expect(cardIds()).toEqual([lateCreatedUnedited.noteId, earlyCreatedLateEdited.noteId])
     expect(screen.getByText('最近创建在前')).toBeTruthy()
-    expect(screen.getByText(/创建 10-01/)).toBeTruthy()
-    expect(screen.getByText(/最后编辑 11-03/)).toBeTruthy()
+    // 切换排序不改变每行的时间值，也不收起已展开的处理详情。
+    expect(within(earlyCard).getByText(/创建 10-01/)).toBeTruthy()
+    expect(within(earlyCard).getByText(/最后编辑 11-03/)).toBeTruthy()
+    expect(within(lateCard).getByText(/创建 10-30/)).toBeTruthy()
+    expect(within(lateCard).getByText(/最后编辑 10-30/)).toBeTruthy()
+    expect(within(earlyCard).getByRole('button', { name: /收起 甲·早创建晚编辑/ })).toBeTruthy()
   })
 
   it('shows the empty state only after the server successfully returns no notes', async () => {
@@ -1956,7 +1976,8 @@ describe('NativeNotesPage', () => {
     page()
 
     expect(await screen.findByText('旧服务笔记')).toBeTruthy()
-    expect(screen.getByText('最后修改 未知')).toBeTruthy()
+    expect(screen.getByText('创建 未知')).toBeTruthy()
+    expect(screen.getByText('最后编辑 未知')).toBeTruthy()
     expect(screen.getByText('录音时长未知')).toBeTruthy()
     expect(screen.getByText('状态未知')).toBeTruthy()
     expect(screen.getByText('处理状态未知')).toBeTruthy()

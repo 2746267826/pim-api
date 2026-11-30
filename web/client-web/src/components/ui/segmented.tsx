@@ -16,6 +16,8 @@ export interface SegmentedProps<T extends string> {
   options: SegmentedOption<T>[]
   size?: 'sm' | 'md'
   className?: string
+  /** 控件的可访问名称；调用方需要按名称定位时必填。 */
+  label?: string
 }
 
 /**
@@ -29,6 +31,7 @@ export function Segmented<T extends string>({
   options,
   size = 'md',
   className,
+  label,
 }: SegmentedProps<T>) {
   const pillId = useId()
   return (
@@ -40,6 +43,7 @@ export function Segmented<T extends string>({
       }}
       className={cn('inline-flex items-center rounded-full bg-surface-2 p-[3px]', className)}
       role="tablist"
+      aria-label={label}
     >
       {options.map((o) => {
         const active = value === o.value

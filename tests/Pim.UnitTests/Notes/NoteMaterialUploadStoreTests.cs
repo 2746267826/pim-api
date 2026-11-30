@@ -236,56 +236,54 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
-    public void MetadataTakesLastEditTimeFromTheNoteNotFromTheMaterialVersion()
+    public async Task LastModifiedKeepsTheRealBodyEditTimeAfterAnUploadOnlyVersion()
     {
-        var input = """
-            {
-              "schemaVersion": 1,
-              "id": "11111111-1111-4111-8111-111111111111",
-              "createdAtMillis": 5000,
-              "note": {
-                "schemaVersion": 1,
-                "id": "22222222-2222-4222-8222-222222222222",
-                "revision": 2,
-                "title": "双时间笔记",
-                "createdAtMillis": 1000,
-                "updatedAtMillis": 1500,
-                "blocks": []
-              },
-              "recordings": []
-            }
-            """;
+        const long createdAtMillis = 1_000;
+        const long bodyEditMillis = 5_000;
+        const long uploadOnlyMillis = 9_000;
+        var created = Fixture.Create(noteCreatedAtMillis: createdAtMillis,
+            inputCreatedAtMillis: createdAtMillis);
+        var store = Store();
+        await store.BeginAsync(_user, created.Request);
+        await UploadAll(store, created);
+        await store.CompleteAsync(_user, created.Request.VersionId);
 
-        var metadata = NoteMaterialUploadStore.ReadMetadata(input);
+        // 真实改正文并推进 revision，正文编辑时间记为 T2。
+        var edited = NextVersion(created, bodyEditMillis, 2, "## 研究方法\n\n正文在 T2 被真实修改。");
+        var afterEdit = await UploadVersion(store, edited);
 
-        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1000), metadata.CreatedAt);
-        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1500), metadata.LastModifiedAt);
+        // 只上传：正文与 revision 不变，材料版本受理时间更晚。
+        var uploadOnly = NextVersion(edited, uploadOnlyMillis, 2, "## 研究方法\n\n正文在 T2 被真实修改。");
+        var afterUpload = await UploadVersion(store, uploadOnly);
+
+        Assert.Equal(createdAtMillis, afterEdit.CreatedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(bodyEditMillis, afterEdit.LastModifiedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(bodyEditMillis, afterUpload.LastModifiedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(createdAtMillis, afterUpload.CreatedAt.ToUnixTimeMilliseconds());
     }
 
     [Fact]
-    public void MetadataDoesNotTreatATranscriptOrUploadOnlyRevisionAsAContentEdit()
+    public async Task LastModifiedKeepsTheRealBodyEditTimeAfterAnOrganizeOnlyVersion()
     {
-        var input = """
-            {
-              "schemaVersion": 1,
-              "id": "11111111-1111-4111-8111-111111111111",
-              "createdAtMillis": 9000,
-              "note": {
-                "schemaVersion": 1,
-                "id": "22222222-2222-4222-8222-222222222222",
-                "revision": 5,
-                "title": "仅上传的续写",
-                "createdAtMillis": 1000,
-                "updatedAtMillis": 1200,
-                "blocks": [{ "id": "33333333-3333-4333-8333-333333333333", "kind": "markdown", "text": "正文未改" }]
-              },
-              "recordings": [{ "id": "44444444-4444-4444-8444-444444444444", "chunks": [] }]
-            }
-            """;
+        const long createdAtMillis = 1_000;
+        const long bodyEditMillis = 5_000;
+        const long organizeMillis = 9_000;
+        var created = Fixture.Create(noteCreatedAtMillis: createdAtMillis,
+            inputCreatedAtMillis: createdAtMillis);
+        var store = Store();
+        await store.BeginAsync(_user, created.Request);
+        await UploadAll(store, created);
+        await store.CompleteAsync(_user, created.Request.VersionId);
 
-        var metadata = NoteMaterialUploadStore.ReadMetadata(input);
+        var edited = NextVersion(created, bodyEditMillis, 2, "## 研究方法\n\n正文在 T2 被真实修改。");
+        await UploadVersion(store, edited);
 
-        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1200), metadata.LastModifiedAt);
+        // 只整理：正文与 revision 不变，材料版本受理时间更晚。
+        var organizeOnly = NextVersion(edited, organizeMillis, 2, "## 研究方法\n\n正文在 T2 被真实修改。");
+        var afterOrganize = await UploadVersion(store, organizeOnly);
+
+        Assert.Equal(bodyEditMillis, afterOrganize.LastModifiedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(createdAtMillis, afterOrganize.CreatedAt.ToUnixTimeMilliseconds());
     }
 
     [Fact]
@@ -1183,6 +1181,56 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
 
     private static JsonObject AudioChunk(JsonObject input) =>
         input["recordings"]!.AsArray()[0]!["chunks"]!.AsArray()[0]!.AsObject();
+
+    /// <summary>
+    /// 按真实材料协议派生下一个版本：新的版本标识、指向前一版本、可改正文块与包根时间，
+    /// 并同步重算 note.json、document.md 与清单散列，使其能通过校验、上传与持久化。
+    /// </summary>
+    private static Fixture NextVersion(Fixture fixture, long rootMillis, int revision, string text)
+    {
+        var versionId = Guid.NewGuid();
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        input["id"] = versionId.ToString("D");
+        input["createdAtMillis"] = rootMillis;
+        var note = input["note"]!.AsObject();
+        note["revision"] = revision;
+        note["blocks"]!.AsArray()[0]!["text"] = text;
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(note.ToJsonString(Json));
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        manifest["versionId"] = versionId.ToString("D");
+        manifest["revision"] = revision;
+        var files = manifest["files"]!.AsArray();
+        var photoPath = (string)files[2]!["path"]!;
+        var inkPath = (string)files[3]!["path"]!;
+        var markdown = $"{text}\n\n![照片]({photoPath})\n\n![手写卡片]({inkPath})\n"
+            + "<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->";
+        var markdownBytes = Encoding.UTF8.GetBytes(markdown);
+        files[0]!["sha256"] = Hash(noteBytes);
+        files[0]!["sizeBytes"] = noteBytes.Length;
+        files[1]!["sha256"] = Hash(markdownBytes);
+        files[1]!["sizeBytes"] = markdownBytes.Length;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        var content = new List<byte[]>(fixture.Content) { [0] = noteBytes, [1] = markdownBytes };
+        return new(fixture.Request with
+        {
+            VersionId = versionId,
+            BaseVersionId = fixture.Request.VersionId,
+            InputJson = inputJson,
+            ManifestJson = manifest.ToJsonString(Json),
+        }, content);
+    }
+
+    /// <summary>真实上传并发布一个版本，读回该笔记在列表中的行。</summary>
+    private async Task<NoteMaterialUploadStore.NativeNoteListEntry> UploadVersion(
+        NoteMaterialUploadStore store, Fixture fixture)
+    {
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+        return (await store.ListForProcessingAsync(_user, 0, 20)).Items
+            .Single(item => item.NoteId == fixture.Request.NoteId);
+    }
 
     private static void AssertWav(byte[] bytes, int samples)
     {
