@@ -13,6 +13,15 @@ PIM 接口验收 —— 起真 API 后跑真实业务链路断言。
 --------
 ACCEPTANCE_BASE   API 基地址，默认 http://127.0.0.1:5999
 PIM_OPS_KEY       ops 端点密钥（可选；未设置则跳过 ops 断言）
+A02A04_NOTES      设为 0 时跳过笔记域；默认 1 跑完整笔记域取证
+A02A04_SEED_ONLY  设为 1 时只播种甲乙与合成笔记，写出种子清单后返回，
+                  让本 job 的 API 继续在线供 WPF/浏览器步骤消费
+A02A04_STRICT     设为 1 时已知缺口也计入退出码
+PIM_NOTES_STORAGE_ROOT       隔离笔记存储根（列表缓存、故障注入按它定位）
+PIM_ACCEPTANCE_API_LOG       API 运行日志路径（关联编号回读用）
+PIM_ACCEPTANCE_EVIDENCE      证据 JSON 输出路径
+PIM_ACCEPTANCE_SEED_MANIFEST 种子清单输出路径（不含凭据）
+PIM_ACCEPTANCE_SEED_CREDENTIALS 一次性凭据文件路径（含密码，只在 runner 内）
 
 退出码
 ------
@@ -330,8 +339,48 @@ def by_note(items, note_id):
     return next((item for item in items or [] if item.get("noteId") == str(note_id)), None)
 
 
-def run_note_domain(admin_token):
-    """A02/A04 首批：真实 API 的甲/乙合成清单与实测取证。"""
+def emit_seed(facts):
+    """把本次执行由环境返回的身份写成可交接清单。
+
+    清单只含配置名与脱敏字段：账号 ID/用户名、笔记 ID、版本 ID、块身份、录音身份，
+    以及每条样例的预期查询与时间轴；密码与会话令牌只写进同 job 内的一次性凭据文件，
+    绝不进入上传工件。
+    """
+    manifest_path = os.environ.get("PIM_ACCEPTANCE_SEED_MANIFEST", "").strip()
+    credentials_path = os.environ.get("PIM_ACCEPTANCE_SEED_CREDENTIALS", "").strip()
+    public_facts = {key: value for key, value in facts.items() if key != "credentials"}
+    payload = {"schemaVersion": 1, "apiBase": BASE, "seedOnly": True, **public_facts}
+    if manifest_path:
+        with open(manifest_path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        print(f"  种子清单：{manifest_path}（不含凭据）")
+    if credentials_path:
+        fd = os.open(credentials_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(facts.get("credentials") or {}, handle, ensure_ascii=False, indent=2)
+        print(f"  凭据文件：{credentials_path}（仅本 runner，勿上传）")
+    # 便于把清单并进 job summary、也便于 Windows 从 acceptance.log 摘取：
+    # 每行以「  SEED |」开头，字段顺序固定。
+    for note in (public_facts.get("notes") or {}).values():
+        if not isinstance(note, dict) or "title" not in note:
+            continue
+        when = (note.get("bodyEditedAt") or note.get("materialOnlyAt")
+                or note.get("createdAt"))
+        print(f"  SEED | {note['title']} | {note.get('account')} | {note.get('noteId')}"
+              f" | {note.get('createdAt')} | {when}")
+    queries = public_facts.get("queries") or {}
+    print("  SEED | 查询词 " + " / ".join(f"{key}={value}" for key, value in queries.items()))
+    print(f"  服务地址：{BASE}")
+    print("  下一步：保持本 job 的 API 在线，在同一 job 内用凭据文件登录甲乙，再跑 WPF/浏览器步骤")
+
+
+def run_note_domain(admin_token, admin_username=None, admin_password=None):
+    """A02/A04 首批：真实 API 的甲/乙合成清单与实测取证。
+
+    A02A04_SEED_ONLY=1 时只播种账号与合成笔记，写出可交接的身份清单后返回，
+    让本 job 的 API 继续在线给 WPF/浏览器步骤消费；默认跑完整断言。
+    """
+    seed_only = os.environ.get("A02A04_SEED_ONLY", "0") == "1"
     print("\n[I] 笔记列表 A02（隔离甲/乙合成数据）")
     status, me = call("GET", "/api/v1/auth/me", token=admin_token)
     me_body = data_of(me) or {}
@@ -362,6 +411,30 @@ def run_note_domain(admin_token):
     check("乙独立登录", status == 200 and bool(yi_token), brief(yi_login)[:120])
     if not yi_token:
         return
+
+    seed = {
+        "accounts": {
+            "jia": {"id": admin_id, "username": admin_username or "（引导注册账号，见凭据文件）",
+                    "role": "admin", "displayName": "甲"},
+            "yi": {"id": yi_id, "username": yi_name, "role": "user", "displayName": "CI 乙"},
+        },
+        "credentials": {
+            "jia": {"username": admin_username, "password": admin_password},
+            "yi": {"username": yi_name, "password": yi_password},
+        },
+        "notes": {},
+        "queries": {
+            "shared": "梯度",
+            "titleUnique": "标题词Q1",
+            "bodyUnique": "正文词Q2",
+            "summaryUnique": "总结词Q4",
+            "overviewUnique": "概览词Q5",
+            "tagUnique": "标签词Q6",
+            "matchAll": "梯度 学习率",
+            "matchAnyCrossNote": "正文词Q2 总结词Q4",
+            "paging": "分页词",
+        },
+    }
 
     created_ms = utc_ms(2026, 10, 1, 0, 0)
     edited_ms = utc_ms(2026, 11, 3, 2, 0)
@@ -439,6 +512,14 @@ def run_note_domain(admin_token):
             "lastModifiedAt": item.get("lastModifiedAt"),
             "audio": audio,
         }
+        seed["notes"]["jia_body"] = {
+            "title": "甲·正文定位", "account": "jia", "noteId": str(n1),
+            "createdVersionId": v1, "editedVersionId": v2, "uploadOnlyVersionId": v3,
+            "recordingIds": [rec_a, rec_b],
+            "blockIds": [block_a, block_b],
+            "createdAt": iso_utc(created_ms), "bodyEditedAt": iso_utc(edited_ms),
+            "recordingIdentity": "两段录音：45 分钟 + 20 分钟 = 65 分钟（16 kHz，43,200,000 + 19,200,000 = 62,400,000 samples）",
+        }
 
         status, page2 = list_notes(admin_token)
         again = by_note(page2.get("items"), n1) or {}
@@ -466,6 +547,8 @@ def run_note_domain(admin_token):
         check("A02-03 恢复后累计 70 分钟且不叠加历史版本",
               (resumed.get("audio") or {}).get("totalDurationMilliseconds") == 70 * 60 * 1000,
               compact(resumed.get("audio")))
+        seed["notes"]["jia_body"]["resumedVersionId"] = v4
+        seed["notes"]["jia_body"]["resumedDurationMilliseconds"] = 70 * 60 * 1000
 
     # N2：材料整理来源（总结/概览/标签），创建 10-30，仅整理版本 11-10。
     n2 = uuid.uuid4()
@@ -501,6 +584,14 @@ def run_note_domain(admin_token):
         "createdAt": n2_item.get("createdAt"),
         "lastModifiedAt": n2_item.get("lastModifiedAt"),
         "audio": n2_item.get("audio"),
+        "fields": {"summary": n2_note["summary"], "overview": n2_note["overview"],
+                   "tags": n2_note["tags"]},
+    }
+    seed["notes"]["jia_material"] = {
+        "title": "甲·材料定位", "account": "jia", "noteId": str(n2),
+        "createdVersionId": n2_v1, "materialVersionId": n2_v2,
+        "createdAt": iso_utc(material_created_ms),
+        "materialOnlyAt": iso_utc(material_ms),
         "fields": {"summary": n2_note["summary"], "overview": n2_note["overview"],
                    "tags": n2_note["tags"]},
     }
@@ -546,6 +637,12 @@ def run_note_domain(admin_token):
         "photoAssetId": photo_id, "photoPath": photo_path,
         "inkBlockId": ink_id, "inkPath": ink_path,
     }
+    seed["notes"]["jia_material_card"] = {
+        "title": "甲·材料卡片", "account": "jia", "noteId": str(n4),
+        "photoBlockId": n4_note["blocks"][1]["id"], "photoAssetId": photo_id,
+        "photoPath": photo_path, "inkBlockId": ink_id, "inkPath": ink_path,
+        "createdAt": iso_utc(utc_ms(2026, 9, 2)),
+    }
 
     # N5：乙的同词私有笔记。
     n5 = uuid.uuid4()
@@ -557,6 +654,11 @@ def run_note_domain(admin_token):
     status, payload, failed = upload_note_version(yi_token, n5, n5_note, [], 1, yi_ms)
     check("乙·私有笔记创建成功（乙令牌）", status == 200,
           f"status={status} failed={failed} {brief(payload)[:200]}")
+    seed["notes"]["yi_private"] = {
+        "title": "乙·私有笔记", "account": "yi", "noteId": str(n5),
+        "blockId": n5_note["blocks"][0]["id"], "createdAt": iso_utc(yi_ms),
+        "expect": {"jiaSearchVisible": False, "yiSearchVisible": True},
+    }
 
     # N6..N8：分页填充（只含「分页词」）。
     paging_ids = []
@@ -572,6 +674,43 @@ def run_note_domain(admin_token):
             admin_token, note_id, note, [], 1, created)
         check(f"甲·分页{index + 1} 创建成功", status == 200,
               f"status={status} failed={failed} {brief(payload)[:160]}")
+    seed["notes"]["paging"] = {"titles": ["甲·分页1", "甲·分页2", "甲·分页3"],
+                               "noteIds": paging_ids, "pageSize": 2,
+                               "pageRequests": [1, 2, 3],
+                               "expectCounts": [2, 1, 0]}
+
+    seed["searchExpectations"] = [
+        {"query": "梯度", "account": "jia", "expectTitles": ["甲·正文定位", "甲·材料定位"]},
+        {"query": "梯度", "account": "yi", "expectTitles": ["乙·私有笔记"]},
+        {"query": "标题词Q1", "account": "jia", "expectTitles": ["甲·标题词Q1"],
+         "matchedField": "标题"},
+        {"query": "正文词Q2", "account": "jia", "expectTitles": ["甲·正文定位"],
+         "matchedField": "正文"},
+        {"query": "总结词Q4", "account": "jia", "expectTitles": ["甲·材料定位"],
+         "matchedField": "总结"},
+        {"query": "概览词Q5", "account": "jia", "expectTitles": ["甲·材料定位"],
+         "matchedField": "概览"},
+        {"query": "标签词Q6", "account": "jia", "expectTitles": ["甲·材料定位"],
+         "matchedField": "标签"},
+        {"query": "梯度 学习率", "match": "all", "account": "jia",
+         "expectTitles": ["甲·正文定位"]},
+        {"query": "正文词Q2 总结词Q4", "match": "all", "account": "jia", "expectTitles": []},
+        {"query": "正文词Q2 总结词Q4", "match": "any", "account": "jia",
+         "expectTitles": ["甲·正文定位", "甲·材料定位"]},
+    ]
+
+    if seed_only:
+        emit_seed(seed)
+        EVIDENCE["notes"] = seed["notes"]
+        EVIDENCE["accounts"] = {"jiaId": admin_id, "yiId": yi_id}
+        EVIDENCE["seed"] = {key: value for key, value in seed.items()
+                            if key != "credentials"}
+        evidence_path = os.environ.get("PIM_ACCEPTANCE_EVIDENCE", "").strip()
+        if evidence_path:
+            with open(evidence_path, "w", encoding="utf-8") as handle:
+                json.dump(EVIDENCE, handle, ensure_ascii=False, indent=2)
+            print(f"  证据 JSON：{evidence_path}")
+        return
 
     print("\n[J] 全文搜索 A04（真实 /api/v1/search 笔记域）")
     status, result, _ = search_notes(admin_token, "梯度")
@@ -1948,7 +2087,7 @@ def main() -> int:
 
     # ── I/J/K. A02/A04 笔记域（可用 A02A04_NOTES=0 跳过）───────────────
     if os.environ.get("A02A04_NOTES", "1") != "0":
-        run_note_domain(token)
+        run_note_domain(token, username, pw_value)
 
     # ── 汇总 ────────────────────────────────────────────────────────
     print("\n" + "=" * 68)
