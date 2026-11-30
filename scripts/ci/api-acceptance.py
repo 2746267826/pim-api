@@ -704,18 +704,26 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
 
     # 列表 + 详情读回：记录每篇的 currentVersionId / phase / 两个时间，
     # 让交接时能明确“当前 head 是哪一版”，而不是从上传响应推断。
-    list_status, list_page = list_notes(admin_token, limit=50)
-    list_rows = {row.get("noteId"): row for row in (list_page.get("items") or [])}
+    # 甲乙各自用本人的令牌读列表：甲看不到乙的记录正是要验证的隔离点。
+    tokens = {"jia": admin_token, "yi": yi_token}
+    list_status = {}
+    list_rows = {}
+    for account, token in tokens.items():
+        status, page = list_notes(token, limit=50)
+        list_status[account] = status
+        for row in page.get("items") or []:
+            list_rows[row.get("noteId")] = row
     for note in seed["notes"].values():
         note_id = note.get("noteId")
         if not note_id:
             continue
         row = list_rows.get(note_id) or {}
+        token = tokens.get(note.get("account"), admin_token)
         detail_status, detail = call(
-            "GET", f"/api/v1/native-notes/{note_id}/current", token=admin_token)
+            "GET", f"/api/v1/native-notes/{note_id}/current", token=token)
         upload = (data_of(detail) or {}).get("upload") or {}
         note["readBack"] = {
-            "listStatus": list_status,
+            "listStatus": list_status.get(note.get("account")),
             "currentVersionId": row.get("currentVersionId"),
             "createdAt": row.get("createdAt"),
             "lastModifiedAt": row.get("lastModifiedAt"),
@@ -726,11 +734,11 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
             "detailIsCurrent": upload.get("isCurrent"),
         }
     check("列表与详情读回每篇的当前版本",
-          list_status == 200
+          all(status == 200 for status in list_status.values())
           and all((note.get("readBack") or {}).get("currentVersionId")
                   and (note.get("readBack") or {}).get("detailStatus") == 200
                   for note in seed["notes"].values() if note.get("noteId")),
-          f"list={list_status} " + compact({
+          f"list={compact(list_status)} " + compact({
               key: (note.get("readBack") or {}).get("currentVersionId")
               for key, note in seed["notes"].items() if note.get("noteId")}))
 
