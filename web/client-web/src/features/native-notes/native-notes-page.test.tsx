@@ -498,6 +498,31 @@ describe('NativeNotesPage', () => {
     expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toContain('保留原文')
   })
 
+  it('locates a current body hit when the search snapshot names its previous version', async () => {
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('保留')}`
+      + `&field=body&index=1&scope=note&sourceVersion=${historyVersionId}&match=all`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    expect(document.querySelector('[data-search-hit="body"]')).toBeTruthy()
+    expect([...document.querySelectorAll('[data-search-highlight="excerpt"] mark')]
+      .map((node) => node.textContent)).toContain('保留')
+  })
+
+  it('locates a current title hit when the search snapshot names its previous version', async () => {
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('课堂')}`
+      + `&field=title&scope=note&sourceVersion=${historyVersionId}&match=all`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    expect(document.querySelector('[data-search-hit="title"]')).toBeTruthy()
+    expect(document.activeElement).toBe(screen.getByLabelText('笔记标题'))
+  })
+
   it('keeps a body hit highlighted while it still matches and flags replacement in place', async () => {
     page(`/native-notes?note=${noteId}&q=%E4%BF%9D%E7%95%99&field=body&index=1&scope=note&match=all`)
 

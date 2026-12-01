@@ -602,25 +602,27 @@ function LoadedEditor({
       setTargetStatus(status)
       onSearchTargetStatus?.(status)
     }
-    const sourceVersionId = searchTarget?.sourceVersionId ?? null
-    if (sourceVersionId && !baseVersionId) {
-      finish('unavailable')
-      setTargetSourceMessage('当前编辑器不是已保存版本，无法按版本身份核对命中来源。')
-      return
-    }
-    if (sourceVersionId && baseVersionId && sourceVersionId !== baseVersionId) {
-      finish('unavailable')
-      setTargetSourceMessage(
-        '该命中属于待确认或历史版本，当前载入版本不是命中版本；未在正文中伪造定位，请在冲突处理区核对后再判断。',
-      )
-      return
-    }
-    if (searchTarget?.sourcePending && !sourceVersionId) {
-      finish('unavailable')
-      setTargetSourceMessage(
-        '该命中标记为待确认来源，但缺少可核对的版本标识；未在正文中伪造定位。',
-      )
-      return
+    if (searchTarget?.sourcePending) {
+      const sourceVersionId = searchTarget.sourceVersionId ?? null
+      if (!sourceVersionId) {
+        finish('unavailable')
+        setTargetSourceMessage(
+          '该命中标记为待确认来源，但缺少可核对的版本标识；未在正文中伪造定位。',
+        )
+        return
+      }
+      if (!baseVersionId) {
+        finish('unavailable')
+        setTargetSourceMessage('当前编辑器不是已保存版本，无法按版本身份核对命中来源。')
+        return
+      }
+      if (sourceVersionId !== baseVersionId) {
+        finish('unavailable')
+        setTargetSourceMessage(
+          '该命中属于待确认或历史版本，当前载入版本不是命中版本；未在正文中伪造定位，请在冲突处理区核对后再判断。',
+        )
+        return
+      }
     }
     const schedule = (locate: () => boolean) => {
       const step = () => {
