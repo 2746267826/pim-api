@@ -1105,9 +1105,6 @@ function librarySyncStatus(
   saveFailure?: string,
 ): { label: string; tone: Tone } {
   if (saveFailure) return { label: '同步需重试', tone: 'crit' }
-  const processingAttention = hasProcessingAttention(processing)
-  if (hasConflict && processingAttention) return { label: '冲突 · 处理异常', tone: 'crit' }
-  if (processingAttention) return { label: '处理异常', tone: 'crit' }
   if (hasConflict) return { label: '有待处理冲突', tone: 'warn' }
   if (offline) return { label: pending ? '断网 · 待同步' : '已断网', tone: 'warn' }
   if (pending) return { label: '待同步', tone: 'warn' }

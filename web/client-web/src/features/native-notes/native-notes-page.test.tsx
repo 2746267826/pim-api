@@ -2192,14 +2192,22 @@ describe('NativeNotesPage', () => {
     expect(within(completedCard).queryByText('有待处理冲突')).toBeNull()
   })
 
-  it('marks a scoped draft as pending and removes stale synced wording when offline', async () => {
+  it('keeps a scoped draft pending alongside a processing failure and removes synced wording offline', async () => {
+    const pendingNote = {
+      ...source,
+      processing: {
+        ...source.processing,
+        state: 'NeedsAttention' as const,
+        organizationState: 'NeedsAttention' as const,
+      },
+    }
     const otherNote = {
       ...source,
       noteId: '66666666-6666-4666-8666-666666666666',
       title: '另一篇笔记',
       processing: { ...source.processing, state: 'Processing' as const },
     }
-    nativeApi.notes.mockResolvedValue({ total: 2, offset: 0, items: [source, otherNote] })
+    nativeApi.notes.mockResolvedValue({ total: 2, offset: 0, items: [pendingNote, otherNote] })
     const draft = { title: '本机改动', blocks: [{ kind: 'markdown' as const, id: blockId, text: '待同步正文' }], baseVersionId: versionId }
     expect(saveNoteDraft({ ownerId: authState.userId, serverBinding: window.location.origin, noteId }, draft).ok).toBe(true)
     expect(saveNoteDraft({ ownerId: 'another-owner', serverBinding: window.location.origin, noteId: otherNote.noteId }, draft).ok).toBe(true)
@@ -2209,6 +2217,7 @@ describe('NativeNotesPage', () => {
     const pending = within((await screen.findByText('课堂笔记')).closest('article')!)
     const synced = within(screen.getByText('另一篇笔记').closest('article')!)
     expect(pending.getByText('待同步')).toBeTruthy()
+    expect(pending.getByText('处理异常')).toBeTruthy()
     expect(pending.queryByText('正文已同步')).toBeNull()
     expect(synced.getByText('正文已同步')).toBeTruthy()
     expect(synced.getByText('处理中')).toBeTruthy()
@@ -2216,6 +2225,7 @@ describe('NativeNotesPage', () => {
     online.mockReturnValue(false)
     fireEvent(window, new Event('offline'))
     expect(pending.getByText('断网 · 待同步')).toBeTruthy()
+    expect(pending.getByText('处理异常')).toBeTruthy()
     expect(synced.getByText('已断网')).toBeTruthy()
     expect(screen.queryByText('正文已同步')).toBeNull()
 
