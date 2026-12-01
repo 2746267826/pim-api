@@ -23,6 +23,7 @@ import { quickNotesApi } from '@/features/quick-notes/api'
 import type { QuickNoteListItem } from '@/features/quick-notes/types'
 import {
   noteSearchFieldLabel,
+  noteSearchIndexLabel,
   parseNoteSearchTarget,
   returnToSearchHref,
   type NoteSearchTargetStatus,
@@ -667,11 +668,15 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
         <Search className="size-4 shrink-0 text-primary" aria-hidden />
         <span className="min-w-0 flex-1">
           来自全文搜索，命中“{noteSearchFieldLabel(noteSearchTarget.field)}”
-          {noteSearchTarget.index ? ` · 第 ${noteSearchTarget.index} 块` : ''}。
+          {noteSearchTarget.index !== null
+            ? ` · ${noteSearchIndexLabel(noteSearchTarget.field, noteSearchTarget.index)}`
+            : ''}。
           {searchTargetStatus === 'missing'
               ? ' 当前内容未找到该关键词，命中位置可能已过期；请按关键词核对。'
               : searchTargetStatus === 'elsewhere'
                 ? ' 当前编辑页不展示该内容，已保留命中的准确入口提示。'
+              : searchTargetStatus === 'unavailable'
+                ? ' 当前版本的目标来源暂时无法读取或无法唯一核对，未执行定位；这不是“没有匹配”。'
               : searchTargetStatus === 'found'
                 ? ' 已在当前页面试定位并把焦点带到命中位置。'
                 : ' 正在核对命中位置…'}
