@@ -54,6 +54,9 @@ export type NoteLibraryOrder = 'modified' | 'created'
 /**
  * 列表排序：`modified` 为最近编辑在前（默认），`created` 为最近创建在前。
  * 两种顺序都以 noteId 兜底，保证同一集合内结果稳定。
+ *
+ * 注意：服务端列表已在整组笔记上排好序再分页，页面不得用它重排已加载子集，
+ * 否则跨页顺序会与服务器不一致。这里只保留给「同一完整集合」的比较用例。
  */
 export function sortNoteLibrary(
   items: NoteLibraryEntry[],
