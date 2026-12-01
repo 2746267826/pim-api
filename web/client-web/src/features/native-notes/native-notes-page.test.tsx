@@ -229,7 +229,14 @@ async function materialWithAttachments(): Promise<{
       createdAtMillis: 1,
       blocks: [
         { id: blockId, kind: 'markdown', text: '# 第一课\n\n保留原文。' },
-        { id: photoBlockId, kind: 'photo', assetId: photoAssetId, mimeType: 'image/png', sha256: photoSha },
+        {
+          id: photoBlockId,
+          kind: 'photo',
+          assetId: photoAssetId,
+          mimeType: 'image/png',
+          sha256: photoSha,
+          placement: 'materialOnly',
+        },
         { id: inkBlockId, kind: 'ink', ink },
       ],
     },
@@ -749,6 +756,7 @@ describe('NativeNotesPage', () => {
   it('opens the exact image card by sourceId and marks the server-provided excerpt', async () => {
     const fixture = await materialWithAttachments()
     nativeApi.current.mockResolvedValue(fixture.material)
+    nativeApi.version.mockResolvedValue(fixture.material)
     nativeApi.versions.mockResolvedValue([fixture.material.upload])
     nativeApi.fileBytes.mockImplementation(async (_version: string, index: number) =>
       index === 0 ? fixture.photoBytes : fixture.previewBytes)
@@ -768,6 +776,9 @@ describe('NativeNotesPage', () => {
     expect(card).toBeTruthy()
     expect(card?.getAttribute('data-search-hit')).toBe('image')
     expect(card?.getAttribute('data-search-highlight')).toBe('material')
+    expect(card?.getAttribute('data-photo-placement')).toBe('materialOnly')
+    expect(card?.getAttribute('data-photo-block-id')).toBe(photoBlockId)
+    expect(card?.getAttribute('data-photo-asset-id')).toBe(photoAssetId)
     expect(card?.getAttribute('data-search-source-version')).toBe(versionId)
     expect(card?.getAttribute('data-search-source-evidence')).toBe('ev-image-1')
     const marked = [...(card?.querySelectorAll('mark') ?? [])].map((node) => node.textContent)
@@ -779,6 +790,7 @@ describe('NativeNotesPage', () => {
   it('opens the exact handwriting card by sourceId and marks the server-provided excerpt', async () => {
     const fixture = await materialWithAttachments()
     nativeApi.current.mockResolvedValue(fixture.material)
+    nativeApi.version.mockResolvedValue(fixture.material)
     nativeApi.versions.mockResolvedValue([fixture.material.upload])
     nativeApi.fileBytes.mockImplementation(async (_version: string, index: number) =>
       index === 0 ? fixture.photoBytes : fixture.previewBytes)
@@ -804,6 +816,7 @@ describe('NativeNotesPage', () => {
   it('refuses a material sourceId whose prefix does not match the declared field', async () => {
     const fixture = await materialWithAttachments()
     nativeApi.current.mockResolvedValue(fixture.material)
+    nativeApi.version.mockResolvedValue(fixture.material)
     nativeApi.fileBytes.mockImplementation(async (_version: string, index: number) =>
       index === 0 ? fixture.photoBytes : fixture.previewBytes)
 
@@ -823,6 +836,8 @@ describe('NativeNotesPage', () => {
   it('routes a pending material hit to the existing conflict panel without marking current content', async () => {
     const fixture = await materialWithAttachments()
     nativeApi.current.mockResolvedValue(fixture.material)
+    nativeApi.version.mockImplementation(async (id: string) =>
+      id === conflictVersionId ? conflictMaterial : fixture.material)
     nativeApi.versions.mockResolvedValue([fixture.material.upload, conflictMaterial.upload])
     nativeApi.fileBytes.mockImplementation(async (_version: string, index: number) =>
       index === 0 ? fixture.photoBytes : fixture.previewBytes)

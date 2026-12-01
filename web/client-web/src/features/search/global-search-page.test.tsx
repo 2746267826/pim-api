@@ -104,8 +104,8 @@ function LocationProbe() {
 
 beforeEach(() => {
   vi.resetAllMocks()
-  setApiBase('https://192.0.2.10:5858')
   localStorage.clear()
+  setApiBase('https://192.0.2.10:5858')
 })
 
 afterEach(() => {
@@ -423,8 +423,8 @@ describe('GlobalSearchPage', () => {
     expect(await screen.findByText('材料笔记')).toBeTruthy()
     expect(screen.getByText('待确认来源')).toBeTruthy()
     expect(screen.getByText('含冲突候选')).toBeTruthy()
-    expect(screen.getByText('命中：图片文字 · 待确认')).toBeTruthy()
-    expect(screen.getByText('命中：手写文字')).toBeTruthy()
+    expect(screen.getByText('命中：图片文字 · 第 1 块 · 待确认')).toBeTruthy()
+    expect(screen.getByText('命中：手写文字 · 第 2 块')).toBeTruthy()
     const href = screen.getByRole('link', { name: /材料笔记/ }).getAttribute('href') ?? ''
     const url = new URL(href, 'http://pim.local')
     expect(url.searchParams.get('field')).toBe('image')

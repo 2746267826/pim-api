@@ -531,9 +531,11 @@ function LoadedEditor({
   const [targetDerivedField, setTargetDerivedField] = useState<string | null>(null)
   const [targetMaterialBlockId, setTargetMaterialBlockId] = useState<string | null>(null)
   const [targetSourceMessage, setTargetSourceMessage] = useState<string | null>(null)
+  const foundTargetRef = useRef('')
   const targetQuery = searchTarget?.query ?? ''
   const targetField = searchTarget?.field ?? ''
   const targetIndex = searchTarget?.index ?? null
+  const targetIdentity = `${targetField}|${targetIndex ?? ''}|${targetQuery}`
   const transcriptTarget = searchTarget?.field === 'transcript' ? searchTarget : null
   const materialTarget = targetField === 'image' || targetField === 'handwriting'
     ? searchTarget
@@ -558,7 +560,9 @@ function LoadedEditor({
       target: transcriptTarget,
     }, signal),
     staleTime: 15_000,
-    retry: 1,
+    // A source read failure must surface its status/code/correlation immediately;
+    // a hidden retry leaves the reader on "正在核对" past the actionable error.
+    retry: false,
   }] : []
   const [transcriptQuery] = useQueries({ queries: transcriptQueries })
 
@@ -900,7 +904,8 @@ function LoadedEditor({
   useEffect(() => {
     if (!targetField || !targetQuery) return
     if (targetStatus !== 'found' && targetStatus !== 'missing') return
-    const wasFound = targetStatus === 'found'
+    if (targetStatus === 'found') foundTargetRef.current = targetIdentity
+    const wasFound = targetStatus === 'found' || foundTargetRef.current === targetIdentity
     const timer = window.setTimeout(() => {
       const finishLost = (message: string) => {
         if (!wasFound) return
@@ -976,6 +981,7 @@ function LoadedEditor({
     targetField,
     targetMaterialBlockId,
     targetQuery,
+    targetIdentity,
     targetStatus,
     title,
   ])
@@ -1816,6 +1822,9 @@ function MaterialImageBlock({
   return <div
     ref={registerRef}
     tabIndex={searchHit ? -1 : undefined}
+    data-photo-placement={block.kind === 'photo' ? block.placement ?? 'inline' : undefined}
+    data-photo-block-id={block.kind === 'photo' ? block.id : undefined}
+    data-photo-asset-id={block.kind === 'photo' ? block.assetId : undefined}
     data-search-source-id={searchHit?.sourceId}
     data-search-source-version={searchHit?.versionId ?? undefined}
     data-search-source-evidence={searchHit?.evidenceId ?? undefined}

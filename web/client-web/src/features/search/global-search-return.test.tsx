@@ -101,6 +101,7 @@ const windowKey = (sort: 'relevance' | 'recent_edited' = 'relevance') => searchW
   scope: 'all',
   match: 'all',
   sort,
+  noteFields: 'all',
 })
 
 function scroller(): HTMLElement {
