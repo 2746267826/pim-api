@@ -153,6 +153,141 @@ jobs:
           echo "rc=$RC" >> "$GITHUB_OUTPUT"
           exit $RC
 
+      # ── 旧 v1 账本真实重启验收 ──────────────────────────────────────
+      # 接口验收跑完后，把临时存储里的 ledger.json 降回 v1 形状，再真正
+      # 停掉 API、用同一个数据库/存储根重启，验证迁移后的逐篇身份、
+      # 两序、当前版本、列表/搜索续读与同步/处理状态。全部在 Actions 内完成。
+      - name: 旧账本 v1 迁移准备（真实重启前）
+        id: v1-ledger-prepare
+        if: always() && !inputs.seed_only && steps.acceptance.outputs.rc == '0'
+        env:
+          PIM_NOTES_STORAGE_ROOT: ${{ runner.temp }}/native-notes
+          PIM_ACCEPTANCE_SEED_CREDENTIALS: ${{ runner.temp }}/seed-credentials.json
+          PIM_V1_LEDGER_EVIDENCE: ${{ runner.temp }}/note-v1-ledger-restart.json
+        run: |
+          set +e
+          python3 scripts/ci/note-v1-ledger-restart-probe.py prepare 2>&1 \
+            | tee "$RUNNER_TEMP/note-v1-ledger-prepare.log"
+          RC=${PIPESTATUS[0]}
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          if [ "$RC" = "0" ]; then echo "prepared=1" >> "$GITHUB_OUTPUT"; fi
+          exit $RC
+
+      - name: 真实重启 API（同库同存储）
+        id: v1-ledger-restart
+        if: always() && steps.v1-ledger-prepare.outputs.prepared == '1'
+        env:
+          PIM_TEST_CONN: "Host=127.0.0.1;Port=5432;Database=pim_ci;Username=pim_ci;Password=pim_ci_temporary"
+        run: |
+          set -euo pipefail
+          OLD_PID=$(cat "$RUNNER_TEMP/api.pid")
+          OLD_LOG_LINES=$(wc -l < "$RUNNER_TEMP/api.log")
+          export OLD_PID OLD_LOG_LINES
+
+          # 先停 dotnet run 父进程，再按 5999 监听者停实际 API 子进程。
+          kill "$OLD_PID" 2>/dev/null || true
+          sleep 1
+          for PID in $(ss -ltnp 'sport = :5999' 2>/dev/null \
+              | grep -oP 'pid=\K[0-9]+' | sort -u); do
+            kill "$PID" 2>/dev/null || true
+          done
+          for _ in $(seq 1 30); do
+            if ! curl -sf "$ACCEPTANCE_BASE/health" >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          if curl -sf "$ACCEPTANCE_BASE/health" >/dev/null 2>&1; then
+            echo "::error::旧 API 未能在 30s 内停止，拒绝在同一端口上重启"
+            exit 1
+          fi
+          echo "旧 API 已停止（pid=$OLD_PID，日志行=$OLD_LOG_LINES）"
+
+          export ConnectionStrings__DefaultConnection="$PIM_TEST_CONN"
+          export Jwt__PrivateKeyPath="$RUNNER_TEMP/jwt.pem"
+          export DataProtection__KeysPath="$RUNNER_TEMP/dp_keys"
+          export PIM_OPS_KEY="$PIM_OPS_KEY"
+          export PIM_OPS_RO_CONNECTION="$PIM_TEST_CONN"
+          export NativeNotes__StorageRoot="$RUNNER_TEMP/native-notes"
+          export ManagedStorage__Root="$RUNNER_TEMP/native-notes/binary"
+          export ASPNETCORE_ENVIRONMENT=Test
+          export ASPNETCORE_URLS=http://127.0.0.1:5999
+
+          nohup dotnet run --project src/Pim.Api --no-launch-profile --no-restore \
+            >> "$RUNNER_TEMP/api.log" 2>&1 &
+          NEW_PID=$!
+          echo "$NEW_PID" > "$RUNNER_TEMP/api.pid"
+          export NEW_PID
+
+          READY=0
+          for _ in $(seq 1 90); do
+            if curl -sf "$ACCEPTANCE_BASE/health" >/dev/null 2>&1; then READY=1; break; fi
+            sleep 2
+          done
+          if [ "$READY" != "1" ]; then
+            echo "::error::重启后的 API 未在 180s 内就绪"
+            tail -80 "$RUNNER_TEMP/api.log" || true
+            exit 1
+          fi
+          sleep 2
+          NEW_LOG_LINES=$(wc -l < "$RUNNER_TEMP/api.log")
+          NEW_LOG_START=$((OLD_LOG_LINES + 1))
+          NEW_LOG=$(tail -n +"$NEW_LOG_START" "$RUNNER_TEMP/api.log")
+          export NEW_LOG_LINES NEW_LOG_START
+          if grep -q "Now listening on" <<<"$NEW_LOG"; then LISTENING=1; else LISTENING=0; fi
+          if grep -q "Application started" <<<"$NEW_LOG"; then STARTED=1; else STARTED=0; fi
+          export LISTENING STARTED
+          NEW_LISTEN_PID=$(ss -ltnp 'sport = :5999' 2>/dev/null \
+            | grep -oP 'pid=\K[0-9]+' | head -1 || true)
+          export NEW_LISTEN_PID
+
+          python3 - "$RUNNER_TEMP/note-v1-ledger-process.json" <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+
+          connection = os.environ.get("PIM_TEST_CONN", "")
+          sanitized = re.sub(r"(?i)(^|;)password=[^;]*", r"\1", connection)
+          payload = {
+              "oldPid": int(os.environ["OLD_PID"]),
+              "newPid": int(os.environ["NEW_PID"]),
+              "newListenPid": int(os.environ.get("NEW_LISTEN_PID") or 0),
+              "oldLogLines": int(os.environ["OLD_LOG_LINES"]),
+              "newLogLines": int(os.environ["NEW_LOG_LINES"]),
+              "newLogStartLine": int(os.environ["NEW_LOG_START"]),
+              "apiLog": os.environ.get("RUNNER_TEMP", "") + "/api.log",
+              "newLogHasListening": os.environ.get("LISTENING") == "1",
+              "newLogHasApplicationStarted": os.environ.get("STARTED") == "1",
+              "storageRoot": os.path.realpath(os.environ["NativeNotes__StorageRoot"]),
+              "database": {
+                  "sha256": hashlib.sha256(sanitized.encode("utf-8")).hexdigest(),
+                  "sanitized": sanitized,
+              },
+              "restartedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "healthAfter": 200,
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as handle:
+              json.dump(payload, handle, ensure_ascii=False, indent=2)
+              handle.write("\n")
+          PY
+          echo "新 API 已就绪（pid=$NEW_PID，监听 pid=${NEW_LISTEN_PID:-未知}）"
+
+      - name: 旧账本迁移后读回（真实重启）
+        id: v1-ledger-verify
+        if: always() && steps.v1-ledger-prepare.outputs.prepared == '1' && steps.v1-ledger-restart.outcome == 'success'
+        env:
+          PIM_ACCEPTANCE_SEED_CREDENTIALS: ${{ runner.temp }}/seed-credentials.json
+          PIM_V1_LEDGER_EVIDENCE: ${{ runner.temp }}/note-v1-ledger-restart.json
+          PIM_V1_LEDGER_PROCESS_EVIDENCE: ${{ runner.temp }}/note-v1-ledger-process.json
+        run: |
+          set +e
+          python3 scripts/ci/note-v1-ledger-restart-probe.py verify 2>&1 \
+            | tee "$RUNNER_TEMP/note-v1-ledger-verify.log"
+          RC=${PIPESTATUS[0]}
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          exit $RC
+
       - name: 交接清单摘要（种子模式）
         if: always() && inputs.seed_only
         run: |
@@ -180,6 +315,10 @@ jobs:
             "$RUNNER_TEMP/note-acceptance.json" \
             "$RUNNER_TEMP/note-paging.json" \
             "$RUNNER_TEMP/note-processing-clock.json" \
+            "$RUNNER_TEMP/note-v1-ledger-restart.json" \
+            "$RUNNER_TEMP/note-v1-ledger-prepare.log" \
+            "$RUNNER_TEMP/note-v1-ledger-verify.log" \
+            "$RUNNER_TEMP/note-v1-ledger-process.json" \
             "$RUNNER_TEMP/seed-manifest.json"
 
       - name: 上传日志
@@ -193,6 +332,9 @@ jobs:
             ${{ runner.temp }}/note-acceptance.json
             ${{ runner.temp }}/note-paging.json
             ${{ runner.temp }}/note-processing-clock.json
+            ${{ runner.temp }}/note-v1-ledger-restart.json
+            ${{ runner.temp }}/note-v1-ledger-prepare.log
+            ${{ runner.temp }}/note-v1-ledger-verify.log
             ${{ runner.temp }}/seed-manifest.json
           retention-days: 14
           if-no-files-found: warn
