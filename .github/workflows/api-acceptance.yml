@@ -156,7 +156,7 @@ jobs:
           [ -f "$RUNNER_TEMP/api.log" ] || { echo "::error::缺少 API 日志"; exit 1; }
           for LOG in "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log"; do
             [ -f "$LOG" ] || continue
-            if grep -aE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-token-not-issued|fixture-password-not-issued' "$LOG"; then
+            if grep -aE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-(token|password)-not-issued' "$LOG"; then
               echo "::error::初始化绑定失败细节或夹具凭据进入了日志工件: $LOG"
               exit 1
             fi
@@ -354,7 +354,7 @@ jobs:
           for LOG in "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
             "$RUNNER_TEMP/first-admin-acceptance.log"; do
             [ -f "$LOG" ] || continue
-            if grep -aE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-token-not-issued|fixture-password-not-issued' "$LOG"; then
+            if grep -aE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-(token|password)-not-issued' "$LOG"; then
               echo "::error::初始化关闭路径的解析细节或夹具凭据进入了日志工件: $LOG"
               exit 1
             fi
