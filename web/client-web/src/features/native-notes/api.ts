@@ -152,6 +152,18 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
           options,
         )),
 
+    resolveConflict: (
+      versionId: string,
+      expectedCurrentVersionId: string,
+      signal?: AbortSignal,
+    ) =>
+      scoped(signal, (options) =>
+        apiPost<NoteMaterialUpload>(
+          `/api/v1/native-notes/versions/${encodeURIComponent(versionId)}/resolve-conflict`,
+          { expectedCurrentVersionId } satisfies components['schemas']['ResolveNoteMaterialConflictRequest'],
+          options,
+        )),
+
     fileBytes: (versionId: string, fileIndex: number, signal?: AbortSignal) =>
       scoped(signal, async (options) => {
         const blob = await fetchBlob(

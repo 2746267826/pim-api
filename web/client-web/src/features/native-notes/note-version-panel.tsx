@@ -12,7 +12,7 @@ import {
 } from './version-model'
 
 export interface PromoteVersionOutcome {
-  status: 'adopted' | 'stale' | 'failed'
+  status: 'adopted' | 'confirmed' | 'stale' | 'failed'
   message: string
 }
 
@@ -36,11 +36,13 @@ export interface NoteVersionPanelProps {
   conflictMaterials: Record<string, ConflictMaterialState | undefined>
   promoteInFlight: boolean
   promotingVersionId: string
+  resolvingVersionId: string
   onOpenVersion: (versionId: string) => void
   onOpenCurrent: () => void
   onRefresh: () => void
   onCancelConflict: () => void
   onPromote: (versionId: string) => Promise<PromoteVersionOutcome>
+  onResolveConflict: (versionId: string) => Promise<PromoteVersionOutcome>
   /** A full-text hit came from the pending/conflict version. */
   searchTargetPending?: boolean
 }
@@ -59,11 +61,13 @@ export function NoteVersionPanel({
   conflictMaterials,
   promoteInFlight,
   promotingVersionId,
+  resolvingVersionId,
   onOpenVersion,
   onOpenCurrent,
   onRefresh,
   onCancelConflict,
   onPromote,
+  onResolveConflict,
   searchTargetPending = false,
 }: NoteVersionPanelProps) {
   const isAdmin = mode === 'admin'
@@ -90,7 +94,28 @@ export function NoteVersionPanel({
     try {
       const outcome = await onPromote(versionId)
       setNotice({
-        tone: outcome.status === 'adopted' ? 'ok' : outcome.status === 'stale' ? 'warn' : 'crit',
+        tone: outcome.status === 'adopted' || outcome.status === 'confirmed'
+          ? 'ok'
+          : outcome.status === 'stale' ? 'warn' : 'crit',
+        text: outcome.message,
+      })
+    } catch (failure) {
+      setNotice({
+        tone: 'crit',
+        text: `${errorText(failure)}。未确认本次操作是否成功，请刷新核对后再选择。`,
+      })
+    }
+  }
+
+  async function resolveConflict(versionId: string) {
+    if (promoteInFlight) return
+    setNotice(null)
+    try {
+      const outcome = await onResolveConflict(versionId)
+      setNotice({
+        tone: outcome.status === 'adopted' || outcome.status === 'confirmed'
+          ? 'ok'
+          : outcome.status === 'stale' ? 'warn' : 'crit',
         text: outcome.message,
       })
     } catch (failure) {
@@ -152,7 +177,9 @@ export function NoteVersionPanel({
           materials={conflictMaterials}
           promoteInFlight={promoteInFlight}
           promotingVersionId={promotingVersionId}
+          resolvingVersionId={resolvingVersionId}
           onAdopt={promote}
+          onConfirmCurrent={resolveConflict}
           onCancel={cancelConflict}
           searchTargetPending={searchTargetPending}
         />
@@ -221,7 +248,9 @@ export function NoteVersionPanel({
           materials={conflictMaterials}
           promoteInFlight={promoteInFlight}
           promotingVersionId={promotingVersionId}
+          resolvingVersionId={resolvingVersionId}
           onAdopt={promote}
+          onConfirmCurrent={resolveConflict}
           onCancel={cancelConflict}
           searchTargetPending={searchTargetPending}
         />
@@ -317,7 +346,9 @@ function ConflictComparison({
   materials,
   promoteInFlight,
   promotingVersionId,
+  resolvingVersionId,
   onAdopt,
+  onConfirmCurrent,
   onCancel,
   searchTargetPending,
 }: {
@@ -327,7 +358,9 @@ function ConflictComparison({
   materials: Record<string, ConflictMaterialState | undefined>
   promoteInFlight: boolean
   promotingVersionId: string
+  resolvingVersionId: string
   onAdopt: (versionId: string) => void
+  onConfirmCurrent: (versionId: string) => void
   onCancel: () => void
   searchTargetPending?: boolean
 }) {
@@ -375,15 +408,26 @@ function ConflictComparison({
               error={state?.error}
               tone="warn"
               action={<div className="text-right">
-                <Button
-                  size="sm"
-                  variant="primary"
-                  loading={promotingVersionId === candidate.upload.versionId}
-                  disabled={!materialReady || promoteInFlight}
-                  onClick={() => onAdopt(candidate.upload.versionId)}
-                >
-                  采用这份内容
-                </Button>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={resolvingVersionId === candidate.upload.versionId}
+                    disabled={promoteInFlight}
+                    onClick={() => onConfirmCurrent(candidate.upload.versionId)}
+                  >
+                    确认云端
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={promotingVersionId === candidate.upload.versionId}
+                    disabled={!materialReady || promoteInFlight}
+                    onClick={() => onAdopt(candidate.upload.versionId)}
+                  >
+                    采用这份内容
+                  </Button>
+                </div>
                 {!materialReady && (
                   <p className="mt-1 text-[11px] text-text-3">
                     {state?.loading

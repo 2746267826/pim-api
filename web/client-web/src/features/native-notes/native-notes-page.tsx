@@ -119,6 +119,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const promoteInFlightRef = useRef(false)
   const [promoteInFlight, setPromoteInFlight] = useState(false)
   const [promotingVersionId, setPromotingVersionId] = useState('')
+  const [resolvingVersionId, setResolvingVersionId] = useState('')
   const allowInternalNavigationRef = useRef(false)
   const selectedNoteId = params.get('note') ?? ''
   const selectedVersionId = canViewVersions ? params.get('version') ?? '' : ''
@@ -622,6 +623,86 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     }
   }
 
+  async function resolveConflictVersion(candidateVersionId: string): Promise<PromoteVersionOutcome> {
+    if (!sessionIsActive()) {
+      return { status: 'failed', message: '账号或服务器已切换，本次确认云端未提交；请在新会话中重新读取。' }
+    }
+    const expectedCurrentVersionId =
+      selectedCurrent.data?.upload.currentVersionId ?? selectedCurrent.data?.upload.versionId ?? null
+    if (!expectedCurrentVersionId) {
+      return {
+        status: 'failed',
+        message: '当前云端版本标识尚未读取，不能确认云端；请重新读取两份内容后再试。',
+      }
+    }
+    if (promoteInFlightRef.current) {
+      return { status: 'failed', message: '上一次内容处理仍在等待服务器确认，请勿重复提交。' }
+    }
+    promoteInFlightRef.current = true
+    setPromoteInFlight(true)
+    setResolvingVersionId(candidateVersionId)
+    setMessage('')
+    setError('')
+    try {
+      const upload = await requestApi.resolveConflict(
+        candidateVersionId,
+        expectedCurrentVersionId,
+        getSessionSignal(),
+      )
+      assertSessionActive()
+      setRefreshIssueState({ noteId: selectedNoteId, failed: [] })
+      const failed = await refreshVersionState()
+      assertSessionActive()
+      void qc.invalidateQueries({ queryKey: ['search', 'global'] })
+      const success = canViewVersions
+        ? '已确认保留服务器当前内容；该候选已退出日常检索，原始版本仍保留在版本历史中。'
+        : '已确认保留服务器当前内容；另一份待确认内容已退出日常检索，原始版本仍保留在服务器。'
+      setMessage(success)
+      return {
+        status: 'confirmed',
+        message: failed.length > 0
+          ? `${success} 未能重新读取${failed.join('、')}，请刷新核对当前状态。`
+          : upload.noteId === selectedNoteId
+            ? success
+            : `${success} 服务器返回的笔记标识与当前页面不同，请重新打开核对。`,
+      }
+    } catch (failure) {
+      if (isAbortError(failure) || !sessionIsActive()) {
+        return {
+          status: 'failed',
+          message: '账号或服务器已切换，本次确认云端已停止；未确认是否生效，请在新会话中重新读取。',
+        }
+      }
+      const detail = selectionFailureText(failure)
+      if (failure instanceof ApiError && failure.status === 409) {
+        const failed = await refreshVersionState()
+        assertSessionActive()
+        if (failed.length > 0) {
+          return {
+            status: 'stale',
+            message: `服务器拒绝确认云端（${detail}）；两份内容和当前阅读位置已保留，但未能重新读取${failed.join('、')}。请用“重新读取并核对”后重试。`,
+          }
+        }
+        return {
+          status: 'stale',
+          message: `服务器拒绝确认云端（${detail}）；当前版本或候选已变化，两份内容都保留。已重新读取，请核对后再次确认。`,
+        }
+      }
+      const failed = await refreshVersionState()
+      assertSessionActive()
+      return {
+        status: 'failed',
+        message: failed.length > 0
+          ? `${detail}。未确认确认云端是否成功，请刷新核对后再选择；未能重新读取${failed.join('、')}，已保留两份内容。`
+          : `${detail}。未确认确认云端是否成功，请刷新核对后再选择；已重新读取当前内容和冲突候选。`,
+      }
+    } finally {
+      promoteInFlightRef.current = false
+      setPromoteInFlight(false)
+      setResolvingVersionId('')
+    }
+  }
+
   function openCurrentVersion() {
     if (!selectedVersionId) return
     if (blockNavigationWhilePromoting()) return
@@ -963,6 +1044,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             conflictMaterials={conflictMaterials}
             promoteInFlight={promoteInFlight}
             promotingVersionId={promotingVersionId}
+            resolvingVersionId={resolvingVersionId}
             onOpenVersion={openVersionId}
             onOpenCurrent={openCurrentVersion}
             onRefresh={() => {
@@ -971,6 +1053,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             }}
             onCancelConflict={cancelConflictSelection}
             onPromote={promoteVersion}
+            onResolveConflict={resolveConflictVersion}
             searchTargetPending={pendingSearchTarget}
           />
         </div>}
@@ -1213,6 +1296,16 @@ function taskTimeLabel(value: string | null): string {
 
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : '请求失败，请刷新核对'
+}
+
+function selectionFailureText(error: unknown) {
+  if (!(error instanceof ApiError)) return errorText(error)
+  const envelope = [
+    error.status ? `HTTP ${error.status}` : '',
+    error.code >= 0 ? `错误码 ${error.code}` : '',
+    error.correlationId ? `关联编号 ${error.correlationId}` : '',
+  ].filter(Boolean).join(' · ')
+  return envelope ? `${error.message}（${envelope}）` : error.message
 }
 
 function refreshFailed(result: PromiseSettledResult<{ isError: boolean }>) {

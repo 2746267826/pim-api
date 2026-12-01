@@ -28,6 +28,7 @@ const nativeApi = vi.hoisted(() => ({
   uploadPart: vi.fn(),
   complete: vi.fn(),
   promote: vi.fn(),
+  resolveConflict: vi.fn(),
   fileBytes: vi.fn(),
   downloadBundle: vi.fn(),
 }))
@@ -388,6 +389,13 @@ beforeEach(() => {
     versionId: id,
     currentVersionId: id,
     isCurrent: true,
+    hasConflict: false,
+  }))
+  nativeApi.resolveConflict.mockImplementation(async (id: string) => ({
+    ...material.upload,
+    versionId: id,
+    currentVersionId: versionId,
+    isCurrent: false,
     hasConflict: false,
   }))
   quickApi.list.mockResolvedValue({
@@ -1096,6 +1104,77 @@ describe('NativeNotesPage', () => {
     await userEvent.click(screen.getByRole('button', { name: '采用这份内容' }))
     await waitFor(() => expect(nativeApi.promote).toHaveBeenCalledWith(conflictVersionId, versionId, expect.any(AbortSignal)))
     expect((await screen.findAllByText(/已采用所选内容/)).length).toBeGreaterThan(0)
+  })
+
+  it('confirms the cloud side through resolve-conflict and leaves another candidate open', async () => {
+    const secondConflictVersionId = '88888888-8888-4888-8888-888888888888'
+    const secondConflictInput = JSON.parse(inputJson) as { id: string; note: { title: string } }
+    secondConflictInput.id = secondConflictVersionId
+    secondConflictInput.note.title = '第二个冲突候选'
+    const secondConflictManifest = JSON.parse(material.manifestJson) as { versionId: string }
+    secondConflictManifest.versionId = secondConflictVersionId
+    const secondConflictMaterial: NoteMaterialVersion = {
+      ...material,
+      inputJson: JSON.stringify(secondConflictInput),
+      manifestJson: JSON.stringify(secondConflictManifest),
+      upload: {
+        ...material.upload,
+        versionId: secondConflictVersionId,
+        currentVersionId: versionId,
+        isCurrent: false,
+        hasConflict: true,
+      },
+    }
+    nativeApi.notes.mockResolvedValue({ total: 1, offset: 0, items: [{ ...source, hasConflict: true }] })
+    nativeApi.version.mockImplementation(async (id: string) =>
+      id === secondConflictVersionId
+        ? secondConflictMaterial
+        : id === conflictVersionId ? conflictMaterial : material)
+    nativeApi.versions
+      .mockResolvedValueOnce([material.upload, conflictMaterial.upload, secondConflictMaterial.upload])
+      .mockResolvedValue([
+        material.upload,
+        { ...conflictMaterial.upload, hasConflict: false },
+        secondConflictMaterial.upload,
+      ])
+    page()
+    await userEvent.click(await screen.findByText('课堂笔记').then((node) => node.closest('button')!))
+
+    expect(await screen.findByRole('heading', { name: '发现内容冲突' })).toBeTruthy()
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '确认云端' })).toHaveLength(2))
+    await userEvent.click(screen.getAllByRole('button', { name: '确认云端' })[0]!)
+
+    await waitFor(() => expect(nativeApi.resolveConflict).toHaveBeenCalledWith(
+      conflictVersionId,
+      versionId,
+      expect.any(AbortSignal),
+    ))
+    expect(nativeApi.promote).not.toHaveBeenCalled()
+    expect((await screen.findAllByText(/已确认保留服务器当前内容/)).length).toBeGreaterThan(0)
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '确认云端' })).toHaveLength(1))
+    expect(screen.getByText(/第二个冲突候选/)).toBeTruthy()
+    expect(screen.queryByText(/冲突候选笔记/)).toBeNull()
+  })
+
+  it('keeps both conflict sides and shows the error envelope when resolve-conflict is stale', async () => {
+    nativeApi.notes.mockResolvedValue({ total: 1, offset: 0, items: [{ ...source, hasConflict: true }] })
+    nativeApi.versions.mockResolvedValue([material.upload, conflictMaterial.upload])
+    nativeApi.resolveConflict.mockRejectedValue(
+      new ApiError('服务器当前版本已变化', 40901, 409, null, null, 'corr-resolve-409'),
+    )
+    page()
+    await userEvent.click(await screen.findByText('课堂笔记').then((node) => node.closest('button')!))
+
+    expect(await screen.findByRole('heading', { name: '发现内容冲突' })).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '确认云端' }))
+
+    const stale = await screen.findByText(/服务器拒绝确认云端/)
+    expect(stale.textContent).toContain('HTTP 409')
+    expect(stale.textContent).toContain('错误码 40901')
+    expect(stale.textContent).toContain('关联编号 corr-resolve-409')
+    expect(screen.getByText('服务器当前内容')).toBeTruthy()
+    expect(screen.getByText(/冲突候选笔记/)).toBeTruthy()
+    expect(nativeApi.promote).not.toHaveBeenCalled()
   })
 
   it('hides version history and internal save identifiers from ordinary users', async () => {
