@@ -367,14 +367,20 @@ def main():
                                      by_name["A"]["title"], by_name["C"]["title"]]
 
     def cursor_round(sort, expected_titles, label):
-        rows, pages, cursor, first_cursor = [], [], None, None
+        rows, pages, chunks, cursor, first_cursor = [], [], [], None, None
+        field_on_every_page = True
         while True:
             status, body = page(bing_token, 0, 2, sort=sort, cursor=cursor)
             chunk = rows_of(body, start=len(rows) + 1)
-            pages.append(chunk)
+            has_field = "nextCursor" in body
+            field_on_every_page = field_on_every_page and has_field
+            pages.append({"offset": body.get("offset"), "noteIds": ids(chunk),
+                          "hasNextCursor": has_field, "nextCursor": body.get("nextCursor"),
+                          "rows": chunk})
+            chunks.append(chunk)
             if status != 200:
                 gap(f"{label} 游标取页失败", f"status={status} body={body}")
-                return None, rows, pages
+                return None, rows, chunks
             if cursor is None:
                 first_cursor = body.get("nextCursor")
             rows.extend(chunk)
@@ -382,25 +388,57 @@ def main():
             if cursor is None:
                 break
             if len(pages) > len(expected_titles):
-                gap(f"{label} 游标轮次未在预期页数内结束", f"pages={len(pages)}")
-                break
+                check(f"{label} 游标轮次未在夹具页数内结束", False,
+                      f"pages={len(pages)} expected<={len(expected_titles)}")
+                return None, rows, chunks
         EVIDENCE["pages"][label] = {
             "pages": pages, "nextCursor": cursor, "firstNextCursor": first_cursor,
             "status": 200, "expectedTitles": expected_titles,
         }
         check(f"{label} 首页返回可续读 nextCursor", bool(first_cursor),
               f"firstNextCursor={first_cursor!r}")
+        check(f"{label} 每页显式带 nextCursor 字段", field_on_every_page,
+              f"pages={[page['hasNextCursor'] for page in pages]}")
+        check(f"{label} 每页回显 offset=0", all(page["offset"] == 0 for page in pages),
+              f"offsets={[page['offset'] for page in pages]}")
         check(f"{label} 首/次/末页按笔记身份命中且无重复",
               titles(rows) == expected_titles and len(ids(rows)) == len(set(ids(rows))),
               f"actual={titles(rows)} expected={expected_titles}")
         check(f"{label} 末页显式 nextCursor=null", cursor is None,
               f"nextCursor={cursor!r}")
-        return first_cursor, rows, pages
+        return first_cursor, rows, chunks
 
     static_cursor, static_rows, static_pages = cursor_round(
         "recent_edited", expected_edited, "cursorEdited")
     cursor_round("recent_created", expected_created, "cursorCreated")
     head_rows = static_pages[0] if static_pages else []
+    head_d = next((row for row in static_rows if row["noteId"] == d["noteId"]), None)
+    check("游标首页 D 命中页间写入的新版本身份",
+          head_d is not None and head_d["versionId"] == d.get("newVersionId"),
+          f"row={head_d} expected={d.get('newVersionId')}")
+
+    def walk_round(cursor, sort="recent_edited", limit=2):
+        """沿给定游标把本轮剩余页读空；只读，不再写入。"""
+        rows, cursor_pages, status = [], [], 200
+        seen_cursors = set()
+        while cursor:
+            if cursor in seen_cursors:
+                check("游标续读未前进（重复游标）", False, f"pages={len(cursor_pages)}")
+                return status, rows, cursor_pages, cursor
+            seen_cursors.add(cursor)
+            if len(cursor_pages) >= 12:
+                check("游标续读超出夹具页数上限", False, f"pages={len(cursor_pages)}")
+                return status, rows, cursor_pages, cursor
+            status, body = page(bing_token, 0, limit, sort=sort, cursor=cursor)
+            chunk = rows_of(body, start=len(rows) + 1)
+            cursor_pages.append({"offset": body.get("offset"), "noteIds": ids(chunk),
+                                 "rows": chunk})
+            if status != 200:
+                break
+            rows.extend(chunk)
+            cursor = body.get("nextCursor")
+        return status, rows, cursor_pages, cursor
+
     if static_cursor:
         # 向前移动：把仍在本轮后页的 C 真改正文并给一个仍在本轮时窗内的候选（早于受理、
         # 晚于 C 现有编辑），核它在本轮不被重放。夹具时刻一律早于受理时刻，避免落入
@@ -417,13 +455,23 @@ def main():
         EVIDENCE["interleavedWriteForward"] = c
         check("跨页·C 在页间前移到游标之前", forward_status == 200,
               f"status={forward_status} {forward_payload}")
-        status_tail, tail = page(bing_token, 0, 2, sort="recent_edited", cursor=static_cursor)
-        tail_rows = rows_of(tail, start=len(head_rows) + 1)
-        EVIDENCE["pages"]["cursorAfterForwardMove"] = {"status": status_tail, "rows": tail_rows,
-                                                       "nextCursor": tail.get("nextCursor")}
-        check("页间前移后旧游标不重复已读行",
+        _, c_list_body = page(bing_token, 0, 50, sort="recent_edited")
+        c_row = next((row for row in rows_of(c_list_body)
+                      if row["noteId"] == c["noteId"]), None)
+        check("页间前移后 C 的当前版本身份为新版本",
+              c_row is not None and c_row["versionId"] == str(forward_version),
+              f"row={c_row} expected={forward_version}")
+        status_tail, tail_rows, tail_pages, tail_cursor = walk_round(static_cursor)
+        EVIDENCE["pages"]["cursorAfterForwardMove"] = {
+            "status": status_tail, "rows": tail_rows, "pages": tail_pages,
+            "nextCursor": tail_cursor,
+        }
+        check("页间前移后旧游标整轮不重复已读行",
               status_tail == 200 and not (set(ids(head_rows)) & set(ids(tail_rows))),
               f"head={titles(head_rows)} tail={titles(tail_rows)}")
+        check("前移后的本轮剩余页在末页以 nextCursor=null 结束",
+              status_tail == 200 and tail_cursor is None,
+              f"nextCursor={tail_cursor!r} pages={len(tail_pages)}")
         check("前移到游标之前的 C 不在本轮重放",
               status_tail == 200 and c["noteId"] not in (set(ids(tail_rows)) | set(ids(head_rows))),
               f"tail={titles(tail_rows)}")
@@ -447,22 +495,27 @@ def main():
         EVIDENCE["pages"]["backwardUnknownRow"] = unknown_row
         check("正文实改后 A 读回 lastModifiedAt=null（编辑时间未知）",
               status_unknown == 200 and unknown_row is not None
-              and unknown_row["lastModifiedAt"] is None,
+              and unknown_row["lastModifiedAt"] is None
+              and unknown_row["versionId"] == str(backward_version),
               f"row={unknown_row}")
-        status_back, back_body = page(bing_token, 0, 2, sort="recent_edited",
-                                      cursor=static_cursor)
-        back_rows = rows_of(back_body, start=len(head_rows) + 1)
-        EVIDENCE["pages"]["backwardTail"] = {"status": status_back, "rows": back_rows,
-                                            "noteId": a["noteId"],
-                                            "currentVersionId": a.get("newVersionId"),
-                                            "nextCursor": back_body.get("nextCursor")}
+        status_back, back_rows, back_pages, back_cursor = walk_round(static_cursor)
+        EVIDENCE["pages"]["backwardTail"] = {
+            "status": status_back, "rows": back_rows, "pages": back_pages,
+            "noteId": a["noteId"], "currentVersionId": a.get("newVersionId"),
+            "nextCursor": back_cursor,
+        }
         returned_unknown = a["noteId"] in ids(back_rows)
+        returned_row = next((row for row in back_rows if row["noteId"] == a["noteId"]), None)
         if status_back != 200:
-            gap("向后反例：旧游标续读被拒绝", f"status={status_back} {back_body}")
+            gap("向后反例：旧游标续读被拒绝", f"status={status_back} rows={titles(back_rows)}")
         elif returned_unknown:
-            gap("编辑转未知的已读行被同一轮游标重新带回，需要显式重开",
-                f"head={titles(head_rows)} tail={titles(back_rows)} "
+            gap("编辑转未知的已读行被同一轮游标重新带回（按 noteId 去重或显式重开）",
+                f"head={titles(head_rows)} tail={titles(back_rows)} pages={len(back_pages)} "
                 f"noteId={a['noteId']} currentVersionId={a.get('newVersionId')}")
+            check("被重新带回的 A 使用页间新版本身份",
+                  returned_row is not None
+                  and returned_row["versionId"] == str(backward_version),
+                  f"row={returned_row} expected={backward_version}")
         else:
             check("编辑转未知的已读行未被同一轮游标带回", True)
 
@@ -479,11 +532,19 @@ def main():
                 break
         EVIDENCE["pages"]["cursorRestart"] = {"rows": restart_rows, "expectedCount": len(all_ids)}
         restart_ids = ids(restart_rows)
+        current_versions = {note["noteId"]: note.get("newVersionId", note["versionId"])
+                            for note in notes}
+        current_versions[tie_a["noteId"]] = tie_a["versionId"]
+        current_versions[tie_b["noteId"]] = tie_b["versionId"]
         check("显式从首页重新开始得到完整且不重复的一轮",
               len(restart_ids) == len(set(restart_ids)) == len(all_ids)
               and set(restart_ids) == set(all_ids)
               and titles(restart_rows)[:2] == [d["title"], c["title"]],
               f"round={titles(restart_rows)} expected={len(all_ids)}")
+        check("显式重开按当前版本身份完整读取",
+              all(row["versionId"] == current_versions.get(row["noteId"])
+                  for row in restart_rows),
+              f"rows={[(row['title'], row['versionId']) for row in restart_rows]}")
 
     # 旧 offset 调用兼容：无游标仍按 offset/limit 取页，响应附加显式 nextCursor 字段
     # （整组取完为 null）。旧客户端忽略该字段即可继续用 offset。

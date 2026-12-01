@@ -15710,6 +15710,10 @@
             },
             "type": "array"
           },
+          "nextCursor": {
+            "nullable": true,
+            "type": "string"
+          },
           "offset": {
             "format": "int32",
             "type": "integer"
@@ -44364,6 +44368,13 @@
           {
             "in": "query",
             "name": "sort",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
             "schema": {
               "type": "string"
             }
