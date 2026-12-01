@@ -44450,6 +44450,16 @@
           },
           "426": {
             "$ref": "#/components/responses/PimHttpsRequired"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
           }
         },
         "security": [
