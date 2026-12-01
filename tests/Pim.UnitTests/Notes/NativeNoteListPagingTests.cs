@@ -160,29 +160,26 @@ public sealed class NativeNoteListPagingTests : IDisposable
         var c = await SeedAsync(store, _jia, "跨页·C", Jan(2), Sep(2));
         var d = await SeedAsync(store, _jia, "跨页·D", Jan(1), Sep(1));
 
-        var firstRound = await ListAsync(store, _jia);
-        var page1 = NoteListPaging.Read(NoteListPaging.RecentEdited, _jia, firstRound, 0, 2, null);
-        Assert.Equal(new[] { "跨页·A", "跨页·B" }, Titles(page1.Items));
+        var page1 = await store.ListNativeNotesAsync(_jia, 0, 2, NativeNoteSort.RecentEdited, Summary);
+        Assert.Equal(new[] { "跨页·A", "跨页·B" }, page1.Items.Select(item => item.Title).ToArray());
         Assert.Equal(4, page1.Total);
         Assert.NotNull(page1.NextCursor);
 
         var dEdited = await EditAsync(store, _jia, d, "## 跨页·D\n\n页间更新。", Promoted());
-        var afterWrite = await ListAsync(store, _jia);
 
-        // 游标续读按「严格在该行之后」取页：B 不会重复，移到 B 之前的 D 也不会在本轮重放。
-        var page2 = NoteListPaging.Read(NoteListPaging.RecentEdited, _jia, afterWrite, 0, 2, page1.NextCursor);
-        Assert.Equal(new[] { "跨页·C" }, Titles(page2.Items));
-        Assert.Null(page2.NextCursor);
-        Assert.Empty(page2.Items.Select(item => item.NoteId)
-            .Intersect(page1.Items.Select(item => item.NoteId)));
-        Assert.DoesNotContain(page2.Items, item => item.NoteId == dEdited.NoteId);
+        // 页间写入换了当前版本，旧游标绑定的可见集合指纹失效：明确 409/40901 重开，
+        // 不再静默按「严格在旧行之后」继续。
+        var conflict = await Assert.ThrowsAsync<DomainException>(() =>
+            store.ListNativeNotesAsync(_jia, 0, 2, NativeNoteSort.RecentEdited,
+                page1.NextCursor, Summary));
+        Assert.Equal(40901, conflict.ErrorCode);
 
         // 显式重新开始 = 新一轮：两页完整、互不重复，并包含刚被编辑的 D。
-        var restart1 = NoteListPaging.Read(NoteListPaging.RecentEdited, _jia, afterWrite, 0, 2, null);
-        var restart2 = NoteListPaging.Read(NoteListPaging.RecentEdited, _jia, afterWrite, 0, 2,
-            restart1.NextCursor);
-        Assert.Equal(new[] { "跨页·D", "跨页·A" }, Titles(restart1.Items));
-        Assert.Equal(new[] { "跨页·B", "跨页·C" }, Titles(restart2.Items));
+        var restart1 = await store.ListNativeNotesAsync(_jia, 0, 2, NativeNoteSort.RecentEdited, Summary);
+        var restart2 = await store.ListNativeNotesAsync(_jia, 0, 2, NativeNoteSort.RecentEdited,
+            restart1.NextCursor, Summary);
+        Assert.Equal(new[] { "跨页·D", "跨页·A" }, restart1.Items.Select(item => item.Title).ToArray());
+        Assert.Equal(new[] { "跨页·B", "跨页·C" }, restart2.Items.Select(item => item.Title).ToArray());
         Assert.Null(restart2.NextCursor);
         var restartIds = restart1.Items.Concat(restart2.Items).Select(item => item.NoteId).ToArray();
         Assert.Equal(new[] { dEdited.NoteId, a.NoteId, b.NoteId, c.NoteId }, restartIds);

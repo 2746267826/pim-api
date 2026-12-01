@@ -21,7 +21,10 @@ public static class NoteMaterialEndpoints
             Results.Ok(ApiResponse<NativeNotePageDto>.Ok(await store.ListNativeNotesAsync(
                 UserId(user), offset, limit, ParseSort(sort), cursor,
                 processing.GetNativeNoteListSummaryAsync, ct))))
-            .Produces<ApiResponse<NativeNotePageDto>>().Produces(400).Produces(401);
+            .Produces<ApiResponse<NativeNotePageDto>>().Produces(400).Produces(401)
+            // 游标绑定签发时的可见集合指纹；集合或当前版本变化时返回 409/40901，
+            // 提示从第一页重新开始。形状/账号/排序/offset 组合错误仍是 400/40001。
+            .Produces<ApiResponse<string>>(409);
         group.MapGet("/{noteId:guid}/current", async (Guid noteId, NoteMaterialUploadStore store,
             ICurrentUserService user, CancellationToken ct) =>
             Results.Ok(ApiResponse<NoteMaterialVersionDto>.Ok(await store.GetCurrentAsync(UserId(user), noteId, ct))))

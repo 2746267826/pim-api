@@ -21,6 +21,11 @@ on:
         required: false
         default: false
         type: boolean
+      strict:
+        description: '严格门禁：已知缺口与未执行项计入失败（A02A04_STRICT=1）'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -140,6 +145,7 @@ jobs:
           PIM_PAGING_EVIDENCE: ${{ runner.temp }}/note-paging.json
           PIM_PROCESSING_CLOCK_EVIDENCE: ${{ runner.temp }}/note-processing-clock.json
           A02A04_SEED_ONLY: ${{ inputs.seed_only && '1' || '0' }}
+          A02A04_STRICT: ${{ inputs.strict && '1' || '0' }}
         run: |
           set +e
           python3 scripts/ci/api-acceptance.py 2>&1 | tee "$RUNNER_TEMP/acceptance.log"

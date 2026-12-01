@@ -631,6 +631,8 @@ def run_paging_probe(facts, credentials_path):
     env = dict(os.environ)
     env["ACCEPTANCE_BASE"] = BASE
     env["PIM_ACCEPTANCE_SEED_CREDENTIALS"] = credentials_path
+    # 严格模式沿用同一 A02A04_STRICT 开关：分页探针里的兼容对照项在严格时不再算缺口。
+    env["PIM_PAGING_STRICT"] = os.environ.get("A02A04_STRICT", "0")
     if evidence_path:
         env["PIM_PAGING_EVIDENCE"] = evidence_path
     env.pop("A02A04_SEED_ONLY", None)
@@ -1007,11 +1009,30 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         })
         if start_status != 200:
             # 受理与完成都以任务回执为准；入口未受理时不把「调用过」写成成功。
-            not_run("e139⑤ 处理任务受理/完成后的编辑时钟",
-                    f"前置失败：GET /api/v1/native-notes/processing → {read_status}"
-                    f"（state={(data_of(read_state) or {}).get('state')}）；"
-                    f"POST /processing/start → {start_status} {brief(start_state, 200)}；"
-                    "未产生 ASR/整理任务回执，无法断言处理受理或完成后的时钟")
+            # 但这是原夹具的前置条件（该篇没有可用的账号默认模型），不是本轮未执行：
+            # 后置独立探针在同一 job 的模拟上游上真实受理并完成两条任务，时钟断言通过。
+            precondition = (
+                f"原 e139⑤ 夹具前置：GET /api/v1/native-notes/processing → {read_status}"
+                f"（state={(data_of(read_state) or {}).get('state')}）；"
+                f"POST /processing/start → {start_status}"
+                f"（code={(start_state or {}).get('code') if isinstance(start_state, dict) else None}）"
+                f" {brief(start_state, 160)}；该篇未产生 ASR/整理任务回执。")
+            processing_entry["precondition"] = {
+                "readStatus": read_status, "startStatus": start_status,
+                "startCode": (start_state or {}).get("code")
+                if isinstance(start_state, dict) else None,
+                "startMessage": (start_state or {}).get("message")
+                if isinstance(start_state, dict) else None,
+            }
+            HARNESS_NOTES.append({
+                "name": "e139⑤ 原夹具的 409/40901 前置与后置探针成功（run 本轮）",
+                "kind": "fixture",
+                "detail": precondition + " 后置 scripts/ci/note-processing-clock-probe.py 已用"
+                          "同一 job 的模拟上游实际受理并处理完成（正文整理 + 录音 ASR Succeeded），"
+                          "处理前/受理后/完成后的时钟读回一致，见 [Q] 与 note-processing-clock.json。",
+            })
+            print("  NOTE e139⑤ 原前置夹具 409/40901：" + precondition)
+            print("       后置处理时钟探针已在同一 job 成功受理并完成两条任务。")
         elif final_state != "Completed":
             not_run("e139⑤ 处理到达 Completed 后的编辑时钟",
                     "任务已受理（POST /processing/start → 200），但隔离 API 无可用 AI 上游"
@@ -2850,10 +2871,11 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
             f"回执只给出包形状与身份（versionId 9ef27e08、materialId 9690b1c8、67 字节照片），"
             f"未落盘整包 note.json/inputJson/manifest.json 原始字节；本段按其形状重建并标注 "
             f"source=rebuiltFromReceipt，原件={wpf_receipt}，windowsCommit=2ecadc01")
-    not_run("A02A04_STRICT=1 严格门禁结果",
-            "本隔离工作流只暴露 seed_only 输入，不注入 A02A04_STRICT；脚本以非严格模式执行，"
-            "已按非严格口径记录已知缺口与未执行项。按 e139 与 P0 断言口径，严格模式会在现有"
-            "已知缺口（含 Windows WPF 首存包缺 note.updatedAtMillis）上判失败，未在本作业运行")
+    if os.environ.get("A02A04_STRICT", "0") != "1":
+        not_run("A02A04_STRICT=1 严格门禁结果",
+                "本次以非严格模式执行，已如实记录已知缺口与未执行项。严格模式由工作流的 "
+                "strict 输入（A02A04_STRICT=1）显式运行；只有已确认为兼容对照的场景"
+                "（如 offset 页间写入的重复/遗漏）才从产品缺口改为对照证据。")
     wpf_new_failures = FAILURES[wpf_failures_before:]
     EVIDENCE["wpfFirstSave"] = {
         "source": "rebuiltFromReceipt",

@@ -195,7 +195,11 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
             return (Value: (item.NoteId, item.VersionId, Entry: entry, item.HasConflict),
                 Key: NoteListPaging.KeyFor(order, noteCreatedAtMillis, entry.ContentSavedAtMillis, item.NoteId));
         }).ToArray();
-        var window = NoteListPaging.Read(order, userId, rows, offset, limit, cursor);
+        // 续读游标绑定本次可见集合（笔记身份 + 当前版本）的确定性指纹：
+        // 页间增删或当前版本变化时返回 409 明确重开，而不是静默跳过/重复。
+        var fingerprint = NoteListPaging.Fingerprint(
+            candidates.Select(item => (item.NoteId, item.VersionId)));
+        var window = NoteListPaging.Read(order, userId, fingerprint, rows, offset, limit, cursor);
         var page = new List<NativeNoteListEntry>();
         foreach (var item in window.Items)
         {
