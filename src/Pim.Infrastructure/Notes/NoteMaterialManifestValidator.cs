@@ -56,6 +56,8 @@ internal static partial class NoteMaterialManifestValidator
                 if (kind == "photo")
                 {
                     var assetId = Id(block, "assetId");
+                    var placement = OptionalString(block, "placement") ?? "inline";
+                    Require(placement is "inline" or "materialOnly", "照片落点无效");
                     var extension = String(block, "mimeType") switch
                     {
                         "image/jpeg" => "jpg", "image/png" => "png", "image/webp" => "webp",
@@ -64,7 +66,7 @@ internal static partial class NoteMaterialManifestValidator
                     var path = $"assets/{assetId:D}.{extension}";
                     Require(expected.TryAdd(path, new("Photo", String(block, "sha256"), BlockId: blockId.ToString("D"))),
                         "原稿包含重复附件路径");
-                    markdown.Add($"![照片]({path})");
+                    if (placement == "inline") markdown.Add($"![照片]({path})");
                     continue;
                 }
                 Require(kind == "ink", "未知内容块不能被视为完整材料，请更新客户端后重试");
