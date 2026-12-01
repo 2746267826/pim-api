@@ -722,6 +722,29 @@ public sealed class NoteMcpOperationStoreTests
                 return _rows.GetValueOrDefault((owner, requestId));
         }
 
+        public async Task<bool> IsResponseRetainedAsync(Guid owner, Guid requestId,
+            DateTimeOffset now, CancellationToken ct)
+        {
+            await Task.Yield();
+            lock (_gate)
+            {
+                if (!_rows.TryGetValue((owner, requestId), out var row) ||
+                    row.State != "completed" || row.ResponseJson is null ||
+                    row.CompletedAt is not { } completedAt ||
+                    completedAt < now - TimeSpan.FromDays(_limits.ResponseRetentionDays))
+                    return false;
+                var retained = _rows.Values
+                    .Where(item => item.OwnerId == owner && item.State == "completed" &&
+                                   item.ResponseJson is not null)
+                    .OrderByDescending(item => item.CompletedAt)
+                    .ThenByDescending(item => item.CreatedAt)
+                    .ThenByDescending(item => item.RequestId)
+                    .Take(_limits.MaxCompletedResponsesPerOwner)
+                    .Any(item => item.RequestId == requestId);
+                return retained;
+            }
+        }
+
         public async Task<NoteMcpOperationCompletionResult> CompleteAsync(Guid owner,
             Guid requestId, string responseJson,
             string receiptStatus, Guid? revision, string message, DateTimeOffset completedAt,
@@ -744,6 +767,7 @@ public sealed class NoteMcpOperationStoreTests
                     CompletedAt = completedAt,
                     ResponsePurgedAt = null,
                 };
+                FoldLocked(owner, completedAt);
                 return new(true, before, CountRetained(owner));
             }
         }
@@ -777,42 +801,7 @@ public sealed class NoteMcpOperationStoreTests
             await Task.Yield();
             lock (_gate)
             {
-                var cutoff = now - TimeSpan.FromDays(_limits.ResponseRetentionDays);
-                var folded = 0;
-                foreach (var key in _rows
-                             .Where(item => item.Value.OwnerId == owner &&
-                                            item.Value.State == "completed" &&
-                                            item.Value.ResponseJson is not null &&
-                                            item.Value.CompletedAt < cutoff)
-                             .Select(item => item.Key)
-                             .ToArray())
-                {
-                    _rows[key] = _rows[key] with
-                    {
-                        ResponseJson = null,
-                        ResponsePurgedAt = now,
-                    };
-                    folded++;
-                }
-
-                foreach (var key in _rows
-                             .Where(item => item.Value.OwnerId == owner &&
-                                            item.Value.State == "completed" &&
-                                            item.Value.ResponseJson is not null)
-                             .OrderByDescending(item => item.Value.CompletedAt)
-                             .ThenByDescending(item => item.Value.CreatedAt)
-                             .ThenByDescending(item => item.Value.RequestId)
-                             .Skip(_limits.MaxCompletedResponsesPerOwner)
-                             .Select(item => item.Key)
-                             .ToArray())
-                {
-                    _rows[key] = _rows[key] with
-                    {
-                        ResponseJson = null,
-                        ResponsePurgedAt = now,
-                    };
-                    folded++;
-                }
+                var folded = FoldLocked(owner, now);
                 return new(CountRetained(owner), folded);
             }
         }
@@ -826,11 +815,50 @@ public sealed class NoteMcpOperationStoreTests
             {
                 var key = (owner, requestId);
                 if (!_rows.TryGetValue(key, out var row) || row.State != "completed" ||
-                    row.ResponseJson is null || row.CompletedAt is not { } completedAt ||
-                    completedAt >= now - TimeSpan.FromDays(_limits.ResponseRetentionDays))
+                    row.ResponseJson is null)
+                    return;
+                var cutoff = now - TimeSpan.FromDays(_limits.ResponseRetentionDays);
+                var position = _rows.Values
+                    .Where(item => item.OwnerId == owner && item.State == "completed" &&
+                                   item.ResponseJson is not null)
+                    .OrderByDescending(item => item.CompletedAt)
+                    .ThenByDescending(item => item.CreatedAt)
+                    .ThenByDescending(item => item.RequestId)
+                    .TakeWhile(item => item.RequestId != requestId)
+                    .Count();
+                if (row.CompletedAt is { } completedAt && completedAt >= cutoff &&
+                    position < _limits.MaxCompletedResponsesPerOwner)
                     return;
                 _rows[key] = row with { ResponseJson = null, ResponsePurgedAt = now };
             }
+        }
+
+        private int FoldLocked(Guid owner, DateTimeOffset now)
+        {
+            var cutoff = now - TimeSpan.FromDays(_limits.ResponseRetentionDays);
+            var retained = _rows
+                .Where(item => item.Value.OwnerId == owner &&
+                               item.Value.State == "completed" &&
+                               item.Value.ResponseJson is not null)
+                .OrderByDescending(item => item.Value.CompletedAt)
+                .ThenByDescending(item => item.Value.CreatedAt)
+                .ThenByDescending(item => item.Value.RequestId)
+                .ToArray();
+            var folded = 0;
+            for (var index = 0; index < retained.Length; index++)
+            {
+                var (key, row) = retained[index];
+                if (row.CompletedAt is { } completedAt && completedAt >= cutoff &&
+                    index < _limits.MaxCompletedResponsesPerOwner)
+                    continue;
+                _rows[key] = row with
+                {
+                    ResponseJson = null,
+                    ResponsePurgedAt = now,
+                };
+                folded++;
+            }
+            return folded;
         }
 
         private int CountRetained(Guid owner)

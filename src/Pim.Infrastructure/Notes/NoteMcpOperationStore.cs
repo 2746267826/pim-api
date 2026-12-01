@@ -94,7 +94,7 @@ public sealed class NoteMcpOperationStore
                 ?? throw new DomainException(40901,
                     "该 requestId 的幂等记录正在建立，请稍后重试，不会重复执行变更");
             return await ReplayOrRejectAsync<T>(existing, owner, requestId, noteId, operation,
-                fingerprint, operationId);
+                fingerprint, operationId, ct);
         }
         SetIdentityUsageMetric(owner, claimResult.IdentityCount);
         WarnIdentityThreshold(owner, claimResult.IdentityCount - 1, claimResult.IdentityCount);
@@ -136,9 +136,28 @@ public sealed class NoteMcpOperationStore
 
         var completedAt = _clock.GetUtcNow();
         var responseJson = JsonSerializer.Serialize(result, Json);
-        var completion = await _ledger.CompleteAsync(owner, requestId, responseJson,
-            result.Receipt.Status, result.Receipt.Revision,
-            Truncate(result.Receipt.Message, 500), completedAt, ct);
+        NoteMcpOperationCompletionResult completion;
+        try
+        {
+            completion = await _ledger.CompleteAsync(owner, requestId, responseJson,
+                result.Receipt.Status, result.Receipt.Revision,
+                Truncate(result.Receipt.Message, 500), completedAt, ct);
+        }
+        catch (Exception error) when (!ct.IsCancellationRequested)
+        {
+            _logger?.LogError(error,
+                "Failed to commit native-note MCP completion for owner {Owner}", owner);
+            const string message =
+                "该 requestId 的变更已执行，但完成记账未确认；请先重新读取最新状态，确认后用新的 requestId 继续";
+            var unknown = pending with
+            {
+                State = NoteMcpOperationStates.Unknown,
+                CompletedAt = completedAt,
+            };
+            var receipt = StoredReceipt(unknown, noteId, operationId, "unknown", completedAt,
+                replayed: false, message, 40901);
+            throw new NativeNoteMcpOperationException(40901, message, receipt);
+        }
         if (!completion.Completed)
         {
             const string message =
@@ -155,8 +174,6 @@ public sealed class NoteMcpOperationStore
         WarnRetainedResponseThreshold(owner, completion.RetainedResponsesBefore,
             completion.RetainedResponsesAfter);
         SetRetainedUsageMetric(owner, completion.RetainedResponsesAfter);
-
-        await PurgeResponsesBestEffortAsync(owner);
         return result;
     }
 
@@ -175,8 +192,11 @@ public sealed class NoteMcpOperationStore
         if (stored.NoteId != Guid.Empty && stored.NoteId != noteId)
             throw new DomainException(40401, "该 requestId 没有对应当前笔记的操作记录");
 
+        var now = _clock.GetUtcNow();
+        var retained = stored.State == NoteMcpOperationStates.Completed &&
+                       await IsResponseRetainedAsync(owner, requestId, stored, now, ct);
         if (stored.State == NoteMcpOperationStates.Completed &&
-            stored.ResponseJson is not null && !HasRetainedResponse(stored, _clock.GetUtcNow()))
+            stored.ResponseJson is not null && !retained)
             await PurgeResponseBestEffortAsync(owner, requestId);
 
         var operationId = StoredOperationId(owner, requestId, stored);
@@ -187,7 +207,7 @@ public sealed class NoteMcpOperationStore
             _ => "unknown",
         };
         NativeNoteMcpReceiptDto receipt;
-        if (HasRetainedResponse(stored, _clock.GetUtcNow()))
+        if (retained)
         {
             using var document = JsonDocument.Parse(stored.ResponseJson!);
             receipt = document.RootElement.GetProperty("receipt")
@@ -211,7 +231,7 @@ public sealed class NoteMcpOperationStore
             var message = state switch
             {
                 "succeeded" when stored.CompletedAt is { } completedAt &&
-                                  completedAt < _clock.GetUtcNow() - ResponseRetention
+                                  completedAt < now - ResponseRetention
                     => "该请求已执行成功；原响应已超过保留期，仅保留操作身份",
                 "succeeded" => "该请求已执行成功；原响应已不再保留，仅保留操作身份",
                 "failed" => NoteErrorSanitizer.SanitizeOperationMessage(
@@ -255,7 +275,7 @@ public sealed class NoteMcpOperationStore
 
     private async Task<NativeNoteMcpOperationResultDto<T>> ReplayOrRejectAsync<T>(
         NoteMcpOperationRow existing, Guid owner, Guid requestId, Guid noteId, string operation,
-        string fingerprint, string requestedOperationId)
+        string fingerprint, string requestedOperationId, CancellationToken ct)
     {
         if (existing.NoteId != Guid.Empty && existing.NoteId != noteId)
             throw new DomainException(40401, "该 requestId 没有对应当前笔记的操作记录");
@@ -286,10 +306,12 @@ public sealed class NoteMcpOperationStore
                 _clock.GetUtcNow(), replayed: false, message, 40901);
             throw new NativeNoteMcpOperationException(40901, message, unknownReceipt);
         }
-        if (!HasRetainedResponse(existing, _clock.GetUtcNow()))
+        var now = _clock.GetUtcNow();
+        var retained = await IsResponseRetainedAsync(owner, requestId, existing, now, ct);
+        if (!retained)
         {
             var expired = existing.CompletedAt is { } completedAt &&
-                          completedAt < _clock.GetUtcNow() - ResponseRetention;
+                          completedAt < now - ResponseRetention;
             if (existing.ResponseJson is not null)
                 await PurgeResponseBestEffortAsync(owner, requestId);
             var message = expired
@@ -321,10 +343,23 @@ public sealed class NoteMcpOperationStore
             ? stored.OperationId
             : BuildOperationId(owner, stored.Operation, requestId);
 
-    private bool HasRetainedResponse(NoteMcpOperationRow row, DateTimeOffset now)
-        => row.ResponseJson is not null &&
-           row.CompletedAt is { } completedAt &&
-           completedAt >= now - ResponseRetention;
+    private async Task<bool> IsResponseRetainedAsync(Guid owner, Guid requestId,
+        NoteMcpOperationRow row, DateTimeOffset now, CancellationToken ct)
+    {
+        if (row.ResponseJson is null) return false;
+        try
+        {
+            return await _ledger.IsResponseRetainedAsync(owner, requestId, now, ct);
+        }
+        catch (Exception error) when (!ct.IsCancellationRequested)
+        {
+            // Never hand back an unverified full response; fail closed and let the
+            // best-effort repair path clear it if the database recovers.
+            _logger?.LogWarning(error,
+                "Failed to verify native-note MCP response retention for owner {Owner}", owner);
+            return false;
+        }
+    }
 
     private TimeSpan ResponseRetention => TimeSpan.FromDays(_limits.ResponseRetentionDays);
 
@@ -350,28 +385,6 @@ public sealed class NoteMcpOperationStore
         }
     }
 
-    private async Task PurgeResponsesBestEffortAsync(Guid owner)
-    {
-        try
-        {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            var purge = await _ledger.PurgeResponsesAsync(owner, _clock.GetUtcNow(),
-                timeout.Token);
-            SetRetainedUsageMetric(owner, purge.RetainedResponses);
-            if (purge.FoldedResponses > 0)
-                _logger?.LogInformation(
-                    "Folded {Folded} native-note MCP response bodies for owner {Owner}; " +
-                    "identity fingerprint and first-write time retained",
-                    purge.FoldedResponses, owner);
-        }
-        catch (Exception error)
-        {
-            // Bulk cleanup is opportunistic and must not delay or fail a completed mutation.
-            _logger?.LogWarning(error,
-                "Failed to purge old native-note MCP replay responses for owner {Owner}", owner);
-        }
-    }
-
     private async Task PurgeResponseBestEffortAsync(Guid owner, Guid requestId)
     {
         try
@@ -382,7 +395,8 @@ public sealed class NoteMcpOperationStore
         catch (Exception error)
         {
             _logger?.LogWarning(error,
-                "Failed to purge an expired native-note MCP replay response for owner {Owner}", owner);
+                "Failed to fold a non-retained native-note MCP replay response for owner {Owner}",
+                owner);
         }
     }
 

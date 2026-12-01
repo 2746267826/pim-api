@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -35,6 +36,7 @@ namespace Pim.UnitTests.Mcp;
 /// requestId replay, CAS rejection, conflict candidates, recycle-bin recovery,
 /// processing/result receipts and suggestion error visibility.
 /// </summary>
+[Collection("NativeNoteMcpRealDbIsolated")]
 [Trait("DataSource", "RealDb")]
 public sealed class NativeNoteMcpRealDbTests
 {
@@ -680,6 +682,160 @@ public sealed class NativeNoteMcpRealDbTests
     }
 
     [SkippableFact]
+    public async Task DefaultTwoHundredThousandCapacityRejectsNewIdentityAndKeepsFoldedReplay()
+    {
+        await using var host = await McpHost.CreateAsync();
+        var retainedNoteId = Guid.NewGuid();
+        var retainedRequestId = Guid.NewGuid();
+        var retainedArgs = new
+        {
+            noteId = retainedNoteId,
+            requestId = retainedRequestId.ToString("D"),
+            packageBase64 = Convert.ToBase64String(Package(
+                NoteMaterialUploadStoreTests.Fixture.Create(noteId: retainedNoteId))),
+            promote = true,
+        };
+        var retainedWrite = await host.CallAsync(host.McpBWrite,
+            "upload_native_note_package", retainedArgs);
+        Assert.False(retainedWrite.IsError, retainedWrite.Payload.GetRawText());
+
+        var foldedNoteId = Guid.NewGuid();
+        var foldedRequestId = Guid.NewGuid();
+        var foldedArgs = new
+        {
+            noteId = foldedNoteId,
+            requestId = foldedRequestId.ToString("D"),
+            packageBase64 = Convert.ToBase64String(Package(
+                NoteMaterialUploadStoreTests.Fixture.Create(noteId: foldedNoteId))),
+            promote = true,
+        };
+        var foldedWrite = await host.CallAsync(host.McpBWrite,
+            "upload_native_note_package", foldedArgs);
+        Assert.False(foldedWrite.IsError, foldedWrite.Payload.GetRawText());
+        DateTimeOffset foldedCreatedAt;
+        string foldedFingerprint;
+        await using (var scope = host.Factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            var row = await db.NoteMcpOperations.SingleAsync(x =>
+                x.OwnerId == host.UserB && x.RequestId == foldedRequestId);
+            foldedCreatedAt = row.CreatedAt;
+            foldedFingerprint = row.Fingerprint;
+            row.ResponseJson = null;
+            row.ResponsePurgedAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync();
+        }
+
+        await host.SeedOperationRowsAsync(host.UserB, Guid.NewGuid(), 199_997, retained: false,
+            DateTimeOffset.UtcNow);
+        Assert.Equal(199_999, await host.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == host.UserB));
+
+        // The last identity slot is admitted through the real MCP write entry.
+        var lastNoteId = Guid.NewGuid();
+        var lastRequestId = Guid.NewGuid();
+        var lastArgs = new
+        {
+            noteId = lastNoteId,
+            requestId = lastRequestId.ToString("D"),
+            packageBase64 = Convert.ToBase64String(Package(
+                NoteMaterialUploadStoreTests.Fixture.Create(noteId: lastNoteId))),
+            promote = true,
+        };
+        var lastWrite = await host.CallAsync(host.McpBWrite, "upload_native_note_package",
+            lastArgs);
+        Assert.False(lastWrite.IsError, lastWrite.Payload.GetRawText());
+        Assert.Equal(200_000, await host.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == host.UserB));
+
+        // A folded identity on the same owner remains queryable and replay still deduplicates
+        // it at the absolute cap; it must not execute the upload again.
+        var foldedStatus = await host.CallAsync(host.McpBRead, "get_native_note_operation",
+            new { noteId = foldedNoteId, requestId = foldedRequestId.ToString("D") });
+        Assert.False(foldedStatus.IsError, foldedStatus.Payload.GetRawText());
+        var foldedData = foldedStatus.Payload.GetProperty("data");
+        Assert.Equal("succeeded", foldedData.GetProperty("state").GetString());
+        Assert.Contains("不再保留",
+            foldedData.GetProperty("receipt").GetProperty("message").GetString());
+        var foldedVersionsBefore = await host.CallAsync(host.McpBRead,
+            "get_native_note_versions", new { noteId = foldedNoteId });
+        Assert.False(foldedVersionsBefore.IsError, foldedVersionsBefore.Payload.GetRawText());
+        var foldedTotal = foldedVersionsBefore.Payload.GetProperty("data")
+            .GetProperty("total").GetInt32();
+        Assert.Equal(1, foldedTotal);
+
+        var foldedReplay = await host.CallAsync(host.McpBWrite, "upload_native_note_package",
+            foldedArgs);
+        Assert.True(foldedReplay.IsError, foldedReplay.Payload.GetRawText());
+        Assert.Equal(409, foldedReplay.Payload.GetProperty("code").GetInt32());
+        var foldedDetails = foldedReplay.Payload.GetProperty("details");
+        Assert.Equal(40901, foldedDetails.GetProperty("code").GetInt32());
+        var foldedMessage = foldedDetails.GetProperty("message").GetString();
+        Assert.Contains("不再保留", foldedMessage);
+        Assert.Contains("新的请求标识", foldedMessage);
+        Assert.DoesNotContain(foldedRequestId.ToString("D"),
+            foldedReplay.Payload.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain("requestId", foldedDetails.GetRawText(),
+            StringComparison.OrdinalIgnoreCase);
+        var foldedVersionsAfter = await host.CallAsync(host.McpBRead,
+            "get_native_note_versions", new { noteId = foldedNoteId });
+        Assert.Equal(foldedTotal, foldedVersionsAfter.Payload.GetProperty("data")
+            .GetProperty("total").GetInt32());
+        var foldedRow = await host.Db.NoteMcpOperations.AsNoTracking().SingleAsync(x =>
+            x.OwnerId == host.UserB && x.RequestId == foldedRequestId);
+        Assert.Equal("completed", foldedRow.State);
+        Assert.Equal(foldedCreatedAt, foldedRow.CreatedAt);
+        Assert.Equal(foldedFingerprint, foldedRow.Fingerprint);
+        Assert.Null(foldedRow.ResponseJson);
+
+        // A retained identity still replays byte-for-byte at the cap without a second write.
+        var retainedVersionsBefore = await host.CallAsync(host.McpBRead,
+            "get_native_note_versions", new { noteId = retainedNoteId });
+        var retainedTotal = retainedVersionsBefore.Payload.GetProperty("data")
+            .GetProperty("total").GetInt32();
+        var retainedReplay = await host.CallAsync(host.McpBWrite,
+            "upload_native_note_package", retainedArgs);
+        Assert.False(retainedReplay.IsError, retainedReplay.Payload.GetRawText());
+        Assert.True(retainedReplay.Payload.GetProperty("data").GetProperty("receipt")
+            .GetProperty("replayed").GetBoolean());
+        var retainedVersionsAfter = await host.CallAsync(host.McpBRead,
+            "get_native_note_versions", new { noteId = retainedNoteId });
+        Assert.Equal(retainedTotal, retainedVersionsAfter.Payload.GetProperty("data")
+            .GetProperty("total").GetInt32());
+
+        // A brand-new identity is rejected explicitly before the mutation, with no row and no
+        // note version persisted.
+        var rejectedNoteId = Guid.NewGuid();
+        var rejectedRequestId = Guid.NewGuid();
+        var rejected = await host.CallAsync(host.McpBWrite, "upload_native_note_package", new
+        {
+            noteId = rejectedNoteId,
+            requestId = rejectedRequestId.ToString("D"),
+            packageBase64 = Convert.ToBase64String(Package(
+                NoteMaterialUploadStoreTests.Fixture.Create(noteId: rejectedNoteId))),
+            promote = true,
+        });
+        Assert.True(rejected.IsError, rejected.Payload.GetRawText());
+        Assert.Equal(409, rejected.Payload.GetProperty("code").GetInt32());
+        var rejectedDetails = rejected.Payload.GetProperty("details");
+        Assert.Equal(40901, rejectedDetails.GetProperty("code").GetInt32());
+        var rejectedMessage = rejectedDetails.GetProperty("message").GetString();
+        Assert.Contains("容量上限", rejectedMessage);
+        Assert.Contains("200,000", rejectedMessage);
+        Assert.DoesNotContain(rejectedRequestId.ToString("D"),
+            rejected.Payload.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain("requestId", rejectedDetails.GetRawText(),
+            StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(200_000, await host.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == host.UserB));
+        Assert.False(await host.Db.NoteMcpOperations.AsNoTracking().AnyAsync(x =>
+            x.OwnerId == host.UserB && x.RequestId == rejectedRequestId));
+        var rejectedVersions = await host.CallAsync(host.McpBRead,
+            "get_native_note_versions", new { noteId = rejectedNoteId });
+        Assert.True(rejectedVersions.IsError, rejectedVersions.Payload.GetRawText());
+    }
+
+    [SkippableFact]
     public async Task LevelOneRetainedResponseWarningFiresAtFortyThousandAndWriteStillSucceeds()
     {
         await using var host = await McpHost.CreateAsync();
@@ -691,6 +847,9 @@ public sealed class NativeNoteMcpRealDbTests
             message.Contains("retained full-response usage crossed", StringComparison.Ordinal));
         Assert.DoesNotContain(host.Logs.Messages, message =>
             message.Contains("identity usage crossed", StringComparison.Ordinal));
+        var beforeMetrics = await host.RestA.GetStringAsync("/metrics");
+        var levelOneBefore = CapacityWarningCount(beforeMetrics, "retained_responses");
+        var levelTwoBefore = CapacityWarningCount(beforeMetrics, "identities");
 
         async Task WriteAsync()
         {
@@ -717,6 +876,9 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.DoesNotContain(host.Logs.Messages, message =>
             message.Contains("identity usage crossed", StringComparison.Ordinal));
         var belowMetrics = await host.RestA.GetStringAsync("/metrics");
+        Assert.Equal(levelOneBefore,
+            CapacityWarningCount(belowMetrics, "retained_responses"), 6);
+        Assert.Equal(levelTwoBefore, CapacityWarningCount(belowMetrics, "identities"), 6);
         Assert.Contains(
             $"pim_native_note_mcp_retained_responses{{owner=\"{host.UserB:D}\"}} 39999",
             belowMetrics, StringComparison.Ordinal);
@@ -735,6 +897,9 @@ public sealed class NativeNoteMcpRealDbTests
             message.Contains("identity usage crossed", StringComparison.Ordinal));
 
         var metrics = await host.RestA.GetStringAsync("/metrics");
+        Assert.Equal(levelOneBefore + 1,
+            CapacityWarningCount(metrics, "retained_responses"), 6);
+        Assert.Equal(levelTwoBefore, CapacityWarningCount(metrics, "identities"), 6);
         Assert.Contains(
             $"pim_native_note_mcp_retained_responses{{owner=\"{host.UserB:D}\"}} 40000",
             metrics, StringComparison.Ordinal);
@@ -763,6 +928,9 @@ public sealed class NativeNoteMcpRealDbTests
             message.Contains("identity usage crossed", StringComparison.Ordinal));
         Assert.DoesNotContain(host.Logs.Messages, message =>
             message.Contains("retained full-response usage crossed", StringComparison.Ordinal));
+        var beforeMetrics = await host.RestA.GetStringAsync("/metrics");
+        var levelOneBefore = CapacityWarningCount(beforeMetrics, "retained_responses");
+        var levelTwoBefore = CapacityWarningCount(beforeMetrics, "identities");
 
         async Task WriteAsync()
         {
@@ -789,6 +957,9 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.DoesNotContain(host.Logs.Messages, message =>
             message.Contains("retained full-response usage crossed", StringComparison.Ordinal));
         var belowMetrics = await host.RestA.GetStringAsync("/metrics");
+        Assert.Equal(levelOneBefore,
+            CapacityWarningCount(belowMetrics, "retained_responses"), 6);
+        Assert.Equal(levelTwoBefore, CapacityWarningCount(belowMetrics, "identities"), 6);
         Assert.Contains(
             $"pim_native_note_mcp_identities{{owner=\"{host.UserB:D}\"}} 159999",
             belowMetrics, StringComparison.Ordinal);
@@ -807,6 +978,9 @@ public sealed class NativeNoteMcpRealDbTests
             message.Contains("retained full-response usage crossed", StringComparison.Ordinal));
 
         var metrics = await host.RestA.GetStringAsync("/metrics");
+        Assert.Equal(levelOneBefore,
+            CapacityWarningCount(metrics, "retained_responses"), 6);
+        Assert.Equal(levelTwoBefore + 1, CapacityWarningCount(metrics, "identities"), 6);
         Assert.Contains(
             $"pim_native_note_mcp_identities{{owner=\"{host.UserB:D}\"}} 160000",
             metrics, StringComparison.Ordinal);
@@ -1654,6 +1828,18 @@ public sealed class NativeNoteMcpRealDbTests
     private static string Sha256(byte[] bytes)
         => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
+    private static double CapacityWarningCount(string metrics, string level)
+    {
+        var prefix = $"pim_native_note_mcp_capacity_warnings_total{{level=\"{level}\"}} ";
+        foreach (var raw in metrics.Split('\n'))
+        {
+            var line = raw.TrimEnd('\r');
+            if (line.StartsWith(prefix, StringComparison.Ordinal))
+                return double.Parse(line[prefix.Length..], CultureInfo.InvariantCulture);
+        }
+        return 0;
+    }
+
     private static HttpRequestMessage Rpc(string method, object @params)
     {
         var request = new HttpRequestMessage(HttpMethod.Post, "/mcp")
@@ -2025,4 +2211,9 @@ public sealed class NativeNoteMcpRealDbTests
             }
         }
     }
+}
+
+[CollectionDefinition("NativeNoteMcpRealDbIsolated", DisableParallelization = true)]
+public sealed class NativeNoteMcpRealDbIsolatedCollection
+{
 }

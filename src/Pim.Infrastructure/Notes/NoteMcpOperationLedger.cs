@@ -107,6 +107,14 @@ internal interface INoteMcpOperationLedger
 
     Task<NoteMcpOperationRow?> FindAsync(Guid owner, Guid requestId, CancellationToken ct);
 
+    /// <summary>
+    /// True only while the completed response is both inside the retention window and within
+    /// the newest <see cref="NoteMcpOperationOptions.MaxCompletedResponsesPerOwner"/> retained
+    /// bodies. Historical over-cap rows therefore fail closed before a repair write.
+    /// </summary>
+    Task<bool> IsResponseRetainedAsync(Guid owner, Guid requestId, DateTimeOffset now,
+        CancellationToken ct);
+
     Task<NoteMcpOperationCompletionResult> CompleteAsync(Guid owner, Guid requestId,
         string responseJson,
         string receiptStatus, Guid? revision, string message, DateTimeOffset completedAt,
@@ -221,6 +229,10 @@ internal sealed class PostgresNoteMcpOperationLedger(
                     .SetProperty(x => x.Message, message)
                     .SetProperty(x => x.CompletedAt, completedAt)
                     .SetProperty(x => x.ResponsePurgedAt, (DateTimeOffset?)null), ct);
+            // Completion and capacity/age folding are one durable boundary. A process exit
+            // after this commit can no longer leave a 50,001st full response behind.
+            if (affected == 1)
+                await FoldResponsesAsync(db, owner, completedAt, ct);
             var after = await CountRetainedResponsesAsync(db, owner, ct);
             await transaction.CommitAsync(ct);
             return new NoteMcpOperationCompletionResult(affected == 1, before, after);
@@ -247,33 +259,13 @@ internal sealed class PostgresNoteMcpOperationLedger(
     public async Task<NoteMcpOperationPurgeResult> PurgeResponsesAsync(Guid owner,
         DateTimeOffset now, CancellationToken ct)
     {
-        var cutoff = now - TimeSpan.FromDays(_limits.ResponseRetentionDays);
         await using var db = new PimDbContext(options);
         var strategy = db.Database.CreateExecutionStrategy();
         return await strategy.ExecuteAsync(async () =>
         {
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
             await LockOwnerAsync(db, owner, ct);
-            var folded = await db.Database.ExecuteSqlInterpolatedAsync($"""
-                WITH ranked AS (
-                    SELECT "request_id", "completed_at",
-                           row_number() OVER (
-                               ORDER BY "completed_at" DESC NULLS LAST,
-                                        "created_at" DESC,
-                                        "request_id" DESC) AS "position"
-                    FROM "note_mcp_operations"
-                    WHERE "owner_id" = {owner}
-                      AND "state" = 'completed'
-                      AND "response_json" IS NOT NULL
-                )
-                UPDATE "note_mcp_operations" AS target
-                SET "response_json" = NULL, "response_purged_at" = {now}
-                FROM ranked
-                WHERE target."owner_id" = {owner}
-                  AND target."request_id" = ranked."request_id"
-                  AND (ranked."completed_at" < {cutoff}
-                       OR ranked."position" > {_limits.MaxCompletedResponsesPerOwner})
-                """, ct);
+            var folded = await FoldResponsesAsync(db, owner, now, ct);
             var retained = await CountRetainedResponsesAsync(db, owner, ct);
             await transaction.CommitAsync(ct);
             return new NoteMcpOperationPurgeResult(retained, folded);
@@ -285,13 +277,87 @@ internal sealed class PostgresNoteMcpOperationLedger(
     {
         var cutoff = now - TimeSpan.FromDays(_limits.ResponseRetentionDays);
         await using var db = new PimDbContext(options);
-        await db.NoteMcpOperations
-            .Where(x => x.OwnerId == owner && x.RequestId == requestId &&
-                        x.State == NoteMcpOperationStates.Completed &&
-                        x.ResponseJson != null && x.CompletedAt < cutoff)
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(x => x.ResponseJson, (string?)null)
-                .SetProperty(x => x.ResponsePurgedAt, (DateTimeOffset?)now), ct);
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            WITH ranked AS (
+                SELECT "request_id",
+                       row_number() OVER (
+                           ORDER BY "completed_at" DESC NULLS LAST,
+                                    "created_at" DESC,
+                                    "request_id" DESC) AS "position"
+                FROM "note_mcp_operations"
+                WHERE "owner_id" = {owner}
+                  AND "state" = 'completed'
+                  AND "response_json" IS NOT NULL
+            )
+            UPDATE "note_mcp_operations" AS target
+            SET "response_json" = NULL, "response_purged_at" = {now}
+            FROM ranked
+            WHERE target."owner_id" = {owner}
+              AND target."request_id" = ranked."request_id"
+              AND target."request_id" = {requestId}
+              AND target."state" = 'completed'
+              AND target."response_json" IS NOT NULL
+              AND (target."completed_at" < {cutoff}
+                   OR ranked."position" > {_limits.MaxCompletedResponsesPerOwner})
+            """, ct);
+    }
+
+    public async Task<bool> IsResponseRetainedAsync(Guid owner, Guid requestId,
+        DateTimeOffset now, CancellationToken ct)
+    {
+        var cutoff = now - TimeSpan.FromDays(_limits.ResponseRetentionDays);
+        await using var db = new PimDbContext(options);
+        var retained = await db.Database.SqlQuery<int>($"""
+            SELECT CASE WHEN EXISTS (
+                WITH ranked AS (
+                    SELECT "request_id",
+                           row_number() OVER (
+                               ORDER BY "completed_at" DESC NULLS LAST,
+                                        "created_at" DESC,
+                                        "request_id" DESC) AS "position"
+                    FROM "note_mcp_operations"
+                    WHERE "owner_id" = {owner}
+                      AND "state" = 'completed'
+                      AND "response_json" IS NOT NULL
+                )
+                SELECT 1
+                FROM "note_mcp_operations" AS candidate
+                JOIN ranked ON ranked."request_id" = candidate."request_id"
+                WHERE candidate."owner_id" = {owner}
+                  AND candidate."request_id" = {requestId}
+                  AND candidate."state" = 'completed'
+                  AND candidate."response_json" IS NOT NULL
+                  AND candidate."completed_at" >= {cutoff}
+                  AND ranked."position" <= {_limits.MaxCompletedResponsesPerOwner}
+            ) THEN 1 ELSE 0 END AS "Value"
+            """).SingleAsync(ct);
+        return retained == 1;
+    }
+
+    private Task<int> FoldResponsesAsync(PimDbContext db, Guid owner, DateTimeOffset now,
+        CancellationToken ct)
+    {
+        var cutoff = now - TimeSpan.FromDays(_limits.ResponseRetentionDays);
+        return db.Database.ExecuteSqlInterpolatedAsync($"""
+            WITH ranked AS (
+                SELECT "request_id", "completed_at",
+                       row_number() OVER (
+                           ORDER BY "completed_at" DESC NULLS LAST,
+                                    "created_at" DESC,
+                                    "request_id" DESC) AS "position"
+                FROM "note_mcp_operations"
+                WHERE "owner_id" = {owner}
+                  AND "state" = 'completed'
+                  AND "response_json" IS NOT NULL
+            )
+            UPDATE "note_mcp_operations" AS target
+            SET "response_json" = NULL, "response_purged_at" = {now}
+            FROM ranked
+            WHERE target."owner_id" = {owner}
+              AND target."request_id" = ranked."request_id"
+              AND (ranked."completed_at" < {cutoff}
+                   OR ranked."position" > {_limits.MaxCompletedResponsesPerOwner})
+            """, ct);
     }
 
     private static Task LockOwnerAsync(PimDbContext db, Guid owner, CancellationToken ct)
