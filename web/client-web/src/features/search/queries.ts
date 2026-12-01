@@ -3,7 +3,10 @@ import { useInfiniteQuery } from '@tanstack/react-query'
 import { useAuth } from '@/features/auth/auth-context'
 import { useApiBaseBinding } from '@/lib/use-api-base-binding'
 import { searchApi } from './api'
-import { buildLocalNoteSearch } from './local-note-search'
+import {
+  buildLocalNoteSearch,
+  mergePendingDraftsIntoServerResult,
+} from './local-note-search'
 import type { GlobalSearchParams, GlobalSearchResult } from './types'
 
 export type SearchSource = 'server' | 'cache'
@@ -83,7 +86,8 @@ export function useGlobalSearchWithSource(
       const request = requestParams(pageParam, params)
       if (source === 'cache') return buildLocalNoteSearch(identity, request)
       try {
-        return await searchApi.query(request, { signal })
+        const serverResult = await searchApi.query(request, { signal })
+        return mergePendingDraftsIntoServerResult(identity, request, serverResult)
       } catch (error) {
         // A browser-level network failure means the server was never reached.
         // Return the scoped local view instead of pretending it is a cloud miss.

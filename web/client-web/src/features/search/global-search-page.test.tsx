@@ -288,6 +288,59 @@ describe('GlobalSearchPage', () => {
     }
   })
 
+  it('removes an online hit when the pending draft replaced the old word', async () => {
+    cacheNoteContent({
+      ownerId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      serverBinding: 'https://192.0.2.10:5858',
+    }, {
+      noteId: NOTE_ID,
+      versionId: 'version-pending',
+      title: '研究笔记',
+      blocks: [{ kind: 'markdown', text: '旧的云端词语' }],
+    })
+    saveNoteDraft({
+      ownerId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      serverBinding: 'https://192.0.2.10:5858',
+      noteId: NOTE_ID,
+    }, {
+      title: '研究笔记',
+      blocks: [{ kind: 'markdown', id: 'block-1', text: '新的本机词语' }],
+      baseVersionId: 'version-pending',
+    })
+    searchApiMock.query.mockResolvedValue(response([
+      group('note', '笔记', [result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`)], 1),
+      group('task', '任务', []),
+      group('event', '日程', []),
+    ]))
+
+    page(`/search?q=${encodeURIComponent('旧的云端词语')}&scope=note`)
+
+    expect(await screen.findByText('没有找到匹配内容')).toBeTruthy()
+    expect(screen.queryByText('研究笔记')).toBeNull()
+  })
+
+  it('adds a pending draft hit that the server has not accepted yet', async () => {
+    saveNoteDraft({
+      ownerId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      serverBinding: 'https://192.0.2.10:5858',
+      noteId: NOTE_ID,
+    }, {
+      title: '待同步的在线笔记',
+      blocks: [{ kind: 'markdown', id: 'block-1', text: '新的本机原文' }],
+      baseVersionId: 'version-pending',
+    })
+    searchApiMock.query.mockResolvedValue(response([
+      group('note', '笔记', [], 0),
+      group('task', '任务', []),
+      group('event', '日程', []),
+    ]))
+
+    page(`/search?q=${encodeURIComponent('新的本机原文')}&scope=note`)
+
+    expect(await screen.findByText('待同步的在线笔记')).toBeTruthy()
+    expect(screen.getByText('正在同步')).toBeTruthy()
+  })
+
   it('keeps healthy domains visible when one domain fails and retries only that domain', async () => {
     const failed = response([
       group('note', '笔记', [result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`)]),

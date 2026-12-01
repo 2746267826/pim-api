@@ -418,3 +418,60 @@ export function buildLocalNoteSearch(
     },
   }
 }
+
+/**
+ * Online search stays server-backed for every other note, but a pending draft
+ * on this device is the current text for its own note. Replace that note's
+ * server row (and add the note when the server cannot see the draft yet) so an
+ * old word cannot survive only because it is still in the accepted version.
+ */
+export function mergePendingDraftsIntoServerResult(
+  scope: LocalNoteSearchScope,
+  params: GlobalSearchParams,
+  serverResult: GlobalSearchResult,
+): GlobalSearchResult {
+  if (params.scope === 'task' || params.scope === 'event') return serverResult
+  const drafts = listNoteDrafts(scope.ownerId, scope.serverBinding)
+    .map((summary) => summary.draft)
+  if (!drafts.length) return serverResult
+  const candidates = draftOverlay(readCache(scope), drafts)
+    .filter((candidate) => candidate.pending)
+  if (!candidates.length) return serverResult
+  const pendingIds = new Set(candidates.map((candidate) => candidate.note.noteId))
+  const pendingResults = candidates
+    .map((candidate) => toSearchResult(candidate, params))
+    .filter((result): result is SearchResult => result !== null)
+    .sort((left, right) => compareResults(params, left, right))
+  const pageSize = params.pageSize ?? 20
+  let sawNoteGroup = false
+  const groups: SearchGroup[] = serverResult.groups.map((group) => {
+    if (group.domain !== 'note') return group
+    sawNoteGroup = true
+    const items = group.items.filter((item) => !pendingIds.has(item.id))
+    const removed = group.items.length - items.length
+    if (serverResult.page === 1) items.push(...pendingResults)
+    items.sort((left, right) => compareResults(params, left, right))
+    return {
+      ...group,
+      items: items.slice(0, pageSize),
+      totalCount: Math.max(0, group.totalCount - removed
+        + (serverResult.page === 1 ? pendingResults.length : 0)),
+    }
+  })
+  if (!sawNoteGroup && serverResult.page === 1 && pendingResults.length > 0) {
+    groups.push({
+      domain: 'note',
+      label: '笔记',
+      totalCount: pendingResults.length,
+      items: pendingResults.slice(0, pageSize),
+    })
+  }
+  const totalCount = groups.reduce((sum, group) => sum + group.totalCount, 0)
+  return {
+    ...serverResult,
+    groups,
+    items: groups.flatMap((group) => group.items),
+    totalCount,
+    totalPages: totalCount === 0 ? 0 : Math.ceil(totalCount / pageSize),
+  }
+}

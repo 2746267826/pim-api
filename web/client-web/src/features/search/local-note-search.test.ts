@@ -4,6 +4,7 @@ import {
   buildLocalNoteSearch,
   cacheNoteContent,
   cacheNoteTranscript,
+  mergePendingDraftsIntoServerResult,
   readLocalNoteCache,
 } from './local-note-search'
 import { clearNoteDraft, saveNoteDraft } from '@/features/native-notes/note-draft-storage'
@@ -161,5 +162,57 @@ describe('local note search cache', () => {
       versionId: 'version-other',
       text: '不应继承',
     })).toBe(false)
+  })
+
+  it('replaces an online server row with the current pending draft text', () => {
+    cacheNote('note-1', '旧的云端词语')
+    saveNoteDraft(DRAFT_SCOPE, {
+      title: '待同步标题',
+      blocks: [{ kind: 'markdown', id: 'block-1', text: '新的本机词语' }],
+      baseVersionId: 'version-1',
+    })
+    const serverRow = {
+      moduleName: 'notes',
+      type: 'note',
+      id: 'note-1',
+      title: '研究笔记',
+      snippet: '旧的云端词语',
+      url: '/native-notes?note=note-1',
+      domain: 'note' as const,
+      sourceState: 'server',
+      matchedFields: ['正文'],
+      fieldLocations: [{ field: 'body', label: '正文', index: 1 }],
+    }
+    const serverResult = {
+      items: [serverRow],
+      page: 1,
+      pageSize: 20,
+      totalCount: 1,
+      totalPages: 1,
+      query: '旧的云端词语',
+      scope: 'note' as const,
+      match: 'all' as const,
+      sort: 'relevance' as const,
+      groups: [{ domain: 'note' as const, label: '笔记', totalCount: 1, items: [serverRow] }],
+      generatedAt: new Date().toISOString(),
+    }
+
+    const oldWord = mergePendingDraftsIntoServerResult(
+      SCOPE,
+      params('旧的云端词语'),
+      serverResult,
+    )
+    expect(oldWord.totalCount).toBe(0)
+    expect(oldWord.items).toHaveLength(0)
+
+    const newWord = mergePendingDraftsIntoServerResult(
+      SCOPE,
+      params('新的本机词语'),
+      { ...serverResult, items: [], totalCount: 0, totalPages: 0, groups: [
+        { domain: 'note', label: '笔记', totalCount: 0, items: [] },
+      ] },
+    )
+    expect(newWord.items).toHaveLength(1)
+    expect(newWord.items[0]).toMatchObject({ id: 'note-1', sourceState: 'pending', title: '待同步标题' })
   })
 })
