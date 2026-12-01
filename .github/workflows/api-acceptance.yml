@@ -153,13 +153,15 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          LOG="$RUNNER_TEMP/api.log"
-          [ -f "$LOG" ] || { echo "::error::缺少 API 日志"; exit 1; }
-          if grep -aE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine' "$LOG"; then
-            echo "::error::初始化绑定失败细节进入了 API 日志"
-            exit 1
-          fi
-          echo "✅ 初始化绑定失败未在 API 日志留下解析细节"
+          [ -f "$RUNNER_TEMP/api.log" ] || { echo "::error::缺少 API 日志"; exit 1; }
+          for LOG in "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log"; do
+            [ -f "$LOG" ] || continue
+            if grep -aE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-token-not-issued|fixture-password-not-issued' "$LOG"; then
+              echo "::error::初始化绑定失败细节或夹具凭据进入了日志工件: $LOG"
+              exit 1
+            fi
+          done
+          echo "✅ 初始化绑定失败未在日志工件留下解析细节或夹具凭据"
 
       - name: 上传前脱敏与逐值检查
         if: always()
@@ -344,6 +346,20 @@ jobs:
           pkill -f 'Pim.Api' 2>/dev/null || true
           sleep 2
           pkill -9 -f 'Pim.Api' 2>/dev/null || true
+
+      - name: 校验初始化关闭路径未记录解析细节或夹具凭据
+        if: always()
+        run: |
+          set -euo pipefail
+          for LOG in "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
+            "$RUNNER_TEMP/first-admin-acceptance.log"; do
+            [ -f "$LOG" ] || continue
+            if grep -aE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-token-not-issued|fixture-password-not-issued' "$LOG"; then
+              echo "::error::初始化关闭路径的解析细节或夹具凭据进入了日志工件: $LOG"
+              exit 1
+            fi
+          done
+          echo "✅ 初始化关闭路径未在日志工件留下解析细节或夹具凭据"
 
       - name: 上传前脱敏与逐值检查
         if: always()

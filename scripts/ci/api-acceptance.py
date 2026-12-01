@@ -251,6 +251,26 @@ def main() -> int:
           "no-store" in setup_after_headers.get("cache-control", "").lower(),
           f"cache-control={setup_after_headers.get('cache-control')!r}")
 
+    closed_requests = [
+        (
+            "初始化后 JSON 损坏",
+            b'{"token":"fixture-token-not-issued","username":"broken-body"',
+        ),
+        (
+            "初始化后字段类型错误",
+            json.dumps({
+                "token": "fixture-token-not-issued",
+                "username": 123,
+                "password": "fixture-password-not-issued",
+            }).encode("utf-8"),
+        ),
+        ("初始化后空请求体", b""),
+    ]
+    for name, raw_body in closed_requests:
+        status, payload, _ = call_full("POST", "/api/setup/initialize", raw_body=raw_body)
+        check(f"{name} → 404", status == 404,
+              f"status={status} {brief(payload)}")
+
     status, replay = call("POST", "/api/setup/initialize", body={
         "token": BOOTSTRAP_TOKEN,
         "username": username + "-replay",

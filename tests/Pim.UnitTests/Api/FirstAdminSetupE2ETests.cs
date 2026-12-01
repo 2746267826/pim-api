@@ -214,6 +214,65 @@ public sealed class FirstAdminSetupE2ETests
         Assert.StartsWith("请求参数格式无效", document.RootElement.GetProperty("message").GetString());
     }
 
+    [Theory]
+    [InlineData("malformed-json")]
+    [InlineData("wrong-field-type")]
+    [InlineData("empty-body")]
+    [InlineData("valid-replay")]
+    public async Task Initialize_AfterSetup_ClosingWinsBeforeBodyParsing(string kind)
+    {
+        using var factory = AuthRegistrationTestHost.Create(
+            AuthRegistrationTestHost.NewDbName("setup-closed-binding"));
+        var client = factory.CreateClient();
+        var token = await AuthRegistrationTestHost.RotateBootstrapTokenAsync(factory);
+        var created = await client.PostAsJsonAsync("/api/setup/initialize", new
+        {
+            token,
+            username = "closed-admin",
+            password = Password
+        });
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var before = await AuthRegistrationTestHost.TableCountsAsync(factory);
+
+        const string fixtureToken = "fixture-token-not-issued";
+        const string fixturePassword = "fixture-password-not-issued";
+        HttpContent content = kind switch
+        {
+            "malformed-json" => new StringContent(
+                $"{{\"token\":\"{fixtureToken}\",\"username\":\"broken-body\"",
+                Encoding.UTF8, "application/json"),
+            "wrong-field-type" => new StringContent(
+                JsonSerializer.Serialize(new
+                {
+                    token = fixtureToken,
+                    username = 123,
+                    password = fixturePassword
+                }),
+                Encoding.UTF8, "application/json"),
+            "empty-body" => new StringContent(string.Empty, Encoding.UTF8, "application/json"),
+            _ => JsonContent.Create(new
+            {
+                token,
+                username = "replay-admin",
+                password = Password
+            })
+        };
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/setup/initialize")
+        {
+            Content = content
+        };
+
+        var response = await client.SendAsync(request);
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.DoesNotContain(fixtureToken, body, StringComparison.Ordinal);
+        Assert.DoesNotContain(fixturePassword, body, StringComparison.Ordinal);
+        Assert.DoesNotContain(token, body, StringComparison.Ordinal);
+        var after = await AuthRegistrationTestHost.TableCountsAsync(factory);
+        Assert.Equal(before.Users, after.Users);
+    }
+
     [Fact]
     public async Task Initialize_ExpiredOrConsumedToken_IsRejected()
     {

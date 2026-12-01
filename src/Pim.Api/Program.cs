@@ -368,6 +368,7 @@ app.UseMiddleware<OpsKeyMiddleware>();
 app.UseMiddleware<McpScopedTokenMiddleware>();
 app.UseAuthorization();
 app.UseRateLimiter();
+app.UseMiddleware<FirstAdminSetupMiddleware>();
 try
 {
     app.UseHangfireDashboard("/hangfire", new DashboardOptions

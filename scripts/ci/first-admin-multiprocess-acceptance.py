@@ -7,6 +7,7 @@ Q01 / e377：真实 PostgreSQL + 两个 API 进程的首次管理员验收。
   - 第二个进程启动后轮换 token，第一个进程日志里的旧 token 立即失效；
   - 同一新 token 在两个进程上并发初始化，只创建一个管理员；
   - 初始化成功后两个进程都关闭入口，token 重放 404；
+  - 初始化成功后坏 JSON、字段类型错误、空请求体也在正文解析前 404；
   - 初始化出的管理员可登录，JWT 在共享同库的另一个进程上可用；
   - 旧的 /api/v1/auth/register 不存在。
 
@@ -49,11 +50,14 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
     return ok
 
 
-def call_full(base: str, method: str, path: str, body=None, token=None):
+def call_full(base: str, method: str, path: str, body=None, token=None, raw_body=None):
     url = base + path
     data = None
     headers = {"Accept": "application/json"}
-    if body is not None:
+    if raw_body is not None:
+        data = raw_body
+        headers["Content-Type"] = "application/json"
+    elif body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
     if token:
@@ -163,11 +167,36 @@ def main() -> int:
         check("初始化回包不含密码", PASSWORD not in winner_text)
 
     print("\n[D] 初始化后入口关闭")
+    closed_bodies = [
+        (
+            "JSON 损坏",
+            b'{"token":"fixture-token-not-issued","username":"broken-body"',
+        ),
+        (
+            "字段类型错误",
+            json.dumps({
+                "token": "fixture-token-not-issued",
+                "username": 123,
+                "password": "fixture-password-not-issued",
+            }).encode("utf-8"),
+        ),
+        ("空请求体", b""),
+    ]
     for label, base in (("A", BASE_A), ("B", BASE_B)):
         status, body, headers = call_full(base, "GET", "/api/setup/status")
         check(f"进程 {label} needsSetup=false",
               status == 200 and isinstance(body, dict) and body.get("needsSetup") is False,
               f"status={status} {brief(body)}")
+        for name, raw_body in closed_bodies:
+            status, payload, _ = call_full(
+                base, "POST", "/api/setup/initialize", raw_body=raw_body)
+            detail = brief(payload)
+            check(f"进程 {label} 初始化后{name} → 404", status == 404,
+                  f"status={status} {detail}")
+            check(f"进程 {label} 初始化后{name}不回显凭据",
+                  "fixture-token-not-issued" not in detail
+                  and "fixture-password-not-issued" not in detail,
+                  detail)
         status, replay = call(base, "POST", "/api/setup/initialize", body={
             "token": TOKEN_B,
             "username": USERNAME + "-replay",
@@ -175,6 +204,11 @@ def main() -> int:
         })
         check(f"进程 {label} token 重放 → 404", status == 404,
               f"status={status} {brief(replay)}")
+        status, after_body = call(base, "GET", "/api/setup/status")
+        check(f"进程 {label} 关闭尝试后 needsSetup 仍为 false",
+              status == 200 and isinstance(after_body, dict)
+              and after_body.get("needsSetup") is False,
+              f"status={status} {brief(after_body)}")
 
     print("\n[E] 管理员登录与跨进程会话")
     status, login = call(BASE_A, "POST", "/api/v1/auth/login", body={
