@@ -584,6 +584,17 @@ async function newContext(token, faults = {}) {
       searchConflict.consoleFailures.push({ url, text: message.text() })
       return
     }
+    const resolveConflict = faults.resolveConflict
+    if (resolveConflict && networkError?.[1] === '409'
+      && url.startsWith(`${base}/api/v1/native-notes/versions/`)
+      && url.endsWith('/resolve-conflict')) {
+      resolveConflict.consoleFailures.push({
+        url,
+        status: Number(networkError[1]),
+        text: message.text(),
+      })
+      return
+    }
     report.consoleErrors.push(message.text())
   })
   page.on('pageerror', (error) => report.consoleErrors.push(String(error)))
@@ -2292,7 +2303,8 @@ try {
     return report.staleFixture
   })
 
-  const stalePage = await newContext(yiToken)
+  const staleConsole = { consoleFailures: [] }
+  const stalePage = await newContext(yiToken, { resolveConflict: staleConsole })
   await run('过期前打开：比较面板已读云端第二版与历史候选', async () => {
     const query = stale.terms.candidate
     const responsePromise = stalePage.waitForResponse((response) => {
@@ -2578,6 +2590,16 @@ try {
     }
     return report.staleRetry
   })
+
+  assert.equal(staleConsole.consoleFailures.length, 1,
+    `过期确认应产生一次 409 网络回执：${JSON.stringify(staleConsole.consoleFailures)}`)
+  assert.ok(staleConsole.consoleFailures[0].url.endsWith(
+    `/versions/${stale.versions.candidate}/resolve-conflict`),
+  '409 网络回执应属于原候选路径')
+  report.staleConsole = staleConsole.consoleFailures.map(({ url, status }) => ({
+    path: new URL(url).pathname,
+    status,
+  }))
 
   assert.deepEqual(report.consoleErrors, [], `浏览器控制台错误：${JSON.stringify(report.consoleErrors)}`)
   assert.equal(failedSteps, 0, `本轮有 ${failedSteps} 个步骤失败`)
