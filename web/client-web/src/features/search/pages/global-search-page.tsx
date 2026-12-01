@@ -19,7 +19,12 @@ import {
   PageHeader,
   Skeleton,
 } from '@/components/ui'
-import { searchKeys, useGlobalSearch, useSearchIdentity } from '../queries'
+import {
+  searchKeys,
+  useGlobalSearchWithSource,
+  useSearchIdentity,
+  type SearchSource,
+} from '../queries'
 import { searchApi } from '../api'
 import { noteSearchHref, noteSearchIndexLabel, type NoteSearchContext } from '../note-result-target'
 import {
@@ -65,6 +70,13 @@ const DOMAIN_ICON = {
   task: CheckSquare,
   event: Calendar,
 } satisfies Record<SearchDomain, typeof Search>
+
+function sourceStateLabel(state: string | undefined): string {
+  if (state === 'server') return '服务器'
+  if (state === 'cache') return '本机缓存'
+  if (state === 'pending') return '正在同步'
+  return state ?? '未知来源'
+}
 
 function parseScope(value: string | null): SearchScope {
   return value === 'note' || value === 'task' || value === 'event' ? value : 'all'
@@ -286,7 +298,7 @@ function SearchResultCard({
             {time && <span className="tnum text-xs text-text-4">{time}</span>}
             {editTimeUnknown && <span className="text-xs text-text-4">编辑时间未知</span>}
             <span className="ml-auto rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-text-3">
-              {item.sourceState === 'server' ? '服务器' : item.sourceState}
+              {sourceStateLabel(item.sourceState)}
             </span>
           </div>
           {item.snippet && (
@@ -431,6 +443,8 @@ export function GlobalSearchPage() {
   const sort = parseSort(params.get('sort'))
   const page = parsePage(params.get('page'))
   const [input, setInput] = useState(query)
+  const [offline, setOffline] = useState(() =>
+    typeof navigator !== 'undefined' && navigator.onLine === false)
   const [retryDomain, setRetryDomain] = useState<SearchDomain | null>(null)
   const [retryPages, setRetryPages] = useState<Record<string, SearchGroup>>({})
   const [retryError, setRetryError] = useState<{
@@ -456,6 +470,16 @@ export function GlobalSearchPage() {
   const [returnedAnchor, setReturnedAnchor] = useState<string | null>(null)
 
   useEffect(() => setInput(query), [query])
+  useEffect(() => {
+    const goOffline = () => setOffline(true)
+    const goOnline = () => setOffline(false)
+    window.addEventListener('offline', goOffline)
+    window.addEventListener('online', goOnline)
+    return () => {
+      window.removeEventListener('offline', goOffline)
+      window.removeEventListener('online', goOnline)
+    }
+  }, [])
   useEffect(() => {
     retryGeneration.current += 1
     retryAbort.current?.abort()
@@ -493,8 +517,11 @@ export function GlobalSearchPage() {
   useLayoutEffect(() => {
     latestSearchWindow.current = searchWindow
   }, [searchWindow])
-  const search = useGlobalSearch(searchParams, identity)
+  const searchSource: SearchSource = offline ? 'cache' : 'server'
+  const search = useGlobalSearchWithSource(searchParams, identity, searchSource)
   const pages = search.data?.pages ?? []
+  const offlineMeta = search.data?.pages[0]?.localCache
+  const offlineMode = offline || Boolean(offlineMeta)
   const merged = mergePages(pages, new Map(Object.entries(retryPages)))
   const groups = merged.groups
   const failurePages = merged.failurePages
@@ -616,7 +643,12 @@ export function GlobalSearchPage() {
         return
       }
       setManualSnapshotConflict(null)
-      const queryKey = searchKeys.global(identity.ownerId, identity.serverBinding, searchParams)
+      const queryKey = searchKeys.global(
+        identity.ownerId,
+        identity.serverBinding,
+        searchParams,
+        searchSource,
+      )
       const cached = queryClient.getQueryData<InfiniteData<GlobalSearchResult>>(queryKey)
       const cachedPage = cached?.pages.find((loaded) => loaded.page === retryPage)
       const mergedRetryGroups = mergeRetryPageGroups(cachedPage?.groups ?? [], result.groups)
@@ -686,7 +718,12 @@ export function GlobalSearchPage() {
     snapshotReloadingRef.current = true
     setSnapshotReloading(true)
     const generation = retryGeneration.current
-    const queryKey = searchKeys.global(identity.ownerId, identity.serverBinding, searchParams)
+    const queryKey = searchKeys.global(
+      identity.ownerId,
+      identity.serverBinding,
+      searchParams,
+      searchSource,
+    )
     retryAbort.current?.abort()
     try {
       // A changed snapshot invalidates every loaded page; reopen from page 1 so
@@ -929,6 +966,32 @@ export function GlobalSearchPage() {
           scrollTopRef.current = event.currentTarget.scrollTop
         }}
       >
+        {query && offlineMode && (
+          <div className="mb-3">
+            <InlineAlert tone="warn" title="已断网 · 仅搜索本机缓存">
+              <div className="space-y-1">
+                <div>
+                  本机已读取 {offlineMeta?.cachedNotes ?? 0} 篇笔记
+                  {offlineMeta && offlineMeta.pendingNotes > 0
+                    ? `，其中 ${offlineMeta.pendingNotes} 篇含本机待同步改动`
+                    : ''}。
+                </div>
+                <div className="text-xs text-text-3">
+                  只搜索当前账号和服务器在本机实际读取过的标题、正文、整理产物和已读转写；未读取的转写或图片文字不会伪装成云端无匹配。
+                  {scope === 'all' || scope === 'task' || scope === 'event'
+                    ? ' 任务和日程需要联网，本机缓存只覆盖笔记。'
+                    : ''}
+                </div>
+                <Button size="sm" variant="secondary" onClick={() => {
+                  setOffline(false)
+                  void search.refetch()
+                }}>
+                  <RefreshCw className="size-3.5" aria-hidden /> 重试联网
+                </Button>
+              </div>
+            </InlineAlert>
+          </div>
+        )}
         {!query ? (
           <EmptyState
             title="输入关键词开始搜索"
@@ -979,6 +1042,15 @@ export function GlobalSearchPage() {
               />
             ))}
           </div>
+        ) : visibleGroups.length === 0 && offlineMode ? (
+          <EmptyState
+            title={offlineMeta && offlineMeta.cachedNotes > 0
+              ? '本机缓存没有匹配内容'
+              : '本机还没有可搜索的笔记缓存'}
+            description={scope === 'task' || scope === 'event'
+              ? '这不是云端无匹配：断网时任务和日程不能检索，本机缓存只覆盖已经读取过的笔记。'
+              : '这不是云端无匹配：断网时只搜索当前账号和服务器在本机实际读取过的笔记；未读取的转写或图片文字不会出现在这里。'}
+          />
         ) : visibleGroups.length === 0 ? (
           <EmptyState
             title="没有找到匹配内容"

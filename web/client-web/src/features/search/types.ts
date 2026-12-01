@@ -48,6 +48,13 @@ export type GlobalSearchResult = Omit<
    * page-number-only protocol.
    */
   resultSetRevision?: string | null
+  /** Present when the page was produced from this device's offline note cache. */
+  localCache?: {
+    mode: 'offline'
+    cachedNotes: number
+    pendingNotes: number
+    fields: string[]
+  }
 }
 
 export interface GlobalSearchParams {

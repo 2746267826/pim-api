@@ -17,6 +17,7 @@ import {
 } from './material-model'
 import type { NativeNotesClient } from './api'
 import { loadTranscriptSource } from './transcript-source'
+import { cacheNoteContent } from '@/features/search/local-note-search'
 import type { PromoteVersionOutcome } from './note-version-panel'
 import { uploadMaterialBundle, type MaterialUploadProgress } from './upload-engine'
 import { InkCanvasEditor } from './ink-canvas-editor'
@@ -177,6 +178,20 @@ export function NoteEditorPane({
 
   useEffect(() => {
     if (!versionId || !material.data || !hydrated.data) return
+    if (material.data.upload.isCurrent) {
+      const parsed = hydrated.data.parsed
+      cacheNoteContent({ ownerId, serverBinding }, {
+        noteId: parsed.noteId,
+        versionId,
+        title: parsed.title,
+        createdAt: new Date(parsed.createdAtMillis).toISOString(),
+        updatedAt: material.data.upload.createdAt,
+        blocks: hydrated.data.blocks,
+        summary: parsed.summary,
+        overview: parsed.overview,
+        tags: parsed.tags,
+      })
+    }
     setAcceptedLoad((current) => {
       if (current?.versionId === versionId && dirtyRef.current) return current
       if (current?.versionId === versionId &&
@@ -185,7 +200,7 @@ export function NoteEditorPane({
       }
       return { versionId, material: material.data, hydrated: hydrated.data }
     })
-  }, [hydrated.data, material.data, versionId])
+  }, [hydrated.data, material.data, ownerId, serverBinding, versionId])
 
   const updateDirty = useCallback((dirty: boolean) => {
     dirtyRef.current = dirty
@@ -992,6 +1007,21 @@ function LoadedEditor({
         draftWritesBlockedRef.current = false
       }
       draftDirtyRef.current = false
+      // The confirmed server version is now the accepted content for this
+      // account/server; keep the offline cache in step so a former pending hit
+      // stays readable instead of falling back to a cloud miss.
+      if (upload.isCurrent) {
+        cacheNoteContent({ ownerId, serverBinding }, {
+          noteId,
+          versionId: upload.versionId,
+          title,
+          updatedAt: upload.createdAt,
+          blocks,
+          summary: derivedSummary,
+          overview: derivedOverview,
+          tags: derivedTags,
+        })
+      }
       setMessage(upload.hasConflict
         ? '内容已完整保存，但另一端也保存了修改；两份内容均已保留，请选择采用哪一份。'
         : '正文已同步。')

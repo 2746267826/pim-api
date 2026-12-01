@@ -3,17 +3,25 @@ import { useInfiniteQuery } from '@tanstack/react-query'
 import { useAuth } from '@/features/auth/auth-context'
 import { useApiBaseBinding } from '@/lib/use-api-base-binding'
 import { searchApi } from './api'
+import { buildLocalNoteSearch } from './local-note-search'
 import type { GlobalSearchParams, GlobalSearchResult } from './types'
 
+export type SearchSource = 'server' | 'cache'
+
 export const searchKeys = {
-  global: (ownerId: string, serverBinding: string, params: GlobalSearchParams) =>
+  global: (
+    ownerId: string,
+    serverBinding: string,
+    params: GlobalSearchParams,
+    source: SearchSource = 'server',
+  ) =>
     ['search', 'global', ownerId, serverBinding, {
       q: params.q,
       scope: params.scope,
       match: params.match,
       sort: params.sort,
       pageSize: params.pageSize ?? 20,
-    }] as const,
+    }, source] as const,
 }
 
 export interface SearchIdentity {
@@ -46,15 +54,45 @@ export function useSearchIdentity(): SearchIdentity {
 }
 
 export function useGlobalSearch(params: GlobalSearchParams, identity: SearchIdentity) {
+  return useGlobalSearchWithSource(params, identity, 'server')
+}
+
+function isNetworkFailure(error: unknown): boolean {
+  return error instanceof TypeError ||
+    (error instanceof Error && /network|fetch|load failed/i.test(`${error.name} ${error.message}`))
+}
+
+function requestParams(pageParam: SearchPageParam, params: GlobalSearchParams): GlobalSearchParams {
+  return {
+    ...params,
+    page: pageParam.page,
+    // The first page starts a result window; later pages must quote the
+    // revision returned by the pages already loaded. Older APIs omit it.
+    ...(pageParam.revision ? { resultSetRevision: pageParam.revision } : {}),
+  }
+}
+
+export function useGlobalSearchWithSource(
+  params: GlobalSearchParams,
+  identity: SearchIdentity,
+  source: SearchSource,
+) {
   return useInfiniteQuery({
-    queryKey: searchKeys.global(identity.ownerId, identity.serverBinding, params),
-    queryFn: ({ pageParam, signal }) => searchApi.query({
-      ...params,
-      page: pageParam.page,
-      // The first page starts a result window; later pages must quote the
-      // revision returned by the pages already loaded. Older APIs omit it.
-      ...(pageParam.revision ? { resultSetRevision: pageParam.revision } : {}),
-    }, { signal }),
+    queryKey: searchKeys.global(identity.ownerId, identity.serverBinding, params, source),
+    queryFn: async ({ pageParam, signal }) => {
+      const request = requestParams(pageParam, params)
+      if (source === 'cache') return buildLocalNoteSearch(identity, request)
+      try {
+        return await searchApi.query(request, { signal })
+      } catch (error) {
+        // A browser-level network failure means the server was never reached.
+        // Return the scoped local view instead of pretending it is a cloud miss.
+        if (!signal.aborted && isNetworkFailure(error)) {
+          return buildLocalNoteSearch(identity, request)
+        }
+        throw error
+      }
+    },
     initialPageParam: { page: 1, revision: null } as SearchPageParam,
     getNextPageParam: (last, allPages): SearchPageParam | undefined => last.page < last.totalPages
       ? {

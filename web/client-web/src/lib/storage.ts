@@ -58,6 +58,8 @@ export const STORAGE_KEYS = {
   inkBrushPreference: 'pim.inkBrushPreference',
   /** 原生笔记未提交草稿；动态键按 owner / server / note 隔离。 */
   nativeNoteDraftPrefix: 'pim.nativeNoteDraft.v1',
+  /** 原生笔记已实际读取内容的离线检索缓存；动态键按 owner / server 隔离。 */
+  nativeNoteSearchCachePrefix: 'pim.nativeNoteSearchCache.v1',
 } as const
 
 export function getString(key: string): string | null {

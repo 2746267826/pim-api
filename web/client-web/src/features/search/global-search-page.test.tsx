@@ -12,6 +12,8 @@ import type {
   SearchResult,
 } from './types'
 import { GlobalSearchPage } from './pages/global-search-page'
+import { cacheNoteContent } from './local-note-search'
+import { saveNoteDraft } from '@/features/native-notes/note-draft-storage'
 
 const searchApiMock = vi.hoisted(() => ({
   query: vi.fn(),
@@ -103,6 +105,7 @@ function LocationProbe() {
 beforeEach(() => {
   vi.resetAllMocks()
   setApiBase('https://192.0.2.10:5858')
+  localStorage.clear()
 })
 
 afterEach(() => {
@@ -215,6 +218,74 @@ describe('GlobalSearchPage', () => {
     ]))
     page()
     expect(await screen.findByText('没有找到匹配内容')).toBeTruthy()
+  })
+
+  it('searches the same account/server cache offline and says it is not a cloud miss', async () => {
+    cacheNoteContent({
+      ownerId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      serverBinding: 'https://192.0.2.10:5858',
+    }, {
+      noteId: NOTE_ID,
+      versionId: 'version-offline',
+      title: '离线研究笔记',
+      createdAt: '2026-11-20T00:00:00Z',
+      updatedAt: '2026-11-25T00:00:00Z',
+      blocks: [
+        { kind: 'photo' },
+        { kind: 'markdown', text: '研究 方法 只在本机缓存里' },
+      ],
+    })
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    try {
+      page('/search?q=%E7%A0%94%E7%A9%B6')
+
+      expect(await screen.findByText('已断网 · 仅搜索本机缓存')).toBeTruthy()
+      expect(screen.getByText('离线研究笔记')).toBeTruthy()
+      expect(screen.getByText('本机缓存')).toBeTruthy()
+      expect(screen.getByText('本机已读取 1 篇笔记。')).toBeTruthy()
+      expect(screen.getByRole('link', { name: /离线研究笔记/ }).getAttribute('href'))
+        .toContain(`note=${NOTE_ID}`)
+      expect(searchApiMock.query).not.toHaveBeenCalled()
+    } finally {
+      online.mockRestore()
+    }
+  })
+
+  it('does not turn an empty offline cache into a cloud no-match', async () => {
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    try {
+      page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
+
+      expect(await screen.findByText('已断网 · 仅搜索本机缓存')).toBeTruthy()
+      expect(screen.getByText('本机还没有可搜索的笔记缓存')).toBeTruthy()
+      expect(screen.getByText(/这不是云端无匹配/)).toBeTruthy()
+      expect(screen.queryByText('没有找到匹配内容')).toBeNull()
+      expect(searchApiMock.query).not.toHaveBeenCalled()
+    } finally {
+      online.mockRestore()
+    }
+  })
+
+  it('includes the latest pending draft and marks it as syncing while offline', async () => {
+    saveNoteDraft({
+      ownerId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      serverBinding: 'https://192.0.2.10:5858',
+      noteId: NOTE_ID,
+    }, {
+      title: '待同步的离线笔记',
+      blocks: [{ kind: 'markdown', id: 'block-offline', text: '研究 新的本机原文' }],
+      baseVersionId: 'version-offline',
+    })
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    try {
+      page('/search?q=%E6%96%B0%E7%9A%84%E6%9C%AC%E6%9C%BA%E5%8E%9F%E6%96%87')
+
+      expect(await screen.findByText('待同步的离线笔记')).toBeTruthy()
+      expect(screen.getByText('正在同步')).toBeTruthy()
+      expect(screen.getByText(/其中 1 篇含本机待同步改动/)).toBeTruthy()
+    } finally {
+      online.mockRestore()
+    }
   })
 
   it('keeps healthy domains visible when one domain fails and retries only that domain', async () => {
