@@ -617,6 +617,27 @@ describe('NativeNotesPage', () => {
     expect(screen.queryByLabelText('搜索命中的转写')).toBeNull()
   })
 
+  it('keeps transcript read failure status, code and correlation id in the source notice', async () => {
+    const transcriptTaskId = '99999999-9999-4999-8999-999999999995'
+    nativeApi.asrTask.mockResolvedValue({ taskId: transcriptTaskId, noteId, versionId })
+    nativeApi.asrSegments.mockRejectedValue(
+      new ApiError('转写分片读取失败', 50401, 504, null, null, 'corr-asr-fail'),
+    )
+
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}`
+      + `&field=transcript&index=0&sourceVersion=${versionId}&sourceTask=${transcriptTaskId}`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('unavailable'))
+    expect(status.textContent).toContain('转写分片读取失败')
+    expect(status.textContent).toContain('HTTP 504')
+    expect(status.textContent).toContain('50401')
+    expect(status.textContent).toContain('corr-asr-fail')
+    expect(screen.queryByLabelText('搜索命中的转写')).toBeNull()
+  })
+
   it('does not block reading when upload limits or processing configuration are unavailable', async () => {
     nativeApi.limits.mockRejectedValue(new Error('未配置处理目标'))
     nativeApi.notes.mockResolvedValue({ total: 1, offset: 0, items: [source] })

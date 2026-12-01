@@ -3,6 +3,7 @@ import { useQueries, useQuery } from '@tanstack/react-query'
 import { Camera, Download, ImagePlus, PenLine, Plus, RotateCcw, Save, Trash2 } from 'lucide-react'
 import { Button, Card, InlineAlert, Input, Label, PageHeader, Skeleton, StatusBadge, Textarea } from '@/components/ui'
 import { formatTime } from '@/lib/datetime'
+import { ApiError } from '@/api/client'
 import {
   buildMaterialBundle,
   createMaterialId,
@@ -1677,6 +1678,14 @@ function fileLabelClass(enabled: boolean) {
 }
 
 function errorText(error: unknown) {
+  if (error instanceof ApiError) {
+    return [
+      error.message,
+      error.status > 0 ? `HTTP ${error.status}` : null,
+      error.code >= 0 ? `错误码 ${error.code}` : null,
+      error.correlationId ? `关联编号 ${error.correlationId}` : null,
+    ].filter(Boolean).join(' · ')
+  }
   return error instanceof Error ? error.message : '请求失败，请刷新核对'
 }
 
