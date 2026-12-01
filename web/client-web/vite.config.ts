@@ -59,5 +59,18 @@ export default defineConfig({
       },
     },
   },
+  // CI/本地预览也走同源代理：浏览器验收不需要放开 API CORS，
+  // 前端仍按生产形态请求相对路径 /api。
+  preview: {
+    host: '127.0.0.1',
+    port: 4173,
+    proxy: {
+      '/api': {
+        target: API_TARGET,
+        changeOrigin: true,
+        secure: false,
+      },
+    },
+  },
 })
 

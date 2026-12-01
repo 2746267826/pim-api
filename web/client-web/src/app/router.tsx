@@ -5,6 +5,7 @@ import { RequireAdmin, RequireAuth, RequireSetup } from './guards'
 import { AppShell } from './shell/app-shell'
 import { NotFoundPage, UnderConstruction } from '@/features/placeholders/under-construction'
 import { AndroidTodayEmbedPage, AndroidTracksEmbedPage } from '@/embed/android/android-embed-pages'
+import { FirstAdminGate } from '@/features/auth/first-admin-gate'
 
 /*
  * 路由级代码分包：feature 页面全部 React.lazy（ECharts/FullCalendar/TipTap/Leaflet
@@ -19,6 +20,7 @@ const lazyPage = (load: () => Promise<Record<string, unknown>>, name: string) =>
   })
 
 const LoginPage = lazyPage(() => import('@/features/auth/pages/login-page'), 'LoginPage')
+const FirstAdminPage = lazyPage(() => import('@/features/auth/pages/first-admin-page'), 'FirstAdminPage')
 const SetupPage = lazyPage(() => import('@/features/server/pages/setup-page'), 'SetupPage')
 const ServerSettingsPage = lazyPage(() => import('@/features/server/pages/server-settings-page'), 'ServerSettingsPage')
 const SettingsHubPage = lazyPage(() => import('@/features/settings/pages/settings-hub-page'), 'SettingsHubPage')
@@ -81,29 +83,29 @@ export const router = createBrowserRouter([
   {
     element: <RequireSetup />,
     children: [
-      { path: '/login', element: <LoginPage /> },
-
-      // Android 内嵌页（免认证、无外壳；桥见 src/embed/android/bridge.ts）
-      { path: '/embed/android/today', element: <AndroidTodayEmbedPage /> },
-      { path: '/embed/android/tracks', element: <AndroidTracksEmbedPage /> },
-
       {
-        element: <RequireAuth />,
+        element: <FirstAdminGate />,
         children: [
-          {
-            path: '/',
-            element: <AppShell />,
-        children: [
-          { index: true, element: <Navigate to="/today" replace /> },
+          { path: '/login', element: <LoginPage /> },
+          { path: '/first-admin', element: <FirstAdminPage /> },
 
-          // ── 工作 ──
-          { path: 'today', element: <TodayPage /> },
-          { path: 'search', element: <GlobalSearchPage /> },
-          { path: 'calendar', element: <CalendarPage /> },
-          { path: 'calendar-styles', element: <CalendarStylesPage /> },
-          { path: 'workbench', element: <WorkbenchPage /> },
-          { path: 'tasks', element: <TasksPage /> },
-          { path: 'confirmations', element: <ConfirmationsPage /> },
+          {
+            element: <RequireAuth />,
+            children: [
+              {
+                path: '/',
+                element: <AppShell />,
+                children: [
+                  { index: true, element: <Navigate to="/today" replace /> },
+
+                  // ── 工作 ──
+                  { path: 'today', element: <TodayPage /> },
+                  { path: 'search', element: <GlobalSearchPage /> },
+                  { path: 'calendar', element: <CalendarPage /> },
+                  { path: 'calendar-styles', element: <CalendarStylesPage /> },
+                  { path: 'workbench', element: <WorkbenchPage /> },
+                  { path: 'tasks', element: <TasksPage /> },
+                  { path: 'confirmations', element: <ConfirmationsPage /> },
 
           // ── 洞察 ──
           { path: 'pc-tracker', element: <PcTrackerPage /> },
@@ -171,11 +173,18 @@ export const router = createBrowserRouter([
           { path: 'pc-categories', element: <Navigate to="/app-knowledge-base/categories" replace /> },
           { path: 'pc-classification', element: <Navigate to="/app-knowledge-base" replace /> },
 
-          { path: '*', element: <NotFoundPage /> },
-        ],
+                  { path: '*', element: <NotFoundPage /> },
+                ],
+              },
+            ],
           },
         ],
       },
+
+      // Android 内嵌页（免认证、无外壳；桥见 src/embed/android/bridge.ts）。
+      // Q01：嵌在 Android 客户端的页面不出现任何建号/初始化入口。
+      { path: '/embed/android/today', element: <AndroidTodayEmbedPage /> },
+      { path: '/embed/android/tracks', element: <AndroidTracksEmbedPage /> },
     ],
   },
 ])
