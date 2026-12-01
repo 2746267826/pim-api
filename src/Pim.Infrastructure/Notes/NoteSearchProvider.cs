@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using Pim.Core.Modules;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
+using Pim.Infrastructure.Data.Entities;
 
 namespace Pim.Infrastructure.Notes;
 
@@ -40,22 +41,38 @@ public sealed class NoteSearchProvider(
 
         foreach (var source in sources)
         {
-            var fields = ReadFields(source);
+            var allFields = ReadFields(source)
+                .Select(field => field.VersionId is null &&
+                        field.Name is "title" or "body" or "summary" or "overview" or "tags"
+                    ? field with { VersionId = source.VersionId }
+                    : field)
+                .ToList();
+            var fields = allFields
+                .Where(field => IsSelectedField(field.Name, query.NoteFields))
+                .ToList();
             if (snapshots.TryGetValue(source.NoteId, out var snapshot))
             {
-                AddField(fields, "record", "完整记录", snapshot.CompleteRecord, 48);
-                AddField(fields, "analysis", "独立分析", snapshot.IndependentAnalysis, 45);
+                AddSelectedField(fields, query.NoteFields,
+                    "record", "完整记录", snapshot.CompleteRecord, 48);
+                AddSelectedField(fields, query.NoteFields,
+                    "analysis", "独立分析", snapshot.IndependentAnalysis, 45);
             }
-            if (transcripts.TryGetValue(source.NoteId, out var noteTranscripts))
+            if (IsSelectedField("transcript", query.NoteFields) &&
+                transcripts.TryGetValue((source.NoteId, source.VersionId), out var noteTranscripts))
             {
                 foreach (var transcript in noteTranscripts)
-                    AddField(fields, "transcript", "转写", transcript.Text, 42, transcript.Index);
+                    AddField(fields, "transcript", "转写", transcript.Text, 42,
+                        transcript.Index, transcript.VersionId, transcript.TaskId,
+                        transcript.SegmentIndex, transcript.EvidenceId);
             }
 
             var match = Match(fields, query);
             if (!match.Matches) continue;
 
-            var title = fields.First(field => field.Name == "title").Text;
+            // The title is the note's display title even when `noteFields` excludes title
+            // from matching. Reading it after filtering would throw for body/transcript-only
+            // scopes and would also hide the note's real title in those results.
+            var title = allFields.First(field => field.Name == "title").Text;
             // e139: the note's edit time is the trusted content save clock only. Accept time,
             // derived snapshot time and package roots must never stand in for it; when unknown
             // the field stays null so clients can show "编辑时间未知" and sort by creation time.
@@ -83,25 +100,78 @@ public sealed class NoteSearchProvider(
         return new SearchProviderResponse(Domain, matches.Count, matches);
     }
 
-    private async Task<Dictionary<Guid, List<TranscriptField>>> LoadTranscriptsAsync(
+    private static bool IsSelectedField(string field, IReadOnlySet<string>? selected)
+    {
+        if (selected is null) return true;
+        // Recognized photo and handwriting text belong to the original-note class.
+        return field is "photo" or "ink"
+            ? selected.Contains("body")
+            : selected.Contains(field);
+    }
+
+    private async Task<Dictionary<(Guid NoteId, Guid VersionId), List<TranscriptField>>>
+        LoadTranscriptsAsync(
         Guid owner, IReadOnlyList<NativeNoteSearchSource> sources, CancellationToken ct)
     {
-        var result = new Dictionary<Guid, List<TranscriptField>>();
-        var noteByVersion = sources.ToDictionary(source => source.VersionId, source => source.NoteId);
-        var logOwners = new Dictionary<Guid, Guid>();
-        var evidenceSteps = new Dictionary<Guid, (NoteAsrStep Step, Guid NoteId)>();
+        var result = new Dictionary<(Guid NoteId, Guid VersionId), List<TranscriptField>>();
+        var noteIds = sources.Select(source => source.NoteId).ToHashSet();
+        if (noteIds.Count == 0) return result;
+        var tasks = new List<NoteAsrState>();
         foreach (var (_, taskId) in asrTasks.Enumerate(owner))
         {
             try
             {
                 var state = await asrTasks.ReadAsync(owner, taskId, ct);
-                if (!noteByVersion.TryGetValue(state.Request.VersionId, out var noteId)) continue;
-                foreach (var step in state.Steps)
+                if (noteIds.Contains(state.NoteId)) tasks.Add(state);
+            }
+            catch (Exception error) when (error is IOException or JsonException
+                or InvalidDataException or InvalidOperationException
+                or Pim.Core.Exceptions.DomainException)
+            {
+                logger.LogWarning(error,
+                    "Skipping an unreadable native-note ASR checkpoint during search");
+            }
+        }
+        if (tasks.Count == 0) return result;
+
+        var attemptIds = tasks.Where(task => task.AttemptId is not null)
+            .Select(task => task.AttemptId!.Value).Distinct().ToArray();
+        var attempts = attemptIds.Length == 0
+            ? new Dictionary<Guid, NoteAsrAttemptEntity>()
+            : await db.NoteAsrAttempts.AsNoTracking()
+                .Where(row => row.OwnerId == owner && attemptIds.Contains(row.Id))
+                .ToDictionaryAsync(row => row.Id, ct);
+        var legacyLogs = new Dictionary<Guid, (Guid NoteId, Guid TaskId, Guid VersionId, int SegmentIndex)>();
+
+        foreach (var task in tasks)
+        {
+            try
+            {
+                if (task.AttemptId is { } attemptId &&
+                    attempts.TryGetValue(attemptId, out var attempt))
+                {
+                    // The same route-aware acceptance rule used by Claim/Complete/Repair and the
+                    // public segment view. Search must not turn an unaccepted row into a hit.
+                    var accepted = await NoteAsrAcceptedEvidence.LoadAsync(db, owner, attempt, task, ct);
+                    foreach (var (segmentIndex, proof) in accepted.OrderBy(item => item.Key))
+                    {
+                        if (segmentIndex < 0 || segmentIndex >= task.Steps.Count) continue;
+                        AddTranscript(task.NoteId, task.Request.TaskId, task.Request.VersionId,
+                            segmentIndex, proof.Id, proof.ResultText);
+                    }
+                    continue;
+                }
+                // A checkpoint that names an attempt snapshot must never fall back to legacy
+                // logs; a missing snapshot means the receipt is unreadable, not acceptable.
+                if (task.AttemptId is not null) continue;
+                // Legacy checkpoints predate the attempt snapshot. Their succeeded display log is
+                // the only accepted receipt, so keep binding it to the checkpoint's real task,
+                // version and zero-based step index instead of the old constant index 0.
+                foreach (var step in task.Steps)
                 {
                     if (step.Current.Status == "Succeeded" && step.Current.LogId is { } logId)
-                        logOwners[logId] = noteId;
-                    if (step.Current.EvidenceId is { } evidenceId)
-                        evidenceSteps[evidenceId] = (step, noteId);
+                        legacyLogs[logId] = (task.NoteId, task.Request.TaskId,
+                            task.Request.VersionId, step.Index);
                 }
             }
             catch (Exception error) when (error is IOException or JsonException
@@ -113,9 +183,9 @@ public sealed class NoteSearchProvider(
             }
         }
 
-        if (logOwners.Count > 0)
+        if (legacyLogs.Count > 0)
         {
-            var logIds = logOwners.Keys.ToArray();
+            var logIds = legacyLogs.Keys.ToArray();
             var logs = await db.AiRequestLogs.AsNoTracking()
                 .Where(log => log.UserId == owner && logIds.Contains(log.Id) &&
                     log.Status == "succeeded" && log.ResponseText != null)
@@ -124,51 +194,36 @@ public sealed class NoteSearchProvider(
             foreach (var log in logs)
             {
                 if (string.IsNullOrWhiteSpace(log.ResponseText)) continue;
-                AddTranscript(logOwners[log.Id], 0, log.ResponseText);
+                var binding = legacyLogs[log.Id];
+                AddTranscript(binding.NoteId, binding.TaskId, binding.VersionId,
+                    binding.SegmentIndex, null, log.ResponseText);
             }
         }
 
-        var versionIds = noteByVersion.Keys.ToArray();
-        if (versionIds.Length > 0)
-        {
-            // Adaptive evidence is accepted only when a checkpoint references it. Local/Batch rows
-            // keep their own receipt-backed acceptance, so search must not index an uncommitted
-            // adaptive row left by a failed checkpoint write.
-            var evidenceIds = evidenceSteps.Keys.ToArray();
-            var evidence = await db.NoteAsrSegmentEvidence.AsNoTracking()
-                .Where(row => row.OwnerId == owner && versionIds.Contains(row.VersionId) &&
-                    row.ResultText != "" &&
-                    (row.ReceiptKind != "adaptive" || evidenceIds.Contains(row.Id)))
-                .Select(row => new
-                {
-                    row.Id, row.VersionId, row.SegmentIndex, row.ResultText, row.ReceiptKind,
-                    row.ProviderHandle, row.CoverageJson
-                })
-                .ToListAsync(ct);
-            foreach (var row in evidence)
+        foreach (var items in result.Values)
+            items.Sort((left, right) =>
             {
-                if (row.ReceiptKind == "adaptive" &&
-                    (!evidenceSteps.TryGetValue(row.Id, out var binding) ||
-                     row.ProviderHandle != NoteAsrAcceptedEvidence.AdaptiveProviderHandle(
-                         binding.Step.Current.RequestId) ||
-                     !NoteAsrAcceptedEvidence.AdaptiveCoverageMatches(
-                         row.CoverageJson, binding.Step)))
-                    continue;
-                AddTranscript(noteByVersion[row.VersionId], row.SegmentIndex + 1, row.ResultText);
-            }
-        }
+                var bySegment = left.SegmentIndex.CompareTo(right.SegmentIndex);
+                return bySegment != 0 ? bySegment : left.TaskId.CompareTo(right.TaskId);
+            });
 
         return result;
 
-        void AddTranscript(Guid noteId, int index, string text)
+        void AddTranscript(Guid noteId, Guid taskId, Guid versionId, int segmentIndex,
+            Guid? evidenceId, string text)
         {
-            if (!result.TryGetValue(noteId, out var items))
+            if (string.IsNullOrWhiteSpace(text)) return;
+            var key = (noteId, versionId);
+            if (!result.TryGetValue(key, out var items))
             {
                 items = [];
-                result[noteId] = items;
+                result[key] = items;
             }
-            if (items.Any(item => string.Equals(item.Text, text, StringComparison.Ordinal))) return;
-            items.Add(new TranscriptField(index, text));
+            if (items.Any(item => item.TaskId == taskId && item.SegmentIndex == segmentIndex &&
+                    string.Equals(item.Text, text, StringComparison.Ordinal)))
+                return;
+            items.Add(new TranscriptField(segmentIndex + 1, segmentIndex, taskId, versionId,
+                evidenceId, text));
         }
     }
 
@@ -223,11 +278,22 @@ public sealed class NoteSearchProvider(
             AddField(fields, name, label, value.GetString() ?? "", score);
     }
 
+    private static void AddSelectedField(ICollection<SearchField> fields,
+        IReadOnlySet<string>? selected, string name, string label, string text, double score,
+        int? index = null)
+    {
+        if (!IsSelectedField(name, selected)) return;
+        AddField(fields, name, label, text, score, index);
+    }
+
     private static void AddField(ICollection<SearchField> fields, string name, string label,
-        string text, double score, int? index = null)
+        string text, double score, int? index = null, Guid? versionId = null,
+        Guid? taskId = null, int? segmentIndex = null, Guid? evidenceId = null,
+        string? sourceId = null, bool pending = false)
     {
         if (!string.IsNullOrWhiteSpace(text))
-            fields.Add(new SearchField(name, label, text, score, index));
+            fields.Add(new SearchField(name, label, text, score, index, sourceId, versionId,
+                taskId, segmentIndex, evidenceId, pending));
     }
 
     private static MatchResult Match(IReadOnlyList<SearchField> fields, SearchProviderQuery query)
@@ -236,6 +302,7 @@ public sealed class NoteSearchProvider(
         var matchedFields = new List<string>();
         var locations = new List<SearchFieldLocation>();
         var seenLabels = new HashSet<string>(StringComparer.Ordinal);
+        var seenTranscriptLocations = new HashSet<string>(StringComparer.Ordinal);
         double score = 0;
         foreach (var field in fields)
         {
@@ -250,15 +317,51 @@ public sealed class NoteSearchProvider(
                     ? TitleScore(field.Text, term)
                     : field.Score;
             }
-            if (!seenLabels.Add(field.Label)) continue;
-            matchedFields.Add(field.Label);
-            locations.Add(new SearchFieldLocation(field.Name, field.Label, field.Index));
+            var newLabel = seenLabels.Add(field.Label);
+            if (newLabel) matchedFields.Add(field.Label);
+            // A transcript location is keyed by the receipt identity, so two ASR tasks that hit
+            // the same segment still expose both readable task/version identities in one result.
+            // Other fields keep the existing one-location-per-label shape.
+            if (field.TaskId is not null && field.SegmentIndex is not null)
+            {
+                var identity =
+                    $"{field.VersionId}|{field.TaskId}|{field.SegmentIndex}|{field.EvidenceId}";
+                if (!seenTranscriptLocations.Add(identity)) continue;
+            }
+            else if (!newLabel) continue;
+            locations.Add(new SearchFieldLocation(
+                field.Name,
+                field.Label,
+                field.Index,
+                field.SourceId,
+                Excerpt(field.Text, query.Terms),
+                field.VersionId,
+                field.TaskId,
+                field.SegmentIndex,
+                field.EvidenceId,
+                field.Pending));
         }
 
         var matches = query.Match == SearchMatchMode.All
             ? query.Terms.All(term => matchedTerms.Contains(term))
             : matchedTerms.Count > 0;
         return new MatchResult(matches, score, matchedFields, locations);
+    }
+
+    private static string Excerpt(string text, IReadOnlyList<string> terms, int maxLength = 60)
+    {
+        var plain = WhitespacePattern.Replace(text, " ").Trim();
+        if (plain.Length == 0) return string.Empty;
+        var first = terms
+            .Select(term => plain.IndexOf(term, StringComparison.OrdinalIgnoreCase))
+            .Where(index => index >= 0)
+            .DefaultIfEmpty(0)
+            .Min();
+        var start = Math.Max(0, first - maxLength / 3);
+        var end = Math.Min(plain.Length, start + maxLength);
+        if (end - start < maxLength && start > 0) start = Math.Max(0, end - maxLength);
+        var value = plain[start..end].Trim();
+        return (start > 0 ? "…" : string.Empty) + value + (end < plain.Length ? "…" : string.Empty);
     }
 
     private static double TitleScore(string title, string term)
@@ -320,9 +423,21 @@ public sealed class NoteSearchProvider(
         string Label,
         string Text,
         double Score,
-        int? Index = null);
+        int? Index = null,
+        string? SourceId = null,
+        Guid? VersionId = null,
+        Guid? TaskId = null,
+        int? SegmentIndex = null,
+        Guid? EvidenceId = null,
+        bool Pending = false);
 
-    private sealed record TranscriptField(int Index, string Text);
+    private sealed record TranscriptField(
+        int Index,
+        int SegmentIndex,
+        Guid TaskId,
+        Guid VersionId,
+        Guid? EvidenceId,
+        string Text);
 
     private sealed record MatchResult(
         bool Matches,
