@@ -98,6 +98,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const [editorVersionState, setEditorVersionState] = useState<{ noteId: string; versionId: string } | null>(null)
   const [localDraftLibraryVersion, setLocalDraftLibraryVersion] = useState(0)
   const [refreshIssueState, setRefreshIssueState] = useState<{ noteId: string; failed: string[] }>({ noteId: '', failed: [] })
+  const [reloadingList, setReloadingList] = useState(false)
   const [returnNoteId] = useState(() => {
     const key = returnVersionStorageKey(ownerId, serverBinding)
     try {
@@ -251,6 +252,10 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       return true
     }))
   }, [sources.data])
+  const listSnapshotError = sources.error instanceof ApiError &&
+    (sources.error.status === 409 || sources.error.code === 40901)
+    ? sources.error
+    : null
   // 服务端已在整组笔记上按所选顺序排好再分页；这里只按页序拼装，不能再对已加载子集重排。
   const library = useMemo(() => groupNoteLibrary(allSources), [allSources])
   const filtered = useMemo(() => {
@@ -468,6 +473,20 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     void qc.invalidateQueries({ queryKey: ['native-note-material', ownerId, serverBinding] })
     void qc.invalidateQueries({ queryKey: ['native-note-material-hydrated', ownerId, serverBinding] })
     return failed
+  }
+
+  async function reloadNotesFromFirstPage() {
+    if (reloadingList) return
+    setReloadingList(true)
+    try {
+      // A rejected continuation cursor cannot be resumed. Drop the whole cursor round;
+      // the active infinite query re-reads the first page with cursor=null.
+      await qc.resetQueries({
+        queryKey: ['native-notes', ownerId, serverBinding, 'notes', order],
+      })
+    } finally {
+      setReloadingList(false)
+    }
   }
 
   async function promoteVersion(versionId: string): Promise<PromoteVersionOutcome> {
@@ -717,7 +736,27 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                   <p className="pt-1 text-center text-xs text-text-3">正在读取笔记库…</p>
                 </div>
                 : <div className="space-y-2">
-                  {sources.error != null && <InlineAlert tone="crit" title="笔记库更新失败">
+                  {listSnapshotError && <InlineAlert tone="crit" title="列表已变化，旧游标不能继续">
+                    已保留已读笔记与浏览位置。服务器返回
+                    {listSnapshotError.status ? ` HTTP ${listSnapshotError.status}` : ''}
+                    {listSnapshotError.code >= 0 ? ` / ${listSnapshotError.code}` : ''}
+                    ：{listSnapshotError.message}
+                    {listSnapshotError.correlationId
+                      ? <span className="ml-1">关联编号 <span className="mono break-all">{listSnapshotError.correlationId}</span></span>
+                      : ''}
+                    <p className="mt-1 text-xs">重新加载会从第一页取得新的续读游标；当前已读行不会用来拼旧游标。</p>
+                    <Button
+                      className="mt-2"
+                      size="sm"
+                      variant="secondary"
+                      loading={reloadingList}
+                      disabled={reloadingList}
+                      onClick={() => void reloadNotesFromFirstPage()}
+                    >
+                      重新加载列表
+                    </Button>
+                  </InlineAlert>}
+                  {sources.error != null && !listSnapshotError && <InlineAlert tone="crit" title="笔记库更新失败">
                     已保留当前列表与浏览位置。<span className="ml-1">{errorText(sources.error)}</span>
                     <Button
                       className="mt-2"

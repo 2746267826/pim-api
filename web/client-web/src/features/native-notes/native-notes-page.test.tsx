@@ -2149,6 +2149,52 @@ describe('NativeNotesPage', () => {
     ])
   })
 
+  it('keeps read rows and starts a fresh cursor round when the continuation snapshot is rejected', async () => {
+    const first = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '快照·首页',
+    }
+    const second = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '快照·新页',
+    }
+    let rejected = false
+    nativeApi.notes.mockImplementation(
+      async (_offset: number, _limit: number, _order: string, cursor: string | null) => {
+        if (!cursor) {
+          return rejected
+            ? { total: 2, offset: 0, items: [first, second], nextCursor: null }
+            : { total: 2, offset: 0, items: [first], nextCursor: 'snap-1' }
+        }
+        rejected = true
+        throw new ApiError('列表快照已变化，请重新加载', 40901, 409)
+      })
+    page()
+
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+    expect(await screen.findByText('快照·首页')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+
+    expect(await screen.findByText('列表已变化，旧游标不能继续')).toBeTruthy()
+    expect(screen.getByText(/HTTP 409/)).toBeTruthy()
+    expect(screen.getByText(/40901/)).toBeTruthy()
+    // 重新加载前，已读行和它们的顺序仍在；页面不能用空结果替换。
+    expect(cardIds()).toEqual([first.noteId])
+    expect(queryCalls()).toHaveLength(2)
+
+    await userEvent.click(screen.getByRole('button', { name: '重新加载列表' }))
+    expect(await screen.findByText('快照·新页')).toBeTruthy()
+    expect(cardIds()).toEqual([first.noteId, second.noteId])
+    expect(new Set(cardIds()).size).toBe(2)
+    expect(queryCalls().at(-1)).toEqual({
+      offset: 0, limit: 50, order: 'recent_edited', cursor: null,
+    })
+    expect(screen.queryByRole('button', { name: '加载更多笔记' })).toBeNull()
+  })
+
   it('starts a fresh cursor round when the order changes and when the list is reopened', async () => {
     const editedFirst = {
       ...source,
