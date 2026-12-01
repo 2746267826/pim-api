@@ -30,7 +30,7 @@ const utc = (year, month, day, hour = 0, minute = 0) => Date.UTC(year, month - 1
 const report = {
   boundary:
     '真实构建产物及一次性 PostgreSQL 支持的隔离 API。列表续页与刷新失败、搜索第 2 页失败和旧查询迟到由浏览器路由注入。'
-    + '页间写入、游标失效及转写任务走真实隔离 API，转写模型为回环替身。',
+    + '页间写入、列表游标与搜索续页失效及转写任务走真实隔离 API，转写模型为回环替身。',
   apiBase: API_BASE,
   head: spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim(),
   worktreeDirty: spawnSync('git', ['status', '--porcelain'], { encoding: 'utf8' }).stdout.trim(),
@@ -486,7 +486,9 @@ async function newContext(token, faults = {}) {
     const url = new URL(route.request().url())
     const pageNo = Number(url.searchParams.get('page') ?? '1')
     const query = url.searchParams.get('q') ?? ''
-    report.searchRequests.push({ query, page: pageNo, at: new Date().toISOString() })
+    report.searchRequests.push({
+      query, page: pageNo, revision: url.searchParams.get('resultSetRevision'), at: new Date().toISOString(),
+    })
     if (faults.failPageTwo?.enabled && pageNo === 2) {
       faults.failPageTwo.hits += 1
       const body = {
@@ -528,6 +530,12 @@ async function newContext(token, faults = {}) {
       list.consoleFailures.push({ url, status: Number(networkError[1]), text: message.text() })
       return
     }
+    const searchConflict = faults.searchConflict
+    if (searchConflict && networkError?.[1] === '409' && url.startsWith(`${base}/api/v1/search?`)
+      && new URL(url).searchParams.get('q') === searchConflict.query) {
+      searchConflict.consoleFailures.push({ url, text: message.text() })
+      return
+    }
     report.consoleErrors.push(message.text())
   })
   page.on('pageerror', (error) => report.consoleErrors.push(String(error)))
@@ -548,6 +556,20 @@ const cardText = async (page, noteId) => {
 
 const listOrder = (page) => page.$$eval('article[data-note-id]', (nodes) =>
   nodes.map((node) => node.getAttribute('data-note-id')))
+
+async function searchPageResponse(page, query, pageNumber, action) {
+  const [response] = await Promise.all([
+    page.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET'
+        && url.pathname === '/api/v1/search'
+        && url.searchParams.get('q') === query
+        && Number(url.searchParams.get('page') ?? 1) === pageNumber
+    }, { timeout: 25_000 }),
+    action(),
+  ])
+  return response
+}
 
 async function verifyListRecovery(token, notes) {
   const trace = { reads: [], failures: [], consoleFailures: [] }
@@ -836,6 +858,80 @@ async function verifyTranscriptLocation(page, token) {
   await page.getByRole('button', { name: '搜索', exact: true }).click()
   await page.getByText(NOTES.body.title, { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
   return { source, panelText, returned: returned.pathname + returned.search }
+}
+
+async function verifySearchRecovery(token, notes) {
+  const query = '分页词'
+  const searchConflict = { query, consoleFailures: [] }
+  const page = await newContext(token, { searchConflict })
+  const params = new URLSearchParams({ q: query, scope: 'note', sort: 'recent_created', match: 'any' })
+  const more = page.getByRole('button', { name: '加载更多搜索结果', exact: true })
+  const oldOrder = [...notes].reverse().map(({ noteId }) => noteId)
+  const listedNoteIds = () => page.$$eval('a[data-search-result^="note|"]', (nodes) =>
+    nodes.map((node) => node.getAttribute('data-search-result').split('|')[1]))
+  const requestedRevision = (response) => new URL(response.url()).searchParams.get('resultSetRevision')
+  let failedUrl
+
+  try {
+    const first = await searchPageResponse(page, query, 1, () =>
+      page.goto(`${base}/search?${params}`, { waitUntil: 'domcontentloaded' }))
+    assert.equal(first.status(), 200)
+    const before = dataOf(await first.json())
+    assert.match(before.resultSetRevision, /^[a-f0-9]{64}$/)
+    assert.equal(before.totalCount, oldOrder.length)
+    const oldPageIds = oldOrder.slice(0, before.pageSize)
+    await page.getByText(`已加载 ${before.pageSize} / ${oldOrder.length} 条`).waitFor({ state: 'visible' })
+    assert.deepEqual(await listedNoteIds(), oldPageIds)
+    const retained = await page.locator(`a[data-search-result="note|${oldPageIds.at(-1)}|"]`).elementHandle()
+
+    const noteId = randomUUID()
+    const saved = utc(2026, 11, 28)
+    const versionId = await uploadNote(token, {
+      noteId, title: '甲·搜索页间新增', body: '分页词 在首页返回之后加入。',
+      createdAtMillis: saved, updatedAtMillis: saved, rootMillis: saved, revision: 1,
+    })
+    const rejected = await searchPageResponse(page, query, 2, () => more.click())
+    failedUrl = rejected.url()
+    assert.equal(requestedRevision(rejected), before.resultSetRevision)
+    assert.equal(rejected.status(), 409)
+    const { code, message } = await rejected.json()
+    const correlationId = await rejected.headerValue('x-correlation-id')
+    assert.equal(code, 40901)
+    assert.ok(message.includes('从第一页重新搜索') && correlationId)
+    const reload = page.getByRole('button', { name: '重新加载搜索结果', exact: true })
+    const alert = page.getByRole('alert').filter({ has: reload })
+    await alert.getByText(correlationId, { exact: true }).waitFor({ state: 'visible' })
+    assert.deepEqual(await listedNoteIds(), oldPageIds)
+    assert.equal(await retained.evaluate((node) => node.isConnected), true, '提示重开时应保留原结果节点')
+    await more.waitFor({ state: 'hidden' })
+
+    const restarted = await searchPageResponse(page, query, 1, () => reload.click())
+    assert.equal(restarted.status(), 200)
+    assert.equal(requestedRevision(restarted), null, '重开首页应签发新结果版本')
+    const newFirst = dataOf(await restarted.json())
+    assert.match(newFirst.resultSetRevision, /^[a-f0-9]{64}$/)
+    assert.notEqual(newFirst.resultSetRevision, before.resultSetRevision)
+    const expected = [noteId, ...oldOrder]
+    await page.getByText(`已加载 ${newFirst.pageSize} / ${expected.length} 条`).waitFor({ state: 'visible' })
+    assert.deepEqual(await listedNoteIds(), expected.slice(0, newFirst.pageSize))
+    const continued = await searchPageResponse(page, query, 2, () => more.click())
+    assert.equal(continued.status(), 200)
+    assert.equal(requestedRevision(continued), newFirst.resultSetRevision)
+    const newLast = dataOf(await continued.json())
+    assert.equal(newLast.resultSetRevision, newFirst.resultSetRevision)
+    await page.getByText(`已加载 ${expected.length} / ${expected.length} 条`).waitFor({ state: 'visible' })
+    assert.deepEqual(await listedNoteIds(), expected, '重新搜索后应按创建顺序覆盖所有命中')
+    await more.waitFor({ state: 'hidden' })
+    for (const [key, value] of params) assert.equal(new URL(page.url()).searchParams.get(key), value)
+    await page.screenshot({ path: resolve(out, '16-search-restarted-results.png'), fullPage: true })
+    return { noteId, versionId, oldPageIds, oldRevision: before.resultSetRevision,
+      conflict: { code, message, correlationId }, newRevision: newFirst.resultSetRevision, noteIds: expected }
+  } finally {
+    await page.context().close()
+    for (const failure of searchConflict.consoleFailures) {
+      if (failure.url !== failedUrl) report.consoleErrors.push(failure.text)
+    }
+  }
 }
 
 try {
@@ -1349,14 +1445,20 @@ try {
   const failPageTwo = { enabled: true, hits: 0, totalCount: NOTES.paging.length }
   const paging = await newContext(jia.token, { failPageTwo })
   await run('第 2 页失败：保留已载入结果与计数，原位重试后不重复不遗漏', async () => {
-    await paging.goto(`${base}/search?q=${encodeURIComponent('分页词')}&scope=note`,
-      { waitUntil: 'domcontentloaded' })
+    const query = '分页词'
+    const firstResponse = await searchPageResponse(paging, query, 1, () =>
+      paging.goto(`${base}/search?q=${encodeURIComponent(query)}&scope=note`, { waitUntil: 'domcontentloaded' }))
+    assert.equal(firstResponse.status(), 200)
+    const { resultSetRevision } = dataOf(await firstResponse.json())
+    assert.match(resultSetRevision, /^[a-f0-9]{64}$/)
     // 相关性排序下不假定某一篇落在首页，直接等真实计数「已加载 20 / 22 条」。
     await paging.getByText(/已加载 20 \/ 22 条/).waitFor({ state: 'visible', timeout: 30_000 })
     const firstPage = await paging.$$eval('a[href*="/native-notes?note="]', (nodes) => nodes.length)
     assert.equal(firstPage, 20, `首页应为 20 条：${firstPage}`)
 
-    await paging.getByRole('button', { name: '加载更多搜索结果' }).click()
+    const failed = await searchPageResponse(paging, query, 2, () =>
+      paging.getByRole('button', { name: '加载更多搜索结果' }).click())
+    assert.equal(new URL(failed.url()).searchParams.get('resultSetRevision'), resultSetRevision)
     const alert = paging.getByText('笔记服务暂时不可用（隔离注入）')
     await alert.waitFor({ state: 'visible', timeout: 20_000 })
     assert.ok(await paging.getByText(/已保留此前加载的 20 条结果/).isVisible(),
@@ -1371,7 +1473,11 @@ try {
     await paging.screenshot({ path: resolve(out, '07-search-page2-failed.png'), fullPage: true })
 
     failPageTwo.enabled = false
-    await paging.getByRole('button', { name: '重试该领域' }).click()
+    const recovered = await searchPageResponse(paging, query, 2, () =>
+      paging.getByRole('button', { name: '重试该领域' }).click())
+    assert.equal(new URL(recovered.url()).searchParams.get('resultSetRevision'), resultSetRevision)
+    assert.equal(recovered.status(), 200)
+    assert.equal(dataOf(await recovered.json()).resultSetRevision, resultSetRevision)
     await paging.getByText(/已加载 22 \/ 22 条/).waitFor({ state: 'visible', timeout: 30_000 })
     const hrefs = await paging.$$eval('a[href*="/native-notes?note="]', (nodes) => nodes.map((node) => node.getAttribute('href')))
     const unique = new Set(hrefs)
@@ -1385,7 +1491,7 @@ try {
       hits: failPageTwo.hits, totalCount: failPageTwo.totalCount,
     })
     await paging.screenshot({ path: resolve(out, '08-search-page2-retried.png'), fullPage: true })
-    return { firstPage, retained, after: hrefs.length, unique: unique.size, scrollBefore }
+    return { firstPage, retained, after: hrefs.length, unique: unique.size, scrollBefore, resultSetRevision }
   })
 
   const returns = await newContext(jia.token)
@@ -1606,6 +1712,8 @@ try {
   await verifyListRecovery(jia.token, NOTES)
   await run('真实转写段落：匹配当前版本与分片身份，可见高亮，返回后继续搜索', () =>
     verifyTranscriptLocation(page, jia.token))
+  await run('搜索页间增加命中：保留原结果与关联编号，重开后按新顺序完整续读', () =>
+    verifySearchRecovery(jia.token, NOTES.paging))
 
   assert.deepEqual(report.consoleErrors, [], `浏览器控制台错误：${JSON.stringify(report.consoleErrors)}`)
   assert.equal(failedSteps, 0, `本轮有 ${failedSteps} 个步骤失败`)
