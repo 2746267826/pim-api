@@ -45,6 +45,8 @@ var fileSizeLimitBytes = LoggingConfig.ResolveFileSizeLimitBytes(
     Environment.GetEnvironmentVariable("PIM_LOG_FILE_SIZE_LIMIT_BYTES"));
 var rollOnFileSizeLimit = LoggingConfig.ResolveRollOnFileSizeLimit(
     Environment.GetEnvironmentVariable("PIM_LOG_ROLL_ON_FILE_SIZE_LIMIT"), fileSizeLimitBytes);
+var logDirectory = LoggingConfig.ResolveLogDirectory(
+    Environment.GetEnvironmentVariable(LoggingConfig.LogDirectoryEnvironmentVariable));
 
 // 日志级别不再硬编码：PIM_LOG_LEVEL > Logging:LogLevel:Default > Information（默认生产可用档），
 // EF 内务类别（ChangeTracking / Database.Command）默认抬到 Warning 且可配置覆盖。
@@ -54,7 +56,7 @@ var loggingLevels = LoggingConfig.ResolveLevels(builder.Configuration);
 Log.Logger = LoggingConfig.CreateLoggerConfiguration(
         loggingLevels,
         new LoggingConfig.LoggingSinkOptions(
-            LoggingConfig.DefaultLogFilePath,
+            LoggingConfig.ResolveLogFilePath(logDirectory),
             retainedFiles,
             fileSizeLimitBytes,
             rollOnFileSizeLimit,
@@ -367,8 +369,10 @@ app.UseMiddleware<OpsRateLimitMiddleware>();
 app.UseMiddleware<OpsKeyMiddleware>();
 app.UseMiddleware<McpScopedTokenMiddleware>();
 app.UseAuthorization();
-app.UseRateLimiter();
+// Q01 / e377：关闭判断必须先于限流。库非空时即使同一限流分区配额耗尽，
+// POST /api/setup/initialize 也应返回 404，而不是 429。
 app.UseMiddleware<FirstAdminSetupMiddleware>();
+app.UseRateLimiter();
 try
 {
     app.UseHangfireDashboard("/hangfire", new DashboardOptions

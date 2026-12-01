@@ -96,6 +96,42 @@ public class OpsLogsServiceTests
     }
 
     [Fact]
+    public async Task TailAndQuery_RedactBootstrapToken_ButKeepNormalLines()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "pim-logs-test-" + System.Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var token = new string('A', 43);
+            var file = Path.Combine(tempDir, "pim-api-20260821.jsonl");
+            await File.WriteAllLinesAsync(file, new[]
+            {
+                """{"@t":"2026-08-21T00:00:00Z","@l":"Information","@m":"normal ops line"}""",
+                $$"""{"@t":"2026-08-21T00:01:00Z","@l":"Warning","@mt":"PIM_BOOTSTRAP_TOKEN={BootstrapToken}","BootstrapToken":"{{token}}","Service":"pim-api"}"""
+            });
+            var svc = new OpsLogsService(tempDir);
+
+            var tail = await svc.TailAsync("pim-api-20260821.jsonl", 10, null, null);
+            var tailText = string.Join("\n", tail.Lines);
+            Assert.Contains("normal ops line", tailText);
+            Assert.Contains("[REDACTED_BOOTSTRAP_TOKEN]", tailText);
+            Assert.DoesNotContain(token, tailText);
+
+            var query = await svc.QueryAsync(new OpsLogsQuery
+            {
+                File = "pim-api-20260821.jsonl",
+                Limit = 10,
+                Keyword = "PIM_BOOTSTRAP_TOKEN"
+            });
+            var queryText = string.Join("\n", query.Lines);
+            Assert.Single(query.Lines);
+            Assert.Contains("[REDACTED_BOOTSTRAP_TOKEN]", queryText);
+            Assert.DoesNotContain(token, queryText);
+        }
+        finally { Directory.Delete(tempDir, true); }
+    }
+
+    [Fact]
     public async Task Tail_Truncates_WhenExceeds5MB()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), "pim-logs-test-" + System.Guid.NewGuid().ToString("N"));

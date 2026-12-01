@@ -15,7 +15,8 @@ namespace Pim.Api.Middleware;
 /// <para>
 /// 本中间件只作用于 <c>POST /api/setup/initialize</c>：
 /// 库非空直接 404；空库的绑定失败返回与业务失败相同的 40010 短文案，且不记录解析细节。
-/// 限流仍由外层 <c>UseRateLimiter</c> 执行，最终并发首管仍由服务层锁内复核兜底。
+/// 关闭判断必须先于限流：库已非空时即使同一限流分区配额耗尽，也返回 404。
+/// 限流仍由后续 <c>UseRateLimiter</c> 执行，最终并发首管由服务层锁内复核兜底。
 /// </para>
 /// </summary>
 public sealed class FirstAdminSetupMiddleware

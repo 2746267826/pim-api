@@ -14,9 +14,20 @@ public static class LoggingConfig
     public const bool DefaultRollOnFileSizeLimit = true;
 
     /// <summary>
+    /// 生产日志目录（容器内固定路径，由 compose 挂载宿主机目录）。
+    /// </summary>
+    public const string DefaultLogDirectory = "/data/pim/logs";
+
+    /// <summary>
     /// 生产日志文件路径（容器内固定路径，由 compose 挂载宿主机目录）。
     /// </summary>
-    public const string DefaultLogFilePath = "/data/pim/logs/pim-api-.jsonl";
+    public const string DefaultLogFilePath = DefaultLogDirectory + "/pim-api-.jsonl";
+
+    /// <summary>
+    /// 日志目录的显式环境变量。隔离 runner 用它把 Serilog 文件 sink 与运维日志 API
+    /// 指向同一个临时目录，避免测试写入宿主固定路径，也让启动日志可被真实读取验证。
+    /// </summary>
+    public const string LogDirectoryEnvironmentVariable = "PIM_LOG_DIR";
 
     /// <summary>
     /// 默认最低日志级别。选 Information 而不是 Debug：Debug 档下框架内务（EF 的实体跟踪 /
@@ -112,6 +123,16 @@ public static class LoggingConfig
 
         return new LoggingLevels(minimumLevel, source, categories, invalid);
     }
+
+    /// <summary>解析日志目录：显式值优先，空值回退到生产固定目录。</summary>
+    public static string ResolveLogDirectory(string? configuredDirectory)
+        => string.IsNullOrWhiteSpace(configuredDirectory)
+            ? DefaultLogDirectory
+            : configuredDirectory.Trim();
+
+    /// <summary>解析日志文件路径；文件 sink 与运维日志 API 必须共用同一个目录。</summary>
+    public static string ResolveLogFilePath(string? configuredDirectory)
+        => Path.Combine(ResolveLogDirectory(configuredDirectory), "pim-api-.jsonl");
 
     /// <summary>解析级别名（大小写不敏感）。空值与非法值都不算成功。</summary>
     public static bool TryParseLevel(string? rawValue, out LogEventLevel level)

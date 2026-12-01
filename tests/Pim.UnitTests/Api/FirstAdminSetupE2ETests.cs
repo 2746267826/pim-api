@@ -353,6 +353,62 @@ public sealed class FirstAdminSetupE2ETests
     }
 
     [Fact]
+    public async Task Initialize_ClosedDatabase_WinsOverExhaustedRateLimit()
+    {
+        using var factory = AuthRegistrationTestHost.Create(
+            AuthRegistrationTestHost.NewDbName("setup-closed-rate-limit"),
+            configure: b =>
+            {
+                b.UseSetting("Auth:Setup:RateLimit:PermitLimit", "2");
+                b.UseSetting("Auth:Setup:RateLimit:WindowMinutes", "15");
+            });
+        var client = factory.CreateClient();
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var response = await client.PostAsJsonAsync("/api/setup/initialize", new
+            {
+                token = "not-the-token",
+                username = "nobody",
+                password = Password
+            });
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        }
+
+        var limited = await client.PostAsJsonAsync("/api/setup/initialize", new
+        {
+            token = "still-not-the-token",
+            username = "nobody",
+            password = Password
+        });
+        Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
+
+        // 模拟另一个进程已初始化：同一限流分区的配额仍处于耗尽状态。
+        await AuthRegistrationTestHost.SeedUserAsync(
+            factory, "other-process-admin", AdminBootstrap.AdminRole);
+
+        var afterClose = await client.PostAsJsonAsync("/api/setup/initialize", new
+        {
+            token = "anything",
+            username = "late-admin",
+            password = Password
+        });
+        Assert.Equal(HttpStatusCode.NotFound, afterClose.StatusCode);
+
+        using var malformed = new HttpRequestMessage(HttpMethod.Post, "/api/setup/initialize")
+        {
+            Content = new StringContent("{", Encoding.UTF8, "application/json")
+        };
+        Assert.Equal(HttpStatusCode.NotFound, (await client.SendAsync(malformed)).StatusCode);
+
+        var counts = await AuthRegistrationTestHost.TableCountsAsync(factory);
+        Assert.Equal(1, counts.Users);
+        using var statusDoc = JsonDocument.Parse(
+            await (await client.GetAsync("/api/setup/status")).Content.ReadAsStringAsync());
+        Assert.False(statusDoc.RootElement.GetProperty("needsSetup").GetBoolean());
+    }
+
+    [Fact]
     public async Task FirstAdmin_CanCreateSecondUser_ChangeRole_Disable_AndSecondUserHasNoAdminAccess()
     {
         using var factory = AuthRegistrationTestHost.Create(AuthRegistrationTestHost.NewDbName("setup-admin-flow"));

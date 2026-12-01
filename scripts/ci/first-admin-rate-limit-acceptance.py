@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""
+Q01 / e377：初始化关闭优先于限流与正文绑定（真实 PostgreSQL、双进程）。
+
+场景（同一 API 进程 = 同一限流分区）：
+  - 空库时持续错误初始化，直到该分区配额耗尽并返回 429；
+  - 配额耗尽后仍是空库，合法 token 也必须是 429；
+  - 另一个共享同库的进程完成初始化；
+  - 原进程即使配额耗尽，坏 JSON / 错类型 / 空体 / 合法重放也必须回到 404；
+  - 全库仍只有一个管理员，token 与密码不进入响应。
+
+环境变量：
+  FIRST_ADMIN_RATE_BASE_A / _B       两个进程的基地址
+  PIM_BOOTSTRAP_TOKEN_A / _B         分别从两个进程启动日志提取的 token
+  FIRST_ADMIN_RATE_USERNAME / PASSWORD
+  FIRST_ADMIN_RATE_PROBE_MAX         探测 429 的最大请求数（默认 20）
+
+退出码：0 全部通过，1 有断言失败，2 环境缺失。
+"""
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+BASE_A = os.environ.get("FIRST_ADMIN_RATE_BASE_A", "").rstrip("/")
+BASE_B = os.environ.get("FIRST_ADMIN_RATE_BASE_B", "").rstrip("/")
+TOKEN_A = os.environ.get("PIM_BOOTSTRAP_TOKEN_A", "").strip()
+TOKEN_B = os.environ.get("PIM_BOOTSTRAP_TOKEN_B", "").strip()
+USERNAME = os.environ.get("FIRST_ADMIN_RATE_USERNAME", "ci-rate-admin").strip()
+PASSWORD = os.environ.get("FIRST_ADMIN_RATE_PASSWORD", "").strip()
+PROBE_MAX = int(os.environ.get("FIRST_ADMIN_RATE_PROBE_MAX", "20"))
+
+FIXTURE_TOKEN = "fixture-token-not-issued"
+FIXTURE_PASSWORD = "fixture-password-not-issued"
+
+PASSED = 0
+FAILED = 0
+
+
+def check(name: str, ok: bool, detail: str = "") -> bool:
+    global PASSED, FAILED
+    if ok:
+        PASSED += 1
+        print(f"  ✅ {name}")
+    else:
+        FAILED += 1
+        print(f"  ❌ {name}")
+        if detail:
+            print(f"       {detail}")
+    return ok
+
+
+def call_full(base: str, method: str, path: str, body=None, token=None, raw_body=None):
+    url = base + path
+    data = None
+    headers = {"Accept": "application/json"}
+    if raw_body is not None:
+        data = raw_body
+        headers["Content-Type"] = "application/json"
+    elif body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read()
+            status = resp.status
+            response_headers = {k.lower(): v for k, v in resp.headers.items()}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        status = exc.code
+        response_headers = {k.lower(): v for k, v in exc.headers.items()}
+    except Exception as exc:
+        return 0, f"<transport error: {exc}>", {}
+
+    text = raw.decode("utf-8", "replace")
+    if not text:
+        return status, None, response_headers
+    try:
+        return status, json.loads(text), response_headers
+    except json.JSONDecodeError:
+        return status, text, response_headers
+
+
+def call(base: str, method: str, path: str, body=None, token=None):
+    status, payload, _ = call_full(base, method, path, body=body, token=token)
+    return status, payload
+
+
+def data_of(payload):
+    if isinstance(payload, dict) and "data" in payload:
+        return payload["data"]
+    return payload
+
+
+def brief(payload, limit=180) -> str:
+    if isinstance(payload, (dict, list)):
+        text = json.dumps(payload, ensure_ascii=False)
+    else:
+        text = str(payload)
+    return text[:limit]
+
+
+def text_of(payload) -> str:
+    if isinstance(payload, (dict, list)):
+        return json.dumps(payload, ensure_ascii=False)
+    return str(payload)
+
+
+def status_needs_setup(base: str, expected: bool, label: str) -> bool:
+    status, body, headers = call_full(base, "GET", "/api/setup/status")
+    check(f"{label} setup/status → 200", status == 200,
+          f"status={status} {brief(body)}")
+    check(f"{label} 只返回 needsSetup",
+          isinstance(body, dict) and set(body.keys()) == {"needsSetup"},
+          brief(body))
+    check(f"{label} needsSetup={str(expected).lower()}",
+          isinstance(body, dict) and body.get("needsSetup") is expected,
+          brief(body))
+    check(f"{label} 禁止缓存",
+          "no-store" in headers.get("cache-control", "").lower(),
+          f"cache-control={headers.get('cache-control')!r}")
+    return status == 200 and isinstance(body, dict) and body.get("needsSetup") is expected
+
+
+def main() -> int:
+    if not BASE_A or not BASE_B or not TOKEN_A or not TOKEN_B or not PASSWORD:
+        print("缺少 FIRST_ADMIN_RATE_BASE_A/B、PIM_BOOTSTRAP_TOKEN_A/B "
+              "或 FIRST_ADMIN_RATE_PASSWORD")
+        return 2
+
+    print("=" * 68)
+    print("Q01 初始化关闭优先级：真实 PostgreSQL + 双进程 + 限流分区")
+    print("=" * 68)
+
+    print("\n[A] 两进程共享空库，先耗尽进程 A 的限流分区")
+    status_needs_setup(BASE_A, True, "进程 A")
+    status_needs_setup(BASE_B, True, "进程 B")
+
+    # A 的启动 token 已被后启动的 B 轮换；这次请求同时占用 A 的限流配额。
+    status, stale, _ = call_full(BASE_A, "POST", "/api/setup/initialize", body={
+        "token": TOKEN_A,
+        "username": USERNAME + "-stale",
+        "password": PASSWORD,
+    })
+    stale_body = stale if isinstance(stale, dict) else {}
+    check("旧 token → 400", status == 400, f"status={status} {brief(stale)}")
+    check("旧 token 失败文案统一",
+          stale_body.get("code") == 40010
+          and stale_body.get("message") == "token 或参数无效",
+          brief(stale))
+
+    statuses = []
+    limited_headers = {}
+    limited_body = None
+    for _ in range(PROBE_MAX):
+        status, payload, headers = call_full(
+            BASE_A, "POST", "/api/setup/initialize", body={
+                "token": FIXTURE_TOKEN,
+                "username": "rate-probe",
+                "password": FIXTURE_PASSWORD,
+            })
+        statuses.append(status)
+        if status == 429:
+            limited_headers = headers
+            limited_body = payload
+            break
+        if status != 400:
+            break
+
+    check("空库超限前业务失败统一 400",
+          bool(statuses) and all(s == 400 for s in statuses[:-1]),
+          f"statuses={statuses}")
+    check("空库同一限流分区超限 → 429",
+          bool(statuses) and statuses[-1] == 429,
+          f"statuses={statuses} {brief(limited_body)}")
+    check("429 带 Retry-After",
+          bool(limited_headers.get("retry-after")),
+          f"headers={sorted(limited_headers)}")
+
+    check("超限后库仍为空",
+          status_needs_setup(BASE_A, True, "进程 A（超限后）"))
+
+    # 空库状态未被关闭，因此合法 token 仍然先被限流器挡住。
+    status, still_limited = call(BASE_A, "POST", "/api/setup/initialize", body={
+        "token": TOKEN_B,
+        "username": USERNAME + "-before-close",
+        "password": PASSWORD,
+    })
+    check("空库超限后合法请求仍为 429", status == 429,
+          f"status={status} {brief(still_limited)}")
+
+    print("\n[B] 另一进程初始化，全库只建一个管理员")
+    status, created = call(BASE_B, "POST", "/api/setup/initialize", body={
+        "token": TOKEN_B,
+        "username": USERNAME,
+        "password": PASSWORD,
+    })
+    created_text = text_of(created)
+    check("进程 B 初始化 → 201", status == 201,
+          f"status={status} {brief(created)}")
+    check("初始化回包不含 bootstrap token", TOKEN_B not in created_text)
+    check("初始化回包不含密码", PASSWORD not in created_text)
+
+    print("\n[C] 进程 A 配额仍耗尽，但关闭必须先于限流与正文绑定")
+    closed_bodies = [
+        ("合法重放", None),
+        (
+            "JSON 损坏",
+            b'{"token":"fixture-token-not-issued","username":"broken-body"',
+        ),
+        (
+            "字段类型错误",
+            json.dumps({
+                "token": FIXTURE_TOKEN,
+                "username": 123,
+                "password": FIXTURE_PASSWORD,
+            }).encode("utf-8"),
+        ),
+        ("空请求体", b""),
+    ]
+    for name, raw_body in closed_bodies:
+        if raw_body is None:
+            status, payload, _ = call_full(BASE_A, "POST", "/api/setup/initialize", body={
+                "token": TOKEN_B,
+                "username": USERNAME + "-late",
+                "password": PASSWORD,
+            })
+        else:
+            status, payload, _ = call_full(
+                BASE_A, "POST", "/api/setup/initialize", raw_body=raw_body)
+        detail = brief(payload)
+        check(f"进程 A 关闭后{name} → 404", status == 404,
+              f"status={status} {detail}")
+        check(f"进程 A 关闭后{name}不回显凭据",
+              TOKEN_B not in detail and PASSWORD not in detail
+              and FIXTURE_TOKEN not in detail and FIXTURE_PASSWORD not in detail,
+              detail)
+
+    for name, raw_body in closed_bodies:
+        if raw_body is None:
+            status, payload, _ = call_full(BASE_B, "POST", "/api/setup/initialize", body={
+                "token": TOKEN_B,
+                "username": USERNAME + "-late-b",
+                "password": PASSWORD,
+            })
+        else:
+            status, payload, _ = call_full(
+                BASE_B, "POST", "/api/setup/initialize", raw_body=raw_body)
+        check(f"进程 B 关闭后{name} → 404", status == 404,
+              f"status={status} {brief(payload)}")
+
+    check("初始化后进程 A needsSetup=false",
+          status_needs_setup(BASE_A, False, "进程 A（初始化后）"))
+    check("初始化后进程 B needsSetup=false",
+          status_needs_setup(BASE_B, False, "进程 B（初始化后）"))
+
+    print("\n[D] 唯一管理员、登录与旧入口")
+    status, login = call(BASE_A, "POST", "/api/v1/auth/login", body={
+        "username": USERNAME,
+        "password": PASSWORD,
+    })
+    login_body = data_of(login)
+    access = login_body.get("accessToken") if isinstance(login_body, dict) else None
+    check("初始化管理员登录 → 200", status == 200,
+          f"status={status} {brief(login)}")
+    check("登录返回 accessToken", bool(access), "登录响应未包含 accessToken")
+
+    if access:
+        status, users = call(BASE_B, "GET", "/api/v1/admin/users", token=access)
+        user_list = data_of(users)
+        admins = [
+            user for user in user_list
+            if isinstance(user, dict) and user.get("role") == "admin"
+        ] if isinstance(user_list, list) else []
+        check("全库只有初始化出的一个管理员",
+              status == 200 and isinstance(user_list, list)
+              and len(user_list) == 1 and len(admins) == 1,
+              f"status={status} users={brief(user_list)}")
+
+    status, register = call(BASE_A, "POST", "/api/v1/auth/register", body={
+        "username": USERNAME + "-self",
+        "email": USERNAME + "-self@example.invalid",
+        "password": PASSWORD,
+    })
+    check("旧公开注册入口 → 404", status == 404,
+          f"status={status} {brief(register)}")
+
+    print("\n" + "=" * 68)
+    print(f"结果：{PASSED} passed, {FAILED} failed")
+    return 0 if FAILED == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

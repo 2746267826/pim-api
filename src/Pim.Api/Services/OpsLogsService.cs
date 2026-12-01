@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Configuration;
+using Pim.Api.Infrastructure;
 using Pim.Core.Exceptions;
 
 namespace Pim.Api.Services;
@@ -24,11 +25,20 @@ public sealed class OpsLogsService
 {
     private readonly string _logDir;
     private static readonly Regex FileNameRegex = new(@"^[a-zA-Z0-9_.-]+\.jsonl$", RegexOptions.Compiled);
+    private static readonly Regex BootstrapTokenJsonRegex = new(
+        "\"BootstrapToken\"\\s*:\\s*\"[^\"]*\"",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    private static readonly Regex BootstrapTokenTextRegex = new(
+        @"PIM_BOOTSTRAP_TOKEN=[A-Za-z0-9_-]{20,128}",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private const string BootstrapTokenMarker = "[REDACTED_BOOTSTRAP_TOKEN]";
     private const int MaxLimit = 500;
     private const long MaxBytes = 5 * 1024 * 1024;
     private static readonly TimeSpan MaxDuration = TimeSpan.FromSeconds(10);
 
-    public OpsLogsService(IConfiguration cfg) : this(cfg["Logging:LogDir"] ?? "/data/pim/logs") { }
+    public OpsLogsService(IConfiguration cfg) : this(LoggingConfig.ResolveLogDirectory(
+        cfg["Logging:LogDir"]
+        ?? Environment.GetEnvironmentVariable(LoggingConfig.LogDirectoryEnvironmentVariable))) { }
     public OpsLogsService(string dir) => _logDir = dir;
 
     public Task<IReadOnlyList<LogFileInfo>> ListFilesAsync(CancellationToken ct)
@@ -231,7 +241,7 @@ public sealed class OpsLogsService
             if (bytes + outBytes > MaxBytes) { truncated = true; nextOffset = lineStartOffset; break; }
             if (result.Count + alreadyCollected >= q.Limit) { truncated = false; nextOffset = lineStartOffset; break; }
 
-            result.Add(line);
+            result.Add(RedactBootstrapToken(line));
             bytes += outBytes;
             currentOffset += rawBytes;
             nextOffset = currentOffset;
@@ -302,7 +312,7 @@ public sealed class OpsLogsService
             if (sw.Elapsed > MaxDuration) { timedOut = true; break; }
             if (!MatchesFilters(line, level, keyword, null, null)) continue;
             if (queue.Count == lines) queue.Dequeue();
-            queue.Enqueue(line);
+            queue.Enqueue(RedactBootstrapToken(line));
         }
 
         var tail = queue.ToList();
@@ -319,6 +329,25 @@ public sealed class OpsLogsService
         }
         if (sw.Elapsed > MaxDuration) truncated = true;
         return new OpsLogsResult(output, truncated);
+    }
+
+    /// <summary>
+    /// 启动日志里的 bootstrap token 仍保留在服务端可读文件 sink 中，供授权运维从
+    /// 宿主机取用；但 HTTP 日志 API 的 tail/query 回包绝不能回传原值。
+    /// 只处理启动事件行，普通运维日志原样返回。
+    /// </summary>
+    private static string RedactBootstrapToken(string line)
+    {
+        if (!line.Contains("BootstrapToken", StringComparison.OrdinalIgnoreCase)
+            && !line.Contains("PIM_BOOTSTRAP_TOKEN", StringComparison.Ordinal))
+        {
+            return line;
+        }
+
+        var redacted = BootstrapTokenJsonRegex.Replace(
+            line, $"\"BootstrapToken\":\"{BootstrapTokenMarker}\"");
+        return BootstrapTokenTextRegex.Replace(
+            redacted, $"PIM_BOOTSTRAP_TOKEN={BootstrapTokenMarker}");
     }
 
     private static bool MatchesFilters(string line, string? level, string? keyword, DateTimeOffset? from, DateTimeOffset? to)

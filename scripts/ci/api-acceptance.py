@@ -22,7 +22,9 @@ PIM_OPS_KEY       ops 端点密钥（可选；未设置则跳过 ops 断言）
 import json
 import os
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -30,6 +32,7 @@ BASE = os.environ.get("ACCEPTANCE_BASE", "http://127.0.0.1:5999").rstrip("/")
 OPS_KEY = os.environ.get("PIM_OPS_KEY", "").strip()
 BOOTSTRAP_TOKEN = os.environ.get("PIM_BOOTSTRAP_TOKEN", "").strip()
 ACCEPTANCE_PASSWORD = os.environ.get("ACCEPTANCE_PASSWORD", "").strip()
+OPS_EVIDENCE_PATH = os.environ.get("OPS_EVIDENCE_PATH", "").strip()
 
 PASSED = 0
 FAILED = 0
@@ -389,6 +392,100 @@ def main() -> int:
             wrong_status = 0
         check("错误 ops key → 401/403", wrong_status in (401, 403),
               f"status={wrong_status}")
+
+        # Q01 / e377：服务端启动日志必须仍可供授权运维取 token，但日志 API 的
+        # tail/query 回包绝不能携带原值。响应片段只写入证据工件，供上传前逐值复检。
+        status, files = call("GET", "/api/v1/ops/logs/files", ops=True)
+        file_entries = data_of(files)
+        file_names = [
+            item.get("name") for item in file_entries
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        ] if isinstance(file_entries, list) else []
+        check("日志文件列表 → 200 且含服务日志",
+              status == 200 and bool(file_names), f"status={status} {brief(files)}")
+
+        tail_payload = None
+        tail_text = ""
+        normal_tail_payload = None
+        normal_tail_text = ""
+        if file_names:
+            # 文件 sink 可能晚于控制台一瞬；用关键字过滤等待启动事件落盘，不读取原值。
+            for _ in range(40):
+                query = urllib.parse.urlencode({
+                    "file": file_names[0],
+                    "lines": 10,
+                    "keyword": "PIM_BOOTSTRAP_TOKEN",
+                })
+                tail_status, tail_payload = call(
+                    "GET", "/api/v1/ops/logs/tail?" + query, ops=True)
+                tail_text = text_of(tail_payload)
+                if "[REDACTED_BOOTSTRAP_TOKEN]" in tail_text:
+                    break
+                time.sleep(0.25)
+
+            check("tail 可读服务启动日志 → 200", tail_status == 200,
+                  f"status={tail_status} {brief(tail_payload)}")
+            check("tail 启动日志令牌已脱敏",
+                  "[REDACTED_BOOTSTRAP_TOKEN]" in tail_text,
+                  brief(tail_payload))
+            check("tail 不含启动令牌原值", BOOTSTRAP_TOKEN not in tail_text,
+                  "tail 回包出现 bootstrap token 原值")
+
+            normal_tail_query = urllib.parse.urlencode({
+                "file": file_names[0],
+                "lines": 50,
+            })
+            normal_tail_status, normal_tail_payload = call(
+                "GET", "/api/v1/ops/logs/tail?" + normal_tail_query, ops=True)
+            normal_tail_text = text_of(normal_tail_payload)
+            check("tail 正常运维日志仍可读",
+                  normal_tail_status == 200
+                  and ("responded" in normal_tail_text
+                       or "日志级别生效" in normal_tail_text),
+                  f"status={normal_tail_status} {brief(normal_tail_payload)}")
+            check("tail 正常日志不含令牌",
+                  BOOTSTRAP_TOKEN not in normal_tail_text,
+                  "正常 tail 回包出现 bootstrap token 原值")
+
+        token_query = urllib.parse.urlencode({
+            "limit": 500,
+            "keyword": "PIM_BOOTSTRAP_TOKEN",
+        })
+        status, query_payload = call(
+            "GET", "/api/v1/ops/logs/query?" + token_query, ops=True)
+        query_text = text_of(query_payload)
+        check("query 可检索启动日志 → 200", status == 200,
+              f"status={status} {brief(query_payload)}")
+        check("query 启动日志令牌已脱敏",
+              "[REDACTED_BOOTSTRAP_TOKEN]" in query_text,
+              brief(query_payload))
+        check("query 不含启动令牌原值", BOOTSTRAP_TOKEN not in query_text,
+              "query 回包出现 bootstrap token 原值")
+
+        normal_query = urllib.parse.urlencode({
+            "file": file_names[0] if file_names else "",
+            "limit": 20,
+            "keyword": "responded",
+        })
+        status, normal_payload = call(
+            "GET", "/api/v1/ops/logs/query?" + normal_query, ops=True)
+        normal_text = text_of(normal_payload)
+        check("query 正常运维日志仍可读",
+              status == 200 and "responded" in normal_text,
+              f"status={status} {brief(normal_payload)}")
+        check("query 正常日志不含令牌", BOOTSTRAP_TOKEN not in normal_text,
+              "正常日志回包出现 bootstrap token 原值")
+
+        if OPS_EVIDENCE_PATH:
+            evidence = {
+                "files": files,
+                "tail": tail_payload,
+                "normalTail": normal_tail_payload,
+                "tokenQuery": query_payload,
+                "normalQuery": normal_payload,
+            }
+            with open(OPS_EVIDENCE_PATH, "w", encoding="utf-8") as fh:
+                json.dump(evidence, fh, ensure_ascii=False, indent=2)
 
     # ── 汇总 ────────────────────────────────────────────────────────
     print("\n" + "=" * 68)

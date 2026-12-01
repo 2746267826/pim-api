@@ -52,6 +52,18 @@ public class LoggingLevelConfigTests
     }
 
     [Fact]
+    public void LogDirectory_DefaultsToProductionPath_AndHonorsExplicitOverride()
+    {
+        Assert.Equal(LoggingConfig.DefaultLogDirectory, LoggingConfig.ResolveLogDirectory(null));
+        Assert.Equal(LoggingConfig.DefaultLogDirectory, LoggingConfig.ResolveLogDirectory("  "));
+        Assert.Equal("/tmp/pim-logs", LoggingConfig.ResolveLogDirectory(" /tmp/pim-logs "));
+        Assert.Equal(
+            Path.Combine("/tmp/pim-logs", "pim-api-.jsonl"),
+            LoggingConfig.ResolveLogFilePath("/tmp/pim-logs"));
+        Assert.Equal(LoggingConfig.DefaultLogFilePath, LoggingConfig.ResolveLogFilePath(null));
+    }
+
+    [Fact]
     public void ConfiguredDefaultLevel_TakesEffect_WithoutTouchingCode()
     {
         using var stricter = NewLogger(NewCfg(("Logging:LogLevel:Default", "Warning")));

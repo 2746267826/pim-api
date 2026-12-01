@@ -98,6 +98,10 @@ jobs:
           export DataProtection__KeysPath="$RUNNER_TEMP/dp_keys"
           export PIM_OPS_KEY="$PIM_OPS_KEY"
           export PIM_OPS_RO_CONNECTION="$PIM_TEST_CONN"
+          # 让 Serilog 文件 sink 与运维日志 API 共用 runner 临时目录：
+          # 启动 token 仍可从启动日志提取，但日志 API 回包必须脱敏。
+          export PIM_LOG_DIR="$RUNNER_TEMP/pim-logs"
+          mkdir -p "$PIM_LOG_DIR"
           export ASPNETCORE_ENVIRONMENT=Test
           export ASPNETCORE_URLS=http://127.0.0.1:5999
 
@@ -135,6 +139,7 @@ jobs:
         run: |
           export PIM_BOOTSTRAP_TOKEN="$(cat "$RUNNER_TEMP/bootstrap-token")"
           export ACCEPTANCE_PASSWORD="$(cat "$RUNNER_TEMP/acceptance-password")"
+          export OPS_EVIDENCE_PATH="$RUNNER_TEMP/ops-logs-evidence.json"
           set +e
           python3 scripts/ci/api-acceptance.py 2>&1 | tee "$RUNNER_TEMP/acceptance.log"
           RC=${PIPESTATUS[0]}
@@ -154,7 +159,8 @@ jobs:
         run: |
           set -euo pipefail
           [ -f "$RUNNER_TEMP/api.log" ] || { echo "::error::缺少 API 日志"; exit 1; }
-          for LOG in "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log"; do
+          for LOG in "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" \
+            "$RUNNER_TEMP/ops-logs-evidence.json"; do
             [ -f "$LOG" ] || continue
             if grep -aE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-(token|password)-not-issued' "$LOG"; then
               echo "::error::初始化绑定失败细节或夹具凭据进入了日志工件: $LOG"
@@ -177,18 +183,30 @@ jobs:
           if [ -f "$RUNNER_TEMP/bootstrap-token" ]; then
             bash scripts/ci/bootstrap-token.sh redact-value-file \
               "$RUNNER_TEMP/bootstrap-token" \
-              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" || RC=1
+              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" \
+              "$RUNNER_TEMP/ops-logs-evidence.json" || RC=1
             bash scripts/ci/bootstrap-token.sh assert-absent-file \
               "$RUNNER_TEMP/bootstrap-token" \
-              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" || RC=1
+              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" \
+              "$RUNNER_TEMP/ops-logs-evidence.json" || RC=1
           fi
           if [ -f "$RUNNER_TEMP/acceptance-password" ]; then
             bash scripts/ci/bootstrap-token.sh redact-value-file \
               "$RUNNER_TEMP/acceptance-password" \
-              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" || RC=1
+              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" \
+              "$RUNNER_TEMP/ops-logs-evidence.json" || RC=1
             bash scripts/ci/bootstrap-token.sh assert-absent-file \
               "$RUNNER_TEMP/acceptance-password" \
-              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" || RC=1
+              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" \
+              "$RUNNER_TEMP/ops-logs-evidence.json" || RC=1
+          fi
+          # 证据文件先做逐值检查（上一段），通过后再做通用格式脱敏，避免先脱敏掩盖原值。
+          if [ -f "$RUNNER_TEMP/ops-logs-evidence.json" ]; then
+            bash scripts/ci/bootstrap-token.sh redact-line \
+              < "$RUNNER_TEMP/ops-logs-evidence.json" \
+              > "$RUNNER_TEMP/ops-logs-evidence.json.tmp" \
+              && mv "$RUNNER_TEMP/ops-logs-evidence.json.tmp" \
+                "$RUNNER_TEMP/ops-logs-evidence.json"
           fi
           exit $RC
 
@@ -200,6 +218,7 @@ jobs:
           path: |
             ${{ runner.temp }}/acceptance.log
             ${{ runner.temp }}/api.log
+            ${{ runner.temp }}/ops-logs-evidence.json
           retention-days: 14
           if-no-files-found: warn
 
@@ -244,6 +263,7 @@ jobs:
     env:
       DOTNET_VERSION: '8.0.x'
       PROBE_CONN: "Host=127.0.0.1;Port=5432;Database=pim_q01_probe;Username=pim_ci;Password=pim_ci_temporary"
+      RATE_CONN: "Host=127.0.0.1;Port=5432;Database=pim_q01_rate;Username=pim_ci;Password=pim_ci_temporary"
       FIRST_ADMIN_USERNAME: ci-first-admin
 
     steps:
@@ -347,12 +367,95 @@ jobs:
           sleep 2
           pkill -9 -f 'Pim.Api' 2>/dev/null || true
 
+      - name: 独立限流库迁移
+        run: |
+          set -euo pipefail
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          PGPASSWORD=pim_ci_temporary psql -h 127.0.0.1 -U pim_ci -d postgres \
+            -v ON_ERROR_STOP=1 -c 'CREATE DATABASE pim_q01_rate'
+          dotnet ef database update \
+            --project src/Pim.Infrastructure/Pim.Infrastructure.csproj \
+            --startup-project src/Pim.Api/Pim.Api.csproj \
+            --connection "$RATE_CONN"
+
+      - name: 启动限流隔离双进程
+        run: |
+          set -euo pipefail
+          openssl genrsa -out "$RUNNER_TEMP/jwt-rate.pem" 2048
+          umask 077
+          printf 'Ci-%s-Tmp!9' "$(openssl rand -hex 8)" > "$RUNNER_TEMP/rate-limit-password"
+          chmod 600 "$RUNNER_TEMP/rate-limit-password"
+
+          start_rate_api() {
+            local port="$1"
+            local log="$2"
+            env \
+              ConnectionStrings__DefaultConnection="$RATE_CONN" \
+              Jwt__PrivateKeyPath="$RUNNER_TEMP/jwt-rate.pem" \
+              DataProtection__KeysPath="$RUNNER_TEMP/dp_keys_rate" \
+              DisableHangfire=true \
+              Auth__Setup__RateLimit__PermitLimit=6 \
+              Auth__Setup__RateLimit__WindowMinutes=15 \
+              ASPNETCORE_ENVIRONMENT=Test \
+              ASPNETCORE_URLS="http://127.0.0.1:$port" \
+              dotnet run --project src/Pim.Api --no-build --no-restore --no-launch-profile \
+              > "$log" 2>&1 &
+            echo $! > "${log}.pid"
+            local ready=0
+            for _ in $(seq 1 90); do
+              if curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+                ready=1
+                break
+              fi
+              sleep 2
+            done
+            if [ "$ready" != "1" ]; then
+              echo "::error::限流场景 API:$port 未在 180s 内就绪"
+              tail -60 "$log" \
+                | bash scripts/ci/bootstrap-token.sh redact-line || true
+              exit 1
+            fi
+          }
+
+          start_rate_api 5997 "$RUNNER_TEMP/api-rate-a.log"
+          bash scripts/ci/bootstrap-token.sh extract \
+            "$RUNNER_TEMP/api-rate-a.log" "$RUNNER_TEMP/bootstrap-token-rate-a"
+
+          # A 就绪后 B 才启动：B 的轮换使 A 日志里的 token 失效。
+          start_rate_api 5996 "$RUNNER_TEMP/api-rate-b.log"
+          bash scripts/ci/bootstrap-token.sh extract \
+            "$RUNNER_TEMP/api-rate-b.log" "$RUNNER_TEMP/bootstrap-token-rate-b"
+
+      - name: 空库限流关闭优先级验收
+        run: |
+          set +e
+          PIM_BOOTSTRAP_TOKEN_A="$(cat "$RUNNER_TEMP/bootstrap-token-rate-a")" \
+          PIM_BOOTSTRAP_TOKEN_B="$(cat "$RUNNER_TEMP/bootstrap-token-rate-b")" \
+          FIRST_ADMIN_RATE_BASE_A="http://127.0.0.1:5997" \
+          FIRST_ADMIN_RATE_BASE_B="http://127.0.0.1:5996" \
+          FIRST_ADMIN_RATE_PASSWORD="$(cat "$RUNNER_TEMP/rate-limit-password")" \
+          FIRST_ADMIN_RATE_USERNAME="ci-rate-admin" \
+          FIRST_ADMIN_RATE_PROBE_MAX=12 \
+            python3 scripts/ci/first-admin-rate-limit-acceptance.py \
+            2>&1 | tee "$RUNNER_TEMP/rate-limit-acceptance.log"
+          RC=${PIPESTATUS[0]}
+          exit $RC
+
+      - name: 停止限流双进程
+        if: always()
+        run: |
+          pkill -f 'Pim.Api' 2>/dev/null || true
+          sleep 2
+          pkill -9 -f 'Pim.Api' 2>/dev/null || true
+
       - name: 校验初始化关闭路径未记录解析细节或夹具凭据
         if: always()
         run: |
           set -euo pipefail
           for LOG in "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
-            "$RUNNER_TEMP/first-admin-acceptance.log"; do
+            "$RUNNER_TEMP/first-admin-acceptance.log" \
+            "$RUNNER_TEMP/api-rate-a.log" "$RUNNER_TEMP/api-rate-b.log" \
+            "$RUNNER_TEMP/rate-limit-acceptance.log"; do
             [ -f "$LOG" ] || continue
             if grep -aE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-(token|password)-not-issued' "$LOG"; then
               echo "::error::初始化关闭路径的解析细节或夹具凭据进入了日志工件: $LOG"
@@ -367,20 +470,29 @@ jobs:
           set -uo pipefail
           RC=0
           for FILE in "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
-            "$RUNNER_TEMP/first-admin-acceptance.log"; do
+            "$RUNNER_TEMP/first-admin-acceptance.log" \
+            "$RUNNER_TEMP/api-rate-a.log" "$RUNNER_TEMP/api-rate-b.log" \
+            "$RUNNER_TEMP/rate-limit-acceptance.log"; do
             [ -f "$FILE" ] || continue
             bash scripts/ci/bootstrap-token.sh redact-line < "$FILE" > "$FILE.tmp"
             mv "$FILE.tmp" "$FILE"
           done
           for VALUE_FILE in "$RUNNER_TEMP/bootstrap-token-a" \
-            "$RUNNER_TEMP/bootstrap-token-b" "$RUNNER_TEMP/first-admin-password"; do
+            "$RUNNER_TEMP/bootstrap-token-b" "$RUNNER_TEMP/first-admin-password" \
+            "$RUNNER_TEMP/bootstrap-token-rate-a" \
+            "$RUNNER_TEMP/bootstrap-token-rate-b" \
+            "$RUNNER_TEMP/rate-limit-password"; do
             [ -f "$VALUE_FILE" ] || continue
             bash scripts/ci/bootstrap-token.sh redact-value-file "$VALUE_FILE" \
               "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
-              "$RUNNER_TEMP/first-admin-acceptance.log" || RC=1
+              "$RUNNER_TEMP/first-admin-acceptance.log" \
+              "$RUNNER_TEMP/api-rate-a.log" "$RUNNER_TEMP/api-rate-b.log" \
+              "$RUNNER_TEMP/rate-limit-acceptance.log" || RC=1
             bash scripts/ci/bootstrap-token.sh assert-absent-file "$VALUE_FILE" \
               "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
-              "$RUNNER_TEMP/first-admin-acceptance.log" || RC=1
+              "$RUNNER_TEMP/first-admin-acceptance.log" \
+              "$RUNNER_TEMP/api-rate-a.log" "$RUNNER_TEMP/api-rate-b.log" \
+              "$RUNNER_TEMP/rate-limit-acceptance.log" || RC=1
           done
           exit $RC
 
@@ -393,6 +505,9 @@ jobs:
             ${{ runner.temp }}/first-admin-acceptance.log
             ${{ runner.temp }}/api-a.log
             ${{ runner.temp }}/api-b.log
+            ${{ runner.temp }}/rate-limit-acceptance.log
+            ${{ runner.temp }}/api-rate-a.log
+            ${{ runner.temp }}/api-rate-b.log
           retention-days: 14
           if-no-files-found: warn
 
