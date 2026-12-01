@@ -358,6 +358,36 @@ public sealed class NoteDerivedJob(
             receiptContext, issues);
     }
 
+    /// <summary>
+    /// Search may consume recognized image text only through the same accepted evidence path the
+    /// derived pipeline uses. LoadEvidenceAsync requires a succeeded step, a readable receipt,
+    /// complete wire metadata and an exact AiCallImages batch match; the extra output hash check
+    /// below also proves the stored response is the result that advanced the step.
+    /// </summary>
+    internal async Task<IReadOnlyList<NoteDerivedEvidence>> SearchEvidenceAsync(
+        NoteDerivedTaskState state, CancellationToken ct)
+    {
+        if (state.Steps.All(step => step.Kind != NoteDerivedStepKind.ImageEvidence ||
+                step.Current.Status != "Succeeded"))
+            return [];
+        var evidence = await LoadEvidenceAsync(state, ct);
+        if (evidence.Items.Count == 0) return [];
+        var logIds = evidence.Items.Select(item => item.LogId).ToArray();
+        var logs = await db.AiRequestLogs.AsNoTracking()
+            .Where(log => log.UserId == state.Owner && logIds.Contains(log.Id))
+            .ToDictionaryAsync(log => log.Id, ct);
+        return evidence.Items.Where(item =>
+        {
+            var step = state.Steps.Single(step => step.Key == item.StepKey);
+            return step.Current.LogId == item.LogId &&
+                   logs.TryGetValue(item.LogId, out var log) &&
+                   log.Status == "succeeded" &&
+                   log.ResponseText == item.Text &&
+                   log.OutputHash == Digest(item.Text) &&
+                   step.Current.ResultSha256 == log.OutputHash;
+        }).ToArray();
+    }
+
     private async Task<NoteDerivedReceiptContext> LoadReceiptContextAsync(
         NoteDerivedTaskState state, CancellationToken ct)
     {

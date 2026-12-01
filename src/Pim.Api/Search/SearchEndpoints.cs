@@ -17,7 +17,7 @@ public static class SearchEndpoints
     private const int MaxPageSize = 100;
     private static readonly string[] AllDomains = ["note", "task", "event"];
     private static readonly string[] NoteFieldOrder =
-        ["title", "body", "transcript", "summary", "overview", "tags", "record", "analysis"];
+        ["title", "body", "transcript", "summary", "overview", "tags"];
     private static readonly HashSet<string> AllowedNoteFields =
         new(NoteFieldOrder, StringComparer.OrdinalIgnoreCase);
     private static readonly IReadOnlyDictionary<string, string> DomainLabels =
@@ -340,7 +340,7 @@ public static class SearchEndpoints
         {
             if (!AllowedNoteFields.Contains(token))
                 throw new DomainException(40001,
-                    "noteFields 只能是 title、body、transcript、summary、overview、tags、record、analysis 的逗号列表");
+                    "noteFields 只能是 title、body、transcript、summary、overview、tags 的逗号列表");
             selected.Add(token.ToLowerInvariant());
         }
         return selected;

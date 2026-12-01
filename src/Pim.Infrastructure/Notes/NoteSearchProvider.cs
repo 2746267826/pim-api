@@ -15,7 +15,8 @@ public sealed class NoteSearchProvider(
     NoteMaterialUploadStore materials,
     NoteDerivedStore derived,
     NoteAsrTaskStore asrTasks,
-    ILogger<NoteSearchProvider> logger) : ISearchProvider
+    ILogger<NoteSearchProvider> logger,
+    NoteDerivedJob? derivedJob = null) : ISearchProvider
 {
     private static readonly Regex ImagePattern = new(@"!\[[^\]]*\]\([^)]*\)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -33,29 +34,41 @@ public sealed class NoteSearchProvider(
         var owner = currentUser.UserId;
         if (owner is null || query.Terms.Count == 0)
             return new SearchProviderResponse(Domain, 0, Array.Empty<SearchResult>());
+        // An explicit empty scope is a real empty note scope, not "all". Short-circuit before
+        // reading material/ASR/derived sources so no note can leak back in.
+        if (query.NoteFields is { Count: 0 })
+            return new SearchProviderResponse(Domain, 0, Array.Empty<SearchResult>());
 
         var sources = await materials.ListSearchSourcesAsync(owner.Value, ct);
         var snapshots = await derived.ListSearchSnapshotsAsync(owner.Value, ct);
         var transcripts = await LoadTranscriptsAsync(owner.Value, sources, ct);
+        var visionFields = derivedJob is not null && IsSelectedField("image", query.NoteFields)
+            ? await LoadVisionFieldsAsync(derivedJob, owner.Value, sources, ct)
+            : new Dictionary<(Guid NoteId, Guid VersionId), List<VisionField>>();
         var matches = new List<SearchResult>();
 
+        var evaluated = new List<EvaluatedSource>(sources.Count);
         foreach (var source in sources)
         {
             var allFields = ReadFields(source)
-                .Select(field => field.VersionId is null &&
-                        field.Name is "title" or "body" or "summary" or "overview" or "tags"
-                    ? field with { VersionId = source.VersionId }
-                    : field)
+                .Select(field => field with
+                {
+                    VersionId = source.VersionId,
+                    Pending = source.Pending
+                })
                 .ToList();
             var fields = allFields
                 .Where(field => IsSelectedField(field.Name, query.NoteFields))
                 .ToList();
-            if (snapshots.TryGetValue(source.NoteId, out var snapshot))
+            // Snapshots describe the note-level current derived artifacts. A pending conflict
+            // version must not inherit them, or pending text could satisfy a query through the
+            // cloud summary that it does not actually contain.
+            if (source.IsCurrent && snapshots.TryGetValue(source.NoteId, out var snapshot))
             {
-                AddSelectedField(fields, query.NoteFields,
-                    "record", "完整记录", snapshot.CompleteRecord, 48);
-                AddSelectedField(fields, query.NoteFields,
-                    "analysis", "独立分析", snapshot.IndependentAnalysis, 45);
+                AddSelectedField(fields, query.NoteFields, "record", "完整记录",
+                    snapshot.CompleteRecord, 48, versionId: source.VersionId);
+                AddSelectedField(fields, query.NoteFields, "analysis", "独立分析",
+                    snapshot.IndependentAnalysis, 45, versionId: source.VersionId);
             }
             if (IsSelectedField("transcript", query.NoteFields) &&
                 transcripts.TryGetValue((source.NoteId, source.VersionId), out var noteTranscripts))
@@ -63,38 +76,65 @@ public sealed class NoteSearchProvider(
                 foreach (var transcript in noteTranscripts)
                     AddField(fields, "transcript", "转写", transcript.Text, 42,
                         transcript.Index, transcript.VersionId, transcript.TaskId,
-                        transcript.SegmentIndex, transcript.EvidenceId);
+                        transcript.SegmentIndex, transcript.EvidenceId, pending: source.Pending);
+            }
+            if (visionFields.TryGetValue((source.NoteId, source.VersionId), out var noteVision))
+            {
+                foreach (var vision in noteVision)
+                {
+                    if (!IsSelectedField(vision.Field, query.NoteFields)) continue;
+                    AddField(fields, vision.Field, vision.Label, vision.Text, 40,
+                        vision.Index, vision.VersionId, vision.TaskId, null, vision.EvidenceId,
+                        vision.SourceId, source.Pending);
+                }
             }
 
             var match = Match(fields, query);
-            if (!match.Matches) continue;
+            evaluated.Add(new EvaluatedSource(source, allFields, fields, match));
+        }
 
+        foreach (var group in evaluated.Where(item => item.Match.Matches)
+                     .GroupBy(item => item.Source.NoteId))
+        {
+            var current = group.FirstOrDefault(item => item.Source.IsCurrent) ??
+                          evaluated.FirstOrDefault(item => item.Source.NoteId == group.Key &&
+                              item.Source.IsCurrent);
             // The title is the note's display title even when `noteFields` excludes title
             // from matching. Reading it after filtering would throw for body/transcript-only
             // scopes and would also hide the note's real title in those results.
-            var title = allFields.First(field => field.Name == "title").Text;
+            var title = current?.AllFields.First(field => field.Name == "title").Text ??
+                        group.First().AllFields.First(field => field.Name == "title").Text;
+            var best = group.OrderByDescending(item => item.Match.Score)
+                .ThenBy(item => item.Source.VersionId).First();
+            var display = current ?? best;
             // e139: the note's edit time is the trusted content save clock only. Accept time,
             // derived snapshot time and package roots must never stand in for it; when unknown
             // the field stays null so clients can show "编辑时间未知" and sort by creation time.
-            var updatedAt = source.ContentSavedAtMillis is { } millis
+            var updatedAt = display.Source.ContentSavedAtMillis is { } millis
                 ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
                 : (DateTimeOffset?)null;
-            var createdAt = ReadCreatedAt(source.InputJson) ?? source.CreatedAt;
+            var createdAt = ReadCreatedAt(display.Source.InputJson) ?? display.Source.CreatedAt;
+            var hasConflict = sources.Any(source =>
+                source.NoteId == group.Key && source.Pending);
+            var matchedFields = group.SelectMany(item => item.Match.MatchedFields)
+                .Distinct(StringComparer.Ordinal).ToArray();
+            var locations = group.SelectMany(item => item.Match.FieldLocations).ToArray();
             matches.Add(new SearchResult(
                 "notes",
                 "note",
-                source.NoteId.ToString("D"),
+                group.Key.ToString("D"),
                 title,
-                Snippet(fields, query.Terms),
-                $"/native-notes?note={source.NoteId:D}",
+                Snippet(best.Fields, query.Terms),
+                $"/native-notes?note={group.Key:D}",
                 Domain: Domain,
-                Score: match.Score,
-                MatchedFields: match.MatchedFields,
-                FieldLocations: match.FieldLocations,
+                Score: group.Sum(item => item.Match.Score),
+                MatchedFields: matchedFields,
+                FieldLocations: locations,
                 SourceState: "server",
                 UpdatedAt: updatedAt,
                 CreatedAt: createdAt,
-                SortKey: $"{Domain}|{source.NoteId:D}"));
+                SortKey: $"{Domain}|{group.Key:D}",
+                HasConflict: hasConflict));
         }
 
         return new SearchProviderResponse(Domain, matches.Count, matches);
@@ -104,7 +144,7 @@ public sealed class NoteSearchProvider(
     {
         if (selected is null) return true;
         // Recognized photo and handwriting text belong to the original-note class.
-        return field is "photo" or "ink"
+        return field is "image" or "handwriting"
             ? selected.Contains("body")
             : selected.Contains(field);
     }
@@ -132,8 +172,6 @@ public sealed class NoteSearchProvider(
                     "Skipping an unreadable native-note ASR checkpoint during search");
             }
         }
-        if (tasks.Count == 0) return result;
-
         var attemptIds = tasks.Where(task => task.AttemptId is not null)
             .Select(task => task.AttemptId!.Value).Distinct().ToArray();
         var attempts = attemptIds.Length == 0
@@ -227,6 +265,128 @@ public sealed class NoteSearchProvider(
         }
     }
 
+    private async Task<Dictionary<(Guid NoteId, Guid VersionId), List<VisionField>>>
+        LoadVisionFieldsAsync(NoteDerivedJob job, Guid owner,
+            IReadOnlyList<NativeNoteSearchSource> sources,
+            CancellationToken ct)
+    {
+        var result = new Dictionary<(Guid NoteId, Guid VersionId), List<VisionField>>();
+        IReadOnlyList<NoteDerivedTaskState> allTasks;
+        try
+        {
+            allTasks = await derived.ListTasksAsync(owner, null, ct);
+        }
+        catch (Exception error) when (error is IOException or JsonException
+            or InvalidDataException or InvalidOperationException
+            or Pim.Core.Exceptions.DomainException)
+        {
+            logger.LogWarning(error, "Skipping derived tasks during native-note search");
+            return result;
+        }
+        var tasksBySource = allTasks
+            .GroupBy(task => (task.NoteId, task.Request.VersionId))
+            .ToDictionary(group => group.Key, group => group
+                .OrderBy(task => task.CreatedAt)
+                .ThenBy(task => task.Request.TaskId)
+                .ToArray());
+        foreach (var source in sources)
+        {
+            try
+            {
+                if (!tasksBySource.TryGetValue((source.NoteId, source.VersionId),
+                        out var tasks))
+                    continue;
+                var byBlock = new Dictionary<Guid, VisionField>();
+                foreach (var task in tasks.Where(task =>
+                             task.Plan.Input.SourceVersionId == source.VersionId))
+                {
+                    IReadOnlyList<NoteDerivedEvidence> evidence;
+                    try
+                    {
+                        evidence = await job.SearchEvidenceAsync(task, ct);
+                    }
+                    catch (Exception error) when (error is IOException or JsonException
+                        or InvalidDataException or InvalidOperationException
+                        or Pim.Core.Exceptions.DomainException)
+                    {
+                        logger.LogWarning(error,
+                            "Skipping an unreadable derived task during native-note search");
+                        continue;
+                    }
+                    foreach (var item in evidence)
+                    {
+                        var images = item.Images
+                            .Where(image => image.BlockId is not null &&
+                                Guid.TryParseExact(image.BlockId, "D", out _))
+                            .OrderBy(image => image.Ordinal)
+                            .ToArray();
+                        var sections = SplitVisionEvidence(item.Text, images);
+                        // A whole batch response may only be attributed to the card when the
+                        // batch has exactly one locatable image. With multiple cards and no
+                        // per-image heading, indexing the same text on every card would put a
+                        // photo-only term on the handwriting card; omit the un-attributable
+                        // card positions instead.
+                        var allowWholeText = images.Length == 1;
+                        foreach (var image in images)
+                        {
+                            var blockId = Guid.Parse(image.BlockId!);
+                            if (!sections.TryGetValue(image.Ordinal, out var text) ||
+                                string.IsNullOrWhiteSpace(text))
+                            {
+                                if (!allowWholeText) continue;
+                                text = item.Text;
+                            }
+                            var field = image.Kind == "Photo" ? "image" : "handwriting";
+                            var label = image.Kind == "Photo" ? "图片文字" : "手写文字";
+                            byBlock[blockId] = new VisionField(
+                                source.VersionId,
+                                task.Request.TaskId,
+                                item.LogId,
+                                field,
+                                label,
+                                text,
+                                $"{field}:{blockId:D}",
+                                image.Ordinal);
+                        }
+                    }
+                }
+                if (byBlock.Count > 0)
+                    result[(source.NoteId, source.VersionId)] =
+                        byBlock.Values.OrderBy(item => item.Index).ToList();
+            }
+            catch (Exception error) when (error is IOException or JsonException
+                or InvalidDataException or InvalidOperationException
+                or Pim.Core.Exceptions.DomainException)
+            {
+                logger.LogWarning(error,
+                    "Skipping derived image text for one native note during search");
+            }
+        }
+        return result;
+    }
+
+    private static Dictionary<int, string> SplitVisionEvidence(string text,
+        IReadOnlyList<NoteDerivedImageInput> images)
+    {
+        var positions = images
+            .Select(image => (image.Ordinal,
+                Index: text.IndexOf(NoteDerivedPrompts.ImageName(image),
+                    StringComparison.OrdinalIgnoreCase)))
+            .Where(item => item.Index >= 0)
+            .OrderBy(item => item.Index)
+            .ToArray();
+        if (positions.Length == 0) return new Dictionary<int, string>();
+        var result = new Dictionary<int, string>();
+        for (var index = 0; index < positions.Length; index++)
+        {
+            var start = positions[index].Index;
+            var end = index + 1 < positions.Length ? positions[index + 1].Index : text.Length;
+            if (end > start)
+                result[positions[index].Ordinal] = text[start..end].Trim();
+        }
+        return result;
+    }
+
     private static List<SearchField> ReadFields(NativeNoteSearchSource source)
     {
         using var document = JsonDocument.Parse(source.InputJson);
@@ -280,10 +440,10 @@ public sealed class NoteSearchProvider(
 
     private static void AddSelectedField(ICollection<SearchField> fields,
         IReadOnlySet<string>? selected, string name, string label, string text, double score,
-        int? index = null)
+        int? index = null, Guid? versionId = null)
     {
         if (!IsSelectedField(name, selected)) return;
-        AddField(fields, name, label, text, score, index);
+        AddField(fields, name, label, text, score, index, versionId);
     }
 
     private static void AddField(ICollection<SearchField> fields, string name, string label,
@@ -438,6 +598,22 @@ public sealed class NoteSearchProvider(
         Guid VersionId,
         Guid? EvidenceId,
         string Text);
+
+    private sealed record VisionField(
+        Guid VersionId,
+        Guid TaskId,
+        Guid EvidenceId,
+        string Field,
+        string Label,
+        string Text,
+        string SourceId,
+        int Index);
+
+    private sealed record EvaluatedSource(
+        NativeNoteSearchSource Source,
+        List<SearchField> AllFields,
+        List<SearchField> Fields,
+        MatchResult Match);
 
     private sealed record MatchResult(
         bool Matches,
