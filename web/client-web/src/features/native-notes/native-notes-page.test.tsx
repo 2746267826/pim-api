@@ -836,7 +836,7 @@ describe('NativeNotesPage', () => {
   it('hides version history and internal save identifiers from ordinary users', async () => {
     authState.role = 'user'
     page()
-    expect(await screen.findByText('已同步')).toBeTruthy()
+    expect(await screen.findByText('正文已同步')).toBeTruthy()
     expect(screen.queryByText('当前版')).toBeNull()
     await userEvent.click(await screen.findByText('课堂笔记').then((node) => node.closest('button')!))
 
@@ -1731,6 +1731,12 @@ describe('NativeNotesPage', () => {
 
     expect(await screen.findByText(/合成上传中断/)).toBeTruthy()
     expect(screen.getByRole('button', { name: '重试同一提交' })).toBeTruthy()
+    const card = within((await screen.findByText('课堂笔记')).closest('article')!)
+    expect(card.getByText('同步需重试')).toBeTruthy()
+    expect(card.queryByText('正文已同步')).toBeNull()
+    await userEvent.click(card.getByRole('button', { name: '展开 课堂笔记 的处理详情' }))
+    expect(card.getByText('合成上传中断')).toBeTruthy()
+    expect(card.getByRole('link', { name: '查看保存与同步' }).getAttribute('href')).toBe('#note-save-heading')
     const key = noteDraftStorageKey({
       ownerId: authState.userId,
       serverBinding: window.location.origin,
@@ -1905,7 +1911,8 @@ describe('NativeNotesPage', () => {
     expect(screen.getByText(/创建 10-20/)).toBeTruthy()
     expect(screen.getByText(/最后编辑 10-31/)).toBeTruthy()
     expect(screen.getByText('1 段录音 · 1 分 5 秒')).toBeTruthy()
-    expect(screen.getByText('已同步')).toBeTruthy()
+    expect(screen.getByText('正文已同步')).toBeTruthy()
+    expect(screen.getByText('处理完成')).toBeTruthy()
     expect(screen.getByText('上传完成')).toBeTruthy()
     expect(screen.getByText('转写：已完成')).toBeTruthy()
     expect(screen.getByText('整理：已完成')).toBeTruthy()
@@ -1948,14 +1955,49 @@ describe('NativeNotesPage', () => {
     expect(await screen.findByText('已完成笔记')).toBeTruthy()
     const completedCard = document.querySelector(`[data-note-id="${completedId}"]`) as HTMLElement
     const runningCard = document.querySelector(`[data-note-id="${runningId}"]`) as HTMLElement
-    expect(within(completedCard).getByText('已同步')).toBeTruthy()
+    expect(within(completedCard).getByText('正文已同步')).toBeTruthy()
+    expect(within(completedCard).getByText('处理完成')).toBeTruthy()
     expect(within(completedCard).getByText('转写：已完成')).toBeTruthy()
     expect(within(completedCard).getByText('整理：已完成')).toBeTruthy()
     expect(within(runningCard).getByText('有待处理冲突')).toBeTruthy()
+    expect(within(runningCard).getByText('处理中')).toBeTruthy()
     expect(within(runningCard).getByText('转写：进行中')).toBeTruthy()
     expect(within(runningCard).getByText('整理：等待转写')).toBeTruthy()
     expect(within(runningCard).queryByText('转写：已完成')).toBeNull()
     expect(within(completedCard).queryByText('有待处理冲突')).toBeNull()
+  })
+
+  it('marks a scoped draft as pending and removes stale synced wording when offline', async () => {
+    const otherNote = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '另一篇笔记',
+      processing: { ...source.processing, state: 'Processing' as const },
+    }
+    nativeApi.notes.mockResolvedValue({ total: 2, offset: 0, items: [source, otherNote] })
+    const draft = { title: '本机改动', blocks: [{ kind: 'markdown' as const, id: blockId, text: '待同步正文' }], baseVersionId: versionId }
+    expect(saveNoteDraft({ ownerId: authState.userId, serverBinding: window.location.origin, noteId }, draft).ok).toBe(true)
+    expect(saveNoteDraft({ ownerId: 'another-owner', serverBinding: window.location.origin, noteId: otherNote.noteId }, draft).ok).toBe(true)
+    const online = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(true)
+
+    page()
+    const pending = within((await screen.findByText('课堂笔记')).closest('article')!)
+    const synced = within(screen.getByText('另一篇笔记').closest('article')!)
+    expect(pending.getByText('待同步')).toBeTruthy()
+    expect(pending.queryByText('正文已同步')).toBeNull()
+    expect(synced.getByText('正文已同步')).toBeTruthy()
+    expect(synced.getByText('处理中')).toBeTruthy()
+
+    online.mockReturnValue(false)
+    fireEvent(window, new Event('offline'))
+    expect(pending.getByText('断网 · 待同步')).toBeTruthy()
+    expect(synced.getByText('已断网')).toBeTruthy()
+    expect(screen.queryByText('正文已同步')).toBeNull()
+
+    online.mockReturnValue(true)
+    fireEvent(window, new Event('online'))
+    expect(pending.getByText('待同步')).toBeTruthy()
+    expect(synced.getByText('正文已同步')).toBeTruthy()
   })
 
   it('renders the cumulative recording duration across multiple recordings', async () => {

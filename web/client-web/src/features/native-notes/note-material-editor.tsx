@@ -76,6 +76,7 @@ export interface NoteEditorPaneProps {
   onSearchTargetStatus?: (status: NoteSearchTargetStatus) => void
   onDirtyChange?: (dirty: boolean) => void
   onSaved: (upload: NoteMaterialUpload) => void
+  onSaveFailed?: (noteId: string, reason: string) => void
   promoteInFlight: boolean
   promotingVersionId: string
   onPromoteVersion: (versionId: string) => Promise<PromoteVersionOutcome>
@@ -103,6 +104,7 @@ interface LoadedEditorProps {
   showVersionDetails: boolean
   onDirtyChange?: (dirty: boolean) => void
   onSaved: (upload: NoteMaterialUpload) => void
+  onSaveFailed?: (noteId: string, reason: string) => void
   promoteInFlight: boolean
   promotingVersionId: string
   onPromoteVersion: (versionId: string) => Promise<PromoteVersionOutcome>
@@ -143,6 +145,7 @@ export function NoteEditorPane({
   onSearchTargetStatus,
   onDirtyChange,
   onSaved,
+  onSaveFailed,
   promoteInFlight,
   promotingVersionId,
   onPromoteVersion,
@@ -213,6 +216,7 @@ export function NoteEditorPane({
       showVersionDetails={showVersionDetails}
       onDirtyChange={updateDirty}
       onSaved={onSaved}
+      onSaveFailed={onSaveFailed}
       promoteInFlight={promoteInFlight}
       promotingVersionId={promotingVersionId}
       onPromoteVersion={onPromoteVersion}
@@ -291,6 +295,7 @@ export function NoteEditorPane({
       showVersionDetails={showVersionDetails}
       onDirtyChange={updateDirty}
       onSaved={onSaved}
+      onSaveFailed={onSaveFailed}
       promoteInFlight={promoteInFlight}
       promotingVersionId={promotingVersionId}
       onPromoteVersion={onPromoteVersion}
@@ -418,6 +423,7 @@ function LoadedEditor({
   showVersionDetails,
   onDirtyChange,
   onSaved,
+  onSaveFailed,
   promoteInFlight,
   promotingVersionId,
   onPromoteVersion,
@@ -996,7 +1002,9 @@ function LoadedEditor({
       if (!isUploadSessionActive(session)) return
       draftWritesBlockedRef.current = false
       persistDraftRef.current({ title, blocks, baseVersionId }, true)
-      setError(`${errorText(failure)}。本次提交状态已保留，可在本页重试。`)
+      const reason = errorText(failure)
+      setError(`${reason}。本次提交状态已保留，可在本页重试。`)
+      onSaveFailed?.(noteId, reason)
     } finally {
       if (isUploadSessionActive(session)) setBusy(false)
     }

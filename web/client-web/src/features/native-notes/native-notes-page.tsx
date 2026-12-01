@@ -98,6 +98,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const editorDirtyRef = useRef(false)
   const [editorVersionState, setEditorVersionState] = useState<{ noteId: string; versionId: string } | null>(null)
   const [localDraftLibraryVersion, setLocalDraftLibraryVersion] = useState(0)
+  const [offline, setOffline] = useState(() =>
+    typeof navigator !== 'undefined' && navigator.onLine === false)
+  const [saveFailures, setSaveFailures] = useState<Record<string, string>>({})
   const [refreshIssueState, setRefreshIssueState] = useState<{ noteId: string; failed: string[] }>({ noteId: '', failed: [] })
   const [reloadingList, setReloadingList] = useState(false)
   const [returnNoteId] = useState(() => {
@@ -209,6 +212,17 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     return () => window.removeEventListener('beforeunload', beforeUnload)
   }, [editorDirty])
 
+  useEffect(() => {
+    const updateConnection = () => setOffline(
+      typeof navigator !== 'undefined' && navigator.onLine === false)
+    window.addEventListener('online', updateConnection)
+    window.addEventListener('offline', updateConnection)
+    return () => {
+      window.removeEventListener('online', updateConnection)
+      window.removeEventListener('offline', updateConnection)
+    }
+  }, [])
+
   const sources = useInfiniteQuery({
     // 服务端按所选顺序在整组笔记上排好后分页；切换排序必须重新取页，不能只重排已加载集合。
     queryKey: ['native-notes', ownerId, serverBinding, 'notes', order],
@@ -302,11 +316,25 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const legacyCount = quickNotes.data?.totalCount ?? 0
   const refreshIssue = refreshIssueState.noteId === selectedNoteId ? refreshIssueState.failed : EMPTY_REFRESH_ISSUE
   const activeEditorNoteId = seed?.noteId ?? selectedNoteId
-  const localDrafts = useMemo(() => {
+  const scopedDrafts = useMemo(() => {
     void localDraftLibraryVersion
     return listNoteDrafts(ownerId, serverBinding)
-      .filter(({ draft }) => draft.binding.noteId !== activeEditorNoteId)
-  }, [activeEditorNoteId, localDraftLibraryVersion, ownerId, serverBinding])
+  }, [localDraftLibraryVersion, ownerId, serverBinding])
+  const draftNoteIds = useMemo(() => new Set(scopedDrafts.map(({ draft }) => draft.binding.noteId)), [scopedDrafts])
+  const localDrafts = scopedDrafts.filter(({ draft }) => draft.binding.noteId !== activeEditorNoteId)
+
+  function recordSaveFailure(noteId: string, reason: string) {
+    if (sessionIsActive()) setSaveFailures((current) => ({ ...current, [noteId]: reason }))
+  }
+
+  function clearSaveFailure(noteId: string) {
+    setSaveFailures((current) => {
+      if (!Object.hasOwn(current, noteId)) return current
+      const next = { ...current }
+      delete next[noteId]
+      return next
+    })
+  }
 
   function updateEditorDirty(dirty: boolean) {
     const wasDirty = editorDirtyRef.current
@@ -434,6 +462,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
 
   async function saved(upload: NoteMaterialUpload) {
     if (!sessionIsActive()) return
+    clearSaveFailure(upload.noteId)
     updateEditorDirty(false)
     setLocalDraftLibraryVersion((current) => current + 1)
     setSeed(null)
@@ -610,6 +639,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       }
     }
     markNoteDraftDiscarded(scope)
+    clearSaveFailure(selectedNoteId)
     updateEditorDirty(false)
     setSeed(null)
     setError('')
@@ -749,18 +779,25 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                         : '从“新建笔记”开始；也可以把旧闪念主动复制为纯文本新笔记。'}
                       action={<Button size="sm" onClick={() => beginNew()}>新建笔记</Button>}
                     />
-                    : filtered.map((item) => <NoteLibraryCard
-                      key={item.noteId}
-                      item={item}
-                      canViewVersions={canViewVersions}
-                      selected={selectedSource?.noteId === item.noteId}
-                      expanded={expandedStatus.includes(item.noteId)}
-                      onOpen={() => openVersion(item)}
-                      onToggleStatus={() => setExpandedStatus((current) =>
-                        current.includes(item.noteId)
-                          ? current.filter((id) => id !== item.noteId)
-                          : [...current, item.noteId])}
-                    />)}
+                    : filtered.map((item) => {
+                      const pending = draftNoteIds.has(item.noteId) ||
+                        (editorDirty && item.noteId === activeEditorNoteId)
+                      return <NoteLibraryCard
+                        key={item.noteId}
+                        item={item}
+                        canViewVersions={canViewVersions}
+                        selected={selectedSource?.noteId === item.noteId}
+                        expanded={expandedStatus.includes(item.noteId)}
+                        offline={offline}
+                        pending={pending}
+                        saveFailure={pending ? saveFailures[item.noteId] : undefined}
+                        onOpen={() => openVersion(item)}
+                        onToggleStatus={() => setExpandedStatus((current) =>
+                          current.includes(item.noteId)
+                            ? current.filter((id) => id !== item.noteId)
+                            : [...current, item.noteId])}
+                      />
+                    })}
                 </div>}
           </div>
           {sources.data !== undefined && listSnapshotError && (
@@ -919,6 +956,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
               onSearchTargetStatus={setSearchTargetStatus}
               onDirtyChange={updateEditorDirty}
               onSaved={(upload) => void saved(upload)}
+              onSaveFailed={recordSaveFailure}
               promoteInFlight={promoteInFlight}
               promotingVersionId={promotingVersionId}
               onPromoteVersion={promoteVersion}
@@ -935,6 +973,9 @@ function NoteLibraryCard({
   canViewVersions,
   selected,
   expanded,
+  offline,
+  pending,
+  saveFailure,
   onOpen,
   onToggleStatus,
 }: {
@@ -942,10 +983,14 @@ function NoteLibraryCard({
   canViewVersions: boolean
   selected: boolean
   expanded: boolean
+  offline: boolean
+  pending: boolean
+  saveFailure?: string
   onOpen: () => void
   onToggleStatus: () => void
 }) {
-  const primary = primaryLibraryStatus(item)
+  const sync = librarySyncStatus(item, offline, pending, saveFailure)
+  const processing = libraryProcessingStatus(item.processing)
   const tags = processingTags(item.processing)
   return <article
     data-note-id={item.noteId}
@@ -972,14 +1017,15 @@ function NoteLibraryCard({
         <ArrowRight className="mt-1 size-4 shrink-0 text-text-4" aria-hidden />
       </button>
       <div className="flex shrink-0 flex-col items-end gap-1">
-        <StatusBadge tone={primary.tone} dot={false} size="xs">{primary.label}</StatusBadge>
+        <StatusBadge tone={sync.tone} dot={false} size="xs">{sync.label}</StatusBadge>
         <button
           type="button"
-          className="rounded-ctl p-1 text-text-4 outline-none transition-colors hover:bg-surface-2 hover:text-text-2 focus-visible:ring-2 focus-visible:ring-primary/40"
+          className="flex items-center gap-1 rounded-ctl text-text-4 outline-none transition-colors hover:bg-surface-2 hover:text-text-2 focus-visible:ring-2 focus-visible:ring-primary/40"
           aria-expanded={expanded}
           aria-label={`${expanded ? '收起' : '展开'} ${item.title} 的处理详情`}
           onClick={onToggleStatus}
         >
+          <StatusBadge tone={processing.tone} dot={false} size="xs">{processing.label}</StatusBadge>
           {expanded ? <ChevronUp className="size-3.5" aria-hidden /> : <ChevronDown className="size-3.5" aria-hidden />}
         </button>
       </div>
@@ -988,6 +1034,12 @@ function NoteLibraryCard({
       {tags.map((tag) => <StatusBadge key={tag.key} tone={tag.tone} dot={false} size="xs">{tag.label}</StatusBadge>)}
     </div>
     {expanded && <div className="mt-3 rounded-ctl border border-divider bg-surface px-3 py-2 text-[11px] leading-5 text-text-3">
+      {saveFailure && <div className="mb-1 border-b border-divider pb-1">
+        <p className="break-words">{saveFailure}</p>
+        {selected
+          ? <a href="#note-save-heading" className="font-medium text-primary hover:underline">查看保存与同步</a>
+          : <button type="button" className="font-medium text-primary hover:underline" onClick={onOpen}>打开笔记重试</button>}
+      </div>}
       <div className="grid gap-0.5">
         <div className="flex gap-2"><span className="text-text-4">创建</span><span>{formatNoteTime(item.createdAt)}</span></div>
         <div className="flex gap-2"><span className="text-text-4">最后编辑</span><span>{item.lastModifiedAt ? formatNoteTime(item.lastModifiedAt) : '编辑时间未知'}</span></div>
@@ -1003,25 +1055,46 @@ function NoteLibraryCard({
   </article>
 }
 
-function primaryLibraryStatus(item: NoteLibraryEntry): { label: string; tone: Tone } {
-  const processing = item.processing
-  const needsAttention = processing.availability === 'known' &&
-    (processing.state === 'NeedsAttention' ||
-      processing.transcriptionState === 'NeedsAttention' || processing.transcriptionState === 'Stopped' ||
-      processing.organizationState === 'NeedsAttention' || processing.organizationState === 'Stopped')
-  if (item.hasConflict && needsAttention) return { label: '冲突 · 处理异常', tone: 'crit' }
-  if (item.hasConflict) return { label: '有待处理冲突', tone: 'warn' }
-  if (needsAttention) return { label: '处理异常', tone: 'crit' }
+function librarySyncStatus(
+  { hasConflict, processing }: NoteLibraryEntry,
+  offline: boolean,
+  pending: boolean,
+  saveFailure?: string,
+): { label: string; tone: Tone } {
+  if (saveFailure) return { label: '同步需重试', tone: 'crit' }
+  const processingAttention = hasProcessingAttention(processing)
+  if (hasConflict && processingAttention) return { label: '冲突 · 处理异常', tone: 'crit' }
+  if (processingAttention) return { label: '处理异常', tone: 'crit' }
+  if (hasConflict) return { label: '有待处理冲突', tone: 'warn' }
+  if (offline) return { label: pending ? '断网 · 待同步' : '已断网', tone: 'warn' }
+  if (pending) return { label: '待同步', tone: 'warn' }
+  if (processing.availability === 'known') {
+    if (processing.uploadPhase === 'Uploaded') return { label: '正文已同步', tone: 'ok' }
+    if (processing.uploadPhase === 'Uploading') return { label: '上传中', tone: 'info' }
+    if (processing.uploadPhase === 'Conflict') return { label: '有待处理冲突', tone: 'warn' }
+  }
+  return { label: '同步状态未知', tone: 'neutral' }
+}
+
+function libraryProcessingStatus(processing: NoteLibraryProcessing): { label: string; tone: Tone } {
   if (processing.availability === 'unknown') return { label: '状态未知', tone: 'neutral' }
-  if (processing.uploadPhase === 'Uploading') return { label: '上传中', tone: 'info' }
-  if (processing.uploadPhase === 'Conflict') return { label: '内容冲突', tone: 'warn' }
+  if (hasProcessingAttention(processing)) {
+    return { label: '处理异常', tone: 'crit' }
+  }
   switch (processing.state) {
-    case 'Completed': return { label: '已同步', tone: 'ok' }
+    case 'Completed': return { label: '处理完成', tone: 'ok' }
     case 'Processing': return { label: '处理中', tone: 'info' }
     case 'PartiallyCompleted': return { label: '部分完成', tone: 'info' }
     case 'PendingProcessing': return { label: '待处理', tone: 'neutral' }
     default: return { label: '状态未知', tone: 'neutral' }
   }
+}
+
+function hasProcessingAttention(processing: NoteLibraryProcessing): boolean {
+  return processing.availability === 'known' &&
+    (processing.state === 'NeedsAttention' ||
+      processing.transcriptionState === 'NeedsAttention' || processing.transcriptionState === 'Stopped' ||
+      processing.organizationState === 'NeedsAttention' || processing.organizationState === 'Stopped')
 }
 
 function processingTags(processing: NoteLibraryProcessing): Array<{ key: string; label: string; tone: Tone }> {
