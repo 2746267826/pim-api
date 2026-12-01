@@ -49,7 +49,9 @@ function latestResultSetRevision(pages: readonly GlobalSearchResult[]): string |
 
 export function useSearchIdentity(): SearchIdentity {
   const { user } = useAuth()
-  const serverBinding = useApiBaseBinding()
+  const configuredBinding = useApiBaseBinding()
+  const serverBinding = configuredBinding
+    || (typeof window === 'undefined' ? '' : window.location.origin)
 
   return useMemo(
     () => ({ ownerId: user?.id ?? '', serverBinding }),
@@ -83,6 +85,7 @@ export function useGlobalSearchWithSource(
 ) {
   return useInfiniteQuery({
     queryKey: searchKeys.global(identity.ownerId, identity.serverBinding, params, source),
+    networkMode: source === 'cache' ? 'always' : 'online',
     queryFn: async ({ pageParam, signal }) => {
       const request = requestParams(pageParam, params)
       if (source === 'cache') return buildLocalNoteSearch(identity, request)

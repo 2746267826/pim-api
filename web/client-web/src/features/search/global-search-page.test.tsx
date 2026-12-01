@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
 import { ApiError } from '@/api/client'
 import { setApiBase } from '@/lib/apiBase'
@@ -262,6 +262,32 @@ describe('GlobalSearchPage', () => {
       expect(screen.queryByText('没有找到匹配内容')).toBeNull()
       expect(searchApiMock.query).not.toHaveBeenCalled()
     } finally {
+      online.mockRestore()
+    }
+  })
+
+  it('runs a cache-only query while the browser is really offline and no API base is saved', async () => {
+    setApiBase('')
+    cacheNoteContent({
+      ownerId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      serverBinding: window.location.origin,
+    }, {
+      noteId: NOTE_ID,
+      versionId: 'version-same-origin',
+      title: '同源离线笔记',
+      blocks: [{ kind: 'markdown', text: '研究 只存在于同源本机缓存' }],
+    })
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    onlineManager.setOnline(false)
+    try {
+      page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
+
+      expect(await screen.findByText('已断网 · 仅搜索本机缓存')).toBeTruthy()
+      expect(await screen.findByText('同源离线笔记')).toBeTruthy()
+      expect(screen.getByText('本机缓存')).toBeTruthy()
+      expect(searchApiMock.query).not.toHaveBeenCalled()
+    } finally {
+      onlineManager.setOnline(true)
       online.mockRestore()
     }
   })
