@@ -710,6 +710,41 @@ public sealed class NoteAsrTests : IAsyncLifetime
         Assert.NotNull(segment.EvidenceId);
     }
 
+    [Theory]
+    [InlineData(NoteAsrRoute.Local, "Succeeded", false)]
+    [InlineData(NoteAsrRoute.CloudAsr, "Failed", false)]
+    [InlineData(NoteAsrRoute.CloudMultimodal, "Failed", false)]
+    [InlineData(NoteAsrRoute.CloudAsr, "Succeeded", true)]
+    [InlineData(NoteAsrRoute.CloudAsr, "Incomplete", true)]
+    public void RecoverableRoutedCommitIsLimitedToCloudRealtimeReceiptWindows(
+        string route, string status, bool recoverable)
+    {
+        var state = new NoteAsrState
+        {
+            Owner = _owner,
+            Request = new StartNoteAsrRequest(Guid.NewGuid(), _owner, Guid.NewGuid(), null, "zh"),
+            Fingerprint = "routed-commit-window",
+            InputSha256 = "input",
+            ManifestSha256 = "manifest",
+            Route = route,
+            AttemptId = Guid.NewGuid(),
+            ExecutionMode = NoteAsrExecutionMode.Realtime,
+            Steps =
+            [
+                new NoteAsrStep
+                {
+                    Path = "segment.wav",
+                    Sha256 = "segment",
+                    Attempts = [new NoteAsrAttempt { Status = status }]
+                }
+            ]
+        };
+
+        Assert.Equal(recoverable, NoteAsrTaskStore.Active(state));
+        Assert.Equal(recoverable ? "Running" : "NeedsAttention",
+            NoteAsrTaskStore.Describe(state).Phase);
+    }
+
     [Fact]
     public async Task AdaptiveEvidenceLeftByAFailedCheckpointIsIgnoredAndReplacedAfterRetry()
     {

@@ -115,15 +115,19 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         (state.Steps.Any(x => x.Current.Status == "Running" ||
              !state.StopRequested && x.Current.Status == "Queued") ||
          AwaitingRoutedCommit(state));
-    internal static bool AwaitingRoutedCommit(NoteAsrState state) =>
+    internal static NoteAsrStep? RecoverableRoutedStep(NoteAsrState state) =>
         state.Route is not null &&
+        NoteAsrRoute.IsCloud(state.Route) &&
         state.AttemptId is not null &&
         state.ExecutionMode != NoteAsrExecutionMode.Batch &&
         !state.StopRequested &&
-        !state.CompletionAcknowledged &&
-        state.Steps.Count > 0 &&
-        state.Steps.Any(x => x.Current.Status is not ("Queued" or "Running") &&
-            (x.Current.Status != "Succeeded" || x.Current.EvidenceId is null));
+        !state.CompletionAcknowledged
+            ? state.Steps.FirstOrDefault(x =>
+                (x.Current.Status is "Succeeded" or "Incomplete") &&
+                (x.Current.Status != "Succeeded" || x.Current.EvidenceId is null))
+            : null;
+    internal static bool AwaitingRoutedCommit(NoteAsrState state) =>
+        RecoverableRoutedStep(state) is not null;
     internal static NoteAsrTaskDto Describe(NoteAsrState state)
     {
         var done = state.Steps.Where(x => x.Current.Status == "Succeeded").ToArray();
