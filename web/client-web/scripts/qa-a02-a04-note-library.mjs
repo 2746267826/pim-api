@@ -615,7 +615,7 @@ async function verifyListRecovery(token, notes) {
     page.goto(`${base}/native-notes`, { waitUntil: 'domcontentloaded' }))
 
   const readingPosition = (anchor) => anchor.evaluate((node) => {
-    const scroller = node.closest('.overflow-y-auto')
+    const scroller = node.closest('[data-note-list-scroller]')
     return {
       connected: node.isConnected,
       top: scroller ? Math.round(node.getBoundingClientRect().top - scroller.getBoundingClientRect().top) : null,
@@ -625,7 +625,7 @@ async function verifyListRecovery(token, notes) {
   async function readingAnchor(noteId) {
     const anchor = await page.locator(`article[data-note-id="${noteId}"]`).elementHandle()
     await anchor.evaluate((node) => {
-      const scroller = node.closest('.overflow-y-auto')
+      const scroller = node.closest('[data-note-list-scroller]')
       scroller.scrollTop += node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12
     })
     const before = await readingPosition(anchor)
@@ -641,7 +641,10 @@ async function verifyListRecovery(token, notes) {
       const failed = await listResponse(cursor, action)
       assert.equal(failed.status(), 503)
       await retry.waitFor({ state: 'visible' })
-      await page.getByText(message, { exact: true }).waitFor({ state: 'visible' })
+      assert.equal(await retry.evaluate(node => Boolean(node.closest('[data-note-list-scroller]'))), false,
+        '就地重试动作应位于卡片滚动区之外')
+      await page.getByRole('alert').filter({ has: retry })
+        .getByText(message, { exact: true }).waitFor({ state: 'visible' })
       const requests = trace.reads.slice(from)
       assert.ok(requests.length > 0 && requests.every((request) => request.cursor === cursor),
         '自动重试应保留失败请求的游标')
@@ -711,6 +714,8 @@ async function verifyListRecovery(token, notes) {
       assert.equal(code, 40901)
       assert.ok(message.includes('从第一页重新开始') && correlationId)
       await reload.waitFor({ state: 'visible' })
+      assert.equal(await reload.evaluate(node => Boolean(node.closest('[data-note-list-scroller]'))), false,
+        '重新加载列表动作应位于卡片滚动区之外')
       await page.getByText(correlationId, { exact: true }).waitFor({ state: 'visible' })
       assert.deepEqual(await listOrder(page), firstIds, '游标失效提示应保留已读卡片')
       assert.deepEqual(await readingPosition(anchor), before, '游标失效提示应保留原卡位置')
