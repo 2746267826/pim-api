@@ -63,6 +63,7 @@ interface StoredLocalNoteSearchCache {
 const MAX_CACHED_NOTES = 200
 const MAX_FIELD_CHARACTERS = 1_000_000
 const EMPTY_TAGS: string[] = []
+const LOCAL_NOTE_FIELDS = ['title', 'body', 'summary', 'overview', 'tags', 'transcript'] as const
 
 function nonEmpty(value: string): boolean {
   return value.trim().length > 0
@@ -303,15 +304,20 @@ function draftOverlay(
   return candidates
 }
 
-function fieldTexts(candidate: CandidateNote): Array<{ field: string; text: string; index: number | null }> {
-  return [
+function fieldTexts(
+  candidate: CandidateNote,
+  selected: readonly string[] | undefined,
+): Array<{ field: string; text: string; index: number | null }> {
+  const allowed = selected === undefined ? null : new Set(selected)
+  return ([
     { field: 'title', text: candidate.title, index: null },
     { field: 'body', text: candidate.bodyBlocks.map((block) => block.text).join('\n'), index: null },
     { field: 'summary', text: candidate.note.summary, index: null },
     { field: 'overview', text: candidate.note.overview, index: null },
     { field: 'tags', text: candidate.note.tags.join('、'), index: null },
     { field: 'transcript', text: candidate.note.transcript ?? '', index: 0 },
-  ]
+  ] satisfies Array<{ field: (typeof LOCAL_NOTE_FIELDS)[number]; text: string; index: number | null }>)
+    .filter((field) => allowed === null || allowed.has(field.field))
 }
 
 function scoreForMatchedFields(fields: readonly string[]): number {
@@ -325,7 +331,7 @@ function scoreForMatchedFields(fields: readonly string[]): number {
 function toSearchResult(candidate: CandidateNote, params: GlobalSearchParams): SearchResult | null {
   const terms = noteSearchTerms(params.q).map((term) => term.toLocaleLowerCase())
   if (!terms.length) return null
-  const texts = fieldTexts(candidate)
+  const texts = fieldTexts(candidate, params.noteFields)
   const matched = texts.filter((field) => termsMatch(field.text, terms, params.match))
   if (!matched.length) return null
   const matchedFields = matched.map((field) => noteSearchFieldLabel(field.field))

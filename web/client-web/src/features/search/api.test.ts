@@ -86,4 +86,30 @@ describe('searchApi', () => {
     })
     expect(new URL(urls.at(-1)!).searchParams.has('resultSetRevision')).toBe(false)
   })
+
+  it('sends the explicit note-field scope, including an empty one', async () => {
+    await searchApi.query({
+      q: '研究',
+      scope: 'note',
+      match: 'all',
+      sort: 'relevance',
+      page: 1,
+      pageSize: 20,
+      noteFields: ['title', 'summary'],
+    })
+    expect(new URL(urls.at(-1)!).searchParams.get('noteFields')).toBe('title,summary')
+
+    await searchApi.query({
+      q: '研究',
+      scope: 'note',
+      match: 'all',
+      sort: 'relevance',
+      page: 1,
+      pageSize: 20,
+      noteFields: [],
+    })
+    const url = new URL(urls.at(-1)!)
+    expect(url.searchParams.has('noteFields')).toBe(true)
+    expect(url.searchParams.get('noteFields')).toBe('')
+  })
 })

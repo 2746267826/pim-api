@@ -20,6 +20,7 @@ export interface SearchWindowIdentity {
   scope: SearchScope
   match: SearchMatch
   sort: SearchSort
+  noteFields?: string
 }
 
 export interface SearchScrollSnapshot {
@@ -44,6 +45,7 @@ export function searchWindowKey(identity: SearchWindowIdentity): string {
     identity.scope,
     identity.match,
     identity.sort,
+    identity.noteFields === undefined ? 'all-fields' : `fields:${identity.noteFields}`,
   ].join('|')
 }
 

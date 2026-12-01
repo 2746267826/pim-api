@@ -24,6 +24,7 @@ export const searchKeys = {
       match: params.match,
       sort: params.sort,
       pageSize: params.pageSize ?? 20,
+      noteFields: params.noteFields,
     }, source] as const,
 }
 

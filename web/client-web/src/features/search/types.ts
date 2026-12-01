@@ -4,6 +4,7 @@ export type SearchDomain = 'note' | 'task' | 'event'
 export type SearchScope = 'all' | SearchDomain
 export type SearchMatch = 'all' | 'any'
 export type SearchSort = 'relevance' | 'recent_edited' | 'recent_created'
+export type SearchNoteField = 'title' | 'body' | 'transcript' | 'summary' | 'overview' | 'tags'
 
 /**
  * The public search location keeps field/index/label for compatibility. The
@@ -66,4 +67,9 @@ export interface GlobalSearchParams {
   pageSize?: number
   /** Echoed only on follow-up pages; the first page starts a fresh revision. */
   resultSetRevision?: string | null
+  /**
+   * Note content scope. Omitted means the full confirmed set; an explicit empty
+   * array means "no note content" and must not fall back to all fields.
+   */
+  noteFields?: SearchNoteField[]
 }

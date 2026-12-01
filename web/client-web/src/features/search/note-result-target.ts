@@ -19,6 +19,8 @@ export interface NoteSearchContext {
   match: 'all' | 'any'
   sort: 'relevance' | 'recent_edited' | 'recent_created'
   lastLoadedPage: number
+  /** Raw noteFields value; undefined omits the parameter and '' is an explicit empty scope. */
+  noteFields?: string
 }
 
 export const NOTE_SEARCH_FIELD_LABELS: Record<string, string> = {
@@ -148,6 +150,9 @@ export function noteSearchHref(item: SearchResult, context: NoteSearchContext): 
   if (context.lastLoadedPage > 1) {
     url.searchParams.set('page', String(context.lastLoadedPage))
   }
+  if (context.noteFields !== undefined) {
+    url.searchParams.set('noteFields', context.noteFields)
+  }
   const location = preferredNoteLocation(item.fieldLocations)
   if (location?.field) {
     url.searchParams.set('field', location.field)
@@ -205,5 +210,6 @@ export function returnToSearchHref(params: URLSearchParams): string {
   if (sort === 'recent_edited' || sort === 'recent_created') next.set('sort', sort)
   const page = Number(params.get('page'))
   if (Number.isInteger(page) && page > 1) next.set('page', String(page))
+  if (params.has('noteFields')) next.set('noteFields', params.get('noteFields') ?? '')
   return `/search?${next.toString()}`
 }

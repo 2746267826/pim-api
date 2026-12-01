@@ -39,6 +39,7 @@ import type {
   SearchDomain,
   SearchGroup,
   SearchMatch,
+  SearchNoteField,
   SearchResult,
   SearchScope,
   SearchSort,
@@ -64,6 +65,16 @@ const SORT_OPTIONS: Array<{ value: SearchSort; label: string }> = [
   { value: 'recent_edited', label: '最近编辑' },
   { value: 'recent_created', label: '最近创建' },
 ]
+
+const NOTE_FIELD_OPTIONS: Array<{ value: SearchNoteField; label: string }> = [
+  { value: 'title', label: '标题' },
+  { value: 'body', label: '正文' },
+  { value: 'transcript', label: '转写' },
+  { value: 'summary', label: '总结' },
+  { value: 'overview', label: '概览' },
+  { value: 'tags', label: '标签' },
+]
+const ALL_NOTE_FIELDS = NOTE_FIELD_OPTIONS.map((option) => option.value)
 
 const DOMAIN_ICON = {
   note: NotebookPen,
@@ -92,6 +103,19 @@ function parseSort(value: string | null): SearchSort {
     : 'relevance'
 }
 
+function parseNoteFields(value: string | null): SearchNoteField[] | undefined {
+  if (value === null) return undefined
+  const selected = new Set(value.split(',').map((item) => item.trim()))
+  return ALL_NOTE_FIELDS.filter((field) => selected.has(field))
+}
+
+function noteFieldsParam(fields: readonly SearchNoteField[]): string | null {
+  const selected = new Set(fields)
+  if (ALL_NOTE_FIELDS.every((field) => selected.has(field))) return null
+  if (selected.size === 0) return ''
+  return ALL_NOTE_FIELDS.filter((field) => selected.has(field)).join(',')
+}
+
 function parsePage(value: string | null): number {
   const page = Number(value)
   return Number.isInteger(page) && page >= 1 ? page : 1
@@ -104,6 +128,7 @@ interface SearchWindow {
   scope: SearchScope
   match: SearchMatch
   sort: SearchSort
+  noteFields: string
   page: number
 }
 
@@ -114,6 +139,7 @@ function sameSearchWindow(left: SearchWindow, right: SearchWindow): boolean {
     && left.scope === right.scope
     && left.match === right.match
     && left.sort === right.sort
+    && left.noteFields === right.noteFields
     && left.page === right.page
 }
 
@@ -441,6 +467,10 @@ export function GlobalSearchPage() {
   const scope = parseScope(params.get('scope'))
   const match = parseMatch(params.get('match'))
   const sort = parseSort(params.get('sort'))
+  const rawNoteFields = params.get('noteFields')
+  const noteFields = useMemo(() => parseNoteFields(rawNoteFields), [rawNoteFields])
+  const selectedNoteFields = noteFields ?? ALL_NOTE_FIELDS
+  const noteFieldsKey = noteFields === undefined ? 'all' : noteFields.join(',')
   const page = parsePage(params.get('page'))
   const [input, setInput] = useState(query)
   const [offline, setOffline] = useState(() =>
@@ -495,16 +525,17 @@ export function GlobalSearchPage() {
       retryAbort.current?.abort()
       retryAbort.current = null
     }
-  }, [identity.ownerId, identity.serverBinding, query, scope, match, sort, page])
+  }, [identity.ownerId, identity.serverBinding, query, scope, match, noteFieldsKey, sort, page])
 
   const searchParams = useMemo<GlobalSearchParams>(() => ({
     q: query,
     scope,
     match,
     sort,
+    noteFields,
     page,
     pageSize: PAGE_SIZE,
-  }), [query, scope, match, sort, page])
+  }), [query, scope, match, sort, noteFields, page])
   const searchWindow = useMemo<SearchWindow>(() => ({
     ownerId: identity.ownerId,
     serverBinding: identity.serverBinding,
@@ -512,8 +543,9 @@ export function GlobalSearchPage() {
     scope,
     match,
     sort,
+    noteFields: noteFieldsKey,
     page,
-  }), [identity.ownerId, identity.serverBinding, match, page, query, scope, sort])
+  }), [identity.ownerId, identity.serverBinding, match, noteFieldsKey, page, query, scope, sort])
   useLayoutEffect(() => {
     latestSearchWindow.current = searchWindow
   }, [searchWindow])
@@ -558,6 +590,7 @@ export function GlobalSearchPage() {
     scope: SearchScope
     match: SearchMatch
     sort: SearchSort
+    noteFields: SearchNoteField[]
     page: number
   }>) {
     // 换关键词/范围/排序等于换一份结果：离开前先把旧窗口的位置记下来。
@@ -566,19 +599,33 @@ export function GlobalSearchPage() {
       || (patch.scope !== undefined && patch.scope !== scope)
       || (patch.match !== undefined && patch.match !== match)
       || (patch.sort !== undefined && patch.sort !== sort)
+      || (patch.noteFields !== undefined &&
+        noteFieldsParam(patch.noteFields) !== noteFieldsParam(noteFields ?? ALL_NOTE_FIELDS))
     if (changesWindow) saveScrollRef.current()
     const next = new URLSearchParams()
     const nextQuery = patch.q ?? query
     const nextScope = patch.scope ?? scope
     const nextMatch = patch.match ?? match
     const nextSort = patch.sort ?? sort
+    const nextNoteFields = patch.noteFields ?? noteFields ?? ALL_NOTE_FIELDS
     const nextPage = patch.page ?? 1
     if (nextQuery) next.set('q', nextQuery)
     if (nextScope !== 'all') next.set('scope', nextScope)
     if (nextMatch !== 'all') next.set('match', nextMatch)
     if (nextSort !== 'relevance') next.set('sort', nextSort)
+    const nextNoteFieldsValue = noteFieldsParam(nextNoteFields)
+    if (nextNoteFieldsValue !== null) next.set('noteFields', nextNoteFieldsValue)
     if (nextPage > 1) next.set('page', String(nextPage))
     setParams(next)
+  }
+
+  function toggleNoteField(field: SearchNoteField) {
+    const selected = new Set(selectedNoteFields)
+    if (selected.has(field)) selected.delete(field)
+    else selected.add(field)
+    updateParams({
+      noteFields: ALL_NOTE_FIELDS.filter((item) => selected.has(item)),
+    })
   }
 
   function submit(event: FormEvent) {
@@ -750,13 +797,15 @@ export function GlobalSearchPage() {
     ? 0
     : Math.max(1, Math.ceil(effectiveTotal / PAGE_SIZE))
   const lastLoadedPage = pages.at(-1)?.page ?? 1
+  const noteFieldsContextValue = noteFields === undefined ? undefined : noteFields.join(',')
   const resultContext = useMemo<NoteSearchContext>(() => ({
     query,
     scope,
     match,
     sort,
     lastLoadedPage: Math.max(1, lastLoadedPage),
-  }), [lastLoadedPage, match, query, scope, sort])
+    noteFields: noteFieldsContextValue,
+  }), [lastLoadedPage, match, noteFieldsContextValue, query, scope, sort])
   const hasAnyResults = groups.some((group) => group.items.length > 0 || group.totalCount > 0)
   const allFailed = query.length > 0 && !search.isPending && !search.isError &&
     groups.length > 0 && groups.every((group) => group.failure) && !hasAnyResults
@@ -776,7 +825,8 @@ export function GlobalSearchPage() {
     scope,
     match,
     sort,
-  }), [identity.ownerId, identity.serverBinding, match, query, scope, sort])
+    noteFields: noteFieldsKey,
+  }), [identity.ownerId, identity.serverBinding, match, noteFieldsKey, query, scope, sort])
   const scrollKey = useMemo(() => query ? searchWindowKey(scrollWindow) : '', [query, scrollWindow])
   const loadedCountRef = useRef(loadedCount)
   const scrollTopRef = useRef(0)
@@ -928,6 +978,27 @@ export function GlobalSearchPage() {
               </Chip>
             ))}
           </div>
+          {(scope === 'all' || scope === 'note') && (
+            <div className="flex flex-wrap items-center gap-1.5" aria-label="笔记内容范围">
+              <span className="text-xs text-text-4">笔记内容</span>
+              {NOTE_FIELD_OPTIONS.map((option) => (
+                <Chip
+                  key={option.value}
+                  active={selectedNoteFields.includes(option.value)}
+                  onClick={() => toggleNoteField(option.value)}
+                >
+                  {option.label}
+                </Chip>
+              ))}
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => updateParams({ noteFields: ALL_NOTE_FIELDS })}
+              >
+                全选
+              </Button>
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-1.5" aria-label="匹配方式">
             <span className="text-xs text-text-4">匹配</span>
             {MATCH_OPTIONS.map((option) => (
@@ -1042,6 +1113,12 @@ export function GlobalSearchPage() {
               />
             ))}
           </div>
+        ) : visibleGroups.length === 0 && (scope === 'note' || scope === 'all') &&
+            noteFields !== undefined && noteFields.length === 0 ? (
+          <EmptyState
+            title="笔记内容范围为空"
+            description="当前显式没有选择任何笔记内容，因此不会回退成全选。请选择至少一类笔记内容后再搜索。"
+          />
         ) : visibleGroups.length === 0 && offlineMode ? (
           <EmptyState
             title={offlineMeta && offlineMeta.cachedNotes > 0

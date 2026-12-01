@@ -341,6 +341,51 @@ describe('GlobalSearchPage', () => {
     expect(screen.getByText('正在同步')).toBeTruthy()
   })
 
+  it('toggles the six note content fields, sends them, and keeps them on return', async () => {
+    searchApiMock.query.mockResolvedValue(response([
+      group('note', '笔记', [result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`)], 1),
+      group('task', '任务', []),
+      group('event', '日程', []),
+    ]))
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note&noteFields=title')
+
+    expect(await screen.findByText('研究笔记')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '标题' }).getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByRole('button', { name: '正文' }).getAttribute('aria-pressed')).toBe('false')
+    expect(searchApiMock.query).toHaveBeenCalledWith(
+      expect.objectContaining({ noteFields: ['title'] }),
+      expect.anything(),
+    )
+    expect(screen.getByRole('link', { name: /研究笔记/ }).getAttribute('href'))
+      .toContain('noteFields=title')
+
+    await userEvent.click(screen.getByRole('button', { name: '正文' }))
+    await waitFor(() => expect(screen.getByTestId('location').textContent)
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&scope=note&noteFields=title%2Cbody'))
+    expect(searchApiMock.query).toHaveBeenLastCalledWith(
+      expect.objectContaining({ noteFields: ['title', 'body'] }),
+      expect.anything(),
+    )
+  })
+
+  it('treats an explicit empty note-field scope as empty instead of all', async () => {
+    searchApiMock.query.mockResolvedValue(response([
+      group('note', '笔记', [], 0),
+      group('task', '任务', []),
+      group('event', '日程', []),
+    ]))
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note&noteFields=')
+
+    expect(await screen.findByText('笔记内容范围为空')).toBeTruthy()
+    expect(screen.queryByText('没有找到匹配内容')).toBeNull()
+    expect(searchApiMock.query).toHaveBeenCalledWith(
+      expect.objectContaining({ noteFields: [] }),
+      expect.anything(),
+    )
+  })
+
   it('keeps healthy domains visible when one domain fails and retries only that domain', async () => {
     const failed = response([
       group('note', '笔记', [result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`)]),

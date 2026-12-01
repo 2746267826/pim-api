@@ -72,6 +72,14 @@ describe('local note search cache', () => {
     expect(buildLocalNoteSearch(OTHER_SCOPE, params('方法')).totalCount).toBe(0)
   })
 
+  it('honours the selected note fields and treats an explicit empty scope as empty', () => {
+    cacheNote()
+
+    expect(buildLocalNoteSearch(SCOPE, params('方法', { noteFields: ['title'] })).totalCount).toBe(0)
+    expect(buildLocalNoteSearch(SCOPE, params('研究', { noteFields: ['title'] })).totalCount).toBe(1)
+    expect(buildLocalNoteSearch(SCOPE, params('研究', { noteFields: [] })).totalCount).toBe(0)
+  })
+
   it('allows all terms to match across blocks of the same note only', () => {
     cacheNote('note-1', 'alpha 只在第一段', { title: '甲' })
     cacheNoteContent(SCOPE, {
