@@ -389,6 +389,7 @@ jobs:
             ${{ runner.temp }}/note-v1-ledger-restart.json
             ${{ runner.temp }}/note-v1-ledger-prepare.log
             ${{ runner.temp }}/note-v1-ledger-verify.log
+            ${{ runner.temp }}/note-v1-ledger-process.json
             ${{ runner.temp }}/seed-manifest.json
           retention-days: 14
           if-no-files-found: warn

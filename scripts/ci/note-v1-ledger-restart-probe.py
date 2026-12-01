@@ -179,6 +179,7 @@ def walk_list(token, sort, page_size=3):
     """按真实 nextCursor 续读到显式 null，并逐页核对字段存在性。"""
     pages = []
     ordered = []
+    totals = set()
     cursor = None
     seen = set()
     for index in range(40):
@@ -193,19 +194,31 @@ def walk_list(token, sort, page_size=3):
         present = "nextCursor" in body
         next_cursor = body.get("nextCursor")
         ids = [row.get("noteId") for row in body.get("items") or []]
+        server_total = body.get("total")
+        if isinstance(server_total, int):
+            totals.add(server_total)
         pages.append({
             "page": index + 1,
             "request": {key: value for key, value in params.items()},
             "status": status,
             "returned": len(ids),
             "noteIds": ids,
+            "serverTotal": server_total,
             "nextCursorPresent": present,
             "nextCursor": next_cursor,
         })
+        require(len(ids) == len(set(ids)), f"列表续读 {sort} 第 {index + 1} 页内出现重复 noteId")
         ordered.extend(ids)
         require(present, f"列表续读 {sort} 第 {index + 1} 页未返回 nextCursor 字段")
         if next_cursor is None:
+            require(len(ordered) == len(set(ordered)),
+                    f"列表续读 {sort} 跨页出现重复 noteId")
+            require(len(totals) <= 1, f"列表续读 {sort} 的 total 在页间变化：{sorted(totals)}")
+            if totals:
+                require(len(ordered) == next(iter(totals)),
+                        f"列表续读 {sort} 行数 {len(ordered)} 与服务端 total {next(iter(totals))} 不一致")
             return {"sort": sort, "pages": pages, "orderedNoteIds": ordered,
+                    "unique": True, "serverTotal": next(iter(totals)) if totals else None,
                     "complete": True, "lastPageExplicitNull": True}
         require(isinstance(next_cursor, str) and next_cursor not in seen,
                 f"列表续读 {sort} 出现重复或非法游标：{next_cursor!r}")
@@ -230,6 +243,7 @@ def search_page(token, query, page, revision=None, page_size=2):
         "request": params,
         "revision": body.get("resultSetRevision"),
         "totalPages": body.get("totalPages"),
+        "totalCount": body.get("totalCount"),
         "noteFields": body.get("noteFields"),
         "ids": [item.get("id") for item in body.get("items") or []],
         "items": [{
@@ -247,18 +261,31 @@ def walk_search(token, query="梯度"):
     require(isinstance(first["totalPages"], int) and first["totalPages"] >= 1,
             f"搜索 totalPages 非法：{first['totalPages']!r}")
     pages = [first]
+    totals = set()
+    if isinstance(first["totalCount"], int):
+        totals.add(first["totalCount"])
     for page_number in range(2, first["totalPages"] + 1):
         page = search_page(token, query, page_number, revision=first["revision"])
         require(page["revision"] == first["revision"],
                 f"搜索第 {page_number} 页 resultSetRevision 变化："
                 f"{first['revision']} -> {page['revision']}")
+        if isinstance(page["totalCount"], int):
+            totals.add(page["totalCount"])
         pages.append(page)
+    ordered = [note_id for page in pages for note_id in page["ids"]]
+    require(len(ordered) == len(set(ordered)), "搜索续读跨页出现重复 noteId")
+    require(len(totals) <= 1, f"搜索续读的 totalCount 在页间变化：{sorted(totals)}")
+    if totals:
+        require(len(ordered) == next(iter(totals)),
+                f"搜索续读行数 {len(ordered)} 与服务端 totalCount {next(iter(totals))} 不一致")
     return {
         "query": query,
         "revision": first["revision"],
         "totalPages": first["totalPages"],
+        "totalCount": next(iter(totals)) if totals else None,
         "pages": pages,
-        "orderedNoteIds": [note_id for page in pages for note_id in page["ids"]],
+        "orderedNoteIds": ordered,
+        "unique": True,
         "complete": True,
     }
 
@@ -315,6 +342,10 @@ def ledger_shape(document):
 def read_snapshot(token):
     edited = read_list(token, "recent_edited")
     created = read_list(token, "recent_created")
+    require(isinstance(edited.get("total"), int) and edited["total"] == len(edited["items"]),
+            f"最近编辑列表总数 {edited.get('total')} 超过单页快照 {len(edited['items'])}")
+    require(isinstance(created.get("total"), int) and created["total"] == len(created["items"]),
+            f"最近创建列表总数 {created.get('total')} 超过单页快照 {len(created['items'])}")
     items = list_items(edited)
     currents = [read_current(token, row["noteId"]) for row in items]
     return {
@@ -326,6 +357,27 @@ def read_snapshot(token):
             "search": walk_search(token, "梯度"),
         },
     }
+
+
+def current_version_mismatches(snapshot):
+    rows = list_items(snapshot["list"]["recent_edited"])
+    currents = {item["noteId"]: item for item in snapshot["current"]}
+    mismatches = []
+    for row in rows:
+        item = currents.get(row["noteId"])
+        if not item:
+            mismatches.append({"noteId": row["noteId"], "error": "missing /current read"})
+            continue
+        if item.get("status") != 200:
+            mismatches.append({"noteId": row["noteId"], "error": item.get("error")})
+            continue
+        if item.get("versionId") != row.get("currentVersionId"):
+            mismatches.append({
+                "noteId": row["noteId"],
+                "listCurrentVersionId": row.get("currentVersionId"),
+                "currentReadVersionId": item.get("versionId"),
+            })
+    return mismatches
 
 
 def per_note_status(snapshot):
@@ -367,22 +419,17 @@ def resumed_edit_clock(snapshot):
     }
 
 
-def source_gaps(snapshot):
+def recording_state_not_verified(snapshot):
     row = next((item for item in list_items(snapshot["list"]["recent_edited"])
                 if (item.get("audio") or {}).get("recordingCount", 0) > 0), None)
-    if not row:
-        return [{
-            "name": "公共来源没有可读的录音记录",
-            "observed": "列表没有 recordingCount>0 的笔记",
-        }]
-    return [{
-        "name": "公共笔记来源未暴露录音进行中/暂停状态",
-        "observedFields": sorted((row.get("audio") or {}).keys()),
-        "noteId": row["noteId"],
-        "detail": "列表 audio 只含 recordingCount/totalSamples/sampleRate/"
-                  "totalDurationMilliseconds；实际录制/暂停状态仍只在客户端本机，"
-                  "公共来源没有字段可读。",
-    }]
+    fields = sorted((row.get("audio") or {}).keys()) if row else []
+    return {
+        "name": "录音进行中/暂停状态的公共来源",
+        "status": "NOT_VERIFIED",
+        "observedAudioFields": fields,
+        "detail": "公共列表与 /current 没有 recordingState、paused 或 isRecording 字段；"
+                  "实际录制/暂停状态只在客户端本机，本探针不能把缺失字段当作通过。",
+    }
 
 
 def write_evidence(payload):
@@ -444,7 +491,11 @@ def prepare():
         "preRestart": before,
         "perNoteStatus": per_note_status(before),
         "resumedEditClock": resumed_edit_clock(before),
-        "sourceGaps": source_gaps(before),
+        "currentReadFailures": [
+            item for item in before["current"] if item.get("status") != 200
+        ],
+        "currentVersionMismatches": current_version_mismatches(before),
+        "notVerified": [recording_state_not_verified(before)],
         "readFailureCoverage": {
             "listStorageFailure": "由 scripts/ci/api-acceptance.py [K] A10-01 在真实隔离存储上"
                                    "注入坏账本，覆盖 503/50301、关联编号、同一请求重试和恢复后原顺序。",
@@ -478,6 +529,16 @@ def prepare():
           and all(item["status"] == 200 for item in before["current"]),
           f"notes={len(before['list']['recent_edited']['items'])} "
           f"current={[(item['noteId'], item['status']) for item in before['current']]}")
+    mismatches = current_version_mismatches(before)
+    check("v1 准备：列表 currentVersionId 与逐篇 /current 精确一致",
+          not mismatches, api.brief(mismatches, 480))
+    check("v1 准备：无录音为 recordingCount=0，读取失败单独留证",
+          not evidence["currentReadFailures"]
+          and all(row["audio"]["recordingCount"] is not None
+                  for row in before["list"]["recent_edited"]["items"]),
+          f"readFailures={api.brief(evidence['currentReadFailures'], 300)} "
+          f"noRecording={len(evidence['readFailureCoverage']['noRecordingNoteIds'])} "
+          f"withRecording={len(evidence['readFailureCoverage']['withRecordingNoteIds'])}")
     check("v1 准备：列表两序续读至显式 null，搜索按 resultSetRevision 续读",
           before["continuation"]["recent_edited"]["lastPageExplicitNull"]
           and before["continuation"]["recent_created"]["lastPageExplicitNull"]
@@ -620,6 +681,10 @@ def verify():
     after = read_snapshot(token)
     evidence["afterRestart"] = after
     evidence["afterRestart"]["perNoteStatus"] = per_note_status(after)
+    evidence["afterRestart"]["currentReadFailures"] = [
+        item for item in after["current"] if item.get("status") != 200
+    ]
+    evidence["afterRestart"]["currentVersionMismatches"] = current_version_mismatches(after)
     evidence["afterRestart"]["ledger"] = {}
 
     ledger_path = Path(evidence["ledgerPath"])
@@ -632,6 +697,9 @@ def verify():
     }
 
     compare_snapshots(evidence["preRestart"], after)
+    check("真实重启后列表 currentVersionId 仍与逐篇 /current 精确一致",
+          not evidence["afterRestart"]["currentVersionMismatches"],
+          api.brief(evidence["afterRestart"]["currentVersionMismatches"], 480))
 
     versions = ledger_after.get("versions") or {}
     heads = ledger_after.get("heads") or {}
@@ -675,9 +743,7 @@ def verify():
           evidence.get("resumedEditClock") == resumed_edit_clock(after)
           and evidence.get("resumedEditClock", {}).get("status") == "unresolved",
           api.brief(evidence.get("resumedEditClock"), 300))
-    check("录音进行中/暂停的公共来源缺口保持单列",
-          bool(evidence.get("sourceGaps")),
-          api.brief(evidence.get("sourceGaps"), 300))
+    print("  NOT-VERIFIED 录音进行中/暂停状态没有公共 API 字段，保留为缺口")
 
     process = verify_process(evidence)
     evidence["process"] = process
@@ -685,6 +751,7 @@ def verify():
         "passed": PASSED,
         "failed": list(FAILED),
         "checks": CHECKS,
+        "notVerified": evidence.get("notVerified") or [],
     }
     write_evidence(evidence)
     print(f"  VERIFIED passed={PASSED} failed={len(FAILED)}")
