@@ -31,6 +31,12 @@ EDITED = api.utc_ms(2026, 11, 20)
 PACKAGED = api.utc_ms(2026, 11, 22)
 
 
+def upload_identity(upload):
+    return {key: upload[key] for key in (
+        "noteId", "versionId", "currentVersionId", "isCurrent", "phase", "createdAt",
+    )}
+
+
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
@@ -99,8 +105,7 @@ def read_note(token, note_id, query):
     current = request("GET", f"/api/v1/native-notes/{note_id}/current", token)
     source = json.loads(current["inputJson"])
     return {
-        "upload": {key: current["upload"][key] for key in
-                   ("noteId", "versionId", "currentVersionId", "isCurrent", "phase", "createdAt")},
+        "upload": upload_identity(current["upload"]),
         "revision": source["note"]["revision"],
         "packageCreatedAt": source["createdAtMillis"],
         "inputSha256": api.sha256_hex(current["inputJson"].encode()),
@@ -111,23 +116,27 @@ def read_note(token, note_id, query):
 
 def check_note(observed, package, stage):
     version_id = package["versionId"]
+    source = json.loads(package["inputJson"])
+    note = source["note"]
     upload = observed["upload"]
     require(upload["noteId"] == package["noteId"] and
             upload["versionId"] == upload["currentVersionId"] == version_id and
             upload["isCurrent"] and upload["phase"] == "Uploaded",
             f"{stage}: /current did not return the frozen version")
-    require(observed["revision"] == 1 and observed["packageCreatedAt"] == PACKAGED and
+    require(observed["revision"] == note["revision"] and
+            observed["packageCreatedAt"] == source["createdAtMillis"] and
             observed["inputSha256"] == api.sha256_hex(package["inputJson"].encode()) and
             observed["manifestSha256"] == api.sha256_hex(package["manifestJson"].encode()),
             f"{stage}: frozen revision or digests differ")
-    require(datetime.fromisoformat(upload["createdAt"]).timestamp() * 1000 > PACKAGED,
+    require(datetime.fromisoformat(upload["createdAt"]).timestamp() * 1000 > source["createdAtMillis"],
             f"{stage}: service acceptance must be later than the offline package")
     rows = [(row, "lastModifiedAt") for row in observed["clocks"]["list"].values()]
     rows.append((observed["clocks"]["search"], "updatedAt"))
     for row, field in rows:
         require(row["status"] == 200 and row["noteId"] == package["noteId"] and
                 row.get("currentVersionId", version_id) == version_id and
-                api.same_instant(row["createdAt"], CREATED) and api.same_instant(row[field], EDITED),
+                api.same_instant(row["createdAt"], note["createdAtMillis"]) and
+                api.same_instant(row[field], note["updatedAtMillis"]),
                 f"{stage}: {field} readback differs: {row}")
 
 
@@ -234,14 +243,47 @@ def publish_with_resume(token, package, evidence):
     require(any(receipt["fileIndex"] == audio[0]["index"] and receipt["partIndex"] == 1
                 for receipt in remaining), "Resume did not upload the missing audio part")
     completed = request("POST", f"{version_path}/complete", token)
-    evidence["completed"] = {key: completed[key] for key in (
-        "noteId", "versionId", "currentVersionId", "isCurrent", "phase", "createdAt",
-    )}
+    evidence["completed"] = upload_identity(completed)
     require(completed["noteId"] == note_id and
             completed["versionId"] == completed["currentVersionId"] == version_id and
             completed["phase"] == "Uploaded" and completed["isCurrent"] and
             completed["createdAt"] == started["createdAt"],
             "Completed resume did not publish the same version and acceptance time")
+
+
+def exercise_late_receipt(token, evidence):
+    note_id = str(uuid.uuid4())
+    block_id = str(uuid.uuid4())
+    marker = uuid.uuid4().hex[:12]
+    note = {"schemaVersion": 1, "id": note_id, "title": "e139 完成回执",
+            "createdAtMillis": CREATED}
+    base_version = None
+    for revision, edited_at, packaged_at in (
+        (1, EDITED, PACKAGED),
+        (2, api.utc_ms(2026, 11, 23), api.utc_ms(2026, 11, 24)),
+    ):
+        query = f"e139rev{revision}{marker}"
+        draft = dict(note, revision=revision, updatedAtMillis=edited_at,
+                     blocks=[{"id": block_id, "kind": "markdown", "text": query}])
+        package = api.build_note_version(note_id, draft, [], revision, packaged_at,
+                                         base_version_id=base_version)
+        status, payload, failed_at = api.publish_note_version(token, package)
+        require(status == 200, f"Revision {revision} upload {failed_at} {response_error(status, payload, {})}")
+        receipt = upload_identity(api.data_of(payload))
+        current = read_note(token, note_id, query)
+        evidence[f"revision{revision}"] = {"receipt": receipt, "current": current}
+        check_note(current, package, f"Revision {revision} publication")
+        require(receipt == current["upload"], f"Revision {revision} receipt and readback differ")
+        base_version = package["versionId"]
+
+    first = evidence["revision1"]["receipt"]
+    path = f"{VERSIONS}/{first['versionId']}/complete"
+    repeated = evidence["repeatedOldComplete"] = upload_identity(request("POST", path, token))
+    require(repeated == dict(first, currentVersionId=base_version, isCurrent=False),
+            "Completing the old revision again did not preserve the newer publication")
+    evidence["currentAfterOldComplete"] = read_note(token, note_id, query)
+    require(evidence["currentAfterOldComplete"] == evidence["revision2"]["current"],
+            "A repeated old completion changed the current body, list, or search readback")
 
 
 def read_transcript_source(token, done, search_hit, query):
@@ -414,6 +456,8 @@ def main():
                         evidence["failures"].append(f"{name}: {error}")
                         if upstream.poll() is None:
                             case["lastModelCalls"] = read_upstream("/__calls")
+                exercise_late_receipt(token, evidence["cases"].setdefault("lateReceipt", {}))
+                print("UPLOAD OK late receipt after publishing a newer revision", flush=True)
             finally:
                 upstream.terminate()
                 try:
