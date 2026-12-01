@@ -151,6 +151,8 @@ public sealed class AiUsageLimitTests
         Assert.Equal(AiUsageLimitStatuses.Reached, usage.TokenStatus);
         Assert.Equal(AiUsageLimitStatuses.Unknown, usage.CostStatus);
         Assert.Equal(AiUsageLimitStatuses.Reached, usage.Status);
+        Assert.Equal(0m, usage.EstimatedCost);
+        Assert.Equal(1, usage.CostUnknownRequestCount);
 
         var allowed = await service.TryBeginAsync(connection.Id, "after-reached", "task",
             TimeSpan.FromMinutes(1), default);

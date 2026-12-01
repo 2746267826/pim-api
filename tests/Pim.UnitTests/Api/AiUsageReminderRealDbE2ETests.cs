@@ -47,6 +47,7 @@ public sealed class AiUsageReminderRealDbE2ETests
 
         var connection = await Data<AiProviderConnectionDto>(await admin.PostAsJsonAsync(
             "/api/v1/ai/connections", new SaveAiProviderConnectionRequest("J09 合成连接")));
+        Assert.False(connection.Limit.Enabled);
         Assert.Equal(AiUsageCostBases.Default, connection.Limit.CostBasis);
         var rule = await Data<AiUsageLimitRuleDto>(await admin.PutAsJsonAsync(
             $"/api/v1/ai/connections/{connection.Id}/usage-limit",
