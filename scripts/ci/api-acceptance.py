@@ -3077,6 +3077,11 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
             f"缺少可注入的隔离存储（PIM_NOTES_STORAGE_ROOT={storage_root!r}，"
             f"ledger 存在={os.path.isfile(ledger_path) if ledger_path else False}）")
     else:
+        list_path = "/api/v1/native-notes?offset=0&limit=20"
+        list_before_status, list_before_payload = call("GET", list_path, token=admin_token)
+        list_before = data_of(list_before_payload)
+        list_before_rows = (list_before.get("items") or []) if isinstance(list_before, dict) else []
+        list_before_ids = [row.get("noteId") for row in list_before_rows]
         with open(ledger_path, "rb") as handle:
             original = handle.read()
         try:
@@ -3105,14 +3110,46 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
             else:
                 gap("A04-11 隔离日志读回", "运行日志路径可读",
                     f"PIM_ACCEPTANCE_API_LOG={api_log!r}")
-            status, broken_list = call("GET", "/api/v1/native-notes?offset=0&limit=20",
-                                       token=admin_token)
-            gap("A10-01 列表读取失败的具体原因与就地重试",
-                "失败时给具体原因并可原地重试",
-                f"status={status} body={brief(broken_list, 200)}")
+            list_status, list_envelope, list_headers = call_full("GET", list_path, token=admin_token)
+            list_error = list_envelope if isinstance(list_envelope, dict) else {}
+            list_correlation_id = next((value for key, value in list_headers.items()
+                                        if key.lower() == "x-correlation-id"), "")
+            list_failure = {
+                "status": list_status,
+                "code": list_error.get("code"),
+                "message": list_error.get("message"),
+                "correlationId": list_correlation_id,
+            }
+            EVIDENCE["listReadFailure"] = list_failure
+            check("A10-01 真实列表读取失败给出存储记录错误与关联编号",
+                  list_status == 503 and list_failure["code"] == 50301
+                  and "存储记录格式无效" in (list_failure["message"] or "")
+                  and bool(list_correlation_id),
+                  brief(list_failure, 300))
         finally:
             with open(ledger_path, "wb") as handle:
                 handle.write(original)
+        list_retry_status, list_retry_payload = call("GET", list_path, token=admin_token)
+        list_retry = data_of(list_retry_payload)
+        list_retry_rows = (list_retry.get("items") or []) if isinstance(list_retry, dict) else []
+        list_retry_ids = [row.get("noteId") for row in list_retry_rows]
+        list_failure["retryStatus"] = list_retry_status
+        list_failure["retryNoteIds"] = list_retry_ids
+        check("A10-01 恢复存储后按原请求重试，读回原列表身份与顺序",
+              list_before_status == list_retry_status == 200 and bool(list_before_ids)
+              and list_retry_ids == list_before_ids
+              and list_retry.get("total") == list_before.get("total"),
+              f"before={list_before_status}:{list_before_ids} "
+              f"retry={list_retry_status}:{list_retry_ids}")
+        list_failure_logged = False
+        if list_correlation_id and api_log and os.path.isfile(api_log):
+            with open(api_log, "r", encoding="utf-8", errors="replace") as handle:
+                list_failure_logged = any(
+                    "Native note list storage read failed" in line and list_correlation_id in line
+                    for line in handle)
+        list_failure["failureLogAfterRetry"] = list_failure_logged
+        check("A10-01 列表重试成功后仍可按原关联编号查到存储读取错误",
+              list_failure_logged, f"correlationId={list_correlation_id}")
         status, recovered, _ = search_notes(admin_token, "梯度")
         check("A04-11/A04-10 恢复后重试成功且结果集与失败前一致",
               status == 200

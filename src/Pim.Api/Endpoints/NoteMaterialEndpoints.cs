@@ -1,5 +1,7 @@
+using System.Text.Json;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
+using Pim.Api.Infrastructure;
 using Pim.Core.Common;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
@@ -16,15 +18,32 @@ public static class NoteMaterialEndpoints
         group.MapGet("/upload-limits", (NoteMaterialUploadStore store) => Results.Ok(ApiResponse<NoteMaterialUploadLimitsDto>.Ok(store.Limits)))
             .Produces<ApiResponse<NoteMaterialUploadLimitsDto>>().Produces(401);
         group.MapGet("", async (NoteMaterialUploadStore store, NoteProcessingService processing,
-            ICurrentUserService user, CancellationToken ct,
+            ICurrentUserService user, HttpContext context, ILoggerFactory loggerFactory, CancellationToken ct,
             int offset = 0, int limit = 20, string? sort = null, string? cursor = null) =>
-            Results.Ok(ApiResponse<NativeNotePageDto>.Ok(await store.ListNativeNotesAsync(
-                UserId(user), offset, limit, ParseSort(sort), cursor,
-                processing.GetNativeNoteListSummaryAsync, ct))))
+        {
+            try
+            {
+                var page = await store.ListNativeNotesAsync(
+                    UserId(user), offset, limit, ParseSort(sort), cursor,
+                    processing.GetNativeNoteListSummaryAsync, ct);
+                return Results.Ok(ApiResponse<NativeNotePageDto>.Ok(page));
+            }
+            catch (Exception error) when (error is JsonException or InvalidDataException
+                or IOException or UnauthorizedAccessException)
+            {
+                var correlationId = context.Items[CorrelationIdMiddleware.HeaderName]?.ToString();
+                loggerFactory.CreateLogger(nameof(NoteMaterialEndpoints)).LogError(
+                    "Native note list storage read failed ({FailureType}) with correlation id {CorrelationId}",
+                    error.GetType().Name, correlationId);
+                throw new DomainException(50301, error is JsonException or InvalidDataException
+                    ? "笔记列表的存储记录格式无效，请稍后重试"
+                    : "暂时无法读取笔记列表的存储记录，请稍后重试");
+            }
+        })
             .Produces<ApiResponse<NativeNotePageDto>>().Produces(400).Produces(401)
             // 游标绑定签发时的可见集合指纹；集合或当前版本变化时返回 409/40901，
             // 提示从第一页重新开始。形状/账号/排序/offset 组合错误仍是 400/40001。
-            .Produces<ApiResponse<string>>(409);
+            .Produces<ApiResponse<string>>(409).Produces<ApiResponse<string>>(503);
         group.MapGet("/{noteId:guid}/current", async (Guid noteId, NoteMaterialUploadStore store,
             ICurrentUserService user, CancellationToken ct) =>
             Results.Ok(ApiResponse<NoteMaterialVersionDto>.Ok(await store.GetCurrentAsync(UserId(user), noteId, ct))))
