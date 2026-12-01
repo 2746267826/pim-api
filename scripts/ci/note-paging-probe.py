@@ -478,9 +478,11 @@ def main():
         while True:
             status, body = page(bing_token, 0, limit, sort=sort, cursor=cursor)
             chunk = rows_of(body, start=len(rows) + 1)
-            page_cursor = body.get("nextCursor")
+            has_field = "nextCursor" in body
+            page_cursor = body.get("nextCursor") if has_field else None
             pages.append({"offset": body.get("offset"), "noteIds": ids(chunk),
-                          "rows": chunk, "nextCursor": page_cursor, "status": status})
+                          "rows": chunk, "nextCursor": page_cursor,
+                          "hasNextCursorField": has_field, "status": status})
             if status != 200:
                 return rows, pages, first_cursor, cursor, status
             if cursor is None:
@@ -489,25 +491,33 @@ def main():
             cursor = page_cursor
             if cursor is None or len(pages) > len(notes) + 4:
                 break
+        # 末页结束必须来自显式字段值 null，而不是字段缺失被 get 当成 null。
+        check(f"重开轮次每页显式带 nextCursor 字段（limit={limit}）",
+              all(page["hasNextCursorField"] for page in pages),
+              f"pages={[page['hasNextCursorField'] for page in pages]}")
         return rows, pages, first_cursor, cursor, status
 
-    def expect_restart(label, cursor_value):
+    def expect_restart(label, cursor_value, limit=2):
         """旧游标必须收到 409/40901 的明确重开提示（含消息与诊断号）。"""
-        status, body = page(bing_token, 0, 2, sort="recent_edited", cursor=cursor_value)
+        status, body = page(bing_token, 0, limit, sort="recent_edited", cursor=cursor_value)
         code = (body or {}).get("code")
         message = str((body or {}).get("message") or "")
         correlation = (body or {}).get("correlationId")
         log_path = os.environ.get("PIM_ACCEPTANCE_API_LOG", "").strip()
+        log_readable = bool(log_path) and os.path.isfile(log_path) and os.access(log_path, os.R_OK)
         log_hit = None
-        if correlation and log_path and os.path.isfile(log_path):
+        if correlation and log_readable:
             with open(log_path, encoding="utf-8", errors="replace") as handle:
                 log_hit = correlation in handle.read()
         check(f"{label} HTTP 409 / 40901 明确重开",
               status == 409 and code == 40901 and "从第一页重新开始" in message,
               f"status={status} code={code} message={message!r} correlationId={correlation}")
-        if log_hit is not None:
-            check(f"{label} 关联编号可按隔离日志回查",
-                  log_hit, f"correlationId={correlation} log={os.path.basename(log_path)}")
+        # 关联号、日志可读与命中都硬断言：诊断链断了就不能只凭 409 判过。
+        check(f"{label} 409 关联编号非空", bool(correlation),
+              f"correlationId={correlation!r} body={body}")
+        check(f"{label} 隔离日志文件可读", log_readable, f"path={log_path!r}")
+        check(f"{label} 关联编号可按隔离日志回查", bool(log_hit),
+              f"correlationId={correlation!r} log={os.path.basename(log_path) if log_path else None}")
         return {"status": status, "code": code, "message": message,
                 "correlationId": correlation, "logHit": log_hit, "cursor": cursor_value}
 
@@ -565,10 +575,28 @@ def main():
               fwd_status == 200 and fwd_end is None,
               f"nextCursor={fwd_end!r} pages={len(fwd_pages)}")
 
-        # 后移反例：用前移轮次首页重新签发的游标，再让 A 的正文真实改变但走旧形状
-        # 省略 updatedAtMillis。A 的编辑时间转为未知、排序键回落到创建时刻，集合指纹
-        # 因当前版本变化而失效：该游标同样必须 409/40901 明确重开。
         a = by_name["A"]
+        # 先把「已读跨过游标后移」造出来：用 limit=3 取前移后的新首页 [D,C,A]，
+        # 记录 A 在该页的身份与该页游标；此时 A 已经读过，下一轮才是真正已读行后移。
+        read3_status, read3_body = page(bing_token, 0, 3, sort="recent_edited")
+        read3_rows = rows_of(read3_body)
+        read3_a = next((row for row in read3_rows if row["noteId"] == a["noteId"]), None)
+        has_read3_cursor = "nextCursor" in read3_body
+        read3_cursor = read3_body.get("nextCursor") if has_read3_cursor else None
+        EVIDENCE["pages"]["forwardRead3"] = {
+            "status": read3_status, "rows": read3_rows, "nextCursor": read3_cursor,
+            "hasNextCursor": has_read3_cursor,
+        }
+        check("前移后 limit=3 新首页为 [D,C,A]，A 已读且显式带续读游标",
+              read3_status == 200
+              and titles(read3_rows) == [d["title"], c["title"], a["title"]]
+              and read3_a is not None and read3_a["versionId"] == a["versionId"]
+              and has_read3_cursor and bool(read3_cursor),
+              f"rows={titles(read3_rows)} a={read3_a} hasField={has_read3_cursor} "
+              f"nextCursor={read3_cursor!r}")
+
+        # 后移反例：A 已读后正文真实改变但走旧形状省略 updatedAtMillis。编辑时间转为未知、
+        # 排序键回落到创建时刻，集合指纹因当前版本变化而失效：该游标必须 409/40901 明确重开。
         backward_version = uuid.uuid4()
         backward_status, backward_payload = upload_note(
             bing_token, uuid.UUID(a["noteId"]), backward_version, uuid.UUID(a["versionId"]),
@@ -586,9 +614,9 @@ def main():
               unknown_row is not None and unknown_row["lastModifiedAt"] is None,
               f"row={unknown_row}")
         EVIDENCE["pages"]["backwardRestart"] = expect_restart(
-            "页间后移后的前移轮次首页游标", fwd_cursor)
+            "页间后移后的已读 limit=3 首页游标", read3_cursor, limit=3)
 
-        back_rows, back_pages, back_cursor, back_end, back_status = walk_from_first()
+        back_rows, back_pages, back_cursor, back_end, back_status = walk_from_first(limit=3)
         expected_backward = ([d["title"], c["title"], by_name["B"]["title"]]
                              + tie_titles + [a["title"]])
         EVIDENCE["pages"]["backwardRound"] = {

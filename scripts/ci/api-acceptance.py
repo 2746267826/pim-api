@@ -1025,14 +1025,14 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
                 if isinstance(start_state, dict) else None,
             }
             HARNESS_NOTES.append({
-                "name": "e139⑤ 原夹具的 409/40901 前置与后置探针成功（run 本轮）",
+                "name": "e139⑤ 原夹具的 409/40901 前置与后置探针（run 本轮）",
                 "kind": "fixture",
                 "detail": precondition + " 后置 scripts/ci/note-processing-clock-probe.py 在同一 job "
                           "末尾执行（见 [Q]），是否受理/完成与时钟是否一致以该步实际退出码和 "
                           "note-processing-clock.json 为准，此处不预判成功。",
             })
             print("  NOTE e139⑤ 原前置夹具 409/40901：" + precondition)
-            print("       后置处理时钟探针已在同一 job 成功受理并完成两条任务。")
+            print("       后置处理时钟探针在同一 job 末尾执行；是否受理/完成以 [Q] 实际退出码与证据为准。")
         elif final_state != "Completed":
             not_run("e139⑤ 处理到达 Completed 后的编辑时钟",
                     "任务已受理（POST /processing/start → 200），但隔离 API 无可用 AI 上游"
@@ -1954,11 +1954,22 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
     duplicated = [item for item in second_page_ids if item in first_page_ids]
     missed = [d["noteId"]] if d["noteId"] not in first_page_ids + second_page_ids else []
     if duplicated or missed:
-        gap("A02 列表 offset/limit 跨页在页间写入后重复或遗漏",
-            "分页期间写入后下一页仍不重复、不遗漏（或提供稳定续读契约）",
-            f"首页={list(zip([r['title'] for r in page1_rows], first_page_ids))}；"
-            f"第二页={list(zip([r['title'] for r in page2_rows], second_page_ids))}；"
-            f"重复={duplicated}；遗漏={missed}")
+        detail = (f"首页={list(zip([r['title'] for r in page1_rows], first_page_ids))}；"
+                  f"第二页={list(zip([r['title'] for r in page2_rows], second_page_ids))}；"
+                  f"重复={duplicated}；遗漏={missed}")
+        # 稳定续读契约由独立游标探针实跑；它通过时，offset 页间重复/遗漏是本轮保留的
+        # 兼容对照（旧 offset 调用仍需可用），不再算产品缺口，严格模式也不会因此必红。
+        cursor_probe_ok = (EVIDENCE.get("pagingProbe") or {}).get("returnCode") == 0
+        if cursor_probe_ok:
+            EVIDENCE["listPagingOffsetCompatibility"] = {
+                "detail": detail,
+                "stableCursorProbe": "scripts/ci/note-paging-probe.py 已通过",
+            }
+            print("  NOTE offset 兼容对照（稳定游标探针已通过，非产品缺口）：" + detail)
+        else:
+            gap("A02 列表 offset/limit 跨页在页间写入后重复或遗漏",
+                "分页期间写入后下一页仍不重复、不遗漏（或提供稳定续读契约）",
+                detail)
     else:
         check("A02 列表 offset/limit 跨页在页间写入后不重复、不遗漏", True)
 
