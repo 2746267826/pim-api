@@ -1248,7 +1248,6 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
 
     credentials_path = os.environ.get("PIM_ACCEPTANCE_SEED_CREDENTIALS", "").strip()
     run_paging_probe(seed, credentials_path)
-    run_processing_clock_probe(credentials_path)
 
     print("\n[J] 全文搜索 A04（真实 /api/v1/search 笔记域）")
     status, result, _ = search_notes(admin_token, "梯度")
@@ -2972,6 +2971,10 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         "服务端可表达服务器/本地缓存/待同步/冲突待确认的来源状态",
         "契约 sourceState 为自由字符串；NoteSearchProvider 固定回 'server'，"
         "冲突只在列表 hasConflict 体现，搜索结果无冲突标记字段")
+
+    # 处理时钟探针放在笔记域其余断言之后：它会改空库的模型设置并在甲下另写两篇
+    # 合成笔记，所以上面所有列表、计数与夹具断言已经先跑完并留在原序。
+    run_processing_clock_probe(credentials_path)
 
     EVIDENCE["triage"] = TRIAGE
     EVIDENCE["harnessNotes"] = HARNESS_NOTES
