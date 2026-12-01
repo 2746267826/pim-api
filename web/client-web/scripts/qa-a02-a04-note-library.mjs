@@ -700,17 +700,45 @@ async function verifyListRecovery(token, notes) {
       await expectFailure(null, () => refresh.click(), '隔离注入：列表刷新暂不可用')
       assert.deepEqual(await listOrder(page), fullOrder, '刷新失败后应保留所有已载入的卡片')
       assert.deepEqual(await readingPosition(anchor), before, '刷新失败后应保留原卡的位置')
+      assert.equal(pages.length, 3, '原列表应完整加载三页，才能覆盖刷新重试的全部游标')
+      assert.equal(pages.at(-1).nextCursor, null, '原列表末页应显式返回 nextCursor:null')
       const refreshFrom = trace.reads.length
-      await listPage(null, () => retry.click())
-      await retry.waitFor({ state: 'hidden' })
-      assert.deepEqual(trace.reads.slice(refreshFrom).map(({ cursor }) => cursor),
-        [null, ...pages.slice(0, -1).map(({ nextCursor }) => nextCursor)],
-        '手动刷新重试应从首页重新读回所有已加载页，并在末页停止')
+      const refreshCursors = [null, ...pages.slice(0, -1).map(({ nextCursor }) => nextCursor)]
+      // 首屏响应后页面还会自动续读后续页；先注册三次真实响应监听，避免按钮隐藏时只读到两页。
+      const refreshResponses = refreshCursors.map((cursor) =>
+        page.waitForResponse((candidate) => {
+          const url = new URL(candidate.url())
+          return candidate.request().method() === 'GET'
+            && url.pathname === '/api/v1/native-notes'
+            && url.searchParams.get('cursor') === cursor
+            && url.searchParams.get('sort') === 'recent_edited'
+        }, { timeout: 25_000 }))
+      await retry.click()
+      const responses = await Promise.all(refreshResponses)
+      for (const [index, response] of responses.entries()) {
+        const url = new URL(response.url())
+        assert.equal(url.searchParams.get('offset'), '0', `刷新第 ${index + 1} 页应请求 offset=0`)
+        assert.equal(url.searchParams.get('limit'), '50', `刷新第 ${index + 1} 页应保留页大小`)
+        assert.equal(url.searchParams.get('cursor'), refreshCursors[index],
+          `刷新第 ${index + 1} 页应沿原游标读取`)
+        assert.equal(response.status(), 200, `刷新第 ${index + 1} 页应返回 HTTP 200`)
+        const data = dataOf(await response.json())
+        assert.ok(Object.hasOwn(data, 'nextCursor'), `刷新第 ${index + 1} 页应显式返回 nextCursor`)
+        assert.equal(data.nextCursor, pages[index].nextCursor,
+          `刷新第 ${index + 1} 页的 nextCursor 应沿原页面链`)
+        assert.deepEqual(data.items.map(({ noteId }) => noteId), pages[index].items.map(({ noteId }) => noteId),
+          `刷新第 ${index + 1} 页应读回原页完整行序`)
+      }
       await waitForCards(fullOrder)
+      await retry.waitFor({ state: 'hidden' })
+      const refreshReads = trace.reads.slice(refreshFrom)
+      assert.deepEqual(refreshReads.map(({ cursor }) => cursor), refreshCursors,
+        '手动刷新重试应从首页重新读回所有已加载页，并在末页停止')
+      assert.equal(refreshReads.length, 3, '手动刷新重试成功后不应额外请求下一页')
       assert.deepEqual(await readingPosition(anchor), before, '刷新重试成功后应保留原卡的位置')
       await page.screenshot({ path: resolve(out, '13-list-retry-restored.png'), fullPage: true })
       return { firstCursor: first.nextCursor, lastCursor: pages.at(-1).nextCursor,
-        total: fullOrder.length, originalPosition: before, order: fullOrder }
+        total: fullOrder.length, originalPosition: before, order: fullOrder, refreshCursors }
     })
 
     async function verifyRestart(fixture, previousVersionId, expectedRows, expectedOnFirstPage, updatedAtMillis) {
