@@ -55,6 +55,13 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
           options,
         )),
 
+    receipt: (versionId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiGet<components['schemas']['NoteMaterialReceiptDto']>(
+          `/api/v1/native-notes/versions/${encodeURIComponent(versionId)}/receipt`,
+          options,
+        )),
+
     versions: (noteId: string, signal?: AbortSignal) =>
       scoped(signal, (options) =>
         apiGet<NativeNoteUpload[]>(

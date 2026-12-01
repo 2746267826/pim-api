@@ -47,6 +47,51 @@ public sealed record NoteMaterialVersionDto(
     string InputJson,
     string ManifestJson);
 
+public sealed record NoteMaterialReceiptFileDto(
+    int Index,
+    string Path,
+    string Kind,
+    string Sha256,
+    long SizeBytes,
+    int PartCount,
+    int CompleteParts,
+    bool Complete);
+
+public sealed record NoteMaterialConflictReceiptDto(
+    Guid VersionId,
+    Guid? BaseVersionId,
+    DateTimeOffset SavedAt,
+    bool Readable,
+    string? InputSha256,
+    string? ManifestSha256,
+    int FileCount,
+    long TotalBytes);
+
+public sealed record NoteMaterialCleanupDto(
+    bool Eligible,
+    string State,
+    IReadOnlyList<string> RetainReasons);
+
+public sealed record NoteMaterialReceiptDto(
+    Guid NoteId,
+    Guid VersionId,
+    Guid? BaseVersionId,
+    Guid? CurrentVersionId,
+    string Phase,
+    bool Complete,
+    bool IsCurrent,
+    bool HasConflict,
+    DateTimeOffset SavedAt,
+    DateTimeOffset ExpiresAt,
+    DateTimeOffset VerifiedAt,
+    string InputSha256,
+    string ManifestSha256,
+    int FileCount,
+    long TotalBytes,
+    IReadOnlyList<NoteMaterialReceiptFileDto> Files,
+    IReadOnlyList<NoteMaterialConflictReceiptDto> Conflicts,
+    NoteMaterialCleanupDto Cleanup);
+
 public sealed record PromoteNoteMaterialVersionRequest(Guid? ExpectedCurrentVersionId);
 
 public sealed record CloneNoteMaterialVersionRequest(

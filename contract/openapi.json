@@ -19101,6 +19101,238 @@
         ],
         "type": "object"
       },
+      "NoteMaterialCleanupDto": {
+        "additionalProperties": false,
+        "properties": {
+          "eligible": {
+            "type": "boolean"
+          },
+          "retainReasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "eligible",
+          "retainReasons",
+          "state"
+        ],
+        "type": "object"
+      },
+      "NoteMaterialConflictReceiptDto": {
+        "additionalProperties": false,
+        "properties": {
+          "baseVersionId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "fileCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "inputSha256": {
+            "nullable": true,
+            "type": "string"
+          },
+          "manifestSha256": {
+            "nullable": true,
+            "type": "string"
+          },
+          "readable": {
+            "type": "boolean"
+          },
+          "savedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "totalBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "versionId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "fileCount",
+          "readable",
+          "savedAt",
+          "totalBytes",
+          "versionId"
+        ],
+        "type": "object"
+      },
+      "NoteMaterialReceiptDto": {
+        "additionalProperties": false,
+        "properties": {
+          "baseVersionId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "cleanup": {
+            "$ref": "#/components/schemas/NoteMaterialCleanupDto"
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "conflicts": {
+            "items": {
+              "$ref": "#/components/schemas/NoteMaterialConflictReceiptDto"
+            },
+            "type": "array"
+          },
+          "currentVersionId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "expiresAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "fileCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/NoteMaterialReceiptFileDto"
+            },
+            "type": "array"
+          },
+          "hasConflict": {
+            "type": "boolean"
+          },
+          "inputSha256": {
+            "type": "string"
+          },
+          "isCurrent": {
+            "type": "boolean"
+          },
+          "manifestSha256": {
+            "type": "string"
+          },
+          "noteId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "savedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "totalBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "verifiedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "versionId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "cleanup",
+          "complete",
+          "conflicts",
+          "expiresAt",
+          "fileCount",
+          "files",
+          "hasConflict",
+          "inputSha256",
+          "isCurrent",
+          "manifestSha256",
+          "noteId",
+          "phase",
+          "savedAt",
+          "totalBytes",
+          "verifiedAt",
+          "versionId"
+        ],
+        "type": "object"
+      },
+      "NoteMaterialReceiptDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NoteMaterialReceiptDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "NoteMaterialReceiptFileDto": {
+        "additionalProperties": false,
+        "properties": {
+          "complete": {
+            "type": "boolean"
+          },
+          "completeParts": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "index": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "partCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "sizeBytes": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "complete",
+          "completeParts",
+          "index",
+          "kind",
+          "partCount",
+          "path",
+          "sha256",
+          "sizeBytes"
+        ],
+        "type": "object"
+      },
       "NoteMaterialUploadDto": {
         "additionalProperties": false,
         "properties": {
@@ -48605,6 +48837,57 @@
               }
             },
             "description": "Conflict"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native notes"
+        ]
+      }
+    },
+    "/api/v1/native-notes/versions/{versionId}/receipt": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "versionId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteMaterialReceiptDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
           },
           "426": {
             "$ref": "#/components/responses/PimHttpsRequired"

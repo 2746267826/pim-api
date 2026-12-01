@@ -5,6 +5,7 @@ import { extractJsonValue, replaceJsonObjectProperties, splitJsonArrayValues } f
 export type NoteMaterialVersion = components['schemas']['NoteMaterialVersionDto']
 export type NoteMaterialUpload = components['schemas']['NoteMaterialUploadDto']
 export type NoteMaterialUploadFile = components['schemas']['NoteMaterialUploadFileDto']
+export type NoteMaterialReceipt = components['schemas']['NoteMaterialReceiptDto']
 
 export type SupportedPhotoMime = 'image/jpeg' | 'image/png' | 'image/webp'
 

@@ -12,6 +12,7 @@ import {
   type MaterialDraftBlock,
   type NoteMaterialVersion,
   type NoteMaterialUpload,
+  type NoteMaterialReceipt,
   type ParsedNoteMaterial,
   type SupportedPhotoMime,
 } from './material-model'
@@ -37,7 +38,6 @@ import {
   isUsableNoteDraftScope,
   listNoteDrafts,
   loadNoteDraft,
-  markNoteDraftDiscarded,
   noteDraftDiscardEpoch,
   preserveAndClearNoteDraft,
   restoreStoredBlocks,
@@ -51,6 +51,8 @@ import {
   type StoredNoteDraft,
 } from './note-draft-storage'
 
+const AUTO_SAVE_DELAY_MS = 1500
+
 export interface NoteEditorSeed {
   noteId: string
   title: string
@@ -63,6 +65,8 @@ export interface NoteEditorPaneProps {
   ownerId: string
   serverBinding: string
   api: NativeNotesClient
+  autoSave?: boolean
+  autoSaveDelayMs?: number
   showVersionDetails: boolean
   versionId?: string
   seed?: NoteEditorSeed
@@ -94,6 +98,8 @@ interface LoadedEditorProps {
   onSearchTargetStatus?: (status: NoteSearchTargetStatus) => void
   serverBinding: string
   api: NativeNotesClient
+  autoSave?: boolean
+  autoSaveDelayMs?: number
   showVersionDetails: boolean
   onDirtyChange?: (dirty: boolean) => void
   onSaved: (upload: NoteMaterialUpload) => void
@@ -126,6 +132,8 @@ export function NoteEditorPane({
   ownerId,
   serverBinding,
   api,
+  autoSave = true,
+  autoSaveDelayMs = AUTO_SAVE_DELAY_MS,
   showVersionDetails,
   versionId,
   seed,
@@ -200,6 +208,8 @@ export function NoteEditorPane({
       onSearchTargetStatus={onSearchTargetStatus}
       serverBinding={serverBinding}
       api={api}
+      autoSave={autoSave}
+      autoSaveDelayMs={autoSaveDelayMs}
       showVersionDetails={showVersionDetails}
       onDirtyChange={updateDirty}
       onSaved={onSaved}
@@ -275,6 +285,8 @@ export function NoteEditorPane({
       onSearchTargetStatus={onSearchTargetStatus}
       serverBinding={serverBinding}
       api={api}
+      autoSave={autoSave}
+      autoSaveDelayMs={autoSaveDelayMs}
       showVersionDetails={showVersionDetails}
       onDirtyChange={updateDirty}
       onSaved={onSaved}
@@ -344,8 +356,75 @@ function DraftAwareEditor(props: LoadedEditorProps) {
     serverBinding: props.serverBinding,
     noteId: props.noteId,
   }), [props.noteId, props.ownerId, props.serverBinding])
-  const [initialLoad] = useState<NoteDraftLoadResult>(() =>
+  const [initialLoad, setInitialLoad] = useState<NoteDraftLoadResult>(() =>
     isUsableNoteDraftScope(scope) ? loadNoteDraft(scope) : { status: 'none' })
+  /*
+   * 冲突在另一台设备/另一个会话解决后，本机原件要等本设备按正常读回路径
+   * 看到「对应版本 + 完整 Uploaded 回执」才能清。这里只在打开笔记时命中
+   * 旧基线草稿的情况下核对一次；回执不可读或内容不匹配时保留草稿。
+   */
+  const [conflictCleanupState, setConflictCleanupState] = useState<'idle' | 'checking' | 'kept' | 'cleared'>(
+    initialLoad.status === 'ok' &&
+      initialLoad.draft.baseVersionId !== props.baseVersionId &&
+      props.baseVersionId !== null &&
+      props.isCurrent
+      ? 'checking'
+      : 'idle',
+  )
+  useEffect(() => {
+    if (conflictCleanupState !== 'checking' || initialLoad.status !== 'ok') return
+    const currentVersionId = props.baseVersionId
+    if (!currentVersionId) {
+      setConflictCleanupState('kept')
+      return
+    }
+    const draft = initialLoad.draft
+    let cancelled = false
+    void (async () => {
+      try {
+        const receipt = await props.api.receipt(currentVersionId)
+        if (cancelled) return
+        const resolvedUploaded = receipt.complete &&
+          receipt.phase === 'Uploaded' &&
+          receipt.isCurrent &&
+          receipt.versionId === currentVersionId &&
+          receipt.currentVersionId === currentVersionId &&
+          receipt.cleanup.eligible &&
+          receipt.cleanup.state === 'cleanable'
+        if (!resolvedUploaded) {
+          setConflictCleanupState('kept')
+          return
+        }
+        const cleared = clearNoteDraftForSnapshot(scope, {
+          title: props.title,
+          blocks: props.blocks,
+          baseVersionId: draft.baseVersionId,
+        })
+        if (!cleared.ok) {
+          setConflictCleanupState('kept')
+          return
+        }
+        setInitialLoad({ status: 'none' })
+        setConflictCleanupState('cleared')
+        props.onLocalDraftChange?.()
+      } catch {
+        if (!cancelled) setConflictCleanupState('kept')
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [
+    conflictCleanupState,
+    initialLoad,
+    props.api,
+    props.baseVersionId,
+    props.blocks,
+    props.isCurrent,
+    props.onLocalDraftChange,
+    props.title,
+    scope,
+  ])
   const restored = useMemo<{ draft: StoredNoteDraft; blocks: RestoredDraftBlocks } | null>(() => {
     if (initialLoad.status !== 'ok') return null
     if (initialLoad.draft.baseVersionId !== props.baseVersionId) return null
@@ -370,6 +449,14 @@ function DraftAwareEditor(props: LoadedEditorProps) {
       warning: draftRestoreWarning(initialLoad.draft, missingBlockCount),
     }
   }, [initialLoad, props.baseVersionId, restored])
+
+  if (conflictCleanupState === 'checking') {
+    return <Card className="space-y-3 p-5">
+      <Skeleton className="h-9 w-2/3" />
+      <Skeleton className="h-56" />
+      <p className="text-xs text-text-3">正在核对冲突处理后的完整回执与本机副本…</p>
+    </Card>
+  }
 
   return <LoadedEditor
     {...props}
@@ -398,6 +485,8 @@ function LoadedEditor({
   onSearchTargetStatus,
   serverBinding,
   api,
+  autoSave = true,
+  autoSaveDelayMs = AUTO_SAVE_DELAY_MS,
   showVersionDetails,
   onDirtyChange,
   onSaved,
@@ -421,10 +510,13 @@ function LoadedEditor({
   const [downloading, setDownloading] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
-  const [storageConsent, setStorageConsent] = useState(false)
   const [dirty, setDirty] = useState(Boolean(initialRestoredDraft))
   const [textDirty, setTextDirty] = useState(Boolean(initialRestoredDraft))
   const [inkPending, setInkPending] = useState(false)
+  const [synced, setSynced] = useState(false)
+  const [conflictPending, setConflictPending] = useState(false)
+  const [receipt, setReceipt] = useState<NoteMaterialReceipt | null>(null)
+  const [autoSaveArmed, setAutoSaveArmed] = useState(false)
   const [draftGate, setDraftGate] = useState<DraftGate>(initialDraftGate)
   const [draftStorageError, setDraftStorageError] = useState<NoteDraftStorageError | null>(null)
   const [draftLocalSavedAt, setDraftLocalSavedAt] = useState<string | null>(initialRestoredDraft?.updatedAt ?? null)
@@ -434,11 +526,13 @@ function LoadedEditor({
   const inkEditorRef = useRef<{ id: string; ink: Record<string, unknown>; sessionId: string } | null>(null)
   const inkSessionIdRef = useRef<string | null>(null)
   const uploadSessionRef = useRef<EditorUploadSession | null>(null)
+  const saveRef = useRef<() => Promise<void>>(async () => undefined)
   const draftRevisionRef = useRef(initialRestoredDraft?.localRevision ?? 0)
   const draftSnapshotRef = useRef<NoteDraftSnapshot>({ title: initialTitle, blocks: initialBlocks, baseVersionId })
   const draftDirtyRef = useRef(Boolean(initialRestoredDraft))
   const draftGateRef = useRef<DraftGate>(initialDraftGate)
   const draftWritesBlockedRef = useRef(false)
+  const saveInFlightRef = useRef(false)
   const draftDiscardEpochAtMountRef = useRef(draftScope ? noteDraftDiscardEpoch(draftScope) : 0)
   const editable = !busy && !exporting && !frozen && isCurrent
   const editableRef = useRef(editable)
@@ -540,6 +634,7 @@ function LoadedEditor({
     if (!draftScope || !isUsableNoteDraftScope(draftScope)) return
     if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return
     if (draftWritesBlockedRef.current) return
+    if (saveInFlightRef.current && !force) return
     const gate = draftGateRef.current
     if (gate.kind === 'stale' || gate.kind === 'corrupt') return
     if (!draftDirtyRef.current && !force) return
@@ -592,8 +687,8 @@ function LoadedEditor({
       persistOnUnmount()
     }
   }, [persistOnUnmount])
-  const canSubmit = !busy && !exporting && isCurrent &&
-    blocks.length > 0 && storageConsent && !inkEditor && !inkPending
+  const canSubmit = !busy && !exporting && isCurrent && !conflictPending &&
+    blocks.length > 0 && !inkEditor && !inkPending && (dirty || !baseVersionId)
   const noteDrafts = noteDraftRegistrations({
     noteId,
     title,
@@ -747,7 +842,7 @@ function LoadedEditor({
       : ''
 
   async function save() {
-    if (busy || inkEditor || inkPending || !isCurrent || !blocks.length || !storageConsent) return
+    if (busy || inkEditor || inkPending || !isCurrent || !blocks.length || conflictPending) return
     let session: EditorUploadSession
     try {
       session = requireUploadSession()
@@ -758,7 +853,7 @@ function LoadedEditor({
     setError('')
     setMessage('')
     persistDraftRef.current({ title, blocks, baseVersionId }, true)
-    draftWritesBlockedRef.current = true
+    saveInFlightRef.current = true
     try {
       let batch = frozen
       if (!batch) {
@@ -785,7 +880,7 @@ function LoadedEditor({
         batch,
         api,
         {
-          storageConsent,
+          storageConsent: true,
           signal: session.controller.signal,
           assertActive: () => assertUploadSessionActive(session),
           cloneSourceVersionId: baseVersionId ?? undefined,
@@ -794,44 +889,103 @@ function LoadedEditor({
         setProgress,
       )
       assertUploadSessionActive(session)
-      const gate = draftGateRef.current
-      const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
-      if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
-        const cleared = clearNoteDraftForSnapshot(draftScope, { title, blocks, baseVersionId })
-        if (cleared.ok) {
-          markNoteDraftDiscarded(draftScope)
-          draftRevisionRef.current = 0
-          draftWritesBlockedRef.current = true
-          draftGateRef.current = { kind: 'none' }
-          setDraftWritesPaused(false)
-          setDraftGate({ kind: 'none' })
-          setDraftLocalSavedAt(null)
-          setDraftOmittedCount(0)
-          setDraftStorageError(null)
-          onLocalDraftChange?.()
-        } else {
-          setDraftStorageError(cleared.error)
-          setDraftWritesPaused(true)
+      let observedReceipt: NoteMaterialReceipt | null = null
+      let receiptError = ''
+      if (api.receipt) {
+        try {
+          observedReceipt = await api.receipt(upload.versionId, session.controller.signal)
+        } catch (failure) {
+          if (!isUploadSessionActive(session)) return
+          receiptError = errorText(failure)
         }
-      } else {
-        draftWritesBlockedRef.current = false
       }
-      draftDirtyRef.current = false
-      setMessage(upload.hasConflict
-        ? '内容已完整保存，但另一端也保存了修改；两份内容均已保留，请选择采用哪一份。'
-        : '正文已同步。')
-      setDirty(false)
-      setTextDirty(false)
-      onSaved(upload)
+      assertUploadSessionActive(session)
+      setReceipt(observedReceipt)
+      const partsComplete = upload.files.every((file) =>
+        file.partCount === file.uploadedParts.length)
+      const complete = observedReceipt?.complete ??
+        ((upload.phase === 'Uploaded' || upload.phase === 'Conflict') && partsComplete)
+      const cleanable = observedReceipt?.cleanup.eligible ??
+        (upload.phase === 'Uploaded' && !upload.hasConflict && partsComplete)
+      const conflict = upload.hasConflict || upload.phase === 'Conflict' ||
+        observedReceipt?.phase === 'Conflict' ||
+        observedReceipt?.cleanup.state === 'conflict-unresolved'
+      if (complete && cleanable && !conflict) {
+        const gate = draftGateRef.current
+        const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
+        if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
+          const cleared = clearNoteDraftForSnapshot(draftScope, { title, blocks, baseVersionId })
+          if (cleared.ok) {
+            draftRevisionRef.current = 0
+            draftGateRef.current = { kind: 'none' }
+            setDraftWritesPaused(false)
+            setDraftGate({ kind: 'none' })
+            setDraftLocalSavedAt(null)
+            setDraftOmittedCount(0)
+            setDraftStorageError(null)
+            onLocalDraftChange?.()
+          } else {
+            draftWritesBlockedRef.current = true
+            setDraftStorageError(cleared.error)
+            setDraftWritesPaused(true)
+          }
+        }
+        draftDirtyRef.current = false
+        setFrozen(null)
+        setProgress(null)
+        setVersionId(createMaterialId())
+        setDraftStorageError(null)
+        setConflictPending(false)
+        setSynced(true)
+        setMessage(receiptError
+          ? '正文已同步。完整回执暂时未能读回，本次保存已完成。'
+          : '正文已同步。')
+        setDirty(false)
+        setTextDirty(false)
+      } else if (conflict) {
+        draftDirtyRef.current = true
+        persistDraftRef.current({ title, blocks, baseVersionId }, true)
+        setConflictPending(true)
+        setSynced(false)
+        setMessage('内容已完整保存，但另一端也保存了修改；两份内容和本机原件均已保留，请选择采用哪一份。')
+        setDirty(true)
+        setTextDirty(true)
+      } else {
+        draftDirtyRef.current = true
+        persistDraftRef.current({ title, blocks, baseVersionId }, true)
+        setConflictPending(false)
+        setSynced(false)
+        setError(receiptError
+          ? `服务器尚未确认完整回执：${receiptError}。本机草稿已保留，可重试。`
+          : '服务器尚未确认完整回执，本机草稿已保留，可重试。')
+        setDirty(true)
+        setTextDirty(true)
+      }
+      onSaved(conflict && !upload.hasConflict ? { ...upload, hasConflict: true } : upload)
     } catch (failure) {
       if (!isUploadSessionActive(session)) return
-      draftWritesBlockedRef.current = false
+      draftDirtyRef.current = true
       persistDraftRef.current({ title, blocks, baseVersionId }, true)
+      setAutoSaveArmed(false)
       setError(`${errorText(failure)}。本次提交状态已保留，可在本页重试。`)
     } finally {
+      saveInFlightRef.current = false
       if (isUploadSessionActive(session)) setBusy(false)
     }
   }
+
+  const autoSaveEligible = autoSave && autoSaveArmed && dirty && !busy && !exporting && !frozen &&
+    isCurrent && !inkEditor && !inkPending && !conflictPending && blocks.length > 0
+  useLayoutEffect(() => {
+    saveRef.current = () => save()
+  })
+  useEffect(() => {
+    if (!autoSaveEligible) return
+    const timer = window.setTimeout(() => {
+      void saveRef.current()
+    }, autoSaveDelayMs)
+    return () => window.clearTimeout(timer)
+  }, [autoSaveDelayMs, autoSaveEligible, blocks, title])
 
   async function exportPackage() {
     if (busy || exporting || inkEditor || inkPending) return
@@ -916,6 +1070,13 @@ function LoadedEditor({
     try {
       const outcome = await onPromoteVersion(baseVersionId)
       if (outcome.status === 'adopted') {
+        setAutoSaveArmed(false)
+        setConflictPending(false)
+        setSynced(true)
+        setReceipt(null)
+        setDirty(false)
+        setTextDirty(false)
+        draftDirtyRef.current = false
         setMessage(outcome.message)
       } else {
         setError(outcome.message)
@@ -955,6 +1116,8 @@ function LoadedEditor({
     if (!isUploadSessionActive(session)) return
     if (accepted.length) {
       setBlocks((current) => [...current, ...accepted])
+      setSynced(false)
+      setAutoSaveArmed(true)
       setDirty(true)
     }
   }
@@ -964,6 +1127,8 @@ function LoadedEditor({
     setBlocks((current) => current.map((block) => block.id === id && block.kind === 'markdown'
       ? { ...block, text }
       : block))
+    setSynced(false)
+    setAutoSaveArmed(true)
     setTextDirty(true)
     setDirty(true)
   }
@@ -973,15 +1138,19 @@ function LoadedEditor({
     setFrozen(null)
     setProgress(null)
     setVersionId(createMaterialId())
+    setAutoSaveArmed(false)
     setError('')
+    setSynced(false)
+    setConflictPending(false)
+    setReceipt(null)
     setMessage('已放弃本页的提交尝试；部分未完成上传会由服务端按策略过期清理。再次保存会重新提交。')
   }
 
   return <Card className="overflow-hidden">
     <div className="border-b border-divider bg-[linear-gradient(120deg,var(--color-surface),var(--color-bg))] px-5 py-4">
-      <PageHeader className="mb-0" title={baseVersionId ? '继续写这篇笔记' : '新建笔记'} subtitle={baseVersionId ? '标题、正文、照片与手写内容按原顺序编辑。' : '先写下内容，再决定是否保存到当前服务器。'} actions={
+      <PageHeader className="mb-0" title={baseVersionId ? '继续写这篇笔记' : '新建笔记'} subtitle={baseVersionId ? '标题、正文、照片与手写内容按原顺序编辑。' : '登录后直接在线保存；停顿后自动同步，断网时保留本机草稿。'} actions={
         <div className="flex items-center gap-2">
-          {dirty && <StatusBadge tone="warn" dot={false}>有未保存更改</StatusBadge>}
+          {dirty && <StatusBadge tone="warn" dot={false}>{conflictPending ? '冲突待处理' : '有未保存更改'}</StatusBadge>}
           <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save()}>
             <Save className="size-4" aria-hidden />{busy ? '正在保存…' : '保存笔记'}
           </Button>
@@ -1065,6 +1234,8 @@ function LoadedEditor({
         <Input ref={titleRef} id="native-note-title" aria-label="笔记标题" className="mt-1" maxLength={500} value={title}
           disabled={!editable} onChange={(event) => {
             setTitle(event.target.value)
+            setSynced(false)
+            setAutoSaveArmed(true)
             setTextDirty(true)
             setDirty(true)
           }} />
@@ -1081,7 +1252,11 @@ function LoadedEditor({
             if (inkSessionIdRef.current === inkEditor.sessionId) setInkPending(pending)
           }}
           onDirty={() => {
-            if (isInkSessionActive(inkEditor.sessionId)) setDirty(true)
+            if (isInkSessionActive(inkEditor.sessionId)) {
+              setSynced(false)
+              setAutoSaveArmed(true)
+              setDirty(true)
+            }
           }}
           onCancel={() => closeInkEditor(inkEditor.sessionId)}
           onSave={(ink, bytes) => {
@@ -1092,6 +1267,8 @@ function LoadedEditor({
               ? current.map((block) => block.kind === 'ink' && block.id === inkBlockId ? next : block)
               : [...current, next])
             closeInkEditor(inkEditor.sessionId)
+            setSynced(false)
+            setAutoSaveArmed(true)
             setDirty(true)
           }}
         />}
@@ -1112,6 +1289,8 @@ function LoadedEditor({
             onRemove={block.kind === 'photo' && !('sha256' in block)
               ? () => {
                 setBlocks((current) => current.filter((item) => item.id !== block.id))
+                setSynced(false)
+                setAutoSaveArmed(true)
                 setDirty(true)
               }
               : undefined} />)}
@@ -1123,6 +1302,8 @@ function LoadedEditor({
             ...current,
             { id: createMaterialId(), kind: 'markdown', text: '' },
           ])
+          setSynced(false)
+          setAutoSaveArmed(true)
           setDirty(true)
         }}><Plus className="size-4" aria-hidden />添加正文段</Button>
         <Button size="sm" disabled={!editable || Boolean(inkEditor)} onClick={() => openInkEditor(
@@ -1145,33 +1326,23 @@ function LoadedEditor({
         <div>
           <h2 id="note-save-heading" className="text-sm font-semibold text-text-1">保存与同步</h2>
           <p className="mt-1 text-xs leading-5 text-text-3">
-            未保存内容会自动写入当前浏览器的本机草稿，离开或刷新后可在同一账号和服务器下恢复；本机草稿不等于服务器已保存。
+            登录后编辑内容会直接保存到 {serverBinding}；停顿后自动同步，断网或保存失败时本机草稿保留。
           </p>
         </div>
-        <label className="flex items-start gap-2 rounded-ctl border border-border bg-bg p-3 text-xs leading-5 text-text-2">
-          <input
-            type="checkbox"
-            className="mt-0.5 size-4 shrink-0"
-            aria-label="确认保存到当前服务器"
-            checked={storageConsent}
-            disabled={!editable || !isCurrent}
-            onChange={(event) => setStorageConsent(event.target.checked)}
-          />
-          <span>
-            <span className="block font-medium text-text-1">确认保存到当前服务器</span>
-            我确认将本次笔记材料保存到 {serverBinding}。当前账号及该服务器管理员可读取。
-          </span>
-        </label>
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save()}>
             <Save className="size-4" aria-hidden />{busy ? '正在保存…' : frozen ? '重试同一提交' : '保存笔记'}
           </Button>
-          {dirty && <StatusBadge tone="warn" dot={false}>有未保存更改</StatusBadge>}
-          {!dirty && baseVersionId && (
-            <StatusBadge tone="ok" dot={false}>{showVersionDetails ? '已从服务器载入' : '无未保存更改'}</StatusBadge>
+          {synced && !dirty && <StatusBadge tone="ok" dot={false}>正文已同步</StatusBadge>}
+          {dirty && <StatusBadge tone="warn" dot={false}>{conflictPending ? '冲突待处理' : '有未保存更改'}</StatusBadge>}
+          {!dirty && !synced && baseVersionId && (
+            <StatusBadge tone="neutral" dot={false}>{showVersionDetails ? '已从服务器载入' : '无未保存更改'}</StatusBadge>
           )}
-          {!dirty && !baseVersionId && <StatusBadge tone="neutral" dot={false}>尚未保存</StatusBadge>}
+          {!dirty && !synced && !baseVersionId && <StatusBadge tone="neutral" dot={false}>尚未保存</StatusBadge>}
         </div>
+        {receipt && showVersionDetails && <p className="text-[11px] leading-5 text-text-3">
+          完整回执：{receipt.complete ? '材料完整' : '材料未完整'} · 清理资格：{receipt.cleanup.eligible ? '可清理本机副本' : receipt.cleanup.state}
+        </p>}
         {progress && <div className="rounded-ctl border border-info-border bg-info-soft p-3 text-xs text-text-2">
           <p className="font-medium text-text-1">正在同步笔记</p>
           <p className="mt-1 break-all">
@@ -1180,11 +1351,11 @@ function LoadedEditor({
           </p>
         </div>}
         {dirty && draftWritesEnabled && <p className="text-xs leading-5 text-text-3">
-          本机草稿：{draftStorageError
+          {conflictPending ? '本机原件：已保留，等待冲突处理。' : <>本机草稿：{draftStorageError
             ? '写入失败，当前页面内容仍在'
             : draftLocalSavedAt
               ? `已于 ${formatTime(draftLocalSavedAt)} 写入浏览器，尚未保存到服务器`
-              : '等待写入浏览器'}
+              : '等待写入浏览器'}</>}
         </p>}
         {draftOmittedCount > 0 && <InlineAlert tone="warn" title="部分新附件未写入本机草稿">
           {draftOmittedCount} 个新附件超过浏览器本机存储范围。它们仍保留在当前页面，请尽快保存到服务器。
@@ -1201,7 +1372,7 @@ function LoadedEditor({
           </p>}
         </InlineAlert>}
         {error && <InlineAlert tone="crit" title="未完成">{error}</InlineAlert>}
-        {message && <InlineAlert tone={message.includes('选择采用哪一份') ? 'warn' : 'ok'}>{message}</InlineAlert>}
+        {message && <InlineAlert tone={conflictPending ? 'warn' : 'ok'}>{message}</InlineAlert>}
       </section>
 
       <details className="rounded-ctl border border-border px-3 py-2 text-xs leading-5 text-text-3">

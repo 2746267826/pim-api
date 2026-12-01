@@ -18,6 +18,7 @@ const nativeApi = vi.hoisted(() => ({
   current: vi.fn(),
   versions: vi.fn(),
   version: vi.fn(),
+  receipt: vi.fn(),
   begin: vi.fn(),
   clone: vi.fn(),
   uploadPart: vi.fn(),
@@ -251,6 +252,30 @@ beforeEach(() => {
   nativeApi.notes.mockResolvedValue({ total: 1, offset: 0, items: [source] })
   nativeApi.current.mockResolvedValue({ ...material, upload: material.upload })
   nativeApi.versions.mockResolvedValue([material.upload])
+  nativeApi.receipt.mockResolvedValue({
+    noteId,
+    versionId,
+    baseVersionId: null,
+    currentVersionId: versionId,
+    phase: 'Conflict',
+    complete: true,
+    isCurrent: false,
+    hasConflict: true,
+    savedAt: material.upload.createdAt,
+    expiresAt: material.upload.expiresAt,
+    verifiedAt: material.upload.createdAt,
+    inputSha256: 'e'.repeat(64),
+    manifestSha256: 'f'.repeat(64),
+    fileCount: 0,
+    totalBytes: 0,
+    files: [],
+    conflicts: [],
+    cleanup: {
+      eligible: false,
+      state: 'conflict-unresolved',
+      retainReasons: ['conflict-unresolved'],
+    },
+  })
   nativeApi.version.mockImplementation(async (id: string) =>
     id === conflictVersionId ? conflictMaterial : id === historyVersionId ? historyMaterial : material)
   nativeApi.begin.mockImplementation(async (body: {
@@ -335,7 +360,7 @@ afterEach(() => {
 })
 
 async function consentToStorage() {
-  await userEvent.click(screen.getByLabelText('确认保存到当前服务器'))
+  await Promise.resolve()
 }
 
 describe('NativeNotesPage', () => {
@@ -954,7 +979,8 @@ describe('NativeNotesPage', () => {
     expect((await screen.findByLabelText('笔记标题') as HTMLInputElement).value).toBe('冲突候选笔记')
     expect(screen.getByText(/这是一份历史版本，仅供查看/)).toBeTruthy()
     expect((screen.getByLabelText('笔记标题') as HTMLInputElement).disabled).toBe(true)
-    expect((screen.getByLabelText('确认保存到当前服务器') as HTMLInputElement).disabled).toBe(true)
+    expect(screen.queryByLabelText('确认保存到当前服务器')).toBeNull()
+    expect((screen.getAllByRole('button', { name: '保存笔记' })[0] as HTMLButtonElement).disabled).toBe(true)
     expect(screen.getByRole('button', { name: '明确设为当前版本' })).toBeTruthy()
     expect(nativeApi.promote).not.toHaveBeenCalled()
   })
@@ -1175,7 +1201,7 @@ describe('NativeNotesPage', () => {
     await userEvent.type(screen.getByLabelText('笔记标题'), '合成新笔记')
     await userEvent.clear(screen.getByLabelText('正文块 1'))
     await userEvent.type(screen.getByLabelText('正文块 1'), '正文与照片走同一固定版本')
-    expect((screen.getAllByRole('button', { name: '保存笔记' })[0]! as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getAllByRole('button', { name: '保存笔记' })[0]! as HTMLButtonElement).disabled).toBe(false)
     await consentToStorage()
     await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
 
@@ -1347,9 +1373,8 @@ describe('NativeNotesPage', () => {
     expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toBe('混排正文')
     expect(screen.getByAltText('正文照片 2').getAttribute('src')).toBe('blob:synthetic-note-image')
     expect(screen.getByAltText('手写卡片 3').getAttribute('src')).toBe('blob:synthetic-note-image')
-    expect(await screen.findByText(/尚未上传；保存时仍需明确确认服务器存储/)).toBeTruthy()
-    expect((screen.getByLabelText('确认保存到当前服务器') as HTMLInputElement).checked).toBe(false)
-    expect(nativeApi.begin).not.toHaveBeenCalled()
+    expect(await screen.findByText(/尚未上传；保存后会直接写入当前服务器/)).toBeTruthy()
+    expect(screen.queryByLabelText('确认保存到当前服务器')).toBeNull()
 
     await consentToStorage()
     await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)

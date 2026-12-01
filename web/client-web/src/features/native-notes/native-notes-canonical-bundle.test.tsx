@@ -228,7 +228,6 @@ describe('Android golden consumer canonical native-note reading', () => {
 
     await userEvent.clear(screen.getByLabelText('笔记标题'))
     await userEvent.type(screen.getByLabelText('笔记标题'), `${fixture.input.note.title}续写`)
-    await userEvent.click(screen.getByLabelText('确认保存到当前服务器'))
     await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
     expect(nativeApi.clone).toHaveBeenCalledOnce()

@@ -42,6 +42,10 @@ public static class NoteMaterialEndpoints
             ICurrentUserService user, CancellationToken ct) =>
             Results.Ok(ApiResponse<NoteMaterialVersionDto>.Ok(await store.GetAsync(UserId(user), versionId, ct))))
             .Produces<ApiResponse<NoteMaterialVersionDto>>().Produces(401).Produces<ApiResponse<string>>(404);
+        group.MapGet("/versions/{versionId:guid}/receipt", async (Guid versionId, NoteMaterialUploadStore store,
+            ICurrentUserService user, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteMaterialReceiptDto>.Ok(await store.GetReceiptAsync(UserId(user), versionId, ct))))
+            .Produces<ApiResponse<NoteMaterialReceiptDto>>().Produces(401).Produces<ApiResponse<string>>(404);
         group.MapGet("/versions/{versionId:guid}/bundle", (Guid versionId, HttpContext context,
             NoteMaterialUploadStore store, ICurrentUserService user) =>
             Results.Stream(async output =>

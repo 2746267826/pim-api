@@ -99,6 +99,89 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         return new(await DescribeAsync(userId, versionId, entry, ledger, files, ct), request.InputJson, request.ManifestJson);
     }
 
+    /// <summary>
+    /// Returns the shared completeness and cleanup facts for one immutable version. The receipt is
+    /// read-only and never deletes anything: clients still decide whether their own persistent copy
+    /// is referenced, dirty or in use. A version in Conflict is always non-cleanable until another
+    /// published entry point (promote, or resolve-conflict once available) turns it into Uploaded.
+    /// </summary>
+    public async Task<NoteMaterialReceiptDto> GetReceiptAsync(Guid userId, Guid versionId,
+        CancellationToken ct = default)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        await PruneAsync(userId, ledger, ct);
+        var entry = Find(ledger, versionId);
+        var request = await RequestAsync(userId, versionId, ct);
+        var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+        var published = entry.Phase is "Uploaded" or "Conflict";
+        var invalidMaterial = false;
+        var fileReceipts = new NoteMaterialReceiptFileDto[files.Count];
+        for (var index = 0; index < files.Count; index++)
+        {
+            var file = files[index];
+            var partCount = PartCount(file);
+            var completeParts = 0;
+            for (var part = 0; part < partCount; part++)
+            {
+                var info = new FileInfo(PartFile(userId, versionId, index, part));
+                if (info.Exists && info.Length == PartLength(file, part)) completeParts++;
+            }
+            var complete = completeParts == partCount;
+            if (complete && published)
+            {
+                try { await VerifyFileAsync(userId, versionId, index, file, ct); }
+                catch (Exception error) when (error is DomainException or IOException or UnauthorizedAccessException)
+                {
+                    complete = false;
+                    invalidMaterial = true;
+                }
+            }
+            fileReceipts[index] = new(index, file.Path, file.Kind, file.Sha256, file.SizeBytes,
+                partCount, completeParts, complete);
+        }
+        var completeVersion = published && fileReceipts.All(file => file.Complete);
+        var conflicts = new List<NoteMaterialConflictReceiptDto>();
+        foreach (var (key, candidate) in ledger.Versions
+                     .Where(item => item.Value.NoteId == entry.NoteId && item.Value.Phase == "Conflict" &&
+                         item.Key != Key(versionId))
+                     .OrderBy(item => item.Value.CreatedAt).ThenBy(item => item.Key, StringComparer.Ordinal))
+        {
+            var candidateId = Guid.ParseExact(key, "D");
+            try
+            {
+                var candidateRequest = await RequestAsync(userId, candidateId, ct);
+                var candidateFiles = NoteMaterialManifestValidator.Validate(candidateRequest, ReadLimits);
+                conflicts.Add(new(candidateId, candidate.BaseVersionId, candidate.CreatedAt, true,
+                    NoteMaterialManifestValidator.Hash(candidateRequest.InputJson),
+                    NoteMaterialManifestValidator.Hash(candidateRequest.ManifestJson),
+                    candidateFiles.Count, candidateFiles.Sum(file => file.SizeBytes)));
+            }
+            catch (Exception error) when (error is DomainException or IOException or UnauthorizedAccessException or JsonException)
+            {
+                conflicts.Add(new(candidateId, candidate.BaseVersionId, candidate.CreatedAt, false,
+                    null, null, 0, 0));
+            }
+        }
+        var reasons = new List<string>();
+        if (entry.Phase == "Conflict" || entry.HasConflict) reasons.Add("conflict-unresolved");
+        if (entry.Phase == "Uploading") reasons.Add("upload-incomplete");
+        if (!completeVersion)
+            reasons.Add(invalidMaterial ? "material-invalid" : "material-incomplete");
+        var eligible = entry.Phase == "Uploaded" && !entry.HasConflict && completeVersion;
+        var state = eligible ? "cleanable"
+            : entry.Phase == "Conflict" || entry.HasConflict ? "conflict-unresolved"
+            : entry.Phase == "Uploading" ? "upload-incomplete"
+            : "material-incomplete";
+        return new(entry.NoteId, versionId, entry.BaseVersionId, Current(ledger, entry.NoteId),
+            entry.Phase, completeVersion, Current(ledger, entry.NoteId) == versionId, entry.HasConflict,
+            entry.CreatedAt, entry.ExpiresAt, _clock.GetUtcNow(),
+            NoteMaterialManifestValidator.Hash(request.InputJson),
+            NoteMaterialManifestValidator.Hash(request.ManifestJson),
+            files.Count, files.Sum(file => file.SizeBytes), fileReceipts, conflicts,
+            new(eligible, state, reasons));
+    }
+
     public async Task<NativeNotePageDto> ListNativeNotesAsync(
         Guid userId,
         int offset,
