@@ -16,6 +16,7 @@ import {
   type SupportedPhotoMime,
 } from './material-model'
 import type { NativeNotesClient } from './api'
+import { loadTranscriptSource } from './transcript-source'
 import type { PromoteVersionOutcome } from './note-version-panel'
 import { uploadMaterialBundle, type MaterialUploadProgress } from './upload-engine'
 import { InkCanvasEditor } from './ink-canvas-editor'
@@ -23,6 +24,7 @@ import { exportAndroidNotePackage } from './material-package'
 import {
   firstNoteSearchTermPosition,
   noteSearchFieldLabel,
+  noteSearchIndexLabel,
   noteSearchExcerpt,
   noteSearchTextMatches,
   type NoteSearchExcerptSegment,
@@ -394,6 +396,7 @@ function DraftAwareEditor(props: LoadedEditorProps) {
 }
 
 function LoadedEditor({
+  ownerId,
   noteId,
   title: initialTitle,
   blocks: initialBlocks,
@@ -467,18 +470,44 @@ function LoadedEditor({
   const [targetBlockId, setTargetBlockId] = useState<string | null>(null)
   const [targetTitle, setTargetTitle] = useState(false)
   const [targetDerivedField, setTargetDerivedField] = useState<string | null>(null)
+  const [targetSourceMessage, setTargetSourceMessage] = useState<string | null>(null)
   const targetQuery = searchTarget?.query ?? ''
   const targetField = searchTarget?.field ?? ''
   const targetIndex = searchTarget?.index ?? null
+  const transcriptTarget = searchTarget?.field === 'transcript' ? searchTarget : null
+  const transcriptQuery = useQuery({
+    queryKey: [
+      'native-note-transcript',
+      ownerId,
+      serverBinding,
+      noteId,
+      baseVersionId,
+      transcriptTarget?.query ?? '',
+      transcriptTarget?.index ?? null,
+      transcriptTarget?.sourceTaskId ?? '',
+      transcriptTarget?.sourceSegmentIndex ?? null,
+      transcriptTarget?.sourceEvidenceId ?? '',
+    ],
+    queryFn: ({ signal }) => loadTranscriptSource(api, {
+      noteId,
+      versionId: baseVersionId!,
+      target: transcriptTarget!,
+    }, signal),
+    enabled: Boolean(transcriptTarget && baseVersionId),
+    staleTime: 15_000,
+    retry: 1,
+  })
 
   // 总结/概览/标签不在正文编辑区，但属于当前版本原稿的可见整理产物：
   // 用同一来源文本定位，再在本页展示并高亮命中片段，避免把用户丢到“elsewhere”。
   const derivedTagsText = useMemo(() => derivedTags.join('、'), [derivedTags])
+  const transcriptText = transcriptQuery.data?.status === 'ok' ? transcriptQuery.data.text : ''
   const derivedSources = useMemo<Record<string, string>>(() => ({
     summary: derivedSummary,
     overview: derivedOverview,
     tags: derivedTagsText,
-  }), [derivedOverview, derivedSummary, derivedTagsText])
+    transcript: transcriptText,
+  }), [derivedOverview, derivedSummary, derivedTagsText, transcriptText])
   const derivedRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (targetStatus !== 'found' || !targetDerivedField) return
@@ -491,6 +520,7 @@ function LoadedEditor({
     setTargetBlockId(null)
     setTargetTitle(false)
     setTargetDerivedField(null)
+    setTargetSourceMessage(null)
     if (!targetField || !targetQuery) {
       setTargetStatus('idle')
       onSearchTargetStatus?.('idle')
@@ -530,6 +560,10 @@ function LoadedEditor({
       return true
     }
     const locate = (): boolean => {
+      if (field === 'transcript') {
+        // 转写分片需要先按任务/版本/段号读取；由下方的转写来源 effect 统一收口。
+        return true
+      }
       if (field === 'title') {
         const element = titleRef.current
         const found = element && noteSearchTextMatches(
@@ -606,6 +640,59 @@ function LoadedEditor({
       if (timeout !== null) window.clearTimeout(timeout)
     }
   }, [derivedSources, initialBlocks, onSearchTargetStatus, targetField, targetIndex, targetQuery])
+
+  useEffect(() => {
+    if (!transcriptTarget) return
+    if (!baseVersionId) {
+      setTargetStatus('unavailable')
+      setTargetSourceMessage('当前编辑器不是已保存版本，无法核对转写来源。')
+      onSearchTargetStatus?.('unavailable')
+      return
+    }
+    if (transcriptQuery.isPending) {
+      setTargetStatus('idle')
+      onSearchTargetStatus?.('idle')
+      return
+    }
+    if (transcriptQuery.isError) {
+      setTargetStatus('unavailable')
+      setTargetSourceMessage(`转写来源读取失败：${errorText(transcriptQuery.error)}`)
+      onSearchTargetStatus?.('unavailable')
+      return
+    }
+    const result = transcriptQuery.data
+    if (!result) return
+    if (result.status === 'ok') {
+      const excerpt = noteSearchExcerpt(result.text, transcriptTarget.query)
+      if (!excerpt) {
+        setTargetExcerpt(null)
+        setTargetDerivedField(null)
+        setTargetStatus('missing')
+        setTargetSourceMessage(null)
+        onSearchTargetStatus?.('missing')
+        return
+      }
+      setTargetExcerpt(excerpt)
+      setTargetDerivedField('transcript')
+      setTargetStatus('found')
+      setTargetSourceMessage(null)
+      onSearchTargetStatus?.('found')
+      return
+    }
+    setTargetExcerpt(null)
+    setTargetDerivedField(null)
+    setTargetStatus(result.status === 'no_match' ? 'missing' : 'unavailable')
+    setTargetSourceMessage(result.message)
+    onSearchTargetStatus?.(result.status === 'no_match' ? 'missing' : 'unavailable')
+  }, [
+    baseVersionId,
+    onSearchTargetStatus,
+    transcriptQuery.data,
+    transcriptQuery.error,
+    transcriptQuery.isError,
+    transcriptQuery.isPending,
+    transcriptTarget,
+  ])
   useLayoutEffect(() => {
     draftSnapshotRef.current = { title, blocks, baseVersionId }
   }, [baseVersionId, blocks, title])
@@ -1115,11 +1202,15 @@ function LoadedEditor({
           className="rounded-ctl border border-info-border bg-info-soft px-3 py-2 text-xs leading-5 text-text-2 outline-none focus-visible:ring-2 focus-visible:ring-primary"
         >
           全文搜索命中：{noteSearchFieldLabel(searchTarget.field)}
-          {searchTarget.index ? ` · 第 ${searchTarget.index} 块` : ''}。
+          {searchTarget.index !== null
+            ? ` · ${noteSearchIndexLabel(searchTarget.field, searchTarget.index)}`
+            : ''}。
           {targetStatus === 'missing'
             ? ' 当前内容未找到该搜索词，或命中位置已过期；未执行定位，请按关键词核对。'
             : targetStatus === 'elsewhere'
               ? ' 该内容不在当前正文编辑区展示，已保留命中来源，请到对应处理页面查看。'
+              : targetStatus === 'unavailable'
+                ? ` ${targetSourceMessage || '目标来源暂时无法读取或无法唯一核对，未执行定位；这不是“没有匹配”。'}`
               : targetStatus === 'found'
                 ? ' 已定位到命中位置。'
                 : ' 正在核对命中位置…'}

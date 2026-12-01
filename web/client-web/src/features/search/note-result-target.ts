@@ -4,9 +4,14 @@ export interface NoteSearchTarget {
   query: string
   field: string
   index: number | null
+  /** Optional source identity added for transcript hits; older responses omit it. */
+  sourceVersionId?: string | null
+  sourceTaskId?: string | null
+  sourceSegmentIndex?: number | null
+  sourceEvidenceId?: string | null
 }
 
-export type NoteSearchTargetStatus = 'idle' | 'found' | 'missing' | 'elsewhere'
+export type NoteSearchTargetStatus = 'idle' | 'found' | 'missing' | 'elsewhere' | 'unavailable'
 
 export interface NoteSearchContext {
   query: string
@@ -34,6 +39,14 @@ const PRIMARY_FIELDS = ['title', 'body']
 export function noteSearchFieldLabel(field: string | null | undefined): string {
   if (!field) return '笔记'
   return NOTE_SEARCH_FIELD_LABELS[field] ?? field
+}
+
+export function noteSearchIndexLabel(field: string, index: number | null | undefined): string {
+  if (index === null || index === undefined) return ''
+  if (field === 'transcript') {
+    return index === 0 ? '转写全文' : `第 ${index} 段`
+  }
+  return `第 ${index} 块`
 }
 
 export function preferredNoteLocation(
@@ -141,6 +154,12 @@ export function noteSearchHref(item: SearchResult, context: NoteSearchContext): 
     if (location.index !== null && location.index !== undefined) {
       url.searchParams.set('index', String(location.index))
     }
+    if (location.versionId) url.searchParams.set('sourceVersion', location.versionId)
+    if (location.taskId) url.searchParams.set('sourceTask', location.taskId)
+    if (location.segmentIndex !== null && location.segmentIndex !== undefined) {
+      url.searchParams.set('sourceSegment', String(location.segmentIndex))
+    }
+    if (location.evidenceId) url.searchParams.set('sourceEvidence', location.evidenceId)
   }
   return `${url.pathname}${url.search}`
 }
@@ -152,11 +171,26 @@ export function parseNoteSearchTarget(
   const field = params.get('field')?.trim() ?? ''
   if (!query || !field) return null
   const parsedIndex = Number(params.get('index'))
-  return {
+  const minimumIndex = field === 'transcript' ? 0 : 1
+  const target: NoteSearchTarget = {
     query,
     field,
-    index: Number.isInteger(parsedIndex) && parsedIndex > 0 ? parsedIndex : null,
+    index: Number.isInteger(parsedIndex) && parsedIndex >= minimumIndex ? parsedIndex : null,
   }
+  const sourceVersionId = params.get('sourceVersion')?.trim()
+  const sourceTaskId = params.get('sourceTask')?.trim()
+  const rawSegmentIndex = params.get('sourceSegment')
+  const parsedSegmentIndex = rawSegmentIndex == null || rawSegmentIndex.trim() === ''
+    ? Number.NaN
+    : Number(rawSegmentIndex)
+  const sourceEvidenceId = params.get('sourceEvidence')?.trim()
+  if (sourceVersionId) target.sourceVersionId = sourceVersionId
+  if (sourceTaskId) target.sourceTaskId = sourceTaskId
+  if (Number.isInteger(parsedSegmentIndex) && parsedSegmentIndex >= 0) {
+    target.sourceSegmentIndex = parsedSegmentIndex
+  }
+  if (sourceEvidenceId) target.sourceEvidenceId = sourceEvidenceId
+  return target
 }
 
 export function returnToSearchHref(params: URLSearchParams): string {

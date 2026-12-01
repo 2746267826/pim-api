@@ -21,7 +21,7 @@ import {
 } from '@/components/ui'
 import { searchKeys, useGlobalSearch, useSearchIdentity } from '../queries'
 import { searchApi } from '../api'
-import { noteSearchHref, type NoteSearchContext } from '../note-result-target'
+import { noteSearchHref, noteSearchIndexLabel, type NoteSearchContext } from '../note-result-target'
 import {
   readSearchScroll,
   searchWindowKey,
@@ -228,8 +228,9 @@ function mergeRetryPageGroups(
   })
 }
 
-function fieldLocationLabel(label: string, index: number | null | undefined): string {
-  return index && index > 0 ? `${label} · 第 ${index} 块` : label
+function fieldLocationLabel(field: string, label: string, index: number | null | undefined): string {
+  const suffix = noteSearchIndexLabel(field, index)
+  return suffix ? `${label} · ${suffix}` : label
 }
 
 function SearchResultCard({
@@ -244,7 +245,8 @@ function SearchResultCard({
   onActivate: () => void
 }) {
   const Icon = DOMAIN_ICON[item.domain] ?? Search
-  const fields = item.fieldLocations?.map((location) => fieldLocationLabel(location.label, location.index))
+  const fields = item.fieldLocations?.map((location) =>
+    fieldLocationLabel(location.field, location.label, location.index))
     ?? item.matchedFields
     ?? []
   const time = formatResultTime(item)

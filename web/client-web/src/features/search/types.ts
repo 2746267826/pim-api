@@ -5,12 +5,27 @@ export type SearchScope = 'all' | SearchDomain
 export type SearchMatch = 'all' | 'any'
 export type SearchSort = 'relevance' | 'recent_edited' | 'recent_created'
 
-export type SearchFieldLocation = components['schemas']['SearchFieldLocation']
+/**
+ * The public search location keeps field/index/label for compatibility. The
+ * API-side source-identity follow-up adds these optional fields for transcript
+ * hits so the reader can verify the exact task and ASR segment instead of
+ * guessing from the legacy zero-based index.
+ */
+export type SearchFieldLocation = components['schemas']['SearchFieldLocation'] & {
+  versionId?: string | null
+  taskId?: string | null
+  segmentIndex?: number | null
+  evidenceId?: string | null
+}
 export type SearchEventOccurrence = components['schemas']['SearchEventOccurrence']
 export type SearchGroupFailure = components['schemas']['SearchGroupFailure']
 
-export type SearchResult = Omit<components['schemas']['SearchResult'], 'domain'> & {
+export type SearchResult = Omit<
+  components['schemas']['SearchResult'],
+  'domain' | 'fieldLocations'
+> & {
   domain: SearchDomain
+  fieldLocations?: SearchFieldLocation[] | null
 }
 
 export type SearchGroup = Omit<

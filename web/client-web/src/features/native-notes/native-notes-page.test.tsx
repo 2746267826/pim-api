@@ -17,6 +17,10 @@ const nativeApi = vi.hoisted(() => ({
   limits: vi.fn(),
   notes: vi.fn(),
   current: vi.fn(),
+  processingStatus: vi.fn(),
+  asrTasks: vi.fn(),
+  asrTask: vi.fn(),
+  asrSegments: vi.fn(),
   versions: vi.fn(),
   version: vi.fn(),
   begin: vi.fn(),
@@ -261,6 +265,10 @@ beforeEach(() => {
   })
   nativeApi.notes.mockResolvedValue({ total: 1, offset: 0, items: [source] })
   nativeApi.current.mockResolvedValue({ ...material, upload: material.upload })
+  nativeApi.processingStatus.mockResolvedValue({ asr: { taskId: null } })
+  nativeApi.asrTasks.mockResolvedValue([])
+  nativeApi.asrTask.mockRejectedValue(new Error('合成测试未配置转写任务'))
+  nativeApi.asrSegments.mockResolvedValue({ total: 0, offset: 0, items: [] })
   nativeApi.versions.mockResolvedValue([material.upload])
   nativeApi.version.mockImplementation(async (id: string) =>
     id === conflictVersionId ? conflictMaterial : id === historyVersionId ? historyMaterial : material)
@@ -477,6 +485,113 @@ describe('NativeNotesPage', () => {
     expect(screen.queryByLabelText('搜索命中的总结')).toBeNull()
     expect(screen.getByRole('status', { name: '全文搜索定位' })
       .getAttribute('data-search-target-status')).toBe('missing')
+  })
+
+  it('opens the current-version transcript segment from its task and marks the actual text', async () => {
+    const transcriptTaskId = '88888888-8888-4888-8888-888888888888'
+    const segment = {
+      index: 1,
+      transcript: '复核结论：梯度裁剪参数需要保留。',
+      evidenceId: 'ev-transcript-1',
+    }
+    nativeApi.processingStatus.mockResolvedValue({ asr: { taskId: transcriptTaskId } })
+    nativeApi.asrTask.mockResolvedValue({
+      taskId: transcriptTaskId,
+      noteId,
+      versionId,
+    })
+    nativeApi.asrSegments.mockImplementation(async (
+      _taskId: string, offset: number,
+    ) => ({ total: 2, offset, items: offset === 1 ? [segment] : [] }))
+
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}`
+      + '&field=transcript&index=2&scope=note&match=any&sort=recent_created'
+      + `&sourceVersion=${versionId}&sourceTask=${transcriptTaskId}`
+      + '&sourceSegment=1&sourceEvidence=ev-transcript-1',
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    expect(status.textContent).toContain('全文搜索命中：转写 · 第 2 段')
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    const panel = await screen.findByLabelText('搜索命中的转写')
+    expect(panel.textContent).toContain('梯度裁剪参数需要保留')
+    expect(panel.getAttribute('data-search-hit')).toBe('transcript')
+    const marked = panel.querySelectorAll('[data-search-highlight="excerpt"] mark')
+    expect([...marked].map((node) => node.textContent)).toContain('梯度')
+    expect(nativeApi.asrSegments).toHaveBeenCalledWith(
+      transcriptTaskId, 1, 1, expect.any(AbortSignal),
+    )
+    expect(screen.getByRole('link', { name: '返回搜索结果' }).getAttribute('href'))
+      .toBe('/search?q=%E6%A2%AF%E5%BA%A6&scope=note&match=any&sort=recent_created')
+  })
+
+  it('locates a legacy transcript index=0 only when one readable segment contains the query', async () => {
+    const transcriptTaskId = '99999999-9999-4999-8999-999999999998'
+    nativeApi.processingStatus.mockResolvedValue({ asr: { taskId: transcriptTaskId } })
+    nativeApi.asrTask.mockResolvedValue({ taskId: transcriptTaskId, noteId, versionId })
+    nativeApi.asrSegments.mockResolvedValue({
+      total: 2,
+      offset: 0,
+      items: [
+        { index: 0, transcript: '开场没有该词', evidenceId: null },
+        { index: 1, transcript: '第二段出现梯度', evidenceId: null },
+      ],
+    })
+
+    page(`/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}&field=transcript&index=0&scope=note`)
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    expect(status.textContent).toContain('全文搜索命中：转写 · 转写全文')
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    const panel = await screen.findByLabelText('搜索命中的转写')
+    expect(panel.textContent).toContain('第二段出现梯度')
+    expect(nativeApi.asrSegments).toHaveBeenCalledWith(
+      transcriptTaskId, 0, 20, expect.any(AbortSignal),
+    )
+  })
+
+  it('refuses to guess a legacy transcript index=0 shared by multiple segments', async () => {
+    const transcriptTaskId = '99999999-9999-4999-8999-999999999997'
+    nativeApi.processingStatus.mockResolvedValue({ asr: { taskId: transcriptTaskId } })
+    nativeApi.asrTask.mockResolvedValue({ taskId: transcriptTaskId, noteId, versionId })
+    nativeApi.asrSegments.mockResolvedValue({
+      total: 2,
+      offset: 0,
+      items: [
+        { index: 0, transcript: '前段也有梯度', evidenceId: null },
+        { index: 1, transcript: '后段还有梯度', evidenceId: null },
+      ],
+    })
+
+    page(`/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}&field=transcript&index=0&scope=note`)
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('unavailable'))
+    expect(status.textContent).toContain('无法唯一定位')
+    expect(screen.queryByLabelText('搜索命中的转写')).toBeNull()
+    expect(document.querySelectorAll('[data-search-highlight="excerpt"] mark')).toHaveLength(0)
+  })
+
+  it('rejects a transcript task bound to another version before reading its segment', async () => {
+    const staleTaskId = '99999999-9999-4999-8999-999999999996'
+    nativeApi.processingStatus.mockResolvedValue({ asr: { taskId: staleTaskId } })
+    nativeApi.asrTask.mockResolvedValue({
+      taskId: staleTaskId,
+      noteId,
+      versionId: historyVersionId,
+    })
+
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}`
+      + `&field=transcript&index=0&sourceTask=${staleTaskId}&sourceVersion=${versionId}`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('unavailable'))
+    expect(status.textContent).toContain('不属于当前笔记版本')
+    expect(nativeApi.asrSegments).not.toHaveBeenCalled()
+    expect(screen.queryByLabelText('搜索命中的转写')).toBeNull()
   })
 
   it('does not block reading when upload limits or processing configuration are unavailable', async () => {

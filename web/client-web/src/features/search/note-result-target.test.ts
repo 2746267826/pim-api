@@ -87,10 +87,44 @@ describe('note search result target', () => {
   it('parses only complete note targets and preserves return conditions', () => {
     expect(parseNoteSearchTarget(new URLSearchParams('q=梯度&field=body&index=2')))
       .toEqual({ query: '梯度', field: 'body', index: 2 })
+    expect(parseNoteSearchTarget(new URLSearchParams(
+      'q=梯度&field=transcript&index=0&sourceVersion=v1&sourceTask=t1&sourceSegment=3&sourceEvidence=e1',
+    ))).toEqual({
+      query: '梯度',
+      field: 'transcript',
+      index: 0,
+      sourceVersionId: 'v1',
+      sourceTaskId: 't1',
+      sourceSegmentIndex: 3,
+      sourceEvidenceId: 'e1',
+    })
     expect(parseNoteSearchTarget(new URLSearchParams('q=梯度'))).toBeNull()
     expect(returnToSearchHref(new URLSearchParams('q=梯度&scope=note&match=any&sort=recent_created&page=3')))
       .toBe('/search?q=%E6%A2%AF%E5%BA%A6&scope=note&match=any&sort=recent_created&page=3')
     expect(returnToSearchHref(new URLSearchParams('q=梯度&match=any&sort=recent_created&page=3')))
       .toBe('/search?q=%E6%A2%AF%E5%BA%A6&match=any&sort=recent_created&page=3')
+  })
+
+  it('carries transcript source identity into the reader URL without losing the return context', () => {
+    const href = noteSearchHref(
+      noteResult([{
+        field: 'transcript',
+        label: '转写',
+        index: 0,
+        versionId: 'version-1',
+        taskId: 'task-1',
+        segmentIndex: 3,
+        evidenceId: 'evidence-1',
+      }]),
+      { query: '梯度', scope: 'note', match: 'all', sort: 'relevance', lastLoadedPage: 2 },
+    )
+    const url = new URL(href, 'http://pim.local')
+    expect(url.searchParams.get('field')).toBe('transcript')
+    expect(url.searchParams.get('index')).toBe('0')
+    expect(url.searchParams.get('sourceVersion')).toBe('version-1')
+    expect(url.searchParams.get('sourceTask')).toBe('task-1')
+    expect(url.searchParams.get('sourceSegment')).toBe('3')
+    expect(url.searchParams.get('sourceEvidence')).toBe('evidence-1')
+    expect(url.searchParams.get('page')).toBe('2')
   })
 })
