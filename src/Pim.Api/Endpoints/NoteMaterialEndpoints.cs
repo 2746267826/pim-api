@@ -101,6 +101,13 @@ public static class NoteMaterialEndpoints
             Results.Ok(ApiResponse<NoteMaterialUploadDto>.Ok(await store.PromoteAsync(UserId(user), versionId, request.ExpectedCurrentVersionId, ct))))
             .Produces<ApiResponse<NoteMaterialUploadDto>>().Produces(401).Produces<ApiResponse<string>>(400)
             .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
+        group.MapPost("/versions/{versionId:guid}/resolve-conflict", async (Guid versionId,
+            ResolveNoteMaterialConflictRequest request, NoteMaterialUploadStore store,
+            ICurrentUserService user, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteMaterialUploadDto>.Ok(await store.ResolveConflictAsync(
+                UserId(user), versionId, request.ExpectedCurrentVersionId, ct))))
+            .Produces<ApiResponse<NoteMaterialUploadDto>>().Produces(401).Produces<ApiResponse<string>>(400)
+            .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
         group.MapGet("/versions/{versionId:guid}/files/{fileIndex:int}", async (Guid versionId, int fileIndex,
             HttpContext context, NoteMaterialUploadStore store, ICurrentUserService user, CancellationToken ct) =>
         {
