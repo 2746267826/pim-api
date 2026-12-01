@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   firstNoteSearchTermPosition,
+  noteSearchExcerpt,
   noteSearchTextMatches,
   noteSearchHref,
   parseNoteSearchTarget,
@@ -68,6 +69,19 @@ describe('note search result target', () => {
     expect(url.searchParams.get('field')).toBe('body')
     expect(url.searchParams.get('index')).toBe('3')
     expect(url.searchParams.get('page')).toBe('2')
+  })
+
+  it('builds a visible excerpt that only marks the query terms', () => {
+    const segments = noteSearchExcerpt('前文 梯度 与 学习率 后文', '梯度 学习率')
+    expect(segments).not.toBeNull()
+    expect((segments ?? []).map((segment) => segment.text).join(''))
+      .toBe('前文 梯度 与 学习率 后文')
+    expect((segments ?? []).filter((segment) => segment.hit).map((segment) => segment.text))
+      .toEqual(['梯度', '学习率'])
+  })
+
+  it('refuses to fabricate a highlight when the current text lost the query', () => {
+    expect(noteSearchExcerpt('内容已被替换', '梯度')).toBeNull()
   })
 
   it('parses only complete note targets and preserves return conditions', () => {

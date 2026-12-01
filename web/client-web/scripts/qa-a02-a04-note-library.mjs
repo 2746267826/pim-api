@@ -50,20 +50,27 @@ function step(name, detail) {
   process.stdout.write(`PASS ${name}\n`)
 }
 
-async function run(name, action) {
+let failedSteps = 0
+
+async function run(name, action, { fatal = true } = {}) {
   try {
     const detail = await action()
     step(name, detail)
     return detail
   } catch (error) {
+    failedSteps += 1
     report.steps.push({ name, status: 'FAIL', detail: String(error?.stack ?? error) })
     process.stdout.write(`FAIL ${name}\n${error?.stack ?? error}\n`)
+    // 非致命步骤失败后仍继续跑其余独立步骤，让同一轮工件保留后续行为证据；
+    // 最终退出码仍为失败，不会把红步骤放行。
+    if (!fatal) return undefined
     throw error
   }
 }
 
 function finish() {
   report.finishedAt = new Date().toISOString()
+  report.failedStepCount = failedSteps
   writeFileSync(resolve(out, 'report.json'), JSON.stringify(report, null, 2))
 }
 
@@ -96,15 +103,22 @@ async function api(method, path, { token, body, raw } = {}) {
 
 const dataOf = (body) => (body && typeof body === 'object' && 'data' in body ? body.data : body)
 
-async function uploadNote(token, { noteId, title, body, createdAtMillis, rootMillis, revision, baseVersionId }) {
+async function uploadNote(token, {
+  noteId, title, body, blocks, summary, overview, tags,
+  createdAtMillis, rootMillis, revision, baseVersionId,
+}) {
   const versionId = randomUUID()
+  const noteBlocks = blocks ?? [{ id: randomUUID(), kind: 'markdown', text: body }]
   const note = {
     schemaVersion: 1,
     id: noteId,
     revision,
     title,
     createdAtMillis,
-    blocks: [{ id: randomUUID(), kind: 'markdown', text: body }],
+    blocks: noteBlocks,
+    ...(summary ? { summary } : {}),
+    ...(overview ? { overview } : {}),
+    ...(tags ? { tags } : {}),
   }
   const inputJson = JSON.stringify({
     schemaVersion: 1,
@@ -114,7 +128,10 @@ async function uploadNote(token, { noteId, title, body, createdAtMillis, rootMil
     recordings: [],
   })
   const noteRaw = Buffer.from(JSON.stringify(note), 'utf8')
-  const markdown = Buffer.from(body, 'utf8')
+  const markdown = Buffer.from(
+    noteBlocks.filter((block) => block.kind === 'markdown').map((block) => block.text).join('\n\n'),
+    'utf8',
+  )
   const files = [
     { path: 'note.json', kind: 'Document', sha256: sha256(noteRaw), sizeBytes: noteRaw.length },
     { path: 'document.md', kind: 'Markdown', sha256: sha256(markdown), sizeBytes: markdown.length },
@@ -247,6 +264,9 @@ const NOTES = {
     editedMillis: utc(2026, 11, 21) },
   private: { noteId: randomUUID(), title: '乙·私有笔记' },
   paging: [],
+  multiBlock: { noteId: randomUUID(), title: '甲·两块定位', createdMillis: utc(2026, 9, 10) },
+  derived: { noteId: randomUUID(), title: '甲·派生来源隔离', createdMillis: utc(2026, 9, 11) },
+  returnPaging: [],
 }
 
 await run('甲·正文定位：创建 → 正文编辑（真实版本链）', async () => {
@@ -263,15 +283,36 @@ await run('甲·正文定位：创建 → 正文编辑（真实版本链）', as
 })
 
 await run('甲·材料定位：创建 → 仅整理（正文不变，材料包根更晚）', async () => {
-  const body = '材料篇正文（同含 梯度），整理产物含关键词。'
+  // 正文不含查询词，只有整理产物（总结/概览/标签）命中，用来隔离同一篇的派生来源。
+  const body = '材料篇正文（整理产物另存）。'
   NOTES.material.v1 = await uploadNote(jia.token, {
     noteId: NOTES.material.noteId, title: NOTES.material.title, body,
+    summary: '材料总结：梯度裁剪参数。',
+    overview: '概览：梯度概览。',
+    tags: ['梯度'],
     createdAtMillis: NOTES.material.createdMillis, rootMillis: NOTES.material.createdMillis, revision: 1,
   })
   NOTES.material.v2 = await uploadNote(jia.token, {
     noteId: NOTES.material.noteId, title: NOTES.material.title, body,
+    summary: '材料总结：梯度裁剪参数。',
+    overview: '概览：梯度概览。',
+    tags: ['梯度'],
     createdAtMillis: NOTES.material.createdMillis, rootMillis: NOTES.material.materialRootMillis,
     revision: 1, baseVersionId: NOTES.material.v1,
+  })
+})
+
+await run('甲·同篇两块：查询词只落在第 2 块', async () => {
+  NOTES.multiBlock.block1 = randomUUID()
+  NOTES.multiBlock.block2 = randomUUID()
+  NOTES.multiBlock.v1 = await uploadNote(jia.token, {
+    noteId: NOTES.multiBlock.noteId, title: NOTES.multiBlock.title,
+    blocks: [
+      { id: NOTES.multiBlock.block1, kind: 'markdown', text: '第一块只写开场，不含查询词。' },
+      { id: NOTES.multiBlock.block2, kind: 'markdown', text: '第二块写学习率调度与余量。' },
+    ],
+    createdAtMillis: NOTES.multiBlock.createdMillis,
+    rootMillis: NOTES.multiBlock.createdMillis, revision: 1,
   })
 })
 
@@ -297,6 +338,19 @@ await run('22 篇分页样本（真实页大小 20 → 两页）', async () => {
       createdAtMillis: created, rootMillis: created, revision: 1,
     })
     NOTES.paging.push({ noteId, title: `甲·分页${index}` })
+  }
+})
+
+await run('45 篇返回位置样本（真实页大小 20 → 三页）', async () => {
+  for (let index = 1; index <= 45; index += 1) {
+    const noteId = randomUUID()
+    const created = utc(2026, 7, 1) + index * 60_000
+    await uploadNote(jia.token, {
+      noteId, title: `甲·返回词${String(index).padStart(2, '0')}`,
+      body: `返回词 第 ${index} 篇，用于核对从后页打开后的浏览位置。`,
+      createdAtMillis: created, rootMillis: created, revision: 1,
+    })
+    NOTES.returnPaging.push({ noteId, title: `甲·返回词${String(index).padStart(2, '0')}` })
   }
 })
 
@@ -399,7 +453,7 @@ try {
       `材料篇最后编辑当前应为材料包根：${materialCard}`)
     await page.screenshot({ path: resolve(out, '01-list-modified-order.png'), fullPage: true })
     return { bodyCard, materialCard, expected: { created, edited, materialCreated, materialModified } }
-  })
+  }, { fatal: false })
 
   await run('切换「最近创建」：两种排序行序相反，双时间保持可见', async () => {
     const modifiedOrder = await listOrder(page)
@@ -424,7 +478,7 @@ try {
       `切换后双时间应保持可见：${card}`)
     await page.screenshot({ path: resolve(out, '02-list-created-order.png'), fullPage: true })
     return { modifiedOrder, createdOrder, modifiedPair, createdPair, card }
-  })
+  }, { fatal: false })
 
   await run('展开卡片：明细仍显示创建与最后编辑，并给出处理详情', async () => {
     const card = page.locator(`article[data-note-id="${NOTES.body.noteId}"]`)
@@ -440,13 +494,13 @@ try {
       '展开状态应可识别')
     await page.screenshot({ path: resolve(out, '03-list-expanded.png'), fullPage: true })
     return { text: text.slice(0, 400) }
-  })
+  }, { fatal: false })
 
   await run('甲列表看不到乙的私有笔记', async () => {
     const texts = await page.$$eval('article[data-note-id]', (nodes) => nodes.map((node) => node.textContent))
     assert.ok(!texts.some((text) => text?.includes(NOTES.private.title)), '甲列表出现乙私有笔记')
     return { cards: texts.length }
-  })
+  }, { fatal: false })
 
   const search = await newContext(jia.token)
   await run('甲搜索「梯度」：真实命中两篇并标来源', async () => {
@@ -460,23 +514,46 @@ try {
     assert.equal(cards.length, 2, `应命中两篇：${JSON.stringify(cards)}`)
     assert.ok(cards.some((card) => card.href?.includes(NOTES.body.noteId) && card.text?.includes('命中：正文')),
       `正文篇应标来源正文：${JSON.stringify(cards)}`)
-    assert.ok(cards.some((card) => card.href?.includes(NOTES.material.noteId)), '材料篇应命中')
+    const materialCard = cards.find((card) => card.href?.includes(NOTES.material.noteId))
+    assert.ok(materialCard, '材料篇应命中')
+    assert.ok(materialCard.text?.includes('命中：总结'), `材料篇应标来源总结：${materialCard.text}`)
+    assert.ok(materialCard.text?.includes('命中：概览') && materialCard.text?.includes('命中：标签'),
+      `同一篇的派生来源应分别列出：${materialCard.text}`)
     assert.ok(!cards.some((card) => card.href?.includes(NOTES.private.noteId)), '甲搜索出现乙私有笔记')
     await search.screenshot({ path: resolve(out, '04-search-results.png'), fullPage: true })
     return { cards }
   })
 
-  await run('从结果打开正确笔记并定位来源，返回后保留查询与已载入结果', async () => {
+  await run('从结果打开正确笔记，最终高亮可见，返回后保留查询与已载入结果', async () => {
     await search.getByRole('link', { name: new RegExp(NOTES.body.title) }).click()
     await search.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
     const banner = search.locator('div[role="status"]').filter({ hasText: '来自全文搜索' })
     await banner.first().waitFor({ state: 'visible', timeout: 25_000 })
-    const bannerText = await banner.first().innerText()
-    assert.ok(bannerText.includes('正文'), `来源应标正文：${bannerText}`)
     const opened = new URL(search.url())
     assert.equal(opened.searchParams.get('note'), NOTES.body.noteId, '打开的笔记身份不符')
     assert.equal(opened.searchParams.get('q'), '梯度', '打开后应保留查询')
     assert.equal(opened.searchParams.get('field'), 'body', '应带命中字段')
+    assert.equal(opened.searchParams.get('index'), '1', '应带命中块号')
+    // 最终状态必须是「已定位」，不能一直停在「正在核对命中位置…」。
+    const notice = search.getByRole('status', { name: '全文搜索定位' })
+    await search.waitForFunction(() => {
+      const node = document.querySelector('[data-search-target-status]')
+      return node?.getAttribute('data-search-target-status') === 'found'
+    }, undefined, { timeout: 25_000 })
+    const bannerText = await banner.first().innerText()
+    assert.ok(bannerText.includes('已在当前页面'), `来源横幅应显示已定位：${bannerText}`)
+    assert.ok((await notice.innerText()).includes('已定位到命中位置'), '编辑器应显示最终定位状态')
+    const hitBlock = search.locator('[data-search-hit="body"]')
+    await hitBlock.first().waitFor({ state: 'visible', timeout: 10_000 })
+    const marked = await search.$$eval('[data-search-highlight="excerpt"] mark',
+      (nodes) => nodes.map((node) => node.textContent))
+    assert.ok(marked.includes('梯度'), `可见高亮应标出查询词：${JSON.stringify(marked)}`)
+    const selection = await search.getByLabel('正文块 1').evaluate((element) => ({
+      start: element.selectionStart,
+      end: element.selectionEnd,
+      text: element.value.slice(element.selectionStart, element.selectionEnd),
+    }))
+    assert.equal(selection.text, '梯度', `选中范围应为查询词：${JSON.stringify(selection)}`)
     await search.screenshot({ path: resolve(out, '05-opened-from-search.png'), fullPage: true })
     await search.getByRole('link', { name: '返回搜索结果' }).click()
     await search.waitForURL(/\/search\?/, { timeout: 25_000 })
@@ -491,8 +568,70 @@ try {
     }, { bodyId: NOTES.body.noteId, materialId: NOTES.material.noteId }, { timeout: 25_000 })
     const kept = await search.$$eval('a[href*="/native-notes?note="]', (nodes) => nodes.length)
     assert.equal(kept, 2, '返回后应保留已载入结果')
+    const restored = await search.$eval(
+      `a[data-search-result="note|${NOTES.body.noteId}|"]`,
+      (node) => ({ current: node.getAttribute('aria-current'), returned: node.getAttribute('data-search-returned') }),
+    )
+    assert.equal(restored.current, 'true', '返回后应重新标出刚打开的命中')
+    assert.equal(restored.returned, 'true', '返回后命中行应有可见标记')
     await search.screenshot({ path: resolve(out, '06-search-returned.png'), fullPage: true })
-    return { bannerText, returnedUrl: search.url(), kept }
+    return { bannerText, returnedUrl: search.url(), kept, selection, marked, restored }
+  })
+
+  await run('同篇派生来源隔离：总结命中进入来源提示，不伪造正文高亮', async () => {
+    await search.goto(`${base}/search?q=${encodeURIComponent('梯度')}&scope=note`,
+      { waitUntil: 'domcontentloaded' })
+    const materialLink = search.locator(`a[href*="${NOTES.material.noteId}"]`).first()
+    await materialLink.waitFor({ state: 'visible', timeout: 25_000 })
+    const href = new URL(await materialLink.getAttribute('href'), base)
+    // 正文不含查询词，首选来源应落到总结。
+    assert.equal(href.searchParams.get('field'), 'summary', `派生来源应取总结：${href.search}`)
+    assert.equal(href.searchParams.get('index'), null, '总结来源没有块号')
+    await materialLink.click()
+    await search.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
+    await search.waitForFunction(() => {
+      const node = document.querySelector('[data-search-target-status]')
+      return node?.getAttribute('data-search-target-status') === 'elsewhere'
+    }, undefined, { timeout: 25_000 })
+    const noticeText = await search.getByRole('status', { name: '全文搜索定位' }).innerText()
+    assert.ok(noticeText.includes('该内容不在当前正文编辑区展示'), `应给出派生来源提示：${noticeText}`)
+    assert.equal(await search.locator('[data-search-hit]').count(), 0, '派生来源不得伪造成正文命中')
+    assert.equal(await search.locator('[data-search-highlight="excerpt"]').count(), 0, '未定位时不得渲染高亮摘录')
+    await search.screenshot({ path: resolve(out, '12-derived-source.png'), fullPage: true })
+    await search.getByRole('link', { name: '返回搜索结果' }).click()
+    await search.waitForURL(/\/search\?/, { timeout: 25_000 })
+    return { href: `${href.pathname}${href.search}`, noticeText }
+  })
+
+  await run('正文命中按稳定块 ID 定位到第 2 块', async () => {
+    await search.goto(`${base}/search?q=${encodeURIComponent('学习率')}&scope=note`,
+      { waitUntil: 'domcontentloaded' })
+    const link = search.locator(`a[href*="${NOTES.multiBlock.noteId}"]`).first()
+    await link.waitFor({ state: 'visible', timeout: 25_000 })
+    const href = new URL(await link.getAttribute('href'), base)
+    assert.equal(href.searchParams.get('field'), 'body', '正文命中应标正文')
+    assert.equal(href.searchParams.get('index'), '2', `应带第 2 块：${href.search}`)
+    await link.click()
+    await search.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
+    await search.waitForFunction(() => {
+      const node = document.querySelector('[data-search-target-status]')
+      return node?.getAttribute('data-search-target-status') === 'found'
+    }, undefined, { timeout: 25_000 })
+    const hitCount = await search.locator('[data-search-hit="body"]').count()
+    assert.equal(hitCount, 1, `只应高亮一个块：${hitCount}`)
+    const block2 = search.getByLabel('正文块 2')
+    const block2Text = await block2.inputValue()
+    assert.ok(block2Text.includes('第二块写学习率调度'), `应高亮第 2 块：${block2Text}`)
+    const selection = await block2.evaluate((element) => ({
+      start: element.selectionStart,
+      end: element.selectionEnd,
+      text: element.value.slice(element.selectionStart, element.selectionEnd),
+    }))
+    assert.equal(selection.text, '学习率', `第 2 块应选中查询词：${JSON.stringify(selection)}`)
+    await search.screenshot({ path: resolve(out, '13-second-block.png'), fullPage: true })
+    await search.getByRole('link', { name: '返回搜索结果' }).click()
+    await search.waitForURL(/\/search\?/, { timeout: 25_000 })
+    return { href: `${href.pathname}${href.search}`, hitCount, block2Text, selection }
   })
 
   const failPageTwo = { enabled: true, hits: 0, totalCount: NOTES.paging.length }
@@ -535,6 +674,164 @@ try {
     })
     await paging.screenshot({ path: resolve(out, '08-search-page2-retried.png'), fullPage: true })
     return { firstPage, retained, after: hrefs.length, unique: unique.size, scrollBefore }
+  })
+
+  const returns = await newContext(jia.token)
+  await run('从后页打开：返回恢复已加载页、非零浏览位置，并可继续翻页', async () => {
+    await returns.goto(`${base}/search?q=${encodeURIComponent('返回词')}&scope=note`,
+      { waitUntil: 'domcontentloaded' })
+    await returns.getByText(/已加载 20 \/ 45 条/).waitFor({ state: 'visible', timeout: 30_000 })
+    await returns.getByRole('button', { name: '加载更多搜索结果' }).click()
+    await returns.getByText(/已加载 40 \/ 45 条/).waitFor({ state: 'visible', timeout: 30_000 })
+    assert.equal(new URL(returns.url()).searchParams.get('page'), '2', '加载后页后 URL 应记录第 2 页')
+
+    const scroller = returns.locator('[data-search-results-scroller]')
+    await scroller.evaluate((node) => {
+      node.scrollTop = node.scrollHeight
+    })
+
+    // 相关性排序下第 2 页的具体顺序不固定，从已加载的第 2 页里动态取末尾一条，
+    // 既保证「从后页打开」，也与滚动到容器底部后的可见结果一致。
+    const loadedHrefs = await returns.$$eval('a[data-search-result^="note|"]',
+      (nodes) => nodes.map((node) => node.getAttribute('href') ?? ''))
+    assert.equal(loadedHrefs.length, 40, `加载两页后应有 40 条：${loadedHrefs.length}`)
+    const targetNoteId = new URL(loadedHrefs.at(-1), base).searchParams.get('note')
+    const target = NOTES.returnPaging.find((item) => item.noteId === targetNoteId)
+    assert.ok(target, `第 2 页目标笔记应来自返回样本：${targetNoteId}`)
+    const targetTitle = target.title
+    const targetLink = returns.getByRole('link', { name: new RegExp(targetTitle) })
+    // 让浏览器先把目标滚进视口，再量点击瞬间的位置，避免点击自动滚动干扰对照。
+    await targetLink.scrollIntoViewIfNeeded()
+    const scrollBefore = await scroller.evaluate((node) => node.scrollTop)
+    assert.ok(scrollBefore > 0, `点击前必须是非零浏览位置：${scrollBefore}`)
+    await targetLink.click()
+    await returns.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
+    const opened = new URL(returns.url())
+    assert.equal(opened.searchParams.get('note'), target.noteId, '应打开点击的那一篇')
+    assert.equal(opened.searchParams.get('page'), '2', '打开后应保留已加载到第 2 页')
+    await returns.waitForFunction(() => {
+      const node = document.querySelector('[data-search-target-status]')
+      return node?.getAttribute('data-search-target-status') === 'found'
+    }, undefined, { timeout: 25_000 })
+    const marked = await returns.$$eval('[data-search-highlight="excerpt"] mark',
+      (nodes) => nodes.map((node) => node.textContent))
+    assert.ok(marked.includes('返回词'), `从后页打开也应最终高亮查询词：${JSON.stringify(marked)}`)
+
+    await returns.getByRole('link', { name: '返回搜索结果' }).click()
+    await returns.waitForURL(/\/search\?/, { timeout: 25_000 })
+    await returns.getByText(/已加载 40 \/ 45 条/).waitFor({ state: 'visible', timeout: 30_000 })
+    const returned = new URL(returns.url())
+    assert.equal(returned.searchParams.get('q'), '返回词', '返回后应保留查询')
+    assert.equal(returned.searchParams.get('scope'), 'note', '返回后应保留范围')
+    assert.equal(returned.searchParams.get('page'), '2', '返回后应保留已加载的第 2 页')
+    assert.equal(await returns.getByLabel('全局搜索关键词').inputValue(), '返回词', '返回后输入框应保留查询词')
+    await returns.waitForFunction((before) => {
+      const node = document.querySelector('[data-search-results-scroller]')
+      return node && Math.abs(node.scrollTop - before) <= 80
+    }, scrollBefore, { timeout: 10_000 })
+    const scrollAfter = await scroller.evaluate((node) => node.scrollTop)
+    assert.ok(scrollAfter > 0, `返回后浏览位置应为非零：${scrollAfter}`)
+    const anchor = returns.locator(`a[data-search-result="note|${target.noteId}|"]`)
+    assert.equal(await anchor.getAttribute('aria-current'), 'true', '返回后应重新标出点击的命中')
+    await returns.screenshot({ path: resolve(out, '14-returned-page2-position.png'), fullPage: true })
+
+    await returns.getByRole('button', { name: '加载更多搜索结果' }).click()
+    await returns.getByText(/已加载 45 \/ 45 条/).waitFor({ state: 'visible', timeout: 30_000 })
+    const hrefs = await returns.$$eval('a[href*="/native-notes?note="]',
+      (nodes) => nodes.map((node) => node.getAttribute('href') ?? ''))
+    assert.equal(hrefs.length, 45, `返回后应能继续翻到 45 条：${hrefs.length}`)
+    assert.equal(new Set(hrefs).size, 45, '继续翻页不应重复')
+    assert.equal(new URL(returns.url()).searchParams.get('page'), '3', '继续翻页后 URL 应记录第 3 页')
+    report.returnPath = {
+      noteId: target.noteId,
+      scrollBefore,
+      scrollAfter,
+      loadedAfterReturn: 40,
+      loadedAfterContinue: hrefs.length,
+      pageAfterReturn: '2',
+      pageAfterContinue: '3',
+      marked,
+    }
+    await returns.screenshot({ path: resolve(out, '15-continued-page3.png'), fullPage: true })
+    return report.returnPath
+  })
+
+  await run('持久化读回：来源位置、当前版本块身份与跨页稳定 ID', async () => {
+    const multi = await api(
+      'GET',
+      `/api/v1/search?q=${encodeURIComponent('学习率')}&scope=note&page=1&pageSize=20`,
+      { token: jia.token },
+    )
+    const multiItem = (dataOf(multi.body)?.items ?? []).find((item) => item.id === NOTES.multiBlock.noteId)
+    assert.ok(multiItem, `搜索应命中第 2 块笔记：${JSON.stringify(multi.body)?.slice(0, 200)}`)
+    assert.deepEqual(
+      (multiItem.fieldLocations ?? []).map((location) => [location.field, location.index ?? null]),
+      [['body', 2]],
+      `搜索来源应为正文第 2 块：${JSON.stringify(multiItem.fieldLocations)}`,
+    )
+    const current = await api('GET', `/api/v1/native-notes/${NOTES.multiBlock.noteId}/current`,
+      { token: jia.token })
+    const currentBody = dataOf(current.body)
+    const currentNote = JSON.parse(currentBody.inputJson).note
+    assert.equal(currentNote.blocks[1].id, NOTES.multiBlock.block2, '第 2 块稳定 ID 应可读回')
+    assert.ok(currentNote.blocks[1].text.includes('学习率'), '读回第 2 块应含查询词')
+    assert.ok(!currentNote.blocks[0].text.includes('学习率'), '第 1 块不应含查询词')
+    const list = await api('GET', '/api/v1/native-notes?limit=100', { token: jia.token })
+    const listRow = (dataOf(list.body)?.items ?? []).find((item) => item.noteId === NOTES.multiBlock.noteId)
+    assert.equal(listRow?.currentVersionId, currentBody.upload.versionId, '列表与当前版本应指向同一版')
+
+    const derived = await api(
+      'GET',
+      `/api/v1/search?q=${encodeURIComponent('梯度')}&scope=note&page=1&pageSize=20`,
+      { token: jia.token },
+    )
+    const derivedItem = (dataOf(derived.body)?.items ?? []).find((item) => item.id === NOTES.material.noteId)
+    assert.ok(derivedItem, '同词两篇应同时命中正文篇与派生来源篇')
+    assert.deepEqual(
+      (derivedItem.fieldLocations ?? []).map((location) => location.field),
+      ['summary', 'overview', 'tags'],
+      `派生来源篇只应命中整理产物：${JSON.stringify(derivedItem.fieldLocations)}`,
+    )
+    const materialCurrent = await api('GET', `/api/v1/native-notes/${NOTES.material.noteId}/current`,
+      { token: jia.token })
+    const materialNote = JSON.parse(dataOf(materialCurrent.body).inputJson).note
+    assert.ok((materialNote.blocks ?? []).every((block) => !block.text?.includes('梯度')),
+      '派生来源篇正文不得含查询词，否则来源隔离不成立')
+    assert.ok(materialNote.summary.includes('梯度'), '派生来源篇总结应含查询词')
+
+    const all = []
+    for (let pageNo = 1; pageNo <= 3; pageNo += 1) {
+      const page = await api(
+        'GET',
+        `/api/v1/search?q=${encodeURIComponent('返回词')}&scope=note&page=${pageNo}&pageSize=20`,
+        { token: jia.token },
+      )
+      all.push(...(dataOf(page.body)?.items ?? []))
+    }
+    assert.equal(all.length, 45, `三页应读回 45 条：${all.length}`)
+    assert.equal(new Set(all.map((item) => item.id)).size, 45, '跨页读回不应重复')
+    assert.ok(all.every((item) => typeof item.sortKey === 'string' && item.sortKey.length > 0),
+      '每条结果都应带稳定排序键')
+    report.persistence = {
+      multiBlock: {
+        noteId: NOTES.multiBlock.noteId,
+        blockId: NOTES.multiBlock.block2,
+        fieldLocations: multiItem.fieldLocations,
+        currentVersionId: currentBody.upload.versionId,
+      },
+      derivedSource: {
+        noteId: NOTES.material.noteId,
+        fieldLocations: derivedItem.fieldLocations,
+      },
+      pagedSearch: {
+        query: '返回词',
+        total: all.length,
+        unique: new Set(all.map((item) => item.id)).size,
+        firstSortKey: all[0]?.sortKey ?? null,
+        lastSortKey: all.at(-1)?.sortKey ?? null,
+      },
+    }
+    return report.persistence
   })
 
   const lateFirstPage = { query: '分页词', ms: 3000 }
@@ -586,6 +883,7 @@ try {
   })
 
   assert.deepEqual(report.consoleErrors, [], `浏览器控制台错误：${JSON.stringify(report.consoleErrors)}`)
+  assert.equal(failedSteps, 0, `本轮有 ${failedSteps} 个步骤失败`)
   finish()
   process.stdout.write(`\n全部通过，证据目录：${out}\n`)
 } finally {

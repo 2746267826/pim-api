@@ -385,6 +385,13 @@ describe('NativeNotesPage', () => {
     const block = screen.getByLabelText('正文块 1') as HTMLTextAreaElement
     await waitFor(() => expect(document.activeElement).toBe(block))
     expect(block.selectionStart).toBe(block.value.indexOf('保留'))
+    // 定位成功后页面必须给出最终状态，而不是一直停在「正在核对命中位置…」。
+    expect(await screen.findByText(/已定位到命中位置/)).toBeTruthy()
+    expect(screen.getByRole('status', { name: '全文搜索定位' })
+      .getAttribute('data-search-target-status')).toBe('found')
+    const marked = document.querySelectorAll('[data-search-highlight="excerpt"] mark')
+    expect(marked.length).toBeGreaterThan(0)
+    expect([...marked].map((node) => node.textContent)).toContain('保留')
     expect(screen.getByRole('link', { name: '返回搜索结果' }).getAttribute('href'))
       .toBe('/search?q=%E4%BF%9D%E7%95%99&scope=note&match=any&sort=recent_created')
   })

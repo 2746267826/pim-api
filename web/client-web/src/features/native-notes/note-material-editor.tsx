@@ -23,7 +23,9 @@ import { exportAndroidNotePackage } from './material-package'
 import {
   firstNoteSearchTermPosition,
   noteSearchFieldLabel,
+  noteSearchExcerpt,
   noteSearchTextMatches,
+  type NoteSearchExcerptSegment,
   type NoteSearchTarget,
   type NoteSearchTargetStatus,
 } from '@/features/search/note-result-target'
@@ -449,79 +451,112 @@ function LoadedEditor({
   const blockRefs = useRef(new Map<string, HTMLTextAreaElement>())
   const targetNoticeRef = useRef<HTMLDivElement>(null)
   const [targetStatus, setTargetStatus] = useState<NoteSearchTargetStatus>('idle')
+  const [targetExcerpt, setTargetExcerpt] = useState<NoteSearchExcerptSegment[] | null>(null)
+  const [targetBlockId, setTargetBlockId] = useState<string | null>(null)
+  const [targetTitle, setTargetTitle] = useState(false)
+  const targetQuery = searchTarget?.query ?? ''
+  const targetField = searchTarget?.field ?? ''
+  const targetIndex = searchTarget?.index ?? null
 
   useEffect(() => {
-    if (!searchTarget) {
+    setTargetExcerpt(null)
+    setTargetBlockId(null)
+    setTargetTitle(false)
+    if (!targetField || !targetQuery) {
       setTargetStatus('idle')
       onSearchTargetStatus?.('idle')
       return
     }
-    const field = searchTarget.field
+    let cancelled = false
+    let frame: number | null = null
+    let timeout: ReturnType<typeof setTimeout> | null = null
+    let attempts = 0
+    const finish = (status: NoteSearchTargetStatus) => {
+      if (cancelled) return
+      setTargetStatus(status)
+      onSearchTargetStatus?.(status)
+    }
+    const schedule = (locate: () => boolean) => {
+      const step = () => {
+        if (cancelled) return
+        if (locate()) return
+        attempts += 1
+        // 正文块可能晚于外层容器一帧挂载；只做有界重试，避免永远停在“正在核对”。
+        if (attempts > 40) {
+          finish('missing')
+          targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+          return
+        }
+        frame = window.requestAnimationFrame
+          ? window.requestAnimationFrame(step)
+          : (timeout = setTimeout(step, 16), null)
+      }
+      step()
+    }
+    const field = targetField
     const focusElement = (element: HTMLElement | null | undefined) => {
       if (!element) return false
       element.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
       element.focus({ preventScroll: true })
       return true
     }
-    const locate = () => {
+    const locate = (): boolean => {
       if (field === 'title') {
         const element = titleRef.current
         const found = element && noteSearchTextMatches(
           element.value,
-          searchTarget.query,
+          targetQuery,
         )
-          ? focusElement(element)
-          : false
-        setTargetStatus(found ? 'found' : 'missing')
-        onSearchTargetStatus?.(found ? 'found' : 'missing')
+        if (!element) return false
+        const matched = Boolean(found && focusElement(element))
+        finish(matched ? 'found' : 'missing')
         if (found && element) {
-          const term = firstNoteSearchTermPosition(element.value, searchTarget.query)
+          setTargetTitle(true)
+          setTargetExcerpt(noteSearchExcerpt(element.value, targetQuery))
+          const term = firstNoteSearchTermPosition(element.value, targetQuery)
           if (term) element.setSelectionRange(term.at, term.at + term.term.length)
         } else {
           targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
         }
-        return
+        return true
       }
       if (field === 'body') {
-        const targetIndex = searchTarget.index
         if (targetIndex === null) {
           targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
-          setTargetStatus('missing')
-          onSearchTargetStatus?.('missing')
-          return
+          finish('missing')
+          return true
         }
         const rawBlock = initialBlocks[targetIndex - 1]
         const block = rawBlock?.kind === 'markdown' ? rawBlock : null
         const element = block ? blockRefs.current.get(block.id) : null
-        const found = element && noteSearchTextMatches(
+        if (!element) return false
+        const found = noteSearchTextMatches(
           element.value,
-          searchTarget.query,
+          targetQuery,
         )
-          ? focusElement(element)
-          : false
-        setTargetStatus(found ? 'found' : 'missing')
-        onSearchTargetStatus?.(found ? 'found' : 'missing')
+        finish(found ? 'found' : 'missing')
         if (found && element) {
-          const term = firstNoteSearchTermPosition(element.value, searchTarget.query)
+          setTargetBlockId(block!.id)
+          setTargetExcerpt(noteSearchExcerpt(element.value, targetQuery))
+          focusElement(element)
+          const term = firstNoteSearchTermPosition(element.value, targetQuery)
           if (term) element.setSelectionRange(term.at, term.at + term.term.length)
-          targetNoticeRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
         } else {
           targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
         }
-        return
+        return true
       }
       targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
-      setTargetStatus('elsewhere')
-      onSearchTargetStatus?.('elsewhere')
+      finish('elsewhere')
+      return true
     }
-    const frame = window.requestAnimationFrame
-      ? window.requestAnimationFrame(locate)
-      : window.setTimeout(locate, 0)
+    schedule(locate)
     return () => {
-      if (window.cancelAnimationFrame) window.cancelAnimationFrame(frame)
-      else window.clearTimeout(frame)
+      cancelled = true
+      if (frame !== null && window.cancelAnimationFrame) window.cancelAnimationFrame(frame)
+      if (timeout !== null) window.clearTimeout(timeout)
     }
-  }, [initialBlocks, initialTitle, onSearchTargetStatus, searchTarget])
+  }, [initialBlocks, onSearchTargetStatus, targetField, targetIndex, targetQuery])
   useLayoutEffect(() => {
     draftSnapshotRef.current = { title, blocks, baseVersionId }
   }, [baseVersionId, blocks, title])
@@ -1025,6 +1060,9 @@ function LoadedEditor({
           role="status"
           aria-label="全文搜索定位"
           tabIndex={-1}
+          data-search-target-status={targetStatus}
+          data-search-target-field={searchTarget.field}
+          data-search-target-index={searchTarget.index ?? undefined}
           className="rounded-ctl border border-info-border bg-info-soft px-3 py-2 text-xs leading-5 text-text-2 outline-none focus-visible:ring-2 focus-visible:ring-primary"
         >
           全文搜索命中：{noteSearchFieldLabel(searchTarget.field)}
@@ -1036,6 +1074,20 @@ function LoadedEditor({
               : targetStatus === 'found'
                 ? ' 已定位到命中位置。'
                 : ' 正在核对命中位置…'}
+          {targetStatus === 'found' && targetExcerpt && (
+            <span
+              data-search-highlight="excerpt"
+              className="mt-1 block rounded-ctl bg-primary-soft px-2 py-1 text-[11px] leading-5 text-text-2"
+            >
+              {targetExcerpt.map((segment, index) => segment.hit
+                ? <mark
+                  key={index}
+                  data-search-highlight-term={segment.text}
+                  className="rounded-[3px] bg-warn-soft px-0.5 font-semibold text-text-1"
+                >{segment.text}</mark>
+                : <span key={index}>{segment.text}</span>)}
+            </span>
+          )}
         </div>
       )}
       {showVersionDetails && (
@@ -1062,7 +1114,10 @@ function LoadedEditor({
       )}
       <div>
         <Label htmlFor="native-note-title">笔记标题</Label>
-        <Input ref={titleRef} id="native-note-title" aria-label="笔记标题" className="mt-1" maxLength={500} value={title}
+        <Input ref={titleRef} id="native-note-title" aria-label="笔记标题"
+          data-search-hit={targetTitle && targetStatus === 'found' ? 'title' : undefined}
+          className={targetTitle && targetStatus === 'found' ? 'mt-1 ring-2 ring-primary/50' : 'mt-1'}
+          maxLength={500} value={title}
           disabled={!editable} onChange={(event) => {
             setTitle(event.target.value)
             setTextDirty(true)
@@ -1096,10 +1151,21 @@ function LoadedEditor({
           }}
         />}
         {blocks.map((block, index) => block.kind === 'markdown'
-          ? <div key={block.id} className="rounded-ctl border border-border bg-bg p-3">
+          ? <div
+            key={block.id}
+            data-search-hit={targetBlockId === block.id && targetStatus === 'found' ? 'body' : undefined}
+            className={targetBlockId === block.id && targetStatus === 'found'
+              ? 'rounded-ctl border border-primary bg-primary/5 p-3 ring-2 ring-primary/30'
+              : 'rounded-ctl border border-border bg-bg p-3'}
+          >
             <div className="mb-2 flex items-center justify-between gap-2">
               <Label htmlFor={`native-note-block-${block.id}`}>正文块 {index + 1}</Label>
-              <span className="text-[11px] text-text-4">Markdown · {block.text.length.toLocaleString()} 字符</span>
+              <span className="flex items-center gap-2">
+                {targetBlockId === block.id && targetStatus === 'found' && (
+                  <StatusBadge tone="info" dot={false} size="xs">搜索命中</StatusBadge>
+                )}
+                <span className="text-[11px] text-text-4">Markdown · {block.text.length.toLocaleString()} 字符</span>
+              </span>
             </div>
             <Textarea ref={(element) => {
               if (element) blockRefs.current.set(block.id, element)
