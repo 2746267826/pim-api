@@ -71,6 +71,9 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 return;
             var step = state.Steps.FirstOrDefault(x => x.Current.Status == "Running")
                 ?? (!state.StopRequested ? state.Steps.FirstOrDefault(x => x.Current.Status == "Queued") : null);
+            if (step is null && NoteAsrTaskStore.AwaitingRoutedCommit(state))
+                step = state.Steps.FirstOrDefault(x => x.Current.Status is not ("Queued" or "Running") &&
+                    (x.Current.Status != "Succeeded" || x.Current.EvidenceId is null));
             if (step is null) return;
             var requestId = step.Current.RequestId;
             var executionEpoch = step.ExecutionEpoch;
