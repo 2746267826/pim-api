@@ -719,7 +719,14 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                 : <div className="space-y-2">
                   {sources.error != null && <InlineAlert tone="crit" title="笔记库更新失败">
                     已保留当前列表与浏览位置。<span className="ml-1">{errorText(sources.error)}</span>
-                    <Button className="mt-2" size="sm" onClick={() => void sources.refetch()}>重试更新</Button>
+                    <Button
+                      className="mt-2"
+                      size="sm"
+                      loading={sources.isFetchingNextPage || (sources.isFetching && !sources.isFetchNextPageError)}
+                      onClick={() => void (sources.isFetchNextPageError ? sources.fetchNextPage() : sources.refetch())}
+                    >
+                      重试更新
+                    </Button>
                   </InlineAlert>}
                   {!filtered.length
                     ? <EmptyState
