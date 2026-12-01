@@ -318,10 +318,13 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
         if (sourceVersionId == request.VersionId) throw Invalid("新材料版本必须使用新的版本标识");
         var fingerprint = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(request, Json));
+        // A retained complete version may be cloned after another session advanced the current head.
+        // The clone must still preserve the exact source material; CompleteAsync then publishes the
+        // result as a Conflict candidate instead of replacing the newer current version.
         if (sourceEntry.NoteId != request.NoteId || sourceEntry.Phase != "Uploaded" ||
-            Current(ledger, request.NoteId) != sourceVersionId || clone.ExpectedCurrentVersionId != sourceVersionId ||
+            clone.ExpectedCurrentVersionId != sourceVersionId ||
             request.BaseVersionId != sourceVersionId)
-            throw Conflict("当前材料版本已变化或来源不是当前完整版本，请重新读取后再编辑");
+            throw Conflict("来源不是可续写的完整版本，或提交的预期当前版本与来源不一致");
         var source = await RequestAsync(userId, sourceVersionId, ct);
         var sourceFiles = NoteMaterialManifestValidator.Validate(source, ReadLimits);
         var sourceByPath = sourceFiles.Select((file, index) => (File: file, Index: index))
