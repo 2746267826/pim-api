@@ -41,7 +41,8 @@ public sealed class NoteSearchSourcesTests : IDisposable
             Assert.Single(bodyItem.GetProperty("matchedFields").EnumerateArray()).GetString());
         var bodyLocation = Assert.Single(bodyItem.GetProperty("fieldLocations").EnumerateArray());
         Assert.Equal("body", bodyLocation.GetProperty("field").GetString());
-        Assert.Equal(note.VersionId, bodyLocation.GetProperty("versionId").GetGuid());
+        Assert.Equal(1, bodyLocation.GetProperty("index").GetInt32());
+        Assert.Equal(note.NoteId.ToString("D"), bodyItem.GetProperty("id").GetString());
 
         // Range selection is applied before matching: a summary term cannot satisfy an
         // all-contains query when only body is selected, but the same note can satisfy it
@@ -85,7 +86,7 @@ public sealed class NoteSearchSourcesTests : IDisposable
         var note = await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
             "转写标题", 1_700_000_000_000L, 1_700_000_000_000L,
             Guid.NewGuid(), Guid.NewGuid(), null, 1, [Markdown("没有转写词的正文")]));
-        var taskId = await SeedLegacyTranscriptAsync(factory, owner.UserId, note,
+        var taskId = await SeedLegacyTranscriptAsync(factory, owner.UserId, note.VersionId,
             segmentIndex: 1, text: "合成转写词Q3");
 
         var data = await SearchAsync(client,
@@ -117,7 +118,7 @@ public sealed class NoteSearchSourcesTests : IDisposable
         var first = await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
             "旧版标题", 1_700_000_000_000L, 1_700_000_000_000L,
             noteId, firstVersion, null, 1, [Markdown("旧版正文")]));
-        await SeedLegacyTranscriptAsync(factory, owner.UserId, first,
+        await SeedLegacyTranscriptAsync(factory, owner.UserId, first.VersionId,
             segmentIndex: 1, text: "只在旧版存在的转写词Q7");
 
         await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
@@ -131,11 +132,11 @@ public sealed class NoteSearchSourcesTests : IDisposable
     }
 
     private static async Task<Guid> SeedLegacyTranscriptAsync(
-        WebApplicationFactory<Program> factory, Guid owner, NoteWrite note,
+        WebApplicationFactory<Program> factory, Guid owner, Guid versionId,
         int segmentIndex, string text)
     {
         var materials = factory.Services.GetRequiredService<NoteMaterialUploadStore>();
-        var version = await materials.GetAsync(owner, note.VersionId);
+        var version = await materials.GetAsync(owner, versionId);
         var asrTasks = factory.Services.GetRequiredService<NoteAsrTaskStore>();
         var taskId = Guid.NewGuid();
         var steps = Enumerable.Range(0, 2).Select(index => new NoteAsrStep
@@ -152,7 +153,7 @@ public sealed class NoteSearchSourcesTests : IDisposable
             Attempts = [new NoteAsrAttempt()]
         }).ToList();
         var state = await asrTasks.CreateAsync(owner,
-            new StartNoteAsrRequest(taskId, owner, note.VersionId, null, "auto"),
+            new StartNoteAsrRequest(taskId, owner, versionId, null, "auto"),
             version, steps, default);
         var logId = Guid.NewGuid();
         using (var scope = factory.Services.CreateScope())
@@ -283,7 +284,7 @@ public sealed class NoteSearchSourcesTests : IDisposable
     {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-        db.Tasks.Add(new TaskEntity
+        db.Set<TaskEntity>().Add(new TaskEntity
         {
             UserId = owner,
             Title = title,
