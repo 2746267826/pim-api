@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -140,6 +141,58 @@ public sealed class FirstAdminSetupE2ETests
 
         var after = await AuthRegistrationTestHost.TableCountsAsync(factory);
         Assert.Equal(before.Users, after.Users);
+    }
+
+    [Theory]
+    [InlineData("malformed-json")]
+    [InlineData("wrong-field-type")]
+    [InlineData("empty-body")]
+    public async Task Initialize_UnparseableBody_ReturnsUniformMessage_AndWritesNothing(string kind)
+    {
+        using var factory = AuthRegistrationTestHost.Create(
+            AuthRegistrationTestHost.NewDbName("setup-binding-invalid"));
+        var client = factory.CreateClient();
+        var before = await AuthRegistrationTestHost.TableCountsAsync(factory);
+        const string fixtureToken = "fixture-token-not-issued";
+        const string fixturePassword = "fixture-password-not-issued";
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/setup/initialize");
+        request.Content = kind switch
+        {
+            "malformed-json" => new StringContent(
+                $"{{\"token\":\"{fixtureToken}\",\"username\":\"broken-body\",\"password\":\"{fixturePassword}\"",
+                Encoding.UTF8, "application/json"),
+            "wrong-field-type" => new StringContent(
+                JsonSerializer.Serialize(new
+                {
+                    token = fixtureToken,
+                    username = 123,
+                    password = fixturePassword
+                }),
+                Encoding.UTF8, "application/json"),
+            _ => new StringContent(string.Empty, Encoding.UTF8, "application/json")
+        };
+
+        var response = await client.SendAsync(request);
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.False(string.IsNullOrWhiteSpace(body));
+        using var document = JsonDocument.Parse(body);
+        Assert.Equal(FirstAdminSetupErrors.InvalidCode,
+            document.RootElement.GetProperty("code").GetInt32());
+        Assert.Equal(FirstAdminSetupErrors.InvalidMessage,
+            document.RootElement.GetProperty("message").GetString());
+        Assert.DoesNotContain(fixtureToken, body, StringComparison.Ordinal);
+        Assert.DoesNotContain(fixturePassword, body, StringComparison.Ordinal);
+        foreach (var detail in new[] { "JSON", "Failed to read parameter", "LineNumber", "BytePosition" })
+            Assert.DoesNotContain(detail, body, StringComparison.OrdinalIgnoreCase);
+
+        var after = await AuthRegistrationTestHost.TableCountsAsync(factory);
+        Assert.Equal(before.Users, after.Users);
+        using var statusDocument = JsonDocument.Parse(
+            await (await client.GetAsync("/api/setup/status")).Content.ReadAsStringAsync());
+        Assert.True(statusDocument.RootElement.GetProperty("needsSetup").GetBoolean());
     }
 
     [Fact]

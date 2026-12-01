@@ -51,12 +51,15 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
     return ok
 
 
-def call_full(method: str, path: str, body=None, token=None, ops=False):
+def call_full(method: str, path: str, body=None, token=None, ops=False, raw_body=None):
     """发一次请求，返回 (status, parsed_body_or_text, headers)。永不抛异常。"""
     url = BASE + path
     data = None
     headers = {"Accept": "application/json"}
-    if body is not None:
+    if raw_body is not None:
+        data = raw_body
+        headers["Content-Type"] = "application/json"
+    elif body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
     if token:
@@ -99,6 +102,12 @@ def brief(payload, limit=220) -> str:
     else:
         text = str(payload)
     return text[:limit]
+
+
+def text_of(payload) -> str:
+    if isinstance(payload, (dict, list)):
+        return json.dumps(payload, ensure_ascii=False)
+    return str(payload)
 
 
 def data_of(payload):
@@ -179,6 +188,44 @@ def main() -> int:
         "displayName": "CI Acceptance",
     })
     check("旧公开注册入口 → 404", status == 404, f"status={status} {brief(old_register)}")
+
+    malformed_requests = [
+        (
+            "JSON 损坏",
+            b'{"token":"fixture-token-not-issued","username":"broken-body","password":"fixture-password-not-issued"',
+        ),
+        (
+            "字段类型错误",
+            json.dumps({
+                "token": "fixture-token-not-issued",
+                "username": 123,
+                "password": "fixture-password-not-issued",
+            }).encode("utf-8"),
+        ),
+        ("空请求体", b""),
+    ]
+    for name, raw_body in malformed_requests:
+        status, payload, _ = call_full("POST", "/api/setup/initialize", raw_body=raw_body)
+        payload_text = text_of(payload)
+        lower = payload_text.lower()
+        check(f"{name}初始化请求 → 400", status == 400,
+              f"status={status} {brief(payload)}")
+        check(f"{name}初始化请求统一 40010",
+              isinstance(payload, dict)
+              and payload.get("code") == 40010
+              and payload.get("message") == "token 或参数无效",
+              brief(payload))
+        check(f"{name}不回显解析细节或夹具凭据",
+              all(marker not in lower for marker in (
+                  "json", "failed to read parameter", "linenumber", "byteposition",
+                  "fixture-token-not-issued", "fixture-password-not-issued")),
+              brief(payload))
+
+    status, setup_after_invalid = call("GET", "/api/setup/status")
+    check("绑定失败不写用户（needsSetup 仍为 true）",
+          status == 200 and isinstance(setup_after_invalid, dict)
+          and setup_after_invalid.get("needsSetup") is True,
+          f"status={status} {brief(setup_after_invalid)}")
 
     if not BOOTSTRAP_TOKEN:
         print("\n❌ 缺少 PIM_BOOTSTRAP_TOKEN：无法调用正式初始化入口")

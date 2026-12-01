@@ -149,6 +149,18 @@ jobs:
           pkill -9 -f "Pim.Api" 2>/dev/null || true
           echo "API 已停止"
 
+      - name: 校验初始化绑定失败未记录解析细节
+        if: always()
+        run: |
+          set -euo pipefail
+          LOG="$RUNNER_TEMP/api.log"
+          [ -f "$LOG" ] || { echo "::error::缺少 API 日志"; exit 1; }
+          if grep -aE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine' "$LOG"; then
+            echo "::error::初始化绑定失败细节进入了 API 日志"
+            exit 1
+          fi
+          echo "✅ 初始化绑定失败未在 API 日志留下解析细节"
+
       - name: 上传前脱敏与逐值检查
         if: always()
         run: |
