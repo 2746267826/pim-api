@@ -280,10 +280,22 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
             if (baseEntry.ContentFingerprint == metadata.ContentFingerprint)
                 resolved = baseEntry.ContentSavedAtMillis;
             else if (baseEntry.ContentSavedAtMillis is { } previous && candidate <= previous)
+            {
                 // The content changed but the candidate is not newer than the previous trusted
                 // save, so it cannot be attributed to this save: the old client copied a stale
                 // value. Only a candidate strictly after the known save proves this edit.
                 resolved = null;
+                // WPF emits an unattached photo as a final photo block. Inserting the same
+                // photo at that boundary adds a blank line even within the same save.
+                if (candidate == previous && baseEntry.ContentFingerprint ==
+                    ContentFingerprint(note, document.RootElement.GetProperty("recordings"), ignorePhotoCardSeparator: true))
+                {
+                    var baseRequest = await RequestAsync(userId, baseId, ct);
+                    using var baseDocument = JsonDocument.Parse(baseRequest.InputJson);
+                    if (baseDocument.RootElement.GetProperty("note").GetProperty("revision").GetInt64() == revision)
+                        resolved = previous;
+                }
+            }
         }
         entry = entry with
         {
@@ -1224,38 +1236,52 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
     /// Identity of the note's content independent of block ids and package timestamps, so a
     /// same-content repackage can keep the previous trusted save clock while a real edit cannot.
     /// </summary>
-    internal static string ContentFingerprint(JsonElement note, JsonElement recordings)
+    private static string ContentFingerprint(JsonElement note, JsonElement recordings,
+        bool ignorePhotoCardSeparator = false)
     {
         var builder = new StringBuilder(1024);
         builder.Append("title:").Append(note.TryGetProperty("title", out var title) ? title.GetString() : null)
             .Append('\n');
         if (note.TryGetProperty("blocks", out var blocks) && blocks.ValueKind == JsonValueKind.Array)
-        foreach (var block in blocks.EnumerateArray())
         {
-            var kind = block.TryGetProperty("kind", out var kindNode) ? kindNode.GetString() : null;
-            switch (kind)
+            var next = blocks.EnumerateArray();
+            for (var hasBlock = next.MoveNext(); hasBlock;)
             {
-                case "markdown":
-                    builder.Append("md:").Append(
-                        block.TryGetProperty("text", out var text) ? text.GetString() : null);
-                    break;
-                case "photo":
-                    builder.Append("photo:")
-                        .Append(block.TryGetProperty("assetId", out var asset) ? asset.GetString() : null)
-                        .Append(':')
-                        .Append(block.TryGetProperty("mimeType", out var mime) ? mime.GetString() : null)
-                        .Append(':')
-                        .Append(block.TryGetProperty("sha256", out var sha) ? sha.GetString() : null);
-                    break;
-                case "ink":
-                    builder.Append("ink:")
-                        .Append(block.TryGetProperty("ink", out var ink) ? ink.GetRawText() : string.Empty);
-                    break;
-                default:
-                    builder.Append("other:").Append(kind).Append(':').Append(block.GetRawText());
-                    break;
+                var block = next.Current;
+                hasBlock = next.MoveNext();
+                var kind = block.TryGetProperty("kind", out var kindNode) ? kindNode.GetString() : null;
+                switch (kind)
+                {
+                    case "markdown":
+                        var markdown = block.TryGetProperty("text", out var text) ? text.GetString() : null;
+                        if (ignorePhotoCardSeparator && hasBlock &&
+                            next.Current.TryGetProperty("kind", out var nextKind) && nextKind.GetString() == "photo")
+                        {
+                            if (markdown?.EndsWith("\r\n\r\n", StringComparison.Ordinal) == true)
+                                markdown = markdown[..^4];
+                            else if (markdown?.EndsWith("\n\n", StringComparison.Ordinal) == true)
+                                markdown = markdown[..^2];
+                        }
+                        builder.Append("md:").Append(markdown);
+                        break;
+                    case "photo":
+                        builder.Append("photo:")
+                            .Append(block.TryGetProperty("assetId", out var asset) ? asset.GetString() : null)
+                            .Append(':')
+                            .Append(block.TryGetProperty("mimeType", out var mime) ? mime.GetString() : null)
+                            .Append(':')
+                            .Append(block.TryGetProperty("sha256", out var sha) ? sha.GetString() : null);
+                        break;
+                    case "ink":
+                        builder.Append("ink:")
+                            .Append(block.TryGetProperty("ink", out var ink) ? ink.GetRawText() : string.Empty);
+                        break;
+                    default:
+                        builder.Append("other:").Append(kind).Append(':').Append(block.GetRawText());
+                        break;
+                }
+                builder.Append('\n');
             }
-            builder.Append('\n');
         }
         if (recordings.ValueKind == JsonValueKind.Array)
         foreach (var recording in recordings.EnumerateArray())

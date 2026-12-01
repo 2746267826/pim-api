@@ -417,6 +417,45 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal(0, afterPhoto.Audio.RecordingCount);
     }
 
+    [Theory]
+    [InlineData("\n\n", 2, 8_000L, 8_000L)]
+    [InlineData("\r\n\r\n", 2, 8_000L, 8_000L)]
+    [InlineData("\n\n新正文", 2, 8_000L, null)]
+    [InlineData("\n\n", 3, 8_000L, null)]
+    [InlineData("\n\n", 3, 9_000L, 9_000L)]
+    public async Task RepackagingAnExistingPhotoOnlyIgnoresBlankLinesAtTheSameSaveBoundary(
+        string suffix, int cardRevision, long cardSaveMillis, long? expectedClock)
+    {
+        const long createdMillis = 1_000;
+        const long bodySaveMillis = 5_000;
+        const long photoSaveMillis = 8_000;
+        const string body = "梯度下降 学习率";
+        var noteId = Guid.NewGuid();
+        var assetId = Guid.NewGuid();
+        var image = PhotoBytes();
+        var store = Store();
+        var original = BuildVersion(noteId, Guid.NewGuid(), null, bodySaveMillis, createdMillis,
+            1, body, bodySaveMillis);
+        await UploadVersion(store, original);
+        var material = BuildVersion(noteId, Guid.NewGuid(), original.Request.VersionId,
+            photoSaveMillis, createdMillis, 2, body, photoSaveMillis,
+            photo: (Guid.NewGuid(), assetId, image));
+        var materialRow = await UploadVersion(store, material);
+        Assert.Equal(photoSaveMillis, materialRow.LastModifiedAt?.ToUnixTimeMilliseconds());
+
+        var card = BuildVersion(noteId, Guid.NewGuid(), material.Request.VersionId,
+            cardSaveMillis, createdMillis, cardRevision, body + suffix, cardSaveMillis,
+            photo: (Guid.NewGuid(), assetId, image));
+        var reopened = Store();
+        var cardRow = await UploadVersion(reopened, card);
+        Assert.Equal(card.Request.VersionId, cardRow.VersionId);
+        Assert.Equal(expectedClock, cardRow.LastModifiedAt?.ToUnixTimeMilliseconds());
+        Assert.Equal(card.Request.InputJson, (await reopened.GetCurrentAsync(_user, noteId)).InputJson);
+        var searchSource = Assert.Single(await reopened.ListSearchSourcesAsync(_user));
+        Assert.Equal(card.Request.VersionId, searchSource.VersionId);
+        Assert.Equal(expectedClock, searchSource.ContentSavedAtMillis);
+    }
+
     [Fact]
     public async Task FirstRecordingSavedToTheNoteAdvancesTheLastEditToItsSaveClockThenLaterRetriesKeepIt()
     {
