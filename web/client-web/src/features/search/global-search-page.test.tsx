@@ -82,8 +82,8 @@ function response(
   }
 }
 
-function page(entry = '/search?q=%E7%A0%94%E7%A9%B6') {
-  const client = new QueryClient({
+function page(entry = '/search?q=%E7%A0%94%E7%A9%B6', existingClient?: QueryClient) {
+  const client = existingClient ?? new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   })
   return render(
@@ -384,6 +384,75 @@ describe('GlobalSearchPage', () => {
       expect.objectContaining({ noteFields: [] }),
       expect.anything(),
     )
+  })
+
+  it('shows material hit labels and links to the exact pending card identity', async () => {
+    const materialHit: SearchResult = {
+      ...result('note', NOTE_ID, '材料笔记', `/native-notes?note=${NOTE_ID}`),
+      hasConflict: true,
+      matchedFields: ['标题', '图片文字', '手写文字'],
+      fieldLocations: [
+        { field: 'title', label: '标题', versionId: 'current-version' },
+        {
+          field: 'image',
+          label: '图片文字',
+          index: 1,
+          versionId: 'pending-version',
+          sourceId: 'image:block-1',
+          excerpt: '图片上的说明：梯度裁剪参数。',
+          pending: true,
+        },
+        {
+          field: 'handwriting',
+          label: '手写文字',
+          index: 2,
+          versionId: 'current-version',
+          sourceId: 'handwriting:block-2',
+          excerpt: '手写：梯度下降。',
+        },
+      ],
+    }
+    searchApiMock.query.mockResolvedValue(response([
+      group('note', '笔记', [materialHit], 1),
+      group('task', '任务', []),
+      group('event', '日程', []),
+    ]))
+
+    page(`/search?q=${encodeURIComponent('梯度')}&scope=note`)
+
+    expect(await screen.findByText('材料笔记')).toBeTruthy()
+    expect(screen.getByText('待确认来源')).toBeTruthy()
+    expect(screen.getByText('含冲突候选')).toBeTruthy()
+    expect(screen.getByText('命中：图片文字 · 待确认')).toBeTruthy()
+    expect(screen.getByText('命中：手写文字')).toBeTruthy()
+    const href = screen.getByRole('link', { name: /材料笔记/ }).getAttribute('href') ?? ''
+    const url = new URL(href, 'http://pim.local')
+    expect(url.searchParams.get('field')).toBe('image')
+    expect(url.searchParams.get('sourceVersion')).toBe('pending-version')
+    expect(url.searchParams.get('sourceMaterial')).toBe('image:block-1')
+    expect(url.searchParams.get('sourceExcerpt')).toContain('梯度')
+    expect(url.searchParams.get('sourcePending')).toBe('1')
+    expect(url.searchParams.get('sourceConflict')).toBe('1')
+  })
+
+  it('re-queries the same search window after a pending hit returns to search', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    })
+    searchApiMock.query.mockResolvedValue(response([
+      group('note', '笔记', [result('note', NOTE_ID, '待确认笔记', `/native-notes?note=${NOTE_ID}`)], 1),
+      group('task', '任务', []),
+      group('event', '日程', []),
+    ]))
+
+    const first = page(`/search?q=${encodeURIComponent('梯度')}&scope=note`, client)
+    expect(await screen.findByText('待确认笔记')).toBeTruthy()
+    expect(searchApiMock.query).toHaveBeenCalledTimes(1)
+    first.unmount()
+
+    page(`/search?q=${encodeURIComponent('梯度')}&scope=note`, client)
+    expect(await screen.findByText('待确认笔记')).toBeTruthy()
+    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(2))
   })
 
   it('keeps healthy domains visible when one domain fails and retries only that domain', async () => {

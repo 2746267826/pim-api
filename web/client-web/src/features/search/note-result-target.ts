@@ -9,6 +9,14 @@ export interface NoteSearchTarget {
   sourceTaskId?: string | null
   sourceSegmentIndex?: number | null
   sourceEvidenceId?: string | null
+  /** Exact material card identity: image:<blockId> or handwriting:<blockId>. */
+  sourceMaterialId?: string | null
+  /** Server-provided material text used for a visible, non-fabricated highlight. */
+  sourceExcerpt?: string | null
+  /** The selected location belongs to a pending/conflict version. */
+  sourcePending?: boolean
+  /** The note has a pending conflict version, even if this location is current. */
+  sourceConflict?: boolean
 }
 
 export type NoteSearchTargetStatus = 'idle' | 'found' | 'missing' | 'elsewhere' | 'unavailable'
@@ -55,11 +63,17 @@ export function preferredNoteLocation(
   locations: SearchFieldLocation[] | null | undefined,
 ): SearchFieldLocation | null {
   if (!locations?.length) return null
+  // A pending location is the click identity the server reported. Prefer it over
+  // a current title/body hit from the same note so the reader opens the exact
+  // version that matched, not a same-titled current version.
+  const withoutTags = locations.filter((item) => item.field !== 'tags')
+  const pending = withoutTags.filter((item) => item.pending)
+  const candidates = pending.length > 0 ? pending : withoutTags
   for (const field of PRIMARY_FIELDS) {
-    const location = locations.find((item) => item.field === field)
+    const location = candidates.find((item) => item.field === field)
     if (location) return location
   }
-  return locations.find((item) => item.field !== 'tags') ?? locations[0] ?? null
+  return candidates[0] ?? locations.find((item) => item.field === 'tags') ?? locations[0] ?? null
 }
 
 export function noteSearchTerms(query: string): string[] {
@@ -165,8 +179,32 @@ export function noteSearchHref(item: SearchResult, context: NoteSearchContext): 
       url.searchParams.set('sourceSegment', String(location.segmentIndex))
     }
     if (location.evidenceId) url.searchParams.set('sourceEvidence', location.evidenceId)
+    if (location.sourceId) url.searchParams.set('sourceMaterial', location.sourceId)
+    if (location.excerpt) {
+      url.searchParams.set('sourceExcerpt', clipSourceExcerpt(location.excerpt, context.query))
+    }
+    if (location.pending) url.searchParams.set('sourcePending', '1')
+    if (item.hasConflict) url.searchParams.set('sourceConflict', '1')
   }
   return `${url.pathname}${url.search}`
+}
+
+const MAX_SOURCE_EXCERPT = 600
+
+/**
+ * Keep enough recognized material text to show the actual term in place while
+ * preventing a long OCR section from turning the reader URL into a data store.
+ */
+export function clipSourceExcerpt(
+  text: string,
+  query: string,
+  maxLength = MAX_SOURCE_EXCERPT,
+): string {
+  if (text.length <= maxLength) return text
+  const first = firstNoteSearchTermPosition(text, query)
+  if (!first) return text.slice(0, maxLength)
+  const start = Math.max(0, Math.min(first.at - Math.floor(maxLength / 3), text.length - maxLength))
+  return text.slice(start, start + maxLength)
 }
 
 export function parseNoteSearchTarget(
@@ -189,12 +227,22 @@ export function parseNoteSearchTarget(
     ? Number.NaN
     : Number(rawSegmentIndex)
   const sourceEvidenceId = params.get('sourceEvidence')?.trim()
+  const sourceMaterialId = params.get('sourceMaterial')?.trim()
+  const sourceExcerpt = params.get('sourceExcerpt')
   if (sourceVersionId) target.sourceVersionId = sourceVersionId
   if (sourceTaskId) target.sourceTaskId = sourceTaskId
   if (Number.isInteger(parsedSegmentIndex) && parsedSegmentIndex >= 0) {
     target.sourceSegmentIndex = parsedSegmentIndex
   }
   if (sourceEvidenceId) target.sourceEvidenceId = sourceEvidenceId
+  if (sourceMaterialId) target.sourceMaterialId = sourceMaterialId
+  if (sourceExcerpt) target.sourceExcerpt = sourceExcerpt
+  if (params.get('sourcePending') === '1' || params.get('sourcePending') === 'true') {
+    target.sourcePending = true
+  }
+  if (params.get('sourceConflict') === '1' || params.get('sourceConflict') === 'true') {
+    target.sourceConflict = true
+  }
   return target
 }
 

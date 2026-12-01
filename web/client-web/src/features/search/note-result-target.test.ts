@@ -127,4 +127,68 @@ describe('note search result target', () => {
     expect(url.searchParams.get('sourceEvidence')).toBe('evidence-1')
     expect(url.searchParams.get('page')).toBe('2')
   })
+
+  it('carries the exact material card identity and server excerpt instead of guessing by index', () => {
+    const href = noteSearchHref(
+      noteResult([{
+        field: 'image',
+        label: '图片文字',
+        index: 1,
+        versionId: 'version-1',
+        sourceId: 'image:block-1',
+        excerpt: '图片上的说明：梯度裁剪参数。',
+      }]),
+      { query: '梯度', scope: 'note', match: 'all', sort: 'relevance', lastLoadedPage: 1 },
+    )
+    const url = new URL(href, 'http://pim.local')
+    expect(url.searchParams.get('field')).toBe('image')
+    expect(url.searchParams.get('index')).toBe('1')
+    expect(url.searchParams.get('sourceVersion')).toBe('version-1')
+    expect(url.searchParams.get('sourceMaterial')).toBe('image:block-1')
+    expect(url.searchParams.get('sourceExcerpt')).toContain('梯度')
+    expect(url.searchParams.get('sourcePending')).toBeNull()
+  })
+
+  it('prefers a pending location and carries its version, pending flag and conflict state', () => {
+    const href = noteSearchHref(
+      {
+        ...noteResult([
+          { field: 'title', label: '标题', versionId: 'current-version' },
+          {
+            field: 'handwriting',
+            label: '手写文字',
+            index: 2,
+            versionId: 'pending-version',
+            sourceId: 'handwriting:block-2',
+            excerpt: '手写：梯度下降。',
+            pending: true,
+          },
+        ]),
+        hasConflict: true,
+      },
+      { query: '梯度', scope: 'note', match: 'all', sort: 'relevance', lastLoadedPage: 1 },
+    )
+    const url = new URL(href, 'http://pim.local')
+    expect(url.searchParams.get('field')).toBe('handwriting')
+    expect(url.searchParams.get('sourceVersion')).toBe('pending-version')
+    expect(url.searchParams.get('sourceMaterial')).toBe('handwriting:block-2')
+    expect(url.searchParams.get('sourcePending')).toBe('1')
+    expect(url.searchParams.get('sourceConflict')).toBe('1')
+  })
+
+  it('parses material identity and pending/conflict flags for the reader', () => {
+    expect(parseNoteSearchTarget(new URLSearchParams(
+      'q=梯度&field=image&index=1&sourceVersion=v1&sourceMaterial=image%3Ablock-1'
+      + '&sourceExcerpt=%E5%9B%BE%E7%89%87%E6%96%87%E5%AD%97&sourcePending=1&sourceConflict=1',
+    ))).toEqual({
+      query: '梯度',
+      field: 'image',
+      index: 1,
+      sourceVersionId: 'v1',
+      sourceMaterialId: 'image:block-1',
+      sourceExcerpt: '图片文字',
+      sourcePending: true,
+      sourceConflict: true,
+    })
+  })
 })

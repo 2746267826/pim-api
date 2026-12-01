@@ -41,6 +41,8 @@ export interface NoteVersionPanelProps {
   onRefresh: () => void
   onCancelConflict: () => void
   onPromote: (versionId: string) => Promise<PromoteVersionOutcome>
+  /** A full-text hit came from the pending/conflict version. */
+  searchTargetPending?: boolean
 }
 
 export function NoteVersionPanel({
@@ -62,6 +64,7 @@ export function NoteVersionPanel({
   onRefresh,
   onCancelConflict,
   onPromote,
+  searchTargetPending = false,
 }: NoteVersionPanelProps) {
   const isAdmin = mode === 'admin'
   const views = buildNoteVersionViews(versions)
@@ -151,6 +154,7 @@ export function NoteVersionPanel({
           promotingVersionId={promotingVersionId}
           onAdopt={promote}
           onCancel={cancelConflict}
+          searchTargetPending={searchTargetPending}
         />
       </div>
     )
@@ -219,6 +223,7 @@ export function NoteVersionPanel({
           promotingVersionId={promotingVersionId}
           onAdopt={promote}
           onCancel={cancelConflict}
+          searchTargetPending={searchTargetPending}
         />
       ) : refreshIssue.length === 0 && current && conflictVersions.length > 0 ? (
         <div className="flex flex-wrap items-center gap-2 rounded-ctl border border-warn-border bg-warn-soft px-3 py-2 text-xs text-warn">
@@ -314,6 +319,7 @@ function ConflictComparison({
   promotingVersionId,
   onAdopt,
   onCancel,
+  searchTargetPending,
 }: {
   current: NoteMaterialVersion | undefined
   currentSummary: SafeVersionSummary | null
@@ -323,9 +329,21 @@ function ConflictComparison({
   promotingVersionId: string
   onAdopt: (versionId: string) => void
   onCancel: () => void
+  searchTargetPending?: boolean
 }) {
   return (
-    <section className="rounded-card border border-warn-border bg-warn-soft/50 p-3" aria-labelledby="note-conflict-heading">
+    <section
+      id="note-conflict-panel"
+      tabIndex={-1}
+      data-note-conflict-panel={searchTargetPending ? 'pending' : 'conflict'}
+      className="rounded-card border border-warn-border bg-warn-soft/50 p-3 outline-none focus-visible:ring-2 focus-visible:ring-primary"
+      aria-labelledby="note-conflict-heading"
+    >
+      {searchTargetPending && (
+        <InlineAlert className="mb-3" tone="warn" title="命中来自待确认版本">
+          全文搜索命中的是尚未成为当前正文的另一份已保存内容。请先核对并明确选择；确认后返回搜索会重新查询并按最终内容重判。
+        </InlineAlert>
+      )}
       <div className="flex items-start gap-2">
         <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden />
         <div>

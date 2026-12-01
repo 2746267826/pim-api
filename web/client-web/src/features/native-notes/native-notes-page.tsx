@@ -313,6 +313,29 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     })
     return result
   }, [conflictMaterialQueries, conflictVersions])
+  const pendingSearchTarget = noteSearchTarget?.sourcePending === true
+  useEffect(() => {
+    if (!pendingSearchTarget || !selectedNoteId) return
+    let cancelled = false
+    let attempts = 0
+    let timer: number | null = null
+    const bringConflictIntoView = () => {
+      if (cancelled) return
+      const panel = document.getElementById('note-conflict-panel')
+      if (panel) {
+        panel.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+        panel.focus?.({ preventScroll: true })
+        return
+      }
+      attempts += 1
+      if (attempts < 40) timer = window.setTimeout(bringConflictIntoView, 50)
+    }
+    bringConflictIntoView()
+    return () => {
+      cancelled = true
+      if (timer !== null) window.clearTimeout(timer)
+    }
+  }, [pendingSearchTarget, selectedCurrent.data, selectedNoteId, selectedVersionId, selectedVersions.data])
   const legacyCount = quickNotes.data?.totalCount ?? 0
   const refreshIssue = refreshIssueState.noteId === selectedNoteId ? refreshIssueState.failed : EMPTY_REFRESH_ISSUE
   const activeEditorNoteId = seed?.noteId ?? selectedNoteId
@@ -710,6 +733,25 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
               : searchTargetStatus === 'found'
                 ? ' 已在当前页面试定位并把焦点带到命中位置。'
                 : ' 正在核对命中位置…'}
+          {(noteSearchTarget.sourcePending || noteSearchTarget.sourceConflict) && (
+            <span className="mt-1 block text-warn">
+              {noteSearchTarget.sourcePending
+                ? '该命中来自待确认版本，尚未成为当前正文；请先在冲突处理中核对或采用，确认后返回搜索会重新查询并按最终内容重判。'
+                : '这篇笔记还有待确认冲突；返回搜索前请先在冲突处理中核对最终正文。'}
+              <button
+                type="button"
+                data-search-open-conflict
+                className="ml-1 font-medium text-primary underline-offset-2 hover:underline"
+                onClick={() => {
+                  const panel = document.getElementById('note-conflict-panel')
+                  panel?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+                  panel?.focus?.({ preventScroll: true })
+                }}
+              >
+                查看冲突处理
+              </button>
+            </span>
+          )}
         </span>
         <Link className="font-medium text-primary hover:underline" to={returnSearchHref}>
           返回搜索结果
@@ -929,6 +971,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             }}
             onCancelConflict={cancelConflictSelection}
             onPromote={promoteVersion}
+            searchTargetPending={pendingSearchTarget}
           />
         </div>}
         {serverVersionMoved && <InlineAlert className="mb-3" tone="warn" title="服务器当前版本已更新">

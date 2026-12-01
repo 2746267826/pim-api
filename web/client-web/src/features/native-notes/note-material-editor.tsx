@@ -522,17 +522,22 @@ function LoadedEditor({
   }, [editable])
   const titleRef = useRef<HTMLInputElement>(null)
   const blockRefs = useRef(new Map<string, HTMLTextAreaElement>())
+  const materialRefs = useRef(new Map<string, HTMLDivElement>())
   const targetNoticeRef = useRef<HTMLDivElement>(null)
   const [targetStatus, setTargetStatus] = useState<NoteSearchTargetStatus>('idle')
   const [targetExcerpt, setTargetExcerpt] = useState<NoteSearchExcerptSegment[] | null>(null)
   const [targetBlockId, setTargetBlockId] = useState<string | null>(null)
   const [targetTitle, setTargetTitle] = useState(false)
   const [targetDerivedField, setTargetDerivedField] = useState<string | null>(null)
+  const [targetMaterialBlockId, setTargetMaterialBlockId] = useState<string | null>(null)
   const [targetSourceMessage, setTargetSourceMessage] = useState<string | null>(null)
   const targetQuery = searchTarget?.query ?? ''
   const targetField = searchTarget?.field ?? ''
   const targetIndex = searchTarget?.index ?? null
   const transcriptTarget = searchTarget?.field === 'transcript' ? searchTarget : null
+  const materialTarget = targetField === 'image' || targetField === 'handwriting'
+    ? searchTarget
+    : null
   const transcriptQueries = transcriptTarget && baseVersionId ? [{
     queryKey: [
       'native-note-transcript',
@@ -576,11 +581,12 @@ function LoadedEditor({
   }, [targetDerivedField, targetStatus])
 
   useEffect(() => {
-    if (targetField === 'transcript') return
+    if (targetField === 'transcript' || targetField === 'image' || targetField === 'handwriting') return
     setTargetExcerpt(null)
     setTargetBlockId(null)
     setTargetTitle(false)
     setTargetDerivedField(null)
+    setTargetMaterialBlockId(null)
     setTargetSourceMessage(null)
     if (!targetField || !targetQuery) {
       setTargetStatus('idle')
@@ -595,6 +601,26 @@ function LoadedEditor({
       if (cancelled) return
       setTargetStatus(status)
       onSearchTargetStatus?.(status)
+    }
+    const sourceVersionId = searchTarget?.sourceVersionId ?? null
+    if (sourceVersionId && !baseVersionId) {
+      finish('unavailable')
+      setTargetSourceMessage('当前编辑器不是已保存版本，无法按版本身份核对命中来源。')
+      return
+    }
+    if (sourceVersionId && baseVersionId && sourceVersionId !== baseVersionId) {
+      finish('unavailable')
+      setTargetSourceMessage(
+        '该命中属于待确认或历史版本，当前载入版本不是命中版本；未在正文中伪造定位，请在冲突处理区核对后再判断。',
+      )
+      return
+    }
+    if (searchTarget?.sourcePending && !sourceVersionId) {
+      finish('unavailable')
+      setTargetSourceMessage(
+        '该命中标记为待确认来源，但缺少可核对的版本标识；未在正文中伪造定位。',
+      )
+      return
     }
     const schedule = (locate: () => boolean) => {
       const step = () => {
@@ -696,7 +722,117 @@ function LoadedEditor({
       if (frame !== null && window.cancelAnimationFrame) window.cancelAnimationFrame(frame)
       if (timeout !== null) window.clearTimeout(timeout)
     }
-  }, [derivedSources, initialBlocks, onSearchTargetStatus, targetField, targetIndex, targetQuery])
+  }, [
+    baseVersionId,
+    derivedSources,
+    initialBlocks,
+    onSearchTargetStatus,
+    searchTarget?.sourcePending,
+    searchTarget?.sourceVersionId,
+    targetField,
+    targetIndex,
+    targetQuery,
+  ])
+
+  useEffect(() => {
+    if (!materialTarget) return
+    setTargetBlockId(null)
+    setTargetTitle(false)
+    setTargetDerivedField(null)
+    setTargetMaterialBlockId(null)
+    setTargetExcerpt(null)
+    setTargetSourceMessage(null)
+    if (!targetField || !targetQuery) {
+      setTargetStatus('idle')
+      onSearchTargetStatus?.('idle')
+      return
+    }
+    let cancelled = false
+    let frame: number | null = null
+    let attempts = 0
+    const finish = (status: NoteSearchTargetStatus, message: string | null = null) => {
+      if (cancelled) return
+      setTargetStatus(status)
+      setTargetSourceMessage(message)
+      onSearchTargetStatus?.(status)
+    }
+    const sourceVersionId = materialTarget.sourceVersionId ?? null
+    if (sourceVersionId && !baseVersionId) {
+      finish('unavailable', '当前编辑器不是已保存版本，无法按版本身份核对材料来源。')
+      return
+    }
+    if (sourceVersionId && baseVersionId && sourceVersionId !== baseVersionId) {
+      finish('unavailable',
+        '该命中属于待确认或历史版本，当前载入版本不是命中版本；未在正文中伪造定位，请在冲突处理区核对后再判断。')
+      return
+    }
+    const expectedKind = targetField === 'image' ? 'photo' : 'ink'
+    const prefix = `${targetField}:`
+    const sourceId = materialTarget.sourceMaterialId ?? ''
+    if (!sourceId) {
+      finish('unavailable',
+        '搜索响应缺少可核对的材料来源标识（sourceId），未执行定位；这不是“没有匹配”。')
+      return
+    }
+    if (!sourceId.startsWith(prefix) || sourceId.length === prefix.length) {
+      finish('unavailable',
+        '材料来源标识与卡片类型不一致，未执行定位；这不是“没有匹配”。')
+      return
+    }
+    const materialBlockId = sourceId.slice(prefix.length)
+    const block = blocks.find((item) => item.id === materialBlockId)
+    if (!block) {
+      targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+      finish('missing', '当前载入版本没有对应的材料卡；未执行定位，请按关键词核对。')
+      return
+    }
+    if (block.kind !== expectedKind) {
+      finish('unavailable',
+        '材料来源标识与卡片类型不一致，未执行定位；这不是“没有匹配”。')
+      return
+    }
+    const locate = (): boolean => {
+      if (cancelled) return true
+      const element = materialRefs.current.get(materialBlockId)
+      if (!element) {
+        attempts += 1
+        if (attempts > 40) {
+          finish('unavailable', '材料卡尚未完成挂载，未执行高亮；这不是“没有匹配”。')
+          return true
+        }
+        frame = window.requestAnimationFrame
+          ? window.requestAnimationFrame(locate)
+          : (setTimeout(locate, 16) as unknown as number)
+        return false
+      }
+      setTargetMaterialBlockId(materialBlockId)
+      element.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+      element.focus?.({ preventScroll: true })
+      const excerpt = materialTarget.sourceExcerpt
+        ? noteSearchExcerpt(materialTarget.sourceExcerpt, targetQuery)
+        : null
+      if (!excerpt) {
+        finish('unavailable',
+          '已定位到材料卡，但搜索响应没有提供包含该词的可核对识别摘录，因此未显示高亮；这不是“没有匹配”。')
+        return true
+      }
+      setTargetExcerpt(excerpt)
+      finish('found')
+      return true
+    }
+    locate()
+    return () => {
+      cancelled = true
+      if (frame !== null && window.cancelAnimationFrame) window.cancelAnimationFrame(frame)
+    }
+  }, [
+    baseVersionId,
+    blocks,
+    materialTarget,
+    onSearchTargetStatus,
+    targetField,
+    targetQuery,
+  ])
 
   useEffect(() => {
     if (!transcriptTarget) return
@@ -814,6 +950,19 @@ function LoadedEditor({
         setTargetSourceMessage(null)
         setTargetExcerpt(noteSearchExcerpt(text, targetQuery))
         onSearchTargetStatus?.('found')
+        return
+      }
+      if (targetField === 'image' || targetField === 'handwriting') {
+        if (!targetMaterialBlockId) return
+        const expectedKind = targetField === 'image' ? 'photo' : 'ink'
+        const block = blocks.find((item) => item.id === targetMaterialBlockId)
+        if (!block || block.kind !== expectedKind) {
+          finishLost('该材料卡已删除')
+          return
+        }
+        // The recognized material text is a server source field. Without a fresh
+        // excerpt in the URL/response, keep the verified card identity and the
+        // last visible mark instead of guessing new OCR content.
       }
     }, 250)
     return () => window.clearTimeout(timer)
@@ -823,6 +972,7 @@ function LoadedEditor({
     onSearchTargetStatus,
     targetBlockId,
     targetField,
+    targetMaterialBlockId,
     targetQuery,
     targetStatus,
     title,
@@ -1494,6 +1644,22 @@ function LoadedEditor({
               value={block.text} disabled={!editable} onChange={(event) => editMarkdown(block.id, event.target.value)} />
           </div>
           : <MaterialImageBlock key={block.id} block={block} index={index} showTechnicalDetails={showVersionDetails} editable={editable && !('sha256' in block)}
+            registerRef={(element) => {
+              if (element) materialRefs.current.set(block.id, element)
+              else materialRefs.current.delete(block.id)
+            }}
+            searchHit={targetMaterialBlockId === block.id &&
+              (targetStatus === 'found' || targetStatus === 'unavailable')
+              ? {
+                field: targetField as 'image' | 'handwriting',
+                sourceId: searchTarget?.sourceMaterialId ?? `${targetField}:${block.id}`,
+                versionId: searchTarget?.sourceVersionId ?? null,
+                evidenceId: searchTarget?.sourceEvidenceId ?? null,
+                status: targetStatus,
+                excerpt: targetExcerpt,
+                indexLabel: noteSearchIndexLabel(targetField, targetIndex),
+              }
+              : null}
             onEdit={block.kind === 'ink' && !('sha256' in block) ? () => openInkEditor(block.id, block.ink) : undefined}
             onRemove={block.kind === 'photo' && !('sha256' in block)
               ? () => {
@@ -1623,6 +1789,8 @@ function MaterialImageBlock({
   index,
   showTechnicalDetails,
   editable,
+  registerRef,
+  searchHit,
   onEdit,
   onRemove,
 }: {
@@ -1630,10 +1798,32 @@ function MaterialImageBlock({
   index: number
   showTechnicalDetails: boolean
   editable: boolean
+  registerRef?: (element: HTMLDivElement | null) => void
+  searchHit?: {
+    field: 'image' | 'handwriting'
+    sourceId: string
+    versionId: string | null
+    evidenceId: string | null
+    status: 'found' | 'unavailable'
+    excerpt: NoteSearchExcerptSegment[] | null
+    indexLabel: string
+  } | null
   onEdit?: () => void
   onRemove?: () => void
 }) {
-  return <div className="overflow-hidden rounded-ctl border border-border bg-bg">
+  return <div
+    ref={registerRef}
+    tabIndex={searchHit ? -1 : undefined}
+    data-search-source-id={searchHit?.sourceId}
+    data-search-source-version={searchHit?.versionId ?? undefined}
+    data-search-source-evidence={searchHit?.evidenceId ?? undefined}
+    data-search-hit={searchHit?.status === 'found' ? searchHit.field : undefined}
+    data-search-highlight={searchHit?.status === 'found' ? 'material' : undefined}
+    data-search-material-status={searchHit?.status}
+    className={`overflow-hidden rounded-ctl border bg-bg outline-none ${searchHit?.status === 'found'
+      ? 'border-primary ring-2 ring-primary/30'
+      : 'border-border'}`}
+  >
     <PreviewImage bytes={block.bytes} mimeType={block.kind === 'photo' ? block.mimeType : 'image/png'}
       alt={block.kind === 'photo' ? `正文照片 ${index + 1}` : `手写卡片 ${index + 1}`} />
     <div className="flex flex-wrap items-center gap-2 border-t border-divider px-3 py-2">
@@ -1646,6 +1836,9 @@ function MaterialImageBlock({
       <StatusBadge className="ml-auto" tone={block.kind === 'photo' ? 'info' : 'neutral'} dot={false}>
         {block.kind === 'photo' ? '照片原字节' : '可编辑向量'}
       </StatusBadge>
+      {searchHit?.status === 'found' && (
+        <StatusBadge tone="info" dot={false} size="xs">搜索命中</StatusBadge>
+      )}
       {onEdit && <Button size="sm" variant="ghost" disabled={!editable} onClick={onEdit} aria-label={`编辑手写卡片 ${index + 1}`}>
         <PenLine className="size-3.5" aria-hidden />编辑
       </Button>}
@@ -1653,6 +1846,28 @@ function MaterialImageBlock({
         <Trash2 className="size-3.5" aria-hidden />
       </Button>}
     </div>
+    {searchHit?.status === 'found' && searchHit.excerpt && (
+      <div data-search-material-excerpt className="border-t border-divider bg-primary/5 px-3 py-2">
+        <p className="text-[11px] font-medium text-text-2">
+          搜索命中的{searchHit.field === 'image' ? '图片文字' : '手写文字'}
+          {searchHit.indexLabel ? ` · ${searchHit.indexLabel}` : ''}
+        </p>
+        <p className="mt-1 whitespace-pre-wrap text-xs leading-5 text-text-2">
+          {searchHit.excerpt.map((segment, segmentIndex) => segment.hit
+            ? <mark
+              key={segmentIndex}
+              data-search-highlight-term={segment.text}
+              className="rounded-[3px] bg-warn-soft px-0.5 font-semibold text-text-1"
+            >{segment.text}</mark>
+            : <span key={segmentIndex}>{segment.text}</span>)}
+        </p>
+      </div>
+    )}
+    {searchHit?.status === 'unavailable' && (
+      <p data-search-material-unavailable className="border-t border-divider px-3 py-2 text-[11px] leading-5 text-text-3">
+        已定位到这张材料卡，但搜索响应没有可核对的识别摘录，未显示高亮；这不是“没有匹配”。
+      </p>
+    )}
   </div>
 }
 

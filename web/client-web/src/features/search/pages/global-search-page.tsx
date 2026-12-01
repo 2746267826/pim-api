@@ -302,6 +302,7 @@ function SearchResultCard({
     fieldLocationLabel(location.field, location.label, location.index))
     ?? item.matchedFields
     ?? []
+  const hasPendingLocation = Boolean(item.fieldLocations?.some((location) => location.pending))
   const time = formatResultTime(item)
   const editTimeUnknown = item.domain === 'note' && !time
   return (
@@ -309,6 +310,8 @@ function SearchResultCard({
       to={noteSearchHref(item, context)}
       viewTransition
       data-search-result={resultAnchor(item)}
+      data-search-result-pending={hasPendingLocation ? 'true' : undefined}
+      data-search-result-conflict={item.hasConflict ? 'true' : undefined}
       data-search-returned={returned ? 'true' : undefined}
       aria-current={returned ? 'true' : undefined}
       onClick={onActivate}
@@ -323,6 +326,16 @@ function SearchResultCard({
             <span className="truncate text-[14px] font-medium text-text-1">{item.title}</span>
             {time && <span className="tnum text-xs text-text-4">{time}</span>}
             {editTimeUnknown && <span className="text-xs text-text-4">编辑时间未知</span>}
+            {hasPendingLocation && (
+              <span className="rounded-full bg-warn-soft px-2 py-0.5 text-[11px] text-warn">
+                待确认来源
+              </span>
+            )}
+            {item.hasConflict && (
+              <span className="rounded-full bg-warn-soft px-2 py-0.5 text-[11px] text-warn">
+                含冲突候选
+              </span>
+            )}
             <span className="ml-auto rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-text-3">
               {sourceStateLabel(item.sourceState)}
             </span>
@@ -332,11 +345,19 @@ function SearchResultCard({
           )}
           {fields.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-1">
-              {fields.slice(0, 6).map((field, index) => (
-                <span key={`${field}-${index}`} className="rounded-full bg-primary-soft px-2 py-0.5 text-[11px] text-primary">
-                  命中：{field}
-                </span>
-              ))}
+              {fields.slice(0, 6).map((field, index) => {
+                const location = item.fieldLocations?.[index]
+                return (
+                  <span
+                    key={`${field}-${index}`}
+                    data-search-field={location?.field}
+                    data-search-field-pending={location?.pending ? 'true' : undefined}
+                    className="rounded-full bg-primary-soft px-2 py-0.5 text-[11px] text-primary"
+                  >
+                    命中：{field}{location?.pending ? ' · 待确认' : ''}
+                  </span>
+                )
+              })}
             </div>
           )}
         </div>

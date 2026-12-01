@@ -105,6 +105,10 @@ export function useGlobalSearchWithSource(
         revision: last.resultSetRevision ?? latestResultSetRevision(allPages),
       }
       : undefined,
+    // A reader may confirm or adopt a conflict and then return to the same
+    // query string. Always re-read so the hit is judged against final content
+    // rather than the pre-confirmation result set.
+    refetchOnMount: 'always',
     enabled: identity.ownerId.length > 0 && params.q.trim().length > 0,
   })
 }

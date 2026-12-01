@@ -17,6 +17,12 @@ export type SearchFieldLocation = components['schemas']['SearchFieldLocation'] &
   taskId?: string | null
   segmentIndex?: number | null
   evidenceId?: string | null
+  /** Stable material identity: image:<blockId> or handwriting:<blockId>. */
+  sourceId?: string | null
+  /** Recognized material text returned with this exact location. */
+  excerpt?: string | null
+  /** This location belongs to a pending/conflict version. */
+  pending?: boolean
 }
 export type SearchEventOccurrence = components['schemas']['SearchEventOccurrence']
 export type SearchGroupFailure = components['schemas']['SearchGroupFailure']
@@ -27,6 +33,8 @@ export type SearchResult = Omit<
 > & {
   domain: SearchDomain
   fieldLocations?: SearchFieldLocation[] | null
+  /** The note has at least one pending conflict version; the click identity stays on fieldLocations. */
+  hasConflict?: boolean
 }
 
 export type SearchGroup = Omit<

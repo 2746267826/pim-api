@@ -9,7 +9,7 @@ import { ApiError } from '@/api/client'
 import { setApiBase } from '@/lib/apiBase'
 import { NativeNotesPage } from './native-notes-page'
 import type { NativeNoteSummary } from './api'
-import { buildMaterialBundle, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
+import { buildMaterialBundle, sha256Hex, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
 import { exportAndroidNotePackage } from './material-package'
 import { noteDraftStorageKey, saveNoteDraft } from './note-draft-storage'
 
@@ -199,6 +199,75 @@ const historyMaterial: NoteMaterialVersion = {
     isCurrent: false,
     hasConflict: false,
   },
+}
+
+const photoBlockId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+const inkBlockId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+const photoAssetId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+
+async function materialWithAttachments(): Promise<{
+  material: NoteMaterialVersion
+  photoBytes: Uint8Array
+  previewBytes: Uint8Array
+}> {
+  const photoBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1])
+  const previewBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 2])
+  const ink = { width: 320, height: 240, strokes: [] }
+  const photoSha = await sha256Hex(photoBytes)
+  const inkJson = JSON.stringify(ink)
+  const inkSha = await sha256Hex(new TextEncoder().encode(inkJson))
+  const previewSha = await sha256Hex(previewBytes)
+  const input = {
+    schemaVersion: 1,
+    createdAtMillis: 1,
+    id: versionId,
+    note: {
+      schemaVersion: 1,
+      id: noteId,
+      revision: 0,
+      title: '材料笔记',
+      createdAtMillis: 1,
+      blocks: [
+        { id: blockId, kind: 'markdown', text: '# 第一课\n\n保留原文。' },
+        { id: photoBlockId, kind: 'photo', assetId: photoAssetId, mimeType: 'image/png', sha256: photoSha },
+        { id: inkBlockId, kind: 'ink', ink },
+      ],
+    },
+    recordings: [],
+  }
+  const manifest = {
+    schemaVersion: 1,
+    versionId,
+    noteId,
+    inputSha256: 'b'.repeat(64),
+    revision: 0,
+    files: [
+      {
+        path: `assets/${photoAssetId}.png`,
+        kind: 'Photo',
+        sha256: photoSha,
+        sizeBytes: photoBytes.length,
+        blockId: photoBlockId,
+      },
+      {
+        path: `assets/${inkBlockId}-${inkSha}.png`,
+        kind: 'InkPreview',
+        sha256: previewSha,
+        sizeBytes: previewBytes.length,
+        blockId: inkBlockId,
+      },
+    ],
+  }
+  return {
+    material: {
+      ...material,
+      inputJson: JSON.stringify(input),
+      manifestJson: JSON.stringify(manifest),
+      upload: material.upload,
+    },
+    photoBytes,
+    previewBytes,
+  }
 }
 
 let client: QueryClient
@@ -413,6 +482,20 @@ describe('NativeNotesPage', () => {
     expect([...marked].map((node) => node.textContent)).toContain('保留')
     expect(screen.getByRole('link', { name: '返回搜索结果' }).getAttribute('href'))
       .toBe('/search?q=%E4%BF%9D%E7%95%99&scope=note&match=any&sort=recent_created')
+  })
+
+  it('refuses to mark the current body when the hit belongs to another pending version', async () => {
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('保留')}`
+      + `&field=body&index=1&scope=note&sourceVersion=${conflictVersionId}&sourcePending=1&sourceConflict=1`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('unavailable'))
+    expect(status.textContent).toContain('待确认或历史版本')
+    expect(document.querySelector('[data-search-hit="body"]')).toBeNull()
+    expect(document.querySelectorAll('[data-search-highlight="excerpt"] mark')).toHaveLength(0)
+    expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toContain('保留原文')
   })
 
   it('keeps a body hit highlighted while it still matches and flags replacement in place', async () => {
@@ -636,6 +719,104 @@ describe('NativeNotesPage', () => {
     expect(status.textContent).toContain('50401')
     expect(status.textContent).toContain('corr-asr-fail')
     expect(screen.queryByLabelText('搜索命中的转写')).toBeNull()
+  })
+
+  it('opens the exact image card by sourceId and marks the server-provided excerpt', async () => {
+    const fixture = await materialWithAttachments()
+    nativeApi.current.mockResolvedValue(fixture.material)
+    nativeApi.versions.mockResolvedValue([fixture.material.upload])
+    nativeApi.fileBytes.mockImplementation(async (_version: string, index: number) =>
+      index === 0 ? fixture.photoBytes : fixture.previewBytes)
+
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}`
+      + `&field=image&index=1&scope=note&sourceVersion=${versionId}`
+      + `&sourceMaterial=${encodeURIComponent(`image:${photoBlockId}`)}`
+      + `&sourceEvidence=ev-image-1`
+      + `&sourceExcerpt=${encodeURIComponent('图片上的说明：梯度裁剪参数。')}`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    expect(await screen.findByAltText(/正文照片/)).toBeTruthy()
+    const card = document.querySelector(`[data-search-source-id="image:${photoBlockId}"]`)
+    expect(card).toBeTruthy()
+    expect(card?.getAttribute('data-search-hit')).toBe('image')
+    expect(card?.getAttribute('data-search-highlight')).toBe('material')
+    expect(card?.getAttribute('data-search-source-version')).toBe(versionId)
+    expect(card?.getAttribute('data-search-source-evidence')).toBe('ev-image-1')
+    const marked = [...(card?.querySelectorAll('mark') ?? [])].map((node) => node.textContent)
+    expect(marked).toContain('梯度')
+    expect(document.querySelector('[data-search-material-excerpt]')?.textContent)
+      .toContain('图片文字')
+  })
+
+  it('opens the exact handwriting card by sourceId and marks the server-provided excerpt', async () => {
+    const fixture = await materialWithAttachments()
+    nativeApi.current.mockResolvedValue(fixture.material)
+    nativeApi.versions.mockResolvedValue([fixture.material.upload])
+    nativeApi.fileBytes.mockImplementation(async (_version: string, index: number) =>
+      index === 0 ? fixture.photoBytes : fixture.previewBytes)
+
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}`
+      + `&field=handwriting&index=2&scope=note&sourceVersion=${versionId}`
+      + `&sourceMaterial=${encodeURIComponent(`handwriting:${inkBlockId}`)}`
+      + `&sourceExcerpt=${encodeURIComponent('手写内容：梯度下降。')}`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    expect(await screen.findByAltText(/手写卡片/)).toBeTruthy()
+    const card = document.querySelector(`[data-search-source-id="handwriting:${inkBlockId}"]`)
+    expect(card).toBeTruthy()
+    expect(card?.getAttribute('data-search-hit')).toBe('handwriting')
+    expect(card?.getAttribute('data-search-highlight')).toBe('material')
+    const marked = [...(card?.querySelectorAll('mark') ?? [])].map((node) => node.textContent)
+    expect(marked).toContain('梯度')
+  })
+
+  it('refuses a material sourceId whose prefix does not match the declared field', async () => {
+    const fixture = await materialWithAttachments()
+    nativeApi.current.mockResolvedValue(fixture.material)
+    nativeApi.fileBytes.mockImplementation(async (_version: string, index: number) =>
+      index === 0 ? fixture.photoBytes : fixture.previewBytes)
+
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}&field=image&scope=note`
+      + `&sourceMaterial=${encodeURIComponent(`handwriting:${photoBlockId}`)}`
+      + `&sourceExcerpt=${encodeURIComponent('手写内容：梯度下降。')}`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('unavailable'))
+    expect(status.textContent).toContain('材料来源标识与卡片类型不一致')
+    expect(document.querySelector('[data-search-hit="image"]')).toBeNull()
+    expect(document.querySelectorAll('[data-search-highlight="material"] mark')).toHaveLength(0)
+  })
+
+  it('routes a pending material hit to the existing conflict panel without marking current content', async () => {
+    const fixture = await materialWithAttachments()
+    nativeApi.current.mockResolvedValue(fixture.material)
+    nativeApi.versions.mockResolvedValue([fixture.material.upload, conflictMaterial.upload])
+    nativeApi.fileBytes.mockImplementation(async (_version: string, index: number) =>
+      index === 0 ? fixture.photoBytes : fixture.previewBytes)
+
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}`
+      + `&field=image&index=1&scope=note&sourceVersion=${conflictVersionId}`
+      + `&sourceMaterial=${encodeURIComponent(`image:${photoBlockId}`)}`
+      + `&sourcePending=1&sourceConflict=1`
+      + `&sourceExcerpt=${encodeURIComponent('图片上的说明：梯度裁剪参数。')}`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('unavailable'))
+    expect(status.textContent).toContain('待确认或历史版本')
+    expect(await screen.findByText('命中来自待确认版本')).toBeTruthy()
+    expect(document.querySelector('[data-note-conflict-panel="pending"]')).toBeTruthy()
+    expect(document.querySelector('[data-search-hit="image"]')).toBeNull()
+    expect(document.querySelectorAll('[data-search-highlight="material"] mark')).toHaveLength(0)
   })
 
   it('does not block reading when upload limits or processing configuration are unavailable', async () => {
