@@ -42,6 +42,7 @@ const report = {
   steps: [],
   apiLog: [],
   searchRequests: [],
+  listReads: [],
   consoleErrors: [],
 }
 
@@ -105,7 +106,7 @@ const dataOf = (body) => (body && typeof body === 'object' && 'data' in body ? b
 
 async function uploadNote(token, {
   noteId, title, body, blocks, summary, overview, tags,
-  createdAtMillis, rootMillis, revision, baseVersionId,
+  createdAtMillis, updatedAtMillis, rootMillis, revision, baseVersionId,
 }) {
   const versionId = randomUUID()
   const noteBlocks = blocks ?? [{ id: randomUUID(), kind: 'markdown', text: body }]
@@ -115,6 +116,8 @@ async function uploadNote(token, {
     revision,
     title,
     createdAtMillis,
+    // 客户端可信内容保存时钟；省略即表示旧记录没有可核对的编辑时间。
+    ...(updatedAtMillis === undefined ? {} : { updatedAtMillis }),
     blocks: noteBlocks,
     ...(summary ? { summary } : {}),
     ...(overview ? { overview } : {}),
@@ -262,7 +265,15 @@ const NOTES = {
     editedMillis: utc(2026, 11, 26) },
   newerShortEdit: { noteId: randomUUID(), title: '甲·排序-后建先改', createdMillis: utc(2026, 11, 20),
     editedMillis: utc(2026, 11, 21) },
+  // e139 固定三篇：甲一 9-1 创建 / 9-18 编辑；甲二 9-14 创建 / 编辑未知；
+  // 甲三 9-5 创建 / 9-12 编辑 / 9-20 仅补传同一版本（编辑时间保持 9-12）。
+  jia1: { noteId: randomUUID(), title: '甲一', createdMillis: utc(2026, 9, 1),
+    editedMillis: utc(2026, 9, 18, 2) },
+  jia2: { noteId: randomUUID(), title: '甲二', createdMillis: utc(2026, 9, 14) },
+  jia3: { noteId: randomUUID(), title: '甲三', createdMillis: utc(2026, 9, 5),
+    editedMillis: utc(2026, 9, 12), repackageMillis: utc(2026, 9, 20) },
   private: { noteId: randomUUID(), title: '乙·私有笔记' },
+  sortFillers: [],
   paging: [],
   multiBlock: { noteId: randomUUID(), title: '甲·两块定位', createdMillis: utc(2026, 9, 10) },
   derived: { noteId: randomUUID(), title: '甲·派生来源隔离', createdMillis: utc(2026, 9, 11) },
@@ -272,12 +283,14 @@ const NOTES = {
 await run('甲·正文定位：创建 → 正文编辑（真实版本链）', async () => {
   NOTES.body.v1 = await uploadNote(jia.token, {
     noteId: NOTES.body.noteId, title: NOTES.body.title, body: '初稿，尚无关键词。',
-    createdAtMillis: NOTES.body.createdMillis, rootMillis: NOTES.body.createdMillis, revision: 1,
+    createdAtMillis: NOTES.body.createdMillis, updatedAtMillis: NOTES.body.createdMillis,
+    rootMillis: NOTES.body.createdMillis, revision: 1,
   })
   NOTES.body.v2 = await uploadNote(jia.token, {
     noteId: NOTES.body.noteId, title: NOTES.body.title,
     body: '正文含关键词：梯度 在第一段。',
-    createdAtMillis: NOTES.body.createdMillis, rootMillis: NOTES.body.editedMillis,
+    createdAtMillis: NOTES.body.createdMillis, updatedAtMillis: NOTES.body.editedMillis,
+    rootMillis: NOTES.body.editedMillis,
     revision: 2, baseVersionId: NOTES.body.v1,
   })
 })
@@ -290,14 +303,16 @@ await run('甲·材料定位：创建 → 仅整理（正文不变，材料包�
     summary: '材料总结：梯度裁剪参数。',
     overview: '概览：梯度概览。',
     tags: ['梯度'],
-    createdAtMillis: NOTES.material.createdMillis, rootMillis: NOTES.material.createdMillis, revision: 1,
+    createdAtMillis: NOTES.material.createdMillis, updatedAtMillis: NOTES.material.createdMillis,
+    rootMillis: NOTES.material.createdMillis, revision: 1,
   })
   NOTES.material.v2 = await uploadNote(jia.token, {
     noteId: NOTES.material.noteId, title: NOTES.material.title, body,
     summary: '材料总结：梯度裁剪参数。',
     overview: '概览：梯度概览。',
     tags: ['梯度'],
-    createdAtMillis: NOTES.material.createdMillis, rootMillis: NOTES.material.materialRootMillis,
+    createdAtMillis: NOTES.material.createdMillis, updatedAtMillis: NOTES.material.materialRootMillis,
+    rootMillis: NOTES.material.materialRootMillis,
     revision: 1, baseVersionId: NOTES.material.v1,
   })
 })
@@ -320,13 +335,53 @@ await run('排序对照两篇：先建后改 / 后建先改', async () => {
   NOTES.olderLongEdit.v1 = await uploadNote(jia.token, {
     noteId: NOTES.olderLongEdit.noteId, title: NOTES.olderLongEdit.title, body: '排序对照一。',
     createdAtMillis: NOTES.olderLongEdit.createdMillis,
+    updatedAtMillis: NOTES.olderLongEdit.editedMillis,
     rootMillis: NOTES.olderLongEdit.editedMillis, revision: 1,
   })
   NOTES.newerShortEdit.v1 = await uploadNote(jia.token, {
     noteId: NOTES.newerShortEdit.noteId, title: NOTES.newerShortEdit.title, body: '排序对照二。',
     createdAtMillis: NOTES.newerShortEdit.createdMillis,
+    updatedAtMillis: NOTES.newerShortEdit.editedMillis,
     rootMillis: NOTES.newerShortEdit.editedMillis, revision: 1,
   })
+})
+
+await run('e139 固定三篇：甲一 / 甲二（编辑未知）/ 甲三（仅补传同版本）', async () => {
+  NOTES.jia1.v1 = await uploadNote(jia.token, {
+    noteId: NOTES.jia1.noteId, title: NOTES.jia1.title, body: '甲一正文。',
+    createdAtMillis: NOTES.jia1.createdMillis, updatedAtMillis: NOTES.jia1.editedMillis,
+    rootMillis: NOTES.jia1.editedMillis, revision: 1,
+  })
+  // 旧端形状：revision >= 1 且没有可信 updatedAtMillis，服务端读回编辑时间必须是空。
+  NOTES.jia2.v1 = await uploadNote(jia.token, {
+    noteId: NOTES.jia2.noteId, title: NOTES.jia2.title, body: '甲二正文。',
+    createdAtMillis: NOTES.jia2.createdMillis,
+    rootMillis: NOTES.jia2.createdMillis, revision: 1,
+  })
+  NOTES.jia3.v1 = await uploadNote(jia.token, {
+    noteId: NOTES.jia3.noteId, title: NOTES.jia3.title, body: '甲三正文。',
+    createdAtMillis: NOTES.jia3.createdMillis, updatedAtMillis: NOTES.jia3.editedMillis,
+    rootMillis: NOTES.jia3.editedMillis, revision: 1,
+  })
+  NOTES.jia3.v2 = await uploadNote(jia.token, {
+    noteId: NOTES.jia3.noteId, title: NOTES.jia3.title, body: '甲三正文。',
+    createdAtMillis: NOTES.jia3.createdMillis,
+    rootMillis: NOTES.jia3.repackageMillis, revision: 1, baseVersionId: NOTES.jia3.v1,
+  })
+})
+
+await run('49 篇排序填充：让 e139 三篇在两种顺序下都跨真实 50 条分页边界', async () => {
+  for (let index = 1; index <= 49; index += 1) {
+    const noteId = randomUUID()
+    const created = utc(2026, 9, 2) + index * 60_000
+    const edited = utc(2026, 9, 13) + index * 60_000
+    await uploadNote(jia.token, {
+      noteId, title: `甲·排序填充${index}`, body: `排序填充 第 ${index} 篇`,
+      createdAtMillis: created, updatedAtMillis: edited,
+      rootMillis: edited, revision: 1,
+    })
+    NOTES.sortFillers.push({ noteId, title: `甲·排序填充${index}` })
+  }
 })
 
 await run('22 篇分页样本（真实页大小 20 → 两页）', async () => {
@@ -335,7 +390,7 @@ await run('22 篇分页样本（真实页大小 20 → 两页）', async () => {
     const created = utc(2026, 8, 1) + index * 60_000
     await uploadNote(jia.token, {
       noteId, title: `甲·分页${index}`, body: `分页词 第 ${index} 篇`,
-      createdAtMillis: created, rootMillis: created, revision: 1,
+      createdAtMillis: created, updatedAtMillis: created, rootMillis: created, revision: 1,
     })
     NOTES.paging.push({ noteId, title: `甲·分页${index}` })
   }
@@ -358,7 +413,8 @@ await run('乙·私有篇（同词 梯度）', async () => {
   NOTES.private.v1 = await uploadNote(report.accounts.yi.token, {
     noteId: NOTES.private.noteId, title: NOTES.private.title,
     body: '乙的私有内容：梯度 只属于乙。',
-    createdAtMillis: utc(2026, 11, 2, 11), rootMillis: utc(2026, 11, 2, 11), revision: 1,
+    createdAtMillis: utc(2026, 11, 2, 11), updatedAtMillis: utc(2026, 11, 2, 11),
+    rootMillis: utc(2026, 11, 2, 11), revision: 1,
   })
 })
 
@@ -372,6 +428,18 @@ let browser
 async function newContext(token, faults = {}) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 950 }, serviceWorkers: 'block' })
   await context.addInitScript(({ access }) => localStorage.setItem('pim.accessToken', access), { access: token })
+  // 只记录列表读请求，不改写响应：真实服务端排序仍是唯一行序来源。
+  context.on('request', (request) => {
+    const url = new URL(request.url())
+    if (request.method() === 'GET' && url.pathname === '/api/v1/native-notes') {
+      report.listReads.push({
+        offset: Number(url.searchParams.get('offset') ?? '0'),
+        limit: Number(url.searchParams.get('limit') ?? '0'),
+        sort: url.searchParams.get('sort'),
+        at: new Date().toISOString(),
+      })
+    }
+  })
   await context.route('**/api/v1/search*', async (route) => {
     const url = new URL(route.request().url())
     const pageNo = Number(url.searchParams.get('page') ?? '1')
@@ -446,16 +514,162 @@ try {
     assert.ok(bodyCard.includes('无录音'), `无录音应明确表达：${bodyCard}`)
     const materialCard = await cardText(page, NOTES.material.noteId)
     const materialCreated = await labelFor(page, NOTES.material.createdMillis)
-    const materialModified = await labelFor(page, NOTES.material.materialRootMillis)
+    const materialRepackage = await labelFor(page, NOTES.material.materialRootMillis)
     assert.ok(materialCard.includes(`创建 ${materialCreated}`), `材料篇创建时间不符：${materialCard}`)
-    // A02-02 现行缺口如实取证：仅整理把最后编辑读成材料包根时间。
-    assert.ok(materialCard.includes(`最后编辑 ${materialModified}`),
-      `材料篇最后编辑当前应为材料包根：${materialCard}`)
+    // e139：同一份内容仅重新组包/整理不得把材料包根时间写成最后编辑。
+    assert.ok(materialCard.includes(`最后编辑 ${materialCreated}`),
+      `材料篇最后编辑应保持内容保存时间：${materialCard}`)
+    assert.ok(!materialCard.includes(`最后编辑 ${materialRepackage}`),
+      `材料篇不应把包根时间写成最后编辑：${materialCard}`)
     await page.screenshot({ path: resolve(out, '01-list-modified-order.png'), fullPage: true })
-    return { bodyCard, materialCard, expected: { created, edited, materialCreated, materialModified } }
+    return { bodyCard, materialCard, expected: { created, edited, materialCreated, materialRepackage } }
   }, { fatal: false })
 
+  const cardIds = () => listOrder(page)
+  const jiaPosition = (order) => ({
+    jia1: order.indexOf(NOTES.jia1.noteId),
+    jia2: order.indexOf(NOTES.jia2.noteId),
+    jia3: order.indexOf(NOTES.jia3.noteId),
+  })
+  // 只认与断言目标一致的最后一次列表读，避免焦点回读等额外请求干扰定位。
+  const lastRead = (offset, sort) => report.listReads
+    .filter((read) => read.offset === offset && read.sort === sort)
+    .at(-1)
+
+  await run('列表初次（最近编辑）：甲一、甲二在首屏，甲二显示编辑时间未知', async () => {
+    const order = await cardIds()
+    const position = jiaPosition(order)
+    assert.ok(position.jia1 >= 0 && position.jia2 > position.jia1,
+      `最近编辑首屏应包含甲一、甲二且甲一在前：${JSON.stringify(position)}`)
+    assert.equal(position.jia3, -1, '甲三位于第二页，首屏不应出现')
+    const jia2Card = await cardText(page, NOTES.jia2.noteId)
+    const jia2Created = await labelFor(page, NOTES.jia2.createdMillis)
+    assert.ok(jia2Card.includes(`创建 ${jia2Created}`), `甲二创建时间不符：${jia2Card}`)
+    assert.ok(jia2Card.includes('编辑时间未知'), `甲二应显示编辑时间未知：${jia2Card}`)
+    assert.ok(!jia2Card.includes(`最后编辑 ${jia2Created}`),
+      `甲二不得把创建时间冒充最后编辑：${jia2Card}`)
+    const jia1Card = await cardText(page, NOTES.jia1.noteId)
+    assert.ok(jia1Card.includes(`最后编辑 ${await labelFor(page, NOTES.jia1.editedMillis)}`),
+      `甲一最后编辑应为正文编辑 09-18：${jia1Card}`)
+    const read = lastRead(0, 'recent_edited')
+    assert.deepEqual({ offset: read?.offset, limit: read?.limit, sort: read?.sort },
+      { offset: 0, limit: 50, sort: 'recent_edited' }, `首屏列表请求不符：${JSON.stringify(read)}`)
+    await page.screenshot({ path: resolve(out, '02-e139-modified-first-page.png'), fullPage: true })
+    return { position, jia2Card, request: read }
+  })
+
+  await run('展开甲二：明细仍显示原创建时间与「编辑时间未知」', async () => {
+    await page.getByRole('button', { name: `展开 ${NOTES.jia2.title} 的处理详情` }).click()
+    const card = page.locator(`article[data-note-id="${NOTES.jia2.noteId}"]`)
+    const text = (await card.innerText()).replace(/\s+/g, ' ')
+    const created = await labelFor(page, NOTES.jia2.createdMillis)
+    assert.ok(text.includes(`创建 ${created}`), `展开后应显示原创建时间：${text}`)
+    assert.ok(text.includes('编辑时间未知'), `展开后应显示编辑时间未知：${text}`)
+    assert.ok(await page.getByRole('button', { name: `收起 ${NOTES.jia2.title} 的处理详情` }).isVisible(),
+      '展开状态应可识别')
+    await page.screenshot({ path: resolve(out, '03-e139-jia2-expanded.png'), fullPage: true })
+    return { text: text.slice(0, 400) }
+  })
+
+  await run('翻页（最近编辑）：第二页续读仍按服务端顺序，甲三排在甲二之后', async () => {
+    await page.getByRole('button', { name: '加载更多笔记' }).click()
+    await page.locator(`article[data-note-id="${NOTES.jia3.noteId}"]`).waitFor({ state: 'visible', timeout: 25_000 })
+    const read = lastRead(50, 'recent_edited')
+    assert.deepEqual({ offset: read?.offset, limit: read?.limit, sort: read?.sort },
+      { offset: 50, limit: 50, sort: 'recent_edited' }, `续页列表请求不符：${JSON.stringify(read)}`)
+    const order = await cardIds()
+    const position = jiaPosition(order)
+    assert.ok(position.jia1 >= 0 && position.jia2 > position.jia1 && position.jia3 > position.jia2,
+      `最近编辑顺序应为甲一、甲二、甲三：${JSON.stringify(position)}`)
+    assert.equal(new Set(order).size, order.length, '续页后不应重复笔记')
+    const jia3Card = await cardText(page, NOTES.jia3.noteId)
+    assert.ok(jia3Card.includes(`创建 ${await labelFor(page, NOTES.jia3.createdMillis)}`),
+      `甲三创建时间不符：${jia3Card}`)
+    // 09-20 仅补传同一版本，最后编辑必须保持 09-12，不能推进成包根时间。
+    assert.ok(jia3Card.includes(`最后编辑 ${await labelFor(page, NOTES.jia3.editedMillis)}`),
+      `甲三最后编辑应保持 09-12：${jia3Card}`)
+    assert.ok(!jia3Card.includes(`最后编辑 ${await labelFor(page, NOTES.jia3.repackageMillis)}`),
+      `甲三不得把补传包根写成最后编辑：${jia3Card}`)
+    await page.screenshot({ path: resolve(out, '04-e139-modified-second-page.png'), fullPage: true })
+    return { position, loaded: order.length, jia3Card, request: read }
+  })
+
+  await run('切换最近创建：首屏甲二、甲三，续页甲一，未知编辑保持', async () => {
+    await page.getByRole('tablist', { name: '笔记排序' }).getByText('最近创建', { exact: true }).click()
+    await page.waitForFunction(() => document.body.innerText.includes('最近创建在前'), undefined,
+      { timeout: 10_000 })
+    // 甲一在最近编辑首屏、最近创建第二页：它从 DOM 消失才说明新排序的首屏已落位。
+    await page.waitForFunction((id) => !document.querySelector(`article[data-note-id="${id}"]`),
+      NOTES.jia1.noteId, { timeout: 25_000 })
+    await page.locator(`article[data-note-id="${NOTES.jia2.noteId}"]`).waitFor({ state: 'visible', timeout: 25_000 })
+    const firstRead = lastRead(0, 'recent_created')
+    assert.deepEqual({ offset: firstRead?.offset, limit: firstRead?.limit, sort: firstRead?.sort },
+      { offset: 0, limit: 50, sort: 'recent_created' }, `最近创建首屏请求不符：${JSON.stringify(firstRead)}`)
+    let order = await cardIds()
+    let position = jiaPosition(order)
+    assert.ok(position.jia2 >= 0 && position.jia3 > position.jia2,
+      `最近创建首屏应先出现甲二、甲三：${JSON.stringify(position)}`)
+    assert.equal(position.jia1, -1, '最近创建首屏不应出现甲一（应位于第二页）')
+    assert.ok((await cardText(page, NOTES.jia2.noteId)).includes('编辑时间未知'),
+      '切换排序后甲二仍应显示编辑时间未知')
+
+    await page.getByRole('button', { name: '加载更多笔记' }).click()
+    await page.locator(`article[data-note-id="${NOTES.jia1.noteId}"]`).waitFor({ state: 'visible', timeout: 25_000 })
+    const secondRead = lastRead(50, 'recent_created')
+    assert.deepEqual({ offset: secondRead?.offset, limit: secondRead?.limit, sort: secondRead?.sort },
+      { offset: 50, limit: 50, sort: 'recent_created' }, `最近创建续页请求不符：${JSON.stringify(secondRead)}`)
+    order = await cardIds()
+    position = jiaPosition(order)
+    assert.ok(position.jia2 >= 0 && position.jia3 > position.jia2 && position.jia1 > position.jia3,
+      `最近创建顺序应为甲二、甲三、甲一：${JSON.stringify(position)}`)
+    assert.equal(new Set(order).size, order.length, '续页后不应重复笔记')
+    await page.screenshot({ path: resolve(out, '05-e139-created-second-page.png'), fullPage: true })
+    return { position, loaded: order.length, requests: [firstRead, secondRead] }
+  })
+
+  await run('重开列表：默认最近编辑顺序与甲二未知编辑保持不变', async () => {
+    const reopened = await newContext(jia.token)
+    try {
+      await reopened.goto(`${base}/native-notes`, { waitUntil: 'domcontentloaded' })
+      await reopened.locator(`article[data-note-id="${NOTES.jia1.noteId}"]`).waitFor({ state: 'visible', timeout: 25_000 })
+      let order = await reopened.$$eval('article[data-note-id]', (nodes) =>
+        nodes.map((node) => node.getAttribute('data-note-id')))
+      assert.ok(order.indexOf(NOTES.jia2.noteId) > order.indexOf(NOTES.jia1.noteId),
+        '重开后最近编辑首屏仍应是甲一在甲二前')
+      assert.equal(order.indexOf(NOTES.jia3.noteId), -1, '重开后甲三仍应位于第二页')
+      const jia2Card = (await reopened
+        .locator(`article[data-note-id="${NOTES.jia2.noteId}"]`).innerText()).replace(/\s+/g, ' ')
+      assert.ok(jia2Card.includes('编辑时间未知'), `重开后甲二仍应显示编辑时间未知：${jia2Card}`)
+      await reopened.getByRole('button', { name: `展开 ${NOTES.jia2.title} 的处理详情` }).click()
+      const expanded = (await reopened
+        .locator(`article[data-note-id="${NOTES.jia2.noteId}"]`).innerText()).replace(/\s+/g, ' ')
+      assert.ok(expanded.includes('编辑时间未知'), `重开展开后仍应显示编辑时间未知：${expanded}`)
+
+      await reopened.getByRole('button', { name: '加载更多笔记' }).click()
+      await reopened.locator(`article[data-note-id="${NOTES.jia3.noteId}"]`).waitFor({ state: 'visible', timeout: 25_000 })
+      order = await reopened.$$eval('article[data-note-id]', (nodes) =>
+        nodes.map((node) => node.getAttribute('data-note-id')))
+      assert.ok(order.indexOf(NOTES.jia1.noteId) < order.indexOf(NOTES.jia2.noteId)
+        && order.indexOf(NOTES.jia2.noteId) < order.indexOf(NOTES.jia3.noteId),
+        '重开并续页后最近编辑顺序仍应为甲一、甲二、甲三')
+      await reopened.screenshot({ path: resolve(out, '06-e139-reopened.png'), fullPage: true })
+      return { order: jiaPosition(order), jia2Card: jia2Card.slice(0, 300) }
+    } finally {
+      await reopened.context().close()
+    }
+  })
+
   await run('切换「最近创建」：两种排序行序相反，双时间保持可见', async () => {
+    // 前面的 e139 步骤停在最近创建第二页；先切回最近编辑再核对对照两篇。
+    await page.getByRole('tablist', { name: '笔记排序' }).getByText('最近编辑', { exact: true }).click()
+    await page.waitForFunction(() => document.body.innerText.includes('最近编辑在前'), undefined,
+      { timeout: 10_000 })
+    await page.waitForFunction(({ older, newer }) => {
+      const ids = [...document.querySelectorAll('article[data-note-id]')]
+        .map((node) => node.getAttribute('data-note-id'))
+      return ids.indexOf(older) >= 0 && ids.indexOf(older) < ids.indexOf(newer)
+    }, { older: NOTES.olderLongEdit.noteId, newer: NOTES.newerShortEdit.noteId }, { timeout: 25_000 })
+    await page.locator(`article[data-note-id="${NOTES.olderLongEdit.noteId}"]`).waitFor({ state: 'visible', timeout: 25_000 })
     const modifiedOrder = await listOrder(page)
     const modifiedPair = [modifiedOrder.indexOf(NOTES.olderLongEdit.noteId),
       modifiedOrder.indexOf(NOTES.newerShortEdit.noteId)]
@@ -466,6 +680,11 @@ try {
     await page.getByRole('tablist', { name: '笔记排序' }).getByText('最近创建', { exact: true }).click()
     await page.waitForFunction(() => document.body.innerText.includes('最近创建在前'), undefined,
       { timeout: 10_000 })
+    await page.waitForFunction(({ older, newer }) => {
+      const ids = [...document.querySelectorAll('article[data-note-id]')]
+        .map((node) => node.getAttribute('data-note-id'))
+      return ids.indexOf(newer) >= 0 && ids.indexOf(newer) < ids.indexOf(older)
+    }, { older: NOTES.olderLongEdit.noteId, newer: NOTES.newerShortEdit.noteId }, { timeout: 25_000 })
     const createdOrder = await listOrder(page)
     const createdPair = [createdOrder.indexOf(NOTES.olderLongEdit.noteId),
       createdOrder.indexOf(NOTES.newerShortEdit.noteId)]

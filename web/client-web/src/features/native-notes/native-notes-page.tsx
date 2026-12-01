@@ -29,7 +29,6 @@ import {
 } from '@/features/search/note-result-target'
 import {
   groupNoteLibrary,
-  sortNoteLibrary,
   type NoteLibraryAudio,
   type NoteLibraryEntry,
   type NoteLibraryOrder,
@@ -230,10 +229,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     queryFn: () => quickNotesApi.list({ status: 'all', page: 1, pageSize: 20 }),
   })
   const allSources = useMemo(() => sources.data?.pages.flatMap((page) => page.items) ?? [], [sources.data])
-  const library = useMemo(
-    () => sortNoteLibrary(groupNoteLibrary(allSources), order),
-    [allSources, order],
-  )
+  // 服务端已在整组笔记上按所选顺序排好再分页；这里只按页序拼装，不能再对已加载子集重排。
+  const library = useMemo(() => groupNoteLibrary(allSources), [allSources])
   const filtered = useMemo(() => {
     const query = search.trim().toLocaleLowerCase()
     return query ? library.filter((item) => item.title.toLocaleLowerCase().includes(query)) : library
