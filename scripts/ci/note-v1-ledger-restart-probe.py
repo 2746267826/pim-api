@@ -445,6 +445,25 @@ def prepare():
         "perNoteStatus": per_note_status(before),
         "resumedEditClock": resumed_edit_clock(before),
         "sourceGaps": source_gaps(before),
+        "readFailureCoverage": {
+            "listStorageFailure": "由 scripts/ci/api-acceptance.py [K] A10-01 在真实隔离存储上"
+                                   "注入坏账本，覆盖 503/50301、关联编号、同一请求重试和恢复后原顺序。",
+            "perNoteCurrent": "本探针在重启前后逐篇读取 /current，全部要求 200；"
+                              "无录音笔记必须返回 recordingCount=0，不与读取失败混同。",
+            "noRecordingNoteIds": [
+                row["noteId"] for row in before["list"]["recent_edited"]["items"]
+                if (row.get("audio") or {}).get("recordingCount") == 0
+            ],
+            "withRecordingNoteIds": [
+                row["noteId"] for row in before["list"]["recent_edited"]["items"]
+                if (row.get("audio") or {}).get("recordingCount", 0) > 0
+            ],
+        },
+        "continuationContracts": {
+            "listRecentEdited": "limit=3 的 nextCursor 逐页续读到显式 null",
+            "listRecentCreated": "limit=3 的 nextCursor 逐页续读到显式 null",
+            "search": "page/pageSize 配合同一 resultSetRevision 跨页续读",
+        },
     }
     write_evidence(evidence)
 
