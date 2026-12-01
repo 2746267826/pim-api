@@ -85,7 +85,7 @@ public sealed class NoteSearchSourcesTests : IDisposable
         var note = await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
             "转写标题", 1_700_000_000_000L, 1_700_000_000_000L,
             Guid.NewGuid(), Guid.NewGuid(), null, 1, [Markdown("没有转写词的正文")]));
-        var taskId = await SeedLegacyTranscriptAsync(factory, owner.UserId, note,
+        var taskId = await SeedLegacyTranscriptAsync(factory, owner.UserId, note.VersionId,
             segmentIndex: 1, text: "合成转写词Q3");
 
         var data = await SearchAsync(client,
@@ -117,7 +117,7 @@ public sealed class NoteSearchSourcesTests : IDisposable
         var first = await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
             "旧版标题", 1_700_000_000_000L, 1_700_000_000_000L,
             noteId, firstVersion, null, 1, [Markdown("旧版正文")]));
-        await SeedLegacyTranscriptAsync(factory, owner.UserId, first,
+        await SeedLegacyTranscriptAsync(factory, owner.UserId, first.VersionId,
             segmentIndex: 1, text: "只在旧版存在的转写词Q7");
 
         await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
@@ -130,12 +130,132 @@ public sealed class NoteSearchSourcesTests : IDisposable
             "q=%E6%96%B0%E7%89%88%E6%AD%A3%E6%96%87&scope=note&noteFields=body"));
     }
 
+    [Fact]
+    public async Task PendingConflictIsSearchableAsASeparateVersionAndNeverSplitsAllMatch()
+    {
+        using var factory = CreateHost();
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            factory, "note-search-conflict-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+        var noteId = Guid.NewGuid();
+        var currentVersion = Guid.NewGuid();
+        await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "冲突笔记", 1_700_000_000_000L, 1_700_000_000_000L,
+            noteId, currentVersion, null, 1, [Markdown("周六复核")], Summary: "学习率"));
+        var pendingVersion = Guid.NewGuid();
+        await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "冲突笔记", 1_700_000_000_000L, 1_700_000_100_000L,
+            noteId, pendingVersion, Guid.NewGuid(), 2,
+            [Markdown("周五复核 实验数据")], Summary: "学习率"));
+
+        Assert.Equal(0, await SearchTotalAsync(client,
+            "q=%E5%91%A8%E4%BA%94%20%E5%91%A8%E5%85%AD&scope=note&match=all&noteFields=body"));
+        var any = await SearchAsync(client,
+            "q=%E5%91%A8%E4%BA%94%20%E5%91%A8%E5%85%AD&scope=note&match=any&noteFields=body");
+        var anyItem = Assert.Single(any.GetProperty("items").EnumerateArray());
+        Assert.True(anyItem.GetProperty("hasConflict").GetBoolean());
+        var anyLocations = anyItem.GetProperty("fieldLocations").EnumerateArray().ToArray();
+        Assert.Equal(2, anyLocations.Length);
+        Assert.Contains(anyLocations, item =>
+            item.GetProperty("versionId").GetGuid() == pendingVersion &&
+            item.GetProperty("pending").GetBoolean());
+        Assert.Contains(anyLocations, item =>
+            item.GetProperty("versionId").GetGuid() == currentVersion &&
+            !item.GetProperty("pending").GetBoolean());
+
+        var pending = await SearchAsync(client,
+            "q=%E5%91%A8%E4%BA%94&scope=note&noteFields=body");
+        var pendingItem = Assert.Single(pending.GetProperty("items").EnumerateArray());
+        Assert.True(pendingItem.GetProperty("hasConflict").GetBoolean());
+        Assert.True(pendingItem.GetProperty("pending").GetBoolean());
+        Assert.Equal(pendingVersion, pendingItem.GetProperty("sourceVersionId").GetGuid());
+
+        var cloud = await SearchAsync(client,
+            "q=%E5%91%A8%E5%85%AD&scope=note&noteFields=body");
+        var cloudItem = Assert.Single(cloud.GetProperty("items").EnumerateArray());
+        Assert.True(cloudItem.GetProperty("hasConflict").GetBoolean());
+        Assert.False(cloudItem.GetProperty("pending").GetBoolean());
+        Assert.Equal(currentVersion, cloudItem.GetProperty("sourceVersionId").GetGuid());
+
+        Assert.Equal(1, await SearchTotalAsync(client,
+            "q=%E5%91%A8%E4%BA%94%20%E5%AD%A6%E4%B9%A0%E7%8E%87&scope=note&match=all&noteFields=body%2Csummary"));
+
+        var materials = factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await materials.PromoteAsync(owner.UserId, pendingVersion, currentVersion);
+
+        var promoted = await SearchAsync(client,
+            "q=%E5%91%A8%E4%BA%94&scope=note&noteFields=body");
+        var promotedItem = Assert.Single(promoted.GetProperty("items").EnumerateArray());
+        Assert.False(promotedItem.GetProperty("hasConflict").GetBoolean());
+        Assert.False(promotedItem.GetProperty("pending").GetBoolean());
+        Assert.Equal(pendingVersion, promotedItem.GetProperty("sourceVersionId").GetGuid());
+        Assert.Equal(0, await SearchTotalAsync(client,
+            "q=%E5%91%A8%E5%85%AD&scope=note&noteFields=body"));
+        Assert.Equal(1, await SearchTotalAsync(client,
+            "q=%E5%AE%9E%E9%AA%8C%E6%95%B0%E6%8D%AE&scope=note&noteFields=body"));
+
+        var other = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            factory, "note-search-conflict-other-" + Guid.NewGuid().ToString("N"));
+        using var otherClient = AuthRegistrationTestHost.Authed(factory, other.AccessToken);
+        Assert.Equal(0, await SearchTotalAsync(otherClient,
+            "q=%E5%91%A8%E4%BA%94&scope=note&noteFields=body"));
+    }
+
+    [Fact]
+    public async Task RecognizedPhotoAndHandwritingTextBelongsToTheOriginalNoteMaterial()
+    {
+        using var factory = CreateHost();
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            factory, "note-search-vision-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+        var photoId = Guid.NewGuid();
+        var inkId = Guid.NewGuid();
+        var note = await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "材料笔记", 1_700_000_000_000L, 1_700_000_000_000L,
+            Guid.NewGuid(), Guid.NewGuid(), null, 1,
+            [Markdown("学习率"), Photo(photoId, Guid.NewGuid()), Ink(inkId)],
+            Summary: "学习率"));
+        var taskId = await SeedVisionEvidenceAsync(factory, owner.UserId, note.NoteId,
+            note.VersionId);
+
+        var image = await SearchAsync(client,
+            "q=R27&scope=note&noteFields=body");
+        var imageItem = Assert.Single(image.GetProperty("items").EnumerateArray());
+        var imageLocation = Assert.Single(imageItem.GetProperty("fieldLocations").EnumerateArray());
+        Assert.Equal("image", imageLocation.GetProperty("field").GetString());
+        Assert.Equal("图片文字", imageLocation.GetProperty("label").GetString());
+        Assert.Equal($"image:{photoId:D}", imageLocation.GetProperty("sourceId").GetString());
+        Assert.Equal(note.VersionId, imageLocation.GetProperty("versionId").GetGuid());
+        Assert.Equal(taskId, imageLocation.GetProperty("taskId").GetGuid());
+        Assert.Contains("R27", imageLocation.GetProperty("excerpt").GetString());
+
+        var ink = await SearchAsync(client,
+            "q=%E6%9E%97%E5%B2%9A&scope=note&noteFields=body");
+        var inkItem = Assert.Single(ink.GetProperty("items").EnumerateArray());
+        var inkLocation = Assert.Single(inkItem.GetProperty("fieldLocations").EnumerateArray());
+        Assert.Equal("handwriting", inkLocation.GetProperty("field").GetString());
+        Assert.Equal("手写文字", inkLocation.GetProperty("label").GetString());
+        Assert.Equal($"handwriting:{inkId:D}", inkLocation.GetProperty("sourceId").GetString());
+        Assert.Contains("林岚", inkLocation.GetProperty("excerpt").GetString());
+
+        Assert.Equal(0, await SearchTotalAsync(client,
+            "q=R27&scope=note&noteFields=summary"));
+        Assert.Equal(0, await SearchTotalAsync(client,
+            "q=R27&scope=note&noteFields="));
+        var both = await SearchAsync(client,
+            "q=R27%20%E6%9E%97%E5%B2%9A&scope=note&match=all&noteFields=body");
+        var bothItem = Assert.Single(both.GetProperty("items").EnumerateArray());
+        Assert.Equal(2, bothItem.GetProperty("fieldLocations").GetArrayLength());
+        Assert.Equal(1, await SearchTotalAsync(client,
+            "q=R27%20%E5%AD%A6%E4%B9%A0%E7%8E%87&scope=note&match=all&noteFields=body%2Csummary"));
+    }
+
     private static async Task<Guid> SeedLegacyTranscriptAsync(
-        WebApplicationFactory<Program> factory, Guid owner, NoteWrite note,
+        WebApplicationFactory<Program> factory, Guid owner, Guid versionId,
         int segmentIndex, string text)
     {
         var materials = factory.Services.GetRequiredService<NoteMaterialUploadStore>();
-        var version = await materials.GetAsync(owner, note.VersionId);
+        var version = await materials.GetAsync(owner, versionId);
         var asrTasks = factory.Services.GetRequiredService<NoteAsrTaskStore>();
         var taskId = Guid.NewGuid();
         var steps = Enumerable.Range(0, 2).Select(index => new NoteAsrStep
@@ -152,7 +272,7 @@ public sealed class NoteSearchSourcesTests : IDisposable
             Attempts = [new NoteAsrAttempt()]
         }).ToList();
         var state = await asrTasks.CreateAsync(owner,
-            new StartNoteAsrRequest(taskId, owner, note.VersionId, null, "auto"),
+            new StartNoteAsrRequest(taskId, owner, versionId, null, "auto"),
             version, steps, default);
         var logId = Guid.NewGuid();
         using (var scope = factory.Services.CreateScope())
@@ -177,6 +297,118 @@ public sealed class NoteSearchSourcesTests : IDisposable
         {
             current.Steps[segmentIndex].Current.Status = "Succeeded";
             current.Steps[segmentIndex].Current.LogId = logId;
+        }, default);
+        return taskId;
+    }
+
+    private static async Task<Guid> SeedVisionEvidenceAsync(
+        WebApplicationFactory<Program> factory, Guid owner, Guid noteId, Guid versionId)
+    {
+        var materials = factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        var version = await materials.GetAsync(owner, versionId);
+        using var manifestDocument = JsonDocument.Parse(version.ManifestJson);
+        var files = manifestDocument.RootElement.GetProperty("files").EnumerateArray()
+            .Select((file, index) => new
+            {
+                Path = file.GetProperty("path").GetString()!,
+                Index = index,
+                Sha256 = file.GetProperty("sha256").GetString()!,
+                SizeBytes = file.GetProperty("sizeBytes").GetInt64()
+            })
+            .ToDictionary(file => file.Path, StringComparer.Ordinal);
+        using var inputDocument = JsonDocument.Parse(version.InputJson);
+        var note = inputDocument.RootElement.GetProperty("note");
+        var images = new List<NoteDerivedImageInput>();
+        foreach (var block in note.GetProperty("blocks").EnumerateArray())
+        {
+            var kind = block.GetProperty("kind").GetString();
+            if (kind is not ("photo" or "ink")) continue;
+            var blockId = block.GetProperty("id").GetString()!;
+            var path = kind == "photo"
+                ? $"assets/{block.GetProperty("assetId").GetGuid():D}.png"
+                : $"assets/{blockId}-{Hash(block.GetProperty("ink").GetRawText())}.png";
+            var file = files[path];
+            var contentType = path.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase)
+                ? "image/jpeg"
+                : "image/png";
+            images.Add(new NoteDerivedImageInput(images.Count, file.Index, path,
+                kind == "photo" ? "Photo" : "InkPreview", file.Sha256, file.SizeBytes,
+                contentType, blockId));
+        }
+        var inputSha = Hash(version.InputJson);
+        var manifestSha = Hash(version.ManifestJson);
+        var snapshot = new NoteDerivedInputSnapshot(owner, noteId, versionId, null, null,
+            inputSha, manifestSha, note.GetProperty("title").GetString() ?? "未命名笔记", "",
+            [], [], images, []);
+        var coverage = new NoteDerivedCoverageDto(0, 0, 0,
+            images.Count(image => image.Kind == "Photo"), 0,
+            images.Count(image => image.Kind == "InkPreview"), 0, 1, 0, false, []);
+        var plan = new NoteDerivedPlan(NoteDerivedLimits.PlanVersion, snapshot,
+            [new NoteDerivedPlanStep("image-batch:0001", NoteDerivedStepKind.ImageEvidence,
+                [], images, 100)], coverage);
+        var taskId = Guid.NewGuid();
+        var derived = factory.Services.GetRequiredService<NoteDerivedStore>();
+        var state = await derived.CreateTaskAsync(owner,
+            new StartNoteDerivedTaskRequest(taskId, owner, versionId, null,
+                new NoteDerivedGenerationConsent(Guid.NewGuid(), Guid.NewGuid(),
+                    "http://test.local", true)),
+            plan, "search-vision:" + taskId.ToString("N"), default);
+
+        var response = new StringBuilder();
+        foreach (var image in images.OrderBy(image => image.Ordinal))
+        {
+            response.AppendLine(NoteDerivedPrompts.ImageName(image));
+            response.AppendLine(image.Kind == "Photo" ? "图片里只有编号 R27。" : "手写里只有姓名林岚。");
+        }
+        var text = response.ToString();
+        var logId = Guid.NewGuid();
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            db.AiRequestLogs.Add(new AiRequestLogEntity
+            {
+                Id = logId,
+                UserId = owner,
+                Module = "notes",
+                Purpose = NoteDerivedPrompts.VisionPurpose,
+                SourceObjectType = NoteDerivedPrompts.SourceObjectType,
+                SourceObjectId = taskId.ToString("D"),
+                ClientRequestId = state.Steps.Single().Current.RequestId,
+                Status = "succeeded",
+                ResponseText = text,
+                OutputHash = Hash(text),
+                InputHash = new string('a', 64),
+                MetadataJson = JsonSerializer.Serialize(new
+                {
+                    providerAttempted = true,
+                    requestBodyCaptured = true,
+                    responseBodyComplete = true,
+                    imageInputsStored = true
+                }),
+                Provider = "local"
+            });
+            foreach (var image in images.OrderBy(image => image.Ordinal))
+            {
+                db.AiCallImages.Add(new AiCallImageEntity
+                {
+                    LogId = logId,
+                    Index = image.Ordinal,
+                    Name = NoteDerivedPrompts.ImageName(image),
+                    ContentType = image.ContentType,
+                    SizeBytes = image.SizeBytes,
+                    Sha256 = image.Sha256,
+                    ObjectKey = "test-object",
+                    ProviderKey = "test-provider"
+                });
+            }
+            await db.SaveChangesAsync();
+        }
+        await derived.UpdateTaskAsync(owner, taskId, current =>
+        {
+            var step = current.Steps.Single();
+            step.Current.Status = "Succeeded";
+            step.Current.LogId = logId;
+            step.Current.ResultSha256 = Hash(text);
         }, default);
         return taskId;
     }
@@ -207,11 +439,40 @@ public sealed class NoteSearchSourcesTests : IDisposable
         });
         var noteBytes = Encoding.UTF8.GetBytes(noteJson);
         var markdownBytes = Encoding.UTF8.GetBytes(markdown);
-        var files = new List<(string Path, string Kind, string Sha256, long SizeBytes)>
+        var files = new List<(string Path, string Kind, string Sha256, long SizeBytes,
+            string? BlockId, byte[] Bytes)>
         {
-            ("note.json", "Document", Hash(noteBytes), noteBytes.Length),
-            ("document.md", "Markdown", Hash(markdownBytes), markdownBytes.Length)
+            ("note.json", "Document", Hash(noteBytes), noteBytes.Length, null, noteBytes),
+            ("document.md", "Markdown", Hash(markdownBytes), markdownBytes.Length, null,
+                markdownBytes)
         };
+        foreach (var block in write.Blocks)
+        {
+            using var document = JsonDocument.Parse(JsonSerializer.Serialize(block));
+            var root = document.RootElement;
+            var kind = root.GetProperty("kind").GetString();
+            var blockId = root.GetProperty("id").GetString()!;
+            if (kind == "photo")
+            {
+                var assetId = root.GetProperty("assetId").GetGuid();
+                var extension = root.GetProperty("mimeType").GetString() switch
+                {
+                    "image/jpeg" => "jpg",
+                    "image/webp" => "webp",
+                    _ => "png"
+                };
+                var bytes = PhotoBytes(assetId);
+                files.Add(($"assets/{assetId:D}.{extension}", "Photo", Hash(bytes), bytes.Length,
+                    blockId, bytes));
+            }
+            else if (kind == "ink")
+            {
+                var ink = root.GetProperty("ink").GetRawText();
+                var bytes = InkBytes(Guid.Parse(blockId));
+                files.Add(($"assets/{blockId}-{Hash(ink)}.png", "InkPreview", Hash(bytes),
+                    bytes.Length, blockId, bytes));
+            }
+        }
         var manifestJson = JsonSerializer.Serialize(new
         {
             schemaVersion = 1,
@@ -224,17 +485,20 @@ public sealed class NoteSearchSourcesTests : IDisposable
                 path = file.Path,
                 kind = file.Kind,
                 sha256 = file.Sha256,
-                sizeBytes = file.SizeBytes
+                sizeBytes = file.SizeBytes,
+                blockId = file.BlockId
             }).ToArray()
         });
 
         var store = factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         await store.BeginAsync(owner, new BeginNoteMaterialUploadRequest(
             write.VersionId, write.NoteId, write.BaseVersionId, inputJson, manifestJson, true));
-        await store.UploadPartAsync(owner, write.VersionId, 0, 0, Hash(noteBytes),
-            new MemoryStream(noteBytes), default);
-        await store.UploadPartAsync(owner, write.VersionId, 1, 0, Hash(markdownBytes),
-            new MemoryStream(markdownBytes), default);
+        for (var index = 0; index < files.Count; index++)
+        {
+            var file = files[index];
+            await store.UploadPartAsync(owner, write.VersionId, index, 0, file.Sha256,
+                new MemoryStream(file.Bytes), default);
+        }
         var completed = await store.CompleteAsync(owner, write.VersionId);
         Assert.Contains(completed.Phase, new[] { "Uploaded", "Conflict" });
         return (write.NoteId, write.VersionId);
@@ -278,12 +542,44 @@ public sealed class NoteSearchSourcesTests : IDisposable
     private static object Markdown(string text) =>
         new { id = Guid.NewGuid().ToString("D"), kind = "markdown", text };
 
+    private static object Photo(Guid id, Guid assetId) =>
+        new
+        {
+            id = id.ToString("D"),
+            kind = "photo",
+            assetId,
+            mimeType = "image/png",
+            sha256 = Hash(PhotoBytes(assetId))
+        };
+
+    private static object Ink(Guid id) =>
+        new
+        {
+            id = id.ToString("D"),
+            kind = "ink",
+            ink = new
+            {
+                width = 320,
+                height = 200,
+                strokes = new[]
+                {
+                    new { points = new[] { new { x = 10, y = 10 }, new { x = 20, y = 20 } } }
+                }
+            }
+        };
+
+    private static byte[] PhotoBytes(Guid assetId) =>
+        Encoding.UTF8.GetBytes("photo:" + assetId.ToString("D"));
+
+    private static byte[] InkBytes(Guid blockId) =>
+        Encoding.UTF8.GetBytes("ink:" + blockId.ToString("D"));
+
     private static async Task SeedTaskAsync(
         WebApplicationFactory<Program> factory, Guid owner, string title)
     {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-        db.Tasks.Add(new TaskEntity
+        db.Set<TaskEntity>().Add(new TaskEntity
         {
             UserId = owner,
             Title = title,

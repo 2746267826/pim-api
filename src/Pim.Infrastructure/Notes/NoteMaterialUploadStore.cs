@@ -238,7 +238,27 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
             }
             var request = await RequestAsync(userId, head.Value, ct);
             result.Add(new NativeNoteSearchSource(noteId, head.Value, request.InputJson,
-                version.ContentSavedAtMillis, version.CreatedAt, version.HasConflict));
+                version.ContentSavedAtMillis, version.CreatedAt, true, false));
+            // A conflict version is a pending candidate that the user can still search. It is
+            // never the note's current content and never replaces the head for display metadata.
+            foreach (var (pendingKey, conflict) in ledger.Versions
+                         .Where(item => item.Value.NoteId == noteId &&
+                             item.Value.Phase == "Conflict")
+                         .OrderByDescending(item => item.Value.CreatedAt))
+            {
+                if (!Guid.TryParseExact(pendingKey, "D", out var pendingVersionId)) continue;
+                var pending = conflict;
+                if (!pending.ContentClockResolved)
+                {
+                    pending = await ResolveContentClockAsync(userId, ledger,
+                        pendingVersionId, ct);
+                    ledgerChanged = true;
+                }
+                var pendingRequest = await RequestAsync(userId, pendingVersionId, ct);
+                result.Add(new NativeNoteSearchSource(noteId, pendingVersionId,
+                    pendingRequest.InputJson, pending.ContentSavedAtMillis,
+                    pending.CreatedAt, false, true));
+            }
         }
         if (ledgerChanged) await SaveLedgerAsync(userId, ledger, ct);
         return result;
@@ -1303,4 +1323,5 @@ internal sealed record NativeNoteSearchSource(
     string InputJson,
     long? ContentSavedAtMillis,
     DateTimeOffset CreatedAt,
-    bool HasConflict);
+    bool IsCurrent,
+    bool Pending);
