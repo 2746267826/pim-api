@@ -1,9 +1,12 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Pim.Api.Infrastructure;
 using Pim.Core.Common;
 using Pim.Core.Exceptions;
 using Pim.Core.Modules;
+using Pim.Infrastructure.Auth;
 
 namespace Pim.Api.Search;
 
@@ -40,7 +43,9 @@ public static class SearchEndpoints
             int? page,
             int? pageSize,
             string? noteFields,
+            string? resultSetRevision,
             IServiceScopeFactory scopeFactory,
+            ICurrentUserService user,
             HttpContext http,
             ILoggerFactory loggerFactory,
             CancellationToken ct) =>
@@ -51,8 +56,15 @@ public static class SearchEndpoints
             var requestedMatch = ParseMatch(match);
             var requestedSort = ParseSort(sort);
             var requestedNoteFields = ParseNoteFields(noteFields);
+            var noteFieldSelection = FormatNoteFields(requestedNoteFields);
             var domains = ResolveDomains(scope, type,
                 allowLegacyFile: string.IsNullOrWhiteSpace(scope) && !string.IsNullOrWhiteSpace(type));
+            var noteSearch = domains.Count == 1 && domains[0] == "note";
+            if (resultSetRevision is not null
+                && (!noteSearch || requestedPage == 1
+                    || resultSetRevision.Length != 64 || !resultSetRevision.All(Uri.IsHexDigit)))
+                throw new DomainException(40001, "resultSetRevision 只接受笔记续页的有效结果版本");
+
             var trimmed = q?.Trim() ?? string.Empty;
             if (trimmed.Length > MaxQueryLength)
                 throw new DomainException(40001, $"搜索关键词最多 {MaxQueryLength} 个字符");
@@ -64,6 +76,8 @@ public static class SearchEndpoints
             var generatedAt = DateTimeOffset.UtcNow;
             if (terms.Count == 0)
             {
+                if (resultSetRevision is not null)
+                    throw new DomainException(40001, "笔记续页须保留原搜索关键词");
                 return Results.Ok(ApiResponse<GlobalSearchResult>.Ok(new GlobalSearchResult(
                     Array.Empty<SearchResult>(),
                     requestedPage,
@@ -77,7 +91,7 @@ public static class SearchEndpoints
                     domains.Select(domain => new SearchGroup(
                         domain, DomainLabels[domain], 0, Array.Empty<SearchResult>())).ToArray(),
                     generatedAt,
-                    FormatNoteFields(requestedNoteFields))));
+                    noteFieldSelection)));
             }
 
             var correlationId = http.Items[CorrelationIdMiddleware.HeaderName]?.ToString()
@@ -99,6 +113,27 @@ public static class SearchEndpoints
                 .ToList();
             var ordered = SortItems(allItems, requestedSort);
             var totalCount = runs.Sum(run => run.Response?.Total ?? 0);
+            // Return the domain failure before evaluating continuity so the client can retry that page.
+            string? revision = null;
+            if (noteSearch && runs[0].Failure is null)
+            {
+                var serialized = JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    user.UserId,
+                    Query = trimmed,
+                    Match = requestedMatch,
+                    NoteFields = noteFieldSelection,
+                    Sort = requestedSort,
+                    PageSize = requestedPageSize,
+                    TotalCount = totalCount,
+                    Items = ordered,
+                });
+                revision = Convert.ToHexString(SHA256.HashData(serialized)).ToLowerInvariant();
+                if (resultSetRevision is not null &&
+                    !string.Equals(resultSetRevision, revision, StringComparison.OrdinalIgnoreCase))
+                    throw new DomainException(40901, "搜索结果已更新，请从第一页重新搜索");
+            }
+
             var totalPages = totalCount == 0
                 ? 0
                 : (int)Math.Ceiling(totalCount / (double)requestedPageSize);
@@ -125,11 +160,13 @@ public static class SearchEndpoints
                 FormatSort(requestedSort),
                 groups,
                 generatedAt,
-                FormatNoteFields(requestedNoteFields))));
+                noteFieldSelection,
+                revision)));
         })
         .Produces<ApiResponse<GlobalSearchResult>>(200)
         .Produces(401)
         .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(409)
         .Produces<ApiResponse<string>>(500);
     }
 

@@ -681,6 +681,105 @@ def run_processing_clock_probe(credentials_path):
     }
 
 
+def verify_search_continuation(token):
+    """Read across changes to the matching notes in the same query."""
+    term = f"页间变动{uuid.uuid4().hex[:12]}"
+    note_ids = {name: str(uuid.uuid4()) for name in ("A", "B", "D")}
+    fixtures = {
+        "A": (utc_ms(2026, 9, 2), str(uuid.uuid4())),
+        "B": (utc_ms(2026, 9, 1), str(uuid.uuid4())),
+        "D": (utc_ms(2026, 9, 3), str(uuid.uuid4())),
+    }
+    evidence = EVIDENCE["searchContinuation"] = {"query": term, "noteIds": note_ids, "reads": []}
+
+    def publish(name, version=1, base_version=None):
+        created_at, block_id = fixtures[name]
+        updated_at = created_at if version == 1 else utc_ms(2026, 9, 4)
+        note = {
+            "schemaVersion": 1, "id": note_ids[name], "revision": version,
+            "title": f"搜索续页 {name}", "createdAtMillis": created_at,
+            "updatedAtMillis": updated_at,
+            "blocks": [{"id": block_id, "kind": "markdown",
+                        "text": term if version == 1 else "有效正文更新，已移去原关键词"}],
+        }
+        status, payload, failed = upload_note_version(
+            token, note_ids[name], note, [], version, updated_at, base_version_id=base_version)
+        version_id = (data_of(payload) or {}).get("versionId") if status == 200 else None
+        check(f"搜索续页夹具 {name} 修订 {version} 完成", bool(version_id),
+              f"status={status} failed={failed}")
+        return version_id
+
+    def read(label, page, revision=None, fields="body,title"):
+        params = {"q": term, "scope": "note", "sort": "recent_created", "page": page,
+                  "pageSize": 1, "noteFields": fields}
+        if revision is not None:
+            params["resultSetRevision"] = revision
+        status, payload, headers = call_full(
+            "GET", f"/api/v1/search?{urllib.parse.urlencode(params)}", token=token)
+        envelope = payload if isinstance(payload, dict) else {}
+        data = (envelope.get("data") or {}) if status == 200 else {}
+        correlation_id = next((value for name, value in headers.items()
+                               if name.lower() == "x-correlation-id"), None)
+        receipt = {
+            "label": label, "requestedPage": page, "requestedRevision": revision,
+            "requestedFields": fields, "returnedFields": data.get("noteFields"),
+            "status": status, "code": envelope.get("code"), "message": envelope.get("message"),
+            "correlationId": correlation_id, "revision": data.get("resultSetRevision"),
+            "noteIds": [item["id"] for item in data.get("items", [])],
+            "totalPages": data.get("totalPages"),
+        }
+        evidence["reads"].append(receipt)
+        return receipt
+
+    def expect_round(label, names):
+        first = read(label, 1)
+        revision = first["revision"]
+        pages = [first]
+        if revision:
+            pages.extend(read(label, index, revision) for index in range(2, len(names) + 1))
+        check(f"{label} 全组按约定顺序无重漏",
+              bool(revision)
+              and all(row["status"] == 200 and row["revision"] == revision
+                      and row["totalPages"] == len(names) for row in pages)
+              and [note_id for row in pages for note_id in row["noteIds"]]
+              == [note_ids[name] for name in names], compact(pages))
+        return revision
+
+    def expect_restart(label, revision, fields="body,title"):
+        result = read(label, 2, revision, fields)
+        log_path = os.environ.get("PIM_ACCEPTANCE_API_LOG", "")
+        correlation_id = result["correlationId"]
+        result["correlationInLog"] = bool(
+            correlation_id and log_path and Path(log_path).is_file()
+            and correlation_id in Path(log_path).read_text(encoding="utf-8", errors="replace"))
+        check(f"{label} 续页返回明确重开和可查关联编号",
+              bool(revision) and result["status"] == 409 and result["code"] == 40901
+              and "从第一页重新搜索" in (result["message"] or "")
+              and result["correlationInLog"], compact(result))
+
+    first_a, first_b = publish("A"), publish("B")
+    if not first_a or not first_b:
+        return
+    before = expect_round("变动前", ["A", "B"])
+    normalized = read("等价范围续读", 2, before, "TITLE,body")
+    check("等价范围原位续读保留结果版本",
+          bool(before) and normalized["status"] == 200 and normalized["revision"] == before
+          and normalized["returnedFields"] == "title,body"
+          and normalized["noteIds"] == [note_ids["B"]], compact(normalized))
+    expect_restart("切换范围", before, "body")
+    if not publish("D"):
+        return
+    legacy = read("新增命中后的旧式页号对照", 2)
+    check("旧式页号续读仍返回原接口信封，记录重复首行",
+          legacy["status"] == 200 and legacy["noteIds"] == [note_ids["A"]], compact(legacy))
+    expect_restart("新命中前移", before)
+    added = expect_round("加入新命中后重开", ["D", "A", "B"])
+    if not publish("A", 2, first_a):
+        return
+    expect_restart("旧命中退出", added)
+    expect_round("有效正文更新后重开", ["D", "B"])
+
+
 def run_note_domain(admin_token, admin_username=None, admin_password=None):
     """A02/A04 首批：真实 API 的甲/乙合成清单与实测取证。
 
@@ -3004,6 +3103,8 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         "服务端可表达服务器/本地缓存/待同步/冲突待确认的来源状态",
         "契约 sourceState 为自由字符串；NoteSearchProvider 固定回 'server'，"
         "冲突只在列表 hasConflict 体现，搜索结果无冲突标记字段")
+
+    verify_search_continuation(admin_token)
 
     # 处理时钟探针放在笔记域其余断言之后：它会改空库的模型设置并在甲下另写两篇
     # 合成笔记，所以上面所有列表、计数与夹具断言已经先跑完并留在原序。

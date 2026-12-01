@@ -96,5 +96,6 @@ public sealed record GlobalSearchResult(
     string Sort,
     IReadOnlyList<SearchGroup> Groups,
     DateTimeOffset GeneratedAt,
-    string NoteFields = "all"
+    string NoteFields = "all",
+    string? ResultSetRevision = null
 );
