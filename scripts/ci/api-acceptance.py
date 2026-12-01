@@ -192,6 +192,13 @@ AUDIO_SAMPLE_RATE = 16000
 PNG_1X1 = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
     "0000000d49444154789c6360000000020001e221bc330000000049454e44ae426082")
+# Windows WPF 2ecadc01 首存回执里的板书照片：67 字节，sha256 与回执一致
+# （ebf4f635a17d10d6eb46ba680b70142419aa3220f228001a036d311a22ee9d2a），
+# 与 NativeNoteMaterialSaveWindowTests 的 OnePixelPng 逐字节相同。
+WPF_FIRST_SAVE_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082")
+WPF_FIRST_SAVE_SHA256 = "ebf4f635a17d10d6eb46ba680b70142419aa3220f228001a036d311a22ee9d2a"
 SIX_SOURCE_QUERIES = [
     ("标题词Q1", "甲·标题词Q1", "标题"),
     ("正文词Q2", "甲·正文定位", "正文"),
@@ -2488,6 +2495,337 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
             "uploadExistingVersionWritesCloudBindingsJson": True,
             "processingReceiptNoteJsonChange": "暂无独立改动证据",
         },
+    }
+
+    print("\n[P] Windows WPF 2ecadc01 首存照片冻结包（真实入口 + 所属账号读回）")
+    # 来源边界：
+    #   receipt       = Windows 原岗回执（20261201-a02-a04-windows-pr70-wpf-first-save-receipt.md）
+    #   windowsCommit = 2ecadc01（pim-windows 2746267826/a02-wpf-material-save）
+    #   本段使用的 versionId 9ef27e08...、materialId 9690b1c8...、markdown/photo 块身份
+    #   与 67 字节照片均取自该回执（照片已按回执 sha 逐字节核对）；noteId 由本次隔离
+    #   运行新建（回执未给出 noteId 与整包字节，故 source=rebuiltFromReceipt）。
+    #   Windows 客户端包不含 note.updatedAtMillis，这是客户端形状本身，不是脚本省略；
+    #   因此 A 组只断言「API 按 e139 读成编辑未知」，B 组用同一形状补上候选值作对照，
+    #   把「客户端缺字段」与「API 行为」分开归因。
+    wpf_failures_before = len(FAILURES)
+    wpf_receipt = ("/home/coder/.orca/bots/windows/dispatch/"
+                   "20261201-a02-a04-windows-pr70-wpf-first-save-receipt.md")
+    wpf_version_id = uuid.UUID("9ef27e08fe0944a4bc430f40dccd618b")
+    wpf_material_id = uuid.UUID("9690b1c8-1d52-48db-9eab-d24009e6888c")
+    wpf_photo_block_id = uuid.UUID("6d82a955-a046-519a-9ec9-9fa2f8a049ca")
+    wpf_markdown_block_id = uuid.UUID("e25756ab-6055-5469-9b08-3fe3737bc9cb")
+    # 原运行身份只用于来源对照：真实 noteId 与整包摘要来自 2ecadc01 的红色探针，
+    # 本隔离运行不伪造这些摘要（noteId 不同 → inputJson 字节必然不同），
+    # 只断言「重建包的读回摘要与重建包自身一致」。
+    wpf_original_note_id = uuid.UUID("f7b4c521-7e2b-475c-8af6-87f89053f959")
+    wpf_original_bundle_input_sha = (
+        "0a1d6d7365a774e96fceec08b1a53c46e26099fd84d6863f9d96c69e8b38cd9f")
+    wpf_original_bundle_manifest_sha = (
+        "b1b2d8e3e22f7d1f42c0242b612236e342b9b7a910cfb5d951b18c4bb7db49ad")
+    wpf_note_id = uuid.uuid4()
+    wpf_created = utc_ms(2026, 10, 1)
+    wpf_saved = utc_ms(2026, 11, 20)
+    wpf_late_upload = utc_ms(2026, 11, 21, 6, 0)
+    wpf_query = "照片首存"
+    # Python 的 UUID 没有 C# 的 "D" 格式符；str(uuid) 本身就是小写连字符形式，
+    # 与 NoteMaterialManifestValidator 的 $"assets/{assetId:D}.png" 逐字符一致。
+    wpf_photo_path = f"assets/{wpf_material_id}.png"
+    wpf_note = {
+        "schemaVersion": 1, "id": str(wpf_note_id), "revision": wpf_saved,
+        "createdAtMillis": wpf_created, "title": "WPF·照片首存",
+        "blocks": [
+            {"id": str(wpf_markdown_block_id), "kind": "markdown", "text": "梯度下降 学习率"},
+            {"id": str(wpf_photo_block_id), "kind": "photo",
+             "assetId": str(wpf_material_id), "mimeType": "image/png",
+             "sha256": WPF_FIRST_SAVE_SHA256, "width": None, "height": None},
+        ],
+    }
+    check("WPF 首存原件照片 67 字节且 sha256 与回执一致",
+          len(WPF_FIRST_SAVE_PNG) == 67 and sha256_hex(WPF_FIRST_SAVE_PNG) == WPF_FIRST_SAVE_SHA256,
+          f"bytes={len(WPF_FIRST_SAVE_PNG)} sha256={sha256_hex(WPF_FIRST_SAVE_PNG)}")
+    wpf_pkg = build_note_version(
+        wpf_note_id, wpf_note, [], wpf_saved, wpf_saved,
+        asset_bytes={wpf_photo_path: WPF_FIRST_SAVE_PNG}, version_id=wpf_version_id)
+    status, payload, failed = publish_note_version(yi_token, wpf_pkg)
+    wpf_upload = data_of(payload) or {}
+    wpf_v1 = wpf_upload.get("versionId") if status == 200 else None
+    check("WPF 首存冻结包（客户端形状，无 updatedAtMillis）按所属账号走真实入口成功",
+          status == 200 and wpf_v1 == str(wpf_version_id)
+          and wpf_upload.get("phase") == "Uploaded" and wpf_upload.get("isCurrent") is True
+          and wpf_upload.get("noteId") == str(wpf_note_id),
+          f"status={status} failed={failed} {brief(payload, 300)}")
+
+    def read_version_full(token, version_id):
+        vstatus, vpayload = call("GET", f"/api/v1/native-notes/versions/{version_id}",
+                                 token=token)
+        body = data_of(vpayload) or {}
+        input_json = body.get("inputJson")
+        manifest_json = body.get("manifestJson")
+        try:
+            inp = json.loads(input_json) if isinstance(input_json, str) else {}
+            man = json.loads(manifest_json) if isinstance(manifest_json, str) else {}
+        except json.JSONDecodeError:
+            inp, man = {}, {}
+        return {"status": vstatus, "upload": body.get("upload") or {},
+                "input": inp, "manifest": man,
+                "inputJsonSha256": sha256_hex(input_json.encode()) if isinstance(input_json, str) else None,
+                "manifestJsonSha256": sha256_hex(manifest_json.encode()) if isinstance(manifest_json, str) else None,
+                "inputText": input_json, "manifestText": manifest_json}
+
+    wpf_read = read_version_full(yi_token, wpf_version_id)
+    wpf_note_read = (wpf_read["input"] or {}).get("note") or {}
+    wpf_man_files = (wpf_read["manifest"] or {}).get("files") or []
+    wpf_photo_file = next((f for f in wpf_man_files if f.get("path") == wpf_photo_path), None)
+    wpf_blocks = wpf_note_read.get("blocks") or []
+    wpf_photo_block = next((b for b in wpf_blocks if b.get("kind") == "photo"), None)
+    wpf_markdown_block = next((b for b in wpf_blocks if b.get("kind") == "markdown"), None)
+    check("WPF 首存版本服务端读回：note 两个时钟与 revision、无 updatedAtMillis",
+          wpf_read["status"] == 200
+          and wpf_note_read.get("id") == str(wpf_note_id)
+          and wpf_note_read.get("revision") == wpf_saved
+          and wpf_note_read.get("createdAtMillis") == wpf_created
+          and "updatedAtMillis" not in wpf_note_read
+          and (wpf_read["input"] or {}).get("createdAtMillis") == wpf_saved,
+          f"status={wpf_read['status']} note={compact({k: wpf_note_read.get(k) for k in ('id','revision','createdAtMillis','updatedAtMillis')})} "
+          f"root={(wpf_read['input'] or {}).get('createdAtMillis')}")
+    check("WPF 首存版本服务端读回：markdown 与 photo 为独立块，width/height 为 null",
+          isinstance(wpf_markdown_block, dict) and isinstance(wpf_photo_block, dict)
+          and wpf_markdown_block.get("id") == str(wpf_markdown_block_id)
+          and wpf_markdown_block.get("text") == "梯度下降 学习率"
+          and wpf_photo_block.get("id") == str(wpf_photo_block_id)
+          and wpf_photo_block.get("assetId") == str(wpf_material_id)
+          and wpf_photo_block.get("mimeType") == "image/png"
+          and wpf_photo_block.get("sha256") == WPF_FIRST_SAVE_SHA256
+          and wpf_photo_block.get("width") is None and wpf_photo_block.get("height") is None,
+          f"blocks={compact(wpf_blocks)[:300]}")
+    check("WPF 首存版本清单：assets/<materialId>.png 为 Photo、67 字节、同块身份、摘要一致",
+          isinstance(wpf_photo_file, dict)
+          and wpf_photo_file.get("kind") == "Photo"
+          and wpf_photo_file.get("sha256") == WPF_FIRST_SAVE_SHA256
+          and wpf_photo_file.get("sizeBytes") == 67
+          and wpf_photo_file.get("blockId") == str(wpf_photo_block_id)
+          and [f.get("path") for f in wpf_man_files][:2] == ["note.json", "document.md"],
+          f"files={compact(wpf_man_files)[:400]}")
+    check("WPF 首存版本 inputSha256 与 manifest 自洽（服务端按清单校验通过）",
+          (wpf_read["manifest"] or {}).get("inputSha256") == wpf_read["inputJsonSha256"]
+          and (wpf_read["manifest"] or {}).get("revision") == wpf_saved
+          and (wpf_read["manifest"] or {}).get("noteId") == str(wpf_note_id),
+          f"manifestInputSha={(wpf_read['manifest'] or {}).get('inputSha256')} "
+          f"actual={wpf_read['inputJsonSha256']}")
+    check("WPF 首存版本读回两份 JSON 摘要与重建包逐字节一致",
+          wpf_read["inputJsonSha256"] == sha256_hex(wpf_pkg["inputJson"].encode())
+          and wpf_read["manifestJsonSha256"] == sha256_hex(wpf_pkg["manifestJson"].encode()),
+          f"input={wpf_read['inputJsonSha256']} expected={sha256_hex(wpf_pkg['inputJson'].encode())} "
+          f"manifest={wpf_read['manifestJsonSha256']} expected={sha256_hex(wpf_pkg['manifestJson'].encode())}")
+
+    wpf_clock_first = clock_snapshot(yi_token, wpf_note_id, wpf_query)
+    check_clock("WPF 首存客户端包：编辑时间未知（包根 11-20 不进编辑时间）",
+                wpf_clock_first, None, wpf_created)
+    check("WPF 首存包根 11-20 未被当作编辑时间",
+          not same_instant(wpf_clock_first["list"]["recent_edited"]["lastModifiedAt"], wpf_saved)
+          and not same_instant(wpf_clock_first["search"]["updatedAt"], wpf_saved),
+          f"root={iso_utc(wpf_saved)} {compact(wpf_clock_first)}")
+
+    # 同一冻结版本补传：同一 versionId、同一字节，再走一次 Begin/分片/Complete。
+    status, payload, failed = publish_note_version(yi_token, wpf_pkg)
+    wpf_republish = data_of(payload) or {}
+    check("WPF 同一冻结版本次日补传成功（幂等，不产生新版本）",
+          status == 200 and failed is None
+          and wpf_republish.get("versionId") == str(wpf_version_id)
+          and wpf_republish.get("phase") == "Uploaded"
+          and wpf_republish.get("isCurrent") is True,
+          f"status={status} failed={failed} {brief(payload, 240)}")
+    wpf_read_republish = read_version_full(yi_token, wpf_version_id)
+    check("WPF 同一 versionId 重投后读回两份 JSON 摘要不变",
+          wpf_read_republish["status"] == 200
+          and wpf_read_republish["inputJsonSha256"] == wpf_read["inputJsonSha256"]
+          and wpf_read_republish["manifestJsonSha256"] == wpf_read["manifestJsonSha256"],
+          f"input={wpf_read_republish['inputJsonSha256']} manifest={wpf_read_republish['manifestJsonSha256']}")
+    status, wpf_versions = call(
+        "GET", f"/api/v1/native-notes/{wpf_note_id}/versions", token=yi_token)
+    wpf_version_ids = [item.get("versionId") for item in (data_of(wpf_versions) or [])]
+    check("WPF 同一冻结版本补传后该篇仍只有一个版本（未重写版本身份）",
+          status == 200 and wpf_version_ids == [str(wpf_version_id)],
+          f"status={status} versions={wpf_version_ids}")
+    wpf_clock_republish = clock_snapshot(yi_token, wpf_note_id, wpf_query)
+    check("WPF 同一冻结版本补传：编辑时间仍为未知（补传受理时间不进编辑时间）",
+          wpf_clock_republish["list"]["recent_edited"]["lastModifiedAt"] is None
+          and wpf_clock_republish["search"]["updatedAt"] is None,
+          compact(wpf_clock_republish))
+    check("WPF 同一 versionId 重投后 /current 仍指向该版本",
+          wpf_clock_republish["list"]["recent_edited"]["currentVersionId"] == str(wpf_version_id)
+          and wpf_clock_republish["list"]["recent_created"]["currentVersionId"] == str(wpf_version_id),
+          f"recent_edited={wpf_clock_republish['list']['recent_edited']['currentVersionId']} "
+          f"recent_created={wpf_clock_republish['list']['recent_created']['currentVersionId']}")
+    status, wpf_current = call(
+        "GET", f"/api/v1/native-notes/{wpf_note_id}/current", token=yi_token)
+    wpf_current_upload = (data_of(wpf_current) or {}).get("upload") or {}
+    check("WPF 首存后 /current 指向该冻结版本且完整",
+          status == 200 and wpf_current_upload.get("versionId") == str(wpf_version_id)
+          and wpf_current_upload.get("phase") == "Uploaded"
+          and wpf_current_upload.get("isCurrent") is True
+          and all(item.get("uploadedParts") == list(range(int(item.get("partCount") or 0)))
+                  for item in wpf_current_upload.get("files") or []),
+          f"status={status} {brief(wpf_current_upload, 300)}")
+
+    # 延后：同内容、新 versionId、包根 11-21（模拟离线 11-21 才组包补传）。
+    # 内容指纹相同 → 继承上一版的可信值（此处为「未知」），包根更晚不得顶替。
+    # 客户端固定版本的 revision 就是该版本的包根，所以延后组包时两者同为 11-21；
+    # 内容指纹不包含 revision，仍会被判为「同内容」。
+    wpf_late_note = dict(wpf_note, revision=wpf_late_upload)
+    wpf_late_pkg = build_note_version(
+        wpf_note_id, wpf_late_note, [], wpf_late_upload, wpf_late_upload,
+        base_version_id=wpf_version_id,
+        asset_bytes={wpf_photo_path: WPF_FIRST_SAVE_PNG})
+    status, payload, failed = publish_note_version(yi_token, wpf_late_pkg)
+    wpf_v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("WPF 同一冻结内容 11-21 延后组包补传成功", status == 200 and bool(wpf_v2),
+          f"status={status} failed={failed} {brief(payload, 240)}")
+    wpf_clock_late = clock_snapshot(yi_token, wpf_note_id, wpf_query)
+    check("WPF 延后补传同内容：编辑时间仍为未知，包根 11-21 未被采用",
+          wpf_clock_late["list"]["recent_edited"]["lastModifiedAt"] is None
+          and wpf_clock_late["search"]["updatedAt"] is None,
+          f"root={iso_utc(wpf_late_upload)} {compact(wpf_clock_late)}")
+    check("WPF 延后补传产生新 versionId（不同于首存冻结版本）",
+          bool(wpf_v2) and wpf_v2 != str(wpf_version_id),
+          f"first={wpf_version_id} late={wpf_v2}")
+    check("WPF 延后补传后 /current 前进到新版本而编辑时间不变",
+          wpf_clock_late["list"]["recent_edited"]["currentVersionId"] == wpf_v2
+          and wpf_clock_late["list"]["recent_created"]["currentVersionId"] == wpf_v2,
+          f"currentEdited={wpf_clock_late['list']['recent_edited']['currentVersionId']} "
+          f"currentCreated={wpf_clock_late['list']['recent_created']['currentVersionId']} new={wpf_v2}")
+    check("WPF 延后补传后两种列表排序与搜索仍返回该篇（编辑未知、创建 10-01）",
+          wpf_clock_late["list"]["recent_edited"]["noteId"] == str(wpf_note_id)
+          and wpf_clock_late["list"]["recent_created"]["noteId"] == str(wpf_note_id)
+          and wpf_clock_late["search"]["noteId"] == str(wpf_note_id)
+          and same_instant(wpf_clock_late["list"]["recent_created"]["createdAt"], wpf_created)
+          and same_instant(wpf_clock_late["list"]["recent_edited"]["createdAt"], wpf_created),
+          compact(wpf_clock_late)[:600])
+    if wpf_v2:
+        wpf_read_late = read_version_full(yi_token, wpf_v2)
+        wpf_late_note_read = (wpf_read_late["input"] or {}).get("note") or {}
+        check("WPF 延后补传版本读回：正文与 revision 不变、仍无 updatedAtMillis、根为 11-21",
+              wpf_read_late["status"] == 200
+              and wpf_late_note_read.get("revision") == wpf_late_upload
+              and wpf_late_note_read.get("createdAtMillis") == wpf_created
+              and "updatedAtMillis" not in wpf_late_note_read
+              and (wpf_read_late["input"] or {}).get("createdAtMillis") == wpf_late_upload
+              and wpf_late_note_read.get("blocks") == wpf_note_read.get("blocks"),
+              f"status={wpf_read_late['status']} root={(wpf_read_late['input'] or {}).get('createdAtMillis')} "
+              f"revision={wpf_late_note_read.get('revision')} "
+              f"keys={sorted(wpf_late_note_read.keys())}")
+    else:
+        wpf_read_late = None
+    wpf_jia_status, wpf_jia_page = list_notes(admin_token)
+    wpf_jia_ids = {row.get("noteId") for row in wpf_jia_page.get("items") or []}
+    check("WPF 隔离：甲的列表不含乙账号的该篇",
+          wpf_jia_status == 200 and str(wpf_note_id) not in wpf_jia_ids,
+          f"jiaList={wpf_jia_status} leaked={str(wpf_note_id) in wpf_jia_ids}")
+
+    # 对照：同一客户端形状补上 note.updatedAtMillis=11-20（新篇首传）。
+    # 首传 revision>=1 但带可信候选 → 编辑时间即 11-20，证明 API 路径可表达 e139，
+    # 上一组的「未知」来自客户端包缺字段，而不是服务端丢弃候选。
+    wpf_ctl_note_id = uuid.uuid4()
+    wpf_ctl_asset = uuid.uuid4()
+    wpf_ctl_note = {
+        "schemaVersion": 1, "id": str(wpf_ctl_note_id), "revision": wpf_saved,
+        "createdAtMillis": wpf_created, "updatedAtMillis": wpf_saved,
+        "title": "WPF·照片首存（带候选对照）",
+        "blocks": [
+            {"id": str(uuid.uuid4()), "kind": "markdown", "text": "梯度下降 学习率"},
+            {"id": str(uuid.uuid4()), "kind": "photo",
+             "assetId": str(wpf_ctl_asset), "mimeType": "image/png",
+             "sha256": WPF_FIRST_SAVE_SHA256, "width": None, "height": None},
+        ],
+    }
+    wpf_ctl_pkg = build_note_version(
+        wpf_ctl_note_id, wpf_ctl_note, [], wpf_saved, wpf_saved,
+        asset_bytes={f"assets/{wpf_ctl_asset}.png": WPF_FIRST_SAVE_PNG})
+    status, payload, failed = publish_note_version(yi_token, wpf_ctl_pkg)
+    wpf_ctl_v1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("WPF 对照：同形状补 note.updatedAtMillis 的首传成功",
+          status == 200 and bool(wpf_ctl_v1),
+          f"status={status} failed={failed} {brief(payload, 240)}")
+    if wpf_ctl_v1:
+        wpf_ctl_clock = clock_snapshot(yi_token, wpf_ctl_note_id, "梯度下降")
+        check("WPF 对照：带可信候选时列表与搜索读回编辑时间 11-20（API 路径可用）",
+              same_instant(wpf_ctl_clock["list"]["recent_edited"]["lastModifiedAt"], wpf_saved)
+              and same_instant(wpf_ctl_clock["search"]["updatedAt"], wpf_saved)
+              and same_instant(wpf_ctl_clock["list"]["recent_created"]["createdAt"], wpf_created),
+              compact(wpf_ctl_clock))
+    else:
+        wpf_ctl_clock = None
+
+    # 客户端真实缺口：WPF 2ecadc01 的固定版本组包不写 note.updatedAtMillis，
+    # 所以「11-20 首次保存材料 → 最后编辑 11-20」在该客户端包上无法表达。
+    gap("Windows WPF 2ecadc01 首存材料包携带内容编辑时间",
+        "固定版本 note 带 updatedAtMillis=本次保存时刻，服务端列表/搜索读到 11-20",
+        "实际包无 note.updatedAtMillis（tests/ClientWindows/NativeNoteMaterialSaveWindowTests.cs "
+        "L202 断言其为 false）；隔离 API 按 e139 读成编辑未知，"
+        "只有客户端补字段后才可能读到 11-20")
+    not_run("Windows 真实客户端冻结包字节（非按回执重建）",
+            f"回执只给出包形状与身份（versionId 9ef27e08、materialId 9690b1c8、67 字节照片），"
+            f"未落盘整包 note.json/inputJson/manifest.json 原始字节；本段按其形状重建并标注 "
+            f"source=rebuiltFromReceipt，原件={wpf_receipt}，windowsCommit=2ecadc01")
+    not_run("A02A04_STRICT=1 严格门禁结果",
+            "本隔离工作流只暴露 seed_only 输入，不注入 A02A04_STRICT；脚本以非严格模式执行，"
+            "已按非严格口径记录已知缺口与未执行项。按 e139 与 P0 断言口径，严格模式会在现有"
+            "已知缺口（含 Windows WPF 首存包缺 note.updatedAtMillis）上判失败，未在本作业运行")
+    wpf_new_failures = FAILURES[wpf_failures_before:]
+    EVIDENCE["wpfFirstSave"] = {
+        "source": "rebuiltFromReceipt",
+        "receipt": wpf_receipt,
+        "windowsCommit": "2ecadc01a3ecae23e1ae9c12c28b11376934e99b",
+        "windowsBranch": "2746267826/a02-wpf-material-save",
+        "windowsRuns": {"green": "46582524119", "testClientAppJob": "142420405755",
+                        "redProbe": {"run": "46580505664", "job": "142413620191"}},
+        "originalRun": {"noteId": str(wpf_original_note_id),
+                        "fixedVersionId": str(wpf_version_id),
+                        "bundleInputSha": wpf_original_bundle_input_sha,
+                        "bundleManifestSha": wpf_original_bundle_manifest_sha,
+                        "note": "原运行身份来自 2ecadc01 红色探针；本运行 noteId 不同，"
+                                "inputJson/manifestJson 摘要按本运行重建包记录，不可与原摘要相等"},
+        "rebuiltRun": {"noteId": str(wpf_note_id),
+                       "inputJsonSha256": wpf_read["inputJsonSha256"],
+                       "manifestJsonSha256": wpf_read["manifestJsonSha256"],
+                       "inputMatchesOriginal": wpf_read["inputJsonSha256"] == wpf_original_bundle_input_sha,
+                       "manifestMatchesOriginal": wpf_read["manifestJsonSha256"] == wpf_original_bundle_manifest_sha},
+        "account": {"publisher": "乙", "noteId": str(wpf_note_id)},
+        "identity": {"versionId": str(wpf_version_id), "materialId": str(wpf_material_id),
+                     "markdownBlockId": str(wpf_markdown_block_id),
+                     "photoBlockId": str(wpf_photo_block_id),
+                     "photoPath": wpf_photo_path, "photoBytes": len(WPF_FIRST_SAVE_PNG),
+                     "photoSha256": WPF_FIRST_SAVE_SHA256},
+        "packageShape": {"rootCreatedAtMillis": wpf_saved,
+                         "noteRevision": wpf_note_read.get("revision"),
+                         "noteCreatedAtMillis": wpf_note_read.get("createdAtMillis"),
+                         "hasUpdatedAtMillis": "updatedAtMillis" in wpf_note_read,
+                         "recordings": (wpf_read["input"] or {}).get("recordings")},
+        "versions": {"firstSave": str(wpf_version_id), "lateRepackage": wpf_v2,
+                     "candidateControl": wpf_ctl_v1},
+        "clockAfterFirstSave": wpf_clock_first,
+        "clockAfterIdempotentRepublish": wpf_clock_republish,
+        "clockAfterLateRepackage": wpf_clock_late,
+        "versionReadAfterLateRepackage": {
+            "versionId": wpf_v2,
+            "rootCreatedAtMillis": (wpf_read_late["input"] or {}).get("createdAtMillis") if wpf_read_late else None,
+            "noteRevision": ((wpf_read_late["input"] or {}).get("note") or {}).get("revision") if wpf_read_late else None,
+            "hasUpdatedAtMillis": ("updatedAtMillis" in ((wpf_read_late["input"] or {}).get("note") or {})) if wpf_read_late else None,
+        },
+        "clockCandidateControl": wpf_ctl_clock,
+        "documentMarkdown": (wpf_pkg["fileBytes"]["document.md"]).decode("utf-8"),
+        "firstFailure": wpf_new_failures[0] if wpf_new_failures else None,
+        "proven": [
+            "隔离 API：客户端形状（无 updatedAtMillis）首传/同版补传/延后同内容补传均成功，"
+            "版本与当前指针一致",
+            "隔离 API：该形状列表与搜索读回编辑未知、创建时间 10-01 不变，包根 11-20 未顶替编辑时间",
+            "隔离 API：同形状补 updatedAtMillis=11-20 的对照读到编辑 11-20（候选字段可用）",
+            "隔离 API：photo 块 width/height 为 null、清单 assets/<materialId>.png 为 Photo/67 字节/同块身份",
+        ],
+        "notVerified": [
+            "Windows 客户端真实整包字节（仅有回执形状）",
+            "Windows 客户端补齐 updatedAtMillis 后的真实包在隔离 API 的读回",
+        ],
     }
 
     print("\n[K] A04-11 实际失败 → 关联编号 → 隔离日志 → 重试 → 原编号读回")
