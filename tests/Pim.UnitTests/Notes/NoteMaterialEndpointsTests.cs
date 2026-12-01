@@ -407,7 +407,9 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         Assert.Equal("Uploaded", firstAfter!.Data!.Phase);
         Assert.True(firstAfter.Data.IsCurrent);
         Assert.True(firstAfter.Data.Cleanup.Eligible);
-        Assert.Empty(firstAfter.Data.Conflicts);
+        var remainingConflict = Assert.Single(firstAfter.Data.Conflicts);
+        Assert.Equal(secondCandidate.Request.VersionId, remainingConflict.VersionId);
+        Assert.True(remainingConflict.Readable);
 
         var secondAfter = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
             $"{Root}/versions/{secondCandidate.Request.VersionId}/receipt");
