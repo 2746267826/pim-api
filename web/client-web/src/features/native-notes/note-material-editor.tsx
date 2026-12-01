@@ -61,6 +61,8 @@ export interface NoteEditorSeed {
   legacyNotice?: string
 }
 
+const EMPTY_TAGS: string[] = []
+
 export interface NoteEditorPaneProps {
   ownerId: string
   serverBinding: string
@@ -107,6 +109,10 @@ interface LoadedEditorProps {
   serverBlocks?: MaterialDraftBlock[]
   draftScope?: NoteDraftScope
   initialDraftGate?: DraftGate
+  /** 当前版本原稿里的整理产物，用于全文搜索总结/概览/标签命中定位。 */
+  derivedSummary?: string
+  derivedOverview?: string
+  derivedTags?: string[]
 }
 
 interface AcceptedEditorLoad {
@@ -273,6 +279,9 @@ export function NoteEditorPane({
       preservedRecordings={parsed.recordingEntries}
       preservedFiles={parsed.manifestFiles}
       sourceInputJson={parsed.sourceInputJson}
+      derivedSummary={parsed.summary}
+      derivedOverview={parsed.overview}
+      derivedTags={parsed.tags}
       searchTarget={searchTarget}
       onSearchTargetStatus={onSearchTargetStatus}
       serverBinding={serverBinding}
@@ -395,6 +404,9 @@ function LoadedEditor({
   preservedRecordings = [],
   preservedFiles = [],
   sourceInputJson,
+  derivedSummary = '',
+  derivedOverview = '',
+  derivedTags = EMPTY_TAGS,
   legacyNotice,
   searchTarget,
   onSearchTargetStatus,
@@ -454,14 +466,31 @@ function LoadedEditor({
   const [targetExcerpt, setTargetExcerpt] = useState<NoteSearchExcerptSegment[] | null>(null)
   const [targetBlockId, setTargetBlockId] = useState<string | null>(null)
   const [targetTitle, setTargetTitle] = useState(false)
+  const [targetDerivedField, setTargetDerivedField] = useState<string | null>(null)
   const targetQuery = searchTarget?.query ?? ''
   const targetField = searchTarget?.field ?? ''
   const targetIndex = searchTarget?.index ?? null
+
+  // 总结/概览/标签不在正文编辑区，但属于当前版本原稿的可见整理产物：
+  // 用同一来源文本定位，再在本页展示并高亮命中片段，避免把用户丢到“elsewhere”。
+  const derivedTagsText = useMemo(() => derivedTags.join('、'), [derivedTags])
+  const derivedSources = useMemo<Record<string, string>>(() => ({
+    summary: derivedSummary,
+    overview: derivedOverview,
+    tags: derivedTagsText,
+  }), [derivedOverview, derivedSummary, derivedTagsText])
+  const derivedRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (targetStatus !== 'found' || !targetDerivedField) return
+    derivedRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+    derivedRef.current?.focus?.({ preventScroll: true })
+  }, [targetDerivedField, targetStatus])
 
   useEffect(() => {
     setTargetExcerpt(null)
     setTargetBlockId(null)
     setTargetTitle(false)
+    setTargetDerivedField(null)
     if (!targetField || !targetQuery) {
       setTargetStatus('idle')
       onSearchTargetStatus?.('idle')
@@ -546,6 +575,26 @@ function LoadedEditor({
         }
         return true
       }
+      if (field === 'summary' || field === 'overview' || field === 'tags') {
+        const text = derivedSources[field]
+        // 当前版本没有这份整理产物时不能说“已定位”，也不能编造高亮。
+        if (!text) {
+          targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+          finish('missing')
+          return true
+        }
+        const found = noteSearchTextMatches(text, targetQuery)
+        if (!found) {
+          targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+          finish('missing')
+          return true
+        }
+        setTargetDerivedField(field)
+        setTargetExcerpt(noteSearchExcerpt(text, targetQuery))
+        finish('found')
+        targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+        return true
+      }
       targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
       finish('elsewhere')
       return true
@@ -556,7 +605,7 @@ function LoadedEditor({
       if (frame !== null && window.cancelAnimationFrame) window.cancelAnimationFrame(frame)
       if (timeout !== null) window.clearTimeout(timeout)
     }
-  }, [initialBlocks, onSearchTargetStatus, targetField, targetIndex, targetQuery])
+  }, [derivedSources, initialBlocks, onSearchTargetStatus, targetField, targetIndex, targetQuery])
   useLayoutEffect(() => {
     draftSnapshotRef.current = { title, blocks, baseVersionId }
   }, [baseVersionId, blocks, title])
@@ -1089,6 +1138,35 @@ function LoadedEditor({
             </span>
           )}
         </div>
+      )}
+      {targetDerivedField && targetStatus === 'found' && (
+        <section
+          ref={derivedRef}
+          tabIndex={-1}
+          data-search-derived={targetDerivedField}
+          data-search-hit={targetDerivedField}
+          data-search-highlight="derived"
+          aria-label={`搜索命中的${noteSearchFieldLabel(targetDerivedField)}`}
+          className="rounded-ctl border border-primary bg-primary/5 p-3 ring-2 ring-primary/30"
+        >
+          <div className="mb-1 flex items-center gap-2">
+            <StatusBadge tone="info" dot={false} size="xs">搜索命中</StatusBadge>
+            <h3 className="text-xs font-semibold text-text-1">
+              当前版本的{noteSearchFieldLabel(targetDerivedField)}
+            </h3>
+          </div>
+          <p className="whitespace-pre-wrap text-sm leading-6 text-text-2">
+            {(derivedSources[targetDerivedField] ?? '').length > 0
+              ? (targetExcerpt ?? []).map((segment, index) => segment.hit
+                ? <mark
+                  key={index}
+                  data-search-highlight-term={segment.text}
+                  className="rounded-[3px] bg-warn-soft px-0.5 font-semibold text-text-1"
+                >{segment.text}</mark>
+                : <span key={index}>{segment.text}</span>)
+              : '当前版本没有可展示的整理产物。'}
+          </p>
+        </section>
       )}
       {showVersionDetails && (
         <section className="rounded-ctl border border-border bg-surface p-3" aria-labelledby="note-save-identity">

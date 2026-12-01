@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { StrictMode } from 'react'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -76,7 +77,7 @@ function NoteStub() {
   return <p>打开的笔记</p>
 }
 
-function renderSearch(entry: string) {
+function renderSearch(entry: string, { strict = false } = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   })
@@ -84,11 +85,12 @@ function renderSearch(entry: string) {
     { path: '/search', element: <GlobalSearchPage /> },
     { path: '/native-notes', element: <NoteStub /> },
   ], { initialEntries: [entry] })
-  render(
+  const tree = (
     <QueryClientProvider client={client}>
       <RouterProvider router={router} />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   )
+  render(strict ? <StrictMode>{tree}</StrictMode> : tree)
   return router
 }
 
@@ -178,5 +180,29 @@ describe('GlobalSearchPage return path', () => {
     expect(scroller().scrollTop).toBe(0)
     expect(screen.queryByRole('link', { name: /第1页笔记 3/ })?.getAttribute('aria-current'))
       .toBeNull()
+  })
+
+  it('keeps the pending restore snapshot across the StrictMode mount/cancel/mount cycle', async () => {
+    const pages = [
+      response(Array.from({ length: 20 }, (_, index) => noteResult(index, 1)), 1),
+      response(Array.from({ length: 20 }, (_, index) => noteResult(index, 2)), 2),
+    ]
+    searchApiMock.query.mockImplementation(async ({ page }: { page: number }) => pages[page - 1])
+    writeSearchScroll(sessionStorage, windowKey(), {
+      loaded: 40,
+      top: 1260,
+      anchor: `note|${noteResult(7, 2).id}|`,
+    })
+
+    // 开发态 StrictMode 会立即执行一次卸载清理；清理不得把待恢复的位置写成 0。
+    renderSearch('/search?q=%E7%A0%94%E7%A9%B6&page=2', { strict: true })
+
+    expect(await screen.findByText('已加载 40 / 45 条')).toBeTruthy()
+    await waitFor(() => expect(scroller().scrollTop).toBe(1260))
+    const saved = readSearchScroll(sessionStorage, windowKey())
+    expect(saved?.loaded).toBe(40)
+    expect(saved?.top).toBe(1260)
+    expect(screen.getByRole('link', { name: /第2页笔记 7/ }).getAttribute('data-search-returned'))
+      .toBe('true')
   })
 })

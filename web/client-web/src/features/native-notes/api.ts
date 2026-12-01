@@ -3,6 +3,8 @@ import type { components, paths } from '@/api/generated'
 import type { NoteMaterialUpload, NoteMaterialVersion } from './material-model'
 
 export type NativeNoteSummary = components['schemas']['NativeNoteSummaryDto']
+// 契约已导出可空 nextCursor：新服务端显式返回 null 结束本轮，
+// 旧服务端完全没有该字段，客户端据此区分「末页」与「尚未部署游标」。
 export type NativeNotePage = components['schemas']['NativeNotePageDto']
 export type NativeNoteVersion = components['schemas']['NoteMaterialVersionDto']
 export type NativeNoteUpload = components['schemas']['NoteMaterialUploadDto']
@@ -41,13 +43,18 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
       offset: number,
       limit = 50,
       order: 'recent_edited' | 'recent_created' = 'recent_edited',
+      cursor: string | null = null,
       signal?: AbortSignal,
-    ) =>
-      scoped(signal, (options) =>
-        apiGet<NativeNotePage>(
-          `/api/v1/native-notes?offset=${offset}&limit=${limit}&sort=${order}`,
-          options,
-        )),
+    ) => {
+      const params = new URLSearchParams({
+        offset: String(offset),
+        limit: String(limit),
+        sort: order,
+      })
+      if (cursor) params.set('cursor', cursor)
+      return scoped(signal, (options) =>
+        apiGet<NativeNotePage>(`/api/v1/native-notes?${params.toString()}`, options))
+    },
 
     current: (noteId: string, signal?: AbortSignal) =>
       scoped(signal, (options) =>

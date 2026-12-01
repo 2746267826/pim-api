@@ -77,6 +77,10 @@ export interface ParsedNoteMaterial {
   title: string
   revision: number
   createdAtMillis: number
+  /** 原稿内保存的整理产物；全文搜索的总结/概览/标签来源按当前版本读回。 */
+  summary: string
+  overview: string
+  tags: string[]
   blocks: ParsedMaterialBlock[]
   recordings: number
   recordingEntries: unknown[]
@@ -390,6 +394,9 @@ export function parseMaterialVersion(material: NoteMaterialVersion): ParsedNoteM
       title?: string
       revision?: number
       createdAtMillis?: number
+      summary?: unknown
+      overview?: unknown
+      tags?: unknown
       blocks?: Array<Record<string, unknown>>
     }
     recordings?: unknown[]
@@ -487,12 +494,21 @@ export function parseMaterialVersion(material: NoteMaterialVersion): ParsedNoteM
     throw new Error(`Web 暂不能编辑未知正文块：${kind || 'unknown'}`)
   })
 
+  const summaryText = typeof input.note.summary === 'string' ? input.note.summary : ''
+  const overviewText = typeof input.note.overview === 'string' ? input.note.overview : ''
+  const tagValues = Array.isArray(input.note.tags)
+    ? input.note.tags.filter((tag): tag is string => typeof tag === 'string')
+    : []
+
   return {
     versionId: material.upload.versionId,
     noteId: material.upload.noteId,
     title: String(input.note.title ?? ''),
     revision,
     createdAtMillis: Number(input.note.createdAtMillis ?? 0),
+    summary: summaryText,
+    overview: overviewText,
+    tags: tagValues,
     blocks,
     recordings: input.recordings?.length ?? 0,
     recordingEntries: input.recordings ?? [],

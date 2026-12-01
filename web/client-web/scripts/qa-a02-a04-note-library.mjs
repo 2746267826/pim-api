@@ -43,6 +43,7 @@ const report = {
   apiLog: [],
   searchRequests: [],
   listReads: [],
+  listResponses: [],
   consoleErrors: [],
 }
 
@@ -238,7 +239,9 @@ const base = `http://127.0.0.1:${server.address().port}`
 /* ── 合成清单：甲两篇正例 + 排序对照 + 分页 + 乙私有篇 ──────────── */
 
 const jia = await registerOrLogin()
-report.accounts = { jia }
+// 凭据只留在本次进程内；报告只写展示字段。
+const showAccount = ({ id, username, mode }) => ({ id, username, mode })
+report.accounts = { jia: showAccount(jia) }
 
 const yiName = `qa-yi-${tag}`
 const yiCreate = await api('POST', '/api/v1/admin/users', {
@@ -254,7 +257,8 @@ const yiCreate = await api('POST', '/api/v1/admin/users', {
 assert.ok([200, 201].includes(yiCreate.status), `创建乙失败 ${yiCreate.status}`)
 const yiLogin = await api('POST', '/api/v1/auth/login', { body: { username: yiName, password: PASSWORD } })
 assert.equal(yiLogin.status, 200, '乙登录失败')
-report.accounts.yi = { id: dataOf(yiCreate.body)?.id, username: yiName, token: dataOf(yiLogin.body).accessToken }
+const yiToken = dataOf(yiLogin.body).accessToken
+report.accounts.yi = { id: dataOf(yiCreate.body)?.id, username: yiName, mode: 'admin-created' }
 
 const NOTES = {
   body: { noteId: randomUUID(), title: '甲·正文定位', createdMillis: utc(2026, 10, 1),
@@ -410,7 +414,7 @@ await run('45 篇返回位置样本（真实页大小 20 → 三页）', async (
 })
 
 await run('乙·私有篇（同词 梯度）', async () => {
-  NOTES.private.v1 = await uploadNote(report.accounts.yi.token, {
+  NOTES.private.v1 = await uploadNote(yiToken, {
     noteId: NOTES.private.noteId, title: NOTES.private.title,
     body: '乙的私有内容：梯度 只属于乙。',
     createdAtMillis: utc(2026, 11, 2, 11), updatedAtMillis: utc(2026, 11, 2, 11),
@@ -436,8 +440,32 @@ async function newContext(token, faults = {}) {
         offset: Number(url.searchParams.get('offset') ?? '0'),
         limit: Number(url.searchParams.get('limit') ?? '0'),
         sort: url.searchParams.get('sort'),
+        cursor: url.searchParams.get('cursor'),
         at: new Date().toISOString(),
       })
+    }
+  })
+  // 记录每个列表响应中服务端实际返回的 noteId 顺序，供页面行序逐条对照。
+  context.on('response', async (response) => {
+    const url = new URL(response.url())
+    if (response.request().method() !== 'GET' || url.pathname !== '/api/v1/native-notes'
+      || response.status() !== 200) return
+    try {
+      const page1 = dataOf(await response.json())
+      report.listResponses.push({
+        offset: Number(url.searchParams.get('offset') ?? '0'),
+        limit: Number(url.searchParams.get('limit') ?? '0'),
+        sort: url.searchParams.get('sort'),
+        cursor: url.searchParams.get('cursor'),
+        // 新契约显式返回 nextCursor（末页为 null）；旧服务端没有该字段。
+        nextCursor: Object.prototype.hasOwnProperty.call(page1 ?? {}, 'nextCursor')
+          ? page1.nextCursor ?? null : undefined,
+        total: Number(page1?.total ?? 0),
+        noteIds: (page1?.items ?? []).map((item) => item.noteId),
+        atMillis: Date.now(),
+      })
+    } catch {
+      // 页面切换查询时被取消的请求没有响应体，不作为证据。
     }
   })
   await context.route('**/api/v1/search*', async (route) => {
@@ -532,12 +560,42 @@ try {
     jia3: order.indexOf(NOTES.jia3.noteId),
   })
   // 只认与断言目标一致的最后一次列表读，避免焦点回读等额外请求干扰定位。
-  const lastRead = (offset, sort) => report.listReads
-    .filter((read) => read.offset === offset && read.sort === sort)
+  // 游标续页也回显 offset=0，所以续页断言必须带「点击之后」的时刻过滤。
+  const lastRead = (offset, sort, afterMillis = 0, cursor = undefined) => report.listReads
+    .filter((read) => read.offset === offset && read.sort === sort
+      && (cursor === undefined || read.cursor === cursor)
+      && (afterMillis === 0 || new Date(read.at).getTime() >= afterMillis))
     .at(-1)
+  const waitForListResponse = async (sort, expected, afterMillis = 0) => {
+    const deadline = Date.now() + 25_000
+    while (Date.now() < deadline) {
+      const hit = report.listResponses
+        .filter((response) => response.sort === sort && response.offset === expected.offset
+          && (expected.cursor === undefined || response.cursor === expected.cursor)
+          && response.atMillis >= afterMillis)
+        .at(-1)
+      if (hit) return hit
+      await new Promise((done) => setTimeout(done, 100))
+    }
+    throw new Error(`未等到 sort=${sort} ${JSON.stringify(expected)} 的列表响应：${JSON.stringify(report.listReads)}`)
+  }
+  const waitForRows = async (noteIds) => {
+    await page.waitForFunction((ids) => {
+      const rows = [...document.querySelectorAll('article[data-note-id]')]
+        .map((node) => node.getAttribute('data-note-id'))
+      return ids.every((id, index) => rows[index] === id)
+    }, noteIds, { timeout: 25_000 })
+  }
 
   await run('列表初次（最近编辑）：甲一、甲二在首屏，甲二显示编辑时间未知', async () => {
+    const response = await waitForListResponse('recent_edited', { offset: 0, cursor: null })
+    // 本轮服务端是否已经导出 nextCursor 决定后续用游标还是旧 offset 断言；
+    // 两种路径都必须与服务端实际响应一致，不能把缺字段当成末页。
+    const cursorContract = response.nextCursor !== undefined
+    report.listCursorContract = cursorContract ? 'cursor' : 'legacy-offset'
+    await waitForRows(response.noteIds)
     const order = await cardIds()
+    assert.deepEqual(order, response.noteIds, '首屏行序应与服务端响应完全一致')
     const position = jiaPosition(order)
     assert.ok(position.jia1 >= 0 && position.jia2 > position.jia1,
       `最近编辑首屏应包含甲一、甲二且甲一在前：${JSON.stringify(position)}`)
@@ -555,7 +613,7 @@ try {
     assert.deepEqual({ offset: read?.offset, limit: read?.limit, sort: read?.sort },
       { offset: 0, limit: 50, sort: 'recent_edited' }, `首屏列表请求不符：${JSON.stringify(read)}`)
     await page.screenshot({ path: resolve(out, '02-e139-modified-first-page.png'), fullPage: true })
-    return { position, jia2Card, request: read }
+    return { position, jia2Card, request: read, responseNoteIds: response.noteIds.length }
   })
 
   await run('展开甲二：明细仍显示原创建时间与「编辑时间未知」', async () => {
@@ -572,12 +630,33 @@ try {
   })
 
   await run('翻页（最近编辑）：第二页续读仍按服务端顺序，甲三排在甲二之后', async () => {
+    const clickedAt = Date.now()
     await page.getByRole('button', { name: '加载更多笔记' }).click()
     await page.locator(`article[data-note-id="${NOTES.jia3.noteId}"]`).waitFor({ state: 'visible', timeout: 25_000 })
-    const read = lastRead(50, 'recent_edited')
+    const firstPage = report.listResponses.find(
+      (item) => item.sort === 'recent_edited' && item.offset === 0
+        && item.cursor === null)
+    const cursorMode = firstPage?.nextCursor !== undefined
+    // 新契约：后页沿服务端 nextCursor 续读，请求回显 offset=0 并带同一轮游标；
+    // 旧服务端没有游标字段时按 offset 续读。
+    const expected = cursorMode
+      ? { offset: 0, cursor: firstPage.nextCursor }
+      : { offset: 50, cursor: null }
+    const response = await waitForListResponse('recent_edited', expected, clickedAt)
+    await waitForRows([...(firstPage?.noteIds ?? []), ...response.noteIds])
+    const read = lastRead(expected.offset, 'recent_edited', clickedAt,
+      cursorMode ? firstPage.nextCursor : null)
     assert.deepEqual({ offset: read?.offset, limit: read?.limit, sort: read?.sort },
-      { offset: 50, limit: 50, sort: 'recent_edited' }, `续页列表请求不符：${JSON.stringify(read)}`)
+      { offset: expected.offset, limit: 50, sort: 'recent_edited' }, `续页列表请求不符：${JSON.stringify(read)}`)
+    if (cursorMode) {
+      assert.ok(firstPage.nextCursor, `最近编辑首屏应返回可续读 nextCursor：${JSON.stringify(firstPage)}`)
+      assert.equal(read?.cursor, firstPage.nextCursor, '续页必须回显首屏返回的同一轮游标')
+    } else {
+      assert.equal(read?.cursor, null, '旧服务端续页不应凭空带游标')
+    }
     const order = await cardIds()
+    assert.deepEqual(order, [...(firstPage?.noteIds ?? []), ...response.noteIds],
+      '续页后行序应与两页服务端响应拼接完全一致')
     const position = jiaPosition(order)
     assert.ok(position.jia1 >= 0 && position.jia2 > position.jia1 && position.jia3 > position.jia2,
       `最近编辑顺序应为甲一、甲二、甲三：${JSON.stringify(position)}`)
@@ -591,21 +670,25 @@ try {
     assert.ok(!jia3Card.includes(`最后编辑 ${await labelFor(page, NOTES.jia3.repackageMillis)}`),
       `甲三不得把补传包根写成最后编辑：${jia3Card}`)
     await page.screenshot({ path: resolve(out, '04-e139-modified-second-page.png'), fullPage: true })
-    return { position, loaded: order.length, jia3Card, request: read }
+    return { position, loaded: order.length, jia3Card, request: read, responseNoteIds: response.noteIds.length }
   })
 
   await run('切换最近创建：首屏甲二、甲三，续页甲一，未知编辑保持', async () => {
+    const switchedAt = Date.now()
     await page.getByRole('tablist', { name: '笔记排序' }).getByText('最近创建', { exact: true }).click()
+    const firstResponse = await waitForListResponse('recent_created',
+      { offset: 0, cursor: null }, switchedAt)
+    await waitForRows(firstResponse.noteIds)
     await page.waitForFunction(() => document.body.innerText.includes('最近创建在前'), undefined,
       { timeout: 10_000 })
-    // 甲一在最近编辑首屏、最近创建第二页：它从 DOM 消失才说明新排序的首屏已落位。
-    await page.waitForFunction((id) => !document.querySelector(`article[data-note-id="${id}"]`),
-      NOTES.jia1.noteId, { timeout: 25_000 })
-    await page.locator(`article[data-note-id="${NOTES.jia2.noteId}"]`).waitFor({ state: 'visible', timeout: 25_000 })
-    const firstRead = lastRead(0, 'recent_created')
+    const firstRead = lastRead(0, 'recent_created', switchedAt)
     assert.deepEqual({ offset: firstRead?.offset, limit: firstRead?.limit, sort: firstRead?.sort },
       { offset: 0, limit: 50, sort: 'recent_created' }, `最近创建首屏请求不符：${JSON.stringify(firstRead)}`)
+    assert.equal(firstRead?.cursor, null, '最近创建首屏不应带游标（新一轮）')
+    const cursorMode = firstResponse.nextCursor !== undefined
+    if (cursorMode) assert.ok(firstResponse.nextCursor, '最近创建首屏应返回可续读 nextCursor')
     let order = await cardIds()
+    assert.deepEqual(order, firstResponse.noteIds, '最近创建首屏行序应与服务端响应完全一致')
     let position = jiaPosition(order)
     assert.ok(position.jia2 >= 0 && position.jia3 > position.jia2,
       `最近创建首屏应先出现甲二、甲三：${JSON.stringify(position)}`)
@@ -613,27 +696,59 @@ try {
     assert.ok((await cardText(page, NOTES.jia2.noteId)).includes('编辑时间未知'),
       '切换排序后甲二仍应显示编辑时间未知')
 
+    const moreClickedAt = Date.now()
     await page.getByRole('button', { name: '加载更多笔记' }).click()
     await page.locator(`article[data-note-id="${NOTES.jia1.noteId}"]`).waitFor({ state: 'visible', timeout: 25_000 })
-    const secondRead = lastRead(50, 'recent_created')
+    const secondExpected = cursorMode
+      ? { offset: 0, cursor: firstResponse.nextCursor }
+      : { offset: 50, cursor: null }
+    const secondResponse = await waitForListResponse('recent_created', secondExpected, moreClickedAt)
+    await waitForRows([...firstResponse.noteIds, ...secondResponse.noteIds])
+    const secondRead = lastRead(secondExpected.offset, 'recent_created', moreClickedAt,
+      cursorMode ? firstResponse.nextCursor : null)
     assert.deepEqual({ offset: secondRead?.offset, limit: secondRead?.limit, sort: secondRead?.sort },
-      { offset: 50, limit: 50, sort: 'recent_created' }, `最近创建续页请求不符：${JSON.stringify(secondRead)}`)
+      { offset: secondExpected.offset, limit: 50, sort: 'recent_created' },
+      `最近创建续页请求不符：${JSON.stringify(secondRead)}`)
+    if (cursorMode) {
+      assert.equal(secondRead?.cursor, firstResponse.nextCursor,
+        '最近创建续页必须回显首屏返回的同一轮游标')
+    }
     order = await cardIds()
+    assert.deepEqual(order, [...firstResponse.noteIds, ...secondResponse.noteIds],
+      '最近创建续页后行序应与两页服务端响应拼接完全一致')
     position = jiaPosition(order)
     assert.ok(position.jia2 >= 0 && position.jia3 > position.jia2 && position.jia1 > position.jia3,
       `最近创建顺序应为甲二、甲三、甲一：${JSON.stringify(position)}`)
     assert.equal(new Set(order).size, order.length, '续页后不应重复笔记')
     await page.screenshot({ path: resolve(out, '05-e139-created-second-page.png'), fullPage: true })
-    return { position, loaded: order.length, requests: [firstRead, secondRead] }
+    return { position, loaded: order.length, requests: [firstRead, secondRead],
+      responseNoteIds: firstResponse.noteIds.length + secondResponse.noteIds.length }
   })
 
   await run('重开列表：默认最近编辑顺序与甲二未知编辑保持不变', async () => {
+    const reopenedAt = Date.now()
     const reopened = await newContext(jia.token)
     try {
       await reopened.goto(`${base}/native-notes`, { waitUntil: 'domcontentloaded' })
       await reopened.locator(`article[data-note-id="${NOTES.jia1.noteId}"]`).waitFor({ state: 'visible', timeout: 25_000 })
+      const deadline = Date.now() + 25_000
+      let response
+      while (Date.now() < deadline && !response) {
+        response = report.listResponses
+          .filter((item) => item.sort === 'recent_edited' && item.offset === 0
+            && item.atMillis >= reopenedAt)
+          .at(-1)
+        if (!response) await new Promise((done) => setTimeout(done, 100))
+      }
+      assert.ok(response, '重开后应有真实最近编辑首屏响应')
+      await reopened.waitForFunction((ids) => {
+        const rows = [...document.querySelectorAll('article[data-note-id]')]
+          .map((node) => node.getAttribute('data-note-id'))
+        return ids.every((id, index) => rows[index] === id)
+      }, response.noteIds, { timeout: 25_000 })
       let order = await reopened.$$eval('article[data-note-id]', (nodes) =>
         nodes.map((node) => node.getAttribute('data-note-id')))
+      assert.deepEqual(order, response.noteIds, '重开后首屏行序应与服务端响应完全一致')
       assert.ok(order.indexOf(NOTES.jia2.noteId) > order.indexOf(NOTES.jia1.noteId),
         '重开后最近编辑首屏仍应是甲一在甲二前')
       assert.equal(order.indexOf(NOTES.jia3.noteId), -1, '重开后甲三仍应位于第二页')
@@ -653,7 +768,8 @@ try {
         && order.indexOf(NOTES.jia2.noteId) < order.indexOf(NOTES.jia3.noteId),
         '重开并续页后最近编辑顺序仍应为甲一、甲二、甲三')
       await reopened.screenshot({ path: resolve(out, '06-e139-reopened.png'), fullPage: true })
-      return { order: jiaPosition(order), jia2Card: jia2Card.slice(0, 300) }
+      return { order: jiaPosition(order), jia2Card: jia2Card.slice(0, 300),
+        responseNoteIds: response.noteIds.length }
     } finally {
       await reopened.context().close()
     }
@@ -797,8 +913,9 @@ try {
     return { bannerText, returnedUrl: search.url(), kept, selection, marked, restored }
   })
 
-  await run('同篇派生来源隔离：总结命中进入来源提示，不伪造正文高亮', async () => {
-    await search.goto(`${base}/search?q=${encodeURIComponent('梯度')}&scope=note`,
+  await run('总结命中：直达当前版本总结并高亮，返回保留非默认排序/匹配', async () => {
+    // 本轮显式使用非默认排序和匹配方式，验证返回后关键词、范围、排序、匹配方式都不丢。
+    await search.goto(`${base}/search?q=${encodeURIComponent('梯度')}&scope=note&sort=recent_created&match=any`,
       { waitUntil: 'domcontentloaded' })
     const materialLink = search.locator(`a[href*="${NOTES.material.noteId}"]`).first()
     await materialLink.waitFor({ state: 'visible', timeout: 25_000 })
@@ -806,20 +923,85 @@ try {
     // 正文不含查询词，首选来源应落到总结。
     assert.equal(href.searchParams.get('field'), 'summary', `派生来源应取总结：${href.search}`)
     assert.equal(href.searchParams.get('index'), null, '总结来源没有块号')
+    assert.equal(href.searchParams.get('sort'), 'recent_created', '链接应保留非默认排序')
+    assert.equal(href.searchParams.get('match'), 'any', '链接应保留非默认匹配方式')
+
+    // 浏览器所读内容必须与本轮搜索实际报告的来源一致：同样读当前版本 note.summary。
+    const materialCurrent = await api(
+      'GET',
+      `/api/v1/native-notes/${NOTES.material.noteId}/current`,
+      { token: jia.token },
+    )
+    assert.equal(materialCurrent.status, 200, '当前版本应可读回')
+    const materialNote = JSON.parse(dataOf(materialCurrent.body).inputJson).note
+    assert.ok(materialNote.summary.includes('梯度'), '当前版本总结应含查询词')
+
     await materialLink.click()
     await search.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
     await search.waitForFunction(() => {
       const node = document.querySelector('[data-search-target-status]')
-      return node?.getAttribute('data-search-target-status') === 'elsewhere'
+      return node?.getAttribute('data-search-target-status') === 'found'
     }, undefined, { timeout: 25_000 })
+    const summaryPanel = search.getByLabel('搜索命中的总结')
+    await summaryPanel.waitFor({ state: 'visible', timeout: 10_000 })
+    const summaryText = await summaryPanel.innerText()
+    assert.ok(summaryText.includes(materialNote.summary),
+      `页面应展示当前版本总结原文：${summaryText}`)
+    const marked = await search.$$eval('[data-search-highlight="excerpt"] mark',
+      (nodes) => nodes.map((node) => node.textContent))
+    assert.ok(marked.includes('梯度'), `总结命中应可见高亮：${JSON.stringify(marked)}`)
+    assert.equal(await search.locator('[data-search-hit="body"]').count(), 0,
+      '总结命中不得伪造成正文命中')
+    assert.equal(await search.locator('[data-search-derived="summary"]').count(), 1,
+      '应只展示一个总结来源面板')
     const noticeText = await search.getByRole('status', { name: '全文搜索定位' }).innerText()
-    assert.ok(noticeText.includes('该内容不在当前正文编辑区展示'), `应给出派生来源提示：${noticeText}`)
-    assert.equal(await search.locator('[data-search-hit]').count(), 0, '派生来源不得伪造成正文命中')
-    assert.equal(await search.locator('[data-search-highlight="excerpt"]').count(), 0, '未定位时不得渲染高亮摘录')
-    await search.screenshot({ path: resolve(out, '12-derived-source.png'), fullPage: true })
+    assert.ok(noticeText.includes('已定位到命中位置'), `编辑器应显示最终定位：${noticeText}`)
+    await search.screenshot({ path: resolve(out, '12-summary-hit.png'), fullPage: true })
+
     await search.getByRole('link', { name: '返回搜索结果' }).click()
     await search.waitForURL(/\/search\?/, { timeout: 25_000 })
-    return { href: `${href.pathname}${href.search}`, noticeText }
+    const returned = new URL(search.url())
+    assert.equal(returned.searchParams.get('q'), '梯度', '返回后应保留关键词')
+    assert.equal(returned.searchParams.get('scope'), 'note', '返回后应保留范围')
+    assert.equal(returned.searchParams.get('sort'), 'recent_created', '返回后应保留非默认排序')
+    assert.equal(returned.searchParams.get('match'), 'any', '返回后应保留非默认匹配方式')
+    await search.waitForFunction(({ materialId, bodyId }) => {
+      const hrefs = [...document.querySelectorAll('a[href*="/native-notes?note="]')]
+        .map((node) => node.getAttribute('href') ?? '')
+      return hrefs.some((item) => item.includes(materialId))
+        && hrefs.some((item) => item.includes(bodyId))
+    }, { materialId: NOTES.material.noteId, bodyId: NOTES.body.noteId }, { timeout: 25_000 })
+    const returnedRow = await search.$eval(
+      `a[data-search-result="note|${NOTES.material.noteId}|"]`,
+      (node) => ({ current: node.getAttribute('aria-current'), returned: node.getAttribute('data-search-returned') }),
+    )
+    assert.equal(returnedRow.current, 'true', '返回后应重新标出总结命中行')
+    assert.equal(returnedRow.returned, 'true', '返回后总结命中行应有可见标记')
+    await search.screenshot({ path: resolve(out, '12b-summary-returned.png'), fullPage: true })
+    const returnedUrl = search.url()
+
+    // 找不到来源时保留既有提示：当前版本没有该总结时不能伪造高亮。
+    await search.goto(`${base}/native-notes?note=${NOTES.body.noteId}`
+      + `&q=${encodeURIComponent('梯度')}&scope=note&match=all&field=summary`,
+    { waitUntil: 'domcontentloaded' })
+    await search.waitForFunction(() => {
+      const node = document.querySelector('[data-search-target-status]')
+      return node?.getAttribute('data-search-target-status') === 'missing'
+    }, undefined, { timeout: 25_000 })
+    const missingText = await search.getByRole('status', { name: '全文搜索定位' }).innerText()
+    assert.ok(missingText.includes('当前内容未找到该搜索词'), `无来源时应保留现有提示：${missingText}`)
+    assert.equal(await search.locator('[data-search-derived]').count(), 0, '无来源时不得展示总结面板')
+    await search.screenshot({ path: resolve(out, '12c-summary-missing.png'), fullPage: true })
+
+    return {
+      href: `${href.pathname}${href.search}`,
+      noticeText,
+      missingText,
+      summary: materialNote.summary,
+      marked,
+      returnedUrl,
+      returnedRow,
+    }
   })
 
   await run('正文命中按稳定块 ID 定位到第 2 块', async () => {
@@ -995,13 +1177,16 @@ try {
     assert.equal(currentNote.blocks[1].id, NOTES.multiBlock.block2, '第 2 块稳定 ID 应可读回')
     assert.ok(currentNote.blocks[1].text.includes('学习率'), '读回第 2 块应含查询词')
     assert.ok(!currentNote.blocks[0].text.includes('学习率'), '第 1 块不应含查询词')
-    // 列表单页上限 50，账号下已有 50+ 篇，按 offset 找到这篇的当前版本。
+    // 契约上限 limit=50，目标笔记在填充样本之后：按服务端分页逐页找，别用超界 limit 直接拿 400。
     let listRow
-    for (let offset = 0; offset < 200 && !listRow; offset += 50) {
-      const list = await api('GET', `/api/v1/native-notes?offset=${offset}&limit=50`, { token: jia.token })
-      const items = dataOf(list.body)?.items ?? []
-      listRow = items.find((item) => item.noteId === NOTES.multiBlock.noteId)
-      if (items.length < 50) break
+    for (let offset = 0; !listRow; offset += 50) {
+      const list = await api('GET', `/api/v1/native-notes?offset=${offset}&limit=50&sort=recent_edited`,
+        { token: jia.token })
+      assert.equal(list.status, 200, `列表读回失败：${JSON.stringify(list.body)}`)
+      const page = dataOf(list.body)
+      listRow = (page?.items ?? []).find((item) => item.noteId === NOTES.multiBlock.noteId)
+      if (!listRow && (page?.items ?? []).length === 0) break
+      if (!listRow && offset + (page?.items ?? []).length >= (page?.total ?? 0)) break
     }
     assert.equal(listRow?.currentVersionId, currentBody.upload.versionId, '列表与当前版本应指向同一版')
 
@@ -1082,7 +1267,7 @@ try {
     return { titles, url: late.url() }
   })
 
-  const yi = await newContext(report.accounts.yi.token)
+  const yi = await newContext(yiToken)
   await run('乙搜索「梯度」只命中自己的私有篇', async () => {
     await yi.goto(`${base}/search?q=${encodeURIComponent('梯度')}&scope=note`,
       { waitUntil: 'domcontentloaded' })

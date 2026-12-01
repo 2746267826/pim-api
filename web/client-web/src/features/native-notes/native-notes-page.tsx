@@ -62,6 +62,8 @@ function currentBinding() {
 const EMPTY_NOTE_VERSIONS: NoteMaterialUpload[] = []
 const EMPTY_REFRESH_ISSUE: string[] = []
 
+type NoteListPageKey = { offset: number; cursor: string | null }
+
 export function NativeNotesPage() {
   const { user } = useAuth()
   const [serverBinding, setServerBinding] = useState(currentBinding)
@@ -208,11 +210,22 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const sources = useInfiniteQuery({
     // 服务端按所选顺序在整组笔记上排好后分页；切换排序必须重新取页，不能只重排已加载集合。
     queryKey: ['native-notes', ownerId, serverBinding, 'notes', order],
+    // 首屏无游标；后页沿服务端 nextCursor 续读（旧服务端无游标时才退回 offset）。
     queryFn: ({ pageParam, signal }) =>
-      requestApi.notes(pageParam, 50, order === 'created' ? 'recent_created' : 'recent_edited', signal),
-    initialPageParam: 0,
-    getNextPageParam: (last) =>
-      last.offset + last.items.length < last.total ? last.offset + last.items.length : undefined,
+      requestApi.notes(pageParam.offset, 50,
+        order === 'created' ? 'recent_created' : 'recent_edited', pageParam.cursor, signal),
+    initialPageParam: { offset: 0, cursor: null } as NoteListPageKey,
+    getNextPageParam: (last) => {
+      // 新契约一定带 nextCursor 字段（末页为 null）；此时 null 就是本轮结束，
+      // 不能再按 offset 推断，否则游标续页回显的 offset=0 会被误算成下一页 offset=1。
+      // 只有旧服务端完全没有该字段时才退回 offset 续读。
+      if (Object.prototype.hasOwnProperty.call(last, 'nextCursor')) {
+        return last.nextCursor ? { offset: 0, cursor: last.nextCursor } : undefined
+      }
+      return last.offset + last.items.length < last.total
+        ? { offset: last.offset + last.items.length, cursor: null }
+        : undefined
+    },
   })
   const selectedCurrent = useQuery({
     queryKey: ['native-notes', ownerId, serverBinding, 'current', selectedNoteId],
@@ -228,7 +241,16 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     queryKey: ['native-notes', ownerId, serverBinding, 'legacy-quick-notes'],
     queryFn: () => quickNotesApi.list({ status: 'all', page: 1, pageSize: 20 }),
   })
-  const allSources = useMemo(() => sources.data?.pages.flatMap((page) => page.items) ?? [], [sources.data])
+  // 游标轮次不是快照：已读行的排序键后移时服务端会再次返回同一 noteId。
+  // 按 noteId 保留首次出现的服务端顺序，避免重复卡片和重复 React key。
+  const allSources = useMemo(() => {
+    const seen = new Set<string>()
+    return (sources.data?.pages ?? []).flatMap((page) => page.items.filter((item) => {
+      if (seen.has(item.noteId)) return false
+      seen.add(item.noteId)
+      return true
+    }))
+  }, [sources.data])
   // 服务端已在整组笔记上按所选顺序排好再分页；这里只按页序拼装，不能再对已加载子集重排。
   const library = useMemo(() => groupNoteLibrary(allSources), [allSources])
   const filtered = useMemo(() => {
@@ -627,10 +649,10 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
         <span className="min-w-0 flex-1">
           来自全文搜索，命中“{noteSearchFieldLabel(noteSearchTarget.field)}”
           {noteSearchTarget.index ? ` · 第 ${noteSearchTarget.index} 块` : ''}。
-          {noteSearchTarget.field !== 'body' && noteSearchTarget.field !== 'title'
-            ? ' 当前编辑页不展示该内容时，会保留命中的准确入口提示。'
-            : searchTargetStatus === 'missing'
+          {searchTargetStatus === 'missing'
               ? ' 当前内容未找到该关键词，命中位置可能已过期；请按关键词核对。'
+              : searchTargetStatus === 'elsewhere'
+                ? ' 当前编辑页不展示该内容，已保留命中的准确入口提示。'
               : searchTargetStatus === 'found'
                 ? ' 已在当前页面试定位并把焦点带到命中位置。'
                 : ' 正在核对命中位置…'}
