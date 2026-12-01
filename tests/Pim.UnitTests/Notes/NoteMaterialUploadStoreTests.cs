@@ -567,16 +567,34 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             version.AsObject().Remove("contentSavedAtMillis");
             version.AsObject().Remove("contentFingerprint");
             version.AsObject().Remove("contentClockResolved");
+            version.AsObject().Remove("noteCreatedAtMillis");
         }
         ledger["schemaVersion"] = 1;
         await File.WriteAllTextAsync(ledgerPath, ledger.ToJsonString());
 
-        var rows = await ListRows(store);
+        var reopened = Store();
+        var rows = await ListRows(reopened);
         var knownRow = rows.Items.Single(item => item.NoteId == known.Request.NoteId);
         var legacyRow = rows.Items.Single(item => item.NoteId == legacy.Request.NoteId);
         Assert.Equal(contentSaveMillis, knownRow.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
         Assert.Null(legacyRow.LastModifiedAt);
-        Assert.Equal(2, (JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!)["schemaVersion"]!.GetValue<int>());
+        var migrated = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!;
+        Assert.Equal(2, migrated["schemaVersion"]!.GetValue<int>());
+
+        // A second store must use the migrated cache from disk for both list and search.
+        var afterMigration = Store();
+        var search = await afterMigration.ListSearchSourcesAsync(_user);
+        Assert.Equal(2, search.Count);
+        foreach (var row in rows.Items)
+        {
+            var source = Assert.Single(search, item => item.NoteId == row.NoteId);
+            Assert.Equal(row.VersionId, source.VersionId);
+            Assert.Equal(row.CreatedAt, source.CreatedAt);
+            Assert.Equal(row.LastModifiedAt?.ToUnixTimeMilliseconds(), source.ContentSavedAtMillis);
+            Assert.True(migrated["versions"]![row.VersionId.ToString("D")]!["contentClockResolved"]!.GetValue<bool>());
+        }
+        var afterMigrationRows = await ListRows(afterMigration);
+        Assert.Equal(rows.Items.ToArray(), afterMigrationRows.Items.ToArray());
     }
 
     [Fact]
