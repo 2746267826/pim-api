@@ -2107,6 +2107,7 @@ async function verifyCacheIsolation(token, yiToken) {
   })
 
   const switched = await newContext(token)
+  let yiCacheKeys = []
   try {
     await switched.goto(`${base}/native-notes?note=${noteId}`, { waitUntil: 'domcontentloaded' })
     await switched.getByLabel('笔记标题').waitFor({ state: 'visible', timeout: 25_000 })
@@ -2137,7 +2138,7 @@ async function verifyCacheIsolation(token, yiToken) {
     await switched.waitForFunction((expected) =>
       localStorage.getItem('pim.accessToken') === expected, yiToken, { timeout: 25_000 })
     const yiCachePrefix = `pim.nativeNoteSearchCache.v1/${encodeURIComponent(report.accounts.yi.id)}/`
-    const yiCacheKeys = await switched.evaluate((prefix) =>
+    yiCacheKeys = await switched.evaluate((prefix) =>
       Object.keys(localStorage).filter((key) => key.startsWith(prefix)), yiCachePrefix)
     assert.deepEqual(yiCacheKeys, [], `乙账号不应继承甲的本机缓存：${JSON.stringify(yiCacheKeys)}`)
     await switchedSearch.fill(term)
