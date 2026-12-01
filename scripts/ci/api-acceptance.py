@@ -2135,12 +2135,12 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
     status, payload, failed = upload_note_version(
         admin_token, l3_id, l3_note_body, [], 2, l3_material, base_version_id=l3_v2)
     l3_v3 = (data_of(payload) or {}).get("versionId") if status == 200 else None
-    check("纯材料更新 v3 成功", status == 200 and bool(l3_v3),
+    check("同内容材料重包 v3 成功（正文与 revision 不变，包根更晚）", status == 200 and bool(l3_v3),
           f"status={status} failed={failed} {brief(payload)[:160]}")
     l3_list = list_row(admin_token, str(l3_id))
     l3_search = search_row(admin_token, "材料正文已改", str(l3_id))
     legacy_write_rows.append({
-        "scenario": "纯材料更新（正文与 revision 不变，包根更晚）",
+        "scenario": "同内容材料重包（正文与 revision 不变，包根更晚）",
         "noteId": str(l3_id), "versions": {"v1": l3_v1, "body": l3_v2, "material": l3_v3},
         "revision": 2, "bodyRootMillis": l3_body, "materialRootMillis": l3_material,
         "versionAcceptedClock": read_version(admin_token, l3_v3) if l3_v3 else None,
@@ -2149,12 +2149,12 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         "searchRow": {"createdAt": (l3_search["row"] or {}).get("createdAt"),
                       "updatedAt": (l3_search["row"] or {}).get("updatedAt")},
     })
-    check("纯材料更新：编辑时间保持正文保存时刻，不随材料包根推进",
+    check("同内容材料重包：编辑时间保持正文保存时刻，不随材料包根推进",
           same_instant((l3_list["row"] or {}).get("lastModifiedAt"), l3_body),
           f"lastModifiedAt={(l3_list['row'] or {}).get('lastModifiedAt')} "
           f"expected={iso_utc(l3_body)} materialRoot={iso_utc(l3_material)}")
 
-    # L4：复用原包晚传（同一包根与正文，较晚受理）。
+    # L4：同一冻结内容延后组包晚传（新 versionId、同一内容与正文，较晚受理）。
     l4_id = uuid.uuid4()
     l4_created = utc_ms(2026, 6, 30)
     l4_reuse_root = utc_ms(2026, 7, 2)
@@ -2168,12 +2168,12 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
     status, payload, failed = upload_note_version(
         admin_token, l4_id, l4_note, [], 1, l4_reuse_root, base_version_id=l4_v1)
     l4_v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
-    check("复用原包晚传 v2 成功", status == 200 and bool(l4_v2),
+    check("同一冻结内容延后组包晚传 v2 成功", status == 200 and bool(l4_v2),
           f"status={status} failed={failed} {brief(payload)[:160]}")
     l4_list = list_row(admin_token, str(l4_id))
     l4_search = search_row(admin_token, "原包正文", str(l4_id))
     legacy_write_rows.append({
-        "scenario": "复用原包晚传（包根沿用原准备时刻，受理更晚）",
+        "scenario": "同一冻结内容延后组包晚传（包根沿用原准备时刻，受理更晚）",
         "noteId": str(l4_id), "versions": {"v1": l4_v1, "lateReuse": l4_v2},
         "revision": 1, "rootMillis": l4_reuse_root,
         "lateAcceptedClock": read_version(admin_token, l4_v2) if l4_v2 else None,
@@ -2182,7 +2182,7 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         "searchRow": {"createdAt": (l4_search["row"] or {}).get("createdAt"),
                       "updatedAt": (l4_search["row"] or {}).get("updatedAt")},
     })
-    check("复用原包晚传：编辑时间未知，不被原包根或晚受理时间顶替",
+    check("同一冻结内容延后组包晚传：编辑时间未知，不被原包根或晚受理时间顶替",
           (l4_list["row"] or {}).get("lastModifiedAt") is None,
           f"root={iso_utc(l4_reuse_root)} row={compact(l4_list['row'])}")
     EVIDENCE["legacyWrites"] = legacy_write_rows
