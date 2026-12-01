@@ -11,6 +11,9 @@ export const searchApi = {
       page: String(params.page),
       pageSize: String(params.pageSize ?? 20),
     })
+    if (params.resultSetRevision) {
+      query.set('resultSetRevision', params.resultSetRevision)
+    }
     return apiGet<GlobalSearchResult>(`/api/v1/search?${query}`, options)
   },
 }

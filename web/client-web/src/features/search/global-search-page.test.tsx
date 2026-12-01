@@ -407,6 +407,81 @@ describe('GlobalSearchPage', () => {
     })
   })
 
+  it('quotes the previous page revision when retrying a failed domain and reopens on 40901', async () => {
+    const first = {
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, '第一页笔记', `/native-notes?note=${NOTE_ID}`)], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ]),
+      totalCount: 45,
+      totalPages: 3,
+      resultSetRevision: 'rs-domain',
+    }
+    const secondFailed = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 0,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '笔记服务暂时不可用',
+            correlationId: 'corr-domain-failure',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 2, 3),
+      totalCount: 45,
+      resultSetRevision: 'rs-domain',
+    }
+    const reopened = {
+      ...response([
+        group('note', '笔记', [result('note', '99999999-9999-4999-8999-999999999999', '重开后的第一页', '/native-notes?note=99999999-9999-4999-8999-999999999999')], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+      resultSetRevision: 'rs-new',
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(secondFailed)
+      .mockRejectedValueOnce(new ApiError(
+        '结果集已变化，请从第一页重新加载',
+        40901,
+        409,
+        null,
+        null,
+        'corr-domain-409',
+      ))
+      .mockResolvedValueOnce(reopened)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+
+    expect(await screen.findByText('第一页笔记')).toBeTruthy()
+    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+
+    expect(await screen.findByText(/搜索结果已变化，旧续页不能继续/)).toBeTruthy()
+    expect(screen.getByText(/corr-domain-409/)).toBeTruthy()
+    expect(screen.getByText('第一页笔记')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /重试该领域/ })).toBeNull()
+    expect(searchApiMock.query).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({ page: 2, resultSetRevision: 'rs-domain' }),
+      expect.anything(),
+    )
+
+    await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
+    expect(await screen.findByText('重开后的第一页')).toBeTruthy()
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 2, 1])
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
+  })
+
   it('does not report every domain as failed when page 2 fails after page 1 returned results', async () => {
     const first = {
       ...response([
@@ -805,6 +880,64 @@ describe('GlobalSearchPage', () => {
       .toBe('/search?q=%E7%A0%94%E7%A9%B6&page=3')
     expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
       .toEqual([1, 2, 2, 3])
+  })
+
+  it('keeps loaded rows on a changed result revision and reopens from page 1', async () => {
+    const hit = (id: string, title: string) => result(
+      'note',
+      id,
+      title,
+      `/native-notes?note=${id}`,
+    )
+    const first = {
+      ...response([
+        group('note', '笔记', [hit(NOTE_ID, '第一页笔记')], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      resultSetRevision: 'rs-old',
+    }
+    const fresh = {
+      ...response([
+        group('note', '笔记', [hit('99999999-9999-4999-8999-999999999999', '重新加载的第一页')], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      resultSetRevision: 'rs-new',
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new ApiError(
+        '结果集已变化，请从第一页重新加载',
+        40901,
+        409,
+        null,
+        null,
+        'corr-revision-409',
+      ))
+      .mockResolvedValueOnce(fresh)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+
+    expect(await screen.findByText('第一页笔记')).toBeTruthy()
+    expect(await screen.findByText(/搜索结果已变化，旧续页不能继续/)).toBeTruthy()
+    expect(screen.getByText(/HTTP 409/)).toBeTruthy()
+    expect(screen.getByText(/40901/)).toBeTruthy()
+    expect(screen.getByText(/corr-revision-409/)).toBeTruthy()
+    // The loaded row and its browsing context survive until the user reopens.
+    expect(screen.getByText('第一页笔记')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '重试加载' })).toBeNull()
+    expect(screen.getByTestId('location').textContent).toBe('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+
+    await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
+
+    expect(await screen.findByText('重新加载的第一页')).toBeTruthy()
+    expect(screen.queryByText('第一页笔记')).toBeNull()
+    await waitFor(() => expect(screen.getByTestId('location').textContent)
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6'))
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1])
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
   })
 
   it('re-enables later pages after a failed domain recovers with its full total', async () => {

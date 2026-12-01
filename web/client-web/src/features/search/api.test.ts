@@ -63,4 +63,27 @@ describe('searchApi', () => {
     expect(url.searchParams.has('type')).toBe(false)
     expect(url.searchParams.has('limit')).toBe(false)
   })
+
+  it('quotes a result-set revision only when a follow-up page supplies one', async () => {
+    await searchApi.query({
+      q: '研究',
+      scope: 'note',
+      match: 'all',
+      sort: 'relevance',
+      page: 2,
+      pageSize: 20,
+      resultSetRevision: 'rs-42',
+    })
+    expect(new URL(urls.at(-1)!).searchParams.get('resultSetRevision')).toBe('rs-42')
+
+    await searchApi.query({
+      q: '研究',
+      scope: 'note',
+      match: 'all',
+      sort: 'relevance',
+      page: 1,
+      pageSize: 20,
+    })
+    expect(new URL(urls.at(-1)!).searchParams.has('resultSetRevision')).toBe(false)
+  })
 })

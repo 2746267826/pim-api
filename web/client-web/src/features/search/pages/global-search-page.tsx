@@ -124,18 +124,21 @@ function formatResultTime(item: SearchResult): string | null {
 function errorDetails(error: unknown): {
   message: string
   code: string | null
+  status: number | null
   correlationId: string | null
 } {
   if (error instanceof ApiError) {
     return {
       message: error.message,
       code: error.code >= 0 ? String(error.code) : null,
+      status: error.status > 0 ? error.status : null,
       correlationId: error.correlationId,
     }
   }
   return {
     message: error instanceof Error ? error.message : '搜索请求失败，请稍后重试',
     code: null,
+    status: null,
     correlationId: null,
   }
 }
@@ -228,6 +231,18 @@ function mergeRetryPageGroups(
   })
 }
 
+function revisionBeforePage(
+  pages: readonly GlobalSearchResult[],
+  targetPage: number,
+): string | null {
+  let revision: string | null = null
+  for (const page of pages) {
+    if (page.page >= targetPage) break
+    if (page.resultSetRevision) revision = page.resultSetRevision
+  }
+  return revision
+}
+
 function fieldLocationLabel(field: string, label: string, index: number | null | undefined): string {
   const suffix = noteSearchIndexLabel(field, index)
   return suffix ? `${label} · ${suffix}` : label
@@ -297,6 +312,7 @@ function SearchGroupSection({
   context,
   retryBusy,
   retryError,
+  retryBlocked,
   returnedAnchor,
   onActivateResult,
   onRetry,
@@ -305,6 +321,7 @@ function SearchGroupSection({
   context: NoteSearchContext
   retryBusy: boolean
   retryError: string | null
+  retryBlocked: boolean
   returnedAnchor: string | null
   onActivateResult: (item: SearchResult) => void
   onRetry: () => void
@@ -318,7 +335,7 @@ function SearchGroupSection({
         <span className="tnum rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-text-3">
           {group.totalCount}
         </span>
-        {group.failure?.retryable && (
+        {group.failure?.retryable && !retryBlocked && (
           <Button
             size="sm"
             variant="secondary"
@@ -367,6 +384,45 @@ function SearchGroupSection({
   )
 }
 
+function SnapshotConflictAlert({
+  conflict,
+  reloading,
+  onReload,
+}: {
+  conflict: { message: string; code: string | null; status: number | null; correlationId: string | null }
+  reloading: boolean
+  onReload: () => void
+}) {
+  return (
+    <InlineAlert tone="crit" title="搜索结果已变化，旧续页不能继续">
+      <div className="space-y-1">
+        <div>{conflict.message}</div>
+        <div className="text-xs text-text-3">
+          服务器返回
+          {conflict.status ? ` HTTP ${conflict.status}` : ''}
+          {conflict.code ? ` / ${conflict.code}` : ' / 未收到可解析的业务错误码'}
+          {conflict.correlationId
+            ? <> · 关联编号 <span className="mono break-all">{conflict.correlationId}</span></>
+            : ''}
+          {' · 已加载结果和浏览位置仍保留'}
+        </div>
+        <div className="text-xs text-text-3">
+          重新加载会从第一页取得新的结果集修订号；旧的深链页不会再自动续取。
+        </div>
+        <Button
+          size="sm"
+          variant="secondary"
+          loading={reloading}
+          disabled={reloading}
+          onClick={onReload}
+        >
+          <RefreshCw className="size-3.5" aria-hidden /> 重新加载搜索结果
+        </Button>
+      </div>
+    </InlineAlert>
+  )
+}
+
 export function GlobalSearchPage() {
   const [params, setParams] = useSearchParams()
   const query = params.get('q')?.trim() ?? ''
@@ -381,6 +437,14 @@ export function GlobalSearchPage() {
     domain: SearchDomain
     message: string
   } | null>(null)
+  const [manualSnapshotConflict, setManualSnapshotConflict] = useState<{
+    message: string
+    code: string | null
+    status: number | null
+    correlationId: string | null
+  } | null>(null)
+  const [snapshotReloading, setSnapshotReloading] = useState(false)
+  const snapshotReloadingRef = useRef(false)
   const latestSearchWindow = useRef<SearchWindow | null>(null)
   const retryGeneration = useRef(0)
   const retryAbort = useRef<AbortController | null>(null)
@@ -399,6 +463,9 @@ export function GlobalSearchPage() {
     setRetryPages({})
     setRetryError(null)
     setRetryDomain(null)
+    setManualSnapshotConflict(null)
+    snapshotReloadingRef.current = false
+    setSnapshotReloading(false)
     return () => {
       retryGeneration.current += 1
       retryAbort.current?.abort()
@@ -436,6 +503,7 @@ export function GlobalSearchPage() {
 
   useEffect(() => {
     if (!query
+      || snapshotReloadingRef.current
       || page <= loadedPage
       || search.isPending
       || search.isError
@@ -455,6 +523,7 @@ export function GlobalSearchPage() {
     search.isFetchNextPageError,
     search.isFetchingNextPage,
     search.isPending,
+    snapshotReloading,
   ])
 
   function updateParams(patch: Partial<{
@@ -519,19 +588,34 @@ export function GlobalSearchPage() {
     setRetryDomain(domain)
     setRetryError(null)
     try {
-      // The API has no stable snapshot token yet, so re-query the exact failed page
-      // and merge it back by page order; concurrent changes may still shift results.
-      const result = await searchApi.query({ ...searchParams, page: retryPage }, { signal: controller.signal })
+      // Re-query the exact failed page against the same result-set revision as the
+      // pages before it. A changed revision is a conflict, not a fresh result.
+      const retryRevision = revisionBeforePage(pages, retryPage)
+      const result = await searchApi.query({
+        ...searchParams,
+        page: retryPage,
+        ...(retryRevision ? { resultSetRevision: retryRevision } : {}),
+      }, { signal: controller.signal })
       if (generation !== retryGeneration.current || controller.signal.aborted) return
       const group = result.groups.find((item) => item.domain === domain)
       if (!group) throw new Error('重试响应缺少对应领域结果')
       if (group.failure) {
+        if (group.failure.code === '40901') {
+          setManualSnapshotConflict({
+            message: group.failure.message,
+            code: group.failure.code,
+            status: null,
+            correlationId: group.failure.correlationId,
+          })
+          return
+        }
         setRetryError({
           domain,
           message: `${group.failure.message}（${group.failure.code}，${group.failure.correlationId}）`,
         })
         return
       }
+      setManualSnapshotConflict(null)
       const queryKey = searchKeys.global(identity.ownerId, identity.serverBinding, searchParams)
       const cached = queryClient.getQueryData<InfiniteData<GlobalSearchResult>>(queryKey)
       const cachedPage = cached?.pages.find((loaded) => loaded.page === retryPage)
@@ -567,13 +651,23 @@ export function GlobalSearchPage() {
           const totalPages = totalCount === 0 ? 0 : Math.ceil(totalCount / pageSize)
           return {
             ...current,
-            pages: pagesWithTotals.map((loaded) => ({ ...loaded, totalPages })),
+            pages: pagesWithTotals.map((loaded) => ({
+              ...loaded,
+              totalPages,
+              ...(result.resultSetRevision
+                ? { resultSetRevision: result.resultSetRevision }
+                : {}),
+            })),
           }
         },
       )
     } catch (error) {
       if (controller.signal.aborted || generation !== retryGeneration.current) return
       const detail = errorDetails(error)
+      if (error instanceof ApiError && (error.status === 409 || error.code === 40901)) {
+        setManualSnapshotConflict(detail)
+        return
+      }
       setRetryError({
         domain,
         message: [
@@ -584,6 +678,31 @@ export function GlobalSearchPage() {
     } finally {
       if (retryAbort.current === controller) retryAbort.current = null
       if (generation === retryGeneration.current) setRetryDomain(null)
+    }
+  }
+
+  async function reloadAfterSnapshotConflict() {
+    if (snapshotReloadingRef.current) return
+    snapshotReloadingRef.current = true
+    setSnapshotReloading(true)
+    const generation = retryGeneration.current
+    const queryKey = searchKeys.global(identity.ownerId, identity.serverBinding, searchParams)
+    retryAbort.current?.abort()
+    try {
+      // A changed snapshot invalidates every loaded page; reopen from page 1 so
+      // the new revision and first-page identities are the only visible result.
+      updateParams({ page: 1 })
+      setRetryPages({})
+      setRetryError(null)
+      setRetryDomain(null)
+      setManualSnapshotConflict(null)
+      await queryClient.cancelQueries({ queryKey, exact: true })
+      await queryClient.resetQueries({ queryKey, exact: true })
+    } finally {
+      if (generation === retryGeneration.current) {
+        snapshotReloadingRef.current = false
+        setSnapshotReloading(false)
+      }
     }
   }
 
@@ -606,6 +725,12 @@ export function GlobalSearchPage() {
     groups.length > 0 && groups.every((group) => group.failure) && !hasAnyResults
   const globalError = !search.data && search.isError ? errorDetails(search.error) : null
   const appendError = search.isFetchNextPageError ? errorDetails(search.error) : null
+  const snapshotConflict = search.isFetchNextPageError && search.data !== undefined &&
+    search.error instanceof ApiError &&
+    (search.error.status === 409 || search.error.code === 40901)
+      ? errorDetails(search.error)
+      : null
+  const visibleSnapshotConflict = snapshotConflict ?? manualSnapshotConflict
   const loadedCount = groups.reduce((sum, group) => sum + group.items.length, 0)
   const scrollWindow = useMemo<SearchWindowIdentity>(() => ({
     ownerId: identity.ownerId,
@@ -831,6 +956,13 @@ export function GlobalSearchPage() {
         ) : allFailed ? (
           <div className="space-y-3">
             <InlineAlert tone="crit">所有领域暂时不可用；可分别重试，其他领域结果不会被清空。</InlineAlert>
+            {visibleSnapshotConflict && (
+              <SnapshotConflictAlert
+                conflict={visibleSnapshotConflict}
+                reloading={snapshotReloading}
+                onReload={() => void reloadAfterSnapshotConflict()}
+              />
+            )}
             {groups.map((group) => (
               <SearchGroupSection
                 key={group.domain}
@@ -838,6 +970,7 @@ export function GlobalSearchPage() {
                 context={resultContext}
                 retryBusy={retryDomain === group.domain}
                 retryError={retryError?.domain === group.domain ? retryError.message : null}
+                retryBlocked={Boolean(visibleSnapshotConflict)}
                 returnedAnchor={returnedAnchor}
                 onActivateResult={(item) => {
                   rememberScroll(resultAnchor(item))
@@ -860,6 +993,7 @@ export function GlobalSearchPage() {
                 context={resultContext}
                 retryBusy={retryDomain === group.domain}
                 retryError={retryError?.domain === group.domain ? retryError.message : null}
+                retryBlocked={Boolean(visibleSnapshotConflict)}
                 returnedAnchor={returnedAnchor}
                 onActivateResult={(item) => {
                   rememberScroll(resultAnchor(item))
@@ -867,7 +1001,14 @@ export function GlobalSearchPage() {
                 onRetry={() => void retry(group.domain)}
               />
             ))}
-            {appendError && (
+            {visibleSnapshotConflict && (
+              <SnapshotConflictAlert
+                conflict={visibleSnapshotConflict}
+                reloading={snapshotReloading}
+                onReload={() => void reloadAfterSnapshotConflict()}
+              />
+            )}
+            {appendError && !visibleSnapshotConflict && (
               <InlineAlert tone="crit">
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="min-w-0 flex-1">
@@ -884,7 +1025,7 @@ export function GlobalSearchPage() {
                 </div>
               </InlineAlert>
             )}
-            {!appendError && search.hasNextPage && (
+            {!appendError && !visibleSnapshotConflict && search.hasNextPage && (
               <div className="flex justify-center border-t border-divider pt-3">
                 <Button
                   size="sm"
