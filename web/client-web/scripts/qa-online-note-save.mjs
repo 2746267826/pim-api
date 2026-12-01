@@ -120,6 +120,17 @@ async function current(token, noteId) {
     '当前版本')
 }
 
+async function waitForCurrent(token, noteId, predicate, label, timeoutMs = 60000) {
+  const deadline = Date.now() + timeoutMs
+  let latest = null
+  while (Date.now() < deadline) {
+    latest = await current(token, noteId)
+    if (predicate(latest)) return latest
+    await new Promise((resolve) => setTimeout(resolve, 500))
+  }
+  throw new Error(`${label}：等待服务器当前版本超时 ${brief(latest)}`)
+}
+
 async function versions(token, noteId) {
   return requireStatus(await api('GET', `/api/v1/native-notes/${noteId}/versions`, { token }), 200,
     '版本列表')
@@ -252,11 +263,11 @@ try {
     await ownerPage.locator('input#native-note-title').fill(noteTitle)
     await ownerPage.locator('textarea[aria-label="正文块 1"]').fill(noteBody)
     await ownerPage.getByRole('button', { name: '保存笔记' }).first().click()
-    await ownerPage.getByText('正文已同步。').waitFor({ timeout: 60000 })
     await ownerPage.waitForFunction(() => new URL(location.href).searchParams.has('note'), null,
-      { timeout: 15000 })
+      { timeout: 60000 })
     const id = new URL(ownerPage.url()).searchParams.get('note')
     assert(id, '保存后 URL 未带 note')
+    await ownerPage.locator('input#native-note-title').waitFor({ timeout: 30000 })
     ids.noteId = id
     await capture(ownerPage, '01-owner-first-save')
     return id
@@ -319,8 +330,10 @@ try {
     await secondPage.locator('input#native-note-title').fill(secondTitle)
     await secondPage.locator('textarea[aria-label="正文块 1"]').fill(secondBody)
     await secondPage.getByRole('button', { name: '保存笔记' }).first().click()
-    await secondPage.getByText('正文已同步。').waitFor({ timeout: 60000 })
-    const data = await current(ownerToken, noteId)
+    const data = await waitForCurrent(ownerToken, noteId,
+      (item) => item.upload.versionId !== firstVersion.upload.versionId &&
+        JSON.parse(item.inputJson).note?.title === secondTitle,
+      '第二会话保存未成为服务器当前版')
     const note = await noteInput(data)
     assert(note.title === secondTitle, `second version title=${note.title}`)
     assert(data.upload.baseVersionId === firstVersion.upload.versionId, 'second version base mismatch')

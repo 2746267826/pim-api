@@ -688,7 +688,7 @@ function LoadedEditor({
     }
   }, [persistOnUnmount])
   const canSubmit = !busy && !exporting && isCurrent && !conflictPending &&
-    blocks.length > 0 && !inkEditor && !inkPending && (dirty || !baseVersionId)
+    blocks.length > 0 && !inkEditor && !inkPending
   const noteDrafts = noteDraftRegistrations({
     noteId,
     title,
