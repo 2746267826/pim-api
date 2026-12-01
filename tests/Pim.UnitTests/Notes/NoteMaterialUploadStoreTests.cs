@@ -362,7 +362,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal(photoSaveMillis, afterPhoto.LastModifiedAt.ToUnixTimeMilliseconds());
         Assert.Equal(createdMillis, afterPhoto.CreatedAt.ToUnixTimeMilliseconds());
         Assert.Equal(edited.Content.Count + 1, withPhoto.Content.Count);
-        Assert.Equal(0, created.Audio.RecordingCount);
+        Assert.Equal(0, NoteMaterialUploadStore.ReadMetadata(created.Request.InputJson)
+            .Audio.RecordingCount);
         Assert.Equal(0, afterPhoto.Audio.RecordingCount);
     }
 
