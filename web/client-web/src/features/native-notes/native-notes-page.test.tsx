@@ -8,6 +8,7 @@ import { navGroupsForRole } from '@/app/nav'
 import { ApiError } from '@/api/client'
 import { setApiBase } from '@/lib/apiBase'
 import { NativeNotesPage } from './native-notes-page'
+import type { NativeNoteSummary } from './api'
 import { buildMaterialBundle, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
 import { exportAndroidNotePackage } from './material-package'
 import { noteDraftStorageKey, saveNoteDraft } from './note-draft-storage'
@@ -238,6 +239,15 @@ function page(initialEntry = '/native-notes') {
   return render(<RouterProvider router={testRouter} />)
 }
 
+/** 列表读请求的实际参数；`signal` 不参与比较，只核 offset / limit / sort。 */
+function queryCalls() {
+  return nativeApi.notes.mock.calls.map((call) => ({
+    offset: call[0] as number,
+    limit: call[1] as number,
+    order: call[2] as string,
+  }))
+}
+
 beforeEach(() => {
   vi.resetAllMocks()
   localStorage.clear()
@@ -385,6 +395,13 @@ describe('NativeNotesPage', () => {
     const block = screen.getByLabelText('正文块 1') as HTMLTextAreaElement
     await waitFor(() => expect(document.activeElement).toBe(block))
     expect(block.selectionStart).toBe(block.value.indexOf('保留'))
+    // 定位成功后页面必须给出最终状态，而不是一直停在「正在核对命中位置…」。
+    expect(await screen.findByText(/已定位到命中位置/)).toBeTruthy()
+    expect(screen.getByRole('status', { name: '全文搜索定位' })
+      .getAttribute('data-search-target-status')).toBe('found')
+    const marked = document.querySelectorAll('[data-search-highlight="excerpt"] mark')
+    expect(marked.length).toBeGreaterThan(0)
+    expect([...marked].map((node) => node.textContent)).toContain('保留')
     expect(screen.getByRole('link', { name: '返回搜索结果' }).getAttribute('href'))
       .toBe('/search?q=%E4%BF%9D%E7%95%99&scope=note&match=any&sort=recent_created')
   })
@@ -1813,42 +1830,112 @@ describe('NativeNotesPage', () => {
     expect(screen.getByText('2 段录音 · 2 分 10 秒')).toBeTruthy()
   })
 
-  it('orders notes by last modification time, independent of creation and upload time', async () => {
-    const recentlyModified = {
+  it('keeps the server page order instead of re-sorting the loaded rows', async () => {
+    const newerEdit = {
       ...source,
       noteId: '55555555-5555-4555-8555-555555555555',
-      title: '旧创建后修改',
+      title: '服务端先返回·编辑更晚',
       createdAt: '2026-10-01T09:30:00Z',
       lastModifiedAt: '2026-11-03T10:00:00Z',
-      processing: { ...source.processing, uploadCreatedAt: '2026-11-01T10:00:00Z' },
     }
-    const recentlyCreated = {
+    const olderEdit = {
       ...source,
       noteId: '66666666-6666-4666-8666-666666666666',
-      title: '新创建未修改',
+      title: '服务端后返回·编辑更早',
       createdAt: '2026-10-30T09:30:00Z',
       lastModifiedAt: '2026-10-30T09:30:00Z',
-      processing: { ...source.processing, uploadCreatedAt: '2026-11-04T10:00:00Z' },
     }
+    // 故意让页序与本地时间比较相反：客户端若再对已加载集合排序，行序就会颠倒。
     nativeApi.notes.mockResolvedValue({
       total: 2,
       offset: 0,
-      items: [recentlyCreated, recentlyModified],
+      items: [olderEdit, newerEdit],
     })
     page()
 
-    expect(await screen.findByText('旧创建后修改')).toBeTruthy()
+    expect(await screen.findByText('服务端后返回·编辑更早')).toBeTruthy()
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+    expect(cardIds()).toEqual([olderEdit.noteId, newerEdit.noteId])
+    expect(queryCalls()).toEqual([{ offset: 0, limit: 50, order: 'recent_edited' }])
+  })
+
+  it('requests each order from the server, appends later pages in page order and keeps the unknown edit label', async () => {
+    const jia1 = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '甲一',
+      createdAt: '2026-09-01T00:00:00Z',
+      lastModifiedAt: '2026-09-18T02:00:00Z',
+    }
+    const jia2 = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '甲二',
+      createdAt: '2026-09-14T00:00:00Z',
+      lastModifiedAt: null,
+    }
+    const jia3 = {
+      ...source,
+      noteId: '77777777-7777-4777-8777-777777777777',
+      title: '甲三',
+      createdAt: '2026-09-05T00:00:00Z',
+      lastModifiedAt: '2026-09-12T00:00:00Z',
+    }
+    const orders: Record<string, NativeNoteSummary[]> = {
+      recent_edited: [jia1, jia2, jia3],
+      recent_created: [jia2, jia3, jia1],
+    }
+    // jsdom 里页面固定请求 limit=50；这里让 mock 每页只回两条（total 仍为 3），
+    // 用 offset 续读来核「服务端整组排序后分页」下的追加与切换，不代表线上页大小。
+    nativeApi.notes.mockImplementation(async (offset: number, _limit: number, order: string) => {
+      const items = orders[order] ?? orders.recent_edited!
+      return { total: items.length, offset, items: items.slice(offset, offset + 2) }
+    })
+    page()
+
     const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
       .map((card) => card.getAttribute('data-note-id'))
 
-    // 显式选择两种排序，按笔记身份核相反行序；上传时间不得影响编辑序。
-    await userEvent.click(within(screen.getByRole('tablist', { name: '笔记排序' })).getByText('最近编辑'))
-    expect(cardIds()).toEqual([recentlyModified.noteId, recentlyCreated.noteId])
-    expect(screen.getByText('最近编辑在前')).toBeTruthy()
+    expect(await screen.findByText('甲一')).toBeTruthy()
+    expect(cardIds()).toEqual([jia1.noteId, jia2.noteId])
+    expect(queryCalls()).toEqual([{ offset: 0, limit: 50, order: 'recent_edited' }])
+
+    // 折叠行：创建时间照常显示，编辑未知显式标出。
+    const unknownCard = () => document.querySelector(`[data-note-id="${jia2.noteId}"]`) as HTMLElement
+    expect(within(unknownCard()).getByText(/创建 09-14/)).toBeTruthy()
+    expect(within(unknownCard()).getByText('编辑时间未知')).toBeTruthy()
+
+    // 展开后仍显示原创建时间，编辑时间同样为未知，而不是回落的创建时间。
+    await userEvent.click(within(unknownCard()).getByRole('button', { name: /展开 甲二/ }))
+    expect(within(unknownCard()).getAllByText(/09-14/).length).toBeGreaterThan(1)
+    expect(within(unknownCard()).getAllByText('编辑时间未知')).toHaveLength(2)
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+    expect(cardIds()).toEqual([jia1.noteId, jia2.noteId, jia3.noteId])
+    expect(queryCalls()).toEqual([
+      { offset: 0, limit: 50, order: 'recent_edited' },
+      { offset: 2, limit: 50, order: 'recent_edited' },
+    ])
 
     await userEvent.click(within(screen.getByRole('tablist', { name: '笔记排序' })).getByText('最近创建'))
-    expect(cardIds()).toEqual([recentlyCreated.noteId, recentlyModified.noteId])
-    expect(screen.getByText('最近创建在前')).toBeTruthy()
+    await waitFor(() => expect(cardIds()).toEqual([jia2.noteId, jia3.noteId]))
+    expect(queryCalls().at(-1)).toEqual({ offset: 0, limit: 50, order: 'recent_created' })
+    // 切到最近创建后首屏从甲二开始，未知编辑标识与创建时间都在。
+    expect(within(unknownCard()).getAllByText('编辑时间未知').length).toBeGreaterThan(0)
+    expect(within(unknownCard()).getByText(/创建 09-14/)).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+    expect(cardIds()).toEqual([jia2.noteId, jia3.noteId, jia1.noteId])
+    expect(queryCalls().at(-1)).toEqual({ offset: 2, limit: 50, order: 'recent_created' })
+
+    // 重开列表：按同一服务端顺序重新取首屏，甲二仍为未知编辑。
+    cleanup()
+    page()
+    expect(await screen.findByText('甲一')).toBeTruthy()
+    expect(cardIds()).toEqual([jia1.noteId, jia2.noteId])
+    expect(within(unknownCard()).getByText('编辑时间未知')).toBeTruthy()
+    expect(within(unknownCard()).getByText(/创建 09-14/)).toBeTruthy()
   })
 
   it('switches between recent-edited and recent-created order while keeping both times visible', async () => {
@@ -1866,10 +1953,13 @@ describe('NativeNotesPage', () => {
       createdAt: '2026-10-30T09:30:00Z',
       lastModifiedAt: '2026-10-30T09:30:00Z',
     }
-    nativeApi.notes.mockResolvedValue({
-      total: 2,
-      offset: 0,
-      items: [lateCreatedUnedited, earlyCreatedLateEdited],
+    const orders: Record<string, NativeNoteSummary[]> = {
+      recent_edited: [earlyCreatedLateEdited, lateCreatedUnedited],
+      recent_created: [lateCreatedUnedited, earlyCreatedLateEdited],
+    }
+    nativeApi.notes.mockImplementation(async (offset: number, limit: number, order: string) => {
+      const items = orders[order] ?? orders.recent_edited!
+      return { total: items.length, offset, items: items.slice(offset, offset + limit) }
     })
     page()
 

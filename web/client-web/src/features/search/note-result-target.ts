@@ -76,6 +76,55 @@ export function firstNoteSearchTermPosition(
   return first ? { term: first.value, at: first.at } : null
 }
 
+export interface NoteSearchExcerptSegment {
+  text: string
+  hit: boolean
+}
+
+/**
+ * 从命中位置截取一段可高亮的短摘录。定位失败时返回 null，
+ * 让界面只说“未找到”，不伪造高亮片段。
+ */
+export function noteSearchExcerpt(
+  text: string,
+  query: string,
+  radius = 40,
+): NoteSearchExcerptSegment[] | null {
+  const first = firstNoteSearchTermPosition(text, query)
+  if (!first) return null
+  const terms = noteSearchTerms(query)
+    .map((value) => value.toLocaleLowerCase())
+    .sort((left, right) => right.length - left.length)
+  const start = Math.max(0, first.at - radius)
+  const end = Math.min(text.length, first.at + first.term.length + radius)
+  const slice = text.slice(start, end)
+  const segments: NoteSearchExcerptSegment[] = []
+  let cursor = 0
+  while (cursor < slice.length) {
+    const remainder = slice.slice(cursor).toLocaleLowerCase()
+    let matchAt = -1
+    let matchLength = 0
+    for (const term of terms) {
+      const at = remainder.indexOf(term)
+      if (at < 0) continue
+      if (matchAt < 0 || at < matchAt || (at === matchAt && term.length > matchLength)) {
+        matchAt = at
+        matchLength = term.length
+      }
+    }
+    if (matchAt < 0) {
+      segments.push({ text: slice.slice(cursor), hit: false })
+      break
+    }
+    if (matchAt > 0) segments.push({ text: slice.slice(cursor, cursor + matchAt), hit: false })
+    segments.push({ text: slice.slice(cursor + matchAt, cursor + matchAt + matchLength), hit: true })
+    cursor += matchAt + matchLength
+  }
+  if (start > 0) segments.unshift({ text: '…', hit: false })
+  if (end < text.length) segments.push({ text: '…', hit: false })
+  return segments
+}
+
 export function noteSearchHref(item: SearchResult, context: NoteSearchContext): string {
   if (item.domain !== 'note') return item.url
   const url = new URL(item.url, 'http://pim.local')

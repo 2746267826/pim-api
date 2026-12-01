@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { useQueryClient, type InfiniteData } from '@tanstack/react-query'
 import {
@@ -22,6 +22,12 @@ import {
 import { searchKeys, useGlobalSearch, useSearchIdentity } from '../queries'
 import { searchApi } from '../api'
 import { noteSearchHref, type NoteSearchContext } from '../note-result-target'
+import {
+  readSearchScroll,
+  searchWindowKey,
+  writeSearchScroll,
+  type SearchWindowIdentity,
+} from '../search-scroll-memory'
 import type {
   GlobalSearchParams,
   GlobalSearchResult,
@@ -143,6 +149,10 @@ function itemIdentity(item: SearchResult): string {
   return `${item.id}|${item.eventOccurrence?.recurrenceId ?? ''}`
 }
 
+function resultAnchor(item: SearchResult): string {
+  return `${item.domain}|${item.id}|${item.eventOccurrence?.recurrenceId ?? ''}`
+}
+
 function mergePages(
   pages: GlobalSearchResult[],
   overrides: ReadonlyMap<string, SearchGroup> = new Map(),
@@ -222,7 +232,17 @@ function fieldLocationLabel(label: string, index: number | null | undefined): st
   return index && index > 0 ? `${label} · 第 ${index} 块` : label
 }
 
-function SearchResultCard({ item, context }: { item: SearchResult; context: NoteSearchContext }) {
+function SearchResultCard({
+  item,
+  context,
+  returned,
+  onActivate,
+}: {
+  item: SearchResult
+  context: NoteSearchContext
+  returned: boolean
+  onActivate: () => void
+}) {
   const Icon = DOMAIN_ICON[item.domain] ?? Search
   const fields = item.fieldLocations?.map((location) => fieldLocationLabel(location.label, location.index))
     ?? item.matchedFields
@@ -233,7 +253,11 @@ function SearchResultCard({ item, context }: { item: SearchResult; context: Note
     <Link
       to={noteSearchHref(item, context)}
       viewTransition
-      className="group block rounded-ctl border border-border bg-bg px-3 py-3 transition-colors hover:border-border-strong hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-primary"
+      data-search-result={resultAnchor(item)}
+      data-search-returned={returned ? 'true' : undefined}
+      aria-current={returned ? 'true' : undefined}
+      onClick={onActivate}
+      className={`group block rounded-ctl border bg-bg px-3 py-3 transition-colors hover:border-border-strong hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-primary ${returned ? 'border-primary ring-2 ring-primary/40' : 'border-border'}`}
     >
       <div className="flex items-start gap-2.5">
         <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-ctl bg-surface-2 text-text-3 group-hover:text-primary">
@@ -271,12 +295,16 @@ function SearchGroupSection({
   context,
   retryBusy,
   retryError,
+  returnedAnchor,
+  onActivateResult,
   onRetry,
 }: {
   group: SearchGroup
   context: NoteSearchContext
   retryBusy: boolean
   retryError: string | null
+  returnedAnchor: string | null
+  onActivateResult: (item: SearchResult) => void
   onRetry: () => void
 }) {
   return (
@@ -324,6 +352,8 @@ function SearchGroupSection({
             key={`${item.domain}-${item.id}-${item.eventOccurrence?.recurrenceId ?? ''}`}
             item={item}
             context={context}
+            returned={returnedAnchor === resultAnchor(item)}
+            onActivate={() => onActivateResult(item)}
           />)}
         </div>
       ) : !group.failure && (
@@ -354,6 +384,10 @@ export function GlobalSearchPage() {
   const retryAbort = useRef<AbortController | null>(null)
   const identity = useSearchIdentity()
   const queryClient = useQueryClient()
+  const listRef = useRef<HTMLDivElement>(null)
+  const returnedAnchorRef = useRef<string | null>(null)
+  const saveScrollRef = useRef<() => void>(() => {})
+  const [returnedAnchor, setReturnedAnchor] = useState<string | null>(null)
 
   useEffect(() => setInput(query), [query])
   useEffect(() => {
@@ -428,6 +462,13 @@ export function GlobalSearchPage() {
     sort: SearchSort
     page: number
   }>) {
+    // 换关键词/范围/排序等于换一份结果：离开前先把旧窗口的位置记下来。
+    // 同一窗口内翻页不是换窗口，不能在这里覆盖已保存的位置。
+    const changesWindow = (patch.q !== undefined && patch.q !== query)
+      || (patch.scope !== undefined && patch.scope !== scope)
+      || (patch.match !== undefined && patch.match !== match)
+      || (patch.sort !== undefined && patch.sort !== sort)
+    if (changesWindow) saveScrollRef.current()
     const next = new URLSearchParams()
     const nextQuery = patch.q ?? query
     const nextScope = patch.scope ?? scope
@@ -563,6 +604,122 @@ export function GlobalSearchPage() {
     groups.length > 0 && groups.every((group) => group.failure) && !hasAnyResults
   const globalError = !search.data && search.isError ? errorDetails(search.error) : null
   const appendError = search.isFetchNextPageError ? errorDetails(search.error) : null
+  const loadedCount = groups.reduce((sum, group) => sum + group.items.length, 0)
+  const scrollWindow = useMemo<SearchWindowIdentity>(() => ({
+    ownerId: identity.ownerId,
+    serverBinding: identity.serverBinding,
+    query,
+    scope,
+    match,
+    sort,
+  }), [identity.ownerId, identity.serverBinding, match, query, scope, sort])
+  const scrollKey = useMemo(() => query ? searchWindowKey(scrollWindow) : '', [query, scrollWindow])
+  const loadedCountRef = useRef(loadedCount)
+  const scrollTopRef = useRef(0)
+  const activeKeyRef = useRef('')
+  // 待恢复的位置快照；拿到结果并渲染到保存时的条数后应用一次，之后交给用户滚动。
+  const [pendingRestore, setPendingRestore] =
+    useState<{ loaded: number; top: number; anchor: string | null } | null>(null)
+
+  useLayoutEffect(() => {
+    loadedCountRef.current = loadedCount
+  }, [loadedCount])
+  useLayoutEffect(() => {
+    activeKeyRef.current = scrollKey
+  }, [scrollKey])
+
+  useEffect(() => {
+    returnedAnchorRef.current = null
+    setReturnedAnchor(null)
+    setPendingRestore(null)
+    scrollTopRef.current = 0
+    if (!scrollKey) return
+    let storage: Storage
+    try {
+      storage = window.sessionStorage
+    } catch {
+      return
+    }
+    const snapshot = readSearchScroll(storage, scrollKey)
+    if (!snapshot) return
+    returnedAnchorRef.current = snapshot.anchor
+    setReturnedAnchor(snapshot.anchor)
+    setPendingRestore({ loaded: snapshot.loaded, top: snapshot.top, anchor: snapshot.anchor })
+  }, [scrollKey])
+
+  // 只有结果渲染到「返回前已加载的数量」之后才把滚动位置放回去，
+  // 否则更深的结果还没出现，容器上限会把 scrollTop 截短。
+  useEffect(() => {
+    if (!pendingRestore || search.isPending) return
+    // 结果被删减时（页数变少）用当前可显示的范围恢复，不能一直干等。
+    if (loadedCount < pendingRestore.loaded && (search.hasNextPage || search.isFetchingNextPage)) return
+    if (scrollTopRef.current > 0) return
+    const revealAnchor = () => {
+      const anchor = returnedAnchorRef.current
+      if (!anchor) return
+      const node = listRef.current?.querySelector<HTMLElement>(
+        `[data-search-result="${anchor.replace(/"/g, '\\"')}"]`,
+      )
+      if (!node) return
+      const scroller = listRef.current
+      if (!scroller) return
+      const nodeBox = node.getBoundingClientRect()
+      const listBox = scroller.getBoundingClientRect()
+      if (nodeBox.top >= listBox.top && nodeBox.bottom <= listBox.bottom) return
+      node.scrollIntoView?.({ block: 'nearest' })
+    }
+    const apply = () => {
+      const element = listRef.current
+      if (!element) return
+      element.scrollTop = pendingRestore.top
+      scrollTopRef.current = element.scrollTop
+      setPendingRestore(null)
+      revealAnchor()
+    }
+    const frame = window.requestAnimationFrame
+      ? window.requestAnimationFrame(apply)
+      : window.setTimeout(apply, 0)
+    return () => {
+      if (window.cancelAnimationFrame) window.cancelAnimationFrame(frame)
+      else window.clearTimeout(frame)
+    }
+  }, [loadedCount, pendingRestore, search.hasNextPage, search.isFetchingNextPage, search.isPending])
+
+  const rememberScroll = useCallback((anchor?: string | null) => {
+    if (!scrollKey) return
+    const element = listRef.current
+    const top = element ? element.scrollTop : scrollTopRef.current
+    if (element) scrollTopRef.current = top
+    const identityAnchor = anchor === undefined ? returnedAnchorRef.current : anchor
+    if (identityAnchor !== undefined) returnedAnchorRef.current = identityAnchor
+    let storage: Storage
+    try {
+      storage = window.sessionStorage
+    } catch {
+      return
+    }
+    writeSearchScroll(storage, scrollKey, {
+      loaded: loadedCountRef.current,
+      top,
+      anchor: returnedAnchorRef.current,
+    })
+  }, [scrollKey])
+  useLayoutEffect(() => {
+    saveScrollRef.current = () => rememberScroll()
+  }, [rememberScroll])
+
+  // 离开搜索页（打开来源、返回键、切页签）时保存当前浏览位置；
+  // 返回时同一查询窗口会在结果恢复后重新落到这里。
+  // 换查询窗口不在这里写：updateParams 已用旧窗口的条数保存过，
+  // 此刻按新窗口的空白结果重写会把旧位置清掉。
+  useEffect(() => {
+    if (!scrollKey) return
+    const key = scrollKey
+    return () => {
+      if (activeKeyRef.current !== key) return
+      rememberScroll()
+    }
+  }, [rememberScroll, scrollKey])
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -629,7 +786,14 @@ export function GlobalSearchPage() {
         </p>
       </Card>
 
-      <div className="mt-4 min-h-0 flex-1 overflow-y-auto pr-1">
+      <div
+        ref={listRef}
+        data-search-results-scroller
+        className="mt-4 min-h-0 flex-1 overflow-y-auto pr-1"
+        onScroll={(event) => {
+          scrollTopRef.current = event.currentTarget.scrollTop
+        }}
+      >
         {!query ? (
           <EmptyState
             title="输入关键词开始搜索"
@@ -664,6 +828,10 @@ export function GlobalSearchPage() {
                 context={resultContext}
                 retryBusy={retryDomain === group.domain}
                 retryError={retryError?.domain === group.domain ? retryError.message : null}
+                returnedAnchor={returnedAnchor}
+                onActivateResult={(item) => {
+                  rememberScroll(resultAnchor(item))
+                }}
                 onRetry={() => void retry(group.domain)}
               />
             ))}
@@ -682,6 +850,10 @@ export function GlobalSearchPage() {
                 context={resultContext}
                 retryBusy={retryDomain === group.domain}
                 retryError={retryError?.domain === group.domain ? retryError.message : null}
+                returnedAnchor={returnedAnchor}
+                onActivateResult={(item) => {
+                  rememberScroll(resultAnchor(item))
+                }}
                 onRetry={() => void retry(group.domain)}
               />
             ))}
@@ -721,7 +893,7 @@ export function GlobalSearchPage() {
       {query && !search.isPending && !globalError && effectivePages > 0 && (
         <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-divider pt-3">
           <span className="tnum text-xs text-text-3">
-            已加载 {groups.reduce((sum, group) => sum + group.items.length, 0)} / {effectiveTotal} 条
+            已加载 {loadedCount} / {effectiveTotal} 条
           </span>
         </div>
       )}
