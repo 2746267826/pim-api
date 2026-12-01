@@ -1452,7 +1452,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         {
             ["schemaVersion"] = 1, ["id"] = versionId.ToString("D"), ["createdAtMillis"] = rootMillis,
             ["note"] = JsonSerializer.Deserialize<JsonElement>(noteJson),
-            ["recordings"] = Array.Empty<object>()
+            ["recordings"] = new List<object>()
         };
         var files = new List<object>
         {
@@ -1477,6 +1477,10 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
                 chunks = new[] { new { segment = 1, index = 1, samples = track.Samples } }
             }, Json);
             var manifestBytes = Encoding.UTF8.GetBytes(manifest);
+            input["recordings"] = new List<object>
+            {
+                JsonSerializer.Deserialize<JsonElement>(manifest)
+            };
             var wav = WavBytes(track.Samples);
             var prefix = $"recordings/{track.RecordingId:D}";
             files.Add(new
