@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Pim.Core.Ai;
 using Pim.Core.Common;
 using Pim.Core.Notes;
@@ -509,7 +510,7 @@ public sealed class NativeNoteMcpRealDbTests
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
             var row = await db.NoteMcpOperations.SingleAsync(x =>
                 x.OwnerId == host.UserB && x.RequestId == Guid.Parse(requestId));
-            row.CompletedAt = DateTimeOffset.UtcNow - TimeSpan.FromDays(31);
+            row.CompletedAt = DateTimeOffset.UtcNow - TimeSpan.FromDays(366);
             await db.SaveChangesAsync();
         }
 
@@ -563,12 +564,18 @@ public sealed class NativeNoteMcpRealDbTests
         var uploaded = await host.CallAsync(host.McpBWrite,
             "upload_native_note_package", uploadArgs);
         Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
+        var versionsBefore = await host.CallAsync(host.McpBRead, "get_native_note_versions",
+            new { noteId });
+        Assert.Equal(1, versionsBefore.Payload.GetProperty("data").GetProperty("total")
+            .GetInt32());
 
+        DateTimeOffset firstWriteAt;
         await using (var scope = host.Factory.Services.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
             var row = await db.NoteMcpOperations.SingleAsync(x =>
                 x.OwnerId == host.UserB && x.RequestId == Guid.Parse(requestId));
+            firstWriteAt = row.CreatedAt;
             row.ResponseJson = null;
             row.ResponsePurgedAt = DateTimeOffset.UtcNow;
             await db.SaveChangesAsync();
@@ -598,6 +605,18 @@ public sealed class NativeNoteMcpRealDbTests
         var replayReceipt = details.GetProperty("data").GetProperty("receipt");
         Assert.Equal("applied", replayReceipt.GetProperty("status").GetString());
         Assert.Equal(40901, replayReceipt.GetProperty("errorCode").GetInt32());
+
+        var versionsAfter = await host.CallAsync(host.McpBRead, "get_native_note_versions",
+            new { noteId });
+        Assert.Equal(1, versionsAfter.Payload.GetProperty("data").GetProperty("total")
+            .GetInt32());
+        await using var verifyScope = host.Factory.Services.CreateAsyncScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<PimDbContext>();
+        var folded = await verifyDb.NoteMcpOperations.AsNoTracking().SingleAsync(x =>
+            x.OwnerId == host.UserB && x.RequestId == Guid.Parse(requestId));
+        Assert.Equal(firstWriteAt, folded.CreatedAt);
+        Assert.Null(folded.ResponseJson);
+        Assert.False(string.IsNullOrWhiteSpace(folded.Fingerprint));
     }
 
     [SkippableFact]
@@ -657,6 +676,121 @@ public sealed class NativeNoteMcpRealDbTests
             .GetString());
         Assert.Equal(1, (await host.CallAsync(host.McpARead, "get_native_notes", new { }))
             .Payload.GetProperty("data").GetProperty("total").GetInt32());
+    }
+
+    [SkippableFact]
+    public async Task LevelOneRetainedResponseWarningFiresAtFortyThousandAndWriteStillSucceeds()
+    {
+        await using var host = await McpHost.CreateAsync();
+        var noteId = Guid.NewGuid();
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId);
+        var package = Package(fixture);
+        await host.SeedOperationRowsAsync(host.UserB, noteId, 39_999, retained: true,
+            DateTimeOffset.UtcNow);
+
+        Assert.DoesNotContain(host.Logs.Messages, message =>
+            message.Contains("retained full-response usage crossed", StringComparison.Ordinal));
+        Assert.DoesNotContain(host.Logs.Messages, message =>
+            message.Contains("identity usage crossed", StringComparison.Ordinal));
+
+        var requestId = Guid.NewGuid();
+        var uploaded = await host.CallAsync(host.McpBWrite, "upload_native_note_package", new
+        {
+            noteId,
+            requestId = requestId.ToString("D"),
+            packageBase64 = Convert.ToBase64String(package),
+            promote = true,
+        });
+        Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
+        var readBack = await host.ReadNoteAsync(host.McpBRead, noteId);
+        Assert.Equal(noteId.ToString("D"),
+            readBack.GetProperty("data").GetProperty("noteId").GetString());
+
+        Assert.Contains(host.Logs.Messages, message =>
+            message.Contains("retained full-response usage crossed", StringComparison.Ordinal));
+        Assert.Contains(host.Logs.Messages, message =>
+            message.Contains("level-1", StringComparison.Ordinal));
+        Assert.DoesNotContain(host.Logs.Messages, message =>
+            message.Contains("identity usage crossed", StringComparison.Ordinal));
+
+        var metrics = await host.RestA.GetStringAsync("/metrics");
+        Assert.Contains(
+            $"pim_native_note_mcp_retained_responses{{owner=\"{host.UserB:D}\"}} 40000",
+            metrics, StringComparison.Ordinal);
+        Assert.True(await host.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == host.UserB) < 160_000);
+
+        var capacity = await host.RestA.GetFromJsonAsync<JsonElement>(
+            "/api/v1/admin/native-note-mcp-capacity");
+        var data = capacity.GetProperty("data");
+        Assert.False(data.GetProperty("manualInterventionRequired").GetBoolean());
+        var owner = data.GetProperty("owners").EnumerateArray()
+            .Single(item => item.GetProperty("ownerId").GetGuid() == host.UserB);
+        Assert.True(owner.GetProperty("retainedResponseWarning").GetBoolean());
+        Assert.False(owner.GetProperty("identityWarning").GetBoolean());
+    }
+
+    [SkippableFact]
+    public async Task LevelTwoIdentityWarningFiresAtOneHundredSixtyThousandAndAdminShowsAction()
+    {
+        await using var host = await McpHost.CreateAsync();
+        var noteId = Guid.NewGuid();
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId);
+        var package = Package(fixture);
+        await host.SeedOperationRowsAsync(host.UserB, noteId, 159_999, retained: false,
+            DateTimeOffset.UtcNow);
+
+        Assert.DoesNotContain(host.Logs.Messages, message =>
+            message.Contains("identity usage crossed", StringComparison.Ordinal));
+        Assert.DoesNotContain(host.Logs.Messages, message =>
+            message.Contains("retained full-response usage crossed", StringComparison.Ordinal));
+        var before = await host.RestA.GetFromJsonAsync<JsonElement>(
+            "/api/v1/admin/native-note-mcp-capacity");
+        Assert.False(before.GetProperty("data").GetProperty("manualInterventionRequired")
+            .GetBoolean());
+
+        var requestId = Guid.NewGuid();
+        var uploaded = await host.CallAsync(host.McpBWrite, "upload_native_note_package", new
+        {
+            noteId,
+            requestId = requestId.ToString("D"),
+            packageBase64 = Convert.ToBase64String(package),
+            promote = true,
+        });
+        Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
+        var readBack = await host.ReadNoteAsync(host.McpBRead, noteId);
+        Assert.Equal(noteId.ToString("D"),
+            readBack.GetProperty("data").GetProperty("noteId").GetString());
+
+        Assert.Contains(host.Logs.Messages, message =>
+            message.Contains("identity usage crossed", StringComparison.Ordinal));
+        Assert.Contains(host.Logs.Messages, message =>
+            message.Contains("level-2", StringComparison.Ordinal));
+        Assert.DoesNotContain(host.Logs.Messages, message =>
+            message.Contains("retained full-response usage crossed", StringComparison.Ordinal));
+
+        var metrics = await host.RestA.GetStringAsync("/metrics");
+        Assert.Contains(
+            $"pim_native_note_mcp_identities{{owner=\"{host.UserB:D}\"}} 160000",
+            metrics, StringComparison.Ordinal);
+        Assert.True(await host.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == host.UserB &&
+                             x.State == "completed" &&
+                             x.ResponseJson != null) < 40_000);
+
+        var after = await host.RestA.GetFromJsonAsync<JsonElement>(
+            "/api/v1/admin/native-note-mcp-capacity");
+        var data = after.GetProperty("data");
+        Assert.True(data.GetProperty("manualInterventionRequired").GetBoolean());
+        Assert.Contains("导出", data.GetProperty("hint").GetString());
+        var owner = data.GetProperty("owners").EnumerateArray()
+            .Single(item => item.GetProperty("ownerId").GetGuid() == host.UserB);
+        Assert.True(owner.GetProperty("identityWarning").GetBoolean());
+        Assert.False(owner.GetProperty("retainedResponseWarning").GetBoolean());
+        Assert.True(owner.GetProperty("identityCount").GetInt64() >= 160_000);
+
+        var denied = await host.RestB.GetAsync("/api/v1/admin/native-note-mcp-capacity");
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
     }
 
     [SkippableFact]
@@ -1520,11 +1654,13 @@ public sealed class NativeNoteMcpRealDbTests
 
         private McpHost(WebApplicationFactory<Program> factory, TempMigrationDatabase database,
             string root, HttpClient restA, HttpClient restB, McpHandle aRead, McpHandle aWrite,
-            McpHandle bRead, McpHandle bWrite, Guid userA, Guid userB)
+            McpHandle bRead, McpHandle bWrite, Guid userA, Guid userB,
+            CapturingLoggerProvider logs)
         {
             Factory = factory;
             _database = database;
             _root = root;
+            Logs = logs;
             RestA = restA;
             RestB = restB;
             McpARead = aRead.Client;
@@ -1544,6 +1680,8 @@ public sealed class NativeNoteMcpRealDbTests
         public HttpClient McpBWrite { get; }
         public Guid UserA { get; }
         public Guid UserB { get; }
+        public CapturingLoggerProvider Logs { get; }
+        public PimDbContext Db => _database.Db;
         public NoteMaterialUploadStore Store => Factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         public NoteDerivedStore DerivedStore => Factory.Services.GetRequiredService<NoteDerivedStore>();
 
@@ -1569,8 +1707,10 @@ public sealed class NativeNoteMcpRealDbTests
             var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
             {
                 builder.UseEnvironment("Test");
+                var logs = new CapturingLoggerProvider();
                 foreach (var setting in settings)
                     builder.UseSetting(setting.Key, setting.Value);
+                builder.ConfigureLogging(logging => logging.AddProvider(logs));
                 builder.ConfigureServices(services =>
                 {
                     var descriptor = services.SingleOrDefault(d =>
@@ -1578,6 +1718,10 @@ public sealed class NativeNoteMcpRealDbTests
                     if (descriptor is not null) services.Remove(descriptor);
                     services.AddDbContext<PimDbContext>(options =>
                         options.UseNpgsql(database.ConnectionString));
+                });
+                builder.ConfigureServices(services =>
+                {
+                    services.AddSingleton(logs);
                 });
             });
 
@@ -1592,8 +1736,27 @@ public sealed class NativeNoteMcpRealDbTests
             var aWrite = await CreateMcpAsync(restA, factory, "a-write", writes: true);
             var bRead = await CreateMcpAsync(restB, factory, "b-read", writes: false, reads: true);
             var bWrite = await CreateMcpAsync(restB, factory, "b-write", writes: true);
+            var logProvider = factory.Services.GetRequiredService<CapturingLoggerProvider>();
             return new McpHost(factory, database, root, restA, restB, aRead, aWrite, bRead, bWrite,
-                sessionA.UserId, sessionB.UserId);
+                sessionA.UserId, sessionB.UserId, logProvider);
+        }
+
+        public Task SeedOperationRowsAsync(Guid owner, Guid noteId, int count, bool retained,
+            DateTimeOffset anchor)
+        {
+            var responseJson = retained ? "{}" : null;
+            return _database.Db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO "note_mcp_operations"
+                    ("owner_id", "request_id", "note_id", "operation", "operation_id",
+                     "fingerprint", "state", "response_json", "created_at", "completed_at")
+                SELECT {owner},
+                       ('10000000-0000-4000-8000-' || lpad(i::text, 12, '0'))::uuid,
+                       {noteId}, 'seed_operation', 'nop_seed', repeat('b', 64),
+                       'completed', {responseJson}::text,
+                       {anchor} - make_interval(secs => i),
+                       {anchor} - make_interval(secs => i)
+                FROM generate_series(1, {count}) AS i
+                """);
         }
 
         public async Task<Guid> ConfigureTextModelAsync()
@@ -1783,6 +1946,40 @@ public sealed class NativeNoteMcpRealDbTests
             using var document = JsonDocument.Parse(text);
             Assert.Equal(0, document.RootElement.GetProperty("code").GetInt32());
             return document.RootElement.GetProperty("data").Clone();
+        }
+    }
+
+    private sealed class CapturingLoggerProvider : ILoggerProvider
+    {
+        private readonly object _gate = new();
+        private readonly List<string> _messages = new();
+
+        public IReadOnlyList<string> Messages
+        {
+            get
+            {
+                lock (_gate) return _messages.ToArray();
+            }
+        }
+
+        public ILogger CreateLogger(string categoryName) => new CapturingLogger(this);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class CapturingLogger(CapturingLoggerProvider owner) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state,
+                Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                lock (owner._gate)
+                    owner._messages.Add(formatter(state, exception));
+            }
         }
     }
 }

@@ -128,6 +128,7 @@ builder.Services.AddHostedService<Pim.Infrastructure.Metrics.MetricsRefreshServi
 
 // Infrastructure
 builder.Services.AddPimInfrastructure(builder.Configuration);
+builder.Services.AddScoped<Pim.Api.Services.NoteMcpCapacityStatusService>();
 builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(options =>
 {
     // Raised only as a parser ceiling. Every endpoint keeps its own finite RequestSizeLimit,

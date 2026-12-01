@@ -14,7 +14,13 @@ namespace Pim.UnitTests.Mcp;
 public sealed class NoteMcpOperationStoreTests
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private readonly MemoryLedger _ledger = new();
+    private static readonly NoteMcpOperationOptions TestLimits = new()
+    {
+        MaxIdentityRowsPerOwner = NoteMcpOperationOptions.DefaultMaxIdentityRowsPerOwner,
+        MaxCompletedResponsesPerOwner = 200,
+        ResponseRetentionDays = 30,
+    };
+    private readonly MemoryLedger _ledger = new(TestLimits);
     private readonly ManualClock _clock = new(new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero));
     private readonly Guid _owner = Guid.NewGuid();
     private readonly Guid _noteId = Guid.NewGuid();
@@ -645,7 +651,8 @@ public sealed class NoteMcpOperationStoreTests
     }
 
     private NoteMcpOperationStore Store(int? maxIdentityRowsPerOwner = null)
-        => new(_ledger, _clock, maxIdentityRowsPerOwner: maxIdentityRowsPerOwner);
+        => new(_ledger, _clock, maxIdentityRowsPerOwner: maxIdentityRowsPerOwner,
+            limits: TestLimits);
 
     private Task<NativeNoteMcpOperationResultDto<string>> RunAsync(
         NoteMcpOperationStore store, Guid requestId, object fingerprintInput,
@@ -679,22 +686,31 @@ public sealed class NoteMcpOperationStoreTests
     {
         private readonly object _gate = new();
         private readonly Dictionary<(Guid Owner, Guid RequestId), NoteMcpOperationRow> _rows = new();
+        private readonly NoteMcpOperationOptions _limits;
+
+        public MemoryLedger(NoteMcpOperationOptions limits)
+        {
+            _limits = limits;
+        }
 
         public bool FailPurge { get; set; }
 
-        public async Task<NoteMcpOperationClaim> TryInsertAsync(NoteMcpOperationRow row,
+        public async Task<NoteMcpOperationClaimResult> TryInsertAsync(NoteMcpOperationRow row,
             int maxIdentityRowsPerOwner, CancellationToken ct)
         {
             await Task.Yield();
             lock (_gate)
             {
                 if (_rows.ContainsKey((row.OwnerId, row.RequestId)))
-                    return NoteMcpOperationClaim.AlreadyExists;
+                    return new(NoteMcpOperationClaim.AlreadyExists,
+                        _rows.Keys.Count(key => key.Owner == row.OwnerId));
                 if (_rows.Values.Count(item => item.OwnerId == row.OwnerId) >=
                     maxIdentityRowsPerOwner)
-                    return NoteMcpOperationClaim.CapacityExceeded;
+                    return new(NoteMcpOperationClaim.CapacityExceeded,
+                        _rows.Keys.Count(key => key.Owner == row.OwnerId));
                 _rows[(row.OwnerId, row.RequestId)] = row;
-                return NoteMcpOperationClaim.Inserted;
+                return new(NoteMcpOperationClaim.Inserted,
+                    _rows.Keys.Count(key => key.Owner == row.OwnerId));
             }
         }
 
@@ -706,7 +722,8 @@ public sealed class NoteMcpOperationStoreTests
                 return _rows.GetValueOrDefault((owner, requestId));
         }
 
-        public async Task<bool> CompleteAsync(Guid owner, Guid requestId, string responseJson,
+        public async Task<NoteMcpOperationCompletionResult> CompleteAsync(Guid owner,
+            Guid requestId, string responseJson,
             string receiptStatus, Guid? revision, string message, DateTimeOffset completedAt,
             CancellationToken ct)
         {
@@ -715,7 +732,8 @@ public sealed class NoteMcpOperationStoreTests
             {
                 var key = (owner, requestId);
                 if (!_rows.TryGetValue(key, out var row) || row.State != "pending")
-                    return false;
+                    return new(false, CountRetained(owner), CountRetained(owner));
+                var before = CountRetained(owner);
                 _rows[key] = row with
                 {
                     State = "completed",
@@ -726,7 +744,7 @@ public sealed class NoteMcpOperationStoreTests
                     CompletedAt = completedAt,
                     ResponsePurgedAt = null,
                 };
-                return true;
+                return new(true, before, CountRetained(owner));
             }
         }
 
@@ -752,13 +770,15 @@ public sealed class NoteMcpOperationStoreTests
             }
         }
 
-        public async Task PurgeResponsesAsync(Guid owner, DateTimeOffset now, CancellationToken ct)
+        public async Task<NoteMcpOperationPurgeResult> PurgeResponsesAsync(Guid owner,
+            DateTimeOffset now, CancellationToken ct)
         {
             if (FailPurge) throw new InvalidOperationException("synthetic purge failure");
             await Task.Yield();
             lock (_gate)
             {
-                var cutoff = now - NoteMcpOperationRetention.ResponseRetention;
+                var cutoff = now - TimeSpan.FromDays(_limits.ResponseRetentionDays);
+                var folded = 0;
                 foreach (var key in _rows
                              .Where(item => item.Value.OwnerId == owner &&
                                             item.Value.State == "completed" &&
@@ -772,6 +792,7 @@ public sealed class NoteMcpOperationStoreTests
                         ResponseJson = null,
                         ResponsePurgedAt = now,
                     };
+                    folded++;
                 }
 
                 foreach (var key in _rows
@@ -781,7 +802,7 @@ public sealed class NoteMcpOperationStoreTests
                              .OrderByDescending(item => item.Value.CompletedAt)
                              .ThenByDescending(item => item.Value.CreatedAt)
                              .ThenByDescending(item => item.Value.RequestId)
-                             .Skip(NoteMcpOperationRetention.MaxCompletedResponses)
+                             .Skip(_limits.MaxCompletedResponsesPerOwner)
                              .Select(item => item.Key)
                              .ToArray())
                 {
@@ -790,7 +811,9 @@ public sealed class NoteMcpOperationStoreTests
                         ResponseJson = null,
                         ResponsePurgedAt = now,
                     };
+                    folded++;
                 }
+                return new(CountRetained(owner), folded);
             }
         }
 
@@ -804,11 +827,16 @@ public sealed class NoteMcpOperationStoreTests
                 var key = (owner, requestId);
                 if (!_rows.TryGetValue(key, out var row) || row.State != "completed" ||
                     row.ResponseJson is null || row.CompletedAt is not { } completedAt ||
-                    completedAt >= now - NoteMcpOperationRetention.ResponseRetention)
+                    completedAt >= now - TimeSpan.FromDays(_limits.ResponseRetentionDays))
                     return;
                 _rows[key] = row with { ResponseJson = null, ResponsePurgedAt = now };
             }
         }
+
+        private int CountRetained(Guid owner)
+            => _rows.Values.Count(item => item.OwnerId == owner &&
+                                          item.State == "completed" &&
+                                          item.ResponseJson is not null);
 
         public NoteMcpOperationRow Require(Guid owner, Guid requestId)
         {

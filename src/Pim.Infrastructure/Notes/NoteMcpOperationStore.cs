@@ -1,12 +1,12 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
+using Pim.Infrastructure.Metrics;
 
 namespace Pim.Infrastructure.Notes;
 
@@ -29,21 +29,20 @@ namespace Pim.Infrastructure.Notes;
 public sealed class NoteMcpOperationStore
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private static readonly Regex InternalGuidPattern = new(
-        @"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{32})(?![0-9A-Fa-f])",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private readonly INoteMcpOperationLedger _ledger;
     private readonly TimeProvider _clock;
+    private readonly NoteMcpOperationOptions _limits;
     private readonly int _maxIdentityRowsPerOwner;
     private readonly ILogger<NoteMcpOperationStore>? _logger;
 
     internal NoteMcpOperationStore(INoteMcpOperationLedger ledger, TimeProvider? clock = null,
-        ILogger<NoteMcpOperationStore>? logger = null, int? maxIdentityRowsPerOwner = null)
+        ILogger<NoteMcpOperationStore>? logger = null, int? maxIdentityRowsPerOwner = null,
+        NoteMcpOperationOptions? limits = null)
     {
         _ledger = ledger;
         _clock = clock ?? TimeProvider.System;
-        _maxIdentityRowsPerOwner = maxIdentityRowsPerOwner ??
-            NoteMcpOperationOptions.DefaultMaxIdentityRowsPerOwner;
+        _limits = limits ?? new NoteMcpOperationOptions();
+        _maxIdentityRowsPerOwner = maxIdentityRowsPerOwner ?? _limits.MaxIdentityRowsPerOwner;
         if (_maxIdentityRowsPerOwner <= 0)
             throw new ArgumentOutOfRangeException(nameof(maxIdentityRowsPerOwner));
         _logger = logger;
@@ -54,8 +53,8 @@ public sealed class NoteMcpOperationStore
         => new(services.GetRequiredService<INoteMcpOperationLedger>(),
             services.GetService<TimeProvider>(),
             services.GetService<ILogger<NoteMcpOperationStore>>(),
-            services.GetService<IOptions<NoteMcpOperationOptions>>()?
-                .Value.MaxIdentityRowsPerOwner);
+            services.GetService<IOptions<NoteMcpOperationOptions>>()?.Value.MaxIdentityRowsPerOwner,
+            services.GetService<IOptions<NoteMcpOperationOptions>>()?.Value);
 
     public async Task<NativeNoteMcpOperationResultDto<T>> RunAsync<T>(Guid owner, Guid requestId,
         Guid noteId, string operation, object fingerprintInput,
@@ -75,16 +74,21 @@ public sealed class NoteMcpOperationStore
 
         // The INSERT is the cross-instance single-winner claim. A process crash after this
         // commit leaves a pending tombstone, which all later retries must fail closed on.
-        var claim = await _ledger.TryInsertAsync(pending, _maxIdentityRowsPerOwner, ct);
-        if (claim == NoteMcpOperationClaim.CapacityExceeded)
+        var claimResult = await _ledger.TryInsertAsync(pending, _maxIdentityRowsPerOwner, ct);
+        if (claimResult.Claim == NoteMcpOperationClaim.CapacityExceeded)
         {
+            SetIdentityUsageMetric(owner, claimResult.IdentityCount);
             _logger?.LogWarning(
-                "Native-note MCP idempotency identity capacity reached for owner {Owner} " +
-                "(limit {Limit})", owner, _maxIdentityRowsPerOwner);
+                "Native-note MCP identity capacity reached for owner {Owner} " +
+                "(limit {Limit}, current {Current}, level=absolute_cap); " +
+                "new request rejected before mutation",
+                owner, _maxIdentityRowsPerOwner, claimResult.IdentityCount);
+            PimMetrics.NativeNoteMcpCapacityWarnings
+                .WithLabels("identity_capacity_rejected").Inc();
             throw new DomainException(40901,
                 NativeNoteMcpOperationMessages.IdentityCapacityExceeded);
         }
-        if (claim == NoteMcpOperationClaim.AlreadyExists)
+        if (claimResult.Claim == NoteMcpOperationClaim.AlreadyExists)
         {
             var existing = await _ledger.FindAsync(owner, requestId, ct)
                 ?? throw new DomainException(40901,
@@ -92,6 +96,8 @@ public sealed class NoteMcpOperationStore
             return await ReplayOrRejectAsync<T>(existing, owner, requestId, noteId, operation,
                 fingerprint, operationId);
         }
+        SetIdentityUsageMetric(owner, claimResult.IdentityCount);
+        WarnIdentityThreshold(owner, claimResult.IdentityCount - 1, claimResult.IdentityCount);
 
         NativeNoteMcpOperationResultDto<T> result;
         try
@@ -110,7 +116,8 @@ public sealed class NoteMcpOperationStore
         }
         catch (DomainException error)
         {
-            var safeMessage = SanitizeInternalIdentifiers(error.Message);
+            var safeMessage = NoteErrorSanitizer.SanitizeOperationMessage(error.Message,
+                error.ErrorCode);
             await MarkFailedAsync(pending, NoteMcpOperationStates.Failed, error.ErrorCode,
                 safeMessage, ct);
             var receipt = StoredReceipt(pending, noteId, operationId, "failed",
@@ -129,8 +136,10 @@ public sealed class NoteMcpOperationStore
 
         var completedAt = _clock.GetUtcNow();
         var responseJson = JsonSerializer.Serialize(result, Json);
-        if (!await _ledger.CompleteAsync(owner, requestId, responseJson, result.Receipt.Status,
-                result.Receipt.Revision, Truncate(result.Receipt.Message, 500), completedAt, ct))
+        var completion = await _ledger.CompleteAsync(owner, requestId, responseJson,
+            result.Receipt.Status, result.Receipt.Revision,
+            Truncate(result.Receipt.Message, 500), completedAt, ct);
+        if (!completion.Completed)
         {
             const string message =
                 "该 requestId 的变更已执行，但完成记账未确认；请先重新读取最新状态，确认后用新的 requestId 继续";
@@ -143,6 +152,9 @@ public sealed class NoteMcpOperationStore
                 replayed: false, message, 40901);
             throw new NativeNoteMcpOperationException(40901, message, receipt);
         }
+        WarnRetainedResponseThreshold(owner, completion.RetainedResponsesBefore,
+            completion.RetainedResponsesAfter);
+        SetRetainedUsageMetric(owner, completion.RetainedResponsesAfter);
 
         await PurgeResponsesBestEffortAsync(owner);
         return result;
@@ -199,11 +211,11 @@ public sealed class NoteMcpOperationStore
             var message = state switch
             {
                 "succeeded" when stored.CompletedAt is { } completedAt &&
-                                  completedAt < _clock.GetUtcNow() - NoteMcpOperationRetention.ResponseRetention
+                                  completedAt < _clock.GetUtcNow() - ResponseRetention
                     => "该请求已执行成功；原响应已超过保留期，仅保留操作身份",
                 "succeeded" => "该请求已执行成功；原响应已不再保留，仅保留操作身份",
-                "failed" => SanitizeInternalIdentifiers(stored.ErrorMessage
-                    ?? "该请求的执行失败"),
+                "failed" => NoteErrorSanitizer.SanitizeOperationMessage(
+                    stored.ErrorMessage ?? "该请求的执行失败", stored.ErrorCode ?? 40901),
                 _ => "该 requestId 的执行结果尚未确认",
             };
             receipt = StoredReceipt(stored, noteId, operationId, status,
@@ -260,8 +272,8 @@ public sealed class NoteMcpOperationStore
         if (existing.State == NoteMcpOperationStates.Failed)
         {
             var code = existing.ErrorCode ?? 40901;
-            var failedMessage = SanitizeInternalIdentifiers(existing.ErrorMessage
-                ?? "该 requestId 的上一次执行没有产生可重放结果，请先重新读取最新状态");
+            var failedMessage = NoteErrorSanitizer.SanitizeOperationMessage(existing.ErrorMessage
+                ?? "该 requestId 的上一次执行没有产生可重放结果，请先重新读取最新状态", code);
             var failedReceipt = StoredReceipt(existing, noteId, storedOperationId, "failed",
                 _clock.GetUtcNow(), replayed: false, failedMessage, code);
             throw new NativeNoteMcpOperationException(code, failedMessage, failedReceipt);
@@ -277,7 +289,7 @@ public sealed class NoteMcpOperationStore
         if (!HasRetainedResponse(existing, _clock.GetUtcNow()))
         {
             var expired = existing.CompletedAt is { } completedAt &&
-                          completedAt < _clock.GetUtcNow() - NoteMcpOperationRetention.ResponseRetention;
+                          completedAt < _clock.GetUtcNow() - ResponseRetention;
             if (existing.ResponseJson is not null)
                 await PurgeResponseBestEffortAsync(owner, requestId);
             var message = expired
@@ -309,13 +321,12 @@ public sealed class NoteMcpOperationStore
             ? stored.OperationId
             : BuildOperationId(owner, stored.Operation, requestId);
 
-    private static bool HasRetainedResponse(NoteMcpOperationRow row, DateTimeOffset now)
+    private bool HasRetainedResponse(NoteMcpOperationRow row, DateTimeOffset now)
         => row.ResponseJson is not null &&
            row.CompletedAt is { } completedAt &&
-           completedAt >= now - NoteMcpOperationRetention.ResponseRetention;
+           completedAt >= now - ResponseRetention;
 
-    private static string SanitizeInternalIdentifiers(string message)
-        => InternalGuidPattern.Replace(message, "[id]");
+    private TimeSpan ResponseRetention => TimeSpan.FromDays(_limits.ResponseRetentionDays);
 
     private static NativeNoteMcpReceiptDto StoredReceipt(NoteMcpOperationRow stored, Guid noteId,
         string operationId, string status, DateTimeOffset at, bool replayed, string message,
@@ -344,7 +355,14 @@ public sealed class NoteMcpOperationStore
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            await _ledger.PurgeResponsesAsync(owner, _clock.GetUtcNow(), timeout.Token);
+            var purge = await _ledger.PurgeResponsesAsync(owner, _clock.GetUtcNow(),
+                timeout.Token);
+            SetRetainedUsageMetric(owner, purge.RetainedResponses);
+            if (purge.FoldedResponses > 0)
+                _logger?.LogInformation(
+                    "Folded {Folded} native-note MCP response bodies for owner {Owner}; " +
+                    "identity fingerprint and first-write time retained",
+                    purge.FoldedResponses, owner);
         }
         catch (Exception error)
         {
@@ -366,6 +384,37 @@ public sealed class NoteMcpOperationStore
             _logger?.LogWarning(error,
                 "Failed to purge an expired native-note MCP replay response for owner {Owner}", owner);
         }
+    }
+
+    private static void SetIdentityUsageMetric(Guid owner, long count)
+        => PimMetrics.NativeNoteMcpIdentities.WithLabels(owner.ToString("D")).Set(count);
+
+    private static void SetRetainedUsageMetric(Guid owner, long count)
+        => PimMetrics.NativeNoteMcpRetainedResponses.WithLabels(owner.ToString("D")).Set(count);
+
+    private void WarnIdentityThreshold(Guid owner, long previous, long current)
+    {
+        var threshold = (int)Math.Floor(_maxIdentityRowsPerOwner * 0.8);
+        if (previous >= threshold || current < threshold) return;
+        PimMetrics.NativeNoteMcpCapacityWarnings.WithLabels("identities").Inc();
+        _logger?.LogWarning(
+            "Native-note MCP identity usage crossed the level-2 80% warning threshold: " +
+            "owner {Owner} count {Count} limit {Limit} threshold {Threshold}; " +
+            "new writes are still accepted, manual export/capacity action is required",
+            owner, current, _maxIdentityRowsPerOwner, threshold);
+    }
+
+    private void WarnRetainedResponseThreshold(Guid owner, long previous, long current)
+    {
+        var threshold = _limits.RetainedResponseWarningThreshold;
+        if (previous >= threshold || current < threshold) return;
+        PimMetrics.NativeNoteMcpCapacityWarnings.WithLabels("retained_responses").Inc();
+        _logger?.LogWarning(
+            "Native-note MCP retained full-response usage crossed the level-1 80% warning " +
+            "threshold: " +
+            "owner {Owner} count {Count} limit {Limit} threshold {Threshold}; " +
+            "folding continues by age or capacity and writes are still accepted",
+            owner, current, _limits.MaxCompletedResponsesPerOwner, threshold);
     }
 
     private static string Hash(string text)

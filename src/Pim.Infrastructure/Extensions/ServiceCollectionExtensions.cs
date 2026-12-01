@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Pim.Core.Ai;
 using Pim.Core.Operations;
 using Pim.Infrastructure.Ai;
@@ -42,8 +43,11 @@ public static class ServiceCollectionExtensions
             .Validate(options => options.IsValid(),
                 "NativeNotes MCP idempotency capacity configuration is invalid")
             .ValidateOnStart();
-        services.AddScoped<Pim.Infrastructure.Notes.INoteMcpOperationLedger,
-            Pim.Infrastructure.Notes.PostgresNoteMcpOperationLedger>();
+        services.AddScoped<Pim.Infrastructure.Notes.INoteMcpOperationLedger>(sp =>
+            new Pim.Infrastructure.Notes.PostgresNoteMcpOperationLedger(
+                sp.GetRequiredService<DbContextOptions<PimDbContext>>(),
+                sp.GetRequiredService<IOptions<Pim.Infrastructure.Notes.NoteMcpOperationOptions>>()
+                    .Value));
         services.AddScoped(sp => Pim.Infrastructure.Notes.NoteMcpOperationStore.Create(sp));
         services.AddScoped<PimMigrationAdoptionService>();
         services.AddScoped<IAuditLogService, AuditLogService>();

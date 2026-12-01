@@ -73,7 +73,9 @@ AI Agent --(MCP stdio 或 HTTP + Bearer)--> Pim.Api 进程内 MCP Server (.NET 8
 |---|---|---|
 | `MCP:Enabled` | `true` | `/mcp` 端点总开关 |
 | `MCP:Path` | `/mcp` | Streamable HTTP 端点路径 |
-| `NativeNotes:McpIdempotency:MaxIdentityRowsPerOwner` | `10000` | 每个 owner 永久保留的写入 requestId 身份行硬上限；达到上限后新 requestId 在 mutation 前 fail closed |
+| `NativeNotes:McpIdempotency:MaxIdentityRowsPerOwner` | `200000` | 每个 owner 的写入 requestId 身份总量硬上限（含折叠身份）；达到上限后新 requestId 在 mutation 前 fail closed |
+| `NativeNotes:McpIdempotency:MaxCompletedResponsesPerOwner` | `50000` | 每个 owner 保留完整响应体的最大身份数；超出后按时间/容量折叠为指纹与首次写入时间 |
+| `NativeNotes:McpIdempotency:ResponseRetentionDays` | `365` | 完整响应体保留天数；到期后折叠，身份与去重哈希继续保留 |
 | 环境变量 `PIM_ACCESS_TOKEN`/`PIM_TOKEN`/`MCP_BEARER_TOKEN` | - | stdio 模式 Bearer（选一）|
 | 环境变量 `PIM_TOKEN_FILE`/`PIM_TOKEN_PATH` | `<app>/.token` | stdio 刷新：token 文件（plain JWT 或 JSON `{accessToken, refreshToken}`），按 mtime 热重载 |
 | 环境变量 `PIM_REFRESH_TOKEN` | - | stdio 刷新：401 时自动 `POST /api/v1/auth/refresh` |
@@ -3122,11 +3124,11 @@ async def get_version(-) -> Any: ...
 
 > 原生笔记没有 archive/Archived 状态：文件夹用于日常归档，删除只进回收站。请求体上限：`/mcp` 为 96 MiB（覆盖 64 MB ZIP 的 base64 JSON-RPC），反向代理需同步放宽。整包 ZIP 条目数与 `NativeNotes:MaxFiles` 的默认上限 20,000 对齐，并在逐项解压前拒绝超限包；解压后总字节仍不得超过 64 MiB。所有写操作返回 `operationId`（`nop_...`）；失败/未知结果不猜测成功，可用 `get_native_note_operation` 按 requestId 对账。
 >
-> **幂等账本边界 / Ledger boundary**：当前 requestId 账本是按账号保存在 API 本机存储的 JSON 文件（`mcp-operations/*.json` + 进程内文件锁），只保证**单 API 实例内**的重放幂等，不保证多实例/多节点之间的跨实例幂等。跨实例能力依赖后续 #621 的 PostgreSQL ledger。已完成的请求在 30 天或 200 条后清理；`pending`/`unknown` 不按 30 天清理，容量超限时转为有界 tombstone，之后同一 requestId 会 fail-closed 返回 unknown，而不会作为新操作重放；tombstone 本身也有上限，因此不能替代数据库账本。
+> **幂等账本边界 / Ledger boundary**：写入 requestId 的身份与输入指纹持久保存在 PostgreSQL，按 owner + requestId 唯一，并由所有 API 实例共享。旧版本创建的身份行继续可读：迁移不删除任何身份、首次写入时间或已有响应体；旧行按新的时间/容量规则参与保留与折叠。
 >
-> 写入 requestId 的身份与输入指纹持久保存在 PostgreSQL，按 owner + requestId 唯一，并由所有 API 实例共享。completed/failed/unknown 的身份和指纹不会因响应清理消失；清理只移除已完成操作的响应体。每次成功写入后会尽力清除超过 30 天及超出每个 owner 最近 200 条的响应体，这是 best-effort 响应整理，不是身份行的删除策略。Get 和 replay 都独立检查响应是否仍可用：超过 30 天的响应即使清理失败也不会重放，replay 返回 409；Get 返回 `state=succeeded` 和原始 receipt 状态，并说明响应已超过保留期。因 200 条整理而提前移除的响应，Get 仍返回 `state=succeeded`，但提示响应不再保留；replay 同样返回 409。超过 30 天的 Get/replay 会按 owner + requestId 尝试单行响应清理，清理最多等待 2 秒且失败不改变上述 fail-closed 语义。pending/unknown 永远保留并继续 fail closed。
+> 完整响应体默认保留 1 年或每个 owner 50,000 条，以先到者为准。每次成功写入后会尽力折叠超过 365 天或超出最近 50,000 条的响应体，这是响应整理，不是身份行删除。折叠只清空 `response_json`，保留去重指纹和首次写入时间；之后重放原 requestId 仍会被判重，但返回 409 且提示原响应已超过保留期/不再保留，绝不会作为新操作执行。Get 返回 `state=succeeded` 和原始 receipt 状态，并说明响应不再可重放。pending/unknown/failed 身份不因时间或数量折叠，继续 fail closed。
 >
-> 身份墓碑按 owner 有硬容量上限：默认 10000 行，可用 `NativeNotes:McpIdempotency:MaxIdentityRowsPerOwner` 调整。pending/unknown/failed/completed 都计入容量，且不会为了腾出空间而删除任何可能仍会被重试的身份。达到上限后，新 requestId 会在业务 mutation 开始前以 409 fail closed 拒绝，并提示已有写入的重试与状态查询不受影响、联系管理员扩容；已有 requestId 的 replay/Get 仍按原语义工作。因此单 owner 的身份行数量有明确上界，整表规模上界为 owner 数 × 该上限；部署方仍需监控表大小，但不再存在单个 owner 无界增长的墓碑。
+> 身份总量按 owner 有 200,000 条绝对安全上限（含折叠身份）。达到上限后，新 requestId 会在业务 mutation 开始前以明确错误码 40901 和容量原因拒绝；响应不静默丢弃或降级。已有 requestId 的 replay/Get 不受影响。用量告警分两级：一级在保留完整响应体达到 40,000 条时写 warning 日志并更新 `pim_native_note_mcp_retained_responses` 与 `pim_native_note_mcp_capacity_warnings_total{level="retained_responses"}`；二级在全部身份（含折叠）达到 160,000 条时写 warning 日志、更新 `pim_native_note_mcp_identities` 与 `pim_native_note_mcp_capacity_warnings_total{level="identities"}`，并在受保护的 `GET /api/v1/admin/native-note-mcp-capacity`（admin 角色）返回人工介入提示。两级均不改变写入行为。这些 gauge/counter 由受保护的 `/metrics` 暴露（admin JWT 或 `PIM_OPS_KEY`）。
 >
 > 本切片未包含：笔记正文 create/update、文件夹/标签管理、彻底删除/清空回收站、ASR 片段级重试、按板块采用。
 
@@ -3569,6 +3571,7 @@ A: 所有聚合按 `timezone` 切天，默认为 `Asia/Shanghai`。传入 `timez
 | v5.2 | 2026-11-25 | R01 收口：移除 14 个 snake_case 兼容别名（`report_id`、`task_id`、`event_id`、`habit_id`、`calendar_id`、`note_id`、`attachment_id`、`file_id`、`from_time`）；旧名在鉴权与分发前直接返回 400 并给出 camelCase 替代名，契约不再声明旧属性 |
 | v5.3 | 2026-11-26 | J05：移除旧 AI 网关 `get_ai_status` 读工具（`GET /ai/status`），.NET 工具总数 149 → 148（读 100 → 99 / 写 49）；Python 参考服务同步移除该工具后为 147（读 98 / 写 49，仍少 `get_mobile_liveness_summary`），契约同步 .NET 148 |
 | v6.0 | 2026-11-27 | R05 原生笔记 MCP 切片：167 工具（读 107 / 写 60）；原生笔记读权限默认关闭且旧客户端缺失 key 不放行；GET 路由按工具逐条绑定；回收站替代 archive；处理停止/恢复后手动继续；失败/未知 operation 可按 requestId 对账；`/mcp` 请求体上限 96 MiB |
+| v6.1 | 2026-12-02 | R05-AC05 容量收口：完整响应体按 1 年或每 owner 50,000 条先到折叠；身份总量 200,000 条绝对上限；保留完整身份 40,000 条一级预警、全部身份 160,000 条二级预警；新增受保护的原生笔记 MCP 容量管理入口 |
 
 ---
 

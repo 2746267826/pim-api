@@ -15874,6 +15874,74 @@
         ],
         "type": "object"
       },
+      "NativeNoteMcpCapacityStatusDto": {
+        "additionalProperties": false,
+        "properties": {
+          "hint": {
+            "type": "string"
+          },
+          "identityWarningThreshold": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "manualInterventionRequired": {
+            "type": "boolean"
+          },
+          "maxIdentitiesPerOwner": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "maxRetainedResponsesPerOwner": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "owners": {
+            "items": {
+              "$ref": "#/components/schemas/NativeNoteMcpOwnerCapacityDto"
+            },
+            "type": "array"
+          },
+          "retainedResponseWarningThreshold": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "hint",
+          "identityWarningThreshold",
+          "manualInterventionRequired",
+          "maxIdentitiesPerOwner",
+          "maxRetainedResponsesPerOwner",
+          "owners",
+          "retainedResponseWarningThreshold"
+        ],
+        "type": "object"
+      },
+      "NativeNoteMcpCapacityStatusDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NativeNoteMcpCapacityStatusDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
       "NativeNoteMcpDetailDto": {
         "additionalProperties": false,
         "properties": {
@@ -16096,6 +16164,37 @@
           "code",
           "message",
           "timestamp"
+        ],
+        "type": "object"
+      },
+      "NativeNoteMcpOwnerCapacityDto": {
+        "additionalProperties": false,
+        "properties": {
+          "identityCount": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "identityWarning": {
+            "type": "boolean"
+          },
+          "ownerId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "retainedResponseCount": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "retainedResponseWarning": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "identityCount",
+          "identityWarning",
+          "ownerId",
+          "retainedResponseCount",
+          "retainedResponseWarning"
         ],
         "type": "object"
       },
@@ -28749,6 +28848,49 @@
         },
         "tags": [
           "ClientShellModule"
+        ]
+      }
+    },
+    "/api/v1/admin/native-note-mcp-capacity": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeNoteMcpCapacityStatusDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
         ]
       }
     },
@@ -48752,6 +48894,9 @@
           },
           "401": {
             "description": "Unauthorized"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -48818,6 +48963,9 @@
               }
             },
             "description": "Not Found"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -48875,6 +49023,9 @@
           },
           "409": {
             "description": "Conflict"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -48935,6 +49086,9 @@
               }
             },
             "description": "Not Found"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -49172,6 +49326,9 @@
                 }
               }
             }
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -49227,6 +49384,9 @@
           },
           "413": {
             "description": "Content Too Large"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -49283,6 +49443,9 @@
               }
             },
             "description": "Not Found"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -49340,6 +49503,9 @@
           },
           "409": {
             "description": "Conflict"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -49397,6 +49563,9 @@
           },
           "409": {
             "description": "Conflict"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           },
           "503": {
             "description": "Service Unavailable"
@@ -49457,6 +49626,9 @@
           },
           "409": {
             "description": "Conflict"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -49514,6 +49686,9 @@
           },
           "409": {
             "description": "Conflict"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -49571,6 +49746,9 @@
           },
           "409": {
             "description": "Conflict"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -49619,6 +49797,9 @@
               }
             },
             "description": "Not Found"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -49685,6 +49866,9 @@
           },
           "409": {
             "description": "Conflict"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -49743,6 +49927,9 @@
               }
             },
             "description": "Not Found"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -49800,6 +49987,9 @@
           },
           "409": {
             "description": "Conflict"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           },
           "503": {
             "description": "Service Unavailable"
@@ -49869,6 +50059,9 @@
           },
           "409": {
             "description": "Conflict"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -49935,6 +50128,9 @@
           },
           "409": {
             "description": "Conflict"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [
@@ -49994,6 +50190,9 @@
               }
             },
             "description": "Not Found"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
           }
         },
         "security": [

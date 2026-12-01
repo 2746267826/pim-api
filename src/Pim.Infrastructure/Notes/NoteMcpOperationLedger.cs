@@ -12,18 +12,6 @@ internal static class NoteMcpOperationStates
     public const string Unknown = "unknown";
 }
 
-internal static class NoteMcpOperationRetention
-{
-    /// <summary>Completed response bodies retained per owner.</summary>
-    public const int MaxCompletedResponses = 200;
-
-    /// <summary>
-    /// Completed response bodies older than this are purged. Identity rows are bounded by
-    /// <see cref="NoteMcpOperationOptions.MaxIdentityRowsPerOwner"/> instead.
-    /// </summary>
-    public static readonly TimeSpan ResponseRetention = TimeSpan.FromDays(30);
-}
-
 /// <summary>
 /// One durable request-id binding. <see cref="ResponseJson"/> is the only field that may be
 /// cleared by retention; state, fingerprint and the composite identity remain until the owner's
@@ -51,16 +39,40 @@ internal sealed record NoteMcpOperationRow(
 /// <summary>Hard per-owner capacity for permanent native-note request-id identities.</summary>
 public sealed class NoteMcpOperationOptions
 {
-    public const int DefaultMaxIdentityRowsPerOwner = 10_000;
+    /// <summary>e377 absolute per-owner identity safety cap.</summary>
+    public const int DefaultMaxIdentityRowsPerOwner = 200_000;
+
+    /// <summary>e377 full-response retention cap.</summary>
+    public const int DefaultMaxCompletedResponsesPerOwner = 50_000;
+
+    /// <summary>e377 full-response retention window.</summary>
+    public const int DefaultResponseRetentionDays = 365;
 
     /// <summary>
     /// Maximum identity rows retained for one owner. Pending, failed, unknown and completed
-    /// identities all count. Once the cap is reached, new request ids are rejected before any
-    /// mutation runs; existing request ids stay replayable/queryable.
+    /// identities (including folded ones) all count. Once the cap is reached, new request ids
+    /// are rejected before any mutation runs; existing request ids stay replayable/queryable.
     /// </summary>
     public int MaxIdentityRowsPerOwner { get; set; } = DefaultMaxIdentityRowsPerOwner;
 
-    public bool IsValid() => MaxIdentityRowsPerOwner > 0;
+    /// <summary>Maximum completed response bodies retained in full before folding.</summary>
+    public int MaxCompletedResponsesPerOwner { get; set; } = DefaultMaxCompletedResponsesPerOwner;
+
+    /// <summary>Full-response retention window before folding.</summary>
+    public int ResponseRetentionDays { get; set; } = DefaultResponseRetentionDays;
+
+    /// <summary>e394 level-2 warning: 80% of all identities, folded included.</summary>
+    public int IdentityWarningThreshold =>
+        (int)Math.Floor(MaxIdentityRowsPerOwner * 0.8);
+
+    /// <summary>e394 level-1 warning: 80% of retained full response bodies.</summary>
+    public int RetainedResponseWarningThreshold =>
+        (int)Math.Floor(MaxCompletedResponsesPerOwner * 0.8);
+
+    public bool IsValid() =>
+        MaxIdentityRowsPerOwner is > 0 and <= DefaultMaxIdentityRowsPerOwner &&
+        MaxCompletedResponsesPerOwner is > 0 and <= DefaultMaxCompletedResponsesPerOwner &&
+        ResponseRetentionDays is > 0 and <= DefaultResponseRetentionDays;
 }
 
 internal enum NoteMcpOperationClaim
@@ -70,6 +82,19 @@ internal enum NoteMcpOperationClaim
     CapacityExceeded,
 }
 
+internal sealed record NoteMcpOperationClaimResult(
+    NoteMcpOperationClaim Claim,
+    long IdentityCount);
+
+internal sealed record NoteMcpOperationCompletionResult(
+    bool Completed,
+    long RetainedResponsesBefore,
+    long RetainedResponsesAfter);
+
+internal sealed record NoteMcpOperationPurgeResult(
+    long RetainedResponses,
+    long FoldedResponses);
+
 internal interface INoteMcpOperationLedger
 {
     /// <summary>
@@ -77,12 +102,13 @@ internal interface INoteMcpOperationLedger
     /// (owner, request id) pair or has reached the hard identity capacity. Capacity accounting
     /// is serialized per owner, so concurrent instances cannot exceed the cap.
     /// </summary>
-    Task<NoteMcpOperationClaim> TryInsertAsync(NoteMcpOperationRow row,
+    Task<NoteMcpOperationClaimResult> TryInsertAsync(NoteMcpOperationRow row,
         int maxIdentityRowsPerOwner, CancellationToken ct);
 
     Task<NoteMcpOperationRow?> FindAsync(Guid owner, Guid requestId, CancellationToken ct);
 
-    Task<bool> CompleteAsync(Guid owner, Guid requestId, string responseJson,
+    Task<NoteMcpOperationCompletionResult> CompleteAsync(Guid owner, Guid requestId,
+        string responseJson,
         string receiptStatus, Guid? revision, string message, DateTimeOffset completedAt,
         CancellationToken ct);
 
@@ -93,7 +119,8 @@ internal interface INoteMcpOperationLedger
     /// Clears replay response bodies only. Pending, failed, unknown and all identity rows are
     /// deliberately excluded so an old request id can never be treated as a new mutation.
     /// </summary>
-    Task PurgeResponsesAsync(Guid owner, DateTimeOffset now, CancellationToken ct);
+    Task<NoteMcpOperationPurgeResult> PurgeResponsesAsync(Guid owner, DateTimeOffset now,
+        CancellationToken ct);
 
     Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now, CancellationToken ct);
 }
@@ -103,12 +130,15 @@ internal interface INoteMcpOperationLedger
 /// single-winner authority for a pending marker; <c>ON CONFLICT DO NOTHING</c> makes concurrent
 /// first attempts deterministic instead of relying on a process-local file lock.
 /// </summary>
-internal sealed class PostgresNoteMcpOperationLedger(DbContextOptions<PimDbContext> options)
+internal sealed class PostgresNoteMcpOperationLedger(
+    DbContextOptions<PimDbContext> options,
+    NoteMcpOperationOptions? limits = null)
     : INoteMcpOperationLedger
 {
     private const int CapacityLockNamespace = 0x4E4D4350;
+    private readonly NoteMcpOperationOptions _limits = limits ?? new();
 
-    public async Task<NoteMcpOperationClaim> TryInsertAsync(NoteMcpOperationRow row,
+    public async Task<NoteMcpOperationClaimResult> TryInsertAsync(NoteMcpOperationRow row,
         int maxIdentityRowsPerOwner, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxIdentityRowsPerOwner);
@@ -137,20 +167,25 @@ internal sealed class PostgresNoteMcpOperationLedger(DbContextOptions<PimDbConte
                 ) < {maxIdentityRowsPerOwner}
                 ON CONFLICT ("owner_id", "request_id") DO NOTHING
                 """, ct);
+            NoteMcpOperationClaim claim;
             if (affected == 1)
             {
-                await transaction.CommitAsync(ct);
-                return NoteMcpOperationClaim.Inserted;
+                claim = NoteMcpOperationClaim.Inserted;
             }
-
-            // A full ledger must not hide an existing request id: retries and lookups of old
-            // identities remain valid even when no new identity can be admitted.
-            var exists = await db.NoteMcpOperations.AsNoTracking()
-                .AnyAsync(x => x.OwnerId == row.OwnerId && x.RequestId == row.RequestId, ct);
+            else
+            {
+                // A full ledger must not hide an existing request id: retries and lookups of old
+                // identities remain valid even when no new identity can be admitted.
+                var exists = await db.NoteMcpOperations.AsNoTracking()
+                    .AnyAsync(x => x.OwnerId == row.OwnerId && x.RequestId == row.RequestId, ct);
+                claim = exists
+                    ? NoteMcpOperationClaim.AlreadyExists
+                    : NoteMcpOperationClaim.CapacityExceeded;
+            }
+            var count = await db.NoteMcpOperations.AsNoTracking()
+                .LongCountAsync(x => x.OwnerId == row.OwnerId, ct);
             await transaction.CommitAsync(ct);
-            return exists
-                ? NoteMcpOperationClaim.AlreadyExists
-                : NoteMcpOperationClaim.CapacityExceeded;
+            return new NoteMcpOperationClaimResult(claim, count);
         });
     }
 
@@ -163,23 +198,33 @@ internal sealed class PostgresNoteMcpOperationLedger(DbContextOptions<PimDbConte
         return entity is null ? null : Map(entity);
     }
 
-    public async Task<bool> CompleteAsync(Guid owner, Guid requestId, string responseJson,
+    public async Task<NoteMcpOperationCompletionResult> CompleteAsync(Guid owner, Guid requestId,
+        string responseJson,
         string receiptStatus, Guid? revision, string message, DateTimeOffset completedAt,
         CancellationToken ct)
     {
         await using var db = new PimDbContext(options);
-        var affected = await db.NoteMcpOperations
-            .Where(x => x.OwnerId == owner && x.RequestId == requestId &&
-                        x.State == NoteMcpOperationStates.Pending)
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(x => x.State, NoteMcpOperationStates.Completed)
-                .SetProperty(x => x.ResponseJson, responseJson)
-                .SetProperty(x => x.ReceiptStatus, receiptStatus)
-                .SetProperty(x => x.Revision, revision)
-                .SetProperty(x => x.Message, message)
-                .SetProperty(x => x.CompletedAt, completedAt)
-                .SetProperty(x => x.ResponsePurgedAt, (DateTimeOffset?)null), ct);
-        return affected == 1;
+        var strategy = db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
+        {
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            await LockOwnerAsync(db, owner, ct);
+            var before = await CountRetainedResponsesAsync(db, owner, ct);
+            var affected = await db.NoteMcpOperations
+                .Where(x => x.OwnerId == owner && x.RequestId == requestId &&
+                            x.State == NoteMcpOperationStates.Pending)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(x => x.State, NoteMcpOperationStates.Completed)
+                    .SetProperty(x => x.ResponseJson, responseJson)
+                    .SetProperty(x => x.ReceiptStatus, receiptStatus)
+                    .SetProperty(x => x.Revision, revision)
+                    .SetProperty(x => x.Message, message)
+                    .SetProperty(x => x.CompletedAt, completedAt)
+                    .SetProperty(x => x.ResponsePurgedAt, (DateTimeOffset?)null), ct);
+            var after = await CountRetainedResponsesAsync(db, owner, ct);
+            await transaction.CommitAsync(ct);
+            return new NoteMcpOperationCompletionResult(affected == 1, before, after);
+        });
     }
 
     public async Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
@@ -199,36 +244,46 @@ internal sealed class PostgresNoteMcpOperationLedger(DbContextOptions<PimDbConte
         return affected == 1;
     }
 
-    public async Task PurgeResponsesAsync(Guid owner, DateTimeOffset now, CancellationToken ct)
+    public async Task<NoteMcpOperationPurgeResult> PurgeResponsesAsync(Guid owner,
+        DateTimeOffset now, CancellationToken ct)
     {
-        var cutoff = now - NoteMcpOperationRetention.ResponseRetention;
+        var cutoff = now - TimeSpan.FromDays(_limits.ResponseRetentionDays);
         await using var db = new PimDbContext(options);
-        await db.Database.ExecuteSqlInterpolatedAsync($"""
-            WITH ranked AS (
-                SELECT "request_id", "completed_at",
-                       row_number() OVER (
-                           ORDER BY "completed_at" DESC NULLS LAST,
-                                    "created_at" DESC,
-                                    "request_id" DESC) AS "position"
-                FROM "note_mcp_operations"
-                WHERE "owner_id" = {owner}
-                  AND "state" = 'completed'
-                  AND "response_json" IS NOT NULL
-            )
-            UPDATE "note_mcp_operations" AS target
-            SET "response_json" = NULL, "response_purged_at" = {now}
-            FROM ranked
-            WHERE target."owner_id" = {owner}
-              AND target."request_id" = ranked."request_id"
-              AND (ranked."completed_at" < {cutoff}
-                   OR ranked."position" > {NoteMcpOperationRetention.MaxCompletedResponses})
-            """, ct);
+        var strategy = db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
+        {
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            await LockOwnerAsync(db, owner, ct);
+            var folded = await db.Database.ExecuteSqlInterpolatedAsync($"""
+                WITH ranked AS (
+                    SELECT "request_id", "completed_at",
+                           row_number() OVER (
+                               ORDER BY "completed_at" DESC NULLS LAST,
+                                        "created_at" DESC,
+                                        "request_id" DESC) AS "position"
+                    FROM "note_mcp_operations"
+                    WHERE "owner_id" = {owner}
+                      AND "state" = 'completed'
+                      AND "response_json" IS NOT NULL
+                )
+                UPDATE "note_mcp_operations" AS target
+                SET "response_json" = NULL, "response_purged_at" = {now}
+                FROM ranked
+                WHERE target."owner_id" = {owner}
+                  AND target."request_id" = ranked."request_id"
+                  AND (ranked."completed_at" < {cutoff}
+                       OR ranked."position" > {_limits.MaxCompletedResponsesPerOwner})
+                """, ct);
+            var retained = await CountRetainedResponsesAsync(db, owner, ct);
+            await transaction.CommitAsync(ct);
+            return new NoteMcpOperationPurgeResult(retained, folded);
+        });
     }
 
     public async Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now,
         CancellationToken ct)
     {
-        var cutoff = now - NoteMcpOperationRetention.ResponseRetention;
+        var cutoff = now - TimeSpan.FromDays(_limits.ResponseRetentionDays);
         await using var db = new PimDbContext(options);
         await db.NoteMcpOperations
             .Where(x => x.OwnerId == owner && x.RequestId == requestId &&
@@ -238,6 +293,18 @@ internal sealed class PostgresNoteMcpOperationLedger(DbContextOptions<PimDbConte
                 .SetProperty(x => x.ResponseJson, (string?)null)
                 .SetProperty(x => x.ResponsePurgedAt, (DateTimeOffset?)now), ct);
     }
+
+    private static Task LockOwnerAsync(PimDbContext db, Guid owner, CancellationToken ct)
+        => db.Database.ExecuteSqlInterpolatedAsync($"""
+            SELECT pg_advisory_xact_lock(
+                {CapacityLockNamespace}, hashtext({owner.ToString("D")}))
+            """, ct);
+
+    private static Task<long> CountRetainedResponsesAsync(PimDbContext db, Guid owner,
+        CancellationToken ct)
+        => db.NoteMcpOperations.AsNoTracking().LongCountAsync(x =>
+            x.OwnerId == owner && x.State == NoteMcpOperationStates.Completed &&
+            x.ResponseJson != null, ct);
 
     private static NoteMcpOperationRow Map(NoteMcpOperationEntity entity)
         => new(entity.OwnerId, entity.RequestId, entity.NoteId, entity.Operation,

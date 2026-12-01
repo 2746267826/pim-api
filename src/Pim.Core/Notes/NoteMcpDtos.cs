@@ -297,3 +297,23 @@ public sealed record NativeNoteMcpSuggestionExtractionDto(
     DateTimeOffset UpdatedAt,
     DateTimeOffset? StartedAt,
     DateTimeOffset? FinishedAt);
+
+/// <summary>
+/// Admin-only aggregate view of native-note MCP write-identity capacity. It exposes no caller
+/// request identifiers, only per-owner counts already protected by the admin role.
+/// </summary>
+public sealed record NativeNoteMcpCapacityStatusDto(
+    int MaxIdentitiesPerOwner,
+    int IdentityWarningThreshold,
+    int MaxRetainedResponsesPerOwner,
+    int RetainedResponseWarningThreshold,
+    bool ManualInterventionRequired,
+    string Hint,
+    IReadOnlyList<NativeNoteMcpOwnerCapacityDto> Owners);
+
+public sealed record NativeNoteMcpOwnerCapacityDto(
+    Guid OwnerId,
+    long IdentityCount,
+    long RetainedResponseCount,
+    bool IdentityWarning,
+    bool RetainedResponseWarning);

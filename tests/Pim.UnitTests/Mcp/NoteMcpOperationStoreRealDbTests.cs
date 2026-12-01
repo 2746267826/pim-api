@@ -10,12 +10,20 @@ namespace Pim.UnitTests.Mcp;
 
 /// <summary>
 /// Real PostgreSQL regression for the native-note request-id ledger: migration shape, the
-/// composite identity, 200-response/30-day retention, pending/unknown tombstones and
-/// concurrent/restarted API instances.
+/// composite identity, configured retention, pending/unknown tombstones and concurrent or
+/// restarted API instances. The e377 default boundaries are covered by the dedicated capacity
+/// tests below.
 /// </summary>
 [Trait("DataSource", "RealDb")]
 public sealed class NoteMcpOperationStoreRealDbTests
 {
+    private static readonly NoteMcpOperationOptions RetentionLimits = new()
+    {
+        MaxIdentityRowsPerOwner = NoteMcpOperationOptions.DefaultMaxIdentityRowsPerOwner,
+        MaxCompletedResponsesPerOwner = 200,
+        ResponseRetentionDays = 30,
+    };
+
     [SkippableFact]
     public async Task LedgerMigrationRetentionAndReplayKeepIdentity()
     {
@@ -27,7 +35,7 @@ public sealed class NoteMcpOperationStoreRealDbTests
 
         var options = Options(database.ConnectionString);
         var clock = new ManualClock(new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero));
-        var store = new NoteMcpOperationStore(new PostgresNoteMcpOperationLedger(options), clock);
+        var store = Store(options, clock);
         var owner = Guid.NewGuid();
         var noteId = Guid.NewGuid();
         var calls = 0;
@@ -158,6 +166,66 @@ public sealed class NoteMcpOperationStoreRealDbTests
     }
 
     [SkippableFact]
+    public async Task LegacyCompletedRowsRemainReplayableUnderOneYearRetention()
+    {
+        await using var database = await TempMigrationDatabase.CreateAsync(
+            "test_mcp_idempotency_legacy_rows");
+        await database.MigrateAsync();
+        var options = Options(database.ConnectionString);
+        var limits = new NoteMcpOperationOptions();
+        var clock = new ManualClock(new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero));
+        var store = new NoteMcpOperationStore(
+            new PostgresNoteMcpOperationLedger(options, limits), clock, limits: limits);
+        var owner = Guid.NewGuid();
+        var noteId = Guid.NewGuid();
+        var requestId = Guid.NewGuid();
+        var calls = 0;
+
+        await RunAsync(store, owner, noteId, requestId, new { value = "legacy" }, _ =>
+        {
+            calls++;
+            return Task.FromResult(Result(owner, noteId, requestId, clock, "legacy"));
+        });
+
+        // Simulate a row written under the previous 30-day retention policy. The identity and
+        // full response body are still present in the migrated ledger.
+        var legacyCreatedAt = clock.GetUtcNow() - TimeSpan.FromDays(62);
+        var legacyCompletedAt = clock.GetUtcNow() - TimeSpan.FromDays(31);
+        await database.Db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE "note_mcp_operations"
+            SET "created_at" = {legacyCreatedAt}, "completed_at" = {legacyCompletedAt}
+            WHERE "owner_id" = {owner} AND "request_id" = {requestId}
+            """);
+
+        var replay = await RunAsync(store, owner, noteId, requestId, new { value = "legacy" },
+            _ =>
+            {
+                calls++;
+                return Task.FromResult(Result(owner, noteId, requestId, clock, "must not run"));
+            });
+        Assert.True(replay.Receipt.Replayed);
+        Assert.Equal("legacy", replay.Result);
+        Assert.Equal(1, calls);
+        var legacyRow = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == owner && x.RequestId == requestId);
+        Assert.Equal(legacyCreatedAt, legacyRow.CreatedAt);
+        Assert.NotNull(legacyRow.ResponseJson);
+
+        clock.Advance(TimeSpan.FromDays(400));
+        var status = await store.GetAsync(owner, noteId, requestId, default);
+        Assert.Equal("succeeded", status.State);
+        Assert.Contains("超过保留期", status.Receipt.Message);
+        var expired = await Assert.ThrowsAsync<NativeNoteMcpOperationException>(() =>
+            RunAsync(store, owner, noteId, requestId, new { value = "legacy" }, _ =>
+            {
+                calls++;
+                return Task.FromResult(Result(owner, noteId, requestId, clock, "must not run"));
+            }));
+        Assert.Equal(40901, expired.ErrorCode);
+        Assert.Equal(1, calls);
+    }
+
+    [SkippableFact]
     public async Task ExpiredResponseFailsClosedWithoutAnotherSuccessfulMutation()
     {
         await using var database = await TempMigrationDatabase.CreateAsync(
@@ -165,7 +233,7 @@ public sealed class NoteMcpOperationStoreRealDbTests
         await database.MigrateAsync();
         var options = Options(database.ConnectionString);
         var clock = new ManualClock(new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero));
-        var store = new NoteMcpOperationStore(new PostgresNoteMcpOperationLedger(options), clock);
+        var store = Store(options, clock);
         var owner = Guid.NewGuid();
         var noteId = Guid.NewGuid();
         var requestId = Guid.NewGuid();
@@ -208,7 +276,7 @@ public sealed class NoteMcpOperationStoreRealDbTests
         await database.MigrateAsync();
         var options = Options(database.ConnectionString);
         var clock = new ManualClock(new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero));
-        var store = new NoteMcpOperationStore(new PostgresNoteMcpOperationLedger(options), clock);
+        var store = Store(options, clock);
         var owner = Guid.NewGuid();
         var noteId = Guid.NewGuid();
         var oldRequestId = Guid.NewGuid();
@@ -258,8 +326,7 @@ public sealed class NoteMcpOperationStoreRealDbTests
         await database.MigrateAsync();
         var options = Options(database.ConnectionString);
         var clock = new ManualClock(new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero));
-        var store = new NoteMcpOperationStore(new PostgresNoteMcpOperationLedger(options), clock,
-            maxIdentityRowsPerOwner: 2);
+        var store = Store(options, clock, maxIdentityRowsPerOwner: 2);
         var owner = Guid.NewGuid();
         var noteId = Guid.NewGuid();
         var completedId = Guid.NewGuid();
@@ -327,8 +394,7 @@ public sealed class NoteMcpOperationStoreRealDbTests
 
         async Task<string> AttemptAsync(Guid requestId, int index)
         {
-            var store = new NoteMcpOperationStore(new PostgresNoteMcpOperationLedger(options),
-                clock, maxIdentityRowsPerOwner: 3);
+            var store = Store(options, clock, maxIdentityRowsPerOwner: 3);
             try
             {
                 await RunAsync(store, owner, noteId, requestId, new { value = index }, _ =>
@@ -363,7 +429,7 @@ public sealed class NoteMcpOperationStoreRealDbTests
         var owner = Guid.NewGuid();
         var noteId = Guid.NewGuid();
         var requestId = Guid.NewGuid();
-        var writer = new NoteMcpOperationStore(new PostgresNoteMcpOperationLedger(options), clock);
+        var writer = Store(options, clock);
 
         await RunAsync(writer, owner, noteId, requestId, new { value = 1 }, _ =>
             Task.FromResult(Result(owner, noteId, requestId, clock, "original")));
@@ -374,7 +440,8 @@ public sealed class NoteMcpOperationStoreRealDbTests
         await database.Db.SaveChangesAsync();
 
         var reader = new NoteMcpOperationStore(
-            new PurgeFailingLedger(new PostgresNoteMcpOperationLedger(options)), clock);
+            new PurgeFailingLedger(new PostgresNoteMcpOperationLedger(options, RetentionLimits)),
+            clock, limits: RetentionLimits);
         var status = await reader.GetAsync(owner, noteId, requestId, default);
 
         Assert.Equal("succeeded", status.State);
@@ -400,10 +467,8 @@ public sealed class NoteMcpOperationStoreRealDbTests
         var calls = 0;
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var firstStore = new NoteMcpOperationStore(
-            new PostgresNoteMcpOperationLedger(options), clock);
-        var secondStore = new NoteMcpOperationStore(
-            new PostgresNoteMcpOperationLedger(options), clock);
+        var firstStore = Store(options, clock);
+        var secondStore = Store(options, clock);
 
         var first = RunAsync(firstStore, owner, noteId, requestId, new { value = 1 }, async _ =>
         {
@@ -428,8 +493,7 @@ public sealed class NoteMcpOperationStoreRealDbTests
         Assert.Equal("first", completed.Result);
         Assert.Equal(1, calls);
 
-        var restarted = new NoteMcpOperationStore(
-            new PostgresNoteMcpOperationLedger(options), clock);
+        var restarted = Store(options, clock);
         var replay = await RunAsync(restarted, owner, noteId, requestId, new { value = 1 }, _ =>
         {
             Interlocked.Increment(ref calls);
@@ -465,9 +529,11 @@ public sealed class NoteMcpOperationStoreRealDbTests
         var calls = 0;
         var insertBarrier = new InsertBarrier(2);
         var firstStore = new NoteMcpOperationStore(
-            new InsertBarrierLedger(new PostgresNoteMcpOperationLedger(options), insertBarrier), clock);
+            new InsertBarrierLedger(new PostgresNoteMcpOperationLedger(options, RetentionLimits),
+                insertBarrier), clock, limits: RetentionLimits);
         var secondStore = new NoteMcpOperationStore(
-            new InsertBarrierLedger(new PostgresNoteMcpOperationLedger(options), insertBarrier), clock);
+            new InsertBarrierLedger(new PostgresNoteMcpOperationLedger(options, RetentionLimits),
+                insertBarrier), clock, limits: RetentionLimits);
 
         async Task<(NativeNoteMcpOperationResultDto<string>? Result,
             NativeNoteMcpOperationException? Error)> CaptureAsync(
@@ -501,6 +567,216 @@ public sealed class NoteMcpOperationStoreRealDbTests
             .CountAsync(x => x.OwnerId == owner && x.RequestId == requestId));
     }
 
+    [SkippableFact]
+    public async Task FiftyThousandRetainedResponsesFoldOldestAndStillAcceptNewWrite()
+    {
+        await using var database = await TempMigrationDatabase.CreateAsync(
+            "test_mcp_idempotency_fold_50k");
+        await database.MigrateAsync();
+        var options = Options(database.ConnectionString);
+        var limits = new NoteMcpOperationOptions();
+        var clock = new ManualClock(new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero));
+        var owner = Guid.NewGuid();
+        var noteId = Guid.NewGuid();
+        var firstRequestId = Guid.NewGuid();
+        var calls = 0;
+        var store = new NoteMcpOperationStore(
+            new PostgresNoteMcpOperationLedger(options, limits), clock, limits: limits);
+
+        await RunAsync(store, owner, noteId, firstRequestId, new { value = 0 }, _ =>
+        {
+            calls++;
+            return Task.FromResult(Result(owner, noteId, firstRequestId, clock, "first"));
+        });
+        var firstBefore = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == owner && x.RequestId == firstRequestId);
+        var firstCreatedAt = firstBefore.CreatedAt;
+        await SeedOperationsAsync(database, owner, noteId, 49_999, retained: true,
+            clock.GetUtcNow() + TimeSpan.FromDays(30));
+        Assert.Equal(50_000, await database.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == owner));
+        Assert.Equal(50_000, await database.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == owner && x.ResponseJson != null));
+
+        var newRequestId = Guid.NewGuid();
+        var accepted = await RunAsync(store, owner, noteId, newRequestId,
+            new { value = "new" }, _ =>
+            {
+                calls++;
+                return Task.FromResult(Result(owner, noteId, newRequestId, clock, "new"));
+            });
+        Assert.Equal("new", accepted.Result);
+        Assert.Equal(2, calls);
+        Assert.Equal(50_001, await database.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == owner));
+        Assert.True(await database.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == owner && x.ResponseJson != null) <= 50_000);
+
+        var folded = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == owner && x.RequestId == firstRequestId);
+        Assert.Equal("completed", folded.State);
+        Assert.Null(folded.ResponseJson);
+        Assert.NotNull(folded.ResponsePurgedAt);
+        Assert.Equal(firstCreatedAt, folded.CreatedAt);
+        Assert.False(string.IsNullOrWhiteSpace(folded.Fingerprint));
+
+        var replay = await Assert.ThrowsAsync<NativeNoteMcpOperationException>(() =>
+            RunAsync(store, owner, noteId, firstRequestId, new { value = 0 }, _ =>
+            {
+                calls++;
+                return Task.FromResult(Result(owner, noteId, firstRequestId, clock,
+                    "must not run"));
+            }));
+        Assert.Equal(40901, replay.ErrorCode);
+        Assert.Equal("applied", replay.Receipt.Status);
+        Assert.Contains("不再保留", replay.Message);
+        Assert.Equal(2, calls);
+
+        var status = await store.GetAsync(owner, noteId, firstRequestId, default);
+        Assert.Equal("succeeded", status.State);
+        Assert.Equal("applied", status.Receipt.Status);
+        Assert.Contains("不再保留", status.Receipt.Message);
+    }
+
+    [SkippableFact]
+    public async Task TwoHundredThousandIdentitiesKeepReplayAndRejectOnlyNewIdentity()
+    {
+        await using var database = await TempMigrationDatabase.CreateAsync(
+            "test_mcp_idempotency_identity_200k");
+        await database.MigrateAsync();
+        var options = Options(database.ConnectionString);
+        var limits = new NoteMcpOperationOptions();
+        var clock = new ManualClock(new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero));
+        var owner = Guid.NewGuid();
+        var noteId = Guid.NewGuid();
+        var existingRequestId = Guid.NewGuid();
+        var calls = 0;
+        var store = new NoteMcpOperationStore(
+            new PostgresNoteMcpOperationLedger(options, limits), clock, limits: limits);
+
+        await RunAsync(store, owner, noteId, existingRequestId, new { value = "existing" }, _ =>
+        {
+            calls++;
+            return Task.FromResult(Result(owner, noteId, existingRequestId, clock, "existing"));
+        });
+        var existingBefore = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == owner && x.RequestId == existingRequestId);
+        var existingFirstWriteAt = existingBefore.CreatedAt;
+        await SeedOperationsAsync(database, owner, noteId, 199_998, retained: false,
+            clock.GetUtcNow());
+        Assert.Equal(199_999, await database.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == owner));
+
+        var lastSlotRequestId = Guid.NewGuid();
+        var lastSlot = await RunAsync(store, owner, noteId, lastSlotRequestId,
+            new { value = "last-slot" }, _ =>
+            {
+                calls++;
+                return Task.FromResult(Result(owner, noteId, lastSlotRequestId, clock,
+                    "last-slot"));
+            });
+        Assert.Equal("last-slot", lastSlot.Result);
+        Assert.Equal(2, calls);
+        Assert.Equal(200_000, await database.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == owner));
+
+        var replay = await RunAsync(store, owner, noteId, existingRequestId,
+            new { value = "existing" }, _ =>
+            {
+                calls++;
+                return Task.FromResult(Result(owner, noteId, existingRequestId, clock,
+                    "must not run"));
+            });
+        Assert.True(replay.Receipt.Replayed);
+        Assert.Equal("existing", replay.Result);
+        Assert.Equal(2, calls);
+        var existingAfter = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == owner && x.RequestId == existingRequestId);
+        Assert.Equal(existingFirstWriteAt, existingAfter.CreatedAt);
+        Assert.NotNull(existingAfter.Fingerprint);
+
+        var rejectedRequestId = Guid.NewGuid();
+        var rejected = await Assert.ThrowsAsync<DomainException>(() =>
+            RunAsync(store, owner, noteId, rejectedRequestId, new { value = "too-many" }, _ =>
+            {
+                calls++;
+                return Task.FromResult(Result(owner, noteId, rejectedRequestId, clock,
+                    "must not run"));
+            }));
+        Assert.Equal(40901, rejected.ErrorCode);
+        Assert.Contains("容量上限", rejected.Message);
+        Assert.Equal(2, calls);
+        Assert.Equal(200_000, await database.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == owner));
+        Assert.False(await database.Db.NoteMcpOperations.AsNoTracking()
+            .AnyAsync(x => x.OwnerId == owner && x.RequestId == rejectedRequestId));
+    }
+
+    [SkippableFact]
+    public async Task TwoHundredThousandCapacityIsAtomicAcrossConcurrentInstances()
+    {
+        await using var database = await TempMigrationDatabase.CreateAsync(
+            "test_mcp_idempotency_identity_200k_atomic");
+        await database.MigrateAsync();
+        var options = Options(database.ConnectionString);
+        var limits = new NoteMcpOperationOptions();
+        var clock = new ManualClock(new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero));
+        var owner = Guid.NewGuid();
+        var noteId = Guid.NewGuid();
+        var calls = 0;
+        var firstRequestId = Guid.NewGuid();
+        var secondRequestId = Guid.NewGuid();
+
+        await SeedOperationsAsync(database, owner, noteId, 199_999, retained: false,
+            clock.GetUtcNow());
+
+        async Task<string> AttemptAsync(Guid requestId, string value)
+        {
+            var store = new NoteMcpOperationStore(
+                new PostgresNoteMcpOperationLedger(options, limits), clock, limits: limits);
+            try
+            {
+                await RunAsync(store, owner, noteId, requestId, new { value }, _ =>
+                {
+                    Interlocked.Increment(ref calls);
+                    return Task.FromResult(Result(owner, noteId, requestId, clock, value));
+                });
+                return "inserted";
+            }
+            catch (DomainException error) when (error.ErrorCode == 40901)
+            {
+                return "capacity";
+            }
+        }
+
+        var outcomes = await Task.WhenAll(
+            AttemptAsync(firstRequestId, "first"),
+            AttemptAsync(secondRequestId, "second"));
+        Assert.Equal(1, outcomes.Count(item => item == "inserted"));
+        Assert.Equal(1, outcomes.Count(item => item == "capacity"));
+        Assert.Equal(1, calls);
+        Assert.Equal(200_000, await database.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == owner));
+    }
+
+    private static async Task SeedOperationsAsync(TempMigrationDatabase database, Guid owner,
+        Guid noteId, int count, bool retained, DateTimeOffset anchor)
+    {
+        var responseJson = retained ? "{}" : null;
+        await database.Db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "note_mcp_operations"
+                ("owner_id", "request_id", "note_id", "operation", "operation_id",
+                 "fingerprint", "state", "response_json", "created_at", "completed_at")
+            SELECT {owner},
+                   ('00000000-0000-4000-8000-' || lpad(i::text, 12, '0'))::uuid,
+                   {noteId}, 'seed_operation', 'nop_seed', repeat('a', 64),
+                   'completed', {responseJson}::text,
+                   {anchor} - make_interval(secs => i),
+                   {anchor} - make_interval(secs => i)
+            FROM generate_series(1, {count}) AS i
+            """);
+    }
+
     private sealed class InsertBarrier(int participants)
     {
         private readonly TaskCompletionSource _released = new(
@@ -518,7 +794,7 @@ public sealed class NoteMcpOperationStoreRealDbTests
     private sealed class InsertBarrierLedger(INoteMcpOperationLedger inner,
         InsertBarrier barrier) : INoteMcpOperationLedger
     {
-        public async Task<NoteMcpOperationClaim> TryInsertAsync(NoteMcpOperationRow row,
+        public async Task<NoteMcpOperationClaimResult> TryInsertAsync(NoteMcpOperationRow row,
             int maxIdentityRowsPerOwner, CancellationToken ct)
         {
             await barrier.WaitAsync(ct);
@@ -528,7 +804,8 @@ public sealed class NoteMcpOperationStoreRealDbTests
         public Task<NoteMcpOperationRow?> FindAsync(Guid owner, Guid requestId,
             CancellationToken ct) => inner.FindAsync(owner, requestId, ct);
 
-        public Task<bool> CompleteAsync(Guid owner, Guid requestId, string responseJson,
+        public Task<NoteMcpOperationCompletionResult> CompleteAsync(Guid owner, Guid requestId,
+            string responseJson,
             string receiptStatus, Guid? revision, string message, DateTimeOffset completedAt,
             CancellationToken ct) => inner.CompleteAsync(owner, requestId, responseJson,
             receiptStatus, revision, message, completedAt, ct);
@@ -537,7 +814,8 @@ public sealed class NoteMcpOperationStoreRealDbTests
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
             => inner.FailAsync(owner, requestId, state, errorCode, errorMessage, completedAt, ct);
 
-        public Task PurgeResponsesAsync(Guid owner, DateTimeOffset now, CancellationToken ct)
+        public Task<NoteMcpOperationPurgeResult> PurgeResponsesAsync(Guid owner,
+            DateTimeOffset now, CancellationToken ct)
             => inner.PurgeResponsesAsync(owner, now, ct);
 
         public Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now,
@@ -547,14 +825,15 @@ public sealed class NoteMcpOperationStoreRealDbTests
     private sealed class PurgeFailingLedger(INoteMcpOperationLedger inner)
         : INoteMcpOperationLedger
     {
-        public Task<NoteMcpOperationClaim> TryInsertAsync(NoteMcpOperationRow row,
+        public Task<NoteMcpOperationClaimResult> TryInsertAsync(NoteMcpOperationRow row,
             int maxIdentityRowsPerOwner, CancellationToken ct)
             => inner.TryInsertAsync(row, maxIdentityRowsPerOwner, ct);
 
         public Task<NoteMcpOperationRow?> FindAsync(Guid owner, Guid requestId,
             CancellationToken ct) => inner.FindAsync(owner, requestId, ct);
 
-        public Task<bool> CompleteAsync(Guid owner, Guid requestId, string responseJson,
+        public Task<NoteMcpOperationCompletionResult> CompleteAsync(Guid owner, Guid requestId,
+            string responseJson,
             string receiptStatus, Guid? revision, string message, DateTimeOffset completedAt,
             CancellationToken ct) => inner.CompleteAsync(owner, requestId, responseJson,
             receiptStatus, revision, message, completedAt, ct);
@@ -563,12 +842,18 @@ public sealed class NoteMcpOperationStoreRealDbTests
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
             => inner.FailAsync(owner, requestId, state, errorCode, errorMessage, completedAt, ct);
 
-        public Task PurgeResponsesAsync(Guid owner, DateTimeOffset now, CancellationToken ct)
+        public Task<NoteMcpOperationPurgeResult> PurgeResponsesAsync(Guid owner,
+            DateTimeOffset now, CancellationToken ct)
             => throw new InvalidOperationException("synthetic purge failure");
 
         public Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now,
             CancellationToken ct) => throw new InvalidOperationException("synthetic purge failure");
     }
+
+    private static NoteMcpOperationStore Store(DbContextOptions<PimDbContext> options,
+        TimeProvider clock, int? maxIdentityRowsPerOwner = null)
+        => new(new PostgresNoteMcpOperationLedger(options, RetentionLimits), clock,
+            maxIdentityRowsPerOwner: maxIdentityRowsPerOwner, limits: RetentionLimits);
 
     private static DbContextOptions<PimDbContext> Options(string connectionString)
         => new DbContextOptionsBuilder<PimDbContext>().UseNpgsql(connectionString).Options;
