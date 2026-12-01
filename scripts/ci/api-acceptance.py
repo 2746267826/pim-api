@@ -487,12 +487,15 @@ def list_notes_page(token, offset, limit):
     return status, data_of(payload) or {}
 
 
-def search_notes(token, q, match="all", sort=None, page=1, page_size=50, scope="note"):
+def search_notes(token, q, match="all", sort=None, page=1, page_size=50, scope="note",
+                 note_fields=None):
     params = {"q": q, "scope": scope, "page": page, "pageSize": page_size}
     if match:
         params["match"] = match
     if sort:
         params["sort"] = sort
+    if note_fields is not None:
+        params["noteFields"] = note_fields
     status, payload, headers = call_full(
         "GET", "/api/v1/search?" + urllib.parse.urlencode(params), token=token)
     return status, data_of(payload) or {}, headers
@@ -1452,10 +1455,34 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
           == {"甲·正文定位", "甲·材料定位"},
           f"titles={titles_of(result_any.get('items'))}")
 
-    gap("A04-02 取消某个内容范围后在其余范围重判",
-        "可在标题/正文/转写/总结/概览/标签中取消一个范围并重判（A04 L308-310）",
-        "当前 /api/v1/search 的 scope 仅是领域（note/task/event），没有内容范围参数；"
-        "Web 搜索页也只有领域筛选，无六类内容范围控件")
+    scope_cases = EVIDENCE["searchFieldScopes"] = []
+    scope_query = "总结词Q4 标签词Q6"
+    field_terms = {"summary": "总结词Q4", "tags": "标签词Q6"}
+    for fields, echoed, mode, expected in (
+            ("tags,summary", "summary,tags", "all", ["summary", "tags"]),
+            ("summary", "summary", "all", []),
+            ("summary", "summary", "any", ["summary"]),
+            ("", "", "any", [])):
+        status, scoped, _ = search_notes(admin_token, scope_query, match=mode, note_fields=fields)
+        scoped_items = scoped.get("items") or []
+        locations = scoped_items[0].get("fieldLocations") or [] if scoped_items else []
+        note_ids = [item.get("id") for item in scoped_items]
+        receipt = {"query": scope_query, "noteFields": fields, "returnedFields": scoped.get("noteFields"),
+                   "match": mode, "status": status, "noteIds": note_ids, "fieldLocations": locations}
+        scope_cases.append(receipt)
+        check(f"A04-02 范围 {fields or '（空）'} / {mode} 按所选来源重判",
+              status == 200 and scoped.get("noteFields") == echoed
+              and note_ids == ([str(n2)] if expected else [])
+              and sorted(location.get("field") for location in locations) == expected
+              and all(field_terms[location["field"]] in (location.get("excerpt") or "")
+                      for location in locations), compact(receipt))
+
+    status, invalid_scope = call(
+        "GET", "/api/v1/search?q=Q4&scope=note&noteFields=unknown", token=admin_token)
+    invalid_code = invalid_scope.get("code") if isinstance(invalid_scope, dict) else None
+    scope_cases.append({"noteFields": "unknown", "status": status, "code": invalid_code})
+    check("A04-02 未知内容范围返回 400/40001", status == 400 and invalid_code == 40001,
+          f"status={status} code={invalid_code}")
 
     status, result, _ = search_notes(admin_token, "梯度", sort="recent_created")
     created_order = titles_of(result.get("items"))
