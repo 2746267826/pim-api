@@ -155,6 +155,39 @@ public sealed class SearchProviderTests : IDisposable
         var generated = await derivedStore.GetArtifactAsync(owner, recordArtifact.ArtifactId, default);
         await derivedStore.SelectHeadAsync(owner, recordArtifact.ArtifactId,
             new Pim.Core.Notes.SelectNoteDerivedVersionRequest(generated.HeadRevision, recordVersion), default);
+        var taskId = Guid.NewGuid();
+        var version = await materials.GetAsync(owner, ownNote.VersionId);
+        var task = await asrStore.CreateAsync(owner,
+            new Pim.Core.Notes.StartNoteAsrRequest(taskId, owner, ownNote.VersionId, null, "auto"),
+            version,
+            [
+                new NoteAsrStep
+                {
+                    Index = 0,
+                    RecordingId = Guid.NewGuid(),
+                    RecordingSegment = 1,
+                    ChunkIndex = 1,
+                    FileIndex = 2,
+                    Path = "recordings/transcript.wav",
+                    Sha256 = new string('a', 64),
+                    Samples = 16_000,
+                    Attempts = [new NoteAsrAttempt()]
+                }
+            ], default);
+        var logId = Guid.NewGuid();
+        db.AiRequestLogs.Add(new AiRequestLogEntity
+        {
+            Id = logId,
+            UserId = owner,
+            Module = "notes",
+            Purpose = "ai.asr-call",
+            SourceObjectType = "native-note-asr-task",
+            SourceObjectId = taskId.ToString("D"),
+            ClientRequestId = task.Steps[0].Current.RequestId,
+            Status = "succeeded",
+            ResponseText = "课堂转写文字",
+            Provider = "local"
+        });
         db.NoteAsrSegmentEvidence.Add(new NoteAsrSegmentEvidenceEntity
         {
             OwnerId = owner,
@@ -163,10 +196,15 @@ public sealed class SearchProviderTests : IDisposable
             AttemptId = Guid.NewGuid(),
             Route = "local",
             SourceSha256 = new string('a', 64),
-            ResultText = "课堂转写文字",
+            ResultText = "未受理的转写证据",
             ResultSha256 = new string('b', 64)
         });
         await db.SaveChangesAsync();
+        await asrStore.UpdateAsync(owner, taskId, state =>
+        {
+            state.Steps[0].Current.Status = "Succeeded";
+            state.Steps[0].Current.LogId = logId;
+        }, default);
         var provider = new NoteSearchProvider(db, new FixedCurrentUserService(owner),
             materials, derivedStore, asrStore, NullLogger<NoteSearchProvider>.Instance);
 
@@ -183,7 +221,15 @@ public sealed class SearchProviderTests : IDisposable
 
         var transcript = await provider.SearchAsync(
             new SearchProviderQuery("课堂转写", ["课堂转写"], SearchMatchMode.All), default);
-        Assert.Contains("转写", Assert.Single(transcript.Items).MatchedFields!);
+        var transcriptHit = Assert.Single(transcript.Items);
+        Assert.Contains("转写", transcriptHit.MatchedFields!);
+        var transcriptLocation = Assert.Single(transcriptHit.FieldLocations!);
+        Assert.Equal(taskId, transcriptLocation.TaskId);
+        Assert.Equal(ownNote.VersionId, transcriptLocation.VersionId);
+        Assert.Equal(0, transcriptLocation.SegmentIndex);
+        var unaccepted = await provider.SearchAsync(
+            new SearchProviderQuery("未受理的转写证据", ["未受理的转写证据"], SearchMatchMode.All), default);
+        Assert.Empty(unaccepted.Items);
 
         var summary = await provider.SearchAsync(
             new SearchProviderQuery("总结检索词", ["总结检索词"], SearchMatchMode.All), default);

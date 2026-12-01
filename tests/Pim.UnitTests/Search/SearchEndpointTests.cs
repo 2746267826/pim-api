@@ -353,8 +353,8 @@ public sealed class SearchEndpointTests
         Assert.Equal(HttpStatusCode.OK, selected.StatusCode);
         var selectedData = await ReadDataAsync(selected);
         Assert.Equal("title,body", selectedData.GetProperty("noteFields").GetString());
-        Assert.Equal(new[] { "title", "body" },
-            note.LastQuery!.NoteFields!.OrderBy(field => field).ToArray());
+        Assert.Equal(new[] { "body", "title" },
+            note.LastQuery!.NoteFields!.Order(StringComparer.Ordinal).ToArray());
         Assert.Contains(selectedData.GetProperty("items").EnumerateArray(),
             item => item.GetProperty("domain").GetString() == "task");
 

@@ -35,7 +35,7 @@ public sealed class GlobalSearchEndToEndTests : IDisposable
         using var client = AuthRegistrationTestHost.Authed(factory, session.AccessToken);
         var note = await CreateNoteAsync(factory, session.UserId, "研究方法笔记", "课堂材料正文");
         await SeedCalendarObjectsAsync(factory, session.UserId);
-        await CreateNoteAsync(factory, other.UserId, "研究方法他人笔记", "他人正文");
+        var otherNote = await CreateNoteAsync(factory, other.UserId, "研究方法他人笔记", "他人正文");
         await SeedCalendarObjectsAsync(factory, other.UserId);
 
         using var response = await client.GetAsync(
@@ -63,11 +63,16 @@ public sealed class GlobalSearchEndToEndTests : IDisposable
             Assert.Equal("server", item.GetProperty("sourceState").GetString());
             Assert.NotEmpty(item.GetProperty("matchedFields").EnumerateArray());
         });
-        Assert.Contains(items, item =>
-            item.GetProperty("url").GetString() == $"/native-notes?note={note.NoteId:D}");
+        var noteResult = Assert.Single(items, item =>
+            item.GetProperty("domain").GetString() == "note");
+        Assert.Equal($"/native-notes?note={note.NoteId:D}", noteResult.GetProperty("url").GetString());
+        var titleLocation = Assert.Single(noteResult.GetProperty("fieldLocations").EnumerateArray(),
+            location => location.GetProperty("field").GetString() == "title");
+        Assert.Equal(note.VersionId, titleLocation.GetProperty("versionId").GetGuid());
 
         var body = await response.Content.ReadAsStringAsync();
-        Assert.False(body.Contains(note.VersionId.ToString("D"), StringComparison.OrdinalIgnoreCase));
+        Assert.False(body.Contains(otherNote.NoteId.ToString("D"), StringComparison.OrdinalIgnoreCase));
+        Assert.False(body.Contains(otherNote.VersionId.ToString("D"), StringComparison.OrdinalIgnoreCase));
         Assert.False(body.Contains("inputJson", StringComparison.OrdinalIgnoreCase));
         Assert.False(body.Contains("manifestJson", StringComparison.OrdinalIgnoreCase));
         Assert.False(body.Contains("storagePath", StringComparison.OrdinalIgnoreCase));
