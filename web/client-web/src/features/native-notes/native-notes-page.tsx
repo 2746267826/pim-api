@@ -372,6 +372,13 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     return result
   }, [conflictMaterialQueries, conflictVersions])
   const pendingSearchTarget = noteSearchTarget?.sourcePending === true
+  // The list stacks above the editor below the xl breakpoint, and the version
+  // panel grows when its queries settle. Revealing a search hit before those
+  // settle would leave it clipped once the surrounding content moves.
+  const editorSurroundingLayoutReady = !sources.isPending &&
+    !selectedCurrent.isPending &&
+    !selectedVersions.isPending &&
+    conflictMaterialQueries.every((query) => !query.isPending)
   useEffect(() => {
     if (!pendingSearchTarget || !selectedNoteId) return
     let cancelled = false
@@ -1137,7 +1144,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                 <Button size="sm" variant="secondary" loading={selectedCurrent.isFetching} onClick={() => void selectedCurrent.refetch()}>就地重试</Button>
               </Card>
               : <NoteEditorPane
-                key={seed ? `seed/${seed.noteId}` : `note/${selectedNoteId}/${selectedVersionId || editorVersionId || 'pending'}`}
+                key={seed
+                  ? `seed/${seed.noteId}`
+                  : `note/${selectedNoteId}/${selectedVersionId || 'current'}`}
                 ownerId={ownerId}
                 serverBinding={serverBinding}
                 api={requestApi}
@@ -1145,6 +1154,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                 versionId={seed ? undefined : editorVersionId || undefined}
                 seed={seed ?? undefined}
                 searchTarget={noteSearchTarget}
+                surroundingLayoutReady={editorSurroundingLayoutReady}
                 onSearchTargetStatus={setSearchTargetStatus}
                 onDirtyChange={updateEditorDirty}
                 onSaved={(upload) => void saved(upload)}

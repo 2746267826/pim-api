@@ -824,6 +824,19 @@ async function waitForNoteTarget(page, expected) {
   }
 }
 
+/**
+ * The editor sits below the note list on narrow screens and below a version
+ * panel that fills in after mount. Wait for both chrome reads to settle before
+ * measuring the reading anchor, otherwise a later loader is indistinguishable
+ * from a product scroll jump.
+ */
+async function waitForNoteChrome(page, timeout = 25_000) {
+  await page.waitForFunction(() =>
+    !document.querySelector('[aria-label="正在读取笔记库"]'), null, { timeout })
+  await page.getByRole('list', { name: '版本历史列表' })
+    .waitFor({ state: 'visible', timeout }).catch(() => undefined)
+}
+
 async function waitForInViewport(page, locator, timeout = 15_000) {
   await locator.waitFor({ state: 'visible', timeout })
   const element = await locator.elementHandle({ timeout })
@@ -849,11 +862,22 @@ async function waitForStableBox(page, locator, timeout = 15_000) {
           && scroller.scrollHeight > scroller.clientHeight + 1) break
         scroller = scroller.parentElement
       }
+      const scrollerRect = scroller?.getBoundingClientRect()
+      const containerTop = scroller && scrollerRect
+        ? rect.top - scrollerRect.top - scroller.clientTop
+        : rect.top
+      const containerLeft = scroller && scrollerRect
+        ? rect.left - scrollerRect.left - scroller.clientLeft
+        : rect.left
       return {
         x: rect.x,
         y: rect.y,
         width: rect.width,
         height: rect.height,
+        containerX: containerLeft,
+        containerY: containerTop,
+        containerWidth: scroller?.clientWidth ?? window.innerWidth,
+        containerHeight: scroller?.clientHeight ?? window.innerHeight,
         scrollContainer: scroller
           ? `${scroller.tagName.toLowerCase()}.${String(scroller.className).split(/\s+/)[0] ?? ''}`
           : 'window',
@@ -867,9 +891,14 @@ async function waitForStableBox(page, locator, timeout = 15_000) {
     const visible = box.width > 0 && box.height > 0
       && box.x >= -1 && box.x + box.width <= box.viewportWidth + 1
       && box.y >= -1 && box.y + box.height <= box.viewportHeight + 1
-    if (visible && previous
+    const insideContainer = box.width > 0 && box.height > 0
+      && box.containerX >= -1 && box.containerX + box.width <= box.containerWidth + 1
+      && box.containerY >= -1 && box.containerY + box.height <= box.containerHeight + 1
+    if (visible && insideContainer && previous
       && Math.abs(box.x - previous.x) <= 1
       && Math.abs(box.y - previous.y) <= 1
+      && Math.abs(box.containerX - previous.containerX) <= 1
+      && Math.abs(box.containerY - previous.containerY) <= 1
       && box.scrollContainer === previous.scrollContainer
       && Math.abs(box.scrollContainerTop - previous.scrollContainerTop) <= 1
       && Math.abs(box.scrollY - previous.scrollY) <= 1) {
@@ -877,7 +906,7 @@ async function waitForStableBox(page, locator, timeout = 15_000) {
     } else {
       stableSamples = 0
     }
-    if (visible && stableSamples >= 4) return box
+    if (visible && insideContainer && stableSamples >= 4) return box
     previous = box
     await page.waitForTimeout(120)
   }
@@ -1631,12 +1660,16 @@ async function verifyNarrowViewport(token) {
     await card.click()
     await page.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
     await waitForNoteTarget(page, 'found')
+    await waitForNoteChrome(page)
     await page.waitForTimeout(400)
     const body = page.getByLabel('正文块 1')
     const bodyBox = await waitForStableBox(page, body)
     assert.ok(bodyBox.x >= -1 && bodyBox.x + bodyBox.width <= viewport.width + 1
       && bodyBox.y >= 0 && bodyBox.y + bodyBox.height <= viewport.height + 1,
       `窄屏正文命中应完整进入视口：${JSON.stringify(bodyBox)}`)
+    assert.ok(bodyBox.containerY >= 0
+      && bodyBox.containerY + bodyBox.height <= bodyBox.containerHeight + 1,
+      `窄屏正文命中应完整进入真实滚动容器：${JSON.stringify(bodyBox)}`)
     const marked = await page.locator('[data-search-highlight-term]').allTextContents()
     assert.ok(marked.includes(term), `窄屏可见高亮应包含查询词：${JSON.stringify(marked)}`)
     await page.screenshot({ path: resolve(out, '21-narrow-scope-hit.png'), fullPage: true })
@@ -2263,7 +2296,9 @@ async function verifyReadingContinuity(token) {
     await card.click()
     await page.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
     await waitForNoteTarget(page, 'found')
-    const initial = page.getByLabel('正文块 1')
+    await waitForNoteChrome(page)
+    const target = page.locator(`#native-note-block-${targetBlock}`)
+    const initial = target
     assert.ok((await initial.inputValue()).includes(term))
     // 先把命中块固定到真实滚动容器的可视锚点，再测刷新后的位置保持；
     // 点击刷新按钮也用 DOM 事件，避免 Playwright 自动把按钮滚进视口。
@@ -2304,8 +2339,8 @@ async function verifyReadingContinuity(token) {
       `内容更新后仍匹配时应刷新高亮原文：${excerpt}`)
     assert.equal(await page.getByText(v2, { exact: true }).count() > 0, true,
       '刷新后版本面板应读回新的当前版本')
-    const afterMatch = await waitForStableBox(page, page.getByLabel('正文块 1'))
-    assert.ok(Math.abs(afterMatch.y - before.y) <= 120,
+    const afterMatch = await waitForStableBox(page, target)
+    assert.ok(Math.abs(afterMatch.containerY - before.containerY) <= 120,
       `仍匹配更新不应丢失阅读位置：${JSON.stringify({ before, afterMatch })}`)
     await page.screenshot({ path: resolve(out, '25-reading-updated-highlight.png'), fullPage: true })
 
@@ -2337,10 +2372,10 @@ async function verifyReadingContinuity(token) {
     const replaced = await waitForNoteTarget(page, 'missing')
     assert.ok(replaced.text.includes('该处已更新'),
       `替换命中词后应明确提示：${replaced.text}`)
-    assert.equal(await page.getByLabel('正文块 1').inputValue(), '命中段已替换为其他内容。')
+    assert.equal(await target.inputValue(), '命中段已替换为其他内容。')
     assert.equal(await page.getByText(v3, { exact: true }).count() > 0, true)
-    const afterReplace = await waitForStableBox(page, page.getByLabel('正文块 1'))
-    assert.ok(Math.abs(afterReplace.y - before.y) <= 240,
+    const afterReplace = await waitForStableBox(page, target)
+    assert.ok(Math.abs(afterReplace.containerY - before.containerY) <= 240,
       `替换命中词后应保留阅读位置：${JSON.stringify({ before, afterReplace })}`)
     await page.screenshot({ path: resolve(out, '26-reading-replaced.png'), fullPage: true })
 
@@ -2376,8 +2411,9 @@ async function verifyReadingContinuity(token) {
     assert.equal(await page.getByLabel('正文块 1').inputValue(), contextText)
     assert.equal(await page.getByText(v4, { exact: true }).count() > 0, true)
     const afterDelete = await waitForStableBox(page, page.getByLabel('正文块 1'))
-    assert.ok(afterDelete.y >= 0 && afterDelete.y + afterDelete.height <= viewport.height + 1,
-      '删除后仍应停留在同一笔记的阅读上下文')
+    assert.ok(afterDelete.containerY >= 0
+      && afterDelete.containerY + afterDelete.height <= afterDelete.containerHeight + 1,
+      `删除后仍应停留在同一笔记的阅读上下文：${JSON.stringify(afterDelete)}`)
 
     const returned = await searchResponseMatching(
       page,
@@ -2399,18 +2435,22 @@ async function verifyReadingContinuity(token) {
       updatedStillMatches: {
         status: stillFound.status,
         excerpt,
-        before: before?.y ?? null,
-        after: afterMatch?.y ?? null,
-        beforeScrollY: before?.scrollY ?? null,
-        afterScrollY: afterMatch?.scrollY ?? null,
+        beforeContainerY: before?.containerY ?? null,
+        afterContainerY: afterMatch?.containerY ?? null,
+        beforeViewportY: before?.y ?? null,
+        afterViewportY: afterMatch?.y ?? null,
+        beforeScrollTop: before?.scrollContainerTop ?? null,
+        afterScrollTop: afterMatch?.scrollContainerTop ?? null,
       },
       replaced: {
         status: replaced.status,
         message: replaced.text,
-        before: before?.y ?? null,
-        after: afterReplace?.y ?? null,
-        beforeScrollY: before?.scrollY ?? null,
-        afterScrollY: afterReplace?.scrollY ?? null,
+        beforeContainerY: before?.containerY ?? null,
+        afterContainerY: afterReplace?.containerY ?? null,
+        beforeViewportY: before?.y ?? null,
+        afterViewportY: afterReplace?.y ?? null,
+        beforeScrollTop: before?.scrollContainerTop ?? null,
+        afterScrollTop: afterReplace?.scrollContainerTop ?? null,
       },
       deleted: { status: deleted.status, message: deleted.text },
       returnedUrl: `${returnedUrl.pathname}${returnedUrl.search}`,

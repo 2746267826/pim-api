@@ -2115,6 +2115,58 @@ describe('NativeNotesPage', () => {
     })!)).toContain('刷新失败仍在编辑器')
   })
 
+  it('keeps the reading editor mounted while a newer current version loads', async () => {
+    const nextVersionId = '55555555-5555-4555-8555-555555555555'
+    const nextInput = JSON.parse(inputJson) as {
+      id: string
+      note: { revision: number; blocks: Array<{ id: string; text: string }> }
+    }
+    nextInput.id = nextVersionId
+    nextInput.note.revision = 1
+    nextInput.note.blocks[0].text = '# 第一课\n\n保留原文。版本已更新。'
+    const nextManifest = JSON.parse(material.manifestJson) as { versionId: string; revision: number }
+    nextManifest.versionId = nextVersionId
+    nextManifest.revision = 1
+    const nextMaterial: NoteMaterialVersion = {
+      ...material,
+      inputJson: JSON.stringify(nextInput),
+      manifestJson: JSON.stringify(nextManifest),
+      upload: {
+        ...material.upload,
+        versionId: nextVersionId,
+        baseVersionId: versionId,
+        currentVersionId: nextVersionId,
+      },
+    }
+    let resolveNextMaterial!: (value: NoteMaterialVersion) => void
+
+    page(`/native-notes?note=${noteId}`)
+    expect(await screen.findByLabelText('笔记标题')).toBeTruthy()
+    expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value)
+      .toContain('保留原文')
+
+    nativeApi.current.mockResolvedValue(nextMaterial)
+    nativeApi.versions.mockResolvedValue([nextMaterial.upload, material.upload])
+    nativeApi.version.mockImplementation((id: string) =>
+      id === nextVersionId
+        ? new Promise<NoteMaterialVersion>((resolve) => { resolveNextMaterial = resolve })
+        : Promise.resolve(material))
+
+    await userEvent.click(screen.getByRole('button', { name: '刷新版本历史' }))
+    await waitFor(() => expect(nativeApi.version).toHaveBeenCalledWith(nextVersionId, expect.any(AbortSignal)))
+
+    // The old reader stays mounted while the new version is in flight; a
+    // skeleton here would collapse the page and lose the scroll anchor.
+    expect(screen.queryByText('正在核对固定材料、正文块和图片原字节…')).toBeNull()
+    expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value)
+      .toContain('保留原文')
+
+    resolveNextMaterial(nextMaterial)
+    await waitFor(() => expect(
+      (screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value,
+    ).toContain('版本已更新'))
+  })
+
   it('does not silently replace a local draft whose base version is older than the server', async () => {
     saveNoteDraft({
       ownerId: authState.userId,

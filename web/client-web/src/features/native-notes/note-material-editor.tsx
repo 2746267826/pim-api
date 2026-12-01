@@ -4,6 +4,7 @@ import { Camera, Download, ImagePlus, PenLine, Plus, RotateCcw, Save, Trash2 } f
 import { Button, Card, InlineAlert, Input, Label, PageHeader, Skeleton, StatusBadge, Textarea } from '@/components/ui'
 import { formatTime } from '@/lib/datetime'
 import { ApiError } from '@/api/client'
+import { revealInScrollContainer } from '@/lib/scroll-container'
 import {
   buildMaterialBundle,
   createMaterialId,
@@ -75,6 +76,12 @@ export interface NoteEditorPaneProps {
   versionId?: string
   seed?: NoteEditorSeed
   searchTarget?: NoteSearchTarget | null
+  /**
+   * False while the note list or version panel above the editor is still
+   * loading. Revealing a search hit before that layout settles makes the
+   * target move out of view again when those panels grow.
+   */
+  surroundingLayoutReady?: boolean
   onSearchTargetStatus?: (status: NoteSearchTargetStatus) => void
   onDirtyChange?: (dirty: boolean) => void
   onSaved: (upload: NoteMaterialUpload) => void
@@ -100,6 +107,7 @@ interface LoadedEditorProps {
   sourceInputJson?: string
   legacyNotice?: string
   searchTarget?: NoteSearchTarget | null
+  surroundingLayoutReady?: boolean
   onSearchTargetStatus?: (status: NoteSearchTargetStatus) => void
   serverBinding: string
   api: NativeNotesClient
@@ -144,6 +152,7 @@ export function NoteEditorPane({
   versionId,
   seed,
   searchTarget,
+  surroundingLayoutReady = true,
   onSearchTargetStatus,
   onDirtyChange,
   onSaved,
@@ -262,6 +271,7 @@ export function NoteEditorPane({
       isCurrent
       legacyNotice={seed.legacyNotice}
       searchTarget={searchTarget}
+      surroundingLayoutReady={surroundingLayoutReady}
       onSearchTargetStatus={onSearchTargetStatus}
       serverBinding={serverBinding}
       api={api}
@@ -277,7 +287,12 @@ export function NoteEditorPane({
   }
 
   const acceptedForVersion = acceptedLoad?.versionId === versionId ? acceptedLoad : null
-  if (!acceptedForVersion) {
+  // A current-version refresh changes versionId in place. Keep the previous
+  // accepted content visible until the new version is ready instead of
+  // collapsing the page to a skeleton, which would clamp the app scroller and
+  // lose the reader's anchor.
+  const displayedLoad = acceptedForVersion ?? acceptedLoad
+  if (!displayedLoad) {
     if (material.isError) {
       return <LoadFailureCard
         title="笔记读取失败"
@@ -297,7 +312,7 @@ export function NoteEditorPane({
     return <Card className="space-y-3 p-5"><Skeleton className="h-9 w-2/3" /><Skeleton className="h-56" /><p className="text-xs text-text-3">{showVersionDetails ? '正在核对固定材料、正文块和图片原字节…' : '正在载入笔记内容…'}</p></Card>
   }
 
-  const parsed = acceptedForVersion.hydrated.parsed
+  const parsed = displayedLoad.hydrated.parsed
   const refreshFailures = [
     material.isError ? `版本：${errorText(material.error)}` : '',
     hydrated.isError ? `正文材料：${errorText(hydrated.error)}` : '',
@@ -329,11 +344,11 @@ export function NoteEditorPane({
       ownerId={ownerId}
       noteId={parsed.noteId}
       title={parsed.title}
-      blocks={acceptedForVersion.hydrated.blocks}
+      blocks={displayedLoad.hydrated.blocks}
       revision={parsed.revision}
       noteCreatedAtMillis={parsed.createdAtMillis}
       baseVersionId={parsed.versionId}
-      isCurrent={acceptedForVersion.material.upload.isCurrent}
+      isCurrent={displayedLoad.material.upload.isCurrent}
       preservedRecordings={parsed.recordingEntries}
       preservedFiles={parsed.manifestFiles}
       sourceInputJson={parsed.sourceInputJson}
@@ -341,6 +356,7 @@ export function NoteEditorPane({
       derivedOverview={parsed.overview}
       derivedTags={parsed.tags}
       searchTarget={searchTarget}
+      surroundingLayoutReady={surroundingLayoutReady}
       onSearchTargetStatus={onSearchTargetStatus}
       serverBinding={serverBinding}
       api={api}
@@ -469,6 +485,7 @@ function LoadedEditor({
   derivedTags = EMPTY_TAGS,
   legacyNotice,
   searchTarget,
+  surroundingLayoutReady = true,
   onSearchTargetStatus,
   serverBinding,
   api,
@@ -524,6 +541,35 @@ function LoadedEditor({
   const blockRefs = useRef(new Map<string, HTMLTextAreaElement>())
   const materialRefs = useRef(new Map<string, HTMLDivElement>())
   const targetNoticeRef = useRef<HTMLDivElement>(null)
+  const revealFrameRef = useRef<number | null>(null)
+  const revealGenerationRef = useRef(0)
+  const cancelScheduledReveal = useCallback(() => {
+    revealGenerationRef.current += 1
+    const frame = revealFrameRef.current
+    revealFrameRef.current = null
+    if (frame === null || typeof window === 'undefined') return
+    if (window.cancelAnimationFrame) window.cancelAnimationFrame(frame)
+    else window.clearTimeout(frame)
+  }, [])
+  const revealAfterCommit = useCallback((element: HTMLElement | null | undefined) => {
+    if (!element || !surroundingLayoutReady || typeof window === 'undefined') return
+    cancelScheduledReveal()
+    const generation = revealGenerationRef.current
+    const run = () => {
+      revealFrameRef.current = null
+      if (generation === revealGenerationRef.current && element.isConnected) {
+        revealInScrollContainer(element)
+      }
+    }
+    if (window.requestAnimationFrame) {
+      revealFrameRef.current = window.requestAnimationFrame(() => {
+        revealFrameRef.current = window.requestAnimationFrame(run)
+      })
+    } else {
+      revealFrameRef.current = window.setTimeout(run, 0)
+    }
+  }, [cancelScheduledReveal, surroundingLayoutReady])
+  useEffect(() => cancelScheduledReveal, [cancelScheduledReveal])
   const [targetStatus, setTargetStatus] = useState<NoteSearchTargetStatus>('idle')
   const [targetExcerpt, setTargetExcerpt] = useState<NoteSearchExcerptSegment[] | null>(null)
   const [targetBlockId, setTargetBlockId] = useState<string | null>(null)
@@ -580,9 +626,9 @@ function LoadedEditor({
   const derivedRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (targetStatus !== 'found' || !targetDerivedField) return
-    derivedRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
     derivedRef.current?.focus?.({ preventScroll: true })
-  }, [targetDerivedField, targetStatus])
+    revealAfterCommit(derivedRef.current)
+  }, [revealAfterCommit, targetDerivedField, targetStatus])
 
   useEffect(() => {
     if (targetField === 'transcript' || targetField === 'image' || targetField === 'handwriting') return
@@ -636,7 +682,7 @@ function LoadedEditor({
         // 正文块可能晚于外层容器一帧挂载；只做有界重试，避免永远停在“正在核对”。
         if (attempts > 40) {
           finish('missing')
-          targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+          revealAfterCommit(targetNoticeRef.current)
           return
         }
         frame = window.requestAnimationFrame
@@ -648,8 +694,8 @@ function LoadedEditor({
     const field = targetField
     const focusElement = (element: HTMLElement | null | undefined) => {
       if (!element) return false
-      element.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
       element.focus({ preventScroll: true })
+      revealAfterCommit(element)
       return true
     }
     const locate = (): boolean => {
@@ -668,13 +714,13 @@ function LoadedEditor({
           const term = firstNoteSearchTermPosition(element.value, targetQuery)
           if (term) element.setSelectionRange(term.at, term.at + term.term.length)
         } else {
-          targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+          revealAfterCommit(targetNoticeRef.current)
         }
         return true
       }
       if (field === 'body') {
         if (targetIndex === null) {
-          targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+          revealAfterCommit(targetNoticeRef.current)
           finish('missing')
           return true
         }
@@ -694,7 +740,7 @@ function LoadedEditor({
           const term = firstNoteSearchTermPosition(element.value, targetQuery)
           if (term) element.setSelectionRange(term.at, term.at + term.term.length)
         } else {
-          targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+          revealAfterCommit(targetNoticeRef.current)
         }
         return true
       }
@@ -702,23 +748,23 @@ function LoadedEditor({
         const text = derivedSources[field]
         // 当前版本没有这份整理产物时不能说“已定位”，也不能编造高亮。
         if (!text) {
-          targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+          revealAfterCommit(targetNoticeRef.current)
           finish('missing')
           return true
         }
         const found = noteSearchTextMatches(text, targetQuery)
         if (!found) {
-          targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+          revealAfterCommit(targetNoticeRef.current)
           finish('missing')
           return true
         }
         setTargetDerivedField(field)
         setTargetExcerpt(noteSearchExcerpt(text, targetQuery))
         finish('found')
-        targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+        revealAfterCommit(targetNoticeRef.current)
         return true
       }
-      targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+      revealAfterCommit(targetNoticeRef.current)
       finish('elsewhere')
       return true
     }
@@ -733,6 +779,7 @@ function LoadedEditor({
     derivedSources,
     initialBlocks,
     onSearchTargetStatus,
+    revealAfterCommit,
     searchTarget?.sourcePending,
     searchTarget?.sourceVersionId,
     targetField,
@@ -788,7 +835,7 @@ function LoadedEditor({
     const materialBlockId = sourceId.slice(prefix.length)
     const block = blocks.find((item) => item.id === materialBlockId)
     if (!block) {
-      targetNoticeRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+      revealAfterCommit(targetNoticeRef.current)
       finish('missing', '当前载入版本没有对应的材料卡；未执行定位，请按关键词核对。')
       return
     }
@@ -812,8 +859,8 @@ function LoadedEditor({
         return false
       }
       setTargetMaterialBlockId(materialBlockId)
-      element.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
       element.focus?.({ preventScroll: true })
+      revealAfterCommit(element)
       const excerpt = materialTarget.sourceExcerpt
         ? noteSearchExcerpt(materialTarget.sourceExcerpt, targetQuery)
         : null
@@ -836,6 +883,7 @@ function LoadedEditor({
     blocks,
     materialTarget,
     onSearchTargetStatus,
+    revealAfterCommit,
     targetField,
     targetQuery,
   ])
