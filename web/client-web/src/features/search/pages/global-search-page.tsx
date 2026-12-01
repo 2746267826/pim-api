@@ -617,6 +617,7 @@ export function GlobalSearchPage() {
   const loadedCountRef = useRef(loadedCount)
   const scrollTopRef = useRef(0)
   const activeKeyRef = useRef('')
+  const restorePendingRef = useRef(false)
   // 待恢复的位置快照；拿到结果并渲染到保存时的条数后应用一次，之后交给用户滚动。
   const [pendingRestore, setPendingRestore] =
     useState<{ loaded: number; top: number; anchor: string | null } | null>(null)
@@ -630,6 +631,7 @@ export function GlobalSearchPage() {
 
   useEffect(() => {
     returnedAnchorRef.current = null
+    restorePendingRef.current = false
     setReturnedAnchor(null)
     setPendingRestore(null)
     scrollTopRef.current = 0
@@ -642,6 +644,7 @@ export function GlobalSearchPage() {
     }
     const snapshot = readSearchScroll(storage, scrollKey)
     if (!snapshot) return
+    restorePendingRef.current = true
     returnedAnchorRef.current = snapshot.anchor
     setReturnedAnchor(snapshot.anchor)
     setPendingRestore({ loaded: snapshot.loaded, top: snapshot.top, anchor: snapshot.anchor })
@@ -673,6 +676,7 @@ export function GlobalSearchPage() {
       if (!element) return
       element.scrollTop = pendingRestore.top
       scrollTopRef.current = element.scrollTop
+      restorePendingRef.current = false
       setPendingRestore(null)
       revealAnchor()
     }
@@ -712,11 +716,15 @@ export function GlobalSearchPage() {
   // 返回时同一查询窗口会在结果恢复后重新落到这里。
   // 换查询窗口不在这里写：updateParams 已用旧窗口的条数保存过，
   // 此刻按新窗口的空白结果重写会把旧位置清掉。
+  // 结果还没渲染出来时也不写：开发态 StrictMode 会立即卸载重挂一次，
+  // 那时按 0 条/0 位移落盘会抹掉正要恢复的位置。
   useEffect(() => {
     if (!scrollKey) return
     const key = scrollKey
     return () => {
       if (activeKeyRef.current !== key) return
+      if (restorePendingRef.current) return
+      if (loadedCountRef.current === 0 && scrollTopRef.current === 0) return
       rememberScroll()
     }
   }, [rememberScroll, scrollKey])

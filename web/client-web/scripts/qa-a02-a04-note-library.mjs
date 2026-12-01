@@ -995,8 +995,14 @@ try {
     assert.equal(currentNote.blocks[1].id, NOTES.multiBlock.block2, '第 2 块稳定 ID 应可读回')
     assert.ok(currentNote.blocks[1].text.includes('学习率'), '读回第 2 块应含查询词')
     assert.ok(!currentNote.blocks[0].text.includes('学习率'), '第 1 块不应含查询词')
-    const list = await api('GET', '/api/v1/native-notes?limit=100', { token: jia.token })
-    const listRow = (dataOf(list.body)?.items ?? []).find((item) => item.noteId === NOTES.multiBlock.noteId)
+    // 列表单页上限 50，账号下已有 50+ 篇，按 offset 找到这篇的当前版本。
+    let listRow
+    for (let offset = 0; offset < 200 && !listRow; offset += 50) {
+      const list = await api('GET', `/api/v1/native-notes?offset=${offset}&limit=50`, { token: jia.token })
+      const items = dataOf(list.body)?.items ?? []
+      listRow = items.find((item) => item.noteId === NOTES.multiBlock.noteId)
+      if (items.length < 50) break
+    }
     assert.equal(listRow?.currentVersionId, currentBody.upload.versionId, '列表与当前版本应指向同一版')
 
     const derived = await api(

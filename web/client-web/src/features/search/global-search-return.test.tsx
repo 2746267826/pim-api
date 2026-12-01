@@ -153,7 +153,7 @@ describe('GlobalSearchPage return path', () => {
     const returned = screen.getByRole('link', { name: /第2页笔记 7/ })
     expect(returned.getAttribute('data-search-returned')).toBe('true')
     expect(returned.getAttribute('aria-current')).toBe('true')
-    expect(screen.getByRole('link', { name: /第1页笔记 1/ }).getAttribute('data-search-returned'))
+    expect(screen.getByText('第1页笔记 1').closest('a')?.getAttribute('data-search-returned'))
       .toBeNull()
     expect(screen.getByLabelText('全局搜索关键词')).toHaveProperty('value', '研究')
 
