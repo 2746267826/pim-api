@@ -46,9 +46,7 @@ public record SearchResult(
     DateTimeOffset? UpdatedAt = null,
     DateTimeOffset? CreatedAt = null,
     string? SortKey = null,
-    bool HasConflict = false,
-    Guid? SourceVersionId = null,
-    bool Pending = false
+    bool HasConflict = false
 );
 
 public sealed record SearchFieldLocation(

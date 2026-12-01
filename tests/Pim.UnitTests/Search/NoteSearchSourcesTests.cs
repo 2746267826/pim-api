@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
@@ -168,15 +169,19 @@ public sealed class NoteSearchSourcesTests : IDisposable
             "q=%E5%91%A8%E4%BA%94&scope=note&noteFields=body");
         var pendingItem = Assert.Single(pending.GetProperty("items").EnumerateArray());
         Assert.True(pendingItem.GetProperty("hasConflict").GetBoolean());
-        Assert.True(pendingItem.GetProperty("pending").GetBoolean());
-        Assert.Equal(pendingVersion, pendingItem.GetProperty("sourceVersionId").GetGuid());
+        var pendingLocation = Assert.Single(
+            pendingItem.GetProperty("fieldLocations").EnumerateArray());
+        Assert.True(pendingLocation.GetProperty("pending").GetBoolean());
+        Assert.Equal(pendingVersion, pendingLocation.GetProperty("versionId").GetGuid());
 
         var cloud = await SearchAsync(client,
             "q=%E5%91%A8%E5%85%AD&scope=note&noteFields=body");
         var cloudItem = Assert.Single(cloud.GetProperty("items").EnumerateArray());
         Assert.True(cloudItem.GetProperty("hasConflict").GetBoolean());
-        Assert.False(cloudItem.GetProperty("pending").GetBoolean());
-        Assert.Equal(currentVersion, cloudItem.GetProperty("sourceVersionId").GetGuid());
+        var cloudLocation = Assert.Single(
+            cloudItem.GetProperty("fieldLocations").EnumerateArray());
+        Assert.False(cloudLocation.GetProperty("pending").GetBoolean());
+        Assert.Equal(currentVersion, cloudLocation.GetProperty("versionId").GetGuid());
 
         Assert.Equal(1, await SearchTotalAsync(client,
             "q=%E5%91%A8%E4%BA%94%20%E5%AD%A6%E4%B9%A0%E7%8E%87&scope=note&match=all&noteFields=body%2Csummary"));
@@ -188,12 +193,21 @@ public sealed class NoteSearchSourcesTests : IDisposable
             "q=%E5%91%A8%E4%BA%94&scope=note&noteFields=body");
         var promotedItem = Assert.Single(promoted.GetProperty("items").EnumerateArray());
         Assert.False(promotedItem.GetProperty("hasConflict").GetBoolean());
-        Assert.False(promotedItem.GetProperty("pending").GetBoolean());
-        Assert.Equal(pendingVersion, promotedItem.GetProperty("sourceVersionId").GetGuid());
+        var promotedLocation = Assert.Single(
+            promotedItem.GetProperty("fieldLocations").EnumerateArray());
+        Assert.False(promotedLocation.GetProperty("pending").GetBoolean());
+        Assert.Equal(pendingVersion, promotedLocation.GetProperty("versionId").GetGuid());
         Assert.Equal(0, await SearchTotalAsync(client,
             "q=%E5%91%A8%E5%85%AD&scope=note&noteFields=body"));
         Assert.Equal(1, await SearchTotalAsync(client,
             "q=%E5%AE%9E%E9%AA%8C%E6%95%B0%E6%8D%AE&scope=note&noteFields=body"));
+        var stale = await Assert.ThrowsAsync<DomainException>(() =>
+            materials.PromoteAsync(owner.UserId, currentVersion, currentVersion));
+        Assert.Equal(40901, stale.ErrorCode);
+        Assert.Equal(1, await SearchTotalAsync(client,
+            "q=%E5%91%A8%E4%BA%94&scope=note&noteFields=body"));
+        Assert.Equal(0, await SearchTotalAsync(client,
+            "q=%E5%91%A8%E5%85%AD&scope=note&noteFields=body"));
 
         var other = await AuthRegistrationTestHost.SeedAndLoginAsync(
             factory, "note-search-conflict-other-" + Guid.NewGuid().ToString("N"));
@@ -246,11 +260,26 @@ public sealed class NoteSearchSourcesTests : IDisposable
         Assert.Equal(0, await SearchTotalAsync(client,
             "q=R27&scope=note&noteFields=summary"));
         Assert.Equal(0, await SearchTotalAsync(client,
+            "q=%E6%9E%97%E5%B2%9A&scope=note&noteFields=summary"));
+        Assert.Equal(0, await SearchTotalAsync(client,
             "q=R27&scope=note&noteFields="));
+        Assert.Equal(0, await SearchTotalAsync(client,
+            "q=%E6%9E%97%E5%B2%9A&scope=note&noteFields="));
         var both = await SearchAsync(client,
             "q=R27%20%E6%9E%97%E5%B2%9A&scope=note&match=all&noteFields=body");
         var bothItem = Assert.Single(both.GetProperty("items").EnumerateArray());
-        Assert.Equal(2, bothItem.GetProperty("fieldLocations").GetArrayLength());
+        var bothLocations = bothItem.GetProperty("fieldLocations").EnumerateArray().ToArray();
+        Assert.Equal(2, bothLocations.Length);
+        Assert.Contains(bothLocations, location =>
+            location.GetProperty("field").GetString() == "image" &&
+            location.GetProperty("sourceId").GetString() == $"image:{photoId:D}" &&
+            location.GetProperty("excerpt").GetString()!.Contains("R27", StringComparison.Ordinal) &&
+            !location.GetProperty("excerpt").GetString()!.Contains("林岚", StringComparison.Ordinal));
+        Assert.Contains(bothLocations, location =>
+            location.GetProperty("field").GetString() == "handwriting" &&
+            location.GetProperty("sourceId").GetString() == $"handwriting:{inkId:D}" &&
+            location.GetProperty("excerpt").GetString()!.Contains("林岚", StringComparison.Ordinal) &&
+            !location.GetProperty("excerpt").GetString()!.Contains("R27", StringComparison.Ordinal));
         Assert.Equal(1, await SearchTotalAsync(client,
             "q=R27%20%E5%AD%A6%E4%B9%A0%E7%8E%87&scope=note&match=all&noteFields=body%2Csummary"));
 

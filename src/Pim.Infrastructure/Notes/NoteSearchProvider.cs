@@ -134,9 +134,7 @@ public sealed class NoteSearchProvider(
                 UpdatedAt: updatedAt,
                 CreatedAt: createdAt,
                 SortKey: $"{Domain}|{group.Key:D}",
-                HasConflict: hasConflict,
-                SourceVersionId: best.Source.VersionId,
-                Pending: best.Source.Pending));
+                HasConflict: hasConflict));
         }
 
         return new SearchProviderResponse(Domain, matches.Count, matches);
@@ -182,18 +180,11 @@ public sealed class NoteSearchProvider(
                 .Where(row => row.OwnerId == owner && attemptIds.Contains(row.Id))
                 .ToDictionaryAsync(row => row.Id, ct);
         var legacyLogs = new Dictionary<Guid, (Guid NoteId, Guid TaskId, Guid VersionId, int SegmentIndex)>();
-        var evidenceBindings = new Dictionary<Guid, (NoteAsrStep Step, Guid NoteId, Guid VersionId)>();
 
         foreach (var task in tasks)
         {
             try
             {
-                foreach (var step in task.Steps)
-                {
-                    if (step.Current.EvidenceId is { } evidenceId)
-                        evidenceBindings[evidenceId] = (step, task.NoteId,
-                            task.Request.VersionId);
-                }
                 if (task.AttemptId is { } attemptId &&
                     attempts.TryGetValue(attemptId, out var attempt))
                 {
@@ -244,46 +235,6 @@ public sealed class NoteSearchProvider(
                 var binding = legacyLogs[log.Id];
                 AddTranscript(binding.NoteId, binding.TaskId, binding.VersionId,
                     binding.SegmentIndex, null, log.ResponseText);
-            }
-        }
-
-        var noteByVersion = sources
-            .GroupBy(source => source.VersionId)
-            .ToDictionary(group => group.Key, group => group.First().NoteId);
-        var versionIds = noteByVersion.Keys.ToArray();
-        if (versionIds.Length > 0)
-        {
-            // Non-adaptive evidence rows keep their historical acceptance rule. Adaptive rows
-            // still require a readable checkpoint binding, otherwise a failed adaptive write
-            // must not become a search hit.
-            var evidenceIds = evidenceBindings.Keys.ToArray();
-            var rows = await db.NoteAsrSegmentEvidence.AsNoTracking()
-                .Where(row => row.OwnerId == owner && versionIds.Contains(row.VersionId) &&
-                    row.ResultText != "" &&
-                    (row.ReceiptKind != "adaptive" || evidenceIds.Contains(row.Id)))
-                .Select(row => new
-                {
-                    row.Id,
-                    row.TaskId,
-                    row.VersionId,
-                    row.SegmentIndex,
-                    row.ResultText,
-                    row.ReceiptKind,
-                    row.ProviderHandle,
-                    row.CoverageJson
-                })
-                .ToListAsync(ct);
-            foreach (var row in rows)
-            {
-                if (row.ReceiptKind == "adaptive" &&
-                    (!evidenceBindings.TryGetValue(row.Id, out var binding) ||
-                     row.ProviderHandle != NoteAsrAcceptedEvidence.AdaptiveProviderHandle(
-                         binding.Step.Current.RequestId) ||
-                     !NoteAsrAcceptedEvidence.AdaptiveCoverageMatches(
-                         row.CoverageJson, binding.Step)))
-                    continue;
-                AddTranscript(noteByVersion[row.VersionId], row.TaskId, row.VersionId,
-                    row.SegmentIndex, row.Id, row.ResultText);
             }
         }
 
