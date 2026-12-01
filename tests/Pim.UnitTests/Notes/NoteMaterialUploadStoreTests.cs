@@ -588,10 +588,13 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         foreach (var row in rows.Items)
         {
             var source = Assert.Single(search, item => item.NoteId == row.NoteId);
+            var stored = migrated["versions"]![row.VersionId.ToString("D")]!;
             Assert.Equal(row.VersionId, source.VersionId);
-            Assert.Equal(row.CreatedAt, source.CreatedAt);
+            Assert.Equal(createdMillis, row.CreatedAt.ToUnixTimeMilliseconds());
+            Assert.Equal(row.CreatedAt, NoteMaterialUploadStore.ReadMetadata(source.InputJson).CreatedAt);
             Assert.Equal(row.LastModifiedAt?.ToUnixTimeMilliseconds(), source.ContentSavedAtMillis);
-            Assert.True(migrated["versions"]![row.VersionId.ToString("D")]!["contentClockResolved"]!.GetValue<bool>());
+            Assert.Equal(createdMillis, stored["noteCreatedAtMillis"]!.GetValue<long>());
+            Assert.True(stored["contentClockResolved"]!.GetValue<bool>());
         }
         var afterMigrationRows = await ListRows(afterMigration);
         Assert.Equal(rows.Items.ToArray(), afterMigrationRows.Items.ToArray());
