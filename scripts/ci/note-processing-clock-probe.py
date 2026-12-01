@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Exercise e139 upload recovery and processing on the disposable acceptance API."""
 
+import base64
 from datetime import datetime
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -11,8 +13,9 @@ import sys
 import time
 from urllib.error import URLError
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 import uuid
+from zipfile import BadZipFile, ZipFile
 
 
 HERE = Path(__file__).resolve().parent
@@ -29,6 +32,7 @@ MODEL_SETTINGS = "/api/v1/ai/model-settings"
 CREATED = api.utc_ms(2026, 10, 1)
 EDITED = api.utc_ms(2026, 11, 20)
 PACKAGED = api.utc_ms(2026, 11, 22)
+WPF_FIXTURE = HERE / "fixtures" / "wpf-note-photo.json"
 
 
 def upload_identity(upload):
@@ -165,16 +169,16 @@ def read_artifact(token, artifact, derived, package, source):
             )}}
 
 
-def check_search_hit(token, note_id, query, field):
+def check_search_hit(token, note_id, query, field, edited_at):
     status, row = api.search_row_for(token, query, note_id)
     locations = (row or {}).get("fieldLocations") or []
     require(status == 200 and row and any(location["field"] == field for location in locations) and
-            api.same_instant(row["updatedAt"], EDITED),
+            api.same_instant(row["updatedAt"], edited_at),
             f"Search did not read {field} with the frozen edit time: HTTP {status}")
     return {key: row[key] for key in ("id", "fieldLocations", "updatedAt")}
 
 
-def publish_with_resume(token, package, evidence):
+def publish_with_resume(token, package, evidence, *, material_kind="AudioChunk", part_count=2):
     version_id = package["versionId"]
     note_id = package["noteId"]
     version_path = f"{VERSIONS}/{version_id}"
@@ -183,15 +187,19 @@ def publish_with_resume(token, package, evidence):
     )}
     begin["storageConsent"] = True
 
-    def put_part(file, part):
+    def put_part(file, part, *, invalid_digest=False):
         raw = package["fileBytes"][file["path"]]
         piece = raw[part * api.NOTE_PART_SIZE:(part + 1) * api.NOTE_PART_SIZE]
-        sha = api.sha256_hex(piece)
+        sha = api.sha256_hex(piece if not invalid_digest else piece + b"\0")
         path = f"{version_path}/files/{file['index']}/parts/{part}?sha256={sha}"
         status, payload, headers = api.call_full("PUT", path, token=token, raw=piece)
         receipt = response_error(status, payload, headers)
-        require(status == 200 and receipt["code"] == 0 and api.data_of(payload) == "分块已保存",
-                f"PUT {path} {receipt}")
+        if invalid_digest:
+            require(status == 400 and receipt["code"] == 40001 and receipt["correlationId"],
+                    f"Bad part digest returned {receipt}")
+        else:
+            require(status == 200 and receipt["code"] == 0 and api.data_of(payload) == "分块已保存",
+                    f"PUT {path} {receipt}")
         return {"fileIndex": file["index"], "partIndex": part, "sha256": sha, **receipt}
 
     def uploaded_parts(version):
@@ -202,12 +210,17 @@ def publish_with_resume(token, package, evidence):
     require(started["noteId"] == note_id and started["versionId"] == version_id and
             started["phase"] == "Uploading" and not started["isCurrent"],
             "Initial upload did not reserve the exact frozen version")
-    audio = [file for file in started["files"] if file["kind"] == "AudioChunk"]
-    require(len(audio) == 1 and audio[0]["partCount"] == 2 and
+    candidates = [file for file in started["files"] if file["kind"] == material_kind]
+    require(len(candidates) == 1 and candidates[0]["partCount"] == part_count and
             not any(file["uploadedParts"] for file in started["files"]),
-            "Expected a fresh upload with two parts of one audio material")
-    first_part = evidence["firstPart"] = put_part(audio[0], 0)
-    expected_parts = [{key: first_part[key] for key in ("fileIndex", "partIndex")}]
+            f"Expected a fresh upload with one {material_kind} file of {part_count} parts")
+    all_parts = [(file, part) for file in started["files"] for part in range(file["partCount"])]
+    # The Windows photo flow closes with the document saved and the photo part still missing.
+    partial = ([(file, part) for file, part in all_parts if file["kind"] != "Photo"]
+               if material_kind == "Photo" else [(candidates[0], 0)])
+    acknowledgements = evidence["initialParts"] = [put_part(file, part) for file, part in partial]
+    evidence["firstPart"] = acknowledgements[0]
+    expected_parts = [{"fileIndex": file["index"], "partIndex": part} for file, part in partial]
     evidence["acceptanceAt"] = started["createdAt"]
     saved = request("GET", version_path, token)["upload"]
     evidence["uploadedPartsAfterFirstPut"] = uploaded_parts(saved)
@@ -218,15 +231,20 @@ def publish_with_resume(token, package, evidence):
 
     incomplete = api.call_full("POST", f"{version_path}/complete", token=token)
     evidence["incompleteComplete"] = response_error(*incomplete)
-    missing_current = api.call_full("GET", f"/api/v1/native-notes/{note_id}/current", token=token)
-    evidence["currentWhileIncomplete"] = response_error(*missing_current)
+    current = api.call_full("GET", f"/api/v1/native-notes/{note_id}/current", token=token)
+    current_receipt = evidence["currentWhileIncomplete"] = response_error(*current)
     require(evidence["incompleteComplete"]["status"] == 409 and
             evidence["incompleteComplete"]["code"] == 40901 and
             evidence["incompleteComplete"]["correlationId"],
             "Incomplete material did not retain an identifiable failure receipt")
-    require(evidence["currentWhileIncomplete"]["status"] == 404 and
-            evidence["currentWhileIncomplete"]["code"] == 40401,
-            "Partial upload unexpectedly appeared as the current note")
+    if package["baseVersionId"] is None:
+        require(current_receipt["status"] == 404 and current_receipt["code"] == 40401,
+                "Partial upload unexpectedly appeared as the current note")
+    else:
+        require(current_receipt["status"] == 200, "Current parent could not be read during resume")
+        current_receipt["upload"] = upload_identity(api.data_of(current[1])["upload"])
+        require(current_receipt["upload"]["versionId"] == package["baseVersionId"],
+                "Partial upload replaced the current parent")
 
     resumed = request("POST", VERSIONS, token, begin)
     present = uploaded_parts(resumed)
@@ -235,13 +253,21 @@ def publish_with_resume(token, package, evidence):
             resumed["phase"] == "Uploading" and resumed["createdAt"] == started["createdAt"] and
             present == expected_parts,
             "Resuming the frozen version did not recognize the original part")
+    if material_kind == "Photo":
+        evidence["badPhotoDigest"] = put_part(candidates[0], 0, invalid_digest=True)
+        after_bad_digest = request("GET", version_path, token)["upload"]
+        require(uploaded_parts(after_bad_digest) == expected_parts,
+                "A bad photo digest was acknowledged as saved")
     remaining = evidence["resumedParts"] = []
     for file in resumed["files"]:
         for part in range(file["partCount"]):
             if part not in file["uploadedParts"]:
                 remaining.append(put_part(file, part))
-    require(any(receipt["fileIndex"] == audio[0]["index"] and receipt["partIndex"] == 1
-                for receipt in remaining), "Resume did not upload the missing audio part")
+    remaining_parts = [(part["fileIndex"], part["partIndex"]) for part in remaining]
+    expected_remaining = [(file["index"], part) for file, part in all_parts
+                          if {"fileIndex": file["index"], "partIndex": part} not in expected_parts]
+    require(remaining_parts == expected_remaining,
+            "Resume did not write exactly the remaining parts of the frozen version")
     completed = request("POST", f"{version_path}/complete", token)
     evidence["completed"] = upload_identity(completed)
     require(completed["noteId"] == note_id and
@@ -249,6 +275,179 @@ def publish_with_resume(token, package, evidence):
             completed["phase"] == "Uploaded" and completed["isCurrent"] and
             completed["createdAt"] == started["createdAt"],
             "Completed resume did not publish the same version and acceptance time")
+
+
+def windows_photo_package(receipt, base_version_id):
+    raw_zip = base64.b64decode(receipt["zipBase64"], validate=True)
+    require(api.sha256_hex(raw_zip) == receipt["sha256"], "Windows ZIP digest differs from its log receipt")
+    with ZipFile(io.BytesIO(raw_zip)) as archive:
+        input_bytes = archive.read("input.json")
+        manifest_bytes = archive.read("manifest.json")
+        manifest = json.loads(manifest_bytes)
+        files = manifest["files"]
+        require(sorted(archive.namelist()) == sorted(
+            ["input.json", "manifest.json", *(f"files/{file['path']}" for file in files)]),
+            "Windows ZIP entry list differs from the frozen manifest")
+        file_bytes = {file["path"]: archive.read(f"files/{file['path']}") for file in files}
+    source = json.loads(input_bytes)
+    note = source["note"]
+    require(receipt["versionId"] == source["id"] == manifest["versionId"] and
+            receipt["noteId"] == note["id"] == manifest["noteId"] and
+            manifest["inputSha256"] == api.sha256_hex(input_bytes) and
+            note["revision"] == manifest["revision"] and
+            api.same_instant(receipt["createdAt"], note["createdAtMillis"]) and
+            api.same_instant(receipt["editedAt"], note["updatedAtMillis"]) and
+            api.same_instant(receipt["versionCreatedAt"], source["createdAtMillis"]),
+            "Windows log, frozen input and manifest disagree about the version or clocks")
+    require(all(file["sizeBytes"] == len(file_bytes[file["path"]]) and
+                file["sha256"] == api.sha256_hex(file_bytes[file["path"]]) for file in files),
+            "A Windows file differs from its manifest size or digest")
+    require(json.loads(file_bytes["note.json"]) == note and not source["recordings"],
+            "Windows ZIP does not contain the expected photo fixture note")
+    return {"noteId": note["id"], "versionId": source["id"], "baseVersionId": base_version_id,
+            "inputJson": input_bytes.decode("utf-8"), "manifestJson": manifest_bytes.decode("utf-8"),
+            "fileBytes": file_bytes}
+
+
+def record_windows_provenance(fixture, evidence):
+    evidence["provenance"] = {key: fixture[key] for key in ("commit", "run", "job")}
+    evidence["provenance"]["fixtureSha256"] = api.sha256_hex(WPF_FIXTURE.read_bytes())
+
+
+def windows_bundle_identity(receipt):
+    return {key: receipt[key] for key in (
+        "noteId", "versionId", "parentVersionId", "reason", "createdAt", "editedAt", "sha256",
+    )}
+
+
+def check_windows_readback(token, package, query, evidence, label):
+    note_id = package["noteId"]
+    version_id = package["versionId"]
+    current = evidence["current"] = read_note(token, note_id, query)
+    check_note(current, package, label)
+    edited_at = json.loads(package["inputJson"])["note"]["updatedAtMillis"]
+    evidence["search"] = {}
+    for sort in ("recent_edited", "recent_created"):
+        status, row = api.search_row_for(token, query, note_id, sort=sort)
+        require(status == 200 and row and api.same_instant(row["updatedAt"], edited_at) and
+                any(location.get("versionId") == version_id and location["field"] == "body"
+                    for location in row.get("fieldLocations", [])),
+                f"{label}: search {sort} did not reference the published body version")
+        evidence["search"][sort] = {key: row[key] for key in ("id", "updatedAt", "fieldLocations")}
+
+
+def check_windows_photo_download(token, package, evidence):
+    version_path = f"{VERSIONS}/{package['versionId']}"
+    version = request("GET", version_path, token)
+    photos = [item for item in version["upload"]["files"] if item["kind"] == "Photo"]
+    require(len(photos) == 1 and photos[0]["sha256"] == evidence["photo"]["sha256"],
+            "Version detail did not identify the single frozen photo")
+    file = photos[0]
+    download = Request(f"{api.BASE}{version_path}/files/{file['index']}",
+                       headers={"Authorization": f"Bearer {token}"})
+    with urlopen(download, timeout=30) as response:
+        raw = response.read()
+        require(raw == package["fileBytes"][file["path"]] and
+                api.sha256_hex(raw) == file["sha256"] == response.headers.get("X-Content-SHA256"),
+                "Downloaded photo bytes do not match the Windows original")
+        evidence["downloadedPhotoSha256"] = file["sha256"]
+
+
+def exercise_windows_photo(token, evidence, fixture):
+    record_windows_provenance(fixture, evidence)
+    bundles = fixture["bundles"]
+    versions = {}
+    base_version_id = None
+    photo_identity = None
+    body_text = None
+    query = "梯度下降"
+    for label, reason, edited_at in (
+        ("photo-body-parent", "ManualSave", api.utc_ms(2026, 11, 3, 2)),
+        ("photo-material-checkpoint", "MaterialAdded", EDITED),
+        ("photo-current-card", "ManualSave", EDITED),
+    ):
+        receipt = bundles[label]
+        require(receipt["fixture"] == label and receipt["reason"] == reason and
+                api.same_instant(receipt["editedAt"], edited_at) and
+                (base_version_id is None or receipt["parentVersionId"] == base_version_id),
+                f"{label}: Windows version lineage or known content save time differs")
+        package = versions[label] = windows_photo_package(receipt, base_version_id)
+        note = json.loads(package["inputJson"])["note"]
+        manifest = json.loads(package["manifestJson"])
+        case = evidence[label] = windows_bundle_identity(receipt)
+        body = [block["text"] for block in note["blocks"] if block["kind"] == "markdown"]
+        photos = [block for block in note["blocks"] if block["kind"] == "photo"]
+        assets = [file for file in manifest["files"] if file["kind"] == "Photo"]
+        if base_version_id is None:
+            require(len(body) == 1 and query in body[0] and not photos and not assets,
+                    "Windows body parent must precede the photo")
+            body_text = body
+        else:
+            require(note["id"] == evidence["photo-body-parent"]["noteId"] and
+                    note["createdAtMillis"] == CREATED and len(photos) == len(assets) == 1,
+                    f"{label}: Windows photo is not attached to the original note")
+            require(photos[0]["id"] == assets[0]["blockId"] and
+                    assets[0]["path"] == f"assets/{photos[0]['assetId']}.png" and
+                    photos[0]["mimeType"] == "image/png" and
+                    photos[0]["sha256"] == assets[0]["sha256"],
+                    f"{label}: Windows photo block and material do not match")
+            photo = case["photo"] = {
+                **{key: assets[0][key] for key in ("path", "sha256", "sizeBytes")},
+                **{key: photos[0][key] for key in ("assetId", "mimeType")},
+            }
+            if label == "photo-material-checkpoint":
+                require(body == body_text, "A pure-material checkpoint changed the source body")
+                photo_identity = photo
+            else:
+                require(photo == photo_identity, "Inserting the card replaced the saved photo")
+            case["photoBlockId"] = photos[0]["id"]
+        base_version_id = package["versionId"]
+
+    for label, package in versions.items():
+        case = evidence[label]
+        if label == "photo-material-checkpoint":
+            publish_with_resume(token, package, case.setdefault("uploadResume", {}),
+                                material_kind="Photo", part_count=1)
+        else:
+            status, payload, failed_at = api.publish_note_version(token, package)
+            require(status == 200, f"{label}: upload {failed_at} {response_error(status, payload, {})}")
+        check_windows_readback(token, package, query, case, label)
+        if "photo" in case:
+            check_windows_photo_download(token, package, case)
+
+    material = evidence["photo-material-checkpoint"]["current"]["upload"]
+    card = evidence["photo-current-card"]["current"]
+    complete_again = evidence["repeatedMaterialComplete"] = upload_identity(
+        request("POST", f"{VERSIONS}/{material['versionId']}/complete", token))
+    require(complete_again == dict(material, isCurrent=False,
+                                  currentVersionId=card["upload"]["versionId"]) and
+            read_note(token, material["noteId"], query) == card,
+            "A late repeat receipt for the material checkpoint changed the current note")
+
+
+def exercise_windows_resume(token, evidence, fixture):
+    label = "photo-window-reopen"
+    query = "固定版补传词"
+    receipt = fixture["bundles"][label]
+    record_windows_provenance(fixture, evidence)
+    evidence.update(windows_bundle_identity(receipt))
+    # The Windows parent is local-only in this case. Replay the frozen bytes as first upload.
+    package = windows_photo_package(receipt, None)
+    source = json.loads(package["inputJson"])
+    note = source["note"]
+    require(receipt["fixture"] == label and receipt["reason"] == "ManualSave" and
+            note["createdAtMillis"] == CREATED and note["updatedAtMillis"] == api.utc_ms(2026, 11, 20, 3) and
+            any(block["kind"] == "markdown" and query in block["text"] for block in note["blocks"]),
+            "The Windows resume fixture does not contain the original body and save clock")
+    photos = [file for file in json.loads(package["manifestJson"])["files"] if file["kind"] == "Photo"]
+    require(len(photos) == 1, "The Windows resume fixture must have exactly one frozen photo")
+    evidence["photo"] = photos[0]
+    upload_resume = evidence["uploadResume"] = {}
+    publish_with_resume(token, package, upload_resume, material_kind="Photo", part_count=1)
+    check_windows_readback(token, package, query, evidence, label)
+    check_windows_photo_download(token, package, evidence)
+    processing = evidence["processing"] = {}
+    process_note(token, False, processing, package, query)
 
 
 def exercise_late_receipt(token, evidence):
@@ -337,15 +536,20 @@ def exercise(token, with_audio, evidence):
                         "format": "wav", "mimeType": "audio/wav"}],
         })
     package = api.build_note_version(note_id, note, recordings, 1, PACKAGED)
-    version_id = package["versionId"]
-    evidence.update({"noteId": note_id, "versionId": version_id,
+    evidence.update({"noteId": note_id, "versionId": package["versionId"],
                      "recordingIds": [recording["id"] for recording in recordings]})
     if with_audio:
         publish_with_resume(token, package, evidence.setdefault("uploadResume", {}))
     else:
         status, payload, failed_at = api.publish_note_version(token, package)
         require(status == 200, f"Frozen upload {failed_at} {response_error(status, payload, {})}")
+    process_note(token, with_audio, evidence, package, query)
 
+
+def process_note(token, with_audio, evidence, package, query):
+    note_id = package["noteId"]
+    version_id = package["versionId"]
+    edited_at = json.loads(package["inputJson"])["note"]["updatedAtMillis"]
     state_path = f"{PROCESSING}?noteId={note_id}&versionId={version_id}"
     evidence["before"] = read_note(token, note_id, query)
     check_note(evidence["before"], package, "before processing")
@@ -379,7 +583,7 @@ def exercise(token, with_audio, evidence):
             by_id["versionId"] == done["versionId"] == version_id and
             by_id["noteId"] == done["noteId"] == note_id and by_id["state"] == "Completed" and
             done["derived"]["taskId"] == derived_id and done["derived"]["state"] == "Succeeded" and
-            not api.same_instant(done["updatedAt"], EDITED),
+            not api.same_instant(done["updatedAt"], edited_at),
             "Completed processing receipt did not match the accepted task and source")
 
     if with_audio:
@@ -407,7 +611,7 @@ def exercise(token, with_audio, evidence):
             "The analysis did not use this task's complete record")
     if with_audio:
         transcript_query = "真实浏览器核对"
-        evidence["transcriptSearch"] = check_search_hit(token, note_id, transcript_query, "transcript")
+        evidence["transcriptSearch"] = check_search_hit(token, note_id, transcript_query, "transcript", edited_at)
         evidence["transcriptSource"] = read_transcript_source(
             token, done, evidence["transcriptSearch"], transcript_query)
         if os.environ.get("A02A04_STRICT") == "1":
@@ -420,7 +624,7 @@ def exercise(token, with_audio, evidence):
         "expectedHeadRevision": record["headRevision"], "versionId": record["versionId"],
     })
     require(selected["headVersionId"] == record["versionId"], "Record selection did not persist")
-    evidence["selectedRecordSearch"] = check_search_hit(token, note_id, "固定文本响应", "record")
+    evidence["selectedRecordSearch"] = check_search_hit(token, note_id, "固定文本响应", "record", edited_at)
     evidence["afterRecordSelection"] = read_note(token, note_id, query)
     check_note(evidence["afterRecordSelection"], package, "after record selection")
 
@@ -439,6 +643,12 @@ def main():
         credentials = json.loads(Path(os.environ["PIM_ACCEPTANCE_SEED_CREDENTIALS"]).read_text())["jia"]
         session = request("POST", "/api/v1/auth/login", body=credentials)
         token = session["accessToken"]
+        fixture = json.loads(WPF_FIXTURE.read_text(encoding="utf-8"))
+        try:
+            exercise_windows_photo(token, evidence["cases"].setdefault("windowsPhoto", {}), fixture)
+            print("UPLOAD OK Windows original photo bundles and lineage", flush=True)
+        except (OSError, ValueError, KeyError, TypeError, BadZipFile) as error:
+            evidence["failures"].append(f"windowsPhoto: {error}")
         with subprocess.Popen(
             ["node", str(HERE / "fake-ai-server.mjs")],
             env={**os.environ, "FAKE_AI_PORT": "55999", "FAKE_AI_LOG": ""},
@@ -447,6 +657,11 @@ def main():
             try:
                 wait_for_upstream(upstream)
                 evidence["modelConfiguration"] = configure(token)
+                try:
+                    exercise_windows_resume(token, evidence["cases"].setdefault("windowsPhotoResume", {}), fixture)
+                    print("PROCESSING OK Windows original photo resume bundle", flush=True)
+                except (OSError, ValueError, KeyError, TypeError, BadZipFile) as error:
+                    evidence["failures"].append(f"windowsPhotoResume: {error}")
                 for name, with_audio in (("text", False), ("recording", True)):
                     case = evidence["cases"][name] = {}
                     try:

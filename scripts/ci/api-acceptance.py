@@ -1148,12 +1148,8 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
                   and same_instant(processing_clock["search"]["updatedAt"], n2_photo_ms),
                   compact(processing_clock))
 
-    # 隔离 API 的照片材料由正文 photo 块绑定；不经正文、直接进材料列表的客户端形状
-    # 不在本服务的 HTTP 契约里，单列为未验证，交 Web/Windows 原岗核各自入口。
-    not_run("e139② 照片首次进入材料列表的客户端实际包形状",
-            "本隔离服务只接受正文 photo 块绑定的照片材料；本次按正文插卡（同属 e139 "
-            "用户保存内容）取证。客户端不经正文直接保存照片到材料列表的实际包形状需由 "
-            "Web/Windows 原岗在各自真实入口核对。")
+    # 纯材料照片按 [Q] 重放 Windows WPF 关闭重开后导出的 MaterialAdded 原始包，
+    # 与本段合成正文插卡夹具分别取证。
 
     status, page4 = list_notes(admin_token)
     n2_item = by_note(page4.get("items"), n2) or {}
@@ -2450,57 +2446,39 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
             admin_token, tie_id, tie_note, [], 1, tie_root)
         check(f"并列·{index} 创建成功", status == 200,
               f"status={status} failed={failed} {brief(payload)[:160]}")
-    tie_list_status, tie_page = list_notes(admin_token)
-    tie_rows = [{"title": row.get("title"), "noteId": row.get("noteId"),
-                 "createdAt": row.get("createdAt"),
-                 "lastModifiedAt": row.get("lastModifiedAt")}
-                for row in (tie_page.get("items") or [])
-                if row.get("noteId") in tie_ids]
-    tie_list_status2, tie_page2 = list_notes(admin_token)
-    tie_rows2 = [row.get("noteId") for row in (tie_page2.get("items") or [])
-                 if row.get("noteId") in tie_ids]
-    tie_search_status, tie_result, tie_headers = search_notes(
-        admin_token, "并列词", sort="recent_created")
-    tie_search_rows = [{"title": item.get("title"), "noteId": item.get("id"),
-                        "createdAt": item.get("createdAt"), "updatedAt": item.get("updatedAt"),
-                        "sortKey": item.get("sortKey")}
-                       for item in (tie_result.get("items") or [])
-                       if item.get("id") in tie_ids]
-    tie_search_status2, tie_result2, _ = search_notes(
-        admin_token, "并列词", sort="recent_created")
-    tie_search_ids2 = [item.get("id") for item in (tie_result2.get("items") or [])
-                       if item.get("id") in tie_ids]
-    check("A02/A04 同一时间并列时列表与搜索重复读取顺序稳定",
-          tie_list_status == tie_list_status2 == 200
-          and [row.get("noteId") for row in tie_rows] == tie_rows2
-          and tie_search_status == tie_search_status2 == 200
-          and [row["noteId"] for row in tie_search_rows] == tie_search_ids2
-          and len(tie_rows) == len(tie_search_rows) == 2,
-          f"list={[row['noteId'] for row in tie_rows]} list2={tie_rows2} "
-          f"search={[row['noteId'] for row in tie_search_rows]} search2={tie_search_ids2}")
-    same_tie_order = ([row["noteId"] for row in tie_rows]
-                      == [row["noteId"] for row in tie_search_rows])
-    if not same_tie_order:
-        gap("A02/A04 同一时间并列时列表与搜索的相对顺序",
-            "列表与搜索对同一批并列记录给出相同相对顺序（同一时间源）",
-            f"list={[row['noteId'] for row in tie_rows]} "
-            f"search={[row['noteId'] for row in tie_search_rows]}；"
-            "列表用 ContentSavedAtMillis→笔记创建时间→NoteId，搜索 recent_created 用 "
-            "CreatedAt→UpdatedAt→Domain/Type/Id；时间值同为可信内容保存时钟，"
-            "但第二级与末级键不同（搜索按 Domain/Type/Id，列表按笔记创建时间）")
-    EVIDENCE["ties"] = {
-        "account": "甲", "rootMillis": tie_root, "noteIds": tie_ids,
-        "listRequest": "GET /api/v1/native-notes?offset=0&limit=50",
-        "listRows": tie_rows,
-        "searchRequest": "GET /api/v1/search?q=%E5%B9%B6%E5%88%97%E8%AF%8D&scope=note"
-                         "&sort=recent_created&page=1&pageSize=50",
-        "searchCorrelationId": tie_headers.get("X-Correlation-Id"),
-        "searchRows": tie_search_rows,
-        "listTieBreak": "ReadListPageAsync：PrimarySortKey(ContentSavedAtMillis ?? 笔记创建时间)"
-                        " → SecondarySortKey(笔记创建时间) → NoteId",
-        "searchTieBreak": "ThenBy(Domain).ThenBy(Type).ThenBy(Id)"
-                          "（SortItems；时间主键来自同一可信内容保存时钟）",
+    expected_ties = sorted(tie_ids)
+    tie_evidence = EVIDENCE["ties"] = {
+        "account": "甲", "rootMillis": tie_root, "expectedNoteIds": expected_ties, "bySort": {},
     }
+    for sort in ("recent_edited", "recent_created"):
+        list_status, first_list_page = list_notes(admin_token, sort=sort)
+        reread_list_status, reread_list_page = list_notes(admin_token, sort=sort)
+        search_status, first_search_page, search_headers = search_notes(admin_token, "并列词", sort=sort)
+        reread_search_status, reread_search_page, _ = search_notes(admin_token, "并列词", sort=sort)
+        list_rows = [{key: row.get(key) for key in ("noteId", "title", "createdAt", "lastModifiedAt")}
+                     for row in first_list_page.get("items", []) if row.get("noteId") in tie_ids]
+        search_rows = [{key: row.get(key) for key in ("id", "title", "createdAt", "updatedAt", "sortKey")}
+                       for row in first_search_page.get("items", []) if row.get("id") in tie_ids]
+        list_ids = [row["noteId"] for row in list_rows]
+        search_ids = [row["id"] for row in search_rows]
+        reread_list_ids = [row["noteId"] for row in reread_list_page.get("items", [])
+                           if row.get("noteId") in tie_ids]
+        reread_search_ids = [row["id"] for row in reread_search_page.get("items", [])
+                             if row.get("id") in tie_ids]
+        check(f"A02/A04 {sort} 同一时间并列时按笔记 ID 稳定排序",
+              list_status == reread_list_status == search_status == reread_search_status == 200
+              and list_ids == reread_list_ids == search_ids == reread_search_ids == expected_ties
+              and all(same_instant(row["createdAt"], tie_root)
+                      and same_instant(row["lastModifiedAt"], tie_root) for row in list_rows)
+              and all(same_instant(row["createdAt"], tie_root)
+                      and same_instant(row["updatedAt"], tie_root) for row in search_rows),
+              f"list={list_status}:{list_ids}/{reread_list_status}:{reread_list_ids} "
+              f"search={search_status}:{search_ids}/{reread_search_status}:{reread_search_ids}")
+        tie_evidence["bySort"][sort] = {
+            "listRows": list_rows, "searchRows": search_rows,
+            "rereadListIds": reread_list_ids, "rereadSearchIds": reread_search_ids,
+            "searchCorrelationId": search_headers.get("X-Correlation-Id"),
+        }
 
     print("\n[O] Windows 95761 六字段与时钟边界")
     # 证据边界（Windows 原岗 95761b65 订正后）：
@@ -2997,17 +2975,12 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
     else:
         wpf_ctl_clock = None
 
-    # 客户端真实缺口：WPF 2ecadc01 的固定版本组包不写 note.updatedAtMillis，
-    # 所以「11-20 首次保存材料 → 最后编辑 11-20」在该客户端包上无法表达。
-    gap("Windows WPF 2ecadc01 首存材料包携带内容编辑时间",
-        "固定版本 note 带 updatedAtMillis=本次保存时刻，服务端列表/搜索读到 11-20",
-        "实际包无 note.updatedAtMillis（tests/ClientWindows/NativeNoteMaterialSaveWindowTests.cs "
-        "L202 断言其为 false）；隔离 API 按 e139 读成编辑未知，"
-        "只有客户端补字段后才可能读到 11-20")
-    not_run("Windows 真实客户端冻结包字节（非按回执重建）",
-            f"回执只给出包形状与身份（versionId 9ef27e08、materialId 9690b1c8、67 字节照片），"
-            f"未落盘整包 note.json/inputJson/manifest.json 原始字节；本段按其形状重建并标注 "
-            f"source=rebuiltFromReceipt，原件={wpf_receipt}，windowsCommit=2ecadc01")
+    HARNESS_NOTES.append({
+        "name": "Windows WPF 2ecadc01 缺编辑时钟的旧格式",
+        "kind": "fixture",
+        "detail": "本段重建历史包形状并核对缺字段时编辑未知。[Q] 在同一隔离 API 作业重放四份 Windows 原包。"
+                  "结果见 note-processing-clock.json 的 windowsPhoto 与 windowsPhotoResume。",
+    })
     if os.environ.get("A02A04_STRICT", "0") != "1":
         not_run("A02A04_STRICT=1 严格门禁结果",
                 "本次以非严格模式执行，已如实记录已知缺口与未执行项。严格模式由工作流的 "
@@ -3065,8 +3038,7 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
             "隔离 API：photo 块 width/height 为 null、清单 assets/<materialId>.png 为 Photo/67 字节/同块身份",
         ],
         "notVerified": [
-            "Windows 客户端真实整包字节（仅有回执形状）",
-            "Windows 客户端补齐 updatedAtMillis 后的真实包在隔离 API 的读回",
+            "2ecadc01 整包原字节未落盘，本段仅按回执形状构造历史对照",
         ],
     }
 
@@ -3170,8 +3142,7 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
 
     verify_search_continuation(admin_token)
 
-    # 处理时钟探针放在笔记域其余断言之后：它会改空库的模型设置并在甲下另写两篇
-    # 合成笔记，所以上面所有列表、计数与夹具断言已经先跑完并留在原序。
+    # 探针会在甲账号上传冻结包和合成笔记，须在本域所有列表及计数断言结束后运行。
     run_processing_clock_probe(credentials_path)
     probe_result = EVIDENCE.get("processingClockProbe") or {}
     for note in HARNESS_NOTES:
