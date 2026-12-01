@@ -60,6 +60,61 @@ function currentBinding() {
   return getApiBase() || window.location.origin
 }
 
+/**
+ * 外壳的 main 是应用内唯一滚动区；window.scrollY 在这里始终是 0。
+ * 版本刷新会先更新当前版、再补上历史行，正文随上方版本栏长高而后移。
+ * 刷新期间锁定正文容器的视口位置，避免读者正在看的内容被推出原位。
+ */
+function holdEditorViewportAnchor(
+  panel: HTMLElement | null,
+  editor: HTMLElement | null,
+): () => Promise<void> {
+  if (!panel || !editor || typeof window === 'undefined') return async () => undefined
+  let scroller: HTMLElement | null = editor.parentElement
+  while (scroller) {
+    const style = window.getComputedStyle(scroller)
+    if (/(auto|scroll)/.test(style.overflowY) && scroller.scrollHeight > scroller.clientHeight + 1) break
+    scroller = scroller.parentElement
+  }
+  if (!scroller) return async () => undefined
+  const scrollContainer = scroller
+
+  let anchorTop = editor.getBoundingClientRect().top
+  let anchorScrollTop = scrollContainer.scrollTop
+  const adjust = () => {
+    if (!editor.isConnected || !panel.isConnected) return
+    const delta = editor.getBoundingClientRect().top - anchorTop
+    if (Math.abs(delta) < 1) return
+    const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight)
+    scrollContainer.scrollTop = Math.max(0, Math.min(maxScrollTop, anchorScrollTop + delta))
+    anchorTop = editor.getBoundingClientRect().top
+    anchorScrollTop = scrollContainer.scrollTop
+  }
+  const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(adjust)
+  observer?.observe(panel)
+  return async () => {
+    if (typeof window.requestAnimationFrame === 'function') {
+      await new Promise<void>((resolve) => {
+        let settled = false
+        const finish = () => {
+          if (settled) return
+          settled = true
+          resolve()
+        }
+        const timer = window.setTimeout(finish, 100)
+        window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
+          window.clearTimeout(timer)
+          finish()
+        }))
+      })
+    } else {
+      await new Promise<void>((resolve) => { window.setTimeout(resolve, 0) })
+    }
+    adjust()
+    observer?.disconnect()
+  }
+}
+
 const EMPTY_NOTE_VERSIONS: NoteMaterialUpload[] = []
 const EMPTY_REFRESH_ISSUE: string[] = []
 
@@ -118,6 +173,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const sessionGenerationRef = useRef(0)
   const promoteInFlightRef = useRef(false)
   const [promoteInFlight, setPromoteInFlight] = useState(false)
+  const versionPanelRef = useRef<HTMLDivElement>(null)
+  const editorAnchorRef = useRef<HTMLDivElement>(null)
   const [promotingVersionId, setPromotingVersionId] = useState('')
   const [resolvingVersionId, setResolvingVersionId] = useState('')
   const allowInternalNavigationRef = useRef(false)
@@ -511,22 +568,30 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
 
   async function refreshVersionState(): Promise<string[]> {
     const materialQueries = conflictMaterialQueries
-    const results = await Promise.allSettled([
-      selectedCurrent.refetch(),
-      selectedVersions.refetch(),
-      ...materialQueries.map((query) => query.refetch()),
-    ])
-    const failed: string[] = []
-    if (refreshFailed(results[0])) failed.push(canViewVersions ? '当前版本' : '当前内容')
-    if (refreshFailed(results[1])) failed.push(canViewVersions ? '版本历史' : '冲突状态')
-    if (results.slice(2).some((result) => refreshFailed(result))) {
-      failed.push(canViewVersions ? '冲突候选材料' : '另一份内容')
+    const releaseAnchor = holdEditorViewportAnchor(
+      versionPanelRef.current,
+      editorAnchorRef.current,
+    )
+    try {
+      const results = await Promise.allSettled([
+        selectedCurrent.refetch(),
+        selectedVersions.refetch(),
+        ...materialQueries.map((query) => query.refetch()),
+      ])
+      const failed: string[] = []
+      if (refreshFailed(results[0])) failed.push(canViewVersions ? '当前版本' : '当前内容')
+      if (refreshFailed(results[1])) failed.push(canViewVersions ? '版本历史' : '冲突状态')
+      if (results.slice(2).some((result) => refreshFailed(result))) {
+        failed.push(canViewVersions ? '冲突候选材料' : '另一份内容')
+      }
+      setRefreshIssueState({ noteId: selectedNoteId, failed })
+      void sources.refetch().catch(() => undefined)
+      void qc.invalidateQueries({ queryKey: ['native-note-material', ownerId, serverBinding] })
+      void qc.invalidateQueries({ queryKey: ['native-note-material-hydrated', ownerId, serverBinding] })
+      return failed
+    } finally {
+      await releaseAnchor()
     }
-    setRefreshIssueState({ noteId: selectedNoteId, failed })
-    void sources.refetch().catch(() => undefined)
-    void qc.invalidateQueries({ queryKey: ['native-note-material', ownerId, serverBinding] })
-    void qc.invalidateQueries({ queryKey: ['native-note-material-hydrated', ownerId, serverBinding] })
-    return failed
   }
 
   async function reloadNotesFromFirstPage() {
@@ -1028,7 +1093,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             </Button>}
           {editorDirty && <p className="w-full text-xs text-text-3">请先保存当前编辑，再开始处理；未保存内容不会发送。</p>}
         </section>}
-        {selectedNoteId && <div className="min-w-0">
+        {selectedNoteId && <div ref={versionPanelRef} className="min-w-0">
           <NoteVersionPanel
             key={selectedNoteId}
             mode={canViewVersions ? 'admin' : 'conflict'}
@@ -1063,32 +1128,34 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             载入服务器最新版本
           </Button>
         </InlineAlert>}
-        {selectedNoteId && !selectedVersionId && selectedCurrent.isPending && !selectedCurrent.data
-          ? <Card className="p-6"><Skeleton className="h-8 w-2/3" /><Skeleton className="mt-4 h-56" /><p className="mt-3 text-xs text-text-3">{canViewVersions ? '正在读取当前版本…' : '正在读取笔记…'}</p></Card>
-          : selectedNoteId && !selectedVersionId && currentReadFailedBeforeLoad
-            ? <Card className="space-y-3 p-5">
-              <InlineAlert tone="crit" title={canViewVersions ? '当前版本读取失败' : '笔记读取失败'}>{errorText(selectedCurrent.error)}</InlineAlert>
-              <Button size="sm" variant="secondary" loading={selectedCurrent.isFetching} onClick={() => void selectedCurrent.refetch()}>就地重试</Button>
-            </Card>
-            : <NoteEditorPane
-              key={seed ? `seed/${seed.noteId}` : `note/${selectedNoteId}/${selectedVersionId || editorVersionId || 'pending'}`}
-              ownerId={ownerId}
-              serverBinding={serverBinding}
-              api={requestApi}
-              showVersionDetails={canViewVersions}
-              versionId={seed ? undefined : editorVersionId || undefined}
-              seed={seed ?? undefined}
-              searchTarget={noteSearchTarget}
-              onSearchTargetStatus={setSearchTargetStatus}
-              onDirtyChange={updateEditorDirty}
-              onSaved={(upload) => void saved(upload)}
-              onSaveFailed={recordSaveFailure}
-              promoteInFlight={promoteInFlight}
-              promotingVersionId={promotingVersionId}
-              onPromoteVersion={promoteVersion}
-              onRecoverDraft={openLocalDraft}
-              onLocalDraftChange={() => setLocalDraftLibraryVersion((current) => current + 1)}
-            />}
+        <div ref={editorAnchorRef} className="min-w-0">
+          {selectedNoteId && !selectedVersionId && selectedCurrent.isPending && !selectedCurrent.data
+            ? <Card className="p-6"><Skeleton className="h-8 w-2/3" /><Skeleton className="mt-4 h-56" /><p className="mt-3 text-xs text-text-3">{canViewVersions ? '正在读取当前版本…' : '正在读取笔记…'}</p></Card>
+            : selectedNoteId && !selectedVersionId && currentReadFailedBeforeLoad
+              ? <Card className="space-y-3 p-5">
+                <InlineAlert tone="crit" title={canViewVersions ? '当前版本读取失败' : '笔记读取失败'}>{errorText(selectedCurrent.error)}</InlineAlert>
+                <Button size="sm" variant="secondary" loading={selectedCurrent.isFetching} onClick={() => void selectedCurrent.refetch()}>就地重试</Button>
+              </Card>
+              : <NoteEditorPane
+                key={seed ? `seed/${seed.noteId}` : `note/${selectedNoteId}/${selectedVersionId || editorVersionId || 'pending'}`}
+                ownerId={ownerId}
+                serverBinding={serverBinding}
+                api={requestApi}
+                showVersionDetails={canViewVersions}
+                versionId={seed ? undefined : editorVersionId || undefined}
+                seed={seed ?? undefined}
+                searchTarget={noteSearchTarget}
+                onSearchTargetStatus={setSearchTargetStatus}
+                onDirtyChange={updateEditorDirty}
+                onSaved={(upload) => void saved(upload)}
+                onSaveFailed={recordSaveFailure}
+                promoteInFlight={promoteInFlight}
+                promotingVersionId={promotingVersionId}
+                onPromoteVersion={promoteVersion}
+                onRecoverDraft={openLocalDraft}
+                onLocalDraftChange={() => setLocalDraftLibraryVersion((current) => current + 1)}
+              />}
+        </div>
       </div>
     </div>
   </div>

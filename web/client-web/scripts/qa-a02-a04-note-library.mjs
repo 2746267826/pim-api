@@ -842,11 +842,22 @@ async function waitForStableBox(page, locator, timeout = 15_000) {
   while (Date.now() < deadline) {
     const box = await locator.evaluate((node) => {
       const rect = node.getBoundingClientRect()
+      let scroller = node.parentElement
+      while (scroller) {
+        const style = getComputedStyle(scroller)
+        if (/(auto|scroll)/.test(style.overflowY)
+          && scroller.scrollHeight > scroller.clientHeight + 1) break
+        scroller = scroller.parentElement
+      }
       return {
         x: rect.x,
         y: rect.y,
         width: rect.width,
         height: rect.height,
+        scrollContainer: scroller
+          ? `${scroller.tagName.toLowerCase()}.${String(scroller.className).split(/\s+/)[0] ?? ''}`
+          : 'window',
+        scrollContainerTop: scroller?.scrollTop ?? window.scrollY,
         scrollX: window.scrollX,
         scrollY: window.scrollY,
         viewportWidth: window.innerWidth,
@@ -859,6 +870,8 @@ async function waitForStableBox(page, locator, timeout = 15_000) {
     if (visible && previous
       && Math.abs(box.x - previous.x) <= 1
       && Math.abs(box.y - previous.y) <= 1
+      && box.scrollContainer === previous.scrollContainer
+      && Math.abs(box.scrollContainerTop - previous.scrollContainerTop) <= 1
       && Math.abs(box.scrollY - previous.scrollY) <= 1) {
       stableSamples += 1
     } else {
@@ -1895,6 +1908,8 @@ async function verifyOfflineAndPending(token) {
     const cachedTarget = parsedCache.notes.find((note) => note.noteId === noteId)
     assert.ok(cachedTarget?.bodyBlocks?.some((block) => block.text.includes(terms.old)),
       `离线缓存应含已读取正文：${JSON.stringify(cachedTarget)}`)
+    assert.ok(cachedTarget?.summary?.includes(terms.summary),
+      `离线缓存应含已取得总结：${JSON.stringify(cachedTarget)}`)
 
     const online = await searchResponseMatching(
       page,
@@ -1924,14 +1939,26 @@ async function verifyOfflineAndPending(token) {
       ownerId: parsedCache.ownerId,
       serverBinding: parsedCache.serverBinding,
       targetBodyCached: true,
+      targetSummaryCached: true,
     }
 
     await page.getByLabel('全局搜索关键词').fill(terms.summary)
     await page.getByRole('button', { name: '搜索', exact: true }).click()
-    await noteCard.waitFor({ state: 'visible', timeout: 25_000 })
+    // 旧查询卡片会在新缓存查询落位前短暂保留；URL 与新总结命中同时成立才算切换完成。
+    await page.waitForFunction(({ id, query }) => {
+      if (new URL(location.href).searchParams.get('q') !== query) return false
+      const node = document.querySelector(`a[data-search-result="note|${id}|"]`)
+      return [...(node?.querySelectorAll('[data-search-field]') ?? [])]
+        .some((field) => field.getAttribute('data-search-field') === 'summary')
+    }, { id: noteId, query: terms.summary }, { timeout: 25_000 })
     const offlineFields = await noteCard.locator('[data-search-field]').allTextContents()
     assert.ok(offlineFields.some((text) => text.includes('总结')),
       `断网新查询应读取已取得总结：${JSON.stringify(offlineFields)}`)
+    report.offlineSummary = {
+      query: terms.summary,
+      fields: offlineFields,
+      cachedSummary: true,
+    }
     assert.equal(report.searchRequests.length, requestsBeforeOffline,
       '断网下换查询词仍不得请求服务器')
     await page.screenshot({ path: resolve(out, '24-offline-cache-hit.png'), fullPage: true })
@@ -2238,6 +2265,9 @@ async function verifyReadingContinuity(token) {
     await waitForNoteTarget(page, 'found')
     const initial = page.getByLabel('正文块 1')
     assert.ok((await initial.inputValue()).includes(term))
+    // 先把命中块固定到真实滚动容器的可视锚点，再测刷新后的位置保持；
+    // 点击刷新按钮也用 DOM 事件，避免 Playwright 自动把按钮滚进视口。
+    await initial.evaluate((element) => element.scrollIntoView({ block: 'center' }))
     const before = await waitForStableBox(page, initial)
     assert.ok(before.x >= -1 && before.x + before.width <= viewport.width + 1
       && before.y >= -1 && before.y + before.height <= viewport.height + 1,
@@ -2261,7 +2291,8 @@ async function verifyReadingContinuity(token) {
       return response.request().method() === 'GET'
         && url.pathname === `/api/v1/native-notes/${noteId}/current`
     })
-    await page.getByRole('button', { name: '刷新版本历史', exact: true }).click()
+    await page.getByRole('button', { name: '刷新版本历史', exact: true })
+      .evaluate((button) => button.click())
     assert.equal((await current2).status(), 200)
     await page.waitForFunction(({ blockId }) => {
       const input = document.getElementById(`native-note-block-${blockId}`)
@@ -2296,7 +2327,8 @@ async function verifyReadingContinuity(token) {
       return response.request().method() === 'GET'
         && url.pathname === `/api/v1/native-notes/${noteId}/current`
     })
-    await page.getByRole('button', { name: '刷新版本历史', exact: true }).click()
+    await page.getByRole('button', { name: '刷新版本历史', exact: true })
+      .evaluate((button) => button.click())
     assert.equal((await current3).status(), 200)
     await page.waitForFunction(({ blockId }) => {
       const input = document.getElementById(`native-note-block-${blockId}`)
@@ -2327,7 +2359,8 @@ async function verifyReadingContinuity(token) {
       return response.request().method() === 'GET'
         && url.pathname === `/api/v1/native-notes/${noteId}/current`
     })
-    await page.getByRole('button', { name: '刷新版本历史', exact: true }).click()
+    await page.getByRole('button', { name: '刷新版本历史', exact: true })
+      .evaluate((button) => button.click())
     assert.equal((await current4).status(), 200)
     await page.waitForFunction(({ targetId, contextId, context }) => {
       const target = document.getElementById(`native-note-block-${targetId}`)
