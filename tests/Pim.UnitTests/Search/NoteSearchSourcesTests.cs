@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -21,6 +22,10 @@ public sealed class NoteSearchSourcesTests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(),
         "pim-note-search-sources", Guid.NewGuid().ToString("N"));
+    private static readonly byte[] PhotoPng = Convert.FromBase64String(
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8oKHBwMDAxMDAwMDAAAAP8gFEwVJxKAAAAABJRU5ErkJggg==");
+    private static readonly byte[] InkPng = Convert.FromBase64String(
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGPUCPjAwMDAxMDAwMDAAAAQQgFsd1MS4gAAAABJRU5ErkJggg==");
 
     [Fact]
     public async Task NoteFieldsScopeAppliesBeforeMatchingAndKeepsTheRealDisplayTitle()
@@ -309,12 +314,31 @@ public sealed class NoteSearchSourcesTests : IDisposable
         Assert.Equal("Uploaded", candidateData.GetProperty("upload").GetProperty("phase")
             .GetString());
         Assert.False(candidateData.GetProperty("upload").GetProperty("hasConflict").GetBoolean());
-        Assert.Contains("周五复核",
-            candidateData.GetProperty("inputJson").GetString(), StringComparison.Ordinal);
-        using var bundle = await client.GetAsync(
-            $"/api/v1/native-notes/versions/{firstPending:D}/bundle");
-        Assert.Equal(HttpStatusCode.OK, bundle.StatusCode);
-        Assert.Equal("application/zip", bundle.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(firstPending, candidateData.GetProperty("upload").GetProperty("versionId")
+            .GetGuid());
+        var candidateBody = NoteBodyText(candidateData.GetProperty("inputJson").GetString()!);
+        Assert.Contains("周五复核", candidateBody, StringComparison.Ordinal);
+        Assert.Contains("实验数据", candidateBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("周六复核", candidateBody, StringComparison.Ordinal);
+        var candidateBundleBody = NoteBodyText(await ReadBundleEntryAsync(
+            client, firstPending, "material-version.json"));
+        Assert.Contains("周五复核", candidateBundleBody, StringComparison.Ordinal);
+        Assert.Contains("实验数据", candidateBundleBody, StringComparison.Ordinal);
+
+        // The cloud package is a distinct original package and must still read back unchanged.
+        var cloudPackage = (await AuthRegistrationTestHost.ReadJsonAsync(
+            await client.GetAsync($"/api/v1/native-notes/versions/{currentVersion:D}")))
+            .GetProperty("data");
+        Assert.Equal(currentVersion, cloudPackage.GetProperty("upload").GetProperty("versionId")
+            .GetGuid());
+        var cloudBody = NoteBodyText(cloudPackage.GetProperty("inputJson").GetString()!);
+        Assert.Contains("周六复核", cloudBody, StringComparison.Ordinal);
+        Assert.Contains("实验数据", cloudBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("周五复核", cloudBody, StringComparison.Ordinal);
+        var cloudBundleBody = NoteBodyText(await ReadBundleEntryAsync(
+            client, currentVersion, "material-version.json"));
+        Assert.Contains("周六复核", cloudBundleBody, StringComparison.Ordinal);
+        Assert.Contains("实验数据", cloudBundleBody, StringComparison.Ordinal);
 
         var other = await AuthRegistrationTestHost.SeedAndLoginAsync(
             factory, "note-search-resolve-other-" + Guid.NewGuid().ToString("N"));
@@ -912,11 +936,33 @@ public sealed class NoteSearchSourcesTests : IDisposable
             }
         };
 
-    private static byte[] PhotoBytes(Guid assetId) =>
-        Encoding.UTF8.GetBytes("photo:" + assetId.ToString("D"));
+    private static byte[] PhotoBytes(Guid _) => PhotoPng;
 
-    private static byte[] InkBytes(Guid blockId) =>
-        Encoding.UTF8.GetBytes("ink:" + blockId.ToString("D"));
+    private static byte[] InkBytes(Guid _) => InkPng;
+
+    private static string NoteBodyText(string inputJson)
+    {
+        using var document = JsonDocument.Parse(inputJson);
+        return string.Join("\n", document.RootElement.GetProperty("note")
+            .GetProperty("blocks").EnumerateArray()
+            .Where(block => block.GetProperty("kind").GetString() == "markdown")
+            .Select(block => block.GetProperty("text").GetString() ?? ""));
+    }
+
+    private static async Task<string> ReadBundleEntryAsync(HttpClient client, Guid versionId,
+        string entryName)
+    {
+        using var response = await client.GetAsync(
+            $"/api/v1/native-notes/versions/{versionId:D}/bundle");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("application/zip", response.Content.Headers.ContentType?.MediaType);
+        using var archive = new ZipArchive(await response.Content.ReadAsStreamAsync(),
+            ZipArchiveMode.Read);
+        var entry = Assert.Single(archive.Entries,
+            item => item.FullName == entryName);
+        using var reader = new StreamReader(entry.Open(), Encoding.UTF8);
+        return await reader.ReadToEndAsync();
+    }
 
     private static async Task SeedTaskAsync(
         WebApplicationFactory<Program> factory, Guid owner, string title)
