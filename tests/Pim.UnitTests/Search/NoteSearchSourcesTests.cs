@@ -460,6 +460,66 @@ public sealed class NoteSearchSourcesTests : IDisposable
     }
 
     [Fact]
+    public async Task MaterialOnlyPhotoIsListedAndSearchableWithoutBodyLink()
+    {
+        using var factory = CreateHost();
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            factory, "note-search-material-only-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+        var photoBlockId = Guid.NewGuid();
+        var assetId = Guid.NewGuid();
+        var note = await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "独立照片材料", 1_700_000_000_000L, 1_700_000_000_000L,
+            Guid.NewGuid(), Guid.NewGuid(), null, 1,
+            [Markdown("学习率"), MaterialOnlyPhoto(photoBlockId, assetId)]));
+
+        using var versionResponse = await client.GetAsync(
+            $"/api/v1/native-notes/versions/{note.VersionId:D}");
+        Assert.Equal(HttpStatusCode.OK, versionResponse.StatusCode);
+        var version = (await AuthRegistrationTestHost.ReadJsonAsync(versionResponse))
+            .GetProperty("data");
+        Assert.Contains("\"placement\":\"materialOnly\"",
+            version.GetProperty("inputJson").GetString(), StringComparison.Ordinal);
+        using var manifest = JsonDocument.Parse(version.GetProperty("manifestJson").GetString()!);
+        var files = manifest.RootElement.GetProperty("files").EnumerateArray()
+            .Select((file, index) => (Index: index, File: file.Clone()))
+            .ToArray();
+        var photo = Assert.Single(files, item =>
+            item.File.GetProperty("kind").GetString() == "Photo");
+        Assert.Equal(photoBlockId.ToString("D"),
+            photo.File.GetProperty("blockId").GetString());
+        Assert.Equal($"assets/{assetId:D}.png", photo.File.GetProperty("path").GetString());
+        var markdownFile = Assert.Single(files, item =>
+            item.File.GetProperty("kind").GetString() == "Markdown");
+        using var markdownResponse = await client.GetAsync(
+            $"/api/v1/native-notes/versions/{note.VersionId:D}/files/{markdownFile.Index}");
+        Assert.Equal(HttpStatusCode.OK, markdownResponse.StatusCode);
+        var markdown = Encoding.UTF8.GetString(
+            await markdownResponse.Content.ReadAsByteArrayAsync());
+        Assert.Contains("学习率", markdown, StringComparison.Ordinal);
+        Assert.DoesNotContain("![照片]", markdown, StringComparison.Ordinal);
+        using var photoResponse = await client.GetAsync(
+            $"/api/v1/native-notes/versions/{note.VersionId:D}/files/{photo.Index}");
+        Assert.Equal(HttpStatusCode.OK, photoResponse.StatusCode);
+        Assert.Equal(PhotoBytes(assetId),
+            await photoResponse.Content.ReadAsByteArrayAsync());
+
+        var taskId = await SeedVisionEvidenceAsync(factory, owner.UserId, note.NoteId,
+            note.VersionId);
+        var result = await SearchAsync(client,
+            "q=R27&scope=note&noteFields=body");
+        var item = Assert.Single(result.GetProperty("items").EnumerateArray());
+        var location = Assert.Single(item.GetProperty("fieldLocations").EnumerateArray());
+        Assert.Equal("image", location.GetProperty("field").GetString());
+        Assert.Equal("图片文字", location.GetProperty("label").GetString());
+        Assert.Equal($"image:{photoBlockId:D}", location.GetProperty("sourceId").GetString());
+        Assert.Equal(note.VersionId, location.GetProperty("versionId").GetGuid());
+        Assert.Equal(taskId, location.GetProperty("taskId").GetGuid());
+        Assert.Contains("R27", location.GetProperty("excerpt").GetString());
+        Assert.False(location.GetProperty("pending").GetBoolean());
+    }
+
+    [Fact]
     public async Task AmbiguousMultiImageTextDoesNotCreateMisattributedCardPositions()
     {
         using var factory = CreateHost();
@@ -787,13 +847,17 @@ public sealed class NoteSearchSourcesTests : IDisposable
             }
             if (kind == "photo")
             {
+                var placement = root.TryGetProperty("placement", out var placementNode)
+                    ? placementNode.GetString()
+                    : "inline";
                 var extension = root.GetProperty("mimeType").GetString() switch
                 {
                     "image/jpeg" => "jpg",
                     "image/webp" => "webp",
                     _ => "png"
                 };
-                parts.Add($"![照片](assets/{root.GetProperty("assetId").GetString()}.{extension})");
+                if (placement == "inline")
+                    parts.Add($"![照片](assets/{root.GetProperty("assetId").GetString()}.{extension})");
                 continue;
             }
             if (kind == "ink")
@@ -818,6 +882,17 @@ public sealed class NoteSearchSourcesTests : IDisposable
             assetId,
             mimeType = "image/png",
             sha256 = Hash(PhotoBytes(assetId))
+        };
+
+    private static object MaterialOnlyPhoto(Guid id, Guid assetId) =>
+        new
+        {
+            id = id.ToString("D"),
+            kind = "photo",
+            assetId,
+            mimeType = "image/png",
+            sha256 = Hash(PhotoBytes(assetId)),
+            placement = "materialOnly"
         };
 
     private static object Ink(Guid id) =>
