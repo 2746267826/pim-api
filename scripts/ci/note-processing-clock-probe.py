@@ -40,8 +40,10 @@ def response_error(status, payload):
 
 
 def request(method, path, token=None, body=None):
-    status, payload = api.call(method, path, token=token, body=body)
-    require(status == 200, f"{method} {path} {response_error(status, payload)}")
+    status, payload, headers = api.call_full(method, path, token=token, body=body)
+    error = response_error(status, payload)
+    error["correlationId"] = error["correlationId"] or headers.get("X-Correlation-Id")
+    require(status == 200, f"{method} {path} {error}")
     return api.data_of(payload)
 
 
@@ -127,22 +129,28 @@ def check_note(observed, package, stage):
 
 
 def read_artifact(token, artifact, derived, package, source):
-    artifact_id = artifact["artifactId"]
-    version_id = artifact["headVersionId"]
-    require(version_id, f"{artifact['kind']} lacks a head")
-    path = f"/api/v1/native-notes/derived-artifacts/{artifact_id}/versions/{version_id}"
-    version = request("GET", path, token)
-    require(version["artifactId"] == artifact_id and version["versionId"] == version_id and
-            version["kind"] == artifact["kind"] and version["isHead"] and
+    path = f"/api/v1/native-notes/derived-artifacts/{artifact['artifactId']}"
+    detail = request("GET", path, token)
+    versions = [item for item in detail["versions"] if item["generationTaskId"] == derived["taskId"]]
+    require(detail["noteId"] == package["noteId"] and len(versions) == 1,
+            f"{artifact['kind']} has no unique version for this processing task")
+    version_id = versions[0]["versionId"]
+    version = request("GET", f"{path}/versions/{version_id}", token)
+    require(version["artifactId"] == artifact["artifactId"] and version["versionId"] == version_id and
+            version["kind"] == artifact["kind"] and version["author"] == "Model" and
             version["sourceVersionId"] == package["versionId"] and
             version["generationTaskId"] == derived["taskId"] and
             version["inputSha256"] == source["inputSha256"] and
             version["manifestSha256"] == source["manifestSha256"] and
-            version["contentMarkdown"] and version["aiCallLogId"],
+            version["contentMarkdown"] and
+            version["contentSha256"] == api.sha256_hex(version["contentMarkdown"].encode()),
             f"{artifact['kind']} was not read back from this processing task and source")
-    return {key: version[key] for key in
-            ("artifactId", "versionId", "kind", "sourceVersionId", "generationTaskId",
-             "contentSha256", "aiCallLogId", "createdAt")}
+    return {"headRevision": detail["revision"], "headVersionId": detail["headVersionId"],
+            **{key: version[key] for key in (
+                "artifactId", "versionId", "kind", "sourceVersionId", "generationTaskId",
+                "sourceCompleteRecordVersionId", "contentSha256", "inputSha256",
+                "manifestSha256", "createdAt",
+            )}}
 
 
 def check_search_hit(token, note_id, query, field):
@@ -197,7 +205,7 @@ def exercise(token, with_audio, evidence):
     evidence["afterAcceptance"] = read_note(token, note_id, query)
     check_note(evidence["afterAcceptance"], package, "after start")
 
-    deadline = time.monotonic() + 90
+    deadline = time.monotonic() + (165 if with_audio else 90)
     while True:
         done = request("GET", state_path, token)
         evidence["lastRead"] = done
@@ -226,15 +234,28 @@ def exercise(token, with_audio, evidence):
     require(evidence["before"] == evidence["afterAcceptance"] == evidence["afterCompletion"],
             "Source identity or either note clock changed during processing")
 
-    evidence["artifacts"] = [
+    artifacts = evidence["artifacts"] = [
         read_artifact(token, artifact, done["derived"], package, evidence["before"])
         for artifact in done["artifacts"]
     ]
-    require({artifact["kind"] for artifact in evidence["artifacts"]} ==
-            {"CompleteRecord", "IndependentAnalysis"}, "Processing artifacts are incomplete")
-    evidence["derivedSearch"] = check_search_hit(token, note_id, "固定文本响应", "record")
+    by_kind = {item["kind"]: item for item in artifacts}
+    require(set(by_kind) == {"CompleteRecord", "IndependentAnalysis"},
+            "Processing artifacts are incomplete")
+    record = by_kind["CompleteRecord"]
+    require(by_kind["IndependentAnalysis"]["sourceCompleteRecordVersionId"] == record["versionId"],
+            "The analysis did not use this task's complete record")
     if with_audio:
         evidence["transcriptSearch"] = check_search_hit(token, note_id, "真实浏览器核对", "transcript")
+
+    # Selecting a generated candidate is a separate action from processing.
+    path = f"/api/v1/native-notes/derived-artifacts/{record['artifactId']}/select"
+    selected = request("POST", path, token, {
+        "expectedHeadRevision": record["headRevision"], "versionId": record["versionId"],
+    })
+    require(selected["headVersionId"] == record["versionId"], "Record selection did not persist")
+    evidence["selectedRecordSearch"] = check_search_hit(token, note_id, "固定文本响应", "record")
+    evidence["afterRecordSelection"] = read_note(token, note_id, query)
+    check_note(evidence["afterRecordSelection"], package, "after record selection")
 
     calls = read_upstream("/__calls")[call_index:]
     evidence["modelCalls"] = calls
