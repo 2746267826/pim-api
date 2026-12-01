@@ -1,11 +1,8 @@
 /*
  * A02/A04 真实浏览器验收：真实构建产物 + 真实隔离 API。
  *
- * 与 qa-files-upload.mjs 的差别：业务数据不 mock。列表、搜索、打开来源、返回的
- * 请求与响应全部来自真实 API；Playwright 路由只做两处「获准隔离环境」的故障注入：
- *   1) 搜索结果第 2 页笔记域失败 → 已载入结果与浏览保留 + 原位重试；
- *   2) 旧查询首屏响应迟到 → 界面必须保留新查询结果。
- * 注入点在脚本内 searchRequests 计数器旁，报告里写明只影响 /api/v1/search。
+ * 业务数据来自真实 API。Playwright 路由只注入列表续页和刷新失败、
+ * 搜索第 2 页失败及旧查询迟到。页间写入与游标失效走真实版本与列表接口。
  *
  * 用法：PIM_QA_API_BASE=http://127.0.0.1:5999 node scripts/qa-a02-a04-note-library.mjs [输出目录]
  * 前置：npm run build（需要 dist/）。
@@ -32,8 +29,8 @@ const utc = (year, month, day, hour = 0, minute = 0) => Date.UTC(year, month - 1
 
 const report = {
   boundary:
-    '真实构建产物 + 真实隔离 API（一次性 PostgreSQL）。仅第 2 页笔记域失败与旧查询迟到两处'
-    + '在浏览器路由层注入；其余请求走真实服务。不冒充真实云端、真机或生产数据。',
+    '真实构建产物及一次性 PostgreSQL 支持的隔离 API。列表续页与刷新失败、搜索第 2 页失败和旧查询迟到由浏览器路由注入。'
+    + '页间写入、游标失效及转写任务走真实隔离 API，转写模型为回环替身。',
   apiBase: API_BASE,
   head: spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim(),
   worktreeDirty: spawnSync('git', ['status', '--porcelain'], { encoding: 'utf8' }).stdout.trim(),
@@ -432,17 +429,34 @@ let browser
 async function newContext(token, faults = {}) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 950 }, serviceWorkers: 'block' })
   await context.addInitScript(({ access }) => localStorage.setItem('pim.accessToken', access), { access: token })
-  // 只记录列表读请求，不改写响应：真实服务端排序仍是唯一行序来源。
+  const list = faults.list
+  if (list) {
+    await context.route((url) => url.pathname === '/api/v1/native-notes', async (route) => {
+      const request = route.request()
+      const url = new URL(request.url())
+      if (request.method() === 'GET' && url.searchParams.get('cursor') === list.failedCursor) {
+        list.failures.push({ url: request.url(), status: 503 })
+        await route.fulfill({
+          status: 503,
+          json: { code: 50301, message: list.message },
+        })
+        return
+      }
+      await route.continue()
+    })
+  }
   context.on('request', (request) => {
     const url = new URL(request.url())
     if (request.method() === 'GET' && url.pathname === '/api/v1/native-notes') {
-      report.listReads.push({
+      const read = {
         offset: Number(url.searchParams.get('offset') ?? '0'),
         limit: Number(url.searchParams.get('limit') ?? '0'),
         sort: url.searchParams.get('sort'),
         cursor: url.searchParams.get('cursor'),
         at: new Date().toISOString(),
-      })
+      }
+      report.listReads.push(read)
+      list?.reads.push(read)
     }
   })
   // 记录每个列表响应中服务端实际返回的 noteId 顺序，供页面行序逐条对照。
@@ -507,7 +521,14 @@ async function newContext(token, faults = {}) {
   })
   const page = await context.newPage()
   page.on('console', (message) => {
-    if (message.type() === 'error') report.consoleErrors.push(message.text())
+    if (message.type() !== 'error') return
+    const networkError = /^Failed to load resource: the server responded with a status of (409|503)\b/.exec(message.text())
+    const url = message.location().url
+    if (list && networkError && url.startsWith(`${base}/api/v1/native-notes?`)) {
+      list.consoleFailures.push({ url, status: Number(networkError[1]), text: message.text() })
+      return
+    }
+    report.consoleErrors.push(message.text())
   })
   page.on('pageerror', (error) => report.consoleErrors.push(String(error)))
   return page
@@ -527,6 +548,290 @@ const cardText = async (page, noteId) => {
 
 const listOrder = (page) => page.$$eval('article[data-note-id]', (nodes) =>
   nodes.map((node) => node.getAttribute('data-note-id')))
+
+async function verifyListRecovery(token, notes) {
+  const trace = { reads: [], failures: [], consoleFailures: [] }
+  const page = await newContext(token, { list: trace })
+  const more = page.getByRole('button', { name: '加载更多笔记', exact: true })
+  const retry = page.getByRole('button', { name: '重试更新', exact: true })
+  const reload = page.getByRole('button', { name: '重新加载列表', exact: true })
+  const seededIds = Object.values(notes).flatMap((fixture) => {
+    if (Array.isArray(fixture)) return fixture.map(({ noteId }) => noteId)
+    return fixture.v1 && fixture !== notes.private ? [fixture.noteId] : []
+  }).sort()
+
+  async function listResponse(cursor, action) {
+    const [response] = await Promise.all([
+      page.waitForResponse((candidate) => {
+        const url = new URL(candidate.url())
+        return candidate.request().method() === 'GET' && url.pathname === '/api/v1/native-notes'
+          && url.searchParams.get('cursor') === cursor
+          && url.searchParams.get('sort') === 'recent_edited'
+      }, { timeout: 25_000 }),
+      action(),
+    ])
+    const url = new URL(response.url())
+    assert.equal(url.searchParams.get('offset'), '0', '游标续页与重开均应请求 offset=0')
+    assert.equal(url.searchParams.get('limit'), '50', '列表请求应保留页大小')
+    return response
+  }
+
+  async function listPage(cursor, action) {
+    const response = await listResponse(cursor, action)
+    assert.equal(response.status(), 200, `列表读取失败 ${response.status()}`)
+    const data = dataOf(await response.json())
+    assert.ok(Object.hasOwn(data, 'nextCursor'), '服务应返回 nextCursor')
+    assert.ok(data.nextCursor === null || typeof data.nextCursor === 'string' && data.nextCursor.length > 0,
+      'nextCursor 应为可继续的游标或显式 null')
+    return data
+  }
+
+  async function waitForCards(ids) {
+    await page.waitForFunction((expected) => {
+      const actual = [...document.querySelectorAll('article[data-note-id]')]
+        .map((node) => node.getAttribute('data-note-id'))
+      return actual.length === expected.length && actual.every((id, index) => id === expected[index])
+    }, ids, { timeout: 25_000 })
+  }
+
+  async function readToEnd(pages) {
+    const usedCursors = new Set()
+    while (pages.at(-1).nextCursor !== null) {
+      const cursor = pages.at(-1).nextCursor
+      assert.ok(!usedCursors.has(cursor), '同一轮不得反复给出相同游标')
+      assert.ok(pages.length < Math.ceil(pages[0].total / 50), '列表续页超过服务报告的总页数')
+      usedCursors.add(cursor)
+      pages.push(await listPage(cursor, () => more.click()))
+    }
+    await more.waitFor({ state: 'hidden' })
+    const rows = pages.flatMap(({ items }) => items)
+    const ids = rows.map(({ noteId }) => noteId)
+    assert.deepEqual([...ids].sort(), seededIds, '从首页到末页必须覆盖种子组，且每篇只出现一次')
+    await waitForCards(ids)
+    return rows
+  }
+
+  const openFirstPage = () => listPage(null, () =>
+    page.goto(`${base}/native-notes`, { waitUntil: 'domcontentloaded' }))
+
+  const readingPosition = (anchor) => anchor.evaluate((node) => {
+    const scroller = node.closest('.overflow-y-auto')
+    return {
+      connected: node.isConnected,
+      top: scroller ? Math.round(node.getBoundingClientRect().top - scroller.getBoundingClientRect().top) : null,
+    }
+  })
+
+  async function readingAnchor(noteId) {
+    const anchor = await page.locator(`article[data-note-id="${noteId}"]`).elementHandle()
+    await anchor.evaluate((node) => {
+      const scroller = node.closest('.overflow-y-auto')
+      scroller.scrollTop += node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12
+    })
+    const before = await readingPosition(anchor)
+    assert.ok(before.top >= 0 && before.top <= 24, '验收应从列表中部已滚动的位置开始')
+    return { anchor, before }
+  }
+
+  async function expectFailure(cursor, action, message) {
+    trace.failedCursor = cursor
+    trace.message = message
+    const from = trace.reads.length
+    try {
+      const failed = await listResponse(cursor, action)
+      assert.equal(failed.status(), 503)
+      await retry.waitFor({ state: 'visible' })
+      await page.getByText(message, { exact: true }).waitFor({ state: 'visible' })
+      const requests = trace.reads.slice(from)
+      assert.ok(requests.length > 0 && requests.every((request) => request.cursor === cursor),
+        '自动重试应保留失败请求的游标')
+      report.injectedFaults.push({ kind: 'list-read-error', message, status: 503, requests })
+    } finally {
+      trace.failedCursor = undefined
+    }
+  }
+
+  try {
+    let originalRows
+    await run('列表续页失败与刷新失败：保留原卡和浏览位置，按原入口重试至末页', async () => {
+      const first = await openFirstPage()
+      assert.ok(first.nextCursor, '夹具应跨 50 条列表分页边界')
+      const firstIds = first.items.map(({ noteId }) => noteId)
+      await waitForCards(firstIds)
+      const { anchor, before } = await readingAnchor(firstIds[8])
+      await expectFailure(first.nextCursor, () => more.click(), '隔离注入：列表续页暂不可用')
+      assert.deepEqual(await listOrder(page), firstIds, '续页失败后应保留原卡')
+      assert.deepEqual(await readingPosition(anchor), before, '续页失败后应保留原卡的位置')
+      const retryFrom = trace.reads.length
+      const second = await listPage(first.nextCursor, () => retry.click())
+      assert.deepEqual(trace.reads.slice(retryFrom).map(({ cursor }) => cursor), [first.nextCursor],
+        '手动重试应只请求失败的续页')
+      const pages = [first, second]
+      originalRows = await readToEnd(pages)
+      assert.deepEqual(await readingPosition(anchor), before, '成功追加不应移动原卡')
+      await retry.waitFor({ state: 'hidden' })
+      const fullOrder = originalRows.map(({ noteId }) => noteId)
+      const refresh = page.getByRole('button', { name: '刷新笔记库', exact: true })
+      await expectFailure(null, () => refresh.click(), '隔离注入：列表刷新暂不可用')
+      assert.deepEqual(await listOrder(page), fullOrder, '刷新失败后应保留所有已载入的卡片')
+      assert.deepEqual(await readingPosition(anchor), before, '刷新失败后应保留原卡的位置')
+      const refreshFrom = trace.reads.length
+      await listPage(null, () => retry.click())
+      await retry.waitFor({ state: 'hidden' })
+      assert.deepEqual(trace.reads.slice(refreshFrom).map(({ cursor }) => cursor),
+        [null, ...pages.slice(0, -1).map(({ nextCursor }) => nextCursor)],
+        '手动刷新重试应从首页重新读回所有已加载页，并在末页停止')
+      await waitForCards(fullOrder)
+      assert.deepEqual(await readingPosition(anchor), before, '刷新重试成功后应保留原卡的位置')
+      await page.screenshot({ path: resolve(out, '13-list-retry-restored.png'), fullPage: true })
+      return { firstCursor: first.nextCursor, lastCursor: pages.at(-1).nextCursor,
+        total: fullOrder.length, originalPosition: before, order: fullOrder }
+    })
+
+    async function verifyRestart(fixture, previousVersionId, expectedRows, expectedOnFirstPage, updatedAtMillis) {
+      const first = await openFirstPage()
+      assert.ok(first.nextCursor)
+      const firstIds = first.items.map(({ noteId }) => noteId)
+      assert.equal(firstIds.includes(fixture.noteId), expectedOnFirstPage,
+        '页间写入前必须核实该篇位于该场景所需的页边界一侧')
+      await waitForCards(firstIds)
+      const { anchor, before } = await readingAnchor(firstIds[8])
+      const title = `${fixture.title}（页间新版）`
+      const body = `页间写入的新正文 ${title}`
+      const versionId = await uploadNote(token, {
+        noteId: fixture.noteId, title, body, baseVersionId: previousVersionId,
+        revision: 2, createdAtMillis: fixture.createdMillis, updatedAtMillis,
+        rootMillis: utc(2026, 11, 29, 1),
+      })
+      const rejected = await listResponse(first.nextCursor, () => more.click())
+      assert.equal(rejected.status(), 409, '页间写入后旧游标应返回 HTTP 409')
+      trace.failures.push({ url: rejected.url(), status: 409 })
+      const { code, message } = await rejected.json()
+      const correlationId = await rejected.headerValue('x-correlation-id')
+      assert.equal(code, 40901)
+      assert.ok(message.includes('从第一页重新开始') && correlationId)
+      await reload.waitFor({ state: 'visible' })
+      await page.getByText(correlationId, { exact: true }).waitFor({ state: 'visible' })
+      assert.deepEqual(await listOrder(page), firstIds, '游标失效提示应保留已读卡片')
+      assert.deepEqual(await readingPosition(anchor), before, '游标失效提示应保留原卡位置')
+      await more.waitFor({ state: 'hidden' })
+
+      const restarted = await listPage(null, () => reload.click())
+      assert.notEqual(restarted.nextCursor, first.nextCursor, '重开后必须使用新一轮的游标')
+      const pages = [restarted]
+      const rows = await readToEnd(pages)
+      assert.deepEqual(rows.map(({ noteId }) => noteId), expectedRows.map(({ noteId }) => noteId),
+        '重开后的整组行序应反映预期的页间移动')
+      const moved = rows.find(({ noteId }) => noteId === fixture.noteId)
+      assert.equal(moved.currentVersionId, versionId, '列表应在同一笔记身份下返回新当前版本')
+      if (updatedAtMillis === undefined) assert.equal(moved.lastModifiedAt ?? null, null)
+      else assert.equal(Date.parse(moved.lastModifiedAt), updatedAtMillis)
+      await page.locator(`article[data-note-id="${fixture.noteId}"]`)
+        .getByText(title, { exact: true }).waitFor({ state: 'visible' })
+      const current = await api('GET', `/api/v1/native-notes/${fixture.noteId}/current`, { token })
+      assert.equal(current.status, 200)
+      const draft = dataOf(current.body)
+      assert.equal(draft.upload.versionId, versionId)
+      assert.equal(JSON.parse(draft.inputJson).note.blocks[0].text, body)
+      return { rows, evidence: {
+        noteId: fixture.noteId, previousVersionId, versionId, firstIds, oldCursor: first.nextCursor,
+        failure: { status: 409, code, message, correlationId, originalPosition: before },
+        newCursor: restarted.nextCursor, lastCursor: pages.at(-1).nextCursor,
+        order: rows.map(({ noteId }) => noteId),
+      } }
+    }
+
+    let movedUp
+    await run('未读笔记前移使旧游标失效，重开后首行读回新版并完整续读', async () => {
+      const fixture = notes.jia3
+      const expected = [
+        originalRows.find(({ noteId }) => noteId === fixture.noteId),
+        ...originalRows.filter(({ noteId }) => noteId !== fixture.noteId),
+      ]
+      movedUp = await verifyRestart(fixture, fixture.v2, expected, false, utc(2026, 11, 29))
+      return movedUp.evidence
+    })
+
+    await run('已读笔记后移使旧游标失效，重开后下一页读回新版且全组无重漏', async () => {
+      const fixture = notes.jia1
+      const expected = movedUp.rows.filter(({ noteId }) => noteId !== fixture.noteId)
+      const insertAt = expected.findIndex((row) => Date.parse(row.lastModifiedAt ?? row.createdAt) < fixture.createdMillis)
+      assert.ok(insertAt >= 50, '旧端内容改动后回落到创建时间，该篇必须越过首屏边界')
+      expected.splice(insertAt, 0, movedUp.rows.find(({ noteId }) => noteId === fixture.noteId))
+      const result = await verifyRestart(fixture, fixture.v1, expected, true, undefined)
+      await page.screenshot({ path: resolve(out, '14-list-restarted-after-write.png'), fullPage: true })
+      return result.evidence
+    })
+  } finally {
+    await page.context().close()
+    for (const failure of trace.consoleFailures) {
+      if (!trace.failures.some(({ url, status }) => url === failure.url && status === failure.status)) {
+        report.consoleErrors.push(failure.text)
+      }
+    }
+  }
+}
+
+async function verifyTranscriptLocation(page, token) {
+  const seed = spawnSync('python3', [resolve(root, '../../scripts/ci/note-transcript-browser-fixture.py')], {
+    env: { ...process.env, ACCEPTANCE_BASE: API_BASE },
+    input: JSON.stringify({ access: token }),
+    encoding: 'utf8',
+    timeout: 185_000,
+  })
+  if (seed.error) throw seed.error
+  assert.equal(seed.status, 0, `隔离转写夹具失败：${seed.stderr.trim()}`)
+  const source = JSON.parse(seed.stdout)
+  const params = new URLSearchParams({
+    q: source.query, scope: 'note', sort: 'recent_created', match: 'any',
+  })
+  await page.goto(`${base}/search?${params}`, { waitUntil: 'domcontentloaded' })
+  const hit = page.locator(`a[data-search-result="note|${source.noteId}|"]`)
+  await hit.waitFor({ state: 'visible', timeout: 25_000 })
+  const target = new URL(await hit.getAttribute('href'), base)
+  assert.equal(target.searchParams.get('field'), 'transcript')
+  assert.equal(target.searchParams.get('sourceVersion'), source.versionId)
+  assert.equal(target.searchParams.get('sourceTask'), source.taskId)
+  assert.equal(target.searchParams.get('sourceSegment'), String(source.segmentIndex))
+  if (source.evidenceId) assert.equal(target.searchParams.get('sourceEvidence'), source.evidenceId)
+  const [readSegment] = await Promise.all([
+    page.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET'
+        && url.pathname === `/api/v1/native-notes/asr-tasks/${source.taskId}/segments`
+        && url.searchParams.get('offset') === String(source.segmentIndex)
+        && url.searchParams.get('limit') === '1'
+    }, { timeout: 25_000 }),
+    hit.click(),
+  ])
+  assert.equal(readSegment.status(), 200)
+  const { items } = dataOf(await readSegment.json())
+  assert.equal(items.length, 1)
+  assert.equal(items[0].index, source.segmentIndex)
+  if (source.evidenceId) assert.equal(items[0].evidenceId, source.evidenceId)
+  assert.equal(sha256(items[0].transcript), source.transcriptSha256)
+  const panel = page.locator('[data-search-derived="transcript"]')
+  const mark = panel.locator('mark').filter({ hasText: /^真实浏览器核对$/ })
+  await mark.waitFor({ state: 'visible', timeout: 25_000 })
+  await page.waitForFunction(() => {
+    const term = document.querySelector('[data-search-derived="transcript"] mark')
+    const rect = term?.getBoundingClientRect()
+    return rect && rect.top >= 0 && rect.bottom <= window.innerHeight
+  }, undefined, { timeout: 10_000 })
+  const panelText = await panel.innerText()
+  assert.ok(panelText.includes(source.query))
+  await page.screenshot({ path: resolve(out, '15-transcript-hit.png'), fullPage: true })
+  await page.getByRole('link', { name: '返回搜索结果' }).click()
+  await hit.and(page.locator('[aria-current="true"]')).waitFor({ state: 'visible', timeout: 25_000 })
+  const returned = new URL(page.url())
+  for (const [key, value] of params) assert.equal(returned.searchParams.get(key), value)
+  assert.equal(await hit.getAttribute('aria-current'), 'true')
+  const search = page.getByRole('textbox', { name: '全局搜索关键词' })
+  await search.fill('梯度')
+  await page.getByRole('button', { name: '搜索', exact: true }).click()
+  await page.getByText(NOTES.body.title, { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
+  return { source, panelText, returned: returned.pathname + returned.search }
+}
 
 try {
   browser = await chromium.launch()
@@ -947,9 +1252,10 @@ try {
     const summaryText = await summaryPanel.innerText()
     assert.ok(summaryText.includes(materialNote.summary),
       `页面应展示当前版本总结原文：${summaryText}`)
-    const marked = await search.$$eval('[data-search-highlight="excerpt"] mark',
-      (nodes) => nodes.map((node) => node.textContent))
-    assert.ok(marked.includes('梯度'), `总结命中应可见高亮：${JSON.stringify(marked)}`)
+    const mark = summaryPanel.locator('mark').filter({ hasText: /^梯度$/ })
+    await mark.waitFor({ state: 'visible', timeout: 10_000 })
+    const marked = await summaryPanel.locator('mark:visible').allTextContents()
+    assert.deepEqual(marked, ['梯度'], '总结来源面板应只高亮命中词')
     assert.equal(await search.locator('[data-search-hit="body"]').count(), 0,
       '总结命中不得伪造成正文命中')
     assert.equal(await search.locator('[data-search-derived="summary"]').count(), 1,
@@ -1291,6 +1597,10 @@ try {
     await yi.screenshot({ path: resolve(out, '11-list-yi.png'), fullPage: true })
     return { order }
   })
+
+  await verifyListRecovery(jia.token, NOTES)
+  await run('真实转写段落：匹配当前版本与分片身份，可见高亮，返回后继续搜索', () =>
+    verifyTranscriptLocation(page, jia.token))
 
   assert.deepEqual(report.consoleErrors, [], `浏览器控制台错误：${JSON.stringify(report.consoleErrors)}`)
   assert.equal(failedSteps, 0, `本轮有 ${failedSteps} 个步骤失败`)
