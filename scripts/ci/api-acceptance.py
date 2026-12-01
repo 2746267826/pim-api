@@ -280,14 +280,25 @@ def git_meta():
         except OSError:
             return None
 
+    def is_shallow():
+        try:
+            out = subprocess.run(["git", "rev-parse", "--git-path", "shallow"],
+                                 capture_output=True, text=True, timeout=10)
+            return os.path.isfile(out.stdout.strip())
+        except Exception:
+            return False
+
     script = "scripts/ci/api-acceptance.py"
     server = "src/Pim.Infrastructure/Notes/NoteMaterialUploadStore.cs"
     resolved_head = os.environ.get("GITHUB_SHA", "").strip() or head()
+    shallow = is_shallow()
     return {
         "head": resolved_head,
         "branch": os.environ.get("GITHUB_REF_NAME"),
         "scriptCommit": last_for(script) or resolved_head,
-        "serverRevision": last_for(server),
+        # 浅克隆拿不到跨提交历史时置空，避免把 HEAD 误记成服务端最后改动。
+        "serverRevision": None if shallow else last_for(server),
+        "shallowCheckout": shallow,
         "scriptSha256": file_sha(script),
         "serverFileSha256": file_sha(server),
     }
@@ -324,6 +335,10 @@ def build_note_version(note_id, note_obj, recordings, revision, root_ms,
     就是「同一冻结版本补传/续传」，可用来区分内容保存与上传受理时钟。
     """
     version_id = version_id or uuid.uuid4()
+    if note_obj.get("revision") != revision:
+        raise ValueError(
+            f"note.revision={note_obj.get('revision')} 与 manifest revision={revision} 不一致，"
+            "服务端会以「笔记原稿与材料版本不一致」拒绝")
     note_text = compact(note_obj)
     recording_texts = [compact(item) for item in recordings]
     input_json = ('{"schemaVersion":1,"id":"' + str(version_id)
@@ -691,7 +706,7 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
          "chunks": [{"segment": 1, "index": 1, "samples": 20 * 60 * AUDIO_SAMPLE_RATE,
                      "format": "wav", "mimeType": "audio/wav"}]},
     ]
-    first_material_note = dict(n1_v2, updatedAtMillis=upload_ms)
+    first_material_note = dict(n1_v2, revision=3, updatedAtMillis=upload_ms)
     first_material_pkg = build_note_version(
         n1, first_material_note, recordings_65, 3, upload_accept_ms, base_version_id=v2)
     status, payload, failed = publish_note_version(admin_token, first_material_pkg)
@@ -773,7 +788,7 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         # 恢复录音继续写入：e139 只规定了「首次保存新录音」和「后续组包/补传/转写/整理」，
         # 未规定同一录音续录段是否算新的内容保存，故只取证不判硬条件。
         resumed_pkg = build_note_version(
-            n1, dict(first_material_note, updatedAtMillis=record_ms), recordings_70, 4,
+            n1, dict(first_material_note, revision=4, updatedAtMillis=record_ms), recordings_70, 4,
             record_ms, base_version_id=v3)
         status, payload, failed = publish_note_version(admin_token, resumed_pkg)
         v4 = (data_of(payload) or {}).get("versionId") if status == 200 else None
@@ -896,6 +911,7 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         processing_entry.update({
             "statusRead": read_status, "statusBefore": (data_of(read_state) or {}).get("state"),
             "startStatus": start_status, "startState": first_state,
+            "startBody": brief(start_state, 300),
             "pollStatus": final_status, "finalState": final_state,
             "clockAfterStart": processing_clock,
         })
