@@ -138,6 +138,7 @@ jobs:
           PIM_ACCEPTANCE_SEED_MANIFEST: ${{ runner.temp }}/seed-manifest.json
           PIM_ACCEPTANCE_SEED_CREDENTIALS: ${{ runner.temp }}/seed-credentials.json
           PIM_PAGING_EVIDENCE: ${{ runner.temp }}/note-paging.json
+          PIM_PROCESSING_CLOCK_EVIDENCE: ${{ runner.temp }}/note-processing-clock.json
           A02A04_SEED_ONLY: ${{ inputs.seed_only && '1' || '0' }}
         run: |
           set +e
@@ -172,6 +173,7 @@ jobs:
             "$RUNNER_TEMP/api.log" \
             "$RUNNER_TEMP/note-acceptance.json" \
             "$RUNNER_TEMP/note-paging.json" \
+            "$RUNNER_TEMP/note-processing-clock.json" \
             "$RUNNER_TEMP/seed-manifest.json"
 
       - name: 上传日志
@@ -184,6 +186,7 @@ jobs:
             ${{ runner.temp }}/api.log
             ${{ runner.temp }}/note-acceptance.json
             ${{ runner.temp }}/note-paging.json
+            ${{ runner.temp }}/note-processing-clock.json
             ${{ runner.temp }}/seed-manifest.json
           retention-days: 14
           if-no-files-found: warn

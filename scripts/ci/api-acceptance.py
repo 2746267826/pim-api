@@ -649,6 +649,36 @@ def run_paging_probe(facts, credentials_path):
     }
 
 
+def run_processing_clock_probe(credentials_path):
+    """把处理时钟探针并入同一 job（API 仍在线时）。
+
+    探针文件由处理岗维护；未交付时显式记「未执行」，不静默跳过。非零退出记入失败。
+    """
+    script = Path(__file__).with_name("note-processing-clock-probe.py")
+    if not script.is_file():
+        not_run("处理时钟探针", "scripts/ci/note-processing-clock-probe.py 尚未交付")
+        return
+    if not credentials_path or not os.path.isfile(credentials_path):
+        not_run("处理时钟探针", "缺少本次运行的一次性甲乙凭据文件")
+        return
+    evidence_path = os.environ.get("PIM_PROCESSING_CLOCK_EVIDENCE", "").strip()
+    env = dict(os.environ)
+    env["ACCEPTANCE_BASE"] = BASE
+    env["PIM_ACCEPTANCE_SEED_CREDENTIALS"] = credentials_path
+    if evidence_path:
+        env["PIM_PROCESSING_CLOCK_EVIDENCE"] = evidence_path
+    env.pop("A02A04_SEED_ONLY", None)
+    print("\n[Q] 处理时钟 / 处理入口（scripts/ci/note-processing-clock-probe.py）")
+    result = subprocess.run([sys.executable, str(script)], env=env, check=False)
+    check("处理时钟探针通过", result.returncode == 0, f"rc={result.returncode}")
+    EVIDENCE["processingClockProbe"] = {
+        "script": "scripts/ci/note-processing-clock-probe.py",
+        "sha256": sha256_file(str(script)),
+        "evidence": os.path.basename(evidence_path) if evidence_path else None,
+        "returnCode": result.returncode,
+    }
+
+
 def run_note_domain(admin_token, admin_username=None, admin_password=None):
     """A02/A04 首批：真实 API 的甲/乙合成清单与实测取证。
 
@@ -1216,7 +1246,9 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
             print(f"  证据 JSON：{evidence_path}")
         return
 
-    run_paging_probe(seed, os.environ.get("PIM_ACCEPTANCE_SEED_CREDENTIALS", "").strip())
+    credentials_path = os.environ.get("PIM_ACCEPTANCE_SEED_CREDENTIALS", "").strip()
+    run_paging_probe(seed, credentials_path)
+    run_processing_clock_probe(credentials_path)
 
     print("\n[J] 全文搜索 A04（真实 /api/v1/search 笔记域）")
     status, result, _ = search_notes(admin_token, "梯度")
