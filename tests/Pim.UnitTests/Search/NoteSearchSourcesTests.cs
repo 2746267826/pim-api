@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -215,6 +216,172 @@ public sealed class NoteSearchSourcesTests : IDisposable
         using var otherClient = AuthRegistrationTestHost.Authed(factory, other.AccessToken);
         Assert.Equal(0, await SearchTotalAsync(otherClient,
             "q=%E5%91%A8%E4%BA%94&scope=note&noteFields=body"));
+    }
+
+    [Fact]
+    public async Task ConfirmingCloudResolvesOnlyViewedCandidateAndKeepsEveryOriginalPackage()
+    {
+        using var factory = CreateHost();
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            factory, "note-search-resolve-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+        var noteId = Guid.NewGuid();
+        var currentVersion = Guid.NewGuid();
+        await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "云端确认笔记", 1_700_000_000_000L, 1_700_000_000_000L,
+            noteId, currentVersion, null, 1,
+            [Markdown("周六复核 实验数据")], Summary: "学习率"));
+        var firstPending = Guid.NewGuid();
+        await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "云端确认笔记", 1_700_000_000_000L, 1_700_000_100_000L,
+            noteId, firstPending, Guid.NewGuid(), 2,
+            [Markdown("周五复核 实验数据")], Summary: "学习率"));
+        var secondPending = Guid.NewGuid();
+        await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "云端确认笔记", 1_700_000_000_000L, 1_700_000_200_000L,
+            noteId, secondPending, Guid.NewGuid(), 3,
+            [Markdown("周一复核 实验数据")], Summary: "学习率"));
+
+        var beforeFirst = await SearchAsync(client,
+            "q=%E5%91%A8%E4%BA%94&scope=note&noteFields=body");
+        var beforeFirstLocation = Assert.Single(Assert.Single(
+            beforeFirst.GetProperty("items").EnumerateArray())
+            .GetProperty("fieldLocations").EnumerateArray());
+        Assert.Equal(firstPending, beforeFirstLocation.GetProperty("versionId").GetGuid());
+        Assert.True(beforeFirstLocation.GetProperty("pending").GetBoolean());
+        var beforeSecond = await SearchAsync(client,
+            "q=%E5%91%A8%E4%B8%80&scope=note&noteFields=body");
+        var beforeSecondLocation = Assert.Single(Assert.Single(
+            beforeSecond.GetProperty("items").EnumerateArray())
+            .GetProperty("fieldLocations").EnumerateArray());
+        Assert.Equal(secondPending, beforeSecondLocation.GetProperty("versionId").GetGuid());
+        Assert.True(beforeSecondLocation.GetProperty("pending").GetBoolean());
+
+        using var missingExpected = await client.PostAsJsonAsync(
+            $"/api/v1/native-notes/versions/{firstPending:D}/resolve-conflict", new { });
+        Assert.Equal(HttpStatusCode.BadRequest, missingExpected.StatusCode);
+        Assert.Equal(40001, (await AuthRegistrationTestHost.ReadErrorAsync(missingExpected)).Code);
+
+        using var resolvedResponse = await client.PostAsJsonAsync(
+            $"/api/v1/native-notes/versions/{firstPending:D}/resolve-conflict",
+            new { expectedCurrentVersionId = currentVersion });
+        Assert.Equal(HttpStatusCode.OK, resolvedResponse.StatusCode);
+        var resolved = (await AuthRegistrationTestHost.ReadJsonAsync(resolvedResponse))
+            .GetProperty("data");
+        Assert.Equal(firstPending, resolved.GetProperty("versionId").GetGuid());
+        Assert.Equal(currentVersion, resolved.GetProperty("currentVersionId").GetGuid());
+        Assert.Equal("Uploaded", resolved.GetProperty("phase").GetString());
+        Assert.False(resolved.GetProperty("isCurrent").GetBoolean());
+        Assert.False(resolved.GetProperty("hasConflict").GetBoolean());
+        var list = (await AuthRegistrationTestHost.ReadJsonAsync(
+            await client.GetAsync("/api/v1/native-notes?limit=20"))).GetProperty("data");
+        var conflictItem = Assert.Single(list.GetProperty("items").EnumerateArray(),
+            item => item.GetProperty("noteId").GetGuid() == noteId);
+        Assert.True(conflictItem.GetProperty("hasConflict").GetBoolean());
+        Assert.Equal(currentVersion, conflictItem.GetProperty("currentVersionId").GetGuid());
+
+        // Confirming one candidate must not merge its content into current or close another
+        // candidate that was submitted concurrently.
+        Assert.Equal(0, await SearchTotalAsync(client,
+            "q=%E5%91%A8%E4%BA%94&scope=note&noteFields=body"));
+        var cloud = await SearchAsync(client,
+            "q=%E5%91%A8%E5%85%AD&scope=note&noteFields=body");
+        var cloudItem = Assert.Single(cloud.GetProperty("items").EnumerateArray());
+        var cloudLocation = Assert.Single(
+            cloudItem.GetProperty("fieldLocations").EnumerateArray());
+        Assert.Equal(currentVersion, cloudLocation.GetProperty("versionId").GetGuid());
+        Assert.False(cloudLocation.GetProperty("pending").GetBoolean());
+        var stillPending = await SearchAsync(client,
+            "q=%E5%91%A8%E4%B8%80&scope=note&noteFields=body");
+        var stillPendingLocation = Assert.Single(Assert.Single(
+            stillPending.GetProperty("items").EnumerateArray())
+            .GetProperty("fieldLocations").EnumerateArray());
+        Assert.Equal(secondPending, stillPendingLocation.GetProperty("versionId").GetGuid());
+        Assert.True(stillPendingLocation.GetProperty("pending").GetBoolean());
+
+        // Every confirmed candidate package stays readable by its original version id, including
+        // its bundle, even though it is no longer a search source.
+        using var candidate = await client.GetAsync(
+            $"/api/v1/native-notes/versions/{firstPending:D}");
+        Assert.Equal(HttpStatusCode.OK, candidate.StatusCode);
+        var candidateData = (await AuthRegistrationTestHost.ReadJsonAsync(candidate))
+            .GetProperty("data");
+        Assert.Equal("Uploaded", candidateData.GetProperty("upload").GetProperty("phase")
+            .GetString());
+        Assert.False(candidateData.GetProperty("upload").GetProperty("hasConflict").GetBoolean());
+        Assert.Contains("周五复核",
+            candidateData.GetProperty("inputJson").GetString(), StringComparison.Ordinal);
+        using var bundle = await client.GetAsync(
+            $"/api/v1/native-notes/versions/{firstPending:D}/bundle");
+        Assert.Equal(HttpStatusCode.OK, bundle.StatusCode);
+        Assert.Equal("application/zip", bundle.Content.Headers.ContentType?.MediaType);
+
+        var other = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            factory, "note-search-resolve-other-" + Guid.NewGuid().ToString("N"));
+        using var otherClient = AuthRegistrationTestHost.Authed(factory, other.AccessToken);
+        using var otherResolve = await otherClient.PostAsJsonAsync(
+            $"/api/v1/native-notes/versions/{secondPending:D}/resolve-conflict",
+            new { expectedCurrentVersionId = currentVersion });
+        Assert.Equal(HttpStatusCode.NotFound, otherResolve.StatusCode);
+
+        using var secondResolved = await client.PostAsJsonAsync(
+            $"/api/v1/native-notes/versions/{secondPending:D}/resolve-conflict",
+            new { expectedCurrentVersionId = currentVersion });
+        Assert.Equal(HttpStatusCode.OK, secondResolved.StatusCode);
+        var afterSecond = (await AuthRegistrationTestHost.ReadJsonAsync(
+            await client.GetAsync("/api/v1/native-notes?limit=20"))).GetProperty("data");
+        var resolvedItem = Assert.Single(afterSecond.GetProperty("items").EnumerateArray(),
+            item => item.GetProperty("noteId").GetGuid() == noteId);
+        Assert.False(resolvedItem.GetProperty("hasConflict").GetBoolean());
+        Assert.Equal(0, await SearchTotalAsync(client,
+            "q=%E5%91%A8%E4%B8%80&scope=note&noteFields=body"));
+
+        // Content shared by both versions remains visible from the ordinary current source only.
+        var shared = await SearchAsync(client,
+            "q=%E5%AE%9E%E9%AA%8C%E6%95%B0%E6%8D%AE&scope=note&noteFields=body");
+        var sharedItem = Assert.Single(shared.GetProperty("items").EnumerateArray());
+        var sharedLocation = Assert.Single(
+            sharedItem.GetProperty("fieldLocations").EnumerateArray());
+        Assert.Equal(currentVersion, sharedLocation.GetProperty("versionId").GetGuid());
+        Assert.False(sharedLocation.GetProperty("pending").GetBoolean());
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync(
+            $"/api/v1/native-notes/versions/{firstPending:D}/bundle")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync(
+            $"/api/v1/native-notes/versions/{secondPending:D}/bundle")).StatusCode);
+
+        // A candidate still pending after the cloud advances must reject the stale expectation
+        // without deleting either package.
+        var staleCandidate = Guid.NewGuid();
+        await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "云端确认笔记", 1_700_000_000_000L, 1_700_000_300_000L,
+            noteId, staleCandidate, Guid.NewGuid(), 4,
+            [Markdown("周二复核")], Summary: "学习率"));
+        var newerCurrent = Guid.NewGuid();
+        await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "云端确认笔记", 1_700_000_000_000L, 1_700_000_400_000L,
+            noteId, newerCurrent, currentVersion, 5,
+            [Markdown("周日更新")], Summary: "学习率"));
+        using var stale = await client.PostAsJsonAsync(
+            $"/api/v1/native-notes/versions/{staleCandidate:D}/resolve-conflict",
+            new { expectedCurrentVersionId = currentVersion });
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        Assert.Equal(40901, (await AuthRegistrationTestHost.ReadErrorAsync(stale)).Code);
+        var current = (await AuthRegistrationTestHost.ReadJsonAsync(
+            await client.GetAsync($"/api/v1/native-notes/{noteId:D}/current")))
+            .GetProperty("data");
+        Assert.Equal(newerCurrent, current.GetProperty("upload").GetProperty("versionId")
+            .GetGuid());
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync(
+            $"/api/v1/native-notes/versions/{staleCandidate:D}")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync(
+            $"/api/v1/native-notes/versions/{newerCurrent:D}")).StatusCode);
+        var staleSource = await SearchAsync(client,
+            "q=%E5%91%A8%E4%BA%8C&scope=note&noteFields=body");
+        var staleLocation = Assert.Single(Assert.Single(
+            staleSource.GetProperty("items").EnumerateArray())
+            .GetProperty("fieldLocations").EnumerateArray());
+        Assert.Equal(staleCandidate, staleLocation.GetProperty("versionId").GetGuid());
+        Assert.True(staleLocation.GetProperty("pending").GetBoolean());
     }
 
     [Fact]

@@ -49,6 +49,8 @@ public sealed record NoteMaterialVersionDto(
 
 public sealed record PromoteNoteMaterialVersionRequest(Guid? ExpectedCurrentVersionId);
 
+public sealed record ResolveNoteMaterialConflictRequest(Guid ExpectedCurrentVersionId);
+
 public sealed record CloneNoteMaterialVersionRequest(
     Guid? ExpectedCurrentVersionId,
     BeginNoteMaterialUploadRequest Material);

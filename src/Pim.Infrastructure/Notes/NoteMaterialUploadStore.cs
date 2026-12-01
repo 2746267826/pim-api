@@ -573,6 +573,35 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         return await DescribeAsync(userId, versionId, entry, ledger, files, ct);
     }
 
+    /// <summary>
+    /// Confirms that the current cloud version remains the final source and closes the viewed
+    /// pending candidate. Other concurrently submitted candidates stay pending; every original
+    /// package and version id remains readable and nothing is merged into current.
+    /// </summary>
+    public async Task<NoteMaterialUploadDto> ResolveConflictAsync(Guid userId, Guid versionId,
+        Guid expectedCurrentVersionId, CancellationToken ct = default)
+    {
+        if (expectedCurrentVersionId == Guid.Empty)
+            throw Invalid("必须指定当前云端版本");
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        var entry = Find(ledger, versionId);
+        if (entry.Phase != "Conflict" || !entry.HasConflict)
+            throw Conflict("该材料不是待确认候选，请刷新后重试；所有材料仍保留");
+        var current = Current(ledger, entry.NoteId);
+        if (current is null || current != expectedCurrentVersionId || current == versionId)
+            throw Conflict("当前版本已变化，请重新读取后再确认；双方材料仍保留");
+        var files = NoteMaterialManifestValidator.Validate(
+            await RequestAsync(userId, versionId, ct), ReadLimits);
+        for (var index = 0; index < files.Count; index++)
+            await VerifyFileAsync(userId, versionId, index, files[index], ct);
+
+        entry = entry with { Phase = "Uploaded", HasConflict = false };
+        ledger.Versions[Key(versionId)] = entry;
+        await SaveLedgerAsync(userId, ledger, ct);
+        return await DescribeAsync(userId, versionId, entry, ledger, files, ct);
+    }
+
     public async Task ReadFileAsync(Guid userId, Guid versionId, int fileIndex, Stream output, CancellationToken ct = default)
     {
         await using var lease = await LockAsync(userId, ct);
