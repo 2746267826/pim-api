@@ -87,7 +87,7 @@ public sealed class AiUsageLimitTests
         Assert.Equal(2, usage.CostKnownRequestCount);
         Assert.Equal(2, usage.CostUnknownRequestCount);
         Assert.Equal(1, usage.CostExcludedRequestCount);
-        Assert.Equal(AiUsageLimitStatuses.Normal, usage.TokenStatus);
+        Assert.Equal(AiUsageLimitStatuses.Unknown, usage.TokenStatus);
         Assert.Equal(AiUsageLimitStatuses.Warning, usage.CostStatus);
         Assert.Equal(AiUsageLimitStatuses.Warning, usage.Status);
         Assert.Contains(usage.CoverageNotes, note => note.Contains("Token", StringComparison.Ordinal));
