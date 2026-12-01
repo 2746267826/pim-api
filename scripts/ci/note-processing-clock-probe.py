@@ -27,6 +27,7 @@ UPSTREAM = "http://127.0.0.1:55999"
 PROCESSING = "/api/v1/native-notes/processing"
 VERSIONS = "/api/v1/native-notes/versions"
 ASR_TASKS = "/api/v1/native-notes/asr-tasks"
+DERIVED_TASKS = "/api/v1/native-notes/derived-tasks"
 ROUTING = "/api/v1/native-notes/asr-routing/config"
 MODEL_SETTINGS = "/api/v1/ai/model-settings"
 CREATED = api.utc_ms(2026, 10, 1)
@@ -86,12 +87,13 @@ def add_model(token, model, capabilities, **options):
 
 
 def configure(token):
-    text = add_model(token, "e139-acceptance-text", ["Text"])
+    text = add_model(token, "e139-acceptance-text", ["Text", "Vision"])
     asr = add_model(token, "mimo-v2.5-asr", ["Transcription"], asrPresetId="mimo-asr")
     settings = request("GET", MODEL_SETTINGS, token)
     request("PUT", MODEL_SETTINGS, token, {
         "expectedRevision": settings["revision"], "enabled": True,
-        "textModelId": text, "noteOrganizationModelId": text, "transcriptionModelId": asr,
+        "textModelId": text, "visionModelId": text, "noteOrganizationModelId": text,
+        "transcriptionModelId": asr,
     })
     preferences = request("GET", PROCESSING + "/preferences", token)
     request("PUT", PROCESSING + "/preferences", token, {
@@ -448,6 +450,23 @@ def exercise_windows_resume(token, evidence, fixture):
     check_windows_photo_download(token, package, evidence)
     processing = evidence["processing"] = {}
     process_note(token, False, processing, package, query)
+    task_id = processing["lastRead"]["derived"]["taskId"]
+    derived = request("GET", f"{DERIVED_TASKS}/{task_id}/receipt", token)
+    photo = photos[0]
+    sources = [item for item in derived["sources"] if item["kind"] == "Photo"]
+    batches = derived["batches"]
+    evidence["photoProcessingReceipt"] = {
+        "taskId": task_id, "sourceVersionId": derived["sourceVersionId"],
+        "sources": sources, "batches": batches,
+    }
+    require(derived["taskId"] == task_id and derived["sourceVersionId"] == package["versionId"] and
+            derived["noteId"] == package["noteId"] and len(sources) == len(batches) == 1 and
+            sources[0]["sourcePath"] == photo["path"] and sources[0]["sourceSha256"] == photo["sha256"] and
+            sources[0]["blockId"] == photo["blockId"] and sources[0]["status"] == "Consumed" and
+            batches[0]["sourceIds"] == [sources[0]["sourceId"]] and
+            batches[0]["plannedImages"] == batches[0]["actualImages"] == 1 and
+            batches[0]["binding"]["verified"] and batches[0]["binding"]["aiCallLogId"],
+            "Derived-task receipt did not verify the originally uploaded photo input")
 
 
 def exercise_late_receipt(token, evidence):
