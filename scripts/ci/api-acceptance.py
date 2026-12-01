@@ -1027,9 +1027,9 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
             HARNESS_NOTES.append({
                 "name": "e139⑤ 原夹具的 409/40901 前置与后置探针成功（run 本轮）",
                 "kind": "fixture",
-                "detail": precondition + " 后置 scripts/ci/note-processing-clock-probe.py 已用"
-                          "同一 job 的模拟上游实际受理并处理完成（正文整理 + 录音 ASR Succeeded），"
-                          "处理前/受理后/完成后的时钟读回一致，见 [Q] 与 note-processing-clock.json。",
+                "detail": precondition + " 后置 scripts/ci/note-processing-clock-probe.py 在同一 job "
+                          "末尾执行（见 [Q]），是否受理/完成与时钟是否一致以该步实际退出码和 "
+                          "note-processing-clock.json 为准，此处不预判成功。",
             })
             print("  NOTE e139⑤ 原前置夹具 409/40901：" + precondition)
             print("       后置处理时钟探针已在同一 job 成功受理并完成两条任务。")
@@ -2997,6 +2997,13 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
     # 处理时钟探针放在笔记域其余断言之后：它会改空库的模型设置并在甲下另写两篇
     # 合成笔记，所以上面所有列表、计数与夹具断言已经先跑完并留在原序。
     run_processing_clock_probe(credentials_path)
+    probe_result = EVIDENCE.get("processingClockProbe") or {}
+    for note in HARNESS_NOTES:
+        if str(note.get("name", "")).startswith("e139⑤"):
+            note["detail"] += (
+                f" 本轮实际：[Q] returnCode={probe_result.get('returnCode')}，"
+                f"证据={probe_result.get('evidence') or '未写出'}；"
+                "returnCode=0 即真实受理/完成与时钟读回通过，非零以 [Q] 输出与证据为准。")
 
     EVIDENCE["triage"] = TRIAGE
     EVIDENCE["harnessNotes"] = HARNESS_NOTES
