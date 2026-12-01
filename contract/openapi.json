@@ -3035,6 +3035,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "costBasis": {
+            "enum": [
+              "configured_estimate",
+              "provider_actual"
+            ],
+            "type": "string"
+          },
           "costLimit": {
             "format": "double",
             "nullable": true,
@@ -3073,6 +3080,7 @@
         },
         "required": [
           "connectionId",
+          "costBasis",
           "enabled",
           "period",
           "revision",
@@ -3109,6 +3117,9 @@
       "AiUsageLimitSnapshotDto": {
         "additionalProperties": false,
         "properties": {
+          "costBasis": {
+            "type": "string"
+          },
           "costLimit": {
             "format": "double",
             "nullable": true,
@@ -3155,6 +3166,7 @@
           }
         },
         "required": [
+          "costBasis",
           "costUnknownRequestCount",
           "endsAt",
           "requestCount",
@@ -3172,6 +3184,17 @@
           },
           "connectionName": {
             "type": "string"
+          },
+          "costBasis": {
+            "enum": [
+              "configured_estimate",
+              "provider_actual"
+            ],
+            "type": "string"
+          },
+          "costExcludedRequestCount": {
+            "format": "int32",
+            "type": "integer"
           },
           "costKnownRequestCount": {
             "format": "int32",
@@ -3269,6 +3292,8 @@
         "required": [
           "connectionId",
           "connectionName",
+          "costBasis",
+          "costExcludedRequestCount",
           "costKnownRequestCount",
           "costStatus",
           "costUnknownRequestCount",
@@ -23742,6 +23767,14 @@
       "SaveAiUsageLimitRuleRequest": {
         "additionalProperties": false,
         "properties": {
+          "costBasis": {
+            "enum": [
+              "configured_estimate",
+              "provider_actual"
+            ],
+            "nullable": true,
+            "type": "string"
+          },
           "costLimit": {
             "format": "double",
             "nullable": true,
