@@ -257,10 +257,10 @@ beforeEach(() => {
     versionId,
     baseVersionId: null,
     currentVersionId: versionId,
-    phase: 'Conflict',
+    phase: 'Uploaded',
     complete: true,
-    isCurrent: false,
-    hasConflict: true,
+    isCurrent: true,
+    hasConflict: false,
     savedAt: material.upload.createdAt,
     expiresAt: material.upload.expiresAt,
     verifiedAt: material.upload.createdAt,
@@ -271,9 +271,9 @@ beforeEach(() => {
     files: [],
     conflicts: [],
     cleanup: {
-      eligible: false,
-      state: 'conflict-unresolved',
-      retainReasons: ['conflict-unresolved'],
+      eligible: true,
+      state: 'cleanable',
+      retainReasons: [],
     },
   })
   nativeApi.version.mockImplementation(async (id: string) =>
