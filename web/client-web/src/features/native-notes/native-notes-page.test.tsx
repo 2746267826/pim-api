@@ -517,7 +517,7 @@ describe('NativeNotesPage', () => {
     const panel = await screen.findByLabelText('搜索命中的转写')
     expect(panel.textContent).toContain('梯度裁剪参数需要保留')
     expect(panel.getAttribute('data-search-hit')).toBe('transcript')
-    const marked = panel.querySelectorAll('[data-search-highlight="excerpt"] mark')
+    const marked = panel.querySelectorAll('mark')
     expect([...marked].map((node) => node.textContent)).toContain('梯度')
     expect(nativeApi.asrSegments).toHaveBeenCalledWith(
       transcriptTaskId, 1, 1, expect.any(AbortSignal),

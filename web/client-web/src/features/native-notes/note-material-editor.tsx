@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQueries, useQuery } from '@tanstack/react-query'
 import { Camera, Download, ImagePlus, PenLine, Plus, RotateCcw, Save, Trash2 } from 'lucide-react'
 import { Button, Card, InlineAlert, Input, Label, PageHeader, Skeleton, StatusBadge, Textarea } from '@/components/ui'
 import { formatTime } from '@/lib/datetime'
@@ -475,33 +475,35 @@ function LoadedEditor({
   const targetField = searchTarget?.field ?? ''
   const targetIndex = searchTarget?.index ?? null
   const transcriptTarget = searchTarget?.field === 'transcript' ? searchTarget : null
-  const transcriptQuery = useQuery({
+  const transcriptQueries = transcriptTarget && baseVersionId ? [{
     queryKey: [
       'native-note-transcript',
       ownerId,
       serverBinding,
       noteId,
       baseVersionId,
-      transcriptTarget?.query ?? '',
-      transcriptTarget?.index ?? null,
-      transcriptTarget?.sourceTaskId ?? '',
-      transcriptTarget?.sourceSegmentIndex ?? null,
-      transcriptTarget?.sourceEvidenceId ?? '',
+      transcriptTarget.query,
+      transcriptTarget.index,
+      transcriptTarget.sourceVersionId ?? null,
+      transcriptTarget.sourceTaskId ?? null,
+      transcriptTarget.sourceSegmentIndex ?? null,
+      transcriptTarget.sourceEvidenceId ?? null,
     ],
-    queryFn: ({ signal }) => loadTranscriptSource(api, {
+    queryFn: ({ signal }: { signal: AbortSignal }) => loadTranscriptSource(api, {
       noteId,
-      versionId: baseVersionId!,
-      target: transcriptTarget!,
+      versionId: baseVersionId,
+      target: transcriptTarget,
     }, signal),
-    enabled: Boolean(transcriptTarget && baseVersionId),
     staleTime: 15_000,
     retry: 1,
-  })
+  }] : []
+  const [transcriptQuery] = useQueries({ queries: transcriptQueries })
 
   // 总结/概览/标签不在正文编辑区，但属于当前版本原稿的可见整理产物：
   // 用同一来源文本定位，再在本页展示并高亮命中片段，避免把用户丢到“elsewhere”。
   const derivedTagsText = useMemo(() => derivedTags.join('、'), [derivedTags])
-  const transcriptText = transcriptQuery.data?.status === 'ok' ? transcriptQuery.data.text : ''
+  const transcriptSource = transcriptQuery?.data
+  const transcriptText = transcriptSource?.status === 'ok' ? transcriptSource.text : ''
   const derivedSources = useMemo<Record<string, string>>(() => ({
     summary: derivedSummary,
     overview: derivedOverview,
@@ -516,6 +518,7 @@ function LoadedEditor({
   }, [targetDerivedField, targetStatus])
 
   useEffect(() => {
+    if (targetField === 'transcript') return
     setTargetExcerpt(null)
     setTargetBlockId(null)
     setTargetTitle(false)
@@ -560,10 +563,6 @@ function LoadedEditor({
       return true
     }
     const locate = (): boolean => {
-      if (field === 'transcript') {
-        // 转写分片需要先按任务/版本/段号读取；由下方的转写来源 effect 统一收口。
-        return true
-      }
       if (field === 'title') {
         const element = titleRef.current
         const found = element && noteSearchTextMatches(
@@ -643,54 +642,53 @@ function LoadedEditor({
 
   useEffect(() => {
     if (!transcriptTarget) return
+    setTargetBlockId(null)
+    setTargetTitle(false)
+    setTargetExcerpt(null)
+    setTargetDerivedField(null)
+    setTargetSourceMessage(null)
     if (!baseVersionId) {
       setTargetStatus('unavailable')
       setTargetSourceMessage('当前编辑器不是已保存版本，无法核对转写来源。')
       onSearchTargetStatus?.('unavailable')
       return
     }
-    if (transcriptQuery.isPending) {
+    if (transcriptQuery?.isPending) {
       setTargetStatus('idle')
       onSearchTargetStatus?.('idle')
       return
     }
-    if (transcriptQuery.isError) {
+    if (transcriptQuery?.isError) {
       setTargetStatus('unavailable')
       setTargetSourceMessage(`转写来源读取失败：${errorText(transcriptQuery.error)}`)
       onSearchTargetStatus?.('unavailable')
       return
     }
-    const result = transcriptQuery.data
+    const result = transcriptSource
     if (!result) return
     if (result.status === 'ok') {
       const excerpt = noteSearchExcerpt(result.text, transcriptTarget.query)
       if (!excerpt) {
-        setTargetExcerpt(null)
-        setTargetDerivedField(null)
         setTargetStatus('missing')
-        setTargetSourceMessage(null)
         onSearchTargetStatus?.('missing')
         return
       }
       setTargetExcerpt(excerpt)
       setTargetDerivedField('transcript')
       setTargetStatus('found')
-      setTargetSourceMessage(null)
       onSearchTargetStatus?.('found')
       return
     }
-    setTargetExcerpt(null)
-    setTargetDerivedField(null)
     setTargetStatus(result.status === 'no_match' ? 'missing' : 'unavailable')
     setTargetSourceMessage(result.message)
     onSearchTargetStatus?.(result.status === 'no_match' ? 'missing' : 'unavailable')
   }, [
     baseVersionId,
     onSearchTargetStatus,
-    transcriptQuery.data,
-    transcriptQuery.error,
-    transcriptQuery.isError,
-    transcriptQuery.isPending,
+    transcriptQuery?.error,
+    transcriptQuery?.isError,
+    transcriptQuery?.isPending,
+    transcriptSource,
     transcriptTarget,
   ])
   useLayoutEffect(() => {
