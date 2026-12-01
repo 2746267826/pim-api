@@ -591,8 +591,13 @@ public sealed class NoteMcpOperationStoreRealDbTests
         var firstBefore = await database.Db.NoteMcpOperations.AsNoTracking()
             .SingleAsync(x => x.OwnerId == owner && x.RequestId == firstRequestId);
         var firstCreatedAt = firstBefore.CreatedAt;
+        var firstFingerprint = firstBefore.Fingerprint;
+        // Move the clock past the first write before seeding so the seeded rows and the new
+        // write are unambiguously newer. Otherwise the first and new rows share completed_at
+        // and the request-id tie-break can fold the new row instead of the intended oldest.
+        clock.Advance(TimeSpan.FromDays(30));
         await SeedOperationsAsync(database, owner, noteId, 49_999, retained: true,
-            clock.GetUtcNow() + TimeSpan.FromDays(30));
+            clock.GetUtcNow());
         Assert.Equal(50_000, await database.Db.NoteMcpOperations
             .CountAsync(x => x.OwnerId == owner));
         Assert.Equal(50_000, await database.Db.NoteMcpOperations
@@ -609,8 +614,8 @@ public sealed class NoteMcpOperationStoreRealDbTests
         Assert.Equal(2, calls);
         Assert.Equal(50_001, await database.Db.NoteMcpOperations
             .CountAsync(x => x.OwnerId == owner));
-        Assert.True(await database.Db.NoteMcpOperations
-            .CountAsync(x => x.OwnerId == owner && x.ResponseJson != null) <= 50_000);
+        Assert.Equal(50_000, await database.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == owner && x.ResponseJson != null));
 
         var folded = await database.Db.NoteMcpOperations.AsNoTracking()
             .SingleAsync(x => x.OwnerId == owner && x.RequestId == firstRequestId);
@@ -618,7 +623,19 @@ public sealed class NoteMcpOperationStoreRealDbTests
         Assert.Null(folded.ResponseJson);
         Assert.NotNull(folded.ResponsePurgedAt);
         Assert.Equal(firstCreatedAt, folded.CreatedAt);
-        Assert.False(string.IsNullOrWhiteSpace(folded.Fingerprint));
+        Assert.Equal(firstFingerprint, folded.Fingerprint);
+
+        // The newest receipt stays replayable byte-for-byte and does not run the mutation again.
+        var newestReplay = await RunAsync(store, owner, noteId, newRequestId, new { value = "new" },
+            _ =>
+            {
+                calls++;
+                return Task.FromResult(Result(owner, noteId, newRequestId, clock, "must not run"));
+            });
+        Assert.Equal("new", newestReplay.Result);
+        Assert.True(newestReplay.Receipt.Replayed);
+        Assert.Contains("已幂等重放", newestReplay.Receipt.Message);
+        Assert.Equal(2, calls);
 
         var replay = await Assert.ThrowsAsync<NativeNoteMcpOperationException>(() =>
             RunAsync(store, owner, noteId, firstRequestId, new { value = 0 }, _ =>

@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Pim.Core.Ai;
 using Pim.Core.Common;
@@ -682,10 +683,8 @@ public sealed class NativeNoteMcpRealDbTests
     public async Task LevelOneRetainedResponseWarningFiresAtFortyThousandAndWriteStillSucceeds()
     {
         await using var host = await McpHost.CreateAsync();
-        var noteId = Guid.NewGuid();
-        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId);
-        var package = Package(fixture);
-        await host.SeedOperationRowsAsync(host.UserB, noteId, 39_999, retained: true,
+        var seedNoteId = Guid.NewGuid();
+        await host.SeedOperationRowsAsync(host.UserB, seedNoteId, 39_998, retained: true,
             DateTimeOffset.UtcNow);
 
         Assert.DoesNotContain(host.Logs.Messages, message =>
@@ -693,19 +692,41 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.DoesNotContain(host.Logs.Messages, message =>
             message.Contains("identity usage crossed", StringComparison.Ordinal));
 
-        var requestId = Guid.NewGuid();
-        var uploaded = await host.CallAsync(host.McpBWrite, "upload_native_note_package", new
+        async Task WriteAsync()
         {
-            noteId,
-            requestId = requestId.ToString("D"),
-            packageBase64 = Convert.ToBase64String(package),
-            promote = true,
-        });
-        Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
-        var readBack = await host.ReadNoteAsync(host.McpBRead, noteId);
-        Assert.Equal(noteId.ToString("D"),
-            readBack.GetProperty("data").GetProperty("noteId").GetString());
+            var noteId = Guid.NewGuid();
+            var fixture = NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId);
+            var requestId = Guid.NewGuid();
+            var uploaded = await host.CallAsync(host.McpBWrite, "upload_native_note_package", new
+            {
+                noteId,
+                requestId = requestId.ToString("D"),
+                packageBase64 = Convert.ToBase64String(Package(fixture)),
+                promote = true,
+            });
+            Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
+            var readBack = await host.ReadNoteAsync(host.McpBRead, noteId);
+            Assert.Equal(noteId.ToString("D"),
+                readBack.GetProperty("data").GetProperty("noteId").GetString());
+        }
 
+        // One real MCP write takes the owner from 39,998 to 39,999: still below level 1.
+        await WriteAsync();
+        Assert.DoesNotContain(host.Logs.Messages, message =>
+            message.Contains("retained full-response usage crossed", StringComparison.Ordinal));
+        Assert.DoesNotContain(host.Logs.Messages, message =>
+            message.Contains("identity usage crossed", StringComparison.Ordinal));
+        var belowMetrics = await host.RestA.GetStringAsync("/metrics");
+        Assert.Contains(
+            $"pim_native_note_mcp_retained_responses{{owner=\"{host.UserB:D}\"}} 39999",
+            belowMetrics, StringComparison.Ordinal);
+        var belowCapacity = await host.RestA.GetFromJsonAsync<JsonElement>(
+            "/api/v1/admin/native-note-mcp-capacity");
+        Assert.False(belowCapacity.GetProperty("data").GetProperty("manualInterventionRequired")
+            .GetBoolean());
+
+        // The second real write reaches 40,000 and must cross level 1 without rejecting.
+        await WriteAsync();
         Assert.Contains(host.Logs.Messages, message =>
             message.Contains("retained full-response usage crossed", StringComparison.Ordinal));
         Assert.Contains(host.Logs.Messages, message =>
@@ -734,34 +755,50 @@ public sealed class NativeNoteMcpRealDbTests
     public async Task LevelTwoIdentityWarningFiresAtOneHundredSixtyThousandAndAdminShowsAction()
     {
         await using var host = await McpHost.CreateAsync();
-        var noteId = Guid.NewGuid();
-        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId);
-        var package = Package(fixture);
-        await host.SeedOperationRowsAsync(host.UserB, noteId, 159_999, retained: false,
+        var seedNoteId = Guid.NewGuid();
+        await host.SeedOperationRowsAsync(host.UserB, seedNoteId, 159_998, retained: false,
             DateTimeOffset.UtcNow);
 
         Assert.DoesNotContain(host.Logs.Messages, message =>
             message.Contains("identity usage crossed", StringComparison.Ordinal));
         Assert.DoesNotContain(host.Logs.Messages, message =>
             message.Contains("retained full-response usage crossed", StringComparison.Ordinal));
-        var before = await host.RestA.GetFromJsonAsync<JsonElement>(
+
+        async Task WriteAsync()
+        {
+            var noteId = Guid.NewGuid();
+            var fixture = NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId);
+            var requestId = Guid.NewGuid();
+            var uploaded = await host.CallAsync(host.McpBWrite, "upload_native_note_package", new
+            {
+                noteId,
+                requestId = requestId.ToString("D"),
+                packageBase64 = Convert.ToBase64String(Package(fixture)),
+                promote = true,
+            });
+            Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
+            var readBack = await host.ReadNoteAsync(host.McpBRead, noteId);
+            Assert.Equal(noteId.ToString("D"),
+                readBack.GetProperty("data").GetProperty("noteId").GetString());
+        }
+
+        // One real MCP write takes the owner from 159,998 to 159,999: still below level 2.
+        await WriteAsync();
+        Assert.DoesNotContain(host.Logs.Messages, message =>
+            message.Contains("identity usage crossed", StringComparison.Ordinal));
+        Assert.DoesNotContain(host.Logs.Messages, message =>
+            message.Contains("retained full-response usage crossed", StringComparison.Ordinal));
+        var belowMetrics = await host.RestA.GetStringAsync("/metrics");
+        Assert.Contains(
+            $"pim_native_note_mcp_identities{{owner=\"{host.UserB:D}\"}} 159999",
+            belowMetrics, StringComparison.Ordinal);
+        var belowCapacity = await host.RestA.GetFromJsonAsync<JsonElement>(
             "/api/v1/admin/native-note-mcp-capacity");
-        Assert.False(before.GetProperty("data").GetProperty("manualInterventionRequired")
+        Assert.False(belowCapacity.GetProperty("data").GetProperty("manualInterventionRequired")
             .GetBoolean());
 
-        var requestId = Guid.NewGuid();
-        var uploaded = await host.CallAsync(host.McpBWrite, "upload_native_note_package", new
-        {
-            noteId,
-            requestId = requestId.ToString("D"),
-            packageBase64 = Convert.ToBase64String(package),
-            promote = true,
-        });
-        Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
-        var readBack = await host.ReadNoteAsync(host.McpBRead, noteId);
-        Assert.Equal(noteId.ToString("D"),
-            readBack.GetProperty("data").GetProperty("noteId").GetString());
-
+        // The second real write reaches 160,000 and must cross level 2 without rejecting.
+        await WriteAsync();
         Assert.Contains(host.Logs.Messages, message =>
             message.Contains("identity usage crossed", StringComparison.Ordinal));
         Assert.Contains(host.Logs.Messages, message =>
@@ -1718,6 +1755,12 @@ public sealed class NativeNoteMcpRealDbTests
                     if (descriptor is not null) services.Remove(descriptor);
                     services.AddDbContext<PimDbContext>(options =>
                         options.UseNpgsql(database.ConnectionString));
+                    // Program calls UseSerilog(), whose factory ignores providers added through
+                    // ConfigureLogging. Replace the factory so the real ILogger<...> path used by
+                    // the capacity store writes into the in-memory provider under test.
+                    services.RemoveAll<ILoggerFactory>();
+                    services.AddSingleton<ILoggerFactory>(_ =>
+                        LoggerFactory.Create(logging => logging.AddProvider(logs)));
                 });
                 builder.ConfigureServices(services =>
                 {
