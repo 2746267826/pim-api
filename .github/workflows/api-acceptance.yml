@@ -159,7 +159,9 @@ jobs:
       # 两序、当前版本、列表/搜索续读与同步/处理状态。全部在 Actions 内完成。
       - name: 旧账本 v1 迁移准备（真实重启前）
         id: v1-ledger-prepare
-        if: always() && !inputs.seed_only && steps.acceptance.outputs.rc == '0'
+        # 严格模式会因续录时钟仍未判返回非零；旧账本取证只要求在种子账号
+        # 和临时账本已实际落地后运行，不把主验收的总退出码当作夹具信号。
+        if: always() && !inputs.seed_only
         env:
           PIM_NOTES_STORAGE_ROOT: ${{ runner.temp }}/native-notes
           PIM_ACCEPTANCE_SEED_CREDENTIALS: ${{ runner.temp }}/seed-credentials.json
