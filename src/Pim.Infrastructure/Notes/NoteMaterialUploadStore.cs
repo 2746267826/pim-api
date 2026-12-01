@@ -1219,22 +1219,29 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
     internal static string ContentFingerprint(JsonElement note, JsonElement recordings)
     {
         var builder = new StringBuilder(1024);
-        builder.Append("title:").Append(note.GetProperty("title").GetString()).Append('\n');
-        foreach (var block in note.GetProperty("blocks").EnumerateArray())
+        builder.Append("title:").Append(note.TryGetProperty("title", out var title) ? title.GetString() : null)
+            .Append('\n');
+        if (note.TryGetProperty("blocks", out var blocks) && blocks.ValueKind == JsonValueKind.Array)
+        foreach (var block in blocks.EnumerateArray())
         {
-            var kind = block.GetProperty("kind").GetString();
+            var kind = block.TryGetProperty("kind", out var kindNode) ? kindNode.GetString() : null;
             switch (kind)
             {
                 case "markdown":
-                    builder.Append("md:").Append(block.GetProperty("text").GetString());
+                    builder.Append("md:").Append(
+                        block.TryGetProperty("text", out var text) ? text.GetString() : null);
                     break;
                 case "photo":
-                    builder.Append("photo:").Append(block.GetProperty("assetId").GetString())
-                        .Append(':').Append(block.GetProperty("mimeType").GetString())
-                        .Append(':').Append(block.GetProperty("sha256").GetString());
+                    builder.Append("photo:")
+                        .Append(block.TryGetProperty("assetId", out var asset) ? asset.GetString() : null)
+                        .Append(':')
+                        .Append(block.TryGetProperty("mimeType", out var mime) ? mime.GetString() : null)
+                        .Append(':')
+                        .Append(block.TryGetProperty("sha256", out var sha) ? sha.GetString() : null);
                     break;
                 case "ink":
-                    builder.Append("ink:").Append(block.GetProperty("ink").GetRawText());
+                    builder.Append("ink:")
+                        .Append(block.TryGetProperty("ink", out var ink) ? ink.GetRawText() : string.Empty);
                     break;
                 default:
                     builder.Append("other:").Append(kind).Append(':').Append(block.GetRawText());
@@ -1242,14 +1249,21 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
             }
             builder.Append('\n');
         }
+        if (recordings.ValueKind == JsonValueKind.Array)
         foreach (var recording in recordings.EnumerateArray())
         {
-            builder.Append("rec:").Append(recording.GetProperty("id").GetString());
-            foreach (var chunk in recording.GetProperty("chunks").EnumerateArray())
+            builder.Append("rec:")
+                .Append(recording.TryGetProperty("id", out var id) ? id.GetString() : null);
+            if (recording.TryGetProperty("chunks", out var chunks) && chunks.ValueKind == JsonValueKind.Array)
+            foreach (var chunk in chunks.EnumerateArray())
             {
-                builder.Append(':').Append(chunk.GetProperty("segment").GetInt32())
-                    .Append('/').Append(chunk.GetProperty("index").GetInt32())
-                    .Append('/').Append(chunk.GetProperty("samples").GetInt64());
+                builder.Append(':')
+                    .Append(chunk.TryGetProperty("segment", out var segment) && segment.TryGetInt32(out var s) ? s : 0)
+                    .Append('/')
+                    .Append(chunk.TryGetProperty("index", out var indexNode) && indexNode.TryGetInt32(out var i) ? i : 0)
+                    .Append('/')
+                    .Append(chunk.TryGetProperty("samples", out var samplesNode) &&
+                            samplesNode.TryGetInt64(out var n) ? n : 0);
                 if (chunk.TryGetProperty("format", out var format) && format.ValueKind == JsonValueKind.String)
                     builder.Append('/').Append(format.GetString());
             }

@@ -884,7 +884,7 @@ function NoteLibraryCard({
           <span className="block truncate text-sm font-medium text-text-1">{item.title}</span>
           <span className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-text-4">
             <span>创建 {formatNoteTime(item.createdAt)}</span>
-            <span>最后编辑 {formatNoteTime(item.lastModifiedAt)}</span>
+            <span>{item.lastModifiedAt ? `最后编辑 ${formatNoteTime(item.lastModifiedAt)}` : '编辑时间未知'}</span>
             <span>{recordingLabel(item.audio)}</span>
             {canViewVersions && <span className="mono">版本 {versionShortId(item.currentVersionId)}</span>}
           </span>
@@ -910,7 +910,7 @@ function NoteLibraryCard({
     {expanded && <div className="mt-3 rounded-ctl border border-divider bg-surface px-3 py-2 text-[11px] leading-5 text-text-3">
       <div className="grid gap-0.5">
         <div className="flex gap-2"><span className="text-text-4">创建</span><span>{formatNoteTime(item.createdAt)}</span></div>
-        <div className="flex gap-2"><span className="text-text-4">最后编辑</span><span>{formatNoteTime(item.lastModifiedAt)}</span></div>
+        <div className="flex gap-2"><span className="text-text-4">最后编辑</span><span>{item.lastModifiedAt ? formatNoteTime(item.lastModifiedAt) : '编辑时间未知'}</span></div>
       </div>
       {item.processing.availability === 'known'
         ? <dl className="mt-1 grid gap-0.5 border-t border-divider pt-1">

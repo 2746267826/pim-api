@@ -1977,7 +1977,7 @@ describe('NativeNotesPage', () => {
 
     expect(await screen.findByText('旧服务笔记')).toBeTruthy()
     expect(screen.getByText('创建 未知')).toBeTruthy()
-    expect(screen.getByText('最后编辑 未知')).toBeTruthy()
+    expect(screen.getByText('编辑时间未知')).toBeTruthy()
     expect(screen.getByText('录音时长未知')).toBeTruthy()
     expect(screen.getByText('状态未知')).toBeTruthy()
     expect(screen.getByText('处理状态未知')).toBeTruthy()
@@ -1997,7 +1997,7 @@ describe('NativeNotesPage', () => {
     expect(await screen.findByText('课堂笔记')).toBeTruthy()
     const oldOwner = authState.userId
     const origin = window.location.origin
-    expect(client.getQueryData(['native-notes', oldOwner, origin, 'notes'])).toBeTruthy()
+    expect(client.getQueryData(['native-notes', oldOwner, origin, 'notes', 'modified'])).toBeTruthy()
 
     let releaseOther!: (value: { total: number; offset: number; items: typeof source[] }) => void
     nativeApi.notes.mockReturnValueOnce(new Promise((resolve) => { releaseOther = resolve }))
@@ -2026,6 +2026,7 @@ describe('NativeNotesPage', () => {
       authState.userId,
       origin,
       'notes',
+      'modified',
     ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记')
 
     setApiBase('https://other-server.synthetic.invalid')
@@ -2036,6 +2037,7 @@ describe('NativeNotesPage', () => {
       authState.userId,
       'https://other-server.synthetic.invalid',
       'notes',
+      'modified',
     ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记'))
     expect(nativeApi.notes).toHaveBeenCalledTimes(3)
   })

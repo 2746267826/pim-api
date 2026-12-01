@@ -156,7 +156,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         Assert.Equal(material.NoteId, item.NoteId);
         Assert.Equal(material.VersionId, item.CurrentVersionId);
         Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1), item.CreatedAt);
-        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1), item.LastModifiedAt!.Value);
+        Assert.Null(item.LastModifiedAt);
         Assert.Equal(1, item.Audio.RecordingCount);
         Assert.Equal(160, item.Audio.TotalSamples);
         Assert.Equal(10, item.Audio.TotalDurationMilliseconds);

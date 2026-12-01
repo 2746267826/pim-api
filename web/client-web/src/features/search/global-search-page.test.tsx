@@ -186,6 +186,22 @@ describe('GlobalSearchPage', () => {
       .toContain('page=3')
   })
 
+  it('shows an unknown edit time for a note hit instead of its creation time', async () => {
+    const unknownNote = { ...result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`), updatedAt: null }
+    const knownTask = result('task', TASK_ID, '研究任务', `/tasks?task=${TASK_ID}`)
+    searchApiMock.query.mockResolvedValue(response([
+      group('note', '笔记', [unknownNote]),
+      group('task', '任务', [knownTask]),
+    ]))
+
+    page()
+
+    expect(await screen.findByText('研究笔记')).toBeTruthy()
+    expect(screen.getByText('编辑时间未知')).toBeTruthy()
+    // 不得回落到该笔记的创建时间（11-20）。
+    expect(screen.queryByText(/11.?20/)).toBeNull()
+  })
+
   it('keeps empty input from querying and distinguishes a true no-match result', async () => {
     page('/search')
     expect(screen.getByText('输入关键词开始搜索')).toBeTruthy()

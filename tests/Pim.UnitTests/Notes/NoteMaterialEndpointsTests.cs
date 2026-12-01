@@ -137,7 +137,8 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         Assert.Equal(fixture.Request.VersionId, item.CurrentVersionId);
         Assert.Equal("研究方法", item.Title);
         Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1), item.CreatedAt);
-        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1), item.LastModifiedAt!.Value);
+        // The fixture only carries a note creation time, so the edit time is unknown.
+        Assert.Null(item.LastModifiedAt);
         Assert.Equal(1, item.Audio.RecordingCount);
         Assert.Equal(160, item.Audio.TotalSamples);
         Assert.Equal(16_000, item.Audio.SampleRate);

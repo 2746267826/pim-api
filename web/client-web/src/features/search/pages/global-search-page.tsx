@@ -100,7 +100,10 @@ function sameSearchWindow(left: SearchWindow, right: SearchWindow): boolean {
 }
 
 function formatResultTime(item: SearchResult): string | null {
-  const value = item.eventOccurrence?.startsAt ?? item.updatedAt ?? item.createdAt
+  // 笔记的编辑时间只认服务端可信内容保存时钟；未知时不拿创建时间冒充。
+  const value = item.domain === 'note'
+    ? item.updatedAt ?? null
+    : item.eventOccurrence?.startsAt ?? item.updatedAt ?? item.createdAt
   if (!value) return null
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return null
@@ -225,6 +228,7 @@ function SearchResultCard({ item, context }: { item: SearchResult; context: Note
     ?? item.matchedFields
     ?? []
   const time = formatResultTime(item)
+  const editTimeUnknown = item.domain === 'note' && !time
   return (
     <Link
       to={noteSearchHref(item, context)}
@@ -239,6 +243,7 @@ function SearchResultCard({ item, context }: { item: SearchResult; context: Note
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span className="truncate text-[14px] font-medium text-text-1">{item.title}</span>
             {time && <span className="tnum text-xs text-text-4">{time}</span>}
+            {editTimeUnknown && <span className="text-xs text-text-4">编辑时间未知</span>}
             <span className="ml-auto rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-text-3">
               {item.sourceState === 'server' ? '服务器' : item.sourceState}
             </span>

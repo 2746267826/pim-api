@@ -120,6 +120,34 @@ describe('native note library model', () => {
       .toEqual([second.noteId, first.noteId])
   })
 
+  it('keeps an unknown edit time and compares it by creation time without rewriting it', () => {
+    const known = summary({
+      noteId: '11111111-1111-4111-8111-111111111111',
+      createdAt: '2026-09-01T00:00:00Z',
+      lastModifiedAt: '2026-09-18T02:00:00Z',
+    })
+    const unknown = summary({
+      noteId: '22222222-2222-4222-8222-222222222222',
+      createdAt: '2026-09-14T00:00:00Z',
+      lastModifiedAt: null,
+    })
+    const older = summary({
+      noteId: '33333333-3333-4333-8333-333333333333',
+      createdAt: '2026-09-05T00:00:00Z',
+      lastModifiedAt: '2026-09-12T00:00:00Z',
+    })
+    const entries = groupNoteLibrary([older, unknown, known])
+
+    // 最近编辑：甲一(9-18)、甲二(创建 9-14 参与比较)、甲三(9-12)。
+    expect(sortNoteLibrary(entries, 'modified').map((item) => item.noteId))
+      .toEqual([known.noteId, unknown.noteId, older.noteId])
+    // 最近创建：甲二(9-14)、甲三(9-5)、甲一(9-1)。
+    expect(sortNoteLibrary(entries, 'created').map((item) => item.noteId))
+      .toEqual([unknown.noteId, older.noteId, known.noteId])
+    // 未知只用于比较，读回值保持为空。
+    expect(sortNoteLibrary(entries)[1]?.lastModifiedAt).toBeNull()
+  })
+
   it('keeps old-server rows deterministic when timestamps are absent', () => {
     const firstLegacy = {
       noteId: '11111111-1111-4111-8111-111111111111',
