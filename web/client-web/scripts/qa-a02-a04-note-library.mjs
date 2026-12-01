@@ -4,6 +4,9 @@
  * 业务数据来自真实 API。Playwright 路由只注入列表续页和刷新失败、
  * 搜索第 2 页失败及旧查询迟到。页间写入与游标失效走真实版本与列表接口。
  *
+ * 待确认来源与 resolve-conflict 场景要求同仓 API 已合入 #633 的待确认检索和
+ * POST /api/v1/native-notes/versions/{versionId}/resolve-conflict；脚本不 mock 这两项。
+ *
  * 用法：PIM_QA_API_BASE=http://127.0.0.1:5999 node scripts/qa-a02-a04-note-library.mjs [输出目录]
  * 前置：npm run build（需要 dist/）。
  */
@@ -14,6 +17,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
+import { unzipSync } from 'fflate'
 import { chromium } from 'playwright'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -30,7 +34,8 @@ const utc = (year, month, day, hour = 0, minute = 0) => Date.UTC(year, month - 1
 const report = {
   boundary:
     '真实构建产物及一次性 PostgreSQL 支持的隔离 API。列表续页与刷新失败、搜索第 2 页失败和旧查询迟到由浏览器路由注入。'
-    + '页间写入、列表游标与搜索续页失效及转写任务走真实隔离 API，转写模型为回环替身。',
+    + '页间写入、列表游标与搜索续页失效及转写任务走真实隔离 API，转写模型为回环替身。'
+    + '另有一次 resolve-conflict 请求在路由层暂停，等另一会话真实推进当前版后原样放行，以取得真实 409；其余请求走真实服务。',
   apiBase: API_BASE,
   head: spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim(),
   worktreeDirty: spawnSync('git', ['status', '--porcelain'], { encoding: 'utf8' }).stdout.trim(),
@@ -101,6 +106,49 @@ async function api(method, path, { token, body, raw } = {}) {
 }
 
 const dataOf = (body) => (body && typeof body === 'object' && 'data' in body ? body.data : body)
+
+async function apiBytes(path, token) {
+  const response = await fetch(`${API_BASE}${path}`, {
+    headers: { accept: 'application/zip', authorization: `Bearer ${token}` },
+  })
+  const bytes = Buffer.from(await response.arrayBuffer())
+  report.apiLog.push(`GET ${path} → ${response.status} (${bytes.length} bytes)`)
+  return {
+    status: response.status,
+    bytes,
+    correlationId: response.headers.get('x-correlation-id'),
+  }
+}
+
+/**
+ * Compare the stable, uncompressed contents of a material bundle. ZIP container hashes are
+ * recorded for retrieval, but entry timestamps may change between exports, so only the
+ * decompressed entry digests are used as the before/after identity assertion.
+ */
+function bundleEvidence(bytes) {
+  const entries = unzipSync(new Uint8Array(bytes))
+  const names = Object.keys(entries).sort()
+  const files = Object.fromEntries(names.map((name) => [name, sha256(Buffer.from(entries[name]))]))
+  const version = JSON.parse(Buffer.from(entries['material-version.json']).toString('utf8'))
+  const manifest = JSON.parse(Buffer.from(entries['materials.json']).toString('utf8'))
+  return {
+    containerSha256: sha256(bytes),
+    sizeBytes: bytes.length,
+    entryNames: names,
+    files,
+    digest: sha256(JSON.stringify(files)),
+    versionId: version.id ?? null,
+    noteId: version.note?.id ?? null,
+    manifestVersionId: manifest.versionId ?? null,
+    manifestNoteId: manifest.noteId ?? null,
+  }
+}
+
+async function bundleFor(token, versionId) {
+  const response = await apiBytes(`/api/v1/native-notes/versions/${versionId}/bundle`, token)
+  assert.equal(response.status, 200, `材料包读取失败：${versionId} → ${response.status}`)
+  return bundleEvidence(response.bytes)
+}
 
 async function uploadNote(token, {
   noteId, title, body, blocks, summary, overview, tags,
@@ -553,6 +601,31 @@ const cardText = async (page, noteId) => {
   await card.waitFor({ state: 'visible', timeout: 25_000 })
   return (await card.innerText()).replace(/\s+/g, ' ')
 }
+
+const readingPosition = (page) => page.evaluate(() => {
+  const panel = document.querySelector('#note-conflict-panel')
+  const panelRect = panel?.getBoundingClientRect()
+  const panelTop = panelRect?.top ?? null
+  const panelBottom = panelRect?.bottom ?? null
+  let node = panel?.parentElement ?? null
+  while (node) {
+    const style = getComputedStyle(node)
+    if (node.scrollHeight > node.clientHeight + 1 && /(auto|scroll)/.test(style.overflowY)) {
+      return {
+        scroller: `${node.tagName.toLowerCase()}.${String(node.className).split(/\s+/)[0] ?? ''}`,
+        scrollTop: node.scrollTop,
+        panelTop,
+        panelBottom,
+        viewportHeight: window.innerHeight,
+      }
+    }
+    node = node.parentElement
+  }
+  return {
+    scroller: 'window', scrollTop: window.scrollY, panelTop, panelBottom,
+    viewportHeight: window.innerHeight,
+  }
+})
 
 const listOrder = (page) => page.$$eval('article[data-note-id]', (nodes) =>
   nodes.map((node) => node.getAttribute('data-note-id')))
@@ -1742,6 +1815,768 @@ try {
     verifyTranscriptLocation(page, jia.token))
   await run('搜索页间增加命中：保留原结果与关联编号，重开后按新顺序完整续读', () =>
     verifySearchRecovery(jia.token, NOTES.paging))
+  /* ── 待确认来源：真实 resolve-conflict 与真实 409 ─────────────────── */
+
+  const conflict = {
+    noteId: randomUUID(),
+    title: `乙·冲突确认 ${tag}`,
+    terms: {
+      current: `云端保留词${tag}`,
+      first: `候选甲词${tag}`,
+      second: `候选乙词${tag}`,
+    },
+    versions: {},
+  }
+  const conflictCreated = utc(2026, 6, 1)
+
+  await run('冲突夹具：云端当前版与两个历史父版候选（独立于既有列表断言）', async () => {
+    conflict.versions.base = await uploadNote(yiToken, {
+      noteId: conflict.noteId, title: conflict.title, body: '冲突基础版，不含检索词。',
+      createdAtMillis: conflictCreated, updatedAtMillis: conflictCreated,
+      rootMillis: conflictCreated, revision: 1,
+    })
+    conflict.versions.current = await uploadNote(yiToken, {
+      noteId: conflict.noteId, title: conflict.title,
+      body: `云端当前内容：${conflict.terms.current}。`,
+      createdAtMillis: conflictCreated, updatedAtMillis: conflictCreated + 3_600_000,
+      rootMillis: conflictCreated + 3_600_000,
+      revision: 2, baseVersionId: conflict.versions.base,
+    })
+    conflict.versions.first = await uploadNote(yiToken, {
+      noteId: conflict.noteId, title: conflict.title,
+      body: `第一份待确认内容：${conflict.terms.first}。`,
+      createdAtMillis: conflictCreated, updatedAtMillis: conflictCreated + 7_200_000,
+      rootMillis: conflictCreated + 7_200_000,
+      revision: 3, baseVersionId: conflict.versions.base,
+    })
+    conflict.versions.second = await uploadNote(yiToken, {
+      noteId: conflict.noteId, title: conflict.title,
+      body: `第二份待确认内容：${conflict.terms.second}。`,
+      createdAtMillis: conflictCreated, updatedAtMillis: conflictCreated + 10_800_000,
+      rootMillis: conflictCreated + 10_800_000,
+      revision: 4, baseVersionId: conflict.versions.base,
+    })
+
+    const versionsRead = await api(
+      'GET',
+      `/api/v1/native-notes/${conflict.noteId}/versions`,
+      { token: yiToken },
+    )
+    assert.equal(versionsRead.status, 200, `冲突版本读回失败：${versionsRead.status}`)
+    const rows = dataOf(versionsRead.body)
+    assert.ok(Array.isArray(rows), `版本列表形状不符：${JSON.stringify(rows)?.slice(0, 200)}`)
+    const byVersion = new Map(rows.map((row) => [row.versionId, row]))
+    assert.equal(byVersion.get(conflict.versions.current)?.isCurrent, true, '云端当前版身份不符')
+    for (const key of ['first', 'second']) {
+      const row = byVersion.get(conflict.versions[key])
+      assert.ok(row, `${key} 候选应可读回`)
+      assert.equal(row.phase, 'Conflict', `${key} 候选应为待确认：${JSON.stringify(row)}`)
+      assert.equal(row.hasConflict, true, `${key} 候选应带冲突标记`)
+      assert.equal(row.isCurrent, false, `${key} 候选不得成为当前版`)
+    }
+
+    const searchFirst = await api(
+      'GET',
+      `/api/v1/search?q=${encodeURIComponent(conflict.terms.first)}&scope=note&page=1&pageSize=20`,
+      { token: yiToken },
+    )
+    assert.equal(searchFirst.status, 200, '待确认候选词搜索失败')
+    const firstItem = (dataOf(searchFirst.body)?.items ?? []).find((item) => item.id === conflict.noteId)
+    assert.ok(firstItem, `待确认候选词应命中合成篇：${JSON.stringify(searchFirst.body)?.slice(0, 300)}`)
+    assert.equal(firstItem.hasConflict, true, '搜索命中应标记本篇含待确认候选')
+    const firstLocation = (firstItem.fieldLocations ?? []).find((location) => location.field === 'body')
+    assert.equal(firstLocation?.versionId, conflict.versions.first, '搜索来源应是第一份候选版本')
+    assert.equal(firstLocation?.pending, true, '搜索来源应标记待确认')
+
+    const bundlesBefore = {
+      base: await bundleFor(yiToken, conflict.versions.base),
+      current: await bundleFor(yiToken, conflict.versions.current),
+      first: await bundleFor(yiToken, conflict.versions.first),
+      second: await bundleFor(yiToken, conflict.versions.second),
+    }
+    for (const key of ['base', 'current', 'first', 'second']) {
+      const evidence = bundlesBefore[key]
+      assert.equal(evidence.versionId, conflict.versions[key], `${key} 包内版本身份不符`)
+      assert.equal(evidence.noteId, conflict.noteId, `${key} 包内笔记身份不符`)
+      assert.equal(evidence.manifestVersionId, conflict.versions[key], `${key} 清单版本身份不符`)
+      assert.ok(evidence.entryNames.includes('material-version.json'), `${key} 包缺材料版本`)
+      assert.ok(evidence.entryNames.includes('materials.json'), `${key} 包缺材料清单`)
+    }
+    conflict.bundlesBefore = bundlesBefore
+
+    report.conflictFixture = {
+      noteId: conflict.noteId,
+      title: conflict.title,
+      terms: conflict.terms,
+      versions: conflict.versions,
+      bundlesBefore: Object.fromEntries(Object.entries(bundlesBefore)
+        .map(([key, value]) => [key, {
+          digest: value.digest,
+          containerSha256: value.containerSha256,
+          versionId: value.versionId,
+          noteId: value.noteId,
+          entryNames: value.entryNames,
+        }])),
+    }
+    return report.conflictFixture
+  })
+
+  const pending = await newContext(yiToken)
+  await run('待确认命中：从指定候选词进入比较面板，保留原搜索窗口', async () => {
+    const query = conflict.terms.first
+    const responsePromise = pending.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET' && url.pathname === '/api/v1/search'
+        && url.searchParams.get('q') === query && response.status() === 200
+    })
+    await pending.goto(
+      `${base}/search?q=${encodeURIComponent(query)}&scope=note&sort=recent_created&match=any`,
+      { waitUntil: 'domcontentloaded' },
+    )
+    const response = await responsePromise
+    const payload = await response.json()
+    const item = (dataOf(payload)?.items ?? []).find((row) => row.id === conflict.noteId)
+    assert.ok(item, `待确认词应命中合成篇：${JSON.stringify(payload)?.slice(0, 300)}`)
+    assert.equal(item.hasConflict, true, '搜索响应应标记本篇含待确认候选')
+    const location = (item.fieldLocations ?? []).find((row) => row.field === 'body')
+    assert.equal(location?.versionId, conflict.versions.first, '搜索响应来源应是第一份候选')
+    assert.equal(location?.pending, true, '搜索响应来源应标记待确认')
+
+    const card = pending.locator(`a[data-search-result="note|${conflict.noteId}|"]`)
+    await card.waitFor({ state: 'visible', timeout: 25_000 })
+    assert.equal(await card.getAttribute('data-search-result-pending'), 'true', '结果卡应标待确认来源')
+    const cardText = (await card.innerText()).replace(/\s+/g, ' ')
+    assert.ok(cardText.includes('待确认来源'), `结果卡应显示待确认来源：${cardText}`)
+    const href = new URL(await card.getAttribute('href'), base)
+    assert.equal(href.searchParams.get('sourceVersion'), conflict.versions.first, '链接应带候选版本身份')
+    assert.equal(href.searchParams.get('sourcePending'), '1', '链接应带待确认身份')
+    assert.equal(href.searchParams.get('field'), 'body', '链接应带命中字段')
+    assert.equal(href.searchParams.get('sort'), 'recent_created', '链接应保留非默认排序')
+    assert.equal(href.searchParams.get('match'), 'any', '链接应保留非默认匹配方式')
+
+    const scroller = pending.locator('[data-search-results-scroller]')
+    const scrollBefore = await scroller.evaluate((node) => node.scrollTop)
+    await card.click()
+    await pending.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
+    const opened = new URL(pending.url())
+    assert.equal(opened.searchParams.get('note'), conflict.noteId, '打开的笔记身份不符')
+    assert.equal(opened.searchParams.get('sourceVersion'), conflict.versions.first, '打开后应保留候选版本身份')
+    assert.equal(opened.searchParams.get('sourcePending'), '1', '打开后应保留待确认身份')
+    assert.equal(opened.searchParams.get('q'), query, '打开后应保留查询词')
+
+    const panel = pending.locator('#note-conflict-panel')
+    await panel.waitFor({ state: 'visible', timeout: 25_000 })
+    assert.equal(await panel.getAttribute('data-note-conflict-panel'), 'pending',
+      '搜索命中待确认来源时应打开待确认比较面板')
+    await panel.getByText('命中来自待确认版本', { exact: true }).waitFor({ state: 'visible' })
+    const firstArticle = panel.locator('article').filter({ hasText: conflict.terms.first })
+    const secondArticle = panel.locator('article').filter({ hasText: conflict.terms.second })
+    const currentArticle = panel.locator('article').filter({ hasText: conflict.terms.current })
+    await firstArticle.waitFor({ state: 'visible', timeout: 25_000 })
+    await secondArticle.waitFor({ state: 'visible', timeout: 25_000 })
+    await currentArticle.waitFor({ state: 'visible', timeout: 25_000 })
+    const firstArticleText = (await firstArticle.innerText()).replace(/\s+/g, ' ')
+    const secondArticleText = (await secondArticle.innerText()).replace(/\s+/g, ' ')
+    const currentArticleText = (await currentArticle.innerText()).replace(/\s+/g, ' ')
+
+    const firstDetail = await api(
+      'GET',
+      `/api/v1/native-notes/versions/${conflict.versions.first}`,
+      { token: yiToken },
+    )
+    assert.equal(firstDetail.status, 200, '候选版本应可读回')
+    const firstUpload = dataOf(firstDetail.body)
+    const firstNote = JSON.parse(firstUpload.inputJson).note
+    assert.equal(firstNote.id, conflict.noteId, '候选版本内笔记身份不符')
+    assert.equal(firstUpload.upload.versionId, conflict.versions.first, '候选版本身份不符')
+    assert.ok(firstNote.blocks.some((block) => block.text.includes(conflict.terms.first)),
+      '候选版本正文应含独有词')
+    assert.ok(firstArticleText.includes(firstNote.blocks[0].text.trim()),
+      `面板候选摘要应来自该版本真实正文：${firstArticleText}`)
+    assert.ok(secondArticleText.includes(conflict.terms.second), '另一候选内容应同时可核对')
+    assert.ok(currentArticleText.includes(conflict.terms.current), '云端当前内容应同时可核对')
+    await pending.screenshot({ path: resolve(out, '16-pending-conflict-panel.png'), fullPage: true })
+
+    report.conflictOpen = {
+      noteId: conflict.noteId,
+      firstVersionId: conflict.versions.first,
+      secondVersionId: conflict.versions.second,
+      currentVersionId: conflict.versions.current,
+      searchHref: `${href.pathname}${href.search}`,
+      openedHref: `${opened.pathname}${opened.search}`,
+      scrollBefore,
+      panelText: (await panel.innerText()).replace(/\s+/g, ' ').slice(0, 600),
+    }
+    return report.conflictOpen
+  })
+
+  await run('确认云端：真实请求候选路径，成功只关闭指定候选', async () => {
+    const panel = pending.locator('#note-conflict-panel')
+    const firstArticle = panel.locator('article').filter({ hasText: conflict.terms.first })
+    const secondArticle = panel.locator('article').filter({ hasText: conflict.terms.second })
+    const confirm = firstArticle.getByRole('button', { name: '确认云端' })
+    await confirm.waitFor({ state: 'visible', timeout: 25_000 })
+
+    const requestPromise = pending.waitForRequest((request) => {
+      const url = new URL(request.url())
+      return request.method() === 'POST'
+        && url.pathname === `/api/v1/native-notes/versions/${conflict.versions.first}/resolve-conflict`
+    })
+    const responsePromise = pending.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'POST'
+        && url.pathname === `/api/v1/native-notes/versions/${conflict.versions.first}/resolve-conflict`
+    })
+    await confirm.click()
+    const request = await requestPromise
+    assert.deepEqual(request.postDataJSON(), { expectedCurrentVersionId: conflict.versions.current },
+      '确认云端必须使用刚读取的云端当前版')
+    const response = await responsePromise
+    const responseBody = await response.json()
+    assert.equal(response.status(), 200, `确认云端应成功：${JSON.stringify(responseBody)?.slice(0, 300)}`)
+    const resolved = dataOf(responseBody)
+    assert.equal(resolved.versionId, conflict.versions.first, '回执应是路径指定的候选版本')
+    assert.equal(resolved.currentVersionId, conflict.versions.current, '回执应仍指向原云端当前版')
+    assert.equal(resolved.isCurrent, false, '被确认的候选不得变成当前版')
+    assert.equal(resolved.hasConflict, false, '被确认的候选应退出待确认')
+    assert.equal(resolved.phase, 'Uploaded', '被确认候选应成为可读历史版本')
+
+    await panel.getByText(/已确认保留服务器当前内容/).waitFor({ state: 'visible', timeout: 25_000 })
+    await firstArticle.waitFor({ state: 'detached', timeout: 25_000 })
+    await secondArticle.waitFor({ state: 'visible', timeout: 25_000 })
+    assert.ok(await secondArticle.getByRole('button', { name: '确认云端' }).isVisible(),
+      '另一候选仍应保留确认入口')
+
+    const currentRead = await api(
+      'GET',
+      `/api/v1/native-notes/${conflict.noteId}/current`,
+      { token: yiToken },
+    )
+    assert.equal(currentRead.status, 200, '当前版应可读回')
+    assert.equal(dataOf(currentRead.body).upload.versionId, conflict.versions.current,
+      '确认候选后云端当前版不得变化')
+
+    const versionsRead = await api(
+      'GET',
+      `/api/v1/native-notes/${conflict.noteId}/versions`,
+      { token: yiToken },
+    )
+    assert.equal(versionsRead.status, 200, '确认后版本列表应可读回')
+    const afterRows = dataOf(versionsRead.body)
+    const afterById = new Map(afterRows.map((row) => [row.versionId, row]))
+    const resolvedRow = afterById.get(conflict.versions.first)
+    assert.equal(resolvedRow.phase, 'Uploaded', '已确认候选应为 Uploaded')
+    assert.equal(resolvedRow.hasConflict, false, '已确认候选不得仍有冲突标记')
+    assert.equal(resolvedRow.isCurrent, false, '已确认候选不得成为当前版')
+    const otherRow = afterById.get(conflict.versions.second)
+    assert.equal(otherRow.phase, 'Conflict', '另一候选应仍待确认')
+    assert.equal(otherRow.hasConflict, true, '另一候选应仍带冲突标记')
+
+    const bundlesAfter = {
+      first: await bundleFor(yiToken, conflict.versions.first),
+      second: await bundleFor(yiToken, conflict.versions.second),
+      current: await bundleFor(yiToken, conflict.versions.current),
+    }
+    for (const key of ['first', 'second']) {
+      assert.equal(bundlesAfter[key].digest, conflict.bundlesBefore[key].digest,
+        `${key} 候选原始包解压摘要不得变化`)
+      assert.equal(bundlesAfter[key].versionId, conflict.versions[key], `${key} 候选原始包身份不得变化`)
+    }
+    assert.equal(bundlesAfter.current.digest, conflict.bundlesBefore.current.digest,
+      '云端当前版原始包摘要不得变化')
+
+    const firstSearch = await api(
+      'GET',
+      `/api/v1/search?q=${encodeURIComponent(conflict.terms.first)}&scope=note&page=1&pageSize=20`,
+      { token: yiToken },
+    )
+    assert.equal((dataOf(firstSearch.body)?.items ?? []).filter((item) => item.id === conflict.noteId).length, 0,
+      '已确认候选独有词应退出检索')
+    const secondSearch = await api(
+      'GET',
+      `/api/v1/search?q=${encodeURIComponent(conflict.terms.second)}&scope=note&page=1&pageSize=20`,
+      { token: yiToken },
+    )
+    const secondItem = (dataOf(secondSearch.body)?.items ?? []).find((item) => item.id === conflict.noteId)
+    assert.equal(secondItem?.fieldLocations?.find((row) => row.field === 'body')?.versionId,
+      conflict.versions.second, '另一候选仍应作为待确认来源命中')
+    assert.equal(secondItem?.fieldLocations?.find((row) => row.field === 'body')?.pending, true,
+      '另一候选命中仍应标记待确认')
+
+    report.conflictResolve = {
+      noteId: conflict.noteId,
+      requestPath: new URL(request.url()).pathname,
+      expectedCurrentVersionId: request.postDataJSON().expectedCurrentVersionId,
+      status: response.status(),
+      resolved: {
+        versionId: resolved.versionId,
+        currentVersionId: resolved.currentVersionId,
+        isCurrent: resolved.isCurrent,
+        hasConflict: resolved.hasConflict,
+        phase: resolved.phase,
+      },
+      otherCandidate: {
+        versionId: conflict.versions.second,
+        phase: otherRow.phase,
+        hasConflict: otherRow.hasConflict,
+        locationPending: true,
+      },
+      bundleDigests: {
+        first: { before: conflict.bundlesBefore.first.digest, after: bundlesAfter.first.digest },
+        second: { before: conflict.bundlesBefore.second.digest, after: bundlesAfter.second.digest },
+        current: { before: conflict.bundlesBefore.current.digest, after: bundlesAfter.current.digest },
+      },
+    }
+    return report.conflictResolve
+  })
+
+  await run('返回搜索：已确认候选退出，另一候选与云端词仍命中各自来源', async () => {
+    const query = conflict.terms.first
+    const returnedResponse = pending.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET' && url.pathname === '/api/v1/search'
+        && url.searchParams.get('q') === query && response.status() === 200
+    })
+    await pending.getByRole('link', { name: '返回搜索结果' }).click()
+    await pending.waitForURL(/\/search\?/, { timeout: 25_000 })
+    const returnedPayload = await (await returnedResponse).json()
+    await pending.getByText('没有找到匹配内容', { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
+    assert.equal((dataOf(returnedPayload)?.items ?? []).filter((item) => item.id === conflict.noteId).length, 0,
+      '返回搜索后已确认候选独有词应无结果')
+    assert.equal(await pending.locator(`a[data-search-result="note|${conflict.noteId}|"]`).count(), 0,
+      '返回搜索后不应残留已确认候选结果卡')
+    const returned = new URL(pending.url())
+    assert.equal(returned.searchParams.get('q'), query, '返回后应保留查询词')
+    assert.equal(returned.searchParams.get('scope'), 'note', '返回后应保留范围')
+    assert.equal(returned.searchParams.get('sort'), 'recent_created', '返回后应保留非默认排序')
+    assert.equal(returned.searchParams.get('match'), 'any', '返回后应保留非默认匹配方式')
+    await pending.waitForFunction((before) => {
+      const node = document.querySelector('[data-search-results-scroller]')
+      return node && Math.abs(node.scrollTop - before) <= 80
+    }, report.conflictOpen.scrollBefore, { timeout: 10_000 })
+    const scrollAfter = await pending.locator('[data-search-results-scroller]')
+      .evaluate((node) => node.scrollTop)
+    assert.equal(scrollAfter, report.conflictOpen.scrollBefore, '返回后应保留原搜索浏览位置')
+
+    const secondQuery = conflict.terms.second
+    const secondResponse = pending.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET' && url.pathname === '/api/v1/search'
+        && url.searchParams.get('q') === secondQuery && response.status() === 200
+    })
+    await pending.goto(
+      `${base}/search?q=${encodeURIComponent(secondQuery)}&scope=note&sort=recent_created&match=any`,
+      { waitUntil: 'domcontentloaded' },
+    )
+    const secondPayload = await (await secondResponse).json()
+    const secondItem = (dataOf(secondPayload)?.items ?? []).find((item) => item.id === conflict.noteId)
+    assert.equal(secondItem?.fieldLocations?.find((row) => row.field === 'body')?.versionId,
+      conflict.versions.second, '另一候选仍应命中自身版本')
+    assert.equal(secondItem?.fieldLocations?.find((row) => row.field === 'body')?.pending, true,
+      '另一候选仍应标记待确认')
+    const secondCard = pending.locator(`a[data-search-result="note|${conflict.noteId}|"]`)
+    await secondCard.waitFor({ state: 'visible', timeout: 25_000 })
+    assert.equal(await secondCard.getAttribute('data-search-result-pending'), 'true',
+      '另一候选结果卡仍应标待确认')
+    const secondHref = new URL(await secondCard.getAttribute('href'), base)
+    assert.equal(secondHref.searchParams.get('sourceVersion'), conflict.versions.second,
+      '另一候选链接应带自身版本身份')
+    assert.equal(secondHref.searchParams.get('sourcePending'), '1', '另一候选链接应带待确认身份')
+
+    const currentQuery = conflict.terms.current
+    const currentResponse = pending.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET' && url.pathname === '/api/v1/search'
+        && url.searchParams.get('q') === currentQuery && response.status() === 200
+    })
+    await pending.goto(
+      `${base}/search?q=${encodeURIComponent(currentQuery)}&scope=note&sort=recent_created&match=any`,
+      { waitUntil: 'domcontentloaded' },
+    )
+    const currentPayload = await (await currentResponse).json()
+    const currentItem = (dataOf(currentPayload)?.items ?? []).find((item) => item.id === conflict.noteId)
+    assert.equal(currentItem?.fieldLocations?.find((row) => row.field === 'body')?.versionId,
+      conflict.versions.current, '云端词仍应命中当前版')
+    assert.equal(currentItem?.fieldLocations?.find((row) => row.field === 'body')?.pending, false,
+      '云端词不得被标成待确认')
+    const currentCard = pending.locator(`a[data-search-result="note|${conflict.noteId}|"]`)
+    await currentCard.waitFor({ state: 'visible', timeout: 25_000 })
+    assert.equal(await currentCard.getAttribute('data-search-result-pending'), null,
+      '云端词结果卡不应标待确认')
+    const currentHref = new URL(await currentCard.getAttribute('href'), base)
+    assert.equal(currentHref.searchParams.get('sourceVersion'), conflict.versions.current,
+      '云端词链接应带当前版本身份')
+    assert.equal(currentHref.searchParams.get('sourcePending'), null, '云端词链接不应带待确认身份')
+
+    await pending.screenshot({ path: resolve(out, '17-conflict-search-after.png'), fullPage: true })
+    report.conflictSearchAfter = {
+      query,
+      returnedUrl: `${returned.pathname}${returned.search}`,
+      scrollAfter,
+      secondVersionId: secondHref.searchParams.get('sourceVersion'),
+      currentVersionId: currentHref.searchParams.get('sourceVersion'),
+    }
+    return report.conflictSearchAfter
+  })
+
+  const stale = {
+    noteId: randomUUID(),
+    title: `乙·过期确认 ${tag}`,
+    terms: {
+      current: `过期云端词${tag}`,
+      candidate: `过期候选词${tag}`,
+      newer: `过期新云端词${tag}`,
+    },
+    versions: {},
+  }
+  const staleCreated = utc(2026, 6, 2)
+
+  await run('过期夹具：云端第二版当前 + 历史父版待确认候选', async () => {
+    stale.versions.base = await uploadNote(yiToken, {
+      noteId: stale.noteId, title: stale.title, body: '过期基础版，不含检索词。',
+      createdAtMillis: staleCreated, updatedAtMillis: staleCreated,
+      rootMillis: staleCreated, revision: 1,
+    })
+    stale.versions.current = await uploadNote(yiToken, {
+      noteId: stale.noteId, title: stale.title,
+      body: `云端第二版：${stale.terms.current}。`,
+      createdAtMillis: staleCreated, updatedAtMillis: staleCreated + 3_600_000,
+      rootMillis: staleCreated + 3_600_000,
+      revision: 2, baseVersionId: stale.versions.base,
+    })
+    stale.versions.candidate = await uploadNote(yiToken, {
+      noteId: stale.noteId, title: stale.title,
+      body: `过期候选内容：${stale.terms.candidate}。`,
+      createdAtMillis: staleCreated, updatedAtMillis: staleCreated + 7_200_000,
+      rootMillis: staleCreated + 7_200_000,
+      revision: 3, baseVersionId: stale.versions.base,
+    })
+
+    const versionsRead = await api(
+      'GET',
+      `/api/v1/native-notes/${stale.noteId}/versions`,
+      { token: yiToken },
+    )
+    assert.equal(versionsRead.status, 200, '过期夹具版本列表应可读回')
+    const byVersion = new Map(dataOf(versionsRead.body).map((row) => [row.versionId, row]))
+    assert.equal(byVersion.get(stale.versions.current)?.isCurrent, true, '第二版应为当前版')
+    assert.equal(byVersion.get(stale.versions.candidate)?.phase, 'Conflict', '历史父版候选应待确认')
+    assert.equal(byVersion.get(stale.versions.candidate)?.hasConflict, true, '历史父版候选应带冲突标记')
+
+    stale.bundlesBefore = {
+      current: await bundleFor(yiToken, stale.versions.current),
+      candidate: await bundleFor(yiToken, stale.versions.candidate),
+    }
+    assert.equal(stale.bundlesBefore.current.versionId, stale.versions.current, '过期当前包身份不符')
+    assert.equal(stale.bundlesBefore.candidate.versionId, stale.versions.candidate, '过期候选包身份不符')
+
+    const candidateSearch = await api(
+      'GET',
+      `/api/v1/search?q=${encodeURIComponent(stale.terms.candidate)}&scope=note&page=1&pageSize=20`,
+      { token: yiToken },
+    )
+    const item = (dataOf(candidateSearch.body)?.items ?? []).find((row) => row.id === stale.noteId)
+    const location = (item?.fieldLocations ?? []).find((row) => row.field === 'body')
+    assert.equal(location?.versionId, stale.versions.candidate, '过期候选应作为待确认来源命中')
+    assert.equal(location?.pending, true, '过期候选命中应标记待确认')
+
+    report.staleFixture = {
+      noteId: stale.noteId,
+      title: stale.title,
+      terms: stale.terms,
+      versions: stale.versions,
+      bundlesBefore: Object.fromEntries(Object.entries(stale.bundlesBefore)
+        .map(([key, value]) => [key, { digest: value.digest, versionId: value.versionId }])),
+    }
+    return report.staleFixture
+  })
+
+  const stalePage = await newContext(yiToken)
+  await run('过期前打开：比较面板已读云端第二版与历史候选', async () => {
+    const query = stale.terms.candidate
+    const responsePromise = stalePage.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET' && url.pathname === '/api/v1/search'
+        && url.searchParams.get('q') === query && response.status() === 200
+    })
+    await stalePage.goto(
+      `${base}/search?q=${encodeURIComponent(query)}&scope=note&sort=recent_created&match=any`,
+      { waitUntil: 'domcontentloaded' },
+    )
+    const payload = await (await responsePromise).json()
+    const item = (dataOf(payload)?.items ?? []).find((row) => row.id === stale.noteId)
+    assert.equal(item?.fieldLocations?.find((row) => row.field === 'body')?.versionId,
+      stale.versions.candidate, '过期候选搜索来源不符')
+    const card = stalePage.locator(`a[data-search-result="note|${stale.noteId}|"]`)
+    await card.waitFor({ state: 'visible', timeout: 25_000 })
+    await card.click()
+    await stalePage.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
+    const panel = stalePage.locator('#note-conflict-panel')
+    await panel.waitFor({ state: 'visible', timeout: 25_000 })
+    assert.equal(await panel.getAttribute('data-note-conflict-panel'), 'pending',
+      '过期候选应从待确认命中打开比较面板')
+    const currentArticle = panel.locator('article').filter({ hasText: stale.terms.current })
+    const candidateArticle = panel.locator('article').filter({ hasText: stale.terms.candidate })
+    await currentArticle.waitFor({ state: 'visible', timeout: 25_000 })
+    await candidateArticle.waitFor({ state: 'visible', timeout: 25_000 })
+    const currentArticleText = (await currentArticle.innerText()).replace(/\s+/g, ' ')
+    const candidateArticleText = (await candidateArticle.innerText()).replace(/\s+/g, ' ')
+    assert.ok(currentArticleText.includes(stale.terms.current), '云端第二版独有词应可见')
+    assert.ok(candidateArticleText.includes(stale.terms.candidate), '历史候选独有词应可见')
+    const positionBefore = await readingPosition(stalePage)
+    await stalePage.screenshot({ path: resolve(out, '18-stale-conflict-before.png'), fullPage: true })
+    report.staleOpen = {
+      noteId: stale.noteId,
+      currentVersionId: stale.versions.current,
+      candidateVersionId: stale.versions.candidate,
+      positionBefore,
+      panelText: (await panel.innerText()).replace(/\s+/g, ' ').slice(0, 600),
+    }
+    return report.staleOpen
+  })
+
+  await run('过期 current：请求原样放行后收到真实 409/40901，候选未关闭', async () => {
+    const panel = stalePage.locator('#note-conflict-panel')
+    const candidateArticle = panel.locator('article').filter({ hasText: stale.terms.candidate })
+    const confirm = candidateArticle.getByRole('button', { name: '确认云端' })
+    await confirm.waitFor({ state: 'visible', timeout: 25_000 })
+
+    let releaseGate
+    const gate = new Promise((resolveGate) => { releaseGate = resolveGate })
+    let gateReached = false
+    let signalGate
+    const gateReachedPromise = new Promise((resolveGate) => { signalGate = resolveGate })
+    await stalePage.route('**/api/v1/native-notes/versions/*/resolve-conflict', async (route) => {
+      if (gateReached) {
+        await route.continue()
+        return
+      }
+      gateReached = true
+      signalGate()
+      await gate
+      // The browser request body is untouched; only its send moment moves after another
+      // client has genuinely advanced the cloud current version.
+      await route.continue()
+    })
+
+    const requestPromise = stalePage.waitForRequest((request) => {
+      const url = new URL(request.url())
+      return request.method() === 'POST'
+        && url.pathname === `/api/v1/native-notes/versions/${stale.versions.candidate}/resolve-conflict`
+    })
+    const responsePromise = stalePage.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'POST'
+        && url.pathname === `/api/v1/native-notes/versions/${stale.versions.candidate}/resolve-conflict`
+        && response.status() === 409
+    })
+    await confirm.click()
+    await gateReachedPromise
+
+    // Another isolated HTTP session for the same account saves a newer cloud current version
+    // while the browser request is paused. This is a real server write, not a mocked response.
+    stale.versions.newer = await uploadNote(yiToken, {
+      noteId: stale.noteId, title: stale.title,
+      body: `新云端内容：${stale.terms.newer}。`,
+      createdAtMillis: staleCreated, updatedAtMillis: staleCreated + 10_800_000,
+      rootMillis: staleCreated + 10_800_000,
+      revision: 4, baseVersionId: stale.versions.current,
+    })
+    const newerCurrent = await api(
+      'GET',
+      `/api/v1/native-notes/${stale.noteId}/current`,
+      { token: yiToken },
+    )
+    assert.equal(newerCurrent.status, 200, '另一会话保存后当前版应可读回')
+    assert.equal(dataOf(newerCurrent.body).upload.versionId, stale.versions.newer,
+      '另一会话应真实推进云端当前版')
+
+    const currentRefetch = stalePage.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET'
+        && url.pathname === `/api/v1/native-notes/${stale.noteId}/current`
+    })
+    const versionsRefetch = stalePage.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET'
+        && url.pathname === `/api/v1/native-notes/${stale.noteId}/versions`
+    })
+    releaseGate()
+
+    const request = await requestPromise
+    assert.deepEqual(request.postDataJSON(), { expectedCurrentVersionId: stale.versions.current },
+      '浏览器必须原样提交点击时已读的旧当前版')
+    const response = await responsePromise
+    const responseBody = await response.json()
+    assert.equal(response.status(), 409, `过期确认应返回 409：${JSON.stringify(responseBody)?.slice(0, 300)}`)
+    assert.equal(responseBody.code, 40901, '过期确认应返回业务码 40901')
+    const correlationId = response.headers()['x-correlation-id'] ?? null
+    assert.ok(correlationId, '真实 409 应带关联编号')
+    await currentRefetch
+    await versionsRefetch
+
+    const notice = stalePage.getByText(/服务器拒绝确认云端/).first()
+    await notice.waitFor({ state: 'visible', timeout: 25_000 })
+    const noticeText = (await notice.innerText()).replace(/\s+/g, ' ')
+    assert.ok(noticeText.includes('HTTP 409'), `提示应保留 HTTP 状态：${noticeText}`)
+    assert.ok(noticeText.includes('错误码 40901'), `提示应保留业务码：${noticeText}`)
+    assert.ok(noticeText.includes(correlationId), `提示应保留实际关联编号：${noticeText}`)
+    assert.ok(noticeText.includes('已重新读取'), `提示应说明已重新读取：${noticeText}`)
+    assert.ok(noticeText.includes('两份内容都保留'), `提示应说明两份内容都保留：${noticeText}`)
+
+    const newerArticle = panel.locator('article').filter({ hasText: stale.terms.newer })
+    await newerArticle.waitFor({ state: 'visible', timeout: 25_000 })
+    await candidateArticle.waitFor({ state: 'visible', timeout: 25_000 })
+    assert.ok(await confirm.isVisible(), '409 后候选确认入口不得被关闭')
+    const positionAfter = await readingPosition(stalePage)
+    assert.equal(positionAfter.scroller, report.staleOpen.positionBefore.scroller,
+      '409 后应仍停留在同一阅读滚动区')
+    assert.ok(Math.abs(positionAfter.scrollTop - report.staleOpen.positionBefore.scrollTop) <= 400,
+      `409 后阅读位置不应跳走：${report.staleOpen.positionBefore.scrollTop} → ${positionAfter.scrollTop}`)
+    assert.ok(positionAfter.panelTop !== null && positionAfter.panelTop < positionAfter.viewportHeight
+      && positionAfter.panelBottom !== null && positionAfter.panelBottom > 0,
+      `409 后比较面板应仍在视口内：${JSON.stringify(positionAfter)}`)
+    await stalePage.screenshot({ path: resolve(out, '19-stale-conflict-409.png'), fullPage: true })
+
+    const versionsRead = await api(
+      'GET',
+      `/api/v1/native-notes/${stale.noteId}/versions`,
+      { token: yiToken },
+    )
+    const afterById = new Map(dataOf(versionsRead.body).map((row) => [row.versionId, row]))
+    assert.equal(afterById.get(stale.versions.newer)?.isCurrent, true, '刷新后应显示新的云端当前版')
+    assert.equal(afterById.get(stale.versions.candidate)?.phase, 'Conflict', '409 后候选应仍待确认')
+    assert.equal(afterById.get(stale.versions.candidate)?.hasConflict, true, '409 后候选不得被关闭')
+    assert.equal(afterById.get(stale.versions.current)?.phase, 'Uploaded', '原已读云端版应保留为历史')
+
+    const oldCurrentDetail = await api(
+      'GET',
+      `/api/v1/native-notes/versions/${stale.versions.current}`,
+      { token: yiToken },
+    )
+    assert.equal(oldCurrentDetail.status, 200, '409 后原已读云端版仍应可读回')
+    const oldCurrentNote = JSON.parse(dataOf(oldCurrentDetail.body).inputJson).note
+    assert.ok(oldCurrentNote.blocks.some((block) => block.text.includes(stale.terms.current)),
+      '409 后原已读云端正文仍应保留')
+    const candidateDetail = await api(
+      'GET',
+      `/api/v1/native-notes/versions/${stale.versions.candidate}`,
+      { token: yiToken },
+    )
+    assert.equal(candidateDetail.status, 200, '409 后候选原稿仍应可读回')
+    const candidateNote = JSON.parse(dataOf(candidateDetail.body).inputJson).note
+    assert.ok(candidateNote.blocks.some((block) => block.text.includes(stale.terms.candidate)),
+      '409 后候选正文仍应保留')
+
+    const bundlesAfter = {
+      current: await bundleFor(yiToken, stale.versions.current),
+      candidate: await bundleFor(yiToken, stale.versions.candidate),
+    }
+    assert.equal(bundlesAfter.current.digest, stale.bundlesBefore.current.digest,
+      '409 后原已读云端包摘要不得变化')
+    assert.equal(bundlesAfter.candidate.digest, stale.bundlesBefore.candidate.digest,
+      '409 后候选原包摘要不得变化')
+
+    const candidateSearch = await api(
+      'GET',
+      `/api/v1/search?q=${encodeURIComponent(stale.terms.candidate)}&scope=note&page=1&pageSize=20`,
+      { token: yiToken },
+    )
+    const candidateItem = (dataOf(candidateSearch.body)?.items ?? []).find((item) => item.id === stale.noteId)
+    const candidateLocation = (candidateItem?.fieldLocations ?? []).find((row) => row.field === 'body')
+    assert.equal(candidateLocation?.versionId, stale.versions.candidate, '409 后候选仍应可检索')
+    assert.equal(candidateLocation?.pending, true, '409 后候选仍应标记待确认')
+
+    report.staleResolution = {
+      noteId: stale.noteId,
+      requestPath: new URL(request.url()).pathname,
+      expectedCurrentVersionId: request.postDataJSON().expectedCurrentVersionId,
+      status: response.status(),
+      code: responseBody.code,
+      correlationId,
+      notice: noticeText,
+      newerCurrentVersionId: stale.versions.newer,
+      candidateVersionId: stale.versions.candidate,
+      candidateStillPending: true,
+      positionBefore: report.staleOpen.positionBefore,
+      positionAfter,
+      bundleDigests: {
+        current: { before: stale.bundlesBefore.current.digest, after: bundlesAfter.current.digest },
+        candidate: { before: stale.bundlesBefore.candidate.digest, after: bundlesAfter.candidate.digest },
+      },
+    }
+    return report.staleResolution
+  })
+
+  await run('过期后重新读取再确认：原候选关闭且当前版保持新云端版', async () => {
+    const panel = stalePage.locator('#note-conflict-panel')
+    const candidateArticle = panel.locator('article').filter({ hasText: stale.terms.candidate })
+    const confirm = candidateArticle.getByRole('button', { name: '确认云端' })
+    await confirm.waitFor({ state: 'visible', timeout: 25_000 })
+    const requestPromise = stalePage.waitForRequest((request) => {
+      const url = new URL(request.url())
+      return request.method() === 'POST'
+        && url.pathname === `/api/v1/native-notes/versions/${stale.versions.candidate}/resolve-conflict`
+    })
+    const responsePromise = stalePage.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'POST'
+        && url.pathname === `/api/v1/native-notes/versions/${stale.versions.candidate}/resolve-conflict`
+    })
+    await confirm.click()
+    const request = await requestPromise
+    assert.deepEqual(request.postDataJSON(), { expectedCurrentVersionId: stale.versions.newer },
+      '重新读取后应使用新的云端当前版')
+    const response = await responsePromise
+    const responseBody = await response.json()
+    assert.equal(response.status(), 200, `重新读取后的确认应成功：${JSON.stringify(responseBody)?.slice(0, 300)}`)
+    const resolved = dataOf(responseBody)
+    assert.equal(resolved.versionId, stale.versions.candidate, '重试回执应是原候选')
+    assert.equal(resolved.currentVersionId, stale.versions.newer, '重试不得改变当前版')
+    assert.equal(resolved.isCurrent, false, '重试候选不得成为当前版')
+    assert.equal(resolved.hasConflict, false, '重试候选应退出待确认')
+    await panel.waitFor({ state: 'detached', timeout: 25_000 })
+
+    const versionsRead = await api(
+      'GET',
+      `/api/v1/native-notes/${stale.noteId}/versions`,
+      { token: yiToken },
+    )
+    const afterById = new Map(dataOf(versionsRead.body).map((row) => [row.versionId, row]))
+    assert.equal(afterById.get(stale.versions.newer)?.isCurrent, true, '当前版应保持新云端版')
+    assert.equal(afterById.get(stale.versions.candidate)?.hasConflict, false, '候选应已退出待确认')
+    assert.equal(afterById.get(stale.versions.candidate)?.phase, 'Uploaded', '候选应成为可读历史')
+    assert.equal(afterById.get(stale.versions.candidate)?.isCurrent, false, '候选不得成为当前版')
+
+    const candidateSearch = await api(
+      'GET',
+      `/api/v1/search?q=${encodeURIComponent(stale.terms.candidate)}&scope=note&page=1&pageSize=20`,
+      { token: yiToken },
+    )
+    assert.equal((dataOf(candidateSearch.body)?.items ?? []).filter((item) => item.id === stale.noteId).length, 0,
+      '重试确认后候选独有词应退出检索')
+    const newerSearch = await api(
+      'GET',
+      `/api/v1/search?q=${encodeURIComponent(stale.terms.newer)}&scope=note&page=1&pageSize=20`,
+      { token: yiToken },
+    )
+    const newerItem = (dataOf(newerSearch.body)?.items ?? []).find((item) => item.id === stale.noteId)
+    assert.equal(newerItem?.fieldLocations?.find((row) => row.field === 'body')?.versionId,
+      stale.versions.newer, '新云端词仍应命中当前版')
+    const newerBundle = await bundleFor(yiToken, stale.versions.newer)
+    assert.equal(newerBundle.versionId, stale.versions.newer, '新云端包身份不符')
+
+    report.staleRetry = {
+      noteId: stale.noteId,
+      requestPath: new URL(request.url()).pathname,
+      expectedCurrentVersionId: request.postDataJSON().expectedCurrentVersionId,
+      status: response.status(),
+      currentVersionId: resolved.currentVersionId,
+      candidateVersionId: resolved.versionId,
+      newerSearchVersionId: newerItem.fieldLocations.find((row) => row.field === 'body')?.versionId,
+    }
+    return report.staleRetry
+  })
 
   assert.deepEqual(report.consoleErrors, [], `浏览器控制台错误：${JSON.stringify(report.consoleErrors)}`)
   assert.equal(failedSteps, 0, `本轮有 ${failedSteps} 个步骤失败`)
