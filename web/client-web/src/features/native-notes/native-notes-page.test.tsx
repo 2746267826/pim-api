@@ -2140,9 +2140,11 @@ describe('NativeNotesPage', () => {
     expect(await screen.findByText('重试·续页')).toBeTruthy()
     expect(cardIds()).toEqual([jia1.noteId, jia2.noteId])
     expect(new Set(cardIds()).size).toBe(2)
+    expect(screen.queryByRole('button', { name: '加载更多笔记' })).toBeNull()
+    expect(queryCalls()).toHaveLength(3)
+    // 续页失败只能从失败游标重试该页，不能重读已成功的首页。
     const afterRetry = queryCalls().slice(2)
     expect(afterRetry).toEqual([
-      { offset: 0, limit: 50, order: 'recent_edited', cursor: null },
       { offset: 0, limit: 50, order: 'recent_edited', cursor: 'retry-1' },
     ])
   })
