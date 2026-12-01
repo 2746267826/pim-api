@@ -370,13 +370,21 @@ public sealed class NoteSearchProvider(
                             .OrderBy(image => image.Ordinal)
                             .ToArray();
                         var sections = SplitVisionEvidence(item.Text, images);
+                        // A whole batch response may only be attributed to the card when the
+                        // batch has exactly one locatable image. With multiple cards and no
+                        // per-image heading, indexing the same text on every card would put a
+                        // photo-only term on the handwriting card; omit the un-attributable
+                        // card positions instead.
+                        var allowWholeText = images.Length == 1;
                         foreach (var image in images)
                         {
                             var blockId = Guid.Parse(image.BlockId!);
-                            var text = sections.TryGetValue(image.Ordinal, out var section) &&
-                                       !string.IsNullOrWhiteSpace(section)
-                                ? section
-                                : item.Text;
+                            if (!sections.TryGetValue(image.Ordinal, out var text) ||
+                                string.IsNullOrWhiteSpace(text))
+                            {
+                                if (!allowWholeText) continue;
+                                text = item.Text;
+                            }
                             var field = image.Kind == "Photo" ? "image" : "handwriting";
                             var label = image.Kind == "Photo" ? "图片文字" : "手写文字";
                             byBlock[blockId] = new VisionField(

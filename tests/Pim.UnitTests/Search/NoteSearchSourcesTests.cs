@@ -154,6 +154,7 @@ public sealed class NoteSearchSourcesTests : IDisposable
             "q=%E5%91%A8%E4%BA%94%20%E5%91%A8%E5%85%AD&scope=note&match=any&noteFields=body");
         var anyItem = Assert.Single(any.GetProperty("items").EnumerateArray());
         Assert.True(anyItem.GetProperty("hasConflict").GetBoolean());
+        Assert.Equal("server", anyItem.GetProperty("sourceState").GetString());
         var anyLocations = anyItem.GetProperty("fieldLocations").EnumerateArray().ToArray();
         Assert.Equal(2, anyLocations.Length);
         Assert.Contains(anyLocations, item =>
@@ -228,6 +229,7 @@ public sealed class NoteSearchSourcesTests : IDisposable
         Assert.Equal(note.VersionId, imageLocation.GetProperty("versionId").GetGuid());
         Assert.Equal(taskId, imageLocation.GetProperty("taskId").GetGuid());
         Assert.Contains("R27", imageLocation.GetProperty("excerpt").GetString());
+        Assert.DoesNotContain("林岚", imageLocation.GetProperty("excerpt").GetString());
 
         var ink = await SearchAsync(client,
             "q=%E6%9E%97%E5%B2%9A&scope=note&noteFields=body");
@@ -236,7 +238,10 @@ public sealed class NoteSearchSourcesTests : IDisposable
         Assert.Equal("handwriting", inkLocation.GetProperty("field").GetString());
         Assert.Equal("手写文字", inkLocation.GetProperty("label").GetString());
         Assert.Equal($"handwriting:{inkId:D}", inkLocation.GetProperty("sourceId").GetString());
+        Assert.Equal(note.VersionId, inkLocation.GetProperty("versionId").GetGuid());
+        Assert.Equal(taskId, inkLocation.GetProperty("taskId").GetGuid());
         Assert.Contains("林岚", inkLocation.GetProperty("excerpt").GetString());
+        Assert.DoesNotContain("R27", inkLocation.GetProperty("excerpt").GetString());
 
         Assert.Equal(0, await SearchTotalAsync(client,
             "q=R27&scope=note&noteFields=summary"));
@@ -248,6 +253,63 @@ public sealed class NoteSearchSourcesTests : IDisposable
         Assert.Equal(2, bothItem.GetProperty("fieldLocations").GetArrayLength());
         Assert.Equal(1, await SearchTotalAsync(client,
             "q=R27%20%E5%AD%A6%E4%B9%A0%E7%8E%87&scope=note&match=all&noteFields=body%2Csummary"));
+
+        var other = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            factory, "note-search-vision-other-" + Guid.NewGuid().ToString("N"));
+        using var otherClient = AuthRegistrationTestHost.Authed(factory, other.AccessToken);
+        Assert.Equal(0, await SearchTotalAsync(otherClient,
+            "q=R27&scope=note&noteFields=body"));
+        Assert.Equal(0, await SearchTotalAsync(otherClient,
+            "q=%E6%9E%97%E5%B2%9A&scope=note&noteFields=body"));
+    }
+
+    [Fact]
+    public async Task AmbiguousMultiImageTextDoesNotCreateMisattributedCardPositions()
+    {
+        using var factory = CreateHost();
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            factory, "note-search-vision-ambiguous-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+        var note = await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "混合材料", 1_700_000_000_000L, 1_700_000_000_000L,
+            Guid.NewGuid(), Guid.NewGuid(), null, 1,
+            [Markdown("学习率"), Photo(Guid.NewGuid(), Guid.NewGuid()), Ink(Guid.NewGuid())]));
+        await SeedVisionEvidenceAsync(factory, owner.UserId, note.NoteId, note.VersionId,
+            "这批图片和手写混有编号 R27 与姓名林岚，但回执没有逐图标题。");
+
+        Assert.Equal(0, await SearchTotalAsync(client,
+            "q=R27&scope=note&noteFields=body"));
+        Assert.Equal(0, await SearchTotalAsync(client,
+            "q=%E6%9E%97%E5%B2%9A&scope=note&noteFields=body"));
+        var body = await SearchAsync(client,
+            "q=%E5%AD%A6%E4%B9%A0%E7%8E%87&scope=note&noteFields=body");
+        var item = Assert.Single(body.GetProperty("items").EnumerateArray());
+        Assert.DoesNotContain(item.GetProperty("fieldLocations").EnumerateArray(),
+            location => location.GetProperty("field").GetString() is "image" or "handwriting");
+    }
+
+    [Fact]
+    public async Task SingleImageResponseWithoutAHeadingMayFallBackToTheWholeText()
+    {
+        using var factory = CreateHost();
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            factory, "note-search-vision-single-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+        var photoId = Guid.NewGuid();
+        var note = await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "单图材料", 1_700_000_000_000L, 1_700_000_000_000L,
+            Guid.NewGuid(), Guid.NewGuid(), null, 1,
+            [Markdown("学习率"), Photo(photoId, Guid.NewGuid())]));
+        await SeedVisionEvidenceAsync(factory, owner.UserId, note.NoteId, note.VersionId,
+            "单张图片里只有编号 R27。");
+
+        var result = await SearchAsync(client,
+            "q=R27&scope=note&noteFields=body");
+        var item = Assert.Single(result.GetProperty("items").EnumerateArray());
+        var location = Assert.Single(item.GetProperty("fieldLocations").EnumerateArray());
+        Assert.Equal("image", location.GetProperty("field").GetString());
+        Assert.Equal($"image:{photoId:D}", location.GetProperty("sourceId").GetString());
+        Assert.Contains("R27", location.GetProperty("excerpt").GetString());
     }
 
     private static async Task<Guid> SeedLegacyTranscriptAsync(
@@ -302,7 +364,8 @@ public sealed class NoteSearchSourcesTests : IDisposable
     }
 
     private static async Task<Guid> SeedVisionEvidenceAsync(
-        WebApplicationFactory<Program> factory, Guid owner, Guid noteId, Guid versionId)
+        WebApplicationFactory<Program> factory, Guid owner, Guid noteId, Guid versionId,
+        string? responseText = null)
     {
         var materials = factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         var version = await materials.GetAsync(owner, versionId);
@@ -355,10 +418,19 @@ public sealed class NoteSearchSourcesTests : IDisposable
             plan, "search-vision:" + taskId.ToString("N"), default);
 
         var response = new StringBuilder();
-        foreach (var image in images.OrderBy(image => image.Ordinal))
+        if (responseText is null)
         {
-            response.AppendLine(NoteDerivedPrompts.ImageName(image));
-            response.AppendLine(image.Kind == "Photo" ? "图片里只有编号 R27。" : "手写里只有姓名林岚。");
+            foreach (var image in images.OrderBy(image => image.Ordinal))
+            {
+                response.AppendLine(NoteDerivedPrompts.ImageName(image));
+                response.AppendLine(image.Kind == "Photo"
+                    ? "图片里只有编号 R27。"
+                    : "手写里只有姓名林岚。");
+            }
+        }
+        else
+        {
+            response.Append(responseText);
         }
         var text = response.ToString();
         var logId = Guid.NewGuid();
