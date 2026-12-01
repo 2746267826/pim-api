@@ -5,8 +5,7 @@
 浏览器证据目录。命中即退出 1，由工作流阻止工件上传；绝不打印凭据值本身。
 
 检测两类：
-* JSON 凭据键：accessToken / refreshToken / token / password / authorization /
-  secret / apiKey 等键带有非空字符串值；
+* JSON 凭据键和 HAR 请求头、Cookie；
 * 文本中的 JWT 或 ``Bearer <token>`` 形状。
 """
 
@@ -20,6 +19,7 @@ CREDENTIAL_KEYS = {
     "authorization", "auth", "secret", "clientsecret", "apikey", "api_key",
     "cookie", "setcookie",
 }
+HAR_CREDENTIAL_HEADERS = CREDENTIAL_KEYS | {"xapikey", "xauthtoken", "proxyauthorization"}
 JWT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 BEARER = re.compile(r"Bearer\s+[A-Za-z0-9._~+/-]{12,}", re.IGNORECASE)
 TEXT_SUFFIXES = {
@@ -46,12 +46,25 @@ def display(path, roots):
     return os.path.basename(path)
 
 
-def scan_json(path, relative, hits):
+def scan_json(path, relative, hits, har=False):
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
             document = json.load(handle)
     except (json.JSONDecodeError, OSError):
         return False
+
+    def scan_har_entries(key, entries, prefix):
+        if not isinstance(entries, list):
+            return
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                continue
+            name, value = entry.get("name"), entry.get("value")
+            if not isinstance(value, str) or not value.strip():
+                continue
+            if key == "cookies" or (isinstance(name, str) and
+                                     re.sub(r"[-_]", "", name.lower()) in HAR_CREDENTIAL_HEADERS):
+                hits.append(f"{relative} :: {prefix}[{index}].value")
 
     def walk(value, prefix):
         if isinstance(value, dict):
@@ -59,6 +72,8 @@ def scan_json(path, relative, hits):
                 name = f"{prefix}.{key}" if prefix else str(key)
                 if str(key).lower() in CREDENTIAL_KEYS and isinstance(item, str) and item.strip():
                     hits.append(f"{relative} :: {name}")
+                if har and key in ("headers", "cookies"):
+                    scan_har_entries(key, item, name)
                 walk(item, name)
         elif isinstance(value, list):
             for index, item in enumerate(value):
@@ -88,8 +103,8 @@ def main(paths):
         relative = display(path, roots)
         suffix = os.path.splitext(path)[1].lower()
         scanned += 1
-        if suffix == ".json":
-            scan_json(path, relative, hits)
+        if suffix in (".json", ".har"):
+            scan_json(path, relative, hits, har=suffix == ".har")
         if suffix in TEXT_SUFFIXES or suffix == "":
             scan_text(path, relative, hits)
 
