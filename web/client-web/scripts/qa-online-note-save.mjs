@@ -164,9 +164,9 @@ async function login(context, username, password, label) {
   })
   page.on('pageerror', (error) => pageErrors.push(`${label}: ${String(error).slice(0, 300)}`))
   await page.goto(`${WEB_BASE}/login`, { waitUntil: 'domcontentloaded' })
-  await page.getByLabel('用户名或邮箱').fill(username)
-  await page.getByLabel('密码').fill(password)
-  await page.getByRole('button', { name: '登录' }).click()
+  await page.locator('#login-username').fill(username)
+  await page.locator('#login-password').fill(password)
+  await page.getByRole('button', { name: '登录', exact: true }).click()
   await page.waitForFunction(() => Boolean(localStorage.getItem('pim.accessToken')), null, { timeout: 30000 })
   await page.goto(`${WEB_BASE}/native-notes`, { waitUntil: 'domcontentloaded' })
   await page.getByRole('heading', { name: '笔记库' }).waitFor({ timeout: 30000 })
@@ -175,7 +175,7 @@ async function login(context, username, password, label) {
 
 async function openNote(page, noteId, expectedTitle, expectedBody) {
   await page.goto(`${WEB_BASE}/native-notes?note=${noteId}`, { waitUntil: 'domcontentloaded' })
-  await page.getByLabel('笔记标题').waitFor({ timeout: 30000 })
+  await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
   await page.waitForFunction((expected) => {
     const element = document.querySelector('input[aria-label="笔记标题"]')
     return element && element.value === expected
@@ -249,8 +249,8 @@ try {
 
   const noteId = await check('真实 Web 新建笔记并在线保存 → 正文已同步', async () => {
     await ownerPage.getByRole('button', { name: '新建笔记' }).first().click()
-    await ownerPage.getByLabel('笔记标题').fill(noteTitle)
-    await ownerPage.getByLabel('正文块 1').fill(noteBody)
+    await ownerPage.locator('input#native-note-title').fill(noteTitle)
+    await ownerPage.locator('textarea[aria-label="正文块 1"]').fill(noteBody)
     await ownerPage.getByRole('button', { name: '保存笔记' }).first().click()
     await ownerPage.getByText('正文已同步。').waitFor({ timeout: 60000 })
     await ownerPage.waitForFunction(() => new URL(location.href).searchParams.has('note'), null,
@@ -316,8 +316,8 @@ try {
 
   const secondVersion = await check('同账号第二会话编辑保存形成服务器当前版', async () => {
     await openNote(secondPage, noteId, noteTitle, noteBody)
-    await secondPage.getByLabel('笔记标题').fill(secondTitle)
-    await secondPage.getByLabel('正文块 1').fill(secondBody)
+    await secondPage.locator('input#native-note-title').fill(secondTitle)
+    await secondPage.locator('textarea[aria-label="正文块 1"]').fill(secondBody)
     await secondPage.getByRole('button', { name: '保存笔记' }).first().click()
     await secondPage.getByText('正文已同步。').waitFor({ timeout: 60000 })
     const data = await current(ownerToken, noteId)
@@ -330,8 +330,8 @@ try {
   })
 
   const conflictVersion = await check('本机基于旧基线保存 → 完整 Conflict，双版和本机原件均保留', async () => {
-    await ownerPage.getByLabel('笔记标题').fill(conflictTitle)
-    await ownerPage.getByLabel('正文块 1').fill(conflictBody)
+    await ownerPage.locator('input#native-note-title').fill(conflictTitle)
+    await ownerPage.locator('textarea[aria-label="正文块 1"]').fill(conflictBody)
     await ownerPage.getByRole('button', { name: '保存笔记' }).first().click()
     await ownerPage.getByText(/两份内容和本机原件均已保留/).waitFor({ timeout: 60000 })
     await ownerPage.getByText('发现内容冲突').waitFor({ timeout: 30000 })
@@ -417,7 +417,7 @@ try {
     const before = await draftKeys(ownerPage, noteId)
     assert(before.length === 1, 'expected local draft before readback')
     await ownerPage.reload({ waitUntil: 'domcontentloaded' })
-    await ownerPage.getByLabel('笔记标题').waitFor({ timeout: 30000 })
+    await ownerPage.locator('input#native-note-title').waitFor({ timeout: 30000 })
     await ownerPage.waitForFunction((expected) => {
       const element = document.querySelector('input[aria-label="笔记标题"]')
       return element && element.value === expected

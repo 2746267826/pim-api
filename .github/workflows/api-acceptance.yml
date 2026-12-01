@@ -101,6 +101,7 @@ jobs:
           export ASPNETCORE_ENVIRONMENT=Test
           export ASPNETCORE_URLS=http://127.0.0.1:5999
           export NativeNotes__StorageRoot="$RUNNER_TEMP/native-notes"
+          export ManagedStorage__Root="$RUNNER_TEMP/native-notes/binary"
 
           nohup dotnet run --project src/Pim.Api --no-launch-profile --no-restore \
             > "$RUNNER_TEMP/api.log" 2>&1 &
@@ -250,6 +251,7 @@ jobs:
           export ASPNETCORE_ENVIRONMENT=Test
           export ASPNETCORE_URLS=http://127.0.0.1:5999
           export NativeNotes__StorageRoot="$RUNNER_TEMP/native-notes"
+          export ManagedStorage__Root="$RUNNER_TEMP/native-notes/binary"
 
           nohup dotnet run --project src/Pim.Api --no-launch-profile --no-restore \
             > "$RUNNER_TEMP/api.log" 2>&1 &
