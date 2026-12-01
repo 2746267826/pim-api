@@ -415,6 +415,29 @@ describe('NativeNotesPage', () => {
       .toBe('/search?q=%E4%BF%9D%E7%95%99&scope=note&match=any&sort=recent_created')
   })
 
+  it('keeps a body hit highlighted while it still matches and flags replacement in place', async () => {
+    page(`/native-notes?note=${noteId}&q=%E4%BF%9D%E7%95%99&field=body&index=1&scope=note&match=all`)
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    const block = screen.getByLabelText('正文块 1') as HTMLTextAreaElement
+
+    await userEvent.clear(block)
+    await userEvent.type(block, '保留 但已经换到新的上下文')
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    expect(document.querySelectorAll('[data-search-highlight="excerpt"] mark').length)
+      .toBeGreaterThan(0)
+
+    await userEvent.clear(block)
+    await userEvent.type(block, '这段已经完全替换')
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('missing'))
+    expect(screen.getByText('该处已更新')).toBeTruthy()
+    expect(document.querySelectorAll('[data-search-highlight="excerpt"] mark')).toHaveLength(0)
+    // The edited block stays in place; losing the hit never navigates or remounts it.
+    expect(block.isConnected).toBe(true)
+    expect(screen.getByLabelText('正文块 1')).toBe(block)
+  })
+
   it('locates a title hit only after the current title still contains the query term', async () => {
     page(`/native-notes?note=${noteId}&q=%E8%AF%BE%E5%A0%82&field=title&scope=note&match=all`)
 

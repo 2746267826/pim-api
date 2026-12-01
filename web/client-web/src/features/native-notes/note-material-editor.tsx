@@ -17,7 +17,7 @@ import {
 } from './material-model'
 import type { NativeNotesClient } from './api'
 import { loadTranscriptSource } from './transcript-source'
-import { cacheNoteContent } from '@/features/search/local-note-search'
+import { cacheNoteContent, cacheNoteTranscript } from '@/features/search/local-note-search'
 import type { PromoteVersionOutcome } from './note-version-panel'
 import { uploadMaterialBundle, type MaterialUploadProgress } from './upload-engine'
 import { InkCanvasEditor } from './ink-canvas-editor'
@@ -688,6 +688,13 @@ function LoadedEditor({
     const result = transcriptSource
     if (!result) return
     if (result.status === 'ok') {
+      if (baseVersionId) {
+        cacheNoteTranscript({ ownerId, serverBinding }, {
+          noteId,
+          versionId: baseVersionId,
+          text: result.text,
+        })
+      }
       const excerpt = noteSearchExcerpt(result.text, transcriptTarget.query)
       if (!excerpt) {
         setTargetStatus('missing')
@@ -706,11 +713,82 @@ function LoadedEditor({
   }, [
     baseVersionId,
     onSearchTargetStatus,
+    ownerId,
+    serverBinding,
+    noteId,
     transcriptQuery?.error,
     transcriptQuery?.isError,
     transcriptQuery?.isPending,
     transcriptSource,
     transcriptTarget,
+  ])
+  useEffect(() => {
+    if (!targetField || !targetQuery) return
+    if (targetStatus !== 'found' && targetStatus !== 'missing') return
+    const wasFound = targetStatus === 'found'
+    const timer = window.setTimeout(() => {
+      const finishLost = (message: string) => {
+        if (!wasFound) return
+        setTargetStatus('missing')
+        setTargetSourceMessage(message)
+        setTargetExcerpt(null)
+        onSearchTargetStatus?.('missing')
+      }
+      if (targetField === 'title') {
+        if (!noteSearchTextMatches(title, targetQuery)) {
+          finishLost('该处已更新')
+          return
+        }
+        setTargetStatus('found')
+        setTargetSourceMessage(null)
+        setTargetExcerpt(noteSearchExcerpt(title, targetQuery))
+        onSearchTargetStatus?.('found')
+        return
+      }
+      if (targetField === 'body') {
+        if (!targetBlockId) return
+        const block = blocks.find((item) => item.id === targetBlockId)
+        if (!block || block.kind !== 'markdown') {
+          finishLost('该段已删除')
+          return
+        }
+        if (!noteSearchTextMatches(block.text, targetQuery)) {
+          finishLost('该处已更新')
+          return
+        }
+        setTargetStatus('found')
+        setTargetSourceMessage(null)
+        setTargetExcerpt(noteSearchExcerpt(block.text, targetQuery))
+        onSearchTargetStatus?.('found')
+        return
+      }
+      if (targetField === 'summary' || targetField === 'overview' || targetField === 'tags' || targetField === 'transcript') {
+        const text = derivedSources[targetField]
+        if (!text) {
+          finishLost('该段已删除')
+          return
+        }
+        if (!noteSearchTextMatches(text, targetQuery)) {
+          finishLost('该处已更新')
+          return
+        }
+        setTargetDerivedField(targetField)
+        setTargetStatus('found')
+        setTargetSourceMessage(null)
+        setTargetExcerpt(noteSearchExcerpt(text, targetQuery))
+        onSearchTargetStatus?.('found')
+      }
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [
+    blocks,
+    derivedSources,
+    onSearchTargetStatus,
+    targetBlockId,
+    targetField,
+    targetQuery,
+    targetStatus,
+    title,
   ])
   useLayoutEffect(() => {
     draftSnapshotRef.current = { title, blocks, baseVersionId }
@@ -1242,7 +1320,7 @@ function LoadedEditor({
             ? ` · ${noteSearchIndexLabel(searchTarget.field, searchTarget.index)}`
             : ''}。
           {targetStatus === 'missing'
-            ? ' 当前内容未找到该搜索词，或命中位置已过期；未执行定位，请按关键词核对。'
+            ? ` ${targetSourceMessage || '当前内容未找到该搜索词，或命中位置已过期；未执行定位，请按关键词核对。'}`
             : targetStatus === 'elsewhere'
               ? ' 该内容不在当前正文编辑区展示，已保留命中来源，请到对应处理页面查看。'
               : targetStatus === 'unavailable'
