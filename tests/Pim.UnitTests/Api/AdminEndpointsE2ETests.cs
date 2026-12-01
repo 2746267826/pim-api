@@ -250,7 +250,7 @@ public class AdminEndpointsE2ETests
     {
         using var factory = CreateFactory($"admin-e2e-{Guid.NewGuid()}");
         var anon = factory.CreateClient();
-        var r1 = await CreateUserAsync(factory, "alice");
+        var r1 = await CreateUserAsync(factory, "alice", AdminBootstrap.AdminRole);
         var r2 = await CreateUserAsync(factory, "bob");
         var alice = Authed(factory, r1.AccessToken!);
         var list = await ReadDataAsync(await alice.GetAsync("/api/v1/admin/users"));
@@ -266,7 +266,7 @@ public class AdminEndpointsE2ETests
     {
         using var factory = CreateFactory($"z01-audit-authz-{Guid.NewGuid()}");
         var anon = factory.CreateClient();
-        var admin = await CreateUserAsync(factory, "audit-admin");
+        var admin = await CreateUserAsync(factory, "audit-admin", AdminBootstrap.AdminRole);
         var ordinary = await CreateUserAsync(factory, "audit-user");
         var objectId = Guid.NewGuid();
         var path = $"/api/v1/operations/audit/event/{objectId}";
@@ -310,7 +310,7 @@ public class AdminEndpointsE2ETests
     {
         using var factory = CreateFactory($"z01-calendar-governance-{Guid.NewGuid()}");
         var anon = factory.CreateClient();
-        var admin = await CreateUserAsync(factory, "calendar-admin");
+        var admin = await CreateUserAsync(factory, "calendar-admin", AdminBootstrap.AdminRole);
         var ordinary = await CreateUserAsync(factory, "calendar-user");
         var adminClient = Authed(factory, admin.AccessToken!);
         var ordinaryClient = Authed(factory, ordinary.AccessToken!);
@@ -426,7 +426,7 @@ public class AdminEndpointsE2ETests
     {
         using var factory = CreateFactory($"z01-calendar-disabled-admin-{Guid.NewGuid()}");
         var anon = factory.CreateClient();
-        var admin = await CreateUserAsync(factory, "calendar-disabled-admin");
+        var admin = await CreateUserAsync(factory, "calendar-disabled-admin", AdminBootstrap.AdminRole);
 
         using (var scope = factory.Services.CreateScope())
         {
