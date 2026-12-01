@@ -55,7 +55,8 @@ def create_fixture(token):
         time.sleep(2)
     probe.require(done["state"] == "Completed" and done["asr"]["state"] == "Succeeded",
                   f"Fixture {note_id} processing {done['state']} / ASR {done['asr']['state']}")
-    hit = probe.check_search_hit(token, note_id, query, "transcript")
+    hit = probe.check_search_hit(
+        token, note_id, query, "transcript", note["updatedAtMillis"])
     source = probe.read_transcript_source(token, done, hit, query)
     probe.require(source["locationIncludesIdentity"],
                   "The transcript search location needs the source version, task and segment")
