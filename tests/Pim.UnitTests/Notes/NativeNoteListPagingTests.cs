@@ -15,6 +15,8 @@ namespace Pim.UnitTests.Notes;
 ///
 /// 独立的业务断言文件：只调用真实 <see cref="NoteMaterialUploadStore"/>（真实清单校验、分片、
 /// 发布、ledger 持久化）与独立分页实现 <see cref="NoteListPaging"/>，不修改原岗的共享存储文件。
+/// 页间写入走端点实际调用的 <see cref="NoteMaterialUploadStore.ListNativeNotesAsync"/>，两种排序
+/// 同时经该公共路径与独立实现各核一遍。
 /// 夹具的笔记创建时间、可信内容保存时钟与包根各自独立，因此同一组身份在基线（包根当编辑时间）
 /// 与 e139（内容保存时钟）语义下都得到同一顺序；时钟越界按未知处理的规则不参与本组断言。
 /// </summary>
@@ -29,6 +31,12 @@ public sealed class NativeNoteListPagingTests : IDisposable
     private readonly Guid _yi = Guid.NewGuid();
     private readonly NoteMaterialUploadOptions _options;
 
+    // 隔离工件 15427219407（run 46522650101 / API job 142215269735）里 listPaging 的完整身份。
+    private static readonly Guid ArtifactA = Guid.Parse("0b44b189-16a3-4fcc-bf70-128ee8fb6af0");
+    private static readonly Guid ArtifactB = Guid.Parse("8d22727d-e41c-443a-9cb9-c181baab62b4");
+    private static readonly Guid ArtifactC = Guid.Parse("441d9a4b-47d4-4b83-849f-55cf9b8e7f21");
+    private static readonly Guid ArtifactD = Guid.Parse("c1c2f448-fc4f-4a14-af5a-afa30f7faa04");
+
     public NativeNoteListPagingTests() => _options = new()
     {
         StorageRoot = _root,
@@ -41,18 +49,22 @@ public sealed class NativeNoteListPagingTests : IDisposable
     {
         // 复现隔离工件 15427219407 的 listPaging：编辑序 A > B > C > D，limit=2 先取 [A,B]，
         // 页间把 D 更新到首位，再用 offset=2 续读。offset 契约本身无法保持连续。
+        // 走端点实际调用的公共路径 ListNativeNotesAsync，夹具日期回落到服务端容差内。
         var store = Store();
-        var a = await SeedAsync(store, _jia, "跨页·A", Jan(4), Sep(4));
-        var b = await SeedAsync(store, _jia, "跨页·B", Jan(3), Sep(3));
-        var c = await SeedAsync(store, _jia, "跨页·C", Jan(2), Sep(2));
-        var d = await SeedAsync(store, _jia, "跨页·D", Jan(1), Sep(1));
+        var a = await SeedAsync(store, _jia, "跨页·A", Jan(4), Sep(4), ArtifactA);
+        var b = await SeedAsync(store, _jia, "跨页·B", Jan(3), Sep(3), ArtifactB);
+        var c = await SeedAsync(store, _jia, "跨页·C", Jan(2), Sep(2), ArtifactC);
+        var d = await SeedAsync(store, _jia, "跨页·D", Jan(1), Sep(1), ArtifactD);
 
-        var page1 = await store.ListForProcessingAsync(_jia, 0, 2);
+        var page1 = await store.ListNativeNotesAsync(_jia, 0, 2, NativeNoteSort.RecentEdited, Summary);
         Assert.Equal(new[] { "跨页·A", "跨页·B" }, page1.Items.Select(item => item.Title).ToArray());
         Assert.Equal(4, page1.Total);
+        Assert.Equal(new[] { ArtifactA, ArtifactB }, page1.Items.Select(item => item.NoteId).ToArray());
+        Assert.Equal(new[] { Jan(4), Jan(3) }, page1.Items
+            .Select(item => item.CreatedAt.ToUnixTimeMilliseconds()).ToArray());
 
         var dEdited = await EditAsync(store, _jia, d, "## 跨页·D\n\n页间更新。", Promoted());
-        var page2 = await store.ListForProcessingAsync(_jia, 2, 2);
+        var page2 = await store.ListNativeNotesAsync(_jia, 2, 2, NativeNoteSort.RecentEdited, Summary);
 
         Assert.Equal(new[] { "跨页·B", "跨页·C" }, page2.Items.Select(item => item.Title).ToArray());
         var firstPageIds = page1.Items.Select(item => item.NoteId).ToArray();
@@ -65,9 +77,78 @@ public sealed class NativeNoteListPagingTests : IDisposable
         Assert.Contains(c.NoteId, secondPageIds);
 
         // 显式重新开始：写后回到第一页，新的整组结果把 D 放在首位。
-        var restart = await store.ListForProcessingAsync(_jia, 0, 2);
+        var restart = await store.ListNativeNotesAsync(_jia, 0, 2, NativeNoteSort.RecentEdited, Summary);
         Assert.Equal(new[] { "跨页·D", "跨页·A" }, restart.Items.Select(item => item.Title).ToArray());
         Assert.Equal(new[] { dEdited.NoteId, a.NoteId }, restart.Items.Select(item => item.NoteId).ToArray());
+    }
+
+    [Fact]
+    public async Task Public_list_orders_both_sorts_by_note_creation_and_trusted_edit_clock()
+    {
+        // 端点实际调用的公共路径：DTO 的 CreatedAt 必须是笔记自己的创建时间，不是服务端受理时钟；
+        // 两种排序各两页的身份与独立实现一致，甲二「编辑时间未知」读回为 null。
+        var store = Store();
+        var jia1 = await SeedAsync(store, _jia, "甲一", Sep(1), Sep(18));
+        var jia2 = await SeedUnknownEditAsync(store, _jia, "甲二", Sep(14));
+        var jia3 = await SeedAsync(store, _jia, "甲三", Sep(5), Sep(12));
+
+        var edited1 = await store.ListNativeNotesAsync(_jia, 0, 2, NativeNoteSort.RecentEdited, Summary);
+        var edited2 = await store.ListNativeNotesAsync(_jia, 2, 2, NativeNoteSort.RecentEdited, Summary);
+        Assert.Equal(new[] { "甲一", "甲二" }, edited1.Items.Select(item => item.Title).ToArray());
+        Assert.Equal(new[] { "甲三" }, edited2.Items.Select(item => item.Title).ToArray());
+        Assert.Equal(new[] { jia1.NoteId, jia2.NoteId, jia3.NoteId },
+            edited1.Items.Concat(edited2.Items).Select(item => item.NoteId).ToArray());
+        Assert.Equal(new[] { Sep(1), Sep(14), Sep(5) }, edited1.Items.Concat(edited2.Items)
+            .Select(item => item.CreatedAt.ToUnixTimeMilliseconds()).ToArray());
+        Assert.Null(edited1.Items.Single(item => item.NoteId == jia2.NoteId).LastModifiedAt);
+
+        var created1 = await store.ListNativeNotesAsync(_jia, 0, 2, NativeNoteSort.RecentCreated, Summary);
+        var created2 = await store.ListNativeNotesAsync(_jia, 2, 2, NativeNoteSort.RecentCreated, Summary);
+        Assert.Equal(new[] { "甲二", "甲三" }, created1.Items.Select(item => item.Title).ToArray());
+        Assert.Equal(new[] { "甲一" }, created2.Items.Select(item => item.Title).ToArray());
+        Assert.Equal(new[] { jia2.NoteId, jia3.NoteId, jia1.NoteId },
+            created1.Items.Concat(created2.Items).Select(item => item.NoteId).ToArray());
+    }
+
+    [Fact]
+    public async Task Concurrent_public_reads_and_page_turn_writes_keep_pages_consistent()
+    {
+        // 公共列表读取会解析并持久化内容时钟，必须与页间写入共用账号事务锁；并发下每页仍应是
+        // 一个自洽快照：Total 不变、页内不重、身份只来自已发布版本，且 CreatedAt 不被受理时钟污染。
+        var store = Store();
+        var a = await SeedAsync(store, _jia, "并发·A", Jan(4), Sep(4));
+        var b = await SeedAsync(store, _jia, "并发·B", Jan(3), Sep(3));
+        var c = await SeedAsync(store, _jia, "并发·C", Jan(2), Sep(2));
+        var d = await SeedAsync(store, _jia, "并发·D", Jan(1), Sep(1));
+        var versions = new HashSet<Guid> { a.VersionId, b.VersionId, c.VersionId, d.VersionId };
+        var created = new Dictionary<Guid, long>
+        {
+            [a.NoteId] = Jan(4), [b.NoteId] = Jan(3), [c.NoteId] = Jan(2), [d.NoteId] = Jan(1)
+        };
+
+        var reads = Enumerable.Range(0, 6)
+            .Select(_ => store.ListNativeNotesAsync(_jia, 0, 3, NativeNoteSort.RecentEdited, Summary))
+            .ToArray();
+        var write = EditAsync(store, _jia, d, "## 并发·D\n\n页间并发更新。", Promoted());
+        await Task.WhenAll(reads.Cast<Task>().Append(write));
+        var dEdited = await write;
+        versions.Add(dEdited.VersionId);
+
+        foreach (var read in reads)
+        {
+            var page = await read;
+            Assert.Equal(4, page.Total);
+            Assert.Equal(3, page.Items.Count);
+            Assert.Equal(3, page.Items.Select(item => item.NoteId).Distinct().Count());
+            Assert.All(page.Items, item => Assert.Contains(item.CurrentVersionId, versions));
+            Assert.All(page.Items, item =>
+                Assert.Equal(created[item.NoteId], item.CreatedAt.ToUnixTimeMilliseconds()));
+        }
+
+        // 写入完成后再开新一轮：D 已按可信内容时钟进入首位，旧一轮的页不重放它。
+        var restart = await store.ListNativeNotesAsync(_jia, 0, 3, NativeNoteSort.RecentEdited, Summary);
+        Assert.Equal(new[] { dEdited.NoteId, a.NoteId, b.NoteId },
+            restart.Items.Select(item => item.NoteId).ToArray());
     }
 
     [Fact]
@@ -278,14 +359,34 @@ public sealed class NativeNoteListPagingTests : IDisposable
     private NoteMaterialUploadStore Store() => new(Options.Create(_options));
 
     private static async Task<SeededNote> SeedAsync(NoteMaterialUploadStore store, Guid user,
-        string title, long createdMillis, long editedMillis)
+        string title, long createdMillis, long editedMillis, Guid? noteId = null)
     {
-        var noteId = Guid.NewGuid();
-        var fixture = BuildVersion(noteId, Guid.NewGuid(), null, editedMillis, createdMillis, 1, title,
+        var id = noteId ?? Guid.NewGuid();
+        var fixture = BuildVersion(id, Guid.NewGuid(), null, editedMillis, createdMillis, 1, title,
             $"## {title}\n\n首版正文。");
         await PublishAsync(store, user, fixture);
-        return new SeededNote(noteId, fixture.Request.VersionId, title, createdMillis, editedMillis);
+        return new SeededNote(id, fixture.Request.VersionId, title, createdMillis, editedMillis);
     }
+
+    /// <summary>
+    /// 首次上传前正文已编辑（revision ≥ 1）、但没有基版本且候选时刻早于创建时间：
+    /// 服务端只认「无法证明的内容保存时刻 = 未知」，不得回落到受理时钟。
+    /// </summary>
+    private static async Task<SeededNote> SeedUnknownEditAsync(NoteMaterialUploadStore store, Guid user,
+        string title, long createdMillis)
+    {
+        var noteId = Guid.NewGuid();
+        var fixture = BuildVersion(noteId, Guid.NewGuid(), null, createdMillis - 1, createdMillis, 1,
+            title, $"## {title}\n\n首次上传前已编辑。");
+        await PublishAsync(store, user, fixture);
+        return new SeededNote(noteId, fixture.Request.VersionId, title, createdMillis, createdMillis - 1);
+    }
+
+    private static Task<NativeNoteProcessingSummaryDto> Summary(Guid userId, Guid noteId,
+        Guid versionId, CancellationToken ct) =>
+        Task.FromResult(new NativeNoteProcessingSummaryDto("Uploaded", DateTimeOffset.UnixEpoch,
+            NoteProcessingState.PendingProcessing, NoteProcessingChainState.NotApplicable,
+            NoteProcessingChainState.NotApplicable, null, null));
 
     private static async Task<SeededNote> EditAsync(NoteMaterialUploadStore store, Guid user,
         SeededNote previous, string text, long editedMillis)
