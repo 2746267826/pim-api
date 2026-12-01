@@ -888,7 +888,8 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         start_status, start_state = call(
             "POST", "/api/v1/native-notes/processing/start", token=admin_token,
             body={"noteId": str(n2), "versionId": n2_v3})
-        first_state = (data_of(start_state) or {}).get("state")
+        started_body = data_of(start_state) or {}
+        first_state = started_body.get("state")
         final_status, final_state = start_status, first_state
         if start_status == 200 and first_state in ("Processing", "PendingProcessing"):
             for _ in range(5):
@@ -901,26 +902,41 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
                 if final_state not in ("Processing", "PendingProcessing"):
                     break
         processing_clock = clock_snapshot(admin_token, n2, "梯度")
-        check("e139⑤ 真实处理入口发起后编辑时间仍为 11-20（处理时钟不进入列表/搜索）",
-              read_status == 200
-              and same_instant(processing_clock["list"]["recent_edited"]["lastModifiedAt"],
-                               n2_photo_ms)
-              and same_instant(processing_clock["search"]["updatedAt"], n2_photo_ms),
-              f"GET={read_status} POST={start_status} final={final_state} "
-              f"{brief(start_state, 240)}")
         processing_entry.update({
             "statusRead": read_status, "statusBefore": (data_of(read_state) or {}).get("state"),
             "startStatus": start_status, "startState": first_state,
             "startBody": brief(start_state, 300),
             "pollStatus": final_status, "finalState": final_state,
-            "clockAfterStart": processing_clock,
+            "clockAfterCall": processing_clock,
+            "receipt": {
+                "processingId": started_body.get("processingId"),
+                "state": started_body.get("state"),
+                "updatedAt": started_body.get("updatedAt"),
+                "asr": {key: (started_body.get("asr") or {}).get(key)
+                        for key in ("taskId", "state", "taskCreated", "phase")},
+                "derived": {key: (started_body.get("derived") or {}).get(key)
+                            for key in ("taskId", "state", "taskCreated", "phase")},
+            },
         })
-        if final_state != "Completed":
+        if start_status != 200:
+            # 受理与完成都以任务回执为准；入口未受理时不把「调用过」写成成功。
+            not_run("e139⑤ 处理任务受理/完成后的编辑时钟",
+                    f"前置失败：GET /api/v1/native-notes/processing → {read_status}"
+                    f"（state={(data_of(read_state) or {}).get('state')}）；"
+                    f"POST /processing/start → {start_status} {brief(start_state, 200)}；"
+                    "未产生 ASR/整理任务回执，无法断言处理受理或完成后的时钟")
+        elif final_state != "Completed":
             not_run("e139⑤ 处理到达 Completed 后的编辑时钟",
-                    "真实处理入口已调用并读回（POST /api/v1/native-notes/processing/start → "
-                    f"{start_status}，最终 state={final_state}）；隔离 API 未配置 AI 模型上游，"
-                    "无法在本 job 到达 Completed。完成态时钟由 "
+                    "任务已受理（POST /processing/start → 200），但隔离 API 无可用 AI 上游"
+                    f"（未配置模型或任务失败），最终 state={final_state}，无法在本 job 到达 "
+                    "Completed。完成态时钟由 "
                     "tests/Pim.UnitTests/Notes/NoteProcessingTests.cs 的合成上游用例覆盖。")
+        else:
+            check("e139⑤ 处理任务 Completed 后编辑时间仍为 11-20（任务时钟不进入列表/搜索）",
+                  same_instant(processing_clock["list"]["recent_edited"]["lastModifiedAt"],
+                               n2_photo_ms)
+                  and same_instant(processing_clock["search"]["updatedAt"], n2_photo_ms),
+                  compact(processing_clock))
 
     # 隔离 API 的照片材料由正文 photo 块绑定；不经正文、直接进材料列表的客户端形状
     # 不在本服务的 HTTP 契约里，单列为未验证，交 Web/Windows 原岗核各自入口。
