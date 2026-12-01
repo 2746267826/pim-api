@@ -10185,6 +10185,9 @@
           "match": {
             "type": "string"
           },
+          "noteFields": {
+            "type": "string"
+          },
           "page": {
             "format": "int32",
             "type": "integer"
@@ -10194,6 +10197,10 @@
             "type": "integer"
           },
           "query": {
+            "type": "string"
+          },
+          "resultSetRevision": {
+            "nullable": true,
             "type": "string"
           },
           "scope": {
@@ -24073,6 +24080,15 @@
       "SearchFieldLocation": {
         "additionalProperties": false,
         "properties": {
+          "evidenceId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "excerpt": {
+            "nullable": true,
+            "type": "string"
+          },
           "field": {
             "type": "string"
           },
@@ -24082,6 +24098,28 @@
             "type": "integer"
           },
           "label": {
+            "type": "string"
+          },
+          "pending": {
+            "type": "boolean"
+          },
+          "segmentIndex": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "sourceId": {
+            "nullable": true,
+            "type": "string"
+          },
+          "taskId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "versionId": {
+            "format": "uuid",
+            "nullable": true,
             "type": "string"
           }
         },
@@ -24166,6 +24204,9 @@
             },
             "nullable": true,
             "type": "array"
+          },
+          "hasConflict": {
+            "type": "boolean"
           },
           "id": {
             "type": "string"
@@ -55245,6 +55286,20 @@
               "format": "int32",
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "noteFields",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "resultSetRevision",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -55270,6 +55325,16 @@
           },
           "401": {
             "description": "Unauthorized"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "426": {
             "$ref": "#/components/responses/PimHttpsRequired"
