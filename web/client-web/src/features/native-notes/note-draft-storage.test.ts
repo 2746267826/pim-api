@@ -9,6 +9,7 @@ import {
   draftRestoreWarning,
   listNoteDrafts,
   loadNoteDraft,
+  noteDraftMatchesCandidate,
   noteDraftStorageKey,
   preserveAndClearNoteDraft,
   restoreStoredBlocks,
@@ -197,6 +198,58 @@ describe('原生笔记本机草稿存储', () => {
     expect(cleared.ok).toBe(false)
     if (!cleared.ok) expect(cleared.error.code).toBe('cross-tab-conflict')
     expect(loadNoteDraft(scope, now)).toMatchObject({ status: 'ok', draft: { title: '另一标签页的新内容' } })
+  })
+
+  it('持久化候选身份与摘要；后续编辑保留候选身份但不再匹配候选内容', () => {
+    const saved = saveNoteDraft(scope, {
+      ...snapshot('候选正文'),
+      candidateVersionId: 'candidate-1',
+      candidateInputSha256: 'd'.repeat(64),
+    }, undefined, now)
+    expect(saved.ok).toBe(true)
+    if (!saved.ok) return
+    expect(saved.draft.candidateVersionId).toBe('candidate-1')
+    expect(saved.draft.candidateInputSha256).toBe('d'.repeat(64))
+    expect(noteDraftMatchesCandidate(saved.draft)).toBe(true)
+
+    const edited = saveNoteDraft(scope, {
+      ...snapshot('候选正文被继续修改'),
+      candidateVersionId: 'candidate-1',
+    }, saved.draft.localRevision, now)
+    expect(edited.ok).toBe(true)
+    if (!edited.ok) return
+    expect(edited.draft.candidateVersionId).toBe('candidate-1')
+    expect(edited.draft.candidateInputSha256).toBe('d'.repeat(64))
+    expect(noteDraftMatchesCandidate(edited.draft)).toBe(false)
+  })
+
+  it('清理必须匹配已持久化的候选身份；无候选标识的旧草稿不匹配候选', () => {
+    const saved = saveNoteDraft(scope, {
+      ...snapshot('候选正文'),
+      candidateVersionId: 'candidate-1',
+      candidateInputSha256: 'd'.repeat(64),
+    }, undefined, now)
+    expect(saved.ok).toBe(true)
+
+    const otherCandidate = clearNoteDraftForSnapshot(scope, {
+      ...snapshot('候选正文'),
+      candidateVersionId: 'candidate-2',
+      candidateInputSha256: 'd'.repeat(64),
+    })
+    expect(otherCandidate.ok).toBe(false)
+    expect(loadNoteDraft(scope, now).status).toBe('ok')
+
+    expect(clearNoteDraftForSnapshot(scope, {
+      ...snapshot('候选正文'),
+      candidateVersionId: 'candidate-1',
+      candidateInputSha256: 'd'.repeat(64),
+    })).toMatchObject({ ok: true })
+    expect(loadNoteDraft(scope, now).status).toBe('none')
+
+    localStorage.clear()
+    const legacy = saveNoteDraft(scope, snapshot('旧草稿'), undefined, now)
+    expect(legacy.ok).toBe(true)
+    if (legacy.ok) expect(noteDraftMatchesCandidate(legacy.draft)).toBe(false)
   })
 
   it('过期草稿在读取和列出时清理', () => {

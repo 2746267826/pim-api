@@ -11,11 +11,18 @@ import type {
   NoteMaterialVersion,
 } from './material-model'
 import { resetUnsavedDraftsForTests } from '@/lib/unsaved-drafts'
+import {
+  loadNoteDraft,
+  saveNoteDraft,
+  type NoteDraftScope,
+} from './note-draft-storage'
 
 const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const serverBinding = 'https://pim-a.example'
 const noteId = '11111111-1111-4111-8111-111111111111'
 const versionId = '22222222-2222-4222-8222-222222222222'
+const alternateVersionId = '44444444-4444-4444-8444-444444444444'
+const oldBaseVersionId = '55555555-5555-4555-8555-555555555555'
 const blockId = '33333333-3333-4333-8333-333333333333'
 const limits = {
   partSizeBytes: 1024,
@@ -75,7 +82,11 @@ type UploadIntent = {
   }
 }
 
-function completedUpload(body: UploadIntent, phase: 'Uploaded' | 'Conflict'): NoteMaterialUpload {
+function completedUpload(
+  body: UploadIntent,
+  phase: 'Uploaded' | 'Conflict',
+  currentVersionId = versionId,
+): NoteMaterialUpload {
   const manifest = JSON.parse(body.material.manifestJson) as {
     files: Array<{ path: string; kind: string; sha256: string; sizeBytes: number }>
   }
@@ -84,7 +95,7 @@ function completedUpload(body: UploadIntent, phase: 'Uploaded' | 'Conflict'): No
     versionId: body.material.versionId,
     noteId: body.material.noteId,
     baseVersionId: body.material.baseVersionId,
-    currentVersionId: phase === 'Uploaded' ? body.material.versionId : versionId,
+    currentVersionId: phase === 'Uploaded' ? body.material.versionId : currentVersionId,
     phase,
     isCurrent: phase === 'Uploaded',
     hasConflict: phase === 'Conflict',
@@ -100,9 +111,66 @@ function completedUpload(body: UploadIntent, phase: 'Uploaded' | 'Conflict'): No
   }
 }
 
-function receiptFor(upload: NoteMaterialUpload): NoteMaterialReceipt {
+function versionMaterial(id: string): NoteMaterialVersion {
+  const input = JSON.parse(material.inputJson) as Record<string, unknown>
+  const manifest = JSON.parse(material.manifestJson) as Record<string, unknown>
+  input.id = id
+  manifest.versionId = id
+  return {
+    inputJson: JSON.stringify(input),
+    manifestJson: JSON.stringify(manifest),
+    upload: {
+      ...material.upload,
+      versionId: id,
+      currentVersionId: id,
+      phase: 'Uploaded',
+      isCurrent: true,
+      hasConflict: false,
+    },
+  }
+}
+
+function receiptUpload(
+  version: string,
+  baseVersionId: string | null,
+  currentVersionId: string,
+  phase: 'Uploaded' | 'Conflict',
+  isCurrent: boolean,
+): NoteMaterialUpload {
+  return {
+    ...material.upload,
+    versionId: version,
+    baseVersionId,
+    currentVersionId,
+    phase,
+    isCurrent,
+    hasConflict: phase === 'Conflict',
+    files: [
+      {
+        index: 0,
+        path: 'note.json',
+        kind: 'Document',
+        sha256: 'a'.repeat(64),
+        sizeBytes: 128,
+        partCount: 1,
+        uploadedParts: [0],
+      },
+      {
+        index: 1,
+        path: 'document.md',
+        kind: 'Markdown',
+        sha256: 'b'.repeat(64),
+        sizeBytes: 64,
+        partCount: 1,
+        uploadedParts: [0],
+      },
+    ],
+  }
+}
+
+function receiptFor(upload: NoteMaterialUpload, inputSha256 = 'c'.repeat(64)): NoteMaterialReceipt {
   const totalBytes = upload.files.reduce((total, file) => total + file.sizeBytes, 0)
-  const digest = 'c'.repeat(64)
+  const digest = inputSha256
   return {
     noteId: upload.noteId,
     versionId: upload.versionId,
@@ -139,6 +207,7 @@ function receiptFor(upload: NoteMaterialUpload): NoteMaterialReceipt {
         manifestSha256: digest,
         fileCount: upload.files.length,
         totalBytes,
+        files: [],
       }]
       : [],
     cleanup: {
@@ -149,16 +218,17 @@ function receiptFor(upload: NoteMaterialUpload): NoteMaterialReceipt {
   }
 }
 
-function createApi(phase: 'Uploaded' | 'Conflict') {
+function createApi(phase: 'Uploaded' | 'Conflict', serverVersion = versionId) {
+  const serverMaterial = versionMaterial(serverVersion)
   const api = {
-    version: vi.fn(async () => material),
+    version: vi.fn(async () => serverMaterial),
     fileBytes: vi.fn(),
     clone: vi.fn(async (_sourceVersionId: string, body: UploadIntent) => ({
       ...material.upload,
       versionId: body.material.versionId,
       noteId: body.material.noteId,
       baseVersionId: body.material.baseVersionId,
-      currentVersionId: versionId,
+      currentVersionId: serverVersion,
       phase: 'Uploading',
       isCurrent: false,
       files: JSON.parse(body.material.manifestJson).files.map((file: {
@@ -177,20 +247,80 @@ function createApi(phase: 'Uploaded' | 'Conflict') {
     complete: vi.fn(async (id: string) => {
       const call = (api.clone.mock.calls.at(-1)?.[1] ?? null) as UploadIntent | null
       if (!call) throw new Error('missing upload intent')
-      const upload = completedUpload({ material: { ...call.material, versionId: id } }, phase)
+      const upload = completedUpload(
+        { material: { ...call.material, versionId: id } },
+        phase,
+        serverVersion,
+      )
       return upload
     }),
-    receipt: vi.fn(async (id: string) => {
+    receipt: vi.fn(async (id: string, _signal?: AbortSignal) => {
       const call = api.clone.mock.calls.at(-1)?.[1] as UploadIntent | undefined
-      return call
-        ? receiptFor(completedUpload({ material: { ...call.material, versionId: id } }, phase))
-        : receiptFor({ ...material.upload, versionId: id })
+      if (call) {
+        const candidateUpload = completedUpload(
+          { material: { ...call.material, versionId: id } },
+          phase,
+          serverVersion,
+        )
+        const candidateDigest = (JSON.parse(call.material.manifestJson) as {
+          inputSha256?: string
+        }).inputSha256
+        if (id === serverVersion && phase === 'Conflict') {
+          const currentDigest = (JSON.parse(serverMaterial.manifestJson) as {
+            inputSha256: string
+          }).inputSha256
+          const current = receiptFor({
+            ...serverMaterial.upload,
+            versionId: serverVersion,
+            baseVersionId: null,
+            currentVersionId: serverVersion,
+            phase: 'Uploaded',
+            isCurrent: true,
+            hasConflict: false,
+            files: candidateUpload.files,
+          }, currentDigest)
+          return {
+            ...current,
+            conflicts: [{
+              versionId: candidateUpload.versionId,
+              baseVersionId: candidateUpload.baseVersionId,
+              savedAt: candidateUpload.createdAt,
+              readable: true,
+              inputSha256: candidateDigest,
+              manifestSha256: candidateDigest,
+              fileCount: candidateUpload.files.length,
+              totalBytes: candidateUpload.files.reduce((total, file) => total + file.sizeBytes, 0),
+              files: candidateUpload.files.map((file) => ({
+                index: file.index,
+                path: file.path,
+                kind: file.kind,
+                sha256: file.sha256,
+                sizeBytes: file.sizeBytes,
+                partCount: file.partCount,
+                completeParts: file.partCount,
+                complete: true,
+              })),
+            }],
+          }
+        }
+        return receiptFor(candidateUpload, candidateDigest)
+      }
+      return receiptFor({
+          ...serverMaterial.upload,
+          versionId: id,
+          currentVersionId: serverVersion,
+          isCurrent: id === serverVersion,
+        })
     }),
   }
   return api
 }
 
-function renderEditor(api: ReturnType<typeof createApi>, onSaved = vi.fn()) {
+function renderEditor(
+  api: ReturnType<typeof createApi>,
+  onSaved = vi.fn(),
+  serverVersion = versionId,
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
   render(
     <QueryClientProvider client={client}>
@@ -201,7 +331,7 @@ function renderEditor(api: ReturnType<typeof createApi>, onSaved = vi.fn()) {
         autoSave
         autoSaveDelayMs={20}
         showVersionDetails={false}
-        versionId={versionId}
+        versionId={serverVersion}
         onSaved={onSaved}
         promoteInFlight={false}
         promotingVersionId=""
@@ -299,17 +429,19 @@ describe('native note online save', () => {
   })
 
   it('在另一会话采用冲突候选后，按完整 Uploaded 回执清理旧基线本机草稿', async () => {
-    localStorage.setItem(draftStorageKey(), JSON.stringify({
-      schemaVersion: 1,
-      binding: { ownerId, serverBinding, noteId },
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    const written = saveNoteDraft(draftScope, {
       title: '课堂笔记',
       blocks: [{ kind: 'markdown', id: blockId, text: '服务器正文' }],
-      baseVersionId: 'old-base-version',
-      updatedAt: new Date().toISOString(),
-      localRevision: 1,
-      localWriteId: 'resolved-conflict-draft',
-    }))
+      baseVersionId: oldBaseVersionId,
+      candidateVersionId: versionId,
+      candidateInputSha256: 'c'.repeat(64),
+    })
+    expect(written.ok).toBe(true)
     const api = createApi('Uploaded')
+    api.receipt.mockResolvedValueOnce(receiptFor(
+      receiptUpload(versionId, oldBaseVersionId, versionId, 'Uploaded', true),
+    ))
     renderEditor(api)
     const title = await screen.findByLabelText('笔记标题')
 
@@ -320,16 +452,15 @@ describe('native note online save', () => {
   })
 
   it('冲突回执不可清理时保留旧基线本机草稿', async () => {
-    localStorage.setItem(draftStorageKey(), JSON.stringify({
-      schemaVersion: 1,
-      binding: { ownerId, serverBinding, noteId },
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    const written = saveNoteDraft(draftScope, {
       title: '课堂笔记',
       blocks: [{ kind: 'markdown', id: blockId, text: '服务器正文' }],
       baseVersionId: 'old-base-version',
-      updatedAt: new Date().toISOString(),
-      localRevision: 1,
-      localWriteId: 'unresolved-conflict-draft',
-    }))
+      candidateVersionId: versionId,
+      candidateInputSha256: 'c'.repeat(64),
+    })
+    expect(written.ok).toBe(true)
     const api = createApi('Uploaded')
     api.receipt.mockResolvedValueOnce({
       ...receiptFor(material.upload),
@@ -346,6 +477,271 @@ describe('native note online save', () => {
     })
     renderEditor(api)
     expect(await screen.findByText('本机草稿基于旧版本，未自动载入')).toBeTruthy()
-    expect(localStorage.getItem(draftStorageKey())).toContain('unresolved-conflict-draft')
+    const stored = localStorage.getItem(draftStorageKey())
+    expect(JSON.parse(stored!) as { candidateVersionId?: string }).toMatchObject({
+      candidateVersionId: versionId,
+    })
+  })
+
+  it('旧草稿没有候选标识时即使回执可清理也保全', async () => {
+    localStorage.setItem(draftStorageKey(), JSON.stringify({
+      schemaVersion: 1,
+      binding: { ownerId, serverBinding, noteId },
+      title: '课堂笔记',
+      blocks: [{ kind: 'markdown', id: blockId, text: '服务器正文' }],
+      baseVersionId: 'old-base-version',
+      updatedAt: new Date().toISOString(),
+      localRevision: 1,
+      localWriteId: 'legacy-no-candidate',
+    }))
+    const api = createApi('Uploaded')
+    renderEditor(api)
+    expect(await screen.findByText('本机草稿基于旧版本，未自动载入')).toBeTruthy()
+    expect(localStorage.getItem(draftStorageKey())).toContain('legacy-no-candidate')
+    expect(api.receipt).not.toHaveBeenCalled()
+  })
+
+  it('保存完成后回执 GET 失败时保留草稿并记录候选身份', async () => {
+    const api = createApi('Uploaded')
+    api.receipt.mockRejectedValueOnce(new Error('回执暂时不可读'))
+    renderEditor(api)
+    const title = await screen.findByLabelText('笔记标题')
+
+    await userEvent.clear(title)
+    await userEvent.type(title, '回执失败仍保留')
+    await waitFor(() => expect(api.complete).toHaveBeenCalledOnce(), { timeout: 4000 })
+    expect(await screen.findByText(/服务器尚未确认完整回执/)).toBeTruthy()
+    const stored = localStorage.getItem(draftStorageKey())
+    expect(stored).toContain('回执失败仍保留')
+    const parsed = JSON.parse(stored!) as {
+      candidateVersionId?: string
+      candidateInputSha256?: string
+    }
+    expect(parsed.candidateVersionId).toBe(api.complete.mock.calls[0]?.[0])
+    const frozenManifest = JSON.parse(
+      api.clone.mock.calls[0]![1].material.manifestJson,
+    ) as { inputSha256: string }
+    expect(parsed.candidateInputSha256).toBe(frozenManifest.inputSha256)
+  })
+
+  it('Conflict 的实际 current 回执材料不完整时不显示两份可恢复并保留本机原件', async () => {
+    const api = createApi('Conflict')
+    const original = api.receipt.getMockImplementation()
+    expect(original).toBeTruthy()
+    api.receipt.mockImplementation(async (id, signal) => {
+      const receipt = await original!(id, signal)
+      return id === versionId
+        ? {
+          ...receipt,
+          complete: false,
+          files: receipt.files.map((file, index) => index === 0
+            ? { ...file, completeParts: Math.max(0, file.partCount - 1), complete: false }
+            : file),
+        }
+        : receipt
+    })
+    renderEditor(api)
+    const title = await screen.findByLabelText('笔记标题')
+
+    await userEvent.clear(title)
+    await userEvent.type(title, '当前版不完整时保留')
+    await waitFor(() => expect(api.complete).toHaveBeenCalledOnce(), { timeout: 4000 })
+    expect(await screen.findByText(/当前版本与候选的完整证据尚未全部读回/)).toBeTruthy()
+    expect(screen.queryByText(/两份内容和本机原件均已保留/)).toBeNull()
+    expect(localStorage.getItem(draftStorageKey())).toContain('当前版不完整时保留')
+    expect(api.receipt).toHaveBeenCalledTimes(2)
+  })
+
+  it('实际 current 回执中的候选摘要不一致时不显示两份可恢复', async () => {
+    const api = createApi('Conflict')
+    const original = api.receipt.getMockImplementation()
+    expect(original).toBeTruthy()
+    api.receipt.mockImplementation(async (id, signal) => {
+      const receipt = await original!(id, signal)
+      return id === versionId
+        ? {
+          ...receipt,
+          conflicts: receipt.conflicts.map((candidate) => ({
+            ...candidate,
+            inputSha256: 'e'.repeat(64),
+          })),
+        }
+        : receipt
+    })
+    renderEditor(api)
+    const title = await screen.findByLabelText('笔记标题')
+
+    await userEvent.clear(title)
+    await userEvent.type(title, '兄弟摘要不一致时保留')
+    await waitFor(() => expect(api.complete).toHaveBeenCalledOnce(), { timeout: 4000 })
+    expect(await screen.findByText(/当前版本与候选的完整证据尚未全部读回/)).toBeTruthy()
+    expect(screen.queryByText(/两份内容和本机原件均已保留/)).toBeNull()
+    expect(localStorage.getItem(draftStorageKey())).toContain('兄弟摘要不一致时保留')
+  })
+
+  it('保存完成但材料回执校验失败时保留草稿，不提前清理', async () => {
+    const api = createApi('Uploaded')
+    const original = api.receipt.getMockImplementation()
+    expect(original).toBeTruthy()
+    api.receipt.mockImplementation(async (id, signal) => {
+      const receipt = await original!(id, signal)
+      return {
+        ...receipt,
+        complete: false,
+        files: receipt.files.map((file, index) => index === 0
+          ? { ...file, completeParts: Math.max(0, file.partCount - 1), complete: false }
+          : file),
+      }
+    })
+    renderEditor(api)
+    const title = await screen.findByLabelText('笔记标题')
+
+    await userEvent.clear(title)
+    await userEvent.type(title, '材料失败仍保留')
+    await waitFor(() => expect(api.complete).toHaveBeenCalledOnce(), { timeout: 4000 })
+    expect(await screen.findByText(/服务器尚未确认完整回执/)).toBeTruthy()
+    const stored = localStorage.getItem(draftStorageKey())
+    expect(stored).toContain('材料失败仍保留')
+    const parsed = JSON.parse(stored!) as { candidateInputSha256?: string }
+    const frozenManifest = JSON.parse(
+      api.clone.mock.calls[0]![1].material.manifestJson,
+    ) as { inputSha256: string }
+    expect(parsed.candidateInputSha256).toBe(frozenManifest.inputSha256)
+  })
+
+  it('同内容兄弟候选被采用时，仍按本机 candidateVersionId 保全原候选草稿', async () => {
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    saveNoteDraft(draftScope, {
+      title: '课堂笔记',
+      blocks: [{ kind: 'markdown', id: blockId, text: '服务器正文' }],
+      baseVersionId: oldBaseVersionId,
+      candidateVersionId: versionId,
+      candidateInputSha256: 'c'.repeat(64),
+    })
+    const api = createApi('Uploaded', alternateVersionId)
+    api.receipt.mockResolvedValueOnce(receiptFor(
+      receiptUpload(versionId, oldBaseVersionId, alternateVersionId, 'Conflict', false),
+    ))
+    renderEditor(api, vi.fn(), alternateVersionId)
+
+    expect(await screen.findByText('本机草稿基于旧版本，未自动载入')).toBeTruthy()
+    expect(localStorage.getItem(draftStorageKey())).toContain('"candidateVersionId":"' + versionId + '"')
+    expect(api.receipt).toHaveBeenCalledWith(versionId)
+    expect(api.receipt).not.toHaveBeenCalledWith(alternateVersionId)
+  })
+
+  it('回执 inputSha256 与本机冻结摘要不一致时保留草稿', async () => {
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    saveNoteDraft(draftScope, {
+      title: '课堂笔记',
+      blocks: [{ kind: 'markdown', id: blockId, text: '服务器正文' }],
+      baseVersionId: oldBaseVersionId,
+      candidateVersionId: versionId,
+      candidateInputSha256: 'c'.repeat(64),
+    })
+    const api = createApi('Uploaded', alternateVersionId)
+    api.receipt.mockResolvedValueOnce(receiptFor(
+      receiptUpload(versionId, oldBaseVersionId, alternateVersionId, 'Uploaded', false),
+      'd'.repeat(64),
+    ))
+    renderEditor(api, vi.fn(), alternateVersionId)
+
+    expect(await screen.findByText('本机草稿基于旧版本，未自动载入')).toBeTruthy()
+    expect(loadNoteDraft(draftScope).status).toBe('ok')
+  })
+
+  it('已选候选在后续合法保存成为历史 Uploaded 后，仍按候选身份清理', async () => {
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    saveNoteDraft(draftScope, {
+      title: '课堂笔记',
+      blocks: [{ kind: 'markdown', id: blockId, text: '服务器正文' }],
+      baseVersionId: oldBaseVersionId,
+      candidateVersionId: versionId,
+      candidateInputSha256: 'c'.repeat(64),
+    })
+    const api = createApi('Uploaded', alternateVersionId)
+    api.receipt.mockResolvedValueOnce(receiptFor(
+      receiptUpload(versionId, oldBaseVersionId, alternateVersionId, 'Uploaded', false),
+    ))
+    renderEditor(api, vi.fn(), alternateVersionId)
+
+    await waitFor(() => expect(localStorage.getItem(draftStorageKey())).toBeNull())
+    expect(api.receipt).toHaveBeenCalledWith(versionId)
+  })
+
+  it('回执返回前另一标签页更新草稿时，迟到回执不清理较新内容', async () => {
+    let releaseReceipt: ((value: NoteMaterialReceipt) => void) | null = null
+    const pendingReceipt = new Promise<NoteMaterialReceipt>((resolve) => {
+      releaseReceipt = resolve
+    })
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    const written = saveNoteDraft(draftScope, {
+      title: '课堂笔记',
+      blocks: [{ kind: 'markdown', id: blockId, text: '服务器正文' }],
+      baseVersionId: oldBaseVersionId,
+      candidateVersionId: versionId,
+      candidateInputSha256: 'c'.repeat(64),
+    })
+    expect(written.ok).toBe(true)
+    if (!written.ok) return
+    const api = createApi('Uploaded', alternateVersionId)
+    api.receipt.mockReturnValueOnce(pendingReceipt)
+    renderEditor(api, vi.fn(), alternateVersionId)
+    await waitFor(() => expect(api.receipt).toHaveBeenCalledWith(versionId))
+
+    const otherTab = saveNoteDraft(draftScope, {
+      title: '另一标签页更新',
+      blocks: [{ kind: 'markdown', id: blockId, text: '另一标签页更新' }],
+      baseVersionId: oldBaseVersionId,
+    }, written.draft.localRevision)
+    expect(otherTab.ok).toBe(true)
+    releaseReceipt!(receiptFor(
+      receiptUpload(versionId, oldBaseVersionId, alternateVersionId, 'Uploaded', false),
+    ))
+
+    expect(await screen.findByText('本机草稿基于旧版本，未自动载入')).toBeTruthy()
+    expect(loadNoteDraft(draftScope)).toMatchObject({
+      status: 'ok',
+      draft: { title: '另一标签页更新' },
+    })
+  })
+
+  it('刷新后迟到的旧作用域回执不清理原草稿或另一账号/服务器草稿', async () => {
+    let releaseReceipt: ((value: NoteMaterialReceipt) => void) | null = null
+    const pendingReceipt = new Promise<NoteMaterialReceipt>((resolve) => {
+      releaseReceipt = resolve
+    })
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    const otherScope: NoteDraftScope = {
+      ...draftScope,
+      ownerId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      serverBinding: 'https://pim-b.example',
+    }
+    saveNoteDraft(draftScope, {
+      title: '旧作用域草稿',
+      blocks: [{ kind: 'markdown', id: blockId, text: '旧作用域草稿' }],
+      baseVersionId: oldBaseVersionId,
+      candidateVersionId: versionId,
+      candidateInputSha256: 'c'.repeat(64),
+    })
+    saveNoteDraft(otherScope, {
+      title: '新作用域草稿',
+      blocks: [{ kind: 'markdown', id: blockId, text: '新作用域草稿' }],
+      baseVersionId: oldBaseVersionId,
+      candidateVersionId: versionId,
+      candidateInputSha256: 'c'.repeat(64),
+    })
+    const api = createApi('Uploaded', alternateVersionId)
+    api.receipt.mockReturnValueOnce(pendingReceipt)
+    renderEditor(api, vi.fn(), alternateVersionId)
+    await waitFor(() => expect(api.receipt).toHaveBeenCalledWith(versionId))
+
+    cleanup()
+    releaseReceipt!(receiptFor(
+      receiptUpload(versionId, oldBaseVersionId, alternateVersionId, 'Uploaded', false),
+    ))
+    await new Promise((resolve) => window.setTimeout(resolve, 0))
+    expect(loadNoteDraft(draftScope).status).toBe('ok')
+    expect(loadNoteDraft(otherScope).status).toBe('ok')
   })
 })

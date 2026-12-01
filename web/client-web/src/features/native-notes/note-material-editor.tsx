@@ -39,6 +39,7 @@ import {
   listNoteDrafts,
   loadNoteDraft,
   noteDraftDiscardEpoch,
+  noteDraftMatchesCandidate,
   preserveAndClearNoteDraft,
   restoreStoredBlocks,
   saveNoteDraft,
@@ -52,6 +53,79 @@ import {
 } from './note-draft-storage'
 
 const AUTO_SAVE_DELAY_MS = 1500
+
+function receiptMaterialsComplete(receipt: NoteMaterialReceipt): boolean {
+  return receipt.files.length > 0 &&
+    receipt.fileCount === receipt.files.length &&
+    receipt.files.every((file) =>
+      file.complete && file.completeParts === file.partCount)
+}
+
+function receiptMatchesUpload(
+  receipt: NoteMaterialReceipt,
+  upload: NoteMaterialUpload,
+  expectedInputSha256: string,
+): boolean {
+  if (!receiptMaterialsComplete(receipt) ||
+      receipt.noteId !== upload.noteId ||
+      receipt.versionId !== upload.versionId ||
+      (receipt.baseVersionId ?? null) !== (upload.baseVersionId ?? null) ||
+      receipt.inputSha256 !== expectedInputSha256 ||
+      receipt.files.length !== upload.files.length) return false
+  const uploadedFiles = new Map(upload.files.map((file) => [file.index, file]))
+  return receipt.files.every((file) => {
+    const uploaded = uploadedFiles.get(file.index)
+    return Boolean(uploaded &&
+      file.path === uploaded.path &&
+      file.kind === uploaded.kind &&
+      file.sha256 === uploaded.sha256 &&
+      file.sizeBytes === uploaded.sizeBytes &&
+      file.partCount === uploaded.partCount)
+  })
+}
+
+function receiptListsCandidate(
+  currentReceipt: NoteMaterialReceipt,
+  candidateReceipt: NoteMaterialReceipt,
+): boolean {
+  return currentReceipt.conflicts.some((candidate) => {
+    if (candidate.versionId !== candidateReceipt.versionId ||
+        !candidate.readable ||
+        candidate.inputSha256 !== candidateReceipt.inputSha256 ||
+        candidate.manifestSha256 !== candidateReceipt.manifestSha256 ||
+        candidate.fileCount !== candidateReceipt.files.length ||
+        candidate.totalBytes !== candidateReceipt.totalBytes ||
+        candidate.files.length !== candidateReceipt.files.length) return false
+    const expectedFiles = new Map(candidateReceipt.files.map((file) => [file.index, file]))
+    return candidate.files.every((file) => {
+      const expected = expectedFiles.get(file.index)
+      return Boolean(expected &&
+        file.path === expected.path &&
+        file.kind === expected.kind &&
+        file.sha256 === expected.sha256 &&
+        file.sizeBytes === expected.sizeBytes &&
+        file.partCount === expected.partCount &&
+        file.complete &&
+        file.completeParts === file.partCount)
+    })
+  })
+}
+
+function frozenInputSha256(bundle: MaterialBundle): string {
+  let manifest: unknown
+  try {
+    manifest = JSON.parse(bundle.manifestJson)
+  } catch {
+    throw new Error('本机固定材料清单损坏，未提交到服务器')
+  }
+  const inputSha256 = typeof manifest === 'object' && manifest !== null
+    ? (manifest as { inputSha256?: unknown }).inputSha256
+    : undefined
+  if (typeof inputSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(inputSha256)) {
+    throw new Error('本机固定材料清单缺少 inputSha256，未提交到服务器')
+  }
+  return inputSha256
+}
 
 export interface NoteEditorSeed {
   noteId: string
@@ -360,11 +434,13 @@ function DraftAwareEditor(props: LoadedEditorProps) {
     isUsableNoteDraftScope(scope) ? loadNoteDraft(scope) : { status: 'none' })
   /*
    * 冲突在另一台设备/另一个会话解决后，本机原件要等本设备按正常读回路径
-   * 看到「对应版本 + 完整 Uploaded 回执」才能清。这里只在打开笔记时命中
-   * 旧基线草稿的情况下核对一次；回执不可读或内容不匹配时保留草稿。
+   * 看到「本机草稿已持久化的 candidateVersionId + 完整 Uploaded 回执」才能清。
+   * 不能只看 currentVersionId：另一个同正文候选被采用时，本机候选仍是 Conflict。
+   * 没有候选标识的旧草稿、回执不可读/不完整、仍冲突或用户后来改过草稿时一律保留。
    */
   const [conflictCleanupState, setConflictCleanupState] = useState<'idle' | 'checking' | 'kept' | 'cleared'>(
     initialLoad.status === 'ok' &&
+      Boolean(initialLoad.draft.candidateVersionId) &&
       initialLoad.draft.baseVersionId !== props.baseVersionId &&
       props.baseVersionId !== null &&
       props.isCurrent
@@ -373,33 +449,38 @@ function DraftAwareEditor(props: LoadedEditorProps) {
   )
   useEffect(() => {
     if (conflictCleanupState !== 'checking' || initialLoad.status !== 'ok') return
-    const currentVersionId = props.baseVersionId
-    if (!currentVersionId) {
+    const draft = initialLoad.draft
+    const candidateVersionId = draft.candidateVersionId
+    const candidateInputSha256 = draft.candidateInputSha256
+    if (!candidateVersionId || !candidateInputSha256) {
       setConflictCleanupState('kept')
       return
     }
-    const draft = initialLoad.draft
+    if (!noteDraftMatchesCandidate(draft)) {
+      setConflictCleanupState('kept')
+      return
+    }
     let cancelled = false
     void (async () => {
       try {
-        const receipt = await props.api.receipt(currentVersionId)
+        const receipt = await props.api.receipt(candidateVersionId)
         if (cancelled) return
-        const resolvedUploaded = receipt.complete &&
+        const resolvedUploaded =
+          receipt.complete &&
           receipt.phase === 'Uploaded' &&
-          receipt.isCurrent &&
-          receipt.versionId === currentVersionId &&
-          receipt.currentVersionId === currentVersionId &&
+          receipt.versionId === candidateVersionId &&
+          receipt.noteId === scope.noteId &&
+          (receipt.baseVersionId ?? null) === (draft.baseVersionId ?? null) &&
+          receipt.inputSha256 === candidateInputSha256 &&
+          receiptMaterialsComplete(receipt) &&
           receipt.cleanup.eligible &&
-          receipt.cleanup.state === 'cleanable'
+          receipt.cleanup.state === 'cleanable' &&
+          (!receipt.isCurrent || receipt.currentVersionId === candidateVersionId)
         if (!resolvedUploaded) {
           setConflictCleanupState('kept')
           return
         }
-        const cleared = clearNoteDraftForSnapshot(scope, {
-          title: props.title,
-          blocks: props.blocks,
-          baseVersionId: draft.baseVersionId,
-        })
+        const cleared = clearNoteDraft(scope, draft.localRevision)
         if (!cleared.ok) {
           setConflictCleanupState('kept')
           return
@@ -419,10 +500,8 @@ function DraftAwareEditor(props: LoadedEditorProps) {
     initialLoad,
     props.api,
     props.baseVersionId,
-    props.blocks,
     props.isCurrent,
     props.onLocalDraftChange,
-    props.title,
     scope,
   ])
   const restored = useMemo<{ draft: StoredNoteDraft; blocks: RestoredDraftBlocks } | null>(() => {
@@ -503,6 +582,14 @@ function LoadedEditor({
   const [title, setTitle] = useState(initialTitle)
   const [blocks, setBlocks] = useState<MaterialDraftBlock[]>(initialBlocks)
   const [versionId, setVersionId] = useState(createMaterialId)
+  const [candidateBinding, setCandidateBinding] = useState<{
+    versionId: string | null
+    inputSha256: string | null
+  }>({ versionId: null, inputSha256: null })
+  const candidateBindingRef = useRef<{ versionId: string | null; inputSha256: string | null }>({
+    versionId: null,
+    inputSha256: null,
+  })
   const [frozen, setFrozen] = useState<MaterialBundle | null>(null)
   const [progress, setProgress] = useState<MaterialUploadProgress | null>(null)
   const [busy, setBusy] = useState(false)
@@ -528,7 +615,13 @@ function LoadedEditor({
   const uploadSessionRef = useRef<EditorUploadSession | null>(null)
   const saveRef = useRef<() => Promise<void>>(async () => undefined)
   const draftRevisionRef = useRef(initialRestoredDraft?.localRevision ?? 0)
-  const draftSnapshotRef = useRef<NoteDraftSnapshot>({ title: initialTitle, blocks: initialBlocks, baseVersionId })
+  const draftSnapshotRef = useRef<NoteDraftSnapshot>({
+    title: initialTitle,
+    blocks: initialBlocks,
+    baseVersionId,
+    candidateVersionId: null,
+    candidateInputSha256: null,
+  })
   const draftDirtyRef = useRef(Boolean(initialRestoredDraft))
   const draftGateRef = useRef<DraftGate>(initialDraftGate)
   const draftWritesBlockedRef = useRef(false)
@@ -617,8 +710,21 @@ function LoadedEditor({
     }
   }, [initialBlocks, initialTitle, onSearchTargetStatus, searchTarget])
   useLayoutEffect(() => {
-    draftSnapshotRef.current = { title, blocks, baseVersionId }
-  }, [baseVersionId, blocks, title])
+    draftSnapshotRef.current = {
+      title,
+      blocks,
+      baseVersionId,
+      candidateVersionId: candidateBinding.versionId,
+      candidateInputSha256: candidateBinding.inputSha256,
+    }
+  }, [baseVersionId, blocks, candidateBinding, title])
+  const rememberCandidate = useCallback((versionId: string | null, inputSha256: string | null) => {
+    candidateBindingRef.current = { versionId, inputSha256 }
+    setCandidateBinding((current) =>
+      current.versionId === versionId && current.inputSha256 === inputSha256
+        ? current
+        : { versionId, inputSha256 })
+  }, [])
   useLayoutEffect(() => {
     draftDirtyRef.current = dirty || inkPending
   }, [dirty, inkPending])
@@ -638,7 +744,11 @@ function LoadedEditor({
     const gate = draftGateRef.current
     if (gate.kind === 'stale' || gate.kind === 'corrupt') return
     if (!draftDirtyRef.current && !force) return
-    const current = snapshot ?? draftSnapshotRef.current
+    const current: NoteDraftSnapshot = {
+      ...(snapshot ?? draftSnapshotRef.current),
+      candidateVersionId: candidateBindingRef.current.versionId,
+      candidateInputSha256: candidateBindingRef.current.inputSha256,
+    }
     const result = saveNoteDraft(draftScope, current, draftRevisionRef.current)
     if (result.ok) {
       draftRevisionRef.current = result.draft.localRevision
@@ -876,6 +986,10 @@ function LoadedEditor({
         setFrozen(batch)
         setDirty(true)
       }
+      // Pin the candidate to the local frozen manifest before any network request. If the
+      // upload or receipt times out, reopening can still re-verify this exact immutable input.
+      const candidateInputSha256 = frozenInputSha256(batch)
+      rememberCandidate(batch.versionId, candidateInputSha256)
       const upload = await uploadMaterialBundle(
         batch,
         api,
@@ -889,6 +1003,11 @@ function LoadedEditor({
         setProgress,
       )
       assertUploadSessionActive(session)
+      if (upload.versionId !== batch.versionId ||
+          upload.noteId !== batch.noteId ||
+          (upload.baseVersionId ?? null) !== (batch.baseVersionId ?? null)) {
+        throw new Error('服务器回执与本次冻结材料身份不一致，未清理本机原件')
+      }
       let observedReceipt: NoteMaterialReceipt | null = null
       let receiptError = ''
       if (api.receipt) {
@@ -905,16 +1024,79 @@ function LoadedEditor({
         file.partCount === file.uploadedParts.length)
       const complete = observedReceipt?.complete ??
         ((upload.phase === 'Uploaded' || upload.phase === 'Conflict') && partsComplete)
-      const cleanable = observedReceipt?.cleanup.eligible ??
-        (upload.phase === 'Uploaded' && !upload.hasConflict && partsComplete)
+      // Q07: only a complete receipt observed for this exact uploaded candidate can authorize
+      // deleting the local persistent copy. A receipt GET failure or incomplete material keeps it.
+      const cleanable = Boolean(observedReceipt &&
+        receiptMatchesUpload(observedReceipt, upload, candidateInputSha256) &&
+        observedReceipt.phase === 'Uploaded' &&
+        observedReceipt.cleanup.eligible &&
+        observedReceipt.cleanup.state === 'cleanable' &&
+        !observedReceipt.hasConflict &&
+        (!observedReceipt.isCurrent || observedReceipt.currentVersionId === upload.versionId))
       const conflict = upload.hasConflict || upload.phase === 'Conflict' ||
         observedReceipt?.phase === 'Conflict' ||
         observedReceipt?.cleanup.state === 'conflict-unresolved'
+      let conflictEvidenceComplete = false
+      let conflictEvidenceError = ''
+      if (conflict) {
+        const candidateReceipt = observedReceipt
+        const candidateReceiptComplete = Boolean(candidateReceipt &&
+          candidateReceipt.complete &&
+          candidateReceipt.phase === 'Conflict' &&
+          receiptMatchesUpload(candidateReceipt, upload, candidateInputSha256))
+        const pinnedCurrentVersionId = candidateReceipt?.currentVersionId ?? null
+        if (!candidateReceiptComplete) {
+          conflictEvidenceError = receiptError
+            ? `候选完整回执读取失败：${receiptError}`
+            : '候选完整回执未读回或与本机冻结材料不一致'
+        } else if (!pinnedCurrentVersionId ||
+            pinnedCurrentVersionId === upload.versionId ||
+            pinnedCurrentVersionId !== upload.currentVersionId) {
+          conflictEvidenceError = '候选回执中的实际当前版本身份不一致'
+        } else if (!api.receipt) {
+          conflictEvidenceError = '当前客户端不能核对实际当前版本回执'
+        } else {
+          try {
+            const currentReceipt = await api.receipt(
+              pinnedCurrentVersionId,
+              session.controller.signal,
+            )
+            if (isUploadSessionActive(session) && candidateReceipt) {
+              const currentReceiptComplete = currentReceipt.complete &&
+                currentReceipt.noteId === upload.noteId &&
+                currentReceipt.versionId === pinnedCurrentVersionId &&
+                currentReceipt.phase === 'Uploaded' &&
+                currentReceipt.isCurrent &&
+                currentReceipt.currentVersionId === pinnedCurrentVersionId &&
+                !currentReceipt.hasConflict &&
+                receiptMaterialsComplete(currentReceipt) &&
+                currentReceipt.inputSha256.length > 0 &&
+                receiptListsCandidate(currentReceipt, candidateReceipt)
+              conflictEvidenceComplete = candidateReceiptComplete && currentReceiptComplete
+              if (!currentReceiptComplete) {
+                conflictEvidenceError = '实际当前版本的完整回执未通过材料或身份核对'
+              }
+            }
+          } catch (failure) {
+            if (!isUploadSessionActive(session)) return
+            conflictEvidenceError = `实际当前版本回执读取失败：${errorText(failure)}`
+          }
+        }
+      }
       if (complete && cleanable && !conflict) {
         const gate = draftGateRef.current
         const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
         if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
-          const cleared = clearNoteDraftForSnapshot(draftScope, { title, blocks, baseVersionId })
+          // Persist the candidate identity before the CAS clear so the draft proves which
+          // immutable server version it belongs to even if the clear itself fails.
+          persistDraftRef.current({ title, blocks, baseVersionId }, true)
+          const cleared = clearNoteDraftForSnapshot(draftScope, {
+            title,
+            blocks,
+            baseVersionId,
+            candidateVersionId: upload.versionId,
+            candidateInputSha256,
+          })
           if (cleared.ok) {
             draftRevisionRef.current = 0
             draftGateRef.current = { kind: 'none' }
@@ -934,12 +1116,11 @@ function LoadedEditor({
         setFrozen(null)
         setProgress(null)
         setVersionId(createMaterialId())
+        rememberCandidate(null, null)
         setDraftStorageError(null)
         setConflictPending(false)
         setSynced(true)
-        setMessage(receiptError
-          ? '正文已同步。完整回执暂时未能读回，本次保存已完成。'
-          : '正文已同步。')
+        setMessage('正文已同步。')
         setDirty(false)
         setTextDirty(false)
       } else if (conflict) {
@@ -947,7 +1128,10 @@ function LoadedEditor({
         persistDraftRef.current({ title, blocks, baseVersionId }, true)
         setConflictPending(true)
         setSynced(false)
-        setMessage('内容已完整保存，但另一端也保存了修改；两份内容和本机原件均已保留，请选择采用哪一份。')
+        setMessage(conflictEvidenceComplete
+          ? '内容已完整保存，但另一端也保存了修改；云端当前版与冲突候选均已核对完整，两份内容和本机原件均已保留，请选择采用哪一份。'
+          : '冲突候选已保存，本机原件已保留；云端当前版与候选的完整证据尚未全部读回，请重试核对后再选择。')
+        setError(conflictEvidenceComplete ? '' : conflictEvidenceError)
         setDirty(true)
         setTextDirty(true)
       } else {

@@ -115,8 +115,65 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         var request = await RequestAsync(userId, versionId, ct);
         var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
         var published = entry.Phase is "Uploaded" or "Conflict";
+        var (fileReceipts, completeVersion, invalidMaterial) =
+            await BuildFileReceiptsAsync(userId, versionId, files, published, ct);
+        var conflicts = new List<NoteMaterialConflictReceiptDto>();
+        foreach (var (key, candidate) in ledger.Versions
+                     .Where(item => item.Value.NoteId == entry.NoteId && item.Value.Phase == "Conflict" &&
+                         item.Key != Key(versionId))
+                     .OrderBy(item => item.Value.CreatedAt).ThenBy(item => item.Key, StringComparer.Ordinal))
+        {
+            var candidateId = Guid.ParseExact(key, "D");
+            try
+            {
+                var candidateRequest = await RequestAsync(userId, candidateId, ct);
+                var candidateFiles = NoteMaterialManifestValidator.Validate(candidateRequest, ReadLimits);
+                // A sibling is only "readable" when its own fixed bundle can be restored.
+                // Metadata alone is not enough: a missing part or a same-length corrupted
+                // part must leave Readable=false even though the manifest still parses.
+                var (candidateReceipts, candidateComplete, _) =
+                    await BuildFileReceiptsAsync(userId, candidateId, candidateFiles, true, ct);
+                conflicts.Add(new(candidateId, candidate.BaseVersionId, candidate.CreatedAt, candidateComplete,
+                    NoteMaterialManifestValidator.Hash(candidateRequest.InputJson),
+                    NoteMaterialManifestValidator.Hash(candidateRequest.ManifestJson),
+                    candidateFiles.Count, candidateFiles.Sum(file => file.SizeBytes), candidateReceipts));
+            }
+            catch (Exception error) when (error is DomainException or IOException or UnauthorizedAccessException or JsonException)
+            {
+                conflicts.Add(new(candidateId, candidate.BaseVersionId, candidate.CreatedAt, false,
+                    null, null, 0, 0, Array.Empty<NoteMaterialReceiptFileDto>()));
+            }
+        }
+        var reasons = new List<string>();
+        if (entry.Phase == "Conflict" || entry.HasConflict) reasons.Add("conflict-unresolved");
+        if (entry.Phase == "Uploading") reasons.Add("upload-incomplete");
+        if (!completeVersion)
+            reasons.Add(invalidMaterial ? "material-invalid" : "material-incomplete");
+        var eligible = entry.Phase == "Uploaded" && !entry.HasConflict && completeVersion;
+        var state = eligible ? "cleanable"
+            : entry.Phase == "Conflict" || entry.HasConflict ? "conflict-unresolved"
+            : entry.Phase == "Uploading" ? "upload-incomplete"
+            : "material-incomplete";
+        return new(entry.NoteId, versionId, entry.BaseVersionId, Current(ledger, entry.NoteId),
+            entry.Phase, completeVersion, Current(ledger, entry.NoteId) == versionId, entry.HasConflict,
+            entry.CreatedAt, entry.ExpiresAt, _clock.GetUtcNow(),
+            NoteMaterialManifestValidator.Hash(request.InputJson),
+            NoteMaterialManifestValidator.Hash(request.ManifestJson),
+            files.Count, files.Sum(file => file.SizeBytes), fileReceipts, conflicts,
+            new(eligible, state, reasons));
+    }
+
+    /// <summary>
+    /// Recomputes presence, length and SHA-256 for one immutable version. The receipt must never
+    /// report a sibling as recoverable from metadata alone; a failed verification only marks this
+    /// version incomplete and is not allowed to hide the remaining candidates.
+    /// </summary>
+    private async Task<(NoteMaterialReceiptFileDto[] Files, bool Complete, bool InvalidMaterial)>
+        BuildFileReceiptsAsync(Guid userId, Guid versionId, IReadOnlyList<NoteUploadedMaterial> files,
+            bool published, CancellationToken ct)
+    {
         var invalidMaterial = false;
-        var fileReceipts = new NoteMaterialReceiptFileDto[files.Count];
+        var receipts = new NoteMaterialReceiptFileDto[files.Count];
         for (var index = 0; index < files.Count; index++)
         {
             var file = files[index];
@@ -137,49 +194,10 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
                     invalidMaterial = true;
                 }
             }
-            fileReceipts[index] = new(index, file.Path, file.Kind, file.Sha256, file.SizeBytes,
+            receipts[index] = new(index, file.Path, file.Kind, file.Sha256, file.SizeBytes,
                 partCount, completeParts, complete);
         }
-        var completeVersion = published && fileReceipts.All(file => file.Complete);
-        var conflicts = new List<NoteMaterialConflictReceiptDto>();
-        foreach (var (key, candidate) in ledger.Versions
-                     .Where(item => item.Value.NoteId == entry.NoteId && item.Value.Phase == "Conflict" &&
-                         item.Key != Key(versionId))
-                     .OrderBy(item => item.Value.CreatedAt).ThenBy(item => item.Key, StringComparer.Ordinal))
-        {
-            var candidateId = Guid.ParseExact(key, "D");
-            try
-            {
-                var candidateRequest = await RequestAsync(userId, candidateId, ct);
-                var candidateFiles = NoteMaterialManifestValidator.Validate(candidateRequest, ReadLimits);
-                conflicts.Add(new(candidateId, candidate.BaseVersionId, candidate.CreatedAt, true,
-                    NoteMaterialManifestValidator.Hash(candidateRequest.InputJson),
-                    NoteMaterialManifestValidator.Hash(candidateRequest.ManifestJson),
-                    candidateFiles.Count, candidateFiles.Sum(file => file.SizeBytes)));
-            }
-            catch (Exception error) when (error is DomainException or IOException or UnauthorizedAccessException or JsonException)
-            {
-                conflicts.Add(new(candidateId, candidate.BaseVersionId, candidate.CreatedAt, false,
-                    null, null, 0, 0));
-            }
-        }
-        var reasons = new List<string>();
-        if (entry.Phase == "Conflict" || entry.HasConflict) reasons.Add("conflict-unresolved");
-        if (entry.Phase == "Uploading") reasons.Add("upload-incomplete");
-        if (!completeVersion)
-            reasons.Add(invalidMaterial ? "material-invalid" : "material-incomplete");
-        var eligible = entry.Phase == "Uploaded" && !entry.HasConflict && completeVersion;
-        var state = eligible ? "cleanable"
-            : entry.Phase == "Conflict" || entry.HasConflict ? "conflict-unresolved"
-            : entry.Phase == "Uploading" ? "upload-incomplete"
-            : "material-incomplete";
-        return new(entry.NoteId, versionId, entry.BaseVersionId, Current(ledger, entry.NoteId),
-            entry.Phase, completeVersion, Current(ledger, entry.NoteId) == versionId, entry.HasConflict,
-            entry.CreatedAt, entry.ExpiresAt, _clock.GetUtcNow(),
-            NoteMaterialManifestValidator.Hash(request.InputJson),
-            NoteMaterialManifestValidator.Hash(request.ManifestJson),
-            files.Count, files.Sum(file => file.SizeBytes), fileReceipts, conflicts,
-            new(eligible, state, reasons));
+        return (receipts, published && receipts.All(file => file.Complete), invalidMaterial);
     }
 
     public async Task<NativeNotePageDto> ListNativeNotesAsync(

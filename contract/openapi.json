@@ -19136,6 +19136,12 @@
             "format": "int32",
             "type": "integer"
           },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/NoteMaterialReceiptFileDto"
+            },
+            "type": "array"
+          },
           "inputSha256": {
             "nullable": true,
             "type": "string"
@@ -19162,6 +19168,7 @@
         },
         "required": [
           "fileCount",
+          "files",
           "readable",
           "savedAt",
           "totalBytes",

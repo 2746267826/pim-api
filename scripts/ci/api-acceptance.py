@@ -538,6 +538,50 @@ def main() -> int:
                   "currentVersionId": conflict_data.get("currentVersionId"),
                   "versionId": conflict_data.get("versionId"),
               }))
+        check("Conflict 候选自身逐文件完整且可独立恢复",
+              bool(conflict_data.get("files")) and
+              conflict_data.get("fileCount") == len(conflict_data.get("files", [])) and
+              all(item.get("complete") is True and
+                  item.get("completeParts") == item.get("partCount")
+                  for item in conflict_data.get("files", [])),
+              brief(conflict_data.get("files")))
+
+        status, actual_current_receipt = call(
+            "GET", f"/api/v1/native-notes/versions/{conflict_data.get('currentVersionId')}/receipt",
+            token=second_token)
+        actual_current_data = data_of(actual_current_receipt)
+        if not isinstance(actual_current_data, dict):
+            actual_current_data = {}
+        actual_current_sibling = next(
+            (item for item in actual_current_data.get("conflicts", [])
+             if item.get("versionId") == candidate["versionId"]),
+            None) if isinstance(actual_current_data, dict) else None
+        check("Conflict 的实际 current 是另一版 Uploaded 且自身材料完整",
+              status == 200 and
+              actual_current_data.get("versionId") == newer["versionId"] and
+              actual_current_data.get("currentVersionId") == newer["versionId"] and
+              actual_current_data.get("phase") == "Uploaded" and
+              actual_current_data.get("isCurrent") is True and
+              actual_current_data.get("complete") is True and
+              bool(actual_current_data.get("files")) and
+              all(item.get("complete") is True and
+                  item.get("completeParts") == item.get("partCount")
+                  for item in actual_current_data.get("files", [])),
+              f"status={status} {brief(actual_current_data)}")
+        check("实际 current 回执把同一候选列为可恢复的完整兄弟版本",
+              isinstance(actual_current_sibling, dict) and
+              actual_current_sibling.get("versionId") == candidate["versionId"] and
+              actual_current_sibling.get("baseVersionId") == first["versionId"] and
+              actual_current_sibling.get("readable") is True and
+              actual_current_sibling.get("inputSha256") == conflict_data.get("inputSha256") and
+              actual_current_sibling.get("manifestSha256") == conflict_data.get("manifestSha256") and
+              actual_current_sibling.get("fileCount") == len(conflict_data.get("files", [])) and
+              actual_current_sibling.get("totalBytes") == conflict_data.get("totalBytes") and
+              bool(actual_current_sibling.get("files")) and
+              all(item.get("complete") is True and
+                  item.get("completeParts") == item.get("partCount")
+                  for item in actual_current_sibling.get("files", [])),
+              brief(actual_current_sibling))
 
         status, promoted = call(
             "POST", f"/api/v1/native-notes/versions/{candidate['versionId']}/promote",
@@ -576,6 +620,34 @@ def main() -> int:
         check("未被选中的旧 current 可按 Uploaded 规则清理",
               previous_data.get("cleanup", {}).get("eligible") is True,
               brief(previous_data.get("cleanup")))
+
+        follow_up = upload_note_material(
+            second_token, note_id, candidate["versionId"],
+            "在线验收甲历史", "甲在选边后的合法续写", 3)
+        check("选边后基于已选候选的合法保存 → Uploaded",
+              follow_up["upload"].get("phase") == "Uploaded" and
+              follow_up["upload"].get("isCurrent") is True and
+              follow_up["upload"].get("baseVersionId") == candidate["versionId"],
+              brief(follow_up["upload"]))
+        status, historical = call(
+            "GET", f"/api/v1/native-notes/versions/{candidate['versionId']}/receipt",
+            token=token)
+        historical_data = data_of(historical)
+        if not isinstance(historical_data, dict):
+            historical_data = {}
+        check("已选候选成为非当前 Uploaded 历史版且仍完整可清理",
+              status == 200 and
+              historical_data.get("complete") is True and
+              historical_data.get("phase") == "Uploaded" and
+              historical_data.get("isCurrent") is False and
+              historical_data.get("currentVersionId") == follow_up["versionId"] and
+              historical_data.get("cleanup", {}).get("eligible") is True and
+              bool(historical_data.get("files")) and
+              all(item.get("complete") is True
+                  for item in historical_data.get("files", [])),
+              f"status={status} {brief(historical_data)}")
+        check_bundle(token, candidate, "选边后的历史 Uploaded 候选")
+
         status, repeated = call(
             "GET", f"/api/v1/native-notes/versions/{candidate['versionId']}/receipt",
             token=token)
@@ -604,6 +676,15 @@ def main() -> int:
     check("swagger 契约可导出 → 200", status == 200, f"status={status}")
     check("契约路径数 ≥ 300（防止退化成空壳）", len(paths) >= 300,
           f"实际 {len(paths)} 条")
+    conflict_schema = (
+        spec.get("components", {}).get("schemas", {}).get("NoteMaterialConflictReceiptDto", {})
+        if isinstance(spec, dict) else {})
+    check("契约冲突候选回执暴露独立 files 与 required",
+          isinstance(conflict_schema, dict) and
+          isinstance(conflict_schema.get("properties", {}).get("files"), dict) and
+          conflict_schema.get("properties", {}).get("files", {}).get("type") == "array" and
+          "files" in conflict_schema.get("required", []),
+          brief(conflict_schema))
 
     # ── I. ops 端点（配了 key 才测）──────────────────────────────────
     print("\n[I] 运维端点")

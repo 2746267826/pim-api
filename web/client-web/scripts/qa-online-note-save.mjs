@@ -37,6 +37,8 @@ const secondTitle = `在线验收甲第二版 ${suffix}`
 const secondBody = `甲的第二版正文 ${suffix}`
 const conflictTitle = `在线验收甲冲突候选 ${suffix}`
 const conflictBody = `甲的冲突候选正文 ${suffix}`
+const historyTitle = `在线验收甲历史 ${suffix}`
+const historyBody = `甲在选边后的合法续写 ${suffix}`
 
 const checks = []
 const screenshots = []
@@ -361,6 +363,10 @@ try {
     const stored = await ownerPage.evaluate((key) => JSON.parse(localStorage.getItem(key)), keys[0])
     assert(stored.title === conflictTitle, `local draft title=${stored.title}`)
     assert(stored.baseVersionId === firstVersion.upload.versionId, 'local draft base mismatch')
+    assert(stored.candidateVersionId === candidate.versionId, 'local draft candidate mismatch')
+    assert(/^[0-9a-f]{64}$/.test(stored.candidateInputSha256 ?? ''),
+      `local draft candidate digest=${stored.candidateInputSha256}`)
+    ids.candidateInputSha256 = stored.candidateInputSha256
     await capture(ownerPage, '05-owner-conflict-panel')
     return candidate
   })
@@ -374,7 +380,41 @@ try {
     assert(data.cleanup?.eligible === false && data.cleanup?.state === 'conflict-unresolved',
       `cleanup ${brief(data.cleanup)}`)
     assert(data.cleanup?.retainReasons?.includes('conflict-unresolved'), 'missing retain reason')
+    assert(data.inputSha256 === ids.candidateInputSha256, 'candidate digest differs from local draft')
+    assert(data.files?.length > 0 &&
+      data.files.every((file) => file.complete === true && file.completeParts === file.partCount),
+    `candidate files ${brief(data.files)}`)
     return { sha: data.inputSha256, cleanup: data.cleanup.state }
+  })
+
+  await check('实际 current 与候选分别完整，且 current 将同一候选列为可恢复兄弟', async () => {
+    const candidateReceipt = await receipt(ownerToken, conflictVersion.versionId)
+    const currentReceipt = await receipt(ownerToken, secondVersion.upload.versionId)
+    assert(currentReceipt.complete === true && currentReceipt.phase === 'Uploaded',
+      `current receipt ${brief(currentReceipt)}`)
+    assert(currentReceipt.isCurrent === true &&
+      currentReceipt.currentVersionId === secondVersion.upload.versionId,
+    'actual current identity mismatch')
+    assert(currentReceipt.files?.length > 0 &&
+      currentReceipt.files.every((file) => file.complete === true &&
+        file.completeParts === file.partCount),
+    `actual current files ${brief(currentReceipt.files)}`)
+    const sibling = (currentReceipt.conflicts ?? []).find((item) =>
+      item.versionId === conflictVersion.versionId)
+    assert(sibling && sibling.readable === true, `candidate sibling ${brief(sibling)}`)
+    assert(sibling.baseVersionId === firstVersion.upload.versionId, 'sibling base mismatch')
+    assert(sibling.inputSha256 === candidateReceipt.inputSha256, 'sibling input sha mismatch')
+    assert(sibling.manifestSha256 === candidateReceipt.manifestSha256, 'sibling manifest sha mismatch')
+    assert(sibling.fileCount === candidateReceipt.files.length, 'sibling file count mismatch')
+    assert(sibling.totalBytes === candidateReceipt.totalBytes, 'sibling total bytes mismatch')
+    assert(sibling.files?.length > 0 &&
+      sibling.files.every((file) => file.complete === true &&
+        file.completeParts === file.partCount),
+    `sibling files ${brief(sibling.files)}`)
+    return {
+      currentVersionId: currentReceipt.versionId,
+      candidateVersionId: candidateReceipt.versionId,
+    }
   })
 
   await check('云端两个原始固定包均可按各自 versionId 独立恢复', async () => {
@@ -426,6 +466,29 @@ try {
     return { versionId: secondVersion.upload.versionId, cleanup: data.cleanup.state }
   })
 
+  const historyVersion = await check('选边后合法保存在同账号第二会话生效，已选候选成为历史 Uploaded', async () => {
+    await openNote(secondPage, noteId, conflictTitle, conflictBody)
+    await secondPage.locator('input#native-note-title').fill(historyTitle)
+    await secondPage.locator('textarea[aria-label="正文块 1"]').fill(historyBody)
+    await secondPage.getByRole('button', { name: '保存笔记' }).first().click()
+    const data = await waitForCurrent(ownerToken, noteId,
+      (item) => item.upload.versionId !== conflictVersion.versionId &&
+        JSON.parse(item.inputJson).note?.title === historyTitle,
+      '选边后的合法续写未成为服务器当前版')
+    assert(data.upload.baseVersionId === conflictVersion.versionId, 'follow-up base mismatch')
+    const historical = await receipt(ownerToken, conflictVersion.versionId)
+    assert(historical.complete === true && historical.phase === 'Uploaded',
+      `historical receipt ${brief(historical)}`)
+    assert(historical.isCurrent === false &&
+      historical.currentVersionId === data.upload.versionId,
+    'historical candidate still appears current')
+    assert(historical.cleanup?.eligible === true, `historical cleanup ${brief(historical.cleanup)}`)
+    await verifyBundle(ownerToken, conflictVersion.versionId, '历史 Uploaded 候选')
+    ids.historyVersionId = data.upload.versionId
+    await capture(secondPage, '07-second-session-history-after-adopt')
+    return data
+  })
+
   await check('持有本机原件的设备正常读回后，按完整 Uploaded 回执清理本机草稿', async () => {
     const before = await draftKeys(ownerPage, noteId)
     assert(before.length === 1, 'expected local draft before readback')
@@ -434,12 +497,19 @@ try {
     await ownerPage.waitForFunction((expected) => {
       const element = document.querySelector('input[aria-label="笔记标题"]')
       return element && element.value === expected
-    }, conflictTitle, { timeout: 30000 })
+    }, historyTitle, { timeout: 30000 })
     await waitForNoDraft(ownerPage, noteId)
     const bodyText = await ownerPage.locator('body').innerText()
     assert(!bodyText.includes('本机草稿基于旧版本'), 'stale draft warning still visible after cleanup')
-    await capture(ownerPage, '07-owner-readback-after-resolution')
-    return { draftKeys: await draftKeys(ownerPage, noteId) }
+    await ownerPage.reload({ waitUntil: 'domcontentloaded' })
+    await openNote(ownerPage, noteId, historyTitle, historyBody)
+    await waitForNoDraft(ownerPage, noteId)
+    await capture(ownerPage, '08-owner-readback-after-resolution')
+    return {
+      draftKeys: await draftKeys(ownerPage, noteId),
+      candidateVersionId: conflictVersion.versionId,
+      currentVersionId: historyVersion.upload.versionId,
+    }
   })
 
   await check('跨账号隔离在解冲突后仍成立', async () => {

@@ -59,13 +59,18 @@ public sealed record NoteMaterialReceiptFileDto(
 
 public sealed record NoteMaterialConflictReceiptDto(
     Guid VersionId,
+    // This is the immutable baseline, not the note head. The actual current version is
+    // CurrentVersionId on the enclosing receipt.
     Guid? BaseVersionId,
     DateTimeOffset SavedAt,
+    // Readable means this version's fixed bundle can be independently restored:
+    // every declared part exists, has the expected length, and its SHA-256 verifies.
     bool Readable,
     string? InputSha256,
     string? ManifestSha256,
     int FileCount,
-    long TotalBytes);
+    long TotalBytes,
+    IReadOnlyList<NoteMaterialReceiptFileDto> Files);
 
 public sealed record NoteMaterialCleanupDto(
     bool Eligible,
@@ -75,9 +80,14 @@ public sealed record NoteMaterialCleanupDto(
 public sealed record NoteMaterialReceiptDto(
     Guid NoteId,
     Guid VersionId,
+    // Immutable input baseline for this version; not the note head.
     Guid? BaseVersionId,
+    // Actual note head in the same ledger snapshot. For a Conflict candidate, callers must
+    // read this Uploaded version's own receipt before claiming both versions are recoverable.
     Guid? CurrentVersionId,
     string Phase,
+    // Per-version material completeness. A Conflict candidate's Complete value proves only
+    // the queried candidate; both-version recovery also requires receipt(CurrentVersionId).Complete.
     bool Complete,
     bool IsCurrent,
     bool HasConflict,
@@ -89,6 +99,8 @@ public sealed record NoteMaterialReceiptDto(
     int FileCount,
     long TotalBytes,
     IReadOnlyList<NoteMaterialReceiptFileDto> Files,
+    // Other unresolved Conflict candidates in this note. The actual current Uploaded version
+    // is not included here.
     IReadOnlyList<NoteMaterialConflictReceiptDto> Conflicts,
     NoteMaterialCleanupDto Cleanup);
 

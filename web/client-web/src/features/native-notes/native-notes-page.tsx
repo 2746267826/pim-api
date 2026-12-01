@@ -408,7 +408,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     setLocalDraftLibraryVersion((current) => current + 1)
     if (upload.hasConflict) {
       setError('')
-      setMessage('内容已完整保存，但另一端也保存了修改；两份内容和本机原件均已保留，请选择采用哪一份。')
+      setMessage('冲突候选已保存，本机原件已保留；正在回读实际当前版与候选材料，确认两份均可恢复后再选择。')
       try {
         await Promise.all([
           qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] }),

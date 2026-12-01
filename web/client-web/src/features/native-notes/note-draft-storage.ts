@@ -11,6 +11,8 @@ export interface NoteDraftSnapshot {
   readonly title: string
   readonly blocks: readonly MaterialDraftBlock[]
   readonly baseVersionId: string | null
+  readonly candidateVersionId?: string | null
+  readonly candidateInputSha256?: string | null
 }
 
 type SavedMarkdownDraftBlock = {
@@ -61,6 +63,12 @@ export interface StoredNoteDraft {
   readonly title: string
   readonly blocks: readonly StoredNoteDraftBlock[]
   readonly baseVersionId: string | null
+  /** Immutable server candidate that this local draft was last submitted as. */
+  readonly candidateVersionId?: string | null
+  /** inputSha256 from the local frozen manifest that was submitted as this candidate. */
+  readonly candidateInputSha256?: string | null
+  /** Local projection fingerprint at submission time; later edits make it differ. */
+  readonly candidateFingerprint?: string
   readonly updatedAt: string
   /** Local compare-and-swap revision; stale writers must not overwrite a newer tab. */
   readonly localRevision: number
@@ -220,6 +228,11 @@ function isStoredDraft(value: unknown): value is StoredNoteDraft {
       !Array.isArray(value.blocks) ||
       !value.blocks.every(isStoredBlock) ||
       (value.baseVersionId !== null && typeof value.baseVersionId !== 'string') ||
+      (value.candidateVersionId !== undefined &&
+        value.candidateVersionId !== null && typeof value.candidateVersionId !== 'string') ||
+      (value.candidateInputSha256 !== undefined &&
+        value.candidateInputSha256 !== null && typeof value.candidateInputSha256 !== 'string') ||
+      (value.candidateFingerprint !== undefined && typeof value.candidateFingerprint !== 'string') ||
       typeof value.updatedAt !== 'string' ||
       !Number.isSafeInteger(value.localRevision) ||
       Number(value.localRevision) < 0 ||
@@ -246,6 +259,8 @@ function normalizeLegacyDraft(
     title: value.title,
     blocks: value.blocks,
     baseVersionId: value.baseVersionId ?? null,
+    candidateVersionId: null,
+    candidateInputSha256: null,
     updatedAt: value.updatedAt,
     localRevision: 0,
     localWriteId: `legacy-${newWriteId()}`,
@@ -420,10 +435,48 @@ function serializeSnapshot(
 
 function storedDraftMatchesSnapshot(draft: StoredNoteDraft, snapshot: NoteDraftSnapshot): boolean {
   if (draft.title !== snapshot.title || draft.baseVersionId !== snapshot.baseVersionId) return false
+  if (Object.prototype.hasOwnProperty.call(snapshot, 'candidateVersionId') &&
+      (draft.candidateVersionId ?? null) !== (snapshot.candidateVersionId ?? null)) return false
+  if (Object.prototype.hasOwnProperty.call(snapshot, 'candidateInputSha256') &&
+      (draft.candidateInputSha256 ?? null) !== (snapshot.candidateInputSha256 ?? null)) return false
   const omittedAttachmentCount = draft.omittedAttachmentCount ?? 0
   const serialized = serializeSnapshot(snapshot, omittedAttachmentCount > 0)
   return serialized.omittedAttachmentCount === omittedAttachmentCount &&
     JSON.stringify(serialized.blocks) === JSON.stringify(draft.blocks)
+}
+
+/**
+ * Small local fingerprint over the persisted draft projection. This is not a security hash:
+ * it only proves that the user has not changed the draft since the candidate was submitted.
+ */
+function localFingerprint(value: string): string {
+  let left = 0xdeadbeef
+  let right = 0x41c6ce57
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    left = Math.imul(left ^ code, 2_654_435_761)
+    right = Math.imul(right ^ code, 1_597_334_677)
+  }
+  left = Math.imul(left ^ (left >>> 16), 2_246_822_507) ^
+    Math.imul(right ^ (right >>> 13), 3_266_489_909)
+  right = Math.imul(right ^ (right >>> 16), 2_246_822_507) ^
+    Math.imul(left ^ (left >>> 13), 3_266_489_909)
+  return `${(right >>> 0).toString(16).padStart(8, '0')}${(left >>> 0).toString(16).padStart(8, '0')}`
+}
+
+function candidateFingerprint(
+  title: string,
+  baseVersionId: string | null,
+  blocks: readonly StoredNoteDraftBlock[],
+): string {
+  return localFingerprint(JSON.stringify({ title, baseVersionId, blocks }))
+}
+
+/** True only when the persisted draft still matches what was submitted as its candidate. */
+export function noteDraftMatchesCandidate(draft: StoredNoteDraft): boolean {
+  return Boolean(draft.candidateVersionId &&
+    draft.candidateFingerprint &&
+    draft.candidateFingerprint === candidateFingerprint(draft.title, draft.baseVersionId, draft.blocks))
 }
 
 function recoveryKey(key: string, now: Date): string {
@@ -443,12 +496,29 @@ function recordFor(
   omitNewAttachments: boolean,
 ): StoredNoteDraft {
   const serialized = serializeSnapshot(snapshot, omitNewAttachments)
+  const candidateSpecified = Object.prototype.hasOwnProperty.call(snapshot, 'candidateVersionId')
+  const candidateVersionId = candidateSpecified
+    ? snapshot.candidateVersionId ?? null
+    : previous?.candidateVersionId ?? null
+  const sameCandidate = Boolean(candidateVersionId) &&
+    previous?.candidateVersionId === candidateVersionId
+  const candidateInputSha256 = sameCandidate
+    ? snapshot.candidateInputSha256 ?? previous?.candidateInputSha256 ?? null
+    : snapshot.candidateInputSha256 ?? null
+  const fingerprint = candidateVersionId
+    ? sameCandidate && previous?.candidateFingerprint
+      ? previous.candidateFingerprint
+      : candidateFingerprint(snapshot.title, snapshot.baseVersionId, serialized.blocks)
+    : undefined
   return {
     schemaVersion: 1,
     binding: scope,
     title: snapshot.title,
     blocks: serialized.blocks,
     baseVersionId: snapshot.baseVersionId,
+    candidateVersionId,
+    candidateInputSha256,
+    ...(fingerprint ? { candidateFingerprint: fingerprint } : {}),
     updatedAt: nowIso(now),
     localRevision: (previous?.localRevision ?? 0) + 1,
     localWriteId: newWriteId(),
