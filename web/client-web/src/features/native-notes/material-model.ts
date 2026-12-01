@@ -7,12 +7,14 @@ export type NoteMaterialUpload = components['schemas']['NoteMaterialUploadDto']
 export type NoteMaterialUploadFile = components['schemas']['NoteMaterialUploadFileDto']
 
 export type SupportedPhotoMime = 'image/jpeg' | 'image/png' | 'image/webp'
+export type PhotoPlacement = 'inline' | 'materialOnly'
 
 export interface NewPhotoInput {
   id: string
   assetId: string
   mimeType: SupportedPhotoMime
   bytes: Uint8Array
+  placement?: PhotoPlacement
   source?: Record<string, unknown>
 }
 export interface ExistingPhotoInput {
@@ -22,6 +24,7 @@ export interface ExistingPhotoInput {
   sha256: string
   fileIndex: number
   bytes: Uint8Array
+  placement?: PhotoPlacement
   source?: Record<string, unknown>
 }
 export interface ExistingInkInput {
@@ -53,6 +56,7 @@ export interface ParsedPhotoBlock {
   sha256: string
   path: string
   fileIndex: number
+  placement: PhotoPlacement
   source: Record<string, unknown>
 }
 
@@ -148,6 +152,12 @@ const photoExtensions: Record<SupportedPhotoMime, string> = {
   'image/webp': 'webp',
 }
 
+function normalizePhotoPlacement(value: unknown): PhotoPlacement {
+  if (value == null) return 'inline'
+  if (value === 'inline' || value === 'materialOnly') return value
+  throw new Error('照片落点无效')
+}
+
 export function createMaterialId(): string {
   const value = globalThis.crypto
   if (typeof value?.randomUUID === 'function') return value.randomUUID()
@@ -202,6 +212,7 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
       if (!extension) throw new Error('Web 目前只支持 JPEG/PNG/WebP 照片')
       if (!block.bytes.length) throw new Error('照片内容为空')
       if (block.bytes.length > 32 * 1024 * 1024) throw new Error('单张照片不能超过 32 MiB')
+      const placement = normalizePhotoPlacement(block.placement ?? block.source?.placement)
       const hash = await sha256Hex(block.bytes)
       if (block.kind === 'photo' && 'sha256' in block && block.sha256 !== hash) {
         throw new Error('已保存照片的摘要发生变化，未创建新版本')
@@ -213,10 +224,11 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
         assetId: block.assetId,
         mimeType: block.mimeType,
         sha256: hash,
+        placement,
       }
       noteBlocks.push(next)
-      rawNoteBlocks.push(replaceJsonObjectProperties(sourceBlockJsonById.get(block.id) ?? JSON.stringify(block.source ?? {}), { id: JSON.stringify(block.id), kind: '"photo"', assetId: JSON.stringify(block.assetId), mimeType: JSON.stringify(block.mimeType), sha256: JSON.stringify(hash) }))
-      rendered.push(`![照片](${path})`)
+      rawNoteBlocks.push(replaceJsonObjectProperties(sourceBlockJsonById.get(block.id) ?? JSON.stringify(block.source ?? {}), { id: JSON.stringify(block.id), kind: '"photo"', assetId: JSON.stringify(block.assetId), mimeType: JSON.stringify(block.mimeType), sha256: JSON.stringify(hash), placement: JSON.stringify(placement) }))
+      if (placement === 'inline') rendered.push(`![照片](${path})`)
       files.push({
         path,
         kind: 'Photo',
@@ -462,6 +474,7 @@ export function parseMaterialVersion(material: NoteMaterialVersion): ParsedNoteM
       const mimeType = String(raw.mimeType ?? '') as SupportedPhotoMime
       const extension = photoExtensions[mimeType]
       if (!assetId || !extension) throw new Error('固定材料包含不受支持的照片')
+      const placement = normalizePhotoPlacement(raw.placement)
       const path = `assets/${assetId}.${extension}`
       return {
         id,
@@ -471,6 +484,7 @@ export function parseMaterialVersion(material: NoteMaterialVersion): ParsedNoteM
         sha256: String(raw.sha256 ?? ''),
         path,
         fileIndex: fileIndex(path, 'Photo'),
+        placement,
         source: { ...raw },
       }
     }

@@ -1,5 +1,5 @@
 import { STORAGE_KEYS, getString, remove, setString, storageKeys } from '@/lib/storage'
-import type { MaterialDraftBlock, SupportedPhotoMime } from './material-model'
+import type { MaterialDraftBlock, PhotoPlacement, SupportedPhotoMime } from './material-model'
 
 export interface NoteDraftScope {
   readonly ownerId: string
@@ -31,6 +31,7 @@ type NewPhotoDraftBlock = {
   readonly saved: false
   readonly assetId: string
   readonly mimeType: SupportedPhotoMime
+  readonly placement?: PhotoPlacement
   readonly bytesBase64: string
 }
 
@@ -200,6 +201,7 @@ function isStoredBlock(value: unknown): value is StoredNoteDraftBlock {
     if (value.saved) return true
     return typeof value.assetId === 'string' && value.assetId.length > 0 &&
       (value.mimeType === 'image/jpeg' || value.mimeType === 'image/png' || value.mimeType === 'image/webp') &&
+      (value.placement === undefined || value.placement === 'inline' || value.placement === 'materialOnly') &&
       isBase64(value.bytesBase64)
   }
   if (value.kind === 'ink') {
@@ -392,6 +394,7 @@ function serializeBlock(
       saved: false,
       assetId: block.assetId,
       mimeType: block.mimeType,
+      placement: block.placement ?? 'inline',
       bytesBase64: bytesToBase64(block.bytes),
     }
   }
@@ -664,6 +667,7 @@ export function restoreStoredBlocks(
         id: stored.id,
         assetId: stored.assetId,
         mimeType: stored.mimeType,
+        placement: stored.placement ?? 'inline',
         bytes: base64ToBytes(stored.bytesBase64),
       })
     } else {

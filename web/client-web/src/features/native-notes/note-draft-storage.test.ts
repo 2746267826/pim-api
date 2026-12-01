@@ -141,6 +141,42 @@ describe('原生笔记本机草稿存储', () => {
     expect(draftRestoreWarning(loaded.draft, restored.missingBlockCount)).toBe('')
   })
 
+  it('保留新照片的 materialOnly 落点，并让旧草稿缺省为 inline', () => {
+    const materialOnlyPhoto: MaterialDraftBlock = {
+      kind: 'photo',
+      id: 'photo-material-only',
+      assetId: 'asset-material-only',
+      mimeType: 'image/png',
+      bytes: new Uint8Array([9, 9, 9]),
+      placement: 'materialOnly',
+    }
+    expect(saveNoteDraft(scope, snapshot('材料照片草稿', [markdown, materialOnlyPhoto]), undefined, now).ok)
+      .toBe(true)
+    const loaded = loadNoteDraft(scope, now)
+    if (loaded.status !== 'ok') throw new Error('draft should load')
+    const restored = restoreStoredBlocks(loaded.draft, [])
+    expect(restored.blocks[1]).toMatchObject({
+      kind: 'photo',
+      id: 'photo-material-only',
+      assetId: 'asset-material-only',
+      placement: 'materialOnly',
+      bytes: new Uint8Array([9, 9, 9]),
+    })
+
+    const key = noteDraftStorageKey(scope)!
+    const legacy = JSON.parse(getString(key) ?? '{}') as {
+      blocks: Array<Record<string, unknown>>
+    }
+    delete legacy.blocks[1]!.placement
+    setString(key, JSON.stringify(legacy))
+    const legacyLoaded = loadNoteDraft(scope, now)
+    if (legacyLoaded.status !== 'ok') throw new Error('legacy draft should load')
+    expect(restoreStoredBlocks(legacyLoaded.draft, []).blocks[1]).toMatchObject({
+      kind: 'photo',
+      placement: 'inline',
+    })
+  })
+
   it('可恢复的新附件与缺失的原版本附件并存时，只警告缺失的原版本附件', () => {
     const saved = saveNoteDraft(scope, snapshot('混合附件草稿', [markdown, newPhoto, savedPhoto]), undefined, now)
     expect(saved.ok).toBe(true)

@@ -158,6 +158,42 @@ describe('Android schema-v1 note package', () => {
     expect(imported.blocks[2]?.kind === 'ink' && imported.blocks[2].bytes).toEqual(bundle.files.find((file) => file.kind === 'InkPreview')?.bytes)
   })
 
+  it('round-trips a materialOnly photo without adding a document.md image link', async () => {
+    const photoBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7])
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 3,
+      title: '材料照片',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 20,
+      blocks: [
+        { id: markdownId, kind: 'markdown', text: '只有正文' },
+        {
+          id: photoBlockId,
+          kind: 'photo',
+          assetId,
+          mimeType: 'image/png',
+          bytes: photoBytes,
+          placement: 'materialOnly',
+        },
+      ],
+    })
+    const archive = await exportAndroidNotePackage(bundle)
+    const unzipped = unzipSync(archive)
+    expect(new TextDecoder().decode(unzipped['document.md'])).toBe('只有正文')
+
+    const imported = await importAndroidNotePackage(archive)
+    expect(imported.blocks[1]).toMatchObject({
+      kind: 'photo',
+      id: photoBlockId,
+      assetId,
+      placement: 'materialOnly',
+    })
+    expect(imported.blocks[1]?.kind === 'photo' && imported.blocks[1].bytes).toEqual(photoBytes)
+  })
+
   it('round-trips an exported package through unzip, note.json decode, rezip, and import', async () => {
     const { archive } = await mixedArchive()
     const unzipped = unzipSync(archive)

@@ -104,6 +104,146 @@ describe('native note material model', () => {
     expect(new TextDecoder().decode(markdownFile?.bytes)).toBe(`# 第一节\n\n![照片](assets/${assetId}.png)`)
   })
 
+  it('writes a materialOnly photo without a document.md link and keeps its identity on continuation', async () => {
+    const photoId = '55555555-5555-4555-8555-555555555555'
+    const photoBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 8, 7])
+    const sourceMarkdown = '# 原文\n\n只保留正文。'
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '材料落点',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 20,
+      blocks: [
+        { id: '44444444-4444-4444-8444-444444444444', kind: 'markdown', text: sourceMarkdown },
+        {
+          id: photoId,
+          kind: 'photo',
+          assetId,
+          mimeType: 'image/png',
+          bytes: photoBytes,
+          placement: 'materialOnly',
+        },
+      ],
+    })
+    const input = JSON.parse(bundle.inputJson) as {
+      note: { blocks: Array<Record<string, unknown>> }
+    }
+    expect(input.note.blocks[1]).toMatchObject({
+      id: photoId,
+      kind: 'photo',
+      assetId,
+      placement: 'materialOnly',
+    })
+    expect(new TextDecoder().decode(bundle.files.find((file) => file.path === 'document.md')!.bytes))
+      .toBe(sourceMarkdown)
+
+    const material = asMaterialVersion(bundle)
+    const parsed = parseMaterialVersion(material)
+    expect(parsed.blocks[1]).toMatchObject({
+      id: photoId,
+      kind: 'photo',
+      assetId,
+      placement: 'materialOnly',
+      sha256: await sha256Hex(photoBytes),
+    })
+    const blocks = await hydrateParsedPhotos(parsed, material, async () => photoBytes)
+    expect(blocks[1]).toMatchObject({
+      id: photoId,
+      kind: 'photo',
+      assetId,
+      placement: 'materialOnly',
+      bytes: photoBytes,
+    })
+
+    const next = await buildMaterialBundle({
+      versionId: '88888888-8888-4888-8888-888888888888',
+      noteId,
+      baseVersionId: versionId,
+      revision: 1,
+      title: '续写后的材料落点',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 30,
+      blocks: [...blocks, { id: '99999999-9999-4999-8999-999999999999', kind: 'markdown', text: '新增正文' }],
+      sourceInputJson: bundle.inputJson,
+      preservedFiles: parsed.manifestFiles,
+      preserveSourceFiles: true,
+    })
+    const nextInput = JSON.parse(next.inputJson) as {
+      note: { blocks: Array<Record<string, unknown>> }
+    }
+    expect(nextInput.note.blocks[1]).toMatchObject({
+      id: photoId,
+      kind: 'photo',
+      assetId,
+      placement: 'materialOnly',
+      sha256: await sha256Hex(photoBytes),
+    })
+    expect(new TextDecoder().decode(next.files.find((file) => file.path === 'document.md')!.bytes))
+      .toBe(`${sourceMarkdown}\n\n新增正文`)
+    expect(next.files.find((file) => file.path === `assets/${assetId}.png`)).toMatchObject({
+      kind: 'Photo',
+      sha256: await sha256Hex(photoBytes),
+      sizeBytes: photoBytes.length,
+      blockId: photoId,
+      preserved: true,
+    })
+  })
+
+  it('treats a legacy photo without placement as inline when reading and rewriting it', async () => {
+    const photoBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 6, 5, 4])
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '旧照片',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 20,
+      blocks: [{
+        id: '55555555-5555-4555-8555-555555555555',
+        kind: 'photo',
+        assetId,
+        mimeType: 'image/png',
+        bytes: photoBytes,
+      }],
+    })
+    const material = asMaterialVersion(bundle)
+    const input = JSON.parse(material.inputJson) as {
+      note: { blocks: Array<Record<string, unknown>> }
+    }
+    delete input.note.blocks[0]!.placement
+    material.inputJson = JSON.stringify(input)
+    const manifest = JSON.parse(material.manifestJson) as { inputSha256: string }
+    manifest.inputSha256 = await sha256Hex(encoder.encode(material.inputJson))
+    material.manifestJson = JSON.stringify(manifest)
+
+    const parsed = parseMaterialVersion(material)
+    expect(parsed.blocks[0]).toMatchObject({ kind: 'photo', placement: 'inline' })
+    const blocks = await hydrateParsedPhotos(parsed, material, async () => photoBytes)
+    const next = await buildMaterialBundle({
+      versionId: '88888888-8888-4888-8888-888888888889',
+      noteId,
+      baseVersionId: versionId,
+      revision: 1,
+      title: '旧照片续写',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 30,
+      blocks,
+      sourceInputJson: material.inputJson,
+      preservedFiles: parsed.manifestFiles,
+      preserveSourceFiles: true,
+    })
+    const nextInput = JSON.parse(next.inputJson) as {
+      note: { blocks: Array<Record<string, unknown>> }
+    }
+    expect(nextInput.note.blocks[0]).toMatchObject({ kind: 'photo', placement: 'inline' })
+    expect(new TextDecoder().decode(next.files.find((file) => file.path === 'document.md')!.bytes))
+      .toBe(`![照片](assets/${assetId}.png)`)
+  })
+
   it('publishes editable schema-v1 ink vectors with a bounded PNG preview file', async () => {
     const ink = {
       width: 320,
@@ -499,6 +639,7 @@ describe('native note material model', () => {
       assetId,
       mimeType: 'image/png',
       sha256: photoHash,
+      placement: 'inline',
       vendorBlock: { keep: true },
     }
     const ink = {
