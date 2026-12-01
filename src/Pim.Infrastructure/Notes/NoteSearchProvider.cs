@@ -34,6 +34,10 @@ public sealed class NoteSearchProvider(
         var owner = currentUser.UserId;
         if (owner is null || query.Terms.Count == 0)
             return new SearchProviderResponse(Domain, 0, Array.Empty<SearchResult>());
+        // An explicit empty scope is a real empty note scope, not "all". Short-circuit before
+        // reading material/ASR/derived sources so no note can leak back in.
+        if (query.NoteFields is { Count: 0 })
+            return new SearchProviderResponse(Domain, 0, Array.Empty<SearchResult>());
 
         var sources = await materials.ListSearchSourcesAsync(owner.Value, ct);
         var snapshots = await derived.ListSearchSnapshotsAsync(owner.Value, ct);
