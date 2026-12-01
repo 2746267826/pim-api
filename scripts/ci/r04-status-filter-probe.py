@@ -25,6 +25,12 @@ KNOWN_GAPS = {
     "rest/taskbook-and-status",
     # REST ignores an extra statuses query parameter instead of rejecting the mix.
     "rest/status-plus-statuses",
+    # MCP get_tasks only maps statuses/calendarId/page/pageSize; the other
+    # confirmed AND filters are not part of its current contract surface.
+    "mcp/and-search",
+    "mcp/and-priority",
+    "mcp/and-due-window",
+    "mcp/and-taskbook",
 }
 results = []
 
@@ -348,6 +354,26 @@ def main():
              lambda s, p: (not p.get("_isError") and p.get("totalCount") == 3 and
                            all(x["status"] == "COMPLETED" for x in p.get("items", [])),
                            f"isError={p.get('_isError')} total={p.get('totalCount')}"))
+
+    mcp_case("mcp/and-search", mcp_token,
+             {"statuses": ["NEEDS-ACTION"], "search": f"{tags}-NEEDS-ACTION-0", "pageSize": 100},
+             lambda s, p: (not p.get("_isError") and p.get("totalCount") == 1,
+                           f"isError={p.get('_isError')} total={p.get('totalCount')} expected=1"))
+
+    mcp_case("mcp/and-priority", mcp_token,
+             {"statuses": ["NEEDS-ACTION"], "priority": 9, "pageSize": 100},
+             lambda s, p: (not p.get("_isError") and p.get("totalCount") == 1,
+                           f"isError={p.get('_isError')} total={p.get('totalCount')} expected=1"))
+
+    mcp_case("mcp/and-due-window", mcp_token,
+             {"statuses": ["NEEDS-ACTION"], "dueFrom": "2030-01-01T00:00:00Z", "dueTo": "2030-01-02T00:00:00Z", "pageSize": 100},
+             lambda s, p: (not p.get("_isError") and p.get("totalCount") == 0,
+                           f"isError={p.get('_isError')} total={p.get('totalCount')} expected=0"))
+
+    mcp_case("mcp/and-taskbook", mcp_token,
+             {"statuses": ["NEEDS-ACTION"], "taskBookId": book_a1, "pageSize": 100},
+             lambda s, p: (not p.get("_isError") and p.get("totalCount") == 7,
+                           f"isError={p.get('_isError')} total={p.get('totalCount')} expected=7"))
 
     for label, args in [
         ("conflict", {"status": "NEEDS-ACTION", "statuses": ["IN-PROCESS"]}),

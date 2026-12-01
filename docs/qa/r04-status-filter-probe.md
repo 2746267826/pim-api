@@ -48,14 +48,18 @@ python3 scripts/ci/r04-status-filter-probe.py
 
 ## 当前基线结果
 
-在 `master@222ae27b` 的隔离 PostgreSQL/Kestrel 上，32 个用例为 30 PASS、2 个失败项：
+在 `master@222ae27b` 的隔离 PostgreSQL/Kestrel 上，36 个用例为 30 PASS、6 个失败项：
 
 | 用例 | 结果 | 实际行为 |
 |---|---|---|
 | `rest/taskbook-and-status` | FAIL-KNOWN-GAP | 确认稿第 111 行明确要求“多状态与任务本 AND”。实际 `GET /api/v1/calendar/tasks?taskBookId=...&status=NEEDS-ACTION` 返回 200，`taskBookId` 被忽略，返回 8 条而不是该任务本的 7 条。REST 路由没有 `taskBookId` 参数；Web 只在客户端对当前页 100 条做二次过滤，并把 `totalCount/page/pageSize/totalPages` 改写为过滤后的值（`web/client-web/src/features/calendar/pages/tasks-page.tsx:78-100`）。 |
 | `rest/status-plus-statuses` | FAIL-KNOWN-GAP | REST 同时收到 `status` 与 `statuses` 时返回 200，`statuses` 被静默忽略；MCP 的 `get_tasks` 则正确返回 400。确认稿第 106 行写的是 `status` 与 `statuses` 同时出现返回 400，但 REST 契约只声明 `status`；这一条是否要求 REST 也拒绝未知的 `statuses` 参数，需要产品/契约负责人决定。 |
+| `mcp/and-search` | FAIL-KNOWN-GAP | MCP `get_tasks` 的契约只声明 `statuses/calendarId/page/pageSize`；传入 `search` 时被静默忽略，仍返回 8 条而不是 1 条。 |
+| `mcp/and-priority` | FAIL-KNOWN-GAP | 传入 `priority: 9` 时被静默忽略，仍返回 8 条而不是 1 条。 |
+| `mcp/and-due-window` | FAIL-KNOWN-GAP | 传入 2030 年的 `dueFrom/dueTo` 时被静默忽略，仍返回 8 条而不是 0 条。 |
+| `mcp/and-taskbook` | FAIL-KNOWN-GAP | 传入 `taskBookId` 时被静默忽略，仍返回 8 条而不是该任务本的 7 条。 |
 
-其余通过项包括：REST 重复 `status` OR、重复值去重、空/全空格不筛选、逗号/未知/小写/前后空格/空元素混入整单 400/2057、搜索/优先级/截止时间/计划时间 AND、同排序键按任务 ID 稳定分页、真实总数、账号隔离；MCP `statuses` OR、空数组、去重、单值兼容、`status`+`statuses` 冲突 400 及账号隔离。
+其余通过项包括：REST 重复 `status` OR、重复值去重、空/全空格不筛选、逗号/未知/小写/前后空格/空元素混入整单 400/2057、REST 搜索/优先级/截止时间/计划时间 AND、同排序键按任务 ID 稳定分页、真实总数、账号隔离；MCP `statuses` OR、空数组、去重、单值兼容、`status`+`statuses` 冲突 400 及账号隔离。
 
 ## 未覆盖
 
