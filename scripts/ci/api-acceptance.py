@@ -16,7 +16,7 @@ PIM_OPS_KEY       ops 端点密钥（可选；未设置则跳过 ops 断言）
 A02A04_NOTES      设为 0 时跳过笔记域；默认 1 跑完整笔记域取证
 A02A04_SEED_ONLY  设为 1 时只播种甲乙与合成笔记，写出种子清单后返回，
                   让本 job 的 API 继续在线供 WPF/浏览器步骤消费
-A02A04_STRICT     设为 1 时已知缺口也计入退出码
+A02A04_STRICT     设为 1 时已知缺口与未执行项都计入退出码
 PIM_NOTES_STORAGE_ROOT       隔离笔记存储根（列表缓存、故障注入按它定位）
 PIM_ACCEPTANCE_API_LOG       API 运行日志路径（关联编号回读用）
 PIM_ACCEPTANCE_EVIDENCE      证据 JSON 输出路径
@@ -32,7 +32,9 @@ import datetime
 import hashlib
 import json
 import os
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -45,7 +47,58 @@ PASSED = 0
 FAILED = 0
 FAILURES = []
 GAPS = []
+NOT_EXECUTED = []
 EVIDENCE = {"notes": {}, "search": [], "failures": []}
+
+# 旧验收运行里由夹具/基础设施引起、不属于产品失败的条目单列，不与产品 FAIL 混计。
+HARNESS_NOTES = [
+    {
+        "name": "列表与详情读回每篇的当前版本（run 46539997006）",
+        "kind": "fixture",
+        "detail": "脚本用甲（管理员）令牌读乙的私有笔记，列表行缺失且 /current 404；"
+                  "2d2401a4 改为按笔记所属账号读回，复验 run 46540637753 通过。",
+    },
+]
+
+# run 46539997006 / job 142275888144 逐项辨认的结果：唯一硬失败 + 两项非严格缺口。
+# 该运行 head=08894194（早于 2d2401a4 的按账号读回修复），复验 run 46540637753
+# （job 142278094213，head=2d2401a4）为 50/50。
+TRIAGE = {
+    "sourceRun": {
+        "runId": "46539997006",
+        "jobId": "142275888144",
+        "headSha": "088941941ac2ae8fbabd2a017c2d99572b2d6d2a",
+        "branch": "codex-linux/a02-a04-first-batch",
+        "artifact": "acceptance-46539997006",
+    },
+    "hardFailure": {
+        "name": "列表与详情读回每篇的当前版本",
+        "observed": "list=200，jia_body/jia_material/jia_material_card 有 currentVersionId，"
+                    "yi_private=null；乙笔记 GET /current → 404",
+        "cause": "脚本用甲（管理员）令牌读回所有种子笔记；乙的私有笔记对甲不可见，"
+                 "所以列表行缺失、current 404。属于夹具/验收脚本缺陷，不是产品失败。",
+        "resolution": "2d2401a4 改为按笔记所属账号（甲/乙各自令牌）读列表与 /current；"
+                      "复验 run 46540637753 该断言通过（50/50）。",
+    },
+    "nonStrictGaps": [
+        {
+            "name": "A02-02 最后编辑应为正文编辑时间，只上传录音不得推进",
+            "observed": "期望 2026-11-03T02:00:00Z；实际 lastModifiedAt=2026-11-20T00:00:00Z"
+                        "（等于上传版本包根）",
+            "cause": "服务端 ReadMetadata 旧实现把材料包根 inputJson.createdAtMillis 当作"
+                     "最后编辑时间，任何新版本都会推进；该样例 11-20 是首次把新录音保存到"
+                     "本篇，按 e139 应推进到 11-20 的用户保存时刻。旧断言把「只上传」"
+                     "误当成同版本补传，期望本身也需按 e139 拆分为首次保存/后续补传。",
+        },
+        {
+            "name": "A02-02 仅整理不应推进最后编辑",
+            "observed": "期望 2026-10-30T01:30:00Z；实际 lastModifiedAt=2026-11-10T00:00:00Z"
+                        "（等于整理版本包根）",
+            "cause": "同一包根读法；整理/转写只应记任务时间，不应改写笔记最近内容编辑时间。",
+        },
+    ],
+    "oldFailureKind": "fixture",
+}
 
 
 def check(name: str, ok: bool, detail: str = "") -> bool:
@@ -183,6 +236,63 @@ def gap(name: str, expected: str, actual: str):
     print(f"       实际：{actual}")
 
 
+def not_run(name: str, reason: str):
+    """记录一条本次未执行/未验证的项：不计入产品失败，strict 模式下计入退出码。"""
+    NOT_EXECUTED.append(f"{name} :: {reason}")
+    print(f"  ⏸  未执行：{name}")
+    print(f"       {reason}")
+
+
+def exit_code() -> int:
+    """退出码口径：产品失败恒为 1；strict 模式下已知缺口/未执行项也为 1。"""
+    if FAILED:
+        return 1
+    strict = os.environ.get("A02A04_STRICT", "0") == "1"
+    return 1 if strict and (GAPS or NOT_EXECUTED) else 0
+
+
+def git_meta():
+    """记录脚本提交与服务端修订各自的实际提交/文件指纹。
+
+    CI 的 checkout 默认是浅克隆，跨提交的 `git log -- path` 可能拿不到；这时仍用
+    HEAD（GITHUB_SHA）+ 文件 SHA-256 固定本次实际执行的脚本与服务端实现。
+    """
+    def last_for(path):
+        try:
+            out = subprocess.run(["git", "log", "-1", "--format=%H", "--", path],
+                                 capture_output=True, text=True, timeout=10)
+            return out.stdout.strip() or None
+        except Exception:
+            return None
+
+    def head():
+        try:
+            out = subprocess.run(["git", "rev-parse", "HEAD"],
+                                 capture_output=True, text=True, timeout=10)
+            return out.stdout.strip() or None
+        except Exception:
+            return None
+
+    def file_sha(path):
+        try:
+            with open(path, "rb") as handle:
+                return hashlib.sha256(handle.read()).hexdigest()
+        except OSError:
+            return None
+
+    script = "scripts/ci/api-acceptance.py"
+    server = "src/Pim.Infrastructure/Notes/NoteMaterialUploadStore.cs"
+    resolved_head = os.environ.get("GITHUB_SHA", "").strip() or head()
+    return {
+        "head": resolved_head,
+        "branch": os.environ.get("GITHUB_REF_NAME"),
+        "scriptCommit": last_for(script) or resolved_head,
+        "serverRevision": last_for(server),
+        "scriptSha256": file_sha(script),
+        "serverFileSha256": file_sha(server),
+    }
+
+
 def wav_bytes(samples: int) -> bytes:
     """16 kHz / 单声道 / 16-bit 的零值 WAV，头部须通过服务端严格校验。"""
     data_length = samples * 2
@@ -206,13 +316,14 @@ def compact(value) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def upload_note_version(token, note_id, note_obj, recordings, revision, root_ms,
-                        base_version_id=None, asset_bytes=None):
-    """按真实材料协议建立版本：begin → 分片 PUT → complete。
+def build_note_version(note_id, note_obj, recordings, revision, root_ms,
+                       base_version_id=None, asset_bytes=None, version_id=None):
+    """按真实材料协议组包，返回可原样重投的冻结包。
 
-    返回 (status, payload, failed_path)。失败时 failed_path 标识出问题的文件。
+    冻结包包含 versionId、inputJson、manifestJson 与逐文件字节；同一包再次 publish
+    就是「同一冻结版本补传/续传」，可用来区分内容保存与上传受理时钟。
     """
-    version_id = uuid.uuid4()
+    version_id = version_id or uuid.uuid4()
     note_text = compact(note_obj)
     recording_texts = [compact(item) for item in recordings]
     input_json = ('{"schemaVersion":1,"id":"' + str(version_id)
@@ -282,19 +393,36 @@ def upload_note_version(token, note_id, note_obj, recordings, revision, root_ms,
         "inputSha256": sha256_hex(input_json.encode()),
         "files": all_files,
     }
-    status, payload = call("POST", "/api/v1/native-notes/versions", token=token, body={
+    return {
         "versionId": str(version_id),
         "noteId": str(note_id),
         "baseVersionId": str(base_version_id) if base_version_id else None,
         "inputJson": input_json,
         "manifestJson": compact(manifest),
+        "fileBytes": file_bytes,
+    }
+
+
+def publish_note_version(token, package):
+    """把冻结包走真实入口：begin → 分片 PUT → complete。
+
+    同一包重投时 versionId/inputJson/manifestJson 与字节都不变，服务端按幂等补传处理。
+    返回 (status, payload, failed_path)。失败时 failed_path 标识出问题的文件。
+    """
+    version_id = package["versionId"]
+    status, payload = call("POST", "/api/v1/native-notes/versions", token=token, body={
+        "versionId": version_id,
+        "noteId": package["noteId"],
+        "baseVersionId": package["baseVersionId"],
+        "inputJson": package["inputJson"],
+        "manifestJson": package["manifestJson"],
         "storageConsent": True,
     })
     if status != 200:
         return status, payload, "<begin>"
     upload = data_of(payload) or {}
     for item in upload.get("files") or []:
-        raw = file_bytes[item["path"]]
+        raw = package["fileBytes"][item["path"]]
         for part in range(int(item["partCount"])):
             piece = raw[part * NOTE_PART_SIZE:(part + 1) * NOTE_PART_SIZE]
             part_status, part_payload, _ = call_full(
@@ -309,8 +437,19 @@ def upload_note_version(token, note_id, note_obj, recordings, revision, root_ms,
     return status, payload, None if status == 200 else "<complete>"
 
 
-def list_notes(token, limit=50):
-    status, payload = call("GET", f"/api/v1/native-notes?offset=0&limit={limit}", token=token)
+def upload_note_version(token, note_id, note_obj, recordings, revision, root_ms,
+                        base_version_id=None, asset_bytes=None):
+    """按真实材料协议建立版本：begin → 分片 PUT → complete。"""
+    return publish_note_version(token, build_note_version(
+        note_id, note_obj, recordings, revision, root_ms,
+        base_version_id=base_version_id, asset_bytes=asset_bytes))
+
+
+def list_notes(token, limit=50, sort=None):
+    query = f"/api/v1/native-notes?offset=0&limit={limit}"
+    if sort:
+        query += f"&sort={urllib.parse.quote(sort)}"
+    status, payload = call("GET", query, token=token)
     return status, data_of(payload) or {}
 
 
@@ -337,6 +476,68 @@ def titles_of(items):
 
 def by_note(items, note_id):
     return next((item for item in items or [] if item.get("noteId") == str(note_id)), None)
+
+
+def list_row_for(token, note_id, sort=None):
+    status, page = list_notes(token, sort=sort)
+    return status, by_note(page.get("items"), note_id)
+
+
+def search_row_for(token, query, note_id, sort="recent_edited"):
+    status, result, _ = search_notes(token, query, sort=sort)
+    return status, next((item for item in result.get("items") or []
+                         if item.get("id") == str(note_id)), None)
+
+
+def clock_snapshot(token, note_id, query):
+    """从真实列表（两种排序）与全文搜索读回同一篇的创建/编辑时间。"""
+    snapshot = {"list": {}, "search": {}}
+    for order in ("recent_edited", "recent_created"):
+        status, row = list_row_for(token, note_id, sort=order)
+        snapshot["list"][order] = {
+            "status": status,
+            "noteId": (row or {}).get("noteId"),
+            "title": (row or {}).get("title"),
+            "createdAt": (row or {}).get("createdAt"),
+            "lastModifiedAt": (row or {}).get("lastModifiedAt"),
+            "currentVersionId": (row or {}).get("currentVersionId"),
+        }
+    status, row = search_row_for(token, query, note_id, sort="recent_edited")
+    snapshot["search"] = {
+        "status": status,
+        "query": query,
+        "noteId": (row or {}).get("id"),
+        "createdAt": (row or {}).get("createdAt"),
+        "updatedAt": (row or {}).get("updatedAt"),
+        "sortKey": (row or {}).get("sortKey"),
+    }
+    return snapshot
+
+
+def check_clock(label, snapshot, expected_edit_ms, expected_created_ms):
+    """编辑时间必须等于可信内容保存时钟（或按 e139 为 null=未知），创建时间保持原值。"""
+    edited = snapshot["list"]["recent_edited"]
+    created_order = snapshot["list"]["recent_created"]
+    searched = snapshot["search"]
+
+    def matches(value, expected):
+        return value is None if expected is None else same_instant(value, expected)
+
+    ok = (edited["status"] == 200 and created_order["status"] == 200
+          and searched["status"] == 200
+          and edited["noteId"] == created_order["noteId"] == searched["noteId"]
+          and matches(edited["lastModifiedAt"], expected_edit_ms)
+          and matches(searched["updatedAt"], expected_edit_ms)
+          and same_instant(edited["createdAt"], expected_created_ms)
+          and same_instant(created_order["createdAt"], expected_created_ms))
+    check(label, ok, compact(snapshot))
+    EVIDENCE.setdefault("editTime", []).append({
+        "label": label,
+        "expectedEditTime": None if expected_edit_ms is None else iso_utc(expected_edit_ms),
+        "expectedCreatedAt": iso_utc(expected_created_ms),
+        "snapshot": snapshot,
+    })
+    return ok
 
 
 def emit_seed(facts):
@@ -441,12 +642,16 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
 
     created_ms = utc_ms(2026, 10, 1, 0, 0)
     edited_ms = utc_ms(2026, 11, 3, 2, 0)
+    # e139：11-20 首次把新录音保存到本篇，用保存时刻；上传受理另取更晚的互异时刻。
     upload_ms = utc_ms(2026, 11, 20, 0, 0)
+    upload_accept_ms = utc_ms(2026, 11, 20, 4, 0)
     record_ms = utc_ms(2026, 11, 21, 0, 0)
     material_created_ms = utc_ms(2026, 10, 30, 1, 30)
     material_ms = utc_ms(2026, 11, 10, 0, 0)
 
-    # N1：正文含「梯度」「学习率」；创建 10-01，正文编辑 11-03，之后仅上传录音 11-20。
+    # N1：正文含「梯度」「学习率」；创建 10-01，正文编辑 11-03（e139 第 1 段），
+    #     11-20 首次把两段新录音保存到本篇材料列表（e139 第 2 段，推进到最后编辑），
+    #     随后在更晚时刻补传同一冻结版本、处理（各用任务时间，不再改写编辑时间）。
     n1 = uuid.uuid4()
     block_a, block_b = str(uuid.uuid4()), str(uuid.uuid4())
     blocks_v1 = [
@@ -458,17 +663,22 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         {"id": block_b, "kind": "markdown", "text": "第二块：学习率调度，复习梯度"},
     ]
     n1_v1 = {"schemaVersion": 1, "id": str(n1), "revision": 1, "title": "甲·正文定位",
-             "createdAtMillis": created_ms, "blocks": blocks_v1}
-    status, payload, failed = upload_note_version(admin_token, n1, n1_v1, [], 1, created_ms)
+             "createdAtMillis": created_ms, "updatedAtMillis": created_ms,
+             "blocks": blocks_v1}
+    init_pkg = build_note_version(n1, n1_v1, [], 1, created_ms)
+    status, payload, failed = publish_note_version(admin_token, init_pkg)
     v1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
     check("甲·正文定位 创建版本成功", status == 200 and bool(v1),
           f"status={status} failed={failed} {brief(payload)[:200]}")
-    n1_v2 = dict(n1_v1, revision=2, blocks=blocks_v2)
-    status, payload, failed = upload_note_version(
-        admin_token, n1, n1_v2, [], 2, edited_ms, base_version_id=v1)
+    n1_v2 = dict(n1_v1, revision=2, updatedAtMillis=edited_ms, blocks=blocks_v2)
+    edit_pkg = build_note_version(n1, n1_v2, [], 2, edited_ms, base_version_id=v1)
+    status, payload, failed = publish_note_version(admin_token, edit_pkg)
     v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
     check("甲·正文定位 正文编辑版本成功", status == 200 and bool(v2),
           f"status={status} failed={failed} {brief(payload)[:200]}")
+    if v2:
+        check_clock("e139① 正文 11-03 保存 → 列表/搜索读回编辑时间 11-03",
+                    clock_snapshot(admin_token, n1, "梯度"), edited_ms, created_ms)
 
     rec_a, rec_b = str(uuid.uuid4()), str(uuid.uuid4())
     recordings_65 = [
@@ -481,11 +691,23 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
          "chunks": [{"segment": 1, "index": 1, "samples": 20 * 60 * AUDIO_SAMPLE_RATE,
                      "format": "wav", "mimeType": "audio/wav"}]},
     ]
-    status, payload, failed = upload_note_version(
-        admin_token, n1, n1_v2, recordings_65, 2, upload_ms, base_version_id=v2)
+    first_material_note = dict(n1_v2, updatedAtMillis=upload_ms)
+    first_material_pkg = build_note_version(
+        n1, first_material_note, recordings_65, 3, upload_accept_ms, base_version_id=v2)
+    status, payload, failed = publish_note_version(admin_token, first_material_pkg)
     v3 = (data_of(payload) or {}).get("versionId") if status == 200 else None
-    check("甲·正文定位 仅上传录音版本成功", status == 200 and bool(v3),
+    check("甲·正文定位 11-20 首次保存两段录音版本成功", status == 200 and bool(v3),
           f"status={status} failed={failed} {brief(payload)[:200]}")
+
+    if v3:
+        check_clock("e139② 11-20 首次保存材料 → 编辑时间推进到 11-20（受理 11-20 04:00 不参与）",
+                    clock_snapshot(admin_token, n1, "梯度"), upload_ms, created_ms)
+        # 同一冻结版本补传：包与字节完全不变，只再走一次真实入口（幂等补传）。
+        status, payload, failed = publish_note_version(admin_token, first_material_pkg)
+        check("甲·正文定位 同一冻结版本补传成功（幂等）", status == 200 and failed is None,
+              f"status={status} failed={failed} {brief(payload)[:200]}")
+        check_clock("e139③ 同一冻结版本补传 → 编辑时间仍为 11-20",
+                    clock_snapshot(admin_token, n1, "梯度"), upload_ms, created_ms)
 
     status, page = list_notes(admin_token)
     item = by_note(page.get("items"), n1)
@@ -501,26 +723,34 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         check("A02-02 创建时间取笔记创建时间（非上传时间）",
               same_instant(item.get("createdAt"), created_ms),
               f"createdAt={item.get('createdAt')} 期望 {iso_utc(created_ms)}")
-        if same_instant(item.get("lastModifiedAt"), edited_ms):
-            check("A02-02 最后编辑取正文编辑时间（仅上传录音不推进）", True)
-        else:
-            gap("A02-02 最后编辑应为正文编辑时间，只上传录音不得推进",
-                iso_utc(edited_ms),
-                f"lastModifiedAt={item.get('lastModifiedAt')}；"
-                f"上传版本时间={iso_utc(upload_ms)}")
+        check("A02-02 最后编辑取最近一次用户内容保存（11-20 首次材料保存）",
+              same_instant(item.get("lastModifiedAt"), upload_ms),
+              f"lastModifiedAt={item.get('lastModifiedAt')} "
+              f"期望 {iso_utc(upload_ms)}（受理 {iso_utc(upload_accept_ms)} 不得参与）")
+        check("旧缺口【只上传录音不得推进】已关闭：上传受理时间未进入编辑时间",
+              not same_instant(item.get("lastModifiedAt"), upload_accept_ms),
+              f"lastModifiedAt={item.get('lastModifiedAt')} 受理={iso_utc(upload_accept_ms)}")
         EVIDENCE["notes"]["n1"] = {
-            "noteId": str(n1), "editedVersionId": v2, "uploadOnlyVersionId": v3,
+            "noteId": str(n1), "editedVersionId": v2,
+            # 兼容旧字段名：v3 是「11-20 首次把新录音保存到本篇材料列表」的版本，
+            # 不是同版本补传；补传复用同一冻结包、不产生新版本。
+            "uploadOnlyVersionId": v3, "firstMaterialVersionId": v3,
             "recordingIds": [rec_a, rec_b],
             "createdAt": item.get("createdAt"),
             "lastModifiedAt": item.get("lastModifiedAt"),
+            "firstMaterialSavedAt": iso_utc(upload_ms),
+            "uploadAcceptedAt": iso_utc(upload_accept_ms),
             "audio": audio,
         }
         seed["notes"]["jia_body"] = {
             "title": "甲·正文定位", "account": "jia", "noteId": str(n1),
             "createdVersionId": v1, "editedVersionId": v2, "uploadOnlyVersionId": v3,
+            "firstMaterialVersionId": v3,
             "recordingIds": [rec_a, rec_b],
             "blockIds": [block_a, block_b],
             "createdAt": iso_utc(created_ms), "bodyEditedAt": iso_utc(edited_ms),
+            "firstMaterialSavedAt": iso_utc(upload_ms),
+            "uploadAcceptedAt": iso_utc(upload_accept_ms),
             "recordingIdentity": "两段录音：45 分钟 + 20 分钟 = 65 分钟（16 kHz，43,200,000 + 19,200,000 = 62,400,000 samples）",
         }
 
@@ -540,11 +770,26 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
                   "format": "wav", "mimeType": "audio/wav"}]},
             recordings_65[1],
         ]
-        status, payload, failed = upload_note_version(
-            admin_token, n1, n1_v2, recordings_70, 2, record_ms, base_version_id=v3)
+        # 恢复录音继续写入：e139 只规定了「首次保存新录音」和「后续组包/补传/转写/整理」，
+        # 未规定同一录音续录段是否算新的内容保存，故只取证不判硬条件。
+        resumed_pkg = build_note_version(
+            n1, dict(first_material_note, updatedAtMillis=record_ms), recordings_70, 4,
+            record_ms, base_version_id=v3)
+        status, payload, failed = publish_note_version(admin_token, resumed_pkg)
         v4 = (data_of(payload) or {}).get("versionId") if status == 200 else None
         check("A02-03 恢复后新增 5 分钟版本成功", status == 200 and bool(v4),
               f"status={status} failed={failed} {brief(payload)[:200]}")
+        if v4:
+            resumed_clock = clock_snapshot(admin_token, n1, "梯度")
+            EVIDENCE.setdefault("editTime", []).append({
+                "label": "e139④ 恢复录音新增内容后的读回（e139 未单列，不判硬条件）",
+                "contentSaveCandidate": iso_utc(record_ms),
+                "snapshot": resumed_clock,
+            })
+            not_run("e139④ 同一录音恢复后的编辑时钟",
+                    "e139 只定义首次保存新录音推进、后续组包/补传/转写/整理保持；"
+                    f"续录新增音频是否算内容保存未单列，实测 lastModifiedAt="
+                    f"{resumed_clock['list']['recent_edited']['lastModifiedAt']}")
         status, page3 = list_notes(admin_token)
         resumed = by_note(page3.get("items"), n1) or {}
         check("A02-03 恢复后累计 70 分钟且不叠加历史版本",
@@ -553,48 +798,150 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         seed["notes"]["jia_body"]["resumedVersionId"] = v4
         seed["notes"]["jia_body"]["resumedDurationMilliseconds"] = 70 * 60 * 1000
 
-    # N2：材料整理来源（总结/概览/标签），创建 10-30，仅整理版本 11-10。
+    # N2：e139 第 3 段：创建 10-30，11-03 正文保存，11-20 首次保存照片（推进），
+    #     11-22 补传同一冻结版本与 11-23 仅整理（各用任务时间，不推进）。
+    #     照片在本篇由正文 photo 块绑定，所以首次保存照片就是一次正文插卡保存。
     n2 = uuid.uuid4()
+    n2_created_ms = material_created_ms
+    n2_body_ms = edited_ms
+    n2_photo_ms = utc_ms(2026, 11, 20, 3, 0)
+    n2_photo_accept_ms = utc_ms(2026, 11, 20, 7, 0)
+    n2_material_ms = utc_ms(2026, 11, 23, 0, 0)
+    n2_photo_id, n2_photo_asset = str(uuid.uuid4()), str(uuid.uuid4())
+    n2_mark = {"id": str(uuid.uuid4()), "kind": "markdown", "text": "材料整理说明"}
     n2_note = {
         "schemaVersion": 1, "id": str(n2), "revision": 1, "title": "甲·材料定位",
-        "createdAtMillis": material_created_ms,
-        "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown", "text": "材料整理说明"}],
+        "createdAtMillis": n2_created_ms, "updatedAtMillis": n2_created_ms,
+        "blocks": [n2_mark],
         "summary": "材料总结：梯度裁剪参数（总结词Q4）",
         "overview": "概览：梯度概览（概览词Q5）",
         "tags": ["梯度", "标签词Q6"],
     }
-    status, payload, failed = upload_note_version(
-        admin_token, n2, n2_note, [], 1, material_created_ms)
+    n2_init_pkg = build_note_version(n2, n2_note, [], 1, n2_created_ms)
+    status, payload, failed = publish_note_version(admin_token, n2_init_pkg)
     n2_v1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
     check("甲·材料定位 创建版本成功", status == 200 and bool(n2_v1),
           f"status={status} failed={failed} {brief(payload)[:200]}")
-    status, payload, failed = upload_note_version(
-        admin_token, n2, n2_note, [], 1, material_ms, base_version_id=n2_v1)
-    n2_v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
-    check("甲·材料定位 仅整理版本成功（正文未改）", status == 200 and bool(n2_v2),
+    n2_body = dict(n2_note, revision=2, updatedAtMillis=n2_body_ms)
+    n2_body_pkg = build_note_version(n2, n2_body, [], 2, n2_body_ms, base_version_id=n2_v1)
+    status, payload, failed = publish_note_version(admin_token, n2_body_pkg)
+    n2_body_version = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·材料定位 11-03 正文保存版本成功", status == 200 and bool(n2_body_version),
           f"status={status} failed={failed} {brief(payload)[:200]}")
+
+    n2_photo_block = {"id": n2_photo_id, "kind": "photo", "assetId": n2_photo_asset,
+                      "mimeType": "image/png", "sha256": sha256_hex(PNG_1X1)}
+    n2_photo_path = f"assets/{n2_photo_asset}.png"
+    n2_with_photo = dict(n2_body, revision=3, updatedAtMillis=n2_photo_ms,
+                         blocks=[n2_mark, n2_photo_block])
+    n2_photo_pkg = build_note_version(
+        n2, n2_with_photo, [], 3, n2_photo_accept_ms,
+        base_version_id=n2_body_version, asset_bytes={n2_photo_path: PNG_1X1})
+    status, payload, failed = publish_note_version(admin_token, n2_photo_pkg)
+    n2_v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·材料定位 11-20 首次保存照片版本成功", status == 200 and bool(n2_v2),
+          f"status={status} failed={failed} {brief(payload)[:200]}")
+    if n2_v2:
+        check_clock("e139② 11-20 首次保存照片 → 编辑时间推进到 11-20",
+                    clock_snapshot(admin_token, n2, "梯度"), n2_photo_ms, n2_created_ms)
+        # 同一冻结版本补传：11-22 更晚受理，包与字节不变。
+        status, payload, failed = publish_note_version(admin_token, n2_photo_pkg)
+        check("甲·材料定位 同一冻结照片版本补传成功（幂等）", status == 200 and failed is None,
+              f"status={status} failed={failed} {brief(payload)[:200]}")
+
+    n2_organize = dict(n2_with_photo, revision=4, updatedAtMillis=n2_photo_ms)
+    n2_organize_pkg = build_note_version(
+        n2, n2_organize, [], 4, n2_material_ms,
+        base_version_id=n2_v2,
+        asset_bytes={n2_photo_path: PNG_1X1})
+    status, payload, failed = publish_note_version(admin_token, n2_organize_pkg)
+    n2_v3 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("甲·材料定位 11-23 仅整理版本成功（正文未改）", status == 200 and bool(n2_v3),
+          f"status={status} failed={failed} {brief(payload)[:200]}")
+    if n2_v3:
+        check_clock("e139③ 同版本补传后 11-23 仅整理 → 编辑时间仍为 11-20",
+                    clock_snapshot(admin_token, n2, "梯度"), n2_photo_ms, n2_created_ms)
+
+    # e139 第 3 段：整理/转写完成后保留最近一次内容编辑时间。这里打真实处理入口
+    # （GET 状态 → POST /processing/start），按实际响应读回；隔离 API 未配置 AI 模型
+    # 上游时无法到达 Completed，只把入口与已到达状态如实记录，不伪造完成。
+    processing_entry = {"noteId": str(n2), "versionId": n2_v3}
+    if n2_v3:
+        read_status, read_state = call(
+            "GET", f"/api/v1/native-notes/processing?noteId={n2}&versionId={n2_v3}",
+            token=admin_token)
+        start_status, start_state = call(
+            "POST", "/api/v1/native-notes/processing/start", token=admin_token,
+            body={"noteId": str(n2), "versionId": n2_v3})
+        first_state = (data_of(start_state) or {}).get("state")
+        final_status, final_state = start_status, first_state
+        if start_status == 200 and first_state in ("Processing", "PendingProcessing"):
+            for _ in range(5):
+                time.sleep(2)
+                final_status, final_payload = call(
+                    "GET",
+                    f"/api/v1/native-notes/processing?noteId={n2}&versionId={n2_v3}",
+                    token=admin_token)
+                final_state = (data_of(final_payload) or {}).get("state")
+                if final_state not in ("Processing", "PendingProcessing"):
+                    break
+        processing_clock = clock_snapshot(admin_token, n2, "梯度")
+        check("e139⑤ 真实处理入口发起后编辑时间仍为 11-20（处理时钟不进入列表/搜索）",
+              read_status == 200
+              and same_instant(processing_clock["list"]["recent_edited"]["lastModifiedAt"],
+                               n2_photo_ms)
+              and same_instant(processing_clock["search"]["updatedAt"], n2_photo_ms),
+              f"GET={read_status} POST={start_status} final={final_state} "
+              f"{brief(start_state, 240)}")
+        processing_entry.update({
+            "statusRead": read_status, "statusBefore": (data_of(read_state) or {}).get("state"),
+            "startStatus": start_status, "startState": first_state,
+            "pollStatus": final_status, "finalState": final_state,
+            "clockAfterStart": processing_clock,
+        })
+        if final_state != "Completed":
+            not_run("e139⑤ 处理到达 Completed 后的编辑时钟",
+                    "真实处理入口已调用并读回（POST /api/v1/native-notes/processing/start → "
+                    f"{start_status}，最终 state={final_state}）；隔离 API 未配置 AI 模型上游，"
+                    "无法在本 job 到达 Completed。完成态时钟由 "
+                    "tests/Pim.UnitTests/Notes/NoteProcessingTests.cs 的合成上游用例覆盖。")
+
+    # 隔离 API 的照片材料由正文 photo 块绑定；不经正文、直接进材料列表的客户端形状
+    # 不在本服务的 HTTP 契约里，单列为未验证，交 Web/Windows 原岗核各自入口。
+    not_run("e139② 照片首次进入材料列表的客户端实际包形状",
+            "本隔离服务只接受正文 photo 块绑定的照片材料；本次按正文插卡（同属 e139 "
+            "用户保存内容）取证。客户端不经正文直接保存照片到材料列表的实际包形状需由 "
+            "Web/Windows 原岗在各自真实入口核对。")
 
     status, page4 = list_notes(admin_token)
     n2_item = by_note(page4.get("items"), n2) or {}
-    if same_instant(n2_item.get("lastModifiedAt"), material_created_ms):
-        check("A02-02 仅整理不推进最后编辑", True)
-    else:
-        gap("A02-02 仅整理不应推进最后编辑",
-            iso_utc(material_created_ms),
-            f"lastModifiedAt={n2_item.get('lastModifiedAt')}；整理版本时间={iso_utc(material_ms)}")
+    check("A02-02 仅整理不推进最后编辑", same_instant(n2_item.get("lastModifiedAt"), n2_photo_ms),
+          f"lastModifiedAt={n2_item.get('lastModifiedAt')} 期望 {iso_utc(n2_photo_ms)}"
+          f"（整理包根 {iso_utc(n2_material_ms)} 不得参与）")
     EVIDENCE["notes"]["n2"] = {
-        "noteId": str(n2), "materialVersionId": n2_v2,
+        "noteId": str(n2), "bodyVersionId": n2_body_version,
+        "photoVersionId": n2_v2, "materialVersionId": n2_v3,
         "createdAt": n2_item.get("createdAt"),
         "lastModifiedAt": n2_item.get("lastModifiedAt"),
+        "bodySavedAt": iso_utc(n2_body_ms),
+        "firstPhotoSavedAt": iso_utc(n2_photo_ms),
+        "photoAcceptedAt": iso_utc(n2_photo_accept_ms),
+        "organizePackageRoot": iso_utc(n2_material_ms),
+        "processingEntry": processing_entry,
         "audio": n2_item.get("audio"),
         "fields": {"summary": n2_note["summary"], "overview": n2_note["overview"],
                    "tags": n2_note["tags"]},
     }
     seed["notes"]["jia_material"] = {
         "title": "甲·材料定位", "account": "jia", "noteId": str(n2),
-        "createdVersionId": n2_v1, "materialVersionId": n2_v2,
+        "createdVersionId": n2_v1, "bodyVersionId": n2_body_version,
+        "photoVersionId": n2_v2, "materialVersionId": n2_v3,
+        "photoBlockId": n2_photo_id, "photoAssetId": n2_photo_asset,
         "createdAt": iso_utc(material_created_ms),
-        "materialOnlyAt": iso_utc(material_ms),
+        "bodySavedAt": iso_utc(n2_body_ms),
+        "firstPhotoSavedAt": iso_utc(n2_photo_ms),
+        "photoAcceptedAt": iso_utc(n2_photo_accept_ms),
+        "materialOnlyAt": iso_utc(n2_material_ms),
         "fields": {"summary": n2_note["summary"], "overview": n2_note["overview"],
                    "tags": n2_note["tags"]},
     }
@@ -742,6 +1089,31 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
               key: (note.get("readBack") or {}).get("currentVersionId")
               for key, note in seed["notes"].items() if note.get("noteId")}))
 
+    # 旧 run 46539997006 唯一硬失败的回归守门：乙的私有笔记必须用乙的令牌读回，
+    # 且甲的列表不能出现它；任何一侧再次用错账号都会在这里变红。
+    yi_note_id = seed["notes"]["yi_private"]["noteId"]
+    yi_status, yi_page = list_notes(yi_token)
+    yi_rows = {row.get("noteId") for row in yi_page.get("items") or []}
+    jia_status, jia_page = list_notes(admin_token)
+    jia_rows = {row.get("noteId") for row in jia_page.get("items") or []}
+    detail_status, yi_detail = call(
+        "GET", f"/api/v1/native-notes/{yi_note_id}/current", token=yi_token)
+    check("旧硬失败回归：乙私有笔记按乙令牌读回列表与 /current",
+          yi_status == 200 and yi_note_id in yi_rows
+          and detail_status == 200
+          and (data_of(yi_detail) or {}).get("upload", {}).get("noteId") == yi_note_id,
+          f"yiList={yi_status} has={yi_note_id in yi_rows} detail={detail_status}")
+    check("账号隔离：甲的列表不含乙的私有笔记",
+          jia_status == 200 and yi_note_id not in jia_rows,
+          f"jiaList={jia_status} leaked={yi_note_id in jia_rows}")
+    EVIDENCE["isolation"] = {
+        "yiPrivateNoteId": yi_note_id,
+        "yiListStatus": yi_status, "yiListHasNote": yi_note_id in yi_rows,
+        "yiDetailStatus": detail_status,
+        "jiaListStatus": jia_status, "jiaListLeaksYiNote": yi_note_id in jia_rows,
+        "sourceRunHardFailure": TRIAGE["hardFailure"],
+    }
+
     if seed_only:
         emit_seed(seed)
         EVIDENCE["notes"] = seed["notes"]
@@ -851,7 +1223,7 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
           and created_order.index("甲·材料定位") < created_order.index("甲·正文定位"),
           f"order={created_order}")
     status, result, _ = search_notes(admin_token, "梯度", sort="recent_edited")
-    edited_order = titles_of(result.get("items"))
+    gradient_edited_status = status
 
     # 同一时点：先读列表，再连读两种排序，之后才做冲突版本写入。
     # 这样列表与两排序对的是同一批版本，可逐行比 createdAt/updatedAt。
@@ -889,15 +1261,136 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
             ],
         }
     EVIDENCE["search"].append(sort_evidence)
-    if (status == 200 and edited_order != created_order
-            and "甲·正文定位" in edited_order and "甲·材料定位" in edited_order
-            and edited_order.index("甲·正文定位") < edited_order.index("甲·材料定位")):
-        check("A04-03 最近编辑与最近创建给出不同顺序", True)
-    else:
-        gap("A04-03 最近编辑排序应按正文最后编辑时间",
-            "甲·正文定位（11-03）在甲·材料定位（10-30）之前，且与最近创建顺序不同",
-            f"recent_edited={edited_order}；recent_created={created_order}；"
-            "NoteSearchProvider 的 updatedAt 取材料版本上传时间")
+    # e139 混排三篇（同一查询）：甲一 9-1 建/9-18 改；甲二 9-14 建/编辑未知；
+    # 甲三 9-5 建/9-12 改/9-20 仅补传同一冻结版本。最近编辑应为甲一、甲二、甲三，
+    # 最近创建应为甲二、甲三、甲一；甲二读回必须是 null（「编辑时间未知」），
+    # 且重开再次读回仍能辨认未知，不能把排序回落值写回。
+    trio = {}
+    trio_specs = [
+        ("甲一", utc_ms(2026, 9, 1), utc_ms(2026, 9, 18), utc_ms(2026, 9, 18)),
+        ("甲二", utc_ms(2026, 9, 14), None, utc_ms(2026, 9, 14)),
+        ("甲三", utc_ms(2026, 9, 5), utc_ms(2026, 9, 12), utc_ms(2026, 9, 12)),
+    ]
+    for title, created, edited, root in trio_specs:
+        trio_id = uuid.uuid4()
+        note = {"schemaVersion": 1, "id": str(trio_id), "revision": 1,
+                "title": f"混排·{title}", "createdAtMillis": created,
+                "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                            "text": f"混排词 {title}"}]}
+        if edited is not None:
+            note["updatedAtMillis"] = edited
+        status, payload, failed = upload_note_version(admin_token, trio_id, note, [], 1, root)
+        trio[title] = {
+            "noteId": str(trio_id),
+            "versionId": (data_of(payload) or {}).get("versionId") if status == 200 else None,
+            "status": status, "createdMillis": created, "editedMillis": edited,
+            "rootMillis": root,
+        }
+        check(f"混排·{title} 创建成功", status == 200 and bool(trio[title]["versionId"]),
+              f"status={status} failed={failed} {brief(payload)[:160]}")
+    latest = trio["甲三"]
+    repackaged = dict({"schemaVersion": 1, "id": latest["noteId"], "revision": 2,
+                       "title": "混排·甲三", "createdAtMillis": latest["createdMillis"],
+                       "updatedAtMillis": latest["editedMillis"],
+                       "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                                   "text": "混排词 甲三"}]})
+    status, payload, failed = upload_note_version(
+        admin_token, uuid.UUID(latest["noteId"]), repackaged, [], 2, utc_ms(2026, 9, 20),
+        base_version_id=latest["versionId"])
+    trio["甲三"]["repackageVersionId"] = (
+        (data_of(payload) or {}).get("versionId") if status == 200 else None)
+    check("混排·甲三 仅补传同一冻结版本（9-20）成功",
+          status == 200 and bool(trio["甲三"]["repackageVersionId"]),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+
+    def order_ids(items):
+        return [item.get("id") for item in items or []]
+
+    list_status_edited, list_page_edited = list_notes(admin_token, sort="recent_edited")
+    list_status_created, list_page_created = list_notes(admin_token, sort="recent_created")
+    expected_edited = [trio["甲一"]["noteId"], trio["甲二"]["noteId"], trio["甲三"]["noteId"]]
+    expected_created = [trio["甲二"]["noteId"], trio["甲三"]["noteId"], trio["甲一"]["noteId"]]
+    list_edited_order = [row.get("noteId") for row in list_page_edited.get("items") or []
+                         if row.get("noteId") in expected_edited]
+    list_created_order = [row.get("noteId") for row in list_page_created.get("items") or []
+                          if row.get("noteId") in expected_created]
+    search_status_edited, search_result_edited, _ = search_notes(
+        admin_token, "混排词", sort="recent_edited")
+    search_status_created, search_result_created, _ = search_notes(
+        admin_token, "混排词", sort="recent_created")
+    search_edited_order = order_ids(search_result_edited.get("items"))
+    search_created_order = order_ids(search_result_created.get("items"))
+    check("e139 混排：列表最近编辑序 甲一→甲二（未知按创建）→甲三",
+          list_status_edited == 200 and list_edited_order == expected_edited,
+          f"order={list_edited_order} expected={expected_edited}")
+    check("e139 混排：列表最近创建序 甲二→甲三→甲一",
+          list_status_created == 200 and list_created_order == expected_created,
+          f"order={list_created_order} expected={expected_created}")
+    check("e139 混排：搜索最近编辑序 甲一→甲二→甲三（与列表同一判据）",
+          search_status_edited == 200 and search_edited_order == expected_edited,
+          f"order={search_edited_order} expected={expected_edited}")
+    check("e139 混排：搜索最近创建序 甲二→甲三→甲一（与列表同一判据）",
+          search_status_created == 200 and search_created_order == expected_created,
+          f"order={search_created_order} expected={expected_created}")
+    jia_er_row = next((item for item in search_result_edited.get("items") or []
+                       if item.get("id") == trio["甲二"]["noteId"]), None)
+    # 排序键写的是实际参与比较的值：甲二没有编辑时钟，主键回落创建时间；
+    # 读回本身仍是 null（未知），不能把回落值当成编辑时间持久化。
+    jia_er_sort_parts = (jia_er_row or {}).get("sortKey", "").split("|")
+    check("e139 混排：甲二编辑未知读回 null，排序键按创建时间回落而非伪造时间",
+          jia_er_row is not None and jia_er_row.get("updatedAt") is None
+          and len(jia_er_sort_parts) >= 2
+          and all(same_instant(part, trio["甲二"]["createdMillis"])
+                  for part in jia_er_sort_parts[:2]),
+          compact(jia_er_row))
+    # 重开/二次读回：未知仍是 null，没有被排序回落值写回。
+    again_status, again_page = list_notes(admin_token, sort="recent_edited")
+    again_row = next((row for row in again_page.get("items") or []
+                      if row.get("noteId") == trio["甲二"]["noteId"]), None)
+    again_search_status, again_search, _ = search_notes(
+        admin_token, "混排词", sort="recent_edited")
+    again_search_row = next((item for item in again_search.get("items") or []
+                             if item.get("id") == trio["甲二"]["noteId"]), None)
+    check("e139 混排：重开读回后甲二编辑未知仍为 null",
+          again_status == 200 and again_search_status == 200
+          and (again_row or {}).get("lastModifiedAt") is None
+          and (again_search_row or {}).get("updatedAt") is None,
+          f"list={compact(again_row)} search={compact(again_search_row)}")
+    EVIDENCE["mixedEditOrder"] = {
+        "query": "混排词",
+        "notes": trio,
+        "list": {
+            "recent_edited": {"status": list_status_edited,
+                              "order": list_edited_order, "expected": expected_edited},
+            "recent_created": {"status": list_status_created,
+                               "order": list_created_order, "expected": expected_created},
+        },
+        "search": {
+            "recent_edited": {"status": search_status_edited,
+                              "order": search_edited_order, "expected": expected_edited},
+            "recent_created": {"status": search_status_created,
+                               "order": search_created_order, "expected": expected_created},
+        },
+        "unknownEditNote": {"title": "混排·甲二", "searchRow": jia_er_row,
+                            "reopenListRow": again_row,
+                            "reopenSearchRow": again_search_row},
+    }
+    # 材料篇的最新包根是 11-23 仅整理；最近编辑排序键必须是 11-20 03:00 的内容保存时钟，
+    # 而不是整理/受理时刻。这里读排序键本身，避免把「排在谁前面」建立在未定义的续录语义上。
+    status, gradient_edited_result, _ = search_notes(
+        admin_token, "梯度", sort="recent_edited")
+    gradient_material_row = next(
+        (item for item in gradient_edited_result.get("items") or []
+         if item.get("id") == str(n2)), None)
+    material_sort_parts = (gradient_material_row or {}).get("sortKey", "").split("|")
+    check("A04-03 最近编辑排序键取 11-20 03:00 内容保存时钟，不取 11-23 整理包根",
+          gradient_edited_status == 200 and status == 200
+          and gradient_material_row is not None
+          and material_sort_parts
+          and same_instant(material_sort_parts[0], n2_photo_ms)
+          and n2_photo_ms != n2_material_ms,
+          f"sortKey={(gradient_material_row or {}).get('sortKey')} "
+          f"expected={iso_utc(n2_photo_ms)} organizeRoot={iso_utc(n2_material_ms)}")
     status, result, _ = search_notes(admin_token, "梯度")
     check("A04-03 默认排序为相关程度",
           status == 200 and result.get("sort") == "relevance",
@@ -1131,13 +1624,11 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
     })
     EVIDENCE["legacyChain"] = {
         "noteId": str(n7), "query": "旧格式",
-        "readMetadata": "NoteMaterialUploadStore.ReadMetadata 只读根 createdAtMillis，"
-                        "不读 note.updatedAtMillis（src/Pim.Infrastructure/Notes/"
-                        "NoteMaterialUploadStore.cs:1086）",
-        "versionCreatedAtSource": "ListSearchSourcesAsync 传入的 CreatedAt 是材料版本上传的"
-                                  "服务端时钟时间 StoredVersion.CreatedAt"
-                                  "（NoteMaterialUploadStore.cs:83-85、:205-206），"
-                                  "不是根 createdAtMillis，也不是正文编辑时间",
+        "readMetadata": "NoteMaterialUploadStore.ReadMetadata 把 note.updatedAtMillis 作为"
+                        "候选内容保存时钟，并过滤越界/不可信值；revision>=1 的首传若无候选"
+                        "则编辑未知，不再回落到根 createdAtMillis。",
+        "versionCreatedAtSource": "StoredVersion.CreatedAt 是材料版本的服务端受理时刻，只用于"
+                                  "候选容忍窗与账本元数据，不进入 lastModifiedAt/updatedAt。",
         "rows": legacy_rows,
     }
 
@@ -1169,19 +1660,20 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
     ]
 
     # 混合跨页：同一查询下混入「旧形状缺时钟」与「带候选时钟」两种记录，
-    # 让创建先后与服务端接收先后相反，观察两种排序的页界与行序。
+    # 让最近创建与最近编辑给出不同页界与行序（甲 7-20 建/7-25 改；
+    # 乙 7-10 建/时钟未知；丙 7-1 建/7-15 改）。
     mix_query = "混合页词"
     mix_created = {
-        "混合页·甲": utc_ms(2026, 7, 1),
+        "混合页·甲": utc_ms(2026, 7, 20),
         "混合页·乙": utc_ms(2026, 7, 10),
-        "混合页·丙": utc_ms(2026, 7, 20),
+        "混合页·丙": utc_ms(2026, 7, 1),
     }
-    # 接收先后：丙(07-20) → 甲(07-01, 旧形状无候选时钟) → 乙(07-10, 候选时钟 07-10)
+    # 上传先后与排序无关；这里仍按 丙→甲→乙 写入，只证明排序不看受理顺序。
     mix_order = ["混合页·丙", "混合页·甲", "混合页·乙"]
     mix_shapes = {
-        "混合页·甲": {"shape": "legacy-no-clock", "candidateUpdatedAtMillis": None},
-        "混合页·乙": {"shape": "candidate-clock", "candidateUpdatedAtMillis": utc_ms(2026, 7, 10)},
-        "混合页·丙": {"shape": "candidate-clock", "candidateUpdatedAtMillis": utc_ms(2026, 7, 6)},
+        "混合页·甲": {"shape": "candidate-clock", "candidateUpdatedAtMillis": utc_ms(2026, 7, 25)},
+        "混合页·乙": {"shape": "legacy-no-clock", "candidateUpdatedAtMillis": None},
+        "混合页·丙": {"shape": "candidate-clock", "candidateUpdatedAtMillis": utc_ms(2026, 7, 15)},
     }
     mix_rows = []
     for title in mix_order:
@@ -1244,14 +1736,13 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
                      for row in page["rows"]]
     created_titles = [row["title"] for page in mix_pages["recent_created"]
                       for row in page["rows"]]
-    check("A04-03 混合样本：recent_created 依笔记创建时间给出 丙→乙→甲",
-          created_titles == ["混合页·丙", "混合页·乙", "混合页·甲"],
+    check("A04-03 混合样本：recent_created 依笔记创建时间给出 甲→乙→丙",
+          created_titles == ["混合页·甲", "混合页·乙", "混合页·丙"],
           f"order={created_titles}")
-    # 服务端受理时钟由上传完成顺序决定，脚本内按 丙→甲→乙 依次写入，
-    # 因此 recent_edited 的最近接收在前顺序应与创建序相反。若某两次受理落在同一毫秒，
-    # 行序可能由并列兜底决定，故只固定「最后接收的乙在首位」并与创建序比较。
-    check("A04-03 混合样本：recent_edited 依服务端受理先后（最后接收的乙在前），与创建序不同",
-          edited_titles[:1] == ["混合页·乙"]
+    # e139：最近编辑用可信内容保存时钟；乙没有时钟（旧形状）按创建时间参与比较，
+    # 不得被上传受理时间或包根顶替。编辑序应为 甲(7-25)→丙(7-15)→乙(7-10 回落)。
+    check("A04-03 混合样本：recent_edited 依内容保存时钟 甲→丙→乙（乙未知按创建），与创建序不同",
+          edited_titles == ["混合页·甲", "混合页·丙", "混合页·乙"]
           and sorted(edited_titles) == sorted(created_titles)
           and edited_titles != created_titles,
           f"order={edited_titles}")
@@ -1261,14 +1752,17 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
     api_log = os.environ.get("PIM_ACCEPTANCE_API_LOG", "").strip()
     ledger_path = os.path.join(storage_root, str(admin_id), "ledger.json") if storage_root else ""
 
-    # 四篇按最后修改倒序为 A > B > C > D；limit=2 先取 [A,B]，
+    # 四篇按最近编辑倒序为 A > B > C > D；limit=2 先取 [A,B]，
     # 页间把 D 更新到首位，再取 offset=2 观察是否重复/遗漏。
+    # e139：内容保存时钟随正文保存一起写入 updatedAtMillis，包根另取受理时间。
     cross_notes = {}
-    for name, day in (("A", 4), ("B", 3), ("C", 2), ("D", 1)):
+    for name, hour in (("A", 4), ("B", 3), ("C", 2), ("D", 1)):
         note_id = uuid.uuid4()
-        root = utc_ms(2027, 1, day)
+        # 必须晚于其他种子笔记（最新为 11-25），且在运行时受理时钟之前，候选时钟才有效。
+        root = utc_ms(2026, 11, 26, hour, 0)
         note = {"schemaVersion": 1, "id": str(note_id), "revision": 1,
                 "title": f"跨页·{name}", "createdAtMillis": root,
+                "updatedAtMillis": root,
                 "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
                             "text": f"跨页词 {name}"}]}
         status, payload, failed = upload_note_version(admin_token, note_id, note, [], 1, root)
@@ -1293,9 +1787,10 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
 
     # 页间写入：D 升到首位（最后修改时间晚于 A）。
     d = cross_notes["D"]
-    promoted_root = utc_ms(2027, 6, 1)
+    promoted_root = utc_ms(2026, 11, 29, 0, 0)
     d_note = {"schemaVersion": 1, "id": d["noteId"], "revision": 2,
               "title": "跨页·D", "createdAtMillis": d["rootMillis"],
+              "updatedAtMillis": promoted_root,
               "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
                           "text": "跨页词 D 页间更新"}]}
     status, payload, failed = upload_note_version(
@@ -1330,39 +1825,44 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
           page1_again_status == 200 and page1_again_titles[:1] == ["跨页·D"],
           f"status={page1_again_status} titles={page1_again_titles}")
 
-    # 为构造「最新创建但最后修改最旧」的场景，先把 A 的最后修改推到 E 创建之后：
-    # ReadMetadata 会把 lastModifiedAt 夹到 >= note.createdAtMillis
-    # （NoteMaterialUploadStore.cs:1089），所以要靠更晚的材料根时间压住 E。
+    # 为构造「最新创建但最近编辑较旧」的场景，先把 A 的编辑时间推到 E 创建之后。
     a = cross_notes["A"]
-    a_promoted_root = utc_ms(2027, 5, 1)
+    a_promoted_root = utc_ms(2026, 11, 28, 0, 0)
     a_note = {"schemaVersion": 1, "id": a["noteId"], "revision": 2,
               "title": "跨页·A", "createdAtMillis": a["rootMillis"],
+              "updatedAtMillis": a_promoted_root,
               "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
-                          "text": "跨页词 A 材料更新"}]}
+                          "text": "跨页词 A 页间正文更新"}]}
     status, payload, failed = upload_note_version(
         admin_token, uuid.UUID(a["noteId"]), a_note, [], 2, a_promoted_root,
         base_version_id=a["versionId"])
     a_second = (data_of(payload) or {}).get("versionId") if status == 200 else None
-    check("跨页·A 材料更新到 E 之前（为跨页 E 场景准备）", status == 200 and bool(a_second),
+    check("跨页·A 正文更新到 E 创建之后（为跨页 E 场景准备）", status == 200 and bool(a_second),
           f"status={status} failed={failed} {brief(payload)[:160]}")
 
     # 最新创建项落在最后修改序的后页：切创建序首页在只重排已加载集合时看不到它。
     e_note_id = uuid.uuid4()
-    late_created = utc_ms(2027, 4, 1)
+    late_created = utc_ms(2026, 11, 27, 0, 0)
     e_note = {"schemaVersion": 1, "id": str(e_note_id), "revision": 1,
               "title": "跨页·E", "createdAtMillis": late_created,
               "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown", "text": "跨页词 E"}]}
     status, payload, failed = upload_note_version(
         admin_token, e_note_id, e_note, [], 1, utc_ms(2026, 1, 1))
     e_version = (data_of(payload) or {}).get("versionId") if status == 200 else None
-    check("跨页·E 最新创建但最后修改最旧", status == 200 and bool(e_version),
+    check("跨页·E 最新创建且编辑时间未知（排序按创建时间回落）", status == 200 and bool(e_version),
           f"status={status} failed={failed} {brief(payload)[:160]}")
     e_page_status, e_page1 = list_notes_page(admin_token, 0, 2)
     e_page1_rows = e_page1.get("items") or []
-    check("跨页·E 不在最后修改序首页：只重排已加载集合时创建序首页看不到它",
+    check("跨页·E 不在最近编辑序首页：只重排已加载集合时创建序首页看不到它",
           e_page_status == 200
           and all(row.get("noteId") != str(e_note_id) for row in e_page1_rows),
           f"首页={[(row.get('title'), row.get('noteId')) for row in e_page1_rows]}")
+    e_clock = clock_snapshot(admin_token, e_note_id, "跨页词 E")
+    check("e139 旧记录编辑未知：列表/搜索读回为空，列表按创建时间参与排序",
+          e_clock["list"]["recent_edited"]["lastModifiedAt"] is None
+          and e_clock["search"]["updatedAt"] is None
+          and same_instant(e_clock["list"]["recent_edited"]["createdAt"], late_created),
+          compact(e_clock))
     EVIDENCE["listPaging"] = {
         "account": "甲", "accountId": admin_id, "pageSize": 2,
         "request": "GET /api/v1/native-notes?offset={offset}&limit=2",
@@ -1386,13 +1886,13 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
             "createdMillis": late_created, "rootMillis": utc_ms(2026, 1, 1),
             "versionId": e_version,
             "firstPageTitles": [row.get("title") for row in e_page1_rows],
-            "clampNote": "ReadMetadata 把 lastModifiedAt 夹到 >= note.createdAtMillis"
-                         "（NoteMaterialUploadStore.cs:1089），因此需要其他笔记更晚的"
-                         "材料根时间才能让最新创建项落到最后修改序后页",
+            "unknownEditClock": e_clock,
+            "sortRule": "recent_edited 以可信内容保存时钟为主键；编辑未知时以笔记创建时间"
+                        "参与比较（不写回 lastModifiedAt，列表/搜索都读回 null）",
         },
     }
 
-    # ledger 存量缓存：列表读回会把材料根时间写入 ledger，之后非空缓存跳过重算。
+    # ledger 存量缓存：读回时只解析一次可信内容保存时钟，之后已解析记录不再重算。
     if ledger_path and os.path.isfile(ledger_path):
         ledger_file = ledger_path
         with open(ledger_file, "r", encoding="utf-8") as handle:
@@ -1408,45 +1908,56 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
             entry = versions_before.get(key or "", {})
             return ({"versionKey": key, "noteId": entry.get("noteId"),
                      "phase": entry.get("phase"), "createdAt": entry.get("createdAt"),
-                     "lastModifiedAt": entry.get("lastModifiedAt")}
+                     "lastModifiedAt": entry.get("lastModifiedAt"),
+                     "contentSavedAtMillis": entry.get("contentSavedAtMillis"),
+                     "contentClockResolved": entry.get("contentClockResolved")}
                     if entry else None)
 
         cached_n1 = ledger_row(str(n1))
         cached_n2 = ledger_row(str(n2))
-        check("A02 ledger 存量记录带已缓存 lastModifiedAt",
-              bool(cached_n1 and cached_n1.get("lastModifiedAt"))
-              and bool(cached_n2 and cached_n2.get("lastModifiedAt")),
+        # v2 账本只缓存可信内容保存时钟；lastModifiedAt 不再由受理时间填充。
+        check("A02 ledger 存量记录带已缓存的可信内容保存时钟",
+              bool(cached_n1 and cached_n1.get("contentSavedAtMillis"))
+              and bool(cached_n2 and cached_n2.get("contentSavedAtMillis"))
+              and bool(cached_n1 and cached_n1.get("contentClockResolved"))
+              and bool(cached_n2 and cached_n2.get("contentClockResolved")),
               f"n1={brief(cached_n1, 200)} n2={brief(cached_n2, 200)}")
 
-        # 新写入：Begin 建立的版本 lastModifiedAt 为空，下一次列表读回才由 ReadMetadata 填充。
+        # 新写入：Begin 建立的版本内容时钟未解析，下一次列表读回才解析并写回。
         fresh_id = uuid.uuid4()
-        fresh_note = {"schemaVersion": 1, "id": str(fresh_id), "revision": 1,
+        fresh_note = {"schemaVersion": 1, "id": str(fresh_id), "revision": 0,
                       "title": "缓存·新写入", "createdAtMillis": utc_ms(2026, 11, 25),
                       "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
                                   "text": "缓存词 新写入"}]}
         status, payload, failed = upload_note_version(
-            admin_token, fresh_id, fresh_note, [], 1, utc_ms(2026, 11, 25))
+            admin_token, fresh_id, fresh_note, [], 0, utc_ms(2026, 11, 25))
         fresh_version = (data_of(payload) or {}).get("versionId") if status == 200 else None
         with open(ledger_file, "r", encoding="utf-8") as handle:
             ledger_after_write = json.load(handle)
         fresh_before_read = (ledger_after_write.get("versions") or {}).get(
             str(fresh_version) if fresh_version else "", {})
-        check("A02 新写入版本的 ledger lastModifiedAt 在列表读回前为空",
-              status == 200 and fresh_before_read.get("lastModifiedAt") is None,
+        check("A02 新写入版本的 ledger 内容时钟在读回前未解析",
+              status == 200 and fresh_before_read.get("contentClockResolved") is not True,
               f"status={status} entry={brief(fresh_before_read, 200)}")
         list_notes(admin_token)
         with open(ledger_file, "r", encoding="utf-8") as handle:
             ledger_after_read = json.load(handle)
         versions_after = ledger_after_read.get("versions") or {}
         fresh_after_read = versions_after.get(str(fresh_version) if fresh_version else "", {})
-        check("A02 列表读回后新写入版本补上 lastModifiedAt",
-              fresh_after_read.get("lastModifiedAt") is not None,
+        check("A02 列表读回后新写入版本补上可信内容时钟",
+              fresh_after_read.get("contentClockResolved") is True
+              and fresh_after_read.get("contentSavedAtMillis") is not None,
               f"entry={brief(fresh_after_read, 200)}")
+        fresh_clock = clock_snapshot(admin_token, fresh_id, "缓存词 新写入")
+        check("A02 新写入的服务端自建笔记以创建时刻作为内容保存时钟",
+              same_instant(fresh_clock["list"]["recent_edited"]["lastModifiedAt"],
+                           utc_ms(2026, 11, 25)),
+              compact(fresh_clock))
         unchanged = all(
-            versions_after.get(cached["versionKey"], {}).get("lastModifiedAt")
-            == cached.get("lastModifiedAt")
+            versions_after.get(cached["versionKey"], {}).get("contentSavedAtMillis")
+            == cached.get("contentSavedAtMillis")
             for cached in (cached_n1, cached_n2) if cached)
-        check("A02 已缓存记录在再次读回时保持原值（非空缓存不重算）", unchanged,
+        check("A02 已缓存记录在再次读回时保持原值（已解析时钟不重算）", unchanged,
               f"n1={brief(ledger_row(str(n1)), 200)} n2={brief(ledger_row(str(n2)), 200)}")
         EVIDENCE["ledgerCache"] = {
             "ledgerSchemaVersion": ledger_before.get("schemaVersion"),
@@ -1455,10 +1966,11 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
                 "noteId": str(fresh_id), "versionId": fresh_version,
                 "beforeListRead": brief(fresh_before_read, 300),
                 "afterListRead": brief(fresh_after_read, 300),
+                "clock": fresh_clock,
             },
-            "recomputePath": "ReadListPageAsync 只在 item.Entry.LastModifiedAt is null 时调用 "
-                             "ReadMetadata 并写回（NoteMaterialUploadStore.cs:158-169）；"
-                             "已有非空缓存直接沿用，改 ReadMetadata 语义也不会回算存量值",
+            "recomputePath": "ReadListPageAsync 只在 contentClockResolved=false 时解析并写回；"
+                             "v1 账本载入时把 lastModifiedAt/contentSavedAtMillis 清空并迁移到 v2，"
+                             "已解析的记录沿用原可信值，不会用受理时间重算",
         }
     else:
         gap("A02 ledger 存量缓存读回", "隔离存储可读 ledger.json",
@@ -1524,10 +2036,14 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         "searchRow": {"createdAt": (l1_search["row"] or {}).get("createdAt"),
                       "updatedAt": (l1_search["row"] or {}).get("updatedAt")},
     })
-    check("旧端实改正文：候选字段未参与列表最后编辑时间",
-          same_instant((l1_list["row"] or {}).get("lastModifiedAt"), l1_body),
+    # e139：旧端只有在候选时间严格晚于上一次可信保存时才能证明一次新编辑；
+    # 携带过期候选时宁可读成未知，也不能把包根/受理时间当成编辑时间。
+    check("旧端实改正文：过期候选被拒，编辑时间读回未知（不回落到包根）",
+          (l1_list["row"] or {}).get("lastModifiedAt") is None
+          and (l1_search["row"] or {}).get("updatedAt") is None,
           f"listLastModifiedAt={(l1_list['row'] or {}).get('lastModifiedAt')} "
-          f"expectedBodyEdit={iso_utc(l1_body)} staleCandidate={iso_utc(utc_ms(2026, 6, 2))}")
+          f"searchUpdatedAt={(l1_search['row'] or {}).get('updatedAt')} "
+          f"staleCandidate={iso_utc(utc_ms(2026, 6, 2))} root={iso_utc(l1_body)}")
 
     # L2：旧端重新组包时丢掉候选字段，只保留空字段形状。
     l2_id = uuid.uuid4()
@@ -1562,8 +2078,11 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         "searchRow": {"createdAt": (l2_search["row"] or {}).get("createdAt"),
                       "updatedAt": (l2_search["row"] or {}).get("updatedAt")},
     })
+    check("旧端丢字段重组建包：编辑时间读回未知（不写回排序回落值）",
+          (l2_list["row"] or {}).get("lastModifiedAt") is None,
+          f"listRow={compact(l2_list['row'])}")
 
-    # L3：纯材料更新（正文与 revision 不变，包根更晚）。
+    # L3：纯材料更新（正文与 revision 不变，包根更晚）：内容保存时钟保持正文保存时刻。
     l3_id = uuid.uuid4()
     l3_created = utc_ms(2026, 6, 20)
     l3_body = utc_ms(2026, 6, 22)
@@ -1575,6 +2094,7 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
     l3_v1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
     l3_note_body = {"schemaVersion": 1, "id": str(l3_id), "revision": 2,
                     "title": "纯材料更新", "createdAtMillis": l3_created,
+                    "updatedAtMillis": l3_body,
                     "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
                                 "text": "材料正文已改"}]}
     status, payload, failed = upload_note_version(
@@ -1597,6 +2117,10 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         "searchRow": {"createdAt": (l3_search["row"] or {}).get("createdAt"),
                       "updatedAt": (l3_search["row"] or {}).get("updatedAt")},
     })
+    check("纯材料更新：编辑时间保持正文保存时刻，不随材料包根推进",
+          same_instant((l3_list["row"] or {}).get("lastModifiedAt"), l3_body),
+          f"lastModifiedAt={(l3_list['row'] or {}).get('lastModifiedAt')} "
+          f"expected={iso_utc(l3_body)} materialRoot={iso_utc(l3_material)}")
 
     # L4：复用原包晚传（同一包根与正文，较晚受理）。
     l4_id = uuid.uuid4()
@@ -1626,6 +2150,9 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         "searchRow": {"createdAt": (l4_search["row"] or {}).get("createdAt"),
                       "updatedAt": (l4_search["row"] or {}).get("updatedAt")},
     })
+    check("复用原包晚传：编辑时间未知，不被原包根或晚受理时间顶替",
+          (l4_list["row"] or {}).get("lastModifiedAt") is None,
+          f"root={iso_utc(l4_reuse_root)} row={compact(l4_list['row'])}")
     EVIDENCE["legacyWrites"] = legacy_write_rows
 
     print("\n[N] 同一时间源的并列处理")
@@ -1636,6 +2163,7 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         tie_ids.append(str(tie_id))
         tie_note = {"schemaVersion": 1, "id": str(tie_id), "revision": 1,
                     "title": f"并列·{index}", "createdAtMillis": tie_root,
+                    "updatedAtMillis": tie_root,
                     "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
                                 "text": "并列词 同刻"}]}
         status, payload, failed = upload_note_version(
@@ -1677,8 +2205,9 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
             "列表与搜索对同一批并列记录给出相同相对顺序（同一时间源）",
             f"list={[row['noteId'] for row in tie_rows]} "
             f"search={[row['noteId'] for row in tie_search_rows]}；"
-            "列表用 LastModifiedAt→CreatedAt→NoteId，搜索 recent_created 用 "
-            "CreatedAt→UpdatedAt→Domain/Type/Id，UpdatedAt 为版本受理时钟")
+            "列表用 ContentSavedAtMillis→笔记创建时间→NoteId，搜索 recent_created 用 "
+            "CreatedAt→UpdatedAt→Domain/Type/Id；时间值同为可信内容保存时钟，"
+            "但第二级与末级键不同（搜索按 Domain/Type/Id，列表按笔记创建时间）")
     EVIDENCE["ties"] = {
         "account": "甲", "rootMillis": tie_root, "noteIds": tie_ids,
         "listRequest": "GET /api/v1/native-notes?offset=0&limit=50",
@@ -1687,11 +2216,10 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
                          "&sort=recent_created&page=1&pageSize=50",
         "searchCorrelationId": tie_headers.get("X-Correlation-Id"),
         "searchRows": tie_search_rows,
-        "listTieBreak": "OrderByDescending(LastModifiedAt ?? CreatedAt)"
-                        ".ThenByDescending(CreatedAt).ThenBy(NoteId)"
-                        "（NoteMaterialUploadStore.cs:170-175）",
+        "listTieBreak": "ReadListPageAsync：PrimarySortKey(ContentSavedAtMillis ?? 笔记创建时间)"
+                        " → SecondarySortKey(笔记创建时间) → NoteId",
         "searchTieBreak": "ThenBy(Domain).ThenBy(Type).ThenBy(Id)"
-                          "（SearchEndpoints.cs:191-211）",
+                          "（SortItems；时间主键来自同一可信内容保存时钟）",
     }
 
     print("\n[O] Windows 95761 六字段与时钟边界")
@@ -1739,53 +2267,73 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
     win_v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
     check("Windows·正文 11-03 保存成功", status == 200 and bool(win_v2),
           f"status={status} failed={failed} {brief(payload)[:160]}")
-    win_after_body = {
-        "list": {k: (list_row(admin_token, str(win_id))["row"] or {}).get(k)
-                 for k in ("createdAt", "lastModifiedAt")},
-        "search": {k: (search_row(admin_token, "时钟边界正文已改", str(win_id))["row"] or {}).get(k)
-                   for k in ("createdAt", "updatedAt")},
-    }
 
-    # 11/20 仅新增材料：note 内容与 revision 不变，包根(材料准备时刻)更晚。
-    status, payload, failed = upload_note_version(
-        admin_token, win_id, win_note_v2, [], 2, win_material, base_version_id=win_v2)
-    win_v3 = (data_of(payload) or {}).get("versionId") if status == 200 else None
-    check("Windows·11-20 单独新增材料版本成功", status == 200 and bool(win_v3),
+    # 六字段包（无 updatedAtMillis）只保留形状证据；按 e139 它的编辑时间应读成未知，
+    # 不能被服务端受理时钟顶替。
+    win_legacy_clock = clock_snapshot(admin_token, win_id, "时钟边界正文已改")
+    check("Windows 六字段旧包：编辑时间按 e139 读成未知（不伪装成受理时间）",
+          win_legacy_clock["list"]["recent_edited"]["lastModifiedAt"] is None
+          and win_legacy_clock["search"]["updatedAt"] is None,
+          compact(win_legacy_clock))
+
+    # 另一篇按 e139 写入内容保存时钟：正文 11-03，11-20 仅组包同内容材料、00:30 云绑定，
+    # 两个更晚包根都不得改写列表/搜索的编辑时间。
+    win_clock_id = uuid.uuid4()
+    win_clock_body = utc_ms(2026, 11, 3, 2, 0)
+    win_clock_created = utc_ms(2026, 11, 1, 0, 0)
+    win_clock_text = "时钟边界正文已改（11-03）"
+    win_clock_v1 = {"schemaVersion": 1, "id": str(win_clock_id), "revision": 1,
+                    "title": "Windows 内容时钟", "createdAtMillis": win_clock_created,
+                    "updatedAtMillis": win_clock_created,
+                    "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                                "text": "时钟边界初稿"}]}
+    wc_v1_pkg = build_note_version(win_clock_id, win_clock_v1, [], 1, win_clock_created)
+    status, payload, failed = publish_note_version(admin_token, wc_v1_pkg)
+    wc_v1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("Windows·内容时钟 v1 成功", status == 200 and bool(wc_v1),
           f"status={status} failed={failed} {brief(payload)[:160]}")
-    win_after_material = {
-        "list": {k: (list_row(admin_token, str(win_id))["row"] or {}).get(k)
-                 for k in ("createdAt", "lastModifiedAt")},
-        "search": {k: (search_row(admin_token, "时钟边界正文已改", str(win_id))["row"] or {}).get(k)
-                   for k in ("createdAt", "updatedAt")},
-    }
-    check("Windows 实测对照：11-20 单独新增材料推进列表 lastModifiedAt（与 Windows 实测一致）",
-          same_instant(win_after_material["list"].get("lastModifiedAt"), win_material),
-          f"bodyEditList={win_after_body['list'].get('lastModifiedAt')} "
-          f"afterMaterial={win_after_material['list'].get('lastModifiedAt')} "
-          f"expectedMaterialRoot={iso_utc(win_material)}")
+    win_clock_v2 = {"schemaVersion": 1, "id": str(win_clock_id), "revision": 2,
+                    "title": "Windows 内容时钟", "createdAtMillis": win_clock_created,
+                    "updatedAtMillis": win_clock_body,
+                    "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
+                                "text": win_clock_text}]}
+    wc_v2_pkg = build_note_version(
+        win_clock_id, win_clock_v2, [], 2, win_clock_body, base_version_id=wc_v1)
+    status, payload, failed = publish_note_version(admin_token, wc_v2_pkg)
+    wc_v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("Windows·内容时钟正文 11-03 保存成功", status == 200 and bool(wc_v2),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    win_after_body = clock_snapshot(admin_token, win_clock_id, win_clock_text)
+    check("Windows 实测对照：11-03 正文保存 → 编辑时间 11-03",
+          same_instant(win_after_body["list"]["recent_edited"]["lastModifiedAt"], win_clock_body)
+          and same_instant(win_after_body["search"]["updatedAt"], win_clock_body),
+          compact(win_after_body))
 
-    # 00:30 云绑定保存：内容不变、包根沿用原准备时刻（模拟 Windows 侧无内容变化的保存）。
-    status, payload, failed = upload_note_version(
-        admin_token, win_id, win_note_v2, [], 2, win_material, base_version_id=win_v3)
+    # 11/20 仅组包同内容材料：包根更晚但内容指纹不变 → 继承 11-03。
+    wc_material_pkg = build_note_version(
+        win_clock_id, win_clock_v2, [], 2, win_material, base_version_id=wc_v2)
+    status, payload, failed = publish_note_version(admin_token, wc_material_pkg)
+    win_v3 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("Windows·11-20 仅组包同内容材料版本成功", status == 200 and bool(win_v3),
+          f"status={status} failed={failed} {brief(payload)[:160]}")
+    win_after_material = clock_snapshot(admin_token, win_clock_id, win_clock_text)
+    check("Windows 实测对照：11-20 仅组包同内容材料不推进列表/搜索编辑时间",
+          same_instant(win_after_material["list"]["recent_edited"]["lastModifiedAt"], win_clock_body)
+          and same_instant(win_after_material["search"]["updatedAt"], win_clock_body),
+          f"packageRoot={iso_utc(win_material)} {compact(win_after_material)}")
+
+    # 00:30 云绑定保存：内容不变、包根沿用原准备时刻。
+    wc_cloud_pkg = build_note_version(
+        win_clock_id, win_clock_v2, [], 2, win_material, base_version_id=win_v3)
+    status, payload, failed = publish_note_version(admin_token, wc_cloud_pkg)
     win_v4 = (data_of(payload) or {}).get("versionId") if status == 200 else None
     check("Windows·00:30 云绑定保存版本成功", status == 200 and bool(win_v4),
           f"status={status} failed={failed} {brief(payload)[:160]}")
-    win_after_cloud_bind = {
-        "list": {k: (list_row(admin_token, str(win_id))["row"] or {}).get(k)
-                 for k in ("createdAt", "lastModifiedAt")},
-        "search": {k: (search_row(admin_token, "时钟边界正文已改", str(win_id))["row"] or {}).get(k)
-                   for k in ("createdAt", "updatedAt")},
-    }
-    check("Windows 实测对照：00:30 无内容变化的保存不推进列表 lastModifiedAt",
-          win_after_cloud_bind["list"].get("lastModifiedAt")
-          == win_after_material["list"].get("lastModifiedAt"),
-          f"before={win_after_material['list'].get('lastModifiedAt')} "
-          f"after={win_after_cloud_bind['list'].get('lastModifiedAt')}")
-    check("Windows 实测对照：00:30 保存仍更新搜索 updatedAt（服务端受理时钟）",
-          win_after_cloud_bind["search"].get("updatedAt")
-          != win_after_material["search"].get("updatedAt"),
-          f"before={win_after_material['search'].get('updatedAt')} "
-          f"after={win_after_cloud_bind['search'].get('updatedAt')}")
+    win_after_cloud_bind = clock_snapshot(admin_token, win_clock_id, win_clock_text)
+    check("Windows 实测对照：00:30 无内容变化的保存不推进编辑时间，也不改写搜索时钟",
+          same_instant(win_after_cloud_bind["list"]["recent_edited"]["lastModifiedAt"], win_clock_body)
+          and same_instant(win_after_cloud_bind["search"]["updatedAt"], win_clock_body),
+          compact(win_after_cloud_bind))
 
     # 六字段包：隔离 API 的服务端读回形状（对应 L161-L177 的普通新输出形状，
     # 只证明服务端不追加字段，不证明 Windows 普通路径会删除已载入字段）。
@@ -1805,8 +2353,11 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
                     "windowsCloudBinding": {"accountId": "synthetic-binding"},
                     "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown",
                                 "text": "服务端来源包正文"}]}
+    # 来源包沿用服务端读回的候选编辑时间，但包根取本地内容保存时刻（11-08），
+    # 否则「候选时间晚于受理时间 24h」的容忍窗会把候选判成可疑而读回未知。
+    win_src_root = win_src_candidate
     status, payload, failed = upload_note_version(
-        admin_token, win_src_id, win_src_note, [], 1, win_src_created)
+        admin_token, win_src_id, win_src_note, [], 1, win_src_root)
     win_src_v1 = (data_of(payload) or {}).get("versionId") if status == 200 else None
     check("Windows·BuildFromServerSource 形状包（候选值+未知字段）上传成功",
           status == 200 and bool(win_src_v1),
@@ -1818,38 +2369,62 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
           and isinstance(win_src_read.get("windowsCloudBinding"), dict),
           f"status={status} updatedAtMillis={(win_src_read or {}).get('updatedAtMillis')} "
           f"keys={sorted(win_src_read) if isinstance(win_src_read, dict) else win_src_read}")
+    win_src_clock = clock_snapshot(admin_token, win_src_id, "服务端来源包正文")
+    check("Windows 读回候选时间可直接作为编辑时间被列表/搜索使用",
+          same_instant(win_src_clock["list"]["recent_edited"]["lastModifiedAt"], win_src_candidate)
+          and same_instant(win_src_clock["search"]["updatedAt"], win_src_candidate),
+          compact(win_src_clock))
     # 同一形状再次提交（revision 推进），候选值仍随包保留：仅证明服务端按原样存取，
     # 不等于 Windows 普通组包路径会保留字段。
     win_src_note2 = dict(win_src_note)
     win_src_note2["revision"] = 2
     win_src_note2["blocks"] = [{"id": str(uuid.uuid4()), "kind": "markdown",
                                 "text": "服务端来源包再编辑"}]
+    win_src_candidate2 = utc_ms(2026, 11, 12)
+    win_src_note2["updatedAtMillis"] = win_src_candidate2
     status, payload, failed = upload_note_version(
-        admin_token, win_src_id, win_src_note2, [], 2, utc_ms(2026, 11, 9),
+        admin_token, win_src_id, win_src_note2, [], 2, win_src_candidate2,
         base_version_id=win_src_v1)
     win_src_v2 = (data_of(payload) or {}).get("versionId") if status == 200 else None
     check("Windows·同一来源包形状再提交（revision 推进）成功",
           status == 200 and bool(win_src_v2),
           f"status={status} failed={failed} {brief(payload)[:160]}")
     status, win_src_read2 = read_note_json(admin_token, win_src_v2)
-    check("Windows·同一来源包形状再提交仍保留原候选 updatedAtMillis（服务端存取语义）",
+    check("Windows·同一来源包形状再提交保留新候选 updatedAtMillis（服务端存取语义）",
           status == 200 and isinstance(win_src_read2, dict)
-          and win_src_read2.get("updatedAtMillis") == win_src_candidate,
+          and win_src_read2.get("updatedAtMillis") == win_src_candidate2,
           f"status={status} updatedAtMillis={(win_src_read2 or {}).get('updatedAtMillis')}")
+    win_src_clock2 = clock_snapshot(admin_token, win_src_id, "服务端来源包再编辑")
+    check("Windows 同一来源包再编辑 → 编辑时间跟随新候选时间",
+          same_instant(win_src_clock2["list"]["recent_edited"]["lastModifiedAt"], win_src_candidate2)
+          and same_instant(win_src_clock2["search"]["updatedAt"], win_src_candidate2),
+          compact(win_src_clock2))
     win_src_list = list_row(admin_token, str(win_src_id))["row"] or {}
     win_src_search = search_row(admin_token, "服务端来源包再编辑", str(win_src_id))["row"] or {}
     EVIDENCE["windowsClock"] = {
-        "noteId": str(win_id), "versions": {"v1": win_v1, "body11_03": win_v2,
-                                            "material11_20": win_v3, "cloudBind00_30": win_v4},
-        "bodySavedAt": iso_utc(win_body), "materialAddedAt": iso_utc(win_material),
-        "afterBodySave": win_after_body, "afterMaterialOnly": win_after_material,
-        "afterCloudBindSave": win_after_cloud_bind,
+        "legacySixFieldNote": {
+            "noteId": str(win_id), "versions": {"v1": win_v1, "body11_03": win_v2},
+            "clock": win_legacy_clock,
+            "expectation": "六字段包没有内容保存时钟；按 e139 列表与搜索读回编辑未知，"
+                           "不得以受理时间或包根顶替",
+        },
+        "clockedNote": {
+            "noteId": str(win_clock_id),
+            "versions": {"v1": wc_v1, "body11_03": wc_v2, "material11_20": win_v3,
+                         "cloudBind00_30": win_v4},
+            "bodySavedAt": iso_utc(win_clock_body),
+            "materialRepackageRoot": iso_utc(win_material),
+            "afterBodySave": win_after_body, "afterMaterialRepackage": win_after_material,
+            "afterCloudBindSave": win_after_cloud_bind,
+        },
         "serverSourcePackage": {
             "noteId": str(win_src_id), "versionId": win_src_v1,
             "candidateUpdatedAtMillis": win_src_candidate,
+            "clockAfterFirstUpload": win_src_clock,
             "readBackKeys": sorted(win_src_read) if isinstance(win_src_read, dict) else None,
             "repackageVersionId": win_src_v2,
             "repackageReadBackCandidate": (win_src_read2 or {}).get("updatedAtMillis"),
+            "clockAfterRepackage": win_src_clock2,
             "listRow": {"createdAt": win_src_list.get("createdAt"),
                         "lastModifiedAt": win_src_list.get("lastModifiedAt")},
             "searchRow": {"createdAt": win_src_search.get("createdAt"),
@@ -1861,8 +2436,9 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         "proven": [
             "隔离 API：六字段包读回仍为六个固定字段（服务端不追加字段）",
             "隔离 API：BuildFromServerSource 形状包的候选 updatedAtMillis 与未知字段原样保存，再提交仍保留",
-            "隔离 API：11-20 仅新增材料会推进列表 lastModifiedAt（与 Windows 实测一致）",
-            "隔离 API：无内容变化的重复保存不推进列表 lastModifiedAt，但更新搜索 updatedAt",
+            "隔离 API：六字段包按 e139 读回编辑未知，列表与搜索一致",
+            "隔离 API：11-20 仅组包同内容材料不推进列表/搜索编辑时间，00:30 云绑定保存同样不推进",
+            "隔离 API：读回的候选时间可直接作为编辑时间被列表与搜索共用",
         ],
         "notVerified": [
             "Windows 普通路径（CreateAsync/SaveAsync）已载入候选字段后再次组包是否删除该字段："
@@ -1943,6 +2519,19 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         "契约 sourceState 为自由字符串；NoteSearchProvider 固定回 'server'，"
         "冲突只在列表 hasConflict 体现，搜索结果无冲突标记字段")
 
+    EVIDENCE["triage"] = TRIAGE
+    EVIDENCE["harnessNotes"] = HARNESS_NOTES
+    EVIDENCE["notExecuted"] = list(NOT_EXECUTED)
+    EVIDENCE["git"] = git_meta()
+    EVIDENCE["summary"] = {
+        "passed": PASSED,
+        "failed": FAILED,
+        "knownGaps": list(GAPS),
+        "notExecuted": list(NOT_EXECUTED),
+        "strict": os.environ.get("A02A04_STRICT", "0") == "1",
+        "failures": list(FAILURES),
+        "harnessNotes": HARNESS_NOTES,
+    }
     EVIDENCE["accounts"] = {"jiaId": admin_id, "yiId": yi_id}
     evidence_path = os.environ.get("PIM_ACCEPTANCE_EVIDENCE", "").strip()
     if evidence_path:
@@ -2140,13 +2729,21 @@ def main() -> int:
         print(f"\n已知产品缺口：{len(GAPS)} 项（不计入失败；A02A04_STRICT=1 时计入门禁）")
         for item in GAPS:
             print(f"  · {item}")
+    if NOT_EXECUTED:
+        print(f"\n未执行/未验证：{len(NOT_EXECUTED)} 项"
+              f"（不计入失败；A02A04_STRICT=1 时计入门禁）")
+        for item in NOT_EXECUTED:
+            print(f"  · {item}")
+    if HARNESS_NOTES:
+        print(f"\n旧运行夹具/基础设施项（单列，不计入产品失败）：{len(HARNESS_NOTES)} 项")
+        for item in HARNESS_NOTES:
+            print(f"  · [{item['kind']}] {item['name']}：{item['detail']}")
     if FAILURES:
         print("\n失败明细：")
         for item in FAILURES:
             print(f"  · {item}")
     print("=" * 68)
-    strict_gap = os.environ.get("A02A04_STRICT", "0") == "1" and bool(GAPS)
-    return 0 if FAILED == 0 and not strict_gap else 1
+    return exit_code()
 
 
 if __name__ == "__main__":
