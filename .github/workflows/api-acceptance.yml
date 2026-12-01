@@ -113,15 +113,28 @@ jobs:
 
           if [ "$READY" != "1" ]; then
             echo "::error::API 未在 180s 内就绪"
-            tail -80 "$RUNNER_TEMP/api.log" || true
+            tail -80 "$RUNNER_TEMP/api.log" \
+              | bash scripts/ci/bootstrap-token.sh redact-line || true
             pkill -f "Pim.Api" 2>/dev/null || true
             exit 1
           fi
           echo "API 已就绪（/health 200）"
 
+          # Q01 / e377：token 只从服务启动日志提取一次，立即遮蔽并原地脱敏；
+          # 后续步骤通过权限 600 的临时文件读取，不写 GITHUB_ENV、不输出原值。
+          bash scripts/ci/bootstrap-token.sh extract \
+            "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/bootstrap-token"
+
+          # 本次运行的临时登录密码也只落 600 文件，供验收与上传前逐值检查共用。
+          umask 077
+          printf 'Ci-%s-Tmp!9' "$(openssl rand -hex 8)" > "$RUNNER_TEMP/acceptance-password"
+          chmod 600 "$RUNNER_TEMP/acceptance-password"
+
       - name: 跑接口验收
         id: acceptance
         run: |
+          export PIM_BOOTSTRAP_TOKEN="$(cat "$RUNNER_TEMP/bootstrap-token")"
+          export ACCEPTANCE_PASSWORD="$(cat "$RUNNER_TEMP/acceptance-password")"
           set +e
           python3 scripts/ci/api-acceptance.py 2>&1 | tee "$RUNNER_TEMP/acceptance.log"
           RC=${PIPESTATUS[0]}
@@ -135,6 +148,35 @@ jobs:
           sleep 2
           pkill -9 -f "Pim.Api" 2>/dev/null || true
           echo "API 已停止"
+
+      - name: 上传前脱敏与逐值检查
+        if: always()
+        run: |
+          set -uo pipefail
+          RC=0
+          # 即使 token 提取步骤失败，也要先遮蔽日志里的通用格式，避免上传未脱敏工件。
+          for FILE in "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log"; do
+            [ -f "$FILE" ] || continue
+            bash scripts/ci/bootstrap-token.sh redact-line < "$FILE" > "$FILE.tmp"
+            mv "$FILE.tmp" "$FILE"
+          done
+          if [ -f "$RUNNER_TEMP/bootstrap-token" ]; then
+            bash scripts/ci/bootstrap-token.sh redact-value-file \
+              "$RUNNER_TEMP/bootstrap-token" \
+              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" || RC=1
+            bash scripts/ci/bootstrap-token.sh assert-absent-file \
+              "$RUNNER_TEMP/bootstrap-token" \
+              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" || RC=1
+          fi
+          if [ -f "$RUNNER_TEMP/acceptance-password" ]; then
+            bash scripts/ci/bootstrap-token.sh redact-value-file \
+              "$RUNNER_TEMP/acceptance-password" \
+              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" || RC=1
+            bash scripts/ci/bootstrap-token.sh assert-absent-file \
+              "$RUNNER_TEMP/acceptance-password" \
+              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" || RC=1
+          fi
+          exit $RC
 
       - name: 上传日志
         if: always()
@@ -157,6 +199,174 @@ jobs:
           else
             echo "未生成验收日志（API 可能没起来）" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  # ══════════════════════════════════════════════════════════════════
+  # Q01 / e377：真实 PostgreSQL + 两个 API 进程
+  #
+  # 单进程 WebApplicationFactory 只能证明同一进程内的并发。这里让两个
+  # `dotnet run` 进程共享同一临时库：后启动进程轮换 token，旧 token 必须失效，
+  # 新 token 在双进程并发初始化时只能建出一个管理员。
+  # ══════════════════════════════════════════════════════════════════
+  first-admin-real-db:
+    name: 首次管理员真实双进程
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: pim_ci
+          POSTGRES_PASSWORD: pim_ci_temporary
+          POSTGRES_DB: pim_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DOTNET_VERSION: '8.0.x'
+      PROBE_CONN: "Host=127.0.0.1;Port=5432;Database=pim_q01_probe;Username=pim_ci;Password=pim_ci_temporary"
+      FIRST_ADMIN_USERNAME: ci-first-admin
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Cache NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore + EF tools
+        run: |
+          dotnet restore Pim.sln
+          dotnet tool install --global dotnet-ef --version 8.0.11 || true
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          dotnet ef --version
+
+      - name: 独立探测库迁移
+        run: |
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          PGPASSWORD=pim_ci_temporary psql -h 127.0.0.1 -U pim_ci -d postgres \
+            -v ON_ERROR_STOP=1 -c 'CREATE DATABASE pim_q01_probe'
+          dotnet ef database update \
+            --project src/Pim.Infrastructure/Pim.Infrastructure.csproj \
+            --startup-project src/Pim.Api/Pim.Api.csproj \
+            --connection "$PROBE_CONN"
+
+      - name: 启动两个共享同库的 API 进程
+        run: |
+          set -euo pipefail
+          dotnet build src/Pim.Api/Pim.Api.csproj --no-restore
+          openssl genrsa -out "$RUNNER_TEMP/jwt.pem" 2048
+          umask 077
+          printf 'Ci-%s-Tmp!9' "$(openssl rand -hex 8)" > "$RUNNER_TEMP/first-admin-password"
+          chmod 600 "$RUNNER_TEMP/first-admin-password"
+
+          start_api() {
+            local port="$1"
+            local log="$2"
+            env \
+              ConnectionStrings__DefaultConnection="$PROBE_CONN" \
+              Jwt__PrivateKeyPath="$RUNNER_TEMP/jwt.pem" \
+              DataProtection__KeysPath="$RUNNER_TEMP/dp_keys" \
+              DisableHangfire=true \
+              ASPNETCORE_ENVIRONMENT=Test \
+              ASPNETCORE_URLS="http://127.0.0.1:$port" \
+              dotnet run --project src/Pim.Api --no-build --no-restore \
+              > "$log" 2>&1 &
+            echo $! > "${log}.pid"
+            local ready=0
+            for _ in $(seq 1 90); do
+              if curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+                ready=1
+                break
+              fi
+              sleep 2
+            done
+            if [ "$ready" != "1" ]; then
+              echo "::error::API:$port 未在 180s 内就绪"
+              tail -60 "$log" \
+                | bash scripts/ci/bootstrap-token.sh redact-line || true
+              exit 1
+            fi
+          }
+
+          start_api 5999 "$RUNNER_TEMP/api-a.log"
+          bash scripts/ci/bootstrap-token.sh extract \
+            "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/bootstrap-token-a"
+
+          # A 已完全启动后 B 才启动：B 启动时的轮换必须是最后一次 token 变更。
+          start_api 5998 "$RUNNER_TEMP/api-b.log"
+          bash scripts/ci/bootstrap-token.sh extract \
+            "$RUNNER_TEMP/api-b.log" "$RUNNER_TEMP/bootstrap-token-b"
+
+      - name: 双进程并发 / 重启 / 登录验收
+        run: |
+          set +e
+          PIM_BOOTSTRAP_TOKEN_A="$(cat "$RUNNER_TEMP/bootstrap-token-a")" \
+          PIM_BOOTSTRAP_TOKEN_B="$(cat "$RUNNER_TEMP/bootstrap-token-b")" \
+          FIRST_ADMIN_BASE_A="http://127.0.0.1:5999" \
+          FIRST_ADMIN_BASE_B="http://127.0.0.1:5998" \
+          FIRST_ADMIN_PASSWORD="$(cat "$RUNNER_TEMP/first-admin-password")" \
+          FIRST_ADMIN_USERNAME="$FIRST_ADMIN_USERNAME" \
+            python3 scripts/ci/first-admin-multiprocess-acceptance.py \
+            2>&1 | tee "$RUNNER_TEMP/first-admin-acceptance.log"
+          RC=${PIPESTATUS[0]}
+          exit $RC
+
+      - name: 停止 API
+        if: always()
+        run: |
+          pkill -f 'Pim.Api' 2>/dev/null || true
+          sleep 2
+          pkill -9 -f 'Pim.Api' 2>/dev/null || true
+
+      - name: 上传前脱敏与逐值检查
+        if: always()
+        run: |
+          set -uo pipefail
+          RC=0
+          for FILE in "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
+            "$RUNNER_TEMP/first-admin-acceptance.log"; do
+            [ -f "$FILE" ] || continue
+            bash scripts/ci/bootstrap-token.sh redact-line < "$FILE" > "$FILE.tmp"
+            mv "$FILE.tmp" "$FILE"
+          done
+          for VALUE_FILE in "$RUNNER_TEMP/bootstrap-token-a" \
+            "$RUNNER_TEMP/bootstrap-token-b" "$RUNNER_TEMP/first-admin-password"; do
+            [ -f "$VALUE_FILE" ] || continue
+            bash scripts/ci/bootstrap-token.sh redact-value-file "$VALUE_FILE" \
+              "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
+              "$RUNNER_TEMP/first-admin-acceptance.log" || RC=1
+            bash scripts/ci/bootstrap-token.sh assert-absent-file "$VALUE_FILE" \
+              "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
+              "$RUNNER_TEMP/first-admin-acceptance.log" || RC=1
+          done
+          exit $RC
+
+      - name: 上传真实双进程证据
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: first-admin-real-db-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/first-admin-acceptance.log
+            ${{ runner.temp }}/api-a.log
+            ${{ runner.temp }}/api-b.log
+          retention-days: 14
+          if-no-files-found: warn
 
   # ══════════════════════════════════════════════════════════════════
   # 前端 + 模拟上游验收
@@ -264,10 +474,18 @@ jobs:
           done
           if [ "$READY" != "1" ]; then
             echo "::error::API 未在 180s 内就绪"
-            tail -60 "$RUNNER_TEMP/api.log" || true
+            tail -60 "$RUNNER_TEMP/api.log" \
+              | bash scripts/ci/bootstrap-token.sh redact-line || true
             exit 1
           fi
           echo "✅ API 就绪"
+
+          # Q01：启动日志里的 token 只提取到 runner 内存/600 文件，随后立即脱敏。
+          bash scripts/ci/bootstrap-token.sh extract \
+            "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/bootstrap-token"
+          umask 077
+          printf 'Ci-%s-Tmp!9' "$(openssl rand -hex 8)" > "$RUNNER_TEMP/acceptance-password"
+          chmod 600 "$RUNNER_TEMP/acceptance-password"
 
           # 等 fake-ai
           for _ in $(seq 1 30); do
@@ -285,11 +503,15 @@ jobs:
           npm ci
           npm run build
 
+      - name: 安装 Chromium（首次管理员浏览器验收）
+        working-directory: web/client-web
+        run: npx playwright install --with-deps chromium
+
       - name: 起 preview 并做冒烟检查
         run: |
           set -euo pipefail
           cd web/client-web
-          nohup npm run preview -- --host 127.0.0.1 --port 4173 \
+          PIM_API_TARGET="$API_BASE" nohup npm run preview -- --host 127.0.0.1 --port 4173 \
             > "$RUNNER_TEMP/preview.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/preview.pid"
 
@@ -347,6 +569,17 @@ jobs:
           if [ "$FAIL" = "1" ]; then echo "::error::冒烟检查有失败项"; exit 1; fi
           echo "四服务共存冒烟检查全部通过"
 
+      - name: 首次管理员浏览器验收
+        working-directory: web/client-web
+        env:
+          PIM_QA_BASE: http://127.0.0.1:4173
+          PIM_QA_ADMIN_USERNAME: qa-first-admin
+          PIM_QA_MEMBER_USERNAME: qa-member
+        run: |
+          export PIM_BOOTSTRAP_TOKEN="$(cat "$RUNNER_TEMP/bootstrap-token")"
+          export PIM_QA_PASSWORD="$(cat "$RUNNER_TEMP/acceptance-password")"
+          node scripts/qa-first-admin.mjs
+
       - name: 停止服务
         if: always()
         run: |
@@ -358,6 +591,27 @@ jobs:
           pkill -f 'vite preview' 2>/dev/null || true
           sleep 2
           echo "已停止"
+
+      - name: 上传前脱敏与逐值检查
+        if: always()
+        run: |
+          set -uo pipefail
+          RC=0
+          # 即使 token 提取步骤失败，也要先遮蔽日志里的通用格式，避免上传未脱敏工件。
+          for FILE in "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/fake-ai.log" "$RUNNER_TEMP/preview.log"; do
+            [ -f "$FILE" ] || continue
+            bash scripts/ci/bootstrap-token.sh redact-line < "$FILE" > "$FILE.tmp"
+            mv "$FILE.tmp" "$FILE"
+          done
+          for VALUE_FILE in "$RUNNER_TEMP/bootstrap-token" \
+            "$RUNNER_TEMP/acceptance-password"; do
+            [ -f "$VALUE_FILE" ] || continue
+            bash scripts/ci/bootstrap-token.sh redact-value-file "$VALUE_FILE" \
+              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/fake-ai.log" "$RUNNER_TEMP/preview.log" || RC=1
+            bash scripts/ci/bootstrap-token.sh assert-absent-file "$VALUE_FILE" \
+              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/fake-ai.log" "$RUNNER_TEMP/preview.log" || RC=1
+          done
+          exit $RC
 
       - name: 上传日志
         if: always()

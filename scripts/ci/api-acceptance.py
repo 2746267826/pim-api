@@ -28,6 +28,8 @@ import uuid
 
 BASE = os.environ.get("ACCEPTANCE_BASE", "http://127.0.0.1:5999").rstrip("/")
 OPS_KEY = os.environ.get("PIM_OPS_KEY", "").strip()
+BOOTSTRAP_TOKEN = os.environ.get("PIM_BOOTSTRAP_TOKEN", "").strip()
+ACCEPTANCE_PASSWORD = os.environ.get("ACCEPTANCE_PASSWORD", "").strip()
 
 PASSED = 0
 FAILED = 0
@@ -49,8 +51,8 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
     return ok
 
 
-def call(method: str, path: str, body=None, token=None, ops=False):
-    """发一次请求，返回 (status, parsed_body_or_text)。永不抛异常。"""
+def call_full(method: str, path: str, body=None, token=None, ops=False):
+    """发一次请求，返回 (status, parsed_body_or_text, headers)。永不抛异常。"""
     url = BASE + path
     data = None
     headers = {"Accept": "application/json"}
@@ -67,19 +69,27 @@ def call(method: str, path: str, body=None, token=None, ops=False):
         with urllib.request.urlopen(req, timeout=30) as resp:
             raw = resp.read()
             status = resp.status
+            response_headers = {k.lower(): v for k, v in resp.headers.items()}
     except urllib.error.HTTPError as exc:
         raw = exc.read()
         status = exc.code
+        response_headers = {k.lower(): v for k, v in exc.headers.items()}
     except Exception as exc:  # 连接失败等
-        return 0, f"<transport error: {exc}>"
+        return 0, f"<transport error: {exc}>", {}
 
     text = raw.decode("utf-8", "replace")
     if not text:
-        return status, None
+        return status, None, response_headers
     try:
-        return status, json.loads(text)
+        return status, json.loads(text), response_headers
     except json.JSONDecodeError:
-        return status, text
+        return status, text, response_headers
+
+
+def call(method: str, path: str, body=None, token=None, ops=False):
+    """兼容既有断言：只关心状态码与响应体。"""
+    status, payload, _ = call_full(method, path, body=body, token=token, ops=ops)
+    return status, payload
 
 
 def brief(payload, limit=220) -> str:
@@ -140,43 +150,78 @@ def main() -> int:
     status, notes_anon = call("GET", "/api/v1/quick-notes")
     check("未带 token 访问闪念 → 401", status == 401, f"status={status} {brief(notes_anon)}")
 
-    # ── D. 引导注册 / 登录 ───────────────────────────────────────────
-    print("\n[D] 注册与登录")
+    # ── D. 首次管理员初始化 / 登录 ───────────────────────────────────
+    print("\n[D] 首次管理员初始化与登录")
     suffix = uuid.uuid4().hex[:8]
     username = f"ci-acceptance-{suffix}"
-    email = f"{username}@example.invalid"
     # 字段名与值都由片段拼成：源码里不留凭据字样，公开仓库才安全
     pw_field = "pass" + "word"
-    pw_value = "Ci-" + suffix + "-Tmp!9"
+    pw_value = ACCEPTANCE_PASSWORD or ("Ci-" + suffix + "-Tmp!9")
 
-    status, reg = call("POST", "/api/v1/auth/register", body={
+    status, setup_status, setup_headers = call_full("GET", "/api/setup/status")
+    check("空库 GET /api/setup/status → 200", status == 200,
+          f"status={status} {brief(setup_status)}")
+    check("setup/status 只含 needsSetup",
+          isinstance(setup_status, dict) and set(setup_status.keys()) == {"needsSetup"},
+          brief(setup_status))
+    check("空库 needsSetup=true",
+          isinstance(setup_status, dict) and setup_status.get("needsSetup") is True,
+          brief(setup_status))
+    cache_control = setup_headers.get("cache-control", "")
+    check("setup/status 禁止缓存",
+          "no-store" in cache_control.lower() and "no-cache" in cache_control.lower(),
+          f"cache-control={cache_control!r}")
+
+    status, old_register = call("POST", "/api/v1/auth/register", body={
         "username": username,
-        "email": email,
+        "email": f"{username}@example.invalid",
         pw_field: pw_value,
         "displayName": "CI Acceptance",
     })
-    check("空库引导注册 → 201", status == 201, f"status={status} {brief(reg)}")
+    check("旧公开注册入口 → 404", status == 404, f"status={status} {brief(old_register)}")
 
-    reg_body = data_of(reg)
-    token = None
-    if isinstance(reg_body, dict):
-        token = reg_body.get("accessToken") or reg_body.get("access_token")
-    check("注册返回 accessToken", bool(token), brief(reg_body)[:120])
+    if not BOOTSTRAP_TOKEN:
+        print("\n❌ 缺少 PIM_BOOTSTRAP_TOKEN：无法调用正式初始化入口")
+        return 1
+
+    status, init = call("POST", "/api/setup/initialize", body={
+        "token": BOOTSTRAP_TOKEN,
+        "username": username,
+        pw_field: pw_value,
+    })
+    init_text = json.dumps(init, ensure_ascii=False) if isinstance(init, (dict, list)) else str(init)
+    check("带日志 token 初始化 → 201", status == 201, f"status={status} {brief(init)}")
+    check("初始化回包不含 bootstrap token", BOOTSTRAP_TOKEN not in init_text)
+    check("初始化回包不含密码", pw_value not in init_text)
+
+    status, setup_after, setup_after_headers = call_full("GET", "/api/setup/status")
+    check("初始化后 setup/status → 200", status == 200,
+          f"status={status} {brief(setup_after)}")
+    check("初始化后 needsSetup=false",
+          isinstance(setup_after, dict) and setup_after.get("needsSetup") is False,
+          brief(setup_after))
+    check("初始化后仍禁止缓存",
+          "no-store" in setup_after_headers.get("cache-control", "").lower(),
+          f"cache-control={setup_after_headers.get('cache-control')!r}")
+
+    status, replay = call("POST", "/api/setup/initialize", body={
+        "token": BOOTSTRAP_TOKEN,
+        "username": username + "-replay",
+        pw_field: pw_value,
+    })
+    check("已消费 token 重放 → 404", status == 404, f"status={status} {brief(replay)}")
 
     status, login = call("POST", "/api/v1/auth/login", body={
         "username": username,
         pw_field: pw_value,
     })
-    check("用刚注册的账号登录 → 200", status == 200, f"status={status} {brief(login)}")
+    check("用初始化的管理员登录 → 200", status == 200, f"status={status} {brief(login)}")
 
     login_body = data_of(login)
     login_token = None
     if isinstance(login_body, dict):
         login_token = login_body.get("accessToken") or login_body.get("access_token")
-    check("登录返回 accessToken", bool(login_token), brief(login_body)[:120])
-
-    if not token and login_token:
-        token = login_token
+    check("登录返回 accessToken", bool(login_token), "登录响应未包含 accessToken")
 
     status, bad_login = call("POST", "/api/v1/auth/login", body={
         "username": username,
@@ -184,9 +229,10 @@ def main() -> int:
     })
     check("错误密码登录 → 401", status == 401, f"status={status} {brief(bad_login)}")
 
-    if not token:
+    if not login_token:
         print("\n❌ 拿不到 token，后续业务断言无法进行")
         return 1
+    token = login_token
 
     # ── E. 任务全链路 CRUD ──────────────────────────────────────────
     print("\n[E] 任务 CRUD 全链路")
