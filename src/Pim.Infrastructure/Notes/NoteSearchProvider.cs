@@ -48,49 +48,66 @@ public sealed class NoteSearchProvider(
         var matches = new List<SearchResult>();
 
         var evaluated = new List<EvaluatedSource>(sources.Count);
-        foreach (var source in sources)
+        foreach (var noteGroup in sources.GroupBy(source => source.NoteId))
         {
-            var allFields = ReadFields(source)
-                .Select(field => field with
+            HashSet<SearchField>? currentPositions = null;
+            foreach (var source in noteGroup.OrderByDescending(source => source.IsCurrent))
+            {
+                var allFields = ReadFields(source)
+                    .Select(field => field with
+                    {
+                        VersionId = source.VersionId,
+                        Pending = source.Pending
+                    })
+                    .ToList();
+                var fields = allFields
+                    .Where(field => IsSelectedField(field.Name, query.NoteFields))
+                    .ToList();
+                // Snapshots describe the note-level current derived artifacts. A pending conflict
+                // version must not inherit them, or pending text could satisfy a query through the
+                // cloud summary that it does not actually contain.
+                if (source.IsCurrent && snapshots.TryGetValue(source.NoteId, out var snapshot))
                 {
-                    VersionId = source.VersionId,
-                    Pending = source.Pending
-                })
-                .ToList();
-            var fields = allFields
-                .Where(field => IsSelectedField(field.Name, query.NoteFields))
-                .ToList();
-            // Snapshots describe the note-level current derived artifacts. A pending conflict
-            // version must not inherit them, or pending text could satisfy a query through the
-            // cloud summary that it does not actually contain.
-            if (source.IsCurrent && snapshots.TryGetValue(source.NoteId, out var snapshot))
-            {
-                AddSelectedField(fields, query.NoteFields, "record", "完整记录",
-                    snapshot.CompleteRecord, 48, versionId: source.VersionId);
-                AddSelectedField(fields, query.NoteFields, "analysis", "独立分析",
-                    snapshot.IndependentAnalysis, 45, versionId: source.VersionId);
-            }
-            if (IsSelectedField("transcript", query.NoteFields) &&
-                transcripts.TryGetValue((source.NoteId, source.VersionId), out var noteTranscripts))
-            {
-                foreach (var transcript in noteTranscripts)
-                    AddField(fields, "transcript", "转写", transcript.Text, 42,
-                        transcript.Index, transcript.VersionId, transcript.TaskId,
-                        transcript.SegmentIndex, transcript.EvidenceId, pending: source.Pending);
-            }
-            if (visionFields.TryGetValue((source.NoteId, source.VersionId), out var noteVision))
-            {
-                foreach (var vision in noteVision)
+                    AddSelectedField(fields, query.NoteFields, "record", "完整记录",
+                        snapshot.CompleteRecord, 48, versionId: source.VersionId);
+                    AddSelectedField(fields, query.NoteFields, "analysis", "独立分析",
+                        snapshot.IndependentAnalysis, 45, versionId: source.VersionId);
+                }
+                if (IsSelectedField("transcript", query.NoteFields) &&
+                    transcripts.TryGetValue((source.NoteId, source.VersionId),
+                        out var noteTranscripts))
                 {
-                    if (!IsSelectedField(vision.Field, query.NoteFields)) continue;
-                    AddField(fields, vision.Field, vision.Label, vision.Text, 40,
-                        vision.Index, vision.VersionId, vision.TaskId, null, vision.EvidenceId,
-                        vision.SourceId, source.Pending);
+                    foreach (var transcript in noteTranscripts)
+                        AddField(fields, "transcript", "转写", transcript.Text, 42,
+                            transcript.Index, transcript.VersionId, transcript.TaskId,
+                            transcript.SegmentIndex, transcript.EvidenceId,
+                            pending: source.Pending);
+                }
+                if (visionFields.TryGetValue((source.NoteId, source.VersionId),
+                        out var noteVision))
+                {
+                    foreach (var vision in noteVision)
+                    {
+                        if (!IsSelectedField(vision.Field, query.NoteFields)) continue;
+                        AddField(fields, vision.Field, vision.Label, vision.Text, 40,
+                            vision.Index, vision.VersionId, vision.TaskId, null,
+                            vision.EvidenceId, vision.SourceId, source.Pending);
+                    }
+                }
+
+                // A candidate's shared block must be excluded before the per-label location
+                // selection, otherwise the excluded first body block would consume the label
+                // and hide a later candidate-only block.
+                var match = Match(fields, query,
+                    source.IsCurrent ? null : currentPositions);
+                evaluated.Add(new EvaluatedSource(source, allFields, fields, match));
+                if (source.IsCurrent && match.Matches)
+                {
+                    currentPositions = match.MatchedFieldValues
+                        .Select(FieldPosition)
+                        .ToHashSet();
                 }
             }
-
-            var match = Match(fields, query);
-            evaluated.Add(new EvaluatedSource(source, allFields, fields, match));
         }
 
         foreach (var group in evaluated.Where(item => item.Match.Matches)
@@ -456,11 +473,13 @@ public sealed class NoteSearchProvider(
                 taskId, segmentIndex, evidenceId, pending));
     }
 
-    private static MatchResult Match(IReadOnlyList<SearchField> fields, SearchProviderQuery query)
+    private static MatchResult Match(IReadOnlyList<SearchField> fields, SearchProviderQuery query,
+        IReadOnlySet<SearchField>? excludedPositions = null)
     {
         var matchedTerms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var matchedFields = new List<string>();
         var locations = new List<SearchFieldLocation>();
+        var matchedFieldValues = new List<SearchField>();
         var seenLabels = new HashSet<string>(StringComparer.Ordinal);
         var seenTranscriptLocations = new HashSet<string>(StringComparer.Ordinal);
         double score = 0;
@@ -470,13 +489,23 @@ public sealed class NoteSearchProvider(
                 .Where(term => field.Text.Contains(term, StringComparison.OrdinalIgnoreCase))
                 .ToArray();
             if (hits.Length == 0) continue;
+            matchedFieldValues.Add(field);
+            var excluded = excludedPositions is not null &&
+                excludedPositions.Contains(FieldPosition(field));
             foreach (var term in hits)
             {
                 matchedTerms.Add(term);
-                score += field.Name == "title"
-                    ? TitleScore(field.Text, term)
-                    : field.Score;
+                if (!excluded)
+                {
+                    score += field.Name == "title"
+                        ? TitleScore(field.Text, term)
+                        : field.Score;
+                }
             }
+            // Shared candidate positions belong to the current source. Exclude them before
+            // the per-label selection so a later candidate-only block can still become the
+            // visible pending location.
+            if (excluded) continue;
             var newLabel = seenLabels.Add(field.Label);
             if (newLabel) matchedFields.Add(field.Label);
             // A transcript location is keyed by the receipt identity, so two ASR tasks that hit
@@ -505,8 +534,11 @@ public sealed class NoteSearchProvider(
         var matches = query.Match == SearchMatchMode.All
             ? query.Terms.All(term => matchedTerms.Contains(term))
             : matchedTerms.Count > 0;
-        return new MatchResult(matches, score, matchedFields, locations);
+        return new MatchResult(matches, score, matchedFields, locations, matchedFieldValues);
     }
+
+    private static SearchField FieldPosition(SearchField field) =>
+        field with { Score = 0, VersionId = null, Pending = false };
 
     private static string Excerpt(string text, IReadOnlyList<string> terms, int maxLength = 60)
     {
@@ -619,5 +651,6 @@ public sealed class NoteSearchProvider(
         bool Matches,
         double Score,
         IReadOnlyList<string> MatchedFields,
-        IReadOnlyList<SearchFieldLocation> FieldLocations);
+        IReadOnlyList<SearchFieldLocation> FieldLocations,
+        IReadOnlyList<SearchField> MatchedFieldValues);
 }

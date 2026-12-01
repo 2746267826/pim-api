@@ -224,6 +224,102 @@ public sealed class NoteSearchSourcesTests : IDisposable
     }
 
     [Fact]
+    public async Task SharedConflictPositionIsReportedOnlyAsTheCurrentOrdinarySource()
+    {
+        using var factory = CreateHost();
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            factory, "note-search-shared-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+        var noteId = Guid.NewGuid();
+        var currentVersion = Guid.NewGuid();
+        const string sharedText = "共有兼容文字";
+        await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "共享位置笔记", 1_700_000_000_000L, 1_700_000_000_000L,
+            noteId, currentVersion, null, 1,
+            [Markdown(sharedText), Markdown(sharedText + " 第二段"), Markdown("云端独有")]));
+        var pendingVersion = Guid.NewGuid();
+        await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "共享位置笔记", 1_700_000_000_000L, 1_700_000_100_000L,
+            noteId, pendingVersion, Guid.NewGuid(), 2,
+            [Markdown(sharedText), Markdown(sharedText + " 第二段"), Markdown("候选独有")]));
+
+        // Both versions contain the same block at the same position. The current ordinary
+        // source owns that position; the candidate must not add a second pending copy.
+        var shared = await SearchAsync(client, "q=" + Uri.EscapeDataString(sharedText) +
+            "&scope=note&noteFields=body");
+        var sharedItem = Assert.Single(shared.GetProperty("items").EnumerateArray());
+        Assert.True(sharedItem.GetProperty("hasConflict").GetBoolean());
+        var sharedLocation = Assert.Single(
+            sharedItem.GetProperty("fieldLocations").EnumerateArray());
+        Assert.Equal(currentVersion, sharedLocation.GetProperty("versionId").GetGuid());
+        Assert.False(sharedLocation.GetProperty("pending").GetBoolean());
+        Assert.Equal(1, sharedLocation.GetProperty("index").GetInt32());
+
+        // Candidate-only text keeps its real pending identity.
+        var pending = await SearchAsync(client, "q=" +
+            Uri.EscapeDataString("候选独有") + "&scope=note&noteFields=body");
+        var pendingLocation = Assert.Single(Assert.Single(
+            pending.GetProperty("items").EnumerateArray())
+            .GetProperty("fieldLocations").EnumerateArray());
+        Assert.Equal(pendingVersion, pendingLocation.GetProperty("versionId").GetGuid());
+        Assert.True(pendingLocation.GetProperty("pending").GetBoolean());
+
+        // `any(shared, candidate-only)` must keep the current shared position and still expose
+        // the candidate-only block that follows two shared blocks in the same body label.
+        var any = await SearchAsync(client, "q=" +
+            Uri.EscapeDataString(sharedText + " 候选独有") +
+            "&scope=note&match=any&noteFields=body");
+        var anyLocations = Assert.Single(any.GetProperty("items").EnumerateArray())
+            .GetProperty("fieldLocations").EnumerateArray().ToArray();
+        Assert.Equal(2, anyLocations.Length);
+        Assert.Contains(anyLocations, item =>
+            item.GetProperty("versionId").GetGuid() == currentVersion &&
+            !item.GetProperty("pending").GetBoolean() &&
+            item.GetProperty("index").GetInt32() == 1);
+        Assert.Contains(anyLocations, item =>
+            item.GetProperty("versionId").GetGuid() == pendingVersion &&
+            item.GetProperty("pending").GetBoolean() &&
+            item.GetProperty("index").GetInt32() == 3);
+    }
+
+    [Fact]
+    public async Task SameExcerptWithDifferentFullTextKeepsBothConflictLocations()
+    {
+        using var factory = CreateHost();
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            factory, "note-search-excerpt-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+        var noteId = Guid.NewGuid();
+        var currentVersion = Guid.NewGuid();
+        const string term = "摘录词";
+        var sharedPrefix = term + new string('共', 100);
+        await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "同摘录笔记", 1_700_000_000_000L, 1_700_000_000_000L,
+            noteId, currentVersion, null, 1,
+            [Markdown(sharedPrefix + "当前尾部")]));
+        var pendingVersion = Guid.NewGuid();
+        await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "同摘录笔记", 1_700_000_000_000L, 1_700_000_100_000L,
+            noteId, pendingVersion, Guid.NewGuid(), 2,
+            [Markdown(sharedPrefix + "候选尾部")]));
+
+        var shared = await SearchAsync(client, "q=" + Uri.EscapeDataString(term) +
+            "&scope=note&noteFields=body");
+        var sharedItem = Assert.Single(shared.GetProperty("items").EnumerateArray());
+        var locations = sharedItem.GetProperty("fieldLocations").EnumerateArray().ToArray();
+        Assert.Equal(2, locations.Length);
+        Assert.All(locations, location => Assert.Equal(
+            locations[0].GetProperty("excerpt").GetString(),
+            location.GetProperty("excerpt").GetString()));
+        Assert.Contains(locations, location =>
+            location.GetProperty("versionId").GetGuid() == currentVersion &&
+            !location.GetProperty("pending").GetBoolean());
+        Assert.Contains(locations, location =>
+            location.GetProperty("versionId").GetGuid() == pendingVersion &&
+            location.GetProperty("pending").GetBoolean());
+    }
+
+    [Fact]
     public async Task ConfirmingCloudResolvesOnlyViewedCandidateAndKeepsEveryOriginalPackage()
     {
         using var factory = CreateHost();

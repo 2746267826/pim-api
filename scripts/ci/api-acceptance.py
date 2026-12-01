@@ -786,6 +786,15 @@ def verify_conflict_search(jia_token, yi_token, note_id, base, current, pending,
     search("确认后待确认独有词退出日常搜索", pending_term)
     search("确认后云端原词仍命中并退出冲突态", cloud_term, [cloud_location], has_conflict=False)
     search("确认后兼容文字仍命中", shared_term, [shared_location], has_conflict=False)
+    shared_before = next(row for row in reads
+                         if row["label"] == "共有兼容文字以当前版普通来源呈现")
+    shared_after = next(row for row in reads
+                        if row["label"] == "确认后兼容文字仍命中")
+    shared_score_before = (shared_before["items"] or [{}])[0].get("score")
+    shared_score_after = (shared_after["items"] or [{}])[0].get("score")
+    check("A04-07 共有兼容文字确认前后相关度一致",
+          shared_score_before is not None and shared_score_before == shared_score_after,
+          f"before={shared_score_before} after={shared_score_after}")
 
 
 def verify_search_continuation(token):
