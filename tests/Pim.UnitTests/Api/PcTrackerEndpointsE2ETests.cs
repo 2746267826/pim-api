@@ -458,23 +458,15 @@ public sealed class PcTrackerEndpointsE2ETests
 
     /// <summary>
     /// 创建带 Bearer 的客户端：/api/v1/pc 的读组自 2026-10 起要求鉴权（修复匿名可读），
-    /// 测试与真实客户端一致走 register 拿 token（内存库上 register 可用）。
+    /// 测试用隔离夹具落用户后走真实登录拿 token。
     /// </summary>
     private static async Task<HttpClient> CreateAuthedClientAsync(WebApplicationFactory<Program> factory)
     {
         var client = factory.CreateClient();
         var username = $"pc-e2e-{Guid.NewGuid():N}"[..24];
-        var resp = await client.PostAsJsonAsync("/api/v1/auth/register", new
-        {
-            username,
-            email = $"{username}@example.com",
-            password = "password123",
-            displayName = "pc-e2e"
-        });
-        resp.EnsureSuccessStatusCode();
-        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
-        var token = doc.RootElement.GetProperty("data").GetProperty("accessToken").GetString();
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        var session = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, username);
+        client.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue("Bearer", session.AccessToken);
         return client;
     }
 
@@ -486,9 +478,7 @@ public sealed class PcTrackerEndpointsE2ETests
         {
             b.UseSetting("DisableHangfire", "true").UseSetting("Database:Migrations:FailFast", "false");
             b.UseSetting("GitHub:Repo", "invalid/invalid-test-repo-xyz");
-            // WO-AUTH-REGISTER-20261014：公开注册默认关闭；本文件靠注册造号，
-            // 按决策记录 §2 在测试工厂里显式开启开关（不是删用例/跳用例换绿灯）。
-            b.UseSetting("Auth:AllowPublicRegistration", "true");
+            // Q01 / e377：公开注册已移除；本文件用隔离夹具落用户后走真实登录。
             b.ConfigureServices(services =>
             {
                 var descriptor = services.SingleOrDefault(d => d.ServiceType == typeof(DbContextOptions<PimDbContext>));

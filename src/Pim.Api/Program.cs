@@ -1,5 +1,6 @@
 using Hangfire;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.EntityFrameworkCore;
 using Pim.Api;
@@ -23,6 +24,8 @@ using Pim.Infrastructure.Operations;
 using Pim.Module.Mcp.Services;
 using Prometheus;
 using Serilog;
+using System.Globalization;
+using System.Threading.RateLimiting;
 
 // --mcp-stdio: dedicated local-process MCP stdio server. Stdout carries ONLY the MCP
 // protocol, so console logs must go to stderr (serilog text writer sink) in that mode.
@@ -132,6 +135,33 @@ builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(optio
     options.MultipartBodyLengthLimit = 132L * 1024 * 1024;
 });
 builder.Services.AddPimAuth();
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy(SetupEndpoints.InitializeRateLimitPolicy, httpContext =>
+    {
+        var partitionKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(partitionKey, _ => new FixedWindowRateLimiterOptions
+        {
+            // 一次性 256-bit token 本身不可爆破；限流用于兜住错误配置/脚本重试。
+            PermitLimit = builder.Configuration.GetValue("Auth:Setup:RateLimit:PermitLimit", 10),
+            Window = TimeSpan.FromMinutes(builder.Configuration.GetValue("Auth:Setup:RateLimit:WindowMinutes", 15)),
+            QueueLimit = 0,
+            AutoReplenishment = true
+        });
+    });
+    options.OnRejected = async (context, ct) =>
+    {
+        context.HttpContext.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+        if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+        {
+            context.HttpContext.Response.Headers.RetryAfter =
+                ((int)retryAfter.TotalSeconds).ToString(CultureInfo.InvariantCulture);
+        }
+        await context.HttpContext.Response.WriteAsJsonAsync(
+            ApiResponse<string>.Error(42900, "请求过于频繁，请稍后再试"), ct);
+    };
+});
 builder.Services.AddOptions<Pim.Infrastructure.Notes.NoteMaterialUploadOptions>()
     .Bind(builder.Configuration.GetSection("NativeNotes"))
     .Validate(options => options.IsValid(), "NativeNotes storage configuration is invalid")
@@ -337,6 +367,7 @@ app.UseMiddleware<OpsRateLimitMiddleware>();
 app.UseMiddleware<OpsKeyMiddleware>();
 app.UseMiddleware<McpScopedTokenMiddleware>();
 app.UseAuthorization();
+app.UseRateLimiter();
 try
 {
     app.UseHangfireDashboard("/hangfire", new DashboardOptions
@@ -421,6 +452,31 @@ catch (Exception ex)
     Log.Warning(ex, "Admin bootstrap failed; the API will start but admin-only endpoints may be unreachable.");
 }
 
+// Q01 / e377：空库首次管理员初始化的一次性 token。
+// 只在启动阶段输出明文，24 小时有效；库非空时不生成，重启且仍为空则轮换并使旧 token 失效。
+// 测试宿主可显式关闭日志（Auth:Setup:LogBootstrapToken=false），避免进程内 token 进入测试输出/工件。
+var logBootstrapToken = builder.Configuration.GetValue(
+    "Auth:Setup:LogBootstrapToken", true);
+try
+{
+    using (var scope = app.Services.CreateScope())
+    {
+        var tokenStore = scope.ServiceProvider
+            .GetRequiredService<Pim.Infrastructure.Auth.IFirstAdminBootstrapTokenStore>();
+        var bootstrapToken = await tokenStore.RotateIfDatabaseEmptyAsync(CancellationToken.None);
+        if (bootstrapToken is not null && logBootstrapToken)
+        {
+            Log.Warning(
+                "PIM_BOOTSTRAP_TOKEN={BootstrapToken}（一次性，24 小时有效；库仍为空时重启会重新生成，旧 token 立即作废）",
+                bootstrapToken);
+        }
+    }
+}
+catch (Exception ex)
+{
+    Log.Error(ex, "首次管理员 bootstrap token 生成失败；空库将无法完成初始化。");
+}
+
 // Health check endpoint
 app.MapGet("/health", () => Results.Ok(new HealthResponse("healthy", DateTimeOffset.UtcNow)))
     .AllowAnonymous()
@@ -454,6 +510,7 @@ app.MapVersionEndpoints();
 // Auth endpoints (before modules so they're not auth-protected)
 app.MapAuthEndpoints();
 app.MapAdminEndpoints();
+app.MapSetupEndpoints();
 
 // Search endpoint (uses ISearchProvider from modules)
 app.MapSearchEndpoints();

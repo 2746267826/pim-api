@@ -12,6 +12,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Operations;
+using Pim.UnitTests.Api;
 using Pim.UnitTests.Harness.RealDb;
 using Xunit;
 using Xunit.Abstractions;
@@ -30,7 +31,7 @@ namespace Pim.UnitTests.Invariants;
 /// </para>
 ///
 /// <para>
-/// 本用例会在镜像库里注册一次性测试账号（镜像库是可丢弃、可随意改写的），
+/// 本用例会在镜像库里落一次性测试账号（镜像库是可丢弃、可随意改写的），
 /// 除此之外只读：体检链路本身不写任何业务表。
 /// </para>
 /// </summary>
@@ -161,8 +162,7 @@ public class DataReliabilityAssessmentWindowRealDbTests
     private async Task AssertExportCarriesSplitMarkerAsync(string connectionString)
     {
         using var factory = CreateFactory(connectionString, assessmentWindowHours: 168, processStartedAgo: TimeSpan.FromHours(1));
-        var anonymous = factory.CreateClient();
-        var token = await RegisterThrowawayUserAsync(anonymous);
+        var token = await CreateThrowawayUserAsync(factory);
 
         using var user = factory.CreateClient();
         user.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -245,8 +245,7 @@ public class DataReliabilityAssessmentWindowRealDbTests
         TimeSpan? processStartedAgo = null)
     {
         using var factory = CreateFactory(connectionString, assessmentWindowHours, processStartedAgo);
-        var anonymous = factory.CreateClient();
-        var token = await RegisterThrowawayUserAsync(anonymous);
+        var token = await CreateThrowawayUserAsync(factory);
 
         using var user = factory.CreateClient();
         user.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -301,9 +300,7 @@ public class DataReliabilityAssessmentWindowRealDbTests
             builder.UseSetting("DisableHangfire", "true");
             builder.UseSetting("Database:Migrations:FailFast", "false");
             builder.UseSetting("GitHub:Repo", "invalid/invalid-test-repo-xyz");
-            // WO-AUTH-REGISTER-20261014：公开注册默认关闭；本文件靠注册造号，
-            // 按决策记录 §2 在测试工厂里显式开启开关（不是删用例/跳用例换绿灯）。
-            builder.UseSetting("Auth:AllowPublicRegistration", "true");
+            // Q01 / e377：公开注册已移除；本文件用隔离夹具落用户后走真实登录。
             builder.UseSetting("ConnectionStrings:DefaultConnection", connectionString);
             builder.UseSetting("Invariants:AssessmentWindowHours", assessmentWindowHours.ToString(System.Globalization.CultureInfo.InvariantCulture));
             builder.UseSetting("Invariants:CoverageWindowHours", "24");
@@ -340,20 +337,10 @@ public class DataReliabilityAssessmentWindowRealDbTests
         public DateTimeOffset ProcessStartedAtUtc { get; }
     }
 
-    private static async Task<string> RegisterThrowawayUserAsync(HttpClient client)
+    private static async Task<string> CreateThrowawayUserAsync(WebApplicationFactory<Program> factory)
     {
         var username = ("relwin-" + Guid.NewGuid().ToString("N"))[..18];
-        var response = await client.PostAsJsonAsync("/api/v1/auth/register", new
-        {
-            username,
-            email = $"{username}@example.com",
-            password = "password123",
-            displayName = username
-        });
-        response.EnsureSuccessStatusCode();
-
-        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        return document.RootElement.GetProperty("data").GetProperty("accessToken").GetString()!;
+        return (await AuthRegistrationTestHost.SeedAndLoginAsync(factory, username)).AccessToken;
     }
 
     private static string ResolveMirrorConnectionString()

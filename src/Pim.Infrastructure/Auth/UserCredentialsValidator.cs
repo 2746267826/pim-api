@@ -6,9 +6,10 @@ public readonly record struct CredentialValidationError(int Code, string Message
 /// <summary>
 /// 账号凭据校验（用户名 / 邮箱 / 密码 / 显示名）。
 ///
-/// 公开注册（<c>POST /api/v1/auth/register</c>）与管理员建号（<c>POST /api/v1/admin/users</c>）
-/// 共用同一套口径与错误码：<c>40001</c>–<c>40008</c>（现状核实现 §1.1，已冻结）。
-/// 抽出来的目的是**不允许两处各写一份**——一旦分叉，两条入口的校验就会漂移。
+/// 管理员建号（<c>POST /api/v1/admin/users</c>）使用本口径与错误码：
+/// <c>40001</c>–<c>40008</c>（现状核实现 §1.1，已冻结）。
+/// 首次管理员初始化（<c>POST /api/setup/initialize</c>）按 e377 统一返回「token 或参数无效」，
+/// 不复用这里的细分错误码；其余账号创建入口仍共用本口径，避免校验漂移。
 ///
 /// 判定顺序与原有注册实现逐条一致（先空值、再格式、再长度）：
 ///   40001 用户名空 / 40002 邮箱空 / 40003 邮箱格式非法 / 40004 密码 &lt; 8 /

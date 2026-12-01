@@ -15,29 +15,20 @@ using Xunit;
 namespace Pim.UnitTests.Api;
 
 /// <summary>
-/// WO-AUTH-REGISTER-20261014 阶段一共用测试宿主。
+/// 认证/首次管理员初始化共用测试宿主。
 ///
 /// 与既有 E2E 同构：真实宿主装配（真实路由 / 真实鉴权 / 真实服务层）+ 隔离 InMemory 库。
-/// 额外提供两件事，避免每个用例重复样板：
-///   1. <c>Auth:AllowPublicRegistration</c> 可显式注入 <c>true</c> / <c>false</c>，
-///      也可以**完全不注入**（用于验证「未配置 == 显式 false」的缺省语义）；
-///   2. 注册 / 登录 / 建种子用户 / 数表行数 的常用助手。
+/// Q01 / e377 起公开注册已移除：需要会话的用例走「隔离夹具落用户 + 真实登录」，
+/// 需要验证初始化链路的用例通过 DI 取一次性 bootstrap token 再调用正式初始化端点。
 /// </summary>
 internal static class AuthRegistrationTestHost
 {
-    /// <summary>公开注册开关的配置键（决策记录 §2，已冻结）。</summary>
-    public const string AllowPublicRegistrationKey = "Auth:AllowPublicRegistration";
-
     public const string DefaultPassword = "password123";
-
-    /// <summary>公开注册关闭时的错误码与提示语（决策记录 §3.1，已冻结，逐字比对）。</summary>
-    public const int RegistrationClosedCode = 40304;
-    public const string RegistrationClosedMessage = "公开注册已关闭，请联系管理员创建账号";
 
     public static WebApplicationFactory<Program> Create(
         string dbName,
-        bool? allowPublicRegistration = null,
-        IAuditLogService? auditLog = null)
+        IAuditLogService? auditLog = null,
+        Action<IWebHostBuilder>? configure = null)
     {
         var root = Path.Combine(
             Path.GetTempPath(), "pim-auth-test-host", Guid.NewGuid().ToString("N"));
@@ -49,8 +40,7 @@ internal static class AuthRegistrationTestHost
             b.UseSetting("DataProtection:KeysPath", Path.Combine(root, "keys"))
                 .UseSetting("NativeNotes:StorageRoot", Path.Combine(root, "native-notes"))
                 .UseSetting("ManagedStorage:Root", Path.Combine(root, "managed-storage"));
-            if (allowPublicRegistration is bool allow)
-                b.UseSetting(AllowPublicRegistrationKey, allow ? "true" : "false");
+            configure?.Invoke(b);
             b.ConfigureServices(services =>
             {
                 var descriptor = services.SingleOrDefault(d => d.ServiceType == typeof(DbContextOptions<PimDbContext>));
@@ -100,31 +90,43 @@ internal static class AuthRegistrationTestHost
         return client;
     }
 
-    public static Task<HttpResponseMessage> RegisterAsync(
-        HttpClient client,
-        string username,
-        string? email = null,
-        string? password = null,
-        string? displayName = null)
-        => client.PostAsJsonAsync("/api/v1/auth/register", new
-        {
-            username,
-            email = email ?? $"{username}@example.com",
-            password = password ?? DefaultPassword,
-            displayName
-        });
+    /// <summary>
+    /// 通过正式启动路径的同一个 store 轮换并取回一次性 bootstrap token。
+    /// 只用于隔离测试库；生产 token 的唯一出口是启动日志。
+    /// </summary>
+    public static async Task<string> RotateBootstrapTokenAsync(WebApplicationFactory<Program> factory)
+    {
+        using var scope = factory.Services.CreateScope();
+        var store = scope.ServiceProvider.GetRequiredService<IFirstAdminBootstrapTokenStore>();
+        var token = await store.RotateIfDatabaseEmptyAsync(CancellationToken.None);
+        Assert.False(string.IsNullOrWhiteSpace(token), "空库应生成一次性 bootstrap token");
+        return token!;
+    }
 
-    /// <summary>匿名注册并断言 201，返回会话。</summary>
-    public static async Task<Session> RegisterOkAsync(
+    /// <summary>用正式初始化端点创建首个管理员（断言 201）。</summary>
+    public static async Task InitializeFirstAdminAsync(
         WebApplicationFactory<Program> factory,
         string username,
-        string? email = null,
         string? password = null)
     {
-        var client = factory.CreateClient();
-        var response = await RegisterAsync(client, username, email, password);
+        var token = await RotateBootstrapTokenAsync(factory);
+        var response = await factory.CreateClient().PostAsJsonAsync("/api/setup/initialize", new
+        {
+            token,
+            username,
+            password = password ?? DefaultPassword
+        });
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
-        return Session.FromAuthResponse(await ReadJsonAsync(response));
+    }
+
+    /// <summary>初始化首个管理员并通过真实登录拿到会话。</summary>
+    public static async Task<Session> InitializeFirstAdminAndLoginAsync(
+        WebApplicationFactory<Program> factory,
+        string username,
+        string? password = null)
+    {
+        await InitializeFirstAdminAsync(factory, username, password);
+        return await LoginOkAsync(factory, username, password ?? DefaultPassword);
     }
 
     /// <summary>
@@ -253,6 +255,25 @@ internal static class AuthRegistrationTestHost
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
         return await db.AuditLogs.IgnoreQueryFilters().AsNoTracking().ToListAsync();
+    }
+
+    public static async Task<FirstAdminBootstrapTokenEntity?> GetBootstrapTokenAsync(
+        WebApplicationFactory<Program> factory)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        return await db.FirstAdminBootstrapTokens.AsNoTracking()
+            .FirstOrDefaultAsync(t => t.Id == FirstAdminBootstrapTokenEntity.SingletonId);
+    }
+
+    public static async Task ExpireBootstrapTokenAsync(WebApplicationFactory<Program> factory)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        var row = await db.FirstAdminBootstrapTokens
+            .FirstAsync(t => t.Id == FirstAdminBootstrapTokenEntity.SingletonId);
+        row.ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await db.SaveChangesAsync();
     }
 
     /// <summary>该用户所有「未撤销」refresh token 的条数。</summary>

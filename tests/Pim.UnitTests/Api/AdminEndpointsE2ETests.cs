@@ -14,7 +14,7 @@ using Xunit;
 namespace Pim.UnitTests.Api;
 
 /// <summary>
-/// 管理员体系端到端测试：注册角色判定、admin 端点鉴权、角色/状态管理、停用账号拦截。
+/// 管理员体系端到端测试：首次管理员初始化、admin 端点鉴权、角色/状态管理、停用账号拦截。
 /// 使用 WebApplicationFactory + InMemory 数据库替换，覆盖完整 HTTP 链路。
 /// </summary>
 public class AdminEndpointsE2ETests
@@ -24,9 +24,6 @@ public class AdminEndpointsE2ETests
         {
             b.UseSetting("DisableHangfire", "true").UseSetting("Database:Migrations:FailFast", "false");
             b.UseSetting("GitHub:Repo", "invalid/invalid-test-repo-xyz");
-            // WO-AUTH-REGISTER-20261014：公开注册默认关闭；本文件靠注册造号，
-            // 按决策记录 §2 在测试工厂里显式开启开关（不是删用例/跳用例换绿灯）。
-            b.UseSetting("Auth:AllowPublicRegistration", "true");
             b.ConfigureServices(services =>
             {
                 var descriptor = services.SingleOrDefault(
@@ -36,26 +33,12 @@ public class AdminEndpointsE2ETests
             });
         });
 
-    private static async Task<(HttpStatusCode Status, string? Role, string? AccessToken, string? RefreshToken)> RegisterAsync(
-        HttpClient client, string username)
+    private static async Task<(HttpStatusCode Status, string? Role, string? AccessToken, string? RefreshToken)> CreateUserAsync(
+        WebApplicationFactory<Program> factory, string username, string role = "user")
     {
-        var resp = await client.PostAsJsonAsync("/api/v1/auth/register", new
-        {
-            username,
-            email = $"{username}@example.com",
-            password = "password123",
-            displayName = username
-        });
-        if (resp.StatusCode != HttpStatusCode.Created)
-            return (resp.StatusCode, null, null, null);
-
-        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
-        var data = doc.RootElement.GetProperty("data");
-        var user = data.GetProperty("user");
-        return (resp.StatusCode,
-            user.GetProperty("role").GetString(),
-            data.GetProperty("accessToken").GetString(),
-            data.GetProperty("refreshToken").GetString());
+        await AuthRegistrationTestHost.SeedUserAsync(factory, username, role);
+        var session = await AuthRegistrationTestHost.LoginOkAsync(factory, username);
+        return (HttpStatusCode.OK, role, session.AccessToken, session.RefreshToken);
     }
 
     private static HttpClient Authed(WebApplicationFactory<Program> factory, string token)
@@ -77,18 +60,34 @@ public class AdminEndpointsE2ETests
         using var factory = CreateFactory($"admin-e2e-{Guid.NewGuid()}");
         var anon = factory.CreateClient();
 
-        // 1. 首个注册用户成为 admin
-        var r1 = await RegisterAsync(anon, "alice");
-        Assert.Equal(HttpStatusCode.Created, r1.Status);
-        Assert.Equal("admin", r1.Role);
+        // 1. 空库：正式初始化创建首个管理员（不再走公开注册）
+        var aliceSession = await AuthRegistrationTestHost.InitializeFirstAdminAndLoginAsync(factory, "alice");
+        var aliceMe = await AuthRegistrationTestHost.Authed(factory, aliceSession.AccessToken)
+            .GetAsync("/api/v1/auth/me");
+        Assert.Equal("admin", (await ReadDataAsync(aliceMe)).GetProperty("data")
+            .GetProperty("role").GetString());
+        var r1 = (Status: HttpStatusCode.Created, Role: "admin",
+            AccessToken: aliceSession.AccessToken, RefreshToken: aliceSession.RefreshToken);
 
-        // 2. 后续注册用户为普通 user
-        var r2 = await RegisterAsync(anon, "bob");
-        Assert.Equal(HttpStatusCode.Created, r2.Status);
-        Assert.Equal("user", r2.Role);
+        // 2. 管理员在「用户管理」里新增第二个普通用户
+        var alice = Authed(factory, r1.AccessToken!);
+        var createBob = await alice.PostAsJsonAsync("/api/v1/admin/users", new
+        {
+            username = "bob",
+            email = "bob@example.com",
+            password = "password123",
+            role = "user"
+        });
+        Assert.Equal(HttpStatusCode.Created, createBob.StatusCode);
+        var bobSession = await AuthRegistrationTestHost.LoginOkAsync(factory, "bob");
+        var bobMe = await AuthRegistrationTestHost.Authed(factory, bobSession.AccessToken)
+            .GetAsync("/api/v1/auth/me");
+        Assert.Equal("user", (await ReadDataAsync(bobMe)).GetProperty("data")
+            .GetProperty("role").GetString());
+        var r2 = (Status: HttpStatusCode.Created, Role: "user",
+            AccessToken: bobSession.AccessToken, RefreshToken: bobSession.RefreshToken);
 
         // 3. admin 可以列出用户
-        var alice = Authed(factory, r1.AccessToken!);
         var listResp = await alice.GetAsync("/api/v1/admin/users");
         Assert.Equal(HttpStatusCode.OK, listResp.StatusCode);
         var list = await ReadDataAsync(listResp);
@@ -223,9 +222,8 @@ public class AdminEndpointsE2ETests
     public async Task AdminUsers_DisabledAdminToken_Returns403()
     {
         using var factory = CreateFactory($"admin-authz-{Guid.NewGuid()}");
-        var anon = factory.CreateClient();
-        var admin = await RegisterAsync(anon, "disabled-admin");
-        Assert.Equal(HttpStatusCode.Created, admin.Status);
+        var admin = await CreateUserAsync(factory, "disabled-admin", AdminBootstrap.AdminRole);
+        Assert.Equal(AdminBootstrap.AdminRole, admin.Role);
 
         using (var scope = factory.Services.CreateScope())
         {
@@ -252,8 +250,8 @@ public class AdminEndpointsE2ETests
     {
         using var factory = CreateFactory($"admin-e2e-{Guid.NewGuid()}");
         var anon = factory.CreateClient();
-        var r1 = await RegisterAsync(anon, "alice");
-        var r2 = await RegisterAsync(anon, "bob");
+        var r1 = await CreateUserAsync(factory, "alice");
+        var r2 = await CreateUserAsync(factory, "bob");
         var alice = Authed(factory, r1.AccessToken!);
         var list = await ReadDataAsync(await alice.GetAsync("/api/v1/admin/users"));
 
@@ -268,8 +266,8 @@ public class AdminEndpointsE2ETests
     {
         using var factory = CreateFactory($"z01-audit-authz-{Guid.NewGuid()}");
         var anon = factory.CreateClient();
-        var admin = await RegisterAsync(anon, "audit-admin");
-        var ordinary = await RegisterAsync(anon, "audit-user");
+        var admin = await CreateUserAsync(factory, "audit-admin");
+        var ordinary = await CreateUserAsync(factory, "audit-user");
         var objectId = Guid.NewGuid();
         var path = $"/api/v1/operations/audit/event/{objectId}";
 
@@ -312,8 +310,8 @@ public class AdminEndpointsE2ETests
     {
         using var factory = CreateFactory($"z01-calendar-governance-{Guid.NewGuid()}");
         var anon = factory.CreateClient();
-        var admin = await RegisterAsync(anon, "calendar-admin");
-        var ordinary = await RegisterAsync(anon, "calendar-user");
+        var admin = await CreateUserAsync(factory, "calendar-admin");
+        var ordinary = await CreateUserAsync(factory, "calendar-user");
         var adminClient = Authed(factory, admin.AccessToken!);
         var ordinaryClient = Authed(factory, ordinary.AccessToken!);
         var objectId = Guid.NewGuid();
@@ -428,7 +426,7 @@ public class AdminEndpointsE2ETests
     {
         using var factory = CreateFactory($"z01-calendar-disabled-admin-{Guid.NewGuid()}");
         var anon = factory.CreateClient();
-        var admin = await RegisterAsync(anon, "calendar-disabled-admin");
+        var admin = await CreateUserAsync(factory, "calendar-disabled-admin");
 
         using (var scope = factory.Services.CreateScope())
         {

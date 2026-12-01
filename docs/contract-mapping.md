@@ -32,6 +32,15 @@
 
 > 已移除（J05）：`POST /api/v1/ai/health-check`、`GET /api/v1/ai/status`、`POST /api/v1/ai/test`。当前模型设置、连接测试和 ASR 配置端点请直接查阅 `contract/openapi.json`。
 
+### src/Pim.Api/Endpoints/SetupEndpoints.cs
+
+| 方法 | 路径 | 响应（状态码:schema） |
+|---|---|---|
+| GET | `/api/setup/status` | 200:`SetupStatusResponse`、500:`StringApiResponse` |
+| POST | `/api/setup/initialize` | 201:`StringApiResponse`、400:`StringApiResponse`、404、429:`StringApiResponse`、500:`StringApiResponse` |
+
+> Q01 / e377：`/api/setup/status` 是唯一公开的用户存在性信息（只回 `needsSetup` 布尔值），且响应带 `Cache-Control: no-store`。初始化只接受服务启动日志中的一次性 bootstrap token；成功后 `/api/setup/initialize` 与原公开注册入口均关闭。
+
 ### src/Pim.Api/Endpoints/AuthEndpoints.cs
 
 | 方法 | 路径 | 响应（状态码:schema） |
@@ -40,7 +49,8 @@
 | GET | `/api/v1/auth/me` | 200:`UserInfoApiResponse`、401、500:`StringApiResponse` |
 | POST | `/api/v1/auth/password` | 200:`StringApiResponse`、400:`StringApiResponse`、401、500:`StringApiResponse` |
 | POST | `/api/v1/auth/refresh` | 200:`AuthResponseApiResponse`、400:`StringApiResponse`、401、500:`StringApiResponse` |
-| POST | `/api/v1/auth/register` | 201:`AuthResponseApiResponse`、400:`StringApiResponse`、403:`StringApiResponse`、409:`StringApiResponse`、500:`StringApiResponse` |
+
+> 已移除（Q01 / e377）：`POST /api/v1/auth/register`。空库首个管理员改由 `/api/setup/initialize` 创建；库非空后账号只能由管理员在 `/api/v1/admin/users` 创建。
 
 ### src/Pim.Api/Endpoints/DaemonEndpoints.cs
 
@@ -504,10 +514,10 @@
   |---|---|---|
   | `bearerAuth` | http bearer (JWT) | JwtBearer 认证（AuthExtensions.AddPimAuth） |
   | `opsKey` | apiKey in header `X-PIM-Ops-Key` | OpsKeyMiddleware（src/Pim.Api/Infrastructure/Ops/OpsKeyMiddleware.cs，仅拦 /api/v1/ops 前缀；未配置 key → 503，不匹配 → 401，体为 `{code,message}` 裸 JSON） |
-- **per-operation security**：273/313 标注 —— 266 个 `bearerAuth`（RequireAuthorization 组/端点 + /mcp bearer guard）、7 个 `opsKey`（/api/v1/ops/*）。
-- **照实不标 security 的 40 个**（现状即匿名）：
-  - `/api/v1/auth/login|register|refresh`（登录入口）、`/api/v1/mcp/verify`（用 mcp_clients token 自证）；
-  - `/health`、`/api/version`、`/api/v1/tiles/*`、`/api/client/shell/latest`、`/api/v1/client/shell/latest`、`/api/{path}` 兜底；
+- **per-operation security**（Q01 快照）：439 个 operation 中 419 个带 security —— 412 个 `bearerAuth`（RequireAuthorization 组/端点 + /mcp bearer guard）、7 个 `opsKey`（/api/v1/ops/*）；20 个匿名。
+- **照实不标 security 的 20 个**（现状即匿名）：
+  - `/api/setup/status|initialize`（首次管理员初始化）、`/api/v1/auth/login|refresh`（登录入口）、`/api/v1/mcp/verify`（用 mcp_clients token 自证）；
+  - `/health`、`/api/version`、`/api/v1/tiles/*`、`/api/client/shell/latest`、`/api/v1/client/shell/latest`、`/api/v1/files/google/callback`、`/api/v1/files/local/content`、`PUT /api/v1/files/local/uploads/{id}`、`/api/{path}` 兜底（7 个方法）；
   - ~~`/api/v1/pc` 的 readGroup 全部 GET 当前无鉴权~~ **已修复**（PR #412 补 `RequireAuthorization`，契约同步为 `bearerAuth`）。
 - 注意事项（写入 scheme 描述与现状说明）：持 `mcp_tool` 作用域 JWT 的调用方还会经 `McpScopedTokenMiddleware` 做工具级权限校验（403，`{code:40302,...}` 包络），这是 bearer 之上的附加层，不改变 security 要求。
 
