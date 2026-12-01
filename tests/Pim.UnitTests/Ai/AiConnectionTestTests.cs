@@ -531,7 +531,7 @@ public sealed class AiConnectionTestTests : IDisposable
     }
 
     [Fact]
-    public async Task UsageLimitBlocksBeforeNetworkAndIsAudited()
+    public async Task UsageLimitReachedStillCallsNetworkAndCreatesReminder()
     {
         var connection = new AiProviderConnectionEntity
         {
@@ -560,12 +560,14 @@ public sealed class AiConnectionTestTests : IDisposable
         var result = await Service(new AiUsageLimitService(_db, _owner)).TestAsync(model.Id,
             new(Guid.NewGuid(), model.Revision, AiModelCapability.Text), default);
 
-        Assert.Equal(AiConnectionTestStatus.Blocked, result.Status);
-        Assert.Equal("usage_limit_reached", result.ErrorCode);
-        Assert.False(result.ProviderAttempted);
-        Assert.Equal(0, _wire.Calls);
-        Assert.Equal("blocked", (await _db.AiRequestLogs.AsNoTracking()
+        Assert.Equal(AiConnectionTestStatus.Succeeded, result.Status);
+        Assert.True(result.ProviderAttempted);
+        Assert.Equal(1, _wire.Calls);
+        Assert.Equal("succeeded", (await _db.AiRequestLogs.AsNoTracking()
             .SingleAsync(x => x.Purpose == "ai.connection-test")).Status);
+        var reminder = Assert.Single(await new AiUsageLimitService(_db, _owner)
+            .ListRemindersAsync(connection.Id, false, 50, default));
+        Assert.Equal(AiUsageLimitLevels.Reached, reminder.Level);
     }
 
     [Fact]

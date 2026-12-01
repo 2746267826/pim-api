@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Data.Common;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -12,9 +11,12 @@ using Pim.Infrastructure.Data.Entities;
 namespace Pim.Infrastructure.Ai;
 
 /// <summary>
-/// J09 connection-scoped usage limits. The only accounting facts are the already persisted
-/// <c>TotalTokens</c>, <c>EstimatedCost</c> and <c>Currency</c> on <see cref="AiRequestLogEntity"/>.
-/// This service never derives a price from a model rate or treats a missing value as zero.
+/// J09 connection-scoped usage and cost reminders. The thresholds are informational: reaching
+/// them never blocks a provider call or a task. Token facts come from persisted
+/// <c>TotalTokens</c>; provider-actual cost requires an explicit <c>costActual</c> (or
+/// <c>costSource=provider_actual</c>) marker plus currency; configured-estimate cost comes
+/// from the per-request <c>costEstimate</c> metadata snapshot. Missing values stay unknown
+/// and are never projected as zero.
 /// </summary>
 public sealed class AiUsageLimitService(
     PimDbContext db,
@@ -136,6 +138,7 @@ public sealed class AiUsageLimitService(
         if (request.CostLimit is not null && currency is null)
             throw Invalid("填写费用提醒值时必须选择3位大写币种代码");
         if (request.CostLimit is null) currency = null;
+        var costBasis = NormalizeCostBasis(request.CostBasis);
 
         rule.Enabled = request.Enabled;
         rule.Period = period;
@@ -143,6 +146,7 @@ public sealed class AiUsageLimitService(
         rule.TokenLimit = request.TokenLimit;
         rule.CostLimit = request.CostLimit;
         rule.Currency = currency;
+        rule.CostBasis = costBasis;
         rule.TimeZoneId = timeZone;
         rule.Revision = Guid.NewGuid();
         rule.UpdatedAt = Now;
@@ -219,91 +223,17 @@ public sealed class AiUsageLimitService(
     }
 
     /// <summary>
-    /// Atomic pre-provider check. When a limit is enabled this also takes a connection-wide
-    /// lease, so two requests cannot both read "under the limit" and send concurrently.
+    /// Compatibility entry point for call sites that previously gated provider calls.
+    /// J09 defines the configured values as reminders: a reached, unknown or busy state must
+    /// never stop a task. The real work happens after the request is persisted, in
+    /// <see cref="EvaluateAsync"/>, so this method deliberately performs no accounting or locking.
     /// </summary>
-    public async Task<AiUsageLimitDecision> TryBeginAsync(Guid? connectionId, string requestKey,
+    public Task<AiUsageLimitDecision> TryBeginAsync(Guid? connectionId, string requestKey,
         string purpose, TimeSpan ttl, CancellationToken ct = default)
-    {
-        if (connectionId is not { } id) return AiUsageLimitDecision.Allow();
-        var key = CleanLeaseText(requestKey, 200, "请求键");
-        var leasePurpose = CleanLeaseText(purpose, 128, "用途");
-        if (ttl <= TimeSpan.Zero || ttl > TimeSpan.FromHours(26))
-            throw Invalid("用量租约有效期无效");
-        var now = Now;
+        => Task.FromResult(AiUsageLimitDecision.Allow());
 
-        try
-        {
-            return await WithIsolatedContextAsync(lockDb => AdvisoryLock.RunAsync(lockDb, LockKey(id), async () =>
-            {
-                var rule = await lockDb.AiUsageLimitRules.AsNoTracking()
-                    .SingleOrDefaultAsync(x => x.ConnectionId == id, ct);
-                if (rule is null || !rule.Enabled ||
-                    (rule.TokenLimit is null && rule.CostLimit is null))
-                    return AiUsageLimitDecision.Allow();
-
-                var scope = ResolvePeriod(rule.Period, null, now, rule.TimeZoneId);
-                var usage = await ComputeUsageAsync(lockDb, id, "", rule, scope, key, ct);
-                if (rule.TokenLimit is { } tokenLimit && usage.TotalTokens >= tokenLimit)
-                    return AiUsageLimitDecision.Deny("usage_limit_reached",
-                        "本周期已记录的Token用量已达到该连接上限，未发送模型请求");
-                if (rule.CostLimit is { } costLimit && usage.EstimatedCost >= costLimit)
-                    return AiUsageLimitDecision.Deny("usage_limit_reached",
-                        "本周期已记录的费用已达到该连接上限，未发送模型请求");
-                if (rule.TokenLimit is not null && usage.TokenUnknownRequestCount > 0)
-                    return AiUsageLimitDecision.Deny("usage_limit_unknown",
-                        "本周期存在未上报Token的调用记录，无法确认是否低于上限；本次未发送模型请求");
-                if (rule.CostLimit is not null && usage.CostUnknownRequestCount > 0)
-                    return AiUsageLimitDecision.Deny("usage_limit_unknown",
-                        "本周期存在缺少所选币种费用的调用记录，无法确认是否低于上限；本次未发送模型请求");
-
-                await RemoveExpiredLeasesAsync(lockDb, now, ct);
-                if (await lockDb.AiUsageLimitLeases.AsNoTracking()
-                        .AnyAsync(x => x.ConnectionId == id && x.ExpiresAt > now, ct))
-                    return AiUsageLimitDecision.Deny("usage_limit_busy",
-                        "该连接已有进行中的AI请求；为避免并发请求共同突破用量上限，本次未发送");
-
-                var lease = new AiUsageLimitLeaseEntity
-                {
-                    ConnectionId = id, RequestKey = key, Purpose = leasePurpose,
-                    CreatedAt = now, ExpiresAt = now.Add(ttl)
-                };
-                lockDb.AiUsageLimitLeases.Add(lease);
-                await lockDb.SaveChangesAsync(ct);
-                return AiUsageLimitDecision.Allow(new(lease.Id, id, key));
-            }, ct));
-        }
-        catch (DbUpdateException error) when (IsLeaseConflict(error))
-        {
-            return AiUsageLimitDecision.Deny("usage_limit_busy",
-                "该连接已有进行中的AI请求；为避免并发请求共同突破用量上限，本次未发送");
-        }
-        catch (Exception error) when (error is DbUpdateException or DbException or TimeoutException)
-        {
-            return AiUsageLimitDecision.Deny("usage_limit_unavailable",
-                "AI用量限制暂时无法核对；为避免超出上限，本次未发送模型请求");
-        }
-    }
-
-    public async Task EndAsync(AiUsageLimitLease? lease, CancellationToken ct = default)
-    {
-        if (lease is null) return;
-        await WithIsolatedContextAsync(async releaseDb =>
-        {
-            if (releaseDb.Database.IsRelational())
-            {
-                await releaseDb.AiUsageLimitLeases.Where(x => x.Id == lease.Id).ExecuteDeleteAsync(ct);
-                return true;
-            }
-            var row = await releaseDb.AiUsageLimitLeases.SingleOrDefaultAsync(x => x.Id == lease.Id, ct);
-            if (row is not null)
-            {
-                releaseDb.AiUsageLimitLeases.Remove(row);
-                await releaseDb.SaveChangesAsync(ct);
-            }
-            return true;
-        });
-    }
+    public Task EndAsync(AiUsageLimitLease? lease, CancellationToken ct = default)
+        => Task.CompletedTask;
 
     public async Task EvaluateAsync(Guid connectionId, CancellationToken ct = default)
     {
@@ -398,35 +328,58 @@ public sealed class AiUsageLimitService(
 
         var providerRows = rows.Where(x => ProviderAttempted(x.MetadataJson) != false).ToList();
         var tokenKnown = providerRows.Where(x => x.TotalTokens is not null).ToList();
-        var totalTokens = tokenKnown.Count == 0 ? null : (long?)tokenKnown.Sum(x => (long)x.TotalTokens!);
-        var costKnown = rule.Currency is null
-            ? new List<UsageRow>()
-            : providerRows.Where(x => x.EstimatedCost is not null &&
-                              string.Equals(x.Currency, rule.Currency, StringComparison.OrdinalIgnoreCase)).ToList();
-        var costUsed = costKnown.Count == 0 ? null : (decimal?)costKnown.Sum(x => x.EstimatedCost!.Value);
+        var totalTokens = providerRows.Count == 0
+            ? 0
+            : tokenKnown.Count == 0 ? null : (long?)tokenKnown.Sum(x => (long)x.TotalTokens!);
+
+        var costKnown = new List<UsageRow>();
+        var costUnknown = 0;
+        var costExcluded = 0;
+        if (rule.Currency is not null)
+        {
+            foreach (var row in providerRows)
+            {
+                var cost = CostFromBasis(row, rule.CostBasis);
+                if (cost is not { } amount)
+                {
+                    costUnknown++;
+                    continue;
+                }
+                if (!string.Equals(amount.Currency, rule.Currency, StringComparison.OrdinalIgnoreCase))
+                {
+                    costExcluded++;
+                    continue;
+                }
+                costKnown.Add(row);
+            }
+        }
+        var costUsed = rule.CostLimit is null
+            ? null
+            : providerRows.Count == 0 ? 0 : costKnown.Count == 0 ? null
+            : (decimal?)costKnown.Sum(x => CostFromBasis(x, rule.CostBasis)!.Amount);
+
         var running = rows.Count(x => x.Status is "running" or "preparing" or "queued" or "cancelling");
         var incomplete = rows.Count(x => x.Status is "incomplete" or "timed_out" or "cancelled");
         var tokenUnknown = providerRows.Count - tokenKnown.Count;
-        var costUnknown = providerRows.Count - costKnown.Count;
-        var tokenStatus = rule.TokenLimit is not null && tokenUnknown > 0
-            ? AiUsageLimitStatuses.Unknown
-            : Status(totalTokens, rule.TokenLimit, rule.WarningPercent);
-        var costStatus = rule.CostLimit is not null && costUnknown > 0
-            ? AiUsageLimitStatuses.Unknown
-            : Status(costUsed, rule.CostLimit, rule.WarningPercent);
+        var tokenStatus = Status(totalTokens, rule.TokenLimit, rule.WarningPercent,
+            tokenUnknown);
+        var costStatus = Status(costUsed, rule.CostLimit, rule.WarningPercent, costUnknown);
         var notes = new List<string>();
         if (tokenUnknown > 0) notes.Add("部分请求未上报Token，累计仅包含已上报值");
-        if (costUnknown > 0) notes.Add("部分请求未提供所选币种的EstimatedCost，累计仅包含已知金额");
+        if (costUnknown > 0) notes.Add("部分请求缺少所选币种和计价依据的费用，累计仅包含已知金额");
         if (running > 0) notes.Add("进行中或排队请求的用量尚待确认");
-        if (rule.Currency is not null && providerRows.Count > costKnown.Count)
-            notes.Add("其他币种或缺失币种费用不计入" + rule.Currency);
-        notes.Add("费用只使用调用记录中的EstimatedCost，不做模型费率估算");
+        if (costExcluded > 0)
+            notes.Add("其他币种费用不计入" + rule.Currency);
+        notes.Add(rule.CostBasis == AiUsageCostBases.ConfiguredEstimate
+            ? "费用使用请求固定的配置费率估算快照，不混入服务商实际金额"
+            : "费用使用服务商实际金额，不混入配置费率估算");
 
         return new AiUsageLimitUsageDto(
             connectionId, connectionName, scope.Period, scope.CycleKey, scope.StartsAt, scope.EndsAt,
             rule.TimeZoneId, rows.Count, running, incomplete, tokenKnown.Count, tokenUnknown, totalTokens,
-            costKnown.Count, costUnknown, costUsed, rule.Currency, rule.TokenLimit, rule.CostLimit,
-            rule.WarningPercent, tokenStatus, costStatus, HighestStatus(tokenStatus, costStatus), notes);
+            costKnown.Count, costUnknown, costExcluded, costUsed, rule.Currency, rule.CostBasis,
+            rule.TokenLimit, rule.CostLimit, rule.WarningPercent, tokenStatus, costStatus,
+            HighestStatus(tokenStatus, costStatus), notes);
     }
 
     private static async Task MergeEventAsync(PimDbContext eventDb, AiUsageReminderEventEntity existing,
@@ -444,20 +397,6 @@ public sealed class AiUsageLimitService(
         existing.SnapshotJson = snapshotJson;
         existing.UpdatedAt = now;
         await eventDb.SaveChangesAsync(ct);
-    }
-
-    private static async Task RemoveExpiredLeasesAsync(PimDbContext leaseDb, DateTimeOffset now,
-        CancellationToken ct)
-    {
-        if (leaseDb.Database.IsRelational())
-        {
-            await leaseDb.AiUsageLimitLeases.Where(x => x.ExpiresAt <= now).ExecuteDeleteAsync(ct);
-            return;
-        }
-        var expired = await leaseDb.AiUsageLimitLeases.Where(x => x.ExpiresAt <= now).ToListAsync(ct);
-        if (expired.Count == 0) return;
-        leaseDb.AiUsageLimitLeases.RemoveRange(expired);
-        await leaseDb.SaveChangesAsync(ct);
     }
 
     /// <summary>
@@ -548,6 +487,92 @@ public sealed class AiUsageLimitService(
         return currency;
     }
 
+    private static string NormalizeCostBasis(string? value)
+    {
+        var basis = value?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(basis)) return AiUsageCostBases.Default;
+        return AiUsageCostBases.IsKnown(basis) ? basis : throw Invalid("费用依据仅支持服务商实际金额或配置费率估算");
+    }
+
+    private static UsageCost? CostFromBasis(UsageRow row, string costBasis)
+    {
+        if (costBasis == AiUsageCostBases.ProviderActual)
+        {
+            if (string.IsNullOrWhiteSpace(row.MetadataJson)) return null;
+            try
+            {
+                using var document = JsonDocument.Parse(row.MetadataJson);
+                if (document.RootElement.ValueKind != JsonValueKind.Object) return null;
+                if (document.RootElement.TryGetProperty("costActual", out var actual))
+                {
+                    if (actual.ValueKind != JsonValueKind.Object ||
+                        !actual.TryGetProperty("amount", out var actualAmount) ||
+                        actualAmount.ValueKind != JsonValueKind.Number ||
+                        !actualAmount.TryGetDecimal(out var amount) || amount < 0 ||
+                        !actual.TryGetProperty("currency", out var actualCurrency) ||
+                        actualCurrency.ValueKind != JsonValueKind.String)
+                        return null;
+                    var currency = actualCurrency.GetString();
+                    if (!ValidCurrency(currency)) return null;
+                    if (actual.TryGetProperty("source", out var source) &&
+                        (source.ValueKind != JsonValueKind.String ||
+                         !string.Equals(source.GetString(), AiUsageCostBases.ProviderActual,
+                             StringComparison.OrdinalIgnoreCase)))
+                        return null;
+                    return new UsageCost(amount, currency!);
+                }
+
+                // Legacy provider adapters may persist the amount in EstimatedCost, but only
+                // an explicit marker makes it a provider-actual fact for J09.
+                if (!document.RootElement.TryGetProperty("costSource", out var costSource) ||
+                    costSource.ValueKind != JsonValueKind.String ||
+                    !string.Equals(costSource.GetString(), AiUsageCostBases.ProviderActual,
+                        StringComparison.OrdinalIgnoreCase) ||
+                    row.EstimatedCost is not { } legacyAmount ||
+                    !ValidCurrency(row.Currency))
+                    return null;
+                return new UsageCost(legacyAmount, row.Currency!);
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+        if (costBasis != AiUsageCostBases.ConfiguredEstimate ||
+            string.IsNullOrWhiteSpace(row.MetadataJson))
+            return null;
+        try
+        {
+            using var document = JsonDocument.Parse(row.MetadataJson);
+            if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                !document.RootElement.TryGetProperty("costEstimate", out var estimate) ||
+                estimate.ValueKind != JsonValueKind.Object ||
+                !estimate.TryGetProperty("amount", out var amountElement) ||
+                amountElement.ValueKind != JsonValueKind.Number ||
+                !amountElement.TryGetDecimal(out var amount) || amount < 0 ||
+                !estimate.TryGetProperty("currency", out var currencyElement) ||
+                currencyElement.ValueKind != JsonValueKind.String)
+                return null;
+            var currency = currencyElement.GetString();
+            if (!ValidCurrency(currency))
+                return null;
+            if (estimate.TryGetProperty("basis", out var basisElement) &&
+                (basisElement.ValueKind != JsonValueKind.String ||
+                 !string.Equals(basisElement.GetString(), AiUsageCostBases.ConfiguredEstimate,
+                     StringComparison.OrdinalIgnoreCase)))
+                return null;
+            return new UsageCost(amount, currency!);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static bool ValidCurrency(string? currency) =>
+        !string.IsNullOrWhiteSpace(currency) && currency.Length == 3 &&
+        currency.All(c => c is >= 'A' and <= 'Z');
+
     private static string CleanName(string? value)
     {
         if (string.IsNullOrWhiteSpace(value) || value.Trim().Length > 120 || value.Any(char.IsControl))
@@ -555,25 +580,22 @@ public sealed class AiUsageLimitService(
         return value.Trim();
     }
 
-    private static string CleanLeaseText(string? value, int max, string field)
+    private static string Status(long? used, long? limit, int warningPercent, int unknownCount)
     {
-        if (string.IsNullOrWhiteSpace(value) || value.Trim().Length > max || value.Any(char.IsControl))
-            throw Invalid(field + "无效");
-        return value.Trim();
+        if (limit is null) return AiUsageLimitStatuses.NotConfigured;
+        if (used is null) return AiUsageLimitStatuses.Unknown;
+        var level = Level(used, limit, warningPercent);
+        if (level is not null) return level;
+        return unknownCount > 0 ? AiUsageLimitStatuses.Unknown : AiUsageLimitStatuses.Normal;
     }
 
-    private static string Status(long? used, long? limit, int warningPercent)
+    private static string Status(decimal? used, decimal? limit, int warningPercent, int unknownCount)
     {
-        if (used is null || limit is null) return AiUsageLimitStatuses.Unknown;
+        if (limit is null) return AiUsageLimitStatuses.NotConfigured;
+        if (used is null) return AiUsageLimitStatuses.Unknown;
         var level = Level(used, limit, warningPercent);
-        return level ?? AiUsageLimitStatuses.Normal;
-    }
-
-    private static string Status(decimal? used, decimal? limit, int warningPercent)
-    {
-        if (used is null || limit is null) return AiUsageLimitStatuses.Unknown;
-        var level = Level(used, limit, warningPercent);
-        return level ?? AiUsageLimitStatuses.Normal;
+        if (level is not null) return level;
+        return unknownCount > 0 ? AiUsageLimitStatuses.Unknown : AiUsageLimitStatuses.Normal;
     }
 
     private static string? Level(long? used, long? limit, int warningPercent)
@@ -601,17 +623,19 @@ public sealed class AiUsageLimitService(
     {
         static int Rank(string value) => value switch
         {
-            AiUsageLimitStatuses.Reached => 3,
-            AiUsageLimitStatuses.Warning => 2,
+            AiUsageLimitStatuses.Reached => 4,
+            AiUsageLimitStatuses.Warning => 3,
+            AiUsageLimitStatuses.Unknown => 2,
             AiUsageLimitStatuses.Normal => 1,
             _ => 0
         };
         return Math.Max(Rank(first), Rank(second)) switch
         {
-            3 => AiUsageLimitStatuses.Reached,
-            2 => AiUsageLimitStatuses.Warning,
+            4 => AiUsageLimitStatuses.Reached,
+            3 => AiUsageLimitStatuses.Warning,
+            2 => AiUsageLimitStatuses.Unknown,
             1 => AiUsageLimitStatuses.Normal,
-            _ => AiUsageLimitStatuses.Unknown
+            _ => AiUsageLimitStatuses.NotConfigured
         };
     }
 
@@ -633,6 +657,7 @@ public sealed class AiUsageLimitService(
 
     private static AiUsageLimitSnapshotDto Snapshot(AiUsageLimitUsageDto usage) => new(
         usage.TotalTokens, usage.TokenLimit, usage.EstimatedCost, usage.CostLimit, usage.Currency,
+        usage.CostBasis,
         usage.RequestCount, usage.TokenUnknownRequestCount, usage.CostUnknownRequestCount,
         usage.StartsAt, usage.EndsAt);
 
@@ -642,7 +667,9 @@ public sealed class AiUsageLimitService(
 
     private static AiUsageLimitRuleDto Map(AiUsageLimitRuleEntity rule) => new(
         rule.ConnectionId, rule.Revision, rule.Enabled, rule.Period, rule.WarningPercent,
-        rule.TokenLimit, rule.CostLimit, rule.Currency, rule.TimeZoneId);
+        rule.TokenLimit, rule.CostLimit, rule.Currency,
+        AiUsageCostBases.IsKnown(rule.CostBasis) ? rule.CostBasis : AiUsageCostBases.Default,
+        rule.TimeZoneId);
 
     private static AiUsageReminderDto Map(AiUsageReminderEventEntity entity, string connectionName, bool read) =>
         new(entity.Id, entity.ConnectionId, connectionName, entity.Period, entity.CycleKey, entity.Level,
@@ -659,14 +686,17 @@ public sealed class AiUsageLimitService(
     {
         try
         {
-            return JsonSerializer.Deserialize<AiUsageLimitSnapshotDto>(json ?? "{}", Json)
+            var snapshot = JsonSerializer.Deserialize<AiUsageLimitSnapshotDto>(json ?? "{}", Json)
                 ?? EmptySnapshot();
+            return AiUsageCostBases.IsKnown(snapshot.CostBasis)
+                ? snapshot
+                : snapshot with { CostBasis = AiUsageCostBases.Default };
         }
         catch (JsonException) { return EmptySnapshot(); }
     }
 
     private static AiUsageLimitSnapshotDto EmptySnapshot() =>
-        new(null, null, null, null, null, 0, 0, 0, default, default);
+        new(null, null, null, null, null, AiUsageCostBases.Default, 0, 0, 0, default, default);
 
     private static bool? ProviderAttempted(string? metadata)
     {
@@ -693,7 +723,8 @@ public sealed class AiUsageLimitService(
     private static AiUsageLimitRuleEntity DefaultRule(Guid connectionId) => new()
     {
         ConnectionId = connectionId, Revision = Guid.Empty, Enabled = false,
-        Period = AiUsageLimitPeriods.Month, WarningPercent = 80, TimeZoneId = DefaultTimeZone
+        Period = AiUsageLimitPeriods.Month, WarningPercent = 80,
+        CostBasis = AiUsageCostBases.Default, TimeZoneId = DefaultTimeZone
     };
 
     private void EnsureAdmin()
@@ -705,13 +736,6 @@ public sealed class AiUsageLimitService(
     private static bool IsUniqueViolation(DbUpdateException error) =>
         error.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation };
 
-    private static bool IsLeaseConflict(DbUpdateException error) =>
-        error.InnerException is PostgresException
-        {
-            SqlState: PostgresErrorCodes.UniqueViolation,
-            ConstraintName: "IX_ai_usage_limit_leases_connection_id_request_key"
-        };
-
     private static DomainException Invalid(string message) => new(40001, message);
     private static DomainException Conflict(string message) => new(40901, message);
     private static DomainException Stale() => new(40901, "用量设置已被修改，请刷新核对后再保存");
@@ -719,4 +743,5 @@ public sealed class AiUsageLimitService(
     private sealed record PeriodScope(string Period, string CycleKey, DateTimeOffset StartsAt, DateTimeOffset EndsAt);
     private sealed record UsageRow(string Status, int? TotalTokens, decimal? EstimatedCost, string? Currency,
         string MetadataJson);
+    private sealed record UsageCost(decimal Amount, string Currency);
 }

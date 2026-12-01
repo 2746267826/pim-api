@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
+using Pim.Core.Ai;
 using Pim.Core.Data;
 
 namespace Pim.Infrastructure.Data.Entities;
@@ -26,6 +27,7 @@ public sealed class AiUsageLimitRuleEntity
     [Column("token_limit")] public long? TokenLimit { get; set; }
     [Column("cost_limit")] public decimal? CostLimit { get; set; }
     [Column("currency"), MaxLength(3)] public string? Currency { get; set; }
+    [Column("cost_basis"), MaxLength(32)] public string CostBasis { get; set; } = AiUsageCostBases.Default;
     [Column("time_zone_id"), MaxLength(128)] public string TimeZoneId { get; set; } = "Asia/Shanghai";
     [Column("updated_at")] public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
 }

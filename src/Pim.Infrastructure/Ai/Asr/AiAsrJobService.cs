@@ -1061,6 +1061,7 @@ public sealed class AiAsrJobService(
                     throw new InvalidOperationException(
                         "ASR job completion lost its running audit row; refusing a split terminal state");
             }, ct);
+            await EvaluateReminderAsync(log);
             return;
         }
         var currentJob = await db.AiAsrJobs.AsNoTracking()
@@ -1080,6 +1081,17 @@ public sealed class AiAsrJobService(
         else
             db.Entry(log).State = EntityState.Modified;
         await db.SaveChangesAsync(ct);
+        await EvaluateReminderAsync(log);
+    }
+
+    private async Task EvaluateReminderAsync(AiRequestLogEntity log)
+    {
+        if (usageLimits is null || log.ProviderConnectionId is not { } connectionId) return;
+        try { await usageLimits.EvaluateAsync(connectionId, CancellationToken.None); }
+        catch (Exception error)
+        {
+            logger.LogWarning(error, "AI usage reminder evaluation failed for {ConnectionId}", connectionId);
+        }
     }
 
     private async Task<AiAsrJobResultDto> FinishTerminalAsync(AiAsrJobEntity job, string status,

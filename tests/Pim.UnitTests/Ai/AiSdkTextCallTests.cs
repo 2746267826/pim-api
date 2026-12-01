@@ -163,7 +163,7 @@ public sealed class AiSdkTextCallTests : IDisposable
     }
 
     [Fact]
-    public async Task UsageLimitAllowsTextProviderAfterItsPersistedPlaceholder()
+    public async Task UsageLimitReachedStillAllowsTextProvider()
     {
         var settings = new AiModelSettingsService(_db, _secrets, usageLimits: UsageLimits);
         var model = await settings.SaveAsync(null, new("限额文字模型", "https://fixture.invalid/v1",
@@ -173,6 +173,19 @@ public sealed class AiSdkTextCallTests : IDisposable
         await UsageLimits.SaveRuleAsync(profile.ProviderConnectionId.Value,
             new(limit.Revision, true, AiUsageLimitPeriods.Month, 80, 100, null, null,
                 "Asia/Shanghai"), default);
+        _db.AiRequestLogs.Add(new Pim.Infrastructure.Data.Entities.AiRequestLogEntity
+        {
+            UserId = _owner.UserId,
+            Purpose = "ai.text-call",
+            ProviderConnectionId = profile.ProviderConnectionId,
+            Status = "succeeded",
+            StartedAt = DateTimeOffset.UtcNow,
+            InitiatedAt = DateTimeOffset.UtcNow,
+            CorrelationId = Guid.NewGuid().ToString("N"),
+            MetadataJson = """{"providerAttempted":true}""",
+            TotalTokens = 100
+        });
+        await _db.SaveChangesAsync();
         var current = await settings.GetSettingsAsync(default);
         await settings.SaveSettingsAsync(new(current.Revision, true, model.Id, null, null), default);
 
@@ -182,6 +195,8 @@ public sealed class AiSdkTextCallTests : IDisposable
         Assert.Equal(1, _wire.Calls);
         Assert.Equal(model.Id, (await _db.AiRequestLogs.AsNoTracking()
             .SingleAsync(x => x.Id == result.LogId)).ModelProfileId);
+        Assert.Equal(AiUsageLimitLevels.Reached,
+            Assert.Single(await UsageLimits.ListRemindersAsync(profile.ProviderConnectionId, false, 50, default)).Level);
     }
 
     [Fact]

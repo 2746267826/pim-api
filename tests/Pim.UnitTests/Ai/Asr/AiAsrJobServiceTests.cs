@@ -188,12 +188,28 @@ public sealed class AiAsrJobServiceTests
         using (var metadata = JsonDocument.Parse(queuedLog.MetadataJson))
             Assert.False(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
 
+        fixture.Db.AiRequestLogs.Add(new AiRequestLogEntity
+        {
+            UserId = fixture.Owner.UserId,
+            Purpose = "ai.asr-job",
+            ProviderConnectionId = connection.Id,
+            Status = "succeeded",
+            StartedAt = DateTimeOffset.UtcNow,
+            InitiatedAt = DateTimeOffset.UtcNow,
+            CorrelationId = Guid.NewGuid().ToString("N"),
+            MetadataJson = """{"providerAttempted":true}""",
+            TotalTokens = 100
+        });
+        await fixture.Db.SaveChangesAsync();
+
         await service.ProcessAsync(fixture.Owner.UserId!.Value, accepted.ClientRequestId,
             CancellationToken.None);
 
         var result = await service.GetAsync(accepted.ClientRequestId, CancellationToken.None);
         Assert.Equal(AiAsrJobStatus.Succeeded, result.Status);
         Assert.Equal(1, preset.Calls);
+        Assert.Equal(AiUsageLimitLevels.Reached,
+            Assert.Single(await limits.ListRemindersAsync(connection.Id, false, 50, default)).Level);
     }
 
     [Fact]

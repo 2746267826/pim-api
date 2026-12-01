@@ -1084,6 +1084,12 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("connection_id");
 
+                    b.Property<string>("CostBasis")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("cost_basis");
+
                     b.Property<decimal?>("CostLimit")
                         .HasPrecision(18, 8)
                         .HasColumnType("numeric(18,8)")

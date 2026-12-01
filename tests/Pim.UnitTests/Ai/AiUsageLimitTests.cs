@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
@@ -11,9 +12,9 @@ using Xunit;
 namespace Pim.UnitTests.Ai;
 
 /// <summary>
-/// J09 connection-scoped usage limits. The tests deliberately use only persisted
-/// <see cref="AiRequestLogEntity.TotalTokens"/>/<see cref="AiRequestLogEntity.EstimatedCost"/>
-/// as the usage facts: no rate card, provider estimate or zero-filled unknown is allowed.
+/// J09 connection-scoped usage/cost reminders. Thresholds are informational and must never
+/// block a task. Accounting uses persisted facts only: reported tokens, explicitly marked
+/// provider-actual cost, or a fixed per-request configured-estimate snapshot.
 /// </summary>
 public sealed class AiUsageLimitTests
 {
@@ -23,8 +24,7 @@ public sealed class AiUsageLimitTests
     public async Task DayAndMonthWindows_UseConnectionTimeZone_StableInitiationAndLegacyFallback()
     {
         await using var db = Db();
-        var admin = new AdminUser();
-        var service = Service(db, admin);
+        var service = Service(db, new AdminUser());
         var connection = await service.CreateConnectionAsync("主连接", default);
         await service.SaveRuleAsync(connection.Id, new(connection.Limit.Revision, true,
             AiUsageLimitPeriods.Day, 80, 1_000, null, null, "Asia/Shanghai"), default);
@@ -55,149 +55,110 @@ public sealed class AiUsageLimitTests
     }
 
     [Fact]
-    public async Task Usage_KeepsUnknownUnknown_AndNeverMixesCurrencies()
+    public async Task Usage_SeparatesTokenAndProviderActualCost_UnknownZeroAndCurrency()
     {
         await using var db = Db();
         var service = Service(db, new AdminUser());
         var connection = await service.CreateConnectionAsync("费用连接", default);
         await service.SaveRuleAsync(connection.Id, new(connection.Limit.Revision, true,
-            AiUsageLimitPeriods.Month, 80, 100, 10m, "CNY", "Asia/Shanghai"), default);
+            AiUsageLimitPeriods.Month, 80, 200, 8m, "CNY", "Asia/Shanghai",
+            AiUsageCostBases.ProviderActual), default);
         var at = new DateTimeOffset(2026, 11, 24, 10, 0, 0, TimeSpan.Zero);
+
         db.AiRequestLogs.AddRange(
-            Log(connection.Id, at, 30, 2m, "CNY"),
-            Log(connection.Id, at.AddMinutes(1), null, null),
-            Log(connection.Id, at.AddMinutes(2), 5, 100m, "USD"),
-            Log(connection.Id, at.AddMinutes(3), 0, 0m, "CNY"));
+            Log(connection.Id, at, 40, 6.5m, "CNY", providerActual: 6.5m),
+            Log(connection.Id, at.AddMinutes(1), 20, 0m, "CNY", providerActual: 0m),
+            Log(connection.Id, at.AddMinutes(2), null, null),
+            Log(connection.Id, at.AddMinutes(3), 30, 9m, "USD", providerActual: 9m),
+            // A legacy amount without an explicit source marker is not a provider-actual fact.
+            Log(connection.Id, at.AddMinutes(4), 10, 2m, "CNY"),
+            // Explicitly did not reach the provider: neither tokens nor cost count.
+            Log(connection.Id, at.AddMinutes(5), 7, 100m, "CNY",
+                providerAttempted: false, providerActual: 100m));
         await db.SaveChangesAsync();
 
         var usage = await service.GetUsageAsync(connection.Id, AiUsageLimitPeriods.Month, "2026-11", default);
-        Assert.Equal(35, usage.TotalTokens);
-        Assert.Equal(3, usage.TokenReportedRequestCount);
+        Assert.Equal(AiUsageCostBases.ProviderActual, usage.CostBasis);
+        Assert.Equal(100, usage.TotalTokens);
+        Assert.Equal(4, usage.TokenReportedRequestCount);
         Assert.Equal(1, usage.TokenUnknownRequestCount);
-        Assert.Equal(2m, usage.EstimatedCost);
+        Assert.Equal(6, usage.RequestCount);
+        Assert.Equal(6.5m, usage.EstimatedCost);
         Assert.Equal(2, usage.CostKnownRequestCount);
         Assert.Equal(2, usage.CostUnknownRequestCount);
+        Assert.Equal(1, usage.CostExcludedRequestCount);
         Assert.Equal(AiUsageLimitStatuses.Unknown, usage.TokenStatus);
-        Assert.Equal(AiUsageLimitStatuses.Unknown, usage.CostStatus);
+        Assert.Equal(AiUsageLimitStatuses.Warning, usage.CostStatus);
+        Assert.Equal(AiUsageLimitStatuses.Warning, usage.Status);
         Assert.Contains(usage.CoverageNotes, note => note.Contains("Token", StringComparison.Ordinal));
-        Assert.Contains(usage.CoverageNotes, note => note.Contains("金额", StringComparison.Ordinal) ||
-            note.Contains("费用", StringComparison.Ordinal));
-
-        var blocked = await service.TryBeginAsync(connection.Id, "unknown-history", "test",
-            TimeSpan.FromMinutes(1), default);
-        Assert.False(blocked.Allowed);
-        Assert.Equal("usage_limit_unknown", blocked.ErrorCode);
-
-        var unknown = await service.CreateConnectionAsync("全未知连接", default);
-        await service.SaveRuleAsync(unknown.Id, new(unknown.Limit.Revision, false,
-            AiUsageLimitPeriods.Month, 80, 100, 10m, "CNY", "Asia/Shanghai"), default);
-        db.AiRequestLogs.Add(Log(unknown.Id, at, null, null));
-        await db.SaveChangesAsync();
-        var unknownUsage = await service.GetUsageAsync(unknown.Id, AiUsageLimitPeriods.Month, "2026-11", default);
-        Assert.Null(unknownUsage.TotalTokens);
-        Assert.Null(unknownUsage.EstimatedCost);
-        Assert.Equal(AiUsageLimitStatuses.Unknown, unknownUsage.TokenStatus);
-        Assert.Equal(AiUsageLimitStatuses.Unknown, unknownUsage.CostStatus);
+        Assert.Contains(usage.CoverageNotes, note => note.Contains("其他币种", StringComparison.Ordinal));
     }
 
     [Fact]
-    public async Task TryBegin_ExcludesItsOwnPersistedPlaceholder_ButKeepsOtherUnknownCallsFailClosed()
+    public async Task ConfiguredEstimate_UsesFixedSnapshot_AndNeverMixesProviderActual()
     {
         await using var db = Db();
         var service = Service(db, new AdminUser());
-        var connection = await service.CreateConnectionAsync("占位调用连接", default);
+        var connection = await service.CreateConnectionAsync("估算连接", default);
         await service.SaveRuleAsync(connection.Id, new(connection.Limit.Revision, true,
-            AiUsageLimitPeriods.Month, 80, 100, 10m, "CNY", "Asia/Shanghai"), default);
+            AiUsageLimitPeriods.Month, 80, null, 4m, "CNY", "Asia/Shanghai",
+            AiUsageCostBases.ConfiguredEstimate), default);
+        var at = new DateTimeOffset(2026, 11, 24, 10, 0, 0, TimeSpan.Zero);
 
-        const string currentRequestKey = "current-placeholder";
-        db.AiRequestLogs.Add(new AiRequestLogEntity
-        {
-            Id = Guid.NewGuid(),
-            Module = "system",
-            Purpose = "ai.text-call",
-            SourceObjectType = "ai-model",
-            SourceObjectId = "synthetic",
-            Provider = "openai-compatible",
-            Model = "fixture",
-            CorrelationId = currentRequestKey,
-            Status = "running",
-            StartedAt = Now,
-            InitiatedAt = Now,
-            TotalTokens = null,
-            EstimatedCost = null,
-            ProviderConnectionId = connection.Id
-        });
+        db.AiRequestLogs.AddRange(
+            Log(connection.Id, at, 10, 99m, "CNY", configuredEstimate: 2.5m),
+            Log(connection.Id, at.AddMinutes(1), 10, null, null, configuredEstimate: 1m),
+            Log(connection.Id, at.AddMinutes(2), 10, 9m, "USD", providerActual: 9m),
+            Log(connection.Id, at.AddMinutes(3), 10, null, null,
+                configuredEstimate: 100m, estimateCurrency: "USD"));
         await db.SaveChangesAsync();
 
-        var allowed = await service.TryBeginAsync(connection.Id, currentRequestKey, "ai.text-call",
+        var usage = await service.GetUsageAsync(connection.Id, AiUsageLimitPeriods.Month, "2026-11", default);
+        Assert.Equal(AiUsageCostBases.ConfiguredEstimate, usage.CostBasis);
+        Assert.Equal(AiUsageLimitStatuses.NotConfigured, usage.TokenStatus);
+        Assert.Equal(AiUsageLimitStatuses.Warning, usage.CostStatus);
+        Assert.Equal(3.5m, usage.EstimatedCost);
+        Assert.Equal(2, usage.CostKnownRequestCount);
+        Assert.Equal(1, usage.CostUnknownRequestCount);
+        Assert.Equal(1, usage.CostExcludedRequestCount);
+        Assert.Contains(usage.CoverageNotes, note => note.Contains("配置费率估算", StringComparison.Ordinal));
+
+        await service.EvaluateAsync(connection.Id, default);
+        var reminders = await service.ListRemindersAsync(connection.Id, false, 50, default);
+        var warning = Assert.Single(reminders);
+        Assert.Equal(AiUsageLimitLevels.Warning, warning.Level);
+        Assert.DoesNotContain("tokens", warning.Metrics);
+        Assert.Contains("cost-CNY", warning.Metrics);
+        Assert.Equal(AiUsageCostBases.ConfiguredEstimate, warning.Snapshot.CostBasis);
+    }
+
+    [Fact]
+    public async Task ReachedAndUnknownUsage_StillAllowsTheNextCall()
+    {
+        await using var db = Db();
+        var service = Service(db, new AdminUser());
+        var connection = await service.CreateConnectionAsync("不阻断连接", default);
+        await service.SaveRuleAsync(connection.Id, new(connection.Limit.Revision, true,
+            AiUsageLimitPeriods.Month, 80, 100, 10m, "CNY", "Asia/Shanghai",
+            AiUsageCostBases.ProviderActual), default);
+        var at = new DateTimeOffset(2026, 11, 24, 10, 0, 0, TimeSpan.Zero);
+        db.AiRequestLogs.AddRange(
+            Log(connection.Id, at, 150, 0m, "CNY", providerActual: 0m),
+            Log(connection.Id, at.AddMinutes(1), null, null));
+        await db.SaveChangesAsync();
+
+        var usage = await service.GetUsageAsync(connection.Id, AiUsageLimitPeriods.Month, "2026-11", default);
+        Assert.Equal(AiUsageLimitStatuses.Reached, usage.TokenStatus);
+        Assert.Equal(AiUsageLimitStatuses.Unknown, usage.CostStatus);
+        Assert.Equal(AiUsageLimitStatuses.Reached, usage.Status);
+        Assert.Equal(0m, usage.EstimatedCost);
+        Assert.Equal(1, usage.CostUnknownRequestCount);
+
+        var allowed = await service.TryBeginAsync(connection.Id, "after-reached", "task",
             TimeSpan.FromMinutes(1), default);
         Assert.True(allowed.Allowed);
-        Assert.NotNull(allowed.Lease);
+        Assert.Null(allowed.Lease);
         await service.EndAsync(allowed.Lease, default);
-
-        var other = await service.TryBeginAsync(connection.Id, "other-request", "ai.text-call",
-            TimeSpan.FromMinutes(1), default);
-        Assert.False(other.Allowed);
-        Assert.Equal("usage_limit_unknown", other.ErrorCode);
-    }
-
-    [Fact]
-    public async Task TryBegin_IgnoresCallsThatDidNotReachProvider()
-    {
-        await using var db = Db();
-        var service = Service(db, new AdminUser());
-        var connection = await service.CreateConnectionAsync("未触达服务商连接", default);
-        await service.SaveRuleAsync(connection.Id, new(connection.Limit.Revision, true,
-            AiUsageLimitPeriods.Month, 80, 100, null, null, "Asia/Shanghai"), default);
-        db.AiRequestLogs.AddRange(
-            new AiRequestLogEntity
-            {
-                Module = "system", Purpose = "ai.asr-call", SourceObjectType = "ai-model",
-                SourceObjectId = "synthetic", Provider = "mimo", Model = "fixture",
-                CorrelationId = "failed-before-provider", Status = "failed",
-                StartedAt = Now, InitiatedAt = Now, ProviderConnectionId = connection.Id,
-                MetadataJson = """{"providerAttempted":false}"""
-            },
-            new AiRequestLogEntity
-            {
-                Module = "system", Purpose = "ai.asr-job", SourceObjectType = "ai-model",
-                SourceObjectId = "synthetic", Provider = "mimo", Model = "fixture",
-                CorrelationId = "queued-before-provider", Status = "queued",
-                StartedAt = Now, InitiatedAt = Now, ProviderConnectionId = connection.Id,
-                MetadataJson = """{"providerAttempted":false}"""
-            });
-        await db.SaveChangesAsync();
-
-        var decision = await service.TryBeginAsync(connection.Id, "new-request", "ai.text-call",
-            TimeSpan.FromMinutes(1), default);
-
-        Assert.True(decision.Allowed);
-        await service.EndAsync(decision.Lease, default);
-        var usage = await service.GetUsageAsync(connection.Id, AiUsageLimitPeriods.Month, "2026-11", default);
-        Assert.Equal(2, usage.RequestCount);
-        Assert.Equal(1, usage.RunningRequestCount);
-        Assert.Equal(0, usage.TokenUnknownRequestCount);
-        Assert.Equal(AiUsageLimitStatuses.Unknown, usage.TokenStatus);
-    }
-
-    [Fact]
-    public async Task TryBegin_TreatsNonObjectProviderMetadataAsUnknown()
-    {
-        await using var db = Db();
-        var service = Service(db, new AdminUser());
-        var connection = await service.CreateConnectionAsync("异常元数据连接", default);
-        await service.SaveRuleAsync(connection.Id, new(connection.Limit.Revision, true,
-            AiUsageLimitPeriods.Month, 80, 100, null, null, "Asia/Shanghai"), default);
-        var row = Log(connection.Id, Now, null, null);
-        row.MetadataJson = "[]";
-        db.AiRequestLogs.Add(row);
-        await db.SaveChangesAsync();
-
-        var decision = await service.TryBeginAsync(connection.Id, "non-object-metadata", "ai.text-call",
-            TimeSpan.FromMinutes(1), default);
-
-        Assert.False(decision.Allowed);
-        Assert.Equal("usage_limit_unknown", decision.ErrorCode);
     }
 
     [Fact]
@@ -209,13 +170,15 @@ public sealed class AiUsageLimitTests
         var service = Service(db, firstAdmin);
         var connection = await service.CreateConnectionAsync("提醒连接", default);
         await service.SaveRuleAsync(connection.Id, new(connection.Limit.Revision, true,
-            AiUsageLimitPeriods.Month, 80, 100, 10m, "CNY", "Asia/Shanghai"), default);
+            AiUsageLimitPeriods.Month, 80, 100, 10m, "CNY", "Asia/Shanghai",
+            AiUsageCostBases.ProviderActual), default);
         var at = new DateTimeOffset(2026, 11, 24, 10, 0, 0, TimeSpan.Zero);
-        db.AiRequestLogs.Add(Log(connection.Id, at, 85, 8m, "CNY"));
-        await db.SaveChangesAsync();
 
+        db.AiRequestLogs.Add(Log(connection.Id, at, 85, 8.5m, "CNY", providerActual: 8.5m));
+        await db.SaveChangesAsync();
         await service.EvaluateAsync(connection.Id, default);
         await service.EvaluateAsync(connection.Id, default);
+
         var warnings = await service.ListRemindersAsync(connection.Id, unreadOnly: false, 50, default);
         var warning = Assert.Single(warnings);
         Assert.Equal(AiUsageLimitLevels.Warning, warning.Level);
@@ -240,6 +203,48 @@ public sealed class AiUsageLimitTests
         var directEvents = await service.ListRemindersAsync(direct.Id, false, 50, default);
         var reached = Assert.Single(directEvents);
         Assert.Equal(AiUsageLimitLevels.Reached, reached.Level);
+
+        db.AiRequestLogs.Add(Log(direct.Id, at.AddMinutes(1), 50, null));
+        await db.SaveChangesAsync();
+        await service.EvaluateAsync(direct.Id, default);
+        var stillOne = Assert.Single(await service.ListRemindersAsync(direct.Id, false, 50, default));
+        Assert.Equal(200, stillOne.Snapshot.TotalTokens);
+    }
+
+    [Fact]
+    public async Task LateReceipt_UpdatesOriginalPeriod_AndRepeatedEvaluationKeepsOneEventPerLevel()
+    {
+        await using var db = Db();
+        var service = Service(db, new AdminUser());
+        var connection = await service.CreateConnectionAsync("迟到回执连接", default);
+        await service.SaveRuleAsync(connection.Id, new(connection.Limit.Revision, true,
+            AiUsageLimitPeriods.Month, 80, 100, null, null, "Asia/Shanghai"), default);
+        var initiated = new DateTimeOffset(2026, 11, 30, 15, 0, 0, TimeSpan.Zero);
+        var row = Log(connection.Id, new DateTimeOffset(2026, 12, 1, 1, 0, 0, TimeSpan.Zero), 85, null,
+            initiatedAt: initiated);
+        db.AiRequestLogs.Add(row);
+        await db.SaveChangesAsync();
+
+        var november = await service.GetUsageAsync(connection.Id, AiUsageLimitPeriods.Month, "2026-11", default);
+        var december = await service.GetUsageAsync(connection.Id, AiUsageLimitPeriods.Month, "2026-12", default);
+        Assert.Equal(85, november.TotalTokens);
+        Assert.Equal(0, december.TotalTokens);
+
+        // A late provider receipt updates the same request identity and stays in its original period.
+        row.TotalTokens = 120;
+        await db.SaveChangesAsync();
+        await service.EvaluateAsync(connection.Id, default);
+        await service.EvaluateAsync(connection.Id, default);
+
+        var updatedNovember = await service.GetUsageAsync(connection.Id, AiUsageLimitPeriods.Month, "2026-11", default);
+        Assert.Equal(120, updatedNovember.TotalTokens);
+        var events = await service.ListRemindersAsync(connection.Id, false, 50, default);
+        Assert.Equal(2, events.Count);
+        var warning = Assert.Single(events, x => x.Level == AiUsageLimitLevels.Warning);
+        Assert.Equal(85, warning.Snapshot.TotalTokens);
+        var reached = Assert.Single(events, x => x.Level == AiUsageLimitLevels.Reached);
+        Assert.Equal(AiUsageLimitLevels.Reached, reached.Level);
+        Assert.Equal(120, reached.Snapshot.TotalTokens);
     }
 
     [Fact]
@@ -264,6 +269,24 @@ public sealed class AiUsageLimitTests
         Assert.Single(await service.ListRemindersAsync(connection.Id, false, 50, default));
     }
 
+    [Fact]
+    public async Task NonAdmin_CannotReadOrManageConnectionUsage()
+    {
+        await using var db = Db();
+        var admin = Service(db, new AdminUser());
+        var connection = await admin.CreateConnectionAsync("管理员连接", default);
+        var ordinary = Service(db, new OrdinaryUser());
+
+        Assert.Equal(40301, (await Assert.ThrowsAsync<DomainException>(
+            () => ordinary.ListConnectionsAsync(default))).ErrorCode);
+        Assert.Equal(40301, (await Assert.ThrowsAsync<DomainException>(
+            () => ordinary.GetUsageAsync(connection.Id, null, null, default))).ErrorCode);
+        Assert.Equal(40301, (await Assert.ThrowsAsync<DomainException>(
+            () => ordinary.ListRemindersAsync(connection.Id, false, 50, default))).ErrorCode);
+        Assert.Equal(40301, (await Assert.ThrowsAsync<DomainException>(
+            () => ordinary.GetRuleAsync(connection.Id, default))).ErrorCode);
+    }
+
     [SkippableFact]
     public async Task ConcurrentReminderEvaluation_ConvergesToOneUniqueEvent()
     {
@@ -279,9 +302,11 @@ public sealed class AiUsageLimitTests
             seed.AiUsageLimitRules.Add(new AiUsageLimitRuleEntity
             {
                 ConnectionId = connectionId, Enabled = true, Period = AiUsageLimitPeriods.Month,
-                WarningPercent = 80, TokenLimit = 100, TimeZoneId = "Asia/Shanghai"
+                WarningPercent = 80, TokenLimit = 100, TimeZoneId = "Asia/Shanghai",
+                CostBasis = AiUsageCostBases.Default
             });
-            seed.AiRequestLogs.Add(Log(connectionId, new DateTimeOffset(2026, 11, 24, 10, 0, 0, TimeSpan.Zero), 85, null));
+            seed.AiRequestLogs.Add(Log(connectionId,
+                new DateTimeOffset(2026, 11, 24, 10, 0, 0, TimeSpan.Zero), 85, null));
             await seed.SaveChangesAsync();
         }
 
@@ -302,54 +327,7 @@ public sealed class AiUsageLimitTests
     }
 
     [SkippableFact]
-    public async Task ConcurrentLimitGuard_AllowsOnlyOneInFlightCall_AndRejectsAtRecordedLimit()
-    {
-        await using var database = await TempMigrationDatabase.CreateAsync("test_j09_guard");
-        await database.MigrateAsync();
-        var connectionId = Guid.NewGuid();
-        await using (var seed = Open(database.ConnectionString))
-        {
-            seed.AiProviderConnections.Add(new AiProviderConnectionEntity
-            {
-                Id = connectionId, Name = "并发限额连接", NormalizedName = "并发限额连接"
-            });
-            seed.AiUsageLimitRules.Add(new AiUsageLimitRuleEntity
-            {
-                ConnectionId = connectionId, Enabled = true, Period = AiUsageLimitPeriods.Month,
-                WarningPercent = 80, TokenLimit = 1_000, TimeZoneId = "Asia/Shanghai"
-            });
-            await seed.SaveChangesAsync();
-        }
-
-        async Task<AiUsageLimitDecision> Try(string key)
-        {
-            await using var db = Open(database.ConnectionString);
-            return await Service(db, new AdminUser(), new FixedTimeProvider(Now))
-                .TryBeginAsync(connectionId, key, "test", TimeSpan.FromMinutes(1), default);
-        }
-
-        var decisions = await Task.WhenAll(Try("request-a"), Try("request-b"));
-        var winner = Assert.Single(decisions, x => x.Allowed);
-        var loser = Assert.Single(decisions, x => !x.Allowed);
-        Assert.Equal("usage_limit_busy", loser.ErrorCode);
-        Assert.NotNull(winner.Lease);
-
-        await using (var release = Open(database.ConnectionString))
-        {
-            await Service(release, new AdminUser(), new FixedTimeProvider(Now))
-                .EndAsync(winner.Lease, default);
-            release.AiRequestLogs.Add(Log(connectionId,
-                new DateTimeOffset(2026, 11, 24, 10, 0, 0, TimeSpan.Zero), 1_000, null));
-            await release.SaveChangesAsync();
-        }
-
-        var reached = await Try("request-c");
-        Assert.False(reached.Allowed);
-        Assert.Equal("usage_limit_reached", reached.ErrorCode);
-    }
-
-    [SkippableFact]
-    public async Task IsolatedLeaseContext_PreservesCallerPendingChanges()
+    public async Task IsolatedEvaluation_PreservesCallerPendingChanges()
     {
         await using var database = await TempMigrationDatabase.CreateAsync("test_j09_isolated");
         await database.MigrateAsync();
@@ -366,7 +344,8 @@ public sealed class AiUsageLimitTests
         db.AiUsageLimitRules.Add(new AiUsageLimitRuleEntity
         {
             ConnectionId = connectionId, Enabled = true, Period = AiUsageLimitPeriods.Month,
-            WarningPercent = 80, TokenLimit = 1_000, TimeZoneId = "Asia/Shanghai"
+            WarningPercent = 80, TokenLimit = 1_000, TimeZoneId = "Asia/Shanghai",
+            CostBasis = AiUsageCostBases.Default
         });
         await db.SaveChangesAsync();
 
@@ -374,15 +353,11 @@ public sealed class AiUsageLimitTests
         db.AiRequestLogs.Add(pending);
         var service = Service(db, new AdminUser(), new FixedTimeProvider(Now), options);
 
-        var decision = await service.TryBeginAsync(connectionId, "pending-save", "test",
-            TimeSpan.FromMinutes(1), default);
-        Assert.True(decision.Allowed);
-
+        await service.EvaluateAsync(connectionId, default);
         await db.SaveChangesAsync();
 
         await using var check = new PimDbContext(options);
         Assert.True(await check.AiRequestLogs.AsNoTracking().AnyAsync(x => x.Id == pending.Id));
-        await service.EndAsync(decision.Lease, default);
     }
 
     private static PimDbContext Db() => new(new DbContextOptionsBuilder<PimDbContext>()
@@ -396,7 +371,31 @@ public sealed class AiUsageLimitTests
         new(db, user, clock ?? new FixedTimeProvider(Now), isolatedOptions);
 
     private static AiRequestLogEntity Log(Guid connectionId, DateTimeOffset startedAt, int? tokens,
-        decimal? cost, string? currency = null, DateTimeOffset? initiatedAt = default) => new()
+        decimal? cost, string? currency = null, DateTimeOffset? initiatedAt = default,
+        bool providerAttempted = true, decimal? providerActual = null,
+        decimal? configuredEstimate = null, string estimateCurrency = "CNY")
+    {
+        var metadata = new Dictionary<string, object?>
+        {
+            ["providerAttempted"] = providerAttempted
+        };
+        if (providerActual is { } actual)
+            metadata["costActual"] = new
+            {
+                amount = actual,
+                currency = currency ?? "CNY",
+                source = AiUsageCostBases.ProviderActual
+            };
+        if (configuredEstimate is { } estimate)
+            metadata["costEstimate"] = new
+            {
+                amount = estimate,
+                currency = estimateCurrency,
+                basis = AiUsageCostBases.ConfiguredEstimate,
+                rateRevision = "rate-synthetic-1"
+            };
+
+        return new AiRequestLogEntity
         {
             Id = Guid.NewGuid(),
             Module = "system",
@@ -413,13 +412,21 @@ public sealed class AiUsageLimitTests
             TotalTokens = tokens,
             EstimatedCost = cost,
             Currency = cost is null ? null : currency,
-            ProviderConnectionId = connectionId
+            ProviderConnectionId = connectionId,
+            MetadataJson = JsonSerializer.Serialize(metadata)
         };
+    }
 
     private sealed class AdminUser : ICurrentUserService
     {
         public Guid? UserId { get; } = Guid.NewGuid();
         public string Role => "admin";
+    }
+
+    private sealed class OrdinaryUser : ICurrentUserService
+    {
+        public Guid? UserId { get; } = Guid.NewGuid();
+        public string Role => "user";
     }
 
     private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
