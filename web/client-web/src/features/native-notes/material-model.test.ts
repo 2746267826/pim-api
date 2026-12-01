@@ -239,7 +239,7 @@ describe('native note material model', () => {
     const nextInput = JSON.parse(next.inputJson) as {
       note: { blocks: Array<Record<string, unknown>> }
     }
-    expect(nextInput.note.blocks[0]).toMatchObject({ kind: 'photo', placement: 'inline' })
+    expect(nextInput.note.blocks[0]).toMatchObject({ kind: 'photo' })
     expect(Object.hasOwn(nextInput.note.blocks[0]!, 'placement')).toBe(false)
     expect(new TextDecoder().decode(next.files.find((file) => file.path === 'document.md')!.bytes))
       .toBe(`![照片](assets/${assetId}.png)`)
