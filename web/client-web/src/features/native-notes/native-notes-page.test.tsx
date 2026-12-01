@@ -239,12 +239,13 @@ function page(initialEntry = '/native-notes') {
   return render(<RouterProvider router={testRouter} />)
 }
 
-/** 列表读请求的实际参数；`signal` 不参与比较，只核 offset / limit / sort。 */
+/** 列表读请求的实际参数；`signal` 不参与比较，只核 offset / limit / sort / cursor。 */
 function queryCalls() {
   return nativeApi.notes.mock.calls.map((call) => ({
     offset: call[0] as number,
     limit: call[1] as number,
     order: call[2] as string,
+    cursor: (call[3] as string | null | undefined) ?? null,
   }))
 }
 
@@ -433,17 +434,49 @@ describe('NativeNotesPage', () => {
     await waitFor(() => expect(document.activeElement).not.toBe(title))
   })
 
-  it('keeps a non-editor field as a source hint without pretending to locate it', async () => {
+  it('opens the current version summary for a summary hit and marks the query in place', async () => {
+    const summaryMaterial = {
+      ...material,
+      inputJson: JSON.stringify({
+        ...JSON.parse(inputJson),
+        note: {
+          ...JSON.parse(inputJson).note,
+          summary: '材料总结：梯度裁剪参数。',
+          overview: '概览：梯度概览。',
+          tags: ['梯度'],
+        },
+      }),
+    }
+    nativeApi.version.mockImplementation(async (id: string) =>
+      id === conflictVersionId ? conflictMaterial
+        : id === historyVersionId ? historyMaterial : summaryMaterial)
+
+    page(`/native-notes?note=${noteId}&q=%E6%A2%AF%E5%BA%A6&field=summary&scope=note&match=all`)
+
+    expect(await screen.findByText(/全文搜索命中：总结/)).toBeTruthy()
+    // 目标页必须展示当前版本的总结本身，而不是把用户留在正文编辑器再提示“另去处理页”。
+    const summaryPanel = await screen.findByLabelText('搜索命中的总结')
+    expect(summaryPanel.textContent).toContain('材料总结：梯度裁剪参数。')
+    const hit = document.querySelector('[data-search-hit="summary"]')
+    expect(hit).toBeTruthy()
+    expect(screen.getByRole('status', { name: '全文搜索定位' })
+      .getAttribute('data-search-target-status')).toBe('found')
+    const marked = document.querySelectorAll('[data-search-highlight="excerpt"] mark')
+    expect([...marked].map((node) => node.textContent)).toContain('梯度')
+    expect(screen.queryByText(/该内容不在当前正文编辑区展示/)).toBeNull()
+    expect(screen.getByRole('link', { name: '返回搜索结果' }).getAttribute('href'))
+      .toBe('/search?q=%E6%A2%AF%E5%BA%A6&scope=note')
+  })
+
+  it('keeps the retained-source hint when the current version has no summary', async () => {
     page(`/native-notes?note=${noteId}&q=%E4%BF%9D%E7%95%99&field=summary&scope=note&match=all`)
 
     expect(await screen.findByText(/全文搜索命中：总结/)).toBeTruthy()
-    expect(await screen.findByText(/该内容不在当前正文编辑区展示/)).toBeTruthy()
-    expect(screen.getByText(/当前编辑页不展示该内容时/)).toBeTruthy()
-    expect(screen.queryByText(/已在当前页面试定位/)).toBeNull()
-    const title = screen.getByLabelText('笔记标题') as HTMLInputElement
-    const block = screen.getByLabelText('正文块 1') as HTMLTextAreaElement
-    await waitFor(() => expect(document.activeElement).not.toBe(title))
-    expect(document.activeElement).not.toBe(block)
+    // 当前版本没有该整理产物：必须明确说“找不到”，而不是伪造高亮。
+    expect(await screen.findByText(/当前内容未找到该搜索词/)).toBeTruthy()
+    expect(screen.queryByLabelText('搜索命中的总结')).toBeNull()
+    expect(screen.getByRole('status', { name: '全文搜索定位' })
+      .getAttribute('data-search-target-status')).toBe('missing')
   })
 
   it('does not block reading when upload limits or processing configuration are unavailable', async () => {
@@ -1857,7 +1890,9 @@ describe('NativeNotesPage', () => {
     const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
       .map((card) => card.getAttribute('data-note-id'))
     expect(cardIds()).toEqual([olderEdit.noteId, newerEdit.noteId])
-    expect(queryCalls()).toEqual([{ offset: 0, limit: 50, order: 'recent_edited' }])
+    expect(queryCalls()).toEqual([
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: null },
+    ])
   })
 
   it('requests each order from the server, appends later pages in page order and keeps the unknown edit label', async () => {
@@ -1899,7 +1934,9 @@ describe('NativeNotesPage', () => {
 
     expect(await screen.findByText('甲一')).toBeTruthy()
     expect(cardIds()).toEqual([jia1.noteId, jia2.noteId])
-    expect(queryCalls()).toEqual([{ offset: 0, limit: 50, order: 'recent_edited' }])
+    expect(queryCalls()).toEqual([
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: null },
+    ])
 
     // 折叠行：创建时间照常显示，编辑未知显式标出。
     const unknownCard = () => document.querySelector(`[data-note-id="${jia2.noteId}"]`) as HTMLElement
@@ -1914,20 +1951,24 @@ describe('NativeNotesPage', () => {
     await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
     expect(cardIds()).toEqual([jia1.noteId, jia2.noteId, jia3.noteId])
     expect(queryCalls()).toEqual([
-      { offset: 0, limit: 50, order: 'recent_edited' },
-      { offset: 2, limit: 50, order: 'recent_edited' },
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: null },
+      { offset: 2, limit: 50, order: 'recent_edited', cursor: null },
     ])
 
     await userEvent.click(within(screen.getByRole('tablist', { name: '笔记排序' })).getByText('最近创建'))
     await waitFor(() => expect(cardIds()).toEqual([jia2.noteId, jia3.noteId]))
-    expect(queryCalls().at(-1)).toEqual({ offset: 0, limit: 50, order: 'recent_created' })
+    expect(queryCalls().at(-1)).toEqual({
+      offset: 0, limit: 50, order: 'recent_created', cursor: null,
+    })
     // 切到最近创建后首屏从甲二开始，未知编辑标识与创建时间都在。
     expect(within(unknownCard()).getAllByText('编辑时间未知').length).toBeGreaterThan(0)
     expect(within(unknownCard()).getByText(/创建 09-14/)).toBeTruthy()
 
     await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
     expect(cardIds()).toEqual([jia2.noteId, jia3.noteId, jia1.noteId])
-    expect(queryCalls().at(-1)).toEqual({ offset: 2, limit: 50, order: 'recent_created' })
+    expect(queryCalls().at(-1)).toEqual({
+      offset: 2, limit: 50, order: 'recent_created', cursor: null,
+    })
 
     // 重开列表：按同一服务端顺序重新取首屏，甲二仍为未知编辑。
     cleanup()
@@ -1936,6 +1977,219 @@ describe('NativeNotesPage', () => {
     expect(cardIds()).toEqual([jia1.noteId, jia2.noteId])
     expect(within(unknownCard()).getByText('编辑时间未知')).toBeTruthy()
     expect(within(unknownCard()).getByText(/创建 09-14/)).toBeTruthy()
+  })
+
+  it('continues a cursor round and stops on the explicit null last page', async () => {
+    // 新契约：整组排好的一轮由服务端 nextCursor 续读；末页显式 null 表示结束。
+    // 51 篇取 50/1 时，续页回显 offset=0，不能被误算成下一页 offset=1。
+    const first = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '游标·首页',
+      createdAt: '2026-09-01T00:00:00Z',
+      lastModifiedAt: '2026-09-18T00:00:00Z',
+    }
+    const later = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '游标·续页',
+      createdAt: '2026-09-14T00:00:00Z',
+      lastModifiedAt: null,
+    }
+    const last = {
+      ...source,
+      noteId: '77777777-7777-4777-8777-777777777777',
+      title: '游标·末页',
+    }
+    nativeApi.notes.mockImplementation(
+      async (_offset: number, _limit: number, _order: string, cursor: string | null) => {
+        if (!cursor) return { total: 3, offset: 0, items: [first, later], nextCursor: 'round-1' }
+        if (cursor === 'round-1') {
+          return { total: 3, offset: 0, items: [last], nextCursor: null }
+        }
+        throw new Error(`不应再请求：${cursor}`)
+      })
+    page()
+
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+
+    expect(await screen.findByText('游标·首页')).toBeTruthy()
+    expect(cardIds()).toEqual([first.noteId, later.noteId])
+    // 列表双时间与编辑未知在游标路径同样成立。
+    const firstCard = document.querySelector(`[data-note-id="${first.noteId}"]`) as HTMLElement
+    expect(within(firstCard).getByText(/创建 09-01/)).toBeTruthy()
+    expect(within(firstCard).getByText(/最后编辑 09-18/)).toBeTruthy()
+    const laterCard = document.querySelector(`[data-note-id="${later.noteId}"]`) as HTMLElement
+    expect(within(laterCard).getByText('编辑时间未知')).toBeTruthy()
+    expect(queryCalls()).toEqual([
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: null },
+    ])
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+    expect(await screen.findByText('游标·末页')).toBeTruthy()
+    await waitFor(() => expect(queryCalls()).toEqual([
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: null },
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: 'round-1' },
+    ]))
+    expect(cardIds()).toEqual([first.noteId, later.noteId, last.noteId])
+    expect(new Set(cardIds()).size).toBe(cardIds().length)
+    // 末页 null 结束本轮：按钮消失，也不会再发一次 offset 续读。
+    expect(screen.queryByRole('button', { name: '加载更多笔记' })).toBeNull()
+    expect(queryCalls()).toHaveLength(2)
+  })
+
+  it('keeps the legacy offset fallback only when the response omits nextCursor', async () => {
+    const first = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '旧接口·首页',
+    }
+    const last = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '旧接口·续页',
+    }
+    nativeApi.notes.mockImplementation(async (offset: number) =>
+      offset === 0
+        ? { total: 2, offset: 0, items: [first] }
+        : { total: 2, offset, items: [last] })
+    page()
+
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+    expect(await screen.findByText('旧接口·首页')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+    expect(await screen.findByText('旧接口·续页')).toBeTruthy()
+    expect(cardIds()).toEqual([first.noteId, last.noteId])
+    // 旧服务端没有 nextCursor 字段：只能按 offset 续读，且不能凭空带游标。
+    expect(queryCalls()).toEqual([
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: null },
+      { offset: 1, limit: 50, order: 'recent_edited', cursor: null },
+    ])
+    expect(screen.queryByRole('button', { name: '加载更多笔记' })).toBeNull()
+  })
+
+  it('deduplicates a note repeated across cursor pages and keeps its first server position', async () => {
+    const first = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '重复·首页',
+    }
+    const second = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '重复·续页',
+    }
+    nativeApi.notes.mockImplementation(async (
+      _offset: number, _limit: number, _order: string, cursor: string | null,
+    ) => cursor
+      ? { total: 2, offset: 0, items: [second, first], nextCursor: null }
+      : { total: 2, offset: 0, items: [first, second], nextCursor: 'dup-1' })
+    page()
+
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+    expect(await screen.findByText('重复·首页')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+    await waitFor(() => expect(queryCalls()).toHaveLength(2))
+    // 页间排序键移动会让同一 noteId 再出现一次：只保留首次出现的行序。
+    expect(cardIds()).toEqual([first.noteId, second.noteId])
+    expect(screen.getAllByText('重复·首页')).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: '加载更多笔记' })).toBeNull()
+  })
+
+  it('retries a failed later cursor page without duplicating the rows already loaded', async () => {
+    const jia1 = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '重试·首页',
+    }
+    const jia2 = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '重试·续页',
+    }
+    let failSecondPage = true
+    nativeApi.notes.mockImplementation(
+      async (_offset: number, _limit: number, _order: string, cursor: string | null) => {
+        if (!cursor) return { total: 3, offset: 0, items: [jia1], nextCursor: 'retry-1' }
+        if (cursor === 'retry-1') {
+          if (failSecondPage) {
+            failSecondPage = false
+            throw new Error('续页暂时失败')
+          }
+          return { total: 3, offset: 0, items: [jia2], nextCursor: null }
+        }
+        throw new Error(`不应再请求：${cursor}`)
+      })
+    page()
+
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+    expect(await screen.findByText('重试·首页')).toBeTruthy()
+    expect(cardIds()).toEqual([jia1.noteId])
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+    expect(await screen.findByText('笔记库更新失败')).toBeTruthy()
+    expect(screen.getByText(/已保留当前列表与浏览位置/)).toBeTruthy()
+    expect(cardIds()).toEqual([jia1.noteId])
+
+    // 重试必须从同一轮游标继续，且不能把已加载的首页重复追加。
+    await userEvent.click(screen.getByRole('button', { name: '重试更新' }))
+    expect(await screen.findByText('重试·续页')).toBeTruthy()
+    expect(cardIds()).toEqual([jia1.noteId, jia2.noteId])
+    expect(new Set(cardIds()).size).toBe(2)
+    const afterRetry = queryCalls().slice(2)
+    expect(afterRetry).toEqual([
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: null },
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: 'retry-1' },
+    ])
+  })
+
+  it('starts a fresh cursor round when the order changes and when the list is reopened', async () => {
+    const editedFirst = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '换序·编辑在前',
+    }
+    const createdFirst = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '换序·创建在前',
+    }
+    const roundFor = (order: string) => order === 'recent_created'
+      ? { items: [createdFirst], nextCursor: 'created-1' }
+      : { items: [editedFirst], nextCursor: 'edited-1' }
+    nativeApi.notes.mockImplementation(
+      async (_offset: number, _limit: number, order: string, cursor: string | null) => {
+        if (!cursor) return { total: 2, offset: 0, ...roundFor(order) }
+        return { total: 2, offset: 0, items: order === 'recent_created' ? [editedFirst] : [createdFirst], nextCursor: null }
+      })
+    page()
+
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+    expect(await screen.findByText('换序·编辑在前')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+    expect(await screen.findByText('换序·创建在前')).toBeTruthy()
+    expect(queryCalls().at(-1)).toEqual({
+      offset: 0, limit: 50, order: 'recent_edited', cursor: 'edited-1',
+    })
+
+    await userEvent.click(within(screen.getByRole('tablist', { name: '笔记排序' })).getByText('最近创建'))
+    await waitFor(() => expect(cardIds()).toEqual([createdFirst.noteId]))
+    // 换序是新的一轮：首个请求不带上一轮的游标。
+    const switched = queryCalls().at(-1)
+    expect(switched).toEqual({ offset: 0, limit: 50, order: 'recent_created', cursor: null })
+
+    const beforeReopen = queryCalls().length
+    cleanup()
+    page()
+    expect(await screen.findByText('换序·编辑在前')).toBeTruthy()
+    expect(queryCalls().slice(beforeReopen)).toEqual([{
+      offset: 0, limit: 50, order: 'recent_edited', cursor: null,
+    }])
   })
 
   it('switches between recent-edited and recent-created order while keeping both times visible', async () => {
