@@ -106,6 +106,23 @@ describe('local note search cache', () => {
     expect(hit.groups[0]?.items[0]?.id).toBe('note-1')
   })
 
+  it('matches all terms across selected fields of one note without using an excluded field', () => {
+    cacheNote('note-1', '正文含学习率', { title: '梯度标题' })
+
+    const both = buildLocalNoteSearch(SCOPE, params('梯度 学习率', {
+      noteFields: ['title', 'body'],
+    }))
+    expect(both.totalCount).toBe(1)
+    expect(both.groups[0]?.items[0]?.fieldLocations).toEqual(expect.arrayContaining([
+      expect.objectContaining({ field: 'title' }),
+      expect.objectContaining({ field: 'body', index: 2 }),
+    ]))
+
+    expect(buildLocalNoteSearch(SCOPE, params('梯度 学习率', {
+      noteFields: ['body'],
+    })).totalCount).toBe(0)
+  })
+
   it('replaces the cached body with the latest pending draft text', () => {
     cacheNote('note-1', '旧的云端词语')
     saveNoteDraft(DRAFT_SCOPE, {
@@ -222,5 +239,47 @@ describe('local note search cache', () => {
     )
     expect(newWord.items).toHaveLength(1)
     expect(newWord.items[0]).toMatchObject({ id: 'note-1', sourceState: 'pending', title: '待同步标题' })
+  })
+
+  it('keeps an online hit and switches it from pending back to the server after confirmation', () => {
+    cacheNote('note-1', '旧的云端词语')
+    saveNoteDraft(DRAFT_SCOPE, {
+      title: '待同步标题',
+      blocks: [{ kind: 'markdown', id: 'block-1', text: '确认后的新原文' }],
+      baseVersionId: 'version-1',
+    })
+    const serverRow = {
+      moduleName: 'notes',
+      type: 'note',
+      id: 'note-1',
+      title: '已确认标题',
+      snippet: '确认后的新原文',
+      url: '/native-notes?note=note-1',
+      domain: 'note' as const,
+      sourceState: 'server',
+      matchedFields: ['正文'],
+      fieldLocations: [{ field: 'body', label: '正文', index: 1 }],
+    }
+    const serverResult = {
+      items: [serverRow],
+      page: 1,
+      pageSize: 20,
+      totalCount: 1,
+      totalPages: 1,
+      query: '确认后的新原文',
+      scope: 'note' as const,
+      match: 'all' as const,
+      sort: 'relevance' as const,
+      groups: [{ domain: 'note' as const, label: '笔记', totalCount: 1, items: [serverRow] }],
+      generatedAt: new Date().toISOString(),
+    }
+
+    const before = mergePendingDraftsIntoServerResult(SCOPE, params('确认后的新原文'), serverResult)
+    expect(before.items[0]).toMatchObject({ sourceState: 'pending', title: '待同步标题' })
+
+    clearNoteDraft(DRAFT_SCOPE)
+    const after = mergePendingDraftsIntoServerResult(SCOPE, params('确认后的新原文'), serverResult)
+    expect(after.items).toHaveLength(1)
+    expect(after.items[0]).toMatchObject({ sourceState: 'server', title: '已确认标题' })
   })
 })

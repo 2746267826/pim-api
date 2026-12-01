@@ -235,19 +235,30 @@ export function readLocalNoteCache(scope: LocalNoteSearchScope): CachedNoteConte
   return readCache(scope)
 }
 
-function termsMatch(text: string, terms: readonly string[], match: GlobalSearchParams['match']): boolean {
+function textContainsAnyTerm(text: string, terms: readonly string[]): boolean {
   if (!text || !terms.length) return false
   const haystack = text.toLocaleLowerCase()
-  return match === 'all'
-    ? terms.every((term) => haystack.includes(term))
-    : terms.some((term) => haystack.includes(term))
+  return terms.some((term) => haystack.includes(term))
 }
 
-function matchingBlock(
+function noteMatches(
+  texts: readonly { text: string }[],
+  terms: readonly string[],
+  match: GlobalSearchParams['match'],
+): boolean {
+  if (!texts.length || !terms.length) return false
+  if (match === 'any') return texts.some((field) => textContainsAnyTerm(field.text, terms))
+  // "all" is a whole-note rule: each term may live in a different selected field
+  // of the same note. Requiring every term in one field would lose a title + body hit.
+  return terms.every((term) => texts.some((field) =>
+    field.text.toLocaleLowerCase().includes(term)))
+}
+
+function matchingBlocks(
   blocks: readonly CachedNoteBodyBlock[],
   terms: readonly string[],
-): CachedNoteBodyBlock | null {
-  return blocks.find((block) => terms.some((term) => block.text.toLocaleLowerCase().includes(term))) ?? null
+): CachedNoteBodyBlock[] {
+  return blocks.filter((block) => textContainsAnyTerm(block.text, terms))
 }
 
 interface CandidateNote {
@@ -332,19 +343,22 @@ function toSearchResult(candidate: CandidateNote, params: GlobalSearchParams): S
   const terms = noteSearchTerms(params.q).map((term) => term.toLocaleLowerCase())
   if (!terms.length) return null
   const texts = fieldTexts(candidate, params.noteFields)
-  const matched = texts.filter((field) => termsMatch(field.text, terms, params.match))
+  if (!noteMatches(texts, terms, params.match)) return null
+  const matched = texts.filter((field) => textContainsAnyTerm(field.text, terms))
   if (!matched.length) return null
   const matchedFields = matched.map((field) => noteSearchFieldLabel(field.field))
-  const locations: SearchFieldLocation[] = matched.map((field) => {
-    if (field.field !== 'body') {
-      return { field: field.field, label: noteSearchFieldLabel(field.field), index: field.index }
+  const locations: SearchFieldLocation[] = matched.flatMap((field) => {
+    if (field.field === 'body') {
+      const blocks = matchingBlocks(candidate.bodyBlocks, terms)
+      return blocks.length > 0
+        ? blocks.map((block) => ({ field: 'body', label: '正文', index: block.index }))
+        : [{ field: 'body', label: '正文', index: null }]
     }
-    const block = matchingBlock(candidate.bodyBlocks, terms)
-    return { field: 'body', label: '正文', index: block?.index ?? null }
+    return [{ field: field.field, label: noteSearchFieldLabel(field.field), index: field.index }]
   })
   const excerptSource = matched[0]!
   const block = excerptSource.field === 'body'
-    ? matchingBlock(candidate.bodyBlocks, terms)
+    ? matchingBlocks(candidate.bodyBlocks, terms)[0] ?? null
     : null
   const excerpt = noteSearchExcerpt(block?.text ?? excerptSource.text, params.q)
   const snippet = excerpt?.map((segment) => segment.text).join('') ?? ''
