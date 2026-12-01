@@ -156,6 +156,50 @@ function completeMaterialUpload(id: string): NoteMaterialUpload {
     }),
   }
 }
+
+function completedReceipt(id: string) {
+  const upload = id === versionId ? material.upload : completeMaterialUpload(id)
+  const begin = nativeApi.begin.mock.calls.at(-1)?.[0] as { manifestJson?: string } | undefined
+  const manifest = JSON.parse(begin?.manifestJson ?? material.manifestJson) as {
+    inputSha256?: string
+  }
+  const phase = upload.phase === 'Conflict' ? 'Conflict' : 'Uploaded'
+  const complete = phase === 'Uploaded'
+  return {
+    noteId: upload.noteId,
+    versionId: upload.versionId,
+    baseVersionId: upload.baseVersionId,
+    currentVersionId: upload.currentVersionId,
+    phase,
+    complete,
+    isCurrent: upload.isCurrent,
+    hasConflict: phase === 'Conflict',
+    savedAt: upload.createdAt,
+    expiresAt: upload.expiresAt,
+    verifiedAt: upload.createdAt,
+    inputSha256: manifest.inputSha256 ?? 'a'.repeat(64),
+    manifestSha256: 'f'.repeat(64),
+    fileCount: upload.files.length,
+    totalBytes: upload.files.reduce((total, file) => total + file.sizeBytes, 0),
+    files: upload.files.map((file) => ({
+      index: file.index,
+      path: file.path,
+      kind: file.kind,
+      sha256: file.sha256,
+      sizeBytes: file.sizeBytes,
+      partCount: file.partCount,
+      completeParts: complete ? file.partCount : 0,
+      complete,
+    })),
+    conflicts: [],
+    cleanup: {
+      eligible: complete && !upload.hasConflict,
+      state: complete ? 'cleanable' : 'conflict-unresolved',
+      retainReasons: complete ? [] : ['conflict-unresolved'],
+    },
+  }
+}
+
 const conflictInput = JSON.parse(inputJson) as {
   id: string
   note: { title: string }
@@ -252,30 +296,7 @@ beforeEach(() => {
   nativeApi.notes.mockResolvedValue({ total: 1, offset: 0, items: [source] })
   nativeApi.current.mockResolvedValue({ ...material, upload: material.upload })
   nativeApi.versions.mockResolvedValue([material.upload])
-  nativeApi.receipt.mockResolvedValue({
-    noteId,
-    versionId,
-    baseVersionId: null,
-    currentVersionId: versionId,
-    phase: 'Uploaded',
-    complete: true,
-    isCurrent: true,
-    hasConflict: false,
-    savedAt: material.upload.createdAt,
-    expiresAt: material.upload.expiresAt,
-    verifiedAt: material.upload.createdAt,
-    inputSha256: 'e'.repeat(64),
-    manifestSha256: 'f'.repeat(64),
-    fileCount: 0,
-    totalBytes: 0,
-    files: [],
-    conflicts: [],
-    cleanup: {
-      eligible: true,
-      state: 'cleanable',
-      retainReasons: [],
-    },
-  })
+  nativeApi.receipt.mockImplementation(async (id: string) => completedReceipt(id))
   nativeApi.version.mockImplementation(async (id: string) =>
     id === conflictVersionId ? conflictMaterial : id === historyVersionId ? historyMaterial : material)
   nativeApi.begin.mockImplementation(async (body: {

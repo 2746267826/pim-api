@@ -55,8 +55,7 @@ import {
 const AUTO_SAVE_DELAY_MS = 1500
 
 function receiptMaterialsComplete(receipt: NoteMaterialReceipt): boolean {
-  return receipt.files.length > 0 &&
-    receipt.fileCount === receipt.files.length &&
+  return receipt.fileCount === receipt.files.length &&
     receipt.files.every((file) =>
       file.complete && file.completeParts === file.partCount)
 }
