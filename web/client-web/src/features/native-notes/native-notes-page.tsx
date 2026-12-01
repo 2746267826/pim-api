@@ -727,7 +727,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
               </div>
             </form>
           </div>
-          <div className="max-h-[min(72vh,52rem)] overflow-y-auto p-2">
+          <div data-note-list-scroller className="max-h-[min(72vh,52rem)] overflow-y-auto p-2">
             {sources.data === undefined && sources.isError
               ? <div className="p-3">
                 <InlineAlert tone="crit" title="笔记库读取失败">
@@ -741,37 +741,6 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                   <p className="pt-1 text-center text-xs text-text-3">正在读取笔记库…</p>
                 </div>
                 : <div className="space-y-2">
-                  {listSnapshotError && <InlineAlert tone="crit" title="列表已变化，旧游标不能继续">
-                    已保留已读笔记与浏览位置。服务器返回
-                    {listSnapshotError.status ? ` HTTP ${listSnapshotError.status}` : ''}
-                    {listSnapshotError.code >= 0 ? ` / ${listSnapshotError.code}` : ''}
-                    ：{listSnapshotError.message}
-                    {listSnapshotError.correlationId
-                      ? <span className="ml-1">关联编号 <span className="mono break-all">{listSnapshotError.correlationId}</span></span>
-                      : ''}
-                    <p className="mt-1 text-xs">重新加载会从第一页取得新的续读游标；当前已读行不会用来拼旧游标。</p>
-                    <Button
-                      className="mt-2"
-                      size="sm"
-                      variant="secondary"
-                      loading={reloadingList}
-                      disabled={reloadingList}
-                      onClick={() => void reloadNotesFromFirstPage()}
-                    >
-                      重新加载列表
-                    </Button>
-                  </InlineAlert>}
-                  {sources.error != null && !listSnapshotError && <InlineAlert tone="crit" title="笔记库更新失败">
-                    已保留当前列表与浏览位置。<span className="ml-1">{errorText(sources.error)}</span>
-                    <Button
-                      className="mt-2"
-                      size="sm"
-                      loading={sources.isFetchingNextPage || (sources.isFetching && !sources.isFetchNextPageError)}
-                      onClick={() => void (sources.isFetchNextPageError ? sources.fetchNextPage() : sources.refetch())}
-                    >
-                      重试更新
-                    </Button>
-                  </InlineAlert>}
                   {!filtered.length
                     ? <EmptyState
                       title={search ? '没有匹配标题' : '还没有原生笔记'}
@@ -794,7 +763,48 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                     />)}
                 </div>}
           </div>
-          {sources.hasNextPage && <div className="border-t border-divider p-3"><Button size="sm" className="w-full" loading={sources.isFetchingNextPage} onClick={() => void sources.fetchNextPage()}>加载更多笔记</Button></div>}
+          {sources.data !== undefined && listSnapshotError && (
+            <div className="border-t border-divider p-3">
+              <InlineAlert tone="crit" title="列表已变化，旧游标不能继续">
+                已保留已读笔记与浏览位置。服务器返回
+                {listSnapshotError.status ? ` HTTP ${listSnapshotError.status}` : ''}
+                {listSnapshotError.code >= 0 ? ` / ${listSnapshotError.code}` : ''}
+                ：{listSnapshotError.message}
+                {listSnapshotError.correlationId
+                  ? <span className="ml-1">关联编号 <span className="mono break-all">{listSnapshotError.correlationId}</span></span>
+                  : ''}
+                <p className="mt-1 text-xs">重新加载会从第一页取得新的续读游标；当前已读行不会用来拼旧游标。</p>
+                <Button
+                  className="mt-2"
+                  size="sm"
+                  variant="secondary"
+                  loading={reloadingList}
+                  disabled={reloadingList}
+                  onClick={() => void reloadNotesFromFirstPage()}
+                >
+                  重新加载列表
+                </Button>
+              </InlineAlert>
+            </div>
+          )}
+          {sources.data !== undefined && sources.error != null && !listSnapshotError && (
+            <div className="border-t border-divider p-3">
+              <InlineAlert tone="crit" title="笔记库更新失败">
+                已保留当前列表与浏览位置。<span className="ml-1">{errorText(sources.error)}</span>
+                <Button
+                  className="mt-2"
+                  size="sm"
+                  loading={sources.isFetchingNextPage || (sources.isFetching && !sources.isFetchNextPageError)}
+                  onClick={() => void (sources.isFetchNextPageError ? sources.fetchNextPage() : sources.refetch())}
+                >
+                  重试更新
+                </Button>
+              </InlineAlert>
+            </div>
+          )}
+          {sources.data !== undefined && sources.error == null && sources.hasNextPage && (
+            <div className="border-t border-divider p-3"><Button size="sm" className="w-full" loading={sources.isFetchingNextPage} onClick={() => void sources.fetchNextPage()}>加载更多笔记</Button></div>
+          )}
         </Card>
 
         {localDrafts.length > 0 && <Card className="mt-3 p-4">

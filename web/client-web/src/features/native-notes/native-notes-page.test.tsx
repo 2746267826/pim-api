@@ -2249,6 +2249,9 @@ describe('NativeNotesPage', () => {
     expect(await screen.findByText('笔记库更新失败')).toBeTruthy()
     expect(screen.getByText(/已保留当前列表与浏览位置/)).toBeTruthy()
     expect(cardIds()).toEqual([jia1.noteId])
+    const scroller = document.querySelector('[data-note-list-scroller]') as HTMLElement
+    expect(within(scroller).queryByText('笔记库更新失败')).toBeNull()
+    expect(screen.queryByRole('button', { name: '加载更多笔记' })).toBeNull()
 
     // 重试必须从同一轮游标继续，且不能把已加载的首页重复追加。
     await userEvent.click(screen.getByRole('button', { name: '重试更新' }))
@@ -2299,6 +2302,10 @@ describe('NativeNotesPage', () => {
     // 重新加载前，已读行和它们的顺序仍在；页面不能用空结果替换。
     expect(cardIds()).toEqual([first.noteId])
     expect(queryCalls()).toHaveLength(2)
+    const scroller = document.querySelector('[data-note-list-scroller]') as HTMLElement
+    expect(within(scroller).queryByText('列表已变化，旧游标不能继续')).toBeNull()
+    expect(screen.queryByRole('button', { name: '加载更多笔记' })).toBeNull()
+    expect(screen.getByRole('button', { name: '重新加载列表' })).toBeTruthy()
 
     await userEvent.click(screen.getByRole('button', { name: '重新加载列表' }))
     expect(await screen.findByText('快照·新页')).toBeTruthy()
@@ -2467,6 +2474,8 @@ describe('NativeNotesPage', () => {
     expect(screen.getByText(/已保留当前列表与浏览位置/)).toBeTruthy()
     expect(screen.getByText('课堂笔记')).toBeTruthy()
     expect(document.querySelector(`[data-note-id="${noteId}"]`)).toBe(row)
+    const scroller = document.querySelector('[data-note-list-scroller]') as HTMLElement
+    expect(within(scroller).queryByText('笔记库更新失败')).toBeNull()
 
     await userEvent.click(screen.getByRole('button', { name: '重试更新' }))
     await waitFor(() => expect(screen.queryByText('笔记库更新失败')).toBeNull())
