@@ -469,6 +469,103 @@ def exercise_windows_resume(token, evidence, fixture):
             "Derived-task receipt did not verify the originally uploaded photo input")
 
 
+def exercise_material_search(jia_token, yi_token, note_id, evidence):
+    current = request("GET", f"/api/v1/native-notes/{note_id}/current", jia_token)
+    upload = current["upload"]
+    version_id = upload["versionId"]
+    manifest = json.loads(current["manifestJson"])
+    materials = {file["kind"]: file for file in manifest["files"]
+                 if file["kind"] in ("Photo", "InkPreview")}
+    evidence.update({"noteId": note_id, "versionId": version_id, "materials": materials,
+                     "modelUpstream": "loopback fixture", "reads": []})
+    require(upload["noteId"] == note_id and upload["isCurrent"] and
+            set(materials) == {"Photo", "InkPreview"},
+            "The current seeded note must contain a photo and a handwriting card")
+
+    terms = {"image": "R27", "handwriting": "林岚"}
+    expected_locations = {}
+
+    def search(label, query, expected_fields=(), *, token=jia_token, note_fields="body"):
+        status, result, _ = api.search_notes(token, query, match="all", note_fields=note_fields)
+        items = result.get("items") or []
+        groups = result.get("groups") or []
+        count = int(bool(expected_fields))
+        row = {"label": label, "query": query, "noteFields": note_fields, "status": status,
+               "totalCount": result.get("totalCount"), "items": items, "groups": groups}
+        evidence["reads"].append(row)
+        require(status == 200 and result.get("totalCount") == count and len(items) == count and
+                len(groups) == 1 and groups[0].get("domain") == "note" and
+                groups[0].get("failure") is None and groups[0].get("totalCount") == count and
+                groups[0].get("items") == items,
+                f"{label}: unexpected search result {api.brief(row, 700)}")
+        if expected_fields:
+            locations = items[0].get("fieldLocations") or []
+            require(items[0]["id"] == note_id and items[0].get("sourceState") == "server" and
+                    items[0].get("hasConflict") is False and
+                    sorted(location.get("field") for location in locations) == sorted(expected_fields),
+                    f"{label}: search did not return the exact note and cards")
+            for location in locations:
+                field = location["field"]
+                excerpt = location.get("excerpt") or ""
+                require(all(location.get(key) == value
+                            for key, value in expected_locations[field].items()) and
+                        terms[field] in excerpt and
+                        all(term not in excerpt for other, term in terms.items() if other != field),
+                        f"{label}: {field} identity or excerpt does not match the derived source")
+
+    for field, query in terms.items():
+        search(f"{field} before processing", query)
+
+    call_index = len(read_upstream("/__calls"))
+    started = evidence["accepted"] = request("POST", PROCESSING + "/start", jia_token,
+                                            {"noteId": note_id, "versionId": version_id})
+    task_id = started["derived"]["taskId"]
+    require(started["noteId"] == note_id and started["versionId"] == version_id and task_id,
+            "The material fixture did not start a derived task for its current version")
+    state_path = f"{PROCESSING}?noteId={note_id}&versionId={version_id}"
+    deadline = time.monotonic() + 90
+    while True:
+        done = evidence["lastRead"] = request("GET", state_path, jia_token)
+        if done["state"] in ("Completed", "NeedsAttention") or time.monotonic() >= deadline:
+            break
+        time.sleep(2)
+    require(done["state"] == "Completed" and done["noteId"] == note_id and
+            done["versionId"] == version_id and done["derived"]["taskId"] == task_id and
+            done["derived"]["state"] == "Succeeded",
+            f"The material fixture did not complete its derived task: {done['state']}")
+
+    receipt = request("GET", f"{DERIVED_TASKS}/{task_id}/receipt", jia_token)
+    sources = {item["kind"]: item for item in receipt["sources"] if item["kind"] in materials}
+    batches = receipt["batches"]
+    calls = evidence["modelCalls"] = read_upstream("/__calls")[call_index:]
+    evidence["derivedReceipt"] = {"taskId": receipt["taskId"], "noteId": receipt["noteId"],
+                                  "sourceVersionId": receipt["sourceVersionId"],
+                                  "sources": sources, "batches": batches}
+    require(receipt["noteId"] == note_id and receipt["sourceVersionId"] == version_id and
+            receipt["taskId"] == task_id and receipt["complete"] and set(sources) == set(materials) and
+            len(batches) == 1 and batches[0]["plannedImages"] == batches[0]["actualImages"] == 2 and
+            set(batches[0]["sourceIds"]) == {source["sourceId"] for source in sources.values()} and
+            batches[0]["binding"]["verified"] and batches[0]["binding"]["aiCallLogId"] and
+            any(entry.get("vision") and entry.get("imageInputs") == 2 for entry in calls),
+            "The recorded vision call did not consume both cards in the same source version")
+
+    for kind, field, label in (("Photo", "image", "图片文字"), ("InkPreview", "handwriting", "手写文字")):
+        material, source = materials[kind], sources[kind]
+        require(source["blockId"] == material["blockId"] and source["sourcePath"] == material["path"] and
+                source["sourceSha256"] == material["sha256"] and source["status"] == "Consumed",
+                f"{kind} receipt does not identify its frozen file and card")
+        expected_locations[field] = {"versionId": version_id, "taskId": task_id,
+                                     "sourceId": f"{field}:{material['blockId']}",
+                                     "evidenceId": batches[0]["binding"]["aiCallLogId"],
+                                     "label": label, "index": source["ordinal"], "pending": False}
+        query = terms[field]
+        search(f"{field} exact card in original-note scope", query, [field])
+        search(f"{field} automatic scope", query, [field], note_fields=None)
+        search(f"{field} excluded with original-note scope removed", query, note_fields="title,summary")
+        search(f"{field} invisible to other account", query, token=yi_token)
+    search("both cards grouped under the same note", "R27 林岚", ["image", "handwriting"])
+
+
 def exercise_late_receipt(token, evidence):
     note_id = str(uuid.uuid4())
     block_id = str(uuid.uuid4())
@@ -659,8 +756,8 @@ def main():
     output = Path(os.environ["PIM_PROCESSING_CLOCK_EVIDENCE"])
     try:
         require(urlsplit(api.BASE).hostname == "127.0.0.1", "Acceptance API must be job-local")
-        credentials = json.loads(Path(os.environ["PIM_ACCEPTANCE_SEED_CREDENTIALS"]).read_text())["jia"]
-        session = request("POST", "/api/v1/auth/login", body=credentials)
+        credentials = json.loads(Path(os.environ["PIM_ACCEPTANCE_SEED_CREDENTIALS"]).read_text())
+        session = request("POST", "/api/v1/auth/login", body=credentials["jia"])
         token = session["accessToken"]
         fixture = json.loads(WPF_FIXTURE.read_text(encoding="utf-8"))
         try:
@@ -676,6 +773,14 @@ def main():
             try:
                 wait_for_upstream(upstream)
                 evidence["modelConfiguration"] = configure(token)
+                if material_note_id := os.environ.get("PIM_ACCEPTANCE_MATERIAL_NOTE_ID"):
+                    case = evidence["cases"].setdefault("visionSearch", {})
+                    try:
+                        yi = request("POST", "/api/v1/auth/login", body=credentials["yi"])
+                        exercise_material_search(token, yi["accessToken"], material_note_id, case)
+                        print("SEARCH OK photo and handwriting sources and scope", flush=True)
+                    except (OSError, ValueError, KeyError, TypeError) as error:
+                        evidence["failures"].append(f"visionSearch: {error}")
                 try:
                     exercise_windows_resume(token, evidence["cases"].setdefault("windowsPhotoResume", {}), fixture)
                     print("PROCESSING OK Windows original photo resume bundle", flush=True)
