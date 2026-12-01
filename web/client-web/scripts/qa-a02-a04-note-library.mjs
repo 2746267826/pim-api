@@ -2041,7 +2041,8 @@ try {
     assert.equal(resolved.hasConflict, false, '被确认的候选应退出待确认')
     assert.equal(resolved.phase, 'Uploaded', '被确认候选应成为可读历史版本')
 
-    await panel.getByText(/已确认保留服务器当前内容/).waitFor({ state: 'visible', timeout: 25_000 })
+    await pending.getByText(/已确认保留服务器当前内容/).first()
+      .waitFor({ state: 'visible', timeout: 25_000 })
     await firstArticle.waitFor({ state: 'detached', timeout: 25_000 })
     await secondArticle.waitFor({ state: 'visible', timeout: 25_000 })
     assert.ok(await secondArticle.getByRole('button', { name: '确认云端' }).isVisible(),
