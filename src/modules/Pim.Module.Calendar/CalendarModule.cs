@@ -877,14 +877,24 @@ public class CalendarModule : IModule
             [FromQuery] DateTimeOffset? plannedTo,
             [FromQuery] DateTimeOffset? dueFrom,
             [FromQuery] DateTimeOffset? dueTo,
+            [FromQuery] Guid? taskBookId,
             [FromQuery] int? page,
             [FromQuery] int? pageSize,
             [FromServices] CalendarService svc,
             CancellationToken ct) =>
         {
+            // R04：REST 多选只认重复 status。未声明的旧 statuses 参数单独出现时继续按
+            // 未知参数忽略（兼容对照），但与 status 同时出现必须整单拒绝，不能静默选一个。
+            if (request.Query.ContainsKey("status") && request.Query.ContainsKey("statuses"))
+            {
+                throw new DomainException(
+                    CalendarService.InvalidTaskStatusErrorCode,
+                    "status 与 statuses 不能同时提供；REST 多选请重复 status 参数。");
+            }
+
             if (string.IsNullOrWhiteSpace(search) && calendarId is null && !request.Query.ContainsKey("status") && priority is null
                 && plannedFrom is null && plannedTo is null && dueFrom is null && dueTo is null
-                && page is null && pageSize is null)
+                && taskBookId is null && page is null && pageSize is null)
             {
                 return Results.Ok(ApiResponse<List<TaskResponse>>.Ok(await svc.GetTasksAsync(inbox, ct)));
             }
@@ -899,6 +909,7 @@ public class CalendarModule : IModule
                 plannedTo,
                 dueFrom,
                 dueTo,
+                taskBookId,
                 page ?? 1,
                 pageSize ?? 50,
                 ct);

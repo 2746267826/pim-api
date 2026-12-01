@@ -17,21 +17,10 @@ PASSWORD = os.environ.get("R04_PASSWORD", "")
 if not PASSWORD:
     sys.exit("R04_PASSWORD is required (isolated test account password)")
 
-# Confirmed requirements that the current baseline does not satisfy. They are
-# reported as FAIL-KNOWN-GAP so the probe can still act as a regression check;
-# set R04_STRICT=1 to make them exit non-zero as well.
-KNOWN_GAPS = {
-    # REST has no taskBookId query parameter; Web filters the first page client-side.
-    "rest/taskbook-and-status",
-    # REST ignores an extra statuses query parameter instead of rejecting the mix.
-    "rest/status-plus-statuses",
-    # MCP get_tasks only maps statuses/calendarId/page/pageSize; the other
-    # confirmed AND filters are not part of its current contract surface.
-    "mcp/and-search",
-    "mcp/and-priority",
-    "mcp/and-due-window",
-    "mcp/and-taskbook",
-}
+# Optional hook for future requirements that are intentionally red. The fixed
+# R04 baseline expects every case to pass; R04_STRICT=1 still fails closed if a
+# known gap is ever added back here.
+KNOWN_GAPS = set()
 results = []
 
 
@@ -92,6 +81,16 @@ def login(username):
 
 def create_book(token, name):
     status, payload, _ = call("POST", "/api/v1/calendar/task-books", {"name": name}, token)
+    assert status == 201, (status, payload)
+    return data(payload)["id"]
+
+
+def create_calendar(token, name):
+    status, payload, _ = call("POST", "/api/v1/calendar/calendars", {
+        "name": name,
+        "color": "#336699",
+        "kind": "calendar",
+    }, token)
     assert status == 201, (status, payload)
     return data(payload)["id"]
 
@@ -179,12 +178,22 @@ def main():
     tags = os.environ.get("R04_TAG", uuid.uuid4().hex[:8])
     user_a = f"r04a_{tags}"
     user_b = f"r04b_{tags}"
+    user_c = f"r04c_{tags}"
     token_a, uid_a = register(user_a)
     token_b, uid_b = register(user_b)
+    token_c, uid_c = register(user_c)
 
     book_a1 = create_book(token_a, f"R04 Book A1 {tags}")
     book_a2 = create_book(token_a, f"R04 Book A2 {tags}")
     book_b1 = create_book(token_b, f"R04 Book B1 {tags}")
+    calendar_c = create_calendar(token_c, f"R04 Calendar C {tags}")
+    create_task(token_c, {
+        "title": f"{tags}-calendar-only",
+        "status": "NEEDS-ACTION",
+        "priority": 5,
+        "calendarId": calendar_c,
+        "due": "2026-12-20T09:00:00Z",
+    })
 
     due_same = "2026-12-20T09:00:00Z"
     planned_same = "2026-12-21T09:00:00Z"
@@ -272,7 +281,7 @@ def main():
     rest_case("rest/status-plus-statuses", token_a,
               [("status", "NEEDS-ACTION"), ("statuses", "IN-PROCESS"), ("pageSize", 100)],
               lambda s, p: (s == 400 and isinstance(p, dict) and p.get("code") == 2057,
-                            f"status={s} total={data(p).get('totalCount') if isinstance(data(p), dict) else 'n/a'} code={p.get('code') if isinstance(p, dict) else 'n/a'} (statuses ignored; mutual exclusion absent)"))
+                            f"status={s} code={p.get('code') if isinstance(p, dict) else 'n/a'} (status+statuses rejected)"))
 
     # AND matrix
     rest_case("rest/and-search", token_a,
@@ -296,14 +305,61 @@ def main():
 
     rest_case("rest/and-planned-window", token_a,
               [("plannedFrom", "2026-12-21T00:00:00Z"), ("plannedTo", "2026-12-21T23:59:59Z"),
-               ("status", "COMPLETED"), ("status", "CANCELLED"), ("pageSize", 100)],
-              lambda s, p: (s == 200 and data(p)["totalCount"] == 6,
+               ("status", "NEEDS-ACTION"), ("pageSize", 100)],
+              lambda s, p: (s == 200 and data(p)["totalCount"] == 3 and
+                            all(x["dtStart"].startswith("2026-12-21") for x in data(p)["items"]),
                             f"status={s} total={data(p).get('totalCount')}"))
 
     rest_case("rest/taskbook-and-status", token_a,
               [("taskBookId", book_a1), ("status", "NEEDS-ACTION"), ("pageSize", 100)],
-              lambda s, p: (s == 200 and data(p)["totalCount"] == 7,
-                            f"status={s} total={data(p).get('totalCount')} (taskBookId ignored by REST; expected 7 if AND worked)"))
+              lambda s, p: (s == 200 and data(p)["totalCount"] == 7 and
+                            all(x["taskBookId"] == book_a1 for x in data(p)["items"]),
+                            f"status={s} total={data(p).get('totalCount')}"))
+
+    rest_case("rest/taskbook-or-two-statuses", token_a,
+              [("taskBookId", book_a1), ("status", "NEEDS-ACTION"), ("status", "IN-PROCESS"),
+               ("pageSize", 100)],
+              lambda s, p: (s == 200 and data(p)["totalCount"] == 9 and
+                            all(x["taskBookId"] == book_a1 for x in data(p)["items"]) and
+                            sorted({x["status"] for x in data(p)["items"]}) == ["IN-PROCESS", "NEEDS-ACTION"],
+                            f"status={s} total={data(p).get('totalCount')}"))
+
+    rest_case("rest/taskbook-only-paged", token_a,
+              [("taskBookId", book_a1), ("pageSize", 100)],
+              lambda s, p: (s == 200 and data(p)["totalCount"] == 13 and
+                            all(x["taskBookId"] == book_a1 for x in data(p)["items"]),
+                            f"status={s} total={data(p).get('totalCount')}"))
+
+    taskbook_pages = []
+    for page in (1, 2, 3):
+        status, payload, _ = rest_get(token_a, [
+            ("taskBookId", book_a1), ("status", "NEEDS-ACTION"),
+            ("page", page), ("pageSize", 3),
+        ])
+        assert status == 200, payload
+        taskbook_pages.append((payload, data(payload)))
+    taskbook_ids = [x["id"] for _, d in taskbook_pages for x in d["items"]]
+    taskbook_stable_ok = (
+        all(d["totalCount"] == 7 for _, d in taskbook_pages) and
+        len(taskbook_ids) == 7 and len(set(taskbook_ids)) == 7 and
+        taskbook_ids == sorted(taskbook_ids) and
+        all(x["taskBookId"] == book_a1 for _, d in taskbook_pages for x in d["items"])
+    )
+    record("rest/taskbook-stable-page-order", taskbook_stable_ok,
+           f"total={[d['totalCount'] for _, d in taskbook_pages]} ids={taskbook_ids} sorted={taskbook_ids == sorted(taskbook_ids)}",
+           {"method": "GET", "path": "/api/v1/calendar/tasks",
+            "params": "taskBookId=A1&status=NEEDS-ACTION&page=1..3&pageSize=3"},
+           200, {"pages": [d for _, d in taskbook_pages]})
+
+    rest_case("rest/taskbook-invalid-status", token_a,
+              [("taskBookId", book_a1), ("status", "UNKNOWN"), ("pageSize", 100)],
+              lambda s, p: (s == 400 and isinstance(p, dict) and p.get("code") == 2057,
+                            f"status={s} code={p.get('code') if isinstance(p, dict) else 'n/a'}"))
+
+    rest_case("rest/taskbook-owner-isolation", token_b,
+              [("taskBookId", book_a1), ("pageSize", 100)],
+              lambda s, p: (s == 200 and data(p)["totalCount"] == 0,
+                            f"status={s} total={data(p).get('totalCount')}"))
 
     # stable paging over 8 NEEDS-ACTION tasks (same due/priority; 5 share book_a1)
     pages = []
@@ -333,6 +389,20 @@ def main():
     mcp_token = data(created)["token"]
     status, init = mcp_init(mcp_token)
     assert status == 200, (status, init)
+
+    status, listed = mcp_rpc(mcp_token, "tools/list", {})
+    tools = listed.get("result", {}).get("tools", []) if isinstance(listed, dict) else []
+    get_tasks_tool = next((t for t in tools if t.get("name") == "get_tasks"), {})
+    schema_props = sorted((get_tasks_tool.get("inputSchema") or {}).get("properties", {}).keys())
+    expected_props = sorted([
+        "status", "statuses", "search", "calendarId", "taskBookId",
+        "priority", "plannedFrom", "plannedTo", "dueFrom", "dueTo",
+        "page", "pageSize",
+    ])
+    record("mcp/get-tasks-schema", status == 200 and schema_props == expected_props,
+           f"status={status} properties={schema_props}",
+           {"method": "tools/list", "tool": "get_tasks"}, status,
+           {"properties": schema_props})
 
     mcp_case("mcp/or-two-statuses", mcp_token,
              {"statuses": ["NEEDS-ACTION", "IN-PROCESS"], "pageSize": 100},
@@ -370,10 +440,40 @@ def main():
              lambda s, p: (not p.get("_isError") and p.get("totalCount") == 0,
                            f"isError={p.get('_isError')} total={p.get('totalCount')} expected=0"))
 
+    mcp_case("mcp/and-planned-window", mcp_token,
+             {"statuses": ["NEEDS-ACTION"],
+              "plannedFrom": "2026-12-21T00:00:00Z",
+              "plannedTo": "2026-12-21T23:59:59Z", "pageSize": 100},
+             lambda s, p: (not p.get("_isError") and p.get("totalCount") == 3,
+                           f"isError={p.get('_isError')} total={p.get('totalCount')} expected=3"))
+
     mcp_case("mcp/and-taskbook", mcp_token,
              {"statuses": ["NEEDS-ACTION"], "taskBookId": book_a1, "pageSize": 100},
              lambda s, p: (not p.get("_isError") and p.get("totalCount") == 7,
                            f"isError={p.get('_isError')} total={p.get('totalCount')} expected=7"))
+
+    mcp_case("mcp/taskbook-or-two-statuses", mcp_token,
+             {"statuses": ["NEEDS-ACTION", "IN-PROCESS"], "taskBookId": book_a1, "pageSize": 100},
+             lambda s, p: (not p.get("_isError") and p.get("totalCount") == 9 and
+                           all(x["taskBookId"] == book_a1 for x in p.get("items", [])),
+                           f"isError={p.get('_isError')} total={p.get('totalCount')} expected=9"))
+
+    mcp_case("mcp/taskbook-only", mcp_token,
+             {"taskBookId": book_a1, "pageSize": 100},
+             lambda s, p: (not p.get("_isError") and p.get("totalCount") == 13 and
+                           all(x["taskBookId"] == book_a1 for x in p.get("items", [])),
+                           f"isError={p.get('_isError')} total={p.get('totalCount')} expected=13"))
+
+    status, created_c, _ = call("POST", "/api/v1/mcp/clients", {"name": f"r04-probe-c-{tags}"}, token_c)
+    assert status == 200 or status == 201, (status, created_c)
+    mcp_token_c = data(created_c)["token"]
+    status, init_c = mcp_init(mcp_token_c)
+    assert status == 200, (status, init_c)
+    mcp_case("mcp/calendarId-compat", mcp_token_c,
+             {"statuses": ["NEEDS-ACTION"], "calendarId": calendar_c, "pageSize": 100},
+             lambda s, p: (not p.get("_isError") and p.get("totalCount") == 1 and
+                           p["items"][0]["calendarId"] == calendar_c,
+                           f"isError={p.get('_isError')} total={p.get('totalCount')} expected=1"))
 
     for label, args in [
         ("conflict", {"status": "NEEDS-ACTION", "statuses": ["IN-PROCESS"]}),
