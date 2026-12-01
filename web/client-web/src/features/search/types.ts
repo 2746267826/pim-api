@@ -42,6 +42,12 @@ export type GlobalSearchResult = Omit<
 > & {
   groups: SearchGroup[]
   items: SearchResult[]
+  /**
+   * Snapshot token for the note result window. The API-side follow-up returns it
+   * on the first and successful pages; older deployments omit it and keep the
+   * page-number-only protocol.
+   */
+  resultSetRevision?: string | null
 }
 
 export interface GlobalSearchParams {
@@ -51,4 +57,6 @@ export interface GlobalSearchParams {
   sort: SearchSort
   page: number
   pageSize?: number
+  /** Echoed only on follow-up pages; the first page starts a fresh revision. */
+  resultSetRevision?: string | null
 }

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, renderHook, waitFor } from '@testing-library/react'
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import type { GlobalSearchParams, GlobalSearchResult } from './types'
@@ -36,6 +36,15 @@ function result(query: string): GlobalSearchResult {
     sort: 'relevance',
     groups: [],
     generatedAt: '2026-11-25T00:00:00Z',
+  }
+}
+
+function pagedResult(query: string, page: number, totalPages: number, revision?: string): GlobalSearchResult {
+  return {
+    ...result(query),
+    page,
+    totalPages,
+    ...(revision ? { resultSetRevision: revision } : {}),
   }
 }
 
@@ -92,5 +101,54 @@ describe('useGlobalSearch identity fence', () => {
       expect.objectContaining({ page: 1 }),
       expect.anything(),
     )
+  })
+
+  it('quotes the first page result-set revision on the next page only', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    )
+    searchApiMock.query
+      .mockResolvedValueOnce(pagedResult('第一页', 1, 2, 'rs-first'))
+      .mockResolvedValueOnce(pagedResult('第二页', 2, 2, 'rs-first'))
+
+    const hook = renderHook(() => {
+      const identity = useSearchIdentity()
+      return useGlobalSearch(params, identity)
+    }, { wrapper })
+
+    await waitFor(() => expect(hook.result.current.data?.pages[0]?.query).toBe('第一页'))
+    await act(async () => {
+      await hook.result.current.fetchNextPage()
+    })
+
+    expect(searchApiMock.query.mock.calls[0]?.[0]).not.toHaveProperty('resultSetRevision')
+    expect(searchApiMock.query).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ page: 2, resultSetRevision: 'rs-first' }),
+      expect.anything(),
+    )
+  })
+
+  it('keeps page-number-only requests when an older API omits the revision', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    )
+    searchApiMock.query
+      .mockResolvedValueOnce(pagedResult('第一页', 1, 2))
+      .mockResolvedValueOnce(pagedResult('第二页', 2, 2))
+
+    const hook = renderHook(() => {
+      const identity = useSearchIdentity()
+      return useGlobalSearch(params, identity)
+    }, { wrapper })
+
+    await waitFor(() => expect(hook.result.current.data?.pages[0]?.query).toBe('第一页'))
+    await act(async () => {
+      await hook.result.current.fetchNextPage()
+    })
+
+    expect(searchApiMock.query.mock.calls[1]?.[0]).not.toHaveProperty('resultSetRevision')
   })
 })
