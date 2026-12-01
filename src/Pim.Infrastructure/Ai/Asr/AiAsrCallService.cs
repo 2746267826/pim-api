@@ -914,12 +914,14 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     .SetProperty(x => x.MetadataJson, row.MetadataJson));
             db.Entry(row).State = EntityState.Detached;
             var current = await db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == row.Id);
+            await EvaluateReminderAsync(current);
             return UrlResult(current, false);
         }
         if (activeStatus != "running" || activeExpiry is null || activeExpiry <= now)
         {
             db.Entry(row).State = EntityState.Detached;
             var current = await db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == row.Id);
+            await EvaluateReminderAsync(current);
             return UrlResult(current, false);
         }
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -928,7 +930,15 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         {
             throw new DomainException(50301, "URL ASR结果记录未能确认保存；请先核对记录，不要自动重发");
         }
+        await EvaluateReminderAsync(row);
         return UrlResult(row, false);
+    }
+
+    private async Task EvaluateReminderAsync(AiRequestLogEntity row)
+    {
+        if (usageLimits is null || row.ProviderConnectionId is not { } connectionId) return;
+        try { await usageLimits.EvaluateAsync(connectionId, CancellationToken.None); }
+        catch { /* Reminder evaluation is post-call and must never mask a persisted ASR result. */ }
     }
     private static string SanitizeRemoteText(string? value, AiAsrInput? audio, out bool redacted)
     {
@@ -1030,6 +1040,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         try { await db.SaveChangesAsync(budget.Token); }
         catch (Exception error) when (error is DbUpdateException or OperationCanceledException)
         { throw new DomainException(50301, "ASR结果记录未能确认保存；请先核对记录，不要自动重发"); }
+        await EvaluateReminderAsync(row);
         return Result(row, false);
     }
 }

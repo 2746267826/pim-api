@@ -54,7 +54,7 @@ beforeEach(() => {
   settings = { revision, enabled: true, textModelId: id, visionModelId: null, transcriptionModelId: null }
   connections = [{ id: '88888888-8888-4888-8888-888888888888', revision, name: '共享模型连接', modelCount: 1,
     limit: { connectionId: '88888888-8888-4888-8888-888888888888', revision, enabled: false, period: 'month', warningPercent: 80,
-      tokenLimit: null, costLimit: null, currency: null, timeZoneId: 'Asia/Shanghai' },
+      tokenLimit: null, costLimit: null, currency: null, costBasis: 'configured_estimate', timeZoneId: 'Asia/Shanghai' },
     updatedAt: '2026-10-27T00:00:00Z' }]
   fixture.api.models.mockImplementation(async () => [...models])
   fixture.api.settings.mockImplementation(async () => ({ ...settings }))
@@ -80,8 +80,10 @@ beforeEach(() => {
     period: 'month', cycleKey: '2026-11', startsAt: '2026-11-01T00:00:00Z', endsAt: '2026-12-01T00:00:00Z',
     timeZoneId: 'Asia/Shanghai', requestCount: 0, runningRequestCount: 0, incompleteRequestCount: 0,
     tokenReportedRequestCount: 0, tokenUnknownRequestCount: 0, totalTokens: 0, costKnownRequestCount: 0,
-    costUnknownRequestCount: 0, estimatedCost: 0, currency: null, tokenLimit: null, costLimit: null,
-    warningPercent: 80, tokenStatus: 'unknown', costStatus: 'unknown', status: 'unknown', coverageNotes: [] })
+    costUnknownRequestCount: 0, costExcludedRequestCount: 0, estimatedCost: null, currency: null,
+    costBasis: 'configured_estimate', tokenLimit: null, costLimit: null,
+    warningPercent: 80, tokenStatus: 'not_configured', costStatus: 'not_configured',
+    status: 'not_configured', coverageNotes: [] })
   fixture.api.usageReminders.mockResolvedValue([])
 })
 afterEach(() => { cleanup(); client?.clear() })
@@ -412,7 +414,7 @@ describe('AI文字调用完整页面', () => {
 
   it('统计页展示连接级限制、周期用量与提醒入口', async () => {
     open('/settings/ai?tab=usage')
-    expect(await screen.findByText('连接级用量限制')).toBeTruthy()
+    expect(await screen.findByText('连接级用量提醒')).toBeTruthy()
     expect(await screen.findByText('共享模型连接')).toBeTruthy()
     expect(await screen.findByText('当前周期用量')).toBeTruthy()
     expect(fixture.api.connectionUsage).toHaveBeenCalledWith(
@@ -421,6 +423,56 @@ describe('AI文字调用完整页面', () => {
     expect(fixture.api.usageReminders).toHaveBeenCalledWith(
       { connectionId: connections[0].id, limit: 50 }, expect.any(AbortSignal),
     )
+  })
+
+  it('shows cost basis and distinguishes not configured, pending and zero values', async () => {
+    connections = [{ ...connections[0], limit: { ...connections[0].limit, enabled: true,
+      tokenLimit: 100, costLimit: 10, currency: 'CNY', costBasis: 'provider_actual' } }]
+    fixture.api.connectionUsage.mockResolvedValue({
+      connectionId: connections[0].id, connectionName: connections[0].name,
+      period: 'month', cycleKey: '2026-11', startsAt: '2026-11-01T00:00:00Z', endsAt: '2026-12-01T00:00:00Z',
+      timeZoneId: 'Asia/Shanghai', requestCount: 3, runningRequestCount: 0, incompleteRequestCount: 0,
+      tokenReportedRequestCount: 2, tokenUnknownRequestCount: 1, totalTokens: 0,
+      costKnownRequestCount: 1, costUnknownRequestCount: 1, costExcludedRequestCount: 2,
+      estimatedCost: 0, currency: 'CNY', costBasis: 'provider_actual', tokenLimit: 100, costLimit: 10,
+      warningPercent: 80, tokenStatus: 'unknown', costStatus: 'unknown', status: 'unknown',
+      coverageNotes: ['其他币种费用不计入CNY'],
+    })
+    open('/settings/ai?tab=usage')
+
+    expect(await screen.findByText('当前周期用量')).toBeTruthy()
+    expect(screen.getByText(/费用依据 服务商实际金额/)).toBeTruthy()
+    expect(screen.getByText(/其他币种 2 条/)).toBeTruthy()
+    expect(screen.getByText(/Token 状态 用量待确认/)).toBeTruthy()
+    expect(screen.getByText(/待确认费用 1 条/)).toBeTruthy()
+    expect(screen.getByText('0 CNY')).toBeTruthy()
+  })
+
+  it('saves the selected cost basis and marks a reminder read', async () => {
+    connections = [{ ...connections[0], limit: { ...connections[0].limit, enabled: true,
+      tokenLimit: null, costLimit: 10, currency: 'CNY', costBasis: 'configured_estimate' } }]
+    fixture.api.usageReminders.mockResolvedValue([{
+      id: '99999999-9999-4999-8999-999999999999', connectionId: connections[0].id,
+      connectionName: connections[0].name, period: 'month', cycleKey: '2026-11', level: 'warning',
+      warningPercent: 80, timeZoneId: 'Asia/Shanghai', metrics: ['cost-CNY'],
+      snapshot: { totalTokens: null, tokenLimit: null, estimatedCost: 8, costLimit: 10, currency: 'CNY',
+        costBasis: 'configured_estimate', requestCount: 2, tokenUnknownRequestCount: 0,
+        costUnknownRequestCount: 0, startsAt: '2026-11-01T00:00:00Z', endsAt: '2026-12-01T00:00:00Z' },
+      createdAt: '2026-11-20T00:00:00Z', updatedAt: '2026-11-20T00:00:00Z', read: false,
+    }])
+    open('/settings/ai?tab=usage')
+
+    await screen.findByText('当前周期用量')
+    await userEvent.click(screen.getByRole('combobox', { name: '费用依据' }))
+    await userEvent.click(await screen.findByRole('option', { name: '服务商实际金额' }))
+    await userEvent.click(screen.getByRole('button', { name: '保存用量提醒' }))
+    await waitFor(() => expect(fixture.api.saveConnectionUsageLimit).toHaveBeenCalledWith(
+      connections[0].id,
+      expect.objectContaining({ costBasis: 'provider_actual', costLimit: 10, currency: 'CNY' }),
+    ))
+
+    await userEvent.click(await screen.findByRole('button', { name: '标记已读' }))
+    expect(fixture.api.markUsageReminderRead).toHaveBeenCalledWith('99999999-9999-4999-8999-999999999999')
   })
 
   it('marks ASR readiness as undetermined while presets load or fail', async () => {

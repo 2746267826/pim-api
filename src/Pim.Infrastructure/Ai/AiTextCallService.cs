@@ -20,11 +20,12 @@ namespace Pim.Infrastructure.Ai;
 
 public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets, IAiProfileChatClientFactory clients,
     ICurrentUserService currentUser, AiTextCallGate gate, AiVisionMaterialService? visionMaterials = null,
-    AiUsageLimitService? usageLimits = null) : IAiPurposeTextCallService
+    AiUsageLimitService? usageLimits = null, TimeProvider? clock = null) : IAiPurposeTextCallService
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     internal const int MaxAudioContextBytes = 8 * 1024 * 1024;
     private sealed record OwnerCallScope(string SourceObjectType, string SourceObjectId, string Purpose);
+    private DateTimeOffset Now => (clock ?? TimeProvider.System).GetUtcNow();
 
     public async Task<AiTextCallResultDto> GetAsync(Guid clientRequestId, CancellationToken ct)
     {
@@ -152,7 +153,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             catch (Exception error) when (error is CryptographicException or FormatException) { configurationError = "模型凭据无法读取，请重新保存"; }
         }
         var capturedMessages = SafeJson(JsonSerializer.Serialize(finalMessages, Json), key, out var requestRedacted);
-        var started = DateTimeOffset.UtcNow;
+        var started = Now;
         var row = new AiRequestLogEntity
         {
             UserId = userId, ClientRequestId = request.ClientRequestId, InputHash = fingerprint,
@@ -382,13 +383,18 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
 
     private async Task<AiTextCallResultDto> FinishAsync(AiRequestLogEntity row)
     {
-        row.FinishedAt = DateTimeOffset.UtcNow; row.DurationMs = (long)(row.FinishedAt.Value - row.StartedAt).TotalMilliseconds;
+        row.FinishedAt = Now; row.DurationMs = (long)(row.FinishedAt.Value - row.StartedAt).TotalMilliseconds;
         row.OutputChars = row.ResponseText?.Length ?? 0; row.OutputHash = Hash(row.ResponseText ?? row.ResponseRawJson);
         // Persist cancellation/error outcomes even after the browser request was aborted.
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         try { await db.SaveChangesAsync(budget.Token); }
         catch (Exception error) when (error is DbUpdateException or OperationCanceledException)
         { throw new DomainException(50301, "请求已受理但结果记录未能确认保存；请先核对记录，不要自动重复调用"); }
+        if (usageLimits is not null && row.ProviderConnectionId is { } connectionId)
+        {
+            try { await usageLimits.EvaluateAsync(connectionId, CancellationToken.None); }
+            catch { /* Reminder evaluation is post-call and must never mask a persisted call result. */ }
+        }
         return Result(row, false);
     }
 

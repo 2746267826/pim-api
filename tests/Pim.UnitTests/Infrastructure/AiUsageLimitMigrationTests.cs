@@ -66,6 +66,7 @@ VALUES
         Assert.Equal(profile.Name, connection.Name);
         Assert.False(rule.Enabled);
         Assert.Equal("month", rule.Period);
+        Assert.Equal("configured_estimate", rule.CostBasis);
         Assert.Equal("Asia/Shanghai", rule.TimeZoneId);
     }
 }

@@ -415,6 +415,11 @@ public sealed class AiConnectionTestService(
         {
             throw new DomainException(50301, "测试已受理但结果记录未能确认保存；请先核对记录，不要自动重复调用");
         }
+        if (usageLimits is not null && row.ProviderConnectionId is { } connectionId)
+        {
+            try { await usageLimits.EvaluateAsync(connectionId, CancellationToken.None); }
+            catch { /* Reminder evaluation is post-test and must never mask a persisted test result. */ }
+        }
         return new AiConnectionTestResultDto(row.ClientRequestId!.Value, profile.Id, profile.Revision,
             capability, status, probe, preview, row.ErrorCode, row.ErrorMessage, row.Id,
             row.DurationMs ?? 0, false, row.FinishedAt.Value, providerAttempted);
