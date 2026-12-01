@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Pim.Api.Endpoints;
 using Pim.Api.Infrastructure;
 using Pim.Core.Common;
 using Pim.Core.Exceptions;
@@ -140,6 +141,16 @@ public class ExceptionMiddleware
         }
         catch (BadHttpRequestException ex)
         {
+            // e377：初始化入口的输入本身也是凭据校验的一部分。最小 API 在进入 handler
+            // 之前就会因损坏 JSON / 字段类型错误 / 空体抛 BadHttpRequestException；
+            // 这里必须与业务校验失败返回同一个 40010 短文案，且不记录解析细节。
+            // 严格限定在该路径，其它业务端点继续沿用原有 40000 错误信封。
+            if (IsFirstAdminSetupInitialize(context))
+            {
+                await WriteFirstAdminSetupInvalidRequestAsync(context);
+                return;
+            }
+
             var correlationId = context.Items[CorrelationIdMiddleware.HeaderName]?.ToString();
             _logger.LogWarning(ex, "Bad HTTP request with correlation id {CorrelationId}: {Message}", correlationId, ex.Message);
             context.Response.StatusCode = StatusCodes.Status400BadRequest;
@@ -172,6 +183,22 @@ public class ExceptionMiddleware
             var response = ApiResponse<string>.Error(01001, "内部服务器错误");
             await context.Response.WriteAsync(JsonSerializer.Serialize(response, JsonOptions));
         }
+    }
+
+    private static bool IsFirstAdminSetupInitialize(HttpContext context)
+        => string.Equals(
+            context.Request.Path.Value?.TrimEnd('/'),
+            SetupEndpoints.InitializePath,
+            StringComparison.OrdinalIgnoreCase);
+
+    private static async Task WriteFirstAdminSetupInvalidRequestAsync(HttpContext context)
+    {
+        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+        context.Response.ContentType = "application/json";
+        var response = ApiResponse<string>.Error(
+            FirstAdminSetupErrors.InvalidCode,
+            FirstAdminSetupErrors.InvalidMessage);
+        await context.Response.WriteAsync(JsonSerializer.Serialize(response, JsonOptions));
     }
 
     /// <summary>

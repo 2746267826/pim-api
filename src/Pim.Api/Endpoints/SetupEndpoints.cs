@@ -13,10 +13,12 @@ namespace Pim.Api.Endpoints;
 public static class SetupEndpoints
 {
     public const string InitializeRateLimitPolicy = "first-admin-setup";
+    public const string GroupPrefix = "/api/setup";
+    public const string InitializePath = GroupPrefix + "/initialize";
 
     public static void MapSetupEndpoints(this IEndpointRouteBuilder endpoints)
     {
-        var group = endpoints.MapGroup("/api/setup").AllowAnonymous();
+        var group = endpoints.MapGroup(GroupPrefix).AllowAnonymous();
 
         group.MapGet("/status", async (
             PimDbContext db,

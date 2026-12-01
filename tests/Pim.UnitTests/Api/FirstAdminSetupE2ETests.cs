@@ -196,6 +196,25 @@ public sealed class FirstAdminSetupE2ETests
     }
 
     [Fact]
+    public async Task OtherEndpoint_BadJson_KeepsExistingErrorEnvelope()
+    {
+        using var factory = AuthRegistrationTestHost.Create(
+            AuthRegistrationTestHost.NewDbName("setup-binding-scope"));
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/login")
+        {
+            Content = new StringContent("{", Encoding.UTF8, "application/json")
+        };
+
+        var response = await factory.CreateClient().SendAsync(request);
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        using var document = JsonDocument.Parse(body);
+        Assert.Equal(40000, document.RootElement.GetProperty("code").GetInt32());
+        Assert.StartsWith("请求参数格式无效", document.RootElement.GetProperty("message").GetString());
+    }
+
+    [Fact]
     public async Task Initialize_ExpiredOrConsumedToken_IsRejected()
     {
         using var factory = AuthRegistrationTestHost.Create(AuthRegistrationTestHost.NewDbName("setup-expired"));
