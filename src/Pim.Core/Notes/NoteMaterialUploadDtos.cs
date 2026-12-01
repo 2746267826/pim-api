@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
 
 namespace Pim.Core.Notes;
 
@@ -8,7 +9,9 @@ public sealed record BeginNoteMaterialUploadRequest(
     Guid? BaseVersionId,
     [property: Required, MaxLength(8_388_608)] string InputJson,
     [property: Required, MaxLength(8_388_608)] string ManifestJson,
-    bool StorageConsent);
+    bool StorageConsent,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    Guid? FolderId = null);
 
 public sealed record NoteMaterialUploadLimitsDto(
     int PartSizeBytes,

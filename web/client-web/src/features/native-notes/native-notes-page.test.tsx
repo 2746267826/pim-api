@@ -15,6 +15,12 @@ import { noteDraftStorageKey, saveNoteDraft } from './note-draft-storage'
 const nativeApi = vi.hoisted(() => ({
   limits: vi.fn(),
   notes: vi.fn(),
+  directory: vi.fn(),
+  folders: vi.fn(),
+  createFolder: vi.fn(),
+  renameFolder: vi.fn(),
+  moveFolder: vi.fn(),
+  moveNote: vi.fn(),
   current: vi.fn(),
   versions: vi.fn(),
   version: vi.fn(),
@@ -249,6 +255,46 @@ beforeEach(() => {
     revokeObjectURL: { configurable: true, value: vi.fn() },
   })
   nativeApi.notes.mockResolvedValue({ total: 1, offset: 0, items: [source] })
+  nativeApi.directory.mockImplementation(async (
+    _folderId: string | null,
+    _includeDescendants: boolean,
+    offset: number,
+    limit: number,
+  ) => {
+    const page = await nativeApi.notes(offset, limit)
+    return { folder: null, path: [], folders: [], ...page }
+  })
+  nativeApi.folders.mockResolvedValue([])
+  nativeApi.createFolder.mockImplementation(async (body: {
+    name: string
+    parentFolderId: string | null
+    folderId?: string
+  }) => ({
+    folderId: body.folderId ?? '55555555-5555-4555-8555-555555555555',
+    parentFolderId: body.parentFolderId,
+    name: body.name,
+    createdAt: '2026-11-01T10:00:00Z',
+    updatedAt: '2026-11-01T10:00:00Z',
+  }))
+  nativeApi.renameFolder.mockImplementation(async (folderId: string, body: { name: string }) => ({
+    folderId,
+    parentFolderId: null,
+    name: body.name,
+    createdAt: '2026-11-01T10:00:00Z',
+    updatedAt: '2026-11-01T10:00:00Z',
+  }))
+  nativeApi.moveFolder.mockImplementation(async (folderId: string, parentFolderId: string | null) => ({
+    folderId,
+    parentFolderId,
+    name: '项目',
+    createdAt: '2026-11-01T10:00:00Z',
+    updatedAt: '2026-11-01T10:00:00Z',
+  }))
+  nativeApi.moveNote.mockImplementation(async (noteId: string, folderId: string | null) => ({
+    noteId,
+    folderId,
+    folderPath: folderId ? [{ folderId, name: '目标' }] : [],
+  }))
   nativeApi.current.mockResolvedValue({ ...material, upload: material.upload })
   nativeApi.versions.mockResolvedValue([material.upload])
   nativeApi.version.mockImplementation(async (id: string) =>
@@ -1192,6 +1238,164 @@ describe('NativeNotesPage', () => {
     })
     expect(nativeApi.uploadPart).toHaveBeenCalled()
     expect(nativeApi.complete).toHaveBeenCalledWith(body.versionId, expect.any(AbortSignal))
+  })
+
+  it('renders current-layer folders before notes and shows each note actual path', async () => {
+    const parentId = '55555555-5555-4555-8555-555555555555'
+    const childId = '66666666-6666-4666-8666-666666666666'
+    const parent = {
+      folderId: parentId,
+      parentFolderId: null,
+      name: '项目',
+      createdAt: '2026-11-01T10:00:00Z',
+      updatedAt: '2026-11-01T10:00:00Z',
+    }
+    const child = {
+      ...parent,
+      folderId: childId,
+      parentFolderId: parentId,
+      name: '子目录',
+    }
+    nativeApi.folders.mockResolvedValue([parent, child])
+    nativeApi.directory.mockResolvedValue({
+      folder: parent,
+      path: [parent],
+      folders: [child],
+      total: 1,
+      offset: 0,
+      items: [{
+        ...source,
+        folderId: childId,
+        folderPath: [parent, child],
+      }],
+    })
+
+    page(`/native-notes?folder=${parentId}`)
+    const childButton = await screen.findByRole('button', { name: /子目录/ })
+    const noteTitle = await screen.findByText('课堂笔记')
+    expect(screen.getByText(/实际位置：项目 \/ 子目录/)).toBeTruthy()
+    expect(childButton.compareDocumentPosition(noteTitle.closest('article')!) &
+      Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
+  })
+
+  it('keeps the current folder when creating a note and moves a listed note by its stable id', async () => {
+    const folderId = '55555555-5555-4555-8555-555555555555'
+    const targetId = '66666666-6666-4666-8666-666666666666'
+    const folder = {
+      folderId,
+      parentFolderId: null,
+      name: '项目',
+      createdAt: '2026-11-01T10:00:00Z',
+      updatedAt: '2026-11-01T10:00:00Z',
+    }
+    const target = { ...folder, folderId: targetId, name: '目标' }
+    nativeApi.folders.mockResolvedValue([folder, target])
+    nativeApi.directory.mockResolvedValue({
+      folder,
+      path: [folder],
+      folders: [],
+      total: 0,
+      offset: 0,
+      items: [],
+    })
+    page(`/native-notes?folder=${folderId}`)
+
+    await userEvent.click(screen.getByRole('button', { name: /新建笔记/ }))
+    await userEvent.type(screen.getByLabelText('笔记标题'), '目录内新笔记')
+    await userEvent.clear(screen.getByLabelText('正文块 1'))
+    await userEvent.type(screen.getByLabelText('正文块 1'), '保存到当前目录')
+    await consentToStorage()
+    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
+
+    await waitFor(() => expect(nativeApi.begin).toHaveBeenCalledOnce())
+    const begin = nativeApi.begin.mock.calls[0]![0] as {
+      noteId: string
+      versionId: string
+      folderId?: string | null
+    }
+    expect(begin.folderId).toBe(folderId)
+    expect(testRouter.state.location.search).toContain(`folder=${folderId}`)
+
+    nativeApi.directory.mockResolvedValue({
+      folder,
+      path: [folder],
+      folders: [target],
+      total: 1,
+      offset: 0,
+      items: [{
+        ...source,
+        noteId: begin.noteId,
+        currentVersionId: begin.versionId,
+        folderId,
+        folderPath: [folder],
+      }],
+    })
+    cleanup()
+    page(`/native-notes?folder=${folderId}`)
+    expect(await screen.findByText('课堂笔记')).toBeTruthy()
+    const reopened = document.querySelector(`[data-note-id="${begin.noteId}"]`)
+    expect(reopened).toBeTruthy()
+
+    await userEvent.selectOptions(
+      screen.getByLabelText('移动 课堂笔记 到文件夹'),
+      targetId,
+    )
+    await waitFor(() => expect(nativeApi.moveNote).toHaveBeenCalledWith(
+      begin.noteId,
+      targetId,
+      expect.any(AbortSignal),
+    ))
+    expect(await screen.findByText(/已移动笔记/)).toBeTruthy()
+  })
+
+  it('creates, renames and moves folders through the real notes page', async () => {
+    const folderId = '55555555-5555-4555-8555-555555555555'
+    const folder = {
+      folderId,
+      parentFolderId: null,
+      name: '项目',
+      createdAt: '2026-11-01T10:00:00Z',
+      updatedAt: '2026-11-01T10:00:00Z',
+    }
+    nativeApi.folders.mockResolvedValue([folder])
+    nativeApi.directory.mockResolvedValue({
+      folder,
+      path: [folder],
+      folders: [],
+      total: 0,
+      offset: 0,
+      items: [],
+    })
+    page(`/native-notes?folder=${folderId}`)
+
+    await userEvent.click(await screen.findByRole('button', { name: '新建文件夹' }))
+    await userEvent.type(screen.getByLabelText('新建文件夹名称'), '子目录')
+    await userEvent.click(screen.getByRole('button', { name: '创建文件夹' }))
+    await waitFor(() => expect(nativeApi.createFolder).toHaveBeenCalledWith({
+      name: '子目录',
+      parentFolderId: folderId,
+      folderId: expect.any(String),
+    }, expect.any(AbortSignal)))
+    expect(await screen.findByText('已新建文件夹“子目录”。')).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: '管理当前文件夹' }))
+    const nameInput = screen.getByLabelText('当前文件夹名称')
+    await userEvent.clear(nameInput)
+    await userEvent.type(nameInput, '项目改名')
+    await userEvent.click(screen.getByRole('button', { name: '保存名称' }))
+    await waitFor(() => expect(nativeApi.renameFolder).toHaveBeenCalledWith(
+      folderId,
+      { name: '项目改名' },
+      expect.any(AbortSignal),
+    ))
+
+    await userEvent.selectOptions(screen.getByLabelText('移动当前文件夹到'), '__root__')
+    await userEvent.click(screen.getByRole('button', { name: '移动文件夹' }))
+    await waitFor(() => expect(nativeApi.moveFolder).toHaveBeenCalledWith(
+      folderId,
+      null,
+      expect.any(AbortSignal),
+    ))
   })
 
   it('publishes a selected photo in the same frozen manifest as the Markdown body', async () => {

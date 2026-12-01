@@ -4,10 +4,15 @@ import { Link, useBlocker, useNavigate, useSearchParams } from 'react-router'
 import {
   ArrowRight,
   BookOpenText,
+  ChevronRight,
   ChevronDown,
   ChevronUp,
   FilePlus2,
+  Folder,
+  FolderPlus,
+  Home,
   Mic,
+  Move,
   RefreshCw,
   Search,
   Sparkles,
@@ -34,7 +39,8 @@ import {
   type NoteLibraryEntry,
   type NoteLibraryProcessing,
 } from './library-model'
-import { bindNativeNotesApi } from './api'
+import { bindNativeNotesApi, type NativeNoteFolder } from './api'
+import { allowedFolderParents, folderPathLabel } from './folder-model'
 import { createMaterialId, type NoteMaterialUpload } from './material-model'
 import { assertAndroidNotePackageSize, importAndroidNotePackage } from './material-package'
 import { NoteEditorPane, type NoteEditorSeed } from './note-material-editor'
@@ -85,6 +91,13 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const [params, setParams] = useSearchParams()
   const [search, setSearch] = useState('')
   const [expandedStatus, setExpandedStatus] = useState<string[]>([])
+  const [creatingFolder, setCreatingFolder] = useState(false)
+  const [newFolderName, setNewFolderName] = useState('')
+  const [newFolderId, setNewFolderId] = useState('')
+  const [folderBusy, setFolderBusy] = useState('')
+  const [folderManageOpen, setFolderManageOpen] = useState(false)
+  const [folderNameDraft, setFolderNameDraft] = useState('')
+  const [folderMoveTarget, setFolderMoveTarget] = useState('')
   const [seed, setSeed] = useState<NoteEditorSeed | null>(null)
   const [legacyBusy, setLegacyBusy] = useState('')
   const [packageBusy, setPackageBusy] = useState(false)
@@ -114,6 +127,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const allowInternalNavigationRef = useRef(false)
   const selectedNoteId = params.get('note') ?? ''
   const selectedVersionId = canViewVersions ? params.get('version') ?? '' : ''
+  const currentFolderId = params.get('folder') ?? ''
+  const includeDescendants = !params.has('subtree') || params.get('subtree') !== '0'
   const noteSearchTarget = useMemo(() => parseNoteSearchTarget(params), [params])
   const [searchTargetStatus, setSearchTargetStatus] = useState<NoteSearchTargetStatus>('idle')
   const fullTextHref = useMemo(() => {
@@ -131,6 +146,15 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     })
   }, [])
 
+  function directoryParams(folderId = currentFolderId, descendants = includeDescendants) {
+    const next = new URLSearchParams()
+    if (folderId) {
+      next.set('folder', folderId)
+      if (!descendants) next.set('subtree', '0')
+    }
+    return next
+  }
+
   useEffect(() => {
     if (canViewVersions || (!params.has('version') && !params.has('versionId'))) return
     changeInternalNavigation(() => {
@@ -143,7 +167,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
 
   useEffect(() => {
     if (!returnNoteId || params.has('note')) return
-    changeInternalNavigation(() => setParams({ note: returnNoteId }, { replace: true }))
+    const next = directoryParams()
+    next.set('note', returnNoteId)
+    changeInternalNavigation(() => setParams(next, { replace: true }))
   }, [changeInternalNavigation, params, returnNoteId, setParams])
 
   const sessionIsActive = useCallback(() => {
@@ -205,11 +231,21 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   }, [editorDirty])
 
   const sources = useInfiniteQuery({
-    queryKey: ['native-notes', ownerId, serverBinding, 'notes'],
-    queryFn: ({ pageParam, signal }) => requestApi.notes(pageParam, 50, signal),
+    queryKey: ['native-notes', ownerId, serverBinding, 'directory', currentFolderId, includeDescendants],
+    queryFn: ({ pageParam, signal }) => requestApi.directory(
+      currentFolderId || null,
+      currentFolderId ? includeDescendants : false,
+      pageParam,
+      50,
+      signal,
+    ),
     initialPageParam: 0,
     getNextPageParam: (last) =>
       last.offset + last.items.length < last.total ? last.offset + last.items.length : undefined,
+  })
+  const folderIndex = useQuery({
+    queryKey: ['native-notes', ownerId, serverBinding, 'folders'],
+    queryFn: ({ signal }) => requestApi.folders(signal),
   })
   const selectedCurrent = useQuery({
     queryKey: ['native-notes', ownerId, serverBinding, 'current', selectedNoteId],
@@ -226,6 +262,22 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     queryFn: () => quickNotesApi.list({ status: 'all', page: 1, pageSize: 20 }),
   })
   const allSources = useMemo(() => sources.data?.pages.flatMap((page) => page.items) ?? [], [sources.data])
+  const allFolders = useMemo(() => folderIndex.data ?? [], [folderIndex.data])
+  const directoryFolder = sources.data?.pages[0]?.folder ?? null
+  const directoryFolders = useMemo(
+    () => sources.data?.pages[0]?.folders ?? [],
+    [sources.data],
+  )
+  const directoryPath = useMemo(
+    () => sources.data?.pages[0]?.path ?? [],
+    [sources.data],
+  )
+  const currentFolder = directoryFolder ??
+    allFolders.find((folder) => folder.folderId === currentFolderId) ?? null
+  const folderMoveTargets = useMemo(
+    () => currentFolderId ? allowedFolderParents(allFolders, currentFolderId) : [],
+    [allFolders, currentFolderId],
+  )
   const library = useMemo(
     () => sortNoteLibrary(groupNoteLibrary(allSources)),
     [allSources],
@@ -310,10 +362,13 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     if (blockNavigationWhilePromoting()) return false
     if (!confirmDiscardEditor(initial?.blocks ? '继续将用笔记包内容替换当前编辑器。' : '继续将切换到一份新的空白材料。')) return false
     updateEditorDirty(false)
-    setSeed(initial ?? { noteId: createMaterialId(), title: '', body: '' })
+    const folderId = currentFolderId || null
+    setSeed(initial
+      ? { ...initial, folderId: initial.folderId ?? folderId }
+      : { noteId: createMaterialId(), title: '', body: '', folderId })
     setMessage('')
     setError('')
-    changeInternalNavigation(() => setParams({}, { replace: true }))
+    changeInternalNavigation(() => setParams(directoryParams(), { replace: true }))
     return true
   }
 
@@ -392,7 +447,124 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     setSeed(null)
     setMessage('')
     setError('')
-    changeInternalNavigation(() => setParams({ note: noteId }))
+    const next = directoryParams()
+    next.set('note', noteId)
+    changeInternalNavigation(() => setParams(next))
+  }
+
+  function navigateDirectory(folderId: string, descendants = true) {
+    if (blockNavigationWhilePromoting()) return
+    if (!confirmDiscardEditor('继续将切换目录并关闭当前编辑。')) return
+    updateEditorDirty(false)
+    setSeed(null)
+    setFolderManageOpen(false)
+    setMessage('')
+    setError('')
+    changeInternalNavigation(() => setParams(directoryParams(folderId, descendants)))
+  }
+
+  function toggleDescendants() {
+    const next = directoryParams(currentFolderId, !includeDescendants)
+    if (selectedNoteId) next.set('note', selectedNoteId)
+    changeInternalNavigation(() => setParams(next))
+  }
+
+  async function createFolder() {
+    if (folderBusy) return
+    const name = newFolderName.trim()
+    if (!name) {
+      setError('请填写文件夹名称。')
+      return
+    }
+    const folderId = newFolderId || createMaterialId()
+    setNewFolderId(folderId)
+    setFolderBusy('create')
+    setError('')
+    try {
+      const folder = await requestApi.createFolder({
+        name,
+        parentFolderId: currentFolderId || null,
+        folderId,
+      }, getSessionSignal())
+      assertSessionActive()
+      setNewFolderName('')
+      setNewFolderId('')
+      setCreatingFolder(false)
+      await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
+      assertSessionActive()
+      setMessage(`已新建文件夹“${folder.name}”。`)
+    } catch (failure) {
+      if (!isAbortError(failure) && sessionIsActive()) setError(errorText(failure))
+    } finally {
+      setFolderBusy('')
+    }
+  }
+
+  async function renameCurrentFolder() {
+    if (!currentFolderId || folderBusy) return
+    const name = folderNameDraft.trim()
+    if (!name) {
+      setError('请填写文件夹名称。')
+      return
+    }
+    setFolderBusy('rename')
+    setError('')
+    try {
+      const folder = await requestApi.renameFolder(currentFolderId, { name }, getSessionSignal())
+      assertSessionActive()
+      setFolderNameDraft(folder.name)
+      await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
+      assertSessionActive()
+      setMessage(`已将文件夹改名为“${folder.name}”。`)
+    } catch (failure) {
+      if (!isAbortError(failure) && sessionIsActive()) setError(errorText(failure))
+    } finally {
+      setFolderBusy('')
+    }
+  }
+
+  async function moveCurrentFolder() {
+    if (!currentFolderId || folderBusy) return
+    if (!folderMoveTarget) return
+    setFolderBusy('move-folder')
+    setError('')
+    try {
+      const folder = await requestApi.moveFolder(
+        currentFolderId,
+        folderMoveTarget === '__root__' ? null : folderMoveTarget,
+        getSessionSignal(),
+      )
+      assertSessionActive()
+      setFolderMoveTarget('')
+      await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
+      assertSessionActive()
+      setMessage(`已移动文件夹“${folder.name}”，其子目录和笔记保持原身份。`)
+    } catch (failure) {
+      if (!isAbortError(failure) && sessionIsActive()) setError(errorText(failure))
+    } finally {
+      setFolderBusy('')
+    }
+  }
+
+  async function moveNoteToFolder(noteId: string, folderId: string | null): Promise<boolean> {
+    if (folderBusy) return false
+    setFolderBusy(`move-note:${noteId}`)
+    setError('')
+    try {
+      const assignment = await requestApi.moveNote(noteId, folderId, getSessionSignal())
+      assertSessionActive()
+      await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
+      assertSessionActive()
+      setMessage(folderId
+        ? `已移动笔记，实际路径为“${assignment.folderPath.map((segment) => segment.name).join(' / ')}”。`
+        : '已移动笔记到根目录。')
+      return true
+    } catch (failure) {
+      if (!isAbortError(failure) && sessionIsActive()) setError(errorText(failure))
+      return false
+    } finally {
+      setFolderBusy('')
+    }
   }
 
   function openVersionId(versionId: string) {
@@ -400,7 +572,10 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     if (!confirmDiscardEditor('继续查看另一版笔记。')) return
     updateEditorDirty(false)
     setSeed(null)
-    changeInternalNavigation(() => setParams({ note: selectedNoteId, version: versionId }))
+    const next = directoryParams()
+    next.set('note', selectedNoteId)
+    next.set('version', versionId)
+    changeInternalNavigation(() => setParams(next))
   }
 
   async function saved(upload: NoteMaterialUpload) {
@@ -417,7 +592,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
         qc.invalidateQueries({ queryKey: ['native-note-material'] }),
       ])
       assertSessionActive()
-      changeInternalNavigation(() => setParams({ note: upload.noteId }))
+      const next = directoryParams()
+      next.set('note', upload.noteId)
+      changeInternalNavigation(() => setParams(next))
     } catch (failure) {
       if (!isAbortError(failure) && sessionIsActive()) {
         setError(canViewVersions
@@ -472,7 +649,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       setMessage(canViewVersions
         ? '已采用所选内容，服务器已将它设为当前版本；另一份内容仍保留在版本历史中。'
         : '已采用这份内容；另一份内容已保留在服务器。')
-      changeInternalNavigation(() => setParams({ note: upload.noteId }))
+      const next = directoryParams()
+      next.set('note', upload.noteId)
+      changeInternalNavigation(() => setParams(next))
       return {
         status: 'adopted',
         message: failed.length > 0
@@ -533,7 +712,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     if (!confirmDiscardEditor('继续回到服务器当前版本。')) return
     updateEditorDirty(false)
     setSeed(null)
-    changeInternalNavigation(() => setParams({ note: selectedNoteId }))
+    const next = directoryParams()
+    next.set('note', selectedNoteId)
+    changeInternalNavigation(() => setParams(next))
   }
 
   function cancelConflictSelection() {
@@ -546,7 +727,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       ? '已收起冲突选择，未提交版本变更；冲突候选仍保留在版本历史中，可稍后处理。'
       : '已收起冲突选择，未提交任何更改；另一份内容仍保留在服务器。')
     if (canViewVersions && selectedVersionId) {
-      changeInternalNavigation(() => setParams({ note: selectedNoteId }))
+      const next = directoryParams()
+      next.set('note', selectedNoteId)
+      changeInternalNavigation(() => setParams(next))
     }
   }
 
@@ -583,7 +766,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     if (draft.baseVersionId) {
       setSeed(null)
       setMessage('正在打开本机草稿对应的服务器版本；未提交内容仍只在本机，直到保存成功。')
-      changeInternalNavigation(() => setParams({ note: draft.binding.noteId }))
+      const next = directoryParams(draft.folderId ?? currentFolderId)
+      next.set('note', draft.binding.noteId)
+      changeInternalNavigation(() => setParams(next))
       return
     }
     const restored = restoreStoredBlocks(draft, [])
@@ -592,13 +777,15 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       title: draft.title,
       body: '',
       blocks: restored.blocks,
+      folderId: draft.folderId ?? (currentFolderId || null),
       legacyNotice: '已从当前浏览器恢复未提交草稿。内容尚未保存到服务器。',
     })
     if (restored.missingBlockCount > 0) {
       setMessage(`本机草稿有 ${restored.missingBlockCount} 个原版本附件无法还原；请核对后再保存。`)
     }
     setLocalDraftLibraryVersion((current) => current + 1)
-    changeInternalNavigation(() => setParams({}, { replace: true }))
+    changeInternalNavigation(() => setParams(
+      directoryParams(draft.folderId ?? currentFolderId), { replace: true }))
   }
 
   return <div className="space-y-4">
@@ -644,14 +831,96 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       <div className="min-w-0">
         <Card className="overflow-hidden">
           <div className="border-b border-divider p-4">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <h2 className="text-sm font-semibold text-text-1">最近笔记</h2>
-                <p className="mt-1 text-xs text-text-3">按最后修改时间排列</p>
+            <nav className="flex flex-wrap items-center gap-1 text-xs text-text-3" aria-label="目录位置">
+              <button type="button" className="inline-flex items-center gap-1 rounded-ctl px-1.5 py-1 hover:bg-surface-2 hover:text-text-1"
+                onClick={() => navigateDirectory('')}>
+                <Home className="size-3.5" aria-hidden />笔记库
+              </button>
+              {directoryPath.map((segment) => <span key={segment.folderId} className="inline-flex items-center gap-1">
+                <ChevronRight className="size-3.5 text-text-4" aria-hidden />
+                <button type="button" className="rounded-ctl px-1.5 py-1 hover:bg-surface-2 hover:text-text-1"
+                  onClick={() => navigateDirectory(segment.folderId, includeDescendants)}>
+                  {segment.name}
+                </button>
+              </span>)}
+            </nav>
+            <div className="mt-2 flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="truncate text-sm font-semibold text-text-1">
+                  {currentFolderId ? currentFolder?.name ?? '当前文件夹' : '根目录'}
+                </h2>
+                <p className="mt-1 text-xs text-text-3">
+                  {currentFolderId
+                    ? includeDescendants ? '包含各级子文件夹笔记' : '仅显示本层笔记'
+                    : '仅显示顶层文件夹与直属笔记'}
+                  {sources.data?.pages[0] ? ` · 共 ${sources.data.pages[0].total} 篇` : ''}
+                </p>
               </div>
-              <Button size="sm" variant="ghost" aria-label="刷新笔记库" loading={sources.isFetching}
-                onClick={() => void sources.refetch()}><RefreshCw className="size-4" aria-hidden /></Button>
+              <div className="flex shrink-0 items-center gap-1">
+                <Button size="sm" variant="ghost" aria-label="新建文件夹"
+                  onClick={() => {
+                    setCreatingFolder((current) => !current)
+                    setNewFolderName('')
+                    setNewFolderId('')
+                  }}>
+                  <FolderPlus className="size-4" aria-hidden />新建文件夹
+                </Button>
+                <Button size="sm" variant="ghost" aria-label="刷新笔记库" loading={sources.isFetching}
+                  onClick={() => void sources.refetch()}><RefreshCw className="size-4" aria-hidden /></Button>
+              </div>
             </div>
+            {currentFolderId && <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="ghost" onClick={() => navigateDirectory('')}>返回根目录</Button>
+              <label className="flex items-center gap-1.5 text-xs text-text-2">
+                <input type="checkbox" checked={includeDescendants} onChange={toggleDescendants}
+                  aria-label="包含子文件夹笔记" />
+                包含子文件夹笔记
+              </label>
+              <Button size="sm" variant="ghost" onClick={() => {
+                setFolderManageOpen((current) => !current)
+                setFolderNameDraft(currentFolder?.name ?? '')
+                setFolderMoveTarget('')
+              }}>管理当前文件夹</Button>
+            </div>}
+            {creatingFolder && <form className="mt-3 flex flex-wrap items-end gap-2" onSubmit={(event) => {
+              event.preventDefault()
+              void createFolder()
+            }}>
+              <label className="min-w-40 flex-1 text-xs text-text-2">
+                <span className="mb-1 block">新建文件夹名称</span>
+                <Input aria-label="新建文件夹名称" value={newFolderName}
+                  onChange={(event) => setNewFolderName(event.target.value)} />
+              </label>
+              <Button size="sm" type="submit" loading={folderBusy === 'create'}>创建文件夹</Button>
+              <Button size="sm" variant="ghost" type="button" onClick={() => { setCreatingFolder(false); setNewFolderName(''); setNewFolderId('') }}>取消</Button>
+            </form>}
+            {folderManageOpen && currentFolderId && <div className="mt-3 space-y-3 rounded-ctl border border-divider bg-surface p-3">
+              <div className="flex flex-wrap items-end gap-2">
+                <label className="min-w-40 flex-1 text-xs text-text-2">
+                  <span className="mb-1 block">文件夹名称</span>
+                  <Input aria-label="当前文件夹名称" value={folderNameDraft}
+                    onChange={(event) => setFolderNameDraft(event.target.value)} />
+                </label>
+                <Button size="sm" loading={folderBusy === 'rename'} onClick={() => void renameCurrentFolder()}>保存名称</Button>
+              </div>
+              <div className="flex flex-wrap items-end gap-2">
+                <label className="min-w-40 flex-1 text-xs text-text-2">
+                  <span className="mb-1 block">移动到</span>
+                  <select className="h-9 w-full rounded-ctl border border-border bg-bg px-2 text-sm text-text-1"
+                    aria-label="移动当前文件夹到" value={folderMoveTarget}
+                    onChange={(event) => setFolderMoveTarget(event.target.value)}>
+                    <option value="">选择目标文件夹</option>
+                    <option value="__root__">根目录</option>
+                    {folderMoveTargets.map((folder) => <option key={folder.folderId} value={folder.folderId}>
+                      {folderPathLabel(allFolders, folder.folderId)}
+                    </option>)}
+                  </select>
+                </label>
+                <Button size="sm" loading={folderBusy === 'move-folder'} disabled={!folderMoveTarget}
+                  onClick={() => void moveCurrentFolder()}><Move className="size-4" aria-hidden />移动文件夹</Button>
+              </div>
+              <p className="text-[11px] leading-4 text-text-4">移动会保留整个子目录树和每篇笔记的 noteId、版本及实际归属；目标和自身后代不可选。</p>
+            </div>}
             <form className="mt-3 space-y-2" onSubmit={(event) => {
               event.preventDefault()
               navigate(fullTextHref)
@@ -681,26 +950,45 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                     已保留当前列表与浏览位置。<span className="ml-1">{errorText(sources.error)}</span>
                     <Button className="mt-2" size="sm" onClick={() => void sources.refetch()}>重试更新</Button>
                   </InlineAlert>}
-                  {!filtered.length
+                  {directoryFolders.map((folder) => <button
+                    key={folder.folderId}
+                    type="button"
+                    className="flex w-full items-center gap-2 rounded-ctl border border-border bg-bg p-3 text-left outline-none transition-colors hover:border-border-strong hover:bg-surface-2 focus-visible:ring-2 focus-visible:ring-primary/40"
+                    onClick={() => navigateDirectory(folder.folderId, true)}
+                  >
+                    <span className="grid size-8 shrink-0 place-items-center rounded-ctl bg-surface-2 text-primary">
+                      <Folder className="size-4" aria-hidden />
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-sm font-medium text-text-1">{folder.name}</span>
+                    <ChevronRight className="size-4 shrink-0 text-text-4" aria-hidden />
+                  </button>)}
+                  {!filtered.length && !directoryFolders.length
                     ? <EmptyState
-                      title={search ? '没有匹配标题' : '还没有原生笔记'}
+                      title={search ? '没有匹配标题' : currentFolderId ? '这个文件夹还没有笔记' : '还没有原生笔记'}
                       description={search
                         ? '清空搜索可查看全部笔记。当前列表已经成功读取。'
-                        : '从“新建笔记”开始；也可以把旧闪念主动复制为纯文本新笔记。'}
+                        : currentFolderId
+                          ? '可以在此新建笔记，保存后会实际归入当前文件夹。'
+                          : '从“新建笔记”开始；无目录上下文的新笔记会落到根目录。'}
                       action={<Button size="sm" onClick={() => beginNew()}>新建笔记</Button>}
                     />
                     : filtered.map((item) => <NoteLibraryCard
                       key={item.noteId}
                       item={item}
+                      folders={allFolders}
                       canViewVersions={canViewVersions}
                       selected={selectedSource?.noteId === item.noteId}
+                      moveBusy={folderBusy === `move-note:${item.noteId}`}
                       expanded={expandedStatus.includes(item.noteId)}
                       onOpen={() => openVersion(item)}
+                      onMove={(folderId) => moveNoteToFolder(item.noteId, folderId)}
                       onToggleStatus={() => setExpandedStatus((current) =>
                         current.includes(item.noteId)
                           ? current.filter((id) => id !== item.noteId)
                           : [...current, item.noteId])}
                     />)}
+                  {!filtered.length && directoryFolders.length > 0 && search &&
+                    <p className="px-2 py-1 text-xs text-text-3">当前文件夹没有匹配标题的笔记；清空搜索可返回完整目录。</p>}
                 </div>}
           </div>
           {sources.hasNextPage && <div className="border-t border-divider p-3"><Button size="sm" className="w-full" loading={sources.isFetchingNextPage} onClick={() => void sources.fetchNextPage()}>加载更多笔记</Button></div>}
@@ -831,23 +1119,33 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
 
 function NoteLibraryCard({
   item,
+  folders,
   canViewVersions,
   selected,
+  moveBusy,
   expanded,
   onOpen,
+  onMove,
   onToggleStatus,
 }: {
   item: NoteLibraryEntry
+  folders: NativeNoteFolder[]
   canViewVersions: boolean
   selected: boolean
+  moveBusy: boolean
   expanded: boolean
   onOpen: () => void
+  onMove: (folderId: string | null) => Promise<boolean>
   onToggleStatus: () => void
 }) {
   const primary = primaryLibraryStatus(item)
   const tags = processingTags(item.processing)
+  const actualPath = item.folderPath.length
+    ? item.folderPath.map((segment) => segment.name).join(' / ')
+    : '根目录'
   return <article
     data-note-id={item.noteId}
+    data-note-folder-id={item.folderId ?? ''}
     className={`rounded-ctl border p-3 transition-colors ${selected ? 'border-primary bg-primary/5' : 'border-border bg-bg'}`}
   >
     <div className="flex items-start gap-2">
@@ -865,6 +1163,9 @@ function NoteLibraryCard({
             <span>最后修改 {formatNoteTime(item.lastModifiedAt)}</span>
             <span>{recordingLabel(item.audio)}</span>
             {canViewVersions && <span className="mono">版本 {versionShortId(item.currentVersionId)}</span>}
+          </span>
+          <span className="mt-1 block truncate text-[11px] text-text-3">
+            实际位置：{actualPath}
           </span>
         </span>
         <ArrowRight className="mt-1 size-4 shrink-0 text-text-4" aria-hidden />
@@ -884,6 +1185,24 @@ function NoteLibraryCard({
     </div>
     <div className="mt-3 flex flex-wrap gap-1.5">
       {tags.map((tag) => <StatusBadge key={tag.key} tone={tag.tone} dot={false} size="xs">{tag.label}</StatusBadge>)}
+    </div>
+    <div className="mt-2 flex items-center gap-2 border-t border-divider pt-2 text-[11px] text-text-3">
+      <label className="flex min-w-0 flex-1 items-center gap-2">
+        <span className="shrink-0">归档位置</span>
+        <select
+          className="h-8 min-w-0 flex-1 rounded-ctl border border-border bg-bg px-2 text-xs text-text-1"
+          aria-label={`移动 ${item.title} 到文件夹`}
+          value={item.folderId ?? ''}
+          disabled={moveBusy}
+          onChange={(event) => void onMove(event.target.value || null)}
+        >
+          <option value="">根目录</option>
+          {folders.map((folder) => <option key={folder.folderId} value={folder.folderId}>
+            {folderPathLabel(folders, folder.folderId)}
+          </option>)}
+        </select>
+      </label>
+      {moveBusy && <span>移动中…</span>}
     </div>
     {expanded && <div className="mt-3 rounded-ctl border border-divider bg-surface px-3 py-2 text-[11px] leading-5 text-text-3">
       <div className="grid gap-0.5">

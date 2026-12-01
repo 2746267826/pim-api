@@ -13,7 +13,7 @@ using Pim.Infrastructure.Storage;
 namespace Pim.Infrastructure.Notes;
 
 /// <summary>Immutable, account-isolated material versions on the server's persistent data volume.</summary>
-public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> options, TimeProvider? clock = null, ManagedBinaryStore? binaries = null)
+public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> options, TimeProvider? clock = null, ManagedBinaryStore? binaries = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly NoteMaterialUploadOptions ReadLimits = new()
@@ -61,6 +61,9 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
             if (existing.Fingerprint != fingerprint) throw Conflict("同一材料版本已经绑定到另一份固定输入，原版本保留");
             return await DescribeAsync(userId, request.VersionId, existing, ledger, files, ct);
         }
+        if (request.FolderId is { } requestedFolder && requestedFolder != Guid.Empty &&
+            !ledger.Folders.ContainsKey(Key(requestedFolder)))
+            throw new DomainException(40401, "目标目录不存在");
         var total = files.Sum(file => file.SizeBytes);
         if (total > _options.MaxVersionBytes || files.Count > _options.MaxFiles)
             throw new DomainException(41301, "本次材料超过服务器单版本容量或数量上限");
@@ -82,7 +85,7 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         else await WriteAsync(header, request, ct);
         var now = _clock.GetUtcNow();
         var entry = new StoredVersion(request.NoteId, request.BaseVersionId, fingerprint, reserved,
-            now, now.AddHours(_options.UploadExpiryHours), "Uploading");
+            now, now.AddHours(_options.UploadExpiryHours), "Uploading", RequestedFolderId: request.FolderId);
         ledger.Versions.Add(key, entry);
         await SaveLedgerAsync(userId, ledger, ct);
         return await DescribeAsync(userId, request.VersionId, entry, ledger, files, ct);
@@ -233,6 +236,9 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         var sourceEntry = Find(ledger, sourceVersionId);
         if (sourceEntry.NoteId != request.NoteId) throw new DomainException(40401, "材料版本不存在或已过期");
         var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+        if (request.FolderId is { } requestedFolder && requestedFolder != Guid.Empty &&
+            !ledger.Folders.ContainsKey(Key(requestedFolder)))
+            throw new DomainException(40401, "目标目录不存在");
         if (sourceVersionId == request.VersionId) throw Invalid("新材料版本必须使用新的版本标识");
         var fingerprint = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(request, Json));
         if (sourceEntry.NoteId != request.NoteId || sourceEntry.Phase != "Uploaded" ||
@@ -264,7 +270,7 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
                 throw new DomainException(41301, "服务器笔记存储配额或待上传数量已达上限；本机原稿保留");
             var now = _clock.GetUtcNow();
             targetEntry = new StoredVersion(request.NoteId, request.BaseVersionId, fingerprint, reserved, now,
-                now.AddHours(_options.UploadExpiryHours), "Uploading");
+                now.AddHours(_options.UploadExpiryHours), "Uploading", RequestedFolderId: request.FolderId);
             Directory.CreateDirectory(VersionFolder(userId, request.VersionId));
             await WriteAsync(Path.Combine(VersionFolder(userId, request.VersionId), "request.json"), request, ct);
             ledger.Versions.Add(key, targetEntry);
@@ -420,16 +426,23 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
         var entry = Find(ledger, versionId);
-        var files = NoteMaterialManifestValidator.Validate(await RequestAsync(userId, versionId, ct), ReadLimits);
+        var request = await RequestAsync(userId, versionId, ct);
+        var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
         for (var fileIndex = 0; fileIndex < files.Count; fileIndex++)
             await VerifyFileAsync(userId, versionId, fileIndex, files[fileIndex], ct);
         if (entry.Phase == "Uploading")
         {
             var current = Current(ledger, entry.NoteId);
             var conflict = current != entry.BaseVersionId;
+            var firstCurrent = current is null && !conflict;
             entry = entry with { Phase = conflict ? "Conflict" : "Uploaded", HasConflict = conflict };
             ledger.Versions[Key(versionId)] = entry;
-            if (!conflict) ledger.Heads[Key(entry.NoteId)] = versionId;
+            if (!conflict)
+            {
+                ledger.Heads[Key(entry.NoteId)] = versionId;
+                if (firstCurrent)
+                    AssignInitialNoteFolder(ledger, entry.NoteId, request.FolderId);
+            }
             // Publication and head comparison share one atomic ledger write.
             await SaveLedgerAsync(userId, ledger, ct);
         }
@@ -446,11 +459,15 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         var current = Current(ledger, entry.NoteId);
         if (current != versionId && current != expectedCurrentVersionId)
             throw Conflict("另一端已更新当前版本，请重新查看后再选择；双方材料仍保留");
-        var files = NoteMaterialManifestValidator.Validate(await RequestAsync(userId, versionId, ct), ReadLimits);
+        var firstCurrent = current is null;
+        var request = await RequestAsync(userId, versionId, ct);
+        var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
         for (var index = 0; index < files.Count; index++) await VerifyFileAsync(userId, versionId, index, files[index], ct);
         ledger.Heads[Key(entry.NoteId)] = versionId;
         entry = entry with { Phase = "Uploaded", HasConflict = false };
         ledger.Versions[Key(versionId)] = entry;
+        if (firstCurrent && !HasNoteFolder(ledger, entry.NoteId))
+            AssignInitialNoteFolder(ledger, entry.NoteId, request.FolderId);
         await SaveLedgerAsync(userId, ledger, ct);
         return await DescribeAsync(userId, versionId, entry, ledger, files, ct);
     }
@@ -601,6 +618,7 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
             await DeleteAudioCacheAsync(userId, key, ct);
         }
         ledger.Heads.Remove(Key(noteId));
+        ledger.NoteFolders.Remove(Key(noteId));
         await SaveLedgerAsync(userId, ledger, ct);
         await PurgeAsync(userId, ledger, ct);
     }
@@ -1040,7 +1058,7 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
     private async Task<Ledger> LoadLedgerAsync(Guid userId, CancellationToken ct)
     {
         var path = Path.Combine(UserFolder(userId), "ledger.json");
-        var ledger = File.Exists(path) ? await ReadAsync<Ledger>(path, ct) : new Ledger([], [], []);
+        var ledger = File.Exists(path) ? await ReadAsync<Ledger>(path, ct) : new Ledger();
         if (ledger.SchemaVersion != 1) throw new InvalidDataException("Unsupported note storage metadata");
         await PurgeAsync(userId, ledger, ct);
         return ledger;
@@ -1104,11 +1122,22 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
     private static async Task<string> HashAsync(Stream stream, CancellationToken ct) => Convert.ToHexString(await SHA256.HashDataAsync(stream, ct)).ToLowerInvariant();
     private static DomainException Invalid(string message) => new(40001, message);
     private static DomainException Conflict(string message) => new(40901, message);
-    private sealed record Ledger(Dictionary<string, StoredVersion> Versions, Dictionary<string, Guid> Heads,
-        HashSet<string> Deletions, int SchemaVersion = 1);
+    private sealed class Ledger
+    {
+        public Dictionary<string, StoredVersion> Versions { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, Guid> Heads { get; init; } = new(StringComparer.Ordinal);
+        public HashSet<string> Deletions { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, StoredFolder> Folders { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, Guid> NoteFolders { get; init; } = new(StringComparer.Ordinal);
+        public int SchemaVersion { get; init; } = 1;
+    }
+
     private sealed record StoredVersion(Guid NoteId, Guid? BaseVersionId, string Fingerprint, long SizeBytes,
         DateTimeOffset CreatedAt, DateTimeOffset ExpiresAt, string Phase, bool HasConflict = false,
-        DateTimeOffset? LastModifiedAt = null);
+        DateTimeOffset? LastModifiedAt = null, Guid? RequestedFolderId = null);
+
+    private sealed record StoredFolder(Guid FolderId, Guid? ParentFolderId, string Name,
+        DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
     internal sealed record NativeNoteMetadata(string Title, DateTimeOffset CreatedAt, DateTimeOffset LastModifiedAt,
         NativeNoteRecordingSummaryDto Audio);
 }

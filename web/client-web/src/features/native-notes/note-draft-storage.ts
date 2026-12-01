@@ -11,6 +11,8 @@ export interface NoteDraftSnapshot {
   readonly title: string
   readonly blocks: readonly MaterialDraftBlock[]
   readonly baseVersionId: string | null
+  /** Folder context for a brand-new note; null/undefined means the actual root. */
+  readonly folderId?: string | null
 }
 
 type SavedMarkdownDraftBlock = {
@@ -61,6 +63,7 @@ export interface StoredNoteDraft {
   readonly title: string
   readonly blocks: readonly StoredNoteDraftBlock[]
   readonly baseVersionId: string | null
+  readonly folderId?: string | null
   readonly updatedAt: string
   /** Local compare-and-swap revision; stale writers must not overwrite a newer tab. */
   readonly localRevision: number
@@ -220,6 +223,7 @@ function isStoredDraft(value: unknown): value is StoredNoteDraft {
       !Array.isArray(value.blocks) ||
       !value.blocks.every(isStoredBlock) ||
       (value.baseVersionId !== null && typeof value.baseVersionId !== 'string') ||
+      (value.folderId !== undefined && value.folderId !== null && typeof value.folderId !== 'string') ||
       typeof value.updatedAt !== 'string' ||
       !Number.isSafeInteger(value.localRevision) ||
       Number(value.localRevision) < 0 ||
@@ -419,7 +423,8 @@ function serializeSnapshot(
 }
 
 function storedDraftMatchesSnapshot(draft: StoredNoteDraft, snapshot: NoteDraftSnapshot): boolean {
-  if (draft.title !== snapshot.title || draft.baseVersionId !== snapshot.baseVersionId) return false
+  if (draft.title !== snapshot.title || draft.baseVersionId !== snapshot.baseVersionId ||
+      (draft.folderId ?? null) !== (snapshot.folderId ?? null)) return false
   const omittedAttachmentCount = draft.omittedAttachmentCount ?? 0
   const serialized = serializeSnapshot(snapshot, omittedAttachmentCount > 0)
   return serialized.omittedAttachmentCount === omittedAttachmentCount &&
@@ -449,6 +454,7 @@ function recordFor(
     title: snapshot.title,
     blocks: serialized.blocks,
     baseVersionId: snapshot.baseVersionId,
+    ...(snapshot.folderId ? { folderId: snapshot.folderId } : {}),
     updatedAt: nowIso(now),
     localRevision: (previous?.localRevision ?? 0) + 1,
     localWriteId: newWriteId(),
@@ -504,6 +510,7 @@ export function saveNoteDraft(
       title: snapshot.title,
       blocks: serializeSnapshot(snapshot, false).blocks,
       baseVersionId: snapshot.baseVersionId,
+      ...(snapshot.folderId ? { folderId: snapshot.folderId } : {}),
       updatedAt: nowIso(now),
       localRevision: revision,
       localWriteId: newWriteId(),
