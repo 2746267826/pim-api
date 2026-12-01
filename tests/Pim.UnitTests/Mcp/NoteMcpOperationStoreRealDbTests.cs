@@ -280,7 +280,7 @@ public sealed class NoteMcpOperationStoreRealDbTests
                         "must not run"));
                 }));
         Assert.Equal(40901, stillDeduped.ErrorCode);
-        Assert.Contains("不再保留", stillDeduped.Message);
+        Assert.Contains("超过保留期", stillDeduped.Message);
         Assert.Equal(205, calls);
     }
 
