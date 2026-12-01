@@ -39,6 +39,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 
 BASE = os.environ.get("ACCEPTANCE_BASE", "http://127.0.0.1:5999").rstrip("/")
 OPS_KEY = os.environ.get("PIM_OPS_KEY", "").strip()
@@ -203,6 +204,11 @@ SIX_SOURCE_QUERIES = [
 
 def sha256_hex(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
+
+
+def sha256_file(path: str) -> str:
+    with open(path, "rb") as handle:
+        return sha256_hex(handle.read())
 
 
 def utc_ms(year, month, day, hour=0, minute=0) -> int:
@@ -555,6 +561,18 @@ def check_clock(label, snapshot, expected_edit_ms, expected_created_ms):
     return ok
 
 
+def write_seed_credentials(facts):
+    """把本次运行的一次性甲/乙凭据写到 runner 内文件（0600，绝不进入上传工件）。"""
+    credentials_path = os.environ.get("PIM_ACCEPTANCE_SEED_CREDENTIALS", "").strip()
+    if not credentials_path:
+        return None
+    fd = os.open(credentials_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(facts.get("credentials") or {}, handle, ensure_ascii=False, indent=2)
+    print(f"  凭据文件：{credentials_path}（仅本 runner，勿上传）")
+    return credentials_path
+
+
 def emit_seed(facts):
     """把本次执行由环境返回的身份写成可交接清单。
 
@@ -563,18 +581,13 @@ def emit_seed(facts):
     绝不进入上传工件。
     """
     manifest_path = os.environ.get("PIM_ACCEPTANCE_SEED_MANIFEST", "").strip()
-    credentials_path = os.environ.get("PIM_ACCEPTANCE_SEED_CREDENTIALS", "").strip()
     public_facts = {key: value for key, value in facts.items() if key != "credentials"}
     payload = {"schemaVersion": 1, "apiBase": BASE, "seedOnly": True, **public_facts}
     if manifest_path:
         with open(manifest_path, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False, indent=2)
         print(f"  种子清单：{manifest_path}（不含凭据）")
-    if credentials_path:
-        fd = os.open(credentials_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(facts.get("credentials") or {}, handle, ensure_ascii=False, indent=2)
-        print(f"  凭据文件：{credentials_path}（仅本 runner，勿上传）")
+    write_seed_credentials(facts)
     # 便于把清单并进 job summary、也便于 Windows 从 acceptance.log 摘取：
     # 每行以「  SEED |」开头，字段顺序固定。
     for note in (public_facts.get("notes") or {}).values():
@@ -591,6 +604,42 @@ def emit_seed(facts):
     print("  SEED | 查询词 " + " / ".join(f"{key}={value}" for key, value in queries.items()))
     print(f"  服务地址：{BASE}")
     print("  下一步：保持本 job 的 API 在线，在同一 job 内用凭据文件登录甲乙，再跑 WPF/浏览器步骤")
+
+
+def run_paging_probe(facts, credentials_path):
+    """把独立分页探针（scripts/ci/note-paging-probe.py）并入同一轮接口验收。
+
+    探针只用本次刚播种的甲（管理员）新建一次性账号丙，全部页间/游标断言都在丙的空
+    账号内。这里只负责运行与环境接线，断言本身由探针文件维护；末尾与账号身份一起
+    打印，便于在同一 acceptance.log 内对齐。
+    """
+    script = Path(__file__).with_name("note-paging-probe.py")
+    if not script.is_file():
+        not_run("公共列表游标探针", f"缺少 {script}")
+        return
+    if not credentials_path or not os.path.isfile(credentials_path):
+        not_run("公共列表游标探针", "缺少本次运行的一次性甲乙凭据文件")
+        return
+    evidence_path = os.environ.get("PIM_PAGING_EVIDENCE", "").strip()
+    env = dict(os.environ)
+    env["ACCEPTANCE_BASE"] = BASE
+    env["PIM_ACCEPTANCE_SEED_CREDENTIALS"] = credentials_path
+    if evidence_path:
+        env["PIM_PAGING_EVIDENCE"] = evidence_path
+    env.pop("A02A04_SEED_ONLY", None)
+    print("\n[P] 公共列表游标 / 两序 / 页间写入（scripts/ci/note-paging-probe.py）")
+    result = subprocess.run([sys.executable, str(script)], env=env, check=False)
+    if result.returncode != 0:
+        FAILURES.append("公共列表游标探针退出非零（详见上方 PAGING 输出）")
+        check("公共列表游标探针通过", False, f"rc={result.returncode}")
+    else:
+        check("公共列表游标探针通过", True, "")
+    EVIDENCE["pagingProbe"] = {
+        "script": "scripts/ci/note-paging-probe.py",
+        "sha256": sha256_file(str(script)),
+        "evidence": os.path.basename(evidence_path) if evidence_path else None,
+        "returnCode": result.returncode,
+    }
 
 
 def run_note_domain(admin_token, admin_username=None, admin_password=None):
@@ -654,6 +703,7 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
             "paging": "分页词",
         },
     }
+    write_seed_credentials(seed)
 
     created_ms = utc_ms(2026, 10, 1, 0, 0)
     edited_ms = utc_ms(2026, 11, 3, 2, 0)
@@ -1158,6 +1208,8 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
                 json.dump(EVIDENCE, handle, ensure_ascii=False, indent=2)
             print(f"  证据 JSON：{evidence_path}")
         return
+
+    run_paging_probe(seed, os.environ.get("PIM_ACCEPTANCE_SEED_CREDENTIALS", "").strip())
 
     print("\n[J] 全文搜索 A04（真实 /api/v1/search 笔记域）")
     status, result, _ = search_notes(admin_token, "梯度")

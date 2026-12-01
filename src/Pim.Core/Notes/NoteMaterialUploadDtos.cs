@@ -78,4 +78,5 @@ public sealed record NativeNoteSummaryDto(
     NativeNoteRecordingSummaryDto Audio,
     NativeNoteProcessingSummaryDto Processing);
 
-public sealed record NativeNotePageDto(int Total, int Offset, IReadOnlyList<NativeNoteSummaryDto> Items);
+public sealed record NativeNotePageDto(int Total, int Offset, IReadOnlyList<NativeNoteSummaryDto> Items,
+    string? NextCursor = null);

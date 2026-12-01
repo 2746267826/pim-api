@@ -107,17 +107,26 @@ def login(credentials):
 
 
 def upload_note(token, note_id, version_id, base_version_id, title, text,
-                created_ms, edited_ms, revision):
+                created_ms, edited_ms, revision, root_ms=None):
+    """建立一个真实材料版本。
+
+    ``edited_ms=None`` 输出旧端形状：``note`` 不带 ``updatedAtMillis``，服务端必须读回
+    「编辑时间未知」。``root_ms`` 是材料包根，缺省与候选时钟一致。
+    """
+    if root_ms is None:
+        root_ms = edited_ms if edited_ms is not None else created_ms
     note = {
         "schemaVersion": 1, "id": str(note_id), "title": title, "revision": revision,
-        "createdAtMillis": created_ms, "updatedAtMillis": edited_ms,
+        "createdAtMillis": created_ms,
         "blocks": [{"id": str(uuid.uuid4()), "kind": "markdown", "text": text}],
     }
+    if edited_ms is not None:
+        note["updatedAtMillis"] = edited_ms
     note_json = json.dumps(note, ensure_ascii=False, separators=(",", ":"))
     note_raw = note_json.encode()
     markdown_raw = text.encode()
     input_json = ('{"schemaVersion":1,"id":"' + str(version_id) +
-                  '","createdAtMillis":' + str(edited_ms) + ',"note":' + note_json +
+                  '","createdAtMillis":' + str(root_ms) + ',"note":' + note_json +
                   ',"recordings":[]}')
     manifest = {
         "schemaVersion": 1, "versionId": str(version_id), "noteId": str(note_id),
@@ -180,12 +189,14 @@ def ids(rows):
 def seed(token, prefix, name, created_ms, edited_ms):
     note_id = uuid.uuid4()
     version_id = uuid.uuid4()
+    # 候选时钟与包根分开写：包根两倍于可信编辑值，避免「取包根」的实现也偶然通过。
+    root_ms = created_ms + (edited_ms - created_ms) * 2
     status, payload = upload_note(token, note_id, version_id, None, prefix + name,
-                                  f"{prefix}{name} 正文", created_ms, edited_ms, 1)
+                                  f"{prefix}{name} 正文", created_ms, edited_ms, 1, root_ms=root_ms)
     check(f"{prefix}{name} 建立真实材料版本", status == 200, f"status={status} {payload}")
     return {"name": name, "title": prefix + name, "noteId": str(note_id),
             "versionId": str(version_id), "createdAtMillis": created_ms,
-            "editedAtMillis": edited_ms}
+            "editedAtMillis": edited_ms, "rootMillis": root_ms}
 
 
 def main():
@@ -321,11 +332,14 @@ def main():
         gap("两种排序当前给出同一顺序", "recent_created 可能是被忽略的未知参数")
 
     # 平局：同一创建与编辑时刻的两篇，按 noteId 升序且跨读取稳定。
-    tie_ms = utc_ms(2026, 10, 20)
+    # 时刻刻意早于 A/B/C 的编辑值，避免它们插进游标轮的 [D,A] / [B,C] 两页。
+    tie_ms = utc_ms(2026, 8, 20)
     tie_a = seed(bing_token, prefix, "平局甲", tie_ms, tie_ms)
     tie_b = seed(bing_token, prefix, "平局乙", tie_ms, tie_ms)
     tie_ids = [tie_a["noteId"], tie_b["noteId"]]
     tie_expect = sorted(tie_ids)
+    tie_title_by_id = {tie_a["noteId"]: tie_a["title"], tie_b["noteId"]: tie_b["title"]}
+    tie_titles = [tie_title_by_id[note_id] for note_id in tie_expect]
     tie_rows = []
     for _ in range(2):
         _, body = page(bing_token, 0, 50)
@@ -344,19 +358,189 @@ def main():
     check("乙的分页不含丙的任何笔记", status_yi == 200 and not (yi_ids & bing_ids),
           f"yiTotal={body_yi.get('total')} leaked={yi_ids & bing_ids}")
 
-    # 游标契约：尚未部署时记缺口；部署后必须严格续读且拒绝跨账号游标。
-    status_cursor, cursor_body = page(bing_token, 0, 2, sort="recent_edited",
-                                      cursor="probe-invalid")
-    if status_cursor == 400:
-        gap("列表 cursor 参数尚未部署", f"status=400 {cursor_body}")
-    elif not cursor_body.get("nextCursor"):
-        gap("列表未返回 nextCursor", "分页响应仍只有 offset/limit，客户端无法稳定续读")
-    else:
-        EVIDENCE["pages"]["cursor"] = cursor_body
-        status_yi_cursor, _ = page(yi_token, 0, 2, sort="recent_edited",
-                                   cursor=cursor_body["nextCursor"])
-        check("跨账号游标被拒绝", status_yi_cursor == 400, f"status={status_yi_cursor}")
+    # 游标契约：先无游标取首页拿真实 nextCursor，再沿同一账号与 sort 续读。
+    # 畸形游标、跨账号、换排序、游标与非零 offset 同传都必须 HTTP 400 / 40001。
+    # 此处 D 已在页间被更新到首位：编辑序为 D, A, B, C, 平局；创建序为 平局, B, D, A, C。
+    expected_edited = ([d["title"], by_name["A"]["title"], by_name["B"]["title"],
+                        by_name["C"]["title"]] + tie_titles)
+    expected_created = tie_titles + [by_name["B"]["title"], d["title"],
+                                     by_name["A"]["title"], by_name["C"]["title"]]
 
+    def cursor_round(sort, expected_titles, label):
+        rows, pages, cursor, first_cursor = [], [], None, None
+        while True:
+            status, body = page(bing_token, 0, 2, sort=sort, cursor=cursor)
+            chunk = rows_of(body, start=len(rows) + 1)
+            pages.append(chunk)
+            if status != 200:
+                gap(f"{label} 游标取页失败", f"status={status} body={body}")
+                return None, rows, pages
+            if cursor is None:
+                first_cursor = body.get("nextCursor")
+            rows.extend(chunk)
+            cursor = body.get("nextCursor")
+            if cursor is None:
+                break
+            if len(pages) > len(expected_titles):
+                gap(f"{label} 游标轮次未在预期页数内结束", f"pages={len(pages)}")
+                break
+        EVIDENCE["pages"][label] = {
+            "pages": pages, "nextCursor": cursor, "firstNextCursor": first_cursor,
+            "status": 200, "expectedTitles": expected_titles,
+        }
+        check(f"{label} 首页返回可续读 nextCursor", bool(first_cursor),
+              f"firstNextCursor={first_cursor!r}")
+        check(f"{label} 首/次/末页按笔记身份命中且无重复",
+              titles(rows) == expected_titles and len(ids(rows)) == len(set(ids(rows))),
+              f"actual={titles(rows)} expected={expected_titles}")
+        check(f"{label} 末页显式 nextCursor=null", cursor is None,
+              f"nextCursor={cursor!r}")
+        return first_cursor, rows, pages
+
+    static_cursor, static_rows, static_pages = cursor_round(
+        "recent_edited", expected_edited, "cursorEdited")
+    cursor_round("recent_created", expected_created, "cursorCreated")
+    head_rows = static_pages[0] if static_pages else []
+    if static_cursor:
+        # 向前移动：把仍在本轮后页的 C 真改正文并给一个仍在本轮时窗内的候选（早于受理、
+        # 晚于 C 现有编辑），核它在本轮不被重放。夹具时刻一律早于受理时刻，避免落入
+        # 「候选超出 now+24h 按未知处理」的规则而把这条连续性断言变成夹具失败。
+        promoted_forward = utc_ms(2026, 11, 20)
+        c = by_name["C"]
+        forward_version = uuid.uuid4()
+        forward_status, forward_payload = upload_note(
+            bing_token, uuid.UUID(c["noteId"]), forward_version, uuid.UUID(c["versionId"]),
+            c["title"], f"{c['title']} 页间前移更新", c["createdAtMillis"], promoted_forward, 2,
+            root_ms=promoted_forward)
+        c["newVersionId"] = str(forward_version)
+        c["promotedAtMillis"] = promoted_forward
+        EVIDENCE["interleavedWriteForward"] = c
+        check("跨页·C 在页间前移到游标之前", forward_status == 200,
+              f"status={forward_status} {forward_payload}")
+        status_tail, tail = page(bing_token, 0, 2, sort="recent_edited", cursor=static_cursor)
+        tail_rows = rows_of(tail, start=len(head_rows) + 1)
+        EVIDENCE["pages"]["cursorAfterForwardMove"] = {"status": status_tail, "rows": tail_rows,
+                                                       "nextCursor": tail.get("nextCursor")}
+        check("页间前移后旧游标不重复已读行",
+              status_tail == 200 and not (set(ids(head_rows)) & set(ids(tail_rows))),
+              f"head={titles(head_rows)} tail={titles(tail_rows)}")
+        check("前移到游标之前的 C 不在本轮重放",
+              status_tail == 200 and c["noteId"] not in (set(ids(tail_rows)) | set(ids(head_rows))),
+              f"tail={titles(tail_rows)}")
+
+        # 向后反例：本轮首页 [D,A] 已读后，让 A 的正文真实改变但走旧形状省略 updatedAtMillis。
+        # A 读回 lastModifiedAt=null（未知），比较键落到笔记创建值，已读的 A 会按创建时间
+        # 落回游标之后而被同一轮续读重新带回。这里不把它当通过项，如实登记为需要显式重开。
+        a = by_name["A"]
+        backward_version = uuid.uuid4()
+        backward_status, backward_payload = upload_note(
+            bing_token, uuid.UUID(a["noteId"]), backward_version, uuid.UUID(a["versionId"]),
+            a["title"], f"{a['title']} 页间正文实改（旧形状无候选）", a["createdAtMillis"],
+            None, 2, root_ms=promoted_forward)
+        a["newVersionId"] = str(backward_version)
+        EVIDENCE["interleavedWriteBackward"] = a
+        check("跨页·A 在页间正文实改且旧形状省略候选", backward_status == 200,
+              f"status={backward_status} {backward_payload}")
+        status_unknown, unknown_body = page(bing_token, 0, 50, sort="recent_edited")
+        unknown_row = next((row for row in rows_of(unknown_body)
+                            if row["noteId"] == a["noteId"]), None)
+        EVIDENCE["pages"]["backwardUnknownRow"] = unknown_row
+        check("正文实改后 A 读回 lastModifiedAt=null（编辑时间未知）",
+              status_unknown == 200 and unknown_row is not None
+              and unknown_row["lastModifiedAt"] is None,
+              f"row={unknown_row}")
+        status_back, back_body = page(bing_token, 0, 2, sort="recent_edited",
+                                      cursor=static_cursor)
+        back_rows = rows_of(back_body, start=len(head_rows) + 1)
+        EVIDENCE["pages"]["backwardTail"] = {"status": status_back, "rows": back_rows,
+                                            "noteId": a["noteId"],
+                                            "currentVersionId": a.get("newVersionId"),
+                                            "nextCursor": back_body.get("nextCursor")}
+        returned_unknown = a["noteId"] in ids(back_rows)
+        if status_back != 200:
+            gap("向后反例：旧游标续读被拒绝", f"status={status_back} {back_body}")
+        elif returned_unknown:
+            gap("编辑转未知的已读行被同一轮游标重新带回，需要显式重开",
+                f"head={titles(head_rows)} tail={titles(back_rows)} "
+                f"noteId={a['noteId']} currentVersionId={a.get('newVersionId')}")
+        else:
+            check("编辑转未知的已读行未被同一轮游标带回", True)
+
+        # 显式从首页重新开始 = 新一轮：顺序由最新写入决定且完整不重复。
+        all_ids = [note["noteId"] for note in notes] + tie_ids
+        restart_rows, cursor = [], None
+        for _ in range(len(all_ids) + 1):
+            status_r, body_r = page(bing_token, 0, 2, sort="recent_edited", cursor=cursor)
+            if status_r != 200:
+                break
+            restart_rows.extend(rows_of(body_r, start=len(restart_rows) + 1))
+            cursor = body_r.get("nextCursor")
+            if not cursor:
+                break
+        EVIDENCE["pages"]["cursorRestart"] = {"rows": restart_rows, "expectedCount": len(all_ids)}
+        restart_ids = ids(restart_rows)
+        check("显式从首页重新开始得到完整且不重复的一轮",
+              len(restart_ids) == len(set(restart_ids)) == len(all_ids)
+              and set(restart_ids) == set(all_ids)
+              and titles(restart_rows)[:2] == [d["title"], c["title"]],
+              f"round={titles(restart_rows)} expected={len(all_ids)}")
+
+    # 旧 offset 调用兼容：无游标仍按 offset/limit 取页，响应附加显式 nextCursor 字段
+    # （整组取完为 null）。旧客户端忽略该字段即可继续用 offset。
+    status_legacy, legacy_body = page(bing_token, 0, 50, sort="recent_edited")
+    check("旧 offset 调用保持 200 且响应显式返回 nextCursor 字段",
+          status_legacy == 200 and "nextCursor" in legacy_body
+          and legacy_body.get("nextCursor") is None,
+          f"status={status_legacy} keys={sorted(legacy_body)} "
+          f"nextCursor={legacy_body.get('nextCursor')!r}")
+
+    status_bad, bad_body = page(bing_token, 0, 2, sort="recent_edited", cursor="probe-invalid")
+    check("畸形游标 HTTP 400 / 40001",
+          status_bad == 400 and (bad_body or {}).get("code") == 40001,
+          f"status={status_bad} body={bad_body}")
+    good_cursor = EVIDENCE["pages"].get("cursorEdited", {}).get("firstNextCursor")
+    status_cross, cross_body = page(yi_token, 0, 2, sort="recent_edited", cursor=good_cursor)
+    check("跨账号游标被拒绝",
+          status_cross == 400 and (cross_body or {}).get("code") == 40001,
+          f"status={status_cross} body={cross_body}")
+    status_switch, switch_body = page(bing_token, 0, 2, sort="recent_created", cursor=good_cursor)
+    check("换排序时旧游标被拒绝",
+          status_switch == 400 and (switch_body or {}).get("code") == 40001,
+          f"status={status_switch} body={switch_body}")
+    status_offs, offs_body = page(bing_token, 2, 2, sort="recent_edited", cursor=good_cursor)
+    check("游标与非零 offset 同传被拒绝",
+          status_offs == 400 and (offs_body or {}).get("code") == 40001,
+          f"status={status_offs} body={offs_body}")
+
+    EVIDENCE["contract"] = {
+        "request": {
+            "path": "/api/v1/native-notes",
+            "query": {
+                "offset": "整数，默认 0；带 cursor 时必须为 0",
+                "limit": "整数，1..50，默认 20",
+                "sort": "recent_edited（默认）| recent_created",
+                "cursor": "可选 opaque 字符串；与 offset/limit/sort 同轮续读",
+            },
+        },
+        "response": {
+            "total": "当前整组匹配数（非快照）",
+            "offset": "回显请求 offset；游标续页回显 0",
+            "items": "NativeNoteSummaryDto[]",
+            "nextCursor": "string|null；末页显式 null；旧服务端无此字段",
+        },
+        "errors": "坏游标、跨账号、换排序、cursor 与非零 offset 同传、limit/offset 越界均为 HTTP 400 / 40001",
+        "order": {
+            "recent_edited": "(可信内容保存时刻，未知回落笔记创建时刻, 笔记创建时刻, noteId) 主/次降序、noteId 升序",
+            "recent_created": "(笔记创建时刻, 可信内容保存时刻, noteId) 主/次降序、noteId 升序",
+        },
+        "continuation": {
+            "mode": "非快照；严格取当前排序下位于游标行之后的记录",
+            "replay": "已读行的排序键后移（例如编辑时间转未知回落创建时刻）会在同一轮再次出现",
+            "skip": "尚未读的行前移会被本轮跳过",
+            "recovery": "弃游标从首页显式重开新一轮；客户端按 noteId 去重",
+        },
+        "searchSeparate": "搜索仍使用 /api/v1/search?q&page&pageSize&sort 序列，与列表 cursor 无关",
+    }
     result = {"base": BASE, "passed": PASSED, "failed": FAILED, "gaps": GAPS,
               "evidence": EVIDENCE, "strict": STRICT}
     if EVIDENCE_PATH:

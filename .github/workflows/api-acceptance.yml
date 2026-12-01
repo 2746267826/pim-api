@@ -137,6 +137,7 @@ jobs:
           PIM_ACCEPTANCE_EVIDENCE: ${{ runner.temp }}/note-acceptance.json
           PIM_ACCEPTANCE_SEED_MANIFEST: ${{ runner.temp }}/seed-manifest.json
           PIM_ACCEPTANCE_SEED_CREDENTIALS: ${{ runner.temp }}/seed-credentials.json
+          PIM_PAGING_EVIDENCE: ${{ runner.temp }}/note-paging.json
           A02A04_SEED_ONLY: ${{ inputs.seed_only && '1' || '0' }}
         run: |
           set +e
@@ -160,8 +161,21 @@ jobs:
           pkill -9 -f "Pim.Api" 2>/dev/null || true
           echo "API 已停止"
 
-      - name: 上传日志
+      # 工件凭据扫描：成功或失败路径都要过一遍，命中只报相对文件名与字段名，
+      # 并在命中时让本步失败，从而阻止下面的 upload-artifact 上传。
+      - name: 工件凭据扫描
+        id: artifact-secret-scan
         if: always()
+        run: |
+          python3 scripts/ci/scan-artifact-secrets.py \
+            "$RUNNER_TEMP/acceptance.log" \
+            "$RUNNER_TEMP/api.log" \
+            "$RUNNER_TEMP/note-acceptance.json" \
+            "$RUNNER_TEMP/note-paging.json" \
+            "$RUNNER_TEMP/seed-manifest.json"
+
+      - name: 上传日志
+        if: always() && steps.artifact-secret-scan.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: acceptance-${{ github.run_id }}
@@ -169,6 +183,7 @@ jobs:
             ${{ runner.temp }}/acceptance.log
             ${{ runner.temp }}/api.log
             ${{ runner.temp }}/note-acceptance.json
+            ${{ runner.temp }}/note-paging.json
             ${{ runner.temp }}/seed-manifest.json
           retention-days: 14
           if-no-files-found: warn
@@ -406,8 +421,21 @@ jobs:
           sleep 2
           echo "已停止"
 
-      - name: 上传日志
+      # 浏览器工件同样扫描：report.json、notes.json 以及实际会打包的全部文本目录。
+      # 命中只报相对文件名与字段名，命中时本步失败以阻止上传。
+      - name: 浏览器工件凭据扫描
+        id: browser-artifact-secret-scan
         if: always()
+        run: |
+          python3 scripts/ci/scan-artifact-secrets.py \
+            "$RUNNER_TEMP/a02-a04-browser.log" \
+            "$RUNNER_TEMP/a02-a04-browser" \
+            "$RUNNER_TEMP/api.log" \
+            "$RUNNER_TEMP/fake-ai.log" \
+            "$RUNNER_TEMP/preview.log"
+
+      - name: 上传日志
+        if: always() && steps.browser-artifact-secret-scan.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: web-acceptance-${{ github.run_id }}

@@ -17,9 +17,10 @@ public static class NoteMaterialEndpoints
             .Produces<ApiResponse<NoteMaterialUploadLimitsDto>>().Produces(401);
         group.MapGet("", async (NoteMaterialUploadStore store, NoteProcessingService processing,
             ICurrentUserService user, CancellationToken ct,
-            int offset = 0, int limit = 20, string? sort = null) =>
+            int offset = 0, int limit = 20, string? sort = null, string? cursor = null) =>
             Results.Ok(ApiResponse<NativeNotePageDto>.Ok(await store.ListNativeNotesAsync(
-                UserId(user), offset, limit, ParseSort(sort), processing.GetNativeNoteListSummaryAsync, ct))))
+                UserId(user), offset, limit, ParseSort(sort), cursor,
+                processing.GetNativeNoteListSummaryAsync, ct))))
             .Produces<ApiResponse<NativeNotePageDto>>().Produces(400).Produces(401);
         group.MapGet("/{noteId:guid}/current", async (Guid noteId, NoteMaterialUploadStore store,
             ICurrentUserService user, CancellationToken ct) =>

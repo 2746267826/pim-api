@@ -113,8 +113,18 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         NativeNoteSort sort,
         Func<Guid, Guid, Guid, CancellationToken, Task<NativeNoteProcessingSummaryDto>> processing,
         CancellationToken ct = default)
+        => await ListNativeNotesAsync(userId, offset, limit, sort, null, processing, ct);
+
+    public async Task<NativeNotePageDto> ListNativeNotesAsync(
+        Guid userId,
+        int offset,
+        int limit,
+        NativeNoteSort sort,
+        string? cursor,
+        Func<Guid, Guid, Guid, CancellationToken, Task<NativeNoteProcessingSummaryDto>> processing,
+        CancellationToken ct = default)
     {
-        var notes = await ReadListPageAsync(userId, offset, limit, sort, ct);
+        var notes = await ReadListPageAsync(userId, offset, limit, sort, cursor, ct);
         var items = new List<NativeNoteSummaryDto>(notes.Items.Count);
         foreach (var item in notes.Items)
         {
@@ -122,7 +132,7 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
             items.Add(new(item.NoteId, item.Title, item.VersionId, item.HasConflict,
                 item.CreatedAt, item.LastModifiedAt, item.Audio, status));
         }
-        return new(notes.Total, notes.Offset, items);
+        return new(notes.Total, notes.Offset, items, notes.NextCursor);
     }
 
     internal sealed record NativeNoteListEntry(
@@ -137,18 +147,19 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
     internal sealed record NativeNoteListPage(
         int Total,
         int Offset,
-        IReadOnlyList<NativeNoteListEntry> Items);
+        IReadOnlyList<NativeNoteListEntry> Items,
+        string? NextCursor = null);
 
     internal async Task<NativeNoteListPage> ListForProcessingAsync(
         Guid userId, int offset, int limit, CancellationToken ct = default)
-        => await ReadListPageAsync(userId, offset, limit, NativeNoteSort.RecentEdited, ct);
+        => await ReadListPageAsync(userId, offset, limit, NativeNoteSort.RecentEdited, null, ct);
 
     internal async Task<NativeNoteListPage> ListForProcessingAsync(
         Guid userId, int offset, int limit, NativeNoteSort sort, CancellationToken ct = default)
-        => await ReadListPageAsync(userId, offset, limit, sort, ct);
+        => await ReadListPageAsync(userId, offset, limit, sort, null, ct);
 
     private async Task<NativeNoteListPage> ReadListPageAsync(
-        Guid userId, int offset, int limit, NativeNoteSort sort, CancellationToken ct)
+        Guid userId, int offset, int limit, NativeNoteSort sort, string? cursor, CancellationToken ct)
     {
         // This path resolves and persists content clocks, so every entry point (public list,
         // processing dispatch, tests) must serialize on the account transaction lock.
@@ -174,14 +185,19 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
             ledgerChanged = true;
         }
         if (ledgerChanged) await SaveLedgerAsync(userId, ledger, ct);
-        var ordered = candidates
-            .Select(item => (item.NoteId, item.VersionId, Entry: ledger.Versions[Key(item.VersionId)], item.HasConflict))
-            .OrderByDescending(item => PrimarySortKey(sort, item.Entry))
-            .ThenByDescending(item => SecondarySortKey(sort, item.Entry))
-            .ThenBy(item => item.NoteId)
-            .ToArray();
+        var order = sort == NativeNoteSort.RecentCreated
+            ? NoteListPaging.RecentCreated
+            : NoteListPaging.RecentEdited;
+        var rows = candidates.Select(item =>
+        {
+            var entry = ledger.Versions[Key(item.VersionId)];
+            var noteCreatedAtMillis = NoteCreationKey(entry);
+            return (Value: (item.NoteId, item.VersionId, Entry: entry, item.HasConflict),
+                Key: NoteListPaging.KeyFor(order, noteCreatedAtMillis, entry.ContentSavedAtMillis, item.NoteId));
+        }).ToArray();
+        var window = NoteListPaging.Read(order, userId, rows, offset, limit, cursor);
         var page = new List<NativeNoteListEntry>();
-        foreach (var item in ordered.Skip(offset).Take(limit))
+        foreach (var item in window.Items)
         {
             var request = await RequestAsync(userId, item.VersionId, ct);
             _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
@@ -193,20 +209,8 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
                     : null,
                 value.Audio));
         }
-        return new(ordered.Length, offset, page);
+        return new(window.Total, offset, page, window.NextCursor);
     }
-
-    private static long PrimarySortKey(NativeNoteSort sort, StoredVersion entry) => sort switch
-    {
-        NativeNoteSort.RecentCreated => NoteCreationKey(entry),
-        _ => entry.ContentSavedAtMillis ?? NoteCreationKey(entry)
-    };
-
-    private static long SecondarySortKey(NativeNoteSort sort, StoredVersion entry) => sort switch
-    {
-        NativeNoteSort.RecentCreated => entry.ContentSavedAtMillis ?? long.MinValue,
-        _ => NoteCreationKey(entry)
-    };
 
     // The ledger's CreatedAt is the server accept time, not the note creation time. Ordering and
     // the unknown-edit fallback both compare the note's own creation clock.
