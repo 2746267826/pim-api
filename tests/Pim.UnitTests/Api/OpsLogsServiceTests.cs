@@ -127,6 +127,18 @@ public class OpsLogsServiceTests
             Assert.Single(query.Lines);
             Assert.Contains("[REDACTED_BOOTSTRAP_TOKEN]", queryText);
             Assert.DoesNotContain(token, queryText);
+
+            // 直接拿令牌值当关键字检索也不能把它回传出去。
+            var byValue = await svc.QueryAsync(new OpsLogsQuery
+            {
+                File = "pim-api-20260821.jsonl",
+                Limit = 10,
+                Keyword = token
+            });
+            var byValueText = string.Join("\n", byValue.Lines);
+            Assert.Single(byValue.Lines);
+            Assert.Contains("[REDACTED_BOOTSTRAP_TOKEN]", byValueText);
+            Assert.DoesNotContain(token, byValueText);
         }
         finally { Directory.Delete(tempDir, true); }
     }

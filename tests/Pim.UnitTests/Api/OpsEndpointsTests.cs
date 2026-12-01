@@ -191,6 +191,14 @@ public class OpsEndpointsTests
             Assert.Equal(HttpStatusCode.OK, queryResp.StatusCode);
             Assert.Contains("[REDACTED_BOOTSTRAP_TOKEN]", queryBody);
             Assert.DoesNotContain(token, queryBody);
+
+            var byValueResp = await c.GetAsync(
+                "/api/v1/ops/logs/query?file=pim-api-20260821.jsonl&limit=10&keyword="
+                + Uri.EscapeDataString(token));
+            var byValueBody = await byValueResp.Content.ReadAsStringAsync();
+            Assert.Equal(HttpStatusCode.OK, byValueResp.StatusCode);
+            Assert.Contains("[REDACTED_BOOTSTRAP_TOKEN]", byValueBody);
+            Assert.DoesNotContain(token, byValueBody);
         }
         finally { Directory.Delete(tmp, true); }
     }
