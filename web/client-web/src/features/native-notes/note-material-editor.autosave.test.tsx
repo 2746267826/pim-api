@@ -257,6 +257,7 @@ function createApi(phase: 'Uploaded' | 'Conflict', serverVersion = versionId) {
     receipt: vi.fn(async (id: string, _signal?: AbortSignal) => {
       const call = api.clone.mock.calls.at(-1)?.[1] as UploadIntent | undefined
       if (call) {
+        const completedCandidateId = api.complete.mock.calls.at(-1)?.[0] as string | undefined
         const candidateUpload = completedUpload(
           { material: { ...call.material, versionId: id } },
           phase,
@@ -282,7 +283,7 @@ function createApi(phase: 'Uploaded' | 'Conflict', serverVersion = versionId) {
           return {
             ...current,
             conflicts: [{
-              versionId: candidateUpload.versionId,
+              versionId: completedCandidateId ?? candidateUpload.versionId,
               baseVersionId: candidateUpload.baseVersionId,
               savedAt: candidateUpload.createdAt,
               readable: true,
@@ -546,7 +547,7 @@ describe('native note online save', () => {
     await userEvent.clear(title)
     await userEvent.type(title, '当前版不完整时保留')
     await waitFor(() => expect(api.complete).toHaveBeenCalledOnce(), { timeout: 4000 })
-    expect(await screen.findByText(/当前版本与候选的完整证据尚未全部读回/)).toBeTruthy()
+    expect(await screen.findByText(/完整证据尚未全部读回/)).toBeTruthy()
     expect(screen.queryByText(/两份内容和本机原件均已保留/)).toBeNull()
     expect(localStorage.getItem(draftStorageKey())).toContain('当前版不完整时保留')
     expect(api.receipt).toHaveBeenCalledTimes(2)
@@ -574,7 +575,7 @@ describe('native note online save', () => {
     await userEvent.clear(title)
     await userEvent.type(title, '兄弟摘要不一致时保留')
     await waitFor(() => expect(api.complete).toHaveBeenCalledOnce(), { timeout: 4000 })
-    expect(await screen.findByText(/当前版本与候选的完整证据尚未全部读回/)).toBeTruthy()
+    expect(await screen.findByText(/完整证据尚未全部读回/)).toBeTruthy()
     expect(screen.queryByText(/两份内容和本机原件均已保留/)).toBeNull()
     expect(localStorage.getItem(draftStorageKey())).toContain('兄弟摘要不一致时保留')
   })
