@@ -60,12 +60,13 @@ export function sortNoteLibrary(
   order: NoteLibraryOrder = 'modified',
 ): NoteLibraryEntry[] {
   return [...items].sort((left, right) => {
+    // 与服务端一致：编辑时间未知时用创建时间参与比较，且只用于比较、不改写读回值。
     const primary = order === 'created'
       ? compareTimestamp(right.createdAt, left.createdAt)
-      : compareTimestamp(right.lastModifiedAt, left.lastModifiedAt)
+      : compareTimestamp(right.lastModifiedAt ?? right.createdAt, left.lastModifiedAt ?? left.createdAt)
     if (primary !== 0) return primary
     const secondary = order === 'created'
-      ? compareTimestamp(right.lastModifiedAt, left.lastModifiedAt)
+      ? compareTimestamp(right.lastModifiedAt ?? right.createdAt, left.lastModifiedAt ?? left.createdAt)
       : compareTimestamp(right.createdAt, left.createdAt)
     if (secondary !== 0) return secondary
     return left.noteId.localeCompare(right.noteId)

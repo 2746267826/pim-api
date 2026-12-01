@@ -213,20 +213,23 @@ public sealed class SearchProviderTests : IDisposable
     public async Task NoteProviderReportsTrustedContentSaveClockAndUnknownEditTime()
     {
         // e139：列表与笔记搜索使用同一可信内容保存时钟；只有创建时间的旧记录编辑时间未知。
+        // 三篇都是服务端第一次受理（baseVersionId=null），其中两篇此前已离线编辑
+        // （revision>=1）：有可信保存时钟的取该值，旧形状缺值的为未知。
         await using var db = CreateDb();
         var options = Options.Create(new NoteMaterialUploadOptions { StorageRoot = _root });
         var materials = new NoteMaterialUploadStore(options);
         var derivedStore = new NoteDerivedStore(options);
         var asrStore = new NoteAsrTaskStore(options);
         var owner = Guid.NewGuid();
+        var block = Guid.NewGuid().ToString("D");
         var known = await CreateClockedNoteAsync(materials, owner, "甲一", "同一关键词 甲一",
-            CreatedAt(2026, 9, 1), EditedAt(2026, 9, 18), EditedAt(2026, 9, 18));
+            CreatedAt(2026, 9, 1), EditedAt(2026, 9, 18), EditedAt(2026, 9, 18), 1, block);
         await CreateClockedNoteAsync(materials, owner, "甲二", "同一关键词 甲二",
-            CreatedAt(2026, 9, 14), null, CreatedAt(2026, 9, 14));
+            CreatedAt(2026, 9, 14), null, CreatedAt(2026, 9, 15), 1, block);
         var repackaged = await CreateClockedNoteAsync(materials, owner, "甲三", "同一关键词 甲三",
-            CreatedAt(2026, 9, 5), EditedAt(2026, 9, 12), EditedAt(2026, 9, 12));
+            CreatedAt(2026, 9, 5), EditedAt(2026, 9, 12), EditedAt(2026, 9, 12), 1, block);
         await RepackageAsync(materials, owner, repackaged, "同一关键词 甲三",
-            CreatedAt(2026, 9, 5), EditedAt(2026, 9, 12), EditedAt(2026, 9, 20));
+            CreatedAt(2026, 9, 5), EditedAt(2026, 9, 12), EditedAt(2026, 9, 20), 1, block);
         var provider = new NoteSearchProvider(db, new FixedCurrentUserService(owner),
             materials, derivedStore, asrStore, NullLogger<NoteSearchProvider>.Instance);
 
@@ -235,8 +238,7 @@ public sealed class SearchProviderTests : IDisposable
 
         Assert.Equal(3, result.Total);
         var byTitle = result.Items.ToDictionary(item => item.Title);
-        Assert.Equal(EditedAt(2026, 9, 18),
-            byTitle["甲一"].UpdatedAt);
+        Assert.Equal(EditedAt(2026, 9, 18), byTitle["甲一"].UpdatedAt);
         Assert.Equal(CreatedAt(2026, 9, 1), byTitle["甲一"].CreatedAt);
         Assert.Null(byTitle["甲二"].UpdatedAt);
         Assert.Equal(CreatedAt(2026, 9, 14), byTitle["甲二"].CreatedAt);
@@ -252,24 +254,26 @@ public sealed class SearchProviderTests : IDisposable
 
     private static async Task<(Guid NoteId, Guid VersionId)> CreateClockedNoteAsync(
         NoteMaterialUploadStore store, Guid owner, string title, string body,
-        DateTimeOffset createdAt, DateTimeOffset? editedAt, DateTimeOffset rootAt)
+        DateTimeOffset createdAt, DateTimeOffset? editedAt, DateTimeOffset rootAt,
+        int revision, string blockId)
     {
         var noteId = Guid.NewGuid();
         var versionId = Guid.NewGuid();
         await UploadClockedVersionAsync(store, owner, noteId, versionId, null, title, body,
-            createdAt, editedAt, rootAt, 1);
+            createdAt, editedAt, rootAt, revision, blockId);
         return (noteId, versionId);
     }
 
     private static async Task RepackageAsync(NoteMaterialUploadStore store, Guid owner,
         (Guid NoteId, Guid VersionId) note, string body, DateTimeOffset createdAt,
-        DateTimeOffset? editedAt, DateTimeOffset rootAt) =>
+        DateTimeOffset? editedAt, DateTimeOffset rootAt, int revision, string blockId) =>
         await UploadClockedVersionAsync(store, owner, note.NoteId, Guid.NewGuid(), note.VersionId,
-            "甲三", body, createdAt, editedAt, rootAt, 2);
+            "甲三", body, createdAt, editedAt, rootAt, revision, blockId);
 
     private static async Task UploadClockedVersionAsync(NoteMaterialUploadStore store, Guid owner,
         Guid noteId, Guid versionId, Guid? baseVersionId, string title, string body,
-        DateTimeOffset createdAt, DateTimeOffset? editedAt, DateTimeOffset rootAt, int revision)
+        DateTimeOffset createdAt, DateTimeOffset? editedAt, DateTimeOffset rootAt, int revision,
+        string blockId)
     {
         var note = new Dictionary<string, object?>
         {
@@ -277,7 +281,7 @@ public sealed class SearchProviderTests : IDisposable
             ["revision"] = revision, ["createdAtMillis"] = createdAt.ToUnixTimeMilliseconds(),
             ["blocks"] = new[]
             {
-                new { id = Guid.NewGuid().ToString("D"), kind = "markdown", text = body }
+                new { id = blockId, kind = "markdown", text = body }
             }
         };
         if (editedAt is { } edited) note["updatedAtMillis"] = edited.ToUnixTimeMilliseconds();

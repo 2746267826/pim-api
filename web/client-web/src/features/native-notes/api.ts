@@ -37,9 +37,17 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
       scoped(signal, (options) =>
         apiGet<NoteMaterialLimits>('/api/v1/native-notes/upload-limits', options)),
 
-    notes: (offset: number, limit = 50, signal?: AbortSignal) =>
+    notes: (
+      offset: number,
+      limit = 50,
+      order: 'recent_edited' | 'recent_created' = 'recent_edited',
+      signal?: AbortSignal,
+    ) =>
       scoped(signal, (options) =>
-        apiGet<NativeNotePage>(`/api/v1/native-notes?offset=${offset}&limit=${limit}`, options)),
+        apiGet<NativeNotePage>(
+          `/api/v1/native-notes?offset=${offset}&limit=${limit}&sort=${order}`,
+          options,
+        )),
 
     current: (noteId: string, signal?: AbortSignal) =>
       scoped(signal, (options) =>

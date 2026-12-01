@@ -17,9 +17,9 @@ public static class NoteMaterialEndpoints
             .Produces<ApiResponse<NoteMaterialUploadLimitsDto>>().Produces(401);
         group.MapGet("", async (NoteMaterialUploadStore store, NoteProcessingService processing,
             ICurrentUserService user, CancellationToken ct,
-            int offset = 0, int limit = 20) =>
+            int offset = 0, int limit = 20, string? sort = null) =>
             Results.Ok(ApiResponse<NativeNotePageDto>.Ok(await store.ListNativeNotesAsync(
-                UserId(user), offset, limit, processing.GetNativeNoteListSummaryAsync, ct))))
+                UserId(user), offset, limit, ParseSort(sort), processing.GetNativeNoteListSummaryAsync, ct))))
             .Produces<ApiResponse<NativeNotePageDto>>().Produces(400).Produces(401);
         group.MapGet("/{noteId:guid}/current", async (Guid noteId, NoteMaterialUploadStore store,
             ICurrentUserService user, CancellationToken ct) =>
@@ -127,4 +127,11 @@ public static class NoteMaterialEndpoints
     }
 
     private static Guid UserId(ICurrentUserService user) => user.UserId ?? throw new DomainException(40101, "请先登录");
+
+    private static NativeNoteSort ParseSort(string? sort) => sort switch
+    {
+        null or "" or "recent_edited" => NativeNoteSort.RecentEdited,
+        "recent_created" => NativeNoteSort.RecentCreated,
+        _ => throw new DomainException(40001, "sort 只支持 recent_edited 或 recent_created")
+    };
 }

@@ -12,6 +12,13 @@ using Pim.Infrastructure.Storage;
 
 namespace Pim.Infrastructure.Notes;
 
+/// <summary>Sort keys accepted by the native-note list endpoint.</summary>
+public enum NativeNoteSort
+{
+    RecentEdited = 0,
+    RecentCreated = 1
+}
+
 /// <summary>Immutable, account-isolated material versions on the server's persistent data volume.</summary>
 public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> options, TimeProvider? clock = null, ManagedBinaryStore? binaries = null)
 {
@@ -103,10 +110,11 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         Guid userId,
         int offset,
         int limit,
+        NativeNoteSort sort,
         Func<Guid, Guid, Guid, CancellationToken, Task<NativeNoteProcessingSummaryDto>> processing,
         CancellationToken ct = default)
     {
-        var notes = await ListForProcessingAsync(userId, offset, limit, ct);
+        var notes = await ReadListPageAsync(userId, offset, limit, sort, ct);
         var items = new List<NativeNoteSummaryDto>(notes.Items.Count);
         foreach (var item in notes.Items)
         {
@@ -123,7 +131,7 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         Guid VersionId,
         bool HasConflict,
         DateTimeOffset CreatedAt,
-        DateTimeOffset LastModifiedAt,
+        DateTimeOffset? LastModifiedAt,
         NativeNoteRecordingSummaryDto Audio);
 
     internal sealed record NativeNoteListPage(
@@ -133,14 +141,18 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
 
     internal async Task<NativeNoteListPage> ListForProcessingAsync(
         Guid userId, int offset, int limit, CancellationToken ct = default)
-    {
-        await using var lease = await LockAsync(userId, ct);
-        return await ReadListPageAsync(userId, offset, limit, ct);
-    }
+        => await ReadListPageAsync(userId, offset, limit, NativeNoteSort.RecentEdited, ct);
+
+    internal async Task<NativeNoteListPage> ListForProcessingAsync(
+        Guid userId, int offset, int limit, NativeNoteSort sort, CancellationToken ct = default)
+        => await ReadListPageAsync(userId, offset, limit, sort, ct);
 
     private async Task<NativeNoteListPage> ReadListPageAsync(
-        Guid userId, int offset, int limit, CancellationToken ct)
+        Guid userId, int offset, int limit, NativeNoteSort sort, CancellationToken ct)
     {
+        // This path resolves and persists content clocks, so every entry point (public list,
+        // processing dispatch, tests) must serialize on the account transaction lock.
+        await using var lease = await LockAsync(userId, ct);
         if (offset < 0 || offset > _options.MaxVersionsPerUser || limit is < 1 or > 50)
             throw Invalid("笔记分页范围无效，单页最多50篇且起始位置不得超过账号版本上限");
         var ledger = await LoadLedgerAsync(userId, ct);
@@ -154,39 +166,52 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
                 version.NoteId == item.Parsed && version.Phase == "Uploaded")
             .Select(item => (NoteId: item.Parsed, VersionId: item.Head.Value, Entry: ledger.Versions[Key(item.Head.Value)],
                 HasConflict: conflicts.Contains(item.Parsed))).ToArray();
-        var metadata = new Dictionary<Guid, NativeNoteMetadata>();
         var ledgerChanged = false;
         foreach (var item in candidates)
         {
-            if (item.Entry.LastModifiedAt is not null) continue;
-            var request = await RequestAsync(userId, item.VersionId, ct);
-            _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
-            var value = ReadMetadata(request.InputJson);
-            metadata[item.NoteId] = value;
-            ledger.Versions[Key(item.VersionId)] = item.Entry with { LastModifiedAt = value.LastModifiedAt };
+            if (item.Entry.ContentClockResolved) continue;
+            await ResolveContentClockAsync(userId, ledger, item.VersionId, ct);
             ledgerChanged = true;
         }
         if (ledgerChanged) await SaveLedgerAsync(userId, ledger, ct);
         var ordered = candidates
             .Select(item => (item.NoteId, item.VersionId, Entry: ledger.Versions[Key(item.VersionId)], item.HasConflict))
-            .OrderByDescending(item => item.Entry.LastModifiedAt ?? item.Entry.CreatedAt)
-            .ThenByDescending(item => item.Entry.CreatedAt)
+            .OrderByDescending(item => PrimarySortKey(sort, item.Entry))
+            .ThenByDescending(item => SecondarySortKey(sort, item.Entry))
             .ThenBy(item => item.NoteId)
             .ToArray();
         var page = new List<NativeNoteListEntry>();
         foreach (var item in ordered.Skip(offset).Take(limit))
         {
-            if (!metadata.TryGetValue(item.NoteId, out var value))
-            {
-                var request = await RequestAsync(userId, item.VersionId, ct);
-                _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
-                value = ReadMetadata(request.InputJson);
-            }
+            var request = await RequestAsync(userId, item.VersionId, ct);
+            _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+            var value = ReadMetadata(request.InputJson);
             page.Add(new(item.NoteId, value.Title, item.VersionId, item.HasConflict,
-                value.CreatedAt, value.LastModifiedAt, value.Audio));
+                value.CreatedAt,
+                item.Entry.ContentSavedAtMillis is { } millis
+                    ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
+                    : null,
+                value.Audio));
         }
         return new(ordered.Length, offset, page);
     }
+
+    private static long PrimarySortKey(NativeNoteSort sort, StoredVersion entry) => sort switch
+    {
+        NativeNoteSort.RecentCreated => NoteCreationKey(entry),
+        _ => entry.ContentSavedAtMillis ?? NoteCreationKey(entry)
+    };
+
+    private static long SecondarySortKey(NativeNoteSort sort, StoredVersion entry) => sort switch
+    {
+        NativeNoteSort.RecentCreated => entry.ContentSavedAtMillis ?? long.MinValue,
+        _ => NoteCreationKey(entry)
+    };
+
+    // The ledger's CreatedAt is the server accept time, not the note creation time. Ordering and
+    // the unknown-edit fallback both compare the note's own creation clock.
+    private static long NoteCreationKey(StoredVersion entry) =>
+        entry.NoteCreatedAtMillis ?? entry.CreatedAt.ToUnixTimeMilliseconds();
 
     internal async Task<IReadOnlyList<NativeNoteSearchSource>> ListSearchSourcesAsync(
         Guid userId, CancellationToken ct = default)
@@ -195,17 +220,70 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
         var result = new List<NativeNoteSearchSource>();
+        var ledgerChanged = false;
         foreach (var head in ledger.Heads)
         {
             if (!Guid.TryParseExact(head.Key, "D", out var noteId)) continue;
             if (!ledger.Versions.TryGetValue(Key(head.Value), out var version) ||
                 version.NoteId != noteId || version.Phase != "Uploaded")
                 continue;
+            if (!version.ContentClockResolved)
+            {
+                version = await ResolveContentClockAsync(userId, ledger, head.Value, ct);
+                ledgerChanged = true;
+            }
             var request = await RequestAsync(userId, head.Value, ct);
             result.Add(new NativeNoteSearchSource(noteId, head.Value, request.InputJson,
-                version.CreatedAt, version.HasConflict));
+                version.ContentSavedAtMillis, version.CreatedAt, version.HasConflict));
         }
+        if (ledgerChanged) await SaveLedgerAsync(userId, ledger, ct);
         return result;
+    }
+
+    /// <summary>
+    /// Resolves (once) which content save clock a stored version can prove. Same-content
+    /// repackages inherit the base version's value — including "unknown" — so neither the
+    /// package root nor the accept time can ever become the edit time.
+    /// </summary>
+    private async Task<StoredVersion> ResolveContentClockAsync(
+        Guid userId, Ledger ledger, Guid versionId, CancellationToken ct)
+    {
+        var entry = Find(ledger, versionId);
+        if (entry.ContentClockResolved) return entry;
+        var request = await RequestAsync(userId, versionId, ct);
+        _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+        var metadata = ReadMetadata(request.InputJson);
+        using var document = JsonDocument.Parse(request.InputJson);
+        var note = document.RootElement.GetProperty("note");
+        var revision = note.GetProperty("revision").GetInt64();
+        var candidate = CandidateContentSavedAtMillis(note,
+            metadata.CreatedAt.ToUnixTimeMilliseconds(), entry.CreatedAt);
+        // A revision-0 first upload with no candidate is a note this server created itself, so
+        // its creation moment is the only content save that ever happened. Anything edited
+        // before the first upload (revision >= 1) has no trustworthy clock and stays unknown.
+        var resolved = candidate ?? (entry.BaseVersionId is null && revision == 0
+            ? metadata.CreatedAt.ToUnixTimeMilliseconds()
+            : (long?)null);
+        if (entry.BaseVersionId is { } baseId && ledger.Versions.ContainsKey(Key(baseId)))
+        {
+            // Resolve the base first (a no-op when already resolved) so a same-content repackage
+            // inherits the trusted value — or the trusted "unknown" — even across restarts.
+            var baseEntry = await ResolveContentClockAsync(userId, ledger, baseId, ct);
+            if (baseEntry.ContentFingerprint == metadata.ContentFingerprint)
+                resolved = baseEntry.ContentSavedAtMillis;
+            else if (baseEntry.ContentSavedAtMillis is { } previous && candidate <= previous)
+                // The content changed but the candidate is not newer than the previous trusted
+                // save, so it cannot be attributed to this save: the old client copied a stale
+                // value. Only a candidate strictly after the known save proves this edit.
+                resolved = null;
+        }
+        entry = entry with
+        {
+            ContentSavedAtMillis = resolved, ContentFingerprint = metadata.ContentFingerprint,
+            ContentClockResolved = true, NoteCreatedAtMillis = metadata.CreatedAt.ToUnixTimeMilliseconds()
+        };
+        ledger.Versions[Key(versionId)] = entry;
+        return entry;
     }
 
     public async Task<NoteMaterialVersionDto> GetCurrentAsync(Guid userId, Guid noteId, CancellationToken ct = default)
@@ -1041,7 +1119,24 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
     {
         var path = Path.Combine(UserFolder(userId), "ledger.json");
         var ledger = File.Exists(path) ? await ReadAsync<Ledger>(path, ct) : new Ledger([], [], []);
-        if (ledger.SchemaVersion != 1) throw new InvalidDataException("Unsupported note storage metadata");
+        if (ledger.SchemaVersion == 1)
+        {
+            // v1 cached the material package root as lastModifiedAt, which is no longer trusted
+            // as a content save clock. Drop it and recompute once under the v2 rules.
+            ledger = ledger with
+            {
+                SchemaVersion = 2,
+                Versions = ledger.Versions.ToDictionary(pair => pair.Key,
+                    pair => pair.Value with
+                    {
+                        LastModifiedAt = null, ContentSavedAtMillis = null,
+                        ContentFingerprint = null, ContentClockResolved = false,
+                        NoteCreatedAtMillis = null
+                    })
+            };
+            await SaveLedgerAsync(userId, ledger, ct);
+        }
+        if (ledger.SchemaVersion != 2) throw new InvalidDataException("Unsupported note storage metadata");
         await PurgeAsync(userId, ledger, ct);
         return ledger;
     }
@@ -1083,18 +1178,84 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         var createdAtMillis = note.GetProperty("createdAtMillis").GetInt64();
         if (createdAtMillis is < 0 or > 253_402_300_799_999)
             throw new InvalidDataException("Invalid native note creation time metadata");
-        var lastModifiedMillis = document.RootElement.GetProperty("createdAtMillis").GetInt64();
-        if (lastModifiedMillis is < 0 or > 253_402_300_799_999)
-            throw new InvalidDataException("Invalid native note modification time metadata");
-        if (lastModifiedMillis < createdAtMillis) lastModifiedMillis = createdAtMillis;
         var recordings = document.RootElement.GetProperty("recordings");
         var totalSamples = recordings.EnumerateArray().Sum(recording =>
             recording.GetProperty("chunks").EnumerateArray().Sum(chunk => chunk.GetProperty("samples").GetInt64()));
         return new(title,
             DateTimeOffset.FromUnixTimeMilliseconds(createdAtMillis),
-            DateTimeOffset.FromUnixTimeMilliseconds(lastModifiedMillis),
+            CandidateContentSavedAtMillis(note, createdAtMillis),
+            ContentFingerprint(note, recordings),
             new NativeNoteRecordingSummaryDto(recordings.GetArrayLength(), totalSamples, NoteAsrPlan.SampleRate,
                 totalSamples * 1000L / NoteAsrPlan.SampleRate));
+    }
+
+    /// <summary>
+    /// Optional client-side content save clock. Values that cannot belong to this note's content
+    /// (non-integer, before creation, or later than the accepted upload plus the tolerance window)
+    /// are treated as absent rather than rejected, so a skewed clock never blocks a save.
+    /// </summary>
+    internal static long? CandidateContentSavedAtMillis(JsonElement note, long createdAtMillis,
+        DateTimeOffset? acceptedAt = null)
+    {
+        if (!note.TryGetProperty("updatedAtMillis", out var node) ||
+            node.ValueKind != JsonValueKind.Number ||
+            !node.TryGetInt64(out var value))
+            return null;
+        if (value < createdAtMillis || value > 253_402_300_799_999) return null;
+        if (acceptedAt is { } accepted)
+        {
+            var upperBound = accepted.ToUnixTimeMilliseconds() + ContentClockToleranceMilliseconds;
+            if (value > upperBound) return null;
+        }
+        return value;
+    }
+
+    internal const long ContentClockToleranceMilliseconds = 24 * 60 * 60 * 1000;
+
+    /// <summary>
+    /// Identity of the note's content independent of block ids and package timestamps, so a
+    /// same-content repackage can keep the previous trusted save clock while a real edit cannot.
+    /// </summary>
+    internal static string ContentFingerprint(JsonElement note, JsonElement recordings)
+    {
+        var builder = new StringBuilder(1024);
+        builder.Append("title:").Append(note.GetProperty("title").GetString()).Append('\n');
+        foreach (var block in note.GetProperty("blocks").EnumerateArray())
+        {
+            var kind = block.GetProperty("kind").GetString();
+            switch (kind)
+            {
+                case "markdown":
+                    builder.Append("md:").Append(block.GetProperty("text").GetString());
+                    break;
+                case "photo":
+                    builder.Append("photo:").Append(block.GetProperty("assetId").GetString())
+                        .Append(':').Append(block.GetProperty("mimeType").GetString())
+                        .Append(':').Append(block.GetProperty("sha256").GetString());
+                    break;
+                case "ink":
+                    builder.Append("ink:").Append(block.GetProperty("ink").GetRawText());
+                    break;
+                default:
+                    builder.Append("other:").Append(kind).Append(':').Append(block.GetRawText());
+                    break;
+            }
+            builder.Append('\n');
+        }
+        foreach (var recording in recordings.EnumerateArray())
+        {
+            builder.Append("rec:").Append(recording.GetProperty("id").GetString());
+            foreach (var chunk in recording.GetProperty("chunks").EnumerateArray())
+            {
+                builder.Append(':').Append(chunk.GetProperty("segment").GetInt32())
+                    .Append('/').Append(chunk.GetProperty("index").GetInt32())
+                    .Append('/').Append(chunk.GetProperty("samples").GetInt64());
+                if (chunk.TryGetProperty("format", out var format) && format.ValueKind == JsonValueKind.String)
+                    builder.Append('/').Append(format.GetString());
+            }
+            builder.Append('\n');
+        }
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(builder.ToString()))).ToLowerInvariant();
     }
     private static NoteUploadedMaterial FileAt(IReadOnlyList<NoteUploadedMaterial> files, int index) => index >= 0 && index < files.Count
         ? files[index] : throw new DomainException(40401, "材料文件不存在");
@@ -1105,11 +1266,16 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
     private static DomainException Invalid(string message) => new(40001, message);
     private static DomainException Conflict(string message) => new(40901, message);
     private sealed record Ledger(Dictionary<string, StoredVersion> Versions, Dictionary<string, Guid> Heads,
-        HashSet<string> Deletions, int SchemaVersion = 1);
+        HashSet<string> Deletions, int SchemaVersion = 2);
     private sealed record StoredVersion(Guid NoteId, Guid? BaseVersionId, string Fingerprint, long SizeBytes,
         DateTimeOffset CreatedAt, DateTimeOffset ExpiresAt, string Phase, bool HasConflict = false,
-        DateTimeOffset? LastModifiedAt = null);
-    internal sealed record NativeNoteMetadata(string Title, DateTimeOffset CreatedAt, DateTimeOffset LastModifiedAt,
+        DateTimeOffset? LastModifiedAt = null,
+        long? ContentSavedAtMillis = null,
+        string? ContentFingerprint = null,
+        bool ContentClockResolved = false,
+        long? NoteCreatedAtMillis = null);
+    internal sealed record NativeNoteMetadata(string Title, DateTimeOffset CreatedAt,
+        long? ContentSavedAtMillis, string ContentFingerprint,
         NativeNoteRecordingSummaryDto Audio);
 }
 
@@ -1117,5 +1283,6 @@ internal sealed record NativeNoteSearchSource(
     Guid NoteId,
     Guid VersionId,
     string InputJson,
+    long? ContentSavedAtMillis,
     DateTimeOffset CreatedAt,
     bool HasConflict);

@@ -199,7 +199,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal(2, olderItem.Audio.RecordingCount);
         Assert.Equal(24_000, olderItem.Audio.TotalSamples);
         Assert.Equal(1_500, olderItem.Audio.TotalDurationMilliseconds);
-        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(300), olderItem.LastModifiedAt);
+        Assert.Null(olderItem.LastModifiedAt);
         Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(100), olderItem.CreatedAt);
     }
 
@@ -232,204 +232,358 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal(32_000, metadata.Audio.TotalSamples);
         Assert.Equal(2_000, metadata.Audio.TotalDurationMilliseconds);
         Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(3000), metadata.CreatedAt);
-        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(3000), metadata.LastModifiedAt);
+        Assert.Null(metadata.ContentSavedAtMillis);
     }
 
     [Fact]
-    public async Task LastModifiedKeepsTheRealBodyEditTimeAfterAnUploadOnlyVersion()
+    public async Task SameBodyUploadOnlyVersionKeepsTheBodySaveClock()
     {
+        // A02 L19–20、L106–108：同内容重包换版本 ID 与更晚包根，不得推进最后编辑。
+        // 正文保存时钟（5000）与 v2 包根（6000）刻意分开，避免包根冒充保存时间。
         const long createdAtMillis = 1_000;
-        const long bodyEditMillis = 5_000;
-        const long uploadOnlyMillis = 9_000;
-        var created = Fixture.Create(noteCreatedAtMillis: createdAtMillis,
-            inputCreatedAtMillis: createdAtMillis);
+        const long bodySaveMillis = 5_000;
+        const long bodyRootMillis = 6_000;
+        const long repackageRootMillis = 9_000;
+        var noteId = Guid.NewGuid();
+        var blockId = Guid.NewGuid().ToString("D");
         var store = Store();
-        await store.BeginAsync(_user, created.Request);
-        await UploadAll(store, created);
-        await store.CompleteAsync(_user, created.Request.VersionId);
-
-        // 真实改正文并推进 revision，正文编辑时间记为 T2。
-        var edited = NextVersion(created, bodyEditMillis, 2, "## 研究方法\n\n正文在 T2 被真实修改。");
+        var created = BuildVersion(noteId, Guid.NewGuid(), null, createdAtMillis, createdAtMillis, 1,
+            "## 研究方法\n\n初稿。", createdAtMillis, markdownBlockId: blockId);
+        await UploadVersion(store, created);
+        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodyRootMillis,
+            createdAtMillis, 2, "## 研究方法\n\n正文在 T2 被真实修改。", bodySaveMillis,
+            markdownBlockId: blockId);
         var afterEdit = await UploadVersion(store, edited);
-
-        // 只上传：正文与 revision 不变，材料版本受理时间更晚。
-        var uploadOnly = NextVersion(edited, uploadOnlyMillis, 2, "## 研究方法\n\n正文在 T2 被真实修改。");
-        var afterUpload = await UploadVersion(store, uploadOnly);
+        var repackaged = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId, repackageRootMillis,
+            createdAtMillis, 2, "## 研究方法\n\n正文在 T2 被真实修改。", bodySaveMillis,
+            markdownBlockId: blockId);
+        var afterRepackage = await UploadVersion(store, repackaged);
 
         Assert.Equal(createdAtMillis, afterEdit.CreatedAt.ToUnixTimeMilliseconds());
-        Assert.Equal(bodyEditMillis, afterEdit.LastModifiedAt.ToUnixTimeMilliseconds());
-        Assert.Equal(bodyEditMillis, afterUpload.LastModifiedAt.ToUnixTimeMilliseconds());
-        Assert.Equal(createdAtMillis, afterUpload.CreatedAt.ToUnixTimeMilliseconds());
-    }
-
-    [Fact]
-    public async Task LastModifiedKeepsTheRealBodyEditTimeAfterAnOrganizeOnlyVersion()
-    {
-        const long createdAtMillis = 1_000;
-        const long bodyEditMillis = 5_000;
-        const long organizeMillis = 9_000;
-        var created = Fixture.Create(noteCreatedAtMillis: createdAtMillis,
-            inputCreatedAtMillis: createdAtMillis);
-        var store = Store();
-        await store.BeginAsync(_user, created.Request);
-        await UploadAll(store, created);
-        await store.CompleteAsync(_user, created.Request.VersionId);
-
-        var edited = NextVersion(created, bodyEditMillis, 2, "## 研究方法\n\n正文在 T2 被真实修改。");
-        await UploadVersion(store, edited);
-
-        // 只整理：正文与 revision 不变，材料版本受理时间更晚。
-        var organizeOnly = NextVersion(edited, organizeMillis, 2, "## 研究方法\n\n正文在 T2 被真实修改。");
-        var afterOrganize = await UploadVersion(store, organizeOnly);
-
-        Assert.Equal(bodyEditMillis, afterOrganize.LastModifiedAt.ToUnixTimeMilliseconds());
-        Assert.Equal(createdAtMillis, afterOrganize.CreatedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(bodySaveMillis, afterEdit.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(bodySaveMillis, afterRepackage.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(createdAtMillis, afterRepackage.CreatedAt.ToUnixTimeMilliseconds());
     }
 
     [Fact]
     public async Task RepackageCarryingTheSameBodySaveClockKeepsTheLastEdit()
     {
-        // A02 L19–20、L106–108：同一份正文与材料重新组包并赋予更晚包根，
-        // 列表最后编辑仍取正文保存时钟，不得推进到组包或受理时间。
+        // 同内容重包另带一个过期的候选值（4000），读回必须继承可信的 5000，而不是盲信当前候选。
         const long createdAtMillis = 1_000;
         const long bodySaveMillis = 5_000;
-        const long repackageMillis = 9_000;
+        const long bodyRootMillis = 6_000;
+        const long staleCandidate = 4_000;
+        const long repackageRootMillis = 9_000;
         var noteId = Guid.NewGuid();
+        var blockId = Guid.NewGuid().ToString("D");
         var store = Store();
         var created = BuildVersion(noteId, Guid.NewGuid(), null, createdAtMillis, createdAtMillis, 1,
-            "## 研究方法\n\n初稿。", createdAtMillis);
+            "## 研究方法\n\n初稿。", createdAtMillis, markdownBlockId: blockId);
         await UploadVersion(store, created);
-        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodySaveMillis,
-            createdAtMillis, 2, "## 研究方法\n\n正文保存于 T2。", bodySaveMillis);
+        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodyRootMillis,
+            createdAtMillis, 2, "## 研究方法\n\n正文保存于 T2。", bodySaveMillis, markdownBlockId: blockId);
         var afterEdit = await UploadVersion(store, edited);
-        var repackaged = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId, repackageMillis,
-            createdAtMillis, 2, "## 研究方法\n\n正文保存于 T2。", bodySaveMillis);
+        var repackaged = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId, repackageRootMillis,
+            createdAtMillis, 2, "## 研究方法\n\n正文保存于 T2。", staleCandidate, markdownBlockId: blockId);
         var afterRepackage = await UploadVersion(store, repackaged);
 
-        Assert.Equal(bodySaveMillis, afterEdit.LastModifiedAt.ToUnixTimeMilliseconds());
-        Assert.Equal(bodySaveMillis, afterRepackage.LastModifiedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(bodySaveMillis, afterEdit.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(bodySaveMillis, afterRepackage.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
         Assert.Equal(createdAtMillis, afterRepackage.CreatedAt.ToUnixTimeMilliseconds());
     }
 
     [Fact]
     public async Task RepackageWithoutAClockKeepsTheLastTrustedBodySave()
     {
-        // 旧写入端重新组包时省略编辑时钟，正文与材料身份未变：
-        // 读回保留上一次可信的正文保存时间，而不是新包根。
+        // 旧写入端重新组包时省略编辑时钟，块与材料身份不变：继承前版的 5000，不取包根。
         const long createdAtMillis = 1_000;
         const long bodySaveMillis = 5_000;
-        const long repackageMillis = 9_000;
+        const long bodyRootMillis = 6_000;
+        const long repackageRootMillis = 9_000;
         var noteId = Guid.NewGuid();
+        var blockId = Guid.NewGuid().ToString("D");
         var store = Store();
         var created = BuildVersion(noteId, Guid.NewGuid(), null, createdAtMillis, createdAtMillis, 1,
-            "## 研究方法\n\n初稿。", createdAtMillis);
+            "## 研究方法\n\n初稿。", createdAtMillis, markdownBlockId: blockId);
         await UploadVersion(store, created);
-        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodySaveMillis,
-            createdAtMillis, 2, "## 研究方法\n\n正文保存于 T2。", bodySaveMillis);
+        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodyRootMillis,
+            createdAtMillis, 2, "## 研究方法\n\n正文保存于 T2。", bodySaveMillis, markdownBlockId: blockId);
         await UploadVersion(store, edited);
-        var repackaged = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId, repackageMillis,
-            createdAtMillis, 2, "## 研究方法\n\n正文保存于 T2。", null, stripClock: true);
+        var repackaged = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId, repackageRootMillis,
+            createdAtMillis, 2, "## 研究方法\n\n正文保存于 T2。", null, stripClock: true,
+            markdownBlockId: blockId);
         var afterRepackage = await UploadVersion(store, repackaged);
 
-        Assert.Equal(bodySaveMillis, afterRepackage.LastModifiedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(bodySaveMillis, afterRepackage.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
         Assert.Equal(createdAtMillis, afterRepackage.CreatedAt.ToUnixTimeMilliseconds());
     }
 
     [Fact]
-    public async Task FirstPhotoSavedToTheNoteAdvancesTheLastEditToItsSaveClock()
+    public async Task OldClientRealEditWithoutATrustedClockReadsBackUnknown()
     {
-        // e139：把第一张照片保存到本篇材料列表属于内容保存，最后编辑取当次保存时间；
-        // 之后更晚的组包、上传受理不得覆盖该值。
+        // 旧端真的改了正文却仍带上一版候选：候选不属于这次保存，且内容已变，编辑时间应为未知。
+        const long createdAtMillis = 1_000;
+        const long bodySaveMillis = 5_000;
+        const long bodyRootMillis = 6_000;
+        const long staleCandidate = 3_000;
+        const long editRootMillis = 9_000;
+        var noteId = Guid.NewGuid();
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var created = BuildVersion(noteId, Guid.NewGuid(), null, createdAtMillis, createdAtMillis, 1,
+            "## 研究方法\n\n初稿。", createdAtMillis, markdownBlockId: blockId);
+        await UploadVersion(store, created);
+        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodyRootMillis,
+            createdAtMillis, 2, "## 研究方法\n\n正文保存于 T2。", bodySaveMillis, markdownBlockId: blockId);
+        await UploadVersion(store, edited);
+        var changedAgain = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId, editRootMillis,
+            createdAtMillis, 3, "## 研究方法\n\n旧端在别处又改了正文。", staleCandidate,
+            markdownBlockId: blockId);
+        var row = await UploadVersion(store, changedAgain);
+
+        Assert.Null(row.LastModifiedAt);
+        Assert.Equal(createdAtMillis, row.CreatedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(editRootMillis, changedAgain.RootMillis);
+    }
+
+    [Fact]
+    public async Task FirstUploadWithATrustedClockKeepsItAndWithoutOneIsUnknown()
+    {
+        // 服务端第一次受理该篇时，可能已经离线编辑多次：
+        // 带可信内容保存时钟的首传取该值；旧形状缺值则未知，创建时间只参与排序。
+        const long createdMillis = 1_000;
+        const long offlineEditMillis = 4_000;
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var knownNote = Guid.NewGuid();
+        var known = BuildVersion(knownNote, Guid.NewGuid(), null, createdMillis + 500, createdMillis, 2,
+            "## 研究方法\n\n离线编辑两次后的正文。", offlineEditMillis, markdownBlockId: blockId);
+        var knownRow = await UploadVersion(store, known);
+        var legacyNote = Guid.NewGuid();
+        var legacy = BuildVersion(legacyNote, Guid.NewGuid(), null, createdMillis + 900, createdMillis, 2,
+            "## 研究方法\n\n只有创建时间的旧稿。", null, stripClock: true, markdownBlockId: Guid.NewGuid().ToString("D"));
+        var legacyRow = await UploadVersion(store, legacy);
+
+        Assert.Equal(offlineEditMillis, knownRow.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(createdMillis, knownRow.CreatedAt.ToUnixTimeMilliseconds());
+        Assert.Null(legacyRow.LastModifiedAt);
+        Assert.Equal(createdMillis, legacyRow.CreatedAt.ToUnixTimeMilliseconds());
+    }
+
+    [Fact]
+    public async Task FirstCreateFromThisServerUsesItsCreationAsTheContentSaveClock()
+    {
+        // 明确由本服务新建（revision 0、无候选）的笔记，创建时刻就是内容保存时刻。
+        const long createdMillis = 1_000;
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var created = BuildVersion(Guid.NewGuid(), Guid.NewGuid(), null, createdMillis + 250,
+            createdMillis, 0, "## 研究方法\n\n新建内容。", null, stripClock: true,
+            markdownBlockId: blockId);
+        var row = await UploadVersion(store, created);
+
+        Assert.Equal(createdMillis, row.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(createdMillis, row.CreatedAt.ToUnixTimeMilliseconds());
+    }
+
+    [Fact]
+    public async Task FirstPhotoCardInsertedIntoTheBodyAdvancesTheLastEditToItsSaveClock()
+    {
+        // 正文插入照片卡片属内容保存：正文块与文本保持不变，新增照片块与文件，最后编辑取 8000。
         const long createdMillis = 1_000;
         const long bodySaveMillis = 5_000;
+        const long bodyRootMillis = 6_000;
         const long photoSaveMillis = 8_000;
-        const long repackageMillis = 9_000;
+        const long photoRootMillis = 9_000;
         var noteId = Guid.NewGuid();
+        var blockId = Guid.NewGuid().ToString("D");
         var store = Store();
-        var created = BuildVersion(noteId, Guid.NewGuid(), null, createdMillis, createdMillis, 1,
-            "## 研究方法\n\n初稿。", createdMillis);
+        var created = BuildVersion(noteId, Guid.NewGuid(), null, createdMillis, createdMillis, 0,
+            "## 研究方法\n\n初稿。", createdMillis, stripClock: true, markdownBlockId: blockId);
         await UploadVersion(store, created);
-        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodySaveMillis,
-            createdMillis, 2, "## 研究方法\n\n正文保存于 T2。", bodySaveMillis);
+        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodyRootMillis,
+            createdMillis, 1, "## 研究方法\n\n正文保存于 T2。", bodySaveMillis, markdownBlockId: blockId);
         await UploadVersion(store, edited);
         var photoBlock = Guid.NewGuid();
         var photoAsset = Guid.NewGuid();
-        var withPhoto = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId, repackageMillis,
-            createdMillis, 3, "## 研究方法\n\n正文保存于 T2。", photoSaveMillis,
-            photo: (photoBlock, photoAsset, PhotoBytes()));
+        var withPhoto = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId, photoRootMillis,
+            createdMillis, 2, "## 研究方法\n\n正文保存于 T2。", photoSaveMillis,
+            photo: (photoBlock, photoAsset, PhotoBytes()), markdownBlockId: blockId);
         var afterPhoto = await UploadVersion(store, withPhoto);
 
-        Assert.Equal(photoSaveMillis, afterPhoto.LastModifiedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(photoSaveMillis, afterPhoto.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
         Assert.Equal(createdMillis, afterPhoto.CreatedAt.ToUnixTimeMilliseconds());
         Assert.Equal(edited.Content.Count + 1, withPhoto.Content.Count);
-        Assert.Equal(0, NoteMaterialUploadStore.ReadMetadata(created.Request.InputJson)
-            .Audio.RecordingCount);
         Assert.Equal(0, afterPhoto.Audio.RecordingCount);
+    }
+
+    [Fact]
+    public async Task FirstRecordingSavedToTheNoteAdvancesTheLastEditToItsSaveClockThenLaterRetriesKeepIt()
+    {
+        // 首次把一段新录音保存到本篇材料列表（正文与正文块身份不变），推进到 8000；
+        // 同一冻结版本随后再补传一次，保持 8000。
+        const long createdMillis = 1_000;
+        const long bodySaveMillis = 5_000;
+        const long bodyRootMillis = 6_000;
+        const long recordingSaveMillis = 8_000;
+        const long recordingRootMillis = 9_000;
+        var noteId = Guid.NewGuid();
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var created = BuildVersion(noteId, Guid.NewGuid(), null, createdMillis, createdMillis, 0,
+            "## 研究方法\n\n初稿。", createdMillis, stripClock: true, markdownBlockId: blockId);
+        await UploadVersion(store, created);
+        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodyRootMillis,
+            createdMillis, 1, "## 研究方法\n\n正文保存于 T2。", bodySaveMillis, markdownBlockId: blockId);
+        await UploadVersion(store, edited);
+        var withRecording = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId,
+            recordingRootMillis, createdMillis, 2, "## 研究方法\n\n正文保存于 T2。",
+            recordingSaveMillis, recording: (Guid.NewGuid(), 16_000), markdownBlockId: blockId);
+        var afterRecording = await UploadVersion(store, withRecording);
+
+        Assert.Equal(recordingSaveMillis, afterRecording.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(createdMillis, afterRecording.CreatedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(1, afterRecording.Audio.RecordingCount);
+        Assert.Equal(16_000, afterRecording.Audio.TotalSamples);
+
+        // 同一冻结版本再行 Begin → 分片 → Complete（补传），时钟与版本身份都不变。
+        await store.BeginAsync(_user, withRecording.Request);
+        await UploadAll(store, withRecording);
+        var repeated = await store.CompleteAsync(_user, withRecording.Request.VersionId);
+        var rows = await ListRows(store);
+        var row = Assert.Single(rows.Items);
+        Assert.Equal(withRecording.Request.VersionId, repeated.VersionId);
+        Assert.True(repeated.IsCurrent);
+        Assert.Equal(recordingSaveMillis, row.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(1, row.Audio.RecordingCount);
     }
 
     [Fact]
     public async Task RedownloadingTheSameFrozenVersionKeepsTheContentSaveClock()
     {
-        // 同一冻结版本的补传、重新完成不得改变最后编辑时间与创建时间。
+        // 已发布版本的重复完成：同一版本、同一输入摘要，读回仍取 8000。
         const long createdMillis = 1_000;
-        const long photoSaveMillis = 8_000;
-        const long repackageMillis = 9_000;
+        const long recordingSaveMillis = 8_000;
+        const long recordingRootMillis = 9_000;
         var noteId = Guid.NewGuid();
+        var blockId = Guid.NewGuid().ToString("D");
         var store = Store();
-        var created = BuildVersion(noteId, Guid.NewGuid(), null, createdMillis, createdMillis, 1,
-            "## 研究方法\n\n初稿。", createdMillis);
-        await UploadVersion(store, created);
-        var photoBlock = Guid.NewGuid();
-        var photoAsset = Guid.NewGuid();
-        var withPhoto = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, repackageMillis,
-            createdMillis, 2, "## 研究方法\n\n正文保存于 T2。", photoSaveMillis,
-            photo: (photoBlock, photoAsset, PhotoBytes()));
-        var afterPhoto = await UploadVersion(store, withPhoto);
+        var withRecording = BuildVersion(noteId, Guid.NewGuid(), null, recordingRootMillis, createdMillis, 0,
+            "## 研究方法\n\n初稿。", recordingSaveMillis, recording: (Guid.NewGuid(), 16_000),
+            markdownBlockId: blockId);
+        var published = await UploadVersion(store, withRecording);
+        var frozenInput = withRecording.Request.InputJson;
+        var frozenVersion = withRecording.Request.VersionId;
 
-        await store.BeginAsync(_user, withPhoto.Request);
-        await UploadAll(store, withPhoto);
-        await store.CompleteAsync(_user, withPhoto.Request.VersionId);
-        var page = await ListRows(store);
+        await store.BeginAsync(_user, withRecording.Request);
+        await UploadAll(store, withRecording);
+        var repeated = await store.CompleteAsync(_user, withRecording.Request.VersionId);
+        var rows = await ListRows(store);
 
-        Assert.Equal(1, page.Total);
-        var row = Assert.Single(page.Items);
-        Assert.Equal(photoSaveMillis, row.LastModifiedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(frozenVersion, repeated.VersionId);
+        Assert.Equal(frozenInput, (await store.GetAsync(_user, frozenVersion)).InputJson);
+        Assert.True(repeated.IsCurrent);
+        Assert.Equal(recordingSaveMillis, published.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(1, rows.Total);
+        var row = Assert.Single(rows.Items);
+        Assert.Equal(recordingSaveMillis, row.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
         Assert.Equal(createdMillis, row.CreatedAt.ToUnixTimeMilliseconds());
-        Assert.Equal(afterPhoto.Audio.RecordingCount, row.Audio.RecordingCount);
     }
 
     [Fact]
-    public async Task FirstRecordingSavedToTheNoteAdvancesTheLastEditToItsSaveClock()
+    public async Task DelayedFirstUploadOfAFrozenDraftKeepsItsContentSaveClock()
     {
-        // 同一场景的第二段：首次把一段新录音保存到本篇材料列表，推进到最后编辑保存时间。
+        // 冻结稿先在 T1 组装，稍后在 T2 才第一次上传与受理；编辑时间仍是内容保存的 T1，
+        // 受理时刻只记录在版本身份上。
         const long createdMillis = 1_000;
-        const long bodySaveMillis = 5_000;
-        const long recordingSaveMillis = 8_000;
-        const long repackageMillis = 9_000;
-        var noteId = Guid.NewGuid();
+        const long contentSaveMillis = 4_000;
+        const long rootMillis = 7_000;
+        var blockId = Guid.NewGuid().ToString("D");
         var store = Store();
-        var created = BuildVersion(noteId, Guid.NewGuid(), null, createdMillis, createdMillis, 1,
-            "## 研究方法\n\n初稿。", createdMillis);
-        await UploadVersion(store, created);
-        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodySaveMillis,
-            createdMillis, 2, "## 研究方法\n\n正文保存于 T2。", bodySaveMillis);
-        await UploadVersion(store, edited);
-        var withRecording = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId,
-            repackageMillis, createdMillis, 3, "## 研究方法\n\n正文保存于 T2。",
-            recordingSaveMillis, recording: (Guid.NewGuid(), 16_000));
-        var afterRecording = await UploadVersion(store, withRecording);
+        var draft = BuildVersion(Guid.NewGuid(), Guid.NewGuid(), null, rootMillis, createdMillis, 2,
+            "## 研究方法\n\n离线保存于 T1 的正文。", contentSaveMillis, markdownBlockId: blockId);
+        var row = await UploadVersion(store, draft);
+        var upload = (await store.GetAsync(_user, draft.Request.VersionId)).Upload;
 
-        Assert.Equal(recordingSaveMillis, afterRecording.LastModifiedAt.ToUnixTimeMilliseconds());
-        Assert.Equal(createdMillis, afterRecording.CreatedAt.ToUnixTimeMilliseconds());
-        Assert.Equal(1, afterRecording.Audio.RecordingCount);
-        Assert.Equal(16_000, afterRecording.Audio.TotalSamples);
+        Assert.Equal(contentSaveMillis, row.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(rootMillis, draft.RootMillis);
+        Assert.NotEqual(rootMillis, upload.CreatedAt.ToUnixTimeMilliseconds());
+    }
+
+    [Fact]
+    public async Task ResumingAPartialUploadKeepsTheContentSaveClock()
+    {
+        // 首次只传部分分片，重开存储后从同一任务续传剩余分片，编辑时间保持内容保存的 T1。
+        const long createdMillis = 1_000;
+        const long contentSaveMillis = 4_000;
+        const long rootMillis = 9_000;
+        var blockId = Guid.NewGuid().ToString("D");
+        var draft = BuildVersion(Guid.NewGuid(), Guid.NewGuid(), null, rootMillis, createdMillis, 1,
+            "## 研究方法\n\n分段续传的正文。", contentSaveMillis, markdownBlockId: blockId);
+        var store = Store();
+        await store.BeginAsync(_user, draft.Request);
+        await UploadPart(store, draft, 0, 0);
+        var reopened = Store();
+        var resumed = await reopened.BeginAsync(_user, draft.Request);
+        Assert.Equal(new[] { 0 }, resumed.Files[0].UploadedParts);
+        for (var file = 0; file < draft.Content.Count; file++)
+            for (var part = 0; part < (draft.Content[file].Length + NoteMaterialUploadOptions.PartSizeBytes - 1) /
+                 NoteMaterialUploadOptions.PartSizeBytes; part++)
+                if (file != 0 || part != 0)
+                    await UploadPart(reopened, draft, file, part);
+        await reopened.CompleteAsync(_user, draft.Request.VersionId);
+        var rows = await ListRows(reopened);
+
+        var row = Assert.Single(rows.Items);
+        Assert.Equal(contentSaveMillis, row.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(createdMillis, row.CreatedAt.ToUnixTimeMilliseconds());
+    }
+
+    [Fact]
+    public async Task LegacyLedgerCacheIsMigratedAndRecomputedUnderTheTrustedClockRules()
+    {
+        // 存量 v1 缓存把包根写成 lastModifiedAt；升级后必须失效并重算，
+        // 有可信时钟的记录得到该值，纯旧形状记录读回未知。
+        const long createdMillis = 1_000;
+        const long contentSaveMillis = 4_000;
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var known = BuildVersion(Guid.NewGuid(), Guid.NewGuid(), null, 7_000, createdMillis, 1,
+            "## 研究方法\n\n有可信保存时钟。", contentSaveMillis, markdownBlockId: blockId);
+        await UploadVersion(store, known);
+        var legacy = BuildVersion(Guid.NewGuid(), Guid.NewGuid(), null, 9_000, createdMillis, 1,
+            "## 研究方法\n\n旧形状没有时钟。", null, stripClock: true,
+            markdownBlockId: Guid.NewGuid().ToString("D"));
+        await UploadVersion(store, legacy);
+
+        var ledgerPath = Path.Combine(_root, _user.ToString("D"), "ledger.json");
+        var ledger = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
+        Assert.Equal(2, ledger["schemaVersion"]!.GetValue<int>());
+        foreach (var property in ledger["versions"]!.AsObject())
+        {
+            var version = property.Value!.AsObject();
+            // v1 的旧缓存形状：包根被当成编辑时间，且没有内容时钟相关字段。
+            version["lastModifiedAt"] = "2026-12-01T00:00:00+00:00";
+            version.AsObject().Remove("contentSavedAtMillis");
+            version.AsObject().Remove("contentFingerprint");
+            version.AsObject().Remove("contentClockResolved");
+        }
+        ledger["schemaVersion"] = 1;
+        await File.WriteAllTextAsync(ledgerPath, ledger.ToJsonString());
+
+        var rows = await ListRows(store);
+        var knownRow = rows.Items.Single(item => item.NoteId == known.Request.NoteId);
+        var legacyRow = rows.Items.Single(item => item.NoteId == legacy.Request.NoteId);
+        Assert.Equal(contentSaveMillis, knownRow.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Null(legacyRow.LastModifiedAt);
+        Assert.Equal(2, (JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!)["schemaVersion"]!.GetValue<int>());
     }
 
     [Fact]
     public async Task ListOrdersThreeNotesByTrustedEditTimeAndUsesCreationForUnknown()
     {
-        // 同账户三篇：甲一 9-1 建、9-18 改；甲二 9-14 建、编辑未知；甲三 9-5 建、9-12 改、9-20 仅补传同版本。
-        // 最近编辑应为甲一、甲二、甲三（甲二以创建时间参与比较），而不是被 9-20 包根推前的甲三。
+        // 同账户三篇：甲一 9-1 建、9-18 改；甲二 9-14 建、编辑未知；甲三 9-5 建、9-12 改、9-20 仅补传同内容。
+        // 最近编辑应为甲一、甲二、甲三（甲二以创建时间参与比较）；最近创建为甲二、甲三、甲一。
         var first = Sep(1);
         var second = Sep(5);
         var third = Sep(12);
@@ -439,34 +593,42 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         var jiaYi = Guid.NewGuid();
         var jiaEr = Guid.NewGuid();
         var jiaSan = Guid.NewGuid();
+        var blockYi = Guid.NewGuid().ToString("D");
+        var blocksan = Guid.NewGuid().ToString("D");
         var store = Store();
-        var one = BuildVersion(jiaYi, Guid.NewGuid(), null, first, first, 1,
-            "甲一 初稿。", first);
+        var one = BuildVersion(jiaYi, Guid.NewGuid(), null, first + 60, first, 0,
+            "甲一 初稿。", first, stripClock: true, markdownBlockId: blockYi);
         await UploadVersion(store, one);
-        var oneEdited = BuildVersion(jiaYi, Guid.NewGuid(), one.Request.VersionId, fifth, first, 2,
-            "甲一 正文编辑。", fifth);
+        var oneEdited = BuildVersion(jiaYi, Guid.NewGuid(), one.Request.VersionId, first + 600, first, 1,
+            "甲一 正文编辑。", fifth, markdownBlockId: blockYi);
         await UploadVersion(store, oneEdited);
-        var two = BuildVersion(jiaEr, Guid.NewGuid(), null, fourth, fourth, 1,
-            "甲二 只有创建版本。", null, stripClock: true);
+        var two = BuildVersion(jiaEr, Guid.NewGuid(), null, fourth + 60, fourth, 2,
+            "甲二 只有创建版本。", null, stripClock: true, markdownBlockId: Guid.NewGuid().ToString("D"));
         await UploadVersion(store, two);
-        var three = BuildVersion(jiaSan, Guid.NewGuid(), null, second, second, 1,
-            "甲三 初稿。", second);
+        var three = BuildVersion(jiaSan, Guid.NewGuid(), null, second + 60, second, 0,
+            "甲三 初稿。", second, stripClock: true, markdownBlockId: blocksan);
         await UploadVersion(store, three);
-        var threeEdited = BuildVersion(jiaSan, Guid.NewGuid(), three.Request.VersionId, third, second, 2,
-            "甲三 正文编辑。", third);
+        var threeEdited = BuildVersion(jiaSan, Guid.NewGuid(), three.Request.VersionId, second + 600, second, 1,
+            "甲三 正文编辑。", third, markdownBlockId: blocksan);
         await UploadVersion(store, threeEdited);
         var threeRepackage = BuildVersion(jiaSan, Guid.NewGuid(), threeEdited.Request.VersionId, sixth,
-            second, 2, "甲三 正文编辑。", third);
+            second, 1, "甲三 正文编辑。", third, markdownBlockId: blocksan);
         await UploadVersion(store, threeRepackage);
 
-        var pageOne = await ListRows(store, 0, 2);
-        var pageTwo = await ListRows(store, 2, 2);
-        Assert.Equal(3, pageOne.Total);
-        Assert.Equal(new[] { jiaYi, jiaEr }, pageOne.Items.Select(item => item.NoteId));
-        Assert.Equal(new[] { jiaSan }, pageTwo.Items.Select(item => item.NoteId));
-        Assert.Equal(fifth, pageOne.Items[0].LastModifiedAt.ToUnixTimeMilliseconds());
-        Assert.Equal(fourth, pageOne.Items[1].LastModifiedAt.ToUnixTimeMilliseconds());
-        Assert.Equal(third, pageTwo.Items[0].LastModifiedAt.ToUnixTimeMilliseconds());
+        var editedPageOne = await ListRows(store, 0, 2, NativeNoteSort.RecentEdited);
+        var editedPageTwo = await ListRows(store, 2, 2, NativeNoteSort.RecentEdited);
+        var createdPageOne = await ListRows(store, 0, 2, NativeNoteSort.RecentCreated);
+        var createdPageTwo = await ListRows(store, 2, 2, NativeNoteSort.RecentCreated);
+
+        Assert.Equal(3, editedPageOne.Total);
+        Assert.Equal(new[] { jiaYi, jiaEr }, editedPageOne.Items.Select(item => item.NoteId));
+        Assert.Equal(new[] { jiaSan }, editedPageTwo.Items.Select(item => item.NoteId));
+        Assert.Equal(new[] { jiaEr, jiaSan }, createdPageOne.Items.Select(item => item.NoteId));
+        Assert.Equal(new[] { jiaYi }, createdPageTwo.Items.Select(item => item.NoteId));
+        Assert.Equal(fifth, editedPageOne.Items[0].LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Null(editedPageOne.Items[1].LastModifiedAt);
+        Assert.Equal(fourth, editedPageOne.Items[1].CreatedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(third, editedPageTwo.Items[0].LastModifiedAt!.Value.ToUnixTimeMilliseconds());
     }
 
     [Fact]
@@ -1418,11 +1580,12 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     private static Fixture BuildVersion(Guid noteId, Guid versionId, Guid? baseVersionId,
         long rootMillis, long noteCreatedMillis, int revision, string text,
         long? contentSaveMillis, (Guid BlockId, Guid AssetId, byte[] Bytes)? photo = null,
-        (Guid RecordingId, int Samples)? recording = null, bool stripClock = false)
+        (Guid RecordingId, int Samples)? recording = null, bool stripClock = false,
+        string? markdownBlockId = null)
     {
         var blocks = new List<object>
         {
-            new { id = Guid.NewGuid().ToString("D"), kind = "markdown", text }
+            new { id = markdownBlockId ?? Guid.NewGuid().ToString("D"), kind = "markdown", text }
         };
         var materials = new List<(string Path, string Kind, byte[] Bytes, string? BlockId)>();
         if (photo is { } picture)
@@ -1504,7 +1667,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             schemaVersion = 1, versionId = versionId.ToString("D"), noteId = noteId.ToString("D"),
             revision, inputSha256 = Hash(Encoding.UTF8.GetBytes(contentJson)), files
         }, Json);
-        return new(new(versionId, noteId, baseVersionId, contentJson, manifestJson, true), content);
+        return new(new(versionId, noteId, baseVersionId, contentJson, manifestJson, true), content,
+            rootMillis, markdownBlockId);
     }
 
     private static byte[] WavBytes(int samples)
@@ -1539,6 +1703,10 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     private async Task<NoteMaterialUploadStore.NativeNoteListPage> ListRows(
         NoteMaterialUploadStore store, int offset = 0, int limit = 20) =>
         await store.ListForProcessingAsync(_user, offset, limit);
+
+    private async Task<NoteMaterialUploadStore.NativeNoteListPage> ListRows(
+        NoteMaterialUploadStore store, int offset, int limit, NativeNoteSort sort) =>
+        await store.ListForProcessingAsync(_user, offset, limit, sort);
 
     private static void AssertWav(byte[] bytes, int samples)
     {
@@ -1631,7 +1799,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
-    internal sealed record Fixture(BeginNoteMaterialUploadRequest Request, List<byte[]> Content)
+    internal sealed record Fixture(BeginNoteMaterialUploadRequest Request, List<byte[]> Content,
+        long RootMillis = 0, string? MarkdownBlockId = null)
     {
         internal static Fixture Create(int audioSamples = 160, Guid? noteId = null, Guid? baseId = null,
             byte[]? audio = null, string? audioFormat = null, bool includeFormat = true,

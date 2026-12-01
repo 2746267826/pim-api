@@ -207,8 +207,10 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   }, [editorDirty])
 
   const sources = useInfiniteQuery({
-    queryKey: ['native-notes', ownerId, serverBinding, 'notes'],
-    queryFn: ({ pageParam, signal }) => requestApi.notes(pageParam, 50, signal),
+    // 服务端按所选顺序在整组笔记上排好后分页；切换排序必须重新取页，不能只重排已加载集合。
+    queryKey: ['native-notes', ownerId, serverBinding, 'notes', order],
+    queryFn: ({ pageParam, signal }) =>
+      requestApi.notes(pageParam, 50, order === 'created' ? 'recent_created' : 'recent_edited', signal),
     initialPageParam: 0,
     getNextPageParam: (last) =>
       last.offset + last.items.length < last.total ? last.offset + last.items.length : undefined,

@@ -213,24 +213,27 @@ public static class SearchEndpoints
 
     private static string BuildSortKey(SearchResult item, SearchSort sort)
     {
+        // e139: an unknown edit time is written as a literal `none`, never as MinValue, so the
+        // key names the value that was actually compared and unknown never reads as a timestamp.
         var primary = sort switch
         {
             SearchSort.RecentEdited => string.Join('|',
-                (item.UpdatedAt ?? DateTimeOffset.MinValue).ToString("O", CultureInfo.InvariantCulture),
-                (item.CreatedAt ?? DateTimeOffset.MinValue).ToString("O", CultureInfo.InvariantCulture)),
+                OptionTime(item.UpdatedAt ?? item.CreatedAt),
+                OptionTime(item.CreatedAt)),
             SearchSort.RecentCreated => string.Join('|',
-                (item.CreatedAt ?? DateTimeOffset.MinValue).ToString("O", CultureInfo.InvariantCulture),
-                (item.UpdatedAt ?? DateTimeOffset.MinValue).ToString("O", CultureInfo.InvariantCulture)),
+                OptionTime(item.CreatedAt),
+                OptionTime(item.UpdatedAt)),
             _ => string.Join('|',
                 item.Score.ToString("R", CultureInfo.InvariantCulture),
-                (item.UpdatedAt ?? item.CreatedAt ?? DateTimeOffset.MinValue)
-                    .ToString("O", CultureInfo.InvariantCulture),
-                (item.CreatedAt ?? DateTimeOffset.MinValue)
-                    .ToString("O", CultureInfo.InvariantCulture))
+                OptionTime(item.UpdatedAt ?? item.CreatedAt),
+                OptionTime(item.CreatedAt))
         };
         return string.Join('|', primary, item.Domain, item.Type, item.Id,
             item.EventOccurrence?.RecurrenceId ?? string.Empty);
     }
+
+    private static string OptionTime(DateTimeOffset? value) =>
+        value is { } stamp ? stamp.ToString("O", CultureInfo.InvariantCulture) : "none";
 
     private static int ParsePage(int? page)
     {

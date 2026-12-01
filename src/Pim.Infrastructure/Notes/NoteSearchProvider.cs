@@ -56,8 +56,12 @@ public sealed class NoteSearchProvider(
             if (!match.Matches) continue;
 
             var title = fields.First(field => field.Name == "title").Text;
-            var updatedAt = Max(source.CreatedAt,
-                snapshot?.UpdatedAt ?? DateTimeOffset.MinValue);
+            // e139: the note's edit time is the trusted content save clock only. Accept time,
+            // derived snapshot time and package roots must never stand in for it; when unknown
+            // the field stays null so clients can show "编辑时间未知" and sort by creation time.
+            var updatedAt = source.ContentSavedAtMillis is { } millis
+                ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
+                : (DateTimeOffset?)null;
             var createdAt = ReadCreatedAt(source.InputJson) ?? source.CreatedAt;
             matches.Add(new SearchResult(
                 "notes",
@@ -310,9 +314,6 @@ public sealed class NoteSearchProvider(
             return null;
         }
     }
-
-    private static DateTimeOffset Max(DateTimeOffset left, DateTimeOffset right) =>
-        left >= right ? left : right;
 
     private sealed record SearchField(
         string Name,
