@@ -6,6 +6,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Pim.Core.Common;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Notes;
@@ -568,13 +569,21 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         Assert.Equal("Uploaded", currentAfter.Data.Phase);
         Assert.All(currentAfter.Data.Conflicts, conflict => Assert.False(conflict.Readable));
 
-        Assert.Equal(HttpStatusCode.Conflict,
-            (await firstSession.GetAsync($"{Root}/versions/{missingCandidate.Request.VersionId}/bundle")).StatusCode);
-        Assert.Equal(HttpStatusCode.BadRequest,
-            (await firstSession.GetAsync($"{Root}/versions/{corruptCandidate.Request.VersionId}/bundle")).StatusCode);
+        using var missingBundle = await firstSession.GetAsync(
+            $"{Root}/versions/{missingCandidate.Request.VersionId}/bundle");
+        Assert.Equal(HttpStatusCode.Conflict, missingBundle.StatusCode);
+        Assert.Equal(40901, (await missingBundle.Content.ReadFromJsonAsync<ApiResponse<string>>())!.Code);
+        using var corruptBundle = await firstSession.GetAsync(
+            $"{Root}/versions/{corruptCandidate.Request.VersionId}/bundle");
+        Assert.Equal(HttpStatusCode.BadRequest, corruptBundle.StatusCode);
+        Assert.Equal(40001, (await corruptBundle.Content.ReadFromJsonAsync<ApiResponse<string>>())!.Code);
+        var currentVersion = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialVersionDto>>(
+            $"{Root}/versions/{current.Request.VersionId}");
         using var stillCurrent = await firstSession.GetAsync(
             $"{Root}/versions/{current.Request.VersionId}/bundle");
         Assert.Equal(HttpStatusCode.OK, stillCurrent.StatusCode);
+        await AssertBundleMatchesAsync(stillCurrent, currentVersion!.Data!);
+        AssertNoTemporaryBundleArtifacts();
     }
 
     [Fact]
@@ -629,11 +638,18 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         Assert.True(readableCandidate.Readable);
         Assert.All(readableCandidate.Files, file => Assert.True(file.Complete));
 
-        Assert.Equal(HttpStatusCode.BadRequest,
-            (await firstSession.GetAsync($"{Root}/versions/{current.Request.VersionId}/bundle")).StatusCode);
+        using var damagedCurrentBundle = await firstSession.GetAsync(
+            $"{Root}/versions/{current.Request.VersionId}/bundle");
+        Assert.Equal(HttpStatusCode.BadRequest, damagedCurrentBundle.StatusCode);
+        Assert.Equal(40001,
+            (await damagedCurrentBundle.Content.ReadFromJsonAsync<ApiResponse<string>>())!.Code);
+        var candidateVersion = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialVersionDto>>(
+            $"{Root}/versions/{candidate.Request.VersionId}");
         using var candidateBundle = await firstSession.GetAsync(
             $"{Root}/versions/{candidate.Request.VersionId}/bundle");
         Assert.Equal(HttpStatusCode.OK, candidateBundle.StatusCode);
+        await AssertBundleMatchesAsync(candidateBundle, candidateVersion!.Data!);
+        AssertNoTemporaryBundleArtifacts();
     }
 
     [Fact]
@@ -853,6 +869,13 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
             }
         }
         await store.CompleteAsync(userId, fixture.Request.VersionId);
+    }
+
+    private void AssertNoTemporaryBundleArtifacts()
+    {
+        var root = _factory.Services.GetRequiredService<IOptions<NoteMaterialUploadOptions>>()
+            .Value.StorageRoot;
+        Assert.Empty(Directory.EnumerateFiles(root, "*.tmp", SearchOption.AllDirectories));
     }
 
     private static async Task<string> ReadEntryAsync(ZipArchiveEntry entry)

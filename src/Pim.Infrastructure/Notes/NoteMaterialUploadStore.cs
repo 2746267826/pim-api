@@ -413,19 +413,41 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
 
     public async Task WriteBundleAsync(Guid userId, Guid versionId, Stream output, CancellationToken ct = default)
     {
-        var version = await GetAsync(userId, versionId, ct);
-        if (version.Upload.Phase is not ("Uploaded" or "Conflict"))
+        // Keep the account lock for the whole export. The validation pass and the bytes sent
+        // must refer to the same immutable version, and a purge/delete racing this read must
+        // not be able to remove a part after it was checked but before it was written.
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        await PruneAsync(userId, ledger, ct);
+        var entry = Find(ledger, versionId);
+        if (entry.Phase is not ("Uploaded" or "Conflict"))
             throw Conflict("未完成的材料版本不能导出");
+        var request = await RequestAsync(userId, versionId, ct);
+        var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+
+        // Validate every declared part before writing ZIP metadata or response bytes. Missing
+        // parts must surface as 409 and same-length corruption as 400 through the normal
+        // exception middleware instead of failing after the response has already started.
+        for (var index = 0; index < files.Count; index++)
+            await VerifyFileAsync(userId, versionId, index, files[index], ct);
 
         using var archive = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true, Encoding.UTF8);
-        await WriteMetadataAsync(archive, "material-version.json", version.InputJson, ct);
-        await WriteMetadataAsync(archive, "materials.json", version.ManifestJson, ct);
-        foreach (var file in version.Upload.Files)
+        await WriteMetadataAsync(archive, "material-version.json", request.InputJson, ct);
+        await WriteMetadataAsync(archive, "materials.json", request.ManifestJson, ct);
+        for (var index = 0; index < files.Count; index++)
         {
             ct.ThrowIfCancellationRequested();
-            var entry = archive.CreateEntry(file.Path, CompressionLevel.Optimal);
-            await using var entryStream = entry.Open();
-            await ReadFileAsync(userId, versionId, file.Index, entryStream, ct);
+            var file = files[index];
+            var zipEntry = archive.CreateEntry(file.Path, CompressionLevel.Optimal);
+            await using var entryStream = zipEntry.Open();
+            for (var part = 0; part < PartCount(file); part++)
+            {
+                // Stream directly from the verified part files. The package is never buffered
+                // in memory and no temporary ZIP file is created; CopyToAsync uses bounded
+                // buffers, so large bundles only need one part-sized buffer at a time.
+                await using var partStream = File.OpenRead(PartFile(userId, versionId, index, part));
+                await partStream.CopyToAsync(entryStream, 64 * 1024, ct);
+            }
         }
     }
 
