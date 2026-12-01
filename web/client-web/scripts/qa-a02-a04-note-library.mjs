@@ -34,13 +34,39 @@ const utc = (year, month, day, hour = 0, minute = 0) => Date.UTC(year, month - 1
 const report = {
   boundary:
     '真实构建产物及一次性 PostgreSQL 支持的隔离 API。列表续页与刷新失败、搜索第 2 页失败和旧查询迟到由浏览器路由注入。'
-    + '页间写入、列表游标与搜索续页失效及转写任务走真实隔离 API，转写模型为回环替身。'
+    + '页间写入、列表游标与搜索续页失效、转写与材料处理任务走真实隔离 API；转写与视觉模型为回环替身。'
     + '另有一次 resolve-conflict 请求在路由层暂停，等另一会话真实推进当前版后原样放行，以取得真实 409；其余请求走真实服务。',
   apiBase: API_BASE,
   head: spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim(),
   worktreeDirty: spawnSync('git', ['status', '--porcelain'], { encoding: 'utf8' }).stdout.trim(),
   startedAt: new Date().toISOString(),
   injectedFaults: [],
+  evidenceGaps: {
+    recordingInProgressPauseResume: {
+      status: 'NOT-VERIFIED',
+      reason: '列表音频摘要仅有 recordingCount/totalSamples/sampleRate/totalDurationMilliseconds；'
+        + '完整材料校验只接受 phase=Completed|Interrupted，没有可观察的录音进行中、暂停或续录时钟字段。',
+      observedContract: [
+        'GET /api/v1/native-notes → audio: NativeNoteRecordingSummaryDto',
+        'POST /api/v1/native-notes/asr-tasks → ASR 任务状态（不是录音暂停/续录时钟）',
+      ],
+    },
+    serverSwitchThroughSettingsUi: {
+      status: 'NOT-VERIFIED',
+      reason: '账号隔离用同浏览器替换令牌后重载验证；服务器隔离用现有 pim.apiBase 绑定键与 '
+        + 'pim:api-base-changed 事件验证，未驱动设置页远程连接表单。',
+    },
+    pureWebMaterialOnlyCreation: {
+      status: 'NOT-COVERED',
+      reason: '本轮 Web 验证带 placement=materialOnly 的输入包写入、读回与续写；'
+        + '普通 Web 添加照片入口仍生成 inline，新建 materialOnly 照片的用户入口未覆盖。',
+    },
+    materialModelUpstream: {
+      status: 'LIMITED',
+      reason: '材料识别走真实隔离 API 与回环 fake vision；证明来源身份、卡位和正文保持，'
+        + '不等同于真实视觉模型识别质量。',
+    },
+  },
   steps: [],
   apiLog: [],
   searchRequests: [],
@@ -150,12 +176,50 @@ async function bundleFor(token, versionId) {
   return bundleEvidence(response.bytes)
 }
 
+async function unpackBundle(token, versionId) {
+  const response = await apiBytes(`/api/v1/native-notes/versions/${versionId}/bundle`, token)
+  assert.equal(response.status, 200, `材料包读取失败：${versionId} → ${response.status}`)
+  const entries = unzipSync(new Uint8Array(response.bytes))
+  const readText = (name) => {
+    assert.ok(Object.hasOwn(entries, name), `材料包缺少 ${name}`)
+    return Buffer.from(entries[name]).toString('utf8')
+  }
+  return {
+    names: Object.keys(entries).sort(),
+    has: (name) => Object.hasOwn(entries, name),
+    sha256: (name) => sha256(Buffer.from(entries[name])),
+    readText,
+    document: readText('document.md'),
+  }
+}
+
+/** Deterministic 16 kHz mono 16-bit WAV bytes for the real material manifest. */
+function wavBytes(samples) {
+  const dataLength = samples * 2
+  const buffer = Buffer.alloc(44 + dataLength)
+  buffer.write('RIFF', 0, 'ascii')
+  buffer.writeUInt32LE(36 + dataLength, 4)
+  buffer.write('WAVE', 8, 'ascii')
+  buffer.write('fmt ', 12, 'ascii')
+  buffer.writeUInt32LE(16, 16)
+  buffer.writeUInt16LE(1, 20)
+  buffer.writeUInt16LE(1, 22)
+  buffer.writeUInt32LE(16_000, 24)
+  buffer.writeUInt32LE(32_000, 28)
+  buffer.writeUInt16LE(2, 32)
+  buffer.writeUInt16LE(16, 34)
+  buffer.write('data', 36, 'ascii')
+  buffer.writeUInt32LE(dataLength, 40)
+  return buffer
+}
+
 async function uploadNote(token, {
   noteId, title, body, blocks, summary, overview, tags,
-  createdAtMillis, updatedAtMillis, rootMillis, revision, baseVersionId,
+  createdAtMillis, updatedAtMillis, rootMillis, revision, baseVersionId, recordings,
 }) {
   const versionId = randomUUID()
   const noteBlocks = blocks ?? [{ id: randomUUID(), kind: 'markdown', text: body }]
+  const noteRecordings = recordings ?? []
   const note = {
     schemaVersion: 1,
     id: noteId,
@@ -174,7 +238,7 @@ async function uploadNote(token, {
     id: versionId,
     createdAtMillis: rootMillis,
     note,
-    recordings: [],
+    recordings: noteRecordings,
   })
   const noteRaw = Buffer.from(JSON.stringify(note), 'utf8')
   const markdown = Buffer.from(
@@ -185,6 +249,29 @@ async function uploadNote(token, {
     { path: 'note.json', kind: 'Document', sha256: sha256(noteRaw), sizeBytes: noteRaw.length },
     { path: 'document.md', kind: 'Markdown', sha256: sha256(markdown), sizeBytes: markdown.length },
   ]
+  const bytes = { 'note.json': noteRaw, 'document.md': markdown }
+  for (const recording of noteRecordings) {
+    const recordingRaw = Buffer.from(JSON.stringify(recording), 'utf8')
+    const prefix = `recordings/${recording.id}`
+    const manifestPath = `${prefix}/manifest.json`
+    files.push({
+      path: manifestPath, kind: 'RecordingManifest',
+      sha256: sha256(recordingRaw), sizeBytes: recordingRaw.length,
+      recordingId: recording.id,
+    })
+    bytes[manifestPath] = recordingRaw
+    for (const chunk of recording.chunks) {
+      const raw = wavBytes(chunk.samples)
+      const path = `${prefix}/s${String(chunk.segment).padStart(4, '0')}`
+        + `-c${String(chunk.index).padStart(6, '0')}.wav`
+      files.push({
+        path, kind: 'AudioChunk', sha256: sha256(raw), sizeBytes: raw.length,
+        recordingId: recording.id, segment: chunk.segment,
+        chunkIndex: chunk.index, samples: chunk.samples,
+      })
+      bytes[path] = raw
+    }
+  }
   const begin = await api('POST', '/api/v1/native-notes/versions', {
     token,
     body: {
@@ -205,7 +292,6 @@ async function uploadNote(token, {
   })
   assert.equal(begin.status, 200, `begin 失败 ${begin.status} ${JSON.stringify(begin.body)?.slice(0, 200)}`)
   const upload = dataOf(begin.body)
-  const bytes = { 'note.json': noteRaw, 'document.md': markdown }
   for (const file of upload.files ?? []) {
     const rawBytes = bytes[file.path]
     assert.ok(rawBytes, `未知文件 ${file.path}`)
@@ -475,8 +561,15 @@ writeFileSync(resolve(out, 'notes.json'), JSON.stringify(NOTES, null, 2))
 let browser
 
 async function newContext(token, faults = {}) {
-  const context = await browser.newContext({ viewport: { width: 1440, height: 950 }, serviceWorkers: 'block' })
-  await context.addInitScript(({ access }) => localStorage.setItem('pim.accessToken', access), { access: token })
+  const context = await browser.newContext({
+    viewport: faults.viewport ?? { width: 1440, height: 950 },
+    serviceWorkers: 'block',
+  })
+  await context.addInitScript(({ access }) => {
+    // 账号隔离场景会先写入新令牌，再让本脚本跳过重载时的令牌覆盖。
+    if (localStorage.getItem('pim.qaKeepToken') === '1') return
+    localStorage.setItem('pim.accessToken', access)
+  }, { access: token })
   const list = faults.list
   if (list) {
     await context.route((url) => url.pathname === '/api/v1/native-notes', async (route) => {
@@ -487,6 +580,7 @@ async function newContext(token, faults = {}) {
         await route.fulfill({
           status: 503,
           json: { code: 50301, message: list.message },
+          headers: { 'x-correlation-id': list.correlationId },
         })
         return
       }
@@ -535,7 +629,14 @@ async function newContext(token, faults = {}) {
     const pageNo = Number(url.searchParams.get('page') ?? '1')
     const query = url.searchParams.get('q') ?? ''
     report.searchRequests.push({
-      query, page: pageNo, revision: url.searchParams.get('resultSetRevision'), at: new Date().toISOString(),
+      query,
+      page: pageNo,
+      scope: url.searchParams.get('scope'),
+      match: url.searchParams.get('match'),
+      sort: url.searchParams.get('sort'),
+      noteFields: url.searchParams.get('noteFields'),
+      revision: url.searchParams.get('resultSetRevision'),
+      at: new Date().toISOString(),
     })
     if (faults.failPageTwo?.enabled && pageNo === 2) {
       faults.failPageTwo.hits += 1
@@ -601,6 +702,13 @@ async function newContext(token, faults = {}) {
   return page
 }
 
+async function setPageOffline(page, offline) {
+  await page.context().setOffline(offline)
+  await page.evaluate((value) => {
+    window.dispatchEvent(new Event(value ? 'offline' : 'online'))
+  }, offline)
+}
+
 const labelFor = (page, millis) => page.evaluate((value) => {
   const date = new Date(value)
   const pad = (item) => String(item).padStart(2, '0')
@@ -655,8 +763,70 @@ async function searchPageResponse(page, query, pageNumber, action) {
   return response
 }
 
+async function searchResponseMatching(page, expectation, action) {
+  const [response] = await Promise.all([
+    page.waitForResponse((candidate) => {
+      const url = new URL(candidate.url())
+      if (candidate.request().method() !== 'GET' || url.pathname !== '/api/v1/search') return false
+      if (url.searchParams.get('q') !== expectation.query) return false
+      if (Number(url.searchParams.get('page') ?? '1') !== (expectation.page ?? 1)) return false
+      if (Object.hasOwn(expectation, 'noteFields')
+        && url.searchParams.get('noteFields') !== expectation.noteFields) return false
+      if (expectation.match !== undefined
+        && url.searchParams.get('match') !== expectation.match) return false
+      if (expectation.sort !== undefined
+        && url.searchParams.get('sort') !== expectation.sort) return false
+      return true
+    }, { timeout: 25_000 }),
+    action(),
+  ])
+  return response
+}
+
+const NOTE_FIELD_ORDER = ['title', 'body', 'transcript', 'summary', 'overview', 'tags']
+const NOTE_FIELD_LABELS = {
+  title: '标题',
+  body: '正文',
+  transcript: '转写',
+  summary: '总结',
+  overview: '概览',
+  tags: '标签',
+}
+
+function noteFieldsValue(fields) {
+  return NOTE_FIELD_ORDER.every((field) => fields.includes(field))
+    ? null
+    : NOTE_FIELD_ORDER.filter((field) => fields.includes(field)).join(',')
+}
+
+async function waitForNoteTarget(page, expected) {
+  await page.waitForFunction((status) => {
+    const node = document.querySelector('[data-search-target-status]')
+    return node?.getAttribute('data-search-target-status') === status
+  }, expected, { timeout: 25_000 })
+  const target = page.locator('[data-search-target-status]')
+  return {
+    status: await target.getAttribute('data-search-target-status'),
+    field: await target.getAttribute('data-search-target-field'),
+    text: (await target.innerText()).replace(/\s+/g, ' '),
+  }
+}
+
+async function waitForInViewport(page, locator, timeout = 15_000) {
+  await locator.waitFor({ state: 'visible', timeout })
+  const element = await locator.elementHandle({ timeout })
+  await page.waitForFunction((node) => {
+    const rect = node.getBoundingClientRect()
+    return rect.width > 0 && rect.height > 0
+      && rect.top >= -1 && rect.bottom <= window.innerHeight + 1
+  }, element, { timeout })
+}
+
 async function verifyListRecovery(token, notes) {
-  const trace = { reads: [], failures: [], consoleFailures: [] }
+  const trace = {
+    reads: [], failures: [], consoleFailures: [],
+    correlationId: `corr-list-read-${tag}`,
+  }
   const page = await newContext(token, { list: trace })
   const more = page.getByRole('button', { name: '加载更多笔记', exact: true })
   const retry = page.getByRole('button', { name: '重试更新', exact: true })
@@ -746,6 +916,9 @@ async function verifyListRecovery(token, notes) {
     try {
       const failed = await listResponse(cursor, action)
       assert.equal(failed.status(), 503)
+      assert.equal((await failed.json()).code, 50301, '隔离列表失败应带业务码 50301')
+      assert.equal(await failed.headerValue('x-correlation-id'), trace.correlationId,
+        '隔离列表失败应带关联编号')
       await retry.waitFor({ state: 'visible' })
       assert.equal(await retry.evaluate(node => Boolean(node.closest('[data-note-list-scroller]'))), false,
         '就地重试动作应位于卡片滚动区之外')
@@ -754,7 +927,14 @@ async function verifyListRecovery(token, notes) {
       const requests = trace.reads.slice(from)
       assert.ok(requests.length > 0 && requests.every((request) => request.cursor === cursor),
         '自动重试应保留失败请求的游标')
-      report.injectedFaults.push({ kind: 'list-read-error', message, status: 503, requests })
+      report.injectedFaults.push({
+        kind: 'list-read-error',
+        message,
+        status: 503,
+        code: 50301,
+        correlationId: trace.correlationId,
+        requests,
+      })
     } finally {
       trace.failedCursor = undefined
     }
@@ -927,6 +1107,25 @@ async function verifyTranscriptLocation(page, token) {
   await page.goto(`${base}/search?${params}`, { waitUntil: 'domcontentloaded' })
   const hit = page.locator(`a[data-search-result="note|${source.noteId}|"]`)
   await hit.waitFor({ state: 'visible', timeout: 25_000 })
+  const scope = page.locator('[aria-label="笔记内容范围"]')
+  await scope.waitFor({ state: 'visible', timeout: 10_000 })
+  let selected = [...NOTE_FIELD_ORDER]
+  for (const other of NOTE_FIELD_ORDER.filter((field) => field !== 'transcript')) {
+    selected = selected.filter((field) => field !== other)
+    const response = await searchResponseMatching(
+      page,
+      { query: source.query, noteFields: noteFieldsValue(selected) },
+      () => scope.getByRole('button', { name: NOTE_FIELD_LABELS[other], exact: true }).click(),
+    )
+    assert.equal(response.status(), 200, `转写范围关闭 ${other} 后搜索应成功`)
+  }
+  await page.waitForFunction(() =>
+    new URL(location.href).searchParams.get('noteFields') === 'transcript')
+  assert.equal(new URL(page.url()).searchParams.get('noteFields'), 'transcript',
+    '逐项点击后应只剩转写范围')
+  await hit.waitFor({ state: 'visible', timeout: 25_000 })
+  assert.equal(await hit.locator('[data-search-field]').first().getAttribute('data-search-field'),
+    'transcript', '转写范围结果应只标转写命中')
   const target = new URL(await hit.getAttribute('href'), base)
   assert.equal(target.searchParams.get('field'), 'transcript')
   assert.equal(target.searchParams.get('sourceVersion'), source.versionId)
@@ -965,11 +1164,22 @@ async function verifyTranscriptLocation(page, token) {
   const returned = new URL(page.url())
   for (const [key, value] of params) assert.equal(returned.searchParams.get(key), value)
   assert.equal(await hit.getAttribute('aria-current'), 'true')
+  const restored = await searchResponseMatching(
+    page,
+    { query: source.query, noteFields: null },
+    () => scope.getByRole('button', { name: '全选', exact: true }).click(),
+  )
+  assert.equal(restored.status(), 200, '返回后恢复全选应发出真实搜索')
   const search = page.getByRole('textbox', { name: '全局搜索关键词' })
   await search.fill('梯度')
   await page.getByRole('button', { name: '搜索', exact: true }).click()
   await page.getByText(NOTES.body.title, { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
-  return { source, panelText, returned: returned.pathname + returned.search }
+  return {
+    source,
+    panelText,
+    scopeNoteFields: 'transcript',
+    returned: returned.pathname + returned.search,
+  }
 }
 
 async function verifySearchRecovery(token, notes) {
@@ -1043,6 +1253,1085 @@ async function verifySearchRecovery(token, notes) {
     for (const failure of searchConflict.consoleFailures) {
       if (failure.url !== failedUrl) report.consoleErrors.push(failure.text)
     }
+  }
+}
+
+async function verifyFieldScopes(token) {
+  const terms = {
+    title: `范围标题词${tag}`,
+    body: `范围正文词${tag}`,
+    summary: `范围总结词${tag}`,
+    overview: `范围概览词${tag}`,
+    tags: `范围标签词${tag}`,
+  }
+  const created = utc(2026, 11, 26)
+  const fixture = { noteId: randomUUID(), title: `甲·范围目标 ${terms.title}` }
+  fixture.versionId = await uploadNote(token, {
+    noteId: fixture.noteId,
+    title: fixture.title,
+    body: `只有正文范围：${terms.body}。`,
+    summary: `总结范围：${terms.summary}。`,
+    overview: `概览范围：${terms.overview}。`,
+    tags: [terms.tags],
+    createdAtMillis: created,
+    updatedAtMillis: created,
+    rootMillis: created,
+    revision: 1,
+  })
+  const fillers = []
+  for (let index = 1; index <= 8; index += 1) {
+    const noteId = randomUUID()
+    const saved = created + index * 60_000
+    await uploadNote(token, {
+      noteId,
+      title: `甲·范围填充${index} ${terms.title}`,
+      body: `${terms.body} 填充 ${index}`,
+      summary: `总结：${terms.summary}`,
+      overview: `概览：${terms.overview}`,
+      tags: [terms.tags],
+      createdAtMillis: saved,
+      updatedAtMillis: saved,
+      rootMillis: saved,
+      revision: 1,
+    })
+    fillers.push(noteId)
+  }
+
+  const page = await newContext(token)
+  const scroller = page.locator('[data-search-results-scroller]')
+  const results = []
+  try {
+    for (const field of ['title', 'body', 'summary', 'overview', 'tags']) {
+      const query = terms[field]
+      const initial = await searchResponseMatching(
+        page,
+        { query, noteFields: null },
+        () => page.goto(`${base}/search?q=${encodeURIComponent(query)}&scope=note`,
+          { waitUntil: 'domcontentloaded' }),
+      )
+      assert.equal(initial.status(), 200, `${field} 首轮搜索应成功`)
+      const scope = page.locator('[aria-label="笔记内容范围"]')
+      await scope.waitFor({ state: 'visible', timeout: 10_000 })
+      let selected = [...NOTE_FIELD_ORDER]
+      let lastResponse
+      for (const other of NOTE_FIELD_ORDER.filter((item) => item !== field)) {
+        selected = selected.filter((item) => item !== other)
+        const expected = noteFieldsValue(selected)
+        lastResponse = await searchResponseMatching(
+          page,
+          { query, noteFields: expected },
+          () => scope.getByRole('button', { name: NOTE_FIELD_LABELS[other], exact: true }).click(),
+        )
+        assert.equal(lastResponse.status(), 200, `${field} 关闭 ${other} 后搜索应成功`)
+      }
+      assert.deepEqual(selected, [field], '点击后只应保留目标内容范围')
+      await page.waitForFunction((value) =>
+        new URL(location.href).searchParams.get('noteFields') === value, field)
+      const payload = dataOf(await lastResponse.json())
+      const searchUrl = new URL(page.url())
+      assert.equal(searchUrl.searchParams.get('noteFields'), field,
+        `URL 应记录唯一范围 ${field}：${searchUrl.search}`)
+      const cards = page.locator(`a[data-search-result^="note|"]`)
+      await cards.first().waitFor({ state: 'visible', timeout: 25_000 })
+      await page.waitForFunction((expected) => {
+        const nodes = [...document.querySelectorAll(
+          'a[data-search-result^="note|"] [data-search-field]')]
+        return nodes.length > 0
+          && nodes.every((node) => node.getAttribute('data-search-field') === expected)
+      }, field, { timeout: 25_000 })
+      const cardCount = await cards.count()
+      assert.equal(cardCount, fillers.length + 1,
+        `${field} 唯一范围应命中目标与填充共 ${fillers.length + 1} 篇：${cardCount}`)
+      const fields = await page.$$eval('a[data-search-result^="note|"] [data-search-field]',
+        (nodes) => nodes.map((node) => node.getAttribute('data-search-field')))
+      assert.ok(fields.length > 0 && fields.every((value) => value === field),
+        `${field} 结果只应标实际命中字段：${JSON.stringify(fields)}`)
+      for (const item of payload.items ?? []) {
+        assert.deepEqual((item.fieldLocations ?? []).map((location) => location.field), [field],
+          `${field} 服务响应只应包含该字段位置：${JSON.stringify(item.fieldLocations)}`)
+      }
+
+      const card = page.locator(`a[data-search-result="note|${fixture.noteId}|"]`)
+      await scroller.evaluate((node) => { node.scrollTop = node.scrollHeight })
+      await page.waitForTimeout(100)
+      await card.scrollIntoViewIfNeeded()
+      await page.waitForTimeout(100)
+      await scroller.evaluate((node) => {
+        node.scrollTop = Math.max(1, node.scrollTop - 24)
+      })
+      await page.waitForTimeout(100)
+      const scrollBefore = await scroller.evaluate((node) => node.scrollTop)
+      assert.ok(scrollBefore > 0, `${field} 打开前应处于非零浏览位置：${scrollBefore}`)
+      await card.click()
+      await page.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
+      const target = await waitForNoteTarget(page, 'found')
+      await page.waitForTimeout(400)
+      assert.equal(target.field, field, `${field} 命中入口应到达同一字段`)
+      const highlight = page.locator(`[data-search-hit="${field}"]`)
+      assert.equal(await highlight.count(), 1, `${field} 只应高亮一个命中位置`)
+      const otherHits = await page.$$eval('[data-search-hit]',
+        (nodes) => nodes.map((node) => node.getAttribute('data-search-hit')))
+      assert.deepEqual([...new Set(otherHits)], [field], `${field} 不应高亮其他位置：${otherHits}`)
+      const marked = await page.locator('[data-search-highlight-term]').allTextContents()
+      assert.ok(marked.includes(query), `${field} 可见高亮应包含查询词：${JSON.stringify(marked)}`)
+      if (field === 'title' || field === 'body') {
+        const input = field === 'title'
+          ? page.getByLabel('笔记标题')
+          : page.getByLabel('正文块 1')
+        const selection = await input.evaluate((element) => ({
+          text: element.value.slice(element.selectionStart, element.selectionEnd),
+        }))
+        assert.equal(selection.text, query, `${field} 应选中查询词：${JSON.stringify(selection)}`)
+      } else {
+        const section = page.locator(`[data-search-derived="${field}"]`)
+        await section.getByText(query, { exact: true }).waitFor({ state: 'visible', timeout: 10_000 })
+      }
+      const targetElement = field === 'title'
+        ? page.getByLabel('笔记标题')
+        : field === 'body'
+          ? page.getByLabel('正文块 1')
+          : page.locator(`[data-search-derived="${field}"]`)
+      await waitForInViewport(page, targetElement)
+      const box = await targetElement.boundingBox()
+      assert.ok(box && box.top >= 0 && box.top < 950,
+        `${field} 命中位置应进入视口：${JSON.stringify(box)}`)
+      await page.screenshot({ path: resolve(out, `20-scope-${field}.png`), fullPage: true })
+
+      const returnedResponse = await searchResponseMatching(
+        page,
+        { query, noteFields: field },
+        () => page.getByRole('link', { name: '返回搜索结果' }).click(),
+      )
+      assert.equal(returnedResponse.status(), 200, `${field} 返回后应重新搜索`)
+      await page.waitForURL(/\/search\?/, { timeout: 25_000 })
+      const returnedUrl = new URL(page.url())
+      assert.equal(returnedUrl.searchParams.get('q'), query, `${field} 返回后应保留查询`)
+      assert.equal(returnedUrl.searchParams.get('noteFields'), field, `${field} 返回后应保留范围`)
+      const returnedCard = page.locator(`a[data-search-result="note|${fixture.noteId}|"]`)
+      await returnedCard.and(page.locator('[aria-current="true"]')).waitFor({ timeout: 25_000 })
+      await page.waitForFunction((before) => {
+        const node = document.querySelector('[data-search-results-scroller]')
+        return node && Math.abs(node.scrollTop - before) <= 80
+      }, scrollBefore, { timeout: 10_000 })
+      const scrollAfter = await scroller.evaluate((node) => node.scrollTop)
+      results.push({
+        field,
+        query,
+        requestNoteFields: field,
+        cardCount,
+        marked,
+        hitBox: box,
+        scrollBefore,
+        scrollAfter,
+        returnedUrl: `${returnedUrl.pathname}${returnedUrl.search}`,
+      })
+    }
+    report.fieldScopes = {
+      fixture,
+      fillers: fillers.length,
+      results,
+      transcript: {
+        status: 'covered-by-verifyTranscriptLocation',
+        detail: '转写范围在同一真实夹具上逐项点击到只剩 noteFields=transcript，'
+          + '并核分片来源、可见 mark、返回后恢复全选与继续搜索。',
+      },
+    }
+    return report.fieldScopes
+  } finally {
+    await page.context().close()
+  }
+}
+
+async function verifyNarrowViewport(token) {
+  const term = `窄屏正文词${tag}`
+  const noteId = randomUUID()
+  const saved = utc(2026, 11, 27)
+  const versionId = await uploadNote(token, {
+    noteId,
+    title: `甲·窄屏范围 ${tag}`,
+    body: `窄屏正文：${term}。`,
+    summary: `总结：窄屏总结词${tag}`,
+    createdAtMillis: saved,
+    updatedAtMillis: saved,
+    rootMillis: saved,
+    revision: 1,
+  })
+  const page = await newContext(token, { viewport: { width: 390, height: 844 } })
+  try {
+    const response = await searchResponseMatching(
+      page,
+      { query: term, noteFields: null },
+      () => page.goto(`${base}/search?q=${encodeURIComponent(term)}&scope=note`,
+        { waitUntil: 'domcontentloaded' }),
+    )
+    assert.equal(response.status(), 200)
+    const card = page.locator(`a[data-search-result="note|${noteId}|"]`)
+    await card.waitFor({ state: 'visible', timeout: 25_000 })
+    const scope = page.locator('[aria-label="笔记内容范围"]')
+    await scope.waitFor({ state: 'visible', timeout: 10_000 })
+    for (const label of Object.values(NOTE_FIELD_LABELS)) {
+      const chip = scope.getByRole('button', { name: label, exact: true })
+      await chip.waitFor({ state: 'visible', timeout: 10_000 })
+      const box = await chip.boundingBox()
+      assert.ok(box && box.left >= -1 && box.right <= 391 && box.width > 0,
+        `窄屏 ${label} 范围应完整可见：${JSON.stringify(box)}`)
+    }
+    const geometry = await page.evaluate(() => {
+      const container = document.querySelector('[aria-label="笔记内容范围"]')
+      const chips = [...container.querySelectorAll('button')]
+      return {
+        innerWidth: window.innerWidth,
+        bodyOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        scopeOverflow: container.scrollWidth - container.clientWidth,
+        chips: chips.map((chip) => ({
+          text: chip.textContent?.trim(),
+          left: chip.getBoundingClientRect().left,
+          right: chip.getBoundingClientRect().right,
+        })),
+      }
+    })
+    assert.ok(geometry.scopeOverflow <= 1,
+      `窄屏范围容器不应横向溢出：${JSON.stringify(geometry)}`)
+    const selected = NOTE_FIELD_ORDER.filter((field) => field !== 'summary')
+    const toggled = await searchResponseMatching(
+      page,
+      { query: term, noteFields: noteFieldsValue(selected) },
+      () => scope.getByRole('button', { name: '总结', exact: true }).click(),
+    )
+    assert.equal(toggled.status(), 200, '窄屏点击范围应发出真实搜索')
+    await page.waitForFunction((value) =>
+      new URL(location.href).searchParams.get('noteFields') === value,
+    noteFieldsValue(selected))
+    assert.equal(new URL(page.url()).searchParams.get('noteFields'), noteFieldsValue(selected))
+    const restored = await searchResponseMatching(
+      page,
+      { query: term, noteFields: null },
+      () => scope.getByRole('button', { name: '总结', exact: true }).click(),
+    )
+    assert.equal(restored.status(), 200, '窄屏恢复全选应发出真实搜索')
+
+    await card.waitFor({ state: 'visible', timeout: 25_000 })
+    await card.click()
+    await page.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
+    await waitForNoteTarget(page, 'found')
+    await page.waitForTimeout(400)
+    const body = page.getByLabel('正文块 1')
+    await waitForInViewport(page, body)
+    const bodyBox = await body.boundingBox()
+    assert.ok(bodyBox && bodyBox.top >= 0 && bodyBox.bottom <= 844,
+      `窄屏正文命中应完整进入视口：${JSON.stringify(bodyBox)}`)
+    const marked = await page.locator('[data-search-highlight-term]').allTextContents()
+    assert.ok(marked.includes(term), `窄屏可见高亮应包含查询词：${JSON.stringify(marked)}`)
+    await page.screenshot({ path: resolve(out, '21-narrow-scope-hit.png'), fullPage: true })
+    await page.getByRole('link', { name: '返回搜索结果' }).click()
+    await page.waitForURL(/\/search\?/, { timeout: 25_000 })
+    await card.and(page.locator('[aria-current="true"]')).waitFor({ timeout: 25_000 })
+    report.narrowViewport = {
+      viewport: { width: 390, height: 844 },
+      noteId,
+      versionId,
+      geometry,
+      toggledNoteFields: noteFieldsValue(selected),
+      marked,
+      bodyBox,
+    }
+    return report.narrowViewport
+  } finally {
+    await page.context().close()
+  }
+}
+
+async function verifyMaterialSources(token) {
+  const seed = spawnSync('python3', [resolve(root, '../../scripts/ci/note-material-browser-fixture.py')], {
+    env: { ...process.env, ACCEPTANCE_BASE: API_BASE },
+    input: JSON.stringify({ access: token }),
+    encoding: 'utf8',
+    timeout: 185_000,
+  })
+  if (seed.error) throw seed.error
+  assert.equal(seed.status, 0, `隔离材料夹具失败：${seed.stderr.trim()}`)
+  const fixture = JSON.parse(seed.stdout)
+  assert.equal(fixture.documentHasPhotoLink, false, 'materialOnly 照片不得写入 document.md')
+  assert.equal(fixture.documentHasInkLink, true, '手写卡应保留 document.md 预览链接')
+
+  const page = await newContext(token)
+  try {
+    const imageResponse = await searchResponseMatching(
+      page,
+      { query: fixture.photo.term, noteFields: 'body' },
+      () => page.goto(
+        `${base}/search?q=${encodeURIComponent(fixture.photo.term)}&scope=note&noteFields=body`,
+        { waitUntil: 'domcontentloaded' }),
+    )
+    assert.equal(imageResponse.status(), 200)
+    const imagePayload = dataOf(await imageResponse.json())
+    const imageItem = (imagePayload.items ?? []).find((item) => item.id === fixture.noteId)
+    assert.ok(imageItem, '图片文字搜索应命中材料篇')
+    const imageLocation = (imageItem.fieldLocations ?? []).find((row) => row.field === 'image')
+    assert.deepEqual({
+      versionId: imageLocation?.versionId,
+      taskId: imageLocation?.taskId,
+      sourceId: imageLocation?.sourceId,
+      evidenceId: imageLocation?.evidenceId,
+      pending: imageLocation?.pending,
+    }, {
+      versionId: fixture.versionId,
+      taskId: fixture.taskId,
+      sourceId: fixture.photo.sourceId,
+      evidenceId: fixture.evidenceId,
+      pending: false,
+    }, `图片命中身份不符：${JSON.stringify(imageLocation)}`)
+    assert.ok((imageLocation.excerpt ?? '').includes(fixture.photo.term),
+      `图片命中摘录应含实际识别词：${imageLocation.excerpt}`)
+    assert.ok(!(imageLocation.excerpt ?? '').includes(fixture.ink.term),
+      '图片摘录不得混入手写识别词')
+
+    const imageCard = page.locator(`a[data-search-result="note|${fixture.noteId}|"]`)
+    await imageCard.waitFor({ state: 'visible', timeout: 25_000 })
+    assert.equal(await imageCard.locator('[data-search-field]').first().getAttribute('data-search-field'),
+      'image')
+    const imageHref = new URL(await imageCard.getAttribute('href'), base)
+    assert.equal(imageHref.searchParams.get('field'), 'image')
+    assert.equal(imageHref.searchParams.get('sourceVersion'), fixture.versionId)
+    assert.equal(imageHref.searchParams.get('sourceTask'), fixture.taskId)
+    assert.equal(imageHref.searchParams.get('sourceMaterial'), fixture.photo.sourceId)
+    assert.equal(imageHref.searchParams.get('sourceEvidence'), fixture.evidenceId)
+    assert.ok((imageHref.searchParams.get('sourceExcerpt') ?? '').includes(fixture.photo.term))
+    await imageCard.click()
+    await page.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
+    await waitForNoteTarget(page, 'found')
+    const photoCard = page.locator(`[data-search-source-id="${fixture.photo.sourceId}"]`)
+    await photoCard.waitFor({ state: 'visible', timeout: 25_000 })
+    assert.equal(await photoCard.getAttribute('data-photo-placement'), 'materialOnly')
+    assert.equal(await photoCard.getAttribute('data-photo-block-id'), fixture.photo.blockId)
+    assert.equal(await photoCard.getAttribute('data-photo-asset-id'), fixture.photo.assetId)
+    assert.equal(await photoCard.getAttribute('data-search-source-version'), fixture.versionId)
+    assert.equal(await photoCard.getAttribute('data-search-source-evidence'), fixture.evidenceId)
+    assert.equal(await photoCard.getAttribute('data-search-hit'), 'image')
+    const photoMark = await photoCard.locator('[data-search-material-excerpt] mark').allTextContents()
+    assert.deepEqual(photoMark, [fixture.photo.term], '照片卡片只应高亮实际识别词')
+    assert.equal(await page.locator('[data-search-hit="body"]').count(), 0,
+      '图片文字命中不得伪造成正文命中')
+    assert.equal(await page.locator(`[data-search-source-id="${fixture.ink.sourceId}"]`).count(), 0,
+      '照片命中不得同时高亮手写卡')
+    const bodyText = await page.getByLabel('正文块 1').inputValue()
+    assert.equal(bodyText, fixture.body, '材料命中后正文必须保持原样')
+    await page.screenshot({ path: resolve(out, '22-photo-material-hit.png'), fullPage: true })
+    await page.getByRole('link', { name: '返回搜索结果' }).click()
+    await page.waitForURL(/\/search\?/, { timeout: 25_000 })
+    await imageCard.and(page.locator('[aria-current="true"]')).waitFor({ timeout: 25_000 })
+    assert.equal(new URL(page.url()).searchParams.get('noteFields'), 'body',
+      '返回后应保留正文范围')
+
+    const inkResponse = await searchResponseMatching(
+      page,
+      { query: fixture.ink.term, noteFields: 'body' },
+      () => page.goto(
+        `${base}/search?q=${encodeURIComponent(fixture.ink.term)}&scope=note&noteFields=body`,
+        { waitUntil: 'domcontentloaded' }),
+    )
+    assert.equal(inkResponse.status(), 200)
+    const inkPayload = dataOf(await inkResponse.json())
+    const inkItem = (inkPayload.items ?? []).find((item) => item.id === fixture.noteId)
+    assert.ok(inkItem, '手写文字搜索应命中材料篇')
+    const inkLocation = (inkItem.fieldLocations ?? []).find((row) => row.field === 'handwriting')
+    assert.deepEqual({
+      versionId: inkLocation?.versionId,
+      taskId: inkLocation?.taskId,
+      sourceId: inkLocation?.sourceId,
+      evidenceId: inkLocation?.evidenceId,
+    }, {
+      versionId: fixture.versionId,
+      taskId: fixture.taskId,
+      sourceId: fixture.ink.sourceId,
+      evidenceId: fixture.evidenceId,
+    }, `手写命中身份不符：${JSON.stringify(inkLocation)}`)
+    assert.ok((inkLocation.excerpt ?? '').includes(fixture.ink.term))
+    const inkCard = page.locator(`a[data-search-result="note|${fixture.noteId}|"]`)
+    await inkCard.waitFor({ state: 'visible', timeout: 25_000 })
+    const inkHref = new URL(await inkCard.getAttribute('href'), base)
+    assert.equal(inkHref.searchParams.get('field'), 'handwriting')
+    assert.equal(inkHref.searchParams.get('sourceMaterial'), fixture.ink.sourceId)
+    assert.equal(inkHref.searchParams.get('sourceEvidence'), fixture.evidenceId)
+    await inkCard.click()
+    await page.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
+    await waitForNoteTarget(page, 'found')
+    const inkBlock = page.locator(`[data-search-source-id="${fixture.ink.sourceId}"]`)
+    await inkBlock.waitFor({ state: 'visible', timeout: 25_000 })
+    assert.equal(await inkBlock.getAttribute('data-search-hit'), 'handwriting')
+    assert.equal(await inkBlock.getAttribute('data-search-source-version'), fixture.versionId)
+    assert.equal(await inkBlock.getAttribute('data-search-source-evidence'), fixture.evidenceId)
+    const inkMark = await inkBlock.locator('[data-search-material-excerpt] mark').allTextContents()
+    assert.deepEqual(inkMark, [fixture.ink.term], '手写卡片只应高亮实际识别词')
+    assert.equal(await page.locator('[data-search-hit="body"]').count(), 0,
+      '手写文字命中不得伪造成正文命中')
+    assert.equal(await page.getByLabel('正文块 1').inputValue(), fixture.body,
+      '手写命中后正文必须保持原样')
+    await page.screenshot({ path: resolve(out, '23-handwriting-material-hit.png'), fullPage: true })
+    await page.getByRole('link', { name: '返回搜索结果' }).click()
+    await page.waitForURL(/\/search\?/, { timeout: 25_000 })
+    await inkCard.and(page.locator('[aria-current="true"]')).waitFor({ timeout: 25_000 })
+
+    const unpacked = await unpackBundle(token, fixture.versionId)
+    assert.equal(unpacked.sha256('document.md'), fixture.document.sha256,
+      '材料包 document.md 应与夹具冻结内容逐字一致')
+    assert.equal(unpacked.document, fixture.document.text, '材料包正文应保持原样')
+    assert.ok(unpacked.has(fixture.photo.path), 'materialOnly 照片原字节应随材料包保留')
+    assert.equal(unpacked.document.includes(fixture.photo.path), false,
+      'materialOnly 照片不得写入 document.md 链接')
+    assert.ok(unpacked.has(fixture.ink.path), '手写预览文件应随材料包保留')
+    const bundle = await bundleFor(token, fixture.versionId)
+    assert.equal(bundle.files[fixture.photo.path], fixture.photo.sha256,
+      '照片原字节摘要应在材料包内保持不变')
+    assert.equal(bundle.files[fixture.ink.path], fixture.ink.sha256,
+      '手写预览字节摘要应在材料包内保持不变')
+    const detail = await api('GET', `/api/v1/native-notes/versions/${fixture.versionId}`, { token })
+    assert.equal(detail.status, 200)
+    const detailData = dataOf(detail.body)
+    const detailNote = JSON.parse(detailData.inputJson).note
+    const photoBlock = detailNote.blocks.find((block) => block.id === fixture.photo.blockId)
+    assert.equal(photoBlock?.kind, 'photo')
+    assert.equal(photoBlock?.placement, 'materialOnly')
+    assert.equal(photoBlock?.assetId, fixture.photo.assetId)
+    assert.equal(detailNote.blocks.find((block) => block.id === fixture.ink.blockId)?.kind, 'ink')
+
+    report.materialSources = {
+      noteId: fixture.noteId,
+      versionId: fixture.versionId,
+      taskId: fixture.taskId,
+      evidenceId: fixture.evidenceId,
+      modelUpstream: fixture.modelUpstream,
+      image: {
+        term: fixture.photo.term,
+        sourceId: fixture.photo.sourceId,
+        blockId: fixture.photo.blockId,
+        assetId: fixture.photo.assetId,
+        path: fixture.photo.path,
+        sha256: fixture.photo.sha256,
+        excerpt: imageLocation.excerpt,
+        href: `${imageHref.pathname}${imageHref.search}`,
+        mark: photoMark,
+      },
+      handwriting: {
+        term: fixture.ink.term,
+        sourceId: fixture.ink.sourceId,
+        blockId: fixture.ink.blockId,
+        path: fixture.ink.path,
+        sha256: fixture.ink.sha256,
+        excerpt: inkLocation.excerpt,
+        href: `${inkHref.pathname}${inkHref.search}`,
+        mark: inkMark,
+      },
+      document: {
+        sha256: fixture.document.sha256,
+        hasPhotoLink: false,
+        hasInkLink: true,
+      },
+      bodyPreserved: true,
+    }
+    return report.materialSources
+  } finally {
+    await page.context().close()
+  }
+}
+
+async function verifyOfflineAndPending(token) {
+  const terms = {
+    old: `离线旧词${tag}`,
+    next: `离线新词${tag}`,
+    summary: `离线总结词${tag}`,
+    remote: `离线远端词${tag}`,
+  }
+  const created = utc(2026, 11, 24)
+  const noteId = randomUUID()
+  const versionId = await uploadNote(token, {
+    noteId,
+    title: `甲·离线缓存 ${tag}`,
+    body: `${terms.old} 仍保存在云端正文，${terms.remote}。`,
+    summary: `云端总结：${terms.summary}。`,
+    createdAtMillis: created,
+    updatedAtMillis: created,
+    rootMillis: created,
+    revision: 1,
+  })
+  const remote = await api('GET',
+    `/api/v1/search?q=${encodeURIComponent(terms.remote)}&scope=note&page=1&pageSize=20`,
+    { token })
+  assert.equal(remote.status, 200)
+  assert.ok((dataOf(remote.body)?.items ?? []).length > 0,
+    '空缓存场景的查询词必须先确认在云端存在，不能把缺缓存当成云端无匹配')
+
+  const page = await newContext(token)
+  try {
+    await page.goto(`${base}/native-notes?note=${noteId}`, { waitUntil: 'domcontentloaded' })
+    const titleInput = page.getByLabel('笔记标题')
+    await titleInput.waitFor({ state: 'visible', timeout: 25_000 })
+    assert.equal(await titleInput.inputValue(), `甲·离线缓存 ${tag}`)
+    await page.waitForFunction((id) => Object.entries(localStorage).some(([key, value]) =>
+      key.startsWith('pim.nativeNoteSearchCache.v1') && value.includes(id)), noteId,
+    { timeout: 25_000 })
+    const cacheEvidence = await page.evaluate(() => Object.entries(localStorage)
+      .filter(([key]) => key.startsWith('pim.nativeNoteSearchCache.v1'))
+      .map(([key, value]) => ({ key, bytes: value.length })))
+
+    const online = await searchResponseMatching(
+      page,
+      { query: terms.old },
+      () => page.goto(`${base}/search?q=${encodeURIComponent(terms.old)}&scope=note`,
+        { waitUntil: 'domcontentloaded' }),
+    )
+    assert.equal(online.status(), 200)
+    const noteCard = page.locator(`a[data-search-result="note|${noteId}|"]`)
+    await noteCard.waitFor({ state: 'visible', timeout: 25_000 })
+    assert.ok((await noteCard.innerText()).includes('服务器'), '联网搜索应标服务器来源')
+
+    const requestsBeforeOffline = report.searchRequests.length
+    await setPageOffline(page, true)
+    await page.getByText('已断网 · 仅搜索本机缓存', { exact: true }).waitFor({ timeout: 25_000 })
+    await page.waitForFunction((id) => {
+      const node = document.querySelector(`a[data-search-result="note|${id}|"]`)
+      return node?.textContent?.includes('本机缓存')
+    }, noteId, { timeout: 25_000 })
+    assert.equal(report.searchRequests.length, requestsBeforeOffline,
+      '断网后的新查询不得尝试请求服务器')
+    const offlineAlert = await page.locator('body').innerText()
+    assert.ok(offlineAlert.includes('本机已读取'), `断网提示应说明本机缓存范围：${offlineAlert}`)
+
+    await page.getByLabel('全局搜索关键词').fill(terms.summary)
+    await page.getByRole('button', { name: '搜索', exact: true }).click()
+    await noteCard.waitFor({ state: 'visible', timeout: 25_000 })
+    const offlineFields = await noteCard.locator('[data-search-field]').allTextContents()
+    assert.ok(offlineFields.some((text) => text.includes('总结')),
+      `断网新查询应读取已取得总结：${JSON.stringify(offlineFields)}`)
+    assert.equal(report.searchRequests.length, requestsBeforeOffline,
+      '断网下换查询词仍不得请求服务器')
+    await page.screenshot({ path: resolve(out, '24-offline-cache-hit.png'), fullPage: true })
+
+    const emptyPage = await newContext(token)
+    try {
+      await emptyPage.goto(`${base}/search`, { waitUntil: 'domcontentloaded' })
+      await setPageOffline(emptyPage, true)
+      const emptyRequests = report.searchRequests.length
+      await emptyPage.getByLabel('全局搜索关键词').fill(terms.remote)
+      await emptyPage.getByRole('button', { name: '搜索', exact: true }).click()
+      await emptyPage.getByText('本机还没有可搜索的笔记缓存', { exact: true })
+        .waitFor({ state: 'visible', timeout: 25_000 })
+      const emptyText = await emptyPage.locator('body').innerText()
+      assert.ok(emptyText.includes('这不是云端无匹配'), '空缓存必须明确不是云端无匹配')
+      assert.equal(await emptyPage.locator(`a[data-search-result="note|${noteId}|"]`).count(), 0,
+        '新浏览器上下文没有该账号的缓存时不得显示旧结果')
+      assert.equal(report.searchRequests.length, emptyRequests, '空缓存查询不得请求服务器')
+      report.offlineEmptyCache = { query: terms.remote, message: emptyText.slice(0, 400) }
+    } finally {
+      await emptyPage.context().close()
+    }
+
+    await setPageOffline(page, false)
+    await page.getByText('已断网 · 仅搜索本机缓存', { exact: true })
+      .waitFor({ state: 'hidden', timeout: 25_000 })
+    await page.goto(`${base}/native-notes?note=${noteId}`, { waitUntil: 'domcontentloaded' })
+    const bodyInput = page.getByLabel('正文块 1')
+    await bodyInput.waitFor({ state: 'visible', timeout: 25_000 })
+    await bodyInput.fill(`${terms.next} 取代旧正文并等待同步。`)
+    await page.getByText(/写入浏览器，尚未保存到服务器/).first().waitFor({ timeout: 15_000 })
+    const draftKeys = await page.evaluate(() => Object.keys(localStorage)
+      .filter((key) => key.startsWith('pim.nativeNoteDraft.v1')))
+    assert.ok(draftKeys.length > 0, '编辑后必须在本机受限草稿槽保存')
+
+    await page.goto(`${base}/native-notes`, { waitUntil: 'domcontentloaded' })
+    const listCard = page.locator(`article[data-note-id="${noteId}"]`)
+    await listCard.waitFor({ state: 'visible', timeout: 25_000 })
+    assert.ok((await listCard.innerText()).includes('待同步'),
+      `有本机草稿的列表卡应标待同步：${await listCard.innerText()}`)
+    await setPageOffline(page, true)
+    await page.waitForFunction((id) => {
+      const node = document.querySelector(`article[data-note-id="${id}"]`)
+      return node?.textContent?.includes('断网 · 待同步')
+    }, noteId, { timeout: 25_000 })
+    await setPageOffline(page, false)
+    await page.waitForFunction((id) => {
+      const node = document.querySelector(`article[data-note-id="${id}"]`)
+      return node?.textContent?.includes('待同步')
+    }, noteId, { timeout: 25_000 })
+
+    await page.goto(`${base}/search?q=${encodeURIComponent(terms.next)}&scope=note`,
+      { waitUntil: 'domcontentloaded' })
+    await page.waitForFunction((id) => {
+      const node = document.querySelector(`a[data-search-result="note|${id}|"]`)
+      return node?.textContent?.includes('正在同步')
+    }, noteId, { timeout: 25_000 })
+    assert.equal((await noteCard.innerText()).includes(terms.old), false,
+      '待同步草稿替换后旧词不得继续命中')
+    await page.getByLabel('全局搜索关键词').fill(`${terms.next} ${terms.summary}`)
+    const allFields = await searchResponseMatching(
+      page,
+      { query: `${terms.next} ${terms.summary}` },
+      () => page.getByRole('button', { name: '搜索', exact: true }).click(),
+    )
+    assert.equal(allFields.status(), 200)
+    await noteCard.waitFor({ state: 'visible', timeout: 25_000 })
+    const crossFields = await noteCard.locator('[data-search-field]').allTextContents()
+    assert.ok(crossFields.some((text) => text.includes('正文'))
+      && crossFields.some((text) => text.includes('总结')),
+    `同篇待同步正文与已取得总结应能跨字段同时命中：${JSON.stringify(crossFields)}`)
+
+    const pendingRequests = report.searchRequests.length
+    await setPageOffline(page, true)
+    await page.getByText(/其中 1 篇含本机待同步改动/).waitFor({ state: 'visible', timeout: 25_000 })
+    await page.waitForFunction((id) => {
+      const node = document.querySelector(`a[data-search-result="note|${id}|"]`)
+      return node?.textContent?.includes('正在同步')
+    }, noteId, { timeout: 25_000 })
+    assert.equal(report.searchRequests.length, pendingRequests,
+      '断网待同步检索不得请求服务器')
+    await setPageOffline(page, false)
+    await page.getByText('已断网 · 仅搜索本机缓存', { exact: true })
+      .waitFor({ state: 'hidden', timeout: 25_000 })
+
+    await page.goto(`${base}/search?q=${encodeURIComponent(terms.next)}&scope=note`,
+      { waitUntil: 'domcontentloaded' })
+    await noteCard.waitFor({ state: 'visible', timeout: 25_000 })
+    await noteCard.click()
+    await page.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
+    await page.getByText('已恢复本机未提交草稿', { exact: false }).waitFor({ timeout: 25_000 })
+    await waitForNoteTarget(page, 'found')
+    assert.equal(await page.getByLabel('正文块 1').inputValue(), `${terms.next} 取代旧正文并等待同步。`,
+      '待同步命中打开后应恢复本机原文')
+    const pendingMarked = await page.locator('[data-search-highlight-term]').allTextContents()
+    assert.ok(pendingMarked.includes(terms.next), `待同步命中应高亮本机新词：${JSON.stringify(pendingMarked)}`)
+
+    await page.getByLabel('确认保存到当前服务器').check()
+    // 页头和「保存与同步」区各有一个同名按钮；真实浏览器里取首个可见按钮，
+    // 与既有组件测试的 getAllByRole(...)[0] 保持一致。
+    await page.getByRole('button', { name: '保存笔记', exact: true }).first().click()
+    await page.getByText(/固定材料版本已保存|笔记已保存到服务器/)
+      .waitFor({ timeout: 90_000 })
+    await searchResponseMatching(
+      page,
+      { query: terms.next, noteFields: null },
+      () => page.goto(`${base}/search?q=${encodeURIComponent(terms.next)}&scope=note`,
+        { waitUntil: 'domcontentloaded' }),
+    )
+    await page.waitForFunction((id) => {
+      const node = document.querySelector(`a[data-search-result="note|${id}|"]`)
+      return node?.textContent?.includes('服务器')
+    }, noteId, { timeout: 30_000 })
+    const syncedText = (await noteCard.innerText()).replace(/\s+/g, ' ')
+    assert.ok(syncedText.includes(terms.next), `同步确认后应命中新正文：${syncedText}`)
+
+    await page.getByLabel('全局搜索关键词').fill(terms.old)
+    await page.getByRole('button', { name: '搜索', exact: true }).click()
+    await page.getByText('没有找到匹配内容', { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
+    assert.equal(await noteCard.count(), 0, '同步确认后旧词必须退出命中')
+
+    await page.getByLabel('全局搜索关键词').fill(terms.next)
+    await page.getByRole('button', { name: '搜索', exact: true }).click()
+    await noteCard.waitFor({ state: 'visible', timeout: 25_000 })
+    await setPageOffline(page, true)
+    await page.getByText('已断网 · 仅搜索本机缓存', { exact: true }).waitFor({ timeout: 25_000 })
+    await page.waitForFunction((id) => {
+      const node = document.querySelector(`a[data-search-result="note|${id}|"]`)
+      return node?.textContent?.includes('本机缓存')
+    }, noteId, { timeout: 25_000 })
+    const syncedOffline = await page.locator('body').innerText()
+    assert.equal(syncedOffline.includes('待同步改动'), false,
+      `同步确认后离线缓存不应再标待同步：${syncedOffline}`)
+    await setPageOffline(page, false)
+
+    report.offlinePending = {
+      noteId,
+      versionId,
+      terms,
+      cacheEvidence,
+      offlineFields,
+      draftKeys: draftKeys.length,
+      crossFields,
+      pendingMarked,
+      syncedText,
+      syncedOffline: syncedOffline.slice(0, 300),
+    }
+    return report.offlinePending
+  } finally {
+    await page.context().close()
+  }
+}
+
+async function verifyCacheIsolation(token, yiToken) {
+  const term = `账号隔离词${tag}`
+  const created = utc(2026, 11, 24, 3)
+  const noteId = randomUUID()
+  await uploadNote(token, {
+    noteId,
+    title: `甲·账号隔离 ${tag}`,
+    body: `账号隔离正文：${term}。`,
+    createdAtMillis: created,
+    updatedAtMillis: created,
+    rootMillis: created,
+    revision: 1,
+  })
+
+  const switched = await newContext(token)
+  try {
+    await switched.goto(`${base}/native-notes?note=${noteId}`, { waitUntil: 'domcontentloaded' })
+    await switched.getByLabel('笔记标题').waitFor({ state: 'visible', timeout: 25_000 })
+    await switched.waitForFunction((id) => Object.entries(localStorage).some(([key, value]) =>
+      key.startsWith('pim.nativeNoteSearchCache.v1') && value.includes(id)), noteId,
+    { timeout: 25_000 })
+    await switched.goto(`${base}/search?q=${encodeURIComponent(term)}&scope=note`,
+      { waitUntil: 'domcontentloaded' })
+    const card = switched.locator(`a[data-search-result="note|${noteId}|"]`)
+    await card.waitFor({ state: 'visible', timeout: 25_000 })
+    assert.ok((await card.innerText()).includes('服务器'))
+
+    await switched.evaluate((access) => {
+      localStorage.setItem('pim.qaKeepToken', '1')
+      localStorage.setItem('pim.accessToken', access)
+      localStorage.removeItem('pim.refreshToken')
+    }, yiToken)
+    await switched.reload({ waitUntil: 'domcontentloaded' })
+    await switched.goto(`${base}/native-notes`, { waitUntil: 'domcontentloaded' })
+    await switched.locator(`article[data-note-id="${NOTES.private.noteId}"]`)
+      .waitFor({ state: 'visible', timeout: 25_000 })
+    assert.equal(await switched.locator(`article[data-note-id="${noteId}"]`).count(), 0,
+      '切换账号后不得继续显示甲的身份或笔记')
+
+    await switched.goto(`${base}/search`, { waitUntil: 'domcontentloaded' })
+    await setPageOffline(switched, true)
+    await switched.getByLabel('全局搜索关键词').fill(term)
+    await switched.getByRole('button', { name: '搜索', exact: true }).click()
+    await switched.getByText('本机还没有可搜索的笔记缓存', { exact: true })
+      .waitFor({ state: 'visible', timeout: 25_000 })
+    assert.equal(await switched.locator(`a[data-search-result="note|${noteId}|"]`).count(), 0,
+      '切换账号后的离线搜索不得读取甲的本机缓存')
+    await setPageOffline(switched, false)
+  } finally {
+    await switched.context().close()
+  }
+
+  const rebound = await newContext(token)
+  try {
+    await rebound.goto(`${base}/native-notes?note=${noteId}`, { waitUntil: 'domcontentloaded' })
+    await rebound.getByLabel('笔记标题').waitFor({ state: 'visible', timeout: 25_000 })
+    await rebound.goto(`${base}/search?q=${encodeURIComponent(term)}&scope=note`,
+      { waitUntil: 'domcontentloaded' })
+    const card = rebound.locator(`a[data-search-result="note|${noteId}|"]`)
+    await card.waitFor({ state: 'visible', timeout: 25_000 })
+    await setPageOffline(rebound, true)
+    await rebound.waitForFunction((id) => {
+      const node = document.querySelector(`a[data-search-result="note|${id}|"]`)
+      return node?.textContent?.includes('本机缓存')
+    }, noteId, { timeout: 25_000 })
+    const previousRequests = report.searchRequests.length
+    await rebound.evaluate(() => {
+      localStorage.setItem('pim.apiBase', 'http://127.0.0.1:9')
+      window.dispatchEvent(new CustomEvent('pim:api-base-changed'))
+    })
+    await rebound.getByText('本机还没有可搜索的笔记缓存', { exact: true })
+      .waitFor({ state: 'visible', timeout: 25_000 })
+    assert.equal(await rebound.locator(`a[data-search-result="note|${noteId}|"]`).count(), 0,
+      '切换服务器绑定后不得复用原服务器的本机缓存')
+    assert.equal(report.searchRequests.length, previousRequests,
+      '服务器绑定切换后离线搜索不得请求服务器')
+    await setPageOffline(rebound, false)
+  } finally {
+    await rebound.context().close()
+  }
+
+  report.cacheIsolation = {
+    noteId,
+    term,
+    accountSwitch: 'same browser storage, token replaced with 乙; 甲 cached note not readable offline',
+    serverSwitch: 'same browser storage, pim.apiBase changed and pim:api-base-changed dispatched; old server cache not readable',
+    limitation: '服务器切换通过现有 localStorage 绑定键与事件模拟，未驱动设置页远程连接表单。',
+  }
+  return report.cacheIsolation
+}
+
+async function verifyReadingContinuity(token) {
+  const term = `连续命中词${tag}`
+  const noteId = randomUUID()
+  const targetBlock = randomUUID()
+  const contextBlock = randomUUID()
+  const contextText = '后一段是阅读上下文，不含查询词。'
+  const created = utc(2026, 11, 28)
+  const updated = utc(2026, 11, 29)
+  const v1 = await uploadNote(token, {
+    noteId,
+    title: `甲·阅读连续 ${tag}`,
+    blocks: [
+      { id: targetBlock, kind: 'markdown', text: `命中段初始内容：${term} 在段首。` },
+      { id: contextBlock, kind: 'markdown', text: contextText },
+    ],
+    createdAtMillis: created,
+    updatedAtMillis: updated,
+    rootMillis: updated,
+    revision: 1,
+  })
+  const page = await newContext(token)
+  try {
+    const opened = await searchResponseMatching(
+      page,
+      { query: term },
+      () => page.goto(`${base}/search?q=${encodeURIComponent(term)}&scope=note`,
+        { waitUntil: 'domcontentloaded' }),
+    )
+    assert.equal(opened.status(), 200)
+    const card = page.locator(`a[data-search-result="note|${noteId}|"]`)
+    await card.waitFor({ state: 'visible', timeout: 25_000 })
+    await card.click()
+    await page.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
+    await waitForNoteTarget(page, 'found')
+    const initial = page.getByLabel('正文块 1')
+    assert.ok((await initial.inputValue()).includes(term))
+    await initial.evaluate((element) => element.scrollIntoView({ block: 'center' }))
+    await page.waitForTimeout(250)
+    const before = await initial.boundingBox()
+    assert.ok(before && before.top >= 0 && before.top < 950,
+      `刷新前命中段应进入视口：${JSON.stringify(before)}`)
+
+    const v2 = await uploadNote(token, {
+      noteId,
+      title: `甲·阅读连续 ${tag}`,
+      blocks: [
+        { id: targetBlock, kind: 'markdown', text: `命中段更新后：${term} 仍然匹配。` },
+        { id: contextBlock, kind: 'markdown', text: contextText },
+      ],
+      createdAtMillis: created,
+      updatedAtMillis: updated + 60_000,
+      rootMillis: updated + 60_000,
+      revision: 2,
+      baseVersionId: v1,
+    })
+    const current2 = page.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET'
+        && url.pathname === `/api/v1/native-notes/${noteId}/current`
+    })
+    await page.getByRole('button', { name: '刷新版本历史', exact: true }).click()
+    assert.equal((await current2).status(), 200)
+    await page.waitForFunction(({ blockId }) => {
+      const input = document.getElementById(`native-note-block-${blockId}`)
+      return input?.value?.includes('更新后')
+    }, { blockId: targetBlock }, { timeout: 25_000 })
+    const stillFound = await waitForNoteTarget(page, 'found')
+    const excerpt = await page.locator('[data-search-highlight="excerpt"]').innerText()
+    assert.ok(excerpt.includes('更新后') && excerpt.includes(term),
+      `内容更新后仍匹配时应刷新高亮原文：${excerpt}`)
+    assert.equal(await page.getByText(v2, { exact: true }).count() > 0, true,
+      '刷新后版本面板应读回新的当前版本')
+    await waitForInViewport(page, page.getByLabel('正文块 1'))
+    const afterMatch = await page.getByLabel('正文块 1').boundingBox()
+    assert.ok(afterMatch && Math.abs(afterMatch.top - before.top) <= 120,
+      `仍匹配更新不应丢失阅读位置：${JSON.stringify({ before, afterMatch })}`)
+    await page.screenshot({ path: resolve(out, '25-reading-updated-highlight.png'), fullPage: true })
+
+    const v3 = await uploadNote(token, {
+      noteId,
+      title: `甲·阅读连续 ${tag}`,
+      blocks: [
+        { id: targetBlock, kind: 'markdown', text: '命中段已替换为其他内容。' },
+        { id: contextBlock, kind: 'markdown', text: contextText },
+      ],
+      createdAtMillis: created,
+      updatedAtMillis: updated + 120_000,
+      rootMillis: updated + 120_000,
+      revision: 3,
+      baseVersionId: v2,
+    })
+    const current3 = page.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET'
+        && url.pathname === `/api/v1/native-notes/${noteId}/current`
+    })
+    await page.getByRole('button', { name: '刷新版本历史', exact: true }).click()
+    assert.equal((await current3).status(), 200)
+    await page.waitForFunction(({ blockId }) => {
+      const input = document.getElementById(`native-note-block-${blockId}`)
+      return input?.value === '命中段已替换为其他内容。'
+    }, { blockId: targetBlock }, { timeout: 25_000 })
+    const replaced = await waitForNoteTarget(page, 'missing')
+    assert.ok(replaced.text.includes('该处已更新'),
+      `替换命中词后应明确提示：${replaced.text}`)
+    assert.equal(await page.getByLabel('正文块 1').inputValue(), '命中段已替换为其他内容。')
+    assert.equal(await page.getByText(v3, { exact: true }).count() > 0, true)
+    const afterReplace = await page.getByLabel('正文块 1').boundingBox()
+    assert.ok(afterReplace && Math.abs(afterReplace.top - before.top) <= 240,
+      `替换命中词后应保留阅读位置：${JSON.stringify({ before, afterReplace })}`)
+    await page.screenshot({ path: resolve(out, '26-reading-replaced.png'), fullPage: true })
+
+    const v4 = await uploadNote(token, {
+      noteId,
+      title: `甲·阅读连续 ${tag}`,
+      blocks: [{ id: contextBlock, kind: 'markdown', text: contextText }],
+      createdAtMillis: created,
+      updatedAtMillis: updated + 180_000,
+      rootMillis: updated + 180_000,
+      revision: 4,
+      baseVersionId: v3,
+    })
+    const current4 = page.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET'
+        && url.pathname === `/api/v1/native-notes/${noteId}/current`
+    })
+    await page.getByRole('button', { name: '刷新版本历史', exact: true }).click()
+    assert.equal((await current4).status(), 200)
+    await page.waitForFunction(({ targetId, contextId, context }) => {
+      const target = document.getElementById(`native-note-block-${targetId}`)
+      const next = document.getElementById(`native-note-block-${contextId}`)
+      return !target && next?.value === context
+    }, { targetId: targetBlock, contextId: contextBlock, context: contextText },
+    { timeout: 25_000 })
+    const deleted = await waitForNoteTarget(page, 'missing')
+    assert.ok(deleted.text.includes('该段已删除'),
+      `删除命中段落时应明确提示：${deleted.text}`)
+    assert.equal(await page.locator(`#native-note-block-${targetBlock}`).count(), 0,
+      '删除段落应保持删除后的真实正文')
+    assert.equal(await page.getByLabel('正文块 1').inputValue(), contextText)
+    assert.equal(await page.getByText(v4, { exact: true }).count() > 0, true)
+    const afterDelete = await page.getByLabel('正文块 1').boundingBox()
+    assert.ok(afterDelete && afterDelete.top < 950, '删除后仍应停留在同一笔记的阅读上下文')
+
+    const returned = await searchResponseMatching(
+      page,
+      { query: term },
+      () => page.getByRole('link', { name: '返回搜索结果' }).click(),
+    )
+    assert.equal(returned.status(), 200)
+    await page.waitForURL(/\/search\?/, { timeout: 25_000 })
+    await page.getByText('没有找到匹配内容', { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
+    assert.equal(await card.count(), 0, '返回原查询后应使用新当前版本重判，不再命中被替换内容')
+    const returnedUrl = new URL(page.url())
+    assert.equal(returnedUrl.searchParams.get('q'), term, '返回后应保留原查询')
+
+    report.readingContinuity = {
+      noteId,
+      term,
+      publishedBy: '独立 HTTP 客户端（同一隔离账号）发布当前版，页面内点击「刷新版本历史」回读',
+      versions: { v1, v2, v3, v4 },
+      updatedStillMatches: {
+        status: stillFound.status,
+        excerpt,
+        before: before?.top ?? null,
+        after: afterMatch?.top ?? null,
+      },
+      replaced: {
+        status: replaced.status,
+        message: replaced.text,
+        before: before?.top ?? null,
+        after: afterReplace?.top ?? null,
+      },
+      deleted: { status: deleted.status, message: deleted.text },
+      returnedUrl: `${returnedUrl.pathname}${returnedUrl.search}`,
+    }
+    return report.readingContinuity
+  } finally {
+    await page.context().close()
+  }
+}
+
+function recordingFixture(recordingId, noteId, samples, createdAtMillis) {
+  return {
+    schemaVersion: 1,
+    id: recordingId,
+    noteId,
+    createdAtMillis,
+    currentSegment: 1,
+    phase: 'Completed',
+    chunks: [{
+      segment: 1,
+      index: 1,
+      samples,
+      format: 'wav',
+      mimeType: 'audio/wav',
+    }],
+  }
+}
+
+async function verifyRecordingSummary(token) {
+  const noteId = randomUUID()
+  const recording1 = recordingFixture(randomUUID(), noteId, 65 * 16_000, utc(2026, 11, 30, 9))
+  const recording2 = recordingFixture(randomUUID(), noteId, 10 * 16_000, utc(2026, 11, 30, 10))
+  const created = utc(2026, 11, 30, 9)
+  const updated = utc(2026, 11, 30, 10)
+  const v1 = await uploadNote(token, {
+    noteId,
+    title: `甲·录音累计 ${tag}`,
+    body: '录音累计正文。',
+    recordings: [recording1],
+    createdAtMillis: created,
+    updatedAtMillis: created,
+    rootMillis: created,
+    revision: 1,
+  })
+  let v2
+
+  const page = await newContext(token)
+  try {
+    await page.goto(`${base}/native-notes`, { waitUntil: 'domcontentloaded' })
+    const card = page.locator(`article[data-note-id="${noteId}"]`)
+    await card.waitFor({ state: 'visible', timeout: 25_000 })
+    const before = (await card.innerText()).replace(/\s+/g, ' ')
+    assert.ok(before.includes('1 段录音 · 1 分 5 秒'), `单段录音应显示累计 1 分 5 秒：${before}`)
+    const silent = (await cardText(page, NOTES.body.noteId))
+    assert.ok(silent.includes('无录音'), `无录音笔记应明确表达：${silent}`)
+
+    v2 = await uploadNote(token, {
+      noteId,
+      title: `甲·录音累计 ${tag}`,
+      body: '录音累计正文。',
+      recordings: [recording1, recording2],
+      createdAtMillis: created,
+      updatedAtMillis: updated,
+      rootMillis: updated,
+      revision: 2,
+      baseVersionId: v1,
+    })
+    const refreshed = page.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET'
+        && url.pathname === '/api/v1/native-notes'
+        && url.searchParams.get('sort') === 'recent_edited'
+        && url.searchParams.get('offset') === '0'
+        && url.searchParams.get('cursor') === null
+    }, { timeout: 25_000 })
+    await page.getByRole('button', { name: '刷新笔记库', exact: true }).click()
+    assert.equal((await refreshed).status(), 200)
+    await page.waitForFunction(({ id }) => {
+      const node = document.querySelector(`article[data-note-id="${id}"]`)
+      return node?.textContent?.includes('2 段录音 · 1 分 15 秒')
+    }, { id: noteId }, { timeout: 25_000 })
+    const after = (await card.innerText()).replace(/\s+/g, ' ')
+    assert.ok(after.includes('2 段录音 · 1 分 15 秒'), `累计两段录音应显示 1 分 15 秒：${after}`)
+    await page.screenshot({ path: resolve(out, '27-recording-summary.png'), fullPage: true })
+
+    report.recordingSummary = {
+      noteId,
+      versions: { v1, v2 },
+      before,
+      after,
+      silent,
+      readFailure: {
+        coveredBy: 'verifyListRecovery',
+        status: 503,
+        code: 50301,
+        correlationId: `corr-list-read-${tag}`,
+      },
+      gaps: {
+        recordingInProgressPauseResume: {
+          status: 'NOT-VERIFIED',
+          reason: '列表音频摘要只有 recordingCount/totalSamples/sampleRate/totalDurationMilliseconds；'
+            + '完整材料校验只接受 phase=Completed|Interrupted，没有可观察的录音进行中、暂停或续录时钟字段。',
+          observedContract: [
+            'GET /api/v1/native-notes → audio: NativeNoteRecordingSummaryDto',
+            'POST /api/v1/native-notes/asr-tasks → ASR 任务状态（不是录音暂停/续录时钟）',
+          ],
+        },
+      },
+    }
+    return report.recordingSummary
+  } finally {
+    await page.context().close()
   }
 }
 
@@ -1821,11 +3110,26 @@ try {
     return { order }
   })
 
-  await verifyListRecovery(jia.token, NOTES)
+  await run('列表续页与刷新失败：保留原卡、原位并按原游标恢复', () =>
+    verifyListRecovery(jia.token, NOTES), { fatal: false })
   await run('真实转写段落：匹配当前版本与分片身份，可见高亮，返回后继续搜索', () =>
-    verifyTranscriptLocation(page, jia.token))
+    verifyTranscriptLocation(page, jia.token), { fatal: false })
   await run('搜索页间增加命中：保留原结果与关联编号，重开后按新顺序完整续读', () =>
-    verifySearchRecovery(jia.token, NOTES.paging))
+    verifySearchRecovery(jia.token, NOTES.paging), { fatal: false })
+  await run('六类内容范围：逐项点击、真实 noteFields、只高亮实际命中并返回原位', () =>
+    verifyFieldScopes(jia.token), { fatal: false })
+  await run('窄屏范围筛选：范围与命中可见、可点击并保持查询', () =>
+    verifyNarrowViewport(jia.token), { fatal: false })
+  await run('材料来源：materialOnly 照片与手写 exact 卡位、正文原样和原字节', () =>
+    verifyMaterialSources(jia.token), { fatal: false })
+  await run('断网缓存与待同步：本机缓存、草稿覆盖、回网保存前后来源更新', () =>
+    verifyOfflineAndPending(jia.token), { fatal: false })
+  await run('账号与服务器缓存隔离：切换后不得读取原身份缓存', () =>
+    verifyCacheIsolation(jia.token, yiToken), { fatal: false })
+  await run('有效内容更新：仍匹配刷新高亮，替换/删除提示并保持阅读上下文', () =>
+    verifyReadingContinuity(jia.token), { fatal: false })
+  await run('录音状态：累计时长、无录音、读取失败回执与未证时钟缺口', () =>
+    verifyRecordingSummary(jia.token), { fatal: false })
   /* ── 待确认来源：真实 resolve-conflict 与真实 409 ─────────────────── */
 
   const conflict = {
