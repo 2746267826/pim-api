@@ -13,6 +13,10 @@ public static class SearchEndpoints
     private const int MaxTerms = 10;
     private const int MaxPageSize = 100;
     private static readonly string[] AllDomains = ["note", "task", "event"];
+    private static readonly string[] NoteFieldOrder =
+        ["title", "body", "transcript", "summary", "overview", "tags", "record", "analysis"];
+    private static readonly HashSet<string> AllowedNoteFields =
+        new(NoteFieldOrder, StringComparer.OrdinalIgnoreCase);
     private static readonly IReadOnlyDictionary<string, string> DomainLabels =
         new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -35,6 +39,7 @@ public static class SearchEndpoints
             string? sort,
             int? page,
             int? pageSize,
+            string? noteFields,
             IServiceScopeFactory scopeFactory,
             HttpContext http,
             ILoggerFactory loggerFactory,
@@ -45,6 +50,7 @@ public static class SearchEndpoints
             var requestedPageSize = ParsePageSize(pageSize, limit);
             var requestedMatch = ParseMatch(match);
             var requestedSort = ParseSort(sort);
+            var requestedNoteFields = ParseNoteFields(noteFields);
             var domains = ResolveDomains(scope, type,
                 allowLegacyFile: string.IsNullOrWhiteSpace(scope) && !string.IsNullOrWhiteSpace(type));
             var trimmed = q?.Trim() ?? string.Empty;
@@ -70,7 +76,8 @@ public static class SearchEndpoints
                     FormatSort(requestedSort),
                     domains.Select(domain => new SearchGroup(
                         domain, DomainLabels[domain], 0, Array.Empty<SearchResult>())).ToArray(),
-                    generatedAt)));
+                    generatedAt,
+                    FormatNoteFields(requestedNoteFields))));
             }
 
             var correlationId = http.Items[CorrelationIdMiddleware.HeaderName]?.ToString()
@@ -78,7 +85,8 @@ public static class SearchEndpoints
             var providerQuery = new SearchProviderQuery(
                 trimmed,
                 terms,
-                requestedMatch);
+                requestedMatch,
+                requestedNoteFields);
 
             var runs = await Task.WhenAll(domains.Select(domain =>
                 RunDomainAsync(domain, scopeFactory, providerQuery,
@@ -116,7 +124,8 @@ public static class SearchEndpoints
                 FormatMatch(requestedMatch),
                 FormatSort(requestedSort),
                 groups,
-                generatedAt)));
+                generatedAt,
+                FormatNoteFields(requestedNoteFields))));
         })
         .Produces<ApiResponse<GlobalSearchResult>>(200)
         .Produces(401)
@@ -283,6 +292,23 @@ public static class SearchEndpoints
         throw new DomainException(40001, "sort 只能是 relevance、recent_edited 或 recent_created");
     }
 
+    private static IReadOnlySet<string>? ParseNoteFields(string? value)
+    {
+        // Omitted means the confirmed six classes plus the two legacy derived sources.
+        // An explicit empty value is a real empty scope: it must not fall back to all.
+        if (value is null) return null;
+        var selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var token in value.Split(',',
+                     StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!AllowedNoteFields.Contains(token))
+                throw new DomainException(40001,
+                    "noteFields 只能是 title、body、transcript、summary、overview、tags、record、analysis 的逗号列表");
+            selected.Add(token.ToLowerInvariant());
+        }
+        return selected;
+    }
+
     private static IReadOnlyList<string> ResolveDomains(string? scope, string? legacyType,
         bool allowLegacyFile)
     {
@@ -359,6 +385,13 @@ public static class SearchEndpoints
         SearchSort.RecentCreated => "recent_created",
         _ => "relevance"
     };
+
+    private static string FormatNoteFields(IReadOnlySet<string>? fields)
+    {
+        if (fields is null) return "all";
+        if (fields.Count == 0) return string.Empty;
+        return string.Join(',', NoteFieldOrder.Where(fields.Contains));
+    }
 
     private sealed record DomainRun(
         string Domain,

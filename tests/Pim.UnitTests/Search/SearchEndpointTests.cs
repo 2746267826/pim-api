@@ -339,6 +339,52 @@ public sealed class SearchEndpointTests
     }
 
     [Fact]
+    public async Task NoteFieldsScopeIsParsedAndEchoedWithoutChangingOtherDomains()
+    {
+        var note = new StubProvider("note", _ => Response("note",
+            Hit("note", Guid.NewGuid().ToString(), "笔记", 10)));
+        var task = new StubProvider("task", _ => Response("task",
+            Hit("task", Guid.NewGuid().ToString(), "任务", 20)));
+        using var factory = CreateHost(note, task);
+        using var client = await AuthedClientAsync(factory, "search-note-fields");
+
+        using var selected = await client.GetAsync(
+            "/api/v1/search?q=%E7%A0%94%E7%A9%B6&noteFields=Title%2Cbody");
+        Assert.Equal(HttpStatusCode.OK, selected.StatusCode);
+        var selectedData = await ReadDataAsync(selected);
+        Assert.Equal("title,body", selectedData.GetProperty("noteFields").GetString());
+        Assert.Equal(new[] { "title", "body" },
+            note.LastQuery!.NoteFields!.OrderBy(field => field).ToArray());
+        Assert.Contains(selectedData.GetProperty("items").EnumerateArray(),
+            item => item.GetProperty("domain").GetString() == "task");
+
+        using var empty = await client.GetAsync("/api/v1/search?q=%E7%A0%94%E7%A9%B6&noteFields=");
+        Assert.Equal(HttpStatusCode.OK, empty.StatusCode);
+        var emptyData = await ReadDataAsync(empty);
+        Assert.Equal(string.Empty, emptyData.GetProperty("noteFields").GetString());
+        Assert.Empty(note.LastQuery!.NoteFields!);
+
+        using var omitted = await client.GetAsync("/api/v1/search?q=%E7%A0%94%E7%A9%B6");
+        Assert.Equal(HttpStatusCode.OK, omitted.StatusCode);
+        Assert.Null(note.LastQuery!.NoteFields);
+        Assert.Equal("all", (await ReadDataAsync(omitted)).GetProperty("noteFields").GetString());
+    }
+
+    [Fact]
+    public async Task UnknownNoteFieldIsRejectedBeforeProvidersRun()
+    {
+        var note = new StubProvider("note", _ => Response("note"));
+        using var factory = CreateHost(note);
+        using var client = await AuthedClientAsync(factory, "search-note-fields-invalid");
+
+        using var response = await client.GetAsync("/api/v1/search?q=x&noteFields=title%2Cbogus");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(40001, (await AuthRegistrationTestHost.ReadErrorAsync(response)).Code);
+        Assert.Equal(0, note.Calls);
+    }
+
+    [Fact]
     public async Task ProviderItemsWithoutExplicitDomainAreNormalizedIntoTheirGroup()
     {
         var eventId = Guid.NewGuid().ToString("D");
