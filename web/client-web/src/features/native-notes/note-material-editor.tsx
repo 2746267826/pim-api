@@ -153,6 +153,42 @@ export function NoteEditorPane({
   onRecoverDraft,
   onLocalDraftChange,
 }: NoteEditorPaneProps) {
+  const scrollMemoryKey = `pim:native-notes:editor-scroll:${ownerId}:${serverBinding}:${seed?.noteId ?? versionId ?? ''}`
+  useEffect(() => {
+    if (!scrollMemoryKey.endsWith(':') || typeof window === 'undefined') return
+    let frame: number | null = null
+    let storage: Storage | null = null
+    try {
+      storage = window.sessionStorage
+    } catch {
+      storage = null
+    }
+    const saved = Number(storage?.getItem(scrollMemoryKey) ?? '')
+    if (Number.isFinite(saved) && saved > 0) {
+      const restore = () => {
+        window.scrollTo(0, saved)
+      }
+      frame = window.requestAnimationFrame
+        ? window.requestAnimationFrame(restore)
+        : window.setTimeout(restore, 0)
+    }
+    const remember = () => {
+      try {
+        storage?.setItem(scrollMemoryKey, String(window.scrollY))
+      } catch {
+        // Reading position is best-effort; storage denial must not break the editor.
+      }
+    }
+    window.addEventListener('scroll', remember, { passive: true })
+    return () => {
+      if (frame !== null) {
+        if (window.cancelAnimationFrame) window.cancelAnimationFrame(frame)
+        else window.clearTimeout(frame)
+      }
+      remember()
+      window.removeEventListener('scroll', remember)
+    }
+  }, [scrollMemoryKey])
   const material = useQuery({
     queryKey: ['native-note-material', ownerId, serverBinding, versionId],
     queryFn: ({ signal }) => api.version(versionId!, signal),
