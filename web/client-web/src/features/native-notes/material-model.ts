@@ -226,8 +226,15 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
         sha256: hash,
         placement,
       }
+      // Older Android packages omit placement for inline photos. Keep that
+      // original shape unless the source made placement explicit; a new
+      // materialOnly photo still needs its placement written.
+      const writePlacement = Boolean(block.source && Object.hasOwn(block.source, 'placement')) ||
+        placement !== 'inline'
+      const rawPlacement: Record<string, string> = {}
+      if (writePlacement) rawPlacement.placement = JSON.stringify(placement)
       noteBlocks.push(next)
-      rawNoteBlocks.push(replaceJsonObjectProperties(sourceBlockJsonById.get(block.id) ?? JSON.stringify(block.source ?? {}), { id: JSON.stringify(block.id), kind: '"photo"', assetId: JSON.stringify(block.assetId), mimeType: JSON.stringify(block.mimeType), sha256: JSON.stringify(hash), placement: JSON.stringify(placement) }))
+      rawNoteBlocks.push(replaceJsonObjectProperties(sourceBlockJsonById.get(block.id) ?? JSON.stringify(block.source ?? {}), { id: JSON.stringify(block.id), kind: '"photo"', assetId: JSON.stringify(block.assetId), mimeType: JSON.stringify(block.mimeType), sha256: JSON.stringify(hash), ...rawPlacement }))
       if (placement === 'inline') rendered.push(`![照片](${path})`)
       files.push({
         path,

@@ -240,7 +240,7 @@ describe('GlobalSearchPage', () => {
       page('/search?q=%E7%A0%94%E7%A9%B6')
 
       expect(await screen.findByText('已断网 · 仅搜索本机缓存')).toBeTruthy()
-      expect(screen.getByText('离线研究笔记')).toBeTruthy()
+      expect(await screen.findByText('离线研究笔记')).toBeTruthy()
       expect(screen.getByText('本机缓存')).toBeTruthy()
       expect(screen.getByText('本机已读取 1 篇笔记。')).toBeTruthy()
       expect(screen.getByRole('link', { name: /离线研究笔记/ }).getAttribute('href'))
@@ -257,7 +257,7 @@ describe('GlobalSearchPage', () => {
       page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
 
       expect(await screen.findByText('已断网 · 仅搜索本机缓存')).toBeTruthy()
-      expect(screen.getByText('本机还没有可搜索的笔记缓存')).toBeTruthy()
+      expect(await screen.findByText('本机还没有可搜索的笔记缓存')).toBeTruthy()
       expect(screen.getByText(/这不是云端无匹配/)).toBeTruthy()
       expect(screen.queryByText('没有找到匹配内容')).toBeNull()
       expect(searchApiMock.query).not.toHaveBeenCalled()

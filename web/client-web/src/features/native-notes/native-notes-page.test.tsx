@@ -546,7 +546,7 @@ describe('NativeNotesPage', () => {
     await userEvent.clear(block)
     await userEvent.type(block, '这段已经完全替换')
     await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('missing'))
-    expect(screen.getByText('该处已更新')).toBeTruthy()
+    expect(await screen.findByText(/该处已更新/)).toBeTruthy()
     expect(document.querySelectorAll('[data-search-highlight="excerpt"] mark')).toHaveLength(0)
     // The edited block stays in place; losing the hit never navigates or remounts it.
     expect(block.isConnected).toBe(true)
