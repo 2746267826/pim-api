@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Exercise e139 processing with the disposable acceptance API and a loopback model."""
+"""Exercise e139 upload recovery and processing on the disposable acceptance API."""
 
+from datetime import datetime
 import importlib.util
 import json
 import os
@@ -21,6 +22,8 @@ spec.loader.exec_module(api)
 
 UPSTREAM = "http://127.0.0.1:55999"
 PROCESSING = "/api/v1/native-notes/processing"
+VERSIONS = "/api/v1/native-notes/versions"
+ASR_TASKS = "/api/v1/native-notes/asr-tasks"
 ROUTING = "/api/v1/native-notes/asr-routing/config"
 MODEL_SETTINGS = "/api/v1/ai/model-settings"
 CREATED = api.utc_ms(2026, 10, 1)
@@ -33,16 +36,17 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
-def response_error(status, payload):
+def response_error(status, payload, headers):
     body = payload if isinstance(payload, dict) else {}
     return {"status": status, "code": body.get("code"),
-            "correlationId": body.get("correlationId")}
+            "correlationId": next((value for name, value in headers.items()
+                                   if name.lower() == "x-correlation-id"),
+                                  body.get("correlationId"))}
 
 
 def request(method, path, token=None, body=None):
     status, payload, headers = api.call_full(method, path, token=token, body=body)
-    error = response_error(status, payload)
-    error["correlationId"] = error["correlationId"] or headers.get("X-Correlation-Id")
+    error = response_error(status, payload, headers)
     require(status == 200, f"{method} {path} {error}")
     return api.data_of(payload)
 
@@ -116,9 +120,8 @@ def check_note(observed, package, stage):
             observed["inputSha256"] == api.sha256_hex(package["inputJson"].encode()) and
             observed["manifestSha256"] == api.sha256_hex(package["manifestJson"].encode()),
             f"{stage}: frozen revision or digests differ")
-    require(upload["createdAt"] and
-            not any(api.same_instant(upload["createdAt"], clock) for clock in (CREATED, EDITED, PACKAGED)),
-            f"{stage}: service acceptance lacks a distinct clock")
+    require(datetime.fromisoformat(upload["createdAt"]).timestamp() * 1000 > PACKAGED,
+            f"{stage}: service acceptance must be later than the offline package")
     rows = [(row, "lastModifiedAt") for row in observed["clocks"]["list"].values()]
     rows.append((observed["clocks"]["search"], "updatedAt"))
     for row, field in rows:
@@ -162,6 +165,119 @@ def check_search_hit(token, note_id, query, field):
     return {key: row[key] for key in ("id", "fieldLocations", "updatedAt")}
 
 
+def publish_with_resume(token, package, evidence):
+    version_id = package["versionId"]
+    note_id = package["noteId"]
+    version_path = f"{VERSIONS}/{version_id}"
+    begin = {key: package[key] for key in (
+        "versionId", "noteId", "baseVersionId", "inputJson", "manifestJson",
+    )}
+    begin["storageConsent"] = True
+
+    def put_part(file, part):
+        raw = package["fileBytes"][file["path"]]
+        piece = raw[part * api.NOTE_PART_SIZE:(part + 1) * api.NOTE_PART_SIZE]
+        sha = api.sha256_hex(piece)
+        path = f"{version_path}/files/{file['index']}/parts/{part}?sha256={sha}"
+        status, payload, headers = api.call_full("PUT", path, token=token, raw=piece)
+        receipt = response_error(status, payload, headers)
+        require(status == 200 and receipt["code"] == 0 and api.data_of(payload) == "分块已保存",
+                f"PUT {path} {receipt}")
+        return {"fileIndex": file["index"], "partIndex": part, "sha256": sha, **receipt}
+
+    def uploaded_parts(version):
+        return [{"fileIndex": file["index"], "partIndex": part}
+                for file in version["files"] for part in file["uploadedParts"]]
+
+    started = request("POST", VERSIONS, token, begin)
+    require(started["noteId"] == note_id and started["versionId"] == version_id and
+            started["phase"] == "Uploading" and not started["isCurrent"],
+            "Initial upload did not reserve the exact frozen version")
+    audio = [file for file in started["files"] if file["kind"] == "AudioChunk"]
+    require(len(audio) == 1 and audio[0]["partCount"] == 2 and
+            not any(file["uploadedParts"] for file in started["files"]),
+            "Expected a fresh upload with two parts of one audio material")
+    first_part = evidence["firstPart"] = put_part(audio[0], 0)
+    expected_parts = [{key: first_part[key] for key in ("fileIndex", "partIndex")}]
+    evidence["acceptanceAt"] = started["createdAt"]
+    saved = request("GET", version_path, token)["upload"]
+    evidence["uploadedPartsAfterFirstPut"] = uploaded_parts(saved)
+    require(saved["versionId"] == version_id and saved["noteId"] == note_id and
+            saved["phase"] == "Uploading" and not saved["isCurrent"] and
+            evidence["uploadedPartsAfterFirstPut"] == expected_parts,
+            "Version detail did not read back the acknowledged part in the uploading version")
+
+    incomplete = api.call_full("POST", f"{version_path}/complete", token=token)
+    evidence["incompleteComplete"] = response_error(*incomplete)
+    missing_current = api.call_full("GET", f"/api/v1/native-notes/{note_id}/current", token=token)
+    evidence["currentWhileIncomplete"] = response_error(*missing_current)
+    require(evidence["incompleteComplete"]["status"] == 409 and
+            evidence["incompleteComplete"]["code"] == 40901 and
+            evidence["incompleteComplete"]["correlationId"],
+            "Incomplete material did not retain an identifiable failure receipt")
+    require(evidence["currentWhileIncomplete"]["status"] == 404 and
+            evidence["currentWhileIncomplete"]["code"] == 40401,
+            "Partial upload unexpectedly appeared as the current note")
+
+    resumed = request("POST", VERSIONS, token, begin)
+    present = uploaded_parts(resumed)
+    evidence["uploadedPartsAtResume"] = present
+    require(resumed["noteId"] == note_id and resumed["versionId"] == version_id and
+            resumed["phase"] == "Uploading" and resumed["createdAt"] == started["createdAt"] and
+            present == expected_parts,
+            "Resuming the frozen version did not recognize the original part")
+    remaining = evidence["resumedParts"] = []
+    for file in resumed["files"]:
+        for part in range(file["partCount"]):
+            if part not in file["uploadedParts"]:
+                remaining.append(put_part(file, part))
+    require(any(receipt["fileIndex"] == audio[0]["index"] and receipt["partIndex"] == 1
+                for receipt in remaining), "Resume did not upload the missing audio part")
+    completed = request("POST", f"{version_path}/complete", token)
+    evidence["completed"] = {key: completed[key] for key in (
+        "noteId", "versionId", "currentVersionId", "isCurrent", "phase", "createdAt",
+    )}
+    require(completed["noteId"] == note_id and
+            completed["versionId"] == completed["currentVersionId"] == version_id and
+            completed["phase"] == "Uploaded" and completed["isCurrent"] and
+            completed["createdAt"] == started["createdAt"],
+            "Completed resume did not publish the same version and acceptance time")
+
+
+def read_transcript_source(token, done, search_hit, query):
+    task_id = done["asr"]["taskId"]
+    task_path = f"{ASR_TASKS}/{task_id}"
+    task = request("GET", task_path, token)
+    require(task["taskId"] == task_id and task["noteId"] == done["noteId"] and
+            task["versionId"] == done["versionId"] and task["phase"] == "Succeeded" and
+            task["totalSegments"] == 1,
+            "ASR task did not bind the successful fixture to the same note/version")
+    page = request("GET", f"{task_path}/segments?offset=0&limit=1", token)
+    require(page["total"] == 1 and len(page["items"]) == 1,
+            "Expected exactly one ASR segment in the fixture")
+    segment = page["items"][0]
+    transcript = segment.get("transcript") or ""
+    require(segment["index"] == 0 and segment["status"] == "Succeeded" and query in transcript,
+            "Search term did not come from the successfully transcribed segment")
+    locations = [location for location in search_hit["fieldLocations"]
+                 if location["field"] == "transcript"]
+    identified = [location for location in locations if any(
+        location.get(key) is not None for key in ("versionId", "taskId", "segmentIndex"))]
+    if identified:
+        require(any(location.get("taskId") == task_id and
+                    location.get("versionId") == task["versionId"] and
+                    location.get("segmentIndex") == segment["index"] and
+                    (location.get("evidenceId") is None or
+                     location["evidenceId"] == segment.get("evidenceId"))
+                    for location in identified),
+                "Search location does not identify the segment returned by the ASR API")
+    return {"noteId": task["noteId"], "versionId": task["versionId"], "taskId": task_id,
+            "segmentIndex": segment["index"], "status": segment["status"],
+            "evidenceId": segment.get("evidenceId"), "matchedText": query,
+            "transcriptSha256": api.sha256_hex(transcript.encode()),
+            "locationIncludesIdentity": bool(identified)}
+
+
 def exercise(token, with_audio, evidence):
     note_id = str(uuid.uuid4())
     query = "e139clock" + uuid.uuid4().hex[:12]
@@ -175,15 +291,18 @@ def exercise(token, with_audio, evidence):
         recordings.append({
             "schemaVersion": 1, "id": str(uuid.uuid4()), "noteId": note_id,
             "createdAtMillis": EDITED, "currentSegment": 1, "phase": "Completed",
-            "chunks": [{"segment": 1, "index": 1, "samples": 3 * api.AUDIO_SAMPLE_RATE,
+            "chunks": [{"segment": 1, "index": 1, "samples": 35 * api.AUDIO_SAMPLE_RATE,
                         "format": "wav", "mimeType": "audio/wav"}],
         })
     package = api.build_note_version(note_id, note, recordings, 1, PACKAGED)
     version_id = package["versionId"]
     evidence.update({"noteId": note_id, "versionId": version_id,
                      "recordingIds": [recording["id"] for recording in recordings]})
-    status, payload, failed_at = api.publish_note_version(token, package)
-    require(status == 200, f"Frozen upload {failed_at} {response_error(status, payload)}")
+    if with_audio:
+        publish_with_resume(token, package, evidence.setdefault("uploadResume", {}))
+    else:
+        status, payload, failed_at = api.publish_note_version(token, package)
+        require(status == 200, f"Frozen upload {failed_at} {response_error(status, payload, {})}")
 
     state_path = f"{PROCESSING}?noteId={note_id}&versionId={version_id}"
     evidence["before"] = read_note(token, note_id, query)
@@ -245,7 +364,13 @@ def exercise(token, with_audio, evidence):
     require(by_kind["IndependentAnalysis"]["sourceCompleteRecordVersionId"] == record["versionId"],
             "The analysis did not use this task's complete record")
     if with_audio:
-        evidence["transcriptSearch"] = check_search_hit(token, note_id, "真实浏览器核对", "transcript")
+        transcript_query = "真实浏览器核对"
+        evidence["transcriptSearch"] = check_search_hit(token, note_id, transcript_query, "transcript")
+        evidence["transcriptSource"] = read_transcript_source(
+            token, done, evidence["transcriptSearch"], transcript_query)
+        if os.environ.get("A02A04_STRICT") == "1":
+            require(evidence["transcriptSource"]["locationIncludesIdentity"],
+                    "Strict acceptance requires versionId, taskId and segmentIndex in the search hit")
 
     # Selecting a generated candidate is a separate action from processing.
     path = f"/api/v1/native-notes/derived-artifacts/{record['artifactId']}/select"
