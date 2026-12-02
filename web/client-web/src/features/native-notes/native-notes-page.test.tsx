@@ -1300,7 +1300,7 @@ describe('NativeNotesPage', () => {
     })
     page(`/native-notes?folder=${folderId}`)
 
-    await userEvent.click(screen.getByRole('button', { name: /新建笔记/ }))
+    await userEvent.click(screen.getAllByRole('button', { name: /新建笔记/ })[0]!)
     await userEvent.type(screen.getByLabelText('笔记标题'), '目录内新笔记')
     await userEvent.clear(screen.getByLabelText('正文块 1'))
     await userEvent.type(screen.getByLabelText('正文块 1'), '保存到当前目录')

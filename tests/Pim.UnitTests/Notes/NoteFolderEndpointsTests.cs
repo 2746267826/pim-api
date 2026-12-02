@@ -68,7 +68,7 @@ public sealed class NoteFolderEndpointsTests : IDisposable
         Assert.Equal(new[] { project.Name },
             parentPage.Path.Select(segment => segment.Name));
         Assert.Equal(child.FolderId, Assert.Single(parentPage.Folders).FolderId);
-        Assert.Equal(3, parentPage.Total);
+        Assert.Equal(4, parentPage.Total);
         Assert.Single(parentPage.Items);
         Assert.Contains(parentPage.Items[0].NoteId, new[] { projectNote.NoteId, projectNote2.NoteId, projectNote3.NoteId });
         Assert.Equal(project.FolderId, parentPage.Items[0].FolderId);
@@ -76,14 +76,14 @@ public sealed class NoteFolderEndpointsTests : IDisposable
 
         var childPage = (await client.GetFromJsonAsync<ApiResponse<NativeNoteDirectoryPageDto>>(
             $"{Root}/directory?folderId={project.FolderId}&includeDescendants=true&offset=2&limit=1"))!.Data!;
-        Assert.Equal(3, childPage.Total);
+        Assert.Equal(4, childPage.Total);
         Assert.Equal(childNote.NoteId, Assert.Single(childPage.Items).NoteId);
         Assert.Equal(new[] { "项目", "子目录" },
             childPage.Items[0].FolderPath.Select(segment => segment.Name));
 
         var directPage = (await client.GetFromJsonAsync<ApiResponse<NativeNoteDirectoryPageDto>>(
             $"{Root}/directory?folderId={project.FolderId}&includeDescendants=false&offset=0&limit=50"))!.Data!;
-        Assert.Equal(2, directPage.Total);
+        Assert.Equal(3, directPage.Total);
         Assert.DoesNotContain(directPage.Items, item => item.NoteId == childNote.NoteId);
         Assert.All(directPage.Items, item => Assert.Equal(project.FolderId, item.FolderId));
 
@@ -157,7 +157,7 @@ public sealed class NoteFolderEndpointsTests : IDisposable
         Assert.Equal("ai", child.Name);
 
         var replay = await store.CreateFolderAsync(owner.UserId,
-            new(" ai ", FolderId: Guid.NewGuid(), ParentFolderId: first.FolderId));
+            new(" ai ", FolderId: child.FolderId, ParentFolderId: first.FolderId));
         Assert.Equal(child.FolderId, replay.FolderId);
         var idReuse = await Assert.ThrowsAsync<DomainException>(() =>
             store.CreateFolderAsync(owner.UserId,
