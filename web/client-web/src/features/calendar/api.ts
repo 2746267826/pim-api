@@ -100,6 +100,7 @@ function buildTasksQuery(params: TasksPagedParams): string {
   if (params.inbox !== undefined) q.set('inbox', String(params.inbox))
   if (params.search) q.set('search', params.search)
   if (params.calendarId) q.set('calendarId', params.calendarId)
+  if (params.taskBookId) q.set('taskBookId', params.taskBookId)
   for (const status of params.status ?? []) q.append('status', status)
   if (params.priority !== undefined) q.set('priority', String(params.priority))
   if (params.plannedFrom) q.set('plannedFrom', params.plannedFrom)

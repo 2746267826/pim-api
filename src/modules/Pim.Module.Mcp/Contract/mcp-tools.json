@@ -537,7 +537,7 @@
   },
   {
     "name": "get_tasks",
-    "description": "List tasks. Returns PagedResult<TaskResponse>, default page=1/pageSize=20. statuses is an array of NEEDS-ACTION, IN-PROCESS, COMPLETED, CANCELLED and filters with OR semantics; an empty array means no status filter, duplicates are ignored, and any unknown/blank/lowercase/padded value rejects the whole call. status is a deprecated single-value alias; never send both status and statuses.",
+    "description": "List tasks. Returns PagedResult<TaskResponse>, default page=1/pageSize=20. statuses is an array of NEEDS-ACTION, IN-PROCESS, COMPLETED, CANCELLED and filters with OR semantics; an empty array means no status filter, duplicates are ignored, and any unknown/blank/lowercase/padded value rejects the whole call. status is a deprecated single-value alias; never send both status and statuses. search, priority, plannedFrom/plannedTo, dueFrom/dueTo and taskBookId are ANDed with the status filter and applied before pagination, so totalCount is the filtered total.",
     "inputSchema": {
       "properties": {
         "status": {
@@ -582,6 +582,19 @@
           "title": "Statuses",
           "description": "Multiple task statuses combined with OR. Empty array or null means no status filter; duplicates are deduplicated. Every element must be an exact supported value."
         },
+        "search": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Search",
+          "description": "Substring filter on the task title, ANDed with the other filters."
+        },
         "calendarId": {
           "anyOf": [
             {
@@ -593,6 +606,84 @@
           ],
           "default": null,
           "title": "Calendarid"
+        },
+        "taskBookId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Taskbookid",
+          "description": "Restrict to one task book owned by the caller. Applied before pagination and totalCount; an unknown or foreign book id returns an empty page."
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Priority",
+          "description": "Exact task priority, ANDed with the other filters."
+        },
+        "plannedFrom": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Plannedfrom",
+          "description": "Inclusive lower bound on the planned start (dtStart), ISO 8601, ANDed with the other filters."
+        },
+        "plannedTo": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Plannedto",
+          "description": "Inclusive upper bound on the planned start (dtStart), ISO 8601, ANDed with the other filters."
+        },
+        "dueFrom": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Duefrom",
+          "description": "Inclusive lower bound on the due time, ISO 8601, ANDed with the other filters."
+        },
+        "dueTo": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dueto",
+          "description": "Inclusive upper bound on the due time, ISO 8601, ANDed with the other filters."
         },
         "page": {
           "default": 1,
