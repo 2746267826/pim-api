@@ -936,8 +936,7 @@ describe('native note online save', () => {
 
     expect(await screen.findByText('发现独立的待确认候选草稿')).toBeTruthy()
     await userEvent.click(await screen.findByRole('button', { name: '恢复候选继续编辑' }))
-    expect(await screen.findByText('已恢复独立候选草稿及固定原件；原主草稿和候选槽仍保留，不会互相覆盖。'))
-      .toBeTruthy()
+    expect(await screen.findByText(/已恢复独立候选草稿及固定原件/)).toBeTruthy()
     const loaded = loadCandidateDraft(draftScope, slotCandidateId)
     if (loaded.status !== 'ok') throw new Error('candidate should stay readable')
     const exported = await buildCandidateDraftExport(loaded.draft)

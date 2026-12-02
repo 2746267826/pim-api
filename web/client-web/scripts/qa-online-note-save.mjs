@@ -1759,22 +1759,64 @@ try {
     const noteId = randomUUID()
     const baseTitle = `非规范 ink 基线 ${suffix}`
     const baseBody = `非规范 ink 基线正文 ${suffix}`
+    const currentTitle = `非规范 ink 当前 ${suffix}`
+    const currentBody = `非规范 ink 当前正文 ${suffix}`
     const candidateTitle = `非规范 ink 候选 ${suffix}`
     const base = await uploadMediaNoteMaterial(
       ownerToken, noteId, null, baseTitle, baseBody, { rawInkJson })
     assert(base.upload.phase === 'Uploaded', `非规范 ink 基线阶段=${base.upload.phase}`)
     assert(base.ink, '非规范 ink 基线缺少手写材料')
     assert(base.ink.rawInkJson === rawInkJson, '固定材料上传未保留原始 ink JSON')
-    const storedBase = await current(ownerToken, noteId)
-    assert(storedBase.inputJson.includes('"width":320.0'),
+    const currentVersion = await uploadMediaNoteMaterial(
+      ownerToken, noteId, base.versionId, currentTitle, currentBody, {
+        rawInkJson,
+        photoBlockId: base.photo.blockId,
+        photoAssetId: base.photo.assetId,
+        inkBlockId: base.ink.blockId,
+      })
+    assert(currentVersion.upload.phase === 'Uploaded' && currentVersion.upload.isCurrent === true,
+      `非规范 ink 当前版阶段=${currentVersion.upload.phase}`)
+    const storedCurrent = await current(ownerToken, noteId)
+    assert(storedCurrent.inputJson.includes('"width":320.0'),
       '服务端未保留源 input 中的 320.0 原始 JSON')
-    assert(JSON.parse(storedBase.inputJson).note.blocks
+    assert(JSON.parse(storedCurrent.inputJson).note.blocks
       .find((block) => block.id === base.ink.blockId)?.ink?.width === 320,
-    '服务端解析后的 ink 尺寸不是 320')
+      '服务端解析后的 ink 尺寸不是 320')
 
+    const mainKey = await (async () => {
+      const setupPage = await newPage(ownerContext, 'owner-fixed-ink-320-stale-main')
+      await openNotesPage(setupPage)
+      const key = await setupPage.evaluate(({ ownerId, targetNoteId, mainBlockId, staleBaseId }) => {
+        const storageKey = [
+          'pim.nativeNoteDraft.v1',
+          encodeURIComponent(ownerId),
+          encodeURIComponent(location.origin),
+          targetNoteId,
+        ].join('/')
+        localStorage.setItem(storageKey, JSON.stringify({
+          schemaVersion: 1,
+          binding: { ownerId, serverBinding: location.origin, noteId: targetNoteId },
+          title: '非规范 ink 旧主槽',
+          blocks: [{ kind: 'markdown', id: mainBlockId, text: '非规范 ink 旧主槽正文' }],
+          baseVersionId: staleBaseId,
+          updatedAt: new Date().toISOString(),
+          localRevision: 1,
+          localWriteId: 'qa-fixed-ink-320-stale-main',
+        }))
+        return storageKey
+      }, {
+        ownerId: ids.ownerUserId,
+        targetNoteId: noteId,
+        mainBlockId: randomUUID(),
+        staleBaseId: randomUUID(),
+      })
+      await setupPage.close()
+      return key
+    })()
     const freezePage = await newPage(ownerContext, 'owner-fixed-ink-320-freeze')
     await freezePage.route('**/api/v1/native-notes/versions/*/clone', (route) => route.abort())
-    await openNote(freezePage, noteId, baseTitle, baseBody)
+    await openNote(freezePage, noteId, currentTitle, currentBody)
+    await freezePage.getByText('本机草稿基于旧版本，未自动载入').waitFor({ timeout: 30000 })
     await freezePage.locator('input#native-note-title').fill(candidateTitle)
     await freezePage.getByRole('button', { name: '保存笔记' }).first().click()
     await freezePage.waitForFunction((target) => Object.keys(localStorage).some((key) =>
@@ -1793,7 +1835,6 @@ try {
       `冻结草稿原始 ink JSON 长度=${frozenInk.rawInkJsonSize}`)
     assert(frozenInk.sha256 === base.ink.sha256, '冻结草稿 ink 摘要与源包不一致')
     assert(frozenInk.ink?.width === 320, '冻结草稿解析对象尺寸不是 320')
-    const mainKey = seeded.key.replace(/\/candidate\/[^/]+$/, '')
     await freezePage.close()
 
     const page = await newPage(ownerContext, 'owner-fixed-ink-320-reopen')
