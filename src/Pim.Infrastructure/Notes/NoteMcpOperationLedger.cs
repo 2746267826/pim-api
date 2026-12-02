@@ -1,4 +1,3 @@
-using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using Pim.Infrastructure.Data;
@@ -142,11 +141,11 @@ internal interface INoteMcpOperationLedger
         CancellationToken ct);
 
     /// <summary>
-    /// Owners that currently have at least one completed response older than the configured
-    /// retention window. Used by the background sweeper so an idle owner is folded without
-    /// requiring another MCP read or write. Pending/failed/unknown identities are excluded.
+    /// Owners that need background maintenance: an expired completed response body, or a
+    /// committed retained-count change whose level-1 gauge publication has not succeeded yet.
+    /// Pending/failed/unknown identities are never selected for folding.
     /// </summary>
-    Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(DateTimeOffset now,
+    Task<IReadOnlyList<Guid>> FindOwnersNeedingMaintenanceAsync(DateTimeOffset now,
         int maxOwners, CancellationToken ct);
 
     Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now, CancellationToken ct);
@@ -256,7 +255,7 @@ internal sealed class PostgresNoteMcpOperationLedger(
                 var retained = (long)(await countCommand.ExecuteScalarAsync(ct)
                     ?? throw new InvalidOperationException(
                         "Failed to read native-note MCP retained usage"));
-                return new RetainedUsageSnapshot(db, transaction, retained);
+                return new RetainedUsageSnapshot(db, transaction, owner, retained);
             }
             catch
             {
@@ -297,7 +296,13 @@ internal sealed class PostgresNoteMcpOperationLedger(
             // Completion and capacity/age folding are one durable boundary. A process exit
             // after this commit can no longer leave a 50,001st full response behind.
             if (affected == 1)
+            {
                 await FoldResponsesAsync(db, owner, completedAt, ct);
+                // The completion changed the retained count. Mark the owner in the same
+                // transaction so a failed gauge publication is retried by a later sweep even
+                // when the account stays idle.
+                await MarkUsagePublishPendingAsync(db, owner, completedAt, ct);
+            }
             var after = await CountRetainedResponsesAsync(db, owner, ct);
             await transaction.CommitAsync(ct);
             return new NoteMcpOperationCompletionResult(affected == 1, before, after);
@@ -331,25 +336,35 @@ internal sealed class PostgresNoteMcpOperationLedger(
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
             await LockOwnerAsync(db, owner, ct);
             var folded = await FoldResponsesAsync(db, owner, now, ct);
+            if (folded > 0)
+                await MarkUsagePublishPendingAsync(db, owner, now, ct);
             var retained = await CountRetainedResponsesAsync(db, owner, ct);
             await transaction.CommitAsync(ct);
             return new NoteMcpOperationPurgeResult(retained, folded);
         });
     }
 
-    public async Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(DateTimeOffset now,
+    public async Task<IReadOnlyList<Guid>> FindOwnersNeedingMaintenanceAsync(DateTimeOffset now,
         int maxOwners, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxOwners);
         var cutoff = now - TimeSpan.FromDays(_limits.ResponseRetentionDays);
         await using var db = new PimDbContext(options);
         return await db.Database.SqlQuery<Guid>($"""
-            SELECT DISTINCT "owner_id" AS "Value"
-            FROM "note_mcp_operations"
-            WHERE "state" = 'completed'
-              AND "response_json" IS NOT NULL
-              AND "completed_at" < {cutoff}
-            ORDER BY "owner_id"
+            SELECT "owner_id" AS "Value"
+            FROM (
+                SELECT "owner_id", 0 AS "priority", "requested_at" AS "sort_at"
+                FROM "note_mcp_usage_publish_pending"
+                UNION ALL
+                SELECT "owner_id", 1 AS "priority", min("completed_at") AS "sort_at"
+                FROM "note_mcp_operations"
+                WHERE "state" = 'completed'
+                  AND "response_json" IS NOT NULL
+                  AND "completed_at" < {cutoff}
+                GROUP BY "owner_id"
+            ) AS "candidates"
+            GROUP BY "owner_id"
+            ORDER BY min("priority"), min("sort_at")
             LIMIT {maxOwners}
             """).ToListAsync(ct);
     }
@@ -364,7 +379,7 @@ internal sealed class PostgresNoteMcpOperationLedger(
         {
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
             await LockOwnerAsync(db, owner, ct);
-            await db.Database.ExecuteSqlInterpolatedAsync($"""
+            var affected = await db.Database.ExecuteSqlInterpolatedAsync($"""
                 WITH ranked AS (
                     SELECT "request_id",
                            row_number() OVER (
@@ -387,6 +402,8 @@ internal sealed class PostgresNoteMcpOperationLedger(
                   AND (target."completed_at" < {cutoff}
                        OR ranked."position" > {_limits.MaxCompletedResponsesPerOwner})
                 """, ct);
+            if (affected > 0)
+                await MarkUsagePublishPendingAsync(db, owner, now, ct);
             await transaction.CommitAsync(ct);
         });
     }
@@ -461,17 +478,42 @@ internal sealed class PostgresNoteMcpOperationLedger(
             x.OwnerId == owner && x.State == NoteMcpOperationStates.Completed &&
             x.ResponseJson != null, ct);
 
-    private sealed class RetainedUsageSnapshot(PimDbContext db, DbTransaction transaction,
-        long retainedResponses) : INoteMcpOperationUsageSnapshot
+    private static Task MarkUsagePublishPendingAsync(PimDbContext db, Guid owner,
+        DateTimeOffset requestedAt, CancellationToken ct)
+        => db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "note_mcp_usage_publish_pending" ("owner_id", "requested_at")
+            VALUES ({owner}, {requestedAt})
+            ON CONFLICT ("owner_id")
+            DO UPDATE SET "requested_at" = EXCLUDED."requested_at"
+            """, ct);
+
+    private sealed class RetainedUsageSnapshot(PimDbContext db, NpgsqlTransaction transaction,
+        Guid owner, long retainedResponses) : INoteMcpOperationUsageSnapshot
     {
+        private bool _completed;
+
         public long RetainedResponses { get; } = retainedResponses;
+
+        public async Task CompleteAsync(CancellationToken ct)
+        {
+            await using var delete = new NpgsqlCommand(
+                "DELETE FROM note_mcp_usage_publish_pending WHERE owner_id = @owner",
+                transaction.Connection, transaction);
+            delete.Parameters.AddWithValue("owner", owner);
+            await delete.ExecuteNonQueryAsync(ct);
+            await transaction.CommitAsync(ct);
+            _completed = true;
+        }
 
         public async ValueTask DisposeAsync()
         {
             try
             {
-                // The transaction is read-only; rollback releases the advisory xact lock.
-                await transaction.RollbackAsync(CancellationToken.None);
+                if (!_completed)
+                {
+                    // Rollback leaves the pending marker in place so the sweeper retries.
+                    await transaction.RollbackAsync(CancellationToken.None);
+                }
             }
             catch
             {
@@ -497,4 +539,5 @@ internal sealed class PostgresNoteMcpOperationLedger(
 internal interface INoteMcpOperationUsageSnapshot : IAsyncDisposable
 {
     long RetainedResponses { get; }
+    Task CompleteAsync(CancellationToken ct);
 }

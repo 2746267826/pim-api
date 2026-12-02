@@ -2356,6 +2356,22 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.ToTable("note_mcp_operations");
                 });
 
+            modelBuilder.Entity("Pim.Infrastructure.Data.Entities.NoteMcpUsagePublishPendingEntity", b =>
+                {
+                    b.Property<Guid>("OwnerId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
+                    b.Property<DateTimeOffset>("RequestedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("requested_at");
+
+                    b.HasKey("OwnerId");
+
+                    b.ToTable("note_mcp_usage_publish_pending");
+                });
+
             modelBuilder.Entity("Pim.Infrastructure.Data.Entities.NoteProcessingPreferenceEntity", b =>
                 {
                     b.Property<Guid>("OwnerId")

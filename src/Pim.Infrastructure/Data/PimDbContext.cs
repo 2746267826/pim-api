@@ -88,6 +88,8 @@ public class PimDbContext : DbContext
     public DbSet<NoteAsrSegmentEvidenceEntity> NoteAsrSegmentEvidence => Set<NoteAsrSegmentEvidenceEntity>();
     public DbSet<NoteAsrBatchJobEntity> NoteAsrBatchJobs => Set<NoteAsrBatchJobEntity>();
     public DbSet<NoteMcpOperationEntity> NoteMcpOperations => Set<NoteMcpOperationEntity>();
+    public DbSet<NoteMcpUsagePublishPendingEntity> NoteMcpUsagePublishPending =>
+        Set<NoteMcpUsagePublishPendingEntity>();
 
     public override int SaveChanges()
     {
@@ -328,6 +330,12 @@ public class PimDbContext : DbContext
             e.Property(x => x.Message).HasMaxLength(500);
             e.Property(x => x.ErrorMessage).HasMaxLength(500);
             e.HasIndex(x => new { x.OwnerId, x.State, x.CompletedAt });
+        });
+
+        modelBuilder.Entity<NoteMcpUsagePublishPendingEntity>(e =>
+        {
+            e.HasKey(x => x.OwnerId);
+            e.ToTable("note_mcp_usage_publish_pending");
         });
 
         modelBuilder.Entity<NoteAsrNodeEntity>(e =>

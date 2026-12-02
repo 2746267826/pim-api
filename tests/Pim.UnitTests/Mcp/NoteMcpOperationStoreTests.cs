@@ -814,7 +814,7 @@ public sealed class NoteMcpOperationStoreTests
             }
         }
 
-        public async Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(
+        public async Task<IReadOnlyList<Guid>> FindOwnersNeedingMaintenanceAsync(
             DateTimeOffset now, int maxOwners, CancellationToken ct)
         {
             await Task.Yield();
@@ -910,6 +910,8 @@ public sealed class NoteMcpOperationStoreTests
             : INoteMcpOperationUsageSnapshot
         {
             public long RetainedResponses { get; } = retainedResponses;
+
+            public Task CompleteAsync(CancellationToken ct) => Task.CompletedTask;
 
             public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         }

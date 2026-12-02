@@ -11,13 +11,14 @@ namespace Pim.Infrastructure.Notes;
 /// entry point for that idle-owner path.
 ///
 /// <para>
-/// The sweep only selects completed rows with a retained response body. Pending, failed and
-/// unknown identities are never selected. Each owner is folded through
+/// The sweep selects owners with an expired retained response body or a durable pending
+/// level-1 usage publication. Pending, failed and unknown identities are never selected for
+/// folding. Each owner is folded through
 /// <see cref="INoteMcpOperationLedger.PurgeResponsesAsync"/>, which reuses the same per-owner
 /// PostgreSQL advisory transaction lock and conditional update as the completion path. Multiple
 /// API instances may run a sweep concurrently; the loser observes zero foldable rows after the
-/// winner commits. A single owner failure is logged and retried on the next interval without
-/// blocking other owners.
+/// winner commits. A failed fold or usage publication is counted and retried on the next interval
+/// without blocking other owners; a successful publication clears the durable marker.
 /// </para>
 /// </summary>
 public sealed class NoteMcpOperationRetentionSweeper(
@@ -64,7 +65,7 @@ public sealed class NoteMcpOperationRetentionSweeper(
         await using var scope = scopeFactory.CreateAsyncScope();
         var ledger = scope.ServiceProvider.GetRequiredService<INoteMcpOperationLedger>();
         var now = _clock.GetUtcNow();
-        var owners = await ledger.FindOwnersNeedingResponseFoldAsync(now, OwnerBatchSize, ct);
+        var owners = await ledger.FindOwnersNeedingMaintenanceAsync(now, OwnerBatchSize, ct);
 
         long folded = 0;
         var failedOwners = 0;
@@ -76,7 +77,9 @@ public sealed class NoteMcpOperationRetentionSweeper(
                 folded += result.FoldedResponses;
                 // The fold committed above; re-read the committed retained count so this
                 // instance's level-1 gauge follows the fold even when the account stays idle.
-                await NoteMcpOperationUsagePublisher.PublishRetainedAsync(ledger, owner, logger);
+                if (!await NoteMcpOperationUsagePublisher.PublishRetainedAsync(
+                        ledger, owner, logger))
+                    failedOwners++;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -86,7 +89,7 @@ public sealed class NoteMcpOperationRetentionSweeper(
             {
                 failedOwners++;
                 logger.LogWarning(error,
-                    "Failed to fold expired native-note MCP responses for owner {Owner}",
+                    "Failed to fold/publish native-note MCP retention state for owner {Owner}",
                     owner);
             }
         }

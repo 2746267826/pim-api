@@ -1386,9 +1386,9 @@ public sealed class NoteMcpOperationStoreRealDbTests
             DateTimeOffset now, CancellationToken ct)
             => inner.PurgeResponsesAsync(owner, now, ct);
 
-        public Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(
+        public Task<IReadOnlyList<Guid>> FindOwnersNeedingMaintenanceAsync(
             DateTimeOffset now, int maxOwners, CancellationToken ct)
-            => inner.FindOwnersNeedingResponseFoldAsync(now, maxOwners, ct);
+            => inner.FindOwnersNeedingMaintenanceAsync(now, maxOwners, ct);
 
         public Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now,
             CancellationToken ct) => inner.PurgeResponseAsync(owner, requestId, now, ct);
@@ -1425,9 +1425,9 @@ public sealed class NoteMcpOperationStoreRealDbTests
             DateTimeOffset now, CancellationToken ct)
             => throw new InvalidOperationException("synthetic purge failure");
 
-        public Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(
+        public Task<IReadOnlyList<Guid>> FindOwnersNeedingMaintenanceAsync(
             DateTimeOffset now, int maxOwners, CancellationToken ct)
-            => inner.FindOwnersNeedingResponseFoldAsync(now, maxOwners, ct);
+            => inner.FindOwnersNeedingMaintenanceAsync(now, maxOwners, ct);
 
         public Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now,
             CancellationToken ct) => throw new InvalidOperationException("synthetic purge failure");
@@ -1470,9 +1470,9 @@ public sealed class NoteMcpOperationStoreRealDbTests
             DateTimeOffset now, CancellationToken ct)
             => inner.PurgeResponsesAsync(owner, now, ct);
 
-        public Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(
+        public Task<IReadOnlyList<Guid>> FindOwnersNeedingMaintenanceAsync(
             DateTimeOffset now, int maxOwners, CancellationToken ct)
-            => inner.FindOwnersNeedingResponseFoldAsync(now, maxOwners, ct);
+            => inner.FindOwnersNeedingMaintenanceAsync(now, maxOwners, ct);
 
         public Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now,
             CancellationToken ct) => inner.PurgeResponseAsync(owner, requestId, now, ct);
@@ -1507,9 +1507,9 @@ public sealed class NoteMcpOperationStoreRealDbTests
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
             => inner.FailAsync(owner, requestId, state, errorCode, errorMessage, completedAt, ct);
 
-        public Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(
+        public Task<IReadOnlyList<Guid>> FindOwnersNeedingMaintenanceAsync(
             DateTimeOffset now, int maxOwners, CancellationToken ct)
-            => inner.FindOwnersNeedingResponseFoldAsync(now, maxOwners, ct);
+            => inner.FindOwnersNeedingMaintenanceAsync(now, maxOwners, ct);
 
         public Task<NoteMcpOperationPurgeResult> PurgeResponsesAsync(Guid owner,
             DateTimeOffset now, CancellationToken ct)
