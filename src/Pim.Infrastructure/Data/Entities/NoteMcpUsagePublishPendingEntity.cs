@@ -9,6 +9,7 @@ namespace Pim.Infrastructure.Data.Entities;
 /// when the account is idle and has no expired response left to fold.
 /// </summary>
 [Table("note_mcp_usage_publish_pending")]
+[PrimaryKey(nameof(OwnerId))]
 public sealed class NoteMcpUsagePublishPendingEntity
 {
     [Column("owner_id")] public Guid OwnerId { get; set; }
