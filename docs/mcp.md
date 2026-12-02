@@ -697,13 +697,13 @@ async def get_events(start: str, end: str, redactUrls: bool = True, page: int = 
 ```
 
 #### `get_tasks` — List tasks.
-- **API**: `GET /calendar/tasks?status&status&calendarId`（重复 `status` 即 OR 集合 / repeated `status` means OR）
-- **参数**: `statuses?: string[]`（当前口径；元素为 `NEEDS-ACTION` / `IN-PROCESS` / `COMPLETED` / `CANCELLED`，空数组表示不筛选，重复值去重，任意非法值整单 400）；`status?: string`（旧单值调用兼容，禁止与 `statuses` 同时使用）；`calendarId?,page/pageSize`
+- **API**: `GET /calendar/tasks?status&status&search&calendarId&taskBookId&priority&plannedFrom&plannedTo&dueFrom&dueTo&page&pageSize`（重复 `status` 即 OR 集合 / repeated `status` means OR）
+- **参数**: `statuses?: string[]`（当前口径；元素为 `NEEDS-ACTION` / `IN-PROCESS` / `COMPLETED` / `CANCELLED`，空数组表示不筛选，重复值去重，任意非法值整单 400）；`status?: string`（旧单值调用兼容，禁止与 `statuses` 同时使用）；`search?`、`priority?`、`plannedFrom?/plannedTo?`、`dueFrom?/dueTo?`、`taskBookId?` 与状态按 AND 组合，并在分页与 `totalCount` 之前生效；`calendarId?,page/pageSize`
 - **返回**: `PagedResult<TaskResponse>`
 
 **签名 / Signature**
 ```python
-async def get_tasks(page: int = 1, pageSize: int = 20, statuses?: list[str] = None) -> Any: ...
+async def get_tasks(page: int = 1, pageSize: int = 20, statuses?: list[str] = None, search: str | None = None, calendarId: str | None = None, taskBookId: str | None = None, priority: int | None = None, plannedFrom: str | None = None, plannedTo: str | None = None, dueFrom: str | None = None, dueTo: str | None = None) -> Any: ...
 ```
 
 **返回示例 / Success**

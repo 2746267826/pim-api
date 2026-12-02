@@ -229,6 +229,9 @@ jobs:
           export PIM_LOG_DIR="$RUNNER_TEMP/pim-logs"
           export PIM_BOOTSTRAP_LOG_PATH="$RUNNER_TEMP/pim-bootstrap/pim-api-bootstrap.jsonl"
           mkdir -p "$PIM_LOG_DIR" "$RUNNER_TEMP/pim-bootstrap"
+          # 笔记材料落到一次性临时目录，不碰宿主机 /data。
+          export NativeNotes__StorageRoot="$RUNNER_TEMP/native-notes"
+          export ManagedStorage__Root="$RUNNER_TEMP/native-notes/binary"
           export ASPNETCORE_ENVIRONMENT=Test
           export ASPNETCORE_URLS=http://127.0.0.1:5999
 
@@ -776,6 +779,11 @@ jobs:
           export PIM_LOG_DIR="$RUNNER_TEMP/pim-logs"
           export PIM_BOOTSTRAP_LOG_PATH="$RUNNER_TEMP/pim-bootstrap/pim-api-bootstrap.jsonl"
           mkdir -p "$PIM_LOG_DIR" "$RUNNER_TEMP/pim-bootstrap"
+          # 笔记材料与文件模块分片都必须离开 runner 上不可写的 /data。
+          export NativeNotes__StorageRoot="$RUNNER_TEMP/native-notes"
+          export ManagedStorage__Root="$RUNNER_TEMP/native-notes/binary"
+          # A05 浏览器直接请求 Test API；只放行本次 preview 来源。
+          export Cors__AllowedOrigins="http://127.0.0.1:4173"
           export ASPNETCORE_ENVIRONMENT=Test
           export ASPNETCORE_URLS=http://127.0.0.1:5999
 
@@ -816,6 +824,10 @@ jobs:
           umask 077
           printf 'Ci-%s-Tmp!9' "$(openssl rand -hex 8)" > "$RUNNER_TEMP/acceptance-password"
           chmod 600 "$RUNNER_TEMP/acceptance-password"
+          # A05 合成账号密码只存在于本次 runner 的 600 文件中，不写日志、不进工件。
+          umask 077
+          printf 'A05-%s-Tmp!9' "$(openssl rand -hex 8)" > "$RUNNER_TEMP/a05-password"
+          chmod 600 "$RUNNER_TEMP/a05-password"
 
           # 等 fake-ai
           for _ in $(seq 1 30); do
@@ -835,7 +847,7 @@ jobs:
           npm ci
           npm run build
 
-      - name: 安装 Chromium（首次管理员浏览器验收）
+      - name: 安装 Chromium（首次管理员 + A05 目录浏览器验收）
         working-directory: web/client-web
         run: npx playwright install --with-deps chromium
 
@@ -925,6 +937,21 @@ jobs:
           export PIM_BOOTSTRAP_TOKEN="$(cat "$RUNNER_TEMP/bootstrap-token")"
           export PIM_QA_PASSWORD="$(cat "$RUNNER_TEMP/acceptance-password")"
           node scripts/qa-first-admin.mjs
+      # A05 正式目录入口：真实 Chromium + 真实 Test API + 本次一次性 PostgreSQL。
+      # 目录元数据走真实 API，浏览器只操作可见页面；不使用生产数据或外部账号。
+      - name: A05 目录真实浏览器验收
+        working-directory: web/client-web
+        env:
+          A05_API_BASE: ${{ env.API_BASE }}
+          A05_WEB_BASE: http://127.0.0.1:4173
+          A05_ARTIFACT_DIR: ${{ runner.temp }}/a05-directory-browser
+        run: |
+          set +e
+          A05_ACCEPTANCE_PASSWORD="$(cat "$RUNNER_TEMP/a05-password")" \
+            node scripts/a05-directory-acceptance.mjs 2>&1 \
+            | tee "$RUNNER_TEMP/a05-directory-browser.log"
+          RC=${PIPESTATUS[0]}
+          exit $RC
 
       - name: 停止服务
         if: always()
@@ -937,6 +964,80 @@ jobs:
           pkill -f 'vite preview' 2>/dev/null || true
           sleep 2
           echo "已停止"
+
+      - name: 上传前脱敏与逐值检查
+        id: scan
+      - name: A05 工件凭据扫描
+        if: always()
+        run: |
+          set -euo pipefail
+          PASSWORD_FILE="$RUNNER_TEMP/a05-password"
+          ARTIFACT="$RUNNER_TEMP/a05-directory-browser"
+          LOG="$RUNNER_TEMP/a05-directory-browser.log"
+          SCAN=()
+          for FILE in "$LOG" "$RUNNER_TEMP/api.log" \
+            "$RUNNER_TEMP/fake-ai.log" "$RUNNER_TEMP/preview.log"; do
+            [ -f "$FILE" ] && SCAN+=("$FILE")
+          done
+          if [ -d "$ARTIFACT" ]; then
+            while IFS= read -r -d '' FILE; do
+              SCAN+=("$FILE")
+            done < <(find "$ARTIFACT" -type f -print0)
+          fi
+          if [ "${#SCAN[@]}" -eq 0 ]; then
+            echo "::warning::A05 未产生可扫描工件"
+            exit 0
+          fi
+          if [ ! -s "$PASSWORD_FILE" ]; then
+            echo "::error::缺少本次 A05 临时密码文件，无法确认工件未泄漏凭据"
+            exit 1
+          fi
+          if grep -a -F -f "$PASSWORD_FILE" "${SCAN[@]}" >/dev/null; then
+            echo "::error::A05 临时密码出现在验收工件中"
+            exit 1
+          fi
+          if grep -a -n -E '"(accessToken|refreshToken)"[[:space:]]*:|pim\.(accessToken|refreshToken)[[:space:]]*[=:]|Authorization:[[:space:]]*Bearer' \
+            "${SCAN[@]}" >/dev/null; then
+            echo "::error::A05 验收工件疑似包含访问令牌"
+            exit 1
+          fi
+          echo "✅ A05 工件未包含本次临时密码或访问令牌"
+
+      - name: 生成 A05 工件 SHA-256
+        if: always()
+        run: |
+          set -euo pipefail
+          ARTIFACT="$RUNNER_TEMP/a05-directory-browser"
+          mkdir -p "$ARTIFACT"
+          (
+            cd "$RUNNER_TEMP"
+            if [ -d a05-directory-browser ]; then
+              find a05-directory-browser -type f ! -name SHA256SUMS -print0 \
+                | sort -z | xargs -0 -r sha256sum
+            fi
+            [ -f a05-directory-browser.log ] && sha256sum a05-directory-browser.log
+          ) > "$ARTIFACT/SHA256SUMS"
+          cat "$ARTIFACT/SHA256SUMS"
+
+      - name: A05 结果摘要
+        if: always()
+        run: |
+          {
+            echo "### A05 目录真实浏览器验收"
+            echo ""
+            if [ -f "$RUNNER_TEMP/a05-directory-browser.log" ]; then
+              grep -E '^(PASS|FAIL) |^A05 browser acceptance:' \
+                "$RUNNER_TEMP/a05-directory-browser.log" || true
+            else
+              echo "未生成 A05 浏览器日志"
+            fi
+            if [ -f "$RUNNER_TEMP/a05-directory-browser/SHA256SUMS" ]; then
+              echo ""
+              echo '```'
+              cat "$RUNNER_TEMP/a05-directory-browser/SHA256SUMS"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传前脱敏与逐值检查
         id: scan
@@ -972,6 +1073,8 @@ jobs:
             ${{ runner.temp }}/fake-ai.log
             ${{ runner.temp }}/preview.log
             ${{ runner.temp }}/scan-web.json
+            ${{ runner.temp }}/a05-directory-browser.log
+            ${{ runner.temp }}/a05-directory-browser
           retention-days: 14
           if-no-files-found: error
 
