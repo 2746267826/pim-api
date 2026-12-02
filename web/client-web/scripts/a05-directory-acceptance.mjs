@@ -446,7 +446,10 @@ async function run() {
       childCardInProject.actualPath)
     await screenshot(page, '02-parent-default.png')
 
-    await page.getByLabel('包含子文件夹笔记').uncheck()
+    // Controlled checkbox: click and wait for the resulting directory read instead of
+    // Playwright's synchronous state assertion, which can race the route update.
+    await page.getByLabel('包含子文件夹笔记', { exact: true }).click()
+    await page.waitForURL(/[?&]subtree=0(?:&|$)/)
     await page.locator(`article[data-note-id="${childNoteId}"]`)
       .waitFor({ state: 'detached' })
     const directPage = await listDirectory(tokenA, project.folderId, false)
@@ -455,7 +458,8 @@ async function run() {
     check('仅本层仍显示当前层文件夹',
       directPage.folders.some((folder) => folder.folderId === childFolder.folderId))
     await screenshot(page, '03-only-layer.png')
-    await page.getByLabel('包含子文件夹笔记').check()
+    await page.getByLabel('包含子文件夹笔记', { exact: true }).click()
+    await page.waitForURL((url) => !url.search.includes('subtree=0'))
     await page.locator(`article[data-note-id="${childNoteId}"]`).waitFor()
 
     await renameFolderViaUi(page, '项目改名')
@@ -499,13 +503,15 @@ async function run() {
     check('归档默认视图显示后代完整路径',
       childCardFinal.actualPath === '实际位置：归档 / 项目改名 / 子目录',
       childCardFinal.actualPath)
-    await page.getByLabel('包含子文件夹笔记').uncheck()
+    await page.getByLabel('包含子文件夹笔记', { exact: true }).click()
+    await page.waitForURL(/[?&]subtree=0(?:&|$)/)
     await page.locator(`article[data-note-id="${childNoteId}"]`)
       .waitFor({ state: 'detached' })
     const archiveOnly = await listDirectory(tokenA, archive.folderId, false)
     check('归档仅本层只剩直属笔记', archiveOnly.total === 1 &&
       archiveOnly.items[0]?.noteId === projectNoteId, `total=${archiveOnly.total}`)
-    await page.getByLabel('包含子文件夹笔记').check()
+    await page.getByLabel('包含子文件夹笔记', { exact: true }).click()
+    await page.waitForURL((url) => !url.search.includes('subtree=0'))
     await page.locator(`article[data-note-id="${childNoteId}"]`).waitFor()
 
     await checkRootScope(page, tokenA, {
