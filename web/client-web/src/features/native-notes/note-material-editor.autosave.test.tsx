@@ -327,7 +327,7 @@ function createApi(phase: 'Uploaded' | 'Conflict', serverVersion = versionId) {
   const api = {
     version: vi.fn(async () => serverMaterial),
     fileBytes: vi.fn(),
-    clone: vi.fn(async (_sourceVersionId: string, body: UploadIntent) => ({
+    clone: vi.fn(async (sourceVersionId: string, body: UploadIntent) => ({
       ...material.upload,
       versionId: body.material.versionId,
       noteId: body.material.noteId,
@@ -340,11 +340,18 @@ function createApi(phase: 'Uploaded' | 'Conflict', serverVersion = versionId) {
         kind: string
         sha256: string
         sizeBytes: number
+        preserved?: boolean
       }, index: number) => ({
         ...file,
         index,
         partCount: Math.ceil(file.sizeBytes / limits.partSizeBytes),
-        uploadedParts: [],
+        uploadedParts: (file.preserved || (Boolean(sourceVersionId) &&
+          (file.path === 'note.json' || file.path === 'document.md')))
+          ? Array.from(
+            { length: Math.ceil(file.sizeBytes / limits.partSizeBytes) },
+            (_, part) => part,
+          )
+          : [],
       })),
     }) as NoteMaterialUpload),
     uploadPart: vi.fn(async () => 'ok'),
