@@ -561,6 +561,85 @@ describe('NativeNotesPage', () => {
     expect(screen.getByLabelText('正文块 1')).toBe(block)
   })
 
+  it('keeps the verified body block identity across current-version remounts', async () => {
+    const nextV2 = '55555555-5555-4555-8555-555555555551'
+    const nextV3 = '55555555-5555-4555-8555-555555555552'
+    const nextV4 = '55555555-5555-4555-8555-555555555553'
+    const replacementBlockId = '55555555-5555-4555-8555-555555555554'
+    function versionAt(
+      id: string,
+      revision: number,
+      blocks: Array<{ id: string; kind: 'markdown'; text: string }>,
+      baseVersionId: string,
+    ): NoteMaterialVersion {
+      const input = JSON.parse(inputJson) as {
+        id: string
+        note: { revision: number; blocks: Array<Record<string, unknown>> }
+      }
+      input.id = id
+      input.note.revision = revision
+      input.note.blocks = blocks
+      const manifest = JSON.parse(material.manifestJson) as { versionId: string; revision: number }
+      manifest.versionId = id
+      manifest.revision = revision
+      return {
+        ...material,
+        inputJson: JSON.stringify(input),
+        manifestJson: JSON.stringify(manifest),
+        upload: {
+          ...material.upload,
+          versionId: id,
+          baseVersionId,
+          currentVersionId: id,
+          isCurrent: true,
+        },
+      }
+    }
+    const v2 = versionAt(nextV2, 1, [
+      { id: blockId, kind: 'markdown', text: '# 第一课\n\n保留原文。版本已更新。' },
+    ], versionId)
+    const v3 = versionAt(nextV3, 2, [
+      { id: blockId, kind: 'markdown', text: '这段已经完全替换。' },
+    ], nextV2)
+    const v4 = versionAt(nextV4, 3, [
+      { id: replacementBlockId, kind: 'markdown', text: '新的第一段也包含保留一词。' },
+    ], nextV3)
+    nativeApi.version.mockImplementation(async (id: string) =>
+      id === nextV2 ? v2 : id === nextV3 ? v3 : id === nextV4 ? v4 : material)
+
+    page(`/native-notes?note=${noteId}&q=%E4%BF%9D%E7%95%99&field=body&index=1&scope=note&match=all`)
+    const target = () => screen.getByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(target().getAttribute('data-search-target-status')).toBe('found'))
+    expect(document.querySelector('[data-search-hit="body"]')).toBeTruthy()
+
+    async function refreshTo(next: NoteMaterialVersion, uploads: NoteMaterialUpload[], text: string) {
+      nativeApi.current.mockResolvedValue(next)
+      nativeApi.versions.mockResolvedValue(uploads)
+      await userEvent.click(screen.getByRole('button', { name: '刷新版本历史' }))
+      await waitFor(() => {
+        expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toBe(text)
+      })
+    }
+
+    await refreshTo(v2, [v2.upload, material.upload], '# 第一课\n\n保留原文。版本已更新。')
+    await waitFor(() => expect(target().getAttribute('data-search-target-status')).toBe('found'))
+    expect(document.querySelector('[data-search-highlight="excerpt"]')?.textContent)
+      .toContain('版本已更新')
+    expect(document.querySelector('[data-search-hit="body"]')).toBeTruthy()
+
+    await refreshTo(v3, [v3.upload, v2.upload, material.upload], '这段已经完全替换。')
+    await waitFor(() => expect(target().getAttribute('data-search-target-status')).toBe('missing'))
+    expect(screen.getByText(/该处已更新/)).toBeTruthy()
+    expect(document.querySelector('[data-search-hit="body"]')).toBeNull()
+    expect(document.querySelectorAll('[data-search-highlight="excerpt"] mark')).toHaveLength(0)
+
+    await refreshTo(v4, [v4.upload, v3.upload, v2.upload, material.upload], '新的第一段也包含保留一词。')
+    await waitFor(() => expect(target().getAttribute('data-search-target-status')).toBe('missing'))
+    expect(screen.getByText(/该段已删除/)).toBeTruthy()
+    expect(document.querySelector('[data-search-hit="body"]')).toBeNull()
+    expect(document.querySelectorAll('[data-search-highlight="excerpt"] mark')).toHaveLength(0)
+  })
+
   it('locates a title hit only after the current title still contains the query term', async () => {
     page(`/native-notes?note=${noteId}&q=%E8%AF%BE%E5%A0%82&field=title&scope=note&match=all`)
 

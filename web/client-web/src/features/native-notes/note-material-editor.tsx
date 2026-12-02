@@ -127,6 +127,9 @@ interface LoadedEditorProps {
   derivedSummary?: string
   derivedOverview?: string
   derivedTags?: string[]
+  /** 同一笔记、同一搜索目标此前已核实的正文块身份，跨当前版本重挂保留。 */
+  rememberedTargetBlockId?: string | null
+  onTargetBlockResolved?: (blockId: string) => void
 }
 
 interface AcceptedEditorLoad {
@@ -221,6 +224,30 @@ export function NoteEditorPane({
   })
   const dirtyRef = useRef(false)
   const [acceptedLoad, setAcceptedLoad] = useState<AcceptedEditorLoad | null>(null)
+  const [bodyTargetBlocks, setBodyTargetBlocks] = useState<Record<string, string>>({})
+  const bodyTargetMemoryKey = (() => {
+    if (searchTarget?.field !== 'body' || searchTarget.index === null || !searchTarget.query) return ''
+    return JSON.stringify([
+      ownerId,
+      serverBinding,
+      acceptedLoad?.hydrated.parsed.noteId ?? seed?.noteId ?? material.data?.upload.noteId ?? '',
+      searchTarget.field,
+      searchTarget.index,
+      searchTarget.query,
+      searchTarget.sourceVersionId ?? '',
+      searchTarget.sourceEvidenceId ?? '',
+      searchTarget.sourcePending ? 'pending' : '',
+    ])
+  })()
+  const rememberBodyTargetBlock = useCallback((blockId: string) => {
+    if (!bodyTargetMemoryKey) return
+    setBodyTargetBlocks((current) => current[bodyTargetMemoryKey] === blockId
+      ? current
+      : { ...current, [bodyTargetMemoryKey]: blockId })
+  }, [bodyTargetMemoryKey])
+  const rememberedTargetBlockId = bodyTargetMemoryKey
+    ? bodyTargetBlocks[bodyTargetMemoryKey] ?? null
+    : null
 
   useEffect(() => {
     if (!versionId || !material.data || !hydrated.data) return
@@ -273,6 +300,8 @@ export function NoteEditorPane({
       searchTarget={searchTarget}
       surroundingLayoutReady={surroundingLayoutReady}
       onSearchTargetStatus={onSearchTargetStatus}
+      rememberedTargetBlockId={rememberedTargetBlockId}
+      onTargetBlockResolved={rememberBodyTargetBlock}
       serverBinding={serverBinding}
       api={api}
       showVersionDetails={showVersionDetails}
@@ -358,6 +387,8 @@ export function NoteEditorPane({
       searchTarget={searchTarget}
       surroundingLayoutReady={surroundingLayoutReady}
       onSearchTargetStatus={onSearchTargetStatus}
+      rememberedTargetBlockId={rememberedTargetBlockId}
+      onTargetBlockResolved={rememberBodyTargetBlock}
       serverBinding={serverBinding}
       api={api}
       showVersionDetails={showVersionDetails}
@@ -501,6 +532,8 @@ function LoadedEditor({
   serverBlocks: serverDisplayBlocks = initialBlocks,
   draftScope,
   initialDraftGate = { kind: 'none' },
+  rememberedTargetBlockId = null,
+  onTargetBlockResolved,
 }: LoadedEditorProps) {
   const initialRestoredDraft = initialDraftGate.kind === 'restored' ? initialDraftGate.draft : null
   const [title, setTitle] = useState(initialTitle)
@@ -647,9 +680,10 @@ function LoadedEditor({
     let frame: number | null = null
     let timeout: ReturnType<typeof setTimeout> | null = null
     let attempts = 0
-    const finish = (status: NoteSearchTargetStatus) => {
+    const finish = (status: NoteSearchTargetStatus, message: string | null = null) => {
       if (cancelled) return
       setTargetStatus(status)
+      if (message !== null) setTargetSourceMessage(message)
       onSearchTargetStatus?.(status)
     }
     if (searchTarget?.sourcePending) {
@@ -724,7 +758,14 @@ function LoadedEditor({
           finish('missing')
           return true
         }
-        const rawBlock = initialBlocks[targetIndex - 1]
+        const rememberedBlock = rememberedTargetBlockId
+          ? initialBlocks.find((item) => item.id === rememberedTargetBlockId) ?? null
+          : null
+        if (rememberedTargetBlockId && (!rememberedBlock || rememberedBlock.kind !== 'markdown')) {
+          finish('missing', '该段已删除')
+          return true
+        }
+        const rawBlock = rememberedBlock ?? initialBlocks[targetIndex - 1]
         const block = rawBlock?.kind === 'markdown' ? rawBlock : null
         const element = block ? blockRefs.current.get(block.id) : null
         if (!element) return false
@@ -732,14 +773,16 @@ function LoadedEditor({
           element.value,
           targetQuery,
         )
-        finish(found ? 'found' : 'missing')
+        finish(found ? 'found' : 'missing',
+          found || !rememberedTargetBlockId ? null : '该处已更新')
         if (found && element) {
           setTargetBlockId(block!.id)
           setTargetExcerpt(noteSearchExcerpt(element.value, targetQuery))
           focusElement(element)
+          onTargetBlockResolved?.(block!.id)
           const term = firstNoteSearchTermPosition(element.value, targetQuery)
           if (term) element.setSelectionRange(term.at, term.at + term.term.length)
-        } else {
+        } else if (!rememberedTargetBlockId) {
           revealAfterCommit(targetNoticeRef.current)
         }
         return true
@@ -779,7 +822,9 @@ function LoadedEditor({
     derivedSources,
     initialBlocks,
     onSearchTargetStatus,
+    onTargetBlockResolved,
     revealAfterCommit,
+    rememberedTargetBlockId,
     searchTarget?.sourcePending,
     searchTarget?.sourceVersionId,
     targetField,
