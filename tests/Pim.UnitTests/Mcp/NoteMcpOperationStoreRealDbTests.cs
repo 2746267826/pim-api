@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Data;
@@ -328,7 +330,7 @@ public sealed class NoteMcpOperationStoreRealDbTests
     }
 
     [SkippableFact]
-    public async Task BulkPurgeClearsExpiredResponsesAndKeepsIdentityAndNewResponse()
+    public async Task CompletionFoldsExpiredResponseAndKeepsIdentityAndNewResponse()
     {
         await using var database = await TempMigrationDatabase.CreateAsync(
             "test_mcp_idempotency_bulk_expiry");
@@ -375,6 +377,286 @@ public sealed class NoteMcpOperationStoreRealDbTests
         Assert.Equal("succeeded", oldStatus.State);
         Assert.Equal("applied", oldStatus.Receipt.Status);
         Assert.Contains("超过保留期", oldStatus.Receipt.Message);
+    }
+
+    [SkippableFact]
+    public async Task RetentionSweeperFoldsIdleExpiredResponseAndKeepsIdentityAndOtherStates()
+    {
+        await using var database = await TempMigrationDatabase.CreateAsync(
+            "test_mcp_retention_sweeper_idle");
+        await database.MigrateAsync();
+        var options = Options(database.ConnectionString);
+        var limits = RetentionLimits;
+        var clock = new ManualClock(new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero));
+        var store = new NoteMcpOperationStore(
+            new PostgresNoteMcpOperationLedger(options, limits), clock, limits: limits);
+        var owner = Guid.NewGuid();
+        var otherOwner = Guid.NewGuid();
+        var noteId = Guid.NewGuid();
+        var calls = 0;
+
+        var expiredId = Guid.NewGuid();
+        await RunAsync(store, owner, noteId, expiredId, new { value = "expired" }, _ =>
+        {
+            calls++;
+            return Task.FromResult(Result(owner, noteId, expiredId, clock, "expired-response"));
+        });
+        var expiredBefore = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == owner && x.RequestId == expiredId);
+        var expiredFingerprint = expiredBefore.Fingerprint;
+        var expiredCreatedAt = expiredBefore.CreatedAt;
+        var expiredOperationId = expiredBefore.OperationId;
+
+        clock.Advance(TimeSpan.FromDays(1));
+        var retainedId = Guid.NewGuid();
+        await RunAsync(store, owner, noteId, retainedId, new { value = "retained" }, _ =>
+        {
+            calls++;
+            return Task.FromResult(Result(owner, noteId, retainedId, clock, "retained-response"));
+        });
+        var retainedBefore = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == owner && x.RequestId == retainedId);
+
+        // The retained response is exactly at the window boundary at sweep time: it must not fold.
+        clock.Advance(TimeSpan.FromDays(30));
+
+        var pendingId = Guid.NewGuid();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            RunAsync(store, owner, noteId, pendingId, new { value = "pending" }, _ =>
+            {
+                calls++;
+                throw new OperationCanceledException("synthetic pending");
+            }));
+        var failedId = Guid.NewGuid();
+        await Assert.ThrowsAsync<NativeNoteMcpOperationException>(() =>
+            RunAsync(store, owner, noteId, failedId, new { value = "failed" }, _ =>
+            {
+                calls++;
+                throw new DomainException(40901, "synthetic failure");
+            }));
+        var unknownId = Guid.NewGuid();
+        await Assert.ThrowsAsync<NativeNoteMcpOperationException>(() =>
+            RunAsync(store, owner, noteId, unknownId, new { value = "unknown" }, _ =>
+            {
+                calls++;
+                throw new InvalidOperationException("synthetic unknown");
+            }));
+
+        var otherRequestId = Guid.NewGuid();
+        await RunAsync(store, otherOwner, noteId, otherRequestId, new { value = "other" }, _ =>
+        {
+            calls++;
+            return Task.FromResult(Result(otherOwner, noteId, otherRequestId, clock,
+                "other-response"));
+        });
+        var otherBefore = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == otherOwner && x.RequestId == otherRequestId);
+
+        var identityCountBefore = await database.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == owner);
+        Assert.Equal(5, identityCountBefore);
+
+        var (sweeper, services) = BuildRetentionSweeper(options, limits, clock);
+        using (services)
+        {
+            var summary = await sweeper.SweepOnceAsync(CancellationToken.None);
+            Assert.Equal(1, summary.OwnersScanned);
+            Assert.Equal(1, summary.FoldedResponses);
+            Assert.Equal(0, summary.FailedOwners);
+        }
+
+        var expiredAfter = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == owner && x.RequestId == expiredId);
+        Assert.Equal("completed", expiredAfter.State);
+        Assert.Null(expiredAfter.ResponseJson);
+        Assert.NotNull(expiredAfter.ResponsePurgedAt);
+        Assert.Equal(expiredFingerprint, expiredAfter.Fingerprint);
+        Assert.Equal(expiredCreatedAt, expiredAfter.CreatedAt);
+        Assert.Equal(expiredOperationId, expiredAfter.OperationId);
+        Assert.Equal(noteId, expiredAfter.NoteId);
+
+        var retainedAfter = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == owner && x.RequestId == retainedId);
+        Assert.Equal(retainedBefore.ResponseJson, retainedAfter.ResponseJson);
+        Assert.NotNull(retainedAfter.ResponseJson);
+        Assert.Null(retainedAfter.ResponsePurgedAt);
+        Assert.Equal(retainedBefore.Fingerprint, retainedAfter.Fingerprint);
+        Assert.Equal(retainedBefore.CreatedAt, retainedAfter.CreatedAt);
+
+        Assert.Equal("pending", (await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == owner && x.RequestId == pendingId)).State);
+        Assert.Equal("failed", (await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == owner && x.RequestId == failedId)).State);
+        Assert.Equal("unknown", (await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == owner && x.RequestId == unknownId)).State);
+        Assert.Equal(identityCountBefore, await database.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == owner));
+
+        var otherAfter = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == otherOwner && x.RequestId == otherRequestId);
+        Assert.Equal(otherBefore.ResponseJson, otherAfter.ResponseJson);
+        Assert.NotNull(otherAfter.ResponseJson);
+        Assert.Null(otherAfter.ResponsePurgedAt);
+
+        var callsBeforeReadback = calls;
+        var status = await store.GetAsync(owner, noteId, expiredId, default);
+        Assert.Equal("succeeded", status.State);
+        Assert.Equal("applied", status.Receipt.Status);
+        Assert.Contains("超过保留期", status.Receipt.Message);
+
+        var expiredReplay = await Assert.ThrowsAsync<NativeNoteMcpOperationException>(() =>
+            RunAsync(store, owner, noteId, expiredId, new { value = "expired" }, _ =>
+            {
+                calls++;
+                return Task.FromResult(Result(owner, noteId, expiredId, clock, "must not run"));
+            }));
+        Assert.Equal(40901, expiredReplay.ErrorCode);
+        Assert.Contains("超过保留期", expiredReplay.Message);
+        Assert.Equal(callsBeforeReadback, calls);
+
+        var retainedReplay = await RunAsync(store, owner, noteId, retainedId,
+            new { value = "retained" }, _ =>
+            {
+                calls++;
+                return Task.FromResult(Result(owner, noteId, retainedId, clock, "must not run"));
+            });
+        Assert.True(retainedReplay.Receipt.Replayed);
+        Assert.Equal("retained-response", retainedReplay.Result);
+        Assert.Equal(callsBeforeReadback, calls);
+
+        var (secondSweeper, secondServices) = BuildRetentionSweeper(options, limits, clock);
+        using (secondServices)
+        {
+            var second = await secondSweeper.SweepOnceAsync(CancellationToken.None);
+            Assert.Equal(0, second.OwnersScanned);
+            Assert.Equal(0, second.FoldedResponses);
+            Assert.Equal(0, second.FailedOwners);
+        }
+    }
+
+    [SkippableFact]
+    public async Task RetentionSweeperIsIdempotentAcrossConcurrentInstancesAndRestart()
+    {
+        await using var database = await TempMigrationDatabase.CreateAsync(
+            "test_mcp_retention_sweeper_multi_instance");
+        await database.MigrateAsync();
+        var options = Options(database.ConnectionString);
+        var limits = RetentionLimits;
+        var clock = new ManualClock(new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero));
+        var store = new NoteMcpOperationStore(
+            new PostgresNoteMcpOperationLedger(options, limits), clock, limits: limits);
+        var owner = Guid.NewGuid();
+        var noteId = Guid.NewGuid();
+        var requestId = Guid.NewGuid();
+
+        await RunAsync(store, owner, noteId, requestId, new { value = "old" }, _ =>
+            Task.FromResult(Result(owner, noteId, requestId, clock, "old-response")));
+        var before = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == owner && x.RequestId == requestId);
+        var fingerprint = before.Fingerprint;
+        var createdAt = before.CreatedAt;
+        clock.Advance(TimeSpan.FromDays(31));
+
+        var (first, firstServices) = BuildRetentionSweeper(options, limits, clock);
+        var (second, secondServices) = BuildRetentionSweeper(options, limits, clock);
+        using (firstServices)
+        using (secondServices)
+        {
+            var results = await Task.WhenAll(
+                first.SweepOnceAsync(CancellationToken.None),
+                second.SweepOnceAsync(CancellationToken.None));
+            Assert.Equal(1, results.Sum(result => result.FoldedResponses));
+            Assert.All(results, result => Assert.Equal(0, result.FailedOwners));
+        }
+
+        var folded = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == owner && x.RequestId == requestId);
+        Assert.Null(folded.ResponseJson);
+        Assert.NotNull(folded.ResponsePurgedAt);
+        Assert.Equal(fingerprint, folded.Fingerprint);
+        Assert.Equal(createdAt, folded.CreatedAt);
+        Assert.Equal(1, await database.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == owner));
+
+        var (restarted, restartedServices) = BuildRetentionSweeper(options, limits, clock);
+        using (restartedServices)
+        {
+            var afterRestart = await restarted.SweepOnceAsync(CancellationToken.None);
+            Assert.Equal(0, afterRestart.OwnersScanned);
+            Assert.Equal(0, afterRestart.FoldedResponses);
+            Assert.Equal(0, afterRestart.FailedOwners);
+        }
+    }
+
+    [SkippableFact]
+    public async Task RetentionSweeperContinuesAfterOneOwnerFailsAndRetriesNextSweep()
+    {
+        await using var database = await TempMigrationDatabase.CreateAsync(
+            "test_mcp_retention_sweeper_failure_isolation");
+        await database.MigrateAsync();
+        var options = Options(database.ConnectionString);
+        var limits = RetentionLimits;
+        var clock = new ManualClock(new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero));
+        var store = new NoteMcpOperationStore(
+            new PostgresNoteMcpOperationLedger(options, limits), clock, limits: limits);
+        var failingOwner = Guid.NewGuid();
+        var healthyOwner = Guid.NewGuid();
+        var noteId = Guid.NewGuid();
+        var failingRequestId = Guid.NewGuid();
+        var healthyRequestId = Guid.NewGuid();
+
+        await RunAsync(store, failingOwner, noteId, failingRequestId,
+            new { value = "failing" }, _ =>
+                Task.FromResult(Result(failingOwner, noteId, failingRequestId, clock,
+                    "failing-response")));
+        await RunAsync(store, healthyOwner, noteId, healthyRequestId,
+            new { value = "healthy" }, _ =>
+                Task.FromResult(Result(healthyOwner, noteId, healthyRequestId, clock,
+                    "healthy-response")));
+        var failingBefore = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == failingOwner && x.RequestId == failingRequestId);
+        var failingFingerprint = failingBefore.Fingerprint;
+        var failingCreatedAt = failingBefore.CreatedAt;
+        clock.Advance(TimeSpan.FromDays(31));
+
+        var failingLedger = new OwnerFailingLedger(
+            new PostgresNoteMcpOperationLedger(options, limits), failingOwner);
+        var (first, firstServices) = BuildRetentionSweeper(options, limits, clock,
+            _ => failingLedger);
+        using (firstServices)
+        {
+            var firstResult = await first.SweepOnceAsync(CancellationToken.None);
+            Assert.Equal(2, firstResult.OwnersScanned);
+            Assert.Equal(1, firstResult.FoldedResponses);
+            Assert.Equal(1, firstResult.FailedOwners);
+        }
+
+        var failingStillRetained = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == failingOwner && x.RequestId == failingRequestId);
+        Assert.NotNull(failingStillRetained.ResponseJson);
+        Assert.Null(failingStillRetained.ResponsePurgedAt);
+        var healthyFolded = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == healthyOwner && x.RequestId == healthyRequestId);
+        Assert.Null(healthyFolded.ResponseJson);
+        Assert.NotNull(healthyFolded.ResponsePurgedAt);
+
+        failingLedger.Fail = false;
+        var (retry, retryServices) = BuildRetentionSweeper(options, limits, clock,
+            _ => failingLedger);
+        using (retryServices)
+        {
+            var retryResult = await retry.SweepOnceAsync(CancellationToken.None);
+            Assert.Equal(1, retryResult.OwnersScanned);
+            Assert.Equal(1, retryResult.FoldedResponses);
+            Assert.Equal(0, retryResult.FailedOwners);
+        }
+
+        var failingFolded = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == failingOwner && x.RequestId == failingRequestId);
+        Assert.Null(failingFolded.ResponseJson);
+        Assert.NotNull(failingFolded.ResponsePurgedAt);
+        Assert.Equal(failingFingerprint, failingFolded.Fingerprint);
+        Assert.Equal(failingCreatedAt, failingFolded.CreatedAt);
     }
 
     [SkippableFact]
@@ -1101,6 +1383,10 @@ public sealed class NoteMcpOperationStoreRealDbTests
             DateTimeOffset now, CancellationToken ct)
             => inner.PurgeResponsesAsync(owner, now, ct);
 
+        public Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(
+            DateTimeOffset now, int maxOwners, CancellationToken ct)
+            => inner.FindOwnersNeedingResponseFoldAsync(now, maxOwners, ct);
+
         public Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now,
             CancellationToken ct) => inner.PurgeResponseAsync(owner, requestId, now, ct);
     }
@@ -1132,6 +1418,10 @@ public sealed class NoteMcpOperationStoreRealDbTests
         public Task<NoteMcpOperationPurgeResult> PurgeResponsesAsync(Guid owner,
             DateTimeOffset now, CancellationToken ct)
             => throw new InvalidOperationException("synthetic purge failure");
+
+        public Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(
+            DateTimeOffset now, int maxOwners, CancellationToken ct)
+            => inner.FindOwnersNeedingResponseFoldAsync(now, maxOwners, ct);
 
         public Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now,
             CancellationToken ct) => throw new InvalidOperationException("synthetic purge failure");
@@ -1171,8 +1461,71 @@ public sealed class NoteMcpOperationStoreRealDbTests
             DateTimeOffset now, CancellationToken ct)
             => inner.PurgeResponsesAsync(owner, now, ct);
 
+        public Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(
+            DateTimeOffset now, int maxOwners, CancellationToken ct)
+            => inner.FindOwnersNeedingResponseFoldAsync(now, maxOwners, ct);
+
         public Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now,
             CancellationToken ct) => inner.PurgeResponseAsync(owner, requestId, now, ct);
+    }
+
+    private sealed class OwnerFailingLedger(INoteMcpOperationLedger inner, Guid failingOwner)
+        : INoteMcpOperationLedger
+    {
+        public bool Fail { get; set; } = true;
+
+        public Task<NoteMcpOperationClaimResult> TryInsertAsync(NoteMcpOperationRow row,
+            int maxIdentityRowsPerOwner, CancellationToken ct)
+            => inner.TryInsertAsync(row, maxIdentityRowsPerOwner, ct);
+
+        public Task<NoteMcpOperationRow?> FindAsync(Guid owner, Guid requestId,
+            CancellationToken ct) => inner.FindAsync(owner, requestId, ct);
+
+        public Task<bool> IsResponseRetainedAsync(Guid owner, Guid requestId,
+            DateTimeOffset now, CancellationToken ct)
+            => inner.IsResponseRetainedAsync(owner, requestId, now, ct);
+
+        public Task<NoteMcpOperationCompletionResult> CompleteAsync(Guid owner, Guid requestId,
+            string responseJson, string receiptStatus, Guid? revision, string message,
+            DateTimeOffset completedAt, CancellationToken ct)
+            => inner.CompleteAsync(owner, requestId, responseJson, receiptStatus, revision,
+                message, completedAt, ct);
+
+        public Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
+            string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
+            => inner.FailAsync(owner, requestId, state, errorCode, errorMessage, completedAt, ct);
+
+        public Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(
+            DateTimeOffset now, int maxOwners, CancellationToken ct)
+            => inner.FindOwnersNeedingResponseFoldAsync(now, maxOwners, ct);
+
+        public Task<NoteMcpOperationPurgeResult> PurgeResponsesAsync(Guid owner,
+            DateTimeOffset now, CancellationToken ct)
+            => Fail && owner == failingOwner
+                ? throw new InvalidOperationException("synthetic owner sweep failure")
+                : inner.PurgeResponsesAsync(owner, now, ct);
+
+        public Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now,
+            CancellationToken ct) => inner.PurgeResponseAsync(owner, requestId, now, ct);
+    }
+
+    private static (NoteMcpOperationRetentionSweeper Sweeper, ServiceProvider Services)
+        BuildRetentionSweeper(DbContextOptions<PimDbContext> options,
+            NoteMcpOperationOptions limits, TimeProvider clock,
+            Func<INoteMcpOperationLedger, INoteMcpOperationLedger>? decorate = null)
+    {
+        var services = new ServiceCollection();
+        services.AddScoped<INoteMcpOperationLedger>(_ =>
+        {
+            INoteMcpOperationLedger ledger =
+                new PostgresNoteMcpOperationLedger(options, limits);
+            return decorate?.Invoke(ledger) ?? ledger;
+        });
+        var provider = services.BuildServiceProvider();
+        var sweeper = new NoteMcpOperationRetentionSweeper(
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<NoteMcpOperationRetentionSweeper>.Instance, clock);
+        return (sweeper, provider);
     }
 
     private static NoteMcpOperationStore Store(DbContextOptions<PimDbContext> options,

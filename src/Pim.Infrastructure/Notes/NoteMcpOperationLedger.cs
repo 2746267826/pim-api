@@ -130,6 +130,14 @@ internal interface INoteMcpOperationLedger
     Task<NoteMcpOperationPurgeResult> PurgeResponsesAsync(Guid owner, DateTimeOffset now,
         CancellationToken ct);
 
+    /// <summary>
+    /// Owners that currently have at least one completed response older than the configured
+    /// retention window. Used by the background sweeper so an idle owner is folded without
+    /// requiring another MCP read or write. Pending/failed/unknown identities are excluded.
+    /// </summary>
+    Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(DateTimeOffset now,
+        int maxOwners, CancellationToken ct);
+
     Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now, CancellationToken ct);
 }
 
@@ -270,6 +278,23 @@ internal sealed class PostgresNoteMcpOperationLedger(
             await transaction.CommitAsync(ct);
             return new NoteMcpOperationPurgeResult(retained, folded);
         });
+    }
+
+    public async Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(DateTimeOffset now,
+        int maxOwners, CancellationToken ct)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxOwners);
+        var cutoff = now - TimeSpan.FromDays(_limits.ResponseRetentionDays);
+        await using var db = new PimDbContext(options);
+        return await db.Database.SqlQuery<Guid>($"""
+            SELECT DISTINCT "owner_id" AS "Value"
+            FROM "note_mcp_operations"
+            WHERE "state" = 'completed'
+              AND "response_json" IS NOT NULL
+              AND "completed_at" < {cutoff}
+            ORDER BY "owner_id"
+            LIMIT {maxOwners}
+            """).ToListAsync(ct);
     }
 
     public async Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now,

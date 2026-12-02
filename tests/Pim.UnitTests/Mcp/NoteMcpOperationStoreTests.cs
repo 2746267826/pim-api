@@ -806,6 +806,24 @@ public sealed class NoteMcpOperationStoreTests
             }
         }
 
+        public async Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(
+            DateTimeOffset now, int maxOwners, CancellationToken ct)
+        {
+            await Task.Yield();
+            lock (_gate)
+            {
+                var cutoff = now - TimeSpan.FromDays(_limits.ResponseRetentionDays);
+                return _rows.Values
+                    .Where(row => row.State == "completed" && row.ResponseJson is not null &&
+                                  row.CompletedAt < cutoff)
+                    .Select(row => row.OwnerId)
+                    .Distinct()
+                    .OrderBy(owner => owner)
+                    .Take(maxOwners)
+                    .ToList();
+            }
+        }
+
         public async Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now,
             CancellationToken ct)
         {

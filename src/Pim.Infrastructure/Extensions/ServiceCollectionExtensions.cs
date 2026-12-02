@@ -49,6 +49,7 @@ public static class ServiceCollectionExtensions
                 sp.GetRequiredService<IOptions<Pim.Infrastructure.Notes.NoteMcpOperationOptions>>()
                     .Value));
         services.AddScoped(sp => Pim.Infrastructure.Notes.NoteMcpOperationStore.Create(sp));
+        services.AddHostedService<Pim.Infrastructure.Notes.NoteMcpOperationRetentionSweeper>();
         services.AddScoped<PimMigrationAdoptionService>();
         services.AddScoped<IAuditLogService, AuditLogService>();
         services.AddScoped<AuditVersionService>();
