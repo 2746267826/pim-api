@@ -534,6 +534,7 @@ export function GlobalSearchPage() {
   const queryClient = useQueryClient()
   const listRef = useRef<HTMLDivElement>(null)
   const returnedAnchorRef = useRef<string | null>(null)
+  const returnedAnchorFocusHandledRef = useRef(false)
   const saveScrollRef = useRef<() => void>(() => {})
   const [returnedAnchor, setReturnedAnchor] = useState<string | null>(null)
 
@@ -883,6 +884,7 @@ export function GlobalSearchPage() {
 
   useEffect(() => {
     returnedAnchorRef.current = null
+    returnedAnchorFocusHandledRef.current = false
     restorePendingRef.current = false
     setReturnedAnchor(null)
     setPendingRestore(null)
@@ -931,14 +933,6 @@ export function GlobalSearchPage() {
       restorePendingRef.current = false
       setPendingRestore(null)
       revealAnchor()
-      const anchor = returnedAnchorRef.current
-      if (anchor && !element.querySelector(
-        `[data-search-result="${anchor.replace(/"/g, '\\"')}"]`,
-      )) {
-        // The source hit disappeared while the reader was away. Keep the query
-        // but return keyboard focus to the search box so the user can refine it.
-        searchInputRef.current?.focus()
-      }
     }
     const frame = window.requestAnimationFrame
       ? window.requestAnimationFrame(apply)
@@ -948,6 +942,33 @@ export function GlobalSearchPage() {
       else window.clearTimeout(frame)
     }
   }, [loadedCount, pendingRestore, search.hasNextPage, search.isFetchingNextPage, search.isPending])
+
+  // Cached results may still contain the old anchor while the return refetch is
+  // in flight. Decide focus only after that refetch settles, otherwise focus is
+  // skipped before the disappeared hit is removed from the visible result set.
+  useEffect(() => {
+    if (!returnedAnchor ||
+        returnedAnchorFocusHandledRef.current ||
+        search.isPending ||
+        search.isFetching ||
+        search.isFetchingNextPage) {
+      return
+    }
+    const element = listRef.current
+    if (!element) return
+    returnedAnchorFocusHandledRef.current = true
+    if (!element.querySelector(
+      `[data-search-result="${returnedAnchor.replace(/"/g, '\\"')}"]`,
+    )) {
+      searchInputRef.current?.focus()
+    }
+  }, [
+    loadedCount,
+    returnedAnchor,
+    search.isFetching,
+    search.isFetchingNextPage,
+    search.isPending,
+  ])
 
   const rememberScroll = useCallback((anchor?: string | null) => {
     if (!scrollKey) return

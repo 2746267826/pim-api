@@ -183,6 +183,24 @@ describe('GlobalSearchPage return path', () => {
       .toBeNull()
   })
 
+  it('returns focus to the query when the saved source hit disappeared', async () => {
+    const items = Array.from({ length: 20 }, (_, index) => noteResult(index, 1))
+      .filter((_, index) => index !== 7)
+    searchApiMock.query.mockResolvedValue(response(items, 1))
+    writeSearchScroll(sessionStorage, windowKey(), {
+      loaded: 20,
+      top: 1260,
+      anchor: `note|${noteResult(7, 1).id}|`,
+    })
+
+    renderSearch('/search?q=%E7%A0%94%E7%A9%B6')
+    expect(await screen.findByText('第1页笔记 0')).toBeTruthy()
+    expect(screen.queryByRole('link', { name: /第1页笔记 7/ })).toBeNull()
+    await waitFor(() => expect(document.activeElement).toBe(
+      screen.getByLabelText('全局搜索关键词'),
+    ))
+  })
+
   it('keeps the pending restore snapshot across the StrictMode mount/cancel/mount cycle', async () => {
     const pages = [
       response(Array.from({ length: 20 }, (_, index) => noteResult(index, 1)), 1),
