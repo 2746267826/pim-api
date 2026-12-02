@@ -755,6 +755,13 @@ async function newContext(token, faults = {}) {
       })
       return
     }
+    const diagnosticSentinel = faults.diagnosticSentinel
+    if (diagnosticSentinel?.query && networkError?.[1] === '503'
+      && url.startsWith(`${base}/api/v1/search?`)
+      && new URL(url).searchParams.get('q') === diagnosticSentinel.query) {
+      diagnosticSentinel.consoleFailures.push({ url, text: message.text() })
+      return
+    }
     report.consoleErrors.push(message.text())
   })
   page.on('pageerror', (error) => report.consoleErrors.push(String(error)))
@@ -2585,6 +2592,7 @@ async function verifyClientDiagnostics(token, otherToken) {
   const faults = {
     searchNetworkFailure: { query: term, remaining: 1, hits: [], consoleFailures: [] },
     searchParseFailure: { query: parseTerm, remaining: 10, hits: [], consoleFailures: [] },
+    diagnosticSentinel: { query: null, consoleFailures: [] },
   }
   const page = await newContext(token, faults)
   const readDiagnostics = () => page.evaluate(() => {
@@ -2663,6 +2671,7 @@ async function verifyClientDiagnostics(token, otherToken) {
       '诊断页应显示解析失败类型')
 
     const sentinelQuery = `诊断哨兵词${tag}`
+    faults.diagnosticSentinel.query = sentinelQuery
     const sentinel = `SENTINEL-SERVER-TEXT-${tag}`
     const sentinelCorrelation = `corr-diagnostic-sentinel-${tag}`
     await page.route((url) => url.pathname === '/api/v1/search'
@@ -2693,8 +2702,12 @@ async function verifyClientDiagnostics(token, otherToken) {
     const sentinelPageText = await page.locator('body').innerText()
     assert.ok(!sentinelPageText.includes(sentinel), '诊断页不得显示服务端自由文本')
     assert.ok(sentinelPageText.includes('服务器返回错误'), '诊断页应只显示固定错误分类')
+    assert.ok(faults.diagnosticSentinel.consoleFailures.length >= 1,
+      '诊断哨兵 503 应作为预期故障留证')
 
     // A different account and a different server binding must not read the previous scope.
+    let accountScopeIsolated = false
+    let serverScopeIsolated = false
     await page.evaluate((other) => {
       localStorage.setItem('pim.qaKeepToken', '1')
       localStorage.setItem('pim.accessToken', other)
@@ -2705,6 +2718,7 @@ async function verifyClientDiagnostics(token, otherToken) {
     await page.evaluate((original) => localStorage.setItem('pim.accessToken', original), token)
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.getByText(sentinelCorrelation, { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
+    accountScopeIsolated = true
     // The second binding is a distinct real origin for storage scoping. Forward its API
     // traffic to the same isolated backend so the app still authenticates and renders the
     // diagnostics page; the check is the scope key, not a simulated network outage.
@@ -2752,6 +2766,7 @@ async function verifyClientDiagnostics(token, otherToken) {
     await page.unroute('https://server-b.example/**')
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.getByText(sentinelCorrelation, { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
+    serverScopeIsolated = true
 
     report.clientDiagnostics = {
       noteId,
@@ -2772,8 +2787,9 @@ async function verifyClientDiagnostics(token, otherToken) {
         id: sentinelCorrelation,
         storedTextLeaked: storedDiagnostics.includes(sentinel),
         pageTextLeaked: sentinelPageText.includes(sentinel),
-        accountScopeIsolated: true,
-        serverScopeIsolated: true,
+        expectedConsoleFailures: faults.diagnosticSentinel.consoleFailures.length,
+        accountScopeIsolated,
+        serverScopeIsolated,
       },
       timeoutCoverage: '模块测试覆盖 apiFetch 超时；浏览器不额外等待 60 秒',
     }
