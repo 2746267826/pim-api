@@ -1501,6 +1501,146 @@ describe('NativeNotesPage', () => {
     await expectFocus(noteOpenButton)
   })
 
+  it('falls back to the directory toolbar when a moved folder leaves the current view', async () => {
+    const projectId = '55555555-5555-4555-8555-555555555555'
+    const archiveId = '66666666-6666-4666-8666-666666666666'
+    const project = {
+      folderId: projectId,
+      parentFolderId: null,
+      name: '项目',
+      createdAt: '2026-11-01T10:00:00Z',
+      updatedAt: '2026-11-01T10:00:00Z',
+    }
+    const archive = {
+      folderId: archiveId,
+      parentFolderId: null,
+      name: '归档',
+      createdAt: '2026-11-01T10:00:00Z',
+      updatedAt: '2026-11-01T10:00:00Z',
+    }
+    let folders = [project, archive]
+    let items: Array<typeof source & { folderId: string | null; folderPath: never[] }> =
+      [{ ...source, folderId: null, folderPath: [] }]
+    nativeApi.directory.mockImplementation(async () => ({
+      folder: null,
+      path: [],
+      folders,
+      total: items.length,
+      offset: 0,
+      items,
+    }))
+    nativeApi.folders.mockResolvedValue([project, archive])
+    nativeApi.moveFolder.mockImplementation(async (folderId: string, parentFolderId: string | null) => {
+      folders = [archive]
+      items = []
+      return { ...project, folderId, parentFolderId }
+    })
+    page()
+
+    const fallback = await screen.findByRole('button', { name: '新建文件夹' })
+    const projectRow = await screen.findByRole('button', { name: '项目' })
+    projectRow.focus()
+    fireEvent.keyDown(projectRow, { key: 'F10', shiftKey: true })
+    await userEvent.click(await screen.findByRole('menuitem', { name: '移动文件夹' }))
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.selectOptions(within(dialog).getByLabelText('移动文件夹到'), archiveId)
+    await userEvent.click(within(dialog).getByRole('button', { name: '移动文件夹' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await waitFor(() => expect(screen.queryByRole('button', { name: '项目' })).toBeNull())
+    await waitFor(() => expect(document.activeElement).toBe(fallback))
+  })
+
+  it('falls back to the directory toolbar when a moved note leaves the current view', async () => {
+    const archiveId = '66666666-6666-4666-8666-666666666666'
+    const archive = {
+      folderId: archiveId,
+      parentFolderId: null,
+      name: '归档',
+      createdAt: '2026-11-01T10:00:00Z',
+      updatedAt: '2026-11-01T10:00:00Z',
+    }
+    let items: Array<typeof source & { folderId: string | null; folderPath: never[] }> =
+      [{ ...source, folderId: null, folderPath: [] }]
+    nativeApi.directory.mockImplementation(async () => ({
+      folder: null,
+      path: [],
+      folders: [archive],
+      total: items.length,
+      offset: 0,
+      items,
+    }))
+    nativeApi.folders.mockResolvedValue([archive])
+    nativeApi.moveNote.mockImplementation(async (movedNoteId: string, folderId: string | null) => {
+      items = []
+      return { noteId: movedNoteId, folderId, folderPath: [archive] }
+    })
+    page()
+
+    const fallback = await screen.findByRole('button', { name: '新建文件夹' })
+    await waitFor(() =>
+      expect(document.querySelector(`article[data-note-id="${noteId}"]`)).toBeTruthy())
+    const card = document.querySelector<HTMLElement>(`article[data-note-id="${noteId}"]`)!
+    fireEvent.contextMenu(card)
+    await userEvent.click(await screen.findByRole('menuitem', { name: '移动笔记' }))
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.selectOptions(within(dialog).getByLabelText('移动笔记到'), archiveId)
+    await userEvent.click(within(dialog).getByRole('button', { name: '移动笔记' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await waitFor(() =>
+      expect(document.querySelector(`article[data-note-id="${noteId}"]`)).toBeNull())
+    await waitFor(() => expect(document.activeElement).toBe(fallback))
+  })
+
+  it('does not let a delayed rename response close a newer directory dialog', async () => {
+    const folderId = '55555555-5555-4555-8555-555555555555'
+    const folder = {
+      folderId,
+      parentFolderId: null,
+      name: '项目',
+      createdAt: '2026-11-01T10:00:00Z',
+      updatedAt: '2026-11-01T10:00:00Z',
+    }
+    nativeApi.folders.mockResolvedValue([folder])
+    nativeApi.directory.mockResolvedValue({
+      folder: null,
+      path: [],
+      folders: [folder],
+      total: 0,
+      offset: 0,
+      items: [],
+    })
+    let resolveRename!: (value: typeof folder) => void
+    nativeApi.renameFolder.mockImplementation(() => new Promise((resolve) => {
+      resolveRename = resolve
+    }))
+    page()
+
+    const folderRow = await screen.findByRole('button', { name: '项目' })
+    folderRow.focus()
+    fireEvent.keyDown(folderRow, { key: 'F10', shiftKey: true })
+    await userEvent.click(await screen.findByRole('menuitem', { name: '文件夹改名' }))
+    const renameDialog = await screen.findByRole('dialog')
+    await userEvent.type(within(renameDialog).getByLabelText('文件夹名称'), '改名')
+    await userEvent.click(within(renameDialog).getByRole('button', { name: '保存名称' }))
+    await waitFor(() => expect(nativeApi.renameFolder).toHaveBeenCalledOnce())
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await waitFor(() => expect(document.activeElement).toBe(folderRow))
+
+    await userEvent.click(screen.getByRole('button', { name: '新建文件夹' }))
+    const createDialog = await screen.findByRole('dialog')
+    const nameInput = within(createDialog).getByLabelText('新建文件夹名称')
+    await userEvent.type(nameInput, '新窗口名称')
+    expect(document.activeElement).toBe(nameInput)
+
+    resolveRename({ ...folder, name: '项目改名' })
+    expect(await screen.findByText('已将文件夹改名为“项目改名”。')).toBeTruthy()
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    expect(within(createDialog).getByLabelText('新建文件夹名称')).toBe(nameInput)
+    expect((nameInput as HTMLInputElement).value).toBe('新窗口名称')
+    expect(document.activeElement).toBe(nameInput)
+  })
+
   it('publishes a selected photo in the same frozen manifest as the Markdown body', async () => {
     page()
     await userEvent.click(await screen.findByRole('button', { name: /新建笔记/ }))

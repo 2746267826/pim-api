@@ -92,6 +92,12 @@ const EMPTY_REFRESH_ISSUE: string[] = []
 const OBJECT_LONG_PRESS_MS = 550
 
 type DirectoryDialogState =
+  | { kind: 'create'; instanceId: number }
+  | { kind: 'rename'; folder: NativeNoteFolder; instanceId: number }
+  | { kind: 'move-folder'; folder: NativeNoteFolder; instanceId: number }
+  | { kind: 'move-note'; note: NoteLibraryEntry; instanceId: number }
+
+type DirectoryDialogInit =
   | { kind: 'create' }
   | { kind: 'rename'; folder: NativeNoteFolder }
   | { kind: 'move-folder'; folder: NativeNoteFolder }
@@ -102,6 +108,14 @@ type ObjectMenuState =
   | { kind: 'note'; note: NoteLibraryEntry; x: number; y: number; trigger: HTMLElement }
 
 type ObjectMenuSelection = 'open' | 'rename' | 'move'
+
+function isUsableDirectoryFocusTarget(element: HTMLElement | null): element is HTMLElement {
+  if (!element || !element.isConnected) return false
+  if (element.hasAttribute('disabled') || element.getAttribute('aria-disabled') === 'true') return false
+  if (element.closest('[hidden], [aria-hidden="true"]')) return false
+  const style = window.getComputedStyle(element)
+  return style.display !== 'none' && style.visibility !== 'hidden'
+}
 
 export function NativeNotesPage() {
   const { user } = useAuth()
@@ -136,7 +150,11 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const [dialogError, setDialogError] = useState('')
   const [objectMenu, setObjectMenu] = useState<ObjectMenuState | null>(null)
   const objectMenuRef = useRef<HTMLDivElement>(null)
-  const dialogTriggerRef = useRef<HTMLElement | null>(null)
+  const directoryDialogSequenceRef = useRef(0)
+  const activeDirectoryDialogRef = useRef(0)
+  const directoryDialogTriggerRef = useRef<{ instanceId: number; trigger: HTMLElement | null } | null>(null)
+  const pendingDirectoryDialogFocusRef = useRef<{ trigger: HTMLElement | null } | null>(null)
+  const directoryToolbarFallbackRef = useRef<HTMLButtonElement | null>(null)
   const [seed, setSeed] = useState<NoteEditorSeed | null>(null)
   const [legacyBusy, setLegacyBusy] = useState('')
   const [packageBusy, setPackageBusy] = useState(false)
@@ -365,9 +383,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     return listNoteDrafts(ownerId, serverBinding)
       .filter(({ draft }) => draft.binding.noteId !== activeEditorNoteId)
   }, [activeEditorNoteId, localDraftLibraryVersion, ownerId, serverBinding])
-  const renameFolderTarget = directoryDialog?.kind === 'rename' ? directoryDialog.folder : null
   const moveFolderTarget = directoryDialog?.kind === 'move-folder' ? directoryDialog.folder : null
-  const moveNoteDialogTarget = directoryDialog?.kind === 'move-note' ? directoryDialog.note : null
   const moveFolderOptions = moveFolderTarget
     ? allowedFolderParents(allFolders, moveFolderTarget.folderId)
     : []
@@ -412,46 +428,99 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     return window.confirm(`${DIRTY_DRAFT_NOTICE}\n\n${reason}`)
   }
 
+  function beginDirectoryDialog(init: DirectoryDialogInit, trigger: HTMLElement | null) {
+    const instanceId = directoryDialogSequenceRef.current + 1
+    directoryDialogSequenceRef.current = instanceId
+    activeDirectoryDialogRef.current = instanceId
+    const active = document.activeElement
+    const resolvedTrigger = isUsableDirectoryFocusTarget(trigger)
+      ? trigger
+      : active instanceof HTMLElement && active !== document.body && isUsableDirectoryFocusTarget(active)
+        ? active
+        : null
+    directoryDialogTriggerRef.current = { instanceId, trigger: resolvedTrigger }
+    setDirectoryDialog({ ...init, instanceId } as DirectoryDialogState)
+  }
+
   function openCreateFolderDialog(trigger: HTMLElement | null) {
-    dialogTriggerRef.current = trigger
+    beginDirectoryDialog({ kind: 'create' }, trigger)
     setObjectMenu(null)
     setNewFolderName('')
     setNewFolderId('')
     setDialogError('')
-    setDirectoryDialog({ kind: 'create' })
+    setFolderBusy('')
     setError('')
   }
 
   function openRenameFolderDialog(folder: NativeNoteFolder, trigger: HTMLElement | null) {
-    dialogTriggerRef.current = trigger
+    beginDirectoryDialog({ kind: 'rename', folder }, trigger)
     setObjectMenu(null)
     setFolderNameDraft(folder.name)
     setDialogError('')
-    setDirectoryDialog({ kind: 'rename', folder })
+    setFolderBusy('')
     setError('')
   }
 
   function openMoveFolderDialog(folder: NativeNoteFolder, trigger: HTMLElement | null) {
-    dialogTriggerRef.current = trigger
+    beginDirectoryDialog({ kind: 'move-folder', folder }, trigger)
     setObjectMenu(null)
     setFolderMoveTarget('')
     setDialogError('')
-    setDirectoryDialog({ kind: 'move-folder', folder })
+    setFolderBusy('')
     setError('')
   }
 
   function openMoveNoteDialog(note: NoteLibraryEntry, trigger: HTMLElement | null) {
-    dialogTriggerRef.current = trigger
+    beginDirectoryDialog({ kind: 'move-note', note }, trigger)
     setObjectMenu(null)
     setNoteMoveTarget(note.folderId ?? '__root__')
     setDialogError('')
-    setDirectoryDialog({ kind: 'move-note', note })
+    setFolderBusy('')
     setError('')
   }
 
-  function closeDirectoryDialog() {
+  function closeDirectoryDialog(instanceId?: number) {
+    if (instanceId !== undefined && activeDirectoryDialogRef.current !== instanceId) return
+    const target = directoryDialogTriggerRef.current
+    if (target && target.instanceId === activeDirectoryDialogRef.current) {
+      pendingDirectoryDialogFocusRef.current = { trigger: target.trigger }
+    }
+    activeDirectoryDialogRef.current = 0
+    directoryDialogTriggerRef.current = null
     setDirectoryDialog(null)
     setDialogError('')
+    setFolderBusy('')
+  }
+
+  function discardDirectoryDialog() {
+    activeDirectoryDialogRef.current = 0
+    directoryDialogTriggerRef.current = null
+    pendingDirectoryDialogFocusRef.current = null
+    setDirectoryDialog(null)
+    setDialogError('')
+    setFolderBusy('')
+  }
+
+  function restoreDirectoryDialogFocus() {
+    const target = pendingDirectoryDialogFocusRef.current
+    pendingDirectoryDialogFocusRef.current = null
+    if (!target || activeDirectoryDialogRef.current !== 0) return
+    let attempts = 0
+    const focusTarget = () => {
+      if (activeDirectoryDialogRef.current !== 0) return
+      const preferred = isUsableDirectoryFocusTarget(target.trigger) ? target.trigger : null
+      const fallback = isUsableDirectoryFocusTarget(directoryToolbarFallbackRef.current)
+        ? directoryToolbarFallbackRef.current
+        : null
+      const focus = preferred ?? fallback
+      if (focus) {
+        focus.focus()
+        return
+      }
+      attempts += 1
+      if (attempts <= 30) window.requestAnimationFrame(focusTarget)
+    }
+    window.requestAnimationFrame(focusTarget)
   }
 
   function closeObjectMenu(refocus: boolean) {
@@ -575,7 +644,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     updateEditorDirty(false)
     setSeed(null)
     setObjectMenu(null)
-    setDirectoryDialog(null)
+    discardDirectoryDialog()
     setMessage('')
     setError('')
     changeInternalNavigation(() => setParams(directoryParams(folderId, descendants)))
@@ -588,7 +657,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   }
 
   async function createFolder() {
-    if (folderBusy) return
+    if (!directoryDialog || directoryDialog.kind !== 'create' || folderBusy) return
+    const instanceId = directoryDialog.instanceId
     const name = newFolderName.trim()
     if (!name) {
       setDialogError('请填写文件夹名称。')
@@ -605,21 +675,28 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
         folderId,
       }, getSessionSignal())
       assertSessionActive()
-      setNewFolderName('')
-      setNewFolderId('')
-      closeDirectoryDialog()
+      if (activeDirectoryDialogRef.current === instanceId) {
+        setNewFolderName('')
+        setNewFolderId('')
+      }
       await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
       assertSessionActive()
+      closeDirectoryDialog(instanceId)
       setMessage(`已新建文件夹“${folder.name}”。`)
     } catch (failure) {
-      if (!isAbortError(failure) && sessionIsActive()) setDialogError(errorText(failure))
+      if (!isAbortError(failure) && sessionIsActive() &&
+          activeDirectoryDialogRef.current === instanceId) {
+        setDialogError(errorText(failure))
+      }
     } finally {
-      setFolderBusy('')
+      if (activeDirectoryDialogRef.current === instanceId) setFolderBusy('')
     }
   }
 
   async function renameFolderInDialog() {
-    if (!renameFolderTarget || folderBusy) return
+    if (!directoryDialog || directoryDialog.kind !== 'rename' || folderBusy) return
+    const instanceId = directoryDialog.instanceId
+    const target = directoryDialog.folder
     const name = folderNameDraft.trim()
     if (!name) {
       setDialogError('请填写文件夹名称。')
@@ -628,70 +705,83 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     setFolderBusy('rename')
     setDialogError('')
     try {
-      const folder = await requestApi.renameFolder(renameFolderTarget.folderId, { name }, getSessionSignal())
+      const folder = await requestApi.renameFolder(target.folderId, { name }, getSessionSignal())
       assertSessionActive()
-      setFolderNameDraft(folder.name)
+      if (activeDirectoryDialogRef.current === instanceId) setFolderNameDraft(folder.name)
       await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
       assertSessionActive()
-      closeDirectoryDialog()
+      closeDirectoryDialog(instanceId)
       setMessage(`已将文件夹改名为“${folder.name}”。`)
     } catch (failure) {
-      if (!isAbortError(failure) && sessionIsActive()) setDialogError(errorText(failure))
+      if (!isAbortError(failure) && sessionIsActive() &&
+          activeDirectoryDialogRef.current === instanceId) {
+        setDialogError(errorText(failure))
+      }
     } finally {
-      setFolderBusy('')
+      if (activeDirectoryDialogRef.current === instanceId) setFolderBusy('')
     }
   }
 
   async function moveFolderInDialog() {
-    if (!moveFolderTarget || folderBusy) return
+    if (!directoryDialog || directoryDialog.kind !== 'move-folder' || folderBusy) return
+    const instanceId = directoryDialog.instanceId
+    const target = directoryDialog.folder
     if (!folderMoveTarget) return
     setFolderBusy('move-folder')
     setDialogError('')
     try {
       const folder = await requestApi.moveFolder(
-        moveFolderTarget.folderId,
+        target.folderId,
         folderMoveTarget === '__root__' ? null : folderMoveTarget,
         getSessionSignal(),
       )
       assertSessionActive()
-      setFolderMoveTarget('')
+      if (activeDirectoryDialogRef.current === instanceId) setFolderMoveTarget('')
       await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
       assertSessionActive()
-      closeDirectoryDialog()
+      closeDirectoryDialog(instanceId)
       setMessage(`已移动文件夹“${folder.name}”，其子目录和笔记保持原身份。`)
     } catch (failure) {
-      if (!isAbortError(failure) && sessionIsActive()) setDialogError(errorText(failure))
+      if (!isAbortError(failure) && sessionIsActive() &&
+          activeDirectoryDialogRef.current === instanceId) {
+        setDialogError(errorText(failure))
+      }
     } finally {
-      setFolderBusy('')
+      if (activeDirectoryDialogRef.current === instanceId) setFolderBusy('')
     }
   }
 
   async function moveNoteInDialog() {
-    if (!moveNoteDialogTarget || !noteMoveTarget || folderBusy) return
+    if (!directoryDialog || directoryDialog.kind !== 'move-note' || !noteMoveTarget || folderBusy) return
+    const instanceId = directoryDialog.instanceId
+    const target = directoryDialog.note
     const targetFolderId = noteMoveTarget === '__root__' ? null : noteMoveTarget
-    if (targetFolderId === moveNoteDialogTarget.folderId) {
+    if (targetFolderId === target.folderId) {
       setDialogError('笔记已经在这个位置。')
       return
     }
-    setFolderBusy(`move-note:${moveNoteDialogTarget.noteId}`)
+    setFolderBusy(`move-note:${target.noteId}`)
     setDialogError('')
     try {
       const assignment = await requestApi.moveNote(
-        moveNoteDialogTarget.noteId,
+        target.noteId,
         targetFolderId,
         getSessionSignal(),
       )
       assertSessionActive()
       await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
       assertSessionActive()
-      closeDirectoryDialog()
+      closeDirectoryDialog(instanceId)
       setMessage(targetFolderId
         ? `已移动笔记，实际路径为“${assignment.folderPath.map((segment) => segment.name).join(' / ')}”。`
         : '已移动笔记到根目录。')
     } catch (failure) {
-      if (!isAbortError(failure) && sessionIsActive()) setDialogError(errorText(failure))
+      if (!isAbortError(failure) && sessionIsActive() &&
+          activeDirectoryDialogRef.current === instanceId) {
+        setDialogError(errorText(failure))
+      }
     } finally {
-      setFolderBusy('')
+      if (activeDirectoryDialogRef.current === instanceId) setFolderBusy('')
     }
   }
 
@@ -988,7 +1078,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                 <p className="mt-0.5 text-[11px] text-text-4">长按或右键目录或笔记可管理</p>
               </div>
               <div className="flex shrink-0 items-center gap-1">
-                <Button size="sm" variant="ghost" aria-label="新建文件夹"
+                <Button ref={directoryToolbarFallbackRef} size="sm" variant="ghost" aria-label="新建文件夹"
                   onClick={(event) => openCreateFolderDialog(event.currentTarget)}>
                   <FolderPlus className="size-4" aria-hidden />新建文件夹
                 </Button>
@@ -1200,10 +1290,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     />}
     <Dialog open={directoryDialog !== null} onOpenChange={(open) => { if (!open) closeDirectoryDialog() }}>
       <DialogContent className="max-w-[460px]" onCloseAutoFocus={(event) => {
+        if (!pendingDirectoryDialogFocusRef.current) return
         event.preventDefault()
-        const trigger = dialogTriggerRef.current
-        dialogTriggerRef.current = null
-        if (trigger?.isConnected) trigger.focus()
+        restoreDirectoryDialogFocus()
       }}>
         {directoryDialog?.kind === 'create' && <form className="flex min-h-0 flex-col" onSubmit={(event) => {
           event.preventDefault()
@@ -1225,7 +1314,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             {dialogError && <InlineAlert tone="crit">{dialogError}</InlineAlert>}
           </DialogBody>
           <DialogFooter>
-            <Button size="sm" variant="ghost" type="button" onClick={closeDirectoryDialog}>取消</Button>
+            <Button size="sm" variant="ghost" type="button" onClick={() => closeDirectoryDialog()}>取消</Button>
             <Button size="sm" type="submit" loading={folderBusy === 'create'}>创建文件夹</Button>
           </DialogFooter>
         </form>}
@@ -1249,7 +1338,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             {dialogError && <InlineAlert tone="crit">{dialogError}</InlineAlert>}
           </DialogBody>
           <DialogFooter>
-            <Button size="sm" variant="ghost" type="button" onClick={closeDirectoryDialog}>取消</Button>
+            <Button size="sm" variant="ghost" type="button" onClick={() => closeDirectoryDialog()}>取消</Button>
             <Button size="sm" type="submit" loading={folderBusy === 'rename'}>保存名称</Button>
           </DialogFooter>
         </form>}
@@ -1281,7 +1370,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             {dialogError && <InlineAlert tone="crit">{dialogError}</InlineAlert>}
           </DialogBody>
           <DialogFooter>
-            <Button size="sm" variant="ghost" type="button" onClick={closeDirectoryDialog}>取消</Button>
+            <Button size="sm" variant="ghost" type="button" onClick={() => closeDirectoryDialog()}>取消</Button>
             <Button size="sm" type="submit" loading={folderBusy === 'move-folder'}
               disabled={!folderMoveTarget}>移动文件夹</Button>
           </DialogFooter>
@@ -1313,7 +1402,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             {dialogError && <InlineAlert tone="crit">{dialogError}</InlineAlert>}
           </DialogBody>
           <DialogFooter>
-            <Button size="sm" variant="ghost" type="button" onClick={closeDirectoryDialog}>取消</Button>
+            <Button size="sm" variant="ghost" type="button" onClick={() => closeDirectoryDialog()}>取消</Button>
             <Button size="sm" type="submit" loading={folderBusy === `move-note:${directoryDialog.note.noteId}`}>移动笔记</Button>
           </DialogFooter>
         </form>}

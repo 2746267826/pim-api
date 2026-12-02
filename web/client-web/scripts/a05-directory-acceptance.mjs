@@ -567,6 +567,10 @@ async function run() {
       afterCancel.find((folder) => folder.folderId === project.folderId)?.parentFolderId === null)
 
     await moveFolderViaObjectMenu(page, '项目改名', '归档')
+    await page.getByRole('button', { name: '项目改名', exact: true })
+      .waitFor({ state: 'detached' })
+    check('文件夹移出当前视图后焦点落到目录工具栏入口',
+      await focusIsOn(page.getByRole('button', { name: '新建文件夹', exact: true })))
     await enterFolder(page, '归档')
     await page.getByRole('heading', { name: '归档', exact: true }).waitFor()
     const movedChildCard = await cardSnapshot(page, childNoteId)
@@ -640,6 +644,12 @@ async function run() {
     await page.keyboard.press('Escape')
     await noteMoveEscapeDialog.waitFor({ state: 'detached' })
     check('单篇移动 Escape 后焦点回到打开按钮', await focusIsOn(rootOpenButton))
+
+    await moveNoteViaUi(page, rootNoteId, '根笔记', '归档')
+    await page.locator(`article[data-note-id="${rootNoteId}"]`)
+      .waitFor({ state: 'detached' })
+    check('单篇笔记移出当前视图后焦点落到目录工具栏入口',
+      await focusIsOn(page.getByRole('button', { name: '新建文件夹', exact: true })))
 
     // Regression for the reviewed root-draft bug: a draft created with no folder
     // must stay root even when reopened while a named folder is current.
@@ -752,6 +762,56 @@ async function run() {
       { token: tokenB, body: { parentFolderId: null } })
     check('账号乙不能移动甲目录', foreignFolderMove.status === 404,
       safeError(foreignFolderMove))
+
+    // A delayed rename response must not close the dialog opened after the old
+    // rename window was dismissed. Playwright holds the real PATCH response
+    // until the newer create dialog is open and typed into.
+    await page.goto(`${WEB}/native-notes`, { waitUntil: 'domcontentloaded' })
+    await page.getByRole('heading', { name: '根目录', exact: true }).waitFor()
+    const delayedFolderName = `延迟目录-${suffix}`
+    const delayedRenameName = `延迟目录改名-${suffix}`
+    await createFolderViaUi(page, delayedFolderName)
+    let releaseRename = () => {}
+    let signalRenameArrived = () => {}
+    const renameArrived = new Promise((resolve) => { signalRenameArrived = resolve })
+    const renameHeld = new Promise((resolve) => { releaseRename = resolve })
+    const renamePattern = '**/api/v1/native-notes/folders/*'
+    await page.route(renamePattern, async (route) => {
+      if (route.request().method() !== 'PATCH') return route.fallback()
+      const response = await route.fetch()
+      signalRenameArrived()
+      await renameHeld
+      await route.fulfill({ response })
+    })
+    await openObjectMenuByRightClick(page,
+      page.getByRole('button', { name: delayedFolderName, exact: true }))
+    await chooseObjectMenu(page, '文件夹改名')
+    const delayedRenameDialog = page.getByRole('dialog')
+    await delayedRenameDialog.waitFor()
+    await delayedRenameDialog.getByLabel('文件夹名称').fill(delayedRenameName)
+    await delayedRenameDialog.getByRole('button', { name: '保存名称', exact: true }).click()
+    await renameArrived
+    await page.keyboard.press('Escape')
+    await delayedRenameDialog.waitFor({ state: 'detached' })
+    check('延迟改名 Escape 后焦点回到原目录',
+      await focusIsOn(page.getByRole('button', { name: delayedFolderName, exact: true })))
+    await page.getByRole('button', { name: '新建文件夹', exact: true }).click()
+    const newerCreateDialog = page.getByRole('dialog')
+    await newerCreateDialog.waitFor()
+    const newerFolderName = `后续新建-${suffix}`
+    await newerCreateDialog.getByLabel('新建文件夹名称').fill(newerFolderName)
+    await newerCreateDialog.getByLabel('新建文件夹名称').focus()
+    releaseRename()
+    await page.getByText(`已将文件夹改名为“${delayedRenameName}”。`).waitFor()
+    check('旧改名回包不关闭随后打开的新建窗', await newerCreateDialog.isVisible())
+    check('旧改名回包不清空新弹窗名称',
+      await newerCreateDialog.getByLabel('新建文件夹名称').inputValue() === newerFolderName)
+    check('旧改名回包不抢走新弹窗焦点',
+      await newerCreateDialog.getByLabel('新建文件夹名称')
+        .evaluate((element) => element === document.activeElement))
+    await newerCreateDialog.getByRole('button', { name: '取消', exact: true }).click()
+    await newerCreateDialog.waitFor({ state: 'detached' })
+    await page.unroute(renamePattern)
 
     await runEdgeApiChecks(tokenA)
 
