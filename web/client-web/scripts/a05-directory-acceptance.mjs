@@ -279,10 +279,11 @@ async function enterFolder(page, name) {
 }
 
 async function createNoteViaUi(page, title, body) {
-  await page.getByRole('button', { name: /新建笔记/ }).first().click()
-  await page.getByLabel('笔记标题').fill(title)
-  await page.getByLabel('正文块 1').fill(body)
-  await page.getByLabel('确认保存到当前服务器').check()
+  await page.getByRole('button', { name: '新建笔记', exact: true }).first().click()
+  await page.getByRole('heading', { name: '新建笔记', exact: true }).waitFor()
+  await page.getByLabel('笔记标题', { exact: true }).fill(title)
+  await page.getByLabel('正文块 1', { exact: true }).fill(body)
+  await page.getByLabel('确认保存到当前服务器', { exact: true }).check()
   await page.getByRole('button', { name: '保存笔记', exact: true }).first().click()
   await page.waitForURL(/[?&]note=/, { timeout: 60_000 })
   const noteId = new URL(page.url()).searchParams.get('note')
@@ -297,19 +298,19 @@ async function openFolderById(page, folderId, expectedName) {
 }
 
 async function renameFolderViaUi(page, newName) {
-  if (await page.getByLabel('当前文件夹名称').count() === 0) {
+  if (await page.getByLabel('当前文件夹名称', { exact: true }).count() === 0) {
     await page.getByRole('button', { name: '管理当前文件夹', exact: true }).click()
   }
-  await page.getByLabel('当前文件夹名称').fill(newName)
+  await page.getByLabel('当前文件夹名称', { exact: true }).fill(newName)
   await page.getByRole('button', { name: '保存名称', exact: true }).click()
   await page.getByText(`已将文件夹改名为“${newName}”。`).waitFor()
 }
 
 async function moveFolderViaUi(page, targetLabel, folderName) {
-  if (await page.getByLabel('移动当前文件夹到').count() === 0) {
+  if (await page.getByLabel('移动当前文件夹到', { exact: true }).count() === 0) {
     await page.getByRole('button', { name: '管理当前文件夹', exact: true }).click()
   }
-  await page.getByLabel('移动当前文件夹到').selectOption({ label: targetLabel })
+  await page.getByLabel('移动当前文件夹到', { exact: true }).selectOption({ label: targetLabel })
   await page.getByRole('button', { name: '移动文件夹', exact: true }).click()
   await page.getByText(`已移动文件夹“${folderName}”，其子目录和笔记保持原身份。`).waitFor()
 }
