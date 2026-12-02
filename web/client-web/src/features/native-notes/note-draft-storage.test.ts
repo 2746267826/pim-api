@@ -502,6 +502,30 @@ describe('原生笔记本机草稿存储', () => {
     setItem.mockRestore()
   })
 
+  it('持久存储仅拒绝草稿键时仍失败，不退化为进程内存成功', () => {
+    const key = noteDraftStorageKey(scope)!
+    const originalSetItem = Storage.prototype.setItem
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      name: string,
+      value: string,
+    ) {
+      if (name === key) throw new DOMException('quota exceeded', 'QuotaExceededError')
+      return originalSetItem.call(this, name, value)
+    })
+    const result = saveNoteDraft(scope, {
+      title: '配额错误候选',
+      blocks: [markdown],
+      baseVersionId: 'version-1',
+      candidateVersionId: 'candidate-quota',
+      candidateInputSha256: 'f'.repeat(64),
+    }, undefined, now)
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error.code).toBe('write-failed')
+    expect(localStorage.getItem(key)).toBeNull()
+    setItem.mockRestore()
+  })
+
   it('写入后无法读回时不报告成功', () => {
     const key = noteDraftStorageKey(scope)!
     const originalGetItem = Storage.prototype.getItem

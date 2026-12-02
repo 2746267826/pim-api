@@ -1,9 +1,9 @@
 import {
   STORAGE_KEYS,
-  getString,
+  getPersistentString,
   hasPersistentStorage,
-  remove,
-  setString,
+  removePersistentString,
+  setPersistentString,
   storageKeys,
 } from '@/lib/storage'
 import type { MaterialDraftBlock, SupportedPhotoMime } from './material-model'
@@ -209,31 +209,17 @@ function nowIso(now: Date): string {
 
 function safeSet(key: string, value: string): boolean {
   if (!hasPersistentStorage()) return false
-  try {
-    setString(key, value)
-    return getString(key) === value
-  } catch {
-    return false
-  }
+  return setPersistentString(key, value)
 }
 
 function safeGet(key: string): string | null {
   if (!hasPersistentStorage()) return null
-  try {
-    return getString(key)
-  } catch {
-    return null
-  }
+  return getPersistentString(key)
 }
 
 function safeRemove(key: string): boolean {
   if (!hasPersistentStorage()) return false
-  try {
-    remove(key)
-    return true
-  } catch {
-    return false
-  }
+  return removePersistentString(key)
 }
 
 function hasFrozenCandidateBinding(draft: StoredNoteDraft): boolean {

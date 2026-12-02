@@ -36,6 +36,50 @@ function ls(): LsLike {
   }
 }
 
+function persistentLs(): LsLike | null {
+  try {
+    return (globalThis as { localStorage?: LsLike }).localStorage ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Note drafts that must survive a reload use these helpers. Unlike `getString` /
+ * `setString`, they never fall back to the process-memory backend.
+ */
+export function getPersistentString(key: string): string | null {
+  const backend = persistentLs()
+  if (!backend) return null
+  try {
+    return backend.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+export function setPersistentString(key: string, value: string): boolean {
+  const backend = persistentLs()
+  if (!backend) return false
+  try {
+    backend.setItem(key, value)
+    return backend.getItem(key) === value
+  } catch {
+    return false
+  }
+}
+
+export function removePersistentString(key: string): boolean {
+  const backend = persistentLs()
+  if (!backend) return false
+  try {
+    backend.removeItem(key)
+    return backend.getItem(key) === null
+  } catch {
+    return false
+  }
+}
+
 /**
  * True only when the browser can actually persist a value and read the same value back.
  * Callers that must survive a reload (native note drafts) use this instead of the in-memory

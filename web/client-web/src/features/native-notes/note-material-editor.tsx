@@ -610,13 +610,15 @@ function LoadedEditor({
   const [title, setTitle] = useState(initialTitle)
   const [blocks, setBlocks] = useState<MaterialDraftBlock[]>(initialBlocks)
   const [versionId, setVersionId] = useState(createMaterialId)
+  const initialCandidateVersionId = initialRestoredDraft?.candidateVersionId ?? null
+  const initialCandidateInputSha256 = initialRestoredDraft?.candidateInputSha256 ?? null
   const [candidateBinding, setCandidateBinding] = useState<{
     versionId: string | null
     inputSha256: string | null
-  }>({ versionId: null, inputSha256: null })
+  }>({ versionId: initialCandidateVersionId, inputSha256: initialCandidateInputSha256 })
   const candidateBindingRef = useRef<{ versionId: string | null; inputSha256: string | null }>({
-    versionId: null,
-    inputSha256: null,
+    versionId: initialCandidateVersionId,
+    inputSha256: initialCandidateInputSha256,
   })
   const [frozen, setFrozen] = useState<MaterialBundle | null>(null)
   const [progress, setProgress] = useState<MaterialUploadProgress | null>(null)
@@ -653,8 +655,8 @@ function LoadedEditor({
     title: initialTitle,
     blocks: initialBlocks,
     baseVersionId,
-    candidateVersionId: null,
-    candidateInputSha256: null,
+    candidateVersionId: initialCandidateVersionId,
+    candidateInputSha256: initialCandidateInputSha256,
   })
   const draftDirtyRef = useRef(Boolean(initialRestoredDraft))
   const draftGateRef = useRef<DraftGate>(initialDraftGate)
