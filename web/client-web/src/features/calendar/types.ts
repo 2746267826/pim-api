@@ -492,6 +492,7 @@ export interface TasksPagedParams {
   inbox?: boolean
   search?: string
   calendarId?: string
+  taskBookId?: string
   /** 生成契约：重复 status 查询参数，服务端按 OR 组合。 */
   status?: NonNullable<paths['/api/v1/calendar/tasks']['get']['parameters']['query']>['status']
   priority?: number

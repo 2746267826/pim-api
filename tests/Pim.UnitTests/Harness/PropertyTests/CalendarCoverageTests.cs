@@ -358,7 +358,7 @@ public sealed class CalendarCoverageTests
         var svc=ServiceTestBase.CreateCalendarService(db);
         await svc.CreateTaskAsync(new CreateTaskRequest(null,"Alpha",null,1,null,null,null,null),CancellationToken.None);
         await svc.CreateTaskAsync(new CreateTaskRequest(null,"Beta",null,2,null,null,null,null),CancellationToken.None);
-        var paged=await svc.GetTasksPagedAsync(null,"Alpha",null,null,null,null,null,null,null,1,10,CancellationToken.None);
+        var paged=await svc.GetTasksPagedAsync(null,"Alpha",null,null,null,null,null,null,null,null,1,10,CancellationToken.None);
         Assert.Single(paged.Items); Assert.Equal("Alpha",paged.Items[0].Title);
     }
     [Fact] public async Task Tasks_Update_SetsCompleted()
