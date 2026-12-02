@@ -12,8 +12,11 @@ import type {
 } from './material-model'
 import { resetUnsavedDraftsForTests } from '@/lib/unsaved-drafts'
 import {
+  NOTE_DRAFT_MAX_AGE_MS,
+  candidateDraftStorageKey,
   loadCandidateDraft,
   loadNoteDraft,
+  saveCandidateDraft,
   saveNoteDraft,
   type NoteDraftScope,
 } from './note-draft-storage'
@@ -24,6 +27,7 @@ const noteId = '11111111-1111-4111-8111-111111111111'
 const versionId = '22222222-2222-4222-8222-222222222222'
 const alternateVersionId = '44444444-4444-4444-8444-444444444444'
 const oldBaseVersionId = '55555555-5555-4555-8555-555555555555'
+const slotCandidateId = '66666666-6666-4666-8666-666666666666'
 const blockId = '33333333-3333-4333-8333-333333333333'
 const limits = {
   partSizeBytes: 1024,
@@ -687,6 +691,31 @@ describe('native note online save', () => {
     expect(stored).not.toContain('冻结候选')
   })
 
+  it('持久存储不可用时在 begin/clone 前中止，故障解除后可按同一内容继续', async () => {
+    const api = createApi('Uploaded')
+    const onSaved = renderEditor(api, vi.fn(), versionId, false)
+    const title = await screen.findByLabelText('笔记标题')
+    await userEvent.clear(title)
+    await userEvent.type(title, '持久存储故障仍保留')
+
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('quota exceeded')
+    })
+    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
+    expect(await screen.findByText(/冻结候选未落盘，尚未开始上传/)).toBeTruthy()
+    expect(api.clone).not.toHaveBeenCalled()
+    expect(api.uploadPart).not.toHaveBeenCalled()
+    expect(api.complete).not.toHaveBeenCalled()
+    expect(onSaved).not.toHaveBeenCalled()
+    expect((title as HTMLInputElement).value).toBe('持久存储故障仍保留')
+
+    setItem.mockRestore()
+    await userEvent.click(screen.getAllByRole('button', { name: '重试同一提交' })[0]!)
+    await waitFor(() => expect(api.clone).toHaveBeenCalledOnce(), { timeout: 4000 })
+    await waitFor(() => expect(onSaved).toHaveBeenCalledOnce(), { timeout: 4000 })
+    expect(api.complete).toHaveBeenCalledOnce()
+  })
+
   it('旧草稿槽为 stale 时把冻结候选写入独立槽，旧草稿仍保留', async () => {
     const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
     const oldDraft = saveNoteDraft(draftScope, {
@@ -730,6 +759,82 @@ describe('native note online save', () => {
       status: 'ok',
       draft: { title: '旧版本本机草稿' },
     })
+  })
+
+  it('主槽 stale 时重开可发现并恢复独立候选槽，未确认候选不被清理', async () => {
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    const mainDraft = saveNoteDraft(draftScope, {
+      title: '旧版本本机草稿',
+      blocks: [{ kind: 'markdown', id: blockId, text: '旧版本正文' }],
+      baseVersionId: oldBaseVersionId,
+    })
+    expect(mainDraft.ok).toBe(true)
+    const slot = saveCandidateDraft(draftScope, {
+      title: '独立候选草稿',
+      blocks: [{ kind: 'markdown', id: blockId, text: '候选正文' }],
+      baseVersionId: versionId,
+      candidateVersionId: slotCandidateId,
+      candidateInputSha256: 'd'.repeat(64),
+    })
+    expect(slot.ok).toBe(true)
+    const api = createApi('Uploaded')
+    api.receipt.mockRejectedValueOnce(new Error('候选尚未形成完整版本'))
+    const onSaved = renderEditor(api, vi.fn(), versionId, false)
+
+    expect(await screen.findByText('发现独立的待确认候选草稿')).toBeTruthy()
+    expect(await screen.findByText('独立候选草稿')).toBeTruthy()
+    expect(api.receipt).toHaveBeenCalledWith(slotCandidateId)
+    expect(loadCandidateDraft(draftScope, slotCandidateId).status).toBe('ok')
+    expect(loadNoteDraft(draftScope)).toMatchObject({
+      status: 'ok',
+      draft: { title: '旧版本本机草稿' },
+    })
+    expect(localStorage.getItem(candidateDraftStorageKey(draftScope, slotCandidateId)!)).not.toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: '恢复候选继续编辑' }))
+    const title = screen.getByLabelText('笔记标题') as HTMLInputElement
+    expect(title.value).toBe('独立候选草稿')
+    expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toBe('候选正文')
+    expect(loadCandidateDraft(draftScope, slotCandidateId).status).toBe('ok')
+    expect(loadNoteDraft(draftScope).status).toBe('ok')
+
+    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
+    await waitFor(() => expect(api.clone).toHaveBeenCalledOnce(), { timeout: 4000 })
+    await waitFor(() => expect(onSaved).toHaveBeenCalledOnce(), { timeout: 4000 })
+    expect(loadCandidateDraft(draftScope, slotCandidateId).status).toBe('ok')
+    expect(loadNoteDraft(draftScope)).toMatchObject({
+      status: 'ok',
+      draft: { title: '旧版本本机草稿' },
+    })
+  })
+
+  it('31 天后只有匹配的完整 Uploaded 回执才清理主槽候选与独立候选槽', async () => {
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    const staleAt = new Date(Date.now() - NOTE_DRAFT_MAX_AGE_MS - 1)
+    expect(saveNoteDraft(draftScope, {
+      title: '31 天前的本机候选',
+      blocks: [{ kind: 'markdown', id: blockId, text: '本机候选正文' }],
+      baseVersionId: oldBaseVersionId,
+      candidateVersionId: versionId,
+      candidateInputSha256: 'c'.repeat(64),
+    }, undefined, staleAt).ok).toBe(true)
+    expect(saveCandidateDraft(draftScope, {
+      title: '31 天前的独立候选',
+      blocks: [{ kind: 'markdown', id: blockId, text: '独立候选正文' }],
+      baseVersionId: alternateVersionId,
+      candidateVersionId: slotCandidateId,
+      candidateInputSha256: 'd'.repeat(64),
+    }, staleAt).ok).toBe(true)
+    const api = createApi('Uploaded', alternateVersionId)
+    api.receipt.mockImplementation(async (id: string) => id === versionId
+      ? receiptFor(receiptUpload(versionId, oldBaseVersionId, alternateVersionId, 'Uploaded', false))
+      : receiptFor(receiptUpload(slotCandidateId, alternateVersionId, alternateVersionId, 'Uploaded', false), 'd'.repeat(64)))
+    renderEditor(api, vi.fn(), alternateVersionId, false)
+
+    await waitFor(() => expect(loadNoteDraft(draftScope).status).toBe('none'))
+    await waitFor(() => expect(loadCandidateDraft(draftScope, slotCandidateId).status).toBe('none'))
+    expect(api.receipt).toHaveBeenCalledWith(versionId)
+    expect(api.receipt).toHaveBeenCalledWith(slotCandidateId)
   })
 
   it('同内容兄弟候选被采用时，仍按本机 candidateVersionId 保全原候选草稿', async () => {

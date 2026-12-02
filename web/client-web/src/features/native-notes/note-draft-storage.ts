@@ -1,4 +1,11 @@
-import { STORAGE_KEYS, getString, remove, setString, storageKeys } from '@/lib/storage'
+import {
+  STORAGE_KEYS,
+  getString,
+  hasPersistentStorage,
+  remove,
+  setString,
+  storageKeys,
+} from '@/lib/storage'
 import type { MaterialDraftBlock, SupportedPhotoMime } from './material-model'
 
 export interface NoteDraftScope {
@@ -100,6 +107,14 @@ export type NoteDraftSaveResult =
   | { readonly ok: true; readonly draft: StoredNoteDraft }
   | { readonly ok: false; readonly error: NoteDraftStorageError }
 
+export interface NoteDraftSaveOptions {
+  /**
+   * Reject a snapshot that cannot be persisted in full. Used before the first upload request:
+   * silently omitting an attachment or falling back to process memory is not a durable binding.
+   */
+  readonly requireComplete?: boolean
+}
+
 export type NoteDraftClearResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly error: NoteDraftStorageError }
@@ -193,15 +208,17 @@ function nowIso(now: Date): string {
 }
 
 function safeSet(key: string, value: string): boolean {
+  if (!hasPersistentStorage()) return false
   try {
     setString(key, value)
-    return true
+    return getString(key) === value
   } catch {
     return false
   }
 }
 
 function safeGet(key: string): string | null {
+  if (!hasPersistentStorage()) return null
   try {
     return getString(key)
   } catch {
@@ -210,6 +227,7 @@ function safeGet(key: string): string | null {
 }
 
 function safeRemove(key: string): boolean {
+  if (!hasPersistentStorage()) return false
   try {
     remove(key)
     return true
@@ -218,6 +236,13 @@ function safeRemove(key: string): boolean {
   }
 }
 
+function hasFrozenCandidateBinding(draft: StoredNoteDraft): boolean {
+  return Boolean(
+    draft.candidateVersionId ||
+    draft.candidateInputSha256 ||
+    draft.candidateFingerprint,
+  )
+}
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
@@ -346,7 +371,10 @@ export function loadNoteDraft(scope: NoteDraftScope, now = new Date()): NoteDraf
   if (raw == null) return { status: 'none' }
   const loaded = readDraft(scope, key, raw)
   if (loaded.status !== 'ok') return loaded
-  if (Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS < now.getTime()) {
+  // A frozen candidate is not an ordinary autosave. It stays until the exact candidate receipt
+  // authorizes cleanup (or the user explicitly releases it), even after the normal age window.
+  if (!hasFrozenCandidateBinding(loaded.draft) &&
+      Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS < now.getTime()) {
     safeRemove(key)
     return { status: 'none' }
   }
@@ -368,6 +396,7 @@ export function listNoteDrafts(
   serverBinding: string,
   now = new Date(),
 ): NoteDraftSummary[] {
+  if (!hasPersistentStorage()) return []
   const prefix = scopedDraftPrefix(ownerId, serverBinding)
   if (!prefix) return []
   const summaries: NoteDraftSummary[] = []
@@ -387,7 +416,8 @@ export function listNoteDrafts(
     if (raw == null) continue
     const loaded = readDraft(scope, key, raw)
     if (loaded.status !== 'ok') continue
-    if (Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS < now.getTime()) {
+    if (!hasFrozenCandidateBinding(loaded.draft) &&
+        Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS < now.getTime()) {
       safeRemove(key)
       continue
     }
@@ -469,6 +499,15 @@ function storedDraftMatchesSnapshot(draft: StoredNoteDraft, snapshot: NoteDraftS
   const serialized = serializeSnapshot(snapshot, omittedAttachmentCount > 0)
   return serialized.omittedAttachmentCount === omittedAttachmentCount &&
     JSON.stringify(serialized.blocks) === JSON.stringify(draft.blocks)
+}
+
+/** True only when the persisted draft contains every material in the snapshot, with no omission. */
+export function noteDraftFullyMatchesSnapshot(
+  draft: StoredNoteDraft,
+  snapshot: NoteDraftSnapshot,
+): boolean {
+  return (draft.omittedAttachmentCount ?? 0) === 0 &&
+    storedDraftMatchesSnapshot(draft, snapshot)
 }
 
 /**
@@ -561,11 +600,26 @@ function tooLargeError(): NoteDraftStorageError {
   }
 }
 
+function frozenCandidateTooLargeError(): NoteDraftStorageError {
+  return {
+    code: 'too-large',
+    message: '冻结候选包含的新增附件超过浏览器持久存储上限，未开始上传；请减少新增附件或清理本机存储后重试。',
+  }
+}
+
+function durableWriteFailedError(): NoteDraftStorageError {
+  return {
+    code: 'write-failed',
+    message: '浏览器持久存储不可用或写入后无法读回，冻结候选尚未保存，未开始上传；请允许本站使用本机存储后重试。',
+  }
+}
+
 export function saveNoteDraft(
   scope: NoteDraftScope,
   snapshot: NoteDraftSnapshot,
   expectedRevision?: number,
   now = new Date(),
+  options: NoteDraftSaveOptions = {},
 ): NoteDraftSaveResult {
   const key = noteDraftStorageKey(scope)
   if (!key) {
@@ -616,7 +670,16 @@ export function saveNoteDraft(
 
   let next = recordFor(scope, snapshot, previous, now, false)
   let serialized = JSON.stringify(next)
+  const candidateBound = Boolean(
+    snapshot.candidateVersionId ||
+    snapshot.candidateInputSha256 ||
+    previous?.candidateVersionId ||
+    previous?.candidateInputSha256,
+  )
   if (serialized.length > NOTE_DRAFT_MAX_CHARACTERS) {
+    if (candidateBound || options.requireComplete) {
+      return { ok: false, error: frozenCandidateTooLargeError() }
+    }
     const fallback = recordFor(scope, { ...snapshot, blocks: snapshot.blocks }, previous, now, true)
     const fallbackJson = JSON.stringify(fallback)
     if (fallbackJson.length > NOTE_DRAFT_MAX_CHARACTERS) {
@@ -627,9 +690,13 @@ export function saveNoteDraft(
     serialized = fallbackJson
   }
   if (!safeSet(key, serialized)) {
+    if (raw != null) safeSet(key, raw)
+    else safeRemove(key)
     return {
       ok: false,
-      error: { code: 'write-failed', message: '浏览器未允许写入本机草稿；当前页面内容仍在，可稍后重试。' },
+      error: candidateBound || options.requireComplete
+        ? durableWriteFailedError()
+        : { code: 'write-failed', message: '浏览器未允许写入本机草稿；当前页面内容仍在，可稍后重试。' },
     }
   }
   return { ok: true, draft: next }
@@ -664,21 +731,17 @@ export function saveCandidateDraft(
     }
     previous = loaded.draft
   }
-  let next = recordFor(scope, snapshot, previous, now, false)
-  let serialized = JSON.stringify(next)
+  const next = recordFor(scope, snapshot, previous, now, false)
+  const serialized = JSON.stringify(next)
   if (serialized.length > NOTE_DRAFT_MAX_CHARACTERS) {
-    const fallback = recordFor(scope, snapshot, previous, now, true)
-    const fallbackJson = JSON.stringify(fallback)
-    if (fallbackJson.length > NOTE_DRAFT_MAX_CHARACTERS) {
-      return { ok: false, error: tooLargeError() }
-    }
-    next = fallback
-    serialized = fallbackJson
+    return { ok: false, error: frozenCandidateTooLargeError() }
   }
   if (!safeSet(key, serialized)) {
+    if (raw != null) safeSet(key, raw)
+    else safeRemove(key)
     return {
       ok: false,
-      error: { code: 'write-failed', message: '浏览器未允许写入候选草稿；当前页面内容仍在，可稍后重试。' },
+      error: durableWriteFailedError(),
     }
   }
   return { ok: true, draft: next }
@@ -687,7 +750,7 @@ export function saveCandidateDraft(
 export function loadCandidateDraft(
   scope: NoteDraftScope,
   versionId: string,
-  now = new Date(),
+  _now = new Date(),
 ): NoteDraftLoadResult {
   const key = candidateDraftStorageKey(scope, versionId)
   if (!key) {
@@ -701,10 +764,8 @@ export function loadCandidateDraft(
   if (raw == null) return { status: 'none' }
   const loaded = readDraft(scope, key, raw)
   if (loaded.status !== 'ok') return loaded
-  if (Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS < now.getTime()) {
-    safeRemove(key)
-    return { status: 'none' }
-  }
+  // Candidate slots are intentionally not age-expired: only a matching Uploaded receipt or an
+  // explicit user action may release the frozen local copy.
   return loaded
 }
 
@@ -741,8 +802,9 @@ export function clearCandidateDraft(
 
 export function listCandidateDrafts(
   scope: NoteDraftScope,
-  now = new Date(),
+  _now = new Date(),
 ): NoteCandidateDraftSummary[] {
+  if (!hasPersistentStorage()) return []
   const base = noteDraftStorageKey(scope)
   if (!base) return []
   const prefix = `${base}/${CANDIDATE_SEGMENT}/`
@@ -761,11 +823,6 @@ export function listCandidateDrafts(
     if (raw == null) continue
     const loaded = readDraft(scope, key, raw)
     if (loaded.status !== 'ok') continue
-    if (loaded.draft.candidateVersionId !== versionId) continue
-    if (Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS < now.getTime()) {
-      safeRemove(key)
-      continue
-    }
     summaries.push({ versionId, draft: loaded.draft, storageKey: key })
   }
   return summaries.sort((left, right) =>

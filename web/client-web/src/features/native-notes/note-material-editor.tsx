@@ -39,8 +39,10 @@ import {
   isUsableNoteDraftScope,
   listCandidateDrafts,
   listNoteDrafts,
+  loadCandidateDraft,
   loadNoteDraft,
   noteDraftDiscardEpoch,
+  noteDraftFullyMatchesSnapshot,
   noteDraftMatchesCandidate,
   preserveAndClearNoteDraft,
   restoreStoredBlocks,
@@ -48,6 +50,7 @@ import {
   saveNoteDraft,
   serializeNoteDraftSnapshot,
   type NoteDraftLoadResult,
+  type NoteCandidateDraftSummary,
   type NoteDraftScope,
   type NoteDraftSnapshot,
   type NoteDraftStorageError,
@@ -224,8 +227,13 @@ type DraftGate =
   | { kind: 'restored'; draft: StoredNoteDraft; warning: string; missingBlockCount: number }
   | { kind: 'stale'; draft: StoredNoteDraft }
   | { kind: 'corrupt'; error: NoteDraftStorageError; raw: string }
+  | { kind: 'candidate'; draft: StoredNoteDraft }
 
 type DraftPersistOutcome = 'saved' | 'skipped' | 'failed'
+
+type CandidateRecovery = NoteCandidateDraftSummary & {
+  state: 'checking' | 'kept'
+}
 
 export function NoteEditorPane({
   ownerId,
@@ -455,7 +463,6 @@ function DraftAwareEditor(props: LoadedEditorProps) {
     serverBinding: props.serverBinding,
     noteId: props.noteId,
   }), [props.noteId, props.ownerId, props.serverBinding])
-  const receiptApi = props.api
   const [initialLoad, setInitialLoad] = useState<NoteDraftLoadResult>(() =>
     isUsableNoteDraftScope(scope) ? loadNoteDraft(scope) : { status: 'none' })
   /*
@@ -525,36 +532,6 @@ function DraftAwareEditor(props: LoadedEditorProps) {
     props.onLocalDraftChange,
     scope,
   ])
-  const [candidateDrafts] = useState(() =>
-    isUsableNoteDraftScope(scope) ? listCandidateDrafts(scope) : [])
-  useEffect(() => {
-    if (!candidateDrafts.length) return
-    let cancelled = false
-    void (async () => {
-      for (const candidate of candidateDrafts) {
-        if (cancelled) return
-        if (candidate.draft.candidateVersionId !== candidate.versionId ||
-            !candidate.draft.candidateInputSha256 ||
-            !noteDraftMatchesCandidate(candidate.draft)) continue
-        try {
-          const receipt = await receiptApi.receipt(candidate.versionId)
-          if (cancelled) return
-          if (!receiptConfirmsCandidateCleanup(receipt, {
-            noteId: scope.noteId,
-            versionId: candidate.versionId,
-            baseVersionId: candidate.draft.baseVersionId,
-            inputSha256: candidate.draft.candidateInputSha256,
-          })) continue
-          clearCandidateDraft(scope, candidate.versionId)
-        } catch {
-          // Keep the candidate slot; a later open can retry the receipt check.
-        }
-      }
-    })()
-    return () => {
-      cancelled = true
-    }
-  }, [candidateDrafts, receiptApi, scope])
   const restored = useMemo<{ draft: StoredNoteDraft; blocks: RestoredDraftBlocks } | null>(() => {
     if (initialLoad.status !== 'ok') return null
     if (initialLoad.draft.baseVersionId !== props.baseVersionId) return null
@@ -660,6 +637,12 @@ function LoadedEditor({
   const [draftLocalSavedAt, setDraftLocalSavedAt] = useState<string | null>(initialRestoredDraft?.updatedAt ?? null)
   const [draftOmittedCount, setDraftOmittedCount] = useState(initialRestoredDraft?.omittedAttachmentCount ?? 0)
   const [draftWritesPaused, setDraftWritesPaused] = useState(false)
+  const [candidateRecoveries, setCandidateRecoveries] = useState<CandidateRecovery[]>(() =>
+    draftScope && isUsableNoteDraftScope(draftScope)
+      ? listCandidateDrafts(draftScope).map((candidate) => ({ ...candidate, state: 'checking' }))
+      : [])
+  const [recoveredCandidateId, setRecoveredCandidateId] = useState<string | null>(null)
+  const previousDraftGateRef = useRef<DraftGate | null>(null)
   const [inkEditor, setInkEditor] = useState<{ id: string; ink: Record<string, unknown>; sessionId: string } | null>(null)
   const inkEditorRef = useRef<{ id: string; ink: Record<string, unknown>; sessionId: string } | null>(null)
   const inkSessionIdRef = useRef<string | null>(null)
@@ -782,6 +765,57 @@ function LoadedEditor({
   useLayoutEffect(() => {
     draftGateRef.current = draftGate
   }, [draftGate])
+  useEffect(() => {
+    if (!draftScope) return
+    const pending = candidateRecoveries.filter((candidate) => candidate.state === 'checking')
+    if (pending.length === 0) return
+    let cancelled = false
+    void (async () => {
+      for (const candidate of pending) {
+        if (cancelled) return
+        const markKept = () => {
+          setCandidateRecoveries((current) => current.map((item) =>
+            item.versionId === candidate.versionId ? { ...item, state: 'kept' } : item))
+        }
+        if (candidate.draft.candidateVersionId !== candidate.versionId ||
+            !candidate.draft.candidateInputSha256 ||
+            !noteDraftMatchesCandidate(candidate.draft)) {
+          markKept()
+          continue
+        }
+        try {
+          const receipt = await api.receipt(candidate.versionId)
+          if (cancelled) return
+          if (receiptConfirmsCandidateCleanup(receipt, {
+            noteId: draftScope.noteId,
+            versionId: candidate.versionId,
+            baseVersionId: candidate.draft.baseVersionId,
+            inputSha256: candidate.draft.candidateInputSha256,
+          })) {
+            const cleared = clearCandidateDraft(
+              draftScope,
+              candidate.versionId,
+              candidate.draft.localRevision,
+            )
+            if (cleared.ok) {
+              setCandidateRecoveries((current) =>
+                current.filter((item) => item.versionId !== candidate.versionId))
+              if (recoveredCandidateId === candidate.versionId) setRecoveredCandidateId(null)
+              onLocalDraftChange?.()
+              continue
+            }
+          }
+          markKept()
+        } catch {
+          // A receipt failure is not cleanup authority. Keep the slot and expose recovery.
+          if (!cancelled) markKept()
+        }
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [api, candidateRecoveries, draftScope, onLocalDraftChange, recoveredCandidateId])
   const draftWritesEnabled = Boolean(
     draftScope && isUsableNoteDraftScope(draftScope) &&
     (draftGate.kind === 'none' || draftGate.kind === 'restored') &&
@@ -791,20 +825,27 @@ function LoadedEditor({
     snapshot?: NoteDraftSnapshot,
     force = false,
     notify = true,
+    requireComplete = false,
   ): DraftPersistOutcome => {
     if (!draftScope || !isUsableNoteDraftScope(draftScope)) return 'skipped'
     if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return 'skipped'
     if (draftWritesBlockedRef.current) return 'skipped'
     if (saveInFlightRef.current && !force) return 'skipped'
     const gate = draftGateRef.current
-    if (gate.kind === 'stale' || gate.kind === 'corrupt') return 'skipped'
+    if (gate.kind === 'stale' || gate.kind === 'corrupt' || gate.kind === 'candidate') return 'skipped'
     if (!draftDirtyRef.current && !force) return 'skipped'
     const current: NoteDraftSnapshot = {
       ...(snapshot ?? draftSnapshotRef.current),
       candidateVersionId: candidateBindingRef.current.versionId,
       candidateInputSha256: candidateBindingRef.current.inputSha256,
     }
-    const result = saveNoteDraft(draftScope, current, draftRevisionRef.current)
+    const result = saveNoteDraft(
+      draftScope,
+      current,
+      draftRevisionRef.current,
+      new Date(),
+      { requireComplete },
+    )
     if (result.ok) {
       draftRevisionRef.current = result.draft.localRevision
       if (notify) {
@@ -835,18 +876,44 @@ function LoadedEditor({
     if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return 'skipped'
     if (draftWritesBlockedRef.current) return 'skipped'
     const gate = draftGateRef.current
-    if (gate.kind === 'stale' || gate.kind === 'corrupt') {
+    if (gate.kind === 'stale' || gate.kind === 'corrupt' || gate.kind === 'candidate') {
       const result = saveCandidateDraft(draftScope, {
         ...snapshot,
         candidateVersionId,
         candidateInputSha256,
       })
-      if (result.ok) return 'saved'
+      if (result.ok) {
+        const loaded = loadCandidateDraft(draftScope, candidateVersionId)
+        if (loaded.status === 'ok' &&
+            loaded.draft.candidateVersionId === candidateVersionId &&
+            loaded.draft.candidateInputSha256 === candidateInputSha256 &&
+            noteDraftFullyMatchesSnapshot(loaded.draft, snapshot)) {
+          return 'saved'
+        }
+        setDraftStorageError({
+          code: 'write-failed',
+          message: '冻结候选写入后无法从本机持久存储完整读回，尚未开始上传；请检查浏览器存储后重试。',
+        })
+        return 'failed'
+      }
       setDraftStorageError(result.error)
       return 'failed'
     }
     if (gate.kind !== 'none' && gate.kind !== 'restored') return 'skipped'
-    return persistDraftRef.current(snapshot, true, true)
+    const outcome = persistDraftRef.current(snapshot, true, true, true)
+    if (outcome !== 'saved') return outcome
+    const loaded = loadNoteDraft(draftScope)
+    if (loaded.status !== 'ok' ||
+        loaded.draft.candidateVersionId !== candidateVersionId ||
+        loaded.draft.candidateInputSha256 !== candidateInputSha256 ||
+        !noteDraftFullyMatchesSnapshot(loaded.draft, snapshot)) {
+      setDraftStorageError({
+        code: 'write-failed',
+        message: '冻结候选写入后无法从本机持久存储完整读回，尚未开始上传；请检查浏览器存储后重试。',
+      })
+      return 'failed'
+    }
+    return 'saved'
   }, [draftScope])
   const persistOnUnmount = useCallback(() => {
     if (!draftScope) return
@@ -903,6 +970,71 @@ function LoadedEditor({
       return
     }
     downloadRawDraft(JSON.stringify(gate.draft), noteId)
+  }
+
+  function restoreCandidate(candidate: CandidateRecovery) {
+    if (dirty && !window.confirm('恢复独立候选会替换当前编辑器内容；原主草稿和候选槽仍会保留，是否继续？')) return
+    if (draftGate.kind !== 'candidate') previousDraftGateRef.current = draftGate
+    const restoredCandidate = restoreStoredBlocks(candidate.draft, serverDisplayBlocks)
+    setTitle(candidate.draft.title)
+    setBlocks(restoredCandidate.blocks)
+    setDirty(true)
+    setTextDirty(true)
+    setAutoSaveArmed(false)
+    setSynced(false)
+    setConflictPending(false)
+    setDraftGate({ kind: 'candidate', draft: candidate.draft })
+    draftGateRef.current = { kind: 'candidate', draft: candidate.draft }
+    setRecoveredCandidateId(candidate.versionId)
+    setDraftStorageError(null)
+    setError(restoredCandidate.missingBlockCount > 0
+      ? '候选草稿中的原版本附件未能全部还原，请核对后再继续编辑。'
+      : '')
+    setMessage('已恢复独立候选草稿；原主草稿和候选槽仍保留，不会互相覆盖。')
+  }
+
+  function downloadCandidateDraft(candidate: { versionId: string; draft: StoredNoteDraft }) {
+    downloadRawDraft(JSON.stringify(candidate.draft), `${noteId}-candidate-${candidate.versionId}`)
+  }
+
+  function leaveCandidateGate() {
+    const previous = previousDraftGateRef.current ?? { kind: 'none' as const }
+    previousDraftGateRef.current = null
+    setDraftGate(previous)
+    draftGateRef.current = previous
+    setRecoveredCandidateId(null)
+    setAutoSaveArmed(false)
+    if (previous.kind === 'restored') {
+      const restoredPrevious = restoreStoredBlocks(previous.draft, serverDisplayBlocks)
+      setTitle(previous.draft.title)
+      setBlocks(restoredPrevious.blocks)
+      setDirty(true)
+      setTextDirty(true)
+      setSynced(false)
+    } else {
+      setTitle(serverDisplayTitle)
+      setBlocks(serverDisplayBlocks)
+      setDirty(false)
+      setTextDirty(false)
+      setSynced(false)
+    }
+  }
+
+  function discardCandidateDraft(candidate: { versionId: string; draft: StoredNoteDraft }) {
+    if (!draftScope ||
+        !window.confirm('确认放弃这份独立候选草稿？原主草稿仍会保留，但候选槽中的内容不能从本机恢复。')) return
+    const result = clearCandidateDraft(draftScope, candidate.versionId, candidate.draft.localRevision)
+    if (!result.ok) {
+      setDraftStorageError(result.error)
+      return
+    }
+    setCandidateRecoveries((current) =>
+      current.filter((item) => item.versionId !== candidate.versionId))
+    if (draftGate.kind === 'candidate' && recoveredCandidateId === candidate.versionId) {
+      leaveCandidateGate()
+    }
+    setDraftStorageError(null)
+    setMessage('已放弃该独立候选草稿；原主草稿仍保留。')
   }
 
   function discardGateDraft(gate: Extract<DraftGate, { kind: 'restored' | 'stale' }>) {
@@ -1469,6 +1601,60 @@ function LoadedEditor({
           <Button size="sm" variant="secondary" onClick={() => downloadGateDraft(draftGate)}>下载损坏草稿</Button>
           <Button size="sm" variant="ghost" onClick={() => clearCorruptDraft(draftGate)}>备份并释放草稿键</Button>
         </div>
+      </InlineAlert>}
+      {draftGate.kind === 'candidate' && <InlineAlert tone="warn" title="已恢复独立候选草稿">
+        <p>
+          当前编辑器内容来自上次保存的独立候选槽；原主草稿槽和候选槽仍完整保留。
+          只有该候选得到匹配的完整 Uploaded 回执后才会自动清理，继续编辑不会覆盖原主草稿。
+        </p>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="secondary" disabled={!draftGate.draft.candidateVersionId}
+            onClick={() => downloadCandidateDraft({
+              versionId: draftGate.draft.candidateVersionId ?? '',
+              draft: draftGate.draft,
+            })}>下载候选草稿</Button>
+          <Button size="sm" variant="ghost" disabled={!draftGate.draft.candidateVersionId}
+            onClick={() => discardCandidateDraft({
+              versionId: draftGate.draft.candidateVersionId ?? '',
+              draft: draftGate.draft,
+            })}>放弃候选草稿</Button>
+        </div>
+      </InlineAlert>}
+      {candidateRecoveries.length > 0 && <InlineAlert tone="warn" title="发现独立的待确认候选草稿">
+        <p>
+          这些内容来自上次上传在服务器形成完整版本前保存的独立候选槽。主草稿槽仍保留，
+          候选草稿与主草稿不会互相覆盖；回执不可读、仍冲突或材料不完整时不会被清理。
+        </p>
+        <ul className="mt-2 space-y-2">
+          {candidateRecoveries.map((candidate) => <li
+            key={candidate.versionId}
+            className="rounded-ctl border border-warn-border bg-warn-soft/40 px-3 py-2"
+          >
+            <p className="text-xs font-medium text-text-1">
+              {candidate.draft.title.trim() || '未命名候选草稿'}
+            </p>
+            <p className="mt-0.5 break-all text-[11px] leading-5 text-text-3">
+              候选 ID {candidate.draft.candidateVersionId ?? candidate.versionId}
+              {' · '}基线 {candidate.draft.baseVersionId ?? '新建笔记'}
+              {' · '}{formatTime(candidate.draft.updatedAt)}
+            </p>
+            {candidate.state === 'checking'
+              ? <p className="mt-1 text-xs text-text-3">正在核对候选完整回执；核对完成前不会清理。</p>
+              : <div className="mt-2 flex flex-wrap items-center gap-2">
+                <Button size="sm" variant="secondary"
+                  disabled={recoveredCandidateId === candidate.versionId}
+                  onClick={() => restoreCandidate(candidate)}>
+                  {recoveredCandidateId === candidate.versionId ? '已恢复到编辑器' : '恢复候选继续编辑'}
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => downloadCandidateDraft(candidate)}>
+                  下载候选草稿
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => discardCandidateDraft(candidate)}>
+                  放弃候选草稿
+                </Button>
+              </div>}
+          </li>)}
+        </ul>
       </InlineAlert>}
       {lockedReason && <InlineAlert tone={!isCurrent ? 'warn' : 'info'}>{lockedReason}</InlineAlert>}
       {searchTarget && (

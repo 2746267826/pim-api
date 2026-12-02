@@ -4,6 +4,7 @@ import { getString, setString, storageKeys } from '@/lib/storage'
 import type { MaterialDraftBlock } from './material-model'
 import {
   NOTE_DRAFT_MAX_AGE_MS,
+  candidateDraftStorageKey,
   clearCandidateDraft,
   clearNoteDraft,
   clearNoteDraftForSnapshot,
@@ -294,6 +295,74 @@ describe('原生笔记本机草稿存储', () => {
     })
   })
 
+  it('31 天后带候选绑定的主槽与独立候选槽仍可枚举恢复，只有对应候选才清理', () => {
+    const staleAt = new Date(now.getTime() - NOTE_DRAFT_MAX_AGE_MS - 1)
+    const mainCandidateId = 'candidate-main-31d'
+    const slotCandidateId = 'candidate-slot-31d'
+    const main = saveNoteDraft(scope, {
+      title: '31 天前主槽候选',
+      blocks: [markdown],
+      baseVersionId: 'version-1',
+      candidateVersionId: mainCandidateId,
+      candidateInputSha256: 'a'.repeat(64),
+    }, undefined, staleAt)
+    expect(main.ok).toBe(true)
+    const slot = saveCandidateDraft(scope, {
+      title: '31 天前独立候选',
+      blocks: [markdown],
+      baseVersionId: 'version-2',
+      candidateVersionId: slotCandidateId,
+      candidateInputSha256: 'b'.repeat(64),
+    }, staleAt)
+    expect(slot.ok).toBe(true)
+
+    expect(loadNoteDraft(scope, now)).toMatchObject({
+      status: 'ok',
+      draft: {
+        title: '31 天前主槽候选',
+        candidateVersionId: mainCandidateId,
+        candidateInputSha256: 'a'.repeat(64),
+      },
+    })
+    expect(listNoteDrafts(scope.ownerId, scope.serverBinding, now)
+      .map(({ draft }) => draft.title)).toContain('31 天前主槽候选')
+    expect(loadCandidateDraft(scope, slotCandidateId, now)).toMatchObject({
+      status: 'ok',
+      draft: {
+        title: '31 天前独立候选',
+        candidateVersionId: slotCandidateId,
+        candidateInputSha256: 'b'.repeat(64),
+      },
+    })
+    expect(listCandidateDrafts(scope, now).map(({ versionId }) => versionId))
+      .toContain(slotCandidateId)
+
+    expect(clearCandidateDraft(scope, 'another-candidate').ok).toBe(true)
+    expect(loadCandidateDraft(scope, slotCandidateId, now).status).toBe('ok')
+
+    expect(clearNoteDraftForSnapshot(scope, {
+      title: '31 天前主槽候选',
+      blocks: [markdown],
+      baseVersionId: 'version-1',
+      candidateVersionId: 'another-candidate',
+      candidateInputSha256: 'a'.repeat(64),
+    }).ok).toBe(false)
+    expect(loadNoteDraft(scope, now).status).toBe('ok')
+
+    expect(clearCandidateDraft(scope, slotCandidateId).ok).toBe(true)
+    expect(loadCandidateDraft(scope, slotCandidateId, now).status).toBe('none')
+    expect(loadNoteDraft(scope, now).status).toBe('ok')
+
+    expect(clearNoteDraftForSnapshot(scope, {
+      title: '31 天前主槽候选',
+      blocks: [markdown],
+      baseVersionId: 'version-1',
+      candidateVersionId: mainCandidateId,
+      candidateInputSha256: 'a'.repeat(64),
+    })).toMatchObject({ ok: true })
+    expect(loadNoteDraft(scope, now).status).toBe('none')
+  })
+
   it('过期草稿在读取和列出时清理', () => {
     saveNoteDraft(scope, snapshot('过期草稿'), undefined, new Date(now.getTime() - NOTE_DRAFT_MAX_AGE_MS - 1))
     expect(loadNoteDraft(scope, now).status).toBe('none')
@@ -390,6 +459,64 @@ describe('原生笔记本机草稿存储', () => {
 
     expect(draftRestoreWarning(result.draft, 0))
       .toBe('已恢复标题和正文；1 个新附件超过本机存储范围，未写入本机草稿，请尽快保存到服务器。')
+  })
+
+  it('冻结候选超过持久预算时明确失败，不降级省略新增附件', () => {
+    const candidateSnapshot = {
+      title: '超大冻结候选',
+      blocks: [markdown, oversizedPhoto('photo-huge', 'asset-huge')],
+      baseVersionId: 'version-1',
+      candidateVersionId: 'candidate-huge',
+      candidateInputSha256: 'c'.repeat(64),
+    }
+    const main = saveNoteDraft(scope, candidateSnapshot, undefined, now)
+    expect(main.ok).toBe(false)
+    if (!main.ok) expect(main.error.code).toBe('too-large')
+    expect(getString(noteDraftStorageKey(scope)!)).toBeNull()
+
+    const slot = saveCandidateDraft(scope, candidateSnapshot, now)
+    expect(slot.ok).toBe(false)
+    if (!slot.ok) expect(slot.error.code).toBe('too-large')
+    expect(loadCandidateDraft(scope, 'candidate-huge', now).status).toBe('none')
+  })
+
+  it('浏览器持久存储不可用时冻结候选写入失败，不产生内存假成功', () => {
+    const candidateSnapshot = {
+      title: '持久存储不可用候选',
+      blocks: [markdown],
+      baseVersionId: 'version-1',
+      candidateVersionId: 'candidate-unavailable',
+      candidateInputSha256: 'e'.repeat(64),
+    }
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('quota exceeded')
+    })
+    const main = saveNoteDraft(scope, candidateSnapshot, undefined, now)
+    expect(main.ok).toBe(false)
+    if (!main.ok) expect(main.error.code).toBe('write-failed')
+    const slot = saveCandidateDraft(scope, candidateSnapshot, now)
+    expect(slot.ok).toBe(false)
+    if (!slot.ok) expect(slot.error.code).toBe('write-failed')
+    expect(localStorage.getItem(noteDraftStorageKey(scope)!)).toBeNull()
+    expect(localStorage.getItem(candidateDraftStorageKey(scope, 'candidate-unavailable')!)).toBeNull()
+    setItem.mockRestore()
+  })
+
+  it('写入后无法读回时不报告成功', () => {
+    const key = noteDraftStorageKey(scope)!
+    const originalGetItem = Storage.prototype.getItem
+    let draftReads = 0
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name: string) {
+      if (name === key) {
+        draftReads += 1
+        if (draftReads > 1) return null
+      }
+      return originalGetItem.call(this, name)
+    })
+    const result = saveNoteDraft(scope, snapshot('写入后无法读回'), undefined, now)
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error.code).toBe('write-failed')
+    expect(draftReads).toBeGreaterThan(1)
   })
 
   it('超预算省略附件后，完整快照的成功回执仍能清理本机草稿', () => {

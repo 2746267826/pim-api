@@ -106,6 +106,25 @@ function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex')
 }
 
+function localFingerprint(value) {
+  let left = 0xdeadbeef
+  let right = 0x41c6ce57
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    left = Math.imul(left ^ code, 2_654_435_761)
+    right = Math.imul(right ^ code, 1_597_334_677)
+  }
+  left = Math.imul(left ^ (left >>> 16), 2_246_822_507) ^
+    Math.imul(right ^ (right >>> 13), 3_266_489_909)
+  right = Math.imul(right ^ (right >>> 16), 2_246_822_507) ^
+    Math.imul(left ^ (left >>> 13), 3_266_489_909)
+  return `${(right >>> 0).toString(16).padStart(8, '0')}${(left >>> 0).toString(16).padStart(8, '0')}`
+}
+
+function candidateFingerprint(title, baseVersionId, blocks) {
+  return localFingerprint(JSON.stringify({ title, baseVersionId, blocks }))
+}
+
 function requireStatus(result, expected, label) {
   assert(result.status === expected,
     `${label}: expected ${expected}, got ${result.status} ${brief(result.json ?? result.text)}`)
@@ -230,6 +249,11 @@ async function noteInput(currentVersion) {
 async function draftKeys(page, noteId) {
   return page.evaluate((noteId) => Object.keys(localStorage).filter((key) =>
     key.startsWith('pim.nativeNoteDraft.v1/') && key.endsWith(`/${noteId}`)), noteId)
+}
+
+async function candidateDraftKeys(page, noteId) {
+  return page.evaluate((noteId) => Object.keys(localStorage).filter((key) =>
+    key.startsWith('pim.nativeNoteDraft.v1/') && key.includes(`/${noteId}/candidate/`)), noteId)
 }
 
 async function waitForNoDraft(page, noteId) {
@@ -919,6 +943,177 @@ try {
     await capture(page, '09-owner-inflight-readback')
     await page.close()
     return { candidateVersionId: inflightCandidateId, currentVersionId: inflightCandidateId }
+  })
+
+  await check('31 天独立候选槽重开可恢复/导出并原位继续编辑，原主槽与候选槽保留', async () => {
+    const recoveryNoteId = randomUUID()
+    const recoveryBaseTitle = `31天恢复基线 ${suffix}`
+    const recoveryBaseBody = `31天恢复基线正文 ${suffix}`
+    const recoveryCurrentTitle = `31天恢复当前 ${suffix}`
+    const recoveryCurrentBody = `31天恢复当前正文 ${suffix}`
+    const recoveryCandidateBody = `31天候选原正文 ${suffix}`
+    const recoveryEditedBody = `31天候选原位续写 ${suffix}`
+    const baseline = await uploadNoteMaterial(
+      ownerToken, recoveryNoteId, null, recoveryBaseTitle, recoveryBaseBody)
+    const current = await uploadNoteMaterial(
+      ownerToken, recoveryNoteId, baseline.versionId, recoveryCurrentTitle, recoveryCurrentBody)
+    assert(current.upload.isCurrent === true, '31 天恢复场景的服务器 current 未形成')
+
+    const mainCandidateId = randomUUID()
+    const slotCandidateId = randomUUID()
+    const mainBlockId = randomUUID()
+    const slotBlockId = randomUUID()
+    const mainBlocks = [{ kind: 'markdown', id: mainBlockId, text: '31天主槽正文' }]
+    const slotBlocks = [{ kind: 'markdown', id: slotBlockId, text: recoveryCandidateBody }]
+    const page = await newPage(ownerContext, 'owner-candidate-recovery')
+    await openNotesPage(page)
+    const seeded = await page.evaluate((input) => {
+      const base = [
+        'pim.nativeNoteDraft.v1',
+        encodeURIComponent(input.ownerId),
+        encodeURIComponent(location.origin),
+        input.noteId,
+      ].join('/')
+      const mainKey = base
+      const slotKey = `${base}/candidate/${encodeURIComponent(input.slotCandidateId)}`
+      const binding = {
+        ownerId: input.ownerId,
+        serverBinding: location.origin,
+        noteId: input.noteId,
+      }
+      localStorage.setItem(mainKey, JSON.stringify({
+        schemaVersion: 1,
+        binding,
+        title: '31 天前主槽候选',
+        blocks: input.mainBlocks,
+        baseVersionId: input.baseVersionId,
+        candidateVersionId: input.mainCandidateId,
+        candidateInputSha256: 'a'.repeat(64),
+        candidateFingerprint: input.mainFingerprint,
+        updatedAt: input.updatedAt,
+        localRevision: 1,
+        localWriteId: 'qa-main-31d',
+      }))
+      localStorage.setItem(slotKey, JSON.stringify({
+        schemaVersion: 1,
+        binding,
+        title: '31 天前的独立候选',
+        blocks: input.slotBlocks,
+        baseVersionId: input.currentVersionId,
+        candidateVersionId: input.slotCandidateId,
+        candidateInputSha256: 'b'.repeat(64),
+        candidateFingerprint: input.slotFingerprint,
+        updatedAt: input.updatedAt,
+        localRevision: 1,
+        localWriteId: 'qa-slot-31d',
+      }))
+      return { mainKey, slotKey }
+    }, {
+      ownerId: ids.ownerUserId,
+      noteId: recoveryNoteId,
+      baseVersionId: baseline.versionId,
+      currentVersionId: current.upload.versionId,
+      mainCandidateId,
+      slotCandidateId,
+      mainBlocks,
+      slotBlocks,
+      mainFingerprint: candidateFingerprint('31 天前主槽候选', baseline.versionId, mainBlocks),
+      slotFingerprint: candidateFingerprint('31 天前的独立候选', current.upload.versionId, slotBlocks),
+      updatedAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString(),
+    })
+    assert(seeded?.mainKey && seeded?.slotKey, '未能写入 31 天候选草稿夹具')
+    assert((await candidateDraftKeys(page, recoveryNoteId)).includes(seeded.slotKey),
+      '31 天候选夹具未写入独立候选槽')
+
+    const receipts = trackReceiptRequests(page)
+    await page.goto(`${WEB_BASE}/native-notes?note=${recoveryNoteId}`, { waitUntil: 'domcontentloaded' })
+    await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await page.getByText('发现独立的待确认候选草稿').waitFor({ timeout: 30000 })
+    await page.getByText('31 天前的独立候选').waitFor({ timeout: 30000 })
+    await page.waitForTimeout(800)
+    assert(receipts.includes(mainCandidateId), `主槽候选未先核回执：${receipts.join(',')}`)
+    assert(receipts.includes(slotCandidateId), `独立候选槽未先核回执：${receipts.join(',')}`)
+    const before = await page.evaluate(({ mainKey, slotKey }) => ({
+      main: localStorage.getItem(mainKey),
+      slot: localStorage.getItem(slotKey),
+    }), seeded)
+    assert(before.main && before.slot, '31 天候选在主槽/独立槽被误删')
+
+    const downloadPromise = page.waitForEvent('download', { timeout: 15000 })
+    await page.getByRole('button', { name: '下载候选草稿' }).first().click()
+    const download = await downloadPromise
+    assert(download.suggestedFilename().includes('candidate'), '候选导出文件名未标识 candidate')
+
+    await page.getByRole('button', { name: '恢复候选继续编辑' }).click()
+    await page.waitForFunction((expected) => {
+      const element = document.querySelector('input[aria-label="笔记标题"]')
+      return element && element.value === expected
+    }, '31 天前的独立候选', { timeout: 30000 })
+    await page.locator('textarea[aria-label="正文块 1"]').fill(recoveryEditedBody)
+    await page.getByRole('button', { name: '保存笔记' }).first().click()
+    const saved = await waitForCurrent(ownerToken, recoveryNoteId, (item) => {
+      const note = JSON.parse(item.inputJson).note
+      return note?.title === '31 天前的独立候选' &&
+        note.blocks?.some((block) => block.text === recoveryEditedBody)
+    }, '独立候选恢复后的原位续写未成为服务器当前版')
+    assert(saved.upload.baseVersionId === current.upload.versionId,
+      `恢复候选保存基线=${saved.upload.baseVersionId}`)
+    const after = await page.evaluate(({ mainKey, slotKey }) => ({
+      main: localStorage.getItem(mainKey),
+      slot: localStorage.getItem(slotKey),
+    }), seeded)
+    assert(after.main && after.slot, '恢复候选保存后原主槽或原候选槽被误删')
+    await capture(page, '12-owner-candidate-recovery')
+    await page.close()
+    return {
+      noteId: recoveryNoteId,
+      currentVersionId: current.upload.versionId,
+      mainCandidateId,
+      slotCandidateId,
+      recoveredVersionId: saved.upload.versionId,
+      mainAndSlotPreserved: true,
+    }
+  })
+
+  await check('持久存储不可用时在 begin/clone 前中止，故障解除后同一内容可保存', async () => {
+    const page = await newPage(ownerContext, 'owner-storage-fault')
+    await openNotesPage(page)
+    await page.getByRole('button', { name: '新建笔记' }).first().click()
+    await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    const submissions = trackSubmissions(page)
+    const title = `存储故障仍然保留 ${suffix}`
+    const body = `存储故障正文 ${suffix}`
+    await page.evaluate(() => {
+      const original = Storage.prototype.setItem
+      Storage.prototype.setItem = function setItem() {
+        throw new DOMException('QuotaExceededError')
+      }
+      window.__pimRestoreStorage = () => {
+        Storage.prototype.setItem = original
+      }
+    })
+    await page.locator('input#native-note-title').fill(title)
+    await page.locator('textarea[aria-label="正文块 1"]').fill(body)
+    await page.getByRole('button', { name: '保存笔记' }).first().click()
+    await page.getByText(/冻结候选未落盘，尚未开始上传/).first().waitFor({ timeout: 30000 })
+    assert(submissions.length === 0, `持久存储故障时仍发起上传：${submissions.length}`)
+    assert(await page.locator('input#native-note-title').inputValue() === title,
+      '持久存储故障后标题丢失')
+    assert(await page.locator('textarea[aria-label="正文块 1"]').inputValue() === body,
+      '持久存储故障后正文丢失')
+    await page.evaluate(() => window.__pimRestoreStorage())
+    await page.getByRole('button', { name: '重试同一提交' }).first().click()
+    await page.waitForFunction(() => new URL(location.href).searchParams.has('note'), null,
+      { timeout: 60000 })
+    const noteId = new URL(page.url()).searchParams.get('note')
+    assert(noteId, '存储故障解除后保存未生成 noteId')
+    await waitForCurrent(ownerToken, noteId, (item) => {
+      const note = JSON.parse(item.inputJson).note
+      return note?.title === title && note.blocks?.some((block) => block.text === body)
+    }, '存储故障解除后的保存未成为服务器当前版')
+    await capture(page, '13-owner-storage-fault-recovery')
+    await page.close()
+    return { noteId, submissions: submissions.length, contentPreserved: true }
   })
 
   async function receiptFaultScenario(label, mode, title, body) {

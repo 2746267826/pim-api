@@ -36,6 +36,26 @@ function ls(): LsLike {
   }
 }
 
+/**
+ * True only when the browser can actually persist a value and read the same value back.
+ * Callers that must survive a reload (native note drafts) use this instead of the in-memory
+ * fallback, so a private-mode or blocked-storage session never reports a durable write.
+ */
+export function hasPersistentStorage(): boolean {
+  try {
+    const s = (globalThis as { localStorage?: LsLike }).localStorage
+    if (!s) return false
+    const key = '__pim_persist_probe__'
+    const value = `${Date.now()}-${Math.random()}`
+    s.setItem(key, value)
+    const persisted = s.getItem(key) === value
+    s.removeItem(key)
+    return persisted
+  } catch {
+    return false
+  }
+}
+
 /** 全站 localStorage 键名登记表（新增键必须在此登记） */
 export const STORAGE_KEYS = {
   accessToken: 'pim.accessToken',
