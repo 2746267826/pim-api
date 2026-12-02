@@ -42,6 +42,10 @@ public static class NoteMaterialEndpoints
             ICurrentUserService user, CancellationToken ct) =>
             Results.Ok(ApiResponse<NoteMaterialVersionDto>.Ok(await store.GetAsync(UserId(user), versionId, ct))))
             .Produces<ApiResponse<NoteMaterialVersionDto>>().Produces(401).Produces<ApiResponse<string>>(404);
+        group.MapGet("/versions/{versionId:guid}/receipt", async (Guid versionId, NoteMaterialUploadStore store,
+            ICurrentUserService user, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteMaterialReceiptDto>.Ok(await store.GetReceiptAsync(UserId(user), versionId, ct))))
+            .Produces<ApiResponse<NoteMaterialReceiptDto>>().Produces(401).Produces<ApiResponse<string>>(404);
         group.MapGet("/versions/{versionId:guid}/bundle", (Guid versionId, HttpContext context,
             NoteMaterialUploadStore store, ICurrentUserService user) =>
             Results.Stream(async output =>
@@ -61,7 +65,7 @@ public static class NoteMaterialEndpoints
                 }
             }, "application/zip", $"{versionId:D}.pimnote.zip"))
             .Produces<Stream>(200, "application/zip").Produces(401).Produces<ApiResponse<string>>(404)
-            .Produces<ApiResponse<string>>(409);
+            .Produces<ApiResponse<string>>(409).Produces<ApiResponse<string>>(400);
         group.MapGet("/{noteId:guid}/versions", async (Guid noteId, NoteMaterialUploadStore store,
             ICurrentUserService user, CancellationToken ct) =>
             Results.Ok(ApiResponse<IReadOnlyList<NoteMaterialUploadDto>>.Ok(await store.ListAsync(UserId(user), noteId, ct))))

@@ -111,6 +111,108 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         return new(await DescribeAsync(userId, versionId, entry, ledger, files, ct), request.InputJson, request.ManifestJson);
     }
 
+    /// <summary>
+    /// Returns the shared completeness and cleanup facts for one immutable version. The receipt is
+    /// read-only and never deletes anything: clients still decide whether their own persistent copy
+    /// is referenced, dirty or in use. A version in Conflict is always non-cleanable until another
+    /// published entry point (promote, or resolve-conflict once available) turns it into Uploaded.
+    /// </summary>
+    public async Task<NoteMaterialReceiptDto> GetReceiptAsync(Guid userId, Guid versionId,
+        CancellationToken ct = default)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        await PruneAsync(userId, ledger, ct);
+        var entry = Find(ledger, versionId);
+        RequireActive(ledger, entry.NoteId, "读取材料回执");
+        var request = await RequestAsync(userId, versionId, ct);
+        var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+        var published = entry.Phase is "Uploaded" or "Conflict";
+        var (fileReceipts, completeVersion, invalidMaterial) =
+            await BuildFileReceiptsAsync(userId, versionId, files, published, ct);
+        var conflicts = new List<NoteMaterialConflictReceiptDto>();
+        foreach (var (key, candidate) in ledger.Versions
+                     .Where(item => item.Value.NoteId == entry.NoteId && item.Value.Phase == "Conflict" &&
+                         item.Key != Key(versionId))
+                     .OrderBy(item => item.Value.CreatedAt).ThenBy(item => item.Key, StringComparer.Ordinal))
+        {
+            var candidateId = Guid.ParseExact(key, "D");
+            try
+            {
+                var candidateRequest = await RequestAsync(userId, candidateId, ct);
+                var candidateFiles = NoteMaterialManifestValidator.Validate(candidateRequest, ReadLimits);
+                // A sibling is only "readable" when its own fixed bundle can be restored.
+                // Metadata alone is not enough: a missing part or a same-length corrupted
+                // part must leave Readable=false even though the manifest still parses.
+                var (candidateReceipts, candidateComplete, _) =
+                    await BuildFileReceiptsAsync(userId, candidateId, candidateFiles, true, ct);
+                conflicts.Add(new(candidateId, candidate.BaseVersionId, candidate.CreatedAt, candidateComplete,
+                    NoteMaterialManifestValidator.Hash(candidateRequest.InputJson),
+                    NoteMaterialManifestValidator.Hash(candidateRequest.ManifestJson),
+                    candidateFiles.Count, candidateFiles.Sum(file => file.SizeBytes), candidateReceipts));
+            }
+            catch (Exception error) when (error is DomainException or IOException or UnauthorizedAccessException or JsonException)
+            {
+                conflicts.Add(new(candidateId, candidate.BaseVersionId, candidate.CreatedAt, false,
+                    null, null, 0, 0, Array.Empty<NoteMaterialReceiptFileDto>()));
+            }
+        }
+        var reasons = new List<string>();
+        if (entry.Phase == "Conflict" || entry.HasConflict) reasons.Add("conflict-unresolved");
+        if (entry.Phase == "Uploading") reasons.Add("upload-incomplete");
+        if (!completeVersion)
+            reasons.Add(invalidMaterial ? "material-invalid" : "material-incomplete");
+        var eligible = entry.Phase == "Uploaded" && !entry.HasConflict && completeVersion;
+        var state = eligible ? "cleanable"
+            : entry.Phase == "Conflict" || entry.HasConflict ? "conflict-unresolved"
+            : entry.Phase == "Uploading" ? "upload-incomplete"
+            : "material-incomplete";
+        return new(entry.NoteId, versionId, entry.BaseVersionId, Current(ledger, entry.NoteId),
+            entry.Phase, completeVersion, Current(ledger, entry.NoteId) == versionId, entry.HasConflict,
+            entry.CreatedAt, entry.ExpiresAt, _clock.GetUtcNow(),
+            NoteMaterialManifestValidator.Hash(request.InputJson),
+            NoteMaterialManifestValidator.Hash(request.ManifestJson),
+            files.Count, files.Sum(file => file.SizeBytes), fileReceipts, conflicts,
+            new(eligible, state, reasons));
+    }
+
+    /// <summary>
+    /// Recomputes presence, length and SHA-256 for one immutable version. The receipt must never
+    /// report a sibling as recoverable from metadata alone; a failed verification only marks this
+    /// version incomplete and is not allowed to hide the remaining candidates.
+    /// </summary>
+    private async Task<(NoteMaterialReceiptFileDto[] Files, bool Complete, bool InvalidMaterial)>
+        BuildFileReceiptsAsync(Guid userId, Guid versionId, IReadOnlyList<NoteUploadedMaterial> files,
+            bool published, CancellationToken ct)
+    {
+        var invalidMaterial = false;
+        var receipts = new NoteMaterialReceiptFileDto[files.Count];
+        for (var index = 0; index < files.Count; index++)
+        {
+            var file = files[index];
+            var partCount = PartCount(file);
+            var completeParts = 0;
+            for (var part = 0; part < partCount; part++)
+            {
+                var info = new FileInfo(PartFile(userId, versionId, index, part));
+                if (info.Exists && info.Length == PartLength(file, part)) completeParts++;
+            }
+            var complete = completeParts == partCount;
+            if (complete && published)
+            {
+                try { await VerifyFileAsync(userId, versionId, index, file, ct); }
+                catch (Exception error) when (error is DomainException or IOException or UnauthorizedAccessException)
+                {
+                    complete = false;
+                    invalidMaterial = true;
+                }
+            }
+            receipts[index] = new(index, file.Path, file.Kind, file.Sha256, file.SizeBytes,
+                partCount, completeParts, complete);
+        }
+        return (receipts, published && receipts.All(file => file.Complete), invalidMaterial);
+    }
+
     public async Task<NativeNotePageDto> ListNativeNotesAsync(
         Guid userId,
         int offset,
@@ -251,10 +353,13 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
         if (sourceVersionId == request.VersionId) throw Invalid("新材料版本必须使用新的版本标识");
         var fingerprint = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(request, Json));
+        // A retained complete version may be cloned after another session advanced the current head.
+        // The clone must still preserve the exact source material; CompleteAsync then publishes the
+        // result as a Conflict candidate instead of replacing the newer current version.
         if (sourceEntry.NoteId != request.NoteId || sourceEntry.Phase != "Uploaded" ||
-            Current(ledger, request.NoteId) != sourceVersionId || clone.ExpectedCurrentVersionId != sourceVersionId ||
+            clone.ExpectedCurrentVersionId != sourceVersionId ||
             request.BaseVersionId != sourceVersionId)
-            throw Conflict("当前材料版本已变化或来源不是当前完整版本，请重新读取后再编辑");
+            throw Conflict("来源不是可续写的完整版本，或提交的预期当前版本与来源不一致");
         var source = await RequestAsync(userId, sourceVersionId, ct);
         var sourceFiles = NoteMaterialManifestValidator.Validate(source, ReadLimits);
         var sourceByPath = sourceFiles.Select((file, index) => (File: file, Index: index))
@@ -325,25 +430,48 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
 
     public async Task WriteBundleAsync(Guid userId, Guid versionId, Stream output, CancellationToken ct = default)
     {
-        var version = await GetAsync(userId, versionId, ct);
-        if (version.Upload.Phase is not ("Uploaded" or "Conflict"))
+        // Keep the account lock for the whole export. The validation pass and the bytes sent
+        // must refer to the same immutable version, and a purge/delete racing this read must
+        // not be able to remove a part after it was checked but before it was written.
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        await PruneAsync(userId, ledger, ct);
+        var entry = Find(ledger, versionId);
+        RequireActive(ledger, entry.NoteId, "读取材料版本");
+        if (entry.Phase is not ("Uploaded" or "Conflict"))
             throw Conflict("未完成的材料版本不能导出");
+        var request = await RequestAsync(userId, versionId, ct);
+        var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+
+        // Validate every declared part before writing ZIP metadata or response bytes. Missing
+        // parts must surface as 409 and same-length corruption as 400 through the normal
+        // exception middleware instead of failing after the response has already started.
+        for (var index = 0; index < files.Count; index++)
+            await VerifyFileAsync(userId, versionId, index, files[index], ct);
 
         using var archive = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true, Encoding.UTF8);
         // The package digest is part of the MCP chunking contract. Derive every entry timestamp
         // from the immutable version instead of ZipArchive's current-time default, so exporting
         // the same version twice produces byte-identical archives.
-        var timestamp = version.Upload.CreatedAt;
-        await WriteMetadataAsync(archive, "material-version.json", version.InputJson,
+        var timestamp = entry.CreatedAt;
+        await WriteMetadataAsync(archive, "material-version.json", request.InputJson,
             timestamp, ct);
-        await WriteMetadataAsync(archive, "materials.json", version.ManifestJson, timestamp, ct);
-        foreach (var file in version.Upload.Files)
+        await WriteMetadataAsync(archive, "materials.json", request.ManifestJson, timestamp, ct);
+        for (var index = 0; index < files.Count; index++)
         {
             ct.ThrowIfCancellationRequested();
-            var entry = archive.CreateEntry(file.Path, CompressionLevel.Optimal);
-            entry.LastWriteTime = timestamp;
-            await using var entryStream = entry.Open();
-            await ReadFileAsync(userId, versionId, file.Index, entryStream, ct);
+            var file = files[index];
+            var zipEntry = archive.CreateEntry(file.Path, CompressionLevel.Optimal);
+            zipEntry.LastWriteTime = timestamp;
+            await using var entryStream = zipEntry.Open();
+            for (var part = 0; part < PartCount(file); part++)
+            {
+                // Stream directly from the verified part files. The package is never buffered
+                // in memory and no temporary ZIP file is created; CopyToAsync uses bounded
+                // buffers, so large bundles only need one part-sized buffer at a time.
+                await using var partStream = File.OpenRead(PartFile(userId, versionId, index, part));
+                await partStream.CopyToAsync(entryStream, 64 * 1024, ct);
+            }
         }
     }
 

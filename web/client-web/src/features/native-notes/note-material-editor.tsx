@@ -12,6 +12,7 @@ import {
   type MaterialDraftBlock,
   type NoteMaterialVersion,
   type NoteMaterialUpload,
+  type NoteMaterialReceipt,
   type ParsedNoteMaterial,
   type SupportedPhotoMime,
 } from './material-model'
@@ -30,26 +31,134 @@ import {
 import { useUnsavedDraft } from '@/lib/unsaved-drafts'
 import { noteDraftRegistrations } from './note-draft-protection'
 import {
+  buildCandidateDraftExport,
+  clearCandidateDraft,
   clearNoteDraft,
   clearNoteDraftForSnapshot,
   downloadRawDraft,
   draftRestoreWarning,
+  frozenCandidateMaterialContext,
   isUsableNoteDraftScope,
+  listCandidateDrafts,
   listNoteDrafts,
+  loadCandidateDraft,
   loadNoteDraft,
-  markNoteDraftDiscarded,
   noteDraftDiscardEpoch,
+  noteDraftFullyMatchesSnapshot,
+  noteDraftHasFrozenCandidate,
+  noteDraftMatchesCandidate,
+  prepareFrozenCandidateSnapshot,
   preserveAndClearNoteDraft,
   restoreStoredBlocks,
+  restoreStoredBlocksVerified,
+  saveCandidateDraft,
   saveNoteDraft,
   serializeNoteDraftSnapshot,
   type NoteDraftLoadResult,
+  type NoteCandidateDraftSummary,
   type NoteDraftScope,
   type NoteDraftSnapshot,
   type NoteDraftStorageError,
+  type FrozenCandidateMaterialContext,
   type RestoredDraftBlocks,
+  type StoredDraftMaterialVerification,
   type StoredNoteDraft,
 } from './note-draft-storage'
+
+const AUTO_SAVE_DELAY_MS = 1500
+
+function receiptMaterialsComplete(receipt: NoteMaterialReceipt): boolean {
+  return receipt.fileCount === receipt.files.length &&
+    receipt.files.every((file) =>
+      file.complete && file.completeParts === file.partCount)
+}
+
+function receiptConfirmsCandidateCleanup(
+  receipt: NoteMaterialReceipt,
+  identity: {
+    noteId: string
+    versionId: string
+    baseVersionId: string | null
+    inputSha256: string
+  },
+): boolean {
+  return receipt.complete &&
+    receipt.phase === 'Uploaded' &&
+    receipt.versionId === identity.versionId &&
+    receipt.noteId === identity.noteId &&
+    (receipt.baseVersionId ?? null) === identity.baseVersionId &&
+    receipt.inputSha256 === identity.inputSha256 &&
+    receiptMaterialsComplete(receipt) &&
+    receipt.cleanup.eligible &&
+    receipt.cleanup.state === 'cleanable' &&
+    (!receipt.isCurrent || receipt.currentVersionId === identity.versionId)
+}
+
+function receiptMatchesUpload(
+  receipt: NoteMaterialReceipt,
+  upload: NoteMaterialUpload,
+  expectedInputSha256: string,
+): boolean {
+  if (!receiptMaterialsComplete(receipt) ||
+      receipt.noteId !== upload.noteId ||
+      receipt.versionId !== upload.versionId ||
+      (receipt.baseVersionId ?? null) !== (upload.baseVersionId ?? null) ||
+      receipt.inputSha256 !== expectedInputSha256 ||
+      receipt.files.length !== upload.files.length) return false
+  const uploadedFiles = new Map(upload.files.map((file) => [file.index, file]))
+  return receipt.files.every((file) => {
+    const uploaded = uploadedFiles.get(file.index)
+    return Boolean(uploaded &&
+      file.path === uploaded.path &&
+      file.kind === uploaded.kind &&
+      file.sha256 === uploaded.sha256 &&
+      file.sizeBytes === uploaded.sizeBytes &&
+      file.partCount === uploaded.partCount)
+  })
+}
+
+function receiptListsCandidate(
+  currentReceipt: NoteMaterialReceipt,
+  candidateReceipt: NoteMaterialReceipt,
+): boolean {
+  return currentReceipt.conflicts.some((candidate) => {
+    if (candidate.versionId !== candidateReceipt.versionId ||
+        !candidate.readable ||
+        candidate.inputSha256 !== candidateReceipt.inputSha256 ||
+        candidate.manifestSha256 !== candidateReceipt.manifestSha256 ||
+        candidate.fileCount !== candidateReceipt.files.length ||
+        candidate.totalBytes !== candidateReceipt.totalBytes ||
+        candidate.files.length !== candidateReceipt.files.length) return false
+    const expectedFiles = new Map(candidateReceipt.files.map((file) => [file.index, file]))
+    return candidate.files.every((file) => {
+      const expected = expectedFiles.get(file.index)
+      return Boolean(expected &&
+        file.path === expected.path &&
+        file.kind === expected.kind &&
+        file.sha256 === expected.sha256 &&
+        file.sizeBytes === expected.sizeBytes &&
+        file.partCount === expected.partCount &&
+        file.complete &&
+        file.completeParts === file.partCount)
+    })
+  })
+}
+
+function frozenInputSha256(bundle: MaterialBundle): string {
+  let manifest: unknown
+  try {
+    manifest = JSON.parse(bundle.manifestJson)
+  } catch {
+    throw new Error('本机固定材料清单损坏，未提交到服务器')
+  }
+  const inputSha256 = typeof manifest === 'object' && manifest !== null
+    ? (manifest as { inputSha256?: unknown }).inputSha256
+    : undefined
+  if (typeof inputSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(inputSha256)) {
+    throw new Error('本机固定材料清单缺少 inputSha256，未提交到服务器')
+  }
+  return inputSha256
+}
 
 export interface NoteEditorSeed {
   noteId: string
@@ -63,6 +172,8 @@ export interface NoteEditorPaneProps {
   ownerId: string
   serverBinding: string
   api: NativeNotesClient
+  autoSave?: boolean
+  autoSaveDelayMs?: number
   showVersionDetails: boolean
   versionId?: string
   seed?: NoteEditorSeed
@@ -94,6 +205,8 @@ interface LoadedEditorProps {
   onSearchTargetStatus?: (status: NoteSearchTargetStatus) => void
   serverBinding: string
   api: NativeNotesClient
+  autoSave?: boolean
+  autoSaveDelayMs?: number
   showVersionDetails: boolean
   onDirtyChange?: (dirty: boolean) => void
   onSaved: (upload: NoteMaterialUpload) => void
@@ -118,14 +231,35 @@ interface AcceptedEditorLoad {
 
 type DraftGate =
   | { kind: 'none' }
-  | { kind: 'restored'; draft: StoredNoteDraft; warning: string; missingBlockCount: number }
+  | {
+    kind: 'restored'
+    draft: StoredNoteDraft
+    warning: string
+    missingBlockCount: number
+    integrityError?: string
+    materialsVerified?: boolean
+  }
   | { kind: 'stale'; draft: StoredNoteDraft }
   | { kind: 'corrupt'; error: NoteDraftStorageError; raw: string }
+  | {
+    kind: 'candidate'
+    draft: StoredNoteDraft
+    missingBlockCount?: number
+    integrityError?: string
+  }
+
+type DraftPersistOutcome = 'saved' | 'skipped' | 'failed'
+
+type CandidateRecovery = NoteCandidateDraftSummary & {
+  state: 'checking' | 'kept'
+}
 
 export function NoteEditorPane({
   ownerId,
   serverBinding,
   api,
+  autoSave = true,
+  autoSaveDelayMs = AUTO_SAVE_DELAY_MS,
   showVersionDetails,
   versionId,
   seed,
@@ -200,6 +334,8 @@ export function NoteEditorPane({
       onSearchTargetStatus={onSearchTargetStatus}
       serverBinding={serverBinding}
       api={api}
+      autoSave={autoSave}
+      autoSaveDelayMs={autoSaveDelayMs}
       showVersionDetails={showVersionDetails}
       onDirtyChange={updateDirty}
       onSaved={onSaved}
@@ -275,6 +411,8 @@ export function NoteEditorPane({
       onSearchTargetStatus={onSearchTargetStatus}
       serverBinding={serverBinding}
       api={api}
+      autoSave={autoSave}
+      autoSaveDelayMs={autoSaveDelayMs}
       showVersionDetails={showVersionDetails}
       onDirtyChange={updateDirty}
       onSaved={onSaved}
@@ -344,16 +482,128 @@ function DraftAwareEditor(props: LoadedEditorProps) {
     serverBinding: props.serverBinding,
     noteId: props.noteId,
   }), [props.noteId, props.ownerId, props.serverBinding])
-  const [initialLoad] = useState<NoteDraftLoadResult>(() =>
+  const [initialLoad, setInitialLoad] = useState<NoteDraftLoadResult>(() =>
     isUsableNoteDraftScope(scope) ? loadNoteDraft(scope) : { status: 'none' })
-  const restored = useMemo<{ draft: StoredNoteDraft; blocks: RestoredDraftBlocks } | null>(() => {
-    if (initialLoad.status !== 'ok') return null
-    if (initialLoad.draft.baseVersionId !== props.baseVersionId) return null
-    return {
-      draft: initialLoad.draft,
-      blocks: restoreStoredBlocks(initialLoad.draft, props.blocks),
+  /*
+   * 冲突在另一台设备/另一个会话解决后，本机原件要等本设备按正常读回路径
+   * 看到「本机草稿已持久化的 candidateVersionId + 完整 Uploaded 回执」才能清。
+   * 不能只看 currentVersionId：另一个同正文候选被采用时，本机候选仍是 Conflict。
+   * 没有候选标识的旧草稿、回执不可读/不完整、仍冲突或用户后来改过草稿时一律保留。
+   */
+  const [conflictCleanupState, setConflictCleanupState] = useState<'idle' | 'checking' | 'kept' | 'cleared'>(
+    initialLoad.status === 'ok' &&
+      Boolean(initialLoad.draft.candidateVersionId) &&
+      initialLoad.draft.baseVersionId !== props.baseVersionId &&
+      props.baseVersionId !== null &&
+      props.isCurrent
+      ? 'checking'
+      : 'idle',
+  )
+  useEffect(() => {
+    if (conflictCleanupState !== 'checking' || initialLoad.status !== 'ok') return
+    const draft = initialLoad.draft
+    const candidateVersionId = draft.candidateVersionId
+    const candidateInputSha256 = draft.candidateInputSha256
+    if (!candidateVersionId || !candidateInputSha256) {
+      setConflictCleanupState('kept')
+      return
     }
-  }, [initialLoad, props.baseVersionId, props.blocks])
+    if (!noteDraftMatchesCandidate(draft)) {
+      setConflictCleanupState('kept')
+      return
+    }
+    let cancelled = false
+    void (async () => {
+      try {
+        const receipt = await props.api.receipt(candidateVersionId)
+        if (cancelled) return
+        const resolvedUploaded = receiptConfirmsCandidateCleanup(receipt, {
+          noteId: scope.noteId,
+          versionId: candidateVersionId,
+          baseVersionId: draft.baseVersionId,
+          inputSha256: candidateInputSha256,
+        })
+        if (!resolvedUploaded) {
+          setConflictCleanupState('kept')
+          return
+        }
+        const cleared = clearNoteDraft(scope, draft.localRevision)
+        if (!cleared.ok) {
+          setConflictCleanupState('kept')
+          return
+        }
+        setInitialLoad({ status: 'none' })
+        setConflictCleanupState('cleared')
+        props.onLocalDraftChange?.()
+      } catch {
+        if (!cancelled) setConflictCleanupState('kept')
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [
+    conflictCleanupState,
+    initialLoad,
+    props.api,
+    props.baseVersionId,
+    props.isCurrent,
+    props.onLocalDraftChange,
+    scope,
+  ])
+  const restoredDraft = initialLoad.status === 'ok' ? initialLoad.draft : null
+  const restoresAtCurrentBase = Boolean(
+    restoredDraft && restoredDraft.baseVersionId === props.baseVersionId,
+  )
+  const verifiesFrozenMedia = Boolean(
+    restoredDraft && restoresAtCurrentBase && noteDraftHasFrozenCandidate(restoredDraft),
+  )
+  const [restored, setRestored] = useState<RestoredDraftBlocks | null>(() =>
+    restoredDraft && restoresAtCurrentBase && !noteDraftHasFrozenCandidate(restoredDraft)
+      ? restoreStoredBlocks(restoredDraft, props.blocks)
+      : null)
+  const [materialVerification, setMaterialVerification] = useState<StoredDraftMaterialVerification>({
+    ok: true,
+    missingBlockCount: 0,
+  })
+  const [restoreCheckFailed, setRestoreCheckFailed] = useState('')
+  const [verifyingFrozenMedia, setVerifyingFrozenMedia] = useState(verifiesFrozenMedia)
+  useEffect(() => {
+    if (!restoredDraft || !restoresAtCurrentBase) {
+      setVerifyingFrozenMedia(false)
+      return
+    }
+    if (!noteDraftHasFrozenCandidate(restoredDraft)) {
+      setRestored(restoreStoredBlocks(restoredDraft, props.blocks))
+      setMaterialVerification({ ok: true, missingBlockCount: 0 })
+      setRestoreCheckFailed('')
+      setVerifyingFrozenMedia(false)
+      return
+    }
+    let cancelled = false
+    setVerifyingFrozenMedia(true)
+    void restoreStoredBlocksVerified(restoredDraft, props.blocks, { fixedMediaOnly: true })
+      .then((result) => {
+        if (cancelled) return
+        setRestored({ blocks: result.blocks, missingBlockCount: result.missingBlockCount })
+        setMaterialVerification(result.verification)
+        setRestoreCheckFailed('')
+        setVerifyingFrozenMedia(false)
+      })
+      .catch((failure) => {
+        if (cancelled) return
+        setRestoreCheckFailed(errorText(failure))
+        setMaterialVerification({
+          ok: false,
+          missingBlockCount: 0,
+          reason: `固定材料校验失败：${errorText(failure)}`,
+        })
+        setVerifyingFrozenMedia(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [restoredDraft, restoresAtCurrentBase, props.blocks])
   const initialGate = useMemo<DraftGate>(() => {
     if (initialLoad.status === 'none') return { kind: 'none' }
     if (initialLoad.status === 'corrupt') {
@@ -362,19 +612,45 @@ function DraftAwareEditor(props: LoadedEditorProps) {
     if (initialLoad.draft.baseVersionId !== props.baseVersionId) {
       return { kind: 'stale', draft: initialLoad.draft }
     }
-    const missingBlockCount = restored?.blocks.missingBlockCount ?? 0
+    const missingBlockCount = Math.max(
+      restored?.missingBlockCount ?? 0,
+      materialVerification.missingBlockCount,
+    )
+    const integrityError = materialVerification.ok
+      ? restoreCheckFailed || undefined
+      : materialVerification.reason ?? '冻结候选材料不完整，不能继续保存。'
     return {
       kind: 'restored',
       draft: initialLoad.draft,
       missingBlockCount,
       warning: draftRestoreWarning(initialLoad.draft, missingBlockCount),
+      ...(integrityError ? { integrityError } : {}),
+      materialsVerified: materialVerification.ok && !restoreCheckFailed,
     }
-  }, [initialLoad, props.baseVersionId, restored])
+  }, [
+    initialLoad,
+    materialVerification,
+    props.baseVersionId,
+    restoreCheckFailed,
+    restored,
+  ])
+
+  if (conflictCleanupState === 'checking' || verifyingFrozenMedia) {
+    return <Card className="space-y-3 p-5">
+      <Skeleton className="h-9 w-2/3" />
+      <Skeleton className="h-56" />
+      <p className="text-xs text-text-3">
+        {conflictCleanupState === 'checking'
+          ? '正在核对冲突处理后的完整回执与本机副本…'
+          : '正在核对冻结候选的固定材料身份与原件摘要…'}
+      </p>
+    </Card>
+  }
 
   return <LoadedEditor
     {...props}
-    title={restored?.draft.title ?? props.title}
-    blocks={restored?.blocks.blocks ?? props.blocks}
+    title={restored ? restoredDraft?.title ?? props.title : props.title}
+    blocks={restored?.blocks ?? props.blocks}
     serverTitle={props.title}
     serverBlocks={props.blocks}
     draftScope={scope}
@@ -398,6 +674,8 @@ function LoadedEditor({
   onSearchTargetStatus,
   serverBinding,
   api,
+  autoSave = true,
+  autoSaveDelayMs = AUTO_SAVE_DELAY_MS,
   showVersionDetails,
   onDirtyChange,
   onSaved,
@@ -411,9 +689,22 @@ function LoadedEditor({
   initialDraftGate = { kind: 'none' },
 }: LoadedEditorProps) {
   const initialRestoredDraft = initialDraftGate.kind === 'restored' ? initialDraftGate.draft : null
+  const initialFrozenContext = initialRestoredDraft
+    ? frozenCandidateMaterialContext(initialRestoredDraft)
+    : null
   const [title, setTitle] = useState(initialTitle)
   const [blocks, setBlocks] = useState<MaterialDraftBlock[]>(initialBlocks)
   const [versionId, setVersionId] = useState(createMaterialId)
+  const initialCandidateVersionId = initialRestoredDraft?.candidateVersionId ?? null
+  const initialCandidateInputSha256 = initialRestoredDraft?.candidateInputSha256 ?? null
+  const [candidateBinding, setCandidateBinding] = useState<{
+    versionId: string | null
+    inputSha256: string | null
+  }>({ versionId: initialCandidateVersionId, inputSha256: initialCandidateInputSha256 })
+  const candidateBindingRef = useRef<{ versionId: string | null; inputSha256: string | null }>({
+    versionId: initialCandidateVersionId,
+    inputSha256: initialCandidateInputSha256,
+  })
   const [frozen, setFrozen] = useState<MaterialBundle | null>(null)
   const [progress, setProgress] = useState<MaterialUploadProgress | null>(null)
   const [busy, setBusy] = useState(false)
@@ -421,24 +712,51 @@ function LoadedEditor({
   const [downloading, setDownloading] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
-  const [storageConsent, setStorageConsent] = useState(false)
   const [dirty, setDirty] = useState(Boolean(initialRestoredDraft))
   const [textDirty, setTextDirty] = useState(Boolean(initialRestoredDraft))
   const [inkPending, setInkPending] = useState(false)
+  const [synced, setSynced] = useState(false)
+  const [conflictPending, setConflictPending] = useState(false)
+  const [receipt, setReceipt] = useState<NoteMaterialReceipt | null>(null)
+  const [autoSaveArmed, setAutoSaveArmed] = useState(false)
   const [draftGate, setDraftGate] = useState<DraftGate>(initialDraftGate)
   const [draftStorageError, setDraftStorageError] = useState<NoteDraftStorageError | null>(null)
   const [draftLocalSavedAt, setDraftLocalSavedAt] = useState<string | null>(initialRestoredDraft?.updatedAt ?? null)
   const [draftOmittedCount, setDraftOmittedCount] = useState(initialRestoredDraft?.omittedAttachmentCount ?? 0)
   const [draftWritesPaused, setDraftWritesPaused] = useState(false)
+  const activeDraft = draftGate.kind === 'restored' || draftGate.kind === 'candidate'
+    ? draftGate.draft
+    : null
+  const activeFrozenContext: FrozenCandidateMaterialContext | null = activeDraft
+    ? frozenCandidateMaterialContext(activeDraft)
+    : null
+  const activeBaseVersionId = activeFrozenContext?.baseVersionId ?? baseVersionId
+  const activeRevision = activeFrozenContext?.revision ?? revision
+  const activeSourceInputJson = activeFrozenContext?.sourceInputJson ?? sourceInputJson
+  const activePreservedFiles = activeFrozenContext?.preservedFiles ?? preservedFiles
+  const [candidateRecoveries, setCandidateRecoveries] = useState<CandidateRecovery[]>(() =>
+    draftScope && isUsableNoteDraftScope(draftScope)
+      ? listCandidateDrafts(draftScope).map((candidate) => ({ ...candidate, state: 'checking' }))
+      : [])
+  const [recoveredCandidateId, setRecoveredCandidateId] = useState<string | null>(null)
+  const previousDraftGateRef = useRef<DraftGate | null>(null)
   const [inkEditor, setInkEditor] = useState<{ id: string; ink: Record<string, unknown>; sessionId: string } | null>(null)
   const inkEditorRef = useRef<{ id: string; ink: Record<string, unknown>; sessionId: string } | null>(null)
   const inkSessionIdRef = useRef<string | null>(null)
   const uploadSessionRef = useRef<EditorUploadSession | null>(null)
+  const saveRef = useRef<() => Promise<void>>(async () => undefined)
   const draftRevisionRef = useRef(initialRestoredDraft?.localRevision ?? 0)
-  const draftSnapshotRef = useRef<NoteDraftSnapshot>({ title: initialTitle, blocks: initialBlocks, baseVersionId })
+  const draftSnapshotRef = useRef<NoteDraftSnapshot>({
+    title: initialTitle,
+    blocks: initialBlocks,
+    baseVersionId: initialFrozenContext?.baseVersionId ?? baseVersionId,
+    candidateVersionId: initialCandidateVersionId,
+    candidateInputSha256: initialCandidateInputSha256,
+  })
   const draftDirtyRef = useRef(Boolean(initialRestoredDraft))
   const draftGateRef = useRef<DraftGate>(initialDraftGate)
   const draftWritesBlockedRef = useRef(false)
+  const saveInFlightRef = useRef(false)
   const draftDiscardEpochAtMountRef = useRef(draftScope ? noteDraftDiscardEpoch(draftScope) : 0)
   const editable = !busy && !exporting && !frozen && isCurrent
   const editableRef = useRef(editable)
@@ -523,28 +841,108 @@ function LoadedEditor({
     }
   }, [initialBlocks, initialTitle, onSearchTargetStatus, searchTarget])
   useLayoutEffect(() => {
-    draftSnapshotRef.current = { title, blocks, baseVersionId }
-  }, [baseVersionId, blocks, title])
+    draftSnapshotRef.current = {
+      title,
+      blocks,
+      baseVersionId: activeBaseVersionId,
+      candidateVersionId: candidateBinding.versionId,
+      candidateInputSha256: candidateBinding.inputSha256,
+    }
+  }, [activeBaseVersionId, blocks, candidateBinding, title])
+  const rememberCandidate = useCallback((versionId: string | null, inputSha256: string | null) => {
+    candidateBindingRef.current = { versionId, inputSha256 }
+    setCandidateBinding((current) =>
+      current.versionId === versionId && current.inputSha256 === inputSha256
+        ? current
+        : { versionId, inputSha256 })
+  }, [])
   useLayoutEffect(() => {
     draftDirtyRef.current = dirty || inkPending
   }, [dirty, inkPending])
   useLayoutEffect(() => {
     draftGateRef.current = draftGate
   }, [draftGate])
+  useEffect(() => {
+    if (!draftScope) return
+    const pending = candidateRecoveries.filter((candidate) => candidate.state === 'checking')
+    if (pending.length === 0) return
+    let cancelled = false
+    void (async () => {
+      for (const candidate of pending) {
+        if (cancelled) return
+        const markKept = () => {
+          setCandidateRecoveries((current) => current.map((item) =>
+            item.versionId === candidate.versionId ? { ...item, state: 'kept' } : item))
+        }
+        if (candidate.draft.candidateVersionId !== candidate.versionId ||
+            !candidate.draft.candidateInputSha256 ||
+            !noteDraftMatchesCandidate(candidate.draft)) {
+          markKept()
+          continue
+        }
+        try {
+          const receipt = await api.receipt(candidate.versionId)
+          if (cancelled) return
+          if (receiptConfirmsCandidateCleanup(receipt, {
+            noteId: draftScope.noteId,
+            versionId: candidate.versionId,
+            baseVersionId: candidate.draft.baseVersionId,
+            inputSha256: candidate.draft.candidateInputSha256,
+          })) {
+            const cleared = clearCandidateDraft(
+              draftScope,
+              candidate.versionId,
+              candidate.draft.localRevision,
+            )
+            if (cleared.ok) {
+              setCandidateRecoveries((current) =>
+                current.filter((item) => item.versionId !== candidate.versionId))
+              if (recoveredCandidateId === candidate.versionId) setRecoveredCandidateId(null)
+              onLocalDraftChange?.()
+              continue
+            }
+          }
+          markKept()
+        } catch {
+          // A receipt failure is not cleanup authority. Keep the slot and expose recovery.
+          if (!cancelled) markKept()
+        }
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [api, candidateRecoveries, draftScope, onLocalDraftChange, recoveredCandidateId])
   const draftWritesEnabled = Boolean(
     draftScope && isUsableNoteDraftScope(draftScope) &&
     (draftGate.kind === 'none' || draftGate.kind === 'restored') &&
     !draftWritesPaused,
   )
-  const persistDraft = useCallback((snapshot?: NoteDraftSnapshot, force = false, notify = true) => {
-    if (!draftScope || !isUsableNoteDraftScope(draftScope)) return
-    if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return
-    if (draftWritesBlockedRef.current) return
+  const persistDraft = useCallback((
+    snapshot?: NoteDraftSnapshot,
+    force = false,
+    notify = true,
+    requireComplete = false,
+  ): DraftPersistOutcome => {
+    if (!draftScope || !isUsableNoteDraftScope(draftScope)) return 'skipped'
+    if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return 'skipped'
+    if (draftWritesBlockedRef.current) return 'skipped'
+    if (saveInFlightRef.current && !force) return 'skipped'
     const gate = draftGateRef.current
-    if (gate.kind === 'stale' || gate.kind === 'corrupt') return
-    if (!draftDirtyRef.current && !force) return
-    const current = snapshot ?? draftSnapshotRef.current
-    const result = saveNoteDraft(draftScope, current, draftRevisionRef.current)
+    if (gate.kind === 'stale' || gate.kind === 'corrupt' || gate.kind === 'candidate') return 'skipped'
+    if (!draftDirtyRef.current && !force) return 'skipped'
+    const current: NoteDraftSnapshot = {
+      ...(snapshot ?? draftSnapshotRef.current),
+      candidateVersionId: candidateBindingRef.current.versionId,
+      candidateInputSha256: candidateBindingRef.current.inputSha256,
+    }
+    const result = saveNoteDraft(
+      draftScope,
+      current,
+      draftRevisionRef.current,
+      new Date(),
+      { requireComplete },
+    )
     if (result.ok) {
       draftRevisionRef.current = result.draft.localRevision
       if (notify) {
@@ -553,18 +951,67 @@ function LoadedEditor({
         setDraftOmittedCount(result.draft.omittedAttachmentCount ?? 0)
         onLocalDraftChange?.()
       }
-      return
+      return 'saved'
     }
     if (notify) setDraftStorageError(result.error)
     if (result.error.code === 'cross-tab-conflict') {
       draftWritesBlockedRef.current = true
       if (notify) setDraftWritesPaused(true)
     }
+    return 'failed'
   }, [draftScope, onLocalDraftChange])
   const persistDraftRef = useRef(persistDraft)
   useLayoutEffect(() => {
     persistDraftRef.current = persistDraft
   }, [persistDraft])
+  const persistFrozenCandidate = useCallback((
+    snapshot: NoteDraftSnapshot,
+    candidateVersionId: string,
+    candidateInputSha256: string,
+  ): DraftPersistOutcome => {
+    if (!draftScope || !isUsableNoteDraftScope(draftScope)) return 'skipped'
+    if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return 'skipped'
+    if (draftWritesBlockedRef.current) return 'skipped'
+    const gate = draftGateRef.current
+    if (gate.kind === 'stale' || gate.kind === 'corrupt' || gate.kind === 'candidate') {
+      const result = saveCandidateDraft(draftScope, {
+        ...snapshot,
+        candidateVersionId,
+        candidateInputSha256,
+      })
+      if (result.ok) {
+        const loaded = loadCandidateDraft(draftScope, candidateVersionId)
+        if (loaded.status === 'ok' &&
+            loaded.draft.candidateVersionId === candidateVersionId &&
+            loaded.draft.candidateInputSha256 === candidateInputSha256 &&
+            noteDraftFullyMatchesSnapshot(loaded.draft, snapshot)) {
+          return 'saved'
+        }
+        setDraftStorageError({
+          code: 'write-failed',
+          message: '冻结候选写入后无法从本机持久存储完整读回，尚未开始上传；请检查浏览器存储后重试。',
+        })
+        return 'failed'
+      }
+      setDraftStorageError(result.error)
+      return 'failed'
+    }
+    if (gate.kind !== 'none' && gate.kind !== 'restored') return 'skipped'
+    const outcome = persistDraftRef.current(snapshot, true, true, true)
+    if (outcome !== 'saved') return outcome
+    const loaded = loadNoteDraft(draftScope)
+    if (loaded.status !== 'ok' ||
+        loaded.draft.candidateVersionId !== candidateVersionId ||
+        loaded.draft.candidateInputSha256 !== candidateInputSha256 ||
+        !noteDraftFullyMatchesSnapshot(loaded.draft, snapshot)) {
+      setDraftStorageError({
+        code: 'write-failed',
+        message: '冻结候选写入后无法从本机持久存储完整读回，尚未开始上传；请检查浏览器存储后重试。',
+      })
+      return 'failed'
+    }
+    return 'saved'
+  }, [draftScope])
   const persistOnUnmount = useCallback(() => {
     if (!draftScope) return
     if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return
@@ -592,8 +1039,10 @@ function LoadedEditor({
       persistOnUnmount()
     }
   }, [persistOnUnmount])
-  const canSubmit = !busy && !exporting && isCurrent &&
-    blocks.length > 0 && storageConsent && !inkEditor && !inkPending
+  const draftGateIncomplete = (draftGate.kind === 'restored' || draftGate.kind === 'candidate') &&
+    Boolean(draftGate.integrityError)
+  const canSubmit = !busy && !exporting && isCurrent && !conflictPending &&
+    blocks.length > 0 && !inkEditor && !inkPending && !draftGateIncomplete
   const noteDrafts = noteDraftRegistrations({
     noteId,
     title,
@@ -614,12 +1063,108 @@ function LoadedEditor({
     downloadRawDraft(serializeNoteDraftSnapshot(draftScope, draftSnapshotRef.current), noteId)
   }
 
-  function downloadGateDraft(gate: Extract<DraftGate, { kind: 'restored' | 'stale' | 'corrupt' }>) {
+  async function downloadGateDraft(gate: Extract<DraftGate, { kind: 'restored' | 'stale' | 'corrupt' }>) {
     if (gate.kind === 'corrupt') {
       downloadRawDraft(gate.raw, noteId)
       return
     }
+    if (noteDraftHasFrozenCandidate(gate.draft)) {
+      const exported = await buildCandidateDraftExport(gate.draft)
+      downloadRawDraft(exported.json, noteId)
+      if (!exported.verification.ok) {
+        setError(`候选草稿已导出，但固定材料不完整：${exported.verification.reason ?? '摘要或身份缺失'}`)
+      }
+      return
+    }
     downloadRawDraft(JSON.stringify(gate.draft), noteId)
+  }
+
+  async function restoreCandidate(candidate: CandidateRecovery) {
+    if (dirty && !window.confirm('恢复独立候选会替换当前编辑器内容；原主草稿和候选槽仍会保留，是否继续？')) return
+    if (draftGate.kind !== 'candidate') previousDraftGateRef.current = draftGate
+    const restoredCandidate = await restoreStoredBlocksVerified(
+      candidate.draft,
+      serverDisplayBlocks,
+      { fixedMediaOnly: true },
+    )
+    const slotMismatch = candidate.draft.candidateVersionId !== candidate.versionId
+    const integrityError = [
+      slotMismatch ? '独立候选槽键与冻结候选版本 ID 不一致' : '',
+      restoredCandidate.verification.ok
+        ? ''
+        : restoredCandidate.verification.reason ?? '固定材料摘要或身份不完整',
+    ].filter(Boolean).join('；') || undefined
+    setTitle(candidate.draft.title)
+    setBlocks(restoredCandidate.blocks)
+    setDirty(true)
+    setTextDirty(true)
+    setAutoSaveArmed(false)
+    setSynced(false)
+    setConflictPending(false)
+    const nextGate: DraftGate = {
+      kind: 'candidate',
+      draft: candidate.draft,
+      missingBlockCount: restoredCandidate.missingBlockCount,
+      ...(integrityError ? { integrityError } : {}),
+    }
+    setDraftGate(nextGate)
+    draftGateRef.current = nextGate
+    setRecoveredCandidateId(candidate.versionId)
+    setDraftStorageError(null)
+    setError(integrityError
+      ? `候选草稿的固定材料不完整：${integrityError}。本机候选已保留，可下载后处理；在修复前不会保存或组包。`
+      : '')
+    setMessage(integrityError
+      ? ''
+      : '已恢复独立候选草稿及固定原件；原主草稿和候选槽仍保留，不会互相覆盖。')
+  }
+
+  async function downloadCandidateDraft(candidate: { versionId: string; draft: StoredNoteDraft }) {
+    const exported = await buildCandidateDraftExport(candidate.draft)
+    downloadRawDraft(exported.json, `${noteId}-candidate-${candidate.versionId}`)
+    if (!exported.verification.ok) {
+      setError(`候选草稿已导出，但固定材料不完整：${exported.verification.reason ?? '摘要或身份缺失'}`)
+    }
+  }
+
+  function leaveCandidateGate() {
+    const previous = previousDraftGateRef.current ?? { kind: 'none' as const }
+    previousDraftGateRef.current = null
+    setDraftGate(previous)
+    draftGateRef.current = previous
+    setRecoveredCandidateId(null)
+    setAutoSaveArmed(false)
+    if (previous.kind === 'restored') {
+      const restoredPrevious = restoreStoredBlocks(previous.draft, serverDisplayBlocks)
+      setTitle(previous.draft.title)
+      setBlocks(restoredPrevious.blocks)
+      setDirty(true)
+      setTextDirty(true)
+      setSynced(false)
+    } else {
+      setTitle(serverDisplayTitle)
+      setBlocks(serverDisplayBlocks)
+      setDirty(false)
+      setTextDirty(false)
+      setSynced(false)
+    }
+  }
+
+  function discardCandidateDraft(candidate: { versionId: string; draft: StoredNoteDraft }) {
+    if (!draftScope ||
+        !window.confirm('确认放弃这份独立候选草稿？原主草稿仍会保留，但候选槽中的内容不能从本机恢复。')) return
+    const result = clearCandidateDraft(draftScope, candidate.versionId, candidate.draft.localRevision)
+    if (!result.ok) {
+      setDraftStorageError(result.error)
+      return
+    }
+    setCandidateRecoveries((current) =>
+      current.filter((item) => item.versionId !== candidate.versionId))
+    if (draftGate.kind === 'candidate' && recoveredCandidateId === candidate.versionId) {
+      leaveCandidateGate()
+    }
+    setDraftStorageError(null)
+    setMessage('已放弃该独立候选草稿；原主草稿仍保留。')
   }
 
   function discardGateDraft(gate: Extract<DraftGate, { kind: 'restored' | 'stale' }>) {
@@ -682,14 +1227,14 @@ function LoadedEditor({
 
   const requireUploadSession = useCallback(() => {
     const session = uploadSessionRef.current
-    if (!session || session.noteId !== noteId || session.baseVersionId !== baseVersionId ||
+    if (!session || session.noteId !== noteId || session.baseVersionId !== activeBaseVersionId ||
         session.controller.signal.aborted) {
       const failure = new Error('当前笔记编辑会话已结束，已停止旧材料上传')
       failure.name = 'AbortError'
       throw failure
     }
     return session
-  }, [baseVersionId, noteId])
+  }, [activeBaseVersionId, noteId])
 
   const assertUploadSessionActive = useCallback((session: EditorUploadSession) => {
     if (uploadSessionRef.current !== session || session.controller.signal.aborted) {
@@ -706,7 +1251,7 @@ function LoadedEditor({
     const session = uploadSessionRef.current
     return inkSessionIdRef.current === sessionId && inkEditorRef.current?.sessionId === sessionId &&
       editableRef.current && session !== null && !session.controller.signal.aborted &&
-      session.noteId === noteId && session.baseVersionId === baseVersionId
+      session.noteId === noteId && session.baseVersionId === activeBaseVersionId
   }
 
   function openInkEditor(id: string, ink: Record<string, unknown>) {
@@ -728,13 +1273,13 @@ function LoadedEditor({
 
   useEffect(() => {
     const controller = new AbortController()
-    uploadSessionRef.current = { noteId, baseVersionId, controller }
+    uploadSessionRef.current = { noteId, baseVersionId: activeBaseVersionId, controller }
     return () => {
       inkSessionIdRef.current = null
       if (uploadSessionRef.current?.controller === controller) uploadSessionRef.current = null
       controller.abort()
     }
-  }, [baseVersionId, noteId])
+  }, [activeBaseVersionId, noteId])
 
   useEffect(() => {
     onDirtyChange?.(dirty || inkPending)
@@ -747,7 +1292,8 @@ function LoadedEditor({
       : ''
 
   async function save() {
-    if (busy || inkEditor || inkPending || !isCurrent || !blocks.length || !storageConsent) return
+    if (busy || inkEditor || inkPending || !isCurrent || !blocks.length || conflictPending ||
+        draftGateIncomplete) return
     let session: EditorUploadSession
     try {
       session = requireUploadSession()
@@ -757,84 +1303,245 @@ function LoadedEditor({
     setBusy(true)
     setError('')
     setMessage('')
-    persistDraftRef.current({ title, blocks, baseVersionId }, true)
-    draftWritesBlockedRef.current = true
+    persistDraftRef.current({ title, blocks, baseVersionId: activeBaseVersionId }, true)
+    saveInFlightRef.current = true
     try {
       let batch = frozen
       if (!batch) {
         batch = await buildMaterialBundle({
           versionId,
           noteId,
-          baseVersionId,
-          revision: revision + 1,
+          baseVersionId: activeBaseVersionId,
+          revision: activeRevision + 1,
           title,
           noteCreatedAtMillis,
           createdAtMillis: Date.now(),
           blocks,
           recordings: preservedRecordings,
           preservedRecordings,
-          preservedFiles,
-          preserveSourceFiles: Boolean(baseVersionId),
-          sourceInputJson,
+          preservedFiles: activePreservedFiles,
+          preserveSourceFiles: Boolean(activeBaseVersionId),
+          sourceInputJson: activeSourceInputJson,
         })
         if (!isUploadSessionActive(session)) return
         setFrozen(batch)
         setDirty(true)
       }
+      // Pin the candidate to the local frozen manifest before any network request. If the
+      // upload or receipt times out, reopening can still re-verify this exact immutable input.
+      const candidateInputSha256 = frozenInputSha256(batch)
+      rememberCandidate(batch.versionId, candidateInputSha256)
+      const frozenSnapshot = await prepareFrozenCandidateSnapshot(
+        { title, blocks, baseVersionId: activeBaseVersionId },
+        batch,
+        batch.versionId,
+        candidateInputSha256,
+      )
+      // Persist the frozen candidate identity and its draft before the first begin/clone request.
+      // A pagehide during the in-flight save cannot write while saveInFlightRef is set, so this
+      // forced write is the durable binding that a reopened page will verify. Normal/restored
+      // drafts use the primary slot; stale/corrupt drafts use an isolated candidate slot so the
+      // older draft is never overwritten. Any skipped or failed write means the candidate
+      // identity is not durable, so no begin/clone may start.
+      if (persistFrozenCandidate(
+        frozenSnapshot,
+        batch.versionId,
+        candidateInputSha256,
+      ) !== 'saved') {
+        throw new Error('冻结候选未落盘，尚未开始上传；本页内容仍在，请处理本机草稿存储后重试')
+      }
       const upload = await uploadMaterialBundle(
         batch,
         api,
         {
-          storageConsent,
+          storageConsent: true,
           signal: session.controller.signal,
           assertActive: () => assertUploadSessionActive(session),
-          cloneSourceVersionId: baseVersionId ?? undefined,
-          expectedCurrentVersionId: baseVersionId,
+          cloneSourceVersionId: activeBaseVersionId ?? undefined,
+          expectedCurrentVersionId: activeBaseVersionId,
         },
         setProgress,
       )
       assertUploadSessionActive(session)
-      const gate = draftGateRef.current
-      const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
-      if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
-        const cleared = clearNoteDraftForSnapshot(draftScope, { title, blocks, baseVersionId })
-        if (cleared.ok) {
-          markNoteDraftDiscarded(draftScope)
-          draftRevisionRef.current = 0
-          draftWritesBlockedRef.current = true
-          draftGateRef.current = { kind: 'none' }
-          setDraftWritesPaused(false)
-          setDraftGate({ kind: 'none' })
-          setDraftLocalSavedAt(null)
-          setDraftOmittedCount(0)
-          setDraftStorageError(null)
-          onLocalDraftChange?.()
-        } else {
-          setDraftStorageError(cleared.error)
-          setDraftWritesPaused(true)
-        }
-      } else {
-        draftWritesBlockedRef.current = false
+      if (upload.versionId !== batch.versionId ||
+          upload.noteId !== batch.noteId ||
+          (upload.baseVersionId ?? null) !== (batch.baseVersionId ?? null)) {
+        throw new Error('服务器回执与本次冻结材料身份不一致，未清理本机原件')
       }
-      draftDirtyRef.current = false
-      setMessage(upload.hasConflict
-        ? '内容已完整保存，但另一端也保存了修改；两份内容均已保留，请选择采用哪一份。'
-        : '正文已同步。')
-      setDirty(false)
-      setTextDirty(false)
-      onSaved(upload)
+      let observedReceipt: NoteMaterialReceipt | null = null
+      let receiptError = ''
+      if (api.receipt) {
+        try {
+          observedReceipt = await api.receipt(upload.versionId, session.controller.signal)
+        } catch (failure) {
+          if (!isUploadSessionActive(session)) return
+          receiptError = errorText(failure)
+        }
+      }
+      assertUploadSessionActive(session)
+      setReceipt(observedReceipt)
+      const partsComplete = upload.files.every((file) =>
+        file.partCount === file.uploadedParts.length)
+      const complete = observedReceipt?.complete ??
+        ((upload.phase === 'Uploaded' || upload.phase === 'Conflict') && partsComplete)
+      // Q07: only a complete receipt observed for this exact uploaded candidate can authorize
+      // deleting the local persistent copy. A receipt GET failure or incomplete material keeps it.
+      const cleanable = Boolean(observedReceipt &&
+        receiptMatchesUpload(observedReceipt, upload, candidateInputSha256) &&
+        observedReceipt.phase === 'Uploaded' &&
+        observedReceipt.cleanup.eligible &&
+        observedReceipt.cleanup.state === 'cleanable' &&
+        !observedReceipt.hasConflict &&
+        (!observedReceipt.isCurrent || observedReceipt.currentVersionId === upload.versionId))
+      const conflict = upload.hasConflict || upload.phase === 'Conflict' ||
+        observedReceipt?.phase === 'Conflict' ||
+        observedReceipt?.cleanup.state === 'conflict-unresolved'
+      let conflictEvidenceComplete = false
+      let conflictEvidenceError = ''
+      if (conflict) {
+        const candidateReceipt = observedReceipt
+        const candidateReceiptComplete = Boolean(candidateReceipt &&
+          candidateReceipt.complete &&
+          candidateReceipt.phase === 'Conflict' &&
+          receiptMatchesUpload(candidateReceipt, upload, candidateInputSha256))
+        const pinnedCurrentVersionId = candidateReceipt?.currentVersionId ?? null
+        if (!candidateReceiptComplete) {
+          conflictEvidenceError = receiptError
+            ? `候选完整回执读取失败：${receiptError}`
+            : '候选完整回执未读回或与本机冻结材料不一致'
+        } else if (!pinnedCurrentVersionId ||
+            pinnedCurrentVersionId === upload.versionId ||
+            pinnedCurrentVersionId !== upload.currentVersionId) {
+          conflictEvidenceError = '候选回执中的实际当前版本身份不一致'
+        } else if (!api.receipt) {
+          conflictEvidenceError = '当前客户端不能核对实际当前版本回执'
+        } else {
+          try {
+            const currentReceipt = await api.receipt(
+              pinnedCurrentVersionId,
+              session.controller.signal,
+            )
+            if (isUploadSessionActive(session) && candidateReceipt) {
+              const currentReceiptComplete = currentReceipt.complete &&
+                currentReceipt.noteId === upload.noteId &&
+                currentReceipt.versionId === pinnedCurrentVersionId &&
+                currentReceipt.phase === 'Uploaded' &&
+                currentReceipt.isCurrent &&
+                currentReceipt.currentVersionId === pinnedCurrentVersionId &&
+                !currentReceipt.hasConflict &&
+                receiptMaterialsComplete(currentReceipt) &&
+                currentReceipt.inputSha256.length > 0 &&
+                receiptListsCandidate(currentReceipt, candidateReceipt)
+              conflictEvidenceComplete = candidateReceiptComplete && currentReceiptComplete
+              if (!currentReceiptComplete) {
+                conflictEvidenceError = '实际当前版本的完整回执未通过材料或身份核对'
+              }
+            }
+          } catch (failure) {
+            if (!isUploadSessionActive(session)) return
+            conflictEvidenceError = `实际当前版本回执读取失败：${errorText(failure)}`
+          }
+        }
+      }
+      if (complete && cleanable && !conflict) {
+        const gate = draftGateRef.current
+        const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
+        if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
+          // Persist the candidate identity before the CAS clear so the draft proves which
+          // immutable server version it belongs to even if the clear itself fails.
+          persistDraftRef.current({ title, blocks, baseVersionId: activeBaseVersionId }, true)
+          const cleared = clearNoteDraftForSnapshot(draftScope, {
+            title,
+            blocks,
+            baseVersionId: activeBaseVersionId,
+            candidateVersionId: upload.versionId,
+            candidateInputSha256,
+          })
+          if (cleared.ok) {
+            draftRevisionRef.current = 0
+            draftGateRef.current = { kind: 'none' }
+            setDraftWritesPaused(false)
+            setDraftGate({ kind: 'none' })
+            setDraftLocalSavedAt(null)
+            setDraftOmittedCount(0)
+            setDraftStorageError(null)
+            onLocalDraftChange?.()
+          } else {
+            draftWritesBlockedRef.current = true
+            setDraftStorageError(cleared.error)
+            setDraftWritesPaused(true)
+          }
+        }
+        if (draftScope && isUsableNoteDraftScope(draftScope)) {
+          // The primary slot may be a stale draft we deliberately kept; only release the
+          // candidate journal that belongs to this exact uploaded version.
+          clearCandidateDraft(draftScope, upload.versionId)
+        }
+        draftDirtyRef.current = false
+        setFrozen(null)
+        setProgress(null)
+        setVersionId(createMaterialId())
+        rememberCandidate(null, null)
+        setDraftStorageError(null)
+        setConflictPending(false)
+        setSynced(true)
+        setMessage('正文已同步。')
+        setDirty(false)
+        setTextDirty(false)
+        onSaved(upload)
+      } else if (conflict) {
+        draftDirtyRef.current = true
+        persistDraftRef.current({ title, blocks, baseVersionId: activeBaseVersionId }, true)
+        setConflictPending(true)
+        setSynced(false)
+        setMessage(conflictEvidenceComplete
+          ? '内容已完整保存，但另一端也保存了修改；云端当前版与冲突候选均已核对完整，两份内容和本机原件均已保留，请选择采用哪一份。'
+          : '冲突候选已保存，本机原件已保留；云端当前版与候选的完整证据尚未全部读回，请重试核对后再选择。')
+        setError(conflictEvidenceComplete ? '' : conflictEvidenceError)
+        setDirty(true)
+        setTextDirty(true)
+        onSaved({ ...upload, hasConflict: true })
+      } else {
+        draftDirtyRef.current = true
+        persistDraftRef.current({ title, blocks, baseVersionId: activeBaseVersionId }, true)
+        setConflictPending(false)
+        setSynced(false)
+        setError(receiptError
+          ? `服务器尚未确认完整回执：${receiptError}。本机草稿已保留，可重试。`
+          : '服务器尚未确认完整回执，本机草稿已保留，可重试。')
+        setDirty(true)
+        setTextDirty(true)
+        // No onSaved here: the parent must keep this editor mounted with the frozen submission
+        // until a complete Uploaded receipt for this exact candidate has been verified.
+      }
     } catch (failure) {
       if (!isUploadSessionActive(session)) return
-      draftWritesBlockedRef.current = false
-      persistDraftRef.current({ title, blocks, baseVersionId }, true)
+      draftDirtyRef.current = true
+      persistDraftRef.current({ title, blocks, baseVersionId: activeBaseVersionId }, true)
+      setAutoSaveArmed(false)
       setError(`${errorText(failure)}。本次提交状态已保留，可在本页重试。`)
     } finally {
+      saveInFlightRef.current = false
       if (isUploadSessionActive(session)) setBusy(false)
     }
   }
 
+  const autoSaveEligible = autoSave && autoSaveArmed && dirty && !busy && !exporting && !frozen &&
+    isCurrent && !inkEditor && !inkPending && !conflictPending && blocks.length > 0 &&
+    !draftGateIncomplete
+  useLayoutEffect(() => {
+    saveRef.current = () => save()
+  })
+  useEffect(() => {
+    if (!autoSaveEligible) return
+    const timer = window.setTimeout(() => {
+      void saveRef.current()
+    }, autoSaveDelayMs)
+    return () => window.clearTimeout(timer)
+  }, [autoSaveDelayMs, autoSaveEligible, blocks, title])
+
   async function exportPackage() {
-    if (busy || exporting || inkEditor || inkPending) return
+    if (busy || exporting || inkEditor || inkPending || draftGateIncomplete) return
     let session: EditorUploadSession
     try {
       session = requireUploadSession()
@@ -847,17 +1554,17 @@ function LoadedEditor({
       const bundle = await buildMaterialBundle({
         versionId,
         noteId,
-        baseVersionId,
-        revision: revision + (dirty || !baseVersionId ? 1 : 0),
+        baseVersionId: activeBaseVersionId,
+        revision: activeRevision + (dirty || !activeBaseVersionId ? 1 : 0),
         title,
         noteCreatedAtMillis,
         createdAtMillis: Date.now(),
         blocks,
         recordings: preservedRecordings,
         preservedRecordings,
-        preservedFiles,
-        preserveSourceFiles: Boolean(baseVersionId),
-        sourceInputJson,
+        preservedFiles: activePreservedFiles,
+        preserveSourceFiles: Boolean(activeBaseVersionId),
+        sourceInputJson: activeSourceInputJson,
       })
       assertUploadSessionActive(session)
       const archive = await exportAndroidNotePackage(bundle)
@@ -916,6 +1623,13 @@ function LoadedEditor({
     try {
       const outcome = await onPromoteVersion(baseVersionId)
       if (outcome.status === 'adopted') {
+        setAutoSaveArmed(false)
+        setConflictPending(false)
+        setSynced(true)
+        setReceipt(null)
+        setDirty(false)
+        setTextDirty(false)
+        draftDirtyRef.current = false
         setMessage(outcome.message)
       } else {
         setError(outcome.message)
@@ -955,6 +1669,8 @@ function LoadedEditor({
     if (!isUploadSessionActive(session)) return
     if (accepted.length) {
       setBlocks((current) => [...current, ...accepted])
+      setSynced(false)
+      setAutoSaveArmed(true)
       setDirty(true)
     }
   }
@@ -964,6 +1680,8 @@ function LoadedEditor({
     setBlocks((current) => current.map((block) => block.id === id && block.kind === 'markdown'
       ? { ...block, text }
       : block))
+    setSynced(false)
+    setAutoSaveArmed(true)
     setTextDirty(true)
     setDirty(true)
   }
@@ -973,15 +1691,19 @@ function LoadedEditor({
     setFrozen(null)
     setProgress(null)
     setVersionId(createMaterialId())
+    setAutoSaveArmed(false)
     setError('')
+    setSynced(false)
+    setConflictPending(false)
+    setReceipt(null)
     setMessage('已放弃本页的提交尝试；部分未完成上传会由服务端按策略过期清理。再次保存会重新提交。')
   }
 
   return <Card className="overflow-hidden">
     <div className="border-b border-divider bg-[linear-gradient(120deg,var(--color-surface),var(--color-bg))] px-5 py-4">
-      <PageHeader className="mb-0" title={baseVersionId ? '继续写这篇笔记' : '新建笔记'} subtitle={baseVersionId ? '标题、正文、照片与手写内容按原顺序编辑。' : '先写下内容，再决定是否保存到当前服务器。'} actions={
+      <PageHeader className="mb-0" title={baseVersionId ? '继续写这篇笔记' : '新建笔记'} subtitle={baseVersionId ? '标题、正文、照片与手写内容按原顺序编辑。' : '登录后直接在线保存；停顿后自动同步，断网时保留本机草稿。'} actions={
         <div className="flex items-center gap-2">
-          {dirty && <StatusBadge tone="warn" dot={false}>有未保存更改</StatusBadge>}
+          {dirty && <StatusBadge tone="warn" dot={false}>{conflictPending ? '冲突待处理' : '有未保存更改'}</StatusBadge>}
           <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save()}>
             <Save className="size-4" aria-hidden />{busy ? '正在保存…' : '保存笔记'}
           </Button>
@@ -996,8 +1718,11 @@ function LoadedEditor({
           这是 {formatTime(draftGate.draft.updatedAt)} 保存在当前浏览器的草稿，尚未保存到服务器；页面显示的内容不是服务器已保存版本。
         </p>
         {draftGate.warning && <p className="mt-1">{draftGate.warning}</p>}
+        {draftGate.integrityError && <p className="mt-1 text-crit">
+          冻结候选的固定原件未通过完整校验，已阻止保存；本机候选仍保留，可先下载核对。
+        </p>}
         <div className="mt-2 flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="secondary" onClick={() => downloadGateDraft(draftGate)}>下载原始草稿</Button>
+          <Button size="sm" variant="secondary" onClick={() => void downloadGateDraft(draftGate)}>下载原始草稿</Button>
           <Button size="sm" variant="ghost" onClick={() => discardGateDraft(draftGate)}>放弃本机草稿</Button>
         </div>
       </InlineAlert>}
@@ -1007,16 +1732,77 @@ function LoadedEditor({
           在下载或放弃它之前，本页对服务器内容的新修改不会覆盖这份草稿槽。
         </p>
         <div className="mt-2 flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="secondary" onClick={() => downloadGateDraft(draftGate)}>下载原始草稿</Button>
+          <Button size="sm" variant="secondary" onClick={() => void downloadGateDraft(draftGate)}>下载原始草稿</Button>
           <Button size="sm" variant="ghost" onClick={() => discardGateDraft(draftGate)}>放弃本机草稿</Button>
         </div>
       </InlineAlert>}
       {draftGate.kind === 'corrupt' && <InlineAlert tone="crit" title="本机草稿损坏，未自动覆盖">
         <p>{draftGate.error.message} 损坏原文仍保留在本机，可先下载或另存恢复副本。</p>
         <div className="mt-2 flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="secondary" onClick={() => downloadGateDraft(draftGate)}>下载损坏草稿</Button>
+          <Button size="sm" variant="secondary" onClick={() => void downloadGateDraft(draftGate)}>下载损坏草稿</Button>
           <Button size="sm" variant="ghost" onClick={() => clearCorruptDraft(draftGate)}>备份并释放草稿键</Button>
         </div>
+      </InlineAlert>}
+      {draftGate.kind === 'candidate' && <InlineAlert tone="warn" title="已恢复独立候选草稿">
+        <p>
+          当前编辑器内容来自上次保存的独立候选槽；原主草稿槽和候选槽仍完整保留。
+          只有该候选得到匹配的完整 Uploaded 回执后才会自动清理，继续编辑不会覆盖原主草稿。
+        </p>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="secondary" disabled={!draftGate.draft.candidateVersionId}
+            onClick={() => void downloadCandidateDraft({
+              versionId: draftGate.draft.candidateVersionId ?? '',
+              draft: draftGate.draft,
+            })}>下载候选草稿</Button>
+          <Button size="sm" variant="ghost" disabled={!draftGate.draft.candidateVersionId}
+            onClick={() => discardCandidateDraft({
+              versionId: draftGate.draft.candidateVersionId ?? '',
+              draft: draftGate.draft,
+            })}>放弃候选草稿</Button>
+        </div>
+      </InlineAlert>}
+      {(draftGate.kind === 'restored' || draftGate.kind === 'candidate') && draftGate.integrityError &&
+        <InlineAlert tone="crit" title="冻结候选固定材料不完整，已阻止保存">
+          <p>{draftGate.integrityError}</p>
+          <p className="mt-1">
+            本机候选和原件仍保留；请下载候选草稿保存原件，修复存储或重新打开原版本后再继续。当前不会发起上传或组包。
+          </p>
+        </InlineAlert>}
+      {candidateRecoveries.length > 0 && <InlineAlert tone="warn" title="发现独立的待确认候选草稿">
+        <p>
+          这些内容来自上次上传在服务器形成完整版本前保存的独立候选槽。主草稿槽仍保留，
+          候选草稿与主草稿不会互相覆盖；回执不可读、仍冲突或材料不完整时不会被清理。
+        </p>
+        <ul className="mt-2 space-y-2">
+          {candidateRecoveries.map((candidate) => <li
+            key={candidate.versionId}
+            className="rounded-ctl border border-warn-border bg-warn-soft/40 px-3 py-2"
+          >
+            <p className="text-xs font-medium text-text-1">
+              {candidate.draft.title.trim() || '未命名候选草稿'}
+            </p>
+            <p className="mt-0.5 break-all text-[11px] leading-5 text-text-3">
+              候选 ID {candidate.draft.candidateVersionId ?? candidate.versionId}
+              {' · '}基线 {candidate.draft.baseVersionId ?? '新建笔记'}
+              {' · '}{formatTime(candidate.draft.updatedAt)}
+            </p>
+            {candidate.state === 'checking'
+              ? <p className="mt-1 text-xs text-text-3">正在核对候选完整回执；核对完成前不会清理。</p>
+              : <div className="mt-2 flex flex-wrap items-center gap-2">
+                <Button size="sm" variant="secondary"
+                  disabled={recoveredCandidateId === candidate.versionId}
+                  onClick={() => void restoreCandidate(candidate)}>
+                  {recoveredCandidateId === candidate.versionId ? '已恢复到编辑器' : '恢复候选继续编辑'}
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => void downloadCandidateDraft(candidate)}>
+                  下载候选草稿
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => discardCandidateDraft(candidate)}>
+                  放弃候选草稿
+                </Button>
+              </div>}
+          </li>)}
+        </ul>
       </InlineAlert>}
       {lockedReason && <InlineAlert tone={!isCurrent ? 'warn' : 'info'}>{lockedReason}</InlineAlert>}
       {searchTarget && (
@@ -1065,6 +1851,8 @@ function LoadedEditor({
         <Input ref={titleRef} id="native-note-title" aria-label="笔记标题" className="mt-1" maxLength={500} value={title}
           disabled={!editable} onChange={(event) => {
             setTitle(event.target.value)
+            setSynced(false)
+            setAutoSaveArmed(true)
             setTextDirty(true)
             setDirty(true)
           }} />
@@ -1081,7 +1869,11 @@ function LoadedEditor({
             if (inkSessionIdRef.current === inkEditor.sessionId) setInkPending(pending)
           }}
           onDirty={() => {
-            if (isInkSessionActive(inkEditor.sessionId)) setDirty(true)
+            if (isInkSessionActive(inkEditor.sessionId)) {
+              setSynced(false)
+              setAutoSaveArmed(true)
+              setDirty(true)
+            }
           }}
           onCancel={() => closeInkEditor(inkEditor.sessionId)}
           onSave={(ink, bytes) => {
@@ -1092,6 +1884,8 @@ function LoadedEditor({
               ? current.map((block) => block.kind === 'ink' && block.id === inkBlockId ? next : block)
               : [...current, next])
             closeInkEditor(inkEditor.sessionId)
+            setSynced(false)
+            setAutoSaveArmed(true)
             setDirty(true)
           }}
         />}
@@ -1112,6 +1906,8 @@ function LoadedEditor({
             onRemove={block.kind === 'photo' && !('sha256' in block)
               ? () => {
                 setBlocks((current) => current.filter((item) => item.id !== block.id))
+                setSynced(false)
+                setAutoSaveArmed(true)
                 setDirty(true)
               }
               : undefined} />)}
@@ -1123,6 +1919,8 @@ function LoadedEditor({
             ...current,
             { id: createMaterialId(), kind: 'markdown', text: '' },
           ])
+          setSynced(false)
+          setAutoSaveArmed(true)
           setDirty(true)
         }}><Plus className="size-4" aria-hidden />添加正文段</Button>
         <Button size="sm" disabled={!editable || Boolean(inkEditor)} onClick={() => openInkEditor(
@@ -1145,33 +1943,23 @@ function LoadedEditor({
         <div>
           <h2 id="note-save-heading" className="text-sm font-semibold text-text-1">保存与同步</h2>
           <p className="mt-1 text-xs leading-5 text-text-3">
-            未保存内容会自动写入当前浏览器的本机草稿，离开或刷新后可在同一账号和服务器下恢复；本机草稿不等于服务器已保存。
+            登录后编辑内容会直接保存到 {serverBinding}；停顿后自动同步，断网或保存失败时本机草稿保留。
           </p>
         </div>
-        <label className="flex items-start gap-2 rounded-ctl border border-border bg-bg p-3 text-xs leading-5 text-text-2">
-          <input
-            type="checkbox"
-            className="mt-0.5 size-4 shrink-0"
-            aria-label="确认保存到当前服务器"
-            checked={storageConsent}
-            disabled={!editable || !isCurrent}
-            onChange={(event) => setStorageConsent(event.target.checked)}
-          />
-          <span>
-            <span className="block font-medium text-text-1">确认保存到当前服务器</span>
-            我确认将本次笔记材料保存到 {serverBinding}。当前账号及该服务器管理员可读取。
-          </span>
-        </label>
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save()}>
             <Save className="size-4" aria-hidden />{busy ? '正在保存…' : frozen ? '重试同一提交' : '保存笔记'}
           </Button>
-          {dirty && <StatusBadge tone="warn" dot={false}>有未保存更改</StatusBadge>}
-          {!dirty && baseVersionId && (
-            <StatusBadge tone="ok" dot={false}>{showVersionDetails ? '已从服务器载入' : '无未保存更改'}</StatusBadge>
+          {synced && !dirty && <StatusBadge tone="ok" dot={false}>正文已同步</StatusBadge>}
+          {dirty && <StatusBadge tone="warn" dot={false}>{conflictPending ? '冲突待处理' : '有未保存更改'}</StatusBadge>}
+          {!dirty && !synced && baseVersionId && (
+            <StatusBadge tone="neutral" dot={false}>{showVersionDetails ? '已从服务器载入' : '无未保存更改'}</StatusBadge>
           )}
-          {!dirty && !baseVersionId && <StatusBadge tone="neutral" dot={false}>尚未保存</StatusBadge>}
+          {!dirty && !synced && !baseVersionId && <StatusBadge tone="neutral" dot={false}>尚未保存</StatusBadge>}
         </div>
+        {receipt && showVersionDetails && <p className="text-[11px] leading-5 text-text-3">
+          完整回执：{receipt.complete ? '材料完整' : '材料未完整'} · 清理资格：{receipt.cleanup.eligible ? '可清理本机副本' : receipt.cleanup.state}
+        </p>}
         {progress && <div className="rounded-ctl border border-info-border bg-info-soft p-3 text-xs text-text-2">
           <p className="font-medium text-text-1">正在同步笔记</p>
           <p className="mt-1 break-all">
@@ -1180,11 +1968,11 @@ function LoadedEditor({
           </p>
         </div>}
         {dirty && draftWritesEnabled && <p className="text-xs leading-5 text-text-3">
-          本机草稿：{draftStorageError
+          {conflictPending ? '本机原件：已保留，等待冲突处理。' : <>本机草稿：{draftStorageError
             ? '写入失败，当前页面内容仍在'
             : draftLocalSavedAt
               ? `已于 ${formatTime(draftLocalSavedAt)} 写入浏览器，尚未保存到服务器`
-              : '等待写入浏览器'}
+              : '等待写入浏览器'}</>}
         </p>}
         {draftOmittedCount > 0 && <InlineAlert tone="warn" title="部分新附件未写入本机草稿">
           {draftOmittedCount} 个新附件超过浏览器本机存储范围。它们仍保留在当前页面，请尽快保存到服务器。
@@ -1201,7 +1989,7 @@ function LoadedEditor({
           </p>}
         </InlineAlert>}
         {error && <InlineAlert tone="crit" title="未完成">{error}</InlineAlert>}
-        {message && <InlineAlert tone={message.includes('选择采用哪一份') ? 'warn' : 'ok'}>{message}</InlineAlert>}
+        {message && <InlineAlert tone={conflictPending ? 'warn' : 'ok'}>{message}</InlineAlert>}
       </section>
 
       <details className="rounded-ctl border border-border px-3 py-2 text-xs leading-5 text-text-3">
@@ -1220,7 +2008,7 @@ function LoadedEditor({
           {showVersionDetails && baseVersionId && <Button size="sm" variant="secondary" disabled={downloading} loading={downloading} onClick={() => void downloadOriginalBundle()}>
             <Download className="size-4" aria-hidden />下载完整原始材料包
           </Button>}
-          <Button size="sm" variant="ghost" disabled={busy || exporting || Boolean(inkEditor) || inkPending} loading={exporting} onClick={() => void exportPackage()}>
+          <Button size="sm" variant="ghost" disabled={busy || exporting || Boolean(inkEditor) || inkPending || draftGateIncomplete} loading={exporting} onClick={() => void exportPackage()}>
             <Download className="size-4" aria-hidden />导出 Android 笔记包
           </Button>
           {frozen && <Button size="sm" variant="ghost" disabled={busy} onClick={createBlankVersion}><RotateCcw className="size-4" aria-hidden />重新开始保存</Button>}

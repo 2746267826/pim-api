@@ -59,5 +59,19 @@ export default defineConfig({
       },
     },
   },
+  /*
+   * preview 也走同源 /api 代理：隔离验收用真实构建产物连接真实 API，
+   * 不需要给浏览器开放跨域，也不需要把测试服务器地址写进前端存储。
+   */
+  preview: {
+    host: '127.0.0.1',
+    proxy: {
+      '/api': {
+        target: API_TARGET,
+        changeOrigin: true,
+        secure: false,
+      },
+    },
+  },
 })
 

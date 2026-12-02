@@ -380,6 +380,40 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task CloneFromRetainedOlderCompleteVersionBecomesConflictCandidate()
+    {
+        var original = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, original.Request);
+        await UploadAll(store, original);
+        await store.CompleteAsync(_user, original.Request.VersionId);
+
+        var newer = Fixture.Create(noteId: original.Request.NoteId, baseId: original.Request.VersionId);
+        await store.BeginAsync(_user, newer.Request);
+        await UploadAll(store, newer);
+        Assert.True((await store.CompleteAsync(_user, newer.Request.VersionId)).IsCurrent);
+
+        var candidate = CloneFixture(original);
+        var cloned = await store.CloneAsync(_user, original.Request.VersionId,
+            new CloneNoteMaterialVersionRequest(original.Request.VersionId, candidate.Request));
+        Assert.Equal("Uploading", cloned.Phase);
+        Assert.Equal(original.Request.VersionId, cloned.BaseVersionId);
+        Assert.Equal(newer.Request.VersionId, cloned.CurrentVersionId);
+        Assert.False(cloned.IsCurrent);
+        await UploadPart(store, candidate, 0, 0);
+        await UploadPart(store, candidate, 1, 0);
+        var completed = await store.CompleteAsync(_user, candidate.Request.VersionId);
+
+        Assert.Equal("Conflict", completed.Phase);
+        Assert.True(completed.HasConflict);
+        Assert.Equal(original.Request.VersionId, completed.BaseVersionId);
+        Assert.Equal(newer.Request.VersionId, completed.CurrentVersionId);
+        Assert.Equal(newer.Request.InputJson, (await store.GetCurrentAsync(_user, original.Request.NoteId)).InputJson);
+        Assert.Equal(candidate.Request.InputJson,
+            (await store.GetAsync(_user, candidate.Request.VersionId)).InputJson);
+    }
+
+    [Fact]
     public async Task AccountIsolationAppliesToReadsPartsCompletionPromotionCancellationAndDeletion()
     {
         var fixture = Fixture.Create(); var other = Guid.NewGuid();

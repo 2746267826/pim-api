@@ -21,7 +21,7 @@ import { extractJsonValue } from './raw-json'
 
 const nativeApi = vi.hoisted(() => ({
   limits: vi.fn(), notes: vi.fn(), current: vi.fn(), versions: vi.fn(), version: vi.fn(),
-  begin: vi.fn(), clone: vi.fn(), uploadPart: vi.fn(), complete: vi.fn(), promote: vi.fn(),
+  receipt: vi.fn(), begin: vi.fn(), clone: vi.fn(), uploadPart: vi.fn(), complete: vi.fn(), promote: vi.fn(),
   fileBytes: vi.fn(), downloadBundle: vi.fn(),
 }))
 const quickApi = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn() }))
@@ -122,6 +122,8 @@ function renderPage(client: QueryClient) {
 describe('Android golden consumer canonical native-note reading', () => {
   let fixture: GoldenFixture
   let cloneReceipt: NoteMaterialUpload | undefined
+  let completedUpload: NoteMaterialUpload | undefined
+  let completedInputSha256 = ''
 
   beforeEach(async () => {
     vi.resetAllMocks()
@@ -129,6 +131,8 @@ describe('Android golden consumer canonical native-note reading', () => {
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() })
     fixture = await readAndroidGolden()
     cloneReceipt = undefined
+    completedUpload = undefined
+    completedInputSha256 = ''
     const { input, material, manifest, files, bytesByPath } = fixture
     const noteId = input.note.id
     const versionId = input.id
@@ -174,7 +178,11 @@ describe('Android golden consumer canonical native-note reading', () => {
       material: { versionId: string; noteId: string; baseVersionId: string | null; inputJson: string; manifestJson: string }
     }) => {
       const nextInput = JSON.parse(request.material.inputJson) as { id: string; note: { id: string } }
-      const nextManifest = JSON.parse(request.material.manifestJson) as { files: GoldenManifestFile[] }
+      const nextManifest = JSON.parse(request.material.manifestJson) as {
+        inputSha256: string
+        files: GoldenManifestFile[]
+      }
+      completedInputSha256 = nextManifest.inputSha256
       const partSize = material.upload.limits.partSizeBytes
       cloneReceipt = {
         ...material.upload, versionId: nextInput.id, noteId: nextInput.note.id,
@@ -200,7 +208,54 @@ describe('Android golden consumer canonical native-note reading', () => {
       if (!cloneReceipt || cloneReceipt.versionId !== completedVersionId || cloneReceipt.files.some((file) => file.uploadedParts.length !== file.partCount)) {
         throw new Error('golden consumer complete received incomplete clone receipt')
       }
-      return { ...cloneReceipt, phase: 'Uploaded', isCurrent: true, currentVersionId: completedVersionId }
+      completedUpload = {
+        ...cloneReceipt,
+        phase: 'Uploaded',
+        isCurrent: true,
+        currentVersionId: completedVersionId,
+      }
+      return completedUpload
+    })
+    nativeApi.receipt.mockImplementation(async (receiptVersionId: string) => {
+      const upload = completedUpload?.versionId === receiptVersionId
+        ? completedUpload
+        : material.upload
+      const inputSha256 = upload === material.upload
+        ? (JSON.parse(material.manifestJson) as { inputSha256: string }).inputSha256
+        : completedInputSha256
+      return {
+        noteId: upload.noteId,
+        versionId: upload.versionId,
+        baseVersionId: upload.baseVersionId,
+        currentVersionId: upload.currentVersionId,
+        phase: upload.phase,
+        complete: upload.phase === 'Uploaded',
+        isCurrent: upload.isCurrent,
+        hasConflict: upload.hasConflict,
+        savedAt: upload.createdAt,
+        expiresAt: upload.expiresAt,
+        verifiedAt: upload.createdAt,
+        inputSha256,
+        manifestSha256: expectedManifestSha256,
+        fileCount: upload.files.length,
+        totalBytes: upload.files.reduce((total, file) => total + file.sizeBytes, 0),
+        files: upload.files.map((file) => ({
+          index: file.index,
+          path: file.path,
+          kind: file.kind,
+          sha256: file.sha256,
+          sizeBytes: file.sizeBytes,
+          partCount: file.partCount,
+          completeParts: upload.phase === 'Uploaded' ? file.partCount : 0,
+          complete: upload.phase === 'Uploaded',
+        })),
+        conflicts: [],
+        cleanup: {
+          eligible: upload.phase === 'Uploaded',
+          state: upload.phase === 'Uploaded' ? 'cleanable' : 'conflict-unresolved',
+          retainReasons: upload.phase === 'Uploaded' ? [] : ['conflict-unresolved'],
+        },
+      }
     })
     quickApi.list.mockResolvedValue({ items: [], totalCount: 0, page: 1, pageSize: 20, totalPages: 0 })
   })
@@ -228,7 +283,6 @@ describe('Android golden consumer canonical native-note reading', () => {
 
     await userEvent.clear(screen.getByLabelText('笔记标题'))
     await userEvent.type(screen.getByLabelText('笔记标题'), `${fixture.input.note.title}续写`)
-    await userEvent.click(screen.getByLabelText('确认保存到当前服务器'))
     await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
     expect(nativeApi.clone).toHaveBeenCalledOnce()

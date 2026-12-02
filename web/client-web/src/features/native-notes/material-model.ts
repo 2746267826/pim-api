@@ -5,6 +5,7 @@ import { extractJsonValue, replaceJsonObjectProperties, splitJsonArrayValues } f
 export type NoteMaterialVersion = components['schemas']['NoteMaterialVersionDto']
 export type NoteMaterialUpload = components['schemas']['NoteMaterialUploadDto']
 export type NoteMaterialUploadFile = components['schemas']['NoteMaterialUploadFileDto']
+export type NoteMaterialReceipt = components['schemas']['NoteMaterialReceiptDto']
 
 export type SupportedPhotoMime = 'image/jpeg' | 'image/png' | 'image/webp'
 
@@ -22,6 +23,7 @@ export interface ExistingPhotoInput {
   sha256: string
   fileIndex: number
   bytes: Uint8Array
+  path?: string
   source?: Record<string, unknown>
 }
 export interface ExistingInkInput {
@@ -30,6 +32,11 @@ export interface ExistingInkInput {
   sha256: string
   fileIndex: number
   bytes: Uint8Array
+  path?: string
+  previewSha256?: string
+  /** Exact ink JSON text from the source package; verification must never re-serialize it. */
+  rawInkJson?: string
+  rawInkJsonSize?: number
   source?: Record<string, unknown>
 }
 
@@ -37,6 +44,9 @@ export interface NewInkInput {
   id: string
   ink: Record<string, unknown>
   bytes: Uint8Array
+  /** Exact ink JSON text used in the frozen package when the candidate is bound. */
+  rawInkJson?: string
+  rawInkJsonSize?: number
   source?: Record<string, unknown>
 }
 
@@ -63,6 +73,7 @@ export interface ParsedInkBlock {
   path: string
   fileIndex: number
   previewSha256: string
+  rawInkJson?: string
   source: Record<string, unknown>
 }
 
@@ -132,7 +143,7 @@ export interface BuildMaterialInput {
   blocks: MaterialDraftBlock[]
   recordings?: unknown[]
   preservedRecordings?: unknown[]
-  preservedFiles?: PreservedMaterialFile[]
+  preservedFiles?: readonly PreservedMaterialFile[]
   preserveSourceFiles?: boolean
   sourceInputJson?: string
 }
@@ -237,11 +248,20 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
     }
     const sourceUnchanged = sourceNormalized !== undefined &&
       jsonValuesEqual(sourceNormalized, normalizedInk)
+    const blockRawInkJson = 'rawInkJson' in block ? block.rawInkJson : undefined
+    const blockNormalized = blockRawInkJson
+      ? parseInkDocument(JSON.parse(blockRawInkJson) as Record<string, unknown>,
+        (index) => deriveStrokeId(block.id, index))
+      : undefined
+    const blockRawUnchanged = blockNormalized !== undefined &&
+      jsonValuesEqual(blockNormalized, normalizedInk)
     const inkJson = sourceUnchanged
       ? input.preserveSourceFiles
         ? sourceInkJson!
         : preserveSourceInkJson(sourceInkJson!, normalizedInk)
-      : JSON.stringify(normalizedInk)
+      : blockRawUnchanged
+        ? blockRawInkJson!
+        : JSON.stringify(normalizedInk)
     if (sourceUnchanged) {
       parseInkDocument(JSON.parse(inkJson) as Record<string, unknown>, (index) => deriveStrokeId(block.id, index))
     }
@@ -250,7 +270,9 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
       ? await sha256Hex(encoder.encode(sourceInkJson))
       : undefined
     if ('sha256' in block) {
-      const currentHash = await sha256Hex(encoder.encode(JSON.stringify(block.ink)))
+      const currentHash = await sha256Hex(encoder.encode(
+        blockRawInkJson ?? JSON.stringify(block.ink),
+      ))
       if (block.sha256 !== sourceHash && block.sha256 !== currentHash) {
         throw new Error('已保存手写卡片的摘要发生变化，未创建新版本')
       }
@@ -599,11 +621,20 @@ export async function hydrateParsedPhotos(
     const rawInk = rawBlocksById.get(block.id)
     const rawInkKind = rawInk ? (JSON.parse(rawInk) as { kind?: string }).kind : undefined
     const rawInkJson = rawInkKind === 'ink' && rawInk ? extractJsonValue(rawInk, ['ink']) : undefined
-    const actual = await sha256Hex(encoder.encode(rawInkJson ?? JSON.stringify(block.ink)))
+    const inkJson = rawInkJson ?? JSON.stringify(block.ink)
+    const inkJsonBytes = encoder.encode(inkJson)
+    const actual = await sha256Hex(inkJsonBytes)
     const expectedPath = `assets/${block.id}-${actual}.png`
     if (block.path !== expectedPath) throw new Error('手写卡片原始笔迹与预览图路径不一致，未进入编辑')
     if (await sha256Hex(bytes) !== block.previewSha256) throw new Error('手写预览图原字节摘要不匹配，未进入编辑')
-    result.push({ ...block, kind: 'ink', sha256: actual, bytes })
+    result.push({
+      ...block,
+      kind: 'ink',
+      sha256: actual,
+      bytes,
+      rawInkJson: inkJson,
+      rawInkJsonSize: inkJsonBytes.length,
+    })
   }
   return result
 }

@@ -334,7 +334,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       const imported = await importAndroidNotePackage(bytes)
       assertSessionActive()
       if (beginNew({ noteId: createMaterialId(), title: imported.title, body: '', blocks: imported.blocks })) {
-        setMessage(`已校验并打开 Android schema-v1 笔记包（${imported.blocks.length} 个有序正文块）。内容尚未上传；保存时仍需明确确认服务器存储。`)
+        setMessage(`已校验并打开 Android schema-v1 笔记包（${imported.blocks.length} 个有序正文块）。内容尚未上传；保存后会直接写入当前服务器。`)
       }
     } catch (failure) {
       if (failure instanceof Error && failure.name === 'AbortError') return
@@ -405,9 +405,25 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
 
   async function saved(upload: NoteMaterialUpload) {
     if (!sessionIsActive()) return
-    updateEditorDirty(false)
     setLocalDraftLibraryVersion((current) => current + 1)
+    if (upload.hasConflict) {
+      setError('')
+      setMessage('冲突候选已保存，本机原件已保留；正在回读实际当前版与候选材料，确认两份均可恢复后再选择。')
+      try {
+        await Promise.all([
+          qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] }),
+          qc.invalidateQueries({ queryKey: ['native-note-material'] }),
+        ])
+        assertSessionActive()
+      } catch (failure) {
+        if (!isAbortError(failure) && sessionIsActive()) {
+          setError(`冲突内容已保存，但页面未能刷新冲突状态：${errorText(failure)}`)
+        }
+      }
+      return
+    }
     setSeed(null)
+    updateEditorDirty(false)
     setMessage(canViewVersions
       ? '固定材料版本已保存。页面正在回读实际服务端版本与当前选用状态。'
       : '笔记已保存到服务器，正在回读最新内容。')
@@ -472,6 +488,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       setMessage(canViewVersions
         ? '已采用所选内容，服务器已将它设为当前版本；另一份内容仍保留在版本历史中。'
         : '已采用这份内容；另一份内容已保留在服务器。')
+      updateEditorDirty(false)
       changeInternalNavigation(() => setParams({ note: upload.noteId }))
       return {
         status: 'adopted',
@@ -811,6 +828,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
               ownerId={ownerId}
               serverBinding={serverBinding}
               api={requestApi}
+              autoSave={import.meta.env.MODE !== 'test'}
               showVersionDetails={canViewVersions}
               versionId={seed ? undefined : editorVersionId || undefined}
               seed={seed ?? undefined}

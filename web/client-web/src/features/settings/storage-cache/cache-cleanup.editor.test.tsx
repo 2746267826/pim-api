@@ -86,6 +86,7 @@ describe('临时缓存清理与真实笔记编辑器', () => {
           ownerId={ownerId}
           serverBinding={serverBinding}
           api={api}
+          autoSave={false}
           showVersionDetails
           versionId={versionId}
           onSaved={vi.fn()}

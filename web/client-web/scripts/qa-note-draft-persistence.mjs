@@ -199,6 +199,43 @@ function completeUpload(server, versionId) {
   return upload
 }
 
+function receiptFor(upload) {
+  const digest = 'c'.repeat(64)
+  return {
+    noteId: upload.noteId,
+    versionId: upload.versionId,
+    baseVersionId: upload.baseVersionId,
+    currentVersionId: upload.currentVersionId,
+    phase: upload.phase,
+    complete: true,
+    isCurrent: upload.isCurrent,
+    hasConflict: upload.hasConflict,
+    savedAt: upload.createdAt,
+    expiresAt: upload.expiresAt,
+    verifiedAt: upload.createdAt,
+    inputSha256: digest,
+    manifestSha256: digest,
+    fileCount: upload.files.length,
+    totalBytes: upload.files.reduce((total, file) => total + file.sizeBytes, 0),
+    files: upload.files.map((file) => ({
+      index: file.index,
+      path: file.path,
+      kind: file.kind,
+      sha256: file.sha256,
+      sizeBytes: file.sizeBytes,
+      partCount: file.partCount,
+      completeParts: file.partCount,
+      complete: file.uploadedParts.length === file.partCount,
+    })),
+    conflicts: [],
+    cleanup: {
+      eligible: upload.phase === 'Uploaded' && !upload.hasConflict,
+      state: upload.phase === 'Uploaded' && !upload.hasConflict ? 'cleanable' : 'conflict-unresolved',
+      retainReasons: upload.phase === 'Uploaded' && !upload.hasConflict ? [] : ['conflict-unresolved'],
+    },
+  }
+}
+
 async function handleApi(route, server, identity) {
   const request = route.request()
   const url = new URL(request.url())
@@ -328,6 +365,16 @@ async function handleApi(route, server, identity) {
   if (completeMatch && method === 'POST') {
     const upload = completeUpload(server, decodeURIComponent(completeMatch[1]))
     return route.fulfill(upload ? envelope(upload) : apiFailure(404, '合成上传版本不存在'))
+  }
+
+  const receiptMatch = pathname.match(/^\/api\/v1\/native-notes\/versions\/([^/]+)\/receipt$/)
+  if (receiptMatch && method === 'GET') {
+    const versionId = decodeURIComponent(receiptMatch[1])
+    const material = server.materials.get(versionId) ??
+      [...server.pending.values()].find((item) => item.upload.versionId === versionId)
+    return route.fulfill(material
+      ? envelope(receiptFor(material.upload))
+      : apiFailure(404, '合成材料版本不存在'))
   }
 
   const promoteMatch = pathname.match(/^\/api\/v1\/native-notes\/versions\/([^/]+)\/promote$/)
@@ -536,7 +583,6 @@ try {
     await waitDraft(page, key, title)
 
     server.failNextClone = true
-    await page.getByLabel('确认保存到当前服务器').check()
     await page.getByRole('button', { name: '保存笔记' }).first().click()
     await page.getByRole('button', { name: '重试同一提交' }).waitFor({ timeout: 15_000 })
     assert(await page.getByText(/合成上传中断/).count() > 0, '上传失败提示缺失')
@@ -606,7 +652,6 @@ try {
     await page.waitForTimeout(700)
     assert((await readDraft(page, key))?.includes('旧版本本机草稿'), '编辑覆盖了旧版本草稿槽')
 
-    await page.getByLabel('确认保存到当前服务器').check()
     await page.getByRole('button', { name: '保存笔记' }).first().click()
     await page.getByText(/固定材料版本已保存/).waitFor({ timeout: 15_000 })
     await page.waitForTimeout(1_500)

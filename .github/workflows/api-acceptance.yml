@@ -100,6 +100,8 @@ jobs:
           export PIM_OPS_RO_CONNECTION="$PIM_TEST_CONN"
           export ASPNETCORE_ENVIRONMENT=Test
           export ASPNETCORE_URLS=http://127.0.0.1:5999
+          export NativeNotes__StorageRoot="$RUNNER_TEMP/native-notes"
+          export ManagedStorage__Root="$RUNNER_TEMP/native-notes/binary"
 
           nohup dotnet run --project src/Pim.Api --no-launch-profile --no-restore \
             > "$RUNNER_TEMP/api.log" 2>&1 &
@@ -196,6 +198,7 @@ jobs:
       PIM_TEST_CONN: "Host=127.0.0.1;Port=5432;Database=pim_ci;Username=pim_ci;Password=pim_ci_temporary"
       PIM_OPS_KEY: acceptance-temporary-ops-key
       API_BASE: http://127.0.0.1:5999
+      PIM_API_TARGET: http://127.0.0.1:5999
       FAKE_AI_PORT: '55999'
 
     steps:
@@ -247,6 +250,8 @@ jobs:
           export PIM_OPS_RO_CONNECTION="$PIM_TEST_CONN"
           export ASPNETCORE_ENVIRONMENT=Test
           export ASPNETCORE_URLS=http://127.0.0.1:5999
+          export NativeNotes__StorageRoot="$RUNNER_TEMP/native-notes"
+          export ManagedStorage__Root="$RUNNER_TEMP/native-notes/binary"
 
           nohup dotnet run --project src/Pim.Api --no-launch-profile --no-restore \
             > "$RUNNER_TEMP/api.log" 2>&1 &
@@ -284,6 +289,10 @@ jobs:
         run: |
           npm ci
           npm run build
+
+      - name: 安装 Playwright Chromium
+        working-directory: web/client-web
+        run: npx playwright install --with-deps chromium
 
       - name: 起 preview 并做冒烟检查
         run: |
@@ -347,6 +356,14 @@ jobs:
           if [ "$FAIL" = "1" ]; then echo "::error::冒烟检查有失败项"; exit 1; fi
           echo "四服务共存冒烟检查全部通过"
 
+      - name: 真实浏览器在线笔记验收
+        working-directory: web/client-web
+        env:
+          PIM_WEB_BASE: http://127.0.0.1:4173
+          PIM_QA_API_BASE: ${{ env.API_BASE }}
+          PIM_EVIDENCE_DIR: ${{ runner.temp }}/web-online-note-evidence
+        run: node scripts/qa-online-note-save.mjs
+
       - name: 停止服务
         if: always()
         run: |
@@ -368,6 +385,7 @@ jobs:
             ${{ runner.temp }}/api.log
             ${{ runner.temp }}/fake-ai.log
             ${{ runner.temp }}/preview.log
+            ${{ runner.temp }}/web-online-note-evidence
           retention-days: 14
           if-no-files-found: warn
 

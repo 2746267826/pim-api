@@ -6,10 +6,12 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Pim.Core.Common;
 using Pim.Core.Modules;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Notes;
+using Pim.Infrastructure.Storage;
 using Pim.UnitTests.Api;
 using Swashbuckle.AspNetCore.Swagger;
 using Xunit;
@@ -255,6 +257,423 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
     }
 
     [Fact]
+    public async Task CompleteReceiptKeepsConflictVersionsReadableAndOnlyAllowsCleanupAfterResolution()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
+            "notes-receipt-" + Guid.NewGuid().ToString("N"));
+        var other = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
+            "notes-receipt-other-" + Guid.NewGuid().ToString("N"));
+        using var firstSession = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        using var secondSession = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        using var otherSession = AuthRegistrationTestHost.Authed(_factory, other.AccessToken);
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+
+        var baseVersion = NoteMaterialUploadStoreTests.Fixture.Create();
+        await UploadAndCompleteAsync(store, owner.UserId, baseVersion);
+        var earlier = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteId: baseVersion.Request.NoteId, baseId: baseVersion.Request.VersionId);
+        await UploadAndCompleteAsync(store, owner.UserId, earlier);
+        var candidate = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteId: baseVersion.Request.NoteId, baseId: baseVersion.Request.VersionId);
+        await UploadAndCompleteAsync(store, owner.UserId, candidate);
+
+        var candidateVersion = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialVersionDto>>(
+            $"{Root}/versions/{candidate.Request.VersionId}");
+        Assert.Equal("Conflict", candidateVersion!.Data!.Upload.Phase);
+        Assert.Equal(earlier.Request.VersionId, candidateVersion.Data.Upload.CurrentVersionId);
+        var earlierVersion = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialVersionDto>>(
+            $"{Root}/versions/{earlier.Request.VersionId}");
+        Assert.Equal(earlier.Request.InputJson, earlierVersion!.Data!.InputJson);
+        Assert.Equal(candidate.Request.ManifestJson, candidateVersion.Data.ManifestJson);
+
+        var earlierReceipt = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{earlier.Request.VersionId}/receipt");
+        Assert.True(earlierReceipt!.Data!.Complete);
+        Assert.Equal("Uploaded", earlierReceipt.Data.Phase);
+        Assert.Equal(earlier.Request.VersionId, earlierReceipt.Data.CurrentVersionId);
+        Assert.True(earlierReceipt.Data.Cleanup.Eligible);
+        Assert.Equal("cleanable", earlierReceipt.Data.Cleanup.State);
+        Assert.Empty(earlierReceipt.Data.Cleanup.RetainReasons);
+        var conflict = Assert.Single(earlierReceipt.Data.Conflicts);
+        Assert.Equal(candidate.Request.VersionId, conflict.VersionId);
+        Assert.True(conflict.Readable);
+        Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(candidate.Request.InputJson))).ToLowerInvariant(),
+            conflict.InputSha256);
+        Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(candidate.Request.ManifestJson))).ToLowerInvariant(),
+            conflict.ManifestSha256);
+        using (var earlierBundle = await firstSession.GetAsync(
+                   $"{Root}/versions/{earlier.Request.VersionId}/bundle"))
+        {
+            Assert.Equal(HttpStatusCode.OK, earlierBundle.StatusCode);
+            await AssertBundleMatchesAsync(earlierBundle, earlierVersion.Data);
+        }
+
+        var conflictReceipt = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{candidate.Request.VersionId}/receipt");
+        Assert.True(conflictReceipt!.Data!.Complete);
+        Assert.Equal("Conflict", conflictReceipt.Data.Phase);
+        Assert.False(conflictReceipt.Data.IsCurrent);
+        Assert.False(conflictReceipt.Data.Cleanup.Eligible);
+        Assert.Equal("conflict-unresolved", conflictReceipt.Data.Cleanup.State);
+        Assert.Contains("conflict-unresolved", conflictReceipt.Data.Cleanup.RetainReasons);
+        Assert.Equal(baseVersion.Request.VersionId, conflictReceipt.Data.BaseVersionId);
+        Assert.Equal(earlier.Request.VersionId, conflictReceipt.Data.CurrentVersionId);
+        Assert.Empty(conflictReceipt.Data.Conflicts);
+        Assert.All(conflictReceipt.Data.Files, file => Assert.True(file.Complete));
+        Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(candidate.Request.InputJson))).ToLowerInvariant(),
+            conflictReceipt.Data.InputSha256);
+        Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(candidate.Request.ManifestJson))).ToLowerInvariant(),
+            conflictReceipt.Data.ManifestSha256);
+        Assert.Equal(candidate.Content.Sum(bytes => (long)bytes.Length), conflictReceipt.Data.TotalBytes);
+        var repeated = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{candidate.Request.VersionId}/receipt");
+        Assert.Equal(conflictReceipt.Data.InputSha256, repeated!.Data!.InputSha256);
+        Assert.Equal(conflictReceipt.Data.ManifestSha256, repeated.Data.ManifestSha256);
+        Assert.Equal(conflictReceipt.Data.Cleanup.Eligible, repeated.Data.Cleanup.Eligible);
+        Assert.Equal(conflictReceipt.Data.Cleanup.State, repeated.Data.Cleanup.State);
+        Assert.Equal(conflictReceipt.Data.Cleanup.RetainReasons, repeated.Data.Cleanup.RetainReasons);
+
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await otherSession.GetAsync($"{Root}/versions/{candidate.Request.VersionId}/receipt")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await otherSession.GetAsync($"{Root}/versions/{candidate.Request.VersionId}")).StatusCode);
+        using var bundle = await firstSession.GetAsync(
+            $"{Root}/versions/{candidate.Request.VersionId}/bundle");
+        Assert.Equal(HttpStatusCode.OK, bundle.StatusCode);
+        Assert.Equal("application/zip", bundle.Content.Headers.ContentType!.MediaType);
+        await AssertBundleMatchesAsync(bundle, candidateVersion.Data);
+
+        var promoted = await secondSession.PostAsJsonAsync(
+            $"{Root}/versions/{candidate.Request.VersionId}/promote",
+            new PromoteNoteMaterialVersionRequest(earlier.Request.VersionId));
+        Assert.Equal(HttpStatusCode.OK, promoted.StatusCode);
+        Assert.Equal("Uploaded",
+            (await promoted.Content.ReadFromJsonAsync<ApiResponse<NoteMaterialUploadDto>>())!.Data!.Phase);
+
+        var resolved = await secondSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{candidate.Request.VersionId}/receipt");
+        Assert.True(resolved!.Data!.Complete);
+        Assert.Equal("Uploaded", resolved.Data.Phase);
+        Assert.True(resolved.Data.IsCurrent);
+        Assert.True(resolved.Data.Cleanup.Eligible);
+        Assert.Empty(resolved.Data.Conflicts);
+        var earlierAfterResolution = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{earlier.Request.VersionId}/receipt");
+        Assert.True(earlierAfterResolution!.Data!.Complete);
+        Assert.Equal("Uploaded", earlierAfterResolution.Data.Phase);
+        Assert.False(earlierAfterResolution.Data.IsCurrent);
+        Assert.True(earlierAfterResolution.Data.Cleanup.Eligible);
+
+        // A later legal save based on the promoted candidate must leave that candidate recoverable
+        // as a historical Uploaded version, still addressable by the exact versionId.
+        var followUp = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteId: candidate.Request.NoteId, baseId: candidate.Request.VersionId);
+        await UploadAndCompleteAsync(store, owner.UserId, followUp);
+        var historical = await secondSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{candidate.Request.VersionId}/receipt");
+        Assert.True(historical!.Data!.Complete);
+        Assert.Equal("Uploaded", historical.Data.Phase);
+        Assert.False(historical.Data.IsCurrent);
+        Assert.Equal(followUp.Request.VersionId, historical.Data.CurrentVersionId);
+        Assert.True(historical.Data.Cleanup.Eligible);
+        Assert.Empty(historical.Data.Conflicts);
+        using var historicalBundle = await firstSession.GetAsync(
+            $"{Root}/versions/{candidate.Request.VersionId}/bundle");
+        Assert.Equal(HttpStatusCode.OK, historicalBundle.StatusCode);
+        var historicalVersion = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialVersionDto>>(
+            $"{Root}/versions/{candidate.Request.VersionId}");
+        await AssertBundleMatchesAsync(historicalBundle, historicalVersion!.Data!);
+    }
+
+    [Fact]
+    public async Task ResolvingOneCandidateKeepsOtherCandidatesAndTheirBundlesRecoverable()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
+            "notes-receipt-multi-" + Guid.NewGuid().ToString("N"));
+        using var firstSession = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        using var secondSession = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+
+        var baseVersion = NoteMaterialUploadStoreTests.Fixture.Create();
+        var newer = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteId: baseVersion.Request.NoteId, baseId: baseVersion.Request.VersionId);
+        var firstCandidate = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteId: baseVersion.Request.NoteId, baseId: baseVersion.Request.VersionId);
+        var secondCandidate = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteId: baseVersion.Request.NoteId, baseId: baseVersion.Request.VersionId);
+        foreach (var fixture in new[] { baseVersion, newer, firstCandidate, secondCandidate })
+            await UploadAndCompleteAsync(store, owner.UserId, fixture);
+
+        var firstReceipt = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{firstCandidate.Request.VersionId}/receipt");
+        var secondReceipt = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{secondCandidate.Request.VersionId}/receipt");
+        Assert.Equal("Conflict", firstReceipt!.Data!.Phase);
+        Assert.Equal(secondCandidate.Request.VersionId,
+            Assert.Single(firstReceipt.Data.Conflicts).VersionId);
+        Assert.Equal("Conflict", secondReceipt!.Data!.Phase);
+        Assert.Equal(firstCandidate.Request.VersionId,
+            Assert.Single(secondReceipt.Data.Conflicts).VersionId);
+        Assert.Equal(newer.Request.VersionId, firstReceipt.Data.CurrentVersionId);
+
+        var promoted = await secondSession.PostAsJsonAsync(
+            $"{Root}/versions/{firstCandidate.Request.VersionId}/promote",
+            new PromoteNoteMaterialVersionRequest(newer.Request.VersionId));
+        Assert.Equal(HttpStatusCode.OK, promoted.StatusCode);
+
+        var firstAfter = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{firstCandidate.Request.VersionId}/receipt");
+        Assert.Equal("Uploaded", firstAfter!.Data!.Phase);
+        Assert.True(firstAfter.Data.IsCurrent);
+        Assert.True(firstAfter.Data.Cleanup.Eligible);
+        var remainingConflict = Assert.Single(firstAfter.Data.Conflicts);
+        Assert.Equal(secondCandidate.Request.VersionId, remainingConflict.VersionId);
+        Assert.True(remainingConflict.Readable);
+
+        var secondAfter = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{secondCandidate.Request.VersionId}/receipt");
+        Assert.Equal("Conflict", secondAfter!.Data!.Phase);
+        Assert.False(secondAfter.Data.IsCurrent);
+        Assert.False(secondAfter.Data.Cleanup.Eligible);
+        Assert.Equal("conflict-unresolved", secondAfter.Data.Cleanup.State);
+        Assert.Equal(firstCandidate.Request.VersionId, secondAfter.Data.CurrentVersionId);
+        Assert.Empty(secondAfter.Data.Conflicts);
+        using var secondBundle = await firstSession.GetAsync(
+            $"{Root}/versions/{secondCandidate.Request.VersionId}/bundle");
+        Assert.Equal(HttpStatusCode.OK, secondBundle.StatusCode);
+        var secondVersion = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialVersionDto>>(
+            $"{Root}/versions/{secondCandidate.Request.VersionId}");
+        await AssertBundleMatchesAsync(secondBundle, secondVersion!.Data!);
+    }
+
+    [Fact]
+    public async Task ConflictReceiptsTrackEachVersionBundleAndKeepCleanupBlocked()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
+            "notes-receipt-damaged-" + Guid.NewGuid().ToString("N"));
+        using var firstSession = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        var binaries = _factory.Services.GetRequiredService<ManagedBinaryStore>();
+
+        var baseVersion = NoteMaterialUploadStoreTests.Fixture.Create();
+        await UploadAndCompleteAsync(store, owner.UserId, baseVersion);
+        var current = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteId: baseVersion.Request.NoteId, baseId: baseVersion.Request.VersionId);
+        var missingCandidate = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteId: baseVersion.Request.NoteId, baseId: baseVersion.Request.VersionId);
+        var corruptCandidate = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteId: baseVersion.Request.NoteId, baseId: baseVersion.Request.VersionId);
+        await UploadAndCompleteAsync(store, owner.UserId, current);
+        await UploadAndCompleteAsync(store, owner.UserId, missingCandidate);
+        await UploadAndCompleteAsync(store, owner.UserId, corruptCandidate);
+
+        var currentReceipt = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{current.Request.VersionId}/receipt");
+        Assert.True(currentReceipt!.Data!.Complete);
+        Assert.Equal(current.Request.VersionId, currentReceipt.Data.VersionId);
+        Assert.Equal(baseVersion.Request.VersionId, currentReceipt.Data.BaseVersionId);
+        Assert.Equal(current.Request.VersionId, currentReceipt.Data.CurrentVersionId);
+        Assert.True(currentReceipt.Data.Cleanup.Eligible);
+        Assert.Equal(2, currentReceipt.Data.Conflicts.Count);
+        Assert.All(currentReceipt.Data.Conflicts, conflict =>
+        {
+            Assert.Equal(baseVersion.Request.VersionId, conflict.BaseVersionId);
+            Assert.True(conflict.Readable);
+            Assert.NotEmpty(conflict.Files);
+            Assert.All(conflict.Files, file => Assert.True(file.Complete));
+        });
+
+        var missingReceipt = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{missingCandidate.Request.VersionId}/receipt");
+        Assert.True(missingReceipt!.Data!.Complete);
+        Assert.Equal("Conflict", missingReceipt.Data.Phase);
+        Assert.False(missingReceipt.Data.Cleanup.Eligible);
+        Assert.Equal("conflict-unresolved", missingReceipt.Data.Cleanup.State);
+        Assert.Equal(baseVersion.Request.VersionId, missingReceipt.Data.BaseVersionId);
+        Assert.Equal(current.Request.VersionId, missingReceipt.Data.CurrentVersionId);
+        Assert.All(missingReceipt.Data.Files, file => Assert.True(file.Complete));
+        var corruptAsSibling = Assert.Single(missingReceipt.Data.Conflicts);
+        Assert.Equal(corruptCandidate.Request.VersionId, corruptAsSibling.VersionId);
+        Assert.Equal(baseVersion.Request.VersionId, corruptAsSibling.BaseVersionId);
+        Assert.True(corruptAsSibling.Readable);
+        Assert.All(corruptAsSibling.Files, file => Assert.True(file.Complete));
+
+        var corruptReceipt = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{corruptCandidate.Request.VersionId}/receipt");
+        Assert.True(corruptReceipt!.Data!.Complete);
+        Assert.Equal("Conflict", corruptReceipt.Data.Phase);
+        Assert.False(corruptReceipt.Data.Cleanup.Eligible);
+        Assert.Equal(baseVersion.Request.VersionId, corruptReceipt.Data.BaseVersionId);
+        Assert.Equal(current.Request.VersionId, corruptReceipt.Data.CurrentVersionId);
+        var missingAsSibling = Assert.Single(corruptReceipt.Data.Conflicts);
+        Assert.Equal(missingCandidate.Request.VersionId, missingAsSibling.VersionId);
+        Assert.True(missingAsSibling.Readable);
+
+        foreach (var fixture in new[] { baseVersion, current, missingCandidate, corruptCandidate })
+        {
+            var version = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialVersionDto>>(
+                $"{Root}/versions/{fixture.Request.VersionId}");
+            using var bundle = await firstSession.GetAsync(
+                $"{Root}/versions/{fixture.Request.VersionId}/bundle");
+            Assert.Equal(HttpStatusCode.OK, bundle.StatusCode);
+            await AssertBundleMatchesAsync(bundle, version!.Data!);
+        }
+
+        var partKey = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes("0/0"))).ToLowerInvariant();
+        var missingPart = binaries.ObjectPath(owner.UserId, ManagedBinaryStore.NoteParts,
+            missingCandidate.Request.VersionId, partKey);
+        var corruptPart = binaries.ObjectPath(owner.UserId, ManagedBinaryStore.NoteParts,
+            corruptCandidate.Request.VersionId, partKey);
+        Assert.True(File.Exists(missingPart));
+        Assert.True(File.Exists(corruptPart));
+        File.Delete(missingPart);
+        var corrupted = await File.ReadAllBytesAsync(corruptPart);
+        var originalLength = corrupted.Length;
+        corrupted[0] ^= 1;
+        await File.WriteAllBytesAsync(corruptPart, corrupted);
+        Assert.Equal(originalLength, new FileInfo(corruptPart).Length);
+
+        var missingDamaged = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{missingCandidate.Request.VersionId}/receipt");
+        Assert.False(missingDamaged!.Data!.Complete);
+        Assert.Equal("Conflict", missingDamaged.Data.Phase);
+        Assert.False(missingDamaged.Data.Cleanup.Eligible);
+        Assert.Equal(baseVersion.Request.VersionId, missingDamaged.Data.BaseVersionId);
+        Assert.Equal(current.Request.VersionId, missingDamaged.Data.CurrentVersionId);
+        Assert.Contains(missingDamaged.Data.Files, file => !file.Complete && file.CompleteParts < file.PartCount);
+        var corruptDamagedSibling = Assert.Single(missingDamaged.Data.Conflicts);
+        Assert.Equal(corruptCandidate.Request.VersionId, corruptDamagedSibling.VersionId);
+        Assert.False(corruptDamagedSibling.Readable);
+        Assert.Contains(corruptDamagedSibling.Files, file => !file.Complete);
+
+        var corruptDamaged = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{corruptCandidate.Request.VersionId}/receipt");
+        Assert.False(corruptDamaged!.Data!.Complete);
+        Assert.False(corruptDamaged.Data.Cleanup.Eligible);
+        Assert.Equal(baseVersion.Request.VersionId, corruptDamaged.Data.BaseVersionId);
+        Assert.Equal(current.Request.VersionId, corruptDamaged.Data.CurrentVersionId);
+        Assert.Contains(corruptDamaged.Data.Files, file =>
+            !file.Complete && file.CompleteParts == file.PartCount);
+        var missingDamagedSibling = Assert.Single(corruptDamaged.Data.Conflicts);
+        Assert.Equal(missingCandidate.Request.VersionId, missingDamagedSibling.VersionId);
+        Assert.False(missingDamagedSibling.Readable);
+        Assert.Contains(missingDamagedSibling.Files, file => !file.Complete);
+
+        var currentAfter = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{current.Request.VersionId}/receipt");
+        Assert.True(currentAfter!.Data!.Complete);
+        Assert.Equal("Uploaded", currentAfter.Data.Phase);
+        Assert.All(currentAfter.Data.Conflicts, conflict => Assert.False(conflict.Readable));
+
+        using var missingBundle = await firstSession.GetAsync(
+            $"{Root}/versions/{missingCandidate.Request.VersionId}/bundle");
+        Assert.Equal(HttpStatusCode.Conflict, missingBundle.StatusCode);
+        Assert.Equal(40901, (await missingBundle.Content.ReadFromJsonAsync<ApiResponse<string>>())!.Code);
+        using var corruptBundle = await firstSession.GetAsync(
+            $"{Root}/versions/{corruptCandidate.Request.VersionId}/bundle");
+        Assert.Equal(HttpStatusCode.BadRequest, corruptBundle.StatusCode);
+        Assert.Equal(40001, (await corruptBundle.Content.ReadFromJsonAsync<ApiResponse<string>>())!.Code);
+        var currentVersion = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialVersionDto>>(
+            $"{Root}/versions/{current.Request.VersionId}");
+        using var stillCurrent = await firstSession.GetAsync(
+            $"{Root}/versions/{current.Request.VersionId}/bundle");
+        Assert.Equal(HttpStatusCode.OK, stillCurrent.StatusCode);
+        await AssertBundleMatchesAsync(stillCurrent, currentVersion!.Data!);
+        AssertNoTemporaryBundleArtifacts();
+    }
+
+    [Fact]
+    public async Task CompleteConflictCandidateReceiptDoesNotHideDamagedUploadedCurrent()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
+            "notes-receipt-damaged-current-" + Guid.NewGuid().ToString("N"));
+        using var firstSession = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        var binaries = _factory.Services.GetRequiredService<ManagedBinaryStore>();
+
+        var baseVersion = NoteMaterialUploadStoreTests.Fixture.Create();
+        var current = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteId: baseVersion.Request.NoteId, baseId: baseVersion.Request.VersionId);
+        var candidate = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteId: baseVersion.Request.NoteId, baseId: baseVersion.Request.VersionId);
+        foreach (var fixture in new[] { baseVersion, current, candidate })
+            await UploadAndCompleteAsync(store, owner.UserId, fixture);
+
+        var partKey = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes("0/0"))).ToLowerInvariant();
+        var currentPart = binaries.ObjectPath(owner.UserId, ManagedBinaryStore.NoteParts,
+            current.Request.VersionId, partKey);
+        Assert.True(File.Exists(currentPart));
+        var corrupted = await File.ReadAllBytesAsync(currentPart);
+        var originalLength = corrupted.Length;
+        corrupted[0] ^= 1;
+        await File.WriteAllBytesAsync(currentPart, corrupted);
+        Assert.Equal(originalLength, new FileInfo(currentPart).Length);
+
+        var candidateReceipt = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{candidate.Request.VersionId}/receipt");
+        Assert.True(candidateReceipt!.Data!.Complete);
+        Assert.Equal("Conflict", candidateReceipt.Data.Phase);
+        Assert.Equal(current.Request.VersionId, candidateReceipt.Data.CurrentVersionId);
+        Assert.All(candidateReceipt.Data.Files, file => Assert.True(file.Complete));
+        Assert.False(candidateReceipt.Data.Cleanup.Eligible);
+        Assert.Equal("conflict-unresolved", candidateReceipt.Data.Cleanup.State);
+
+        var currentReceipt = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{current.Request.VersionId}/receipt");
+        Assert.False(currentReceipt!.Data!.Complete);
+        Assert.Equal("Uploaded", currentReceipt.Data.Phase);
+        Assert.True(currentReceipt.Data.IsCurrent);
+        Assert.Equal(current.Request.VersionId, currentReceipt.Data.CurrentVersionId);
+        Assert.False(currentReceipt.Data.Cleanup.Eligible);
+        Assert.NotEqual("cleanable", currentReceipt.Data.Cleanup.State);
+        Assert.Contains(currentReceipt.Data.Files, file =>
+            !file.Complete && file.CompleteParts == file.PartCount);
+        var readableCandidate = Assert.Single(currentReceipt.Data.Conflicts);
+        Assert.Equal(candidate.Request.VersionId, readableCandidate.VersionId);
+        Assert.True(readableCandidate.Readable);
+        Assert.All(readableCandidate.Files, file => Assert.True(file.Complete));
+
+        using var damagedCurrentBundle = await firstSession.GetAsync(
+            $"{Root}/versions/{current.Request.VersionId}/bundle");
+        Assert.Equal(HttpStatusCode.BadRequest, damagedCurrentBundle.StatusCode);
+        Assert.Equal(40001,
+            (await damagedCurrentBundle.Content.ReadFromJsonAsync<ApiResponse<string>>())!.Code);
+        var candidateVersion = await firstSession.GetFromJsonAsync<ApiResponse<NoteMaterialVersionDto>>(
+            $"{Root}/versions/{candidate.Request.VersionId}");
+        using var candidateBundle = await firstSession.GetAsync(
+            $"{Root}/versions/{candidate.Request.VersionId}/bundle");
+        Assert.Equal(HttpStatusCode.OK, candidateBundle.StatusCode);
+        await AssertBundleMatchesAsync(candidateBundle, candidateVersion!.Data!);
+        AssertNoTemporaryBundleArtifacts();
+    }
+
+    [Fact]
+    public async Task ReceiptDoesNotClaimCompletenessWhilePartsAreStillMissing()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
+            "notes-receipt-incomplete-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create();
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await store.BeginAsync(owner.UserId, fixture.Request);
+
+        var receipt = await client.GetFromJsonAsync<ApiResponse<NoteMaterialReceiptDto>>(
+            $"{Root}/versions/{fixture.Request.VersionId}/receipt");
+        Assert.False(receipt!.Data!.Complete);
+        Assert.Equal("Uploading", receipt.Data.Phase);
+        Assert.False(receipt.Data.Cleanup.Eligible);
+        Assert.Equal("upload-incomplete", receipt.Data.Cleanup.State);
+        Assert.Contains("upload-incomplete", receipt.Data.Cleanup.RetainReasons);
+        Assert.All(receipt.Data.Files, file => Assert.False(file.Complete));
+    }
+
+    [Fact]
     public async Task ActualMiddlewareReportsConsentIntegrityAndIncompleteUploadErrors()
     {
         var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "notes-errors");
@@ -408,6 +827,8 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         Assert.True(headers.TryGetProperty("X-Content-Type-Options", out _));
         Assert.True(paths.TryGetProperty(Root + "/versions/{versionId}/complete", out _));
         Assert.True(paths.TryGetProperty(Root + "/versions/{versionId}/promote", out _));
+        Assert.True(paths.TryGetProperty(Root + "/versions/{versionId}/receipt", out var receipt));
+        Assert.True(receipt.TryGetProperty("get", out _));
         Assert.True(paths.TryGetProperty(Root, out var discovery));
         Assert.True(discovery.TryGetProperty("get", out _));
         Assert.True(paths.TryGetProperty(Root + "/{noteId}/current", out _));
@@ -419,8 +840,20 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         Assert.True(bundleContent.TryGetProperty("application/zip", out var zipContent), bundleResponse.GetRawText());
         Assert.Equal("string", zipContent.GetProperty("schema").GetProperty("type").GetString());
         Assert.Equal("binary", zipContent.GetProperty("schema").GetProperty("format").GetString());
+        var bundleResponses = bundleGet.GetProperty("responses");
+        var corruptBundle = bundleResponses.GetProperty("400");
+        Assert.True(corruptBundle.GetProperty("content").TryGetProperty("application/json", out var corruptBundleJson),
+            corruptBundle.GetRawText());
+        Assert.Equal("#/components/schemas/StringApiResponse",
+            corruptBundleJson.GetProperty("schema").GetProperty("$ref").GetString());
+        var incompleteBundle = bundleResponses.GetProperty("409");
+        Assert.True(incompleteBundle.GetProperty("content").TryGetProperty("application/json", out var incompleteBundleJson),
+            incompleteBundle.GetRawText());
+        Assert.Equal("#/components/schemas/StringApiResponse",
+            incompleteBundleJson.GetProperty("schema").GetProperty("$ref").GetString());
         Assert.False(paths.TryGetProperty(Root + "/{noteId}", out _));
         Assert.True(document.RootElement.GetProperty("components").GetProperty("schemas").TryGetProperty("BeginNoteMaterialUploadRequest", out _));
+        Assert.True(document.RootElement.GetProperty("components").GetProperty("schemas").TryGetProperty("NoteMaterialReceiptDto", out _));
         _ = _factory.Services.GetRequiredService<ISwaggerProvider>();
     }
 
@@ -512,11 +945,59 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         if (Directory.Exists(_storage)) Directory.Delete(_storage, recursive: true);
     }
 
+    private static async Task UploadAndCompleteAsync(NoteMaterialUploadStore store, Guid userId,
+        NoteMaterialUploadStoreTests.Fixture fixture)
+    {
+        await store.BeginAsync(userId, fixture.Request);
+        for (var file = 0; file < fixture.Content.Count; file++)
+        {
+            var bytes = fixture.Content[file];
+            for (var offset = 0; offset < bytes.Length; offset += NoteMaterialUploadOptions.PartSizeBytes)
+            {
+                var chunk = bytes.AsSpan(offset,
+                    Math.Min(NoteMaterialUploadOptions.PartSizeBytes, bytes.Length - offset)).ToArray();
+                var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(chunk))
+                    .ToLowerInvariant();
+                await store.UploadPartAsync(userId, fixture.Request.VersionId, file,
+                    offset / NoteMaterialUploadOptions.PartSizeBytes, hash, new MemoryStream(chunk));
+            }
+        }
+        await store.CompleteAsync(userId, fixture.Request.VersionId);
+    }
+
+    private void AssertNoTemporaryBundleArtifacts()
+    {
+        var root = _factory.Services.GetRequiredService<IOptions<NoteMaterialUploadOptions>>()
+            .Value.StorageRoot;
+        Assert.Empty(Directory.EnumerateFiles(root, "*.tmp", SearchOption.AllDirectories));
+    }
+
     private static async Task<string> ReadEntryAsync(ZipArchiveEntry entry)
     {
         await using var stream = entry.Open();
         using var reader = new StreamReader(stream);
         return await reader.ReadToEndAsync();
+    }
+
+    private static async Task AssertBundleMatchesAsync(HttpResponseMessage response,
+        NoteMaterialVersionDto version)
+    {
+        await using var stream = await response.Content.ReadAsStreamAsync();
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
+        Assert.Equal(version.InputJson,
+            await ReadEntryAsync(archive.GetEntry("material-version.json")!));
+        Assert.Equal(version.ManifestJson,
+            await ReadEntryAsync(archive.GetEntry("materials.json")!));
+        foreach (var file in version.Upload.Files)
+        {
+            var entry = archive.GetEntry(file.Path);
+            Assert.NotNull(entry);
+            var bytes = await ReadEntryBytesAsync(entry!);
+            Assert.Equal(file.SizeBytes, bytes.Length);
+            Assert.Equal(file.Sha256,
+                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))
+                    .ToLowerInvariant());
+        }
     }
 
     private static async Task<byte[]> ReadEntryBytesAsync(ZipArchiveEntry entry)
