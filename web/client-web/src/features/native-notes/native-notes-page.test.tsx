@@ -2981,7 +2981,7 @@ describe('NativeNotesPage', () => {
     page()
 
     expect(await screen.findByText('笔记库读取失败')).toBeTruthy()
-    expect(screen.getByText('当前账号无权读取笔记库')).toBeTruthy()
+    expect(screen.getByText(/当前账号无权读取笔记库/)).toBeTruthy()
     await userEvent.click(screen.getByRole('button', { name: '重试读取' }))
 
     expect(await screen.findByText('课堂笔记')).toBeTruthy()

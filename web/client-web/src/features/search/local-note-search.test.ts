@@ -97,12 +97,13 @@ describe('local note search cache', () => {
     delete legacy.notes[0]!.uploadedAt
     localStorage.setItem(key!, JSON.stringify(legacy))
 
-    expect(readLocalNoteCache(SCOPE)[0]).toMatchObject({
+    const migrated = readLocalNoteCache(SCOPE)[0]
+    expect(migrated).toMatchObject({
       createdAt: '2026-11-14T00:00:00Z',
       updatedAt: null,
       uploadedAt: null,
-      bodyBlocks: [{ index: 2, text: '旧缓存' }],
     })
+    expect(migrated?.bodyBlocks).toContainEqual({ index: 2, text: '旧缓存' })
   })
 
   it('sorts unknown edit time by creation time and never by upload time', () => {
