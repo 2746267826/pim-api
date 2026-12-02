@@ -998,9 +998,10 @@ function LoadedEditor({
       rememberCandidate(batch.versionId, candidateInputSha256)
       // Persist the frozen candidate identity and its draft before the first begin/clone request.
       // A pagehide during the in-flight save cannot write while saveInFlightRef is set, so this
-      // forced write is the durable binding that a reopened page will verify.
-      if (persistDraftRef.current({ title, blocks, baseVersionId }, true) === 'failed') {
-        throw new Error('冻结候选身份未能写入本机草稿，本次未开始上传；本页内容仍在，可修改本机存储后重试')
+      // forced write is the durable binding that a reopened page will verify. Any skipped or
+      // failed write means the candidate identity is not durable, so no begin/clone may start.
+      if (persistDraftRef.current({ title, blocks, baseVersionId }, true) !== 'saved') {
+        throw new Error('冻结候选未落盘，尚未开始上传；本页内容仍在，请处理本机草稿存储后重试')
       }
       const upload = await uploadMaterialBundle(
         batch,

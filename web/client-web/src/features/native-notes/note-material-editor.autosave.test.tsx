@@ -321,6 +321,7 @@ function renderEditor(
   api: ReturnType<typeof createApi>,
   onSaved = vi.fn(),
   serverVersion = versionId,
+  autoSave = true,
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
   render(
@@ -329,7 +330,7 @@ function renderEditor(
         ownerId={ownerId}
         serverBinding={serverBinding}
         api={api as unknown as NativeNotesClient}
-        autoSave
+        autoSave={autoSave}
         autoSaveDelayMs={20}
         showVersionDetails={false}
         versionId={serverVersion}
@@ -650,6 +651,39 @@ describe('native note online save', () => {
       candidateInputSha256: inputSha256,
       title: '上传前先绑定候选',
     })
+  })
+
+  it('冻结候选写入被阻止时在首个上传请求前中止并保留本机草稿', async () => {
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    const seeded = saveNoteDraft(draftScope, {
+      title: '课堂笔记',
+      blocks: [{ kind: 'markdown', id: blockId, text: '服务器正文' }],
+      baseVersionId: versionId,
+    })
+    expect(seeded.ok).toBe(true)
+    if (!seeded.ok) return
+    const api = createApi('Uploaded')
+    const onSaved = renderEditor(api, vi.fn(), versionId, false)
+    const title = await screen.findByLabelText('笔记标题')
+
+    const otherTab = saveNoteDraft(draftScope, {
+      title: '另一标签页更新',
+      blocks: [{ kind: 'markdown', id: blockId, text: '另一标签页更新' }],
+      baseVersionId: versionId,
+    }, seeded.draft.localRevision)
+    expect(otherTab.ok).toBe(true)
+    await new Promise((resolve) => window.setTimeout(resolve, 700))
+
+    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
+    expect(await screen.findByText(/冻结候选未落盘，尚未开始上传/)).toBeTruthy()
+    expect(api.clone).not.toHaveBeenCalled()
+    expect(api.uploadPart).not.toHaveBeenCalled()
+    expect(api.complete).not.toHaveBeenCalled()
+    expect(onSaved).not.toHaveBeenCalled()
+    expect((title as HTMLInputElement).value).toBe('课堂笔记')
+    const stored = localStorage.getItem(draftStorageKey())
+    expect(stored).toContain('另一标签页更新')
+    expect(stored).not.toContain('冻结候选')
   })
 
   it('同内容兄弟候选被采用时，仍按本机 candidateVersionId 保全原候选草稿', async () => {
