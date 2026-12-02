@@ -124,6 +124,7 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
         var entry = Find(ledger, versionId);
+        RequireActive(ledger, entry.NoteId, "读取材料回执");
         var request = await RequestAsync(userId, versionId, ct);
         var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
         var published = entry.Phase is "Uploaded" or "Conflict";
@@ -436,6 +437,7 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
         var entry = Find(ledger, versionId);
+        RequireActive(ledger, entry.NoteId, "读取材料版本");
         if (entry.Phase is not ("Uploaded" or "Conflict"))
             throw Conflict("未完成的材料版本不能导出");
         var request = await RequestAsync(userId, versionId, ct);
