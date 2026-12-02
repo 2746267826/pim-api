@@ -643,7 +643,7 @@ async function run() {
       item.noteId === savedRootDraftNoteId)
     check('根草稿首次保存后实际归属根目录',
       savedRootDraft?.folderId == null && savedRootDraft?.noteId === savedRootDraftNoteId,
-      `folder=${savedRootDraft?.folderId ?? 'missing'}`)
+      `folder=${savedRootDraft ? (savedRootDraft.folderId ?? 'root') : 'note-not-found'}`)
     await page.locator(`article[data-note-id="${savedRootDraftNoteId}"]`).waitFor()
     await screenshot(page, '07-root-draft-regression.png')
 
