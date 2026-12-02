@@ -457,6 +457,159 @@ public sealed class NoteFolderEndpointsTests : IDisposable
         await Assert.ThrowsAnyAsync<Exception>(() => GetDirectoryAsync(client, readable.FolderId));
     }
 
+    [Fact]
+    public async Task RecycledNotesAreExcludedBeforeDirectoryTotalsPagingAndProcessing()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
+            "folder-recycled-scope-owner");
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        var project = await store.CreateFolderAsync(owner.UserId, new("回收父级"));
+        var child = await store.CreateFolderAsync(owner.UserId, new("回收子级", project.FolderId));
+        var target = await store.CreateFolderAsync(owner.UserId, new("回收目标"));
+
+        // Recycled notes carry the newest metadata so the old candidate order put them
+        // on the first page and made the whole read fail with 409/40901.
+        var rootActive = await CreateNoteAsync(store, owner.UserId, inputCreatedAtMillis: 10);
+        var rootRecycled = await CreateNoteAsync(store, owner.UserId, inputCreatedAtMillis: 50);
+        var projectActive = await CreateNoteAsync(store, owner.UserId, project.FolderId,
+            inputCreatedAtMillis: 20);
+        var projectActive2 = await CreateNoteAsync(store, owner.UserId, project.FolderId,
+            inputCreatedAtMillis: 30);
+        var childActive = await CreateNoteAsync(store, owner.UserId, child.FolderId,
+            inputCreatedAtMillis: 40);
+        var childRecycled = await CreateNoteAsync(store, owner.UserId, child.FolderId,
+            inputCreatedAtMillis: 60);
+        await store.RecycleAsync(owner.UserId, rootRecycled.NoteId, null);
+        await store.RecycleAsync(owner.UserId, childRecycled.NoteId, null);
+
+        async Task<NativeNoteDirectoryPageDto> ReadPageAsync(Guid? folderId,
+            bool includeDescendants, int offset, int limit)
+        {
+            var query = $"includeDescendants={includeDescendants.ToString().ToLowerInvariant()}" +
+                $"&offset={offset}&limit={limit}" +
+                (folderId is { } id ? $"&folderId={id}" : string.Empty);
+            var response = await client.GetAsync($"{Root}/directory?{query}");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var body = await response.Content
+                .ReadFromJsonAsync<ApiResponse<NativeNoteDirectoryPageDto>>();
+            Assert.Equal(0, body!.Code);
+            return body.Data!;
+        }
+
+        var root = await ReadPageAsync(null, false, 0, 50);
+        Assert.Equal(1, root.Total);
+        Assert.Equal(rootActive.NoteId, Assert.Single(root.Items).NoteId);
+        Assert.DoesNotContain(root.Items, item => item.NoteId == rootRecycled.NoteId);
+        Assert.Contains(root.Folders, folder => folder.FolderId == project.FolderId);
+        Assert.DoesNotContain(root.Folders, folder => folder.FolderId == child.FolderId);
+
+        var parent = await ReadPageAsync(project.FolderId, true, 0, 50);
+        Assert.Equal(3, parent.Total);
+        Assert.Equal(new[] { childActive.NoteId, projectActive2.NoteId, projectActive.NoteId },
+            parent.Items.Select(item => item.NoteId));
+        Assert.DoesNotContain(parent.Items, item => item.NoteId == childRecycled.NoteId);
+        Assert.Equal(child.FolderId, Assert.Single(parent.Folders).FolderId);
+
+        var parentDirect = await ReadPageAsync(project.FolderId, false, 0, 50);
+        Assert.Equal(2, parentDirect.Total);
+        Assert.Equal(new[] { projectActive2.NoteId, projectActive.NoteId },
+            parentDirect.Items.Select(item => item.NoteId));
+        Assert.DoesNotContain(parentDirect.Items, item => item.NoteId == childRecycled.NoteId);
+
+        var childOnly = await ReadPageAsync(child.FolderId, false, 0, 50);
+        Assert.Equal(1, childOnly.Total);
+        Assert.Equal(childActive.NoteId, Assert.Single(childOnly.Items).NoteId);
+        Assert.DoesNotContain(childOnly.Items, item => item.NoteId == childRecycled.NoteId);
+
+        // limit=1 first, middle and boundary pages must not expose 40901 or shift offsets.
+        var paged = new List<Guid>();
+        for (var offset = 0; offset < 4; offset++)
+        {
+            var page = await ReadPageAsync(project.FolderId, true, offset, 1);
+            Assert.Equal(3, page.Total);
+            if (offset < 3) paged.Add(Assert.Single(page.Items).NoteId);
+            else Assert.Empty(page.Items);
+        }
+        Assert.Equal(new[] { childActive.NoteId, projectActive2.NoteId, projectActive.NoteId },
+            paged);
+
+        var rootFirst = await ReadPageAsync(null, false, 0, 1);
+        Assert.Equal(1, rootFirst.Total);
+        Assert.Equal(rootActive.NoteId, Assert.Single(rootFirst.Items).NoteId);
+        var rootBoundary = await ReadPageAsync(null, false, 1, 1);
+        Assert.Equal(1, rootBoundary.Total);
+        Assert.Empty(rootBoundary.Items);
+
+        var processed = new List<Guid>();
+        var processedPage = await store.ListDirectoryAsync(owner.UserId, project.FolderId, true,
+            0, 50, (_, noteId, _, _) =>
+            {
+                processed.Add(noteId);
+                return Task.FromResult(EmptyProcessing());
+            });
+        Assert.Equal(3, processedPage.Total);
+        Assert.Equal(new[] { childActive.NoteId, projectActive2.NoteId, projectActive.NoteId },
+            processed);
+        Assert.DoesNotContain(childRecycled.NoteId, processed);
+
+        var rootProcessed = new List<Guid>();
+        var rootProcessedPage = await store.ListDirectoryAsync(owner.UserId, null, false, 0, 50,
+            (_, noteId, _, _) =>
+            {
+                rootProcessed.Add(noteId);
+                return Task.FromResult(EmptyProcessing());
+            });
+        Assert.Equal(1, rootProcessedPage.Total);
+        Assert.Equal(new[] { rootActive.NoteId }, rootProcessed);
+
+        var rootMove = await client.PutAsJsonAsync($"{Root}/{rootRecycled.NoteId}/folder",
+            new MoveNativeNoteToFolderRequest(project.FolderId));
+        Assert.Equal(HttpStatusCode.Conflict, rootMove.StatusCode);
+        var rootMoveBody = await rootMove.Content.ReadFromJsonAsync<ApiResponse<string>>();
+        Assert.Equal(40901, rootMoveBody!.Code);
+
+        var childMove = await client.PutAsJsonAsync($"{Root}/{childRecycled.NoteId}/folder",
+            new MoveNativeNoteToFolderRequest(null));
+        Assert.Equal(HttpStatusCode.Conflict, childMove.StatusCode);
+        var childMoveBody = await childMove.Content.ReadFromJsonAsync<ApiResponse<string>>();
+        Assert.Equal(40901, childMoveBody!.Code);
+
+        Assert.Equal(1, (await ReadPageAsync(null, false, 0, 50)).Total);
+        Assert.Equal(2, (await ReadPageAsync(project.FolderId, false, 0, 50)).Total);
+        Assert.Equal(1, (await ReadPageAsync(child.FolderId, false, 0, 50)).Total);
+        Assert.Equal(0, (await ReadPageAsync(target.FolderId, true, 0, 50)).Total);
+
+        await store.RestoreAsync(owner.UserId, rootRecycled.NoteId, null);
+        await store.RestoreAsync(owner.UserId, childRecycled.NoteId, null);
+
+        var restoredRoot = await ReadPageAsync(null, false, 0, 50);
+        Assert.Equal(2, restoredRoot.Total);
+        var rootBack = Assert.Single(restoredRoot.Items,
+            item => item.NoteId == rootRecycled.NoteId);
+        Assert.Null(rootBack.FolderId);
+        Assert.DoesNotContain(restoredRoot.Items, item => item.NoteId == childRecycled.NoteId);
+
+        var restoredChild = await ReadPageAsync(child.FolderId, false, 0, 50);
+        Assert.Equal(2, restoredChild.Total);
+        var childBack = Assert.Single(restoredChild.Items,
+            item => item.NoteId == childRecycled.NoteId);
+        Assert.Equal(child.FolderId, childBack.FolderId);
+        Assert.DoesNotContain(restoredChild.Items, item => item.NoteId == rootRecycled.NoteId);
+        Assert.Equal(0, (await ReadPageAsync(target.FolderId, true, 0, 50)).Total);
+
+        var activeMove = await client.PutAsJsonAsync($"{Root}/{projectActive.NoteId}/folder",
+            new MoveNativeNoteToFolderRequest(target.FolderId));
+        Assert.Equal(HttpStatusCode.OK, activeMove.StatusCode);
+        var activeMoveBody = await activeMove.Content
+            .ReadFromJsonAsync<ApiResponse<NativeNoteFolderAssignmentDto>>();
+        Assert.Equal(target.FolderId, activeMoveBody!.Data!.FolderId);
+        Assert.Equal(1, (await ReadPageAsync(target.FolderId, false, 0, 50)).Total);
+        var projectAfterMove = await ReadPageAsync(project.FolderId, false, 0, 50);
+        Assert.Equal(1, projectAfterMove.Total);
+        Assert.Equal(projectActive2.NoteId, Assert.Single(projectAfterMove.Items).NoteId);
+    }
+
     public void Dispose()
     {
         _factory.Dispose();

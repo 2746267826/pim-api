@@ -233,6 +233,26 @@ async function materialIdentity(token, noteId) {
   }
 }
 
+async function recycleNoteViaApi(token, noteId) {
+  const response = await api('POST',
+    `/api/v1/native-notes/mcp/notes/${noteId}/recycle`, {
+      token,
+      body: { requestId: randomUUID(), expectedRevision: null },
+    })
+  must('API 将笔记移入回收站', response.status === 200, safeError(response))
+  return dataOf(response.json)
+}
+
+async function restoreNoteViaApi(token, noteId) {
+  const response = await api('POST',
+    `/api/v1/native-notes/mcp/notes/${noteId}/restore`, {
+      token,
+      body: { requestId: randomUUID(), expectedRevision: null },
+    })
+  must('API 从回收站恢复笔记', response.status === 200, safeError(response))
+  return dataOf(response.json)
+}
+
 function browserContext(browser) {
   return browser.newContext({ viewport: { width: 1440, height: 1100 }, hasTouch: true })
 }
@@ -372,6 +392,29 @@ async function cardSnapshot(page, noteId) {
     folderId: (await card.getAttribute('data-note-folder-id')) || null,
     actualPath: await card.getByText(/^实际位置：/).innerText(),
   }
+}
+
+async function assertDirectoryLoadsWithRecycledNote(page, token, folderId, folderName,
+  activeNoteId, recycledNoteId, screenshotName) {
+  if (folderId) await openFolderById(page, folderId, folderName)
+  else {
+    await page.goto(`${WEB}/native-notes`, { waitUntil: 'domcontentloaded' })
+    await page.getByRole('heading', { name: '根目录', exact: true }).waitFor()
+  }
+  await page.locator(`article[data-note-id="${activeNoteId}"]`).waitFor()
+  const scope = folderId ? `目录“${folderName}”` : '根目录'
+  check(`${scope}存在回收笔记时笔记库正常加载`,
+    await page.getByText('笔记库读取失败', { exact: true }).count() === 0 &&
+    await page.getByText('笔记库更新失败', { exact: true }).count() === 0)
+  check(`${scope}不显示已回收笔记`,
+    await page.locator(`article[data-note-id="${recycledNoteId}"]`).count() === 0)
+  const directory = await listDirectory(token, folderId, false)
+  check(`${scope}目录范围先排除回收笔记再计数分页`,
+    directory.total === directory.items.length &&
+    directory.items.every((item) => item.noteId !== recycledNoteId) &&
+    directory.items.some((item) => item.noteId === activeNoteId),
+    `total=${directory.total} items=${directory.items.length}`)
+  await screenshot(page, screenshotName)
 }
 
 async function checkRootScope(page, token, folderIds, noteIds) {
@@ -813,6 +856,42 @@ async function run() {
     await newerCreateDialog.waitFor({ state: 'detached' })
     await page.unroute(renamePattern)
 
+    // Recycled notes must be filtered before directory totals and paging; otherwise
+    // opening a directory that still contains one shows "笔记库读取失败".
+    const recycledRootTitle = `回收根笔记-${suffix}`
+    const recycledRootNoteId = await createNoteViaUi(page, recycledRootTitle,
+      '这篇根笔记会被回收，但活动笔记必须仍能加载')
+    await recycleNoteViaApi(tokenA, recycledRootNoteId)
+    await assertDirectoryLoadsWithRecycledNote(page, tokenA, null, null,
+      savedRootDraftNoteId, recycledRootNoteId, '08-root-with-recycled.png')
+    await restoreNoteViaApi(tokenA, recycledRootNoteId)
+    await page.goto(`${WEB}/native-notes`, { waitUntil: 'domcontentloaded' })
+    await page.getByRole('heading', { name: '根目录', exact: true }).waitFor()
+    const restoredRootCard = await cardSnapshot(page, recycledRootNoteId)
+    check('回收根笔记恢复后仍实际归属根目录',
+      restoredRootCard.folderId === null &&
+      restoredRootCard.actualPath === '实际位置：根目录', restoredRootCard.actualPath)
+
+    await openFolderById(page, archive.folderId, '归档')
+    const recycledArchiveTitle = `回收归档笔记-${suffix}`
+    const recycledArchiveNoteId = await createNoteViaUi(page, recycledArchiveTitle,
+      '这篇归档笔记会被回收，但活动笔记必须仍能加载')
+    const recycledArchiveIdentity = await materialIdentity(tokenA, recycledArchiveNoteId)
+    await recycleNoteViaApi(tokenA, recycledArchiveNoteId)
+    await assertDirectoryLoadsWithRecycledNote(page, tokenA, archive.folderId, '归档',
+      projectNoteId, recycledArchiveNoteId, '09-folder-with-recycled.png')
+    await restoreNoteViaApi(tokenA, recycledArchiveNoteId)
+    await openFolderById(page, archive.folderId, '归档')
+    const restoredArchiveCard = await cardSnapshot(page, recycledArchiveNoteId)
+    check('回收目录笔记恢复后仍实际归属归档',
+      restoredArchiveCard.folderId === archive.folderId &&
+      restoredArchiveCard.actualPath === '实际位置：归档',
+      `${restoredArchiveCard.folderId} ${restoredArchiveCard.actualPath}`)
+    const recycledArchiveAfter = await materialIdentity(tokenA, recycledArchiveNoteId)
+    check('回收恢复后原 noteId、版本与原包内容不变',
+      recycledArchiveAfter.versionId === recycledArchiveIdentity.versionId &&
+      recycledArchiveAfter.contentSha256 === recycledArchiveIdentity.contentSha256)
+
     await runEdgeApiChecks(tokenA)
 
     writeFileSync(path.join(ARTIFACT, 'identities.json'), JSON.stringify({
@@ -827,6 +906,8 @@ async function run() {
         project: projectNoteId,
         child: childNoteId,
         rootDraft: savedRootDraftNoteId,
+        recycledRoot: recycledRootNoteId,
+        recycledArchive: recycledArchiveNoteId,
       },
       projectIdentityBefore,
       projectIdentityAfter,
@@ -837,6 +918,7 @@ async function run() {
       childCardFinal,
       secondRead,
       rootDraftBeginBody: savedRootDraftBody,
+      recycledArchiveIdentity,
     }, null, 2))
   } finally {
     await browser.close()

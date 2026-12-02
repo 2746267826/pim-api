@@ -109,6 +109,7 @@ public sealed partial class NoteMaterialUploadStore
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
+        RequireActive(ledger, noteId, "移动笔记");
         var currentVersionId = Current(ledger, noteId);
         if (currentVersionId is null ||
             !ledger.Versions.TryGetValue(Key(currentVersionId.Value), out var currentVersion) ||
@@ -171,7 +172,8 @@ public sealed partial class NoteMaterialUploadStore
                     (Head: head, Parsed: Guid.TryParseExact(head.Key, "D", out var noteId) ? noteId : Guid.Empty))
                 .Where(item => item.Parsed != Guid.Empty &&
                     ledger.Versions.TryGetValue(Key(item.Head.Value), out var version) &&
-                    version.NoteId == item.Parsed && version.Phase == "Uploaded")
+                    version.NoteId == item.Parsed && version.Phase == "Uploaded" &&
+                    !IsRecycled(ledger, item.Parsed))
                 .Select(item => (NoteId: item.Parsed, VersionId: item.Head.Value,
                     Entry: ledger.Versions[Key(item.Head.Value)], HasConflict: conflicts.Contains(item.Parsed),
                     FolderId: NoteFolderId(ledger, item.Parsed)))
