@@ -1702,7 +1702,7 @@ try {
     await page.getByText('发现独立的待确认候选草稿').waitFor({ timeout: 30000 })
     await page.getByRole('button', { name: '恢复候选继续编辑' }).click()
     await page.getByText('冻结候选固定材料不完整，已阻止保存').waitFor({ timeout: 30000 })
-    await page.getByText(/ink 摘要不一致/).waitFor({ timeout: 30000 })
+    await page.getByText(/ink 摘要不一致/).first().waitFor({ timeout: 30000 })
     assert(await page.getByRole('button', { name: '保存笔记' }).first().isDisabled(),
       'ink JSON 摘要变化后仍允许保存')
     assert(submissions.length === 0, `ink JSON 不完整时仍发起上传：${submissions.length}`)
