@@ -46,6 +46,7 @@ EVIDENCE_PATH = os.environ.get("PIM_V1_LEDGER_EVIDENCE", "").strip()
 PROCESS_EVIDENCE = os.environ.get("PIM_V1_LEDGER_PROCESS_EVIDENCE", "").strip()
 
 V1_BOGUS_LAST_MODIFIED = "2001-01-01T00:00:00+00:00"
+RESUMED_SAVED_MS = api.utc_ms(2026, 11, 21)
 V1_DROPPED_FIELDS = (
     "contentSavedAtMillis",
     "contentFingerprint",
@@ -295,12 +296,20 @@ def read_current(token, note_id):
         "GET", f"/api/v1/native-notes/{note_id}/current", token=token)
     body = api.data_of(payload) or {}
     upload = body.get("upload") or {}
+    try:
+        source = json.loads(body.get("inputJson") or "{}")
+    except (TypeError, ValueError):
+        source = {}
+    note = source.get("note") or {}
     return {
         "noteId": str(note_id),
         "status": status,
         "versionId": upload.get("versionId"),
         "phase": upload.get("phase"),
         "isCurrent": upload.get("isCurrent"),
+        "inputRevision": note.get("revision"),
+        "inputCreatedAtMillis": note.get("createdAtMillis"),
+        "inputUpdatedAtMillis": note.get("updatedAtMillis"),
         "error": None if status == 200 else response_error(status, payload, headers),
     }
 
@@ -407,15 +416,25 @@ def resumed_edit_clock(snapshot):
                    for page in snapshot["continuation"]["search"]["pages"]
                    for item in page["items"]
                    if item.get("id") == row["noteId"]), None)
+    current = next((item for item in snapshot.get("current") or []
+                    if item.get("noteId") == row["noteId"]), None) or {}
+    verified = (
+        api.same_instant(row.get("lastModifiedAt"), RESUMED_SAVED_MS)
+        and api.same_instant((search or {}).get("updatedAt"), RESUMED_SAVED_MS)
+        and current.get("status") == 200
+        and current.get("versionId") == row.get("currentVersionId")
+        and current.get("isCurrent") is True
+        and current.get("inputUpdatedAtMillis") == RESUMED_SAVED_MS
+    )
     return {
         "title": row["title"],
         "noteId": row["noteId"],
         "currentVersionId": row["currentVersionId"],
         "listLastModifiedAt": row["lastModifiedAt"],
         "searchUpdatedAt": (search or {}).get("updatedAt"),
-        "status": "unresolved",
-        "reason": "e139 只单列首次保存新录音与后续组包/补传/转写/整理，"
-                  "未规定同一录音恢复续录是否算内容保存；保留实测值，不判硬条件。",
+        "currentInputUpdatedAtMillis": current.get("inputUpdatedAtMillis"),
+        "expectedSavedAt": api.iso_utc(RESUMED_SAVED_MS),
+        "status": "verified" if verified else "mismatch",
     }
 
 
@@ -532,6 +551,9 @@ def prepare():
     mismatches = current_version_mismatches(before)
     check("v1 准备：列表 currentVersionId 与逐篇 /current 精确一致",
           not mismatches, api.brief(mismatches, 480))
+    resumed = evidence["resumedEditClock"]
+    check("v1 准备：续录保存时钟在 /current、列表与搜索均为 11-21 保存时刻",
+          resumed.get("status") == "verified", api.brief(resumed, 420))
     check("v1 准备：无录音为 recordingCount=0，读取失败单独留证",
           not evidence["currentReadFailures"]
           and all(row["audio"]["recordingCount"] is not None
@@ -739,10 +761,12 @@ def verify():
     check("迁移后每个当前版本从真实包内容重算可信/未知编辑时钟",
           clock_ok, api.brief(clock_diff[:8], 480))
 
-    check("重启后仍未判的续录编辑时钟保留原标记",
-          evidence.get("resumedEditClock") == resumed_edit_clock(after)
-          and evidence.get("resumedEditClock", {}).get("status") == "unresolved",
-          api.brief(evidence.get("resumedEditClock"), 300))
+    expected_resumed = evidence.get("resumedEditClock") or {}
+    observed_resumed = resumed_edit_clock(after)
+    check("真实重启后续录编辑时钟仍取 11-21 保存时刻（/current、列表、搜索）",
+          expected_resumed.get("status") == "verified"
+          and observed_resumed == expected_resumed,
+          api.brief({"expected": expected_resumed, "observed": observed_resumed}, 520))
     print("  NOT-VERIFIED 录音进行中/暂停状态没有公共 API 字段，保留为缺口")
 
     process = verify_process(evidence)

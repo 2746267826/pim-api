@@ -34,6 +34,11 @@ CREATED = api.utc_ms(2026, 10, 1)
 EDITED = api.utc_ms(2026, 11, 20)
 PACKAGED = api.utc_ms(2026, 11, 22)
 WPF_FIXTURE = HERE / "fixtures" / "wpf-note-photo.json"
+RESUMED_TITLE = "甲·正文定位"
+RESUMED_COMPARISON_TITLE = "甲·材料定位"
+RESUMED_QUERY = "梯度"
+RESUMED_SAVED = api.utc_ms(2026, 11, 21)
+RESUMED_PACKAGED = api.utc_ms(2026, 11, 20, 22)
 
 
 def upload_identity(upload):
@@ -469,6 +474,119 @@ def exercise_windows_resume(token, evidence, fixture):
             "Derived-task receipt did not verify the originally uploaded photo input")
 
 
+def note_by_title(token, title):
+    offset = 0
+    while True:
+        status, page = api.list_notes_page(token, offset, 50)
+        require(status == 200, f"列表读取失败：HTTP {status}")
+        items = page.get("items") or []
+        row = next((item for item in items if item.get("title") == title), None)
+        if row is not None:
+            return row
+        offset += len(items)
+        total = page.get("total")
+        require(items and (not isinstance(total, int) or offset < total),
+                f"找不到播种笔记：{title}")
+
+
+def audio_segments(manifest_json):
+    manifest = json.loads(manifest_json or "{}")
+    return {
+        (item.get("recordingId"), item.get("segment")): item
+        for item in manifest.get("files") or []
+        if item.get("kind") == "AudioChunk"
+    }
+
+
+def exercise_resumed_save_clock(token, evidence):
+    """Process the frozen resumed-recording version and read its clocks back."""
+    note = note_by_title(token, RESUMED_TITLE)
+    comparison = note_by_title(token, RESUMED_COMPARISON_TITLE)
+    note_id = note["noteId"]
+    comparison_id = comparison["noteId"]
+    current = request("GET", f"/api/v1/native-notes/{note_id}/current", token)
+    upload = current["upload"]
+    source = json.loads(current["inputJson"])
+    note_input = source["note"]
+    segments = audio_segments(current["manifestJson"])
+    recordings = {item["id"]: item for item in source.get("recordings") or []}
+    recording_id = next((
+        item_id for item_id, item in recordings.items()
+        if any(chunk.get("segment") == 2 for chunk in item.get("chunks") or [])), None)
+    old_segment = segments.get((recording_id, 1))
+    new_segment = segments.get((recording_id, 2))
+    require(upload["versionId"] == upload["currentVersionId"] == note["currentVersionId"] and
+            upload["isCurrent"] and upload["phase"] == "Uploaded",
+            "播种的续录版不是当前版本")
+    require(note_input["revision"] == 5 and note_input["updatedAtMillis"] == RESUMED_SAVED and
+            source["createdAtMillis"] == RESUMED_PACKAGED and
+            recording_id in recordings and old_segment is not None and new_segment is not None and
+            old_segment.get("samples") == 45 * 60 * api.AUDIO_SAMPLE_RATE and
+            new_segment.get("samples") == 5 * 60 * api.AUDIO_SAMPLE_RATE and
+            recordings[recording_id].get("currentSegment") == 2,
+            "续录包根/保存时钟/旧段/新增段身份不符")
+    before_clocks = api.clock_snapshot(token, note_id, RESUMED_QUERY)
+    require(api.same_instant(before_clocks["list"]["recent_edited"]["lastModifiedAt"],
+                             RESUMED_SAVED) and
+            api.same_instant(before_clocks["search"]["updatedAt"], RESUMED_SAVED) and
+            before_clocks["list"]["recent_edited"]["currentVersionId"] == upload["versionId"],
+            "处理前续录版编辑时钟或当前版本不符")
+    before_order = api.order_snapshot(token, RESUMED_QUERY, [note_id, comparison_id])
+    require(before_order["recent_edited"]["listOrder"] == [note_id, comparison_id] and
+            before_order["recent_created"]["listOrder"] == [comparison_id, note_id],
+            f"处理前两序不符：{api.brief(before_order, 500)}")
+
+    package = {
+        "noteId": note_id,
+        "versionId": upload["versionId"],
+        "inputJson": current["inputJson"],
+        "manifestJson": current["manifestJson"],
+    }
+    evidence.update({
+        "noteId": note_id,
+        "comparisonNoteId": comparison_id,
+        "versionId": upload["versionId"],
+        "recordingId": recording_id,
+        "resumedPackagedAt": RESUMED_PACKAGED,
+        "resumedSavedAt": RESUMED_SAVED,
+        "oldSegment": old_segment,
+        "newSegment": new_segment,
+        "beforeOrder": before_order,
+        "beforeClocks": before_clocks,
+    })
+    process_note(token, True, evidence, package, RESUMED_QUERY)
+
+    after = evidence["afterCompletion"]
+    after_clocks = after["clocks"]
+    require(after["upload"]["versionId"] == upload["versionId"] and
+            api.same_instant(after_clocks["list"]["recent_edited"]["lastModifiedAt"],
+                             RESUMED_SAVED) and
+            api.same_instant(after_clocks["search"]["updatedAt"], RESUMED_SAVED) and
+            api.same_instant(after_clocks["list"]["recent_edited"]["createdAt"],
+                             note_input["createdAtMillis"]),
+            "处理完成后续录版版本或编辑时钟变化")
+    after_order = api.order_snapshot(token, RESUMED_QUERY, [note_id, comparison_id])
+    require(after_order["recent_edited"]["listOrder"] == [note_id, comparison_id] and
+            after_order["recent_created"]["listOrder"] == [comparison_id, note_id],
+            f"处理完成后两序不符：{api.brief(after_order, 500)}")
+    done = evidence["lastRead"]
+    evidence.update({
+        "afterOrder": after_order,
+        "completed": {
+            "processingId": done["processingId"],
+            "acceptedAt": evidence["accepted"]["createdAt"],
+            "acceptedUpdatedAt": evidence["accepted"]["updatedAt"],
+            "completedAt": done["updatedAt"],
+            "asr": {key: done["asr"].get(key) for key in
+                    ("taskId", "state", "revision", "phase", "totalItems",
+                     "completedItems", "failedItems", "hasResult")},
+            "derived": {key: done["derived"].get(key) for key in
+                        ("taskId", "state", "revision", "phase", "totalItems",
+                         "completedItems", "failedItems", "hasResult")},
+        },
+    })
+
+
 def exercise_material_search(jia_token, yi_token, note_id, evidence):
     current = request("GET", f"/api/v1/native-notes/{note_id}/current", jia_token)
     upload = current["upload"]
@@ -786,6 +904,12 @@ def main():
                     print("PROCESSING OK Windows original photo resume bundle", flush=True)
                 except (OSError, ValueError, KeyError, TypeError, BadZipFile) as error:
                     evidence["failures"].append(f"windowsPhotoResume: {error}")
+                try:
+                    exercise_resumed_save_clock(
+                        token, evidence["cases"].setdefault("resumedSaveClock", {}))
+                    print("PROCESSING OK resumed recording save clock", flush=True)
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    evidence["failures"].append(f"resumedSaveClock: {error}")
                 for name, with_audio in (("text", False), ("recording", True)):
                     case = evidence["cases"][name] = {}
                     try:

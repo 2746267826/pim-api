@@ -216,7 +216,7 @@ function wavBytes(samples) {
 
 async function uploadNote(token, {
   noteId, title, body, blocks, summary, overview, tags,
-  createdAtMillis, updatedAtMillis, rootMillis, revision, baseVersionId, recordings,
+  createdAtMillis, updatedAtMillis, rootMillis, revision, baseVersionId, recordings, capture,
 }) {
   const versionId = randomUUID()
   const noteBlocks = blocks ?? [{ id: randomUUID(), kind: 'markdown', text: body }]
@@ -273,6 +273,15 @@ async function uploadNote(token, {
       bytes[path] = raw
     }
   }
+  const manifestJson = JSON.stringify({
+    schemaVersion: 1,
+    versionId,
+    noteId,
+    revision,
+    inputSha256: sha256(Buffer.from(inputJson, 'utf8')),
+    files,
+  })
+  if (capture) Object.assign(capture, { versionId, inputJson, manifestJson })
   const begin = await api('POST', '/api/v1/native-notes/versions', {
     token,
     body: {
@@ -280,14 +289,7 @@ async function uploadNote(token, {
       noteId,
       baseVersionId: baseVersionId ?? null,
       inputJson,
-      manifestJson: JSON.stringify({
-        schemaVersion: 1,
-        versionId,
-        noteId,
-        revision,
-        inputSha256: sha256(Buffer.from(inputJson, 'utf8')),
-        files,
-      }),
+      manifestJson,
       storageConsent: true,
     },
   })
@@ -2566,6 +2568,409 @@ async function verifyRecordingSummary(token) {
   }
 }
 
+async function configureFakeAi(token) {
+  const baseUrl = `http://127.0.0.1:${process.env.FAKE_AI_PORT ?? '55999'}/v1/`
+  const createModel = async (name, capabilities, extra = {}) => {
+    const response = await api('POST', '/api/v1/ai/models', {
+      token,
+      body: {
+        name, model: name, baseUrl, enabled: true, capabilities,
+        timeoutSeconds: 30, maxOutputTokens: 1024,
+        apiKey: randomUUID().replace(/-/g, ''), ...extra,
+      },
+    })
+    assert.equal(response.status, 200,
+      `创建模型 ${name} 失败：${response.status} ${JSON.stringify(response.body)?.slice(0, 240)}`)
+    return dataOf(response.body).id
+  }
+  const textModelId = await createModel(`qa-e530-text-${tag}`, ['Text', 'Vision'])
+  const asrModelId = await createModel(
+    `qa-e530-asr-${tag}`, ['Transcription'], { asrPresetId: 'mimo-asr' })
+  const settings = await api('GET', '/api/v1/ai/model-settings', { token })
+  assert.equal(settings.status, 200, `读取模型设置失败：${settings.status}`)
+  const settingsBody = dataOf(settings.body)
+  const saved = await api('PUT', '/api/v1/ai/model-settings', {
+    token,
+    body: {
+      expectedRevision: settingsBody.revision,
+      enabled: true,
+      textModelId,
+      visionModelId: textModelId,
+      noteOrganizationModelId: textModelId,
+      transcriptionModelId: asrModelId,
+    },
+  })
+  assert.equal(saved.status, 200, `保存模型设置失败：${saved.status} ${JSON.stringify(saved.body)?.slice(0, 240)}`)
+  const preferences = await api('GET', '/api/v1/native-notes/processing/preferences', { token })
+  assert.equal(preferences.status, 200, `读取处理偏好失败：${preferences.status}`)
+  const preferenceSaved = await api('PUT', '/api/v1/native-notes/processing/preferences', {
+    token,
+    body: {
+      expectedRevision: dataOf(preferences.body).revision,
+      autoProcessingEnabled: false,
+    },
+  })
+  assert.equal(preferenceSaved.status, 200,
+    `保存处理偏好失败：${preferenceSaved.status} ${JSON.stringify(preferenceSaved.body)?.slice(0, 240)}`)
+  const routing = await api('GET', '/api/v1/native-notes/asr-routing/config', { token })
+  assert.equal(routing.status, 200, `读取 ASR 路由失败：${routing.status}`)
+  const routingSaved = await api('PUT', '/api/v1/native-notes/asr-routing/config', {
+    token,
+    body: {
+      expectedRevision: dataOf(routing.body).revision,
+      defaultRoute: 'cloud-asr',
+      cloudModelId: asrModelId,
+      consentVersion: 'qa-e530-loopback',
+    },
+  })
+  assert.equal(routingSaved.status, 200,
+    `保存 ASR 路由失败：${routingSaved.status} ${JSON.stringify(routingSaved.body)?.slice(0, 240)}`)
+  return { textModelId, asrModelId }
+}
+
+async function searchHrefs(page) {
+  return page.$$eval(
+    'a[href*="/native-notes?note="]',
+    (nodes) => nodes.map((node) => node.getAttribute('href')),
+  )
+}
+
+function relativePositions(hrefs, ids) {
+  return ids.map((id) => hrefs.findIndex((href) => href?.includes(id)))
+}
+
+async function verifyResumedSaveClock(token) {
+  const query = `续录时钟词${tag}`
+  const title = `甲·续录时钟 ${tag}`
+  const comparisonTitle = `甲·续录对照 ${tag}`
+  const noteId = randomUUID()
+  const comparisonId = randomUUID()
+  const recordingId = randomUUID()
+  const created = utc(2026, 11, 27)
+  const comparisonCreated = utc(2026, 11, 28)
+  const firstSaved = utc(2026, 11, 29)
+  const comparisonEdited = utc(2026, 11, 29, 12)
+  const packagedAt = utc(2026, 11, 29, 22)
+  const resumedSaved = utc(2026, 11, 30)
+  const sampleRate = 16_000
+  const modelConfiguration = await configureFakeAi(token)
+
+  // 对照篇必须在续录前上传，并与续录篇命中同一查询；编辑时间介于首存与续录保存之间。
+  const comparisonVersion = await uploadNote(token, {
+    noteId: comparisonId,
+    title: comparisonTitle,
+    body: `续录对照正文 ${query}。`,
+    createdAtMillis: comparisonCreated,
+    updatedAtMillis: comparisonEdited,
+    rootMillis: comparisonEdited,
+    revision: 1,
+  })
+  const firstRecording = {
+    schemaVersion: 1,
+    id: recordingId,
+    noteId,
+    createdAtMillis: created,
+    currentSegment: 1,
+    phase: 'Completed',
+    chunks: [{
+      segment: 1, index: 1, samples: 65 * sampleRate, format: 'wav', mimeType: 'audio/wav',
+    }],
+  }
+  const firstVersion = await uploadNote(token, {
+    noteId,
+    title,
+    body: `续录正文 ${query}。`,
+    recordings: [firstRecording],
+    createdAtMillis: created,
+    updatedAtMillis: firstSaved,
+    rootMillis: firstSaved,
+    revision: 1,
+  })
+  const firstRead = await api('GET', `/api/v1/native-notes/${noteId}/current`, { token })
+  assert.equal(firstRead.status, 200, `首存版读取失败：${firstRead.status}`)
+  const firstManifest = JSON.parse(dataOf(firstRead.body).manifestJson)
+  const firstAudio = firstManifest.files.filter((file) => file.kind === 'AudioChunk')
+  assert.equal(firstAudio.length, 1, '首存版应只有一个音频段')
+  const oldSegment = {
+    sha256: firstAudio[0].sha256,
+    sizeBytes: firstAudio[0].sizeBytes,
+    samples: firstAudio[0].samples,
+  }
+
+  const page = await newContext(token)
+  try {
+    await page.goto(`${base}/native-notes`, { waitUntil: 'domcontentloaded' })
+    const firstCard = await cardText(page, noteId)
+    assert.ok(firstCard.includes(`最后编辑 ${await labelFor(page, firstSaved)}`),
+      `首存后卡片编辑时间不符：${firstCard}`)
+    assert.ok(firstCard.includes('1 段录音 · 1 分 5 秒'), `首存录音摘要不符：${firstCard}`)
+    const comparisonCard = await cardText(page, comparisonId)
+    assert.ok(comparisonCard.includes(`最后编辑 ${await labelFor(page, comparisonEdited)}`),
+      `对照篇编辑时间不符：${comparisonCard}`)
+    const beforeListOrder = await listOrder(page)
+    const beforePosition = relativePositions(beforeListOrder, [comparisonId, noteId])
+    assert.ok(beforePosition.every((index) => index >= 0) && beforePosition[0] < beforePosition[1],
+      `首存后最近编辑序应为对照篇在前：${JSON.stringify(beforePosition)}`)
+    await page.screenshot({ path: resolve(out, '28-e530-before-resume.png'), fullPage: true })
+
+    await page.goto(
+      `${base}/search?q=${encodeURIComponent(query)}&scope=note&sort=recent_edited`,
+      { waitUntil: 'domcontentloaded' },
+    )
+    await page.locator(`a[href*="${noteId}"]`).first().waitFor({ state: 'visible', timeout: 25_000 })
+    const beforeSearchPosition = relativePositions(
+      await searchHrefs(page), [comparisonId, noteId])
+    assert.ok(beforeSearchPosition.every((index) => index >= 0)
+      && beforeSearchPosition[0] < beforeSearchPosition[1],
+    `首存后搜索最近编辑序应为对照篇在前：${JSON.stringify(beforeSearchPosition)}`)
+    const beforeSearchRead = await api(
+      'GET',
+      `/api/v1/search?q=${encodeURIComponent(query)}&scope=note&sort=recent_edited&page=1&pageSize=20`,
+      { token },
+    )
+    const beforeSearchItem = (dataOf(beforeSearchRead.body)?.items ?? [])
+      .find((item) => item.id === noteId)
+    assert.equal(Date.parse(beforeSearchItem?.updatedAt), firstSaved,
+      '首存后搜索编辑时间不符')
+
+    const resumedRecording = {
+      ...firstRecording,
+      currentSegment: 2,
+      chunks: [
+        firstRecording.chunks[0],
+        { segment: 2, index: 1, samples: 10 * sampleRate, format: 'wav', mimeType: 'audio/wav' },
+      ],
+    }
+    const resumedPackage = {}
+    const resumedVersion = await uploadNote(token, {
+      noteId,
+      title,
+      body: `续录正文 ${query}。`,
+      recordings: [resumedRecording],
+      createdAtMillis: created,
+      updatedAtMillis: resumedSaved,
+      rootMillis: packagedAt,
+      revision: 2,
+      baseVersionId: firstVersion,
+      capture: resumedPackage,
+    })
+    const resumedRead = await api('GET', `/api/v1/native-notes/${noteId}/current`, { token })
+    assert.equal(resumedRead.status, 200, `续录版读取失败：${resumedRead.status}`)
+    const resumedBody = dataOf(resumedRead.body)
+    assert.equal(resumedBody.upload.versionId, resumedVersion, '续录版 identity 不符')
+    assert.equal(resumedBody.upload.currentVersionId, resumedVersion, '续录版应为当前版本')
+    assert.equal(resumedBody.upload.isCurrent, true, '续录版 isCurrent 不符')
+    const resumedInput = JSON.parse(resumedBody.inputJson)
+    assert.equal(resumedInput.createdAtMillis, packagedAt, '续录组包根应为 11-29 22:00')
+    assert.equal(resumedInput.note.updatedAtMillis, resumedSaved, '续录保存时钟应为 11-30 00:00')
+    const resumedAudio = JSON.parse(resumedBody.manifestJson).files
+      .filter((file) => file.kind === 'AudioChunk')
+    assert.deepEqual(resumedAudio.map((file) => file.segment).sort(), [1, 2],
+      '续录版应保留旧段并新增第 2 段')
+    const keptOld = resumedAudio.find((file) => file.segment === 1)
+    const addedNew = resumedAudio.find((file) => file.segment === 2)
+    assert.deepEqual(
+      { sha256: keptOld.sha256, sizeBytes: keptOld.sizeBytes, samples: keptOld.samples },
+      oldSegment,
+      '续录不得改写旧段字节或样本数',
+    )
+    assert.equal(addedNew.samples, 10 * sampleRate, '新增段样本数不符')
+    assert.ok(addedNew.sizeBytes > 44, '新增段必须包含可解码 WAV 数据')
+
+    // 同一冻结续录包只重走 begin/complete，不重写文件，核幂等回执。
+    const repeatBegin = await api('POST', '/api/v1/native-notes/versions', {
+      token,
+      body: {
+        versionId: resumedPackage.versionId,
+        noteId,
+        baseVersionId: firstVersion,
+        inputJson: resumedPackage.inputJson,
+        manifestJson: resumedPackage.manifestJson,
+        storageConsent: true,
+      },
+    })
+    assert.equal(repeatBegin.status, 200, `续录冻结包补传 begin 失败：${repeatBegin.status}`)
+    assert.equal(dataOf(repeatBegin.body).versionId, resumedVersion, '补传 begin 版本 identity 不符')
+    const repeatComplete = await api(
+      'POST', `/api/v1/native-notes/versions/${resumedVersion}/complete`, { token })
+    assert.equal(repeatComplete.status, 200, `续录冻结包补传 complete 失败：${repeatComplete.status}`)
+    assert.equal(dataOf(repeatComplete.body).isCurrent, true, '补传完成后续录版仍应为当前版本')
+
+    await page.goto(`${base}/native-notes`, { waitUntil: 'domcontentloaded' })
+    const resumedCard = await cardText(page, noteId)
+    assert.ok(resumedCard.includes(`最后编辑 ${await labelFor(page, resumedSaved)}`),
+      `续录后卡片编辑时间不符：${resumedCard}`)
+    assert.ok(resumedCard.includes('1 段录音 · 1 分 15 秒'), `续录录音摘要不符：${resumedCard}`)
+    const afterListOrder = await listOrder(page)
+    const afterPosition = relativePositions(afterListOrder, [noteId, comparisonId])
+    assert.ok(afterPosition.every((index) => index >= 0) && afterPosition[0] < afterPosition[1],
+      `续录后最近编辑序应翻转为续录篇在前：${JSON.stringify(afterPosition)}`)
+    await page.screenshot({ path: resolve(out, '29-e530-after-resume.png'), fullPage: true })
+
+    await page.goto(
+      `${base}/search?q=${encodeURIComponent(query)}&scope=note&sort=recent_edited`,
+      { waitUntil: 'domcontentloaded' },
+    )
+    await page.locator(`a[href*="${noteId}"]`).first().waitFor({ state: 'visible', timeout: 25_000 })
+    const afterSearchPosition = relativePositions(await searchHrefs(page), [noteId, comparisonId])
+    assert.ok(afterSearchPosition.every((index) => index >= 0)
+      && afterSearchPosition[0] < afterSearchPosition[1],
+    `续录后搜索最近编辑序应翻转为续录篇在前：${JSON.stringify(afterSearchPosition)}`)
+    await page.goto(
+      `${base}/search?q=${encodeURIComponent(query)}&scope=note&sort=recent_created`,
+      { waitUntil: 'domcontentloaded' },
+    )
+    await page.locator(`a[href*="${noteId}"]`).first().waitFor({ state: 'visible', timeout: 25_000 })
+    const createdOrderPosition = relativePositions(
+      await searchHrefs(page), [comparisonId, noteId])
+    assert.ok(createdOrderPosition.every((index) => index >= 0)
+      && createdOrderPosition[0] < createdOrderPosition[1],
+    `续录后最近创建序应保持对照篇在前：${JSON.stringify(createdOrderPosition)}`)
+    const afterSearchRead = await api(
+      'GET',
+      `/api/v1/search?q=${encodeURIComponent(query)}&scope=note&sort=recent_edited&page=1&pageSize=20`,
+      { token },
+    )
+    const afterSearchItem = (dataOf(afterSearchRead.body)?.items ?? [])
+      .find((item) => item.id === noteId)
+    assert.equal(Date.parse(afterSearchItem?.updatedAt), resumedSaved,
+      '续录后搜索编辑时间不符')
+
+    const statePath = `/api/v1/native-notes/processing?noteId=${noteId}&versionId=${resumedVersion}`
+    const stateBefore = await api('GET', statePath, { token })
+    assert.equal(stateBefore.status, 200, `处理前状态读取失败：${stateBefore.status}`)
+    assert.equal(dataOf(stateBefore.body)?.state, 'PendingProcessing',
+      '续录版处理前应为待处理')
+    const accepted = await api('POST', '/api/v1/native-notes/processing/start', {
+      token,
+      body: { noteId, versionId: resumedVersion },
+    })
+    assert.equal(accepted.status, 200,
+      `续录版处理入口未受理：${accepted.status} ${JSON.stringify(accepted.body)?.slice(0, 240)}`)
+    const acceptedBody = dataOf(accepted.body)
+    assert.equal(acceptedBody.noteId, noteId, '处理受理笔记身份不符')
+    assert.equal(acceptedBody.versionId, resumedVersion, '处理受理版本身份不符')
+    let done
+    for (let attempt = 0; attempt < 90; attempt += 1) {
+      const state = await api('GET', statePath, { token })
+      assert.equal(state.status, 200, `处理状态读取失败：${state.status}`)
+      done = dataOf(state.body)
+      if (['Completed', 'NeedsAttention'].includes(done?.state)) break
+      await new Promise((resolve) => setTimeout(resolve, 2_000))
+    }
+    assert.equal(done?.state, 'Completed', `续录版处理未完成：${JSON.stringify(done)?.slice(0, 320)}`)
+    assert.equal(done.asr?.state, 'Succeeded', `续录版 ASR 未成功：${JSON.stringify(done.asr)}`)
+    assert.equal(done.asr?.hasResult, true, '续录版 ASR 应产生结果')
+    assert.equal(done.derived?.state, 'Succeeded', `续录版整理未成功：${JSON.stringify(done.derived)}`)
+    const completedRead = await api('GET', `/api/v1/native-notes/${noteId}/current`, { token })
+    assert.equal(dataOf(completedRead.body).upload.versionId, resumedVersion,
+      '处理完成不得改变续录版本身份')
+
+    await page.goto(`${base}/native-notes`, { waitUntil: 'domcontentloaded' })
+    const completedCard = await cardText(page, noteId)
+    assert.ok(completedCard.includes(`最后编辑 ${await labelFor(page, resumedSaved)}`),
+      `处理完成后卡片编辑时间不符：${completedCard}`)
+    assert.ok(completedCard.includes('1 段录音 · 1 分 15 秒'),
+      `处理完成后录音摘要不符：${completedCard}`)
+    const completedOrder = relativePositions(await listOrder(page), [noteId, comparisonId])
+    assert.ok(completedOrder.every((index) => index >= 0) && completedOrder[0] < completedOrder[1],
+      `处理完成后最近编辑序应保持续录篇在前：${JSON.stringify(completedOrder)}`)
+
+    // 真实新会话重开列表与两处搜索，复核处理完成后的卡片与行序。
+    const reopened = await newContext(token)
+    try {
+      await reopened.goto(`${base}/native-notes`, { waitUntil: 'domcontentloaded' })
+      const reopenedCard = await cardText(reopened, noteId)
+      assert.ok(reopenedCard.includes(`最后编辑 ${await labelFor(reopened, resumedSaved)}`),
+        `重开后卡片编辑时间不符：${reopenedCard}`)
+      const reopenedOrder = relativePositions(
+        await listOrder(reopened), [noteId, comparisonId])
+      assert.ok(reopenedOrder.every((index) => index >= 0) && reopenedOrder[0] < reopenedOrder[1],
+        `重开后最近编辑序应保持续录篇在前：${JSON.stringify(reopenedOrder)}`)
+      await reopened.goto(
+        `${base}/search?q=${encodeURIComponent(query)}&scope=note&sort=recent_edited`,
+        { waitUntil: 'domcontentloaded' },
+      )
+      await reopened.locator(`a[href*="${noteId}"]`).first()
+        .waitFor({ state: 'visible', timeout: 25_000 })
+      const reopenedEdited = relativePositions(
+        await searchHrefs(reopened), [noteId, comparisonId])
+      assert.ok(reopenedEdited.every((index) => index >= 0) && reopenedEdited[0] < reopenedEdited[1],
+        `重开后搜索最近编辑序应保持续录篇在前：${JSON.stringify(reopenedEdited)}`)
+      await reopened.goto(
+        `${base}/search?q=${encodeURIComponent(query)}&scope=note&sort=recent_created`,
+        { waitUntil: 'domcontentloaded' },
+      )
+      await reopened.locator(`a[href*="${noteId}"]`).first()
+        .waitFor({ state: 'visible', timeout: 25_000 })
+      const reopenedCreated = relativePositions(
+        await searchHrefs(reopened), [comparisonId, noteId])
+      assert.ok(reopenedCreated.every((index) => index >= 0) && reopenedCreated[0] < reopenedCreated[1],
+        `重开后搜索最近创建序应保持对照篇在前：${JSON.stringify(reopenedCreated)}`)
+      await reopened.screenshot({ path: resolve(out, '30-e530-reopened.png'), fullPage: true })
+    } finally {
+      await reopened.context().close()
+    }
+
+    report.resumedSaveClock = {
+      noteId,
+      comparisonNoteId: comparisonId,
+      title,
+      query,
+      versions: {
+        comparison: comparisonVersion,
+        first: firstVersion,
+        resumed: resumedVersion,
+      },
+      recordingId,
+      modelConfiguration,
+      oldSegment,
+      newSegment: {
+        sha256: addedNew.sha256,
+        sizeBytes: addedNew.sizeBytes,
+        samples: addedNew.samples,
+      },
+      clocks: {
+        firstSaved: new Date(firstSaved).toISOString(),
+        comparisonEdited: new Date(comparisonEdited).toISOString(),
+        resumedPackagedAt: new Date(packagedAt).toISOString(),
+        resumedSavedAt: new Date(resumedSaved).toISOString(),
+        acceptedAt: acceptedBody.createdAt,
+        completedAt: done.updatedAt,
+      },
+      tasks: {
+        asr: {
+          taskId: done.asr.taskId,
+          state: done.asr.state,
+          revision: done.asr.revision,
+          hasResult: done.asr.hasResult,
+        },
+        derived: {
+          taskId: done.derived.taskId,
+          state: done.derived.state,
+          revision: done.derived.revision,
+        },
+      },
+      order: {
+        beforeList: beforeListOrder,
+        beforeSearch: beforeSearchPosition,
+        afterList: afterListOrder,
+        afterSearch: afterSearchPosition,
+        afterCreatedSearch: createdOrderPosition,
+        completedList: completedOrder,
+      },
+      screenshots: [
+        '28-e530-before-resume.png',
+        '29-e530-after-resume.png',
+        '30-e530-reopened.png',
+      ],
+    }
+    return report.resumedSaveClock
+  } finally {
+    await page.context().close()
+  }
+}
+
 try {
   browser = await chromium.launch()
   const page = await newContext(jia.token)
@@ -4135,6 +4540,9 @@ try {
     path: new URL(url).pathname,
     status,
   }))
+
+  await run('e530 续录保存：同录音新增样本推进编辑时间，补传/处理/重开后两序保持', () =>
+    verifyResumedSaveClock(jia.token), { fatal: false })
 
   assert.deepEqual(report.consoleErrors, [], `浏览器控制台错误：${JSON.stringify(report.consoleErrors)}`)
   assert.equal(failedSteps, 0, `本轮有 ${failedSteps} 个步骤失败`)

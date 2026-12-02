@@ -481,9 +481,11 @@ def list_notes(token, limit=50, sort=None):
     return status, data_of(payload) or {}
 
 
-def list_notes_page(token, offset, limit):
-    status, payload = call(
-        "GET", f"/api/v1/native-notes?offset={offset}&limit={limit}", token=token)
+def list_notes_page(token, offset, limit, sort=None):
+    query = f"/api/v1/native-notes?offset={offset}&limit={limit}"
+    if sort:
+        query += f"&sort={urllib.parse.quote(sort)}"
+    status, payload = call("GET", query, token=token)
     return status, data_of(payload) or {}
 
 
@@ -507,6 +509,70 @@ def titles_of(items):
 
 def by_note(items, note_id):
     return next((item for item in items or [] if item.get("noteId") == str(note_id)), None)
+
+
+def audio_identity(manifest_json):
+    """Return persisted audio chunk identity keyed by package path."""
+    manifest = json.loads(manifest_json or "{}")
+    return {
+        item.get("path"): {
+            "sha256": item.get("sha256"),
+            "sizeBytes": item.get("sizeBytes"),
+            "recordingId": item.get("recordingId"),
+            "segment": item.get("segment"),
+            "chunkIndex": item.get("chunkIndex"),
+            "samples": item.get("samples"),
+        }
+        for item in manifest.get("files") or []
+        if item.get("kind") == "AudioChunk"
+    }
+
+
+def order_snapshot(token, query, note_ids):
+    """Read list and search identity order for the given notes under both sorts."""
+    wanted = {str(note_id) for note_id in note_ids}
+    result = {}
+    for sort in ("recent_edited", "recent_created"):
+        list_status = 200
+        list_order = []
+        offset = 0
+        while True:
+            status, page = list_notes_page(token, offset, 50, sort=sort)
+            if status != 200:
+                list_status = status
+                break
+            items = page.get("items") or []
+            list_order.extend(
+                row.get("noteId") for row in items
+                if str(row.get("noteId")) in wanted and row.get("noteId") not in list_order)
+            offset += len(items)
+            total = page.get("total")
+            if not items or (isinstance(total, int) and offset >= total):
+                break
+        search_status = 200
+        search_order = []
+        page_number = 1
+        while True:
+            status, search, _ = search_notes(
+                token, query, sort=sort, page=page_number, page_size=100)
+            if status != 200:
+                search_status = status
+                break
+            items = search.get("items") or []
+            search_order.extend(
+                item.get("id") for item in items
+                if str(item.get("id")) in wanted and item.get("id") not in search_order)
+            total_pages = search.get("totalPages")
+            if not items or not isinstance(total_pages, int) or page_number >= total_pages:
+                break
+            page_number += 1
+        result[sort] = {
+            "listStatus": list_status,
+            "searchStatus": search_status,
+            "listOrder": list_order,
+            "searchOrder": search_order,
+        }
+    return result
 
 
 def list_row_for(token, note_id, sort=None):
@@ -964,6 +1030,8 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
     # e139：11-20 首次把新录音保存到本篇，用保存时刻；上传受理另取更晚的互异时刻。
     upload_ms = utc_ms(2026, 11, 20, 0, 0)
     upload_accept_ms = utc_ms(2026, 11, 20, 4, 0)
+    repack_ms = utc_ms(2026, 11, 20, 12, 0)
+    record_package_ms = utc_ms(2026, 11, 20, 22, 0)
     record_ms = utc_ms(2026, 11, 21, 0, 0)
     material_created_ms = utc_ms(2026, 10, 30, 1, 30)
     material_ms = utc_ms(2026, 11, 10, 0, 0)
@@ -1079,44 +1147,6 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
               (again.get("audio") or {}).get("totalDurationMilliseconds") == 65 * 60 * 1000,
               compact(again.get("audio")))
 
-        recordings_70 = [
-            {"schemaVersion": 1, "id": rec_a, "noteId": str(n1), "createdAtMillis": created_ms,
-             "currentSegment": 2, "phase": "Completed",
-             "chunks": [
-                 {"segment": 1, "index": 1, "samples": 45 * 60 * AUDIO_SAMPLE_RATE,
-                  "format": "wav", "mimeType": "audio/wav"},
-                 {"segment": 2, "index": 1, "samples": 5 * 60 * AUDIO_SAMPLE_RATE,
-                  "format": "wav", "mimeType": "audio/wav"}]},
-            recordings_65[1],
-        ]
-        # 恢复录音继续写入：e139 只规定了「首次保存新录音」和「后续组包/补传/转写/整理」，
-        # 未规定同一录音续录段是否算新的内容保存，故只取证不判硬条件。
-        resumed_pkg = build_note_version(
-            n1, dict(first_material_note, revision=4, updatedAtMillis=record_ms), recordings_70, 4,
-            record_ms, base_version_id=v3)
-        status, payload, failed = publish_note_version(admin_token, resumed_pkg)
-        v4 = (data_of(payload) or {}).get("versionId") if status == 200 else None
-        check("A02-03 恢复后新增 5 分钟版本成功", status == 200 and bool(v4),
-              f"status={status} failed={failed} {brief(payload)[:200]}")
-        if v4:
-            resumed_clock = clock_snapshot(admin_token, n1, "梯度")
-            EVIDENCE.setdefault("editTime", []).append({
-                "label": "e139④ 恢复录音新增内容后的读回（e139 未单列，不判硬条件）",
-                "contentSaveCandidate": iso_utc(record_ms),
-                "snapshot": resumed_clock,
-            })
-            not_run("e139④ 同一录音恢复后的编辑时钟",
-                    "e139 只定义首次保存新录音推进、后续组包/补传/转写/整理保持；"
-                    f"续录新增音频是否算内容保存未单列，实测 lastModifiedAt="
-                    f"{resumed_clock['list']['recent_edited']['lastModifiedAt']}")
-        status, page3 = list_notes(admin_token)
-        resumed = by_note(page3.get("items"), n1) or {}
-        check("A02-03 恢复后累计 70 分钟且不叠加历史版本",
-              (resumed.get("audio") or {}).get("totalDurationMilliseconds") == 70 * 60 * 1000,
-              compact(resumed.get("audio")))
-        seed["notes"]["jia_body"]["resumedVersionId"] = v4
-        seed["notes"]["jia_body"]["resumedDurationMilliseconds"] = 70 * 60 * 1000
-
     # N2：e139 第 3 段：创建 10-30，11-03 正文保存，11-20 首次保存照片（推进），
     #     11-22 补传同一冻结版本与 11-23 仅整理（各用任务时间，不推进）。
     #     照片在本篇由正文 photo 块绑定，所以首次保存照片就是一次正文插卡保存。
@@ -1167,6 +1197,174 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
         status, payload, failed = publish_note_version(admin_token, n2_photo_pkg)
         check("甲·材料定位 同一冻结照片版本补传成功（幂等）", status == 200 and failed is None,
               f"status={status} failed={failed} {brief(payload)[:200]}")
+
+    # e530：同一录音续录并新增实际样本后再次保存，最后编辑取本次保存时刻。
+    # 同查询对照篇 n2 已在 N2 上传，编辑时间 11-20 03:00 介于首存 00:00 与续录 11-21 00:00。
+    control_v = None
+    v5 = None
+    if v3:
+        control_note = dict(first_material_note, revision=4, updatedAtMillis=repack_ms)
+        control_pkg = build_note_version(
+            n1, control_note, recordings_65, 4, repack_ms, base_version_id=v3)
+        status, payload, failed = publish_note_version(admin_token, control_pkg)
+        control_v = (data_of(payload) or {}).get("versionId") if status == 200 else None
+        check("e530 对照：缺新增样本的同内容组包成功", status == 200 and bool(control_v),
+              f"status={status} failed={failed} {brief(payload)[:200]}")
+    if control_v:
+        control_clock = clock_snapshot(admin_token, n1, "梯度")
+        check("e530 对照：缺新增样本的组包不推进编辑时间",
+              same_instant(control_clock["list"]["recent_edited"]["lastModifiedAt"], upload_ms)
+              and same_instant(control_clock["search"]["updatedAt"], upload_ms)
+              and control_clock["list"]["recent_edited"]["currentVersionId"] == control_v,
+              compact(control_clock))
+        before_order = order_snapshot(admin_token, "梯度", [n1, n2])
+        check("e530 续录前：列表最近编辑序为材料篇在正文篇前",
+              before_order["recent_edited"]["listStatus"] == 200
+              and before_order["recent_edited"]["listOrder"] == [str(n2), str(n1)],
+              compact(before_order["recent_edited"]))
+        check("e530 续录前：列表最近创建序为材料篇在正文篇前",
+              before_order["recent_created"]["listStatus"] == 200
+              and before_order["recent_created"]["listOrder"] == [str(n2), str(n1)],
+              compact(before_order["recent_created"]))
+        check("e530 续录前：搜索两种排序与列表同判据",
+              before_order["recent_edited"]["searchStatus"] == 200
+              and before_order["recent_created"]["searchStatus"] == 200
+              and before_order["recent_edited"]["searchOrder"] == [str(n2), str(n1)]
+              and before_order["recent_created"]["searchOrder"] == [str(n2), str(n1)],
+              compact(before_order))
+
+        recordings_70 = [
+            {"schemaVersion": 1, "id": rec_a, "noteId": str(n1), "createdAtMillis": created_ms,
+             "currentSegment": 2, "phase": "Completed",
+             "chunks": [
+                 {"segment": 1, "index": 1, "samples": 45 * 60 * AUDIO_SAMPLE_RATE,
+                  "format": "wav", "mimeType": "audio/wav"},
+                 {"segment": 2, "index": 1, "samples": 5 * 60 * AUDIO_SAMPLE_RATE,
+                  "format": "wav", "mimeType": "audio/wav"}]},
+            recordings_65[1],
+        ]
+        resumed_note = dict(first_material_note, revision=5, updatedAtMillis=record_ms)
+        resumed_pkg = build_note_version(
+            n1, resumed_note, recordings_70, 5, record_package_ms,
+            base_version_id=control_v)
+        status, payload, failed = publish_note_version(admin_token, resumed_pkg)
+        v5 = (data_of(payload) or {}).get("versionId") if status == 200 else None
+        resumed_accept = data_of(payload) or {}
+        check("e530 同一录音新增 5 分钟样本再次保存成功",
+              status == 200 and bool(v5),
+              f"status={status} failed={failed} {brief(payload)[:200]}")
+    if v5:
+        resumed_clock = clock_snapshot(admin_token, n1, "梯度")
+        check("e530 续录保存 → 列表/搜索编辑时间取本次保存 11-21",
+              same_instant(resumed_clock["list"]["recent_edited"]["lastModifiedAt"], record_ms)
+              and same_instant(resumed_clock["search"]["updatedAt"], record_ms)
+              and same_instant(resumed_clock["list"]["recent_edited"]["createdAt"], created_ms)
+              and resumed_clock["list"]["recent_edited"]["currentVersionId"] == v5,
+              compact(resumed_clock))
+        status, payload = call(
+            "GET", f"/api/v1/native-notes/{n1}/current", token=admin_token)
+        current_body = data_of(payload) or {}
+        current_upload = current_body.get("upload") or {}
+        current_note = (json.loads(current_body.get("inputJson") or "{}").get("note") or {})
+        current_audio = audio_identity(current_body.get("manifestJson"))
+        first_audio = audio_identity(first_material_pkg["manifestJson"])
+        old_path = next((
+            path for path, item in first_audio.items()
+            if item.get("recordingId") == rec_a and item.get("segment") == 1), None)
+        new_path = next((
+            path for path, item in current_audio.items()
+            if item.get("recordingId") == rec_a and item.get("segment") == 2), None)
+        check("e530 /current 读回续录版与本次保存时刻",
+              status == 200
+              and current_upload.get("versionId") == v5
+              and current_upload.get("currentVersionId") == v5
+              and current_upload.get("isCurrent") is True
+              and current_note.get("revision") == 5
+              and current_note.get("updatedAtMillis") == record_ms,
+              compact({"status": status, "upload": current_upload,
+                       "revision": current_note.get("revision"),
+                       "updatedAtMillis": current_note.get("updatedAtMillis")}))
+        check("e530 旧录音段 SHA-256、字节数与 samples 保持不变",
+              old_path is not None
+              and old_path in current_audio
+              and first_audio[old_path] == current_audio[old_path]
+              and current_audio[old_path]["samples"] == 45 * 60 * AUDIO_SAMPLE_RATE,
+              compact({"oldPath": old_path,
+                       "before": first_audio.get(old_path),
+                       "after": current_audio.get(old_path)}))
+        check("e530 新增段为可解码实际样本（5 分钟，含 WAV 头）",
+              new_path is not None
+              and current_audio[new_path]["samples"] == 5 * 60 * AUDIO_SAMPLE_RATE
+              and current_audio[new_path]["sizeBytes"] > 44
+              and bool(current_audio[new_path]["sha256"]),
+              compact({"newPath": new_path, "newSegment": current_audio.get(new_path)}))
+
+        status, payload, failed = publish_note_version(admin_token, resumed_pkg)
+        check("e530 同一续录冻结包补传成功（幂等）",
+              status == 200 and failed is None,
+              f"status={status} failed={failed} {brief(payload)[:200]}")
+        reupload_clock = clock_snapshot(admin_token, n1, "梯度")
+        check("e530 同冻结包补传不改变续录保存时间",
+              same_instant(reupload_clock["list"]["recent_edited"]["lastModifiedAt"], record_ms)
+              and same_instant(reupload_clock["search"]["updatedAt"], record_ms),
+              compact(reupload_clock))
+
+        after_order = order_snapshot(admin_token, "梯度", [n1, n2])
+        check("e530 续录后：列表最近编辑序翻转为正文篇在材料篇前",
+              after_order["recent_edited"]["listStatus"] == 200
+              and after_order["recent_edited"]["listOrder"] == [str(n1), str(n2)],
+              compact(after_order["recent_edited"]))
+        check("e530 续录后：列表最近创建序保持材料篇在正文篇前",
+              after_order["recent_created"]["listStatus"] == 200
+              and after_order["recent_created"]["listOrder"] == [str(n2), str(n1)],
+              compact(after_order["recent_created"]))
+        check("e530 续录后：搜索两种排序与列表同判据",
+              after_order["recent_edited"]["searchStatus"] == 200
+              and after_order["recent_created"]["searchStatus"] == 200
+              and after_order["recent_edited"]["searchOrder"] == [str(n1), str(n2)]
+              and after_order["recent_created"]["searchOrder"] == [str(n2), str(n1)],
+              compact(after_order))
+
+        status, page3 = list_notes(admin_token)
+        resumed = by_note(page3.get("items"), n1) or {}
+        check("e530 续录后累计 70 分钟且不叠加历史版本",
+              (resumed.get("audio") or {}).get("totalDurationMilliseconds") == 70 * 60 * 1000,
+              compact(resumed.get("audio")))
+        EVIDENCE["e530"] = {
+            "noteId": str(n1),
+            "controlVersionId": control_v,
+            "resumedVersionId": v5,
+            "firstSavedAt": iso_utc(upload_ms),
+            "controlRepackAt": iso_utc(repack_ms),
+            "resumedPackagedAt": iso_utc(record_package_ms),
+            "resumedSavedAt": iso_utc(record_ms),
+            "resumedAcceptedAt": resumed_accept.get("createdAt"),
+            "comparisonNoteId": str(n2),
+            "oldSegment": current_audio.get(old_path),
+            "newSegment": current_audio.get(new_path),
+            "beforeOrder": before_order,
+            "afterOrder": after_order,
+            "beforeClock": control_clock,
+            "resumedClock": resumed_clock,
+            "reuploadClock": reupload_clock,
+            "current": {
+                "versionId": current_upload.get("versionId"),
+                "currentVersionId": current_upload.get("currentVersionId"),
+                "revision": current_note.get("revision"),
+                "updatedAtMillis": current_note.get("updatedAtMillis"),
+            },
+        }
+        EVIDENCE.setdefault("editTime", []).append({
+            "label": "e530 同一录音续录新增样本后的编辑时钟",
+            "expectedEditTime": iso_utc(record_ms),
+            "packageRoot": iso_utc(record_package_ms),
+            "snapshot": resumed_clock,
+        })
+        seed["notes"]["jia_body"]["resumedVersionId"] = v5
+        seed["notes"]["jia_body"]["resumedDurationMilliseconds"] = 70 * 60 * 1000
+        seed["notes"]["jia_body"]["resumedSavedAt"] = iso_utc(record_ms)
+        seed["notes"]["jia_body"]["resumedPackagedAt"] = iso_utc(record_package_ms)
+        seed["notes"]["jia_body"]["controlRepackVersionId"] = control_v
 
     n2_organize = dict(n2_with_photo, revision=4, updatedAtMillis=n2_photo_ms)
     n2_organize_pkg = build_note_version(
