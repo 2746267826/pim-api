@@ -52,11 +52,12 @@ for file in "${files[@]}"; do
   path="$runner_temp/$file"
   [ -e "$path" ] || continue
   tmp="$path.tmp"
-  if ! bash "$script_dir/bootstrap-token.sh" redact-line < "$path" > "$tmp"; then
+  # 子工具与 sed 的 stderr 一律不进入控制台；这里只保留固定类别和关联号。
+  if ! bash "$script_dir/bootstrap-token.sh" redact-line < "$path" > "$tmp" 2>/dev/null; then
     rm -f -- "$tmp"
     scanner_error "通用脱敏失败（${file}）"
   fi
-  if ! mv -- "$tmp" "$path"; then
+  if ! mv -- "$tmp" "$path" 2>/dev/null; then
     rm -f -- "$tmp"
     scanner_error "脱敏结果写回失败（${file}）"
   fi
@@ -73,7 +74,7 @@ for value_name in "${value_files[@]}"; do
     [ -e "$path" ] || continue
     rc=0
     bash "$script_dir/bootstrap-token.sh" \
-      redact-value-file "$value_path" "$path" >/dev/null || rc=$?
+      redact-value-file "$value_path" "$path" >/dev/null 2>&1 || rc=$?
     if [ "$rc" -ne 0 ]; then
       scanner_error "逐值脱敏失败（${value_name}/${file}，rc=${rc}）"
     fi
@@ -98,11 +99,12 @@ done
 scan_rc=0
 timeout -- "$scan_timeout" \
   python3 "$repo_root/scripts/ci/credential-scan.py" "${scan_args[@]}" \
+  2>/dev/null \
   || scan_rc=$?
 if [ "$scan_rc" -ne 0 ]; then
   result_status="scanner-error"
   if [ "$scan_rc" -eq 1 ] && [ -f "$result_path" ]; then
-    result_status="$(python3 - "$result_path" <<'PY' || true
+    result_status="$(python3 - "$result_path" 2>/dev/null <<'PY' || true
 import json
 import sys
 try:
@@ -132,7 +134,7 @@ python3 "$repo_root/scripts/ci/credential-scan.py" \
   --validate-result "$result_path" \
   --expect-files "${#files[@]}" \
   --expect-value-files "${#value_files[@]}" \
-  >/dev/null || validate_rc=$?
+  >/dev/null 2>&1 || validate_rc=$?
 if [ "$validate_rc" -ne 0 ]; then
   echo "::error::扫描结果不可解析或不干净（status=scanner-error，rc=${validate_rc}，关联号 ${correlation}）；不上传工件"
   exit 2

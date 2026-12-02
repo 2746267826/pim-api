@@ -355,30 +355,9 @@ public sealed class OpsLogsService
             to = t;
         }
 
-        string? cursorFile = null;
-        long cursorOffset = 0;
+        QueryCursor? cursor = null;
         if (!string.IsNullOrWhiteSpace(q.Cursor))
-        {
-            try
-            {
-                var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(q.Cursor));
-                var sep = decoded.IndexOf(':');
-                if (sep <= 0) throw new DomainException(40002, "InvalidCursor");
-                cursorFile = decoded[..sep];
-                if (!long.TryParse(
-                        decoded[(sep + 1)..],
-                        NumberStyles.None,
-                        CultureInfo.InvariantCulture,
-                        out cursorOffset)
-                    || cursorOffset < 0
-                    || !FileNameRegex.IsMatch(cursorFile))
-                {
-                    throw new DomainException(40002, "InvalidCursor");
-                }
-            }
-            catch (DomainException) { throw; }
-            catch { throw new DomainException(40002, "InvalidCursor"); }
-        }
+            cursor = DecodeCursor(q.Cursor);
 
         List<string> filesToScan;
         if (q.File != null)
@@ -389,7 +368,8 @@ public sealed class OpsLogsService
                 throw new DomainException(40401, "LogFileNotFound");
             explicitStream.Dispose();
             filesToScan = new() { p };
-            if (cursorFile != null && !string.Equals(cursorFile, q.File, StringComparison.Ordinal))
+            if (cursor != null
+                && !string.Equals(cursor.Value.FileName, q.File, StringComparison.Ordinal))
                 throw new DomainException(40002, "InvalidCursor");
         }
         else
@@ -400,84 +380,154 @@ public sealed class OpsLogsService
                 .OrderBy(f => f, StringComparer.Ordinal)
                 .ToList();
             filesToScan = all;
-            if (cursorFile != null)
+            if (cursor != null)
             {
-                var idx = filesToScan.FindIndex(f => Path.GetFileName(f) == cursorFile);
+                var idx = filesToScan.FindIndex(
+                    f => Path.GetFileName(f) == cursor.Value.FileName);
                 if (idx < 0) throw new DomainException(40002, "InvalidCursor");
                 filesToScan = filesToScan.Skip(idx).ToList();
             }
         }
 
-        if (cursorFile != null)
+        // 续读必须锚定签发时实际打开的文件对象。只比较文件名和偏移会让
+        // “同名换代且偏移仍合法”的新文件被当成旧文件继续读取。
+        FileStream? cursorStream = null;
+        try
         {
-            var cursorPath = Path.Combine(_logDir, cursorFile);
-            if (IsPrivateBootstrapFile(cursorPath)) throw new DomainException(40401, "LogFileNotFound");
-            if (!TryOpenVerified(cursorPath, out var cursorStream) || cursorStream is null)
-                throw new DomainException(40002, "InvalidCursor");
-            cursorStream.Dispose();
-            await ValidateCursorBoundaryAsync(cursorPath, cursorOffset, ct);
-        }
+            if (cursor != null)
+            {
+                var cursorPath = Path.Combine(_logDir, cursor.Value.FileName);
+                if (IsPrivateBootstrapFile(cursorPath)) throw new DomainException(40401, "LogFileNotFound");
+                if (!TryOpenVerified(cursorPath, out cursorStream) || cursorStream is null)
+                    throw new DomainException(40002, "InvalidCursor");
+                // 身份、长度和记录边界都在同一个已打开句柄上核对；任何一项
+                // 不成立都按失效游标拒绝，不能改用路径或偏移重新定位。
+                var opened = _readFileIdentity(cursorStream);
+                if (!opened.Available || !opened.Identity.Equals(cursor.Value.Identity))
+                    throw new DomainException(40002, "InvalidCursor");
+                if (cursorStream.Length < cursor.Value.Length)
+                    throw new DomainException(40002, "InvalidCursor");
+                await EnsureRecordBoundaryAsync(cursorStream, cursor.Value.Offset, ct);
+            }
 
-        var sw = Stopwatch.StartNew();
-        long bytes = 0;
-        var collected = new List<string>();
-        string? nextCursor = null;
-        bool truncated = false;
+            var sw = Stopwatch.StartNew();
+            long bytes = 0;
+            var collected = new List<string>();
+            string? nextCursor = null;
+            bool truncated = false;
 
-        foreach (var filePath in filesToScan)
-        {
-            if (collected.Count >= q.Limit) break;
-            if (sw.Elapsed > MaxDuration) { truncated = true; break; }
-            var fileName = Path.GetFileName(filePath);
-            long startOffset = 0;
-            if (cursorFile != null && fileName == cursorFile)
-                startOffset = cursorOffset;
-            var (lines, fileTruncated, nextOffset, newBytes) = await ReadQueryFileAsync(filePath, startOffset, q, from, to, collected.Count, sw, bytes, ct);
-            bytes = newBytes;
-            foreach (var l in lines)
+            foreach (var filePath in filesToScan)
             {
                 if (collected.Count >= q.Limit) break;
-                collected.Add(l);
-            }
-            if (fileTruncated) { truncated = true; nextCursor = EncodeCursor(fileName, nextOffset); break; }
-            if (collected.Count >= q.Limit)
-            {
-                var remaining = await HasMoreLinesAsync(filePath, nextOffset, q, from, to, ct);
-                if (remaining) nextCursor = EncodeCursor(fileName, nextOffset);
-                else
+                if (sw.Elapsed > MaxDuration) { truncated = true; break; }
+                var fileName = Path.GetFileName(filePath);
+                long startOffset = 0;
+                FileStream? openedStream = null;
+                if (cursor != null && fileName == cursor.Value.FileName)
                 {
-                    var idx = filesToScan.IndexOf(filePath);
-                    if (idx >= 0)
-                    {
-                        // 游标只能指向已经通过同一打开/身份/可读性判定的文件。
-                        // 预筛路径列表中的下一项可能不可读，不能直接拿来签发游标。
-                        var next = await FindNextReadableQueryFileAsync(
-                            filesToScan, idx, q, from, to, ct);
-                        if (next is { } target)
-                            nextCursor = EncodeCursor(target.FileName, target.Offset);
-                    }
+                    // 直接复用已经通过身份/长度/边界核对的句柄，避免再次
+                    // 打开时被同名新对象顶替（TOCTOU）。
+                    openedStream = cursorStream;
+                    startOffset = cursor.Value.Offset;
                 }
-                break;
+                var read = await ReadQueryFileAsync(
+                    filePath, openedStream, startOffset, q, from, to,
+                    collected.Count, sw, bytes, ct);
+                if (!read.Opened)
+                {
+                    if (openedStream is not null)
+                    {
+                        // 游标文件在核对之后仍无法读取：按失效游标关闭。
+                        throw new DomainException(40002, "InvalidCursor");
+                    }
+                    cursor = null;
+                    continue;
+                }
+                bytes = read.NewBytes;
+                foreach (var l in read.Lines)
+                {
+                    if (collected.Count >= q.Limit) break;
+                    collected.Add(l);
+                }
+                cursor = null;
+                if (read.Truncated)
+                {
+                    truncated = true;
+                    nextCursor = EncodeCursor(
+                        fileName, read.NextOffset, read.Identity, read.Length);
+                    break;
+                }
+                if (collected.Count >= q.Limit)
+                {
+                    if (read.HasPendingMatch)
+                    {
+                        nextCursor = EncodeCursor(
+                            fileName, read.NextOffset, read.Identity, read.Length);
+                    }
+                    else
+                    {
+                        var idx = filesToScan.IndexOf(filePath);
+                        if (idx >= 0)
+                        {
+                            // 游标只能指向已经通过同一打开/身份/可读性判定的文件。
+                            // 预筛路径列表中的下一项可能不可读，不能直接拿来签发游标。
+                            var next = await FindNextReadableQueryFileAsync(
+                                filesToScan, idx, q, from, to, ct);
+                            if (next is { } target)
+                            {
+                                nextCursor = EncodeCursor(
+                                    target.FileName, target.Offset,
+                                    target.Identity, target.Length);
+                            }
+                        }
+                    }
+                    break;
+                }
+                if (sw.Elapsed > MaxDuration)
+                {
+                    truncated = true;
+                    nextCursor = EncodeCursor(
+                        fileName, read.NextOffset, read.Identity, read.Length);
+                    break;
+                }
+                if (bytes >= MaxBytes)
+                {
+                    truncated = true;
+                    nextCursor = EncodeCursor(
+                        fileName, read.NextOffset, read.Identity, read.Length);
+                    break;
+                }
             }
-            cursorFile = null;
-            cursorOffset = 0;
-            if (sw.Elapsed > MaxDuration) { truncated = true; if (nextCursor == null) nextCursor = EncodeCursor(fileName, nextOffset); break; }
-            if (bytes >= MaxBytes) { truncated = true; if (nextCursor == null) nextCursor = EncodeCursor(fileName, nextOffset); break; }
-        }
 
-        return new OpsLogsResult(collected, truncated, nextCursor);
+            return new OpsLogsResult(collected, truncated, nextCursor);
+        }
+        finally
+        {
+            cursorStream?.Dispose();
+        }
     }
 
-    private async Task<(List<string> lines, bool truncated, long nextOffset, long newBytes)> ReadQueryFileAsync(
-        string path, long startOffset, OpsLogsQuery q, DateTimeOffset? from, DateTimeOffset? to,
+    private async Task<QueryFileRead> ReadQueryFileAsync(
+        string path, FileStream? openedStream, long startOffset,
+        OpsLogsQuery q, DateTimeOffset? from, DateTimeOffset? to,
         int alreadyCollected, Stopwatch sw, long bytes, CancellationToken ct)
     {
         var result = new List<string>();
         bool truncated = false;
         long nextOffset;
-        if (!TryOpenVerified(path, out var fs) || fs is null)
-            return (result, truncated, startOffset, bytes);
-        using var _ = fs;
+        FileStream? fs = openedStream;
+        if (fs is null)
+        {
+            if (!TryOpenVerified(path, out fs) || fs is null)
+                return new QueryFileRead(false, result, truncated, startOffset, bytes,
+                    false, default, 0);
+        }
+        using var owned = openedStream is null ? fs : null;
+        var identity = _readFileIdentity(fs);
+        if (!identity.Available)
+            return new QueryFileRead(false, result, truncated, startOffset, bytes,
+                false, default, 0);
+        long openedLength = fs.Length;
         if (startOffset < 0 || startOffset > fs.Length)
             throw new DomainException(40002, "InvalidCursor");
         await EnsureRecordBoundaryAsync(fs, startOffset, ct);
@@ -485,6 +535,7 @@ public sealed class OpsLogsService
 
         long currentOffset = startOffset;
         nextOffset = startOffset;
+        bool hasPendingMatch = false;
 
         // 逐字节读完整 JSONL 记录（以 \n 结束）；EOF 处没有 \n 的尾部视为
         // 写日志过程中的半条记录，不匹配、不输出，也不作为游标边界。
@@ -537,7 +588,14 @@ public sealed class OpsLogsService
             // 预算按脱敏后的输出字节计算，避免脱敏变短/变长影响分页边界。
             var outBytes = Encoding.UTF8.GetByteCount(line) + 1;
             if (bytes + outBytes > MaxBytes) { truncated = true; nextOffset = lineStartOffset; break; }
-            if (result.Count + alreadyCollected >= q.Limit) { truncated = false; nextOffset = lineStartOffset; break; }
+            if (result.Count + alreadyCollected >= q.Limit)
+            {
+                // 当前这条匹配记录尚未输出，游标必须停在这里。
+                truncated = false;
+                hasPendingMatch = true;
+                nextOffset = lineStartOffset;
+                break;
+            }
 
             result.Add(line);
             bytes += outBytes;
@@ -548,23 +606,31 @@ public sealed class OpsLogsService
             if (sw.Elapsed > MaxDuration) { truncated = true; break; }
         }
 
-        return (result, truncated, nextOffset, bytes);
+        return new QueryFileRead(
+            true, result, truncated, nextOffset, bytes, hasPendingMatch,
+            identity.Identity, openedLength);
     }
 
-    private async Task<bool> HasMoreLinesAsync(string path, long offset, OpsLogsQuery q, DateTimeOffset? from, DateTimeOffset? to, CancellationToken ct)
-    {
-        if (!TryOpenVerified(path, out var fs) || fs is null)
-            return false;
-        using var _ = fs;
-        return await HasMatchingLinesAsync(fs, offset, q, from, to, ct);
-    }
+    private readonly record struct QueryFileRead(
+        bool Opened,
+        List<string> Lines,
+        bool Truncated,
+        long NextOffset,
+        long NewBytes,
+        bool HasPendingMatch,
+        FileObjectIdentity Identity,
+        long Length);
+
+    private readonly record struct QueryCursor(
+        string FileName, long Offset, FileObjectIdentity Identity, long Length);
 
     /// <summary>
     /// 按文件名顺序寻找下一份已经过真实打开、对象身份和可读性判定、
     /// 且仍能匹配出记录的文件。只有这样的文件才能作为跨文件游标锚点。
     /// 不可读、身份不可确认或被替换的候选直接跳过。
     /// </summary>
-    private async Task<(string FileName, long Offset)?> FindNextReadableQueryFileAsync(
+    private async Task<(string FileName, long Offset, FileObjectIdentity Identity, long Length)?>
+        FindNextReadableQueryFileAsync(
         List<string> files,
         int currentIndex,
         OpsLogsQuery q,
@@ -580,7 +646,13 @@ public sealed class OpsLogsService
             using (fs)
             {
                 if (await HasMatchingLinesAsync(fs, 0, q, from, to, ct))
-                    return (Path.GetFileName(files[index]), 0);
+                {
+                    var identity = _readFileIdentity(fs);
+                    if (!identity.Available)
+                        continue;
+                    return (Path.GetFileName(files[index]), 0,
+                        identity.Identity, fs.Length);
+                }
             }
         }
         return null;
@@ -631,17 +703,6 @@ public sealed class OpsLogsService
             throw new DomainException(40002, "InvalidCursor");
     }
 
-    private async Task ValidateCursorBoundaryAsync(
-        string path, long offset, CancellationToken ct)
-    {
-        if (!TryOpenVerified(path, out var fs) || fs is null)
-            throw new DomainException(40401, "LogFileNotFound");
-        using (fs)
-        {
-            await EnsureRecordBoundaryAsync(fs, offset, ct);
-        }
-    }
-
     /// <summary>
     /// 只产出以 \n 结束的完整记录；EOF 处没有换行的尾部半条记录直接丢弃。
     /// </summary>
@@ -673,8 +734,47 @@ public sealed class OpsLogsService
         }
     }
 
-    private static string EncodeCursor(string file, long offset)
-        => Convert.ToBase64String(Encoding.UTF8.GetBytes($"{file}:{offset}"));
+    /// <summary>
+    /// 游标绑定签发时实际打开的流：文件名、偏移、设备/文件 ID 与长度。
+    /// 旧的无身份游标一律按非法游标拒绝，不能退化成路径+偏移。
+    /// </summary>
+    private static string EncodeCursor(
+        string file, long offset, FileObjectIdentity identity, long length)
+        => Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Format(
+            CultureInfo.InvariantCulture,
+            "v2:{0}:{1}:{2}:{3}:{4}",
+            file, offset, identity.Device, identity.FileId, length)));
+
+    private static QueryCursor DecodeCursor(string encoded)
+    {
+        try
+        {
+            var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(encoded));
+            var parts = decoded.Split(':');
+            if (parts.Length != 6 || parts[0] != "v2")
+                throw new DomainException(40002, "InvalidCursor");
+            if (!FileNameRegex.IsMatch(parts[1]))
+                throw new DomainException(40002, "InvalidCursor");
+            if (!long.TryParse(parts[2], NumberStyles.None,
+                    CultureInfo.InvariantCulture, out var offset)
+                || offset < 0)
+                throw new DomainException(40002, "InvalidCursor");
+            if (!ulong.TryParse(parts[3], NumberStyles.None,
+                    CultureInfo.InvariantCulture, out var device))
+                throw new DomainException(40002, "InvalidCursor");
+            if (!ulong.TryParse(parts[4], NumberStyles.None,
+                    CultureInfo.InvariantCulture, out var fileId))
+                throw new DomainException(40002, "InvalidCursor");
+            if (!long.TryParse(parts[5], NumberStyles.None,
+                    CultureInfo.InvariantCulture, out var length)
+                || length < offset)
+                throw new DomainException(40002, "InvalidCursor");
+            return new QueryCursor(
+                parts[1], offset, new FileObjectIdentity(device, fileId), length);
+        }
+        catch (DomainException) { throw; }
+        catch { throw new DomainException(40002, "InvalidCursor"); }
+    }
 
     private async Task<OpsLogsResult> ReadTailAsync(FileStream fs, int lines, string? level, string? keyword, CancellationToken ct)
     {

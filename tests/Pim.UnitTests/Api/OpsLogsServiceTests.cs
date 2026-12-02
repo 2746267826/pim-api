@@ -270,10 +270,14 @@ public class OpsLogsServiceTests
     private static void AssertCursorBoundary(string filePath, string cursor)
     {
         var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(cursor));
-        var sep = decoded.LastIndexOf(':');
-        Assert.True(sep > 0);
-        Assert.Equal(Path.GetFileName(filePath), decoded[..sep]);
-        var offset = long.Parse(decoded[(sep + 1)..], System.Globalization.CultureInfo.InvariantCulture);
+        var parts = decoded.Split(':');
+        Assert.Equal(6, parts.Length);
+        Assert.Equal("v2", parts[0]);
+        Assert.Equal(Path.GetFileName(filePath), parts[1]);
+        var offset = long.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture);
+        Assert.True(ulong.Parse(parts[3], System.Globalization.CultureInfo.InvariantCulture) > 0);
+        Assert.True(ulong.Parse(parts[4], System.Globalization.CultureInfo.InvariantCulture) > 0);
+        Assert.True(long.Parse(parts[5], System.Globalization.CultureInfo.InvariantCulture) >= offset);
         var bytes = File.ReadAllBytes(filePath);
         Assert.InRange(offset, 0L, (long)bytes.Length);
         if (offset == 0) return;

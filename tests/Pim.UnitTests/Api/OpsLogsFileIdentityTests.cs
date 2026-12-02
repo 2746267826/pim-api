@@ -573,16 +573,106 @@ public sealed class OpsLogsFileIdentityTests : IDisposable
         Assert.Equal(40002, invalid.ErrorCode);
     }
 
+    [Fact]
+    public async Task Cursor_SameNameReplacement_WithStillValidOffset_IsRejected()
+    {
+        var logs = Path.Combine(_root, "logs");
+        Directory.CreateDirectory(logs);
+        var path = Path.Combine(logs, "pim-api-20261201.jsonl");
+        await File.WriteAllLinesAsync(path, new[]
+        {
+            "{\"@t\":\"2026-12-01T00:00:00Z\",\"@m\":\"old-0\"}",
+            "{\"@t\":\"2026-12-01T00:01:00Z\",\"@m\":\"old-1\"}",
+        });
+
+        FileObjectIdentity before;
+        using (var stream = File.OpenRead(path))
+        {
+            var identity = FileObjectIdentityReader.TryGet(stream);
+            Assert.True(identity.Available);
+            before = identity.Identity;
+        }
+
+        var service = new OpsLogsService(logs);
+        var page1 = await service.QueryAsync(new OpsLogsQuery
+        {
+            File = Path.GetFileName(path),
+            Limit = 1
+        });
+        Assert.Single(page1.Lines);
+        Assert.Contains("old-0", page1.Lines[0]);
+        Assert.NotNull(page1.NextCursor);
+        var (cursorName, cursorOffset) = DecodeCursor(page1.NextCursor!);
+        Assert.Equal(Path.GetFileName(path), cursorName);
+        Assert.True(cursorOffset > 0);
+
+        // 同名换代：写入新对象后 rename 覆盖，旧 inode 被替换。
+        // 新文件第一条记录与旧记录等长，旧偏移仍是合法记录边界，
+        // 只有文件对象身份能识别换代，必须按 InvalidCursor 拒绝。
+        var replacement = path + ".tmp";
+        await File.WriteAllLinesAsync(replacement, new[]
+        {
+            "{\"@t\":\"2026-12-01T00:00:00Z\",\"@m\":\"new-0\"}",
+            "{\"@t\":\"2026-12-01T00:01:00Z\",\"@m\":\"new-1\"}",
+            "{\"@t\":\"2026-12-01T00:02:00Z\",\"@m\":\"new-2\"}",
+        });
+        File.Move(replacement, path, overwrite: true);
+
+        FileObjectIdentity after;
+        using (var stream = File.OpenRead(path))
+        {
+            var identity = FileObjectIdentityReader.TryGet(stream);
+            Assert.True(identity.Available);
+            after = identity.Identity;
+        }
+        Assert.NotEqual(before, after);
+
+        var bytes = await File.ReadAllBytesAsync(path);
+        Assert.InRange(cursorOffset, 1, bytes.Length);
+        Assert.Equal((byte)'\n', bytes[cursorOffset - 1]);
+
+        var ex = await Assert.ThrowsAsync<DomainException>(
+            () => service.QueryAsync(new OpsLogsQuery
+            {
+                File = Path.GetFileName(path),
+                Limit = 1,
+                Cursor = page1.NextCursor
+            }));
+        Assert.Equal(40002, ex.ErrorCode);
+
+        // 篡改游标内的对象身份同样必须拒绝，不能只校验文件名与偏移。
+        var decoded = System.Text.Encoding.UTF8.GetString(
+            Convert.FromBase64String(page1.NextCursor!));
+        var parts = decoded.Split(':');
+        Assert.Equal(6, parts.Length);
+        var forged = string.Join(
+            ':', "v2", parts[1], parts[2],
+            (ulong.Parse(parts[3]) + 1).ToString(
+                System.Globalization.CultureInfo.InvariantCulture),
+            parts[4], parts[5]);
+        var forgedCursor = Convert.ToBase64String(
+            System.Text.Encoding.UTF8.GetBytes(forged));
+        var forgedEx = await Assert.ThrowsAsync<DomainException>(
+            () => service.QueryAsync(new OpsLogsQuery
+            {
+                File = Path.GetFileName(path),
+                Limit = 1,
+                Cursor = forgedCursor
+            }));
+        Assert.Equal(40002, forgedEx.ErrorCode);
+    }
+
     private static (string FileName, long Offset) DecodeCursor(string cursor)
     {
         var decoded = System.Text.Encoding.UTF8.GetString(
             Convert.FromBase64String(cursor));
-        var separator = decoded.LastIndexOf(':');
-        Assert.True(separator > 0);
+        var parts = decoded.Split(':');
+        Assert.Equal(6, parts.Length);
+        Assert.Equal("v2", parts[0]);
         return (
-            decoded[..separator],
+            parts[1],
             long.Parse(
-                decoded[(separator + 1)..],
+                parts[2],
                 System.Globalization.CultureInfo.InvariantCulture));
     }
 

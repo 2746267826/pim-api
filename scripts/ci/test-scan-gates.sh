@@ -160,6 +160,139 @@ if grep -Fq 'NORMAL-OPS-MARKER' "$missing_out"; then
 fi
 echo "status=ok group=api mode=missing-value rc=${missing_rc}"
 
+# ── 逐值脱敏 I/O 故障：只允许固定分类/计数/关联号 ────────────────────
+# 复审 6148436009 阻断 1：底层读取、解析和权限异常不得把 traceback、路径、
+# 原始异常消息、日志正文或凭据原值带到扫描前控制台。
+io_sentinel="PIM-IO-SENTINEL-$(openssl rand -hex 8)"
+io_marker="PIM-LOG-BODY-$(openssl rand -hex 8)"
+io_value="PIM-VALUE-$(openssl rand -hex 16)"
+io_root="$root/api-redact-io"
+mkdir -p "$io_root"
+
+assert_io_console_clean() {
+  local label="$1" out="$2"
+  for forbidden in \
+    'Traceback' 'PermissionError' 'IsADirectoryError' 'FileNotFoundError' \
+    'NotADirectoryError' 'Errno' 'Permission denied' 'Is a directory' \
+    'No such file or directory' "$io_sentinel" "$io_marker" "$io_value"; do
+    if grep -Fq -- "$forbidden" "$out"; then
+      echo "::error::scan-gates io/${label}: 控制台出现禁止文本 ${forbidden}"
+      exit 1
+    fi
+  done
+}
+
+# 1) 值文件不存在：固定失败，不回显路径。
+missing_value_io="$io_root/missing-value-file"
+mkdir -p "$missing_value_io"
+printf '%s\n' "$io_marker" > "$missing_value_io/api.log"
+missing_value_out="$missing_value_io/helper.out"
+missing_value_rc=0
+env \
+  RUNNER_TEMP="$missing_value_io" \
+  FORCE_SCAN_MODE=none \
+  GITHUB_RUN_ID=selftest \
+  GITHUB_RUN_ATTEMPT=1 \
+  GITHUB_JOB=scan-api-missing-value-io \
+  bash "$repo_root/scripts/ci/scan-acceptance-artifacts.sh" api \
+  > "$missing_value_out" 2>&1 || missing_value_rc=$?
+if [ "$missing_value_rc" -ne 2 ] \
+  || ! grep -Fq '凭据值文件缺失' "$missing_value_out" \
+  || ! grep -Fq '不上传工件' "$missing_value_out"; then
+  echo "::error::scan-gates io/missing-value-file: rc=${missing_value_rc} expected=2"
+  exit 1
+fi
+assert_io_console_clean missing-value-file "$missing_value_out"
+echo "status=ok group=api mode=missing-value-file-io rc=${missing_value_rc}"
+
+# 2) 值文件是目录：等价于不可读，固定失败。
+directory_value="$io_root/directory-value-file"
+mkdir -p "$directory_value/bootstrap-token"
+printf '%s\n' "$io_marker" > "$directory_value/api.log"
+directory_value_out="$directory_value/helper.out"
+directory_value_rc=0
+env \
+  RUNNER_TEMP="$directory_value" \
+  FORCE_SCAN_MODE=none \
+  GITHUB_RUN_ID=selftest \
+  GITHUB_RUN_ATTEMPT=1 \
+  GITHUB_JOB=scan-api-directory-value \
+  bash "$repo_root/scripts/ci/scan-acceptance-artifacts.sh" api \
+  > "$directory_value_out" 2>&1 || directory_value_rc=$?
+if [ "$directory_value_rc" -ne 2 ] \
+  || ! grep -Fq '凭据值文件缺失' "$directory_value_out" \
+  || ! grep -Fq '不上传工件' "$directory_value_out"; then
+  echo "::error::scan-gates io/directory-value-file: rc=${directory_value_rc} expected=2"
+  exit 1
+fi
+assert_io_console_clean directory-value-file "$directory_value_out"
+echo "status=ok group=api mode=directory-value-file rc=${directory_value_rc}"
+
+# 3) 通用脱敏目标不可读（目录）：调用方必须捕获 stderr 并输出固定分类。
+artifact_directory="$io_root/artifact-is-directory"
+mkdir -p "$artifact_directory/api.log"
+printf '%s\n' "$io_marker" > "$artifact_directory/acceptance.log"
+artifact_directory_out="$artifact_directory/helper.out"
+artifact_directory_rc=0
+env \
+  RUNNER_TEMP="$artifact_directory" \
+  FORCE_SCAN_MODE=none \
+  GITHUB_RUN_ID=selftest \
+  GITHUB_RUN_ATTEMPT=1 \
+  GITHUB_JOB=scan-api-artifact-directory \
+  bash "$repo_root/scripts/ci/scan-acceptance-artifacts.sh" api \
+  > "$artifact_directory_out" 2>&1 || artifact_directory_rc=$?
+if [ "$artifact_directory_rc" -ne 2 ] \
+  || ! grep -Fq '通用脱敏失败（api.log）' "$artifact_directory_out" \
+  || ! grep -Fq '不上传工件' "$artifact_directory_out"; then
+  echo "::error::scan-gates io/artifact-is-directory: rc=${artifact_directory_rc} expected=2"
+  exit 1
+fi
+assert_io_console_clean artifact-is-directory "$artifact_directory_out"
+echo "status=ok group=api mode=artifact-is-directory rc=${artifact_directory_rc}"
+
+# 4) 逐值脱敏器真实读取异常：目录（所有用户）或权限拒绝（非 root）。
+#    异常正文含唯一哨兵目录名，必须零出现。
+python_io="$io_root/python-io-failure"
+mkdir -p "$python_io/$io_sentinel"
+printf '%s\n' "$io_value" > "$python_io/value"
+python_io_out="$python_io/helper.out"
+python_io_rc=0
+bash "$repo_root/scripts/ci/bootstrap-token.sh" \
+  redact-value-file "$python_io/value" "$python_io/$io_sentinel" \
+  > "$python_io_out" 2>&1 || python_io_rc=$?
+if [ "$python_io_rc" -ne 2 ] \
+  || ! grep -Fq 'scanner-error' "$python_io_out"; then
+  echo "::error::scan-gates io/python-read-directory: rc=${python_io_rc} expected=2"
+  exit 1
+fi
+assert_io_console_clean python-read-directory "$python_io_out"
+echo "status=ok group=api mode=python-read-directory rc=${python_io_rc}"
+
+permission_artifact="$python_io/$io_sentinel/artifact.jsonl"
+if printf '%s\n' 'normal' > "$permission_artifact" 2>/dev/null; then
+  chmod 000 "$permission_artifact" 2>/dev/null || true
+  if cat -- "$permission_artifact" >/dev/null 2>&1; then
+    # 以 root 运行时 000 仍可读，用目录触发同一条 Python I/O 异常路径。
+    rm -f -- "$permission_artifact"
+    mkdir -p "$permission_artifact"
+  fi
+fi
+permission_out="$python_io/permission.out"
+permission_rc=0
+bash "$repo_root/scripts/ci/bootstrap-token.sh" \
+  redact-value-file "$python_io/value" "$permission_artifact" \
+  > "$permission_out" 2>&1 || permission_rc=$?
+if [ "$permission_rc" -ne 2 ] \
+  || ! grep -Fq 'scanner-error' "$permission_out"; then
+  echo "::error::scan-gates io/permission-artifact: rc=${permission_rc} expected=2"
+  exit 1
+fi
+assert_io_console_clean permission-artifact "$permission_out"
+echo "status=ok group=api mode=permission-artifact rc=${permission_rc}"
+
+chmod -R u+rwX "$python_io" 2>/dev/null || true
+
 python3 "$repo_root/scripts/ci/acceptance_output.py" --self-test
 python3 "$repo_root/scripts/ci/api-acceptance.py" --self-test
 python3 "$repo_root/scripts/ci/first-admin-multiprocess-acceptance.py" --self-test

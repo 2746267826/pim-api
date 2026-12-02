@@ -151,13 +151,24 @@ def data_of(payload):
 
 
 def cursor_is_boundary(path: pathlib.Path, expected_name: str, cursor: str) -> bool:
-    """核验服务签发游标只落在完整 JSONL 记录边界（0 或前一字节为换行）。"""
+    """核验服务签发游标绑定对象身份且只落在完整 JSONL 记录边界。
+
+    游标格式为 Base64("v2:<file>:<offset>:<device>:<fileId>:<length>")。
+    """
     try:
         decoded = base64.b64decode(cursor, validate=True).decode("utf-8")
-        name, raw_offset = decoded.rsplit(":", 1)
+        parts = decoded.split(":")
+        if len(parts) != 6 or parts[0] != "v2":
+            return False
+        name, raw_offset, raw_device, raw_file_id, raw_length = parts[1:]
         offset = int(raw_offset)
+        device = int(raw_device)
+        file_id = int(raw_file_id)
+        length = int(raw_length)
         data = path.read_bytes()
         if name != expected_name or offset < 0 or offset > len(data):
+            return False
+        if device <= 0 or file_id <= 0 or length < offset:
             return False
         if offset == 0:
             return True
@@ -781,6 +792,7 @@ def main() -> int:
                 collected = []
                 pages = 0
                 cursor = None
+                first_cursor = None
                 boundary_ok = True
                 while pages < 10:
                     page_params = {
@@ -804,6 +816,8 @@ def main() -> int:
                     pages += 1
                     next_cursor = page_data.get("nextCursor")
                     if next_cursor:
+                        if first_cursor is None:
+                            first_cursor = next_cursor
                         boundary_ok = (
                             boundary_ok
                             and cursor_is_boundary(
@@ -833,6 +847,8 @@ def main() -> int:
 
                 invalid_cursors = [
                     ("非 base64", "not-base64"),
+                    ("旧格式无对象身份", base64.b64encode(
+                        f"{synthetic_name}:0".encode()).decode()),
                     ("记录中间偏移", base64.b64encode(
                         f"{synthetic_name}:1".encode()).decode()),
                     ("越过 EOF", base64.b64encode(
@@ -858,6 +874,37 @@ def main() -> int:
                 check("无效游标全部拒绝",
                       invalid_ok == len(invalid_cursors),
                       rejected=invalid_ok, total=len(invalid_cursors))
+
+                # 篡改游标里的对象身份（设备号）必须拒绝；否则同名换代
+                # 可以通过重签偏移绕过身份绑定。
+                forged_ok = False
+                try:
+                    forged_parts = base64.b64decode(
+                        first_cursor or "", validate=True).decode(
+                            "utf-8").split(":")
+                    if len(forged_parts) == 6 and forged_parts[0] == "v2":
+                        forged_parts[3] = str(int(forged_parts[3]) + 1)
+                        forged_cursor = base64.b64encode(
+                            ":".join(forged_parts).encode()).decode()
+                        forged_params = urllib.parse.urlencode({
+                            "file": synthetic_name,
+                            "limit": 2,
+                            "cursor": forged_cursor,
+                        })
+                        forged_status, forged_payload = call(
+                            "GET",
+                            "/api/v1/ops/logs/query?" + forged_params,
+                            ops=True)
+                        forged_code = (
+                            forged_payload.get("code")
+                            if isinstance(forged_payload, dict) else None)
+                        forged_ok = (
+                            forged_status == 400 and forged_code == 40002)
+                except Exception:
+                    forged_ok = False
+                check("篡改对象身份的游标被拒绝",
+                      forged_ok,
+                      error="forged-cursor-accepted")
 
                 # 跨文件分页：三份 .jsonl 中中间一份不可读（悬空链接），
                 # 首页只能包含前后两份健康文件；服务签发的下一页游标必须
@@ -913,9 +960,10 @@ def main() -> int:
                     try:
                         cross_decoded = base64.b64decode(
                             cross_cursor or "", validate=True).decode("utf-8")
-                        cross_cursor_name, cross_raw_offset = (
-                            cross_decoded.rsplit(":", 1))
-                        cross_cursor_offset = int(cross_raw_offset)
+                        cross_parts = cross_decoded.split(":")
+                        if len(cross_parts) == 6 and cross_parts[0] == "v2":
+                            cross_cursor_name = cross_parts[1]
+                            cross_cursor_offset = int(cross_parts[2])
                     except Exception:
                         pass
 

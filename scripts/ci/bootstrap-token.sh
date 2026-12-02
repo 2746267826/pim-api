@@ -20,11 +20,20 @@ set -euo pipefail
 
 MODE="${1:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CORRELATION="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-${GITHUB_JOB:-local}"
+
+# Q01 复审 6148436009 阻断 1：底层读取/解析/权限异常只允许转换成固定类别、
+# 退出码和关联号。诊断不得包含路径、异常正文、响应正文或凭据原值，调用方
+# 也不应依赖 stderr 来了解失败原因。
+scan_error() {
+  echo "::error::scanner-error：$1（关联号 ${CORRELATION}）"
+}
 
 redact_line() {
   sed -E \
     -e 's/PIM_BOOTSTRAP_TOKEN=[A-Za-z0-9_-]+/PIM_BOOTSTRAP_TOKEN=[REDACTED_BOOTSTRAP_TOKEN]/g' \
-    -e 's/"BootstrapToken"[[:space:]]*:[[:space:]]*"[^"]*"/"BootstrapToken":"[REDACTED_BOOTSTRAP_TOKEN]"/g'
+    -e 's/"BootstrapToken"[[:space:]]*:[[:space:]]*"[^"]*"/"BootstrapToken":"[REDACTED_BOOTSTRAP_TOKEN]"/g' \
+    2>/dev/null
 }
 
 extract() {
@@ -35,11 +44,11 @@ extract() {
 
   for _ in $(seq 1 "$wait_seconds"); do
     if [ -f "$log_file" ]; then
-      token="$(grep -oE '"BootstrapToken":"[A-Za-z0-9_-]{20,128}"' "$log_file" \
-        | tail -n 1 | sed -E 's/^"BootstrapToken":"//; s/"$//' || true)"
+      token="$(grep -oE '"BootstrapToken":"[A-Za-z0-9_-]{20,128}"' "$log_file" 2>/dev/null \
+        | tail -n 1 | sed -E 's/^"BootstrapToken":"//; s/"$//' 2>/dev/null || true)"
       if [ -z "$token" ]; then
-        token="$(grep -oE 'PIM_BOOTSTRAP_TOKEN=[A-Za-z0-9_-]{20,128}' "$log_file" \
-          | tail -n 1 | cut -d= -f2- || true)"
+        token="$(grep -oE 'PIM_BOOTSTRAP_TOKEN=[A-Za-z0-9_-]{20,128}' "$log_file" 2>/dev/null \
+          | tail -n 1 | cut -d= -f2- 2>/dev/null || true)"
       fi
     fi
     [ -n "$token" ] && break
@@ -50,7 +59,7 @@ extract() {
     # 只输出文件级摘要，不回显私有启动日志正文（失败时正文可能含未预期格式的凭据）。
     bash "$SCRIPT_DIR/log-diagnostic.sh" \
       "启动日志未出现一次性 bootstrap token（等待 ${wait_seconds}s）" \
-      "$log_file" || true
+      "$log_file" 2>/dev/null || true
     exit 1
   fi
 
@@ -67,7 +76,7 @@ extract() {
   fi
 
   # token 走 fd 3，不进 argv / 环境变量，避免出现在进程参数里。
-  python3 - "$log_file" 3<<<"$token" <<'PY'
+  if ! python3 - "$log_file" 3<<<"$token" <<'PY' 2>/dev/null
 from pathlib import Path
 import os
 import sys
@@ -81,6 +90,10 @@ if redacted != raw:
 if token in log_path.read_bytes():
     raise SystemExit("bootstrap token 仍在日志中：脱敏失败")
 PY
+  then
+    scan_error "启动日志脱敏失败"
+    return 1
+  fi
 
   # 只输出来源、布尔状态和长度计数，不输出令牌值。
   echo "startup_token_source=private-startup-log"
@@ -92,33 +105,35 @@ assert_absent() {
   local value="${1:?assert-absent 需要待检查值}"
   shift
   if [ -z "$value" ]; then
-    echo "::error::scanner-error：assert-absent 收到空值，无法做逐值检查"
+    scan_error "待检查值为空，无法做逐值检查"
     return 2
   fi
   local failed=0
-  local scanner_error=0
+  local tool_error=0
+  local index=0
   for file in "$@"; do
+    index=$((index + 1))
     if [ ! -e "$file" ]; then
-      echo "::error::scanner-error：文件缺失（$(basename -- "$file")）"
-      scanner_error=1
+      scan_error "工件缺失（序号 ${index}）"
+      tool_error=1
       continue
     fi
     local rc=0
-    printf '%s\n' "$value" | grep -Fq -f - -- "$file" || rc=$?
+    printf '%s\n' "$value" | grep -Fq -f - -- "$file" 2>/dev/null || rc=$?
     case "$rc" in
       0)
-        echo "::error::敏感原值命中（$(basename -- "$file")）"
+        scan_error "敏感原值命中（序号 ${index}）"
         failed=1
         ;;
       1)
         ;;
       *)
-        echo "::error::scanner-error：grep rc=${rc}（$(basename -- "$file")）"
-        scanner_error=1
+        scan_error "逐值检查工具失败（序号 ${index}，rc=${rc}）"
+        tool_error=1
         ;;
     esac
   done
-  [ "$scanner_error" = "0" ] || return 2
+  [ "$tool_error" = "0" ] || return 2
   [ "$failed" = "0" ] || return 1
   echo "逐值检查通过：$# 个工件不含敏感原值"
 }
@@ -127,17 +142,19 @@ redact_value() {
   local value="${1:?redact-value 需要待脱敏值}"
   shift
   if [ -z "$value" ]; then
-    echo "::error::redact-value 收到空值，无法做逐值检查"
+    scan_error "待脱敏值为空，无法做逐值检查"
     exit 1
   fi
   local found=0
+  local index=0
   for file in "$@"; do
+    index=$((index + 1))
     if [ ! -e "$file" ]; then
-      echo "::error::scanner-error：文件缺失（$(basename -- "$file")）"
+      scan_error "工件缺失（序号 ${index}）"
       return 2
     fi
     local count
-    if ! count="$(python3 - "$file" 3<<<"$value" <<'PY'
+    if ! count="$(python3 - "$file" 3<<<"$value" <<'PY' 2>/dev/null
 from pathlib import Path
 import os
 import sys
@@ -151,17 +168,17 @@ if count:
 print(count)
 PY
     )"; then
-      echo "::error::scanner-error：脱敏器失败（$(basename -- "$file")）"
+      scan_error "脱敏器失败（序号 ${index}）"
       return 2
     fi
     case "$count" in
       ''|*[!0-9]*)
-        echo "::error::scanner-error：脱敏器输出不可解析（$(basename -- "$file")）"
+        scan_error "脱敏器输出不可解析（序号 ${index}）"
         return 2
         ;;
     esac
     if [ "$count" != "0" ]; then
-      echo "::error::敏感原值命中（$(basename -- "$file")，已原地脱敏，出现 ${count} 次）"
+      scan_error "敏感原值命中（序号 ${index}，已原地脱敏，出现 ${count} 次）"
       found=1
     fi
   done
@@ -173,12 +190,12 @@ redact_value_file() {
   local value_file="${1:?redact-value-file 需要值文件}"
   shift
   if [ ! -f "$value_file" ]; then
-    echo "::error::scanner-error：值文件不存在（$(basename -- "$value_file")）"
+    scan_error "值文件缺失或不可读"
     return 2
   fi
   local value
-  if ! value="$(cat -- "$value_file")"; then
-    echo "::error::scanner-error：值文件不可读（$(basename -- "$value_file")）"
+  if ! value="$(cat -- "$value_file" 2>/dev/null)"; then
+    scan_error "值文件不可读"
     return 2
   fi
   redact_value "$value" "$@"
@@ -188,12 +205,12 @@ assert_absent_file() {
   local value_file="${1:?assert-absent-file 需要值文件}"
   shift
   if [ ! -f "$value_file" ]; then
-    echo "::error::scanner-error：值文件不存在（$(basename -- "$value_file")）"
+    scan_error "值文件缺失或不可读"
     return 2
   fi
   local value
-  if ! value="$(cat -- "$value_file")"; then
-    echo "::error::scanner-error：值文件不可读（$(basename -- "$value_file")）"
+  if ! value="$(cat -- "$value_file" 2>/dev/null)"; then
+    scan_error "值文件不可读"
     return 2
   fi
   assert_absent "$value" "$@"

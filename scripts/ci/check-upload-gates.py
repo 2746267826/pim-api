@@ -46,6 +46,8 @@ FORBIDDEN_PATTERNS = [
     (re.compile(r'(?:ok|bad)\s+"[^"]*\$(?:ASSET|HTML|FH|CODE)'),
      "冒烟诊断禁止引用上游/响应变量"),
 ]
+FAILURE_BRANCH = 'if [ "$SCAN_RC" -ne 0 ]; then'
+SAFE_TRUE = 'echo "safe=true" >> "$GITHUB_OUTPUT"'
 
 
 def split_steps(text: str) -> list[tuple[str, str]]:
@@ -83,7 +85,7 @@ def validate(text: str) -> list[str]:
             errors.append(f"扫描步骤 #{index} 缺少 if: always()")
         if SCAN_INIT not in step:
             errors.append(f"扫描步骤 #{index} 未先写 safe=false/scan_status=scanner-error")
-        if 'echo "safe=true" >> "$GITHUB_OUTPUT"' not in step:
+        if SAFE_TRUE not in step:
             errors.append(f"扫描步骤 #{index} 未在成功时写 safe=true")
         if 'echo "scan_status=clean" >> "$GITHUB_OUTPUT"' not in step:
             errors.append(f"扫描步骤 #{index} 未在成功时写 scan_status=clean")
@@ -93,6 +95,15 @@ def validate(text: str) -> list[str]:
             errors.append(f"扫描步骤 #{index} 未调用统一扫描器或缺少超时")
         if "set -euo pipefail" not in step:
             errors.append(f"扫描步骤 #{index} 缺少 set -euo pipefail")
+        if FAILURE_BRANCH not in step:
+            errors.append(f"扫描步骤 #{index} 缺少扫描失败分支")
+        elif SAFE_TRUE in step:
+            failure_at = step.index(FAILURE_BRANCH)
+            success_at = step.index(SAFE_TRUE)
+            if failure_at > success_at:
+                errors.append(f"扫描步骤 #{index} 失败分支位于 safe=true 之后")
+            elif "exit 1" not in step[failure_at:success_at]:
+                errors.append(f"扫描步骤 #{index} 失败分支未在 safe=true 前退出")
 
     for upload_index, name, step in uploads:
         if UPLOAD_GATE not in step:
@@ -172,6 +183,10 @@ def self_test(text: str) -> list[str]:
                 'ok "构建产物可访问（$ASSET）"',
                 1),
         ),
+        (
+            "scan failure keeps safe=true",
+            text.replace("exit 1", "exit 0"),
+        ),
     ]
     for label, mutated in mutations:
         if mutated == text:
@@ -204,7 +219,7 @@ def main(argv: list[str]) -> int:
 
     print(f"✅ 上传门禁静态检查通过：{path}（3 个扫描步骤、3 个硬门禁上传、诊断无完整日志行）")
     if selftest:
-        print("✅ 检查器自测通过：8 个变异均被检出")
+        print("✅ 检查器自测通过：9 个变异均被检出")
     return 0
 
 
