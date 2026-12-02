@@ -663,6 +663,13 @@ async function verifyStoredFixedMember(
         error: `ink 原始 JSON 长度不一致（${inkJsonBytes.length} != ${ink.rawInkJsonSize}）`,
       }
     }
+    const inkActual = await sha256Hex(inkJsonBytes)
+    if (inkActual !== ink.sha256) {
+      return {
+        ok: false,
+        error: `ink 摘要不一致（${inkActual} != ${ink.sha256}）`,
+      }
+    }
     let parsedRawInk: unknown
     try {
       parsedRawInk = JSON.parse(ink.rawInkJson)
@@ -671,13 +678,6 @@ async function verifyStoredFixedMember(
     }
     if (!jsonValuesEqual(parsedRawInk, ink.ink)) {
       return { ok: false, error: 'ink 解析对象与原始 JSON 不一致' }
-    }
-    const inkActual = await sha256Hex(inkJsonBytes)
-    if (inkActual !== ink.sha256) {
-      return {
-        ok: false,
-        error: `ink 摘要不一致（${inkActual} != ${ink.sha256}）`,
-      }
     }
     const previewActual = await sha256Hex(ink.bytes)
     if (previewActual !== ink.previewSha256) {
