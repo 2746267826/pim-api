@@ -1365,6 +1365,9 @@ public sealed class NoteMcpOperationStoreRealDbTests
         public Task<NoteMcpOperationRow?> FindAsync(Guid owner, Guid requestId,
             CancellationToken ct) => inner.FindAsync(owner, requestId, ct);
 
+        public Task<long> CountRetainedResponsesAsync(Guid owner, CancellationToken ct)
+            => inner.CountRetainedResponsesAsync(owner, ct);
+
         public Task<bool> IsResponseRetainedAsync(Guid owner, Guid requestId,
             DateTimeOffset now, CancellationToken ct)
             => inner.IsResponseRetainedAsync(owner, requestId, now, ct);
@@ -1401,6 +1404,9 @@ public sealed class NoteMcpOperationStoreRealDbTests
         public Task<NoteMcpOperationRow?> FindAsync(Guid owner, Guid requestId,
             CancellationToken ct) => inner.FindAsync(owner, requestId, ct);
 
+        public Task<long> CountRetainedResponsesAsync(Guid owner, CancellationToken ct)
+            => inner.CountRetainedResponsesAsync(owner, ct);
+
         public Task<bool> IsResponseRetainedAsync(Guid owner, Guid requestId,
             DateTimeOffset now, CancellationToken ct)
             => inner.IsResponseRetainedAsync(owner, requestId, now, ct);
@@ -1436,6 +1442,9 @@ public sealed class NoteMcpOperationStoreRealDbTests
 
         public Task<NoteMcpOperationRow?> FindAsync(Guid owner, Guid requestId,
             CancellationToken ct) => inner.FindAsync(owner, requestId, ct);
+
+        public Task<long> CountRetainedResponsesAsync(Guid owner, CancellationToken ct)
+            => inner.CountRetainedResponsesAsync(owner, ct);
 
         public Task<bool> IsResponseRetainedAsync(Guid owner, Guid requestId,
             DateTimeOffset now, CancellationToken ct)
@@ -1480,6 +1489,9 @@ public sealed class NoteMcpOperationStoreRealDbTests
 
         public Task<NoteMcpOperationRow?> FindAsync(Guid owner, Guid requestId,
             CancellationToken ct) => inner.FindAsync(owner, requestId, ct);
+
+        public Task<long> CountRetainedResponsesAsync(Guid owner, CancellationToken ct)
+            => inner.CountRetainedResponsesAsync(owner, ct);
 
         public Task<bool> IsResponseRetainedAsync(Guid owner, Guid requestId,
             DateTimeOffset now, CancellationToken ct)

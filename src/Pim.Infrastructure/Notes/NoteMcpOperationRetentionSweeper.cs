@@ -74,6 +74,9 @@ public sealed class NoteMcpOperationRetentionSweeper(
             {
                 var result = await ledger.PurgeResponsesAsync(owner, now, ct);
                 folded += result.FoldedResponses;
+                // The fold committed above; re-read the committed retained count so this
+                // instance's level-1 gauge follows the fold even when the account stays idle.
+                await NoteMcpOperationUsagePublisher.PublishRetainedAsync(ledger, owner, logger);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {

@@ -108,6 +108,12 @@ internal interface INoteMcpOperationLedger
     Task<NoteMcpOperationRow?> FindAsync(Guid owner, Guid requestId, CancellationToken ct);
 
     /// <summary>
+    /// Current number of completed identities whose full response body is still retained.
+    /// Used to republish the per-owner level-1 gauge after a fold commits.
+    /// </summary>
+    Task<long> CountRetainedResponsesAsync(Guid owner, CancellationToken ct);
+
+    /// <summary>
     /// True only while the completed response is both inside the retention window and within
     /// the newest <see cref="NoteMcpOperationOptions.MaxCompletedResponsesPerOwner"/> retained
     /// bodies. Historical over-cap rows therefore fail closed before a repair write.
@@ -212,6 +218,12 @@ internal sealed class PostgresNoteMcpOperationLedger(
         var entity = await db.NoteMcpOperations.AsNoTracking()
             .SingleOrDefaultAsync(x => x.OwnerId == owner && x.RequestId == requestId, ct);
         return entity is null ? null : Map(entity);
+    }
+
+    public async Task<long> CountRetainedResponsesAsync(Guid owner, CancellationToken ct)
+    {
+        await using var db = new PimDbContext(options);
+        return await CountRetainedResponsesAsync(db, owner, ct);
     }
 
     public async Task<NoteMcpOperationCompletionResult> CompleteAsync(Guid owner, Guid requestId,

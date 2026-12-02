@@ -722,6 +722,13 @@ public sealed class NoteMcpOperationStoreTests
                 return _rows.GetValueOrDefault((owner, requestId));
         }
 
+        public async Task<long> CountRetainedResponsesAsync(Guid owner, CancellationToken ct)
+        {
+            await Task.Yield();
+            lock (_gate)
+                return CountRetained(owner);
+        }
+
         public async Task<bool> IsResponseRetainedAsync(Guid owner, Guid requestId,
             DateTimeOffset now, CancellationToken ct)
         {

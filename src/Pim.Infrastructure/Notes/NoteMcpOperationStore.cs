@@ -173,7 +173,7 @@ public sealed class NoteMcpOperationStore
         }
         WarnRetainedResponseThreshold(owner, completion.RetainedResponsesBefore,
             completion.RetainedResponsesAfter);
-        SetRetainedUsageMetric(owner, completion.RetainedResponsesAfter);
+        await NoteMcpOperationUsagePublisher.PublishRetainedAsync(_ledger, owner, _logger);
         return result;
     }
 
@@ -391,6 +391,7 @@ public sealed class NoteMcpOperationStore
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             await _ledger.PurgeResponseAsync(owner, requestId, _clock.GetUtcNow(), timeout.Token);
+            await NoteMcpOperationUsagePublisher.PublishRetainedAsync(_ledger, owner, _logger);
         }
         catch (Exception error)
         {
@@ -402,9 +403,6 @@ public sealed class NoteMcpOperationStore
 
     private static void SetIdentityUsageMetric(Guid owner, long count)
         => PimMetrics.NativeNoteMcpIdentities.WithLabels(owner.ToString("D")).Set(count);
-
-    private static void SetRetainedUsageMetric(Guid owner, long count)
-        => PimMetrics.NativeNoteMcpRetainedResponses.WithLabels(owner.ToString("D")).Set(count);
 
     private void WarnIdentityThreshold(Guid owner, long previous, long current)
     {

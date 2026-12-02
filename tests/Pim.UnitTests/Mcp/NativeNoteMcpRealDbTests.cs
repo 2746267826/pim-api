@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Pim.Core.Ai;
 using Pim.Core.Common;
@@ -914,6 +915,119 @@ public sealed class NativeNoteMcpRealDbTests
             .Single(item => item.GetProperty("ownerId").GetGuid() == host.UserB);
         Assert.True(owner.GetProperty("retainedResponseWarning").GetBoolean());
         Assert.False(owner.GetProperty("identityWarning").GetBoolean());
+    }
+
+    [SkippableFact]
+    public async Task RetentionSweepUpdatesLevelOneGaugeWithoutChangingIdentityOrWarnings()
+    {
+        await using var host = await McpHost.CreateAsync();
+        var seedNoteId = Guid.NewGuid();
+        await host.SeedOperationRowsAsync(host.UserB, seedNoteId, 39_999, retained: true,
+            DateTimeOffset.UtcNow);
+
+        var noteId = Guid.NewGuid();
+        var requestId = Guid.NewGuid();
+        var args = new
+        {
+            noteId,
+            requestId = requestId.ToString("D"),
+            packageBase64 = Convert.ToBase64String(Package(
+                NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId))),
+            promote = true,
+        };
+
+        // The real MCP write takes the seeded account from 39,999 to 40,000 retained full
+        // responses. The account is then left without any MCP read or write until the sweep.
+        var uploaded = await host.CallAsync(host.McpBWrite, "upload_native_note_package", args);
+        Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
+        Assert.Equal(40_000, await host.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == host.UserB));
+        Assert.Equal(40_000, await host.Db.NoteMcpOperations.CountAsync(x =>
+            x.OwnerId == host.UserB && x.State == "completed" && x.ResponseJson != null));
+
+        var written = await host.Db.NoteMcpOperations.AsNoTracking().SingleAsync(x =>
+            x.OwnerId == host.UserB && x.RequestId == requestId);
+        var fingerprint = written.Fingerprint;
+        var createdAt = written.CreatedAt;
+        var operationId = written.OperationId;
+
+        var beforeMetrics = await host.RestA.GetStringAsync("/metrics");
+        Assert.Equal(40_000d, OwnerGauge(beforeMetrics,
+            "pim_native_note_mcp_retained_responses", host.UserB));
+        Assert.Equal(40_000d, OwnerGauge(beforeMetrics,
+            "pim_native_note_mcp_identities", host.UserB));
+        var levelOneWarningsBefore = CapacityWarningCount(beforeMetrics, "retained_responses");
+        var levelTwoWarningsBefore = CapacityWarningCount(beforeMetrics, "identities");
+
+        // Simulate the retention window elapsing for exactly the real write identity. No MCP
+        // request runs between this state change and the production background sweep path.
+        var expiredCompletedAt = DateTimeOffset.UtcNow - TimeSpan.FromDays(366);
+        await host.Db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE "note_mcp_operations"
+            SET "completed_at" = {expiredCompletedAt}
+            WHERE "owner_id" = {host.UserB}
+              AND "request_id" = {requestId}
+            """);
+
+        var sweep = await host.RetentionSweeper.SweepOnceAsync(CancellationToken.None);
+        Assert.Equal(1, sweep.OwnersScanned);
+        Assert.Equal(1, sweep.FoldedResponses);
+        Assert.Equal(0, sweep.FailedOwners);
+
+        Assert.Equal(39_999, await host.Db.NoteMcpOperations.CountAsync(x =>
+            x.OwnerId == host.UserB && x.State == "completed" && x.ResponseJson != null));
+        Assert.Equal(40_000, await host.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == host.UserB));
+        var expired = await host.Db.NoteMcpOperations.AsNoTracking().SingleAsync(x =>
+            x.OwnerId == host.UserB && x.RequestId == requestId);
+        Assert.Equal("completed", expired.State);
+        Assert.Null(expired.ResponseJson);
+        Assert.NotNull(expired.ResponsePurgedAt);
+        Assert.Equal(fingerprint, expired.Fingerprint);
+        Assert.Equal(createdAt, expired.CreatedAt);
+        Assert.Equal(operationId, expired.OperationId);
+        Assert.Equal(noteId, expired.NoteId);
+
+        var afterMetrics = await host.RestA.GetStringAsync("/metrics");
+        Assert.Equal(39_999d, OwnerGauge(afterMetrics,
+            "pim_native_note_mcp_retained_responses", host.UserB));
+        Assert.Equal(40_000d, OwnerGauge(afterMetrics,
+            "pim_native_note_mcp_identities", host.UserB));
+        Assert.Equal(levelOneWarningsBefore,
+            CapacityWarningCount(afterMetrics, "retained_responses"), 6);
+        Assert.Equal(levelTwoWarningsBefore,
+            CapacityWarningCount(afterMetrics, "identities"), 6);
+
+        var status = await host.CallAsync(host.McpBRead, "get_native_note_operation",
+            new { noteId, requestId = requestId.ToString("D") });
+        Assert.False(status.IsError, status.Payload.GetRawText());
+        var statusData = status.Payload.GetProperty("data");
+        Assert.Equal("succeeded", statusData.GetProperty("state").GetString());
+        Assert.Contains("超过保留期",
+            statusData.GetProperty("receipt").GetProperty("message").GetString());
+
+        var versionsBefore = await host.CallAsync(host.McpBRead, "get_native_note_versions",
+            new { noteId });
+        Assert.False(versionsBefore.IsError, versionsBefore.Payload.GetRawText());
+        Assert.Equal(1, versionsBefore.Payload.GetProperty("data")
+            .GetProperty("total").GetInt32());
+
+        var replay = await host.CallAsync(host.McpBWrite, "upload_native_note_package", args);
+        Assert.True(replay.IsError, replay.Payload.GetRawText());
+        Assert.Equal(409, replay.Payload.GetProperty("code").GetInt32());
+        var replayDetails = replay.Payload.GetProperty("details");
+        Assert.Equal(40901, replayDetails.GetProperty("code").GetInt32());
+        Assert.Contains("超过保留期", replayDetails.GetProperty("message").GetString());
+        Assert.DoesNotContain(requestId.ToString("D"), replay.Payload.GetRawText(),
+            StringComparison.Ordinal);
+
+        var versionsAfter = await host.CallAsync(host.McpBRead, "get_native_note_versions",
+            new { noteId });
+        Assert.False(versionsAfter.IsError, versionsAfter.Payload.GetRawText());
+        Assert.Equal(1, versionsAfter.Payload.GetProperty("data")
+            .GetProperty("total").GetInt32());
+        Assert.Equal(40_000, await host.Db.NoteMcpOperations
+            .CountAsync(x => x.OwnerId == host.UserB));
     }
 
     [SkippableFact]
@@ -1840,6 +1954,19 @@ public sealed class NativeNoteMcpRealDbTests
         return 0;
     }
 
+    private static double OwnerGauge(string metrics, string name, Guid owner)
+    {
+        var prefix = $"{name}{{owner=\"{owner:D}\"}} ";
+        foreach (var raw in metrics.Split('\n'))
+        {
+            var line = raw.TrimEnd('\r');
+            if (line.StartsWith(prefix, StringComparison.Ordinal))
+                return double.Parse(line[prefix.Length..], CultureInfo.InvariantCulture);
+        }
+        Assert.Fail($"Metric {name} for owner {owner:D} was not exposed");
+        return 0;
+    }
+
     private static HttpRequestMessage Rpc(string method, object @params)
     {
         var request = new HttpRequestMessage(HttpMethod.Post, "/mcp")
@@ -1907,6 +2034,10 @@ public sealed class NativeNoteMcpRealDbTests
         public PimDbContext Db => _database.Db;
         public NoteMaterialUploadStore Store => Factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         public NoteDerivedStore DerivedStore => Factory.Services.GetRequiredService<NoteDerivedStore>();
+        public NoteMcpOperationRetentionSweeper RetentionSweeper => Factory.Services
+            .GetServices<IHostedService>()
+            .OfType<NoteMcpOperationRetentionSweeper>()
+            .Single();
 
         public static async Task<McpHost> CreateAsync(int? maxIdentityRowsPerOwner = null)
         {
