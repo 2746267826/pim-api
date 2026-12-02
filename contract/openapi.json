@@ -36657,6 +36657,14 @@
           },
           {
             "in": "query",
+            "name": "taskBookId",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
             "name": "page",
             "schema": {
               "format": "int32",
