@@ -29,6 +29,10 @@ vi.mock('@/features/auth/auth-context', () => ({
 const OWNER_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const SERVER = 'https://192.0.2.10:5858'
 
+function plainNoteAnchor(id: string): string {
+  return `note|${id}|||||||body|1`
+}
+
 function noteResult(index: number, page: number): SearchResult {
   const id = `${page}${String(index).padStart(7, '0')}-1111-4111-8111-111111111111`
   return {
@@ -147,7 +151,7 @@ describe('GlobalSearchPage return path', () => {
     const saved = readSearchScroll(sessionStorage, windowKey())
     expect(saved?.top).toBe(1260)
     expect(saved?.loaded).toBe(40)
-    expect(saved?.anchor).toBe(`note|${noteResult(7, 2).id}|`)
+    expect(saved?.anchor).toBe(plainNoteAnchor(noteResult(7, 2).id))
 
     await router.navigate(-1)
     expect(await screen.findByText('第2页笔记 7')).toBeTruthy()
@@ -173,7 +177,7 @@ describe('GlobalSearchPage return path', () => {
     writeSearchScroll(sessionStorage, windowKey('recent_edited'), {
       loaded: 20,
       top: 900,
-      anchor: `note|${noteResult(3, 1).id}|`,
+      anchor: plainNoteAnchor(noteResult(3, 1).id),
     })
 
     renderSearch('/search?q=%E7%A0%94%E7%A9%B6')
@@ -190,7 +194,7 @@ describe('GlobalSearchPage return path', () => {
     writeSearchScroll(sessionStorage, windowKey(), {
       loaded: 20,
       top: 1260,
-      anchor: `note|${noteResult(7, 1).id}|`,
+      anchor: plainNoteAnchor(noteResult(7, 1).id),
     })
 
     renderSearch('/search?q=%E7%A0%94%E7%A9%B6')
@@ -199,6 +203,34 @@ describe('GlobalSearchPage return path', () => {
     await waitFor(() => expect(document.activeElement).toBe(
       screen.getByLabelText('全局搜索关键词'),
     ))
+  })
+
+  it('does not treat another source of the same note as the returned source', async () => {
+    const source = noteResult(7, 1)
+    const currentSource: SearchResult = {
+      ...source,
+      fieldLocations: [{
+        field: 'body',
+        label: '正文',
+        index: 1,
+        versionId: 'current-version',
+        sourceId: 'image:other-block',
+      }],
+    }
+    searchApiMock.query.mockResolvedValue(response([currentSource], 1))
+    writeSearchScroll(sessionStorage, windowKey(), {
+      loaded: 20,
+      top: 1260,
+      anchor: `note|${source.id}||old-version|image:old-block||||body|1`,
+    })
+
+    renderSearch('/search?q=%E7%A0%94%E7%A9%B6')
+    expect(await screen.findByText('第1页笔记 7')).toBeTruthy()
+    await waitFor(() => expect(document.activeElement).toBe(
+      screen.getByLabelText('全局搜索关键词'),
+    ))
+    expect(screen.getByRole('link', { name: /第1页笔记 7/ })
+      .getAttribute('data-search-returned')).toBeNull()
   })
 
   it('keeps the pending restore snapshot across the StrictMode mount/cancel/mount cycle', async () => {
@@ -210,7 +242,7 @@ describe('GlobalSearchPage return path', () => {
     writeSearchScroll(sessionStorage, windowKey(), {
       loaded: 40,
       top: 1260,
-      anchor: `note|${noteResult(7, 2).id}|`,
+      anchor: plainNoteAnchor(noteResult(7, 2).id),
     })
 
     // 开发态 StrictMode 会立即执行一次卸载清理；清理不得把待恢复的位置写成 0。

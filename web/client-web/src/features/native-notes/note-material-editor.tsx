@@ -262,9 +262,9 @@ export function NoteEditorPane({
         versionId,
         title: parsed.title,
         createdAt: new Date(parsed.createdAtMillis).toISOString(),
-        updatedAt: parsed.updatedAtMillis != null
-          ? new Date(parsed.updatedAtMillis).toISOString()
-          : noteUpdatedAt,
+        // The package's updatedAtMillis is client-provided. Only the server-resolved clock or an
+        // explicit unknown state may drive recent-edit ordering and the visible edit time.
+        updatedAt: material.data.upload.lastModifiedAt ?? noteUpdatedAt ?? null,
         uploadedAt: material.data.upload.createdAt,
         blocks: hydrated.data.blocks,
         summary: parsed.summary,
@@ -383,9 +383,7 @@ export function NoteEditorPane({
       blocks={displayedLoad.hydrated.blocks}
       revision={parsed.revision}
       noteCreatedAtMillis={parsed.createdAtMillis}
-      noteUpdatedAt={parsed.updatedAtMillis != null
-        ? new Date(parsed.updatedAtMillis).toISOString()
-        : noteUpdatedAt}
+      noteUpdatedAt={material.data?.upload.lastModifiedAt ?? noteUpdatedAt ?? null}
       baseVersionId={parsed.versionId}
       isCurrent={displayedLoad.material.upload.isCurrent}
       preservedRecordings={parsed.recordingEntries}
@@ -1389,21 +1387,12 @@ function LoadedEditor({
       // account/server; keep the offline cache in step so a former pending hit
       // stays readable instead of falling back to a cloud miss.
       if (upload.isCurrent) {
-        let savedClockMillis = savedAt
-        try {
-          const note = (JSON.parse(batch.inputJson) as { note?: { updatedAtMillis?: unknown } }).note
-          if (typeof note?.updatedAtMillis === 'number' && Number.isSafeInteger(note.updatedAtMillis)) {
-            savedClockMillis = note.updatedAtMillis
-          }
-        } catch {
-          // Keep the local build clock; the cache still never substitutes upload time.
-        }
         cacheNoteContent({ ownerId, serverBinding }, {
           noteId,
           versionId: upload.versionId,
           title,
           createdAt: new Date(noteCreatedAtMillis).toISOString(),
-          updatedAt: new Date(savedClockMillis).toISOString(),
+          updatedAt: upload.lastModifiedAt ?? null,
           uploadedAt: upload.createdAt,
           blocks,
           summary: derivedSummary,

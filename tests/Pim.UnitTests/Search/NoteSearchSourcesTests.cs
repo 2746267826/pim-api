@@ -505,6 +505,96 @@ public sealed class NoteSearchSourcesTests : IDisposable
     }
 
     [Fact]
+    public async Task ConfirmingCloudKeepsCandidateOnlyCompatibleEditsInANewCurrentVersion()
+    {
+        using var factory = CreateHost();
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            factory, "note-search-compatible-merge-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+        var noteId = Guid.NewGuid();
+        var dateBlock = Guid.NewGuid();
+        var materialBlock = Guid.NewGuid();
+        var addedBlock = Guid.NewGuid();
+        var baseVersion = Guid.NewGuid();
+        await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "兼容合流笔记", 1_700_000_000_000L, 1_700_000_000_000L,
+            noteId, baseVersion, null, 1,
+            [MarkdownBlock(dateBlock, "共同日期 11月10日"),
+             MarkdownBlock(materialBlock, "原始材料")]));
+        var currentVersion = Guid.NewGuid();
+        await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "兼容合流笔记", 1_700_000_000_000L, 1_700_000_100_000L,
+            noteId, currentVersion, baseVersion, 2,
+            [MarkdownBlock(dateBlock, "共同日期 11月20日"),
+             MarkdownBlock(materialBlock, "原始材料")]));
+        var candidate = Guid.NewGuid();
+        await WriteNoteAsync(factory, owner.UserId, new NoteWrite(
+            "兼容合流笔记", 1_700_000_000_000L, 1_700_000_200_000L,
+            noteId, candidate, baseVersion, 3,
+            [MarkdownBlock(dateBlock, "共同日期 11月21日"),
+             MarkdownBlock(materialBlock, "候选兼容修改 K8"),
+             MarkdownBlock(addedBlock, "候选补充 K9")]));
+
+        using var resolvedResponse = await client.PostAsJsonAsync(
+            $"/api/v1/native-notes/versions/{candidate:D}/resolve-conflict",
+            new { expectedCurrentVersionId = currentVersion });
+        Assert.Equal(HttpStatusCode.OK, resolvedResponse.StatusCode);
+        var resolved = (await AuthRegistrationTestHost.ReadJsonAsync(resolvedResponse))
+            .GetProperty("data");
+        var mergedVersion = resolved.GetProperty("currentVersionId").GetGuid();
+        Assert.Equal(candidate, resolved.GetProperty("versionId").GetGuid());
+        Assert.NotEqual(currentVersion, mergedVersion);
+        Assert.NotEqual(candidate, mergedVersion);
+        Assert.False(resolved.GetProperty("isCurrent").GetBoolean());
+        Assert.False(resolved.GetProperty("hasConflict").GetBoolean());
+
+        var current = (await AuthRegistrationTestHost.ReadJsonAsync(
+            await client.GetAsync($"/api/v1/native-notes/{noteId:D}/current")))
+            .GetProperty("data");
+        Assert.Equal(mergedVersion, current.GetProperty("upload").GetProperty("versionId")
+            .GetGuid());
+        var mergedBody = NoteBodyText(current.GetProperty("inputJson").GetString()!);
+        Assert.Contains("共同日期 11月20日", mergedBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("11月21日", mergedBody, StringComparison.Ordinal);
+        Assert.Contains("候选兼容修改 K8", mergedBody, StringComparison.Ordinal);
+        Assert.Contains("候选补充 K9", mergedBody, StringComparison.Ordinal);
+
+        // The confirmed candidate is closed, so its conflicting date word no longer has a source.
+        Assert.Equal(0, await SearchTotalAsync(client,
+            "q=" + Uri.EscapeDataString("11月21日") + "&scope=note&noteFields=body"));
+        foreach (var term in new[] { "K8", "K9", "11月20日" })
+        {
+            var result = await SearchAsync(client,
+                "q=" + Uri.EscapeDataString(term) + "&scope=note&noteFields=body");
+            var item = Assert.Single(result.GetProperty("items").EnumerateArray());
+            var location = Assert.Single(item.GetProperty("fieldLocations").EnumerateArray());
+            Assert.Equal(mergedVersion, location.GetProperty("versionId").GetGuid());
+            Assert.False(location.GetProperty("pending").GetBoolean());
+        }
+
+        // Every original package remains byte-for-byte readable, and the merged package contains
+        // only the compatible candidate edits.
+        var candidatePackage = (await AuthRegistrationTestHost.ReadJsonAsync(
+            await client.GetAsync($"/api/v1/native-notes/versions/{candidate:D}")))
+            .GetProperty("data");
+        var candidateBody = NoteBodyText(candidatePackage.GetProperty("inputJson").GetString()!);
+        Assert.Contains("11月21日", candidateBody, StringComparison.Ordinal);
+        Assert.Contains("K9", candidateBody, StringComparison.Ordinal);
+        var cloudPackage = (await AuthRegistrationTestHost.ReadJsonAsync(
+            await client.GetAsync($"/api/v1/native-notes/versions/{currentVersion:D}")))
+            .GetProperty("data");
+        var cloudBody = NoteBodyText(cloudPackage.GetProperty("inputJson").GetString()!);
+        Assert.Contains("11月20日", cloudBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("K8", cloudBody, StringComparison.Ordinal);
+        var mergedBundleBody = NoteBodyText(await ReadBundleEntryAsync(
+            client, mergedVersion, "material-version.json"));
+        Assert.Contains("11月20日", mergedBundleBody, StringComparison.Ordinal);
+        Assert.Contains("K8", mergedBundleBody, StringComparison.Ordinal);
+        Assert.Contains("K9", mergedBundleBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("11月21日", mergedBundleBody, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task RecognizedPhotoAndHandwritingTextBelongsToTheOriginalNoteMaterial()
     {
         using var factory = CreateHost();
@@ -994,6 +1084,9 @@ public sealed class NoteSearchSourcesTests : IDisposable
 
     private static object Markdown(string text) =>
         new { id = Guid.NewGuid().ToString("D"), kind = "markdown", text };
+
+    private static object MarkdownBlock(Guid id, string text) =>
+        new { id = id.ToString("D"), kind = "markdown", text };
 
     private static object Photo(Guid id, Guid assetId) =>
         new

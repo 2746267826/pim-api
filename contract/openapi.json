@@ -20941,6 +20941,11 @@
           "isCurrent": {
             "type": "boolean"
           },
+          "lastModifiedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "limits": {
             "$ref": "#/components/schemas/NoteMaterialUploadLimitsDto"
           },

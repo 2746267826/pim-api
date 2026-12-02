@@ -737,8 +737,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       assertSessionActive()
       void qc.invalidateQueries({ queryKey: ['search', 'global'] })
       const success = canViewVersions
-        ? '已确认保留服务器当前内容；该候选已退出日常检索，原始版本仍保留在版本历史中。'
-        : '已确认保留服务器当前内容；另一份待确认内容已退出日常检索，原始版本仍保留在服务器。'
+        ? '已确认云端；候选独有的兼容修改已合入新的当前版本，冲突段落保留服务器内容。该候选已退出日常检索，原始版本仍保留在版本历史中。'
+        : '已确认云端；候选独有的兼容修改已合入新的当前版本，冲突段落保留服务器内容。另一份待确认内容已退出日常检索，原始版本仍保留在服务器。'
       setMessage(success)
       return {
         status: 'confirmed',

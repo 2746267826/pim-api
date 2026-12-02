@@ -26,7 +26,12 @@ import {
   type SearchSource,
 } from '../queries'
 import { searchApi } from '../api'
-import { noteSearchHref, noteSearchIndexLabel, type NoteSearchContext } from '../note-result-target'
+import {
+  noteSearchHref,
+  noteSearchIndexLabel,
+  preferredNoteLocation,
+  type NoteSearchContext,
+} from '../note-result-target'
 import {
   readSearchScroll,
   searchWindowKey,
@@ -201,17 +206,52 @@ interface MergedSearchGroups {
   failurePages: Partial<Record<SearchDomain, number>>
 }
 
+interface RetryPageEntry {
+  group: SearchGroup
+  /** The result-set revision the retry was issued against; null for the first page. */
+  revision: string | null
+}
+
 function itemIdentity(item: SearchResult): string {
   return `${item.id}|${item.eventOccurrence?.recurrenceId ?? ''}`
 }
 
-function resultAnchor(item: SearchResult): string {
+function resultDomAnchor(item: SearchResult): string {
   return `${item.domain}|${item.id}|${item.eventOccurrence?.recurrenceId ?? ''}`
+}
+
+function resultAnchor(item: SearchResult): string {
+  const base = resultDomAnchor(item)
+  if (item.domain !== 'note') return base
+  const location = preferredNoteLocation(item.fieldLocations)
+  if (!location) return base
+  // A note can have several live sources. Keep the exact clicked source in the return anchor so
+  // another source of the same note cannot masquerade as the one that disappeared.
+  return [
+    base,
+    location.versionId ?? '',
+    location.sourceId ?? '',
+    location.taskId ?? '',
+    location.segmentIndex ?? '',
+    location.evidenceId ?? '',
+    location.field ?? '',
+    location.index ?? '',
+  ].join('|')
+}
+
+function findAnchorNode(root: HTMLElement, anchor: string): HTMLElement | null {
+  const quoted = anchor.replace(/"/g, '\\"')
+  const rich = root.querySelector<HTMLElement>(`[data-search-return-anchor="${quoted}"]`)
+  if (rich) return rich
+  // Snapshots written before source identity existed only contain domain|id|recurrence.
+  return anchor.split('|').length <= 3
+    ? root.querySelector<HTMLElement>(`[data-search-result="${quoted}"]`)
+    : null
 }
 
 function mergePages(
   pages: GlobalSearchResult[],
-  overrides: ReadonlyMap<string, SearchGroup> = new Map(),
+  overrides: ReadonlyMap<string, RetryPageEntry> = new Map(),
 ): MergedSearchGroups {
   const order: SearchDomain[] = []
   const groups = new Map<SearchDomain, SearchGroup>()
@@ -219,7 +259,12 @@ function mergePages(
   const failurePages: Partial<Record<SearchDomain, number>> = {}
   for (const page of pages) {
     for (const pageGroup of page.groups) {
-      const group = overrides.get(`${pageGroup.domain}:${page.page}`) ?? pageGroup
+      const override = overrides.get(`${pageGroup.domain}:${page.page}`)
+      // A retry is only valid for the revision it quoted. Once polling advances the
+      // result-set revision, the late retry page must not overwrite the new result.
+      const group = override && override.revision === (page.resultSetRevision ?? null)
+        ? override.group
+        : pageGroup
       let merged = groups.get(group.domain)
       if (!merged) {
         merged = { ...group, items: [] }
@@ -324,7 +369,8 @@ function SearchResultCard({
     <Link
       to={noteSearchHref(item, context)}
       viewTransition
-      data-search-result={resultAnchor(item)}
+      data-search-result={resultDomAnchor(item)}
+      data-search-return-anchor={resultAnchor(item)}
       data-search-result-pending={hasPendingLocation ? 'true' : undefined}
       data-search-result-conflict={item.hasConflict ? 'true' : undefined}
       data-search-returned={returned ? 'true' : undefined}
@@ -514,7 +560,7 @@ export function GlobalSearchPage() {
   const [offline, setOffline] = useState(() =>
     typeof navigator !== 'undefined' && navigator.onLine === false)
   const [retryDomain, setRetryDomain] = useState<SearchDomain | null>(null)
-  const [retryPages, setRetryPages] = useState<Record<string, SearchGroup>>({})
+  const [retryPages, setRetryPages] = useState<Record<string, RetryPageEntry>>({})
   const [retryError, setRetryError] = useState<{
     domain: SearchDomain
     message: string
@@ -593,7 +639,14 @@ export function GlobalSearchPage() {
   const pages = search.data?.pages ?? []
   const offlineMeta = search.data?.pages[0]?.localCache
   const offlineMode = offline || Boolean(offlineMeta)
-  const merged = mergePages(pages, new Map(Object.entries(retryPages)))
+  const latestResultRevision = pages.reduce<string | null>((current, page) =>
+    page.resultSetRevision ?? current, null)
+  const activeRetryPages = useMemo(() => {
+    if (!latestResultRevision) return retryPages
+    return Object.fromEntries(Object.entries(retryPages).filter(([, entry]) =>
+      entry.revision === latestResultRevision))
+  }, [latestResultRevision, retryPages])
+  const merged = mergePages(pages, new Map(Object.entries(activeRetryPages)))
   const groups = merged.groups
   const failurePages = merged.failurePages
   const fetchNextPage = search.fetchNextPage
@@ -737,11 +790,18 @@ export function GlobalSearchPage() {
       )
       const cached = queryClient.getQueryData<InfiniteData<GlobalSearchResult>>(queryKey)
       const cachedPage = cached?.pages.find((loaded) => loaded.page === retryPage)
+      // A new polling page may have landed while this retry was in flight. The late
+      // retry belongs to the old revision and must not be written into the live result.
+      if (cachedPage && (cachedPage.resultSetRevision ?? null) !==
+          (result.resultSetRevision ?? retryRevision ?? null)) return
       const mergedRetryGroups = mergeRetryPageGroups(cachedPage?.groups ?? [], result.groups)
       setRetryPages((current) => {
         const next = { ...current }
         for (const mergedGroup of mergedRetryGroups) {
-          next[`${mergedGroup.domain}:${retryPage}`] = mergedGroup
+          next[`${mergedGroup.domain}:${retryPage}`] = {
+            group: mergedGroup,
+            revision: result.resultSetRevision ?? retryRevision ?? null,
+          }
         }
         return next
       })
@@ -914,9 +974,7 @@ export function GlobalSearchPage() {
     const revealAnchor = () => {
       const anchor = returnedAnchorRef.current
       if (!anchor) return
-      const node = listRef.current?.querySelector<HTMLElement>(
-        `[data-search-result="${anchor.replace(/"/g, '\\"')}"]`,
-      )
+      const node = listRef.current ? findAnchorNode(listRef.current, anchor) : null
       if (!node) return
       const scroller = listRef.current
       if (!scroller) return
@@ -957,9 +1015,7 @@ export function GlobalSearchPage() {
     const element = listRef.current
     if (!element) return
     returnedAnchorFocusHandledRef.current = true
-    if (!element.querySelector(
-      `[data-search-result="${returnedAnchor.replace(/"/g, '\\"')}"]`,
-    )) {
+    if (!findAnchorNode(element, returnedAnchor)) {
       searchInputRef.current?.focus()
     }
   }, [

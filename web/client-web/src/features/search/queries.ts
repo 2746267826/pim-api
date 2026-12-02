@@ -102,7 +102,10 @@ export function useGlobalSearchWithSource(
       } catch (error) {
         // A browser-level network failure means the server was never reached.
         // Return the scoped local view instead of pretending it is a cloud miss.
-        if (!signal.aborted && isCacheFallbackFailure(error)) {
+        // Local cache may stand in for a first page while offline, but it is not a
+        // cursor continuation. An append-page failure must stay an append failure so
+        // cached rows can never be stitched onto already loaded server pages.
+        if (!signal.aborted && pageParam.page === 1 && isCacheFallbackFailure(error)) {
           const fallback = buildLocalNoteSearch(identity, request)
           return {
             ...fallback,

@@ -67,11 +67,6 @@ const report = {
       reason: '材料识别走真实隔离 API 与回环 fake vision；证明来源身份、卡位和正文保持，'
         + '不等同于真实视觉模型识别质量。',
     },
-    candidateOnlyCompatibleMerge: {
-      status: 'NOT-VERIFIED',
-      reason: '本轮覆盖确认云端（保留当前内容并关闭候选）和候选全文复制；'
-        + '“候选独有兼容改动在采用后进入最终内容”的 Web 入口与跨端契约未在本轮闭合。',
-    },
   },
   steps: [],
   apiLog: [],
@@ -2570,7 +2565,7 @@ async function verifyReadingContinuity(token) {
   }
 }
 
-async function verifyClientDiagnostics(token) {
+async function verifyClientDiagnostics(token, otherToken) {
   const term = `诊断词${tag}`
   const parseTerm = `解析失败词${tag}`
   const noteId = randomUUID()
@@ -2589,8 +2584,21 @@ async function verifyClientDiagnostics(token) {
     searchParseFailure: { query: parseTerm, remaining: 10, hits: [], consoleFailures: [] },
   }
   const page = await newContext(token, faults)
-  const readDiagnostics = () => page.evaluate(() =>
-    JSON.parse(localStorage.getItem('pim.clientDiagnostics.v1') ?? '[]'))
+  const readDiagnostics = () => page.evaluate(() => {
+    const records = []
+    for (const [key, value] of Object.entries(localStorage)) {
+      if (key !== 'pim.clientDiagnostics.v1'
+        && !key.startsWith('pim.clientDiagnostics.v1.')) continue
+      try {
+        const parsed = JSON.parse(value)
+        if (Array.isArray(parsed)) records.push(...parsed)
+      } catch {
+        // Ignore a damaged unrelated scope; the page under test must still be able to
+        // report the current scope's diagnostic record.
+      }
+    }
+    return records
+  })
   try {
     await page.goto(`${base}/native-notes?note=${noteId}`, { waitUntil: 'domcontentloaded' })
     await page.waitForFunction(({ id, body }) => Object.entries(localStorage).some(([key, value]) =>
@@ -2648,8 +2656,62 @@ async function verifyClientDiagnostics(token) {
       { waitUntil: 'domcontentloaded' })
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.getByText(parseRecord.id, { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
-    assert.ok((await page.locator('body').innerText()).includes('parse'),
+    assert.ok((await page.locator('body').innerText()).includes('响应解析失败'),
       '诊断页应显示解析失败类型')
+
+    const sentinelQuery = `诊断哨兵词${tag}`
+    const sentinel = `SENTINEL-SERVER-TEXT-${tag}`
+    const sentinelCorrelation = `corr-diagnostic-sentinel-${tag}`
+    await page.route((url) => url.pathname === '/api/v1/search'
+      && url.searchParams.get('q') === sentinelQuery, async (route) => {
+      await route.fulfill({
+        status: 503,
+        json: { code: 50301, message: sentinel },
+        headers: { 'x-correlation-id': sentinelCorrelation },
+      })
+    })
+    await page.goto(`${base}/search?q=${encodeURIComponent(sentinelQuery)}&scope=note`,
+      { waitUntil: 'domcontentloaded' })
+    await page.waitForFunction(() => Object.entries(localStorage).some(([key, value]) =>
+      (key === 'pim.clientDiagnostics.v1' || key.startsWith('pim.clientDiagnostics.v1.'))
+      && value.includes('"kind":"http"')), null, { timeout: 25_000 })
+    const sentinelRecord = (await readDiagnostics()).find((record) =>
+      record.id === sentinelCorrelation)
+    assert.ok(sentinelRecord, 'HTTP 错误必须写入按服务关联编号可回查的持久诊断')
+    assert.equal(sentinelRecord.attempts[0].status, 503)
+    assert.equal(sentinelRecord.attempts[0].code, 50301)
+    const storedDiagnostics = JSON.stringify(await readDiagnostics())
+    assert.ok(!storedDiagnostics.includes(sentinel), '诊断存储不得包含服务端自由文本')
+    assert.ok(!storedDiagnostics.includes(encodeURIComponent(sentinelQuery)),
+      '诊断存储不得包含搜索关键词原文')
+    await page.goto(`${base}/diagnostics/client?id=${encodeURIComponent(sentinelCorrelation)}`,
+      { waitUntil: 'domcontentloaded' })
+    await page.getByText(sentinelCorrelation, { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
+    const sentinelPageText = await page.locator('body').innerText()
+    assert.ok(!sentinelPageText.includes(sentinel), '诊断页不得显示服务端自由文本')
+    assert.ok(sentinelPageText.includes('服务器返回错误'), '诊断页应只显示固定错误分类')
+
+    // A different account and a different server binding must not read the previous scope.
+    await page.evaluate((other) => {
+      localStorage.setItem('pim.qaKeepToken', '1')
+      localStorage.setItem('pim.accessToken', other)
+    }, otherToken)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.getByText('未找到该关联编号', { exact: true })
+      .waitFor({ state: 'visible', timeout: 25_000 })
+    await page.evaluate((original) => localStorage.setItem('pim.accessToken', original), token)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.getByText(sentinelCorrelation, { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
+    await page.evaluate(() => localStorage.setItem('pim.apiBase', 'https://server-b.example'))
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.getByText('未找到该关联编号', { exact: true })
+      .waitFor({ state: 'visible', timeout: 25_000 })
+    await page.evaluate(() => {
+      localStorage.removeItem('pim.apiBase')
+      localStorage.removeItem('pim.qaKeepToken')
+    })
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.getByText(sentinelCorrelation, { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
 
     report.clientDiagnostics = {
       noteId,
@@ -2665,6 +2727,13 @@ async function verifyClientDiagnostics(token) {
         id: parseRecord.id,
         attempts: parseRecord.attempts.length,
         injectedHits: faults.searchParseFailure.hits.length,
+      },
+      sentinel: {
+        id: sentinelCorrelation,
+        storedTextLeaked: storedDiagnostics.includes(sentinel),
+        pageTextLeaked: sentinelPageText.includes(sentinel),
+        accountScopeIsolated: true,
+        serverScopeIsolated: true,
       },
       timeoutCoverage: '模块测试覆盖 apiFetch 超时；浏览器不额外等待 60 秒',
     }
@@ -4300,7 +4369,7 @@ try {
   await run('有效内容更新：仍匹配刷新高亮，替换/删除提示并保持阅读上下文', () =>
     verifyReadingContinuity(jia.token), { fatal: false })
   await run('客户端失败诊断：网络回退与解析失败先落持久记录，刷新后可按编号回查', () =>
-    verifyClientDiagnostics(jia.token), { fatal: false })
+    verifyClientDiagnostics(jia.token, yiToken), { fatal: false })
   await run('两个真实浏览器上下文：另一会话替换/删除/排序后自动更新并恢复返回焦点', () =>
     verifyLiveRefresh(jia.token), { fatal: false })
   await run('录音状态：累计时长、无录音、读取失败回执与未证时钟缺口', () =>
@@ -4318,31 +4387,36 @@ try {
     versions: {},
   }
   const conflictCreated = utc(2026, 6, 1)
+  const conflictBlock = randomUUID()
 
   await run('冲突夹具：云端当前版与两个历史父版候选（独立于既有列表断言）', async () => {
     conflict.versions.base = await uploadNote(yiToken, {
-      noteId: conflict.noteId, title: conflict.title, body: '冲突基础版，不含检索词。',
+      noteId: conflict.noteId, title: conflict.title,
+      blocks: [{ id: conflictBlock, kind: 'markdown', text: '冲突基础版，不含检索词。' }],
       createdAtMillis: conflictCreated, updatedAtMillis: conflictCreated,
       rootMillis: conflictCreated, revision: 1,
     })
     conflict.versions.current = await uploadNote(yiToken, {
       noteId: conflict.noteId, title: conflict.title,
-      body: `云端当前内容：${conflict.terms.current}。`,
+      blocks: [{ id: conflictBlock, kind: 'markdown',
+        text: `云端当前内容：${conflict.terms.current}。` }],
       createdAtMillis: conflictCreated, updatedAtMillis: conflictCreated + 3_600_000,
       rootMillis: conflictCreated + 3_600_000,
       revision: 2, baseVersionId: conflict.versions.base,
     })
     conflict.versions.first = await uploadNote(yiToken, {
       noteId: conflict.noteId, title: conflict.title,
-      body: `第一份待确认内容：${conflict.terms.first}。`,
+      blocks: [{ id: conflictBlock, kind: 'markdown',
+        text: `第一份待确认内容：${conflict.terms.first}。` }],
       createdAtMillis: conflictCreated, updatedAtMillis: conflictCreated + 7_200_000,
       rootMillis: conflictCreated + 7_200_000,
       revision: 3, baseVersionId: conflict.versions.base,
     })
     conflict.versions.second = await uploadNote(yiToken, {
       noteId: conflict.noteId, title: conflict.title,
-      body: `第二份待确认内容：${conflict.terms.second}。${'候选乙完整材料'.repeat(40)}`
-        + `复制全文尾部${tag}。`,
+      blocks: [{ id: conflictBlock, kind: 'markdown',
+        text: `第二份待确认内容：${conflict.terms.second}。${'候选乙完整材料'.repeat(40)}`
+          + `复制全文尾部${tag}。` }],
       createdAtMillis: conflictCreated, updatedAtMillis: conflictCreated + 10_800_000,
       rootMillis: conflictCreated + 10_800_000,
       revision: 4, baseVersionId: conflict.versions.base,
@@ -4557,7 +4631,7 @@ try {
     assert.equal(resolved.hasConflict, false, '被确认的候选应退出待确认')
     assert.equal(resolved.phase, 'Uploaded', '被确认候选应成为可读历史版本')
 
-    await pending.getByText(/已确认保留服务器当前内容/).first()
+    await pending.getByText(/已确认云端；候选独有的兼容修改已合入新的当前版本/).first()
       .waitFor({ state: 'visible', timeout: 25_000 })
     await firstArticle.waitFor({ state: 'detached', timeout: 25_000 })
     await secondArticle.waitFor({ state: 'visible', timeout: 25_000 })
@@ -4734,6 +4808,298 @@ try {
       currentVersionId: currentHref.searchParams.get('sourceVersion'),
     }
     return report.conflictSearchAfter
+  })
+
+  const compatible = {
+    noteId: randomUUID(),
+    title: `乙·兼容合流 ${tag}`,
+    terms: {
+      conflict: `候选冲突日期${tag}`,
+      compatible: `候选兼容材料${tag}`,
+      added: `候选新增段落${tag}`,
+      current: `云端保留日期${tag}`,
+    },
+    blocks: {
+      date: randomUUID(),
+      material: randomUUID(),
+      added: randomUUID(),
+    },
+    versions: {},
+  }
+  const compatibleCreated = utc(2026, 6, 3)
+
+  await run('候选独有兼容修改：确认云端生成新当前版，同时保留冲突段和原包', async () => {
+    compatible.versions.base = await uploadNote(yiToken, {
+      noteId: compatible.noteId,
+      title: compatible.title,
+      blocks: [
+        { id: compatible.blocks.date, kind: 'markdown', text: '共同日期基线。' },
+        { id: compatible.blocks.material, kind: 'markdown', text: '共同材料基线。' },
+      ],
+      createdAtMillis: compatibleCreated,
+      updatedAtMillis: compatibleCreated,
+      rootMillis: compatibleCreated,
+      revision: 1,
+    })
+    compatible.versions.current = await uploadNote(yiToken, {
+      noteId: compatible.noteId,
+      title: compatible.title,
+      blocks: [
+        { id: compatible.blocks.date, kind: 'markdown',
+          text: `共同日期 ${compatible.terms.current}。` },
+        { id: compatible.blocks.material, kind: 'markdown', text: '共同材料基线。' },
+      ],
+      createdAtMillis: compatibleCreated,
+      updatedAtMillis: compatibleCreated + 3_600_000,
+      rootMillis: compatibleCreated + 3_600_000,
+      revision: 2,
+      baseVersionId: compatible.versions.base,
+    })
+    compatible.versions.candidate = await uploadNote(yiToken, {
+      noteId: compatible.noteId,
+      title: compatible.title,
+      blocks: [
+        { id: compatible.blocks.date, kind: 'markdown',
+          text: `共同日期 ${compatible.terms.conflict}。` },
+        { id: compatible.blocks.material, kind: 'markdown',
+          text: `材料补充 ${compatible.terms.compatible}。` },
+        { id: compatible.blocks.added, kind: 'markdown',
+          text: `候选补充 ${compatible.terms.added}。` },
+      ],
+      createdAtMillis: compatibleCreated,
+      updatedAtMillis: compatibleCreated + 7_200_000,
+      rootMillis: compatibleCreated + 7_200_000,
+      revision: 3,
+      baseVersionId: compatible.versions.base,
+    })
+
+    const versionsRead = await api(
+      'GET',
+      `/api/v1/native-notes/${compatible.noteId}/versions`,
+      { token: yiToken },
+    )
+    assert.equal(versionsRead.status, 200, '兼容合流版本列表读取失败')
+    const byVersion = new Map(dataOf(versionsRead.body).map((row) => [row.versionId, row]))
+    assert.equal(byVersion.get(compatible.versions.current)?.isCurrent, true,
+      '兼容合流前当前版身份不符')
+    assert.equal(byVersion.get(compatible.versions.candidate)?.phase, 'Conflict',
+      '兼容合流候选应为待确认')
+    assert.equal(byVersion.get(compatible.versions.candidate)?.hasConflict, true,
+      '兼容合流候选应带冲突标记')
+
+    compatible.bundlesBefore = {
+      current: await bundleFor(yiToken, compatible.versions.current),
+      candidate: await bundleFor(yiToken, compatible.versions.candidate),
+    }
+
+    const pendingSearch = await api(
+      'GET',
+      `/api/v1/search?q=${encodeURIComponent(compatible.terms.conflict)}`
+        + '&scope=note&page=1&pageSize=20',
+      { token: yiToken },
+    )
+    assert.equal(pendingSearch.status, 200, '兼容合流候选检索失败')
+    const pendingItem = (dataOf(pendingSearch.body)?.items ?? [])
+      .find((item) => item.id === compatible.noteId)
+    const pendingLocation = (pendingItem?.fieldLocations ?? [])
+      .find((location) => location.field === 'body')
+    assert.equal(pendingLocation?.versionId, compatible.versions.candidate,
+      '兼容合流候选应从候选原稿命中')
+    assert.equal(pendingLocation?.pending, true, '兼容合流候选命中应标记待确认')
+
+    const page = await newContext(yiToken)
+    try {
+      const searchResponse = page.waitForResponse((response) => {
+        const url = new URL(response.url())
+        return response.request().method() === 'GET' && url.pathname === '/api/v1/search'
+          && url.searchParams.get('q') === compatible.terms.conflict
+          && response.status() === 200
+      })
+      await page.goto(
+        `${base}/search?q=${encodeURIComponent(compatible.terms.conflict)}&scope=note`,
+        { waitUntil: 'domcontentloaded' },
+      )
+      await searchResponse
+      const card = page.locator(`a[data-search-result="note|${compatible.noteId}|"]`)
+      await card.waitFor({ state: 'visible', timeout: 25_000 })
+      assert.equal(await card.getAttribute('data-search-result-pending'), 'true',
+        '兼容合流候选结果卡应标待确认')
+      await card.click()
+      await page.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
+
+      const panel = page.locator('#note-conflict-panel')
+      await panel.waitFor({ state: 'visible', timeout: 25_000 })
+      const candidateArticle = panel.locator('article')
+        .filter({ hasText: compatible.terms.conflict })
+      await candidateArticle.waitFor({ state: 'visible', timeout: 25_000 })
+      const requestPromise = page.waitForRequest((request) => {
+        const url = new URL(request.url())
+        return request.method() === 'POST'
+          && url.pathname === `/api/v1/native-notes/versions/${compatible.versions.candidate}`
+            + '/resolve-conflict'
+      })
+      const responsePromise = page.waitForResponse((response) => {
+        const url = new URL(response.url())
+        return response.request().method() === 'POST'
+          && url.pathname === `/api/v1/native-notes/versions/${compatible.versions.candidate}`
+            + '/resolve-conflict'
+      })
+      await candidateArticle.getByRole('button', { name: '确认云端' }).click()
+      const request = await requestPromise
+      assert.deepEqual(request.postDataJSON(),
+        { expectedCurrentVersionId: compatible.versions.current },
+        '兼容合流确认必须携带打开面板时的当前版')
+      const response = await responsePromise
+      const resolved = dataOf(await response.json())
+      assert.equal(response.status(), 200, '兼容合流确认应成功')
+      assert.equal(resolved.versionId, compatible.versions.candidate,
+        '确认回执仍应指向被关闭的候选')
+      assert.notEqual(resolved.currentVersionId, compatible.versions.current,
+        '兼容合流必须生成新的当前版')
+      assert.notEqual(resolved.currentVersionId, compatible.versions.candidate,
+        '被确认候选不得直接成为当前版')
+      assert.equal(resolved.hasConflict, false, '候选应退出待确认')
+      assert.equal(resolved.isCurrent, false, '候选本身仍应保留为历史版本')
+
+      await page.getByText(/已确认云端；候选独有的兼容修改已合入新的当前版本/)
+        .first().waitFor({ state: 'visible', timeout: 25_000 })
+
+      const mergedVersion = resolved.currentVersionId
+      const currentRead = await api(
+        'GET',
+        `/api/v1/native-notes/${compatible.noteId}/current`,
+        { token: yiToken },
+      )
+      assert.equal(currentRead.status, 200, '兼容合流后的当前版读取失败')
+      const currentUpload = dataOf(currentRead.body)
+      assert.equal(currentUpload.upload.versionId, mergedVersion,
+        '当前指针应指向兼容合流版本')
+      const mergedNote = JSON.parse(currentUpload.inputJson).note
+      const mergedText = mergedNote.blocks
+        .filter((block) => block.kind === 'markdown')
+        .map((block) => block.text)
+        .join('\n')
+      assert.ok(mergedText.includes(compatible.terms.current),
+        '双方同块冲突时保留云端正文')
+      assert.ok(!mergedText.includes(compatible.terms.conflict),
+        '双方同块冲突时不得吸收候选冲突词')
+      assert.ok(mergedText.includes(compatible.terms.compatible),
+        '候选独有兼容修改应进入新当前版')
+      assert.ok(mergedText.includes(compatible.terms.added),
+        '候选独有新增段落应进入新当前版')
+
+      const versionsAfter = await api(
+        'GET',
+        `/api/v1/native-notes/${compatible.noteId}/versions`,
+        { token: yiToken },
+      )
+      assert.equal(versionsAfter.status, 200, '兼容合流后的版本列表读取失败')
+      const afterById = new Map(dataOf(versionsAfter.body).map((row) => [row.versionId, row]))
+      assert.equal(afterById.get(mergedVersion)?.isCurrent, true,
+        '兼容合流版本应为当前版')
+      assert.equal(afterById.get(compatible.versions.candidate)?.phase, 'Uploaded',
+        '被确认候选应保留为 Uploaded 历史版本')
+      assert.equal(afterById.get(compatible.versions.candidate)?.hasConflict, false,
+        '被确认候选应清除冲突标记')
+      assert.equal(afterById.get(compatible.versions.current)?.isCurrent, false,
+        '原云端当前版应保留为历史版本')
+
+      const bundlesAfter = {
+        current: await bundleFor(yiToken, compatible.versions.current),
+        candidate: await bundleFor(yiToken, compatible.versions.candidate),
+      }
+      assert.equal(bundlesAfter.current.digest, compatible.bundlesBefore.current.digest,
+        '兼容合流不得改写原云端包')
+      assert.equal(bundlesAfter.candidate.digest, compatible.bundlesBefore.candidate.digest,
+        '兼容合流不得改写候选原包')
+      const mergedBundle = await unpackBundle(yiToken, mergedVersion)
+      assert.ok(mergedBundle.document.includes(compatible.terms.current),
+        '兼容合流包应保留云端冲突段正文')
+      assert.ok(mergedBundle.document.includes(compatible.terms.compatible),
+        '兼容合流包应保留候选兼容修改')
+      assert.ok(mergedBundle.document.includes(compatible.terms.added),
+        '兼容合流包应保留候选新增段落')
+      assert.ok(!mergedBundle.document.includes(compatible.terms.conflict),
+        '兼容合流包不得包含候选冲突词')
+
+      for (const query of [compatible.terms.compatible, compatible.terms.added]) {
+        const hit = await api(
+          'GET',
+          `/api/v1/search?q=${encodeURIComponent(query)}&scope=note&page=1&pageSize=20`,
+          { token: yiToken },
+        )
+        assert.equal(hit.status, 200, `兼容合流关键词检索失败：${query}`)
+        const item = (dataOf(hit.body)?.items ?? [])
+          .find((row) => row.id === compatible.noteId)
+        assert.ok(item, `兼容合流词应可检索：${query}`)
+        const location = (item.fieldLocations ?? [])
+          .find((row) => row.field === 'body')
+        assert.equal(location?.versionId, mergedVersion,
+          `兼容合流词应来自新当前版：${query}`)
+        assert.equal(location?.pending, false,
+          `兼容合流词不得标为待确认：${query}`)
+      }
+      const conflictSearch = await api(
+        'GET',
+        `/api/v1/search?q=${encodeURIComponent(compatible.terms.conflict)}`
+          + '&scope=note&page=1&pageSize=20',
+        { token: yiToken },
+      )
+      assert.equal((dataOf(conflictSearch.body)?.items ?? [])
+        .filter((row) => row.id === compatible.noteId).length, 0,
+      '候选冲突词应在确认后退出日常检索')
+
+      await page.goto(
+        `${base}/search?q=${encodeURIComponent(compatible.terms.compatible)}&scope=note`,
+        { waitUntil: 'domcontentloaded' },
+      )
+      const mergedCard = page.locator(`a[data-search-result="note|${compatible.noteId}|"]`)
+      await mergedCard.waitFor({ state: 'visible', timeout: 25_000 })
+      assert.equal(await mergedCard.getAttribute('data-search-result-pending'), null,
+        '新当前版的兼容词结果卡不应标待确认')
+      const mergedHref = new URL(await mergedCard.getAttribute('href'), base)
+      assert.equal(mergedHref.searchParams.get('sourceVersion'), mergedVersion,
+        '兼容词结果链接应指向新当前版')
+      await mergedCard.click()
+      await page.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
+      await page.getByText(compatible.terms.compatible, { exact: false })
+        .first().waitFor({ state: 'visible', timeout: 25_000 })
+
+      await page.goto(
+        `${base}/search?q=${encodeURIComponent(compatible.terms.conflict)}&scope=note`,
+        { waitUntil: 'domcontentloaded' },
+      )
+      await page.getByText('没有找到匹配内容', { exact: true })
+        .waitFor({ state: 'visible', timeout: 25_000 })
+
+      report.compatibleMerge = {
+        noteId: compatible.noteId,
+        title: compatible.title,
+        terms: compatible.terms,
+        versions: {
+          base: compatible.versions.base,
+          current: compatible.versions.current,
+          candidate: compatible.versions.candidate,
+          merged: mergedVersion,
+        },
+        bundleDigests: {
+          currentBefore: compatible.bundlesBefore.current.digest,
+          currentAfter: bundlesAfter.current.digest,
+          candidateBefore: compatible.bundlesBefore.candidate.digest,
+          candidateAfter: bundlesAfter.candidate.digest,
+          merged: (await bundleFor(yiToken, mergedVersion)).digest,
+        },
+        mergedText: mergedNote.blocks.map((block) => block.text),
+        searches: {
+          conflictRetired: true,
+          compatibleHitVersion: mergedVersion,
+          addedHitVersion: mergedVersion,
+        },
+      }
+      return report.compatibleMerge
+    } finally {
+      await page.context().close()
+    }
   })
 
   const stale = {

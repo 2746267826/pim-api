@@ -12,6 +12,7 @@ import type { NativeNoteSummary } from './api'
 import { buildMaterialBundle, sha256Hex, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
 import { exportAndroidNotePackage } from './material-package'
 import { noteDraftStorageKey, saveNoteDraft } from './note-draft-storage'
+import { readLocalNoteCache } from '@/features/search/local-note-search'
 
 const nativeApi = vi.hoisted(() => ({
   limits: vi.fn(),
@@ -1229,7 +1230,7 @@ describe('NativeNotesPage', () => {
       expect.any(AbortSignal),
     ))
     expect(nativeApi.promote).not.toHaveBeenCalled()
-    expect((await screen.findAllByText(/已确认保留服务器当前内容/)).length).toBeGreaterThan(0)
+    expect((await screen.findAllByText(/已确认云端/)).length).toBeGreaterThan(0)
     await waitFor(() => expect(screen.getAllByRole('button', { name: '确认云端' })).toHaveLength(1))
     expect(screen.getByText(/第二个冲突候选/)).toBeTruthy()
     expect(screen.queryByText(/冲突候选笔记/)).toBeNull()
@@ -3024,6 +3025,33 @@ describe('NativeNotesPage', () => {
     expect(screen.getByText('录音时长未知')).toBeTruthy()
     expect(screen.getByText('状态未知')).toBeTruthy()
     expect(screen.getByText('处理状态未知')).toBeTruthy()
+  })
+
+  it('caches the server edit clock instead of the package timestamp', async () => {
+    const packageInput = JSON.parse(inputJson) as {
+      note: { updatedAtMillis?: number }
+    }
+    packageInput.note.updatedAtMillis = Date.parse('2026-11-20T12:00:00Z')
+    nativeApi.current.mockResolvedValue({
+      ...material,
+      inputJson: JSON.stringify(packageInput),
+      upload: {
+        ...material.upload,
+        lastModifiedAt: '2026-11-20T00:00:00Z',
+      },
+    })
+    page(`/native-notes?note=${noteId}`)
+
+    expect((await screen.findByLabelText('笔记标题') as HTMLInputElement).value)
+      .toBe('课堂笔记')
+    await waitFor(() => {
+      const cached = readLocalNoteCache({
+        ownerId: authState.userId,
+        serverBinding: window.location.origin,
+      }).find((note) => note.noteId === noteId)
+      expect(cached?.updatedAt).toBe('2026-11-20T00:00:00.000Z')
+      expect(cached?.uploadedAt).toBe(material.upload.createdAt)
+    })
   })
 
   it('distinguishes a search with no matches from a successfully empty library', async () => {

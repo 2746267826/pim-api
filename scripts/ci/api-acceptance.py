@@ -863,6 +863,181 @@ def verify_conflict_search(jia_token, yi_token, note_id, base, current, pending,
           f"before={shared_score_before} after={shared_score_after}")
 
 
+def verify_compatible_merge(token):
+    """Confirming a candidate must keep candidate-only edits in one new current version."""
+    evidence = EVIDENCE["compatibleMerge"] = {}
+    note_id = uuid.uuid4()
+    created = utc_ms(2026, 10, 8)
+    conflict_term = f"合流冲突词{uuid.uuid4().hex[:10]}"
+    compatible_term = f"合流兼容词{uuid.uuid4().hex[:10]}"
+    added_term = f"合流新增词{uuid.uuid4().hex[:10]}"
+    current_term = f"合流云端词{uuid.uuid4().hex[:10]}"
+    date_block = str(uuid.uuid4())
+    material_block = str(uuid.uuid4())
+    added_block = str(uuid.uuid4())
+
+    def markdown(block_id, text):
+        return {"id": block_id, "kind": "markdown", "text": text}
+
+    base_note = {
+        "schemaVersion": 1, "id": str(note_id), "revision": 1, "title": "甲·兼容合流",
+        "createdAtMillis": created,
+        "blocks": [markdown(date_block, "合流日期基线。"),
+                   markdown(material_block, "合流材料基线。")],
+    }
+    status, payload, failed = upload_note_version(
+        token, note_id, base_note, [], 1, created)
+    base_version = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("A04-07 兼容合流基线版本创建成功", status == 200 and bool(base_version),
+          f"status={status} failed={failed} {brief(payload)[:180]}")
+    if not base_version:
+        return
+
+    current_note = dict(base_note, revision=2,
+                        blocks=[markdown(date_block, f"共同日期 {current_term}。"),
+                                markdown(material_block, "合流材料基线。")])
+    status, payload, failed = upload_note_version(
+        token, note_id, current_note, [], 2, created + 3_600_000,
+        base_version_id=base_version)
+    current_version = (data_of(payload) or {}).get("versionId") if status == 200 else None
+    check("A04-07 兼容合流云端当前版本创建成功", status == 200 and bool(current_version),
+          f"status={status} failed={failed} {brief(payload)[:180]}")
+    if not current_version:
+        return
+
+    candidate_note = dict(base_note, revision=3,
+                          blocks=[markdown(date_block, f"共同日期 {conflict_term}。"),
+                                  markdown(material_block, f"材料补充 {compatible_term}。"),
+                                  markdown(added_block, f"候选补充 {added_term}。")])
+    status, payload, failed = upload_note_version(
+        token, note_id, candidate_note, [], 3, created + 7_200_000,
+        base_version_id=base_version)
+    candidate_body = data_of(payload) or {}
+    candidate_version = candidate_body.get("versionId") if status == 200 else None
+    check("A04-07 兼容合流候选按旧基线进入待确认",
+          status == 200 and bool(candidate_version)
+          and candidate_body.get("phase") == "Conflict"
+          and candidate_body.get("hasConflict") is True,
+          f"status={status} phase={candidate_body.get('phase')} "
+          f"hasConflict={candidate_body.get('hasConflict')} {brief(payload)[:180]}")
+    if not candidate_version:
+        return
+
+    def read_version(version_id):
+        read_status, read_payload = call(
+            "GET", f"/api/v1/native-notes/versions/{version_id}", token=token)
+        return read_status, data_of(read_payload) or {}
+
+    current_status, current_before = read_version(current_version)
+    candidate_status, candidate_before = read_version(candidate_version)
+    snapshots = {
+        "current": (current_before.get("inputJson"), current_before.get("manifestJson")),
+        "candidate": (candidate_before.get("inputJson"), candidate_before.get("manifestJson")),
+    }
+    check("A04-07 兼容合流前双方原包可完整读回",
+          current_status == candidate_status == 200
+          and all(bool(input_json) and bool(manifest)
+                  for input_json, manifest in snapshots.values()),
+          f"current={current_status} candidate={candidate_status}")
+
+    resolve_status, resolve_payload, resolve_headers = call_full(
+        "POST", f"/api/v1/native-notes/versions/{candidate_version}/resolve-conflict",
+        token=token, body={"expectedCurrentVersionId": current_version})
+    resolved = data_of(resolve_payload) or {}
+    resolve_correlation = next(
+        (value for key, value in resolve_headers.items()
+         if key.lower() == "x-correlation-id"), None)
+    merged_version = resolved.get("currentVersionId")
+    check("A04-07 确认云端生成新当前版并关闭指定候选",
+          resolve_status == 200 and resolved.get("versionId") == candidate_version
+          and merged_version not in (None, current_version, candidate_version)
+          and resolved.get("isCurrent") is False
+          and resolved.get("hasConflict") is False
+          and bool(resolve_correlation),
+          compact({"status": resolve_status, "correlationId": resolve_correlation,
+                   "upload": resolved}))
+    if not merged_version:
+        return
+
+    current_after_status, current_after = read_version(current_version)
+    candidate_after_status, candidate_after = read_version(candidate_version)
+    after_snapshots = {
+        "current": (current_after.get("inputJson"), current_after.get("manifestJson")),
+        "candidate": (candidate_after.get("inputJson"), candidate_after.get("manifestJson")),
+    }
+    retained = {
+        key: {
+            "inputSha256": sha256_hex((before[0] or "").encode("utf-8")),
+            "manifestSha256": sha256_hex((before[1] or "").encode("utf-8")),
+            "same": before == after_snapshots[key],
+        }
+        for key, before in snapshots.items()
+    }
+    check("A04-07 兼容合流不改写云端与候选原包",
+          current_after_status == candidate_after_status == 200
+          and all(row["same"] for row in retained.values()),
+          compact(retained))
+
+    current_read_status, current_read_payload = call(
+        "GET", f"/api/v1/native-notes/{note_id}/current", token=token)
+    current_read = data_of(current_read_payload) or {}
+    merged_upload = current_read.get("upload") or {}
+    try:
+        merged_note = json.loads(current_read.get("inputJson") or "{}").get("note") or {}
+        merged_text = "\n".join(
+            block.get("text") or "" for block in merged_note.get("blocks") or []
+            if block.get("kind") == "markdown")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        merged_text = ""
+    check("A04-07 新当前版只吸收候选独有兼容修改",
+          current_read_status == 200 and merged_upload.get("versionId") == merged_version
+          and current_term in merged_text and compatible_term in merged_text
+          and added_term in merged_text and conflict_term not in merged_text,
+          compact({"status": current_read_status, "upload": merged_upload,
+                   "text": merged_text[:500]}))
+
+    list_status, listed = list_row_for(token, note_id)
+    check("A04-07 列表当前指针与冲突标记同步到合流结果",
+          list_status == 200 and (listed or {}).get("currentVersionId") == merged_version
+          and (listed or {}).get("hasConflict") is False,
+          compact({"status": list_status, "row": listed}))
+
+    def search_locations(query):
+        search_status, result, _ = search_notes(
+            token, query, match="all", note_fields="body", page_size=20)
+        items = [item for item in result.get("items") or []
+                 if item.get("id") == str(note_id)]
+        locations = (items[0].get("fieldLocations") if items else []) or []
+        return search_status, result, locations
+
+    conflict_status, conflict_result, _ = search_locations(conflict_term)
+    check("A04-07 兼容合流后候选冲突词退出日常检索",
+          conflict_status == 200 and conflict_result.get("totalCount") == 0,
+          compact({"status": conflict_status, "result": conflict_result}))
+    for label, term in (("兼容修改", compatible_term), ("新增段落", added_term)):
+        hit_status, hit_result, locations = search_locations(term)
+        body_locations = [row for row in locations if row.get("field") == "body"]
+        check(f"A04-07 兼容合流后{label}仍由新当前版命中",
+              hit_status == 200 and hit_result.get("totalCount") == 1
+              and len(body_locations) == 1
+              and body_locations[0].get("versionId") == merged_version
+              and body_locations[0].get("pending") is False
+              and term in (body_locations[0].get("excerpt") or ""),
+              compact({"status": hit_status, "result": hit_result}))
+
+    evidence.update({
+        "noteId": str(note_id),
+        "versions": {"base": base_version, "current": current_version,
+                     "candidate": candidate_version, "merged": merged_version},
+        "terms": {"conflict": conflict_term, "compatible": compatible_term,
+                  "added": added_term, "current": current_term},
+        "retainedPackages": retained,
+        "mergedText": merged_text,
+        "resolveStatus": resolve_status,
+        "resolveCorrelationId": resolve_correlation,
+    })
+
+
 def verify_search_continuation(token):
     """Read across changes to the matching notes in the same query."""
     term = f"页间变动{uuid.uuid4().hex[:12]}"
@@ -2025,6 +2200,7 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
     if c1 and c2 and c3:
         verify_conflict_search(admin_token, yi_token, n6, c1, c2, c3,
                                cloud_term, pending_term, shared_term)
+        verify_compatible_merge(admin_token)
 
     status, result, _ = search_notes(admin_token, "分页词", page=1, page_size=2)
     page1 = [item.get("id") for item in result.get("items") or []]

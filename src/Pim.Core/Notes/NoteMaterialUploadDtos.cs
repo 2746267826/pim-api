@@ -40,7 +40,14 @@ public sealed record NoteMaterialUploadDto(
     bool IsCurrent,
     bool HasConflict,
     NoteMaterialUploadLimitsDto Limits,
-    IReadOnlyList<NoteMaterialUploadFileDto> Files);
+    IReadOnlyList<NoteMaterialUploadFileDto> Files)
+{
+    /// <summary>
+    /// Server-resolved note-content edit clock. Null means the server cannot prove
+    /// an edit time; clients must not substitute the upload/package timestamp.
+    /// </summary>
+    public DateTimeOffset? LastModifiedAt { get; init; }
+}
 
 public sealed record NoteMaterialVersionDto(
     NoteMaterialUploadDto Upload,

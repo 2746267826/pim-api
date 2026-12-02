@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
+import { ApiError } from '@/api/client'
 import type { GlobalSearchParams, GlobalSearchResult } from './types'
 import { useGlobalSearch, useSearchIdentity } from './queries'
 
@@ -150,5 +151,29 @@ describe('useGlobalSearch identity fence', () => {
     })
 
     expect(searchApiMock.query.mock.calls[1]?.[0]).not.toHaveProperty('resultSetRevision')
+  })
+
+  it('does not turn a failed append page into a local cache continuation', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    )
+    searchApiMock.query
+      .mockResolvedValueOnce(pagedResult('第一页', 1, 2, 'rs-append'))
+      .mockRejectedValueOnce(new ApiError('连接中断', -1, 0))
+
+    const hook = renderHook(() => {
+      const identity = useSearchIdentity()
+      return useGlobalSearch({ ...params, q: '本机缓存不能当续页' }, identity)
+    }, { wrapper })
+
+    await waitFor(() => expect(hook.result.current.data?.pages).toHaveLength(1))
+    await act(async () => {
+      await hook.result.current.fetchNextPage()
+    })
+
+    expect(hook.result.current.data?.pages).toHaveLength(1)
+    expect(hook.result.current.isFetchNextPageError).toBe(true)
+    expect(hook.result.current.data?.pages[0]?.localCache).toBeUndefined()
   })
 })

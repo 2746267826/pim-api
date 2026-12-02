@@ -746,6 +746,65 @@ describe('GlobalSearchPage', () => {
     expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
   })
 
+  it('discards a domain retry that returns an older result-set revision', async () => {
+    const first = {
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, '第一页笔记',
+          `/native-notes?note=${NOTE_ID}`)], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ]),
+      totalCount: 45,
+      totalPages: 3,
+      resultSetRevision: 'rs-live',
+    }
+    const secondFailed = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 0,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '笔记服务暂时不可用',
+            correlationId: 'corr-late-retry',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 2, 3),
+      totalCount: 45,
+      resultSetRevision: 'rs-live',
+    }
+    const staleRetry = {
+      ...response([
+        group('note', '笔记', [result('note', '88888888-8888-4888-8888-888888888888',
+          '旧修订的续页', '/native-notes?note=88888888-8888-4888-8888-888888888888')], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 2, 3),
+      totalCount: 45,
+      resultSetRevision: 'rs-stale',
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(secondFailed)
+      .mockResolvedValueOnce(staleRetry)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+
+    expect(await screen.findByText('第一页笔记')).toBeTruthy()
+    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+
+    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(3))
+    expect(screen.queryByText('旧修订的续页')).toBeNull()
+    expect(screen.getByText('第一页笔记')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /重试该领域/ })).toBeTruthy()
+  })
+
   it('does not report every domain as failed when page 2 fails after page 1 returned results', async () => {
     const first = {
       ...response([

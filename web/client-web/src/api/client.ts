@@ -107,6 +107,8 @@ export interface FetchOptions {
   timeoutMs?: number
   /** Additional session fence for long-lived flows that must not cross owner/server changes. */
   assertActive?: () => void
+  /** Internal transport-observation hook; used only to correlate local diagnostics. */
+  correlationSink?: (correlationId: string | null) => void
 }
 
 interface RawInit {
@@ -362,6 +364,7 @@ async function apiFetchInner<T>(
   const gatewayName = (res.headers.get('x-gateway-name') ??
     res.headers.get('via') ?? res.headers.get('server'))?.trim().slice(0, 200) || null
   const correlationId = res.headers.get('x-correlation-id')?.trim().slice(0, 128) || null
+  opts.correlationSink?.(correlationId)
   const withWait = (message: string): string =>
     retryAfterMs === null ? message : `${message}（服务端要求等待约 ${formatRetryAfter(retryAfterMs)}）`
 
@@ -426,13 +429,6 @@ function isCallerAbort(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError'
 }
 
-function diagnosticMessage(error: unknown): string {
-  if (error instanceof ApiError) return error.message
-  if (error instanceof TypeError) return '连接中断或未收到服务器响应'
-  if (error instanceof Error) return error.message || '客户端请求失败'
-  return '客户端请求失败'
-}
-
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
 const BINARY_REQUEST_TIMEOUT_MS = 300_000
 
@@ -468,6 +464,7 @@ export async function apiFetch<T>(
     : DEFAULT_REQUEST_TIMEOUT_MS)
   const timeoutController = new AbortController()
   let timedOut = false
+  let responseCorrelationId: string | null = null
   const timer = timeoutMs > 0
     ? setTimeout(() => {
       timedOut = true
@@ -476,8 +473,12 @@ export async function apiFetch<T>(
     : null
   const merged = mergeAbortSignals(opts.signal, timeoutController.signal)
   try {
-    const result = await apiFetchInner<T>(path, init, { ...opts, signal: merged.signal })
-    recordClientDiagnosticSuccess(method, path)
+    const result = await apiFetchInner<T>(path, init, {
+      ...opts,
+      signal: merged.signal,
+      correlationSink: (id) => { responseCorrelationId = id },
+    })
+    recordClientDiagnosticSuccess(method, path, responseCorrelationId)
     return result
   } catch (error) {
     if (timedOut && !opts.signal?.aborted) {
@@ -485,7 +486,6 @@ export async function apiFetch<T>(
         method,
         path,
         kind: 'timeout',
-        message: `请求超过 ${Math.round(timeoutMs / 1000)} 秒仍未完成`,
       })
       throw new ApiError(
         `请求超时：超过 ${Math.round(timeoutMs / 1000)} 秒未收到服务器响应`,
@@ -498,13 +498,11 @@ export async function apiFetch<T>(
     }
     if (isCallerAbort(error)) throw error
     const kind = diagnosticKind(error)
-    const message = diagnosticMessage(error)
     const apiError = error instanceof ApiError ? error : null
     const id = recordClientDiagnosticFailure({
       method,
       path,
       kind,
-      message,
       status: apiError?.status ?? null,
       code: apiError?.code ?? null,
       correlationId: apiError?.correlationId ?? null,
@@ -520,7 +518,7 @@ export async function apiFetch<T>(
         id,
       )
     }
-    throw new ApiError(message, -1, 0, null, null, id)
+    throw new ApiError('客户端请求失败', -1, 0, null, null, id)
   } finally {
     if (timer !== null) clearTimeout(timer)
     merged.cleanup()

@@ -4,6 +4,14 @@ import { Card, EmptyState, InlineAlert, PageHeader } from '@/components/ui'
 import { formatTime } from '@/lib/datetime'
 import { listClientDiagnostics, readClientDiagnostic } from '@/lib/client-diagnostics'
 
+const KIND_LABELS: Record<string, string> = {
+  network: '连接中断或未响应',
+  timeout: '请求超时',
+  parse: '响应解析失败',
+  http: '服务器返回错误',
+  unknown: '请求失败',
+}
+
 export function ClientDiagnosticsPage() {
   const [params] = useSearchParams()
   const id = params.get('id')?.trim() ?? ''
@@ -34,11 +42,10 @@ export function ClientDiagnosticsPage() {
                       {attempt.outcome === 'succeeded' ? '成功' : '失败'}
                     </span>
                     <span className="text-text-3">{formatTime(attempt.at)}</span>
-                    <span className="text-text-3">{attempt.kind}</span>
+                    <span className="text-text-3">{KIND_LABELS[attempt.kind] ?? attempt.kind}</span>
                     {attempt.status !== null && <span className="text-text-3">HTTP {attempt.status}</span>}
                     {attempt.code !== null && <span className="text-text-3">code {attempt.code}</span>}
                   </div>
-                  <p className="mt-1 break-words text-text-2">{attempt.message}</p>
                 </li>
               ))}
             </ol>

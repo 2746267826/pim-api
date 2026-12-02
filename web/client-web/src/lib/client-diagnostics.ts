@@ -1,4 +1,5 @@
 import { STORAGE_KEYS, getString, setString } from './storage'
+import { getApiBase } from './apiBase'
 
 export type ClientDiagnosticKind =
   | 'network'
@@ -11,7 +12,6 @@ export interface ClientDiagnosticAttempt {
   at: string
   outcome: 'failed' | 'succeeded'
   kind: ClientDiagnosticKind
-  message: string
   status: number | null
   code: number | null
 }
@@ -32,8 +32,51 @@ const MAX_RECORDS = 50
 const MAX_ATTEMPTS = 12
 const RETRY_WINDOW_MS = 60_000
 
+function fnv(value: string): string {
+  let hash = 0x811c9dc5
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+function jwtSubject(token: string): string | null {
+  const payload = token.split('.')[1]
+  if (!payload) return null
+  try {
+    const normalized = payload.replace(/-/g, '+').replace(/_/g, '/')
+    const padded = normalized + '='.repeat((4 - normalized.length % 4) % 4)
+    if (typeof atob !== 'function') return null
+    const decoded = atob(padded)
+    const parsed = JSON.parse(decoded) as Record<string, unknown>
+    const subject = parsed.nameid ?? parsed.sub ??
+      parsed['http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier']
+    return typeof subject === 'string' && subject.length > 0 ? subject : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Diagnostics are local evidence for one account on one server. Scope the storage key by the
+ * configured service binding and the JWT subject so switching either can never reveal the
+ * previous scope's failures. The token itself is never persisted.
+ */
+export function clientDiagnosticScope(): string {
+  const binding = getApiBase() ||
+    (typeof window !== 'undefined' ? window.location.origin : 'local')
+  const token = getString(STORAGE_KEYS.accessToken) ?? ''
+  const owner = jwtSubject(token) ?? (token ? `token-${fnv(token)}` : 'anonymous')
+  return `${binding}|${owner}`
+}
+
+export function clientDiagnosticStorageKey(): string {
+  return `${STORAGE_KEYS.clientDiagnosticLog}.${encodeURIComponent(clientDiagnosticScope())}`
+}
+
 function readAll(): ClientDiagnosticRecord[] {
-  const raw = getString(STORAGE_KEYS.clientDiagnosticLog)
+  const raw = getString(clientDiagnosticStorageKey())
   if (!raw) return []
   try {
     const parsed = JSON.parse(raw) as unknown
@@ -56,7 +99,7 @@ function readAll(): ClientDiagnosticRecord[] {
 
 function writeAll(records: readonly ClientDiagnosticRecord[]): void {
   try {
-    setString(STORAGE_KEYS.clientDiagnosticLog, JSON.stringify(records.slice(0, MAX_RECORDS)))
+    setString(clientDiagnosticStorageKey(), JSON.stringify(records.slice(0, MAX_RECORDS)))
   } catch {
     // Diagnostics must never break the actual request path.
   }
@@ -70,7 +113,10 @@ function localId(): string {
 }
 
 function normalizePath(path: string): string {
-  return path.split('?')[0] ?? path
+  return (path.split(/[?#]/, 1)[0] ?? path)
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, ':id')
+    .replace(/\/\d+(?=\/|$)/g, '/:id')
+    .slice(0, 300)
 }
 
 function requestKey(path: string): string {
@@ -92,7 +138,6 @@ export function recordClientDiagnosticFailure(input: {
   method: string
   path: string
   kind: ClientDiagnosticKind
-  message: string
   status?: number | null
   code?: number | null
   correlationId?: string | null
@@ -125,14 +170,13 @@ export function recordClientDiagnosticFailure(input: {
     at,
     outcome: 'failed',
     kind: input.kind,
-    message: input.message.slice(0, 500),
     status: input.status ?? null,
     code: input.code ?? null,
   }
   if (recentIndex >= 0) {
     const record = records[recentIndex]!
     record.updatedAt = at
-    record.attempts = [...record.attempts, attempt].slice(-MAX_ATTEMPTS)
+    record.attempts = appendAttempt(record.attempts, attempt)
     records[recentIndex] = record
     writeAll(records)
     return record.id
@@ -151,34 +195,49 @@ export function recordClientDiagnosticFailure(input: {
   return id
 }
 
-export function recordClientDiagnosticSuccess(method: string, path: string): void {
+function appendAttempt(
+  attempts: readonly ClientDiagnosticAttempt[],
+  attempt: ClientDiagnosticAttempt,
+): ClientDiagnosticAttempt[] {
+  if (attempts.length < MAX_ATTEMPTS) return [...attempts, attempt]
+  // The first failure is the evidence the review requires after the retry cap. Keep it and
+  // the most recent attempts instead of letting a successful tail evict the original cause.
+  return [attempts[0]!, ...attempts.slice(-(MAX_ATTEMPTS - 2)), attempt]
+}
+
+export function recordClientDiagnosticSuccess(
+  method: string,
+  path: string,
+  correlationId?: string | null,
+): void {
   const normalizedMethod = method.toUpperCase()
   const key = requestKey(path)
   const now = Date.now()
   const records = readAll()
-  let changed = false
-  for (const record of records) {
-    if (record.resolved ||
-        record.method !== normalizedMethod ||
-        (record.requestKey ?? record.path) !== key) continue
-    // Only an immediate retry of the failed endpoint proves recovery. A later,
-    // unrelated request to the same path must not rewrite an old first failure.
-    if (now - Date.parse(record.updatedAt) > RETRY_WINDOW_MS) continue
-    const at = new Date().toISOString()
-    record.resolved = true
-    record.updatedAt = at
-    const success: ClientDiagnosticAttempt = {
-      at,
-      outcome: 'succeeded',
-      kind: 'unknown',
-      message: '请求已成功',
-      status: null,
-      code: null,
-    }
-    record.attempts = [...record.attempts, success].slice(-MAX_ATTEMPTS)
-    changed = true
-  }
-  if (changed) writeAll(records)
+  const candidates = records
+    .filter((record) =>
+      !record.resolved &&
+      record.method === normalizedMethod &&
+      (record.requestKey ?? record.path) === key &&
+      now - Date.parse(record.updatedAt) <= RETRY_WINDOW_MS)
+    .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))
+  // Prefer the exact server correlation id. A successful response normally carries a new id,
+  // so fall back to the newest unresolved attempt of this request key — never to every match.
+  const target = (correlationId
+    ? candidates.find((record) => record.id === correlationId)
+    : null) ?? candidates[0]
+  if (!target) return
+  const at = new Date().toISOString()
+  target.resolved = true
+  target.updatedAt = at
+  target.attempts = appendAttempt(target.attempts, {
+    at,
+    outcome: 'succeeded',
+    kind: 'unknown',
+    status: null,
+    code: null,
+  })
+  writeAll(records)
 }
 
 export function readClientDiagnostic(id: string): ClientDiagnosticRecord | null {
@@ -188,5 +247,3 @@ export function readClientDiagnostic(id: string): ClientDiagnosticRecord | null 
 export function listClientDiagnostics(): ClientDiagnosticRecord[] {
   return readAll()
 }
-
-export const clientDiagnosticStorageKey = STORAGE_KEYS.clientDiagnosticLog
