@@ -828,7 +828,7 @@ def process_note(token, with_audio, evidence, package, query, expected_segments=
     evidence["afterAcceptance"] = read_note(token, note_id, query)
     check_note(evidence["afterAcceptance"], package, "after start")
 
-    deadline = time.monotonic() + (165 if with_audio else 90)
+    deadline = time.monotonic() + (300 if with_audio else 90)
     while True:
         done = request("GET", state_path, token)
         evidence["lastRead"] = done

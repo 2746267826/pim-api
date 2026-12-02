@@ -2585,7 +2585,8 @@ async function configureFakeAi(token) {
   }
   const textModelId = await createModel(`qa-e530-text-${tag}`, ['Text', 'Vision'])
   const asrModelId = await createModel(
-    `qa-e530-asr-${tag}`, ['Transcription'], { asrPresetId: 'mimo-asr' })
+    `qa-e530-asr-${tag}`, ['Transcription'],
+    { model: 'mimo-v2.5-asr', asrPresetId: 'mimo-asr' })
   const settings = await api('GET', '/api/v1/ai/model-settings', { token })
   assert.equal(settings.status, 200, `读取模型设置失败：${settings.status}`)
   const settingsBody = dataOf(settings.body)
