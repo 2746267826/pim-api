@@ -1,4 +1,6 @@
+using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 
@@ -108,10 +110,13 @@ internal interface INoteMcpOperationLedger
     Task<NoteMcpOperationRow?> FindAsync(Guid owner, Guid requestId, CancellationToken ct);
 
     /// <summary>
-    /// Current number of completed identities whose full response body is still retained.
-    /// Used to republish the per-owner level-1 gauge after a fold commits.
+    /// Takes the per-owner PostgreSQL advisory transaction lock, reads the committed number of
+    /// retained full responses, and keeps the lock until the returned snapshot is disposed.
+    /// The caller publishes the gauge while holding this snapshot, so a concurrent completion or
+    /// fold on another API instance cannot commit between the re-read and the gauge set.
     /// </summary>
-    Task<long> CountRetainedResponsesAsync(Guid owner, CancellationToken ct);
+    Task<INoteMcpOperationUsageSnapshot> BeginRetainedUsageSnapshotAsync(Guid owner,
+        CancellationToken ct);
 
     /// <summary>
     /// True only while the completed response is both inside the retention window and within
@@ -220,10 +225,50 @@ internal sealed class PostgresNoteMcpOperationLedger(
         return entity is null ? null : Map(entity);
     }
 
-    public async Task<long> CountRetainedResponsesAsync(Guid owner, CancellationToken ct)
+    public async Task<INoteMcpOperationUsageSnapshot> BeginRetainedUsageSnapshotAsync(Guid owner,
+        CancellationToken ct)
     {
-        await using var db = new PimDbContext(options);
-        return await CountRetainedResponsesAsync(db, owner, ct);
+        var db = new PimDbContext(options);
+        try
+        {
+            var connection = (NpgsqlConnection)db.Database.GetDbConnection();
+            await connection.OpenAsync(ct);
+            var transaction = (NpgsqlTransaction)await connection.BeginTransactionAsync(ct);
+            try
+            {
+                await using (var lockCommand = new NpgsqlCommand(
+                    "SELECT pg_advisory_xact_lock(@namespace, hashtext(@owner))",
+                    connection, transaction))
+                {
+                    lockCommand.Parameters.AddWithValue("namespace", CapacityLockNamespace);
+                    lockCommand.Parameters.AddWithValue("owner", owner.ToString("D"));
+                    await lockCommand.ExecuteNonQueryAsync(ct);
+                }
+
+                await using var countCommand = new NpgsqlCommand("""
+                    SELECT count(*)::bigint
+                    FROM "note_mcp_operations"
+                    WHERE "owner_id" = @owner
+                      AND "state" = 'completed'
+                      AND "response_json" IS NOT NULL
+                    """, connection, transaction);
+                countCommand.Parameters.AddWithValue("owner", owner);
+                var retained = (long)(await countCommand.ExecuteScalarAsync(ct)
+                    ?? throw new InvalidOperationException(
+                        "Failed to read native-note MCP retained usage"));
+                return new RetainedUsageSnapshot(db, transaction, retained);
+            }
+            catch
+            {
+                await transaction.DisposeAsync();
+                throw;
+            }
+        }
+        catch
+        {
+            await db.DisposeAsync();
+            throw;
+        }
     }
 
     public async Task<NoteMcpOperationCompletionResult> CompleteAsync(Guid owner, Guid requestId,
@@ -314,29 +359,36 @@ internal sealed class PostgresNoteMcpOperationLedger(
     {
         var cutoff = now - TimeSpan.FromDays(_limits.ResponseRetentionDays);
         await using var db = new PimDbContext(options);
-        await db.Database.ExecuteSqlInterpolatedAsync($"""
-            WITH ranked AS (
-                SELECT "request_id",
-                       row_number() OVER (
-                           ORDER BY "completed_at" DESC NULLS LAST,
-                                    "created_at" DESC,
-                                    "request_id" DESC) AS "position"
-                FROM "note_mcp_operations"
-                WHERE "owner_id" = {owner}
-                  AND "state" = 'completed'
-                  AND "response_json" IS NOT NULL
-            )
-            UPDATE "note_mcp_operations" AS target
-            SET "response_json" = NULL, "response_purged_at" = {now}
-            FROM ranked
-            WHERE target."owner_id" = {owner}
-              AND target."request_id" = ranked."request_id"
-              AND target."request_id" = {requestId}
-              AND target."state" = 'completed'
-              AND target."response_json" IS NOT NULL
-              AND (target."completed_at" < {cutoff}
-                   OR ranked."position" > {_limits.MaxCompletedResponsesPerOwner})
-            """, ct);
+        var strategy = db.Database.CreateExecutionStrategy();
+        await strategy.ExecuteAsync(async () =>
+        {
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            await LockOwnerAsync(db, owner, ct);
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                WITH ranked AS (
+                    SELECT "request_id",
+                           row_number() OVER (
+                               ORDER BY "completed_at" DESC NULLS LAST,
+                                        "created_at" DESC,
+                                        "request_id" DESC) AS "position"
+                    FROM "note_mcp_operations"
+                    WHERE "owner_id" = {owner}
+                      AND "state" = 'completed'
+                      AND "response_json" IS NOT NULL
+                )
+                UPDATE "note_mcp_operations" AS target
+                SET "response_json" = NULL, "response_purged_at" = {now}
+                FROM ranked
+                WHERE target."owner_id" = {owner}
+                  AND target."request_id" = ranked."request_id"
+                  AND target."request_id" = {requestId}
+                  AND target."state" = 'completed'
+                  AND target."response_json" IS NOT NULL
+                  AND (target."completed_at" < {cutoff}
+                       OR ranked."position" > {_limits.MaxCompletedResponsesPerOwner})
+                """, ct);
+            await transaction.CommitAsync(ct);
+        });
     }
 
     public async Task<bool> IsResponseRetainedAsync(Guid owner, Guid requestId,
@@ -409,10 +461,40 @@ internal sealed class PostgresNoteMcpOperationLedger(
             x.OwnerId == owner && x.State == NoteMcpOperationStates.Completed &&
             x.ResponseJson != null, ct);
 
+    private sealed class RetainedUsageSnapshot(PimDbContext db, DbTransaction transaction,
+        long retainedResponses) : INoteMcpOperationUsageSnapshot
+    {
+        public long RetainedResponses { get; } = retainedResponses;
+
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                // The transaction is read-only; rollback releases the advisory xact lock.
+                await transaction.RollbackAsync(CancellationToken.None);
+            }
+            catch
+            {
+                // The connection may already be broken. Disposing it below still releases the
+                // server-side session lock, so a failed cleanup must not mask the publish result.
+            }
+            finally
+            {
+                await transaction.DisposeAsync();
+                await db.DisposeAsync();
+            }
+        }
+    }
+
     private static NoteMcpOperationRow Map(NoteMcpOperationEntity entity)
         => new(entity.OwnerId, entity.RequestId, entity.NoteId, entity.Operation,
             entity.OperationId, entity.Fingerprint, entity.State, entity.ResponseJson,
             entity.CreatedAt, entity.CompletedAt, entity.ResponsePurgedAt,
             entity.ReceiptStatus, entity.Revision, entity.Message, entity.ErrorCode,
             entity.ErrorMessage);
+}
+
+internal interface INoteMcpOperationUsageSnapshot : IAsyncDisposable
+{
+    long RetainedResponses { get; }
 }

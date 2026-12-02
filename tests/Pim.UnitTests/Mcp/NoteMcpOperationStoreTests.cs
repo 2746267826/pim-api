@@ -722,11 +722,12 @@ public sealed class NoteMcpOperationStoreTests
                 return _rows.GetValueOrDefault((owner, requestId));
         }
 
-        public async Task<long> CountRetainedResponsesAsync(Guid owner, CancellationToken ct)
+        public async Task<INoteMcpOperationUsageSnapshot> BeginRetainedUsageSnapshotAsync(
+            Guid owner, CancellationToken ct)
         {
             await Task.Yield();
             lock (_gate)
-                return CountRetained(owner);
+                return new MemoryUsageSnapshot(CountRetained(owner));
         }
 
         public async Task<bool> IsResponseRetainedAsync(Guid owner, Guid requestId,
@@ -903,6 +904,14 @@ public sealed class NoteMcpOperationStoreTests
         {
             lock (_gate)
                 return _rows.Keys.Count(key => key.Owner == owner);
+        }
+
+        private sealed class MemoryUsageSnapshot(long retainedResponses)
+            : INoteMcpOperationUsageSnapshot
+        {
+            public long RetainedResponses { get; } = retainedResponses;
+
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         }
 
         public int TotalCount

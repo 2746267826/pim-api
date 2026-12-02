@@ -14,6 +14,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Npgsql;
 using Pim.Core.Ai;
 using Pim.Core.Common;
 using Pim.Core.Notes;
@@ -1031,6 +1032,182 @@ public sealed class NativeNoteMcpRealDbTests
     }
 
     [SkippableFact]
+    public async Task CrossInstancePublishOrderKeepsFoldedRetainedUsage()
+    {
+        await using var host = await McpHost.CreateAsync();
+        var owner = host.UserB;
+        var seedNoteId = Guid.NewGuid();
+        var anchor = DateTimeOffset.UtcNow;
+        await host.SeedOperationRowsAsync(owner, seedNoteId, 39_999, retained: true, anchor);
+
+        var options = host.Factory.Services.GetRequiredService<DbContextOptions<PimDbContext>>();
+        var limits = new NoteMcpOperationOptions();
+        var writeLedger = new PublishGateLedger(
+            new PostgresNoteMcpOperationLedger(options, limits));
+        var writeStore = new NoteMcpOperationStore(writeLedger, TimeProvider.System, limits: limits);
+        var foldLedger = new PostgresNoteMcpOperationLedger(options, limits);
+
+        var noteId = Guid.NewGuid();
+        var requestId = Guid.NewGuid();
+        var writeTask = writeStore.RunAsync(owner, requestId, noteId, "test_operation",
+            new { value = requestId },
+            _ => Task.FromResult(SyntheticResult(owner, noteId, requestId)),
+            CancellationToken.None);
+
+        // The write completion is committed and its publisher is waiting. The fold below commits
+        // later but publishes first; the write then publishes with the folded count.
+        await writeLedger.PublishEntered.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(40_000, await host.Db.NoteMcpOperations.CountAsync(x => x.OwnerId == owner));
+        Assert.Equal(40_000, await host.Db.NoteMcpOperations.CountAsync(x =>
+            x.OwnerId == owner && x.State == "completed" && x.ResponseJson != null));
+
+        // Publish the pre-fold 40,000 sample through the same production publisher. The write
+        // store's own publish is still blocked and will run after the fold.
+        await NoteMcpOperationUsagePublisher.PublishRetainedAsync(foldLedger, owner, null);
+        var beforeMetrics = await host.RestA.GetStringAsync("/metrics");
+        Assert.Equal(40_000d, OwnerGauge(beforeMetrics,
+            "pim_native_note_mcp_retained_responses", owner));
+        Assert.Equal(40_000d, OwnerGauge(beforeMetrics,
+            "pim_native_note_mcp_identities", owner));
+        var levelOneWarningsBefore = CapacityWarningCount(beforeMetrics, "retained_responses");
+        var levelTwoWarningsBefore = CapacityWarningCount(beforeMetrics, "identities");
+
+        var expiredRequestId = Guid.Parse("10000000-0000-4000-8000-000000000001");
+        var expiredBefore = await host.Db.NoteMcpOperations.AsNoTracking().SingleAsync(x =>
+            x.OwnerId == owner && x.RequestId == expiredRequestId);
+        var expiredCompletedAt = DateTimeOffset.UtcNow - TimeSpan.FromDays(366);
+        await host.Db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE "note_mcp_operations"
+            SET "completed_at" = {expiredCompletedAt}
+            WHERE "owner_id" = {owner}
+              AND "request_id" = {expiredRequestId}
+            """);
+
+        var fold = await foldLedger.PurgeResponsesAsync(owner, DateTimeOffset.UtcNow,
+            CancellationToken.None);
+        Assert.Equal(39_999, fold.RetainedResponses);
+        Assert.Equal(1, fold.FoldedResponses);
+        await NoteMcpOperationUsagePublisher.PublishRetainedAsync(foldLedger, owner, null);
+
+        var foldMetrics = await host.RestA.GetStringAsync("/metrics");
+        Assert.Equal(39_999d, OwnerGauge(foldMetrics,
+            "pim_native_note_mcp_retained_responses", owner));
+        Assert.Equal(40_000d, OwnerGauge(foldMetrics,
+            "pim_native_note_mcp_identities", owner));
+        Assert.Equal(levelOneWarningsBefore,
+            CapacityWarningCount(foldMetrics, "retained_responses"), 6);
+        Assert.Equal(levelTwoWarningsBefore,
+            CapacityWarningCount(foldMetrics, "identities"), 6);
+
+        writeLedger.PublishRelease.TrySetResult();
+        var writeResult = await writeTask.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal("ok", writeResult.Result);
+
+        var writeMetrics = await host.RestA.GetStringAsync("/metrics");
+        Assert.Equal(39_999d, OwnerGauge(writeMetrics,
+            "pim_native_note_mcp_retained_responses", owner));
+        Assert.Equal(40_000d, OwnerGauge(writeMetrics,
+            "pim_native_note_mcp_identities", owner));
+        Assert.Equal(levelOneWarningsBefore,
+            CapacityWarningCount(writeMetrics, "retained_responses"), 6);
+        Assert.Equal(levelTwoWarningsBefore,
+            CapacityWarningCount(writeMetrics, "identities"), 6);
+
+        Assert.Equal(39_999, await host.Db.NoteMcpOperations.CountAsync(x =>
+            x.OwnerId == owner && x.State == "completed" && x.ResponseJson != null));
+        Assert.Equal(40_000, await host.Db.NoteMcpOperations.CountAsync(x => x.OwnerId == owner));
+        var expiredAfter = await host.Db.NoteMcpOperations.AsNoTracking().SingleAsync(x =>
+            x.OwnerId == owner && x.RequestId == expiredRequestId);
+        Assert.Null(expiredAfter.ResponseJson);
+        Assert.NotNull(expiredAfter.ResponsePurgedAt);
+        Assert.Equal(expiredBefore.Fingerprint, expiredAfter.Fingerprint);
+        Assert.Equal(expiredBefore.CreatedAt, expiredAfter.CreatedAt);
+    }
+
+    [SkippableFact]
+    public async Task UsageSnapshotLockBlocksFoldCommitUntilRetainedUsageIsPublished()
+    {
+        await using var host = await McpHost.CreateAsync();
+        var owner = host.UserB;
+        await host.SeedOperationRowsAsync(owner, Guid.NewGuid(), 39_999, retained: true,
+            DateTimeOffset.UtcNow);
+
+        var options = host.Factory.Services.GetRequiredService<DbContextOptions<PimDbContext>>();
+        var limits = new NoteMcpOperationOptions();
+        var writeLedger = new SnapshotGateLedger(
+            new PostgresNoteMcpOperationLedger(options, limits));
+        var writeStore = new NoteMcpOperationStore(writeLedger, TimeProvider.System, limits: limits);
+        var foldLedger = new PostgresNoteMcpOperationLedger(options, limits);
+
+        var noteId = Guid.NewGuid();
+        var requestId = Guid.NewGuid();
+        var writeTask = writeStore.RunAsync(owner, requestId, noteId, "test_operation",
+            new { value = requestId },
+            _ => Task.FromResult(SyntheticResult(owner, noteId, requestId)),
+            CancellationToken.None);
+
+        // The write has committed 40,000 and the publisher has read that count while holding
+        // the per-owner advisory lock. The gauge is not set yet.
+        await writeLedger.SnapshotTaken.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(40_000, await host.Db.NoteMcpOperations.CountAsync(x =>
+            x.OwnerId == owner && x.State == "completed" && x.ResponseJson != null));
+        var beforeMetrics = await host.RestA.GetStringAsync("/metrics");
+        var levelOneWarningsBefore = CapacityWarningCount(beforeMetrics, "retained_responses");
+        var levelTwoWarningsBefore = CapacityWarningCount(beforeMetrics, "identities");
+
+        await using (var probe = new NpgsqlConnection(host.ConnectionString))
+        {
+            await probe.OpenAsync();
+            await using var probeTransaction = await probe.BeginTransactionAsync();
+            await using var command = new NpgsqlCommand(
+                "SELECT pg_try_advisory_xact_lock(@namespace, hashtext(@owner))",
+                probe, probeTransaction);
+            command.Parameters.AddWithValue("namespace", 0x4E4D4350);
+            command.Parameters.AddWithValue("owner", owner.ToString("D"));
+            Assert.False((bool)(await command.ExecuteScalarAsync())!);
+            await probeTransaction.RollbackAsync();
+        }
+
+        var expiredRequestId = Guid.Parse("10000000-0000-4000-8000-000000000001");
+        var expiredCompletedAt = DateTimeOffset.UtcNow - TimeSpan.FromDays(366);
+        await host.Db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE "note_mcp_operations"
+            SET "completed_at" = {expiredCompletedAt}
+            WHERE "owner_id" = {owner}
+              AND "request_id" = {expiredRequestId}
+            """);
+        var foldTask = foldLedger.PurgeResponsesAsync(owner, DateTimeOffset.UtcNow,
+            CancellationToken.None);
+        await Task.Delay(500);
+        Assert.False(foldTask.IsCompleted,
+            "the fold commit must wait while the usage snapshot holds the owner lock");
+        Assert.NotNull((await host.Db.NoteMcpOperations.AsNoTracking().SingleAsync(x =>
+            x.OwnerId == owner && x.RequestId == expiredRequestId)).ResponseJson);
+
+        writeLedger.ReleaseSnapshot.TrySetResult();
+        var wrote = await writeTask.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal("ok", wrote.Result);
+        var fold = await foldTask.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(1, fold.FoldedResponses);
+        Assert.Equal(39_999, fold.RetainedResponses);
+        await NoteMcpOperationUsagePublisher.PublishRetainedAsync(foldLedger, owner, null);
+
+        var metrics = await host.RestA.GetStringAsync("/metrics");
+        Assert.Equal(39_999d, OwnerGauge(metrics,
+            "pim_native_note_mcp_retained_responses", owner));
+        Assert.Equal(40_000d, OwnerGauge(metrics,
+            "pim_native_note_mcp_identities", owner));
+        Assert.Equal(levelOneWarningsBefore,
+            CapacityWarningCount(metrics, "retained_responses"), 6);
+        Assert.Equal(levelTwoWarningsBefore,
+            CapacityWarningCount(metrics, "identities"), 6);
+        Assert.Equal(39_999, await host.Db.NoteMcpOperations.CountAsync(x =>
+            x.OwnerId == owner && x.State == "completed" && x.ResponseJson != null));
+        Assert.Equal(40_000, await host.Db.NoteMcpOperations.CountAsync(x =>
+            x.OwnerId == owner));
+    }
+
+    [SkippableFact]
     public async Task LevelTwoIdentityWarningFiresAtOneHundredSixtyThousandAndAdminShowsAction()
     {
         await using var host = await McpHost.CreateAsync();
@@ -1993,9 +2170,128 @@ public sealed class NativeNoteMcpRealDbTests
         return document.RootElement.Clone();
     }
 
+    private static NativeNoteMcpOperationResultDto<string> SyntheticResult(Guid owner,
+        Guid noteId, Guid requestId)
+        => new(
+            new NativeNoteMcpReceiptDto(
+                NoteMcpOperationStore.BuildOperationId(owner, "test_operation", requestId),
+                "test_operation", noteId, null, "applied", false, DateTimeOffset.UtcNow, "ok"),
+            "ok");
+
     private sealed record ToolCall(bool IsError, JsonElement Payload);
 
     private sealed record McpHandle(Guid Id, string Token, HttpClient Client);
+
+    private sealed class PublishGateLedger(INoteMcpOperationLedger inner)
+        : INoteMcpOperationLedger
+    {
+        private int _gatePublish = 1;
+
+        public TaskCompletionSource PublishEntered { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource PublishRelease { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<INoteMcpOperationUsageSnapshot> BeginRetainedUsageSnapshotAsync(
+            Guid owner, CancellationToken ct)
+        {
+            if (Interlocked.Exchange(ref _gatePublish, 0) == 1)
+            {
+                PublishEntered.TrySetResult();
+                await PublishRelease.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            return await inner.BeginRetainedUsageSnapshotAsync(owner, CancellationToken.None);
+        }
+
+        public Task<NoteMcpOperationClaimResult> TryInsertAsync(NoteMcpOperationRow row,
+            int maxIdentityRowsPerOwner, CancellationToken ct)
+            => inner.TryInsertAsync(row, maxIdentityRowsPerOwner, ct);
+
+        public Task<NoteMcpOperationRow?> FindAsync(Guid owner, Guid requestId,
+            CancellationToken ct) => inner.FindAsync(owner, requestId, ct);
+
+        public Task<bool> IsResponseRetainedAsync(Guid owner, Guid requestId,
+            DateTimeOffset now, CancellationToken ct)
+            => inner.IsResponseRetainedAsync(owner, requestId, now, ct);
+
+        public Task<NoteMcpOperationCompletionResult> CompleteAsync(Guid owner, Guid requestId,
+            string responseJson, string receiptStatus, Guid? revision, string message,
+            DateTimeOffset completedAt, CancellationToken ct)
+            => inner.CompleteAsync(owner, requestId, responseJson, receiptStatus, revision,
+                message, completedAt, ct);
+
+        public Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
+            string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
+            => inner.FailAsync(owner, requestId, state, errorCode, errorMessage, completedAt, ct);
+
+        public Task<NoteMcpOperationPurgeResult> PurgeResponsesAsync(Guid owner,
+            DateTimeOffset now, CancellationToken ct)
+            => inner.PurgeResponsesAsync(owner, now, ct);
+
+        public Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(
+            DateTimeOffset now, int maxOwners, CancellationToken ct)
+            => inner.FindOwnersNeedingResponseFoldAsync(now, maxOwners, ct);
+
+        public Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now,
+            CancellationToken ct) => inner.PurgeResponseAsync(owner, requestId, now, ct);
+    }
+
+    private sealed class SnapshotGateLedger(INoteMcpOperationLedger inner)
+        : INoteMcpOperationLedger
+    {
+        private int _gateSnapshot = 1;
+
+        public TaskCompletionSource SnapshotTaken { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource ReleaseSnapshot { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<INoteMcpOperationUsageSnapshot> BeginRetainedUsageSnapshotAsync(
+            Guid owner, CancellationToken ct)
+        {
+            var snapshot = await inner.BeginRetainedUsageSnapshotAsync(owner, ct);
+            if (Interlocked.Exchange(ref _gateSnapshot, 0) == 1)
+            {
+                SnapshotTaken.TrySetResult();
+                await ReleaseSnapshot.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            return snapshot;
+        }
+
+        public Task<NoteMcpOperationClaimResult> TryInsertAsync(NoteMcpOperationRow row,
+            int maxIdentityRowsPerOwner, CancellationToken ct)
+            => inner.TryInsertAsync(row, maxIdentityRowsPerOwner, ct);
+
+        public Task<NoteMcpOperationRow?> FindAsync(Guid owner, Guid requestId,
+            CancellationToken ct) => inner.FindAsync(owner, requestId, ct);
+
+        public Task<bool> IsResponseRetainedAsync(Guid owner, Guid requestId,
+            DateTimeOffset now, CancellationToken ct)
+            => inner.IsResponseRetainedAsync(owner, requestId, now, ct);
+
+        public Task<NoteMcpOperationCompletionResult> CompleteAsync(Guid owner, Guid requestId,
+            string responseJson, string receiptStatus, Guid? revision, string message,
+            DateTimeOffset completedAt, CancellationToken ct)
+            => inner.CompleteAsync(owner, requestId, responseJson, receiptStatus, revision,
+                message, completedAt, ct);
+
+        public Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
+            string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
+            => inner.FailAsync(owner, requestId, state, errorCode, errorMessage, completedAt, ct);
+
+        public Task<NoteMcpOperationPurgeResult> PurgeResponsesAsync(Guid owner,
+            DateTimeOffset now, CancellationToken ct)
+            => inner.PurgeResponsesAsync(owner, now, ct);
+
+        public Task<IReadOnlyList<Guid>> FindOwnersNeedingResponseFoldAsync(
+            DateTimeOffset now, int maxOwners, CancellationToken ct)
+            => inner.FindOwnersNeedingResponseFoldAsync(now, maxOwners, ct);
+
+        public Task PurgeResponseAsync(Guid owner, Guid requestId, DateTimeOffset now,
+            CancellationToken ct) => inner.PurgeResponseAsync(owner, requestId, now, ct);
+    }
 
     private sealed class McpHost : IAsyncDisposable
     {
@@ -2032,6 +2328,7 @@ public sealed class NativeNoteMcpRealDbTests
         public Guid UserB { get; }
         public CapturingLoggerProvider Logs { get; }
         public PimDbContext Db => _database.Db;
+        public string ConnectionString => _database.ConnectionString;
         public NoteMaterialUploadStore Store => Factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         public NoteDerivedStore DerivedStore => Factory.Services.GetRequiredService<NoteDerivedStore>();
         public NoteMcpOperationRetentionSweeper RetentionSweeper => Factory.Services
