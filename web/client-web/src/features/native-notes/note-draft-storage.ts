@@ -114,9 +114,21 @@ export interface NoteDraftSummary {
   readonly storageKey: string
 }
 
+export interface NoteCandidateDraftSnapshot extends NoteDraftSnapshot {
+  readonly candidateVersionId: string
+  readonly candidateInputSha256: string
+}
+
+export interface NoteCandidateDraftSummary {
+  readonly versionId: string
+  readonly draft: StoredNoteDraft
+  readonly storageKey: string
+}
+
 export const NOTE_DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1_000
 export const NOTE_DRAFT_MAX_CHARACTERS = 4_000_000
 const RECOVERY_SEGMENT = 'recovery'
+const CANDIDATE_SEGMENT = 'candidate'
 const discardedDraftEpochs = new Map<string, number>()
 
 function nonEmpty(value: string): boolean {
@@ -136,6 +148,20 @@ export function noteDraftStorageKey(scope: NoteDraftScope): string | null {
     encodeURIComponent(scope.serverBinding),
     encodeURIComponent(scope.noteId),
   ].join('/')
+}
+
+/**
+ * A stale or corrupt primary draft must never be overwritten. This sibling slot keeps the
+ * frozen candidate identity and its local projection for that upload only, so a reopened page
+ * can verify the receipt without disturbing the older draft the user still needs.
+ */
+export function candidateDraftStorageKey(
+  scope: NoteDraftScope,
+  versionId: string,
+): string | null {
+  const base = noteDraftStorageKey(scope)
+  if (!base || !versionId.trim()) return null
+  return `${base}/${CANDIDATE_SEGMENT}/${encodeURIComponent(versionId)}`
 }
 
 /** Parent flows that deliberately delete a local draft must suppress the editor's unmount flush. */
@@ -607,6 +633,143 @@ export function saveNoteDraft(
     }
   }
   return { ok: true, draft: next }
+}
+
+export function saveCandidateDraft(
+  scope: NoteDraftScope,
+  snapshot: NoteCandidateDraftSnapshot,
+  now = new Date(),
+): NoteDraftSaveResult {
+  const key = candidateDraftStorageKey(scope, snapshot.candidateVersionId)
+  if (!key) {
+    return {
+      ok: false,
+      error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，未写入候选草稿。' },
+    }
+  }
+  const raw = safeGet(key)
+  let previous: StoredNoteDraft | null = null
+  if (raw != null) {
+    const loaded = readDraft(scope, key, raw)
+    if (loaded.status !== 'ok') {
+      const recovery = preserveRecovery(key, raw, now)
+      return {
+        ok: false,
+        error: {
+          ...loaded.error,
+          message: `${loaded.error.message} 新候选未覆盖该槽，已另存恢复副本。`,
+          ...(recovery ? { recoveryKey: recovery } : {}),
+        },
+      }
+    }
+    previous = loaded.draft
+  }
+  let next = recordFor(scope, snapshot, previous, now, false)
+  let serialized = JSON.stringify(next)
+  if (serialized.length > NOTE_DRAFT_MAX_CHARACTERS) {
+    const fallback = recordFor(scope, snapshot, previous, now, true)
+    const fallbackJson = JSON.stringify(fallback)
+    if (fallbackJson.length > NOTE_DRAFT_MAX_CHARACTERS) {
+      return { ok: false, error: tooLargeError() }
+    }
+    next = fallback
+    serialized = fallbackJson
+  }
+  if (!safeSet(key, serialized)) {
+    return {
+      ok: false,
+      error: { code: 'write-failed', message: '浏览器未允许写入候选草稿；当前页面内容仍在，可稍后重试。' },
+    }
+  }
+  return { ok: true, draft: next }
+}
+
+export function loadCandidateDraft(
+  scope: NoteDraftScope,
+  versionId: string,
+  now = new Date(),
+): NoteDraftLoadResult {
+  const key = candidateDraftStorageKey(scope, versionId)
+  if (!key) {
+    return {
+      status: 'corrupt',
+      raw: '',
+      error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，不能读取候选草稿。' },
+    }
+  }
+  const raw = safeGet(key)
+  if (raw == null) return { status: 'none' }
+  const loaded = readDraft(scope, key, raw)
+  if (loaded.status !== 'ok') return loaded
+  if (Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS < now.getTime()) {
+    safeRemove(key)
+    return { status: 'none' }
+  }
+  return loaded
+}
+
+export function clearCandidateDraft(
+  scope: NoteDraftScope,
+  versionId: string,
+  expectedRevision?: number,
+): NoteDraftClearResult {
+  const key = candidateDraftStorageKey(scope, versionId)
+  if (!key) {
+    return { ok: false, error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，未清理候选草稿。' } }
+  }
+  const raw = safeGet(key)
+  if (raw == null) return { ok: true }
+  const loaded = readDraft(scope, key, raw)
+  if (loaded.status !== 'ok') return { ok: false, error: loaded.error }
+  if (expectedRevision !== undefined && loaded.draft.localRevision !== expectedRevision) {
+    return {
+      ok: false,
+      error: {
+        code: 'cross-tab-conflict',
+        message: '候选草稿已被另一标签页更新；为免误删，本页没有清理它。',
+      },
+    }
+  }
+  if (!safeRemove(key)) {
+    return {
+      ok: false,
+      error: { code: 'write-failed', message: '浏览器未允许清理候选草稿；当前内容仍保留在本机。' },
+    }
+  }
+  return { ok: true }
+}
+
+export function listCandidateDrafts(
+  scope: NoteDraftScope,
+  now = new Date(),
+): NoteCandidateDraftSummary[] {
+  const base = noteDraftStorageKey(scope)
+  if (!base) return []
+  const prefix = `${base}/${CANDIDATE_SEGMENT}/`
+  const summaries: NoteCandidateDraftSummary[] = []
+  for (const key of storageKeys(prefix)) {
+    if (!key.startsWith(prefix)) continue
+    const segment = key.slice(prefix.length)
+    if (!segment || segment.includes('/')) continue
+    let versionId: string
+    try {
+      versionId = decodeURIComponent(segment)
+    } catch {
+      continue
+    }
+    const raw = safeGet(key)
+    if (raw == null) continue
+    const loaded = readDraft(scope, key, raw)
+    if (loaded.status !== 'ok') continue
+    if (loaded.draft.candidateVersionId !== versionId) continue
+    if (Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS < now.getTime()) {
+      safeRemove(key)
+      continue
+    }
+    summaries.push({ versionId, draft: loaded.draft, storageKey: key })
+  }
+  return summaries.sort((left, right) =>
+    Date.parse(right.draft.updatedAt) - Date.parse(left.draft.updatedAt))
 }
 
 export function clearNoteDraft(

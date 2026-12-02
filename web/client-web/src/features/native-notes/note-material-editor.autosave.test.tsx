@@ -12,6 +12,7 @@ import type {
 } from './material-model'
 import { resetUnsavedDraftsForTests } from '@/lib/unsaved-drafts'
 import {
+  loadCandidateDraft,
   loadNoteDraft,
   saveNoteDraft,
   type NoteDraftScope,
@@ -684,6 +685,51 @@ describe('native note online save', () => {
     const stored = localStorage.getItem(draftStorageKey())
     expect(stored).toContain('另一标签页更新')
     expect(stored).not.toContain('冻结候选')
+  })
+
+  it('旧草稿槽为 stale 时把冻结候选写入独立槽，旧草稿仍保留', async () => {
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    const oldDraft = saveNoteDraft(draftScope, {
+      title: '旧版本本机草稿',
+      blocks: [{ kind: 'markdown', id: blockId, text: '旧版本正文' }],
+      baseVersionId: oldBaseVersionId,
+    })
+    expect(oldDraft.ok).toBe(true)
+    const api = createApi('Uploaded')
+    const onSaved = renderEditor(api, vi.fn(), versionId, false)
+    expect(await screen.findByText('本机草稿基于旧版本，未自动载入')).toBeTruthy()
+
+    let resolveComplete!: (value: NoteMaterialUpload) => void
+    api.complete.mockImplementationOnce(() => new Promise<NoteMaterialUpload>((resolve) => {
+      resolveComplete = resolve
+    }))
+    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
+    await waitFor(() => expect(api.complete).toHaveBeenCalledOnce(), { timeout: 4000 })
+    const candidateId = api.complete.mock.calls[0]![0] as string
+    const journal = loadCandidateDraft(draftScope, candidateId)
+    expect(journal.status).toBe('ok')
+    if (journal.status === 'ok') {
+      expect(journal.draft).toMatchObject({
+        title: '课堂笔记',
+        baseVersionId: versionId,
+        candidateVersionId: candidateId,
+      })
+    }
+    expect(loadNoteDraft(draftScope)).toMatchObject({
+      status: 'ok',
+      draft: { title: '旧版本本机草稿', baseVersionId: oldBaseVersionId },
+    })
+
+    const cloneBody = api.clone.mock.calls[0]![1]
+    resolveComplete(completedUpload({
+      material: { ...cloneBody.material, versionId: candidateId },
+    }, 'Uploaded', versionId))
+    await waitFor(() => expect(onSaved).toHaveBeenCalledOnce())
+    expect(loadCandidateDraft(draftScope, candidateId).status).toBe('none')
+    expect(loadNoteDraft(draftScope)).toMatchObject({
+      status: 'ok',
+      draft: { title: '旧版本本机草稿' },
+    })
   })
 
   it('同内容兄弟候选被采用时，仍按本机 candidateVersionId 保全原候选草稿', async () => {

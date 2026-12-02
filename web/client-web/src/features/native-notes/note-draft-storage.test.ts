@@ -4,15 +4,19 @@ import { getString, setString, storageKeys } from '@/lib/storage'
 import type { MaterialDraftBlock } from './material-model'
 import {
   NOTE_DRAFT_MAX_AGE_MS,
+  clearCandidateDraft,
   clearNoteDraft,
   clearNoteDraftForSnapshot,
   draftRestoreWarning,
+  listCandidateDrafts,
   listNoteDrafts,
+  loadCandidateDraft,
   loadNoteDraft,
   noteDraftMatchesCandidate,
   noteDraftStorageKey,
   preserveAndClearNoteDraft,
   restoreStoredBlocks,
+  saveCandidateDraft,
   saveNoteDraft,
   type NoteDraftScope,
 } from './note-draft-storage'
@@ -250,6 +254,44 @@ describe('原生笔记本机草稿存储', () => {
     const legacy = saveNoteDraft(scope, snapshot('旧草稿'), undefined, now)
     expect(legacy.ok).toBe(true)
     if (legacy.ok) expect(noteDraftMatchesCandidate(legacy.draft)).toBe(false)
+  })
+
+  it('旧草稿槽保留时，冻结候选写入独立槽并按候选清理', () => {
+    expect(saveNoteDraft(scope, snapshot('旧版本草稿'), undefined, now).ok).toBe(true)
+    const saved = saveCandidateDraft(scope, {
+      title: '当前服务器版本续写',
+      blocks: [{ kind: 'markdown', id: 'text-2', text: '候选正文' }],
+      baseVersionId: 'version-2',
+      candidateVersionId: 'candidate-1',
+      candidateInputSha256: 'd'.repeat(64),
+    }, now)
+    expect(saved.ok).toBe(true)
+
+    const journal = loadCandidateDraft(scope, 'candidate-1', now)
+    expect(journal.status).toBe('ok')
+    if (journal.status === 'ok') {
+      expect(journal.draft).toMatchObject({
+        candidateVersionId: 'candidate-1',
+        candidateInputSha256: 'd'.repeat(64),
+        baseVersionId: 'version-2',
+        title: '当前服务器版本续写',
+      })
+      expect(noteDraftMatchesCandidate(journal.draft)).toBe(true)
+    }
+    expect(loadNoteDraft(scope, now)).toMatchObject({
+      status: 'ok',
+      draft: { title: '旧版本草稿', baseVersionId: 'version-1' },
+    })
+    expect(listNoteDrafts(scope.ownerId, scope.serverBinding, now).map(({ draft }) => draft.title))
+      .toEqual(['旧版本草稿'])
+    expect(listCandidateDrafts(scope, now)).toHaveLength(1)
+
+    expect(clearCandidateDraft(scope, 'candidate-1').ok).toBe(true)
+    expect(loadCandidateDraft(scope, 'candidate-1', now).status).toBe('none')
+    expect(loadNoteDraft(scope, now)).toMatchObject({
+      status: 'ok',
+      draft: { title: '旧版本草稿' },
+    })
   })
 
   it('过期草稿在读取和列出时清理', () => {

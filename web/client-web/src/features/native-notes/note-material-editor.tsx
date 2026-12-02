@@ -31,17 +31,20 @@ import {
 import { useUnsavedDraft } from '@/lib/unsaved-drafts'
 import { noteDraftRegistrations } from './note-draft-protection'
 import {
+  clearCandidateDraft,
   clearNoteDraft,
   clearNoteDraftForSnapshot,
   downloadRawDraft,
   draftRestoreWarning,
   isUsableNoteDraftScope,
+  listCandidateDrafts,
   listNoteDrafts,
   loadNoteDraft,
   noteDraftDiscardEpoch,
   noteDraftMatchesCandidate,
   preserveAndClearNoteDraft,
   restoreStoredBlocks,
+  saveCandidateDraft,
   saveNoteDraft,
   serializeNoteDraftSnapshot,
   type NoteDraftLoadResult,
@@ -58,6 +61,27 @@ function receiptMaterialsComplete(receipt: NoteMaterialReceipt): boolean {
   return receipt.fileCount === receipt.files.length &&
     receipt.files.every((file) =>
       file.complete && file.completeParts === file.partCount)
+}
+
+function receiptConfirmsCandidateCleanup(
+  receipt: NoteMaterialReceipt,
+  identity: {
+    noteId: string
+    versionId: string
+    baseVersionId: string | null
+    inputSha256: string
+  },
+): boolean {
+  return receipt.complete &&
+    receipt.phase === 'Uploaded' &&
+    receipt.versionId === identity.versionId &&
+    receipt.noteId === identity.noteId &&
+    (receipt.baseVersionId ?? null) === identity.baseVersionId &&
+    receipt.inputSha256 === identity.inputSha256 &&
+    receiptMaterialsComplete(receipt) &&
+    receipt.cleanup.eligible &&
+    receipt.cleanup.state === 'cleanable' &&
+    (!receipt.isCurrent || receipt.currentVersionId === identity.versionId)
 }
 
 function receiptMatchesUpload(
@@ -431,6 +455,7 @@ function DraftAwareEditor(props: LoadedEditorProps) {
     serverBinding: props.serverBinding,
     noteId: props.noteId,
   }), [props.noteId, props.ownerId, props.serverBinding])
+  const receiptApi = props.api
   const [initialLoad, setInitialLoad] = useState<NoteDraftLoadResult>(() =>
     isUsableNoteDraftScope(scope) ? loadNoteDraft(scope) : { status: 'none' })
   /*
@@ -466,17 +491,12 @@ function DraftAwareEditor(props: LoadedEditorProps) {
       try {
         const receipt = await props.api.receipt(candidateVersionId)
         if (cancelled) return
-        const resolvedUploaded =
-          receipt.complete &&
-          receipt.phase === 'Uploaded' &&
-          receipt.versionId === candidateVersionId &&
-          receipt.noteId === scope.noteId &&
-          (receipt.baseVersionId ?? null) === (draft.baseVersionId ?? null) &&
-          receipt.inputSha256 === candidateInputSha256 &&
-          receiptMaterialsComplete(receipt) &&
-          receipt.cleanup.eligible &&
-          receipt.cleanup.state === 'cleanable' &&
-          (!receipt.isCurrent || receipt.currentVersionId === candidateVersionId)
+        const resolvedUploaded = receiptConfirmsCandidateCleanup(receipt, {
+          noteId: scope.noteId,
+          versionId: candidateVersionId,
+          baseVersionId: draft.baseVersionId,
+          inputSha256: candidateInputSha256,
+        })
         if (!resolvedUploaded) {
           setConflictCleanupState('kept')
           return
@@ -505,6 +525,36 @@ function DraftAwareEditor(props: LoadedEditorProps) {
     props.onLocalDraftChange,
     scope,
   ])
+  const [candidateDrafts] = useState(() =>
+    isUsableNoteDraftScope(scope) ? listCandidateDrafts(scope) : [])
+  useEffect(() => {
+    if (!candidateDrafts.length) return
+    let cancelled = false
+    void (async () => {
+      for (const candidate of candidateDrafts) {
+        if (cancelled) return
+        if (candidate.draft.candidateVersionId !== candidate.versionId ||
+            !candidate.draft.candidateInputSha256 ||
+            !noteDraftMatchesCandidate(candidate.draft)) continue
+        try {
+          const receipt = await receiptApi.receipt(candidate.versionId)
+          if (cancelled) return
+          if (!receiptConfirmsCandidateCleanup(receipt, {
+            noteId: scope.noteId,
+            versionId: candidate.versionId,
+            baseVersionId: candidate.draft.baseVersionId,
+            inputSha256: candidate.draft.candidateInputSha256,
+          })) continue
+          clearCandidateDraft(scope, candidate.versionId)
+        } catch {
+          // Keep the candidate slot; a later open can retry the receipt check.
+        }
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [candidateDrafts, receiptApi, scope])
   const restored = useMemo<{ draft: StoredNoteDraft; blocks: RestoredDraftBlocks } | null>(() => {
     if (initialLoad.status !== 'ok') return null
     if (initialLoad.draft.baseVersionId !== props.baseVersionId) return null
@@ -776,6 +826,28 @@ function LoadedEditor({
   useLayoutEffect(() => {
     persistDraftRef.current = persistDraft
   }, [persistDraft])
+  const persistFrozenCandidate = useCallback((
+    snapshot: NoteDraftSnapshot,
+    candidateVersionId: string,
+    candidateInputSha256: string,
+  ): DraftPersistOutcome => {
+    if (!draftScope || !isUsableNoteDraftScope(draftScope)) return 'skipped'
+    if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return 'skipped'
+    if (draftWritesBlockedRef.current) return 'skipped'
+    const gate = draftGateRef.current
+    if (gate.kind === 'stale' || gate.kind === 'corrupt') {
+      const result = saveCandidateDraft(draftScope, {
+        ...snapshot,
+        candidateVersionId,
+        candidateInputSha256,
+      })
+      if (result.ok) return 'saved'
+      setDraftStorageError(result.error)
+      return 'failed'
+    }
+    if (gate.kind !== 'none' && gate.kind !== 'restored') return 'skipped'
+    return persistDraftRef.current(snapshot, true, true)
+  }, [draftScope])
   const persistOnUnmount = useCallback(() => {
     if (!draftScope) return
     if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return
@@ -998,9 +1070,15 @@ function LoadedEditor({
       rememberCandidate(batch.versionId, candidateInputSha256)
       // Persist the frozen candidate identity and its draft before the first begin/clone request.
       // A pagehide during the in-flight save cannot write while saveInFlightRef is set, so this
-      // forced write is the durable binding that a reopened page will verify. Any skipped or
-      // failed write means the candidate identity is not durable, so no begin/clone may start.
-      if (persistDraftRef.current({ title, blocks, baseVersionId }, true) !== 'saved') {
+      // forced write is the durable binding that a reopened page will verify. Normal/restored
+      // drafts use the primary slot; stale/corrupt drafts use an isolated candidate slot so the
+      // older draft is never overwritten. Any skipped or failed write means the candidate
+      // identity is not durable, so no begin/clone may start.
+      if (persistFrozenCandidate(
+        { title, blocks, baseVersionId },
+        batch.versionId,
+        candidateInputSha256,
+      ) !== 'saved') {
         throw new Error('冻结候选未落盘，尚未开始上传；本页内容仍在，请处理本机草稿存储后重试')
       }
       const upload = await uploadMaterialBundle(
@@ -1124,6 +1202,11 @@ function LoadedEditor({
             setDraftStorageError(cleared.error)
             setDraftWritesPaused(true)
           }
+        }
+        if (draftScope && isUsableNoteDraftScope(draftScope)) {
+          // The primary slot may be a stale draft we deliberately kept; only release the
+          // candidate journal that belongs to this exact uploaded version.
+          clearCandidateDraft(draftScope, upload.versionId)
         }
         draftDirtyRef.current = false
         setFrozen(null)
