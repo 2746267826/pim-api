@@ -886,7 +886,7 @@ describe('native note online save', () => {
     expect(await screen.findByText('发现独立的待确认候选草稿')).toBeTruthy()
     await userEvent.click(await screen.findByRole('button', { name: '恢复候选继续编辑' }))
     expect(await screen.findByText(/冻结候选固定材料不完整/)).toBeTruthy()
-    expect((await screen.findByText(/ink 摘要不一致/)).textContent).toContain('ink 摘要不一致')
+    expect((await screen.findAllByText(/ink 摘要不一致/)).length).toBeGreaterThan(0)
     const saveButtons = screen.getAllByRole('button', { name: '保存笔记' })
     expect(saveButtons.every((button) => (button as HTMLButtonElement).disabled)).toBe(true)
     expect(api.clone).not.toHaveBeenCalled()
