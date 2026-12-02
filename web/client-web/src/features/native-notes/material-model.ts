@@ -44,6 +44,9 @@ export interface NewInkInput {
   id: string
   ink: Record<string, unknown>
   bytes: Uint8Array
+  /** Exact ink JSON text used in the frozen package when the candidate is bound. */
+  rawInkJson?: string
+  rawInkJsonSize?: number
   source?: Record<string, unknown>
 }
 
@@ -140,7 +143,7 @@ export interface BuildMaterialInput {
   blocks: MaterialDraftBlock[]
   recordings?: unknown[]
   preservedRecordings?: unknown[]
-  preservedFiles?: PreservedMaterialFile[]
+  preservedFiles?: readonly PreservedMaterialFile[]
   preserveSourceFiles?: boolean
   sourceInputJson?: string
 }

@@ -125,6 +125,40 @@ function candidateFingerprint(title, baseVersionId, blocks) {
   return localFingerprint(JSON.stringify({ title, baseVersionId, blocks }))
 }
 
+function preservedFilesFromManifest(manifest) {
+  return (manifest.files ?? []).map((file) => ({
+    path: file.path,
+    kind: file.kind,
+    sha256: file.sha256,
+    sizeBytes: file.sizeBytes,
+    ...(file.blockId != null ? { blockId: file.blockId } : {}),
+    ...(file.recordingId != null ? { recordingId: file.recordingId } : {}),
+    ...(file.segment != null ? { segment: file.segment } : {}),
+    ...(file.chunkIndex != null ? { chunkIndex: file.chunkIndex } : {}),
+    ...(file.samples != null ? { samples: file.samples } : {}),
+  }))
+}
+
+/**
+ * Build the same persisted binding a real pre-upload freeze writes: exact source input,
+ * exact preserved file manifest and exact per-member identities. Used only for fixtures whose
+ * server candidate version never formed.
+ */
+function frozenCandidateFields(inputJson, manifest, candidateVersionId, overrides = {}) {
+  const input = JSON.parse(inputJson)
+  input.id = candidateVersionId
+  if (overrides.title) input.note.title = overrides.title
+  if (overrides.blocks) input.note.blocks = overrides.blocks
+  const sourceInputJson = JSON.stringify(input)
+  return {
+    candidateInputSha256: sha256(Buffer.from(sourceInputJson, 'utf8')),
+    frozenSourceInputJson: sourceInputJson,
+    frozenPreservedFiles: preservedFilesFromManifest(manifest),
+    frozenRevision: Number(input.note?.revision ?? 0),
+    frozenMembers: overrides.frozenMembers ?? [],
+  }
+}
+
 function requireStatus(result, expected, label) {
   assert(result.status === expected,
     `${label}: expected ${expected}, got ${result.status} ${brief(result.json ?? result.text)}`)
@@ -1134,6 +1168,7 @@ try {
     const current = await uploadNoteMaterial(
       ownerToken, recoveryNoteId, baseline.versionId, recoveryCurrentTitle, recoveryCurrentBody)
     assert(current.upload.isCurrent === true, '31 天恢复场景的服务器 current 未形成')
+    const currentBundle = await verifyBundle(ownerToken, current.upload.versionId, '31 天恢复当前版')
 
     const mainCandidateId = randomUUID()
     const slotCandidateId = randomUUID()
@@ -1141,6 +1176,12 @@ try {
     const slotBlockId = randomUUID()
     const mainBlocks = [{ kind: 'markdown', id: mainBlockId, text: '31天主槽正文' }]
     const slotBlocks = [{ kind: 'markdown', id: slotBlockId, text: recoveryCandidateBody }]
+    const slotFrozen = frozenCandidateFields(
+      JSON.stringify(currentBundle.input),
+      currentBundle.manifest,
+      slotCandidateId,
+      { title: '31 天前的独立候选', blocks: slotBlocks },
+    )
     const page = await newPage(ownerContext, 'owner-candidate-recovery')
     await openNotesPage(page)
     const seeded = await page.evaluate((input) => {
@@ -1177,7 +1218,7 @@ try {
         blocks: input.slotBlocks,
         baseVersionId: input.currentVersionId,
         candidateVersionId: input.slotCandidateId,
-        candidateInputSha256: 'b'.repeat(64),
+        ...input.slotFrozen,
         candidateFingerprint: input.slotFingerprint,
         updatedAt: input.updatedAt,
         localRevision: 1,
@@ -1193,6 +1234,7 @@ try {
       slotCandidateId,
       mainBlocks,
       slotBlocks,
+      slotFrozen,
       mainFingerprint: candidateFingerprint('31 天前主槽候选', baseline.versionId, mainBlocks),
       slotFingerprint: candidateFingerprint('31 天前的独立候选', current.upload.versionId, slotBlocks),
       updatedAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString(),
@@ -1530,6 +1572,41 @@ try {
       `固定材料当前版阶段=${current.upload.phase}`)
     assert(current.photo && current.photo.sha256 !== base.photo.sha256,
       '固定材料当前版未形成同 ID 新照片')
+    const baseBundle = await verifyBundle(ownerToken, base.versionId, '固定材料基线')
+    const fixedFrozen = frozenCandidateFields(
+      JSON.stringify(baseBundle.input),
+      baseBundle.manifest,
+      fixedCandidateId,
+      {
+        title: fixedCandidateTitle,
+        frozenMembers: [
+          {
+            blockId: base.photo.blockId,
+            kind: 'photo',
+            source: 'frozen',
+            materialId: base.photo.assetId,
+            path: base.photo.path,
+            mimeType: 'image/png',
+            sha256: base.photo.sha256,
+            sizeBytes: base.photo.sizeBytes,
+            fileIndex: base.photo.fileIndex,
+          },
+          {
+            blockId: base.ink.blockId,
+            kind: 'ink',
+            source: 'frozen',
+            materialId: base.ink.path,
+            path: base.ink.path,
+            sha256: base.ink.sha256,
+            previewSha256: base.ink.previewSha256,
+            sizeBytes: base.ink.sizeBytes,
+            fileIndex: base.ink.fileIndex,
+            rawInkJson: base.ink.rawInkJson,
+            rawInkJsonSize: Buffer.byteLength(base.ink.rawInkJson),
+          },
+        ],
+      },
+    )
 
     const candidateBlocks = [
       { kind: 'markdown', id: base.note.blocks[0].id, text: fixedCandidateBody },
@@ -1603,7 +1680,7 @@ try {
         blocks: input.blocks,
         baseVersionId: input.baseVersionId,
         candidateVersionId: input.candidateId,
-        candidateInputSha256: 'a'.repeat(64),
+        ...input.fixedFrozen,
         candidateFingerprint: input.fingerprint,
         updatedAt: new Date().toISOString(),
         localRevision: 1,
@@ -1616,6 +1693,7 @@ try {
       candidateId: fixedCandidateId,
       title: fixedCandidateTitle,
       blocks: candidateBlocks,
+      fixedFrozen,
       baseVersionId: base.versionId,
       staleBaseVersionId: randomUUID(),
       mainBlockId: fixedMainId,
@@ -1719,7 +1797,7 @@ try {
     await page.getByText('发现独立的待确认候选草稿').waitFor({ timeout: 30000 })
     await page.getByRole('button', { name: '恢复候选继续编辑' }).click()
     await page.getByText('冻结候选固定材料不完整，已阻止保存').waitFor({ timeout: 30000 })
-    await page.getByText(/ink 摘要不一致/).first().waitFor({ timeout: 30000 })
+    await page.getByText(/原始 JSON/).first().waitFor({ timeout: 30000 })
     assert(await page.getByRole('button', { name: '保存笔记' }).first().isDisabled(),
       'ink JSON 摘要变化后仍允许保存')
     assert(submissions.length === 0, `ink JSON 不完整时仍发起上传：${submissions.length}`)
@@ -1738,8 +1816,8 @@ try {
       item.kind === 'ink' && item.blockId === base.ink.blockId)
     assert(inkTamperedPhoto?.verified === true, 'ink JSON 变化时照片成员应保持已验证')
     assert(inkTamperedInk?.verified === false, 'ink JSON 变化的手写导出错误标记为已校验')
-    assert(inkTamperedInk.rawInkJson === '{"width":321,"height":240,"strokes":[]}',
-      'ink 导出未保留待处理的原始 JSON')
+    assert(inkTamperedInk.rawInkJson === base.ink.rawInkJson,
+      'ink 导出未保留冻结的原始 JSON')
     assert(inkTamperedInk.rawInkJsonSize === Buffer.byteLength(base.ink.rawInkJson),
       'ink 导出丢失原始 JSON 长度')
     assert(inkTamperedInk.sha256 === base.ink.sha256, 'ink 导出丢失原始 JSON 摘要')
@@ -1759,6 +1837,226 @@ try {
       originalInkRecovered: true,
       sameIdCurrentPhotoIgnored: true,
       tamperedInkJsonRejected: true,
+    }
+  })
+
+  await check('同 ID 换图恢复后继续保存，服务端候选材料包引用冻结原图', async () => {
+    const noteId = randomUUID()
+    const baseTitle = `同 ID 换图恢复基线 ${suffix}`
+    const baseBody = `同 ID 换图恢复基线正文 ${suffix}`
+    const currentTitle = `同 ID 换图恢复当前 ${suffix}`
+    const currentBody = `同 ID 换图恢复当前正文 ${suffix}`
+    const candidateTitle = `同 ID 换图恢复候选 ${suffix}`
+    const candidateBody = `同 ID 换图恢复候选正文 ${suffix}`
+    const continuedBody = `同 ID 换图恢复后续写 ${suffix}`
+    const candidateId = randomUUID()
+    const mainBlockId = randomUUID()
+    const afterAssetId = randomUUID()
+    const base = await uploadMediaNoteMaterial(
+      ownerToken, noteId, null, baseTitle, baseBody)
+    assert(base.upload.phase === 'Uploaded' && base.photo && base.ink,
+      '同 ID 换图恢复基线缺少固定材料')
+    const current = await uploadMediaNoteMaterial(
+      ownerToken, noteId, base.versionId, currentTitle, currentBody, {
+        photoBlockId: base.photo.blockId,
+        photoAssetId: afterAssetId,
+        photoBytes: PNG_ONE_PIXEL_ALT,
+        includeInk: false,
+      })
+    assert(current.upload.phase === 'Uploaded' && current.upload.isCurrent === true,
+      '同 ID 换图恢复当前版未形成')
+    assert(current.photo && current.photo.sha256 !== base.photo.sha256,
+      '同 ID 换图恢复当前版未替换照片')
+    const baseBundle = await verifyBundle(ownerToken, base.versionId, '同 ID 换图恢复基线')
+    const candidateBlocks = [
+      { kind: 'markdown', id: base.note.blocks[0].id, text: candidateBody },
+      {
+        kind: 'photo',
+        id: base.photo.blockId,
+        saved: true,
+        assetId: base.photo.assetId,
+        materialId: base.photo.assetId,
+        mimeType: 'image/png',
+        path: base.photo.path,
+        sha256: base.photo.sha256,
+        sizeBytes: base.photo.sizeBytes,
+        bytesBase64: base.photo.bytes.toString('base64'),
+        fileIndex: base.photo.fileIndex,
+      },
+      {
+        kind: 'ink',
+        id: base.ink.blockId,
+        saved: true,
+        materialId: base.ink.path,
+        path: base.ink.path,
+        sha256: base.ink.sha256,
+        previewSha256: base.ink.previewSha256,
+        rawInkJson: base.ink.rawInkJson,
+        rawInkJsonSize: Buffer.byteLength(base.ink.rawInkJson),
+        sizeBytes: base.ink.sizeBytes,
+        bytesBase64: base.ink.bytes.toString('base64'),
+        ink: base.ink.ink,
+        fileIndex: base.ink.fileIndex,
+      },
+    ]
+    const candidateFrozen = frozenCandidateFields(
+      JSON.stringify(baseBundle.input),
+      baseBundle.manifest,
+      candidateId,
+      {
+        title: candidateTitle,
+        frozenMembers: [
+          {
+            blockId: base.photo.blockId,
+            kind: 'photo',
+            source: 'frozen',
+            materialId: base.photo.assetId,
+            path: base.photo.path,
+            mimeType: 'image/png',
+            sha256: base.photo.sha256,
+            sizeBytes: base.photo.sizeBytes,
+            fileIndex: base.photo.fileIndex,
+          },
+          {
+            blockId: base.ink.blockId,
+            kind: 'ink',
+            source: 'frozen',
+            materialId: base.ink.path,
+            path: base.ink.path,
+            sha256: base.ink.sha256,
+            previewSha256: base.ink.previewSha256,
+            sizeBytes: base.ink.sizeBytes,
+            fileIndex: base.ink.fileIndex,
+            rawInkJson: base.ink.rawInkJson,
+            rawInkJsonSize: Buffer.byteLength(base.ink.rawInkJson),
+          },
+        ],
+      },
+    )
+    const page = await newPage(ownerContext, 'owner-continue-frozen-media')
+    await openNotesPage(page)
+    const seeded = await page.evaluate((input) => {
+      const baseKey = [
+        'pim.nativeNoteDraft.v1',
+        encodeURIComponent(input.ownerId),
+        encodeURIComponent(location.origin),
+        input.noteId,
+      ].join('/')
+      const slotKey = `${baseKey}/candidate/${encodeURIComponent(input.candidateId)}`
+      const binding = {
+        ownerId: input.ownerId,
+        serverBinding: location.origin,
+        noteId: input.noteId,
+      }
+      localStorage.setItem(baseKey, JSON.stringify({
+        schemaVersion: 1,
+        binding,
+        title: '同 ID 换图恢复旧主槽',
+        blocks: [{ kind: 'markdown', id: input.mainBlockId, text: '同 ID 换图恢复旧主槽正文' }],
+        baseVersionId: input.staleBaseVersionId,
+        updatedAt: new Date().toISOString(),
+        localRevision: 1,
+        localWriteId: 'qa-continue-frozen-main',
+      }))
+      localStorage.setItem(slotKey, JSON.stringify({
+        schemaVersion: 1,
+        binding,
+        title: input.title,
+        blocks: input.blocks,
+        baseVersionId: input.baseVersionId,
+        candidateVersionId: input.candidateId,
+        ...input.frozen,
+        candidateFingerprint: input.fingerprint,
+        updatedAt: new Date().toISOString(),
+        localRevision: 1,
+        localWriteId: 'qa-continue-frozen-candidate',
+      }))
+      return { baseKey, slotKey }
+    }, {
+      ownerId: ids.ownerUserId,
+      noteId,
+      candidateId,
+      title: candidateTitle,
+      blocks: candidateBlocks,
+      baseVersionId: base.versionId,
+      staleBaseVersionId: randomUUID(),
+      mainBlockId,
+      frozen: candidateFrozen,
+      fingerprint: candidateFingerprint(candidateTitle, base.versionId, candidateBlocks),
+    })
+    assert(seeded?.slotKey, '同 ID 换图恢复候选夹具未写入')
+
+    const submissions = trackSubmissions(page)
+    await page.goto(`${WEB_BASE}/native-notes?note=${noteId}`, { waitUntil: 'domcontentloaded' })
+    await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await page.getByText('发现独立的待确认候选草稿').waitFor({ timeout: 30000 })
+    await page.getByRole('button', { name: '恢复候选继续编辑' }).click()
+    await page.waitForFunction((expected) => {
+      const element = document.querySelector('input[aria-label="笔记标题"]')
+      return element && element.value === expected
+    }, candidateTitle, { timeout: 30000 })
+    const imageDigests = await page.evaluate(async () => {
+      const digest = async (bytes) => [...new Uint8Array(
+        await crypto.subtle.digest('SHA-256', bytes),
+      )].map((part) => part.toString(16).padStart(2, '0')).join('')
+      const images = [...document.querySelectorAll('img')].filter((image) =>
+        image.alt.startsWith('正文照片'))
+      return Promise.all(images.map(async (image) => ({
+        alt: image.alt,
+        sha256: await digest(await (await fetch(image.src)).arrayBuffer()),
+      })))
+    })
+    assert(imageDigests.some((item) => item.sha256 === base.photo.sha256),
+      `恢复后的照片不是冻结原图：${brief(imageDigests)}`)
+    assert(!imageDigests.some((item) => item.sha256 === current.photo.sha256),
+      '恢复后的照片错误使用了当前版同 ID 新照片')
+
+    await page.locator('textarea[aria-label="正文块 1"]').fill(continuedBody)
+    await page.getByRole('button', { name: '保存笔记' }).first().click()
+    const deadline = Date.now() + 60000
+    let continued = null
+    while (Date.now() < deadline) {
+      const list = await versions(ownerToken, noteId)
+      continued = list.find((item) =>
+        item.versionId !== base.versionId &&
+        item.versionId !== current.versionId &&
+        item.baseVersionId === base.versionId)
+      if (continued) break
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+    assert(continued, `冻结原图续写未形成服务器候选：${brief(submissions)}`)
+    const continuedId = continued.versionId
+    const continuedReceipt = await receipt(ownerToken, continuedId)
+    assert(continuedReceipt.complete === true && continuedReceipt.phase === 'Conflict',
+      `冻结原图续写回执 ${brief(continuedReceipt)}`)
+    assert(continuedReceipt.baseVersionId === base.versionId,
+      '冻结原图续写候选基线不是冻结基线')
+    const continuedBundle = await verifyBundle(ownerToken, continuedId, '同 ID 换图恢复续写候选')
+    const continuedPhoto = (continuedBundle.manifest.files ?? []).find((file) =>
+      file.kind === 'Photo' && file.blockId === base.photo.blockId)
+    assert(continuedPhoto?.path === base.photo.path,
+      `续写候选照片路径=${continuedPhoto?.path}，期望=${base.photo.path}`)
+    assert(continuedPhoto.sha256 === base.photo.sha256,
+      '续写候选照片摘要不是冻结原图摘要')
+    assert(Buffer.from(continuedBundle.bytesByPath[base.photo.path]).equals(base.photo.bytes),
+      '续写候选照片字节不是冻结原图字节')
+    assert(!continuedBundle.manifest.files.some((file) => file.path.includes(afterAssetId)),
+      '续写候选错误引用了当前版同 ID 新照片')
+    const continuedInk = (continuedBundle.manifest.files ?? []).find((file) =>
+      file.kind === 'InkPreview' && file.blockId === base.ink.blockId)
+    assert(continuedInk?.path === base.ink.path, '续写候选手写路径不是冻结原件')
+    assert(continuedInk.sha256 === base.ink.previewSha256,
+      '续写候选手写预览摘要不是冻结原件')
+    await capture(page, '14d-owner-continue-frozen-media')
+    await page.close()
+    return {
+      noteId,
+      candidateVersionId: continuedId,
+      baseVersionId: base.versionId,
+      actualCurrentVersionId: current.versionId,
+      frozenPhotoPath: base.photo.path,
+      frozenPhotoSha256: base.photo.sha256,
+      submissions: submissions.length,
     }
   })
 
@@ -1883,7 +2181,7 @@ try {
     await page.getByText('发现独立的待确认候选草稿').waitFor({ timeout: 30000 })
     await page.getByRole('button', { name: '恢复候选继续编辑' }).click()
     await page.getByText('冻结候选固定材料不完整，已阻止保存').waitFor({ timeout: 30000 })
-    await page.getByText(/ink 摘要不一致/).first().waitFor({ timeout: 30000 })
+    await page.getByText(/原始 JSON/).first().waitFor({ timeout: 30000 })
     assert(await page.getByRole('button', { name: '保存笔记' }).first().isDisabled(),
       '320.0 原始 ink JSON 被篡改后仍允许保存')
     assert(submissions.length === 0, `320.0 原始 ink JSON 被篡改后仍发起上传：${submissions.length}`)
@@ -1898,8 +2196,8 @@ try {
     assert(tampered.complete === false, '篡改 320.0 原始 ink JSON 后导出错误标记为完整')
     const tamperedInk = (tampered.materials ?? []).find((item) => item.kind === 'ink')
     assert(tamperedInk?.verified === false, '篡改 320.0 原始 ink JSON 后导出错误标记为已校验')
-    assert(tamperedInk.rawInkJson === '{"width":321.0,"height":240,"strokes":[]}',
-      '篡改后导出未保留待处理的原始 ink JSON')
+    assert(tamperedInk.rawInkJson === rawInkJson,
+      '篡改后导出未保留冻结的原始 ink JSON')
     assert(tamperedInk.rawInkJsonSize === rawInkJsonSize, '篡改后导出丢失原始 ink JSON 长度')
     assert(tamperedInk.sha256 === base.ink.sha256, '篡改后导出丢失原始 ink 摘要')
     assert(tamperedInk.previewSha256 === base.ink.previewSha256, '篡改后导出丢失原始预览摘要')
@@ -1929,6 +2227,13 @@ try {
     const base = await uploadNoteMaterial(
       ownerToken, quotaNoteId, null, `满配额基线 ${suffix}`, `满配额基线正文 ${suffix}`)
     assert(base.upload.phase === 'Uploaded', `满配额基线阶段=${base.upload.phase}`)
+    const baseBundle = await verifyBundle(ownerToken, base.versionId, '满配额基线')
+    const quotaFrozen = frozenCandidateFields(
+      JSON.stringify(baseBundle.input),
+      baseBundle.manifest,
+      quotaCandidateId,
+      { title: quotaTitle, blocks: quotaBlocks },
+    )
     const page = await newPage(ownerContext, 'owner-quota')
     const submissions = trackSubmissions(page)
     await page.route(
@@ -1960,7 +2265,7 @@ try {
         blocks: input.blocks,
         baseVersionId: input.baseVersionId,
         candidateVersionId: input.candidateId,
-        candidateInputSha256: 'b'.repeat(64),
+        ...input.quotaFrozen,
         candidateFingerprint: input.fingerprint,
         updatedAt: new Date().toISOString(),
         localRevision: 1,
@@ -1973,6 +2278,7 @@ try {
       candidateId: quotaCandidateId,
       title: quotaTitle,
       blocks: quotaBlocks,
+      quotaFrozen,
       baseVersionId: base.versionId,
       fingerprint: candidateFingerprint(quotaTitle, base.versionId, quotaBlocks),
     })

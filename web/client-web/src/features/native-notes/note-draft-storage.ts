@@ -10,9 +10,12 @@ import {
   sha256Hex,
   type ExistingInkInput,
   type ExistingPhotoInput,
+  type MaterialBundle,
   type MaterialDraftBlock,
+  type PreservedMaterialFile,
   type SupportedPhotoMime,
 } from './material-model'
+import { extractJsonValue, splitJsonArrayValues } from './raw-json'
 
 export interface NoteDraftScope {
   readonly ownerId: string
@@ -26,6 +29,10 @@ export interface NoteDraftSnapshot {
   readonly baseVersionId: string | null
   readonly candidateVersionId?: string | null
   readonly candidateInputSha256?: string | null
+  readonly frozenMembers?: readonly FrozenCandidateMember[]
+  readonly frozenSourceInputJson?: string
+  readonly frozenPreservedFiles?: readonly PreservedMaterialFile[]
+  readonly frozenRevision?: number
 }
 
 type SavedMarkdownDraftBlock = {
@@ -79,6 +86,8 @@ type NewInkDraftBlock = {
   readonly saved: false
   readonly ink: Record<string, unknown>
   readonly bytesBase64: string
+  readonly rawInkJson?: string
+  readonly rawInkJsonSize?: number
 }
 
 export type StoredNoteDraftBlock =
@@ -100,6 +109,14 @@ export interface StoredNoteDraft {
   readonly candidateInputSha256?: string | null
   /** Local projection fingerprint at submission time; later edits make it differ. */
   readonly candidateFingerprint?: string
+  /** Exact media membership frozen with the candidate; later edits must not erase it. */
+  readonly frozenMembers?: readonly FrozenCandidateMember[]
+  /** Exact candidate input JSON, used as the material source for continued editing. */
+  readonly frozenSourceInputJson?: string
+  /** Files declared by the candidate manifest, without relying on the current server version. */
+  readonly frozenPreservedFiles?: readonly PreservedMaterialFile[]
+  /** Revision inside frozenSourceInputJson. */
+  readonly frozenRevision?: number
   readonly updatedAt: string
   /** Local compare-and-swap revision; stale writers must not overwrite a newer tab. */
   readonly localRevision: number
@@ -183,6 +200,28 @@ export interface FrozenDraftMaterialExport {
   readonly rawInkJsonSize?: number | null
   readonly verified: boolean
   readonly error?: string
+}
+
+export interface FrozenCandidateMember {
+  readonly blockId: string
+  readonly kind: 'photo' | 'ink'
+  readonly source: 'frozen' | 'new'
+  readonly materialId: string | null
+  readonly path: string | null
+  readonly mimeType?: SupportedPhotoMime
+  readonly sha256: string
+  readonly previewSha256?: string | null
+  readonly sizeBytes: number
+  readonly fileIndex: number | null
+  readonly rawInkJson?: string | null
+  readonly rawInkJsonSize?: number | null
+}
+
+export interface FrozenCandidateMaterialContext {
+  readonly sourceInputJson: string
+  readonly preservedFiles: readonly PreservedMaterialFile[]
+  readonly baseVersionId: string
+  readonly revision: number
 }
 
 export interface CandidateDraftExportResult {
@@ -304,6 +343,43 @@ function isBase64(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(value)
 }
 
+function isPreservedMaterialFile(value: unknown): value is PreservedMaterialFile {
+  if (!isRecord(value) ||
+      typeof value.path !== 'string' || !value.path ||
+      typeof value.kind !== 'string' || !value.kind ||
+      !isSha256Hex(value.sha256) ||
+      !isNonNegativeInteger(value.sizeBytes)) return false
+  for (const key of ['blockId', 'recordingId'] as const) {
+    if (value[key] !== undefined && value[key] !== null && typeof value[key] !== 'string') return false
+  }
+  for (const key of ['segment', 'chunkIndex', 'samples'] as const) {
+    if (value[key] !== undefined && value[key] !== null && !isNonNegativeInteger(value[key])) return false
+  }
+  return true
+}
+
+function isFrozenCandidateMember(value: unknown): value is FrozenCandidateMember {
+  if (!isRecord(value) ||
+      typeof value.blockId !== 'string' || !value.blockId ||
+      (value.kind !== 'photo' && value.kind !== 'ink') ||
+      (value.source !== 'frozen' && value.source !== 'new') ||
+      !isSha256Hex(value.sha256) ||
+      !isNonNegativeInteger(value.sizeBytes)) return false
+  if (value.materialId !== null && typeof value.materialId !== 'string') return false
+  if (value.path !== null && typeof value.path !== 'string') return false
+  if (value.fileIndex !== null && !isNonNegativeInteger(value.fileIndex)) return false
+  if (value.kind === 'photo') {
+    if (value.mimeType !== undefined && !isSupportedPhotoMime(value.mimeType)) return false
+    if (value.previewSha256 !== undefined && value.previewSha256 !== null) return false
+    return value.rawInkJson === undefined || value.rawInkJson === null
+  }
+  if (!isSha256Hex(value.previewSha256)) return false
+  if (value.mimeType !== undefined) return false
+  if (typeof value.rawInkJson !== 'string' || !value.rawInkJson) return false
+  if (!isNonNegativeInteger(value.rawInkJsonSize)) return false
+  return storedDraftEncoder.encode(value.rawInkJson).length === value.rawInkJsonSize
+}
+
 function isStoredBlock(value: unknown): value is StoredNoteDraftBlock {
   if (!isRecord(value) || typeof value.id !== 'string' || !value.id) return false
   if (value.kind === 'markdown') return typeof value.text === 'string'
@@ -317,7 +393,10 @@ function isStoredBlock(value: unknown): value is StoredNoteDraftBlock {
   if (value.kind === 'ink') {
     if (typeof value.saved !== 'boolean') return false
     if (value.saved) return true
-    return isRecord(value.ink) && isBase64(value.bytesBase64)
+    return isRecord(value.ink) && isBase64(value.bytesBase64) &&
+      (value.rawInkJson === undefined ||
+        (typeof value.rawInkJson === 'string' && Boolean(value.rawInkJson) &&
+          isNonNegativeInteger(value.rawInkJsonSize)))
   }
   return false
 }
@@ -337,6 +416,13 @@ function isStoredDraft(value: unknown): value is StoredNoteDraft {
       (value.candidateInputSha256 !== undefined &&
         value.candidateInputSha256 !== null && typeof value.candidateInputSha256 !== 'string') ||
       (value.candidateFingerprint !== undefined && typeof value.candidateFingerprint !== 'string') ||
+      (value.frozenMembers !== undefined &&
+        (!Array.isArray(value.frozenMembers) || !value.frozenMembers.every(isFrozenCandidateMember))) ||
+      (value.frozenSourceInputJson !== undefined && typeof value.frozenSourceInputJson !== 'string') ||
+      (value.frozenPreservedFiles !== undefined &&
+        (!Array.isArray(value.frozenPreservedFiles) ||
+          !value.frozenPreservedFiles.every(isPreservedMaterialFile))) ||
+      (value.frozenRevision !== undefined && !isNonNegativeInteger(value.frozenRevision)) ||
       typeof value.updatedAt !== 'string' ||
       !Number.isSafeInteger(value.localRevision) ||
       Number(value.localRevision) < 0 ||
@@ -692,6 +778,134 @@ async function verifyStoredFixedMember(
   }
 }
 
+function preservedFileFromBundle(file: MaterialBundle['files'][number]): PreservedMaterialFile {
+  return {
+    path: file.path,
+    kind: file.kind,
+    sha256: file.sha256,
+    sizeBytes: file.sizeBytes,
+    ...(file.blockId !== undefined ? { blockId: file.blockId } : {}),
+    ...(file.recordingId !== undefined ? { recordingId: file.recordingId } : {}),
+    ...(file.segment !== undefined ? { segment: file.segment } : {}),
+    ...(file.chunkIndex !== undefined ? { chunkIndex: file.chunkIndex } : {}),
+    ...(file.samples !== undefined ? { samples: file.samples } : {}),
+  }
+}
+
+/**
+ * Turn a just-built candidate bundle into a self-contained frozen draft: exact member manifest,
+ * exact input JSON and exact manifest files. Later current versions are never consulted.
+ */
+export async function prepareFrozenCandidateSnapshot(
+  snapshot: NoteDraftSnapshot,
+  bundle: MaterialBundle,
+  candidateVersionId: string,
+  candidateInputSha256: string,
+): Promise<NoteDraftSnapshot> {
+  if (bundle.versionId !== candidateVersionId) {
+    throw new Error('冻结候选版本与本地材料包不一致')
+  }
+  const inputSha256 = await sha256Hex(storedDraftEncoder.encode(bundle.inputJson))
+  if (inputSha256 !== candidateInputSha256) {
+    throw new Error('冻结候选输入摘要与本地材料包不一致')
+  }
+  let parsedInput: {
+    note?: { revision?: unknown; blocks?: unknown }
+  }
+  try {
+    parsedInput = JSON.parse(bundle.inputJson) as typeof parsedInput
+  } catch {
+    throw new Error('冻结候选输入 JSON 无法解析')
+  }
+  const rawBlockJsonById = new Map<string, string>()
+  const rawBlocks = splitJsonArrayValues(
+    extractJsonValue(bundle.inputJson, ['note', 'blocks']),
+  )
+  for (const rawBlock of rawBlocks) {
+    const parsed = JSON.parse(rawBlock) as { id?: unknown }
+    if (typeof parsed.id === 'string' && parsed.id) rawBlockJsonById.set(parsed.id, rawBlock)
+  }
+  const fileIndexByPath = new Map(bundle.files.map((file, index) => [file.path, index]))
+  const frozenMembers: FrozenCandidateMember[] = []
+  const frozenBlocks: MaterialDraftBlock[] = []
+  for (const block of snapshot.blocks) {
+    if (block.kind === 'markdown') {
+      frozenBlocks.push(block)
+      continue
+    }
+    const fileKind = block.kind === 'photo' ? 'Photo' : 'InkPreview'
+    const file = bundle.files.find((candidate) =>
+      candidate.blockId === block.id && candidate.kind === fileKind)
+    if (!file) throw new Error(`冻结候选缺少${block.kind === 'photo' ? '照片' : '手写预览'}成员 ${block.id}`)
+    const rawBlockJson = rawBlockJsonById.get(block.id)
+    if (!rawBlockJson) throw new Error(`冻结候选输入缺少成员 ${block.id}`)
+    const bytesSha256 = await sha256Hex(block.bytes)
+    if (bytesSha256 !== file.sha256) throw new Error(`冻结候选成员 ${block.id} 摘要与材料包不一致`)
+    if (block.bytes.length !== file.sizeBytes) throw new Error(`冻结候选成员 ${block.id} 长度与材料包不一致`)
+    const source = 'sha256' in block ? 'frozen' : 'new'
+    if (block.kind === 'photo') {
+      const expectedPath = photoMaterialPath(block.assetId, block.mimeType)
+      if (file.path !== expectedPath) throw new Error(`冻结候选照片路径与材料包不一致：${block.id}`)
+      frozenMembers.push({
+        blockId: block.id,
+        kind: 'photo',
+        source,
+        materialId: block.assetId,
+        path: file.path,
+        mimeType: block.mimeType,
+        sha256: file.sha256,
+        sizeBytes: file.sizeBytes,
+        fileIndex: fileIndexByPath.get(file.path) ?? null,
+      })
+      frozenBlocks.push(block)
+      continue
+    }
+    const rawInkJson = extractJsonValue(rawBlockJson, ['ink'])
+    if (!rawInkJson) throw new Error(`冻结候选输入缺少原始 ink JSON：${block.id}`)
+    let parsedInk: unknown
+    try {
+      parsedInk = JSON.parse(rawInkJson)
+    } catch {
+      throw new Error(`冻结候选原始 ink JSON 无法解析：${block.id}`)
+    }
+    if (!isRecord(parsedInk)) throw new Error(`冻结候选原始 ink JSON 不是对象：${block.id}`)
+    const rawInkBytes = storedDraftEncoder.encode(rawInkJson)
+    const inkSha256 = await sha256Hex(rawInkBytes)
+    frozenMembers.push({
+      blockId: block.id,
+      kind: 'ink',
+      source,
+      materialId: file.path,
+      path: file.path,
+      sha256: inkSha256,
+      previewSha256: file.sha256,
+      sizeBytes: file.sizeBytes,
+      fileIndex: fileIndexByPath.get(file.path) ?? null,
+      rawInkJson,
+      rawInkJsonSize: rawInkBytes.length,
+    })
+    frozenBlocks.push({
+      ...block,
+      rawInkJson,
+      rawInkJsonSize: rawInkBytes.length,
+    })
+  }
+  const revision = Number(parsedInput.note?.revision ?? 0)
+  if (!Number.isSafeInteger(revision) || revision < 0) {
+    throw new Error('冻结候选修订号无效')
+  }
+  return {
+    ...snapshot,
+    blocks: frozenBlocks,
+    candidateVersionId,
+    candidateInputSha256,
+    frozenMembers,
+    frozenSourceInputJson: bundle.inputJson,
+    frozenPreservedFiles: bundle.files.map(preservedFileFromBundle),
+    frozenRevision: revision,
+  }
+}
+
 function snapshotMissingFixedMedia(snapshot: NoteDraftSnapshot): string | null {
   for (const block of snapshot.blocks) {
     if (block.kind === 'markdown' || !('sha256' in block)) continue
@@ -747,6 +961,10 @@ function serializeBlock(
     saved: false,
     ink: block.ink,
     bytesBase64: bytesToBase64(block.bytes),
+    ...(block.rawInkJson ? { rawInkJson: block.rawInkJson } : {}),
+    ...(isNonNegativeInteger(block.rawInkJsonSize)
+      ? { rawInkJsonSize: block.rawInkJsonSize }
+      : {}),
   }
 }
 
@@ -786,8 +1004,16 @@ export function noteDraftFullyMatchesSnapshot(
   draft: StoredNoteDraft,
   snapshot: NoteDraftSnapshot,
 ): boolean {
-  return (draft.omittedAttachmentCount ?? 0) === 0 &&
-    storedDraftMatchesSnapshot(draft, snapshot)
+  if ((draft.omittedAttachmentCount ?? 0) !== 0 ||
+      !storedDraftMatchesSnapshot(draft, snapshot)) return false
+  if (snapshot.frozenMembers &&
+      JSON.stringify(draft.frozenMembers) !== JSON.stringify(snapshot.frozenMembers)) return false
+  if (snapshot.frozenSourceInputJson !== undefined &&
+      draft.frozenSourceInputJson !== snapshot.frozenSourceInputJson) return false
+  if (snapshot.frozenPreservedFiles &&
+      JSON.stringify(draft.frozenPreservedFiles) !== JSON.stringify(snapshot.frozenPreservedFiles)) return false
+  if (snapshot.frozenRevision !== undefined && draft.frozenRevision !== snapshot.frozenRevision) return false
+  return true
 }
 
 /**
@@ -856,6 +1082,15 @@ function recordFor(
       ? previous.candidateFingerprint
       : candidateFingerprint(snapshot.title, snapshot.baseVersionId, serialized.blocks)
     : undefined
+  const keepPreviousFrozen = Boolean(candidateVersionId) && sameCandidate
+  const frozenMembers = snapshot.frozenMembers ??
+    (keepPreviousFrozen ? previous?.frozenMembers : undefined)
+  const frozenSourceInputJson = snapshot.frozenSourceInputJson ??
+    (keepPreviousFrozen ? previous?.frozenSourceInputJson : undefined)
+  const frozenPreservedFiles = snapshot.frozenPreservedFiles ??
+    (keepPreviousFrozen ? previous?.frozenPreservedFiles : undefined)
+  const frozenRevision = snapshot.frozenRevision ??
+    (keepPreviousFrozen ? previous?.frozenRevision : undefined)
   return {
     schemaVersion: 1,
     binding: scope,
@@ -865,6 +1100,10 @@ function recordFor(
     candidateVersionId,
     candidateInputSha256,
     ...(fingerprint ? { candidateFingerprint: fingerprint } : {}),
+    ...(frozenMembers ? { frozenMembers } : {}),
+    ...(frozenSourceInputJson ? { frozenSourceInputJson } : {}),
+    ...(frozenPreservedFiles ? { frozenPreservedFiles } : {}),
+    ...(frozenRevision !== undefined ? { frozenRevision } : {}),
     updatedAt: nowIso(now),
     localRevision: (previous?.localRevision ?? 0) + 1,
     localWriteId: newWriteId(),
@@ -1275,6 +1514,269 @@ export function restoreStoredBlocks(
   return { blocks, missingBlockCount }
 }
 
+async function verifyFrozenMemberBlock(
+  member: FrozenCandidateMember,
+  block: StoredNoteDraftBlock | undefined,
+): Promise<{ ok: true; block: MaterialDraftBlock } | { ok: false; error: string }> {
+  if (!block) return { ok: false, error: '成员块记录缺失' }
+  if (member.source === 'frozen') {
+    if (member.kind === 'photo') {
+      if (block.kind !== 'photo' || !block.saved) {
+        return { ok: false, error: '冻结照片成员被缺失或未保存内容替换' }
+      }
+      const input = storedPhotoInput(block)
+      if (!input ||
+          block.materialId !== member.materialId ||
+          input.path !== member.path ||
+          input.mimeType !== member.mimeType ||
+          input.fileIndex !== member.fileIndex ||
+          input.sha256 !== member.sha256 ||
+          input.bytes.length !== member.sizeBytes) {
+        return { ok: false, error: '固定照片身份、路径、长度或摘要与冻结清单不一致' }
+      }
+      const verification = await verifyStoredFixedMember('photo', input)
+      return verification.ok
+        ? { ok: true, block: { kind: 'photo', ...input } }
+        : { ok: false, error: verification.error ?? '固定照片摘要不一致' }
+    }
+    if (block.kind !== 'ink' || !block.saved) {
+      return { ok: false, error: '冻结手写成员被缺失或未保存内容替换' }
+    }
+    const input = storedInkInput(block)
+    if (!input ||
+        block.materialId !== member.materialId ||
+        input.path !== member.path ||
+        input.fileIndex !== member.fileIndex ||
+        input.sha256 !== member.sha256 ||
+        input.previewSha256 !== member.previewSha256 ||
+        input.bytes.length !== member.sizeBytes ||
+        input.rawInkJson !== member.rawInkJson ||
+        input.rawInkJsonSize !== member.rawInkJsonSize) {
+      return { ok: false, error: '固定手写身份、原始 JSON、长度或摘要与冻结清单不一致' }
+    }
+    const verification = await verifyStoredFixedMember('ink', input)
+    return verification.ok
+      ? { ok: true, block: { kind: 'ink', ...input } }
+      : { ok: false, error: verification.error ?? '固定手写摘要不一致' }
+  }
+  if (member.kind === 'photo') {
+    if (block.kind !== 'photo' || block.saved) {
+      return { ok: false, error: '新增照片成员被缺失或固定材料记录替换' }
+    }
+    if (!block.assetId || !isSupportedPhotoMime(block.mimeType) ||
+        member.materialId !== block.assetId ||
+        member.path !== photoMaterialPath(block.assetId, block.mimeType) ||
+        member.mimeType !== block.mimeType) {
+      return { ok: false, error: '新增照片身份或路径与冻结清单不一致' }
+    }
+    const bytes = decodeBase64Bytes(block.bytesBase64)
+    if (!bytes || bytes.length !== member.sizeBytes) {
+      return { ok: false, error: '新增照片长度与冻结清单不一致' }
+    }
+    const digest = await sha256Hex(bytes)
+    if (digest !== member.sha256) return { ok: false, error: '新增照片摘要不一致' }
+    return {
+      ok: true,
+      block: {
+        kind: 'photo',
+        id: block.id,
+        assetId: block.assetId,
+        mimeType: block.mimeType,
+        bytes,
+      },
+    }
+  }
+  if (block.kind !== 'ink' || block.saved) {
+    return { ok: false, error: '新增手写成员被缺失或固定材料记录替换' }
+  }
+  if (!isRecord(block.ink) ||
+      block.rawInkJson !== member.rawInkJson ||
+      block.rawInkJsonSize !== member.rawInkJsonSize ||
+      typeof member.rawInkJson !== 'string' ||
+      !isNonNegativeInteger(member.rawInkJsonSize)) {
+    return { ok: false, error: '新增手写原始 JSON 与冻结清单不一致' }
+  }
+  let parsedRawInk: unknown
+  try {
+    parsedRawInk = JSON.parse(member.rawInkJson)
+  } catch {
+    return { ok: false, error: '新增手写原始 JSON 无法解析' }
+  }
+  if (!jsonValuesEqual(parsedRawInk, block.ink)) {
+    return { ok: false, error: '新增手写解析对象与冻结原始 JSON 不一致' }
+  }
+  const rawInkBytes = storedDraftEncoder.encode(member.rawInkJson)
+  if (rawInkBytes.length !== member.rawInkJsonSize ||
+      await sha256Hex(rawInkBytes) !== member.sha256) {
+    return { ok: false, error: '新增手写摘要或长度不一致' }
+  }
+  const bytes = decodeBase64Bytes(block.bytesBase64)
+  if (!bytes || bytes.length !== member.sizeBytes ||
+      await sha256Hex(bytes) !== member.previewSha256) {
+    return { ok: false, error: '新增手写预览摘要或长度不一致' }
+  }
+  return {
+    ok: true,
+    block: {
+      kind: 'ink',
+      id: block.id,
+      ink: block.ink,
+      bytes,
+      rawInkJson: member.rawInkJson,
+      rawInkJsonSize: member.rawInkJsonSize,
+    },
+  }
+}
+
+async function verifyFrozenCandidateSnapshot(draft: StoredNoteDraft): Promise<{
+  verification: StoredDraftMaterialVerification
+  restoredById: Map<string, MaterialDraftBlock>
+}> {
+  const failures: string[] = []
+  let missingBlockCount = 0
+  const restoredById = new Map<string, MaterialDraftBlock>()
+  const manifest = draft.frozenMembers
+  if (!manifest) {
+    const mediaBlocks = draft.blocks.filter((block) => block.kind !== 'markdown')
+    return {
+      verification: {
+        ok: false,
+        missingBlockCount: mediaBlocks.length,
+        reason: `缺少冻结候选成员清单，无法确认全体照片与手写成员${
+          mediaBlocks.length ? `：${mediaBlocks.map((block) => block.id).join('、')}` : ''
+        }`,
+      },
+      restoredById,
+    }
+  }
+  if (!draft.frozenSourceInputJson ||
+      !draft.frozenPreservedFiles ||
+      draft.frozenRevision === undefined ||
+      !draft.baseVersionId) {
+    return {
+      verification: {
+        ok: false,
+        missingBlockCount: manifest.length,
+        reason: '缺少冻结候选材料上下文（输入 JSON、文件清单、基线或修订号）',
+      },
+      restoredById,
+    }
+  }
+  const sourceBytes = storedDraftEncoder.encode(draft.frozenSourceInputJson)
+  if (await sha256Hex(sourceBytes) !== draft.candidateInputSha256) {
+    return {
+      verification: {
+        ok: false,
+        missingBlockCount: manifest.length,
+        reason: '冻结候选输入 JSON 摘要与候选身份不一致',
+      },
+      restoredById,
+    }
+  }
+  let sourceInput: {
+    id?: unknown
+    note?: { blocks?: unknown }
+  }
+  try {
+    sourceInput = JSON.parse(draft.frozenSourceInputJson) as typeof sourceInput
+  } catch {
+    return {
+      verification: {
+        ok: false,
+        missingBlockCount: manifest.length,
+        reason: '冻结候选输入 JSON 无法解析',
+      },
+      restoredById,
+    }
+  }
+  if (sourceInput.id !== draft.candidateVersionId) {
+    return {
+      verification: {
+        ok: false,
+        missingBlockCount: manifest.length,
+        reason: '冻结候选输入 JSON 的版本身份不一致',
+      },
+      restoredById,
+    }
+  }
+  const sourceBlockById = new Map<string, string>()
+  for (const rawBlock of splitJsonArrayValues(
+    extractJsonValue(draft.frozenSourceInputJson, ['note', 'blocks']),
+  )) {
+    const id = (JSON.parse(rawBlock) as { id?: unknown }).id
+    if (typeof id === 'string' && id) sourceBlockById.set(id, rawBlock)
+  }
+  const preservedByPath = new Map(draft.frozenPreservedFiles.map((file) => [file.path, file]))
+  const manifestIds = new Set(manifest.map((member) => member.blockId))
+  if (manifestIds.size !== manifest.length) {
+    return {
+      verification: {
+        ok: false,
+        missingBlockCount: manifest.length,
+        reason: '冻结候选成员清单包含重复块身份',
+      },
+      restoredById,
+    }
+  }
+  const blocksById = new Map<string, StoredNoteDraftBlock>()
+  for (const block of draft.blocks) {
+    if (block.kind === 'markdown') continue
+    if (blocksById.has(block.id)) {
+      failures.push(`成员块 ${block.id} 重复`)
+      missingBlockCount += 1
+      continue
+    }
+    blocksById.set(block.id, block)
+    if (!manifestIds.has(block.id)) {
+      failures.push(`出现冻结清单之外的${block.kind === 'photo' ? '照片' : '手写卡片'}块 ${block.id}`)
+      missingBlockCount += 1
+    }
+  }
+  for (const member of manifest) {
+    const label = member.kind === 'photo' ? '照片' : '手写卡片'
+    const sourceBlockJson = sourceBlockById.get(member.blockId)
+    const preserved = member.path ? preservedByPath.get(member.path) : undefined
+    if (!sourceBlockJson) {
+      failures.push(`${label}块 ${member.blockId} 不在冻结候选输入中`)
+      missingBlockCount += 1
+      continue
+    }
+    if (!preserved ||
+        preserved.kind !== (member.kind === 'photo' ? 'Photo' : 'InkPreview') ||
+        preserved.sha256 !== (member.kind === 'photo' ? member.sha256 : member.previewSha256) ||
+        preserved.sizeBytes !== member.sizeBytes ||
+        (preserved.blockId ?? null) !== member.blockId) {
+      failures.push(`${label}块 ${member.blockId} 的冻结文件清单不完整`)
+      missingBlockCount += 1
+      continue
+    }
+    if (member.kind === 'ink') {
+      const rawInkJson = extractJsonValue(sourceBlockJson, ['ink'])
+      if (rawInkJson !== member.rawInkJson ||
+          storedDraftEncoder.encode(rawInkJson ?? '').length !== member.rawInkJsonSize) {
+        failures.push(`手写卡片块 ${member.blockId} 的原始 JSON 与冻结候选输入不一致`)
+        missingBlockCount += 1
+        continue
+      }
+    }
+    const verified = await verifyFrozenMemberBlock(member, blocksById.get(member.blockId))
+    if (!verified.ok) {
+      failures.push(`${label}块 ${member.blockId} ${verified.error}`)
+      missingBlockCount += 1
+      continue
+    }
+    restoredById.set(member.blockId, verified.block)
+  }
+  return {
+    verification: {
+      ok: failures.length === 0,
+      missingBlockCount,
+      ...(failures.length ? { reason: failures.join('；') } : {}),
+    },
+    restoredById,
+  }
+}
+
 /**
  * Restore a candidate-bound draft only from its own frozen material snapshot and verify every
  * member digest/length. The current version's same-id blocks are never a substitute for a
@@ -1286,6 +1788,40 @@ export async function restoreStoredBlocksVerified(
   options: RestoreStoredBlockOptions = {},
 ): Promise<VerifiedRestoredDraftBlocks> {
   const fixedMediaOnly = options.fixedMediaOnly ?? hasFrozenCandidateBinding(draft)
+  if (fixedMediaOnly) {
+    const frozen = await verifyFrozenCandidateSnapshot(draft).catch((failure): {
+      verification: StoredDraftMaterialVerification
+      restoredById: Map<string, MaterialDraftBlock>
+    } => ({
+      verification: {
+        ok: false,
+        missingBlockCount: draft.frozenMembers?.length ?? 0,
+        reason: `固定材料校验失败：${failure instanceof Error ? failure.message : String(failure)}`,
+      },
+      restoredById: new Map(),
+    }))
+    const serverById = new Map(serverBlocks.map((block) => [block.id, block]))
+    const blocks: MaterialDraftBlock[] = []
+    for (const stored of draft.blocks) {
+      if (stored.kind === 'markdown') {
+        const source = serverById.get(stored.id)
+        blocks.push({
+          kind: 'markdown',
+          id: stored.id,
+          text: stored.text,
+          ...(source?.kind === 'markdown' && source.source ? { source: source.source } : {}),
+        })
+        continue
+      }
+      const restored = frozen.restoredById.get(stored.id)
+      if (restored) blocks.push(restored)
+    }
+    return {
+      blocks,
+      missingBlockCount: frozen.verification.missingBlockCount,
+      verification: frozen.verification,
+    }
+  }
   const serverById = new Map(serverBlocks.map((block) => [block.id, block]))
   const blocks: MaterialDraftBlock[] = []
   const failures: string[] = []
@@ -1355,7 +1891,7 @@ export async function restoreStoredBlocksVerified(
       })
     }
   }
-  const ok = fixedMediaOnly ? failures.length === 0 : true
+  const ok = true
   return {
     blocks,
     missingBlockCount,
@@ -1372,6 +1908,21 @@ export async function verifyStoredDraftMaterials(
 ): Promise<StoredDraftMaterialVerification> {
   const restored = await restoreStoredBlocksVerified(draft, [], { fixedMediaOnly: true })
   return restored.verification
+}
+
+export function frozenCandidateMaterialContext(
+  draft: StoredNoteDraft,
+): FrozenCandidateMaterialContext | null {
+  if (!draft.frozenSourceInputJson ||
+      !draft.frozenPreservedFiles ||
+      draft.frozenRevision === undefined ||
+      !draft.baseVersionId) return null
+  return {
+    sourceInputJson: draft.frozenSourceInputJson,
+    preservedFiles: draft.frozenPreservedFiles,
+    baseVersionId: draft.baseVersionId,
+    revision: draft.frozenRevision,
+  }
 }
 
 function strippedExportBlock(block: StoredNoteDraftBlock): StoredNoteDraftBlock {
@@ -1394,83 +1945,80 @@ export async function buildCandidateDraftExport(
 ): Promise<CandidateDraftExportResult> {
   const verified = await restoreStoredBlocksVerified(draft, [], { fixedMediaOnly: true })
   const materials: FrozenDraftMaterialExport[] = []
-  for (const stored of draft.blocks) {
-    if (stored.kind === 'markdown') continue
-    if (!stored.saved) {
+  if (draft.frozenMembers) {
+    for (const member of draft.frozenMembers) {
+      const stored = draft.blocks.find((block) =>
+        block.kind === member.kind && block.id === member.blockId)
+      const memberVerification = await verifyFrozenMemberBlock(member, stored).catch((failure) => ({
+        ok: false as const,
+        error: failure instanceof Error ? failure.message : String(failure),
+      }))
+      const bytesBase64 = stored && stored.kind !== 'markdown' &&
+        typeof stored.bytesBase64 === 'string' ? stored.bytesBase64 : null
+      const ink = stored?.kind === 'ink' && isRecord(stored.ink) ? stored.ink : undefined
       materials.push({
-        blockId: stored.id,
-        kind: stored.kind,
-        source: 'new',
-        materialId: null,
-        path: null,
-        ...(stored.kind === 'photo' ? { mimeType: stored.mimeType } : {}),
-        sha256: null,
-        sizeBytes: base64ToBytes(stored.bytesBase64).length,
-        fileIndex: null,
-        bytesBase64: stored.bytesBase64,
-        ...(stored.kind === 'ink' ? { ink: stored.ink } : {}),
-        verified: true,
+        blockId: member.blockId,
+        kind: member.kind,
+        source: member.source,
+        materialId: member.materialId,
+        path: member.path,
+        ...(member.kind === 'photo' && member.mimeType ? { mimeType: member.mimeType } : {}),
+        sha256: member.sha256,
+        ...(member.kind === 'ink' ? { previewSha256: member.previewSha256 ?? null } : {}),
+        sizeBytes: member.sizeBytes,
+        fileIndex: member.fileIndex,
+        bytesBase64,
+        ...(member.kind === 'ink'
+          ? {
+            ...(ink ? { ink } : {}),
+            rawInkJson: member.rawInkJson ?? null,
+            rawInkJsonSize: member.rawInkJsonSize ?? null,
+          }
+          : {}),
+        verified: memberVerification.ok,
+        ...(memberVerification.ok
+          ? {}
+          : { error: memberVerification.error ?? '固定材料摘要不一致' }),
       })
-      continue
     }
-    const input = stored.kind === 'photo' ? storedPhotoInput(stored) : storedInkInput(stored)
-    if (!input) {
+  } else {
+    for (const stored of draft.blocks) {
+      if (stored.kind === 'markdown') continue
+      const bytesBase64 = typeof stored.bytesBase64 === 'string' ? stored.bytesBase64 : null
+      const sizeBytes = bytesBase64 ? base64ToBytes(bytesBase64).length : null
       materials.push({
         blockId: stored.id,
         kind: stored.kind,
-        source: 'frozen',
-        materialId: typeof stored.materialId === 'string' ? stored.materialId : null,
-        path: typeof stored.path === 'string' ? stored.path : null,
+        source: stored.saved ? 'frozen' : 'new',
+        materialId: stored.saved && typeof stored.materialId === 'string'
+          ? stored.materialId
+          : null,
+        path: stored.saved && typeof stored.path === 'string' ? stored.path : null,
         ...(stored.kind === 'photo' && isSupportedPhotoMime(stored.mimeType)
           ? { mimeType: stored.mimeType }
           : {}),
-        sha256: typeof stored.sha256 === 'string' ? stored.sha256 : null,
-        ...(stored.kind === 'ink'
-          ? { previewSha256: typeof stored.previewSha256 === 'string' ? stored.previewSha256 : null }
+        sha256: stored.saved && isSha256Hex(stored.sha256) ? stored.sha256 : null,
+        ...(stored.kind === 'ink' && stored.saved && isSha256Hex(stored.previewSha256)
+          ? { previewSha256: stored.previewSha256 }
           : {}),
-        sizeBytes: typeof stored.sizeBytes === 'number' ? stored.sizeBytes : null,
-        fileIndex: typeof stored.fileIndex === 'number' ? stored.fileIndex : null,
-        bytesBase64: typeof stored.bytesBase64 === 'string' ? stored.bytesBase64 : null,
-        ...(stored.kind === 'ink' && isRecord(stored.ink) ? { ink: stored.ink } : {}),
-        ...(stored.kind === 'ink'
+        sizeBytes,
+        fileIndex: stored.saved && isNonNegativeInteger(stored.fileIndex)
+          ? stored.fileIndex
+          : null,
+        bytesBase64,
+        ...(stored.kind === 'ink' ? { ink: stored.ink } : {}),
+        ...(stored.kind === 'ink' && typeof stored.rawInkJson === 'string'
           ? {
-            rawInkJson: typeof stored.rawInkJson === 'string' ? stored.rawInkJson : null,
+            rawInkJson: stored.rawInkJson,
             rawInkJsonSize: typeof stored.rawInkJsonSize === 'number'
               ? stored.rawInkJsonSize
               : null,
           }
           : {}),
         verified: false,
-        error: '固定材料身份、原件字节或长度不完整',
+        error: '缺少冻结候选成员清单，不能确认该成员完整性',
       })
-      continue
     }
-    const memberVerification = await verifyStoredFixedMember(stored.kind, input)
-    const verifiedMember = memberVerification.ok
-    materials.push({
-      blockId: stored.id,
-      kind: stored.kind,
-      source: 'frozen',
-      materialId: typeof stored.materialId === 'string' ? stored.materialId : input.path ?? null,
-      path: input.path ?? null,
-      ...(stored.kind === 'photo' ? { mimeType: stored.mimeType } : {}),
-      sha256: stored.sha256 ?? null,
-      ...(stored.kind === 'ink' ? { previewSha256: stored.previewSha256 ?? null } : {}),
-      sizeBytes: stored.sizeBytes ?? null,
-      fileIndex: stored.fileIndex ?? null,
-      bytesBase64: stored.bytesBase64 ?? null,
-      ...(stored.kind === 'ink' ? { ink: stored.ink } : {}),
-      ...(stored.kind === 'ink'
-        ? {
-          rawInkJson: (input as ExistingInkInput).rawInkJson ?? null,
-          rawInkJsonSize: (input as ExistingInkInput).rawInkJsonSize ?? null,
-        }
-        : {}),
-      verified: verifiedMember,
-      ...(verifiedMember
-        ? {}
-        : { error: memberVerification.error ?? '固定材料摘要不一致' }),
-    })
   }
   const payload = {
     schemaVersion: 1,

@@ -37,6 +37,7 @@ import {
   clearNoteDraftForSnapshot,
   downloadRawDraft,
   draftRestoreWarning,
+  frozenCandidateMaterialContext,
   isUsableNoteDraftScope,
   listCandidateDrafts,
   listNoteDrafts,
@@ -46,6 +47,7 @@ import {
   noteDraftFullyMatchesSnapshot,
   noteDraftHasFrozenCandidate,
   noteDraftMatchesCandidate,
+  prepareFrozenCandidateSnapshot,
   preserveAndClearNoteDraft,
   restoreStoredBlocks,
   restoreStoredBlocksVerified,
@@ -57,6 +59,7 @@ import {
   type NoteDraftScope,
   type NoteDraftSnapshot,
   type NoteDraftStorageError,
+  type FrozenCandidateMaterialContext,
   type RestoredDraftBlocks,
   type StoredDraftMaterialVerification,
   type StoredNoteDraft,
@@ -686,6 +689,9 @@ function LoadedEditor({
   initialDraftGate = { kind: 'none' },
 }: LoadedEditorProps) {
   const initialRestoredDraft = initialDraftGate.kind === 'restored' ? initialDraftGate.draft : null
+  const initialFrozenContext = initialRestoredDraft
+    ? frozenCandidateMaterialContext(initialRestoredDraft)
+    : null
   const [title, setTitle] = useState(initialTitle)
   const [blocks, setBlocks] = useState<MaterialDraftBlock[]>(initialBlocks)
   const [versionId, setVersionId] = useState(createMaterialId)
@@ -718,6 +724,16 @@ function LoadedEditor({
   const [draftLocalSavedAt, setDraftLocalSavedAt] = useState<string | null>(initialRestoredDraft?.updatedAt ?? null)
   const [draftOmittedCount, setDraftOmittedCount] = useState(initialRestoredDraft?.omittedAttachmentCount ?? 0)
   const [draftWritesPaused, setDraftWritesPaused] = useState(false)
+  const activeDraft = draftGate.kind === 'restored' || draftGate.kind === 'candidate'
+    ? draftGate.draft
+    : null
+  const activeFrozenContext: FrozenCandidateMaterialContext | null = activeDraft
+    ? frozenCandidateMaterialContext(activeDraft)
+    : null
+  const activeBaseVersionId = activeFrozenContext?.baseVersionId ?? baseVersionId
+  const activeRevision = activeFrozenContext?.revision ?? revision
+  const activeSourceInputJson = activeFrozenContext?.sourceInputJson ?? sourceInputJson
+  const activePreservedFiles = activeFrozenContext?.preservedFiles ?? preservedFiles
   const [candidateRecoveries, setCandidateRecoveries] = useState<CandidateRecovery[]>(() =>
     draftScope && isUsableNoteDraftScope(draftScope)
       ? listCandidateDrafts(draftScope).map((candidate) => ({ ...candidate, state: 'checking' }))
@@ -733,7 +749,7 @@ function LoadedEditor({
   const draftSnapshotRef = useRef<NoteDraftSnapshot>({
     title: initialTitle,
     blocks: initialBlocks,
-    baseVersionId,
+    baseVersionId: initialFrozenContext?.baseVersionId ?? baseVersionId,
     candidateVersionId: initialCandidateVersionId,
     candidateInputSha256: initialCandidateInputSha256,
   })
@@ -828,11 +844,11 @@ function LoadedEditor({
     draftSnapshotRef.current = {
       title,
       blocks,
-      baseVersionId,
+      baseVersionId: activeBaseVersionId,
       candidateVersionId: candidateBinding.versionId,
       candidateInputSha256: candidateBinding.inputSha256,
     }
-  }, [baseVersionId, blocks, candidateBinding, title])
+  }, [activeBaseVersionId, blocks, candidateBinding, title])
   const rememberCandidate = useCallback((versionId: string | null, inputSha256: string | null) => {
     candidateBindingRef.current = { versionId, inputSha256 }
     setCandidateBinding((current) =>
@@ -1211,14 +1227,14 @@ function LoadedEditor({
 
   const requireUploadSession = useCallback(() => {
     const session = uploadSessionRef.current
-    if (!session || session.noteId !== noteId || session.baseVersionId !== baseVersionId ||
+    if (!session || session.noteId !== noteId || session.baseVersionId !== activeBaseVersionId ||
         session.controller.signal.aborted) {
       const failure = new Error('当前笔记编辑会话已结束，已停止旧材料上传')
       failure.name = 'AbortError'
       throw failure
     }
     return session
-  }, [baseVersionId, noteId])
+  }, [activeBaseVersionId, noteId])
 
   const assertUploadSessionActive = useCallback((session: EditorUploadSession) => {
     if (uploadSessionRef.current !== session || session.controller.signal.aborted) {
@@ -1235,7 +1251,7 @@ function LoadedEditor({
     const session = uploadSessionRef.current
     return inkSessionIdRef.current === sessionId && inkEditorRef.current?.sessionId === sessionId &&
       editableRef.current && session !== null && !session.controller.signal.aborted &&
-      session.noteId === noteId && session.baseVersionId === baseVersionId
+      session.noteId === noteId && session.baseVersionId === activeBaseVersionId
   }
 
   function openInkEditor(id: string, ink: Record<string, unknown>) {
@@ -1257,13 +1273,13 @@ function LoadedEditor({
 
   useEffect(() => {
     const controller = new AbortController()
-    uploadSessionRef.current = { noteId, baseVersionId, controller }
+    uploadSessionRef.current = { noteId, baseVersionId: activeBaseVersionId, controller }
     return () => {
       inkSessionIdRef.current = null
       if (uploadSessionRef.current?.controller === controller) uploadSessionRef.current = null
       controller.abort()
     }
-  }, [baseVersionId, noteId])
+  }, [activeBaseVersionId, noteId])
 
   useEffect(() => {
     onDirtyChange?.(dirty || inkPending)
@@ -1287,7 +1303,7 @@ function LoadedEditor({
     setBusy(true)
     setError('')
     setMessage('')
-    persistDraftRef.current({ title, blocks, baseVersionId }, true)
+    persistDraftRef.current({ title, blocks, baseVersionId: activeBaseVersionId }, true)
     saveInFlightRef.current = true
     try {
       let batch = frozen
@@ -1295,17 +1311,17 @@ function LoadedEditor({
         batch = await buildMaterialBundle({
           versionId,
           noteId,
-          baseVersionId,
-          revision: revision + 1,
+          baseVersionId: activeBaseVersionId,
+          revision: activeRevision + 1,
           title,
           noteCreatedAtMillis,
           createdAtMillis: Date.now(),
           blocks,
           recordings: preservedRecordings,
           preservedRecordings,
-          preservedFiles,
-          preserveSourceFiles: Boolean(baseVersionId),
-          sourceInputJson,
+          preservedFiles: activePreservedFiles,
+          preserveSourceFiles: Boolean(activeBaseVersionId),
+          sourceInputJson: activeSourceInputJson,
         })
         if (!isUploadSessionActive(session)) return
         setFrozen(batch)
@@ -1315,6 +1331,12 @@ function LoadedEditor({
       // upload or receipt times out, reopening can still re-verify this exact immutable input.
       const candidateInputSha256 = frozenInputSha256(batch)
       rememberCandidate(batch.versionId, candidateInputSha256)
+      const frozenSnapshot = await prepareFrozenCandidateSnapshot(
+        { title, blocks, baseVersionId: activeBaseVersionId },
+        batch,
+        batch.versionId,
+        candidateInputSha256,
+      )
       // Persist the frozen candidate identity and its draft before the first begin/clone request.
       // A pagehide during the in-flight save cannot write while saveInFlightRef is set, so this
       // forced write is the durable binding that a reopened page will verify. Normal/restored
@@ -1322,7 +1344,7 @@ function LoadedEditor({
       // older draft is never overwritten. Any skipped or failed write means the candidate
       // identity is not durable, so no begin/clone may start.
       if (persistFrozenCandidate(
-        { title, blocks, baseVersionId },
+        frozenSnapshot,
         batch.versionId,
         candidateInputSha256,
       ) !== 'saved') {
@@ -1335,8 +1357,8 @@ function LoadedEditor({
           storageConsent: true,
           signal: session.controller.signal,
           assertActive: () => assertUploadSessionActive(session),
-          cloneSourceVersionId: baseVersionId ?? undefined,
-          expectedCurrentVersionId: baseVersionId,
+          cloneSourceVersionId: activeBaseVersionId ?? undefined,
+          expectedCurrentVersionId: activeBaseVersionId,
         },
         setProgress,
       )
@@ -1427,11 +1449,11 @@ function LoadedEditor({
         if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
           // Persist the candidate identity before the CAS clear so the draft proves which
           // immutable server version it belongs to even if the clear itself fails.
-          persistDraftRef.current({ title, blocks, baseVersionId }, true)
+          persistDraftRef.current({ title, blocks, baseVersionId: activeBaseVersionId }, true)
           const cleared = clearNoteDraftForSnapshot(draftScope, {
             title,
             blocks,
-            baseVersionId,
+            baseVersionId: activeBaseVersionId,
             candidateVersionId: upload.versionId,
             candidateInputSha256,
           })
@@ -1469,7 +1491,7 @@ function LoadedEditor({
         onSaved(upload)
       } else if (conflict) {
         draftDirtyRef.current = true
-        persistDraftRef.current({ title, blocks, baseVersionId }, true)
+        persistDraftRef.current({ title, blocks, baseVersionId: activeBaseVersionId }, true)
         setConflictPending(true)
         setSynced(false)
         setMessage(conflictEvidenceComplete
@@ -1481,7 +1503,7 @@ function LoadedEditor({
         onSaved({ ...upload, hasConflict: true })
       } else {
         draftDirtyRef.current = true
-        persistDraftRef.current({ title, blocks, baseVersionId }, true)
+        persistDraftRef.current({ title, blocks, baseVersionId: activeBaseVersionId }, true)
         setConflictPending(false)
         setSynced(false)
         setError(receiptError
@@ -1495,7 +1517,7 @@ function LoadedEditor({
     } catch (failure) {
       if (!isUploadSessionActive(session)) return
       draftDirtyRef.current = true
-      persistDraftRef.current({ title, blocks, baseVersionId }, true)
+      persistDraftRef.current({ title, blocks, baseVersionId: activeBaseVersionId }, true)
       setAutoSaveArmed(false)
       setError(`${errorText(failure)}。本次提交状态已保留，可在本页重试。`)
     } finally {
@@ -1532,17 +1554,17 @@ function LoadedEditor({
       const bundle = await buildMaterialBundle({
         versionId,
         noteId,
-        baseVersionId,
-        revision: revision + (dirty || !baseVersionId ? 1 : 0),
+        baseVersionId: activeBaseVersionId,
+        revision: activeRevision + (dirty || !activeBaseVersionId ? 1 : 0),
         title,
         noteCreatedAtMillis,
         createdAtMillis: Date.now(),
         blocks,
         recordings: preservedRecordings,
         preservedRecordings,
-        preservedFiles,
-        preserveSourceFiles: Boolean(baseVersionId),
-        sourceInputJson,
+        preservedFiles: activePreservedFiles,
+        preserveSourceFiles: Boolean(activeBaseVersionId),
+        sourceInputJson: activeSourceInputJson,
       })
       assertUploadSessionActive(session)
       const archive = await exportAndroidNotePackage(bundle)

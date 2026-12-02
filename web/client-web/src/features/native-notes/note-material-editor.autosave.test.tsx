@@ -10,6 +10,11 @@ import type {
   NoteMaterialUpload,
   NoteMaterialVersion,
 } from './material-model'
+import {
+  buildMaterialBundle,
+  sha256Hex,
+  type MaterialDraftBlock,
+} from './material-model'
 import { resetUnsavedDraftsForTests } from '@/lib/unsaved-drafts'
 import {
   NOTE_DRAFT_MAX_AGE_MS,
@@ -17,8 +22,10 @@ import {
   candidateDraftStorageKey,
   loadCandidateDraft,
   loadNoteDraft,
+  prepareFrozenCandidateSnapshot,
   saveCandidateDraft,
   saveNoteDraft,
+  type NoteCandidateDraftSnapshot,
   type NoteDraftScope,
 } from './note-draft-storage'
 
@@ -39,6 +46,90 @@ const limits = {
   maxPendingVersions: 10,
   maxVersionsPerUser: 1000,
   uploadExpiryHours: 1,
+}
+
+async function frozenCandidateSnapshot(
+  title: string,
+  blocks: MaterialDraftBlock[],
+  candidateVersionId: string,
+  baseVersionId: string | null,
+  revision = 2,
+) {
+  const extensions = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' } as const
+  const savedMedia = blocks.filter((block) =>
+    block.kind !== 'markdown' && 'sha256' in block)
+  const sourceBlocks = blocks.map((block) => {
+    if (block.kind === 'markdown') {
+      return JSON.stringify({ id: block.id, kind: 'markdown', text: block.text })
+    }
+    if (block.kind === 'photo') {
+      return JSON.stringify({
+        id: block.id,
+        kind: 'photo',
+        assetId: block.assetId,
+        mimeType: block.mimeType,
+        ...('sha256' in block ? { sha256: block.sha256 } : {}),
+      })
+    }
+    const rawInkJson = 'rawInkJson' in block && block.rawInkJson
+      ? block.rawInkJson
+      : JSON.stringify(block.ink)
+    return `{"id":${JSON.stringify(block.id)},"kind":"ink","ink":${rawInkJson}}`
+  })
+  const sourceInputJson = savedMedia.length
+    ? `{"schemaVersion":1,"createdAtMillis":1,"id":"source-version","note":{"schemaVersion":1,"id":${
+      JSON.stringify(noteId)
+    },"revision":1,"title":${JSON.stringify(title)},"createdAtMillis":1,"blocks":[${
+      sourceBlocks.join(',')
+    }]},"recordings":[]}`
+    : undefined
+  const preservedFiles = savedMedia.flatMap((block) => {
+    if (!('sha256' in block)) return []
+    if (block.kind === 'photo') {
+      return [{
+        path: `assets/${block.assetId}.${extensions[block.mimeType]}`,
+        kind: 'Photo',
+        sha256: block.sha256,
+        sizeBytes: block.bytes.length,
+        blockId: block.id,
+      }]
+    }
+    return [{
+      path: `assets/${block.id}-${block.sha256}.png`,
+      kind: 'InkPreview',
+      sha256: block.previewSha256!,
+      sizeBytes: block.bytes.length,
+      blockId: block.id,
+    }]
+  })
+  const bundle = await buildMaterialBundle({
+    versionId: candidateVersionId,
+    noteId,
+    baseVersionId,
+    revision,
+    title,
+    noteCreatedAtMillis: 1,
+    createdAtMillis: 2,
+    blocks,
+    ...(sourceInputJson
+      ? { sourceInputJson, preservedFiles, preserveSourceFiles: true }
+      : {}),
+  })
+  const inputSha256 = await sha256Hex(new TextEncoder().encode(bundle.inputJson))
+  const normalizedBlocks = blocks.map((block) => {
+    if (block.kind === 'markdown') return block
+    const kind = block.kind === 'photo' ? 'Photo' : 'InkPreview'
+    const index = bundle.files.findIndex((file) =>
+      file.blockId === block.id && file.kind === kind)
+    return index >= 0 ? { ...block, fileIndex: index } : block
+  })
+  const prepared = await prepareFrozenCandidateSnapshot(
+    { title, blocks: normalizedBlocks, baseVersionId },
+    bundle,
+    candidateVersionId,
+    inputSha256,
+  )
+  return prepared as NoteCandidateDraftSnapshot
 }
 
 beforeEach(() => {
@@ -777,13 +868,12 @@ describe('native note online save', () => {
       baseVersionId: oldBaseVersionId,
     })
     expect(mainDraft.ok).toBe(true)
-    const slot = saveCandidateDraft(draftScope, {
-      title: '独立候选草稿',
-      blocks: [{ kind: 'markdown', id: blockId, text: '候选正文' }],
-      baseVersionId: versionId,
-      candidateVersionId: slotCandidateId,
-      candidateInputSha256: 'd'.repeat(64),
-    })
+    const slot = saveCandidateDraft(draftScope, await frozenCandidateSnapshot(
+      '独立候选草稿',
+      [{ kind: 'markdown', id: blockId, text: '候选正文' }],
+      slotCandidateId,
+      versionId,
+    ))
     expect(slot.ok).toBe(true)
     const api = createApi('Uploaded')
     api.receipt.mockRejectedValueOnce(new Error('候选尚未形成完整版本'))
@@ -862,9 +952,9 @@ describe('native note online save', () => {
     }).ok).toBe(true)
     const inkSha256 = '933d5dda1ab50b5e6e5ec96b23e9f421cc49f4fb973bee41a7bbea499c721284'
     const previewSha256 = '787c798e39a5bc1910355bae6d0cd87a36b2e10fd0202a83e3bb6b005da83472'
-    expect(saveCandidateDraft(draftScope, {
-      title: 'ink 固定材料候选',
-      blocks: [
+    expect(saveCandidateDraft(draftScope, await frozenCandidateSnapshot(
+      'ink 固定材料候选',
+      [
         { kind: 'markdown', id: blockId, text: '候选正文' },
         {
           kind: 'ink',
@@ -874,12 +964,13 @@ describe('native note online save', () => {
           previewSha256,
           fileIndex: 3,
           bytes: new Uint8Array([4, 5, 6]),
+          rawInkJson: '{"width":320,"height":240,"strokes":[]}',
+          rawInkJsonSize: 39,
         },
       ],
-      baseVersionId: versionId,
-      candidateVersionId: slotCandidateId,
-      candidateInputSha256: 'd'.repeat(64),
-    }).ok).toBe(true)
+      slotCandidateId,
+      versionId,
+    )).ok).toBe(true)
     const key = candidateDraftStorageKey(draftScope, slotCandidateId)!
     const raw = JSON.parse(localStorage.getItem(key)!) as {
       blocks: Array<Record<string, unknown>>
@@ -894,7 +985,7 @@ describe('native note online save', () => {
     expect(await screen.findByText('发现独立的待确认候选草稿')).toBeTruthy()
     await userEvent.click(await screen.findByRole('button', { name: '恢复候选继续编辑' }))
     expect(await screen.findByText(/冻结候选固定材料不完整/)).toBeTruthy()
-    expect((await screen.findAllByText(/ink 摘要不一致/)).length).toBeGreaterThan(0)
+    expect((await screen.findAllByText(/原始 JSON/)).length).toBeGreaterThan(0)
     const saveButtons = screen.getAllByRole('button', { name: '保存笔记' })
     expect(saveButtons.every((button) => (button as HTMLButtonElement).disabled)).toBe(true)
     expect(api.clone).not.toHaveBeenCalled()
@@ -913,9 +1004,9 @@ describe('native note online save', () => {
     const rawInkJsonSize = 41
     const inkSha256 = 'f8b4148287777249c024c65dc21fe314c263044554b8907ec66e7124df23af71'
     const previewSha256 = '787c798e39a5bc1910355bae6d0cd87a36b2e10fd0202a83e3bb6b005da83472'
-    expect(saveCandidateDraft(draftScope, {
-      title: '320.0 固定 ink 候选',
-      blocks: [
+    expect(saveCandidateDraft(draftScope, await frozenCandidateSnapshot(
+      '320.0 固定 ink 候选',
+      [
         { kind: 'markdown', id: blockId, text: '候选正文' },
         {
           kind: 'ink',
@@ -929,10 +1020,9 @@ describe('native note online save', () => {
           rawInkJsonSize,
         },
       ],
-      baseVersionId: versionId,
-      candidateVersionId: slotCandidateId,
-      candidateInputSha256: 'd'.repeat(64),
-    }).ok).toBe(true)
+      slotCandidateId,
+      versionId,
+    )).ok).toBe(true)
 
     const api = createApi('Uploaded')
     api.receipt.mockImplementation(async (id: string) => {
@@ -983,7 +1073,7 @@ describe('native note online save', () => {
     expect(await screen.findByText('发现独立的待确认候选草稿')).toBeTruthy()
     await userEvent.click(await screen.findByRole('button', { name: '恢复候选继续编辑' }))
     expect(await screen.findByText('冻结候选固定材料不完整，已阻止保存')).toBeTruthy()
-    expect((await screen.findAllByText(/ink 摘要不一致/)).length).toBeGreaterThan(0)
+    expect((await screen.findAllByText(/原始 JSON/)).length).toBeGreaterThan(0)
     const saveButtons = screen.getAllByRole('button', { name: '保存笔记' })
     expect(saveButtons.every((button) => (button as HTMLButtonElement).disabled)).toBe(true)
     expect(tamperedApi.clone).not.toHaveBeenCalled()
@@ -991,15 +1081,66 @@ describe('native note online save', () => {
     expect(localStorage.getItem(candidateDraftStorageKey(draftScope, slotCandidateId)!)).not.toBeNull()
   })
 
+  it('独立候选整条手写块缺失时 fail closed、原候选保留且保存前阻断', async () => {
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    expect(saveNoteDraft(draftScope, {
+      title: '旧版本本机草稿',
+      blocks: [{ kind: 'markdown', id: blockId, text: '旧版本正文' }],
+      baseVersionId: oldBaseVersionId,
+    }).ok).toBe(true)
+    const inkSha256 = '933d5dda1ab50b5e6e5ec96b23e9f421cc49f4fb973bee41a7bbea499c721284'
+    const previewSha256 = '787c798e39a5bc1910355bae6d0cd87a36b2e10fd0202a83e3bb6b005da83472'
+    expect(saveCandidateDraft(draftScope, await frozenCandidateSnapshot(
+      '整块缺失候选',
+      [
+        { kind: 'markdown', id: blockId, text: '候选正文' },
+        {
+          kind: 'ink',
+          id: 'ink-saved',
+          ink: { width: 320, height: 240, strokes: [] },
+          sha256: inkSha256,
+          previewSha256,
+          fileIndex: 2,
+          bytes: new Uint8Array([4, 5, 6]),
+          rawInkJson: '{"width":320,"height":240,"strokes":[]}',
+          rawInkJsonSize: 39,
+        },
+      ],
+      slotCandidateId,
+      versionId,
+    )).ok).toBe(true)
+    const key = candidateDraftStorageKey(draftScope, slotCandidateId)!
+    const raw = JSON.parse(localStorage.getItem(key)!) as {
+      blocks: Array<Record<string, unknown>>
+    }
+    raw.blocks = raw.blocks.filter((block) => block.id !== 'ink-saved')
+    localStorage.setItem(key, JSON.stringify(raw))
+
+    const api = createApi('Uploaded')
+    renderEditor(api, vi.fn(), versionId, false)
+    expect(await screen.findByText('发现独立的待确认候选草稿')).toBeTruthy()
+    await userEvent.click(await screen.findByRole('button', { name: '恢复候选继续编辑' }))
+    expect(await screen.findByText('冻结候选固定材料不完整，已阻止保存')).toBeTruthy()
+    expect(screen.getByText(/候选草稿的固定材料不完整/)).toBeTruthy()
+    const saveButtons = screen.getAllByRole('button', { name: '保存笔记' })
+    expect(saveButtons.every((button) => (button as HTMLButtonElement).disabled)).toBe(true)
+    expect(api.clone).not.toHaveBeenCalled()
+    expect(api.complete).not.toHaveBeenCalled()
+    expect(localStorage.getItem(candidateDraftStorageKey(draftScope, slotCandidateId)!)).not.toBeNull()
+    expect(loadNoteDraft(draftScope)).toMatchObject({
+      status: 'ok',
+      draft: { title: '旧版本本机草稿' },
+    })
+  })
+
   it('满配额时独立候选仍可枚举和恢复，保存被拒绝且解除后按同一内容继续', async () => {
     const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
-    expect(saveCandidateDraft(draftScope, {
-      title: '满配额候选',
-      blocks: [{ kind: 'markdown', id: blockId, text: '满配额候选正文' }],
-      baseVersionId: versionId,
-      candidateVersionId: slotCandidateId,
-      candidateInputSha256: 'd'.repeat(64),
-    }).ok).toBe(true)
+    expect(saveCandidateDraft(draftScope, await frozenCandidateSnapshot(
+      '满配额候选',
+      [{ kind: 'markdown', id: blockId, text: '满配额候选正文' }],
+      slotCandidateId,
+      versionId,
+    )).ok).toBe(true)
     const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
       throw new DOMException('quota exceeded', 'QuotaExceededError')
     })
