@@ -159,6 +159,121 @@ public static class LoggingConfig
         return useDefaultWhenUnset ? DefaultBootstrapLogFilePath : null;
     }
 
+    /// <summary>按宿主平台比较路径的大小写语义。</summary>
+    public static StringComparison PathComparison
+        => OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+    /// <summary>
+    /// 解析真实文件系统路径：逐级解析已存在的符号链接/目录联接/重解析点，
+    /// 尚不存在的尾部按字面拼接。任一级解析失败（含悬空链接、链接环、权限失败）
+    /// 返回 <c>false</c>，调用方必须 fail-closed。
+    /// </summary>
+    public static bool TryResolveRealPath(string path, out string realPath)
+    {
+        realPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
+
+        try
+        {
+            var fullPath = Path.GetFullPath(path.Trim());
+            var root = Path.GetPathRoot(fullPath);
+            if (string.IsNullOrEmpty(root))
+                return false;
+
+            var segments = fullPath[root.Length..].Split(
+                [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                StringSplitOptions.RemoveEmptyEntries);
+            var current = root;
+            for (var index = 0; index < segments.Length; index++)
+            {
+                var candidate = Path.Combine(current, segments[index]);
+                if (!TryGetLinkInfo(
+                    candidate, out var isReparsePoint, out var isDirectory))
+                {
+                    // 不存在的组件不可能是链接；剩余部分按字面拼接。
+                    var tail = string.Join(Path.DirectorySeparatorChar, segments[index..]);
+                    realPath = Path.GetFullPath(Path.Combine(current, tail));
+                    return true;
+                }
+
+                if (isReparsePoint)
+                {
+                    var info = isDirectory
+                        ? (FileSystemInfo)new DirectoryInfo(candidate)
+                        : new FileInfo(candidate);
+                    var target = info.ResolveLinkTarget(returnFinalTarget: true);
+                    if (target is null
+                        || (!File.Exists(target.FullName)
+                            && !Directory.Exists(target.FullName)))
+                    {
+                        // 悬空链接/链接链断点：ResolveLinkTarget 可能返回不存在的目标，
+                        // 这里必须显式拒绝，不能把它当作“尚不存在的尾部”。
+                        return false;
+                    }
+                    current = Path.GetFullPath(target.FullName);
+                    if (!Directory.Exists(current) && index < segments.Length - 1)
+                        return false;
+                }
+                else
+                {
+                    current = candidate;
+                }
+            }
+
+            realPath = Path.GetFullPath(current);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException
+            or UnauthorizedAccessException
+            or ArgumentException
+            or NotSupportedException
+            or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryGetLinkInfo(
+        string path, out bool isReparsePoint, out bool isDirectory)
+    {
+        isReparsePoint = false;
+        isDirectory = false;
+        try
+        {
+            // File.GetAttributes 使用 lstat 语义：悬空链接也会返回 ReparsePoint，
+            // 不会像 File.Exists/Directory.Exists 那样把悬空链接当成“不存在”。
+            var attributes = File.GetAttributes(path);
+            isReparsePoint = (attributes & FileAttributes.ReparsePoint) != 0;
+            isDirectory = (attributes & FileAttributes.Directory) != 0;
+            return true;
+        }
+        catch (FileNotFoundException)
+        {
+            // 某些平台对悬空链接抛 FileNotFoundException；LinkTarget 非空说明
+            // 入口本身存在，必须按“无法解析的链接”向上传递并 fail-closed。
+            try
+            {
+                if (new FileInfo(path).LinkTarget is not null)
+                {
+                    isReparsePoint = true;
+                    return true;
+                }
+            }
+            catch
+            {
+                // 当作不存在处理。
+            }
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>判断文件是否位于指定目录内（用于阻止私有启动日志落进 OpsLogs 可读目录）。</summary>
     public static bool IsPathWithinDirectory(string filePath, string directory)
     {

@@ -19,6 +19,7 @@
 set -euo pipefail
 
 MODE="${1:-}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 redact_line() {
   sed -E \
@@ -46,10 +47,10 @@ extract() {
   done
 
   if [ -z "$token" ]; then
-    echo "::error::启动日志未出现一次性 bootstrap token（等待 ${wait_seconds}s）"
-    if [ -f "$log_file" ]; then
-      tail -n 20 "$log_file" | redact_line || true
-    fi
+    # 只输出文件级摘要，不回显私有启动日志正文（失败时正文可能含未预期格式的凭据）。
+    bash "$SCRIPT_DIR/log-diagnostic.sh" \
+      "启动日志未出现一次性 bootstrap token（等待 ${wait_seconds}s）" \
+      "$log_file" || true
     exit 1
   fi
 

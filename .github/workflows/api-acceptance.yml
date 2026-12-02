@@ -15,6 +15,12 @@ name: api-acceptance
 
 on:
   workflow_dispatch:
+    inputs:
+      force_upload_scan_failure:
+        description: 'Force credential-scan failure to prove upload steps are skipped (failure-branch drill)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -24,6 +30,115 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  workflow-guardrails:
+    name: 工作流出件门禁静态检查
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 校验上传硬门禁与诊断脱敏
+        run: |
+          python3 scripts/ci/check-upload-gates.py --self-test \
+            .github/workflows/api-acceptance.yml
+
+  bootstrap-isolation-fail-closed:
+    name: 私有启动日志真实隔离 fail-closed
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DOTNET_VERSION: '8.0.x'
+      DOTNET_NOLOGO: 'true'
+      DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Cache NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore + build
+        run: |
+          dotnet restore Pim.sln
+          dotnet build src/Pim.Api/Pim.Api.csproj --no-restore
+
+      - name: 同目录 / 符号链接 / 悬空链接启动必须 fail-closed
+        run: |
+          set -euo pipefail
+          ROOT="$RUNNER_TEMP/bootstrap-isolation"
+          mkdir -p "$ROOT/logs"
+
+          run_case() {
+            local name="$1"
+            local log_dir="$2"
+            local bootstrap_path="$3"
+            set +e
+            env \
+              PIM_LOG_DIR="$log_dir" \
+              PIM_BOOTSTRAP_LOG_PATH="$bootstrap_path" \
+              ASPNETCORE_ENVIRONMENT=Test \
+              ASPNETCORE_URLS=http://127.0.0.1:5995 \
+              timeout 30s dotnet run --project src/Pim.Api \
+                --no-build --no-restore --no-launch-profile \
+                > "$ROOT/$name.out" 2>&1
+            local rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              echo "::error::$name 未按预期 fail-closed（rc=0）"
+              exit 1
+            fi
+            if grep -aqE '"BootstrapToken"|PIM_BOOTSTRAP_TOKEN=[A-Za-z0-9_-]{20,}' \
+              "$ROOT/$name.out"; then
+              echo "::error::$name 启动输出出现 token 形态"
+              exit 1
+            fi
+            if ! grep -aq '真实文件系统隔离校验失败' "$ROOT/$name.out"; then
+              echo "::error::$name 未命中隔离校验失败路径"
+              exit 1
+            fi
+            echo "✅ $name 已 fail-closed（rc=$rc，输出无 token 形态）"
+          }
+
+          run_case same-directory "$ROOT/logs" \
+            "$ROOT/logs/pim-api-bootstrap.jsonl"
+
+          ln -s "$ROOT/logs" "$ROOT/logs-link"
+          run_case symlinked-directory "$ROOT/logs" \
+            "$ROOT/logs-link/pim-api-bootstrap.jsonl"
+
+          ln -s "$ROOT/missing-target.jsonl" "$ROOT/dangling.jsonl"
+          run_case dangling-symlink "$ROOT/logs" "$ROOT/dangling.jsonl"
+
+          # 独立私有目录不应被隔离校验误拒（无数据库时可能在后续启动阶段失败，
+          # 但输出不能出现隔离校验失败）。
+          mkdir -p "$ROOT/private"
+          set +e
+          env \
+            PIM_LOG_DIR="$ROOT/logs" \
+            PIM_BOOTSTRAP_LOG_PATH="$ROOT/private/pim-api-bootstrap.jsonl" \
+            ASPNETCORE_ENVIRONMENT=Test \
+            ASPNETCORE_URLS=http://127.0.0.1:5995 \
+            timeout 20s dotnet run --project src/Pim.Api \
+              --no-build --no-restore --no-launch-profile \
+              > "$ROOT/separate.out" 2>&1
+          separate_rc=$?
+          set -e
+          if grep -aq '真实文件系统隔离校验失败' "$ROOT/separate.out"; then
+            echo "::error::独立私有目录被隔离校验误拒"
+            exit 1
+          fi
+          echo "✅ 独立私有目录通过真实路径隔离校验（后续启动 rc=$separate_rc）"
+
   acceptance:
     name: 接口验收
     runs-on: ubuntu-latest
@@ -117,9 +232,8 @@ jobs:
           done
 
           if [ "$READY" != "1" ]; then
-            echo "::error::API 未在 180s 内就绪"
-            tail -80 "$RUNNER_TEMP/api.log" \
-              | bash scripts/ci/bootstrap-token.sh redact-line || true
+            bash scripts/ci/log-diagnostic.sh \
+              "API 未在 180s 内就绪" "$RUNNER_TEMP/api.log"
             pkill -f "Pim.Api" 2>/dev/null || true
             exit 1
           fi
@@ -153,6 +267,7 @@ jobs:
         id: acceptance
         run: |
           export PIM_LOG_DIR="$RUNNER_TEMP/pim-logs"
+          export PIM_BOOTSTRAP_LOG_PATH="$RUNNER_TEMP/pim-bootstrap/pim-api-bootstrap.jsonl"
           export PIM_BOOTSTRAP_TOKEN="$(cat "$RUNNER_TEMP/bootstrap-token")"
           export ACCEPTANCE_PASSWORD="$(cat "$RUNNER_TEMP/acceptance-password")"
           export OPS_EVIDENCE_PATH="$RUNNER_TEMP/ops-logs-evidence.json"
@@ -178,7 +293,7 @@ jobs:
           for LOG in "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" \
             "$RUNNER_TEMP/ops-logs-evidence.json"; do
             [ -f "$LOG" ] || continue
-            if grep -aE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-(token|password)-not-issued' "$LOG"; then
+            if grep -aqE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-(token|password)-not-issued' "$LOG"; then
               echo "::error::初始化绑定失败细节或夹具凭据进入了日志工件: $LOG"
               exit 1
             fi
@@ -186,9 +301,17 @@ jobs:
           echo "✅ 初始化绑定失败未在日志工件留下解析细节或夹具凭据"
 
       - name: 上传前脱敏与逐值检查
+        id: scan
         if: always()
+        env:
+          FORCE_UPLOAD_SCAN_FAILURE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_upload_scan_failure || 'false' }}
         run: |
-          set -uo pipefail
+          echo "safe=false" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ "$FORCE_UPLOAD_SCAN_FAILURE" = "true" ]; then
+            echo "::error::failure-branch drill：强制凭据扫描失败，工件不得上传（关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）"
+            exit 1
+          fi
           RC=0
           # 即使 token 提取步骤失败，也要先遮蔽日志里的通用格式，避免上传未脱敏工件。
           for FILE in "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log"; do
@@ -224,10 +347,14 @@ jobs:
               && mv "$RUNNER_TEMP/ops-logs-evidence.json.tmp" \
                 "$RUNNER_TEMP/ops-logs-evidence.json"
           fi
-          exit $RC
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::上传前凭据扫描失败，不上传任何工件（关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）"
+            exit 1
+          fi
+          echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传日志
-        if: always()
+        if: always() && steps.scan.outputs.safe == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: acceptance-${{ github.run_id }}
@@ -243,6 +370,10 @@ jobs:
         run: |
           echo "### 接口验收结果" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.scan.outputs.safe }}" != "true" ]; then
+            echo "凭据扫描未通过：不上传工件，也不输出验收正文（关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [ -f "$RUNNER_TEMP/acceptance.log" ]; then
             grep -E '^(  ✅|  ❌|结果：)' "$RUNNER_TEMP/acceptance.log" >> "$GITHUB_STEP_SUMMARY" || true
           else
@@ -351,9 +482,8 @@ jobs:
               sleep 2
             done
             if [ "$ready" != "1" ]; then
-              echo "::error::API:$port 未在 180s 内就绪"
-              tail -60 "$log" \
-                | bash scripts/ci/bootstrap-token.sh redact-line || true
+              bash scripts/ci/log-diagnostic.sh \
+                "API:$port 未在 180s 内就绪" "$log"
               exit 1
             fi
           }
@@ -458,9 +588,8 @@ jobs:
               sleep 2
             done
             if [ "$ready" != "1" ]; then
-              echo "::error::限流场景 API:$port 未在 180s 内就绪"
-              tail -60 "$log" \
-                | bash scripts/ci/bootstrap-token.sh redact-line || true
+              bash scripts/ci/log-diagnostic.sh \
+                "限流场景 API:$port 未在 180s 内就绪" "$log"
               exit 1
             fi
           }
@@ -527,7 +656,7 @@ jobs:
             "$RUNNER_TEMP/api-rate-a.log" "$RUNNER_TEMP/api-rate-b.log" \
             "$RUNNER_TEMP/rate-limit-acceptance.log"; do
             [ -f "$LOG" ] || continue
-            if grep -aE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-(token|password)-not-issued' "$LOG"; then
+            if grep -aqE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-(token|password)-not-issued' "$LOG"; then
               echo "::error::初始化关闭路径的解析细节或夹具凭据进入了日志工件: $LOG"
               exit 1
             fi
@@ -535,9 +664,17 @@ jobs:
           echo "✅ 初始化关闭路径未在日志工件留下解析细节或夹具凭据"
 
       - name: 上传前脱敏与逐值检查
+        id: scan
         if: always()
+        env:
+          FORCE_UPLOAD_SCAN_FAILURE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_upload_scan_failure || 'false' }}
         run: |
-          set -uo pipefail
+          echo "safe=false" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ "$FORCE_UPLOAD_SCAN_FAILURE" = "true" ]; then
+            echo "::error::failure-branch drill：强制凭据扫描失败，工件不得上传（关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）"
+            exit 1
+          fi
           RC=0
           for FILE in "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
             "$RUNNER_TEMP/first-admin-acceptance.log" \
@@ -564,10 +701,14 @@ jobs:
               "$RUNNER_TEMP/api-rate-a.log" "$RUNNER_TEMP/api-rate-b.log" \
               "$RUNNER_TEMP/rate-limit-acceptance.log" || RC=1
           done
-          exit $RC
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::上传前凭据扫描失败，不上传任何工件（关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）"
+            exit 1
+          fi
+          echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传真实双进程证据
-        if: always()
+        if: always() && steps.scan.outputs.safe == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: first-admin-real-db-${{ github.run_id }}
@@ -689,9 +830,8 @@ jobs:
             sleep 2
           done
           if [ "$READY" != "1" ]; then
-            echo "::error::API 未在 180s 内就绪"
-            tail -60 "$RUNNER_TEMP/api.log" \
-              | bash scripts/ci/bootstrap-token.sh redact-line || true
+            bash scripts/ci/log-diagnostic.sh \
+              "Web 验收 API 未在 180s 内就绪" "$RUNNER_TEMP/api.log"
             exit 1
           fi
           echo "✅ API 就绪"
@@ -721,7 +861,9 @@ jobs:
             sleep 1
           done
           curl -sf "http://127.0.0.1:$FAKE_AI_PORT/health" >/dev/null || {
-            echo "::error::fake-ai-server 未就绪"; tail -30 "$RUNNER_TEMP/fake-ai.log"; exit 1; }
+            bash scripts/ci/log-diagnostic.sh \
+              "fake-ai-server 未就绪" "$RUNNER_TEMP/fake-ai.log"
+            exit 1; }
 
       - name: 前端安装 + 构建
         working-directory: web/client-web
@@ -747,8 +889,8 @@ jobs:
             sleep 1
           done
           if [ "$READY" != "1" ]; then
-            echo "::error::vite preview 未在 45s 内就绪"
-            tail -40 "$RUNNER_TEMP/preview.log" || true
+            bash scripts/ci/log-diagnostic.sh \
+              "vite preview 未在 45s 内就绪" "$RUNNER_TEMP/preview.log"
             exit 1
           fi
 
@@ -819,9 +961,17 @@ jobs:
           echo "已停止"
 
       - name: 上传前脱敏与逐值检查
+        id: scan
         if: always()
+        env:
+          FORCE_UPLOAD_SCAN_FAILURE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_upload_scan_failure || 'false' }}
         run: |
-          set -uo pipefail
+          echo "safe=false" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ "$FORCE_UPLOAD_SCAN_FAILURE" = "true" ]; then
+            echo "::error::failure-branch drill：强制凭据扫描失败，工件不得上传（关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）"
+            exit 1
+          fi
           RC=0
           # 即使 token 提取步骤失败，也要先遮蔽日志里的通用格式，避免上传未脱敏工件。
           for FILE in "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/fake-ai.log" "$RUNNER_TEMP/preview.log"; do
@@ -837,10 +987,14 @@ jobs:
             bash scripts/ci/bootstrap-token.sh assert-absent-file "$VALUE_FILE" \
               "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/fake-ai.log" "$RUNNER_TEMP/preview.log" || RC=1
           done
-          exit $RC
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::上传前凭据扫描失败，不上传任何工件（关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）"
+            exit 1
+          fi
+          echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传日志
-        if: always()
+        if: always() && steps.scan.outputs.safe == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: web-acceptance-${{ github.run_id }}

@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Q01 / e377：静态断言 api-acceptance 工作流的出件门禁。
+
+硬规则：
+1. 三个上传步骤都必须带 `if: always() && steps.scan.outputs.safe == 'true'`；
+2. 三个扫描步骤必须有 `id: scan`，失败分支先写 `safe=false`，成功才写
+   `safe=true`，并受 `force_upload_scan_failure` 控制；
+3. 诊断不得直接 tail/cat 业务日志，也不得让 grep 回显完整日志行；
+4. 扫描步骤必须位于对应上传步骤之前。
+
+用法：
+  python3 scripts/ci/check-upload-gates.py .github/workflows/api-acceptance.yml
+  python3 scripts/ci/check-upload-gates.py --self-test .github/workflows/api-acceptance.yml
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+
+STEP_START = re.compile(r"^      - name: (.+)$")
+UPLOAD_GATE = "if: always() && steps.scan.outputs.safe == 'true'"
+FORBIDDEN_PATTERNS = [
+    (re.compile(r"^\s*tail\s+-", re.MULTILINE), "禁止 tail 业务日志"),
+    (re.compile(
+        r"cat\s+\"?\$RUNNER_TEMP/(?:api|first-admin|rate-limit|acceptance|preview|fake-ai)"
+        r"[^\s\"']*\.log"),
+     "禁止 cat 业务日志"),
+    (re.compile(r"grep\s+-aE\s+'Bad HTTP", re.MULTILINE),
+     "错误信封检查必须 -q，禁止回显完整日志行"),
+    (re.compile(r"grep\s+-aE\s+'Bad", re.MULTILINE),
+     "错误信封检查必须 -q，禁止回显完整日志行"),
+]
+
+
+def split_steps(text: str) -> list[tuple[str, str]]:
+    lines = text.splitlines(keepends=True)
+    starts: list[tuple[int, str]] = []
+    for index, line in enumerate(lines):
+        match = STEP_START.match(line.rstrip("\n"))
+        if match:
+            starts.append((index, match.group(1).strip()))
+    steps: list[tuple[str, str]] = []
+    for position, (start, name) in enumerate(starts):
+        end = starts[position + 1][0] if position + 1 < len(starts) else len(lines)
+        steps.append((name, "".join(lines[start:end])))
+    return steps
+
+
+def validate(text: str) -> list[str]:
+    errors: list[str] = []
+    steps = split_steps(text)
+
+    scans = [(index, step) for index, (name, step) in enumerate(steps) if "id: scan" in step]
+    uploads = [
+        (index, name, step)
+        for index, (name, step) in enumerate(steps)
+        if "uses: actions/upload-artifact@" in step
+    ]
+
+    if len(scans) != 3:
+        errors.append(f"扫描步骤应为 3 个，实际 {len(scans)} 个")
+    if len(uploads) != 3:
+        errors.append(f"上传步骤应为 3 个，实际 {len(uploads)} 个")
+
+    for index, step in scans:
+        if "if: always()" not in step:
+            errors.append(f"扫描步骤 #{index} 缺少 if: always()")
+        if 'echo "safe=false" >> "$GITHUB_OUTPUT"' not in step:
+            errors.append(f"扫描步骤 #{index} 未先写 safe=false")
+        if 'echo "safe=true" >> "$GITHUB_OUTPUT"' not in step:
+            errors.append(f"扫描步骤 #{index} 未在成功时写 safe=true")
+        if "force_upload_scan_failure" not in step:
+            errors.append(f"扫描步骤 #{index} 未接线 force_upload_scan_failure")
+        if "set -euo pipefail" not in step:
+            errors.append(f"扫描步骤 #{index} 缺少 set -euo pipefail")
+
+    for upload_index, name, step in uploads:
+        if UPLOAD_GATE not in step:
+            errors.append(f"上传步骤「{name}」缺少扫描成功硬门禁")
+        if not any(scan_index < upload_index for scan_index, _ in scans):
+            errors.append(f"上传步骤「{name}」之前没有扫描步骤")
+
+    for pattern, message in FORBIDDEN_PATTERNS:
+        if pattern.search(text):
+            errors.append(message)
+
+    if not re.search(r"(?m)^      force_upload_scan_failure:\s*$", text):
+        errors.append("workflow_dispatch 未声明 force_upload_scan_failure 输入")
+
+    return errors
+
+
+def self_test(text: str) -> list[str]:
+    errors: list[str] = []
+    if validate(text):
+        errors.append("基线工作流本身未通过检查")
+
+    mutations = [
+        (
+            "unconditional upload",
+            text.replace(UPLOAD_GATE, "if: always()", 1),
+        ),
+        (
+            "missing safe=false",
+            text.replace('echo "safe=false" >> "$GITHUB_OUTPUT"', "true", 1),
+        ),
+        (
+            "raw tail diagnostic",
+            text.replace(
+                '"API 未在 180s 内就绪" "$RUNNER_TEMP/api.log"',
+                '"API 未在 180s 内就绪" "$RUNNER_TEMP/api.log"\n'
+                '            tail -80 "$RUNNER_TEMP/api.log"',
+                1),
+        ),
+        (
+            "missing force input",
+            text.replace("      force_upload_scan_failure:\n", "      removed_input:\n", 1),
+        ),
+    ]
+    for label, mutated in mutations:
+        if mutated == text:
+            errors.append(f"自测变异「{label}」未生效（检查锚点）")
+        elif not validate(mutated):
+            errors.append(f"自测变异「{label}」未被检出")
+    return errors
+
+
+def main(argv: list[str]) -> int:
+    selftest = False
+    args = argv[1:]
+    if args and args[0] == "--self-test":
+        selftest = True
+        args = args[1:]
+    if len(args) != 1:
+        print(__doc__)
+        return 2
+
+    path = Path(args[0])
+    text = path.read_text(encoding="utf-8")
+    errors = validate(text)
+    if selftest:
+        errors.extend(self_test(text))
+
+    if errors:
+        for error in errors:
+            print(f"::error::上传门禁静态检查失败：{error}")
+        return 1
+
+    print(f"✅ 上传门禁静态检查通过：{path}（3 个扫描步骤、3 个硬门禁上传、诊断无完整日志行）")
+    if selftest:
+        print("✅ 检查器自测通过：4 个变异均被检出")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

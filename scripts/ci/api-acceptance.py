@@ -14,6 +14,7 @@ PIM 接口验收 —— 起真 API 后跑真实业务链路断言。
 ACCEPTANCE_BASE   API 基地址，默认 http://127.0.0.1:5999
 PIM_OPS_KEY       ops 端点密钥（可选；未设置则跳过 ops 断言）
 PIM_LOG_DIR       Serilog / OpsLogs 共用的常规日志目录（必须与服务端一致）
+PIM_BOOTSTRAP_LOG_PATH 私有启动日志路径（只用于构造别名隔离对照，不读取内容）
 PIM_BOOTSTRAP_TOKEN 从私有启动日志提取的一次性初始化 token（不上传、不打印）
 
 退出码
@@ -34,6 +35,7 @@ import uuid
 BASE = os.environ.get("ACCEPTANCE_BASE", "http://127.0.0.1:5999").rstrip("/")
 OPS_KEY = os.environ.get("PIM_OPS_KEY", "").strip()
 BOOTSTRAP_TOKEN = os.environ.get("PIM_BOOTSTRAP_TOKEN", "").strip()
+BOOTSTRAP_LOG_PATH = os.environ.get("PIM_BOOTSTRAP_LOG_PATH", "").strip()
 ACCEPTANCE_PASSWORD = os.environ.get("ACCEPTANCE_PASSWORD", "").strip()
 OPS_EVIDENCE_PATH = os.environ.get("OPS_EVIDENCE_PATH", "").strip()
 
@@ -447,6 +449,74 @@ def main() -> int:
         else:
             check("PIM_LOG_DIR 可用于日志隔离验收", False, "PIM_LOG_DIR 未设置")
 
+        # 真实文件系统别名对照：在 OpsLogs 可读目录里放一个指向私有启动日志的
+        # 符号链接。若只按路径字符串判断，list/tail/query 会读到私有文件；
+        # 服务必须按真实路径排除。只记录状态，不读取/输出文件内容。
+        private_bootstrap_name = (
+            pathlib.Path(BOOTSTRAP_LOG_PATH).name
+            if BOOTSTRAP_LOG_PATH else "pim-api-bootstrap.jsonl")
+        alias_name = "pim-api-private-alias.jsonl"
+        alias_path = pathlib.Path(log_dir) / alias_name if log_dir else None
+        alias_listed = True
+        alias_tail_status = None
+        alias_query_status = None
+        try:
+            private_path = (
+                pathlib.Path(BOOTSTRAP_LOG_PATH)
+                if BOOTSTRAP_LOG_PATH else None)
+            if log_dir and private_path is not None and private_path.exists():
+                if alias_path is not None:
+                    alias_path.unlink(missing_ok=True)
+                    alias_path.symlink_to(private_path)
+                status, alias_files = call(
+                    "GET", "/api/v1/ops/logs/files", ops=True)
+                alias_entries = data_of(alias_files)
+                alias_names = [
+                    item.get("name") for item in alias_entries
+                    if isinstance(item, dict)
+                    and isinstance(item.get("name"), str)
+                ] if isinstance(alias_entries, list) else []
+                alias_listed = (
+                    status != 200
+                    or alias_name in alias_names
+                    or private_bootstrap_name in alias_names)
+                check("OpsLogs 文件列表按真实路径排除私有启动日志",
+                      status == 200
+                      and alias_name not in alias_names
+                      and private_bootstrap_name not in alias_names,
+                      f"status={status} count={len(alias_names)}")
+
+                alias_tail_query = urllib.parse.urlencode({
+                    "file": alias_name,
+                    "lines": 10,
+                })
+                alias_tail_status, _ = call(
+                    "GET", "/api/v1/ops/logs/tail?" + alias_tail_query,
+                    ops=True)
+                check("OpsLogs tail 无法读取私有启动日志别名 → 404",
+                      alias_tail_status == 404,
+                      f"status={alias_tail_status}")
+
+                alias_query = urllib.parse.urlencode({
+                    "file": alias_name,
+                    "limit": 10,
+                })
+                alias_query_status, _ = call(
+                    "GET", "/api/v1/ops/logs/query?" + alias_query,
+                    ops=True)
+                check("OpsLogs query 无法读取私有启动日志别名 → 404",
+                      alias_query_status == 404,
+                      f"status={alias_query_status}")
+            else:
+                check("私有启动日志别名隔离可验收", False,
+                      "PIM_BOOTSTRAP_LOG_PATH 未设置或私有日志不存在")
+        finally:
+            if alias_path is not None:
+                try:
+                    alias_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
         normal_tail_payload = None
         normal_tail_text = ""
         startup_lines = []
@@ -706,6 +776,12 @@ def main() -> int:
                 "fileList": {"status": file_list_status, "count": len(file_names)},
                 "apiReadableFiles": len(api_readable_files),
                 "apiReadableTokenLeaks": leaks,
+                "privateBootstrapAlias": {
+                    "name": alias_name,
+                    "listed": alias_listed,
+                    "tailStatus": alias_tail_status,
+                    "queryStatus": alias_query_status,
+                },
                 "startupTail": {
                     "status": startup_tail_status,
                     "lines": len(startup_lines or []),

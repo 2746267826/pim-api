@@ -98,6 +98,8 @@ PIM_API_TARGET=http://127.0.0.1:5999 npm run dev
 | 真实 PostgreSQL + 两个独立 API 进程的并发/重启/登录验收 | `.github/workflows/api-acceptance.yml` 的 `first-admin-real-db` job，脚本 `scripts/ci/first-admin-multiprocess-acceptance.py` |
 | 真实 API + 真 PostgreSQL + 浏览器从空库走到用户管理 | `.github/workflows/api-acceptance.yml` 的 `web-acceptance` job，脚本 `web/client-web/scripts/qa-first-admin.mjs` |
 | bootstrap token 提取、私有启动日志隔离、上传前逐值检查 | `scripts/ci/bootstrap-token.sh`；workflow 从 `PIM_BOOTSTRAP_LOG_PATH` 提取 token，扫描 `PIM_LOG_DIR` 与启动 stdout 零命中，并在上传 `api*.log` / `acceptance.log` / `ops-logs-evidence.json` 前对 token 与临时密码做 redact + assert-absent；私有启动日志本身不上传 |
+| 私有启动日志真实文件系统边界 | `BootstrapLogIsolation` 逐级解析符号链接/重解析点，并用私有目录探针拒绝同目录、目录联接/绑定挂载别名；`OpsLogsService` 的 list/tail/query 按真实路径排除私有文件；`api-acceptance.yml` 的 `bootstrap-isolation-fail-closed` job 实跑同目录、符号链接、悬空链接启动拒绝 |
+| 扫描失败出件控制 | `api-acceptance.yml` 三个上传步骤硬门禁到 `steps.scan.outputs.safe == 'true'`；`force_upload_scan_failure=true` 可实跑失败分支，诊断只输出文件级计数与关联号；`scripts/ci/check-upload-gates.py --self-test` 在常规 CI 与隔离工作流中做静态断言 |
 
 ## 本轮证据边界
 

@@ -141,15 +141,25 @@ var bootstrapLogPath = LoggingConfig.ResolveBootstrapLogFilePath(
     useDefaultWhenUnset: builder.Environment.IsProduction());
 var logBootstrapToken = builder.Configuration.GetValue(
     "Auth:Setup:LogBootstrapToken", true) && bootstrapLogPath is not null;
-if (logBootstrapToken
-    && LoggingConfig.IsPathWithinDirectory(bootstrapLogPath!, logDirectory))
+if (logBootstrapToken)
 {
-    Log.Fatal(
-        "PIM_BOOTSTRAP_LOG_PATH 不得位于 OpsLogs 可读日志目录 {LogDirectory} 内：{BootstrapLogPath}",
-        logDirectory,
-        bootstrapLogPath);
-    await Log.CloseAndFlushAsync();
-    return 1;
+    // 不能只比较路径字符串：符号链接、目录联接或绑定挂载都可能让两个不同写法
+    // 指向同一实际目录。真实路径解析 + 同目录探针任一失败都拒绝启动。
+    var isolation = BootstrapLogIsolation.Validate(bootstrapLogPath!, logDirectory);
+    if (!isolation.IsIsolated)
+    {
+        Log.Fatal(
+            "PIM_BOOTSTRAP_LOG_PATH 真实文件系统隔离校验失败（{Code}）：{Detail}；私有路径 {BootstrapLogPath}，OpsLogs 目录 {LogDirectory}",
+            isolation.Code,
+            isolation.Detail,
+            bootstrapLogPath,
+            logDirectory);
+        await Log.CloseAndFlushAsync();
+        return 1;
+    }
+    Log.Information(
+        "bootstrap 私有启动日志真实路径隔离校验通过：{RealBootstrapPath}",
+        isolation.RealBootstrapPath);
 }
 builder.Services.AddSingleton<IFirstAdminBootstrapStartupLog>(
     logBootstrapToken
@@ -324,7 +334,9 @@ builder.Services.AddScoped<ITodaySectionProvider, PcActivityTodaySectionProvider
 builder.Services.AddScoped<ITodaySectionProvider, PcQualityTodaySectionProvider>();
 builder.Services.AddScoped<ITodaySectionProvider, OperationsHealthTodaySectionProvider>();
 builder.Services.AddScoped<ITodaySectionProvider, ClassificationSuggestionsTodaySectionProvider>();
-builder.Services.AddSingleton<OpsLogsService>();
+// OpsLogsService 即使被误配置为可枚举私有目录，也按真实路径排除私有启动日志；
+// 这是启动校验之外的同进程读取兜底。
+builder.Services.AddSingleton(_ => new OpsLogsService(logDirectory, bootstrapLogPath));
 builder.Services.AddSingleton<SqlAstValidator>();
 builder.Services.AddScoped<OpsDbService>();
 builder.Services.AddSingleton<OpsRateLimiter>();

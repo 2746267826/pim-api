@@ -313,6 +313,10 @@ jobs:
           bash scripts/ci/test-notify-contract-sync.sh
           # 漏掉 contract/** 会让「契约-only 的 PR 全绿但契约没被校验」。
           bash scripts/ci/test-contract-filter.sh
+          # Q01 / e377：隔离验收工作流的上传出件必须硬门禁到凭据扫描成功之后，
+          # 失败诊断不得回显完整业务日志行。
+          python3 scripts/ci/check-upload-gates.py --self-test \
+            .github/workflows/api-acceptance.yml
 
       - name: Record build time
         id: meta

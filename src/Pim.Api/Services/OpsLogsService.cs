@@ -26,6 +26,9 @@ public record OpsLogsResult(IReadOnlyList<string> Lines, bool Truncated, string?
 public sealed class OpsLogsService
 {
     private readonly string _logDir;
+    private readonly string? _privateBootstrapFilePath;
+    private readonly string? _privateBootstrapRealPath;
+    private readonly string? _privateBootstrapDirectoryRealPath;
     private static readonly Regex FileNameRegex = new(@"^[a-zA-Z0-9_.-]+\.jsonl$", RegexOptions.Compiled);
     private static readonly Regex BootstrapTokenJsonRegex = new(
         "\"BootstrapToken\"\\s*:\\s*\"[^\"]*\"",
@@ -40,14 +43,85 @@ public sealed class OpsLogsService
 
     public OpsLogsService(IConfiguration cfg) : this(LoggingConfig.ResolveLogDirectory(
         cfg["Logging:LogDir"]
-        ?? Environment.GetEnvironmentVariable(LoggingConfig.LogDirectoryEnvironmentVariable))) { }
-    public OpsLogsService(string dir) => _logDir = dir;
+        ?? Environment.GetEnvironmentVariable(LoggingConfig.LogDirectoryEnvironmentVariable)),
+        LoggingConfig.ResolveBootstrapLogFilePath(
+            cfg["Logging:BootstrapLogPath"]
+            ?? Environment.GetEnvironmentVariable(LoggingConfig.BootstrapLogPathEnvironmentVariable),
+            useDefaultWhenUnset: false)) { }
+    public OpsLogsService(string dir) : this(dir, null) { }
+    public OpsLogsService(string dir, string? privateBootstrapLogPath)
+    {
+        _logDir = dir;
+        if (string.IsNullOrWhiteSpace(privateBootstrapLogPath))
+            return;
+
+        _privateBootstrapFilePath = Path.GetFullPath(privateBootstrapLogPath.Trim());
+        if (LoggingConfig.TryResolveRealPath(_privateBootstrapFilePath, out var realPath))
+            _privateBootstrapRealPath = realPath;
+        var privateDirectory = Path.GetDirectoryName(_privateBootstrapFilePath);
+        if (privateDirectory is not null
+            && LoggingConfig.TryResolveRealPath(privateDirectory, out var realDirectory))
+        {
+            _privateBootstrapDirectoryRealPath = realDirectory;
+        }
+    }
+
+    /// <summary>
+    /// 私有启动日志不是 OpsLogs 的可读输入。路径可能经符号链接/目录联接别名进入
+    /// 日志目录，所以比较真实路径、真实父目录与文件名，而不是只看原始字符串。
+    /// </summary>
+    private bool IsPrivateBootstrapFile(string candidatePath)
+    {
+        if (_privateBootstrapFilePath is null)
+            return false;
+
+        var fullPath = Path.GetFullPath(candidatePath);
+        if (string.Equals(
+            fullPath, _privateBootstrapFilePath, LoggingConfig.PathComparison))
+        {
+            return true;
+        }
+
+        // 每次请求都重新解析配置路径：若启动后目录/链接被替换，仍能按当前
+        // 真实边界排除私有文件，而不是只依赖构造时缓存的路径。
+        if (LoggingConfig.TryResolveRealPath(fullPath, out var currentRealPath)
+            && LoggingConfig.TryResolveRealPath(
+                _privateBootstrapFilePath, out var currentPrivatePath)
+            && string.Equals(
+                currentRealPath, currentPrivatePath, LoggingConfig.PathComparison))
+        {
+            return true;
+        }
+
+        if (LoggingConfig.TryResolveRealPath(fullPath, out var realPath)
+            && _privateBootstrapRealPath is not null
+            && string.Equals(
+                realPath, _privateBootstrapRealPath, LoggingConfig.PathComparison))
+        {
+            return true;
+        }
+
+        var candidateDirectory = Path.GetDirectoryName(fullPath);
+        return candidateDirectory is not null
+            && _privateBootstrapDirectoryRealPath is not null
+            && string.Equals(
+                Path.GetFileName(fullPath),
+                Path.GetFileName(_privateBootstrapFilePath),
+                LoggingConfig.PathComparison)
+            && LoggingConfig.TryResolveRealPath(
+                candidateDirectory, out var candidateRealDirectory)
+            && string.Equals(
+                candidateRealDirectory,
+                _privateBootstrapDirectoryRealPath,
+                LoggingConfig.PathComparison);
+    }
 
     public Task<IReadOnlyList<LogFileInfo>> ListFilesAsync(CancellationToken ct)
     {
         if (!Directory.Exists(_logDir))
             return Task.FromResult<IReadOnlyList<LogFileInfo>>(Array.Empty<LogFileInfo>());
         var files = Directory.GetFiles(_logDir, "*.jsonl")
+            .Where(f => !IsPrivateBootstrapFile(f))
             .Select(f => new FileInfo(f))
             .OrderByDescending(f => f.LastWriteTimeUtc)
             .Select(f => new LogFileInfo(f.Name, f.Length, f.LastWriteTimeUtc, null))
@@ -60,6 +134,7 @@ public sealed class OpsLogsService
         if (!FileNameRegex.IsMatch(file)) throw new DomainException(40002, "InvalidFileName");
         if (lines < 1 || lines > MaxLimit) throw new DomainException(40003, "Limit must be 1-500");
         var path = Path.Combine(_logDir, file);
+        if (IsPrivateBootstrapFile(path)) throw new DomainException(40401, "LogFileNotFound");
         if (!File.Exists(path)) throw new DomainException(40401, "LogFileNotFound");
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, true);
         var result = await ReadTailAsync(fs, lines, level, keyword, ct);
@@ -112,6 +187,7 @@ public sealed class OpsLogsService
         if (q.File != null)
         {
             var p = Path.Combine(_logDir, q.File);
+            if (IsPrivateBootstrapFile(p)) throw new DomainException(40401, "LogFileNotFound");
             if (!File.Exists(p)) throw new DomainException(40401, "LogFileNotFound");
             filesToScan = new() { p };
             if (cursorFile != null && !string.Equals(cursorFile, q.File, StringComparison.Ordinal))
@@ -120,7 +196,10 @@ public sealed class OpsLogsService
         else
         {
             if (!Directory.Exists(_logDir)) return new OpsLogsResult(Array.Empty<string>(), false, null);
-            var all = Directory.GetFiles(_logDir, "*.jsonl").OrderBy(f => f, StringComparer.Ordinal).ToList();
+            var all = Directory.GetFiles(_logDir, "*.jsonl")
+                .Where(f => !IsPrivateBootstrapFile(f))
+                .OrderBy(f => f, StringComparer.Ordinal)
+                .ToList();
             filesToScan = all;
             if (cursorFile != null)
             {
@@ -133,6 +212,7 @@ public sealed class OpsLogsService
         if (cursorFile != null)
         {
             var cursorPath = Path.Combine(_logDir, cursorFile);
+            if (IsPrivateBootstrapFile(cursorPath)) throw new DomainException(40401, "LogFileNotFound");
             if (!File.Exists(cursorPath)) throw new DomainException(40002, "InvalidCursor");
             await ValidateCursorBoundaryAsync(cursorPath, cursorOffset, ct);
         }
