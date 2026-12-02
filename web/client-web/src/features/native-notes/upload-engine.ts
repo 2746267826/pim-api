@@ -33,6 +33,8 @@ export interface MaterialUploadOptions {
   assertActive?: () => void
   cloneSourceVersionId?: string
   expectedCurrentVersionId?: string | null
+  /** Desired actual folder for a brand-new note; existing-note saves must omit it. */
+  folderId?: string | null
 }
 
 export const MAX_UPLOAD_PART_SIZE_BYTES = 64 * 1024 * 1024
@@ -52,6 +54,7 @@ export async function uploadMaterialBundle(
     inputJson: bundle.inputJson,
     manifestJson: bundle.manifestJson,
     storageConsent: options.storageConsent,
+    ...(options.folderId ? { folderId: options.folderId } : {}),
   }
   let began: NoteMaterialUpload
   if (options.cloneSourceVersionId) {

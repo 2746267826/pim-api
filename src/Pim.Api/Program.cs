@@ -470,6 +470,7 @@ app.MapDataReliabilityEndpoints();
 app.MapTodayEndpoints();
 app.MapAiEndpoints();
 app.MapNoteMaterialEndpoints();
+app.MapNoteFolderEndpoints();
 app.MapNoteAsrEndpoints();
 app.MapNoteAsrBatchSubmissionEndpoints();
 app.MapNoteAsrReprocessEndpoints();
