@@ -161,5 +161,24 @@ fi
 echo "status=ok group=api mode=missing-value rc=${missing_rc}"
 
 python3 "$repo_root/scripts/ci/acceptance_output.py" --self-test
+python3 "$repo_root/scripts/ci/api-acceptance.py" --self-test
+python3 "$repo_root/scripts/ci/first-admin-multiprocess-acceptance.py" --self-test
+python3 "$repo_root/scripts/ci/first-admin-rate-limit-acceptance.py" --self-test
 python3 "$repo_root/scripts/ci/credential-scan.py" --self-test
+
+# Web 输出脚本不得回到“从自由文本正则抽取字段”的实现；缓存头和异常
+# 只能按键类型/固定枚举输出。
+web_qa="$repo_root/web/client-web/scripts/qa-first-admin.mjs"
+for forbidden in 'safeDetail' 'SAFE_DETAIL' 'statusHeaders.join' 'error?.message'; do
+  if grep -Fq -- "$forbidden" "$web_qa"; then
+    echo "::error::Web 验收脚本仍存在自由文本诊断入口：$forbidden"
+    exit 1
+  fi
+done
+for required in 'renderFields' 'cacheControlNoStore' 'browser-exception'; do
+  if ! grep -Fq -- "$required" "$web_qa"; then
+    echo "::error::Web 验收脚本缺少固定字段诊断：$required"
+    exit 1
+  fi
+done
 echo "status=clean suites=3 modes=clean,unsafe,scanner-error,match,timeout,missing-value"

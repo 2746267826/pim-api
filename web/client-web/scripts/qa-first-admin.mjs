@@ -22,20 +22,64 @@ let failed = 0
 let passed = 0
 let currentStep = 'start'
 
-const SAFE_DETAIL = /\b(?:status|code|count|bytes|lines|records|pages|rc|mode|result|step|attempt|total|passed|failed|skipped|elapsed)=[A-Za-z0-9_./:+-]{1,64}/gi
-const SAFE_ERROR_CODES = new Set([
-  'Error', 'TypeError', 'ReferenceError', 'RangeError', 'SyntaxError',
-  'TimeoutError', 'NotFoundError', 'AssertionError', 'TargetClosedError',
+// 扫描前诊断只接受调用端按字段类型构造的值：真布尔、有限范围整数、
+// 显式枚举字符串。响应正文、响应头原值、异常消息和任意上游文本都不打印。
+const BOOL_FIELDS = new Set([
+  'needsSetup', 'cacheControlNoStore', 'hasAccessToken', 'statusOk',
+])
+const INT_FIELDS = {
+  status: [100, 599],
+  code: [0, 99999],
+  count: [0, 1_000_000_000],
+  errorCount: [0, 1_000_000],
+}
+const ENUM_FIELDS = {
+  error: new Set([
+    'browser-exception',
+    'cache-control-missing',
+    'upstream-response-invalid',
+  ]),
+}
+const STEPS = new Set([
+  'start',
+  '首次打开：自动进入初始化页',
+  '创建首个管理员',
+  '再次打开：不再出现初始化页',
+  '管理员登录并进入用户管理',
+  '新增第二账号',
+  '普通用户权限限制',
+  '改角色 / 停用',
+  '停用后无法登录',
+  '初始化与旧注册入口关闭',
 ])
 
-function safeDetail(detail, limit = 8) {
-  const matches = String(detail ?? '').match(SAFE_DETAIL) ?? []
-  return matches.slice(0, limit).join(' ')
+function renderBool(value) {
+  return typeof value === 'boolean' ? String(value) : '<invalid>'
 }
 
-function safeCode(value) {
-  const code = String(value ?? '')
-  return SAFE_ERROR_CODES.has(code) ? code : 'browser-flow-error'
+function renderInt(key, value) {
+  if (!Number.isInteger(value)) return '<invalid>'
+  const [low, high] = INT_FIELDS[key]
+  return value >= low && value <= high ? String(value) : '<invalid>'
+}
+
+function renderEnum(key, value) {
+  return typeof value === 'string' && ENUM_FIELDS[key].has(value)
+    ? value
+    : '<invalid>'
+}
+
+function renderFields(fields = {}) {
+  if (fields === null || typeof fields !== 'object' || Array.isArray(fields)) return ''
+  const pairs = []
+  for (const [key, value] of Object.entries(fields)) {
+    if (pairs.length >= 12) break
+    if (BOOL_FIELDS.has(key)) pairs.push(`${key}=${renderBool(value)}`)
+    else if (Object.hasOwn(INT_FIELDS, key)) pairs.push(`${key}=${renderInt(key, value)}`)
+    else if (Object.hasOwn(ENUM_FIELDS, key)) pairs.push(`${key}=${renderEnum(key, value)}`)
+    // 未知字段一律丢弃，绝不回显原值。
+  }
+  return pairs.join(' ')
 }
 
 function step(name) {
@@ -43,14 +87,14 @@ function step(name) {
   console.log(`== ${name} ==`)
 }
 
-function check(name, ok, detail = '') {
+function check(name, ok, fields = {}) {
   if (ok) {
     passed += 1
     console.log(`  ✅ ${name}`)
   } else {
     failed += 1
-    const safe = safeDetail(detail)
-    console.log(`  ❌ ${name}${safe ? `: ${safe}` : ''}`)
+    const safe = renderFields(fields)
+    console.log(`  ❌ ${name}${safe ? ` ${safe}` : ''}`)
   }
 }
 
@@ -62,10 +106,36 @@ async function login(page, username, password) {
 
 if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1') {
   const sentinel = `private-${Date.now()}-${Math.random().toString(16).slice(2)}`
-  const leaked = safeDetail(`status=500 body={"token":"${sentinel}"}`).includes(sentinel)
-    || safeCode(sentinel).includes(sentinel)
-  if (leaked) {
+  const wrongBoolValues = ['false', 'true', { value: sentinel }, [sentinel], sentinel.repeat(64)]
+  const rendered = []
+  for (const wrong of wrongBoolValues) {
+    rendered.push(renderFields({
+      needsSetup: wrong,
+      message: sentinel,
+      cacheControl: `no-store, token=${sentinel}`,
+    }))
+  }
+  rendered.push(renderFields({
+    error: sentinel,
+    status: `500 ${sentinel}`,
+    count: sentinel,
+  }))
+  const joined = rendered.join(' ')
+  if (joined.includes(sentinel)) {
     console.error('::error::浏览器输出脱敏自检失败')
+    process.exit(1)
+  }
+  if (!joined.includes('needsSetup=<invalid>')) {
+    console.error('::error::浏览器输出自检缺少固定 invalid 标记')
+    process.exit(1)
+  }
+  if (joined.includes('needsSetup=false') || joined.includes('needsSetup=true')) {
+    console.error('::error::浏览器输出自检把错型布尔当文本回显')
+    process.exit(1)
+  }
+  if (!STEPS.has('首次打开：自动进入初始化页')
+    || !ENUM_FIELDS.error.has('browser-exception')) {
+    console.error('::error::浏览器输出自检枚举缺失')
     process.exit(1)
   }
   console.log('status=clean selfTest=browser-output')
@@ -83,8 +153,8 @@ try {
   browser = await chromium.launch()
   context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
   const page = await context.newPage()
-  const pageErrors = []
-  page.on('pageerror', (error) => pageErrors.push(safeCode(error?.name)))
+  let pageErrorCount = 0
+  page.on('pageerror', () => { pageErrorCount += 1 })
   page.on('dialog', (dialog) => void dialog.accept())
 
   const statusHeaders = []
@@ -102,7 +172,7 @@ try {
   check(
     'setup/status 响应禁止缓存',
     statusHeaders.some((value) => value.toLowerCase().includes('no-store')),
-    statusHeaders.join(' | '),
+    { cacheControlNoStore: statusHeaders.some((value) => value.toLowerCase().includes('no-store')) },
   )
 
   step('创建首个管理员')
@@ -193,23 +263,28 @@ try {
   const api = await request.newContext({ baseURL: BASE })
   const status = await api.get('/api/setup/status')
   const statusBody = await status.json()
-  check('API needsSetup=false', status.ok() && statusBody.needsSetup === false)
+  check('API needsSetup=false', status.ok() && statusBody.needsSetup === false, {
+    status: status.status(),
+    needsSetup: statusBody?.needsSetup,
+  })
   check('API 状态仍禁止缓存',
-    (status.headers()['cache-control'] ?? '').toLowerCase().includes('no-store'))
+    (status.headers()['cache-control'] ?? '').toLowerCase().includes('no-store'),
+    { cacheControlNoStore: (status.headers()['cache-control'] ?? '').toLowerCase().includes('no-store') })
   const register = await api.post('/api/v1/auth/register', {
     data: { username: 'self-service', email: 'self-service@example.invalid', password: PASSWORD },
   })
-  check('旧注册入口 404', register.status() === 404)
+  check('旧注册入口 404', register.status() === 404, { status: register.status() })
   const initialize = await api.post('/api/setup/initialize', {
     data: { token: TOKEN, username: 'second-admin', password: PASSWORD },
   })
-  check('初始化入口 404', initialize.status() === 404)
+  check('初始化入口 404', initialize.status() === 404, { status: initialize.status() })
   await api.dispose()
 
-  check('页面无未捕获异常', pageErrors.length === 0, pageErrors.join(' | '))
+  check('页面无未捕获异常', pageErrorCount === 0, { errorCount: pageErrorCount })
 } catch (error) {
   failed += 1
-  console.log(`  ❌ 浏览器流程异常: code=${safeCode(error?.name)} step=${currentStep}`)
+  console.log('  ❌ 浏览器流程异常')
+  console.log(`       error=browser-exception ${STEPS.has(currentStep) ? `step=${currentStep}` : 'step=start'}`)
 } finally {
   await context?.close().catch(() => {})
   await browser?.close().catch(() => {})

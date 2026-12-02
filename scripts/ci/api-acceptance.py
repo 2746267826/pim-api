@@ -6,7 +6,7 @@ PIM 接口验收 —— 起真 API 后跑真实业务链路断言。
 --------
 1. 只用标准库（urllib）：CI 里零 pip 安装，不会因为网络或依赖版本翻车。
 2. 每条断言都打真接口、看真响应：不 mock、不猜、不看日志文本。
-3. 失败立刻打印实际响应片段：排错时不用再重跑一遍去捞现场。
+3. 失败只打印固定字段/枚举/状态/计数，不打印响应正文或自由文本。
 4. 所有断言跑完再统一退出：一次运行看完所有问题，不要第一个失败就中断。
 
 环境变量
@@ -23,16 +23,22 @@ PIM_BOOTSTRAP_TOKEN 从私有启动日志提取的一次性初始化 token（不
 """
 
 import base64
+import contextlib
+import io
 import json
 import os
 import pathlib
+import secrets
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
-from acceptance_output import safe_detail, safe_payload_summary, transport_error
+from acceptance_output import (
+    check as safe_check,
+    transport_error,
+)
 
 BASE = os.environ.get("ACCEPTANCE_BASE", "http://127.0.0.1:5999").rstrip("/")
 OPS_KEY = os.environ.get("PIM_OPS_KEY", "").strip()
@@ -46,20 +52,45 @@ FAILED = 0
 FAILURES = []
 
 
-def check(name: str, ok: bool, detail: str = "") -> bool:
-    """记一条断言结果。"""
+def check(name: str, ok: bool, detail=None, *, status=None, payload=None, **extra) -> bool:
+    """记一条断言结果；detail 只接受白名单 Mapping，自由文本直接丢弃。"""
     global PASSED, FAILED
-    if ok:
-        PASSED += 1
-        print(f"  ✅ {name}")
-    else:
+    result = safe_check(name, ok, detail, status=status, payload=payload, **extra)
+    if not result:
         FAILED += 1
-        safe = safe_detail(detail)
-        FAILURES.append(f"{name} :: {safe}" if safe else name)
-        print(f"  ❌ {name}")
-        if safe:
-            print(f"       {safe}")
-    return ok
+        FAILURES.append(name)
+    else:
+        PASSED += 1
+    return result
+
+
+def safe_output_self_test() -> int:
+    """错型布尔/对象/数组/超长字符串都不得进入失败诊断。"""
+    sentinel = "synthetic-" + secrets.token_hex(16)
+    wrong_values = [
+        "false",
+        "true",
+        {"value": sentinel},
+        [sentinel],
+        sentinel + ("X" * 4096),
+    ]
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        for wrong in wrong_values:
+            check("output-self-test", False,
+                  payload={"needsSetup": wrong, "message": sentinel})
+    rendered = buffer.getvalue()
+    if sentinel in rendered:
+        print("::error::api-acceptance self-test: 错型值或正文被回显")
+        return 1
+    if "needsSetup=<invalid>" not in rendered:
+        print("::error::api-acceptance self-test: 缺少固定 invalid 标记")
+        return 1
+    if "needsSetup=false" in rendered or "needsSetup=true" in rendered:
+        print("::error::api-acceptance self-test: 错型布尔被按文本回显")
+        return 1
+    print("status=clean selfTest=api-acceptance-output")
+    return 0
 
 
 def call_full(method: str, path: str, body=None, token=None, ops=False, raw_body=None):
@@ -104,12 +135,6 @@ def call(method: str, path: str, body=None, token=None, ops=False):
     """兼容既有断言：只关心状态码与响应体。"""
     status, payload, _ = call_full(method, path, body=body, token=token, ops=ops)
     return status, payload
-
-
-def brief(payload, limit=220) -> str:
-    """失败详情只保留白名单状态/计数，不截取响应正文。"""
-    summary = safe_payload_summary(payload, limit=8)
-    return summary[:limit]
 
 
 def text_of(payload) -> str:
@@ -160,30 +185,30 @@ def main() -> int:
     check("/health 返回 200", status == 200)
     check("/health 含 status=healthy",
           isinstance(health, dict) and str(health.get("status", "")).lower() == "healthy",
-          brief(health))
+          payload=health)
 
     status, live = call("GET", "/health/live")
-    check("/health/live 返回 200", status == 200, f"status={status} {brief(live)}")
+    check("/health/live 返回 200", status == 200, status=status, payload=live)
 
     status, ready = call("GET", "/health/ready")
-    check("/health/ready 返回 200", status == 200, f"status={status} {brief(ready)}")
+    check("/health/ready 返回 200", status == 200, status=status, payload=ready)
 
     # ── B. 版本 ──────────────────────────────────────────────────────
     print("\n[B] 版本信息")
     status, version = call("GET", "/api/version")
-    check("/api/version 返回 200", status == 200, f"status={status}")
+    check("/api/version 返回 200", status == 200, status=status)
     body = data_of(version)
     has_version = isinstance(body, dict) and any(
         k.lower() in ("version", "apiversion", "api_version") for k in body)
-    check("/api/version 含版本字段", has_version, brief(body))
+    check("/api/version 含版本字段", has_version, payload=body)
 
     # ── C. 鉴权边界（未授权必须被挡住）───────────────────────────────
     print("\n[C] 鉴权边界")
     status, tasks_anon = call("GET", "/api/v1/calendar/tasks")
-    check("未带 token 访问任务 → 401", status == 401, f"status={status} {brief(tasks_anon)}")
+    check("未带 token 访问任务 → 401", status == 401, status=status, payload=tasks_anon)
 
     status, notes_anon = call("GET", "/api/v1/quick-notes")
-    check("未带 token 访问闪念 → 401", status == 401, f"status={status} {brief(notes_anon)}")
+    check("未带 token 访问闪念 → 401", status == 401, status=status, payload=notes_anon)
 
     # ── D. 首次管理员初始化 / 登录 ───────────────────────────────────
     print("\n[D] 首次管理员初始化与登录")
@@ -195,17 +220,19 @@ def main() -> int:
 
     status, setup_status, setup_headers = call_full("GET", "/api/setup/status")
     check("空库 GET /api/setup/status → 200", status == 200,
-          f"status={status} {brief(setup_status)}")
+          status=status, payload=setup_status)
     check("setup/status 只含 needsSetup",
           isinstance(setup_status, dict) and set(setup_status.keys()) == {"needsSetup"},
-          brief(setup_status))
+          payload=setup_status)
     check("空库 needsSetup=true",
           isinstance(setup_status, dict) and setup_status.get("needsSetup") is True,
-          brief(setup_status))
+          payload=setup_status)
     cache_control = setup_headers.get("cache-control", "")
     check("setup/status 禁止缓存",
           "no-store" in cache_control.lower() and "no-cache" in cache_control.lower(),
-          f"cache-control={cache_control!r}")
+          cacheControlNoStore=(
+              "no-store" in cache_control.lower()
+              and "no-cache" in cache_control.lower()))
 
     status, old_register = call("POST", "/api/v1/auth/register", body={
         "username": username,
@@ -213,7 +240,7 @@ def main() -> int:
         pw_field: pw_value,
         "displayName": "CI Acceptance",
     })
-    check("旧公开注册入口 → 404", status == 404, f"status={status} {brief(old_register)}")
+    check("旧公开注册入口 → 404", status == 404, status=status, payload=old_register)
 
     malformed_requests = [
         (
@@ -235,23 +262,23 @@ def main() -> int:
         payload_text = text_of(payload)
         lower = payload_text.lower()
         check(f"{name}初始化请求 → 400", status == 400,
-              f"status={status} {brief(payload)}")
+              status=status, payload=payload)
         check(f"{name}初始化请求统一 40010",
               isinstance(payload, dict)
               and payload.get("code") == 40010
               and payload.get("message") == "token 或参数无效",
-              brief(payload))
+              payload=payload)
         check(f"{name}不回显解析细节或夹具凭据",
               all(marker not in lower for marker in (
                   "json", "failed to read parameter", "linenumber", "byteposition",
                   "fixture-token-not-issued", "fixture-password-not-issued")),
-              brief(payload))
+              payload=payload)
 
     status, setup_after_invalid = call("GET", "/api/setup/status")
     check("绑定失败不写用户（needsSetup 仍为 true）",
           status == 200 and isinstance(setup_after_invalid, dict)
           and setup_after_invalid.get("needsSetup") is True,
-          f"status={status} {brief(setup_after_invalid)}")
+          status=status, payload=setup_after_invalid)
 
     if not BOOTSTRAP_TOKEN:
         print("\n❌ 缺少 PIM_BOOTSTRAP_TOKEN：无法调用正式初始化入口")
@@ -263,19 +290,20 @@ def main() -> int:
         pw_field: pw_value,
     })
     init_text = json.dumps(init, ensure_ascii=False) if isinstance(init, (dict, list)) else str(init)
-    check("带日志 token 初始化 → 201", status == 201, f"status={status}")
+    check("带日志 token 初始化 → 201", status == 201, status=status)
     check("初始化回包不含 bootstrap token", BOOTSTRAP_TOKEN not in init_text)
     check("初始化回包不含密码", pw_value not in init_text)
 
     status, setup_after, setup_after_headers = call_full("GET", "/api/setup/status")
     check("初始化后 setup/status → 200", status == 200,
-          f"status={status} {brief(setup_after)}")
+          status=status, payload=setup_after)
     check("初始化后 needsSetup=false",
           isinstance(setup_after, dict) and setup_after.get("needsSetup") is False,
-          brief(setup_after))
+          payload=setup_after)
     check("初始化后仍禁止缓存",
           "no-store" in setup_after_headers.get("cache-control", "").lower(),
-          f"cache-control={setup_after_headers.get('cache-control')!r}")
+          cacheControlNoStore=(
+              "no-store" in setup_after_headers.get("cache-control", "").lower()))
 
     closed_requests = [
         (
@@ -295,32 +323,32 @@ def main() -> int:
     for name, raw_body in closed_requests:
         status, payload, _ = call_full("POST", "/api/setup/initialize", raw_body=raw_body)
         check(f"{name} → 404", status == 404,
-              f"status={status} {brief(payload)}")
+              status=status, payload=payload)
 
     status, replay = call("POST", "/api/setup/initialize", body={
         "token": BOOTSTRAP_TOKEN,
         "username": username + "-replay",
         pw_field: pw_value,
     })
-    check("已消费 token 重放 → 404", status == 404, f"status={status} {brief(replay)}")
+    check("已消费 token 重放 → 404", status == 404, status=status, payload=replay)
 
     status, login = call("POST", "/api/v1/auth/login", body={
         "username": username,
         pw_field: pw_value,
     })
-    check("用初始化的管理员登录 → 200", status == 200, f"status={status} {brief(login)}")
+    check("用初始化的管理员登录 → 200", status == 200, status=status, payload=login)
 
     login_body = data_of(login)
     login_token = None
     if isinstance(login_body, dict):
         login_token = login_body.get("accessToken") or login_body.get("access_token")
-    check("登录返回 accessToken", bool(login_token), "登录响应未包含 accessToken")
+    check("登录返回 accessToken", bool(login_token), error="missing-access-token")
 
     status, bad_login = call("POST", "/api/v1/auth/login", body={
         "username": username,
         pw_field: "wrong-" + pw_value,
     })
-    check("错误密码登录 → 401", status == 401, f"status={status} {brief(bad_login)}")
+    check("错误密码登录 → 401", status == 401, status=status, payload=bad_login)
 
     if not login_token:
         print("\n❌ 拿不到 token，后续业务断言无法进行")
@@ -333,21 +361,21 @@ def main() -> int:
         "title": "CI 验收任务",
         "priority": 3,
     })
-    check("创建任务 → 201", status == 201, f"status={status} {brief(created)}")
+    check("创建任务 → 201", status == 201, status=status, payload=created)
 
     task = data_of(created)
     task_id = None
     if isinstance(task, dict):
         task_id = task.get("id") or task.get("taskId")
-    check("创建返回任务 id", bool(task_id), brief(task)[:160])
+    check("创建返回任务 id", bool(task_id), payload=task)
 
     if task_id:
         status, one = call("GET", f"/api/v1/calendar/tasks/{task_id}", token=token)
         got = data_of(one)
-        check("按 id 查回任务 → 200", status == 200, f"status={status} {brief(one)}")
+        check("按 id 查回任务 → 200", status == 200, status=status, payload=one)
         check("查回的任务标题一致",
               isinstance(got, dict) and got.get("title") == "CI 验收任务",
-              brief(got)[:160])
+              payload=got)
 
         status, listed = call("GET", "/api/v1/calendar/tasks", token=token)
         page = data_of(listed)
@@ -357,44 +385,45 @@ def main() -> int:
             found = any(isinstance(it, dict) and str(it.get("id")) == str(task_id)
                         for it in items)
         check("任务列表能查到新建的任务", status == 200 and found,
-              f"status={status} count={len(items) if isinstance(items, list) else '?'}")
+              status=status,
+              count=len(items) if isinstance(items, list) else None)
 
         status, updated = call("PUT", f"/api/v1/calendar/tasks/{task_id}", token=token, body={
             "title": "CI 验收任务（已更新）",
             "priority": 1,
         })
-        check("更新任务 → 200", status == 200, f"status={status} {brief(updated)}")
+        check("更新任务 → 200", status == 200, status=status, payload=updated)
 
         status, after = call("GET", f"/api/v1/calendar/tasks/{task_id}", token=token)
         got2 = data_of(after)
         check("更新后读回是新标题",
               isinstance(got2, dict) and got2.get("title") == "CI 验收任务（已更新）",
-              brief(got2)[:160])
+              payload=got2)
 
         status, deleted = call("DELETE", f"/api/v1/calendar/tasks/{task_id}", token=token)
-        check("删除任务 → 2xx", 200 <= status < 300, f"status={status} {brief(deleted)}")
+        check("删除任务 → 2xx", 200 <= status < 300, status=status, payload=deleted)
 
     # ── F. 闪念（快速记录）──────────────────────────────────────────
     print("\n[F] 闪念快速记录")
     status, note = call("POST", "/api/v1/quick-notes", token=token, body={
         "contentMarkdown": "CI 验收闪念",
     })
-    check("创建闪念 → 201", status == 201, f"status={status} {brief(note)}")
+    check("创建闪念 → 201", status == 201, status=status, payload=note)
 
     note_body = data_of(note)
     note_id = note_body.get("id") if isinstance(note_body, dict) else None
-    check("创建返回闪念 id", bool(note_id), brief(note_body)[:160])
+    check("创建返回闪念 id", bool(note_id), payload=note_body)
 
     status, note_list = call("GET", "/api/v1/quick-notes", token=token)
-    check("闪念列表 → 200", status == 200, f"status={status} {brief(note_list)[:160]}")
+    check("闪念列表 → 200", status == 200, status=status, payload=note_list)
 
     # ── G. 契约可导出（客户端依赖它生成类型）─────────────────────────
     print("\n[G] 契约端点")
     status, spec = call("GET", "/swagger/v1/swagger.json")
     paths = spec.get("paths", {}) if isinstance(spec, dict) else {}
-    check("swagger 契约可导出 → 200", status == 200, f"status={status}")
+    check("swagger 契约可导出 → 200", status == 200, status=status)
     check("契约路径数 ≥ 300（防止退化成空壳）", len(paths) >= 300,
-          f"实际 {len(paths)} 条")
+          count=len(paths))
 
     # ── H. ops 端点（配了 key 才测）──────────────────────────────────
     print("\n[H] 运维端点")
@@ -402,7 +431,7 @@ def main() -> int:
         print("  ⏭  未设置 PIM_OPS_KEY，跳过")
     else:
         status, ops_ok = call("GET", "/api/v1/ops/health", ops=True)
-        check("正确 ops key → 200", status == 200, f"status={status} {brief(ops_ok)}")
+        check("正确 ops key → 200", status == 200, status=status, payload=ops_ok)
 
         url = BASE + "/api/v1/ops/health"
         req = urllib.request.Request(url, headers={"X-PIM-Ops-Key": "wrong-ops-key"})
@@ -414,7 +443,7 @@ def main() -> int:
         except Exception as exc:
             wrong_status = 0
         check("错误 ops key → 401/403", wrong_status in (401, 403),
-              f"status={wrong_status}")
+              status=wrong_status)
 
         # Q01 / e377：启动 token 只写私有启动日志；OpsLogs 可读文件、tail/query
         # 回包与 stdout 都不得携带原值。证据只记状态/计数/布尔标记，不写原始响应。
@@ -426,7 +455,7 @@ def main() -> int:
             if isinstance(item, dict) and isinstance(item.get("name"), str)
         ] if isinstance(file_entries, list) else []
         check("日志文件列表 → 200 且含服务日志",
-              status == 200 and bool(file_names), f"status={status} {brief(files)}")
+              status == 200 and bool(file_names), status=status, payload=files)
 
         log_dir = os.environ.get("PIM_LOG_DIR", "").strip()
         api_readable_files = []
@@ -442,12 +471,12 @@ def main() -> int:
                         pass
                 check("API 可读日志文件不含本轮 token",
                       leaks == 0,
-                      f"files={len(api_readable_files)} leaks={leaks}")
+                      files=len(api_readable_files), tokenLeaks=leaks)
             else:
                 check("本轮 token 可用于逐值检查", False,
-                      "PIM_BOOTSTRAP_TOKEN 未设置")
+                      error="env-missing")
         else:
-            check("PIM_LOG_DIR 可用于日志隔离验收", False, "PIM_LOG_DIR 未设置")
+            check("PIM_LOG_DIR 可用于日志隔离验收", False, error="env-missing")
 
         # 真实文件系统别名对照：在 OpsLogs 可读目录里放一个指向私有启动日志的
         # 符号链接。若只按路径字符串判断，list/tail/query 会读到私有文件；
@@ -484,7 +513,7 @@ def main() -> int:
                       status == 200
                       and alias_name not in alias_names
                       and private_bootstrap_name not in alias_names,
-                      f"status={status} count={len(alias_names)}")
+                      status=status, count=len(alias_names))
 
                 alias_tail_query = urllib.parse.urlencode({
                     "file": alias_name,
@@ -495,7 +524,7 @@ def main() -> int:
                     ops=True)
                 check("OpsLogs tail 无法读取私有启动日志别名 → 404",
                       alias_tail_status == 404,
-                      f"status={alias_tail_status}")
+                      status=alias_tail_status)
 
                 alias_query = urllib.parse.urlencode({
                     "file": alias_name,
@@ -506,10 +535,10 @@ def main() -> int:
                     ops=True)
                 check("OpsLogs query 无法读取私有启动日志别名 → 404",
                       alias_query_status == 404,
-                      f"status={alias_query_status}")
+                      status=alias_query_status)
             else:
                 check("私有启动日志别名隔离可验收", False,
-                      "PIM_BOOTSTRAP_LOG_PATH 未设置或私有日志不存在")
+                      error="env-missing")
         finally:
             if alias_path is not None:
                 try:
@@ -551,7 +580,7 @@ def main() -> int:
                       status == 200
                       and hardlink_name not in hardlink_names
                       and private_bootstrap_name not in hardlink_names,
-                      f"status={status} count={len(hardlink_names)}")
+                      status=status, count=len(hardlink_names))
 
                 hardlink_tail_query = urllib.parse.urlencode({
                     "file": hardlink_name,
@@ -562,7 +591,7 @@ def main() -> int:
                     ops=True)
                 check("OpsLogs tail 无法读取私有启动日志硬链接 → 404",
                       hardlink_tail_status == 404,
-                      f"status={hardlink_tail_status}")
+                      status=hardlink_tail_status)
 
                 hardlink_query = urllib.parse.urlencode({
                     "file": hardlink_name,
@@ -573,13 +602,13 @@ def main() -> int:
                     ops=True)
                 check("OpsLogs query 无法读取私有启动日志硬链接 → 404",
                       hardlink_query_status == 404,
-                      f"status={hardlink_query_status}")
+                      status=hardlink_query_status)
             else:
                 check("私有启动日志硬链接隔离可验收", False,
-                      "PIM_BOOTSTRAP_LOG_PATH 未设置或私有日志不存在")
+                      error="env-missing")
         except OSError:
             check("私有启动日志硬链接隔离可验收", False,
-                  "无法创建硬链接对照")
+                  error="hardlink-setup")
         finally:
             if hardlink_path is not None:
                 try:
@@ -611,7 +640,7 @@ def main() -> int:
             check("API 可读 tail 无启动令牌事件",
                   startup_tail_status == 200
                   and "PIM_BOOTSTRAP_TOKEN" not in startup_tail_text,
-                  f"status={startup_tail_status} lines={len(startup_lines or [])}")
+                  status=startup_tail_status, lines=len(startup_lines or []))
 
             normal_tail_query = urllib.parse.urlencode({
                 "file": file_names[0],
@@ -626,10 +655,10 @@ def main() -> int:
                      or "日志级别生效" in normal_tail_text))
             check("tail 正常运维日志仍可读",
                   normal_tail_readable,
-                  f"status={normal_tail_status} {brief(normal_tail_payload)}")
+                  status=normal_tail_status, payload=normal_tail_payload)
             check("tail 正常日志不含令牌",
                   BOOTSTRAP_TOKEN not in normal_tail_text,
-                  "正常 tail 回包出现 bootstrap token 原值")
+                  error="token-leak")
 
         startup_query = urllib.parse.urlencode({
             "limit": 500,
@@ -644,10 +673,10 @@ def main() -> int:
             if isinstance(startup_query_data, dict) else None)
         check("API 可读 query 无启动令牌事件",
               startup_status == 200 and not startup_query_lines,
-              f"status={startup_status} lines={len(startup_query_lines or [])}")
+              status=startup_status, lines=len(startup_query_lines or []))
         check("API 可读 query 不含本轮 token",
               BOOTSTRAP_TOKEN not in startup_query_text,
-              "query 回包出现 bootstrap token 原值")
+              error="token-leak")
 
         normal_query = urllib.parse.urlencode({
             "file": file_names[0] if file_names else "",
@@ -662,9 +691,9 @@ def main() -> int:
             status == 200 and "responded" in normal_text)
         check("query 正常运维日志仍可读",
               normal_query_readable,
-              f"status={status} {brief(normal_payload)}")
+              status=status, payload=normal_payload)
         check("query 正常日志不含令牌", BOOTSTRAP_TOKEN not in normal_text,
-              "正常日志回包出现 bootstrap token 原值")
+              error="token-leak")
 
         synthetic = None
         if log_dir:
@@ -702,16 +731,16 @@ def main() -> int:
                     "GET", "/api/v1/ops/logs/tail?" + tail_query, ops=True)
                 text = text_of(payload)
                 check("合成 tail 可读完整记录 → 200", status == 200,
-                      f"status={status}")
+                      status=status)
                 check("合成 tail 启动事件已脱敏",
                       "[REDACTED_BOOTSTRAP_TOKEN]" in text,
-                      "缺少脱敏标记")
+                      error="redaction-marker-missing")
                 check("合成 tail 不含合成凭据原值",
                       synthetic_token not in text,
-                      "tail 回包出现合成 token 原值")
+                      error="token-leak")
                 check("合成 tail 正常记录可读",
                       "synthetic-normal-0" in text,
-                      "缺少正常记录")
+                      error="normal-record-missing")
 
                 query_params = urllib.parse.urlencode({
                     "file": synthetic_name,
@@ -721,19 +750,19 @@ def main() -> int:
                     "GET", "/api/v1/ops/logs/query?" + query_params, ops=True)
                 text = text_of(payload)
                 check("合成 query 无游标可读 → 200", status == 200,
-                      f"status={status}")
+                      status=status)
                 check("合成 query 启动事件已脱敏",
                       "[REDACTED_BOOTSTRAP_TOKEN]" in text,
-                      "缺少脱敏标记")
+                      error="redaction-marker-missing")
                 check("合成 query 不含合成凭据原值",
                       synthetic_token not in text,
-                      "query 回包出现合成 token 原值")
+                      error="token-leak")
                 check("合成 query 不含本轮 token",
                       BOOTSTRAP_TOKEN not in text,
-                      "query 回包出现本轮 token 原值")
+                      error="token-leak")
                 check("合成 query 正常记录可读",
                       "synthetic-normal-0" in text,
-                      "缺少正常记录")
+                      error="normal-record-missing")
 
                 by_value = urllib.parse.urlencode({
                     "file": synthetic_name,
@@ -747,7 +776,7 @@ def main() -> int:
                       status == 200
                       and isinstance(by_value_data, dict)
                       and not by_value_data.get("lines"),
-                      f"status={status}")
+                      status=status)
 
                 collected = []
                 pages = 0
@@ -786,21 +815,21 @@ def main() -> int:
                 page_text = "\n".join(collected)
                 check("服务签发连续页覆盖全部合成记录",
                       len(collected) == len(synthetic_records) and pages >= 2,
-                      f"pages={pages} records={len(collected)}")
+                      pages=pages, records=len(collected))
                 check("服务签发游标均指向完整记录边界",
-                      boundary_ok, f"pages={pages}")
+                      boundary_ok, pages=pages)
                 check("连续页含启动事件脱敏标记",
                       "[REDACTED_BOOTSTRAP_TOKEN]" in page_text,
-                      "连续页缺少脱敏标记")
+                      error="redaction-marker-missing")
                 check("连续页不含合成凭据原值",
                       synthetic_token not in page_text,
-                      "连续页出现合成 token 原值")
+                      error="token-leak")
                 check("连续页不含本轮 token",
                       BOOTSTRAP_TOKEN not in page_text,
-                      "连续页出现本轮 token 原值")
+                      error="token-leak")
                 check("连续页正常记录可读",
                       "synthetic-normal-3" in page_text,
-                      "连续页缺少正常记录")
+                      error="normal-record-missing")
 
                 invalid_cursors = [
                     ("非 base64", "not-base64"),
@@ -825,10 +854,147 @@ def main() -> int:
                         invalid_ok += 1
                     else:
                         check(f"无效游标拒绝：{label}", False,
-                              f"status={status}")
+                              status=status)
                 check("无效游标全部拒绝",
                       invalid_ok == len(invalid_cursors),
-                      f"rejected={invalid_ok}/{len(invalid_cursors)}")
+                      rejected=invalid_ok, total=len(invalid_cursors))
+
+                # 跨文件分页：三份 .jsonl 中中间一份不可读（悬空链接），
+                # 首页只能包含前后两份健康文件；服务签发的下一页游标必须
+                # 指向已通过同一打开/身份判定的健康文件，不能是中间坏文件。
+                cross_marker = f"crossfile-{suffix}"
+                cross_first_name = f"pim-api-cross-a-{suffix}.jsonl"
+                cross_middle_name = f"pim-api-cross-b-{suffix}.jsonl"
+                cross_last_name = f"pim-api-cross-c-{suffix}.jsonl"
+                cross_first_path = pathlib.Path(log_dir) / cross_first_name
+                cross_middle_path = pathlib.Path(log_dir) / cross_middle_name
+                cross_last_path = pathlib.Path(log_dir) / cross_last_name
+                cross_first_records = [
+                    {"@t": "2026-12-02T01:00:00Z", "@l": "Information",
+                     "@m": f"{cross_marker}-first-0"},
+                    {"@t": "2026-12-02T01:00:01Z", "@l": "Information",
+                     "@m": f"{cross_marker}-first-1"},
+                ]
+                cross_last_records = [
+                    {"@t": "2026-12-02T01:01:00Z", "@l": "Information",
+                     "@m": f"{cross_marker}-last-0"},
+                    {"@t": "2026-12-02T01:01:01Z", "@l": "Information",
+                     "@m": f"{cross_marker}-last-1"},
+                ]
+
+                def write_records(path: pathlib.Path, records) -> None:
+                    with path.open("w", encoding="utf-8") as fh:
+                        for record in records:
+                            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+                try:
+                    write_records(cross_first_path, cross_first_records)
+                    write_records(cross_last_path, cross_last_records)
+                    cross_middle_path.symlink_to(
+                        pathlib.Path(log_dir) / "missing-cross-target.jsonl")
+
+                    cross_params = urllib.parse.urlencode({
+                        "limit": 3,
+                        "keyword": cross_marker,
+                    })
+                    cross_page1_status, cross_page1 = call(
+                        "GET", "/api/v1/ops/logs/query?" + cross_params,
+                        ops=True)
+                    cross_page1_data = data_of(cross_page1)
+                    cross_page1_lines = (
+                        cross_page1_data.get("lines")
+                        if isinstance(cross_page1_data, dict) else None)
+                    cross_page1_text = "\n".join(cross_page1_lines or [])
+                    cross_cursor = (
+                        cross_page1_data.get("nextCursor")
+                        if isinstance(cross_page1_data, dict) else None)
+                    cross_cursor_name = ""
+                    cross_cursor_offset = -1
+                    try:
+                        cross_decoded = base64.b64decode(
+                            cross_cursor or "", validate=True).decode("utf-8")
+                        cross_cursor_name, cross_raw_offset = (
+                            cross_decoded.rsplit(":", 1))
+                        cross_cursor_offset = int(cross_raw_offset)
+                    except Exception:
+                        pass
+
+                    check("跨文件首屏跳过不可读中间文件",
+                          cross_page1_status == 200
+                          and len(cross_page1_lines or []) == 3
+                          and f"{cross_marker}-first-0" in cross_page1_text
+                          and f"{cross_marker}-last-0" in cross_page1_text,
+                          status=cross_page1_status,
+                          count=len(cross_page1_lines or []))
+                    check("跨文件首屏游标指向健康尾文件",
+                          cross_cursor_name == cross_last_name
+                          and cross_cursor_offset >= 0,
+                          hasNextCursor=bool(cross_cursor))
+
+                    cross_params2 = urllib.parse.urlencode({
+                        "limit": 3,
+                        "keyword": cross_marker,
+                        "cursor": cross_cursor or "",
+                    })
+                    cross_page2_status, cross_page2 = call(
+                        "GET", "/api/v1/ops/logs/query?" + cross_params2,
+                        ops=True)
+                    cross_page2_data = data_of(cross_page2)
+                    cross_page2_lines = (
+                        cross_page2_data.get("lines")
+                        if isinstance(cross_page2_data, dict) else None)
+                    cross_page2_text = "\n".join(cross_page2_lines or [])
+                    cross_page2_code = (
+                        cross_page2.get("code")
+                        if isinstance(cross_page2, dict) else None)
+                    check("跨文件第二页可续读且无 40002",
+                          cross_page2_status == 200
+                          and cross_page2_code != 40002
+                          and f"{cross_marker}-last-1" in cross_page2_text,
+                          status=cross_page2_status, code=cross_page2_code)
+
+                    cross_collected = (cross_page1_lines or []) + (
+                        cross_page2_lines or [])
+                    check("跨文件连续页无重复无漏行",
+                          len(cross_collected) == 4
+                          and len(set(cross_collected)) == 4
+                          and f"{cross_marker}-last-1" in "\n".join(cross_collected),
+                          records=len(cross_collected))
+
+                    cross_files_status, cross_files = call(
+                        "GET", "/api/v1/ops/logs/files", ops=True)
+                    cross_file_names = [
+                        entry.get("name")
+                        for entry in (data_of(cross_files) or [])
+                        if isinstance(entry, dict)
+                    ] if isinstance(data_of(cross_files), list) else []
+                    check("跨文件坏中间文件被文件列表排除",
+                          cross_files_status == 200
+                          and cross_first_name in cross_file_names
+                          and cross_last_name in cross_file_names
+                          and cross_middle_name not in cross_file_names,
+                          status=cross_files_status,
+                          count=len(cross_file_names))
+
+                    cross_file = {
+                        "firstPageRecords": len(cross_page1_lines or []),
+                        "cursorTargetsHealthyFile": (
+                            cross_cursor_name == cross_last_name
+                            and cross_cursor_offset >= 0),
+                        "secondPageStatus": cross_page2_status,
+                        "secondPageRecords": len(cross_page2_lines or []),
+                        "totalRecords": len(cross_collected),
+                        "uniqueRecords": len(set(cross_collected)),
+                        "middleFileExcluded": (
+                            cross_middle_name not in cross_file_names),
+                    }
+                finally:
+                    for cross_path in (
+                            cross_first_path, cross_middle_path, cross_last_path):
+                        try:
+                            cross_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
 
                 synthetic = {
                     "records": len(synthetic_records),
@@ -837,6 +1003,7 @@ def main() -> int:
                     "redactionMarkerPresent": (
                         "[REDACTED_BOOTSTRAP_TOKEN]" in page_text),
                     "invalidCursorsRejected": invalid_ok,
+                    "crossFile": cross_file,
                 }
             finally:
                 synthetic_path.unlink(missing_ok=True)
@@ -907,7 +1074,9 @@ def main() -> int:
 
 if __name__ == "__main__":
     try:
+        if sys.argv[1:] == ["--self-test"]:
+            sys.exit(safe_output_self_test())
         sys.exit(main())
-    except Exception as exc:
-        print(f"::error::acceptance-aborted code={type(exc).__name__}")
+    except Exception:
+        print("::error::acceptance-aborted code=unexpected")
         sys.exit(2)

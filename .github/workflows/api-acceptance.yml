@@ -879,7 +879,15 @@ jobs:
           ASSET=$(echo "$HTML" | grep -oE '/assets/[^"]+\.js' | head -1 || true)
           if [ -n "$ASSET" ]; then
             CODE=$(curl -sf -o /dev/null -w '%{http_code}' "http://127.0.0.1:4173$ASSET" || echo 000)
-            [ "$CODE" = "200" ] && ok "构建产物可访问（$ASSET）" || bad "构建产物 $ASSET 返回 $CODE"
+            case "$CODE" in
+              [0-9][0-9][0-9]) HTTP_STATUS="$CODE" ;;
+              *) HTTP_STATUS="000" ;;
+            esac
+            if [ "$HTTP_STATUS" = "200" ]; then
+              ok "构建产物可访问"
+            else
+              bad "构建产物不可访问（http_status=$HTTP_STATUS）"
+            fi
           else
             bad "首页里找不到 /assets/*.js 引用"
           fi
@@ -896,7 +904,7 @@ jobs:
           RESP=$(curl -sf -X POST "http://127.0.0.1:$FAKE_AI_PORT/v1/chat/completions" \
             -H 'content-type: application/json' \
             -d '{"model":"fake-text","messages":[{"role":"user","content":"hi"}]}' || true)
-          echo "$RESP" | grep -q 'chat.completion' && ok "模拟上游返回 chat.completion" || bad "模拟上游响应异常：${RESP:0:120}"
+          echo "$RESP" | grep -q 'chat.completion' && ok "模拟上游返回 chat.completion" || bad "模拟上游响应异常（固定分类，不回显正文）"
 
           # 四者共存：API + fake-ai + preview 同时在跑
           pgrep -f 'Pim.Api' >/dev/null && ok "API 进程存活" || bad "API 进程已退出"

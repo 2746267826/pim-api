@@ -447,8 +447,15 @@ public sealed class OpsLogsService
                 else
                 {
                     var idx = filesToScan.IndexOf(filePath);
-                    if (idx + 1 < filesToScan.Count)
-                        nextCursor = EncodeCursor(Path.GetFileName(filesToScan[idx + 1]), 0);
+                    if (idx >= 0)
+                    {
+                        // 游标只能指向已经通过同一打开/身份/可读性判定的文件。
+                        // 预筛路径列表中的下一项可能不可读，不能直接拿来签发游标。
+                        var next = await FindNextReadableQueryFileAsync(
+                            filesToScan, idx, q, from, to, ct);
+                        if (next is { } target)
+                            nextCursor = EncodeCursor(target.FileName, target.Offset);
+                    }
                 }
                 break;
             }
@@ -549,6 +556,44 @@ public sealed class OpsLogsService
         if (!TryOpenVerified(path, out var fs) || fs is null)
             return false;
         using var _ = fs;
+        return await HasMatchingLinesAsync(fs, offset, q, from, to, ct);
+    }
+
+    /// <summary>
+    /// 按文件名顺序寻找下一份已经过真实打开、对象身份和可读性判定、
+    /// 且仍能匹配出记录的文件。只有这样的文件才能作为跨文件游标锚点。
+    /// 不可读、身份不可确认或被替换的候选直接跳过。
+    /// </summary>
+    private async Task<(string FileName, long Offset)?> FindNextReadableQueryFileAsync(
+        List<string> files,
+        int currentIndex,
+        OpsLogsQuery q,
+        DateTimeOffset? from,
+        DateTimeOffset? to,
+        CancellationToken ct)
+    {
+        for (var index = currentIndex + 1; index < files.Count; index++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!TryOpenVerified(files[index], out var fs) || fs is null)
+                continue;
+            using (fs)
+            {
+                if (await HasMatchingLinesAsync(fs, 0, q, from, to, ct))
+                    return (Path.GetFileName(files[index]), 0);
+            }
+        }
+        return null;
+    }
+
+    private static async Task<bool> HasMatchingLinesAsync(
+        FileStream fs,
+        long offset,
+        OpsLogsQuery q,
+        DateTimeOffset? from,
+        DateTimeOffset? to,
+        CancellationToken ct)
+    {
         if (offset < 0 || offset > fs.Length)
             throw new DomainException(40002, "InvalidCursor");
         await EnsureRecordBoundaryAsync(fs, offset, ct);

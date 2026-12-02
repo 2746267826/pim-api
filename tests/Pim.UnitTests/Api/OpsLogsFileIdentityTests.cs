@@ -422,6 +422,170 @@ public sealed class OpsLogsFileIdentityTests : IDisposable
         Assert.Contains("normal", string.Join("\n", tail.Lines));
     }
 
+    [Fact]
+    public async Task CrossFileCursor_SkipsUnreadableMiddleFile_AndContinuesToEnd()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        var logs = Path.Combine(_root, "logs");
+        Directory.CreateDirectory(logs);
+        var privateDirectory = Path.Combine(_root, "private");
+        Directory.CreateDirectory(privateDirectory);
+        var privatePath = Path.Combine(
+            privateDirectory, "pim-api-bootstrap.jsonl");
+        File.WriteAllText(
+            privatePath,
+            "{\"@t\":\"2026-12-02T00:00:00Z\",\"BootstrapToken\":\"private\"}\n");
+
+        var first = Path.Combine(logs, "pim-api-20261201.jsonl");
+        var middle = Path.Combine(logs, "pim-api-20261202.jsonl");
+        var last = Path.Combine(logs, "pim-api-20261203.jsonl");
+        var empty = Path.Combine(logs, "pim-api-20261204.jsonl");
+        var firstRecords = new[]
+        {
+            "{\"@t\":\"2026-12-01T00:00:00Z\",\"@m\":\"first-0\"}",
+            "{\"@t\":\"2026-12-01T00:01:00Z\",\"@m\":\"first-1\"}",
+        };
+        var lastRecords = new[]
+        {
+            "{\"@t\":\"2026-12-03T00:00:00Z\",\"@m\":\"last-0\"}",
+            "{\"@t\":\"2026-12-03T00:01:00Z\",\"@m\":\"last-1\"}",
+        };
+        await File.WriteAllLinesAsync(first, firstRecords);
+        await File.WriteAllLinesAsync(middle, new[]
+        {
+            "{\"@t\":\"2026-12-02T00:00:00Z\",\"@m\":\"middle-hidden\"}",
+        });
+        await File.WriteAllLinesAsync(last, lastRecords);
+        await File.WriteAllTextAsync(empty, string.Empty);
+
+        var middleName = Path.GetFileName(middle);
+        var service = new OpsLogsService(
+            logs,
+            privatePath,
+            stream => Path.GetFileName(stream.Name) == middleName
+                ? FileIdentityResult.Unavailable
+                : FileObjectIdentityReader.TryGet(stream));
+
+        var files = await service.ListFilesAsync(CancellationToken.None);
+        Assert.Contains(files, file => file.Name == Path.GetFileName(first));
+        Assert.Contains(files, file => file.Name == Path.GetFileName(last));
+        Assert.DoesNotContain(files, file => file.Name == middleName);
+
+        var collected = new List<string>();
+        var page1 = await service.QueryAsync(new OpsLogsQuery { Limit = 2 });
+        collected.AddRange(page1.Lines);
+        Assert.Equal(firstRecords, page1.Lines);
+        Assert.NotNull(page1.NextCursor);
+        var (cursorName, cursorOffset) = DecodeCursor(page1.NextCursor!);
+        Assert.Equal(Path.GetFileName(last), cursorName);
+        Assert.Equal(0, cursorOffset);
+
+        var page2 = await service.QueryAsync(new OpsLogsQuery
+        {
+            Limit = 2,
+            Cursor = page1.NextCursor
+        });
+        collected.AddRange(page2.Lines);
+        Assert.Equal(lastRecords, page2.Lines);
+        Assert.Null(page2.NextCursor);
+
+        var text = string.Join("\n", collected);
+        Assert.Equal(4, collected.Count);
+        Assert.Equal(collected.Count, collected.Distinct().Count());
+        Assert.Contains("first-0", text);
+        Assert.Contains("last-1", text);
+        Assert.DoesNotContain("middle-hidden", text);
+
+        // 页满时也允许首屏跨过不可读中间文件；下一页必须从同一判定过的
+        // 健康文件继续，且不重复、不漏行。
+        var page3 = await service.QueryAsync(new OpsLogsQuery { Limit = 3 });
+        Assert.Equal(new[] { firstRecords[0], firstRecords[1], lastRecords[0] }, page3.Lines);
+        Assert.NotNull(page3.NextCursor);
+        var page4 = await service.QueryAsync(new OpsLogsQuery
+        {
+            Limit = 3,
+            Cursor = page3.NextCursor
+        });
+        Assert.Equal(new[] { lastRecords[1] }, page4.Lines);
+        Assert.Null(page4.NextCursor);
+
+        // 空文件是合法文件，但不会作为游标锚点，也不会触发 InvalidCursor。
+        Assert.NotEqual(Path.GetFileName(empty), DecodeCursor(page1.NextCursor!).FileName);
+    }
+
+    [Fact]
+    public async Task Cursor_DeletedOrReplacedFile_FailsClosed_WithoutSkipping()
+    {
+        var logs = Path.Combine(_root, "logs");
+        Directory.CreateDirectory(logs);
+        var first = Path.Combine(logs, "pim-api-20261201.jsonl");
+        var last = Path.Combine(logs, "pim-api-20261203.jsonl");
+        await File.WriteAllLinesAsync(first, new[]
+        {
+            "{\"@t\":\"2026-12-01T00:00:00Z\",\"@m\":\"first-0\"}",
+            "{\"@t\":\"2026-12-01T00:01:00Z\",\"@m\":\"first-1\"}",
+        });
+        await File.WriteAllLinesAsync(last, new[]
+        {
+            "{\"@t\":\"2026-12-03T00:00:00Z\",\"@m\":\"last-0\"}",
+        });
+        var service = new OpsLogsService(logs);
+
+        var page1 = await service.QueryAsync(new OpsLogsQuery { Limit = 1 });
+        Assert.Single(page1.Lines);
+        Assert.NotNull(page1.NextCursor);
+
+        // 文件在翻页间被删除：游标必须失败，而不是跳到下一份文件。
+        File.Delete(first);
+        var deleted = await Assert.ThrowsAsync<DomainException>(
+            () => service.QueryAsync(new OpsLogsQuery
+            {
+                Limit = 1,
+                Cursor = page1.NextCursor
+            }));
+        Assert.Equal(40002, deleted.ErrorCode);
+
+        // 文件被替换成不同内容后，旧偏移不再是记录边界：同样失败。
+        await File.WriteAllLinesAsync(first, new[]
+        {
+            "{\"@t\":\"2026-12-01T00:00:00Z\",\"@m\":\"replaced\"}",
+        });
+        var replaced = await Assert.ThrowsAsync<DomainException>(
+            () => service.QueryAsync(new OpsLogsQuery
+            {
+                Limit = 1,
+                Cursor = page1.NextCursor
+            }));
+        Assert.Equal(40002, replaced.ErrorCode);
+
+        // 篡改成不可读中间文件位置也必须拒绝，不能被“跳过坏文件”逻辑掩盖。
+        var tampered = Convert.ToBase64String(
+            System.Text.Encoding.UTF8.GetBytes(
+                Path.GetFileName(last) + ":1"));
+        var invalid = await Assert.ThrowsAsync<DomainException>(
+            () => service.QueryAsync(new OpsLogsQuery
+            {
+                Limit = 1,
+                Cursor = tampered
+            }));
+        Assert.Equal(40002, invalid.ErrorCode);
+    }
+
+    private static (string FileName, long Offset) DecodeCursor(string cursor)
+    {
+        var decoded = System.Text.Encoding.UTF8.GetString(
+            Convert.FromBase64String(cursor));
+        var separator = decoded.LastIndexOf(':');
+        Assert.True(separator > 0);
+        return (
+            decoded[..separator],
+            long.Parse(
+                decoded[(separator + 1)..],
+                System.Globalization.CultureInfo.InvariantCulture));
+    }
+
     private static void CreateHardLink(string linkPath, string targetPath)
     {
         var startInfo = new ProcessStartInfo("ln")

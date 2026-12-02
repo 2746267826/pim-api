@@ -42,6 +42,9 @@ FORBIDDEN_PATTERNS = [
      "错误信封检查必须 -q，禁止回显完整日志行"),
     (re.compile(r"grep\s+-aE\s+'Bad", re.MULTILINE),
      "错误信封检查必须 -q，禁止回显完整日志行"),
+    (re.compile(r"\$\{RESP"), "冒烟诊断禁止引用上游响应正文"),
+    (re.compile(r'(?:ok|bad)\s+"[^"]*\$(?:ASSET|HTML|FH|CODE)'),
+     "冒烟诊断禁止引用上游/响应变量"),
 ]
 
 
@@ -107,6 +110,10 @@ def validate(text: str) -> list[str]:
         errors.append("workflow_dispatch 未声明 force_scan_mode 输入")
     if not re.search(r"(?m)^          - mixed$", text):
         errors.append("force_scan_mode 缺少 mixed 演练选项")
+    if 'bad "模拟上游响应异常（固定分类，不回显正文）"' not in text:
+        errors.append("冒烟失败未使用固定分类文案")
+    if 'bad "构建产物不可访问（http_status=$HTTP_STATUS）"' not in text:
+        errors.append("构建产物失败诊断未使用固定分类和数字状态")
 
     return errors
 
@@ -151,6 +158,20 @@ def self_test(text: str) -> list[str]:
             "warn on missing artifact",
             text.replace("if-no-files-found: error", "if-no-files-found: warn", 1),
         ),
+        (
+            "upstream response in smoke failure",
+            text.replace(
+                'bad "模拟上游响应异常（固定分类，不回显正文）"',
+                'bad "模拟上游响应异常：${RESP:0:120}"',
+                1),
+        ),
+        (
+            "asset path in smoke success",
+            text.replace(
+                'ok "构建产物可访问"',
+                'ok "构建产物可访问（$ASSET）"',
+                1),
+        ),
     ]
     for label, mutated in mutations:
         if mutated == text:
@@ -183,7 +204,7 @@ def main(argv: list[str]) -> int:
 
     print(f"✅ 上传门禁静态检查通过：{path}（3 个扫描步骤、3 个硬门禁上传、诊断无完整日志行）")
     if selftest:
-        print("✅ 检查器自测通过：6 个变异均被检出")
+        print("✅ 检查器自测通过：8 个变异均被检出")
     return 0
 
 

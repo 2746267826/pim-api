@@ -19,14 +19,20 @@ Q01 / e377：真实 PostgreSQL + 两个 API 进程的首次管理员验收。
 退出码：0 全部通过，1 有断言失败，2 环境缺失。
 """
 
+import contextlib
+import io
 import json
 import os
+import secrets
 import sys
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-from acceptance_output import safe_detail, safe_payload_summary, transport_error
+from acceptance_output import (
+    check as safe_check,
+    transport_error,
+)
 
 BASE_A = os.environ.get("FIRST_ADMIN_BASE_A", "").rstrip("/")
 BASE_B = os.environ.get("FIRST_ADMIN_BASE_B", "").rstrip("/")
@@ -39,18 +45,43 @@ PASSED = 0
 FAILED = 0
 
 
-def check(name: str, ok: bool, detail: str = "") -> bool:
+def check(name: str, ok: bool, detail=None, *, status=None, payload=None, **extra) -> bool:
     global PASSED, FAILED
-    if ok:
-        PASSED += 1
-        print(f"  ✅ {name}")
-    else:
+    result = safe_check(name, ok, detail, status=status, payload=payload, **extra)
+    if not result:
         FAILED += 1
-        print(f"  ❌ {name}")
-        safe = safe_detail(detail)
-        if safe:
-            print(f"       {safe}")
-    return ok
+    else:
+        PASSED += 1
+    return result
+
+
+def safe_output_self_test() -> int:
+    """错型布尔/对象/数组/超长字符串都不得进入失败诊断。"""
+    sentinel = "synthetic-" + secrets.token_hex(16)
+    wrong_values = [
+        "false",
+        "true",
+        {"value": sentinel},
+        [sentinel],
+        sentinel + ("X" * 4096),
+    ]
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        for wrong in wrong_values:
+            check("output-self-test", False,
+                  payload={"needsSetup": wrong, "message": sentinel})
+    rendered = buffer.getvalue()
+    if sentinel in rendered:
+        print("::error::multiprocess self-test: 错型值或正文被回显")
+        return 1
+    if "needsSetup=<invalid>" not in rendered:
+        print("::error::multiprocess self-test: 缺少固定 invalid 标记")
+        return 1
+    if "needsSetup=false" in rendered or "needsSetup=true" in rendered:
+        print("::error::multiprocess self-test: 错型布尔被按文本回显")
+        return 1
+    print("status=clean selfTest=multiprocess-output")
+    return 0
 
 
 def call_full(base: str, method: str, path: str, body=None, token=None, raw_body=None):
@@ -99,12 +130,6 @@ def data_of(payload):
     return payload
 
 
-def brief(payload, limit=180) -> str:
-    """失败详情只保留白名单状态/计数，不截取响应正文。"""
-    summary = safe_payload_summary(payload, limit=8)
-    return summary[:limit]
-
-
 def text_of(payload) -> str:
     """只在内存中做逐值断言，不把结果写进控制台。"""
     if isinstance(payload, (dict, list)):
@@ -125,16 +150,17 @@ def main() -> int:
     for label, base in (("A", BASE_A), ("B", BASE_B)):
         status, body, headers = call_full(base, "GET", "/api/setup/status")
         check(f"进程 {label} setup/status → 200", status == 200,
-              f"status={status} {brief(body)}")
+              status=status, payload=body)
         check(f"进程 {label} 只返回 needsSetup",
               isinstance(body, dict) and set(body.keys()) == {"needsSetup"},
-              brief(body))
+              payload=body)
         check(f"进程 {label} needsSetup=true",
               isinstance(body, dict) and body.get("needsSetup") is True,
-              brief(body))
+              payload=body)
         check(f"进程 {label} 禁止缓存",
               "no-store" in headers.get("cache-control", "").lower(),
-              f"cache-control={headers.get('cache-control')!r}")
+              cacheControlNoStore=(
+                  "no-store" in headers.get("cache-control", "").lower()))
 
     print("\n[B] 重启轮换：旧 token 失效")
     status, stale = call(BASE_A, "POST", "/api/setup/initialize", body={
@@ -143,10 +169,10 @@ def main() -> int:
         "password": PASSWORD,
     })
     stale_body = stale if isinstance(stale, dict) else {}
-    check("旧 token → 400", status == 400, f"status={status} {brief(stale)}")
+    check("旧 token → 400", status == 400, status=status, payload=stale)
     check("旧 token 失败文案统一",
           stale_body.get("code") == 40010 and stale_body.get("message") == "token 或参数无效",
-          brief(stale))
+          payload=stale)
 
     print("\n[C] 双进程并发初始化：只产生一个管理员")
     def initialize(index: int):
@@ -164,11 +190,14 @@ def main() -> int:
         (base, payload) for base, (status, payload) in results if status == 201
     ]
     check("并发 8 次初始化只有 1 次 201", len(created) == 1,
-          f"201={len(created)} statuses={[status for _, (status, _) in results]}")
+          count=len(created),
+          status201Count=sum(1 for _, (status, _) in results if status == 201),
+          status400Count=sum(1 for _, (status, _) in results if status == 400),
+          status404Count=sum(1 for _, (status, _) in results if status == 404))
     for _, (status, payload) in results:
         if status != 201:
             check("落败请求返回 400/404", status in (400, 404),
-                  f"status={status} {brief(payload)}")
+                  status=status, payload=payload)
     if created:
         _, winner = created[0]
         winner_text = json.dumps(winner, ensure_ascii=False)
@@ -195,30 +224,29 @@ def main() -> int:
         status, body, headers = call_full(base, "GET", "/api/setup/status")
         check(f"进程 {label} needsSetup=false",
               status == 200 and isinstance(body, dict) and body.get("needsSetup") is False,
-              f"status={status} {brief(body)}")
+              status=status, payload=body)
         for name, raw_body in closed_bodies:
             status, payload, _ = call_full(
                 base, "POST", "/api/setup/initialize", raw_body=raw_body)
             raw_detail = text_of(payload)
-            detail = brief(payload)
             check(f"进程 {label} 初始化后{name} → 404", status == 404,
-                  f"status={status} {detail}")
+                  status=status, payload=payload)
             check(f"进程 {label} 初始化后{name}不回显凭据",
                   "fixture-token-not-issued" not in raw_detail
                   and "fixture-password-not-issued" not in raw_detail,
-                  detail)
+                  payload=payload)
         status, replay = call(base, "POST", "/api/setup/initialize", body={
             "token": TOKEN_B,
             "username": USERNAME + "-replay",
             "password": PASSWORD,
         })
         check(f"进程 {label} token 重放 → 404", status == 404,
-              f"status={status} {brief(replay)}")
+              status=status, payload=replay)
         status, after_body = call(base, "GET", "/api/setup/status")
         check(f"进程 {label} 关闭尝试后 needsSetup 仍为 false",
               status == 200 and isinstance(after_body, dict)
               and after_body.get("needsSetup") is False,
-              f"status={status} {brief(after_body)}")
+              status=status, payload=after_body)
 
     print("\n[E] 管理员登录与跨进程会话")
     status, login = call(BASE_A, "POST", "/api/v1/auth/login", body={
@@ -227,8 +255,8 @@ def main() -> int:
     })
     login_body = data_of(login)
     access = login_body.get("accessToken") if isinstance(login_body, dict) else None
-    check("初始化管理员登录 → 200", status == 200, f"status={status} {brief(login)}")
-    check("登录返回 accessToken", bool(access), "登录响应未包含 accessToken")
+    check("初始化管理员登录 → 200", status == 200, status=status, payload=login)
+    check("登录返回 accessToken", bool(access), error="missing-access-token")
 
     if access:
         status, me = call(BASE_B, "GET", "/api/v1/auth/me", token=access)
@@ -236,7 +264,7 @@ def main() -> int:
         check("同一 JWT 在共享同库的另一进程可用",
               status == 200 and isinstance(me_body, dict)
               and me_body.get("username") == USERNAME,
-              f"status={status} {brief(me)}")
+              status=status, payload=me)
 
         status, users = call(BASE_A, "GET", "/api/v1/admin/users", token=access)
         user_list = data_of(users)
@@ -245,14 +273,14 @@ def main() -> int:
             admins = [u for u in user_list if u.get("role") == "admin"]
         check("库中只有初始化出的一个管理员",
               status == 200 and len(user_list or []) == 1 and len(admins) == 1,
-              f"status={status} users={brief(user_list)}")
+              status=status, users=len(user_list or []))
 
     status, register = call(BASE_A, "POST", "/api/v1/auth/register", body={
         "username": USERNAME + "-self",
         "email": USERNAME + "-self@example.invalid",
         "password": PASSWORD,
     })
-    check("旧公开注册入口 → 404", status == 404, f"status={status} {brief(register)}")
+    check("旧公开注册入口 → 404", status == 404, status=status, payload=register)
 
     print("\n" + "=" * 68)
     print(f"结果：{PASSED} passed, {FAILED} failed")
@@ -261,7 +289,9 @@ def main() -> int:
 
 if __name__ == "__main__":
     try:
+        if sys.argv[1:] == ["--self-test"]:
+            sys.exit(safe_output_self_test())
         sys.exit(main())
-    except Exception as exc:
-        print(f"::error::multiprocess-aborted code={type(exc).__name__}")
+    except Exception:
+        print("::error::multiprocess-aborted code=unexpected")
         sys.exit(2)
