@@ -172,8 +172,8 @@ describe('useGlobalSearch identity fence', () => {
       await hook.result.current.fetchNextPage()
     })
 
+    await waitFor(() => expect(hook.result.current.isFetchNextPageError).toBe(true))
     expect(hook.result.current.data?.pages).toHaveLength(1)
-    expect(hook.result.current.isFetchNextPageError).toBe(true)
     expect(hook.result.current.data?.pages[0]?.localCache).toBeUndefined()
   })
 })

@@ -3032,14 +3032,17 @@ describe('NativeNotesPage', () => {
       note: { updatedAtMillis?: number }
     }
     packageInput.note.updatedAtMillis = Date.parse('2026-11-20T12:00:00Z')
-    nativeApi.current.mockResolvedValue({
-      ...material,
-      inputJson: JSON.stringify(packageInput),
-      upload: {
-        ...material.upload,
-        lastModifiedAt: '2026-11-20T00:00:00Z',
-      },
-    })
+    nativeApi.version.mockImplementation(async (id: string) => id === versionId
+      ? {
+        ...material,
+        inputJson: JSON.stringify(packageInput),
+        upload: {
+          ...material.upload,
+          lastModifiedAt: '2026-11-20T00:00:00Z',
+        },
+      }
+      : id === conflictVersionId ? conflictMaterial
+        : id === historyVersionId ? historyMaterial : material)
     page(`/native-notes?note=${noteId}`)
 
     expect((await screen.findByLabelText('笔记标题') as HTMLInputElement).value)

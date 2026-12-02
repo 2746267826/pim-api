@@ -1,4 +1,4 @@
-import { STORAGE_KEYS, getString, setString } from './storage'
+import { STORAGE_KEYS, getString, remove, setString } from './storage'
 import { getApiBase } from './apiBase'
 
 export type ClientDiagnosticKind =
@@ -120,18 +120,15 @@ function normalizePath(path: string): string {
 }
 
 function requestKey(path: string): string {
-  const separator = path.indexOf('?')
-  if (separator < 0) return path
-  const base = path.slice(0, separator)
-  const query = path.slice(separator + 1)
-  // FNV-1a over the query string: separates different searches without
-  // persisting the terms themselves.
+  const normalized = normalizePath(path)
+  // FNV-1a over the full request target: separates note ids and searches without
+  // persisting either. The visible path stays the normalized route template.
   let hash = 0x811c9dc5
-  for (let index = 0; index < query.length; index += 1) {
-    hash ^= query.charCodeAt(index)
+  for (let index = 0; index < path.length; index += 1) {
+    hash ^= path.charCodeAt(index)
     hash = Math.imul(hash, 0x01000193)
   }
-  return `${base}#${(hash >>> 0).toString(16).padStart(8, '0')}`
+  return `${normalized}#${(hash >>> 0).toString(16).padStart(8, '0')}`
 }
 
 export function recordClientDiagnosticFailure(input: {
@@ -238,6 +235,10 @@ export function recordClientDiagnosticSuccess(
     code: null,
   })
   writeAll(records)
+}
+
+export function clearClientDiagnostics(): void {
+  remove(clientDiagnosticStorageKey())
 }
 
 export function readClientDiagnostic(id: string): ClientDiagnosticRecord | null {

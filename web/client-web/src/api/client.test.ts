@@ -11,8 +11,12 @@ import {
   setTokens,
 } from './client'
 import { getApiBase, setApiBase } from '@/lib/apiBase'
-import { STORAGE_KEYS, getString, remove, setString } from '@/lib/storage'
-import { listClientDiagnostics, readClientDiagnostic } from '@/lib/client-diagnostics'
+import { STORAGE_KEYS, getString, setString } from '@/lib/storage'
+import {
+  clearClientDiagnostics,
+  listClientDiagnostics,
+  readClientDiagnostic,
+} from '@/lib/client-diagnostics'
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -52,7 +56,7 @@ beforeEach(() => {
   resetRefreshState()
   setApiBase('')
   clearTokens()
-  remove(STORAGE_KEYS.clientDiagnosticLog)
+  clearClientDiagnostics()
 })
 
 afterEach(() => {
