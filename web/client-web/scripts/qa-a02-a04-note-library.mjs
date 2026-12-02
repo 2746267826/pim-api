@@ -641,6 +641,7 @@ async function newContext(token, faults = {}) {
     const pageNo = Number(url.searchParams.get('page') ?? '1')
     const query = url.searchParams.get('q') ?? ''
     report.searchRequests.push({
+      origin: url.origin,
       query,
       page: pageNo,
       scope: url.searchParams.get('scope'),
@@ -2335,6 +2336,9 @@ async function verifyCacheIsolation(token, yiToken) {
       const node = document.querySelector(`a[data-search-result="note|${id}|"]`)
       return node?.textContent?.includes('本机缓存')
     }, noteId, { timeout: 25_000 })
+    // 关闭在线查询时可能已排入一次 5s 轮询及其 2 次 1s 重试；先让其收口，
+    // 再以切换绑定为界，断言之后不得再产生任何搜索请求。
+    await rebound.waitForTimeout(7_500)
     const previousRequests = report.searchRequests.length
     await rebound.evaluate(() => {
       localStorage.setItem('pim.apiBase', 'http://127.0.0.1:9')
@@ -2344,8 +2348,9 @@ async function verifyCacheIsolation(token, yiToken) {
       .waitFor({ state: 'visible', timeout: 25_000 })
     assert.equal(await rebound.locator(`a[data-search-result="note|${noteId}|"]`).count(), 0,
       '切换服务器绑定后不得复用原服务器的本机缓存')
-    assert.equal(report.searchRequests.length, previousRequests,
-      '服务器绑定切换后离线搜索不得请求服务器')
+    const switchedRequests = report.searchRequests.slice(previousRequests)
+    assert.equal(switchedRequests.length, 0,
+      `服务器绑定切换后离线搜索不得请求服务器：${JSON.stringify(switchedRequests)}`)
     await setPageOffline(rebound, false)
   } finally {
     await rebound.context().close()
@@ -2637,7 +2642,8 @@ async function verifyClientDiagnostics(token) {
       record.method === 'GET' && record.path === '/api/v1/search'
       && record.attempts.some((attempt) => attempt.kind === 'parse'))
     assert.ok(parseRecord, '响应解析失败必须写持久诊断')
-    await page.getByText(parseRecord.id, { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
+    await page.getByRole('alert').filter({ hasText: parseRecord.id }).first()
+      .waitFor({ state: 'visible', timeout: 25_000 })
     await page.goto(`${base}/diagnostics/client?id=${encodeURIComponent(parseRecord.id)}`,
       { waitUntil: 'domcontentloaded' })
     await page.reload({ waitUntil: 'domcontentloaded' })
