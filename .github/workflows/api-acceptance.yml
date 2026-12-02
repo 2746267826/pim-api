@@ -965,8 +965,6 @@ jobs:
           sleep 2
           echo "已停止"
 
-      - name: 上传前脱敏与逐值检查
-        id: scan
       - name: A05 工件凭据扫描
         if: always()
         run: |
