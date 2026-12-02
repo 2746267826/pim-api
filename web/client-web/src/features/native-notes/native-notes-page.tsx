@@ -855,6 +855,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                     : '仅显示顶层文件夹与直属笔记'}
                   {sources.data?.pages[0] ? ` · 共 ${sources.data.pages[0].total} 篇` : ''}
                 </p>
+                <p className="mt-0.5 text-[11px] text-text-4">按最后修改时间排列</p>
               </div>
               <div className="flex shrink-0 items-center gap-1">
                 <Button size="sm" variant="ghost" aria-label="新建文件夹"

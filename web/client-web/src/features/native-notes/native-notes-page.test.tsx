@@ -1271,7 +1271,7 @@ describe('NativeNotesPage', () => {
     })
 
     page(`/native-notes?folder=${parentId}`)
-    const childButton = await screen.findByRole('button', { name: /子目录/ })
+    const childButton = await screen.findByRole('button', { name: '子目录' })
     const noteTitle = await screen.findByText('课堂笔记')
     expect(screen.getByText(/实际位置：项目 \/ 子目录/)).toBeTruthy()
     expect(childButton.compareDocumentPosition(noteTitle.closest('article')!) &
@@ -2143,7 +2143,9 @@ describe('NativeNotesPage', () => {
     expect(await screen.findByText('课堂笔记')).toBeTruthy()
     const oldOwner = authState.userId
     const origin = window.location.origin
-    expect(client.getQueryData(['native-notes', oldOwner, origin, 'notes'])).toBeTruthy()
+    expect(client.getQueryData([
+      'native-notes', oldOwner, origin, 'directory', '', false,
+    ])).toBeTruthy()
 
     let releaseOther!: (value: { total: number; offset: number; items: typeof source[] }) => void
     nativeApi.notes.mockReturnValueOnce(new Promise((resolve) => { releaseOther = resolve }))
@@ -2171,7 +2173,9 @@ describe('NativeNotesPage', () => {
       'native-notes',
       authState.userId,
       origin,
-      'notes',
+      'directory',
+      '',
+      false,
     ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记')
 
     setApiBase('https://other-server.synthetic.invalid')
@@ -2181,7 +2185,9 @@ describe('NativeNotesPage', () => {
       'native-notes',
       authState.userId,
       'https://other-server.synthetic.invalid',
-      'notes',
+      'directory',
+      '',
+      false,
     ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记'))
     expect(nativeApi.notes).toHaveBeenCalledTimes(3)
   })
