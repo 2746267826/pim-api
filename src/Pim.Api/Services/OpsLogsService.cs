@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -89,13 +91,18 @@ public sealed class OpsLogsService
             {
                 var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(q.Cursor));
                 var sep = decoded.IndexOf(':');
-                if (sep > 0)
+                if (sep <= 0) throw new DomainException(40002, "InvalidCursor");
+                cursorFile = decoded[..sep];
+                if (!long.TryParse(
+                        decoded[(sep + 1)..],
+                        NumberStyles.None,
+                        CultureInfo.InvariantCulture,
+                        out cursorOffset)
+                    || cursorOffset < 0
+                    || !FileNameRegex.IsMatch(cursorFile))
                 {
-                    cursorFile = decoded[..sep];
-                    long.TryParse(decoded[(sep + 1)..], out cursorOffset);
-                    if (!FileNameRegex.IsMatch(cursorFile)) throw new DomainException(40002, "InvalidCursor");
+                    throw new DomainException(40002, "InvalidCursor");
                 }
-                else throw new DomainException(40002, "InvalidCursor");
             }
             catch (DomainException) { throw; }
             catch { throw new DomainException(40002, "InvalidCursor"); }
@@ -107,7 +114,8 @@ public sealed class OpsLogsService
             var p = Path.Combine(_logDir, q.File);
             if (!File.Exists(p)) throw new DomainException(40401, "LogFileNotFound");
             filesToScan = new() { p };
-            if (cursorFile != null && cursorFile != q.File) cursorOffset = 0;
+            if (cursorFile != null && !string.Equals(cursorFile, q.File, StringComparison.Ordinal))
+                throw new DomainException(40002, "InvalidCursor");
         }
         else
         {
@@ -117,9 +125,16 @@ public sealed class OpsLogsService
             if (cursorFile != null)
             {
                 var idx = filesToScan.FindIndex(f => Path.GetFileName(f) == cursorFile);
-                if (idx >= 0) filesToScan = filesToScan.Skip(idx).ToList();
-                else cursorOffset = 0;
+                if (idx < 0) throw new DomainException(40002, "InvalidCursor");
+                filesToScan = filesToScan.Skip(idx).ToList();
             }
+        }
+
+        if (cursorFile != null)
+        {
+            var cursorPath = Path.Combine(_logDir, cursorFile);
+            if (!File.Exists(cursorPath)) throw new DomainException(40002, "InvalidCursor");
+            await ValidateCursorBoundaryAsync(cursorPath, cursorOffset, ct);
         }
 
         var sw = Stopwatch.StartNew();
@@ -172,26 +187,26 @@ public sealed class OpsLogsService
         var result = new List<string>();
         bool truncated = false;
         long nextOffset;
-        // Use accurate byte tracking via raw file reading
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, true);
-        if (startOffset < 0) startOffset = 0;
-        if (startOffset > fs.Length) startOffset = fs.Length;
+        if (startOffset < 0 || startOffset > fs.Length)
+            throw new DomainException(40002, "InvalidCursor");
+        await EnsureRecordBoundaryAsync(fs, startOffset, ct);
         fs.Seek(startOffset, SeekOrigin.Begin);
 
         long currentOffset = startOffset;
         nextOffset = startOffset;
 
-        // Buffered raw reader state - accurate byte tracking
+        // 逐字节读完整 JSONL 记录（以 \n 结束）；EOF 处没有 \n 的尾部视为
+        // 写日志过程中的半条记录，不匹配、不输出，也不作为游标边界。
         var buffer = new byte[8192];
         int bufLen = 0, bufPos = 0;
         var lineBytes = new List<byte>(1024);
-        long LastLineBytes = 0;
+        long lastLineBytes = 0;
 
-        async Task<string?> ReadLineWrapper()
+        async Task<string?> ReadCompleteLineAsync()
         {
             lineBytes.Clear();
             long consumed = 0;
-            bool nl = false;
             while (true)
             {
                 if (bufPos >= bufLen)
@@ -199,49 +214,42 @@ public sealed class OpsLogsService
                     bufLen = await fs.ReadAsync(buffer, 0, buffer.Length, ct);
                     bufPos = 0;
                     if (bufLen == 0)
-                    {
-                        if (lineBytes.Count == 0) return null;
-                        break;
-                    }
+                        return null;
                 }
                 byte b = buffer[bufPos++];
                 consumed++;
                 if (b == (byte)'\n')
-                {
-                    nl = true;
                     break;
-                }
                 lineBytes.Add(b);
             }
-            if (nl && lineBytes.Count > 0 && lineBytes[lineBytes.Count - 1] == (byte)'\r')
+            if (lineBytes.Count > 0 && lineBytes[lineBytes.Count - 1] == (byte)'\r')
                 lineBytes.RemoveAt(lineBytes.Count - 1);
-            LastLineBytes = consumed;
+            lastLineBytes = consumed;
             return Encoding.UTF8.GetString(lineBytes.ToArray());
         }
 
-        string? line;
-        while ((line = await ReadLineWrapper()) != null)
+        string? rawLine;
+        while ((rawLine = await ReadCompleteLineAsync()) != null)
         {
             ct.ThrowIfCancellationRequested();
             if (sw.Elapsed > MaxDuration) { truncated = true; nextOffset = currentOffset; break; }
 
             long lineStartOffset = currentOffset;
-            long rawBytes = LastLineBytes;
-            // Advance offset for next iteration (will be used if we continue)
-            // But we need to decide nextOffset based on whether line is matched/added or skipped
-            bool matches = MatchesFilters(line, q.Level, q.Keyword, from, to);
-            if (!matches)
+            long rawBytes = lastLineBytes;
+            var line = RedactBootstrapToken(rawLine);
+            if (!MatchesFilters(line, q.Level, q.Keyword, from, to))
             {
                 currentOffset += rawBytes;
                 nextOffset = currentOffset;
                 continue;
             }
 
+            // 预算按脱敏后的输出字节计算，避免脱敏变短/变长影响分页边界。
             var outBytes = Encoding.UTF8.GetByteCount(line) + 1;
             if (bytes + outBytes > MaxBytes) { truncated = true; nextOffset = lineStartOffset; break; }
             if (result.Count + alreadyCollected >= q.Limit) { truncated = false; nextOffset = lineStartOffset; break; }
 
-            result.Add(RedactBootstrapToken(line));
+            result.Add(line);
             bytes += outBytes;
             currentOffset += rawBytes;
             nextOffset = currentOffset;
@@ -256,17 +264,63 @@ public sealed class OpsLogsService
     private async Task<bool> HasMoreLinesAsync(string path, long offset, OpsLogsQuery q, DateTimeOffset? from, DateTimeOffset? to, CancellationToken ct)
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, true);
-        if (offset < 0) offset = 0;
-        if (offset > fs.Length) return false;
+        if (offset < 0 || offset > fs.Length)
+            throw new DomainException(40002, "InvalidCursor");
+        await EnsureRecordBoundaryAsync(fs, offset, ct);
         fs.Seek(offset, SeekOrigin.Begin);
-        // Use same accurate reader for consistency
+        await foreach (var rawLine in ReadCompleteLinesAsync(fs, ct))
+        {
+            var line = RedactBootstrapToken(rawLine);
+            if (MatchesFilters(line, q.Level, q.Keyword, from, to)) return true;
+        }
+        return false;
+    }
+
+    private static async Task EnsureRecordBoundaryAsync(
+        FileStream fs, long offset, CancellationToken ct)
+    {
+        if (offset < 0 || offset > fs.Length)
+            throw new DomainException(40002, "InvalidCursor");
+        if (offset == 0) return;
+
+        var probe = new byte[1];
+        if (offset == fs.Length)
+        {
+            // EOF 只有在最后一条记录以 \n 结束时才是合法边界；
+            // 否则说明尾部还有半条 JSONL 记录。
+            fs.Seek(fs.Length - 1, SeekOrigin.Begin);
+            var read = await fs.ReadAsync(probe.AsMemory(0, 1), ct);
+            if (read != 1 || probe[0] != (byte)'\n')
+                throw new DomainException(40002, "InvalidCursor");
+            return;
+        }
+
+        fs.Seek(offset - 1, SeekOrigin.Begin);
+        var prev = await fs.ReadAsync(probe.AsMemory(0, 1), ct);
+        if (prev != 1 || probe[0] != (byte)'\n')
+            throw new DomainException(40002, "InvalidCursor");
+    }
+
+    private static async Task ValidateCursorBoundaryAsync(
+        string path, long offset, CancellationToken ct)
+    {
+        using var fs = new FileStream(
+            path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, true);
+        await EnsureRecordBoundaryAsync(fs, offset, ct);
+    }
+
+    /// <summary>
+    /// 只产出以 \n 结束的完整记录；EOF 处没有换行的尾部半条记录直接丢弃。
+    /// </summary>
+    private static async IAsyncEnumerable<string> ReadCompleteLinesAsync(
+        FileStream fs, [EnumeratorCancellation] CancellationToken ct)
+    {
         var buffer = new byte[8192];
         int bufLen = 0, bufPos = 0;
         var lineBytes = new List<byte>(1024);
-        async Task<string?> ReadNext()
+        while (true)
         {
             lineBytes.Clear();
-            bool nl = false;
             while (true)
             {
                 if (bufPos >= bufLen)
@@ -274,26 +328,16 @@ public sealed class OpsLogsService
                     bufLen = await fs.ReadAsync(buffer, 0, buffer.Length, ct);
                     bufPos = 0;
                     if (bufLen == 0)
-                    {
-                        if (lineBytes.Count == 0) return null;
-                        break;
-                    }
+                        yield break;
                 }
                 byte b = buffer[bufPos++];
-                if (b == (byte)'\n') { nl = true; break; }
+                if (b == (byte)'\n') break;
                 lineBytes.Add(b);
             }
-            if (nl && lineBytes.Count > 0 && lineBytes[lineBytes.Count - 1] == (byte)'\r')
+            if (lineBytes.Count > 0 && lineBytes[lineBytes.Count - 1] == (byte)'\r')
                 lineBytes.RemoveAt(lineBytes.Count - 1);
-            return Encoding.UTF8.GetString(lineBytes.ToArray());
+            yield return Encoding.UTF8.GetString(lineBytes.ToArray());
         }
-
-        string? line;
-        while ((line = await ReadNext()) != null)
-        {
-            if (MatchesFilters(line, q.Level, q.Keyword, from, to)) return true;
-        }
-        return false;
     }
 
     private static string EncodeCursor(string file, long offset)
@@ -303,16 +347,16 @@ public sealed class OpsLogsService
     {
         var sw = Stopwatch.StartNew();
         var queue = new Queue<string>(lines);
-        using var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
-        string? line;
         bool timedOut = false;
-        while ((line = await reader.ReadLineAsync()) != null)
+        await foreach (var rawLine in ReadCompleteLinesAsync(fs, ct))
         {
             ct.ThrowIfCancellationRequested();
             if (sw.Elapsed > MaxDuration) { timedOut = true; break; }
+            // 匹配与输出都使用脱敏后的文本；原始记录只在本方法内短暂存在。
+            var line = RedactBootstrapToken(rawLine);
             if (!MatchesFilters(line, level, keyword, null, null)) continue;
             if (queue.Count == lines) queue.Dequeue();
-            queue.Enqueue(RedactBootstrapToken(line));
+            queue.Enqueue(line);
         }
 
         var tail = queue.ToList();
@@ -332,9 +376,9 @@ public sealed class OpsLogsService
     }
 
     /// <summary>
-    /// 启动日志里的 bootstrap token 仍保留在服务端可读文件 sink 中，供授权运维从
-    /// 宿主机取用；但 HTTP 日志 API 的 tail/query 回包绝不能回传原值。
-    /// 只处理启动事件行，普通运维日志原样返回。
+    /// 启动令牌已改由独立私有启动日志承载，正常 OpsLogs 文件 sink 不再写入明文；
+    /// 这里保留输出边界脱敏，作为历史文件/轮换残留的纵深防护。
+    /// 匹配和输出都必须使用本方法返回的脱敏文本。
     /// </summary>
     private static string RedactBootstrapToken(string line)
     {

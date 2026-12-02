@@ -18,6 +18,7 @@ using Pim.Api.Tiles;
 using Pim.Core.Caching;
 using Pim.Core.Common;
 using Pim.Core.Today;
+using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Extensions;
 using Pim.Infrastructure.Metrics;
 using Pim.Infrastructure.Operations;
@@ -46,7 +47,8 @@ var fileSizeLimitBytes = LoggingConfig.ResolveFileSizeLimitBytes(
 var rollOnFileSizeLimit = LoggingConfig.ResolveRollOnFileSizeLimit(
     Environment.GetEnvironmentVariable("PIM_LOG_ROLL_ON_FILE_SIZE_LIMIT"), fileSizeLimitBytes);
 var logDirectory = LoggingConfig.ResolveLogDirectory(
-    Environment.GetEnvironmentVariable(LoggingConfig.LogDirectoryEnvironmentVariable));
+    builder.Configuration["Logging:LogDir"]
+    ?? Environment.GetEnvironmentVariable(LoggingConfig.LogDirectoryEnvironmentVariable));
 
 // 日志级别不再硬编码：PIM_LOG_LEVEL > Logging:LogLevel:Default > Information（默认生产可用档），
 // EF 内务类别（ChangeTracking / Database.Command）默认抬到 Warning 且可配置覆盖。
@@ -130,6 +132,35 @@ builder.Services.AddHostedService<Pim.Infrastructure.Metrics.MetricsRefreshServi
 
 // Infrastructure
 builder.Services.AddPimInfrastructure(builder.Configuration);
+
+// Q01 / e377：一次性 bootstrap token 只写独立私有启动日志，不进入 OpsLogsService
+// 可读的 PIM_LOG_DIR 文件 sink。显式路径优先；未显式设置时只有生产环境使用默认路径，
+// 测试/开发环境默认关闭，避免测试宿主把凭据写到宿主机固定目录。
+var bootstrapLogPath = LoggingConfig.ResolveBootstrapLogFilePath(
+    Environment.GetEnvironmentVariable(LoggingConfig.BootstrapLogPathEnvironmentVariable),
+    useDefaultWhenUnset: builder.Environment.IsProduction());
+var logBootstrapToken = builder.Configuration.GetValue(
+    "Auth:Setup:LogBootstrapToken", true) && bootstrapLogPath is not null;
+if (logBootstrapToken
+    && LoggingConfig.IsPathWithinDirectory(bootstrapLogPath!, logDirectory))
+{
+    Log.Fatal(
+        "PIM_BOOTSTRAP_LOG_PATH 不得位于 OpsLogs 可读日志目录 {LogDirectory} 内：{BootstrapLogPath}",
+        logDirectory,
+        bootstrapLogPath);
+    await Log.CloseAndFlushAsync();
+    return 1;
+}
+builder.Services.AddSingleton<IFirstAdminBootstrapStartupLog>(
+    logBootstrapToken
+        ? new FileFirstAdminBootstrapStartupLog(bootstrapLogPath!)
+        : NullFirstAdminBootstrapStartupLog.Instance);
+if (logBootstrapToken)
+{
+    Log.Information(
+        "首次管理员 bootstrap token 将写入私有启动日志：{BootstrapLogPath}",
+        bootstrapLogPath);
+}
 builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(options =>
 {
     // Raised only as a parser ceiling. Every endpoint keeps its own finite RequestSizeLimit,
@@ -458,10 +489,8 @@ catch (Exception ex)
 }
 
 // Q01 / e377：空库首次管理员初始化的一次性 token。
-// 只在启动阶段输出明文，24 小时有效；库非空时不生成，重启且仍为空则轮换并使旧 token 失效。
-// 测试宿主可显式关闭日志（Auth:Setup:LogBootstrapToken=false），避免进程内 token 进入测试输出/工件。
-var logBootstrapToken = builder.Configuration.GetValue(
-    "Auth:Setup:LogBootstrapToken", true);
+// 只在启动阶段写入私有启动日志，24 小时有效；库非空时不生成，重启且仍为空则轮换并使旧 token 失效。
+// 常规 Serilog / OpsLogs 文件 sink 只记录不含 token 的状态行。
 try
 {
     using (var scope = app.Services.CreateScope())
@@ -472,8 +501,8 @@ try
         if (bootstrapToken is not null && logBootstrapToken)
         {
             Log.Warning(
-                "PIM_BOOTSTRAP_TOKEN={BootstrapToken}（一次性，24 小时有效；库仍为空时重启会重新生成，旧 token 立即作废）",
-                bootstrapToken);
+                "首次管理员 bootstrap token 已生成并写入私有启动日志 {BootstrapLogPath}（24 小时有效；库仍为空时重启会重新生成，旧 token 立即作废）。",
+                bootstrapLogPath);
         }
     }
 }

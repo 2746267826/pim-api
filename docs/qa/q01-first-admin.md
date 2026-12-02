@@ -6,8 +6,8 @@
 
 - 代码基线：`origin/master` `222ae27bead4f1758ecd5a32564a0ac1c272906a`。
 - 旧行为：空库时 `POST /api/v1/auth/register` 可匿名建出首个账号并自动成为管理员；库非空后按 `Auth:AllowPublicRegistration` 开关返回 403。
-- 新行为：公开注册端点整体移除；空库启动时生成一次性 bootstrap token 并只写入服务启动日志。Web 打开先读 `GET /api/setup/status`，`needsSetup=true` 时强制进入初始化页，提交 token + 用户名 + 密码后才创建管理员。
-- token 只存 SHA-256，不存明文；24 小时有效、首次成功即作废；空库重启会轮换，旧 token 立即失效。用户行与 token 消费在同一 PostgreSQL advisory lock + 同一事务内提交。
+- 新行为：公开注册端点整体移除；空库启动时生成一次性 bootstrap token，只写入独立的私有启动日志（生产默认 `/data/pim/bootstrap/pim-api-bootstrap.jsonl`，权限 0700/0600），不进入 `PIM_LOG_DIR` 下的常规 Serilog 文件，也不由 `OpsLogsService` 读取。Web 打开先读 `GET /api/setup/status`，`needsSetup=true` 时强制进入初始化页，提交 token + 用户名 + 密码后才创建管理员。
+- 数据库只存 token 的 SHA-256，不存明文；明文只写上述私有启动日志。token 24 小时有效、首次成功即作废；空库重启会轮换，旧 token 立即失效。用户行与 token 消费在同一 PostgreSQL advisory lock + 同一事务内提交。
 
 ## 真实宿主复现步骤
 
@@ -27,6 +27,10 @@ export ASPNETCORE_ENVIRONMENT=Test
 export ASPNETCORE_URLS=http://127.0.0.1:5999
 export Jwt__PrivateKeyPath="$PWD/.q01-jwt.pem"
 export DataProtection__KeysPath="$PWD/.q01-dp"
+# 常规运维日志与私有启动日志必须物理分离；生产部署默认值见 LoggingConfig。
+export PIM_LOG_DIR="$PWD/.q01-logs"
+export PIM_BOOTSTRAP_LOG_PATH="$PWD/.q01-bootstrap/pim-api-bootstrap.jsonl"
+mkdir -p "$PIM_LOG_DIR" "$(dirname "$PIM_BOOTSTRAP_LOG_PATH")"
 openssl genrsa -out "$Jwt__PrivateKeyPath" 2048
 
 dotnet run --project src/Pim.Api --no-launch-profile > /tmp/pim-q01-api.log 2>&1 &
@@ -35,11 +39,11 @@ dotnet run --project src/Pim.Api --no-launch-profile > /tmp/pim-q01-api.log 2>&1
 等 `/health` 返回 200 后，从启动日志提取 token（提取后不要继续把原值写到终端或工件）：
 
 ```bash
-bash scripts/ci/bootstrap-token.sh extract /tmp/pim-q01-api.log /tmp/q01-bootstrap-token
+bash scripts/ci/bootstrap-token.sh extract "$PIM_BOOTSTRAP_LOG_PATH" /tmp/q01-bootstrap-token
 export PIM_BOOTSTRAP_TOKEN="$(cat /tmp/q01-bootstrap-token)"
 ```
 
-`extract` 同时兼容 Serilog Compact JSON（`"BootstrapToken":"…"`）与纯文本 sink，并会立即遮蔽日志中的原值。
+`extract` 同时兼容 Serilog Compact JSON（`"BootstrapToken":"…"`）与纯文本 sink，并会立即遮蔽私有启动日志中的原值。服务启动 stdout 与 `$PIM_LOG_DIR` 下的常规日志都不应出现该 token；验收脚本会逐文件扫描并只输出计数。
 
 ### 2. API 验收
 
@@ -93,7 +97,7 @@ PIM_API_TARGET=http://127.0.0.1:5999 npm run dev
 | 真实 PostgreSQL 上的并发初始化、双实例共享同库、重启轮换 token | `tests/Pim.UnitTests/Api/AuthSessionRaceRealDbTests.cs` |
 | 真实 PostgreSQL + 两个独立 API 进程的并发/重启/登录验收 | `.github/workflows/api-acceptance.yml` 的 `first-admin-real-db` job，脚本 `scripts/ci/first-admin-multiprocess-acceptance.py` |
 | 真实 API + 真 PostgreSQL + 浏览器从空库走到用户管理 | `.github/workflows/api-acceptance.yml` 的 `web-acceptance` job，脚本 `web/client-web/scripts/qa-first-admin.mjs` |
-| bootstrap token 提取、遮蔽、上传前逐值检查 | `scripts/ci/bootstrap-token.sh`；workflow 在上传 `api*.log` / `acceptance.log` 前对 token 与临时密码做 redact + assert-absent |
+| bootstrap token 提取、私有启动日志隔离、上传前逐值检查 | `scripts/ci/bootstrap-token.sh`；workflow 从 `PIM_BOOTSTRAP_LOG_PATH` 提取 token，扫描 `PIM_LOG_DIR` 与启动 stdout 零命中，并在上传 `api*.log` / `acceptance.log` / `ops-logs-evidence.json` 前对 token 与临时密码做 redact + assert-absent；私有启动日志本身不上传 |
 
 ## 本轮证据边界
 

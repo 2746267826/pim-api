@@ -64,6 +64,30 @@ public class LoggingLevelConfigTests
     }
 
     [Fact]
+    public void BootstrapLogPath_DefaultsToProductionPath_AndHonorsExplicitOverride()
+    {
+        Assert.Equal(
+            LoggingConfig.DefaultBootstrapLogFilePath,
+            LoggingConfig.ResolveBootstrapLogFilePath(null, useDefaultWhenUnset: true));
+        Assert.Null(LoggingConfig.ResolveBootstrapLogFilePath("  ", useDefaultWhenUnset: false));
+        Assert.Equal(
+            Path.GetFullPath("/tmp/pim-bootstrap/pim-api-bootstrap.jsonl"),
+            LoggingConfig.ResolveBootstrapLogFilePath(
+                " /tmp/pim-bootstrap/pim-api-bootstrap.jsonl ", useDefaultWhenUnset: false));
+    }
+
+    [Theory]
+    [InlineData("/data/pim/logs/pim-api-20261202.jsonl", "/data/pim/logs", true)]
+    [InlineData("/data/pim/logs", "/data/pim/logs", true)]
+    [InlineData("/data/pim/bootstrap/pim-api-bootstrap.jsonl", "/data/pim/logs", false)]
+    [InlineData("/data/pim/logs-backup/pim-api-20261202.jsonl", "/data/pim/logs", false)]
+    public void PrivateBootstrapLog_IsRejectedInsideOpsLogDirectory(
+        string filePath, string logDirectory, bool expected)
+    {
+        Assert.Equal(expected, LoggingConfig.IsPathWithinDirectory(filePath, logDirectory));
+    }
+
+    [Fact]
     public void ConfiguredDefaultLevel_TakesEffect_WithoutTouchingCode()
     {
         using var stricter = NewLogger(NewCfg(("Logging:LogLevel:Default", "Warning")));

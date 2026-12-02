@@ -30,6 +30,19 @@ public static class LoggingConfig
     public const string LogDirectoryEnvironmentVariable = "PIM_LOG_DIR";
 
     /// <summary>
+    /// 私有启动日志目录（默认在持久数据卷内，不在 OpsLogsService 扫描的日志目录下）。
+    /// 一次性 bootstrap token 只写这里，供授权运维在部署启动阶段读取。
+    /// </summary>
+    public const string DefaultBootstrapLogDirectory = "/data/pim/bootstrap";
+
+    /// <summary>私有启动日志文件路径（默认生产路径；目录权限 0700、文件权限 0600）。</summary>
+    public const string DefaultBootstrapLogFilePath =
+        DefaultBootstrapLogDirectory + "/pim-api-bootstrap.jsonl";
+
+    /// <summary>私有启动日志路径的显式环境变量。</summary>
+    public const string BootstrapLogPathEnvironmentVariable = "PIM_BOOTSTRAP_LOG_PATH";
+
+    /// <summary>
     /// 默认最低日志级别。选 Information 而不是 Debug：Debug 档下框架内务（EF 的实体跟踪 /
     /// 命令流水、Kestrel、路由匹配等）会淹没真错误 —— 维护者在生产抽样 50MB 日志里看到
     /// Debug 69,219 条 / 真错误 0 条，其中 EF 内务约 37,000 条。Information 保留请求、
@@ -133,6 +146,30 @@ public static class LoggingConfig
     /// <summary>解析日志文件路径；文件 sink 与运维日志 API 必须共用同一个目录。</summary>
     public static string ResolveLogFilePath(string? configuredDirectory)
         => Path.Combine(ResolveLogDirectory(configuredDirectory), "pim-api-.jsonl");
+
+    /// <summary>
+    /// 解析私有启动日志路径：显式值优先；未显式设置时只有生产环境使用默认生产路径，
+    /// 测试/开发环境默认关闭，避免测试宿主把一次性凭据写到宿主机固定目录。
+    /// </summary>
+    public static string? ResolveBootstrapLogFilePath(
+        string? configuredPath, bool useDefaultWhenUnset)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredPath))
+            return Path.GetFullPath(configuredPath.Trim());
+        return useDefaultWhenUnset ? DefaultBootstrapLogFilePath : null;
+    }
+
+    /// <summary>判断文件是否位于指定目录内（用于阻止私有启动日志落进 OpsLogs 可读目录）。</summary>
+    public static bool IsPathWithinDirectory(string filePath, string directory)
+    {
+        var fullFile = Path.GetFullPath(filePath);
+        var fullDirectory = Path.GetFullPath(directory);
+        var relative = Path.GetRelativePath(fullDirectory, fullFile);
+        return relative == "."
+            || (!relative.Equals("..", StringComparison.Ordinal)
+                && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+                && !Path.IsPathRooted(relative));
+    }
 
     /// <summary>解析级别名（大小写不敏感）。空值与非法值都不算成功。</summary>
     public static bool TryParseLevel(string? rawValue, out LogEventLevel level)

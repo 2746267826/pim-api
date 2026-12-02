@@ -98,10 +98,11 @@ jobs:
           export DataProtection__KeysPath="$RUNNER_TEMP/dp_keys"
           export PIM_OPS_KEY="$PIM_OPS_KEY"
           export PIM_OPS_RO_CONNECTION="$PIM_TEST_CONN"
-          # 让 Serilog 文件 sink 与运维日志 API 共用 runner 临时目录：
-          # 启动 token 仍可从启动日志提取，但日志 API 回包必须脱敏。
+          # 常规日志 sink 与运维日志 API 共用 runner 临时目录；
+          # 一次性 bootstrap token 只写独立的私有启动日志，不进入该目录。
           export PIM_LOG_DIR="$RUNNER_TEMP/pim-logs"
-          mkdir -p "$PIM_LOG_DIR"
+          export PIM_BOOTSTRAP_LOG_PATH="$RUNNER_TEMP/pim-bootstrap/pim-api-bootstrap.jsonl"
+          mkdir -p "$PIM_LOG_DIR" "$RUNNER_TEMP/pim-bootstrap"
           export ASPNETCORE_ENVIRONMENT=Test
           export ASPNETCORE_URLS=http://127.0.0.1:5999
 
@@ -124,10 +125,24 @@ jobs:
           fi
           echo "API 已就绪（/health 200）"
 
-          # Q01 / e377：token 只从服务启动日志提取一次，立即遮蔽并原地脱敏；
+          # Q01 / e377：token 只从私有启动日志提取一次，立即遮蔽并原地脱敏；
           # 后续步骤通过权限 600 的临时文件读取，不写 GITHUB_ENV、不输出原值。
           bash scripts/ci/bootstrap-token.sh extract \
-            "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/bootstrap-token"
+            "$PIM_BOOTSTRAP_LOG_PATH" "$RUNNER_TEMP/bootstrap-token"
+          echo "✅ 私有启动日志已提取本轮 token（长度已遮蔽）"
+
+          # 私有启动日志与 OpsLogs 可读文件必须物理隔离：
+          # 只输出命中计数，不输出 token 或原始日志内容。
+          API_LOG_LEAKS="$(grep -R -F -l -f "$RUNNER_TEMP/bootstrap-token" "$PIM_LOG_DIR" 2>/dev/null | wc -l || true)"
+          if [ "$API_LOG_LEAKS" != "0" ]; then
+            echo "::error::API 可读日志文件含启动令牌原值"
+            exit 1
+          fi
+          if grep -F -q -f "$RUNNER_TEMP/bootstrap-token" "$RUNNER_TEMP/api.log"; then
+            echo "::error::服务启动 stdout 含启动令牌原值"
+            exit 1
+          fi
+          echo "✅ 私有启动日志可取本轮 token；API 可读日志 0 处、启动 stdout 0 处含原值"
 
           # 本次运行的临时登录密码也只落 600 文件，供验收与上传前逐值检查共用。
           umask 077
@@ -137,6 +152,7 @@ jobs:
       - name: 跑接口验收
         id: acceptance
         run: |
+          export PIM_LOG_DIR="$RUNNER_TEMP/pim-logs"
           export PIM_BOOTSTRAP_TOKEN="$(cat "$RUNNER_TEMP/bootstrap-token")"
           export ACCEPTANCE_PASSWORD="$(cat "$RUNNER_TEMP/acceptance-password")"
           export OPS_EVIDENCE_PATH="$RUNNER_TEMP/ops-logs-evidence.json"
@@ -311,11 +327,16 @@ jobs:
           start_api() {
             local port="$1"
             local log="$2"
+            local log_dir="$3"
+            local bootstrap_log="$4"
+            mkdir -p "$log_dir" "$(dirname "$bootstrap_log")"
             env \
               ConnectionStrings__DefaultConnection="$PROBE_CONN" \
               Jwt__PrivateKeyPath="$RUNNER_TEMP/jwt.pem" \
               DataProtection__KeysPath="$RUNNER_TEMP/dp_keys" \
               DisableHangfire=true \
+              PIM_LOG_DIR="$log_dir" \
+              PIM_BOOTSTRAP_LOG_PATH="$bootstrap_log" \
               ASPNETCORE_ENVIRONMENT=Test \
               ASPNETCORE_URLS="http://127.0.0.1:$port" \
               dotnet run --project src/Pim.Api --no-build --no-restore --no-launch-profile \
@@ -337,14 +358,36 @@ jobs:
             fi
           }
 
-          start_api 5999 "$RUNNER_TEMP/api-a.log"
+          start_api 5999 "$RUNNER_TEMP/api-a.log" \
+            "$RUNNER_TEMP/pim-logs-a" \
+            "$RUNNER_TEMP/pim-bootstrap-a/pim-api-bootstrap.jsonl"
           bash scripts/ci/bootstrap-token.sh extract \
-            "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/bootstrap-token-a"
+            "$RUNNER_TEMP/pim-bootstrap-a/pim-api-bootstrap.jsonl" \
+            "$RUNNER_TEMP/bootstrap-token-a"
 
           # A 已完全启动后 B 才启动：B 启动时的轮换必须是最后一次 token 变更。
-          start_api 5998 "$RUNNER_TEMP/api-b.log"
+          start_api 5998 "$RUNNER_TEMP/api-b.log" \
+            "$RUNNER_TEMP/pim-logs-b" \
+            "$RUNNER_TEMP/pim-bootstrap-b/pim-api-bootstrap.jsonl"
           bash scripts/ci/bootstrap-token.sh extract \
-            "$RUNNER_TEMP/api-b.log" "$RUNNER_TEMP/bootstrap-token-b"
+            "$RUNNER_TEMP/pim-bootstrap-b/pim-api-bootstrap.jsonl" \
+            "$RUNNER_TEMP/bootstrap-token-b"
+
+          for PAIR in A B; do
+            TOKEN_FILE="$RUNNER_TEMP/bootstrap-token-$(echo "$PAIR" | tr 'AB' 'ab')"
+            LOG_DIR="$RUNNER_TEMP/pim-logs-$(echo "$PAIR" | tr 'AB' 'ab')"
+            STDOUT_LOG="$RUNNER_TEMP/api-$(echo "$PAIR" | tr 'AB' 'ab').log"
+            API_LOG_LEAKS="$(grep -R -F -l -f "$TOKEN_FILE" "$LOG_DIR" 2>/dev/null | wc -l || true)"
+            if [ "$API_LOG_LEAKS" != "0" ]; then
+              echo "::error::进程 $PAIR 的 API 可读日志含启动令牌原值"
+              exit 1
+            fi
+            if grep -F -q -f "$TOKEN_FILE" "$STDOUT_LOG"; then
+              echo "::error::进程 $PAIR 的启动 stdout 含启动令牌原值"
+              exit 1
+            fi
+            echo "✅ 进程 $PAIR 私有启动日志可取 token；API 可读日志 0 处、stdout 0 处含原值"
+          done
 
       - name: 双进程并发 / 重启 / 登录验收
         run: |
@@ -389,11 +432,16 @@ jobs:
           start_rate_api() {
             local port="$1"
             local log="$2"
+            local log_dir="$3"
+            local bootstrap_log="$4"
+            mkdir -p "$log_dir" "$(dirname "$bootstrap_log")"
             env \
               ConnectionStrings__DefaultConnection="$RATE_CONN" \
               Jwt__PrivateKeyPath="$RUNNER_TEMP/jwt-rate.pem" \
               DataProtection__KeysPath="$RUNNER_TEMP/dp_keys_rate" \
               DisableHangfire=true \
+              PIM_LOG_DIR="$log_dir" \
+              PIM_BOOTSTRAP_LOG_PATH="$bootstrap_log" \
               Auth__Setup__RateLimit__PermitLimit=6 \
               Auth__Setup__RateLimit__WindowMinutes=15 \
               ASPNETCORE_ENVIRONMENT=Test \
@@ -417,14 +465,36 @@ jobs:
             fi
           }
 
-          start_rate_api 5997 "$RUNNER_TEMP/api-rate-a.log"
+          start_rate_api 5997 "$RUNNER_TEMP/api-rate-a.log" \
+            "$RUNNER_TEMP/pim-logs-rate-a" \
+            "$RUNNER_TEMP/pim-bootstrap-rate-a/pim-api-bootstrap.jsonl"
           bash scripts/ci/bootstrap-token.sh extract \
-            "$RUNNER_TEMP/api-rate-a.log" "$RUNNER_TEMP/bootstrap-token-rate-a"
+            "$RUNNER_TEMP/pim-bootstrap-rate-a/pim-api-bootstrap.jsonl" \
+            "$RUNNER_TEMP/bootstrap-token-rate-a"
 
           # A 就绪后 B 才启动：B 的轮换使 A 日志里的 token 失效。
-          start_rate_api 5996 "$RUNNER_TEMP/api-rate-b.log"
+          start_rate_api 5996 "$RUNNER_TEMP/api-rate-b.log" \
+            "$RUNNER_TEMP/pim-logs-rate-b" \
+            "$RUNNER_TEMP/pim-bootstrap-rate-b/pim-api-bootstrap.jsonl"
           bash scripts/ci/bootstrap-token.sh extract \
-            "$RUNNER_TEMP/api-rate-b.log" "$RUNNER_TEMP/bootstrap-token-rate-b"
+            "$RUNNER_TEMP/pim-bootstrap-rate-b/pim-api-bootstrap.jsonl" \
+            "$RUNNER_TEMP/bootstrap-token-rate-b"
+
+          for PAIR in a b; do
+            TOKEN_FILE="$RUNNER_TEMP/bootstrap-token-rate-$PAIR"
+            LOG_DIR="$RUNNER_TEMP/pim-logs-rate-$PAIR"
+            STDOUT_LOG="$RUNNER_TEMP/api-rate-$PAIR.log"
+            API_LOG_LEAKS="$(grep -R -F -l -f "$TOKEN_FILE" "$LOG_DIR" 2>/dev/null | wc -l || true)"
+            if [ "$API_LOG_LEAKS" != "0" ]; then
+              echo "::error::限流进程 $PAIR 的 API 可读日志含启动令牌原值"
+              exit 1
+            fi
+            if grep -F -q -f "$TOKEN_FILE" "$STDOUT_LOG"; then
+              echo "::error::限流进程 $PAIR 的启动 stdout 含启动令牌原值"
+              exit 1
+            fi
+            echo "✅ 限流进程 $PAIR 私有启动日志可取 token；API 可读日志 0 处、stdout 0 处含原值"
+          done
 
       - name: 空库限流关闭优先级验收
         run: |
@@ -598,6 +668,9 @@ jobs:
           export DataProtection__KeysPath="$RUNNER_TEMP/dp_keys"
           export PIM_OPS_KEY="$PIM_OPS_KEY"
           export PIM_OPS_RO_CONNECTION="$PIM_TEST_CONN"
+          export PIM_LOG_DIR="$RUNNER_TEMP/pim-logs"
+          export PIM_BOOTSTRAP_LOG_PATH="$RUNNER_TEMP/pim-bootstrap/pim-api-bootstrap.jsonl"
+          mkdir -p "$PIM_LOG_DIR" "$RUNNER_TEMP/pim-bootstrap"
           export ASPNETCORE_ENVIRONMENT=Test
           export ASPNETCORE_URLS=http://127.0.0.1:5999
 
@@ -623,9 +696,19 @@ jobs:
           fi
           echo "✅ API 就绪"
 
-          # Q01：启动日志里的 token 只提取到 runner 内存/600 文件，随后立即脱敏。
+          # Q01：token 只写私有启动日志，提取到 runner 内存/600 文件后立即脱敏。
           bash scripts/ci/bootstrap-token.sh extract \
-            "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/bootstrap-token"
+            "$PIM_BOOTSTRAP_LOG_PATH" "$RUNNER_TEMP/bootstrap-token"
+          API_LOG_LEAKS="$(grep -R -F -l -f "$RUNNER_TEMP/bootstrap-token" "$PIM_LOG_DIR" 2>/dev/null | wc -l || true)"
+          if [ "$API_LOG_LEAKS" != "0" ]; then
+            echo "::error::Web 验收 API 可读日志文件含启动令牌原值"
+            exit 1
+          fi
+          if grep -F -q -f "$RUNNER_TEMP/bootstrap-token" "$RUNNER_TEMP/api.log"; then
+            echo "::error::Web 验收服务启动 stdout 含启动令牌原值"
+            exit 1
+          fi
+          echo "✅ 私有启动日志可取本轮 token；API 可读日志 0 处、启动 stdout 0 处含原值"
           umask 077
           printf 'Ci-%s-Tmp!9' "$(openssl rand -hex 8)" > "$RUNNER_TEMP/acceptance-password"
           chmod 600 "$RUNNER_TEMP/acceptance-password"

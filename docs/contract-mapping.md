@@ -39,7 +39,7 @@
 | GET | `/api/setup/status` | 200:`SetupStatusResponse`、500:`StringApiResponse` |
 | POST | `/api/setup/initialize` | 201:`StringApiResponse`、400:`StringApiResponse`、404、429:`StringApiResponse`、500:`StringApiResponse` |
 
-> Q01 / e377：`/api/setup/status` 是唯一公开的用户存在性信息（只回 `needsSetup` 布尔值），且响应带 `Cache-Control: no-store`。初始化只接受服务启动日志中的一次性 bootstrap token；成功后 `/api/setup/initialize` 与原公开注册入口均关闭。
+> Q01 / e377：`/api/setup/status` 是唯一公开的用户存在性信息（只回 `needsSetup` 布尔值），且响应带 `Cache-Control: no-store`。初始化只接受服务端私有启动日志中的一次性 bootstrap token；该日志与 `PIM_LOG_DIR` 的 OpsLogs 可读文件物理隔离。成功后 `/api/setup/initialize` 与原公开注册入口均关闭。
 
 ### src/Pim.Api/Endpoints/AuthEndpoints.cs
 

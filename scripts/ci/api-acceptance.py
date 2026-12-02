@@ -13,16 +13,19 @@ PIM 接口验收 —— 起真 API 后跑真实业务链路断言。
 --------
 ACCEPTANCE_BASE   API 基地址，默认 http://127.0.0.1:5999
 PIM_OPS_KEY       ops 端点密钥（可选；未设置则跳过 ops 断言）
+PIM_LOG_DIR       Serilog / OpsLogs 共用的常规日志目录（必须与服务端一致）
+PIM_BOOTSTRAP_TOKEN 从私有启动日志提取的一次性初始化 token（不上传、不打印）
 
 退出码
 ------
 0 = 全部通过，1 = 有失败，2 = 环境不可用（API 没起来）
 """
 
+import base64
 import json
 import os
+import pathlib
 import sys
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -118,6 +121,24 @@ def data_of(payload):
     if isinstance(payload, dict) and "data" in payload:
         return payload["data"]
     return payload
+
+
+def cursor_is_boundary(path: pathlib.Path, expected_name: str, cursor: str) -> bool:
+    """核验服务签发游标只落在完整 JSONL 记录边界（0 或前一字节为换行）。"""
+    try:
+        decoded = base64.b64decode(cursor, validate=True).decode("utf-8")
+        name, raw_offset = decoded.rsplit(":", 1)
+        offset = int(raw_offset)
+        data = path.read_bytes()
+        if name != expected_name or offset < 0 or offset > len(data):
+            return False
+        if offset == 0:
+            return True
+        if offset == len(data):
+            return data[-1:] == b"\n"
+        return data[offset - 1:offset] == b"\n"
+    except Exception:
+        return False
 
 
 def main() -> int:
@@ -240,7 +261,7 @@ def main() -> int:
         pw_field: pw_value,
     })
     init_text = json.dumps(init, ensure_ascii=False) if isinstance(init, (dict, list)) else str(init)
-    check("带日志 token 初始化 → 201", status == 201, f"status={status} {brief(init)}")
+    check("带日志 token 初始化 → 201", status == 201, f"status={status}")
     check("初始化回包不含 bootstrap token", BOOTSTRAP_TOKEN not in init_text)
     check("初始化回包不含密码", pw_value not in init_text)
 
@@ -393,9 +414,10 @@ def main() -> int:
         check("错误 ops key → 401/403", wrong_status in (401, 403),
               f"status={wrong_status}")
 
-        # Q01 / e377：服务端启动日志必须仍可供授权运维取 token，但日志 API 的
-        # tail/query 回包绝不能携带原值。响应片段只写入证据工件，供上传前逐值复检。
+        # Q01 / e377：启动 token 只写私有启动日志；OpsLogs 可读文件、tail/query
+        # 回包与 stdout 都不得携带原值。证据只记状态/计数/布尔标记，不写原始响应。
         status, files = call("GET", "/api/v1/ops/logs/files", ops=True)
+        file_list_status = status
         file_entries = data_of(files)
         file_names = [
             item.get("name") for item in file_entries
@@ -404,32 +426,52 @@ def main() -> int:
         check("日志文件列表 → 200 且含服务日志",
               status == 200 and bool(file_names), f"status={status} {brief(files)}")
 
-        tail_payload = None
-        tail_text = ""
+        log_dir = os.environ.get("PIM_LOG_DIR", "").strip()
+        api_readable_files = []
+        leaks = 0
+        if log_dir:
+            api_readable_files = sorted(pathlib.Path(log_dir).glob("*.jsonl"))
+            if BOOTSTRAP_TOKEN:
+                for item in api_readable_files:
+                    try:
+                        if BOOTSTRAP_TOKEN.encode("utf-8") in item.read_bytes():
+                            leaks += 1
+                    except OSError:
+                        pass
+                check("API 可读日志文件不含本轮 token",
+                      leaks == 0,
+                      f"files={len(api_readable_files)} leaks={leaks}")
+            else:
+                check("本轮 token 可用于逐值检查", False,
+                      "PIM_BOOTSTRAP_TOKEN 未设置")
+        else:
+            check("PIM_LOG_DIR 可用于日志隔离验收", False, "PIM_LOG_DIR 未设置")
+
         normal_tail_payload = None
         normal_tail_text = ""
+        startup_lines = []
+        startup_tail_payload = None
+        startup_tail_text = ""
+        startup_tail_status = None
+        normal_tail_status = None
+        normal_tail_readable = False
+        startup_query_lines = None
         if file_names:
-            # 文件 sink 可能晚于控制台一瞬；用关键字过滤等待启动事件落盘，不读取原值。
-            for _ in range(40):
-                query = urllib.parse.urlencode({
-                    "file": file_names[0],
-                    "lines": 10,
-                    "keyword": "PIM_BOOTSTRAP_TOKEN",
-                })
-                tail_status, tail_payload = call(
-                    "GET", "/api/v1/ops/logs/tail?" + query, ops=True)
-                tail_text = text_of(tail_payload)
-                if "[REDACTED_BOOTSTRAP_TOKEN]" in tail_text:
-                    break
-                time.sleep(0.25)
-
-            check("tail 可读服务启动日志 → 200", tail_status == 200,
-                  f"status={tail_status} {brief(tail_payload)}")
-            check("tail 启动日志令牌已脱敏",
-                  "[REDACTED_BOOTSTRAP_TOKEN]" in tail_text,
-                  brief(tail_payload))
-            check("tail 不含启动令牌原值", BOOTSTRAP_TOKEN not in tail_text,
-                  "tail 回包出现 bootstrap token 原值")
+            # 真实启动令牌不应进入 OpsLogs 可读日志；该关键字检索应为空。
+            startup_tail_query = urllib.parse.urlencode({
+                "file": file_names[0],
+                "lines": 10,
+                "keyword": "PIM_BOOTSTRAP_TOKEN",
+            })
+            startup_tail_status, startup_tail_payload = call(
+                "GET", "/api/v1/ops/logs/tail?" + startup_tail_query, ops=True)
+            startup_tail_text = text_of(startup_tail_payload)
+            tail_data = data_of(startup_tail_payload)
+            startup_lines = tail_data.get("lines") if isinstance(tail_data, dict) else []
+            check("API 可读 tail 无启动令牌事件",
+                  startup_tail_status == 200
+                  and "PIM_BOOTSTRAP_TOKEN" not in startup_tail_text,
+                  f"status={startup_tail_status} lines={len(startup_lines or [])}")
 
             normal_tail_query = urllib.parse.urlencode({
                 "file": file_names[0],
@@ -438,28 +480,33 @@ def main() -> int:
             normal_tail_status, normal_tail_payload = call(
                 "GET", "/api/v1/ops/logs/tail?" + normal_tail_query, ops=True)
             normal_tail_text = text_of(normal_tail_payload)
+            normal_tail_readable = (
+                normal_tail_status == 200
+                and ("responded" in normal_tail_text
+                     or "日志级别生效" in normal_tail_text))
             check("tail 正常运维日志仍可读",
-                  normal_tail_status == 200
-                  and ("responded" in normal_tail_text
-                       or "日志级别生效" in normal_tail_text),
+                  normal_tail_readable,
                   f"status={normal_tail_status} {brief(normal_tail_payload)}")
             check("tail 正常日志不含令牌",
                   BOOTSTRAP_TOKEN not in normal_tail_text,
                   "正常 tail 回包出现 bootstrap token 原值")
 
-        token_query = urllib.parse.urlencode({
+        startup_query = urllib.parse.urlencode({
             "limit": 500,
             "keyword": "PIM_BOOTSTRAP_TOKEN",
         })
-        status, query_payload = call(
-            "GET", "/api/v1/ops/logs/query?" + token_query, ops=True)
-        query_text = text_of(query_payload)
-        check("query 可检索启动日志 → 200", status == 200,
-              f"status={status} {brief(query_payload)}")
-        check("query 启动日志令牌已脱敏",
-              "[REDACTED_BOOTSTRAP_TOKEN]" in query_text,
-              brief(query_payload))
-        check("query 不含启动令牌原值", BOOTSTRAP_TOKEN not in query_text,
+        startup_status, startup_query_payload = call(
+            "GET", "/api/v1/ops/logs/query?" + startup_query, ops=True)
+        startup_query_text = text_of(startup_query_payload)
+        startup_query_data = data_of(startup_query_payload)
+        startup_query_lines = (
+            startup_query_data.get("lines")
+            if isinstance(startup_query_data, dict) else None)
+        check("API 可读 query 无启动令牌事件",
+              startup_status == 200 and not startup_query_lines,
+              f"status={startup_status} lines={len(startup_query_lines or [])}")
+        check("API 可读 query 不含本轮 token",
+              BOOTSTRAP_TOKEN not in startup_query_text,
               "query 回包出现 bootstrap token 原值")
 
         normal_query = urllib.parse.urlencode({
@@ -469,20 +516,226 @@ def main() -> int:
         })
         status, normal_payload = call(
             "GET", "/api/v1/ops/logs/query?" + normal_query, ops=True)
+        normal_query_status = status
         normal_text = text_of(normal_payload)
+        normal_query_readable = (
+            status == 200 and "responded" in normal_text)
         check("query 正常运维日志仍可读",
-              status == 200 and "responded" in normal_text,
+              normal_query_readable,
               f"status={status} {brief(normal_payload)}")
         check("query 正常日志不含令牌", BOOTSTRAP_TOKEN not in normal_text,
               "正常日志回包出现 bootstrap token 原值")
 
+        synthetic = None
+        if log_dir:
+            # 用合成一次性凭据 + 正常记录覆盖 tail、无游标 query、连续页、
+            # 无效游标和正常日志可读；合成值只用于断言，不写入证据。
+            synthetic_token = "synthetic-" + ("A" * 32)
+            synthetic_name = f"pim-api-synthetic-{suffix}.jsonl"
+            synthetic_path = pathlib.Path(log_dir) / synthetic_name
+            synthetic_records = [
+                {
+                    "@t": f"2026-12-02T00:00:0{i}Z",
+                    "@l": "Information",
+                    "@m": f"synthetic-normal-{i}",
+                }
+                for i in range(5)
+            ]
+            synthetic_records.insert(2, {
+                "@t": "2026-12-02T00:00:02Z",
+                "@l": "Warning",
+                "@mt": "PIM_BOOTSTRAP_TOKEN={BootstrapToken}",
+                "BootstrapToken": synthetic_token,
+                "Service": "pim-api",
+            })
+
+            try:
+                with synthetic_path.open("w", encoding="utf-8") as fh:
+                    for record in synthetic_records:
+                        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+                tail_query = urllib.parse.urlencode({
+                    "file": synthetic_name,
+                    "lines": 10,
+                })
+                status, payload = call(
+                    "GET", "/api/v1/ops/logs/tail?" + tail_query, ops=True)
+                text = text_of(payload)
+                check("合成 tail 可读完整记录 → 200", status == 200,
+                      f"status={status}")
+                check("合成 tail 启动事件已脱敏",
+                      "[REDACTED_BOOTSTRAP_TOKEN]" in text,
+                      "缺少脱敏标记")
+                check("合成 tail 不含合成凭据原值",
+                      synthetic_token not in text,
+                      "tail 回包出现合成 token 原值")
+                check("合成 tail 正常记录可读",
+                      "synthetic-normal-0" in text,
+                      "缺少正常记录")
+
+                query_params = urllib.parse.urlencode({
+                    "file": synthetic_name,
+                    "limit": 10,
+                })
+                status, payload = call(
+                    "GET", "/api/v1/ops/logs/query?" + query_params, ops=True)
+                text = text_of(payload)
+                check("合成 query 无游标可读 → 200", status == 200,
+                      f"status={status}")
+                check("合成 query 启动事件已脱敏",
+                      "[REDACTED_BOOTSTRAP_TOKEN]" in text,
+                      "缺少脱敏标记")
+                check("合成 query 不含合成凭据原值",
+                      synthetic_token not in text,
+                      "query 回包出现合成 token 原值")
+                check("合成 query 不含本轮 token",
+                      BOOTSTRAP_TOKEN not in text,
+                      "query 回包出现本轮 token 原值")
+                check("合成 query 正常记录可读",
+                      "synthetic-normal-0" in text,
+                      "缺少正常记录")
+
+                by_value = urllib.parse.urlencode({
+                    "file": synthetic_name,
+                    "limit": 10,
+                    "keyword": synthetic_token,
+                })
+                status, payload = call(
+                    "GET", "/api/v1/ops/logs/query?" + by_value, ops=True)
+                by_value_data = data_of(payload)
+                check("按合成原值检索不命中",
+                      status == 200
+                      and isinstance(by_value_data, dict)
+                      and not by_value_data.get("lines"),
+                      f"status={status}")
+
+                collected = []
+                pages = 0
+                cursor = None
+                boundary_ok = True
+                while pages < 10:
+                    page_params = {
+                        "file": synthetic_name,
+                        "limit": 2,
+                    }
+                    if cursor:
+                        page_params["cursor"] = cursor
+                    status, payload = call(
+                        "GET",
+                        "/api/v1/ops/logs/query?"
+                        + urllib.parse.urlencode(page_params),
+                        ops=True)
+                    page_data = data_of(payload)
+                    page_lines = (
+                        page_data.get("lines")
+                        if isinstance(page_data, dict) else None)
+                    if status not in (200, 206) or not isinstance(page_lines, list):
+                        break
+                    collected.extend(page_lines)
+                    pages += 1
+                    next_cursor = page_data.get("nextCursor")
+                    if next_cursor:
+                        boundary_ok = (
+                            boundary_ok
+                            and cursor_is_boundary(
+                                synthetic_path, synthetic_name, next_cursor))
+                    if not next_cursor:
+                        break
+                    cursor = next_cursor
+
+                page_text = "\n".join(collected)
+                check("服务签发连续页覆盖全部合成记录",
+                      len(collected) == len(synthetic_records) and pages >= 2,
+                      f"pages={pages} records={len(collected)}")
+                check("服务签发游标均指向完整记录边界",
+                      boundary_ok, f"pages={pages}")
+                check("连续页含启动事件脱敏标记",
+                      "[REDACTED_BOOTSTRAP_TOKEN]" in page_text,
+                      "连续页缺少脱敏标记")
+                check("连续页不含合成凭据原值",
+                      synthetic_token not in page_text,
+                      "连续页出现合成 token 原值")
+                check("连续页不含本轮 token",
+                      BOOTSTRAP_TOKEN not in page_text,
+                      "连续页出现本轮 token 原值")
+                check("连续页正常记录可读",
+                      "synthetic-normal-3" in page_text,
+                      "连续页缺少正常记录")
+
+                invalid_cursors = [
+                    ("非 base64", "not-base64"),
+                    ("记录中间偏移", base64.b64encode(
+                        f"{synthetic_name}:1".encode()).decode()),
+                    ("越过 EOF", base64.b64encode(
+                        f"{synthetic_name}:999999".encode()).decode()),
+                    ("文件不匹配", base64.b64encode(
+                        b"other.jsonl:0").decode()),
+                ]
+                invalid_ok = 0
+                for label, bad_cursor in invalid_cursors:
+                    bad_params = urllib.parse.urlencode({
+                        "file": synthetic_name,
+                        "limit": 2,
+                        "cursor": bad_cursor,
+                    })
+                    status, payload = call(
+                        "GET", "/api/v1/ops/logs/query?" + bad_params, ops=True)
+                    code = payload.get("code") if isinstance(payload, dict) else None
+                    if status == 400 and code == 40002:
+                        invalid_ok += 1
+                    else:
+                        check(f"无效游标拒绝：{label}", False,
+                              f"status={status}")
+                check("无效游标全部拒绝",
+                      invalid_ok == len(invalid_cursors),
+                      f"rejected={invalid_ok}/{len(invalid_cursors)}")
+
+                synthetic = {
+                    "records": len(synthetic_records),
+                    "pages": pages,
+                    "boundaryCursorsValid": boundary_ok,
+                    "redactionMarkerPresent": (
+                        "[REDACTED_BOOTSTRAP_TOKEN]" in page_text),
+                    "invalidCursorsRejected": invalid_ok,
+                }
+            finally:
+                synthetic_path.unlink(missing_ok=True)
+
         if OPS_EVIDENCE_PATH:
             evidence = {
-                "files": files,
-                "tail": tail_payload,
-                "normalTail": normal_tail_payload,
-                "tokenQuery": query_payload,
-                "normalQuery": normal_payload,
+                "fileList": {"status": file_list_status, "count": len(file_names)},
+                "apiReadableFiles": len(api_readable_files),
+                "apiReadableTokenLeaks": leaks,
+                "startupTail": {
+                    "status": startup_tail_status,
+                    "lines": len(startup_lines or []),
+                    "containsStartupEvent": bool(startup_lines),
+                    "containsToken": (
+                        bool(BOOTSTRAP_TOKEN)
+                        and BOOTSTRAP_TOKEN in startup_tail_text),
+                },
+                "startupQuery": {
+                    "status": startup_status,
+                    "lines": len(startup_query_lines or []),
+                    "containsToken": (
+                        bool(BOOTSTRAP_TOKEN)
+                        and BOOTSTRAP_TOKEN in startup_query_text),
+                },
+                "normalTail": {
+                    "status": normal_tail_status,
+                    "readable": normal_tail_readable,
+                    "containsToken": (
+                        bool(BOOTSTRAP_TOKEN)
+                        and BOOTSTRAP_TOKEN in normal_tail_text),
+                },
+                "normalQuery": {
+                    "status": normal_query_status,
+                    "readable": normal_query_readable,
+                    "containsToken": (
+                        bool(BOOTSTRAP_TOKEN)
+                        and BOOTSTRAP_TOKEN in normal_text),
+                },
+                "synthetic": synthetic,
             }
             with open(OPS_EVIDENCE_PATH, "w", encoding="utf-8") as fh:
                 json.dump(evidence, fh, ensure_ascii=False, indent=2)

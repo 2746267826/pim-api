@@ -137,6 +137,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ICurrentUserService, CurrentUserService>();
         services.AddScoped<IAdminUserService, AdminUserService>();
         services.AddScoped<IUserPasswordService, UserPasswordService>();
+        services.AddSingleton<IFirstAdminBootstrapStartupLog, NullFirstAdminBootstrapStartupLog>();
         services.AddScoped<IFirstAdminBootstrapTokenStore, FirstAdminBootstrapTokenStore>();
         services.AddScoped<IFirstAdminSetupService, FirstAdminSetupService>();
 

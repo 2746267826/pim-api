@@ -1,5 +1,6 @@
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Pim.Api.Services;
@@ -135,12 +136,153 @@ public class OpsLogsServiceTests
                 Limit = 10,
                 Keyword = token
             });
+            // 匹配也使用脱敏后的文本：拿原值检索不应命中，更不能回传原值。
             var byValueText = string.Join("\n", byValue.Lines);
-            Assert.Single(byValue.Lines);
-            Assert.Contains("[REDACTED_BOOTSTRAP_TOKEN]", byValueText);
+            Assert.Empty(byValue.Lines);
             Assert.DoesNotContain(token, byValueText);
         }
         finally { Directory.Delete(tempDir, true); }
+    }
+
+    [Fact]
+    public async Task Query_PaginatesCompleteRecords_WithRedactedOutput_AndBoundaryCursors()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "pim-logs-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var token = "synthetic-" + new string('C', 32);
+            var file = Path.Combine(tempDir, "pim-api-20260821.jsonl");
+            var records = new[]
+            {
+                """{"@t":"2026-08-21T00:00:00Z","@l":"Information","@m":"normal-0"}""",
+                """{"@t":"2026-08-21T00:01:00Z","@l":"Information","@m":"normal-1"}""",
+                $$"""{"@t":"2026-08-21T00:02:00Z","@l":"Warning","@mt":"PIM_BOOTSTRAP_TOKEN={BootstrapToken}","BootstrapToken":"{{token}}","Service":"pim-api"}""",
+                """{"@t":"2026-08-21T00:03:00Z","@l":"Information","@m":"normal-3"}""",
+                """{"@t":"2026-08-21T00:04:00Z","@l":"Information","@m":"normal-4"}""",
+                """{"@t":"2026-08-21T00:05:00Z","@l":"Information","@m":"normal-5"}""",
+            };
+            await File.WriteAllLinesAsync(file, records);
+            var svc = new OpsLogsService(tempDir);
+
+            var collected = new List<string>();
+            string? cursor = null;
+            for (var page = 0; page < 10; page++)
+            {
+                var r = await svc.QueryAsync(new OpsLogsQuery
+                {
+                    File = "pim-api-20260821.jsonl",
+                    Limit = 2,
+                    Cursor = cursor
+                });
+                collected.AddRange(r.Lines);
+                if (r.NextCursor is null) break;
+                AssertCursorBoundary(file, r.NextCursor);
+                cursor = r.NextCursor;
+            }
+
+            Assert.Equal(records.Length, collected.Count);
+            Assert.Equal(records.Length, collected.Distinct().Count());
+            var text = string.Join("\n", collected);
+            Assert.Contains("normal-0", text);
+            Assert.Contains("normal-5", text);
+            Assert.Contains("[REDACTED_BOOTSTRAP_TOKEN]", text);
+            Assert.DoesNotContain(token, text);
+        }
+        finally { Directory.Delete(tempDir, true); }
+    }
+
+    [Fact]
+    public async Task Query_IgnoresPartialTrailingRecord_AndRejectsInvalidCursors()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "pim-logs-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var token = "synthetic-" + new string('D', 32);
+            var file = Path.Combine(tempDir, "pim-api-20260821.jsonl");
+            var complete = """{"@t":"2026-08-21T00:00:00Z","@l":"Information","@m":"complete"}""" + "\n";
+            var partial = $$"""{"@t":"2026-08-21T00:01:00Z","@l":"Warning","BootstrapToken":"{{token}}""";
+            await File.WriteAllTextAsync(file, complete + partial);
+            var svc = new OpsLogsService(tempDir);
+            var fileLength = new FileInfo(file).Length;
+
+            var r = await svc.QueryAsync(new OpsLogsQuery
+            {
+                File = "pim-api-20260821.jsonl",
+                Limit = 10
+            });
+            var text = string.Join("\n", r.Lines);
+            Assert.Single(r.Lines);
+            Assert.Contains("complete", text);
+            Assert.DoesNotContain(token, text);
+
+            var invalidCursors = new[]
+            {
+                "not-base64",
+                EncodeCursor("pim-api-20260821.jsonl", 1),
+                EncodeCursor("pim-api-20260821.jsonl", fileLength),
+                EncodeCursor("pim-api-20260821.jsonl", fileLength + 100),
+                EncodeCursor("other.jsonl", 0),
+                Convert.ToBase64String(Encoding.UTF8.GetBytes("pim-api-20260821.jsonl:abc")),
+            };
+            foreach (var invalid in invalidCursors)
+            {
+                var ex = await Assert.ThrowsAsync<DomainException>(() => svc.QueryAsync(new OpsLogsQuery
+                {
+                    File = "pim-api-20260821.jsonl",
+                    Limit = 10,
+                    Cursor = invalid
+                }));
+                Assert.Equal(40002, ex.ErrorCode);
+            }
+        }
+        finally { Directory.Delete(tempDir, true); }
+    }
+
+    [Fact]
+    public async Task Tail_IgnoresPartialTrailingRecord()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "pim-logs-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var token = "synthetic-" + new string('E', 32);
+            var file = Path.Combine(tempDir, "pim-api-20260821.jsonl");
+            await File.WriteAllTextAsync(
+                file,
+                """{"@t":"2026-08-21T00:00:00Z","@m":"normal"}""" + "\n"
+                + $$"""{"@t":"2026-08-21T00:01:00Z","BootstrapToken":"{{token}}""");
+            var svc = new OpsLogsService(tempDir);
+
+            var r = await svc.TailAsync("pim-api-20260821.jsonl", 10, null, null);
+            var text = string.Join("\n", r.Lines);
+            Assert.Single(r.Lines);
+            Assert.Contains("normal", text);
+            Assert.DoesNotContain(token, text);
+        }
+        finally { Directory.Delete(tempDir, true); }
+    }
+
+    private static string EncodeCursor(string file, long offset)
+        => Convert.ToBase64String(Encoding.UTF8.GetBytes($"{file}:{offset}"));
+
+    private static void AssertCursorBoundary(string filePath, string cursor)
+    {
+        var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(cursor));
+        var sep = decoded.LastIndexOf(':');
+        Assert.True(sep > 0);
+        Assert.Equal(Path.GetFileName(filePath), decoded[..sep]);
+        var offset = long.Parse(decoded[(sep + 1)..], System.Globalization.CultureInfo.InvariantCulture);
+        var bytes = File.ReadAllBytes(filePath);
+        Assert.InRange(offset, 0L, (long)bytes.Length);
+        if (offset == 0) return;
+        if (offset == bytes.Length)
+        {
+            Assert.Equal((byte)'\n', bytes[^1]);
+            return;
+        }
+        Assert.Equal((byte)'\n', bytes[offset - 1]);
     }
 
     [Fact]
