@@ -359,6 +359,40 @@ async function routeReceiptFault(page, mode) {
   return versionIds
 }
 
+async function tamperReceiptDigest(page, versionId, digest) {
+  let tamperedCount = 0
+  const handler = async (route) => {
+    const match = new URL(route.request().url()).pathname.match(/\/versions\/([0-9a-f-]{36})\/receipt$/)
+    if (!match || match[1] !== versionId) {
+      await route.continue().catch(() => undefined)
+      return
+    }
+    const response = await route.fetch().catch(() => null)
+    if (!response) return
+    let payload
+    try {
+      payload = await response.json()
+    } catch {
+      await route.continue().catch(() => undefined)
+      return
+    }
+    const forged = { ...(payload?.data ?? payload), inputSha256: digest }
+    const next = payload && typeof payload === 'object' && !Array.isArray(payload) && 'data' in payload
+      ? { ...payload, data: forged }
+      : forged
+    await route.fulfill({ response, json: next }).catch(() => undefined)
+    tamperedCount += 1
+  }
+  await page.route('**/api/v1/native-notes/versions/*/receipt', handler)
+  return {
+    get tamperedCount() {
+      return tamperedCount
+    },
+    stop: () => page.unroute('**/api/v1/native-notes/versions/*/receipt', handler)
+      .catch(() => undefined),
+  }
+}
+
 async function uploadNoteMaterial(token, noteId, baseVersionId, title, body) {
   const versionId = randomUUID()
   const blockId = randomUUID()
@@ -744,6 +778,7 @@ try {
   const inflightBody = `在途普通候选正文 ${suffix}`
   let inflightNoteId = ''
   let inflightCandidateId = ''
+  let inflightFrozenSha = ''
   let inflightDraftRaw = ''
   const inflightPage = await newPage(ownerContext, 'owner-inflight-close')
   await openNotesPage(inflightPage)
@@ -764,6 +799,7 @@ try {
     assert(submissions.length >= 1 && submissions[0].versionId === inflightCandidateId,
       `提交身份=${brief(submissions)}`)
     const frozenSha = JSON.parse(beginBody.manifestJson).inputSha256
+    inflightFrozenSha = frozenSha
     const draft = await readDraft(inflightPage, inflightNoteId)
     assert(draft, '在途时未找到本机草稿')
     assert(draft.candidateVersionId === inflightCandidateId,
@@ -791,32 +827,36 @@ try {
 
   await check('回执摘要错配时重开保留本机候选草稿', async () => {
     const page = await newPage(ownerContext, 'owner-digest-mismatch')
-    let tampered = false
-    await page.route('**/api/v1/native-notes/versions/*/receipt', async (route) => {
-      const match = new URL(route.request().url()).pathname.match(/\/versions\/([0-9a-f-]{36})\/receipt$/)
-      if (!tampered && match) {
-        tampered = true
-        const response = await route.fetch()
-        const payload = await response.json()
-        payload.data = { ...payload.data, inputSha256: '0'.repeat(64) }
-        await route.fulfill({ response, json: payload })
-        return
+    const mismatchedDigest = '0'.repeat(64)
+    const tamper = await tamperReceiptDigest(page, inflightCandidateId, mismatchedDigest)
+    try {
+      const receiptSeen = page.waitForRequest((request) =>
+        new URL(request.url()).pathname.endsWith(`/versions/${inflightCandidateId}/receipt`),
+      { timeout: 45000 })
+      await page.goto(`${WEB_BASE}/native-notes?note=${inflightNoteId}`, { waitUntil: 'domcontentloaded' })
+      await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
+      await receiptSeen
+      // 重开页可能在同一候选上发出多次回执请求。必须让每一次都保持摘要错配，
+      // 否则后到的真实回执会按完整回执规则合法清理草稿，掩盖本次回归。
+      await page.getByText('本机草稿基于旧版本，未自动载入').waitFor({ timeout: 30000 })
+      await page.waitForTimeout(1200)
+      const draft = await readDraft(page, inflightNoteId)
+      assert(draft, '摘要错配后本机草稿被误清')
+      assert(draft.candidateVersionId === inflightCandidateId, '摘要错配后候选身份丢失')
+      assert(draft.candidateInputSha256 === inflightFrozenSha, '摘要错配后冻结摘要被改写')
+      assert(draft.title === inflightTitle, `摘要错配后草稿内容被替换：${draft.title}`)
+      assert(tamper.tamperedCount >= 1, '未注入摘要错配回执')
+      return {
+        candidateVersionId: inflightCandidateId,
+        expectedInputSha256: inflightFrozenSha,
+        tamperedReceipts: tamper.tamperedCount,
+        staleNotice: true,
+        draftKept: true,
       }
-      await route.continue()
-    })
-    const receiptSeen = page.waitForRequest((request) =>
-      new URL(request.url()).pathname.endsWith(`/versions/${inflightCandidateId}/receipt`),
-    { timeout: 45000 })
-    await page.goto(`${WEB_BASE}/native-notes?note=${inflightNoteId}`, { waitUntil: 'domcontentloaded' })
-    await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
-    await receiptSeen
-    await page.waitForTimeout(800)
-    const draft = await readDraft(page, inflightNoteId)
-    assert(draft, '摘要错配后本机草稿被误清')
-    assert(draft.candidateVersionId === inflightCandidateId, '摘要错配后候选身份丢失')
-    assert(draft.candidateInputSha256 !== '0'.repeat(64), '草稿摘要被回执覆盖')
-    await page.close()
-    return { candidateVersionId: inflightCandidateId, draftKept: true }
+    } finally {
+      await tamper.stop()
+      await page.close().catch(() => undefined)
+    }
   })
 
   await check('较新本机草稿与候选身份不符时重开保留用户修改', async () => {
