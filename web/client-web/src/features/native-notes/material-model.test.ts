@@ -58,6 +58,47 @@ function asMaterialVersion(bundle: Awaited<ReturnType<typeof buildMaterialBundle
 }
 
 describe('native note material model', () => {
+  it('carries the trusted note edit clock separately from the upload time', async () => {
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '编辑时钟',
+      noteCreatedAtMillis: 100,
+      noteUpdatedAtMillis: 900,
+      createdAtMillis: 200,
+      blocks: [{ id: '44444444-4444-4444-8444-444444444444', kind: 'markdown', text: '# 时钟' }],
+    })
+    const input = JSON.parse(bundle.inputJson) as {
+      createdAtMillis: number
+      note: { createdAtMillis: number; updatedAtMillis?: number }
+    }
+    expect(input.createdAtMillis).toBe(200)
+    expect(input.note.createdAtMillis).toBe(100)
+    expect(input.note.updatedAtMillis).toBe(900)
+
+    const parsed = parseMaterialVersion(asMaterialVersion(bundle))
+    expect(parsed.createdAtMillis).toBe(100)
+    expect(parsed.updatedAtMillis).toBe(900)
+  })
+
+  it('keeps an unknown edit clock unknown instead of copying the upload time', async () => {
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '旧记录',
+      noteCreatedAtMillis: 100,
+      createdAtMillis: 200,
+      blocks: [{ id: '44444444-4444-4444-8444-444444444444', kind: 'markdown', text: '# 旧' }],
+    })
+    const input = JSON.parse(bundle.inputJson) as { note: { updatedAtMillis?: number } }
+    expect(input.note).not.toHaveProperty('updatedAtMillis')
+    expect(parseMaterialVersion(asMaterialVersion(bundle)).updatedAtMillis).toBeNull()
+  })
+
   it('builds a backend-valid fixed version for markdown and photo blocks', async () => {
     const photo = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])
     const bundle = await buildMaterialBundle({

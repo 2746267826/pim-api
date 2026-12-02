@@ -11,7 +11,8 @@ import {
   setTokens,
 } from './client'
 import { getApiBase, setApiBase } from '@/lib/apiBase'
-import { STORAGE_KEYS, getString, setString } from '@/lib/storage'
+import { STORAGE_KEYS, getString, remove, setString } from '@/lib/storage'
+import { listClientDiagnostics, readClientDiagnostic } from '@/lib/client-diagnostics'
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -51,6 +52,7 @@ beforeEach(() => {
   resetRefreshState()
   setApiBase('')
   clearTokens()
+  remove(STORAGE_KEYS.clientDiagnosticLog)
 })
 
 afterEach(() => {
@@ -58,6 +60,46 @@ afterEach(() => {
 })
 
 describe('apiFetch 基础行为', () => {
+  it('请求超时先写持久诊断，错误信封带同一关联编号', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.stubGlobal('fetch', vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('aborted', 'AbortError'))
+          }, { once: true })
+        })))
+      const request = apiFetch('/api/v1/search?q=secret-token', {}, { timeoutMs: 5 })
+      await vi.advanceTimersByTimeAsync(5)
+      const error = await request.catch((failure) => failure) as ApiError
+
+      expect(error).toBeInstanceOf(ApiError)
+      expect(error.message).toContain('请求超时')
+      expect(error.status).toBe(0)
+      expect(error.correlationId).toMatch(/^web-/)
+      const record = readClientDiagnostic(error.correlationId!)
+      expect(record?.attempts[0]).toMatchObject({ kind: 'timeout', outcome: 'failed' })
+      expect(JSON.stringify(record)).not.toContain('secret-token')
+      expect(JSON.stringify(record)).not.toContain('q=')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('调用方主动取消请求不写失败诊断', async () => {
+    vi.stubGlobal('fetch', vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('aborted', 'AbortError'))
+        }, { once: true })
+      })))
+    const controller = new AbortController()
+    const request = apiFetch('/api/v1/native-notes/current', {}, { signal: controller.signal })
+    controller.abort()
+    await expect(request).rejects.toMatchObject({ name: 'AbortError' })
+    expect(listClientDiagnostics()).toHaveLength(0)
+  })
+
   it('解包 ApiResponse 并返回 data 字段', async () => {
     vi.stubGlobal(
       'fetch',

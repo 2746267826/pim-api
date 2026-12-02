@@ -11,6 +11,11 @@ import { authSessionRevision, markAuthSessionChanged } from '@/lib/auth-session-
 import { detectHostChannel } from '@/lib/host-channel'
 import { getHostSession } from '@/lib/host-session'
 import { STORAGE_KEYS, getString, remove, setString } from '@/lib/storage'
+import {
+  recordClientDiagnosticFailure,
+  recordClientDiagnosticSuccess,
+  type ClientDiagnosticKind,
+} from '@/lib/client-diagnostics'
 import type { ApiResponse } from './types'
 
 export class ApiError extends Error {
@@ -98,6 +103,8 @@ export interface FetchOptions {
   /** 视为"可正常解包业务体"的 HTTP 状态（如 Outlook 写回的 409/412） */
   allowStatuses?: number[]
   signal?: AbortSignal
+  /** 超时中止本请求的毫秒数；0 表示不设客户端超时。 */
+  timeoutMs?: number
   /** Additional session fence for long-lived flows that must not cross owner/server changes. */
   assertActive?: () => void
 }
@@ -321,7 +328,7 @@ function throwRefreshFailure(result: RefreshResult): never {
 
 /* ── 核心请求 ─────────────────────────────────────────────── */
 
-export async function apiFetch<T>(
+async function apiFetchInner<T>(
   path: string,
   init: RawInit = {},
   opts: FetchOptions = {},
@@ -400,6 +407,124 @@ export async function apiFetch<T>(
       gatewayName, correlationId)
   }
   return body as T
+}
+
+function diagnosticKind(error: unknown): ClientDiagnosticKind {
+  if (error instanceof ApiError) {
+    if (/响应不是合法 JSON|HTML 而非 JSON/.test(error.message)) return 'parse'
+    if (error.status === 0) return 'network'
+    return 'http'
+  }
+  if (error instanceof TypeError) return 'network'
+  if (error instanceof Error && /timeout|timed out|abort/i.test(`${error.name} ${error.message}`)) {
+    return 'timeout'
+  }
+  return 'unknown'
+}
+
+function isCallerAbort(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError'
+}
+
+function diagnosticMessage(error: unknown): string {
+  if (error instanceof ApiError) return error.message
+  if (error instanceof TypeError) return '连接中断或未收到服务器响应'
+  if (error instanceof Error) return error.message || '客户端请求失败'
+  return '客户端请求失败'
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
+const BINARY_REQUEST_TIMEOUT_MS = 300_000
+
+function mergeAbortSignals(
+  caller: AbortSignal | undefined,
+  timeout: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  if (!caller) return { signal: timeout, cleanup: () => undefined }
+  if (caller.aborted) return { signal: caller, cleanup: () => undefined }
+  if (timeout.aborted) return { signal: timeout, cleanup: () => undefined }
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  caller.addEventListener('abort', abort, { once: true })
+  timeout.addEventListener('abort', abort, { once: true })
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      caller.removeEventListener('abort', abort)
+      timeout.removeEventListener('abort', abort)
+    },
+  }
+}
+
+export async function apiFetch<T>(
+  path: string,
+  init: RawInit = {},
+  opts: FetchOptions = {},
+): Promise<T> {
+  const method = init.method ?? (init.body !== undefined ? 'POST' : 'GET')
+  // Binary part uploads can legitimately take longer than a JSON request.
+  const timeoutMs = opts.timeoutMs ?? (init.bodyKind === 'binary'
+    ? BINARY_REQUEST_TIMEOUT_MS
+    : DEFAULT_REQUEST_TIMEOUT_MS)
+  const timeoutController = new AbortController()
+  let timedOut = false
+  const timer = timeoutMs > 0
+    ? setTimeout(() => {
+      timedOut = true
+      timeoutController.abort()
+    }, timeoutMs)
+    : null
+  const merged = mergeAbortSignals(opts.signal, timeoutController.signal)
+  try {
+    const result = await apiFetchInner<T>(path, init, { ...opts, signal: merged.signal })
+    recordClientDiagnosticSuccess(method, path)
+    return result
+  } catch (error) {
+    if (timedOut && !opts.signal?.aborted) {
+      const id = recordClientDiagnosticFailure({
+        method,
+        path,
+        kind: 'timeout',
+        message: `请求超过 ${Math.round(timeoutMs / 1000)} 秒仍未完成`,
+      })
+      throw new ApiError(
+        `请求超时：超过 ${Math.round(timeoutMs / 1000)} 秒未收到服务器响应`,
+        -1,
+        0,
+        null,
+        null,
+        id,
+      )
+    }
+    if (isCallerAbort(error)) throw error
+    const kind = diagnosticKind(error)
+    const message = diagnosticMessage(error)
+    const apiError = error instanceof ApiError ? error : null
+    const id = recordClientDiagnosticFailure({
+      method,
+      path,
+      kind,
+      message,
+      status: apiError?.status ?? null,
+      code: apiError?.code ?? null,
+      correlationId: apiError?.correlationId ?? null,
+    })
+    if (apiError?.correlationId) throw apiError
+    if (apiError) {
+      throw new ApiError(
+        apiError.message,
+        apiError.code,
+        apiError.status,
+        apiError.retryAfterMs,
+        apiError.gatewayName,
+        id,
+      )
+    }
+    throw new ApiError(message, -1, 0, null, null, id)
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+    merged.cleanup()
+  }
 }
 
 export function apiGet<T>(path: string, opts?: FetchOptions): Promise<T> {

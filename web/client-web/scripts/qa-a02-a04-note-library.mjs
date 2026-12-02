@@ -67,6 +67,11 @@ const report = {
       reason: '材料识别走真实隔离 API 与回环 fake vision；证明来源身份、卡位和正文保持，'
         + '不等同于真实视觉模型识别质量。',
     },
+    candidateOnlyCompatibleMerge: {
+      status: 'NOT-VERIFIED',
+      reason: '本轮覆盖确认云端（保留当前内容并关闭候选）和候选全文复制；'
+        + '“候选独有兼容改动在采用后进入最终内容”的 Web 入口与跨端契约未在本轮闭合。',
+    },
   },
   steps: [],
   apiLog: [],
@@ -569,6 +574,9 @@ async function newContext(token, faults = {}) {
     viewport: faults.viewport ?? { width: 1440, height: 950 },
     serviceWorkers: 'block',
   })
+  if (faults.clipboard) {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: base })
+  }
   await context.addInitScript(({ access }) => {
     // 账号隔离场景会先写入新令牌，再让本脚本跳过重载时的令牌覆盖。
     if (localStorage.getItem('pim.qaKeepToken') === '1') return
@@ -642,6 +650,39 @@ async function newContext(token, faults = {}) {
       revision: url.searchParams.get('resultSetRevision'),
       at: new Date().toISOString(),
     })
+    if (faults.searchConflict?.holdPageOne
+      && pageNo === 1
+      && !url.searchParams.get('resultSetRevision')) {
+      await new Promise((release) => {
+        faults.searchConflict.releasePageOne = release
+      })
+    }
+    if (faults.searchNetworkFailure?.query === query
+      && faults.searchNetworkFailure.remaining > 0) {
+      faults.searchNetworkFailure.remaining -= 1
+      faults.searchNetworkFailure.hits.push({
+        at: new Date().toISOString(),
+        page: pageNo,
+        url: route.request().url(),
+      })
+      await route.abort('failed')
+      return
+    }
+    if (faults.searchParseFailure?.query === query
+      && faults.searchParseFailure.remaining > 0) {
+      faults.searchParseFailure.remaining -= 1
+      faults.searchParseFailure.hits.push({
+        at: new Date().toISOString(),
+        page: pageNo,
+        url: route.request().url(),
+      })
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: '{"code":0,"message":"ok","data":',
+      })
+      return
+    }
     if (faults.failPageTwo?.enabled && pageNo === 2) {
       faults.failPageTwo.hits += 1
       const body = {
@@ -696,6 +737,12 @@ async function newContext(token, faults = {}) {
     if (searchConflict && networkError?.[1] === '409' && url.startsWith(`${base}/api/v1/search?`)
       && new URL(url).searchParams.get('q') === searchConflict.query) {
       searchConflict.consoleFailures.push({ url, text: message.text() })
+      return
+    }
+    const searchNetworkFailure = faults.searchNetworkFailure
+    if (searchNetworkFailure && /net::ERR_FAILED|Failed to fetch/i.test(message.text())
+      && (url === '' || url.startsWith(`${base}/api/v1/search?`))) {
+      searchNetworkFailure.consoleFailures.push({ url, text: message.text() })
       return
     }
     const resolveConflict = faults.resolveConflict
@@ -1316,7 +1363,12 @@ async function verifyTranscriptLocation(page, token) {
 
 async function verifySearchRecovery(token, notes) {
   const query = '分页词'
-  const searchConflict = { query, consoleFailures: [] }
+  const searchConflict = {
+    query,
+    consoleFailures: [],
+    holdPageOne: false,
+    releasePageOne: null,
+  }
   const page = await newContext(token, { searchConflict })
   const params = new URLSearchParams({ q: query, scope: 'note', sort: 'recent_created', match: 'any' })
   const more = page.getByRole('button', { name: '加载更多搜索结果', exact: true })
@@ -1340,11 +1392,22 @@ async function verifySearchRecovery(token, notes) {
 
     const noteId = randomUUID()
     const saved = utc(2026, 11, 28)
-    const versionId = await uploadNote(token, {
-      noteId, title: '甲·搜索页间新增', body: '分页词 在首页返回之后加入。',
-      createdAtMillis: saved, updatedAtMillis: saved, rootMillis: saved, revision: 1,
-    })
-    const rejected = await searchPageResponse(page, query, 2, () => more.click())
+    // 轮询开启后，首页自动刷新可能抢在「加载更多」前换掉 revision。
+    // 在本段仅暂停自动首页刷新，真实页间写入和 409 仍走服务端。
+    searchConflict.holdPageOne = true
+    let versionId
+    let rejected
+    try {
+      versionId = await uploadNote(token, {
+        noteId, title: '甲·搜索页间新增', body: '分页词 在首页返回之后加入。',
+        createdAtMillis: saved, updatedAtMillis: saved, rootMillis: saved, revision: 1,
+      })
+      rejected = await searchPageResponse(page, query, 2, () => more.click())
+    } finally {
+      searchConflict.holdPageOne = false
+      searchConflict.releasePageOne?.()
+      searchConflict.releasePageOne = null
+    }
     failedUrl = rejected.url()
     assert.equal(requestedRevision(rejected), before.resultSetRevision)
     assert.equal(rejected.status(), 409)
@@ -1945,6 +2008,14 @@ async function verifyOfflineAndPending(token) {
       `离线缓存应含已读取正文：${JSON.stringify(cachedTarget)}`)
     assert.ok(cachedTarget?.summary?.includes(terms.summary),
       `离线缓存应含已取得总结：${JSON.stringify(cachedTarget)}`)
+    assert.equal(parsedCache.schemaVersion, 2, '离线缓存应升级为分离三时钟的结构')
+    assert.equal(cachedTarget.createdAt, new Date(created).toISOString(),
+      '离线缓存必须保留服务端创建时间')
+    assert.equal(cachedTarget.updatedAt, new Date(created).toISOString(),
+      '离线缓存必须保留云端可信编辑时间')
+    assert.ok(cachedTarget.uploadedAt, '离线缓存必须单独保留上传时间')
+    assert.notEqual(cachedTarget.uploadedAt, cachedTarget.updatedAt,
+      '上传时间不得被当作编辑时间')
 
     const online = await searchResponseMatching(
       page,
@@ -1975,6 +2046,11 @@ async function verifyOfflineAndPending(token) {
       serverBinding: parsedCache.serverBinding,
       targetBodyCached: true,
       targetSummaryCached: true,
+      clocks: {
+        createdAt: cachedTarget.createdAt,
+        updatedAt: cachedTarget.updatedAt,
+        uploadedAt: cachedTarget.uploadedAt,
+      },
     }
 
     await page.getByLabel('全局搜索关键词').fill(terms.summary)
@@ -2104,6 +2180,25 @@ async function verifyOfflineAndPending(token) {
     await page.getByRole('button', { name: '保存笔记', exact: true }).first().click()
     await page.getByText(/固定材料版本已保存|笔记已保存到服务器/)
       .waitFor({ timeout: 90_000 })
+    const savedCurrent = await api('GET', `/api/v1/native-notes/${noteId}/current`, { token })
+    assert.equal(savedCurrent.status, 200, '保存后应能读回当前版本')
+    const savedNote = JSON.parse(dataOf(savedCurrent.body).inputJson).note
+    assert.ok(Number.isSafeInteger(savedNote.updatedAtMillis),
+      `保存包必须携带可信编辑时钟：${JSON.stringify(savedNote)?.slice(0, 200)}`)
+    const savedCache = await page.evaluate((id) => {
+      const entry = Object.entries(localStorage).find(([key, value]) =>
+        key.startsWith('pim.nativeNoteSearchCache.v1') && value.includes(id))
+      if (!entry) return null
+      return JSON.parse(entry[1]).notes.find((note) => note.noteId === id) ?? null
+    }, noteId)
+    assert.ok(savedCache, '保存后应保留本机离线缓存')
+    assert.equal(savedCache.createdAt, new Date(created).toISOString(),
+      '保存后创建时间不得被保存时钟覆盖')
+    assert.equal(savedCache.updatedAt, new Date(savedNote.updatedAtMillis).toISOString(),
+      '保存后编辑时间必须取本次保存时刻')
+    assert.ok(savedCache.uploadedAt, '保存后仍须单独保留上传时间')
+    assert.notEqual(savedCache.updatedAt, savedCache.uploadedAt,
+      '保存后也不得用上传时间冒充编辑时间')
     await searchResponseMatching(
       page,
       { query: terms.next, noteFields: null },
@@ -2147,6 +2242,12 @@ async function verifyOfflineAndPending(token) {
       pendingMarked,
       syncedText,
       syncedOffline: syncedOffline.slice(0, 300),
+      savedClocks: {
+        createdAt: savedCache.createdAt,
+        updatedAt: savedCache.updatedAt,
+        uploadedAt: savedCache.uploadedAt,
+        savedAtMillis: savedNote.updatedAtMillis,
+      },
     }
     return report.offlinePending
   } finally {
@@ -2460,6 +2561,426 @@ async function verifyReadingContinuity(token) {
     return report.readingContinuity
   } finally {
     await page.context().close()
+  }
+}
+
+async function verifyClientDiagnostics(token) {
+  const term = `诊断词${tag}`
+  const parseTerm = `解析失败词${tag}`
+  const noteId = randomUUID()
+  const saved = utc(2026, 11, 27)
+  const versionId = await uploadNote(token, {
+    noteId,
+    title: `甲·客户端诊断 ${tag}`,
+    body: `云端正文包含 ${term}。`,
+    createdAtMillis: saved,
+    updatedAtMillis: saved,
+    rootMillis: saved,
+    revision: 1,
+  })
+  const faults = {
+    searchNetworkFailure: { query: term, remaining: 1, hits: [], consoleFailures: [] },
+    searchParseFailure: { query: parseTerm, remaining: 10, hits: [], consoleFailures: [] },
+  }
+  const page = await newContext(token, faults)
+  const readDiagnostics = () => page.evaluate(() =>
+    JSON.parse(localStorage.getItem('pim.clientDiagnostics.v1') ?? '[]'))
+  try {
+    await page.goto(`${base}/native-notes?note=${noteId}`, { waitUntil: 'domcontentloaded' })
+    await page.waitForFunction(({ id, body }) => Object.entries(localStorage).some(([key, value]) =>
+      key.startsWith('pim.nativeNoteSearchCache.v1') && value.includes(id) && value.includes(body)),
+    { id: noteId, body: term }, { timeout: 25_000 })
+
+    await page.goto(`${base}/search?q=${encodeURIComponent(term)}&scope=note`,
+      { waitUntil: 'domcontentloaded' })
+    await page.getByText('云端请求失败，已显示本机缓存', { exact: false })
+      .waitFor({ state: 'visible', timeout: 25_000 })
+    const networkRecord = (await readDiagnostics()).find((record) =>
+      record.method === 'GET' && record.path === '/api/v1/search'
+      && record.attempts.some((attempt) => attempt.kind === 'network'))
+    assert.ok(networkRecord, '网络失败必须先写持久诊断再回退本机缓存')
+    assert.match(networkRecord.id, /^web-/)
+    assert.equal(networkRecord.attempts[0].outcome, 'failed')
+    assert.equal(faults.searchNetworkFailure.hits.length, 1)
+    await page.getByText(networkRecord.id, { exact: true }).waitFor({ state: 'visible' })
+    const diagnosticHref = await page.getByRole('link', { name: '查看诊断' }).first().getAttribute('href')
+    assert.ok(diagnosticHref?.includes(encodeURIComponent(networkRecord.id)),
+      `错误 UI 应提供按关联编号回查的入口：${diagnosticHref}`)
+
+    await page.goto(`${base}${diagnosticHref}`, { waitUntil: 'domcontentloaded' })
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.getByText(networkRecord.id, { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
+    assert.ok((await page.locator('body').innerText()).includes('GET /api/v1/search'),
+      '刷新后仍应按关联编号回查方法与路径')
+
+    await page.goto(`${base}/search?q=${encodeURIComponent(term)}&scope=note`,
+      { waitUntil: 'domcontentloaded' })
+    await page.waitForFunction((id) => {
+      const node = document.querySelector(`a[data-search-result="note|${id}|"]`)
+      return node?.textContent?.includes('服务器')
+    }, noteId, { timeout: 25_000 })
+    await page.goto(`${base}/diagnostics/client?id=${encodeURIComponent(networkRecord.id)}`,
+      { waitUntil: 'domcontentloaded' })
+    await page.getByText('已恢复', { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
+    const resolvedRecord = await readDiagnostics().then((records) =>
+      records.find((record) => record.id === networkRecord.id))
+    assert.equal(resolvedRecord?.attempts[0].outcome, 'failed', '首次失败必须保留')
+    assert.ok(resolvedRecord?.attempts.some((attempt) => attempt.outcome === 'succeeded'),
+      '重试成功后应记录最终结果')
+
+    await page.goto(`${base}/search?q=${encodeURIComponent(parseTerm)}&scope=note`,
+      { waitUntil: 'domcontentloaded' })
+    await page.getByText(/响应不是合法 JSON/).waitFor({ state: 'visible', timeout: 40_000 })
+    const parseRecord = (await readDiagnostics()).find((record) =>
+      record.method === 'GET' && record.path === '/api/v1/search'
+      && record.attempts.some((attempt) => attempt.kind === 'parse'))
+    assert.ok(parseRecord, '响应解析失败必须写持久诊断')
+    await page.getByText(parseRecord.id, { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
+    await page.goto(`${base}/diagnostics/client?id=${encodeURIComponent(parseRecord.id)}`,
+      { waitUntil: 'domcontentloaded' })
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.getByText(parseRecord.id, { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
+    assert.ok((await page.locator('body').innerText()).includes('parse'),
+      '诊断页应显示解析失败类型')
+
+    report.clientDiagnostics = {
+      noteId,
+      versionId,
+      network: {
+        id: networkRecord.id,
+        firstFailure: networkRecord.attempts[0],
+        resolvedAttempts: resolvedRecord.attempts.map((attempt) => attempt.outcome),
+        injectedHits: faults.searchNetworkFailure.hits.length,
+        href: diagnosticHref,
+      },
+      parse: {
+        id: parseRecord.id,
+        attempts: parseRecord.attempts.length,
+        injectedHits: faults.searchParseFailure.hits.length,
+      },
+      timeoutCoverage: '模块测试覆盖 apiFetch 超时；浏览器不额外等待 60 秒',
+    }
+    return report.clientDiagnostics
+  } finally {
+    await page.context().close()
+    for (const failure of faults.searchNetworkFailure.consoleFailures) {
+      if (failure.url && !failure.url.startsWith(`${base}/api/v1/search`)) {
+        report.consoleErrors.push(failure.text)
+      }
+    }
+  }
+}
+
+async function verifyOfflineEditClocks(token) {
+  const term = `离线时钟词${tag}`
+  const fixtures = [
+    {
+      key: 'unknown',
+      noteId: randomUUID(),
+      title: `甲·离线时钟未知 ${tag}`,
+      createdAt: utc(2026, 11, 14),
+      rootAt: utc(2026, 11, 30),
+      body: `${term} 未知编辑。`,
+    },
+    {
+      key: 'editedTen',
+      noteId: randomUUID(),
+      title: `甲·离线时钟十日 ${tag}`,
+      createdAt: utc(2026, 11, 1),
+      updatedAt: utc(2026, 11, 10),
+      rootAt: utc(2026, 11, 11),
+      body: `${term} 十日编辑，十一日上传。`,
+    },
+    {
+      key: 'editedThree',
+      noteId: randomUUID(),
+      title: `甲·离线时钟三日 ${tag}`,
+      createdAt: utc(2026, 10, 1),
+      updatedAt: utc(2026, 11, 3),
+      rootAt: utc(2026, 11, 20),
+      body: `${term} 三日编辑，二十日补传。`,
+    },
+  ]
+  for (const fixture of fixtures) {
+    fixture.versionId = await uploadNote(token, {
+      noteId: fixture.noteId,
+      title: fixture.title,
+      body: fixture.body,
+      createdAtMillis: fixture.createdAt,
+      ...(fixture.updatedAt === undefined ? {} : { updatedAtMillis: fixture.updatedAt }),
+      rootMillis: fixture.rootAt,
+      revision: 1,
+    })
+  }
+  const expectedOrder = fixtures.map((fixture) => fixture.noteId)
+  const online = await api(
+    'GET',
+    `/api/v1/search?q=${encodeURIComponent(term)}&scope=note&sort=recent_edited&page=1&pageSize=20`,
+    { token },
+  )
+  assert.equal(online.status, 200, '在线排序搜索失败')
+  const onlineItems = dataOf(online.body)?.items ?? []
+  assert.deepEqual(onlineItems.map((item) => item.id), expectedOrder,
+    '在线最近编辑应按 11-14 未知编辑、11-10 编辑、11-03 编辑排序')
+  assert.equal(onlineItems.find((item) => item.id === fixtures[0].noteId)?.updatedAt ?? null, null,
+    '在线未知编辑时间必须保持空，不能用上传时间填补')
+
+  const page = await newContext(token)
+  try {
+    for (const fixture of fixtures) {
+      await page.goto(`${base}/native-notes?note=${fixture.noteId}`,
+        { waitUntil: 'domcontentloaded' })
+      await page.getByLabel('正文块 1').waitFor({ state: 'visible', timeout: 25_000 })
+      await page.waitForFunction(({ id, term: query }) => Object.entries(localStorage).some(([key, value]) =>
+        key.startsWith('pim.nativeNoteSearchCache.v1')
+        && value.includes(id) && value.includes(query)),
+      { id: fixture.noteId, term }, { timeout: 25_000 })
+    }
+    const cached = await page.evaluate((ids) => {
+      const notes = []
+      for (const [key, value] of Object.entries(localStorage)) {
+        if (!key.startsWith('pim.nativeNoteSearchCache.v1')) continue
+        let parsed
+        try {
+          parsed = JSON.parse(value)
+        } catch {
+          continue
+        }
+        for (const note of parsed.notes ?? []) {
+          if (ids.includes(note.noteId)) notes.push({ note, schemaVersion: parsed.schemaVersion })
+        }
+      }
+      return notes
+    }, expectedOrder)
+    const byId = new Map(cached.map(({ note, schemaVersion }) => [note.noteId, { note, schemaVersion }]))
+    for (const fixture of fixtures) {
+      const entry = byId.get(fixture.noteId)
+      assert.ok(entry, `离线缓存缺少 ${fixture.key}`)
+      assert.equal(entry.schemaVersion, 2, '离线缓存必须使用三时钟结构')
+      assert.equal(entry.note.createdAt, new Date(fixture.createdAt).toISOString(),
+        `${fixture.key} 创建时间不符`)
+      assert.equal(entry.note.updatedAt,
+        fixture.updatedAt === undefined ? null : new Date(fixture.updatedAt).toISOString(),
+        `${fixture.key} 编辑时间不符`)
+      assert.ok(entry.note.uploadedAt, `${fixture.key} 上传时间必须单独保留`)
+      if (entry.note.updatedAt) {
+        assert.notEqual(entry.note.uploadedAt, entry.note.updatedAt,
+          `${fixture.key} 不得用上传时间冒充编辑时间`)
+      }
+    }
+
+    await setPageOffline(page, true)
+    await page.goto(`${base}/search?q=${encodeURIComponent(term)}&scope=note&sort=recent_edited`,
+      { waitUntil: 'domcontentloaded' })
+    await page.getByText('已断网 · 仅搜索本机缓存', { exact: true })
+      .waitFor({ state: 'visible', timeout: 25_000 })
+    await page.waitForFunction((ids) => {
+      const listed = [...document.querySelectorAll('a[data-search-result^="note|"]')]
+        .map((node) => node.getAttribute('data-search-result').split('|')[1])
+      return listed.length === ids.length && ids.every((id, index) => listed[index] === id)
+    }, expectedOrder, { timeout: 25_000 })
+    const offlineOrder = await page.$$eval('a[data-search-result^="note|"]', (nodes) =>
+      nodes.map((node) => node.getAttribute('data-search-result').split('|')[1]))
+    assert.deepEqual(offlineOrder, expectedOrder, '离线最近编辑排序必须与在线一致')
+    const unknownCard = page.locator(`a[data-search-result="note|${fixtures[0].noteId}|"]`)
+    assert.ok((await unknownCard.innerText()).includes('编辑时间未知'),
+      '离线未知编辑时间仍须显示“编辑时间未知”')
+    await setPageOffline(page, false)
+
+    report.offlineEditClocks = {
+      term,
+      onlineOrder: onlineItems.map((item) => item.id),
+      offlineOrder,
+      clocks: Object.fromEntries(fixtures.map((fixture) => [fixture.key, {
+        createdAt: new Date(fixture.createdAt).toISOString(),
+        updatedAt: fixture.updatedAt === undefined ? null : new Date(fixture.updatedAt).toISOString(),
+        uploadedAt: byId.get(fixture.noteId)?.note.uploadedAt ?? null,
+      }])),
+      unknownLabel: '编辑时间未知',
+    }
+    return report.offlineEditClocks
+  } finally {
+    await page.context().close()
+  }
+}
+
+async function verifyLiveRefresh(token) {
+  const term = `实时刷新词${tag}`
+  const stable = { noteId: randomUUID(), updated: utc(2026, 11, 1) }
+  const reorder = { noteId: randomUUID(), updated: utc(2026, 11, 2) }
+  const target = {
+    noteId: randomUUID(),
+    updated: utc(2026, 11, 3),
+    blockId: randomUUID(),
+    contextBlockId: randomUUID(),
+  }
+  const newcomer = { noteId: randomUUID(), updated: utc(2026, 11, 7) }
+  const contextText = '邻块上下文保留，不含查询词。'
+  const versions = {}
+  versions.stable = await uploadNote(token, {
+    noteId: stable.noteId, title: `甲·实时稳定 ${tag}`, body: `${term} 稳定篇。`,
+    createdAtMillis: stable.updated, updatedAtMillis: stable.updated, rootMillis: stable.updated, revision: 1,
+  })
+  versions.reorder = await uploadNote(token, {
+    noteId: reorder.noteId, title: `甲·实时排序 ${tag}`, body: `${term} 排序篇。`,
+    createdAtMillis: reorder.updated, updatedAtMillis: reorder.updated, rootMillis: reorder.updated, revision: 1,
+  })
+  versions.target1 = await uploadNote(token, {
+    noteId: target.noteId, title: `甲·实时阅读 ${tag}`,
+    blocks: [
+      { id: target.blockId, kind: 'markdown', text: `${term} 初始正文。` },
+      { id: target.contextBlockId, kind: 'markdown', text: contextText },
+    ],
+    createdAtMillis: target.updated, updatedAtMillis: target.updated, rootMillis: target.updated, revision: 1,
+  })
+
+  const observer = await newContext(token)
+  const searchWindow = await newContext(token)
+  const searchUrl = `${base}/search?q=${encodeURIComponent(term)}&scope=note&sort=recent_edited`
+  const listedIds = (page) => page.$$eval('a[data-search-result^="note|"]', (nodes) =>
+    nodes.map((node) => node.getAttribute('data-search-result').split('|')[1]))
+  const currentReads = []
+  observer.on('response', (response) => {
+    const url = new URL(response.url())
+    if (response.request().method() === 'GET'
+      && url.pathname === `/api/v1/native-notes/${target.noteId}/current`) {
+      currentReads.push({ at: new Date().toISOString(), status: response.status() })
+    }
+  })
+  try {
+    await Promise.all([
+      observer.goto(searchUrl, { waitUntil: 'domcontentloaded' }),
+      searchWindow.goto(searchUrl, { waitUntil: 'domcontentloaded' }),
+    ])
+    const initialOrder = [target.noteId, reorder.noteId, stable.noteId]
+    await observer.waitForFunction((ids) => {
+      const listed = [...document.querySelectorAll('a[data-search-result^="note|"]')]
+        .map((node) => node.getAttribute('data-search-result').split('|')[1])
+      return ids.every((id, index) => listed[index] === id)
+    }, initialOrder, { timeout: 30_000 })
+    await searchWindow.waitForFunction((ids) => {
+      const listed = [...document.querySelectorAll('a[data-search-result^="note|"]')]
+        .map((node) => node.getAttribute('data-search-result').split('|')[1])
+      return ids.every((id, index) => listed[index] === id)
+    }, initialOrder, { timeout: 30_000 })
+
+    await observer.locator(`a[data-search-result="note|${target.noteId}|"]`).click()
+    await observer.waitForURL(/\/native-notes\?.*note=/, { timeout: 25_000 })
+    await waitForNoteTarget(observer, 'found')
+    await waitForNoteChrome(observer)
+    assert.ok((await observer.locator(`#native-note-block-${target.blockId}`).inputValue()).includes(term))
+
+    versions.target2 = await uploadNote(token, {
+      noteId: target.noteId, title: `甲·实时阅读 ${tag}`,
+      blocks: [
+        { id: target.blockId, kind: 'markdown', text: `${term} 已更新正文。` },
+        { id: target.contextBlockId, kind: 'markdown', text: contextText },
+      ],
+      createdAtMillis: target.updated, updatedAtMillis: target.updated + 3_600_000,
+      rootMillis: target.updated + 3_600_000, revision: 2, baseVersionId: versions.target1,
+    })
+    await observer.waitForFunction(({ blockId }) =>
+      document.getElementById(`native-note-block-${blockId}`)?.value?.includes('已更新正文'),
+    { blockId: target.blockId }, { timeout: 30_000 })
+    await waitForNoteTarget(observer, 'found')
+    await observer.waitForFunction(() =>
+      document.querySelector('[data-search-highlight="excerpt"]')?.textContent?.includes('已更新'),
+    null, { timeout: 25_000 })
+    const refreshedExcerpt = await observer.locator('[data-search-highlight="excerpt"]').innerText()
+    assert.ok(refreshedExcerpt.includes('已更新'), `自动刷新后仍应刷新高亮：${refreshedExcerpt}`)
+    assert.ok(currentReads.length > 0, '阅读页未手动刷新时应由轮询自动读取当前版本')
+    await searchWindow.waitForFunction(({ id }) =>
+      document.querySelector(`a[data-search-result="note|${id}|"]`)?.textContent?.includes('已更新正文'),
+    { id: target.noteId }, { timeout: 30_000 })
+
+    versions.target3 = await uploadNote(token, {
+      noteId: target.noteId, title: `甲·实时阅读 ${tag}`,
+      blocks: [
+        { id: target.blockId, kind: 'markdown', text: '命中段已替换为其他内容。' },
+        { id: target.contextBlockId, kind: 'markdown', text: contextText },
+      ],
+      createdAtMillis: target.updated, updatedAtMillis: target.updated + 7_200_000,
+      rootMillis: target.updated + 7_200_000, revision: 3, baseVersionId: versions.target2,
+    })
+    await observer.waitForFunction(({ blockId }) =>
+      document.getElementById(`native-note-block-${blockId}`)?.value === '命中段已替换为其他内容。',
+    { blockId: target.blockId }, { timeout: 30_000 })
+    const replaced = await waitForNoteTarget(observer, 'missing')
+    assert.ok(replaced.text.includes('该处已更新'), `自动替换命中词后应提示：${replaced.text}`)
+    assert.equal(await observer.locator(`#native-note-block-${target.contextBlockId}`).inputValue(),
+      contextText, '替换后邻块上下文必须保留')
+    await searchWindow.waitForFunction(({ id }) =>
+      !document.querySelector(`a[data-search-result="note|${id}|"]`),
+    { id: target.noteId }, { timeout: 30_000 })
+    assert.deepEqual(await listedIds(searchWindow), [reorder.noteId, stable.noteId],
+      '另一会话替换命中后搜索页应自动移除该篇并保持其余顺序')
+
+    versions.target4 = await uploadNote(token, {
+      noteId: target.noteId, title: `甲·实时阅读 ${tag}`,
+      blocks: [{ id: target.contextBlockId, kind: 'markdown', text: contextText }],
+      createdAtMillis: target.updated, updatedAtMillis: target.updated + 10_800_000,
+      rootMillis: target.updated + 10_800_000, revision: 4, baseVersionId: versions.target3,
+    })
+    await observer.waitForFunction(({ blockId, contextId, context }) => {
+      const removed = document.getElementById(`native-note-block-${blockId}`)
+      const next = document.getElementById(`native-note-block-${contextId}`)
+      return !removed && next?.value === context
+    }, { blockId: target.blockId, contextId: target.contextBlockId, context: contextText },
+    { timeout: 30_000 })
+    const deleted = await waitForNoteTarget(observer, 'missing')
+    assert.ok(deleted.text.includes('该段已删除'), `自动删除命中段后应提示：${deleted.text}`)
+
+    versions.newcomer = await uploadNote(token, {
+      noteId: newcomer.noteId, title: `甲·实时新增 ${tag}`, body: `${term} 新增篇。`,
+      createdAtMillis: newcomer.updated, updatedAtMillis: newcomer.updated,
+      rootMillis: newcomer.updated, revision: 1,
+    })
+    const finalOrder = [newcomer.noteId, reorder.noteId, stable.noteId]
+    await searchWindow.waitForFunction((ids) => {
+      const listed = [...document.querySelectorAll('a[data-search-result^="note|"]')]
+        .map((node) => node.getAttribute('data-search-result').split('|')[1])
+      return listed.length === ids.length && ids.every((id, index) => listed[index] === id)
+    }, finalOrder, { timeout: 30_000 })
+
+    const returned = await searchResponseMatching(
+      observer,
+      { query: term },
+      () => observer.getByRole('link', { name: '返回搜索结果' }).click(),
+    )
+    assert.equal(returned.status(), 200)
+    await observer.waitForURL(/\/search\?/, { timeout: 25_000 })
+    await observer.waitForFunction((expected) =>
+      new URL(location.href).searchParams.get('q') === expected, term, { timeout: 25_000 })
+    await observer.waitForFunction(() =>
+      document.activeElement?.getAttribute('aria-label') === '全局搜索关键词',
+    null, { timeout: 25_000 })
+    assert.equal(await observer.locator(`a[data-search-result="note|${target.noteId}|"]`).count(), 0,
+      '原命中已退出后返回搜索不得恢复已删除结果')
+    assert.deepEqual(await listedIds(observer), finalOrder,
+      '返回搜索后应按新当前版重新查询并显示新数量与顺序')
+
+    report.liveRefresh = {
+      noteIds: {
+        target: target.noteId,
+        reorder: reorder.noteId,
+        stable: stable.noteId,
+        newcomer: newcomer.noteId,
+      },
+      versions,
+      initialOrder,
+      finalOrder,
+      autoCurrentReads: currentReads.length,
+      refreshedExcerpt,
+      replaced: replaced.text,
+      deleted: deleted.text,
+      contextRetained: true,
+      returnedFocus: '全局搜索关键词',
+      writer: '独立 HTTP 客户端（同隔离账号）发布；两个真实浏览器上下文均未手动刷新',
+    }
+    return report.liveRefresh
+  } finally {
+    await observer.context().close()
+    await searchWindow.context().close()
   }
 }
 
@@ -3761,10 +4282,16 @@ try {
     verifyMaterialSources(jia.token), { fatal: false })
   await run('断网缓存与待同步：本机缓存、草稿覆盖、回网保存前后来源更新', () =>
     verifyOfflineAndPending(jia.token), { fatal: false })
+  await run('在线/离线编辑时钟一致：未知编辑按创建时间，上传时间不伪造编辑', () =>
+    verifyOfflineEditClocks(jia.token), { fatal: false })
   await run('账号与服务器缓存隔离：切换后不得读取原身份缓存', () =>
     verifyCacheIsolation(jia.token, yiToken), { fatal: false })
   await run('有效内容更新：仍匹配刷新高亮，替换/删除提示并保持阅读上下文', () =>
     verifyReadingContinuity(jia.token), { fatal: false })
+  await run('客户端失败诊断：网络回退与解析失败先落持久记录，刷新后可按编号回查', () =>
+    verifyClientDiagnostics(jia.token), { fatal: false })
+  await run('两个真实浏览器上下文：另一会话替换/删除/排序后自动更新并恢复返回焦点', () =>
+    verifyLiveRefresh(jia.token), { fatal: false })
   await run('录音状态：累计时长、无录音、读取失败回执与未证时钟缺口', () =>
     verifyRecordingSummary(jia.token), { fatal: false })
   /* ── 待确认来源：真实 resolve-conflict 与真实 409 ─────────────────── */
@@ -3803,7 +4330,8 @@ try {
     })
     conflict.versions.second = await uploadNote(yiToken, {
       noteId: conflict.noteId, title: conflict.title,
-      body: `第二份待确认内容：${conflict.terms.second}。`,
+      body: `第二份待确认内容：${conflict.terms.second}。${'候选乙完整材料'.repeat(40)}`
+        + `复制全文尾部${tag}。`,
       createdAtMillis: conflictCreated, updatedAtMillis: conflictCreated + 10_800_000,
       rootMillis: conflictCreated + 10_800_000,
       revision: 4, baseVersionId: conflict.versions.base,
@@ -3873,7 +4401,7 @@ try {
     return report.conflictFixture
   })
 
-  const pending = await newContext(yiToken)
+  const pending = await newContext(yiToken, { clipboard: true })
   await run('待确认命中：从指定候选词进入比较面板，保留原搜索窗口', async () => {
     const query = conflict.terms.first
     const responsePromise = pending.waitForResponse((response) => {
@@ -3947,6 +4475,25 @@ try {
       `面板候选摘要应来自该版本真实正文：${firstArticleText}`)
     assert.ok(secondArticleText.includes(conflict.terms.second), '另一候选内容应同时可核对')
     assert.ok(currentArticleText.includes(conflict.terms.current), '云端当前内容应同时可核对')
+
+    const secondDetail = await api(
+      'GET',
+      `/api/v1/native-notes/versions/${conflict.versions.second}`,
+      { token: yiToken },
+    )
+    assert.equal(secondDetail.status, 200, '长候选版本应可读回')
+    const secondNote = JSON.parse(dataOf(secondDetail.body).inputJson).note
+    const secondFullText = secondNote.blocks
+      .filter((block) => block.kind === 'markdown')
+      .map((block) => block.text)
+      .join('\n\n')
+    assert.ok(secondFullText.length > 180, '复制回归的候选正文必须超过 180 字摘要上限')
+    await secondArticle.getByRole('button', { name: '复制全文' }).click()
+    await secondArticle.getByRole('button', { name: '已复制' })
+      .waitFor({ state: 'visible', timeout: 10_000 })
+    const clipboardText = await pending.evaluate(() => navigator.clipboard.readText())
+    assert.equal(clipboardText, secondFullText, '剪贴板必须得到完整候选正文而不是截断摘要')
+    assert.ok(clipboardText.includes(`复制全文尾部${tag}`), '剪贴板不得丢失 180 字之后的内容')
     await pending.screenshot({ path: resolve(out, '16-pending-conflict-panel.png'), fullPage: true })
 
     report.conflictOpen = {
@@ -3958,6 +4505,12 @@ try {
       openedHref: `${opened.pathname}${opened.search}`,
       scrollBefore,
       panelText: (await panel.innerText()).replace(/\s+/g, ' ').slice(0, 600),
+      copiedCandidate: {
+        versionId: conflict.versions.second,
+        characters: clipboardText.length,
+        containsTail: clipboardText.includes(`复制全文尾部${tag}`),
+        matchesFullText: clipboardText === secondFullText,
+      },
     }
     return report.conflictOpen
   })

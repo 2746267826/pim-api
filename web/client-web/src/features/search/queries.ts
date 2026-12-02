@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 import { useInfiniteQuery } from '@tanstack/react-query'
 import { useAuth } from '@/features/auth/auth-context'
+import { ApiError } from '@/api/client'
 import { useApiBaseBinding } from '@/lib/use-api-base-binding'
 import { searchApi } from './api'
 import {
@@ -68,6 +69,12 @@ function isNetworkFailure(error: unknown): boolean {
     (error instanceof Error && /network|fetch|load failed/i.test(`${error.name} ${error.message}`))
 }
 
+function isCacheFallbackFailure(error: unknown): boolean {
+  // status 0 covers the client-side timeout and the "server never answered"
+  // envelope created by the transport; a real HTTP response is not a fallback.
+  return (error instanceof ApiError && error.status === 0) || isNetworkFailure(error)
+}
+
 function requestParams(pageParam: SearchPageParam, params: GlobalSearchParams): GlobalSearchParams {
   return {
     ...params,
@@ -95,8 +102,17 @@ export function useGlobalSearchWithSource(
       } catch (error) {
         // A browser-level network failure means the server was never reached.
         // Return the scoped local view instead of pretending it is a cloud miss.
-        if (!signal.aborted && isNetworkFailure(error)) {
-          return buildLocalNoteSearch(identity, request)
+        if (!signal.aborted && isCacheFallbackFailure(error)) {
+          const fallback = buildLocalNoteSearch(identity, request)
+          return {
+            ...fallback,
+            localCache: fallback.localCache
+              ? {
+                ...fallback.localCache,
+                diagnosticId: error instanceof ApiError ? error.correlationId : null,
+              }
+              : fallback.localCache,
+          }
         }
         throw error
       }
@@ -112,6 +128,13 @@ export function useGlobalSearchWithSource(
     // query string. Always re-read so the hit is judged against final content
     // rather than the pre-confirmation result set.
     refetchOnMount: 'always',
+    // Keep an open search window current while it is visible. TanStack Query
+    // pauses this interval in background tabs; the refetch signal aborts any
+    // late in-flight page so an old revision cannot overwrite the new result.
+    refetchInterval: source === 'server' ? 5_000 : false,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
     enabled: identity.ownerId.length > 0 && params.q.trim().length > 0,
   })
 }

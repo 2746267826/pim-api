@@ -300,16 +300,23 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
         ? { offset: last.offset + last.items.length, cursor: null }
         : undefined
     },
+    refetchOnWindowFocus: true,
   })
   const selectedCurrent = useQuery({
     queryKey: ['native-notes', ownerId, serverBinding, 'current', selectedNoteId],
     queryFn: ({ signal }) => requestApi.current(selectedNoteId, signal),
     enabled: Boolean(selectedNoteId),
+    refetchInterval: 5_000,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
   })
   const selectedVersions = useQuery({
     queryKey: ['native-notes', ownerId, serverBinding, 'versions', selectedNoteId],
     queryFn: ({ signal }) => requestApi.versions(selectedNoteId, signal),
     enabled: Boolean(selectedNoteId),
+    refetchInterval: 5_000,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
   })
   const quickNotes = useQuery({
     queryKey: ['native-notes', ownerId, serverBinding, 'legacy-quick-notes'],
@@ -336,6 +343,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     return query ? library.filter((item) => item.title.toLocaleLowerCase().includes(query)) : library
   }, [library, search])
   const selectedSource = selectedCurrent.data?.upload
+  const selectedLibraryNote = selectedNoteId
+    ? library.find((item) => item.noteId === selectedNoteId) ?? null
+    : null
   const liveCurrentVersionId = selectedSource?.versionId ?? ''
   const editorVersionId = selectedVersionId ||
     (editorDirty && editorVersionState?.noteId === selectedNoteId
@@ -1153,6 +1163,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                 showVersionDetails={canViewVersions}
                 versionId={seed ? undefined : editorVersionId || undefined}
                 seed={seed ?? undefined}
+                noteUpdatedAt={selectedLibraryNote?.lastModifiedAt ?? null}
                 searchTarget={noteSearchTarget}
                 surroundingLayoutReady={editorSurroundingLayoutReady}
                 onSearchTargetStatus={setSearchTargetStatus}
@@ -1372,6 +1383,14 @@ function taskTimeLabel(value: string | null): string {
 }
 
 function errorText(error: unknown) {
+  if (error instanceof ApiError) {
+    return [
+      error.message,
+      error.status > 0 ? `HTTP ${error.status}` : null,
+      error.code >= 0 ? `错误码 ${error.code}` : null,
+      error.correlationId ? `关联编号 ${error.correlationId}` : null,
+    ].filter(Boolean).join(' · ')
+  }
   return error instanceof Error ? error.message : '请求失败，请刷新核对'
 }
 

@@ -28,15 +28,19 @@ function params(query: string, patch: Partial<GlobalSearchParams> = {}): GlobalS
 
 function cacheNote(noteId = 'note-1', body = '第一段 云端内容', extra?: {
   title?: string
-  updatedAt?: string
+  createdAt?: string
+  updatedAt?: string | null
+  uploadedAt?: string
   summary?: string
 }) {
+  const hasUpdatedAt = Boolean(extra && Object.prototype.hasOwnProperty.call(extra, 'updatedAt'))
   return cacheNoteContent(SCOPE, {
     noteId,
     versionId: 'version-1',
     title: extra?.title ?? '研究笔记',
-    createdAt: '2026-11-20T00:00:00Z',
-    updatedAt: extra?.updatedAt ?? '2026-11-25T00:00:00Z',
+    createdAt: extra?.createdAt ?? '2026-11-20T00:00:00Z',
+    updatedAt: hasUpdatedAt ? extra!.updatedAt ?? null : '2026-11-25T00:00:00Z',
+    uploadedAt: extra?.uploadedAt ?? '2026-11-26T00:00:00Z',
     blocks: [
       { kind: 'photo' },
       { kind: 'markdown', text: body },
@@ -53,6 +57,81 @@ beforeEach(() => {
 })
 
 describe('local note search cache', () => {
+  it('keeps upload time separate from the trusted edit clock', () => {
+    cacheNote('note-1', '甲', {
+      createdAt: '2026-11-14T00:00:00Z',
+      updatedAt: null,
+      uploadedAt: '2026-11-20T00:00:00Z',
+    })
+    expect(readLocalNoteCache(SCOPE)[0]).toMatchObject({
+      createdAt: '2026-11-14T00:00:00Z',
+      updatedAt: null,
+      uploadedAt: '2026-11-20T00:00:00Z',
+    })
+  })
+
+  it('does not inherit an old edit clock when the current version reports unknown', () => {
+    cacheNote('note-1', '甲', { updatedAt: '2026-11-25T00:00:00Z' })
+    cacheNote('note-1', '乙', { updatedAt: null })
+    expect(readLocalNoteCache(SCOPE)[0]).toMatchObject({
+      updatedAt: null,
+      createdAt: '2026-11-20T00:00:00Z',
+    })
+  })
+
+  it('keeps schema-1 content but drops its fabricated edit and upload clocks', () => {
+    cacheNote('note-1', '旧缓存', {
+      createdAt: '2026-11-14T00:00:00Z',
+      updatedAt: '2026-11-25T00:00:00Z',
+      uploadedAt: '2026-11-25T00:00:00Z',
+    })
+    const key = Object.keys(localStorage)
+      .find((candidate) => candidate.startsWith('pim.nativeNoteSearchCache.v1'))
+    expect(key).toBeTruthy()
+    const legacy = JSON.parse(localStorage.getItem(key!) ?? '{}') as {
+      schemaVersion: number
+      notes: Array<{ updatedAt: string | null; uploadedAt?: string | null }>
+    }
+    legacy.schemaVersion = 1
+    legacy.notes[0]!.updatedAt = '2026-11-25T00:00:00Z'
+    delete legacy.notes[0]!.uploadedAt
+    localStorage.setItem(key!, JSON.stringify(legacy))
+
+    expect(readLocalNoteCache(SCOPE)[0]).toMatchObject({
+      createdAt: '2026-11-14T00:00:00Z',
+      updatedAt: null,
+      uploadedAt: null,
+      bodyBlocks: [{ index: 2, text: '旧缓存' }],
+    })
+  })
+
+  it('sorts unknown edit time by creation time and never by upload time', () => {
+    cacheNote('unknown-edit', '甲 共同', {
+      title: '十一月十四创建',
+      createdAt: '2026-11-14T00:00:00Z',
+      updatedAt: null,
+      uploadedAt: '2026-11-30T00:00:00Z',
+    })
+    cacheNote('edited-ten', '乙 共同', {
+      title: '十一月十编辑',
+      createdAt: '2026-11-01T00:00:00Z',
+      updatedAt: '2026-11-10T00:00:00Z',
+      uploadedAt: '2026-11-11T00:00:00Z',
+    })
+    cacheNote('edited-three', '丙 共同', {
+      title: '十一月三编辑',
+      createdAt: '2026-10-01T00:00:00Z',
+      updatedAt: '2026-11-03T00:00:00Z',
+      uploadedAt: '2026-11-20T00:00:00Z',
+    })
+    const ordered = buildLocalNoteSearch(SCOPE, params('共同', { sort: 'recent_edited' }))
+    expect(ordered.groups[0]?.items.map((item) => item.id)).toEqual([
+      'unknown-edit',
+      'edited-ten',
+      'edited-three',
+    ])
+  })
+
   it('searches only content actually cached for the same owner and server', () => {
     expect(cacheNote()).toBe(true)
     expect(readLocalNoteCache(SCOPE)).toHaveLength(1)

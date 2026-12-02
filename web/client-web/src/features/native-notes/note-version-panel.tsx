@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from 'react'
-import { AlertTriangle, Check, History, RefreshCw } from 'lucide-react'
+import { AlertTriangle, Check, Copy, History, RefreshCw } from 'lucide-react'
 import { Button, Card, InlineAlert, Skeleton, StatusBadge } from '@/components/ui'
 import { formatTime } from '@/lib/datetime'
+import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
-import type { NoteMaterialUpload, NoteMaterialVersion } from './material-model'
+import { parseMaterialVersion, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
 import {
   buildNoteVersionViews,
   safeVersionSummary,
@@ -364,6 +365,29 @@ function ConflictComparison({
   onCancel: () => void
   searchTargetPending?: boolean
 }) {
+  const [copiedVersionId, setCopiedVersionId] = useState('')
+  const [copyError, setCopyError] = useState('')
+
+  async function copyCandidate(versionId: string) {
+    const state = materials[versionId]
+    if (!state?.material || state.loading || state.error) return
+    try {
+      const parsed = parseMaterialVersion(state.material)
+      const text = parsed.blocks
+        .filter((block) => block.kind === 'markdown')
+        .map((block) => block.text)
+        .join('\n\n')
+      await copyText(text)
+      setCopyError('')
+      setCopiedVersionId(versionId)
+      window.setTimeout(() => setCopiedVersionId((current) =>
+        current === versionId ? '' : current), 2_000)
+    } catch (failure) {
+      setCopiedVersionId('')
+      setCopyError(failure instanceof Error ? failure.message : '复制失败')
+    }
+  }
+
   return (
     <section
       id="note-conflict-panel"
@@ -427,7 +451,17 @@ function ConflictComparison({
                   >
                     采用这份内容
                   </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={!materialReady || promoteInFlight}
+                    onClick={() => void copyCandidate(candidate.upload.versionId)}
+                  >
+                    <Copy className="size-3.5" aria-hidden />
+                    {copiedVersionId === candidate.upload.versionId ? '已复制' : '复制全文'}
+                  </Button>
                 </div>
+                {copyError && <p className="mt-1 text-[11px] text-crit">{copyError}</p>}
                 {!materialReady && (
                   <p className="mt-1 text-[11px] text-text-3">
                     {state?.loading

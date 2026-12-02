@@ -63,6 +63,8 @@ export type GlobalSearchResult = Omit<
     cachedNotes: number
     pendingNotes: number
     fields: string[]
+    /** Correlation id recorded before this request fell back to the local cache. */
+    diagnosticId?: string | null
   }
 }
 

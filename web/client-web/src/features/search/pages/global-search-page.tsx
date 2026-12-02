@@ -45,6 +45,21 @@ import type {
   SearchSort,
 } from '../types'
 
+function DiagnosticHint({ id }: { id: string | null }) {
+  if (!id) return null
+  return (
+    <>
+      {' · '}
+      <a
+        className="text-primary underline underline-offset-2"
+        href={`/diagnostics/client?id=${encodeURIComponent(id)}`}
+      >
+        查看诊断
+      </a>
+    </>
+  )
+}
+
 const PAGE_SIZE = 20
 const MAX_QUERY_LENGTH = 200
 
@@ -413,6 +428,7 @@ function SearchGroupSection({
             <div>{group.failure.message}</div>
             <div className="text-xs text-text-3">
               错误码 {group.failure.code} · 关联编号 <span className="mono">{group.failure.correlationId}</span>
+              <DiagnosticHint id={group.failure.correlationId} />
             </div>
             {group.items.length > 0 && (
               <div className="text-xs text-text-3">
@@ -494,6 +510,7 @@ export function GlobalSearchPage() {
   const noteFieldsKey = noteFields === undefined ? 'all' : noteFields.join(',')
   const page = parsePage(params.get('page'))
   const [input, setInput] = useState(query)
+  const searchInputRef = useRef<HTMLInputElement>(null)
   const [offline, setOffline] = useState(() =>
     typeof navigator !== 'undefined' && navigator.onLine === false)
   const [retryDomain, setRetryDomain] = useState<SearchDomain | null>(null)
@@ -914,6 +931,14 @@ export function GlobalSearchPage() {
       restorePendingRef.current = false
       setPendingRestore(null)
       revealAnchor()
+      const anchor = returnedAnchorRef.current
+      if (anchor && !element.querySelector(
+        `[data-search-result="${anchor.replace(/"/g, '\\"')}"]`,
+      )) {
+        // The source hit disappeared while the reader was away. Keep the query
+        // but return keyboard focus to the search box so the user can refine it.
+        searchInputRef.current?.focus()
+      }
     }
     const frame = window.requestAnimationFrame
       ? window.requestAnimationFrame(apply)
@@ -977,6 +1002,7 @@ export function GlobalSearchPage() {
             <Search className="pointer-events-none absolute top-2.5 left-2.5 size-4 text-text-4" aria-hidden />
             <Input
               aria-label="全局搜索关键词"
+              ref={searchInputRef}
               value={input}
               maxLength={MAX_QUERY_LENGTH}
               onChange={(event) => setInput(event.target.value)}
@@ -1060,7 +1086,10 @@ export function GlobalSearchPage() {
       >
         {query && offlineMode && (
           <div className="mb-3">
-            <InlineAlert tone="warn" title="已断网 · 仅搜索本机缓存">
+            <InlineAlert
+              tone="warn"
+              title={offline ? '已断网 · 仅搜索本机缓存' : '云端搜索失败 · 仅显示本机缓存'}
+            >
               <div className="space-y-1">
                 <div>
                   本机已读取 {offlineMeta?.cachedNotes ?? 0} 篇笔记
@@ -1068,6 +1097,13 @@ export function GlobalSearchPage() {
                     ? `，其中 ${offlineMeta.pendingNotes} 篇含本机待同步改动`
                     : ''}。
                 </div>
+                {offlineMeta?.diagnosticId && (
+                  <div className="text-xs text-text-3">
+                    云端请求失败，已显示本机缓存；关联编号{' '}
+                    <span className="mono break-all">{offlineMeta.diagnosticId}</span>
+                    <DiagnosticHint id={offlineMeta.diagnosticId} />
+                  </div>
+                )}
                 <div className="text-xs text-text-3">
                   只搜索当前账号和服务器在本机实际读取过的标题、正文、整理产物和已读转写；未读取的转写或图片文字不会伪装成云端无匹配。
                   {scope === 'all' || scope === 'task' || scope === 'event'
@@ -1102,6 +1138,7 @@ export function GlobalSearchPage() {
                 {globalError.correlationId
                   ? ` · 关联编号 ${globalError.correlationId}`
                   : ''}
+                <DiagnosticHint id={globalError.correlationId} />
               </div>
               <Button size="sm" variant="secondary" onClick={() => void search.refetch()}>
                 <RefreshCw className="size-3.5" aria-hidden /> 重试查询
@@ -1186,6 +1223,7 @@ export function GlobalSearchPage() {
                     <div className="text-xs text-text-3">
                       {appendError.code ? `错误码 ${appendError.code}` : '未收到可解析的业务错误码'}
                       {appendError.correlationId ? ` · 关联编号 ${appendError.correlationId}` : ''}
+                      <DiagnosticHint id={appendError.correlationId} />
                       {' · 已加载结果仍保留'}
                     </div>
                   </div>

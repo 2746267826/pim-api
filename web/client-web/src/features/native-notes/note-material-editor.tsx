@@ -75,6 +75,8 @@ export interface NoteEditorPaneProps {
   showVersionDetails: boolean
   versionId?: string
   seed?: NoteEditorSeed
+  /** Server summary edit time for the current note, when the API has one. */
+  noteUpdatedAt?: string | null
   searchTarget?: NoteSearchTarget | null
   /**
    * False while the note list or version panel above the editor is still
@@ -100,6 +102,7 @@ interface LoadedEditorProps {
   blocks: MaterialDraftBlock[]
   revision: number
   noteCreatedAtMillis: number
+  noteUpdatedAt?: string | null
   baseVersionId: string | null
   isCurrent: boolean
   preservedRecordings?: unknown[]
@@ -154,6 +157,7 @@ export function NoteEditorPane({
   showVersionDetails,
   versionId,
   seed,
+  noteUpdatedAt = null,
   searchTarget,
   surroundingLayoutReady = true,
   onSearchTargetStatus,
@@ -258,7 +262,10 @@ export function NoteEditorPane({
         versionId,
         title: parsed.title,
         createdAt: new Date(parsed.createdAtMillis).toISOString(),
-        updatedAt: material.data.upload.createdAt,
+        updatedAt: parsed.updatedAtMillis != null
+          ? new Date(parsed.updatedAtMillis).toISOString()
+          : noteUpdatedAt,
+        uploadedAt: material.data.upload.createdAt,
         blocks: hydrated.data.blocks,
         summary: parsed.summary,
         overview: parsed.overview,
@@ -273,7 +280,7 @@ export function NoteEditorPane({
       }
       return { versionId, material: material.data, hydrated: hydrated.data }
     })
-  }, [hydrated.data, material.data, ownerId, serverBinding, versionId])
+  }, [hydrated.data, material.data, noteUpdatedAt, ownerId, serverBinding, versionId])
 
   const updateDirty = useCallback((dirty: boolean) => {
     dirtyRef.current = dirty
@@ -376,6 +383,9 @@ export function NoteEditorPane({
       blocks={displayedLoad.hydrated.blocks}
       revision={parsed.revision}
       noteCreatedAtMillis={parsed.createdAtMillis}
+      noteUpdatedAt={parsed.updatedAtMillis != null
+        ? new Date(parsed.updatedAtMillis).toISOString()
+        : noteUpdatedAt}
       baseVersionId={parsed.versionId}
       isCurrent={displayedLoad.material.upload.isCurrent}
       preservedRecordings={parsed.recordingEntries}
@@ -1315,6 +1325,7 @@ function LoadedEditor({
     setMessage('')
     persistDraftRef.current({ title, blocks, baseVersionId }, true)
     draftWritesBlockedRef.current = true
+    const savedAt = Date.now()
     try {
       let batch = frozen
       if (!batch) {
@@ -1325,7 +1336,8 @@ function LoadedEditor({
           revision: revision + 1,
           title,
           noteCreatedAtMillis,
-          createdAtMillis: Date.now(),
+          noteUpdatedAtMillis: savedAt,
+          createdAtMillis: savedAt,
           blocks,
           recordings: preservedRecordings,
           preservedRecordings,
@@ -1377,11 +1389,22 @@ function LoadedEditor({
       // account/server; keep the offline cache in step so a former pending hit
       // stays readable instead of falling back to a cloud miss.
       if (upload.isCurrent) {
+        let savedClockMillis = savedAt
+        try {
+          const note = (JSON.parse(batch.inputJson) as { note?: { updatedAtMillis?: unknown } }).note
+          if (typeof note?.updatedAtMillis === 'number' && Number.isSafeInteger(note.updatedAtMillis)) {
+            savedClockMillis = note.updatedAtMillis
+          }
+        } catch {
+          // Keep the local build clock; the cache still never substitutes upload time.
+        }
         cacheNoteContent({ ownerId, serverBinding }, {
           noteId,
           versionId: upload.versionId,
           title,
-          updatedAt: upload.createdAt,
+          createdAt: new Date(noteCreatedAtMillis).toISOString(),
+          updatedAt: new Date(savedClockMillis).toISOString(),
+          uploadedAt: upload.createdAt,
           blocks,
           summary: derivedSummary,
           overview: derivedOverview,

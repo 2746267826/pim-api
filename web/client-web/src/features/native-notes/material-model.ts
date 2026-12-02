@@ -81,6 +81,8 @@ export interface ParsedNoteMaterial {
   title: string
   revision: number
   createdAtMillis: number
+  /** Trusted note-content edit time carried by the frozen package, when present. */
+  updatedAtMillis: number | null
   /** 原稿内保存的整理产物；全文搜索的总结/概览/标签来源按当前版本读回。 */
   summary: string
   overview: string
@@ -136,6 +138,8 @@ export interface BuildMaterialInput {
   revision: number
   title: string
   noteCreatedAtMillis: number
+  /** Optional trusted note-content edit time for this save. */
+  noteUpdatedAtMillis?: number
   createdAtMillis: number
   blocks: MaterialDraftBlock[]
   recordings?: unknown[]
@@ -305,12 +309,17 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
     revision: input.revision,
     title,
     createdAtMillis: input.noteCreatedAtMillis,
+    ...(input.noteUpdatedAtMillis != null ? { updatedAtMillis: input.noteUpdatedAtMillis } : {}),
     blocks: noteBlocks,
   }
   const noteJson = sourceNoteJson
     ? replaceJsonObjectProperties(sourceNoteJson, {
       schemaVersion: '1', id: JSON.stringify(input.noteId), revision: String(input.revision), title: JSON.stringify(title),
-      createdAtMillis: String(input.noteCreatedAtMillis), blocks: `[${rawNoteBlocks.join(',')}]`,
+      createdAtMillis: String(input.noteCreatedAtMillis),
+      ...(input.noteUpdatedAtMillis != null
+        ? { updatedAtMillis: String(input.noteUpdatedAtMillis) }
+        : {}),
+      blocks: `[${rawNoteBlocks.join(',')}]`,
     })
     : JSON.stringify(note)
   const recordings = input.preservedRecordings ?? input.recordings ?? []
@@ -416,6 +425,7 @@ export function parseMaterialVersion(material: NoteMaterialVersion): ParsedNoteM
       summary?: unknown
       overview?: unknown
       tags?: unknown
+      updatedAtMillis?: number
       blocks?: Array<Record<string, unknown>>
     }
     recordings?: unknown[]
@@ -527,6 +537,9 @@ export function parseMaterialVersion(material: NoteMaterialVersion): ParsedNoteM
     title: String(input.note.title ?? ''),
     revision,
     createdAtMillis: Number(input.note.createdAtMillis ?? 0),
+    updatedAtMillis: Number.isSafeInteger(input.note.updatedAtMillis) && Number(input.note.updatedAtMillis) >= 0
+      ? Number(input.note.updatedAtMillis)
+      : null,
     summary: summaryText,
     overview: overviewText,
     tags: tagValues,

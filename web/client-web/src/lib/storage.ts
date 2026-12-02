@@ -60,6 +60,8 @@ export const STORAGE_KEYS = {
   nativeNoteDraftPrefix: 'pim.nativeNoteDraft.v1',
   /** 原生笔记已实际读取内容的离线检索缓存；动态键按 owner / server 隔离。 */
   nativeNoteSearchCachePrefix: 'pim.nativeNoteSearchCache.v1',
+  /** 客户端失败诊断；只记录方法、路径、状态和关联编号，不记录正文或令牌。 */
+  clientDiagnosticLog: 'pim.clientDiagnostics.v1',
 } as const
 
 export function getString(key: string): string | null {

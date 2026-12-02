@@ -32,7 +32,10 @@ export interface CachedNoteContent {
   versionId: string
   title: string
   createdAt: string | null
+  /** Trusted note-content edit time. Never substitute the upload timestamp here. */
   updatedAt: string | null
+  /** Server material-version creation time; kept separately for diagnostics and display. */
+  uploadedAt: string | null
   bodyBlocks: CachedNoteBodyBlock[]
   summary: string
   overview: string
@@ -47,6 +50,7 @@ export interface CacheNoteContentInput {
   title: string
   createdAt?: string | null
   updatedAt?: string | null
+  uploadedAt?: string | null
   blocks: readonly { kind: string; text?: string }[]
   summary?: string
   overview?: string
@@ -54,7 +58,7 @@ export interface CacheNoteContentInput {
 }
 
 interface StoredLocalNoteSearchCache {
-  schemaVersion: 1
+  schemaVersion: 2
   ownerId: string
   serverBinding: string
   notes: CachedNoteContent[]
@@ -98,7 +102,7 @@ function normalizeBodyBlocks(value: unknown): CachedNoteBodyBlock[] {
   return blocks.sort((left, right) => left.index - right.index)
 }
 
-function normalizeNote(value: unknown): CachedNoteContent | null {
+function normalizeNote(value: unknown, trustedClocks: boolean): CachedNoteContent | null {
   if (!isRecord(value) ||
       typeof value.noteId !== 'string' || !value.noteId ||
       typeof value.versionId !== 'string' || !value.versionId ||
@@ -110,7 +114,10 @@ function normalizeNote(value: unknown): CachedNoteContent | null {
     versionId: value.versionId,
     title: value.title.slice(0, 500),
     createdAt: typeof value.createdAt === 'string' ? value.createdAt : null,
-    updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : null,
+    // Schema 1 stored the upload time in updatedAt, so its edit clock cannot be
+    // trusted. Keep the cached content, but downgrade the unknown clock instead
+    // of carrying the old fabricated value forward.
+    updatedAt: trustedClocks && typeof value.updatedAt === 'string' ? value.updatedAt : null,
     bodyBlocks: normalizeBodyBlocks(value.bodyBlocks),
     summary: boundedText(value.summary),
     overview: boundedText(value.overview),
@@ -120,6 +127,7 @@ function normalizeNote(value: unknown): CachedNoteContent | null {
     transcript: typeof value.transcript === 'string'
       ? value.transcript.slice(0, MAX_FIELD_CHARACTERS)
       : null,
+    uploadedAt: trustedClocks && typeof value.uploadedAt === 'string' ? value.uploadedAt : null,
     cachedAt: typeof value.cachedAt === 'string' ? value.cachedAt : new Date(0).toISOString(),
   }
 }
@@ -141,14 +149,15 @@ function readCache(scope: LocalNoteSearchScope): CachedNoteContent[] {
     return []
   }
   if (!isRecord(parsed) ||
-      parsed.schemaVersion !== 1 ||
+      (parsed.schemaVersion !== 1 && parsed.schemaVersion !== 2) ||
       parsed.ownerId !== scope.ownerId ||
       parsed.serverBinding !== scope.serverBinding ||
       !Array.isArray(parsed.notes)) {
     return []
   }
+  const trustedClocks = parsed.schemaVersion === 2
   return parsed.notes
-    .map(normalizeNote)
+    .map((note) => normalizeNote(note, trustedClocks))
     .filter((note): note is CachedNoteContent => note !== null)
 }
 
@@ -156,7 +165,7 @@ function writeCache(scope: LocalNoteSearchScope, notes: readonly CachedNoteConte
   const key = cacheStorageKey(scope)
   if (!key) return false
   const next: StoredLocalNoteSearchCache = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     ownerId: scope.ownerId,
     serverBinding: scope.serverBinding,
     notes: [...notes]
@@ -194,12 +203,23 @@ export function cacheNoteContent(
   if (!nonEmpty(input.noteId) || !nonEmpty(input.versionId) || !nonEmpty(input.title)) return false
   const notes = readCache(scope)
   const previous = notes.find((note) => note.noteId === input.noteId)
+  // An explicit null means the server has no trusted edit clock for this
+  // version. Only an omitted field may inherit the previous cached value.
+  const hasField = (field: keyof CacheNoteContentInput) =>
+    Object.prototype.hasOwnProperty.call(input, field)
   const next: CachedNoteContent = {
     noteId: input.noteId,
     versionId: input.versionId,
     title: input.title.slice(0, 500),
-    createdAt: input.createdAt ?? previous?.createdAt ?? null,
-    updatedAt: input.updatedAt ?? previous?.updatedAt ?? null,
+    createdAt: hasField('createdAt')
+      ? input.createdAt ?? null
+      : previous?.createdAt ?? null,
+    updatedAt: hasField('updatedAt')
+      ? input.updatedAt ?? null
+      : previous?.updatedAt ?? null,
+    uploadedAt: hasField('uploadedAt')
+      ? input.uploadedAt ?? null
+      : previous?.uploadedAt ?? null,
     bodyBlocks: bodyBlocksFromBlocks(input.blocks),
     summary: (input.summary ?? previous?.summary ?? '').slice(0, MAX_FIELD_CHARACTERS),
     overview: (input.overview ?? previous?.overview ?? '').slice(0, MAX_FIELD_CHARACTERS),
@@ -287,6 +307,7 @@ function draftOverlay(
         title: draft.title,
         createdAt: draft.updatedAt,
         updatedAt: draft.updatedAt,
+        uploadedAt: null,
         bodyBlocks: [],
         summary: '',
         overview: '',
@@ -382,12 +403,17 @@ function toSearchResult(candidate: CandidateNote, params: GlobalSearchParams): S
 
 function compareResults(params: GlobalSearchParams, left: SearchResult, right: SearchResult): number {
   if (params.sort === 'recent_edited' || params.sort === 'recent_created') {
-    const leftValue = params.sort === 'recent_created' ? left.createdAt : left.updatedAt
-    const rightValue = params.sort === 'recent_created' ? right.createdAt : right.updatedAt
+    const leftValue = params.sort === 'recent_created'
+      ? left.createdAt
+      : left.updatedAt ?? left.createdAt
+    const rightValue = params.sort === 'recent_created'
+      ? right.createdAt
+      : right.updatedAt ?? right.createdAt
     return (Date.parse(rightValue ?? '') || 0) - (Date.parse(leftValue ?? '') || 0)
   }
   return (right.score ?? 0) - (left.score ?? 0)
-    || (Date.parse(right.updatedAt ?? '') || 0) - (Date.parse(left.updatedAt ?? '') || 0)
+    || (Date.parse(right.updatedAt ?? right.createdAt ?? '') || 0)
+      - (Date.parse(left.updatedAt ?? left.createdAt ?? '') || 0)
 }
 
 /**
