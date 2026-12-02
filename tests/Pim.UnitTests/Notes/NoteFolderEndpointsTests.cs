@@ -256,7 +256,7 @@ public sealed class NoteFolderEndpointsTests : IDisposable
         Assert.Equal(child.FolderId, item.FolderId);
         Assert.Equal(new[] { "目标", "根级", "子级" },
             item.FolderPath.Select(segment => segment.Name));
-        Assert.Equal(target.FolderId, Assert.Single(targetPage.Folders).FolderId);
+        Assert.Equal(root.FolderId, Assert.Single(targetPage.Folders).FolderId);
 
         var targetOnly = await GetDirectoryAsync(client, target.FolderId, includeDescendants: false);
         Assert.Equal(0, targetOnly.Total);

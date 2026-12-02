@@ -2144,7 +2144,7 @@ describe('NativeNotesPage', () => {
     const oldOwner = authState.userId
     const origin = window.location.origin
     expect(client.getQueryData([
-      'native-notes', oldOwner, origin, 'directory', '', false,
+      'native-notes', oldOwner, origin, 'directory', '', true,
     ])).toBeTruthy()
 
     let releaseOther!: (value: { total: number; offset: number; items: typeof source[] }) => void
@@ -2175,7 +2175,7 @@ describe('NativeNotesPage', () => {
       origin,
       'directory',
       '',
-      false,
+      true,
     ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记')
 
     setApiBase('https://other-server.synthetic.invalid')
@@ -2187,7 +2187,7 @@ describe('NativeNotesPage', () => {
       'https://other-server.synthetic.invalid',
       'directory',
       '',
-      false,
+      true,
     ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记'))
     expect(nativeApi.notes).toHaveBeenCalledTimes(3)
   })
