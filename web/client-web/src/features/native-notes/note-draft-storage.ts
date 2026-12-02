@@ -6,6 +6,7 @@ import {
   setPersistentString,
 } from '@/lib/storage'
 import {
+  jsonValuesEqual,
   sha256Hex,
   type ExistingInkInput,
   type ExistingPhotoInput,
@@ -64,6 +65,8 @@ type SavedInkDraftBlock = {
   readonly path?: string
   readonly sha256?: string
   readonly previewSha256?: string
+  readonly rawInkJson?: string
+  readonly rawInkJsonSize?: number
   readonly sizeBytes?: number
   readonly bytesBase64?: string
   readonly ink?: Record<string, unknown>
@@ -176,6 +179,8 @@ export interface FrozenDraftMaterialExport {
   readonly fileIndex: number | null
   readonly bytesBase64: string | null
   readonly ink?: Record<string, unknown>
+  readonly rawInkJson?: string | null
+  readonly rawInkJsonSize?: number | null
   readonly verified: boolean
   readonly error?: string
 }
@@ -528,6 +533,8 @@ function inkMaterialPath(blockId: string, sha256: string): string {
   return `assets/${blockId}-${sha256}.png`
 }
 
+const storedDraftEncoder = new TextEncoder()
+
 /**
  * Persist the exact material object that was frozen for an upload, not only its block id.
  * A later current version may reuse the same block id with a different photo or without the
@@ -562,6 +569,9 @@ function fixedInkPayload(
   if (!isNonNegativeInteger(block.fileIndex) || !block.bytes.length) return null
   const path = inkMaterialPath(block.id, block.sha256)
   if (block.path !== undefined && block.path !== path) return null
+  const rawInkJson = block.rawInkJson ?? JSON.stringify(block.ink)
+  const rawInkJsonSize = storedDraftEncoder.encode(rawInkJson).length
+  if (!rawInkJsonSize) return null
   return {
     kind: 'ink',
     id: block.id,
@@ -573,6 +583,8 @@ function fixedInkPayload(
     sizeBytes: block.bytes.length,
     bytesBase64: bytesToBase64(block.bytes),
     ink: block.ink,
+    rawInkJson,
+    rawInkJsonSize,
     fileIndex: block.fileIndex,
   }
 }
@@ -601,6 +613,15 @@ function storedPhotoInput(stored: SavedPhotoDraftBlock): ExistingPhotoInput | nu
 function storedInkInput(stored: SavedInkDraftBlock): ExistingInkInput | null {
   if (!isRecord(stored.ink)) return null
   if (!isSha256Hex(stored.sha256) || !isSha256Hex(stored.previewSha256)) return null
+  if (typeof stored.rawInkJson !== 'string' || !stored.rawInkJson) return null
+  if (!isNonNegativeInteger(stored.rawInkJsonSize)) return null
+  const rawInkJsonBytes = storedDraftEncoder.encode(stored.rawInkJson)
+  if (rawInkJsonBytes.length !== stored.rawInkJsonSize) return null
+  try {
+    JSON.parse(stored.rawInkJson)
+  } catch {
+    return null
+  }
   if (!isNonNegativeInteger(stored.sizeBytes) || !isNonNegativeInteger(stored.fileIndex)) return null
   const path = inkMaterialPath(stored.id, stored.sha256)
   if (stored.path !== path || stored.materialId !== path) return null
@@ -614,6 +635,8 @@ function storedInkInput(stored: SavedInkDraftBlock): ExistingInkInput | null {
     bytes,
     path,
     previewSha256: stored.previewSha256,
+    rawInkJson: stored.rawInkJson,
+    rawInkJsonSize: stored.rawInkJsonSize,
   }
 }
 
@@ -629,7 +652,27 @@ async function verifyStoredFixedMember(
         : { ok: false, error: `成员摘要不一致（${actual} != ${input.sha256}）` }
     }
     const ink = input as ExistingInkInput
-    const inkActual = await sha256Hex(new TextEncoder().encode(JSON.stringify(ink.ink)))
+    if (typeof ink.rawInkJson !== 'string' || !ink.rawInkJson ||
+        !isNonNegativeInteger(ink.rawInkJsonSize)) {
+      return { ok: false, error: '缺少冻结 ink 原始 JSON 或长度' }
+    }
+    const inkJsonBytes = storedDraftEncoder.encode(ink.rawInkJson)
+    if (inkJsonBytes.length !== ink.rawInkJsonSize) {
+      return {
+        ok: false,
+        error: `ink 原始 JSON 长度不一致（${inkJsonBytes.length} != ${ink.rawInkJsonSize}）`,
+      }
+    }
+    let parsedRawInk: unknown
+    try {
+      parsedRawInk = JSON.parse(ink.rawInkJson)
+    } catch {
+      return { ok: false, error: 'ink 原始 JSON 无法解析' }
+    }
+    if (!jsonValuesEqual(parsedRawInk, ink.ink)) {
+      return { ok: false, error: 'ink 解析对象与原始 JSON 不一致' }
+    }
+    const inkActual = await sha256Hex(inkJsonBytes)
     if (inkActual !== ink.sha256) {
       return {
         ok: false,
@@ -1389,6 +1432,14 @@ export async function buildCandidateDraftExport(
         fileIndex: typeof stored.fileIndex === 'number' ? stored.fileIndex : null,
         bytesBase64: typeof stored.bytesBase64 === 'string' ? stored.bytesBase64 : null,
         ...(stored.kind === 'ink' && isRecord(stored.ink) ? { ink: stored.ink } : {}),
+        ...(stored.kind === 'ink'
+          ? {
+            rawInkJson: typeof stored.rawInkJson === 'string' ? stored.rawInkJson : null,
+            rawInkJsonSize: typeof stored.rawInkJsonSize === 'number'
+              ? stored.rawInkJsonSize
+              : null,
+          }
+          : {}),
         verified: false,
         error: '固定材料身份、原件字节或长度不完整',
       })
@@ -1409,6 +1460,12 @@ export async function buildCandidateDraftExport(
       fileIndex: stored.fileIndex ?? null,
       bytesBase64: stored.bytesBase64 ?? null,
       ...(stored.kind === 'ink' ? { ink: stored.ink } : {}),
+      ...(stored.kind === 'ink'
+        ? {
+          rawInkJson: (input as ExistingInkInput).rawInkJson ?? null,
+          rawInkJsonSize: (input as ExistingInkInput).rawInkJsonSize ?? null,
+        }
+        : {}),
       verified: verifiedMember,
       ...(verifiedMember
         ? {}

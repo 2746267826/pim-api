@@ -13,6 +13,7 @@ import type {
 import { resetUnsavedDraftsForTests } from '@/lib/unsaved-drafts'
 import {
   NOTE_DRAFT_MAX_AGE_MS,
+  buildCandidateDraftExport,
   candidateDraftStorageKey,
   loadCandidateDraft,
   loadNoteDraft,
@@ -845,7 +846,7 @@ describe('native note online save', () => {
     expect(localStorage.getItem(candidateDraftStorageKey(draftScope, slotCandidateId)!)).not.toBeNull()
   })
 
-  it('独立候选的固定 ink JSON 被篡改时，重开保留候选并阻止上传', async () => {
+  it('独立候选的固定 ink 原始 JSON 被篡改时，重开保留候选并阻止上传', async () => {
     const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
     expect(saveNoteDraft(draftScope, {
       title: '旧版本本机草稿',
@@ -877,7 +878,7 @@ describe('native note online save', () => {
       blocks: Array<Record<string, unknown>>
     }
     const inkBlock = raw.blocks.find((block) => block.kind === 'ink')!
-    inkBlock.ink = { width: 321, height: 240, strokes: [] }
+    inkBlock.rawInkJson = String(inkBlock.rawInkJson).replace('"width":320', '"width":321')
     localStorage.setItem(key, JSON.stringify(raw))
 
     const api = createApi('Uploaded')
@@ -891,6 +892,96 @@ describe('native note online save', () => {
     expect(saveButtons.every((button) => (button as HTMLButtonElement).disabled)).toBe(true)
     expect(api.clone).not.toHaveBeenCalled()
     expect(api.complete).not.toHaveBeenCalled()
+    expect(localStorage.getItem(candidateDraftStorageKey(draftScope, slotCandidateId)!)).not.toBeNull()
+  })
+
+  it('源 JSON 含 320.0 的冻结 ink 重开恢复导出完整，篡改原 JSON 后阻断并保留候选', async () => {
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    expect(saveNoteDraft(draftScope, {
+      title: '旧版本本机草稿',
+      blocks: [{ kind: 'markdown', id: blockId, text: '旧版本正文' }],
+      baseVersionId: oldBaseVersionId,
+    }).ok).toBe(true)
+    const rawInkJson = '{"width":320.0,"height":240,"strokes":[]}'
+    const rawInkJsonSize = 41
+    const inkSha256 = 'f8b4148287777249c024c65dc21fe314c263044554b8907ec66e7124df23af71'
+    const previewSha256 = '787c798e39a5bc1910355bae6d0cd87a36b2e10fd0202a83e3bb6b005da83472'
+    expect(saveCandidateDraft(draftScope, {
+      title: '320.0 固定 ink 候选',
+      blocks: [
+        { kind: 'markdown', id: blockId, text: '候选正文' },
+        {
+          kind: 'ink',
+          id: 'ink-320',
+          ink: { width: 320, height: 240, strokes: [] },
+          sha256: inkSha256,
+          previewSha256,
+          fileIndex: 3,
+          bytes: new Uint8Array([4, 5, 6]),
+          rawInkJson,
+          rawInkJsonSize,
+        },
+      ],
+      baseVersionId: versionId,
+      candidateVersionId: slotCandidateId,
+      candidateInputSha256: 'd'.repeat(64),
+    }).ok).toBe(true)
+
+    const api = createApi('Uploaded')
+    api.receipt.mockImplementation(async (id: string) => {
+      if (id === slotCandidateId) throw new Error('候选尚未形成完整版本')
+      return receiptFor({ ...material.upload, versionId: id }, 'c'.repeat(64))
+    })
+    renderEditor(api, vi.fn(), versionId, false)
+
+    expect(await screen.findByText('发现独立的待确认候选草稿')).toBeTruthy()
+    await userEvent.click(await screen.findByRole('button', { name: '恢复候选继续编辑' }))
+    expect(await screen.findByText('已恢复独立候选草稿及固定原件；原主草稿和候选槽仍保留，不会互相覆盖。'))
+      .toBeTruthy()
+    const loaded = loadCandidateDraft(draftScope, slotCandidateId)
+    if (loaded.status !== 'ok') throw new Error('candidate should stay readable')
+    const exported = await buildCandidateDraftExport(loaded.draft)
+    expect(exported.verification).toMatchObject({ ok: true, missingBlockCount: 0 })
+    const payload = JSON.parse(exported.json) as {
+      complete: boolean
+      materials: Array<Record<string, unknown>>
+    }
+    expect(payload.complete).toBe(true)
+    const ink = payload.materials.find((item) => item.kind === 'ink')!
+    expect(ink).toMatchObject({
+      verified: true,
+      sha256: inkSha256,
+      previewSha256,
+      rawInkJson,
+      rawInkJsonSize,
+      ink: { width: 320, height: 240, strokes: [] },
+    })
+    expect(api.clone).not.toHaveBeenCalled()
+    expect(api.complete).not.toHaveBeenCalled()
+
+    cleanup()
+    const key = candidateDraftStorageKey(draftScope, slotCandidateId)!
+    const tamperedRaw = JSON.parse(localStorage.getItem(key)!) as {
+      blocks: Array<Record<string, unknown>>
+    }
+    tamperedRaw.blocks.find((block) => block.kind === 'ink')!.rawInkJson =
+      '{"width":321.0,"height":240,"strokes":[]}'
+    localStorage.setItem(key, JSON.stringify(tamperedRaw))
+    const tamperedApi = createApi('Uploaded')
+    tamperedApi.receipt.mockImplementation(async (id: string) => {
+      if (id === slotCandidateId) throw new Error('候选尚未形成完整版本')
+      return receiptFor({ ...material.upload, versionId: id }, 'c'.repeat(64))
+    })
+    renderEditor(tamperedApi, vi.fn(), versionId, false)
+
+    expect(await screen.findByText('发现独立的待确认候选草稿')).toBeTruthy()
+    await userEvent.click(await screen.findByRole('button', { name: '恢复候选继续编辑' }))
+    expect(await screen.findByText('冻结候选固定材料不完整，已阻止保存')).toBeTruthy()
+    expect((await screen.findAllByText(/ink 摘要不一致/)).length).toBeGreaterThan(0)
+    const saveButtons = screen.getAllByRole('button', { name: '保存笔记' })
+    expect(saveButtons.every((button) => (button as HTMLButtonElement).disabled)).toBe(true)
+    expect(tamperedApi.clone).not.toHaveBeenCalled()
+    expect(tamperedApi.complete).not.toHaveBeenCalled()
     expect(localStorage.getItem(candidateDraftStorageKey(draftScope, slotCandidateId)!)).not.toBeNull()
   })
 

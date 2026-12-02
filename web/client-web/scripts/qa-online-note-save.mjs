@@ -512,8 +512,10 @@ async function uploadMediaNoteMaterial(token, noteId, baseVersionId, title, body
   const includePhoto = options.includePhoto !== false
   const includeInk = options.includeInk !== false
   const inkBytes = options.inkBytes ?? PNG_ONE_PIXEL
-  const ink = { width: 320, height: 240, strokes: [] }
-  const inkJson = JSON.stringify(ink)
+  const ink = options.rawInkJson
+    ? JSON.parse(options.rawInkJson)
+    : { width: 320, height: 240, strokes: [] }
+  const inkJson = options.rawInkJson ?? JSON.stringify(ink)
   const inkHash = sha256(Buffer.from(inkJson))
   const photoPath = `assets/${photoAssetId}.png`
   const inkPath = `assets/${inkBlockId}-${inkHash}.png`
@@ -536,20 +538,29 @@ async function uploadMediaNoteMaterial(token, noteId, baseVersionId, title, body
     createdAtMillis: 1,
     blocks,
   }
-  const noteRaw = Buffer.from(JSON.stringify(note), 'utf8')
-  const rendered = [
-    body,
-    ...(includePhoto ? [`![照片](${photoPath})`] : []),
-    ...(includeInk ? [`![手写卡片](${inkPath})\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->`] : []),
-  ].join('\n\n')
-  const markdown = Buffer.from(rendered, 'utf8')
-  const inputJson = JSON.stringify({
+  let noteText = JSON.stringify(note)
+  let inputText = JSON.stringify({
     schemaVersion: 1,
     id: versionId,
     createdAtMillis: 2,
     note,
     recordings: [],
   })
+  if (options.rawInkJson) {
+    const canonicalInk = JSON.stringify(ink)
+    assert(noteText.includes(canonicalInk), '源 JSON 中的 ink 块不可替换')
+    assert(inputText.includes(canonicalInk), '源 input 中的 ink 块不可替换')
+    noteText = noteText.replace(canonicalInk, inkJson)
+    inputText = inputText.replace(canonicalInk, inkJson)
+  }
+  const noteRaw = Buffer.from(noteText, 'utf8')
+  const rendered = [
+    body,
+    ...(includePhoto ? [`![照片](${photoPath})`] : []),
+    ...(includeInk ? [`![手写卡片](${inkPath})\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->`] : []),
+  ].join('\n\n')
+  const markdown = Buffer.from(rendered, 'utf8')
+  const inputJson = inputText
   const files = [
     { path: 'note.json', kind: 'Document', sha256: sha256(noteRaw), sizeBytes: noteRaw.length },
     { path: 'document.md', kind: 'Markdown', sha256: sha256(markdown), sizeBytes: markdown.length },
@@ -649,6 +660,7 @@ async function uploadMediaNoteMaterial(token, noteId, baseVersionId, title, body
         fileIndex: fileIndex(inkPath),
         bytes: inkBytes,
         ink,
+        rawInkJson: inkJson,
       }
       : null,
   }
@@ -1738,6 +1750,121 @@ try {
       originalInkRecovered: true,
       sameIdCurrentPhotoIgnored: true,
       tamperedInkJsonRejected: true,
+    }
+  })
+
+  await check('源 JSON 含 320.0 的冻结 ink 重开恢复导出完整，篡改原始 JSON 后阻断并保留候选', async () => {
+    const rawInkJson = '{"width":320.0,"height":240,"strokes":[]}'
+    const rawInkJsonSize = Buffer.byteLength(rawInkJson)
+    const noteId = randomUUID()
+    const baseTitle = `非规范 ink 基线 ${suffix}`
+    const baseBody = `非规范 ink 基线正文 ${suffix}`
+    const candidateTitle = `非规范 ink 候选 ${suffix}`
+    const base = await uploadMediaNoteMaterial(
+      ownerToken, noteId, null, baseTitle, baseBody, { rawInkJson })
+    assert(base.upload.phase === 'Uploaded', `非规范 ink 基线阶段=${base.upload.phase}`)
+    assert(base.ink, '非规范 ink 基线缺少手写材料')
+    assert(base.ink.rawInkJson === rawInkJson, '固定材料上传未保留原始 ink JSON')
+    const storedBase = await current(ownerToken, noteId)
+    assert(storedBase.inputJson.includes('"width":320.0'),
+      '服务端未保留源 input 中的 320.0 原始 JSON')
+    assert(JSON.parse(storedBase.inputJson).note.blocks
+      .find((block) => block.id === base.ink.blockId)?.ink?.width === 320,
+    '服务端解析后的 ink 尺寸不是 320')
+
+    const freezePage = await newPage(ownerContext, 'owner-fixed-ink-320-freeze')
+    await freezePage.route('**/api/v1/native-notes/versions/*/clone', (route) => route.abort())
+    await openNote(freezePage, noteId, baseTitle, baseBody)
+    await freezePage.locator('input#native-note-title').fill(candidateTitle)
+    await freezePage.getByRole('button', { name: '保存笔记' }).first().click()
+    await freezePage.waitForFunction((target) => Object.keys(localStorage).some((key) =>
+      key.includes(`/${target}/candidate/`)), noteId, { timeout: 30000 })
+    const seeded = await freezePage.evaluate((target) => {
+      const key = Object.keys(localStorage).find((item) =>
+        item.includes(`/${target}/candidate/`))
+      if (!key) return null
+      return { key, draft: JSON.parse(localStorage.getItem(key)) }
+    }, noteId)
+    assert(seeded?.draft, '320.0 冻结候选未落盘')
+    assert(seeded.draft.candidateVersionId, '320.0 冻结候选缺少候选 ID')
+    const frozenInk = seeded.draft.blocks.find((block) => block.kind === 'ink')
+    assert(frozenInk?.rawInkJson === rawInkJson, `冻结草稿未保留原始 ink JSON：${brief(frozenInk)}`)
+    assert(frozenInk.rawInkJsonSize === rawInkJsonSize,
+      `冻结草稿原始 ink JSON 长度=${frozenInk.rawInkJsonSize}`)
+    assert(frozenInk.sha256 === base.ink.sha256, '冻结草稿 ink 摘要与源包不一致')
+    assert(frozenInk.ink?.width === 320, '冻结草稿解析对象尺寸不是 320')
+    const mainKey = seeded.key.replace(/\/candidate\/[^/]+$/, '')
+    await freezePage.close()
+
+    const page = await newPage(ownerContext, 'owner-fixed-ink-320-reopen')
+    const submissions = trackSubmissions(page)
+    await page.goto(`${WEB_BASE}/native-notes?note=${noteId}`, { waitUntil: 'domcontentloaded' })
+    await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await page.getByText('发现独立的待确认候选草稿').waitFor({ timeout: 30000 })
+    const downloadPromise = page.waitForEvent('download', { timeout: 15000 })
+    await page.getByRole('button', { name: '下载候选草稿' }).first().click()
+    const exported = JSON.parse(readFileSync(await (await downloadPromise).path(), 'utf8'))
+    assert(exported.complete === true, `320.0 冻结 ink 导出未标记完整：${brief(exported.verification)}`)
+    const exportedInk = (exported.materials ?? []).find((item) => item.kind === 'ink')
+    assert(exportedInk?.verified === true, `320.0 冻结 ink 导出未通过校验：${brief(exportedInk)}`)
+    assert(exportedInk.rawInkJson === rawInkJson, '候选导出未保留原始 ink JSON')
+    assert(exportedInk.rawInkJsonSize === rawInkJsonSize, '候选导出未保留原始 ink JSON 长度')
+    assert(exportedInk.sha256 === base.ink.sha256, '候选导出 ink 摘要与源包不一致')
+    assert(exportedInk.previewSha256 === base.ink.previewSha256, '候选导出预览摘要不一致')
+    assert(exportedInk.ink?.width === 320, '候选导出解析对象尺寸不是 320')
+    assert(Buffer.from(exportedInk.bytesBase64, 'base64').equals(base.ink.bytes),
+      '候选导出丢失原始预览字节')
+
+    await page.getByRole('button', { name: '恢复候选继续编辑' }).click()
+    await page.waitForFunction((expected) => {
+      const element = document.querySelector('input[aria-label="笔记标题"]')
+      return element && element.value === expected
+    }, candidateTitle, { timeout: 30000 })
+    assert(submissions.length === 0, `320.0 冻结 ink 恢复时发起了上传：${submissions.length}`)
+
+    await page.evaluate(({ slotKey }) => {
+      const slot = JSON.parse(localStorage.getItem(slotKey))
+      const ink = slot.blocks.find((block) => block.kind === 'ink')
+      ink.rawInkJson = ink.rawInkJson.replace('320.0', '321.0')
+      localStorage.setItem(slotKey, JSON.stringify(slot))
+    }, { slotKey: seeded.key })
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await page.getByText('发现独立的待确认候选草稿').waitFor({ timeout: 30000 })
+    await page.getByRole('button', { name: '恢复候选继续编辑' }).click()
+    await page.getByText('冻结候选固定材料不完整，已阻止保存').waitFor({ timeout: 30000 })
+    await page.getByText(/ink 摘要不一致/).first().waitFor({ timeout: 30000 })
+    assert(await page.getByRole('button', { name: '保存笔记' }).first().isDisabled(),
+      '320.0 原始 ink JSON 被篡改后仍允许保存')
+    assert(submissions.length === 0, `320.0 原始 ink JSON 被篡改后仍发起上传：${submissions.length}`)
+    assert(await page.evaluate((key) => localStorage.getItem(key), seeded.key),
+      '320.0 原始 ink JSON 被篡改后候选槽被误清')
+    assert(await page.evaluate((key) => localStorage.getItem(key), mainKey),
+      '320.0 原始 ink JSON 被篡改后主槽被误清')
+
+    const tamperedDownload = page.waitForEvent('download', { timeout: 15000 })
+    await page.getByRole('button', { name: '下载候选草稿' }).first().click()
+    const tampered = JSON.parse(readFileSync(await (await tamperedDownload).path(), 'utf8'))
+    assert(tampered.complete === false, '篡改 320.0 原始 ink JSON 后导出错误标记为完整')
+    const tamperedInk = (tampered.materials ?? []).find((item) => item.kind === 'ink')
+    assert(tamperedInk?.verified === false, '篡改 320.0 原始 ink JSON 后导出错误标记为已校验')
+    assert(tamperedInk.rawInkJson === '{"width":321.0,"height":240,"strokes":[]}',
+      '篡改后导出未保留待处理的原始 ink JSON')
+    assert(tamperedInk.rawInkJsonSize === rawInkJsonSize, '篡改后导出丢失原始 ink JSON 长度')
+    assert(tamperedInk.sha256 === base.ink.sha256, '篡改后导出丢失原始 ink 摘要')
+    assert(tamperedInk.previewSha256 === base.ink.previewSha256, '篡改后导出丢失原始预览摘要')
+    assert(Buffer.from(tamperedInk.bytesBase64, 'base64').equals(base.ink.bytes),
+      '篡改后导出丢失原始预览字节')
+    await capture(page, '14c-owner-fixed-ink-320-incomplete')
+    await page.close()
+    return {
+      noteId,
+      candidateVersionId: seeded.draft.candidateVersionId,
+      rawInkJson,
+      rawInkJsonSize,
+      nonCanonicalInkRecovered: true,
+      nonCanonicalInkExported: true,
+      tamperedRawInkJsonRejected: true,
     }
   })
 

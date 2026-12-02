@@ -336,7 +336,7 @@ describe('原生笔记本机草稿存储', () => {
     expect(payload.blocks.find((block) => block.id === 'photo-saved')).not.toHaveProperty('bytesBase64')
   })
 
-  it('冻结 ink JSON 被篡改时恢复和导出均判不完整，且候选槽保留', async () => {
+  it('冻结 ink 原始 JSON 被篡改时恢复和导出均判不完整，且候选槽保留', async () => {
     const saved = saveCandidateDraft(scope, {
       title: 'ink 摘要候选',
       blocks: [markdown, savedPhoto, savedInk],
@@ -350,7 +350,7 @@ describe('原生笔记本机草稿存储', () => {
       blocks: Array<Record<string, unknown>>
     }
     const inkBlock = raw.blocks.find((block) => block.kind === 'ink')!
-    inkBlock.ink = { width: 321, height: 240, strokes: [] }
+    inkBlock.rawInkJson = String(inkBlock.rawInkJson).replace('"width":320', '"width":321')
     localStorage.setItem(key, JSON.stringify(raw))
 
     const loaded = loadCandidateDraft(scope, 'candidate-ink-tampered', now)
@@ -359,6 +359,8 @@ describe('原生笔记本机草稿存储', () => {
       sha256: savedInk.sha256,
       previewSha256: savedInk.previewSha256,
       bytesBase64: 'BAUG',
+      ink: savedInk.ink,
+      rawInkJson: '{"width":321,"height":240,"strokes":[]}',
     })
 
     const restored = await restoreStoredBlocksVerified(loaded.draft, [savedInk])
@@ -381,9 +383,89 @@ describe('原生笔记本机草稿存储', () => {
       sha256: savedInk.sha256,
       previewSha256: savedInk.previewSha256,
       sizeBytes: 3,
+      rawInkJson: '{"width":321,"height":240,"strokes":[]}',
+      rawInkJsonSize: 39,
     })
     expect([...Buffer.from(String(ink.bytesBase64), 'base64')]).toEqual([4, 5, 6])
     expect(loadCandidateDraft(scope, 'candidate-ink-tampered', now).status).toBe('ok')
+  })
+
+  it('源 JSON 含 320.0 的冻结 ink 按原字节恢复导出，篡改原 JSON 或长度即阻断', async () => {
+    const rawInkJson = '{"width":320.0,"height":240,"strokes":[]}'
+    const rawInkJsonSize = 41
+    const nonCanonicalInk: MaterialDraftBlock = {
+      kind: 'ink',
+      id: 'ink-320',
+      ink: { width: 320, height: 240, strokes: [] },
+      sha256: 'f8b4148287777249c024c65dc21fe314c263044554b8907ec66e7124df23af71',
+      previewSha256: savedInk.previewSha256,
+      fileIndex: 4,
+      bytes: new Uint8Array([4, 5, 6]),
+      rawInkJson,
+      rawInkJsonSize,
+    }
+    const candidateId = 'candidate-ink-320'
+    const saved = saveCandidateDraft(scope, {
+      title: '320.0 冻结 ink 候选',
+      blocks: [markdown, nonCanonicalInk],
+      baseVersionId: 'version-1',
+      candidateVersionId: candidateId,
+      candidateInputSha256: 'd'.repeat(64),
+    }, now)
+    expect(saved.ok).toBe(true)
+
+    const loaded = loadCandidateDraft(scope, candidateId, now)
+    if (loaded.status !== 'ok') throw new Error('candidate should stay readable')
+    const restored = await restoreStoredBlocksVerified(loaded.draft, [])
+    expect(restored.verification.ok).toBe(true)
+    const exported = await buildCandidateDraftExport(loaded.draft, now)
+    expect(exported.verification).toMatchObject({ ok: true, missingBlockCount: 0 })
+    const payload = JSON.parse(exported.json) as {
+      complete: boolean
+      materials: Array<Record<string, unknown>>
+    }
+    expect(payload.complete).toBe(true)
+    const ink = payload.materials.find((item) => item.kind === 'ink')!
+    expect(ink).toMatchObject({
+      verified: true,
+      sha256: nonCanonicalInk.sha256,
+      previewSha256: savedInk.previewSha256,
+      rawInkJson,
+      rawInkJsonSize,
+      sizeBytes: 3,
+      ink: { width: 320, height: 240, strokes: [] },
+    })
+    expect([...Buffer.from(String(ink.bytesBase64), 'base64')]).toEqual([4, 5, 6])
+
+    const key = candidateDraftStorageKey(scope, candidateId)!
+    const tamperRaw = (raw: string, replacement: string) => {
+      const record = JSON.parse(raw) as { blocks: Array<Record<string, unknown>> }
+      const block = record.blocks.find((item) => item.kind === 'ink')!
+      block.rawInkJson = replacement
+      localStorage.setItem(key, JSON.stringify(record))
+    }
+    tamperRaw(localStorage.getItem(key)!, '{"width":321.0,"height":240,"strokes":[]}')
+    const tampered = loadCandidateDraft(scope, candidateId, now)
+    if (tampered.status !== 'ok') throw new Error('tampered candidate should stay readable')
+    const rejected = await restoreStoredBlocksVerified(tampered.draft, [])
+    expect(rejected.verification.ok).toBe(false)
+    expect(rejected.verification.reason).toContain('ink 摘要不一致')
+    const tamperedExport = await buildCandidateDraftExport(tampered.draft, now)
+    expect(JSON.parse(tamperedExport.json)).toMatchObject({ complete: false })
+    expect(loadCandidateDraft(scope, candidateId, now).status).toBe('ok')
+
+    tamperRaw(localStorage.getItem(key)!, rawInkJson)
+    const record = JSON.parse(localStorage.getItem(key)!) as {
+      blocks: Array<Record<string, unknown>>
+    }
+    record.blocks.find((item) => item.kind === 'ink')!.rawInkJsonSize = rawInkJsonSize + 1
+    localStorage.setItem(key, JSON.stringify(record))
+    const wrongLength = loadCandidateDraft(scope, candidateId, now)
+    if (wrongLength.status !== 'ok') throw new Error('length-tampered candidate should stay readable')
+    const lengthRejected = await restoreStoredBlocksVerified(wrongLength.draft, [])
+    expect(lengthRejected.verification.ok).toBe(false)
+    expect(lengthRejected.verification.reason).toContain('固定材料身份、原件字节或长度不一致')
+    expect(loadCandidateDraft(scope, candidateId, now).status).toBe('ok')
   })
 
   it('满配额时旧主槽与候选槽仍可枚举、读取、恢复和导出，新写入被拒绝', async () => {
