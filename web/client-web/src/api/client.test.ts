@@ -70,8 +70,9 @@ describe('apiFetch 基础行为', () => {
           }, { once: true })
         })))
       const request = apiFetch('/api/v1/search?q=secret-token', {}, { timeoutMs: 5 })
+        .catch((failure) => failure)
       await vi.advanceTimersByTimeAsync(5)
-      const error = await request.catch((failure) => failure) as ApiError
+      const error = await request as ApiError
 
       expect(error).toBeInstanceOf(ApiError)
       expect(error.message).toContain('请求超时')
