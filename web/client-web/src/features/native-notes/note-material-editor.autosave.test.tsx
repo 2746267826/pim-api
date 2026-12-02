@@ -792,8 +792,9 @@ describe('native note online save', () => {
     expect(localStorage.getItem(candidateDraftStorageKey(draftScope, slotCandidateId)!)).not.toBeNull()
 
     await userEvent.click(screen.getByRole('button', { name: '恢复候选继续编辑' }))
-    const title = screen.getByLabelText('笔记标题') as HTMLInputElement
-    expect(title.value).toBe('独立候选草稿')
+    await waitFor(() => {
+      expect((screen.getByLabelText('笔记标题') as HTMLInputElement).value).toBe('独立候选草稿')
+    })
     expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toBe('候选正文')
     expect(loadCandidateDraft(draftScope, slotCandidateId).status).toBe('ok')
     expect(loadNoteDraft(draftScope).status).toBe('ok')
