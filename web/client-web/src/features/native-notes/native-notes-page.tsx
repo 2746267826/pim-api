@@ -136,6 +136,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const [dialogError, setDialogError] = useState('')
   const [objectMenu, setObjectMenu] = useState<ObjectMenuState | null>(null)
   const objectMenuRef = useRef<HTMLDivElement>(null)
+  const dialogTriggerRef = useRef<HTMLElement | null>(null)
   const [seed, setSeed] = useState<NoteEditorSeed | null>(null)
   const [legacyBusy, setLegacyBusy] = useState('')
   const [packageBusy, setPackageBusy] = useState(false)
@@ -411,7 +412,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     return window.confirm(`${DIRTY_DRAFT_NOTICE}\n\n${reason}`)
   }
 
-  function openCreateFolderDialog() {
+  function openCreateFolderDialog(trigger: HTMLElement | null) {
+    dialogTriggerRef.current = trigger
     setObjectMenu(null)
     setNewFolderName('')
     setNewFolderId('')
@@ -420,7 +422,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     setError('')
   }
 
-  function openRenameFolderDialog(folder: NativeNoteFolder) {
+  function openRenameFolderDialog(folder: NativeNoteFolder, trigger: HTMLElement | null) {
+    dialogTriggerRef.current = trigger
     setObjectMenu(null)
     setFolderNameDraft(folder.name)
     setDialogError('')
@@ -428,7 +431,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     setError('')
   }
 
-  function openMoveFolderDialog(folder: NativeNoteFolder) {
+  function openMoveFolderDialog(folder: NativeNoteFolder, trigger: HTMLElement | null) {
+    dialogTriggerRef.current = trigger
     setObjectMenu(null)
     setFolderMoveTarget('')
     setDialogError('')
@@ -436,7 +440,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     setError('')
   }
 
-  function openMoveNoteDialog(note: NoteLibraryEntry) {
+  function openMoveNoteDialog(note: NoteLibraryEntry, trigger: HTMLElement | null) {
+    dialogTriggerRef.current = trigger
     setObjectMenu(null)
     setNoteMoveTarget(note.folderId ?? '__root__')
     setDialogError('')
@@ -461,12 +466,12 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     setObjectMenu(null)
     if (menu.kind === 'folder') {
       if (selection === 'open') navigateDirectory(menu.folder.folderId, true)
-      else if (selection === 'rename') openRenameFolderDialog(menu.folder)
-      else openMoveFolderDialog(menu.folder)
+      else if (selection === 'rename') openRenameFolderDialog(menu.folder, menu.trigger)
+      else openMoveFolderDialog(menu.folder, menu.trigger)
       return
     }
     if (selection === 'open') openVersion(menu.note)
-    else if (selection === 'move') openMoveNoteDialog(menu.note)
+    else if (selection === 'move') openMoveNoteDialog(menu.note, menu.trigger)
   }
 
   function beginNew(initial?: NoteEditorSeed): boolean {
@@ -984,7 +989,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
               </div>
               <div className="flex shrink-0 items-center gap-1">
                 <Button size="sm" variant="ghost" aria-label="新建文件夹"
-                  onClick={openCreateFolderDialog}>
+                  onClick={(event) => openCreateFolderDialog(event.currentTarget)}>
                   <FolderPlus className="size-4" aria-hidden />新建文件夹
                 </Button>
                 <Button size="sm" variant="ghost" aria-label="刷新笔记库" loading={sources.isFetching}
@@ -1194,7 +1199,12 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       onSelect={selectObjectMenu}
     />}
     <Dialog open={directoryDialog !== null} onOpenChange={(open) => { if (!open) closeDirectoryDialog() }}>
-      <DialogContent className="max-w-[460px]">
+      <DialogContent className="max-w-[460px]" onCloseAutoFocus={(event) => {
+        event.preventDefault()
+        const trigger = dialogTriggerRef.current
+        dialogTriggerRef.current = null
+        if (trigger?.isConnected) trigger.focus()
+      }}>
         {directoryDialog?.kind === 'create' && <form className="flex min-h-0 flex-col" onSubmit={(event) => {
           event.preventDefault()
           void createFolder()
@@ -1414,7 +1424,8 @@ function ObjectMenu({
 }
 
 function useObjectMenuGesture<T extends HTMLElement>(
-  onManage: (x: number, y: number, trigger: T) => void,
+  onManage: (x: number, y: number, trigger: HTMLElement) => void,
+  resolveTrigger?: (container: T) => HTMLElement | null,
 ) {
   const ref = useRef<T | null>(null)
   const timerRef = useRef<number | null>(null)
@@ -1434,7 +1445,9 @@ function useObjectMenuGesture<T extends HTMLElement>(
   }, [])
 
   function openMenu(x: number, y: number) {
-    const trigger = ref.current
+    const container = ref.current
+    if (!container) return
+    const trigger = resolveTrigger?.(container) ?? container
     if (trigger) onManage(x, y, trigger)
   }
 
@@ -1512,7 +1525,13 @@ function NoteLibraryCard({
 }) {
   const primary = primaryLibraryStatus(item)
   const tags = processingTags(item.processing)
-  const gesture = useObjectMenuGesture<HTMLElement>(onManage)
+  const openButtonRef = useRef<HTMLButtonElement | null>(null)
+  const gesture = useObjectMenuGesture<HTMLElement>(onManage, (container) => {
+    const active = document.activeElement
+    return active instanceof HTMLElement && active !== container && container.contains(active)
+      ? active
+      : openButtonRef.current
+  })
   const actualPath = item.folderPath.length
     ? item.folderPath.map((segment) => segment.name).join(' / ')
     : '根目录'
@@ -1526,6 +1545,7 @@ function NoteLibraryCard({
   >
     <div className="flex items-start gap-2">
       <button
+        ref={openButtonRef}
         type="button"
         onClick={onOpen}
         className="flex min-w-0 flex-1 items-start gap-2 rounded-ctl text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/40"

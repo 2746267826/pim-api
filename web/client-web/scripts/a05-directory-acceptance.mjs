@@ -334,6 +334,11 @@ async function chooseObjectMenu(page, name) {
   await page.getByRole('menu').getByRole('menuitem', { name, exact: true }).click()
 }
 
+async function focusIsOn(locator) {
+  await locator.page().waitForTimeout(100)
+  return locator.evaluate((element) => element === document.activeElement)
+}
+
 async function moveFolderViaObjectMenu(page, folderName, targetLabel) {
   await openObjectMenuByRightClick(page, page.getByRole('button', { name: folderName, exact: true }))
   await chooseObjectMenu(page, '移动文件夹')
@@ -445,6 +450,15 @@ async function run() {
     const page = sessionA.page
     await login(page, accountA)
 
+    const newFolderButton = page.getByRole('button', { name: '新建文件夹', exact: true })
+    await newFolderButton.focus()
+    await newFolderButton.click()
+    const createEscapeDialog = page.getByRole('dialog')
+    await createEscapeDialog.waitFor()
+    await page.keyboard.press('Escape')
+    await createEscapeDialog.waitFor({ state: 'detached' })
+    check('新建文件夹 Escape 后焦点回到新建入口', await focusIsOn(newFolderButton))
+
     await createFolderViaUi(page, '项目')
     const project = await resolveFolder(tokenA, '项目')
     await enterFolder(page, '项目')
@@ -514,6 +528,14 @@ async function run() {
     check('长按目录打开对象管理菜单',
       await page.getByRole('menu').getByRole('menuitem', { name: '文件夹改名', exact: true }).count() === 1)
     await chooseObjectMenu(page, '文件夹改名')
+    const renameEscapeDialog = page.getByRole('dialog')
+    await renameEscapeDialog.waitFor()
+    await page.keyboard.press('Escape')
+    await renameEscapeDialog.waitFor({ state: 'detached' })
+    check('文件夹改名 Escape 后焦点回到原目录',
+      await focusIsOn(page.getByRole('button', { name: '项目', exact: true })))
+    await openObjectMenuByRightClick(page, page.getByRole('button', { name: '项目', exact: true }))
+    await chooseObjectMenu(page, '文件夹改名')
     const renameDialog = page.getByRole('dialog')
     await renameDialog.waitFor()
     await renameDialog.getByLabel('文件夹名称').fill('项目改名')
@@ -529,6 +551,8 @@ async function run() {
       await page.getByRole('menu').getByRole('menuitem', { name: '移动文件夹', exact: true }).count() === 1)
     await page.keyboard.press('Escape')
     await page.getByRole('menu').waitFor({ state: 'detached' })
+    check('目录对象菜单 Escape 后焦点回到原目录',
+      await focusIsOn(page.getByRole('button', { name: '项目改名', exact: true })))
 
     await openObjectMenuByRightClick(page, page.getByRole('button', { name: '项目改名', exact: true }))
     await chooseObjectMenu(page, '移动文件夹')
@@ -536,6 +560,8 @@ async function run() {
     await cancelledMoveDialog.waitFor()
     await cancelledMoveDialog.getByRole('button', { name: '取消', exact: true }).click()
     await cancelledMoveDialog.waitFor({ state: 'detached' })
+    check('移动文件夹取消后焦点回到原目录',
+      await focusIsOn(page.getByRole('button', { name: '项目改名', exact: true })))
     const afterCancel = await listFolders(tokenA)
     check('取消移动保留原父级和文件夹身份',
       afterCancel.find((folder) => folder.folderId === project.folderId)?.parentFolderId === null)
@@ -597,6 +623,23 @@ async function run() {
       project: projectNoteId,
       child: childNoteId,
     })
+
+    const rootOpenButton = page.locator(`article[data-note-id="${rootNoteId}"]`).locator('button').first()
+    await rootOpenButton.focus()
+    await page.keyboard.press('Shift+F10')
+    await page.getByRole('menu').waitFor()
+    await page.keyboard.press('Escape')
+    await page.getByRole('menu').waitFor({ state: 'detached' })
+    check('笔记对象菜单 Escape 后焦点回到打开按钮', await focusIsOn(rootOpenButton))
+
+    await rootOpenButton.focus()
+    await page.keyboard.press('Shift+F10')
+    await chooseObjectMenu(page, '移动笔记')
+    const noteMoveEscapeDialog = page.getByRole('dialog')
+    await noteMoveEscapeDialog.waitFor()
+    await page.keyboard.press('Escape')
+    await noteMoveEscapeDialog.waitFor({ state: 'detached' })
+    check('单篇移动 Escape 后焦点回到打开按钮', await focusIsOn(rootOpenButton))
 
     // Regression for the reviewed root-draft bug: a draft created with no folder
     // must stay root even when reopened while a named folder is current.

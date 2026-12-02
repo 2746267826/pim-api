@@ -1425,6 +1425,82 @@ describe('NativeNotesPage', () => {
     ))
   })
 
+  it('restores focus to the real trigger after object menus and directory dialogs close', async () => {
+    const folderId = '55555555-5555-4555-8555-555555555555'
+    const folder = {
+      folderId,
+      parentFolderId: null,
+      name: '项目',
+      createdAt: '2026-11-01T10:00:00Z',
+      updatedAt: '2026-11-01T10:00:00Z',
+    }
+    nativeApi.folders.mockResolvedValue([folder])
+    nativeApi.directory.mockResolvedValue({
+      folder: null,
+      path: [],
+      folders: [folder],
+      total: 1,
+      offset: 0,
+      items: [{ ...source, folderId: null, folderPath: [] }],
+    })
+    page()
+
+    const expectFocus = async (element: HTMLElement) => {
+      await waitFor(() => expect(document.activeElement).toBe(element))
+    }
+    const openFolderMenu = async (row: HTMLElement) => {
+      row.focus()
+      fireEvent.keyDown(row, { key: 'F10', shiftKey: true })
+      await screen.findByRole('menu')
+    }
+
+    const createButton = await screen.findByRole('button', { name: '新建文件夹' })
+    createButton.focus()
+    await userEvent.click(createButton)
+    await screen.findByRole('dialog')
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await expectFocus(createButton)
+
+    const folderRow = await screen.findByRole('button', { name: '项目' })
+    await openFolderMenu(folderRow)
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
+    await expectFocus(folderRow)
+
+    await openFolderMenu(folderRow)
+    await userEvent.click(await screen.findByRole('menuitem', { name: '文件夹改名' }))
+    await screen.findByRole('dialog')
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await expectFocus(folderRow)
+
+    await openFolderMenu(folderRow)
+    await userEvent.click(await screen.findByRole('menuitem', { name: '移动文件夹' }))
+    const moveFolderDialog = await screen.findByRole('dialog')
+    await userEvent.click(within(moveFolderDialog).getByRole('button', { name: '取消' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await expectFocus(folderRow)
+
+    const noteCard = document.querySelector<HTMLElement>(`article[data-note-id="${noteId}"]`)
+    expect(noteCard).toBeTruthy()
+    const noteOpenButton = within(noteCard!).getAllByRole('button')[0] as HTMLButtonElement
+    noteOpenButton.focus()
+    fireEvent.keyDown(noteOpenButton, { key: 'F10', shiftKey: true })
+    await screen.findByRole('menu')
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
+    await expectFocus(noteOpenButton)
+
+    noteOpenButton.focus()
+    fireEvent.keyDown(noteOpenButton, { key: 'F10', shiftKey: true })
+    await userEvent.click(await screen.findByRole('menuitem', { name: '移动笔记' }))
+    await screen.findByRole('dialog')
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await expectFocus(noteOpenButton)
+  })
+
   it('publishes a selected photo in the same frozen manifest as the Markdown body', async () => {
     page()
     await userEvent.click(await screen.findByRole('button', { name: /新建笔记/ }))
