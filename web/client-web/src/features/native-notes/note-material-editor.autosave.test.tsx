@@ -505,13 +505,14 @@ describe('native note online save', () => {
   it('保存完成后回执 GET 失败时保留草稿并记录候选身份', async () => {
     const api = createApi('Uploaded')
     api.receipt.mockRejectedValueOnce(new Error('回执暂时不可读'))
-    renderEditor(api)
+    const onSaved = renderEditor(api)
     const title = await screen.findByLabelText('笔记标题')
 
     await userEvent.clear(title)
     await userEvent.type(title, '回执失败仍保留')
     await waitFor(() => expect(api.complete).toHaveBeenCalledOnce(), { timeout: 4000 })
     expect(await screen.findByText(/服务器尚未确认完整回执/)).toBeTruthy()
+    expect(onSaved).not.toHaveBeenCalled()
     const stored = localStorage.getItem(draftStorageKey())
     expect(stored).toContain('回执失败仍保留')
     const parsed = JSON.parse(stored!) as {
@@ -523,6 +524,13 @@ describe('native note online save', () => {
       api.clone.mock.calls[0]![1].material.manifestJson,
     ) as { inputSha256: string }
     expect(parsed.candidateInputSha256).toBe(frozenManifest.inputSha256)
+
+    await userEvent.click(screen.getAllByRole('button', { name: '重试同一提交' })[0]!)
+    await waitFor(() => expect(onSaved).toHaveBeenCalledOnce(), { timeout: 4000 })
+    expect(api.complete.mock.calls[1]?.[0]).toBe(api.complete.mock.calls[0]?.[0])
+    expect(api.clone.mock.calls[1]?.[1].material.versionId)
+      .toBe(api.clone.mock.calls[0]?.[1].material.versionId)
+    expect(localStorage.getItem(draftStorageKey())).toBeNull()
   })
 
   it('Conflict 的实际 current 回执材料不完整时不显示两份可恢复并保留本机原件', async () => {
@@ -584,8 +592,11 @@ describe('native note online save', () => {
     const api = createApi('Uploaded')
     const original = api.receipt.getMockImplementation()
     expect(original).toBeTruthy()
+    let firstReceipt = true
     api.receipt.mockImplementation(async (id, signal) => {
       const receipt = await original!(id, signal)
+      if (!firstReceipt) return receipt
+      firstReceipt = false
       return {
         ...receipt,
         complete: false,
@@ -594,13 +605,14 @@ describe('native note online save', () => {
           : file),
       }
     })
-    renderEditor(api)
+    const onSaved = renderEditor(api)
     const title = await screen.findByLabelText('笔记标题')
 
     await userEvent.clear(title)
     await userEvent.type(title, '材料失败仍保留')
     await waitFor(() => expect(api.complete).toHaveBeenCalledOnce(), { timeout: 4000 })
     expect(await screen.findByText(/服务器尚未确认完整回执/)).toBeTruthy()
+    expect(onSaved).not.toHaveBeenCalled()
     const stored = localStorage.getItem(draftStorageKey())
     expect(stored).toContain('材料失败仍保留')
     const parsed = JSON.parse(stored!) as { candidateInputSha256?: string }
@@ -608,6 +620,36 @@ describe('native note online save', () => {
       api.clone.mock.calls[0]![1].material.manifestJson,
     ) as { inputSha256: string }
     expect(parsed.candidateInputSha256).toBe(frozenManifest.inputSha256)
+
+    await userEvent.click(screen.getAllByRole('button', { name: '重试同一提交' })[0]!)
+    await waitFor(() => expect(onSaved).toHaveBeenCalledOnce(), { timeout: 4000 })
+    expect(api.complete.mock.calls[1]?.[0]).toBe(api.complete.mock.calls[0]?.[0])
+    expect(localStorage.getItem(draftStorageKey())).toBeNull()
+  })
+
+  it('首个上传请求发出前已把冻结候选标识与摘要写入本机草稿', async () => {
+    const api = createApi('Uploaded')
+    const originalClone = api.clone.getMockImplementation()
+    expect(originalClone).toBeTruthy()
+    let observed: Record<string, unknown> | null = null
+    api.clone.mockImplementationOnce(async (sourceVersionId, body) => {
+      const stored = localStorage.getItem(draftStorageKey())
+      observed = stored ? JSON.parse(stored) as Record<string, unknown> : null
+      return originalClone!(sourceVersionId, body)
+    })
+    renderEditor(api)
+    const title = await screen.findByLabelText('笔记标题')
+
+    await userEvent.clear(title)
+    await userEvent.type(title, '上传前先绑定候选')
+    await waitFor(() => expect(api.clone).toHaveBeenCalledOnce(), { timeout: 4000 })
+    const material = api.clone.mock.calls[0]![1].material
+    const inputSha256 = (JSON.parse(material.manifestJson) as { inputSha256: string }).inputSha256
+    expect(observed).toMatchObject({
+      candidateVersionId: material.versionId,
+      candidateInputSha256: inputSha256,
+      title: '上传前先绑定候选',
+    })
   })
 
   it('同内容兄弟候选被采用时，仍按本机 candidateVersionId 保全原候选草稿', async () => {

@@ -14,7 +14,7 @@
  *
  * 报告只写 noteId/versionId、步骤与截图路径；不写 token、密码或完整响应。
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { chromium } from 'playwright'
@@ -186,6 +186,29 @@ async function login(context, username, password, label) {
   return page
 }
 
+async function newPage(context, label) {
+  const page = await context.newPage()
+  page.on('dialog', (dialog) => {
+    void dialog.accept().catch(() => undefined)
+  })
+  page.on('console', (message) => {
+    if (message.type() === 'error') consoleErrors.push(`${label}: ${message.text().slice(0, 300)}`)
+  })
+  page.on('pageerror', (error) => pageErrors.push(`${label}: ${String(error).slice(0, 300)}`))
+  return page
+}
+
+async function openNotesPage(page) {
+  await page.goto(`${WEB_BASE}/native-notes`, { waitUntil: 'domcontentloaded' })
+  await page.getByRole('heading', { name: '笔记库' }).waitFor({ timeout: 30000 })
+}
+
+async function startNewNote(page, title, body) {
+  await page.getByRole('button', { name: '新建笔记' }).first().click()
+  await page.locator('input#native-note-title').fill(title)
+  await page.locator('textarea[aria-label="正文块 1"]').fill(body)
+}
+
 async function openNote(page, noteId, expectedTitle, expectedBody) {
   await page.goto(`${WEB_BASE}/native-notes?note=${noteId}`, { waitUntil: 'domcontentloaded' })
   await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
@@ -212,6 +235,201 @@ async function draftKeys(page, noteId) {
 async function waitForNoDraft(page, noteId) {
   await page.waitForFunction((noteId) => !Object.keys(localStorage).some((key) =>
     key.startsWith('pim.nativeNoteDraft.v1/') && key.endsWith(`/${noteId}`)), noteId, { timeout: 30000 })
+}
+
+async function readDraft(page, noteId) {
+  return page.evaluate((target) => {
+    const key = Object.keys(localStorage).find((item) =>
+      item.startsWith('pim.nativeNoteDraft.v1/') && item.endsWith(`/${target}`))
+    if (!key) return null
+    try {
+      return JSON.parse(localStorage.getItem(key))
+    } catch {
+      return null
+    }
+  }, noteId)
+}
+
+function trackSubmissions(page) {
+  const submissions = []
+  page.on('request', (request) => {
+    if (request.method() !== 'POST') return
+    const pathname = new URL(request.url()).pathname
+    const clone = pathname.endsWith('/clone')
+    if (!clone && !pathname.endsWith('/api/v1/native-notes/versions')) return
+    let payload = null
+    try {
+      payload = request.postDataJSON()
+    } catch {
+      return
+    }
+    const material = clone ? payload?.material : payload
+    if (!material?.versionId || !material?.noteId || !material?.manifestJson) return
+    let inputSha256 = null
+    try {
+      inputSha256 = JSON.parse(material.manifestJson).inputSha256
+    } catch {
+      inputSha256 = null
+    }
+    submissions.push({
+      kind: clone ? 'clone' : 'begin',
+      versionId: material.versionId,
+      noteId: material.noteId,
+      baseVersionId: material.baseVersionId ?? null,
+      inputSha256,
+    })
+  })
+  return submissions
+}
+
+function trackReceiptRequests(page) {
+  const versionIds = []
+  page.on('request', (request) => {
+    const match = new URL(request.url()).pathname.match(/\/versions\/([0-9a-f-]{36})\/receipt$/)
+    if (match) versionIds.push(match[1])
+  })
+  return versionIds
+}
+
+async function holdNextReceipt(page) {
+  let release = () => undefined
+  const hold = new Promise((resolve) => {
+    release = resolve
+  })
+  let seen = false
+  let versionId = null
+  let markSeen
+  const seenPromise = new Promise((resolve) => {
+    markSeen = resolve
+  })
+  const handler = async (route) => {
+    const match = new URL(route.request().url()).pathname.match(/\/versions\/([0-9a-f-]{36})\/receipt$/)
+    if (!seen && match) {
+      seen = true
+      versionId = match[1]
+      markSeen(versionId)
+      await hold
+      await route.abort().catch(() => undefined)
+      return
+    }
+    await route.continue().catch(() => undefined)
+  }
+  await page.route('**/api/v1/native-notes/versions/*/receipt', handler)
+  return {
+    seen: seenPromise,
+    get versionId() {
+      return versionId
+    },
+    release: () => release(),
+  }
+}
+
+async function routeReceiptFault(page, mode) {
+  let remaining = 1
+  const versionIds = []
+  const handler = async (route) => {
+    const match = new URL(route.request().url()).pathname.match(/\/versions\/([0-9a-f-]{36})\/receipt$/)
+    if (match) versionIds.push(match[1])
+    if (!match || remaining <= 0) {
+      await route.continue().catch(() => undefined)
+      return
+    }
+    remaining -= 1
+    if (mode === 'http') {
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 50301, message: '隔离验收注入：回执暂时不可读' }),
+      }).catch(() => undefined)
+      return
+    }
+    const response = await route.fetch().catch(() => null)
+    if (!response) return
+    const payload = await response.json()
+    payload.data = {
+      ...payload.data,
+      complete: false,
+      files: (payload.data.files ?? []).map((file, index) => index === 0
+        ? { ...file, completeParts: Math.max(0, (file.partCount ?? 0) - 1), complete: false }
+        : file),
+    }
+    await route.fulfill({ response, json: payload }).catch(() => undefined)
+  }
+  await page.route('**/api/v1/native-notes/versions/*/receipt', handler)
+  return versionIds
+}
+
+async function uploadNoteMaterial(token, noteId, baseVersionId, title, body) {
+  const versionId = randomUUID()
+  const blockId = randomUUID()
+  const note = {
+    schemaVersion: 1,
+    id: noteId,
+    revision: 1,
+    title,
+    createdAtMillis: 1,
+    blocks: [{ id: blockId, kind: 'markdown', text: body }],
+  }
+  const noteRaw = Buffer.from(JSON.stringify(note), 'utf8')
+  const markdown = Buffer.from(body, 'utf8')
+  const inputJson = JSON.stringify({
+    schemaVersion: 1,
+    id: versionId,
+    createdAtMillis: 1,
+    note,
+    recordings: [],
+  })
+  const files = [
+    { path: 'note.json', kind: 'Document', sha256: sha256(noteRaw), sizeBytes: noteRaw.length },
+    { path: 'document.md', kind: 'Markdown', sha256: sha256(markdown), sizeBytes: markdown.length },
+  ]
+  const manifestJson = JSON.stringify({
+    schemaVersion: 1,
+    versionId,
+    noteId,
+    revision: 1,
+    inputSha256: sha256(Buffer.from(inputJson, 'utf8')),
+    files,
+  })
+  const started = await api('POST', '/api/v1/native-notes/versions', {
+    token,
+    body: {
+      versionId,
+      noteId,
+      baseVersionId,
+      inputJson,
+      manifestJson,
+      storageConsent: true,
+    },
+  })
+  const begun = requireStatus(started, 200, 'API 提交固定材料版本')
+  const content = { 'note.json': noteRaw, 'document.md': markdown }
+  const partSize = begun.limits.partSizeBytes
+  for (const file of begun.files) {
+    const raw = content[file.path]
+    assert(raw, `API 材料缺少 ${file.path}`)
+    for (let part = 0; part < file.partCount; part += 1) {
+      const chunk = raw.subarray(part * partSize, Math.min(raw.length, (part + 1) * partSize))
+      const response = await fetch(
+        `${API_BASE}/api/v1/native-notes/versions/${versionId}/files/${file.index}/parts/${part}?sha256=${sha256(chunk)}`,
+        {
+          method: 'PUT',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/octet-stream',
+          },
+          body: chunk,
+        },
+      )
+      assert(response.status === 200, `API 分片 ${file.path}#${part} HTTP ${response.status}`)
+    }
+  }
+  const completed = requireStatus(
+    await api('POST', `/api/v1/native-notes/versions/${versionId}/complete`, { token }),
+    200,
+    'API 完成固定材料版本',
+  )
+  return { versionId, upload: completed }
 }
 
 let browser
@@ -518,6 +736,361 @@ try {
     assert(denied.status === 404, `other account receipt HTTP ${denied.status}`)
     assert(!denied.text.includes(noteId), 'other account receipt leaked noteId')
     return { status: denied.status }
+  })
+
+  console.log('\n[新增] Q07/F03 在途关闭、摘要错配与回执重试')
+
+  const inflightTitle = `在途普通候选 ${suffix}`
+  const inflightBody = `在途普通候选正文 ${suffix}`
+  let inflightNoteId = ''
+  let inflightCandidateId = ''
+  let inflightDraftRaw = ''
+  const inflightPage = await newPage(ownerContext, 'owner-inflight-close')
+  await openNotesPage(inflightPage)
+
+  await check('首个上传请求前已持久化冻结候选与摘要，服务端提交后回执前关闭', async () => {
+    const submissions = trackSubmissions(inflightPage)
+    const hold = await holdNextReceipt(inflightPage)
+    await startNewNote(inflightPage, inflightTitle, inflightBody)
+    const beginRequest = inflightPage.waitForRequest((request) => {
+      const pathname = new URL(request.url()).pathname
+      return request.method() === 'POST' && pathname.endsWith('/api/v1/native-notes/versions')
+    }, { timeout: 60000 })
+    await inflightPage.getByRole('button', { name: '保存笔记' }).first().click()
+    const beginBody = (await beginRequest).postDataJSON()
+    inflightNoteId = beginBody.noteId
+    inflightCandidateId = await hold.seen
+    assert(inflightCandidateId, '未观察到回执请求')
+    assert(submissions.length >= 1 && submissions[0].versionId === inflightCandidateId,
+      `提交身份=${brief(submissions)}`)
+    const frozenSha = JSON.parse(beginBody.manifestJson).inputSha256
+    const draft = await readDraft(inflightPage, inflightNoteId)
+    assert(draft, '在途时未找到本机草稿')
+    assert(draft.candidateVersionId === inflightCandidateId,
+      `草稿候选=${draft.candidateVersionId}`)
+    assert(draft.candidateInputSha256 === frozenSha, '草稿摘要与冻结清单不一致')
+    assert(draft.baseVersionId === null, '新建笔记草稿基线应为空')
+    assert((await draftKeys(inflightPage, inflightNoteId)).length === 1, '本机草稿数量异常')
+    const committed = await current(ownerToken, inflightNoteId)
+    assert(committed.upload.versionId === inflightCandidateId, '服务端当前版不是冻结候选')
+    assert(committed.upload.phase === 'Uploaded', `服务端阶段=${committed.upload.phase}`)
+    inflightDraftRaw = await inflightPage.evaluate((target) => {
+      const key = Object.keys(localStorage).find((item) =>
+        item.startsWith('pim.nativeNoteDraft.v1/') && item.endsWith(`/${target}`))
+      return key ? localStorage.getItem(key) : null
+    }, inflightNoteId)
+    assert(inflightDraftRaw, '未读到本机草稿原文')
+    await inflightPage.close()
+    hold.release()
+    return {
+      noteId: inflightNoteId,
+      candidateVersionId: inflightCandidateId,
+      frozenInputSha256: frozenSha,
+    }
+  })
+
+  await check('回执摘要错配时重开保留本机候选草稿', async () => {
+    const page = await newPage(ownerContext, 'owner-digest-mismatch')
+    let tampered = false
+    await page.route('**/api/v1/native-notes/versions/*/receipt', async (route) => {
+      const match = new URL(route.request().url()).pathname.match(/\/versions\/([0-9a-f-]{36})\/receipt$/)
+      if (!tampered && match) {
+        tampered = true
+        const response = await route.fetch()
+        const payload = await response.json()
+        payload.data = { ...payload.data, inputSha256: '0'.repeat(64) }
+        await route.fulfill({ response, json: payload })
+        return
+      }
+      await route.continue()
+    })
+    const receiptSeen = page.waitForRequest((request) =>
+      new URL(request.url()).pathname.endsWith(`/versions/${inflightCandidateId}/receipt`),
+    { timeout: 45000 })
+    await page.goto(`${WEB_BASE}/native-notes?note=${inflightNoteId}`, { waitUntil: 'domcontentloaded' })
+    await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await receiptSeen
+    await page.waitForTimeout(800)
+    const draft = await readDraft(page, inflightNoteId)
+    assert(draft, '摘要错配后本机草稿被误清')
+    assert(draft.candidateVersionId === inflightCandidateId, '摘要错配后候选身份丢失')
+    assert(draft.candidateInputSha256 !== '0'.repeat(64), '草稿摘要被回执覆盖')
+    await page.close()
+    return { candidateVersionId: inflightCandidateId, draftKept: true }
+  })
+
+  await check('较新本机草稿与候选身份不符时重开保留用户修改', async () => {
+    const newerTitle = `${inflightTitle} 较新编辑`
+    const patchPage = await newPage(ownerContext, 'owner-newer-draft')
+    await openNotesPage(patchPage)
+    const patched = await patchPage.evaluate(({ target, title }) => {
+      const key = Object.keys(localStorage).find((item) =>
+        item.startsWith('pim.nativeNoteDraft.v1/') && item.endsWith(`/${target}`))
+      if (!key) return null
+      const draft = JSON.parse(localStorage.getItem(key))
+      draft.title = title
+      draft.blocks = (draft.blocks ?? []).map((block) => block.kind === 'markdown'
+        ? { ...block, text: `${block.text} 较新编辑` }
+        : block)
+      draft.updatedAt = new Date().toISOString()
+      draft.localRevision = (draft.localRevision ?? 0) + 1
+      draft.localWriteId = 'qa-newer-local-draft'
+      localStorage.setItem(key, JSON.stringify(draft))
+      return draft
+    }, { target: inflightNoteId, title: newerTitle })
+    assert(patched, '未找到可更新的本机草稿')
+    await patchPage.close()
+
+    const reopen = await newPage(ownerContext, 'owner-newer-draft-check')
+    await reopen.goto(`${WEB_BASE}/native-notes?note=${inflightNoteId}`, { waitUntil: 'domcontentloaded' })
+    await reopen.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await reopen.waitForTimeout(1200)
+    const kept = await readDraft(reopen, inflightNoteId)
+    assert(kept, '较新本机草稿被误清')
+    assert(kept.title === newerTitle, `较新草稿标题=${kept.title}`)
+    await reopen.close()
+
+    const restorePage = await newPage(ownerContext, 'owner-newer-draft-restore')
+    await openNotesPage(restorePage)
+    const restored = await restorePage.evaluate(({ target, raw }) => {
+      const key = Object.keys(localStorage).find((item) =>
+        item.startsWith('pim.nativeNoteDraft.v1/') && item.endsWith(`/${target}`))
+      if (!key) return false
+      localStorage.setItem(key, raw)
+      return true
+    }, { target: inflightNoteId, raw: inflightDraftRaw })
+    assert(restored, '未能恢复原冻结草稿用于后续清理验证')
+    await restorePage.close()
+    return { newerTitle, draftKept: true, restoredFrozenDraft: true }
+  })
+
+  await check('普通 Uploaded 在途回执缺失后重开按原候选清理并跨会话读回', async () => {
+    const page = await newPage(ownerContext, 'owner-inflight-readback')
+    const receipts = trackReceiptRequests(page)
+    await page.goto(`${WEB_BASE}/native-notes?note=${inflightNoteId}`, { waitUntil: 'domcontentloaded' })
+    await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await waitForNoDraft(page, inflightNoteId)
+    assert(receipts.includes(inflightCandidateId),
+      `重开未按候选读回执：${receipts.join(',')}`)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await waitForNoDraft(page, inflightNoteId)
+    await openNote(secondPage, inflightNoteId, inflightTitle, inflightBody)
+    await capture(page, '09-owner-inflight-readback')
+    await page.close()
+    return { candidateVersionId: inflightCandidateId, currentVersionId: inflightCandidateId }
+  })
+
+  async function receiptFaultScenario(label, mode, title, body) {
+    const page = await newPage(ownerContext, `owner-receipt-${label}`)
+    await openNotesPage(page)
+    const submissions = trackSubmissions(page)
+    const receiptVersions = await routeReceiptFault(page, mode)
+    await startNewNote(page, title, body)
+    const beginRequest = page.waitForRequest((request) => {
+      const pathname = new URL(request.url()).pathname
+      return request.method() === 'POST' && pathname.endsWith('/api/v1/native-notes/versions')
+    }, { timeout: 60000 })
+    await page.getByRole('button', { name: '保存笔记' }).first().click()
+    const beginBody = (await beginRequest).postDataJSON()
+    const noteId = beginBody.noteId
+    const frozenSha = JSON.parse(beginBody.manifestJson).inputSha256
+    await page.getByText(/服务器尚未确认完整回执/).first().waitFor({ timeout: 60000 })
+    assert(!new URL(page.url()).searchParams.has('note'), '回执未确认时父页已经导航')
+    assert((await draftKeys(page, noteId)).length === 1, '回执失败后本机草稿丢失')
+    const draft = await readDraft(page, noteId)
+    assert(draft?.candidateVersionId === beginBody.versionId, '回执失败后候选身份丢失')
+    assert(draft?.candidateInputSha256 === frozenSha, '回执失败后冻结摘要丢失')
+    assert(await page.locator('input#native-note-title').inputValue() === title,
+      '回执失败后编辑器内容被替换')
+    await page.getByRole('button', { name: '重试同一提交' }).first().waitFor({ timeout: 10000 })
+    await page.getByRole('button', { name: '重试同一提交' }).first().click()
+    await page.waitForFunction(() => new URL(location.href).searchParams.has('note'), null,
+      { timeout: 60000 })
+    await waitForNoDraft(page, noteId)
+    assert(submissions.length >= 2, `重试未发起第二次提交：${submissions.length}`)
+    const first = submissions[0]
+    const second = submissions[1]
+    assert(first.versionId === second.versionId &&
+      first.noteId === second.noteId &&
+      first.inputSha256 === second.inputSha256, '重试未复用同一冻结提交')
+    assert(receiptVersions.filter((id) => id === first.versionId).length >= 2,
+      `回执未按同一候选重试：${receiptVersions.join(',')}`)
+    assert(new URL(page.url()).searchParams.get('note') === noteId, '保存后导航到其他笔记')
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await waitForNoDraft(page, noteId)
+    await openNote(secondPage, noteId, title, body)
+    await capture(page, `10-owner-receipt-${label}`)
+    await page.close()
+    return {
+      noteId,
+      candidateVersionId: first.versionId,
+      submissions: submissions.length,
+      receiptVersions,
+    }
+  }
+
+  await check('回执 GET 不可用时保留新建编辑器与冻结提交，原位重试成功后才导航', async () => {
+    return receiptFaultScenario('http', 'http',
+      `回执故障笔记 ${suffix}`, `回执故障正文 ${suffix}`)
+  })
+
+  await check('回执材料校验失败时保留草稿，原位重试同一候选后清理', async () => {
+    return receiptFaultScenario('validation', 'validation',
+      `回执校验失败笔记 ${suffix}`, `回执校验失败正文 ${suffix}`)
+  })
+
+  console.log('\n[新增] Q07 完整 Conflict 在途关闭、选边与历史版本清理')
+
+  const conflictStreamNoteId = randomUUID()
+  const streamBaseTitle = `在途冲突基线 ${suffix}`
+  const streamBaseBody = `在途冲突基线正文 ${suffix}`
+  const streamCurrentTitle = `在途冲突当前 ${suffix}`
+  const streamCurrentBody = `在途冲突当前正文 ${suffix}`
+  const streamCandidateTitle = `在途冲突候选 ${suffix}`
+  const streamCandidateBody = `在途冲突候选正文 ${suffix}`
+  const streamHistoryTitle = `在途冲突续写 ${suffix}`
+  const streamHistoryBody = `在途冲突续写正文 ${suffix}`
+  const streamOtherTitle = `其他冲突候选 ${suffix}`
+  const streamOtherBody = `其他冲突候选正文 ${suffix}`
+
+  const streamBaseline = await uploadNoteMaterial(
+    ownerToken, conflictStreamNoteId, null, streamBaseTitle, streamBaseBody)
+  assert(streamBaseline.upload.phase === 'Uploaded', `基线阶段=${streamBaseline.upload.phase}`)
+
+  const conflictStreamPage = await newPage(ownerContext, 'owner-conflict-inflight')
+  await openNote(conflictStreamPage, conflictStreamNoteId, streamBaseTitle, streamBaseBody)
+  await openNote(secondPage, conflictStreamNoteId, streamBaseTitle, streamBaseBody)
+  await secondPage.locator('input#native-note-title').fill(streamCurrentTitle)
+  await secondPage.locator('textarea[aria-label="正文块 1"]').fill(streamCurrentBody)
+  await secondPage.getByRole('button', { name: '保存笔记' }).first().click()
+  const streamCurrent = await waitForCurrent(ownerToken, conflictStreamNoteId,
+    (item) => item.upload.versionId !== streamBaseline.versionId &&
+      JSON.parse(item.inputJson).note?.title === streamCurrentTitle,
+    '第二会话未形成在途冲突的服务器当前版')
+
+  let streamCandidateId = ''
+  await check('Conflict 在途关闭前本机草稿已绑定冻结候选并保留实际 current', async () => {
+    await conflictStreamPage.locator('input#native-note-title').fill(streamCandidateTitle)
+    await conflictStreamPage.locator('textarea[aria-label="正文块 1"]').fill(streamCandidateBody)
+    const hold = await holdNextReceipt(conflictStreamPage)
+    const cloneRequest = conflictStreamPage.waitForRequest((request) => {
+      const pathname = new URL(request.url()).pathname
+      return request.method() === 'POST' && pathname.endsWith('/clone')
+    }, { timeout: 60000 })
+    await conflictStreamPage.getByRole('button', { name: '保存笔记' }).first().click()
+    const cloneBody = (await cloneRequest).postDataJSON()
+    streamCandidateId = await hold.seen
+    assert(streamCandidateId, '未观察到 Conflict 候选回执请求')
+    assert(cloneBody.material.versionId === streamCandidateId, '回执候选与冻结提交不一致')
+    const frozenSha = JSON.parse(cloneBody.material.manifestJson).inputSha256
+    const draft = await readDraft(conflictStreamPage, conflictStreamNoteId)
+    assert(draft, 'Conflict 在途时未找到本机草稿')
+    assert(draft.candidateVersionId === streamCandidateId, 'Conflict 草稿候选身份丢失')
+    assert(draft.candidateInputSha256 === frozenSha, 'Conflict 草稿冻结摘要丢失')
+    assert(draft.baseVersionId === streamBaseline.versionId, 'Conflict 草稿基线不一致')
+    const candidateReceipt = await receipt(ownerToken, streamCandidateId)
+    assert(candidateReceipt.phase === 'Conflict', `候选阶段=${candidateReceipt.phase}`)
+    assert(candidateReceipt.baseVersionId === streamBaseline.versionId, '候选基线不一致')
+    assert(candidateReceipt.currentVersionId === streamCurrent.upload.versionId,
+      '候选回执的实际 current 不一致')
+    assert(candidateReceipt.cleanup.eligible === false, 'Conflict 候选不应允许清理')
+    await conflictStreamPage.close()
+    hold.release()
+    return {
+      candidateVersionId: streamCandidateId,
+      baseVersionId: streamBaseline.versionId,
+      actualCurrentVersionId: streamCurrent.upload.versionId,
+    }
+  })
+
+  await check('重开仍读到 Conflict 时保留本机候选草稿', async () => {
+    const page = await newPage(ownerContext, 'owner-conflict-kept')
+    const receiptSeen = page.waitForRequest((request) =>
+      new URL(request.url()).pathname.endsWith(`/versions/${streamCandidateId}/receipt`),
+    { timeout: 45000 })
+    await page.goto(`${WEB_BASE}/native-notes?note=${conflictStreamNoteId}`,
+      { waitUntil: 'domcontentloaded' })
+    await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await page.getByText('本机草稿基于旧版本，未自动载入').waitFor({ timeout: 30000 })
+    await receiptSeen
+    await page.waitForTimeout(800)
+    const draft = await readDraft(page, conflictStreamNoteId)
+    assert(draft && draft.candidateVersionId === streamCandidateId, '仍冲突时草稿被误清')
+    assert(draft.candidateInputSha256, '仍冲突时草稿摘要丢失')
+    await page.close()
+    return { candidateVersionId: streamCandidateId, draftKept: true }
+  })
+
+  await check('另一会话 promote 且合法续写后重开按原候选清理，其他冲突候选仍完整', async () => {
+    await secondPage.reload({ waitUntil: 'domcontentloaded' })
+    await secondPage.getByText('发现内容冲突').waitFor({ timeout: 30000 })
+    const adopt = secondPage.getByRole('button', { name: '采用这份内容' }).first()
+    await adopt.waitFor({ timeout: 30000 })
+    await adopt.click()
+    await secondPage.getByText(/已采用所选内容/).first().waitFor({ timeout: 60000 })
+    const adopted = await current(ownerToken, conflictStreamNoteId)
+    assert(adopted.upload.versionId === streamCandidateId, 'promote 未选中在途候选')
+    assert(adopted.upload.phase === 'Uploaded' && adopted.upload.isCurrent === true,
+      `promote 后阶段=${adopted.upload.phase}`)
+    await secondPage.waitForFunction((expected) => {
+      const element = document.querySelector('input[aria-label="笔记标题"]')
+      return element && element.value === expected
+    }, streamCandidateTitle, { timeout: 30000 })
+
+    const other = await uploadNoteMaterial(ownerToken, conflictStreamNoteId,
+      streamCurrent.upload.versionId, streamOtherTitle, streamOtherBody)
+    assert(other.upload.phase === 'Conflict', `其他候选阶段=${other.upload.phase}`)
+
+    await secondPage.locator('input#native-note-title').fill(streamHistoryTitle)
+    await secondPage.locator('textarea[aria-label="正文块 1"]').fill(streamHistoryBody)
+    await secondPage.getByRole('button', { name: '保存笔记' }).first().click()
+    const history = await waitForCurrent(ownerToken, conflictStreamNoteId,
+      (item) => item.upload.versionId !== streamCandidateId &&
+        JSON.parse(item.inputJson).note?.title === streamHistoryTitle,
+      '选边后的合法续写未成为服务器当前版')
+    assert(history.upload.baseVersionId === streamCandidateId, '合法续写基线不是已选候选')
+
+    const cleanupPage = await newPage(ownerContext, 'owner-conflict-cleanup')
+    const receipts = trackReceiptRequests(cleanupPage)
+    await cleanupPage.goto(`${WEB_BASE}/native-notes?note=${conflictStreamNoteId}`,
+      { waitUntil: 'domcontentloaded' })
+    await cleanupPage.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await waitForNoDraft(cleanupPage, conflictStreamNoteId)
+    assert(receipts.includes(streamCandidateId),
+      `历史 Uploaded 清理未按原候选读回执：${receipts.join(',')}`)
+    await cleanupPage.waitForFunction((expected) => {
+      const element = document.querySelector('input[aria-label="笔记标题"]')
+      return element && element.value === expected
+    }, streamHistoryTitle, { timeout: 30000 })
+    await waitForNoDraft(cleanupPage, conflictStreamNoteId)
+    await cleanupPage.reload({ waitUntil: 'domcontentloaded' })
+    await cleanupPage.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await waitForNoDraft(cleanupPage, conflictStreamNoteId)
+    await capture(cleanupPage, '11-owner-conflict-inflight-cleanup')
+    await cleanupPage.close()
+
+    const otherReceipt = await receipt(ownerToken, other.versionId)
+    assert(otherReceipt.phase === 'Conflict', `其他候选阶段=${otherReceipt.phase}`)
+    assert(otherReceipt.cleanup.eligible === false, '其他冲突候选不应允许清理')
+    assert(otherReceipt.files?.length > 0 && otherReceipt.files.every((file) => file.complete === true),
+      '其他冲突候选材料不完整')
+    await verifyBundle(ownerToken, other.versionId, '其他冲突候选')
+    const historical = await receipt(ownerToken, streamCandidateId)
+    assert(historical.phase === 'Uploaded' && historical.isCurrent === false,
+      `已选候选历史阶段=${historical.phase}`)
+    assert(historical.cleanup.eligible === true, '已选候选历史版应允许清理')
+    assert(historical.currentVersionId === history.upload.versionId, '历史候选的 current 不一致')
+    const otherSibling = (historical.conflicts ?? []).find((item) => item.versionId === other.versionId)
+    assert(otherSibling?.readable === true, '历史候选回执未把其他候选列为可恢复')
+    await openNote(secondPage, conflictStreamNoteId, streamHistoryTitle, streamHistoryBody)
+    return {
+      candidateVersionId: streamCandidateId,
+      historyVersionId: history.upload.versionId,
+      otherCandidateVersionId: other.versionId,
+      otherCandidatePreserved: true,
+    }
   })
 
   writeFileSync(path.join(OUT, 'report.json'), JSON.stringify({

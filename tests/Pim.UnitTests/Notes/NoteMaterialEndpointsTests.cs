@@ -839,6 +839,17 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         Assert.True(bundleContent.TryGetProperty("application/zip", out var zipContent), bundleResponse.GetRawText());
         Assert.Equal("string", zipContent.GetProperty("schema").GetProperty("type").GetString());
         Assert.Equal("binary", zipContent.GetProperty("schema").GetProperty("format").GetString());
+        var bundleResponses = bundleGet.GetProperty("responses");
+        var corruptBundle = bundleResponses.GetProperty("400");
+        Assert.True(corruptBundle.GetProperty("content").TryGetProperty("application/json", out var corruptBundleJson),
+            corruptBundle.GetRawText());
+        Assert.Equal("#/components/schemas/StringApiResponse",
+            corruptBundleJson.GetProperty("schema").GetProperty("$ref").GetString());
+        var incompleteBundle = bundleResponses.GetProperty("409");
+        Assert.True(incompleteBundle.GetProperty("content").TryGetProperty("application/json", out var incompleteBundleJson),
+            incompleteBundle.GetRawText());
+        Assert.Equal("#/components/schemas/StringApiResponse",
+            incompleteBundleJson.GetProperty("schema").GetProperty("$ref").GetString());
         Assert.False(paths.TryGetProperty(Root + "/{noteId}", out _));
         Assert.True(document.RootElement.GetProperty("components").GetProperty("schemas").TryGetProperty("BeginNoteMaterialUploadRequest", out _));
         Assert.True(document.RootElement.GetProperty("components").GetProperty("schemas").TryGetProperty("NoteMaterialReceiptDto", out _));

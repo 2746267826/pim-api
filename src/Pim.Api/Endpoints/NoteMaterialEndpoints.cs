@@ -65,7 +65,7 @@ public static class NoteMaterialEndpoints
                 }
             }, "application/zip", $"{versionId:D}.pimnote.zip"))
             .Produces<Stream>(200, "application/zip").Produces(401).Produces<ApiResponse<string>>(404)
-            .Produces<ApiResponse<string>>(409);
+            .Produces<ApiResponse<string>>(409).Produces<ApiResponse<string>>(400);
         group.MapGet("/{noteId:guid}/versions", async (Guid noteId, NoteMaterialUploadStore store,
             ICurrentUserService user, CancellationToken ct) =>
             Results.Ok(ApiResponse<IReadOnlyList<NoteMaterialUploadDto>>.Ok(await store.ListAsync(UserId(user), noteId, ct))))

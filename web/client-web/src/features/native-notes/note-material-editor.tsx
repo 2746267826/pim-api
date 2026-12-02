@@ -201,6 +201,8 @@ type DraftGate =
   | { kind: 'stale'; draft: StoredNoteDraft }
   | { kind: 'corrupt'; error: NoteDraftStorageError; raw: string }
 
+type DraftPersistOutcome = 'saved' | 'skipped' | 'failed'
+
 export function NoteEditorPane({
   ownerId,
   serverBinding,
@@ -735,14 +737,18 @@ function LoadedEditor({
     (draftGate.kind === 'none' || draftGate.kind === 'restored') &&
     !draftWritesPaused,
   )
-  const persistDraft = useCallback((snapshot?: NoteDraftSnapshot, force = false, notify = true) => {
-    if (!draftScope || !isUsableNoteDraftScope(draftScope)) return
-    if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return
-    if (draftWritesBlockedRef.current) return
-    if (saveInFlightRef.current && !force) return
+  const persistDraft = useCallback((
+    snapshot?: NoteDraftSnapshot,
+    force = false,
+    notify = true,
+  ): DraftPersistOutcome => {
+    if (!draftScope || !isUsableNoteDraftScope(draftScope)) return 'skipped'
+    if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return 'skipped'
+    if (draftWritesBlockedRef.current) return 'skipped'
+    if (saveInFlightRef.current && !force) return 'skipped'
     const gate = draftGateRef.current
-    if (gate.kind === 'stale' || gate.kind === 'corrupt') return
-    if (!draftDirtyRef.current && !force) return
+    if (gate.kind === 'stale' || gate.kind === 'corrupt') return 'skipped'
+    if (!draftDirtyRef.current && !force) return 'skipped'
     const current: NoteDraftSnapshot = {
       ...(snapshot ?? draftSnapshotRef.current),
       candidateVersionId: candidateBindingRef.current.versionId,
@@ -757,13 +763,14 @@ function LoadedEditor({
         setDraftOmittedCount(result.draft.omittedAttachmentCount ?? 0)
         onLocalDraftChange?.()
       }
-      return
+      return 'saved'
     }
     if (notify) setDraftStorageError(result.error)
     if (result.error.code === 'cross-tab-conflict') {
       draftWritesBlockedRef.current = true
       if (notify) setDraftWritesPaused(true)
     }
+    return 'failed'
   }, [draftScope, onLocalDraftChange])
   const persistDraftRef = useRef(persistDraft)
   useLayoutEffect(() => {
@@ -989,6 +996,12 @@ function LoadedEditor({
       // upload or receipt times out, reopening can still re-verify this exact immutable input.
       const candidateInputSha256 = frozenInputSha256(batch)
       rememberCandidate(batch.versionId, candidateInputSha256)
+      // Persist the frozen candidate identity and its draft before the first begin/clone request.
+      // A pagehide during the in-flight save cannot write while saveInFlightRef is set, so this
+      // forced write is the durable binding that a reopened page will verify.
+      if (persistDraftRef.current({ title, blocks, baseVersionId }, true) === 'failed') {
+        throw new Error('冻结候选身份未能写入本机草稿，本次未开始上传；本页内容仍在，可修改本机存储后重试')
+      }
       const upload = await uploadMaterialBundle(
         batch,
         api,
@@ -1122,6 +1135,7 @@ function LoadedEditor({
         setMessage('正文已同步。')
         setDirty(false)
         setTextDirty(false)
+        onSaved(upload)
       } else if (conflict) {
         draftDirtyRef.current = true
         persistDraftRef.current({ title, blocks, baseVersionId }, true)
@@ -1133,6 +1147,7 @@ function LoadedEditor({
         setError(conflictEvidenceComplete ? '' : conflictEvidenceError)
         setDirty(true)
         setTextDirty(true)
+        onSaved({ ...upload, hasConflict: true })
       } else {
         draftDirtyRef.current = true
         persistDraftRef.current({ title, blocks, baseVersionId }, true)
@@ -1143,8 +1158,9 @@ function LoadedEditor({
           : '服务器尚未确认完整回执，本机草稿已保留，可重试。')
         setDirty(true)
         setTextDirty(true)
+        // No onSaved here: the parent must keep this editor mounted with the frozen submission
+        // until a complete Uploaded receipt for this exact candidate has been verified.
       }
-      onSaved(conflict && !upload.hasConflict ? { ...upload, hasConflict: true } : upload)
     } catch (failure) {
       if (!isUploadSessionActive(session)) return
       draftDirtyRef.current = true

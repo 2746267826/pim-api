@@ -205,8 +205,16 @@ def upload_note_material(token: str, note_id: str, base_version_id, title: str, 
 
 
 def check_bundle(token: str, version: dict, label: str):
+    version_id = version["versionId"]
+    receipt_status, receipt_payload = call(
+        "GET", f"/api/v1/native-notes/versions/{version_id}/receipt", token=token)
+    receipt = data_of(receipt_payload)
+    receipt_ready = receipt_status == 200 and isinstance(receipt, dict) and \
+        receipt.get("versionId") == version_id and isinstance(receipt.get("files"), list)
+    check(f"{label}完整回执可供材料包逐成员对照", receipt_ready,
+          f"status={receipt_status} {brief(receipt)[:220]}")
     status, payload, content_type = call_download(
-        f"/api/v1/native-notes/versions/{version['versionId']}/bundle", token=token)
+        f"/api/v1/native-notes/versions/{version_id}/bundle", token=token)
     check(f"{label}完整材料包可下载", status == 200 and content_type.startswith("application/zip"),
           f"status={status} type={content_type}")
     if status != 200:
@@ -223,14 +231,29 @@ def check_bundle(token: str, version: dict, label: str):
             input_json = json.loads(input_bytes.decode("utf-8"))
             manifest = json.loads(manifest_bytes.decode("utf-8"))
             check(f"{label}材料包版本身份一致",
-                  input_json.get("id") == version["versionId"] and
-                  manifest.get("versionId") == version["versionId"],
+                  input_json.get("id") == version_id and
+                  manifest.get("versionId") == version_id,
                   brief({"input": input_json.get("id"), "manifest": manifest.get("versionId")}))
+            receipt_files = receipt.get("files", []) if isinstance(receipt, dict) else []
+            receipt_by_path = {item.get("path"): item for item in receipt_files
+                               if isinstance(item, dict)}
+            manifest_paths = [file["path"] for file in manifest.get("files", [])]
+            check(f"{label}包内清单与回执文件集合一致",
+                  sorted(manifest_paths) == sorted(receipt_by_path),
+                  brief({"manifest": manifest_paths, "receipt": sorted(receipt_by_path)}))
             for file in manifest.get("files", []):
                 entry = archive.read(file["path"])
+                entry_digest = digest(entry)
                 check(f"{label}成员 {file['path']} 摘要一致",
-                      digest(entry) == file["sha256"] and len(entry) == file["sizeBytes"],
-                      f"sha={digest(entry)} size={len(entry)}")
+                      entry_digest == file["sha256"] and len(entry) == file["sizeBytes"],
+                      f"sha={entry_digest} size={len(entry)}")
+                receipt_file = receipt_by_path.get(file["path"])
+                check(f"{label}成员 {file['path']} 与回执路径/长度/SHA-256 一致",
+                      isinstance(receipt_file, dict) and
+                      receipt_file.get("sizeBytes") == len(entry) and
+                      receipt_file.get("sha256") == entry_digest and
+                      receipt_file.get("complete") is True,
+                      brief(receipt_file))
     except (KeyError, ValueError, zipfile.BadZipFile) as exc:
         check(f"{label}材料包可解析", False, str(exc))
 
@@ -685,6 +708,19 @@ def main() -> int:
           conflict_schema.get("properties", {}).get("files", {}).get("type") == "array" and
           "files" in conflict_schema.get("required", []),
           brief(conflict_schema))
+    bundle_operation = paths.get("/api/v1/native-notes/versions/{versionId}/bundle", {})
+    bundle_responses = bundle_operation.get("get", {}).get("responses", {}) \
+        if isinstance(bundle_operation, dict) else {}
+    bundle_200 = bundle_responses.get("200", {}) if isinstance(bundle_responses, dict) else {}
+    bundle_400 = bundle_responses.get("400", {}) if isinstance(bundle_responses, dict) else {}
+    bundle_409 = bundle_responses.get("409", {}) if isinstance(bundle_responses, dict) else {}
+    check("契约声明 bundle 200 ZIP 与 400/409 JSON 错误",
+          "application/zip" in (bundle_200.get("content") or {}) and
+          "application/json" in (bundle_400.get("content") or {}) and
+          "application/json" in (bundle_409.get("content") or {}),
+          brief({"200": list((bundle_200.get("content") or {}).keys()),
+                 "400": list((bundle_400.get("content") or {}).keys()),
+                 "409": list((bundle_409.get("content") or {}).keys())}))
 
     # ── I. ops 端点（配了 key 才测）──────────────────────────────────
     print("\n[I] 运维端点")
