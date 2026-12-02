@@ -77,6 +77,7 @@ jobs:
           set -euo pipefail
           ROOT="$RUNNER_TEMP/bootstrap-isolation"
           mkdir -p "$ROOT/logs"
+          openssl genrsa -out "$ROOT/jwt.pem" 2048
 
           run_case() {
             local name="$1"
@@ -86,6 +87,8 @@ jobs:
             env \
               PIM_LOG_DIR="$log_dir" \
               PIM_BOOTSTRAP_LOG_PATH="$bootstrap_path" \
+              Jwt__PrivateKeyPath="$ROOT/jwt.pem" \
+              DataProtection__KeysPath="$ROOT/dp_keys" \
               ASPNETCORE_ENVIRONMENT=Test \
               ASPNETCORE_URLS=http://127.0.0.1:5995 \
               timeout 30s dotnet run --project src/Pim.Api \
@@ -126,6 +129,8 @@ jobs:
           env \
             PIM_LOG_DIR="$ROOT/logs" \
             PIM_BOOTSTRAP_LOG_PATH="$ROOT/private/pim-api-bootstrap.jsonl" \
+            Jwt__PrivateKeyPath="$ROOT/jwt.pem" \
+            DataProtection__KeysPath="$ROOT/dp_keys" \
             ASPNETCORE_ENVIRONMENT=Test \
             ASPNETCORE_URLS=http://127.0.0.1:5995 \
             timeout 20s dotnet run --project src/Pim.Api \
