@@ -510,6 +510,7 @@ def exercise_resumed_save_clock(token, evidence):
     note_input = source["note"]
     segments = audio_segments(current["manifestJson"])
     recordings = {item["id"]: item for item in source.get("recordings") or []}
+    segment_count = sum(len(item.get("chunks") or []) for item in recordings.values())
     recording_id = next((
         item_id for item_id, item in recordings.items()
         if any(chunk.get("segment") == 2 for chunk in item.get("chunks") or [])), None)
@@ -520,6 +521,7 @@ def exercise_resumed_save_clock(token, evidence):
             "播种的续录版不是当前版本")
     require(note_input["revision"] == 5 and note_input["updatedAtMillis"] == RESUMED_SAVED and
             source["createdAtMillis"] == RESUMED_PACKAGED and
+            segment_count == 3 and
             recording_id in recordings and old_segment is not None and new_segment is not None and
             old_segment.get("samples") == 45 * 60 * api.AUDIO_SAMPLE_RATE and
             new_segment.get("samples") == 5 * 60 * api.AUDIO_SAMPLE_RATE and
@@ -551,10 +553,12 @@ def exercise_resumed_save_clock(token, evidence):
         "resumedSavedAt": RESUMED_SAVED,
         "oldSegment": old_segment,
         "newSegment": new_segment,
+        "segmentCount": segment_count,
         "beforeOrder": before_order,
         "beforeClocks": before_clocks,
     })
-    process_note(token, True, evidence, package, RESUMED_QUERY)
+    process_note(token, True, evidence, package, RESUMED_QUERY,
+                 expected_segments=segment_count)
 
     after = evidence["afterCompletion"]
     after_clocks = after["clocks"]
@@ -719,33 +723,39 @@ def exercise_late_receipt(token, evidence):
             "A repeated old completion changed the current body, list, or search readback")
 
 
-def read_transcript_source(token, done, search_hit, query):
+def read_transcript_source(token, done, search_hit, query, expected_segments=1):
     task_id = done["asr"]["taskId"]
     task_path = f"{ASR_TASKS}/{task_id}"
     task = request("GET", task_path, token)
     require(task["taskId"] == task_id and task["noteId"] == done["noteId"] and
             task["versionId"] == done["versionId"] and task["phase"] == "Succeeded" and
-            task["totalSegments"] == 1,
+            task["totalSegments"] == expected_segments,
             "ASR task did not bind the successful fixture to the same note/version")
-    page = request("GET", f"{task_path}/segments?offset=0&limit=1", token)
-    require(page["total"] == 1 and len(page["items"]) == 1,
-            "Expected exactly one ASR segment in the fixture")
-    segment = page["items"][0]
-    transcript = segment.get("transcript") or ""
-    require(segment["index"] == 0 and segment["status"] == "Succeeded" and query in transcript,
-            "Search term did not come from the successfully transcribed segment")
+    page = request(
+        "GET", f"{task_path}/segments?offset=0&limit={max(expected_segments, 1)}", token)
+    require(page["total"] == expected_segments and len(page["items"]) == expected_segments,
+            f"Expected exactly {expected_segments} ASR segments in the fixture")
     locations = [location for location in search_hit["fieldLocations"]
                  if location["field"] == "transcript"]
     identified = [location for location in locations if any(
         location.get(key) is not None for key in ("versionId", "taskId", "segmentIndex"))]
-    if identified:
-        require(any(location.get("taskId") == task_id and
-                    location.get("versionId") == task["versionId"] and
-                    location.get("segmentIndex") == segment["index"] and
-                    (location.get("evidenceId") is None or
-                     location["evidenceId"] == segment.get("evidenceId"))
-                    for location in identified),
-                "Search location does not identify the segment returned by the ASR API")
+    candidates = []
+    for segment in page["items"]:
+        transcript = segment.get("transcript") or ""
+        if segment["status"] != "Succeeded" or query not in transcript:
+            continue
+        if identified and not any(
+                location.get("taskId") == task_id and
+                location.get("versionId") == task["versionId"] and
+                location.get("segmentIndex") == segment["index"] and
+                (location.get("evidenceId") is None or
+                 location["evidenceId"] == segment.get("evidenceId"))
+                for location in identified):
+            continue
+        candidates.append(segment)
+    require(candidates, "Search location does not identify any transcribed ASR segment")
+    segment = candidates[0]
+    transcript = segment.get("transcript") or ""
     return {"noteId": task["noteId"], "versionId": task["versionId"], "taskId": task_id,
             "segmentIndex": segment["index"], "status": segment["status"],
             "evidenceId": segment.get("evidenceId"), "matchedText": query,
@@ -780,7 +790,7 @@ def exercise(token, with_audio, evidence):
     process_note(token, with_audio, evidence, package, query)
 
 
-def process_note(token, with_audio, evidence, package, query):
+def process_note(token, with_audio, evidence, package, query, expected_segments=1):
     note_id = package["noteId"]
     version_id = package["versionId"]
     edited_at = json.loads(package["inputJson"])["note"]["updatedAtMillis"]
@@ -847,7 +857,8 @@ def process_note(token, with_audio, evidence, package, query):
         transcript_query = "真实浏览器核对"
         evidence["transcriptSearch"] = check_search_hit(token, note_id, transcript_query, "transcript", edited_at)
         evidence["transcriptSource"] = read_transcript_source(
-            token, done, evidence["transcriptSearch"], transcript_query)
+            token, done, evidence["transcriptSearch"], transcript_query,
+            expected_segments=expected_segments)
         if os.environ.get("A02A04_STRICT") == "1":
             require(evidence["transcriptSource"]["locationIncludesIdentity"],
                     "Strict acceptance requires versionId, taskId and segmentIndex in the search hit")
