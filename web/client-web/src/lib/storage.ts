@@ -80,6 +80,24 @@ export function removePersistentString(key: string): boolean {
   }
 }
 
+/** Enumerate persistent keys without a probe write; quota exhaustion must not hide old data. */
+export function persistentStorageKeys(prefix = ''): string[] {
+  const backend = persistentLs()
+  if (!backend) return []
+  try {
+    const keys: string[] = []
+    const length = backend.length ?? 0
+    if (typeof backend.key !== 'function') return keys
+    for (let index = 0; index < length; index += 1) {
+      const key = backend.key(index)
+      if (key != null && key.startsWith(prefix) && !keys.includes(key)) keys.push(key)
+    }
+    return keys
+  } catch {
+    return []
+  }
+}
+
 /**
  * True only when the browser can actually persist a value and read the same value back.
  * Callers that must survive a reload (native note drafts) use this instead of the in-memory

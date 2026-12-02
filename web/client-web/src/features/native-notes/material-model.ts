@@ -23,6 +23,7 @@ export interface ExistingPhotoInput {
   sha256: string
   fileIndex: number
   bytes: Uint8Array
+  path?: string
   source?: Record<string, unknown>
 }
 export interface ExistingInkInput {
@@ -31,6 +32,8 @@ export interface ExistingInkInput {
   sha256: string
   fileIndex: number
   bytes: Uint8Array
+  path?: string
+  previewSha256?: string
   source?: Record<string, unknown>
 }
 

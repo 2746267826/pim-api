@@ -808,6 +808,77 @@ describe('native note online save', () => {
     })
   })
 
+  it('独立候选的固定照片身份不完整时，重开仍保留候选并阻止上传', async () => {
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    expect(saveNoteDraft(draftScope, {
+      title: '旧版本本机草稿',
+      blocks: [{ kind: 'markdown', id: blockId, text: '旧版本正文' }],
+      baseVersionId: oldBaseVersionId,
+    }).ok).toBe(true)
+    localStorage.setItem(candidateDraftStorageKey(draftScope, slotCandidateId)!, JSON.stringify({
+      schemaVersion: 1,
+      binding: draftScope,
+      title: '固定材料不完整候选',
+      blocks: [
+        { kind: 'markdown', id: blockId, text: '候选正文' },
+        { kind: 'photo', id: 'photo-saved', saved: true },
+      ],
+      baseVersionId: versionId,
+      candidateVersionId: slotCandidateId,
+      candidateInputSha256: 'd'.repeat(64),
+      updatedAt: new Date().toISOString(),
+      localRevision: 1,
+      localWriteId: 'incomplete-fixed-media',
+    }))
+    const api = createApi('Uploaded')
+    renderEditor(api, vi.fn(), versionId, false)
+
+    expect(await screen.findByText('发现独立的待确认候选草稿')).toBeTruthy()
+    await userEvent.click(await screen.findByRole('button', { name: '恢复候选继续编辑' }))
+    expect(await screen.findByText(/冻结候选固定材料不完整/)).toBeTruthy()
+    expect(screen.getByText(/候选草稿的固定材料不完整/)).toBeTruthy()
+    const saveButtons = screen.getAllByRole('button', { name: '保存笔记' })
+    expect(saveButtons.every((button) => (button as HTMLButtonElement).disabled)).toBe(true)
+    expect(api.clone).not.toHaveBeenCalled()
+    expect(api.complete).not.toHaveBeenCalled()
+    expect(localStorage.getItem(candidateDraftStorageKey(draftScope, slotCandidateId)!)).not.toBeNull()
+  })
+
+  it('满配额时独立候选仍可枚举和恢复，保存被拒绝且解除后按同一内容继续', async () => {
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    expect(saveCandidateDraft(draftScope, {
+      title: '满配额候选',
+      blocks: [{ kind: 'markdown', id: blockId, text: '满配额候选正文' }],
+      baseVersionId: versionId,
+      candidateVersionId: slotCandidateId,
+      candidateInputSha256: 'd'.repeat(64),
+    }).ok).toBe(true)
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('quota exceeded', 'QuotaExceededError')
+    })
+    const api = createApi('Uploaded')
+    const onSaved = renderEditor(api, vi.fn(), versionId, false)
+
+    expect(await screen.findByText('发现独立的待确认候选草稿')).toBeTruthy()
+    expect(await screen.findByText('满配额候选')).toBeTruthy()
+    await userEvent.click(await screen.findByRole('button', { name: '恢复候选继续编辑' }))
+    const title = screen.getByLabelText('笔记标题') as HTMLInputElement
+    expect(title.value).toBe('满配额候选')
+
+    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
+    expect(await screen.findByText(/冻结候选未落盘，尚未开始上传/)).toBeTruthy()
+    expect(api.clone).not.toHaveBeenCalled()
+    expect(api.complete).not.toHaveBeenCalled()
+    expect(onSaved).not.toHaveBeenCalled()
+    expect(localStorage.getItem(candidateDraftStorageKey(draftScope, slotCandidateId)!)).not.toBeNull()
+
+    setItem.mockRestore()
+    await userEvent.click(screen.getAllByRole('button', { name: '重试同一提交' })[0]!)
+    await waitFor(() => expect(onSaved).toHaveBeenCalledOnce(), { timeout: 4000 })
+    expect(api.clone).toHaveBeenCalledOnce()
+    expect(localStorage.getItem(candidateDraftStorageKey(draftScope, slotCandidateId)!)).not.toBeNull()
+  })
+
   it('31 天后只有匹配的完整 Uploaded 回执才清理主槽候选与独立候选槽', async () => {
     const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
     const staleAt = new Date(Date.now() - NOTE_DRAFT_MAX_AGE_MS - 1)

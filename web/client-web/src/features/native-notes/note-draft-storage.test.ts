@@ -4,6 +4,7 @@ import { getString, setString, storageKeys } from '@/lib/storage'
 import type { MaterialDraftBlock } from './material-model'
 import {
   NOTE_DRAFT_MAX_AGE_MS,
+  buildCandidateDraftExport,
   candidateDraftStorageKey,
   clearCandidateDraft,
   clearNoteDraft,
@@ -13,10 +14,12 @@ import {
   listNoteDrafts,
   loadCandidateDraft,
   loadNoteDraft,
+  noteDraftHasFrozenCandidate,
   noteDraftMatchesCandidate,
   noteDraftStorageKey,
   preserveAndClearNoteDraft,
   restoreStoredBlocks,
+  restoreStoredBlocksVerified,
   saveCandidateDraft,
   saveNoteDraft,
   type NoteDraftScope,
@@ -34,9 +37,18 @@ const savedPhoto: MaterialDraftBlock = {
   id: 'photo-saved',
   assetId: 'asset-saved',
   mimeType: 'image/png',
-  sha256: 'a'.repeat(64),
+  sha256: '66a6757151f8ee55db127716c7e3dce0be8074b64e20eda542e5c1e46ca9c41e',
   fileIndex: 2,
   bytes: new Uint8Array([7, 8, 9]),
+}
+const savedInk: MaterialDraftBlock = {
+  kind: 'ink',
+  id: 'ink-saved',
+  ink: { width: 320, height: 240, strokes: [] },
+  sha256: '933d5dda1ab50b5e6e5ec96b23e9f421cc49f4fb973bee41a7bbea499c721284',
+  previewSha256: '787c798e39a5bc1910355bae6d0cd87a36b2e10fd0202a83e3bb6b005da83472',
+  fileIndex: 3,
+  bytes: new Uint8Array([4, 5, 6]),
 }
 const newPhoto: MaterialDraftBlock = {
   kind: 'photo',
@@ -133,6 +145,259 @@ describe('原生笔记本机草稿存储', () => {
     const withoutServerPhoto = restoreStoredBlocks(loaded.draft, [])
     expect(withoutServerPhoto.missingBlockCount).toBe(1)
     expect(withoutServerPhoto.blocks.map((block) => block.id)).toEqual(['text-1', 'photo-new'])
+  })
+
+  it('冻结候选绑定固定照片和手写原件，恢复时不用当前版同 ID 块替换', async () => {
+    const saved = saveCandidateDraft(scope, {
+      title: '候选固定材料',
+      blocks: [markdown, savedPhoto, savedInk],
+      baseVersionId: 'version-1',
+      candidateVersionId: 'candidate-media',
+      candidateInputSha256: 'd'.repeat(64),
+    }, now)
+    expect(saved.ok).toBe(true)
+    const journal = loadCandidateDraft(scope, 'candidate-media', now)
+    expect(journal.status).toBe('ok')
+    if (journal.status !== 'ok') return
+    expect(noteDraftHasFrozenCandidate(journal.draft)).toBe(true)
+    expect(journal.draft.blocks[1]).toMatchObject({
+      kind: 'photo',
+      id: 'photo-saved',
+      assetId: 'asset-saved',
+      materialId: 'asset-saved',
+      path: 'assets/asset-saved.png',
+      sha256: savedPhoto.sha256,
+      sizeBytes: 3,
+      fileIndex: 2,
+      bytesBase64: 'BwgJ',
+    })
+    expect(journal.draft.blocks[2]).toMatchObject({
+      kind: 'ink',
+      id: 'ink-saved',
+      materialId: 'assets/ink-saved-933d5dda1ab50b5e6e5ec96b23e9f421cc49f4fb973bee41a7bbea499c721284.png',
+      path: 'assets/ink-saved-933d5dda1ab50b5e6e5ec96b23e9f421cc49f4fb973bee41a7bbea499c721284.png',
+      sha256: savedInk.sha256,
+      previewSha256: savedInk.previewSha256,
+      sizeBytes: 3,
+      fileIndex: 3,
+      bytesBase64: 'BAUG',
+    })
+
+    const currentPhoto: MaterialDraftBlock = {
+      kind: 'photo',
+      id: 'photo-saved',
+      assetId: 'asset-after',
+      mimeType: 'image/png',
+      sha256: '9909ec831e2cf6d0c73fb5480f31945a80987a13faee005704166cb53a26cea',
+      fileIndex: 9,
+      bytes: new Uint8Array([10, 11, 12]),
+    }
+    const syncRestored = restoreStoredBlocks(journal.draft, [markdown, currentPhoto])
+    expect(syncRestored.missingBlockCount).toBe(0)
+    expect(syncRestored.blocks[1]).toMatchObject({
+      kind: 'photo',
+      id: 'photo-saved',
+      assetId: 'asset-saved',
+      bytes: new Uint8Array([7, 8, 9]),
+    })
+    expect(syncRestored.blocks[2]).toMatchObject({
+      kind: 'ink',
+      id: 'ink-saved',
+      bytes: new Uint8Array([4, 5, 6]),
+    })
+
+    const verified = await restoreStoredBlocksVerified(journal.draft, [markdown, currentPhoto])
+    expect(verified.verification).toMatchObject({ ok: true, missingBlockCount: 0 })
+    expect(verified.blocks.map((block) => block.id)).toEqual(['text-1', 'photo-saved', 'ink-saved'])
+    expect(verified.blocks[1]).toMatchObject({ kind: 'photo', assetId: 'asset-saved' })
+
+    const withoutCurrentInk = await restoreStoredBlocksVerified(journal.draft, [markdown, currentPhoto])
+    expect(withoutCurrentInk.blocks).toHaveLength(3)
+    expect(withoutCurrentInk.blocks[2]).toMatchObject({ kind: 'ink', id: 'ink-saved' })
+  })
+
+  it('冻结候选缺少固定字段、同长度坏片或摘要变化时判不完整且不回退当前版', async () => {
+    const legacyCandidate = {
+      schemaVersion: 1,
+      binding: scope,
+      title: '旧候选只有块 ID',
+      blocks: [{ kind: 'photo', id: 'photo-saved', saved: true }],
+      baseVersionId: 'version-1',
+      candidateVersionId: 'candidate-legacy',
+      candidateInputSha256: 'd'.repeat(64),
+      updatedAt: now.toISOString(),
+      localRevision: 1,
+      localWriteId: 'legacy-candidate',
+    }
+    localStorage.setItem(
+      candidateDraftStorageKey(scope, 'candidate-legacy')!,
+      JSON.stringify(legacyCandidate),
+    )
+    const legacy = loadCandidateDraft(scope, 'candidate-legacy', now)
+    expect(legacy.status).toBe('ok')
+    if (legacy.status !== 'ok') return
+    const legacyRestored = await restoreStoredBlocksVerified(legacy.draft, [savedPhoto])
+    expect(legacyRestored.verification.ok).toBe(false)
+    expect(legacyRestored.missingBlockCount).toBe(1)
+    expect(legacyRestored.verification.reason).toContain('photo-saved')
+    expect(legacyRestored.blocks).toEqual([])
+    expect(loadCandidateDraft(scope, 'candidate-legacy', now).status).toBe('ok')
+
+    localStorage.clear()
+    const saved = saveCandidateDraft(scope, {
+      title: '摘要变化的候选',
+      blocks: [markdown, savedPhoto],
+      baseVersionId: 'version-1',
+      candidateVersionId: 'candidate-tampered',
+      candidateInputSha256: 'd'.repeat(64),
+    }, now)
+    expect(saved.ok).toBe(true)
+    const key = candidateDraftStorageKey(scope, 'candidate-tampered')!
+    const raw = JSON.parse(localStorage.getItem(key)!) as {
+      blocks: Array<Record<string, unknown>>
+    }
+    raw.blocks[1]!.sha256 = 'f'.repeat(64)
+    localStorage.setItem(key, JSON.stringify(raw))
+    const tampered = loadCandidateDraft(scope, 'candidate-tampered', now)
+    expect(tampered.status).toBe('ok')
+    if (tampered.status !== 'ok') return
+    const tamperedRestored = await restoreStoredBlocksVerified(tampered.draft, [savedPhoto])
+    expect(tamperedRestored.verification.ok).toBe(false)
+    expect(tamperedRestored.verification.reason).toContain('摘要不一致')
+    expect(tamperedRestored.blocks.map((block) => block.id)).toEqual(['text-1'])
+    expect(loadCandidateDraft(scope, 'candidate-tampered', now).status).toBe('ok')
+
+    const sameLengthCorruption = JSON.parse(localStorage.getItem(key)!) as {
+      blocks: Array<Record<string, unknown>>
+    }
+    sameLengthCorruption.blocks[1]!.sha256 = savedPhoto.sha256
+    sameLengthCorruption.blocks[1]!.bytesBase64 = 'BwgK'
+    localStorage.setItem(key, JSON.stringify(sameLengthCorruption))
+    const corrupted = loadCandidateDraft(scope, 'candidate-tampered', now)
+    if (corrupted.status !== 'ok') throw new Error('candidate should stay readable')
+    const corruptedRestored = await restoreStoredBlocksVerified(corrupted.draft, [savedPhoto])
+    expect(corruptedRestored.verification.ok).toBe(false)
+    expect(corruptedRestored.verification.reason).toContain('摘要不一致')
+    expect(corruptedRestored.blocks.map((block) => block.id)).toEqual(['text-1'])
+    expect(loadCandidateDraft(scope, 'candidate-tampered', now).status).toBe('ok')
+  })
+
+  it('候选导出 JSON 带固定逐成员摘要和原图/手写原件字节，且不依赖当前版', async () => {
+    const saved = saveCandidateDraft(scope, {
+      title: '可导出候选',
+      blocks: [markdown, savedPhoto, savedInk],
+      baseVersionId: 'version-1',
+      candidateVersionId: 'candidate-export',
+      candidateInputSha256: 'd'.repeat(64),
+    }, now)
+    expect(saved.ok).toBe(true)
+    const journal = loadCandidateDraft(scope, 'candidate-export', now)
+    if (journal.status !== 'ok') throw new Error('candidate should load')
+
+    const exported = await buildCandidateDraftExport(journal.draft, now)
+    expect(exported.verification).toMatchObject({ ok: true, missingBlockCount: 0 })
+    const payload = JSON.parse(exported.json) as {
+      complete: boolean
+      candidateVersionId: string
+      candidateInputSha256: string
+      baseVersionId: string
+      materials: Array<Record<string, unknown>>
+      blocks: Array<Record<string, unknown>>
+    }
+    expect(payload).toMatchObject({
+      complete: true,
+      candidateVersionId: 'candidate-export',
+      candidateInputSha256: 'd'.repeat(64),
+      baseVersionId: 'version-1',
+    })
+    const photo = payload.materials.find((item) => item.kind === 'photo')
+    const ink = payload.materials.find((item) => item.kind === 'ink')
+    expect(photo).toMatchObject({
+      blockId: 'photo-saved',
+      source: 'frozen',
+      materialId: 'asset-saved',
+      path: 'assets/asset-saved.png',
+      sha256: savedPhoto.sha256,
+      sizeBytes: 3,
+      fileIndex: 2,
+      verified: true,
+    })
+    expect([...Buffer.from(String(photo!.bytesBase64), 'base64')]).toEqual([7, 8, 9])
+    expect(ink).toMatchObject({
+      blockId: 'ink-saved',
+      source: 'frozen',
+      sha256: savedInk.sha256,
+      previewSha256: savedInk.previewSha256,
+      sizeBytes: 3,
+      fileIndex: 3,
+      verified: true,
+    })
+    expect([...Buffer.from(String(ink!.bytesBase64), 'base64')]).toEqual([4, 5, 6])
+    expect(payload.blocks.find((block) => block.id === 'photo-saved')).not.toHaveProperty('bytesBase64')
+  })
+
+  it('满配额时旧主槽与候选槽仍可枚举、读取、恢复和导出，新写入被拒绝', async () => {
+    const staleAt = new Date(now.getTime() - NOTE_DRAFT_MAX_AGE_MS - 1)
+    const main = saveNoteDraft(scope, {
+      title: '满配额主槽候选',
+      blocks: [markdown, savedPhoto],
+      baseVersionId: 'version-1',
+      candidateVersionId: 'candidate-quota-main',
+      candidateInputSha256: 'a'.repeat(64),
+    }, undefined, staleAt)
+    expect(main.ok).toBe(true)
+    const slot = saveCandidateDraft(scope, {
+      title: '满配额独立候选',
+      blocks: [markdown, savedPhoto, savedInk],
+      baseVersionId: 'version-2',
+      candidateVersionId: 'candidate-quota-slot',
+      candidateInputSha256: 'b'.repeat(64),
+    }, staleAt)
+    expect(slot.ok).toBe(true)
+
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('quota exceeded', 'QuotaExceededError')
+    })
+    try {
+      expect(listNoteDrafts(scope.ownerId, scope.serverBinding, now).map(({ draft }) => draft.title))
+        .toContain('满配额主槽候选')
+      expect(listCandidateDrafts(scope, now).map(({ versionId }) => versionId))
+        .toContain('candidate-quota-slot')
+      const loaded = loadCandidateDraft(scope, 'candidate-quota-slot', now)
+      expect(loaded.status).toBe('ok')
+      if (loaded.status !== 'ok') return
+      const restored = await restoreStoredBlocksVerified(loaded.draft, [])
+      expect(restored.verification.ok).toBe(true)
+      expect(restored.blocks.map((block) => block.id)).toEqual(['text-1', 'photo-saved', 'ink-saved'])
+      const exported = await buildCandidateDraftExport(loaded.draft, now)
+      expect(JSON.parse(exported.json)).toMatchObject({ complete: true })
+
+      const rejectedMain = saveNoteDraft(scope, {
+        title: '满配额时的新主槽候选',
+        blocks: [markdown],
+        baseVersionId: 'version-1',
+        candidateVersionId: 'candidate-quota-new-main',
+        candidateInputSha256: 'e'.repeat(64),
+      }, undefined, now)
+      expect(rejectedMain.ok).toBe(false)
+      if (!rejectedMain.ok) expect(rejectedMain.error.code).toBe('write-failed')
+      const rejectedSlot = saveCandidateDraft(scope, {
+        title: '满配额时的新候选',
+        blocks: [markdown],
+        baseVersionId: 'version-1',
+        candidateVersionId: 'candidate-quota-new-slot',
+        candidateInputSha256: 'f'.repeat(64),
+      }, now)
+      expect(rejectedSlot.ok).toBe(false)
+      if (!rejectedSlot.ok) expect(rejectedSlot.error.code).toBe('write-failed')
+      expect(loadCandidateDraft(scope, 'candidate-quota-slot', now).status).toBe('ok')
+      expect(loadNoteDraft(scope, now)).toMatchObject({
+        status: 'ok',
+        draft: { title: '满配额主槽候选' },
+      })
+    } finally {
+      setItem.mockRestore()
+    }
   })
 
   it('可恢复的新照片和新手写不产生“未写入本机草稿”恢复警告', () => {

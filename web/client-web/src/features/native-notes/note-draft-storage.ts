@@ -1,12 +1,17 @@
 import {
   STORAGE_KEYS,
   getPersistentString,
-  hasPersistentStorage,
+  persistentStorageKeys,
   removePersistentString,
   setPersistentString,
-  storageKeys,
 } from '@/lib/storage'
-import type { MaterialDraftBlock, SupportedPhotoMime } from './material-model'
+import {
+  sha256Hex,
+  type ExistingInkInput,
+  type ExistingPhotoInput,
+  type MaterialDraftBlock,
+  type SupportedPhotoMime,
+} from './material-model'
 
 export interface NoteDraftScope {
   readonly ownerId: string
@@ -32,6 +37,14 @@ type SavedPhotoDraftBlock = {
   readonly kind: 'photo'
   readonly id: string
   readonly saved: true
+  readonly assetId?: string
+  readonly materialId?: string
+  readonly mimeType?: SupportedPhotoMime
+  readonly path?: string
+  readonly sha256?: string
+  readonly sizeBytes?: number
+  readonly bytesBase64?: string
+  readonly fileIndex?: number
 }
 
 type NewPhotoDraftBlock = {
@@ -47,6 +60,14 @@ type SavedInkDraftBlock = {
   readonly kind: 'ink'
   readonly id: string
   readonly saved: true
+  readonly materialId?: string
+  readonly path?: string
+  readonly sha256?: string
+  readonly previewSha256?: string
+  readonly sizeBytes?: number
+  readonly bytesBase64?: string
+  readonly ink?: Record<string, unknown>
+  readonly fileIndex?: number
 }
 
 type NewInkDraftBlock = {
@@ -122,6 +143,46 @@ export type NoteDraftClearResult =
 export interface RestoredDraftBlocks {
   readonly blocks: MaterialDraftBlock[]
   readonly missingBlockCount: number
+}
+
+export interface RestoreStoredBlockOptions {
+  /**
+   * Candidate-bound drafts must restore only from their frozen material snapshot.
+   * Current-version blocks are not an acceptable substitute for a missing frozen original.
+   */
+  readonly fixedMediaOnly?: boolean
+}
+
+export interface StoredDraftMaterialVerification {
+  readonly ok: boolean
+  readonly missingBlockCount: number
+  readonly reason?: string
+}
+
+export interface VerifiedRestoredDraftBlocks extends RestoredDraftBlocks {
+  readonly verification: StoredDraftMaterialVerification
+}
+
+export interface FrozenDraftMaterialExport {
+  readonly blockId: string
+  readonly kind: 'photo' | 'ink'
+  readonly source: 'frozen' | 'new'
+  readonly materialId: string | null
+  readonly path: string | null
+  readonly mimeType?: SupportedPhotoMime
+  readonly sha256: string | null
+  readonly previewSha256?: string | null
+  readonly sizeBytes: number | null
+  readonly fileIndex: number | null
+  readonly bytesBase64: string | null
+  readonly ink?: Record<string, unknown>
+  readonly verified: boolean
+  readonly error?: string
+}
+
+export interface CandidateDraftExportResult {
+  readonly json: string
+  readonly verification: StoredDraftMaterialVerification
 }
 
 export interface NoteDraftSummary {
@@ -208,17 +269,14 @@ function nowIso(now: Date): string {
 }
 
 function safeSet(key: string, value: string): boolean {
-  if (!hasPersistentStorage()) return false
   return setPersistentString(key, value)
 }
 
 function safeGet(key: string): string | null {
-  if (!hasPersistentStorage()) return null
   return getPersistentString(key)
 }
 
 function safeRemove(key: string): boolean {
-  if (!hasPersistentStorage()) return false
   return removePersistentString(key)
 }
 
@@ -228,6 +286,10 @@ function hasFrozenCandidateBinding(draft: StoredNoteDraft): boolean {
     draft.candidateInputSha256 ||
     draft.candidateFingerprint,
   )
+}
+
+export function noteDraftHasFrozenCandidate(draft: StoredNoteDraft): boolean {
+  return hasFrozenCandidateBinding(draft)
 }
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -382,11 +444,10 @@ export function listNoteDrafts(
   serverBinding: string,
   now = new Date(),
 ): NoteDraftSummary[] {
-  if (!hasPersistentStorage()) return []
   const prefix = scopedDraftPrefix(ownerId, serverBinding)
   if (!prefix) return []
   const summaries: NoteDraftSummary[] = []
-  for (const key of storageKeys(prefix)) {
+  for (const key of persistentStorageKeys(prefix)) {
     if (key.includes(`/${RECOVERY_SEGMENT}/`)) continue
     const noteSegment = key.slice(prefix.length)
     if (!noteSegment || noteSegment.includes('/')) continue
@@ -431,15 +492,168 @@ function base64ToBytes(value: string): Uint8Array {
   return bytes
 }
 
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/
+const PHOTO_FILE_EXTENSIONS: Record<SupportedPhotoMime, string> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+}
+
+function isSupportedPhotoMime(value: unknown): value is SupportedPhotoMime {
+  return value === 'image/jpeg' || value === 'image/png' || value === 'image/webp'
+}
+
+function isSha256Hex(value: unknown): value is string {
+  return typeof value === 'string' && SHA256_HEX_PATTERN.test(value)
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value) && Number(value) >= 0
+}
+
+function decodeBase64Bytes(value: unknown): Uint8Array | null {
+  if (!isBase64(value)) return null
+  try {
+    return base64ToBytes(value)
+  } catch {
+    return null
+  }
+}
+
+function photoMaterialPath(assetId: string, mimeType: SupportedPhotoMime): string {
+  return `assets/${assetId}.${PHOTO_FILE_EXTENSIONS[mimeType]}`
+}
+
+function inkMaterialPath(blockId: string, sha256: string): string {
+  return `assets/${blockId}-${sha256}.png`
+}
+
+/**
+ * Persist the exact material object that was frozen for an upload, not only its block id.
+ * A later current version may reuse the same block id with a different photo or without the
+ * original ink preview, so a candidate-bound draft must be self-contained.
+ */
+function fixedPhotoPayload(
+  block: { kind: 'photo' } & ExistingPhotoInput,
+): SavedPhotoDraftBlock | null {
+  if (!block.assetId || !isSupportedPhotoMime(block.mimeType) || !isSha256Hex(block.sha256)) return null
+  if (!isNonNegativeInteger(block.fileIndex) || !block.bytes.length) return null
+  const path = photoMaterialPath(block.assetId, block.mimeType)
+  if (block.path !== undefined && block.path !== path) return null
+  return {
+    kind: 'photo',
+    id: block.id,
+    saved: true,
+    assetId: block.assetId,
+    materialId: block.assetId,
+    mimeType: block.mimeType,
+    path,
+    sha256: block.sha256,
+    sizeBytes: block.bytes.length,
+    bytesBase64: bytesToBase64(block.bytes),
+    fileIndex: block.fileIndex,
+  }
+}
+
+function fixedInkPayload(
+  block: { kind: 'ink' } & ExistingInkInput,
+): SavedInkDraftBlock | null {
+  if (!isRecord(block.ink) || !isSha256Hex(block.sha256) || !isSha256Hex(block.previewSha256)) return null
+  if (!isNonNegativeInteger(block.fileIndex) || !block.bytes.length) return null
+  const path = inkMaterialPath(block.id, block.sha256)
+  if (block.path !== undefined && block.path !== path) return null
+  return {
+    kind: 'ink',
+    id: block.id,
+    saved: true,
+    materialId: path,
+    path,
+    sha256: block.sha256,
+    previewSha256: block.previewSha256,
+    sizeBytes: block.bytes.length,
+    bytesBase64: bytesToBase64(block.bytes),
+    ink: block.ink,
+    fileIndex: block.fileIndex,
+  }
+}
+
+function storedPhotoInput(stored: SavedPhotoDraftBlock): ExistingPhotoInput | null {
+  if (typeof stored.assetId !== 'string' || !stored.assetId) return null
+  if (stored.materialId !== stored.assetId) return null
+  if (!isSupportedPhotoMime(stored.mimeType)) return null
+  if (!isSha256Hex(stored.sha256)) return null
+  if (!isNonNegativeInteger(stored.sizeBytes) || !isNonNegativeInteger(stored.fileIndex)) return null
+  const path = photoMaterialPath(stored.assetId, stored.mimeType)
+  if (stored.path !== path) return null
+  const bytes = decodeBase64Bytes(stored.bytesBase64)
+  if (!bytes || bytes.length !== stored.sizeBytes) return null
+  return {
+    id: stored.id,
+    assetId: stored.assetId,
+    mimeType: stored.mimeType,
+    sha256: stored.sha256,
+    fileIndex: stored.fileIndex,
+    bytes,
+    path,
+  }
+}
+
+function storedInkInput(stored: SavedInkDraftBlock): ExistingInkInput | null {
+  if (!isRecord(stored.ink)) return null
+  if (!isSha256Hex(stored.sha256) || !isSha256Hex(stored.previewSha256)) return null
+  if (!isNonNegativeInteger(stored.sizeBytes) || !isNonNegativeInteger(stored.fileIndex)) return null
+  const path = inkMaterialPath(stored.id, stored.sha256)
+  if (stored.path !== path || stored.materialId !== path) return null
+  const bytes = decodeBase64Bytes(stored.bytesBase64)
+  if (!bytes || bytes.length !== stored.sizeBytes) return null
+  return {
+    id: stored.id,
+    ink: stored.ink,
+    sha256: stored.sha256,
+    fileIndex: stored.fileIndex,
+    bytes,
+    path,
+    previewSha256: stored.previewSha256,
+  }
+}
+
+function snapshotMissingFixedMedia(snapshot: NoteDraftSnapshot): string | null {
+  for (const block of snapshot.blocks) {
+    if (block.kind === 'markdown' || !('sha256' in block)) continue
+    const fixed = block.kind === 'photo'
+      ? fixedPhotoPayload(block)
+      : fixedInkPayload(block)
+    if (!fixed) return block.kind === 'photo' ? '照片' : '手写卡片'
+  }
+  return null
+}
+
+function draftUsesFixedMedia(draft: StoredNoteDraft): boolean {
+  return hasFrozenCandidateBinding(draft) || draft.blocks.some((block) =>
+    block.kind !== 'markdown' && block.saved && typeof block.bytesBase64 === 'string')
+}
+
 function serializeBlock(
   block: MaterialDraftBlock,
   omitNewAttachments: boolean,
+  includeFixedMedia: boolean,
 ): StoredNoteDraftBlock | null {
   if (block.kind === 'markdown') {
     return { kind: 'markdown', id: block.id, text: block.text }
   }
   if ('sha256' in block) {
-    return { kind: block.kind, id: block.id, saved: true }
+    if (block.kind === 'photo') {
+      if (includeFixedMedia) {
+        const fixed = fixedPhotoPayload(block)
+        if (fixed) return fixed
+      }
+      return { kind: 'photo', id: block.id, saved: true }
+    }
+    if (includeFixedMedia) {
+      const fixed = fixedInkPayload(block)
+      if (fixed) return fixed
+    }
+    return { kind: 'ink', id: block.id, saved: true }
   }
   if (omitNewAttachments) return null
   if (block.kind === 'photo') {
@@ -464,11 +678,12 @@ function serializeBlock(
 function serializeSnapshot(
   snapshot: NoteDraftSnapshot,
   omitNewAttachments: boolean,
+  includeFixedMedia: boolean,
 ): { blocks: StoredNoteDraftBlock[]; omittedAttachmentCount: number } {
   const blocks: StoredNoteDraftBlock[] = []
   let omittedAttachmentCount = 0
   for (const block of snapshot.blocks) {
-    const serialized = serializeBlock(block, omitNewAttachments)
+    const serialized = serializeBlock(block, omitNewAttachments, includeFixedMedia)
     if (serialized) blocks.push(serialized)
     else omittedAttachmentCount += 1
   }
@@ -482,7 +697,11 @@ function storedDraftMatchesSnapshot(draft: StoredNoteDraft, snapshot: NoteDraftS
   if (Object.prototype.hasOwnProperty.call(snapshot, 'candidateInputSha256') &&
       (draft.candidateInputSha256 ?? null) !== (snapshot.candidateInputSha256 ?? null)) return false
   const omittedAttachmentCount = draft.omittedAttachmentCount ?? 0
-  const serialized = serializeSnapshot(snapshot, omittedAttachmentCount > 0)
+  const serialized = serializeSnapshot(
+    snapshot,
+    omittedAttachmentCount > 0,
+    draftUsesFixedMedia(draft),
+  )
   return serialized.omittedAttachmentCount === omittedAttachmentCount &&
     JSON.stringify(serialized.blocks) === JSON.stringify(draft.blocks)
 }
@@ -545,8 +764,9 @@ function recordFor(
   previous: StoredNoteDraft | null,
   now: Date,
   omitNewAttachments: boolean,
+  includeFixedMedia: boolean,
 ): StoredNoteDraft {
-  const serialized = serializeSnapshot(snapshot, omitNewAttachments)
+  const serialized = serializeSnapshot(snapshot, omitNewAttachments, includeFixedMedia)
   const candidateSpecified = Object.prototype.hasOwnProperty.call(snapshot, 'candidateVersionId')
   const candidateVersionId = candidateSpecified
     ? snapshot.candidateVersionId ?? null
@@ -600,6 +820,13 @@ function durableWriteFailedError(): NoteDraftStorageError {
   }
 }
 
+function fixedMediaIdentityError(): NoteDraftStorageError {
+  return {
+    code: 'write-failed',
+    message: '冻结候选缺少已保存照片或手写的固定材料身份（材料类型、材料标识、块标识、摘要或长度），未开始上传；请关闭并重新打开该版本后重试。',
+  }
+}
+
 export function saveNoteDraft(
   scope: NoteDraftScope,
   snapshot: NoteDraftSnapshot,
@@ -632,13 +859,23 @@ export function saveNoteDraft(
     previous = loaded.draft
   }
   const revision = previous?.localRevision ?? 0
+  const candidateBound = Boolean(
+    snapshot.candidateVersionId ||
+    snapshot.candidateInputSha256 ||
+    previous?.candidateVersionId ||
+    previous?.candidateInputSha256,
+  )
+  if (candidateBound || options.requireComplete) {
+    const missing = snapshotMissingFixedMedia(snapshot)
+    if (missing) return { ok: false, error: fixedMediaIdentityError() }
+  }
   if (expectedRevision !== undefined && expectedRevision !== revision &&
       (!previous || !storedDraftMatchesSnapshot(previous, snapshot))) {
     const recovery = preserveRecovery(key, JSON.stringify({
       schemaVersion: 1,
       binding: scope,
       title: snapshot.title,
-      blocks: serializeSnapshot(snapshot, false).blocks,
+      blocks: serializeSnapshot(snapshot, false, candidateBound).blocks,
       baseVersionId: snapshot.baseVersionId,
       updatedAt: nowIso(now),
       localRevision: revision,
@@ -654,19 +891,13 @@ export function saveNoteDraft(
     }
   }
 
-  let next = recordFor(scope, snapshot, previous, now, false)
+  let next = recordFor(scope, snapshot, previous, now, false, candidateBound)
   let serialized = JSON.stringify(next)
-  const candidateBound = Boolean(
-    snapshot.candidateVersionId ||
-    snapshot.candidateInputSha256 ||
-    previous?.candidateVersionId ||
-    previous?.candidateInputSha256,
-  )
   if (serialized.length > NOTE_DRAFT_MAX_CHARACTERS) {
     if (candidateBound || options.requireComplete) {
       return { ok: false, error: frozenCandidateTooLargeError() }
     }
-    const fallback = recordFor(scope, { ...snapshot, blocks: snapshot.blocks }, previous, now, true)
+    const fallback = recordFor(scope, { ...snapshot, blocks: snapshot.blocks }, previous, now, true, false)
     const fallbackJson = JSON.stringify(fallback)
     if (fallbackJson.length > NOTE_DRAFT_MAX_CHARACTERS) {
       return { ok: false, error: tooLargeError() }
@@ -717,7 +948,9 @@ export function saveCandidateDraft(
     }
     previous = loaded.draft
   }
-  const next = recordFor(scope, snapshot, previous, now, false)
+  const missing = snapshotMissingFixedMedia(snapshot)
+  if (missing) return { ok: false, error: fixedMediaIdentityError() }
+  const next = recordFor(scope, snapshot, previous, now, false, true)
   const serialized = JSON.stringify(next)
   if (serialized.length > NOTE_DRAFT_MAX_CHARACTERS) {
     return { ok: false, error: frozenCandidateTooLargeError() }
@@ -790,12 +1023,11 @@ export function listCandidateDrafts(
   scope: NoteDraftScope,
   _now = new Date(),
 ): NoteCandidateDraftSummary[] {
-  if (!hasPersistentStorage()) return []
   const base = noteDraftStorageKey(scope)
   if (!base) return []
   const prefix = `${base}/${CANDIDATE_SEGMENT}/`
   const summaries: NoteCandidateDraftSummary[] = []
-  for (const key of storageKeys(prefix)) {
+  for (const key of persistentStorageKeys(prefix)) {
     if (!key.startsWith(prefix)) continue
     const segment = key.slice(prefix.length)
     if (!segment || segment.includes('/')) continue
@@ -910,7 +1142,9 @@ export function preserveAndClearNoteDraft(
 export function restoreStoredBlocks(
   draft: StoredNoteDraft,
   serverBlocks: readonly MaterialDraftBlock[],
+  options: RestoreStoredBlockOptions = {},
 ): RestoredDraftBlocks {
+  const fixedMediaOnly = options.fixedMediaOnly ?? hasFrozenCandidateBinding(draft)
   const serverById = new Map(serverBlocks.map((block) => [block.id, block]))
   const blocks: MaterialDraftBlock[] = []
   let missingBlockCount = 0
@@ -926,6 +1160,18 @@ export function restoreStoredBlocks(
       continue
     }
     if (stored.saved) {
+      if (fixedMediaOnly) {
+        if (stored.kind === 'photo') {
+          const fixed = storedPhotoInput(stored)
+          if (fixed) blocks.push({ kind: 'photo', ...fixed })
+          else missingBlockCount += 1
+        } else {
+          const fixed = storedInkInput(stored)
+          if (fixed) blocks.push({ kind: 'ink', ...fixed })
+          else missingBlockCount += 1
+        }
+        continue
+      }
       const source = serverById.get(stored.id)
       if (source?.kind === stored.kind) {
         blocks.push(source)
@@ -954,13 +1200,225 @@ export function restoreStoredBlocks(
   return { blocks, missingBlockCount }
 }
 
+/**
+ * Restore a candidate-bound draft only from its own frozen material snapshot and verify every
+ * member digest/length. The current version's same-id blocks are never a substitute for a
+ * missing original; an incomplete frozen record is reported so the editor can block saving.
+ */
+export async function restoreStoredBlocksVerified(
+  draft: StoredNoteDraft,
+  serverBlocks: readonly MaterialDraftBlock[],
+  options: RestoreStoredBlockOptions = {},
+): Promise<VerifiedRestoredDraftBlocks> {
+  const fixedMediaOnly = options.fixedMediaOnly ?? hasFrozenCandidateBinding(draft)
+  const serverById = new Map(serverBlocks.map((block) => [block.id, block]))
+  const blocks: MaterialDraftBlock[] = []
+  const failures: string[] = []
+  let missingBlockCount = 0
+  if (fixedMediaOnly) {
+    if (!draft.candidateVersionId) failures.push('缺少冻结候选版本 ID')
+    if (!isSha256Hex(draft.candidateInputSha256)) failures.push('缺少冻结候选输入摘要')
+    if ((draft.omittedAttachmentCount ?? 0) > 0) {
+      failures.push(`${draft.omittedAttachmentCount} 个附件未写入本机草稿`)
+    }
+  }
+  const fail = (stored: { id: string; kind: 'photo' | 'ink' }, reason: string) => {
+    missingBlockCount += 1
+    failures.push(`${stored.kind === 'photo' ? '照片' : '手写卡片'}块 ${stored.id} ${reason}`)
+  }
+  for (const stored of draft.blocks) {
+    if (stored.kind === 'markdown') {
+      const source = serverById.get(stored.id)
+      blocks.push({
+        kind: 'markdown',
+        id: stored.id,
+        text: stored.text,
+        ...(source?.kind === 'markdown' && source.source ? { source: source.source } : {}),
+      })
+      continue
+    }
+    if (stored.saved) {
+      if (fixedMediaOnly) {
+        const photo = stored.kind === 'photo' ? storedPhotoInput(stored) : null
+        const ink = stored.kind === 'ink' ? storedInkInput(stored) : null
+        const fixed = photo ?? ink
+        if (!fixed) {
+          fail(stored, '缺少完整的固定材料身份、原件字节或长度不一致')
+          continue
+        }
+        const expected = photo ? photo.sha256 : ink!.previewSha256!
+        let actual = ''
+        try {
+          actual = await sha256Hex(fixed.bytes)
+        } catch {
+          fail(stored, '原件摘要无法计算')
+          continue
+        }
+        if (actual !== expected) {
+          fail(stored, `成员摘要不一致（${actual} != ${expected}）`)
+          continue
+        }
+        if (photo) blocks.push({ kind: 'photo', ...photo })
+        else blocks.push({ kind: 'ink', ...ink! })
+        continue
+      }
+      const source = serverById.get(stored.id)
+      if (source?.kind === stored.kind) {
+        blocks.push(source)
+      } else {
+        missingBlockCount += 1
+      }
+      continue
+    }
+    if (stored.kind === 'photo') {
+      blocks.push({
+        kind: 'photo',
+        id: stored.id,
+        assetId: stored.assetId,
+        mimeType: stored.mimeType,
+        bytes: base64ToBytes(stored.bytesBase64),
+      })
+    } else {
+      blocks.push({
+        kind: 'ink',
+        id: stored.id,
+        ink: stored.ink,
+        bytes: base64ToBytes(stored.bytesBase64),
+      })
+    }
+  }
+  const ok = fixedMediaOnly ? failures.length === 0 : true
+  return {
+    blocks,
+    missingBlockCount,
+    verification: {
+      ok,
+      missingBlockCount,
+      ...(failures.length ? { reason: failures.join('；') } : {}),
+    },
+  }
+}
+
+export async function verifyStoredDraftMaterials(
+  draft: StoredNoteDraft,
+): Promise<StoredDraftMaterialVerification> {
+  const restored = await restoreStoredBlocksVerified(draft, [], { fixedMediaOnly: true })
+  return restored.verification
+}
+
+function strippedExportBlock(block: StoredNoteDraftBlock): StoredNoteDraftBlock {
+  if (block.kind === 'markdown') return block
+  if (!block.saved) {
+    const { bytesBase64: _bytes, ...rest } = block
+    return rest as StoredNoteDraftBlock
+  }
+  const { bytesBase64: _bytes, ...rest } = block
+  return rest as StoredNoteDraftBlock
+}
+
+/**
+ * A candidate backup must carry the frozen member identities and the original photo/ink bytes;
+ * a consumer can restore the candidate without reading the current server version.
+ */
+export async function buildCandidateDraftExport(
+  draft: StoredNoteDraft,
+  now = new Date(),
+): Promise<CandidateDraftExportResult> {
+  const verified = await restoreStoredBlocksVerified(draft, [], { fixedMediaOnly: true })
+  const materials: FrozenDraftMaterialExport[] = []
+  for (const stored of draft.blocks) {
+    if (stored.kind === 'markdown') continue
+    if (!stored.saved) {
+      materials.push({
+        blockId: stored.id,
+        kind: stored.kind,
+        source: 'new',
+        materialId: null,
+        path: null,
+        ...(stored.kind === 'photo' ? { mimeType: stored.mimeType } : {}),
+        sha256: null,
+        sizeBytes: base64ToBytes(stored.bytesBase64).length,
+        fileIndex: null,
+        bytesBase64: stored.bytesBase64,
+        ...(stored.kind === 'ink' ? { ink: stored.ink } : {}),
+        verified: true,
+      })
+      continue
+    }
+    const input = stored.kind === 'photo' ? storedPhotoInput(stored) : storedInkInput(stored)
+    if (!input) {
+      materials.push({
+        blockId: stored.id,
+        kind: stored.kind,
+        source: 'frozen',
+        materialId: typeof stored.materialId === 'string' ? stored.materialId : null,
+        path: typeof stored.path === 'string' ? stored.path : null,
+        ...(stored.kind === 'photo' && isSupportedPhotoMime(stored.mimeType)
+          ? { mimeType: stored.mimeType }
+          : {}),
+        sha256: typeof stored.sha256 === 'string' ? stored.sha256 : null,
+        ...(stored.kind === 'ink'
+          ? { previewSha256: typeof stored.previewSha256 === 'string' ? stored.previewSha256 : null }
+          : {}),
+        sizeBytes: typeof stored.sizeBytes === 'number' ? stored.sizeBytes : null,
+        fileIndex: typeof stored.fileIndex === 'number' ? stored.fileIndex : null,
+        bytesBase64: typeof stored.bytesBase64 === 'string' ? stored.bytesBase64 : null,
+        ...(stored.kind === 'ink' && isRecord(stored.ink) ? { ink: stored.ink } : {}),
+        verified: false,
+        error: '固定材料身份、原件字节或长度不完整',
+      })
+      continue
+    }
+    const expected = stored.kind === 'photo'
+      ? (input as ExistingPhotoInput).sha256
+      : (input as ExistingInkInput).previewSha256!
+    let actual = ''
+    try {
+      actual = await sha256Hex(input.bytes)
+    } catch {
+      actual = ''
+    }
+    const verifiedMember = actual === expected
+    materials.push({
+      blockId: stored.id,
+      kind: stored.kind,
+      source: 'frozen',
+      materialId: typeof stored.materialId === 'string' ? stored.materialId : input.path ?? null,
+      path: input.path ?? null,
+      ...(stored.kind === 'photo' ? { mimeType: stored.mimeType } : {}),
+      sha256: stored.sha256 ?? null,
+      ...(stored.kind === 'ink' ? { previewSha256: stored.previewSha256 ?? null } : {}),
+      sizeBytes: stored.sizeBytes ?? null,
+      fileIndex: stored.fileIndex ?? null,
+      bytesBase64: stored.bytesBase64 ?? null,
+      ...(stored.kind === 'ink' ? { ink: stored.ink } : {}),
+      verified: verifiedMember,
+      ...(verifiedMember ? {} : { error: `成员摘要不一致（${actual || '无法计算'} != ${expected}）` }),
+    })
+  }
+  const payload = {
+    schemaVersion: 1,
+    exportedAt: now.toISOString(),
+    binding: draft.binding,
+    title: draft.title,
+    baseVersionId: draft.baseVersionId,
+    candidateVersionId: draft.candidateVersionId ?? null,
+    candidateInputSha256: draft.candidateInputSha256 ?? null,
+    complete: verified.verification.ok,
+    verification: verified.verification,
+    blocks: draft.blocks.map(strippedExportBlock),
+    materials,
+  }
+  return { json: JSON.stringify(payload, null, 2), verification: verified.verification }
+}
+
 /** Serialize the current editor snapshot for a user-requested local backup. */
 export function serializeNoteDraftSnapshot(
   scope: NoteDraftScope,
   snapshot: NoteDraftSnapshot,
   now = new Date(),
 ): string {
-  return JSON.stringify(recordFor(scope, snapshot, null, now, false))
+  return JSON.stringify(recordFor(scope, snapshot, null, now, false, true))
 }
 
 export function draftRestoreWarning(draft: StoredNoteDraft, missingBlockCount: number): string {

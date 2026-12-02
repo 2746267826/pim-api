@@ -15,7 +15,7 @@
  * 报告只写 noteId/versionId、步骤与截图路径；不写 token、密码或完整响应。
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { chromium } from 'playwright'
 import { strFromU8, unzipSync } from 'fflate'
@@ -169,6 +169,7 @@ async function verifyBundle(token, versionId, label) {
   assert(input.id === versionId, `${label}: input id ${input.id} != ${versionId}`)
   assert(manifest.versionId === versionId, `${label}: manifest version ${manifest.versionId} != ${versionId}`)
   const members = []
+  const bytesByPath = {}
   for (const file of manifest.files ?? []) {
     const bytes = files[file.path]
     assert(bytes, `${label}: missing member ${file.path}`)
@@ -176,8 +177,9 @@ async function verifyBundle(token, versionId, label) {
     assert(digest === file.sha256, `${label}: ${file.path} sha ${digest} != ${file.sha256}`)
     assert(bytes.length === file.sizeBytes, `${label}: ${file.path} size ${bytes.length} != ${file.sizeBytes}`)
     members.push({ path: file.path, sha256: digest, sizeBytes: bytes.length })
+    bytesByPath[file.path] = Buffer.from(bytes)
   }
-  return { input, manifest, members }
+  return { input, manifest, members, bytesByPath }
 }
 
 async function capture(page, name) {
@@ -488,6 +490,168 @@ async function uploadNoteMaterial(token, noteId, baseVersionId, title, body) {
     'API 完成固定材料版本',
   )
   return { versionId, upload: completed }
+}
+
+const PNG_ONE_PIXEL = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+)
+const PNG_ONE_PIXEL_ALT = Buffer.concat([PNG_ONE_PIXEL, Buffer.from([0])])
+
+/**
+ * Upload a fixed material version with a real photo block and (optionally) an ink block.
+ * The browser must hydrate these from the version files, so the bytes are the only source.
+ */
+async function uploadMediaNoteMaterial(token, noteId, baseVersionId, title, body, options = {}) {
+  const versionId = randomUUID()
+  const markdownId = options.markdownBlockId ?? randomUUID()
+  const photoBlockId = options.photoBlockId ?? randomUUID()
+  const photoAssetId = options.photoAssetId ?? randomUUID()
+  const inkBlockId = options.inkBlockId ?? randomUUID()
+  const photoBytes = options.photoBytes ?? PNG_ONE_PIXEL
+  const includePhoto = options.includePhoto !== false
+  const includeInk = options.includeInk !== false
+  const inkBytes = options.inkBytes ?? PNG_ONE_PIXEL
+  const ink = { width: 320, height: 240, strokes: [] }
+  const inkJson = JSON.stringify(ink)
+  const inkHash = sha256(Buffer.from(inkJson))
+  const photoPath = `assets/${photoAssetId}.png`
+  const inkPath = `assets/${inkBlockId}-${inkHash}.png`
+  const blocks = [{ id: markdownId, kind: 'markdown', text: body }]
+  if (includePhoto) {
+    blocks.push({
+      id: photoBlockId,
+      kind: 'photo',
+      assetId: photoAssetId,
+      mimeType: 'image/png',
+      sha256: sha256(photoBytes),
+    })
+  }
+  if (includeInk) blocks.push({ id: inkBlockId, kind: 'ink', ink })
+  const note = {
+    schemaVersion: 1,
+    id: noteId,
+    revision: 1,
+    title,
+    createdAtMillis: 1,
+    blocks,
+  }
+  const noteRaw = Buffer.from(JSON.stringify(note), 'utf8')
+  const rendered = [
+    body,
+    ...(includePhoto ? [`![照片](${photoPath})`] : []),
+    ...(includeInk ? [`![手写卡片](${inkPath})\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->`] : []),
+  ].join('\n\n')
+  const markdown = Buffer.from(rendered, 'utf8')
+  const inputJson = JSON.stringify({
+    schemaVersion: 1,
+    id: versionId,
+    createdAtMillis: 2,
+    note,
+    recordings: [],
+  })
+  const files = [
+    { path: 'note.json', kind: 'Document', sha256: sha256(noteRaw), sizeBytes: noteRaw.length },
+    { path: 'document.md', kind: 'Markdown', sha256: sha256(markdown), sizeBytes: markdown.length },
+  ]
+  if (includePhoto) {
+    files.push({
+      path: photoPath,
+      kind: 'Photo',
+      sha256: sha256(photoBytes),
+      sizeBytes: photoBytes.length,
+      blockId: photoBlockId,
+    })
+  }
+  if (includeInk) {
+    files.push({
+      path: inkPath,
+      kind: 'InkPreview',
+      sha256: sha256(inkBytes),
+      sizeBytes: inkBytes.length,
+      blockId: inkBlockId,
+    })
+  }
+  const manifestJson = JSON.stringify({
+    schemaVersion: 1,
+    versionId,
+    noteId,
+    revision: 1,
+    inputSha256: sha256(Buffer.from(inputJson, 'utf8')),
+    files,
+  })
+  const started = await api('POST', '/api/v1/native-notes/versions', {
+    token,
+    body: {
+      versionId,
+      noteId,
+      baseVersionId,
+      inputJson,
+      manifestJson,
+      storageConsent: true,
+    },
+  })
+  const begun = requireStatus(started, 200, 'API 提交照片/手写固定材料版本')
+  const content = {
+    'note.json': noteRaw,
+    'document.md': markdown,
+    ...(includePhoto ? { [photoPath]: photoBytes } : {}),
+    ...(includeInk ? { [inkPath]: inkBytes } : {}),
+  }
+  const partSize = begun.limits.partSizeBytes
+  for (const file of begun.files) {
+    const raw = content[file.path]
+    assert(raw, `API 材料缺少 ${file.path}`)
+    for (let part = 0; part < file.partCount; part += 1) {
+      const chunk = raw.subarray(part * partSize, Math.min(raw.length, (part + 1) * partSize))
+      const response = await fetch(
+        `${API_BASE}/api/v1/native-notes/versions/${versionId}/files/${file.index}/parts/${part}?sha256=${sha256(chunk)}`,
+        {
+          method: 'PUT',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/octet-stream',
+          },
+          body: chunk,
+        },
+      )
+      assert(response.status === 200, `API 分片 ${file.path}#${part} HTTP ${response.status}`)
+    }
+  }
+  const completed = requireStatus(
+    await api('POST', `/api/v1/native-notes/versions/${versionId}/complete`, { token }),
+    200,
+    'API 完成照片/手写固定材料版本',
+  )
+  const fileIndex = (target) => files.findIndex((file) => file.path === target)
+  return {
+    versionId,
+    upload: completed,
+    note,
+    photo: includePhoto
+      ? {
+        blockId: photoBlockId,
+        assetId: photoAssetId,
+        path: photoPath,
+        sha256: sha256(photoBytes),
+        sizeBytes: photoBytes.length,
+        fileIndex: fileIndex(photoPath),
+        bytes: photoBytes,
+      }
+      : null,
+    ink: includeInk
+      ? {
+        blockId: inkBlockId,
+        path: inkPath,
+        sha256: inkHash,
+        previewSha256: sha256(inkBytes),
+        sizeBytes: inkBytes.length,
+        fileIndex: fileIndex(inkPath),
+        bytes: inkBytes,
+        ink,
+      }
+      : null,
+  }
 }
 
 let browser
@@ -1325,6 +1489,343 @@ try {
       historyVersionId: history.upload.versionId,
       otherCandidateVersionId: other.versionId,
       otherCandidatePreserved: true,
+    }
+  })
+
+  await check('冻结候选按固定材料恢复：同 ID 新照片、手写缺失、摘要变化与原件导出', async () => {
+    const fixedNoteId = randomUUID()
+    const fixedBaseTitle = `固定材料基线 ${suffix}`
+    const fixedBaseBody = `固定材料基线正文 ${suffix}`
+    const fixedCandidateTitle = `固定材料候选 ${suffix}`
+    const fixedCandidateBody = `固定材料候选正文 ${suffix}`
+    const fixedCurrentTitle = `固定材料当前 ${suffix}`
+    const fixedCurrentBody = `固定材料当前正文 ${suffix}`
+    const fixedMainId = randomUUID()
+    const fixedCandidateId = randomUUID()
+    const fixedPhotoAfterAsset = randomUUID()
+    const base = await uploadMediaNoteMaterial(
+      ownerToken, fixedNoteId, null, fixedBaseTitle, fixedBaseBody)
+    assert(base.upload.phase === 'Uploaded', `固定材料基线阶段=${base.upload.phase}`)
+    assert(base.photo && base.ink, '固定材料基线缺少照片或手写')
+    const current = await uploadMediaNoteMaterial(
+      ownerToken, fixedNoteId, base.versionId, fixedCurrentTitle, fixedCurrentBody, {
+        photoBlockId: base.photo.blockId,
+        photoAssetId: fixedPhotoAfterAsset,
+        photoBytes: PNG_ONE_PIXEL_ALT,
+        includeInk: false,
+      })
+    assert(current.upload.phase === 'Uploaded' && current.upload.isCurrent === true,
+      `固定材料当前版阶段=${current.upload.phase}`)
+    assert(current.photo && current.photo.sha256 !== base.photo.sha256,
+      '固定材料当前版未形成同 ID 新照片')
+
+    const candidateBlocks = [
+      { kind: 'markdown', id: base.note.blocks[0].id, text: fixedCandidateBody },
+      {
+        kind: 'photo',
+        id: base.photo.blockId,
+        saved: true,
+        assetId: base.photo.assetId,
+        materialId: base.photo.assetId,
+        mimeType: 'image/png',
+        path: base.photo.path,
+        sha256: base.photo.sha256,
+        sizeBytes: base.photo.sizeBytes,
+        bytesBase64: base.photo.bytes.toString('base64'),
+        fileIndex: base.photo.fileIndex,
+      },
+      {
+        kind: 'ink',
+        id: base.ink.blockId,
+        saved: true,
+        materialId: base.ink.path,
+        path: base.ink.path,
+        sha256: base.ink.sha256,
+        previewSha256: base.ink.previewSha256,
+        sizeBytes: base.ink.sizeBytes,
+        bytesBase64: base.ink.bytes.toString('base64'),
+        ink: base.ink.ink,
+        fileIndex: base.ink.fileIndex,
+      },
+    ]
+    const page = await newPage(ownerContext, 'owner-fixed-media')
+    const submissions = trackSubmissions(page)
+    await page.route(
+      `**/api/v1/native-notes/versions/${fixedCandidateId}/receipt`,
+      (route) => route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 50301, message: '隔离验收注入：候选回执不可读' }),
+      }),
+    )
+    await openNotesPage(page)
+    const seeded = await page.evaluate((input) => {
+      const baseKey = [
+        'pim.nativeNoteDraft.v1',
+        encodeURIComponent(input.ownerId),
+        encodeURIComponent(location.origin),
+        input.noteId,
+      ].join('/')
+      const slotKey = `${baseKey}/candidate/${encodeURIComponent(input.candidateId)}`
+      const binding = {
+        ownerId: input.ownerId,
+        serverBinding: location.origin,
+        noteId: input.noteId,
+      }
+      localStorage.setItem(baseKey, JSON.stringify({
+        schemaVersion: 1,
+        binding,
+        title: '固定材料旧主槽',
+        blocks: [{ kind: 'markdown', id: input.mainBlockId, text: '固定材料旧主槽正文' }],
+        baseVersionId: input.staleBaseVersionId,
+        updatedAt: new Date().toISOString(),
+        localRevision: 1,
+        localWriteId: 'qa-fixed-main',
+      }))
+      localStorage.setItem(slotKey, JSON.stringify({
+        schemaVersion: 1,
+        binding,
+        title: input.title,
+        blocks: input.blocks,
+        baseVersionId: input.baseVersionId,
+        candidateVersionId: input.candidateId,
+        candidateInputSha256: 'a'.repeat(64),
+        candidateFingerprint: input.fingerprint,
+        updatedAt: new Date().toISOString(),
+        localRevision: 1,
+        localWriteId: 'qa-fixed-candidate',
+      }))
+      return { baseKey, slotKey }
+    }, {
+      ownerId: ids.ownerUserId,
+      noteId: fixedNoteId,
+      candidateId: fixedCandidateId,
+      title: fixedCandidateTitle,
+      blocks: candidateBlocks,
+      baseVersionId: base.versionId,
+      staleBaseVersionId: randomUUID(),
+      mainBlockId: fixedMainId,
+      fingerprint: candidateFingerprint(fixedCandidateTitle, base.versionId, candidateBlocks),
+    })
+    assert(seeded?.slotKey, '固定材料候选夹具未写入')
+
+    await page.goto(`${WEB_BASE}/native-notes?note=${fixedNoteId}`, { waitUntil: 'domcontentloaded' })
+    await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await page.getByText('发现独立的待确认候选草稿').waitFor({ timeout: 30000 })
+    await page.getByText(fixedCandidateTitle).waitFor({ timeout: 30000 })
+    await page.waitForTimeout(800)
+
+    const downloadPromise = page.waitForEvent('download', { timeout: 15000 })
+    await page.getByRole('button', { name: '下载候选草稿' }).first().click()
+    const download = await downloadPromise
+    const exported = JSON.parse(readFileSync(await download.path(), 'utf8'))
+    assert(exported.complete === true, `候选导出未标记完整：${brief(exported.verification)}`)
+    assert(exported.candidateVersionId === fixedCandidateId, '候选导出身份不一致')
+    const exportedPhoto = (exported.materials ?? []).find((item) =>
+      item.kind === 'photo' && item.blockId === base.photo.blockId)
+    const exportedInk = (exported.materials ?? []).find((item) =>
+      item.kind === 'ink' && item.blockId === base.ink.blockId)
+    assert(exportedPhoto?.verified === true, `照片导出未通过固定校验：${brief(exportedPhoto)}`)
+    assert(exportedPhoto.sha256 === base.photo.sha256, '照片导出摘要与冻结点不一致')
+    assert(exportedPhoto.sizeBytes === base.photo.sizeBytes, '照片导出长度与冻结点不一致')
+    assert(Buffer.from(exportedPhoto.bytesBase64, 'base64').equals(base.photo.bytes),
+      '照片导出字节与冻结点不一致')
+    assert(exportedInk?.verified === true, `手写导出未通过固定校验：${brief(exportedInk)}`)
+    assert(exportedInk.previewSha256 === base.ink.previewSha256, '手写导出预览摘要不一致')
+    assert(Buffer.from(exportedInk.bytesBase64, 'base64').equals(base.ink.bytes),
+      '手写导出字节与冻结点不一致')
+
+    await page.getByRole('button', { name: '恢复候选继续编辑' }).click()
+    await page.waitForFunction((expected) => {
+      const element = document.querySelector('input[aria-label="笔记标题"]')
+      return element && element.value === expected
+    }, fixedCandidateTitle, { timeout: 30000 })
+    const imageDigests = await page.evaluate(async () => {
+      const digest = async (bytes) => [...new Uint8Array(
+        await crypto.subtle.digest('SHA-256', bytes),
+      )].map((part) => part.toString(16).padStart(2, '0')).join('')
+      const images = [...document.querySelectorAll('img')].filter((image) =>
+        image.alt.startsWith('正文照片') || image.alt.startsWith('手写卡片'))
+      return Promise.all(images.map(async (image) => ({
+        alt: image.alt,
+        sha256: await digest(await (await fetch(image.src)).arrayBuffer()),
+      })))
+    })
+    assert(imageDigests.some((item) => item.alt.startsWith('正文照片') &&
+      item.sha256 === base.photo.sha256), `恢复后的照片不是冻结点原件：${brief(imageDigests)}`)
+    assert(imageDigests.some((item) => item.alt.startsWith('手写卡片') &&
+      item.sha256 === base.ink.previewSha256), `恢复后的手写不是冻结点原件：${brief(imageDigests)}`)
+    assert(!imageDigests.some((item) => item.sha256 === current.photo.sha256),
+      '恢复后的照片错误使用了当前版同 ID 新照片')
+    await capture(page, '13-owner-fixed-media-restore')
+
+    await page.evaluate(({ slotKey }) => {
+      const slot = JSON.parse(localStorage.getItem(slotKey))
+      const photo = slot.blocks.find((block) => block.kind === 'photo')
+      photo.sha256 = 'f'.repeat(64)
+      localStorage.setItem(slotKey, JSON.stringify(slot))
+    }, seeded)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await page.getByText('发现独立的待确认候选草稿').waitFor({ timeout: 30000 })
+    await page.getByRole('button', { name: '恢复候选继续编辑' }).click()
+    await page.getByText('冻结候选固定材料不完整，已阻止保存').waitFor({ timeout: 30000 })
+    await page.getByText(/候选草稿的固定材料不完整/).waitFor({ timeout: 30000 })
+    assert(await page.getByRole('button', { name: '保存笔记' }).first().isDisabled(),
+      '固定材料摘要变化后仍允许保存')
+    assert(submissions.length === 0, `固定材料不完整时仍发起上传：${submissions.length}`)
+    assert(await page.evaluate((slotKey) => localStorage.getItem(slotKey), seeded.slotKey),
+      '固定材料摘要变化后候选槽被误清')
+    assert(await page.evaluate((mainKey) => localStorage.getItem(mainKey), seeded.baseKey),
+      '固定材料摘要变化后主槽被误清')
+
+    const tamperedDownload = page.waitForEvent('download', { timeout: 15000 })
+    await page.getByRole('button', { name: '下载候选草稿' }).first().click()
+    const tampered = JSON.parse(readFileSync(await (await tamperedDownload).path(), 'utf8'))
+    assert(tampered.complete === false, '摘要变化的候选导出错误标记为完整')
+    const tamperedPhoto = (tampered.materials ?? []).find((item) => item.kind === 'photo')
+    assert(tamperedPhoto?.verified === false, '摘要变化的照片导出错误标记为已校验')
+    assert(Buffer.from(tamperedPhoto.bytesBase64, 'base64').equals(base.photo.bytes),
+      '摘要变化的候选导出丢失原始字节')
+    await capture(page, '14-owner-fixed-media-incomplete')
+    await page.close()
+    return {
+      noteId: fixedNoteId,
+      baseVersionId: base.versionId,
+      currentVersionId: current.versionId,
+      candidateVersionId: fixedCandidateId,
+      originalPhotoRecovered: true,
+      originalInkRecovered: true,
+      sameIdCurrentPhotoIgnored: true,
+    }
+  })
+
+  await check('满配额时旧候选可枚举/加载/恢复/导出，新上传在 write 前被拒绝', async () => {
+    const quotaNoteId = randomUUID()
+    const quotaBlockId = randomUUID()
+    const quotaCandidateId = randomUUID()
+    const quotaTitle = `满配额旧候选 ${suffix}`
+    const quotaBody = `满配额旧候选正文 ${suffix} `
+      + '配'.repeat(300_000)
+    const quotaBlocks = [{ kind: 'markdown', id: quotaBlockId, text: quotaBody }]
+    const base = await uploadNoteMaterial(
+      ownerToken, quotaNoteId, null, `满配额基线 ${suffix}`, `满配额基线正文 ${suffix}`)
+    assert(base.upload.phase === 'Uploaded', `满配额基线阶段=${base.upload.phase}`)
+    const page = await newPage(ownerContext, 'owner-quota')
+    const submissions = trackSubmissions(page)
+    await page.route(
+      `**/api/v1/native-notes/versions/${quotaCandidateId}/receipt`,
+      (route) => route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 50301, message: '隔离验收注入：满配额候选回执不可读' }),
+      }),
+    )
+    await openNotesPage(page)
+    const seeded = await page.evaluate((input) => {
+      const baseKey = [
+        'pim.nativeNoteDraft.v1',
+        encodeURIComponent(input.ownerId),
+        encodeURIComponent(location.origin),
+        input.noteId,
+      ].join('/')
+      const slotKey = `${baseKey}/candidate/${encodeURIComponent(input.candidateId)}`
+      const binding = {
+        ownerId: input.ownerId,
+        serverBinding: location.origin,
+        noteId: input.noteId,
+      }
+      localStorage.setItem(slotKey, JSON.stringify({
+        schemaVersion: 1,
+        binding,
+        title: input.title,
+        blocks: input.blocks,
+        baseVersionId: input.baseVersionId,
+        candidateVersionId: input.candidateId,
+        candidateInputSha256: 'b'.repeat(64),
+        candidateFingerprint: input.fingerprint,
+        updatedAt: new Date().toISOString(),
+        localRevision: 1,
+        localWriteId: 'qa-quota-candidate',
+      }))
+      return { baseKey, slotKey }
+    }, {
+      ownerId: ids.ownerUserId,
+      noteId: quotaNoteId,
+      candidateId: quotaCandidateId,
+      title: quotaTitle,
+      blocks: quotaBlocks,
+      baseVersionId: base.versionId,
+      fingerprint: candidateFingerprint(quotaTitle, base.versionId, quotaBlocks),
+    })
+    assert(seeded?.slotKey, '满配额候选夹具未写入')
+
+    const fill = await page.evaluate(() => {
+      const chunk = 'x'.repeat(64 * 1024)
+      let count = 0
+      try {
+        for (;;) {
+          localStorage.setItem(`__pim_quota_fill_${count}`, chunk)
+          count += 1
+        }
+      } catch {
+        if (count > 0) localStorage.removeItem(`__pim_quota_fill_${count - 1}`)
+        return { count }
+      }
+    })
+    assert(fill?.count > 0, '未能在隔离浏览器中填满 localStorage 配额')
+
+    await page.goto(`${WEB_BASE}/native-notes?note=${quotaNoteId}`, { waitUntil: 'domcontentloaded' })
+    await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await page.getByText('发现独立的待确认候选草稿').waitFor({ timeout: 30000 })
+    await page.getByText(quotaTitle).waitFor({ timeout: 30000 })
+    const exportWhileFull = page.waitForEvent('download', { timeout: 15000 })
+    await page.getByRole('button', { name: '下载候选草稿' }).first().click()
+    const exportedWhileFull = JSON.parse(readFileSync(await (await exportWhileFull).path(), 'utf8'))
+    assert(exportedWhileFull.complete === true, '满配额时旧候选无法完整导出')
+
+    await page.getByRole('button', { name: '恢复候选继续编辑' }).click()
+    await page.waitForFunction((expected) => {
+      const element = document.querySelector('input[aria-label="笔记标题"]')
+      return element && element.value === expected
+    }, quotaTitle, { timeout: 30000 })
+    assert((await page.locator('textarea[aria-label="正文块 1"]').inputValue()).startsWith(quotaBody.slice(0, 100)),
+      '满配额时旧候选正文未完整恢复')
+
+    await page.getByRole('button', { name: '保存笔记' }).first().click()
+    await page.getByText(/冻结候选未落盘，尚未开始上传/).first().waitFor({ timeout: 30000 })
+    assert(submissions.length === 0, `满配额时仍发起上传：${submissions.length}`)
+    assert(await page.evaluate((slotKey) => localStorage.getItem(slotKey), seeded.slotKey),
+      '满配额保存失败后旧候选槽被误清')
+
+    await page.evaluate(() => {
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith('__pim_quota_fill_')) localStorage.removeItem(key)
+      }
+    })
+    await page.getByRole('button', { name: '重试同一提交' }).first().click()
+    const saved = await waitForCurrent(ownerToken, quotaNoteId, (item) => {
+      const note = JSON.parse(item.inputJson).note
+      return note?.title === quotaTitle &&
+        note.blocks?.some((block) => block.text === quotaBody)
+    }, '满配额解除后的重试未成为服务器当前版')
+    assert(saved.upload.versionId !== base.versionId, '满配额重试仍停留在基线版本')
+    assert(submissions.length === 1, `满配额重试未只提交一次：${submissions.length}`)
+    assert(await page.evaluate((slotKey) => localStorage.getItem(slotKey), seeded.slotKey),
+      '新候选保存成功后误清了旧候选槽')
+    await capture(page, '15-owner-quota-candidate-recovery')
+    await page.evaluate(() => {
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith('__pim_quota_fill_')) localStorage.removeItem(key)
+      }
+    })
+    await page.close()
+    return {
+      noteId: quotaNoteId,
+      oldCandidateVersionId: quotaCandidateId,
+      savedVersionId: saved.upload.versionId,
+      quotaRejectedNewUpload: true,
+      oldCandidatePreserved: true,
     }
   })
 
