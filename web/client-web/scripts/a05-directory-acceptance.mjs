@@ -612,7 +612,7 @@ async function run() {
     })
     await page.getByRole('button', { name: /新建笔记/ }).first().click()
     await page.getByRole('heading', { name: '新建笔记', exact: true }).waitFor()
-    await page.getByLabel('笔记标题').fill(rootDraftTitle)
+    await page.getByLabel('笔记标题', { exact: true }).fill(rootDraftTitle)
     await page.getByLabel('正文块 1').fill('根草稿在命名目录重开后仍应归根')
     await page.waitForFunction((title) =>
       Object.entries(localStorage).some(([key, value]) =>
@@ -627,7 +627,7 @@ async function run() {
     check('命名目录重开根草稿后回到根目录',
       !new URL(page.url()).searchParams.has('folder'))
     check('根草稿重开后编辑器恢复原标题',
-      await page.getByLabel('笔记标题').inputValue() === rootDraftTitle)
+      await page.getByLabel('笔记标题', { exact: true }).inputValue() === rootDraftTitle)
     await page.getByLabel('确认保存到当前服务器', { exact: true }).check()
     await page.getByRole('button', { name: '保存笔记', exact: true }).first().click()
     await page.waitForURL(/[?&]note=/, { timeout: 60_000 })
