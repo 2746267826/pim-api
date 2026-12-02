@@ -105,6 +105,13 @@ def brief(payload, limit=180) -> str:
     return summary[:limit]
 
 
+def text_of(payload) -> str:
+    """只在内存中做逐值断言，不把结果写进控制台。"""
+    if isinstance(payload, (dict, list)):
+        return json.dumps(payload, ensure_ascii=False)
+    return str(payload)
+
+
 def main() -> int:
     if not BASE_A or not BASE_B or not TOKEN_A or not TOKEN_B or not PASSWORD:
         print("缺少 FIRST_ADMIN_BASE_A/B、PIM_BOOTSTRAP_TOKEN_A/B 或 FIRST_ADMIN_PASSWORD")
