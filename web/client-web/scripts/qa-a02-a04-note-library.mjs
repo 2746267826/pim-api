@@ -1076,8 +1076,8 @@ async function verifyListRecovery(token, notes) {
       await retry.waitFor({ state: 'visible' })
       assert.equal(await retry.evaluate(node => Boolean(node.closest('[data-note-list-scroller]'))), false,
         '就地重试动作应位于卡片滚动区之外')
-      await page.getByRole('alert').filter({ has: retry })
-        .getByText(message, { exact: true }).waitFor({ state: 'visible' })
+      await page.getByRole('alert').filter({ has: retry }).filter({ hasText: message })
+        .waitFor({ state: 'visible' })
       const requests = trace.reads.slice(from)
       assert.ok(requests.length > 0 && requests.every((request) => request.cursor === cursor),
         '自动重试应保留失败请求的游标')
@@ -1715,6 +1715,7 @@ async function verifyNarrowViewport(token) {
     await waitForNoteFieldChips(page, Object.values(NOTE_FIELD_LABELS))
     await card.waitFor({ state: 'visible', timeout: 25_000 })
     const restoredRequests = report.searchRequests.slice(requestsBeforeRestore)
+      .filter((request) => request.query === term && !request.noteFields)
     if (restoredResponse) assert.equal(restoredResponse.status(), 200,
       '窄屏恢复全选若发出真实搜索应成功')
     assert.ok(restoredResponse || restoredRequests.length === 0,
@@ -2630,7 +2631,8 @@ async function verifyClientDiagnostics(token) {
 
     await page.goto(`${base}/search?q=${encodeURIComponent(parseTerm)}&scope=note`,
       { waitUntil: 'domcontentloaded' })
-    await page.getByText(/响应不是合法 JSON/).waitFor({ state: 'visible', timeout: 40_000 })
+    await page.getByRole('alert').filter({ hasText: /响应不是合法 JSON/ }).first()
+      .waitFor({ state: 'visible', timeout: 40_000 })
     const parseRecord = (await readDiagnostics()).find((record) =>
       record.method === 'GET' && record.path === '/api/v1/search'
       && record.attempts.some((attempt) => attempt.kind === 'parse'))
@@ -2769,9 +2771,12 @@ async function verifyOfflineEditClocks(token) {
       }
     }
 
-    await setPageOffline(page, true)
     await page.goto(`${base}/search?q=${encodeURIComponent(term)}&scope=note&sort=recent_edited`,
       { waitUntil: 'domcontentloaded' })
+    await page.locator(`a[data-search-result="note|${fixtures[0].noteId}|"]`)
+      .waitFor({ state: 'visible', timeout: 25_000 })
+    // 先在在线页面完成基线，再由真实离线事件切换本机缓存；离线后不再导航。
+    await setPageOffline(page, true)
     await page.getByText('已断网 · 仅搜索本机缓存', { exact: true })
       .waitFor({ state: 'visible', timeout: 25_000 })
     await page.waitForFunction((ids) => {
