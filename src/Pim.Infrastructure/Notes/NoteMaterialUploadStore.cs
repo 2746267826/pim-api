@@ -364,6 +364,12 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         var currentVersionId = Current(ledger, candidateEntry.NoteId);
         if (currentVersionId is null || currentVersionId != expectedCurrentVersionId)
             return null;
+        // A migrated ledger may still carry an unresolved clock for either side. Resolve them
+        // first so the merged version inherits the trusted save and note-creation instants.
+        if (!candidateEntry.ContentClockResolved)
+            candidateEntry = await ResolveContentClockAsync(userId, ledger, candidateVersionId, ct);
+        if (!currentEntry.ContentClockResolved)
+            currentEntry = await ResolveContentClockAsync(userId, ledger, currentVersionId.Value, ct);
 
         var baseRequest = await RequestAsync(userId, baseVersionId, ct);
         var currentRequest = await RequestAsync(userId, currentVersionId.Value, ct);
@@ -384,7 +390,10 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
 
         var now = _clock.GetUtcNow();
         var nowMillis = now.ToUnixTimeMilliseconds();
-        var merged = MergeCompatibleNote(baseNote, currentNote, candidateNote, nowMillis);
+        // Confirming a candidate is not a new user save. The merged content becomes current at
+        // the candidate's trusted save clock (or unknown), never at the confirmation instant.
+        var merged = MergeCompatibleNote(baseNote, currentNote, candidateNote,
+            candidateEntry.ContentSavedAtMillis);
         if (merged is null) return null;
 
         var newVersionId = Guid.NewGuid();
@@ -522,7 +531,7 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         var metadata = ReadMetadata(inputJson);
         var entry = new StoredVersion(candidateEntry.NoteId, currentVersionId.Value,
             fingerprint, reserved, now, now.AddHours(_options.UploadExpiryHours), "Uploaded",
-            ContentSavedAtMillis: nowMillis,
+            ContentSavedAtMillis: candidateEntry.ContentSavedAtMillis,
             ContentFingerprint: metadata.ContentFingerprint,
             ContentClockResolved: true,
             NoteCreatedAtMillis: currentEntry.NoteCreatedAtMillis ??
@@ -598,7 +607,8 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
     }
 
     private static (JsonObject Note, long Revision)? MergeCompatibleNote(
-        JsonObject baseNote, JsonObject currentNote, JsonObject candidateNote, long nowMillis)
+        JsonObject baseNote, JsonObject currentNote, JsonObject candidateNote,
+        long? contentSavedAtMillis)
     {
         var result = currentNote.DeepClone().AsObject();
         var changed = false;
@@ -694,7 +704,10 @@ public sealed class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> 
         if (blocks.Count == 0) return null;
         result["blocks"] = blocks;
         result["revision"] = Math.Max(LongAt(currentNote, "revision"), LongAt(candidateNote, "revision")) + 1;
-        result["updatedAtMillis"] = nowMillis;
+        if (contentSavedAtMillis is { } savedAt)
+            result["updatedAtMillis"] = savedAt;
+        else
+            result.Remove("updatedAtMillis");
         return (result, LongAt(result, "revision"));
     }
 

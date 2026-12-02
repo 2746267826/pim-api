@@ -872,6 +872,7 @@ def verify_compatible_merge(token):
     compatible_term = f"合流兼容词{uuid.uuid4().hex[:10]}"
     added_term = f"合流新增词{uuid.uuid4().hex[:10]}"
     current_term = f"合流云端词{uuid.uuid4().hex[:10]}"
+    candidate_saved = created + 7_200_000
     date_block = str(uuid.uuid4())
     material_block = str(uuid.uuid4())
     added_block = str(uuid.uuid4())
@@ -906,11 +907,12 @@ def verify_compatible_merge(token):
         return
 
     candidate_note = dict(base_note, revision=3,
+                          updatedAtMillis=candidate_saved,
                           blocks=[markdown(date_block, f"共同日期 {conflict_term}。"),
                                   markdown(material_block, f"材料补充 {compatible_term}。"),
                                   markdown(added_block, f"候选补充 {added_term}。")])
     status, payload, failed = upload_note_version(
-        token, note_id, candidate_note, [], 3, created + 7_200_000,
+        token, note_id, candidate_note, [], 3, candidate_saved,
         base_version_id=base_version)
     candidate_body = data_of(payload) or {}
     candidate_version = candidate_body.get("versionId") if status == 200 else None
@@ -1001,6 +1003,15 @@ def verify_compatible_merge(token):
           list_status == 200 and (listed or {}).get("currentVersionId") == merged_version
           and (listed or {}).get("hasConflict") is False,
           compact({"status": list_status, "row": listed}))
+    check("A04-07 合流当前版继承候选可信保存时钟，不用确认时刻或上传时刻",
+          same_instant((listed or {}).get("lastModifiedAt"), candidate_saved)
+          and same_instant(merged_upload.get("lastModifiedAt"), candidate_saved)
+          and same_instant((listed or {}).get("createdAt"), created),
+          compact({"listLastModifiedAt": (listed or {}).get("lastModifiedAt"),
+                   "uploadLastModifiedAt": merged_upload.get("lastModifiedAt"),
+                   "createdAt": (listed or {}).get("createdAt"),
+                   "expectedSavedAt": iso_utc(candidate_saved),
+                   "expectedCreatedAt": iso_utc(created)}))
 
     def search_locations(query):
         search_status, result, _ = search_notes(
@@ -2645,7 +2656,7 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
               and bool(cached_n2 and cached_n2.get("contentClockResolved")),
               f"n1={brief(cached_n1, 200)} n2={brief(cached_n2, 200)}")
 
-        # 新写入：Begin 建立的版本内容时钟未解析，下一次列表读回才解析并写回。
+        # 新写入：complete 在返回前解析并缓存可信内容时钟；列表读回不得重算。
         fresh_id = uuid.uuid4()
         fresh_note = {"schemaVersion": 1, "id": str(fresh_id), "revision": 0,
                       "title": "缓存·新写入", "createdAtMillis": utc_ms(2026, 11, 25),
@@ -2658,18 +2669,22 @@ def run_note_domain(admin_token, admin_username=None, admin_password=None):
             ledger_after_write = json.load(handle)
         fresh_before_read = (ledger_after_write.get("versions") or {}).get(
             str(fresh_version) if fresh_version else "", {})
-        check("A02 新写入版本的 ledger 内容时钟在读回前未解析",
-              status == 200 and fresh_before_read.get("contentClockResolved") is not True,
-              f"status={status} entry={brief(fresh_before_read, 200)}")
+        check("A02 新写入版本在 complete 返回前已解析可信内容时钟",
+              status == 200
+              and fresh_before_read.get("contentClockResolved") is True
+              and fresh_before_read.get("contentSavedAtMillis") == utc_ms(2026, 11, 25),
+              f"status={status} entry={brief(fresh_before_read, 300)}")
         list_notes(admin_token)
         with open(ledger_file, "r", encoding="utf-8") as handle:
             ledger_after_read = json.load(handle)
         versions_after = ledger_after_read.get("versions") or {}
         fresh_after_read = versions_after.get(str(fresh_version) if fresh_version else "", {})
-        check("A02 列表读回后新写入版本补上可信内容时钟",
+        check("A02 列表读回后新写入版本保持 complete 时解析的可信内容时钟",
               fresh_after_read.get("contentClockResolved") is True
-              and fresh_after_read.get("contentSavedAtMillis") is not None,
-              f"entry={brief(fresh_after_read, 200)}")
+              and fresh_after_read.get("contentSavedAtMillis")
+              == fresh_before_read.get("contentSavedAtMillis"),
+              f"before={brief(fresh_before_read, 300)} "
+              f"after={brief(fresh_after_read, 300)}")
         fresh_clock = clock_snapshot(admin_token, fresh_id, "缓存词 新写入")
         check("A02 新写入的服务端自建笔记以创建时刻作为内容保存时钟",
               same_instant(fresh_clock["list"]["recent_edited"]["lastModifiedAt"],

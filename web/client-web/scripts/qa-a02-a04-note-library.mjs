@@ -30,6 +30,9 @@ const tag = randomUUID().slice(0, 8)
 const PASSWORD = `Qa-${tag}-Tmp!9`
 const sha256 = (value) => createHash('sha256').update(value).digest('hex')
 const utc = (year, month, day, hour = 0, minute = 0) => Date.UTC(year, month - 1, day, hour, minute)
+/** Compare instants without pinning the server's ISO offset spelling. */
+const sameInstant = (actual, millis) => typeof actual === 'string'
+  && Number.isFinite(Date.parse(actual)) && Date.parse(actual) === millis
 
 const report = {
   boundary:
@@ -2006,9 +2009,9 @@ async function verifyOfflineAndPending(token) {
     assert.ok(cachedTarget?.summary?.includes(terms.summary),
       `离线缓存应含已取得总结：${JSON.stringify(cachedTarget)}`)
     assert.equal(parsedCache.schemaVersion, 2, '离线缓存应升级为分离三时钟的结构')
-    assert.equal(cachedTarget.createdAt, new Date(created).toISOString(),
+    assert.ok(sameInstant(cachedTarget.createdAt, created),
       '离线缓存必须保留服务端创建时间')
-    assert.equal(cachedTarget.updatedAt, new Date(created).toISOString(),
+    assert.ok(sameInstant(cachedTarget.updatedAt, created),
       '离线缓存必须保留云端可信编辑时间')
     assert.ok(cachedTarget.uploadedAt, '离线缓存必须单独保留上传时间')
     assert.notEqual(cachedTarget.uploadedAt, cachedTarget.updatedAt,
@@ -2189,9 +2192,9 @@ async function verifyOfflineAndPending(token) {
       return JSON.parse(entry[1]).notes.find((note) => note.noteId === id) ?? null
     }, noteId)
     assert.ok(savedCache, '保存后应保留本机离线缓存')
-    assert.equal(savedCache.createdAt, new Date(created).toISOString(),
+    assert.ok(sameInstant(savedCache.createdAt, created),
       '保存后创建时间不得被保存时钟覆盖')
-    assert.equal(savedCache.updatedAt, new Date(savedNote.updatedAtMillis).toISOString(),
+    assert.ok(sameInstant(savedCache.updatedAt, savedNote.updatedAtMillis),
       '保存后编辑时间必须取本次保存时刻')
     assert.ok(savedCache.uploadedAt, '保存后仍须单独保留上传时间')
     assert.notEqual(savedCache.updatedAt, savedCache.uploadedAt,
@@ -2702,6 +2705,42 @@ async function verifyClientDiagnostics(token, otherToken) {
     await page.evaluate((original) => localStorage.setItem('pim.accessToken', original), token)
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.getByText(sentinelCorrelation, { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
+    // The second binding is a distinct real origin for storage scoping. Forward its API
+    // traffic to the same isolated backend so the app still authenticates and renders the
+    // diagnostics page; the check is the scope key, not a simulated network outage.
+    await page.route('https://server-b.example/**', async (route) => {
+      const request = route.request()
+      const cors = {
+        'access-control-allow-origin': base,
+        'access-control-allow-headers': 'authorization, content-type',
+        'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+        'access-control-expose-headers': 'x-correlation-id',
+        'access-control-max-age': '600',
+      }
+      if (request.method() === 'OPTIONS') {
+        await route.fulfill({ status: 204, headers: cors })
+        return
+      }
+      const target = new URL(request.url())
+      const headers = { ...request.headers() }
+      for (const name of ['host', 'content-length', 'connection']) delete headers[name]
+      const upstream = await fetch(`${API_BASE}${target.pathname}${target.search}`, {
+        method: request.method(),
+        headers,
+        body: request.postDataBuffer() ?? undefined,
+      })
+      const responseHeaders = {}
+      upstream.headers.forEach((value, name) => {
+        if (!['content-length', 'content-encoding', 'transfer-encoding', 'connection']
+          .includes(name)) responseHeaders[name] = value
+      })
+      Object.assign(responseHeaders, cors)
+      await route.fulfill({
+        status: upstream.status,
+        headers: responseHeaders,
+        body: Buffer.from(await upstream.arrayBuffer()),
+      })
+    })
     await page.evaluate(() => localStorage.setItem('pim.apiBase', 'https://server-b.example'))
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.getByText('未找到该关联编号', { exact: true })
@@ -2710,6 +2749,7 @@ async function verifyClientDiagnostics(token, otherToken) {
       localStorage.removeItem('pim.apiBase')
       localStorage.removeItem('pim.qaKeepToken')
     })
+    await page.unroute('https://server-b.example/**')
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.getByText(sentinelCorrelation, { exact: true }).waitFor({ state: 'visible', timeout: 25_000 })
 
@@ -2834,11 +2874,14 @@ async function verifyOfflineEditClocks(token) {
       const entry = byId.get(fixture.noteId)
       assert.ok(entry, `离线缓存缺少 ${fixture.key}`)
       assert.equal(entry.schemaVersion, 2, '离线缓存必须使用三时钟结构')
-      assert.equal(entry.note.createdAt, new Date(fixture.createdAt).toISOString(),
+      assert.ok(sameInstant(entry.note.createdAt, fixture.createdAt),
         `${fixture.key} 创建时间不符`)
-      assert.equal(entry.note.updatedAt,
-        fixture.updatedAt === undefined ? null : new Date(fixture.updatedAt).toISOString(),
-        `${fixture.key} 编辑时间不符`)
+      if (fixture.updatedAt === undefined) {
+        assert.equal(entry.note.updatedAt, null, `${fixture.key} 编辑时间应为未知`)
+      } else {
+        assert.ok(sameInstant(entry.note.updatedAt, fixture.updatedAt),
+          `${fixture.key} 编辑时间不符`)
+      }
       assert.ok(entry.note.uploadedAt, `${fixture.key} 上传时间必须单独保留`)
       if (entry.note.updatedAt) {
         assert.notEqual(entry.note.uploadedAt, entry.note.updatedAt,
@@ -5104,6 +5147,7 @@ try {
 
   const stale = {
     noteId: randomUUID(),
+    blockId: randomUUID(),
     title: `乙·过期确认 ${tag}`,
     terms: {
       current: `过期云端词${tag}`,
@@ -5116,20 +5160,23 @@ try {
 
   await run('过期夹具：云端第二版当前 + 历史父版待确认候选', async () => {
     stale.versions.base = await uploadNote(yiToken, {
-      noteId: stale.noteId, title: stale.title, body: '过期基础版，不含检索词。',
+      noteId: stale.noteId, title: stale.title,
+      blocks: [{ id: stale.blockId, kind: 'markdown', text: '过期基础版，不含检索词。' }],
       createdAtMillis: staleCreated, updatedAtMillis: staleCreated,
       rootMillis: staleCreated, revision: 1,
     })
     stale.versions.current = await uploadNote(yiToken, {
       noteId: stale.noteId, title: stale.title,
-      body: `云端第二版：${stale.terms.current}。`,
+      blocks: [{ id: stale.blockId, kind: 'markdown',
+        text: `云端第二版：${stale.terms.current}。` }],
       createdAtMillis: staleCreated, updatedAtMillis: staleCreated + 3_600_000,
       rootMillis: staleCreated + 3_600_000,
       revision: 2, baseVersionId: stale.versions.base,
     })
     stale.versions.candidate = await uploadNote(yiToken, {
       noteId: stale.noteId, title: stale.title,
-      body: `过期候选内容：${stale.terms.candidate}。`,
+      blocks: [{ id: stale.blockId, kind: 'markdown',
+        text: `过期候选内容：${stale.terms.candidate}。` }],
       createdAtMillis: staleCreated, updatedAtMillis: staleCreated + 7_200_000,
       rootMillis: staleCreated + 7_200_000,
       revision: 3, baseVersionId: stale.versions.base,
@@ -5261,7 +5308,8 @@ try {
     // while the browser request is paused. This is a real server write, not a mocked response.
     stale.versions.newer = await uploadNote(yiToken, {
       noteId: stale.noteId, title: stale.title,
-      body: `新云端内容：${stale.terms.newer}。`,
+      blocks: [{ id: stale.blockId, kind: 'markdown',
+        text: `新云端内容：${stale.terms.newer}。` }],
       createdAtMillis: staleCreated, updatedAtMillis: staleCreated + 10_800_000,
       rootMillis: staleCreated + 10_800_000,
       revision: 4, baseVersionId: stale.versions.current,

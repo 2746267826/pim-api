@@ -52,6 +52,7 @@ function pagedResult(query: string, page: number, totalPages: number, revision?:
 afterEach(() => {
   cleanup()
   vi.clearAllMocks()
+  authState.userId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 })
 
 describe('useGlobalSearch identity fence', () => {
@@ -172,6 +173,9 @@ describe('useGlobalSearch identity fence', () => {
       await hook.result.current.fetchNextPage()
     })
 
+    // The manual fetch resolution can land between observer notifications; re-render reads the
+    // same query state the page consumes instead of asserting the pre-fetch hook snapshot.
+    hook.rerender()
     await waitFor(() => expect(hook.result.current.isFetchNextPageError).toBe(true))
     expect(hook.result.current.data?.pages).toHaveLength(1)
     expect(hook.result.current.data?.pages[0]?.localCache).toBeUndefined()

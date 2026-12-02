@@ -58,6 +58,12 @@ import {
   type StoredNoteDraft,
 } from './note-draft-storage'
 
+function normalizeServerInstant(value: string | null | undefined): string | null {
+  if (!value) return null
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null
+}
+
 export interface NoteEditorSeed {
   noteId: string
   title: string
@@ -264,7 +270,8 @@ export function NoteEditorPane({
         createdAt: new Date(parsed.createdAtMillis).toISOString(),
         // The package's updatedAtMillis is client-provided. Only the server-resolved clock or an
         // explicit unknown state may drive recent-edit ordering and the visible edit time.
-        updatedAt: material.data.upload.lastModifiedAt ?? noteUpdatedAt ?? null,
+        updatedAt: normalizeServerInstant(
+          material.data.upload.lastModifiedAt ?? noteUpdatedAt ?? null),
         uploadedAt: material.data.upload.createdAt,
         blocks: hydrated.data.blocks,
         summary: parsed.summary,
@@ -1392,7 +1399,7 @@ function LoadedEditor({
           versionId: upload.versionId,
           title,
           createdAt: new Date(noteCreatedAtMillis).toISOString(),
-          updatedAt: upload.lastModifiedAt ?? null,
+          updatedAt: normalizeServerInstant(upload.lastModifiedAt),
           uploadedAt: upload.createdAt,
           blocks,
           summary: derivedSummary,
