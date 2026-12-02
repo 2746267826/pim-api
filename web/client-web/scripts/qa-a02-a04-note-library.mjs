@@ -2192,6 +2192,19 @@ async function verifyOfflineAndPending(token) {
     const savedNote = JSON.parse(dataOf(savedCurrent.body).inputJson).note
     assert.ok(Number.isSafeInteger(savedNote.updatedAtMillis),
       `保存包必须携带可信编辑时钟：${JSON.stringify(savedNote)?.slice(0, 200)}`)
+    // 保存成功提示与当前版回读可能先于离线缓存刷新落盘；等待该篇缓存明确落到
+    // 本次服务端保存时刻后再读取，不能用旧缓存或放宽时钟断言。
+    await page.waitForFunction(({ id, millis }) => {
+      const entry = Object.entries(localStorage).find(([key, value]) =>
+        key.startsWith('pim.nativeNoteSearchCache.v1') && value.includes(id))
+      if (!entry) return false
+      try {
+        const note = JSON.parse(entry[1]).notes.find((item) => item.noteId === id)
+        return typeof note?.updatedAt === 'string' && Date.parse(note.updatedAt) === millis
+      } catch {
+        return false
+      }
+    }, { id: noteId, millis: savedNote.updatedAtMillis }, { timeout: 30_000 })
     const savedCache = await page.evaluate((id) => {
       const entry = Object.entries(localStorage).find(([key, value]) =>
         key.startsWith('pim.nativeNoteSearchCache.v1') && value.includes(id))
@@ -2202,7 +2215,7 @@ async function verifyOfflineAndPending(token) {
     assert.ok(sameInstant(savedCache.createdAt, created),
       '保存后创建时间不得被保存时钟覆盖')
     assert.ok(sameInstant(savedCache.updatedAt, savedNote.updatedAtMillis),
-      '保存后编辑时间必须取本次保存时刻')
+      `保存后编辑时间必须取本次保存时刻：cache=${savedCache.updatedAt} note=${savedNote.updatedAtMillis}`)
     assert.ok(savedCache.uploadedAt, '保存后仍须单独保留上传时间')
     assert.notEqual(savedCache.updatedAt, savedCache.uploadedAt,
       '保存后也不得用上传时间冒充编辑时间')
