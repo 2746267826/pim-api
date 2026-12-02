@@ -23,8 +23,10 @@ const API = (process.env.A05_API_BASE ?? 'http://127.0.0.1:5999').replace(/\/+$/
 const WEB = (process.env.A05_WEB_BASE ?? 'http://127.0.0.1:4173').replace(/\/+$/, '')
 const ARTIFACT = process.env.A05_ARTIFACT_DIR ?? '/tmp/a05-browser'
 const PASSWORD = process.env.A05_ACCEPTANCE_PASSWORD ?? ''
-if (!PASSWORD) {
-  console.error('A05_ACCEPTANCE_PASSWORD is required')
+const ADMIN_USERNAME = process.env.A05_ADMIN_USERNAME ?? ''
+const ADMIN_PASSWORD = process.env.A05_ADMIN_PASSWORD ?? ''
+if (!PASSWORD || !ADMIN_USERNAME || !ADMIN_PASSWORD) {
+  console.error('A05_ACCEPTANCE_PASSWORD, A05_ADMIN_USERNAME and A05_ADMIN_PASSWORD are required')
   process.exit(2)
 }
 mkdirSync(ARTIFACT, { recursive: true })
@@ -126,17 +128,33 @@ function tokenOf(response) {
   return data?.accessToken ?? data?.access_token ?? null
 }
 
-async function registerBootstrapAccount() {
-  const response = await api('POST', '/api/v1/auth/register', {
+async function loginAdmin() {
+  const login = await api('POST', '/api/v1/auth/login', {
+    body: { username: ADMIN_USERNAME, password: ADMIN_PASSWORD },
+  })
+  must('A05 管理员登录', login.status === 200, safeError(login))
+  const token = tokenOf(login)
+  must('A05 管理员取得 accessToken', Boolean(token))
+  return token
+}
+
+async function createAccountA(adminToken) {
+  const response = await api('POST', '/api/v1/admin/users', {
+    token: adminToken,
     body: {
       username: accountA,
       email: emailA,
       password: PASSWORD,
       displayName: 'A05 合成甲',
+      role: 'user',
     },
   })
-  must('空库引导注册合成账号甲', response.status === 201, safeError(response))
-  const token = tokenOf(response)
+  must('管理员创建合成账号甲', response.status === 201, safeError(response))
+  const login = await api('POST', '/api/v1/auth/login', {
+    body: { username: accountA, password: PASSWORD },
+  })
+  must('合成账号甲登录', login.status === 200, safeError(login))
+  const token = tokenOf(login)
   must('合成账号甲取得 accessToken', Boolean(token))
   return token
 }
@@ -485,8 +503,9 @@ async function runEdgeApiChecks(token) {
 }
 
 async function run() {
-  const tokenA = await registerBootstrapAccount()
-  const tokenB = await createSecondAccount(tokenA)
+  const adminToken = await loginAdmin()
+  const tokenA = await createAccountA(adminToken)
+  const tokenB = await createSecondAccount(adminToken)
   const browser = await chromium.launch({ headless: true })
   try {
     const sessionA = await openBrowserPage(browser, 'session-a')

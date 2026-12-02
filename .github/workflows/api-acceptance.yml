@@ -945,8 +945,10 @@ jobs:
           A05_API_BASE: ${{ env.API_BASE }}
           A05_WEB_BASE: http://127.0.0.1:4173
           A05_ARTIFACT_DIR: ${{ runner.temp }}/a05-directory-browser
+          A05_ADMIN_USERNAME: qa-first-admin
         run: |
           set +e
+          A05_ADMIN_PASSWORD="$(cat "$RUNNER_TEMP/acceptance-password")" \
           A05_ACCEPTANCE_PASSWORD="$(cat "$RUNNER_TEMP/a05-password")" \
             node scripts/a05-directory-acceptance.mjs 2>&1 \
             | tee "$RUNNER_TEMP/a05-directory-browser.log"
@@ -969,7 +971,6 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          PASSWORD_FILE="$RUNNER_TEMP/a05-password"
           ARTIFACT="$RUNNER_TEMP/a05-directory-browser"
           LOG="$RUNNER_TEMP/a05-directory-browser.log"
           SCAN=()
@@ -986,14 +987,18 @@ jobs:
             echo "::warning::A05 未产生可扫描工件"
             exit 0
           fi
-          if [ ! -s "$PASSWORD_FILE" ]; then
-            echo "::error::缺少本次 A05 临时密码文件，无法确认工件未泄漏凭据"
-            exit 1
-          fi
-          if grep -a -F -f "$PASSWORD_FILE" "${SCAN[@]}" >/dev/null; then
-            echo "::error::A05 临时密码出现在验收工件中"
-            exit 1
-          fi
+          for PASSWORD_FILE in \
+            "$RUNNER_TEMP/a05-password" \
+            "$RUNNER_TEMP/acceptance-password"; do
+            if [ ! -s "$PASSWORD_FILE" ]; then
+              echo "::error::缺少 A05 验收临时密码文件，无法确认工件未泄漏凭据"
+              exit 1
+            fi
+            if grep -a -F -f "$PASSWORD_FILE" "${SCAN[@]}" >/dev/null; then
+              echo "::error::A05 验收临时密码出现在工件中"
+              exit 1
+            fi
+          done
           if grep -a -n -E '"(accessToken|refreshToken)"[[:space:]]*:|pim\.(accessToken|refreshToken)[[:space:]]*[=:]|Authorization:[[:space:]]*Bearer' \
             "${SCAN[@]}" >/dev/null; then
             echo "::error::A05 验收工件疑似包含访问令牌"
