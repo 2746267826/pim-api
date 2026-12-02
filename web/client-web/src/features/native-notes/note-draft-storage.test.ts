@@ -336,6 +336,56 @@ describe('原生笔记本机草稿存储', () => {
     expect(payload.blocks.find((block) => block.id === 'photo-saved')).not.toHaveProperty('bytesBase64')
   })
 
+  it('冻结 ink JSON 被篡改时恢复和导出均判不完整，且候选槽保留', async () => {
+    const saved = saveCandidateDraft(scope, {
+      title: 'ink 摘要候选',
+      blocks: [markdown, savedPhoto, savedInk],
+      baseVersionId: 'version-1',
+      candidateVersionId: 'candidate-ink-tampered',
+      candidateInputSha256: 'd'.repeat(64),
+    }, now)
+    expect(saved.ok).toBe(true)
+    const key = candidateDraftStorageKey(scope, 'candidate-ink-tampered')!
+    const raw = JSON.parse(localStorage.getItem(key)!) as {
+      blocks: Array<Record<string, unknown>>
+    }
+    const inkBlock = raw.blocks.find((block) => block.kind === 'ink')!
+    inkBlock.ink = { width: 321, height: 240, strokes: [] }
+    localStorage.setItem(key, JSON.stringify(raw))
+
+    const loaded = loadCandidateDraft(scope, 'candidate-ink-tampered', now)
+    if (loaded.status !== 'ok') throw new Error('candidate should stay readable')
+    expect(loaded.draft.blocks.find((block) => block.kind === 'ink')).toMatchObject({
+      sha256: savedInk.sha256,
+      previewSha256: savedInk.previewSha256,
+      bytesBase64: 'BAUG',
+    })
+
+    const restored = await restoreStoredBlocksVerified(loaded.draft, [savedInk])
+    expect(restored.verification.ok).toBe(false)
+    expect(restored.verification.missingBlockCount).toBe(1)
+    expect(restored.verification.reason).toContain('ink 摘要不一致')
+    expect(restored.blocks.map((block) => block.id)).toEqual(['text-1', 'photo-saved'])
+    expect(loadCandidateDraft(scope, 'candidate-ink-tampered', now).status).toBe('ok')
+
+    const exported = await buildCandidateDraftExport(loaded.draft, now)
+    expect(exported.verification).toMatchObject({ ok: false, missingBlockCount: 1 })
+    const payload = JSON.parse(exported.json) as {
+      complete: boolean
+      materials: Array<Record<string, unknown>>
+    }
+    expect(payload.complete).toBe(false)
+    const ink = payload.materials.find((item) => item.kind === 'ink')!
+    expect(ink).toMatchObject({
+      verified: false,
+      sha256: savedInk.sha256,
+      previewSha256: savedInk.previewSha256,
+      sizeBytes: 3,
+    })
+    expect([...Buffer.from(String(ink.bytesBase64), 'base64')]).toEqual([4, 5, 6])
+    expect(loadCandidateDraft(scope, 'candidate-ink-tampered', now).status).toBe('ok')
+  })
+
   it('满配额时旧主槽与候选槽仍可枚举、读取、恢复和导出，新写入被拒绝', async () => {
     const staleAt = new Date(now.getTime() - NOTE_DRAFT_MAX_AGE_MS - 1)
     const main = saveNoteDraft(scope, {

@@ -845,6 +845,55 @@ describe('native note online save', () => {
     expect(localStorage.getItem(candidateDraftStorageKey(draftScope, slotCandidateId)!)).not.toBeNull()
   })
 
+  it('独立候选的固定 ink JSON 被篡改时，重开保留候选并阻止上传', async () => {
+    const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
+    expect(saveNoteDraft(draftScope, {
+      title: '旧版本本机草稿',
+      blocks: [{ kind: 'markdown', id: blockId, text: '旧版本正文' }],
+      baseVersionId: oldBaseVersionId,
+    }).ok).toBe(true)
+    const inkSha256 = '933d5dda1ab50b5e6e5ec96b23e9f421cc49f4fb973bee41a7bbea499c721284'
+    const previewSha256 = '787c798e39a5bc1910355bae6d0cd87a36b2e10fd0202a83e3bb6b005da83472'
+    expect(saveCandidateDraft(draftScope, {
+      title: 'ink 固定材料候选',
+      blocks: [
+        { kind: 'markdown', id: blockId, text: '候选正文' },
+        {
+          kind: 'ink',
+          id: 'ink-saved',
+          ink: { width: 320, height: 240, strokes: [] },
+          sha256: inkSha256,
+          previewSha256,
+          fileIndex: 3,
+          bytes: new Uint8Array([4, 5, 6]),
+        },
+      ],
+      baseVersionId: versionId,
+      candidateVersionId: slotCandidateId,
+      candidateInputSha256: 'd'.repeat(64),
+    }).ok).toBe(true)
+    const key = candidateDraftStorageKey(draftScope, slotCandidateId)!
+    const raw = JSON.parse(localStorage.getItem(key)!) as {
+      blocks: Array<Record<string, unknown>>
+    }
+    const inkBlock = raw.blocks.find((block) => block.kind === 'ink')!
+    inkBlock.ink = { width: 321, height: 240, strokes: [] }
+    localStorage.setItem(key, JSON.stringify(raw))
+
+    const api = createApi('Uploaded')
+    renderEditor(api, vi.fn(), versionId, false)
+
+    expect(await screen.findByText('发现独立的待确认候选草稿')).toBeTruthy()
+    await userEvent.click(await screen.findByRole('button', { name: '恢复候选继续编辑' }))
+    expect(await screen.findByText(/冻结候选固定材料不完整/)).toBeTruthy()
+    expect((await screen.findByText(/ink 摘要不一致/)).textContent).toContain('ink 摘要不一致')
+    const saveButtons = screen.getAllByRole('button', { name: '保存笔记' })
+    expect(saveButtons.every((button) => (button as HTMLButtonElement).disabled)).toBe(true)
+    expect(api.clone).not.toHaveBeenCalled()
+    expect(api.complete).not.toHaveBeenCalled()
+    expect(localStorage.getItem(candidateDraftStorageKey(draftScope, slotCandidateId)!)).not.toBeNull()
+  })
+
   it('满配额时独立候选仍可枚举和恢复，保存被拒绝且解除后按同一内容继续', async () => {
     const draftScope: NoteDraftScope = { ownerId, serverBinding, noteId }
     expect(saveCandidateDraft(draftScope, {

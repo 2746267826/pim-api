@@ -617,6 +617,38 @@ function storedInkInput(stored: SavedInkDraftBlock): ExistingInkInput | null {
   }
 }
 
+async function verifyStoredFixedMember(
+  kind: 'photo' | 'ink',
+  input: ExistingPhotoInput | ExistingInkInput,
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    if (kind === 'photo') {
+      const actual = await sha256Hex(input.bytes)
+      return actual === input.sha256
+        ? { ok: true }
+        : { ok: false, error: `成员摘要不一致（${actual} != ${input.sha256}）` }
+    }
+    const ink = input as ExistingInkInput
+    const inkActual = await sha256Hex(new TextEncoder().encode(JSON.stringify(ink.ink)))
+    if (inkActual !== ink.sha256) {
+      return {
+        ok: false,
+        error: `ink 摘要不一致（${inkActual} != ${ink.sha256}）`,
+      }
+    }
+    const previewActual = await sha256Hex(ink.bytes)
+    if (previewActual !== ink.previewSha256) {
+      return {
+        ok: false,
+        error: `预览摘要不一致（${previewActual} != ${ink.previewSha256}）`,
+      }
+    }
+    return { ok: true }
+  } catch {
+    return { ok: false, error: '固定材料摘要无法计算' }
+  }
+}
+
 function snapshotMissingFixedMedia(snapshot: NoteDraftSnapshot): string | null {
   for (const block of snapshot.blocks) {
     if (block.kind === 'markdown' || !('sha256' in block)) continue
@@ -1246,16 +1278,9 @@ export async function restoreStoredBlocksVerified(
           fail(stored, '缺少完整的固定材料身份、原件字节或长度不一致')
           continue
         }
-        const expected = photo ? photo.sha256 : ink!.previewSha256!
-        let actual = ''
-        try {
-          actual = await sha256Hex(fixed.bytes)
-        } catch {
-          fail(stored, '原件摘要无法计算')
-          continue
-        }
-        if (actual !== expected) {
-          fail(stored, `成员摘要不一致（${actual} != ${expected}）`)
+        const memberVerification = await verifyStoredFixedMember(stored.kind, fixed)
+        if (!memberVerification.ok) {
+          fail(stored, memberVerification.error ?? '固定材料摘要不一致')
           continue
         }
         if (photo) blocks.push({ kind: 'photo', ...photo })
@@ -1369,16 +1394,8 @@ export async function buildCandidateDraftExport(
       })
       continue
     }
-    const expected = stored.kind === 'photo'
-      ? (input as ExistingPhotoInput).sha256
-      : (input as ExistingInkInput).previewSha256!
-    let actual = ''
-    try {
-      actual = await sha256Hex(input.bytes)
-    } catch {
-      actual = ''
-    }
-    const verifiedMember = actual === expected
+    const memberVerification = await verifyStoredFixedMember(stored.kind, input)
+    const verifiedMember = memberVerification.ok
     materials.push({
       blockId: stored.id,
       kind: stored.kind,
@@ -1393,7 +1410,9 @@ export async function buildCandidateDraftExport(
       bytesBase64: stored.bytesBase64 ?? null,
       ...(stored.kind === 'ink' ? { ink: stored.ink } : {}),
       verified: verifiedMember,
-      ...(verifiedMember ? {} : { error: `成员摘要不一致（${actual || '无法计算'} != ${expected}）` }),
+      ...(verifiedMember
+        ? {}
+        : { error: memberVerification.error ?? '固定材料摘要不一致' }),
     })
   }
   const payload = {

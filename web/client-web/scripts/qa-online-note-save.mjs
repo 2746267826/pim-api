@@ -1688,6 +1688,46 @@ try {
     assert(Buffer.from(tamperedPhoto.bytesBase64, 'base64').equals(base.photo.bytes),
       '摘要变化的候选导出丢失原始字节')
     await capture(page, '14-owner-fixed-media-incomplete')
+
+    await page.evaluate(({ slotKey, photoSha256 }) => {
+      const slot = JSON.parse(localStorage.getItem(slotKey))
+      const photo = slot.blocks.find((block) => block.kind === 'photo')
+      const ink = slot.blocks.find((block) => block.kind === 'ink')
+      photo.sha256 = photoSha256
+      ink.ink = { ...ink.ink, width: 321 }
+      localStorage.setItem(slotKey, JSON.stringify(slot))
+    }, { slotKey: seeded.slotKey, photoSha256: base.photo.sha256 })
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.locator('input#native-note-title').waitFor({ timeout: 30000 })
+    await page.getByText('发现独立的待确认候选草稿').waitFor({ timeout: 30000 })
+    await page.getByRole('button', { name: '恢复候选继续编辑' }).click()
+    await page.getByText('冻结候选固定材料不完整，已阻止保存').waitFor({ timeout: 30000 })
+    await page.getByText(/ink 摘要不一致/).waitFor({ timeout: 30000 })
+    assert(await page.getByRole('button', { name: '保存笔记' }).first().isDisabled(),
+      'ink JSON 摘要变化后仍允许保存')
+    assert(submissions.length === 0, `ink JSON 不完整时仍发起上传：${submissions.length}`)
+    assert(await page.evaluate((slotKey) => localStorage.getItem(slotKey), seeded.slotKey),
+      'ink JSON 摘要变化后候选槽被误清')
+    assert(await page.evaluate((mainKey) => localStorage.getItem(mainKey), seeded.baseKey),
+      'ink JSON 摘要变化后主槽被误清')
+
+    const inkTamperedDownloadPromise = page.waitForEvent('download', { timeout: 15000 })
+    await page.getByRole('button', { name: '下载候选草稿' }).first().click()
+    const inkTampered = JSON.parse(readFileSync(await (await inkTamperedDownloadPromise).path(), 'utf8'))
+    assert(inkTampered.complete === false, 'ink JSON 变化的候选导出错误标记为完整')
+    const inkTamperedPhoto = (inkTampered.materials ?? []).find((item) =>
+      item.kind === 'photo' && item.blockId === base.photo.blockId)
+    const inkTamperedInk = (inkTampered.materials ?? []).find((item) =>
+      item.kind === 'ink' && item.blockId === base.ink.blockId)
+    assert(inkTamperedPhoto?.verified === true, 'ink JSON 变化时照片成员应保持已验证')
+    assert(inkTamperedInk?.verified === false, 'ink JSON 变化的手写导出错误标记为已校验')
+    assert(inkTamperedInk.sha256 === base.ink.sha256, 'ink 导出丢失原始 JSON 摘要')
+    assert(inkTamperedInk.previewSha256 === base.ink.previewSha256, 'ink 导出丢失原始预览摘要')
+    assert(inkTamperedInk.sizeBytes === base.ink.sizeBytes, 'ink 导出丢失原始预览长度')
+    assert(inkTamperedInk.ink?.width === 321, 'ink 导出未保留待处理的固定 ink 内容')
+    assert(Buffer.from(inkTamperedInk.bytesBase64, 'base64').equals(base.ink.bytes),
+      'ink 导出丢失原始预览字节')
+    await capture(page, '14b-owner-fixed-ink-incomplete')
     await page.close()
     return {
       noteId: fixedNoteId,
@@ -1697,6 +1737,7 @@ try {
       originalPhotoRecovered: true,
       originalInkRecovered: true,
       sameIdCurrentPhotoIgnored: true,
+      tamperedInkJsonRejected: true,
     }
   })
 
