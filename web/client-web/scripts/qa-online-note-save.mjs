@@ -1554,6 +1554,8 @@ try {
         path: base.ink.path,
         sha256: base.ink.sha256,
         previewSha256: base.ink.previewSha256,
+        rawInkJson: base.ink.rawInkJson,
+        rawInkJsonSize: Buffer.byteLength(base.ink.rawInkJson),
         sizeBytes: base.ink.sizeBytes,
         bytesBase64: base.ink.bytes.toString('base64'),
         ink: base.ink.ink,
@@ -1643,6 +1645,9 @@ try {
     assert(Buffer.from(exportedPhoto.bytesBase64, 'base64').equals(base.photo.bytes),
       '照片导出字节与冻结点不一致')
     assert(exportedInk?.verified === true, `手写导出未通过固定校验：${brief(exportedInk)}`)
+    assert(exportedInk.rawInkJson === base.ink.rawInkJson, '手写导出原始 ink JSON 不一致')
+    assert(exportedInk.rawInkJsonSize === Buffer.byteLength(base.ink.rawInkJson),
+      '手写导出原始 ink JSON 长度不一致')
     assert(exportedInk.previewSha256 === base.ink.previewSha256, '手写导出预览摘要不一致')
     assert(Buffer.from(exportedInk.bytesBase64, 'base64').equals(base.ink.bytes),
       '手写导出字节与冻结点不一致')
@@ -1706,7 +1711,7 @@ try {
       const photo = slot.blocks.find((block) => block.kind === 'photo')
       const ink = slot.blocks.find((block) => block.kind === 'ink')
       photo.sha256 = photoSha256
-      ink.ink = { ...ink.ink, width: 321 }
+      ink.rawInkJson = ink.rawInkJson.replace('"width":320', '"width":321')
       localStorage.setItem(slotKey, JSON.stringify(slot))
     }, { slotKey: seeded.slotKey, photoSha256: base.photo.sha256 })
     await page.reload({ waitUntil: 'domcontentloaded' })
@@ -1733,10 +1738,14 @@ try {
       item.kind === 'ink' && item.blockId === base.ink.blockId)
     assert(inkTamperedPhoto?.verified === true, 'ink JSON 变化时照片成员应保持已验证')
     assert(inkTamperedInk?.verified === false, 'ink JSON 变化的手写导出错误标记为已校验')
+    assert(inkTamperedInk.rawInkJson === '{"width":321,"height":240,"strokes":[]}',
+      'ink 导出未保留待处理的原始 JSON')
+    assert(inkTamperedInk.rawInkJsonSize === Buffer.byteLength(base.ink.rawInkJson),
+      'ink 导出丢失原始 JSON 长度')
     assert(inkTamperedInk.sha256 === base.ink.sha256, 'ink 导出丢失原始 JSON 摘要')
     assert(inkTamperedInk.previewSha256 === base.ink.previewSha256, 'ink 导出丢失原始预览摘要')
     assert(inkTamperedInk.sizeBytes === base.ink.sizeBytes, 'ink 导出丢失原始预览长度')
-    assert(inkTamperedInk.ink?.width === 321, 'ink 导出未保留待处理的固定 ink 内容')
+    assert(inkTamperedInk.ink?.width === 320, 'ink 导出解析对象被错误改写')
     assert(Buffer.from(inkTamperedInk.bytesBase64, 'base64').equals(base.ink.bytes),
       'ink 导出丢失原始预览字节')
     await capture(page, '14b-owner-fixed-ink-incomplete')
