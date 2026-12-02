@@ -317,6 +317,7 @@ jobs:
           # 失败诊断不得回显完整业务日志行。
           python3 scripts/ci/check-upload-gates.py --self-test \
             .github/workflows/api-acceptance.yml
+          bash scripts/ci/test-scan-gates.sh
 
       - name: Record build time
         id: meta

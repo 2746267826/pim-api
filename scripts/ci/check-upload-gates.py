@@ -3,10 +3,12 @@
 
 硬规则：
 1. 三个上传步骤都必须带 `if: always() && steps.scan.outputs.safe == 'true'`；
-2. 三个扫描步骤必须有 `id: scan`，失败分支先写 `safe=false`，成功才写
-   `safe=true`，并受 `force_upload_scan_failure` 控制；
+2. 三个扫描步骤必须有 `id: scan`，失败分支先写 `safe=false` 和
+   `scan_status=scanner-error`，成功才写 `scan_status=clean` / `safe=true`，
+   并受 `force_scan_mode` 控制；
 3. 诊断不得直接 tail/cat 业务日志，也不得让 grep 回显完整日志行；
-4. 扫描步骤必须位于对应上传步骤之前。
+4. 扫描步骤必须调用统一扫描器并受超时控制，上传步骤必须位于扫描之后，
+   且没有文件时不得静默成功。
 
 用法：
   python3 scripts/ci/check-upload-gates.py .github/workflows/api-acceptance.yml
@@ -22,6 +24,14 @@ from pathlib import Path
 
 STEP_START = re.compile(r"^      - name: (.+)$")
 UPLOAD_GATE = "if: always() && steps.scan.outputs.safe == 'true'"
+SCAN_INIT_OUTPUTS = (
+    'echo "safe=false" >> "$GITHUB_OUTPUT"\n'
+    '          echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"'
+)
+SCAN_INIT = (
+    SCAN_INIT_OUTPUTS + "\n"
+    "          set -euo pipefail"
+)
 FORBIDDEN_PATTERNS = [
     (re.compile(r"^\s*tail\s+-", re.MULTILINE), "禁止 tail 业务日志"),
     (re.compile(
@@ -68,18 +78,24 @@ def validate(text: str) -> list[str]:
     for index, step in scans:
         if "if: always()" not in step:
             errors.append(f"扫描步骤 #{index} 缺少 if: always()")
-        if 'echo "safe=false" >> "$GITHUB_OUTPUT"' not in step:
-            errors.append(f"扫描步骤 #{index} 未先写 safe=false")
+        if SCAN_INIT not in step:
+            errors.append(f"扫描步骤 #{index} 未先写 safe=false/scan_status=scanner-error")
         if 'echo "safe=true" >> "$GITHUB_OUTPUT"' not in step:
             errors.append(f"扫描步骤 #{index} 未在成功时写 safe=true")
-        if "force_upload_scan_failure" not in step:
-            errors.append(f"扫描步骤 #{index} 未接线 force_upload_scan_failure")
+        if 'echo "scan_status=clean" >> "$GITHUB_OUTPUT"' not in step:
+            errors.append(f"扫描步骤 #{index} 未在成功时写 scan_status=clean")
+        if "force_scan_mode" not in step:
+            errors.append(f"扫描步骤 #{index} 未接线 force_scan_mode")
+        if "timeout 300 bash scripts/ci/scan-acceptance-artifacts.sh" not in step:
+            errors.append(f"扫描步骤 #{index} 未调用统一扫描器或缺少超时")
         if "set -euo pipefail" not in step:
             errors.append(f"扫描步骤 #{index} 缺少 set -euo pipefail")
 
     for upload_index, name, step in uploads:
         if UPLOAD_GATE not in step:
             errors.append(f"上传步骤「{name}」缺少扫描成功硬门禁")
+        if "if-no-files-found: error" not in step:
+            errors.append(f"上传步骤「{name}」未禁止空工件静默成功")
         if not any(scan_index < upload_index for scan_index, _ in scans):
             errors.append(f"上传步骤「{name}」之前没有扫描步骤")
 
@@ -87,8 +103,10 @@ def validate(text: str) -> list[str]:
         if pattern.search(text):
             errors.append(message)
 
-    if not re.search(r"(?m)^      force_upload_scan_failure:\s*$", text):
-        errors.append("workflow_dispatch 未声明 force_upload_scan_failure 输入")
+    if not re.search(r"(?m)^      force_scan_mode:\s*$", text):
+        errors.append("workflow_dispatch 未声明 force_scan_mode 输入")
+    if not re.search(r"(?m)^          - mixed$", text):
+        errors.append("force_scan_mode 缺少 mixed 演练选项")
 
     return errors
 
@@ -105,7 +123,10 @@ def self_test(text: str) -> list[str]:
         ),
         (
             "missing safe=false",
-            text.replace('echo "safe=false" >> "$GITHUB_OUTPUT"', "true", 1),
+            text.replace(
+                SCAN_INIT_OUTPUTS,
+                '          echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"',
+                1),
         ),
         (
             "raw tail diagnostic",
@@ -117,7 +138,18 @@ def self_test(text: str) -> list[str]:
         ),
         (
             "missing force input",
-            text.replace("      force_upload_scan_failure:\n", "      removed_input:\n", 1),
+            text.replace("      force_scan_mode:\n", "      removed_input:\n", 1),
+        ),
+        (
+            "missing scanner-error output",
+            text.replace(
+                SCAN_INIT_OUTPUTS,
+                '          echo "safe=false" >> "$GITHUB_OUTPUT"',
+                1),
+        ),
+        (
+            "warn on missing artifact",
+            text.replace("if-no-files-found: error", "if-no-files-found: warn", 1),
         ),
     ]
     for label, mutated in mutations:
@@ -151,7 +183,7 @@ def main(argv: list[str]) -> int:
 
     print(f"✅ 上传门禁静态检查通过：{path}（3 个扫描步骤、3 个硬门禁上传、诊断无完整日志行）")
     if selftest:
-        print("✅ 检查器自测通过：4 个变异均被检出")
+        print("✅ 检查器自测通过：6 个变异均被检出")
     return 0
 
 

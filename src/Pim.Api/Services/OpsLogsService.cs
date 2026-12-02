@@ -29,6 +29,9 @@ public sealed class OpsLogsService
     private readonly string? _privateBootstrapFilePath;
     private readonly string? _privateBootstrapRealPath;
     private readonly string? _privateBootstrapDirectoryRealPath;
+    private readonly Func<FileStream, FileIdentityResult> _readFileIdentity;
+    private readonly object _privateIdentityLock = new();
+    private readonly HashSet<FileObjectIdentity> _knownPrivateIdentities = new();
     private static readonly Regex FileNameRegex = new(@"^[a-zA-Z0-9_.-]+\.jsonl$", RegexOptions.Compiled);
     private static readonly Regex BootstrapTokenJsonRegex = new(
         "\"BootstrapToken\"\\s*:\\s*\"[^\"]*\"",
@@ -47,11 +50,19 @@ public sealed class OpsLogsService
         LoggingConfig.ResolveBootstrapLogFilePath(
             cfg["Logging:BootstrapLogPath"]
             ?? Environment.GetEnvironmentVariable(LoggingConfig.BootstrapLogPathEnvironmentVariable),
-            useDefaultWhenUnset: false)) { }
+            useDefaultWhenUnset: false),
+        FileObjectIdentityReader.TryGet) { }
     public OpsLogsService(string dir) : this(dir, null) { }
     public OpsLogsService(string dir, string? privateBootstrapLogPath)
+        : this(dir, privateBootstrapLogPath, FileObjectIdentityReader.TryGet) { }
+    internal OpsLogsService(
+        string dir,
+        string? privateBootstrapLogPath,
+        Func<FileStream, FileIdentityResult> readFileIdentity)
     {
         _logDir = dir;
+        _readFileIdentity = readFileIdentity
+            ?? throw new ArgumentNullException(nameof(readFileIdentity));
         if (string.IsNullOrWhiteSpace(privateBootstrapLogPath))
             return;
 
@@ -116,17 +127,201 @@ public sealed class OpsLogsService
                 LoggingConfig.PathComparison);
     }
 
+    private enum PrivateFileState
+    {
+        NotConfigured,
+        Absent,
+        Available,
+        Unavailable
+    }
+
+    private readonly record struct PrivateFileSnapshot(
+        PrivateFileState State, FileObjectIdentity Identity);
+
+    /// <summary>
+    /// 每次请求重新读取私有启动日志的文件对象身份。配置了路径但无法确认身份
+    /// （权限、悬空、statx 失败等）时返回 <see cref="PrivateFileState.Unavailable"/>，
+    /// 调用方必须拒绝读取，不能把“无法判断”当成“不是私有文件”。
+    /// </summary>
+    private PrivateFileSnapshot ReadPrivateFileIdentity()
+    {
+        if (_privateBootstrapFilePath is null)
+            return new(PrivateFileState.NotConfigured, default);
+
+        // 配置路径若因运行期链接被替换/删除而无法解析，不能退化成“文件不存在”；
+        // 旧路径可能仍以硬链接或目录别名留在 OpsLogs 目录里，必须 fail-closed。
+        if (!LoggingConfig.TryResolveRealPath(_privateBootstrapFilePath, out _))
+            return new(PrivateFileState.Unavailable, default);
+
+        try
+        {
+            var attributes = File.GetAttributes(_privateBootstrapFilePath);
+            if ((attributes & FileAttributes.Directory) != 0)
+                return new(PrivateFileState.Unavailable, default);
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                var target = new FileInfo(_privateBootstrapFilePath)
+                    .ResolveLinkTarget(returnFinalTarget: true);
+                if (target is null || !target.Exists || Directory.Exists(target.FullName))
+                    return new(PrivateFileState.Unavailable, default);
+            }
+        }
+        catch (FileNotFoundException)
+        {
+            return new(PrivateFileState.Absent, default);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return new(PrivateFileState.Absent, default);
+        }
+        catch
+        {
+            return new(PrivateFileState.Unavailable, default);
+        }
+
+        try
+        {
+            using var privateStream = OpenRead(_privateBootstrapFilePath);
+            var result = _readFileIdentity(privateStream);
+            if (!result.Available)
+                return new(PrivateFileState.Unavailable, default);
+            lock (_privateIdentityLock)
+            {
+                // 轮换后旧对象可能仍以硬链接/别名留在日志目录；记住本轮已见到的
+                // 私有身份，主路径消失时也不能重新放行该对象。
+                _knownPrivateIdentities.Add(result.Identity);
+            }
+            return new(PrivateFileState.Available, result.Identity);
+        }
+        catch (FileNotFoundException)
+        {
+            return new(PrivateFileState.Absent, default);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return new(PrivateFileState.Absent, default);
+        }
+        catch
+        {
+            return new(PrivateFileState.Unavailable, default);
+        }
+    }
+
+    private static FileStream OpenRead(string path)
+        => new(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: 1,
+            FileOptions.None);
+
+    /// <summary>
+    /// 读取边界必须落在已经打开的句柄上：路径校验只能作为预过滤，
+    /// 真正决定能否读取的是打开对象的设备/文件 ID 与私有启动日志是否同一对象。
+    /// 身份不可读、私有身份不可确认、或候选对象就是私有文件时一律返回 false。
+    /// </summary>
+    internal bool IsReadableLogStream(FileStream stream)
+    {
+        if (stream is null || !stream.CanRead || !stream.CanSeek)
+            return false;
+
+        var before = ReadPrivateFileIdentity();
+        if (before.State == PrivateFileState.Unavailable)
+            return false;
+        if (before.State == PrivateFileState.NotConfigured)
+            return true;
+
+        var candidate = _readFileIdentity(stream);
+        if (!candidate.Available)
+            return false;
+        lock (_privateIdentityLock)
+        {
+            if (_knownPrivateIdentities.Contains(candidate.Identity))
+                return false;
+        }
+        if (before.State == PrivateFileState.Available
+            && candidate.Identity.Equals(before.Identity))
+        {
+            return false;
+        }
+
+        // 打开前私有文件尚不存在、打开后才出现（或刚轮换）的窗口：再读一次。
+        var after = ReadPrivateFileIdentity();
+        if (after.State == PrivateFileState.Unavailable)
+            return false;
+        if (after.State == PrivateFileState.Available
+            && candidate.Identity.Equals(after.Identity))
+        {
+            return false;
+        }
+        lock (_privateIdentityLock)
+        {
+            if (_knownPrivateIdentities.Contains(candidate.Identity))
+                return false;
+        }
+
+        return true;
+    }
+
+    private bool TryOpenVerified(string path, out FileStream? stream)
+    {
+        stream = null;
+        if (IsPrivateBootstrapFile(path))
+            return false;
+
+        FileStream candidate;
+        try
+        {
+            candidate = OpenRead(path);
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (!IsReadableLogStream(candidate))
+        {
+            candidate.Dispose();
+            return false;
+        }
+
+        stream = candidate;
+        return true;
+    }
+
     public Task<IReadOnlyList<LogFileInfo>> ListFilesAsync(CancellationToken ct)
     {
+        if (ReadPrivateFileIdentity().State == PrivateFileState.Unavailable)
+            return Task.FromResult<IReadOnlyList<LogFileInfo>>(Array.Empty<LogFileInfo>());
         if (!Directory.Exists(_logDir))
             return Task.FromResult<IReadOnlyList<LogFileInfo>>(Array.Empty<LogFileInfo>());
-        var files = Directory.GetFiles(_logDir, "*.jsonl")
-            .Where(f => !IsPrivateBootstrapFile(f))
-            .Select(f => new FileInfo(f))
-            .OrderByDescending(f => f.LastWriteTimeUtc)
-            .Select(f => new LogFileInfo(f.Name, f.Length, f.LastWriteTimeUtc, null))
-            .ToList();
-        return Task.FromResult<IReadOnlyList<LogFileInfo>>(files);
+
+        var files = new List<LogFileInfo>();
+        foreach (var path in Directory.GetFiles(_logDir, "*.jsonl"))
+        {
+            ct.ThrowIfCancellationRequested();
+            FileStream? stream = null;
+            try
+            {
+                if (!TryOpenVerified(path, out stream) || stream is null)
+                    continue;
+                var info = new FileInfo(path);
+                files.Add(new LogFileInfo(
+                    info.Name, stream.Length, info.LastWriteTimeUtc, null));
+            }
+            catch
+            {
+                // 单个文件身份/元数据读取失败时从列表剔除（fail-closed）。
+            }
+            finally
+            {
+                stream?.Dispose();
+            }
+        }
+
+        return Task.FromResult<IReadOnlyList<LogFileInfo>>(
+            files.OrderByDescending(f => f.Mtime).ToList());
     }
 
     public async Task<OpsLogsResult> TailAsync(string file, int lines, string? level, string? keyword, CancellationToken ct = default)
@@ -135,10 +330,12 @@ public sealed class OpsLogsService
         if (lines < 1 || lines > MaxLimit) throw new DomainException(40003, "Limit must be 1-500");
         var path = Path.Combine(_logDir, file);
         if (IsPrivateBootstrapFile(path)) throw new DomainException(40401, "LogFileNotFound");
-        if (!File.Exists(path)) throw new DomainException(40401, "LogFileNotFound");
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, true);
-        var result = await ReadTailAsync(fs, lines, level, keyword, ct);
-        return result;
+        if (!TryOpenVerified(path, out var fs) || fs is null)
+            throw new DomainException(40401, "LogFileNotFound");
+        using (fs)
+        {
+            return await ReadTailAsync(fs, lines, level, keyword, ct);
+        }
     }
 
     public async Task<OpsLogsResult> QueryAsync(OpsLogsQuery q, CancellationToken ct = default)
@@ -188,7 +385,9 @@ public sealed class OpsLogsService
         {
             var p = Path.Combine(_logDir, q.File);
             if (IsPrivateBootstrapFile(p)) throw new DomainException(40401, "LogFileNotFound");
-            if (!File.Exists(p)) throw new DomainException(40401, "LogFileNotFound");
+            if (!TryOpenVerified(p, out var explicitStream) || explicitStream is null)
+                throw new DomainException(40401, "LogFileNotFound");
+            explicitStream.Dispose();
             filesToScan = new() { p };
             if (cursorFile != null && !string.Equals(cursorFile, q.File, StringComparison.Ordinal))
                 throw new DomainException(40002, "InvalidCursor");
@@ -213,7 +412,9 @@ public sealed class OpsLogsService
         {
             var cursorPath = Path.Combine(_logDir, cursorFile);
             if (IsPrivateBootstrapFile(cursorPath)) throw new DomainException(40401, "LogFileNotFound");
-            if (!File.Exists(cursorPath)) throw new DomainException(40002, "InvalidCursor");
+            if (!TryOpenVerified(cursorPath, out var cursorStream) || cursorStream is null)
+                throw new DomainException(40002, "InvalidCursor");
+            cursorStream.Dispose();
             await ValidateCursorBoundaryAsync(cursorPath, cursorOffset, ct);
         }
 
@@ -267,7 +468,9 @@ public sealed class OpsLogsService
         var result = new List<string>();
         bool truncated = false;
         long nextOffset;
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, true);
+        if (!TryOpenVerified(path, out var fs) || fs is null)
+            return (result, truncated, startOffset, bytes);
+        using var _ = fs;
         if (startOffset < 0 || startOffset > fs.Length)
             throw new DomainException(40002, "InvalidCursor");
         await EnsureRecordBoundaryAsync(fs, startOffset, ct);
@@ -343,7 +546,9 @@ public sealed class OpsLogsService
 
     private async Task<bool> HasMoreLinesAsync(string path, long offset, OpsLogsQuery q, DateTimeOffset? from, DateTimeOffset? to, CancellationToken ct)
     {
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, true);
+        if (!TryOpenVerified(path, out var fs) || fs is null)
+            return false;
+        using var _ = fs;
         if (offset < 0 || offset > fs.Length)
             throw new DomainException(40002, "InvalidCursor");
         await EnsureRecordBoundaryAsync(fs, offset, ct);
@@ -381,12 +586,15 @@ public sealed class OpsLogsService
             throw new DomainException(40002, "InvalidCursor");
     }
 
-    private static async Task ValidateCursorBoundaryAsync(
+    private async Task ValidateCursorBoundaryAsync(
         string path, long offset, CancellationToken ct)
     {
-        using var fs = new FileStream(
-            path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, true);
-        await EnsureRecordBoundaryAsync(fs, offset, ct);
+        if (!TryOpenVerified(path, out var fs) || fs is null)
+            throw new DomainException(40401, "LogFileNotFound");
+        using (fs)
+        {
+            await EnsureRecordBoundaryAsync(fs, offset, ct);
+        }
     }
 
     /// <summary>

@@ -24,6 +24,8 @@ import sys
 import urllib.error
 import urllib.request
 
+from acceptance_output import safe_detail, safe_payload_summary, transport_error
+
 BASE_A = os.environ.get("FIRST_ADMIN_RATE_BASE_A", "").rstrip("/")
 BASE_B = os.environ.get("FIRST_ADMIN_RATE_BASE_B", "").rstrip("/")
 TOKEN_A = os.environ.get("PIM_BOOTSTRAP_TOKEN_A", "").strip()
@@ -47,8 +49,9 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
     else:
         FAILED += 1
         print(f"  ❌ {name}")
-        if detail:
-            print(f"       {detail}")
+        safe = safe_detail(detail)
+        if safe:
+            print(f"       {safe}")
     return ok
 
 
@@ -75,7 +78,8 @@ def call_full(base: str, method: str, path: str, body=None, token=None, raw_body
         status = exc.code
         response_headers = {k.lower(): v for k, v in exc.headers.items()}
     except Exception as exc:
-        return 0, f"<transport error: {exc}>", {}
+        # 只保留异常类型，不输出消息/URL/响应片段。
+        return 0, transport_error(exc), {}
 
     text = raw.decode("utf-8", "replace")
     if not text:
@@ -98,11 +102,9 @@ def data_of(payload):
 
 
 def brief(payload, limit=180) -> str:
-    if isinstance(payload, (dict, list)):
-        text = json.dumps(payload, ensure_ascii=False)
-    else:
-        text = str(payload)
-    return text[:limit]
+    """失败详情只保留白名单状态/计数，不截取响应正文。"""
+    summary = safe_payload_summary(payload, limit=8)
+    return summary[:limit]
 
 
 def text_of(payload) -> str:
@@ -233,12 +235,13 @@ def main() -> int:
         else:
             status, payload, _ = call_full(
                 BASE_A, "POST", "/api/setup/initialize", raw_body=raw_body)
+        raw_detail = text_of(payload)
         detail = brief(payload)
         check(f"进程 A 关闭后{name} → 404", status == 404,
               f"status={status} {detail}")
         check(f"进程 A 关闭后{name}不回显凭据",
-              TOKEN_B not in detail and PASSWORD not in detail
-              and FIXTURE_TOKEN not in detail and FIXTURE_PASSWORD not in detail,
+              TOKEN_B not in raw_detail and PASSWORD not in raw_detail
+              and FIXTURE_TOKEN not in raw_detail and FIXTURE_PASSWORD not in raw_detail,
               detail)
 
     for name, raw_body in closed_bodies:
@@ -296,4 +299,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(f"::error::rate-limit-aborted code={type(exc).__name__}")
+        sys.exit(2)

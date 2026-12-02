@@ -23,8 +23,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 redact_line() {
   sed -E \
-    -e 's/PIM_BOOTSTRAP_TOKEN=[A-Za-z0-9_-]+/PIM_BOOTSTRAP_TOKEN=[REDACTED]/g' \
-    -e 's/"BootstrapToken":"[A-Za-z0-9_-]+"/"BootstrapToken":"[REDACTED]"/g'
+    -e 's/PIM_BOOTSTRAP_TOKEN=[A-Za-z0-9_-]+/PIM_BOOTSTRAP_TOKEN=[REDACTED_BOOTSTRAP_TOKEN]/g' \
+    -e 's/"BootstrapToken"[[:space:]]*:[[:space:]]*"[^"]*"/"BootstrapToken":"[REDACTED_BOOTSTRAP_TOKEN]"/g'
 }
 
 extract() {
@@ -82,25 +82,44 @@ if token in log_path.read_bytes():
     raise SystemExit("bootstrap token 仍在日志中：脱敏失败")
 PY
 
-  echo "bootstrap token 已提取并遮蔽（长度 ${#token}）"
+  # 只输出来源、布尔状态和长度计数，不输出令牌值。
+  echo "startup_token_source=private-startup-log"
+  echo "startup_token_observed=true"
+  echo "startup_token_chars=${#token}"
 }
 
 assert_absent() {
   local value="${1:?assert-absent 需要待检查值}"
   shift
   if [ -z "$value" ]; then
-    echo "::error::assert-absent 收到空值，无法做逐值检查"
-    exit 1
+    echo "::error::scanner-error：assert-absent 收到空值，无法做逐值检查"
+    return 2
   fi
   local failed=0
+  local scanner_error=0
   for file in "$@"; do
-    [ -e "$file" ] || continue
-    if printf '%s\n' "$value" | grep -Fq -f - -- "$file"; then
-      echo "::error::$file 含有禁止上传/输出的敏感原值"
-      failed=1
+    if [ ! -e "$file" ]; then
+      echo "::error::scanner-error：文件缺失（$(basename -- "$file")）"
+      scanner_error=1
+      continue
     fi
+    local rc=0
+    printf '%s\n' "$value" | grep -Fq -f - -- "$file" || rc=$?
+    case "$rc" in
+      0)
+        echo "::error::敏感原值命中（$(basename -- "$file")）"
+        failed=1
+        ;;
+      1)
+        ;;
+      *)
+        echo "::error::scanner-error：grep rc=${rc}（$(basename -- "$file")）"
+        scanner_error=1
+        ;;
+    esac
   done
-  [ "$failed" = "0" ] || exit 1
+  [ "$scanner_error" = "0" ] || return 2
+  [ "$failed" = "0" ] || return 1
   echo "逐值检查通过：$# 个工件不含敏感原值"
 }
 
@@ -113,9 +132,12 @@ redact_value() {
   fi
   local found=0
   for file in "$@"; do
-    [ -e "$file" ] || continue
+    if [ ! -e "$file" ]; then
+      echo "::error::scanner-error：文件缺失（$(basename -- "$file")）"
+      return 2
+    fi
     local count
-    count="$(python3 - "$file" 3<<<"$value" <<'PY'
+    if ! count="$(python3 - "$file" 3<<<"$value" <<'PY'
 from pathlib import Path
 import os
 import sys
@@ -128,9 +150,18 @@ if count:
     path.write_bytes(raw.replace(value, b"[REDACTED]"))
 print(count)
 PY
-)"
+    )"; then
+      echo "::error::scanner-error：脱敏器失败（$(basename -- "$file")）"
+      return 2
+    fi
+    case "$count" in
+      ''|*[!0-9]*)
+        echo "::error::scanner-error：脱敏器输出不可解析（$(basename -- "$file")）"
+        return 2
+        ;;
+    esac
     if [ "$count" != "0" ]; then
-      echo "::error::$file 含有敏感原值（已原地脱敏，出现 ${count} 次）"
+      echo "::error::敏感原值命中（$(basename -- "$file")，已原地脱敏，出现 ${count} 次）"
       found=1
     fi
   done
@@ -142,11 +173,14 @@ redact_value_file() {
   local value_file="${1:?redact-value-file 需要值文件}"
   shift
   if [ ! -f "$value_file" ]; then
-    echo "::error::值文件不存在：$value_file"
-    exit 1
+    echo "::error::scanner-error：值文件不存在（$(basename -- "$value_file")）"
+    return 2
   fi
   local value
-  value="$(cat "$value_file")"
+  if ! value="$(cat -- "$value_file")"; then
+    echo "::error::scanner-error：值文件不可读（$(basename -- "$value_file")）"
+    return 2
+  fi
   redact_value "$value" "$@"
 }
 
@@ -154,11 +188,14 @@ assert_absent_file() {
   local value_file="${1:?assert-absent-file 需要值文件}"
   shift
   if [ ! -f "$value_file" ]; then
-    echo "::error::值文件不存在：$value_file"
-    exit 1
+    echo "::error::scanner-error：值文件不存在（$(basename -- "$value_file")）"
+    return 2
   fi
   local value
-  value="$(cat "$value_file")"
+  if ! value="$(cat -- "$value_file")"; then
+    echo "::error::scanner-error：值文件不可读（$(basename -- "$value_file")）"
+    return 2
+  fi
   assert_absent "$value" "$@"
 }
 

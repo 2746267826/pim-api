@@ -32,6 +32,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from acceptance_output import safe_detail, safe_payload_summary, transport_error
+
 BASE = os.environ.get("ACCEPTANCE_BASE", "http://127.0.0.1:5999").rstrip("/")
 OPS_KEY = os.environ.get("PIM_OPS_KEY", "").strip()
 BOOTSTRAP_TOKEN = os.environ.get("PIM_BOOTSTRAP_TOKEN", "").strip()
@@ -52,10 +54,11 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
         print(f"  ✅ {name}")
     else:
         FAILED += 1
-        FAILURES.append(f"{name} :: {detail}")
+        safe = safe_detail(detail)
+        FAILURES.append(f"{name} :: {safe}" if safe else name)
         print(f"  ❌ {name}")
-        if detail:
-            print(f"       {detail}")
+        if safe:
+            print(f"       {safe}")
     return ok
 
 
@@ -85,8 +88,8 @@ def call_full(method: str, path: str, body=None, token=None, ops=False, raw_body
         raw = exc.read()
         status = exc.code
         response_headers = {k.lower(): v for k, v in exc.headers.items()}
-    except Exception as exc:  # 连接失败等
-        return 0, f"<transport error: {exc}>", {}
+    except Exception as exc:  # 连接失败等：只保留异常类型，不输出消息
+        return 0, transport_error(exc), {}
 
     text = raw.decode("utf-8", "replace")
     if not text:
@@ -104,12 +107,9 @@ def call(method: str, path: str, body=None, token=None, ops=False):
 
 
 def brief(payload, limit=220) -> str:
-    """把响应压成一行，方便放进失败详情。"""
-    if isinstance(payload, (dict, list)):
-        text = json.dumps(payload, ensure_ascii=False)
-    else:
-        text = str(payload)
-    return text[:limit]
+    """失败详情只保留白名单状态/计数，不截取响应正文。"""
+    summary = safe_payload_summary(payload, limit=8)
+    return summary[:limit]
 
 
 def text_of(payload) -> str:
@@ -151,7 +151,7 @@ def main() -> int:
     # ── 0. API 是否活着（不活就别往下跑了，报环境失败）───────────────
     status, health = call("GET", "/health")
     if status != 200:
-        print(f"\n❌ API 未就绪：GET /health → {status}  {brief(health)}")
+        print(f"\n❌ API 未就绪：GET /health → status={status}")
         return 2
     print(f"\n  API 已就绪（/health 200）\n")
 
@@ -517,6 +517,76 @@ def main() -> int:
                 except OSError:
                     pass
 
+        # 硬链接与符号链接不同：路径字符串和真实路径都指向 OpsLogs 目录内的
+        # 新文件名，只有打开后的设备/文件 ID 能证明它与私有启动日志是同一对象。
+        # 只记录状态，不读取/输出硬链接内容。
+        hardlink_name = "pim-api-private-hardlink.jsonl"
+        hardlink_path = pathlib.Path(log_dir) / hardlink_name if log_dir else None
+        hardlink_created = False
+        hardlink_listed = True
+        hardlink_tail_status = None
+        hardlink_query_status = None
+        try:
+            private_path = (
+                pathlib.Path(BOOTSTRAP_LOG_PATH)
+                if BOOTSTRAP_LOG_PATH else None)
+            if log_dir and private_path is not None and private_path.exists():
+                if hardlink_path is not None:
+                    hardlink_path.unlink(missing_ok=True)
+                    os.link(private_path, hardlink_path)
+                    hardlink_created = True
+                status, hardlink_files = call(
+                    "GET", "/api/v1/ops/logs/files", ops=True)
+                hardlink_entries = data_of(hardlink_files)
+                hardlink_names = [
+                    item.get("name") for item in hardlink_entries
+                    if isinstance(item, dict)
+                    and isinstance(item.get("name"), str)
+                ] if isinstance(hardlink_entries, list) else []
+                hardlink_listed = (
+                    status != 200
+                    or hardlink_name in hardlink_names
+                    or private_bootstrap_name in hardlink_names)
+                check("OpsLogs 文件列表按句柄身份排除私有启动日志硬链接",
+                      status == 200
+                      and hardlink_name not in hardlink_names
+                      and private_bootstrap_name not in hardlink_names,
+                      f"status={status} count={len(hardlink_names)}")
+
+                hardlink_tail_query = urllib.parse.urlencode({
+                    "file": hardlink_name,
+                    "lines": 10,
+                })
+                hardlink_tail_status, _ = call(
+                    "GET", "/api/v1/ops/logs/tail?" + hardlink_tail_query,
+                    ops=True)
+                check("OpsLogs tail 无法读取私有启动日志硬链接 → 404",
+                      hardlink_tail_status == 404,
+                      f"status={hardlink_tail_status}")
+
+                hardlink_query = urllib.parse.urlencode({
+                    "file": hardlink_name,
+                    "limit": 10,
+                })
+                hardlink_query_status, _ = call(
+                    "GET", "/api/v1/ops/logs/query?" + hardlink_query,
+                    ops=True)
+                check("OpsLogs query 无法读取私有启动日志硬链接 → 404",
+                      hardlink_query_status == 404,
+                      f"status={hardlink_query_status}")
+            else:
+                check("私有启动日志硬链接隔离可验收", False,
+                      "PIM_BOOTSTRAP_LOG_PATH 未设置或私有日志不存在")
+        except OSError:
+            check("私有启动日志硬链接隔离可验收", False,
+                  "无法创建硬链接对照")
+        finally:
+            if hardlink_path is not None:
+                try:
+                    hardlink_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
         normal_tail_payload = None
         normal_tail_text = ""
         startup_lines = []
@@ -782,6 +852,13 @@ def main() -> int:
                     "tailStatus": alias_tail_status,
                     "queryStatus": alias_query_status,
                 },
+                "privateBootstrapHardlink": {
+                    "name": hardlink_name,
+                    "created": hardlink_created,
+                    "listed": hardlink_listed,
+                    "tailStatus": hardlink_tail_status,
+                    "queryStatus": hardlink_query_status,
+                },
                 "startupTail": {
                     "status": startup_tail_status,
                     "lines": len(startup_lines or []),
@@ -829,4 +906,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(f"::error::acceptance-aborted code={type(exc).__name__}")
+        sys.exit(2)

@@ -16,11 +16,16 @@ name: api-acceptance
 on:
   workflow_dispatch:
     inputs:
-      force_upload_scan_failure:
-        description: 'Force credential-scan failure to prove upload steps are skipped (failure-branch drill)'
+      force_scan_mode:
+        description: 'Drill: none | unsafe | scanner-error | mixed (mixed = api/web unsafe, multiprocess scanner-error)'
         required: false
-        default: false
-        type: boolean
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - unsafe
+          - scanner-error
+          - mixed
 
 permissions:
   contents: read
@@ -42,6 +47,7 @@ jobs:
         run: |
           python3 scripts/ci/check-upload-gates.py --self-test \
             .github/workflows/api-acceptance.yml
+          bash scripts/ci/test-scan-gates.sh
 
   bootstrap-isolation-fail-closed:
     name: 私有启动日志真实隔离 fail-closed
@@ -309,53 +315,24 @@ jobs:
         id: scan
         if: always()
         env:
-          FORCE_UPLOAD_SCAN_FAILURE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_upload_scan_failure || 'false' }}
+          FORCE_SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_scan_mode || 'none' }}
         run: |
           echo "safe=false" >> "$GITHUB_OUTPUT"
+          echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
           set -euo pipefail
-          if [ "$FORCE_UPLOAD_SCAN_FAILURE" = "true" ]; then
-            echo "::error::failure-branch drill：强制凭据扫描失败，工件不得上传（关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）"
+          SCAN_RC=0
+          timeout 300 bash scripts/ci/scan-acceptance-artifacts.sh api || SCAN_RC=$?
+          echo "scan_rc=${SCAN_RC}" >> "$GITHUB_OUTPUT"
+          if [ "$SCAN_RC" -ne 0 ]; then
+            if [ "$SCAN_RC" -eq 1 ]; then
+              echo "scan_status=match" >> "$GITHUB_OUTPUT"
+            else
+              echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
+            fi
+            echo "::error::凭据扫描未通过（rc=${SCAN_RC}，关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）；不上传任何工件"
             exit 1
           fi
-          RC=0
-          # 即使 token 提取步骤失败，也要先遮蔽日志里的通用格式，避免上传未脱敏工件。
-          for FILE in "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log"; do
-            [ -f "$FILE" ] || continue
-            bash scripts/ci/bootstrap-token.sh redact-line < "$FILE" > "$FILE.tmp"
-            mv "$FILE.tmp" "$FILE"
-          done
-          if [ -f "$RUNNER_TEMP/bootstrap-token" ]; then
-            bash scripts/ci/bootstrap-token.sh redact-value-file \
-              "$RUNNER_TEMP/bootstrap-token" \
-              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" \
-              "$RUNNER_TEMP/ops-logs-evidence.json" || RC=1
-            bash scripts/ci/bootstrap-token.sh assert-absent-file \
-              "$RUNNER_TEMP/bootstrap-token" \
-              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" \
-              "$RUNNER_TEMP/ops-logs-evidence.json" || RC=1
-          fi
-          if [ -f "$RUNNER_TEMP/acceptance-password" ]; then
-            bash scripts/ci/bootstrap-token.sh redact-value-file \
-              "$RUNNER_TEMP/acceptance-password" \
-              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" \
-              "$RUNNER_TEMP/ops-logs-evidence.json" || RC=1
-            bash scripts/ci/bootstrap-token.sh assert-absent-file \
-              "$RUNNER_TEMP/acceptance-password" \
-              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" \
-              "$RUNNER_TEMP/ops-logs-evidence.json" || RC=1
-          fi
-          # 证据文件先做逐值检查（上一段），通过后再做通用格式脱敏，避免先脱敏掩盖原值。
-          if [ -f "$RUNNER_TEMP/ops-logs-evidence.json" ]; then
-            bash scripts/ci/bootstrap-token.sh redact-line \
-              < "$RUNNER_TEMP/ops-logs-evidence.json" \
-              > "$RUNNER_TEMP/ops-logs-evidence.json.tmp" \
-              && mv "$RUNNER_TEMP/ops-logs-evidence.json.tmp" \
-                "$RUNNER_TEMP/ops-logs-evidence.json"
-          fi
-          if [ "$RC" -ne 0 ]; then
-            echo "::error::上传前凭据扫描失败，不上传任何工件（关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）"
-            exit 1
-          fi
+          echo "scan_status=clean" >> "$GITHUB_OUTPUT"
           echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传日志
@@ -367,8 +344,9 @@ jobs:
             ${{ runner.temp }}/acceptance.log
             ${{ runner.temp }}/api.log
             ${{ runner.temp }}/ops-logs-evidence.json
+            ${{ runner.temp }}/scan-api.json
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: 结果摘要
         if: always()
@@ -672,44 +650,24 @@ jobs:
         id: scan
         if: always()
         env:
-          FORCE_UPLOAD_SCAN_FAILURE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_upload_scan_failure || 'false' }}
+          FORCE_SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_scan_mode || 'none' }}
         run: |
           echo "safe=false" >> "$GITHUB_OUTPUT"
+          echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
           set -euo pipefail
-          if [ "$FORCE_UPLOAD_SCAN_FAILURE" = "true" ]; then
-            echo "::error::failure-branch drill：强制凭据扫描失败，工件不得上传（关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）"
+          SCAN_RC=0
+          timeout 300 bash scripts/ci/scan-acceptance-artifacts.sh multiprocess || SCAN_RC=$?
+          echo "scan_rc=${SCAN_RC}" >> "$GITHUB_OUTPUT"
+          if [ "$SCAN_RC" -ne 0 ]; then
+            if [ "$SCAN_RC" -eq 1 ]; then
+              echo "scan_status=match" >> "$GITHUB_OUTPUT"
+            else
+              echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
+            fi
+            echo "::error::凭据扫描未通过（rc=${SCAN_RC}，关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）；不上传任何工件"
             exit 1
           fi
-          RC=0
-          for FILE in "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
-            "$RUNNER_TEMP/first-admin-acceptance.log" \
-            "$RUNNER_TEMP/api-rate-a.log" "$RUNNER_TEMP/api-rate-b.log" \
-            "$RUNNER_TEMP/rate-limit-acceptance.log"; do
-            [ -f "$FILE" ] || continue
-            bash scripts/ci/bootstrap-token.sh redact-line < "$FILE" > "$FILE.tmp"
-            mv "$FILE.tmp" "$FILE"
-          done
-          for VALUE_FILE in "$RUNNER_TEMP/bootstrap-token-a" \
-            "$RUNNER_TEMP/bootstrap-token-b" "$RUNNER_TEMP/first-admin-password" \
-            "$RUNNER_TEMP/bootstrap-token-rate-a" \
-            "$RUNNER_TEMP/bootstrap-token-rate-b" \
-            "$RUNNER_TEMP/rate-limit-password"; do
-            [ -f "$VALUE_FILE" ] || continue
-            bash scripts/ci/bootstrap-token.sh redact-value-file "$VALUE_FILE" \
-              "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
-              "$RUNNER_TEMP/first-admin-acceptance.log" \
-              "$RUNNER_TEMP/api-rate-a.log" "$RUNNER_TEMP/api-rate-b.log" \
-              "$RUNNER_TEMP/rate-limit-acceptance.log" || RC=1
-            bash scripts/ci/bootstrap-token.sh assert-absent-file "$VALUE_FILE" \
-              "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
-              "$RUNNER_TEMP/first-admin-acceptance.log" \
-              "$RUNNER_TEMP/api-rate-a.log" "$RUNNER_TEMP/api-rate-b.log" \
-              "$RUNNER_TEMP/rate-limit-acceptance.log" || RC=1
-          done
-          if [ "$RC" -ne 0 ]; then
-            echo "::error::上传前凭据扫描失败，不上传任何工件（关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）"
-            exit 1
-          fi
+          echo "scan_status=clean" >> "$GITHUB_OUTPUT"
           echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传真实双进程证据
@@ -724,8 +682,9 @@ jobs:
             ${{ runner.temp }}/rate-limit-acceptance.log
             ${{ runner.temp }}/api-rate-a.log
             ${{ runner.temp }}/api-rate-b.log
+            ${{ runner.temp }}/scan-multiprocess.json
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error
 
   # ══════════════════════════════════════════════════════════════════
   # 前端 + 模拟上游验收
@@ -880,6 +839,12 @@ jobs:
         working-directory: web/client-web
         run: npx playwright install --with-deps chromium
 
+      - name: 浏览器失败输出脱敏自检
+        working-directory: web/client-web
+        env:
+          PIM_QA_SAFE_OUTPUT_SELF_TEST: '1'
+        run: node scripts/qa-first-admin.mjs
+
       - name: 起 preview 并做冒烟检查
         run: |
           set -euo pipefail
@@ -969,33 +934,24 @@ jobs:
         id: scan
         if: always()
         env:
-          FORCE_UPLOAD_SCAN_FAILURE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_upload_scan_failure || 'false' }}
+          FORCE_SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_scan_mode || 'none' }}
         run: |
           echo "safe=false" >> "$GITHUB_OUTPUT"
+          echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
           set -euo pipefail
-          if [ "$FORCE_UPLOAD_SCAN_FAILURE" = "true" ]; then
-            echo "::error::failure-branch drill：强制凭据扫描失败，工件不得上传（关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）"
+          SCAN_RC=0
+          timeout 300 bash scripts/ci/scan-acceptance-artifacts.sh web || SCAN_RC=$?
+          echo "scan_rc=${SCAN_RC}" >> "$GITHUB_OUTPUT"
+          if [ "$SCAN_RC" -ne 0 ]; then
+            if [ "$SCAN_RC" -eq 1 ]; then
+              echo "scan_status=match" >> "$GITHUB_OUTPUT"
+            else
+              echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
+            fi
+            echo "::error::凭据扫描未通过（rc=${SCAN_RC}，关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）；不上传任何工件"
             exit 1
           fi
-          RC=0
-          # 即使 token 提取步骤失败，也要先遮蔽日志里的通用格式，避免上传未脱敏工件。
-          for FILE in "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/fake-ai.log" "$RUNNER_TEMP/preview.log"; do
-            [ -f "$FILE" ] || continue
-            bash scripts/ci/bootstrap-token.sh redact-line < "$FILE" > "$FILE.tmp"
-            mv "$FILE.tmp" "$FILE"
-          done
-          for VALUE_FILE in "$RUNNER_TEMP/bootstrap-token" \
-            "$RUNNER_TEMP/acceptance-password"; do
-            [ -f "$VALUE_FILE" ] || continue
-            bash scripts/ci/bootstrap-token.sh redact-value-file "$VALUE_FILE" \
-              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/fake-ai.log" "$RUNNER_TEMP/preview.log" || RC=1
-            bash scripts/ci/bootstrap-token.sh assert-absent-file "$VALUE_FILE" \
-              "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/fake-ai.log" "$RUNNER_TEMP/preview.log" || RC=1
-          done
-          if [ "$RC" -ne 0 ]; then
-            echo "::error::上传前凭据扫描失败，不上传任何工件（关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）"
-            exit 1
-          fi
+          echo "scan_status=clean" >> "$GITHUB_OUTPUT"
           echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传日志
@@ -1007,6 +963,7 @@ jobs:
             ${{ runner.temp }}/api.log
             ${{ runner.temp }}/fake-ai.log
             ${{ runner.temp }}/preview.log
+            ${{ runner.temp }}/scan-web.json
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error
 
