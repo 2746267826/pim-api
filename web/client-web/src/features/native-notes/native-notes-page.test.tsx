@@ -1966,7 +1966,12 @@ describe('NativeNotesPage', () => {
 
     page(`/native-notes?folder=${folderId}`)
     await screen.findByRole('heading', { name: '项目' })
-    await userEvent.click(await screen.findByRole('button', { name: /继续编辑/ }))
+    const draftRow = await waitFor(() => {
+      const row = document.querySelector(`[data-draft-note-id="${summary!.draft.binding.noteId}"]`)
+      expect(row).toBeTruthy()
+      return row as HTMLElement
+    })
+    await userEvent.click(within(draftRow).getByRole('button', { name: /继续编辑/ }))
     await waitFor(() => expect(testRouter.state.location.search).not.toContain(`folder=${folderId}`))
     expect(await screen.findByRole('heading', { name: '根目录' })).toBeTruthy()
     expect((await screen.findByLabelText('笔记标题') as HTMLInputElement).value).toBe('根目录草稿')
