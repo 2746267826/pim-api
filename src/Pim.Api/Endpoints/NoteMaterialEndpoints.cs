@@ -37,7 +37,8 @@ public static class NoteMaterialEndpoints
             Results.Ok(ApiResponse<NoteMaterialUploadDto>.Ok(await store.BeginAsync(UserId(user), request, ct))))
             .WithMetadata(new RequestSizeLimitAttribute(64L * 1024 * 1024))
             .Produces<ApiResponse<NoteMaterialUploadDto>>().Produces(401)
-            .Produces<ApiResponse<string>>(400).Produces<ApiResponse<string>>(409).Produces<ApiResponse<string>>(413);
+            .Produces<ApiResponse<string>>(400).Produces<ApiResponse<string>>(404)
+            .Produces<ApiResponse<string>>(409).Produces<ApiResponse<string>>(413);
         group.MapGet("/versions/{versionId:guid}", async (Guid versionId, NoteMaterialUploadStore store,
             ICurrentUserService user, CancellationToken ct) =>
             Results.Ok(ApiResponse<NoteMaterialVersionDto>.Ok(await store.GetAsync(UserId(user), versionId, ct))))

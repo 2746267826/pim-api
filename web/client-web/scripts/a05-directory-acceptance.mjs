@@ -234,7 +234,7 @@ async function materialIdentity(token, noteId) {
 }
 
 function browserContext(browser) {
-  return browser.newContext({ viewport: { width: 1440, height: 1100 } })
+  return browser.newContext({ viewport: { width: 1440, height: 1100 }, hasTouch: true })
 }
 
 async function openBrowserPage(browser, label) {
@@ -245,6 +245,7 @@ async function openBrowserPage(browser, label) {
   const page = await context.newPage()
   page.setDefaultTimeout(30_000)
   page.on('pageerror', (error) => console.error(`[${label}] pageerror: ${error.message}`))
+  page.on('dialog', (dialog) => void dialog.accept())
   return { context, page }
 }
 
@@ -268,9 +269,14 @@ async function screenshot(page, name) {
 
 async function createFolderViaUi(page, name) {
   await page.getByRole('button', { name: '新建文件夹', exact: true }).click()
-  await page.getByLabel('新建文件夹名称').fill(name)
-  await page.getByRole('button', { name: '创建文件夹', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.waitFor()
+  must('新建文件夹使用独立悬浮窗',
+    await dialog.getByRole('heading', { name: '新建文件夹', exact: true }).count() === 1)
+  await dialog.getByLabel('新建文件夹名称').fill(name)
+  await dialog.getByRole('button', { name: '创建文件夹', exact: true }).click()
   await page.getByText(`已新建文件夹“${name}”。`).waitFor()
+  await dialog.waitFor({ state: 'detached' })
 }
 
 async function enterFolder(page, name) {
@@ -297,29 +303,60 @@ async function openFolderById(page, folderId, expectedName) {
   await page.getByRole('heading', { name: expectedName, exact: true }).waitFor()
 }
 
-async function renameFolderViaUi(page, newName) {
-  if (await page.getByLabel('当前文件夹名称', { exact: true }).count() === 0) {
-    await page.getByRole('button', { name: '管理当前文件夹', exact: true }).click()
-  }
-  await page.getByLabel('当前文件夹名称', { exact: true }).fill(newName)
-  await page.getByRole('button', { name: '保存名称', exact: true }).click()
-  await page.getByText(`已将文件夹改名为“${newName}”。`).waitFor()
+async function openObjectMenuByRightClick(page, locator) {
+  await locator.click({ button: 'right' })
+  await page.getByRole('menu').waitFor()
 }
 
-async function moveFolderViaUi(page, targetLabel, folderName) {
-  if (await page.getByLabel('移动当前文件夹到', { exact: true }).count() === 0) {
-    await page.getByRole('button', { name: '管理当前文件夹', exact: true }).click()
-  }
-  await page.getByLabel('移动当前文件夹到', { exact: true }).selectOption({ label: targetLabel })
-  await page.getByRole('button', { name: '移动文件夹', exact: true }).click()
+async function openObjectMenuByKeyboard(page, locator) {
+  await locator.focus()
+  await page.keyboard.press('Shift+F10')
+  await page.getByRole('menu').waitFor()
+}
+
+async function longPressObject(page, locator) {
+  const box = await locator.boundingBox()
+  must('长按对象在真实 Chromium 中可定位', Boolean(box))
+  const client = await page.context().newCDPSession(page)
+  const x = box.x + box.width / 2
+  const y = box.y + box.height / 2
+  await client.send('Input.dispatchTouchEvent', {
+    type: 'touchStart',
+    touchPoints: [{ x, y }],
+  })
+  await page.waitForTimeout(700)
+  await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  await page.getByRole('menu').waitFor({ timeout: 5_000 })
+  await client.detach()
+}
+
+async function chooseObjectMenu(page, name) {
+  await page.getByRole('menu').getByRole('menuitem', { name, exact: true }).click()
+}
+
+async function moveFolderViaObjectMenu(page, folderName, targetLabel) {
+  await openObjectMenuByRightClick(page, page.getByRole('button', { name: folderName, exact: true }))
+  await chooseObjectMenu(page, '移动文件夹')
+  const dialog = page.getByRole('dialog')
+  await dialog.waitFor()
+  await dialog.getByLabel('移动文件夹到').selectOption({ label: targetLabel })
+  await dialog.getByRole('button', { name: '移动文件夹', exact: true }).click()
   await page.getByText(`已移动文件夹“${folderName}”，其子目录和笔记保持原身份。`).waitFor()
+  await dialog.waitFor({ state: 'detached' })
 }
 
 async function moveNoteViaUi(page, noteId, title, targetLabel) {
   const card = page.locator(`article[data-note-id="${noteId}"]`)
   await card.waitFor()
-  await card.getByLabel(`移动 ${title} 到文件夹`).selectOption({ label: targetLabel })
+  await openObjectMenuByRightClick(page, card)
+  await chooseObjectMenu(page, '移动笔记')
+  const dialog = page.getByRole('dialog')
+  await dialog.waitFor()
+  must('单篇移动使用独立悬浮窗', await dialog.getByText(title, { exact: false }).count() > 0)
+  await dialog.getByLabel('移动笔记到').selectOption({ label: targetLabel })
+  await dialog.getByRole('button', { name: '移动笔记', exact: true }).click()
   await page.getByText(/已移动笔记/).waitFor()
+  await dialog.waitFor({ state: 'detached' })
 }
 
 async function cardSnapshot(page, noteId) {
@@ -360,6 +397,11 @@ async function checkRootScope(page, token, folderIds, noteIds) {
 }
 
 async function runEdgeApiChecks(token) {
+  const swagger = await api('GET', '/swagger/v1/swagger.json')
+  const beginResponses = swagger.json?.paths?.['/api/v1/native-notes/versions']?.post?.responses ?? {}
+  check('Test Swagger 的上传入口声明 404 目录错误',
+    Boolean(beginResponses['404']), `swagger=${swagger.status}`)
+
   const duplicateName = `同层重名-${suffix}`
   const first = await api('POST', '/api/v1/native-notes/folders', {
     token, body: { name: `  ${duplicateName}  ` },
@@ -462,13 +504,45 @@ async function run() {
     await page.waitForURL((url) => !url.search.includes('subtree=0'))
     await page.locator(`article[data-note-id="${childNoteId}"]`).waitFor()
 
-    await renameFolderViaUi(page, '项目改名')
-    await page.getByRole('heading', { name: '项目改名', exact: true }).waitFor()
+    await page.getByRole('navigation', { name: '目录位置' })
+      .getByRole('button', { name: '笔记库', exact: true }).click()
+    await page.getByRole('heading', { name: '根目录', exact: true }).waitFor()
+
+    // Touch long-press is the confirmed mobile entry; the same object menu also
+    // opens from right-click and keyboard below.
+    await longPressObject(page, page.getByRole('button', { name: '项目', exact: true }))
+    check('长按目录打开对象管理菜单',
+      await page.getByRole('menu').getByRole('menuitem', { name: '文件夹改名', exact: true }).count() === 1)
+    await chooseObjectMenu(page, '文件夹改名')
+    const renameDialog = page.getByRole('dialog')
+    await renameDialog.waitFor()
+    await renameDialog.getByLabel('文件夹名称').fill('项目改名')
+    await renameDialog.getByRole('button', { name: '保存名称', exact: true }).click()
+    await page.getByText('已将文件夹改名为“项目改名”。').waitFor()
+    await renameDialog.waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: '项目改名', exact: true }).waitFor()
     const renamedProject = await resolveFolder(tokenA, '项目改名')
     check('目录改名后 folderId 不变', renamedProject.folderId === project.folderId)
-    await moveFolderViaUi(page, '归档', '项目改名')
-    await page.getByRole('navigation', { name: '目录位置' })
-      .getByRole('button', { name: '归档', exact: true }).waitFor()
+
+    await openObjectMenuByKeyboard(page, page.getByRole('button', { name: '项目改名', exact: true }))
+    check('Shift+F10 打开目录对象管理菜单',
+      await page.getByRole('menu').getByRole('menuitem', { name: '移动文件夹', exact: true }).count() === 1)
+    await page.keyboard.press('Escape')
+    await page.getByRole('menu').waitFor({ state: 'detached' })
+
+    await openObjectMenuByRightClick(page, page.getByRole('button', { name: '项目改名', exact: true }))
+    await chooseObjectMenu(page, '移动文件夹')
+    const cancelledMoveDialog = page.getByRole('dialog')
+    await cancelledMoveDialog.waitFor()
+    await cancelledMoveDialog.getByRole('button', { name: '取消', exact: true }).click()
+    await cancelledMoveDialog.waitFor({ state: 'detached' })
+    const afterCancel = await listFolders(tokenA)
+    check('取消移动保留原父级和文件夹身份',
+      afterCancel.find((folder) => folder.folderId === project.folderId)?.parentFolderId === null)
+
+    await moveFolderViaObjectMenu(page, '项目改名', '归档')
+    await enterFolder(page, '归档')
+    await page.getByRole('heading', { name: '归档', exact: true }).waitFor()
     const movedChildCard = await cardSnapshot(page, childNoteId)
     check('目录移动后子笔记路径更新',
       movedChildCard.actualPath === '实际位置：归档 / 项目改名 / 子目录',
@@ -523,6 +597,55 @@ async function run() {
       project: projectNoteId,
       child: childNoteId,
     })
+
+    // Regression for the reviewed root-draft bug: a draft created with no folder
+    // must stay root even when reopened while a named folder is current.
+    const rootDraftTitle = `根草稿跨目录-${suffix}`
+    const beginBodies = []
+    page.on('request', (request) => {
+      if (request.method() !== 'POST') return
+      try {
+        if (new URL(request.url()).pathname === '/api/v1/native-notes/versions') {
+          beginBodies.push(request.postDataJSON())
+        }
+      } catch { /* non-JSON request is not the begin call */ }
+    })
+    await page.getByRole('button', { name: /新建笔记/ }).first().click()
+    await page.getByRole('heading', { name: '新建笔记', exact: true }).waitFor()
+    await page.getByLabel('笔记标题').fill(rootDraftTitle)
+    await page.getByLabel('正文块 1').fill('根草稿在命名目录重开后仍应归根')
+    await page.waitForFunction((title) =>
+      Object.entries(localStorage).some(([key, value]) =>
+        key.includes('nativeNoteDraft') && String(value).includes(title)), rootDraftTitle)
+    await page.getByRole('button', { name: '归档', exact: true }).click()
+    await page.getByRole('heading', { name: '归档', exact: true }).waitFor()
+    const rootDraftCard = page.locator(`[data-draft-title="${rootDraftTitle}"]`)
+    await rootDraftCard.waitFor()
+    await rootDraftCard.getByRole('button', { name: '继续编辑', exact: true }).click()
+    await page.waitForURL((url) => !url.search.includes('folder='))
+    await page.getByRole('heading', { name: '根目录', exact: true }).waitFor()
+    check('命名目录重开根草稿后回到根目录',
+      !new URL(page.url()).searchParams.has('folder'))
+    check('根草稿重开后编辑器恢复原标题',
+      await page.getByLabel('笔记标题').inputValue() === rootDraftTitle)
+    await page.getByLabel('确认保存到当前服务器', { exact: true }).check()
+    await page.getByRole('button', { name: '保存笔记', exact: true }).first().click()
+    await page.waitForURL(/[?&]note=/, { timeout: 60_000 })
+    const savedRootDraftNoteId = new URL(page.url()).searchParams.get('note')
+    must('根草稿首次保存生成 noteId', Boolean(savedRootDraftNoteId))
+    check('根草稿首次保存请求已捕获', beginBodies.length === 1,
+      `begin=${beginBodies.length}`)
+    const savedRootDraftBody = beginBodies.at(-1) ?? {}
+    check('根草稿首次保存不发送命名目录归属',
+      savedRootDraftBody.folderId == null, `folderId=${savedRootDraftBody.folderId ?? 'undefined'}`)
+    const rootAfterDraft = await listDirectory(tokenA, null, false)
+    const savedRootDraft = rootAfterDraft.items.find((item) =>
+      item.noteId === savedRootDraftNoteId)
+    check('根草稿首次保存后实际归属根目录',
+      savedRootDraft?.folderId == null && savedRootDraft?.noteId === savedRootDraftNoteId,
+      `folder=${savedRootDraft?.folderId ?? 'missing'}`)
+    await page.locator(`article[data-note-id="${savedRootDraftNoteId}"]`).waitFor()
+    await screenshot(page, '07-root-draft-regression.png')
 
     const childIdentityAfter = await materialIdentity(tokenA, childNoteId)
     const repeatedComplete = await api(
@@ -600,6 +723,7 @@ async function run() {
         root: rootNoteId,
         project: projectNoteId,
         child: childNoteId,
+        rootDraft: savedRootDraftNoteId,
       },
       projectIdentityBefore,
       projectIdentityAfter,
@@ -609,6 +733,7 @@ async function run() {
       childCardBefore,
       childCardFinal,
       secondRead,
+      rootDraftBeginBody: savedRootDraftBody,
     }, null, 2))
   } finally {
     await browser.close()

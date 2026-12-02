@@ -128,6 +128,17 @@ public sealed class OpenApiContractShapeTests
         Assert.True(Document.Components.Headers.ContainsKey("Strict-Transport-Security"));
     }
 
+    [Fact]
+    public void BeginNoteMaterialUploadDocumentsFolderNotFound()
+    {
+        var operation = Document.Paths["/api/v1/native-notes/versions"].Operations[OperationType.Post];
+
+        Assert.True(operation.Responses.TryGetValue("404", out var response));
+        Assert.Equal(
+            "#/components/schemas/StringApiResponse",
+            response!.Content["application/json"].Schema.Reference?.ReferenceV3);
+    }
+
     [Theory]
     [InlineData("/health")]
     [InlineData("/api/version")]

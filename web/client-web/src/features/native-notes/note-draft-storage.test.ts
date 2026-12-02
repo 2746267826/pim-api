@@ -113,6 +113,47 @@ describe('原生笔记本机草稿存储', () => {
       .toEqual(['owner-a 的草稿'])
   })
 
+  it('根草稿显式写入 folderId:null，命名目录草稿保留目录身份', () => {
+    const root = saveNoteDraft(scope, { ...snapshot('根草稿'), folderId: null }, undefined, now)
+    expect(root.ok).toBe(true)
+    const rootRaw = getString(noteDraftStorageKey(scope)!)
+    expect(rootRaw).toBeTruthy()
+    expect(JSON.parse(rootRaw!)).toMatchObject({ folderId: null })
+    expect(loadNoteDraft(scope, now)).toMatchObject({
+      status: 'ok',
+      draft: { folderId: null },
+    })
+
+    const named = saveNoteDraft(scope, {
+      ...snapshot('目录草稿'),
+      folderId: 'folder-a',
+    }, 1, now)
+    expect(named.ok).toBe(true)
+    expect(loadNoteDraft(scope, now)).toMatchObject({
+      status: 'ok',
+      draft: { folderId: 'folder-a' },
+    })
+  })
+
+  it('旧草稿缺少 folderId 时按根归属恢复，不从当前目录补缺', () => {
+    const key = noteDraftStorageKey(scope)!
+    setString(key, JSON.stringify({
+      schemaVersion: 1,
+      binding: scope,
+      title: '旧根草稿',
+      blocks: [markdown],
+      baseVersionId: 'version-1',
+      updatedAt: now.toISOString(),
+      localRevision: 1,
+      localWriteId: 'legacy-without-folder',
+    }))
+
+    expect(loadNoteDraft(scope, now)).toMatchObject({
+      status: 'ok',
+      draft: { folderId: null },
+    })
+  })
+
   it('已保存附件从固定版本回填，缺失附件计数但从未保存的附件仍在本机草稿内', () => {
     const saved = saveNoteDraft(scope, snapshot('附件草稿', [markdown, newPhoto, savedPhoto]), undefined, now)
     expect(saved.ok).toBe(true)
