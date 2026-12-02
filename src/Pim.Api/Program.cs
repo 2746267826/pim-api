@@ -112,6 +112,9 @@ builder.Services.AddSwaggerGen(c =>
     // Native-note material download streams immutable source bytes with an integrity header.
     // Document the actual binary schema and headers so generated Windows clients can consume it.
     c.OperationFilter<Pim.Api.Infrastructure.OpenApi.NoteMaterialFileContentOperationFilter>();
+    // Native-note MCP packages are range-capable ZIP streams; 206/416 and integrity headers
+    // cannot be inferred from Results.File.
+    c.OperationFilter<Pim.Api.Infrastructure.OpenApi.NoteMcpPackageContentOperationFilter>();
     // Batch upload binds a real [FromForm] StartNoteAsrBatchForm; flatten its typed fields and
     // binary file into the multipart root rather than emitting one nested "form" part.
     c.OperationFilter<Pim.Api.Infrastructure.OpenApi.NoteAsrBatchFormOperationFilter>();
@@ -171,6 +174,7 @@ if (logBootstrapToken)
         "首次管理员 bootstrap token 将写入私有启动日志：{BootstrapLogPath}",
         bootstrapLogPath);
 }
+builder.Services.AddScoped<Pim.Api.Services.NoteMcpCapacityStatusService>();
 builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(options =>
 {
     // Raised only as a parser ceiling. Every endpoint keeps its own finite RequestSizeLimit,
@@ -234,6 +238,7 @@ builder.Services.AddSingleton<Pim.Infrastructure.Ai.Asr.Mimo.IMimoBatchClientFac
     Pim.Infrastructure.Ai.Asr.Mimo.MimoBatchClientFactory>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteDerivedService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingService>();
+builder.Services.AddScoped<Pim.Infrastructure.Notes.NativeNoteMcpService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingPreferencesService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingDispatchJob>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteAsrJob>();
@@ -574,6 +579,7 @@ app.MapNoteAsrReprocessEndpoints();
 app.MapNoteAsrRoutingEndpoints();
 app.MapNoteDerivedEndpoints();
 app.MapNoteProcessingEndpoints();
+app.MapNoteMcpEndpoints();
 app.MapClientShell();
 app.MapTileEndpoints();
 
