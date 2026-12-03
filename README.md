@@ -109,6 +109,19 @@ Web 构建、契约类型检查、镜像内容检查、启动健康检查和实�
 
 启动日志里会有一条 `日志级别生效：MinimumLevel=… （来源：…）；类别覆盖：…`，用来核对实际生效值。
 
+## 首次管理员 bootstrap token
+
+空库启动时的一次性首次管理员 token 只写入容器内私有文件
+`/data/pim/bootstrap/pim-api-bootstrap.jsonl`（目录 0700、文件 0600，位于持久卷 `pim_data`），
+不进入 `/data/pim/logs` 下的 Serilog 文件，也不由 `/api/v1/ops/logs` 读取。授权运维可在服务启动后读取：
+
+```bash
+docker exec pim-pim-1 cat /data/pim/bootstrap/pim-api-bootstrap.jsonl
+```
+
+token 24 小时有效、首次成功初始化即作废；库仍为空时重启会覆盖为新的 token，旧值立即失效。
+读取后不要把原值写入工单、PR、聊天记录或上传工件。
+
 ## 开发
 
 ```bash

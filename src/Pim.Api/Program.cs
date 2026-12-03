@@ -1,5 +1,6 @@
 using Hangfire;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.EntityFrameworkCore;
 using Pim.Api;
@@ -17,12 +18,15 @@ using Pim.Api.Tiles;
 using Pim.Core.Caching;
 using Pim.Core.Common;
 using Pim.Core.Today;
+using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Extensions;
 using Pim.Infrastructure.Metrics;
 using Pim.Infrastructure.Operations;
 using Pim.Module.Mcp.Services;
 using Prometheus;
 using Serilog;
+using System.Globalization;
+using System.Threading.RateLimiting;
 
 // --mcp-stdio: dedicated local-process MCP stdio server. Stdout carries ONLY the MCP
 // protocol, so console logs must go to stderr (serilog text writer sink) in that mode.
@@ -42,6 +46,9 @@ var fileSizeLimitBytes = LoggingConfig.ResolveFileSizeLimitBytes(
     Environment.GetEnvironmentVariable("PIM_LOG_FILE_SIZE_LIMIT_BYTES"));
 var rollOnFileSizeLimit = LoggingConfig.ResolveRollOnFileSizeLimit(
     Environment.GetEnvironmentVariable("PIM_LOG_ROLL_ON_FILE_SIZE_LIMIT"), fileSizeLimitBytes);
+var logDirectory = LoggingConfig.ResolveLogDirectory(
+    builder.Configuration["Logging:LogDir"]
+    ?? Environment.GetEnvironmentVariable(LoggingConfig.LogDirectoryEnvironmentVariable));
 
 // 日志级别不再硬编码：PIM_LOG_LEVEL > Logging:LogLevel:Default > Information（默认生产可用档），
 // EF 内务类别（ChangeTracking / Database.Command）默认抬到 Warning 且可配置覆盖。
@@ -51,7 +58,7 @@ var loggingLevels = LoggingConfig.ResolveLevels(builder.Configuration);
 Log.Logger = LoggingConfig.CreateLoggerConfiguration(
         loggingLevels,
         new LoggingConfig.LoggingSinkOptions(
-            LoggingConfig.DefaultLogFilePath,
+            LoggingConfig.ResolveLogFilePath(logDirectory),
             retainedFiles,
             fileSizeLimitBytes,
             rollOnFileSizeLimit,
@@ -128,6 +135,45 @@ builder.Services.AddHostedService<Pim.Infrastructure.Metrics.MetricsRefreshServi
 
 // Infrastructure
 builder.Services.AddPimInfrastructure(builder.Configuration);
+
+// Q01 / e377：一次性 bootstrap token 只写独立私有启动日志，不进入 OpsLogsService
+// 可读的 PIM_LOG_DIR 文件 sink。显式路径优先；未显式设置时只有生产环境使用默认路径，
+// 测试/开发环境默认关闭，避免测试宿主把凭据写到宿主机固定目录。
+var bootstrapLogPath = LoggingConfig.ResolveBootstrapLogFilePath(
+    Environment.GetEnvironmentVariable(LoggingConfig.BootstrapLogPathEnvironmentVariable),
+    useDefaultWhenUnset: builder.Environment.IsProduction());
+var logBootstrapToken = builder.Configuration.GetValue(
+    "Auth:Setup:LogBootstrapToken", true) && bootstrapLogPath is not null;
+if (logBootstrapToken)
+{
+    // 不能只比较路径字符串：符号链接、目录联接或绑定挂载都可能让两个不同写法
+    // 指向同一实际目录。真实路径解析 + 同目录探针任一失败都拒绝启动。
+    var isolation = BootstrapLogIsolation.Validate(bootstrapLogPath!, logDirectory);
+    if (!isolation.IsIsolated)
+    {
+        Log.Fatal(
+            "PIM_BOOTSTRAP_LOG_PATH 真实文件系统隔离校验失败（{Code}）：{Detail}；私有路径 {BootstrapLogPath}，OpsLogs 目录 {LogDirectory}",
+            isolation.Code,
+            isolation.Detail,
+            bootstrapLogPath,
+            logDirectory);
+        await Log.CloseAndFlushAsync();
+        return 1;
+    }
+    Log.Information(
+        "bootstrap 私有启动日志真实路径隔离校验通过：{RealBootstrapPath}",
+        isolation.RealBootstrapPath);
+}
+builder.Services.AddSingleton<IFirstAdminBootstrapStartupLog>(
+    logBootstrapToken
+        ? new FileFirstAdminBootstrapStartupLog(bootstrapLogPath!)
+        : NullFirstAdminBootstrapStartupLog.Instance);
+if (logBootstrapToken)
+{
+    Log.Information(
+        "首次管理员 bootstrap token 将写入私有启动日志：{BootstrapLogPath}",
+        bootstrapLogPath);
+}
 builder.Services.AddScoped<Pim.Api.Services.NoteMcpCapacityStatusService>();
 builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(options =>
 {
@@ -136,6 +182,33 @@ builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(optio
     options.MultipartBodyLengthLimit = 132L * 1024 * 1024;
 });
 builder.Services.AddPimAuth();
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy(SetupEndpoints.InitializeRateLimitPolicy, httpContext =>
+    {
+        var partitionKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(partitionKey, _ => new FixedWindowRateLimiterOptions
+        {
+            // 一次性 256-bit token 本身不可爆破；限流用于兜住错误配置/脚本重试。
+            PermitLimit = builder.Configuration.GetValue("Auth:Setup:RateLimit:PermitLimit", 10),
+            Window = TimeSpan.FromMinutes(builder.Configuration.GetValue("Auth:Setup:RateLimit:WindowMinutes", 15)),
+            QueueLimit = 0,
+            AutoReplenishment = true
+        });
+    });
+    options.OnRejected = async (context, ct) =>
+    {
+        context.HttpContext.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+        if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+        {
+            context.HttpContext.Response.Headers.RetryAfter =
+                ((int)retryAfter.TotalSeconds).ToString(CultureInfo.InvariantCulture);
+        }
+        await context.HttpContext.Response.WriteAsJsonAsync(
+            ApiResponse<string>.Error(42900, "请求过于频繁，请稍后再试"), ct);
+    };
+});
 builder.Services.AddOptions<Pim.Infrastructure.Notes.NoteMaterialUploadOptions>()
     .Bind(builder.Configuration.GetSection("NativeNotes"))
     .Validate(options => options.IsValid(), "NativeNotes storage configuration is invalid")
@@ -266,7 +339,9 @@ builder.Services.AddScoped<ITodaySectionProvider, PcActivityTodaySectionProvider
 builder.Services.AddScoped<ITodaySectionProvider, PcQualityTodaySectionProvider>();
 builder.Services.AddScoped<ITodaySectionProvider, OperationsHealthTodaySectionProvider>();
 builder.Services.AddScoped<ITodaySectionProvider, ClassificationSuggestionsTodaySectionProvider>();
-builder.Services.AddSingleton<OpsLogsService>();
+// OpsLogsService 即使被误配置为可枚举私有目录，也按真实路径排除私有启动日志；
+// 这是启动校验之外的同进程读取兜底。
+builder.Services.AddSingleton(_ => new OpsLogsService(logDirectory, bootstrapLogPath));
 builder.Services.AddSingleton<SqlAstValidator>();
 builder.Services.AddScoped<OpsDbService>();
 builder.Services.AddSingleton<OpsRateLimiter>();
@@ -342,6 +417,10 @@ app.UseMiddleware<OpsRateLimitMiddleware>();
 app.UseMiddleware<OpsKeyMiddleware>();
 app.UseMiddleware<McpScopedTokenMiddleware>();
 app.UseAuthorization();
+// Q01 / e377：关闭判断必须先于限流。库非空时即使同一限流分区配额耗尽，
+// POST /api/setup/initialize 也应返回 404，而不是 429。
+app.UseMiddleware<FirstAdminSetupMiddleware>();
+app.UseRateLimiter();
 try
 {
     app.UseHangfireDashboard("/hangfire", new DashboardOptions
@@ -426,6 +505,29 @@ catch (Exception ex)
     Log.Warning(ex, "Admin bootstrap failed; the API will start but admin-only endpoints may be unreachable.");
 }
 
+// Q01 / e377：空库首次管理员初始化的一次性 token。
+// 只在启动阶段写入私有启动日志，24 小时有效；库非空时不生成，重启且仍为空则轮换并使旧 token 失效。
+// 常规 Serilog / OpsLogs 文件 sink 只记录不含 token 的状态行。
+try
+{
+    using (var scope = app.Services.CreateScope())
+    {
+        var tokenStore = scope.ServiceProvider
+            .GetRequiredService<Pim.Infrastructure.Auth.IFirstAdminBootstrapTokenStore>();
+        var bootstrapToken = await tokenStore.RotateIfDatabaseEmptyAsync(CancellationToken.None);
+        if (bootstrapToken is not null && logBootstrapToken)
+        {
+            Log.Warning(
+                "首次管理员 bootstrap token 已生成并写入私有启动日志 {BootstrapLogPath}（24 小时有效；库仍为空时重启会重新生成，旧 token 立即作废）。",
+                bootstrapLogPath);
+        }
+    }
+}
+catch (Exception ex)
+{
+    Log.Error(ex, "首次管理员 bootstrap token 生成失败；空库将无法完成初始化。");
+}
+
 // Health check endpoint
 app.MapGet("/health", () => Results.Ok(new HealthResponse("healthy", DateTimeOffset.UtcNow)))
     .AllowAnonymous()
@@ -459,6 +561,7 @@ app.MapVersionEndpoints();
 // Auth endpoints (before modules so they're not auth-protected)
 app.MapAuthEndpoints();
 app.MapAdminEndpoints();
+app.MapSetupEndpoints();
 
 // Search endpoint (uses ISearchProvider from modules)
 app.MapSearchEndpoints();

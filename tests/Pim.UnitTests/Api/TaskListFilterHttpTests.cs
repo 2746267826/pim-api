@@ -27,11 +27,11 @@ public sealed class TaskListFilterHttpTests : IClassFixture<TaskListFilterHttpTe
         public async Task InitializeAsync()
         {
             Factory = AuthRegistrationTestHost.Create(
-                AuthRegistrationTestHost.NewDbName("task-list-filter"),
-                allowPublicRegistration: true);
+                AuthRegistrationTestHost.NewDbName("task-list-filter"));
 
-            var sessionA = await AuthRegistrationTestHost.RegisterOkAsync(Factory, "task-list-a");
-            var sessionB = await AuthRegistrationTestHost.RegisterOkAsync(Factory, "task-list-b");
+            // Q01 / e377：公开注册已移除；隔离落用户后走真实登录，保留 R04 的真实 HTTP 面。
+            var sessionA = await AuthRegistrationTestHost.SeedAndLoginAsync(Factory, "task-list-a");
+            var sessionB = await AuthRegistrationTestHost.SeedAndLoginAsync(Factory, "task-list-b");
             ClientA = AuthRegistrationTestHost.Authed(Factory, sessionA.AccessToken);
             ClientB = AuthRegistrationTestHost.Authed(Factory, sessionB.AccessToken);
 

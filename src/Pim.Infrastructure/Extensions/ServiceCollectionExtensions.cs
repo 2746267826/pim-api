@@ -152,6 +152,9 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ICurrentUserService, CurrentUserService>();
         services.AddScoped<IAdminUserService, AdminUserService>();
         services.AddScoped<IUserPasswordService, UserPasswordService>();
+        services.AddSingleton<IFirstAdminBootstrapStartupLog, NullFirstAdminBootstrapStartupLog>();
+        services.AddScoped<IFirstAdminBootstrapTokenStore, FirstAdminBootstrapTokenStore>();
+        services.AddScoped<IFirstAdminSetupService, FirstAdminSetupService>();
 
         // Storage：MinIO 随 P4 退役（文件与附件线均改走 OneDrive），不再注册
         services.AddSingleton(sp => new KopiaService(

@@ -25,9 +25,8 @@ public class OneDriveContentEndpointsE2ETests
     {
         var graph = new OneDriveFilesEndpointsE2ETests.E2EGraphClient();
         var factory = OneDriveFilesEndpointsE2ETests.CreateFactory(dbName, graph);
-        var anon = factory.CreateClient();
         var username = ("files-p2-" + Guid.NewGuid().ToString("N"))[..18];
-        var token = await OneDriveFilesEndpointsE2ETests.RegisterAndGetTokenAsync(anon, username);
+        var token = await OneDriveFilesEndpointsE2ETests.SeedAndLoginAsync(factory, username);
         var user = OneDriveFilesEndpointsE2ETests.Authed(factory, token);
 
         await user.PostAsJsonAsync("/api/v1/files/providers/onedrive", new { clientId = "cid-p2" });
@@ -278,9 +277,8 @@ public class OneDriveContentEndpointsE2ETests
     {
         var (factory, alice, providerId, _, _) = await CreateUserWithFileAsync($"p4-upload-iso-{Guid.NewGuid():N}");
         using var factoryLifetime = factory;
-        var anon = factory.CreateClient();
-        var bobToken = await OneDriveFilesEndpointsE2ETests.RegisterAndGetTokenAsync(
-            anon, ("p4-bob-" + Guid.NewGuid().ToString("N"))[..18]);
+        var bobToken = await OneDriveFilesEndpointsE2ETests.SeedAndLoginAsync(
+            factory, ("p4-bob-" + Guid.NewGuid().ToString("N"))[..18]);
         var bob = OneDriveFilesEndpointsE2ETests.Authed(factory, bobToken);
 
         using var form = new MultipartFormDataContent();
