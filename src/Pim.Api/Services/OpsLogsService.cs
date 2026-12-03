@@ -614,9 +614,13 @@ public sealed class OpsLogsService
             if (sw.Elapsed > MaxDuration) { truncated = true; break; }
         }
 
+        // 签发游标的长度必须覆盖 NextOffset：长度取样之后同一文件对象还可能
+        // 继续追加，读取循环会读到实际 EOF。若继续沿用取样时的旧长度，
+        // DecodeCursor 的 length < offset 校验会拒绝服务自己刚签发的游标。
+        var issuedLength = Math.Max(openedLength, nextOffset);
         return new QueryFileRead(
             true, result, truncated, nextOffset, bytes, hasPendingMatch,
-            identity.Identity, openedLength);
+            identity.Identity, issuedLength);
     }
 
     private readonly record struct QueryFileRead(
