@@ -216,6 +216,29 @@ interface RetryPageEntry {
   pageRequestId: string | null
 }
 
+interface RetryErrorEntry {
+  domain: SearchDomain
+  message: string
+  /** The page whose failed domain produced this retry error. */
+  page: number
+  /** The client request generation of that page when the retry started. */
+  pageRequestId: string | null
+  /** The result-set revision this retry error was quoted against. */
+  revision: string | null
+}
+
+function isRetryErrorCurrent(
+  error: RetryErrorEntry,
+  pages: readonly GlobalSearchResult[],
+  latestRevision: string | null,
+): boolean {
+  if (error.pageRequestId === null) return false
+  const page = pages.find((loaded) => loaded.page === error.page)
+  if (!page || page.clientPageRequestId !== error.pageRequestId) return false
+  const pageRevision = page.resultSetRevision ?? latestRevision
+  return latestRevision === error.revision && pageRevision === error.revision
+}
+
 function itemIdentity(item: SearchResult): string {
   return `${item.id}|${item.eventOccurrence?.recurrenceId ?? ''}`
 }
@@ -573,10 +596,7 @@ export function GlobalSearchPage() {
     typeof navigator !== 'undefined' && navigator.onLine === false)
   const [retryDomain, setRetryDomain] = useState<SearchDomain | null>(null)
   const [retryPages, setRetryPages] = useState<Record<string, RetryPageEntry>>({})
-  const [retryError, setRetryError] = useState<{
-    domain: SearchDomain
-    message: string
-  } | null>(null)
+  const [retryError, setRetryError] = useState<RetryErrorEntry | null>(null)
   const [manualSnapshotConflict, setManualSnapshotConflict] = useState<{
     message: string
     code: string | null
@@ -656,6 +676,15 @@ export function GlobalSearchPage() {
   const offlineMode = offline || Boolean(offlineMeta)
   const latestResultRevision = pages.reduce<string | null>((current, page) =>
     page.resultSetRevision ?? current, null)
+  const visibleRetryError = useMemo(
+    () => retryError && isRetryErrorCurrent(retryError, pages, latestResultRevision)
+      ? retryError
+      : null,
+    [latestResultRevision, pages, retryError],
+  )
+  useEffect(() => {
+    if (retryError && !visibleRetryError) setRetryError(null)
+  }, [retryError, visibleRetryError])
   const activeRetryPages = useMemo(() => {
     if (!latestResultRevision) return retryPages
     return Object.fromEntries(Object.entries(retryPages).filter(([, entry]) =>
@@ -771,8 +800,12 @@ export function GlobalSearchPage() {
     setRetryDomain(domain)
     setRetryError(null)
     const retryRevision = revisionBeforePage(pages, retryPage)
-    const retryPageRequestId = pages.find((loaded) => loaded.page === retryPage)
-      ?.clientPageRequestId ?? null
+    const retryPageSnapshot = pages.find((loaded) => loaded.page === retryPage)
+    const retryPageRequestId = retryPageSnapshot?.clientPageRequestId ?? null
+    // A failed page normally has no revision of its own, so bind the retry error
+    // to the revision its window quoted; if the page does carry one, that page
+    // revision is the identity a later poll would replace.
+    const retryPageRevision = retryPageSnapshot?.resultSetRevision ?? retryRevision
     const retryQueryKey = searchKeys.global(
       identity.ownerId,
       identity.serverBinding,
@@ -790,7 +823,7 @@ export function GlobalSearchPage() {
         page: livePage,
         revision: liveRevision,
         current: livePage !== undefined &&
-          liveRevision === retryRevision &&
+          liveRevision === retryPageRevision &&
           (retryPageRequestId === null ||
             livePage.clientPageRequestId === retryPageRequestId),
       }
@@ -820,9 +853,13 @@ export function GlobalSearchPage() {
           })
           return
         }
+        if (retryPageRequestId === null || !readLiveRetryState().current) return
         setRetryError({
           domain,
           message: `${group.failure.message}（${group.failure.code}，${group.failure.correlationId}）`,
+          page: retryPage,
+          pageRequestId: retryPageRequestId,
+          revision: retryPageRevision,
         })
         return
       }
@@ -896,12 +933,16 @@ export function GlobalSearchPage() {
         })
         return
       }
+      if (retryPageRequestId === null || !readLiveRetryState().current) return
       setRetryError({
         domain,
         message: [
           detail.code ? `${detail.message}（${detail.code}）` : detail.message,
           detail.correlationId ? `关联编号 ${detail.correlationId}` : null,
         ].filter(Boolean).join(' · '),
+        page: retryPage,
+        pageRequestId: retryPageRequestId,
+        revision: retryPageRevision,
       })
     } finally {
       if (retryAbort.current === controller) retryAbort.current = null
@@ -1298,7 +1339,9 @@ export function GlobalSearchPage() {
                 group={group}
                 context={resultContext}
                 retryBusy={retryDomain === group.domain}
-                retryError={retryError?.domain === group.domain ? retryError.message : null}
+                retryError={visibleRetryError?.domain === group.domain
+                  ? visibleRetryError.message
+                  : null}
                 retryBlocked={Boolean(visibleSnapshotConflict)}
                 returnedAnchor={returnedAnchor}
                 onActivateResult={(item) => {
@@ -1336,7 +1379,9 @@ export function GlobalSearchPage() {
                 group={group}
                 context={resultContext}
                 retryBusy={retryDomain === group.domain}
-                retryError={retryError?.domain === group.domain ? retryError.message : null}
+                retryError={visibleRetryError?.domain === group.domain
+                  ? visibleRetryError.message
+                  : null}
                 retryBlocked={Boolean(visibleSnapshotConflict)}
                 returnedAnchor={returnedAnchor}
                 onActivateResult={(item) => {
