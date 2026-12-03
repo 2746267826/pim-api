@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       force_scan_mode:
-        description: 'Drill: none | unsafe | scanner-error | mixed | a05-unsafe (a05-unsafe also forces the three group scans unsafe)'
+        description: 'Drill: none | unsafe | scanner-error | mixed | a05-unsafe | a05-only-unsafe (a05-unsafe also forces the three group scans unsafe; a05-only-unsafe keeps group scans clean and fails only the A05 scan)'
         required: false
         default: 'none'
         type: choice
@@ -27,6 +27,7 @@ on:
           - scanner-error
           - mixed
           - a05-unsafe
+          - a05-only-unsafe
 
 permissions:
   contents: read
@@ -326,6 +327,10 @@ jobs:
           set -euo pipefail
           if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ]; then
             FORCE_SCAN_MODE=unsafe
+            export FORCE_SCAN_MODE
+          fi
+          if [ "$FORCE_SCAN_MODE" = "a05-only-unsafe" ]; then
+            FORCE_SCAN_MODE=none
             export FORCE_SCAN_MODE
           fi
           SCAN_RC=0
@@ -665,6 +670,10 @@ jobs:
           set -euo pipefail
           if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ]; then
             FORCE_SCAN_MODE=unsafe
+            export FORCE_SCAN_MODE
+          fi
+          if [ "$FORCE_SCAN_MODE" = "a05-only-unsafe" ]; then
+            FORCE_SCAN_MODE=none
             export FORCE_SCAN_MODE
           fi
           SCAN_RC=0
@@ -1064,6 +1073,10 @@ jobs:
             FORCE_SCAN_MODE=unsafe
             export FORCE_SCAN_MODE
           fi
+          if [ "$FORCE_SCAN_MODE" = "a05-only-unsafe" ]; then
+            FORCE_SCAN_MODE=none
+            export FORCE_SCAN_MODE
+          fi
           SCAN_RC=0
           timeout 300 bash scripts/ci/scan-acceptance-artifacts.sh web || SCAN_RC=$?
           echo "scan_rc=${SCAN_RC}" >> "$GITHUB_OUTPUT"
@@ -1089,7 +1102,7 @@ jobs:
           echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
           set -euo pipefail
           FORCE_SCAN_MODE="$REQUESTED_SCAN_MODE"
-          if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ]; then
+          if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ] || [ "$FORCE_SCAN_MODE" = "a05-only-unsafe" ]; then
             FORCE_SCAN_MODE=none
             export FORCE_A05_SCAN_MODE=unsafe
           else

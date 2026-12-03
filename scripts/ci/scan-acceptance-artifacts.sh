@@ -21,6 +21,11 @@ repo_root="$(cd "$script_dir/../.." && pwd)"
 runner_temp="${RUNNER_TEMP:-/tmp}"
 force_mode="${FORCE_SCAN_MODE:-none}"
 force_a05_mode="${FORCE_A05_SCAN_MODE:-none}"
+# a05-only-unsafe 只允许作用在 A05 专用扫描：普通组收到该模式时必须保持
+# 真实扫描结果，不能反向强制普通扫描失败。
+if [ "$force_mode" = "a05-only-unsafe" ]; then
+  force_mode=none
+fi
 correlation="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-${GITHUB_JOB:-local}"
 scan_timeout="${CREDENTIAL_SCAN_TIMEOUT_SECONDS:-300}"
 

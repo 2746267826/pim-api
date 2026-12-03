@@ -152,6 +152,29 @@ if [ "$a05_only_rc" -ne 1 ] \
 fi
 echo "status=ok group=a05 mode=only-unsafe rc=${a05_only_rc}"
 
+# a05-only-unsafe 只作用于 A05 专用扫描：三个普通组必须保持 clean，
+# 不能靠强制普通扫描失败来伪造 A05 门禁证据。
+for group in api multiprocess web; do
+  only_group_dir="$root/$group-a05-only-unsafe"
+  cp -a "$root/$group-clean" "$only_group_dir"
+  only_group_out="$only_group_dir/helper.out"
+  only_group_rc=0
+  env \
+    RUNNER_TEMP="$only_group_dir" \
+    FORCE_SCAN_MODE=a05-only-unsafe \
+    GITHUB_RUN_ID=selftest \
+    GITHUB_RUN_ATTEMPT=1 \
+    GITHUB_JOB="scan-$group-a05-only-unsafe" \
+    bash "$repo_root/scripts/ci/scan-acceptance-artifacts.sh" "$group" \
+    > "$only_group_out" 2>&1 || only_group_rc=$?
+  if [ "$only_group_rc" -ne 0 ] \
+    || ! grep -Fq "status=clean group=$group" "$only_group_out"; then
+    echo "::error::scan-gates ${group}/a05-only-unsafe: rc=${only_group_rc} expected=0 clean"
+    exit 1
+  fi
+  echo "status=ok group=${group} mode=a05-only-unsafe-clean rc=${only_group_rc}"
+done
+
 timeout_dir="$root/api-timeout"
 cp -a "$root/api-clean" "$timeout_dir"
 timeout_out="$timeout_dir/helper.out"

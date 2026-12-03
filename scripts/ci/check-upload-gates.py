@@ -127,6 +127,10 @@ def validate(text: str) -> list[str]:
             errors.append("A05 专用扫描步骤未接线 FORCE_A05_SCAN_MODE")
         if "a05-unsafe" not in a05_step:
             errors.append("A05 专用扫描步骤未处理 a05-unsafe 演练模式")
+        if "a05-only-unsafe" not in a05_step:
+            errors.append("A05 专用扫描步骤未处理 a05-only-unsafe 演练模式")
+        if "FORCE_SCAN_MODE=none" not in a05_step:
+            errors.append("A05 专用扫描步骤未把普通扫描保持为 none")
 
     group_scans = [(index, step) for index, step in scans if SCAN_ID_RE.search(step)]
     if len(group_scans) != 3:
@@ -134,6 +138,10 @@ def validate(text: str) -> list[str]:
     for index, step in group_scans:
         if "a05-unsafe" not in step:
             errors.append(f"组扫描步骤 #{index} 未把 a05-unsafe 映射为强制失败")
+        if 'if [ "$FORCE_SCAN_MODE" = "a05-only-unsafe" ]; then' not in step:
+            errors.append(f"组扫描步骤 #{index} 未处理 a05-only-unsafe 归一")
+        elif "FORCE_SCAN_MODE=none" not in step:
+            errors.append(f"组扫描步骤 #{index} 的 a05-only-unsafe 未归一为 none")
 
     for upload_index, name, step in uploads:
         is_web = "name: web-acceptance-" in step
@@ -166,6 +174,8 @@ def validate(text: str) -> list[str]:
         errors.append("force_scan_mode 缺少 mixed 演练选项")
     if not re.search(r"(?m)^          - a05-unsafe$", text):
         errors.append("force_scan_mode 缺少 a05-unsafe 演练选项")
+    if not re.search(r"(?m)^          - a05-only-unsafe$", text):
+        errors.append("force_scan_mode 缺少 a05-only-unsafe 演练选项")
     if 'bad "模拟上游响应异常（固定分类，不回显正文）"' not in text:
         errors.append("冒烟失败未使用固定分类文案")
     if 'bad "构建产物不可访问（http_status=$HTTP_STATUS）"' not in text:
@@ -174,7 +184,7 @@ def validate(text: str) -> list[str]:
     return errors
 
 
-def self_test(text: str) -> list[str]:
+def self_test(text: str) -> tuple[list[str], int]:
     errors: list[str] = []
     if validate(text):
         errors.append("基线工作流本身未通过检查")
@@ -268,13 +278,34 @@ def self_test(text: str) -> list[str]:
             "missing a05-unsafe option",
             text.replace("          - a05-unsafe\n", ""),
         ),
+        (
+            "missing a05-only-unsafe option",
+            text.replace("          - a05-only-unsafe\n", ""),
+        ),
+        (
+            "group scans force a05-only-unsafe unsafe",
+            text.replace(
+                'if [ "$FORCE_SCAN_MODE" = "a05-only-unsafe" ]; then\n'
+                '            FORCE_SCAN_MODE=none',
+                'if [ "$FORCE_SCAN_MODE" = "a05-only-unsafe" ]; then\n'
+                '            FORCE_SCAN_MODE=unsafe',
+                1),
+        ),
+        (
+            "a05 scan ignores a05-only-unsafe",
+            text.replace(
+                'if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ] || '
+                '[ "$FORCE_SCAN_MODE" = "a05-only-unsafe" ]; then',
+                'if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ]; then',
+                1),
+        ),
     ]
     for label, mutated in mutations:
         if mutated == text:
             errors.append(f"自测变异「{label}」未生效（检查锚点）")
         elif not validate(mutated):
             errors.append(f"自测变异「{label}」未被检出")
-    return errors
+    return errors, len(mutations)
 
 
 def main(argv: list[str]) -> int:
@@ -290,8 +321,10 @@ def main(argv: list[str]) -> int:
     path = Path(args[0])
     text = path.read_text(encoding="utf-8")
     errors = validate(text)
+    mutation_count = 0
     if selftest:
-        errors.extend(self_test(text))
+        mutation_errors, mutation_count = self_test(text)
+        errors.extend(mutation_errors)
 
     if errors:
         for error in errors:
@@ -300,7 +333,7 @@ def main(argv: list[str]) -> int:
 
     print(f"✅ 上传门禁静态检查通过：{path}（4 个扫描步骤、3 个硬门禁上传、A05 独立门禁、诊断无完整日志行）")
     if selftest:
-        print("✅ 检查器自测通过：16 个变异均被检出")
+        print(f"✅ 检查器自测通过：{mutation_count} 个变异均被检出")
     return 0
 
 
