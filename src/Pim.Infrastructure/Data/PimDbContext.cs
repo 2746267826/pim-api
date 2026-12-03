@@ -56,6 +56,7 @@ public class PimDbContext : DbContext
     }
 
     public DbSet<UserEntity> Users => Set<UserEntity>();
+    public DbSet<FirstAdminBootstrapTokenEntity> FirstAdminBootstrapTokens => Set<FirstAdminBootstrapTokenEntity>();
     public DbSet<RefreshTokenEntity> RefreshTokens => Set<RefreshTokenEntity>();
     public DbSet<LoginAttemptEntity> LoginAttempts => Set<LoginAttemptEntity>();
     public DbSet<AuditLogEntity> AuditLogs => Set<AuditLogEntity>();
@@ -124,6 +125,11 @@ public class PimDbContext : DbContext
             e.HasIndex(u => u.Username).IsUnique();
             e.HasIndex(u => u.Email).IsUnique();
             e.HasQueryFilter(u => u.DeletedAt == null);
+        });
+
+        modelBuilder.Entity<FirstAdminBootstrapTokenEntity>(e =>
+        {
+            e.Property(t => t.Id).ValueGeneratedNever();
         });
 
         modelBuilder.Entity<RefreshTokenEntity>(e =>

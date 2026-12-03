@@ -1,4 +1,13 @@
-import { apiGet, apiPost, apiPutBinary, fetchBlob, fetchBoundedDownload, MAX_BOUNDED_DOWNLOAD_BYTES } from '@/api/client'
+import {
+  apiGet,
+  apiPatch,
+  apiPost,
+  apiPut,
+  apiPutBinary,
+  fetchBlob,
+  fetchBoundedDownload,
+  MAX_BOUNDED_DOWNLOAD_BYTES,
+} from '@/api/client'
 import type { components, paths } from '@/api/generated'
 import type { NoteMaterialUpload, NoteMaterialVersion } from './material-model'
 
@@ -6,6 +15,10 @@ export type NativeNoteSummary = components['schemas']['NativeNoteSummaryDto']
 // 契约已导出可空 nextCursor：新服务端显式返回 null 结束本轮，
 // 旧服务端完全没有该字段，客户端据此区分「末页」与「尚未部署游标」。
 export type NativeNotePage = components['schemas']['NativeNotePageDto']
+export type NativeNoteDirectoryPage = components['schemas']['NativeNoteDirectoryPageDto']
+export type NativeNoteDirectoryItem = components['schemas']['NativeNoteDirectoryItemDto']
+export type NativeNoteFolder = components['schemas']['NativeNoteFolderDto']
+export type NativeNoteFolderAssignment = components['schemas']['NativeNoteFolderAssignmentDto']
 export type NativeNoteVersion = components['schemas']['NoteMaterialVersionDto']
 export type NativeNoteUpload = components['schemas']['NoteMaterialUploadDto']
 export type NoteProcessingStatus = components['schemas']['NoteProcessingStatusDto']
@@ -58,6 +71,72 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
       return scoped(signal, (options) =>
         apiGet<NativeNotePage>(`/api/v1/native-notes?${params.toString()}`, options))
     },
+
+    directory: (
+      folderId: string | null,
+      includeDescendants: boolean,
+      offset: number,
+      limit = 50,
+      order: 'recent_edited' | 'recent_created' = 'recent_edited',
+      cursor: string | null = null,
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) => {
+      const query = new URLSearchParams({
+        includeDescendants: String(includeDescendants),
+        offset: String(offset),
+        limit: String(limit),
+        sort: order,
+      })
+      if (folderId) query.set('folderId', folderId)
+      if (cursor) query.set('cursor', cursor)
+      return apiGet<NativeNoteDirectoryPage>(
+        `/api/v1/native-notes/directory?${query.toString()}`,
+        options,
+      )
+    }),
+
+    folders: (signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiGet<NativeNoteFolder[]>('/api/v1/native-notes/folders', options)),
+
+    createFolder: (
+      body: components['schemas']['CreateNativeNoteFolderRequest'],
+      signal?: AbortSignal,
+    ) =>
+      scoped(signal, (options) =>
+        apiPost<NativeNoteFolder>('/api/v1/native-notes/folders', body, options)),
+
+    renameFolder: (
+      folderId: string,
+      body: components['schemas']['RenameNativeNoteFolderRequest'],
+      signal?: AbortSignal,
+    ) =>
+      scoped(signal, (options) =>
+        apiPatch<NativeNoteFolder>(
+          `/api/v1/native-notes/folders/${encodeURIComponent(folderId)}`,
+          body,
+          options,
+        )),
+
+    moveFolder: (
+      folderId: string,
+      parentFolderId: string | null,
+      signal?: AbortSignal,
+    ) =>
+      scoped(signal, (options) =>
+        apiPost<NativeNoteFolder>(
+          `/api/v1/native-notes/folders/${encodeURIComponent(folderId)}/move`,
+          { parentFolderId },
+          options,
+        )),
+
+    moveNote: (noteId: string, folderId: string | null, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiPut<NativeNoteFolderAssignment>(
+          `/api/v1/native-notes/${encodeURIComponent(noteId)}/folder`,
+          { folderId },
+          options,
+        )),
 
     current: (noteId: string, signal?: AbortSignal) =>
       scoped(signal, (options) =>

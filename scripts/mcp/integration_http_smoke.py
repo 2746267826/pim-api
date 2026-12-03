@@ -19,8 +19,21 @@ except ImportError:  # mcp>=2 环境不带 httpx；httpx2 为兼容后继
     import httpx2 as httpx  # type: ignore
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ci"))
+
+from acceptance_output import check as safe_check, transport_error
 
 MOCK = {}
+
+
+class SmokeFailure(Exception):
+    """验收失败只保留固定类别，不携带上游响应或异常正文。"""
+
+
+def require(ok: bool, name: str, **fields) -> None:
+    if not safe_check(name, ok, **fields):
+        raise SmokeFailure(name)
 
 # Configure transport BEFORE importing the module so FastMCP is constructed with the right port.
 MOCK_PORT = 18777
@@ -103,7 +116,7 @@ async def _run_http_smoke():
     import uvicorn
     import pim_mcp_server as s
 
-    assert s._MCP_TRANSPORT == "http", s._MCP_TRANSPORT
+    require(s._MCP_TRANSPORT == "http", "MCP HTTP transport configured")
     s._wrap_tools_for_http()
     starlette_app = s._build_http_app()
     server = uvicorn.Server(uvicorn.Config(starlette_app, host="127.0.0.1", port=MCP_PORT, log_level="error"))
@@ -143,16 +156,19 @@ async def _run_http_smoke():
                 names = {t.name for t in tools.tools}
                 # WO-PC-BACKEND-20261001 REQ-6（#379）：get_pc_aw_heatmap 随遗留端点下线，149 → 148；
                 # J05：移除 get_ai_status（GET /ai/status），148 → 147。
-                assert len(names) == 147, f"expected 147 tools, got {len(names)}"
+                require(len(names) == 147, "MCP HTTP tool count", count=len(names))
                 print(f"tools listed: {len(names)}")
 
                 denied = await session.call_tool("create_task", {"title": "blocked"})
-                print("denied result:", denied.content[0].text[:120])
-                assert "permission denied" in denied.content[0].text
+                denied_text = denied.content[0].text
+                require("permission denied" in denied_text,
+                        "MCP 403 permission denied", error="upstream-response-invalid")
 
                 ok = await session.call_tool("create_task", {"title": "hello from mcp"})
-                print("ok result:", ok.content[0].text[:300])
-                assert "hello from mcp" in ok.content[0].text
+                ok_text = ok.content[0].text
+                require("hello from mcp" in ok_text,
+                        "MCP create_task response readable",
+                        error="upstream-response-invalid")
                 print("SMOKE PASSED")
 
     await asyncio.wait_for(run_client(), timeout=30)
@@ -175,7 +191,8 @@ async def _run_stdio_smoke():
                 await session.initialize()
                 tools = await session.list_tools()
                 # WO-PC-BACKEND-20261001 REQ-6（#379）+ J05：同上，stdio 侧 149 → 148 → 147。
-                assert len(tools.tools) == 147, f"expected 147 stdio tools, got {len(tools.tools)}"
+                require(len(tools.tools) == 147, "MCP stdio tool count",
+                        count=len(tools.tools))
                 print(f"stdio tools listed: {len(tools.tools)}")
 
     await asyncio.wait_for(run_stdio(), timeout=30)
@@ -183,4 +200,11 @@ async def _run_stdio_smoke():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except SmokeFailure:
+        print("::error::mcp-smoke status=fail error=assertion")
+        raise SystemExit(1)
+    except Exception as exc:
+        print(f"::error::mcp-smoke status=fail {transport_error(exc)}")
+        raise SystemExit(1)

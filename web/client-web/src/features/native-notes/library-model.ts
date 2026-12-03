@@ -1,5 +1,6 @@
 import type { components } from '@/api/generated'
 import type { NoteLibrarySource } from './api'
+import type { NoteFolderPathSegment } from './folder-model'
 
 export interface NoteLibraryEntry {
   noteId: string
@@ -8,6 +9,8 @@ export interface NoteLibraryEntry {
   hasConflict: boolean
   createdAt: string | null
   lastModifiedAt: string | null
+  folderId: string | null
+  folderPath: NoteFolderPathSegment[]
   audio: NoteLibraryAudio
   processing: NoteLibraryProcessing
 }
@@ -44,9 +47,29 @@ export function groupNoteLibrary(items: NoteLibrarySource[]): NoteLibraryEntry[]
     hasConflict: item.hasConflict,
     createdAt: validTimestamp(item.createdAt),
     lastModifiedAt: validTimestamp(item.lastModifiedAt),
+    folderId: folderId(item),
+    folderPath: folderPath(item),
     audio: mapAudio(item.audio),
     processing: mapProcessing(item.processing),
   }) satisfies NoteLibraryEntry)
+}
+
+function folderId(item: NoteLibrarySource): string | null {
+  const value = (item as { folderId?: unknown }).folderId
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+function folderPath(item: NoteLibrarySource): NoteFolderPathSegment[] {
+  const value = (item as { folderPath?: unknown }).folderPath
+  if (!Array.isArray(value)) return []
+  return value.flatMap((segment) => {
+    if (!segment || typeof segment !== 'object') return []
+    const candidate = segment as { folderId?: unknown; name?: unknown }
+    return typeof candidate.folderId === 'string' && candidate.folderId.length > 0 &&
+      typeof candidate.name === 'string' && candidate.name.length > 0
+      ? [{ folderId: candidate.folderId, name: candidate.name }]
+      : []
+  })
 }
 
 export type NoteLibraryOrder = 'modified' | 'created'

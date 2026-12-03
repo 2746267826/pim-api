@@ -582,7 +582,7 @@ async function newContext(token, faults = {}) {
   }, { access: token })
   const list = faults.list
   if (list) {
-    await context.route((url) => url.pathname === '/api/v1/native-notes', async (route) => {
+    await context.route((url) => url.pathname === '/api/v1/native-notes/directory', async (route) => {
       const request = route.request()
       const url = new URL(request.url())
       if (request.method() === 'GET' && url.searchParams.get('cursor') === list.failedCursor) {
@@ -599,12 +599,13 @@ async function newContext(token, faults = {}) {
   }
   context.on('request', (request) => {
     const url = new URL(request.url())
-    if (request.method() === 'GET' && url.pathname === '/api/v1/native-notes') {
+    if (request.method() === 'GET' && url.pathname === '/api/v1/native-notes/directory') {
       const read = {
         offset: Number(url.searchParams.get('offset') ?? '0'),
         limit: Number(url.searchParams.get('limit') ?? '0'),
         sort: url.searchParams.get('sort'),
         cursor: url.searchParams.get('cursor'),
+        folderId: url.searchParams.get('folderId'),
         at: new Date().toISOString(),
       }
       report.listReads.push(read)
@@ -614,7 +615,7 @@ async function newContext(token, faults = {}) {
   // 记录每个列表响应中服务端实际返回的 noteId 顺序，供页面行序逐条对照。
   context.on('response', async (response) => {
     const url = new URL(response.url())
-    if (response.request().method() !== 'GET' || url.pathname !== '/api/v1/native-notes'
+    if (response.request().method() !== 'GET' || url.pathname !== '/api/v1/native-notes/directory'
       || response.status() !== 200) return
     try {
       const page1 = dataOf(await response.json())
@@ -728,7 +729,7 @@ async function newContext(token, faults = {}) {
     }
     const networkError = /^Failed to load resource: the server responded with a status of (409|503)\b/.exec(message.text())
     const url = message.location().url
-    if (list && networkError && url.startsWith(`${base}/api/v1/native-notes?`)) {
+    if (list && networkError && url.startsWith(`${base}/api/v1/native-notes/directory?`)) {
       list.consoleFailures.push({ url, status: Number(networkError[1]), text: message.text() })
       return
     }

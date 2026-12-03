@@ -68,6 +68,7 @@ export interface NoteEditorSeed {
   noteId: string
   title: string
   body: string
+  folderId?: string | null
   blocks?: MaterialDraftBlock[]
   legacyNotice?: string
 }
@@ -139,6 +140,7 @@ interface LoadedEditorProps {
   /** 同一笔记、同一搜索目标此前已核实的正文块身份，跨当前版本重挂保留。 */
   rememberedTargetBlockId?: string | null
   onTargetBlockResolved?: (blockId: string) => void
+  folderId?: string | null
 }
 
 interface AcceptedEditorLoad {
@@ -306,6 +308,7 @@ export function NoteEditorPane({
       noteId={seed.noteId}
       title={seed.title}
       blocks={seed.blocks ?? [{ id: createMaterialId(), kind: 'markdown', text: seed.body }]}
+      folderId={seed.folderId ?? null}
       revision={0}
       noteCreatedAtMillis={Date.now()}
       baseVersionId={null}
@@ -549,6 +552,7 @@ function LoadedEditor({
   initialDraftGate = { kind: 'none' },
   rememberedTargetBlockId = null,
   onTargetBlockResolved,
+  folderId,
 }: LoadedEditorProps) {
   const initialRestoredDraft = initialDraftGate.kind === 'restored' ? initialDraftGate.draft : null
   const [title, setTitle] = useState(initialTitle)
@@ -575,7 +579,12 @@ function LoadedEditor({
   const inkSessionIdRef = useRef<string | null>(null)
   const uploadSessionRef = useRef<EditorUploadSession | null>(null)
   const draftRevisionRef = useRef(initialRestoredDraft?.localRevision ?? 0)
-  const draftSnapshotRef = useRef<NoteDraftSnapshot>({ title: initialTitle, blocks: initialBlocks, baseVersionId })
+  const draftSnapshotRef = useRef<NoteDraftSnapshot>({
+    title: initialTitle,
+    blocks: initialBlocks,
+    baseVersionId,
+    folderId: folderId ?? null,
+  })
   const draftDirtyRef = useRef(Boolean(initialRestoredDraft))
   const draftGateRef = useRef<DraftGate>(initialDraftGate)
   const draftWritesBlockedRef = useRef(false)
@@ -1094,8 +1103,8 @@ function LoadedEditor({
     title,
   ])
   useLayoutEffect(() => {
-    draftSnapshotRef.current = { title, blocks, baseVersionId }
-  }, [baseVersionId, blocks, title])
+    draftSnapshotRef.current = { title, blocks, baseVersionId, folderId: folderId ?? null }
+  }, [baseVersionId, blocks, folderId, title])
   useLayoutEffect(() => {
     draftDirtyRef.current = dirty || inkPending
   }, [dirty, inkPending])
@@ -1328,7 +1337,7 @@ function LoadedEditor({
     setBusy(true)
     setError('')
     setMessage('')
-    persistDraftRef.current({ title, blocks, baseVersionId }, true)
+    persistDraftRef.current({ title, blocks, baseVersionId, folderId: folderId ?? null }, true)
     draftWritesBlockedRef.current = true
     const savedAt = Date.now()
     try {
@@ -1363,6 +1372,7 @@ function LoadedEditor({
           assertActive: () => assertUploadSessionActive(session),
           cloneSourceVersionId: baseVersionId ?? undefined,
           expectedCurrentVersionId: baseVersionId,
+          folderId: folderId ?? null,
         },
         setProgress,
       )
@@ -1370,7 +1380,8 @@ function LoadedEditor({
       const gate = draftGateRef.current
       const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
       if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
-        const cleared = clearNoteDraftForSnapshot(draftScope, { title, blocks, baseVersionId })
+        const cleared = clearNoteDraftForSnapshot(draftScope,
+          { title, blocks, baseVersionId, folderId: folderId ?? null })
         if (cleared.ok) {
           markNoteDraftDiscarded(draftScope)
           draftRevisionRef.current = 0
@@ -1416,7 +1427,7 @@ function LoadedEditor({
     } catch (failure) {
       if (!isUploadSessionActive(session)) return
       draftWritesBlockedRef.current = false
-      persistDraftRef.current({ title, blocks, baseVersionId }, true)
+      persistDraftRef.current({ title, blocks, baseVersionId, folderId: folderId ?? null }, true)
       const reason = errorText(failure)
       setError(`${reason}。本次提交状态已保留，可在本页重试。`)
       onSaveFailed?.(noteId, reason)

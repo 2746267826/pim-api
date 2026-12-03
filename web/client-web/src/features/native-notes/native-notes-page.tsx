@@ -1,19 +1,47 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react'
 import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useBlocker, useNavigate, useSearchParams } from 'react-router'
 import {
   ArrowRight,
   BookOpenText,
+  ChevronRight,
   ChevronDown,
   ChevronUp,
   FilePlus2,
+  Folder,
+  FolderPlus,
+  Home,
   Mic,
   RefreshCw,
   Search,
   Sparkles,
   Upload,
 } from 'lucide-react'
-import { Button, Card, EmptyState, InlineAlert, Input, PageHeader, Segmented, Skeleton, StatusBadge } from '@/components/ui'
+import {
+  Button,
+  Card,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  EmptyState,
+  InlineAlert,
+  Input,
+  PageHeader,
+  Segmented,
+  Skeleton,
+  StatusBadge,
+} from '@/components/ui'
 import type { Tone } from '@/components/ui'
 import { ApiError } from '@/api/client'
 import { getApiBase } from '@/lib/apiBase'
@@ -35,7 +63,8 @@ import {
   type NoteLibraryOrder,
   type NoteLibraryProcessing,
 } from './library-model'
-import { bindNativeNotesApi } from './api'
+import { bindNativeNotesApi, type NativeNoteFolder } from './api'
+import { allowedFolderParents, folderPathLabel } from './folder-model'
 import { createMaterialId, type NoteMaterialUpload } from './material-model'
 import { assertAndroidNotePackageSize, importAndroidNotePackage } from './material-package'
 import { NoteEditorPane, type NoteEditorSeed } from './note-material-editor'
@@ -117,6 +146,33 @@ function holdEditorViewportAnchor(
 
 const EMPTY_NOTE_VERSIONS: NoteMaterialUpload[] = []
 const EMPTY_REFRESH_ISSUE: string[] = []
+const OBJECT_LONG_PRESS_MS = 550
+
+type DirectoryDialogState =
+  | { kind: 'create'; instanceId: number }
+  | { kind: 'rename'; folder: NativeNoteFolder; instanceId: number }
+  | { kind: 'move-folder'; folder: NativeNoteFolder; instanceId: number }
+  | { kind: 'move-note'; note: NoteLibraryEntry; instanceId: number }
+
+type DirectoryDialogInit =
+  | { kind: 'create' }
+  | { kind: 'rename'; folder: NativeNoteFolder }
+  | { kind: 'move-folder'; folder: NativeNoteFolder }
+  | { kind: 'move-note'; note: NoteLibraryEntry }
+
+type ObjectMenuState =
+  | { kind: 'folder'; folder: NativeNoteFolder; x: number; y: number; trigger: HTMLElement }
+  | { kind: 'note'; note: NoteLibraryEntry; x: number; y: number; trigger: HTMLElement }
+
+type ObjectMenuSelection = 'open' | 'rename' | 'move'
+
+function isUsableDirectoryFocusTarget(element: HTMLElement | null): element is HTMLElement {
+  if (!element || !element.isConnected) return false
+  if (element.hasAttribute('disabled') || element.getAttribute('aria-disabled') === 'true') return false
+  if (element.closest('[hidden], [aria-hidden="true"]')) return false
+  const style = window.getComputedStyle(element)
+  return style.display !== 'none' && style.visibility !== 'hidden'
+}
 
 type NoteListPageKey = { offset: number; cursor: string | null }
 
@@ -144,6 +200,21 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const [search, setSearch] = useState('')
   const [order, setOrder] = useState<NoteLibraryOrder>('modified')
   const [expandedStatus, setExpandedStatus] = useState<string[]>([])
+  const [newFolderName, setNewFolderName] = useState('')
+  const [newFolderId, setNewFolderId] = useState('')
+  const [folderBusy, setFolderBusy] = useState('')
+  const [folderNameDraft, setFolderNameDraft] = useState('')
+  const [folderMoveTarget, setFolderMoveTarget] = useState('')
+  const [noteMoveTarget, setNoteMoveTarget] = useState('')
+  const [directoryDialog, setDirectoryDialog] = useState<DirectoryDialogState | null>(null)
+  const [dialogError, setDialogError] = useState('')
+  const [objectMenu, setObjectMenu] = useState<ObjectMenuState | null>(null)
+  const objectMenuRef = useRef<HTMLDivElement>(null)
+  const directoryDialogSequenceRef = useRef(0)
+  const activeDirectoryDialogRef = useRef(0)
+  const directoryDialogTriggerRef = useRef<{ instanceId: number; trigger: HTMLElement | null } | null>(null)
+  const pendingDirectoryDialogFocusRef = useRef<{ trigger: HTMLElement | null } | null>(null)
+  const directoryToolbarFallbackRef = useRef<HTMLButtonElement | null>(null)
   const [seed, setSeed] = useState<NoteEditorSeed | null>(null)
   const [legacyBusy, setLegacyBusy] = useState('')
   const [packageBusy, setPackageBusy] = useState(false)
@@ -180,6 +251,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const allowInternalNavigationRef = useRef(false)
   const selectedNoteId = params.get('note') ?? ''
   const selectedVersionId = canViewVersions ? params.get('version') ?? '' : ''
+  const currentFolderId = params.get('folder') ?? ''
+  const includeDescendants = !params.has('subtree') || params.get('subtree') !== '0'
   const noteSearchTarget = useMemo(() => parseNoteSearchTarget(params), [params])
   const [searchTargetStatus, setSearchTargetStatus] = useState<NoteSearchTargetStatus>('idle')
   const fullTextHref = useMemo(() => {
@@ -197,6 +270,15 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     })
   }, [])
 
+  function directoryParams(folderId = currentFolderId, descendants = includeDescendants) {
+    const next = new URLSearchParams()
+    if (folderId) {
+      next.set('folder', folderId)
+      if (!descendants) next.set('subtree', '0')
+    }
+    return next
+  }
+
   useEffect(() => {
     if (canViewVersions || (!params.has('version') && !params.has('versionId'))) return
     changeInternalNavigation(() => {
@@ -209,7 +291,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
 
   useEffect(() => {
     if (!returnNoteId || params.has('note')) return
-    changeInternalNavigation(() => setParams({ note: returnNoteId }, { replace: true }))
+    const next = directoryParams()
+    next.set('note', returnNoteId)
+    changeInternalNavigation(() => setParams(next, { replace: true }))
   }, [changeInternalNavigation, params, returnNoteId, setParams])
 
   const sessionIsActive = useCallback(() => {
@@ -282,12 +366,20 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   }, [])
 
   const sources = useInfiniteQuery({
-    // 服务端按所选顺序在整组笔记上排好后分页；切换排序必须重新取页，不能只重排已加载集合。
-    queryKey: ['native-notes', ownerId, serverBinding, 'notes', order],
+    // 目录接口同样按所选顺序在整组可见笔记上排好后分页；切换排序必须重新取页，
+    // 不能只重排已加载集合。
+    queryKey: ['native-notes', ownerId, serverBinding, 'directory', currentFolderId, includeDescendants, order],
     // 首屏无游标；后页沿服务端 nextCursor 续读（旧服务端无游标时才退回 offset）。
     queryFn: ({ pageParam, signal }) =>
-      requestApi.notes(pageParam.offset, 50,
-        order === 'created' ? 'recent_created' : 'recent_edited', pageParam.cursor, signal),
+      requestApi.directory(
+        currentFolderId || null,
+        currentFolderId ? includeDescendants : false,
+        pageParam.offset,
+        50,
+        order === 'created' ? 'recent_created' : 'recent_edited',
+        pageParam.cursor,
+        signal,
+      ),
     initialPageParam: { offset: 0, cursor: null } as NoteListPageKey,
     getNextPageParam: (last) => {
       // 新契约一定带 nextCursor 字段（末页为 null）；此时 null 就是本轮结束，
@@ -301,6 +393,10 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
         : undefined
     },
     refetchOnWindowFocus: true,
+  })
+  const folderIndex = useQuery({
+    queryKey: ['native-notes', ownerId, serverBinding, 'folders'],
+    queryFn: ({ signal }) => requestApi.folders(signal),
   })
   const selectedCurrent = useQuery({
     queryKey: ['native-notes', ownerId, serverBinding, 'current', selectedNoteId],
@@ -336,6 +432,18 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     (sources.error.status === 409 || sources.error.code === 40901)
     ? sources.error
     : null
+  const allFolders = useMemo(() => folderIndex.data ?? [], [folderIndex.data])
+  const directoryFolder = sources.data?.pages[0]?.folder ?? null
+  const directoryFolders = useMemo(
+    () => sources.data?.pages[0]?.folders ?? [],
+    [sources.data],
+  )
+  const directoryPath = useMemo(
+    () => sources.data?.pages[0]?.path ?? [],
+    [sources.data],
+  )
+  const currentFolder = directoryFolder ??
+    allFolders.find((folder) => folder.folderId === currentFolderId) ?? null
   // 服务端已在整组笔记上按所选顺序排好再分页；这里只按页序拼装，不能再对已加载子集重排。
   const library = useMemo(() => groupNoteLibrary(allSources), [allSources])
   const filtered = useMemo(() => {
@@ -417,9 +525,10 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const scopedDrafts = useMemo(() => {
     void localDraftLibraryVersion
     return listNoteDrafts(ownerId, serverBinding)
-  }, [localDraftLibraryVersion, ownerId, serverBinding])
+      .filter(({ draft }) => draft.binding.noteId !== activeEditorNoteId)
+  }, [activeEditorNoteId, localDraftLibraryVersion, ownerId, serverBinding])
   const draftNoteIds = useMemo(() => new Set(scopedDrafts.map(({ draft }) => draft.binding.noteId)), [scopedDrafts])
-  const localDrafts = scopedDrafts.filter(({ draft }) => draft.binding.noteId !== activeEditorNoteId)
+  const localDrafts = scopedDrafts
 
   function recordSaveFailure(noteId: string, reason: string) {
     if (sessionIsActive()) setSaveFailures((current) => ({ ...current, [noteId]: reason }))
@@ -433,6 +542,23 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       return next
     })
   }
+  const moveFolderTarget = directoryDialog?.kind === 'move-folder' ? directoryDialog.folder : null
+  const moveFolderOptions = moveFolderTarget
+    ? allowedFolderParents(allFolders, moveFolderTarget.folderId)
+    : []
+  useEffect(() => {
+    if (!objectMenu) return
+    const closeForPointer = (event: PointerEvent) => {
+      if (!objectMenuRef.current?.contains(event.target as Node)) setObjectMenu(null)
+    }
+    const closeForScroll = () => setObjectMenu(null)
+    window.addEventListener('pointerdown', closeForPointer, true)
+    window.addEventListener('scroll', closeForScroll, true)
+    return () => {
+      window.removeEventListener('pointerdown', closeForPointer, true)
+      window.removeEventListener('scroll', closeForScroll, true)
+    }
+  }, [objectMenu])
 
   function updateEditorDirty(dirty: boolean) {
     const wasDirty = editorDirtyRef.current
@@ -461,14 +587,133 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     return window.confirm(`${DIRTY_DRAFT_NOTICE}\n\n${reason}`)
   }
 
+  function beginDirectoryDialog(init: DirectoryDialogInit, trigger: HTMLElement | null) {
+    const instanceId = directoryDialogSequenceRef.current + 1
+    directoryDialogSequenceRef.current = instanceId
+    activeDirectoryDialogRef.current = instanceId
+    const active = document.activeElement
+    const resolvedTrigger = isUsableDirectoryFocusTarget(trigger)
+      ? trigger
+      : active instanceof HTMLElement && active !== document.body && isUsableDirectoryFocusTarget(active)
+        ? active
+        : null
+    directoryDialogTriggerRef.current = { instanceId, trigger: resolvedTrigger }
+    setDirectoryDialog({ ...init, instanceId } as DirectoryDialogState)
+  }
+
+  function openCreateFolderDialog(trigger: HTMLElement | null) {
+    beginDirectoryDialog({ kind: 'create' }, trigger)
+    setObjectMenu(null)
+    setNewFolderName('')
+    setNewFolderId('')
+    setDialogError('')
+    setFolderBusy('')
+    setError('')
+  }
+
+  function openRenameFolderDialog(folder: NativeNoteFolder, trigger: HTMLElement | null) {
+    beginDirectoryDialog({ kind: 'rename', folder }, trigger)
+    setObjectMenu(null)
+    setFolderNameDraft(folder.name)
+    setDialogError('')
+    setFolderBusy('')
+    setError('')
+  }
+
+  function openMoveFolderDialog(folder: NativeNoteFolder, trigger: HTMLElement | null) {
+    beginDirectoryDialog({ kind: 'move-folder', folder }, trigger)
+    setObjectMenu(null)
+    setFolderMoveTarget('')
+    setDialogError('')
+    setFolderBusy('')
+    setError('')
+  }
+
+  function openMoveNoteDialog(note: NoteLibraryEntry, trigger: HTMLElement | null) {
+    beginDirectoryDialog({ kind: 'move-note', note }, trigger)
+    setObjectMenu(null)
+    setNoteMoveTarget(note.folderId ?? '__root__')
+    setDialogError('')
+    setFolderBusy('')
+    setError('')
+  }
+
+  function closeDirectoryDialog(instanceId?: number) {
+    if (instanceId !== undefined && activeDirectoryDialogRef.current !== instanceId) return
+    const target = directoryDialogTriggerRef.current
+    if (target && target.instanceId === activeDirectoryDialogRef.current) {
+      pendingDirectoryDialogFocusRef.current = { trigger: target.trigger }
+    }
+    activeDirectoryDialogRef.current = 0
+    directoryDialogTriggerRef.current = null
+    setDirectoryDialog(null)
+    setDialogError('')
+    setFolderBusy('')
+  }
+
+  function discardDirectoryDialog() {
+    activeDirectoryDialogRef.current = 0
+    directoryDialogTriggerRef.current = null
+    pendingDirectoryDialogFocusRef.current = null
+    setDirectoryDialog(null)
+    setDialogError('')
+    setFolderBusy('')
+  }
+
+  function restoreDirectoryDialogFocus() {
+    const target = pendingDirectoryDialogFocusRef.current
+    pendingDirectoryDialogFocusRef.current = null
+    if (!target || activeDirectoryDialogRef.current !== 0) return
+    let attempts = 0
+    const focusTarget = () => {
+      if (activeDirectoryDialogRef.current !== 0) return
+      const preferred = isUsableDirectoryFocusTarget(target.trigger) ? target.trigger : null
+      const fallback = isUsableDirectoryFocusTarget(directoryToolbarFallbackRef.current)
+        ? directoryToolbarFallbackRef.current
+        : null
+      const focus = preferred ?? fallback
+      if (focus) {
+        focus.focus()
+        return
+      }
+      attempts += 1
+      if (attempts <= 30) window.requestAnimationFrame(focusTarget)
+    }
+    window.requestAnimationFrame(focusTarget)
+  }
+
+  function closeObjectMenu(refocus: boolean) {
+    const trigger = objectMenu?.trigger ?? null
+    setObjectMenu(null)
+    if (refocus) window.requestAnimationFrame(() => trigger?.focus())
+  }
+
+  function selectObjectMenu(selection: ObjectMenuSelection) {
+    const menu = objectMenu
+    if (!menu) return
+    setObjectMenu(null)
+    if (menu.kind === 'folder') {
+      if (selection === 'open') navigateDirectory(menu.folder.folderId, true)
+      else if (selection === 'rename') openRenameFolderDialog(menu.folder, menu.trigger)
+      else openMoveFolderDialog(menu.folder, menu.trigger)
+      return
+    }
+    if (selection === 'open') openVersion(menu.note)
+    else if (selection === 'move') openMoveNoteDialog(menu.note, menu.trigger)
+  }
+
   function beginNew(initial?: NoteEditorSeed): boolean {
     if (blockNavigationWhilePromoting()) return false
     if (!confirmDiscardEditor(initial?.blocks ? '继续将用笔记包内容替换当前编辑器。' : '继续将切换到一份新的空白材料。')) return false
     updateEditorDirty(false)
-    setSeed(initial ?? { noteId: createMaterialId(), title: '', body: '' })
+    setObjectMenu(null)
+    const folderId = currentFolderId || null
+    setSeed(initial
+      ? { ...initial, folderId: initial.folderId === undefined ? folderId : initial.folderId }
+      : { noteId: createMaterialId(), title: '', body: '', folderId })
     setMessage('')
     setError('')
-    changeInternalNavigation(() => setParams({}, { replace: true }))
+    changeInternalNavigation(() => setParams(directoryParams(), { replace: true }))
     return true
   }
 
@@ -547,7 +792,156 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     setSeed(null)
     setMessage('')
     setError('')
-    changeInternalNavigation(() => setParams({ note: noteId }))
+    const next = directoryParams()
+    next.set('note', noteId)
+    changeInternalNavigation(() => setParams(next))
+  }
+
+  function navigateDirectory(folderId: string, descendants = true) {
+    if (blockNavigationWhilePromoting()) return
+    if (!confirmDiscardEditor('继续将切换目录并关闭当前编辑。')) return
+    updateEditorDirty(false)
+    setSeed(null)
+    setObjectMenu(null)
+    discardDirectoryDialog()
+    setMessage('')
+    setError('')
+    changeInternalNavigation(() => setParams(directoryParams(folderId, descendants)))
+  }
+
+  function toggleDescendants() {
+    const next = directoryParams(currentFolderId, !includeDescendants)
+    if (selectedNoteId) next.set('note', selectedNoteId)
+    changeInternalNavigation(() => setParams(next))
+  }
+
+  async function createFolder() {
+    if (!directoryDialog || directoryDialog.kind !== 'create' || folderBusy) return
+    const instanceId = directoryDialog.instanceId
+    const name = newFolderName.trim()
+    if (!name) {
+      setDialogError('请填写文件夹名称。')
+      return
+    }
+    const folderId = newFolderId || createMaterialId()
+    setNewFolderId(folderId)
+    setFolderBusy('create')
+    setDialogError('')
+    try {
+      const folder = await requestApi.createFolder({
+        name,
+        parentFolderId: currentFolderId || null,
+        folderId,
+      }, getSessionSignal())
+      assertSessionActive()
+      if (activeDirectoryDialogRef.current === instanceId) {
+        setNewFolderName('')
+        setNewFolderId('')
+      }
+      await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
+      assertSessionActive()
+      closeDirectoryDialog(instanceId)
+      setMessage(`已新建文件夹“${folder.name}”。`)
+    } catch (failure) {
+      if (!isAbortError(failure) && sessionIsActive() &&
+          activeDirectoryDialogRef.current === instanceId) {
+        setDialogError(errorText(failure))
+      }
+    } finally {
+      if (activeDirectoryDialogRef.current === instanceId) setFolderBusy('')
+    }
+  }
+
+  async function renameFolderInDialog() {
+    if (!directoryDialog || directoryDialog.kind !== 'rename' || folderBusy) return
+    const instanceId = directoryDialog.instanceId
+    const target = directoryDialog.folder
+    const name = folderNameDraft.trim()
+    if (!name) {
+      setDialogError('请填写文件夹名称。')
+      return
+    }
+    setFolderBusy('rename')
+    setDialogError('')
+    try {
+      const folder = await requestApi.renameFolder(target.folderId, { name }, getSessionSignal())
+      assertSessionActive()
+      if (activeDirectoryDialogRef.current === instanceId) setFolderNameDraft(folder.name)
+      await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
+      assertSessionActive()
+      closeDirectoryDialog(instanceId)
+      setMessage(`已将文件夹改名为“${folder.name}”。`)
+    } catch (failure) {
+      if (!isAbortError(failure) && sessionIsActive() &&
+          activeDirectoryDialogRef.current === instanceId) {
+        setDialogError(errorText(failure))
+      }
+    } finally {
+      if (activeDirectoryDialogRef.current === instanceId) setFolderBusy('')
+    }
+  }
+
+  async function moveFolderInDialog() {
+    if (!directoryDialog || directoryDialog.kind !== 'move-folder' || folderBusy) return
+    const instanceId = directoryDialog.instanceId
+    const target = directoryDialog.folder
+    if (!folderMoveTarget) return
+    setFolderBusy('move-folder')
+    setDialogError('')
+    try {
+      const folder = await requestApi.moveFolder(
+        target.folderId,
+        folderMoveTarget === '__root__' ? null : folderMoveTarget,
+        getSessionSignal(),
+      )
+      assertSessionActive()
+      if (activeDirectoryDialogRef.current === instanceId) setFolderMoveTarget('')
+      await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
+      assertSessionActive()
+      closeDirectoryDialog(instanceId)
+      setMessage(`已移动文件夹“${folder.name}”，其子目录和笔记保持原身份。`)
+    } catch (failure) {
+      if (!isAbortError(failure) && sessionIsActive() &&
+          activeDirectoryDialogRef.current === instanceId) {
+        setDialogError(errorText(failure))
+      }
+    } finally {
+      if (activeDirectoryDialogRef.current === instanceId) setFolderBusy('')
+    }
+  }
+
+  async function moveNoteInDialog() {
+    if (!directoryDialog || directoryDialog.kind !== 'move-note' || !noteMoveTarget || folderBusy) return
+    const instanceId = directoryDialog.instanceId
+    const target = directoryDialog.note
+    const targetFolderId = noteMoveTarget === '__root__' ? null : noteMoveTarget
+    if (targetFolderId === target.folderId) {
+      setDialogError('笔记已经在这个位置。')
+      return
+    }
+    setFolderBusy(`move-note:${target.noteId}`)
+    setDialogError('')
+    try {
+      const assignment = await requestApi.moveNote(
+        target.noteId,
+        targetFolderId,
+        getSessionSignal(),
+      )
+      assertSessionActive()
+      await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
+      assertSessionActive()
+      closeDirectoryDialog(instanceId)
+      setMessage(targetFolderId
+        ? `已移动笔记，实际路径为“${assignment.folderPath.map((segment) => segment.name).join(' / ')}”。`
+        : '已移动笔记到根目录。')
+    } catch (failure) {
+      if (!isAbortError(failure) && sessionIsActive() &&
+          activeDirectoryDialogRef.current === instanceId) {
+        setDialogError(errorText(failure))
+      }
+    } finally {
+      if (activeDirectoryDialogRef.current === instanceId) setFolderBusy('')
+    }
   }
 
   function openVersionId(versionId: string) {
@@ -555,7 +949,10 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     if (!confirmDiscardEditor('继续查看另一版笔记。')) return
     updateEditorDirty(false)
     setSeed(null)
-    changeInternalNavigation(() => setParams({ note: selectedNoteId, version: versionId }))
+    const next = directoryParams()
+    next.set('note', selectedNoteId)
+    next.set('version', versionId)
+    changeInternalNavigation(() => setParams(next))
   }
 
   async function saved(upload: NoteMaterialUpload) {
@@ -573,7 +970,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
         qc.invalidateQueries({ queryKey: ['native-note-material'] }),
       ])
       assertSessionActive()
-      changeInternalNavigation(() => setParams({ note: upload.noteId }))
+      const next = directoryParams()
+      next.set('note', upload.noteId)
+      changeInternalNavigation(() => setParams(next))
     } catch (failure) {
       if (!isAbortError(failure) && sessionIsActive()) {
         setError(canViewVersions
@@ -618,7 +1017,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       // A rejected continuation cursor cannot be resumed. Drop the whole cursor round;
       // the active infinite query re-reads the first page with cursor=null.
       await qc.resetQueries({
-        queryKey: ['native-notes', ownerId, serverBinding, 'notes', order],
+        queryKey: ['native-notes', ownerId, serverBinding, 'directory',
+          currentFolderId, includeDescendants, order],
       })
     } finally {
       setReloadingList(false)
@@ -650,7 +1050,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       setMessage(canViewVersions
         ? '已采用所选内容，服务器已将它设为当前版本；另一份内容仍保留在版本历史中。'
         : '已采用这份内容；另一份内容已保留在服务器。')
-      changeInternalNavigation(() => setParams({ note: upload.noteId }))
+      const next = directoryParams()
+      next.set('note', upload.noteId)
+      changeInternalNavigation(() => setParams(next))
       return {
         status: 'adopted',
         message: failed.length > 0
@@ -791,7 +1193,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     if (!confirmDiscardEditor('继续回到服务器当前版本。')) return
     updateEditorDirty(false)
     setSeed(null)
-    changeInternalNavigation(() => setParams({ note: selectedNoteId }))
+    const next = directoryParams()
+    next.set('note', selectedNoteId)
+    changeInternalNavigation(() => setParams(next))
   }
 
   function cancelConflictSelection() {
@@ -804,7 +1208,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       ? '已收起冲突选择，未提交版本变更；冲突候选仍保留在版本历史中，可稍后处理。'
       : '已收起冲突选择，未提交任何更改；另一份内容仍保留在服务器。')
     if (canViewVersions && selectedVersionId) {
-      changeInternalNavigation(() => setParams({ note: selectedNoteId }))
+      const next = directoryParams()
+      next.set('note', selectedNoteId)
+      changeInternalNavigation(() => setParams(next))
     }
   }
 
@@ -839,10 +1245,13 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     updateEditorDirty(false)
     setError('')
     setMessage('')
+    const draftFolderId = draft.folderId ?? null
     if (draft.baseVersionId) {
       setSeed(null)
       setMessage('正在打开本机草稿对应的服务器版本；未提交内容仍只在本机，直到保存成功。')
-      changeInternalNavigation(() => setParams({ note: draft.binding.noteId }))
+      const next = directoryParams(draftFolderId ?? '')
+      next.set('note', draft.binding.noteId)
+      changeInternalNavigation(() => setParams(next))
       return
     }
     const restored = restoreStoredBlocks(draft, [])
@@ -851,13 +1260,15 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       title: draft.title,
       body: '',
       blocks: restored.blocks,
+      folderId: draftFolderId,
       legacyNotice: '已从当前浏览器恢复未提交草稿。内容尚未保存到服务器。',
     })
     if (restored.missingBlockCount > 0) {
       setMessage(`本机草稿有 ${restored.missingBlockCount} 个原版本附件无法还原；请核对后再保存。`)
     }
     setLocalDraftLibraryVersion((current) => current + 1)
-    changeInternalNavigation(() => setParams({}, { replace: true }))
+    changeInternalNavigation(() => setParams(
+      directoryParams(draftFolderId ?? ''), { replace: true }))
   }
 
   return <div className="space-y-4">
@@ -926,15 +1337,43 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       <div className="min-w-0">
         <Card className="overflow-hidden">
           <div className="border-b border-divider p-4">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <h2 className="text-sm font-semibold text-text-1">最近笔记</h2>
+            <nav className="flex flex-wrap items-center gap-1 text-xs text-text-3" aria-label="目录位置">
+              <button type="button" className="inline-flex items-center gap-1 rounded-ctl px-1.5 py-1 hover:bg-surface-2 hover:text-text-1"
+                onClick={() => navigateDirectory('')}>
+                <Home className="size-3.5" aria-hidden />笔记库
+              </button>
+              {directoryPath.map((segment) => <span key={segment.folderId} className="inline-flex items-center gap-1">
+                <ChevronRight className="size-3.5 text-text-4" aria-hidden />
+                <button type="button" className="rounded-ctl px-1.5 py-1 hover:bg-surface-2 hover:text-text-1"
+                  onClick={() => navigateDirectory(segment.folderId, includeDescendants)}>
+                  {segment.name}
+                </button>
+              </span>)}
+            </nav>
+            <div className="mt-2 flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="truncate text-sm font-semibold text-text-1">
+                  {currentFolderId ? currentFolder?.name ?? '当前文件夹' : '根目录'}
+                </h2>
                 <p className="mt-1 text-xs text-text-3">
+                  {currentFolderId
+                    ? includeDescendants ? '包含各级子文件夹笔记' : '仅显示本层笔记'
+                    : '仅显示顶层文件夹与直属笔记'}
+                  {sources.data?.pages[0] ? ` · 共 ${sources.data.pages[0].total} 篇` : ''}
+                </p>
+                <p className="mt-0.5 text-[11px] text-text-4">
                   {order === 'created' ? '按笔记创建时间排列' : '按最后修改时间排列'}
                 </p>
+                <p className="mt-0.5 text-[11px] text-text-4">长按或右键目录或笔记可管理</p>
               </div>
-              <Button size="sm" variant="ghost" aria-label="刷新笔记库" loading={sources.isFetching}
-                onClick={() => void sources.refetch()}><RefreshCw className="size-4" aria-hidden /></Button>
+              <div className="flex shrink-0 items-center gap-1">
+                <Button ref={directoryToolbarFallbackRef} size="sm" variant="ghost" aria-label="新建文件夹"
+                  onClick={(event) => openCreateFolderDialog(event.currentTarget)}>
+                  <FolderPlus className="size-4" aria-hidden />新建文件夹
+                </Button>
+                <Button size="sm" variant="ghost" aria-label="刷新笔记库" loading={sources.isFetching}
+                  onClick={() => void sources.refetch()}><RefreshCw className="size-4" aria-hidden /></Button>
+              </div>
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <Segmented
@@ -951,6 +1390,14 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                 {order === 'created' ? '最近创建在前' : '最近编辑在前'}
               </span>
             </div>
+            {currentFolderId && <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="ghost" onClick={() => navigateDirectory('')}>返回根目录</Button>
+              <label className="flex items-center gap-1.5 text-xs text-text-2">
+                <input type="checkbox" checked={includeDescendants} onChange={toggleDescendants}
+                  aria-label="包含子文件夹笔记" />
+                包含子文件夹笔记
+              </label>
+            </div>}
             <form className="mt-3 space-y-2" onSubmit={(event) => {
               event.preventDefault()
               navigate(fullTextHref)
@@ -976,12 +1423,20 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                   <p className="pt-1 text-center text-xs text-text-3">正在读取笔记库…</p>
                 </div>
                 : <div className="space-y-2">
-                  {!filtered.length
+                  {directoryFolders.map((folder) => <FolderRow
+                    key={folder.folderId}
+                    folder={folder}
+                    onEnter={() => navigateDirectory(folder.folderId, true)}
+                    onManage={(x, y, trigger) => setObjectMenu({ kind: 'folder', folder, x, y, trigger })}
+                  />)}
+                  {!filtered.length && !directoryFolders.length
                     ? <EmptyState
-                      title={search ? '没有匹配标题' : '还没有原生笔记'}
+                      title={search ? '没有匹配标题' : currentFolderId ? '这个文件夹还没有笔记' : '还没有原生笔记'}
                       description={search
                         ? '清空搜索可查看全部笔记。当前列表已经成功读取。'
-                        : '从“新建笔记”开始；也可以把旧闪念主动复制为纯文本新笔记。'}
+                        : currentFolderId
+                          ? '可以在此新建笔记，保存后会实际归入当前文件夹。'
+                          : '从“新建笔记”开始；无目录上下文的新笔记会落到根目录。'}
                       action={<Button size="sm" onClick={() => beginNew()}>新建笔记</Button>}
                     />
                     : filtered.map((item) => {
@@ -997,12 +1452,15 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                         pending={pending}
                         saveFailure={pending ? saveFailures[item.noteId] : undefined}
                         onOpen={() => openVersion(item)}
+                        onManage={(x, y, trigger) => setObjectMenu({ kind: 'note', note: item, x, y, trigger })}
                         onToggleStatus={() => setExpandedStatus((current) =>
                           current.includes(item.noteId)
                             ? current.filter((id) => id !== item.noteId)
                             : [...current, item.noteId])}
                       />
                     })}
+                  {!filtered.length && directoryFolders.length > 0 && search &&
+                    <p className="px-2 py-1 text-xs text-text-3">当前文件夹没有匹配标题的笔记；清空搜索可返回完整目录。</p>}
                 </div>}
           </div>
           {sources.data !== undefined && listSnapshotError && (
@@ -1055,7 +1513,10 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             <p className="mt-1 text-xs leading-5 text-text-3">按当前账号和服务器隔离保存在此浏览器，尚未保存到服务器。</p>
           </div>
           <div className="mt-3 space-y-2">
-            {localDrafts.map(({ draft }) => <div key={draft.binding.noteId} className="flex items-center gap-2 rounded-ctl border border-border bg-bg p-3">
+            {localDrafts.map(({ draft }) => <div key={draft.binding.noteId}
+              data-draft-note-id={draft.binding.noteId}
+              data-draft-title={draft.title}
+              className="flex items-center gap-2 rounded-ctl border border-border bg-bg p-3">
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-medium text-text-1">{draft.title.trim() || '未命名笔记'}</p>
                 <p className="mt-0.5 text-[11px] text-text-4">本机草稿 · {formatTime(draft.updatedAt)}</p>
@@ -1179,7 +1640,317 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
         </div>
       </div>
     </div>
+    {objectMenu && <ObjectMenu
+      menu={objectMenu}
+      menuRef={objectMenuRef}
+      onClose={closeObjectMenu}
+      onSelect={selectObjectMenu}
+    />}
+    <Dialog open={directoryDialog !== null} onOpenChange={(open) => { if (!open) closeDirectoryDialog() }}>
+      <DialogContent className="max-w-[460px]" onCloseAutoFocus={(event) => {
+        if (!pendingDirectoryDialogFocusRef.current) return
+        event.preventDefault()
+        restoreDirectoryDialogFocus()
+      }}>
+        {directoryDialog?.kind === 'create' && <form className="flex min-h-0 flex-col" onSubmit={(event) => {
+          event.preventDefault()
+          void createFolder()
+        }}>
+          <DialogHeader
+            title="新建文件夹"
+            description={currentFolder ? `在“${currentFolder.name}”中新建` : '在根目录中新建顶层文件夹'}
+          />
+          <DialogBody className="space-y-3">
+            <label className="block text-xs text-text-2">
+              <span className="mb-1 block">文件夹名称</span>
+              <Input aria-label="新建文件夹名称" autoFocus value={newFolderName}
+                onChange={(event) => {
+                  setNewFolderName(event.target.value)
+                  setDialogError('')
+                }} />
+            </label>
+            {dialogError && <InlineAlert tone="crit">{dialogError}</InlineAlert>}
+          </DialogBody>
+          <DialogFooter>
+            <Button size="sm" variant="ghost" type="button" onClick={() => closeDirectoryDialog()}>取消</Button>
+            <Button size="sm" type="submit" loading={folderBusy === 'create'}>创建文件夹</Button>
+          </DialogFooter>
+        </form>}
+        {directoryDialog?.kind === 'rename' && <form className="flex min-h-0 flex-col" onSubmit={(event) => {
+          event.preventDefault()
+          void renameFolderInDialog()
+        }}>
+          <DialogHeader
+            title="文件夹改名"
+            description={`当前名称“${directoryDialog.folder.name}”`}
+          />
+          <DialogBody className="space-y-3">
+            <label className="block text-xs text-text-2">
+              <span className="mb-1 block">文件夹名称</span>
+              <Input aria-label="文件夹名称" autoFocus value={folderNameDraft}
+                onChange={(event) => {
+                  setFolderNameDraft(event.target.value)
+                  setDialogError('')
+                }} />
+            </label>
+            {dialogError && <InlineAlert tone="crit">{dialogError}</InlineAlert>}
+          </DialogBody>
+          <DialogFooter>
+            <Button size="sm" variant="ghost" type="button" onClick={() => closeDirectoryDialog()}>取消</Button>
+            <Button size="sm" type="submit" loading={folderBusy === 'rename'}>保存名称</Button>
+          </DialogFooter>
+        </form>}
+        {directoryDialog?.kind === 'move-folder' && <form className="flex min-h-0 flex-col" onSubmit={(event) => {
+          event.preventDefault()
+          void moveFolderInDialog()
+        }}>
+          <DialogHeader
+            title="移动文件夹"
+            description={`移动“${directoryDialog.folder.name}”及其全部子目录和笔记`}
+          />
+          <DialogBody className="space-y-3">
+            <label className="block text-xs text-text-2">
+              <span className="mb-1 block">移动到</span>
+              <select className="h-9 w-full rounded-ctl border border-border bg-bg px-2 text-sm text-text-1"
+                aria-label="移动文件夹到" value={folderMoveTarget}
+                onChange={(event) => {
+                  setFolderMoveTarget(event.target.value)
+                  setDialogError('')
+                }}>
+                <option value="">选择目标文件夹</option>
+                <option value="__root__">根目录</option>
+                {moveFolderOptions.map((folder) => <option key={folder.folderId} value={folder.folderId}>
+                  {folderPathLabel(allFolders, folder.folderId)}
+                </option>)}
+              </select>
+            </label>
+            <p className="text-[11px] leading-4 text-text-4">自身和后代不会出现在目标中。移动后每篇笔记的 noteId、版本和实际归属保持不变。</p>
+            {dialogError && <InlineAlert tone="crit">{dialogError}</InlineAlert>}
+          </DialogBody>
+          <DialogFooter>
+            <Button size="sm" variant="ghost" type="button" onClick={() => closeDirectoryDialog()}>取消</Button>
+            <Button size="sm" type="submit" loading={folderBusy === 'move-folder'}
+              disabled={!folderMoveTarget}>移动文件夹</Button>
+          </DialogFooter>
+        </form>}
+        {directoryDialog?.kind === 'move-note' && <form className="flex min-h-0 flex-col" onSubmit={(event) => {
+          event.preventDefault()
+          void moveNoteInDialog()
+        }}>
+          <DialogHeader
+            title="移动笔记"
+            description={`为“${directoryDialog.note.title}”选择实际归档位置`}
+          />
+          <DialogBody className="space-y-3">
+            <label className="block text-xs text-text-2">
+              <span className="mb-1 block">移动到</span>
+              <select className="h-9 w-full rounded-ctl border border-border bg-bg px-2 text-sm text-text-1"
+                aria-label="移动笔记到" value={noteMoveTarget}
+                onChange={(event) => {
+                  setNoteMoveTarget(event.target.value)
+                  setDialogError('')
+                }}>
+                <option value="__root__">根目录</option>
+                {allFolders.map((folder) => <option key={folder.folderId} value={folder.folderId}>
+                  {folderPathLabel(allFolders, folder.folderId)}
+                </option>)}
+              </select>
+            </label>
+            <p className="text-[11px] leading-4 text-text-4">移动只改变实际归档位置，noteId、版本和固定材料包保持不变。</p>
+            {dialogError && <InlineAlert tone="crit">{dialogError}</InlineAlert>}
+          </DialogBody>
+          <DialogFooter>
+            <Button size="sm" variant="ghost" type="button" onClick={() => closeDirectoryDialog()}>取消</Button>
+            <Button size="sm" type="submit" loading={folderBusy === `move-note:${directoryDialog.note.noteId}`}>移动笔记</Button>
+          </DialogFooter>
+        </form>}
+      </DialogContent>
+    </Dialog>
   </div>
+}
+
+function FolderRow({
+  folder,
+  onEnter,
+  onManage,
+}: {
+  folder: NativeNoteFolder
+  onEnter: () => void
+  onManage: (x: number, y: number, trigger: HTMLElement) => void
+}) {
+  const gesture = useObjectMenuGesture<HTMLButtonElement>(onManage)
+  return <button
+    ref={gesture.ref}
+    {...gesture.handlers}
+    type="button"
+    data-folder-id={folder.folderId}
+    title="长按或右键管理文件夹"
+    className="flex w-full items-center gap-2 rounded-ctl border border-border bg-bg p-3 text-left outline-none transition-colors hover:border-border-strong hover:bg-surface-2 focus-visible:ring-2 focus-visible:ring-primary/40"
+    onClick={onEnter}
+  >
+    <span className="grid size-8 shrink-0 place-items-center rounded-ctl bg-surface-2 text-primary">
+      <Folder className="size-4" aria-hidden />
+    </span>
+    <span className="min-w-0 flex-1 truncate text-sm font-medium text-text-1">{folder.name}</span>
+    <ChevronRight className="size-4 shrink-0 text-text-4" aria-hidden />
+  </button>
+}
+
+function ObjectMenu({
+  menu,
+  menuRef,
+  onClose,
+  onSelect,
+}: {
+  menu: ObjectMenuState
+  menuRef: { current: HTMLDivElement | null }
+  onClose: (refocus: boolean) => void
+  onSelect: (selection: ObjectMenuSelection) => void
+}) {
+  const actions: ReadonlyArray<{ selection: ObjectMenuSelection; label: string }> =
+    menu.kind === 'folder'
+      ? [
+        { selection: 'open', label: '打开文件夹' },
+        { selection: 'rename', label: '文件夹改名' },
+        { selection: 'move', label: '移动文件夹' },
+      ]
+      : [
+        { selection: 'open', label: '打开笔记' },
+        { selection: 'move', label: '移动笔记' },
+      ]
+
+  useEffect(() => {
+    menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus()
+  }, [menu, menuRef])
+
+  function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])
+    const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement)
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      items[(currentIndex + 1) % items.length]?.focus()
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      items[(currentIndex - 1 + items.length) % items.length]?.focus()
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      items[0]?.focus()
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      items[items.length - 1]?.focus()
+    } else if (event.key === 'Escape') {
+      event.preventDefault()
+      onClose(true)
+    } else if (event.key === 'Tab') {
+      onClose(false)
+    }
+  }
+
+  const menuHeight = actions.length * 38 + 12
+  const left = Math.max(8, Math.min(menu.x, window.innerWidth - 216))
+  const top = Math.max(8, Math.min(menu.y, window.innerHeight - menuHeight - 8))
+  return <div
+    ref={menuRef}
+    role="menu"
+    aria-label={menu.kind === 'folder' ? '文件夹管理菜单' : '笔记管理菜单'}
+    className="fixed z-50 min-w-52 rounded-card border border-border bg-bg p-1.5 shadow-modal"
+    style={{ left, top }}
+    onKeyDown={handleKeyDown}
+    onContextMenu={(event) => event.preventDefault()}
+  >
+    {actions.map((action) => <button
+      key={action.selection}
+      type="button"
+      role="menuitem"
+      className="flex w-full items-center rounded-ctl px-3 py-2 text-left text-sm text-text-1 outline-none transition-colors hover:bg-surface-2 focus-visible:bg-surface-2"
+      onClick={() => onSelect(action.selection)}
+    >
+      {action.label}
+    </button>)}
+  </div>
+}
+
+function useObjectMenuGesture<T extends HTMLElement>(
+  onManage: (x: number, y: number, trigger: HTMLElement) => void,
+  resolveTrigger?: (container: T) => HTMLElement | null,
+) {
+  const ref = useRef<T | null>(null)
+  const timerRef = useRef<number | null>(null)
+  const originRef = useRef<{ x: number; y: number } | null>(null)
+  const longPressRef = useRef(false)
+
+  function clearLongPressTimer() {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+    originRef.current = null
+  }
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current)
+  }, [])
+
+  function openMenu(x: number, y: number) {
+    const container = ref.current
+    if (!container) return
+    const trigger = resolveTrigger?.(container) ?? container
+    if (trigger) onManage(x, y, trigger)
+  }
+
+  const handlers = {
+    onContextMenu(event: ReactMouseEvent<T>) {
+      event.preventDefault()
+      clearLongPressTimer()
+      longPressRef.current = false
+      openMenu(event.clientX, event.clientY)
+    },
+    onPointerDown(event: ReactPointerEvent<T>) {
+      if (event.button !== 0) return
+      clearLongPressTimer()
+      longPressRef.current = false
+      if (event.pointerType === 'mouse') return
+      originRef.current = { x: event.clientX, y: event.clientY }
+      const point = originRef.current
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null
+        originRef.current = null
+        longPressRef.current = true
+        openMenu(point.x, point.y)
+      }, OBJECT_LONG_PRESS_MS)
+    },
+    onPointerMove(event: ReactPointerEvent<T>) {
+      const origin = originRef.current
+      if (!origin) return
+      if (Math.hypot(event.clientX - origin.x, event.clientY - origin.y) > 10) clearLongPressTimer()
+    },
+    onPointerUp() {
+      clearLongPressTimer()
+    },
+    onPointerCancel() {
+      clearLongPressTimer()
+    },
+    onPointerLeave() {
+      clearLongPressTimer()
+    },
+    onClickCapture(event: ReactMouseEvent<T>) {
+      if (!longPressRef.current) return
+      longPressRef.current = false
+      event.preventDefault()
+      event.stopPropagation()
+    },
+    onKeyDown(event: ReactKeyboardEvent<T>) {
+      if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return
+      event.preventDefault()
+      clearLongPressTimer()
+      const trigger = ref.current
+      if (!trigger) return
+      const rect = trigger.getBoundingClientRect()
+      openMenu(rect.left + 12, rect.top + Math.min(rect.height, 44))
+    },
+  }
+
+  return { ref, handlers }
 }
 
 function NoteLibraryCard({
@@ -1191,6 +1962,7 @@ function NoteLibraryCard({
   pending,
   saveFailure,
   onOpen,
+  onManage,
   onToggleStatus,
 }: {
   item: NoteLibraryEntry
@@ -1201,17 +1973,33 @@ function NoteLibraryCard({
   pending: boolean
   saveFailure?: string
   onOpen: () => void
+  onManage: (x: number, y: number, trigger: HTMLElement) => void
   onToggleStatus: () => void
 }) {
   const sync = librarySyncStatus(item, offline, pending, saveFailure)
   const processing = libraryProcessingStatus(item.processing)
   const tags = processingTags(item.processing)
+  const openButtonRef = useRef<HTMLButtonElement | null>(null)
+  const gesture = useObjectMenuGesture<HTMLElement>(onManage, (container) => {
+    const active = document.activeElement
+    return active instanceof HTMLElement && active !== container && container.contains(active)
+      ? active
+      : openButtonRef.current
+  })
+  const actualPath = item.folderPath.length
+    ? item.folderPath.map((segment) => segment.name).join(' / ')
+    : '根目录'
   return <article
+    ref={gesture.ref}
+    {...gesture.handlers}
     data-note-id={item.noteId}
+    data-note-folder-id={item.folderId ?? ''}
+    title="长按或右键移动笔记"
     className={`rounded-ctl border p-3 transition-colors ${selected ? 'border-primary bg-primary/5' : 'border-border bg-bg'}`}
   >
     <div className="flex items-start gap-2">
       <button
+        ref={openButtonRef}
         type="button"
         onClick={onOpen}
         className="flex min-w-0 flex-1 items-start gap-2 rounded-ctl text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
@@ -1226,6 +2014,9 @@ function NoteLibraryCard({
             <span>{item.lastModifiedAt ? `最后编辑 ${formatNoteTime(item.lastModifiedAt)}` : '编辑时间未知'}</span>
             <span>{recordingLabel(item.audio)}</span>
             {canViewVersions && <span className="mono">版本 {versionShortId(item.currentVersionId)}</span>}
+          </span>
+          <span className="mt-1 block truncate text-[11px] text-text-3">
+            实际位置：{actualPath}
           </span>
         </span>
         <ArrowRight className="mt-1 size-4 shrink-0 text-text-4" aria-hidden />
@@ -1247,6 +2038,7 @@ function NoteLibraryCard({
     <div className="mt-3 flex flex-wrap gap-1.5">
       {tags.map((tag) => <StatusBadge key={tag.key} tone={tag.tone} dot={false} size="xs">{tag.label}</StatusBadge>)}
     </div>
+    <p className="mt-2 border-t border-divider pt-2 text-[11px] text-text-4">长按或右键移动笔记</p>
     {expanded && <div className="mt-3 rounded-ctl border border-divider bg-surface px-3 py-2 text-[11px] leading-5 text-text-3">
       {saveFailure && <div className="mb-1 border-b border-divider pb-1">
         <p className="break-words">{saveFailure}</p>

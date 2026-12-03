@@ -100,6 +100,8 @@ export function broadcastUnauthorized(): void {
 export interface FetchOptions {
   /** 是否携带 Bearer（默认 true；匿名端点可显式 false） */
   auth?: boolean
+  /** 透传给 fetch 的缓存模式（如 no-store：公开 setup 状态禁止复用旧值） */
+  cache?: RequestCache
   /** 视为"可正常解包业务体"的 HTTP 状态（如 Outlook 写回的 409/412） */
   allowStatuses?: number[]
   signal?: AbortSignal
@@ -145,6 +147,7 @@ async function rawFetch(path: string, init: RawInit, opts: FetchOptions): Promis
   return fetch(apiUrl(path), {
     method: init.method ?? (init.body !== undefined ? 'POST' : 'GET'),
     headers,
+    cache: opts.cache,
     body: isForm
       ? (init.body as BodyInit)
       : isBinary
@@ -531,6 +534,10 @@ export function apiGet<T>(path: string, opts?: FetchOptions): Promise<T> {
 
 export function apiPost<T>(path: string, body: unknown = {}, opts?: FetchOptions): Promise<T> {
   return apiFetch<T>(path, { method: 'POST', body }, opts)
+}
+
+export function apiPatch<T>(path: string, body: unknown = {}, opts?: FetchOptions): Promise<T> {
+  return apiFetch<T>(path, { method: 'PATCH', body }, opts)
 }
 
 export function apiPut<T>(path: string, body: unknown = {}, opts?: FetchOptions): Promise<T> {

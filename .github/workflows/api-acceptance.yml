@@ -26,6 +26,18 @@ on:
         required: false
         default: false
         type: boolean
+      force_scan_mode:
+        description: 'Drill: none | unsafe | scanner-error | mixed | a05-unsafe | a05-only-unsafe (a05-unsafe also forces the three group scans unsafe; a05-only-unsafe keeps group scans clean and fails only the A05 scan)'
+        required: false
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - unsafe
+          - scanner-error
+          - mixed
+          - a05-unsafe
+          - a05-only-unsafe
 
 permissions:
   contents: read
@@ -35,6 +47,121 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  workflow-guardrails:
+    name: 工作流出件门禁静态检查
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 校验上传硬门禁与诊断脱敏
+        run: |
+          python3 scripts/ci/check-upload-gates.py --self-test \
+            .github/workflows/api-acceptance.yml
+          bash scripts/ci/test-scan-gates.sh
+
+  bootstrap-isolation-fail-closed:
+    name: 私有启动日志真实隔离 fail-closed
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DOTNET_VERSION: '8.0.x'
+      DOTNET_NOLOGO: 'true'
+      DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Cache NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore + build
+        run: |
+          dotnet restore Pim.sln
+          dotnet build src/Pim.Api/Pim.Api.csproj --no-restore
+
+      - name: 同目录 / 符号链接 / 悬空链接启动必须 fail-closed
+        run: |
+          set -euo pipefail
+          ROOT="$RUNNER_TEMP/bootstrap-isolation"
+          mkdir -p "$ROOT/logs"
+          openssl genrsa -out "$ROOT/jwt.pem" 2048
+
+          run_case() {
+            local name="$1"
+            local log_dir="$2"
+            local bootstrap_path="$3"
+            set +e
+            env \
+              PIM_LOG_DIR="$log_dir" \
+              PIM_BOOTSTRAP_LOG_PATH="$bootstrap_path" \
+              Jwt__PrivateKeyPath="$ROOT/jwt.pem" \
+              DataProtection__KeysPath="$ROOT/dp_keys" \
+              ASPNETCORE_ENVIRONMENT=Test \
+              ASPNETCORE_URLS=http://127.0.0.1:5995 \
+              timeout 30s dotnet run --project src/Pim.Api \
+                --no-build --no-restore --no-launch-profile \
+                > "$ROOT/$name.out" 2>&1
+            local rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              echo "::error::$name 未按预期 fail-closed（rc=0）"
+              exit 1
+            fi
+            if grep -aqE '"BootstrapToken"|PIM_BOOTSTRAP_TOKEN=[A-Za-z0-9_-]{20,}' \
+              "$ROOT/$name.out"; then
+              echo "::error::$name 启动输出出现 token 形态"
+              exit 1
+            fi
+            if ! grep -aq '真实文件系统隔离校验失败' "$ROOT/$name.out"; then
+              echo "::error::$name 未命中隔离校验失败路径"
+              exit 1
+            fi
+            echo "✅ $name 已 fail-closed（rc=$rc，输出无 token 形态）"
+          }
+
+          run_case same-directory "$ROOT/logs" \
+            "$ROOT/logs/pim-api-bootstrap.jsonl"
+
+          ln -s "$ROOT/logs" "$ROOT/logs-link"
+          run_case symlinked-directory "$ROOT/logs" \
+            "$ROOT/logs-link/pim-api-bootstrap.jsonl"
+
+          ln -s "$ROOT/missing-target.jsonl" "$ROOT/dangling.jsonl"
+          run_case dangling-symlink "$ROOT/logs" "$ROOT/dangling.jsonl"
+
+          # 独立私有目录不应被隔离校验误拒（无数据库时可能在后续启动阶段失败，
+          # 但输出不能出现隔离校验失败）。
+          mkdir -p "$ROOT/private"
+          set +e
+          env \
+            PIM_LOG_DIR="$ROOT/logs" \
+            PIM_BOOTSTRAP_LOG_PATH="$ROOT/private/pim-api-bootstrap.jsonl" \
+            Jwt__PrivateKeyPath="$ROOT/jwt.pem" \
+            DataProtection__KeysPath="$ROOT/dp_keys" \
+            ASPNETCORE_ENVIRONMENT=Test \
+            ASPNETCORE_URLS=http://127.0.0.1:5995 \
+            timeout 20s dotnet run --project src/Pim.Api \
+              --no-build --no-restore --no-launch-profile \
+              > "$ROOT/separate.out" 2>&1
+          separate_rc=$?
+          set -e
+          if grep -aq '真实文件系统隔离校验失败' "$ROOT/separate.out"; then
+            echo "::error::独立私有目录被隔离校验误拒"
+            exit 1
+          fi
+          echo "✅ 独立私有目录通过真实路径隔离校验（后续启动 rc=$separate_rc）"
+
   acceptance:
     name: 接口验收
     runs-on: ubuntu-latest
@@ -109,9 +236,13 @@ jobs:
           export DataProtection__KeysPath="$RUNNER_TEMP/dp_keys"
           export PIM_OPS_KEY="$PIM_OPS_KEY"
           export PIM_OPS_RO_CONNECTION="$PIM_TEST_CONN"
-          # 笔记材料落到一次性临时目录，不碰宿主机 /data；仅本次运行有效。
+          # 常规日志 sink 与运维日志 API 共用 runner 临时目录；
+          # 一次性 bootstrap token 只写独立的私有启动日志，不进入该目录。
+          export PIM_LOG_DIR="$RUNNER_TEMP/pim-logs"
+          export PIM_BOOTSTRAP_LOG_PATH="$RUNNER_TEMP/pim-bootstrap/pim-api-bootstrap.jsonl"
+          mkdir -p "$PIM_LOG_DIR" "$RUNNER_TEMP/pim-bootstrap"
+          # 笔记材料落到一次性临时目录，不碰宿主机 /data。
           export NativeNotes__StorageRoot="$RUNNER_TEMP/native-notes"
-          # 材料分片走文件模块的 ManagedBinaryStore，同样必须改到临时目录。
           export ManagedStorage__Root="$RUNNER_TEMP/native-notes/binary"
           export ASPNETCORE_ENVIRONMENT=Test
           export ASPNETCORE_URLS=http://127.0.0.1:5999
@@ -127,12 +258,36 @@ jobs:
           done
 
           if [ "$READY" != "1" ]; then
-            echo "::error::API 未在 180s 内就绪"
-            tail -80 "$RUNNER_TEMP/api.log" || true
+            bash scripts/ci/log-diagnostic.sh \
+              "API 未在 180s 内就绪" "$RUNNER_TEMP/api.log"
             pkill -f "Pim.Api" 2>/dev/null || true
             exit 1
           fi
           echo "API 已就绪（/health 200）"
+
+          # Q01 / e377：token 只从私有启动日志提取一次，立即遮蔽并原地脱敏；
+          # 后续步骤通过权限 600 的临时文件读取，不写 GITHUB_ENV、不输出原值。
+          bash scripts/ci/bootstrap-token.sh extract \
+            "$PIM_BOOTSTRAP_LOG_PATH" "$RUNNER_TEMP/bootstrap-token"
+          echo "✅ 私有启动日志已提取本轮 token（长度已遮蔽）"
+
+          # 私有启动日志与 OpsLogs 可读文件必须物理隔离：
+          # 只输出命中计数，不输出 token 或原始日志内容。
+          API_LOG_LEAKS="$(grep -R -F -l -f "$RUNNER_TEMP/bootstrap-token" "$PIM_LOG_DIR" 2>/dev/null | wc -l || true)"
+          if [ "$API_LOG_LEAKS" != "0" ]; then
+            echo "::error::API 可读日志文件含启动令牌原值"
+            exit 1
+          fi
+          if grep -F -q -f "$RUNNER_TEMP/bootstrap-token" "$RUNNER_TEMP/api.log"; then
+            echo "::error::服务启动 stdout 含启动令牌原值"
+            exit 1
+          fi
+          echo "✅ 私有启动日志可取本轮 token；API 可读日志 0 处、启动 stdout 0 处含原值"
+
+          # 本次运行的临时登录密码也只落 600 文件，供验收与上传前逐值检查共用。
+          umask 077
+          printf 'Ci-%s-Tmp!9' "$(openssl rand -hex 8)" > "$RUNNER_TEMP/acceptance-password"
+          chmod 600 "$RUNNER_TEMP/acceptance-password"
 
       - name: 跑接口验收
         id: acceptance
@@ -147,6 +302,11 @@ jobs:
           A02A04_SEED_ONLY: ${{ inputs.seed_only && '1' || '0' }}
           A02A04_STRICT: ${{ inputs.strict && '1' || '0' }}
         run: |
+          export PIM_LOG_DIR="$RUNNER_TEMP/pim-logs"
+          export PIM_BOOTSTRAP_LOG_PATH="$RUNNER_TEMP/pim-bootstrap/pim-api-bootstrap.jsonl"
+          export PIM_BOOTSTRAP_TOKEN="$(cat "$RUNNER_TEMP/bootstrap-token")"
+          export ACCEPTANCE_PASSWORD="$(cat "$RUNNER_TEMP/acceptance-password")"
+          export OPS_EVIDENCE_PATH="$RUNNER_TEMP/ops-logs-evidence.json"
           set +e
           python3 scripts/ci/api-acceptance.py 2>&1 | tee "$RUNNER_TEMP/acceptance.log"
           RC=${PIPESTATUS[0]}
@@ -277,14 +437,14 @@ jobs:
             sleep 2
           done
           if [ "$READY" != "1" ]; then
-            echo "::error::重启后的 API 未在 180s 内就绪"
-            tail -80 "$RUNNER_TEMP/api.log" || true
+            bash scripts/ci/log-diagnostic.sh \
+              "重启后的 API 未在 180s 内就绪" "$RUNNER_TEMP/api.log" || true
             exit 1
           fi
           sleep 2
           NEW_LOG_LINES=$(wc -l < "$RUNNER_TEMP/api.log")
           NEW_LOG_START=$((OLD_LOG_LINES + 1))
-          NEW_LOG=$(tail -n +"$NEW_LOG_START" "$RUNNER_TEMP/api.log")
+          NEW_LOG=$(sed -n "${NEW_LOG_START},\$p" "$RUNNER_TEMP/api.log")
           export NEW_LOG_LINES NEW_LOG_START
           if grep -q "Now listening on" <<<"$NEW_LOG"; then LISTENING=1; else LISTENING=0; fi
           if grep -q "Application started" <<<"$NEW_LOG"; then STARTED=1; else STARTED=0; fi
@@ -375,8 +535,55 @@ jobs:
             "$RUNNER_TEMP/note-v1-ledger-process.json" \
             "$RUNNER_TEMP/seed-manifest.json"
 
+      - name: 校验初始化绑定失败未记录解析细节
+        if: always()
+        run: |
+          set -euo pipefail
+          [ -f "$RUNNER_TEMP/api.log" ] || { echo "::error::缺少 API 日志"; exit 1; }
+          for LOG in "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" \
+            "$RUNNER_TEMP/ops-logs-evidence.json"; do
+            [ -f "$LOG" ] || continue
+            if grep -aqE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-(token|password)-not-issued' "$LOG"; then
+              echo "::error::初始化绑定失败细节或夹具凭据进入了日志工件: $LOG"
+              exit 1
+            fi
+          done
+          echo "✅ 初始化绑定失败未在日志工件留下解析细节或夹具凭据"
+
+      - name: 上传前脱敏与逐值检查
+        id: scan
+        if: always()
+        env:
+          FORCE_SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_scan_mode || 'none' }}
+        run: |
+          echo "safe=false" >> "$GITHUB_OUTPUT"
+          echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ]; then
+            FORCE_SCAN_MODE=unsafe
+            export FORCE_SCAN_MODE
+          fi
+          if [ "$FORCE_SCAN_MODE" = "a05-only-unsafe" ]; then
+            FORCE_SCAN_MODE=none
+            export FORCE_SCAN_MODE
+          fi
+          SCAN_RC=0
+          timeout 300 bash scripts/ci/scan-acceptance-artifacts.sh api || SCAN_RC=$?
+          echo "scan_rc=${SCAN_RC}" >> "$GITHUB_OUTPUT"
+          if [ "$SCAN_RC" -ne 0 ]; then
+            if [ "$SCAN_RC" -eq 1 ]; then
+              echo "scan_status=match" >> "$GITHUB_OUTPUT"
+            else
+              echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
+            fi
+            echo "::error::凭据扫描未通过（rc=${SCAN_RC}，关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）；不上传任何工件"
+            exit 1
+          fi
+          echo "scan_status=clean" >> "$GITHUB_OUTPUT"
+          echo "safe=true" >> "$GITHUB_OUTPUT"
+
       - name: 上传日志
-        if: always() && steps.artifact-secret-scan.outcome == 'success'
+        if: always() && steps.scan.outputs.safe == 'true' && steps.artifact-secret-scan.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: acceptance-${{ github.run_id }}
@@ -391,19 +598,356 @@ jobs:
             ${{ runner.temp }}/note-v1-ledger-verify.log
             ${{ runner.temp }}/note-v1-ledger-process.json
             ${{ runner.temp }}/seed-manifest.json
+            ${{ runner.temp }}/ops-logs-evidence.json
+            ${{ runner.temp }}/scan-api.json
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: 结果摘要
         if: always()
         run: |
           echo "### 接口验收结果" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.scan.outputs.safe }}" != "true" ]; then
+            echo "凭据扫描未通过：不上传工件，也不输出验收正文（关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [ -f "$RUNNER_TEMP/acceptance.log" ]; then
             grep -E '^(  ✅|  ❌|结果：)' "$RUNNER_TEMP/acceptance.log" >> "$GITHUB_STEP_SUMMARY" || true
           else
             echo "未生成验收日志（API 可能没起来）" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  # ══════════════════════════════════════════════════════════════════
+  # Q01 / e377：真实 PostgreSQL + 两个 API 进程
+  #
+  # 单进程 WebApplicationFactory 只能证明同一进程内的并发。这里让两个
+  # `dotnet run` 进程共享同一临时库：后启动进程轮换 token，旧 token 必须失效，
+  # 新 token 在双进程并发初始化时只能建出一个管理员。
+  # ══════════════════════════════════════════════════════════════════
+  first-admin-real-db:
+    name: 首次管理员真实双进程
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: pim_ci
+          POSTGRES_PASSWORD: pim_ci_temporary
+          POSTGRES_DB: pim_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DOTNET_VERSION: '8.0.x'
+      PROBE_CONN: "Host=127.0.0.1;Port=5432;Database=pim_q01_probe;Username=pim_ci;Password=pim_ci_temporary"
+      RATE_CONN: "Host=127.0.0.1;Port=5432;Database=pim_q01_rate;Username=pim_ci;Password=pim_ci_temporary"
+      FIRST_ADMIN_USERNAME: ci-first-admin
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Cache NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore + EF tools
+        run: |
+          dotnet restore Pim.sln
+          dotnet tool install --global dotnet-ef --version 8.0.11 || true
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          dotnet ef --version
+
+      - name: 独立探测库迁移
+        run: |
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          PGPASSWORD=pim_ci_temporary psql -h 127.0.0.1 -U pim_ci -d postgres \
+            -v ON_ERROR_STOP=1 -c 'CREATE DATABASE pim_q01_probe'
+          dotnet ef database update \
+            --project src/Pim.Infrastructure/Pim.Infrastructure.csproj \
+            --startup-project src/Pim.Api/Pim.Api.csproj \
+            --connection "$PROBE_CONN"
+
+      - name: 启动两个共享同库的 API 进程
+        run: |
+          set -euo pipefail
+          dotnet build src/Pim.Api/Pim.Api.csproj --no-restore
+          openssl genrsa -out "$RUNNER_TEMP/jwt.pem" 2048
+          umask 077
+          printf 'Ci-%s-Tmp!9' "$(openssl rand -hex 8)" > "$RUNNER_TEMP/first-admin-password"
+          chmod 600 "$RUNNER_TEMP/first-admin-password"
+
+          start_api() {
+            local port="$1"
+            local log="$2"
+            local log_dir="$3"
+            local bootstrap_log="$4"
+            mkdir -p "$log_dir" "$(dirname "$bootstrap_log")"
+            env \
+              ConnectionStrings__DefaultConnection="$PROBE_CONN" \
+              Jwt__PrivateKeyPath="$RUNNER_TEMP/jwt.pem" \
+              DataProtection__KeysPath="$RUNNER_TEMP/dp_keys" \
+              DisableHangfire=true \
+              PIM_LOG_DIR="$log_dir" \
+              PIM_BOOTSTRAP_LOG_PATH="$bootstrap_log" \
+              ASPNETCORE_ENVIRONMENT=Test \
+              ASPNETCORE_URLS="http://127.0.0.1:$port" \
+              dotnet run --project src/Pim.Api --no-build --no-restore --no-launch-profile \
+              > "$log" 2>&1 &
+            echo $! > "${log}.pid"
+            local ready=0
+            for _ in $(seq 1 90); do
+              if curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+                ready=1
+                break
+              fi
+              sleep 2
+            done
+            if [ "$ready" != "1" ]; then
+              bash scripts/ci/log-diagnostic.sh \
+                "API:$port 未在 180s 内就绪" "$log"
+              exit 1
+            fi
+          }
+
+          start_api 5999 "$RUNNER_TEMP/api-a.log" \
+            "$RUNNER_TEMP/pim-logs-a" \
+            "$RUNNER_TEMP/pim-bootstrap-a/pim-api-bootstrap.jsonl"
+          bash scripts/ci/bootstrap-token.sh extract \
+            "$RUNNER_TEMP/pim-bootstrap-a/pim-api-bootstrap.jsonl" \
+            "$RUNNER_TEMP/bootstrap-token-a"
+
+          # A 已完全启动后 B 才启动：B 启动时的轮换必须是最后一次 token 变更。
+          start_api 5998 "$RUNNER_TEMP/api-b.log" \
+            "$RUNNER_TEMP/pim-logs-b" \
+            "$RUNNER_TEMP/pim-bootstrap-b/pim-api-bootstrap.jsonl"
+          bash scripts/ci/bootstrap-token.sh extract \
+            "$RUNNER_TEMP/pim-bootstrap-b/pim-api-bootstrap.jsonl" \
+            "$RUNNER_TEMP/bootstrap-token-b"
+
+          for PAIR in A B; do
+            TOKEN_FILE="$RUNNER_TEMP/bootstrap-token-$(echo "$PAIR" | tr 'AB' 'ab')"
+            LOG_DIR="$RUNNER_TEMP/pim-logs-$(echo "$PAIR" | tr 'AB' 'ab')"
+            STDOUT_LOG="$RUNNER_TEMP/api-$(echo "$PAIR" | tr 'AB' 'ab').log"
+            API_LOG_LEAKS="$(grep -R -F -l -f "$TOKEN_FILE" "$LOG_DIR" 2>/dev/null | wc -l || true)"
+            if [ "$API_LOG_LEAKS" != "0" ]; then
+              echo "::error::进程 $PAIR 的 API 可读日志含启动令牌原值"
+              exit 1
+            fi
+            if grep -F -q -f "$TOKEN_FILE" "$STDOUT_LOG"; then
+              echo "::error::进程 $PAIR 的启动 stdout 含启动令牌原值"
+              exit 1
+            fi
+            echo "✅ 进程 $PAIR 私有启动日志可取 token；API 可读日志 0 处、stdout 0 处含原值"
+          done
+
+      - name: 双进程并发 / 重启 / 登录验收
+        run: |
+          set +e
+          PIM_BOOTSTRAP_TOKEN_A="$(cat "$RUNNER_TEMP/bootstrap-token-a")" \
+          PIM_BOOTSTRAP_TOKEN_B="$(cat "$RUNNER_TEMP/bootstrap-token-b")" \
+          FIRST_ADMIN_BASE_A="http://127.0.0.1:5999" \
+          FIRST_ADMIN_BASE_B="http://127.0.0.1:5998" \
+          FIRST_ADMIN_PASSWORD="$(cat "$RUNNER_TEMP/first-admin-password")" \
+          FIRST_ADMIN_USERNAME="$FIRST_ADMIN_USERNAME" \
+            python3 scripts/ci/first-admin-multiprocess-acceptance.py \
+            2>&1 | tee "$RUNNER_TEMP/first-admin-acceptance.log"
+          RC=${PIPESTATUS[0]}
+          exit $RC
+
+      - name: 停止 API
+        if: always()
+        run: |
+          pkill -f 'Pim.Api' 2>/dev/null || true
+          sleep 2
+          pkill -9 -f 'Pim.Api' 2>/dev/null || true
+
+      - name: 独立限流库迁移
+        run: |
+          set -euo pipefail
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          PGPASSWORD=pim_ci_temporary psql -h 127.0.0.1 -U pim_ci -d postgres \
+            -v ON_ERROR_STOP=1 -c 'CREATE DATABASE pim_q01_rate'
+          dotnet ef database update \
+            --project src/Pim.Infrastructure/Pim.Infrastructure.csproj \
+            --startup-project src/Pim.Api/Pim.Api.csproj \
+            --connection "$RATE_CONN"
+
+      - name: 启动限流隔离双进程
+        run: |
+          set -euo pipefail
+          openssl genrsa -out "$RUNNER_TEMP/jwt-rate.pem" 2048
+          umask 077
+          printf 'Ci-%s-Tmp!9' "$(openssl rand -hex 8)" > "$RUNNER_TEMP/rate-limit-password"
+          chmod 600 "$RUNNER_TEMP/rate-limit-password"
+
+          start_rate_api() {
+            local port="$1"
+            local log="$2"
+            local log_dir="$3"
+            local bootstrap_log="$4"
+            mkdir -p "$log_dir" "$(dirname "$bootstrap_log")"
+            env \
+              ConnectionStrings__DefaultConnection="$RATE_CONN" \
+              Jwt__PrivateKeyPath="$RUNNER_TEMP/jwt-rate.pem" \
+              DataProtection__KeysPath="$RUNNER_TEMP/dp_keys_rate" \
+              DisableHangfire=true \
+              PIM_LOG_DIR="$log_dir" \
+              PIM_BOOTSTRAP_LOG_PATH="$bootstrap_log" \
+              Auth__Setup__RateLimit__PermitLimit=6 \
+              Auth__Setup__RateLimit__WindowMinutes=15 \
+              ASPNETCORE_ENVIRONMENT=Test \
+              ASPNETCORE_URLS="http://127.0.0.1:$port" \
+              dotnet run --project src/Pim.Api --no-build --no-restore --no-launch-profile \
+              > "$log" 2>&1 &
+            echo $! > "${log}.pid"
+            local ready=0
+            for _ in $(seq 1 90); do
+              if curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+                ready=1
+                break
+              fi
+              sleep 2
+            done
+            if [ "$ready" != "1" ]; then
+              bash scripts/ci/log-diagnostic.sh \
+                "限流场景 API:$port 未在 180s 内就绪" "$log"
+              exit 1
+            fi
+          }
+
+          start_rate_api 5997 "$RUNNER_TEMP/api-rate-a.log" \
+            "$RUNNER_TEMP/pim-logs-rate-a" \
+            "$RUNNER_TEMP/pim-bootstrap-rate-a/pim-api-bootstrap.jsonl"
+          bash scripts/ci/bootstrap-token.sh extract \
+            "$RUNNER_TEMP/pim-bootstrap-rate-a/pim-api-bootstrap.jsonl" \
+            "$RUNNER_TEMP/bootstrap-token-rate-a"
+
+          # A 就绪后 B 才启动：B 的轮换使 A 日志里的 token 失效。
+          start_rate_api 5996 "$RUNNER_TEMP/api-rate-b.log" \
+            "$RUNNER_TEMP/pim-logs-rate-b" \
+            "$RUNNER_TEMP/pim-bootstrap-rate-b/pim-api-bootstrap.jsonl"
+          bash scripts/ci/bootstrap-token.sh extract \
+            "$RUNNER_TEMP/pim-bootstrap-rate-b/pim-api-bootstrap.jsonl" \
+            "$RUNNER_TEMP/bootstrap-token-rate-b"
+
+          for PAIR in a b; do
+            TOKEN_FILE="$RUNNER_TEMP/bootstrap-token-rate-$PAIR"
+            LOG_DIR="$RUNNER_TEMP/pim-logs-rate-$PAIR"
+            STDOUT_LOG="$RUNNER_TEMP/api-rate-$PAIR.log"
+            API_LOG_LEAKS="$(grep -R -F -l -f "$TOKEN_FILE" "$LOG_DIR" 2>/dev/null | wc -l || true)"
+            if [ "$API_LOG_LEAKS" != "0" ]; then
+              echo "::error::限流进程 $PAIR 的 API 可读日志含启动令牌原值"
+              exit 1
+            fi
+            if grep -F -q -f "$TOKEN_FILE" "$STDOUT_LOG"; then
+              echo "::error::限流进程 $PAIR 的启动 stdout 含启动令牌原值"
+              exit 1
+            fi
+            echo "✅ 限流进程 $PAIR 私有启动日志可取 token；API 可读日志 0 处、stdout 0 处含原值"
+          done
+
+      - name: 空库限流关闭优先级验收
+        run: |
+          set +e
+          PIM_BOOTSTRAP_TOKEN_A="$(cat "$RUNNER_TEMP/bootstrap-token-rate-a")" \
+          PIM_BOOTSTRAP_TOKEN_B="$(cat "$RUNNER_TEMP/bootstrap-token-rate-b")" \
+          FIRST_ADMIN_RATE_BASE_A="http://127.0.0.1:5997" \
+          FIRST_ADMIN_RATE_BASE_B="http://127.0.0.1:5996" \
+          FIRST_ADMIN_RATE_PASSWORD="$(cat "$RUNNER_TEMP/rate-limit-password")" \
+          FIRST_ADMIN_RATE_USERNAME="ci-rate-admin" \
+          FIRST_ADMIN_RATE_PROBE_MAX=12 \
+            python3 scripts/ci/first-admin-rate-limit-acceptance.py \
+            2>&1 | tee "$RUNNER_TEMP/rate-limit-acceptance.log"
+          RC=${PIPESTATUS[0]}
+          exit $RC
+
+      - name: 停止限流双进程
+        if: always()
+        run: |
+          pkill -f 'Pim.Api' 2>/dev/null || true
+          sleep 2
+          pkill -9 -f 'Pim.Api' 2>/dev/null || true
+
+      - name: 校验初始化关闭路径未记录解析细节或夹具凭据
+        if: always()
+        run: |
+          set -euo pipefail
+          for LOG in "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
+            "$RUNNER_TEMP/first-admin-acceptance.log" \
+            "$RUNNER_TEMP/api-rate-a.log" "$RUNNER_TEMP/api-rate-b.log" \
+            "$RUNNER_TEMP/rate-limit-acceptance.log"; do
+            [ -f "$LOG" ] || continue
+            if grep -aqE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-(token|password)-not-issued' "$LOG"; then
+              echo "::error::初始化关闭路径的解析细节或夹具凭据进入了日志工件: $LOG"
+              exit 1
+            fi
+          done
+          echo "✅ 初始化关闭路径未在日志工件留下解析细节或夹具凭据"
+
+      - name: 上传前脱敏与逐值检查
+        id: scan
+        if: always()
+        env:
+          FORCE_SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_scan_mode || 'none' }}
+        run: |
+          echo "safe=false" >> "$GITHUB_OUTPUT"
+          echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ]; then
+            FORCE_SCAN_MODE=unsafe
+            export FORCE_SCAN_MODE
+          fi
+          if [ "$FORCE_SCAN_MODE" = "a05-only-unsafe" ]; then
+            FORCE_SCAN_MODE=none
+            export FORCE_SCAN_MODE
+          fi
+          SCAN_RC=0
+          timeout 300 bash scripts/ci/scan-acceptance-artifacts.sh multiprocess || SCAN_RC=$?
+          echo "scan_rc=${SCAN_RC}" >> "$GITHUB_OUTPUT"
+          if [ "$SCAN_RC" -ne 0 ]; then
+            if [ "$SCAN_RC" -eq 1 ]; then
+              echo "scan_status=match" >> "$GITHUB_OUTPUT"
+            else
+              echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
+            fi
+            echo "::error::凭据扫描未通过（rc=${SCAN_RC}，关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）；不上传任何工件"
+            exit 1
+          fi
+          echo "scan_status=clean" >> "$GITHUB_OUTPUT"
+          echo "safe=true" >> "$GITHUB_OUTPUT"
+
+      - name: 上传真实双进程证据
+        if: always() && steps.scan.outputs.safe == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: first-admin-real-db-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/first-admin-acceptance.log
+            ${{ runner.temp }}/api-a.log
+            ${{ runner.temp }}/api-b.log
+            ${{ runner.temp }}/rate-limit-acceptance.log
+            ${{ runner.temp }}/api-rate-a.log
+            ${{ runner.temp }}/api-rate-b.log
+            ${{ runner.temp }}/scan-multiprocess.json
+          retention-days: 14
+          if-no-files-found: error
 
   # ══════════════════════════════════════════════════════════════════
   # 前端 + 模拟上游验收
@@ -492,9 +1036,14 @@ jobs:
           export DataProtection__KeysPath="$RUNNER_TEMP/dp_keys"
           export PIM_OPS_KEY="$PIM_OPS_KEY"
           export PIM_OPS_RO_CONNECTION="$PIM_TEST_CONN"
-          # 笔记材料落到一次性临时目录（默认 /data 在 runner 上不可写），不碰宿主机 /data。
+          export PIM_LOG_DIR="$RUNNER_TEMP/pim-logs"
+          export PIM_BOOTSTRAP_LOG_PATH="$RUNNER_TEMP/pim-bootstrap/pim-api-bootstrap.jsonl"
+          mkdir -p "$PIM_LOG_DIR" "$RUNNER_TEMP/pim-bootstrap"
+          # 笔记材料与文件模块分片都必须离开 runner 上不可写的 /data。
           export NativeNotes__StorageRoot="$RUNNER_TEMP/native-notes"
           export ManagedStorage__Root="$RUNNER_TEMP/native-notes/binary"
+          # A05 浏览器直接请求 Test API；只放行本次 preview 来源。
+          export Cors__AllowedOrigins="http://127.0.0.1:4173"
           export ASPNETCORE_ENVIRONMENT=Test
           export ASPNETCORE_URLS=http://127.0.0.1:5999
 
@@ -513,11 +1062,32 @@ jobs:
             sleep 2
           done
           if [ "$READY" != "1" ]; then
-            echo "::error::API 未在 180s 内就绪"
-            tail -60 "$RUNNER_TEMP/api.log" || true
+            bash scripts/ci/log-diagnostic.sh \
+              "Web 验收 API 未在 180s 内就绪" "$RUNNER_TEMP/api.log"
             exit 1
           fi
           echo "✅ API 就绪"
+
+          # Q01：token 只写私有启动日志，提取到 runner 内存/600 文件后立即脱敏。
+          bash scripts/ci/bootstrap-token.sh extract \
+            "$PIM_BOOTSTRAP_LOG_PATH" "$RUNNER_TEMP/bootstrap-token"
+          API_LOG_LEAKS="$(grep -R -F -l -f "$RUNNER_TEMP/bootstrap-token" "$PIM_LOG_DIR" 2>/dev/null | wc -l || true)"
+          if [ "$API_LOG_LEAKS" != "0" ]; then
+            echo "::error::Web 验收 API 可读日志文件含启动令牌原值"
+            exit 1
+          fi
+          if grep -F -q -f "$RUNNER_TEMP/bootstrap-token" "$RUNNER_TEMP/api.log"; then
+            echo "::error::Web 验收服务启动 stdout 含启动令牌原值"
+            exit 1
+          fi
+          echo "✅ 私有启动日志可取本轮 token；API 可读日志 0 处、启动 stdout 0 处含原值"
+          umask 077
+          printf 'Ci-%s-Tmp!9' "$(openssl rand -hex 8)" > "$RUNNER_TEMP/acceptance-password"
+          chmod 600 "$RUNNER_TEMP/acceptance-password"
+          # A05 合成账号密码只存在于本次 runner 的 600 文件中，不写日志、不进工件。
+          umask 077
+          printf 'A05-%s-Tmp!9' "$(openssl rand -hex 8)" > "$RUNNER_TEMP/a05-password"
+          chmod 600 "$RUNNER_TEMP/a05-password"
 
           # 等 fake-ai
           for _ in $(seq 1 30); do
@@ -527,7 +1097,9 @@ jobs:
             sleep 1
           done
           curl -sf "http://127.0.0.1:$FAKE_AI_PORT/health" >/dev/null || {
-            echo "::error::fake-ai-server 未就绪"; tail -30 "$RUNNER_TEMP/fake-ai.log"; exit 1; }
+            bash scripts/ci/log-diagnostic.sh \
+              "fake-ai-server 未就绪" "$RUNNER_TEMP/fake-ai.log"
+            exit 1; }
 
       - name: 前端安装 + 构建
         working-directory: web/client-web
@@ -535,15 +1107,21 @@ jobs:
           npm ci
           npm run build
 
-      - name: 安装 Playwright 浏览器
+      - name: 安装 Chromium（首次管理员 + A05 目录浏览器验收）
         working-directory: web/client-web
         run: npx playwright install --with-deps chromium
+
+      - name: 浏览器失败输出脱敏自检
+        working-directory: web/client-web
+        env:
+          PIM_QA_SAFE_OUTPUT_SELF_TEST: '1'
+        run: node scripts/qa-first-admin.mjs
 
       - name: 起 preview 并做冒烟检查
         run: |
           set -euo pipefail
           cd web/client-web
-          nohup npm run preview -- --host 127.0.0.1 --port 4173 \
+          PIM_API_TARGET="$API_BASE" nohup npm run preview -- --host 127.0.0.1 --port 4173 \
             > "$RUNNER_TEMP/preview.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/preview.pid"
 
@@ -553,8 +1131,8 @@ jobs:
             sleep 1
           done
           if [ "$READY" != "1" ]; then
-            echo "::error::vite preview 未在 45s 内就绪"
-            tail -40 "$RUNNER_TEMP/preview.log" || true
+            bash scripts/ci/log-diagnostic.sh \
+              "vite preview 未在 45s 内就绪" "$RUNNER_TEMP/preview.log"
             exit 1
           fi
 
@@ -573,7 +1151,15 @@ jobs:
           ASSET=$(echo "$HTML" | grep -oE '/assets/[^"]+\.js' | head -1 || true)
           if [ -n "$ASSET" ]; then
             CODE=$(curl -sf -o /dev/null -w '%{http_code}' "http://127.0.0.1:4173$ASSET" || echo 000)
-            [ "$CODE" = "200" ] && ok "构建产物可访问（$ASSET）" || bad "构建产物 $ASSET 返回 $CODE"
+            case "$CODE" in
+              [0-9][0-9][0-9]) HTTP_STATUS="$CODE" ;;
+              *) HTTP_STATUS="000" ;;
+            esac
+            if [ "$HTTP_STATUS" = "200" ]; then
+              ok "构建产物可访问"
+            else
+              bad "构建产物不可访问（http_status=$HTTP_STATUS）"
+            fi
           else
             bad "首页里找不到 /assets/*.js 引用"
           fi
@@ -590,7 +1176,7 @@ jobs:
           RESP=$(curl -sf -X POST "http://127.0.0.1:$FAKE_AI_PORT/v1/chat/completions" \
             -H 'content-type: application/json' \
             -d '{"model":"fake-text","messages":[{"role":"user","content":"hi"}]}' || true)
-          echo "$RESP" | grep -q 'chat.completion' && ok "模拟上游返回 chat.completion" || bad "模拟上游响应异常：${RESP:0:120}"
+          echo "$RESP" | grep -q 'chat.completion' && ok "模拟上游返回 chat.completion" || bad "模拟上游响应异常（固定分类，不回显正文）"
 
           # 四者共存：API + fake-ai + preview 同时在跑
           pgrep -f 'Pim.Api' >/dev/null && ok "API 进程存活" || bad "API 进程已退出"
@@ -613,6 +1199,34 @@ jobs:
             | tee "$RUNNER_TEMP/a02-a04-browser.log"
           RC=${PIPESTATUS[0]}
           echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          exit $RC
+
+      - name: 首次管理员浏览器验收
+        working-directory: web/client-web
+        env:
+          PIM_QA_BASE: http://127.0.0.1:4173
+          PIM_QA_ADMIN_USERNAME: qa-first-admin
+          PIM_QA_MEMBER_USERNAME: qa-member
+        run: |
+          export PIM_BOOTSTRAP_TOKEN="$(cat "$RUNNER_TEMP/bootstrap-token")"
+          export PIM_QA_PASSWORD="$(cat "$RUNNER_TEMP/acceptance-password")"
+          node scripts/qa-first-admin.mjs
+      # A05 正式目录入口：真实 Chromium + 真实 Test API + 本次一次性 PostgreSQL。
+      # 目录元数据走真实 API，浏览器只操作可见页面；不使用生产数据或外部账号。
+      - name: A05 目录真实浏览器验收
+        working-directory: web/client-web
+        env:
+          A05_API_BASE: ${{ env.API_BASE }}
+          A05_WEB_BASE: http://127.0.0.1:4173
+          A05_ARTIFACT_DIR: ${{ runner.temp }}/a05-directory-browser
+          A05_ADMIN_USERNAME: qa-first-admin
+        run: |
+          set +e
+          A05_ADMIN_PASSWORD="$(cat "$RUNNER_TEMP/acceptance-password")" \
+          A05_ACCEPTANCE_PASSWORD="$(cat "$RUNNER_TEMP/a05-password")" \
+            node scripts/a05-directory-acceptance.mjs 2>&1 \
+            | tee "$RUNNER_TEMP/a05-directory-browser.log"
+          RC=${PIPESTATUS[0]}
           exit $RC
 
       - name: 停止服务
@@ -640,8 +1254,147 @@ jobs:
             "$RUNNER_TEMP/fake-ai.log" \
             "$RUNNER_TEMP/preview.log"
 
+      - name: A05 工件凭据扫描
+        if: always()
+        run: |
+          set -euo pipefail
+          ARTIFACT="$RUNNER_TEMP/a05-directory-browser"
+          LOG="$RUNNER_TEMP/a05-directory-browser.log"
+          SCAN=()
+          for FILE in "$LOG" "$RUNNER_TEMP/api.log" \
+            "$RUNNER_TEMP/fake-ai.log" "$RUNNER_TEMP/preview.log"; do
+            [ -f "$FILE" ] && SCAN+=("$FILE")
+          done
+          if [ -d "$ARTIFACT" ]; then
+            while IFS= read -r -d '' FILE; do
+              SCAN+=("$FILE")
+            done < <(find "$ARTIFACT" -type f -print0)
+          fi
+          if [ "${#SCAN[@]}" -eq 0 ]; then
+            echo "::warning::A05 未产生可扫描工件"
+            exit 0
+          fi
+          for PASSWORD_FILE in \
+            "$RUNNER_TEMP/a05-password" \
+            "$RUNNER_TEMP/acceptance-password"; do
+            if [ ! -s "$PASSWORD_FILE" ]; then
+              echo "::error::缺少 A05 验收临时密码文件，无法确认工件未泄漏凭据"
+              exit 1
+            fi
+            if grep -a -F -f "$PASSWORD_FILE" "${SCAN[@]}" >/dev/null; then
+              echo "::error::A05 验收临时密码出现在工件中"
+              exit 1
+            fi
+          done
+          if grep -a -n -E '"(accessToken|refreshToken)"[[:space:]]*:|pim\.(accessToken|refreshToken)[[:space:]]*[=:]|Authorization:[[:space:]]*Bearer' \
+            "${SCAN[@]}" >/dev/null; then
+            echo "::error::A05 验收工件疑似包含访问令牌"
+            exit 1
+          fi
+          echo "✅ A05 工件未包含本次临时密码或访问令牌"
+
+      - name: 生成 A05 工件 SHA-256
+        if: always()
+        run: |
+          set -euo pipefail
+          ARTIFACT="$RUNNER_TEMP/a05-directory-browser"
+          mkdir -p "$ARTIFACT"
+          (
+            cd "$RUNNER_TEMP"
+            if [ -d a05-directory-browser ]; then
+              find a05-directory-browser -type f ! -name SHA256SUMS -print0 \
+                | sort -z | xargs -0 -r sha256sum
+            fi
+            [ -f a05-directory-browser.log ] && sha256sum a05-directory-browser.log
+          ) > "$ARTIFACT/SHA256SUMS"
+          cat "$ARTIFACT/SHA256SUMS"
+
+      - name: A05 结果摘要
+        if: always()
+        run: |
+          {
+            echo "### A05 目录真实浏览器验收"
+            echo ""
+            if [ -f "$RUNNER_TEMP/a05-directory-browser.log" ]; then
+              grep -E '^(PASS|FAIL) |^A05 browser acceptance:' \
+                "$RUNNER_TEMP/a05-directory-browser.log" || true
+            else
+              echo "未生成 A05 浏览器日志"
+            fi
+            if [ -f "$RUNNER_TEMP/a05-directory-browser/SHA256SUMS" ]; then
+              echo ""
+              echo '```'
+              cat "$RUNNER_TEMP/a05-directory-browser/SHA256SUMS"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传前脱敏与逐值检查
+        id: scan
+        if: always()
+        env:
+          FORCE_SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_scan_mode || 'none' }}
+        run: |
+          echo "safe=false" >> "$GITHUB_OUTPUT"
+          echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ]; then
+            FORCE_SCAN_MODE=unsafe
+            export FORCE_SCAN_MODE
+          fi
+          if [ "$FORCE_SCAN_MODE" = "a05-only-unsafe" ]; then
+            FORCE_SCAN_MODE=none
+            export FORCE_SCAN_MODE
+          fi
+          SCAN_RC=0
+          timeout 300 bash scripts/ci/scan-acceptance-artifacts.sh web || SCAN_RC=$?
+          echo "scan_rc=${SCAN_RC}" >> "$GITHUB_OUTPUT"
+          if [ "$SCAN_RC" -ne 0 ]; then
+            if [ "$SCAN_RC" -eq 1 ]; then
+              echo "scan_status=match" >> "$GITHUB_OUTPUT"
+            else
+              echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
+            fi
+            echo "::error::凭据扫描未通过（rc=${SCAN_RC}，关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）；不上传任何工件"
+            exit 1
+          fi
+          echo "scan_status=clean" >> "$GITHUB_OUTPUT"
+          echo "safe=true" >> "$GITHUB_OUTPUT"
+
+      - name: A05 专用上传前脱敏与逐值检查
+        id: a05scan
+        if: always()
+        env:
+          REQUESTED_SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_scan_mode || 'none' }}
+        run: |
+          echo "safe=false" >> "$GITHUB_OUTPUT"
+          echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          FORCE_SCAN_MODE="$REQUESTED_SCAN_MODE"
+          if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ] || [ "$FORCE_SCAN_MODE" = "a05-only-unsafe" ]; then
+            FORCE_SCAN_MODE=none
+            export FORCE_A05_SCAN_MODE=unsafe
+          else
+            export FORCE_A05_SCAN_MODE="$REQUESTED_SCAN_MODE"
+          fi
+          export FORCE_SCAN_MODE
+          SCAN_RC=0
+          timeout 300 bash scripts/ci/scan-acceptance-artifacts.sh a05 || SCAN_RC=$?
+          echo "scan_rc=${SCAN_RC}" >> "$GITHUB_OUTPUT"
+          if [ "$SCAN_RC" -ne 0 ]; then
+            if [ "$SCAN_RC" -eq 1 ]; then
+              echo "scan_status=match" >> "$GITHUB_OUTPUT"
+            else
+              echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
+            fi
+            echo "::error::A05 专用凭据扫描未通过（rc=${SCAN_RC}，关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）；不上传任何 Web 工件"
+            exit 1
+          fi
+          echo "scan_status=clean" >> "$GITHUB_OUTPUT"
+          echo "safe=true" >> "$GITHUB_OUTPUT"
+
       - name: 上传日志
-        if: always() && steps.browser-artifact-secret-scan.outcome == 'success'
+        if: always() && steps.scan.outputs.safe == 'true' && steps.a05scan.outputs.safe == 'true' && steps.browser-artifact-secret-scan.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: web-acceptance-${{ github.run_id }}
@@ -651,6 +1404,10 @@ jobs:
             ${{ runner.temp }}/preview.log
             ${{ runner.temp }}/a02-a04-browser.log
             ${{ runner.temp }}/a02-a04-browser
+            ${{ runner.temp }}/scan-web.json
+            ${{ runner.temp }}/scan-a05.json
+            ${{ runner.temp }}/a05-directory-browser.log
+            ${{ runner.temp }}/a05-directory-browser
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error
 

@@ -11,6 +11,8 @@ export interface NoteDraftSnapshot {
   readonly title: string
   readonly blocks: readonly MaterialDraftBlock[]
   readonly baseVersionId: string | null
+  /** Folder context for a brand-new note; null/undefined means the actual root. */
+  readonly folderId?: string | null
 }
 
 type SavedMarkdownDraftBlock = {
@@ -62,6 +64,8 @@ export interface StoredNoteDraft {
   readonly title: string
   readonly blocks: readonly StoredNoteDraftBlock[]
   readonly baseVersionId: string | null
+  /** Actual folder at the time the draft was written; null is the root, not "unknown". */
+  readonly folderId: string | null
   readonly updatedAt: string
   /** Local compare-and-swap revision; stale writers must not overwrite a newer tab. */
   readonly localRevision: number
@@ -212,24 +216,38 @@ function isStoredBlock(value: unknown): value is StoredNoteDraftBlock {
   return false
 }
 
-function isStoredDraft(value: unknown): value is StoredNoteDraft {
-  if (!isRecord(value) || value.schemaVersion !== 1) return false
+function normalizeStoredDraft(value: unknown): StoredNoteDraft | null {
+  if (!isRecord(value) || value.schemaVersion !== 1) return null
   if (!isRecord(value.binding) ||
       typeof value.binding.ownerId !== 'string' ||
       typeof value.binding.serverBinding !== 'string' ||
-      typeof value.binding.noteId !== 'string') return false
+      typeof value.binding.noteId !== 'string') return null
   if (typeof value.title !== 'string' ||
       !Array.isArray(value.blocks) ||
       !value.blocks.every(isStoredBlock) ||
       (value.baseVersionId !== null && typeof value.baseVersionId !== 'string') ||
+      (value.folderId !== undefined && value.folderId !== null && typeof value.folderId !== 'string') ||
       typeof value.updatedAt !== 'string' ||
       !Number.isSafeInteger(value.localRevision) ||
       Number(value.localRevision) < 0 ||
       typeof value.localWriteId !== 'string' ||
-      !value.localWriteId) return false
+      !value.localWriteId) return null
   if (value.omittedAttachmentCount !== undefined &&
-      (!Number.isSafeInteger(value.omittedAttachmentCount) || Number(value.omittedAttachmentCount) < 0)) return false
-  return true
+      (!Number.isSafeInteger(value.omittedAttachmentCount) || Number(value.omittedAttachmentCount) < 0)) return null
+  return {
+    schemaVersion: 1,
+    binding: value.binding as unknown as NoteDraftScope,
+    title: value.title,
+    blocks: value.blocks as StoredNoteDraftBlock[],
+    baseVersionId: value.baseVersionId as string | null,
+    folderId: typeof value.folderId === 'string' ? value.folderId : null,
+    updatedAt: value.updatedAt,
+    localRevision: value.localRevision as number,
+    localWriteId: value.localWriteId,
+    ...(value.omittedAttachmentCount !== undefined
+      ? { omittedAttachmentCount: value.omittedAttachmentCount as number }
+      : {}),
+  }
 }
 
 function normalizeLegacyDraft(
@@ -248,6 +266,7 @@ function normalizeLegacyDraft(
     title: value.title,
     blocks: value.blocks,
     baseVersionId: value.baseVersionId ?? null,
+    folderId: null,
     updatedAt: value.updatedAt,
     localRevision: 0,
     localWriteId: `legacy-${newWriteId()}`,
@@ -277,7 +296,7 @@ function readDraft(
   } catch {
     return corruptResult(raw, key)
   }
-  const normalized = normalizeLegacyDraft(parsed, scope) ?? (isStoredDraft(parsed) ? parsed : null)
+  const normalized = normalizeLegacyDraft(parsed, scope) ?? normalizeStoredDraft(parsed)
   if (!normalized) return corruptResult(raw, key)
   if (!sameScope(normalized.binding, scope)) {
     return {
@@ -422,7 +441,8 @@ function serializeSnapshot(
 }
 
 function storedDraftMatchesSnapshot(draft: StoredNoteDraft, snapshot: NoteDraftSnapshot): boolean {
-  if (draft.title !== snapshot.title || draft.baseVersionId !== snapshot.baseVersionId) return false
+  if (draft.title !== snapshot.title || draft.baseVersionId !== snapshot.baseVersionId ||
+      draft.folderId !== (snapshot.folderId ?? null)) return false
   const omittedAttachmentCount = draft.omittedAttachmentCount ?? 0
   const serialized = serializeSnapshot(snapshot, omittedAttachmentCount > 0)
   return serialized.omittedAttachmentCount === omittedAttachmentCount &&
@@ -452,6 +472,7 @@ function recordFor(
     title: snapshot.title,
     blocks: serialized.blocks,
     baseVersionId: snapshot.baseVersionId,
+    folderId: snapshot.folderId ?? null,
     updatedAt: nowIso(now),
     localRevision: (previous?.localRevision ?? 0) + 1,
     localWriteId: newWriteId(),
@@ -507,6 +528,7 @@ export function saveNoteDraft(
       title: snapshot.title,
       blocks: serializeSnapshot(snapshot, false).blocks,
       baseVersionId: snapshot.baseVersionId,
+      folderId: snapshot.folderId ?? null,
       updatedAt: nowIso(now),
       localRevision: revision,
       localWriteId: newWriteId(),

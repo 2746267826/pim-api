@@ -1,36 +1,34 @@
 # 认证、用户管理与 AI 域接口规格（/api/v1/auth、/api/v1/admin、/api/v1/ai）
 > 基地址 `/api/v1`；响应封装 `ApiResponse<T>` = `{ code, message, data, timestamp }`（`code=0` 成功）；下文"响应 data"均指 `data` 字段内容；列表分页封装 `PagedResult<T>` = `{ items[], totalCount, page, pageSize, totalPages }`（注意 totalCount）。
 > 认证图例：JWT = `Authorization: Bearer <accessToken>`；匿名 = 无需认证；Admin = JWT 且 role=admin；OpsKey = 请求头 `X-PIM-Ops-Key`。
-> 本域说明：auth 组中 `/login`、`/refresh` 为匿名；`/register` 默认关闭（仅 `users` 表为空时可用，否则 403 code=40304）；`/me`、`/password` 要求 JWT；admin 组整体要求 Admin（AdminEndpoints.cs:15-16）；ai 组整体要求 Admin（AiEndpoints.cs:12-13）。序列化约定：ASP.NET Core 默认 camelCase；`AiRequestStatus` 枚举标注 `[JsonConverter(typeof(JsonStringEnumConverter))]`（AiEnums.cs:12），序列化为 PascalCase 字符串（`Succeeded`/`Failed`/`Blocked`/`TimedOut`/`FailedValidation`）。
+> 本域说明：auth 组中 `/login`、`/refresh` 为匿名；Q01 起公开注册已移除，空库首个管理员改走 `/api/setup/status` + `/api/setup/initialize`；`/me`、`/password` 要求 JWT；admin 组整体要求 Admin（AdminEndpoints.cs:15-16）；ai 组整体要求 Admin（AiEndpoints.cs:12-13）。序列化约定：ASP.NET Core 默认 camelCase；`AiRequestStatus` 枚举标注 `[JsonConverter(typeof(JsonStringEnumConverter))]`（AiEnums.cs:12），序列化为 PascalCase 字符串（`Succeeded`/`Failed`/`Blocked`/`TimedOut`/`FailedValidation`）。
 
 ---
 
 ## 认证（Auth）
 
-### POST /api/v1/auth/register
-- 用途：注册新用户并直接返回令牌（注册即登录）。**默认关闭**：仅当 `users` 表为空（全新部署引导，首个用户为 `admin`）或后端开启 `Auth:AllowPublicRegistration` 时可用；库非空且未开开关时返回 403 code=40304（`公开注册已关闭，请联系管理员创建账号`），且不写任何行。
-- 认证：匿名
-- Web 前端使用：**否**（前端已移除全部注册入口，账号由管理员创建；见 REQ-11）
-- Path 参数：无
-- Query 参数：无
-- Body（`RegisterRequest`，AuthDtos.cs:5-10）：
+### GET /api/setup/status
+- 用途：Web 首屏判断是否为空库。只返回 `{ needsSetup: boolean }`，不暴露任何用户存在性细节。
+- 认证：匿名；响应带 `Cache-Control: no-store, no-cache, must-revalidate, max-age=0`，禁止缓存过时状态。
+- Web 前端使用：是（FirstAdminGate，页面打开先请求）
+- 响应 data：HTTP 200，裸对象 `{ needsSetup }`（不套 `ApiResponse`）
+- 错误：500 `StringApiResponse`
+- 来源：后端 `src/Pim.Api/Endpoints/SetupEndpoints.cs`；前端 `web/client-web/src/api/setup.ts`
+
+### POST /api/setup/initialize
+- 用途：空库创建首个管理员。必须同时提交服务启动日志中的一次性 bootstrap token、用户名、密码；成功后 token 立即作废，入口关闭。
+- 认证：匿名（受固定窗口限流；默认同一 IP 15 分钟 10 次，429 带 `Retry-After`）
+- Web 前端使用：是（FirstAdminPage）
+- Body（`SetupInitializeRequest`）：
   | 字段 | 类型 | 必填 | 说明 |
-  | username | string | 是 | ≤50 字符；为空返回 400 code=40001 |
-  | email | string | 是 | ≤255 字符且须通过 EmailAddressAttribute 校验，否则 400 code=40002/40003；入库前转小写（AuthEndpoints.cs:27） |
-  | password | string | 是 | 8~100 字符，否则 400 code=40004/40007 |
-  | displayName | string | 否 | ≤100 字符（超长 400 code=40008）；缺省时取 username（AuthEndpoints.cs:28-30） |
-- 响应 data：HTTP 201，`AuthResponse`（AuthDtos.cs:21-26）
-  | 字段 | 类型 | 说明 |
-  | accessToken | string | JWT 访问令牌 |
-  | refreshToken | string | 刷新令牌（SHA256 哈希后落库，有效期 7 天，AuthEndpoints.cs:88-93） |
-  | expiresAt | string (ISO-8601) | 访问令牌过期时间 = 签发时刻 + 15 分钟 |
-  | user.id | string (UUID) | 用户 ID |
-  | user.username | string | 用户名 |
-  | user.displayName | string | 显示名 |
-  | user.role | string | `admin` \| `user`；`users` 表为空时首个注册用户为 `admin`（AuthEndpoints.cs、AdminBootstrap.DetermineRegistrationRoleAsync）；表非空时需管理员创建（或后端开启注册开关）；并发首注册竞争中已有更早管理员则降级为 `user` |
-- 错误：403 code=40304 `公开注册已关闭，请联系管理员创建账号`（关闭判定**先于**参数校验：库非空且未开开关时，非法载荷同样返回 403 而不是 400）；400（40001~40008 参数校验）；409 code=01003 `用户名已存在`；409 code=01004 `邮箱已存在`；并发唯一索引冲突 409 code=01003 `用户名已存在或邮箱已存在`
-- 来源：后端 `src/Pim.Api/Endpoints/AuthEndpoints.cs:19`；DTO `src/Pim.Api/DTOs/AuthDtos.cs:5`；前端 `src/client-web/src/auth/AuthContext.tsx:61`（请求 `src/client-web/src/api/client.ts:141`）
-- 备注：前端类型 `AuthResponse`（types/index.ts:8-14）与后端一致。
+  | token | string | 是 | 服务启动日志的 `PIM_BOOTSTRAP_TOKEN=...`；24 小时有效，空库重启轮换，成功即作废 |
+  | username | string | 是 | ≤50 字符；成为 `admin`，登录邮箱使用 `setup.invalid` 占位域 |
+  | password | string | 是 | 8~100 字符 |
+- 响应 data：HTTP 201，`StringApiResponse`（仅结果文案，不返回 token、密码或用户信息）
+- 错误：400 code=40010 `token 或参数无效`（token 缺失/错误/过期/已消费与参数非法统一文案）；404（库已非空，入口关闭）；429（限流）；500
+- 来源：后端 `src/Pim.Api/Endpoints/SetupEndpoints.cs`、`src/Pim.Infrastructure/Auth/FirstAdminSetupService.cs`；前端 `web/client-web/src/features/auth/pages/first-admin-page.tsx`
+
+> 已移除（Q01 / e377）：`POST /api/v1/auth/register`。空库首个管理员改由上方的 setup 入口创建；库非空后账号只能由管理员在 `/api/v1/admin/users` 创建。
 
 ### POST /api/v1/auth/login
 - 用途：用户名或邮箱 + 密码登录，换取令牌。
@@ -42,7 +40,7 @@
   | 字段 | 类型 | 必填 | 说明 |
   | username | string | 是 | 用户名或邮箱均可（`u.Username == request.Username || u.Email == request.Username`，AuthEndpoints.cs:129-130） |
   | password | string | 是 | 密码明文（bcrypt 校验） |
-- 响应 data：HTTP 200，`AuthResponse`（同 register：accessToken/refreshToken/expiresAt/user，expiresAt = 签发 + 15 分钟，refreshToken 7 天）
+- 响应 data：HTTP 200，`AuthResponse`（accessToken/refreshToken/expiresAt/user，expiresAt = 签发 + 15 分钟，refreshToken 7 天）
 - 错误：429（限流，带 `Retry-After: 900`，空 body）；403 code=40030 `账号已停用，请联系管理员`（用户存在且密码正确但 isActive=false，AuthEndpoints.cs:137-141）；401 空 body（用户不存在或密码错误，AuthEndpoints.cs:153）
 - 来源：后端 `src/Pim.Api/Endpoints/AuthEndpoints.cs:104`；前端 `src/client-web/src/auth/AuthContext.tsx:47`
 - 备注：登录成功/失败均写入 `login_attempts` 表用于限流统计（AuthEndpoints.cs:145-150、156-161）。
@@ -56,7 +54,7 @@
 - Body（`RefreshRequest`，AuthDtos.cs:17-19）：
   | 字段 | 类型 | 必填 | 说明 |
   | refreshToken | string | 是 | 未吊销且未过期的刷新令牌（按 SHA256 哈希匹配库记录，AuthEndpoints.cs:198-203） |
-- 响应 data：HTTP 200，`AuthResponse`（同 register；新 refreshToken 有效期 7 天）
+- 响应 data：HTTP 200，`AuthResponse`（新 refreshToken 有效期 7 天）
 - 错误：401 空 body——token 查不到/已吊销/已过期（AuthEndpoints.cs:205-206），或对应用户不存在/已停用（AuthEndpoints.cs:212）
 - 来源：后端 `src/Pim.Api/Endpoints/AuthEndpoints.cs:192`；前端 `src/client-web/src/api/client.ts:77`（调用点 client.ts:114-118、401 触发点 client.ts:248-262）
 - 备注（前端刷新流程）：旧 token 在校验通过后立即置 `RevokedAt`（AuthEndpoints.cs:209），实现单次有效轮换。前端在 `apiFetchResponse` 中对任意请求的 401 调用 `refreshAccessToken()`，成功后用新 accessToken 重放原请求；失败则清除令牌并广播登出（client.ts:248-262）。并发保护：模块级单一共享 `refreshPromise`，并发 401 只发起一次 refresh，其余等待同一 Promise（client.ts:78、129-134）；刷新结果仅在 `generation` 与 refreshToken 未变化时生效（client.ts:122-124），避免过期响应覆盖新状态。Android 内嵌模式（/embed/android/）改走 bridge.refreshToken，不走该 HTTP 端点（client.ts:81-108）。
