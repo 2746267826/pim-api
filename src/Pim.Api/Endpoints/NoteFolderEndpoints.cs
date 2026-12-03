@@ -55,11 +55,14 @@ public static class NoteFolderEndpoints
         group.MapGet("/directory", async (NoteMaterialUploadStore store,
             NoteProcessingService processing, ICurrentUserService user, CancellationToken ct,
             [FromQuery] Guid? folderId = null, [FromQuery] bool includeDescendants = true,
-            [FromQuery] int offset = 0, [FromQuery] int limit = 50) =>
+            [FromQuery] int offset = 0, [FromQuery] int limit = 50,
+            [FromQuery] string? sort = null, [FromQuery] string? cursor = null) =>
             Results.Ok(ApiResponse<NativeNoteDirectoryPageDto>.Ok(
                 await store.ListDirectoryAsync(UserId(user), folderId, includeDescendants,
-                    offset, limit, processing.GetNativeNoteListSummaryAsync, ct))))
+                    offset, limit, NoteMaterialEndpoints.ParseSort(sort), cursor,
+                    processing.GetNativeNoteListSummaryAsync, ct))))
             .Produces<ApiResponse<NativeNoteDirectoryPageDto>>().Produces(400).Produces(401)
+            .Produces<ApiResponse<string>>(409)
             .Produces<ApiResponse<string>>(404);
 
         return endpoints;

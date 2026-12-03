@@ -24,11 +24,12 @@ from pathlib import Path
 
 
 STEP_START = re.compile(r"^      - name: (.+)$")
-UPLOAD_GATE = "if: always() && steps.scan.outputs.safe == 'true'"
-A05_UPLOAD_GATE = (
+UPLOAD_GATE = (
     "if: always() && steps.scan.outputs.safe == 'true'"
-    " && steps.a05scan.outputs.safe == 'true'"
+    " && steps.setup-log-gate.outputs.safe == 'true'"
+    " && steps.setup-log-gate.outcome == 'success'"
 )
+A05_UPLOAD_GATE = UPLOAD_GATE + " && steps.a05scan.outputs.safe == 'true'"
 SCAN_INIT_OUTPUTS = (
     'echo "safe=false" >> "$GITHUB_OUTPUT"\n'
     '          echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"'
@@ -55,6 +56,8 @@ FAILURE_BRANCH = 'if [ "$SCAN_RC" -ne 0 ]; then'
 SAFE_TRUE = 'echo "safe=true" >> "$GITHUB_OUTPUT"'
 SCAN_ID_RE = re.compile(r"(?m)^\s*id: scan\s*$")
 A05_SCAN_ID_RE = re.compile(r"(?m)^\s*id: a05scan\s*$")
+SETUP_GATE_ID_RE = re.compile(r"(?m)^\s*id: setup-log-gate\s*$")
+SETUP_GATE_SAFE = "steps.setup-log-gate.outputs.safe == 'true'"
 
 
 def split_steps(text: str) -> list[tuple[str, str]]:
@@ -90,6 +93,27 @@ def validate(text: str) -> list[str]:
         errors.append(f"扫描步骤应为 4 个（3 组 + A05 专用），实际 {len(scans)} 个")
     if len(uploads) != 3:
         errors.append(f"上传步骤应为 3 个，实际 {len(uploads)} 个")
+
+    setup_gates = [
+        (index, step)
+        for index, (name, step) in enumerate(steps)
+        if SETUP_GATE_ID_RE.search(step)
+    ]
+    if len(setup_gates) != 3:
+        errors.append(f"初始化日志门禁步骤应为 3 个，实际 {len(setup_gates)} 个")
+    for index, step in setup_gates:
+        if "if: always()" not in step:
+            errors.append(f"初始化日志门禁步骤 #{index} 缺少 if: always()")
+        if 'echo "safe=false" >> "$GITHUB_OUTPUT"' not in step:
+            errors.append(f"初始化日志门禁步骤 #{index} 未先写 safe=false")
+        if 'echo "safe=true" >> "$GITHUB_OUTPUT"' not in step:
+            errors.append(f"初始化日志门禁步骤 #{index} 未在成功时写 safe=true")
+        if "scripts/ci/setup_log_gate.py" not in step:
+            errors.append(f"初始化日志门禁步骤 #{index} 未调用统一分类器")
+        if "setup-parse-leak" not in step:
+            errors.append(f"初始化日志门禁步骤 #{index} 未接线 setup-parse-leak 演练")
+        if "set -euo pipefail" not in step:
+            errors.append(f"初始化日志门禁步骤 #{index} 缺少 set -euo pipefail")
 
     for index, step in scans:
         if "if: always()" not in step:
@@ -148,6 +172,8 @@ def validate(text: str) -> list[str]:
         expected_gate = A05_UPLOAD_GATE if is_web else UPLOAD_GATE
         if expected_gate not in step:
             errors.append(f"上传步骤「{name}」缺少扫描成功硬门禁")
+        if SETUP_GATE_SAFE not in step:
+            errors.append(f"上传步骤「{name}」缺少初始化日志门禁硬门禁")
         if is_web:
             if "${{ runner.temp }}/a05-directory-browser.log" not in step:
                 errors.append("Web 上传未包含 A05 日志")
@@ -168,6 +194,8 @@ def validate(text: str) -> list[str]:
         if pattern.search(text):
             errors.append(message)
 
+    if 'request_path.startswith("/api/setup")' in text:
+        errors.append("工作流仍在用大小写敏感的前缀分类初始化路径")
     if not re.search(r"(?m)^      force_scan_mode:\s*$", text):
         errors.append("workflow_dispatch 未声明 force_scan_mode 输入")
     if not re.search(r"(?m)^          - mixed$", text):
@@ -176,6 +204,8 @@ def validate(text: str) -> list[str]:
         errors.append("force_scan_mode 缺少 a05-unsafe 演练选项")
     if not re.search(r"(?m)^          - a05-only-unsafe$", text):
         errors.append("force_scan_mode 缺少 a05-only-unsafe 演练选项")
+    if not re.search(r"(?m)^          - setup-parse-leak$", text):
+        errors.append("force_scan_mode 缺少 setup-parse-leak 演练选项")
     if 'bad "模拟上游响应异常（固定分类，不回显正文）"' not in text:
         errors.append("冒烟失败未使用固定分类文案")
     if 'bad "构建产物不可访问（http_status=$HTTP_STATUS）"' not in text:
@@ -298,6 +328,30 @@ def self_test(text: str) -> tuple[list[str], int]:
                 '[ "$FORCE_SCAN_MODE" = "a05-only-unsafe" ]; then',
                 'if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ]; then',
                 1),
+        ),
+        (
+            "upload missing setup log gate",
+            text.replace(" && steps.setup-log-gate.outputs.safe == 'true'", "", 1),
+        ),
+        (
+            "upload missing setup log outcome",
+            text.replace(" && steps.setup-log-gate.outcome == 'success'", "", 1),
+        ),
+        (
+            "setup log gate removed",
+            text.replace("id: setup-log-gate", "id: setup-log-gate-removed", 1),
+        ),
+        (
+            "setup log gate call removed",
+            text.replace("scripts/ci/setup_log_gate.py", "true", 1),
+        ),
+        (
+            "legacy setup path classifier restored",
+            text + '\nrequest_path.startswith("/api/setup")\n',
+        ),
+        (
+            "missing setup-parse-leak option",
+            text.replace("          - setup-parse-leak\n", "", 1),
         ),
     ]
     for label, mutated in mutations:

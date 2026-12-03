@@ -156,7 +156,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         Assert.Equal(material.NoteId, item.NoteId);
         Assert.Equal(material.VersionId, item.CurrentVersionId);
         Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1), item.CreatedAt);
-        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1), item.LastModifiedAt);
+        Assert.Null(item.LastModifiedAt);
         Assert.Equal(1, item.Audio.RecordingCount);
         Assert.Equal(160, item.Audio.TotalSamples);
         Assert.Equal(10, item.Audio.TotalDurationMilliseconds);
@@ -1174,6 +1174,56 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         Assert.Contains(task.Issues, issue => issue.Code == "asr_source_mismatch");
         Assert.Equal(0, host.Models.Calls);
         Assert.Equal(0, await AiCallCountAsync(owner.UserId));
+    }
+
+    [Fact]
+    public async Task RoutedProviderSuccessBeforeEvidenceCommitStaysProcessing()
+    {
+        var owner = await OwnerAsync("asr-routed-commit-window");
+        using var client = AuthRegistrationTestHost.Authed(host.Factory, owner.AccessToken);
+        var models = await ConfigureAsync(client, auto: true);
+        _ = await ConfigureCloudRouteAsync(client, models.Asr.Id);
+        host.Models.Reset();
+        var material = await CompleteMaterialAsync(owner, client, withAudio: true);
+        var started = await StatusAsync(client, material.NoteId, material.VersionId);
+        Assert.True(started.Asr.TaskCreated);
+        var asrTaskId = started.Asr.TaskId!.Value;
+        var state = await AsrTaskAsync(owner.UserId, asrTaskId);
+        Assert.NotNull(state.AttemptId);
+        Assert.NotNull(state.Route);
+
+        _ = await AsrStore().UpdateAsync(owner.UserId, asrTaskId, current =>
+        {
+            current.StopRequested = false;
+            current.CompletionAcknowledged = false;
+            foreach (var step in current.Steps)
+            {
+                step.Current.Status = "Succeeded";
+                step.Current.ErrorMessage = null;
+                step.Current.EvidenceId = null;
+            }
+        }, CancellationToken.None);
+
+        var window = await AsrTaskAsync(owner.UserId, asrTaskId);
+        Assert.Equal("Running", NoteAsrTaskStore.Describe(window).Phase);
+        Assert.True(NoteAsrTaskStore.Active(window));
+        var asr = await Data<NoteAsrTaskDto>(await client.GetAsync(
+            $"/api/v1/native-notes/asr-tasks/{asrTaskId}"));
+        Assert.Equal("Running", asr.Phase);
+        var processing = await StatusAsync(client, material.NoteId, material.VersionId);
+        Assert.Equal(NoteProcessingChainState.Running, processing.Asr.State);
+        Assert.Equal(NoteProcessingState.Processing, processing.State);
+
+        _ = await AsrStore().UpdateAsync(owner.UserId, asrTaskId, current =>
+        {
+            foreach (var step in current.Steps)
+                step.Current.Status = "Incomplete";
+        }, CancellationToken.None);
+        var splitWindow = await AsrTaskAsync(owner.UserId, asrTaskId);
+        Assert.Equal("Running", NoteAsrTaskStore.Describe(splitWindow).Phase);
+        Assert.True(NoteAsrTaskStore.Active(splitWindow));
+        Assert.Equal(NoteProcessingState.Processing,
+            (await StatusAsync(client, material.NoteId, material.VersionId)).State);
     }
 
     [Fact]

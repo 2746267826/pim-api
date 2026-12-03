@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from 'react'
-import { AlertTriangle, Check, History, RefreshCw } from 'lucide-react'
+import { AlertTriangle, Check, Copy, History, RefreshCw } from 'lucide-react'
 import { Button, Card, InlineAlert, Skeleton, StatusBadge } from '@/components/ui'
 import { formatTime } from '@/lib/datetime'
+import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
-import type { NoteMaterialUpload, NoteMaterialVersion } from './material-model'
+import { parseMaterialVersion, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
 import {
   buildNoteVersionViews,
   safeVersionSummary,
@@ -12,7 +13,7 @@ import {
 } from './version-model'
 
 export interface PromoteVersionOutcome {
-  status: 'adopted' | 'stale' | 'failed'
+  status: 'adopted' | 'confirmed' | 'stale' | 'failed'
   message: string
 }
 
@@ -36,11 +37,15 @@ export interface NoteVersionPanelProps {
   conflictMaterials: Record<string, ConflictMaterialState | undefined>
   promoteInFlight: boolean
   promotingVersionId: string
+  resolvingVersionId: string
   onOpenVersion: (versionId: string) => void
   onOpenCurrent: () => void
   onRefresh: () => void
   onCancelConflict: () => void
   onPromote: (versionId: string) => Promise<PromoteVersionOutcome>
+  onResolveConflict: (versionId: string) => Promise<PromoteVersionOutcome>
+  /** A full-text hit came from the pending/conflict version. */
+  searchTargetPending?: boolean
 }
 
 export function NoteVersionPanel({
@@ -57,11 +62,14 @@ export function NoteVersionPanel({
   conflictMaterials,
   promoteInFlight,
   promotingVersionId,
+  resolvingVersionId,
   onOpenVersion,
   onOpenCurrent,
   onRefresh,
   onCancelConflict,
   onPromote,
+  onResolveConflict,
+  searchTargetPending = false,
 }: NoteVersionPanelProps) {
   const isAdmin = mode === 'admin'
   const views = buildNoteVersionViews(versions)
@@ -87,7 +95,28 @@ export function NoteVersionPanel({
     try {
       const outcome = await onPromote(versionId)
       setNotice({
-        tone: outcome.status === 'adopted' ? 'ok' : outcome.status === 'stale' ? 'warn' : 'crit',
+        tone: outcome.status === 'adopted' || outcome.status === 'confirmed'
+          ? 'ok'
+          : outcome.status === 'stale' ? 'warn' : 'crit',
+        text: outcome.message,
+      })
+    } catch (failure) {
+      setNotice({
+        tone: 'crit',
+        text: `${errorText(failure)}。未确认本次操作是否成功，请刷新核对后再选择。`,
+      })
+    }
+  }
+
+  async function resolveConflict(versionId: string) {
+    if (promoteInFlight) return
+    setNotice(null)
+    try {
+      const outcome = await onResolveConflict(versionId)
+      setNotice({
+        tone: outcome.status === 'adopted' || outcome.status === 'confirmed'
+          ? 'ok'
+          : outcome.status === 'stale' ? 'warn' : 'crit',
         text: outcome.message,
       })
     } catch (failure) {
@@ -149,8 +178,11 @@ export function NoteVersionPanel({
           materials={conflictMaterials}
           promoteInFlight={promoteInFlight}
           promotingVersionId={promotingVersionId}
+          resolvingVersionId={resolvingVersionId}
           onAdopt={promote}
+          onConfirmCurrent={resolveConflict}
           onCancel={cancelConflict}
+          searchTargetPending={searchTargetPending}
         />
       </div>
     )
@@ -217,8 +249,11 @@ export function NoteVersionPanel({
           materials={conflictMaterials}
           promoteInFlight={promoteInFlight}
           promotingVersionId={promotingVersionId}
+          resolvingVersionId={resolvingVersionId}
           onAdopt={promote}
+          onConfirmCurrent={resolveConflict}
           onCancel={cancelConflict}
+          searchTargetPending={searchTargetPending}
         />
       ) : refreshIssue.length === 0 && current && conflictVersions.length > 0 ? (
         <div className="flex flex-wrap items-center gap-2 rounded-ctl border border-warn-border bg-warn-soft px-3 py-2 text-xs text-warn">
@@ -312,8 +347,11 @@ function ConflictComparison({
   materials,
   promoteInFlight,
   promotingVersionId,
+  resolvingVersionId,
   onAdopt,
+  onConfirmCurrent,
   onCancel,
+  searchTargetPending,
 }: {
   current: NoteMaterialVersion | undefined
   currentSummary: SafeVersionSummary | null
@@ -321,11 +359,48 @@ function ConflictComparison({
   materials: Record<string, ConflictMaterialState | undefined>
   promoteInFlight: boolean
   promotingVersionId: string
+  resolvingVersionId: string
   onAdopt: (versionId: string) => void
+  onConfirmCurrent: (versionId: string) => void
   onCancel: () => void
+  searchTargetPending?: boolean
 }) {
+  const [copiedVersionId, setCopiedVersionId] = useState('')
+  const [copyError, setCopyError] = useState('')
+
+  async function copyCandidate(versionId: string) {
+    const state = materials[versionId]
+    if (!state?.material || state.loading || state.error) return
+    try {
+      const parsed = parseMaterialVersion(state.material)
+      const text = parsed.blocks
+        .filter((block) => block.kind === 'markdown')
+        .map((block) => block.text)
+        .join('\n\n')
+      await copyText(text)
+      setCopyError('')
+      setCopiedVersionId(versionId)
+      window.setTimeout(() => setCopiedVersionId((current) =>
+        current === versionId ? '' : current), 2_000)
+    } catch (failure) {
+      setCopiedVersionId('')
+      setCopyError(failure instanceof Error ? failure.message : '复制失败')
+    }
+  }
+
   return (
-    <section className="rounded-card border border-warn-border bg-warn-soft/50 p-3" aria-labelledby="note-conflict-heading">
+    <section
+      id="note-conflict-panel"
+      tabIndex={-1}
+      data-note-conflict-panel={searchTargetPending ? 'pending' : 'conflict'}
+      className="rounded-card border border-warn-border bg-warn-soft/50 p-3 outline-none focus-visible:ring-2 focus-visible:ring-primary"
+      aria-labelledby="note-conflict-heading"
+    >
+      {searchTargetPending && (
+        <InlineAlert className="mb-3" tone="warn" title="命中来自待确认版本">
+          全文搜索命中的是尚未成为当前正文的另一份已保存内容。请先核对并明确选择；确认后返回搜索会重新查询并按最终内容重判。
+        </InlineAlert>
+      )}
       <div className="flex items-start gap-2">
         <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden />
         <div>
@@ -357,15 +432,36 @@ function ConflictComparison({
               error={state?.error}
               tone="warn"
               action={<div className="text-right">
-                <Button
-                  size="sm"
-                  variant="primary"
-                  loading={promotingVersionId === candidate.upload.versionId}
-                  disabled={!materialReady || promoteInFlight}
-                  onClick={() => onAdopt(candidate.upload.versionId)}
-                >
-                  采用这份内容
-                </Button>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={resolvingVersionId === candidate.upload.versionId}
+                    disabled={promoteInFlight}
+                    onClick={() => onConfirmCurrent(candidate.upload.versionId)}
+                  >
+                    确认云端
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={promotingVersionId === candidate.upload.versionId}
+                    disabled={!materialReady || promoteInFlight}
+                    onClick={() => onAdopt(candidate.upload.versionId)}
+                  >
+                    采用这份内容
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={!materialReady || promoteInFlight}
+                    onClick={() => void copyCandidate(candidate.upload.versionId)}
+                  >
+                    <Copy className="size-3.5" aria-hidden />
+                    {copiedVersionId === candidate.upload.versionId ? '已复制' : '复制全文'}
+                  </Button>
+                </div>
+                {copyError && <p className="mt-1 text-[11px] text-crit">{copyError}</p>}
                 {!materialReady && (
                   <p className="mt-1 text-[11px] text-text-3">
                     {state?.loading

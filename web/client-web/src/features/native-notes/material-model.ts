@@ -7,12 +7,14 @@ export type NoteMaterialUpload = components['schemas']['NoteMaterialUploadDto']
 export type NoteMaterialUploadFile = components['schemas']['NoteMaterialUploadFileDto']
 
 export type SupportedPhotoMime = 'image/jpeg' | 'image/png' | 'image/webp'
+export type PhotoPlacement = 'inline' | 'materialOnly'
 
 export interface NewPhotoInput {
   id: string
   assetId: string
   mimeType: SupportedPhotoMime
   bytes: Uint8Array
+  placement?: PhotoPlacement
   source?: Record<string, unknown>
 }
 export interface ExistingPhotoInput {
@@ -22,6 +24,7 @@ export interface ExistingPhotoInput {
   sha256: string
   fileIndex: number
   bytes: Uint8Array
+  placement?: PhotoPlacement
   source?: Record<string, unknown>
 }
 export interface ExistingInkInput {
@@ -53,6 +56,7 @@ export interface ParsedPhotoBlock {
   sha256: string
   path: string
   fileIndex: number
+  placement: PhotoPlacement
   source: Record<string, unknown>
 }
 
@@ -77,6 +81,12 @@ export interface ParsedNoteMaterial {
   title: string
   revision: number
   createdAtMillis: number
+  /** Trusted note-content edit time carried by the frozen package, when present. */
+  updatedAtMillis: number | null
+  /** 原稿内保存的整理产物；全文搜索的总结/概览/标签来源按当前版本读回。 */
+  summary: string
+  overview: string
+  tags: string[]
   blocks: ParsedMaterialBlock[]
   recordings: number
   recordingEntries: unknown[]
@@ -128,6 +138,8 @@ export interface BuildMaterialInput {
   revision: number
   title: string
   noteCreatedAtMillis: number
+  /** Optional trusted note-content edit time for this save. */
+  noteUpdatedAtMillis?: number
   createdAtMillis: number
   blocks: MaterialDraftBlock[]
   recordings?: unknown[]
@@ -142,6 +154,12 @@ const photoExtensions: Record<SupportedPhotoMime, string> = {
   'image/jpeg': 'jpg',
   'image/png': 'png',
   'image/webp': 'webp',
+}
+
+function normalizePhotoPlacement(value: unknown): PhotoPlacement {
+  if (value == null) return 'inline'
+  if (value === 'inline' || value === 'materialOnly') return value
+  throw new Error('照片落点无效')
 }
 
 export function createMaterialId(): string {
@@ -198,6 +216,7 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
       if (!extension) throw new Error('Web 目前只支持 JPEG/PNG/WebP 照片')
       if (!block.bytes.length) throw new Error('照片内容为空')
       if (block.bytes.length > 32 * 1024 * 1024) throw new Error('单张照片不能超过 32 MiB')
+      const placement = normalizePhotoPlacement(block.placement ?? block.source?.placement)
       const hash = await sha256Hex(block.bytes)
       if (block.kind === 'photo' && 'sha256' in block && block.sha256 !== hash) {
         throw new Error('已保存照片的摘要发生变化，未创建新版本')
@@ -209,10 +228,18 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
         assetId: block.assetId,
         mimeType: block.mimeType,
         sha256: hash,
+        placement,
       }
+      // Older Android packages omit placement for inline photos. Keep that
+      // original shape unless the source made placement explicit; a new
+      // materialOnly photo still needs its placement written.
+      const writePlacement = Boolean(block.source && Object.hasOwn(block.source, 'placement')) ||
+        placement !== 'inline'
+      const rawPlacement: Record<string, string> = {}
+      if (writePlacement) rawPlacement.placement = JSON.stringify(placement)
       noteBlocks.push(next)
-      rawNoteBlocks.push(replaceJsonObjectProperties(sourceBlockJsonById.get(block.id) ?? JSON.stringify(block.source ?? {}), { id: JSON.stringify(block.id), kind: '"photo"', assetId: JSON.stringify(block.assetId), mimeType: JSON.stringify(block.mimeType), sha256: JSON.stringify(hash) }))
-      rendered.push(`![照片](${path})`)
+      rawNoteBlocks.push(replaceJsonObjectProperties(sourceBlockJsonById.get(block.id) ?? JSON.stringify(block.source ?? {}), { id: JSON.stringify(block.id), kind: '"photo"', assetId: JSON.stringify(block.assetId), mimeType: JSON.stringify(block.mimeType), sha256: JSON.stringify(hash), ...rawPlacement }))
+      if (placement === 'inline') rendered.push(`![照片](${path})`)
       files.push({
         path,
         kind: 'Photo',
@@ -282,12 +309,17 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
     revision: input.revision,
     title,
     createdAtMillis: input.noteCreatedAtMillis,
+    ...(input.noteUpdatedAtMillis != null ? { updatedAtMillis: input.noteUpdatedAtMillis } : {}),
     blocks: noteBlocks,
   }
   const noteJson = sourceNoteJson
     ? replaceJsonObjectProperties(sourceNoteJson, {
       schemaVersion: '1', id: JSON.stringify(input.noteId), revision: String(input.revision), title: JSON.stringify(title),
-      createdAtMillis: String(input.noteCreatedAtMillis), blocks: `[${rawNoteBlocks.join(',')}]`,
+      createdAtMillis: String(input.noteCreatedAtMillis),
+      ...(input.noteUpdatedAtMillis != null
+        ? { updatedAtMillis: String(input.noteUpdatedAtMillis) }
+        : {}),
+      blocks: `[${rawNoteBlocks.join(',')}]`,
     })
     : JSON.stringify(note)
   const recordings = input.preservedRecordings ?? input.recordings ?? []
@@ -390,6 +422,10 @@ export function parseMaterialVersion(material: NoteMaterialVersion): ParsedNoteM
       title?: string
       revision?: number
       createdAtMillis?: number
+      summary?: unknown
+      overview?: unknown
+      tags?: unknown
+      updatedAtMillis?: number
       blocks?: Array<Record<string, unknown>>
     }
     recordings?: unknown[]
@@ -455,6 +491,7 @@ export function parseMaterialVersion(material: NoteMaterialVersion): ParsedNoteM
       const mimeType = String(raw.mimeType ?? '') as SupportedPhotoMime
       const extension = photoExtensions[mimeType]
       if (!assetId || !extension) throw new Error('固定材料包含不受支持的照片')
+      const placement = normalizePhotoPlacement(raw.placement)
       const path = `assets/${assetId}.${extension}`
       return {
         id,
@@ -464,6 +501,7 @@ export function parseMaterialVersion(material: NoteMaterialVersion): ParsedNoteM
         sha256: String(raw.sha256 ?? ''),
         path,
         fileIndex: fileIndex(path, 'Photo'),
+        placement,
         source: { ...raw },
       }
     }
@@ -487,12 +525,24 @@ export function parseMaterialVersion(material: NoteMaterialVersion): ParsedNoteM
     throw new Error(`Web 暂不能编辑未知正文块：${kind || 'unknown'}`)
   })
 
+  const summaryText = typeof input.note.summary === 'string' ? input.note.summary : ''
+  const overviewText = typeof input.note.overview === 'string' ? input.note.overview : ''
+  const tagValues = Array.isArray(input.note.tags)
+    ? input.note.tags.filter((tag): tag is string => typeof tag === 'string')
+    : []
+
   return {
     versionId: material.upload.versionId,
     noteId: material.upload.noteId,
     title: String(input.note.title ?? ''),
     revision,
     createdAtMillis: Number(input.note.createdAtMillis ?? 0),
+    updatedAtMillis: Number.isSafeInteger(input.note.updatedAtMillis) && Number(input.note.updatedAtMillis) >= 0
+      ? Number(input.note.updatedAtMillis)
+      : null,
+    summary: summaryText,
+    overview: overviewText,
+    tags: tagValues,
     blocks,
     recordings: input.recordings?.length ?? 0,
     recordingEntries: input.recordings ?? [],

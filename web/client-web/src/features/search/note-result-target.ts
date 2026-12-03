@@ -4,9 +4,22 @@ export interface NoteSearchTarget {
   query: string
   field: string
   index: number | null
+  /** Optional source identity added for transcript hits; older responses omit it. */
+  sourceVersionId?: string | null
+  sourceTaskId?: string | null
+  sourceSegmentIndex?: number | null
+  sourceEvidenceId?: string | null
+  /** Exact material card identity: image:<blockId> or handwriting:<blockId>. */
+  sourceMaterialId?: string | null
+  /** Server-provided material text used for a visible, non-fabricated highlight. */
+  sourceExcerpt?: string | null
+  /** The selected location belongs to a pending/conflict version. */
+  sourcePending?: boolean
+  /** The note has a pending conflict version, even if this location is current. */
+  sourceConflict?: boolean
 }
 
-export type NoteSearchTargetStatus = 'idle' | 'found' | 'missing' | 'elsewhere'
+export type NoteSearchTargetStatus = 'idle' | 'found' | 'missing' | 'elsewhere' | 'unavailable'
 
 export interface NoteSearchContext {
   query: string
@@ -14,6 +27,8 @@ export interface NoteSearchContext {
   match: 'all' | 'any'
   sort: 'relevance' | 'recent_edited' | 'recent_created'
   lastLoadedPage: number
+  /** Raw noteFields value; undefined omits the parameter and '' is an explicit empty scope. */
+  noteFields?: string
 }
 
 export const NOTE_SEARCH_FIELD_LABELS: Record<string, string> = {
@@ -36,15 +51,29 @@ export function noteSearchFieldLabel(field: string | null | undefined): string {
   return NOTE_SEARCH_FIELD_LABELS[field] ?? field
 }
 
+export function noteSearchIndexLabel(field: string, index: number | null | undefined): string {
+  if (index === null || index === undefined) return ''
+  if (field === 'transcript') {
+    return index === 0 ? '转写全文' : `第 ${index} 段`
+  }
+  return `第 ${index} 块`
+}
+
 export function preferredNoteLocation(
   locations: SearchFieldLocation[] | null | undefined,
 ): SearchFieldLocation | null {
   if (!locations?.length) return null
+  // A pending location is the click identity the server reported. Prefer it over
+  // a current title/body hit from the same note so the reader opens the exact
+  // version that matched, not a same-titled current version.
+  const withoutTags = locations.filter((item) => item.field !== 'tags')
+  const pending = withoutTags.filter((item) => item.pending)
+  const candidates = pending.length > 0 ? pending : withoutTags
   for (const field of PRIMARY_FIELDS) {
-    const location = locations.find((item) => item.field === field)
+    const location = candidates.find((item) => item.field === field)
     if (location) return location
   }
-  return locations.find((item) => item.field !== 'tags') ?? locations[0] ?? null
+  return candidates[0] ?? locations.find((item) => item.field === 'tags') ?? locations[0] ?? null
 }
 
 export function noteSearchTerms(query: string): string[] {
@@ -76,6 +105,55 @@ export function firstNoteSearchTermPosition(
   return first ? { term: first.value, at: first.at } : null
 }
 
+export interface NoteSearchExcerptSegment {
+  text: string
+  hit: boolean
+}
+
+/**
+ * 从命中位置截取一段可高亮的短摘录。定位失败时返回 null，
+ * 让界面只说“未找到”，不伪造高亮片段。
+ */
+export function noteSearchExcerpt(
+  text: string,
+  query: string,
+  radius = 40,
+): NoteSearchExcerptSegment[] | null {
+  const first = firstNoteSearchTermPosition(text, query)
+  if (!first) return null
+  const terms = noteSearchTerms(query)
+    .map((value) => value.toLocaleLowerCase())
+    .sort((left, right) => right.length - left.length)
+  const start = Math.max(0, first.at - radius)
+  const end = Math.min(text.length, first.at + first.term.length + radius)
+  const slice = text.slice(start, end)
+  const segments: NoteSearchExcerptSegment[] = []
+  let cursor = 0
+  while (cursor < slice.length) {
+    const remainder = slice.slice(cursor).toLocaleLowerCase()
+    let matchAt = -1
+    let matchLength = 0
+    for (const term of terms) {
+      const at = remainder.indexOf(term)
+      if (at < 0) continue
+      if (matchAt < 0 || at < matchAt || (at === matchAt && term.length > matchLength)) {
+        matchAt = at
+        matchLength = term.length
+      }
+    }
+    if (matchAt < 0) {
+      segments.push({ text: slice.slice(cursor), hit: false })
+      break
+    }
+    if (matchAt > 0) segments.push({ text: slice.slice(cursor, cursor + matchAt), hit: false })
+    segments.push({ text: slice.slice(cursor + matchAt, cursor + matchAt + matchLength), hit: true })
+    cursor += matchAt + matchLength
+  }
+  if (start > 0) segments.unshift({ text: '…', hit: false })
+  if (end < text.length) segments.push({ text: '…', hit: false })
+  return segments
+}
+
 export function noteSearchHref(item: SearchResult, context: NoteSearchContext): string {
   if (item.domain !== 'note') return item.url
   const url = new URL(item.url, 'http://pim.local')
@@ -86,14 +164,47 @@ export function noteSearchHref(item: SearchResult, context: NoteSearchContext): 
   if (context.lastLoadedPage > 1) {
     url.searchParams.set('page', String(context.lastLoadedPage))
   }
+  if (context.noteFields !== undefined) {
+    url.searchParams.set('noteFields', context.noteFields)
+  }
   const location = preferredNoteLocation(item.fieldLocations)
   if (location?.field) {
     url.searchParams.set('field', location.field)
     if (location.index !== null && location.index !== undefined) {
       url.searchParams.set('index', String(location.index))
     }
+    if (location.versionId) url.searchParams.set('sourceVersion', location.versionId)
+    if (location.taskId) url.searchParams.set('sourceTask', location.taskId)
+    if (location.segmentIndex !== null && location.segmentIndex !== undefined) {
+      url.searchParams.set('sourceSegment', String(location.segmentIndex))
+    }
+    if (location.evidenceId) url.searchParams.set('sourceEvidence', location.evidenceId)
+    if (location.sourceId) url.searchParams.set('sourceMaterial', location.sourceId)
+    if (location.excerpt) {
+      url.searchParams.set('sourceExcerpt', clipSourceExcerpt(location.excerpt, context.query))
+    }
+    if (location.pending) url.searchParams.set('sourcePending', '1')
+    if (item.hasConflict) url.searchParams.set('sourceConflict', '1')
   }
   return `${url.pathname}${url.search}`
+}
+
+const MAX_SOURCE_EXCERPT = 600
+
+/**
+ * Keep enough recognized material text to show the actual term in place while
+ * preventing a long OCR section from turning the reader URL into a data store.
+ */
+export function clipSourceExcerpt(
+  text: string,
+  query: string,
+  maxLength = MAX_SOURCE_EXCERPT,
+): string {
+  if (text.length <= maxLength) return text
+  const first = firstNoteSearchTermPosition(text, query)
+  if (!first) return text.slice(0, maxLength)
+  const start = Math.max(0, Math.min(first.at - Math.floor(maxLength / 3), text.length - maxLength))
+  return text.slice(start, start + maxLength)
 }
 
 export function parseNoteSearchTarget(
@@ -103,11 +214,36 @@ export function parseNoteSearchTarget(
   const field = params.get('field')?.trim() ?? ''
   if (!query || !field) return null
   const parsedIndex = Number(params.get('index'))
-  return {
+  const minimumIndex = field === 'transcript' ? 0 : 1
+  const target: NoteSearchTarget = {
     query,
     field,
-    index: Number.isInteger(parsedIndex) && parsedIndex > 0 ? parsedIndex : null,
+    index: Number.isInteger(parsedIndex) && parsedIndex >= minimumIndex ? parsedIndex : null,
   }
+  const sourceVersionId = params.get('sourceVersion')?.trim()
+  const sourceTaskId = params.get('sourceTask')?.trim()
+  const rawSegmentIndex = params.get('sourceSegment')
+  const parsedSegmentIndex = rawSegmentIndex == null || rawSegmentIndex.trim() === ''
+    ? Number.NaN
+    : Number(rawSegmentIndex)
+  const sourceEvidenceId = params.get('sourceEvidence')?.trim()
+  const sourceMaterialId = params.get('sourceMaterial')?.trim()
+  const sourceExcerpt = params.get('sourceExcerpt')
+  if (sourceVersionId) target.sourceVersionId = sourceVersionId
+  if (sourceTaskId) target.sourceTaskId = sourceTaskId
+  if (Number.isInteger(parsedSegmentIndex) && parsedSegmentIndex >= 0) {
+    target.sourceSegmentIndex = parsedSegmentIndex
+  }
+  if (sourceEvidenceId) target.sourceEvidenceId = sourceEvidenceId
+  if (sourceMaterialId) target.sourceMaterialId = sourceMaterialId
+  if (sourceExcerpt) target.sourceExcerpt = sourceExcerpt
+  if (params.get('sourcePending') === '1' || params.get('sourcePending') === 'true') {
+    target.sourcePending = true
+  }
+  if (params.get('sourceConflict') === '1' || params.get('sourceConflict') === 'true') {
+    target.sourceConflict = true
+  }
+  return target
 }
 
 export function returnToSearchHref(params: URLSearchParams): string {
@@ -122,5 +258,6 @@ export function returnToSearchHref(params: URLSearchParams): string {
   if (sort === 'recent_edited' || sort === 'recent_created') next.set('sort', sort)
   const page = Number(params.get('page'))
   if (Number.isInteger(page) && page > 1) next.set('page', String(page))
+  if (params.has('noteFields')) next.set('noteFields', params.get('noteFields') ?? '')
   return `/search?${next.toString()}`
 }

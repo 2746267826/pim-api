@@ -38,6 +38,7 @@ import {
   InlineAlert,
   Input,
   PageHeader,
+  Segmented,
   Skeleton,
   StatusBadge,
 } from '@/components/ui'
@@ -50,15 +51,16 @@ import { quickNotesApi } from '@/features/quick-notes/api'
 import type { QuickNoteListItem } from '@/features/quick-notes/types'
 import {
   noteSearchFieldLabel,
+  noteSearchIndexLabel,
   parseNoteSearchTarget,
   returnToSearchHref,
   type NoteSearchTargetStatus,
 } from '@/features/search/note-result-target'
 import {
   groupNoteLibrary,
-  sortNoteLibrary,
   type NoteLibraryAudio,
   type NoteLibraryEntry,
+  type NoteLibraryOrder,
   type NoteLibraryProcessing,
 } from './library-model'
 import { bindNativeNotesApi, type NativeNoteFolder } from './api'
@@ -85,6 +87,61 @@ import {
 
 function currentBinding() {
   return getApiBase() || window.location.origin
+}
+
+/**
+ * 外壳的 main 是应用内唯一滚动区；window.scrollY 在这里始终是 0。
+ * 版本刷新会先更新当前版、再补上历史行，正文随上方版本栏长高而后移。
+ * 刷新期间锁定正文容器的视口位置，避免读者正在看的内容被推出原位。
+ */
+function holdEditorViewportAnchor(
+  panel: HTMLElement | null,
+  editor: HTMLElement | null,
+): () => Promise<void> {
+  if (!panel || !editor || typeof window === 'undefined') return async () => undefined
+  let scroller: HTMLElement | null = editor.parentElement
+  while (scroller) {
+    const style = window.getComputedStyle(scroller)
+    if (/(auto|scroll)/.test(style.overflowY) && scroller.scrollHeight > scroller.clientHeight + 1) break
+    scroller = scroller.parentElement
+  }
+  if (!scroller) return async () => undefined
+  const scrollContainer = scroller
+
+  let anchorTop = editor.getBoundingClientRect().top
+  let anchorScrollTop = scrollContainer.scrollTop
+  const adjust = () => {
+    if (!editor.isConnected || !panel.isConnected) return
+    const delta = editor.getBoundingClientRect().top - anchorTop
+    if (Math.abs(delta) < 1) return
+    const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight)
+    scrollContainer.scrollTop = Math.max(0, Math.min(maxScrollTop, anchorScrollTop + delta))
+    anchorTop = editor.getBoundingClientRect().top
+    anchorScrollTop = scrollContainer.scrollTop
+  }
+  const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(adjust)
+  observer?.observe(panel)
+  return async () => {
+    if (typeof window.requestAnimationFrame === 'function') {
+      await new Promise<void>((resolve) => {
+        let settled = false
+        const finish = () => {
+          if (settled) return
+          settled = true
+          resolve()
+        }
+        const timer = window.setTimeout(finish, 100)
+        window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
+          window.clearTimeout(timer)
+          finish()
+        }))
+      })
+    } else {
+      await new Promise<void>((resolve) => { window.setTimeout(resolve, 0) })
+    }
+    adjust()
+    observer?.disconnect()
+  }
 }
 
 const EMPTY_NOTE_VERSIONS: NoteMaterialUpload[] = []
@@ -117,6 +174,8 @@ function isUsableDirectoryFocusTarget(element: HTMLElement | null): element is H
   return style.display !== 'none' && style.visibility !== 'hidden'
 }
 
+type NoteListPageKey = { offset: number; cursor: string | null }
+
 export function NativeNotesPage() {
   const { user } = useAuth()
   const [serverBinding, setServerBinding] = useState(currentBinding)
@@ -139,6 +198,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const qc = useQueryClient()
   const [params, setParams] = useSearchParams()
   const [search, setSearch] = useState('')
+  const [order, setOrder] = useState<NoteLibraryOrder>('modified')
   const [expandedStatus, setExpandedStatus] = useState<string[]>([])
   const [newFolderName, setNewFolderName] = useState('')
   const [newFolderId, setNewFolderId] = useState('')
@@ -164,7 +224,11 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const editorDirtyRef = useRef(false)
   const [editorVersionState, setEditorVersionState] = useState<{ noteId: string; versionId: string } | null>(null)
   const [localDraftLibraryVersion, setLocalDraftLibraryVersion] = useState(0)
+  const [offline, setOffline] = useState(() =>
+    typeof navigator !== 'undefined' && navigator.onLine === false)
+  const [saveFailures, setSaveFailures] = useState<Record<string, string>>({})
   const [refreshIssueState, setRefreshIssueState] = useState<{ noteId: string; failed: string[] }>({ noteId: '', failed: [] })
+  const [reloadingList, setReloadingList] = useState(false)
   const [returnNoteId] = useState(() => {
     const key = returnVersionStorageKey(ownerId, serverBinding)
     try {
@@ -180,7 +244,10 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const sessionGenerationRef = useRef(0)
   const promoteInFlightRef = useRef(false)
   const [promoteInFlight, setPromoteInFlight] = useState(false)
+  const versionPanelRef = useRef<HTMLDivElement>(null)
+  const editorAnchorRef = useRef<HTMLDivElement>(null)
   const [promotingVersionId, setPromotingVersionId] = useState('')
+  const [resolvingVersionId, setResolvingVersionId] = useState('')
   const allowInternalNavigationRef = useRef(false)
   const selectedNoteId = params.get('note') ?? ''
   const selectedVersionId = canViewVersions ? params.get('version') ?? '' : ''
@@ -287,18 +354,45 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     return () => window.removeEventListener('beforeunload', beforeUnload)
   }, [editorDirty])
 
+  useEffect(() => {
+    const updateConnection = () => setOffline(
+      typeof navigator !== 'undefined' && navigator.onLine === false)
+    window.addEventListener('online', updateConnection)
+    window.addEventListener('offline', updateConnection)
+    return () => {
+      window.removeEventListener('online', updateConnection)
+      window.removeEventListener('offline', updateConnection)
+    }
+  }, [])
+
   const sources = useInfiniteQuery({
-    queryKey: ['native-notes', ownerId, serverBinding, 'directory', currentFolderId, includeDescendants],
-    queryFn: ({ pageParam, signal }) => requestApi.directory(
-      currentFolderId || null,
-      currentFolderId ? includeDescendants : false,
-      pageParam,
-      50,
-      signal,
-    ),
-    initialPageParam: 0,
-    getNextPageParam: (last) =>
-      last.offset + last.items.length < last.total ? last.offset + last.items.length : undefined,
+    // 目录接口同样按所选顺序在整组可见笔记上排好后分页；切换排序必须重新取页，
+    // 不能只重排已加载集合。
+    queryKey: ['native-notes', ownerId, serverBinding, 'directory', currentFolderId, includeDescendants, order],
+    // 首屏无游标；后页沿服务端 nextCursor 续读（旧服务端无游标时才退回 offset）。
+    queryFn: ({ pageParam, signal }) =>
+      requestApi.directory(
+        currentFolderId || null,
+        currentFolderId ? includeDescendants : false,
+        pageParam.offset,
+        50,
+        order === 'created' ? 'recent_created' : 'recent_edited',
+        pageParam.cursor,
+        signal,
+      ),
+    initialPageParam: { offset: 0, cursor: null } as NoteListPageKey,
+    getNextPageParam: (last) => {
+      // 新契约一定带 nextCursor 字段（末页为 null）；此时 null 就是本轮结束，
+      // 不能再按 offset 推断，否则游标续页回显的 offset=0 会被误算成下一页 offset=1。
+      // 只有旧服务端完全没有该字段时才退回 offset 续读。
+      if (Object.prototype.hasOwnProperty.call(last, 'nextCursor')) {
+        return last.nextCursor ? { offset: 0, cursor: last.nextCursor } : undefined
+      }
+      return last.offset + last.items.length < last.total
+        ? { offset: last.offset + last.items.length, cursor: null }
+        : undefined
+    },
+    refetchOnWindowFocus: true,
   })
   const folderIndex = useQuery({
     queryKey: ['native-notes', ownerId, serverBinding, 'folders'],
@@ -308,17 +402,36 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     queryKey: ['native-notes', ownerId, serverBinding, 'current', selectedNoteId],
     queryFn: ({ signal }) => requestApi.current(selectedNoteId, signal),
     enabled: Boolean(selectedNoteId),
+    refetchInterval: 5_000,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
   })
   const selectedVersions = useQuery({
     queryKey: ['native-notes', ownerId, serverBinding, 'versions', selectedNoteId],
     queryFn: ({ signal }) => requestApi.versions(selectedNoteId, signal),
     enabled: Boolean(selectedNoteId),
+    refetchInterval: 5_000,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
   })
   const quickNotes = useQuery({
     queryKey: ['native-notes', ownerId, serverBinding, 'legacy-quick-notes'],
     queryFn: () => quickNotesApi.list({ status: 'all', page: 1, pageSize: 20 }),
   })
-  const allSources = useMemo(() => sources.data?.pages.flatMap((page) => page.items) ?? [], [sources.data])
+  // 游标轮次不是快照：已读行的排序键后移时服务端会再次返回同一 noteId。
+  // 按 noteId 保留首次出现的服务端顺序，避免重复卡片和重复 React key。
+  const allSources = useMemo(() => {
+    const seen = new Set<string>()
+    return (sources.data?.pages ?? []).flatMap((page) => page.items.filter((item) => {
+      if (seen.has(item.noteId)) return false
+      seen.add(item.noteId)
+      return true
+    }))
+  }, [sources.data])
+  const listSnapshotError = sources.error instanceof ApiError &&
+    (sources.error.status === 409 || sources.error.code === 40901)
+    ? sources.error
+    : null
   const allFolders = useMemo(() => folderIndex.data ?? [], [folderIndex.data])
   const directoryFolder = sources.data?.pages[0]?.folder ?? null
   const directoryFolders = useMemo(
@@ -331,15 +444,16 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   )
   const currentFolder = directoryFolder ??
     allFolders.find((folder) => folder.folderId === currentFolderId) ?? null
-  const library = useMemo(
-    () => sortNoteLibrary(groupNoteLibrary(allSources)),
-    [allSources],
-  )
+  // 服务端已在整组笔记上按所选顺序排好再分页；这里只按页序拼装，不能再对已加载子集重排。
+  const library = useMemo(() => groupNoteLibrary(allSources), [allSources])
   const filtered = useMemo(() => {
     const query = search.trim().toLocaleLowerCase()
     return query ? library.filter((item) => item.title.toLocaleLowerCase().includes(query)) : library
   }, [library, search])
   const selectedSource = selectedCurrent.data?.upload
+  const selectedLibraryNote = selectedNoteId
+    ? library.find((item) => item.noteId === selectedNoteId) ?? null
+    : null
   const liveCurrentVersionId = selectedSource?.versionId ?? ''
   const editorVersionId = selectedVersionId ||
     (editorDirty && editorVersionState?.noteId === selectedNoteId
@@ -375,14 +489,59 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     })
     return result
   }, [conflictMaterialQueries, conflictVersions])
+  const pendingSearchTarget = noteSearchTarget?.sourcePending === true
+  // The list stacks above the editor below the xl breakpoint, and the version
+  // panel grows when its queries settle. Revealing a search hit before those
+  // settle would leave it clipped once the surrounding content moves.
+  const editorSurroundingLayoutReady = !sources.isPending &&
+    !selectedCurrent.isPending &&
+    !selectedVersions.isPending &&
+    conflictMaterialQueries.every((query) => !query.isPending)
+  useEffect(() => {
+    if (!pendingSearchTarget || !selectedNoteId) return
+    let cancelled = false
+    let attempts = 0
+    let timer: number | null = null
+    const bringConflictIntoView = () => {
+      if (cancelled) return
+      const panel = document.getElementById('note-conflict-panel')
+      if (panel) {
+        panel.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+        panel.focus?.({ preventScroll: true })
+        return
+      }
+      attempts += 1
+      if (attempts < 40) timer = window.setTimeout(bringConflictIntoView, 50)
+    }
+    bringConflictIntoView()
+    return () => {
+      cancelled = true
+      if (timer !== null) window.clearTimeout(timer)
+    }
+  }, [pendingSearchTarget, selectedCurrent.data, selectedNoteId, selectedVersionId, selectedVersions.data])
   const legacyCount = quickNotes.data?.totalCount ?? 0
   const refreshIssue = refreshIssueState.noteId === selectedNoteId ? refreshIssueState.failed : EMPTY_REFRESH_ISSUE
   const activeEditorNoteId = seed?.noteId ?? selectedNoteId
-  const localDrafts = useMemo(() => {
+  const scopedDrafts = useMemo(() => {
     void localDraftLibraryVersion
     return listNoteDrafts(ownerId, serverBinding)
       .filter(({ draft }) => draft.binding.noteId !== activeEditorNoteId)
   }, [activeEditorNoteId, localDraftLibraryVersion, ownerId, serverBinding])
+  const draftNoteIds = useMemo(() => new Set(scopedDrafts.map(({ draft }) => draft.binding.noteId)), [scopedDrafts])
+  const localDrafts = scopedDrafts
+
+  function recordSaveFailure(noteId: string, reason: string) {
+    if (sessionIsActive()) setSaveFailures((current) => ({ ...current, [noteId]: reason }))
+  }
+
+  function clearSaveFailure(noteId: string) {
+    setSaveFailures((current) => {
+      if (!Object.hasOwn(current, noteId)) return current
+      const next = { ...current }
+      delete next[noteId]
+      return next
+    })
+  }
   const moveFolderTarget = directoryDialog?.kind === 'move-folder' ? directoryDialog.folder : null
   const moveFolderOptions = moveFolderTarget
     ? allowedFolderParents(allFolders, moveFolderTarget.folderId)
@@ -798,6 +957,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
 
   async function saved(upload: NoteMaterialUpload) {
     if (!sessionIsActive()) return
+    clearSaveFailure(upload.noteId)
     updateEditorDirty(false)
     setLocalDraftLibraryVersion((current) => current + 1)
     setSeed(null)
@@ -824,22 +984,45 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
 
   async function refreshVersionState(): Promise<string[]> {
     const materialQueries = conflictMaterialQueries
-    const results = await Promise.allSettled([
-      selectedCurrent.refetch(),
-      selectedVersions.refetch(),
-      ...materialQueries.map((query) => query.refetch()),
-    ])
-    const failed: string[] = []
-    if (refreshFailed(results[0])) failed.push(canViewVersions ? '当前版本' : '当前内容')
-    if (refreshFailed(results[1])) failed.push(canViewVersions ? '版本历史' : '冲突状态')
-    if (results.slice(2).some((result) => refreshFailed(result))) {
-      failed.push(canViewVersions ? '冲突候选材料' : '另一份内容')
+    const releaseAnchor = holdEditorViewportAnchor(
+      versionPanelRef.current,
+      editorAnchorRef.current,
+    )
+    try {
+      const results = await Promise.allSettled([
+        selectedCurrent.refetch(),
+        selectedVersions.refetch(),
+        ...materialQueries.map((query) => query.refetch()),
+      ])
+      const failed: string[] = []
+      if (refreshFailed(results[0])) failed.push(canViewVersions ? '当前版本' : '当前内容')
+      if (refreshFailed(results[1])) failed.push(canViewVersions ? '版本历史' : '冲突状态')
+      if (results.slice(2).some((result) => refreshFailed(result))) {
+        failed.push(canViewVersions ? '冲突候选材料' : '另一份内容')
+      }
+      setRefreshIssueState({ noteId: selectedNoteId, failed })
+      void sources.refetch().catch(() => undefined)
+      void qc.invalidateQueries({ queryKey: ['native-note-material', ownerId, serverBinding] })
+      void qc.invalidateQueries({ queryKey: ['native-note-material-hydrated', ownerId, serverBinding] })
+      return failed
+    } finally {
+      await releaseAnchor()
     }
-    setRefreshIssueState({ noteId: selectedNoteId, failed })
-    void sources.refetch().catch(() => undefined)
-    void qc.invalidateQueries({ queryKey: ['native-note-material', ownerId, serverBinding] })
-    void qc.invalidateQueries({ queryKey: ['native-note-material-hydrated', ownerId, serverBinding] })
-    return failed
+  }
+
+  async function reloadNotesFromFirstPage() {
+    if (reloadingList) return
+    setReloadingList(true)
+    try {
+      // A rejected continuation cursor cannot be resumed. Drop the whole cursor round;
+      // the active infinite query re-reads the first page with cursor=null.
+      await qc.resetQueries({
+        queryKey: ['native-notes', ownerId, serverBinding, 'directory',
+          currentFolderId, includeDescendants, order],
+      })
+    } finally {
+      setReloadingList(false)
+    }
   }
 
   async function promoteVersion(versionId: string): Promise<PromoteVersionOutcome> {
@@ -924,6 +1107,86 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     }
   }
 
+  async function resolveConflictVersion(candidateVersionId: string): Promise<PromoteVersionOutcome> {
+    if (!sessionIsActive()) {
+      return { status: 'failed', message: '账号或服务器已切换，本次确认云端未提交；请在新会话中重新读取。' }
+    }
+    const expectedCurrentVersionId =
+      selectedCurrent.data?.upload.currentVersionId ?? selectedCurrent.data?.upload.versionId ?? null
+    if (!expectedCurrentVersionId) {
+      return {
+        status: 'failed',
+        message: '当前云端版本标识尚未读取，不能确认云端；请重新读取两份内容后再试。',
+      }
+    }
+    if (promoteInFlightRef.current) {
+      return { status: 'failed', message: '上一次内容处理仍在等待服务器确认，请勿重复提交。' }
+    }
+    promoteInFlightRef.current = true
+    setPromoteInFlight(true)
+    setResolvingVersionId(candidateVersionId)
+    setMessage('')
+    setError('')
+    try {
+      const upload = await requestApi.resolveConflict(
+        candidateVersionId,
+        expectedCurrentVersionId,
+        getSessionSignal(),
+      )
+      assertSessionActive()
+      setRefreshIssueState({ noteId: selectedNoteId, failed: [] })
+      const failed = await refreshVersionState()
+      assertSessionActive()
+      void qc.invalidateQueries({ queryKey: ['search', 'global'] })
+      const success = canViewVersions
+        ? '已确认云端；候选独有的兼容修改已合入新的当前版本，冲突段落保留服务器内容。该候选已退出日常检索，原始版本仍保留在版本历史中。'
+        : '已确认云端；候选独有的兼容修改已合入新的当前版本，冲突段落保留服务器内容。另一份待确认内容已退出日常检索，原始版本仍保留在服务器。'
+      setMessage(success)
+      return {
+        status: 'confirmed',
+        message: failed.length > 0
+          ? `${success} 未能重新读取${failed.join('、')}，请刷新核对当前状态。`
+          : upload.noteId === selectedNoteId
+            ? success
+            : `${success} 服务器返回的笔记标识与当前页面不同，请重新打开核对。`,
+      }
+    } catch (failure) {
+      if (isAbortError(failure) || !sessionIsActive()) {
+        return {
+          status: 'failed',
+          message: '账号或服务器已切换，本次确认云端已停止；未确认是否生效，请在新会话中重新读取。',
+        }
+      }
+      const detail = selectionFailureText(failure)
+      if (failure instanceof ApiError && failure.status === 409) {
+        const failed = await refreshVersionState()
+        assertSessionActive()
+        if (failed.length > 0) {
+          return {
+            status: 'stale',
+            message: `服务器拒绝确认云端（${detail}）；两份内容和当前阅读位置已保留，但未能重新读取${failed.join('、')}。请用“重新读取并核对”后重试。`,
+          }
+        }
+        return {
+          status: 'stale',
+          message: `服务器拒绝确认云端（${detail}）；当前版本或候选已变化，两份内容都保留。已重新读取，请核对后再次确认。`,
+        }
+      }
+      const failed = await refreshVersionState()
+      assertSessionActive()
+      return {
+        status: 'failed',
+        message: failed.length > 0
+          ? `${detail}。未确认确认云端是否成功，请刷新核对后再选择；未能重新读取${failed.join('、')}，已保留两份内容。`
+          : `${detail}。未确认确认云端是否成功，请刷新核对后再选择；已重新读取当前内容和冲突候选。`,
+      }
+    } finally {
+      promoteInFlightRef.current = false
+      setPromoteInFlight(false)
+      setResolvingVersionId('')
+    }
+  }
+
   function openCurrentVersion() {
     if (!selectedVersionId) return
     if (blockNavigationWhilePromoting()) return
@@ -968,6 +1231,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       }
     }
     markNoteDraftDiscarded(scope)
+    clearSaveFailure(selectedNoteId)
     updateEditorDirty(false)
     setSeed(null)
     setError('')
@@ -1031,14 +1295,37 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
         <Search className="size-4 shrink-0 text-primary" aria-hidden />
         <span className="min-w-0 flex-1">
           来自全文搜索，命中“{noteSearchFieldLabel(noteSearchTarget.field)}”
-          {noteSearchTarget.index ? ` · 第 ${noteSearchTarget.index} 块` : ''}。
-          {noteSearchTarget.field !== 'body' && noteSearchTarget.field !== 'title'
-            ? ' 当前编辑页不展示该内容时，会保留命中的准确入口提示。'
-            : searchTargetStatus === 'missing'
+          {noteSearchTarget.index !== null
+            ? ` · ${noteSearchIndexLabel(noteSearchTarget.field, noteSearchTarget.index)}`
+            : ''}。
+          {searchTargetStatus === 'missing'
               ? ' 当前内容未找到该关键词，命中位置可能已过期；请按关键词核对。'
+              : searchTargetStatus === 'elsewhere'
+                ? ' 当前编辑页不展示该内容，已保留命中的准确入口提示。'
+              : searchTargetStatus === 'unavailable'
+                ? ' 当前版本的目标来源暂时无法读取或无法唯一核对，未执行定位；这不是“没有匹配”。'
               : searchTargetStatus === 'found'
                 ? ' 已在当前页面试定位并把焦点带到命中位置。'
                 : ' 正在核对命中位置…'}
+          {(noteSearchTarget.sourcePending || noteSearchTarget.sourceConflict) && (
+            <span className="mt-1 block text-warn">
+              {noteSearchTarget.sourcePending
+                ? '该命中来自待确认版本，尚未成为当前正文；请先在冲突处理中核对或采用，确认后返回搜索会重新查询并按最终内容重判。'
+                : '这篇笔记还有待确认冲突；返回搜索前请先在冲突处理中核对最终正文。'}
+              <button
+                type="button"
+                data-search-open-conflict
+                className="ml-1 font-medium text-primary underline-offset-2 hover:underline"
+                onClick={() => {
+                  const panel = document.getElementById('note-conflict-panel')
+                  panel?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+                  panel?.focus?.({ preventScroll: true })
+                }}
+              >
+                查看冲突处理
+              </button>
+            </span>
+          )}
         </span>
         <Link className="font-medium text-primary hover:underline" to={returnSearchHref}>
           返回搜索结果
@@ -1074,7 +1361,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                     : '仅显示顶层文件夹与直属笔记'}
                   {sources.data?.pages[0] ? ` · 共 ${sources.data.pages[0].total} 篇` : ''}
                 </p>
-                <p className="mt-0.5 text-[11px] text-text-4">按最后修改时间排列</p>
+                <p className="mt-0.5 text-[11px] text-text-4">
+                  {order === 'created' ? '按笔记创建时间排列' : '按最后修改时间排列'}
+                </p>
                 <p className="mt-0.5 text-[11px] text-text-4">长按或右键目录或笔记可管理</p>
               </div>
               <div className="flex shrink-0 items-center gap-1">
@@ -1085,6 +1374,21 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                 <Button size="sm" variant="ghost" aria-label="刷新笔记库" loading={sources.isFetching}
                   onClick={() => void sources.refetch()}><RefreshCw className="size-4" aria-hidden /></Button>
               </div>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Segmented
+                value={order}
+                onValueChange={(value) => setOrder(value as NoteLibraryOrder)}
+                label="笔记排序"
+                size="sm"
+                options={[
+                  { value: 'modified', label: '最近编辑' },
+                  { value: 'created', label: '最近创建' },
+                ]}
+              />
+              <span className="text-[11px] text-text-4">
+                {order === 'created' ? '最近创建在前' : '最近编辑在前'}
+              </span>
             </div>
             {currentFolderId && <div className="mt-2 flex flex-wrap items-center gap-2">
               <Button size="sm" variant="ghost" onClick={() => navigateDirectory('')}>返回根目录</Button>
@@ -1105,7 +1409,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
               </div>
             </form>
           </div>
-          <div className="max-h-[min(72vh,52rem)] overflow-y-auto p-2">
+          <div data-note-list-scroller className="max-h-[min(72vh,52rem)] overflow-y-auto p-2">
             {sources.data === undefined && sources.isError
               ? <div className="p-3">
                 <InlineAlert tone="crit" title="笔记库读取失败">
@@ -1119,10 +1423,6 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                   <p className="pt-1 text-center text-xs text-text-3">正在读取笔记库…</p>
                 </div>
                 : <div className="space-y-2">
-                  {sources.error != null && <InlineAlert tone="crit" title="笔记库更新失败">
-                    已保留当前列表与浏览位置。<span className="ml-1">{errorText(sources.error)}</span>
-                    <Button className="mt-2" size="sm" onClick={() => void sources.refetch()}>重试更新</Button>
-                  </InlineAlert>}
                   {directoryFolders.map((folder) => <FolderRow
                     key={folder.folderId}
                     folder={folder}
@@ -1139,24 +1439,72 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                           : '从“新建笔记”开始；无目录上下文的新笔记会落到根目录。'}
                       action={<Button size="sm" onClick={() => beginNew()}>新建笔记</Button>}
                     />
-                    : filtered.map((item) => <NoteLibraryCard
-                      key={item.noteId}
-                      item={item}
-                      canViewVersions={canViewVersions}
-                      selected={selectedSource?.noteId === item.noteId}
-                      expanded={expandedStatus.includes(item.noteId)}
-                      onOpen={() => openVersion(item)}
-                      onManage={(x, y, trigger) => setObjectMenu({ kind: 'note', note: item, x, y, trigger })}
-                      onToggleStatus={() => setExpandedStatus((current) =>
-                        current.includes(item.noteId)
-                          ? current.filter((id) => id !== item.noteId)
-                          : [...current, item.noteId])}
-                    />)}
+                    : filtered.map((item) => {
+                      const pending = draftNoteIds.has(item.noteId) ||
+                        (editorDirty && item.noteId === activeEditorNoteId)
+                      return <NoteLibraryCard
+                        key={item.noteId}
+                        item={item}
+                        canViewVersions={canViewVersions}
+                        selected={selectedSource?.noteId === item.noteId}
+                        expanded={expandedStatus.includes(item.noteId)}
+                        offline={offline}
+                        pending={pending}
+                        saveFailure={pending ? saveFailures[item.noteId] : undefined}
+                        onOpen={() => openVersion(item)}
+                        onManage={(x, y, trigger) => setObjectMenu({ kind: 'note', note: item, x, y, trigger })}
+                        onToggleStatus={() => setExpandedStatus((current) =>
+                          current.includes(item.noteId)
+                            ? current.filter((id) => id !== item.noteId)
+                            : [...current, item.noteId])}
+                      />
+                    })}
                   {!filtered.length && directoryFolders.length > 0 && search &&
                     <p className="px-2 py-1 text-xs text-text-3">当前文件夹没有匹配标题的笔记；清空搜索可返回完整目录。</p>}
                 </div>}
           </div>
-          {sources.hasNextPage && <div className="border-t border-divider p-3"><Button size="sm" className="w-full" loading={sources.isFetchingNextPage} onClick={() => void sources.fetchNextPage()}>加载更多笔记</Button></div>}
+          {sources.data !== undefined && listSnapshotError && (
+            <div className="border-t border-divider p-3">
+              <InlineAlert tone="crit" title="列表已变化，旧游标不能继续">
+                已保留已读笔记与浏览位置。服务器返回
+                {listSnapshotError.status ? ` HTTP ${listSnapshotError.status}` : ''}
+                {listSnapshotError.code >= 0 ? ` / ${listSnapshotError.code}` : ''}
+                ：{listSnapshotError.message}
+                {listSnapshotError.correlationId
+                  ? <span className="ml-1">关联编号 <span className="mono break-all">{listSnapshotError.correlationId}</span></span>
+                  : ''}
+                <p className="mt-1 text-xs">重新加载会从第一页取得新的续读游标；当前已读行不会用来拼旧游标。</p>
+                <Button
+                  className="mt-2"
+                  size="sm"
+                  variant="secondary"
+                  loading={reloadingList}
+                  disabled={reloadingList}
+                  onClick={() => void reloadNotesFromFirstPage()}
+                >
+                  重新加载列表
+                </Button>
+              </InlineAlert>
+            </div>
+          )}
+          {sources.data !== undefined && sources.error != null && !listSnapshotError && (
+            <div className="border-t border-divider p-3">
+              <InlineAlert tone="crit" title="笔记库更新失败">
+                已保留当前列表与浏览位置。<span className="ml-1">{errorText(sources.error)}</span>
+                <Button
+                  className="mt-2"
+                  size="sm"
+                  loading={sources.isFetchingNextPage || (sources.isFetching && !sources.isFetchNextPageError)}
+                  onClick={() => void (sources.isFetchNextPageError ? sources.fetchNextPage() : sources.refetch())}
+                >
+                  重试更新
+                </Button>
+              </InlineAlert>
+            </div>
+          )}
+          {sources.data !== undefined && sources.error == null && sources.hasNextPage && (
+            <div className="border-t border-divider p-3"><Button size="sm" className="w-full" loading={sources.isFetchingNextPage} onClick={() => void sources.fetchNextPage()}>加载更多笔记</Button></div>
+          )}
         </Card>
 
         {localDrafts.length > 0 && <Card className="mt-3 p-4">
@@ -1223,7 +1571,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             </Button>}
           {editorDirty && <p className="w-full text-xs text-text-3">请先保存当前编辑，再开始处理；未保存内容不会发送。</p>}
         </section>}
-        {selectedNoteId && <div className="min-w-0">
+        {selectedNoteId && <div ref={versionPanelRef} className="min-w-0">
           <NoteVersionPanel
             key={selectedNoteId}
             mode={canViewVersions ? 'admin' : 'conflict'}
@@ -1239,6 +1587,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             conflictMaterials={conflictMaterials}
             promoteInFlight={promoteInFlight}
             promotingVersionId={promotingVersionId}
+            resolvingVersionId={resolvingVersionId}
             onOpenVersion={openVersionId}
             onOpenCurrent={openCurrentVersion}
             onRefresh={() => {
@@ -1247,6 +1596,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             }}
             onCancelConflict={cancelConflictSelection}
             onPromote={promoteVersion}
+            onResolveConflict={resolveConflictVersion}
+            searchTargetPending={pendingSearchTarget}
           />
         </div>}
         {serverVersionMoved && <InlineAlert className="mb-3" tone="warn" title="服务器当前版本已更新">
@@ -1255,31 +1606,38 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             载入服务器最新版本
           </Button>
         </InlineAlert>}
-        {selectedNoteId && !selectedVersionId && selectedCurrent.isPending && !selectedCurrent.data
-          ? <Card className="p-6"><Skeleton className="h-8 w-2/3" /><Skeleton className="mt-4 h-56" /><p className="mt-3 text-xs text-text-3">{canViewVersions ? '正在读取当前版本…' : '正在读取笔记…'}</p></Card>
-          : selectedNoteId && !selectedVersionId && currentReadFailedBeforeLoad
-            ? <Card className="space-y-3 p-5">
-              <InlineAlert tone="crit" title={canViewVersions ? '当前版本读取失败' : '笔记读取失败'}>{errorText(selectedCurrent.error)}</InlineAlert>
-              <Button size="sm" variant="secondary" loading={selectedCurrent.isFetching} onClick={() => void selectedCurrent.refetch()}>就地重试</Button>
-            </Card>
-            : <NoteEditorPane
-              key={seed ? `seed/${seed.noteId}` : `note/${selectedNoteId}/${selectedVersionId || editorVersionId || 'pending'}`}
-              ownerId={ownerId}
-              serverBinding={serverBinding}
-              api={requestApi}
-              showVersionDetails={canViewVersions}
-              versionId={seed ? undefined : editorVersionId || undefined}
-              seed={seed ?? undefined}
-              searchTarget={noteSearchTarget}
-              onSearchTargetStatus={setSearchTargetStatus}
-              onDirtyChange={updateEditorDirty}
-              onSaved={(upload) => void saved(upload)}
-              promoteInFlight={promoteInFlight}
-              promotingVersionId={promotingVersionId}
-              onPromoteVersion={promoteVersion}
-              onRecoverDraft={openLocalDraft}
-              onLocalDraftChange={() => setLocalDraftLibraryVersion((current) => current + 1)}
-            />}
+        <div ref={editorAnchorRef} className="min-w-0">
+          {selectedNoteId && !selectedVersionId && selectedCurrent.isPending && !selectedCurrent.data
+            ? <Card className="p-6"><Skeleton className="h-8 w-2/3" /><Skeleton className="mt-4 h-56" /><p className="mt-3 text-xs text-text-3">{canViewVersions ? '正在读取当前版本…' : '正在读取笔记…'}</p></Card>
+            : selectedNoteId && !selectedVersionId && currentReadFailedBeforeLoad
+              ? <Card className="space-y-3 p-5">
+                <InlineAlert tone="crit" title={canViewVersions ? '当前版本读取失败' : '笔记读取失败'}>{errorText(selectedCurrent.error)}</InlineAlert>
+                <Button size="sm" variant="secondary" loading={selectedCurrent.isFetching} onClick={() => void selectedCurrent.refetch()}>就地重试</Button>
+              </Card>
+              : <NoteEditorPane
+                key={seed
+                  ? `seed/${seed.noteId}`
+                  : `note/${selectedNoteId}/${selectedVersionId || 'current'}`}
+                ownerId={ownerId}
+                serverBinding={serverBinding}
+                api={requestApi}
+                showVersionDetails={canViewVersions}
+                versionId={seed ? undefined : editorVersionId || undefined}
+                seed={seed ?? undefined}
+                noteUpdatedAt={selectedLibraryNote?.lastModifiedAt ?? null}
+                searchTarget={noteSearchTarget}
+                surroundingLayoutReady={editorSurroundingLayoutReady}
+                onSearchTargetStatus={setSearchTargetStatus}
+                onDirtyChange={updateEditorDirty}
+                onSaved={(upload) => void saved(upload)}
+                onSaveFailed={recordSaveFailure}
+                promoteInFlight={promoteInFlight}
+                promotingVersionId={promotingVersionId}
+                onPromoteVersion={promoteVersion}
+                onRecoverDraft={openLocalDraft}
+                onLocalDraftChange={() => setLocalDraftLibraryVersion((current) => current + 1)}
+              />}
+        </div>
       </div>
     </div>
     {objectMenu && <ObjectMenu
@@ -1600,6 +1958,9 @@ function NoteLibraryCard({
   canViewVersions,
   selected,
   expanded,
+  offline,
+  pending,
+  saveFailure,
   onOpen,
   onManage,
   onToggleStatus,
@@ -1608,11 +1969,15 @@ function NoteLibraryCard({
   canViewVersions: boolean
   selected: boolean
   expanded: boolean
+  offline: boolean
+  pending: boolean
+  saveFailure?: string
   onOpen: () => void
   onManage: (x: number, y: number, trigger: HTMLElement) => void
   onToggleStatus: () => void
 }) {
-  const primary = primaryLibraryStatus(item)
+  const sync = librarySyncStatus(item, offline, pending, saveFailure)
+  const processing = libraryProcessingStatus(item.processing)
   const tags = processingTags(item.processing)
   const openButtonRef = useRef<HTMLButtonElement | null>(null)
   const gesture = useObjectMenuGesture<HTMLElement>(onManage, (container) => {
@@ -1645,7 +2010,8 @@ function NoteLibraryCard({
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium text-text-1">{item.title}</span>
           <span className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-text-4">
-            <span>最后修改 {formatNoteTime(item.lastModifiedAt)}</span>
+            <span>创建 {formatNoteTime(item.createdAt)}</span>
+            <span>{item.lastModifiedAt ? `最后编辑 ${formatNoteTime(item.lastModifiedAt)}` : '编辑时间未知'}</span>
             <span>{recordingLabel(item.audio)}</span>
             {canViewVersions && <span className="mono">版本 {versionShortId(item.currentVersionId)}</span>}
           </span>
@@ -1656,14 +2022,15 @@ function NoteLibraryCard({
         <ArrowRight className="mt-1 size-4 shrink-0 text-text-4" aria-hidden />
       </button>
       <div className="flex shrink-0 flex-col items-end gap-1">
-        <StatusBadge tone={primary.tone} dot={false} size="xs">{primary.label}</StatusBadge>
+        <StatusBadge tone={sync.tone} dot={false} size="xs">{sync.label}</StatusBadge>
         <button
           type="button"
-          className="rounded-ctl p-1 text-text-4 outline-none transition-colors hover:bg-surface-2 hover:text-text-2 focus-visible:ring-2 focus-visible:ring-primary/40"
+          className="flex items-center gap-1 rounded-ctl text-text-4 outline-none transition-colors hover:bg-surface-2 hover:text-text-2 focus-visible:ring-2 focus-visible:ring-primary/40"
           aria-expanded={expanded}
           aria-label={`${expanded ? '收起' : '展开'} ${item.title} 的处理详情`}
           onClick={onToggleStatus}
         >
+          <StatusBadge tone={processing.tone} dot={false} size="xs">{processing.label}</StatusBadge>
           {expanded ? <ChevronUp className="size-3.5" aria-hidden /> : <ChevronDown className="size-3.5" aria-hidden />}
         </button>
       </div>
@@ -1673,9 +2040,15 @@ function NoteLibraryCard({
     </div>
     <p className="mt-2 border-t border-divider pt-2 text-[11px] text-text-4">长按或右键移动笔记</p>
     {expanded && <div className="mt-3 rounded-ctl border border-divider bg-surface px-3 py-2 text-[11px] leading-5 text-text-3">
+      {saveFailure && <div className="mb-1 border-b border-divider pb-1">
+        <p className="break-words">{saveFailure}</p>
+        {selected
+          ? <a href="#note-save-heading" className="font-medium text-primary hover:underline">查看保存与同步</a>
+          : <button type="button" className="font-medium text-primary hover:underline" onClick={onOpen}>打开笔记重试</button>}
+      </div>}
       <div className="grid gap-0.5">
         <div className="flex gap-2"><span className="text-text-4">创建</span><span>{formatNoteTime(item.createdAt)}</span></div>
-        <div className="flex gap-2"><span className="text-text-4">最后修改</span><span>{formatNoteTime(item.lastModifiedAt)}</span></div>
+        <div className="flex gap-2"><span className="text-text-4">最后编辑</span><span>{item.lastModifiedAt ? formatNoteTime(item.lastModifiedAt) : '编辑时间未知'}</span></div>
       </div>
       {item.processing.availability === 'known'
         ? <dl className="mt-1 grid gap-0.5 border-t border-divider pt-1">
@@ -1688,25 +2061,43 @@ function NoteLibraryCard({
   </article>
 }
 
-function primaryLibraryStatus(item: NoteLibraryEntry): { label: string; tone: Tone } {
-  const processing = item.processing
-  const needsAttention = processing.availability === 'known' &&
-    (processing.state === 'NeedsAttention' ||
-      processing.transcriptionState === 'NeedsAttention' || processing.transcriptionState === 'Stopped' ||
-      processing.organizationState === 'NeedsAttention' || processing.organizationState === 'Stopped')
-  if (item.hasConflict && needsAttention) return { label: '冲突 · 处理异常', tone: 'crit' }
-  if (item.hasConflict) return { label: '有待处理冲突', tone: 'warn' }
-  if (needsAttention) return { label: '处理异常', tone: 'crit' }
+function librarySyncStatus(
+  { hasConflict, processing }: NoteLibraryEntry,
+  offline: boolean,
+  pending: boolean,
+  saveFailure?: string,
+): { label: string; tone: Tone } {
+  if (saveFailure) return { label: '同步需重试', tone: 'crit' }
+  if (hasConflict) return { label: '有待处理冲突', tone: 'warn' }
+  if (offline) return { label: pending ? '断网 · 待同步' : '已断网', tone: 'warn' }
+  if (pending) return { label: '待同步', tone: 'warn' }
+  if (processing.availability === 'known') {
+    if (processing.uploadPhase === 'Uploaded') return { label: '正文已同步', tone: 'ok' }
+    if (processing.uploadPhase === 'Uploading') return { label: '上传中', tone: 'info' }
+    if (processing.uploadPhase === 'Conflict') return { label: '有待处理冲突', tone: 'warn' }
+  }
+  return { label: '同步状态未知', tone: 'neutral' }
+}
+
+function libraryProcessingStatus(processing: NoteLibraryProcessing): { label: string; tone: Tone } {
   if (processing.availability === 'unknown') return { label: '状态未知', tone: 'neutral' }
-  if (processing.uploadPhase === 'Uploading') return { label: '上传中', tone: 'info' }
-  if (processing.uploadPhase === 'Conflict') return { label: '内容冲突', tone: 'warn' }
+  if (hasProcessingAttention(processing)) {
+    return { label: '处理异常', tone: 'crit' }
+  }
   switch (processing.state) {
-    case 'Completed': return { label: '已同步', tone: 'ok' }
+    case 'Completed': return { label: '处理完成', tone: 'ok' }
     case 'Processing': return { label: '处理中', tone: 'info' }
     case 'PartiallyCompleted': return { label: '部分完成', tone: 'info' }
     case 'PendingProcessing': return { label: '待处理', tone: 'neutral' }
     default: return { label: '状态未知', tone: 'neutral' }
   }
+}
+
+function hasProcessingAttention(processing: NoteLibraryProcessing): boolean {
+  return processing.availability === 'known' &&
+    (processing.state === 'NeedsAttention' ||
+      processing.transcriptionState === 'NeedsAttention' || processing.transcriptionState === 'Stopped' ||
+      processing.organizationState === 'NeedsAttention' || processing.organizationState === 'Stopped')
 }
 
 function processingTags(processing: NoteLibraryProcessing): Array<{ key: string; label: string; tone: Tone }> {
@@ -1784,7 +2175,25 @@ function taskTimeLabel(value: string | null): string {
 }
 
 function errorText(error: unknown) {
+  if (error instanceof ApiError) {
+    return [
+      error.message,
+      error.status > 0 ? `HTTP ${error.status}` : null,
+      error.code >= 0 ? `错误码 ${error.code}` : null,
+      error.correlationId ? `关联编号 ${error.correlationId}` : null,
+    ].filter(Boolean).join(' · ')
+  }
   return error instanceof Error ? error.message : '请求失败，请刷新核对'
+}
+
+function selectionFailureText(error: unknown) {
+  if (!(error instanceof ApiError)) return errorText(error)
+  const envelope = [
+    error.status ? `HTTP ${error.status}` : '',
+    error.code >= 0 ? `错误码 ${error.code}` : '',
+    error.correlationId ? `关联编号 ${error.correlationId}` : '',
+  ].filter(Boolean).join(' · ')
+  return envelope ? `${error.message}（${envelope}）` : error.message
 }
 
 function refreshFailed(result: PromiseSettledResult<{ isError: boolean }>) {

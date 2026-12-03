@@ -72,12 +72,29 @@ function folderPath(item: NoteLibrarySource): NoteFolderPathSegment[] {
   })
 }
 
-export function sortNoteLibrary(items: NoteLibraryEntry[]): NoteLibraryEntry[] {
+export type NoteLibraryOrder = 'modified' | 'created'
+
+/**
+ * 列表排序：`modified` 为最近编辑在前（默认），`created` 为最近创建在前。
+ * 两种顺序都以 noteId 兜底，保证同一集合内结果稳定。
+ *
+ * 注意：服务端列表已在整组笔记上排好序再分页，页面不得用它重排已加载子集，
+ * 否则跨页顺序会与服务器不一致。这里只保留给「同一完整集合」的比较用例。
+ */
+export function sortNoteLibrary(
+  items: NoteLibraryEntry[],
+  order: NoteLibraryOrder = 'modified',
+): NoteLibraryEntry[] {
   return [...items].sort((left, right) => {
-    const byModified = compareTimestamp(right.lastModifiedAt, left.lastModifiedAt)
-    if (byModified !== 0) return byModified
-    const byCreated = compareTimestamp(right.createdAt, left.createdAt)
-    if (byCreated !== 0) return byCreated
+    // 与服务端一致：编辑时间未知时用创建时间参与比较，且只用于比较、不改写读回值。
+    const primary = order === 'created'
+      ? compareTimestamp(right.createdAt, left.createdAt)
+      : compareTimestamp(right.lastModifiedAt ?? right.createdAt, left.lastModifiedAt ?? left.createdAt)
+    if (primary !== 0) return primary
+    const secondary = order === 'created'
+      ? compareTimestamp(right.lastModifiedAt ?? right.createdAt, left.lastModifiedAt ?? left.createdAt)
+      : compareTimestamp(right.createdAt, left.createdAt)
+    if (secondary !== 0) return secondary
     return left.noteId.localeCompare(right.noteId)
   })
 }

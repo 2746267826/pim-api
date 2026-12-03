@@ -4932,6 +4932,7 @@
             "type": "string"
           },
           "inputJson": {
+            "description": "材料原稿 JSON。note.blocks[] 中 kind=photo 的块可携带 placement：inline（默认；缺省字段按 inline 处理）或 materialOnly。inline 照片会写入 document.md 的图片链接；materialOnly 照片仍保留在 note.json、清单的 Photo/blockId 与原始 asset 字节中并计入材料列表，但不生成 document.md 图片链接；两种落点都以 field=image、稳定版本/任务/证据身份参与搜索。其它 placement 值返回 400/40001。",
             "maxLength": 8388608,
             "minLength": 1,
             "type": "string"
@@ -10212,6 +10213,9 @@
           "match": {
             "type": "string"
           },
+          "noteFields": {
+            "type": "string"
+          },
           "page": {
             "format": "int32",
             "type": "integer"
@@ -10221,6 +10225,10 @@
             "type": "integer"
           },
           "query": {
+            "type": "string"
+          },
+          "resultSetRevision": {
+            "nullable": true,
             "type": "string"
           },
           "scope": {
@@ -15784,6 +15792,7 @@
           },
           "lastModifiedAt": {
             "format": "date-time",
+            "nullable": true,
             "type": "string"
           },
           "noteId": {
@@ -15803,7 +15812,6 @@
           "currentVersionId",
           "folderPath",
           "hasConflict",
-          "lastModifiedAt",
           "noteId",
           "processing",
           "title"
@@ -15827,6 +15835,10 @@
               "$ref": "#/components/schemas/NativeNoteDirectoryItemDto"
             },
             "type": "array"
+          },
+          "nextCursor": {
+            "nullable": true,
+            "type": "string"
           },
           "offset": {
             "format": "int32",
@@ -17830,6 +17842,10 @@
             },
             "type": "array"
           },
+          "nextCursor": {
+            "nullable": true,
+            "type": "string"
+          },
           "offset": {
             "format": "int32",
             "type": "integer"
@@ -17957,6 +17973,7 @@
           },
           "lastModifiedAt": {
             "format": "date-time",
+            "nullable": true,
             "type": "string"
           },
           "noteId": {
@@ -17975,7 +17992,6 @@
           "createdAt",
           "currentVersionId",
           "hasConflict",
-          "lastModifiedAt",
           "noteId",
           "processing",
           "title"
@@ -21254,6 +21270,11 @@
           "isCurrent": {
             "type": "boolean"
           },
+          "lastModifiedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "limits": {
             "$ref": "#/components/schemas/NoteMaterialUploadLimitsDto"
           },
@@ -21456,6 +21477,7 @@
         "additionalProperties": false,
         "properties": {
           "inputJson": {
+            "description": "服务端保存的材料原稿 JSON。note.blocks[] 中 kind=photo 的 placement 取值：inline（默认；旧包缺省字段按 inline 读回）或 materialOnly。materialOnly 照片保留在 note.json、材料清单与原始 asset 字节中并计入材料列表，但不生成 document.md 图片链接；两种落点都可按 field=image 搜索。",
             "type": "string"
           },
           "manifestJson": {
@@ -25437,6 +25459,19 @@
         ],
         "type": "object"
       },
+      "ResolveNoteMaterialConflictRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedCurrentVersionId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedCurrentVersionId"
+        ],
+        "type": "object"
+      },
       "RestorePreviewResponse": {
         "additionalProperties": false,
         "properties": {
@@ -26202,6 +26237,15 @@
       "SearchFieldLocation": {
         "additionalProperties": false,
         "properties": {
+          "evidenceId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "excerpt": {
+            "nullable": true,
+            "type": "string"
+          },
           "field": {
             "type": "string"
           },
@@ -26211,6 +26255,28 @@
             "type": "integer"
           },
           "label": {
+            "type": "string"
+          },
+          "pending": {
+            "type": "boolean"
+          },
+          "segmentIndex": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "sourceId": {
+            "nullable": true,
+            "type": "string"
+          },
+          "taskId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "versionId": {
+            "format": "uuid",
+            "nullable": true,
             "type": "string"
           }
         },
@@ -26295,6 +26361,9 @@
             },
             "nullable": true,
             "type": "array"
+          },
+          "hasConflict": {
+            "type": "boolean"
           },
           "id": {
             "type": "string"
@@ -46607,6 +46676,20 @@
               "format": "int32",
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -46626,8 +46709,28 @@
           "401": {
             "description": "Unauthorized"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
           "426": {
             "$ref": "#/components/responses/PimHttpsRequired"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
           }
         },
         "security": [
@@ -49263,6 +49366,20 @@
               "format": "int32",
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -49291,6 +49408,16 @@
               }
             },
             "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "426": {
             "$ref": "#/components/responses/PimHttpsRequired"
@@ -52486,6 +52613,87 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/PromoteNoteMaterialVersionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteMaterialUploadDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native notes"
+        ]
+      }
+    },
+    "/api/v1/native-notes/versions/{versionId}/resolve-conflict": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "versionId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveNoteMaterialConflictRequest"
               }
             }
           },
@@ -59220,6 +59428,20 @@
               "format": "int32",
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "noteFields",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "resultSetRevision",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -59245,6 +59467,16 @@
           },
           "401": {
             "description": "Unauthorized"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "426": {
             "$ref": "#/components/responses/PimHttpsRequired"

@@ -1,9 +1,12 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Pim.Api.Infrastructure;
 using Pim.Core.Common;
 using Pim.Core.Exceptions;
 using Pim.Core.Modules;
+using Pim.Infrastructure.Auth;
 
 namespace Pim.Api.Search;
 
@@ -13,6 +16,10 @@ public static class SearchEndpoints
     private const int MaxTerms = 10;
     private const int MaxPageSize = 100;
     private static readonly string[] AllDomains = ["note", "task", "event"];
+    private static readonly string[] NoteFieldOrder =
+        ["title", "body", "transcript", "summary", "overview", "tags"];
+    private static readonly HashSet<string> AllowedNoteFields =
+        new(NoteFieldOrder, StringComparer.OrdinalIgnoreCase);
     private static readonly IReadOnlyDictionary<string, string> DomainLabels =
         new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -35,7 +42,10 @@ public static class SearchEndpoints
             string? sort,
             int? page,
             int? pageSize,
+            string? noteFields,
+            string? resultSetRevision,
             IServiceScopeFactory scopeFactory,
+            ICurrentUserService user,
             HttpContext http,
             ILoggerFactory loggerFactory,
             CancellationToken ct) =>
@@ -45,8 +55,16 @@ public static class SearchEndpoints
             var requestedPageSize = ParsePageSize(pageSize, limit);
             var requestedMatch = ParseMatch(match);
             var requestedSort = ParseSort(sort);
+            var requestedNoteFields = ParseNoteFields(noteFields);
+            var noteFieldSelection = FormatNoteFields(requestedNoteFields);
             var domains = ResolveDomains(scope, type,
                 allowLegacyFile: string.IsNullOrWhiteSpace(scope) && !string.IsNullOrWhiteSpace(type));
+            var noteSearch = domains.Count == 1 && domains[0] == "note";
+            if (resultSetRevision is not null
+                && (!noteSearch || requestedPage == 1
+                    || resultSetRevision.Length != 64 || !resultSetRevision.All(Uri.IsHexDigit)))
+                throw new DomainException(40001, "resultSetRevision 只接受笔记续页的有效结果版本");
+
             var trimmed = q?.Trim() ?? string.Empty;
             if (trimmed.Length > MaxQueryLength)
                 throw new DomainException(40001, $"搜索关键词最多 {MaxQueryLength} 个字符");
@@ -58,6 +76,8 @@ public static class SearchEndpoints
             var generatedAt = DateTimeOffset.UtcNow;
             if (terms.Count == 0)
             {
+                if (resultSetRevision is not null)
+                    throw new DomainException(40001, "笔记续页须保留原搜索关键词");
                 return Results.Ok(ApiResponse<GlobalSearchResult>.Ok(new GlobalSearchResult(
                     Array.Empty<SearchResult>(),
                     requestedPage,
@@ -70,7 +90,8 @@ public static class SearchEndpoints
                     FormatSort(requestedSort),
                     domains.Select(domain => new SearchGroup(
                         domain, DomainLabels[domain], 0, Array.Empty<SearchResult>())).ToArray(),
-                    generatedAt)));
+                    generatedAt,
+                    noteFieldSelection)));
             }
 
             var correlationId = http.Items[CorrelationIdMiddleware.HeaderName]?.ToString()
@@ -78,7 +99,8 @@ public static class SearchEndpoints
             var providerQuery = new SearchProviderQuery(
                 trimmed,
                 terms,
-                requestedMatch);
+                requestedMatch,
+                requestedNoteFields);
 
             var runs = await Task.WhenAll(domains.Select(domain =>
                 RunDomainAsync(domain, scopeFactory, providerQuery,
@@ -91,6 +113,27 @@ public static class SearchEndpoints
                 .ToList();
             var ordered = SortItems(allItems, requestedSort);
             var totalCount = runs.Sum(run => run.Response?.Total ?? 0);
+            // Return the domain failure before evaluating continuity so the client can retry that page.
+            string? revision = null;
+            if (noteSearch && runs[0].Failure is null)
+            {
+                var serialized = JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    user.UserId,
+                    Query = trimmed,
+                    Match = requestedMatch,
+                    NoteFields = noteFieldSelection,
+                    Sort = requestedSort,
+                    PageSize = requestedPageSize,
+                    TotalCount = totalCount,
+                    Items = ordered,
+                });
+                revision = Convert.ToHexString(SHA256.HashData(serialized)).ToLowerInvariant();
+                if (resultSetRevision is not null &&
+                    !string.Equals(resultSetRevision, revision, StringComparison.OrdinalIgnoreCase))
+                    throw new DomainException(40901, "搜索结果已更新，请从第一页重新搜索");
+            }
+
             var totalPages = totalCount == 0
                 ? 0
                 : (int)Math.Ceiling(totalCount / (double)requestedPageSize);
@@ -116,11 +159,14 @@ public static class SearchEndpoints
                 FormatMatch(requestedMatch),
                 FormatSort(requestedSort),
                 groups,
-                generatedAt)));
+                generatedAt,
+                noteFieldSelection,
+                revision)));
         })
         .Produces<ApiResponse<GlobalSearchResult>>(200)
         .Produces(401)
         .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(409)
         .Produces<ApiResponse<string>>(500);
     }
 
@@ -213,24 +259,27 @@ public static class SearchEndpoints
 
     private static string BuildSortKey(SearchResult item, SearchSort sort)
     {
+        // e139: an unknown edit time is written as a literal `none`, never as MinValue, so the
+        // key names the value that was actually compared and unknown never reads as a timestamp.
         var primary = sort switch
         {
             SearchSort.RecentEdited => string.Join('|',
-                (item.UpdatedAt ?? DateTimeOffset.MinValue).ToString("O", CultureInfo.InvariantCulture),
-                (item.CreatedAt ?? DateTimeOffset.MinValue).ToString("O", CultureInfo.InvariantCulture)),
+                OptionTime(item.UpdatedAt ?? item.CreatedAt),
+                OptionTime(item.CreatedAt)),
             SearchSort.RecentCreated => string.Join('|',
-                (item.CreatedAt ?? DateTimeOffset.MinValue).ToString("O", CultureInfo.InvariantCulture),
-                (item.UpdatedAt ?? DateTimeOffset.MinValue).ToString("O", CultureInfo.InvariantCulture)),
+                OptionTime(item.CreatedAt),
+                OptionTime(item.UpdatedAt)),
             _ => string.Join('|',
                 item.Score.ToString("R", CultureInfo.InvariantCulture),
-                (item.UpdatedAt ?? item.CreatedAt ?? DateTimeOffset.MinValue)
-                    .ToString("O", CultureInfo.InvariantCulture),
-                (item.CreatedAt ?? DateTimeOffset.MinValue)
-                    .ToString("O", CultureInfo.InvariantCulture))
+                OptionTime(item.UpdatedAt ?? item.CreatedAt),
+                OptionTime(item.CreatedAt))
         };
         return string.Join('|', primary, item.Domain, item.Type, item.Id,
             item.EventOccurrence?.RecurrenceId ?? string.Empty);
     }
+
+    private static string OptionTime(DateTimeOffset? value) =>
+        value is { } stamp ? stamp.ToString("O", CultureInfo.InvariantCulture) : "none";
 
     private static int ParsePage(int? page)
     {
@@ -278,6 +327,23 @@ public static class SearchEndpoints
         if (string.Equals(value.Trim(), "recent_created", StringComparison.OrdinalIgnoreCase))
             return SearchSort.RecentCreated;
         throw new DomainException(40001, "sort 只能是 relevance、recent_edited 或 recent_created");
+    }
+
+    private static IReadOnlySet<string>? ParseNoteFields(string? value)
+    {
+        // Omitted means the confirmed six classes plus the two legacy derived sources.
+        // An explicit empty value is a real empty scope: it must not fall back to all.
+        if (value is null) return null;
+        var selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var token in value.Split(',',
+                     StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!AllowedNoteFields.Contains(token))
+                throw new DomainException(40001,
+                    "noteFields 只能是 title、body、transcript、summary、overview、tags 的逗号列表");
+            selected.Add(token.ToLowerInvariant());
+        }
+        return selected;
     }
 
     private static IReadOnlyList<string> ResolveDomains(string? scope, string? legacyType,
@@ -356,6 +422,13 @@ public static class SearchEndpoints
         SearchSort.RecentCreated => "recent_created",
         _ => "relevance"
     };
+
+    private static string FormatNoteFields(IReadOnlySet<string>? fields)
+    {
+        if (fields is null) return "all";
+        if (fields.Count == 0) return string.Empty;
+        return string.Join(',', NoteFieldOrder.Where(fields.Contains));
+    }
 
     private sealed record DomainRun(
         string Domain,

@@ -131,6 +131,8 @@ public sealed partial class NoteMaterialUploadStore
         bool includeDescendants,
         int offset,
         int limit,
+        NativeNoteSort sort,
+        string? cursor,
         Func<Guid, Guid, Guid, CancellationToken, Task<NativeNoteProcessingSummaryDto>> processing,
         CancellationToken ct = default)
     {
@@ -140,10 +142,11 @@ public sealed partial class NoteMaterialUploadStore
         IReadOnlyList<NativeNoteFolderPathSegmentDto> path = [];
         IReadOnlyList<NativeNoteFolderDto> folders = [];
         var page = new List<(Guid NoteId, string Title, Guid VersionId, bool HasConflict,
-            DateTimeOffset CreatedAt, DateTimeOffset LastModifiedAt,
+            DateTimeOffset CreatedAt, DateTimeOffset? LastModifiedAt,
             NativeNoteRecordingSummaryDto Audio, Guid? FolderId,
             IReadOnlyList<NativeNoteFolderPathSegmentDto> FolderPath)>();
         var total = 0;
+        string? nextCursor = null;
         await using (var lease = await LockAsync(userId, ct))
         {
             var ledger = await LoadLedgerAsync(userId, ct);
@@ -181,38 +184,46 @@ public sealed partial class NoteMaterialUploadStore
                     ? item.FolderId is null
                     : item.FolderId is { } actual && scope.Contains(actual))
                 .ToArray();
-            var metadata = new Dictionary<Guid, NativeNoteMetadata>();
             var ledgerChanged = false;
             foreach (var item in candidates)
             {
-                if (item.Entry.LastModifiedAt is not null) continue;
-                var request = await RequestAsync(userId, item.VersionId, ct);
-                _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
-                var value = ReadMetadata(request.InputJson);
-                metadata[item.NoteId] = value;
-                ledger.Versions[Key(item.VersionId)] = item.Entry with { LastModifiedAt = value.LastModifiedAt };
+                if (item.Entry.ContentClockResolved) continue;
+                await ResolveContentClockAsync(userId, ledger, item.VersionId, ct);
                 ledgerChanged = true;
             }
             if (ledgerChanged) await SaveLedgerAsync(userId, ledger, ct);
 
-            var ordered = candidates
-                .Select(item => (item.NoteId, item.VersionId,
-                    Entry: ledger.Versions[Key(item.VersionId)], item.HasConflict, item.FolderId))
-                .OrderByDescending(item => item.Entry.LastModifiedAt ?? item.Entry.CreatedAt)
-                .ThenByDescending(item => item.Entry.CreatedAt)
-                .ThenBy(item => item.NoteId)
-                .ToArray();
-            total = ordered.Length;
-            foreach (var item in ordered.Skip(offset).Take(limit))
-            {
-                if (!metadata.TryGetValue(item.NoteId, out var value))
+            var order = sort == NativeNoteSort.RecentCreated
+                ? NoteListPaging.RecentCreated
+                : NoteListPaging.RecentEdited;
+            var rows = candidates
+                .Select(item =>
                 {
-                    var request = await RequestAsync(userId, item.VersionId, ct);
-                    _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
-                    value = ReadMetadata(request.InputJson);
-                }
+                    var entry = ledger.Versions[Key(item.VersionId)];
+                    return (Value: (item.NoteId, item.VersionId, Entry: entry,
+                            item.HasConflict, item.FolderId),
+                        Key: NoteListPaging.KeyFor(order, NoteCreationKey(entry),
+                            entry.ContentSavedAtMillis, item.NoteId));
+                })
+                .ToArray();
+            // 续读游标绑定当前目录范围内的可见集合（笔记身份 + 当前版本），
+            // 页间增删、目录移动或当前版本变化都要求从第一页重开。
+            var fingerprint = NoteListPaging.Fingerprint(
+                candidates.Select(item => (item.NoteId, item.VersionId)));
+            var window = NoteListPaging.Read(order, userId, fingerprint, rows, offset, limit, cursor);
+            total = window.Total;
+            nextCursor = window.NextCursor;
+            foreach (var item in window.Items)
+            {
+                var request = await RequestAsync(userId, item.VersionId, ct);
+                _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+                var value = ReadMetadata(request.InputJson);
                 page.Add((item.NoteId, value.Title, item.VersionId, item.HasConflict,
-                    value.CreatedAt, value.LastModifiedAt, value.Audio, item.FolderId,
+                    value.CreatedAt,
+                    item.Entry.ContentSavedAtMillis is { } millis
+                        ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
+                        : null,
+                    value.Audio, item.FolderId,
                     FolderPath(ledger, item.FolderId)));
             }
             currentFolder = storedFolder is null ? null : DescribeFolder(storedFolder);
@@ -228,7 +239,8 @@ public sealed partial class NoteMaterialUploadStore
                 item.HasConflict, item.CreatedAt, item.LastModifiedAt, item.Audio, status,
                 item.FolderId, item.FolderPath));
         }
-        return new NativeNoteDirectoryPageDto(currentFolder, path, folders, total, offset, items);
+        return new NativeNoteDirectoryPageDto(currentFolder, path, folders, total, offset, items,
+            nextCursor);
     }
 
     private void AssignInitialNoteFolder(Ledger ledger, Guid noteId, Guid? requestedFolderId)

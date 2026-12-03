@@ -16,6 +16,16 @@ name: api-acceptance
 on:
   workflow_dispatch:
     inputs:
+      seed_only:
+        description: '只播种甲乙合成笔记并写出交接清单（供 Windows/WPF 在同一 job 内消费）'
+        required: false
+        default: false
+        type: boolean
+      strict:
+        description: '严格门禁：已知缺口与未执行项计入失败（A02A04_STRICT=1）'
+        required: false
+        default: false
+        type: boolean
       force_scan_mode:
         description: 'Drill: none | unsafe | scanner-error | mixed | a05-unsafe | a05-only-unsafe (a05-unsafe also forces the three group scans unsafe; a05-only-unsafe keeps group scans clean and fails only the A05 scan)'
         required: false
@@ -28,6 +38,7 @@ on:
           - mixed
           - a05-unsafe
           - a05-only-unsafe
+          - setup-parse-leak
 
 permissions:
   contents: read
@@ -281,6 +292,16 @@ jobs:
 
       - name: 跑接口验收
         id: acceptance
+        env:
+          PIM_NOTES_STORAGE_ROOT: ${{ runner.temp }}/native-notes
+          PIM_ACCEPTANCE_API_LOG: ${{ runner.temp }}/api.log
+          PIM_ACCEPTANCE_EVIDENCE: ${{ runner.temp }}/note-acceptance.json
+          PIM_ACCEPTANCE_SEED_MANIFEST: ${{ runner.temp }}/seed-manifest.json
+          PIM_ACCEPTANCE_SEED_CREDENTIALS: ${{ runner.temp }}/seed-credentials.json
+          PIM_PAGING_EVIDENCE: ${{ runner.temp }}/note-paging.json
+          PIM_PROCESSING_CLOCK_EVIDENCE: ${{ runner.temp }}/note-processing-clock.json
+          A02A04_SEED_ONLY: ${{ inputs.seed_only && '1' || '0' }}
+          A02A04_STRICT: ${{ inputs.strict && '1' || '0' }}
         run: |
           export PIM_LOG_DIR="$RUNNER_TEMP/pim-logs"
           export PIM_BOOTSTRAP_LOG_PATH="$RUNNER_TEMP/pim-bootstrap/pim-api-bootstrap.jsonl"
@@ -293,6 +314,202 @@ jobs:
           echo "rc=$RC" >> "$GITHUB_OUTPUT"
           exit $RC
 
+      # ── 旧 v1 账本真实重启验收 ──────────────────────────────────────
+      # 接口验收跑完后，把临时存储里的 ledger.json 降回 v1 形状，再真正
+      # 停掉 API、用同一个数据库/存储根重启，验证迁移后的逐篇身份、
+      # 两序、当前版本、列表/搜索续读与同步/处理状态。全部在 Actions 内完成。
+      - name: 旧账本 v1 迁移准备（真实重启前）
+        id: v1-ledger-prepare
+        # 严格模式会因续录时钟仍未判返回非零；旧账本取证只要求在种子账号
+        # 和临时账本已实际落地后运行，不把主验收的总退出码当作夹具信号。
+        if: always() && !inputs.seed_only
+        env:
+          PIM_NOTES_STORAGE_ROOT: ${{ runner.temp }}/native-notes
+          PIM_ACCEPTANCE_SEED_CREDENTIALS: ${{ runner.temp }}/seed-credentials.json
+          PIM_V1_LEDGER_EVIDENCE: ${{ runner.temp }}/note-v1-ledger-restart.json
+        run: |
+          set +e
+          write_not_run() {
+            python3 - "$RUNNER_TEMP/note-v1-ledger-restart.json" "$1" <<'PY'
+          import datetime
+          import json
+          import sys
+
+          payload = {
+              "schemaVersion": 1,
+              "phase": "prepare",
+              "notExecuted": {
+                  "step": "旧 v1 账本真实重启",
+                  "reason": sys.argv[2],
+                  "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              },
+              "checks": [],
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as handle:
+              json.dump(payload, handle, ensure_ascii=False, indent=2)
+              handle.write("\n")
+          PY
+          }
+
+          # 主验收若在写凭据前 fatal，不能把缺夹具当成旧账本产品失败。
+          if [ ! -s "$RUNNER_TEMP/seed-credentials.json" ]; then
+            echo "::warning::缺少种子凭据，旧账本真实重启记为未执行"
+            write_not_run "缺少 seed-credentials.json（主验收未完成播种）"
+            echo "prepared=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! python3 - "$RUNNER_TEMP/native-notes" <<'PY'
+          import glob
+          import json
+          import os
+          import sys
+
+          for path in glob.glob(os.path.join(sys.argv[1], "*", "ledger.json")):
+              try:
+                  with open(path, encoding="utf-8") as handle:
+                      document = json.load(handle)
+              except (OSError, json.JSONDecodeError):
+                  continue
+              if isinstance(document, dict) and document.get("versions"):
+                  sys.exit(0)
+          sys.exit(1)
+          PY
+          then
+            echo "::warning::没有非空账号 ledger，旧账本真实重启记为未执行"
+            write_not_run "PIM_NOTES_STORAGE_ROOT 下没有非空账号 ledger.json"
+            echo "prepared=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          python3 scripts/ci/note-v1-ledger-restart-probe.py prepare 2>&1 \
+            | tee "$RUNNER_TEMP/note-v1-ledger-prepare.log"
+          RC=${PIPESTATUS[0]}
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          if [ "$RC" = "0" ]; then echo "prepared=1" >> "$GITHUB_OUTPUT"; fi
+          exit $RC
+
+      - name: 真实重启 API（同库同存储）
+        id: v1-ledger-restart
+        if: always() && steps.v1-ledger-prepare.outputs.prepared == '1'
+        env:
+          PIM_TEST_CONN: "Host=127.0.0.1;Port=5432;Database=pim_ci;Username=pim_ci;Password=pim_ci_temporary"
+        run: |
+          set -euo pipefail
+          OLD_PID=$(cat "$RUNNER_TEMP/api.pid")
+          OLD_LOG_LINES=$(wc -l < "$RUNNER_TEMP/api.log")
+          export OLD_PID OLD_LOG_LINES
+
+          # 先停 dotnet run 父进程，再按 5999 监听者停实际 API 子进程。
+          kill "$OLD_PID" 2>/dev/null || true
+          sleep 1
+          for PID in $(ss -ltnp 'sport = :5999' 2>/dev/null \
+              | grep -oP 'pid=\K[0-9]+' | sort -u); do
+            kill "$PID" 2>/dev/null || true
+          done
+          for _ in $(seq 1 30); do
+            if ! curl -sf "$ACCEPTANCE_BASE/health" >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          if curl -sf "$ACCEPTANCE_BASE/health" >/dev/null 2>&1; then
+            echo "::error::旧 API 未能在 30s 内停止，拒绝在同一端口上重启"
+            exit 1
+          fi
+          echo "旧 API 已停止（pid=$OLD_PID，日志行=$OLD_LOG_LINES）"
+
+          export ConnectionStrings__DefaultConnection="$PIM_TEST_CONN"
+          export Jwt__PrivateKeyPath="$RUNNER_TEMP/jwt.pem"
+          export DataProtection__KeysPath="$RUNNER_TEMP/dp_keys"
+          export PIM_OPS_KEY="$PIM_OPS_KEY"
+          export PIM_OPS_RO_CONNECTION="$PIM_TEST_CONN"
+          export NativeNotes__StorageRoot="$RUNNER_TEMP/native-notes"
+          export ManagedStorage__Root="$RUNNER_TEMP/native-notes/binary"
+          export ASPNETCORE_ENVIRONMENT=Test
+          export ASPNETCORE_URLS=http://127.0.0.1:5999
+
+          nohup dotnet run --project src/Pim.Api --no-launch-profile --no-restore \
+            >> "$RUNNER_TEMP/api.log" 2>&1 &
+          NEW_PID=$!
+          echo "$NEW_PID" > "$RUNNER_TEMP/api.pid"
+          export NEW_PID
+
+          READY=0
+          for _ in $(seq 1 90); do
+            if curl -sf "$ACCEPTANCE_BASE/health" >/dev/null 2>&1; then READY=1; break; fi
+            sleep 2
+          done
+          if [ "$READY" != "1" ]; then
+            bash scripts/ci/log-diagnostic.sh \
+              "重启后的 API 未在 180s 内就绪" "$RUNNER_TEMP/api.log" || true
+            exit 1
+          fi
+          sleep 2
+          NEW_LOG_LINES=$(wc -l < "$RUNNER_TEMP/api.log")
+          NEW_LOG_START=$((OLD_LOG_LINES + 1))
+          NEW_LOG=$(sed -n "${NEW_LOG_START},\$p" "$RUNNER_TEMP/api.log")
+          export NEW_LOG_LINES NEW_LOG_START
+          if grep -q "Now listening on" <<<"$NEW_LOG"; then LISTENING=1; else LISTENING=0; fi
+          if grep -q "Application started" <<<"$NEW_LOG"; then STARTED=1; else STARTED=0; fi
+          export LISTENING STARTED
+          NEW_LISTEN_PID=$(ss -ltnp 'sport = :5999' 2>/dev/null \
+            | grep -oP 'pid=\K[0-9]+' | head -1 || true)
+          export NEW_LISTEN_PID
+
+          python3 - "$RUNNER_TEMP/note-v1-ledger-process.json" <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+
+          connection = os.environ.get("PIM_TEST_CONN", "")
+          sanitized = re.sub(r"(?i)(^|;)password=[^;]*", r"\1", connection)
+          payload = {
+              "oldPid": int(os.environ["OLD_PID"]),
+              "newPid": int(os.environ["NEW_PID"]),
+              "newListenPid": int(os.environ.get("NEW_LISTEN_PID") or 0),
+              "oldLogLines": int(os.environ["OLD_LOG_LINES"]),
+              "newLogLines": int(os.environ["NEW_LOG_LINES"]),
+              "newLogStartLine": int(os.environ["NEW_LOG_START"]),
+              "apiLog": os.environ.get("RUNNER_TEMP", "") + "/api.log",
+              "newLogHasListening": os.environ.get("LISTENING") == "1",
+              "newLogHasApplicationStarted": os.environ.get("STARTED") == "1",
+              "storageRoot": os.path.realpath(os.environ["NativeNotes__StorageRoot"]),
+              "database": {
+                  "sha256": hashlib.sha256(sanitized.encode("utf-8")).hexdigest(),
+                  "sanitized": sanitized,
+              },
+              "restartedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "healthAfter": 200,
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as handle:
+              json.dump(payload, handle, ensure_ascii=False, indent=2)
+              handle.write("\n")
+          PY
+          echo "新 API 已就绪（pid=$NEW_PID，监听 pid=${NEW_LISTEN_PID:-未知}）"
+
+      - name: 旧账本迁移后读回（真实重启）
+        id: v1-ledger-verify
+        if: always() && steps.v1-ledger-prepare.outputs.prepared == '1' && steps.v1-ledger-restart.outcome == 'success'
+        env:
+          PIM_ACCEPTANCE_SEED_CREDENTIALS: ${{ runner.temp }}/seed-credentials.json
+          PIM_V1_LEDGER_EVIDENCE: ${{ runner.temp }}/note-v1-ledger-restart.json
+          PIM_V1_LEDGER_PROCESS_EVIDENCE: ${{ runner.temp }}/note-v1-ledger-process.json
+        run: |
+          set +e
+          python3 scripts/ci/note-v1-ledger-restart-probe.py verify 2>&1 \
+            | tee "$RUNNER_TEMP/note-v1-ledger-verify.log"
+          RC=${PIPESTATUS[0]}
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          exit $RC
+
+      - name: 交接清单摘要（种子模式）
+        if: always() && inputs.seed_only
+        run: |
+          python3 scripts/ci/seed-manifest-summary.py > "$RUNNER_TEMP/seed-summary.md"
+          cat "$RUNNER_TEMP/seed-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/seed-summary.md"
+
       - name: 停止 API
         if: always()
         run: |
@@ -301,20 +518,41 @@ jobs:
           pkill -9 -f "Pim.Api" 2>/dev/null || true
           echo "API 已停止"
 
-      - name: 校验初始化绑定失败未记录解析细节
+      # 工件凭据扫描：成功或失败路径都要过一遍，命中只报相对文件名与字段名，
+      # 并在命中时让本步失败，从而阻止下面的 upload-artifact 上传。
+      - name: 工件凭据扫描
+        id: artifact-secret-scan
         if: always()
         run: |
+          python3 scripts/ci/scan-artifact-secrets.py \
+            "$RUNNER_TEMP/acceptance.log" \
+            "$RUNNER_TEMP/api.log" \
+            "$RUNNER_TEMP/note-acceptance.json" \
+            "$RUNNER_TEMP/note-paging.json" \
+            "$RUNNER_TEMP/note-processing-clock.json" \
+            "$RUNNER_TEMP/note-v1-ledger-restart.json" \
+            "$RUNNER_TEMP/note-v1-ledger-prepare.log" \
+            "$RUNNER_TEMP/note-v1-ledger-verify.log" \
+            "$RUNNER_TEMP/note-v1-ledger-process.json" \
+            "$RUNNER_TEMP/seed-manifest.json"
+
+      - name: 初始化日志路径与服务门禁
+        id: setup-log-gate
+        if: always()
+        env:
+          FORCE_SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_scan_mode || 'none' }}
+        run: |
+          echo "safe=false" >> "$GITHUB_OUTPUT"
           set -euo pipefail
-          [ -f "$RUNNER_TEMP/api.log" ] || { echo "::error::缺少 API 日志"; exit 1; }
-          for LOG in "$RUNNER_TEMP/api.log" "$RUNNER_TEMP/acceptance.log" \
-            "$RUNNER_TEMP/ops-logs-evidence.json"; do
-            [ -f "$LOG" ] || continue
-            if grep -aqE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-(token|password)-not-issued' "$LOG"; then
-              echo "::error::初始化绑定失败细节或夹具凭据进入了日志工件: $LOG"
-              exit 1
-            fi
-          done
-          echo "✅ 初始化绑定失败未在日志工件留下解析细节或夹具凭据"
+          if [ "$FORCE_SCAN_MODE" = "setup-parse-leak" ]; then
+            printf '%s\n' '{"@t":"2026-12-03T00:00:00Z","@l":"Warning","@m":"Failed to read parameter","RequestPath":"/API/SETUP/INITIALIZE"}' \
+              >> "$RUNNER_TEMP/api.log"
+          fi
+          python3 scripts/ci/setup_log_gate.py \
+            "$RUNNER_TEMP/api.log" \
+            "$RUNNER_TEMP/acceptance.log" \
+            "$RUNNER_TEMP/ops-logs-evidence.json"
+          echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传前脱敏与逐值检查
         id: scan
@@ -349,13 +587,21 @@ jobs:
           echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传日志
-        if: always() && steps.scan.outputs.safe == 'true'
+        if: always() && steps.scan.outputs.safe == 'true' && steps.setup-log-gate.outputs.safe == 'true' && steps.setup-log-gate.outcome == 'success' && steps.artifact-secret-scan.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: acceptance-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/acceptance.log
             ${{ runner.temp }}/api.log
+            ${{ runner.temp }}/note-acceptance.json
+            ${{ runner.temp }}/note-paging.json
+            ${{ runner.temp }}/note-processing-clock.json
+            ${{ runner.temp }}/note-v1-ledger-restart.json
+            ${{ runner.temp }}/note-v1-ledger-prepare.log
+            ${{ runner.temp }}/note-v1-ledger-verify.log
+            ${{ runner.temp }}/note-v1-ledger-process.json
+            ${{ runner.temp }}/seed-manifest.json
             ${{ runner.temp }}/ops-logs-evidence.json
             ${{ runner.temp }}/scan-api.json
           retention-days: 14
@@ -643,21 +889,24 @@ jobs:
           sleep 2
           pkill -9 -f 'Pim.Api' 2>/dev/null || true
 
-      - name: 校验初始化关闭路径未记录解析细节或夹具凭据
+      - name: 初始化日志路径与服务门禁
+        id: setup-log-gate
         if: always()
+        env:
+          FORCE_SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_scan_mode || 'none' }}
         run: |
+          echo "safe=false" >> "$GITHUB_OUTPUT"
           set -euo pipefail
-          for LOG in "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
+          if [ "$FORCE_SCAN_MODE" = "setup-parse-leak" ]; then
+            printf '%s\n' '{"@t":"2026-12-03T00:00:00Z","@l":"Warning","@m":"Failed to read parameter","RequestPath":"/API/SETUP/INITIALIZE"}' \
+              >> "$RUNNER_TEMP/api-a.log"
+          fi
+          python3 scripts/ci/setup_log_gate.py \
+            "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
             "$RUNNER_TEMP/first-admin-acceptance.log" \
             "$RUNNER_TEMP/api-rate-a.log" "$RUNNER_TEMP/api-rate-b.log" \
-            "$RUNNER_TEMP/rate-limit-acceptance.log"; do
-            [ -f "$LOG" ] || continue
-            if grep -aqE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-(token|password)-not-issued' "$LOG"; then
-              echo "::error::初始化关闭路径的解析细节或夹具凭据进入了日志工件: $LOG"
-              exit 1
-            fi
-          done
-          echo "✅ 初始化关闭路径未在日志工件留下解析细节或夹具凭据"
+            "$RUNNER_TEMP/rate-limit-acceptance.log"
+          echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传前脱敏与逐值检查
         id: scan
@@ -692,7 +941,7 @@ jobs:
           echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传真实双进程证据
-        if: always() && steps.scan.outputs.safe == 'true'
+        if: always() && steps.scan.outputs.safe == 'true' && steps.setup-log-gate.outputs.safe == 'true' && steps.setup-log-gate.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: first-admin-real-db-${{ github.run_id }}
@@ -955,6 +1204,23 @@ jobs:
           export PIM_BOOTSTRAP_TOKEN="$(cat "$RUNNER_TEMP/bootstrap-token")"
           export PIM_QA_PASSWORD="$(cat "$RUNNER_TEMP/acceptance-password")"
           node scripts/qa-first-admin.mjs
+
+      # A02/A04 真实浏览器验收：真构建产物 + 真隔离 API（一次性 PostgreSQL）。
+      # 只有搜索结果第 2 页与旧查询迟到两处在浏览器路由层注入故障，其余请求走真实服务。
+      # Q01 已关闭公开注册：沿用上一步创建的首个管理员会话，不再依赖 register。
+      - name: A02/A04 真实浏览器验收（列表双时间 / 切排序 / 搜索 / 后页失败 / 迟到响应）
+        working-directory: web/client-web
+        env:
+          PIM_QA_API_BASE: ${{ env.API_BASE }}
+        run: |
+          export PIM_QA_USERNAME=qa-first-admin
+          export PIM_QA_PASSWORD="$(cat "$RUNNER_TEMP/acceptance-password")"
+          set +e
+          node scripts/qa-a02-a04-note-library.mjs "$RUNNER_TEMP/a02-a04-browser" 2>&1 \
+            | tee "$RUNNER_TEMP/a02-a04-browser.log"
+          RC=${PIPESTATUS[0]}
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          exit $RC
       # A05 正式目录入口：真实 Chromium + 真实 Test API + 本次一次性 PostgreSQL。
       # 目录元数据走真实 API，浏览器只操作可见页面；不使用生产数据或外部账号。
       - name: A05 目录真实浏览器验收
@@ -984,6 +1250,34 @@ jobs:
           pkill -f 'vite preview' 2>/dev/null || true
           sleep 2
           echo "已停止"
+
+      - name: 初始化日志路径与服务门禁
+        id: setup-log-gate
+        if: always()
+        env:
+          FORCE_SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_scan_mode || 'none' }}
+        run: |
+          echo "safe=false" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ "$FORCE_SCAN_MODE" = "setup-parse-leak" ]; then
+            printf '%s\n' '{"@t":"2026-12-03T00:00:00Z","@l":"Warning","@m":"Failed to read parameter","RequestPath":"/API/SETUP/INITIALIZE"}' \
+              >> "$RUNNER_TEMP/api.log"
+          fi
+          python3 scripts/ci/setup_log_gate.py "$RUNNER_TEMP/api.log"
+          echo "safe=true" >> "$GITHUB_OUTPUT"
+
+      # 浏览器工件同样扫描：report.json、notes.json 以及实际会打包的全部文本目录。
+      # 命中只报相对文件名与字段名，命中时本步失败以阻止上传。
+      - name: 浏览器工件凭据扫描
+        id: browser-artifact-secret-scan
+        if: always()
+        run: |
+          python3 scripts/ci/scan-artifact-secrets.py \
+            "$RUNNER_TEMP/a02-a04-browser.log" \
+            "$RUNNER_TEMP/a02-a04-browser" \
+            "$RUNNER_TEMP/api.log" \
+            "$RUNNER_TEMP/fake-ai.log" \
+            "$RUNNER_TEMP/preview.log"
 
       - name: A05 工件凭据扫描
         if: always()
@@ -1125,7 +1419,7 @@ jobs:
           echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传日志
-        if: always() && steps.scan.outputs.safe == 'true' && steps.a05scan.outputs.safe == 'true'
+        if: always() && steps.scan.outputs.safe == 'true' && steps.setup-log-gate.outputs.safe == 'true' && steps.setup-log-gate.outcome == 'success' && steps.a05scan.outputs.safe == 'true' && steps.browser-artifact-secret-scan.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: web-acceptance-${{ github.run_id }}
@@ -1133,6 +1427,8 @@ jobs:
             ${{ runner.temp }}/api.log
             ${{ runner.temp }}/fake-ai.log
             ${{ runner.temp }}/preview.log
+            ${{ runner.temp }}/a02-a04-browser.log
+            ${{ runner.temp }}/a02-a04-browser
             ${{ runner.temp }}/scan-web.json
             ${{ runner.temp }}/scan-a05.json
             ${{ runner.temp }}/a05-directory-browser.log

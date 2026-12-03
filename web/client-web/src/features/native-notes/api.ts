@@ -12,6 +12,8 @@ import type { components, paths } from '@/api/generated'
 import type { NoteMaterialUpload, NoteMaterialVersion } from './material-model'
 
 export type NativeNoteSummary = components['schemas']['NativeNoteSummaryDto']
+// 契约已导出可空 nextCursor：新服务端显式返回 null 结束本轮，
+// 旧服务端完全没有该字段，客户端据此区分「末页」与「尚未部署游标」。
 export type NativeNotePage = components['schemas']['NativeNotePageDto']
 export type NativeNoteDirectoryPage = components['schemas']['NativeNoteDirectoryPageDto']
 export type NativeNoteDirectoryItem = components['schemas']['NativeNoteDirectoryItemDto']
@@ -19,6 +21,9 @@ export type NativeNoteFolder = components['schemas']['NativeNoteFolderDto']
 export type NativeNoteFolderAssignment = components['schemas']['NativeNoteFolderAssignmentDto']
 export type NativeNoteVersion = components['schemas']['NoteMaterialVersionDto']
 export type NativeNoteUpload = components['schemas']['NoteMaterialUploadDto']
+export type NoteProcessingStatus = components['schemas']['NoteProcessingStatusDto']
+export type NoteAsrTask = components['schemas']['NoteAsrTaskDto']
+export type NoteAsrSegments = components['schemas']['NoteAsrSegmentsDto']
 export type NoteLibrarySource = NativeNoteSummary
 export type NoteLibrarySources = NativeNotePage
 export type NoteMaterialLimits = components['schemas']['NoteMaterialUploadLimitsDto']
@@ -50,23 +55,40 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
       scoped(signal, (options) =>
         apiGet<NoteMaterialLimits>('/api/v1/native-notes/upload-limits', options)),
 
-    notes: (offset: number, limit = 50, signal?: AbortSignal) =>
-      scoped(signal, (options) =>
-        apiGet<NativeNotePage>(`/api/v1/native-notes?offset=${offset}&limit=${limit}`, options)),
+    notes: (
+      offset: number,
+      limit = 50,
+      order: 'recent_edited' | 'recent_created' = 'recent_edited',
+      cursor: string | null = null,
+      signal?: AbortSignal,
+    ) => {
+      const params = new URLSearchParams({
+        offset: String(offset),
+        limit: String(limit),
+        sort: order,
+      })
+      if (cursor) params.set('cursor', cursor)
+      return scoped(signal, (options) =>
+        apiGet<NativeNotePage>(`/api/v1/native-notes?${params.toString()}`, options))
+    },
 
     directory: (
       folderId: string | null,
       includeDescendants: boolean,
       offset: number,
       limit = 50,
+      order: 'recent_edited' | 'recent_created' = 'recent_edited',
+      cursor: string | null = null,
       signal?: AbortSignal,
     ) => scoped(signal, (options) => {
       const query = new URLSearchParams({
         includeDescendants: String(includeDescendants),
         offset: String(offset),
         limit: String(limit),
+        sort: order,
       })
       if (folderId) query.set('folderId', folderId)
+      if (cursor) query.set('cursor', cursor)
       return apiGet<NativeNoteDirectoryPage>(
         `/api/v1/native-notes/directory?${query.toString()}`,
         options,
@@ -120,6 +142,31 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
       scoped(signal, (options) =>
         apiGet<NativeNoteVersion>(
           `/api/v1/native-notes/${encodeURIComponent(noteId)}/current`,
+          options,
+        )),
+
+    processingStatus: (noteId: string, versionId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiGet<NoteProcessingStatus>(
+          `/api/v1/native-notes/processing?noteId=${encodeURIComponent(noteId)}&versionId=${encodeURIComponent(versionId)}`,
+          options,
+        )),
+
+    asrTasks: (signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiGet<NoteAsrTask[]>('/api/v1/native-notes/asr-tasks', options)),
+
+    asrTask: (taskId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiGet<NoteAsrTask>(
+          `/api/v1/native-notes/asr-tasks/${encodeURIComponent(taskId)}`,
+          options,
+        )),
+
+    asrSegments: (taskId: string, offset: number, limit = 20, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiGet<NoteAsrSegments>(
+          `/api/v1/native-notes/asr-tasks/${encodeURIComponent(taskId)}/segments?offset=${offset}&limit=${limit}`,
           options,
         )),
 
@@ -181,6 +228,18 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
         apiPost<NoteMaterialUpload>(
           `/api/v1/native-notes/versions/${encodeURIComponent(versionId)}/promote`,
           { expectedCurrentVersionId },
+          options,
+        )),
+
+    resolveConflict: (
+      versionId: string,
+      expectedCurrentVersionId: string,
+      signal?: AbortSignal,
+    ) =>
+      scoped(signal, (options) =>
+        apiPost<NoteMaterialUpload>(
+          `/api/v1/native-notes/versions/${encodeURIComponent(versionId)}/resolve-conflict`,
+          { expectedCurrentVersionId } satisfies components['schemas']['ResolveNoteMaterialConflictRequest'],
           options,
         )),
 

@@ -43,7 +43,14 @@ public sealed record NoteMaterialUploadDto(
     bool IsCurrent,
     bool HasConflict,
     NoteMaterialUploadLimitsDto Limits,
-    IReadOnlyList<NoteMaterialUploadFileDto> Files);
+    IReadOnlyList<NoteMaterialUploadFileDto> Files)
+{
+    /// <summary>
+    /// Server-resolved note-content edit clock. Null means the server cannot prove
+    /// an edit time; clients must not substitute the upload/package timestamp.
+    /// </summary>
+    public DateTimeOffset? LastModifiedAt { get; init; }
+}
 
 public sealed record NoteMaterialVersionDto(
     NoteMaterialUploadDto Upload,
@@ -51,6 +58,8 @@ public sealed record NoteMaterialVersionDto(
     string ManifestJson);
 
 public sealed record PromoteNoteMaterialVersionRequest(Guid? ExpectedCurrentVersionId);
+
+public sealed record ResolveNoteMaterialConflictRequest(Guid ExpectedCurrentVersionId);
 
 public sealed record CloneNoteMaterialVersionRequest(
     Guid? ExpectedCurrentVersionId,
@@ -77,8 +86,9 @@ public sealed record NativeNoteSummaryDto(
     Guid CurrentVersionId,
     bool HasConflict,
     DateTimeOffset CreatedAt,
-    DateTimeOffset LastModifiedAt,
+    DateTimeOffset? LastModifiedAt,
     NativeNoteRecordingSummaryDto Audio,
     NativeNoteProcessingSummaryDto Processing);
 
-public sealed record NativeNotePageDto(int Total, int Offset, IReadOnlyList<NativeNoteSummaryDto> Items);
+public sealed record NativeNotePageDto(int Total, int Offset, IReadOnlyList<NativeNoteSummaryDto> Items,
+    string? NextCursor = null);

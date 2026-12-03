@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text;
 using System.IO.Compression;
 using Microsoft.Extensions.Options;
@@ -11,6 +12,13 @@ using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Storage;
 
 namespace Pim.Infrastructure.Notes;
+
+/// <summary>Sort keys accepted by the native-note list endpoint.</summary>
+public enum NativeNoteSort
+{
+    RecentEdited = 0,
+    RecentCreated = 1
+}
 
 /// <summary>Immutable, account-isolated material versions on the server's persistent data volume.</summary>
 public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadOptions> options, TimeProvider? clock = null, ManagedBinaryStore? binaries = null)
@@ -109,6 +117,11 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         await PruneAsync(userId, ledger, ct);
         var entry = Find(ledger, versionId);
         if (!allowRecycled) RequireActive(ledger, entry.NoteId, "读取材料版本");
+        if (!entry.ContentClockResolved)
+        {
+            entry = await ResolveContentClockAsync(userId, ledger, versionId, ct);
+            await SaveLedgerAsync(userId, ledger, ct);
+        }
         var request = await RequestAsync(userId, versionId, ct);
         var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
         return new(await DescribeAsync(userId, versionId, entry, ledger, files, ct), request.InputJson, request.ManifestJson);
@@ -118,10 +131,21 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         Guid userId,
         int offset,
         int limit,
+        NativeNoteSort sort,
+        Func<Guid, Guid, Guid, CancellationToken, Task<NativeNoteProcessingSummaryDto>> processing,
+        CancellationToken ct = default)
+        => await ListNativeNotesAsync(userId, offset, limit, sort, null, processing, ct);
+
+    public async Task<NativeNotePageDto> ListNativeNotesAsync(
+        Guid userId,
+        int offset,
+        int limit,
+        NativeNoteSort sort,
+        string? cursor,
         Func<Guid, Guid, Guid, CancellationToken, Task<NativeNoteProcessingSummaryDto>> processing,
         CancellationToken ct = default)
     {
-        var notes = await ListForProcessingAsync(userId, offset, limit, ct);
+        var notes = await ReadListPageAsync(userId, offset, limit, sort, cursor, ct);
         var items = new List<NativeNoteSummaryDto>(notes.Items.Count);
         foreach (var item in notes.Items)
         {
@@ -129,7 +153,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             items.Add(new(item.NoteId, item.Title, item.VersionId, item.HasConflict,
                 item.CreatedAt, item.LastModifiedAt, item.Audio, status));
         }
-        return new(notes.Total, notes.Offset, items);
+        return new(notes.Total, notes.Offset, items, notes.NextCursor);
     }
 
     internal sealed record NativeNoteListEntry(
@@ -138,24 +162,29 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         Guid VersionId,
         bool HasConflict,
         DateTimeOffset CreatedAt,
-        DateTimeOffset LastModifiedAt,
+        DateTimeOffset? LastModifiedAt,
         NativeNoteRecordingSummaryDto Audio);
 
     internal sealed record NativeNoteListPage(
         int Total,
         int Offset,
-        IReadOnlyList<NativeNoteListEntry> Items);
+        IReadOnlyList<NativeNoteListEntry> Items,
+        string? NextCursor = null);
 
     internal async Task<NativeNoteListPage> ListForProcessingAsync(
         Guid userId, int offset, int limit, CancellationToken ct = default)
-    {
-        await using var lease = await LockAsync(userId, ct);
-        return await ReadListPageAsync(userId, offset, limit, ct);
-    }
+        => await ReadListPageAsync(userId, offset, limit, NativeNoteSort.RecentEdited, null, ct);
+
+    internal async Task<NativeNoteListPage> ListForProcessingAsync(
+        Guid userId, int offset, int limit, NativeNoteSort sort, CancellationToken ct = default)
+        => await ReadListPageAsync(userId, offset, limit, sort, null, ct);
 
     private async Task<NativeNoteListPage> ReadListPageAsync(
-        Guid userId, int offset, int limit, CancellationToken ct)
+        Guid userId, int offset, int limit, NativeNoteSort sort, string? cursor, CancellationToken ct)
     {
+        // This path resolves and persists content clocks, so every entry point (public list,
+        // processing dispatch, tests) must serialize on the account transaction lock.
+        await using var lease = await LockAsync(userId, ct);
         if (offset < 0 || offset > _options.MaxVersionsPerUser || limit is < 1 or > 50)
             throw Invalid("笔记分页范围无效，单页最多50篇且起始位置不得超过账号版本上限");
         var ledger = await LoadLedgerAsync(userId, ct);
@@ -170,39 +199,49 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 !IsRecycled(ledger, item.Parsed))
             .Select(item => (NoteId: item.Parsed, VersionId: item.Head.Value, Entry: ledger.Versions[Key(item.Head.Value)],
                 HasConflict: conflicts.Contains(item.Parsed))).ToArray();
-        var metadata = new Dictionary<Guid, NativeNoteMetadata>();
         var ledgerChanged = false;
         foreach (var item in candidates)
         {
-            if (item.Entry.LastModifiedAt is not null) continue;
-            var request = await RequestAsync(userId, item.VersionId, ct);
-            _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
-            var value = ReadMetadata(request.InputJson);
-            metadata[item.NoteId] = value;
-            ledger.Versions[Key(item.VersionId)] = item.Entry with { LastModifiedAt = value.LastModifiedAt };
+            if (item.Entry.ContentClockResolved) continue;
+            await ResolveContentClockAsync(userId, ledger, item.VersionId, ct);
             ledgerChanged = true;
         }
         if (ledgerChanged) await SaveLedgerAsync(userId, ledger, ct);
-        var ordered = candidates
-            .Select(item => (item.NoteId, item.VersionId, Entry: ledger.Versions[Key(item.VersionId)], item.HasConflict))
-            .OrderByDescending(item => item.Entry.LastModifiedAt ?? item.Entry.CreatedAt)
-            .ThenByDescending(item => item.Entry.CreatedAt)
-            .ThenBy(item => item.NoteId)
-            .ToArray();
-        var page = new List<NativeNoteListEntry>();
-        foreach (var item in ordered.Skip(offset).Take(limit))
+        var order = sort == NativeNoteSort.RecentCreated
+            ? NoteListPaging.RecentCreated
+            : NoteListPaging.RecentEdited;
+        var rows = candidates.Select(item =>
         {
-            if (!metadata.TryGetValue(item.NoteId, out var value))
-            {
-                var request = await RequestAsync(userId, item.VersionId, ct);
-                _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
-                value = ReadMetadata(request.InputJson);
-            }
+            var entry = ledger.Versions[Key(item.VersionId)];
+            var noteCreatedAtMillis = NoteCreationKey(entry);
+            return (Value: (item.NoteId, item.VersionId, Entry: entry, item.HasConflict),
+                Key: NoteListPaging.KeyFor(order, noteCreatedAtMillis, entry.ContentSavedAtMillis, item.NoteId));
+        }).ToArray();
+        // 续读游标绑定本次可见集合（笔记身份 + 当前版本）的确定性指纹：
+        // 页间增删或当前版本变化时返回 409 明确重开，而不是静默跳过/重复。
+        var fingerprint = NoteListPaging.Fingerprint(
+            candidates.Select(item => (item.NoteId, item.VersionId)));
+        var window = NoteListPaging.Read(order, userId, fingerprint, rows, offset, limit, cursor);
+        var page = new List<NativeNoteListEntry>();
+        foreach (var item in window.Items)
+        {
+            var request = await RequestAsync(userId, item.VersionId, ct);
+            _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+            var value = ReadMetadata(request.InputJson);
             page.Add(new(item.NoteId, value.Title, item.VersionId, item.HasConflict,
-                value.CreatedAt, value.LastModifiedAt, value.Audio));
+                value.CreatedAt,
+                item.Entry.ContentSavedAtMillis is { } millis
+                    ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
+                    : null,
+                value.Audio));
         }
-        return new(ordered.Length, offset, page);
+        return new(window.Total, offset, page, window.NextCursor);
     }
+
+    // The ledger's CreatedAt is the server accept time, not the note creation time. Ordering and
+    // the unknown-edit fallback both compare the note's own creation clock.
+    private static long NoteCreationKey(StoredVersion entry) =>
+        entry.NoteCreatedAtMillis ?? entry.CreatedAt.ToUnixTimeMilliseconds();
 
     internal async Task<IReadOnlyList<NativeNoteSearchSource>> ListSearchSourcesAsync(
         Guid userId, CancellationToken ct = default)
@@ -211,6 +250,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
         var result = new List<NativeNoteSearchSource>();
+        var ledgerChanged = false;
         foreach (var head in ledger.Heads)
         {
             if (!Guid.TryParseExact(head.Key, "D", out var noteId)) continue;
@@ -218,12 +258,538 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             if (!ledger.Versions.TryGetValue(Key(head.Value), out var version) ||
                 version.NoteId != noteId || version.Phase != "Uploaded")
                 continue;
+            if (!version.ContentClockResolved)
+            {
+                version = await ResolveContentClockAsync(userId, ledger, head.Value, ct);
+                ledgerChanged = true;
+            }
             var request = await RequestAsync(userId, head.Value, ct);
             result.Add(new NativeNoteSearchSource(noteId, head.Value, request.InputJson,
-                version.CreatedAt, version.HasConflict));
+                version.ContentSavedAtMillis, version.CreatedAt, true, false));
+            // A conflict version is a pending candidate that the user can still search. It is
+            // never the note's current content and never replaces the head for display metadata.
+            foreach (var (pendingKey, conflict) in ledger.Versions
+                         .Where(item => item.Value.NoteId == noteId &&
+                             item.Value.Phase == "Conflict")
+                         .OrderByDescending(item => item.Value.CreatedAt))
+            {
+                if (!Guid.TryParseExact(pendingKey, "D", out var pendingVersionId)) continue;
+                var pending = conflict;
+                if (!pending.ContentClockResolved)
+                {
+                    pending = await ResolveContentClockAsync(userId, ledger,
+                        pendingVersionId, ct);
+                    ledgerChanged = true;
+                }
+                var pendingRequest = await RequestAsync(userId, pendingVersionId, ct);
+                result.Add(new NativeNoteSearchSource(noteId, pendingVersionId,
+                    pendingRequest.InputJson, pending.ContentSavedAtMillis,
+                    pending.CreatedAt, false, true));
+            }
         }
+        if (ledgerChanged) await SaveLedgerAsync(userId, ledger, ct);
         return result;
     }
+
+    /// <summary>
+    /// Resolves (once) which content save clock a stored version can prove. Same-content
+    /// repackages inherit the base version's value — including "unknown" — so neither the
+    /// package root nor the accept time can ever become the edit time.
+    /// </summary>
+    private async Task<StoredVersion> ResolveContentClockAsync(
+        Guid userId, Ledger ledger, Guid versionId, CancellationToken ct)
+    {
+        var entry = Find(ledger, versionId);
+        if (entry.ContentClockResolved) return entry;
+        var request = await RequestAsync(userId, versionId, ct);
+        _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+        var metadata = ReadMetadata(request.InputJson);
+        using var document = JsonDocument.Parse(request.InputJson);
+        var note = document.RootElement.GetProperty("note");
+        var revision = note.GetProperty("revision").GetInt64();
+        var candidate = CandidateContentSavedAtMillis(note,
+            metadata.CreatedAt.ToUnixTimeMilliseconds(), entry.CreatedAt);
+        // A revision-0 first upload with no candidate is a note this server created itself, so
+        // its creation moment is the only content save that ever happened. Anything edited
+        // before the first upload (revision >= 1) has no trustworthy clock and stays unknown.
+        var resolved = candidate ?? (entry.BaseVersionId is null && revision == 0
+            ? metadata.CreatedAt.ToUnixTimeMilliseconds()
+            : (long?)null);
+        if (entry.BaseVersionId is { } baseId && ledger.Versions.ContainsKey(Key(baseId)))
+        {
+            // Resolve the base first (a no-op when already resolved) so a same-content repackage
+            // inherits the trusted value — or the trusted "unknown" — even across restarts.
+            var baseEntry = await ResolveContentClockAsync(userId, ledger, baseId, ct);
+            if (baseEntry.ContentFingerprint == metadata.ContentFingerprint)
+                resolved = baseEntry.ContentSavedAtMillis;
+            else if (baseEntry.ContentSavedAtMillis is { } previous && candidate <= previous)
+            {
+                // The content changed but the candidate is not newer than the previous trusted
+                // save, so it cannot be attributed to this save: the old client copied a stale
+                // value. Only a candidate strictly after the known save proves this edit.
+                resolved = null;
+                // WPF emits an unattached photo as a final photo block. Inserting the same
+                // photo at that boundary adds a blank line even within the same save.
+                if (candidate == previous && baseEntry.ContentFingerprint ==
+                    ContentFingerprint(note, document.RootElement.GetProperty("recordings"), ignorePhotoCardSeparator: true))
+                {
+                    var baseRequest = await RequestAsync(userId, baseId, ct);
+                    using var baseDocument = JsonDocument.Parse(baseRequest.InputJson);
+                    if (baseDocument.RootElement.GetProperty("note").GetProperty("revision").GetInt64() == revision)
+                        resolved = previous;
+                }
+            }
+        }
+        entry = entry with
+        {
+            ContentSavedAtMillis = resolved, ContentFingerprint = metadata.ContentFingerprint,
+            ContentClockResolved = true, NoteCreatedAtMillis = metadata.CreatedAt.ToUnixTimeMilliseconds()
+        };
+        ledger.Versions[Key(versionId)] = entry;
+        return entry;
+    }
+
+    /// <summary>
+    /// Builds one immutable merged current version when a confirmed candidate contains edits
+    /// that are compatible with the current version: a field or block is absorbed only when the
+    /// candidate changed it relative to the common base and the current version did not. Blocks
+    /// changed by both sides keep the current text. Original packages are never rewritten.
+    /// </summary>
+    private async Task<(Guid VersionId, StoredVersion Entry)?> TryCreateCompatibleMergeAsync(
+        Guid userId, Ledger ledger, Guid candidateVersionId, StoredVersion currentEntry,
+        StoredVersion candidateEntry, Guid expectedCurrentVersionId, CancellationToken ct)
+    {
+        if (candidateEntry.BaseVersionId is not { } baseVersionId ||
+            !ledger.Versions.TryGetValue(Key(baseVersionId), out var baseEntry) ||
+            baseEntry.NoteId != candidateEntry.NoteId ||
+            currentEntry.NoteId != candidateEntry.NoteId)
+            return null;
+        var currentVersionId = Current(ledger, candidateEntry.NoteId);
+        if (currentVersionId is null || currentVersionId != expectedCurrentVersionId)
+            return null;
+        // A migrated ledger may still carry an unresolved clock for either side. Resolve them
+        // first so the merged version inherits the trusted save and note-creation instants.
+        if (!candidateEntry.ContentClockResolved)
+            candidateEntry = await ResolveContentClockAsync(userId, ledger, candidateVersionId, ct);
+        if (!currentEntry.ContentClockResolved)
+            currentEntry = await ResolveContentClockAsync(userId, ledger, currentVersionId.Value, ct);
+
+        var baseRequest = await RequestAsync(userId, baseVersionId, ct);
+        var currentRequest = await RequestAsync(userId, currentVersionId.Value, ct);
+        var candidateRequest = await RequestAsync(userId, candidateVersionId, ct);
+
+        var baseRoot = JsonNode.Parse(baseRequest.InputJson)?.AsObject()
+            ?? throw new InvalidDataException("Invalid base material metadata");
+        var currentRoot = JsonNode.Parse(currentRequest.InputJson)?.AsObject()
+            ?? throw new InvalidDataException("Invalid current material metadata");
+        var candidateRoot = JsonNode.Parse(candidateRequest.InputJson)?.AsObject()
+            ?? throw new InvalidDataException("Invalid candidate material metadata");
+        var baseNote = baseRoot["note"]?.AsObject()
+            ?? throw new InvalidDataException("Invalid base note metadata");
+        var currentNote = currentRoot["note"]?.AsObject()
+            ?? throw new InvalidDataException("Invalid current note metadata");
+        var candidateNote = candidateRoot["note"]?.AsObject()
+            ?? throw new InvalidDataException("Invalid candidate note metadata");
+
+        var now = _clock.GetUtcNow();
+        var nowMillis = now.ToUnixTimeMilliseconds();
+        // Confirming a candidate is not a new user save. The merged content becomes current at
+        // the candidate's trusted save clock (or unknown), never at the confirmation instant.
+        var merged = MergeCompatibleNote(baseNote, currentNote, candidateNote,
+            candidateEntry.ContentSavedAtMillis);
+        if (merged is null) return null;
+
+        var newVersionId = Guid.NewGuid();
+        currentRoot["schemaVersion"] = 1;
+        currentRoot["id"] = newVersionId.ToString("D");
+        currentRoot["createdAtMillis"] = nowMillis;
+        currentRoot["note"] = merged.Value.Note;
+        var inputJson = currentRoot.ToJsonString();
+
+        var currentFiles = NoteMaterialManifestValidator.Validate(currentRequest, ReadLimits);
+        var candidateFiles = NoteMaterialManifestValidator.Validate(candidateRequest, ReadLimits);
+        var currentByPath = currentFiles.Select((file, index) => (File: file, Index: index))
+            .ToDictionary(item => item.File.Path, StringComparer.Ordinal);
+        var candidateByPath = candidateFiles.Select((file, index) => (File: file, Index: index))
+            .ToDictionary(item => item.File.Path, StringComparer.Ordinal);
+        var noteNode = merged.Value.Note;
+        var noteJson = noteNode.ToJsonString();
+        var noteBytes = Encoding.UTF8.GetBytes(noteJson);
+        var markdown = BuildMergedMarkdown(noteNode);
+        var markdownBytes = Encoding.UTF8.GetBytes(markdown);
+        var manifestFiles = new List<MergeMaterialFile>
+        {
+            new("note.json", "Document", NoteMaterialManifestValidator.Hash(noteJson),
+                noteBytes.LongLength, null, null, null, null, null, noteBytes),
+            new("document.md", "Markdown", NoteMaterialManifestValidator.Hash(markdown),
+                markdownBytes.LongLength, null, null, null, null, null, markdownBytes),
+        };
+        var expectedPaths = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "note.json", "document.md",
+        };
+        foreach (var block in noteNode["blocks"]!.AsArray())
+        {
+            var blockObject = block?.AsObject()
+                ?? throw new InvalidDataException("Invalid merged note block");
+            var kind = StringAt(blockObject, "kind");
+            var blockId = StringAt(blockObject, "id");
+            if (kind == "markdown") continue;
+            string path;
+            string? sha = null;
+            if (kind == "photo")
+            {
+                var assetId = Guid.Parse(StringAt(blockObject, "assetId"));
+                var extension = StringAt(blockObject, "mimeType") switch
+                {
+                    "image/jpeg" => "jpg", "image/png" => "png", "image/webp" => "webp",
+                    _ => throw new InvalidDataException("Invalid merged photo type"),
+                };
+                path = $"assets/{assetId:D}.{extension}";
+                sha = StringAt(blockObject, "sha256");
+            }
+            else if (kind == "ink")
+            {
+                var ink = blockObject["ink"] ?? throw new InvalidDataException("Invalid merged ink block");
+                path = $"assets/{blockId}-{NoteMaterialManifestValidator.Hash(ink.ToJsonString())}.png";
+            }
+            else
+            {
+                throw new InvalidDataException("Invalid merged block kind");
+            }
+            if (!expectedPaths.Add(path)) return null;
+            Guid sourceVersionId;
+            (NoteUploadedMaterial File, int Index) source;
+            if (TryFindMaterialFile(path, sha, currentByPath, out source))
+                sourceVersionId = currentVersionId.Value;
+            else if (TryFindMaterialFile(path, sha, candidateByPath, out source))
+                sourceVersionId = candidateVersionId;
+            else
+                throw new DomainException(40901, "候选兼容材料缺少原始文件，双方原包仍保留");
+            manifestFiles.Add(new(path, source.File.Kind, source.File.Sha256, source.File.SizeBytes,
+                blockId, source.File.RecordingId, source.File.Segment, source.File.ChunkIndex,
+                source.File.Samples, null, source.File, source.Index, sourceVersionId));
+        }
+        // Recordings are not editable blocks. The current version stays the audio authority.
+        foreach (var source in currentByPath.Values
+                     .Where(item => item.File.Kind is "RecordingManifest" or "AudioChunk"))
+        {
+            if (!expectedPaths.Add(source.File.Path)) continue;
+            manifestFiles.Add(new(source.File.Path, source.File.Kind, source.File.Sha256,
+                source.File.SizeBytes, source.File.BlockId, source.File.RecordingId,
+                source.File.Segment, source.File.ChunkIndex, source.File.Samples, null,
+                source.File, source.Index, currentVersionId.Value));
+        }
+
+        var total = manifestFiles.Sum(file => file.SizeBytes);
+        var reserved = checked(total + Encoding.UTF8.GetByteCount(inputJson) + 1024L);
+        if (total > _options.MaxVersionBytes || manifestFiles.Count > _options.MaxFiles ||
+            ledger.Versions.Count >= _options.MaxVersionsPerUser ||
+            reserved > _options.MaxUserReservedBytes - ledger.Versions.Values.Sum(item => item.SizeBytes))
+            throw new DomainException(41301, "服务器笔记存储配额不足，无法写入兼容版本；双方原包仍保留");
+
+        var manifestJson = JsonSerializer.Serialize(new
+        {
+            schemaVersion = 1,
+            versionId = newVersionId.ToString("D"),
+            noteId = candidateEntry.NoteId.ToString("D"),
+            revision = merged.Value.Revision,
+            inputSha256 = NoteMaterialManifestValidator.Hash(inputJson),
+            files = manifestFiles.Select(file => new
+            {
+                path = file.Path,
+                kind = file.Kind,
+                sha256 = file.Sha256,
+                sizeBytes = file.SizeBytes,
+                blockId = file.BlockId,
+                recordingId = file.RecordingId,
+                segment = file.Segment,
+                chunkIndex = file.ChunkIndex,
+                samples = file.Samples,
+            }).ToArray(),
+        }, Json);
+        var request = new BeginNoteMaterialUploadRequest(newVersionId, candidateEntry.NoteId,
+            currentVersionId.Value, inputJson, manifestJson, true);
+        // The merged manifest and note must agree before any part is written. In
+        // particular, a relabelled photo/ink block has to carry the merged block id,
+        // not the id of the source version it was copied from.
+        var mergedFiles = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+        var fingerprint = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(request, Json));
+        try
+        {
+            Directory.CreateDirectory(VersionFolder(userId, newVersionId));
+            for (var index = 0; index < manifestFiles.Count; index++)
+            {
+                var file = manifestFiles[index];
+                for (var part = 0; part < PartCount(file.SizeBytes); part++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var length = PartLength(file.SizeBytes, part);
+                    await using var content = file.Generated is { } generated
+                        ? new MemoryStream(generated,
+                            checked((int)((long)part * NoteMaterialUploadOptions.PartSizeBytes)),
+                            checked((int)length), writable: false)
+                        : await OpenMergeSourcePartAsync(userId, file, part, length, ct);
+                    var hash = await HashAsync(content, ct);
+                    content.Position = 0;
+                    await _binaries.PutAsync(userId, ManagedBinaryStore.NoteParts, newVersionId, content,
+                        length, ct, PartKey(index, part), hash);
+                }
+            }
+            await WriteAsync(Path.Combine(VersionFolder(userId, newVersionId), "request.json"), request, ct);
+            for (var index = 0; index < mergedFiles.Count; index++)
+                await VerifyFileAsync(userId, newVersionId, index, mergedFiles[index], ct);
+            var metadata = ReadMetadata(inputJson);
+            var entry = new StoredVersion(candidateEntry.NoteId, currentVersionId.Value,
+                fingerprint, reserved, now, now.AddHours(_options.UploadExpiryHours), "Uploaded",
+                ContentSavedAtMillis: candidateEntry.ContentSavedAtMillis,
+                ContentFingerprint: metadata.ContentFingerprint,
+                ContentClockResolved: true,
+                NoteCreatedAtMillis: currentEntry.NoteCreatedAtMillis ??
+                    metadata.CreatedAt.ToUnixTimeMilliseconds());
+            return (newVersionId, entry);
+        }
+        catch
+        {
+            await DeleteUnpublishedMergeAsync(userId, newVersionId);
+            throw;
+        }
+    }
+
+    private async Task DeleteUnpublishedMergeAsync(Guid userId, Guid versionId)
+    {
+        try { DeleteFolder(VersionFolder(userId, versionId)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        try
+        {
+            await _binaries.DeleteCollectionAsync(userId, ManagedBinaryStore.NoteParts,
+                versionId, CancellationToken.None);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    private static bool TryFindMaterialFile(string path, string? sha,
+        IReadOnlyDictionary<string, (NoteUploadedMaterial File, int Index)> byPath,
+        out (NoteUploadedMaterial File, int Index) source)
+    {
+        if (byPath.TryGetValue(path, out source) &&
+            (sha is null || string.Equals(source.File.Sha256, sha, StringComparison.Ordinal)))
+            return true;
+        source = default;
+        return false;
+    }
+
+    private async Task<Stream> OpenMergeSourcePartAsync(Guid userId, MergeMaterialFile file,
+        int part, long length, CancellationToken ct)
+    {
+        if (file.SourceFile is null)
+            throw new InvalidDataException("Merged material source is missing");
+        await VerifyFileAsync(userId, file.SourceVersionId, file.SourceIndex, file.SourceFile, ct);
+        var stream = new FileStream(PartFile(userId, file.SourceVersionId, file.SourceIndex, part),
+            FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.Asynchronous);
+        if (stream.Length != length)
+        {
+            await stream.DisposeAsync();
+            throw new DomainException(40901, "兼容版本来源分块缺失，双方原包仍保留");
+        }
+        return stream;
+    }
+
+    private static string BuildMergedMarkdown(JsonObject note)
+    {
+        var parts = new List<string>();
+        foreach (var block in note["blocks"]!.AsArray())
+        {
+            var item = block?.AsObject() ?? throw new InvalidDataException("Invalid merged block");
+            var kind = StringAt(item, "kind");
+            if (kind == "markdown")
+            {
+                parts.Add(StringAt(item, "text"));
+                continue;
+            }
+            var blockId = StringAt(item, "id");
+            if (kind == "photo")
+            {
+                if (string.Equals(OptionalStringAt(item, "placement") ?? "inline", "inline",
+                        StringComparison.Ordinal))
+                {
+                    var assetId = Guid.Parse(StringAt(item, "assetId"));
+                    var extension = StringAt(item, "mimeType") switch
+                    {
+                        "image/jpeg" => "jpg", "image/png" => "png", "image/webp" => "webp",
+                        _ => throw new InvalidDataException("Invalid merged photo type"),
+                    };
+                    parts.Add($"![照片](assets/{assetId:D}.{extension})");
+                }
+                continue;
+            }
+            if (kind == "ink")
+            {
+                var ink = item["ink"] ?? throw new InvalidDataException("Invalid merged ink block");
+                parts.Add($"![手写卡片](assets/{blockId}-{NoteMaterialManifestValidator.Hash(ink.ToJsonString())}.png)" +
+                    "\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->");
+                continue;
+            }
+            throw new InvalidDataException("Invalid merged block kind");
+        }
+        return string.Join("\n\n", parts);
+    }
+
+    private static (JsonObject Note, long Revision)? MergeCompatibleNote(
+        JsonObject baseNote, JsonObject currentNote, JsonObject candidateNote,
+        long? contentSavedAtMillis)
+    {
+        var result = currentNote.DeepClone().AsObject();
+        var changed = false;
+        foreach (var field in new[] { "title", "summary", "overview", "tags" })
+        {
+            var baseValue = baseNote[field];
+            var currentValue = currentNote[field];
+            var candidateValue = candidateNote[field];
+            var currentChanged = !JsonEquivalent(baseValue, currentValue);
+            var candidateChanged = !JsonEquivalent(baseValue, candidateValue);
+            if (candidateChanged && !currentChanged)
+            {
+                result[field] = candidateValue?.DeepClone();
+                changed = true;
+            }
+        }
+
+        var baseBlocks = BlocksById(baseNote);
+        var currentBlocks = BlocksById(currentNote);
+        var candidateBlocks = BlocksById(candidateNote);
+        var currentOrder = BlockOrder(currentNote);
+        var candidateOrder = BlockOrder(candidateNote);
+        var selected = new Dictionary<string, JsonObject?>(StringComparer.Ordinal);
+        foreach (var id in baseBlocks.Keys)
+        {
+            var baseBlock = baseBlocks[id];
+            currentBlocks.TryGetValue(id, out var currentBlock);
+            candidateBlocks.TryGetValue(id, out var candidateBlock);
+            var currentChanged = !JsonEquivalent(baseBlock, currentBlock);
+            var candidateChanged = !JsonEquivalent(baseBlock, candidateBlock);
+            if (candidateChanged && !currentChanged)
+            {
+                selected[id] = candidateBlock is null ? null : candidateBlock.DeepClone().AsObject();
+                changed = true;
+            }
+            else
+            {
+                selected[id] = currentBlock is null ? null : currentBlock.DeepClone().AsObject();
+            }
+        }
+        foreach (var (id, block) in currentBlocks)
+            if (!baseBlocks.ContainsKey(id))
+                selected[id] = block.DeepClone().AsObject();
+
+        var added = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (id, block) in candidateBlocks)
+        {
+            if (baseBlocks.ContainsKey(id) || currentBlocks.ContainsKey(id)) continue;
+            selected[id] = block.DeepClone().AsObject();
+            added.Add(id);
+            changed = true;
+        }
+        if (!changed) return null;
+
+        var resultOrder = currentOrder
+            .Where(id => selected.TryGetValue(id, out var block) && block is not null)
+            .ToList();
+        foreach (var id in candidateOrder.Where(added.Contains))
+        {
+            var candidateIndex = candidateOrder.IndexOf(id);
+            var at = -1;
+            for (var cursor = candidateIndex - 1; cursor >= 0; cursor--)
+            {
+                var prior = candidateOrder[cursor];
+                var position = resultOrder.IndexOf(prior);
+                if (position >= 0)
+                {
+                    at = position + 1;
+                    break;
+                }
+            }
+            if (at < 0)
+            {
+                for (var cursor = candidateIndex + 1; cursor < candidateOrder.Count; cursor++)
+                {
+                    var next = candidateOrder[cursor];
+                    var position = resultOrder.IndexOf(next);
+                    if (position >= 0)
+                    {
+                        at = position;
+                        break;
+                    }
+                }
+            }
+            if (at < 0) at = resultOrder.Count;
+            while (at < resultOrder.Count && added.Contains(resultOrder[at])) at++;
+            resultOrder.Insert(at, id);
+        }
+        var blocks = new JsonArray();
+        foreach (var id in resultOrder)
+            if (selected.TryGetValue(id, out var block) && block is not null)
+                blocks.Add(block.DeepClone());
+        if (blocks.Count == 0) return null;
+        result["blocks"] = blocks;
+        result["revision"] = Math.Max(LongAt(currentNote, "revision"), LongAt(candidateNote, "revision")) + 1;
+        if (contentSavedAtMillis is { } savedAt)
+            result["updatedAtMillis"] = savedAt;
+        else
+            result.Remove("updatedAtMillis");
+        return (result, LongAt(result, "revision"));
+    }
+
+    private static Dictionary<string, JsonObject?> BlocksById(JsonObject note)
+    {
+        var blocks = new Dictionary<string, JsonObject?>(StringComparer.Ordinal);
+        if (note["blocks"] is not JsonArray array) return blocks;
+        foreach (var block in array)
+        {
+            var item = block?.AsObject();
+            if (item is null) continue;
+            var id = StringAt(item, "id");
+            blocks[id] = item;
+        }
+        return blocks;
+    }
+
+    private static List<string> BlockOrder(JsonObject note)
+    {
+        var order = new List<string>();
+        if (note["blocks"] is not JsonArray array) return order;
+        foreach (var block in array)
+        {
+            if (block is JsonObject item) order.Add(StringAt(item, "id"));
+        }
+        return order;
+    }
+
+    private static bool JsonEquivalent(JsonNode? left, JsonNode? right) =>
+        left is null ? right is null : right is not null && JsonNode.DeepEquals(left, right);
+
+    private static string StringAt(JsonObject item, string name) =>
+        item[name] is JsonValue value && value.TryGetValue<string>(out var text) && text is not null
+            ? text : throw new InvalidDataException("Invalid note metadata");
+
+    private static string? OptionalStringAt(JsonObject item, string name) =>
+        item[name] is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+
+    private static long LongAt(JsonObject item, string name) =>
+        item[name] is JsonValue value && value.TryGetValue<long>(out var number) ? number : 0;
+
+    private static int PartCount(long sizeBytes) =>
+        checked((int)((sizeBytes + NoteMaterialUploadOptions.PartSizeBytes - 1) /
+            NoteMaterialUploadOptions.PartSizeBytes));
+
+    private static long PartLength(long sizeBytes, int index) =>
+        Math.Min(NoteMaterialUploadOptions.PartSizeBytes,
+            sizeBytes - (long)index * NoteMaterialUploadOptions.PartSizeBytes);
+
+    private sealed record MergeMaterialFile(string Path, string Kind, string Sha256, long SizeBytes,
+        string? BlockId, string? RecordingId, int? Segment, int? ChunkIndex, long? Samples,
+        byte[]? Generated, NoteUploadedMaterial? SourceFile = null, int SourceIndex = 0,
+        Guid SourceVersionId = default);
 
     public async Task<NoteMaterialVersionDto> GetCurrentAsync(Guid userId, Guid noteId, CancellationToken ct = default)
     {
@@ -235,6 +801,11 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var entry = Find(ledger, versionId);
         if (entry.NoteId != noteId || entry.Phase != "Uploaded")
             throw new DomainException(40401, "当前完整笔记不存在");
+        if (!entry.ContentClockResolved)
+        {
+            entry = await ResolveContentClockAsync(userId, ledger, versionId, ct);
+            await SaveLedgerAsync(userId, ledger, ct);
+        }
         var request = await RequestAsync(userId, versionId, ct);
         var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
         _ = ReadTitle(request.InputJson);
@@ -485,6 +1056,11 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             // Publication and head comparison share one atomic ledger write.
             await SaveLedgerAsync(userId, ledger, ct);
         }
+        if (!entry.ContentClockResolved)
+        {
+            entry = await ResolveContentClockAsync(userId, ledger, versionId, ct);
+            await SaveLedgerAsync(userId, ledger, ct);
+        }
         return await DescribeAsync(userId, versionId, entry, ledger, files, ct);
     }
 
@@ -508,7 +1084,58 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         ledger.Versions[Key(versionId)] = entry;
         if (firstCurrent && !HasNoteFolder(ledger, entry.NoteId))
             AssignInitialNoteFolder(ledger, entry.NoteId, request.FolderId);
+        if (!entry.ContentClockResolved)
+            entry = await ResolveContentClockAsync(userId, ledger, versionId, ct);
         await SaveLedgerAsync(userId, ledger, ct);
+        return await DescribeAsync(userId, versionId, entry, ledger, files, ct);
+    }
+
+    /// <summary>
+    /// Confirms the current cloud version while preserving edits the candidate made relative
+    /// to their common base and the current version did not touch. Same-block conflicting
+    /// changes keep the current text. Other pending candidates stay untouched.
+    /// </summary>
+    public async Task<NoteMaterialUploadDto> ResolveConflictAsync(Guid userId, Guid versionId,
+        Guid expectedCurrentVersionId, CancellationToken ct = default)
+    {
+        if (expectedCurrentVersionId == Guid.Empty)
+            throw Invalid("必须指定当前云端版本");
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        var entry = Find(ledger, versionId);
+        RequireActive(ledger, entry.NoteId, "确认冲突候选");
+        if (entry.Phase != "Conflict" || !entry.HasConflict)
+            throw Conflict("该材料不是待确认候选，请刷新后重试；所有材料仍保留");
+        var current = Current(ledger, entry.NoteId);
+        if (current is null || current != expectedCurrentVersionId || current == versionId)
+            throw Conflict("当前版本已变化，请重新读取后再确认；双方材料仍保留");
+        var files = NoteMaterialManifestValidator.Validate(
+            await RequestAsync(userId, versionId, ct), ReadLimits);
+        for (var index = 0; index < files.Count; index++)
+            await VerifyFileAsync(userId, versionId, index, files[index], ct);
+
+        var currentEntry = Find(ledger, current.Value);
+        var merged = await TryCreateCompatibleMergeAsync(userId, ledger, versionId,
+            currentEntry, entry, expectedCurrentVersionId, ct);
+        try
+        {
+            if (merged is { } created)
+            {
+                ledger.Versions[Key(created.VersionId)] = created.Entry;
+                ledger.Heads[Key(entry.NoteId)] = created.VersionId;
+            }
+            entry = entry with { Phase = "Uploaded", HasConflict = false };
+            ledger.Versions[Key(versionId)] = entry;
+            await SaveLedgerAsync(userId, ledger, ct);
+        }
+        catch
+        {
+            // The ledger write is the single publication point. If it fails, the
+            // merged package must not remain as an orphaned current-version candidate.
+            if (merged is { } created)
+                await DeleteUnpublishedMergeAsync(userId, created.VersionId);
+            throw;
+        }
         return await DescribeAsync(userId, versionId, entry, ledger, files, ct);
     }
 
@@ -1336,7 +1963,12 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             return new NoteMaterialUploadFileDto(index, file.Path, file.Kind, file.Sha256, file.SizeBytes, PartCount(file), uploaded);
         }).ToArray();
         return Task.FromResult(new NoteMaterialUploadDto(versionId, entry.NoteId, entry.BaseVersionId, current,
-            entry.Phase, entry.CreatedAt, entry.ExpiresAt, current == versionId, entry.HasConflict, Limits, described));
+            entry.Phase, entry.CreatedAt, entry.ExpiresAt, current == versionId, entry.HasConflict, Limits, described)
+        {
+            LastModifiedAt = entry.ContentSavedAtMillis is { } millis
+                ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
+                : null,
+        });
     }
 
     private async Task PruneAsync(Guid userId, Ledger ledger, CancellationToken ct)
@@ -1402,7 +2034,25 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     {
         var path = Path.Combine(UserFolder(userId), "ledger.json");
         var ledger = File.Exists(path) ? await ReadAsync<Ledger>(path, ct) : new Ledger();
-        if (ledger.SchemaVersion != 1) throw new InvalidDataException("Unsupported note storage metadata");
+        if (ledger.SchemaVersion == 1)
+        {
+            // v1 cached the material package root as lastModifiedAt, which is no longer trusted
+            // as a content save clock. Drop it and recompute once under the v2 rules while
+            // preserving master's recycle-bin state.
+            ledger = ledger with
+            {
+                SchemaVersion = 2,
+                Versions = ledger.Versions.ToDictionary(pair => pair.Key,
+                    pair => pair.Value with
+                    {
+                        LastModifiedAt = null, ContentSavedAtMillis = null,
+                        ContentFingerprint = null, ContentClockResolved = false,
+                        NoteCreatedAtMillis = null
+                    })
+            };
+            await SaveLedgerAsync(userId, ledger, ct);
+        }
+        if (ledger.SchemaVersion != 2) throw new InvalidDataException("Unsupported note storage metadata");
         await PurgeAsync(userId, ledger, ct);
         return ledger;
     }
@@ -1444,18 +2094,116 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var createdAtMillis = note.GetProperty("createdAtMillis").GetInt64();
         if (createdAtMillis is < 0 or > 253_402_300_799_999)
             throw new InvalidDataException("Invalid native note creation time metadata");
-        var lastModifiedMillis = document.RootElement.GetProperty("createdAtMillis").GetInt64();
-        if (lastModifiedMillis is < 0 or > 253_402_300_799_999)
-            throw new InvalidDataException("Invalid native note modification time metadata");
-        if (lastModifiedMillis < createdAtMillis) lastModifiedMillis = createdAtMillis;
         var recordings = document.RootElement.GetProperty("recordings");
         var totalSamples = recordings.EnumerateArray().Sum(recording =>
             recording.GetProperty("chunks").EnumerateArray().Sum(chunk => chunk.GetProperty("samples").GetInt64()));
+        var contentSavedAtMillis = CandidateContentSavedAtMillis(note, createdAtMillis);
         return new(title,
             DateTimeOffset.FromUnixTimeMilliseconds(createdAtMillis),
-            DateTimeOffset.FromUnixTimeMilliseconds(lastModifiedMillis),
+            contentSavedAtMillis is { } saved
+                ? DateTimeOffset.FromUnixTimeMilliseconds(saved)
+                : null,
+            contentSavedAtMillis,
+            ContentFingerprint(note, recordings),
             new NativeNoteRecordingSummaryDto(recordings.GetArrayLength(), totalSamples, NoteAsrPlan.SampleRate,
                 totalSamples * 1000L / NoteAsrPlan.SampleRate));
+    }
+
+    /// <summary>
+    /// Optional client-side content save clock. Values that cannot belong to this note's content
+    /// (non-integer, before creation, or later than the accepted upload plus the tolerance window)
+    /// are treated as absent rather than rejected, so a skewed clock never blocks a save.
+    /// </summary>
+    internal static long? CandidateContentSavedAtMillis(JsonElement note, long createdAtMillis,
+        DateTimeOffset? acceptedAt = null)
+    {
+        if (!note.TryGetProperty("updatedAtMillis", out var node) ||
+            node.ValueKind != JsonValueKind.Number ||
+            !node.TryGetInt64(out var value))
+            return null;
+        if (value < createdAtMillis || value > 253_402_300_799_999) return null;
+        if (acceptedAt is { } accepted)
+        {
+            var upperBound = accepted.ToUnixTimeMilliseconds() + ContentClockToleranceMilliseconds;
+            if (value > upperBound) return null;
+        }
+        return value;
+    }
+
+    internal const long ContentClockToleranceMilliseconds = 24 * 60 * 60 * 1000;
+
+    /// <summary>
+    /// Identity of the note's content independent of block ids and package timestamps, so a
+    /// same-content repackage can keep the previous trusted save clock while a real edit cannot.
+    /// </summary>
+    private static string ContentFingerprint(JsonElement note, JsonElement recordings,
+        bool ignorePhotoCardSeparator = false)
+    {
+        var builder = new StringBuilder(1024);
+        builder.Append("title:").Append(note.TryGetProperty("title", out var title) ? title.GetString() : null)
+            .Append('\n');
+        if (note.TryGetProperty("blocks", out var blocks) && blocks.ValueKind == JsonValueKind.Array)
+        {
+            var next = blocks.EnumerateArray();
+            for (var hasBlock = next.MoveNext(); hasBlock;)
+            {
+                var block = next.Current;
+                hasBlock = next.MoveNext();
+                var kind = block.TryGetProperty("kind", out var kindNode) ? kindNode.GetString() : null;
+                switch (kind)
+                {
+                    case "markdown":
+                        var markdown = block.TryGetProperty("text", out var text) ? text.GetString() : null;
+                        if (ignorePhotoCardSeparator && hasBlock &&
+                            next.Current.TryGetProperty("kind", out var nextKind) && nextKind.GetString() == "photo")
+                        {
+                            if (markdown?.EndsWith("\r\n\r\n", StringComparison.Ordinal) == true)
+                                markdown = markdown[..^4];
+                            else if (markdown?.EndsWith("\n\n", StringComparison.Ordinal) == true)
+                                markdown = markdown[..^2];
+                        }
+                        builder.Append("md:").Append(markdown);
+                        break;
+                    case "photo":
+                        builder.Append("photo:")
+                            .Append(block.TryGetProperty("assetId", out var asset) ? asset.GetString() : null)
+                            .Append(':')
+                            .Append(block.TryGetProperty("mimeType", out var mime) ? mime.GetString() : null)
+                            .Append(':')
+                            .Append(block.TryGetProperty("sha256", out var sha) ? sha.GetString() : null);
+                        break;
+                    case "ink":
+                        builder.Append("ink:")
+                            .Append(block.TryGetProperty("ink", out var ink) ? ink.GetRawText() : string.Empty);
+                        break;
+                    default:
+                        builder.Append("other:").Append(kind).Append(':').Append(block.GetRawText());
+                        break;
+                }
+                builder.Append('\n');
+            }
+        }
+        if (recordings.ValueKind == JsonValueKind.Array)
+        foreach (var recording in recordings.EnumerateArray())
+        {
+            builder.Append("rec:")
+                .Append(recording.TryGetProperty("id", out var id) ? id.GetString() : null);
+            if (recording.TryGetProperty("chunks", out var chunks) && chunks.ValueKind == JsonValueKind.Array)
+            foreach (var chunk in chunks.EnumerateArray())
+            {
+                builder.Append(':')
+                    .Append(chunk.TryGetProperty("segment", out var segment) && segment.TryGetInt32(out var s) ? s : 0)
+                    .Append('/')
+                    .Append(chunk.TryGetProperty("index", out var indexNode) && indexNode.TryGetInt32(out var i) ? i : 0)
+                    .Append('/')
+                    .Append(chunk.TryGetProperty("samples", out var samplesNode) &&
+                            samplesNode.TryGetInt64(out var n) ? n : 0);
+                if (chunk.TryGetProperty("format", out var format) && format.ValueKind == JsonValueKind.String)
+                    builder.Append('/').Append(format.GetString());
+            }
+            builder.Append('\n');
+        }
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(builder.ToString()))).ToLowerInvariant();
     }
     private static NoteUploadedMaterial FileAt(IReadOnlyList<NoteUploadedMaterial> files, int index) => index >= 0 && index < files.Count
         ? files[index] : throw new DomainException(40401, "材料文件不存在");
@@ -1465,7 +2213,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     private static async Task<string> HashAsync(Stream stream, CancellationToken ct) => Convert.ToHexString(await SHA256.HashDataAsync(stream, ct)).ToLowerInvariant();
     private static DomainException Invalid(string message) => new(40001, message);
     private static DomainException Conflict(string message) => new(40901, message);
-    private sealed class Ledger
+    private sealed record Ledger
     {
         public Dictionary<string, StoredVersion> Versions { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, Guid> Heads { get; init; } = new(StringComparer.Ordinal);
@@ -1473,19 +2221,26 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         public Dictionary<string, StoredFolder> Folders { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, Guid> NoteFolders { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredNoteState> Notes { get; init; } = new(StringComparer.Ordinal);
-        public int SchemaVersion { get; init; } = 1;
+        public int SchemaVersion { get; init; } = 2;
     }
 
     private sealed record StoredVersion(Guid NoteId, Guid? BaseVersionId, string Fingerprint, long SizeBytes,
         DateTimeOffset CreatedAt, DateTimeOffset ExpiresAt, string Phase, bool HasConflict = false,
-        DateTimeOffset? LastModifiedAt = null, Guid? RequestedFolderId = null);
+        DateTimeOffset? LastModifiedAt = null,
+        Guid? RequestedFolderId = null,
+        long? ContentSavedAtMillis = null,
+        string? ContentFingerprint = null,
+        bool ContentClockResolved = false,
+        long? NoteCreatedAtMillis = null);
 
     private sealed record StoredFolder(Guid FolderId, Guid? ParentFolderId, string Name,
         DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
 
     private sealed record StoredNoteState(string Status, DateTimeOffset UpdatedAt,
         DateTimeOffset? RecycledAt = null);
-    internal sealed record NativeNoteMetadata(string Title, DateTimeOffset CreatedAt, DateTimeOffset LastModifiedAt,
+
+    internal sealed record NativeNoteMetadata(string Title, DateTimeOffset CreatedAt,
+        DateTimeOffset? LastModifiedAt, long? ContentSavedAtMillis, string ContentFingerprint,
         NativeNoteRecordingSummaryDto Audio);
 }
 
@@ -1493,5 +2248,7 @@ internal sealed record NativeNoteSearchSource(
     Guid NoteId,
     Guid VersionId,
     string InputJson,
+    long? ContentSavedAtMillis,
     DateTimeOffset CreatedAt,
-    bool HasConflict);
+    bool IsCurrent,
+    bool Pending);

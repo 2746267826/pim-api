@@ -15,7 +15,7 @@ public sealed record NativeNoteDirectoryItemDto(
     Guid CurrentVersionId,
     bool HasConflict,
     DateTimeOffset CreatedAt,
-    DateTimeOffset LastModifiedAt,
+    DateTimeOffset? LastModifiedAt,
     NativeNoteRecordingSummaryDto Audio,
     NativeNoteProcessingSummaryDto Processing,
     Guid? FolderId,
@@ -27,7 +27,8 @@ public sealed record NativeNoteDirectoryPageDto(
     IReadOnlyList<NativeNoteFolderDto> Folders,
     int Total,
     int Offset,
-    IReadOnlyList<NativeNoteDirectoryItemDto> Items);
+    IReadOnlyList<NativeNoteDirectoryItemDto> Items,
+    string? NextCursor = null);
 
 public sealed record CreateNativeNoteFolderRequest(
     string Name,

@@ -199,6 +199,7 @@ public sealed class NoteFolderEndpointsTests : IDisposable
                 new MoveNativeNoteToFolderRequest(first.FolderId)));
         Assert.Equal(40401, missingNote.ErrorCode);
         var unchanged = await store.ListDirectoryAsync(owner.UserId, first.FolderId, false, 0, 50,
+            NativeNoteSort.RecentEdited, null,
             (_, _, _, _) => Task.FromResult(EmptyProcessing()));
         Assert.Contains(unchanged.Items, item => item.NoteId == note.NoteId);
 
@@ -223,6 +224,7 @@ public sealed class NoteFolderEndpointsTests : IDisposable
         Assert.Equal(40401, invalidCloneFolder.ErrorCode);
         var otherDirectory = await Assert.ThrowsAsync<DomainException>(() =>
             store.ListDirectoryAsync(other.UserId, first.FolderId, true, 0, 50,
+                NativeNoteSort.RecentEdited, null,
                 (_, _, _, _) => Task.FromResult(EmptyProcessing())));
         Assert.Equal(40401, otherDirectory.ErrorCode);
     }
@@ -543,7 +545,7 @@ public sealed class NoteFolderEndpointsTests : IDisposable
 
         var processed = new List<Guid>();
         var processedPage = await store.ListDirectoryAsync(owner.UserId, project.FolderId, true,
-            0, 50, (_, noteId, _, _) =>
+            0, 50, NativeNoteSort.RecentEdited, null, (_, noteId, _, _) =>
             {
                 processed.Add(noteId);
                 return Task.FromResult(EmptyProcessing());
@@ -555,6 +557,7 @@ public sealed class NoteFolderEndpointsTests : IDisposable
 
         var rootProcessed = new List<Guid>();
         var rootProcessedPage = await store.ListDirectoryAsync(owner.UserId, null, false, 0, 50,
+            NativeNoteSort.RecentEdited, null,
             (_, noteId, _, _) =>
             {
                 rootProcessed.Add(noteId);
@@ -645,6 +648,7 @@ public sealed class NoteFolderEndpointsTests : IDisposable
         long inputCreatedAtMillis = 1)
     {
         var fixture = NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId, baseId: baseVersionId,
+            noteCreatedAtMillis: inputCreatedAtMillis,
             inputCreatedAtMillis: inputCreatedAtMillis);
         var request = fixture.Request with { FolderId = folderId };
         await store.BeginAsync(userId, request);

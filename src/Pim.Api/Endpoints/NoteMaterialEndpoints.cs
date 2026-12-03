@@ -1,5 +1,7 @@
+using System.Text.Json;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
+using Pim.Api.Infrastructure;
 using Pim.Core.Common;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
@@ -16,11 +18,32 @@ public static class NoteMaterialEndpoints
         group.MapGet("/upload-limits", (NoteMaterialUploadStore store) => Results.Ok(ApiResponse<NoteMaterialUploadLimitsDto>.Ok(store.Limits)))
             .Produces<ApiResponse<NoteMaterialUploadLimitsDto>>().Produces(401);
         group.MapGet("", async (NoteMaterialUploadStore store, NoteProcessingService processing,
-            ICurrentUserService user, CancellationToken ct,
-            int offset = 0, int limit = 20) =>
-            Results.Ok(ApiResponse<NativeNotePageDto>.Ok(await store.ListNativeNotesAsync(
-                UserId(user), offset, limit, processing.GetNativeNoteListSummaryAsync, ct))))
-            .Produces<ApiResponse<NativeNotePageDto>>().Produces(400).Produces(401);
+            ICurrentUserService user, HttpContext context, ILoggerFactory loggerFactory, CancellationToken ct,
+            int offset = 0, int limit = 20, string? sort = null, string? cursor = null) =>
+        {
+            try
+            {
+                var page = await store.ListNativeNotesAsync(
+                    UserId(user), offset, limit, ParseSort(sort), cursor,
+                    processing.GetNativeNoteListSummaryAsync, ct);
+                return Results.Ok(ApiResponse<NativeNotePageDto>.Ok(page));
+            }
+            catch (Exception error) when (error is JsonException or InvalidDataException
+                or IOException or UnauthorizedAccessException)
+            {
+                var correlationId = context.Items[CorrelationIdMiddleware.HeaderName]?.ToString();
+                loggerFactory.CreateLogger(nameof(NoteMaterialEndpoints)).LogError(
+                    "Native note list storage read failed ({FailureType}) with correlation id {CorrelationId}",
+                    error.GetType().Name, correlationId);
+                throw new DomainException(50301, error is JsonException or InvalidDataException
+                    ? "笔记列表的存储记录格式无效，请稍后重试"
+                    : "暂时无法读取笔记列表的存储记录，请稍后重试");
+            }
+        })
+            .Produces<ApiResponse<NativeNotePageDto>>().Produces(400).Produces(401)
+            // 游标绑定签发时的可见集合指纹；集合或当前版本变化时返回 409/40901，
+            // 提示从第一页重新开始。形状/账号/排序/offset 组合错误仍是 400/40001。
+            .Produces<ApiResponse<string>>(409).Produces<ApiResponse<string>>(503);
         group.MapGet("/{noteId:guid}/current", async (Guid noteId, NoteMaterialUploadStore store,
             ICurrentUserService user, CancellationToken ct) =>
             Results.Ok(ApiResponse<NoteMaterialVersionDto>.Ok(await store.GetCurrentAsync(UserId(user), noteId, ct))))
@@ -101,6 +124,13 @@ public static class NoteMaterialEndpoints
             Results.Ok(ApiResponse<NoteMaterialUploadDto>.Ok(await store.PromoteAsync(UserId(user), versionId, request.ExpectedCurrentVersionId, ct))))
             .Produces<ApiResponse<NoteMaterialUploadDto>>().Produces(401).Produces<ApiResponse<string>>(400)
             .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
+        group.MapPost("/versions/{versionId:guid}/resolve-conflict", async (Guid versionId,
+            ResolveNoteMaterialConflictRequest request, NoteMaterialUploadStore store,
+            ICurrentUserService user, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteMaterialUploadDto>.Ok(await store.ResolveConflictAsync(
+                UserId(user), versionId, request.ExpectedCurrentVersionId, ct))))
+            .Produces<ApiResponse<NoteMaterialUploadDto>>().Produces(401).Produces<ApiResponse<string>>(400)
+            .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
         group.MapGet("/versions/{versionId:guid}/files/{fileIndex:int}", async (Guid versionId, int fileIndex,
             HttpContext context, NoteMaterialUploadStore store, ICurrentUserService user, CancellationToken ct) =>
         {
@@ -128,4 +158,11 @@ public static class NoteMaterialEndpoints
     }
 
     private static Guid UserId(ICurrentUserService user) => user.UserId ?? throw new DomainException(40101, "请先登录");
+
+    internal static NativeNoteSort ParseSort(string? sort) => sort switch
+    {
+        null or "" or "recent_edited" => NativeNoteSort.RecentEdited,
+        "recent_created" => NativeNoteSort.RecentCreated,
+        _ => throw new DomainException(40001, "sort 只支持 recent_edited 或 recent_created")
+    };
 }

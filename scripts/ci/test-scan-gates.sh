@@ -7,6 +7,8 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pim-scan-gates.XXXXXX")"
 trap 'rm -rf -- "$root"' EXIT
 
+python3 "$repo_root/scripts/ci/setup_log_gate.py" --self-test
+
 value_names=(
   bootstrap-token acceptance-password a05-password
   bootstrap-token-a bootstrap-token-b first-admin-password

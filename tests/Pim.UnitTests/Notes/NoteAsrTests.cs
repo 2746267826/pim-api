@@ -664,6 +664,89 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task RoutedProviderSuccessBeforeEvidenceCommitStaysRunningAndRecoversWithoutProviderCall()
+    {
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 60);
+        await Upload(fixture);
+        var (task, _) = await StartMultimodalAsync(fixture, "多模态证据提交窗口");
+        await Run(task.TaskId);
+        Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
+        Assert.Equal(1, _calls);
+
+        var store = _factory.Services.GetRequiredService<NoteAsrTaskStore>();
+        var committed = await store.ReadAsync(_owner, task.TaskId, CancellationToken.None);
+        Assert.NotNull(committed.Steps[0].Current.LogId);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            var attempt = await db.NoteAsrAttempts.SingleAsync(x => x.Id == task.AttemptId);
+            attempt.State = "Running";
+            attempt.CompletedSegments = 0;
+            db.NoteAsrSegmentEvidence.RemoveRange(await db.NoteAsrSegmentEvidence
+                .Where(x => x.OwnerId == _owner && x.TaskId == task.TaskId).ToListAsync());
+            await db.SaveChangesAsync();
+        }
+        _ = await store.UpdateAsync(_owner, task.TaskId, state =>
+        {
+            state.CompletionAcknowledged = false;
+            foreach (var step in state.Steps)
+            {
+                step.Current.Status = "Succeeded";
+                step.Current.ErrorMessage = null;
+                step.Current.EvidenceId = null;
+            }
+        }, CancellationToken.None);
+
+        var window = await store.ReadAsync(_owner, task.TaskId, CancellationToken.None);
+        Assert.Equal("Running", NoteAsrTaskStore.Describe(window).Phase);
+        Assert.True(NoteAsrTaskStore.Active(window));
+        Assert.Equal("Running", (await Get(task.TaskId)).Phase);
+
+        await Run(task.TaskId);
+
+        Assert.Equal(1, _calls);
+        Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
+        var segment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.Equal("Succeeded", segment.Status);
+        Assert.NotNull(segment.EvidenceId);
+    }
+
+    [Theory]
+    [InlineData(NoteAsrRoute.Local, "Succeeded", false)]
+    [InlineData(NoteAsrRoute.CloudAsr, "Failed", false)]
+    [InlineData(NoteAsrRoute.CloudMultimodal, "Failed", false)]
+    [InlineData(NoteAsrRoute.CloudAsr, "Succeeded", true)]
+    [InlineData(NoteAsrRoute.CloudAsr, "Incomplete", true)]
+    public void RecoverableRoutedCommitIsLimitedToCloudRealtimeReceiptWindows(
+        string route, string status, bool recoverable)
+    {
+        var state = new NoteAsrState
+        {
+            Owner = _owner,
+            Request = new StartNoteAsrRequest(Guid.NewGuid(), _owner, Guid.NewGuid(), null, "zh"),
+            Fingerprint = "routed-commit-window",
+            InputSha256 = "input",
+            ManifestSha256 = "manifest",
+            Route = route,
+            AttemptId = Guid.NewGuid(),
+            ExecutionMode = NoteAsrExecutionMode.Realtime,
+            Steps =
+            [
+                new NoteAsrStep
+                {
+                    Path = "segment.wav",
+                    Sha256 = "segment",
+                    Attempts = [new NoteAsrAttempt { Status = status }]
+                }
+            ]
+        };
+
+        Assert.Equal(recoverable, NoteAsrTaskStore.Active(state));
+        Assert.Equal(recoverable ? "Running" : "NeedsAttention",
+            NoteAsrTaskStore.Describe(state).Phase);
+    }
+
+    [Fact]
     public async Task AdaptiveEvidenceLeftByAFailedCheckpointIsIgnoredAndReplacedAfterRetry()
     {
         _truncateFirst = true;

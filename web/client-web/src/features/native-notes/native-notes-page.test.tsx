@@ -8,8 +8,10 @@ import { navGroupsForRole } from '@/app/nav'
 import { ApiError } from '@/api/client'
 import { setApiBase } from '@/lib/apiBase'
 import { NativeNotesPage } from './native-notes-page'
-import { buildMaterialBundle, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
+import type { NativeNoteSummary } from './api'
+import { buildMaterialBundle, sha256Hex, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
 import { exportAndroidNotePackage } from './material-package'
+import { readLocalNoteCache } from '@/features/search/local-note-search'
 import { listNoteDrafts, noteDraftStorageKey, saveNoteDraft } from './note-draft-storage'
 
 const nativeApi = vi.hoisted(() => ({
@@ -22,6 +24,10 @@ const nativeApi = vi.hoisted(() => ({
   moveFolder: vi.fn(),
   moveNote: vi.fn(),
   current: vi.fn(),
+  processingStatus: vi.fn(),
+  asrTasks: vi.fn(),
+  asrTask: vi.fn(),
+  asrSegments: vi.fn(),
   versions: vi.fn(),
   version: vi.fn(),
   begin: vi.fn(),
@@ -29,6 +35,7 @@ const nativeApi = vi.hoisted(() => ({
   uploadPart: vi.fn(),
   complete: vi.fn(),
   promote: vi.fn(),
+  resolveConflict: vi.fn(),
   fileBytes: vi.fn(),
   downloadBundle: vi.fn(),
 }))
@@ -202,6 +209,82 @@ const historyMaterial: NoteMaterialVersion = {
   },
 }
 
+const photoBlockId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+const inkBlockId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+const photoAssetId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+
+async function materialWithAttachments(): Promise<{
+  material: NoteMaterialVersion
+  photoBytes: Uint8Array
+  previewBytes: Uint8Array
+}> {
+  const photoBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1])
+  const previewBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 2])
+  const ink = { width: 320, height: 240, strokes: [] }
+  const photoSha = await sha256Hex(photoBytes)
+  const inkJson = JSON.stringify(ink)
+  const inkSha = await sha256Hex(new TextEncoder().encode(inkJson))
+  const previewSha = await sha256Hex(previewBytes)
+  const input = {
+    schemaVersion: 1,
+    createdAtMillis: 1,
+    id: versionId,
+    note: {
+      schemaVersion: 1,
+      id: noteId,
+      revision: 0,
+      title: '材料笔记',
+      createdAtMillis: 1,
+      blocks: [
+        { id: blockId, kind: 'markdown', text: '# 第一课\n\n保留原文。' },
+        {
+          id: photoBlockId,
+          kind: 'photo',
+          assetId: photoAssetId,
+          mimeType: 'image/png',
+          sha256: photoSha,
+          placement: 'materialOnly',
+        },
+        { id: inkBlockId, kind: 'ink', ink },
+      ],
+    },
+    recordings: [],
+  }
+  const manifest = {
+    schemaVersion: 1,
+    versionId,
+    noteId,
+    inputSha256: 'b'.repeat(64),
+    revision: 0,
+    files: [
+      {
+        path: `assets/${photoAssetId}.png`,
+        kind: 'Photo',
+        sha256: photoSha,
+        sizeBytes: photoBytes.length,
+        blockId: photoBlockId,
+      },
+      {
+        path: `assets/${inkBlockId}-${inkSha}.png`,
+        kind: 'InkPreview',
+        sha256: previewSha,
+        sizeBytes: previewBytes.length,
+        blockId: inkBlockId,
+      },
+    ],
+  }
+  return {
+    material: {
+      ...material,
+      inputJson: JSON.stringify(input),
+      manifestJson: JSON.stringify(manifest),
+      upload: material.upload,
+    },
+    photoBytes,
+    previewBytes,
+  }
+}
+
 let client: QueryClient
 let testRouter: ReturnType<typeof createMemoryRouter>
 
@@ -244,6 +327,16 @@ function page(initialEntry = '/native-notes') {
   return render(<RouterProvider router={testRouter} />)
 }
 
+/** 列表读请求的实际参数；`signal` 不参与比较，只核 offset / limit / sort / cursor。 */
+function queryCalls() {
+  return nativeApi.notes.mock.calls.map((call) => ({
+    offset: call[0] as number,
+    limit: call[1] as number,
+    order: call[2] as string,
+    cursor: (call[3] as string | null | undefined) ?? null,
+  }))
+}
+
 beforeEach(() => {
   vi.resetAllMocks()
   localStorage.clear()
@@ -260,8 +353,10 @@ beforeEach(() => {
     _includeDescendants: boolean,
     offset: number,
     limit: number,
+    order?: string,
+    cursor?: string | null,
   ) => {
-    const page = await nativeApi.notes(offset, limit)
+    const page = await nativeApi.notes(offset, limit, order, cursor)
     return { folder: null, path: [], folders: [], ...page }
   })
   nativeApi.folders.mockResolvedValue([])
@@ -296,6 +391,10 @@ beforeEach(() => {
     folderPath: folderId ? [{ folderId, name: '目标' }] : [],
   }))
   nativeApi.current.mockResolvedValue({ ...material, upload: material.upload })
+  nativeApi.processingStatus.mockResolvedValue({ asr: { taskId: null } })
+  nativeApi.asrTasks.mockResolvedValue([])
+  nativeApi.asrTask.mockRejectedValue(new Error('合成测试未配置转写任务'))
+  nativeApi.asrSegments.mockResolvedValue({ total: 0, offset: 0, items: [] })
   nativeApi.versions.mockResolvedValue([material.upload])
   nativeApi.version.mockImplementation(async (id: string) =>
     id === conflictVersionId ? conflictMaterial : id === historyVersionId ? historyMaterial : material)
@@ -339,6 +438,13 @@ beforeEach(() => {
     versionId: id,
     currentVersionId: id,
     isCurrent: true,
+    hasConflict: false,
+  }))
+  nativeApi.resolveConflict.mockImplementation(async (id: string) => ({
+    ...material.upload,
+    versionId: id,
+    currentVersionId: versionId,
+    isCurrent: false,
     hasConflict: false,
   }))
   quickApi.list.mockResolvedValue({
@@ -431,8 +537,162 @@ describe('NativeNotesPage', () => {
     const block = screen.getByLabelText('正文块 1') as HTMLTextAreaElement
     await waitFor(() => expect(document.activeElement).toBe(block))
     expect(block.selectionStart).toBe(block.value.indexOf('保留'))
+    // 定位成功后页面必须给出最终状态，而不是一直停在「正在核对命中位置…」。
+    expect(await screen.findByText(/已定位到命中位置/)).toBeTruthy()
+    expect(screen.getByRole('status', { name: '全文搜索定位' })
+      .getAttribute('data-search-target-status')).toBe('found')
+    const marked = document.querySelectorAll('[data-search-highlight="excerpt"] mark')
+    expect(marked.length).toBeGreaterThan(0)
+    expect([...marked].map((node) => node.textContent)).toContain('保留')
     expect(screen.getByRole('link', { name: '返回搜索结果' }).getAttribute('href'))
       .toBe('/search?q=%E4%BF%9D%E7%95%99&scope=note&match=any&sort=recent_created')
+  })
+
+  it('refuses to mark the current body when the hit belongs to another pending version', async () => {
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('保留')}`
+      + `&field=body&index=1&scope=note&sourceVersion=${conflictVersionId}&sourcePending=1&sourceConflict=1`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('unavailable'))
+    expect(status.textContent).toContain('待确认或历史版本')
+    expect(document.querySelector('[data-search-hit="body"]')).toBeNull()
+    expect(document.querySelectorAll('[data-search-highlight="excerpt"] mark')).toHaveLength(0)
+    expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toContain('保留原文')
+  })
+
+  it('locates a current body hit when the search snapshot names its previous version', async () => {
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('保留')}`
+      + `&field=body&index=1&scope=note&sourceVersion=${historyVersionId}&match=all`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    expect(document.querySelector('[data-search-hit="body"]')).toBeTruthy()
+    expect([...document.querySelectorAll('[data-search-highlight="excerpt"] mark')]
+      .map((node) => node.textContent)).toContain('保留')
+  })
+
+  it('locates a current title hit when the search snapshot names its previous version', async () => {
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('课堂')}`
+      + `&field=title&scope=note&sourceVersion=${historyVersionId}&match=all`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    expect(document.querySelector('[data-search-hit="title"]')).toBeTruthy()
+    expect(document.activeElement).toBe(screen.getByLabelText('笔记标题'))
+  })
+
+  it('keeps a body hit highlighted while it still matches and flags replacement in place', async () => {
+    page(`/native-notes?note=${noteId}&q=%E4%BF%9D%E7%95%99&field=body&index=1&scope=note&match=all`)
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    const block = screen.getByLabelText('正文块 1') as HTMLTextAreaElement
+
+    await userEvent.clear(block)
+    await userEvent.type(block, '保留 但已经换到新的上下文')
+    await waitFor(
+      () => expect(status.getAttribute('data-search-target-status')).toBe('found'),
+      { timeout: 5_000 },
+    )
+    expect(document.querySelectorAll('[data-search-highlight="excerpt"] mark').length)
+      .toBeGreaterThan(0)
+
+    await userEvent.clear(block)
+    await userEvent.type(block, '这段已经完全替换')
+    await waitFor(
+      () => expect(status.getAttribute('data-search-target-status')).toBe('missing'),
+      { timeout: 5_000 },
+    )
+    expect(await screen.findByText(/该处已更新/)).toBeTruthy()
+    expect(document.querySelectorAll('[data-search-highlight="excerpt"] mark')).toHaveLength(0)
+    // The edited block stays in place; losing the hit never navigates or remounts it.
+    expect(block.isConnected).toBe(true)
+    expect(screen.getByLabelText('正文块 1')).toBe(block)
+  })
+
+  it('keeps the verified body block identity across current-version remounts', async () => {
+    const nextV2 = '55555555-5555-4555-8555-555555555551'
+    const nextV3 = '55555555-5555-4555-8555-555555555552'
+    const nextV4 = '55555555-5555-4555-8555-555555555553'
+    const replacementBlockId = '55555555-5555-4555-8555-555555555554'
+    function versionAt(
+      id: string,
+      revision: number,
+      blocks: Array<{ id: string; kind: 'markdown'; text: string }>,
+      baseVersionId: string,
+    ): NoteMaterialVersion {
+      const input = JSON.parse(inputJson) as {
+        id: string
+        note: { revision: number; blocks: Array<Record<string, unknown>> }
+      }
+      input.id = id
+      input.note.revision = revision
+      input.note.blocks = blocks
+      const manifest = JSON.parse(material.manifestJson) as { versionId: string; revision: number }
+      manifest.versionId = id
+      manifest.revision = revision
+      return {
+        ...material,
+        inputJson: JSON.stringify(input),
+        manifestJson: JSON.stringify(manifest),
+        upload: {
+          ...material.upload,
+          versionId: id,
+          baseVersionId,
+          currentVersionId: id,
+          isCurrent: true,
+        },
+      }
+    }
+    const v2 = versionAt(nextV2, 1, [
+      { id: blockId, kind: 'markdown', text: '# 第一课\n\n保留原文。版本已更新。' },
+    ], versionId)
+    const v3 = versionAt(nextV3, 2, [
+      { id: blockId, kind: 'markdown', text: '这段已经完全替换。' },
+    ], nextV2)
+    const v4 = versionAt(nextV4, 3, [
+      { id: replacementBlockId, kind: 'markdown', text: '新的第一段也包含保留一词。' },
+    ], nextV3)
+    nativeApi.version.mockImplementation(async (id: string) =>
+      id === nextV2 ? v2 : id === nextV3 ? v3 : id === nextV4 ? v4 : material)
+
+    page(`/native-notes?note=${noteId}&q=%E4%BF%9D%E7%95%99&field=body&index=1&scope=note&match=all`)
+    const target = () => screen.getByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(target().getAttribute('data-search-target-status')).toBe('found'))
+    expect(document.querySelector('[data-search-hit="body"]')).toBeTruthy()
+
+    async function refreshTo(next: NoteMaterialVersion, uploads: NoteMaterialUpload[], text: string) {
+      nativeApi.current.mockResolvedValue(next)
+      nativeApi.versions.mockResolvedValue(uploads)
+      await userEvent.click(screen.getByRole('button', { name: '刷新版本历史' }))
+      await waitFor(() => {
+        expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toBe(text)
+      })
+    }
+
+    await refreshTo(v2, [v2.upload, material.upload], '# 第一课\n\n保留原文。版本已更新。')
+    await waitFor(() => expect(target().getAttribute('data-search-target-status')).toBe('found'))
+    expect(document.querySelector('[data-search-highlight="excerpt"]')?.textContent)
+      .toContain('版本已更新')
+    expect(document.querySelector('[data-search-hit="body"]')).toBeTruthy()
+
+    await refreshTo(v3, [v3.upload, v2.upload, material.upload], '这段已经完全替换。')
+    await waitFor(() => expect(target().getAttribute('data-search-target-status')).toBe('missing'))
+    expect(screen.getByText(/该处已更新/)).toBeTruthy()
+    expect(document.querySelector('[data-search-hit="body"]')).toBeNull()
+    expect(document.querySelectorAll('[data-search-highlight="excerpt"] mark')).toHaveLength(0)
+
+    await refreshTo(v4, [v4.upload, v3.upload, v2.upload, material.upload], '新的第一段也包含保留一词。')
+    await waitFor(() => expect(target().getAttribute('data-search-target-status')).toBe('missing'))
+    expect(screen.getByText(/该段已删除/)).toBeTruthy()
+    expect(document.querySelector('[data-search-hit="body"]')).toBeNull()
+    expect(document.querySelectorAll('[data-search-highlight="excerpt"] mark')).toHaveLength(0)
   })
 
   it('locates a title hit only after the current title still contains the query term', async () => {
@@ -462,17 +722,283 @@ describe('NativeNotesPage', () => {
     await waitFor(() => expect(document.activeElement).not.toBe(title))
   })
 
-  it('keeps a non-editor field as a source hint without pretending to locate it', async () => {
+  it('opens the current version summary for a summary hit and marks the query in place', async () => {
+    const summaryMaterial = {
+      ...material,
+      inputJson: JSON.stringify({
+        ...JSON.parse(inputJson),
+        note: {
+          ...JSON.parse(inputJson).note,
+          summary: '材料总结：梯度裁剪参数。',
+          overview: '概览：梯度概览。',
+          tags: ['梯度'],
+        },
+      }),
+    }
+    nativeApi.version.mockImplementation(async (id: string) =>
+      id === conflictVersionId ? conflictMaterial
+        : id === historyVersionId ? historyMaterial : summaryMaterial)
+
+    page(`/native-notes?note=${noteId}&q=%E6%A2%AF%E5%BA%A6&field=summary&scope=note&match=all`)
+
+    expect(await screen.findByText(/全文搜索命中：总结/)).toBeTruthy()
+    // 目标页必须展示当前版本的总结本身，而不是把用户留在正文编辑器再提示“另去处理页”。
+    const summaryPanel = await screen.findByLabelText('搜索命中的总结')
+    expect(summaryPanel.textContent).toContain('材料总结：梯度裁剪参数。')
+    const hit = document.querySelector('[data-search-hit="summary"]')
+    expect(hit).toBeTruthy()
+    expect(screen.getByRole('status', { name: '全文搜索定位' })
+      .getAttribute('data-search-target-status')).toBe('found')
+    const marked = document.querySelectorAll('[data-search-highlight="excerpt"] mark')
+    expect([...marked].map((node) => node.textContent)).toContain('梯度')
+    expect(screen.queryByText(/该内容不在当前正文编辑区展示/)).toBeNull()
+    expect(screen.getByRole('link', { name: '返回搜索结果' }).getAttribute('href'))
+      .toBe('/search?q=%E6%A2%AF%E5%BA%A6&scope=note')
+  })
+
+  it('keeps the retained-source hint when the current version has no summary', async () => {
     page(`/native-notes?note=${noteId}&q=%E4%BF%9D%E7%95%99&field=summary&scope=note&match=all`)
 
     expect(await screen.findByText(/全文搜索命中：总结/)).toBeTruthy()
-    expect(await screen.findByText(/该内容不在当前正文编辑区展示/)).toBeTruthy()
-    expect(screen.getByText(/当前编辑页不展示该内容时/)).toBeTruthy()
-    expect(screen.queryByText(/已在当前页面试定位/)).toBeNull()
-    const title = screen.getByLabelText('笔记标题') as HTMLInputElement
-    const block = screen.getByLabelText('正文块 1') as HTMLTextAreaElement
-    await waitFor(() => expect(document.activeElement).not.toBe(title))
-    expect(document.activeElement).not.toBe(block)
+    // 当前版本没有该整理产物：必须明确说“找不到”，而不是伪造高亮。
+    expect(await screen.findByText(/当前内容未找到该搜索词/)).toBeTruthy()
+    expect(screen.queryByLabelText('搜索命中的总结')).toBeNull()
+    expect(screen.getByRole('status', { name: '全文搜索定位' })
+      .getAttribute('data-search-target-status')).toBe('missing')
+  })
+
+  it('opens the current-version transcript segment from its task and marks the actual text', async () => {
+    const transcriptTaskId = '88888888-8888-4888-8888-888888888888'
+    const segment = {
+      index: 1,
+      transcript: '复核结论：梯度裁剪参数需要保留。',
+      evidenceId: 'ev-transcript-1',
+    }
+    nativeApi.processingStatus.mockResolvedValue({ asr: { taskId: transcriptTaskId } })
+    nativeApi.asrTask.mockResolvedValue({
+      taskId: transcriptTaskId,
+      noteId,
+      versionId,
+    })
+    nativeApi.asrSegments.mockImplementation(async (
+      _taskId: string, offset: number,
+    ) => ({ total: 2, offset, items: offset === 1 ? [segment] : [] }))
+
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}`
+      + '&field=transcript&index=2&scope=note&match=any&sort=recent_created'
+      + `&sourceVersion=${versionId}&sourceTask=${transcriptTaskId}`
+      + '&sourceSegment=1&sourceEvidence=ev-transcript-1',
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    expect(status.textContent).toContain('全文搜索命中：转写 · 第 2 段')
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    const panel = await screen.findByLabelText('搜索命中的转写')
+    expect(panel.textContent).toContain('梯度裁剪参数需要保留')
+    expect(panel.getAttribute('data-search-hit')).toBe('transcript')
+    const marked = panel.querySelectorAll('mark')
+    expect([...marked].map((node) => node.textContent)).toContain('梯度')
+    expect(nativeApi.asrSegments).toHaveBeenCalledWith(
+      transcriptTaskId, 1, 1, expect.any(AbortSignal),
+    )
+    expect(screen.getByRole('link', { name: '返回搜索结果' }).getAttribute('href'))
+      .toBe('/search?q=%E6%A2%AF%E5%BA%A6&scope=note&match=any&sort=recent_created')
+  })
+
+  it('locates a legacy transcript index=0 only when one readable segment contains the query', async () => {
+    const transcriptTaskId = '99999999-9999-4999-8999-999999999998'
+    nativeApi.processingStatus.mockResolvedValue({ asr: { taskId: transcriptTaskId } })
+    nativeApi.asrTask.mockResolvedValue({ taskId: transcriptTaskId, noteId, versionId })
+    nativeApi.asrSegments.mockResolvedValue({
+      total: 2,
+      offset: 0,
+      items: [
+        { index: 0, transcript: '开场没有该词', evidenceId: null },
+        { index: 1, transcript: '第二段出现梯度', evidenceId: null },
+      ],
+    })
+
+    page(`/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}&field=transcript&index=0&scope=note`)
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    expect(status.textContent).toContain('全文搜索命中：转写 · 转写全文')
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    const panel = await screen.findByLabelText('搜索命中的转写')
+    expect(panel.textContent).toContain('第二段出现梯度')
+    expect(nativeApi.asrSegments).toHaveBeenCalledWith(
+      transcriptTaskId, 0, 20, expect.any(AbortSignal),
+    )
+  })
+
+  it('refuses to guess a legacy transcript index=0 shared by multiple segments', async () => {
+    const transcriptTaskId = '99999999-9999-4999-8999-999999999997'
+    nativeApi.processingStatus.mockResolvedValue({ asr: { taskId: transcriptTaskId } })
+    nativeApi.asrTask.mockResolvedValue({ taskId: transcriptTaskId, noteId, versionId })
+    nativeApi.asrSegments.mockResolvedValue({
+      total: 2,
+      offset: 0,
+      items: [
+        { index: 0, transcript: '前段也有梯度', evidenceId: null },
+        { index: 1, transcript: '后段还有梯度', evidenceId: null },
+      ],
+    })
+
+    page(`/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}&field=transcript&index=0&scope=note`)
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('unavailable'))
+    expect(status.textContent).toContain('无法唯一定位')
+    expect(screen.queryByLabelText('搜索命中的转写')).toBeNull()
+    expect(document.querySelectorAll('[data-search-highlight="excerpt"] mark')).toHaveLength(0)
+  })
+
+  it('rejects a transcript task bound to another version before reading its segment', async () => {
+    const staleTaskId = '99999999-9999-4999-8999-999999999996'
+    nativeApi.processingStatus.mockResolvedValue({ asr: { taskId: staleTaskId } })
+    nativeApi.asrTask.mockResolvedValue({
+      taskId: staleTaskId,
+      noteId,
+      versionId: historyVersionId,
+    })
+
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}`
+      + `&field=transcript&index=0&sourceTask=${staleTaskId}&sourceVersion=${versionId}`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('unavailable'))
+    expect(status.textContent).toContain('不属于当前笔记版本')
+    expect(nativeApi.asrSegments).not.toHaveBeenCalled()
+    expect(screen.queryByLabelText('搜索命中的转写')).toBeNull()
+  })
+
+  it('keeps transcript read failure status, code and correlation id in the source notice', async () => {
+    const transcriptTaskId = '99999999-9999-4999-8999-999999999995'
+    nativeApi.asrTask.mockResolvedValue({ taskId: transcriptTaskId, noteId, versionId })
+    nativeApi.asrSegments.mockRejectedValue(
+      new ApiError('转写分片读取失败', 50401, 504, null, null, 'corr-asr-fail'),
+    )
+
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}`
+      + `&field=transcript&index=0&sourceVersion=${versionId}&sourceTask=${transcriptTaskId}`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('unavailable'))
+    expect(status.textContent).toContain('转写分片读取失败')
+    expect(status.textContent).toContain('HTTP 504')
+    expect(status.textContent).toContain('50401')
+    expect(status.textContent).toContain('corr-asr-fail')
+    expect(screen.queryByLabelText('搜索命中的转写')).toBeNull()
+  })
+
+  it('opens the exact image card by sourceId and marks the server-provided excerpt', async () => {
+    const fixture = await materialWithAttachments()
+    nativeApi.current.mockResolvedValue(fixture.material)
+    nativeApi.version.mockResolvedValue(fixture.material)
+    nativeApi.versions.mockResolvedValue([fixture.material.upload])
+    nativeApi.fileBytes.mockImplementation(async (_version: string, index: number) =>
+      index === 0 ? fixture.photoBytes : fixture.previewBytes)
+
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}`
+      + `&field=image&index=1&scope=note&sourceVersion=${versionId}`
+      + `&sourceMaterial=${encodeURIComponent(`image:${photoBlockId}`)}`
+      + `&sourceEvidence=ev-image-1`
+      + `&sourceExcerpt=${encodeURIComponent('图片上的说明：梯度裁剪参数。')}`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    expect(await screen.findByAltText(/正文照片/)).toBeTruthy()
+    const card = document.querySelector(`[data-search-source-id="image:${photoBlockId}"]`)
+    expect(card).toBeTruthy()
+    expect(card?.getAttribute('data-search-hit')).toBe('image')
+    expect(card?.getAttribute('data-search-highlight')).toBe('material')
+    expect(card?.getAttribute('data-photo-placement')).toBe('materialOnly')
+    expect(card?.getAttribute('data-photo-block-id')).toBe(photoBlockId)
+    expect(card?.getAttribute('data-photo-asset-id')).toBe(photoAssetId)
+    expect(card?.getAttribute('data-search-source-version')).toBe(versionId)
+    expect(card?.getAttribute('data-search-source-evidence')).toBe('ev-image-1')
+    const marked = [...(card?.querySelectorAll('mark') ?? [])].map((node) => node.textContent)
+    expect(marked).toContain('梯度')
+    expect(document.querySelector('[data-search-material-excerpt]')?.textContent)
+      .toContain('图片文字')
+  })
+
+  it('opens the exact handwriting card by sourceId and marks the server-provided excerpt', async () => {
+    const fixture = await materialWithAttachments()
+    nativeApi.current.mockResolvedValue(fixture.material)
+    nativeApi.version.mockResolvedValue(fixture.material)
+    nativeApi.versions.mockResolvedValue([fixture.material.upload])
+    nativeApi.fileBytes.mockImplementation(async (_version: string, index: number) =>
+      index === 0 ? fixture.photoBytes : fixture.previewBytes)
+
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}`
+      + `&field=handwriting&index=2&scope=note&sourceVersion=${versionId}`
+      + `&sourceMaterial=${encodeURIComponent(`handwriting:${inkBlockId}`)}`
+      + `&sourceExcerpt=${encodeURIComponent('手写内容：梯度下降。')}`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    expect(await screen.findByAltText(/手写卡片/)).toBeTruthy()
+    const card = document.querySelector(`[data-search-source-id="handwriting:${inkBlockId}"]`)
+    expect(card).toBeTruthy()
+    expect(card?.getAttribute('data-search-hit')).toBe('handwriting')
+    expect(card?.getAttribute('data-search-highlight')).toBe('material')
+    const marked = [...(card?.querySelectorAll('mark') ?? [])].map((node) => node.textContent)
+    expect(marked).toContain('梯度')
+  })
+
+  it('refuses a material sourceId whose prefix does not match the declared field', async () => {
+    const fixture = await materialWithAttachments()
+    nativeApi.current.mockResolvedValue(fixture.material)
+    nativeApi.version.mockResolvedValue(fixture.material)
+    nativeApi.fileBytes.mockImplementation(async (_version: string, index: number) =>
+      index === 0 ? fixture.photoBytes : fixture.previewBytes)
+
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}&field=image&scope=note`
+      + `&sourceMaterial=${encodeURIComponent(`handwriting:${photoBlockId}`)}`
+      + `&sourceExcerpt=${encodeURIComponent('手写内容：梯度下降。')}`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('unavailable'))
+    expect(status.textContent).toContain('材料来源标识与卡片类型不一致')
+    expect(document.querySelector('[data-search-hit="image"]')).toBeNull()
+    expect(document.querySelectorAll('[data-search-highlight="material"] mark')).toHaveLength(0)
+  })
+
+  it('routes a pending material hit to the existing conflict panel without marking current content', async () => {
+    const fixture = await materialWithAttachments()
+    nativeApi.current.mockResolvedValue(fixture.material)
+    nativeApi.version.mockImplementation(async (id: string) =>
+      id === conflictVersionId ? conflictMaterial : fixture.material)
+    nativeApi.versions.mockResolvedValue([fixture.material.upload, conflictMaterial.upload])
+    nativeApi.fileBytes.mockImplementation(async (_version: string, index: number) =>
+      index === 0 ? fixture.photoBytes : fixture.previewBytes)
+
+    page(
+      `/native-notes?note=${noteId}&q=${encodeURIComponent('梯度')}`
+      + `&field=image&index=1&scope=note&sourceVersion=${conflictVersionId}`
+      + `&sourceMaterial=${encodeURIComponent(`image:${photoBlockId}`)}`
+      + `&sourcePending=1&sourceConflict=1`
+      + `&sourceExcerpt=${encodeURIComponent('图片上的说明：梯度裁剪参数。')}`,
+    )
+
+    const status = await screen.findByRole('status', { name: '全文搜索定位' })
+    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('unavailable'))
+    expect(status.textContent).toContain('待确认或历史版本')
+    expect(await screen.findByText('命中来自待确认版本')).toBeTruthy()
+    expect(document.querySelector('[data-note-conflict-panel="pending"]')).toBeTruthy()
+    expect(document.querySelector('[data-search-hit="image"]')).toBeNull()
+    expect(document.querySelectorAll('[data-search-highlight="material"] mark')).toHaveLength(0)
   })
 
   it('does not block reading when upload limits or processing configuration are unavailable', async () => {
@@ -714,10 +1240,81 @@ describe('NativeNotesPage', () => {
     expect((await screen.findAllByText(/已采用所选内容/)).length).toBeGreaterThan(0)
   })
 
+  it('confirms the cloud side through resolve-conflict and leaves another candidate open', async () => {
+    const secondConflictVersionId = '88888888-8888-4888-8888-888888888888'
+    const secondConflictInput = JSON.parse(inputJson) as { id: string; note: { title: string } }
+    secondConflictInput.id = secondConflictVersionId
+    secondConflictInput.note.title = '第二个冲突候选'
+    const secondConflictManifest = JSON.parse(material.manifestJson) as { versionId: string }
+    secondConflictManifest.versionId = secondConflictVersionId
+    const secondConflictMaterial: NoteMaterialVersion = {
+      ...material,
+      inputJson: JSON.stringify(secondConflictInput),
+      manifestJson: JSON.stringify(secondConflictManifest),
+      upload: {
+        ...material.upload,
+        versionId: secondConflictVersionId,
+        currentVersionId: versionId,
+        isCurrent: false,
+        hasConflict: true,
+      },
+    }
+    nativeApi.notes.mockResolvedValue({ total: 1, offset: 0, items: [{ ...source, hasConflict: true }] })
+    nativeApi.version.mockImplementation(async (id: string) =>
+      id === secondConflictVersionId
+        ? secondConflictMaterial
+        : id === conflictVersionId ? conflictMaterial : material)
+    nativeApi.versions
+      .mockResolvedValueOnce([material.upload, conflictMaterial.upload, secondConflictMaterial.upload])
+      .mockResolvedValue([
+        material.upload,
+        { ...conflictMaterial.upload, hasConflict: false },
+        secondConflictMaterial.upload,
+      ])
+    page()
+    await userEvent.click(await screen.findByText('课堂笔记').then((node) => node.closest('button')!))
+
+    expect(await screen.findByRole('heading', { name: '发现内容冲突' })).toBeTruthy()
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '确认云端' })).toHaveLength(2))
+    await userEvent.click(screen.getAllByRole('button', { name: '确认云端' })[0]!)
+
+    await waitFor(() => expect(nativeApi.resolveConflict).toHaveBeenCalledWith(
+      conflictVersionId,
+      versionId,
+      expect.any(AbortSignal),
+    ))
+    expect(nativeApi.promote).not.toHaveBeenCalled()
+    expect((await screen.findAllByText(/已确认云端/)).length).toBeGreaterThan(0)
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '确认云端' })).toHaveLength(1))
+    expect(screen.getByText(/第二个冲突候选/)).toBeTruthy()
+    expect(screen.queryByText(/冲突候选笔记/)).toBeNull()
+  })
+
+  it('keeps both conflict sides and shows the error envelope when resolve-conflict is stale', async () => {
+    nativeApi.notes.mockResolvedValue({ total: 1, offset: 0, items: [{ ...source, hasConflict: true }] })
+    nativeApi.versions.mockResolvedValue([material.upload, conflictMaterial.upload])
+    nativeApi.resolveConflict.mockRejectedValue(
+      new ApiError('服务器当前版本已变化', 40901, 409, null, null, 'corr-resolve-409'),
+    )
+    page()
+    await userEvent.click(await screen.findByText('课堂笔记').then((node) => node.closest('button')!))
+
+    expect(await screen.findByRole('heading', { name: '发现内容冲突' })).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '确认云端' }))
+
+    const stale = await screen.findByText(/服务器拒绝确认云端/)
+    expect(stale.textContent).toContain('HTTP 409')
+    expect(stale.textContent).toContain('错误码 40901')
+    expect(stale.textContent).toContain('关联编号 corr-resolve-409')
+    expect(screen.getByText('服务器当前内容')).toBeTruthy()
+    expect(screen.getByText(/冲突候选笔记/)).toBeTruthy()
+    expect(nativeApi.promote).not.toHaveBeenCalled()
+  })
+
   it('hides version history and internal save identifiers from ordinary users', async () => {
     authState.role = 'user'
     page()
-    expect(await screen.findByText('已同步')).toBeTruthy()
+    expect(await screen.findByText('正文已同步')).toBeTruthy()
     expect(screen.queryByText('当前版')).toBeNull()
     await userEvent.click(await screen.findByText('课堂笔记').then((node) => node.closest('button')!))
 
@@ -2013,6 +2610,12 @@ describe('NativeNotesPage', () => {
 
     expect(await screen.findByText(/合成上传中断/)).toBeTruthy()
     expect(screen.getByRole('button', { name: '重试同一提交' })).toBeTruthy()
+    const card = within((await screen.findByText('课堂笔记')).closest('article')!)
+    expect(card.getByText('同步需重试')).toBeTruthy()
+    expect(card.queryByText('正文已同步')).toBeNull()
+    await userEvent.click(card.getByRole('button', { name: '展开 课堂笔记 的处理详情' }))
+    expect(card.getByText('合成上传中断')).toBeTruthy()
+    expect(card.getByRole('link', { name: '查看保存与同步' }).getAttribute('href')).toBe('#note-save-heading')
     const key = noteDraftStorageKey({
       ownerId: authState.userId,
       serverBinding: window.location.origin,
@@ -2045,6 +2648,58 @@ describe('NativeNotesPage', () => {
       serverBinding: window.location.origin,
       noteId,
     })!)).toContain('刷新失败仍在编辑器')
+  })
+
+  it('keeps the reading editor mounted while a newer current version loads', async () => {
+    const nextVersionId = '55555555-5555-4555-8555-555555555555'
+    const nextInput = JSON.parse(inputJson) as {
+      id: string
+      note: { revision: number; blocks: Array<{ id: string; text: string }> }
+    }
+    nextInput.id = nextVersionId
+    nextInput.note.revision = 1
+    nextInput.note.blocks[0].text = '# 第一课\n\n保留原文。版本已更新。'
+    const nextManifest = JSON.parse(material.manifestJson) as { versionId: string; revision: number }
+    nextManifest.versionId = nextVersionId
+    nextManifest.revision = 1
+    const nextMaterial: NoteMaterialVersion = {
+      ...material,
+      inputJson: JSON.stringify(nextInput),
+      manifestJson: JSON.stringify(nextManifest),
+      upload: {
+        ...material.upload,
+        versionId: nextVersionId,
+        baseVersionId: versionId,
+        currentVersionId: nextVersionId,
+      },
+    }
+    let resolveNextMaterial!: (value: NoteMaterialVersion) => void
+
+    page(`/native-notes?note=${noteId}`)
+    expect(await screen.findByLabelText('笔记标题')).toBeTruthy()
+    expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value)
+      .toContain('保留原文')
+
+    nativeApi.current.mockResolvedValue(nextMaterial)
+    nativeApi.versions.mockResolvedValue([nextMaterial.upload, material.upload])
+    nativeApi.version.mockImplementation((id: string) =>
+      id === nextVersionId
+        ? new Promise<NoteMaterialVersion>((resolve) => { resolveNextMaterial = resolve })
+        : Promise.resolve(material))
+
+    await userEvent.click(screen.getByRole('button', { name: '刷新版本历史' }))
+    await waitFor(() => expect(nativeApi.version).toHaveBeenCalledWith(nextVersionId, expect.any(AbortSignal)))
+
+    // The old reader stays mounted while the new version is in flight; a
+    // skeleton here would collapse the page and lose the scroll anchor.
+    expect(screen.queryByText('正在核对固定材料、正文块和图片原字节…')).toBeNull()
+    expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value)
+      .toContain('保留原文')
+
+    resolveNextMaterial(nextMaterial)
+    await waitFor(() => expect(
+      (screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value,
+    ).toContain('版本已更新'))
   })
 
   it('does not silently replace a local draft whose base version is older than the server', async () => {
@@ -2236,16 +2891,18 @@ describe('NativeNotesPage', () => {
   it('shows title, last modification time, cumulative recording duration and per-note processing states', async () => {
     page()
     expect(await screen.findByText('课堂笔记')).toBeTruthy()
-    expect(screen.getByText(/最后修改 10-31/)).toBeTruthy()
+    expect(screen.getByText(/创建 10-20/)).toBeTruthy()
+    expect(screen.getByText(/最后编辑 10-31/)).toBeTruthy()
     expect(screen.getByText('1 段录音 · 1 分 5 秒')).toBeTruthy()
-    expect(screen.getByText('已同步')).toBeTruthy()
+    expect(screen.getByText('正文已同步')).toBeTruthy()
+    expect(screen.getByText('处理完成')).toBeTruthy()
     expect(screen.getByText('上传完成')).toBeTruthy()
     expect(screen.getByText('转写：已完成')).toBeTruthy()
     expect(screen.getByText('整理：已完成')).toBeTruthy()
 
     await userEvent.click(screen.getByRole('button', { name: '展开 课堂笔记 的处理详情' }))
     expect(screen.getByText('创建')).toBeTruthy()
-    expect(screen.getByText('最后修改')).toBeTruthy()
+    expect(screen.getByText('最后编辑')).toBeTruthy()
     expect(screen.getByText('上传开始')).toBeTruthy()
     expect(screen.getByText('转写任务更新')).toBeTruthy()
     expect(screen.getByText('整理任务更新')).toBeTruthy()
@@ -2281,14 +2938,59 @@ describe('NativeNotesPage', () => {
     expect(await screen.findByText('已完成笔记')).toBeTruthy()
     const completedCard = document.querySelector(`[data-note-id="${completedId}"]`) as HTMLElement
     const runningCard = document.querySelector(`[data-note-id="${runningId}"]`) as HTMLElement
-    expect(within(completedCard).getByText('已同步')).toBeTruthy()
+    expect(within(completedCard).getByText('正文已同步')).toBeTruthy()
+    expect(within(completedCard).getByText('处理完成')).toBeTruthy()
     expect(within(completedCard).getByText('转写：已完成')).toBeTruthy()
     expect(within(completedCard).getByText('整理：已完成')).toBeTruthy()
     expect(within(runningCard).getByText('有待处理冲突')).toBeTruthy()
+    expect(within(runningCard).getByText('处理中')).toBeTruthy()
     expect(within(runningCard).getByText('转写：进行中')).toBeTruthy()
     expect(within(runningCard).getByText('整理：等待转写')).toBeTruthy()
     expect(within(runningCard).queryByText('转写：已完成')).toBeNull()
     expect(within(completedCard).queryByText('有待处理冲突')).toBeNull()
+  })
+
+  it('keeps a scoped draft pending alongside a processing failure and removes synced wording offline', async () => {
+    const pendingNote = {
+      ...source,
+      processing: {
+        ...source.processing,
+        state: 'NeedsAttention' as const,
+        organizationState: 'NeedsAttention' as const,
+      },
+    }
+    const otherNote = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '另一篇笔记',
+      processing: { ...source.processing, state: 'Processing' as const },
+    }
+    nativeApi.notes.mockResolvedValue({ total: 2, offset: 0, items: [pendingNote, otherNote] })
+    const draft = { title: '本机改动', blocks: [{ kind: 'markdown' as const, id: blockId, text: '待同步正文' }], baseVersionId: versionId }
+    expect(saveNoteDraft({ ownerId: authState.userId, serverBinding: window.location.origin, noteId }, draft).ok).toBe(true)
+    expect(saveNoteDraft({ ownerId: 'another-owner', serverBinding: window.location.origin, noteId: otherNote.noteId }, draft).ok).toBe(true)
+    const online = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(true)
+
+    page()
+    const pending = within((await screen.findByText('课堂笔记')).closest('article')!)
+    const synced = within(screen.getByText('另一篇笔记').closest('article')!)
+    expect(pending.getByText('待同步')).toBeTruthy()
+    expect(pending.getByText('处理异常')).toBeTruthy()
+    expect(pending.queryByText('正文已同步')).toBeNull()
+    expect(synced.getByText('正文已同步')).toBeTruthy()
+    expect(synced.getByText('处理中')).toBeTruthy()
+
+    online.mockReturnValue(false)
+    fireEvent(window, new Event('offline'))
+    expect(pending.getByText('断网 · 待同步')).toBeTruthy()
+    expect(pending.getByText('处理异常')).toBeTruthy()
+    expect(synced.getByText('已断网')).toBeTruthy()
+    expect(screen.queryByText('正文已同步')).toBeNull()
+
+    online.mockReturnValue(true)
+    fireEvent(window, new Event('online'))
+    expect(pending.getByText('待同步')).toBeTruthy()
+    expect(synced.getByText('正文已同步')).toBeTruthy()
   })
 
   it('renders the cumulative recording duration across multiple recordings', async () => {
@@ -2311,36 +3013,441 @@ describe('NativeNotesPage', () => {
     expect(screen.getByText('2 段录音 · 2 分 10 秒')).toBeTruthy()
   })
 
-  it('orders notes by last modification time, independent of creation and upload time', async () => {
-    const recentlyModified = {
+  it('keeps the server page order instead of re-sorting the loaded rows', async () => {
+    const newerEdit = {
       ...source,
       noteId: '55555555-5555-4555-8555-555555555555',
-      title: '旧创建后修改',
+      title: '服务端先返回·编辑更晚',
       createdAt: '2026-10-01T09:30:00Z',
       lastModifiedAt: '2026-11-03T10:00:00Z',
-      processing: { ...source.processing, uploadCreatedAt: '2026-11-01T10:00:00Z' },
     }
-    const recentlyCreated = {
+    const olderEdit = {
       ...source,
       noteId: '66666666-6666-4666-8666-666666666666',
-      title: '新创建未修改',
+      title: '服务端后返回·编辑更早',
       createdAt: '2026-10-30T09:30:00Z',
       lastModifiedAt: '2026-10-30T09:30:00Z',
-      processing: { ...source.processing, uploadCreatedAt: '2026-11-04T10:00:00Z' },
     }
+    // 故意让页序与本地时间比较相反：客户端若再对已加载集合排序，行序就会颠倒。
     nativeApi.notes.mockResolvedValue({
       total: 2,
       offset: 0,
-      items: [recentlyCreated, recentlyModified],
+      items: [olderEdit, newerEdit],
     })
     page()
 
-    expect(await screen.findByText('旧创建后修改')).toBeTruthy()
+    expect(await screen.findByText('服务端后返回·编辑更早')).toBeTruthy()
     const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
       .map((card) => card.getAttribute('data-note-id'))
-    expect(cardIds()).toEqual([recentlyModified.noteId, recentlyCreated.noteId])
-    expect(screen.getByText('按最后修改时间排列')).toBeTruthy()
-    expect(screen.queryByRole('combobox', { name: '笔记排序' })).toBeNull()
+    expect(cardIds()).toEqual([olderEdit.noteId, newerEdit.noteId])
+    expect(queryCalls()).toEqual([
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: null },
+    ])
+  })
+
+  it('requests each order from the server, appends later pages in page order and keeps the unknown edit label', async () => {
+    const jia1 = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '甲一',
+      createdAt: '2026-09-01T00:00:00Z',
+      lastModifiedAt: '2026-09-18T02:00:00Z',
+    }
+    const jia2 = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '甲二',
+      createdAt: '2026-09-14T00:00:00Z',
+      lastModifiedAt: null,
+    }
+    const jia3 = {
+      ...source,
+      noteId: '77777777-7777-4777-8777-777777777777',
+      title: '甲三',
+      createdAt: '2026-09-05T00:00:00Z',
+      lastModifiedAt: '2026-09-12T00:00:00Z',
+    }
+    const orders: Record<string, NativeNoteSummary[]> = {
+      recent_edited: [jia1, jia2, jia3],
+      recent_created: [jia2, jia3, jia1],
+    }
+    // jsdom 里页面固定请求 limit=50；这里让 mock 每页只回两条（total 仍为 3），
+    // 用 offset 续读来核「服务端整组排序后分页」下的追加与切换，不代表线上页大小。
+    nativeApi.notes.mockImplementation(async (offset: number, _limit: number, order: string) => {
+      const items = orders[order] ?? orders.recent_edited!
+      return { total: items.length, offset, items: items.slice(offset, offset + 2) }
+    })
+    page()
+
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+
+    expect(await screen.findByText('甲一')).toBeTruthy()
+    expect(cardIds()).toEqual([jia1.noteId, jia2.noteId])
+    expect(queryCalls()).toEqual([
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: null },
+    ])
+
+    // 折叠行：创建时间照常显示，编辑未知显式标出。
+    const unknownCard = () => document.querySelector(`[data-note-id="${jia2.noteId}"]`) as HTMLElement
+    expect(within(unknownCard()).getByText(/创建 09-14/)).toBeTruthy()
+    expect(within(unknownCard()).getByText('编辑时间未知')).toBeTruthy()
+
+    // 展开后仍显示原创建时间，编辑时间同样为未知，而不是回落的创建时间。
+    await userEvent.click(within(unknownCard()).getByRole('button', { name: /展开 甲二/ }))
+    expect(within(unknownCard()).getAllByText(/09-14/).length).toBeGreaterThan(1)
+    expect(within(unknownCard()).getAllByText('编辑时间未知')).toHaveLength(2)
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+    expect(cardIds()).toEqual([jia1.noteId, jia2.noteId, jia3.noteId])
+    expect(queryCalls()).toEqual([
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: null },
+      { offset: 2, limit: 50, order: 'recent_edited', cursor: null },
+    ])
+
+    await userEvent.click(within(screen.getByRole('tablist', { name: '笔记排序' })).getByText('最近创建'))
+    await waitFor(() => expect(cardIds()).toEqual([jia2.noteId, jia3.noteId]))
+    expect(queryCalls().at(-1)).toEqual({
+      offset: 0, limit: 50, order: 'recent_created', cursor: null,
+    })
+    // 切到最近创建后首屏从甲二开始，未知编辑标识与创建时间都在。
+    expect(within(unknownCard()).getAllByText('编辑时间未知').length).toBeGreaterThan(0)
+    expect(within(unknownCard()).getByText(/创建 09-14/)).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+    expect(cardIds()).toEqual([jia2.noteId, jia3.noteId, jia1.noteId])
+    expect(queryCalls().at(-1)).toEqual({
+      offset: 2, limit: 50, order: 'recent_created', cursor: null,
+    })
+
+    // 重开列表：按同一服务端顺序重新取首屏，甲二仍为未知编辑。
+    cleanup()
+    page()
+    expect(await screen.findByText('甲一')).toBeTruthy()
+    expect(cardIds()).toEqual([jia1.noteId, jia2.noteId])
+    expect(within(unknownCard()).getByText('编辑时间未知')).toBeTruthy()
+    expect(within(unknownCard()).getByText(/创建 09-14/)).toBeTruthy()
+  })
+
+  it('continues a cursor round and stops on the explicit null last page', async () => {
+    // 新契约：整组排好的一轮由服务端 nextCursor 续读；末页显式 null 表示结束。
+    // 51 篇取 50/1 时，续页回显 offset=0，不能被误算成下一页 offset=1。
+    const first = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '游标·首页',
+      createdAt: '2026-09-01T00:00:00Z',
+      lastModifiedAt: '2026-09-18T00:00:00Z',
+    }
+    const later = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '游标·续页',
+      createdAt: '2026-09-14T00:00:00Z',
+      lastModifiedAt: null,
+    }
+    const last = {
+      ...source,
+      noteId: '77777777-7777-4777-8777-777777777777',
+      title: '游标·末页',
+    }
+    nativeApi.notes.mockImplementation(
+      async (_offset: number, _limit: number, _order: string, cursor: string | null) => {
+        if (!cursor) return { total: 3, offset: 0, items: [first, later], nextCursor: 'round-1' }
+        if (cursor === 'round-1') {
+          return { total: 3, offset: 0, items: [last], nextCursor: null }
+        }
+        throw new Error(`不应再请求：${cursor}`)
+      })
+    page()
+
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+
+    expect(await screen.findByText('游标·首页')).toBeTruthy()
+    expect(cardIds()).toEqual([first.noteId, later.noteId])
+    // 列表双时间与编辑未知在游标路径同样成立。
+    const firstCard = document.querySelector(`[data-note-id="${first.noteId}"]`) as HTMLElement
+    expect(within(firstCard).getByText(/创建 09-01/)).toBeTruthy()
+    expect(within(firstCard).getByText(/最后编辑 09-18/)).toBeTruthy()
+    const laterCard = document.querySelector(`[data-note-id="${later.noteId}"]`) as HTMLElement
+    expect(within(laterCard).getByText('编辑时间未知')).toBeTruthy()
+    expect(queryCalls()).toEqual([
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: null },
+    ])
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+    expect(await screen.findByText('游标·末页')).toBeTruthy()
+    await waitFor(() => expect(queryCalls()).toEqual([
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: null },
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: 'round-1' },
+    ]))
+    expect(cardIds()).toEqual([first.noteId, later.noteId, last.noteId])
+    expect(new Set(cardIds()).size).toBe(cardIds().length)
+    // 末页 null 结束本轮：按钮消失，也不会再发一次 offset 续读。
+    expect(screen.queryByRole('button', { name: '加载更多笔记' })).toBeNull()
+    expect(queryCalls()).toHaveLength(2)
+  })
+
+  it('keeps the legacy offset fallback only when the response omits nextCursor', async () => {
+    const first = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '旧接口·首页',
+    }
+    const last = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '旧接口·续页',
+    }
+    nativeApi.notes.mockImplementation(async (offset: number) =>
+      offset === 0
+        ? { total: 2, offset: 0, items: [first] }
+        : { total: 2, offset, items: [last] })
+    page()
+
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+    expect(await screen.findByText('旧接口·首页')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+    expect(await screen.findByText('旧接口·续页')).toBeTruthy()
+    expect(cardIds()).toEqual([first.noteId, last.noteId])
+    // 旧服务端没有 nextCursor 字段：只能按 offset 续读，且不能凭空带游标。
+    expect(queryCalls()).toEqual([
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: null },
+      { offset: 1, limit: 50, order: 'recent_edited', cursor: null },
+    ])
+    expect(screen.queryByRole('button', { name: '加载更多笔记' })).toBeNull()
+  })
+
+  it('deduplicates a note repeated across cursor pages and keeps its first server position', async () => {
+    const first = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '重复·首页',
+    }
+    const second = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '重复·续页',
+    }
+    nativeApi.notes.mockImplementation(async (
+      _offset: number, _limit: number, _order: string, cursor: string | null,
+    ) => cursor
+      ? { total: 2, offset: 0, items: [second, first], nextCursor: null }
+      : { total: 2, offset: 0, items: [first, second], nextCursor: 'dup-1' })
+    page()
+
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+    expect(await screen.findByText('重复·首页')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+    await waitFor(() => expect(queryCalls()).toHaveLength(2))
+    // 页间排序键移动会让同一 noteId 再出现一次：只保留首次出现的行序。
+    expect(cardIds()).toEqual([first.noteId, second.noteId])
+    expect(screen.getAllByText('重复·首页')).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: '加载更多笔记' })).toBeNull()
+  })
+
+  it('retries a failed later cursor page without duplicating the rows already loaded', async () => {
+    const jia1 = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '重试·首页',
+    }
+    const jia2 = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '重试·续页',
+    }
+    let failSecondPage = true
+    nativeApi.notes.mockImplementation(
+      async (_offset: number, _limit: number, _order: string, cursor: string | null) => {
+        if (!cursor) return { total: 3, offset: 0, items: [jia1], nextCursor: 'retry-1' }
+        if (cursor === 'retry-1') {
+          if (failSecondPage) {
+            failSecondPage = false
+            throw new Error('续页暂时失败')
+          }
+          return { total: 3, offset: 0, items: [jia2], nextCursor: null }
+        }
+        throw new Error(`不应再请求：${cursor}`)
+      })
+    page()
+
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+    expect(await screen.findByText('重试·首页')).toBeTruthy()
+    expect(cardIds()).toEqual([jia1.noteId])
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+    expect(await screen.findByText('笔记库更新失败')).toBeTruthy()
+    expect(screen.getByText(/已保留当前列表与浏览位置/)).toBeTruthy()
+    expect(cardIds()).toEqual([jia1.noteId])
+    const scroller = document.querySelector('[data-note-list-scroller]') as HTMLElement
+    expect(within(scroller).queryByText('笔记库更新失败')).toBeNull()
+    expect(screen.queryByRole('button', { name: '加载更多笔记' })).toBeNull()
+
+    // 重试必须从同一轮游标继续，且不能把已加载的首页重复追加。
+    await userEvent.click(screen.getByRole('button', { name: '重试更新' }))
+    expect(await screen.findByText('重试·续页')).toBeTruthy()
+    expect(cardIds()).toEqual([jia1.noteId, jia2.noteId])
+    expect(new Set(cardIds()).size).toBe(2)
+    expect(screen.queryByRole('button', { name: '加载更多笔记' })).toBeNull()
+    expect(queryCalls()).toHaveLength(3)
+    // 续页失败只能从失败游标重试该页，不能重读已成功的首页。
+    const afterRetry = queryCalls().slice(2)
+    expect(afterRetry).toEqual([
+      { offset: 0, limit: 50, order: 'recent_edited', cursor: 'retry-1' },
+    ])
+  })
+
+  it('keeps read rows and starts a fresh cursor round when the continuation snapshot is rejected', async () => {
+    const first = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '快照·首页',
+    }
+    const second = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '快照·新页',
+    }
+    let rejected = false
+    nativeApi.notes.mockImplementation(
+      async (_offset: number, _limit: number, _order: string, cursor: string | null) => {
+        if (!cursor) {
+          return rejected
+            ? { total: 2, offset: 0, items: [first, second], nextCursor: null }
+            : { total: 2, offset: 0, items: [first], nextCursor: 'snap-1' }
+        }
+        rejected = true
+        throw new ApiError('列表快照已变化，请重新加载', 40901, 409)
+      })
+    page()
+
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+    expect(await screen.findByText('快照·首页')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+
+    expect(await screen.findByText('列表已变化，旧游标不能继续')).toBeTruthy()
+    expect(screen.getByText(/HTTP 409/)).toBeTruthy()
+    expect(screen.getByText(/40901/)).toBeTruthy()
+    // 重新加载前，已读行和它们的顺序仍在；页面不能用空结果替换。
+    expect(cardIds()).toEqual([first.noteId])
+    expect(queryCalls()).toHaveLength(2)
+    const scroller = document.querySelector('[data-note-list-scroller]') as HTMLElement
+    expect(within(scroller).queryByText('列表已变化，旧游标不能继续')).toBeNull()
+    expect(screen.queryByRole('button', { name: '加载更多笔记' })).toBeNull()
+    expect(screen.getByRole('button', { name: '重新加载列表' })).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: '重新加载列表' }))
+    expect(await screen.findByText('快照·新页')).toBeTruthy()
+    expect(cardIds()).toEqual([first.noteId, second.noteId])
+    expect(new Set(cardIds()).size).toBe(2)
+    expect(queryCalls().at(-1)).toEqual({
+      offset: 0, limit: 50, order: 'recent_edited', cursor: null,
+    })
+    expect(screen.queryByRole('button', { name: '加载更多笔记' })).toBeNull()
+  })
+
+  it('starts a fresh cursor round when the order changes and when the list is reopened', async () => {
+    const editedFirst = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '换序·编辑在前',
+    }
+    const createdFirst = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '换序·创建在前',
+    }
+    const roundFor = (order: string) => order === 'recent_created'
+      ? { items: [createdFirst], nextCursor: 'created-1' }
+      : { items: [editedFirst], nextCursor: 'edited-1' }
+    nativeApi.notes.mockImplementation(
+      async (_offset: number, _limit: number, order: string, cursor: string | null) => {
+        if (!cursor) return { total: 2, offset: 0, ...roundFor(order) }
+        return { total: 2, offset: 0, items: order === 'recent_created' ? [editedFirst] : [createdFirst], nextCursor: null }
+      })
+    page()
+
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+    expect(await screen.findByText('换序·编辑在前')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多笔记' }))
+    expect(await screen.findByText('换序·创建在前')).toBeTruthy()
+    expect(queryCalls().at(-1)).toEqual({
+      offset: 0, limit: 50, order: 'recent_edited', cursor: 'edited-1',
+    })
+
+    await userEvent.click(within(screen.getByRole('tablist', { name: '笔记排序' })).getByText('最近创建'))
+    await waitFor(() => expect(cardIds()).toEqual([createdFirst.noteId]))
+    // 换序是新的一轮：首个请求不带上一轮的游标。
+    const switched = queryCalls().at(-1)
+    expect(switched).toEqual({ offset: 0, limit: 50, order: 'recent_created', cursor: null })
+
+    const beforeReopen = queryCalls().length
+    cleanup()
+    page()
+    expect(await screen.findByText('换序·编辑在前')).toBeTruthy()
+    expect(queryCalls().slice(beforeReopen)).toEqual([{
+      offset: 0, limit: 50, order: 'recent_edited', cursor: null,
+    }])
+  })
+
+  it('switches between recent-edited and recent-created order while keeping both times visible', async () => {
+    const earlyCreatedLateEdited = {
+      ...source,
+      noteId: '55555555-5555-4555-8555-555555555555',
+      title: '甲·早创建晚编辑',
+      createdAt: '2026-10-01T09:30:00Z',
+      lastModifiedAt: '2026-11-03T10:00:00Z',
+    }
+    const lateCreatedUnedited = {
+      ...source,
+      noteId: '66666666-6666-4666-8666-666666666666',
+      title: '乙·晚创建未编辑',
+      createdAt: '2026-10-30T09:30:00Z',
+      lastModifiedAt: '2026-10-30T09:30:00Z',
+    }
+    const orders: Record<string, NativeNoteSummary[]> = {
+      recent_edited: [earlyCreatedLateEdited, lateCreatedUnedited],
+      recent_created: [lateCreatedUnedited, earlyCreatedLateEdited],
+    }
+    nativeApi.notes.mockImplementation(async (offset: number, limit: number, order: string) => {
+      const items = orders[order] ?? orders.recent_edited!
+      return { total: items.length, offset, items: items.slice(offset, offset + limit) }
+    })
+    page()
+
+    const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
+      .map((card) => card.getAttribute('data-note-id'))
+
+    expect(await screen.findByText('甲·早创建晚编辑')).toBeTruthy()
+    const earlyCard = document.querySelector(`[data-note-id="${earlyCreatedLateEdited.noteId}"]`) as HTMLElement
+    const lateCard = document.querySelector(`[data-note-id="${lateCreatedUnedited.noteId}"]`) as HTMLElement
+    // 同一行分别核两个标签及对应值。
+    expect(within(earlyCard).getByText(/创建 10-01/)).toBeTruthy()
+    expect(within(earlyCard).getByText(/最后编辑 11-03/)).toBeTruthy()
+    expect(within(lateCard).getByText(/创建 10-30/)).toBeTruthy()
+    expect(within(lateCard).getByText(/最后编辑 10-30/)).toBeTruthy()
+
+    expect(cardIds()).toEqual([earlyCreatedLateEdited.noteId, lateCreatedUnedited.noteId])
+
+    await userEvent.click(within(earlyCard).getByRole('button', { name: /展开 甲·早创建晚编辑/ }))
+    expect(within(earlyCard).getByRole('button', { name: /收起 甲·早创建晚编辑/ })).toBeTruthy()
+
+    await userEvent.click(within(screen.getByRole('tablist', { name: '笔记排序' })).getByText('最近创建'))
+    expect(cardIds()).toEqual([lateCreatedUnedited.noteId, earlyCreatedLateEdited.noteId])
+    expect(screen.getByText('最近创建在前')).toBeTruthy()
+    // 切换排序不改变每行的时间值，也不收起已展开的处理详情。
+    expect(within(earlyCard).getByText(/创建 10-01/)).toBeTruthy()
+    expect(within(earlyCard).getByText(/最后编辑 11-03/)).toBeTruthy()
+    expect(within(lateCard).getByText(/创建 10-30/)).toBeTruthy()
+    expect(within(lateCard).getByText(/最后编辑 10-30/)).toBeTruthy()
+    expect(within(earlyCard).getByRole('button', { name: /收起 甲·早创建晚编辑/ })).toBeTruthy()
   })
 
   it('shows the empty state only after the server successfully returns no notes', async () => {
@@ -2382,7 +3489,7 @@ describe('NativeNotesPage', () => {
     page()
 
     expect(await screen.findByText('笔记库读取失败')).toBeTruthy()
-    expect(screen.getByText('当前账号无权读取笔记库')).toBeTruthy()
+    expect(screen.getByText(/当前账号无权读取笔记库/)).toBeTruthy()
     await userEvent.click(screen.getByRole('button', { name: '重试读取' }))
 
     expect(await screen.findByText('课堂笔记')).toBeTruthy()
@@ -2402,6 +3509,8 @@ describe('NativeNotesPage', () => {
     expect(screen.getByText(/已保留当前列表与浏览位置/)).toBeTruthy()
     expect(screen.getByText('课堂笔记')).toBeTruthy()
     expect(document.querySelector(`[data-note-id="${noteId}"]`)).toBe(row)
+    const scroller = document.querySelector('[data-note-list-scroller]') as HTMLElement
+    expect(within(scroller).queryByText('笔记库更新失败')).toBeNull()
 
     await userEvent.click(screen.getByRole('button', { name: '重试更新' }))
     await waitFor(() => expect(screen.queryByText('笔记库更新失败')).toBeNull())
@@ -2418,10 +3527,41 @@ describe('NativeNotesPage', () => {
     page()
 
     expect(await screen.findByText('旧服务笔记')).toBeTruthy()
-    expect(screen.getByText('最后修改 未知')).toBeTruthy()
+    expect(screen.getByText('创建 未知')).toBeTruthy()
+    expect(screen.getByText('编辑时间未知')).toBeTruthy()
     expect(screen.getByText('录音时长未知')).toBeTruthy()
     expect(screen.getByText('状态未知')).toBeTruthy()
     expect(screen.getByText('处理状态未知')).toBeTruthy()
+  })
+
+  it('caches the server edit clock instead of the package timestamp', async () => {
+    const packageInput = JSON.parse(inputJson) as {
+      note: { updatedAtMillis?: number }
+    }
+    packageInput.note.updatedAtMillis = Date.parse('2026-11-20T12:00:00Z')
+    nativeApi.version.mockImplementation(async (id: string) => id === versionId
+      ? {
+        ...material,
+        inputJson: JSON.stringify(packageInput),
+        upload: {
+          ...material.upload,
+          lastModifiedAt: '2026-11-20T00:00:00Z',
+        },
+      }
+      : id === conflictVersionId ? conflictMaterial
+        : id === historyVersionId ? historyMaterial : material)
+    page(`/native-notes?note=${noteId}`)
+
+    expect((await screen.findByLabelText('笔记标题') as HTMLInputElement).value)
+      .toBe('课堂笔记')
+    await waitFor(() => {
+      const cached = readLocalNoteCache({
+        ownerId: authState.userId,
+        serverBinding: window.location.origin,
+      }).find((note) => note.noteId === noteId)
+      expect(cached?.updatedAt).toBe('2026-11-20T00:00:00.000Z')
+      expect(cached?.uploadedAt).toBe(material.upload.createdAt)
+    })
   })
 
   it('distinguishes a search with no matches from a successfully empty library', async () => {
@@ -2439,7 +3579,7 @@ describe('NativeNotesPage', () => {
     const oldOwner = authState.userId
     const origin = window.location.origin
     expect(client.getQueryData([
-      'native-notes', oldOwner, origin, 'directory', '', true,
+      'native-notes', oldOwner, origin, 'directory', '', true, 'modified',
     ])).toBeTruthy()
 
     let releaseOther!: (value: { total: number; offset: number; items: typeof source[] }) => void
@@ -2471,6 +3611,7 @@ describe('NativeNotesPage', () => {
       'directory',
       '',
       true,
+      'modified',
     ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记')
 
     setApiBase('https://other-server.synthetic.invalid')
@@ -2483,6 +3624,7 @@ describe('NativeNotesPage', () => {
       'directory',
       '',
       true,
+      'modified',
     ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记'))
     expect(nativeApi.notes).toHaveBeenCalledTimes(3)
   })

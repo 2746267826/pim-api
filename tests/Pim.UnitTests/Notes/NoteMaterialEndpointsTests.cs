@@ -138,7 +138,8 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         Assert.Equal(fixture.Request.VersionId, item.CurrentVersionId);
         Assert.Equal("研究方法", item.Title);
         Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1), item.CreatedAt);
-        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1), item.LastModifiedAt);
+        // The fixture only carries a note creation time, so the edit time is unknown.
+        Assert.Null(item.LastModifiedAt);
         Assert.Equal(1, item.Audio.RecordingCount);
         Assert.Equal(160, item.Audio.TotalSamples);
         Assert.Equal(16_000, item.Audio.SampleRate);
@@ -159,7 +160,7 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
     }
 
     [Fact]
-    public async Task ListOrdersNotesByCurrentMaterialLastModifiedTime()
+    public async Task ListFallsBackToNoteCreationForNotesWithoutATrustedEditClock()
     {
         var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "notes-list-order");
         using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
@@ -191,8 +192,10 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         var page = await client.GetFromJsonAsync<ApiResponse<NativeNotePageDto>>(Root + "?offset=0&limit=20");
         Assert.Equal(new[] { newer.Request.NoteId, older.Request.NoteId },
             page!.Data!.Items.Select(item => item.NoteId));
-        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(400), page.Data.Items[0].LastModifiedAt);
-        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(300), page.Data.Items[1].LastModifiedAt);
+        // No trustworthy content save clock: the row reads back unknown and the note's own
+        // creation time is used only for the recent-edited comparison.
+        Assert.Null(page.Data.Items[0].LastModifiedAt);
+        Assert.Null(page.Data.Items[1].LastModifiedAt);
         Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(200), page.Data.Items[0].CreatedAt);
         Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(100), page.Data.Items[1].CreatedAt);
     }
