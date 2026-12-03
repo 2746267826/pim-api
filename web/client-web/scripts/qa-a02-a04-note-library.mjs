@@ -565,9 +565,12 @@ writeFileSync(resolve(out, 'notes.json'), JSON.stringify(NOTES, null, 2))
 /* ── 浏览器 ──────────────────────────────────────────────────────── */
 
 let browser
+const pageContextIds = new WeakMap()
+let contextSequence = 0
 const intentionalOfflineUntil = new WeakMap()
 
 async function newContext(token, faults = {}) {
+  const contextId = ++contextSequence
   const context = await browser.newContext({
     viewport: faults.viewport ?? { width: 1440, height: 950 },
     serviceWorkers: 'block',
@@ -640,6 +643,9 @@ async function newContext(token, faults = {}) {
     const pageNo = Number(url.searchParams.get('page') ?? '1')
     const query = url.searchParams.get('q') ?? ''
     report.searchRequests.push({
+      context: contextId,
+      url: url.toString(),
+      frameUrl: route.request().frame?.().url?.() ?? null,
       origin: url.origin,
       query,
       page: pageNo,
@@ -766,6 +772,7 @@ async function newContext(token, faults = {}) {
     report.consoleErrors.push(message.text())
   })
   page.on('pageerror', (error) => report.consoleErrors.push(String(error)))
+  pageContextIds.set(page, contextId)
   return page
 }
 
@@ -2091,6 +2098,12 @@ async function verifyOfflineAndPending(token) {
       await emptyPage.goto(`${base}/search`, { waitUntil: 'domcontentloaded' })
       const emptySearch = emptyPage.getByRole('textbox', { name: '全局搜索关键词' })
       await emptySearch.waitFor({ state: 'visible', timeout: 25_000 })
+      await emptyPage.evaluate(() => {
+        window.__qaNetEvents = []
+        for (const type of ['online', 'offline']) {
+          window.addEventListener(type, () => window.__qaNetEvents.push([type, Date.now()]))
+        }
+      })
       const emptyRequests = report.searchRequests.length
       await emptySearch.fill(terms.remote)
       await setPageOffline(emptyPage, true)
@@ -2108,8 +2121,22 @@ async function verifyOfflineAndPending(token) {
       assert.ok(emptyText.includes('这不是云端无匹配'), '空缓存必须明确不是云端无匹配')
       assert.equal(await emptyPage.locator(`a[data-search-result="note|${noteId}|"]`).count(), 0,
         '新浏览器上下文没有该账号的缓存时不得显示旧结果')
-      assert.equal(report.searchRequests.length, emptyRequests, '空缓存查询不得请求服务器')
-      report.offlineEmptyCache = { query: terms.remote, message: emptyText.slice(0, 400) }
+      const sourceAtQuery = await emptyPage
+        .locator('[data-search-source]').getAttribute('data-search-source')
+      const netEvents = await emptyPage.evaluate(() => window.__qaNetEvents ?? [])
+      const extraRequests = report.searchRequests.slice(emptyRequests)
+      const emptyContextRequests = extraRequests.filter(
+        (request) => request.context === pageContextIds.get(emptyPage))
+      assert.equal(emptyContextRequests.length, 0,
+        `空缓存查询不得请求服务器：source=${sourceAtQuery} events=${JSON.stringify(netEvents)} `
+        + `requests=${JSON.stringify(extraRequests)}`)
+      report.offlineEmptyCache = {
+        query: terms.remote,
+        message: emptyText.slice(0, 400),
+        sourceAtQuery,
+        netEvents,
+        extraRequests,
+      }
     } finally {
       await emptyPage.context().close()
     }
