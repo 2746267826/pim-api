@@ -467,7 +467,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             else
                 throw new DomainException(40901, "候选兼容材料缺少原始文件，双方原包仍保留");
             manifestFiles.Add(new(path, source.File.Kind, source.File.Sha256, source.File.SizeBytes,
-                source.File.BlockId, source.File.RecordingId, source.File.Segment, source.File.ChunkIndex,
+                blockId, source.File.RecordingId, source.File.Segment, source.File.ChunkIndex,
                 source.File.Samples, null, source.File, source.Index, sourceVersionId));
         }
         // Recordings are not editable blocks. The current version stays the audio authority.
@@ -510,36 +510,62 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         }, Json);
         var request = new BeginNoteMaterialUploadRequest(newVersionId, candidateEntry.NoteId,
             currentVersionId.Value, inputJson, manifestJson, true);
+        // The merged manifest and note must agree before any part is written. In
+        // particular, a relabelled photo/ink block has to carry the merged block id,
+        // not the id of the source version it was copied from.
+        var mergedFiles = NoteMaterialManifestValidator.Validate(request, ReadLimits);
         var fingerprint = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(request, Json));
-        Directory.CreateDirectory(VersionFolder(userId, newVersionId));
-        for (var index = 0; index < manifestFiles.Count; index++)
+        try
         {
-            var file = manifestFiles[index];
-            for (var part = 0; part < PartCount(file.SizeBytes); part++)
+            Directory.CreateDirectory(VersionFolder(userId, newVersionId));
+            for (var index = 0; index < manifestFiles.Count; index++)
             {
-                ct.ThrowIfCancellationRequested();
-                var length = PartLength(file.SizeBytes, part);
-                await using var content = file.Generated is { } generated
-                    ? new MemoryStream(generated,
-                        checked((int)((long)part * NoteMaterialUploadOptions.PartSizeBytes)),
-                        checked((int)length), writable: false)
-                    : await OpenMergeSourcePartAsync(userId, file, part, length, ct);
-                var hash = await HashAsync(content, ct);
-                content.Position = 0;
-                await _binaries.PutAsync(userId, ManagedBinaryStore.NoteParts, newVersionId, content,
-                    length, ct, PartKey(index, part), hash);
+                var file = manifestFiles[index];
+                for (var part = 0; part < PartCount(file.SizeBytes); part++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var length = PartLength(file.SizeBytes, part);
+                    await using var content = file.Generated is { } generated
+                        ? new MemoryStream(generated,
+                            checked((int)((long)part * NoteMaterialUploadOptions.PartSizeBytes)),
+                            checked((int)length), writable: false)
+                        : await OpenMergeSourcePartAsync(userId, file, part, length, ct);
+                    var hash = await HashAsync(content, ct);
+                    content.Position = 0;
+                    await _binaries.PutAsync(userId, ManagedBinaryStore.NoteParts, newVersionId, content,
+                        length, ct, PartKey(index, part), hash);
+                }
             }
+            await WriteAsync(Path.Combine(VersionFolder(userId, newVersionId), "request.json"), request, ct);
+            for (var index = 0; index < mergedFiles.Count; index++)
+                await VerifyFileAsync(userId, newVersionId, index, mergedFiles[index], ct);
+            var metadata = ReadMetadata(inputJson);
+            var entry = new StoredVersion(candidateEntry.NoteId, currentVersionId.Value,
+                fingerprint, reserved, now, now.AddHours(_options.UploadExpiryHours), "Uploaded",
+                ContentSavedAtMillis: candidateEntry.ContentSavedAtMillis,
+                ContentFingerprint: metadata.ContentFingerprint,
+                ContentClockResolved: true,
+                NoteCreatedAtMillis: currentEntry.NoteCreatedAtMillis ??
+                    metadata.CreatedAt.ToUnixTimeMilliseconds());
+            return (newVersionId, entry);
         }
-        await WriteAsync(Path.Combine(VersionFolder(userId, newVersionId), "request.json"), request, ct);
-        var metadata = ReadMetadata(inputJson);
-        var entry = new StoredVersion(candidateEntry.NoteId, currentVersionId.Value,
-            fingerprint, reserved, now, now.AddHours(_options.UploadExpiryHours), "Uploaded",
-            ContentSavedAtMillis: candidateEntry.ContentSavedAtMillis,
-            ContentFingerprint: metadata.ContentFingerprint,
-            ContentClockResolved: true,
-            NoteCreatedAtMillis: currentEntry.NoteCreatedAtMillis ??
-                metadata.CreatedAt.ToUnixTimeMilliseconds());
-        return (newVersionId, entry);
+        catch
+        {
+            await DeleteUnpublishedMergeAsync(userId, newVersionId);
+            throw;
+        }
+    }
+
+    private async Task DeleteUnpublishedMergeAsync(Guid userId, Guid versionId)
+    {
+        try { DeleteFolder(VersionFolder(userId, versionId)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        try
+        {
+            await _binaries.DeleteCollectionAsync(userId, ManagedBinaryStore.NoteParts,
+                versionId, CancellationToken.None);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
     private static bool TryFindMaterialFile(string path, string? sha,
@@ -1077,6 +1103,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
         var entry = Find(ledger, versionId);
+        RequireActive(ledger, entry.NoteId, "确认冲突候选");
         if (entry.Phase != "Conflict" || !entry.HasConflict)
             throw Conflict("该材料不是待确认候选，请刷新后重试；所有材料仍保留");
         var current = Current(ledger, entry.NoteId);
@@ -1090,14 +1117,25 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var currentEntry = Find(ledger, current.Value);
         var merged = await TryCreateCompatibleMergeAsync(userId, ledger, versionId,
             currentEntry, entry, expectedCurrentVersionId, ct);
-        if (merged is { } created)
+        try
         {
-            ledger.Versions[Key(created.VersionId)] = created.Entry;
-            ledger.Heads[Key(entry.NoteId)] = created.VersionId;
+            if (merged is { } created)
+            {
+                ledger.Versions[Key(created.VersionId)] = created.Entry;
+                ledger.Heads[Key(entry.NoteId)] = created.VersionId;
+            }
+            entry = entry with { Phase = "Uploaded", HasConflict = false };
+            ledger.Versions[Key(versionId)] = entry;
+            await SaveLedgerAsync(userId, ledger, ct);
         }
-        entry = entry with { Phase = "Uploaded", HasConflict = false };
-        ledger.Versions[Key(versionId)] = entry;
-        await SaveLedgerAsync(userId, ledger, ct);
+        catch
+        {
+            // The ledger write is the single publication point. If it fails, the
+            // merged package must not remain as an orphaned current-version candidate.
+            if (merged is { } created)
+                await DeleteUnpublishedMergeAsync(userId, created.VersionId);
+            throw;
+        }
         return await DescribeAsync(userId, versionId, entry, ledger, files, ct);
     }
 

@@ -38,6 +38,7 @@ on:
           - mixed
           - a05-unsafe
           - a05-only-unsafe
+          - setup-parse-leak
 
 permissions:
   contents: read
@@ -535,54 +536,23 @@ jobs:
             "$RUNNER_TEMP/note-v1-ledger-process.json" \
             "$RUNNER_TEMP/seed-manifest.json"
 
-      - name: 校验初始化绑定失败未记录解析细节
+      - name: 初始化日志路径与服务门禁
+        id: setup-log-gate
         if: always()
+        env:
+          FORCE_SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_scan_mode || 'none' }}
         run: |
+          echo "safe=false" >> "$GITHUB_OUTPUT"
           set -euo pipefail
-          [ -f "$RUNNER_TEMP/api.log" ] || { echo "::error::缺少 API 日志"; exit 1; }
-          python3 - "$RUNNER_TEMP/api.log" <<'PY'
-          import json
-          import re
-          import sys
-
-          parse_detail = re.compile(
-              r"Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine")
-          fixture_credential = re.compile(r"fixture-(token|password)-not-issued")
-
-          with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
-              for number, line in enumerate(handle, 1):
-                  if fixture_credential.search(line):
-                      print(f"::error::夹具凭据进入 API 日志（行 {number}）")
-                      sys.exit(1)
-                  request_path = None
-                  try:
-                      record = json.loads(line)
-                  except json.JSONDecodeError:
-                      # 非 JSONL 行无法证明与初始化无关，按失败关闭检查。
-                      pass
-                  else:
-                      if isinstance(record, dict):
-                          request_path = record.get("RequestPath")
-                      # 初始化绑定失败的解析细节只会随 /api/setup 请求进入日志。
-                      # 其他端点的合法诊断（如搜索源 JsonException）不能误判为本门禁失败。
-                      if isinstance(request_path, str) and request_path:
-                          if not request_path.startswith("/api/setup"):
-                              continue
-                  if parse_detail.search(line):
-                      scope = "setup" if isinstance(request_path, str) and request_path.startswith(
-                          "/api/setup") else "unknown"
-                      print(f"::error::初始化绑定解析细节进入 API 日志（行 {number}，请求范围 {scope}）")
-                      sys.exit(1)
-          PY
-          for LOG in "$RUNNER_TEMP/acceptance.log" \
-            "$RUNNER_TEMP/ops-logs-evidence.json"; do
-            [ -f "$LOG" ] || continue
-            if grep -aqE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-(token|password)-not-issued' "$LOG"; then
-              echo "::error::初始化绑定失败细节或夹具凭据进入了日志工件: $LOG"
-              exit 1
-            fi
-          done
-          echo "✅ 初始化绑定失败未在日志工件留下解析细节或夹具凭据"
+          if [ "$FORCE_SCAN_MODE" = "setup-parse-leak" ]; then
+            printf '%s\n' '{"@t":"2026-12-03T00:00:00Z","@l":"Warning","@m":"Failed to read parameter","RequestPath":"/API/SETUP/INITIALIZE"}' \
+              >> "$RUNNER_TEMP/api.log"
+          fi
+          python3 scripts/ci/setup_log_gate.py \
+            "$RUNNER_TEMP/api.log" \
+            "$RUNNER_TEMP/acceptance.log" \
+            "$RUNNER_TEMP/ops-logs-evidence.json"
+          echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传前脱敏与逐值检查
         id: scan
@@ -617,7 +587,7 @@ jobs:
           echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传日志
-        if: always() && steps.scan.outputs.safe == 'true' && steps.artifact-secret-scan.outcome == 'success'
+        if: always() && steps.scan.outputs.safe == 'true' && steps.setup-log-gate.outputs.safe == 'true' && steps.setup-log-gate.outcome == 'success' && steps.artifact-secret-scan.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: acceptance-${{ github.run_id }}
@@ -919,21 +889,24 @@ jobs:
           sleep 2
           pkill -9 -f 'Pim.Api' 2>/dev/null || true
 
-      - name: 校验初始化关闭路径未记录解析细节或夹具凭据
+      - name: 初始化日志路径与服务门禁
+        id: setup-log-gate
         if: always()
+        env:
+          FORCE_SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_scan_mode || 'none' }}
         run: |
+          echo "safe=false" >> "$GITHUB_OUTPUT"
           set -euo pipefail
-          for LOG in "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
+          if [ "$FORCE_SCAN_MODE" = "setup-parse-leak" ]; then
+            printf '%s\n' '{"@t":"2026-12-03T00:00:00Z","@l":"Warning","@m":"Failed to read parameter","RequestPath":"/API/SETUP/INITIALIZE"}' \
+              >> "$RUNNER_TEMP/api-a.log"
+          fi
+          python3 scripts/ci/setup_log_gate.py \
+            "$RUNNER_TEMP/api-a.log" "$RUNNER_TEMP/api-b.log" \
             "$RUNNER_TEMP/first-admin-acceptance.log" \
             "$RUNNER_TEMP/api-rate-a.log" "$RUNNER_TEMP/api-rate-b.log" \
-            "$RUNNER_TEMP/rate-limit-acceptance.log"; do
-            [ -f "$LOG" ] || continue
-            if grep -aqE 'Bad HTTP request|请求参数格式无效|Failed to read parameter|LineNumber|BytePositionInLine|fixture-(token|password)-not-issued' "$LOG"; then
-              echo "::error::初始化关闭路径的解析细节或夹具凭据进入了日志工件: $LOG"
-              exit 1
-            fi
-          done
-          echo "✅ 初始化关闭路径未在日志工件留下解析细节或夹具凭据"
+            "$RUNNER_TEMP/rate-limit-acceptance.log"
+          echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传前脱敏与逐值检查
         id: scan
@@ -968,7 +941,7 @@ jobs:
           echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传真实双进程证据
-        if: always() && steps.scan.outputs.safe == 'true'
+        if: always() && steps.scan.outputs.safe == 'true' && steps.setup-log-gate.outputs.safe == 'true' && steps.setup-log-gate.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: first-admin-real-db-${{ github.run_id }}
@@ -1278,6 +1251,21 @@ jobs:
           sleep 2
           echo "已停止"
 
+      - name: 初始化日志路径与服务门禁
+        id: setup-log-gate
+        if: always()
+        env:
+          FORCE_SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_scan_mode || 'none' }}
+        run: |
+          echo "safe=false" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ "$FORCE_SCAN_MODE" = "setup-parse-leak" ]; then
+            printf '%s\n' '{"@t":"2026-12-03T00:00:00Z","@l":"Warning","@m":"Failed to read parameter","RequestPath":"/API/SETUP/INITIALIZE"}' \
+              >> "$RUNNER_TEMP/api.log"
+          fi
+          python3 scripts/ci/setup_log_gate.py "$RUNNER_TEMP/api.log"
+          echo "safe=true" >> "$GITHUB_OUTPUT"
+
       # 浏览器工件同样扫描：report.json、notes.json 以及实际会打包的全部文本目录。
       # 命中只报相对文件名与字段名，命中时本步失败以阻止上传。
       - name: 浏览器工件凭据扫描
@@ -1431,7 +1419,7 @@ jobs:
           echo "safe=true" >> "$GITHUB_OUTPUT"
 
       - name: 上传日志
-        if: always() && steps.scan.outputs.safe == 'true' && steps.a05scan.outputs.safe == 'true' && steps.browser-artifact-secret-scan.outcome == 'success'
+        if: always() && steps.scan.outputs.safe == 'true' && steps.setup-log-gate.outputs.safe == 'true' && steps.setup-log-gate.outcome == 'success' && steps.a05scan.outputs.safe == 'true' && steps.browser-artifact-secret-scan.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: web-acceptance-${{ github.run_id }}

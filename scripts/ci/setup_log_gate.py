@@ -14,6 +14,8 @@ only.  Raw log records, request paths, and credentials are never echoed.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import re
 import sys
@@ -32,6 +34,7 @@ FIXTURE_CREDENTIAL = re.compile(
 
 @dataclass(frozen=True)
 class Violation:
+    source: str
     line: int
     classification: str
     reason: str
@@ -71,45 +74,50 @@ def evaluate_line(
     line: str,
     number: int,
     classifier=classify_path,
+    source: str = "stdin",
 ) -> list[Violation]:
     if not line.strip():
         return []
     if FIXTURE_CREDENTIAL.search(line):
-        return [Violation(number, "credential", "夹具凭据进入日志")]
+        return [Violation(source, number, "credential", "夹具凭据进入日志")]
 
     try:
         record = json.loads(line)
     except json.JSONDecodeError:
         if PARSE_DETAIL.search(line):
-            return [Violation(number, "unclassified", "解析失败日志无法分类")]
+            return [Violation(source, number, "unclassified", "解析失败日志无法分类")]
         return []
 
     if not isinstance(record, dict):
-        return [Violation(number, "unclassified", "日志记录不是 JSON 对象")]
+        return [Violation(source, number, "unclassified", "日志记录不是 JSON 对象")]
 
     if "RequestPath" not in record:
         if PARSE_DETAIL.search(line):
-            return [Violation(number, "unclassified", "解析失败日志缺少请求路径")]
+            return [Violation(source, number, "unclassified", "解析失败日志缺少请求路径")]
         return []
 
     request_path = record.get("RequestPath")
     classification = classifier(request_path)
     if classification in {"unknown", "ambiguous"}:
-        return [Violation(number, classification, "未知服务或歧义请求路径")]
+        return [Violation(source, number, classification, "未知服务或歧义请求路径")]
     if classification == "setup-initialize" and PARSE_DETAIL.search(line):
-        return [Violation(number, classification, "初始化解析细节进入日志")]
+        return [Violation(source, number, classification, "初始化解析细节进入日志")]
     return []
 
 
-def evaluate_lines(lines: list[str], classifier=classify_path) -> list[Violation]:
+def evaluate_lines(
+    lines: list[str],
+    classifier=classify_path,
+    source: str = "stdin",
+) -> list[Violation]:
     violations: list[Violation] = []
     for number, line in enumerate(lines, 1):
-        violations.extend(evaluate_line(line, number, classifier))
+        violations.extend(evaluate_line(line, number, classifier, source))
     return violations
 
 
-def read_lines(paths: list[str]) -> tuple[list[str], list[str]]:
-    lines: list[str] = []
+def evaluate_files(paths: list[str]) -> tuple[list[Violation], list[str]]:
+    violations: list[Violation] = []
     errors: list[str] = []
     for raw in paths:
         path = Path(raw)
@@ -117,10 +125,11 @@ def read_lines(paths: list[str]) -> tuple[list[str], list[str]]:
             errors.append(f"缺少日志文件：{path.name}")
             continue
         try:
-            lines.extend(path.read_text(encoding="utf-8", errors="replace").splitlines())
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            violations.extend(evaluate_lines(lines, source=path.name))
         except OSError:
             errors.append(f"日志文件不可读：{path.name}")
-    return lines, errors
+    return violations, errors
 
 
 def report(violations: list[Violation], errors: list[str]) -> int:
@@ -129,7 +138,8 @@ def report(violations: list[Violation], errors: list[str]) -> int:
     for violation in violations[:20]:
         print(
             "::error::初始化日志门禁失败："
-            f"行 {violation.line}，分类 {violation.classification}，"
+            f"{violation.source} 行 {violation.line}，"
+            f"分类 {violation.classification}，"
             f"{violation.reason}"
         )
     if len(violations) > 20:
@@ -182,7 +192,9 @@ def self_test() -> int:
 
     # A weakened mode that allows setup parse details must be rejected before it
     # can ever be used as an upload condition.
-    if main(["--simulate-regression", "allow-setup-parse-detail", "-"]) == 0:
+    with contextlib.redirect_stdout(io.StringIO()):
+        regression_rc = main(["--simulate-regression", "allow-setup-parse-detail", "-"])
+    if regression_rc == 0:
         failures.append("放宽解析失败后专用门禁仍返回成功")
 
     if failures:
@@ -206,8 +218,8 @@ def main(argv: list[str]) -> int:
     if not args:
         print(__doc__.strip())
         return 2
-    lines, errors = read_lines(args)
-    return report(evaluate_lines(lines), errors)
+    violations, errors = evaluate_files(args)
+    return report(violations, errors)
 
 
 if __name__ == "__main__":

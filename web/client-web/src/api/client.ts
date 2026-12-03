@@ -12,6 +12,8 @@ import { detectHostChannel } from '@/lib/host-channel'
 import { getHostSession } from '@/lib/host-session'
 import { STORAGE_KEYS, getString, remove, setString } from '@/lib/storage'
 import {
+  captureClientDiagnosticScope,
+  normalizeClientDiagnosticCode,
   recordClientDiagnosticFailure,
   recordClientDiagnosticSuccess,
   type ClientDiagnosticKind,
@@ -394,10 +396,21 @@ async function apiFetchInner<T>(
 
   if (body != null && typeof body === 'object' && 'code' in (body as Record<string, unknown>)) {
     const envelope = body as ApiResponse<unknown>
-    if (envelope.code !== 0) {
+    const code = normalizeClientDiagnosticCode(envelope.code)
+    if (code === null) {
+      throw new ApiError(
+        withWait('响应业务码格式无效'),
+        -1,
+        res.status,
+        retryAfterMs,
+        gatewayName,
+        correlationId,
+      )
+    }
+    if (code !== 0) {
       throw new ApiError(
         withWait(envelope.message || `请求失败（HTTP ${res.status}）`),
-        envelope.code,
+        code,
         res.status,
         retryAfterMs,
         gatewayName,
@@ -460,6 +473,7 @@ export async function apiFetch<T>(
   init: RawInit = {},
   opts: FetchOptions = {},
 ): Promise<T> {
+  const diagnosticScope = captureClientDiagnosticScope()
   const method = init.method ?? (init.body !== undefined ? 'POST' : 'GET')
   // Binary part uploads can legitimately take longer than a JSON request.
   const timeoutMs = opts.timeoutMs ?? (init.bodyKind === 'binary'
@@ -481,7 +495,7 @@ export async function apiFetch<T>(
       signal: merged.signal,
       correlationSink: (id) => { responseCorrelationId = id },
     })
-    recordClientDiagnosticSuccess(method, path, responseCorrelationId)
+    recordClientDiagnosticSuccess(method, path, responseCorrelationId, diagnosticScope)
     return result
   } catch (error) {
     if (timedOut && !opts.signal?.aborted) {
@@ -489,7 +503,7 @@ export async function apiFetch<T>(
         method,
         path,
         kind: 'timeout',
-      })
+      }, diagnosticScope)
       throw new ApiError(
         `请求超时：超过 ${Math.round(timeoutMs / 1000)} 秒未收到服务器响应`,
         -1,
@@ -509,7 +523,7 @@ export async function apiFetch<T>(
       status: apiError?.status ?? null,
       code: apiError?.code ?? null,
       correlationId: apiError?.correlationId ?? null,
-    })
+    }, diagnosticScope)
     if (apiError?.correlationId) throw apiError
     if (apiError) {
       throw new ApiError(

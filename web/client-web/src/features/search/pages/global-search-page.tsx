@@ -208,8 +208,10 @@ interface MergedSearchGroups {
 
 interface RetryPageEntry {
   group: SearchGroup
-  /** The result-set revision the retry was issued against; null for the first page. */
+  /** The revision returned by the retry, or the quoted revision when the server omits it. */
   revision: string | null
+  /** The revision sent with the retry request; null when the failed page had none. */
+  quotedRevision: string | null
 }
 
 function itemIdentity(item: SearchResult): string {
@@ -262,7 +264,11 @@ function mergePages(
       const override = overrides.get(`${pageGroup.domain}:${page.page}`)
       // A retry is only valid for the revision it quoted. Once polling advances the
       // result-set revision, the late retry page must not overwrite the new result.
-      const group = override && override.revision === (page.resultSetRevision ?? null)
+      const pageRevision = page.resultSetRevision ?? null
+      const group = override && (
+        pageRevision === null ||
+        override.revision === pageRevision ||
+        override.quotedRevision === pageRevision)
         ? override.group
         : pageGroup
       let merged = groups.get(group.domain)
@@ -570,6 +576,7 @@ export function GlobalSearchPage() {
     code: string | null
     status: number | null
     correlationId: string | null
+    revision: string | null
   } | null>(null)
   const [snapshotReloading, setSnapshotReloading] = useState(false)
   const snapshotReloadingRef = useRef(false)
@@ -641,10 +648,14 @@ export function GlobalSearchPage() {
   const offlineMode = offline || Boolean(offlineMeta)
   const latestResultRevision = pages.reduce<string | null>((current, page) =>
     page.resultSetRevision ?? current, null)
+  const latestResultRevisionRef = useRef<string | null>(null)
+  latestResultRevisionRef.current = latestResultRevision
   const activeRetryPages = useMemo(() => {
     if (!latestResultRevision) return retryPages
     return Object.fromEntries(Object.entries(retryPages).filter(([, entry]) =>
-      entry.revision === latestResultRevision))
+      entry.revision === null
+        ? entry.quotedRevision === latestResultRevision
+        : entry.revision === latestResultRevision))
   }, [latestResultRevision, retryPages])
   const merged = mergePages(pages, new Map(Object.entries(activeRetryPages)))
   const groups = merged.groups
@@ -753,10 +764,10 @@ export function GlobalSearchPage() {
     retryAbort.current = controller
     setRetryDomain(domain)
     setRetryError(null)
+    const retryRevision = revisionBeforePage(pages, retryPage)
     try {
       // Re-query the exact failed page against the same result-set revision as the
       // pages before it. A changed revision is a conflict, not a fresh result.
-      const retryRevision = revisionBeforePage(pages, retryPage)
       const result = await searchApi.query({
         ...searchParams,
         page: retryPage,
@@ -767,11 +778,13 @@ export function GlobalSearchPage() {
       if (!group) throw new Error('重试响应缺少对应领域结果')
       if (group.failure) {
         if (group.failure.code === '40901') {
+          if (latestResultRevisionRef.current !== retryRevision) return
           setManualSnapshotConflict({
             message: group.failure.message,
             code: group.failure.code,
             status: null,
             correlationId: group.failure.correlationId,
+            revision: retryRevision,
           })
           return
         }
@@ -792,15 +805,20 @@ export function GlobalSearchPage() {
       const cachedPage = cached?.pages.find((loaded) => loaded.page === retryPage)
       // A new polling page may have landed while this retry was in flight. The late
       // retry belongs to the old revision and must not be written into the live result.
-      if (cachedPage && (cachedPage.resultSetRevision ?? null) !==
-          (result.resultSetRevision ?? retryRevision ?? null)) return
+      const expectedRevision = result.resultSetRevision ?? retryRevision ?? null
+      const liveRevision = latestResultRevisionRef.current
+      if (liveRevision !== null && expectedRevision !== liveRevision) return
+      const cachedRevision = cachedPage?.resultSetRevision ?? null
+      if (cachedRevision !== null && expectedRevision !== null &&
+          cachedRevision !== expectedRevision) return
       const mergedRetryGroups = mergeRetryPageGroups(cachedPage?.groups ?? [], result.groups)
       setRetryPages((current) => {
         const next = { ...current }
         for (const mergedGroup of mergedRetryGroups) {
           next[`${mergedGroup.domain}:${retryPage}`] = {
             group: mergedGroup,
-            revision: result.resultSetRevision ?? retryRevision ?? null,
+            revision: expectedRevision,
+            quotedRevision: retryRevision,
           }
         }
         return next
@@ -832,8 +850,8 @@ export function GlobalSearchPage() {
             pages: pagesWithTotals.map((loaded) => ({
               ...loaded,
               totalPages,
-              ...(result.resultSetRevision
-                ? { resultSetRevision: result.resultSetRevision }
+              ...(expectedRevision
+                ? { resultSetRevision: expectedRevision }
                 : {}),
             })),
           }
@@ -843,7 +861,8 @@ export function GlobalSearchPage() {
       if (controller.signal.aborted || generation !== retryGeneration.current) return
       const detail = errorDetails(error)
       if (error instanceof ApiError && (error.status === 409 || error.code === 40901)) {
-        setManualSnapshotConflict(detail)
+        if (latestResultRevisionRef.current !== retryRevision) return
+        setManualSnapshotConflict({ ...detail, revision: retryRevision })
         return
       }
       setRetryError({
@@ -915,7 +934,11 @@ export function GlobalSearchPage() {
     (search.error.status === 409 || search.error.code === 40901)
       ? errorDetails(search.error)
       : null
-  const visibleSnapshotConflict = snapshotConflict ?? manualSnapshotConflict
+  const manualConflict = manualSnapshotConflict &&
+    manualSnapshotConflict.revision === latestResultRevision
+    ? manualSnapshotConflict
+    : null
+  const visibleSnapshotConflict = snapshotConflict ?? manualConflict
   const loadedCount = groups.reduce((sum, group) => sum + group.items.length, 0)
   const scrollWindow = useMemo<SearchWindowIdentity>(() => ({
     ownerId: identity.ownerId,

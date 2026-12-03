@@ -71,35 +71,65 @@ export function clientDiagnosticScope(): string {
   return `${binding}|${owner}`
 }
 
-export function clientDiagnosticStorageKey(): string {
-  return `${STORAGE_KEYS.clientDiagnosticLog}.${encodeURIComponent(clientDiagnosticScope())}`
+/**
+ * Fix the account and server binding at request start. A request that settles after
+ * the user switches either one must still write to the scope that issued it.
+ */
+export function captureClientDiagnosticScope(): string {
+  return clientDiagnosticScope()
 }
 
-function readAll(): ClientDiagnosticRecord[] {
-  const raw = getString(clientDiagnosticStorageKey())
+export function clientDiagnosticStorageKey(scope = clientDiagnosticScope()): string {
+  return `${STORAGE_KEYS.clientDiagnosticLog}.${encodeURIComponent(scope)}`
+}
+
+const MIN_BUSINESS_CODE = 0
+const MAX_BUSINESS_CODE = 999_999
+
+/** Persist only a server business code, never an arbitrary JSON runtime value. */
+export function normalizeClientDiagnosticCode(value: unknown): number | null {
+  return typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= MIN_BUSINESS_CODE &&
+    value <= MAX_BUSINESS_CODE
+    ? value
+    : null
+}
+
+function normalizeAttempts(attempts: readonly ClientDiagnosticAttempt[]): ClientDiagnosticAttempt[] {
+  return attempts.map((attempt) => ({
+    ...attempt,
+    code: normalizeClientDiagnosticCode(attempt.code),
+  }))
+}
+
+function readAll(scope: string): ClientDiagnosticRecord[] {
+  const raw = getString(clientDiagnosticStorageKey(scope))
   if (!raw) return []
   try {
     const parsed = JSON.parse(raw) as unknown
     if (!Array.isArray(parsed)) return []
-    return parsed.filter((item): item is ClientDiagnosticRecord => {
-      if (!item || typeof item !== 'object') return false
-      const record = item as Partial<ClientDiagnosticRecord>
-      return typeof record.id === 'string' &&
-        typeof record.createdAt === 'string' &&
-        typeof record.updatedAt === 'string' &&
-        typeof record.method === 'string' &&
-        typeof record.path === 'string' &&
-        (record.requestKey === undefined || typeof record.requestKey === 'string') &&
-        Array.isArray(record.attempts)
-    })
+    return parsed
+      .filter((item): item is ClientDiagnosticRecord => {
+        if (!item || typeof item !== 'object') return false
+        const record = item as Partial<ClientDiagnosticRecord>
+        return typeof record.id === 'string' &&
+          typeof record.createdAt === 'string' &&
+          typeof record.updatedAt === 'string' &&
+          typeof record.method === 'string' &&
+          typeof record.path === 'string' &&
+          (record.requestKey === undefined || typeof record.requestKey === 'string') &&
+          Array.isArray(record.attempts)
+      })
+      .map((record) => ({ ...record, attempts: normalizeAttempts(record.attempts) }))
   } catch {
     return []
   }
 }
 
-function writeAll(records: readonly ClientDiagnosticRecord[]): void {
+function writeAll(scope: string, records: readonly ClientDiagnosticRecord[]): void {
   try {
-    setString(clientDiagnosticStorageKey(), JSON.stringify(records.slice(0, MAX_RECORDS)))
+    setString(clientDiagnosticStorageKey(scope), JSON.stringify(records.slice(0, MAX_RECORDS)))
   } catch {
     // Diagnostics must never break the actual request path.
   }
@@ -138,13 +168,13 @@ export function recordClientDiagnosticFailure(input: {
   status?: number | null
   code?: number | null
   correlationId?: string | null
-}): string {
+}, scope = captureClientDiagnosticScope()): string {
   const now = new Date()
   const at = now.toISOString()
   const method = input.method.toUpperCase()
   const path = normalizePath(input.path)
   const key = requestKey(input.path)
-  const records = readAll()
+  const records = readAll(scope)
   const serverCorrelationId = input.correlationId?.trim() || ''
   const id = serverCorrelationId || localId()
   const existingIndex = records.findIndex((record) =>
@@ -168,14 +198,14 @@ export function recordClientDiagnosticFailure(input: {
     outcome: 'failed',
     kind: input.kind,
     status: input.status ?? null,
-    code: input.code ?? null,
+    code: normalizeClientDiagnosticCode(input.code),
   }
   if (recentIndex >= 0) {
     const record = records[recentIndex]!
     record.updatedAt = at
     record.attempts = appendAttempt(record.attempts, attempt)
     records[recentIndex] = record
-    writeAll(records)
+    writeAll(scope, records)
     return record.id
   }
   const record: ClientDiagnosticRecord = {
@@ -188,7 +218,7 @@ export function recordClientDiagnosticFailure(input: {
     attempts: [attempt],
     resolved: false,
   }
-  writeAll([record, ...records])
+  writeAll(scope, [record, ...records])
   return id
 }
 
@@ -206,11 +236,12 @@ export function recordClientDiagnosticSuccess(
   method: string,
   path: string,
   correlationId?: string | null,
+  scope = captureClientDiagnosticScope(),
 ): void {
   const normalizedMethod = method.toUpperCase()
   const key = requestKey(path)
   const now = Date.now()
-  const records = readAll()
+  const records = readAll(scope)
   const candidates = records
     .filter((record) =>
       !record.resolved &&
@@ -234,17 +265,17 @@ export function recordClientDiagnosticSuccess(
     status: null,
     code: null,
   })
-  writeAll(records)
+  writeAll(scope, records)
 }
 
-export function clearClientDiagnostics(): void {
-  remove(clientDiagnosticStorageKey())
+export function clearClientDiagnostics(scope = captureClientDiagnosticScope()): void {
+  remove(clientDiagnosticStorageKey(scope))
 }
 
-export function readClientDiagnostic(id: string): ClientDiagnosticRecord | null {
-  return readAll().find((record) => record.id === id) ?? null
+export function readClientDiagnostic(id: string, scope = captureClientDiagnosticScope()): ClientDiagnosticRecord | null {
+  return readAll(scope).find((record) => record.id === id) ?? null
 }
 
-export function listClientDiagnostics(): ClientDiagnosticRecord[] {
-  return readAll()
+export function listClientDiagnostics(scope = captureClientDiagnosticScope()): ClientDiagnosticRecord[] {
+  return readAll(scope)
 }

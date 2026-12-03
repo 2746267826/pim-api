@@ -32,6 +32,7 @@ describe('first-admin setup log gate', () => {
     expect(uploadBlocks).toHaveLength(3)
     for (const block of uploadBlocks) {
       expect(block).toContain("steps.setup-log-gate.outputs.safe == 'true'")
+      expect(block).toContain("steps.setup-log-gate.outcome == 'success'")
     }
     expect(workflow).toContain('- setup-parse-leak')
     expect(workflow).toContain('setup-parse-leak')
