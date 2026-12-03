@@ -1001,7 +1001,7 @@ async function verifyListRecovery(token, notes) {
     const [response] = await Promise.all([
       page.waitForResponse((candidate) => {
         const url = new URL(candidate.url())
-        return candidate.request().method() === 'GET' && url.pathname === '/api/v1/native-notes'
+        return candidate.request().method() === 'GET' && url.pathname === '/api/v1/native-notes/directory'
           && url.searchParams.get('cursor') === cursor
           && url.searchParams.get('sort') === 'recent_edited'
       }, { timeout: 25_000 }),
@@ -1134,7 +1134,7 @@ async function verifyListRecovery(token, notes) {
         page.waitForResponse((candidate) => {
           const url = new URL(candidate.url())
           return candidate.request().method() === 'GET'
-            && url.pathname === '/api/v1/native-notes'
+            && url.pathname === '/api/v1/native-notes/directory'
             && url.searchParams.get('cursor') === cursor
             && url.searchParams.get('sort') === 'recent_edited'
         }, { timeout: 25_000 }))
@@ -2294,7 +2294,8 @@ async function verifyCacheIsolation(token, yiToken) {
   let yiCacheKeys = []
   try {
     await switched.goto(`${base}/native-notes?note=${noteId}`, { waitUntil: 'domcontentloaded' })
-    await switched.getByLabel('笔记标题').waitFor({ state: 'visible', timeout: 25_000 })
+    await switched.getByRole('textbox', { name: '笔记标题', exact: true })
+      .waitFor({ state: 'visible', timeout: 25_000 })
     await switched.waitForFunction((id) => Object.entries(localStorage).some(([key, value]) =>
       key.startsWith('pim.nativeNoteSearchCache.v1') && value.includes(id)), noteId,
     { timeout: 25_000 })
@@ -3197,7 +3198,7 @@ async function verifyRecordingSummary(token) {
     const refreshed = page.waitForResponse((response) => {
       const url = new URL(response.url())
       return response.request().method() === 'GET'
-        && url.pathname === '/api/v1/native-notes'
+        && url.pathname === '/api/v1/native-notes/directory'
         && url.searchParams.get('sort') === 'recent_edited'
         && url.searchParams.get('offset') === '0'
         && url.searchParams.get('cursor') === null

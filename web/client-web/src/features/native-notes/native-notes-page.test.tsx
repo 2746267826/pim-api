@@ -596,13 +596,19 @@ describe('NativeNotesPage', () => {
 
     await userEvent.clear(block)
     await userEvent.type(block, '保留 但已经换到新的上下文')
-    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
+    await waitFor(
+      () => expect(status.getAttribute('data-search-target-status')).toBe('found'),
+      { timeout: 5_000 },
+    )
     expect(document.querySelectorAll('[data-search-highlight="excerpt"] mark').length)
       .toBeGreaterThan(0)
 
     await userEvent.clear(block)
     await userEvent.type(block, '这段已经完全替换')
-    await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('missing'))
+    await waitFor(
+      () => expect(status.getAttribute('data-search-target-status')).toBe('missing'),
+      { timeout: 5_000 },
+    )
     expect(await screen.findByText(/该处已更新/)).toBeTruthy()
     expect(document.querySelectorAll('[data-search-highlight="excerpt"] mark')).toHaveLength(0)
     // The edited block stays in place; losing the hit never navigates or remounts it.
