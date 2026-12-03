@@ -40,6 +40,13 @@ export interface SearchPageParam {
   revision: string | null
 }
 
+let nextSearchPageRequestId = 0
+
+function beginSearchPageRequest(): string {
+  nextSearchPageRequestId += 1
+  return `search-page-${nextSearchPageRequestId}`
+}
+
 function latestResultSetRevision(pages: readonly GlobalSearchResult[]): string | null {
   for (let index = pages.length - 1; index >= 0; index -= 1) {
     const revision = pages[index]?.resultSetRevision
@@ -94,11 +101,20 @@ export function useGlobalSearchWithSource(
     queryKey: searchKeys.global(identity.ownerId, identity.serverBinding, params, source),
     networkMode: source === 'cache' ? 'always' : 'online',
     queryFn: async ({ pageParam, signal }) => {
+      const clientPageRequestId = beginSearchPageRequest()
       const request = requestParams(pageParam, params)
-      if (source === 'cache') return buildLocalNoteSearch(identity, request)
+      if (source === 'cache') {
+        return {
+          ...await buildLocalNoteSearch(identity, request),
+          clientPageRequestId,
+        }
+      }
       try {
         const serverResult = await searchApi.query(request, { signal })
-        return mergePendingDraftsIntoServerResult(identity, request, serverResult)
+        return {
+          ...mergePendingDraftsIntoServerResult(identity, request, serverResult),
+          clientPageRequestId,
+        }
       } catch (error) {
         // A browser-level network failure means the server was never reached.
         // Return the scoped local view instead of pretending it is a cloud miss.
@@ -109,6 +125,7 @@ export function useGlobalSearchWithSource(
           const fallback = buildLocalNoteSearch(identity, request)
           return {
             ...fallback,
+            clientPageRequestId,
             localCache: fallback.localCache
               ? {
                 ...fallback.localCache,

@@ -57,6 +57,11 @@ export type GlobalSearchResult = Omit<
    * page-number-only protocol.
    */
   resultSetRevision?: string | null
+  /**
+   * Client-only request generation for this page fetch. It changes whenever the
+   * base query replaces the page from the server and is never sent to the API.
+   */
+  clientPageRequestId?: string
   /** Present when the page was produced from this device's offline note cache. */
   localCache?: {
     mode: 'offline'

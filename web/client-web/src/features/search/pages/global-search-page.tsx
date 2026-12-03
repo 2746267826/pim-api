@@ -212,6 +212,8 @@ interface RetryPageEntry {
   revision: string | null
   /** The revision sent with the retry request; null when the failed page had none. */
   quotedRevision: string | null
+  /** The client request generation of the base page this retry repaired. */
+  pageRequestId: string | null
 }
 
 function itemIdentity(item: SearchResult): string {
@@ -262,10 +264,14 @@ function mergePages(
   for (const page of pages) {
     for (const pageGroup of page.groups) {
       const override = overrides.get(`${pageGroup.domain}:${page.page}`)
-      // A retry is only valid for the revision it quoted. Once polling advances the
-      // result-set revision, the late retry page must not overwrite the new result.
+      // A retry is bound to both the base page request and the revision it quoted.
+      // The request identity distinguishes a newer revisionless polling failure
+      // from the older result page that the retry originally repaired.
       const pageRevision = page.resultSetRevision ?? null
-      const group = override && (
+      const samePageRequest = override !== undefined &&
+        override.pageRequestId !== null &&
+        override.pageRequestId === page.clientPageRequestId
+      const group = override && samePageRequest && (
         pageRevision === null ||
         override.revision === pageRevision ||
         override.quotedRevision === pageRevision)
@@ -577,6 +583,8 @@ export function GlobalSearchPage() {
     status: number | null
     correlationId: string | null
     revision: string | null
+    page: number
+    pageRequestId: string | null
   } | null>(null)
   const [snapshotReloading, setSnapshotReloading] = useState(false)
   const snapshotReloadingRef = useRef(false)
@@ -648,8 +656,6 @@ export function GlobalSearchPage() {
   const offlineMode = offline || Boolean(offlineMeta)
   const latestResultRevision = pages.reduce<string | null>((current, page) =>
     page.resultSetRevision ?? current, null)
-  const latestResultRevisionRef = useRef<string | null>(null)
-  latestResultRevisionRef.current = latestResultRevision
   const activeRetryPages = useMemo(() => {
     if (!latestResultRevision) return retryPages
     return Object.fromEntries(Object.entries(retryPages).filter(([, entry]) =>
@@ -765,6 +771,30 @@ export function GlobalSearchPage() {
     setRetryDomain(domain)
     setRetryError(null)
     const retryRevision = revisionBeforePage(pages, retryPage)
+    const retryPageRequestId = pages.find((loaded) => loaded.page === retryPage)
+      ?.clientPageRequestId ?? null
+    const retryQueryKey = searchKeys.global(
+      identity.ownerId,
+      identity.serverBinding,
+      searchParams,
+      searchSource,
+    )
+    const readLiveRetryState = () => {
+      const livePages = queryClient.getQueryData<InfiniteData<GlobalSearchResult>>(
+        retryQueryKey,
+      )?.pages ?? []
+      const livePage = livePages.find((loaded) => loaded.page === retryPage)
+      const liveRevision = livePages.reduce<string | null>((current, loaded) =>
+        loaded.resultSetRevision ?? current, null)
+      return {
+        page: livePage,
+        revision: liveRevision,
+        current: livePage !== undefined &&
+          liveRevision === retryRevision &&
+          (retryPageRequestId === null ||
+            livePage.clientPageRequestId === retryPageRequestId),
+      }
+    }
     try {
       // Re-query the exact failed page against the same result-set revision as the
       // pages before it. A changed revision is a conflict, not a fresh result.
@@ -778,13 +808,15 @@ export function GlobalSearchPage() {
       if (!group) throw new Error('重试响应缺少对应领域结果')
       if (group.failure) {
         if (group.failure.code === '40901') {
-          if (latestResultRevisionRef.current !== retryRevision) return
+          if (!readLiveRetryState().current) return
           setManualSnapshotConflict({
             message: group.failure.message,
             code: group.failure.code,
             status: null,
             correlationId: group.failure.correlationId,
             revision: retryRevision,
+            page: retryPage,
+            pageRequestId: retryPageRequestId,
           })
           return
         }
@@ -795,23 +827,16 @@ export function GlobalSearchPage() {
         return
       }
       setManualSnapshotConflict(null)
-      const queryKey = searchKeys.global(
-        identity.ownerId,
-        identity.serverBinding,
-        searchParams,
-        searchSource,
-      )
-      const cached = queryClient.getQueryData<InfiniteData<GlobalSearchResult>>(queryKey)
-      const cachedPage = cached?.pages.find((loaded) => loaded.page === retryPage)
       // A new polling page may have landed while this retry was in flight. The late
       // retry belongs to the old revision and must not be written into the live result.
       const expectedRevision = result.resultSetRevision ?? retryRevision ?? null
-      const liveRevision = latestResultRevisionRef.current
-      if (liveRevision !== null && expectedRevision !== liveRevision) return
-      const cachedRevision = cachedPage?.resultSetRevision ?? null
+      const live = readLiveRetryState()
+      if (!live.current) return
+      if (live.revision !== null && expectedRevision !== live.revision) return
+      const cachedRevision = live.page?.resultSetRevision ?? null
       if (cachedRevision !== null && expectedRevision !== null &&
           cachedRevision !== expectedRevision) return
-      const mergedRetryGroups = mergeRetryPageGroups(cachedPage?.groups ?? [], result.groups)
+      const mergedRetryGroups = mergeRetryPageGroups(live.page?.groups ?? [], result.groups)
       setRetryPages((current) => {
         const next = { ...current }
         for (const mergedGroup of mergedRetryGroups) {
@@ -819,6 +844,7 @@ export function GlobalSearchPage() {
             group: mergedGroup,
             revision: expectedRevision,
             quotedRevision: retryRevision,
+            pageRequestId: retryPageRequestId,
           }
         }
         return next
@@ -828,7 +854,7 @@ export function GlobalSearchPage() {
       // into the infinite cache so hasNextPage reflects the real result window.
       const pageSize = searchParams.pageSize ?? PAGE_SIZE
       queryClient.setQueryData<InfiniteData<GlobalSearchResult>>(
-        queryKey,
+        retryQueryKey,
         (current) => {
           if (!current) return current
           const pagesWithTotals = current.pages.map((loaded) => {
@@ -861,8 +887,13 @@ export function GlobalSearchPage() {
       if (controller.signal.aborted || generation !== retryGeneration.current) return
       const detail = errorDetails(error)
       if (error instanceof ApiError && (error.status === 409 || error.code === 40901)) {
-        if (latestResultRevisionRef.current !== retryRevision) return
-        setManualSnapshotConflict({ ...detail, revision: retryRevision })
+        if (!readLiveRetryState().current) return
+        setManualSnapshotConflict({
+          ...detail,
+          revision: retryRevision,
+          page: retryPage,
+          pageRequestId: retryPageRequestId,
+        })
         return
       }
       setRetryError({
@@ -934,10 +965,16 @@ export function GlobalSearchPage() {
     (search.error.status === 409 || search.error.code === 40901)
       ? errorDetails(search.error)
       : null
+  const manualConflictPage = manualSnapshotConflict
+    ? pages.find((loaded) => loaded.page === manualSnapshotConflict.page)
+    : undefined
   const manualConflict = manualSnapshotConflict &&
-    manualSnapshotConflict.revision === latestResultRevision
-    ? manualSnapshotConflict
-    : null
+    manualSnapshotConflict.revision === latestResultRevision &&
+    manualConflictPage !== undefined &&
+    (manualSnapshotConflict.pageRequestId === null ||
+      manualConflictPage.clientPageRequestId === manualSnapshotConflict.pageRequestId)
+      ? manualSnapshotConflict
+      : null
   const visibleSnapshotConflict = snapshotConflict ?? manualConflict
   const loadedCount = groups.reduce((sum, group) => sum + group.items.length, 0)
   const scrollWindow = useMemo<SearchWindowIdentity>(() => ({
