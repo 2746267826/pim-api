@@ -856,11 +856,19 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
         Assert.Equal("Conflict", conflict.Phase);
         Assert.Equal(current.Request.VersionId, conflict.CurrentVersionId);
+        var candidateBefore = await store.GetForMcpAsync(_user, candidate.Request.VersionId);
+        var currentBefore = await store.GetForMcpAsync(_user, current.Request.VersionId);
 
         await store.ResolveConflictAsync(_user, candidate.Request.VersionId,
             current.Request.VersionId);
 
         var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        var candidateAfter = await store.GetForMcpAsync(_user, candidate.Request.VersionId);
+        var currentAfter = await store.GetForMcpAsync(_user, current.Request.VersionId);
+        Assert.Equal(candidateBefore.InputJson, candidateAfter.InputJson);
+        Assert.Equal(currentBefore.InputJson, currentAfter.InputJson);
+        Assert.NotEqual(candidateBefore.InputJson, merged.InputJson);
+
         using var input = JsonDocument.Parse(merged.InputJson);
         var note = input.RootElement.GetProperty("note");
         var blocks = note.GetProperty("blocks").EnumerateArray().ToArray();
@@ -892,12 +900,11 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         using var noteOutput = new MemoryStream();
         await store.ReadFileAsync(_user, merged.Upload.VersionId, noteFile.Index, noteOutput);
         using var persisted = JsonDocument.Parse(noteOutput.ToArray());
-        Assert.Equal(mergedPhotoBlockId, persisted.RootElement.GetProperty("note")
-            .GetProperty("blocks").EnumerateArray()
+        Assert.Equal(mergedPhotoBlockId, persisted.RootElement.GetProperty("blocks")
+            .EnumerateArray()
             .Single(block => block.GetProperty("kind").GetString() == "photo")
             .GetProperty("id").GetString());
-        var persistedTexts = persisted.RootElement.GetProperty("note")
-            .GetProperty("blocks").EnumerateArray()
+        var persistedTexts = persisted.RootElement.GetProperty("blocks").EnumerateArray()
             .Where(block => block.GetProperty("kind").GetString() == "markdown")
             .Select(block => block.GetProperty("text").GetString())
             .ToArray();
