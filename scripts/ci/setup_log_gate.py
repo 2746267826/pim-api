@@ -4,9 +4,11 @@
 The API middleware treats only the exact ``POST /api/setup/initialize`` path as
 the setup initialization service, ignoring case and trailing slashes.  This gate
 uses the same rule.  A parse-failure line from that service must never reach an
-uploaded log artifact.  Lines that cannot be classified, point at an unknown
-service, or carry an ambiguous setup path also fail closed rather than being
-silently skipped by a prefix comparison.
+uploaded log artifact.  The known setup group also serves ``/api/setup/status``;
+ordinary lines from either endpoint are classified as setup, while any parse
+detail on a setup path still fails closed.  Lines carrying parse details that
+cannot be classified, point at an unknown service, or carry an ambiguous setup
+path also fail closed rather than being silently skipped by a prefix comparison.
 
 Violations are reported by file name, line number, and fixed classification
 only.  Raw log records, request paths, and credentials are never echoed.
@@ -53,6 +55,8 @@ def classify_path(value: object) -> str:
     folded = normalized.casefold()
     if folded == SETUP_INITIALIZE.casefold():
         return "setup-initialize"
+    if folded == "/api/setup/status" or folded.startswith("/api/setup/"):
+        return "setup"
     # The middleware does not handle any other /api/setup path.  Treating a
     # prefix match as setup (or as another service) hides exactly the mismatch
     # this gate exists to reject.
@@ -98,9 +102,11 @@ def evaluate_line(
 
     request_path = record.get("RequestPath")
     classification = classifier(request_path)
+    has_parse_detail = bool(PARSE_DETAIL.search(line))
     if classification in {"unknown", "ambiguous"}:
-        return [Violation(source, number, classification, "未知服务或歧义请求路径")]
-    if classification == "setup-initialize" and PARSE_DETAIL.search(line):
+        return [] if not has_parse_detail else [
+            Violation(source, number, classification, "未知服务或歧义请求路径")]
+    if classification in {"setup-initialize", "setup"} and has_parse_detail:
         return [Violation(source, number, classification, "初始化解析细节进入日志")]
     return []
 
@@ -161,7 +167,11 @@ def self_test() -> int:
         ("setup 大小写混写解析细节", [setup("Failed to read parameter", "/API/SETUP/INITIALIZE")], False),
         ("setup 尾斜杠解析细节", [setup("Bad HTTP request", "/api/setup/initialize/")], False),
         ("setup 小写解析细节", [setup("LineNumber 7", "/api/setup/initialize")], False),
+        ("setup 状态普通记录", [setup("ok", "/api/setup/status")], True),
+        ("setup 状态带解析细节", [setup("Bad HTTP request", "/api/setup/status")], False),
+        ("setup 同域未知路径普通记录", [setup("ok", "/api/setup/other")], True),
         ("setup 同域未知路径", [setup("Failed to read parameter", "/api/setup/other")], False),
+        ("setup 前缀伪装普通记录", [setup("ok", "/api/setup-other")], True),
         ("setup 前缀伪装", [setup("Failed to read parameter", "/api/setup-other")], False),
         ("缺少请求路径", [json.dumps({"@m": "Failed to read parameter"})], False),
         ("非 JSON 解析细节", ["Failed to read parameter at line 3"], False),
