@@ -875,8 +875,12 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal(mergedPhotoBlockId, photoEntry.GetProperty("blockId").GetString());
         Assert.Equal(PhotoPath(baseVersion), photoEntry.GetProperty("path").GetString());
 
-        Assert.Contains("当前正文", merged.InputJson);
-        Assert.Contains("候选新增内容", merged.InputJson);
+        var mergedTexts = blocks
+            .Where(block => block.GetProperty("kind").GetString() == "markdown")
+            .Select(block => block.GetProperty("text").GetString())
+            .ToArray();
+        Assert.Contains("当前正文", mergedTexts);
+        Assert.Contains("候选新增内容", mergedTexts);
         for (var index = 0; index < merged.Upload.Files.Count; index++)
         {
             using var output = new MemoryStream();
@@ -892,6 +896,13 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             .GetProperty("blocks").EnumerateArray()
             .Single(block => block.GetProperty("kind").GetString() == "photo")
             .GetProperty("id").GetString());
+        var persistedTexts = persisted.RootElement.GetProperty("note")
+            .GetProperty("blocks").EnumerateArray()
+            .Where(block => block.GetProperty("kind").GetString() == "markdown")
+            .Select(block => block.GetProperty("text").GetString())
+            .ToArray();
+        Assert.Contains("当前正文", persistedTexts);
+        Assert.Contains("候选新增内容", persistedTexts);
     }
 
     [Fact]
