@@ -179,6 +179,19 @@ const DIRECTORY_SCOPE_LABELS = {
 }
 const MAX_MATERIAL_FILES = 10_000
 let materialFileFetchAttempts = 0
+const SELF_TEST_EXPECTED_FAILURES = new Set([
+  '输出自检响应失败',
+  '输出自检解析失败',
+  '输出自检场景异常',
+])
+const SELF_TEST_REQUIRED_PASSES = new Set([
+  '输出自检 detail 未知键不回显',
+  '输出自检恶意 folderId 名称被拒绝',
+  '输出自检恶意 folderId 使用固定目录标签',
+  '输出自检合法 file.index 使用固定标签',
+  '输出自检非法 file.index 请求前失败关闭',
+  '输出自检检查名称为固定登记文本',
+])
 
 function boundedInteger(value) {
   return Number.isInteger(value) && value >= 0 && value <= 1_000_000_000
@@ -300,7 +313,7 @@ function safeError(response) {
   return { status: response?.status, code }
 }
 
-function resultPayload(errorText) {
+function resultPayload(errorText, selfTest = null) {
   const passed = checks.filter((item) => item.ok).length
   const failed = checks.length - passed
   return {
@@ -315,14 +328,15 @@ function resultPayload(errorText) {
     total: checks.length,
     error: errorText,
     checks,
+    ...(selfTest ? { selfTest } : {}),
   }
 }
 
-function writeResultFile(errorText) {
+function writeResultFile(errorText, selfTest = null) {
   mkdirSync(ARTIFACT, { recursive: true })
   writeFileSync(
     path.join(ARTIFACT, 'result.json'),
-    JSON.stringify(resultPayload(errorText), null, 2))
+    JSON.stringify(resultPayload(errorText, selfTest), null, 2))
 }
 
 function auditCheckNameLiterals() {
@@ -354,6 +368,40 @@ function auditCheckNameLiterals() {
     if (!CHECK_NAMES.has(value)) return { ok: false, seen }
   }
   return { ok: seen > 0, seen }
+}
+
+function evaluateSelfTest(audit) {
+  const passed = checks.filter((item) => item.ok).length
+  const failed = checks.length - passed
+  const failedNames = new Set(checks.filter((item) => !item.ok).map((item) => item.name))
+  const expectedFailures = [...SELF_TEST_EXPECTED_FAILURES]
+  const requiredPasses = [...SELF_TEST_REQUIRED_PASSES]
+  const expectedFailuresMissing = expectedFailures.filter((name) => !failedNames.has(name))
+  const expectedFailuresPassed = expectedFailures.filter((name) =>
+    checks.some((item) => item.name === name && item.ok))
+  const requiredNotOk = requiredPasses.filter((name) =>
+    !checks.some((item) => item.name === name && item.ok))
+  const unexpectedFailures = [...failedNames]
+    .filter((name) => !SELF_TEST_EXPECTED_FAILURES.has(name))
+  return {
+    schema: 'a05-self-test-v1',
+    ok: checks.length === 9 && passed === 6 && failed === 3 &&
+      expectedFailuresMissing.length === 0 &&
+      expectedFailuresPassed.length === 0 &&
+      requiredNotOk.length === 0 &&
+      unexpectedFailures.length === 0,
+    total: checks.length,
+    passed,
+    failed,
+    registeredCheckNames: CHECK_NAMES.size,
+    auditedCallSites: audit?.seen ?? 0,
+    expectedFailures,
+    requiredPasses,
+    expectedFailuresMissing,
+    expectedFailuresPassed,
+    requiredNotOk,
+    unexpectedFailures,
+  }
 }
 
 if (process.env.A05_SAFE_OUTPUT_SELF_TEST === '1') {
@@ -410,7 +458,25 @@ if (process.env.A05_SAFE_OUTPUT_SELF_TEST === '1') {
   } catch {
     console.error(`输出自检异常路径 category=scenario-exception run=${RUN_CORRELATION}`)
   }
-  writeResultFile(null)
+  const selfTest = evaluateSelfTest(audit)
+  writeResultFile(null, selfTest)
+  console.log(`A05 output self-test: ${selfTest.passed} PASS / ${selfTest.failed} FAIL / ${selfTest.total} total run=${RUN_CORRELATION}`)
+  if (!selfTest.ok) {
+    for (const name of selfTest.requiredNotOk) {
+      console.error(`::error::A05 输出自检 required-not-ok ${name}`)
+    }
+    for (const name of selfTest.expectedFailuresMissing) {
+      console.error(`::error::A05 输出自检 expected-failure-missing ${name}`)
+    }
+    for (const name of selfTest.expectedFailuresPassed) {
+      console.error(`::error::A05 输出自检 expected-failure-passed ${name}`)
+    }
+    if (selfTest.unexpectedFailures.length > 0) {
+      console.error('::error::A05 输出自检 unexpected-failure')
+    }
+    console.error(`::error::A05 输出自检关键断言失败 category=self-test run=${RUN_CORRELATION}`)
+    process.exit(1)
+  }
   console.log(`status=clean selfTest=a05-output run=${RUN_CORRELATION}`)
   process.exit(0)
 }

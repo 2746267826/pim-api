@@ -30,6 +30,76 @@ seed_a05_artifacts() {
     > "$dir/a05-directory-browser/SHA256SUMS"
 }
 
+a05_script="${A05_SCRIPT:-$repo_root/web/client-web/scripts/a05-directory-acceptance.mjs}"
+a05_verifier="$repo_root/scripts/ci/verify-a05-self-test.py"
+io_sentinel="PIM-IO-SENTINEL-$(openssl rand -hex 8)"
+
+# A05 扫描前输出自检：不能只看脚本退出码，必须解析 result.json 并逐项
+# 核对预期失败集合与关键安全断言；失败诊断只输出固定名称/分类/关联号。
+run_a05_output_gate() {
+  local a05_out="$root/a05-output.out"
+  local a05_dir="$root/a05-output"
+  local verify_out="$root/a05-verify.out"
+  local rc=0
+  env \
+    A05_SAFE_OUTPUT_SELF_TEST=1 \
+    A05_SELF_TEST_SENTINEL="$io_sentinel" \
+    A05_ARTIFACT_DIR="$a05_dir" \
+    node "$a05_script" \
+    > "$a05_out" 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "::error::scan-gates a05/output-self-test: rc=${rc} expected=0"
+    return 1
+  fi
+  if [ ! -f "$a05_dir/result.json" ]; then
+    echo "::error::scan-gates a05/output-self-test: 未生成 result.json"
+    return 1
+  fi
+  local verify_rc=0
+  python3 "$a05_verifier" \
+    --result "$a05_dir/result.json" \
+    --correlation selftest \
+    > "$verify_out" 2>&1 || verify_rc=$?
+  if [ "$verify_rc" -ne 0 ]; then
+    echo "::error::scan-gates a05/output-self-test: verifier rc=${verify_rc} expected=0"
+    sed -n '1,40p' "$verify_out"
+    return 1
+  fi
+  cat "$verify_out"
+  for forbidden in "$io_sentinel" 'A05-FOLDER-' 'response ' 'nested ' 'parsed ' 'message='; do
+    if grep -Fq -- "$forbidden" "$a05_out" "$a05_dir/result.json"; then
+      echo "::error::scan-gates a05/output-self-test: 控制台出现自由文本 ${forbidden}"
+      return 1
+    fi
+  done
+  for fragment in \
+    '读取目录范围 ${folderId' \
+    '目录索引含“${name}”' \
+    '读取原包文件 ${file.index}' \
+    '原包文件 ${file.index} 长度' \
+    '原包文件 ${file.index} SHA-256' \
+    '保存后 URL 含 noteId（${title}）' \
+    '目录“${folderName}”'; do
+    if grep -Fq -- "$fragment" "$a05_script"; then
+      echo "::error::scan-gates a05/output-self-test: 动态服务端值进入检查名称 ${fragment}"
+      return 1
+    fi
+  done
+  for required in 'CHECK_NAMES' 'safeCheckName' 'directoryScopeLabel' 'validateFileIndex' 'field=invalid'; do
+    if ! grep -Fq -- "$required" "$a05_script"; then
+      echo "::error::scan-gates a05/output-self-test: 缺少固定输出登记 ${required}"
+      return 1
+    fi
+  done
+  echo "status=ok group=a05 mode=output-self-test rc=${rc} assertions=6/6 expected-failures=3/3 registered=109"
+}
+
+if [ "${A05_GATE_SCOPE:-all}" = "a05-only" ]; then
+  run_a05_output_gate
+  echo "status=clean scope=a05-only"
+  exit 0
+fi
+
 for group in api multiprocess web a05; do
   case "$group" in
     api) file_count=3; value_count=2 ;;
@@ -224,7 +294,6 @@ echo "status=ok group=api mode=missing-value rc=${missing_rc}"
 # ── 逐值脱敏 I/O 故障：只允许固定分类/计数/关联号 ────────────────────
 # 复审 6148436009 阻断 1：底层读取、解析和权限异常不得把 traceback、路径、
 # 原始异常消息、日志正文或凭据原值带到扫描前控制台。
-io_sentinel="PIM-IO-SENTINEL-$(openssl rand -hex 8)"
 io_marker="PIM-LOG-BODY-$(openssl rand -hex 8)"
 io_value="PIM-VALUE-$(openssl rand -hex 16)"
 io_root="$root/api-redact-io"
@@ -408,50 +477,70 @@ for group in api multiprocess web; do
 done
 
 # ── A05 扫描前控制台：响应/解析/异常只允许固定类型与关联号 ──────────
-a05_out="$io_root/a05-output.out"
-a05_dir="$io_root/a05-output"
-a05_rc=0
-env \
-  A05_SAFE_OUTPUT_SELF_TEST=1 \
-  A05_SELF_TEST_SENTINEL="$io_sentinel" \
-  A05_ARTIFACT_DIR="$a05_dir" \
-  node "$repo_root/web/client-web/scripts/a05-directory-acceptance.mjs" \
-  > "$a05_out" 2>&1 || a05_rc=$?
-if [ "$a05_rc" -ne 0 ] \
-  || ! grep -Fq 'selfTest=a05-output' "$a05_out"; then
-  echo "::error::scan-gates a05/output-self-test: rc=${a05_rc} expected=0"
-  exit 1
-fi
-if [ ! -f "$a05_dir/result.json" ]; then
-  echo "::error::scan-gates a05/output-self-test: 未生成 result.json"
-  exit 1
-fi
-for forbidden in "$io_sentinel" 'A05-FOLDER-' 'response ' 'nested ' 'parsed ' 'message='; do
-  if grep -Fq -- "$forbidden" "$a05_out" "$a05_dir/result.json"; then
-    echo "::error::scan-gates a05/output-self-test: 控制台出现自由文本 ${forbidden}"
+run_a05_output_gate
+
+# ── 自动回退测试：关键断言被放宽时，自检与总门禁都必须拒绝 ──────────
+# 复审 6163358221：只在隔离临时副本内变异，不污染工作树或正式证据。
+run_a05_mutation() {
+  local mode="$1" anchor="$2" replacement="$3" expected_assertion="$4"
+  local dir="$root/a05-mutation-$mode"
+  mkdir -p "$dir/artifacts"
+  cp "$repo_root/web/client-web/scripts/a05-directory-acceptance.mjs" \
+    "$dir/a05-directory-acceptance.mjs"
+  python3 - "$dir/a05-directory-acceptance.mjs" "$anchor" "$replacement" <<'PY'
+import sys
+
+path, anchor, replacement = sys.argv[1], sys.argv[2], sys.argv[3]
+text = open(path, encoding="utf-8").read()
+if text.count(anchor) != 1:
+    raise SystemExit("mutation-anchor-not-unique")
+open(path, "w", encoding="utf-8").write(text.replace(anchor, replacement))
+PY
+
+  local self_rc=0 gate_rc=0 verify_rc=0
+  env \
+    A05_SAFE_OUTPUT_SELF_TEST=1 \
+    A05_SELF_TEST_SENTINEL="$io_sentinel" \
+    A05_ARTIFACT_DIR="$dir/artifacts" \
+    node "$dir/a05-directory-acceptance.mjs" \
+    > "$dir/self.out" 2>&1 || self_rc=$?
+  A05_GATE_SCOPE=a05-only \
+    A05_SCRIPT="$dir/a05-directory-acceptance.mjs" \
+    bash "$repo_root/scripts/ci/test-scan-gates.sh" \
+    > "$dir/gate.out" 2>&1 || gate_rc=$?
+  python3 "$a05_verifier" \
+    --result "$dir/artifacts/result.json" \
+    --correlation "mutation-$mode" \
+    > "$dir/verify.out" 2>&1 || verify_rc=$?
+  if [ "$self_rc" -eq 0 ] || [ "$gate_rc" -eq 0 ] || [ "$verify_rc" -eq 0 ]; then
+    echo "::error::scan-gates a05/mutation-${mode}: self_rc=${self_rc} gate_rc=${gate_rc} verify_rc=${verify_rc} expected non-zero"
     exit 1
   fi
-done
-for fragment in \
-  '读取目录范围 ${folderId' \
-  '目录索引含“${name}”' \
-  '读取原包文件 ${file.index}' \
-  '原包文件 ${file.index} 长度' \
-  '原包文件 ${file.index} SHA-256' \
-  '保存后 URL 含 noteId（${title}）' \
-  '目录“${folderName}”'; do
-  if grep -Fq -- "$fragment" "$repo_root/web/client-web/scripts/a05-directory-acceptance.mjs"; then
-    echo "::error::scan-gates a05/output-self-test: 动态服务端值进入检查名称 ${fragment}"
+  if ! grep -Fq -- "$expected_assertion" "$dir/self.out"; then
+    echo "::error::scan-gates a05/mutation-${mode}: 未报告预期失败断言 ${expected_assertion}"
     exit 1
   fi
-done
-for required in 'CHECK_NAMES' 'safeCheckName' 'directoryScopeLabel' 'validateFileIndex' 'field=invalid'; do
-  if ! grep -Fq -- "$required" "$repo_root/web/client-web/scripts/a05-directory-acceptance.mjs"; then
-    echo "::error::scan-gates a05/output-self-test: 缺少固定输出登记 ${required}"
+  if ! grep -Fq 'a05/output-self-test' "$dir/gate.out"; then
+    echo "::error::scan-gates a05/mutation-${mode}: 总门禁未输出固定失败分类"
     exit 1
   fi
-done
-echo "status=ok group=a05 mode=output-self-test rc=${a05_rc}"
+  grep -E '^(A05 output self-test:|::error::A05 输出自检)' "$dir/self.out" \
+    | sed -n '1,6p' || true
+  grep -F '::error::scan-gates a05/output-self-test' "$dir/gate.out" \
+    | sed -n '1,3p' || true
+  echo "status=ok group=a05 mode=mutation-${mode} self_rc=${self_rc} gate_rc=${gate_rc} verify_rc=${verify_rc} assertion=${expected_assertion}"
+}
+
+run_a05_mutation \
+  safe-check-name-accepts-unregistered \
+  "  return { name: '未登记检查项', registered: false }" \
+  "  return { name, registered: true }" \
+  '输出自检恶意 folderId 名称被拒绝'
+run_a05_mutation \
+  file-index-accepts-length \
+  '  if (value < 0 || value >= fileCount) return null' \
+  '  if (value < 0 || value > fileCount) return null' \
+  '输出自检非法 file.index 请求前失败关闭'
 
 python3 "$repo_root/scripts/ci/acceptance_output.py" --self-test
 python3 "$repo_root/scripts/ci/api-acceptance.py" --self-test
