@@ -53,6 +53,7 @@ from pathlib import Path
 
 from acceptance_output import (
     check as safe_check,
+    render_fields,
     transport_error,
 )
 
@@ -221,6 +222,11 @@ def data_of(payload):
     if isinstance(payload, dict) and "data" in payload:
         return payload["data"]
     return payload
+
+
+def brief(payload, limit=220) -> str:
+    """把响应收敛为白名单字段文本；绝不回显正文、消息或自由文本。"""
+    return render_fields({"payload": payload})[:limit]
 
 
 # ────────────────────────────────────────────────────────────────────────

@@ -648,6 +648,7 @@ public sealed class NoteFolderEndpointsTests : IDisposable
         long inputCreatedAtMillis = 1)
     {
         var fixture = NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId, baseId: baseVersionId,
+            noteCreatedAtMillis: inputCreatedAtMillis,
             inputCreatedAtMillis: inputCreatedAtMillis);
         var request = fixture.Request with { FolderId = folderId };
         await store.BeginAsync(userId, request);
