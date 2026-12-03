@@ -2,7 +2,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react-query'
+import {
+  QueryClient,
+  QueryClientProvider,
+  onlineManager,
+  type InfiniteData,
+} from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
 import { ApiError } from '@/api/client'
 import { setApiBase } from '@/lib/apiBase'
@@ -924,6 +929,131 @@ describe('GlobalSearchPage', () => {
       page: 2,
       resultSetRevision: 'rs-page-one',
     })
+  })
+
+  it('shows a newer revisionless polling failure over an earlier retry success', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    })
+    const failed = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 45,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '轮询前的基础领域失败',
+            correlationId: 'corr-initial-poll-failure',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    const firstRetry = {
+      ...response([
+        group('note', '笔记', [result(
+          'note',
+          NOTE_ID,
+          '首次人工重试成功',
+          `/native-notes?note=${NOTE_ID}`,
+        )], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    const polledFailure = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 45,
+          items: [],
+          failure: {
+            code: '50302',
+            message: '轮询返回的新领域失败',
+            correlationId: 'corr-new-poll-failure',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    const secondRetry = {
+      ...response([
+        group('note', '笔记', [result(
+          'note',
+          '77777777-7777-4777-8777-777777777777',
+          '第二次人工重试成功',
+          '/native-notes?note=77777777-7777-4777-8777-777777777777',
+        )], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(failed)
+      .mockResolvedValueOnce(firstRetry)
+      .mockResolvedValueOnce(polledFailure)
+      .mockResolvedValueOnce(secondRetry)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note', client)
+
+    expect(await screen.findByText('轮询前的基础领域失败')).toBeTruthy()
+    expect(screen.getByText(/50301/)).toBeTruthy()
+    expect(screen.getByText(/corr-initial-poll-failure/)).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+
+    expect(await screen.findByText('首次人工重试成功')).toBeTruthy()
+    expect(screen.queryByText('轮询前的基础领域失败')).toBeNull()
+    const key = searchKeys.global(
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      'https://192.0.2.10:5858',
+      {
+        q: '研究',
+        scope: 'note',
+        match: 'all',
+        sort: 'relevance',
+        page: 1,
+        pageSize: 20,
+        noteFields: undefined,
+      },
+      'server',
+    )
+    const cached = client.getQueryData<InfiniteData<GlobalSearchResult>>(key)
+    expect(cached?.pages[0]?.groups.find((item) => item.domain === 'note'))
+      .toMatchObject({
+        failure: undefined,
+        items: [expect.objectContaining({ title: '首次人工重试成功' })],
+      })
+
+    await act(async () => {
+      await client.refetchQueries({ queryKey: key, exact: true })
+    })
+
+    expect(await screen.findByText('轮询返回的新领域失败')).toBeTruthy()
+    expect(screen.getByText(/50302/)).toBeTruthy()
+    expect(screen.getByText(/corr-new-poll-failure/)).toBeTruthy()
+    expect(screen.getByRole('button', { name: /重试该领域/ })).toBeTruthy()
+    expect(screen.queryByText('首次人工重试成功')).toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+
+    expect(await screen.findByText('第二次人工重试成功')).toBeTruthy()
+    expect(screen.getAllByText('第二次人工重试成功')).toHaveLength(1)
+    expect(screen.queryByText('轮询前的基础领域失败')).toBeNull()
+    expect(screen.queryByText('轮询返回的新领域失败')).toBeNull()
+    expect(screen.queryByRole('button', { name: /重试该领域/ })).toBeNull()
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
+      .toEqual([1, 1, 1, 1])
   })
 
   it('treats a late 40901 as stale after polling advances the revision', async () => {
