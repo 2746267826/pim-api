@@ -836,6 +836,126 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task ConfirmingCompatibleCandidateRelabelsManifestToMergedBlockAndReadsBackCurrentVersion()
+    {
+        var baseVersion = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = NextVersion(baseVersion, 1, 2, "当前正文");
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+
+        var candidate = RelabelPhotoBlockAndAppendMarkdown(
+            NextVersion(baseVersion, 2, 2, "基础正文"), "候选新增内容");
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.Equal("Conflict", conflict.Phase);
+        Assert.Equal(current.Request.VersionId, conflict.CurrentVersionId);
+
+        await store.ResolveConflictAsync(_user, candidate.Request.VersionId,
+            current.Request.VersionId);
+
+        var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        using var input = JsonDocument.Parse(merged.InputJson);
+        var note = input.RootElement.GetProperty("note");
+        var blocks = note.GetProperty("blocks").EnumerateArray().ToArray();
+        var photo = Assert.Single(blocks.Where(block =>
+            block.GetProperty("kind").GetString() == "photo"));
+        var mergedPhotoBlockId = photo.GetProperty("id").GetString();
+        Assert.NotEqual(PhotoBlockId(baseVersion), mergedPhotoBlockId);
+
+        using var manifest = JsonDocument.Parse(merged.ManifestJson);
+        var photoEntry = Assert.Single(manifest.RootElement.GetProperty("files").EnumerateArray()
+            .Where(file => file.GetProperty("kind").GetString() == "Photo"));
+        Assert.Equal(mergedPhotoBlockId, photoEntry.GetProperty("blockId").GetString());
+        Assert.Equal(PhotoPath(baseVersion), photoEntry.GetProperty("path").GetString());
+
+        Assert.Contains("当前正文", merged.InputJson);
+        Assert.Contains("候选新增内容", merged.InputJson);
+        for (var index = 0; index < merged.Upload.Files.Count; index++)
+        {
+            using var output = new MemoryStream();
+            await store.ReadFileAsync(_user, merged.Upload.VersionId, index, output);
+            Assert.True(output.Length > 0, $"合并后的材料文件 {index} 为空");
+        }
+
+        var noteFile = merged.Upload.Files.Single(file => file.Path == "note.json");
+        using var noteOutput = new MemoryStream();
+        await store.ReadFileAsync(_user, merged.Upload.VersionId, noteFile.Index, noteOutput);
+        using var persisted = JsonDocument.Parse(noteOutput.ToArray());
+        Assert.Equal(mergedPhotoBlockId, persisted.RootElement.GetProperty("note")
+            .GetProperty("blocks").EnumerateArray()
+            .Single(block => block.GetProperty("kind").GetString() == "photo")
+            .GetProperty("id").GetString());
+    }
+
+    [Fact]
+    public async Task RecycledNoteRejectsConflictConfirmationWithoutChangingCandidateCurrentVersionOrFiles()
+    {
+        var baseVersion = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = NextVersion(baseVersion, 1, 2, "当前正文");
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+
+        var candidate = NextVersion(baseVersion, 2, 2, "候选正文");
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.Equal("Conflict", conflict.Phase);
+
+        var recycled = await store.RecycleAsync(_user, baseVersion.Request.NoteId, null);
+        Assert.Equal("Recycled", recycled.Status);
+        var candidateBefore = await store.GetForMcpAsync(_user, candidate.Request.VersionId);
+        var currentBefore = await store.GetForMcpAsync(_user, current.Request.VersionId);
+        var versionsBefore = await store.ListNoteVersionIdsAsync(_user, baseVersion.Request.NoteId);
+        Assert.Equal("Conflict", candidateBefore.Upload.Phase);
+        Assert.False(candidateBefore.Upload.IsCurrent);
+        Assert.Equal(current.Request.VersionId, candidateBefore.Upload.CurrentVersionId);
+
+        await Error(40901, () => store.ResolveConflictAsync(_user, candidate.Request.VersionId,
+            current.Request.VersionId));
+
+        var candidateAfter = await store.GetForMcpAsync(_user, candidate.Request.VersionId);
+        var currentAfter = await store.GetForMcpAsync(_user, current.Request.VersionId);
+        Assert.Equal("Recycled",
+            await store.GetMcpNoteStatusAsync(_user, baseVersion.Request.NoteId));
+        Assert.Equal(versionsBefore.ToArray(), (await store.ListNoteVersionIdsAsync(_user,
+            baseVersion.Request.NoteId)).ToArray());
+        Assert.Equal("Conflict", candidateAfter.Upload.Phase);
+        Assert.True(candidateAfter.Upload.HasConflict);
+        Assert.Equal(current.Request.VersionId, candidateAfter.Upload.CurrentVersionId);
+        Assert.Equal(JsonSerializer.Serialize(candidateBefore, Json),
+            JsonSerializer.Serialize(candidateAfter, Json));
+        Assert.Equal(JsonSerializer.Serialize(currentBefore, Json),
+            JsonSerializer.Serialize(currentAfter, Json));
+
+        await store.RestoreAsync(_user, baseVersion.Request.NoteId, null);
+        var currentRead = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        Assert.Equal(currentBefore.InputJson, currentRead.InputJson);
+        var resolved = await store.ResolveConflictAsync(_user, candidate.Request.VersionId,
+            current.Request.VersionId);
+        Assert.Equal("Uploaded", resolved.Phase);
+        Assert.False(resolved.HasConflict);
+        for (var index = 0; index < candidateBefore.Upload.Files.Count; index++)
+        {
+            using var output = new MemoryStream();
+            await store.ReadFileAsync(_user, candidate.Request.VersionId, index, output);
+            Assert.Equal(candidate.Content[index], output.ToArray());
+        }
+    }
+
+    [Fact]
     public async Task AccountIsolationAppliesToReadsPartsCompletionPromotionCancellationAndDeletion()
     {
         var fixture = Fixture.Create(); var other = Guid.NewGuid();
@@ -1651,6 +1771,57 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             InputJson = inputJson,
             ManifestJson = manifest.ToJsonString(Json),
         }, content);
+    }
+
+    private static Fixture RelabelPhotoBlockAndAppendMarkdown(Fixture fixture, string text)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var note = input["note"]!.AsObject();
+        var blocks = note["blocks"]!.AsArray();
+        var photo = blocks.Single(block => block!["kind"]!.GetValue<string>() == "photo")!.AsObject();
+        var oldBlockId = photo["id"]!.GetValue<string>();
+        var newBlockId = Guid.NewGuid().ToString("D");
+        photo["id"] = newBlockId;
+        blocks.Add(new JsonObject
+        {
+            ["id"] = Guid.NewGuid().ToString("D"),
+            ["kind"] = "markdown",
+            ["text"] = text,
+        });
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(note.ToJsonString(Json));
+        var markdownBytes = Encoding.UTF8.GetBytes($"{Encoding.UTF8.GetString(fixture.Content[1])}\n\n{text}");
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        files[0]!["sha256"] = Hash(noteBytes);
+        files[0]!["sizeBytes"] = noteBytes.Length;
+        files[1]!["sha256"] = Hash(markdownBytes);
+        files[1]!["sizeBytes"] = markdownBytes.Length;
+        var photoFile = files.Single(file => file!["kind"]!.GetValue<string>() == "Photo")!;
+        Assert.Equal(oldBlockId, photoFile["blockId"]!.GetValue<string>());
+        photoFile["blockId"] = newBlockId;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        var content = new List<byte[]>(fixture.Content) { [0] = noteBytes, [1] = markdownBytes };
+        return new(fixture.Request with
+        {
+            InputJson = inputJson, ManifestJson = manifest.ToJsonString(Json)
+        }, content);
+    }
+
+    private static string PhotoBlockId(Fixture fixture)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        return input["note"]!["blocks"]!.AsArray()
+            .Single(block => block!["kind"]!.GetValue<string>() == "photo")!["id"]!
+            .GetValue<string>();
+    }
+
+    private static string PhotoPath(Fixture fixture)
+    {
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        return manifest["files"]!.AsArray()
+            .Single(file => file!["kind"]!.GetValue<string>() == "Photo")!["path"]!
+            .GetValue<string>();
     }
 
     private static long Sep(int day) =>

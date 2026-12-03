@@ -11,6 +11,7 @@ import type {
   SearchGroup,
   SearchResult,
 } from './types'
+import { searchKeys } from './queries'
 import { GlobalSearchPage } from './pages/global-search-page'
 import { cacheNoteContent } from './local-note-search'
 import { saveNoteDraft } from '@/features/native-notes/note-draft-storage'
@@ -100,6 +101,20 @@ function page(entry = '/search?q=%E7%A0%94%E7%A9%B6', existingClient?: QueryClie
 function LocationProbe() {
   const location = useLocation()
   return <div data-testid="location">{location.pathname + location.search}</div>
+}
+
+function deferred<T>(): {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (reason: unknown) => void
+} {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done
+    reject = fail
+  })
+  return { promise, resolve, reject }
 }
 
 beforeEach(() => {
@@ -803,6 +818,245 @@ describe('GlobalSearchPage', () => {
     expect(screen.queryByText('旧修订的续页')).toBeNull()
     expect(screen.getByText('第一页笔记')).toBeTruthy()
     expect(screen.getByRole('button', { name: /重试该领域/ })).toBeTruthy()
+  })
+
+  it('applies a first-page retry when the failed page omitted the revision', async () => {
+    const failed = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 0,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '首页笔记服务暂时不可用',
+            correlationId: 'corr-first-page-no-revision',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    const recovered = {
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, '首页重试恢复',
+          `/native-notes?note=${NOTE_ID}`)], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+      resultSetRevision: 'rs-first-retry',
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(failed)
+      .mockResolvedValueOnce(recovered)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
+
+    expect(await screen.findByText('首页笔记服务暂时不可用')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+
+    expect(await screen.findByText('首页重试恢复')).toBeTruthy()
+    expect(screen.queryByText('首页笔记服务暂时不可用')).toBeNull()
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty(
+      'resultSetRevision')
+  })
+
+  it('applies a continuation-page retry when the failed page omitted the revision', async () => {
+    const first = {
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, '第一页笔记',
+          `/native-notes?note=${NOTE_ID}`)], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+      resultSetRevision: 'rs-page-one',
+    }
+    const secondFailed = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 0,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '第二页笔记服务暂时不可用',
+            correlationId: 'corr-second-page-no-revision',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 2, 3),
+      totalCount: 45,
+    }
+    const secondRecovered = {
+      ...response([
+        group('note', '笔记', [result('note', '77777777-7777-4777-8777-777777777777',
+          '第二页重试恢复',
+          '/native-notes?note=77777777-7777-4777-8777-777777777777')], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 2, 3),
+      totalCount: 45,
+      resultSetRevision: 'rs-page-one',
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(secondFailed)
+      .mockResolvedValueOnce(secondRecovered)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+
+    expect(await screen.findByText('第一页笔记')).toBeTruthy()
+    expect(await screen.findByText('第二页笔记服务暂时不可用')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+
+    expect(await screen.findByText('第二页重试恢复')).toBeTruthy()
+    expect(screen.getByText('第一页笔记')).toBeTruthy()
+    expect(screen.queryByText('第二页笔记服务暂时不可用')).toBeNull()
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({
+      page: 2,
+      resultSetRevision: 'rs-page-one',
+    })
+  })
+
+  it('treats a late 40901 as stale after polling advances the revision', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    })
+    const retryGate = deferred<GlobalSearchResult>()
+    const failed = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 0,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '笔记服务暂时不可用',
+            correlationId: 'corr-before-poll',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    const polled = {
+      ...response([
+        group('note', '笔记', [result('note', '99999999-9999-4999-8999-999999999999',
+          '轮询后的笔记',
+          '/native-notes?note=99999999-9999-4999-8999-999999999999')], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+      resultSetRevision: 'rs-polled',
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(failed)
+      .mockImplementationOnce(() => retryGate.promise)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note', client)
+
+    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(2))
+
+    const key = searchKeys.global(
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      'https://192.0.2.10:5858',
+      {
+        q: '研究',
+        scope: 'note',
+        match: 'all',
+        sort: 'relevance',
+        page: 1,
+        noteFields: undefined,
+      },
+      'server',
+    )
+    act(() => client.setQueryData(key, {
+      pages: [polled],
+      pageParams: [{ page: 1, revision: null }],
+    }))
+    expect(await screen.findByText('轮询后的笔记')).toBeTruthy()
+
+    await act(async () => {
+      retryGate.reject(new ApiError(
+        '结果集已变化，请从第一页重新加载',
+        40901,
+        409,
+        null,
+        null,
+        'corr-late-409',
+      ))
+    })
+
+    await waitFor(() => expect(screen.queryByText(/搜索结果已变化，旧续页不能继续/))
+      .toBeNull())
+    expect(screen.queryByText(/corr-late-409/)).toBeNull()
+    expect(screen.getByText('轮询后的笔记')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /重试该领域/ })).toBeNull()
+  })
+
+  it('keeps a single visible state across consecutive domain retries', async () => {
+    const failed = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 0,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '笔记服务暂时不可用',
+            correlationId: 'corr-consecutive-first',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    const recovered = {
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, '连续重试后的唯一结果',
+          `/native-notes?note=${NOTE_ID}`)], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+      resultSetRevision: 'rs-consecutive',
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(failed)
+      .mockRejectedValueOnce(new ApiError('第一次重试仍然失败', 50301, 503, null, null,
+        'corr-consecutive-retry'))
+      .mockResolvedValueOnce(recovered)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
+
+    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+    expect(await screen.findByText(/第一次重试仍然失败/)).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+
+    expect(await screen.findByText('连续重试后的唯一结果')).toBeTruthy()
+    expect(screen.getAllByText('连续重试后的唯一结果')).toHaveLength(1)
+    expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
+    expect(screen.queryByText(/第一次重试仍然失败/)).toBeNull()
+    expect(screen.queryByText(/搜索结果已变化，旧续页不能继续/)).toBeNull()
+    expect(screen.queryByRole('button', { name: /重试该领域/ })).toBeNull()
   })
 
   it('does not report every domain as failed when page 2 fails after page 1 returned results', async () => {
