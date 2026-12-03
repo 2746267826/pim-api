@@ -1090,7 +1090,7 @@ export function GlobalSearchPage() {
   }, [rememberScroll, scrollKey])
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="flex h-full min-h-0 flex-col" data-search-source={searchSource}>
       <PageHeader
         title="全局搜索"
         subtitle="统一搜索任务、日程和笔记；文件搜索仍使用文件页的独立入口。"

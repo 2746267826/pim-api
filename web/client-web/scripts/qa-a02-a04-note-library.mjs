@@ -2038,6 +2038,10 @@ async function verifyOfflineAndPending(token) {
 
     const requestsBeforeOffline = report.searchRequests.length
     await setPageOffline(page, true)
+    // 先等页面把离线事件渲染成 cache 数据源，再判断“断网后不请求服务器”。
+    // 否则同一 tick 内的点击可能仍按旧 server 源发起请求，形成时序假红。
+    await page.locator('[data-search-source="cache"]')
+      .waitFor({ state: 'attached', timeout: 25_000 })
     await page.getByText('已断网 · 仅搜索本机缓存', { exact: true }).waitFor({ timeout: 25_000 })
     await page.waitForFunction((id) => {
       const node = document.querySelector(`a[data-search-result="note|${id}|"]`)
@@ -2090,6 +2094,8 @@ async function verifyOfflineAndPending(token) {
       const emptyRequests = report.searchRequests.length
       await emptySearch.fill(terms.remote)
       await setPageOffline(emptyPage, true)
+      await emptyPage.locator('[data-search-source="cache"]')
+        .waitFor({ state: 'attached', timeout: 25_000 })
       await emptyPage.getByRole('button', { name: '搜索', exact: true }).click()
       await emptyPage.waitForFunction((expected) =>
         new URL(location.href).searchParams.get('q') === expected, terms.remote,
