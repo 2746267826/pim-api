@@ -409,10 +409,12 @@ done
 
 # ── A05 扫描前控制台：响应/解析/异常只允许固定类型与关联号 ──────────
 a05_out="$io_root/a05-output.out"
+a05_dir="$io_root/a05-output"
 a05_rc=0
 env \
   A05_SAFE_OUTPUT_SELF_TEST=1 \
   A05_SELF_TEST_SENTINEL="$io_sentinel" \
+  A05_ARTIFACT_DIR="$a05_dir" \
   node "$repo_root/web/client-web/scripts/a05-directory-acceptance.mjs" \
   > "$a05_out" 2>&1 || a05_rc=$?
 if [ "$a05_rc" -ne 0 ] \
@@ -420,9 +422,32 @@ if [ "$a05_rc" -ne 0 ] \
   echo "::error::scan-gates a05/output-self-test: rc=${a05_rc} expected=0"
   exit 1
 fi
-for forbidden in "$io_sentinel" 'response ' 'nested ' 'parsed ' 'message='; do
-  if grep -Fq -- "$forbidden" "$a05_out"; then
+if [ ! -f "$a05_dir/result.json" ]; then
+  echo "::error::scan-gates a05/output-self-test: 未生成 result.json"
+  exit 1
+fi
+for forbidden in "$io_sentinel" 'A05-FOLDER-' 'response ' 'nested ' 'parsed ' 'message='; do
+  if grep -Fq -- "$forbidden" "$a05_out" "$a05_dir/result.json"; then
     echo "::error::scan-gates a05/output-self-test: 控制台出现自由文本 ${forbidden}"
+    exit 1
+  fi
+done
+for fragment in \
+  '读取目录范围 ${folderId' \
+  '目录索引含“${name}”' \
+  '读取原包文件 ${file.index}' \
+  '原包文件 ${file.index} 长度' \
+  '原包文件 ${file.index} SHA-256' \
+  '保存后 URL 含 noteId（${title}）' \
+  '目录“${folderName}”'; do
+  if grep -Fq -- "$fragment" "$repo_root/web/client-web/scripts/a05-directory-acceptance.mjs"; then
+    echo "::error::scan-gates a05/output-self-test: 动态服务端值进入检查名称 ${fragment}"
+    exit 1
+  fi
+done
+for required in 'CHECK_NAMES' 'safeCheckName' 'directoryScopeLabel' 'validateFileIndex' 'field=invalid'; do
+  if ! grep -Fq -- "$required" "$repo_root/web/client-web/scripts/a05-directory-acceptance.mjs"; then
+    echo "::error::scan-gates a05/output-self-test: 缺少固定输出登记 ${required}"
     exit 1
   fi
 done
