@@ -1138,6 +1138,404 @@ describe('GlobalSearchPage', () => {
     expect(screen.queryByRole('button', { name: /重试该领域/ })).toBeNull()
   })
 
+  it('drops a late ordinary domain retry error after polling loaded a newer failure page', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    })
+    const retryGate = deferred<GlobalSearchResult>()
+    const initialFailure = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 45,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '第一代基础领域失败',
+            correlationId: 'corr-first-generation-base',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    const polledFailure = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 45,
+          items: [],
+          failure: {
+            code: '50302',
+            message: '轮询新一代领域失败',
+            correlationId: 'corr-polled-generation',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    const lateFailure = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 45,
+          items: [],
+          failure: {
+            code: '50303',
+            message: '旧请求晚到领域失败',
+            correlationId: 'corr-late-domain-failure',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(initialFailure)
+      .mockImplementationOnce(() => retryGate.promise)
+      .mockResolvedValueOnce(polledFailure)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note', client)
+
+    expect(await screen.findByText('第一代基础领域失败')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(2))
+
+    const key = searchKeys.global(
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      'https://192.0.2.10:5858',
+      {
+        q: '研究',
+        scope: 'note',
+        match: 'all',
+        sort: 'relevance',
+        page: 1,
+        noteFields: undefined,
+      },
+      'server',
+    )
+    await act(async () => {
+      await client.refetchQueries({ queryKey: key, exact: true })
+    })
+
+    expect(await screen.findByText('轮询新一代领域失败')).toBeTruthy()
+    expect(screen.getAllByText(/50302/).length).toBeGreaterThan(0)
+    expect(screen.getByText(/corr-polled-generation/)).toBeTruthy()
+
+    await act(async () => {
+      retryGate.resolve(lateFailure)
+    })
+    await waitFor(() => expect(screen.getByRole('button', { name: /重试该领域/ }))
+      .toBeTruthy())
+
+    expect(screen.getByText('轮询新一代领域失败')).toBeTruthy()
+    expect(screen.getAllByText(/50302/).length).toBeGreaterThan(0)
+    expect(screen.getByText(/corr-polled-generation/)).toBeTruthy()
+    expect(screen.queryByText(/旧请求晚到领域失败/)).toBeNull()
+    expect(screen.queryByText(/corr-late-domain-failure/)).toBeNull()
+  })
+
+  it('drops a late non-40901 request error after polling loaded a newer failure page', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    })
+    const retryGate = deferred<GlobalSearchResult>()
+    const initialFailure = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 45,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '第一代基础请求失败',
+            correlationId: 'corr-first-request-failure',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    const polledFailure = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 45,
+          items: [],
+          failure: {
+            code: '50302',
+            message: '轮询新一代请求失败',
+            correlationId: 'corr-polled-request-failure',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(initialFailure)
+      .mockImplementationOnce(() => retryGate.promise)
+      .mockResolvedValueOnce(polledFailure)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note', client)
+
+    expect(await screen.findByText('第一代基础请求失败')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(2))
+
+    const key = searchKeys.global(
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      'https://192.0.2.10:5858',
+      {
+        q: '研究',
+        scope: 'note',
+        match: 'all',
+        sort: 'relevance',
+        page: 1,
+        noteFields: undefined,
+      },
+      'server',
+    )
+    await act(async () => {
+      await client.refetchQueries({ queryKey: key, exact: true })
+    })
+
+    expect(await screen.findByText('轮询新一代请求失败')).toBeTruthy()
+    expect(screen.getAllByText(/50302/).length).toBeGreaterThan(0)
+    expect(screen.getByText(/corr-polled-request-failure/)).toBeTruthy()
+
+    await act(async () => {
+      retryGate.reject(new ApiError(
+        '旧请求晚到传输失败',
+        50303,
+        503,
+        null,
+        null,
+        'corr-late-request-failure',
+      ))
+    })
+    await waitFor(() => expect(screen.getByRole('button', { name: /重试该领域/ }))
+      .toBeTruthy())
+
+    expect(screen.getByText('轮询新一代请求失败')).toBeTruthy()
+    expect(screen.getAllByText(/50302/).length).toBeGreaterThan(0)
+    expect(screen.getByText(/corr-polled-request-failure/)).toBeTruthy()
+    expect(screen.queryByText(/旧请求晚到传输失败/)).toBeNull()
+    expect(screen.queryByText(/corr-late-request-failure/)).toBeNull()
+  })
+
+  it('clears a displayed retry error when the next polling page arrives', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    })
+    const initialFailure = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 45,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '第一代失败页',
+            correlationId: 'corr-gen1-base',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    const retryFailure = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 45,
+          items: [],
+          failure: {
+            code: '50302',
+            message: '第一代重试错误',
+            correlationId: 'corr-gen1-retry',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    const polledFailure = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 45,
+          items: [],
+          failure: {
+            code: '50303',
+            message: '第二代轮询失败',
+            correlationId: 'corr-gen2-polled',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    const polledSuccess = {
+      ...response([
+        group('note', '笔记', [result(
+          'note',
+          '99999999-9999-4999-8999-999999999999',
+          '第二代轮询成功',
+          '/native-notes?note=99999999-9999-4999-8999-999999999999',
+        )], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+      resultSetRevision: 'rs-polled-success',
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(initialFailure)
+      .mockResolvedValueOnce(retryFailure)
+      .mockResolvedValueOnce(polledFailure)
+      .mockResolvedValueOnce(polledSuccess)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note', client)
+
+    expect(await screen.findByText('第一代失败页')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+    expect(await screen.findByText(/第一代重试错误/)).toBeTruthy()
+    expect(screen.getByText(/corr-gen1-retry/)).toBeTruthy()
+
+    const key = searchKeys.global(
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      'https://192.0.2.10:5858',
+      {
+        q: '研究',
+        scope: 'note',
+        match: 'all',
+        sort: 'relevance',
+        page: 1,
+        noteFields: undefined,
+      },
+      'server',
+    )
+    await act(async () => {
+      await client.refetchQueries({ queryKey: key, exact: true })
+    })
+
+    expect(await screen.findByText('第二代轮询失败')).toBeTruthy()
+    expect(screen.getAllByText(/50303/).length).toBeGreaterThan(0)
+    expect(screen.getByText(/corr-gen2-polled/)).toBeTruthy()
+    expect(screen.queryByText(/第一代重试错误/)).toBeNull()
+    expect(screen.queryByText(/corr-gen1-retry/)).toBeNull()
+    expect(screen.getByRole('button', { name: /重试该领域/ })).toBeTruthy()
+
+    await act(async () => {
+      await client.refetchQueries({ queryKey: key, exact: true })
+    })
+    expect(await screen.findByText('第二代轮询成功')).toBeTruthy()
+    expect(screen.queryByText(/第一代重试错误/)).toBeNull()
+    expect(screen.queryByText(/corr-gen1-retry/)).toBeNull()
+    expect(screen.queryByText('第二代轮询失败')).toBeNull()
+  })
+
+  it('keeps a current-generation ordinary retry error visible and recovers on the next retry', async () => {
+    const initialFailure = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 45,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '当代基础领域失败',
+            correlationId: 'corr-current-base',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    const retryFailure = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 45,
+          items: [],
+          failure: {
+            code: '50302',
+            message: '当代重试领域失败',
+            correlationId: 'corr-current-retry',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+    }
+    const recovered = {
+      ...response([
+        group('note', '笔记', [result(
+          'note',
+          NOTE_ID,
+          '当代重试恢复',
+          `/native-notes?note=${NOTE_ID}`,
+        )], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+      resultSetRevision: 'rs-current-recovered',
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(initialFailure)
+      .mockResolvedValueOnce(retryFailure)
+      .mockResolvedValueOnce(recovered)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
+
+    expect(await screen.findByText('当代基础领域失败')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+    expect(await screen.findByText(/当代重试领域失败/)).toBeTruthy()
+    expect(screen.getAllByText(/50302/).length).toBeGreaterThan(0)
+    expect(screen.getByText(/corr-current-retry/)).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+    expect(await screen.findByText('当代重试恢复')).toBeTruthy()
+    expect(screen.getAllByText('当代重试恢复')).toHaveLength(1)
+    expect(screen.queryByText('当代基础领域失败')).toBeNull()
+    expect(screen.queryByText(/当代重试领域失败/)).toBeNull()
+    expect(screen.queryByText(/corr-current-retry/)).toBeNull()
+    expect(screen.queryByRole('button', { name: /重试该领域/ })).toBeNull()
+  })
+
   it('keeps a single visible state across consecutive domain retries', async () => {
     const failed = {
       ...response([
