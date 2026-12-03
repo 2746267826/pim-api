@@ -44,6 +44,12 @@ public sealed class OpsLogsService
     private const long MaxBytes = 5 * 1024 * 1024;
     private static readonly TimeSpan MaxDuration = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// 测试屏障：在读取一页前完成长度取样后触发，用于确定性复现
+    /// 「取样后同一文件对象继续追加」的游标场景；生产路径保持为 null。
+    /// </summary>
+    internal Func<long, Task>? OnQueryLengthSampledAsync { get; set; }
+
     public OpsLogsService(IConfiguration cfg) : this(LoggingConfig.ResolveLogDirectory(
         cfg["Logging:LogDir"]
         ?? Environment.GetEnvironmentVariable(LoggingConfig.LogDirectoryEnvironmentVariable)),
@@ -528,6 +534,8 @@ public sealed class OpsLogsService
             return new QueryFileRead(false, result, truncated, startOffset, bytes,
                 false, default, 0);
         long openedLength = fs.Length;
+        if (OnQueryLengthSampledAsync is { } onLengthSampled)
+            await onLengthSampled(openedLength);
         if (startOffset < 0 || startOffset > fs.Length)
             throw new DomainException(40002, "InvalidCursor");
         await EnsureRecordBoundaryAsync(fs, startOffset, ct);

@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       force_scan_mode:
-        description: 'Drill: none | unsafe | scanner-error | mixed (mixed = api/web unsafe, multiprocess scanner-error)'
+        description: 'Drill: none | unsafe | scanner-error | mixed | a05-unsafe (a05-unsafe also forces the three group scans unsafe)'
         required: false
         default: 'none'
         type: choice
@@ -26,6 +26,7 @@ on:
           - unsafe
           - scanner-error
           - mixed
+          - a05-unsafe
 
 permissions:
   contents: read
@@ -323,6 +324,10 @@ jobs:
           echo "safe=false" >> "$GITHUB_OUTPUT"
           echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
           set -euo pipefail
+          if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ]; then
+            FORCE_SCAN_MODE=unsafe
+            export FORCE_SCAN_MODE
+          fi
           SCAN_RC=0
           timeout 300 bash scripts/ci/scan-acceptance-artifacts.sh api || SCAN_RC=$?
           echo "scan_rc=${SCAN_RC}" >> "$GITHUB_OUTPUT"
@@ -658,6 +663,10 @@ jobs:
           echo "safe=false" >> "$GITHUB_OUTPUT"
           echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
           set -euo pipefail
+          if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ]; then
+            FORCE_SCAN_MODE=unsafe
+            export FORCE_SCAN_MODE
+          fi
           SCAN_RC=0
           timeout 300 bash scripts/ci/scan-acceptance-artifacts.sh multiprocess || SCAN_RC=$?
           echo "scan_rc=${SCAN_RC}" >> "$GITHUB_OUTPUT"
@@ -1051,6 +1060,10 @@ jobs:
           echo "safe=false" >> "$GITHUB_OUTPUT"
           echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
           set -euo pipefail
+          if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ]; then
+            FORCE_SCAN_MODE=unsafe
+            export FORCE_SCAN_MODE
+          fi
           SCAN_RC=0
           timeout 300 bash scripts/ci/scan-acceptance-artifacts.sh web || SCAN_RC=$?
           echo "scan_rc=${SCAN_RC}" >> "$GITHUB_OUTPUT"
@@ -1066,8 +1079,40 @@ jobs:
           echo "scan_status=clean" >> "$GITHUB_OUTPUT"
           echo "safe=true" >> "$GITHUB_OUTPUT"
 
+      - name: A05 专用上传前脱敏与逐值检查
+        id: a05scan
+        if: always()
+        env:
+          REQUESTED_SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_scan_mode || 'none' }}
+        run: |
+          echo "safe=false" >> "$GITHUB_OUTPUT"
+          echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          FORCE_SCAN_MODE="$REQUESTED_SCAN_MODE"
+          if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ]; then
+            FORCE_SCAN_MODE=none
+            export FORCE_A05_SCAN_MODE=unsafe
+          else
+            export FORCE_A05_SCAN_MODE="$REQUESTED_SCAN_MODE"
+          fi
+          export FORCE_SCAN_MODE
+          SCAN_RC=0
+          timeout 300 bash scripts/ci/scan-acceptance-artifacts.sh a05 || SCAN_RC=$?
+          echo "scan_rc=${SCAN_RC}" >> "$GITHUB_OUTPUT"
+          if [ "$SCAN_RC" -ne 0 ]; then
+            if [ "$SCAN_RC" -eq 1 ]; then
+              echo "scan_status=match" >> "$GITHUB_OUTPUT"
+            else
+              echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"
+            fi
+            echo "::error::A05 专用凭据扫描未通过（rc=${SCAN_RC}，关联号 ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}）；不上传任何 Web 工件"
+            exit 1
+          fi
+          echo "scan_status=clean" >> "$GITHUB_OUTPUT"
+          echo "safe=true" >> "$GITHUB_OUTPUT"
+
       - name: 上传日志
-        if: always() && steps.scan.outputs.safe == 'true'
+        if: always() && steps.scan.outputs.safe == 'true' && steps.a05scan.outputs.safe == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: web-acceptance-${{ github.run_id }}
@@ -1076,6 +1121,7 @@ jobs:
             ${{ runner.temp }}/fake-ai.log
             ${{ runner.temp }}/preview.log
             ${{ runner.temp }}/scan-web.json
+            ${{ runner.temp }}/scan-a05.json
             ${{ runner.temp }}/a05-directory-browser.log
             ${{ runner.temp }}/a05-directory-browser
           retention-days: 14

@@ -2,8 +2,9 @@
 """Q01 / e377：静态断言 api-acceptance 工作流的出件门禁。
 
 硬规则：
-1. 三个上传步骤都必须带 `if: always() && steps.scan.outputs.safe == 'true'`；
-2. 三个扫描步骤必须有 `id: scan`，失败分支先写 `safe=false` 和
+1. 三个上传步骤都必须带扫描成功硬门禁；Web 上传还必须同时要求
+   A05 专用扫描 `steps.a05scan.outputs.safe == 'true'`；
+2. 四个扫描步骤必须有 `id: scan` 或 `id: a05scan`，失败分支先写 `safe=false` 和
    `scan_status=scanner-error`，成功才写 `scan_status=clean` / `safe=true`，
    并受 `force_scan_mode` 控制；
 3. 诊断不得直接 tail/cat 业务日志，也不得让 grep 回显完整日志行；
@@ -24,6 +25,10 @@ from pathlib import Path
 
 STEP_START = re.compile(r"^      - name: (.+)$")
 UPLOAD_GATE = "if: always() && steps.scan.outputs.safe == 'true'"
+A05_UPLOAD_GATE = (
+    "if: always() && steps.scan.outputs.safe == 'true'"
+    " && steps.a05scan.outputs.safe == 'true'"
+)
 SCAN_INIT_OUTPUTS = (
     'echo "safe=false" >> "$GITHUB_OUTPUT"\n'
     '          echo "scan_status=scanner-error" >> "$GITHUB_OUTPUT"'
@@ -48,6 +53,8 @@ FORBIDDEN_PATTERNS = [
 ]
 FAILURE_BRANCH = 'if [ "$SCAN_RC" -ne 0 ]; then'
 SAFE_TRUE = 'echo "safe=true" >> "$GITHUB_OUTPUT"'
+SCAN_ID_RE = re.compile(r"(?m)^\s*id: scan\s*$")
+A05_SCAN_ID_RE = re.compile(r"(?m)^\s*id: a05scan\s*$")
 
 
 def split_steps(text: str) -> list[tuple[str, str]]:
@@ -68,15 +75,19 @@ def validate(text: str) -> list[str]:
     errors: list[str] = []
     steps = split_steps(text)
 
-    scans = [(index, step) for index, (name, step) in enumerate(steps) if "id: scan" in step]
+    scans = [
+        (index, step)
+        for index, (name, step) in enumerate(steps)
+        if SCAN_ID_RE.search(step) or A05_SCAN_ID_RE.search(step)
+    ]
     uploads = [
         (index, name, step)
         for index, (name, step) in enumerate(steps)
         if "uses: actions/upload-artifact@" in step
     ]
 
-    if len(scans) != 3:
-        errors.append(f"扫描步骤应为 3 个，实际 {len(scans)} 个")
+    if len(scans) != 4:
+        errors.append(f"扫描步骤应为 4 个（3 组 + A05 专用），实际 {len(scans)} 个")
     if len(uploads) != 3:
         errors.append(f"上传步骤应为 3 个，实际 {len(uploads)} 个")
 
@@ -105,9 +116,41 @@ def validate(text: str) -> list[str]:
             elif "exit 1" not in step[failure_at:success_at]:
                 errors.append(f"扫描步骤 #{index} 失败分支未在 safe=true 前退出")
 
+    a05_scans = [(index, step) for index, step in scans if A05_SCAN_ID_RE.search(step)]
+    if len(a05_scans) != 1:
+        errors.append(f"A05 专用扫描步骤应恰好 1 个，实际 {len(a05_scans)} 个")
+    else:
+        a05_index, a05_step = a05_scans[0]
+        if "scan-acceptance-artifacts.sh a05" not in a05_step:
+            errors.append("A05 专用扫描步骤未调用 scan-acceptance-artifacts.sh a05")
+        if "FORCE_A05_SCAN_MODE" not in a05_step:
+            errors.append("A05 专用扫描步骤未接线 FORCE_A05_SCAN_MODE")
+        if "a05-unsafe" not in a05_step:
+            errors.append("A05 专用扫描步骤未处理 a05-unsafe 演练模式")
+
+    group_scans = [(index, step) for index, step in scans if SCAN_ID_RE.search(step)]
+    if len(group_scans) != 3:
+        errors.append(f"组扫描步骤应为 3 个，实际 {len(group_scans)} 个")
+    for index, step in group_scans:
+        if "a05-unsafe" not in step:
+            errors.append(f"组扫描步骤 #{index} 未把 a05-unsafe 映射为强制失败")
+
     for upload_index, name, step in uploads:
-        if UPLOAD_GATE not in step:
+        is_web = "name: web-acceptance-" in step
+        expected_gate = A05_UPLOAD_GATE if is_web else UPLOAD_GATE
+        if expected_gate not in step:
             errors.append(f"上传步骤「{name}」缺少扫描成功硬门禁")
+        if is_web:
+            if "${{ runner.temp }}/a05-directory-browser.log" not in step:
+                errors.append("Web 上传未包含 A05 日志")
+            if not re.search(
+                    r"(?m)^\s*\$\{\{ runner\.temp \}\}/a05-directory-browser\s*$",
+                    step):
+                errors.append("Web 上传未包含 A05 工件目录")
+            if not a05_scans:
+                errors.append("Web 上传没有 A05 专用扫描前置")
+            elif not any(scan_index < upload_index for scan_index, _ in a05_scans):
+                errors.append("A05 专用扫描未位于 Web 上传之前")
         if "if-no-files-found: error" not in step:
             errors.append(f"上传步骤「{name}」未禁止空工件静默成功")
         if not any(scan_index < upload_index for scan_index, _ in scans):
@@ -121,6 +164,8 @@ def validate(text: str) -> list[str]:
         errors.append("workflow_dispatch 未声明 force_scan_mode 输入")
     if not re.search(r"(?m)^          - mixed$", text):
         errors.append("force_scan_mode 缺少 mixed 演练选项")
+    if not re.search(r"(?m)^          - a05-unsafe$", text):
+        errors.append("force_scan_mode 缺少 a05-unsafe 演练选项")
     if 'bad "模拟上游响应异常（固定分类，不回显正文）"' not in text:
         errors.append("冒烟失败未使用固定分类文案")
     if 'bad "构建产物不可访问（http_status=$HTTP_STATUS）"' not in text:
@@ -187,6 +232,42 @@ def self_test(text: str) -> list[str]:
             "scan failure keeps safe=true",
             text.replace("exit 1", "exit 0"),
         ),
+        (
+            "web upload missing a05 gate",
+            text.replace(A05_UPLOAD_GATE, UPLOAD_GATE, 1),
+        ),
+        (
+            "a05 scan removed",
+            text.replace("id: a05scan", "id: a05scan-removed", 1),
+        ),
+        (
+            "a05 scan failure keeps safe=true",
+            text.replace(
+                '不上传任何 Web 工件"\n            exit 1',
+                '不上传任何 Web 工件"\n            exit 0',
+                1),
+        ),
+        (
+            "web upload omits a05 artifact",
+            text.replace(
+                "            ${{ runner.temp }}/a05-directory-browser\n",
+                "",
+                1),
+        ),
+        (
+            "a05 scan missing forced mode",
+            text.replace("FORCE_A05_SCAN_MODE", "REMOVED_A05_MODE"),
+        ),
+        (
+            "group scans do not map a05-unsafe",
+            text.replace(
+                'if [ "$FORCE_SCAN_MODE" = "a05-unsafe" ]; then',
+                'if false; then'),
+        ),
+        (
+            "missing a05-unsafe option",
+            text.replace("          - a05-unsafe\n", ""),
+        ),
     ]
     for label, mutated in mutations:
         if mutated == text:
@@ -217,9 +298,9 @@ def main(argv: list[str]) -> int:
             print(f"::error::上传门禁静态检查失败：{error}")
         return 1
 
-    print(f"✅ 上传门禁静态检查通过：{path}（3 个扫描步骤、3 个硬门禁上传、诊断无完整日志行）")
+    print(f"✅ 上传门禁静态检查通过：{path}（4 个扫描步骤、3 个硬门禁上传、A05 独立门禁、诊断无完整日志行）")
     if selftest:
-        print("✅ 检查器自测通过：9 个变异均被检出")
+        print("✅ 检查器自测通过：16 个变异均被检出")
     return 0
 
 

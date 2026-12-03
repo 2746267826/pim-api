@@ -662,6 +662,53 @@ public sealed class OpsLogsFileIdentityTests : IDisposable
         Assert.Equal(40002, forgedEx.ErrorCode);
     }
 
+    [Fact]
+    public async Task Query_AppendAfterLengthSample_NextPageAcceptsIssuedCursor()
+    {
+        var logs = Path.Combine(_root, "logs-append");
+        Directory.CreateDirectory(logs);
+        var path = Path.Combine(logs, "pim-api-20261204.jsonl");
+
+        static string Line(int index)
+            => $"{{\"@t\":\"2026-12-04T00:00:{index:00}Z\",\"@m\":\"append-{index}\"}}";
+
+        var initial = Enumerable.Range(0, 3).Select(Line).ToArray();
+        var appendedDuringRead = Enumerable.Range(3, 5).Select(Line).ToArray();
+        var appendedBetweenPages = Enumerable.Range(8, 2).Select(Line).ToArray();
+        await File.WriteAllLinesAsync(path, initial);
+
+        var service = new OpsLogsService(logs);
+        var appended = false;
+        service.OnQueryLengthSampledAsync = async _ =>
+        {
+            if (appended) return;
+            appended = true;
+            // 长度取样之后、页读取期间同一文件对象继续追加多页记录。
+            await File.AppendAllLinesAsync(path, appendedDuringRead);
+        };
+
+        // Limit 必须大于取样时的记录数，让第一页读到取样后追加的记录，
+        // 从而在旧实现上产生 NextOffset > Length 的自拒绝游标。
+        var page1 = await service.QueryAsync(new OpsLogsQuery { Limit = 5 });
+        var expectedPage1 = initial.Concat(appendedDuringRead).Take(5).ToArray();
+        Assert.Equal(expectedPage1, page1.Lines);
+        Assert.NotNull(page1.NextCursor);
+
+        service.OnQueryLengthSampledAsync = null;
+        await File.AppendAllLinesAsync(path, appendedBetweenPages);
+
+        // 服务自己签发的游标必须由下一页接受；追加记录完整且不重复。
+        var page2 = await service.QueryAsync(new OpsLogsQuery
+        {
+            Limit = 50,
+            Cursor = page1.NextCursor
+        });
+        var collected = page1.Lines.Concat(page2.Lines).ToList();
+        Assert.Equal(initial.Concat(appendedDuringRead).Concat(appendedBetweenPages), collected);
+        Assert.Equal(collected.Count, collected.Distinct().Count());
+        Assert.Null(page2.NextCursor);
+    }
+
     private static (string FileName, long Offset) DecodeCursor(string cursor)
     {
         var decoded = System.Text.Encoding.UTF8.GetString(

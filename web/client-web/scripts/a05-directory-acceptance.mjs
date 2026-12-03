@@ -12,7 +12,6 @@
  * and after moves. Tokens and the generated password are never written to the
  * artifact directory or printed.
  */
-import { chromium } from 'playwright'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -25,11 +24,6 @@ const ARTIFACT = process.env.A05_ARTIFACT_DIR ?? '/tmp/a05-browser'
 const PASSWORD = process.env.A05_ACCEPTANCE_PASSWORD ?? ''
 const ADMIN_USERNAME = process.env.A05_ADMIN_USERNAME ?? ''
 const ADMIN_PASSWORD = process.env.A05_ADMIN_PASSWORD ?? ''
-if (!PASSWORD || !ADMIN_USERNAME || !ADMIN_PASSWORD) {
-  console.error('A05_ACCEPTANCE_PASSWORD, A05_ADMIN_USERNAME and A05_ADMIN_PASSWORD are required')
-  process.exit(2)
-}
-mkdirSync(ARTIFACT, { recursive: true })
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 
 const checks = []
@@ -41,15 +35,78 @@ const emailA = `${accountA}@example.invalid`
 const emailB = `${accountB}@example.invalid`
 let activePage = null
 
+const RUN_CORRELATION = (() => {
+  const id = String(process.env.GITHUB_RUN_ID ?? '').replace(/\D/g, '').slice(0, 20) || 'local'
+  const attempt = String(process.env.GITHUB_RUN_ATTEMPT ?? '').replace(/\D/g, '').slice(0, 4) || '0'
+  return `${id}-${attempt}`
+})()
+
+const FIXED_CATEGORIES = new Set([
+  'scenario-error', 'scenario-exception', 'runtime-error', 'transport-error',
+])
+const BUSINESS_CODE_LABELS = new Map([
+  [40000, 'bad-request'],
+  [40002, 'invalid-cursor'],
+  [40010, 'invalid-arguments'],
+  [40011, 'invalid-arguments'],
+  [40100, 'unauthorized'],
+  [40300, 'forbidden'],
+  [40301, 'forbidden'],
+  [40400, 'not-found'],
+  [40401, 'not-found'],
+  [40900, 'conflict'],
+  [40901, 'conflict'],
+  [42900, 'rate-limited'],
+  [50000, 'server-error'],
+])
+const SAFE_STRING_DETAILS = new Set(['root', 'note-not-found', 'undefined', 'true', 'false'])
+const INTEGER_DETAIL_KEYS = new Set(['total', 'items', 'count', 'bytes', 'expected', 'actual'])
+const SESSION_LABELS = new Set(['session-a', 'session-a2', 'session-b'])
+
+function boundedInteger(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 1_000_000_000
+    ? String(value)
+    : 'invalid'
+}
+
+// 扫描前控制台只允许固定类型、固定分类、固定业务码和关联号。
+// 响应正文、解析结果、上游 message、异常消息一律不能作为 detail 进入这里。
+function formatDetail(detail) {
+  if (typeof detail === 'string') {
+    return SAFE_STRING_DETAILS.has(detail) ? ` :: ${detail}` : ''
+  }
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return ''
+  const parts = []
+  for (const [key, value] of Object.entries(detail)) {
+    if (key === 'status') {
+      parts.push(`status=${Number.isInteger(value) && value >= 0 && value <= 999 ? value : 'invalid'}`)
+    } else if (INTEGER_DETAIL_KEYS.has(key)) {
+      parts.push(`${key}=${boundedInteger(value)}`)
+    } else if (key === 'match') {
+      parts.push(`match=${value === true ? 'true' : value === false ? 'false' : 'invalid'}`)
+    } else if (key === 'code') {
+      parts.push(`code=${BUSINESS_CODE_LABELS.get(value) ?? 'unmapped'}`)
+    } else if (key === 'category') {
+      parts.push(`category=${FIXED_CATEGORIES.has(value) ? value : 'other'}`)
+    } else if (key === 'run') {
+      parts.push(`run=${String(value).replace(/[^0-9-]/g, '').slice(0, 32) || 'invalid'}`)
+    } else {
+      parts.push(`${key}=invalid`)
+    }
+  }
+  return parts.length ? ` :: ${parts.join(' ')}` : ''
+}
+
 function check(name, ok, detail = '') {
-  checks.push({ name, ok, detail })
-  console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ` :: ${detail}` : ''}`)
-  return ok
+  const safeName = typeof name === 'string' ? name : 'unnamed-check'
+  const suffix = formatDetail(detail)
+  checks.push({ name: safeName, ok: ok === true, detail: suffix })
+  console.log(`${ok === true ? 'PASS' : 'FAIL'} ${safeName}${suffix}`)
+  return ok === true
 }
 
 function must(name, ok, detail = '') {
-  check(name, ok, detail)
-  if (!ok) throw new Error(`${name}${detail ? `: ${detail}` : ''}`)
+  if (!check(name, ok, detail)) throw new Error('scenario-failed')
 }
 
 function sha256(bytes) {
@@ -67,8 +124,8 @@ function fileIdentity(relativePath) {
       gitBlob: git(['hash-object', relativePath]),
       sha256: sha256(readFileSync(path.join(REPO_ROOT, relativePath))),
     }
-  } catch (error) {
-    return { path: relativePath, gitBlob: null, sha256: null, error: error.message }
+  } catch {
+    return { path: relativePath, gitBlob: null, sha256: null, error: 'identity-unavailable' }
   }
 }
 
@@ -93,13 +150,42 @@ function dataOf(payload) {
 
 function safeError(response) {
   const payload = response?.json
-  const container = payload && typeof payload === 'object' ? payload : {}
+  const container = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}
   const data = dataOf(payload)
-  const code = container.code ?? container.errorCode ?? data?.code ?? data?.errorCode
-  const message = container.message ?? container.error ?? data?.message ?? data?.error ?? ''
-  return `status=${response?.status ?? 0}${code != null ? ` code=${code}` : ''}` +
-    `${message ? ` message=${String(message).slice(0, 120)}` : ''}`
+  const dataContainer = data && typeof data === 'object' && !Array.isArray(data) ? data : {}
+  const code = container.code ?? container.errorCode ??
+    dataContainer.code ?? dataContainer.errorCode
+  return { status: response?.status, code }
 }
+
+if (process.env.A05_SAFE_OUTPUT_SELF_TEST === '1') {
+  // 扫描前输出自检：响应 message、解析结果、异常消息和任意自由文本
+  // 都不得进入 stdout/stderr。只有固定分类、数字和关联号可以出现。
+  const sentinel = process.env.A05_SELF_TEST_SENTINEL || 'A05-SELF-SECRET'
+  const fake = {
+    status: 500,
+    json: {
+      code: 49999,
+      message: `response ${sentinel}`,
+      data: { code: 49998, message: `nested ${sentinel}` },
+    },
+  }
+  check('输出自检响应失败', false, safeError(fake))
+  check('输出自检解析失败', false, `parsed ${sentinel}`)
+  try {
+    must('输出自检场景异常', false, safeError(fake))
+  } catch {
+    console.error(`输出自检异常路径 category=scenario-exception run=${RUN_CORRELATION}`)
+  }
+  console.log(`status=clean selfTest=a05-output run=${RUN_CORRELATION}`)
+  process.exit(0)
+}
+
+if (!PASSWORD || !ADMIN_USERNAME || !ADMIN_PASSWORD) {
+  console.error(`A05 缺少必要环境变量 category=configuration run=${RUN_CORRELATION}`)
+  process.exit(2)
+}
+mkdirSync(ARTIFACT, { recursive: true })
 
 async function api(method, requestPath, options = {}) {
   const headers = { Accept: 'application/json' }
@@ -118,8 +204,8 @@ async function api(method, requestPath, options = {}) {
       try { json = JSON.parse(bytes.toString('utf8')) } catch { /* non-JSON response */ }
     }
     return { status: response.status, json, bytes, headers: response.headers }
-  } catch (error) {
-    return { status: 0, json: null, bytes: Buffer.alloc(0), transportError: error.message }
+  } catch {
+    return { status: 0, json: null, bytes: Buffer.alloc(0), transportError: 'transport-error' }
   }
 }
 
@@ -224,13 +310,13 @@ async function materialIdentity(token, noteId) {
       'GET', `/api/v1/native-notes/versions/${versionId}/files/${file.index}`,
       { token, raw: true })
     must(`读取原包文件 ${file.index}`, downloaded.status === 200,
-      `status=${downloaded.status}`)
+      { status: downloaded.status })
     must(`原包文件 ${file.index} 长度与清单一致`,
       downloaded.bytes.length === file.sizeBytes,
-      `manifest=${file.sizeBytes} actual=${downloaded.bytes.length}`)
+      { expected: file.sizeBytes, actual: downloaded.bytes.length })
     must(`原包文件 ${file.index} SHA-256 与清单一致`,
       sha256(downloaded.bytes) === file.sha256,
-      `manifest=${file.sha256} actual=${sha256(downloaded.bytes)}`)
+      { match: sha256(downloaded.bytes) === file.sha256 })
     hash.update(`\n${file.index}:${file.sha256}:${downloaded.bytes.length}:`)
     hash.update(downloaded.bytes)
     files.push({
@@ -276,13 +362,15 @@ function browserContext(browser) {
 }
 
 async function openBrowserPage(browser, label) {
+  const safeLabel = SESSION_LABELS.has(label) ? label : 'session-unknown'
   const context = await browserContext(browser)
   await context.addInitScript(({ base }) => {
     localStorage.setItem('pim.apiBase', base)
   }, { base: API })
   const page = await context.newPage()
   page.setDefaultTimeout(30_000)
-  page.on('pageerror', (error) => console.error(`[${label}] pageerror: ${error.message}`))
+  page.on('pageerror', () => console.error(
+    `pageerror category=runtime-error ${safeLabel} run=${RUN_CORRELATION}`))
   page.on('dialog', (dialog) => void dialog.accept())
   return { context, page }
 }
@@ -431,7 +519,7 @@ async function assertDirectoryLoadsWithRecycledNote(page, token, folderId, folde
     directory.total === directory.items.length &&
     directory.items.every((item) => item.noteId !== recycledNoteId) &&
     directory.items.some((item) => item.noteId === activeNoteId),
-    `total=${directory.total} items=${directory.items.length}`)
+    { total: directory.total, items: directory.items.length })
   await screenshot(page, screenshotName)
 }
 
@@ -456,7 +544,7 @@ async function checkRootScope(page, token, folderIds, noteIds) {
   const rootPage = await listDirectory(token, null, false)
   check('API 根目录只返回直属笔记',
     rootPage.total === 1 && rootPage.items[0]?.noteId === noteIds.root,
-    `total=${rootPage.total}`)
+    { total: rootPage.total })
   check('API 根目录 folders 为当前层顶层目录',
     rootPage.folders.some((folder) => folder.folderId === folderIds.archive))
   await screenshot(page, '01-root.png')
@@ -466,7 +554,7 @@ async function runEdgeApiChecks(token) {
   const swagger = await api('GET', '/swagger/v1/swagger.json')
   const beginResponses = swagger.json?.paths?.['/api/v1/native-notes/versions']?.post?.responses ?? {}
   check('Test Swagger 的上传入口声明 404 目录错误',
-    Boolean(beginResponses['404']), `swagger=${swagger.status}`)
+    Boolean(beginResponses['404']), { status: swagger.status })
 
   const duplicateName = `同层重名-${suffix}`
   const first = await api('POST', '/api/v1/native-notes/folders', {
@@ -475,7 +563,7 @@ async function runEdgeApiChecks(token) {
   must('API 同层首个目录创建成功', first.status === 200, safeError(first))
   const firstFolder = dataOf(first.json)
   check('API 新建目录名称去首尾空白', firstFolder?.name === duplicateName,
-    `name=${firstFolder?.name}`)
+    { match: firstFolder?.name === duplicateName })
   const duplicate = await api('POST', '/api/v1/native-notes/folders', {
     token, body: { name: duplicateName.toUpperCase() },
   })
@@ -503,6 +591,9 @@ async function runEdgeApiChecks(token) {
 }
 
 async function run() {
+  // 自检模式必须先于 Playwright 加载：workflow 静态门禁 job 不安装
+  // node_modules，但必须能验证扫描前输出边界。
+  const { chromium } = await import('playwright')
   const adminToken = await loginAdmin()
   const tokenA = await createAccountA(adminToken)
   const tokenB = await createSecondAccount(adminToken)
@@ -534,10 +625,11 @@ async function run() {
     const childIdentityBefore = await materialIdentity(tokenA, childNoteId)
     const childCardBefore = await cardSnapshot(page, childNoteId)
     check('目录内新建笔记实际归属子目录',
-      childCardBefore.folderId === childFolder.folderId, `folder=${childCardBefore.folderId}`)
+      childCardBefore.folderId === childFolder.folderId,
+      { match: childCardBefore.folderId === childFolder.folderId })
     check('子笔记显示实际路径',
       childCardBefore.actualPath === '实际位置：项目 / 子目录',
-      childCardBefore.actualPath)
+      { match: childCardBefore.actualPath === '实际位置：项目 / 子目录' })
 
     await openFolderById(page, project.folderId, '项目')
     const projectNoteId = await createNoteViaUi(page, '项目笔记', '项目里的正文')
@@ -554,14 +646,14 @@ async function run() {
     await openFolderById(page, project.folderId, '项目')
     const parentPage = await listDirectory(tokenA, project.folderId, true)
     check('父目录默认汇总后代笔记', parentPage.total === 2,
-      `total=${parentPage.total}`)
+      { total: parentPage.total })
     const projectCard = await cardSnapshot(page, projectNoteId)
     const childCardInProject = await cardSnapshot(page, childNoteId)
     check('父目录直属笔记路径', projectCard.actualPath === '实际位置：项目',
-      projectCard.actualPath)
+      { match: projectCard.actualPath === '实际位置：项目' })
     check('父目录后代笔记显示完整路径',
       childCardInProject.actualPath === '实际位置：项目 / 子目录',
-      childCardInProject.actualPath)
+      { match: childCardInProject.actualPath === '实际位置：项目 / 子目录' })
     await screenshot(page, '02-parent-default.png')
 
     // Controlled checkbox: click and wait for the resulting directory read instead of
@@ -572,7 +664,7 @@ async function run() {
       .waitFor({ state: 'detached' })
     const directPage = await listDirectory(tokenA, project.folderId, false)
     check('仅本层排除后代笔记', directPage.total === 1 &&
-      directPage.items[0]?.noteId === projectNoteId, `total=${directPage.total}`)
+      directPage.items[0]?.noteId === projectNoteId, { total: directPage.total })
     check('仅本层仍显示当前层文件夹',
       directPage.folders.some((folder) => folder.folderId === childFolder.folderId))
     await screenshot(page, '03-only-layer.png')
@@ -638,7 +730,7 @@ async function run() {
     const movedChildCard = await cardSnapshot(page, childNoteId)
     check('目录移动后子笔记路径更新',
       movedChildCard.actualPath === '实际位置：归档 / 项目改名 / 子目录',
-      movedChildCard.actualPath)
+      { match: movedChildCard.actualPath === '实际位置：归档 / 项目改名 / 子目录' })
     check('目录移动后子笔记 folderId 稳定',
       movedChildCard.folderId === childFolder.folderId)
     const foldersAfterMove = await listFolders(tokenA)
@@ -651,31 +743,32 @@ async function run() {
     const archivePage = await listDirectory(tokenA, archive.folderId, true)
     const movedProjectNote = archivePage.items.find((item) => item.noteId === projectNoteId)
     check('单篇移动后实际归属归档',
-      movedProjectNote?.folderId === archive.folderId, `folder=${movedProjectNote?.folderId}`)
+      movedProjectNote?.folderId === archive.folderId,
+      { match: movedProjectNote?.folderId === archive.folderId })
     check('单篇移动后路径为归档',
       movedProjectNote?.folderPath?.map((segment) => segment.name).join(' / ') === '归档')
     const projectIdentityAfter = await materialIdentity(tokenA, projectNoteId)
     check('单篇移动后原 noteId、版本与原包内容不变',
       projectIdentityAfter.contentSha256 === projectIdentityBefore.contentSha256 &&
       projectIdentityAfter.versionId === projectIdentityBefore.versionId,
-      `before=${projectIdentityBefore.contentSha256} after=${projectIdentityAfter.contentSha256}`)
+      { match: projectIdentityAfter.contentSha256 === projectIdentityBefore.contentSha256 })
 
     await openFolderById(page, archive.folderId, '归档')
     await page.getByRole('heading', { name: '归档', exact: true }).waitFor()
     const archiveDefault = await listDirectory(tokenA, archive.folderId, true)
     check('归档默认汇总直属与后代笔记', archiveDefault.total === 2,
-      `total=${archiveDefault.total}`)
+      { total: archiveDefault.total })
     const childCardFinal = await cardSnapshot(page, childNoteId)
     check('归档默认视图显示后代完整路径',
       childCardFinal.actualPath === '实际位置：归档 / 项目改名 / 子目录',
-      childCardFinal.actualPath)
+      { match: childCardFinal.actualPath === '实际位置：归档 / 项目改名 / 子目录' })
     await page.getByLabel('包含子文件夹笔记', { exact: true }).click()
     await page.waitForURL(/[?&]subtree=0(?:&|$)/)
     await page.locator(`article[data-note-id="${childNoteId}"]`)
       .waitFor({ state: 'detached' })
     const archiveOnly = await listDirectory(tokenA, archive.folderId, false)
     check('归档仅本层只剩直属笔记', archiveOnly.total === 1 &&
-      archiveOnly.items[0]?.noteId === projectNoteId, `total=${archiveOnly.total}`)
+      archiveOnly.items[0]?.noteId === projectNoteId, { total: archiveOnly.total })
     await page.getByLabel('包含子文件夹笔记', { exact: true }).click()
     await page.waitForURL((url) => !url.search.includes('subtree=0'))
     await page.locator(`article[data-note-id="${childNoteId}"]`).waitFor()
@@ -749,16 +842,17 @@ async function run() {
     const savedRootDraftNoteId = new URL(page.url()).searchParams.get('note')
     must('根草稿首次保存生成 noteId', Boolean(savedRootDraftNoteId))
     check('根草稿首次保存请求已捕获', beginBodies.length === 1,
-      `begin=${beginBodies.length}`)
+      { count: beginBodies.length })
     const savedRootDraftBody = beginBodies.at(-1) ?? {}
     check('根草稿首次保存不发送命名目录归属',
-      savedRootDraftBody.folderId == null, `folderId=${savedRootDraftBody.folderId ?? 'undefined'}`)
+      savedRootDraftBody.folderId == null,
+      { match: savedRootDraftBody.folderId == null })
     const rootAfterDraft = await listDirectory(tokenA, null, false)
     const savedRootDraft = rootAfterDraft.items.find((item) =>
       item.noteId === savedRootDraftNoteId)
     check('根草稿首次保存后实际归属根目录',
       savedRootDraft?.folderId == null && savedRootDraft?.noteId === savedRootDraftNoteId,
-      `folder=${savedRootDraft ? (savedRootDraft.folderId ?? 'root') : 'note-not-found'}`)
+      { match: savedRootDraft?.folderId == null })
     await page.locator(`article[data-note-id="${savedRootDraftNoteId}"]`).waitFor()
     await screenshot(page, '07-root-draft-regression.png')
 
@@ -772,12 +866,15 @@ async function run() {
       afterRepeatedComplete.total === 1 &&
       afterRepeatedComplete.items[0]?.noteId === childNoteId &&
       afterRepeatedComplete.items[0]?.folderId === childFolder.folderId,
-      `total=${afterRepeatedComplete.total} folder=${afterRepeatedComplete.items[0]?.folderId}`)
+      {
+        total: afterRepeatedComplete.total,
+        match: afterRepeatedComplete.items[0]?.folderId === childFolder.folderId,
+      })
     const childIdentityAfterComplete = await materialIdentity(tokenA, childNoteId)
     check('移动后原 noteId、版本与原包内容不变',
       childIdentityAfter.contentSha256 === childIdentityBefore.contentSha256 &&
       childIdentityAfter.versionId === childIdentityBefore.versionId,
-      `before=${childIdentityBefore.contentSha256} after=${childIdentityAfter.contentSha256}`)
+      { match: childIdentityAfter.contentSha256 === childIdentityBefore.contentSha256 })
     check('重复 complete 后原包内容不变',
       childIdentityAfterComplete.contentSha256 === childIdentityBefore.contentSha256 &&
       childIdentityAfterComplete.versionId === childIdentityBefore.versionId)
@@ -788,10 +885,11 @@ async function run() {
     const secondRead = await cardSnapshot(sessionA2.page, childNoteId)
     check('同账号第二会话读回同一 noteId', secondRead.noteId === childNoteId)
     check('同账号第二会话读回同一 folderId',
-      secondRead.folderId === childFolder.folderId, `folder=${secondRead.folderId}`)
+      secondRead.folderId === childFolder.folderId,
+      { match: secondRead.folderId === childFolder.folderId })
     check('同账号第二会话读回同一实际路径',
       secondRead.actualPath === '实际位置：归档 / 项目改名 / 子目录',
-      secondRead.actualPath)
+      { match: secondRead.actualPath === '实际位置：归档 / 项目改名 / 子目录' })
     await screenshot(sessionA2.page, '05-second-session.png')
 
     const sessionB = await openBrowserPage(browser, 'session-b')
@@ -805,7 +903,7 @@ async function run() {
       await sessionB.page.locator(`article[data-note-id="${childNoteId}"]`).count() === 0)
     await screenshot(sessionB.page, '06-account-b.png')
     const foldersB = await listFolders(tokenB)
-    check('账号乙目录索引为空', foldersB.length === 0, `count=${foldersB.length}`)
+    check('账号乙目录索引为空', foldersB.length === 0, { count: foldersB.length })
     const foreignFolder = await api(
       'GET', `/api/v1/native-notes/directory?folderId=${archive.folderId}`, { token: tokenB })
     check('账号乙不能读取甲目录', foreignFolder.status === 404,
@@ -889,7 +987,8 @@ async function run() {
     const restoredRootCard = await cardSnapshot(page, recycledRootNoteId)
     check('回收根笔记恢复后仍实际归属根目录',
       restoredRootCard.folderId === null &&
-      restoredRootCard.actualPath === '实际位置：根目录', restoredRootCard.actualPath)
+      restoredRootCard.actualPath === '实际位置：根目录',
+      { match: restoredRootCard.folderId === null && restoredRootCard.actualPath === '实际位置：根目录' })
 
     await openFolderById(page, archive.folderId, '归档')
     const recycledArchiveTitle = `回收归档笔记-${suffix}`
@@ -905,7 +1004,7 @@ async function run() {
     check('回收目录笔记恢复后仍实际归属归档',
       restoredArchiveCard.folderId === archive.folderId &&
       restoredArchiveCard.actualPath === '实际位置：归档',
-      `${restoredArchiveCard.folderId} ${restoredArchiveCard.actualPath}`)
+      { match: restoredArchiveCard.folderId === archive.folderId && restoredArchiveCard.actualPath === '实际位置：归档' })
     const recycledArchiveAfter = await materialIdentity(tokenA, recycledArchiveNoteId)
     check('回收恢复后原 noteId、版本与原包内容不变',
       recycledArchiveAfter.versionId === recycledArchiveIdentity.versionId &&
@@ -949,7 +1048,7 @@ try {
   await run()
 } catch (error) {
   scenarioError = error
-  check('目录浏览器验收场景完成', false, error.message)
+  check('目录浏览器验收场景完成', false, { category: 'scenario-error' })
   try {
     if (activePage) await screenshot(activePage, '99-failure.png')
   } catch { /* screenshot is best effort */ }
@@ -966,9 +1065,9 @@ try {
     passed,
     failed,
     total: checks.length,
-    error: scenarioError?.message ?? null,
+    error: scenarioError ? 'scenario-failed' : null,
     checks,
   }, null, 2))
-  console.log(`\nA05 browser acceptance: ${passed} PASS / ${failed} FAIL / ${checks.length} total`)
+  console.log(`\nA05 browser acceptance: ${passed} PASS / ${failed} FAIL / ${checks.length} total run=${RUN_CORRELATION}`)
   process.exitCode = failed === 0 && scenarioError === null ? 0 : 1
 }

@@ -8,7 +8,7 @@ root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pim-scan-gates.XXXXXX")"
 trap 'rm -rf -- "$root"' EXIT
 
 value_names=(
-  bootstrap-token acceptance-password
+  bootstrap-token acceptance-password a05-password
   bootstrap-token-a bootstrap-token-b first-admin-password
   bootstrap-token-rate-a bootstrap-token-rate-b rate-limit-password
 )
@@ -17,13 +17,25 @@ log_names=(
   api-a.log api-b.log first-admin-acceptance.log
   api-rate-a.log api-rate-b.log rate-limit-acceptance.log
   fake-ai.log preview.log
+  a05-directory-browser.log
 )
 
-for group in api multiprocess web; do
+seed_a05_artifacts() {
+  local dir="$1"
+  mkdir -p "$dir/a05-directory-browser"
+  printf 'PNG-A05-1\n' > "$dir/a05-directory-browser/01-root.png"
+  printf 'PNG-A05-2\n' > "$dir/a05-directory-browser/02-parent.png"
+  printf '{"noteId":"synthetic"}\n' > "$dir/a05-directory-browser/identities.json"
+  printf '0123456789abcdef  a05-directory-browser.log\n' \
+    > "$dir/a05-directory-browser/SHA256SUMS"
+}
+
+for group in api multiprocess web a05; do
   case "$group" in
     api) file_count=3; value_count=2 ;;
     multiprocess) file_count=6; value_count=6 ;;
-    web) file_count=3; value_count=2 ;;
+    web) file_count=8; value_count=3 ;;
+    a05) file_count=5; value_count=3 ;;
   esac
 
   for mode in clean unsafe scanner-error; do
@@ -39,6 +51,9 @@ for group in api multiprocess web; do
         > "$dir/$name"
     done
     printf '%s\n' '{"status":"clean","count":1}' > "$dir/ops-logs-evidence.json"
+    case "$group" in
+      web|a05) seed_a05_artifacts "$dir" ;;
+    esac
 
     expected=0
     force_mode=none
@@ -91,6 +106,7 @@ for group in api multiprocess web; do
     api) match_file="$match_dir/api.log" ;;
     multiprocess) match_file="$match_dir/api-a.log" ;;
     web) match_file="$match_dir/api.log" ;;
+    a05) match_file="$match_dir/a05-directory-browser.log" ;;
   esac
   printf '%s\n' "{\"@m\":\"$jwt\"}" >> "$match_file"
   match_out="$match_dir/helper.out"
@@ -113,6 +129,28 @@ for group in api multiprocess web; do
   fi
   echo "status=ok group=${group} mode=match rc=${match_rc}"
 done
+
+# A05 专用门禁必须独立失败：组扫描保持 clean，只有 A05 覆盖开关强制命中。
+a05_only="$root/a05-only-unsafe"
+cp -a "$root/a05-clean" "$a05_only"
+a05_only_out="$a05_only/helper.out"
+a05_only_rc=0
+env \
+  RUNNER_TEMP="$a05_only" \
+  FORCE_SCAN_MODE=none \
+  FORCE_A05_SCAN_MODE=unsafe \
+  GITHUB_RUN_ID=selftest \
+  GITHUB_RUN_ATTEMPT=1 \
+  GITHUB_JOB=scan-a05-only-unsafe \
+  bash "$repo_root/scripts/ci/scan-acceptance-artifacts.sh" a05 \
+  > "$a05_only_out" 2>&1 || a05_only_rc=$?
+if [ "$a05_only_rc" -ne 1 ] \
+  || ! grep -Fq '演练：强制扫描命中' "$a05_only_out" \
+  || ! grep -Fq 'selftest-1-scan-a05-only-unsafe' "$a05_only_out"; then
+  echo "::error::scan-gates a05/only-unsafe: rc=${a05_only_rc} expected=1 with correlation"
+  exit 1
+fi
+echo "status=ok group=a05 mode=only-unsafe rc=${a05_only_rc}"
 
 timeout_dir="$root/api-timeout"
 cp -a "$root/api-clean" "$timeout_dir"
@@ -292,6 +330,80 @@ assert_io_console_clean permission-artifact "$permission_out"
 echo "status=ok group=api mode=permission-artifact rc=${permission_rc}"
 
 chmod -R u+rwX "$python_io" 2>/dev/null || true
+
+# ── 通用脱敏的 shell 打开失败：三组都必须只输出固定诊断 ─────────────
+# 复审 6161313617 阻断 2：重定向在 2>/dev/null 之前打开不可读输入时，
+# shell 自己会把原始路径和权限错误写到 stderr；必须在调用边界捕获。
+for group in api multiprocess web; do
+  shell_io="$io_root/$group-unreadable"
+  mkdir -p "$shell_io"
+  for name in "${value_names[@]}"; do
+    printf 'V%s\n' "$(openssl rand -hex 18)" > "$shell_io/$name"
+  done
+  for name in "${log_names[@]}"; do
+    printf '%s\n' "$io_marker" > "$shell_io/$name"
+  done
+  seed_a05_artifacts "$shell_io"
+  case "$group" in
+    api) unreadable="$shell_io/api.log" ;;
+    multiprocess) unreadable="$shell_io/api-a.log" ;;
+    web) unreadable="$shell_io/api.log" ;;
+  esac
+  chmod 000 "$unreadable"
+  if cat -- "$unreadable" >/dev/null 2>&1; then
+    # root 下 000 仍可读；用目录触发同一条“输入不可读”路径。
+    rm -f -- "$unreadable"
+    mkdir -p "$unreadable"
+  fi
+  shell_out="$shell_io/helper.out"
+  shell_rc=0
+  env \
+    RUNNER_TEMP="$shell_io" \
+    FORCE_SCAN_MODE=none \
+    GITHUB_RUN_ID=selftest \
+    GITHUB_RUN_ATTEMPT=1 \
+    GITHUB_JOB="scan-$group-unreadable" \
+    bash "$repo_root/scripts/ci/scan-acceptance-artifacts.sh" "$group" \
+    > "$shell_out" 2>&1 || shell_rc=$?
+  if [ "$shell_rc" -ne 2 ] \
+    || ! grep -Fq '通用脱敏失败' "$shell_out" \
+    || ! grep -Fq "selftest-1-scan-$group-unreadable" "$shell_out"; then
+    echo "::error::scan-gates shell-io/${group}: rc=${shell_rc} expected=2 with correlation"
+    exit 1
+  fi
+  for forbidden in \
+    'Traceback' 'PermissionError' 'IsADirectoryError' 'Permission denied' \
+    'Is a directory' 'No such file or directory' 'Errno' '权限' \
+    "$shell_io" "$io_marker"; do
+    if grep -Fq -- "$forbidden" "$shell_out"; then
+      echo "::error::scan-gates shell-io/${group}: 控制台出现禁止文本 ${forbidden}"
+      exit 1
+    fi
+  done
+  chmod -R u+rwX "$shell_io" 2>/dev/null || true
+  echo "status=ok group=${group} mode=unreadable-shell-io rc=${shell_rc}"
+done
+
+# ── A05 扫描前控制台：响应/解析/异常只允许固定类型与关联号 ──────────
+a05_out="$io_root/a05-output.out"
+a05_rc=0
+env \
+  A05_SAFE_OUTPUT_SELF_TEST=1 \
+  A05_SELF_TEST_SENTINEL="$io_sentinel" \
+  node "$repo_root/web/client-web/scripts/a05-directory-acceptance.mjs" \
+  > "$a05_out" 2>&1 || a05_rc=$?
+if [ "$a05_rc" -ne 0 ] \
+  || ! grep -Fq 'selfTest=a05-output' "$a05_out"; then
+  echo "::error::scan-gates a05/output-self-test: rc=${a05_rc} expected=0"
+  exit 1
+fi
+for forbidden in "$io_sentinel" 'response ' 'nested ' 'parsed ' 'message='; do
+  if grep -Fq -- "$forbidden" "$a05_out"; then
+    echo "::error::scan-gates a05/output-self-test: 控制台出现自由文本 ${forbidden}"
+    exit 1
+  fi
+done
+echo "status=ok group=a05 mode=output-self-test rc=${a05_rc}"
 
 python3 "$repo_root/scripts/ci/acceptance_output.py" --self-test
 python3 "$repo_root/scripts/ci/api-acceptance.py" --self-test
