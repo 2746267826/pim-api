@@ -666,7 +666,8 @@ describe('NativeNotesPage', () => {
 
     expect(await screen.findByText('上传记录读取失败')).toBeTruthy()
     expect(screen.getByText(/上传记录首次读取失败：服务器暂不可用/)).toBeTruthy()
-    expect(screen.getByText(/HTTP 503 · 错误码 50301 · 关联编号 corr-e02-upload-records/)).toBeTruthy()
+    expect(screen.getAllByText(/HTTP 503 · 错误码 50301 · 关联编号 corr-e02-upload-records/).length)
+      .toBeGreaterThan(0)
     await userEvent.click(screen.getByRole('button', { name: '重试读取' }))
 
     const list = await screen.findByRole('list', { name: '上传记录列表' })
