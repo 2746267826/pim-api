@@ -393,8 +393,15 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
         : undefined
     },
     // apiFetch 已为一次请求等待满 60 秒；首读超时后再自动重放两轮只会延长占位，
-    // 也不会让用户更早看到具体原因。其它瞬时失败仍沿用全局两次自动重试。
-    retry: retryListRead,
+    // 也不会让用户更早看到具体原因。其它失败沿用调用方配置的全局重试策略，
+    // 测试注入的 retry:false 也保持原语义。
+    retry: (failureCount, error) => {
+      if (error instanceof ApiError && error.message.startsWith('请求超时：')) return false
+      const configured = qc.getDefaultOptions().queries?.retry
+      if (typeof configured === 'function') return configured(failureCount, error)
+      if (typeof configured === 'number') return failureCount < configured
+      return configured ?? failureCount < 3
+    },
     refetchOnWindowFocus: true,
   })
   const folderIndex = useQuery({
@@ -2221,13 +2228,6 @@ function refreshFailed(result: PromiseSettledResult<{ isError: boolean }>) {
 
 function isAbortError(error: unknown) {
   return error instanceof Error && error.name === 'AbortError'
-}
-
-function retryListRead(failureCount: number, error: unknown) {
-  if (error instanceof ApiError && (error.status >= 400 && error.status < 500
-    || error.message.startsWith('请求超时：'))) return false
-  if (isAbortError(error)) return false
-  return failureCount < 2
 }
 
 function sessionChangedError() {

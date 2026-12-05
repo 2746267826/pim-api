@@ -3515,7 +3515,7 @@ describe('NativeNotesPage', () => {
     await userEvent.click(screen.getByText('查看错误详情'))
     expect(disclosure?.open).toBe(true)
     expect(screen.getByText(/HTTP 503 · 错误码 50301 · 关联编号 corr-a10-first-read/)).toBeTruthy()
-    expect(screen.getByRole('link', { name: '查看诊断' }).getAttribute('href'))
+    expect(screen.getByText('查看诊断').getAttribute('href'))
       .toBe('/diagnostics/client?id=corr-a10-first-read')
   })
 
