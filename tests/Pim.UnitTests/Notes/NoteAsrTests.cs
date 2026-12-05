@@ -18,6 +18,7 @@ using Pim.Core.Common;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Ai;
+using Pim.Infrastructure.Ai.Asr;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Notes;
