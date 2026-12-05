@@ -246,6 +246,108 @@ public sealed class NoteMaterialManifestValidatorTests
         Assert.False(string.IsNullOrWhiteSpace(name));
     }
 
+    [Fact]
+    public void AcceptsSegmentSamplesBelowTheThreeHourLimit()
+    {
+        var request = SegmentRequest(
+            new(1, 1, 86_400_000),
+            new(1, 2, 86_399_999));
+
+        var files = NoteMaterialManifestValidator.Validate(request, Options);
+
+        Assert.Equal(172_799_999, SegmentSamples(files));
+    }
+
+    [Fact]
+    public void AcceptsSegmentSamplesExactlyAtTheThreeHourLimit()
+    {
+        var request = SegmentRequest(
+            new(1, 1, 86_400_000),
+            new(1, 2, 86_400_000));
+
+        var files = NoteMaterialManifestValidator.Validate(request, Options);
+
+        Assert.Equal(172_800_000, SegmentSamples(files));
+    }
+
+    [Fact]
+    public void RejectsSegmentSamplesOneOverTheThreeHourLimit()
+    {
+        var request = SegmentRequest(
+            new(1, 1, 86_400_000),
+            new(1, 2, 86_400_001));
+
+        var error = Assert.Throws<DomainException>(() =>
+            NoteMaterialManifestValidator.Validate(request, Options));
+
+        Assert.Equal(40001, error.ErrorCode);
+        Assert.Equal("单个内部录音段超过三小时上限", error.Message);
+    }
+
+    [Fact]
+    public void AcceptsTwoSegmentsOfOneRecordingEachAtTheThreeHourLimit()
+    {
+        var recordingId = Guid.NewGuid();
+        var request = NoteSegmentSampleLimitFixture.Create(
+            NoteSegmentSampleLimitFixture.NewRecording(recordingId, 2,
+                new(1, 1, 86_400_000), new(1, 2, 86_400_000),
+                new(2, 1, 86_400_000), new(2, 2, 86_400_000)));
+
+        var files = NoteMaterialManifestValidator.Validate(request, Options);
+
+        Assert.Equal(345_600_000, SegmentSamples(files));
+    }
+
+    [Fact]
+    public void AcceptsRecordingTotalAboveTheLimitAcrossDifferentSegments()
+    {
+        var recordingId = Guid.NewGuid();
+        var request = NoteSegmentSampleLimitFixture.Create(
+            NoteSegmentSampleLimitFixture.NewRecording(recordingId, 2,
+                new(1, 1, 172_800_000), new(2, 1, 1)));
+
+        var files = NoteMaterialManifestValidator.Validate(request, Options);
+
+        Assert.Equal(172_800_001, SegmentSamples(files));
+    }
+
+    [Fact]
+    public void AcceptsTheSameSegmentNumberInDifferentRecordingsEachAtTheLimit()
+    {
+        var request = NoteSegmentSampleLimitFixture.Create(
+            NoteSegmentSampleLimitFixture.NewRecording(Guid.NewGuid(), 1, new(1, 1, 172_800_000)),
+            NoteSegmentSampleLimitFixture.NewRecording(Guid.NewGuid(), 1, new(1, 1, 172_800_000)));
+
+        var files = NoteMaterialManifestValidator.Validate(request, Options);
+
+        Assert.Equal(345_600_000, SegmentSamples(files));
+    }
+
+    [Fact]
+    public void StillRejectsZeroSampleWavRecordingsAndDuplicateChunks()
+    {
+        var zero = NoteSegmentSampleLimitFixture.Create(
+            NoteSegmentSampleLimitFixture.NewRecording(Guid.NewGuid(), 1, new(1, 1, 0, "wav")));
+        var zeroError = Assert.Throws<DomainException>(() =>
+            NoteMaterialManifestValidator.Validate(zero, Options));
+        Assert.Equal(40001, zeroError.ErrorCode);
+        Assert.Equal("录音没有有效音频", zeroError.Message);
+
+        var duplicate = NoteSegmentSampleLimitFixture.Create(
+            NoteSegmentSampleLimitFixture.NewRecording(Guid.NewGuid(), 1, new(1, 1, 16_000), new(1, 1, 16_000)));
+        var duplicateError = Assert.Throws<DomainException>(() =>
+            NoteMaterialManifestValidator.Validate(duplicate, Options));
+        Assert.Equal(40001, duplicateError.ErrorCode);
+        Assert.Equal("录音包含重复分片", duplicateError.Message);
+    }
+
+    private static BeginNoteMaterialUploadRequest SegmentRequest(params NoteSegmentSampleLimitFixture.Chunk[] chunks) =>
+        NoteSegmentSampleLimitFixture.Create(
+            NoteSegmentSampleLimitFixture.NewRecording(Guid.NewGuid(), chunks.Max(chunk => chunk.Segment), chunks));
+
+    private static long SegmentSamples(IReadOnlyList<NoteUploadedMaterial> files) =>
+        files.Where(file => file.Kind == "AudioChunk").Sum(file => file.Samples!.Value);
+
     private static BeginNoteMaterialUploadRequest BuildRequest(object ink)
     {
         var versionId = Guid.NewGuid();
