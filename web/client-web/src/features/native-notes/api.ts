@@ -21,6 +21,8 @@ export type NativeNoteFolder = components['schemas']['NativeNoteFolderDto']
 export type NativeNoteFolderAssignment = components['schemas']['NativeNoteFolderAssignmentDto']
 export type NativeNoteVersion = components['schemas']['NoteMaterialVersionDto']
 export type NativeNoteUpload = components['schemas']['NoteMaterialUploadDto']
+export type NativeNoteUploadSource = components['schemas']['NoteAsrSourceDto']
+export type NativeNoteUploadSources = components['schemas']['NoteAsrSourcesDto']
 export type NoteProcessingStatus = components['schemas']['NoteProcessingStatusDto']
 export type NoteAsrTask = components['schemas']['NoteAsrTaskDto']
 export type NoteAsrSegments = components['schemas']['NoteAsrSegmentsDto']
@@ -181,6 +183,13 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
       scoped(signal, (options) =>
         apiGet<NativeNoteUpload[]>(
           `/api/v1/native-notes/${encodeURIComponent(noteId)}/versions`,
+          options,
+        )),
+
+    uploadSources: (offset: number, limit = 50, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiGet<NativeNoteUploadSources>(
+          `/api/v1/native-notes/asr-tasks/sources?offset=${offset}&limit=${limit}`,
           options,
         )),
 

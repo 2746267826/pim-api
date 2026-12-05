@@ -29,6 +29,7 @@ const nativeApi = vi.hoisted(() => ({
   asrTask: vi.fn(),
   asrSegments: vi.fn(),
   versions: vi.fn(),
+  uploadSources: vi.fn(),
   version: vi.fn(),
   begin: vi.fn(),
   clone: vi.fn(),
@@ -396,6 +397,7 @@ beforeEach(() => {
   nativeApi.asrTask.mockRejectedValue(new Error('合成测试未配置转写任务'))
   nativeApi.asrSegments.mockResolvedValue({ total: 0, offset: 0, items: [] })
   nativeApi.versions.mockResolvedValue([material.upload])
+  nativeApi.uploadSources.mockResolvedValue({ total: 0, offset: 0, items: [] })
   nativeApi.version.mockImplementation(async (id: string) =>
     id === conflictVersionId ? conflictMaterial : id === historyVersionId ? historyMaterial : material)
   nativeApi.begin.mockImplementation(async (body: {
@@ -490,6 +492,11 @@ async function consentToStorage() {
   await userEvent.click(screen.getByLabelText('确认保存到当前服务器'))
 }
 
+async function openUploadRecords() {
+  await userEvent.click(screen.getByRole('button', { name: '更多' }))
+  await userEvent.click(await screen.findByRole('menuitem', { name: '上传记录' }))
+}
+
 describe('NativeNotesPage', () => {
   it('keeps notes as the sole collection entry and hides admin governance from ordinary users', () => {
     const collection = navGroupsForRole('user').find((group) => group.label === '收集')
@@ -517,6 +524,159 @@ describe('NativeNotesPage', () => {
     expect(screen.getByText(/仅用于可选的 Android 文件交换或备份恢复/)).toBeTruthy()
     expect(screen.getByRole('button', { name: '选择笔记包' })).toBeTruthy()
     expect(screen.getByText(/不会自动合并、覆盖或删除旧记录/)).toBeTruthy()
+  })
+
+  it('keeps full upload records out of the default note list and opens them from More', async () => {
+    page()
+
+    expect(await screen.findByText('课堂笔记')).toBeTruthy()
+    expect(screen.queryByRole('heading', { name: '上传记录' })).toBeNull()
+    expect(nativeApi.uploadSources).not.toHaveBeenCalled()
+    expect(screen.queryByText('已完整保存')).toBeNull()
+
+    await openUploadRecords()
+
+    expect(await screen.findByRole('heading', { name: '上传记录' })).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledWith(0, 50, expect.any(AbortSignal))
+  })
+
+  it('shows the complete upload history returned for the current account and server binding', async () => {
+    const historicalVersionId = '66666666-6666-4666-8666-666666666666'
+    nativeApi.uploadSources.mockResolvedValue({
+      total: 2,
+      offset: 0,
+      items: [
+        {
+          noteId,
+          versionId,
+          title: '课堂笔记',
+          createdAt: '2026-11-01T10:00:00Z',
+          isCurrent: true,
+          hasConflict: false,
+          recordings: 1,
+          totalSamples: 16_000,
+          sampleRate: 16_000,
+        },
+        {
+          noteId,
+          versionId: historicalVersionId,
+          title: '课堂笔记',
+          createdAt: '2026-10-31T09:00:00Z',
+          isCurrent: false,
+          hasConflict: false,
+          recordings: 0,
+          totalSamples: 0,
+          sampleRate: 16_000,
+        },
+      ],
+    })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    const records = within(list).getAllByRole('listitem')
+    expect(records).toHaveLength(2)
+    expect(within(list).getByText('当前版')).toBeTruthy()
+    expect(within(list).getByText('历史版')).toBeTruthy()
+    expect(within(list).getByText('1 段录音')).toBeTruthy()
+    expect(within(list).getByText('0 段录音')).toBeTruthy()
+    expect(nativeApi.versions).not.toHaveBeenCalled()
+  })
+
+  it('opens only the related upload versions from an abnormal note status', async () => {
+    const abnormalNoteId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const abnormalVersionId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const abnormalSource: NativeNoteSummary = {
+      ...source,
+      noteId: abnormalNoteId,
+      title: '异常笔记',
+      currentVersionId: abnormalVersionId,
+      processing: {
+        ...source.processing,
+        state: 'NeedsAttention',
+        transcriptionState: 'NeedsAttention',
+      },
+    }
+    const abnormalUpload: NoteMaterialUpload = {
+      ...material.upload,
+      noteId: abnormalNoteId,
+      versionId: abnormalVersionId,
+      currentVersionId: abnormalVersionId,
+      isCurrent: true,
+    }
+    const conflictUpload: NoteMaterialUpload = {
+      ...abnormalUpload,
+      versionId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      isCurrent: false,
+      hasConflict: true,
+      phase: 'Conflict',
+    }
+    nativeApi.notes.mockResolvedValue({ total: 2, offset: 0, items: [source, abnormalSource] })
+    nativeApi.versions.mockResolvedValue([abnormalUpload, conflictUpload])
+    page()
+
+    await screen.findByText('异常笔记')
+    const card = document.querySelector(`[data-note-id="${abnormalNoteId}"]`) as HTMLElement
+    await userEvent.click(within(card).getByRole('button', { name: /展开 异常笔记/ }))
+    expect(within(card).getByText('处理异常')).toBeTruthy()
+    await userEvent.click(within(card).getByRole('button', { name: '查看本篇上传记录' }))
+
+    expect(await screen.findByRole('heading', { name: '上传记录' })).toBeTruthy()
+    expect(screen.getByText('仅显示《异常笔记》关联的上传版本；不会混入其他笔记、账号或服务器绑定。')).toBeTruthy()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(2)
+    expect(within(list).getByText('当前版')).toBeTruthy()
+    expect(within(list).getByText('冲突候选')).toBeTruthy()
+    expect(within(list).queryByText('课堂笔记')).toBeNull()
+    expect(nativeApi.versions).toHaveBeenCalledWith(abnormalNoteId, expect.any(AbortSignal))
+    expect(nativeApi.uploadSources).not.toHaveBeenCalled()
+  })
+
+  it('keeps the first read failure and retry entry reviewable after a successful retry', async () => {
+    nativeApi.uploadSources
+      .mockRejectedValueOnce(new ApiError(
+        '上传记录首次读取失败：服务器暂不可用',
+        50301,
+        503,
+        null,
+        null,
+        'corr-e02-upload-records',
+      ))
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [{
+          noteId,
+          versionId,
+          title: '课堂笔记',
+          createdAt: '2026-11-01T10:00:00Z',
+          isCurrent: true,
+          hasConflict: false,
+          recordings: 1,
+          totalSamples: 16_000,
+          sampleRate: 16_000,
+        }],
+      })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+
+    expect(await screen.findByText('上传记录读取失败')).toBeTruthy()
+    expect(screen.getByText(/上传记录首次读取失败：服务器暂不可用/)).toBeTruthy()
+    expect(screen.getByText(/HTTP 503 · 错误码 50301 · 关联编号 corr-e02-upload-records/)).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '重试读取' }))
+
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getByText('课堂笔记')).toBeTruthy()
+    expect(screen.queryByText('上传记录读取失败')).toBeNull()
+    const retained = screen.getByText('上次读取失败（已恢复，仍可回看）').closest('details')
+    expect(retained?.open).toBe(false)
+    expect(retained?.textContent).toContain('上传记录首次读取失败：服务器暂不可用')
+    expect(retained?.textContent).toContain('HTTP 503 · 错误码 50301 · 关联编号 corr-e02-upload-records')
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(2)
   })
 
   it('hands the loaded-title filter to server full-text search with note scope', async () => {
