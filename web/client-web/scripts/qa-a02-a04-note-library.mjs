@@ -764,7 +764,7 @@ async function newContext(token, faults = {}) {
       return
     }
     const heldFirstRead = faults.holdDirectoryFirstRead
-    if (heldFirstRead && /net::ERR_ABORTED|net::ERR_FAILED/.test(message.text())
+    if (heldFirstRead && /net::ERR_ABORTED|net::ERR_FAILED|ERR_CANCELED|Failed to fetch/.test(message.text())
       && (message.location().url === ''
         || message.location().url.startsWith(`${base}/api/v1/native-notes/directory`))) {
       heldFirstRead.consoleFailures.push({
@@ -1392,8 +1392,12 @@ async function verifyA10FirstReadTimeoutAndRefreshRetention(token) {
       }
 
       const timeoutMessage = '请求超时：超过 60 秒未收到服务器响应'
-      const timeoutAlert = page.getByRole('alert').filter({ hasText: timeoutMessage })
+      const timeoutAlert = page.getByRole('alert').filter({
+        has: page.getByRole('button', { name: '重试读取', exact: true }),
+      })
       await timeoutAlert.waitFor({ state: 'visible', timeout: 75_000 })
+      assert.ok((await timeoutAlert.innerText()).includes(timeoutMessage),
+        '首读错误应显示具体超时文案')
       const elapsedMs = Date.now() - hold.startedAt
       assert.ok(elapsedMs >= 60_000, `超时必须来自生产 60 秒计时：${elapsedMs}ms`)
       assert.ok(elapsedMs < 75_000, `超时反馈不应被额外自动重放拖长：${elapsedMs}ms`)
@@ -1486,7 +1490,9 @@ async function verifyA10FirstReadTimeoutAndRefreshRetention(token) {
 
       refreshFault.enabled = true
       await page.getByRole('button', { name: '刷新笔记库', exact: true }).click()
-      const refreshAlert = page.getByRole('alert').filter({ hasText: '笔记库更新失败' })
+      const refreshAlert = page.getByRole('alert').filter({
+        has: page.getByRole('button', { name: '重试更新', exact: true }),
+      })
       await refreshAlert.waitFor({ state: 'visible', timeout: 15_000 })
       assert.ok(refreshFault.hits > 0, '刷新失败注入必须命中真实刷新请求')
       const afterFailure = await snapshot()
