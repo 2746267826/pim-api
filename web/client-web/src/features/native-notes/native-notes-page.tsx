@@ -392,6 +392,9 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
         ? { offset: last.offset + last.items.length, cursor: null }
         : undefined
     },
+    // apiFetch 已为一次请求等待满 60 秒；首读超时后再自动重放两轮只会延长占位，
+    // 也不会让用户更早看到具体原因。其它瞬时失败仍沿用全局两次自动重试。
+    retry: retryListRead,
     refetchOnWindowFocus: true,
   })
   const folderIndex = useQuery({
@@ -1414,6 +1417,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
               ? <div className="p-3">
                 <InlineAlert tone="crit" title="笔记库读取失败">
                   <p>{errorText(sources.error)}</p>
+                  <FailureDetails error={sources.error} />
                   <Button className="mt-2" size="sm" onClick={() => void sources.refetch()}>重试读取</Button>
                 </InlineAlert>
               </div>
@@ -1491,6 +1495,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             <div className="border-t border-divider p-3">
               <InlineAlert tone="crit" title="笔记库更新失败">
                 已保留当前列表与浏览位置。<span className="ml-1">{errorText(sources.error)}</span>
+                <FailureDetails error={sources.error} />
                 <Button
                   className="mt-2"
                   size="sm"
@@ -2176,14 +2181,28 @@ function taskTimeLabel(value: string | null): string {
 
 function errorText(error: unknown) {
   if (error instanceof ApiError) {
-    return [
-      error.message,
-      error.status > 0 ? `HTTP ${error.status}` : null,
-      error.code >= 0 ? `错误码 ${error.code}` : null,
-      error.correlationId ? `关联编号 ${error.correlationId}` : null,
-    ].filter(Boolean).join(' · ')
+    return error.message
   }
   return error instanceof Error ? error.message : '请求失败，请刷新核对'
+}
+
+function FailureDetails({ error }: { error: unknown }) {
+  if (!(error instanceof ApiError)) return null
+  const envelope = [
+    error.status > 0 ? `HTTP ${error.status}` : null,
+    error.code >= 0 ? `错误码 ${error.code}` : null,
+    error.correlationId ? `关联编号 ${error.correlationId}` : null,
+  ].filter(Boolean).join(' · ')
+  if (!envelope) return null
+  return <details className="mt-2 text-xs text-text-3">
+    <summary className="cursor-pointer font-medium text-text-2">查看错误详情</summary>
+    <p className="mt-1 break-words">{envelope}
+      {error.correlationId && <a
+        className="ml-1 text-primary underline underline-offset-2"
+        href={`/diagnostics/client?id=${encodeURIComponent(error.correlationId)}`}
+      >查看诊断</a>}
+    </p>
+  </details>
 }
 
 function selectionFailureText(error: unknown) {
@@ -2202,6 +2221,13 @@ function refreshFailed(result: PromiseSettledResult<{ isError: boolean }>) {
 
 function isAbortError(error: unknown) {
   return error instanceof Error && error.name === 'AbortError'
+}
+
+function retryListRead(failureCount: number, error: unknown) {
+  if (error instanceof ApiError && (error.status >= 400 && error.status < 500
+    || error.message.startsWith('请求超时：'))) return false
+  if (isAbortError(error)) return false
+  return failureCount < 2
 }
 
 function sessionChangedError() {
