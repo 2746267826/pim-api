@@ -392,6 +392,16 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
         ? { offset: last.offset + last.items.length, cursor: null }
         : undefined
     },
+    // apiFetch 已为一次请求等待满 60 秒；首读超时后再自动重放两轮只会延长占位，
+    // 也不会让用户更早看到具体原因。其它失败沿用调用方配置的全局重试策略，
+    // 测试注入的 retry:false 也保持原语义。
+    retry: (failureCount, error) => {
+      if (error instanceof ApiError && error.message.startsWith('请求超时：')) return false
+      const configured = qc.getDefaultOptions().queries?.retry
+      if (typeof configured === 'function') return configured(failureCount, error)
+      if (typeof configured === 'number') return failureCount < configured
+      return configured ?? failureCount < 3
+    },
     refetchOnWindowFocus: true,
   })
   const folderIndex = useQuery({
@@ -1413,7 +1423,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             {sources.data === undefined && sources.isError
               ? <div className="p-3">
                 <InlineAlert tone="crit" title="笔记库读取失败">
-                  <p>{errorText(sources.error)}</p>
+                  <p>{errorMessage(sources.error)}</p>
+                  <FailureDetails error={sources.error} />
                   <Button className="mt-2" size="sm" onClick={() => void sources.refetch()}>重试读取</Button>
                 </InlineAlert>
               </div>
@@ -1490,7 +1501,8 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
           {sources.data !== undefined && sources.error != null && !listSnapshotError && (
             <div className="border-t border-divider p-3">
               <InlineAlert tone="crit" title="笔记库更新失败">
-                已保留当前列表与浏览位置。<span className="ml-1">{errorText(sources.error)}</span>
+                已保留当前列表与浏览位置。<span className="ml-1">{errorMessage(sources.error)}</span>
+                <FailureDetails error={sources.error} />
                 <Button
                   className="mt-2"
                   size="sm"
@@ -2174,6 +2186,10 @@ function taskTimeLabel(value: string | null): string {
   return value ? formatNoteTime(value) : '尚无任务更新'
 }
 
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : '请求失败，请刷新核对'
+}
+
 function errorText(error: unknown) {
   if (error instanceof ApiError) {
     return [
@@ -2183,7 +2199,26 @@ function errorText(error: unknown) {
       error.correlationId ? `关联编号 ${error.correlationId}` : null,
     ].filter(Boolean).join(' · ')
   }
-  return error instanceof Error ? error.message : '请求失败，请刷新核对'
+  return errorMessage(error)
+}
+
+function FailureDetails({ error }: { error: unknown }) {
+  if (!(error instanceof ApiError)) return null
+  const envelope = [
+    error.status > 0 ? `HTTP ${error.status}` : null,
+    error.code >= 0 ? `错误码 ${error.code}` : null,
+    error.correlationId ? `关联编号 ${error.correlationId}` : null,
+  ].filter(Boolean).join(' · ')
+  if (!envelope) return null
+  return <details className="mt-2 text-xs text-text-3">
+    <summary className="cursor-pointer font-medium text-text-2">查看错误详情</summary>
+    <p className="mt-1 break-words">{envelope}
+      {error.correlationId && <a
+        className="ml-1 text-primary underline underline-offset-2"
+        href={`/diagnostics/client?id=${encodeURIComponent(error.correlationId)}`}
+      >查看诊断</a>}
+    </p>
+  </details>
 }
 
 function selectionFailureText(error: unknown) {

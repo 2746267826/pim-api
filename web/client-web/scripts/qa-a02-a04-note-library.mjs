@@ -600,6 +600,36 @@ async function newContext(token, faults = {}) {
       await route.continue()
     })
   }
+  const holdFirstRead = faults.holdDirectoryFirstRead
+  const failRefresh = faults.failDirectoryRefresh
+  if (holdFirstRead || failRefresh) {
+    await context.route((url) => url.pathname === '/api/v1/native-notes/directory', async (route) => {
+      const request = route.request()
+      const url = new URL(request.url())
+      if (request.method() !== 'GET' || url.searchParams.get('cursor') !== null) {
+        await route.fallback()
+        return
+      }
+      if (failRefresh?.enabled) {
+        failRefresh.hits += 1
+        await route.fulfill({
+          status: 503,
+          headers: { 'x-correlation-id': failRefresh.correlationId },
+          json: { code: 50301, message: failRefresh.message },
+        })
+        return
+      }
+      if (holdFirstRead?.active) {
+        holdFirstRead.hits += 1
+        if (!holdFirstRead.startedAt) holdFirstRead.startedAt = Date.now()
+        await holdFirstRead.promise
+        // apiFetch 到 60 秒会中止页面侧请求；路由随后放行时可能已取消。
+        await route.continue().catch(() => undefined)
+        return
+      }
+      await route.fallback()
+    })
+  }
   context.on('request', (request) => {
     const url = new URL(request.url())
     if (request.method() === 'GET' && url.pathname === '/api/v1/native-notes/directory') {
@@ -733,8 +763,24 @@ async function newContext(token, faults = {}) {
       })
       return
     }
+    const heldFirstRead = faults.holdDirectoryFirstRead
+    if (heldFirstRead && /net::ERR_ABORTED|net::ERR_FAILED|ERR_CANCELED|Failed to fetch/.test(message.text())
+      && (message.location().url === ''
+        || message.location().url.startsWith(`${base}/api/v1/native-notes/directory`))) {
+      heldFirstRead.consoleFailures.push({
+        url: message.location().url,
+        text: message.text(),
+      })
+      return
+    }
     const networkError = /^Failed to load resource: the server responded with a status of (409|503)\b/.exec(message.text())
     const url = message.location().url
+    const failRefresh = faults.failDirectoryRefresh
+    if (failRefresh && networkError?.[1] === '503'
+      && url.startsWith(`${base}/api/v1/native-notes/directory`)) {
+      failRefresh.consoleFailures.push({ url, status: 503, text: message.text() })
+      return
+    }
     if (list && networkError && url.startsWith(`${base}/api/v1/native-notes/directory?`)) {
       list.consoleFailures.push({ url, status: Number(networkError[1]), text: message.text() })
       return
@@ -1256,6 +1302,338 @@ async function verifyListRecovery(token, notes) {
         report.consoleErrors.push(failure.text)
       }
     }
+  }
+}
+
+async function verifyA10FirstReadTimeoutAndRefreshRetention(token) {
+  const hold = {
+    active: true,
+    hits: 0,
+    startedAt: 0,
+    release: null,
+    promise: null,
+    consoleFailures: [],
+  }
+  hold.promise = new Promise((resolve) => { hold.release = resolve })
+  const refreshFault = {
+    enabled: false,
+    hits: 0,
+    message: '隔离注入：列表刷新暂不可用',
+    correlationId: `corr-a10-refresh-${tag}`,
+    consoleFailures: [],
+  }
+  const page = await newContext(token, {
+    holdDirectoryFirstRead: hold,
+    failDirectoryRefresh: refreshFault,
+  })
+  const readDiagnostics = () => page.evaluate(() => {
+    const records = []
+    for (const [key, value] of Object.entries(localStorage)) {
+      if (key !== 'pim.clientDiagnostics.v1'
+        && !key.startsWith('pim.clientDiagnostics.v1.')) continue
+      try {
+        const parsed = JSON.parse(value)
+        if (Array.isArray(parsed)) records.push(...parsed)
+      } catch {
+        // A damaged unrelated scope must not hide the current scope evidence.
+      }
+    }
+    return records
+  })
+  const readRecord = async (id) => (await readDiagnostics()).find((record) => record.id === id) ?? null
+  const snapshot = () => page.evaluate(() => {
+    const scroller = document.querySelector('[data-note-list-scroller]')
+    if (!scroller) return null
+    const bounds = scroller.getBoundingClientRect()
+    const rows = [...scroller.querySelectorAll('article[data-note-id]')]
+    const visible = rows.filter((node) => {
+      const rect = node.getBoundingClientRect()
+      return rect.bottom > bounds.top + 1 && rect.top < bounds.bottom - 1
+    })
+    return {
+      scrollTop: Math.round(scroller.scrollTop),
+      scrollHeight: scroller.scrollHeight,
+      clientHeight: scroller.clientHeight,
+      cardCount: rows.length,
+      visibleIds: visible.map((node) => node.getAttribute('data-note-id')),
+      visibleText: visible.map((node) =>
+        (node.innerText ?? '').replace(/\s+/g, ' ').trim().slice(0, 120)),
+    }
+  })
+  const countText = async () => {
+    const node = page.locator('p').filter({ hasText: /共 \d+ 篇/ }).first()
+    await node.waitFor({ state: 'visible', timeout: 25_000 })
+    return (await node.innerText()).replace(/\s+/g, ' ').trim()
+  }
+
+  try {
+    return await run('A10 首读 60 秒超时与刷新失败：具体原因、就地重试、列表/滚动/DOM 保留', async () => {
+      const evidence = {
+        boundary: '真实构建产物 + 真实隔离 API + 真实 Chromium。首读由 Playwright 路由暂挂真实 '
+          + '/api/v1/native-notes/directory 请求，超时来自生产 apiFetch 的 60 秒 AbortController；'
+          + '刷新失败由路由返回真实 503 信封与关联编号，未替换全局 fetch 或直接调用组件。',
+        timeout: {},
+        refresh: {},
+      }
+      const placeholder = page.getByRole('status', { name: '正在读取笔记库' })
+      await page.goto(`${base}/native-notes`, { waitUntil: 'domcontentloaded' })
+      await placeholder.waitFor({ state: 'visible', timeout: 25_000 })
+      await page.waitForFunction(() => document.querySelectorAll('article[data-note-id]').length === 0)
+      assert.ok(hold.hits > 0, '首读必须命中被暂挂的真实列表请求')
+      await page.waitForTimeout(2_000)
+      assert.ok(await placeholder.isVisible(), '60 秒超时发生前仍应显示紧凑占位')
+      assert.equal(await page.getByText('笔记库读取失败', { exact: true }).count(), 0,
+        '请求未结束前不得提前显示首读失败')
+      evidence.timeout.before = {
+        placeholder: '正在读取笔记库…',
+        visible: true,
+        errorVisible: false,
+        heldRequestHits: hold.hits,
+      }
+
+      const timeoutMessage = '请求超时：超过 60 秒未收到服务器响应'
+      const timeoutAlert = page.getByRole('alert').filter({
+        has: page.getByRole('button', { name: '重试读取', exact: true }),
+      })
+      await timeoutAlert.waitFor({ state: 'visible', timeout: 75_000 })
+      assert.ok((await timeoutAlert.innerText()).includes(timeoutMessage),
+        '首读错误应显示具体超时文案')
+      const elapsedMs = Date.now() - hold.startedAt
+      assert.ok(elapsedMs >= 60_000, `超时必须来自生产 60 秒计时：${elapsedMs}ms`)
+      assert.ok(elapsedMs < 75_000, `超时反馈不应被额外自动重放拖长：${elapsedMs}ms`)
+      await placeholder.waitFor({ state: 'hidden' })
+      assert.equal(await page.getByText('还没有原生笔记', { exact: true }).count(), 0,
+        '首读超时不得显示“成功返回空集合”的空状态')
+      const retryRead = timeoutAlert.getByRole('button', { name: '重试读取', exact: true })
+      await retryRead.waitFor({ state: 'visible' })
+      const timeoutDetails = timeoutAlert.locator('details')
+      assert.equal(await timeoutDetails.evaluate((node) => node.open), false,
+        '首读错误详情应默认收起')
+      await timeoutDetails.locator('summary').click()
+      const timeoutDetailsText = (await timeoutDetails.innerText()).replace(/\s+/g, ' ')
+      const timeoutHref = await timeoutDetails.getByRole('link', { name: '查看诊断' }).getAttribute('href')
+      const timeoutDiagnosticId = new URL(timeoutHref, base).searchParams.get('id')
+      assert.match(timeoutDiagnosticId, /^web-/)
+      assert.ok(timeoutDetailsText.includes(`关联编号 ${timeoutDiagnosticId}`),
+        `超时详情应含客户端失败编号：${timeoutDetailsText}`)
+      const timeoutRecord = await readRecord(timeoutDiagnosticId)
+      assert.ok(timeoutRecord, '首读超时必须在重试前写入客户端失败记录')
+      assert.equal(timeoutRecord.path, '/api/v1/native-notes/directory')
+      assert.equal(timeoutRecord.attempts[0].outcome, 'failed')
+      assert.equal(timeoutRecord.attempts[0].kind, 'timeout')
+      assert.equal(timeoutRecord.attempts[0].status, null)
+      assert.equal(timeoutRecord.attempts[0].code, null)
+      assert.equal(timeoutRecord.resolved, false)
+      evidence.timeout.after = {
+        elapsedMs,
+        message: timeoutMessage,
+        diagnosticId: timeoutDiagnosticId,
+        detail: timeoutDetailsText,
+        placeholderVisible: false,
+        emptyStateVisible: false,
+        diagnosticAttempt: timeoutRecord.attempts[0],
+      }
+
+      hold.active = false
+      hold.release()
+      const retryReadResponse = page.waitForResponse((candidate) => {
+        const url = new URL(candidate.url())
+        return candidate.request().method() === 'GET'
+          && url.pathname === '/api/v1/native-notes/directory'
+          && candidate.status() === 200
+      }, { timeout: 25_000 })
+      await retryRead.click()
+      assert.equal((await retryReadResponse).status(), 200)
+      await page.locator('article[data-note-id]').first().waitFor({ state: 'visible', timeout: 25_000 })
+      await timeoutAlert.waitFor({ state: 'hidden' })
+      await page.waitForFunction((id) => Object.entries(localStorage).some(([key, value]) =>
+        (key === 'pim.clientDiagnostics.v1' || key.startsWith('pim.clientDiagnostics.v1.'))
+        && value.includes(id) && value.includes('"resolved":true')), timeoutDiagnosticId,
+      { timeout: 10_000 })
+      const resolvedTimeout = await readRecord(timeoutDiagnosticId)
+      assert.equal(resolvedTimeout?.attempts[0].outcome, 'failed', '成功重试后原超时失败必须保留')
+      assert.ok(resolvedTimeout?.attempts.some((attempt) => attempt.outcome === 'succeeded'),
+        '成功重试后应追加成功结果')
+      evidence.timeout.retry = {
+        status: 200,
+        samePage: true,
+        cards: await page.locator('article[data-note-id]').count(),
+        attempts: resolvedTimeout?.attempts.map((attempt) => attempt.outcome),
+        resolved: resolvedTimeout?.resolved,
+        consoleFailures: hold.consoleFailures,
+      }
+
+      const scroller = page.locator('[data-note-list-scroller]')
+      const totalBefore = await countText()
+      const canScroll = await scroller.evaluate((node) => node.scrollHeight > node.clientHeight + 80)
+      assert.ok(canScroll, '列表应足够长，才能验证非零浏览位置')
+      await scroller.evaluate((node) => {
+        node.scrollTop = Math.min(600, node.scrollHeight - node.clientHeight - 10)
+      })
+      const before = await snapshot()
+      assert.ok(before && before.scrollTop > 0, `刷新前必须处于非零浏览位置：${JSON.stringify(before)}`)
+      assert.ok(before.visibleIds.length > 0, '刷新前应记录可见行')
+      await page.evaluate(() => {
+        window.__a10RetainedRows = [...document.querySelectorAll(
+          '[data-note-list-scroller] article[data-note-id]')]
+      })
+      const domStableBefore = await page.evaluate(() => Array.isArray(window.__a10RetainedRows)
+        ? window.__a10RetainedRows.length : -1)
+      evidence.refresh.before = {
+        total: totalBefore,
+        scrollTop: before.scrollTop,
+        cardCount: before.cardCount,
+        visibleIds: before.visibleIds,
+        visibleText: before.visibleText,
+        domRows: domStableBefore,
+      }
+
+      refreshFault.enabled = true
+      await page.getByRole('button', { name: '刷新笔记库', exact: true }).click()
+      const refreshAlert = page.getByRole('alert').filter({
+        has: page.getByRole('button', { name: '重试更新', exact: true }),
+      })
+      await refreshAlert.waitFor({ state: 'visible', timeout: 15_000 })
+      assert.ok(refreshFault.hits > 0, '刷新失败注入必须命中真实刷新请求')
+      const afterFailure = await snapshot()
+      const totalAfter = await countText()
+      const domStableAfter = await page.evaluate(() => {
+        const current = [...document.querySelectorAll(
+          '[data-note-list-scroller] article[data-note-id]')]
+        return current.length === window.__a10RetainedRows.length
+          && current.every((node, index) => node === window.__a10RetainedRows[index] && node.isConnected)
+      })
+      assert.equal(afterFailure.scrollTop, before.scrollTop, '刷新失败必须保留 scrollTop')
+      assert.equal(afterFailure.cardCount, before.cardCount, '刷新失败必须保留卡片计数')
+      assert.deepEqual(afterFailure.visibleIds, before.visibleIds, '刷新失败必须保留可见行')
+      assert.deepEqual(afterFailure.visibleText, before.visibleText, '刷新失败必须保留可见行文本')
+      assert.equal(totalAfter, totalBefore, '刷新失败必须保留总数文案')
+      assert.ok(domStableAfter, '刷新失败必须保留原 DOM 行节点')
+      assert.equal(await refreshAlert.evaluate((node) =>
+        Boolean(node.closest('[data-note-list-scroller]'))), false,
+      '刷新错误卡必须位于列表滚动区外')
+      const retryUpdate = refreshAlert.getByRole('button', { name: '重试更新', exact: true })
+      await retryUpdate.waitFor({ state: 'visible' })
+      assert.equal(await retryUpdate.evaluate((node) =>
+        Boolean(node.closest('[data-note-list-scroller]'))), false,
+      '重试更新按钮必须位于列表滚动区外')
+      const refreshDetails = refreshAlert.locator('details')
+      assert.equal(await refreshDetails.evaluate((node) => node.open), false,
+        '刷新错误详情应默认收起')
+      await refreshDetails.locator('summary').click()
+      const refreshDetailsText = (await refreshDetails.innerText()).replace(/\s+/g, ' ')
+      assert.ok(refreshDetailsText.includes('HTTP 503'), `刷新详情应含 HTTP 503：${refreshDetailsText}`)
+      assert.ok(refreshDetailsText.includes('错误码 50301'), `刷新详情应含业务码：${refreshDetailsText}`)
+      assert.ok(refreshDetailsText.includes(`关联编号 ${refreshFault.correlationId}`),
+        `刷新详情应含关联编号：${refreshDetailsText}`)
+      const refreshRecord = await readRecord(refreshFault.correlationId)
+      assert.ok(refreshRecord, '刷新失败必须在重试前写入客户端失败记录')
+      assert.equal(refreshRecord.attempts[0].kind, 'http')
+      assert.equal(refreshRecord.attempts[0].status, 503)
+      assert.equal(refreshRecord.attempts[0].code, 50301)
+      assert.equal(refreshRecord.resolved, false)
+      evidence.refresh.failed = {
+        correlationId: refreshFault.correlationId,
+        hits: refreshFault.hits,
+        detail: refreshDetailsText,
+        total: totalAfter,
+        scrollTop: afterFailure.scrollTop,
+        cardCount: afterFailure.cardCount,
+        visibleIds: afterFailure.visibleIds,
+        domStable: domStableAfter,
+        diagnosticAttempt: refreshRecord.attempts[0],
+        consoleFailures: refreshFault.consoleFailures,
+      }
+
+      refreshFault.enabled = false
+      const retryUpdateResponse = page.waitForResponse((candidate) => {
+        const url = new URL(candidate.url())
+        return candidate.request().method() === 'GET'
+          && url.pathname === '/api/v1/native-notes/directory'
+          && candidate.status() === 200
+      }, { timeout: 25_000 })
+      await retryUpdate.click()
+      assert.equal((await retryUpdateResponse).status(), 200)
+      await refreshAlert.waitFor({ state: 'hidden', timeout: 25_000 })
+      await page.waitForFunction((top) => {
+        const node = document.querySelector('[data-note-list-scroller]')
+        return node && Math.abs(node.scrollTop - top) <= 1
+      }, before.scrollTop, { timeout: 10_000 })
+      const afterRetry = await snapshot()
+      const totalAfterRetry = await countText()
+      assert.equal(afterRetry.scrollTop, before.scrollTop, '刷新重试成功后必须保留 scrollTop')
+      assert.equal(afterRetry.cardCount, before.cardCount, '刷新重试成功后必须保留卡片计数')
+      assert.deepEqual(afterRetry.visibleIds, before.visibleIds, '刷新重试成功后必须保留可见行')
+      assert.equal(totalAfterRetry, totalBefore, '刷新重试成功后必须保留总数文案')
+      await page.waitForFunction((id) => Object.entries(localStorage).some(([key, value]) =>
+        (key === 'pim.clientDiagnostics.v1' || key.startsWith('pim.clientDiagnostics.v1.'))
+        && value.includes(id) && value.includes('"resolved":true')), refreshFault.correlationId,
+      { timeout: 10_000 })
+      const resolvedRefresh = await readRecord(refreshFault.correlationId)
+      assert.equal(resolvedRefresh?.attempts[0].outcome, 'failed', '成功重试后原刷新失败必须保留')
+      assert.ok(resolvedRefresh?.attempts.some((attempt) => attempt.outcome === 'succeeded'),
+        '成功重试后应追加成功结果')
+
+      const diagnosticsPage = await page.context().newPage()
+      try {
+        await diagnosticsPage.goto(
+          `${base}/diagnostics/client?id=${encodeURIComponent(timeoutDiagnosticId)}`,
+          { waitUntil: 'domcontentloaded' },
+        )
+        await diagnosticsPage.getByText('已恢复', { exact: true })
+          .waitFor({ state: 'visible', timeout: 25_000 })
+        const timeoutFirstAttempt = await diagnosticsPage.locator('ol li').first().innerText()
+        assert.ok(timeoutFirstAttempt.includes('失败') && timeoutFirstAttempt.includes('请求超时'),
+          `诊断页应保留原超时失败：${timeoutFirstAttempt}`)
+        await diagnosticsPage.goto(
+          `${base}/diagnostics/client?id=${encodeURIComponent(refreshFault.correlationId)}`,
+          { waitUntil: 'domcontentloaded' },
+        )
+        await diagnosticsPage.getByText('已恢复', { exact: true })
+          .waitFor({ state: 'visible', timeout: 25_000 })
+        const refreshFirstAttempt = await diagnosticsPage.locator('ol li').first().innerText()
+        assert.ok(refreshFirstAttempt.includes('失败')
+          && refreshFirstAttempt.includes('服务器返回错误')
+          && refreshFirstAttempt.includes('HTTP 503')
+          && refreshFirstAttempt.includes('code 50301'),
+        `诊断页应保留原刷新失败：${refreshFirstAttempt}`)
+        evidence.diagnosticReview = {
+          timeout: { id: timeoutDiagnosticId, firstAttempt: timeoutFirstAttempt.replace(/\s+/g, ' ') },
+          refresh: { id: refreshFault.correlationId, firstAttempt: refreshFirstAttempt.replace(/\s+/g, ' ') },
+        }
+      } finally {
+        await diagnosticsPage.close()
+      }
+      evidence.refresh.retried = {
+        status: 200,
+        total: totalAfterRetry,
+        scrollTop: afterRetry.scrollTop,
+        cardCount: afterRetry.cardCount,
+        visibleIds: afterRetry.visibleIds,
+        attempts: resolvedRefresh?.attempts.map((attempt) => attempt.outcome),
+        resolved: resolvedRefresh?.resolved,
+      }
+      report.injectedFaults.push(
+        {
+          kind: 'first-read-timeout',
+          location: 'Playwright route: hold first /api/v1/native-notes/directory request until production 60s apiFetch timeout',
+          hits: hold.hits,
+          elapsedMs,
+          timeoutDiagnosticId,
+        },
+        {
+          kind: 'refresh-503',
+          location: 'Playwright route: /api/v1/native-notes/directory first page → 503/50301 with correlation id',
+          hits: refreshFault.hits,
+          correlationId: refreshFault.correlationId,
+        },
+      )
+      report.a10 = evidence
+      await page.screenshot({ path: resolve(out, '16-a10-refresh-retained.png'), fullPage: true })
+      return evidence
+    })
+  } finally {
+    await page.context().close()
   }
 }
 
@@ -2839,7 +3217,8 @@ async function verifyClientDiagnostics(token, otherToken) {
         accountScopeIsolated,
         serverScopeIsolated,
       },
-      timeoutCoverage: '模块测试覆盖 apiFetch 超时；浏览器不额外等待 60 秒',
+      timeoutCoverage:
+        'A10 场景在真实 Chromium 暂挂首读请求，等待生产 apiFetch 60 秒超时后断言具体文案与就地重试',
     }
     return report.clientDiagnostics
   } finally {
@@ -4457,6 +4836,7 @@ try {
 
   await run('列表续页与刷新失败：保留原卡、原位并按原游标恢复', () =>
     verifyListRecovery(jia.token, NOTES), { fatal: false })
+  await verifyA10FirstReadTimeoutAndRefreshRetention(jia.token)
   await run('真实转写段落：匹配当前版本与分片身份，可见高亮，返回后继续搜索', () =>
     verifyTranscriptLocation(page, jia.token), { fatal: false })
   await run('搜索页间增加命中：保留原结果与关联编号，重开后按新顺序完整续读', () =>

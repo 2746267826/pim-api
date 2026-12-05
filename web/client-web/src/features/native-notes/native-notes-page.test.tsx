@@ -3496,13 +3496,43 @@ describe('NativeNotesPage', () => {
     expect(screen.queryByText('笔记库读取失败')).toBeNull()
   })
 
+  it('keeps first-read failure details behind on-demand disclosure and links the diagnostic record', async () => {
+    nativeApi.notes.mockRejectedValueOnce(new ApiError(
+      '笔记列表的存储记录格式无效，请稍后重试',
+      50301,
+      503,
+      null,
+      null,
+      'corr-a10-first-read',
+    ))
+    page()
+
+    expect(await screen.findByText('笔记库读取失败')).toBeTruthy()
+    expect(screen.getByText('笔记列表的存储记录格式无效，请稍后重试')).toBeTruthy()
+    const disclosure = screen.getByText('查看错误详情').closest('details')
+    expect(disclosure?.open).toBe(false)
+
+    await userEvent.click(screen.getByText('查看错误详情'))
+    expect(disclosure?.open).toBe(true)
+    expect(screen.getByText(/HTTP 503 · 错误码 50301 · 关联编号 corr-a10-first-read/)).toBeTruthy()
+    expect(screen.getByText('查看诊断').getAttribute('href'))
+      .toBe('/diagnostics/client?id=corr-a10-first-read')
+  })
+
   it('keeps existing rows and their DOM when refresh fails, then recovers with retry', async () => {
     page()
     expect(await screen.findByText('课堂笔记')).toBeTruthy()
     const row = document.querySelector(`[data-note-id="${noteId}"]`)
     expect(row).toBeTruthy()
 
-    nativeApi.notes.mockRejectedValueOnce(new Error('刷新暂时失败'))
+    nativeApi.notes.mockRejectedValueOnce(new ApiError(
+      '刷新暂时失败',
+      50301,
+      503,
+      null,
+      null,
+      'corr-a10-refresh',
+    ))
     await userEvent.click(screen.getByRole('button', { name: '刷新笔记库' }))
 
     expect(await screen.findByText('笔记库更新失败')).toBeTruthy()
@@ -3511,6 +3541,8 @@ describe('NativeNotesPage', () => {
     expect(document.querySelector(`[data-note-id="${noteId}"]`)).toBe(row)
     const scroller = document.querySelector('[data-note-list-scroller]') as HTMLElement
     expect(within(scroller).queryByText('笔记库更新失败')).toBeNull()
+    await userEvent.click(screen.getByText('查看错误详情'))
+    expect(screen.getByText(/HTTP 503 · 错误码 50301 · 关联编号 corr-a10-refresh/)).toBeTruthy()
 
     await userEvent.click(screen.getByRole('button', { name: '重试更新' }))
     await waitFor(() => expect(screen.queryByText('笔记库更新失败')).toBeNull())
