@@ -146,19 +146,31 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         return await tasks.WithLockAsync(owner,
             lockedCt => EnsureAttemptLockedAsync(owner, taskId, versionId, lockedCt), ct);
     }
-    public async Task<NoteAsrSegmentsDto> SegmentsAsync(Guid id, int offset, int limit, CancellationToken ct)
+    public Task<NoteAsrSegmentsDto> SegmentsAsync(Guid id, int offset, int limit, CancellationToken ct) =>
+        SegmentsAsync(id, recordingId: null, offset, limit, ct);
+
+    /// <summary>
+    /// Reads the stored slices of one user recording within an existing task. Plan order and
+    /// per-slice boundaries are preserved; a null recording id keeps the existing whole-task view.
+    /// </summary>
+    internal async Task<NoteAsrSegmentsDto> SegmentsAsync(Guid id, Guid? recordingId, int offset, int limit, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
         if (offset < 0 || limit is < 1 or > 20) throw new DomainException(40001, "分片分页范围无效，单页最多20片");
         var state = await tasks.ReadAsync(owner, id, ct);
         if (await IsActiveNoteAsync(owner, state.NoteId, ct))
             state = await ReconcileAsync(owner, id, ct);
-        var page = state.Steps.Skip(offset).Take(limit).ToArray();
+        IReadOnlyList<NoteAsrStep> steps = recordingId is { } selected
+            ? state.Steps.Where(x => x.RecordingId == selected).ToArray()
+            : state.Steps;
+        if (recordingId is not null && steps.Count == 0)
+            throw new DomainException(40401, "录音转写不存在");
+        var page = steps.Skip(offset).Take(limit).ToArray();
         var logIds = page.Select(x => x.Current.LogId).Where(x => x.HasValue).Select(x => x!.Value).ToArray();
         var logs = await db.AiRequestLogs.AsNoTracking().Where(x => x.UserId == owner && logIds.Contains(x.Id))
             .Select(x => new { x.Id, x.ResponseText }).ToDictionaryAsync(x => x.Id, ct);
         var evidence = await CurrentEvidenceAsync(owner, state, ct);
-        return new(state.Steps.Count, offset, page.Select(x => new NoteAsrSegmentDto(x.Index, x.RecordingId, x.RecordingSegment,
+        return new(steps.Count, offset, page.Select(x => new NoteAsrSegmentDto(x.Index, x.RecordingId, x.RecordingSegment,
             x.ChunkIndex, x.FileIndex, x.Path, x.Sha256, x.SourceOffset, x.RecordingOffset, x.TimelineOffset, x.Samples,
             evidence.TryGetValue(x.Index, out var proof) ? "Succeeded" : x.Current.Status,
             proof?.ResultText ?? (x.Current.LogId is { } log && logs.TryGetValue(log, out var row) ? row.ResponseText : null),
