@@ -621,7 +621,7 @@ async function newContext(token, faults = {}) {
       }
       if (holdFirstRead?.active) {
         holdFirstRead.hits += 1
-        holdFirstRead.startedAt ??= Date.now()
+        if (!holdFirstRead.startedAt) holdFirstRead.startedAt = Date.now()
         await holdFirstRead.promise
         // apiFetch 到 60 秒会中止页面侧请求；路由随后放行时可能已取消。
         await route.continue().catch(() => undefined)
