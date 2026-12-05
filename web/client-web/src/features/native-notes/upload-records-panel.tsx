@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { RefreshCw, Upload } from 'lucide-react'
 import { Button, Dialog, DialogBody, DialogContent, DialogHeader, EmptyState, InlineAlert, Skeleton, StatusBadge } from '@/components/ui'
 import type { Tone } from '@/components/ui'
@@ -45,16 +45,38 @@ export function UploadRecordsDialog({
 }) {
   const noteId = target.noteId
   const scoped = Boolean(noteId)
+  const queryClient = useQueryClient()
   const [firstReadFailure, setFirstReadFailure] = useState<{ error: unknown; at: string } | null>(null)
+  const noteQueryKey = ['native-notes', ownerId, serverBinding, 'upload-records', 'note', noteId]
+  const accountQueryKey = ['native-notes', ownerId, serverBinding, 'upload-records', 'account']
+
+  function captureFirstReadFailure(failure: unknown, key: readonly unknown[]) {
+    if (queryClient.getQueryData(key) !== undefined) return
+    setFirstReadFailure((current) => current ?? { error: failure, at: new Date().toISOString() })
+  }
 
   const noteVersions = useQuery({
-    queryKey: ['native-notes', ownerId, serverBinding, 'upload-records', 'note', noteId],
-    queryFn: ({ signal }) => api.versions(noteId ?? '', signal),
+    queryKey: noteQueryKey,
+    queryFn: async ({ signal }) => {
+      try {
+        return await api.versions(noteId ?? '', signal)
+      } catch (failure) {
+        captureFirstReadFailure(failure, noteQueryKey)
+        throw failure
+      }
+    },
     enabled: scoped,
   })
   const accountSources = useInfiniteQuery({
-    queryKey: ['native-notes', ownerId, serverBinding, 'upload-records', 'account'],
-    queryFn: ({ pageParam, signal }) => api.uploadSources(pageParam, 50, signal),
+    queryKey: accountQueryKey,
+    queryFn: async ({ pageParam, signal }) => {
+      try {
+        return await api.uploadSources(pageParam, 50, signal)
+      } catch (failure) {
+        captureFirstReadFailure(failure, accountQueryKey)
+        throw failure
+      }
+    },
     initialPageParam: 0,
     getNextPageParam: (last) =>
       last.offset + last.items.length < last.total
@@ -80,9 +102,6 @@ export function UploadRecordsDialog({
   const failedBeforeLoad = error != null && !hasData
 
   function retry() {
-    if (failedBeforeLoad && !firstReadFailure) {
-      setFirstReadFailure({ error, at: new Date().toISOString() })
-    }
     if (scoped) void noteVersions.refetch()
     else void accountSources.refetch()
   }

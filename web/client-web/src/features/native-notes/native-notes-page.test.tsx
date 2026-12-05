@@ -680,6 +680,51 @@ describe('NativeNotesPage', () => {
     expect(nativeApi.uploadSources).toHaveBeenCalledTimes(2)
   })
 
+  it('keeps the first read failure reviewable when returning to the tab auto-refetches successfully', async () => {
+    nativeApi.uploadSources
+      .mockRejectedValueOnce(new ApiError(
+        '上传记录首次读取失败：503 暂不可用',
+        50301,
+        503,
+        null,
+        null,
+        'corr-e02-upload-auto-refocus',
+      ))
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [{
+          noteId,
+          versionId,
+          title: '课堂笔记',
+          createdAt: '2026-11-01T10:00:00Z',
+          isCurrent: true,
+          hasConflict: false,
+          recordings: 1,
+          totalSamples: 16_000,
+          sampleRate: 16_000,
+        }],
+      })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+
+    expect(await screen.findByText('上传记录读取失败')).toBeTruthy()
+    expect(screen.getByText(/上传记录首次读取失败：503 暂不可用/)).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(1)
+
+    fireEvent(window, new Event('visibilitychange'))
+
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getByText('课堂笔记')).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(2)
+    expect(screen.queryByText('上传记录读取失败')).toBeNull()
+    const retained = screen.getByText('上次读取失败（已恢复，仍可回看）').closest('details')
+    expect(retained?.textContent).toContain('上传记录首次读取失败：503 暂不可用')
+    expect(retained?.textContent).toContain('HTTP 503 · 错误码 50301 · 关联编号 corr-e02-upload-auto-refocus')
+  })
+
   it('hands the loaded-title filter to server full-text search with note scope', async () => {
     page()
     await screen.findByText('课堂笔记')
