@@ -1423,7 +1423,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
             {sources.data === undefined && sources.isError
               ? <div className="p-3">
                 <InlineAlert tone="crit" title="笔记库读取失败">
-                  <p>{errorText(sources.error)}</p>
+                  <p>{errorMessage(sources.error)}</p>
                   <FailureDetails error={sources.error} />
                   <Button className="mt-2" size="sm" onClick={() => void sources.refetch()}>重试读取</Button>
                 </InlineAlert>
@@ -1501,7 +1501,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
           {sources.data !== undefined && sources.error != null && !listSnapshotError && (
             <div className="border-t border-divider p-3">
               <InlineAlert tone="crit" title="笔记库更新失败">
-                已保留当前列表与浏览位置。<span className="ml-1">{errorText(sources.error)}</span>
+                已保留当前列表与浏览位置。<span className="ml-1">{errorMessage(sources.error)}</span>
                 <FailureDetails error={sources.error} />
                 <Button
                   className="mt-2"
@@ -2186,11 +2186,20 @@ function taskTimeLabel(value: string | null): string {
   return value ? formatNoteTime(value) : '尚无任务更新'
 }
 
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : '请求失败，请刷新核对'
+}
+
 function errorText(error: unknown) {
   if (error instanceof ApiError) {
-    return error.message
+    return [
+      error.message,
+      error.status > 0 ? `HTTP ${error.status}` : null,
+      error.code >= 0 ? `错误码 ${error.code}` : null,
+      error.correlationId ? `关联编号 ${error.correlationId}` : null,
+    ].filter(Boolean).join(' · ')
   }
-  return error instanceof Error ? error.message : '请求失败，请刷新核对'
+  return errorMessage(error)
 }
 
 function FailureDetails({ error }: { error: unknown }) {
