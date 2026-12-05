@@ -14,7 +14,6 @@ internal static class NoteAudioFormats
 {
     internal const long MaxOpusFileBytes = 64L * 1024 * 1024;
     internal const long MaxSamplesPerChunk = 172_800_000;
-    internal const long MaxSamplesPerSegment = 3L * 60 * 60 * NoteAsrPlan.SampleRate;
     internal const long MaxDecodedOpusFileBytes = checked(MaxSamplesPerChunk * 2);
     internal const int MaxMimeCharacters = 200;
 

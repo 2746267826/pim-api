@@ -285,7 +285,8 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
         var request = NoteSegmentSampleLimitFixture.Create(
             NoteSegmentSampleLimitFixture.NewRecording(Guid.NewGuid(), 1,
-                new(1, 1, 86_400_000), new(1, 2, 86_400_001)));
+                new NoteSegmentSampleLimitFixture.Chunk(1, 1, 86_400_000),
+                new NoteSegmentSampleLimitFixture.Chunk(1, 2, 86_400_001)));
 
         var response = await client.PostAsJsonAsync(Root + "/versions", request);
 
