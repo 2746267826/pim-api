@@ -10,14 +10,19 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Pim.Core.Ai;
 using Pim.Core.Common;
+using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Ai;
+using Pim.Infrastructure.Ai.Asr;
+using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Notes;
+using Pim.Infrastructure.Secrets;
 using Pim.UnitTests.Api;
 using Xunit;
 
@@ -251,6 +256,134 @@ public sealed class NoteAsrTests : IAsyncLifetime
         Assert.Equal(2, all.Select(x => x.RecordingId).Distinct().Count());
         Assert.Equal(0, all[minutes / 2].RecordingOffsetSamples);
         Assert.All(all, x => Assert.Equal(0, x.SourceOffsetSamples)); Assert.Equal(task.TotalSamples, task.CompletedSamples);
+    }
+
+    [Fact]
+    public async Task RecordingScopedSegmentsReturnOnlySelectedRecordingInPlanOrderWithBoundaries()
+    {
+        var fixture = LongFixture(4);
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        await Run(task.TaskId);
+        Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
+
+        var recordings = RecordingIds(fixture);
+        Assert.Equal(2, recordings.Length);
+        var full = await Segments(task.TaskId);
+        Assert.Equal(4, full.Total);
+        Assert.Equal(new[] { recordings[0], recordings[0], recordings[1], recordings[1] },
+            full.Items.Select(x => x.RecordingId));
+
+        var first = await RecordingSegments(_owner, task.TaskId, recordings[0]);
+        Assert.Equal(2, first.Total);
+        Assert.Equal(0, first.Offset);
+        Assert.Equal(new[] { recordings[0], recordings[0] }, first.Items.Select(x => x.RecordingId));
+        Assert.Equal(new[] { 0, 1 }, first.Items.Select(x => x.Index));
+        Assert.Equal(new[] { 0L, 960_000L }, first.Items.Select(x => x.RecordingOffsetSamples));
+        Assert.Equal(new[] { 0L, 960_000L }, first.Items.Select(x => x.TimelineOffsetSamples));
+        Assert.Equal(new[] { 960_000L, 960_000L }, first.Items.Select(x => x.Samples));
+        Assert.Equal("合成分片转写 1\n合成分片转写 2",
+            string.Join("\n", first.Items.Select(x => x.Transcript)));
+        Assert.DoesNotContain(first.Items, x => x.RecordingId == recordings[1]);
+
+        var second = await RecordingSegments(_owner, task.TaskId, recordings[1]);
+        Assert.Equal(2, second.Total);
+        Assert.Equal(new[] { recordings[1], recordings[1] }, second.Items.Select(x => x.RecordingId));
+        Assert.Equal(new[] { 2, 3 }, second.Items.Select(x => x.Index));
+        Assert.Equal(new[] { 0L, 960_000L }, second.Items.Select(x => x.RecordingOffsetSamples));
+        Assert.Equal(new[] { 1_920_000L, 2_880_000L }, second.Items.Select(x => x.TimelineOffsetSamples));
+        Assert.Equal("合成分片转写 3\n合成分片转写 4",
+            string.Join("\n", second.Items.Select(x => x.Transcript)));
+        Assert.DoesNotContain(second.Items, x => x.RecordingId == recordings[0]);
+
+        var secondPage = await RecordingSegments(_owner, task.TaskId, recordings[0], offset: 1, limit: 1);
+        Assert.Equal(2, secondPage.Total);
+        Assert.Equal(1, secondPage.Offset);
+        var paged = Assert.Single(secondPage.Items);
+        Assert.Equal(1, paged.Index);
+        Assert.Equal(960_000L, paged.RecordingOffsetSamples);
+        Assert.Equal("合成分片转写 2", paged.Transcript);
+
+        var unchanged = await Segments(task.TaskId);
+        Assert.Equal(full.Total, unchanged.Total);
+        Assert.Equal(full.Items.Select(x => x.Index), unchanged.Items.Select(x => x.Index));
+    }
+
+    [Fact]
+    public async Task RecordingScopedSegmentsKeepEmptyAndNullTranscriptsForTheSelectedRecording()
+    {
+        var fixture = LongFixture(2);
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        await Run(task.TaskId);
+        var recordings = RecordingIds(fixture);
+        Assert.Equal(2, recordings.Length);
+
+        var checkpoint = JsonNode.Parse(await File.ReadAllTextAsync(TaskPath(task.TaskId)))!;
+        var firstAttempt = checkpoint["steps"]![0]!["attempts"]![0]!;
+        var secondAttempt = checkpoint["steps"]![1]!["attempts"]![0]!;
+        var secondLogId = Guid.Parse(secondAttempt["logId"]!.GetValue<string>());
+        firstAttempt["logId"] = null;
+        await File.WriteAllTextAsync(TaskPath(task.TaskId), checkpoint.ToJsonString());
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            var log = await db.AiRequestLogs.SingleAsync(x => x.Id == secondLogId);
+            log.ResponseText = "";
+            await db.SaveChangesAsync();
+        }
+
+        var first = await RecordingSegments(_owner, task.TaskId, recordings[0]);
+        var empty = Assert.Single(first.Items);
+        Assert.Equal(recordings[0], empty.RecordingId);
+        Assert.Equal("Succeeded", empty.Status);
+        Assert.Null(empty.Transcript);
+
+        var second = await RecordingSegments(_owner, task.TaskId, recordings[1]);
+        var blank = Assert.Single(second.Items);
+        Assert.Equal(recordings[1], blank.RecordingId);
+        Assert.Equal("Succeeded", blank.Status);
+        Assert.Equal("", blank.Transcript);
+    }
+
+    [Fact]
+    public async Task RecordingScopedSegmentsKeepExistingOwnerStatusAndUnknownRecordingBoundaries()
+    {
+        var fixture = LongFixture(2);
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        await Run(task.TaskId);
+        var recordings = RecordingIds(fixture);
+
+        var other = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "other-recording-viewer", "admin");
+        var foreign = await Assert.ThrowsAsync<DomainException>(() =>
+            RecordingSegments(other.UserId, task.TaskId, recordings[0]));
+        Assert.Equal(40401, foreign.ErrorCode);
+        using (var stranger = AuthRegistrationTestHost.Authed(_factory, other.AccessToken))
+        {
+            Assert.Equal(HttpStatusCode.NotFound,
+                (await stranger.GetAsync($"{Route}/{task.TaskId}/segments")).StatusCode);
+        }
+        using (var anonymous = _factory.CreateClient())
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized,
+                (await anonymous.GetAsync($"{Route}/{task.TaskId}/segments")).StatusCode);
+        }
+
+        var unknown = await Assert.ThrowsAsync<DomainException>(() =>
+            RecordingSegments(_owner, task.TaskId, Guid.NewGuid()));
+        Assert.Equal(40401, unknown.ErrorCode);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            var owner = await db.Users.SingleAsync(x => x.Id == _owner);
+            owner.IsActive = false;
+            await db.SaveChangesAsync();
+        }
+        var disabled = await Assert.ThrowsAsync<DomainException>(() =>
+            RecordingSegments(_owner, task.TaskId, recordings[0]));
+        Assert.Equal(40301, disabled.ErrorCode);
     }
 
     [Fact]
@@ -1212,6 +1345,12 @@ public sealed class NoteAsrTests : IAsyncLifetime
         static JsonObject Descriptor(string path, string kind, byte[] bytes, Guid recording) => new()
         { ["path"] = path, ["kind"] = kind, ["sizeBytes"] = bytes.Length, ["sha256"] = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), ["recordingId"] = recording.ToString("D") };
     }
+    private static Guid[] RecordingIds(NoteMaterialUploadStoreTests.Fixture fixture)
+    {
+        using var input = JsonDocument.Parse(fixture.Request.InputJson);
+        return input.RootElement.GetProperty("recordings").EnumerateArray()
+            .Select(x => x.GetProperty("id").GetGuid()).ToArray();
+    }
     private async Task Upload(NoteMaterialUploadStoreTests.Fixture fixture)
         => await UploadAs(_owner, fixture);
     private async Task UploadAs(Guid owner, NoteMaterialUploadStoreTests.Fixture fixture)
@@ -1247,6 +1386,21 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
     private async Task<NoteAsrTaskDto> Get(Guid id) => await Data<NoteAsrTaskDto>(await _client.GetAsync($"{Route}/{id}"));
     private async Task<NoteAsrSegmentsDto> Segments(Guid id) => await Data<NoteAsrSegmentsDto>(await _client.GetAsync($"{Route}/{id}/segments"));
+    private async Task<NoteAsrSegmentsDto> RecordingSegments(Guid owner, Guid taskId, Guid recordingId,
+        int offset = 0, int limit = 20)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var service = new NoteAsrService(
+            scope.ServiceProvider.GetRequiredService<NoteAsrTaskStore>(),
+            scope.ServiceProvider.GetRequiredService<NoteMaterialUploadStore>(),
+            scope.ServiceProvider.GetRequiredService<PimDbContext>(),
+            new FixedCurrentUser(owner),
+            scope.ServiceProvider.GetRequiredService<AiAsrPresetRegistry>(),
+            scope.ServiceProvider.GetRequiredService<IConfiguration>(),
+            scope.ServiceProvider.GetRequiredService<ISecretProtector>(),
+            scope.ServiceProvider.GetRequiredService<NoteAsrRoutingService>());
+        return await service.SegmentsAsync(taskId, recordingId, offset, limit, CancellationToken.None);
+    }
     private string TaskPath(Guid id) => TaskPath(_owner, id);
     private string TaskPath(Guid owner, Guid id) => Path.Combine(_root, "materials", "asr-tasks", owner.ToString("D"), id.ToString("D") + ".json");
     private static async Task<T> Data<T>(HttpResponseMessage response)
@@ -1255,5 +1409,11 @@ public sealed class NoteAsrTests : IAsyncLifetime
     {
         _release.TrySetResult(); _client?.Dispose(); if (_factory is not null) await _factory.DisposeAsync();
         if (_provider is not null) await _provider.DisposeAsync(); if (Directory.Exists(_root)) Directory.Delete(_root, true);
+    }
+
+    private sealed class FixedCurrentUser(Guid id) : ICurrentUserService
+    {
+        public Guid? UserId => id;
+        public string? Role => "user";
     }
 }
