@@ -10,6 +10,7 @@ import {
 } from 'react'
 import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useBlocker, useNavigate, useSearchParams } from 'react-router'
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import {
   ArrowRight,
   BookOpenText,
@@ -21,6 +22,7 @@ import {
   FolderPlus,
   Home,
   Mic,
+  MoreHorizontal,
   RefreshCw,
   Search,
   Sparkles,
@@ -84,6 +86,7 @@ import {
   type NoteDraftScope,
   type StoredNoteDraft,
 } from './note-draft-storage'
+import { UploadRecordsDialog, type UploadRecordsTarget } from './upload-records-panel'
 
 function currentBinding() {
   return getApiBase() || window.location.origin
@@ -209,6 +212,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const [directoryDialog, setDirectoryDialog] = useState<DirectoryDialogState | null>(null)
   const [dialogError, setDialogError] = useState('')
   const [objectMenu, setObjectMenu] = useState<ObjectMenuState | null>(null)
+  const [uploadRecordsTarget, setUploadRecordsTarget] = useState<UploadRecordsTarget | null>(null)
   const objectMenuRef = useRef<HTMLDivElement>(null)
   const directoryDialogSequenceRef = useRef(0)
   const activeDirectoryDialogRef = useRef(0)
@@ -1294,12 +1298,6 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
 
     {message && <InlineAlert tone="ok">{message}</InlineAlert>}
     {error && <InlineAlert tone="crit" title="操作未完成">{error}</InlineAlert>}
-    <p className="text-xs leading-5 text-text-3">
-      {canViewVersions
-        ? '已保存版本与冲突候选都会保留。含录音的当前版本可在保留原件的前提下续写；历史版本仅供阅读。'
-        : '笔记会保存到服务器。发生真实冲突时，可先比较服务器当前内容与另一份已保存内容，再决定采用哪一份。'}
-    </p>
-
     {noteSearchTarget && selectedNoteId && (
       <div className="flex flex-wrap items-center gap-2 rounded-card border border-info-border bg-info-soft px-3 py-2 text-xs text-text-2" role="status">
         <Search className="size-4 shrink-0 text-primary" aria-hidden />
@@ -1383,6 +1381,24 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                 </Button>
                 <Button size="sm" variant="ghost" aria-label="刷新笔记库" loading={sources.isFetching}
                   onClick={() => void sources.refetch()}><RefreshCw className="size-4" aria-hidden /></Button>
+                <DropdownMenu.Root>
+                  <DropdownMenu.Trigger asChild>
+                    <Button size="sm" variant="ghost">
+                      <MoreHorizontal className="size-4" aria-hidden />更多
+                    </Button>
+                  </DropdownMenu.Trigger>
+                  <DropdownMenu.Portal>
+                    <DropdownMenu.Content sideOffset={4} align="end"
+                      className="z-50 min-w-36 rounded-ctl border border-border bg-bg p-1 shadow-overlay animate-[pim-pop-in_150ms_ease-out]">
+                      <DropdownMenu.Item
+                        onSelect={() => setUploadRecordsTarget({ noteId: null, noteTitle: '' })}
+                        className="flex cursor-default items-center gap-2 rounded-ctl px-2 py-1.5 text-[13px] text-text-1 outline-none data-[highlighted]:bg-surface"
+                      >
+                        <Upload className="size-3.5" aria-hidden />上传记录
+                      </DropdownMenu.Item>
+                    </DropdownMenu.Content>
+                  </DropdownMenu.Portal>
+                </DropdownMenu.Root>
               </div>
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -1463,6 +1479,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                         pending={pending}
                         saveFailure={pending ? saveFailures[item.noteId] : undefined}
                         onOpen={() => openVersion(item)}
+                        onOpenUploads={() => setUploadRecordsTarget({ noteId: item.noteId, noteTitle: item.title })}
                         onManage={(x, y, trigger) => setObjectMenu({ kind: 'note', note: item, x, y, trigger })}
                         onToggleStatus={() => setExpandedStatus((current) =>
                           current.includes(item.noteId)
@@ -1657,6 +1674,15 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       menuRef={objectMenuRef}
       onClose={closeObjectMenu}
       onSelect={selectObjectMenu}
+    />}
+    {uploadRecordsTarget && <UploadRecordsDialog
+      key={uploadRecordsTarget.noteId ?? 'account'}
+      target={uploadRecordsTarget}
+      ownerId={ownerId}
+      serverBinding={serverBinding}
+      api={requestApi}
+      onClose={() => setUploadRecordsTarget(null)}
+      onShowAll={() => setUploadRecordsTarget({ noteId: null, noteTitle: '' })}
     />}
     <Dialog open={directoryDialog !== null} onOpenChange={(open) => { if (!open) closeDirectoryDialog() }}>
       <DialogContent className="max-w-[460px]" onCloseAutoFocus={(event) => {
@@ -1974,6 +2000,7 @@ function NoteLibraryCard({
   pending,
   saveFailure,
   onOpen,
+  onOpenUploads,
   onManage,
   onToggleStatus,
 }: {
@@ -1985,6 +2012,7 @@ function NoteLibraryCard({
   pending: boolean
   saveFailure?: string
   onOpen: () => void
+  onOpenUploads: () => void
   onManage: (x: number, y: number, trigger: HTMLElement) => void
   onToggleStatus: () => void
 }) {
@@ -2069,6 +2097,15 @@ function NoteLibraryCard({
           <div className="flex gap-2"><dt className="text-text-4">整理任务更新</dt><dd>{taskTimeLabel(item.processing.organizationUpdatedAt)}</dd></div>
         </dl>
         : <p className="mt-1">当前服务未返回逐篇处理详情，无法判断该篇的转写和整理结果。</p>}
+      <div className="mt-2 border-t border-divider pt-2">
+        <button
+          type="button"
+          className="text-xs font-medium text-primary hover:underline"
+          onClick={onOpenUploads}
+        >
+          查看本篇上传记录
+        </button>
+      </div>
     </div>}
   </article>
 }
