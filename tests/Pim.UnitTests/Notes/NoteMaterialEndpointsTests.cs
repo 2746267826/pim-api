@@ -279,6 +279,26 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
     }
 
     [Fact]
+    public async Task ActualBeginEndpointRejectsOneSegmentOverThreeHoursBeforeAnyBinaryUpload()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "notes-segment-limit");
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var request = NoteSegmentSampleLimitFixture.Create(
+            NoteSegmentSampleLimitFixture.NewRecording(Guid.NewGuid(), 1,
+                new NoteSegmentSampleLimitFixture.Chunk(1, 1, 86_400_000),
+                new NoteSegmentSampleLimitFixture.Chunk(1, 2, 86_400_001)));
+
+        var response = await client.PostAsJsonAsync(Root + "/versions", request);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var (code, message) = await AuthRegistrationTestHost.ReadErrorAsync(response);
+        Assert.Equal(40001, code);
+        Assert.Equal("单个内部录音段超过三小时上限", message);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await client.GetAsync($"{Root}/versions/{request.VersionId}")).StatusCode);
+    }
+
+    [Fact]
     public async Task OwnerCanExportCompletedMaterialInNativeAndroidBundleLayout()
     {
         var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
