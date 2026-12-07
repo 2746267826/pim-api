@@ -186,6 +186,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
         ledger["versions"]![expiredUploading.Request.VersionId.ToString("D")]!["expiresAt"] =
             DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O");
         await File.WriteAllTextAsync(ledgerPath, ledger.ToJsonString(Json));
+        var ledgerBytes = await File.ReadAllBytesAsync(ledgerPath);
 
         async Task<List<NoteAsrSourcesDto>> ReadPagesAsync(string query, int total)
         {
@@ -229,8 +230,12 @@ public sealed class NoteAsrTests : IAsyncLifetime
             item.VersionId == recycledSubmitted.Request.VersionId ||
             item.VersionId == recycledUploading.Request.VersionId ||
             item.VersionId == expiredUploading.Request.VersionId);
-        Assert.False(storedLedger["versions"]!.AsObject()
+        // Source reads no longer mutate the ledger: the expired row stays until a write or
+        // maintenance path prunes it, and no deletion intent is added on this path.
+        Assert.True(storedLedger["versions"]!.AsObject()
             .ContainsKey(expiredUploading.Request.VersionId.ToString("D")));
+        Assert.Empty(storedLedger["deletions"]!.AsArray());
+        Assert.Equal(ledgerBytes, await File.ReadAllBytesAsync(ledgerPath));
 
         var uploadingItem = Assert.Single(included, item => item.VersionId == uploading.Request.VersionId);
         Assert.Equal(1, uploadingItem.Recordings);
@@ -332,6 +337,61 @@ public sealed class NoteAsrTests : IAsyncLifetime
         Assert.Contains(sources.Items, item =>
             item.VersionId == uploading.Request.VersionId && item.Phase == "Uploading");
         Assert.DoesNotContain(sources.Items, item => item.VersionId == expired.Request.VersionId);
+    }
+
+    [SkippableFact]
+    public async Task ConsecutiveSourceQueriesSucceedWhenPendingDeletionCannotBePurged()
+    {
+        Skip.If(OperatingSystem.IsWindows(),
+            "POSIX directory permissions are required to block physical deletion");
+        var submitted = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Upload(submitted);
+        var uploading = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(uploading);
+        var expired = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(expired);
+        var ledgerPath = LedgerPath();
+        await ExpireUploadingAsync(ledgerPath, expired.Request.VersionId);
+        await MoveVersionToDeletionsAsync(ledgerPath, expired.Request.VersionId);
+        var ledgerBefore = await File.ReadAllBytesAsync(ledgerPath);
+        var expiredFolder = Path.Combine(_root, "materials", _owner.ToString("D"),
+            expired.Request.VersionId.ToString("D"));
+
+        NoteAsrSourcesDto defaultSources = null!;
+        NoteAsrSourcesDto explicitFalse = null!;
+        NoteAsrSourcesDto included = null!;
+        await WithReadOnlyFolderAsync(expiredFolder, async () =>
+        {
+            defaultSources = await Data<NoteAsrSourcesDto>(await _client.GetAsync(Route + "/sources"));
+            explicitFalse = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+                Route + "/sources?offset=0&limit=50&includeUploading=false"));
+            included = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+                Route + "/sources?offset=0&limit=50&includeUploading=true"));
+        });
+
+        Assert.Equal(1, defaultSources.Total);
+        var defaultItem = Assert.Single(defaultSources.Items);
+        Assert.Equal(submitted.Request.VersionId, defaultItem.VersionId);
+        Assert.Equal("Uploaded", defaultItem.Phase);
+        Assert.Equal(1, explicitFalse.Total);
+        Assert.Equal(submitted.Request.VersionId, Assert.Single(explicitFalse.Items).VersionId);
+        Assert.DoesNotContain(defaultSources.Items.Concat(explicitFalse.Items),
+            item => item.Phase == "Uploading" || item.VersionId == expired.Request.VersionId);
+
+        Assert.Equal(2, included.Total);
+        Assert.Contains(included.Items, item =>
+            item.VersionId == submitted.Request.VersionId && item.Phase == "Uploaded");
+        Assert.Contains(included.Items, item =>
+            item.VersionId == uploading.Request.VersionId && item.Phase == "Uploading");
+        Assert.DoesNotContain(included.Items, item => item.VersionId == expired.Request.VersionId);
+
+        Assert.Equal(ledgerBefore, await File.ReadAllBytesAsync(ledgerPath));
+        var ledgerAfter = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
+        var expiredKey = expired.Request.VersionId.ToString("D");
+        Assert.False(ledgerAfter["versions"]!.AsObject().ContainsKey(expiredKey));
+        Assert.Equal(new[] { expiredKey },
+            ledgerAfter["deletions"]!.AsArray().Select(node => node!.GetValue<string>()));
+        Assert.True(File.Exists(Path.Combine(expiredFolder, "request.json")));
     }
 
     [Fact]
@@ -1615,6 +1675,14 @@ public sealed class NoteAsrTests : IAsyncLifetime
         var ledger = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
         ledger["versions"]![versionId.ToString("D")]!["expiresAt"] =
             DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O");
+        await File.WriteAllTextAsync(ledgerPath, ledger.ToJsonString(Json));
+    }
+    private static async Task MoveVersionToDeletionsAsync(string ledgerPath, Guid versionId)
+    {
+        var ledger = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
+        var key = versionId.ToString("D");
+        ledger["versions"]!.AsObject().Remove(key);
+        ledger["deletions"]!.AsArray().Add(key);
         await File.WriteAllTextAsync(ledgerPath, ledger.ToJsonString(Json));
     }
     private static async Task WithReadOnlyFolderAsync(string path, Func<Task> action)
