@@ -186,10 +186,15 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
           options,
         )),
 
-    uploadSources: (offset: number, limit = 50, signal?: AbortSignal) =>
+    uploadSources: (
+      offset: number,
+      limit = 50,
+      includeUploading = true,
+      signal?: AbortSignal,
+    ) =>
       scoped(signal, (options) =>
         apiGet<NativeNoteUploadSources>(
-          `/api/v1/native-notes/asr-tasks/sources?offset=${offset}&limit=${limit}`,
+          `/api/v1/native-notes/asr-tasks/sources?offset=${offset}&limit=${limit}&includeUploading=${includeUploading}`,
           options,
         )),
 

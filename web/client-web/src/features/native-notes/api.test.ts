@@ -79,4 +79,16 @@ describe('native notes workspace-bound API', () => {
       expect.objectContaining({ assertActive }),
     )
   })
+
+  it('requests account upload sources with uploading versions and stable paging', async () => {
+    const api = bindNativeNotesApi({ assertActive: vi.fn() })
+    apiGet.mockResolvedValue({ total: 0, offset: 50, items: [] })
+
+    await api.uploadSources(50, 25, true)
+
+    expect(apiGet).toHaveBeenCalledWith(
+      '/api/v1/native-notes/asr-tasks/sources?offset=50&limit=25&includeUploading=true',
+      expect.objectContaining({ assertActive: expect.any(Function) }),
+    )
+  })
 })

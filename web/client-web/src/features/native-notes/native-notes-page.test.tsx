@@ -8,7 +8,7 @@ import { navGroupsForRole } from '@/app/nav'
 import { ApiError } from '@/api/client'
 import { setApiBase } from '@/lib/apiBase'
 import { NativeNotesPage } from './native-notes-page'
-import type { NativeNoteSummary } from './api'
+import type { NativeNoteSummary, NativeNoteUploadSource } from './api'
 import { buildMaterialBundle, sha256Hex, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
 import { exportAndroidNotePackage } from './material-package'
 import { readLocalNoteCache } from '@/features/search/local-note-search'
@@ -187,6 +187,7 @@ const conflictMaterial: NoteMaterialVersion = {
     currentVersionId: versionId,
     isCurrent: false,
     hasConflict: true,
+    phase: 'Conflict',
   },
 }
 const historyInput = JSON.parse(inputJson) as {
@@ -208,6 +209,41 @@ const historyMaterial: NoteMaterialVersion = {
     isCurrent: false,
     hasConflict: false,
   },
+}
+
+function accountUploadSource({
+  versionId: sourceVersionId,
+  title,
+  phase,
+  isCurrent = false,
+  hasConflict = false,
+  recordings = 0,
+  totalSamples = 0,
+  noteId: sourceNoteId = noteId,
+  createdAt = '2026-11-01T10:00:00Z',
+}: {
+  versionId: string
+  title: string
+  phase: string
+  isCurrent?: boolean
+  hasConflict?: boolean
+  recordings?: number
+  totalSamples?: number
+  noteId?: string
+  createdAt?: string
+}): NativeNoteUploadSource {
+  return {
+    noteId: sourceNoteId,
+    versionId: sourceVersionId,
+    title,
+    createdAt,
+    isCurrent,
+    hasConflict,
+    recordings,
+    totalSamples,
+    sampleRate: 16_000,
+    phase,
+  }
 }
 
 const photoBlockId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
@@ -532,42 +568,40 @@ describe('NativeNotesPage', () => {
     expect(await screen.findByText('课堂笔记')).toBeTruthy()
     expect(screen.queryByRole('heading', { name: '上传记录' })).toBeNull()
     expect(nativeApi.uploadSources).not.toHaveBeenCalled()
-    expect(screen.queryByText('已完整保存')).toBeNull()
+    expect(screen.queryByText('已提交')).toBeNull()
 
     await openUploadRecords()
 
     expect(await screen.findByRole('heading', { name: '上传记录' })).toBeTruthy()
-    expect(nativeApi.uploadSources).toHaveBeenCalledWith(0, 50, expect.any(AbortSignal))
+    expect(nativeApi.uploadSources).toHaveBeenCalledWith(0, 50, true, expect.any(AbortSignal))
   })
 
-  it('shows the complete upload history returned for the current account and server binding', async () => {
-    const historicalVersionId = '66666666-6666-4666-8666-666666666666'
+  it('shows mixed uploading, uploaded, and conflict phases for the current account and server binding', async () => {
+    const uploadingVersionId = '88888888-8888-4888-8888-888888888888'
     nativeApi.uploadSources.mockResolvedValue({
-      total: 2,
+      total: 3,
       offset: 0,
       items: [
-        {
-          noteId,
-          versionId,
-          title: '课堂笔记',
-          createdAt: '2026-11-01T10:00:00Z',
-          isCurrent: true,
-          hasConflict: false,
+        accountUploadSource({
+          versionId: uploadingVersionId,
+          title: '进行中的上传',
+          phase: 'Uploading',
           recordings: 1,
           totalSamples: 16_000,
-          sampleRate: 16_000,
-        },
-        {
-          noteId,
-          versionId: historicalVersionId,
+        }),
+        accountUploadSource({
+          versionId,
           title: '课堂笔记',
-          createdAt: '2026-10-31T09:00:00Z',
-          isCurrent: false,
-          hasConflict: false,
-          recordings: 0,
-          totalSamples: 0,
-          sampleRate: 16_000,
-        },
+          phase: 'Uploaded',
+          isCurrent: true,
+          recordings: 1,
+          totalSamples: 16_000,
+        }),
+        accountUploadSource({
+          versionId: conflictVersionId,
+          title: '冲突上传',
+          phase: 'Conflict',
+        }),
       ],
     })
     page()
@@ -577,12 +611,137 @@ describe('NativeNotesPage', () => {
 
     const list = await screen.findByRole('list', { name: '上传记录列表' })
     const records = within(list).getAllByRole('listitem')
-    expect(records).toHaveLength(2)
-    expect(within(list).getByText('当前版')).toBeTruthy()
-    expect(within(list).getByText('历史版')).toBeTruthy()
-    expect(within(list).getByText('1 段录音')).toBeTruthy()
-    expect(within(list).getByText('0 段录音')).toBeTruthy()
+    expect(records).toHaveLength(3)
+    const uploading = list.querySelector(`[data-upload-record="${noteId}/${uploadingVersionId}"]`) as HTMLElement
+    const uploaded = list.querySelector(`[data-upload-record="${noteId}/${versionId}"]`) as HTMLElement
+    const conflict = list.querySelector(`[data-upload-record="${noteId}/${conflictVersionId}"]`) as HTMLElement
+    expect(within(uploading).getByText('未完成上传')).toBeTruthy()
+    expect(within(uploading).getByText('上传中')).toBeTruthy()
+    expect(within(uploaded).getByText('当前版')).toBeTruthy()
+    expect(within(uploaded).getByText('已提交')).toBeTruthy()
+    expect(within(conflict).getByText('冲突候选')).toBeTruthy()
+    expect(within(conflict).getByText('等待选择')).toBeTruthy()
+    expect(within(uploading).getByText('1 段录音')).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledWith(0, 50, true, expect.any(AbortSignal))
     expect(nativeApi.versions).not.toHaveBeenCalled()
+  })
+
+  it('pages through uploading and submitted account records without duplicates or gaps', async () => {
+    const versionIdFor = (index: number) =>
+      `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`
+    const allSources = Array.from({ length: 52 }, (_, index) => {
+      const number = index + 1
+      return accountUploadSource({
+        versionId: versionIdFor(number),
+        title: `分页上传 ${number}`,
+        phase: number === 1 || number === 52
+          ? 'Uploading'
+          : number === 51 ? 'Conflict' : 'Uploaded',
+        isCurrent: number === 2,
+      })
+    })
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => {
+      if (offset === 0) return { total: 52, offset, items: allSources.slice(0, 50) }
+      if (offset === 50) return { total: 52, offset, items: allSources.slice(50) }
+      throw new Error(`unexpected upload records offset ${offset}`)
+    })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await within(list).findByText('分页上传 52')).toBeTruthy()
+    const expectedKeys = allSources.map((item) => `${item.noteId}/${item.versionId}`).sort()
+    const renderedKeys = within(list)
+      .getAllByRole('listitem')
+      .map((item) => item.getAttribute('data-upload-record'))
+      .sort()
+    expect(renderedKeys).toEqual(expectedKeys)
+    expect(new Set(renderedKeys).size).toBe(52)
+
+    const firstUploading = list.querySelector(
+      `[data-upload-record="${noteId}/${allSources[0].versionId}"]`,
+    ) as HTMLElement
+    const secondPageUploading = list.querySelector(
+      `[data-upload-record="${noteId}/${allSources[51].versionId}"]`,
+    ) as HTMLElement
+    const secondPageConflict = list.querySelector(
+      `[data-upload-record="${noteId}/${allSources[50].versionId}"]`,
+    ) as HTMLElement
+    expect(within(firstUploading).getByText('上传中')).toBeTruthy()
+    expect(within(secondPageUploading).getByText('上传中')).toBeTruthy()
+    expect(within(secondPageConflict).getByText('等待选择')).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenNthCalledWith(
+      1, 0, 50, true, expect.any(AbortSignal))
+    expect(nativeApi.uploadSources).toHaveBeenNthCalledWith(
+      2, 50, 50, true, expect.any(AbortSignal))
+  })
+
+  it('keeps account upload records scoped to the current account and server binding', async () => {
+    const accountAVersionId = 'a0000000-0000-4000-8000-000000000001'
+    const accountBVersionId = 'b0000000-0000-4000-8000-000000000002'
+    const serverBVersionId = 'c0000000-0000-4000-8000-000000000003'
+    nativeApi.uploadSources
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [accountUploadSource({
+          versionId: accountAVersionId,
+          title: '账号甲记录',
+          phase: 'Uploaded',
+          isCurrent: true,
+        })],
+      })
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [accountUploadSource({
+          versionId: accountBVersionId,
+          title: '账号乙记录',
+          phase: 'Uploading',
+        })],
+      })
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [accountUploadSource({
+          versionId: serverBVersionId,
+          title: '服务器乙记录',
+          phase: 'Uploaded',
+          isCurrent: true,
+        })],
+      })
+    const view = page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    expect(await screen.findByText('账号甲记录')).toBeTruthy()
+    expect(screen.queryByText('账号乙记录')).toBeNull()
+
+    authState.userId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const nextRouter = createMemoryRouter([{
+      path: '/native-notes',
+      element: <QueryClientProvider client={client}><NativeNotesPage /></QueryClientProvider>,
+    }], { initialEntries: ['/native-notes'] })
+    testRouter = nextRouter
+    view.rerender(<RouterProvider key={authState.userId} router={nextRouter} />)
+    await waitFor(() => expect(screen.queryByRole('heading', { name: '上传记录' })).toBeNull())
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    expect(await screen.findByText('账号乙记录')).toBeTruthy()
+    expect(within(await screen.findByRole('list', { name: '上传记录列表' })).getByText('上传中')).toBeTruthy()
+    expect(screen.queryByText('账号甲记录')).toBeNull()
+
+    setApiBase('https://other-server.synthetic.invalid')
+    await waitFor(() => expect(screen.queryByRole('heading', { name: '上传记录' })).toBeNull())
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    expect(await screen.findByText('服务器乙记录')).toBeTruthy()
+    expect(screen.queryByText('账号乙记录')).toBeNull()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(3)
   })
 
   it('opens only the related upload versions from an abnormal note status', async () => {
@@ -657,6 +816,7 @@ describe('NativeNotesPage', () => {
           recordings: 1,
           totalSamples: 16_000,
           sampleRate: 16_000,
+          phase: 'Uploaded',
         }],
       })
     page()
@@ -703,6 +863,7 @@ describe('NativeNotesPage', () => {
           recordings: 1,
           totalSamples: 16_000,
           sampleRate: 16_000,
+          phase: 'Uploaded',
         }],
       })
     page()

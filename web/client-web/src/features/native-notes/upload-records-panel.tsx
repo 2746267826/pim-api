@@ -22,7 +22,6 @@ interface UploadRecordRow {
   createdAt: string
   expiresAt: string | null
   isCurrent: boolean
-  hasConflict: boolean
   phase: string
   fileCount: number | null
   recordings: number | null
@@ -71,7 +70,7 @@ export function UploadRecordsDialog({
     queryKey: accountQueryKey,
     queryFn: async ({ pageParam, signal }) => {
       try {
-        return await api.uploadSources(pageParam, 50, signal)
+        return await api.uploadSources(pageParam, 50, true, signal)
       } catch (failure) {
         captureFirstReadFailure(failure, accountQueryKey)
         throw failure
@@ -112,14 +111,14 @@ export function UploadRecordsDialog({
         title="上传记录"
         description={scoped
           ? `仅显示《${target.noteTitle || '未命名笔记'}》关联的上传版本；不会混入其他笔记、账号或服务器绑定。`
-          : '当前登录账号与当前服务器绑定下的已提交上传版本。'}
+          : '当前登录账号与当前服务器绑定下的全部上传版本，含进行中的未完成上传。'}
       />
       <DialogBody className="space-y-3">
         {scoped && <Button size="sm" variant="ghost" className="self-start" onClick={onShowAll}>
           查看全部上传记录
         </Button>}
         {!scoped && <p className="text-[11px] leading-5 text-text-4">
-          这里汇总已提交的上传版本；仍在进行、尚未提交完成的单篇上传，可从该篇处理详情进入。
+          这里汇总当前账号与当前服务器绑定下的上传版本；进行中的版本会标注为上传中，未提交完成前不会成为当前版本。
         </p>}
 
         {failedBeforeLoad
@@ -157,7 +156,7 @@ export function UploadRecordsDialog({
                   title={scoped ? '该篇没有可显示的上传记录' : '还没有可显示的上传记录'}
                   description={scoped
                     ? '当前账号和当前服务器绑定下没有该篇的可读取版本；不会显示其他笔记的记录。'
-                    : '当前账号还没有已提交的上传版本；未完成的单篇上传可从该篇处理详情进入。'}
+                    : '当前账号和当前服务器绑定下还没有上传版本；可稍后刷新或在单篇详情继续上传。'}
                 />
                 : <ol className="space-y-2" aria-label="上传记录列表">
                   {rows.map((row) => <UploadRecordItem key={row.key} row={row} />)}
@@ -209,7 +208,6 @@ function noteUploadRecord(upload: NoteMaterialUpload, title: string, noteId: str
     createdAt: upload.createdAt,
     expiresAt: upload.expiresAt ?? null,
     isCurrent: upload.isCurrent,
-    hasConflict: upload.hasConflict,
     phase: upload.phase,
     fileCount: upload.files.length,
     recordings: null,
@@ -225,8 +223,7 @@ function sourceUploadRecord(source: NativeNoteUploadSource): UploadRecordRow {
     createdAt: source.createdAt,
     expiresAt: null,
     isCurrent: source.isCurrent,
-    hasConflict: source.hasConflict,
-    phase: source.hasConflict ? 'Conflict' : 'Uploaded',
+    phase: source.phase,
     fileCount: null,
     recordings: source.recordings,
   }
@@ -248,7 +245,7 @@ function uploadStatus(row: UploadRecordRow): {
       detail: '该版本尚未完整提交，不会成为当前笔记；补传完成后才会进入可用版本。',
     }
   }
-  if (row.hasConflict || row.phase === 'Conflict') {
+  if (row.phase === 'Conflict') {
     return {
       kindLabel: '冲突候选',
       kindTone: 'warn',
@@ -261,7 +258,7 @@ function uploadStatus(row: UploadRecordRow): {
     return {
       kindLabel: '当前版',
       kindTone: 'ok',
-      phaseLabel: '已完整保存',
+      phaseLabel: row.phase === 'Uploaded' ? '已提交' : row.phase || '状态待核对',
       phaseTone: 'ok',
       detail: '当前笔记使用的完整版本。',
     }
@@ -269,7 +266,7 @@ function uploadStatus(row: UploadRecordRow): {
   return {
     kindLabel: '历史版',
     kindTone: 'neutral',
-    phaseLabel: '已完整保存',
+    phaseLabel: row.phase === 'Uploaded' ? '已提交' : row.phase || '状态待核对',
     phaseTone: 'neutral',
     detail: '已完整保存、当前未采用的历史版本。',
   }
