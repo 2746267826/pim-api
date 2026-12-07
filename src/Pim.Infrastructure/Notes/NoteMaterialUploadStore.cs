@@ -960,9 +960,17 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         if (offset < 0 || limit is < 1 or > 50) throw Invalid("材料分页范围无效");
         await using var lease = await LockAsync(owner, ct);
         var ledger = await LoadLedgerAsync(owner, ct);
-        await PruneAsync(owner, ledger, ct);
+        if (includeUploading)
+        {
+            // Cleanup is opportunistic on this read path. A read-only or full ledger must not
+            // hide committed sources, and expired rows are still excluded when filtering below.
+            try { await PruneAsync(owner, ledger, ct); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DomainException) { }
+        }
+        var now = _clock.GetUtcNow();
         var versions = ledger.Versions
-            .Where(x => (includeUploading || x.Value.Phase != "Uploading") &&
+            .Where(x => (x.Value.Phase != "Uploading" ||
+                         (includeUploading && x.Value.ExpiresAt > now)) &&
                         !IsRecycled(ledger, x.Value.NoteId))
             .OrderByDescending(x => x.Value.CreatedAt)
             .ToArray();

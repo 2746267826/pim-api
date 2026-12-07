@@ -272,6 +272,68 @@ public sealed class NoteAsrTests : IAsyncLifetime
             (await _client.GetAsync(Route + "/sources?includeUploading=true")).StatusCode);
     }
 
+    [SkippableFact]
+    public async Task DefaultSourcesSucceedWithoutPruneWritesWhenExpiredUploadingIsUnwritable()
+    {
+        Skip.If(OperatingSystem.IsWindows(),
+            "POSIX directory permissions are required to block new ledger files");
+        var submitted = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Upload(submitted);
+        var expired = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(expired);
+        var ledgerPath = LedgerPath();
+        await ExpireUploadingAsync(ledgerPath, expired.Request.VersionId);
+        var ledgerBefore = await File.ReadAllBytesAsync(ledgerPath);
+
+        NoteAsrSourcesDto defaultSources = null!;
+        NoteAsrSourcesDto explicitFalse = null!;
+        await WithReadOnlyFolderAsync(Path.GetDirectoryName(ledgerPath)!, async () =>
+        {
+            defaultSources = await Data<NoteAsrSourcesDto>(await _client.GetAsync(Route + "/sources"));
+            explicitFalse = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+                Route + "/sources?offset=0&limit=50&includeUploading=false"));
+        });
+
+        Assert.Equal(1, defaultSources.Total);
+        var defaultItem = Assert.Single(defaultSources.Items);
+        Assert.Equal(submitted.Request.VersionId, defaultItem.VersionId);
+        Assert.Equal("Uploaded", defaultItem.Phase);
+        Assert.Equal(1, explicitFalse.Total);
+        Assert.Equal(submitted.Request.VersionId, Assert.Single(explicitFalse.Items).VersionId);
+        Assert.DoesNotContain(defaultSources.Items.Concat(explicitFalse.Items),
+            item => item.Phase == "Uploading" || item.VersionId == expired.Request.VersionId);
+        Assert.Equal(ledgerBefore, await File.ReadAllBytesAsync(ledgerPath));
+    }
+
+    [SkippableFact]
+    public async Task IncludeUploadingExcludesExpiredRowsOnUnprunedLedgerWhenCleanupCannotWrite()
+    {
+        Skip.If(OperatingSystem.IsWindows(),
+            "POSIX directory permissions are required to block new ledger files");
+        var submitted = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Upload(submitted);
+        var uploading = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(uploading);
+        var expired = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(expired);
+        var ledgerPath = LedgerPath();
+        await ExpireUploadingAsync(ledgerPath, expired.Request.VersionId);
+
+        NoteAsrSourcesDto sources = null!;
+        await WithReadOnlyFolderAsync(Path.GetDirectoryName(ledgerPath)!, async () =>
+        {
+            sources = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+                Route + "/sources?offset=0&limit=50&includeUploading=true"));
+        });
+
+        Assert.Equal(2, sources.Total);
+        Assert.Contains(sources.Items, item =>
+            item.VersionId == submitted.Request.VersionId && item.Phase == "Uploaded");
+        Assert.Contains(sources.Items, item =>
+            item.VersionId == uploading.Request.VersionId && item.Phase == "Uploading");
+        Assert.DoesNotContain(sources.Items, item => item.VersionId == expired.Request.VersionId);
+    }
+
     [Fact]
     public async Task FailureRetryOnlyAddsOneAttemptForSelectedFailedSegmentAndKeepsSuccessfulReceipts()
     {
@@ -1546,6 +1608,28 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
     private async Task<NoteAsrTaskDto> Get(Guid id) => await Data<NoteAsrTaskDto>(await _client.GetAsync($"{Route}/{id}"));
     private async Task<NoteAsrSegmentsDto> Segments(Guid id) => await Data<NoteAsrSegmentsDto>(await _client.GetAsync($"{Route}/{id}/segments"));
+    private string LedgerPath() =>
+        Path.Combine(_root, "materials", _owner.ToString("D"), "ledger.json");
+    private static async Task ExpireUploadingAsync(string ledgerPath, Guid versionId)
+    {
+        var ledger = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
+        ledger["versions"]![versionId.ToString("D")]!["expiresAt"] =
+            DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O");
+        await File.WriteAllTextAsync(ledgerPath, ledger.ToJsonString(Json));
+    }
+    private static async Task WithReadOnlyFolderAsync(string path, Func<Task> action)
+    {
+        var original = File.GetUnixFileMode(path);
+        try
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            await action();
+        }
+        finally
+        {
+            File.SetUnixFileMode(path, original);
+        }
+    }
     private async Task<NoteAsrSegmentsDto> RecordingSegments(Guid owner, Guid taskId, Guid recordingId,
         int offset = 0, int limit = 20)
     {
