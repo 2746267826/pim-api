@@ -117,6 +117,284 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task SourcesIncludeUploadingOnlyOnRequestWithStoredPhaseAndStablePaging()
+    {
+        var submitted = new List<NoteMaterialUploadStoreTests.Fixture>();
+        for (var index = 0; index < 4; index++)
+        {
+            var fixture = NoteMaterialUploadStoreTests.Fixture.Create(160 + index);
+            await Upload(fixture);
+            submitted.Add(fixture);
+        }
+
+        var conflictNote = Guid.NewGuid();
+        var conflictBase = NoteMaterialUploadStoreTests.Fixture.Create(noteId: conflictNote);
+        await Upload(conflictBase);
+        var conflictCandidate = NoteMaterialUploadStoreTests.Fixture.Create(noteId: conflictNote);
+        await Upload(conflictCandidate);
+
+        var uploading = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(uploading);
+        var emptyUploading = NoteMaterialUploadStoreTests.Fixture.Create(Array.Empty<int>());
+        await Begin(emptyUploading);
+        var expiredUploading = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(expiredUploading);
+
+        var recycledNote = Guid.NewGuid();
+        var recycledSubmitted = NoteMaterialUploadStoreTests.Fixture.Create(noteId: recycledNote);
+        await Upload(recycledSubmitted);
+        var recycledUploading = NoteMaterialUploadStoreTests.Fixture.Create(noteId: recycledNote);
+        await Begin(recycledUploading);
+        using (var scope = _factory.Services.CreateScope())
+            await scope.ServiceProvider.GetRequiredService<NoteMaterialUploadStore>()
+                .RecycleAsync(_owner, recycledNote, expectedRevision: null);
+
+        var submittedExpected = new[]
+        {
+            submitted[0].Request.VersionId, submitted[1].Request.VersionId,
+            submitted[2].Request.VersionId, submitted[3].Request.VersionId,
+            conflictBase.Request.VersionId, conflictCandidate.Request.VersionId
+        };
+        var expected = submittedExpected.Concat(new[]
+        {
+            uploading.Request.VersionId, emptyUploading.Request.VersionId
+        }).ToArray();
+        var phases = new Dictionary<Guid, string>
+        {
+            [submitted[0].Request.VersionId] = "Uploaded",
+            [submitted[1].Request.VersionId] = "Uploaded",
+            [submitted[2].Request.VersionId] = "Uploaded",
+            [submitted[3].Request.VersionId] = "Uploaded",
+            [conflictBase.Request.VersionId] = "Uploaded",
+            [conflictCandidate.Request.VersionId] = "Conflict",
+            [uploading.Request.VersionId] = "Uploading",
+            [emptyUploading.Request.VersionId] = "Uploading",
+            [recycledSubmitted.Request.VersionId] = "Uploaded",
+            [recycledUploading.Request.VersionId] = "Uploading"
+        };
+
+        var ledgerPath = Path.Combine(_root, "materials", _owner.ToString("D"), "ledger.json");
+        var ledger = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
+        var createdAt = DateTimeOffset.Parse("2026-12-01T00:00:20Z");
+        foreach (var versionId in expected
+                     .Concat(new[] { recycledSubmitted.Request.VersionId, recycledUploading.Request.VersionId,
+                         expiredUploading.Request.VersionId }))
+        {
+            ledger["versions"]![versionId.ToString("D")]!["createdAt"] = createdAt.ToString("O");
+            createdAt = createdAt.AddSeconds(-1);
+        }
+        ledger["versions"]![expiredUploading.Request.VersionId.ToString("D")]!["expiresAt"] =
+            DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O");
+        await File.WriteAllTextAsync(ledgerPath, ledger.ToJsonString(Json));
+        var ledgerBytes = await File.ReadAllBytesAsync(ledgerPath);
+
+        async Task<List<NoteAsrSourcesDto>> ReadPagesAsync(string query, int total)
+        {
+            var pages = new List<NoteAsrSourcesDto>();
+            for (var offset = 0; offset < total; offset += 2)
+            {
+                var page = await Data<NoteAsrSourcesDto>(
+                    await _client.GetAsync($"{Route}/sources?offset={offset}&limit=2{query}"));
+                Assert.Equal(total, page.Total);
+                pages.Add(page);
+            }
+            return pages;
+        }
+
+        var defaultPages = await ReadPagesAsync("", submittedExpected.Length);
+        var defaultItems = defaultPages.SelectMany(page => page.Items).ToArray();
+        Assert.Equal(submittedExpected, defaultItems.Select(item => item.VersionId));
+        Assert.Equal(new[] { "Uploaded", "Uploaded", "Uploaded", "Uploaded", "Uploaded", "Conflict" },
+            defaultItems.Select(item => item.Phase));
+        Assert.DoesNotContain(defaultItems, item => item.Phase == "Uploading");
+        Assert.DoesNotContain(defaultItems, item =>
+            item.VersionId == recycledSubmitted.Request.VersionId ||
+            item.VersionId == recycledUploading.Request.VersionId ||
+            item.VersionId == expiredUploading.Request.VersionId);
+
+        var explicitFalse = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+            Route + "/sources?offset=0&limit=50&includeUploading=false"));
+        Assert.Equal(submittedExpected.Length, explicitFalse.Total);
+        Assert.Equal(submittedExpected, explicitFalse.Items.Select(item => item.VersionId));
+
+        var includedPages = await ReadPagesAsync("&includeUploading=true", expected.Length);
+        var included = includedPages.SelectMany(page => page.Items).ToArray();
+        Assert.Equal(expected, included.Select(item => item.VersionId));
+        Assert.Equal(expected.Length, included.Select(item => item.VersionId).Distinct().Count());
+        Assert.All(included, item => Assert.Equal(phases[item.VersionId], item.Phase));
+        var storedLedger = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
+        Assert.All(included, item => Assert.Equal(
+            storedLedger["versions"]![item.VersionId.ToString("D")]!["phase"]!.GetValue<string>(),
+            item.Phase));
+        Assert.DoesNotContain(included, item =>
+            item.VersionId == recycledSubmitted.Request.VersionId ||
+            item.VersionId == recycledUploading.Request.VersionId ||
+            item.VersionId == expiredUploading.Request.VersionId);
+        // Source reads no longer mutate the ledger: the expired row stays until a write or
+        // maintenance path prunes it, and no deletion intent is added on this path.
+        Assert.True(storedLedger["versions"]!.AsObject()
+            .ContainsKey(expiredUploading.Request.VersionId.ToString("D")));
+        Assert.Empty(storedLedger["deletions"]!.AsArray());
+        Assert.Equal(ledgerBytes, await File.ReadAllBytesAsync(ledgerPath));
+
+        var uploadingItem = Assert.Single(included, item => item.VersionId == uploading.Request.VersionId);
+        Assert.Equal(1, uploadingItem.Recordings);
+        Assert.Equal(160L, uploadingItem.TotalSamples);
+        Assert.Equal(NoteAsrPlan.SampleRate, uploadingItem.SampleRate);
+        var emptyItem = Assert.Single(included, item => item.VersionId == emptyUploading.Request.VersionId);
+        Assert.Equal(0, emptyItem.Recordings);
+        Assert.Equal(0L, emptyItem.TotalSamples);
+        Assert.Equal(NoteAsrPlan.SampleRate, emptyItem.SampleRate);
+
+        var other = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "uploading-source-other");
+        using var otherClient = AuthRegistrationTestHost.Authed(_factory, other.AccessToken);
+        var otherSubmitted = NoteMaterialUploadStoreTests.Fixture.Create();
+        await UploadAs(other.UserId, otherSubmitted);
+        var otherUploading = NoteMaterialUploadStoreTests.Fixture.Create();
+        await BeginAs(other.UserId, otherUploading);
+        var otherSources = await Data<NoteAsrSourcesDto>(await otherClient.GetAsync(
+            Route + "/sources?offset=0&limit=50&includeUploading=true"));
+        Assert.Equal(2, otherSources.Total);
+        Assert.Contains(otherSources.Items, item => item.VersionId == otherSubmitted.Request.VersionId);
+        Assert.Contains(otherSources.Items, item => item.VersionId == otherUploading.Request.VersionId);
+        Assert.DoesNotContain(otherSources.Items, item => item.VersionId == uploading.Request.VersionId ||
+            item.VersionId == submitted[0].Request.VersionId);
+        Assert.DoesNotContain(included, item => item.VersionId == otherSubmitted.Request.VersionId ||
+            item.VersionId == otherUploading.Request.VersionId);
+
+        using var anonymous = _factory.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await anonymous.GetAsync(Route + "/sources?includeUploading=true")).StatusCode);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            var owner = await db.Users.SingleAsync(x => x.Id == _owner);
+            owner.IsActive = false;
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await _client.GetAsync(Route + "/sources?includeUploading=true")).StatusCode);
+    }
+
+    [SkippableFact]
+    public async Task DefaultSourcesSucceedWithoutPruneWritesWhenExpiredUploadingIsUnwritable()
+    {
+        Skip.If(OperatingSystem.IsWindows(),
+            "POSIX directory permissions are required to block new ledger files");
+        var submitted = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Upload(submitted);
+        var expired = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(expired);
+        var ledgerPath = LedgerPath();
+        await ExpireUploadingAsync(ledgerPath, expired.Request.VersionId);
+        var ledgerBefore = await File.ReadAllBytesAsync(ledgerPath);
+
+        NoteAsrSourcesDto defaultSources = null!;
+        NoteAsrSourcesDto explicitFalse = null!;
+        await WithReadOnlyFolderAsync(Path.GetDirectoryName(ledgerPath)!, async () =>
+        {
+            defaultSources = await Data<NoteAsrSourcesDto>(await _client.GetAsync(Route + "/sources"));
+            explicitFalse = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+                Route + "/sources?offset=0&limit=50&includeUploading=false"));
+        });
+
+        Assert.Equal(1, defaultSources.Total);
+        var defaultItem = Assert.Single(defaultSources.Items);
+        Assert.Equal(submitted.Request.VersionId, defaultItem.VersionId);
+        Assert.Equal("Uploaded", defaultItem.Phase);
+        Assert.Equal(1, explicitFalse.Total);
+        Assert.Equal(submitted.Request.VersionId, Assert.Single(explicitFalse.Items).VersionId);
+        Assert.DoesNotContain(defaultSources.Items.Concat(explicitFalse.Items),
+            item => item.Phase == "Uploading" || item.VersionId == expired.Request.VersionId);
+        Assert.Equal(ledgerBefore, await File.ReadAllBytesAsync(ledgerPath));
+    }
+
+    [SkippableFact]
+    public async Task IncludeUploadingExcludesExpiredRowsOnUnprunedLedgerWhenCleanupCannotWrite()
+    {
+        Skip.If(OperatingSystem.IsWindows(),
+            "POSIX directory permissions are required to block new ledger files");
+        var submitted = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Upload(submitted);
+        var uploading = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(uploading);
+        var expired = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(expired);
+        var ledgerPath = LedgerPath();
+        await ExpireUploadingAsync(ledgerPath, expired.Request.VersionId);
+
+        NoteAsrSourcesDto sources = null!;
+        await WithReadOnlyFolderAsync(Path.GetDirectoryName(ledgerPath)!, async () =>
+        {
+            sources = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+                Route + "/sources?offset=0&limit=50&includeUploading=true"));
+        });
+
+        Assert.Equal(2, sources.Total);
+        Assert.Contains(sources.Items, item =>
+            item.VersionId == submitted.Request.VersionId && item.Phase == "Uploaded");
+        Assert.Contains(sources.Items, item =>
+            item.VersionId == uploading.Request.VersionId && item.Phase == "Uploading");
+        Assert.DoesNotContain(sources.Items, item => item.VersionId == expired.Request.VersionId);
+    }
+
+    [SkippableFact]
+    public async Task ConsecutiveSourceQueriesSucceedWhenPendingDeletionCannotBePurged()
+    {
+        Skip.If(OperatingSystem.IsWindows(),
+            "POSIX directory permissions are required to block physical deletion");
+        var submitted = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Upload(submitted);
+        var uploading = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(uploading);
+        var expired = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(expired);
+        var ledgerPath = LedgerPath();
+        await ExpireUploadingAsync(ledgerPath, expired.Request.VersionId);
+        await MoveVersionToDeletionsAsync(ledgerPath, expired.Request.VersionId);
+        var ledgerBefore = await File.ReadAllBytesAsync(ledgerPath);
+        var expiredFolder = Path.Combine(_root, "materials", _owner.ToString("D"),
+            expired.Request.VersionId.ToString("D"));
+
+        NoteAsrSourcesDto defaultSources = null!;
+        NoteAsrSourcesDto explicitFalse = null!;
+        NoteAsrSourcesDto included = null!;
+        await WithReadOnlyFolderAsync(expiredFolder, async () =>
+        {
+            defaultSources = await Data<NoteAsrSourcesDto>(await _client.GetAsync(Route + "/sources"));
+            explicitFalse = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+                Route + "/sources?offset=0&limit=50&includeUploading=false"));
+            included = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+                Route + "/sources?offset=0&limit=50&includeUploading=true"));
+        });
+
+        Assert.Equal(1, defaultSources.Total);
+        var defaultItem = Assert.Single(defaultSources.Items);
+        Assert.Equal(submitted.Request.VersionId, defaultItem.VersionId);
+        Assert.Equal("Uploaded", defaultItem.Phase);
+        Assert.Equal(1, explicitFalse.Total);
+        Assert.Equal(submitted.Request.VersionId, Assert.Single(explicitFalse.Items).VersionId);
+        Assert.DoesNotContain(defaultSources.Items.Concat(explicitFalse.Items),
+            item => item.Phase == "Uploading" || item.VersionId == expired.Request.VersionId);
+
+        Assert.Equal(2, included.Total);
+        Assert.Contains(included.Items, item =>
+            item.VersionId == submitted.Request.VersionId && item.Phase == "Uploaded");
+        Assert.Contains(included.Items, item =>
+            item.VersionId == uploading.Request.VersionId && item.Phase == "Uploading");
+        Assert.DoesNotContain(included.Items, item => item.VersionId == expired.Request.VersionId);
+
+        Assert.Equal(ledgerBefore, await File.ReadAllBytesAsync(ledgerPath));
+        var ledgerAfter = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
+        var expiredKey = expired.Request.VersionId.ToString("D");
+        Assert.False(ledgerAfter["versions"]!.AsObject().ContainsKey(expiredKey));
+        Assert.Equal(new[] { expiredKey },
+            ledgerAfter["deletions"]!.AsArray().Select(node => node!.GetValue<string>()));
+        Assert.True(File.Exists(Path.Combine(expiredFolder, "request.json")));
+    }
+
+    [Fact]
     public async Task FailureRetryOnlyAddsOneAttemptForSelectedFailedSegmentAndKeepsSuccessfulReceipts()
     {
         _failCall = 2; var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 121); await Upload(fixture);
@@ -1365,6 +1643,10 @@ public sealed class NoteAsrTests : IAsyncLifetime
             }
         await store.CompleteAsync(owner, fixture.Request.VersionId);
     }
+    private async Task Begin(NoteMaterialUploadStoreTests.Fixture fixture)
+        => await BeginAs(_owner, fixture);
+    private async Task BeginAs(Guid owner, NoteMaterialUploadStoreTests.Fixture fixture)
+        => await _factory.Services.GetRequiredService<NoteMaterialUploadStore>().BeginAsync(owner, fixture.Request);
     private async Task Run(Guid id) => await RunAs(_owner, id);
     private async Task RunAs(Guid owner, Guid id)
     { using var scope = _factory.Services.CreateScope(); await scope.ServiceProvider.GetRequiredService<NoteAsrJob>().RunAsync(owner, id, default); }
@@ -1386,6 +1668,36 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
     private async Task<NoteAsrTaskDto> Get(Guid id) => await Data<NoteAsrTaskDto>(await _client.GetAsync($"{Route}/{id}"));
     private async Task<NoteAsrSegmentsDto> Segments(Guid id) => await Data<NoteAsrSegmentsDto>(await _client.GetAsync($"{Route}/{id}/segments"));
+    private string LedgerPath() =>
+        Path.Combine(_root, "materials", _owner.ToString("D"), "ledger.json");
+    private static async Task ExpireUploadingAsync(string ledgerPath, Guid versionId)
+    {
+        var ledger = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
+        ledger["versions"]![versionId.ToString("D")]!["expiresAt"] =
+            DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O");
+        await File.WriteAllTextAsync(ledgerPath, ledger.ToJsonString(Json));
+    }
+    private static async Task MoveVersionToDeletionsAsync(string ledgerPath, Guid versionId)
+    {
+        var ledger = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
+        var key = versionId.ToString("D");
+        ledger["versions"]!.AsObject().Remove(key);
+        ledger["deletions"]!.AsArray().Add(key);
+        await File.WriteAllTextAsync(ledgerPath, ledger.ToJsonString(Json));
+    }
+    private static async Task WithReadOnlyFolderAsync(string path, Func<Task> action)
+    {
+        var original = File.GetUnixFileMode(path);
+        try
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            await action();
+        }
+        finally
+        {
+            File.SetUnixFileMode(path, original);
+        }
+    }
     private async Task<NoteAsrSegmentsDto> RecordingSegments(Guid owner, Guid taskId, Guid recordingId,
         int offset = 0, int limit = 20)
     {

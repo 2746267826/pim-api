@@ -950,17 +950,23 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         return result;
     }
 
-    public Task<NoteAsrSourcesDto> ListAsrSourcesAsync(Guid owner, int offset, int limit, CancellationToken ct) =>
-        ListAsrSourcesAsync(owner, offset, limit, ct, includeWithoutAudio: true);
+    public Task<NoteAsrSourcesDto> ListAsrSourcesAsync(Guid owner, int offset, int limit, CancellationToken ct,
+        bool includeUploading = false) =>
+        ListAsrSourcesAsync(owner, offset, limit, ct, includeWithoutAudio: true, includeUploading);
 
     internal async Task<NoteAsrSourcesDto> ListAsrSourcesAsync(Guid owner, int offset, int limit,
-        CancellationToken ct, bool includeWithoutAudio)
+        CancellationToken ct, bool includeWithoutAudio, bool includeUploading = false)
     {
         if (offset < 0 || limit is < 1 or > 50) throw Invalid("材料分页范围无效");
         await using var lease = await LockAsync(owner, ct);
-        var ledger = await LoadLedgerAsync(owner, ct);
+        // Source listing is a pure read: never prune or replay deletions here. Expired Uploading
+        // rows stay in the ledger until an existing write/maintenance path removes them.
+        var ledger = await LoadLedgerAsync(owner, ct, readOnly: true);
+        var now = _clock.GetUtcNow();
         var versions = ledger.Versions
-            .Where(x => x.Value.Phase != "Uploading" && !IsRecycled(ledger, x.Value.NoteId))
+            .Where(x => (x.Value.Phase != "Uploading" ||
+                         (includeUploading && x.Value.ExpiresAt > now)) &&
+                        !IsRecycled(ledger, x.Value.NoteId))
             .OrderByDescending(x => x.Value.CreatedAt)
             .ToArray();
         var sources = new List<(Guid VersionId, StoredVersion Entry, string Title, int Recordings, long Samples)>();
@@ -976,7 +982,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         }
         var page = sources.Skip(offset).Take(limit).Select(x => new NoteAsrSourceDto(x.Entry.NoteId, x.VersionId, x.Title,
             x.Entry.CreatedAt, Current(ledger, x.Entry.NoteId) == x.VersionId, x.Entry.Phase == "Conflict",
-            x.Recordings, x.Samples, NoteAsrPlan.SampleRate)).ToArray();
+            x.Recordings, x.Samples, NoteAsrPlan.SampleRate, x.Entry.Phase)).ToArray();
         return new(sources.Count, offset, page);
     }
 
@@ -2030,7 +2036,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     private static string Key(Guid id) { if (id == Guid.Empty) throw Invalid("标识无效"); return id.ToString("D"); }
     private Task<BeginNoteMaterialUploadRequest> RequestAsync(Guid userId, Guid versionId, CancellationToken ct) =>
         ReadAsync<BeginNoteMaterialUploadRequest>(Path.Combine(VersionFolder(userId, versionId), "request.json"), ct);
-    private async Task<Ledger> LoadLedgerAsync(Guid userId, CancellationToken ct)
+    private async Task<Ledger> LoadLedgerAsync(Guid userId, CancellationToken ct, bool readOnly = false)
     {
         var path = Path.Combine(UserFolder(userId), "ledger.json");
         var ledger = File.Exists(path) ? await ReadAsync<Ledger>(path, ct) : new Ledger();
@@ -2050,10 +2056,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                         NoteCreatedAtMillis = null
                     })
             };
-            await SaveLedgerAsync(userId, ledger, ct);
+            if (!readOnly) await SaveLedgerAsync(userId, ledger, ct);
         }
         if (ledger.SchemaVersion != 2) throw new InvalidDataException("Unsupported note storage metadata");
-        await PurgeAsync(userId, ledger, ct);
+        if (!readOnly) await PurgeAsync(userId, ledger, ct);
         return ledger;
     }
     private Task SaveLedgerAsync(Guid userId, Ledger value, CancellationToken ct) => WriteAsync(Path.Combine(UserFolder(userId), "ledger.json"), value, ct);
