@@ -960,6 +960,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         if (offset < 0 || limit is < 1 or > 50) throw Invalid("材料分页范围无效");
         await using var lease = await LockAsync(owner, ct);
         var ledger = await LoadLedgerAsync(owner, ct);
+        await PruneAsync(owner, ledger, ct);
         var versions = ledger.Versions
             .Where(x => (includeUploading || x.Value.Phase != "Uploading") &&
                         !IsRecycled(ledger, x.Value.NoteId))
