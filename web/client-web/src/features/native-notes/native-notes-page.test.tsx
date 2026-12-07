@@ -187,7 +187,6 @@ const conflictMaterial: NoteMaterialVersion = {
     currentVersionId: versionId,
     isCurrent: false,
     hasConflict: true,
-    phase: 'Conflict',
   },
 }
 const historyInput = JSON.parse(inputJson) as {
