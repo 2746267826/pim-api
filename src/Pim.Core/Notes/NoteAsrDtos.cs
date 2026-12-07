@@ -29,7 +29,7 @@ public sealed record NoteAsrSegmentDto(int Index, Guid RecordingId, int Recordin
 public sealed record NoteAsrSegmentsDto(int Total, int Offset, IReadOnlyList<NoteAsrSegmentDto> Items);
 
 public sealed record NoteAsrSourceDto(Guid NoteId, Guid VersionId, string Title, DateTimeOffset CreatedAt,
-    bool IsCurrent, bool HasConflict, int Recordings, long TotalSamples, int SampleRate);
+    bool IsCurrent, bool HasConflict, int Recordings, long TotalSamples, int SampleRate, string Phase);
 public sealed record NoteAsrSourcesDto(int Total, int Offset, IReadOnlyList<NoteAsrSourceDto> Items);
 
 public sealed record NoteAsrDestinationDto(Guid ModelId, Guid ModelRevision, string DisplayName, string Model,

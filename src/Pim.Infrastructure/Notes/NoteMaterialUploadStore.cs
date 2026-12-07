@@ -950,17 +950,19 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         return result;
     }
 
-    public Task<NoteAsrSourcesDto> ListAsrSourcesAsync(Guid owner, int offset, int limit, CancellationToken ct) =>
-        ListAsrSourcesAsync(owner, offset, limit, ct, includeWithoutAudio: true);
+    public Task<NoteAsrSourcesDto> ListAsrSourcesAsync(Guid owner, int offset, int limit, CancellationToken ct,
+        bool includeUploading = false) =>
+        ListAsrSourcesAsync(owner, offset, limit, ct, includeWithoutAudio: true, includeUploading);
 
     internal async Task<NoteAsrSourcesDto> ListAsrSourcesAsync(Guid owner, int offset, int limit,
-        CancellationToken ct, bool includeWithoutAudio)
+        CancellationToken ct, bool includeWithoutAudio, bool includeUploading = false)
     {
         if (offset < 0 || limit is < 1 or > 50) throw Invalid("材料分页范围无效");
         await using var lease = await LockAsync(owner, ct);
         var ledger = await LoadLedgerAsync(owner, ct);
         var versions = ledger.Versions
-            .Where(x => x.Value.Phase != "Uploading" && !IsRecycled(ledger, x.Value.NoteId))
+            .Where(x => (includeUploading || x.Value.Phase != "Uploading") &&
+                        !IsRecycled(ledger, x.Value.NoteId))
             .OrderByDescending(x => x.Value.CreatedAt)
             .ToArray();
         var sources = new List<(Guid VersionId, StoredVersion Entry, string Title, int Recordings, long Samples)>();
@@ -976,7 +978,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         }
         var page = sources.Skip(offset).Take(limit).Select(x => new NoteAsrSourceDto(x.Entry.NoteId, x.VersionId, x.Title,
             x.Entry.CreatedAt, Current(ledger, x.Entry.NoteId) == x.VersionId, x.Entry.Phase == "Conflict",
-            x.Recordings, x.Samples, NoteAsrPlan.SampleRate)).ToArray();
+            x.Recordings, x.Samples, NoteAsrPlan.SampleRate, x.Entry.Phase)).ToArray();
         return new(sources.Count, offset, page);
     }
 

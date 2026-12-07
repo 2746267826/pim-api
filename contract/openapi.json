@@ -19715,6 +19715,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "phase": {
+            "type": "string"
+          },
           "recordings": {
             "format": "int32",
             "type": "integer"
@@ -19740,6 +19743,7 @@
           "hasConflict",
           "isCurrent",
           "noteId",
+          "phase",
           "recordings",
           "sampleRate",
           "title",
@@ -48006,6 +48010,14 @@
               "default": 20,
               "format": "int32",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "includeUploading",
+            "schema": {
+              "default": false,
+              "type": "boolean"
             }
           }
         ],
