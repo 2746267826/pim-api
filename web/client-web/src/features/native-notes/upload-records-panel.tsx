@@ -1,11 +1,16 @@
 import { useMemo, useState } from 'react'
-import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+  type InfiniteData,
+} from '@tanstack/react-query'
 import { RefreshCw, Upload } from 'lucide-react'
 import { Button, Dialog, DialogBody, DialogContent, DialogHeader, EmptyState, InlineAlert, Skeleton, StatusBadge } from '@/components/ui'
 import type { Tone } from '@/components/ui'
 import { ApiError } from '@/api/client'
 import { formatTime } from '@/lib/datetime'
-import type { NativeNotesClient, NativeNoteUploadSource } from './api'
+import type { NativeNotesClient, NativeNoteUploadSource, NativeNoteUploadSources } from './api'
 import type { NoteMaterialUpload } from './material-model'
 import { versionShortId } from './version-model'
 
@@ -27,6 +32,29 @@ interface UploadRecordRow {
   recordings: number | null
 }
 
+const uploadSourcePageSize = 50
+
+interface UploadSourcesSnapshot {
+  total: number
+  keys: string[]
+}
+
+interface UploadSourcesPageParam {
+  offset: number
+  snapshot: UploadSourcesSnapshot | null
+  targetCount: number
+}
+
+interface UploadSourcesPage extends NativeNoteUploadSources {
+  snapshot: UploadSourcesSnapshot
+  reset: boolean
+}
+
+interface CapturedFailure {
+  error: unknown
+  at: string
+}
+
 export function UploadRecordsDialog({
   target,
   ownerId,
@@ -45,13 +73,20 @@ export function UploadRecordsDialog({
   const noteId = target.noteId
   const scoped = Boolean(noteId)
   const queryClient = useQueryClient()
-  const [firstReadFailure, setFirstReadFailure] = useState<{ error: unknown; at: string } | null>(null)
+  const [readFailures, setReadFailures] = useState<{
+    first: CapturedFailure | null
+    latest: CapturedFailure | null
+  }>({ first: null, latest: null })
   const noteQueryKey = ['native-notes', ownerId, serverBinding, 'upload-records', 'note', noteId]
   const accountQueryKey = ['native-notes', ownerId, serverBinding, 'upload-records', 'account']
 
-  function captureFirstReadFailure(failure: unknown, key: readonly unknown[]) {
+  function captureReadFailure(failure: unknown, key: readonly unknown[]) {
     if (queryClient.getQueryData(key) !== undefined) return
-    setFirstReadFailure((current) => current ?? { error: failure, at: new Date().toISOString() })
+    const captured = { error: failure, at: new Date().toISOString() }
+    setReadFailures((current) => ({
+      first: current.first ?? captured,
+      latest: captured,
+    }))
   }
 
   const noteVersions = useQuery({
@@ -60,27 +95,69 @@ export function UploadRecordsDialog({
       try {
         return await api.versions(noteId ?? '', signal)
       } catch (failure) {
-        captureFirstReadFailure(failure, noteQueryKey)
+        captureReadFailure(failure, noteQueryKey)
         throw failure
       }
     },
     enabled: scoped,
   })
-  const accountSources = useInfiniteQuery({
+  const accountSources = useInfiniteQuery<
+    UploadSourcesPage,
+    Error,
+    InfiniteData<UploadSourcesPage>,
+    readonly unknown[],
+    UploadSourcesPageParam
+  >({
     queryKey: accountQueryKey,
     queryFn: async ({ pageParam, signal }) => {
       try {
-        return await api.uploadSources(pageParam, 50, true, signal)
+        // 来源接口只有 offset 分页。续页前重读首页，用 total 与首页 keys 识别
+        // 页间新增/过期的结果集漂移；一旦变化就从首页重建，避免直接拼接旧 offset。
+        const firstPage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
+        const snapshot = uploadSourcesSnapshot(firstPage)
+        if (pageParam.offset === 0) {
+          return { ...firstPage, snapshot, reset: true }
+        }
+        if (pageParam.snapshot &&
+            sameUploadSourcesSnapshot(pageParam.snapshot, snapshot)) {
+          const page = await api.uploadSources(
+            pageParam.offset, uploadSourcePageSize, true, signal)
+          return { ...page, snapshot, reset: false }
+        }
+
+        const rebuildTarget = Math.max(pageParam.targetCount, firstPage.items.length)
+        let items = [...firstPage.items]
+        let total = firstPage.total
+        while (items.length < rebuildTarget && items.length < total) {
+          const next = await api.uploadSources(
+            items.length, uploadSourcePageSize, true, signal)
+          // 重建过程中结果集再次变化时不混合两代快照，只返回已读的一致前缀。
+          if (next.total !== total || next.items.length === 0) break
+          items = items.concat(next.items)
+        }
+        return {
+          total,
+          offset: 0,
+          items: dedupeUploadSources(items),
+          snapshot,
+          reset: true,
+        }
       } catch (failure) {
-        captureFirstReadFailure(failure, accountQueryKey)
+        captureReadFailure(failure, accountQueryKey)
         throw failure
       }
     },
-    initialPageParam: 0,
-    getNextPageParam: (last) =>
-      last.offset + last.items.length < last.total
-        ? last.offset + last.items.length
-        : undefined,
+    initialPageParam: {
+      offset: 0,
+      snapshot: null,
+      targetCount: uploadSourcePageSize,
+    },
+    getNextPageParam: (last) => {
+      const loaded = last.offset + last.items.length
+      return loaded < last.total
+        ? { offset: loaded, snapshot: last.snapshot, targetCount: loaded + uploadSourcePageSize }
+        : undefined
+    },
     enabled: !scoped,
   })
 
@@ -89,8 +166,10 @@ export function UploadRecordsDialog({
       return (noteVersions.data ?? []).map((upload) =>
         noteUploadRecord(upload, target.noteTitle, noteId ?? ''))
     }
-    return (accountSources.data?.pages ?? [])
-      .flatMap((page) => page.items)
+    const pages = accountSources.data?.pages ?? []
+    const lastReset = pages.map((page) => page.reset).lastIndexOf(true)
+    const snapshotPages = lastReset >= 0 ? pages.slice(lastReset) : pages
+    return dedupeUploadSources(snapshotPages.flatMap((page) => page.items))
       .map(sourceUploadRecord)
   }, [accountSources.data, noteId, noteVersions.data, scoped, target.noteTitle])
 
@@ -125,6 +204,18 @@ export function UploadRecordsDialog({
           ? <InlineAlert tone="crit" title="上传记录读取失败">
             <p>{errorText(error)}</p>
             <FailureDetails error={error} />
+            {readFailures.first && readFailures.first.error !== error &&
+              <p className="mt-2 text-[11px] text-text-4">
+                自动重试已耗尽，以上显示最后一次失败；首次失败仍可在下方回看。
+              </p>}
+            {readFailures.first && readFailures.first.error !== error && <details
+              className="mt-2 rounded-ctl border border-border bg-surface px-3 py-2 text-xs text-text-3"
+            >
+              <summary className="cursor-pointer font-medium text-text-2">
+                首次读取失败（自动重试前，仍可回看）
+              </summary>
+              <RetainedFailure failure={readFailures.first} recovered={false} />
+            </details>}
             <Button className="mt-2" size="sm" loading={fetching} disabled={fetching} onClick={retry}>
               <RefreshCw className="size-4" aria-hidden />重试读取
             </Button>
@@ -143,11 +234,19 @@ export function UploadRecordsDialog({
                   <RefreshCw className="size-4" aria-hidden />重试刷新
                 </Button>
               </InlineAlert>}
-              {firstReadFailure && error == null && <details className="rounded-ctl border border-border bg-surface px-3 py-2 text-xs text-text-3">
+              {readFailures.latest && error == null && <details className="rounded-ctl border border-border bg-surface px-3 py-2 text-xs text-text-3">
                 <summary className="cursor-pointer font-medium text-text-2">上次读取失败（已恢复，仍可回看）</summary>
-                <p className="mt-1 break-words">{errorText(firstReadFailure.error)}</p>
-                <FailureDetails error={firstReadFailure.error} />
-                <p className="mt-1 text-[11px] text-text-4">失败时间 {formatTime(firstReadFailure.at)}；本次成功读取没有覆盖这条失败记录。</p>
+                <RetainedFailure
+                  failure={readFailures.latest}
+                  label={readFailures.first && readFailures.first.error !== readFailures.latest.error
+                    ? '最近一次失败'
+                    : undefined}
+                />
+                {readFailures.first &&
+                  readFailures.first.error !== readFailures.latest.error && <RetainedFailure
+                    failure={readFailures.first}
+                    label="首次失败"
+                  />}
               </details>}
 
               {rows.length === 0
@@ -176,6 +275,27 @@ export function UploadRecordsDialog({
   </Dialog>
 }
 
+function RetainedFailure({
+  failure,
+  label,
+  recovered = true,
+}: {
+  failure: CapturedFailure
+  label?: string
+  recovered?: boolean
+}) {
+  return <div className="mt-2 first:mt-0">
+    {label && <p className="font-medium text-text-2">{label}</p>}
+    <p className="mt-1 break-words">{errorText(failure.error)}</p>
+    <FailureDetails error={failure.error} />
+    <p className="mt-1 text-[11px] text-text-4">
+      失败时间 {formatTime(failure.at)}；{recovered
+        ? '本次成功读取没有覆盖这条失败记录。'
+        : '自动重试没有覆盖这条首次失败记录。'}
+    </p>
+  </div>
+}
+
 function UploadRecordItem({ row }: { row: UploadRecordRow }) {
   const status = uploadStatus(row)
   return <li
@@ -197,6 +317,33 @@ function UploadRecordItem({ row }: { row: UploadRecordRow }) {
     </p>
     <p className="mt-1 text-xs leading-5 text-text-3">{status.detail}</p>
   </li>
+}
+
+function uploadSourceKey(source: NativeNoteUploadSource) {
+  return `${source.noteId}/${source.versionId}`
+}
+
+function uploadSourcesSnapshot(page: NativeNoteUploadSources): UploadSourcesSnapshot {
+  return {
+    total: page.total,
+    keys: page.items.map(uploadSourceKey),
+  }
+}
+
+function sameUploadSourcesSnapshot(a: UploadSourcesSnapshot, b: UploadSourcesSnapshot) {
+  return a.total === b.total &&
+    a.keys.length === b.keys.length &&
+    a.keys.every((key, index) => key === b.keys[index])
+}
+
+function dedupeUploadSources(items: NativeNoteUploadSource[]) {
+  const seen = new Set<string>()
+  return items.filter((item) => {
+    const key = uploadSourceKey(item)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
 }
 
 function noteUploadRecord(upload: NoteMaterialUpload, title: string, noteId: string): UploadRecordRow {
