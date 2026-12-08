@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   useInfiniteQuery,
   useQuery,
@@ -48,6 +48,7 @@ interface UploadSourcesPageParam {
 interface UploadSourcesPage extends NativeNoteUploadSources {
   snapshot: UploadSourcesSnapshot
   reset: boolean
+  unstable?: boolean
 }
 
 interface CapturedFailure {
@@ -80,12 +81,12 @@ export function UploadRecordsDialog({
   const noteQueryKey = ['native-notes', ownerId, serverBinding, 'upload-records', 'note', noteId]
   const accountQueryKey = ['native-notes', ownerId, serverBinding, 'upload-records', 'account']
 
-  function captureReadFailure(failure: unknown, key: readonly unknown[]) {
+  function captureFirstFailure(failure: unknown, key: readonly unknown[]) {
     if (queryClient.getQueryData(key) !== undefined) return
     const captured = { error: failure, at: new Date().toISOString() }
     setReadFailures((current) => ({
       first: current.first ?? captured,
-      latest: captured,
+      latest: current.latest,
     }))
   }
 
@@ -95,7 +96,7 @@ export function UploadRecordsDialog({
       try {
         return await api.versions(noteId ?? '', signal)
       } catch (failure) {
-        captureReadFailure(failure, noteQueryKey)
+        captureFirstFailure(failure, noteQueryKey)
         throw failure
       }
     },
@@ -111,39 +112,31 @@ export function UploadRecordsDialog({
     queryKey: accountQueryKey,
     queryFn: async ({ pageParam, signal }) => {
       try {
-        // 来源接口只有 offset 分页。续页前重读首页，用 total 与首页 keys 识别
-        // 页间新增/过期的结果集漂移；一旦变化就从首页重建，避免直接拼接旧 offset。
-        const firstPage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
-        const snapshot = uploadSourcesSnapshot(firstPage)
+        // 来源接口只有 offset 分页。续页前后各读一次首页：只有两次快照完全一致、
+        // 且续页 total 与快照一致时才拼接；任何漂移都从最新首页重建，避免混用两代数据。
+        const beforePage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
+        const before = uploadSourcesSnapshot(beforePage)
         if (pageParam.offset === 0) {
-          return { ...firstPage, snapshot, reset: true }
+          return { ...beforePage, snapshot: before, reset: true }
         }
-        if (pageParam.snapshot &&
-            sameUploadSourcesSnapshot(pageParam.snapshot, snapshot)) {
-          const page = await api.uploadSources(
-            pageParam.offset, uploadSourcePageSize, true, signal)
-          return { ...page, snapshot, reset: false }
+        if (!pageParam.snapshot ||
+            !sameUploadSourcesSnapshot(pageParam.snapshot, before)) {
+          return await rebuildUploadSources(
+            api, beforePage, before, pageParam.targetCount, signal)
         }
 
-        const rebuildTarget = Math.max(pageParam.targetCount, firstPage.items.length)
-        let items = [...firstPage.items]
-        let total = firstPage.total
-        while (items.length < rebuildTarget && items.length < total) {
-          const next = await api.uploadSources(
-            items.length, uploadSourcePageSize, true, signal)
-          // 重建过程中结果集再次变化时不混合两代快照，只返回已读的一致前缀。
-          if (next.total !== total || next.items.length === 0) break
-          items = items.concat(next.items)
+        const page = await api.uploadSources(
+          pageParam.offset, uploadSourcePageSize, true, signal)
+        const afterPage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
+        const after = uploadSourcesSnapshot(afterPage)
+        if (sameUploadSourcesSnapshot(before, after) && page.total === after.total) {
+          return { ...page, snapshot: after, reset: false }
         }
-        return {
-          total,
-          offset: 0,
-          items: dedupeUploadSources(items),
-          snapshot,
-          reset: true,
-        }
+        // 续页期间结果集漂移：丢弃续页，以续页后的最新首页快照重建到用户已请求的深度。
+        return await rebuildUploadSources(
+          api, afterPage, after, pageParam.targetCount, signal)
       } catch (failure) {
-        captureReadFailure(failure, accountQueryKey)
+        captureFirstFailure(failure, accountQueryKey)
         throw failure
       }
     },
@@ -153,6 +146,7 @@ export function UploadRecordsDialog({
       targetCount: uploadSourcePageSize,
     },
     getNextPageParam: (last) => {
+      if (last.unstable) return undefined
       const loaded = last.offset + last.items.length
       return loaded < last.total
         ? { offset: loaded, snapshot: last.snapshot, targetCount: loaded + uploadSourcePageSize }
@@ -160,6 +154,28 @@ export function UploadRecordsDialog({
     },
     enabled: !scoped,
   })
+
+  useEffect(() => {
+    // 只把查询真正 settled 的终端错误记为“上次显示的失败”。自动重试中的单次失败
+    // 只更新 fetchFailureReason，不会发出 error 状态，因此恢复批次的临时失败不会
+    // 覆盖用户刚刚看到的末次错误。
+    const cache = queryClient.getQueryCache()
+    const activeKey = scoped
+      ? ['native-notes', ownerId, serverBinding, 'upload-records', 'note', noteId]
+      : ['native-notes', ownerId, serverBinding, 'upload-records', 'account']
+    const activeQuery = cache.find({ queryKey: activeKey, exact: true })
+    if (!activeQuery) return
+    return cache.subscribe((event) => {
+      if (event.type !== 'updated') return
+      const action = event.action
+      if (action.type !== 'error' || !('error' in action)) return
+      if (event.query !== activeQuery) return
+      setReadFailures((current) => ({
+        first: current.first,
+        latest: { error: action.error, at: new Date().toISOString() },
+      }))
+    })
+  }, [queryClient, scoped, ownerId, serverBinding, noteId])
 
   const rows = useMemo<UploadRecordRow[]>(() => {
     if (scoped) {
@@ -178,6 +194,7 @@ export function UploadRecordsDialog({
   const error = scoped ? noteVersions.error : accountSources.error
   const hasData = scoped ? noteVersions.data !== undefined : accountSources.data !== undefined
   const failedBeforeLoad = error != null && !hasData
+  const unstableSources = !scoped && Boolean(accountSources.data?.pages.at(-1)?.unstable)
 
   function retry() {
     if (scoped) void noteVersions.refetch()
@@ -261,7 +278,13 @@ export function UploadRecordsDialog({
                   {rows.map((row) => <UploadRecordItem key={row.key} row={row} />)}
                 </ol>}
 
-              {!scoped && accountSources.hasNextPage && <Button
+              {!scoped && unstableSources && <InlineAlert tone="warn" title="上传记录分页尚未稳定">
+                <p>读取过程中上传记录持续变化，暂时无法确认完整一致的分页快照；当前只显示最新首页的一致前缀。</p>
+                <Button className="mt-2" size="sm" loading={fetching} disabled={fetching} onClick={retry}>
+                  <RefreshCw className="size-4" aria-hidden />重新读取上传记录
+                </Button>
+              </InlineAlert>}
+              {!scoped && !unstableSources && accountSources.hasNextPage && <Button
                 size="sm"
                 className="w-full"
                 loading={accountSources.isFetchingNextPage}
@@ -344,6 +367,64 @@ function dedupeUploadSources(items: NativeNoteUploadSource[]) {
     seen.add(key)
     return true
   })
+}
+
+async function rebuildUploadSources(
+  api: NativeNotesClient,
+  firstPage: NativeNoteUploadSources,
+  firstSnapshot: UploadSourcesSnapshot,
+  targetCount: number,
+  signal: AbortSignal,
+): Promise<UploadSourcesPage> {
+  let basePage = firstPage
+  let baseSnapshot = firstSnapshot
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let items = dedupeUploadSources(basePage.items)
+    let consistent = true
+    while (items.length < targetCount && items.length < baseSnapshot.total) {
+      const offset = items.length
+      const page = await api.uploadSources(offset, uploadSourcePageSize, true, signal)
+      // 每读一页都回读首页；若结果集再次漂移，丢弃本代前缀，用最新快照重来。
+      const checkPage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
+      const checkSnapshot = uploadSourcesSnapshot(checkPage)
+      if (!sameUploadSourcesSnapshot(baseSnapshot, checkSnapshot) ||
+          page.total !== checkSnapshot.total ||
+          page.offset !== offset) {
+        basePage = checkPage
+        baseSnapshot = checkSnapshot
+        consistent = false
+        break
+      }
+      if (page.items.length === 0) {
+        consistent = false
+        break
+      }
+      const loadedBefore = items.length
+      items = dedupeUploadSources(items.concat(page.items))
+      if (items.length === loadedBefore) {
+        consistent = false
+        break
+      }
+    }
+    if (consistent) {
+      return {
+        total: baseSnapshot.total,
+        offset: 0,
+        items,
+        snapshot: baseSnapshot,
+        reset: true,
+      }
+    }
+  }
+  // 有限次重读后仍无法确认一致快照：只保留最新首页前缀，并给用户明确的重试入口。
+  return {
+    total: baseSnapshot.total,
+    offset: 0,
+    items: dedupeUploadSources(basePage.items),
+    snapshot: baseSnapshot,
+    reset: true,
+    unstable: true,
+  }
 }
 
 function noteUploadRecord(upload: NoteMaterialUpload, title: string, noteId: string): UploadRecordRow {
