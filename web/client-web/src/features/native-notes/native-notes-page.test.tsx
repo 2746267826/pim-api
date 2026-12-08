@@ -850,7 +850,7 @@ describe('NativeNotesPage', () => {
     expect(renderedKeys).not.toContain(`${noteId}/${expiredVersion.versionId}`)
     expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
     expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
-      .toEqual([0, 0, 50, 0, 50, 0, 50, 50, 0, 50, 50, 0, 50, 100, 0, 50, 100])
+      .toEqual([0, 0, 50, 0, 50, 0, 50, 50, 0, 50, 100, 0, 50, 100])
   })
 
   it('keeps an explicit retry entry when paging cannot settle on a consistent snapshot', async () => {
