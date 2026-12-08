@@ -32,6 +32,12 @@ class ModuleClaimsTests(unittest.TestCase):
             "contract/locks/calendar.json", "contract/shared.json", "contract/fallback.json",
         ]))
 
+    def test_manifest_only_pr_claims_its_module(self):
+        self.assertEqual({"devices"}, claims.changed_claims([
+            "scripts/contract/operations/devices.json",
+            "docs/contract-transition.md",
+        ]))
+
 
 if __name__ == "__main__":
     unittest.main()
