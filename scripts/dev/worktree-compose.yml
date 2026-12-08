@@ -17,7 +17,11 @@ services:
       Kopia__Password: local-worktree-test
     volumes:
       - api_data:/data
-      - "${PIM_WORKTREE_KEYS}:/data/worktree-keys"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/localhost/5000'"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
     depends_on:
       postgres:
         condition: service_healthy
