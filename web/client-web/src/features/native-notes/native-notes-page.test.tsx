@@ -683,6 +683,10 @@ describe('NativeNotesPage', () => {
       2, 0, 50, true, expect.any(AbortSignal))
     expect(nativeApi.uploadSources).toHaveBeenNthCalledWith(
       3, 50, 50, true, expect.any(AbortSignal))
+    expect(nativeApi.uploadSources).toHaveBeenNthCalledWith(
+      4, 0, 50, true, expect.any(AbortSignal))
+    expect(nativeApi.uploadSources).toHaveBeenNthCalledWith(
+      5, 50, 50, true, expect.any(AbortSignal))
   })
 
   it('rebuilds a consistent account upload snapshot when records change between pages', async () => {
@@ -735,7 +739,8 @@ describe('NativeNotesPage', () => {
     expect(new Set(renderedKeys).size).toBe(52)
     expect(within(list).getAllByRole('listitem')).toHaveLength(52)
     expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
-    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0])).toEqual([0, 0, 50, 0])
+    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
+      .toEqual([0, 0, 50, 0, 50])
   })
 
   it('rebuilds from the post-continuation snapshot when a record expires before the offset page loads', async () => {
@@ -788,7 +793,64 @@ describe('NativeNotesPage', () => {
     expect(renderedKeys).toContain(`${noteId}/${initialSources[51].versionId}`)
     expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
     expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
-      .toEqual([0, 0, 50, 0, 50, 0])
+      .toEqual([0, 0, 50, 0, 50, 50, 0, 50])
+  })
+
+  it('rebuilds three-page history when an earlier page changes without changing the first page or total', async () => {
+    const versionIdFor = (index: number) =>
+      `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`
+    const initialSources = Array.from({ length: 102 }, (_, index) => {
+      const number = index + 1
+      return accountUploadSource({
+        versionId: versionIdFor(number),
+        title: `三页上传 V${number}`,
+        phase: number === 1 || number === 75 ? 'Uploading' : 'Uploaded',
+        isCurrent: number === 1,
+      })
+    })
+    const expiredVersion = initialSources[74]
+    const restoredNoteId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    let currentSources = initialSources
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => ({
+      total: currentSources.length,
+      offset,
+      items: currentSources.slice(offset, offset + 50),
+    }))
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+    expect(await within(list).findByText('三页上传 V100')).toBeTruthy()
+    expect(within(list).getAllByRole('listitem')).toHaveLength(100)
+
+    const restored = accountUploadSource({
+      noteId: restoredNoteId,
+      versionId: versionIdFor(103),
+      title: '恢复的旧版本 R',
+      phase: 'Uploaded',
+      createdAt: '2026-10-01T10:00:00Z',
+    })
+    currentSources = [...initialSources.filter((source) => source !== expiredVersion), restored]
+    expect(currentSources).toHaveLength(102)
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await within(list).findByText('恢复的旧版本 R')).toBeTruthy()
+    const renderedKeys = within(list)
+      .getAllByRole('listitem')
+      .map((item) => item.getAttribute('data-upload-record'))
+    const expectedKeys = currentSources.map((item) => `${item.noteId}/${item.versionId}`)
+    expect(renderedKeys).toEqual(expectedKeys)
+    expect(renderedKeys).toHaveLength(102)
+    expect(renderedKeys).toContain(`${noteId}/${versionIdFor(101)}`)
+    expect(renderedKeys).toContain(`${restoredNoteId}/${versionIdFor(103)}`)
+    expect(renderedKeys).not.toContain(`${noteId}/${expiredVersion.versionId}`)
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
+      .toEqual([0, 0, 50, 0, 50, 0, 50, 50, 0, 50, 50, 0, 50, 100, 0, 50, 100])
   })
 
   it('keeps an explicit retry entry when paging cannot settle on a consistent snapshot', async () => {
@@ -801,13 +863,13 @@ describe('NativeNotesPage', () => {
         isCurrent: number === 1,
       })
     })
-    const generations = [0, 1, 2, 3].map(generation)
+    const generations = [0, 1, 2, 3, 4].map(generation)
     let callCount = 0
     nativeApi.uploadSources.mockImplementation(async (offset: number) => {
       callCount += 1
-      const round = callCount <= 8
-        ? [0, 0, 0, 1, 1, 2, 2, 3][callCount - 1]
-        : 3
+      const round = callCount <= 11
+        ? [0, 0, 0, 1, 1, 2, 3, 3, 3, 4, 4][callCount - 1]
+        : 4
       const sources = generations[round]
       return { total: sources.length, offset, items: sources.slice(offset, offset + 50) }
     })
@@ -824,17 +886,17 @@ describe('NativeNotesPage', () => {
     expect(screen.getByRole('button', { name: '重新读取上传记录' })).toBeTruthy()
     expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
     expect(within(list).getAllByRole('listitem')).toHaveLength(50)
-    expect(within(list).getByText('第3代上传 1')).toBeTruthy()
+    expect(within(list).getByText('第4代上传 1')).toBeTruthy()
     expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
-      .toEqual([0, 0, 50, 0, 50, 0, 50, 0])
+      .toEqual([0, 0, 50, 0, 50, 50, 0, 50, 50, 0, 50])
 
     await userEvent.click(screen.getByRole('button', { name: '重新读取上传记录' }))
 
-    expect(await within(list).findByText('第3代上传 52')).toBeTruthy()
+    expect(await within(list).findByText('第4代上传 52')).toBeTruthy()
     await waitFor(() => expect(screen.queryByText('上传记录分页尚未稳定')).toBeNull())
     expect(within(list).getAllByRole('listitem')).toHaveLength(52)
-    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
-      .toEqual([0, 0, 50, 0, 50, 0, 50, 0, 0, 0, 50, 0])
+    expect(within(list).getByText('第4代上传 1')).toBeTruthy()
+    expect(within(list).getByText('第4代上传 52')).toBeTruthy()
   })
 
   it('keeps account upload records scoped to the current account and server binding', async () => {
@@ -995,6 +1057,44 @@ describe('NativeNotesPage', () => {
     expect(retained?.textContent).toContain('上传记录首次读取失败：服务器暂不可用')
     expect(retained?.textContent).toContain('HTTP 503 · 错误码 50301 · 关联编号 corr-e02-upload-records')
     expect(nativeApi.uploadSources).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the first failure reviewable when the initial automatic retry succeeds', async () => {
+    nativeApi.uploadSources
+      .mockRejectedValueOnce(new ApiError(
+        '上传记录首次读取失败 A：服务器暂不可用',
+        50301,
+        503,
+        null,
+        null,
+        'corr-e02-first-auto-success',
+      ))
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [accountUploadSource({
+          versionId,
+          title: '课堂笔记',
+          phase: 'Uploaded',
+          isCurrent: true,
+        })],
+      })
+    page('/native-notes', queryRetry)
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getByText('课堂笔记')).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(2)
+    const retained = screen.getByText('上次读取失败（已恢复，仍可回看）').closest('details')
+    expect(retained).toBeTruthy()
+    await userEvent.click(screen.getByText('上次读取失败（已恢复，仍可回看）'))
+    expect(retained?.open).toBe(true)
+    expect(retained?.textContent).toContain('上传记录首次读取失败 A：服务器暂不可用')
+    expect(retained?.textContent).toContain(
+      'HTTP 503 · 错误码 50301 · 关联编号 corr-e02-first-auto-success',
+    )
   })
 
   it('keeps the first and latest read failures reviewable when tab return auto-refetches successfully', async () => {

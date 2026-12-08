@@ -34,21 +34,22 @@ interface UploadRecordRow {
 
 const uploadSourcePageSize = 50
 
-interface UploadSourcesSnapshot {
-  total: number
-  keys: string[]
-}
-
 interface UploadSourcesPageParam {
   offset: number
-  snapshot: UploadSourcesSnapshot | null
+  prefixKeys: string[] | null
   targetCount: number
 }
 
 interface UploadSourcesPage extends NativeNoteUploadSources {
-  snapshot: UploadSourcesSnapshot
+  prefixKeys: string[]
   reset: boolean
   unstable?: boolean
+}
+
+interface UploadSourcesPrefix {
+  firstPage: NativeNoteUploadSources
+  total: number
+  consistent: boolean
 }
 
 interface CapturedFailure {
@@ -112,29 +113,33 @@ export function UploadRecordsDialog({
     queryKey: accountQueryKey,
     queryFn: async ({ pageParam, signal }) => {
       try {
-        // 来源接口只有 offset 分页。续页前后各读一次首页：只有两次快照完全一致、
-        // 且续页 total 与快照一致时才拼接；任何漂移都从最新首页重建，避免混用两代数据。
-        const beforePage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
-        const before = uploadSourcesSnapshot(beforePage)
         if (pageParam.offset === 0) {
-          return { ...beforePage, snapshot: before, reset: true }
+          const firstPage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
+          return {
+            ...firstPage,
+            prefixKeys: firstPage.items.map(uploadSourceKey),
+            reset: true,
+          }
         }
-        if (!pageParam.snapshot ||
-            !sameUploadSourcesSnapshot(pageParam.snapshot, before)) {
+
+        const expectedPrefix = pageParam.prefixKeys ?? []
+        const before = await readUploadSourcesPrefix(api, expectedPrefix, signal)
+        if (!before.consistent) {
           return await rebuildUploadSources(
-            api, beforePage, before, pageParam.targetCount, signal)
+            api, before.firstPage, pageParam.targetCount, signal)
         }
 
         const page = await api.uploadSources(
           pageParam.offset, uploadSourcePageSize, true, signal)
-        const afterPage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
-        const after = uploadSourcesSnapshot(afterPage)
-        if (sameUploadSourcesSnapshot(before, after) && page.total === after.total) {
-          return { ...page, snapshot: after, reset: false }
+        const candidatePrefix = expectedPrefix.concat(page.items.map(uploadSourceKey))
+        const after = await readUploadSourcesPrefix(api, candidatePrefix, signal)
+        if (page.items.length > 0 && page.offset === pageParam.offset &&
+            before.total === page.total && page.total === after.total && after.consistent) {
+          return { ...page, prefixKeys: candidatePrefix, reset: false }
         }
-        // 续页期间结果集漂移：丢弃续页，以续页后的最新首页快照重建到用户已请求的深度。
+        // 已展示前缀或新续页任一处漂移：丢弃续页，以最新首页重建已请求的深度。
         return await rebuildUploadSources(
-          api, afterPage, after, pageParam.targetCount, signal)
+          api, after.firstPage, pageParam.targetCount, signal)
       } catch (failure) {
         captureFirstFailure(failure, accountQueryKey)
         throw failure
@@ -142,14 +147,14 @@ export function UploadRecordsDialog({
     },
     initialPageParam: {
       offset: 0,
-      snapshot: null,
+      prefixKeys: null,
       targetCount: uploadSourcePageSize,
     },
     getNextPageParam: (last) => {
       if (last.unstable) return undefined
       const loaded = last.offset + last.items.length
       return loaded < last.total
-        ? { offset: loaded, snapshot: last.snapshot, targetCount: loaded + uploadSourcePageSize }
+        ? { offset: loaded, prefixKeys: last.prefixKeys, targetCount: loaded + uploadSourcePageSize }
         : undefined
     },
     enabled: !scoped,
@@ -195,6 +200,7 @@ export function UploadRecordsDialog({
   const hasData = scoped ? noteVersions.data !== undefined : accountSources.data !== undefined
   const failedBeforeLoad = error != null && !hasData
   const unstableSources = !scoped && Boolean(accountSources.data?.pages.at(-1)?.unstable)
+  const retainedFailure = readFailures.latest ?? readFailures.first
 
   function retry() {
     if (scoped) void noteVersions.refetch()
@@ -251,15 +257,16 @@ export function UploadRecordsDialog({
                   <RefreshCw className="size-4" aria-hidden />重试刷新
                 </Button>
               </InlineAlert>}
-              {readFailures.latest && error == null && <details className="rounded-ctl border border-border bg-surface px-3 py-2 text-xs text-text-3">
+              {retainedFailure && error == null && <details className="rounded-ctl border border-border bg-surface px-3 py-2 text-xs text-text-3">
                 <summary className="cursor-pointer font-medium text-text-2">上次读取失败（已恢复，仍可回看）</summary>
                 <RetainedFailure
-                  failure={readFailures.latest}
-                  label={readFailures.first && readFailures.first.error !== readFailures.latest.error
-                    ? '最近一次失败'
-                    : undefined}
+                  failure={retainedFailure}
+                  label={!readFailures.latest ? '首次失败' :
+                    readFailures.first && readFailures.first.error !== readFailures.latest.error
+                      ? '最近一次失败'
+                      : undefined}
                 />
-                {readFailures.first &&
+                {readFailures.latest && readFailures.first &&
                   readFailures.first.error !== readFailures.latest.error && <RetainedFailure
                     failure={readFailures.first}
                     label="首次失败"
@@ -346,19 +353,6 @@ function uploadSourceKey(source: NativeNoteUploadSource) {
   return `${source.noteId}/${source.versionId}`
 }
 
-function uploadSourcesSnapshot(page: NativeNoteUploadSources): UploadSourcesSnapshot {
-  return {
-    total: page.total,
-    keys: page.items.map(uploadSourceKey),
-  }
-}
-
-function sameUploadSourcesSnapshot(a: UploadSourcesSnapshot, b: UploadSourcesSnapshot) {
-  return a.total === b.total &&
-    a.keys.length === b.keys.length &&
-    a.keys.every((key, index) => key === b.keys[index])
-}
-
 function dedupeUploadSources(items: NativeNoteUploadSource[]) {
   const seen = new Set<string>()
   return items.filter((item) => {
@@ -369,59 +363,79 @@ function dedupeUploadSources(items: NativeNoteUploadSource[]) {
   })
 }
 
+async function readUploadSourcesPrefix(
+  api: NativeNotesClient,
+  expectedKeys: string[],
+  signal: AbortSignal,
+): Promise<UploadSourcesPrefix> {
+  let firstPage: NativeNoteUploadSources | null = null
+  let total: number | null = null
+  let consistent = true
+  for (let offset = 0; offset < expectedKeys.length; offset += uploadSourcePageSize) {
+    const page = await api.uploadSources(offset, uploadSourcePageSize, true, signal)
+    if (offset === 0) firstPage = page
+    if (total == null) total = page.total
+    if (page.offset !== offset || page.total !== total || page.total < expectedKeys.length) {
+      consistent = false
+    }
+    const expected = expectedKeys.slice(offset, offset + uploadSourcePageSize)
+    const actual = page.items.map(uploadSourceKey)
+    if (actual.length !== expected.length ||
+        actual.some((key, index) => key !== expected[index])) {
+      consistent = false
+    }
+  }
+  if (!firstPage) {
+    firstPage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
+    total = firstPage.total
+  }
+  return { firstPage, total: total ?? firstPage.total, consistent }
+}
+
 async function rebuildUploadSources(
   api: NativeNotesClient,
   firstPage: NativeNoteUploadSources,
-  firstSnapshot: UploadSourcesSnapshot,
   targetCount: number,
   signal: AbortSignal,
 ): Promise<UploadSourcesPage> {
   let basePage = firstPage
-  let baseSnapshot = firstSnapshot
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let items = dedupeUploadSources(basePage.items)
+    let total = basePage.total
     let consistent = true
-    while (items.length < targetCount && items.length < baseSnapshot.total) {
+    while (items.length < targetCount && items.length < total) {
       const offset = items.length
       const page = await api.uploadSources(offset, uploadSourcePageSize, true, signal)
-      // 每读一页都回读首页；若结果集再次漂移，丢弃本代前缀，用最新快照重来。
-      const checkPage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
-      const checkSnapshot = uploadSourcesSnapshot(checkPage)
-      if (!sameUploadSourcesSnapshot(baseSnapshot, checkSnapshot) ||
-          page.total !== checkSnapshot.total ||
-          page.offset !== offset) {
-        basePage = checkPage
-        baseSnapshot = checkSnapshot
+      const candidate = dedupeUploadSources(items.concat(page.items))
+      const check = await readUploadSourcesPrefix(
+        api, candidate.map(uploadSourceKey), signal)
+      if (candidate.length !== items.length + page.items.length ||
+          page.items.length === 0 || page.total !== total ||
+          page.total !== check.total || page.offset !== offset || !check.consistent) {
+        basePage = check.firstPage
         consistent = false
         break
       }
-      if (page.items.length === 0) {
-        consistent = false
-        break
-      }
-      const loadedBefore = items.length
-      items = dedupeUploadSources(items.concat(page.items))
-      if (items.length === loadedBefore) {
-        consistent = false
-        break
-      }
+      items = candidate
+      total = check.total
+      basePage = check.firstPage
     }
     if (consistent) {
       return {
-        total: baseSnapshot.total,
+        total,
         offset: 0,
         items,
-        snapshot: baseSnapshot,
+        prefixKeys: items.map(uploadSourceKey),
         reset: true,
       }
     }
   }
   // 有限次重读后仍无法确认一致快照：只保留最新首页前缀，并给用户明确的重试入口。
   return {
-    total: baseSnapshot.total,
+    total: basePage.total,
     offset: 0,
     items: dedupeUploadSources(basePage.items),
-    snapshot: baseSnapshot,
+    prefixKeys: dedupeUploadSources(basePage.items).map(uploadSourceKey),
     reset: true,
     unstable: true,
   }
