@@ -1,5 +1,5 @@
 import { apiGet, apiPost, apiPut } from '@/api/client'
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/native-notes'
 
 export type NoteProcessingStatus = components['schemas']['NoteProcessingStatusDto']
 export type NoteProcessingChain = components['schemas']['NoteProcessingChainDto']

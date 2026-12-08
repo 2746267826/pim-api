@@ -10,8 +10,8 @@ This repository contains the API, MCP and Web application. Keep `master` runnabl
 ## Same-Repository API And Web
 
 - API source remains under `src/`; Web source is under `web/client-web/` (imported from pim-web with original Git history preserved).
-- `contract/openapi.json` is the only OpenAPI authority. Do not guess endpoints, fields or enum values. Implement API and Web consumers in the same PR when they belong to one feature.
-- API shape changes require exporting the contract in the same PR: run the API in `ASPNETCORE_ENVIRONMENT=Test`, fetch `/swagger/v1/swagger.json`, normalize with `jq -S .`.
+- `contract/modules/`, `contract/shared.json` and `contract/fallback.json` are generated from the Test Swagger export. API and Web changes for one feature belong in the same PR.
+- API shape changes require exporting `/swagger/v1/swagger.json` from `ASPNETCORE_ENVIRONMENT=Test` and running `python3 scripts/ci/openapi_modules.py split` on that export. Refresh the legacy `contract/openapi.json` with `jq -S .` during the client transition.
 - Regenerate Web types with `bash web/scripts/ci/update-contract.sh`; verify with `bash web/scripts/ci/check-contract.sh`. Do not edit generated types manually or fetch a second Web contract snapshot.
 - Android and Windows remain separate consumers. Contract notification targets only those two repositories. Notification failure is visible but is not a release blocker; retry on master with `gh workflow run ci.yml --repo 2746267826/pim-api --ref master -f force_all=true -f force_contract_notify=true`.
 

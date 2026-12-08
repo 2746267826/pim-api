@@ -11,7 +11,7 @@ PIM 的后端服务：数据接入、确定性处理、结论输出。**所有�
 | `src/Pim.Infrastructure` | 基础设施：数据库、鉴权、文件、外部集成 |
 | `src/modules/` | 业务模块 ×6：Calendar / Files / Mcp / Mobile / PcTracker / QuickNotes |
 | `tests/Pim.UnitTests` | 单元测试 |
-| `contract/` | **唯一契约出口**：`openapi.json`，同仓 Web 与外部 Android/Windows 据此生成类型 |
+| `contract/` | [OpenAPI 模块、共享组件和聚合发布](contract/README.md) |
 | `web/client-web/` | 原 pim-web 前端，内部应用结构保持不变 |
 | `sql/`、`deploy/`、`examples/` | 运维脚本、Grafana 看板、MCP 调用示例 |
 | `docs/mcp.md` | MCP 协议规范 |

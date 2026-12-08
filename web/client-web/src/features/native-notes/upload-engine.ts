@@ -1,4 +1,4 @@
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/native-notes'
 import type { MaterialBundle, MaterialFileSpec, NoteMaterialUpload, NoteMaterialVersion } from './material-model'
 import { sha256Hex } from './material-model'
 

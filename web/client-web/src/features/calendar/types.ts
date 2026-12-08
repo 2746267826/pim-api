@@ -1,5 +1,5 @@
 import type { PagedResult } from '@/api/types'
-import type { components, paths } from '@/api/generated'
+import type { components, paths } from '@/api/generated/calendar'
 import type { HabitCadence } from '@/lib/enums'
 
 /* ── 日历本 / 任务本 ─────────────────────────────────────── */

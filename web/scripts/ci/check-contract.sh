@@ -6,5 +6,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
 # shellcheck source=web/scripts/ci/contract-lib.sh
 . "$HERE/contract-lib.sh"
+if [ -f "$ROOT/contract/routing.json" ]; then
+  node "$ROOT/web/scripts/ci/module-types.mjs" check || exit $?
+fi
 pim_web_check "$ROOT"
 exit $?

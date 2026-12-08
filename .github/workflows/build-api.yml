@@ -189,13 +189,18 @@ jobs:
             echo "::error::未生成契约文件，无法校验"
             exit 1
           fi
-          mkdir -p contract
-          if [ -f contract/openapi.json ] && diff -q contract/openapi.json "$GEN" >/dev/null 2>&1; then
-            echo "✅ contract/openapi.json 与当前代码一致"
-          else
+          if ! python3 scripts/ci/openapi_modules.py verify "$GEN"; then
             cp "$GEN" contract/openapi.json.generated
-            echo "::error::contract/openapi.json 与当前代码不一致；最新契约已作为 artifact 上传，下载后覆盖提交即可。"
             exit 1
+          fi
+          # The older client sync workflow still consumes this compatibility snapshot.
+          if [ -f contract/openapi.json ]; then
+            jq -e -n --slurpfile exported "$GEN" --slurpfile legacy contract/openapi.json \
+              '$exported[0] == $legacy[0]' >/dev/null || {
+              cp "$GEN" contract/openapi.json.generated
+              echo "::error::The legacy client snapshot differs from the verified modules"
+              exit 1
+            }
           fi
 
       - name: Upload generated contract (stale)

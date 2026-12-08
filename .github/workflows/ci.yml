@@ -5,6 +5,7 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled, ready_for_review]
   workflow_dispatch:
     inputs:
       client_patch:
@@ -87,6 +88,8 @@ jobs:
       contract_sha256: ${{ steps.contract.outputs.contract_sha256 }}
       contract_bytes: ${{ steps.contract.outputs.contract_bytes }}
       contract_commit: ${{ steps.contract.outputs.contract_commit }}
+      contract_modules: ${{ steps.contract.outputs.contract_modules }}
+      contract_module_changed: ${{ steps.contract.outputs.contract_module_changed }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -250,6 +253,13 @@ jobs:
           fi
           bash "$GITHUB_WORKSPACE/scripts/ci/detect-contract-change.sh" \
             --base "$BASE" --head "$HEAD_SHA" --force "$FORCE"
+          module_result="$(python3 scripts/ci/module_changes.py --base "$BASE" --force "$FORCE")" || exit 1
+          while IFS='=' read -r key value; do
+            case "$key" in
+              modules) echo "contract_modules=$value" >> "$GITHUB_OUTPUT" ;;
+              changed) echo "contract_module_changed=$value" >> "$GITHUB_OUTPUT" ;;
+            esac
+          done <<< "$module_result"
 
       - id: flags
         shell: bash
@@ -310,6 +320,8 @@ jobs:
           bash scripts/ci/test-validate-release-notes.sh
           # 契约变更检测与客户端通知（#415）：判定错了不会有别的信号，只会静默地不通知。
           bash scripts/ci/test-detect-contract-change.sh
+          python3 scripts/ci/test_openapi_modules.py
+          python3 scripts/ci/test_contract_labels.py
           bash scripts/ci/test-notify-contract-sync.sh
           # 漏掉 contract/** 会让「契约-only 的 PR 全绿但契约没被校验」。
           bash scripts/ci/test-contract-filter.sh
@@ -346,8 +358,7 @@ jobs:
         working-directory: web/client-web
         run: npm run test
 
-      # 同仓后契约唯一来源是根目录 contract/openapi.json：
-      # generated.ts 必须能由它与仓内锁定生成器逐字节重现。
+      # Web 使用模块契约生成类型，迁移期同时验证旧生成物。
       - name: Verify web contract snapshot and generated types
         run: bash web/scripts/ci/check-contract.sh
 
@@ -470,7 +481,8 @@ jobs:
     if: |
       always() &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      needs.changes.outputs.contract_changed == 'true'
+      (needs.changes.outputs.contract_changed == 'true' ||
+       needs.changes.outputs.contract_module_changed == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -488,6 +500,7 @@ jobs:
           repositories: pim-android,pim-windows
 
       - name: Dispatch contract-updated to client repos
+        if: needs.changes.outputs.contract_changed == 'true'
         env:
           # token 只经环境变量传入：不进命令行参数、不落盘（脚本内 curl 用 --config /dev/stdin）。
           CONTRACT_SYNC_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -510,6 +523,22 @@ jobs:
             --contract-bytes "${{ needs.changes.outputs.contract_bytes }}" \
             --github-ref "${{ github.ref }}"
 
+      - name: Dispatch verified module changes
+        if: always() && steps.app-token.outcome == 'success' && needs.build-api.result == 'success' && github.ref == 'refs/heads/master' && needs.changes.outputs.contract_module_changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          MODULES: ${{ needs.changes.outputs.contract_modules }}
+          CONTRACT_REF: ${{ needs.changes.outputs.contract_commit }}
+        run: |
+          set -euo pipefail
+          payload="$(jq -nc --arg ref "$CONTRACT_REF" --argjson modules "$MODULES" \
+            '{event_type:"contract-modules-updated",client_payload:{ref:$ref,modules:$modules}}')"
+          status=0
+          for repo in pim-android pim-windows; do
+            gh api "repos/${GITHUB_REPOSITORY_OWNER}/$repo/dispatches" --input - <<< "$payload" || status=1
+          done
+          exit "$status"
+
   summarize:
     needs: [resolve-version, changes, web-build, build-api, build-docker, build-mcp, contract-notify]
     if: always()
@@ -530,6 +559,7 @@ jobs:
           echo "数组件判定：all=${{ needs.changes.outputs.all }} api=${{ needs.changes.outputs.api }} docker=${{ needs.changes.outputs.docker }} mcp=${{ needs.changes.outputs.mcp }} version=${{ needs.changes.outputs.version }}"
           echo "显示版本（VERSION 文件）：${{ needs.resolve-version.outputs.display_version }}；机器版本：${{ needs.resolve-version.outputs.version }}"
           echo "内嵌前端（同仓）：${{ needs.web-build.outputs.version }} / ${{ needs.web-build.outputs.git_sha }}"
+          echo '受影响契约模块：${{ needs.changes.outputs.contract_modules }}'
           echo "契约变化检测：changed=${{ needs.changes.outputs.contract_changed }}（sha256=${{ needs.changes.outputs.contract_sha256 }}，${{ needs.changes.outputs.contract_bytes }} 字节）；客户端通知 job：${{ needs.contract-notify.result }}"
           echo ""
           echo "> Artifacts: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
@@ -566,7 +596,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check contract module claims
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 scripts/ci/contract-labels.py --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER"
+
       - name: Evaluate required jobs
+        if: always()
         # 判定逻辑在 scripts/ci/evaluate-gate.sh 里（可被组合测试覆盖，见 test-evaluate-gate.sh）。
         env:
           R_RESOLVE: ${{ needs.resolve-version.result }}
@@ -710,6 +748,10 @@ jobs:
       # For components that were not rebuilt this run, reuse the asset from the
       # previous release as-is (same file name and version number - the artifact
       # version stays consistent with its content).
+      - name: Assemble released OpenAPI
+        if: steps.decide.outputs.do_release == 'true' && steps.existing.outputs.publish == 'true'
+        run: python3 scripts/ci/openapi_modules.py aggregate release-assets/openapi.json
+
       - name: Fill missing assets from last release
         if: steps.decide.outputs.do_release == 'true' && steps.existing.outputs.publish == 'true'
         env:
@@ -827,5 +869,6 @@ jobs:
             release-assets/pim-api-server-*.tar.gz
             release-assets/pim-mcp-server-*.tar.gz
             release-assets/pim-web-version.json
+            release-assets/openapi.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,4 +1,4 @@
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/workspace'
 
 export type SearchDomain = 'note' | 'task' | 'event'
 export type SearchScope = 'all' | SearchDomain

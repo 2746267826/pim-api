@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { ApiError, apiPost, getRefreshToken } from '@/api/client'
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/auth'
 import { useAuth } from '@/features/auth/auth-context'
 import { notifyError, notifySuccess } from '@/lib/notify'
 import { Button, Card, EmptyState, InlineAlert, Input, Label, PageHeader } from '@/components/ui'
