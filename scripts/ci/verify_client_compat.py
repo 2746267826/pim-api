@@ -7,22 +7,52 @@ import os
 from pathlib import Path
 import re
 import sys
+from urllib.error import HTTPError
 import urllib.request
 
-from openapi_modules import ContractError, key_of, load
+from openapi_modules import ContractError, key_of, load, module_file, restore
 
 
-def read_source(client, relative, fixtures):
+def read_source(client, relative, fixtures, missing_ok=False):
     name = client["repo"]
     if name not in {"pim-android", "pim-windows"} or not re.fullmatch(r"[0-9a-f]{40}", client["commit"]):
         raise ContractError(f"Invalid compatibility client {name}")
     if fixtures:
-        return load(fixtures / name / relative)
+        path = fixtures / name / relative
+        return None if missing_ok and not path.is_file() else load(path)
     url = f"https://raw.githubusercontent.com/2746267826/{name}/{client['commit']}/{relative}"
-    with urllib.request.urlopen(url, timeout=30) as response:
-        if response.geturl() != url:
-            raise ContractError(f"Unexpected redirect for {name}:{relative}")
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(url, timeout=30) as response:
+            if response.geturl() != url:
+                raise ContractError(f"Unexpected redirect for {name}:{relative}")
+            return json.load(response)
+    except HTTPError as error:
+        if error.code == 404 and missing_ok:
+            return None
+        raise
+
+
+def baseline(client, fixtures):
+    layout = read_source(client, "contract/routing.json", fixtures, missing_ok=True)
+    if layout is None:
+        document = read_source(client, "contract/openapi.json", fixtures)
+        registry = read_source(client, "scripts/contract/client-operations.json", fixtures)["operations"]
+        return document, registry
+
+    documents = {"shared.json": read_source(client, "contract/shared.json", fixtures)}
+    operations = []
+    for name in layout["modules"]:
+        relative = module_file(name)
+        document = read_source(client, f"contract/{relative}", fixtures, missing_ok=True)
+        manifest = read_source(client, f"scripts/contract/operations/{name}.json", fixtures, missing_ok=True)
+        if document is not None and manifest is not None:
+            documents[relative] = document
+            operations.extend(manifest["operations"])
+        elif document is not None or manifest is not None:
+            raise ContractError(f'{client["repo"]} has an incomplete released module {name}')
+    if not operations:
+        raise ContractError(f'{client["repo"]} release has no operation declarations')
+    return restore(layout, documents), operations
 
 
 class Compatibility:
@@ -176,8 +206,7 @@ def main():
         raise ContractError("Expected pinned client compatibility baselines")
     failures = []
     for client in policy["clients"]:
-        before = read_source(client, "contract/openapi.json", args.fixture_root)
-        operations = read_source(client, "scripts/contract/client-operations.json", args.fixture_root)["operations"]
+        before, operations = baseline(client, args.fixture_root)
         existing = {(entry["method"], entry["path"]) for entry in operations}
         direct_paths = ["/health", "/api/version"] if client["repo"] == "pim-android" else ["/health"]
         operations.extend({"method": "GET", "path": path} for path in direct_paths
