@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "fallbackPath": "/api/{path}",
+  "modules": {
+    "admin": ["/api/v1/admin"],
+    "ai": ["/api/v1/ai"],
+    "auth": ["/api/v1/auth"],
+    "calendar": ["/api/v1/calendar"],
+    "devices": ["/api/v1/client", "/api/client", "/api/v1/daemon", "/api/v1/endpoints"],
+    "files": ["/api/v1/files"],
+    "mcp": ["/api/v1/mcp", "/mcp"],
+    "mobile": ["/api/v1/mobile", "/api/v1/tiles"],
+    "native-notes": ["/api/v1/native-notes"],
+    "operations": ["/api/v1/operations"],
+    "ops": ["/api/v1/ops"],
+    "pc": ["/api/v1/pc"],
+    "quick-notes": ["/api/v1/quick-notes"],
+    "system": ["/api/v1/data-reliability", "/api/v1/status", "/api/setup", "/api/version", "/health"],
+    "workspace": ["/api/v1/search", "/api/v1/today"]
+  }
+}

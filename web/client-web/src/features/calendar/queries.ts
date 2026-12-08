@@ -3,7 +3,7 @@ import { deferredIntervalMs, standardIntervalMs } from '@/lib/polling'
 import { useApiBaseBinding } from '@/lib/use-api-base-binding'
 import { useAuth } from '@/features/auth/auth-context'
 import { calendarsApi, checklistApi, domainProjectsApi, eventsApi, layersApi, reportsApi, segmentsApi, taskBooksApi, taskTimerApi, tasksApi } from './api'
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/calendar'
 import type { TaskResponse, TasksPagedParams } from './types'
 import { TASK_STATUS } from './types'
 

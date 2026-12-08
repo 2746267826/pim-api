@@ -135,7 +135,7 @@ npm run test             # vitest 全量单测：client-web/src + audit-tests
 
 ## 接口契约
 
-接口类型由仓库根的 `contract/openapi.json` 生成：运行 `bash web/scripts/ci/update-contract.sh` 刷新 `web/client-web/src/api/generated.ts`，运行 `bash web/scripts/ci/check-contract.sh` 做只读校验。字段不符会在 `tsc` 阶段直接报错，无需等联调。
+接口类型由仓库根的模块契约生成。运行 `bash web/scripts/ci/update-contract.sh` 刷新 `web/client-web/src/api/generated/`，运行 `bash web/scripts/ci/check-contract.sh` 校验生成物。字段不符会在 `tsc` 阶段直接报错，无需等联调。
 
 ## 相关目录与仓库
 

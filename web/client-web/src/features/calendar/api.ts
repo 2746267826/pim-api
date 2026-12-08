@@ -1,5 +1,5 @@
 import { apiDelete, apiGet, apiPost, apiPut, type FetchOptions } from '@/api/client'
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/calendar'
 import { normalizeHabitCadence } from '@/lib/enums'
 import type { PagedResult } from '@/api/types'
 import type {

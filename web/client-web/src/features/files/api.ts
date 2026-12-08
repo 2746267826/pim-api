@@ -1,5 +1,5 @@
 import { apiDelete, apiFetch, apiGet, apiPost, apiPut, apiUpload } from '@/api/client'
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/files'
 import type { PagedResult } from '@/api/types'
 import type {
   FileItem,

@@ -3,7 +3,7 @@ import { Link } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Activity, Download, FileDown, RefreshCw, ScrollText, Trash2 } from 'lucide-react'
 import { ApiError, apiDelete, apiGet, apiPost, apiPut, apiUpload, fetchBlob } from '@/api/client'
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/admin'
 import { downloadCsv, downloadJson } from '@/lib/download'
 import { formatTime } from '@/lib/datetime'
 

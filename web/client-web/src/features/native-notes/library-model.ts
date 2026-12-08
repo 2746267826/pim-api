@@ -1,4 +1,4 @@
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/native-notes'
 import type { NoteLibrarySource } from './api'
 import type { NoteFolderPathSegment } from './folder-model'
 

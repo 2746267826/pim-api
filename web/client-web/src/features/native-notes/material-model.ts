@@ -1,4 +1,4 @@
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/native-notes'
 import { deriveStrokeId, parseInkDocument, type InkDocument } from './ink-document'
 import { extractJsonValue, replaceJsonObjectProperties, splitJsonArrayValues } from './raw-json'
 

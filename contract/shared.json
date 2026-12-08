@@ -1,0 +1,543 @@
+{
+  "components": {
+    "headers": {
+      "Strict-Transport-Security": {
+        "description": "HSTS on HTTPS responses when PIM_HSTS_MAX_AGE_SECONDS is greater than 0; defaults to 31536000 outside Development/Test.",
+        "schema": {
+          "example": "max-age=31536000",
+          "type": "string"
+        }
+      },
+      "X-Pim-Request-Scheme": {
+        "description": "Effective request scheme after trusted X-Forwarded-Proto processing. Present on every HTTP response, including transport rejections.",
+        "schema": {
+          "enum": [
+            "http",
+            "https"
+          ],
+          "type": "string"
+        }
+      },
+      "X-Pim-Transport": {
+        "description": "Transport marker: cleartext on cleartext requests while HTTPS enforcement is enabled, https-required on every HTTP 426 transport rejection.",
+        "schema": {
+          "enum": [
+            "cleartext",
+            "https-required"
+          ],
+          "type": "string"
+        }
+      }
+    },
+    "responses": {
+      "PimHttpsRequired": {
+        "content": {
+          "application/json": {
+            "example": {
+              "code": 42600,
+              "data": null,
+              "message": "该接口要求 HTTPS：请通过 HTTPS 入口访问，或检查反向代理的 X-Forwarded-Proto 与可信代理配置。",
+              "timestamp": "2026-01-01T00:00:00+00:00"
+            },
+            "schema": {
+              "$ref": "#/components/schemas/StringApiResponse"
+            }
+          }
+        },
+        "description": "HTTPS required. Production-like environments reject cleartext requests to protected endpoints with HTTP 426 and envelope code 42600 unless a trusted reverse proxy supplies X-Forwarded-Proto: https. Exempt operations are listed in x-pim-transport-security.exemptPaths.",
+        "headers": {
+          "Cache-Control": {
+            "description": "Transport rejections must not be cached.",
+            "schema": {
+              "example": "no-store",
+              "type": "string"
+            }
+          },
+          "Upgrade": {
+            "description": "Upgrade hint advertised with the HTTPS-required rejection.",
+            "schema": {
+              "example": "TLS/1.2",
+              "type": "string"
+            }
+          },
+          "X-Pim-Request-Scheme": {
+            "$ref": "#/components/headers/X-Pim-Request-Scheme"
+          },
+          "X-Pim-Transport": {
+            "$ref": "#/components/headers/X-Pim-Transport"
+          }
+        }
+      }
+    },
+    "schemas": {
+      "AiAsrDestinationConsent": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmed": {
+            "type": "boolean"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "modelId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "modelRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "presetId": {
+            "type": "string"
+          },
+          "presetVersion": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "confirmed",
+          "endpoint",
+          "modelId",
+          "modelRevision",
+          "presetId",
+          "presetVersion"
+        ],
+        "type": "object"
+      },
+      "AuditExportResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "contentType": {
+            "type": "string"
+          },
+          "fileName": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "content",
+          "contentType",
+          "fileName"
+        ],
+        "type": "object"
+      },
+      "AuditExportResponseApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/AuditExportResponse"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "BooleanApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "data",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "OperationConfirmationDto": {
+        "additionalProperties": false,
+        "properties": {
+          "afterJson": {
+            "nullable": true,
+            "type": "string"
+          },
+          "aiRecommendation": {
+            "nullable": true,
+            "type": "string"
+          },
+          "allowedActions": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "auditBatchId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "beforeJson": {
+            "nullable": true,
+            "type": "string"
+          },
+          "changedFields": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "confirmedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "correlationId": {
+            "nullable": true,
+            "type": "string"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "executedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "expiresAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "externalEffect": {
+            "nullable": true,
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "objectId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "objectType": {
+            "nullable": true,
+            "type": "string"
+          },
+          "operationType": {
+            "type": "string"
+          },
+          "payloadJson": {
+            "type": "string"
+          },
+          "previewJson": {
+            "type": "string"
+          },
+          "recoveryPath": {
+            "nullable": true,
+            "type": "string"
+          },
+          "requestedByUserId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "requiresSecondLevelConfirmation": {
+            "type": "boolean"
+          },
+          "requiresStrictConfirmation": {
+            "type": "boolean"
+          },
+          "resultJson": {
+            "nullable": true,
+            "type": "string"
+          },
+          "riskLevel": {
+            "$ref": "#/components/schemas/OperationRiskLevel"
+          },
+          "source": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/OperationConfirmationStatus"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "createdAt",
+          "expiresAt",
+          "id",
+          "operationType",
+          "payloadJson",
+          "previewJson",
+          "riskLevel",
+          "source",
+          "status",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "OperationConfirmationDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/OperationConfirmationDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "OperationConfirmationStatus": {
+        "enum": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        "format": "int32",
+        "type": "integer",
+        "x-enum-varnames": [
+          "Pending",
+          "Confirmed",
+          "Rejected",
+          "Expired",
+          "Executed"
+        ]
+      },
+      "OperationRiskLevel": {
+        "enum": [
+          0,
+          1,
+          2,
+          10,
+          11,
+          12,
+          13,
+          14
+        ],
+        "format": "int32",
+        "type": "integer",
+        "x-enum-varnames": [
+          "Low",
+          "Medium",
+          "High",
+          "L0AutomaticArtifact",
+          "L1LowRiskAction",
+          "L2PimFactChange",
+          "L3ExternalSourceOrWriteback",
+          "L4BatchOrDestructiveGovernance"
+        ]
+      },
+      "PimHealthStatus": {
+        "enum": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "format": "int32",
+        "type": "integer",
+        "x-enum-varnames": [
+          "Unknown",
+          "Healthy",
+          "Warning",
+          "Critical"
+        ]
+      },
+      "RestorePreviewResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "afterJson": {
+            "nullable": true,
+            "type": "string"
+          },
+          "beforeJson": {
+            "nullable": true,
+            "type": "string"
+          },
+          "changedFields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "objectId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "objectType": {
+            "type": "string"
+          },
+          "requiresConfirmation": {
+            "type": "boolean"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "changedFields",
+          "objectId",
+          "objectType",
+          "requiresConfirmation",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "RestorePreviewResponseApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/RestorePreviewResponse"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "StringApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "nullable": true,
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "bearerFormat": "JWT",
+        "description": "JwtBearer 认证（Authorization: Bearer &lt;token&gt;）。/api/v1/auth/login 或 /register 获取。",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "opsKey": {
+        "description": "运维端点专用（/api/v1/ops/*）：与 PIM_OPS_KEY 配置比对（可多值，逗号分隔）。",
+        "in": "header",
+        "name": "X-PIM-Ops-Key",
+        "type": "apiKey"
+      }
+    }
+  },
+  "info": {
+    "title": "Pim.Api",
+    "version": "1.0"
+  },
+  "openapi": "3.0.1",
+  "paths": {},
+  "x-pim-transport-security": {
+    "enforcement": "Non-Development/Test environments default to PIM_REQUIRE_HTTPS=true, PIM_ALLOW_LOOPBACK_CLEARTEXT=false and a 31536000-second HSTS age. Cleartext requests to non-exempt paths return HTTP 426 with envelope code 42600 when a trusted reverse proxy does not supply X-Forwarded-Proto: https.",
+    "exemptPathPrefixes": [
+      "/.well-known/acme-challenge/"
+    ],
+    "exemptPaths": [
+      "/health",
+      "/health/live",
+      "/health/ready",
+      "/api/version",
+      "/metrics"
+    ],
+    "hsts": {
+      "name": "Strict-Transport-Security",
+      "value": "max-age=<PIM_HSTS_MAX_AGE_SECONDS>; default 31536000 outside Development/Test, omitted when 0"
+    },
+    "rejection": {
+      "bodyCode": 42600,
+      "contentType": "application/json",
+      "headers": [
+        "X-Pim-Request-Scheme",
+        "X-Pim-Transport",
+        "Upgrade",
+        "Cache-Control"
+      ],
+      "status": 426
+    },
+    "requestSchemeHeader": {
+      "name": "X-Pim-Request-Scheme",
+      "presentOn": "every HTTP response",
+      "value": "effective request scheme after trusted X-Forwarded-Proto processing (http or https)"
+    },
+    "transportHeader": {
+      "name": "X-Pim-Transport",
+      "presentOn": "cleartext requests while PIM_REQUIRE_HTTPS=true, and every HTTP 426 transport rejection",
+      "values": [
+        "cleartext",
+        "https-required"
+      ]
+    }
+  }
+}

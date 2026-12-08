@@ -8,7 +8,7 @@ import {
   fetchBoundedDownload,
   MAX_BOUNDED_DOWNLOAD_BYTES,
 } from '@/api/client'
-import type { components, paths } from '@/api/generated'
+import type { components, paths } from '@/api/generated/native-notes'
 import type { NoteMaterialUpload, NoteMaterialVersion } from './material-model'
 
 export type NativeNoteSummary = components['schemas']['NativeNoteSummaryDto']

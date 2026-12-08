@@ -1,5 +1,5 @@
 import { apiGet, apiPost } from '@/api/client'
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/pc'
 import type {
   CategoryDictionaryItem,
   ContextSuggestion,
