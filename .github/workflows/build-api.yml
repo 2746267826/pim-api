@@ -177,9 +177,7 @@ jobs:
           # 保险：确认带 RID 的 assets 仍然可用
           dotnet restore Pim.sln --runtime linux-x64
 
-      # 用 Swashbuckle 官方 CLI 从程序集直接生成文档：不需要起服务、不猜端点路径。
-      # 契约必须与代码同步：客户端仓按 contract/openapi.json 生成类型，
-      # 过期会让前端拿到错的接口形状，所以这里硬校验。
+      # Compare the running Test export with the checked-in modules and client baselines.
       - name: Verify client contract is up to date
         shell: bash
         run: |
@@ -193,15 +191,8 @@ jobs:
             cp "$GEN" contract/openapi.json.generated
             exit 1
           fi
-          # The older client sync workflow still consumes this compatibility snapshot.
-          if [ -f contract/openapi.json ]; then
-            jq -e -n --slurpfile exported "$GEN" --slurpfile legacy contract/openapi.json \
-              '$exported[0] == $legacy[0]' >/dev/null || {
-              cp "$GEN" contract/openapi.json.generated
-              echo "::error::The legacy client snapshot differs from the verified modules"
-              exit 1
-            }
-          fi
+          python3 scripts/ci/test_client_compat.py
+          python3 scripts/ci/verify_client_compat.py "$GEN"
 
       - name: Upload generated contract (stale)
         if: failure()

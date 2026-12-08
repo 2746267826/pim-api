@@ -9,7 +9,7 @@
 #
 # 本测试直接读 `.github/workflows/ci.yml` 里真实的 `filters: |` 块，用与
 # dorny/paths-filter（picomatch）一致的 glob 语义判定：
-#   * 正向：`contract/openapi.json` 必须命中 `api` 过滤器的某条模式；
+#   * 正向：`contract/modules/calendar.json` 必须命中 `api` 过滤器的某条模式；
 #   * 反向（负对照）：`README.md` 不许命中 —— 否则有人用 `**` 之类"让所有路径都触发"
 #     的方式蒙混过关，那会让每个 PR 都跑全量构建；
 #   * 回归：原有意图（`src/Pim.Api/**` 命中 API、`Dockerfile` 命中 docker）没被改坏。
@@ -98,8 +98,8 @@ print("  解析到的过滤器：" + ", ".join(f"{k}({len(v)})" for k, v in filt
 api = filters.get("api", [])
 check("存在 api 过滤器", bool(api))
 
-hit = matches(api, "contract/openapi.json")
-check("只改 contract/openapi.json 会命中 api 过滤器 → build-api 会运行（契约硬校验就在里面）",
+hit = matches(api, "contract/modules/calendar.json")
+check("只改 contract/modules/calendar.json 会命中 api 过滤器 → build-api 会运行（契约硬校验就在里面）",
       bool(hit), f"命中的模式：{hit or '（一条都没有）'}")
 
 check("api 过滤器仍覆盖后端源码（src/Pim.Api/**）",
@@ -116,8 +116,8 @@ check("docker 过滤器仍覆盖 Dockerfile",
       bool(matches(docker, "src/Pim.Api/Dockerfile")))
 check("docker 过滤器覆盖 .dockerignore（避免只改构建上下文却不重烘镜像）",
       bool(matches(docker, ".dockerignore")))
-check("反向对照：contract/openapi.json 不应命中 docker 过滤器（契约变更不该重建镜像定义）",
-      not matches(docker, "contract/openapi.json"))
+check("反向对照：contract/modules/calendar.json 不应命中 docker 过滤器（契约变更不该重建镜像定义）",
+      not matches(docker, "contract/modules/calendar.json"))
 
 # Web-only 变更：只重烘内嵌 SPA 的镜像，不应重跑 API/MCP 构建。
 web_change = "web/client-web/src/App.tsx"

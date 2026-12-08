@@ -11,7 +11,7 @@ This repository contains the API, MCP and Web application. Keep `master` runnabl
 
 - API source remains under `src/`; Web source is under `web/client-web/` (imported from pim-web with original Git history preserved).
 - `contract/modules/`, `contract/shared.json` and `contract/fallback.json` are generated from the Test Swagger export. API and Web changes for one feature belong in the same PR.
-- API shape changes require exporting `/swagger/v1/swagger.json` from `ASPNETCORE_ENVIRONMENT=Test` and running `python3 scripts/ci/openapi_modules.py split` on that export. Refresh the legacy `contract/openapi.json` with `jq -S .` during the client transition.
+- API shape changes require exporting `/swagger/v1/swagger.json` from `ASPNETCORE_ENVIRONMENT=Test` and running `python3 scripts/ci/openapi_modules.py split` on that export.
 - Regenerate Web types with `bash web/scripts/ci/update-contract.sh`; verify with `bash web/scripts/ci/check-contract.sh`. Do not edit generated types manually or fetch a second Web contract snapshot.
 - Android and Windows remain separate consumers. Contract notification targets only those two repositories. Notification failure is visible but is not a release blocker; retry on master with `gh workflow run ci.yml --repo 2746267826/pim-api --ref master -f force_all=true -f force_contract_notify=true`.
 
@@ -41,7 +41,7 @@ This repository contains the API, MCP and Web application. Keep `master` runnabl
 - Branches use the `{agent}-{os}/{topic}` prefix (e.g. `antigravity-linux/location-fix`): `agent` is the developer's agent name, `os` is `win` or `linux`, `topic` is a short kebab-case summary. Branches opened automatically by tooling (e.g. `task/<n>`) do not follow this scheme.
 - Do not modify `.github/workflows/*` unless the task is specifically about CI/release automation or the user explicitly asks for it. If a workflow change is unavoidable, explain why before editing it.
 - After opening or updating a PR, wait for triggered GitHub Actions checks and confirm they pass before calling the task complete. If no workflow triggers because of path filters, state that explicitly.
-- Local commands help you verify before pushing; they are not a required pre-CI ritual. Contract changes require re-exporting `contract/openapi.json` in the same PR. CI owns the complete required checks — do not claim a branch is complete based on stale output or with verification failing; document unrelated failures explicitly instead.
+- Local commands help you verify before pushing; they are not a required pre-CI ritual. Contract changes require re-exporting the affected modules in the same PR. CI owns the complete required checks — do not claim a branch is complete based on stale output or with verification failing; document unrelated failures explicitly instead.
 - **Local test budget (hard constraint on the shared host)**: `build-api` already runs `dotnet test Pim.sln` against a real `postgres:16` service container with the full migration chain, so a full local run adds no evidence and has repeatedly exhausted this 18 GB shared host (3 Gradle daemons + a full `dotnet test` + a throwaway PostgreSQL at once → swap thrashing, whole box unresponsive, production services unreachable). Therefore:
   - Run only the single test project/class that covers your change, e.g. `dotnet test tests/Pim.UnitTests/Pim.UnitTests.csproj --filter "<TestClass>"`. **Never** run `dotnet test Pim.sln` as verification.
   - Do not start a build/test in more than one repository at a time on this host.
