@@ -1,0 +1,10 @@
+import type { RouteObject } from 'react-router'
+import { lazyPage } from '@/app/lazy-page'
+
+const AppKnowledgeBasePage = lazyPage(() => import('@/features/knowledge/pages/app-knowledge-page'), 'AppKnowledgeBasePage')
+const CategoryTreePage = lazyPage(() => import('@/features/knowledge/pages/app-knowledge-page'), 'CategoryTreePage')
+
+export const knowledgeRoutes = [
+  { path: 'app-knowledge-base', element: <AppKnowledgeBasePage /> },
+  { path: 'app-knowledge-base/categories', element: <CategoryTreePage /> },
+] satisfies RouteObject[]
