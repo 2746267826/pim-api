@@ -3,4 +3,6 @@ import { lazyPage } from '@/app/lazy-page'
 
 const FilesPage = lazyPage(() => import('@/features/files/pages/files-page'), 'FilesPage')
 
-export const routeFiles = { path: 'files', element: <FilesPage /> } satisfies RouteObject
+export const filesRoutes = [
+  { path: 'files', element: <FilesPage /> },
+] satisfies RouteObject[]

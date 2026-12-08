@@ -3,4 +3,6 @@ import { lazyPage } from '@/app/lazy-page'
 
 const GlobalSearchPage = lazyPage(() => import('@/features/search/pages/global-search-page'), 'GlobalSearchPage')
 
-export const routeSearch = { path: 'search', element: <GlobalSearchPage /> } satisfies RouteObject
+export const searchRoutes = [
+  { path: 'search', element: <GlobalSearchPage /> },
+] satisfies RouteObject[]

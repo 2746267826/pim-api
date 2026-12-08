@@ -3,4 +3,6 @@ import { lazyPage } from '@/app/lazy-page'
 
 const TodayPage = lazyPage(() => import('@/features/today/pages/today-page'), 'TodayPage')
 
-export const routeToday = { path: 'today', element: <TodayPage /> } satisfies RouteObject
+export const todayRoutes = [
+  { path: 'today', element: <TodayPage /> },
+] satisfies RouteObject[]

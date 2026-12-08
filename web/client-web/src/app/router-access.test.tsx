@@ -101,7 +101,6 @@ describe('application route access', () => {
   })
 })
 
-
 it('registers the complete route table from the mainline baseline', () => {
   function paths(routes: readonly RouteObject[]): string[] {
     return routes.flatMap((route) => [
@@ -109,7 +108,7 @@ it('registers the complete route table from the mainline baseline', () => {
       ...paths(route.children ?? []),
     ])
   }
-  expect(paths(router.routes)).toEqual([
+  expect(paths(router.routes).sort()).toEqual([
     '/setup', '/login', '/first-admin', '/', '<index>',
     'today', 'search', 'calendar', 'calendar-styles',
     'workbench', 'tasks', 'confirmations', 'pc-tracker',
@@ -124,5 +123,5 @@ it('registers the complete route table from the mainline baseline', () => {
     'exhibition', 'devices', 'devices/:deviceId', 'sync',
     'timeline', 'week', 'month', 'pc-categories',
     'pc-classification', '*', '/embed/android/today', '/embed/android/tracks',
-  ])
+  ].sort())
 })

@@ -16,17 +16,22 @@ const NoteProcessingSettingsPage = lazyPage(settingsPages, 'NoteProcessingSettin
 const RecycleBinPage = lazyPage(settingsPages, 'RecycleBinPage')
 const AccountSecurityPage = lazyPage(() => import('@/features/settings/pages/account-security-page'), 'AccountSecurityPage')
 
-export const routeSettings = { path: 'settings', element: <SettingsHubPage /> } satisfies RouteObject
-export const routeSettingsServer = { path: 'settings/server', element: <ServerSettingsPage /> } satisfies RouteObject
-export const routeSettingsStorage = { path: 'settings/storage', element: <StorageCachePage /> } satisfies RouteObject
-export const routeSettingsMicrosoft = { path: 'settings/microsoft', element: <MicrosoftPage /> } satisfies RouteObject
-export const routeSettingsGoogle = { path: 'settings/google', element: <GoogleDrivePage /> } satisfies RouteObject
-export const routeSettingsDataReliability = { path: 'settings/data-reliability', element: <DataReliabilityPage /> } satisfies RouteObject
-export const routeSettingsAccount = { path: 'settings/account', element: <AccountSecurityPage /> } satisfies RouteObject
-export const routeSettingsNoteProcessing = { path: 'settings/note-processing', element: <NoteProcessingSettingsPage /> } satisfies RouteObject
-export const routeSettingsSync = { path: 'settings/sync', element: <Navigate to="/settings/microsoft?tab=outlook" replace /> } satisfies RouteObject
-export const routeSettingsAi = { path: 'settings/ai', element: <AiSettingsPage /> } satisfies RouteObject
-export const routeSettingsUsers = { path: 'settings/users', element: <AdminUsersPage /> } satisfies RouteObject
-export const routeSettingsMcp = { path: 'settings/mcp', element: <McpSettingsPage /> } satisfies RouteObject
-export const routeSettingsRecycleBin = { path: 'settings/recycle-bin', element: <RecycleBinPage /> } satisfies RouteObject
-export const routeSync = { path: 'sync', element: <Navigate to="/settings/microsoft?tab=outlook" replace /> } satisfies RouteObject
+export const settingsRoutes = [
+  { path: 'settings', element: <SettingsHubPage /> },
+  { path: 'settings/server', element: <ServerSettingsPage /> },
+  { path: 'settings/storage', element: <StorageCachePage /> },
+  { path: 'settings/microsoft', element: <MicrosoftPage /> },
+  { path: 'settings/google', element: <GoogleDrivePage /> },
+  { path: 'settings/data-reliability', element: <DataReliabilityPage /> },
+  { path: 'settings/account', element: <AccountSecurityPage /> },
+  { path: 'settings/note-processing', element: <NoteProcessingSettingsPage /> },
+  { path: 'settings/sync', element: <Navigate to="/settings/microsoft?tab=outlook" replace /> },
+  { path: 'settings/mcp', element: <McpSettingsPage /> },
+  { path: 'settings/recycle-bin', element: <RecycleBinPage /> },
+  { path: 'sync', element: <Navigate to="/settings/microsoft?tab=outlook" replace /> },
+] satisfies RouteObject[]
+
+export const settingsAdminRoutes = [
+  { path: 'settings/ai', element: <AiSettingsPage /> },
+  { path: 'settings/users', element: <AdminUsersPage /> },
+] satisfies RouteObject[]

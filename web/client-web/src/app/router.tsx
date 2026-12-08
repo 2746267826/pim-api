@@ -14,82 +14,20 @@ import { FirstAdminGate } from '@/features/auth/first-admin-gate'
  */
 
 import { lazyPage } from './lazy-page'
-import {
-  routeCalendar,
-  routeCalendarStyles,
-  routeTasks,
-  routeReminders,
-  routeReports,
-  routeHabits,
-  routeDataCenter,
-  routeSettingsCalendarData,
-  routeTimeline,
-  routeWeek,
-  routeMonth,
-} from '@/features/calendar/routes'
-import {
-  routeConfirmations,
-  routeAuditObjecttypeObjectid,
-  routeStatus,
-} from '@/features/operations/routes'
-import {
-  routePcTracker,
-  routePcTrackerBrowser,
-  routeSettingsPcData,
-  routePcCategories,
-  routePcClassification,
-} from '@/features/pc/routes'
-import {
-  routeMobileRecords,
-  routeLocationHistory,
-  routeDevices,
-  routeDevicesDeviceid,
-} from '@/features/mobile/routes'
-import {
-  routeNativeNotes,
-  routeNativeNotesProcessing,
-} from '@/features/native-notes/routes'
-import {
-  routeQuickNotes,
-} from '@/features/quick-notes/routes'
-import {
-  routeFiles,
-} from '@/features/files/routes'
-import {
-  routeWorkbench,
-} from '@/features/workbench/routes'
-import {
-  routeToday,
-} from '@/features/today/routes'
-import {
-  routeSearch,
-} from '@/features/search/routes'
-import {
-  routeAppKnowledgeBase,
-  routeAppKnowledgeBaseCategories,
-} from '@/features/knowledge/routes'
-import {
-  routeEndpointShell,
-} from '@/features/endpoints/routes'
-import {
-  routeDiagnosticsClient,
-} from '@/features/diagnostics/routes'
-import {
-  routeSettings,
-  routeSettingsServer,
-  routeSettingsStorage,
-  routeSettingsMicrosoft,
-  routeSettingsGoogle,
-  routeSettingsDataReliability,
-  routeSettingsAccount,
-  routeSettingsNoteProcessing,
-  routeSettingsSync,
-  routeSettingsAi,
-  routeSettingsUsers,
-  routeSettingsMcp,
-  routeSettingsRecycleBin,
-  routeSync,
-} from '@/features/settings/routes'
+import { calendarRoutes, calendarAdminRoutes } from '@/features/calendar/routes'
+import { operationsRoutes, operationsAdminRoutes } from '@/features/operations/routes'
+import { pcRoutes } from '@/features/pc/routes'
+import { mobileRoutes } from '@/features/mobile/routes'
+import { nativeNotesRoutes } from '@/features/native-notes/routes'
+import { quickNotesRoutes } from '@/features/quick-notes/routes'
+import { filesRoutes } from '@/features/files/routes'
+import { workbenchRoutes } from '@/features/workbench/routes'
+import { todayRoutes } from '@/features/today/routes'
+import { searchRoutes } from '@/features/search/routes'
+import { knowledgeRoutes } from '@/features/knowledge/routes'
+import { endpointsRoutes } from '@/features/endpoints/routes'
+import { diagnosticsRoutes } from '@/features/diagnostics/routes'
+import { settingsRoutes, settingsAdminRoutes } from '@/features/settings/routes'
 
 const LoginPage = lazyPage(() => import('@/features/auth/pages/login-page'), 'LoginPage')
 const FirstAdminPage = lazyPage(() => import('@/features/auth/pages/first-admin-page'), 'FirstAdminPage')
@@ -124,80 +62,49 @@ export const router = createBrowserRouter([
                   { index: true, element: <Navigate to="/today" replace /> },
 
                   // ── 工作 ──
-                  routeToday,
-                  routeSearch,
-                  routeCalendar,
-                  routeCalendarStyles,
-                  routeWorkbench,
-                  routeTasks,
-                  routeConfirmations,
+                  ...todayRoutes,
+                  ...searchRoutes,
+                  ...calendarRoutes,
+                  ...workbenchRoutes,
+                  ...operationsRoutes,
 
-          // ── 洞察 ──
-          routePcTracker,
-          routePcTrackerBrowser,
-          routeMobileRecords,
-          routeLocationHistory,
+                  // ── 洞察 ──
+                  ...pcRoutes,
+                  ...mobileRoutes,
 
-          // ── 收集 ──
-          routeQuickNotes,
-          routeNativeNotes,
-          routeNativeNotesProcessing,
-          routeFiles,
+                  // ── 收集 ──
+                  ...quickNotesRoutes,
+                  ...nativeNotesRoutes,
+                  ...filesRoutes,
 
-          // ── 治理 ──
-          routeReminders,
-          routeReports,
-          routeHabits,
+                  // ── 治理 ──
 
-          {
-            // 数据中心与审计台账只对管理员/运维开放；普通笔记冲突仍走笔记页，不依赖这些入口。
-            element: <RequireAdmin />,
-            children: [
-              routeDataCenter,
-              routeAuditObjecttypeObjectid,
-            ],
-          },
+                  {
+                    // 数据中心与审计台账只对管理员/运维开放；普通笔记冲突仍走笔记页，不依赖这些入口。
+                    element: <RequireAdmin />,
+                    children: [
+                      ...calendarAdminRoutes,
+                      ...operationsAdminRoutes,
+                    ],
+                  },
 
-          // ── 系统 ──
-          routeStatus,
-          routeDiagnosticsClient,
-          routeSettings,
-          routeSettingsServer,
-          routeSettingsStorage,
-          routeSettingsMicrosoft,
-          routeSettingsGoogle,
-          routeSettingsDataReliability,
-          routeSettingsAccount,
-          routeSettingsNoteProcessing,
-          routeSettingsSync,
-          {
-            // AI 网关与用户管理为 Admin 专属（ai/admin 组 Roles="admin"），提前拦截避免 403 噪音
-            element: <RequireAdmin />,
-            children: [
-              routeSettingsAi,
-              routeSettingsUsers,
-            ],
-          },
-          routeSettingsMcp,
-          routeSettingsCalendarData,
-          routeSettingsRecycleBin,
-          routeSettingsPcData,
+                  // ── 系统 ──
+                  ...diagnosticsRoutes,
+                  ...settingsRoutes,
+                  {
+                    // AI 网关与用户管理为 Admin 专属（ai/admin 组 Roles="admin"），提前拦截避免 403 噪音
+                    element: <RequireAdmin />,
+                    children: [
+                      ...settingsAdminRoutes,
+                    ],
+                  },
 
-          // ── 其它 ──
-          routeAppKnowledgeBase,
-          routeAppKnowledgeBaseCategories,
-          routeEndpointShell,
-          { path: 'exhibition', element: <UnderConstruction title="展览馆" subtitle="图表组件陈列馆（P2 阶段实现）" /> },
-          routeDevices,
-          routeDevicesDeviceid,
+                  // ── 其它 ──
+                  ...knowledgeRoutes,
+                  ...endpointsRoutes,
+                  { path: 'exhibition', element: <UnderConstruction title="展览馆" subtitle="图表组件陈列馆（P2 阶段实现）" /> },
 
-          // ── 旧别名重定向（规格 01 §4） ──
-          routeSync,
-          routeTimeline,
-          routeWeek,
-          routeMonth,
-          routePcCategories,
-          routePcClassification,
+                  // ── 旧别名重定向（规格 01 §4） ──
 
                   { path: '*', element: <NotFoundPage /> },
                 ],

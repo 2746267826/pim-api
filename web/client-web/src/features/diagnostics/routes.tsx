@@ -6,4 +6,6 @@ const ClientDiagnosticsPage = lazyPage(
   'ClientDiagnosticsPage',
 )
 
-export const routeDiagnosticsClient = { path: 'diagnostics/client', element: <ClientDiagnosticsPage /> } satisfies RouteObject
+export const diagnosticsRoutes = [
+  { path: 'diagnostics/client', element: <ClientDiagnosticsPage /> },
+] satisfies RouteObject[]

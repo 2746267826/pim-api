@@ -6,7 +6,9 @@ const LocationHistoryPage = lazyPage(() => import('@/features/mobile/pages/locat
 const DevicesPage = lazyPage(() => import('@/features/mobile/pages/devices-page'), 'DevicesPage')
 const DeviceDetailPage = lazyPage(() => import('@/features/mobile/pages/device-detail-page'), 'DeviceDetailPage')
 
-export const routeMobileRecords = { path: 'mobile-records', element: <MobileRecordsPage /> } satisfies RouteObject
-export const routeLocationHistory = { path: 'location-history', element: <LocationHistoryPage /> } satisfies RouteObject
-export const routeDevices = { path: 'devices', element: <DevicesPage /> } satisfies RouteObject
-export const routeDevicesDeviceid = { path: 'devices/:deviceId', element: <DeviceDetailPage /> } satisfies RouteObject
+export const mobileRoutes = [
+  { path: 'mobile-records', element: <MobileRecordsPage /> },
+  { path: 'location-history', element: <LocationHistoryPage /> },
+  { path: 'devices', element: <DevicesPage /> },
+  { path: 'devices/:deviceId', element: <DeviceDetailPage /> },
+] satisfies RouteObject[]
