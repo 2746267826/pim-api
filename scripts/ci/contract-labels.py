@@ -72,6 +72,12 @@ def claim_files(pull):
             for name in (file["filename"], file.get("previous_filename", ""))]
 
 
+def can_publish_shared(repo, files, pull):
+    if repo != "pim-api" or "contract/shared.json" not in files:
+        return True
+    return pull["user"]["login"] == "2746267826"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
@@ -92,6 +98,8 @@ def main():
     if observed["head"]["sha"] != current["head"]["sha"] or observed["base"]["sha"] != current["base"]["sha"]:
         parser.error("The PR head changed while reading claims. Re-run the check")
     current = observed
+    if not can_publish_shared(name, files, current):
+        parser.error("The API/Web contract maintainer publishes changes to contract/shared.json")
     if not work_order(current):
         parser.error("Add exactly one WO-YYYYMMDD-NN work order to the title or body")
     missing = claims - labels(current)
