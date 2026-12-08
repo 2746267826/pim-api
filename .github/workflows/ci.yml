@@ -18,9 +18,7 @@ on:
         required: false
         default: true
         type: boolean
-      # 契约同步（#415）的补发开关：契约检测本身是自动的（master 上 contract/openapi.json
-      # 真的变了、且通过了 build-api 的硬校验，就通知 Android/Windows 两个客户端仓）。这个输入用于
-      # 「通知没发出去 / 客户端漏收 / 需要重新投递」时手动补发一次。
+      # Allows resending verified module changes to the client repositories.
       # 它是真接线的（被 contract-notify 消费并覆盖检测结果），不是死参数。
       force_contract_notify:
         description: 'Force a contract-updated dispatch to the client repos (manual re-notify; clients de-duplicate by bytes)'
@@ -84,9 +82,6 @@ jobs:
       version: ${{ steps.filter.outputs.version }}
       baseline_ok: ${{ steps.baseline.outputs.ok }}
       previous_tag: ${{ steps.rel.outputs.previous_tag }}
-      contract_changed: ${{ steps.contract.outputs.changed }}
-      contract_sha256: ${{ steps.contract.outputs.contract_sha256 }}
-      contract_bytes: ${{ steps.contract.outputs.contract_bytes }}
       contract_commit: ${{ steps.contract.outputs.contract_commit }}
       contract_modules: ${{ steps.contract.outputs.contract_modules }}
       contract_module_changed: ${{ steps.contract.outputs.contract_module_changed }}
@@ -141,7 +136,7 @@ jobs:
               - 'src/Directory.Build.props'
               # 契约是本仓对客户端的产出，且**只有 build-api 能证明它与代码同步**
               # （契约硬校验 `Verify client contract is up to date` 就在该 job 里）。
-              # 漏掉这一条就是工单 §9 的"假绿"：只改 contract/openapi.json 的 PR
+              # 漏掉这一条就是工单 §9 的"假绿"：只改 contract/modules/calendar.json 的 PR
               # 所有 flag 全不亮 → build-api 整条跳过 → CI 全绿但契约从未被校验。
               - 'contract/**'
               - 'scripts/ci/**'
@@ -212,22 +207,7 @@ jobs:
           fi
 
       # ---------------------------------------------------------------------
-      # 契约变化检测（工单 #415 §9.2）。
-      #
-      # 为什么**不**复用上面 paths-filter 的结果：filter 回答的是「相对 base 有哪些
-      # 文件被改动」，而通知要问的是「contract/openapi.json 的**字节**是否变了」。
-      # §9 的假绿根因就是变更检测漏掉 contract/**；把判定做成独立脚本后，它不再
-      # 依赖那份可能被改窄的过滤器（scripts/ci/detect-contract-change.sh + 行为测试）。
-      #
-      # 基线口径与上面的组件判定保持一致：优先「上一版 release tag」——
-      # concurrency 那段注释说明过，一个突发 push 会把还在排队的 run 挤掉，
-      # 相对"上一个 push"做 diff 会漏掉被挤掉那次里的契约变化；相对"上一版已发布
-      # 的东西"做 diff 则由存活下来的 run 兜住。基线不可用/被改写时按"可能变了"
-      # 处理（fail-open：宁可多发一次通知，客户端按字节去重不会开出空 PR）。
-      #
-      # 注意这跟 build-api 的 if 是同源的：contract/** 已在 api 过滤器里，
-      # 所以"判定为变了"的正常情形下 build-api 必然运行，契约先被硬校验过再通知。
-      # ---------------------------------------------------------------------
+      # Compare verified module documents to the previous release.
       - id: contract
         env:
           PREV_TAG: ${{ steps.rel.outputs.previous_tag }}
@@ -249,10 +229,9 @@ jobs:
           fi
           FORCE="${FORCE_NOTIFY:-false}"; FORCE="${FORCE:-false}"
           if [ "$FORCE" = "true" ]; then
-            echo "::notice::force_contract_notify=true → 跳过字节比较，直接按「已变化」处理并通知客户端仓"
+            echo '::notice::Resending verified module updates'
           fi
-          bash "$GITHUB_WORKSPACE/scripts/ci/detect-contract-change.sh" \
-            --base "$BASE" --head "$HEAD_SHA" --force "$FORCE"
+          echo "contract_commit=$HEAD_SHA" >> "$GITHUB_OUTPUT"
           module_result="$(python3 scripts/ci/module_changes.py --base "$BASE" --force "$FORCE")" || exit 1
           while IFS='=' read -r key value; do
             case "$key" in
@@ -319,10 +298,8 @@ jobs:
           bash scripts/ci/test-image-latest-guard.sh
           bash scripts/ci/test-validate-release-notes.sh
           # 契约变更检测与客户端通知（#415）：判定错了不会有别的信号，只会静默地不通知。
-          bash scripts/ci/test-detect-contract-change.sh
           python3 scripts/ci/test_openapi_modules.py
           python3 scripts/ci/test_contract_labels.py
-          bash scripts/ci/test-notify-contract-sync.sh
           # 漏掉 contract/** 会让「契约-only 的 PR 全绿但契约没被校验」。
           bash scripts/ci/test-contract-filter.sh
           # Q01 / e377：隔离验收工作流的上传出件必须硬门禁到凭据扫描成功之后，
@@ -347,7 +324,7 @@ jobs:
 
       - name: Self-test web release scripts
         run: |
-          bash web/scripts/ci/test-contract.sh
+          python3 scripts/ci/test_openapi_modules.py
           bash web/scripts/ci/test-write-web-version.sh
 
       - name: Lint
@@ -481,8 +458,7 @@ jobs:
     if: |
       always() &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      (needs.changes.outputs.contract_changed == 'true' ||
-       needs.changes.outputs.contract_module_changed == 'true')
+      needs.changes.outputs.contract_module_changed == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -498,30 +474,6 @@ jobs:
           # Web 已并入本仓，只需通知仍独立的原生客户端仓。
           owner: ${{ github.repository_owner }}
           repositories: pim-android,pim-windows
-
-      - name: Dispatch contract-updated to client repos
-        if: needs.changes.outputs.contract_changed == 'true'
-        env:
-          # token 只经环境变量传入：不进命令行参数、不落盘（脚本内 curl 用 --config /dev/stdin）。
-          CONTRACT_SYNC_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: |
-          set -euo pipefail
-          # --github-ref 必须传：契约的权威版本是 **master 上的文件**，脚本据此把非 master
-          # 的运行降级成 dry-run（绝不把一份可能永远不进 master 的契约推给客户端仓）。
-          # 这条规则在脚本里而不是 YAML 里，因为它需要能被离线行为测试覆盖。
-          FORCE="${{ github.event_name == 'workflow_dispatch' && inputs.force_contract_notify || 'false' }}"
-          bash scripts/ci/notify-contract-sync.sh \
-            --owner "${{ github.repository_owner }}" \
-            --build-api-result "${{ needs.build-api.result }}" \
-            --force "${FORCE:-false}" \
-            --repos "pim-android pim-windows" \
-            --contract-repo "${{ github.repository }}" \
-            --source-path contract/openapi.json \
-            --event-type contract-updated \
-            --contract-commit "${{ needs.changes.outputs.contract_commit }}" \
-            --contract-sha256 "${{ needs.changes.outputs.contract_sha256 }}" \
-            --contract-bytes "${{ needs.changes.outputs.contract_bytes }}" \
-            --github-ref "${{ github.ref }}"
 
       - name: Dispatch verified module changes
         if: always() && steps.app-token.outcome == 'success' && needs.build-api.result == 'success' && github.ref == 'refs/heads/master' && needs.changes.outputs.contract_module_changed == 'true'
@@ -560,7 +512,7 @@ jobs:
           echo "显示版本（VERSION 文件）：${{ needs.resolve-version.outputs.display_version }}；机器版本：${{ needs.resolve-version.outputs.version }}"
           echo "内嵌前端（同仓）：${{ needs.web-build.outputs.version }} / ${{ needs.web-build.outputs.git_sha }}"
           echo '受影响契约模块：${{ needs.changes.outputs.contract_modules }}'
-          echo "契约变化检测：changed=${{ needs.changes.outputs.contract_changed }}（sha256=${{ needs.changes.outputs.contract_sha256 }}，${{ needs.changes.outputs.contract_bytes }} 字节）；客户端通知 job：${{ needs.contract-notify.result }}"
+
           echo ""
           echo "> Artifacts: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           {
@@ -572,7 +524,7 @@ jobs:
             echo "| build-api | ${{ needs.build-api.result }} | api=${{ needs.changes.outputs.api }} |"
             echo "| build-docker | ${{ needs.build-docker.result }} | docker=${{ needs.changes.outputs.docker }} |"
             echo "| build-mcp | ${{ needs.build-mcp.result }} | mcp=${{ needs.changes.outputs.mcp }} |"
-            echo "| contract-notify | ${{ needs.contract-notify.result }} | contract_changed=${{ needs.changes.outputs.contract_changed }} |"
+            echo "| contract-notify | ${{ needs.contract-notify.result }} | contract_changed=${{ needs.changes.outputs.contract_module_changed }} |"
             echo ""
             echo "本次内嵌前端：\`${{ needs.web-build.outputs.version }}\` / \`${{ needs.web-build.outputs.git_sha }}\`"
           } >> "$GITHUB_STEP_SUMMARY"

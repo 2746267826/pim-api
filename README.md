@@ -84,7 +84,7 @@ Web 构建、契约类型检查、镜像内容检查、启动健康检查和实�
 删除了 `web_dist_ref`、`rebuild_image_only` 两个跨仓输入；重跑完整构建可使用 `force_all=true`。
 
 **同仓开发**：前端源码位置与内部结构不变，见 `web/README.md`。
-`contract/openapi.json` 是唯一契约；API 形状变更后，在同一 PR 导出契约并运行
+API 形状变更后，在同一 PR 从 Test Swagger 重新导出模块契约并运行
 `bash web/scripts/ci/update-contract.sh` 更新 Web 类型。Android/Windows 仍通过独立仓接收通知。
 
 **迁移与回滚**：原始 Web 提交 `8bef21245a28da85fb16846d6d8c3c5a18730449` 及其历史未改写，

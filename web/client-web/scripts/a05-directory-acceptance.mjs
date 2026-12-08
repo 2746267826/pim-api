@@ -294,8 +294,8 @@ function sourceIdentity() {
   return {
     head,
     dirty: status.length > 0,
-    contract: fileIdentity('contract/openapi.json'),
-    generatedTypes: fileIdentity('web/client-web/src/api/generated.ts'),
+    contract: fileIdentity('contract/modules/native-notes.json'),
+    generatedTypes: fileIdentity('web/client-web/src/api/generated/native-notes.ts'),
   }
 }
 

@@ -1,8 +1,6 @@
 *.sh text eol=lf
-contract/openapi.json -text
 contract/modules/*.json -text
 contract/shared.json -text
 contract/fallback.json -text
 contract/routing.json -text
 web/client-web/src/api/generated/*.ts -text
-web/client-web/src/api/generated.ts -text

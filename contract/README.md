@@ -22,7 +22,7 @@ bash web/scripts/ci/update-contract.sh
 
 `verify` 检查路径、方法、组件和文档元数据是否与 Test 实例一致。`bundle` 为生成器准备自包含输入，生成器使用普通的 `#/components/...` 引用。发布流程把完整聚合文档随 API 版本的 tag 作为 `openapi.json` 资产上传。
 
-迁移期间，旧的 `contract/openapi.json` 和通知字段继续供已部署的 Android、Windows 同步工作流使用。等两个客户端都启用模块锁和新的来源记录后，由收尾 PR 移除旧入口。
+Android 和 Windows 从锁定的 API commit 获取模块和共享定义。Release 资产 `openapi.json` 提供完整契约。
 
 ## Module claims
 
