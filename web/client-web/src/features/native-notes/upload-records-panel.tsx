@@ -41,13 +41,13 @@ interface UploadSourcesPageParam {
 }
 
 interface UploadSourcesPage extends NativeNoteUploadSources {
-  prefixKeys: string[]
-  reset: boolean
+  verifiedPrefix: NativeNoteUploadSource[]
   unstable?: boolean
 }
 
 interface UploadSourcesPrefix {
   firstPage: NativeNoteUploadSources
+  items: NativeNoteUploadSource[]
   total: number
   consistent: boolean
 }
@@ -117,8 +117,7 @@ export function UploadRecordsDialog({
           const firstPage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
           return {
             ...firstPage,
-            prefixKeys: firstPage.items.map(uploadSourceKey),
-            reset: true,
+            verifiedPrefix: firstPage.items,
           }
         }
 
@@ -131,11 +130,13 @@ export function UploadRecordsDialog({
 
         const page = await api.uploadSources(
           pageParam.offset, uploadSourcePageSize, true, signal)
-        const candidatePrefix = expectedPrefix.concat(page.items.map(uploadSourceKey))
-        const after = await readUploadSourcesPrefix(api, candidatePrefix, signal)
+        const candidateItems = before.items.concat(page.items)
+        const candidatePrefix = candidateItems.map(uploadSourceKey)
+        const after = await readUploadSourcesPrefix(
+          api, candidatePrefix, signal, candidateItems)
         if (page.items.length > 0 && page.offset === pageParam.offset &&
             before.total === page.total && page.total === after.total && after.consistent) {
-          return { ...page, prefixKeys: candidatePrefix, reset: false }
+          return { ...page, verifiedPrefix: after.items }
         }
         // 已展示前缀或新续页任一处漂移：丢弃续页，以最新首页重建已请求的深度。
         return await rebuildUploadSources(
@@ -154,7 +155,11 @@ export function UploadRecordsDialog({
       if (last.unstable) return undefined
       const loaded = last.offset + last.items.length
       return loaded < last.total
-        ? { offset: loaded, prefixKeys: last.prefixKeys, targetCount: loaded + uploadSourcePageSize }
+        ? {
+          offset: loaded,
+          prefixKeys: last.verifiedPrefix.map(uploadSourceKey),
+          targetCount: loaded + uploadSourcePageSize,
+        }
         : undefined
     },
     enabled: !scoped,
@@ -188,9 +193,8 @@ export function UploadRecordsDialog({
         noteUploadRecord(upload, target.noteTitle, noteId ?? ''))
     }
     const pages = accountSources.data?.pages ?? []
-    const lastReset = pages.map((page) => page.reset).lastIndexOf(true)
-    const snapshotPages = lastReset >= 0 ? pages.slice(lastReset) : pages
-    return dedupeUploadSources(snapshotPages.flatMap((page) => page.items))
+    const latestPrefix = pages.at(-1)?.verifiedPrefix ?? pages.flatMap((page) => page.items)
+    return dedupeUploadSources(latestPrefix)
       .map(sourceUploadRecord)
   }, [accountSources.data, noteId, noteVersions.data, scoped, target.noteTitle])
 
@@ -353,6 +357,10 @@ function uploadSourceKey(source: NativeNoteUploadSource) {
   return `${source.noteId}/${source.versionId}`
 }
 
+function sameUploadSourceState(left: NativeNoteUploadSource, right: NativeNoteUploadSource | undefined) {
+  return right != null && left.phase === right.phase && left.isCurrent === right.isCurrent
+}
+
 function dedupeUploadSources(items: NativeNoteUploadSource[]) {
   const seen = new Set<string>()
   return items.filter((item) => {
@@ -367,10 +375,12 @@ async function readUploadSourcesPrefix(
   api: NativeNotesClient,
   expectedKeys: string[],
   signal: AbortSignal,
+  expectedItems?: NativeNoteUploadSource[],
 ): Promise<UploadSourcesPrefix> {
   let firstPage: NativeNoteUploadSources | null = null
   let total: number | null = null
   let consistent = true
+  const items: NativeNoteUploadSource[] = []
   for (let offset = 0; offset < expectedKeys.length; offset += uploadSourcePageSize) {
     const page = await api.uploadSources(offset, uploadSourcePageSize, true, signal)
     if (offset === 0) firstPage = page
@@ -384,12 +394,19 @@ async function readUploadSourcesPrefix(
         actual.some((key, index) => key !== expected[index])) {
       consistent = false
     }
+    const expectedPageItems = expectedItems?.slice(offset, offset + uploadSourcePageSize)
+    if (expectedPageItems && (page.items.length !== expectedPageItems.length ||
+        page.items.some((item, index) => !sameUploadSourceState(item, expectedPageItems[index])))) {
+      consistent = false
+    }
+    items.push(...page.items)
   }
   if (!firstPage) {
     firstPage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
     total = firstPage.total
+    items.push(...firstPage.items)
   }
-  return { firstPage, total: total ?? firstPage.total, consistent }
+  return { firstPage, items, total: total ?? firstPage.total, consistent }
 }
 
 async function rebuildUploadSources(
@@ -408,7 +425,7 @@ async function rebuildUploadSources(
       const page = await api.uploadSources(offset, uploadSourcePageSize, true, signal)
       const candidate = dedupeUploadSources(items.concat(page.items))
       const check = await readUploadSourcesPrefix(
-        api, candidate.map(uploadSourceKey), signal)
+        api, candidate.map(uploadSourceKey), signal, candidate)
       if (candidate.length !== items.length + page.items.length ||
           page.items.length === 0 || page.total !== total ||
           page.total !== check.total || page.offset !== offset || !check.consistent) {
@@ -416,7 +433,7 @@ async function rebuildUploadSources(
         consistent = false
         break
       }
-      items = candidate
+      items = check.items
       total = check.total
       basePage = check.firstPage
     }
@@ -425,8 +442,7 @@ async function rebuildUploadSources(
         total,
         offset: 0,
         items,
-        prefixKeys: items.map(uploadSourceKey),
-        reset: true,
+        verifiedPrefix: items,
       }
     }
   }
@@ -435,8 +451,7 @@ async function rebuildUploadSources(
     total: basePage.total,
     offset: 0,
     items: dedupeUploadSources(basePage.items),
-    prefixKeys: dedupeUploadSources(basePage.items).map(uploadSourceKey),
-    reset: true,
+    verifiedPrefix: dedupeUploadSources(basePage.items),
     unstable: true,
   }
 }

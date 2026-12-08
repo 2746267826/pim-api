@@ -689,6 +689,68 @@ describe('NativeNotesPage', () => {
       5, 50, 50, true, expect.any(AbortSignal))
   })
 
+  it('updates displayed phase and current state after a successful continuation with stable keys', async () => {
+    const versionIdFor = (index: number) =>
+      `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`
+    const initialSources = Array.from({ length: 52 }, (_, index) => {
+      const number = index + 1
+      return accountUploadSource({
+        versionId: versionIdFor(number),
+        title: `续页迁移 V${number}`,
+        phase: number === 1 ? 'Uploading' : 'Uploaded',
+        isCurrent: number === 51,
+      })
+    })
+    let currentSources = initialSources
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => ({
+      total: currentSources.length,
+      offset,
+      items: currentSources.slice(offset, offset + 50),
+    }))
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    const firstVersionId = versionIdFor(1)
+    const previousCurrentVersionId = versionIdFor(51)
+    const firstVersion = list.querySelector(
+      `[data-upload-record="${noteId}/${firstVersionId}"]`,
+    ) as HTMLElement
+    expect(within(firstVersion).getByText('未完成上传')).toBeTruthy()
+    expect(within(firstVersion).getByText('上传中')).toBeTruthy()
+
+    currentSources = initialSources.map((source, index) => index === 0
+      ? { ...source, phase: 'Uploaded', isCurrent: true }
+      : index === 50 ? { ...source, isCurrent: false } : source)
+    expect(currentSources.map((source) => `${source.noteId}/${source.versionId}`)).toEqual(
+      initialSources.map((source) => `${source.noteId}/${source.versionId}`),
+    )
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await within(list).findByText('续页迁移 V52')).toBeTruthy()
+    expect(within(list).getAllByRole('listitem')).toHaveLength(52)
+    const updatedFirstVersion = list.querySelector(
+      `[data-upload-record="${noteId}/${firstVersionId}"]`,
+    ) as HTMLElement
+    const previousCurrentVersion = list.querySelector(
+      `[data-upload-record="${noteId}/${previousCurrentVersionId}"]`,
+    ) as HTMLElement
+    expect(within(updatedFirstVersion).getByText('当前版')).toBeTruthy()
+    expect(within(updatedFirstVersion).getByText('已提交')).toBeTruthy()
+    expect(within(updatedFirstVersion).queryByText('未完成上传')).toBeNull()
+    expect(within(updatedFirstVersion).queryByText('上传中')).toBeNull()
+    expect(within(previousCurrentVersion).getByText('历史版')).toBeTruthy()
+    expect(within(previousCurrentVersion).getByText('已提交')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+    expect(within(list).getAllByRole('listitem').map((item) => item.getAttribute('data-upload-record')))
+      .toEqual(currentSources.map((source) => `${source.noteId}/${source.versionId}`))
+    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
+      .toEqual([0, 0, 50, 0, 50])
+  })
+
   it('rebuilds a consistent account upload snapshot when records change between pages', async () => {
     const versionIdFor = (index: number) =>
       `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`
