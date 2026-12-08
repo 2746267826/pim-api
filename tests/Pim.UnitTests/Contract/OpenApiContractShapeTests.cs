@@ -62,15 +62,22 @@ public sealed class OpenApiContractShapeTests
     public void SwaggerOperationSetMatchesExportedContract()
     {
         var contract = new DirectoryInfo(AppContext.BaseDirectory);
-        while (contract is not null && !File.Exists(Path.Combine(contract.FullName, "contract", "openapi.json")))
+        while (contract is not null && !File.Exists(Path.Combine(contract.FullName, "Pim.sln")))
             contract = contract.Parent;
         Assert.NotNull(contract);
-        using var snapshot = System.Text.Json.JsonDocument.Parse(
-            File.ReadAllText(Path.Combine(contract!.FullName, "contract", "openapi.json")));
+        var directory = Path.Combine(contract!.FullName, "contract");
+        var moduleFiles = Path.Combine(directory, "modules");
+        var files = Directory.Exists(moduleFiles)
+            ? Directory.EnumerateFiles(moduleFiles, "*.json").Append(Path.Combine(directory, "fallback.json"))
+            : new[] { Path.Combine(directory, "openapi.json") };
         var methods = Enum.GetNames<OperationType>().Select(method => method.ToLowerInvariant()).ToHashSet();
-        var expected = snapshot.RootElement.GetProperty("paths").EnumerateObject()
-            .SelectMany(path => path.Value.EnumerateObject().Where(op => methods.Contains(op.Name))
-                .Select(op => $"{op.Name.ToUpperInvariant()} {path.Name}"));
+        var expected = files.SelectMany(file =>
+        {
+            using var snapshot = System.Text.Json.JsonDocument.Parse(File.ReadAllText(file));
+            return snapshot.RootElement.GetProperty("paths").EnumerateObject()
+                .SelectMany(path => path.Value.EnumerateObject().Where(op => methods.Contains(op.Name))
+                    .Select(op => $"{op.Name.ToUpperInvariant()} {path.Name}")).ToArray();
+        });
         var actual = Document.Paths.SelectMany(path => path.Value.Operations.Keys
             .Select(method => $"{method.ToString().ToUpperInvariant()} {path.Key}"));
         Assert.Equal(expected.Order(StringComparer.Ordinal), actual.Order(StringComparer.Ordinal));
