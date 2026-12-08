@@ -59,3 +59,5 @@ __pycache__/
 
 ## Local E2E harness (graph stub / mitm certs / scratch probes)
 tmp-probe/
+
+.dev-worktree/

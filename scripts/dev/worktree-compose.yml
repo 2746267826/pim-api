@@ -1,0 +1,41 @@
+services:
+  api:
+    build:
+      context: "${PIM_WORKTREE_ROOT:?run worktree-compose.ps1}"
+      dockerfile: src/Pim.Api/Dockerfile
+    ports:
+      - "127.0.0.1:${PIM_WORKTREE_PORT:?set the worktree port}:5000"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Test
+      ASPNETCORE_URLS: http://+:5000
+      ConnectionStrings__DefaultConnection: "Host=postgres;Database=${PIM_WORKTREE_DATABASE:?set the worktree database};Username=pim_test;Password=local-worktree-test"
+      PIM_OPS_RO_CONNECTION: "Host=postgres;Database=${PIM_WORKTREE_DATABASE};Username=pim_test;Password=local-worktree-test"
+      DataProtection__KeysPath: /data/data-protection
+      PIM_REQUIRE_HTTPS: "false"
+      PIM_ALLOW_LOOPBACK_CLEARTEXT: "true"
+      Kopia__RepositoryPath: /data/kopia-repo
+      Kopia__Password: local-worktree-test
+    volumes:
+      - api_data:/data
+      - "${PIM_WORKTREE_KEYS}:/data/worktree-keys"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: "${PIM_WORKTREE_DATABASE}"
+      POSTGRES_USER: pim_test
+      POSTGRES_PASSWORD: local-worktree-test
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pim_test -d ${PIM_WORKTREE_DATABASE}"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  api_data:
+  pg_data:
