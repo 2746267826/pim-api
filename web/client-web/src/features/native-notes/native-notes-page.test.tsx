@@ -751,6 +751,137 @@ describe('NativeNotesPage', () => {
       .toEqual([0, 0, 50, 0, 50])
   })
 
+  it('re-reads an already displayed prefix that contains multiple current versions for one note', async () => {
+    const firstVersion = accountUploadSource({
+      versionId: '00000000-0000-4000-8000-000000000001',
+      title: '前缀当前 A',
+      phase: 'Uploaded',
+      isCurrent: true,
+    })
+    const secondVersion = accountUploadSource({
+      versionId: '00000000-0000-4000-8000-000000000002',
+      title: '前缀当前 B',
+      phase: 'Uploaded',
+      isCurrent: true,
+    })
+    nativeApi.uploadSources
+      .mockResolvedValueOnce({ total: 2, offset: 0, items: [firstVersion, secondVersion] })
+      .mockResolvedValueOnce({
+        total: 2,
+        offset: 0,
+        items: [
+          { ...firstVersion, isCurrent: false },
+          { ...secondVersion, isCurrent: true },
+        ],
+      })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    const firstRow = list.querySelector(`[data-upload-record="${noteId}/${firstVersion.versionId}"]`) as HTMLElement
+    const secondRow = list.querySelector(`[data-upload-record="${noteId}/${secondVersion.versionId}"]`) as HTMLElement
+    expect(within(firstRow).getByText('历史版')).toBeTruthy()
+    expect(within(secondRow).getByText('当前版')).toBeTruthy()
+    expect(within(list).getAllByText('当前版')).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '重新读取上传记录' })).toBeNull()
+    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0])).toEqual([0, 0])
+  })
+
+  it('rebuilds interleaved cross-page current states and preserves continuation and end-of-list controls', async () => {
+    const versionIdFor = (index: number) =>
+      `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`
+    const initialSources = Array.from({ length: 102 }, (_, index) => accountUploadSource({
+      versionId: versionIdFor(index + 1),
+      title: `交错上传 V${index + 1}`,
+      phase: 'Uploaded',
+    }))
+    const currentByCall = [0, 0, 50, 0, 50, 50, 50, 50, 50, 50, 50]
+    let callCount = 0
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => {
+      const currentIndex = currentByCall[callCount] ?? 50
+      callCount += 1
+      const currentSources = initialSources.map((source, index) => ({
+        ...source,
+        isCurrent: index === currentIndex,
+      }))
+      return {
+        total: currentSources.length,
+        offset,
+        items: currentSources.slice(offset, offset + 50),
+      }
+    })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    expect(screen.getByRole('button', { name: '加载更多上传记录' })).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await within(list).findByText('交错上传 V100')).toBeTruthy()
+    expect(within(list).getAllByRole('listitem')).toHaveLength(100)
+    expect(within(list).getAllByText('当前版')).toHaveLength(1)
+    const firstVersion = list.querySelector(`[data-upload-record="${noteId}/${versionIdFor(1)}"]`) as HTMLElement
+    const secondPageCurrent = list.querySelector(`[data-upload-record="${noteId}/${versionIdFor(51)}"]`) as HTMLElement
+    expect(within(firstVersion).getByText('历史版')).toBeTruthy()
+    expect(within(secondPageCurrent).getByText('当前版')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '加载更多上传记录' })).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await within(list).findByText('交错上传 V102')).toBeTruthy()
+    expect(within(list).getAllByRole('listitem')).toHaveLength(102)
+    expect(within(list).getAllByText('当前版')).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '重新读取上传记录' })).toBeNull()
+    const offsets = nativeApi.uploadSources.mock.calls.map((call) => call[0])
+    expect(offsets.slice(0, 5)).toEqual([0, 0, 50, 0, 50])
+    expect(offsets.filter((offset) => offset === 0)).toHaveLength(6)
+    expect(offsets.filter((offset) => offset === 50).length).toBeGreaterThanOrEqual(6)
+    expect(offsets).toContain(100)
+  })
+
+  it('hides unconfirmed duplicate current markers and offers a full reread when interleaving never settles', async () => {
+    const sources = Array.from({ length: 52 }, (_, index) => accountUploadSource({
+      versionId: `00000000-0000-4000-8000-${(index + 1).toString(16).padStart(12, '0')}`,
+      title: `未收敛上传 V${index + 1}`,
+      phase: 'Uploaded',
+    }))
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => {
+      const currentIndex = offset === 0 ? 0 : 50
+      const currentSources = sources.map((source, index) => ({
+        ...source,
+        isCurrent: index === currentIndex,
+      }))
+      return {
+        total: currentSources.length,
+        offset,
+        items: currentSources.slice(offset, offset + 50),
+      }
+    })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getByText('未收敛上传 V1')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await screen.findByText('上传记录分页尚未稳定')).toBeTruthy()
+    expect(within(list).getByText('未收敛上传 V1')).toBeTruthy()
+    expect(within(list).getByText('当前状态待核对')).toBeTruthy()
+    expect(within(list).queryByText('当前版')).toBeNull()
+    expect(within(list).queryByText('历史版')).toBeNull()
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    expect(screen.getByRole('button', { name: '重新读取上传记录' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+  })
+
   it('rebuilds a consistent account upload snapshot when records change between pages', async () => {
     const versionIdFor = (index: number) =>
       `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`

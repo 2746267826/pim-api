@@ -27,12 +27,14 @@ interface UploadRecordRow {
   createdAt: string
   expiresAt: string | null
   isCurrent: boolean
+  currentUnconfirmed: boolean
   phase: string
   fileCount: number | null
   recordings: number | null
 }
 
 const uploadSourcePageSize = 50
+const uploadSourceSnapshotAttempts = 2
 
 interface UploadSourcesPageParam {
   offset: number
@@ -42,6 +44,7 @@ interface UploadSourcesPageParam {
 
 interface UploadSourcesPage extends NativeNoteUploadSources {
   verifiedPrefix: NativeNoteUploadSource[]
+  unconfirmedCurrentKeys?: string[]
   unstable?: boolean
 }
 
@@ -50,6 +53,7 @@ interface UploadSourcesPrefix {
   items: NativeNoteUploadSource[]
   total: number
   consistent: boolean
+  currentConflictNoteIds: string[]
 }
 
 interface CapturedFailure {
@@ -114,18 +118,15 @@ export function UploadRecordsDialog({
     queryFn: async ({ pageParam, signal }) => {
       try {
         if (pageParam.offset === 0) {
-          const firstPage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
-          return {
-            ...firstPage,
-            verifiedPrefix: firstPage.items,
-          }
+          return await readUploadSourcesFirstPage(api, signal)
         }
 
         const expectedPrefix = pageParam.prefixKeys ?? []
         const before = await readUploadSourcesPrefix(api, expectedPrefix, signal)
         if (!before.consistent) {
           return await rebuildUploadSources(
-            api, before.firstPage, pageParam.targetCount, signal)
+            api, before.firstPage, pageParam.targetCount, signal,
+            before.currentConflictNoteIds)
         }
 
         const page = await api.uploadSources(
@@ -140,7 +141,8 @@ export function UploadRecordsDialog({
         }
         // 已展示前缀或新续页任一处漂移：丢弃续页，以最新首页重建已请求的深度。
         return await rebuildUploadSources(
-          api, after.firstPage, pageParam.targetCount, signal)
+          api, after.firstPage, pageParam.targetCount, signal,
+          after.currentConflictNoteIds)
       } catch (failure) {
         captureFirstFailure(failure, accountQueryKey)
         throw failure
@@ -194,8 +196,10 @@ export function UploadRecordsDialog({
     }
     const pages = accountSources.data?.pages ?? []
     const latestPrefix = pages.at(-1)?.verifiedPrefix ?? pages.flatMap((page) => page.items)
+    const unconfirmedCurrentKeys = new Set(pages.at(-1)?.unconfirmedCurrentKeys ?? [])
     return dedupeUploadSources(latestPrefix)
-      .map(sourceUploadRecord)
+      .map((source) => sourceUploadRecord(
+        source, unconfirmedCurrentKeys.has(uploadSourceKey(source))))
   }, [accountSources.data, noteId, noteVersions.data, scoped, target.noteTitle])
 
   const loading = scoped ? noteVersions.isPending : accountSources.isPending
@@ -290,7 +294,12 @@ export function UploadRecordsDialog({
                 </ol>}
 
               {!scoped && unstableSources && <InlineAlert tone="warn" title="上传记录分页尚未稳定">
-                <p>读取过程中上传记录持续变化，暂时无法确认完整一致的分页快照；当前只显示最新首页的一致前缀。</p>
+                <p>
+                  读取过程中上传记录持续变化，暂时无法确认完整一致的分页快照；当前只显示最新首页的一致前缀。
+                  {accountSources.data?.pages.at(-1)?.unconfirmedCurrentKeys?.length
+                    ? '已隐藏同一篇笔记的冲突当前版标记，请重新读取确认。'
+                    : ''}
+                </p>
                 <Button className="mt-2" size="sm" loading={fetching} disabled={fetching} onClick={retry}>
                   <RefreshCw className="size-4" aria-hidden />重新读取上传记录
                 </Button>
@@ -371,6 +380,62 @@ function dedupeUploadSources(items: NativeNoteUploadSource[]) {
   })
 }
 
+function currentConflictNoteIds(items: NativeNoteUploadSource[]) {
+  const currentKeysByNoteId = new Map<string, Set<string>>()
+  for (const item of items) {
+    if (!item.isCurrent) continue
+    const keys = currentKeysByNoteId.get(item.noteId) ?? new Set<string>()
+    keys.add(uploadSourceKey(item))
+    currentKeysByNoteId.set(item.noteId, keys)
+  }
+  return new Set([...currentKeysByNoteId]
+    .filter(([, keys]) => keys.size > 1)
+    .map(([id]) => id))
+}
+
+function suppressUnconfirmedCurrentMarkers(
+  items: NativeNoteUploadSource[],
+  noteIdsToSuppress: Iterable<string>,
+) {
+  const suppressedNoteIds = new Set(noteIdsToSuppress)
+  const unconfirmedCurrentKeys = items
+    .filter((item) => item.isCurrent && suppressedNoteIds.has(item.noteId))
+    .map(uploadSourceKey)
+  return {
+    items: items.map((item) => item.isCurrent && suppressedNoteIds.has(item.noteId)
+      ? { ...item, isCurrent: false }
+      : item),
+    unconfirmedCurrentKeys,
+  }
+}
+
+async function readUploadSourcesFirstPage(
+  api: NativeNotesClient,
+  signal: AbortSignal,
+): Promise<UploadSourcesPage> {
+  let firstPage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
+  const conflictNoteIds = new Set<string>()
+  for (let attempt = 0; attempt < uploadSourceSnapshotAttempts; attempt += 1) {
+    const conflictingIds = currentConflictNoteIds(firstPage.items)
+    if (conflictingIds.size === 0) {
+      return { ...firstPage, verifiedPrefix: firstPage.items }
+    }
+    conflictingIds.forEach((id) => conflictNoteIds.add(id))
+    if (attempt + 1 < uploadSourceSnapshotAttempts) {
+      firstPage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
+    }
+  }
+
+  const safePrefix = suppressUnconfirmedCurrentMarkers(firstPage.items, conflictNoteIds)
+  return {
+    ...firstPage,
+    items: safePrefix.items,
+    verifiedPrefix: safePrefix.items,
+    unconfirmedCurrentKeys: safePrefix.unconfirmedCurrentKeys,
+    unstable: true,
+  }
+}
+
 async function readUploadSourcesPrefix(
   api: NativeNotesClient,
   expectedKeys: string[],
@@ -406,7 +471,15 @@ async function readUploadSourcesPrefix(
     total = firstPage.total
     items.push(...firstPage.items)
   }
-  return { firstPage, items, total: total ?? firstPage.total, consistent }
+  const currentConflicts = currentConflictNoteIds(items)
+  if (currentConflicts.size > 0) consistent = false
+  return {
+    firstPage,
+    items,
+    total: total ?? firstPage.total,
+    consistent,
+    currentConflictNoteIds: [...currentConflicts],
+  }
 }
 
 async function rebuildUploadSources(
@@ -414,18 +487,30 @@ async function rebuildUploadSources(
   firstPage: NativeNoteUploadSources,
   targetCount: number,
   signal: AbortSignal,
+  knownConflictNoteIds: Iterable<string> = [],
 ): Promise<UploadSourcesPage> {
   let basePage = firstPage
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const conflictedNoteIds = new Set(knownConflictNoteIds)
+  for (let attempt = 0; attempt < uploadSourceSnapshotAttempts; attempt += 1) {
     let items = dedupeUploadSources(basePage.items)
     let total = basePage.total
     let consistent = true
+    const baseConflicts = currentConflictNoteIds(items)
+    baseConflicts.forEach((id) => conflictedNoteIds.add(id))
+    if (baseConflicts.size > 0) {
+      consistent = false
+      if (attempt + 1 < uploadSourceSnapshotAttempts) {
+        basePage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
+      }
+      continue
+    }
     while (items.length < targetCount && items.length < total) {
       const offset = items.length
       const page = await api.uploadSources(offset, uploadSourcePageSize, true, signal)
       const candidate = dedupeUploadSources(items.concat(page.items))
       const check = await readUploadSourcesPrefix(
         api, candidate.map(uploadSourceKey), signal, candidate)
+      check.currentConflictNoteIds.forEach((id) => conflictedNoteIds.add(id))
       if (candidate.length !== items.length + page.items.length ||
           page.items.length === 0 || page.total !== total ||
           page.total !== check.total || page.offset !== offset || !check.consistent) {
@@ -447,11 +532,14 @@ async function rebuildUploadSources(
     }
   }
   // 有限次重读后仍无法确认一致快照：只保留最新首页前缀，并给用户明确的重试入口。
+  const safePrefix = suppressUnconfirmedCurrentMarkers(
+    dedupeUploadSources(basePage.items), conflictedNoteIds)
   return {
     total: basePage.total,
     offset: 0,
-    items: dedupeUploadSources(basePage.items),
-    verifiedPrefix: dedupeUploadSources(basePage.items),
+    items: safePrefix.items,
+    verifiedPrefix: safePrefix.items,
+    unconfirmedCurrentKeys: safePrefix.unconfirmedCurrentKeys,
     unstable: true,
   }
 }
@@ -465,13 +553,17 @@ function noteUploadRecord(upload: NoteMaterialUpload, title: string, noteId: str
     createdAt: upload.createdAt,
     expiresAt: upload.expiresAt ?? null,
     isCurrent: upload.isCurrent,
+    currentUnconfirmed: false,
     phase: upload.phase,
     fileCount: upload.files.length,
     recordings: null,
   }
 }
 
-function sourceUploadRecord(source: NativeNoteUploadSource): UploadRecordRow {
+function sourceUploadRecord(
+  source: NativeNoteUploadSource,
+  currentUnconfirmed = false,
+): UploadRecordRow {
   return {
     key: `${source.noteId}/${source.versionId}`,
     noteId: source.noteId,
@@ -480,6 +572,7 @@ function sourceUploadRecord(source: NativeNoteUploadSource): UploadRecordRow {
     createdAt: source.createdAt,
     expiresAt: null,
     isCurrent: source.isCurrent,
+    currentUnconfirmed,
     phase: source.phase,
     fileCount: null,
     recordings: source.recordings,
@@ -493,6 +586,15 @@ function uploadStatus(row: UploadRecordRow): {
   phaseTone: Tone
   detail: string
 } {
+  if (row.currentUnconfirmed && row.phase === 'Uploaded') {
+    return {
+      kindLabel: '当前状态待核对',
+      kindTone: 'warn',
+      phaseLabel: '已提交',
+      phaseTone: 'warn',
+      detail: '同一篇笔记的多个版本曾同时标记为当前版；已隐藏当前标记，请重新读取确认。',
+    }
+  }
   if (row.phase === 'Uploading') {
     return {
       kindLabel: '未完成上传',
