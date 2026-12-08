@@ -67,8 +67,10 @@ class Compatibility:
             elif code not in before:
                 self.problem(label, f"added success response {code}")
             else:
-                self.content(f"{label} response {code}", before[code], after[code], "response")
-                if before[code].get("headers", {}) != after[code].get("headers", {}):
+                former = self.resolve(self.baseline, before[code])
+                latter = self.resolve(self.current, after[code])
+                self.content(f"{label} response {code}", former, latter, "response")
+                if former.get("headers", {}) != latter.get("headers", {}):
                     self.problem(label, f"success response header contract changed for {code}")
 
     def problem(self, label, detail):
@@ -113,8 +115,16 @@ class Compatibility:
             self.visited.add(identity)
         old = self.resolve(self.baseline, old)
         new = self.resolve(self.current, new)
+        for combinator in ("allOf", "anyOf", "oneOf"):
+            previous = old.get(combinator, [])
+            current = new.get(combinator, [])
+            if len(previous) != len(current):
+                self.problem(label, f"schema alternatives changed: {combinator}")
+            for index, (former, latter) in enumerate(zip(previous, current)):
+                self.schema(f"{label}/{combinator}/{index}", former, latter, direction)
         compared = {"description", "example", "examples", "title", "deprecated", "externalDocs",
-                    "properties", "items", "required", "enum", "nullable", "additionalProperties"}
+                    "properties", "items", "required", "enum", "nullable", "additionalProperties",
+                    "allOf", "anyOf", "oneOf"}
         keys = (old.keys() | new.keys()) - compared
         for key in sorted(keys):
             if old.get(key) != new.get(key):
@@ -168,6 +178,10 @@ def main():
     for client in policy["clients"]:
         before = read_source(client, "contract/openapi.json", args.fixture_root)
         operations = read_source(client, "scripts/contract/client-operations.json", args.fixture_root)["operations"]
+        existing = {(entry["method"], entry["path"]) for entry in operations}
+        direct_paths = ["/health", "/api/version"] if client["repo"] == "pim-android" else ["/health"]
+        operations.extend({"method": "GET", "path": path} for path in direct_paths
+                          if ("GET", path) not in existing)
         check = Compatibility(before, current, client["acceptsUnknownResponseFields"])
         for entry in operations:
             check.compare(entry)
