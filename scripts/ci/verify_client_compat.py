@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -157,6 +158,8 @@ def main():
     parser.add_argument("--policy", type=Path, default=Path("contract/compatibility-clients.json"))
     parser.add_argument("--fixture-root", type=Path)
     args = parser.parse_args()
+    if args.fixture_root and (os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")):
+        parser.error("Local compatibility fixtures are only available outside CI")
     current = load(args.current)
     policy = load(args.policy)
     if policy.get("schemaVersion") != 1 or not policy.get("clients"):
