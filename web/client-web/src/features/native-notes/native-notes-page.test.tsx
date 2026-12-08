@@ -6,9 +6,10 @@ import { createMemoryRouter, RouterProvider, useLocation, useNavigate } from 're
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { navGroupsForRole } from '@/app/nav'
 import { ApiError } from '@/api/client'
+import { queryRetry } from '@/app/query-retry'
 import { setApiBase } from '@/lib/apiBase'
 import { NativeNotesPage } from './native-notes-page'
-import type { NativeNoteSummary } from './api'
+import type { NativeNoteSummary, NativeNoteUploadSource } from './api'
 import { buildMaterialBundle, sha256Hex, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
 import { exportAndroidNotePackage } from './material-package'
 import { readLocalNoteCache } from '@/features/search/local-note-search'
@@ -29,6 +30,7 @@ const nativeApi = vi.hoisted(() => ({
   asrTask: vi.fn(),
   asrSegments: vi.fn(),
   versions: vi.fn(),
+  uploadSources: vi.fn(),
   version: vi.fn(),
   begin: vi.fn(),
   clone: vi.fn(),
@@ -209,6 +211,41 @@ const historyMaterial: NoteMaterialVersion = {
   },
 }
 
+function accountUploadSource({
+  versionId: sourceVersionId,
+  title,
+  phase,
+  isCurrent = false,
+  hasConflict = false,
+  recordings = 0,
+  totalSamples = 0,
+  noteId: sourceNoteId = noteId,
+  createdAt = '2026-11-01T10:00:00Z',
+}: {
+  versionId: string
+  title: string
+  phase: string
+  isCurrent?: boolean
+  hasConflict?: boolean
+  recordings?: number
+  totalSamples?: number
+  noteId?: string
+  createdAt?: string
+}): NativeNoteUploadSource {
+  return {
+    noteId: sourceNoteId,
+    versionId: sourceVersionId,
+    title,
+    createdAt,
+    isCurrent,
+    hasConflict,
+    recordings,
+    totalSamples,
+    sampleRate: 16_000,
+    phase,
+  }
+}
+
 const photoBlockId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 const inkBlockId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
 const photoAssetId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
@@ -305,10 +342,13 @@ function SearchPage() {
   return <p>搜索页 {location.pathname}{location.search}</p>
 }
 
-function page(initialEntry = '/native-notes') {
+function page(
+  initialEntry = '/native-notes',
+  retry: false | number | ((failureCount: number, error: unknown) => boolean) = false,
+) {
   client = new QueryClient({
     defaultOptions: {
-      queries: { retry: false, gcTime: 0 },
+      queries: { retry, retryDelay: 0, gcTime: 0 },
       mutations: { retry: false },
     },
   })
@@ -396,6 +436,7 @@ beforeEach(() => {
   nativeApi.asrTask.mockRejectedValue(new Error('合成测试未配置转写任务'))
   nativeApi.asrSegments.mockResolvedValue({ total: 0, offset: 0, items: [] })
   nativeApi.versions.mockResolvedValue([material.upload])
+  nativeApi.uploadSources.mockResolvedValue({ total: 0, offset: 0, items: [] })
   nativeApi.version.mockImplementation(async (id: string) =>
     id === conflictVersionId ? conflictMaterial : id === historyVersionId ? historyMaterial : material)
   nativeApi.begin.mockImplementation(async (body: {
@@ -490,6 +531,11 @@ async function consentToStorage() {
   await userEvent.click(screen.getByLabelText('确认保存到当前服务器'))
 }
 
+async function openUploadRecords() {
+  await userEvent.click(screen.getByRole('button', { name: '更多' }))
+  await userEvent.click(await screen.findByRole('menuitem', { name: '上传记录' }))
+}
+
 describe('NativeNotesPage', () => {
   it('keeps notes as the sole collection entry and hides admin governance from ordinary users', () => {
     const collection = navGroupsForRole('user').find((group) => group.label === '收集')
@@ -517,6 +563,1022 @@ describe('NativeNotesPage', () => {
     expect(screen.getByText(/仅用于可选的 Android 文件交换或备份恢复/)).toBeTruthy()
     expect(screen.getByRole('button', { name: '选择笔记包' })).toBeTruthy()
     expect(screen.getByText(/不会自动合并、覆盖或删除旧记录/)).toBeTruthy()
+  })
+
+  it('keeps full upload records out of the default note list and opens them from More', async () => {
+    page()
+
+    expect(await screen.findByText('课堂笔记')).toBeTruthy()
+    expect(screen.queryByRole('heading', { name: '上传记录' })).toBeNull()
+    expect(nativeApi.uploadSources).not.toHaveBeenCalled()
+    expect(screen.queryByText('已提交')).toBeNull()
+
+    await openUploadRecords()
+
+    expect(await screen.findByRole('heading', { name: '上传记录' })).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledWith(0, 50, true, expect.any(AbortSignal))
+  })
+
+  it('shows mixed uploading, uploaded, and conflict phases for the current account and server binding', async () => {
+    const uploadingVersionId = '88888888-8888-4888-8888-888888888888'
+    nativeApi.uploadSources.mockResolvedValue({
+      total: 3,
+      offset: 0,
+      items: [
+        accountUploadSource({
+          versionId: uploadingVersionId,
+          title: '进行中的上传',
+          phase: 'Uploading',
+          recordings: 1,
+          totalSamples: 16_000,
+        }),
+        accountUploadSource({
+          versionId,
+          title: '课堂笔记',
+          phase: 'Uploaded',
+          isCurrent: true,
+          recordings: 1,
+          totalSamples: 16_000,
+        }),
+        accountUploadSource({
+          versionId: conflictVersionId,
+          title: '冲突上传',
+          phase: 'Conflict',
+        }),
+      ],
+    })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    const records = within(list).getAllByRole('listitem')
+    expect(records).toHaveLength(3)
+    const uploading = list.querySelector(`[data-upload-record="${noteId}/${uploadingVersionId}"]`) as HTMLElement
+    const uploaded = list.querySelector(`[data-upload-record="${noteId}/${versionId}"]`) as HTMLElement
+    const conflict = list.querySelector(`[data-upload-record="${noteId}/${conflictVersionId}"]`) as HTMLElement
+    expect(within(uploading).getByText('未完成上传')).toBeTruthy()
+    expect(within(uploading).getByText('上传中')).toBeTruthy()
+    expect(within(uploaded).getByText('当前版')).toBeTruthy()
+    expect(within(uploaded).getByText('已提交')).toBeTruthy()
+    expect(within(conflict).getByText('冲突候选')).toBeTruthy()
+    expect(within(conflict).getByText('等待选择')).toBeTruthy()
+    expect(within(uploading).getByText('1 段录音')).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledWith(0, 50, true, expect.any(AbortSignal))
+    expect(nativeApi.versions).not.toHaveBeenCalled()
+  })
+
+  it('pages through uploading and submitted account records without duplicates or gaps', async () => {
+    const versionIdFor = (index: number) =>
+      `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`
+    const allSources = Array.from({ length: 52 }, (_, index) => {
+      const number = index + 1
+      return accountUploadSource({
+        versionId: versionIdFor(number),
+        title: `分页上传 ${number}`,
+        phase: number === 1 || number === 52
+          ? 'Uploading'
+          : number === 51 ? 'Conflict' : 'Uploaded',
+        isCurrent: number === 2,
+      })
+    })
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => {
+      if (offset === 0) return { total: 52, offset, items: allSources.slice(0, 50) }
+      if (offset === 50) return { total: 52, offset, items: allSources.slice(50) }
+      throw new Error(`unexpected upload records offset ${offset}`)
+    })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await within(list).findByText('分页上传 52')).toBeTruthy()
+    const expectedKeys = allSources.map((item) => `${item.noteId}/${item.versionId}`).sort()
+    const renderedKeys = within(list)
+      .getAllByRole('listitem')
+      .map((item) => item.getAttribute('data-upload-record'))
+      .sort()
+    expect(renderedKeys).toEqual(expectedKeys)
+    expect(new Set(renderedKeys).size).toBe(52)
+
+    const firstUploading = list.querySelector(
+      `[data-upload-record="${noteId}/${allSources[0].versionId}"]`,
+    ) as HTMLElement
+    const secondPageUploading = list.querySelector(
+      `[data-upload-record="${noteId}/${allSources[51].versionId}"]`,
+    ) as HTMLElement
+    const secondPageConflict = list.querySelector(
+      `[data-upload-record="${noteId}/${allSources[50].versionId}"]`,
+    ) as HTMLElement
+    expect(within(firstUploading).getByText('上传中')).toBeTruthy()
+    expect(within(secondPageUploading).getByText('上传中')).toBeTruthy()
+    expect(within(secondPageConflict).getByText('等待选择')).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenNthCalledWith(
+      1, 0, 50, true, expect.any(AbortSignal))
+    expect(nativeApi.uploadSources).toHaveBeenNthCalledWith(
+      2, 0, 50, true, expect.any(AbortSignal))
+    expect(nativeApi.uploadSources).toHaveBeenNthCalledWith(
+      3, 50, 50, true, expect.any(AbortSignal))
+    expect(nativeApi.uploadSources).toHaveBeenNthCalledWith(
+      4, 0, 50, true, expect.any(AbortSignal))
+    expect(nativeApi.uploadSources).toHaveBeenNthCalledWith(
+      5, 50, 50, true, expect.any(AbortSignal))
+  })
+
+  it('updates displayed phase and current state after a successful continuation with stable keys', async () => {
+    const versionIdFor = (index: number) =>
+      `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`
+    const initialSources = Array.from({ length: 52 }, (_, index) => {
+      const number = index + 1
+      return accountUploadSource({
+        versionId: versionIdFor(number),
+        title: `续页迁移 V${number}`,
+        phase: number === 1 ? 'Uploading' : 'Uploaded',
+        isCurrent: number === 51,
+      })
+    })
+    let currentSources = initialSources
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => ({
+      total: currentSources.length,
+      offset,
+      items: currentSources.slice(offset, offset + 50),
+    }))
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    const firstVersionId = versionIdFor(1)
+    const previousCurrentVersionId = versionIdFor(51)
+    const firstVersion = list.querySelector(
+      `[data-upload-record="${noteId}/${firstVersionId}"]`,
+    ) as HTMLElement
+    expect(within(firstVersion).getByText('未完成上传')).toBeTruthy()
+    expect(within(firstVersion).getByText('上传中')).toBeTruthy()
+
+    currentSources = initialSources.map((source, index) => index === 0
+      ? { ...source, phase: 'Uploaded', isCurrent: true }
+      : index === 50 ? { ...source, isCurrent: false } : source)
+    expect(currentSources.map((source) => `${source.noteId}/${source.versionId}`)).toEqual(
+      initialSources.map((source) => `${source.noteId}/${source.versionId}`),
+    )
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await within(list).findByText('续页迁移 V52')).toBeTruthy()
+    expect(within(list).getAllByRole('listitem')).toHaveLength(52)
+    const updatedFirstVersion = list.querySelector(
+      `[data-upload-record="${noteId}/${firstVersionId}"]`,
+    ) as HTMLElement
+    const previousCurrentVersion = list.querySelector(
+      `[data-upload-record="${noteId}/${previousCurrentVersionId}"]`,
+    ) as HTMLElement
+    expect(within(updatedFirstVersion).getByText('当前版')).toBeTruthy()
+    expect(within(updatedFirstVersion).getByText('已提交')).toBeTruthy()
+    expect(within(updatedFirstVersion).queryByText('未完成上传')).toBeNull()
+    expect(within(updatedFirstVersion).queryByText('上传中')).toBeNull()
+    expect(within(previousCurrentVersion).getByText('历史版')).toBeTruthy()
+    expect(within(previousCurrentVersion).getByText('已提交')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+    expect(within(list).getAllByRole('listitem').map((item) => item.getAttribute('data-upload-record')))
+      .toEqual(currentSources.map((source) => `${source.noteId}/${source.versionId}`))
+    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
+      .toEqual([0, 0, 50, 0, 50])
+  })
+
+  it('re-reads an already displayed prefix that contains multiple current versions for one note', async () => {
+    const firstVersion = accountUploadSource({
+      versionId: '00000000-0000-4000-8000-000000000001',
+      title: '前缀当前 A',
+      phase: 'Uploaded',
+      isCurrent: true,
+    })
+    const secondVersion = accountUploadSource({
+      versionId: '00000000-0000-4000-8000-000000000002',
+      title: '前缀当前 B',
+      phase: 'Uploaded',
+      isCurrent: true,
+    })
+    nativeApi.uploadSources
+      .mockResolvedValueOnce({ total: 2, offset: 0, items: [firstVersion, secondVersion] })
+      .mockResolvedValueOnce({
+        total: 2,
+        offset: 0,
+        items: [
+          { ...firstVersion, isCurrent: false },
+          { ...secondVersion, isCurrent: true },
+        ],
+      })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    const firstRow = list.querySelector(`[data-upload-record="${noteId}/${firstVersion.versionId}"]`) as HTMLElement
+    const secondRow = list.querySelector(`[data-upload-record="${noteId}/${secondVersion.versionId}"]`) as HTMLElement
+    expect(within(firstRow).getByText('历史版')).toBeTruthy()
+    expect(within(secondRow).getByText('当前版')).toBeTruthy()
+    expect(within(list).getAllByText('当前版')).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '重新读取上传记录' })).toBeNull()
+    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0])).toEqual([0, 0])
+  })
+
+  it('rebuilds interleaved cross-page current states and preserves continuation and end-of-list controls', async () => {
+    const versionIdFor = (index: number) =>
+      `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`
+    const initialSources = Array.from({ length: 102 }, (_, index) => accountUploadSource({
+      versionId: versionIdFor(index + 1),
+      title: `交错上传 V${index + 1}`,
+      phase: 'Uploaded',
+    }))
+    const currentByCall = [0, 0, 50, 0, 50, 50, 50, 50, 50, 50, 50]
+    let callCount = 0
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => {
+      const currentIndex = currentByCall[callCount] ?? 50
+      callCount += 1
+      const currentSources = initialSources.map((source, index) => ({
+        ...source,
+        isCurrent: index === currentIndex,
+      }))
+      return {
+        total: currentSources.length,
+        offset,
+        items: currentSources.slice(offset, offset + 50),
+      }
+    })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    expect(screen.getByRole('button', { name: '加载更多上传记录' })).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await within(list).findByText('交错上传 V100')).toBeTruthy()
+    expect(within(list).getAllByRole('listitem')).toHaveLength(100)
+    expect(within(list).getAllByText('当前版')).toHaveLength(1)
+    const firstVersion = list.querySelector(`[data-upload-record="${noteId}/${versionIdFor(1)}"]`) as HTMLElement
+    const secondPageCurrent = list.querySelector(`[data-upload-record="${noteId}/${versionIdFor(51)}"]`) as HTMLElement
+    expect(within(firstVersion).getByText('历史版')).toBeTruthy()
+    expect(within(secondPageCurrent).getByText('当前版')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '加载更多上传记录' })).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await within(list).findByText('交错上传 V102')).toBeTruthy()
+    expect(within(list).getAllByRole('listitem')).toHaveLength(102)
+    expect(within(list).getAllByText('当前版')).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '重新读取上传记录' })).toBeNull()
+    const offsets = nativeApi.uploadSources.mock.calls.map((call) => call[0])
+    expect(offsets).toEqual([0, 0, 50, 0, 50, 50, 0, 50, 50, 0, 50, 0, 50, 100, 0, 50, 100])
+    expect(offsets.filter((offset) => offset === 50).length).toBeGreaterThanOrEqual(6)
+    expect(offsets).toContain(100)
+  })
+
+  it('rebuilds a shifted continuation with duplicate boundary keys before reaching the end', async () => {
+    const sources = Array.from({ length: 52 }, (_, index) => accountUploadSource({
+      versionId: `00000000-0000-4000-8000-${(index + 1).toString(16).padStart(12, '0')}`,
+      title: `边界漂移上传 V${index + 1}`,
+      phase: 'Uploaded',
+    }))
+    let callCount = 0
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => {
+      const callIndex = callCount
+      callCount += 1
+      const items = callIndex < 5 && offset === 50
+        ? sources.slice(49, 51)
+        : sources.slice(offset, offset + 50)
+      return { total: sources.length, offset, items }
+    })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await within(list).findByText('边界漂移上传 V52')).toBeTruthy()
+    const renderedKeys = within(list)
+      .getAllByRole('listitem')
+      .map((item) => item.getAttribute('data-upload-record'))
+    expect(renderedKeys).toHaveLength(52)
+    expect(new Set(renderedKeys).size).toBe(52)
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '重新读取上传记录' })).toBeNull()
+    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
+      .toEqual([0, 0, 50, 0, 50, 50, 0, 50])
+  })
+
+  it('hides unconfirmed duplicate current markers and offers a full reread when interleaving never settles', async () => {
+    const sources = Array.from({ length: 52 }, (_, index) => accountUploadSource({
+      versionId: `00000000-0000-4000-8000-${(index + 1).toString(16).padStart(12, '0')}`,
+      title: `未收敛上传 V${index + 1}`,
+      phase: 'Uploaded',
+    }))
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => {
+      const currentIndex = offset === 0 ? 0 : 50
+      const currentSources = sources.map((source, index) => ({
+        ...source,
+        isCurrent: index === currentIndex,
+      }))
+      return {
+        total: currentSources.length,
+        offset,
+        items: currentSources.slice(offset, offset + 50),
+      }
+    })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getByText('未收敛上传 V1')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await screen.findByText('上传记录分页尚未稳定')).toBeTruthy()
+    expect(within(list).getByText('未收敛上传 V1')).toBeTruthy()
+    expect(within(list).getByText('当前状态待核对')).toBeTruthy()
+    expect(within(list).queryByText('当前版')).toBeNull()
+    const firstRow = list.querySelector(`[data-upload-record="${noteId}/${sources[0].versionId}"]`) as HTMLElement
+    expect(within(firstRow).queryByText('历史版')).toBeNull()
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    expect(screen.getByRole('button', { name: '重新读取上传记录' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+  })
+
+  it('hides a candidate current marker when confirmation stays on another page state', async () => {
+    const sources = Array.from({ length: 52 }, (_, index) => accountUploadSource({
+      versionId: `00000000-0000-4000-8000-${(index + 1).toString(16).padStart(12, '0')}`,
+      title: `未确认候选 V${index + 1}`,
+      phase: 'Uploaded',
+    }))
+    const currentByCall = [0, 0, 50, 0, 0, 50, 0, 0, 50, 0, 0]
+    let callCount = 0
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => {
+      const currentIndex = currentByCall[callCount] ?? 0
+      callCount += 1
+      const currentSources = sources.map((source, index) => ({
+        ...source,
+        isCurrent: index === currentIndex,
+      }))
+      return {
+        total: currentSources.length,
+        offset,
+        items: currentSources.slice(offset, offset + 50),
+      }
+    })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await screen.findByText('上传记录分页尚未稳定')).toBeTruthy()
+    const firstVersion = list.querySelector(`[data-upload-record="${noteId}/${sources[0].versionId}"]`) as HTMLElement
+    expect(within(firstVersion).getByText('当前状态待核对')).toBeTruthy()
+    expect(within(firstVersion).queryByText('当前版')).toBeNull()
+    expect(within(firstVersion).queryByText('历史版')).toBeNull()
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    expect(screen.getByRole('button', { name: '重新读取上传记录' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
+      .toEqual([0, 0, 50, 0, 50, 50, 0, 50, 50, 0, 50])
+  })
+
+  it('rebuilds a consistent account upload snapshot when records change between pages', async () => {
+    const versionIdFor = (index: number) =>
+      `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`
+    const initialSources = Array.from({ length: 52 }, (_, index) => {
+      const number = index + 1
+      return accountUploadSource({
+        versionId: versionIdFor(number),
+        title: `分页上传 ${number}`,
+        phase: number === 1 || number === 52
+          ? 'Uploading'
+          : number === 51 ? 'Conflict' : 'Uploaded',
+        isCurrent: number === 2,
+      })
+    })
+    let currentSources = initialSources
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => ({
+      total: currentSources.length,
+      offset,
+      items: currentSources.slice(offset, offset + 50),
+    }))
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    expect(within(list).getByText('分页上传 1')).toBeTruthy()
+
+    // 首页读取后顶部新增一条，同时让旧第一条过期：总数仍为 52，只有 keys 会变化。
+    const added = accountUploadSource({
+      versionId: versionIdFor(99),
+      title: '页间新增上传',
+      phase: 'Uploading',
+      createdAt: '2026-11-02T10:00:00Z',
+    })
+    currentSources = [added, ...currentSources.slice(1)]
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await within(list).findByText('页间新增上传')).toBeTruthy()
+    expect(within(list).queryByText('分页上传 1')).toBeNull()
+    const expectedKeys = currentSources.map((item) => `${item.noteId}/${item.versionId}`).sort()
+    const renderedKeys = within(list)
+      .getAllByRole('listitem')
+      .map((item) => item.getAttribute('data-upload-record'))
+      .sort()
+    expect(renderedKeys).toEqual(expectedKeys)
+    expect(new Set(renderedKeys).size).toBe(52)
+    expect(within(list).getAllByRole('listitem')).toHaveLength(52)
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
+      .toEqual([0, 0, 50, 0, 50])
+  })
+
+  it('rebuilds from the post-continuation snapshot when a record expires before the offset page loads', async () => {
+    const versionIdFor = (index: number) =>
+      `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`
+    const initialSources = Array.from({ length: 52 }, (_, index) => {
+      const number = index + 1
+      return accountUploadSource({
+        versionId: versionIdFor(number),
+        title: `窗口上传 ${number}`,
+        phase: number === 1 || number === 52
+          ? 'Uploading'
+          : number === 51 ? 'Conflict' : 'Uploaded',
+        isCurrent: number === 2,
+      })
+    })
+    let expired = false
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => {
+      // 续页前的首页校验仍看到 V1；真正读取 offset=50 前 V1 过期，
+      // 后端对剩余 V2…V52 执行 Skip(50)，只返回 V52 / total=51。
+      if (offset === 50 && !expired) expired = true
+      const currentSources = expired ? initialSources.slice(1) : initialSources
+      return {
+        total: currentSources.length,
+        offset,
+        items: currentSources.slice(offset, offset + 50),
+      }
+    })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    expect(within(list).getByText('窗口上传 1')).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await within(list).findByText('窗口上传 52')).toBeTruthy()
+    const renderedKeys = within(list)
+      .getAllByRole('listitem')
+      .map((item) => item.getAttribute('data-upload-record'))
+    const expectedKeys = initialSources.slice(1)
+      .map((item) => `${item.noteId}/${item.versionId}`)
+    expect(renderedKeys).toEqual(expectedKeys)
+    expect(renderedKeys).toHaveLength(51)
+    expect(new Set(renderedKeys).size).toBe(51)
+    expect(renderedKeys).not.toContain(`${noteId}/${initialSources[0].versionId}`)
+    expect(renderedKeys).toContain(`${noteId}/${initialSources[50].versionId}`)
+    expect(renderedKeys).toContain(`${noteId}/${initialSources[51].versionId}`)
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
+      .toEqual([0, 0, 50, 0, 50, 50, 0, 50])
+  })
+
+  it('rebuilds three-page history when an earlier page changes without changing the first page or total', async () => {
+    const versionIdFor = (index: number) =>
+      `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`
+    const initialSources = Array.from({ length: 102 }, (_, index) => {
+      const number = index + 1
+      return accountUploadSource({
+        versionId: versionIdFor(number),
+        title: `三页上传 V${number}`,
+        phase: number === 1 || number === 75 ? 'Uploading' : 'Uploaded',
+        isCurrent: number === 1,
+      })
+    })
+    const expiredVersion = initialSources[74]
+    const restoredNoteId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    let currentSources = initialSources
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => ({
+      total: currentSources.length,
+      offset,
+      items: currentSources.slice(offset, offset + 50),
+    }))
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+    expect(await within(list).findByText('三页上传 V100')).toBeTruthy()
+    expect(within(list).getAllByRole('listitem')).toHaveLength(100)
+
+    const restored = accountUploadSource({
+      noteId: restoredNoteId,
+      versionId: versionIdFor(103),
+      title: '恢复的旧版本 R',
+      phase: 'Uploaded',
+      createdAt: '2026-10-01T10:00:00Z',
+    })
+    currentSources = [...initialSources.filter((source) => source !== expiredVersion), restored]
+    expect(currentSources).toHaveLength(102)
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await within(list).findByText('恢复的旧版本 R')).toBeTruthy()
+    const renderedKeys = within(list)
+      .getAllByRole('listitem')
+      .map((item) => item.getAttribute('data-upload-record'))
+    const expectedKeys = currentSources.map((item) => `${item.noteId}/${item.versionId}`)
+    expect(renderedKeys).toEqual(expectedKeys)
+    expect(renderedKeys).toHaveLength(102)
+    expect(renderedKeys).toContain(`${noteId}/${versionIdFor(101)}`)
+    expect(renderedKeys).toContain(`${restoredNoteId}/${versionIdFor(103)}`)
+    expect(renderedKeys).not.toContain(`${noteId}/${expiredVersion.versionId}`)
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
+      .toEqual([0, 0, 50, 0, 50, 0, 50, 50, 0, 50, 100, 0, 50, 100])
+  })
+
+  it('keeps an explicit retry entry when paging cannot settle on a consistent snapshot', async () => {
+    const generation = (round: number) => Array.from({ length: 52 }, (_, index) => {
+      const number = index + 1
+      return accountUploadSource({
+        versionId: `0000000${round}-0000-4000-8000-${number.toString(16).padStart(12, '0')}`,
+        title: `第${round}代上传 ${number}`,
+        phase: 'Uploaded',
+        isCurrent: number === 1,
+      })
+    })
+    const generations = [0, 1, 2, 3, 4].map(generation)
+    let callCount = 0
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => {
+      callCount += 1
+      const round = callCount <= 11
+        ? [0, 0, 0, 1, 1, 2, 3, 3, 3, 4, 4][callCount - 1]
+        : 4
+      const sources = generations[round]
+      return { total: sources.length, offset, items: sources.slice(offset, offset + 50) }
+    })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await screen.findByText('上传记录分页尚未稳定')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '重新读取上传记录' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    expect(within(list).getByText('第4代上传 1')).toBeTruthy()
+    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
+      .toEqual([0, 0, 50, 0, 50, 50, 0, 50, 50, 0, 50])
+
+    await userEvent.click(screen.getByRole('button', { name: '重新读取上传记录' }))
+
+    expect(await within(list).findByText('第4代上传 52')).toBeTruthy()
+    await waitFor(() => expect(screen.queryByText('上传记录分页尚未稳定')).toBeNull())
+    expect(within(list).getAllByRole('listitem')).toHaveLength(52)
+    expect(within(list).getByText('第4代上传 1')).toBeTruthy()
+    expect(within(list).getByText('第4代上传 52')).toBeTruthy()
+  })
+
+  it('keeps account upload records scoped to the current account and server binding', async () => {
+    const accountAVersionId = 'a0000000-0000-4000-8000-000000000001'
+    const accountBVersionId = 'b0000000-0000-4000-8000-000000000002'
+    const serverBVersionId = 'c0000000-0000-4000-8000-000000000003'
+    nativeApi.uploadSources
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [accountUploadSource({
+          versionId: accountAVersionId,
+          title: '账号甲记录',
+          phase: 'Uploaded',
+          isCurrent: true,
+        })],
+      })
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [accountUploadSource({
+          versionId: accountBVersionId,
+          title: '账号乙记录',
+          phase: 'Uploading',
+        })],
+      })
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [accountUploadSource({
+          versionId: serverBVersionId,
+          title: '服务器乙记录',
+          phase: 'Uploaded',
+          isCurrent: true,
+        })],
+      })
+    const view = page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    expect(await screen.findByText('账号甲记录')).toBeTruthy()
+    expect(screen.queryByText('账号乙记录')).toBeNull()
+
+    authState.userId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const nextRouter = createMemoryRouter([{
+      path: '/native-notes',
+      element: <QueryClientProvider client={client}><NativeNotesPage /></QueryClientProvider>,
+    }], { initialEntries: ['/native-notes'] })
+    testRouter = nextRouter
+    view.rerender(<RouterProvider key={authState.userId} router={nextRouter} />)
+    await waitFor(() => expect(screen.queryByRole('heading', { name: '上传记录' })).toBeNull())
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    expect(await screen.findByText('账号乙记录')).toBeTruthy()
+    expect(within(await screen.findByRole('list', { name: '上传记录列表' })).getByText('上传中')).toBeTruthy()
+    expect(screen.queryByText('账号甲记录')).toBeNull()
+
+    setApiBase('https://other-server.synthetic.invalid')
+    await waitFor(() => expect(screen.queryByRole('heading', { name: '上传记录' })).toBeNull())
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    expect(await screen.findByText('服务器乙记录')).toBeTruthy()
+    expect(screen.queryByText('账号乙记录')).toBeNull()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(3)
+  })
+
+  it('opens only the related upload versions from an abnormal note status', async () => {
+    const abnormalNoteId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const abnormalVersionId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const abnormalSource: NativeNoteSummary = {
+      ...source,
+      noteId: abnormalNoteId,
+      title: '异常笔记',
+      currentVersionId: abnormalVersionId,
+      processing: {
+        ...source.processing,
+        state: 'NeedsAttention',
+        transcriptionState: 'NeedsAttention',
+      },
+    }
+    const abnormalUpload: NoteMaterialUpload = {
+      ...material.upload,
+      noteId: abnormalNoteId,
+      versionId: abnormalVersionId,
+      currentVersionId: abnormalVersionId,
+      isCurrent: true,
+    }
+    const conflictUpload: NoteMaterialUpload = {
+      ...abnormalUpload,
+      versionId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      isCurrent: false,
+      hasConflict: true,
+      phase: 'Conflict',
+    }
+    nativeApi.notes.mockResolvedValue({ total: 2, offset: 0, items: [source, abnormalSource] })
+    nativeApi.versions.mockResolvedValue([abnormalUpload, conflictUpload])
+    page()
+
+    await screen.findByText('异常笔记')
+    const card = document.querySelector(`[data-note-id="${abnormalNoteId}"]`) as HTMLElement
+    await userEvent.click(within(card).getByRole('button', { name: /展开 异常笔记/ }))
+    expect(within(card).getByText('处理异常')).toBeTruthy()
+    await userEvent.click(within(card).getByRole('button', { name: '查看本篇上传记录' }))
+
+    expect(await screen.findByRole('heading', { name: '上传记录' })).toBeTruthy()
+    expect(screen.getByText('仅显示《异常笔记》关联的上传版本；不会混入其他笔记、账号或服务器绑定。')).toBeTruthy()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(2)
+    expect(within(list).getByText('当前版')).toBeTruthy()
+    expect(within(list).getByText('冲突候选')).toBeTruthy()
+    expect(within(list).queryByText('课堂笔记')).toBeNull()
+    expect(nativeApi.versions).toHaveBeenCalledWith(abnormalNoteId, expect.any(AbortSignal))
+    expect(nativeApi.uploadSources).not.toHaveBeenCalled()
+  })
+
+  it('keeps the first read failure and retry entry reviewable after a successful retry', async () => {
+    nativeApi.uploadSources
+      .mockRejectedValueOnce(new ApiError(
+        '上传记录首次读取失败：服务器暂不可用',
+        50301,
+        503,
+        null,
+        null,
+        'corr-e02-upload-records',
+      ))
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [{
+          noteId,
+          versionId,
+          title: '课堂笔记',
+          createdAt: '2026-11-01T10:00:00Z',
+          isCurrent: true,
+          hasConflict: false,
+          recordings: 1,
+          totalSamples: 16_000,
+          sampleRate: 16_000,
+          phase: 'Uploaded',
+        }],
+      })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+
+    expect(await screen.findByText('上传记录读取失败')).toBeTruthy()
+    expect(screen.getByText(/上传记录首次读取失败：服务器暂不可用/)).toBeTruthy()
+    expect(screen.getAllByText(/HTTP 503 · 错误码 50301 · 关联编号 corr-e02-upload-records/).length)
+      .toBeGreaterThan(0)
+    await userEvent.click(screen.getByRole('button', { name: '重试读取' }))
+
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getByText('课堂笔记')).toBeTruthy()
+    expect(screen.queryByText('上传记录读取失败')).toBeNull()
+    const retained = screen.getByText('上次读取失败（已恢复，仍可回看）').closest('details')
+    expect(retained?.open).toBe(false)
+    expect(retained?.textContent).toContain('上传记录首次读取失败：服务器暂不可用')
+    expect(retained?.textContent).toContain('HTTP 503 · 错误码 50301 · 关联编号 corr-e02-upload-records')
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the first failure reviewable when the initial automatic retry succeeds', async () => {
+    nativeApi.uploadSources
+      .mockRejectedValueOnce(new ApiError(
+        '上传记录首次读取失败 A：服务器暂不可用',
+        50301,
+        503,
+        null,
+        null,
+        'corr-e02-first-auto-success',
+      ))
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [accountUploadSource({
+          versionId,
+          title: '课堂笔记',
+          phase: 'Uploaded',
+          isCurrent: true,
+        })],
+      })
+    page('/native-notes', queryRetry)
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getByText('课堂笔记')).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(2)
+    const retained = screen.getByText('上次读取失败（已恢复，仍可回看）').closest('details')
+    expect(retained).toBeTruthy()
+    await userEvent.click(screen.getByText('上次读取失败（已恢复，仍可回看）'))
+    expect(retained?.open).toBe(true)
+    expect(retained?.textContent).toContain('上传记录首次读取失败 A：服务器暂不可用')
+    expect(retained?.textContent).toContain(
+      'HTTP 503 · 错误码 50301 · 关联编号 corr-e02-first-auto-success',
+    )
+  })
+
+  it('keeps the first and latest read failures reviewable when tab return auto-refetches successfully', async () => {
+    nativeApi.uploadSources
+      .mockRejectedValueOnce(new ApiError(
+        '上传记录首次读取失败：503 暂不可用',
+        50301,
+        503,
+        null,
+        null,
+        'corr-e02-auto-first',
+      ))
+      .mockRejectedValueOnce(new ApiError(
+        '上传记录自动重试失败：503 仍不可用',
+        50301,
+        503,
+        null,
+        null,
+        'corr-e02-auto-retry',
+      ))
+      .mockRejectedValueOnce(new ApiError(
+        '上传记录末次读取失败：503 重试耗尽',
+        50301,
+        503,
+        null,
+        null,
+        'corr-e02-auto-latest',
+      ))
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [{
+          noteId,
+          versionId,
+          title: '课堂笔记',
+          createdAt: '2026-11-01T10:00:00Z',
+          isCurrent: true,
+          hasConflict: false,
+          recordings: 1,
+          totalSamples: 16_000,
+          sampleRate: 16_000,
+          phase: 'Uploaded',
+        }],
+      })
+    page('/native-notes', queryRetry)
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+
+    expect(await screen.findByText('上传记录读取失败')).toBeTruthy()
+    expect(await screen.findByText(/上传记录末次读取失败：503 重试耗尽/)).toBeTruthy()
+    expect(screen.getAllByText(/HTTP 503 · 错误码 50301 · 关联编号 corr-e02-auto-latest/).length)
+      .toBeGreaterThan(0)
+    const firstFailure = screen.getByText('首次读取失败（自动重试前，仍可回看）').closest('details')
+    expect(firstFailure?.textContent).toContain('上传记录首次读取失败：503 暂不可用')
+    expect(firstFailure?.textContent).toContain('关联编号 corr-e02-auto-first')
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(3)
+
+    fireEvent(window, new Event('visibilitychange'))
+
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getByText('课堂笔记')).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(4)
+    expect(screen.queryByText('上传记录读取失败')).toBeNull()
+    const retained = screen.getByText('上次读取失败（已恢复，仍可回看）').closest('details')
+    expect(retained?.textContent).toContain('上传记录首次读取失败：503 暂不可用')
+    expect(retained?.textContent).toContain('关联编号 corr-e02-auto-first')
+    expect(retained?.textContent).toContain('上传记录末次读取失败：503 重试耗尽')
+    expect(retained?.textContent).toContain('HTTP 503 · 错误码 50301 · 关联编号 corr-e02-auto-latest')
+  })
+
+  it('shows the exhausted last retry failure and keeps the first failure after manual recovery', async () => {
+    nativeApi.uploadSources
+      .mockRejectedValueOnce(new ApiError(
+        '上传记录首次读取失败：503 暂不可用',
+        50301,
+        503,
+        null,
+        null,
+        'corr-e02-manual-first',
+      ))
+      .mockRejectedValueOnce(new ApiError(
+        '上传记录自动重试失败：503 仍不可用',
+        50301,
+        503,
+        null,
+        null,
+        'corr-e02-manual-retry',
+      ))
+      .mockRejectedValueOnce(new ApiError(
+        '上传记录末次读取失败：503 重试耗尽',
+        50301,
+        503,
+        null,
+        null,
+        'corr-e02-manual-latest',
+      ))
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [{
+          noteId,
+          versionId,
+          title: '课堂笔记',
+          createdAt: '2026-11-01T10:00:00Z',
+          isCurrent: true,
+          hasConflict: false,
+          recordings: 1,
+          totalSamples: 16_000,
+          sampleRate: 16_000,
+          phase: 'Uploaded',
+        }],
+      })
+    page('/native-notes', queryRetry)
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+
+    expect(await screen.findByText('上传记录读取失败')).toBeTruthy()
+    expect(await screen.findByText(/上传记录末次读取失败：503 重试耗尽/)).toBeTruthy()
+    expect(screen.getAllByText(/HTTP 503 · 错误码 50301 · 关联编号 corr-e02-manual-latest/).length)
+      .toBeGreaterThan(0)
+    const firstFailure = screen.getByText('首次读取失败（自动重试前，仍可回看）').closest('details')
+    expect(firstFailure?.textContent).toContain('上传记录首次读取失败：503 暂不可用')
+    expect(firstFailure?.textContent).toContain('关联编号 corr-e02-manual-first')
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(3)
+
+    await userEvent.click(screen.getByRole('button', { name: '重试读取' }))
+
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getByText('课堂笔记')).toBeTruthy()
+    expect(screen.queryByText('上传记录读取失败')).toBeNull()
+    const retained = screen.getByText('上次读取失败（已恢复，仍可回看）').closest('details')
+    expect(retained?.textContent).toContain('最近一次失败')
+    expect(retained?.textContent).toContain('上传记录末次读取失败：503 重试耗尽')
+    expect(retained?.textContent).toContain('HTTP 503 · 错误码 50301 · 关联编号 corr-e02-manual-latest')
+    expect(retained?.textContent).toContain('首次失败')
+    expect(retained?.textContent).toContain('上传记录首次读取失败：503 暂不可用')
+    expect(retained?.textContent).toContain('关联编号 corr-e02-manual-first')
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(4)
+  })
+
+  it('keeps the displayed terminal failure when a recovery batch absorbs a transient failure', async () => {
+    nativeApi.uploadSources
+      .mockRejectedValueOnce(new ApiError(
+        '上传记录首次读取失败 A：503 暂不可用',
+        50301,
+        503,
+        null,
+        null,
+        'corr-e02-batch-a',
+      ))
+      .mockRejectedValueOnce(new ApiError(
+        '上传记录自动重试失败 B：503 仍不可用',
+        50301,
+        503,
+        null,
+        null,
+        'corr-e02-batch-b',
+      ))
+      .mockRejectedValueOnce(new ApiError(
+        '上传记录末次读取失败 C：503 重试耗尽',
+        50301,
+        503,
+        null,
+        null,
+        'corr-e02-batch-c',
+      ))
+      .mockRejectedValueOnce(new ApiError(
+        '上传记录恢复批次临时失败 D：503 可重试',
+        50301,
+        503,
+        null,
+        null,
+        'corr-e02-batch-d',
+      ))
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [accountUploadSource({
+          versionId,
+          title: '课堂笔记',
+          phase: 'Uploaded',
+          isCurrent: true,
+          recordings: 1,
+          totalSamples: 16_000,
+        })],
+      })
+    page('/native-notes', queryRetry)
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+
+    expect(await screen.findByText('上传记录读取失败')).toBeTruthy()
+    expect(await screen.findByText(/上传记录末次读取失败 C：503 重试耗尽/)).toBeTruthy()
+    expect(screen.getAllByText(/HTTP 503 · 错误码 50301 · 关联编号 corr-e02-batch-c/).length)
+      .toBeGreaterThan(0)
+    const firstFailure = screen.getByText('首次读取失败（自动重试前，仍可回看）').closest('details')
+    expect(firstFailure?.textContent).toContain('上传记录首次读取失败 A：503 暂不可用')
+    expect(firstFailure?.textContent).toContain('关联编号 corr-e02-batch-a')
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(3)
+
+    await userEvent.click(screen.getByRole('button', { name: '重试读取' }))
+
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getByText('课堂笔记')).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(5)
+    const retained = screen.getByText('上次读取失败（已恢复，仍可回看）').closest('details')
+    expect(retained?.textContent).toContain('最近一次失败')
+    expect(retained?.textContent).toContain('上传记录末次读取失败 C：503 重试耗尽')
+    expect(retained?.textContent).toContain('HTTP 503 · 错误码 50301 · 关联编号 corr-e02-batch-c')
+    expect(retained?.textContent).toContain('首次失败')
+    expect(retained?.textContent).toContain('上传记录首次读取失败 A：503 暂不可用')
+    expect(retained?.textContent).toContain('关联编号 corr-e02-batch-a')
+    expect(retained?.textContent).not.toContain('恢复批次临时失败 D')
+    expect(retained?.textContent).not.toContain('corr-e02-batch-d')
   })
 
   it('hands the loaded-title filter to server full-text search with note scope', async () => {

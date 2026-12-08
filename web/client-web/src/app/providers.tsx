@@ -9,17 +9,7 @@ import { MotionConfig } from 'motion/react'
 import { Toaster } from 'sonner'
 import { ApiError } from '@/api/client'
 import { notifyError } from '@/lib/notify'
-
-function isAbort(error: unknown): boolean {
-  return error instanceof DOMException && error.name === 'AbortError'
-}
-
-/** 03 §1：重试最多 2 次、间隔 1 秒；4xx / 用户中止 / 登录过期不重试 */
-function queryRetry(failureCount: number, error: unknown): boolean {
-  if (error instanceof ApiError && error.status >= 400 && error.status < 500) return false
-  if (isAbort(error)) return false
-  return failureCount < 2
-}
+import { queryRetry } from './query-retry'
 
 export function Providers({ children }: { children: ReactNode }) {
   const [queryClient] = useState(
