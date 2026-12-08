@@ -845,6 +845,41 @@ describe('NativeNotesPage', () => {
     expect(offsets).toContain(100)
   })
 
+  it('rebuilds a shifted continuation with duplicate boundary keys before reaching the end', async () => {
+    const sources = Array.from({ length: 52 }, (_, index) => accountUploadSource({
+      versionId: `00000000-0000-4000-8000-${(index + 1).toString(16).padStart(12, '0')}`,
+      title: `边界漂移上传 V${index + 1}`,
+      phase: 'Uploaded',
+    }))
+    let callCount = 0
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => {
+      const callIndex = callCount
+      callCount += 1
+      const items = callIndex < 5 && offset === 50
+        ? sources.slice(49, 51)
+        : sources.slice(offset, offset + 50)
+      return { total: sources.length, offset, items }
+    })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await within(list).findByText('边界漂移上传 V52')).toBeTruthy()
+    const renderedKeys = within(list)
+      .getAllByRole('listitem')
+      .map((item) => item.getAttribute('data-upload-record'))
+    expect(renderedKeys).toHaveLength(52)
+    expect(new Set(renderedKeys).size).toBe(52)
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '重新读取上传记录' })).toBeNull()
+    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
+      .toEqual([0, 0, 50, 0, 50, 50, 0, 50])
+  })
+
   it('hides unconfirmed duplicate current markers and offers a full reread when interleaving never settles', async () => {
     const sources = Array.from({ length: 52 }, (_, index) => accountUploadSource({
       versionId: `00000000-0000-4000-8000-${(index + 1).toString(16).padStart(12, '0')}`,
@@ -880,6 +915,46 @@ describe('NativeNotesPage', () => {
     expect(within(list).getAllByRole('listitem')).toHaveLength(50)
     expect(screen.getByRole('button', { name: '重新读取上传记录' })).toBeTruthy()
     expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+  })
+
+  it('hides a candidate current marker when confirmation stays on another page state', async () => {
+    const sources = Array.from({ length: 52 }, (_, index) => accountUploadSource({
+      versionId: `00000000-0000-4000-8000-${(index + 1).toString(16).padStart(12, '0')}`,
+      title: `未确认候选 V${index + 1}`,
+      phase: 'Uploaded',
+    }))
+    const currentByCall = [0, 0, 50, 0, 0, 50, 0, 0, 50, 0, 0]
+    let callCount = 0
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => {
+      const currentIndex = currentByCall[callCount] ?? 0
+      callCount += 1
+      const currentSources = sources.map((source, index) => ({
+        ...source,
+        isCurrent: index === currentIndex,
+      }))
+      return {
+        total: currentSources.length,
+        offset,
+        items: currentSources.slice(offset, offset + 50),
+      }
+    })
+    page()
+
+    await screen.findByText('课堂笔记')
+    await openUploadRecords()
+    const list = await screen.findByRole('list', { name: '上传记录列表' })
+    await userEvent.click(screen.getByRole('button', { name: '加载更多上传记录' }))
+
+    expect(await screen.findByText('上传记录分页尚未稳定')).toBeTruthy()
+    const firstVersion = list.querySelector(`[data-upload-record="${noteId}/${sources[0].versionId}"]`) as HTMLElement
+    expect(within(firstVersion).getByText('当前状态待核对')).toBeTruthy()
+    expect(within(firstVersion).queryByText('当前版')).toBeNull()
+    expect(within(firstVersion).queryByText('历史版')).toBeNull()
+    expect(within(list).getAllByRole('listitem')).toHaveLength(50)
+    expect(screen.getByRole('button', { name: '重新读取上传记录' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '加载更多上传记录' })).toBeNull()
+    expect(nativeApi.uploadSources.mock.calls.map((call) => call[0]))
+      .toEqual([0, 0, 50, 0, 50, 50, 0, 50, 50, 0, 50])
   })
 
   it('rebuilds a consistent account upload snapshot when records change between pages', async () => {

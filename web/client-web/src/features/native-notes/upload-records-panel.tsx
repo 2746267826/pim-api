@@ -133,16 +133,21 @@ export function UploadRecordsDialog({
           pageParam.offset, uploadSourcePageSize, true, signal)
         const candidateItems = before.items.concat(page.items)
         const candidatePrefix = candidateItems.map(uploadSourceKey)
+        const candidateConflictNoteIds = currentConflictNoteIds(candidateItems)
         const after = await readUploadSourcesPrefix(
           api, candidatePrefix, signal, candidateItems)
-        if (page.items.length > 0 && page.offset === pageParam.offset &&
+        if (candidateConflictNoteIds.size === 0 && page.items.length > 0 &&
+            page.offset === pageParam.offset &&
             before.total === page.total && page.total === after.total && after.consistent) {
           return { ...page, verifiedPrefix: after.items }
         }
         // 已展示前缀或新续页任一处漂移：丢弃续页，以最新首页重建已请求的深度。
+        const knownConflictNoteIds = new Set([
+          ...candidateConflictNoteIds,
+          ...after.currentConflictNoteIds,
+        ])
         return await rebuildUploadSources(
-          api, after.firstPage, pageParam.targetCount, signal,
-          after.currentConflictNoteIds)
+          api, after.firstPage, pageParam.targetCount, signal, knownConflictNoteIds)
       } catch (failure) {
         captureFirstFailure(failure, accountQueryKey)
         throw failure
@@ -466,6 +471,10 @@ async function readUploadSourcesPrefix(
     }
     items.push(...page.items)
   }
+  if (new Set(expectedKeys).size !== expectedKeys.length ||
+      new Set(items.map(uploadSourceKey)).size !== items.length) {
+    consistent = false
+  }
   if (!firstPage) {
     firstPage = await api.uploadSources(0, uploadSourcePageSize, true, signal)
     total = firstPage.total
@@ -508,10 +517,13 @@ async function rebuildUploadSources(
       const offset = items.length
       const page = await api.uploadSources(offset, uploadSourcePageSize, true, signal)
       const candidate = dedupeUploadSources(items.concat(page.items))
+      const candidateConflicts = currentConflictNoteIds(candidate)
+      candidateConflicts.forEach((id) => conflictedNoteIds.add(id))
       const check = await readUploadSourcesPrefix(
         api, candidate.map(uploadSourceKey), signal, candidate)
       check.currentConflictNoteIds.forEach((id) => conflictedNoteIds.add(id))
-      if (candidate.length !== items.length + page.items.length ||
+      if (candidateConflicts.size > 0 ||
+          candidate.length !== items.length + page.items.length ||
           page.items.length === 0 || page.total !== total ||
           page.total !== check.total || page.offset !== offset || !check.consistent) {
         basePage = check.firstPage
