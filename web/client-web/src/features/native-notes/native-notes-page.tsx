@@ -37,7 +37,7 @@ import {
   type NoteDraftScope,
   type StoredNoteDraft,
 } from './note-draft-storage'
-import { FolderRow, ObjectMenu, NoteLibraryCard, formatNoteTime, type ObjectMenuSelection, type ObjectMenuState } from './note-library-rows'
+import { FolderRow, ObjectMenu, NoteLibraryCard, type ObjectMenuSelection, type ObjectMenuState } from './note-library-rows'
 
 function currentBinding() {
   return getApiBase() || window.location.origin

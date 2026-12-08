@@ -1,5 +1,5 @@
 import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
-import { ArrowRight, BookOpenText, ChevronRight, ChevronDown, ChevronUp, Folder, Home } from 'lucide-react'
+import { ArrowRight, BookOpenText, ChevronRight, ChevronDown, ChevronUp, Folder } from 'lucide-react'
 import { StatusBadge } from '@/components/ui'
 import type { Tone } from '@/components/ui'
 import { formatTime } from '@/lib/datetime'
@@ -410,7 +410,7 @@ function formatRecordingDuration(milliseconds: number): string {
   return rest ? `${hours} 小时 ${rest} 分` : `${hours} 小时`
 }
 
-export function formatNoteTime(value: string | null): string {
+function formatNoteTime(value: string | null): string {
   if (!value) return '未知'
   const parsed = Date.parse(value)
   return Number.isNaN(parsed) ? '未知' : formatTime(new Date(parsed).toISOString())
