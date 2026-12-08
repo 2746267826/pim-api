@@ -38,6 +38,13 @@ class ModuleClaimsTests(unittest.TestCase):
             "docs/contract-transition.md",
         ]))
 
+    def test_api_maintainer_publishes_shared_definitions(self):
+        owner = {"user": {"login": "2746267826"}}
+        other = {"user": {"login": "module-contributor"}}
+        self.assertTrue(claims.can_publish_shared("pim-api", ["contract/shared.json"], owner))
+        self.assertFalse(claims.can_publish_shared("pim-api", ["contract/shared.json"], other))
+        self.assertTrue(claims.can_publish_shared("pim-windows", ["contract/shared.json"], other))
+
 
 if __name__ == "__main__":
     unittest.main()
