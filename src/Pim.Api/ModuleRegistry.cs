@@ -4,7 +4,7 @@ using Serilog;
 
 namespace Pim.Api;
 
-public class ModuleRegistry
+public partial class ModuleRegistry
 {
     private readonly List<IModule> _modules = new();
     private readonly HashSet<string> _loadedTypeNames = new();
@@ -83,6 +83,13 @@ public class ModuleRegistry
 
     public void MapAllEndpoints(IEndpointRouteBuilder endpoints)
     {
+        MapHealth(endpoints);
+        MapOps(endpoints);
+        MapIdentity(endpoints);
+        MapPlatform(endpoints);
+        MapNotes(endpoints);
+        MapClientSupport(endpoints);
+
         foreach (var module in _modules)
         {
             module.MapEndpoints(endpoints);

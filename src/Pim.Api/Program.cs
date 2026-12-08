@@ -528,63 +528,6 @@ catch (Exception ex)
     Log.Error(ex, "首次管理员 bootstrap token 生成失败；空库将无法完成初始化。");
 }
 
-// Health check endpoint
-app.MapGet("/health", () => Results.Ok(new HealthResponse("healthy", DateTimeOffset.UtcNow)))
-    .AllowAnonymous()
-    .Produces<HealthResponse>(200)
-    .Produces<ApiResponse<string>>(500);
-
-// Liveness（进程存活）与 Readiness（依赖可用；可选依赖仅 Degraded）
-app.MapHealthChecks("/health/live", new Microsoft.AspNetCore.Diagnostics.HealthChecks.HealthCheckOptions
-{
-    Predicate = _ => false
-}).AllowAnonymous();
-app.MapHealthChecks("/health/ready", new Microsoft.AspNetCore.Diagnostics.HealthChecks.HealthCheckOptions
-{
-    Predicate = r => r.Tags.Contains("ready"),
-    ResponseWriter = Pim.Api.Health.PimHealthChecks.WriteReadyResponse
-}).AllowAnonymous();
-
-// Prometheus 指标端点：admin JWT 或 OpsKey（X-PIM-Ops-Key / Bearer）鉴权，不公开。
-// 传输门禁将 /metrics 视为运营端点豁免明文（见 TransportSecurityPolicy），
-// 但鉴权仍由该过滤器强制执行——Prometheus 以 HTTP 抓取时也必须携带 OpsKey。
-app.MapMetrics("/metrics").AddEndpointFilter(MetricsAuthorizationFilter.InvokeAsync);
-
-// Ops endpoints
-app.MapOpsLogsEndpoints();
-app.MapOpsDbEndpoints();
-app.MapOpsHealthEndpoints();
-
-// Version endpoint — reads AssemblyInformationalVersion at runtime
-app.MapVersionEndpoints();
-
-// Auth endpoints (before modules so they're not auth-protected)
-app.MapAuthEndpoints();
-app.MapAdminEndpoints();
-app.MapSetupEndpoints();
-
-// Search endpoint (uses ISearchProvider from modules)
-app.MapSearchEndpoints();
-app.MapStatusEndpoints();
-app.MapDaemonEndpoints();
-app.MapEndpointEndpoints();
-app.MapOperationsEndpoints();
-app.MapDataReliabilityEndpoints();
-app.MapTodayEndpoints();
-app.MapAiEndpoints();
-app.MapNoteMaterialEndpoints();
-app.MapNoteFolderEndpoints();
-app.MapNoteAsrEndpoints();
-app.MapNoteAsrBatchSubmissionEndpoints();
-app.MapNoteAsrReprocessEndpoints();
-app.MapNoteAsrRoutingEndpoints();
-app.MapNoteDerivedEndpoints();
-app.MapNoteProcessingEndpoints();
-app.MapNoteMcpEndpoints();
-app.MapClientShell();
-app.MapTileEndpoints();
-
-// Module endpoints
 moduleRegistry.MapAllEndpoints(app);
 
 // Init modules

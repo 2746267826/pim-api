@@ -57,6 +57,25 @@ public sealed class OpenApiContractShapeTests
     private static OpenApiSchema Resolve(OpenApiSchema schema)
         => schema.Reference is null ? schema : Schema(schema.Reference.Id);
 
+
+    [Fact]
+    public void SwaggerOperationSetMatchesExportedContract()
+    {
+        var contract = new DirectoryInfo(AppContext.BaseDirectory);
+        while (contract is not null && !File.Exists(Path.Combine(contract.FullName, "contract", "openapi.json")))
+            contract = contract.Parent;
+        Assert.NotNull(contract);
+        using var snapshot = System.Text.Json.JsonDocument.Parse(
+            File.ReadAllText(Path.Combine(contract!.FullName, "contract", "openapi.json")));
+        var methods = Enum.GetNames<OperationType>().Select(method => method.ToLowerInvariant()).ToHashSet();
+        var expected = snapshot.RootElement.GetProperty("paths").EnumerateObject()
+            .SelectMany(path => path.Value.EnumerateObject().Where(op => methods.Contains(op.Name))
+                .Select(op => $"{op.Name.ToUpperInvariant()} {path.Name}"));
+        var actual = Document.Paths.SelectMany(path => path.Value.Operations.Keys
+            .Select(method => $"{method.ToString().ToUpperInvariant()} {path.Key}"));
+        Assert.Equal(expected.Order(StringComparer.Ordinal), actual.Order(StringComparer.Ordinal));
+    }
+
     // ===== C1：readOnly 的字段不得进 required =====
 
     [Fact]
