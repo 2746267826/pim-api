@@ -366,6 +366,74 @@ public sealed class AiAsrJobServiceTests
 
     [SkippableFact]
     [Trait("DataSource", "RealDb")]
+    public async Task Postgres_quota_wait_survives_restart_and_duplicate_delivery()
+    {
+        await using var database = await TempMigrationDatabase.CreateAsync("test_asr_quota_resume");
+        await database.MigrateAsync();
+        var owner = new Owner();
+        var secrets = new DataProtectionSecretProtector(new EphemeralDataProtectionProvider());
+        var db = database.Db;
+        var options = PostgresOptions(database.ConnectionString);
+        var limits = new AiUsageLimitService(db, owner, isolatedOptions: options);
+        var connection = await limits.CreateConnectionAsync("排队额度", default);
+        var rule = await limits.SaveRuleAsync(connection.Id, new(connection.Limit.Revision, true,
+            AiUsageLimitPeriods.Month, 80, 100, null, null, "Asia/Shanghai"), default);
+        var profile = await SeedPostgresAsync(db, owner, secrets);
+        profile.ProviderConnectionId = connection.Id;
+        await db.SaveChangesAsync();
+
+        using var scopes = BuildPostgresScopes(database.ConnectionString);
+        var dispatcher = new RecordingDispatcher();
+        var preset = new ScriptedPreset();
+        var registry = new AiAsrPresetRegistry([preset]);
+        var files = new MemoryFiles();
+        AiAsrJobService Worker(PimDbContext context) => Service(context, owner, files, secrets,
+            registry, dispatcher, scopes.GetRequiredService<IServiceScopeFactory>(),
+            new AiUsageLimitService(context, owner, isolatedOptions: options));
+        var queued = await Worker(db).SubmitAsync(Request(owner, profile), default);
+        db.AiRequestLogs.Add(new AiRequestLogEntity
+        {
+            ProviderConnectionId = connection.Id, UserId = owner.UserId, Status = "succeeded",
+            TotalTokens = 100, StartedAt = DateTimeOffset.UtcNow, CorrelationId = "quota-input"
+        });
+        await db.SaveChangesAsync();
+
+        async Task Deliver((Guid Owner, Guid ClientRequestId) item)
+        {
+            await using var fresh = new PimDbContext(options);
+            await new AiAsrJob(Worker(fresh)).RunAsync(item.Owner, item.ClientRequestId, default);
+        }
+        async Task Scan()
+        {
+            await using var fresh = new PimDbContext(options);
+            await new AiAsrJobDispatchJob(fresh, dispatcher, NullLogger<AiAsrJobDispatchJob>.Instance,
+                Worker(fresh)).RunAsync(default);
+        }
+        await Deliver(Assert.Single(dispatcher.Enqueued));
+        dispatcher.Enqueued.Clear();
+        var blocked = await Worker(db).GetAsync(queued.ClientRequestId, default);
+        Assert.Equal((AiAsrJobStatus.Blocked, "usage_limit_reached", false),
+            (blocked.Status, blocked.ErrorCode, blocked.Diagnostics.ProviderAttempted));
+        Assert.Equal(0, preset.Calls);
+        await Scan();
+        Assert.Empty(dispatcher.Enqueued);
+        await limits.SaveRuleAsync(connection.Id, new(rule.Revision, false, rule.Period,
+            rule.WarningPercent, rule.TokenLimit, null, null, rule.TimeZoneId), default);
+        await Scan();
+        await Scan();
+        Assert.Equal(2, dispatcher.Enqueued.Count);
+        await Task.WhenAll(dispatcher.Enqueued.Select(Deliver));
+        var result = await Worker(db).GetAsync(queued.ClientRequestId, default);
+        Assert.Equal(queued.LogId, result.LogId);
+        Assert.Equal(AiAsrJobStatus.Succeeded, result.Status);
+        Assert.Equal("完整后台转写", result.ResponseText);
+        Assert.True(result.Diagnostics.ProviderAttempted);
+        Assert.Equal(1, preset.Calls);
+        Assert.Equal(1, (await db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == result.LogId)).AttemptNumber);
+    }
+
+    [SkippableFact]
+    [Trait("DataSource", "RealDb")]
     public async Task Postgres_migration_restart_and_concurrent_claim_allow_only_one_provider_call()
     {
         await using var database = await TempMigrationDatabase.CreateAsync(
@@ -552,7 +620,10 @@ public sealed class AiAsrJobServiceTests
 
             await using var dispatchDb = new PimDbContext(PostgresOptions(database.ConnectionString));
             await new AiAsrJobDispatchJob(dispatchDb, dispatcher,
-                NullLogger<AiAsrJobDispatchJob>.Instance).RunAsync(CancellationToken.None);
+                NullLogger<AiAsrJobDispatchJob>.Instance,
+                Service(dispatchDb, owner, files, secrets, new AiAsrPresetRegistry([preset]), dispatcher,
+                    scopes.GetRequiredService<IServiceScopeFactory>(), new AiUsageLimitService(dispatchDb, owner)))
+                .RunAsync(CancellationToken.None);
             Assert.Empty(dispatcher.Enqueued);
 
             await inspect.AiAsrJobs.ExecuteUpdateAsync(update => update

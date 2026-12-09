@@ -38,6 +38,9 @@ public sealed class AiAsrJobService(
     private const double EstimatedCompletionTokensPerAudioSecond = 2318d / 507.924d;
     private static readonly TimeSpan PreparationLease = TimeSpan.FromMinutes(10);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    // Private durable state; clients see Blocked with an unfinished, unattempted job.
+    private const string WaitingForQuota = "waiting_for_quota";
+    private const string QuotaWaitMessage = "因单项额度已达上限，本任务未发送；调整上限或进入新周期后自动继续";
 
     public async Task<AiAsrJobResultDto> SubmitAsync(AiAsrCallRequest request, CancellationToken ct)
     {
@@ -188,7 +191,7 @@ public sealed class AiAsrJobService(
                 outcomeKnown: true, "检查文件来源后明确新建请求", null, false);
         }
 
-        if (!await MarkQueuedAsync(owner, request.ClientRequestId, log.Id, ct))
+        if (!await MarkQueuedAsync(job, ct))
         {
             var current = await FindAsync(owner, request.ClientRequestId, ct)
                 ?? throw new DomainException(40901, "异步ASR任务在准备期间已变化");
@@ -226,8 +229,9 @@ public sealed class AiAsrJobService(
             ?? throw new DomainException(40401, "尚未找到本次异步ASR任务");
         if (Terminal(job.Status)) return await DescribeAsync(job, true, ct);
         if (job.Status == "cancelling") return await DescribeAsync(job, true, ct);
-        if (job.Status is "preparing" or "queued")
+        if (job.Status is "preparing" or "queued" or WaitingForQuota)
         {
+            var auditStatus = job.Status == WaitingForQuota ? "blocked" : job.Status;
             if (db.Database.IsRelational())
             {
                 var won = false;
@@ -249,7 +253,7 @@ public sealed class AiAsrJobService(
                     if (won)
                     {
                         var logUpdated = await db.AiRequestLogs.Where(x => x.Id == job.LogId &&
-                                x.UserId == owner && x.Status == job.Status)
+                                x.UserId == owner && x.Status == auditStatus)
                             .ExecuteUpdateAsync(update => update
                                 .SetProperty(x => x.Status, "cancelled")
                                 .SetProperty(x => x.ErrorCode, "user_cancelled_before_send")
@@ -264,7 +268,6 @@ public sealed class AiAsrJobService(
             }
             else
             {
-                var priorStatus = job.Status;
                 var trackedJob = db.AiAsrJobs.Local.SingleOrDefault(x => x.Id == job.Id) ?? job;
                 if (!ReferenceEquals(trackedJob, job))
                     db.Entry(trackedJob).CurrentValues.SetValues(job);
@@ -277,7 +280,7 @@ public sealed class AiAsrJobService(
                 trackedJob.CancelRequestedAt = now;
                 trackedJob.FinishedAt = now;
                 var log = await db.AiRequestLogs.SingleOrDefaultAsync(x => x.Id == job.LogId, ct);
-                if (log is not null && log.Status == priorStatus)
+                if (log is not null && log.Status == auditStatus)
                 {
                     log.Status = "cancelled";
                     log.ErrorCode = "user_cancelled_before_send";
@@ -422,11 +425,13 @@ public sealed class AiAsrJobService(
                     log.Purpose, TimeSpan.FromSeconds(job.TimeoutSeconds + 120), ct);
                 if (!decision.Allowed)
                 {
-                    await CompleteAsync(job, log, "blocked",
+                    var waitForQuota = decision.ErrorCode == "usage_limit_reached" && !job.ProviderAttempted;
+                    await CompleteAsync(job, log, waitForQuota ? WaitingForQuota : "blocked",
                         decision.ErrorCode ?? "usage_limit_blocked",
-                        decision.Message ?? "AI用量限制拒绝本次调用",
+                        waitForQuota ? QuotaWaitMessage : decision.Message ?? "AI用量限制拒绝本次调用",
                         "usage_limit", true,
-                        "核对AI用量限制后明确新建请求", null, false, false, false, null,
+                        waitForQuota ? null : "核对AI用量限制后明确新建请求",
+                        null, false, false, false, null,
                         CancellationToken.None);
                     return;
                 }
@@ -775,43 +780,90 @@ public sealed class AiAsrJobService(
         return true;
     }
 
-    private async Task<bool> MarkQueuedAsync(Guid owner, Guid clientRequestId, Guid logId,
-        CancellationToken ct)
+    internal async Task ResumeQuotaWaitersAsync(CancellationToken ct)
     {
+        if (usageLimits is null) return;
+        var waiting = from job in db.AiAsrJobs.AsNoTracking()
+            join log in db.AiRequestLogs.AsNoTracking() on job.LogId equals log.Id
+            where job.Status == WaitingForQuota && !job.ProviderAttempted && job.CancelRequestedAt == null
+                && log.UserId == job.OwnerId && log.Status == "blocked" && log.ProviderConnectionId != null
+            select new { Job = job, ConnectionId = log.ProviderConnectionId!.Value };
+
+        // Check a connection's accounting once per scan, regardless of its backlog. Release
+        // the oldest waiter first so these jobs do not race each other for a single lease.
+        // A newer queued intent has not consumed that lease and must not starve older work.
+        var connections = await waiting.Select(x => x.ConnectionId).Distinct().ToListAsync(ct);
+        foreach (var connectionId in connections)
+        {
+            if (!await usageLimits.CanResumeAsync(connectionId, ct)) continue;
+            var job = await waiting.Where(x => x.ConnectionId == connectionId)
+                .Where(x => !db.AiRequestLogs.Any(active => active.ProviderConnectionId == x.ConnectionId &&
+                    active.Purpose == "ai.asr-job" && (active.Status == "queued" || active.Status == "running") &&
+                    (active.InitiatedAt ?? active.StartedAt) <= x.Job.CreatedAt))
+                .OrderBy(x => x.Job.CreatedAt).ThenBy(x => x.Job.Id)
+                .Select(x => x.Job).FirstOrDefaultAsync(ct);
+            if (job is not null) await MarkQueuedAsync(job, ct);
+        }
+    }
+
+    private async Task<bool> MarkQueuedAsync(AiAsrJobEntity source, CancellationToken ct)
+    {
+        var priorStatus = source.Status;
+        var auditStatus = priorStatus == WaitingForQuota ? "blocked" : "preparing";
+        var jobs = db.AiAsrJobs.Where(x => x.Id == source.Id && x.OwnerId == source.OwnerId &&
+            x.Status == priorStatus && !x.ProviderAttempted && x.CancelRequestedAt == null);
+        var logs = db.AiRequestLogs.Where(x => x.Id == source.LogId && x.UserId == source.OwnerId &&
+            x.Status == auditStatus);
+        // On resumption both the public diagnostics and the audit belong to the queued job again.
+        source.AbortSource = "none";
+        source.OutcomeKnown = false;
+        var metadata = JobMetadata(source, false, false, false, false, null);
         if (db.Database.IsRelational())
         {
             var updated = 0;
             await ExecuteAtomicAsync(async () =>
             {
-                updated = await db.AiAsrJobs.Where(x => x.OwnerId == owner &&
-                        x.ClientRequestId == clientRequestId && x.LogId == logId &&
-                        x.Status == "preparing")
-                    .ExecuteUpdateAsync(update => update
+                updated = await jobs.ExecuteUpdateAsync(update => update
                         .SetProperty(x => x.Status, "queued")
+                        .SetProperty(x => x.StartedAt, (DateTimeOffset?)null)
+                        .SetProperty(x => x.AttemptNumber, 0)
+                        .SetProperty(x => x.ErrorCode, (string?)null)
+                        .SetProperty(x => x.ErrorMessage, (string?)null)
+                        .SetProperty(x => x.NextAction, (string?)null)
+                        .SetProperty(x => x.AbortSource, "none")
+                        .SetProperty(x => x.OutcomeKnown, false)
                         .SetProperty(x => x.ExecutionExpiresAt, (DateTimeOffset?)null), ct);
                 if (updated == 1)
                 {
-                    var logUpdated = await db.AiRequestLogs.Where(x => x.Id == logId && x.UserId == owner &&
-                            x.Status == "preparing")
-                        .ExecuteUpdateAsync(update => update
+                    var logUpdated = await logs.ExecuteUpdateAsync(update => update
                             .SetProperty(x => x.Status, "queued")
+                            .SetProperty(x => x.AttemptNumber, 0)
+                            .SetProperty(x => x.ErrorCode, (string?)null)
+                            .SetProperty(x => x.ErrorMessage, (string?)null)
+                            .SetProperty(x => x.MetadataJson, metadata)
                             .SetProperty(x => x.ExecutionExpiresAt, (DateTimeOffset?)null), ct);
                     if (logUpdated != 1)
                         throw new InvalidOperationException(
-                            "ASR job queue transition lost its preparation audit row");
+                            "ASR job queue transition lost its audit row");
                 }
             }, ct);
             return updated == 1;
         }
 
-        var job = await db.AiAsrJobs.SingleOrDefaultAsync(x => x.OwnerId == owner &&
-            x.ClientRequestId == clientRequestId && x.LogId == logId, ct);
-        if (job is null || job.Status != "preparing") return false;
+        var job = await jobs.SingleOrDefaultAsync(ct);
+        if (job is null) return false;
+        var log = await logs.SingleAsync(ct);
         job.Status = "queued";
+        job.StartedAt = null;
+        job.AttemptNumber = 0;
+        job.ErrorCode = job.ErrorMessage = job.NextAction = null;
+        job.AbortSource = "none";
+        job.OutcomeKnown = false;
         job.ExecutionExpiresAt = null;
-        var log = await db.AiRequestLogs.SingleAsync(x => x.Id == logId && x.UserId == owner &&
-            x.Status == "preparing", ct);
         log.Status = "queued";
+        log.AttemptNumber = 0;
+        log.ErrorCode = log.ErrorMessage = null;
+        log.MetadataJson = metadata;
         log.ExecutionExpiresAt = null;
         await db.SaveChangesAsync(ct);
         return true;
@@ -969,6 +1021,8 @@ public sealed class AiAsrJobService(
         var now = DateTimeOffset.UtcNow;
         void Prepare(AiAsrJobEntity current)
         {
+            job.StartedAt = current.StartedAt;
+            job.AttemptNumber = current.AttemptNumber;
             job.GatewayStatus = current.GatewayStatus ?? job.GatewayStatus;
             job.GatewayName = current.GatewayName ?? job.GatewayName;
             job.GatewayEvidenceSource = current.GatewayEvidenceSource ?? job.GatewayEvidenceSource;
@@ -976,6 +1030,15 @@ public sealed class AiAsrJobService(
             var cancelArrivedLate = current.Status == "cancelling" && status == "succeeded";
             var attempted = providerAttemptedOverride ??
                 (current.ProviderAttempted || job.ProviderAttempted || providerAttempted);
+            if (status == WaitingForQuota && current.CancelRequestedAt is not null)
+            {
+                status = "cancelled";
+                errorCode = "user_cancelled_before_send";
+                errorMessage = "任务在发送服务商前已由用户取消";
+                abortSource = "user";
+                nextAction = "如需转写，请明确新建请求";
+            }
+            job.CancelRequestedAt = current.CancelRequestedAt;
             job.Status = status;
             job.AbortSource = cancelArrivedLate ? "user_cancel_late" : abortSource;
             job.OutcomeKnown = outcomeKnown;
@@ -987,13 +1050,14 @@ public sealed class AiAsrJobService(
             job.NextAction = cancelArrivedLate
                 ? "取消请求到达时服务商已完成；结果已保留，请核对后使用"
                 : nextAction;
-            job.FinishedAt = now;
+            job.FinishedAt = status == WaitingForQuota ? null : now;
             job.ExecutionExpiresAt = null;
-            log.Status = status;
+            log.Status = status == WaitingForQuota ? "blocked" : status;
             log.ErrorCode = errorCode;
             log.ErrorMessage = job.ErrorMessage;
-            log.FinishedAt = now;
-            log.DurationMs = (long)(now - log.StartedAt).TotalMilliseconds;
+            log.FinishedAt = job.FinishedAt;
+            log.DurationMs = job.FinishedAt is null ? null : (long)(now - log.StartedAt).TotalMilliseconds;
+            log.ExecutionExpiresAt = null;
             log.OutputChars = log.ResponseText?.Length ?? 0;
             log.OutputHash = Hash(log.ResponseText ?? log.ResponseRawJson);
             if (responseBody is not null)
@@ -1053,6 +1117,7 @@ public sealed class AiAsrJobService(
                         .SetProperty(x => x.ErrorCode, log.ErrorCode)
                         .SetProperty(x => x.ErrorMessage, log.ErrorMessage)
                         .SetProperty(x => x.FinishedAt, log.FinishedAt)
+                        .SetProperty(x => x.ExecutionExpiresAt, (DateTimeOffset?)null)
                         .SetProperty(x => x.DurationMs, log.DurationMs)
                         .SetProperty(x => x.OutputChars, log.OutputChars)
                         .SetProperty(x => x.OutputHash, log.OutputHash)
@@ -1276,7 +1341,7 @@ public sealed class AiAsrJobService(
         "incomplete" => AiAsrJobStatus.Incomplete,
         "timed_out" => AiAsrJobStatus.TimedOut,
         "cancelled" => AiAsrJobStatus.Cancelled,
-        "blocked" => AiAsrJobStatus.Blocked,
+        "blocked" or WaitingForQuota => AiAsrJobStatus.Blocked,
         _ => AiAsrJobStatus.Failed
     };
 

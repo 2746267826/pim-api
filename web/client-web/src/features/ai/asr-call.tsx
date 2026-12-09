@@ -28,12 +28,18 @@ const terminalJobStatuses: AsrJobStatus[] = ['Succeeded', 'Incomplete', 'Failed'
 const GATEWAY_STATUSES = new Set([502, 503, 504, 524])
 const POLL_RETRY_DELAYS = [1500, 3000, 6000, 12000, 20000]
 
-function isJobTerminal(status: AsrJobStatus) {
-  return terminalJobStatuses.includes(status)
+function isWaitingForQuota(result: AsrJobResult) {
+  return result.status === 'Blocked' && result.errorCode === 'usage_limit_reached'
+    && result.finishedAt === null && !result.diagnostics.providerAttempted
+}
+
+function isJobTerminal(result: AsrJobResult) {
+  return terminalJobStatuses.includes(result.status) && !isWaitingForQuota(result)
 }
 
 function jobGuidance(result: AsrJobResult) {
   const d = result.diagnostics
+  if (isWaitingForQuota(result)) return result.errorMessage ?? '因单项额度已达上限，本任务未发送；调整上限或进入新周期后自动继续'
   if (result.status === 'Queued') return '任务已持久化排队。关闭页面或停止轮询不会取消服务端任务。'
   if (result.status === 'Succeeded') return '后台转写已完成，结果已从持久记录读取。'
   if (result.status === 'Running') return '后台正在调用ASR服务商。浏览器连接已不再承担等待，离开页面不会切断模型调用。'
@@ -211,12 +217,13 @@ export function AsrCall({ userId, models, settings, changed, showDetail, renderS
     }
   }, [userId])
   useEffect(() => {
-    if (!submitted || (result && isJobTerminal(result.status))) return
+    if (!submitted || (result && isJobTerminal(result))) return
     let disposed = false
     let timer = 0
     const schedule = () => {
-      const delay = POLL_RETRY_DELAYS[Math.min(pollFailures.current,
-        POLL_RETRY_DELAYS.length - 1)]
+      const delay = result && isWaitingForQuota(result)
+        ? 15000
+        : POLL_RETRY_DELAYS[Math.min(pollFailures.current, POLL_RETRY_DELAYS.length - 1)]
       timer = window.setTimeout(() => { void poll() }, delay)
     }
     const poll = async () => {
@@ -228,7 +235,7 @@ export function AsrCall({ userId, models, settings, changed, showDetail, renderS
         if (disposed) return
         pollFailures.current = 0
         setResult(next)
-        if (isJobTerminal(next.status)) { changed(); return }
+        if (isJobTerminal(next)) { changed(); return }
       } catch (error) {
         if (disposed || (error instanceof DOMException && error.name === 'AbortError')) return
         pollFailures.current += 1
@@ -383,7 +390,7 @@ export function AsrCall({ userId, models, settings, changed, showDetail, renderS
   }
 
   async function cancelJob() {
-    if (!submitted || !result || isJobTerminal(result.status) || pending) return
+    if (!submitted || !result || isJobTerminal(result) || pending) return
     const epoch = ownerEpoch.current
     setPending(true)
     try {
@@ -484,7 +491,7 @@ export function AsrCall({ userId, models, settings, changed, showDetail, renderS
     </div>}
     <div className="flex flex-wrap gap-2"><Button variant="primary" loading={pending && result === null} disabled={locked || !ready || !canSend} onClick={() => void (sourceKind === 'file' ? send() : sendUrl())}>{sourceKind === 'file' ? '提交后台转写' : '确认发送URL并转写'}</Button>
       {pending && submitted && result === null && <Button variant="secondary" onClick={() => abort.current?.abort()}>停止等待提交</Button>}
-      {submitted && result && !isJobTerminal(result.status) && <Button variant="secondary" loading={pending} disabled={pending} onClick={() => void cancelJob()}>取消任务</Button>}
+      {submitted && result && !isJobTerminal(result) && <Button variant="secondary" loading={pending} disabled={pending} onClick={() => void cancelJob()}>取消任务</Button>}
       {submitted && !pending && <><Button variant="secondary" onClick={() => void lookupJob()}>核对ASR任务</Button>
         <Button variant="ghost" onClick={newCall}>新建一次ASR调用</Button></>}
       {resumeId && !submitted && <Button variant="secondary" loading={pending} disabled={pending} onClick={() => void resumeJob()}>恢复原ASR任务</Button>}
@@ -495,7 +502,7 @@ export function AsrCall({ userId, models, settings, changed, showDetail, renderS
     {message && <p role="alert" className="rounded-ctl bg-surface p-3 text-sm text-text-2">{message}</p>}
     {result && <div className="space-y-3 rounded-ctl border border-border p-4"><div className="flex flex-wrap items-center justify-between gap-2">{renderStatus(result.status)}<Button variant="ghost" size="sm" onClick={() => showDetail(result.logId)}>查看ASR完整记录</Button></div>
       <p role="status" className="rounded-ctl border border-border bg-surface p-3 text-xs leading-5 text-text-2">{jobGuidance(result)}</p>
-      {result.errorMessage && <p role="alert" className="text-sm text-text-2">{result.errorMessage}</p>}
+      {result.errorMessage && !isWaitingForQuota(result) && <p role="alert" className="text-sm text-text-2">{result.errorMessage}</p>}
       <div className="grid gap-1 text-xs text-text-3 sm:grid-cols-2">
         <span>中断来源：{result.diagnostics.abortSource}</span>
         <span>结果已知：{result.diagnostics.outcomeKnown ? '是' : '否'}</span>
