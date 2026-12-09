@@ -2,6 +2,7 @@ using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -13,10 +14,11 @@ using Pim.Module.Files.DTOs;
 using Pim.Module.Files.Entities;
 using Pim.UnitTests.Harness.RealDb;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Pim.UnitTests.Api;
 
-public sealed class FileDirectoryIdentityE2ETests
+public sealed class FileDirectoryIdentityE2ETests(ITestOutputHelper output)
 {
     [Fact]
     public async Task EmptyReplacementConflictsUntilTheSelectedFolderReturns()
@@ -68,18 +70,23 @@ public sealed class FileDirectoryIdentityE2ETests
             Path = selected.Path, ItemType = "folder"
         };
         db.AddRange(cloud, sibling);
+        db.Add(new FileItemEntity
+        {
+            ProviderId = disk, Path = "/selected/stale", Name = "stale", ExternalFileId = "stale-child",
+            ParentExternalFileId = replacement.ExternalFileId, ItemType = "file"
+        });
         await db.SaveChangesAsync();
+        AssertPage(await ReadPage(client, guarded), selected.Id, 1, child.Id);
         await AssertError(await client.GetAsync(ListUrl(cloud.Id, selected.Path, selected.Id)), HttpStatusCode.NotFound, 5304);
         AssertPage(await ReadPage(client, ListUrl(cloud.Id, sibling.Path, sibling.Id)), sibling.Id, 0);
     }
 
     [SkippableFact]
     [Trait("DataSource", "RealDb")]
-    public async Task CountAndPageKeepTheSameFolderWhenAnotherRequestReplacesItAfterCounting()
+    public async Task ReplacingFolderBetweenReadsCannotReturnAnEmptyPageForTheOriginalFolder()
     {
         await using var database = await TempMigrationDatabase.CreateAsync("k03_folder_page");
         var root = Directory.CreateTempSubdirectory("k03-folder-page-");
-        var afterCount = new AfterFileCount();
         try
         {
             using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
@@ -95,9 +102,10 @@ public sealed class FileDirectoryIdentityE2ETests
                     .ConfigureServices(services =>
                     {
                         services.RemoveAll<DbContextOptions<PimDbContext>>();
-                        services.AddDbContext<PimDbContext>(options => options
+                        services.AddSingleton<DirectoryReads>();
+                        services.AddDbContext<PimDbContext>((sp, options) => options
                             .UseNpgsql(database.ConnectionString, pg => pg.EnableRetryOnFailure(3))
-                            .AddInterceptors(afterCount));
+                            .AddInterceptors(sp.GetRequiredService<DirectoryReads>()));
                     });
             });
             var owner = await AuthRegistrationTestHost.InitializeFirstAdminAndLoginAsync(factory, "snapshot-owner");
@@ -106,26 +114,50 @@ public sealed class FileDirectoryIdentityE2ETests
             var f = await CreateFolder(client, disk, "/selected");
             var g = await CreateFolder(client, disk, "/standby");
             var child = await CreateFolder(client, disk, "/selected/member");
-            // A stale indexed path cannot make another folder's child a member of F.
-            database.Db.Add(new FileItemEntity
-            {
-                ProviderId = disk, Path = "/selected/stale", Name = "stale", ExternalFileId = "stale-child",
-                ParentExternalFileId = g.ExternalFileId, ItemType = "file"
-            });
-            await database.Db.SaveChangesAsync();
-
-            afterCount.OnCount = async () =>
-            {
-                await Rename(client, f.Id, "away");
-                await Rename(client, g.Id, "selected");
-            };
             var url = ListUrl(disk, "/selected", f.Id);
-            var page = await ReadPage(client, url);
-            Assert.True(afterCount.Committed);
-            AssertPage(page, f.Id, 1, child.Id);
-            Assert.Equal(f.ExternalFileId, page.Items[0].ParentExternalFileId);
-            await AssertError(await client.GetAsync(url), HttpStatusCode.Conflict, 40901);
-            AssertPage(await ReadPage(client, ListUrl(disk, "/selected", g.Id)), g.Id, 0);
+            var reads = factory.Services.GetRequiredService<DirectoryReads>();
+            var boundaries = 0;
+            reads.AfterRead = () => { boundaries++; return Task.CompletedTask; };
+            var before = await ReadPage(client, url);
+            reads.AfterRead = null;
+            Assert.Equal(child.Id, Assert.Single(before.Items).Id);
+            Assert.Equal(1, before.TotalCount);
+            Assert.True(boundaries > 0, "The guarded request must reach the isolated file database.");
+
+            // Swap after each observed file-data statement, including the identity read.
+            // A single-statement implementation has one boundary; a separate COUNT is optional.
+            for (var boundary = 1; boundary <= boundaries; boundary++)
+            {
+                var observed = 0;
+                var committed = false;
+                reads.AfterRead = async () =>
+                {
+                    if (++observed != boundary) return;
+                    await Rename(client, f.Id, "away");
+                    await Rename(client, g.Id, "selected");
+                    committed = true;
+                };
+                using var response = await client.GetAsync(url);
+                reads.AfterRead = null;
+                Assert.True(committed, $"The writer did not replace F at read {boundary} of {boundaries}.");
+                if (response.StatusCode == HttpStatusCode.Conflict)
+                {
+                    await AssertError(response, HttpStatusCode.Conflict, 40901);
+                    output.WriteLine($"read={boundary}/{boundaries} expected={f.Id} conflict=409/40901");
+                }
+                else
+                {
+                    var page = (await Data<ObservedListing>(response)).Result;
+                    output.WriteLine($"read={boundary}/{boundaries} expected={f.Id} folder={page.FolderId} count={page.TotalCount} rows={page.Items.Count}");
+                    AssertPage(page, f.Id, 1, child.Id);
+                    var member = Assert.Single(page.Items);
+                    Assert.Equal((disk, f.ExternalFileId, "/selected/member"), (member.ProviderId, member.ParentExternalFileId, member.Path));
+                }
+                await AssertError(await client.GetAsync(url), HttpStatusCode.Conflict, 40901);
+                AssertPage(await ReadPage(client, ListUrl(disk, "/selected", g.Id)), g.Id, 0);
+                await Rename(client, g.Id, "standby");
+                await Rename(client, f.Id, "selected");
+            }
         }
         finally
         {
@@ -133,21 +165,17 @@ public sealed class FileDirectoryIdentityE2ETests
         }
     }
 
-    private sealed class AfterFileCount : DbCommandInterceptor
+    private sealed class DirectoryReads(IHttpContextAccessor http) : DbCommandInterceptor
     {
-        public Func<Task>? OnCount;
-        public bool Committed { get; private set; }
+        public Func<Task>? AfterRead { get; set; }
 
         public override async ValueTask<DbDataReader> ReaderExecutedAsync(DbCommand command,
             CommandExecutedEventData eventData, DbDataReader result, CancellationToken cancellationToken = default)
         {
-            if (command.CommandText.Contains("count(*)", StringComparison.OrdinalIgnoreCase)
+            if (http.HttpContext?.Request.Path == "/api/v1/files/items"
                 && command.CommandText.Contains("file_items", StringComparison.Ordinal)
-                && Interlocked.Exchange(ref OnCount, null) is { } change)
-            {
-                await change();
-                Committed = true;
-            }
+                && AfterRead is { } observe)
+                await observe();
             return result;
         }
     }
