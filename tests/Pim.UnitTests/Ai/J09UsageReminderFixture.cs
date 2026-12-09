@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Http;
 using Pim.Core.Ai;
 using Pim.Core.Common;
 using Pim.Infrastructure.Ai;
@@ -20,6 +21,7 @@ namespace Pim.UnitTests.Ai;
 public sealed class J09UsageReminderFixture : IAsyncLifetime
 {
     private const string Api = "/api/v1/ai";
+    private static readonly SemaphoreSlim ReceiptWriter = new(1, 1);
     private readonly AiAsrEndpointFixture _host = new();
     private readonly WebApplicationFactory<Program> _factory;
     private readonly ManualDispatcher _dispatcher = new();
@@ -38,6 +40,9 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
             services.AddScoped<AiAsrJob>();
             services.AddHttpClient(AiProfileChatClientFactory.ClientName)
                 .ConfigurePrimaryHttpMessageHandler(() => _provider);
+            services.Configure<HttpClientFactoryOptions>(AiProfileChatClientFactory.ClientName, options =>
+                options.HttpMessageHandlerBuilderActions.Add(builder =>
+                    builder.AdditionalHandlers.Insert(0, new TransportClock(_clock))));
         }));
     }
 
@@ -58,6 +63,7 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
     public async Task<AiUsageLimitRuleDto> CreateRuleAsync(decimal? costLimit = 10m)
     {
         _clock.Now = DateTimeOffset.UtcNow;
+        _clock.NextTransportAt = null;
         var connection = await Read<AiProviderConnectionDto>(_client.PostAsJsonAsync(
             $"{Api}/connections", new SaveAiProviderConnectionRequest($"J09-{Guid.NewGuid():N}")));
         return await SaveRuleAsync(connection.Limit, "CNY", costLimit: costLimit);
@@ -123,6 +129,7 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
 
     public int ProviderCalls => _provider.Calls;
     public void SetTime(DateTimeOffset now) => _clock.Now = now;
+    public void SetNextTransportTime(DateTimeOffset now) => _clock.NextTransportAt = now;
     public void FailNextProviderCall() => _provider.FailNext = true;
 
     public HeldProviderReply HoldNextReply(int totalTokens)
@@ -186,18 +193,46 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
         return envelope.Data;
     }
 
-    internal static async Task ReportAsync(ITestOutputHelper output, object observation)
+    internal static async Task ReportAsync(ITestOutputHelper output, object observation, string? receiptName = null)
     {
         var row = JsonSerializer.Serialize(observation);
         output.WriteLine(row);
-        if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary)
+        if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is not { Length: > 0 } summary) return;
+        await ReceiptWriter.WaitAsync();
+        try
+        {
             await File.AppendAllTextAsync(summary, $"\nJ09 ASR readback\n\n```json\n{row}\n```\n");
+            // The shard uses minimal VSTest logging. Its artifact step records the job
+            // environment, which makes these named synthetic readbacks retrievable via gh.
+            if (receiptName is not null && Environment.GetEnvironmentVariable("GITHUB_ENV") is { Length: > 0 } env)
+                await File.AppendAllTextAsync(env, $"PIM_J09_READBACK_{receiptName}={row}\n");
+        }
+        finally
+        {
+            ReceiptWriter.Release();
+        }
     }
 
     private sealed class TestClock(DateTimeOffset now) : TimeProvider
     {
         public DateTimeOffset Now { get; set; } = now;
+        public DateTimeOffset? NextTransportAt { get; set; }
         public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    // Simulate time spent preparing an SDK request after the worker has claimed it and
+    // checked its quota. The production handler still validates, marks and forwards the send.
+    private sealed class TransportClock(TestClock clock) : DelegatingHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (clock.NextTransportAt is { } dispatchTime)
+            {
+                clock.NextTransportAt = null;
+                clock.Now = dispatchTime;
+            }
+            return base.SendAsync(request, ct);
+        }
     }
 
     private sealed class ManualDispatcher : IAsrJobDispatcher

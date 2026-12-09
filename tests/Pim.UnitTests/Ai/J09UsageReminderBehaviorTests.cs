@@ -224,13 +224,16 @@ public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host, 
         Assert.Equal((AiAsrJobStatus.Blocked, "usage_limit_reached", false),
             (blocked.Status, blocked.ErrorCode, blocked.Diagnostics.ProviderAttempted));
         Assert.Equal(calls, host.ProviderCalls);
+        var unsentAt = (await host.DetailAsync(a.LogId)).InitiatedAt;
 
-        var sentAt = oldMonth.EndsAt;
-        host.SetTime(sentAt);
+        var readyAt = oldMonth.EndsAt;
+        host.SetTime(readyAt);
         var sendMonth = await host.UsageAsync(rule.ConnectionId);
-        Assert.Equal(16, sentAt.UtcDateTime.Hour);
-        Assert.Equal(sentAt, sendMonth.StartsAt);
+        Assert.Equal(16, readyAt.UtcDateTime.Hour);
+        Assert.Equal(readyAt, sendMonth.StartsAt);
         await host.ScanAsync();
+        var sentAt = readyAt.AddSeconds(3);
+        host.SetNextTransportTime(sentAt);
         var reply = host.HoldNextReply(totalTokens: 100);
         var delivery = host.DeliverAsync();
         AiRequestLogDetailDto inFlight;
@@ -263,17 +266,24 @@ public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host, 
             await host.CancelJobAsync(next.ClientRequestId);
 
         await J09UsageReminderFixture.ReportAsync(output, new { scenario = "first-send-period", lateReceipt, a.ClientRequestId, a.LogId,
-            queuedAt, a.AcceptedAt, sentAt, markerAt = inFlight.InitiatedAt, audit.InitiatedAt,
+            queuedAt, a.AcceptedAt, beforeFirstSend = unsentAt, claimedAt = inFlight.StartedAt,
+            sentAt, markerAt = inFlight.InitiatedAt, audit.InitiatedAt,
             audit.FinishedAt, audit.Usage.TotalTokens, oldMonth = oldUsage.CycleKey, oldTokens = oldUsage.TotalTokens,
             sendMonth = sendUsage.CycleKey, sendTokens = sendUsage.TotalTokens,
             receiptMonth = receiptUsage.CycleKey, receiptTokens = receiptUsage.TotalTokens,
             nextTask = next.ClientRequestId, nextLog = next.LogId, nextStatus = nextResult.Status.ToString(),
-            nextResult.ErrorCode, nextResult.Diagnostics.ProviderAttempted, nextCalls });
+            nextResult.ErrorCode, nextResult.Diagnostics.ProviderAttempted, nextCalls },
+            lateReceipt ? "LATE_RECEIPT" : "FIRST_SEND_MONTH");
 
         Assert.Equal((100L, 100L), (oldUsage.TotalTokens, sendUsage.TotalTokens));
+        Assert.Null(unsentAt);
+        Assert.Equal(AiRequestStatus.Running, inFlight.Status);
+        Assert.Null(inFlight.Usage.TotalTokens);
+        Assert.Equal(readyAt, inFlight.StartedAt);
         Assert.Equal(sentAt, inFlight.InitiatedAt);
         Assert.Equal(sentAt, audit.InitiatedAt);
         Assert.Equal(queuedAt, a.AcceptedAt);
+        Assert.Equal(lateReceipt ? sendMonth.EndsAt : sentAt.AddSeconds(1), audit.FinishedAt);
         if (lateReceipt)
         {
             Assert.NotEqual(sendMonth.CycleKey, receiptUsage.CycleKey);
@@ -299,6 +309,7 @@ public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host, 
         Assert.Equal(1, await host.DeliverAsync());
         Assert.Equal("usage_limit_reached", (await ReadSameJobAsync(older)).ErrorCode);
 
+        host.SetTime(older.AcceptedAt.AddSeconds(1));
         var newer = await host.QueueTranscriptionAsync(rule.ConnectionId);
         Assert.Equal(AiAsrJobStatus.Queued, newer.Status);
         await host.SaveRuleAsync(rule, "CNY", tokenLimit: 101);

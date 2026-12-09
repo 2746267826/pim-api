@@ -29,7 +29,7 @@ const GATEWAY_STATUSES = new Set([502, 503, 504, 524])
 const POLL_RETRY_DELAYS = [1500, 3000, 6000, 12000, 20000]
 
 function isWaitingForQuota(result: AsrJobResult) {
-  return result.status === 'Blocked' && result.errorCode === 'usage_limit_reached'
+  return result.status === 'Blocked' && (result.errorCode === 'usage_limit_reached' || result.errorCode === 'usage_limit_busy')
     && result.finishedAt === null && !result.diagnostics.providerAttempted
 }
 
@@ -39,7 +39,9 @@ function isJobTerminal(result: AsrJobResult) {
 
 function jobGuidance(result: AsrJobResult) {
   const d = result.diagnostics
-  if (isWaitingForQuota(result)) return result.errorMessage ?? '因单项额度已达上限，本任务未发送；调整上限或进入新周期后自动继续'
+  if (isWaitingForQuota(result)) return result.errorMessage ?? (result.errorCode === 'usage_limit_busy'
+    ? '同一连接正在处理其他请求，本任务尚未发送，连接空闲且额度允许后自动继续'
+    : '因单项额度已达上限，本任务未发送；调整上限或进入新周期后自动继续')
   if (result.status === 'Queued') return '任务已持久化排队。关闭页面或停止轮询不会取消服务端任务。'
   if (result.status === 'Succeeded') return '后台转写已完成，结果已从持久记录读取。'
   if (result.status === 'Running') return '后台正在调用ASR服务商。浏览器连接已不再承担等待，离开页面不会切断模型调用。'

@@ -435,11 +435,12 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
     }
 
     [SkippableTheory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
     [Trait("DataSource", "RealDb")]
     public async Task Postgres_resumed_job_keeps_its_identity_when_a_competing_job_wins_the_lease(
-        bool competingSendStarted)
+        bool competingSendStarted, bool unrelatedUnknown)
     {
         await using var database = await TempMigrationDatabase.CreateAsync("test_j09_lease_race");
         await database.MigrateAsync();
@@ -511,6 +512,7 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
         dispatcher.Enqueued.Clear();
         var bWork = Deliver(bDelivery, bProvider);
         AiAsrJobResultDto busy;
+        int aCallsAtContention;
         try
         {
             // The real lease transaction is committed and visible to A. B's worker is
@@ -527,11 +529,21 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
             var bRunning = await service.GetAsync(b.ClientRequestId, default);
             Assert.Equal((b.LogId, AiAsrJobStatus.Running, competingSendStarted),
                 (bRunning.LogId, bRunning.Status, bRunning.Diagnostics.ProviderAttempted));
+            if (unrelatedUnknown)
+            {
+                db.AiRequestLogs.Add(new AiRequestLogEntity
+                {
+                    ProviderConnectionId = connection.Id, UserId = owner.UserId, Status = "succeeded",
+                    StartedAt = DateTimeOffset.UtcNow, CorrelationId = "unrelated-missing-usage"
+                });
+                await db.SaveChangesAsync();
+            }
             await Deliver(aDelivery, aProvider);
             busy = await service.GetAsync(a.ClientRequestId, default);
             Assert.Equal(a.LogId, busy.LogId);
             Assert.False(busy.Diagnostics.ProviderAttempted);
-            Assert.Equal(0, aProvider.Calls);
+            aCallsAtContention = aProvider.Calls;
+            Assert.Equal(0, aCallsAtContention);
             await Scan();
             Assert.Empty(dispatcher.Enqueued);
         }
@@ -553,12 +565,20 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
         var result = await service.GetAsync(a.ClientRequestId, default);
         var usage = await limits.GetUsageAsync(connection.Id, null, null, default);
         await J09UsageReminderFixture.ReportAsync(output, new { scenario = "competing-lease",
-            competingSendStarted, taskA = a.ClientRequestId, originalALog = a.LogId, busyLog = busy.LogId,
+            competingSendStarted, unrelatedUnknown, taskA = a.ClientRequestId, originalALog = a.LogId, busyLog = busy.LogId,
             busyStatus = busy.Status.ToString(), busy.ErrorCode, busy.Diagnostics.ProviderAttempted,
-            busy.FinishedAt, aCallsAtContention = 0, taskB = b.ClientRequestId, bLog = bResult.LogId,
+            busy.FinishedAt, aCallsAtContention, taskB = b.ClientRequestId, bLog = bResult.LogId,
             bStatus = bResult.Status.ToString(), bCalls = bProvider.Calls, bResult.ResponseText,
             automaticDeliveries = dispatcher.Enqueued.Count, aLog = result.LogId, aStatus = result.Status.ToString(),
-            aCalls = aProvider.Calls, aText = result.ResponseText, usage.TotalTokens });
+            aCalls = aProvider.Calls, aText = result.ResponseText, usage.TotalTokens },
+            unrelatedUnknown ? "UNRELATED_UNKNOWN" : competingSendStarted ? "LEASE_PENDING_REPLY" : "LEASE_BEFORE_SEND");
+        if (unrelatedUnknown)
+        {
+            Assert.Equal(("usage_limit_unknown", true, AiAsrJobStatus.Blocked, 0, 0),
+                (busy.ErrorCode, busy.FinishedAt.HasValue, result.Status, dispatcher.Enqueued.Count, aProvider.Calls));
+            Assert.Equal(1, usage.TokenUnknownRequestCount);
+            return;
+        }
         Assert.Equal(("usage_limit_busy", true, AiAsrJobStatus.Succeeded, 2, 1),
             (busy.ErrorCode, busy.FinishedAt is null, result.Status, dispatcher.Enqueued.Count, aProvider.Calls));
         Assert.Equal((a.ClientRequestId, a.LogId, "完整后台转写", true),
@@ -1151,9 +1171,9 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
             AiAsrInput audio, string language, CancellationToken ct,
             AiAsrPromptSnapshot? prompt = null)
         {
+            if (AiTextWireCapture.Current is { } wire) await wire.AttemptAsync();
             Calls++;
             LastConnection = connection;
-            AiTextWireCapture.Current?.Attempt();
             Entered?.TrySetResult();
             if (Release is not null)
             {

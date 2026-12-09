@@ -43,6 +43,8 @@ public sealed class AiTextWireCapture : IDisposable
     public bool ResponseTooLarge { get; private set; }
     public bool RequestRejected { get; private set; }
     public bool ProviderAttempted { get; private set; }
+    // A durable worker must commit its first-send marker after validation and before HTTP dispatch.
+    internal Func<Task>? BeforeFirstSend { private get; init; }
     private IReadOnlyList<AiVisionAuditImage>? _images;
     private readonly IReadOnlyList<AiAudioContextInput>? _audio;
     private Func<byte[], string>? _requestAudit;
@@ -110,6 +112,11 @@ public sealed class AiTextWireCapture : IDisposable
         throw new InvalidDataException("SDK音频清单与固定材料不一致，本次未发送模型");
     }
     public void Attempt() => ProviderAttempted = true;
+    internal async Task AttemptAsync()
+    {
+        if (!ProviderAttempted && BeforeFirstSend is not null) await BeforeFirstSend();
+        Attempt();
+    }
     public void Response(byte[] bytes) => ResponseBody = System.Text.Encoding.UTF8.GetString(bytes);
     public void TooLarge() => ResponseTooLarge = true;
     public void Dispose() => Slot.Value = _previous;
@@ -219,7 +226,7 @@ public sealed class AiTextResponseLimitHandler : DelegatingHandler
             foreach (var header in requestContent.Headers) replacement.Headers.TryAddWithoutValidation(header.Key, header.Value);
             request.Content = replacement; requestContent.Dispose();
         }
-        capture?.Attempt();
+        if (capture is not null) await capture.AttemptAsync();
         var response = await base.SendAsync(request, ct);
         try
         {

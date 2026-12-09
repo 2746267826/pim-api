@@ -222,8 +222,12 @@ public sealed class AiUsageLimitService(
     /// Atomic pre-provider check. When a limit is enabled this also takes a connection-wide
     /// lease, so two requests cannot both read "under the limit" and send concurrently.
     /// </summary>
-    public async Task<AiUsageLimitDecision> TryBeginAsync(Guid? connectionId, string requestKey,
-        string purpose, TimeSpan ttl, CancellationToken ct = default)
+    public Task<AiUsageLimitDecision> TryBeginAsync(Guid? connectionId, string requestKey,
+        string purpose, TimeSpan ttl, CancellationToken ct = default) =>
+        TryBeginAsync(connectionId, requestKey, purpose, ttl, ct, resumingQuotaWait: false);
+
+    internal async Task<AiUsageLimitDecision> TryBeginAsync(Guid? connectionId, string requestKey,
+        string purpose, TimeSpan ttl, CancellationToken ct, bool resumingQuotaWait)
     {
         if (connectionId is not { } id) return AiUsageLimitDecision.Allow();
         var key = CleanLeaseText(requestKey, 200, "请求键");
@@ -239,13 +243,25 @@ public sealed class AiUsageLimitService(
                 var rule = await EnabledRuleAsync(lockDb, id, ct);
                 if (rule is null) return AiUsageLimitDecision.Allow();
                 var decision = await CheckRecordedUsageAsync(lockDb, rule, key, now, ct);
-                if (!decision.Allowed) return decision;
+                if (!decision.Allowed && !(resumingQuotaWait && decision.ErrorCode == "usage_limit_unknown"))
+                    return decision;
 
                 await RemoveExpiredLeasesAsync(lockDb, now, ct);
-                if (await lockDb.AiUsageLimitLeases.AsNoTracking()
-                        .AnyAsync(x => x.ConnectionId == id && x.ExpiresAt > now, ct))
+                var holder = await lockDb.AiUsageLimitLeases.AsNoTracking()
+                    .Where(x => x.ConnectionId == id && x.ExpiresAt > now)
+                    .Select(x => x.RequestKey).FirstOrDefaultAsync(ct);
+                if (holder is not null)
+                {
+                    // A live sender may still be awaiting its receipt. The full check above
+                    // takes precedence for reached limits. Only defer unknown coverage if
+                    // the holder's own in-flight row accounts for all missing usage.
+                    if (!decision.Allowed &&
+                        !(await CheckRecordedUsageAsync(lockDb, rule, key, now, ct, holder)).Allowed)
+                        return decision;
                     return AiUsageLimitDecision.Deny("usage_limit_busy",
                         "该连接已有进行中的AI请求；为避免并发请求共同突破用量上限，本次未发送");
+                }
+                if (!decision.Allowed) return decision;
 
                 var lease = new AiUsageLimitLeaseEntity
                 {
@@ -307,10 +323,12 @@ public sealed class AiUsageLimitService(
             x.ConnectionId == connectionId && x.Enabled && (x.TokenLimit != null || x.CostLimit != null), ct);
 
     private static async Task<AiUsageLimitDecision> CheckRecordedUsageAsync(PimDbContext context,
-        AiUsageLimitRuleEntity rule, string? excludedRequestKey, DateTimeOffset now, CancellationToken ct)
+        AiUsageLimitRuleEntity rule, string? excludedRequestKey, DateTimeOffset now, CancellationToken ct,
+        string? pendingLeaseHolder = null)
     {
         var scope = ResolvePeriod(rule.Period, null, now, rule.TimeZoneId);
-        var usage = await ComputeUsageAsync(context, rule.ConnectionId, "", rule, scope, excludedRequestKey, ct);
+        var usage = await ComputeUsageAsync(context, rule.ConnectionId, "", rule, scope, excludedRequestKey, ct,
+            pendingLeaseHolder);
         if (rule.TokenLimit is { } tokenLimit && usage.TotalTokens >= tokenLimit)
             return AiUsageLimitDecision.Deny("usage_limit_reached",
                 "本周期已记录的Token用量已达到该连接上限，未发送模型请求");
@@ -407,11 +425,13 @@ public sealed class AiUsageLimitService(
 
     private static async Task<AiUsageLimitUsageDto> ComputeUsageAsync(PimDbContext usageDb, Guid connectionId,
         string connectionName, AiUsageLimitRuleEntity rule, PeriodScope scope, string? excludedRequestKey,
-        CancellationToken ct)
+        CancellationToken ct, string? pendingLeaseHolder = null)
     {
         var rows = await usageDb.AiRequestLogs.AsNoTracking()
             .Where(x => x.ProviderConnectionId == connectionId && x.Status != "blocked" &&
                         (excludedRequestKey == null || x.CorrelationId != excludedRequestKey) &&
+                        (pendingLeaseHolder == null || x.CorrelationId != pendingLeaseHolder ||
+                         (x.Status != "running" && x.Status != "cancelling")) &&
                         (x.InitiatedAt ?? x.StartedAt) >= scope.StartsAt &&
                         (x.InitiatedAt ?? x.StartedAt) < scope.EndsAt)
             .Select(x => new UsageRow(x.Status, x.TotalTokens, x.EstimatedCost, x.Currency, x.MetadataJson))
