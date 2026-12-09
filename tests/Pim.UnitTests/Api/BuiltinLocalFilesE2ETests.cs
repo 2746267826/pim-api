@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
@@ -43,6 +44,58 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
         var restoredLink = await Data<FileLinkDto>(await client.GetAsync($"/api/v1/files/items/{item.Id}/download-url"));
         Assert.Equal("class note", await anonymous.GetStringAsync(restoredLink.Url));
         Assert.Equal(HttpStatusCode.BadRequest, (await client.DeleteAsync($"/api/v1/files/providers/{disk.Id}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task FirstPreviewOfOriginalUtf8UploadReturnsListedFileBytes()
+    {
+        const string mime = "text/plain; charset=utf-8";
+        const string path = "/参数化.txt";
+        var original = "原生窗口 · UTF-8 读回 🍵\r\n第二行\r\n"u8.ToArray();
+        var owner = await AuthRegistrationTestHost.InitializeFirstAdminAndLoginAsync(_factory, "preview-owner");
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var providers = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+        var disk = Assert.Single(providers, provider => provider.Provider == "local");
+        var uploaded = await SimpleUpload(client, disk.Id, path, original, mime);
+
+        var listing = await Data<FileListResponse>(await client.GetAsync($"/api/v1/files/items?providerId={disk.Id}&path=%2F"));
+        var listed = Assert.Single(listing.Result.Items, item => item.Path == path);
+        Assert.Equal((uploaded.Id, disk.Id, mime), (listed.Id, listed.ProviderId, listed.MimeType));
+        using var signed = await client.GetAsync($"/api/v1/files/items/{listed.Id}/preview-url");
+        var receipt = await signed.Content.ReadFromJsonAsync<ApiResponse<FileLinkDto>>();
+        Assert.Equal((HttpStatusCode.OK, 0), (signed.StatusCode, receipt!.Code));
+        using var anonymous = _factory.CreateClient();
+        using var stream = await anonymous.GetAsync(receipt.Data!.Url);
+        Assert.Equal(HttpStatusCode.OK, stream.StatusCode);
+        Assert.Equal(mime, stream.Content.Headers.ContentType?.ToString());
+        Assert.Null(stream.Content.Headers.ContentDisposition);
+        Assert.Equal("nosniff", Assert.Single(stream.Headers.GetValues("X-Content-Type-Options")));
+        Assert.Equal("default-src 'none'; sandbox", Assert.Single(stream.Headers.GetValues("Content-Security-Policy")));
+        Assert.Equal("no-referrer", Assert.Single(stream.Headers.GetValues("Referrer-Policy")));
+        Assert.True(stream.Headers.CacheControl?.Private);
+        Assert.True(stream.Headers.CacheControl?.NoStore);
+        var bytes = await stream.Content.ReadAsByteArrayAsync();
+        Assert.Equal(original, bytes);
+        Assert.Equal(46, bytes.Length);
+        Assert.Equal("453C3AC3D598EB3735A820F25527C32900D599971F609D33E09E076B3458C169",
+            Convert.ToHexString(SHA256.HashData(bytes)));
+    }
+
+    [Theory]
+    [InlineData("text/html; charset=utf-8")]
+    [InlineData("text/plain; charset=utf-16")]
+    [InlineData("text/plain; charset=")]
+    public async Task UnsupportedUploadCannotGetAPreviewEvenWithTxtExtension(string mime)
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "preview-control");
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var providers = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+        var disk = Assert.Single(providers, provider => provider.Provider == "local");
+        var file = await SimpleUpload(client, disk.Id, "/control.txt", "control"u8.ToArray(), mime);
+        Assert.Equal(mime, file.MimeType);
+        using var response = await client.GetAsync($"/api/v1/files/items/{file.Id}/preview-url");
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(5333, (await AuthRegistrationTestHost.ReadErrorAsync(response)).Code);
     }
 
     [Fact]
@@ -112,7 +165,9 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
     private static async Task<FileItemDto> SimpleUpload(HttpClient client, Guid provider, string path, byte[] data, string mime)
     {
         using var form = new MultipartFormDataContent(); form.Add(new StringContent(provider.ToString()), "providerId"); form.Add(new StringContent(path), "path");
-        var content = new ByteArrayContent(data); content.Headers.ContentType = new MediaTypeHeaderValue(mime); form.Add(content, "file", Path.GetFileName(path));
+        var content = new ByteArrayContent(data);
+        Assert.True(content.Headers.TryAddWithoutValidation("Content-Type", mime));
+        form.Add(content, "file", Path.GetFileName(path));
         return await Data<FileItemDto>(await client.PostAsync("/api/v1/files/items/upload", form));
     }
     private static async Task<T> Data<T>(HttpResponseMessage response)
