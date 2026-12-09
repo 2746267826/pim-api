@@ -169,6 +169,12 @@ public sealed class NoteAsrBatchJobEntity
     [Column("owner_id")] public Guid OwnerId { get; set; }
     [Column("task_id")] public Guid TaskId { get; set; }
     [Column("attempt_id")] public Guid? AttemptId { get; set; }
+    /// <summary>
+    /// Durable source link for failed-slice retries. Initial/full submissions leave this null;
+    /// a unique owner/source index makes the database the single-winner authority so the same
+    /// source job cannot fan out into multiple depth=1 siblings.
+    /// </summary>
+    [Column("retry_source_job_id")] public Guid? RetrySourceJobId { get; set; }
     [Column("intent_json")] public string IntentJson { get; set; } = "{}";
     [Column("status"), MaxLength(32)] public string Status { get; set; } = "Creating";
     [Column("status_raw"), MaxLength(64)] public string? StatusRaw { get; set; }

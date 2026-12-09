@@ -35,7 +35,9 @@ public sealed record NoteAsrBatchSubmissionResultDto(
 
 /// <summary>
 /// Submits only the original failed/missing segments to a new child attempt. Successful segments
-/// are inherited as trusted child evidence and are never re-sent to the provider.
+/// are inherited as trusted child evidence and are never re-sent to the provider. A source job has
+/// at most one durable retry child; <c>ClientTaskId</c> is the replay key for that child, not a
+/// license to fan out additional depth=1 siblings.
 /// </summary>
 public sealed record RetryFailedNoteAsrBatchRequest(
     Guid ClientTaskId,

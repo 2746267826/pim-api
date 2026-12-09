@@ -1767,6 +1767,10 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("attempt_id");
 
+                    b.Property<Guid?>("RetrySourceJobId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("retry_source_job_id");
+
                     b.Property<string>("BaseUrl")
                         .IsRequired()
                         .HasMaxLength(2048)
@@ -1912,6 +1916,10 @@ namespace Pim.Infrastructure.Data.Migrations
 
                     b.HasIndex("OwnerId", "TaskId")
                         .IsUnique();
+
+                    b.HasIndex("OwnerId", "RetrySourceJobId")
+                        .IsUnique()
+                        .HasFilter("\"retry_source_job_id\" IS NOT NULL");
 
                     b.HasIndex("OwnerId", "Status", "UpdatedAt");
 
