@@ -4141,6 +4141,60 @@
         ],
         "type": "object"
       },
+      "NoteAsrSourcesSnapshotDto": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/NoteAsrSourceDto"
+            },
+            "type": "array"
+          },
+          "offset": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "snapshotId": {
+            "type": "string"
+          },
+          "total": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "offset",
+          "snapshotId",
+          "total"
+        ],
+        "type": "object"
+      },
+      "NoteAsrSourcesSnapshotDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NoteAsrSourcesSnapshotDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
       "NoteAsrTaskDto": {
         "additionalProperties": false,
         "properties": {
@@ -8571,7 +8625,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NoteAsrSourcesDtoApiResponse"
+                  "$ref": "#/components/schemas/NoteAsrSourcesSnapshotDtoApiResponse"
                 }
               }
             },

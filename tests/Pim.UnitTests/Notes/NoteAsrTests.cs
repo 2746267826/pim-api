@@ -173,6 +173,46 @@ public sealed class NoteAsrTests : IAsyncLifetime
             JsonNode.DeepEquals(firstAgain, stableFirst) && JsonNode.DeepEquals(lastAgain, stableLast),
             "The source responses for two alternating histories are indistinguishable from a stable " +
             "history. A client can publish A,middle,D although A and D never coexisted while paging.");
+        static string Snapshot(JsonObject page) => page["snapshotId"]!.GetValue<string>();
+        Assert.False(string.IsNullOrWhiteSpace(Snapshot(first)));
+        Assert.Equal(Snapshot(first), Snapshot(firstAgain));
+        Assert.Equal(Snapshot(last), Snapshot(lastAgain));
+        Assert.Equal(Snapshot(stableFirst), Snapshot(stableLast));
+        Assert.NotEqual(Snapshot(first), Snapshot(last));
+        Assert.NotEqual(Snapshot(first), Snapshot(stableFirst));
+        Assert.NotEqual(Snapshot(last), Snapshot(stableLast));
+    }
+
+    [Fact]
+    public async Task SourcesSnapshotChangesForPhaseAndCurrentWithoutAddingOrReorderingVersions()
+    {
+        var original = NoteMaterialUploadStoreTests.Fixture.Create(Array.Empty<int>());
+        await Upload(original);
+        var candidate = NoteMaterialUploadStoreTests.Fixture.Create(Array.Empty<int>(), noteId: original.Request.NoteId);
+        await Begin(candidate);
+        async Task<NoteAsrSourcesSnapshotDto> Read() => await Data<NoteAsrSourcesSnapshotDto>(
+            await _client.GetAsync(Route + "/sources?includeUploading=true"));
+
+        var pending = await Read();
+        // Completing against the stale base changes only the candidate's phase and derived conflict flag.
+        await Upload(candidate);
+        var conflict = await Read();
+        Assert.Equal("Uploading", pending.Items.Single(i => i.VersionId == candidate.Request.VersionId).Phase);
+        Assert.Equal("Conflict", conflict.Items.Single(i => i.VersionId == candidate.Request.VersionId).Phase);
+        Assert.Equal(pending.Items.Select(i => (i.VersionId, i.IsCurrent)),
+            conflict.Items.Select(i => (i.VersionId, i.IsCurrent)));
+        Assert.NotEqual(pending.SnapshotId, conflict.SnapshotId);
+
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await store.PromoteAsync(_owner, candidate.Request.VersionId, original.Request.VersionId);
+        var candidateCurrent = await Read();
+        await store.PromoteAsync(_owner, original.Request.VersionId, candidate.Request.VersionId);
+        var originalCurrent = await Read();
+        Assert.Equal(candidateCurrent.Items.Select(i => (i.VersionId, i.Phase)),
+            originalCurrent.Items.Select(i => (i.VersionId, i.Phase)));
+        Assert.Equal(candidate.Request.VersionId, Assert.Single(candidateCurrent.Items, i => i.IsCurrent).VersionId);
+        Assert.Equal(original.Request.VersionId, Assert.Single(originalCurrent.Items, i => i.IsCurrent).VersionId);
+        Assert.NotEqual(candidateCurrent.SnapshotId, originalCurrent.SnapshotId);
     }
 
     [Fact]
