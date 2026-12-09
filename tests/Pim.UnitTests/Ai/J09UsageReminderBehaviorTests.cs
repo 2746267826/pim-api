@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Pim.Core.Ai;
 using Xunit;
 using Xunit.Abstractions;
@@ -204,6 +203,92 @@ public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host, 
         await ReportReadbackAsync(79, 7, null, result, host.ProviderCalls - calls);
     }
 
+    [Theory]
+    [InlineData(false, "00000000-0000-4000-8000-000000000104")]
+    [InlineData(true, "00000000-0000-4000-8000-000000000105")]
+    public async Task FirstExternalSendOwnsUsageEvenWhenReceiptArrivesInAnotherMonth(
+        bool lateReceipt, string clientRequestId)
+    {
+        var calls = host.ProviderCalls;
+        var rule = await host.CreateRuleAsync(costLimit: null);
+        var oldMonth = await host.UsageAsync(rule.ConnectionId);
+        var queuedAt = oldMonth.EndsAt.AddSeconds(-1);
+        host.SetTime(queuedAt);
+        var a = await host.QueueTranscriptionAsync(rule.ConnectionId, Guid.Parse(clientRequestId));
+        await host.RecordAsync(rule.ConnectionId, 100, null);
+        var oldReminder = Assert.Single(await host.RemindersAsync(rule.ConnectionId));
+        Assert.Equal((oldMonth.CycleKey, "reached", "tokens"),
+            (oldReminder.CycleKey, oldReminder.Level, Assert.Single(oldReminder.Metrics)));
+        await host.DeliverAsync();
+        var blocked = await ReadSameJobAsync(a);
+        Assert.Equal((AiAsrJobStatus.Blocked, "usage_limit_reached", false),
+            (blocked.Status, blocked.ErrorCode, blocked.Diagnostics.ProviderAttempted));
+        Assert.Equal(calls, host.ProviderCalls);
+
+        var sentAt = oldMonth.EndsAt;
+        host.SetTime(sentAt);
+        var sendMonth = await host.UsageAsync(rule.ConnectionId);
+        Assert.Equal(16, sentAt.UtcDateTime.Hour);
+        Assert.Equal(sentAt, sendMonth.StartsAt);
+        await host.ScanAsync();
+        var reply = host.HoldNextReply(totalTokens: 100);
+        var delivery = host.DeliverAsync();
+        AiRequestLogDetailDto inFlight;
+        try
+        {
+            await reply.WaitUntilSentAsync();
+            inFlight = await host.DetailAsync(a.LogId);
+            host.SetTime(lateReceipt ? sendMonth.EndsAt : sentAt.AddSeconds(1));
+        }
+        finally
+        {
+            reply.Release();
+            await delivery;
+        }
+        var completed = await ReadSameJobAsync(a);
+        AssertSucceeded(completed);
+        Assert.Equal(calls + 1, host.ProviderCalls);
+        var audit = await host.DetailAsync(a.LogId);
+        Assert.Equal(100, audit.Usage.TotalTokens);
+        var oldUsage = await host.UsageAsync(rule.ConnectionId, oldMonth.CycleKey);
+        var sendUsage = await host.UsageAsync(rule.ConnectionId, sendMonth.CycleKey);
+        var receiptUsage = await host.UsageAsync(rule.ConnectionId);
+
+        // Exercise real admission while the clock still shows the receipt period.
+        var next = await host.QueueTranscriptionAsync(rule.ConnectionId);
+        await host.DeliverAsync();
+        var nextResult = await ReadSameJobAsync(next);
+        var nextCalls = host.ProviderCalls - calls - 1;
+        if (nextResult.Status == AiAsrJobStatus.Blocked)
+            await host.CancelJobAsync(next.ClientRequestId);
+
+        await J09UsageReminderFixture.ReportAsync(output, new { scenario = "first-send-period", lateReceipt, a.ClientRequestId, a.LogId,
+            queuedAt, a.AcceptedAt, sentAt, markerAt = inFlight.InitiatedAt, audit.InitiatedAt,
+            audit.FinishedAt, audit.Usage.TotalTokens, oldMonth = oldUsage.CycleKey, oldTokens = oldUsage.TotalTokens,
+            sendMonth = sendUsage.CycleKey, sendTokens = sendUsage.TotalTokens,
+            receiptMonth = receiptUsage.CycleKey, receiptTokens = receiptUsage.TotalTokens,
+            nextTask = next.ClientRequestId, nextLog = next.LogId, nextStatus = nextResult.Status.ToString(),
+            nextResult.ErrorCode, nextResult.Diagnostics.ProviderAttempted, nextCalls });
+
+        Assert.Equal((100L, 100L), (oldUsage.TotalTokens, sendUsage.TotalTokens));
+        Assert.Equal(sentAt, inFlight.InitiatedAt);
+        Assert.Equal(sentAt, audit.InitiatedAt);
+        Assert.Equal(queuedAt, a.AcceptedAt);
+        if (lateReceipt)
+        {
+            Assert.NotEqual(sendMonth.CycleKey, receiptUsage.CycleKey);
+            Assert.Null(receiptUsage.TotalTokens);
+            AssertSucceeded(nextResult);
+            Assert.Equal(1, nextCalls);
+        }
+        else
+        {
+            Assert.Equal(sendMonth.CycleKey, receiptUsage.CycleKey);
+            Assert.Equal((AiAsrJobStatus.Blocked, "usage_limit_reached", false, 0),
+                (nextResult.Status, nextResult.ErrorCode, nextResult.Diagnostics.ProviderAttempted, nextCalls));
+        }
+    }
+
     [Fact]
     public async Task NewerQueuedWorkDoesNotPreventAnOlderQuotaWaiterFromResuming()
     {
@@ -296,17 +381,12 @@ public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host, 
 
     // The CI console logger lists failures only. Keep the synthetic per-request readbacks
     // in the test output and, when available, the runner's step summary.
-    private async Task ReportReadbackAsync(int tokens, int amount, AiUsageReminderDto? reminder,
-        AiAsrJobResultDto result, int providerCalls)
-    {
-        var row = JsonSerializer.Serialize(new { tokens, amount, reminderId = reminder?.Id,
+    private Task ReportReadbackAsync(int tokens, int amount, AiUsageReminderDto? reminder,
+        AiAsrJobResultDto result, int providerCalls) =>
+        J09UsageReminderFixture.ReportAsync(output, new { tokens, amount, reminderId = reminder?.Id,
             level = reminder?.Level, metrics = reminder?.Metrics, result.ClientRequestId, result.LogId,
             status = result.Status.ToString(), result.ErrorCode, result.Diagnostics.ProviderAttempted,
             providerCalls, result.ResponseText });
-        output.WriteLine(row);
-        if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary)
-            await File.AppendAllTextAsync(summary, $"\nJ09 ASR readback\n\n```json\n{row}\n```\n");
-    }
 
     private static void AssertSucceeded(AiAsrJobResultDto result)
     {

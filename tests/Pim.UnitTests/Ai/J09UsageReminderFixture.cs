@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
+using System.Text.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
@@ -12,6 +13,7 @@ using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.UnitTests.Api;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Pim.UnitTests.Ai;
 
@@ -53,19 +55,19 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
         _host.Dispose();
     }
 
-    public async Task<AiUsageLimitRuleDto> CreateRuleAsync()
+    public async Task<AiUsageLimitRuleDto> CreateRuleAsync(decimal? costLimit = 10m)
     {
         _clock.Now = DateTimeOffset.UtcNow;
         var connection = await Read<AiProviderConnectionDto>(_client.PostAsJsonAsync(
             $"{Api}/connections", new SaveAiProviderConnectionRequest($"J09-{Guid.NewGuid():N}")));
-        return await SaveRuleAsync(connection.Limit, "CNY");
+        return await SaveRuleAsync(connection.Limit, "CNY", costLimit: costLimit);
     }
 
     public Task<AiUsageLimitRuleDto> SaveRuleAsync(AiUsageLimitRuleDto rule, string currency,
-        long tokenLimit = 100) =>
+        long tokenLimit = 100, decimal? costLimit = 10m) =>
         Read<AiUsageLimitRuleDto>(_client.PutAsJsonAsync($"{Api}/connections/{rule.ConnectionId}/usage-limit",
             new SaveAiUsageLimitRuleRequest(rule.Revision, true, AiUsageLimitPeriods.Month, 80,
-                tokenLimit, 10m, currency, "Asia/Shanghai")));
+                tokenLimit, costLimit, costLimit.HasValue ? currency : null, "Asia/Shanghai")));
 
     // Synthetic accounting inputs. All evaluations, merges, read states and job outcomes
     // come from the services registered by the application.
@@ -86,8 +88,12 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
         await db.SaveChangesAsync();
     }
 
-    public Task<AiUsageLimitUsageDto> UsageAsync(Guid id) =>
-        Read<AiUsageLimitUsageDto>(_client.GetAsync($"{Api}/connections/{id}/usage"));
+    public Task<AiUsageLimitUsageDto> UsageAsync(Guid id, string? month = null) =>
+        Read<AiUsageLimitUsageDto>(_client.GetAsync(month is null ? $"{Api}/connections/{id}/usage"
+            : $"{Api}/connections/{id}/usage?period=month&cycleKey={month}"));
+
+    public Task<AiRequestLogDetailDto> DetailAsync(Guid id) =>
+        Read<AiRequestLogDetailDto>(_client.GetAsync($"{Api}/requests/{id}"));
 
     public Task<AiUsageReminderDto[]> RemindersAsync(Guid id, bool unreadOnly = false) =>
         Read<AiUsageReminderDto[]>(_client.GetAsync($"{Api}/usage-reminders?connectionId={id}&unreadOnly={unreadOnly}"));
@@ -118,6 +124,29 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
     public int ProviderCalls => _provider.Calls;
     public void SetTime(DateTimeOffset now) => _clock.Now = now;
     public void FailNextProviderCall() => _provider.FailNext = true;
+
+    public HeldProviderReply HoldNextReply(int totalTokens)
+    {
+        var reply = new HeldProviderReply(totalTokens);
+        _provider.NextReply = reply;
+        return reply;
+    }
+
+    public sealed class HeldProviderReply(int totalTokens)
+    {
+        private readonly TaskCompletionSource _sent = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task WaitUntilSentAsync() => _sent.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        public void Release() => _release.TrySetResult();
+
+        internal async Task<int> ReceiveAsync(CancellationToken ct)
+        {
+            _sent.TrySetResult();
+            await _release.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            return totalTokens;
+        }
+    }
 
     public Task<AiAsrJobResultDto> GetJobAsync(Guid id) =>
         Read<AiAsrJobResultDto>(_client.GetAsync($"{Api}/asr-jobs/{id}"));
@@ -157,6 +186,14 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
         return envelope.Data;
     }
 
+    internal static async Task ReportAsync(ITestOutputHelper output, object observation)
+    {
+        var row = JsonSerializer.Serialize(observation);
+        output.WriteLine(row);
+        if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary)
+            await File.AppendAllTextAsync(summary, $"\nJ09 ASR readback\n\n```json\n{row}\n```\n");
+    }
+
     private sealed class TestClock(DateTimeOffset now) : TimeProvider
     {
         public DateTimeOffset Now { get; set; } = now;
@@ -179,27 +216,33 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
     {
         public int Calls { get; private set; }
         public bool FailNext { get; set; }
+        public HeldProviderReply? NextReply { get; set; }
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Calls++;
             if (FailNext)
             {
                 FailNext = false;
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+                return new HttpResponseMessage(HttpStatusCode.BadRequest)
                 {
                     Content = new StringContent("""{"error":{"message":"synthetic rejection"}}""",
                         Encoding.UTF8, "application/json")
-                });
+                };
             }
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            var reply = NextReply;
+            NextReply = null;
+            var tokens = reply is null ? 5 : await reply.ReceiveAsync(ct);
+            return new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent("""
-                    {"id":"j09","object":"chat.completion","created":1780000000,"model":"mimo-v2.5-asr",
-                     "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"J09 合成转写"}}],
-                     "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}
-                    """, Encoding.UTF8, "application/json")
-            });
+                Content = JsonContent.Create(new
+                {
+                    id = "j09", @object = "chat.completion", created = 1780000000, model = "mimo-v2.5-asr",
+                    choices = new[] { new { index = 0, finish_reason = "stop",
+                        message = new { role = "assistant", content = "J09 合成转写" } } },
+                    usage = new { prompt_tokens = 2, completion_tokens = tokens - 2, total_tokens = tokens }
+                })
+            };
         }
     }
 }
