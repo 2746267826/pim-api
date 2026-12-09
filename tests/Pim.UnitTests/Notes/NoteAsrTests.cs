@@ -117,6 +117,65 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task SourcePagesDistinguishAnInterleavedHistoryFromAStableSetWithTheSameTotal()
+    {
+        for (var i = 0; i < 5; i++)
+            await Upload(NoteMaterialUploadStoreTests.Fixture.Create(Array.Empty<int>()));
+        var sources = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+            Route + "/sources?offset=0&limit=5&includeUploading=true"));
+        Assert.Equal(5, sources.Total);
+        var a = sources.Items[0];
+        var b = sources.Items[1];
+        var middle = sources.Items[2];
+        var c = sources.Items[3];
+        var d = sources.Items[4];
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+
+        async Task Swap(NoteAsrSourceDto[] remove, NoteAsrSourceDto[] restore)
+        {
+            foreach (var source in remove)
+                await store.RecycleAsync(_owner, source.NoteId, expectedRevision: null);
+            foreach (var source in restore)
+                await store.RestoreAsync(_owner, source.NoteId, expectedRevision: null);
+        }
+
+        async Task<JsonObject> Read(int offset, params Guid[] expectedIds)
+        {
+            using var response = await _client.GetAsync(
+                $"{Route}/sources?offset={offset}&limit=2&includeUploading=true");
+            var page = await Data<JsonObject>(response);
+            Assert.Equal(3, page["total"]!.GetValue<int>());
+            Assert.Equal(offset, page["offset"]!.GetValue<int>());
+            Assert.Equal(expectedIds, page["items"]!.AsArray()
+                .Select(row => row!["versionId"]!.GetValue<Guid>()).ToArray());
+            return page;
+        }
+
+        // Serve A,middle,C for the prefix and B,middle,D for the tail. A and D
+        // never coexist, even during the transitions. Rechecking both pages
+        // observes the same disjoint keys with the same phases and current flags.
+        await Swap([b, d], []);
+        var first = await Read(0, a.VersionId, middle.VersionId);
+        await Swap([a, c], [b, d]);
+        var last = await Read(2, d.VersionId);
+        await Swap([d, b], [c, a]);
+        var firstAgain = await Read(0, a.VersionId, middle.VersionId);
+        await Swap([a, c], [b, d]);
+        var lastAgain = await Read(2, d.VersionId);
+
+        // Only now create the stable A,middle,D set as a positive control.
+        await Swap([b], [a]);
+        var stableFirst = await Read(0, a.VersionId, middle.VersionId);
+        var stableLast = await Read(2, d.VersionId);
+        Assert.True(JsonNode.DeepEquals(stableFirst, await Read(0, a.VersionId, middle.VersionId)));
+        Assert.True(JsonNode.DeepEquals(stableLast, await Read(2, d.VersionId)));
+        Assert.False(JsonNode.DeepEquals(first, stableFirst) && JsonNode.DeepEquals(last, stableLast) &&
+            JsonNode.DeepEquals(firstAgain, stableFirst) && JsonNode.DeepEquals(lastAgain, stableLast),
+            "The source responses for two alternating histories are indistinguishable from a stable " +
+            "history. A client can publish A,middle,D although A and D never coexisted while paging.");
+    }
+
+    [Fact]
     public async Task SourcesIncludeUploadingOnlyOnRequestWithStoredPhaseAndStablePaging()
     {
         var submitted = new List<NoteMaterialUploadStoreTests.Fixture>();
