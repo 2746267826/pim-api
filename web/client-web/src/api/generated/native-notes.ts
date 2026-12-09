@@ -1535,7 +1535,7 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["NoteAsrSourcesDtoApiResponse"];
+                        "application/json": components["schemas"]["NoteAsrSourcesSnapshotDtoApiResponse"];
                     };
                 };
                 /** @description Bad Request */
@@ -7858,6 +7858,22 @@ export interface components {
             /** Format: int32 */
             code: number;
             data?: components["schemas"]["NoteAsrSourcesDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NoteAsrSourcesSnapshotDto: {
+            items: components["schemas"]["NoteAsrSourceDto"][];
+            /** Format: int32 */
+            offset: number;
+            snapshotId: string;
+            /** Format: int32 */
+            total: number;
+        };
+        NoteAsrSourcesSnapshotDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NoteAsrSourcesSnapshotDto"];
             message: string;
             /** Format: date-time */
             timestamp: string;

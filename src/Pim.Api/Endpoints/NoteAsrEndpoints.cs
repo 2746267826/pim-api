@@ -22,9 +22,9 @@ public static class NoteAsrEndpoints
             .Produces<ApiResponse<NoteAsrDestinationsDto>>().Produces(401).Produces(403);
         group.MapGet("/sources", async ([FromServices] NoteAsrService service, CancellationToken ct,
             int offset = 0, int limit = 20, bool includeUploading = false) =>
-            Results.Ok(ApiResponse<NoteAsrSourcesDto>.Ok(await service.SourcesAsync(offset, limit,
+            Results.Ok(ApiResponse<NoteAsrSourcesSnapshotDto>.Ok(await service.SourcesAsync(offset, limit,
                 includeUploading, ct))))
-            .Produces<ApiResponse<NoteAsrSourcesDto>>().Produces(400).Produces(401).Produces(403);
+            .Produces<ApiResponse<NoteAsrSourcesSnapshotDto>>().Produces(400).Produces(401).Produces(403);
         group.MapGet("/{taskId:guid}", async (Guid taskId, [FromServices] NoteAsrService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<NoteAsrTaskDto>.Ok(await service.GetAsync(taskId, ct))))
             .Produces<ApiResponse<NoteAsrTaskDto>>().Produces(401).Produces(403).Produces(404);

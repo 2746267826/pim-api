@@ -111,11 +111,11 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         foreach (var (_, id) in tasks.Enumerate(owner)) result.Add(Describe(await tasks.ReadAsync(owner, id, ct)));
         return result.OrderByDescending(x => x.CreatedAt).ToArray();
     }
-    public async Task<NoteAsrSourcesDto> SourcesAsync(int offset, int limit, bool includeUploading,
+    public async Task<NoteAsrSourcesSnapshotDto> SourcesAsync(int offset, int limit, bool includeUploading,
         CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        return await materials.ListAsrSourcesAsync(owner, offset, limit, ct, includeUploading);
+        return await materials.ListAsrSourcesSnapshotAsync(owner, offset, limit, includeUploading, ct);
     }
     public async Task<NoteAsrDestinationsDto> DestinationsAsync(CancellationToken ct)
     {

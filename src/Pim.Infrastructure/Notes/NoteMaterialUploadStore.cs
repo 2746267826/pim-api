@@ -954,8 +954,18 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         bool includeUploading = false) =>
         ListAsrSourcesAsync(owner, offset, limit, ct, includeWithoutAudio: true, includeUploading);
 
+    public async Task<NoteAsrSourcesSnapshotDto> ListAsrSourcesSnapshotAsync(Guid owner, int offset, int limit,
+        bool includeUploading, CancellationToken ct)
+    {
+        using var snapshot = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        snapshot.AppendData(JsonSerializer.SerializeToUtf8Bytes(new { owner, includeUploading }, Json));
+        var page = await ListAsrSourcesAsync(owner, offset, limit, ct, includeWithoutAudio: true,
+            includeUploading, snapshot);
+        return new(page.Total, page.Offset, page.Items, Convert.ToHexString(snapshot.GetHashAndReset()).ToLowerInvariant());
+    }
+
     internal async Task<NoteAsrSourcesDto> ListAsrSourcesAsync(Guid owner, int offset, int limit,
-        CancellationToken ct, bool includeWithoutAudio, bool includeUploading = false)
+        CancellationToken ct, bool includeWithoutAudio, bool includeUploading = false, IncrementalHash? snapshot = null)
     {
         if (offset < 0 || limit is < 1 or > 50) throw Invalid("材料分页范围无效");
         await using var lease = await LockAsync(owner, ct);
@@ -969,7 +979,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                         !IsRecycled(ledger, x.Value.NoteId))
             .OrderByDescending(x => x.Value.CreatedAt)
             .ToArray();
-        var sources = new List<(Guid VersionId, StoredVersion Entry, string Title, int Recordings, long Samples)>();
+        var page = new List<NoteAsrSourceDto>(limit);
+        var total = 0;
         foreach (var (key, entry) in versions)
         {
             var versionId = Guid.Parse(key); var request = await RequestAsync(owner, versionId, ct);
@@ -977,13 +988,16 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             var recordings = input.RootElement.GetProperty("recordings");
             if (!includeWithoutAudio && recordings.GetArrayLength() == 0) continue;
             var samples = recordings.EnumerateArray().Sum(r => r.GetProperty("chunks").EnumerateArray().Sum(c => c.GetProperty("samples").GetInt64()));
-            sources.Add((versionId, entry, input.RootElement.GetProperty("note").GetProperty("title").GetString() ?? "未命名笔记",
-                recordings.GetArrayLength(), samples));
+            var source = new NoteAsrSourceDto(entry.NoteId, versionId,
+                input.RootElement.GetProperty("note").GetProperty("title").GetString() ?? "未命名笔记",
+                entry.CreatedAt, Current(ledger, entry.NoteId) == versionId, entry.Phase == "Conflict",
+                recordings.GetArrayLength(), samples, NoteAsrPlan.SampleRate, entry.Phase);
+            // Hash every visible row in response order, even when it falls outside the requested page.
+            snapshot?.AppendData(JsonSerializer.SerializeToUtf8Bytes(source, Json));
+            if (total >= offset && page.Count < limit) page.Add(source);
+            total++;
         }
-        var page = sources.Skip(offset).Take(limit).Select(x => new NoteAsrSourceDto(x.Entry.NoteId, x.VersionId, x.Title,
-            x.Entry.CreatedAt, Current(ledger, x.Entry.NoteId) == x.VersionId, x.Entry.Phase == "Conflict",
-            x.Recordings, x.Samples, NoteAsrPlan.SampleRate, x.Entry.Phase)).ToArray();
-        return new(sources.Count, offset, page);
+        return new(total, offset, page);
     }
 
     public async Task UploadPartAsync(Guid userId, Guid versionId, int fileIndex, int partIndex,
