@@ -131,14 +131,14 @@ public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host, 
     }
 
     [Theory]
-    [InlineData(100, 7, "tokens")]
-    [InlineData(79, 10, "cost-CNY")]
+    [InlineData(100, 7, "tokens", "00000000-0000-4000-8000-000000000101")]
+    [InlineData(79, 10, "cost-CNY", "00000000-0000-4000-8000-000000000102")]
     public async Task QueuedTranscriptionWaitsAtLimitAndAutomaticallyResumesOnce(
-        int tokens, int amount, string reachedMetric)
+        int tokens, int amount, string reachedMetric, string clientRequestId)
     {
         var calls = host.ProviderCalls;
         var rule = await host.CreateRuleAsync();
-        var queued = await host.QueueTranscriptionAsync(rule.ConnectionId);
+        var queued = await host.QueueTranscriptionAsync(rule.ConnectionId, Guid.Parse(clientRequestId));
         Assert.Equal(AiAsrJobStatus.Queued, queued.Status);
         await host.RecordAsync(rule.ConnectionId, tokens, amount);
         var reached = Assert.Single(await host.RemindersAsync(rule.ConnectionId));
@@ -192,7 +192,8 @@ public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host, 
     {
         var calls = host.ProviderCalls;
         var rule = await host.CreateRuleAsync();
-        var queued = await host.QueueTranscriptionAsync(rule.ConnectionId);
+        var queued = await host.QueueTranscriptionAsync(rule.ConnectionId,
+            Guid.Parse("00000000-0000-4000-8000-000000000103"));
         Assert.Equal(AiAsrJobStatus.Queued, queued.Status);
         await host.RecordAsync(rule.ConnectionId, 79, 7m);
         Assert.Empty(await host.RemindersAsync(rule.ConnectionId));

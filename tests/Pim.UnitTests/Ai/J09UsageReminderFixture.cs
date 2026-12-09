@@ -95,7 +95,7 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
     public Task<bool> MarkReadAsync(Guid eventId) =>
         Read<bool>(_client.PostAsync($"{Api}/usage-reminders/{eventId}/read", null));
 
-    public async Task<AiAsrJobResultDto> QueueTranscriptionAsync(Guid connectionId)
+    public async Task<AiAsrJobResultDto> QueueTranscriptionAsync(Guid connectionId, Guid? clientRequestId = null)
     {
         var presets = await Read<AiAsrPresetDto[]>(_client.GetAsync($"{Api}/asr-presets"));
         var preset = Assert.Single(presets, p => p.Id == "mimo-asr");
@@ -106,11 +106,13 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
         var runtime = await Read<AiModelSettingsDto>(_client.GetAsync($"{Api}/model-settings"));
         await Read<AiModelSettingsDto>(_client.PutAsJsonAsync($"{Api}/model-settings",
             new SaveAiModelSettingsRequest(runtime.Revision, true, null, null, model.Id)));
-        var request = new AiAsrCallRequest(Guid.NewGuid(), _owner,
+        var request = new AiAsrCallRequest(clientRequestId ?? Guid.NewGuid(), _owner,
             new("j09.wav", "wav", Convert.ToBase64String(AiAsrPresetTests.Wave())),
             new(model.Id, model.Revision, AiAsrPresetRegistry.OperationEndpoint(model.BaseUrl, preset),
                 preset.Id, preset.Version, true), "zh", model.Id);
-        return await Read<AiAsrJobResultDto>(_client.PostAsJsonAsync($"{Api}/asr-jobs", request));
+        var queued = await Read<AiAsrJobResultDto>(_client.PostAsJsonAsync($"{Api}/asr-jobs", request));
+        Assert.Equal(request.ClientRequestId, queued.ClientRequestId);
+        return queued;
     }
 
     public int ProviderCalls => _provider.Calls;
