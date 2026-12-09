@@ -791,16 +791,44 @@ public sealed class FilesModule : IModule
         [FromQuery] string? order,
         [FromQuery] string? type,
         [FromServices] FileOperationService service,
+        [FromServices] PimDbContext db,
+        [FromServices] ICurrentUserService currentUser,
+        [FromServices] Microsoft.Extensions.Hosting.IHostEnvironment environment,
+        HttpContext context,
         CancellationToken ct)
-        // 默认页大小 = P3 确认的 100/页：旧默认 50 会让直接调用该端点（含 MCP get_files）
-        // 拿到的条数与前端不一致，也与工单口径不符（复审 Important）。
-        => Results.Ok(ApiResponse<FileListResponse>.Ok(new FileListResponse(
-            await service.ListItemsAsync(
-                new FileListQuery(path, q, sort, order, type),
-                page ?? 1,
-                pageSize ?? FileOperationService.DefaultPageSize,
-                providerId,
-                ct))));
+    {
+        Task<PagedResult<FileItemDto>> ReadPage(Guid? source) => service.ListItemsAsync(
+            new FileListQuery(path, q, sort, order, type), page ?? 1,
+            pageSize ?? FileOperationService.DefaultPageSize, source, ct);
+        if (environment.EnvironmentName != "Test" || !db.Database.IsNpgsql()
+            || !Guid.TryParse(context.Request.Query["expectedFolderId"], out var expected))
+            return Results.Ok(ApiResponse<FileListResponse>.Ok(new(await ReadPage(providerId))));
+
+        // Isolated negative control. This revision deliberately reads identity before opening the page snapshot.
+        var scope = await FileProviderLookup.ResolveListScopeAsync(db, RequireUserId(currentUser), providerId, ct);
+        var normalized = FileOperationService.NormalizePath(path);
+        var directories = db.Set<FileItemEntity>().AsNoTracking()
+            .Where(i => i.ProviderId == scope && !i.IsDeleted && i.ItemType == "folder");
+        var identity = await directories.Where(i => i.Id == expected && i.Path == normalized)
+            .Select(i => (Guid?)i.Id).SingleOrDefaultAsync(ct);
+        if (identity is null)
+        {
+            if (await directories.AnyAsync(i => i.Id == expected, ct) && await directories.AnyAsync(i => i.Path == normalized, ct))
+                throw new DomainException(40901, "目录已变化");
+            throw new DomainException(5304, "目标目录不存在");
+        }
+        var read = await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            await using var snapshot = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
+            var result = await ReadPage(scope);
+            await snapshot.CommitAsync(ct);
+            return result;
+        });
+        return Results.Ok(ApiResponse<object>.Ok(new { result = new
+        {
+            folderId = identity, read.Items, read.Page, read.PageSize, read.TotalCount, read.TotalPages
+        } }));
+    }
 
     private static async Task<IResult> GetItemAsync(
         Guid id,
