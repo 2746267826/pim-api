@@ -1,9 +1,13 @@
+import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { chromium } from 'playwright'
-import { build, preview } from 'vite'
+import { preview } from 'vite'
 import { expect, it } from 'vitest'
 import { STORAGE_KEYS } from '@/lib/storage'
 
@@ -18,11 +22,16 @@ const guidance = '因单项额度已达上限，本任务未发送；调整上�
 // quota accounting and the recurring worker are exercised by J09UsageReminderBehaviorTests.
 it.skipIf(!browserPath)('AI 设置 → 音频转写展示额度等待提示，并自动读回原任务结果', async () => {
   const outDir = await mkdtemp(join(tmpdir(), 'j09-browser-'))
-  const buildOptions = { mode: 'production', build: { outDir },
-    define: { 'process.env.NODE_ENV': '"production"' }, logLevel: 'error' as const }
+  const root = fileURLToPath(new URL('../../../', import.meta.url))
+  const vitePackage = createRequire(import.meta.url).resolve('vite/package.json')
   try {
-    await build(buildOptions)
-    const server = await preview({ ...buildOptions, preview: { host: '127.0.0.1', port: 0 } })
+    // Both the JSX transform and React's conditional exports must use production mode.
+    // Running the build inside Vitest inherits its test-mode JSX runtime.
+    await promisify(execFile)(process.execPath, [join(dirname(vitePackage), 'bin/vite.js'),
+      'build', '--mode', 'production', '--outDir', outDir, '--logLevel', 'error'],
+    { cwd: root, env: { ...process.env, NODE_ENV: 'production' } })
+    const server = await preview({ root, build: { outDir }, logLevel: 'error',
+      preview: { host: '127.0.0.1', port: 0 } })
     try {
       const origin = new URL(server.resolvedUrls!.local[0]!).origin
       const browser = await chromium.launch({ executablePath: browserPath })
