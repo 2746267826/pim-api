@@ -305,6 +305,11 @@
       "FileItemDtoPagedResult": {
         "additionalProperties": false,
         "properties": {
+          "folderId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/FileItemDto"
@@ -1452,6 +1457,7 @@
     },
     "/api/v1/files/items": {
       "get": {
+        "description": "expectedFolderId 可传所选目录的 FileItemDto.id。服务在同一次读取中核对来源和目录，在 data.result 返回 folderId、子项和总数，空页也返回目录 ID。目标目录缺失返回 404/5304，路径已对应同一来源的其他目录返回 409/40901。省略参数时沿用按路径列项，没有唯一目录时 folderId 为 null。",
         "parameters": [
           {
             "in": "query",
@@ -1511,6 +1517,14 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "expectedFolderId",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -1536,6 +1550,26 @@
           },
           "401": {
             "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "426": {
             "$ref": "../shared.json#/components/responses/PimHttpsRequired"
