@@ -21,7 +21,8 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
     private readonly AiAsrEndpointFixture _host = new();
     private readonly WebApplicationFactory<Program> _factory;
     private readonly ManualDispatcher _dispatcher = new();
-    private readonly DateTimeOffset _asOf = DateTimeOffset.UtcNow;
+    private readonly TestClock _clock = new(DateTimeOffset.UtcNow);
+    private readonly SyntheticAsrProvider _provider = new();
     private HttpClient _client = null!;
     private Guid _owner;
 
@@ -29,10 +30,12 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
     {
         _factory = _host.Factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
         {
-            services.AddSingleton<TimeProvider>(new FixedClock(_asOf));
+            services.AddSingleton<TimeProvider>(_clock);
             services.AddSingleton<IAsrJobDispatcher>(_dispatcher);
+            services.AddScoped<AiAsrJobDispatchJob>();
+            services.AddScoped<AiAsrJob>();
             services.AddHttpClient(AiProfileChatClientFactory.ClientName)
-                .ConfigurePrimaryHttpMessageHandler(() => new SyntheticAsrProvider());
+                .ConfigurePrimaryHttpMessageHandler(() => _provider);
         }));
     }
 
@@ -52,15 +55,17 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
 
     public async Task<AiUsageLimitRuleDto> CreateRuleAsync()
     {
+        _clock.Now = DateTimeOffset.UtcNow;
         var connection = await Read<AiProviderConnectionDto>(_client.PostAsJsonAsync(
             $"{Api}/connections", new SaveAiProviderConnectionRequest($"J09-{Guid.NewGuid():N}")));
         return await SaveRuleAsync(connection.Limit, "CNY");
     }
 
-    public Task<AiUsageLimitRuleDto> SaveRuleAsync(AiUsageLimitRuleDto rule, string currency) =>
+    public Task<AiUsageLimitRuleDto> SaveRuleAsync(AiUsageLimitRuleDto rule, string currency,
+        long tokenLimit = 100) =>
         Read<AiUsageLimitRuleDto>(_client.PutAsJsonAsync($"{Api}/connections/{rule.ConnectionId}/usage-limit",
             new SaveAiUsageLimitRuleRequest(rule.Revision, true, AiUsageLimitPeriods.Month, 80,
-                100, 10m, currency, "Asia/Shanghai")));
+                tokenLimit, 10m, currency, "Asia/Shanghai")));
 
     // Synthetic accounting inputs. All evaluations, merges, read states and job outcomes
     // come from the services registered by the application.
@@ -70,8 +75,8 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
         db.AiRequestLogs.Add(new AiRequestLogEntity
         {
-            UserId = _owner, ProviderConnectionId = connectionId, InitiatedAt = _asOf,
-            StartedAt = _asOf, FinishedAt = _asOf, CorrelationId = Guid.NewGuid().ToString("N"),
+            UserId = _owner, ProviderConnectionId = connectionId, InitiatedAt = _clock.Now,
+            StartedAt = _clock.Now, FinishedAt = _clock.Now, CorrelationId = Guid.NewGuid().ToString("N"),
             Module = "system", Purpose = "ai.text-call", SourceObjectType = "ai-model",
             SourceObjectId = "j09-fixture", Provider = "synthetic", Model = "fixture",
             Status = "succeeded", AttemptNumber = 1, MaxAttempts = 1,
@@ -108,13 +113,35 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
         return await Read<AiAsrJobResultDto>(_client.PostAsJsonAsync($"{Api}/asr-jobs", request));
     }
 
-    public async Task<AiAsrJobResultDto> ProcessQueuedAsync(Guid clientRequestId)
+    public int ProviderCalls => _provider.Calls;
+    public void SetTime(DateTimeOffset now) => _clock.Now = now;
+    public void FailNextProviderCall() => _provider.FailNext = true;
+
+    public Task<AiAsrJobResultDto> GetJobAsync(Guid id) =>
+        Read<AiAsrJobResultDto>(_client.GetAsync($"{Api}/asr-jobs/{id}"));
+
+    public Task<AiAsrJobResultDto> CancelJobAsync(Guid id) =>
+        Read<AiAsrJobResultDto>(_client.DeleteAsync($"{Api}/asr-jobs/{id}"));
+
+    public async Task ScanAsync()
     {
-        Assert.True(_dispatcher.Pending.Remove((_owner, clientRequestId)), "任务未进入合成调度队列");
         using var scope = _factory.Services.CreateScope();
-        await scope.ServiceProvider.GetRequiredService<AiAsrJobService>()
-            .ProcessAsync(_owner, clientRequestId, CancellationToken.None);
-        return await Read<AiAsrJobResultDto>(_client.GetAsync($"{Api}/asr-jobs/{clientRequestId}"));
+        await scope.ServiceProvider.GetRequiredService<AiAsrJobDispatchJob>().RunAsync(default);
+    }
+
+    // Deliver exactly the work emitted by SubmitAsync or the production recurring job.
+    // Deliberately preserve duplicate deliveries and give each its own worker scope.
+    public async Task<int> DeliverAsync()
+    {
+        var count = 0;
+        while (_dispatcher.Pending.TryDequeue(out var item))
+        {
+            using var scope = _factory.Services.CreateScope();
+            await scope.ServiceProvider.GetRequiredService<AiAsrJob>()
+                .RunAsync(item.Owner, item.RequestId, default);
+            count++;
+        }
+        return count;
     }
 
     private static async Task<T> Read<T>(Task<HttpResponseMessage> pending)
@@ -128,27 +155,42 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
         return envelope.Data;
     }
 
-    private sealed class FixedClock(DateTimeOffset now) : TimeProvider
+    private sealed class TestClock(DateTimeOffset now) : TimeProvider
     {
-        public override DateTimeOffset GetUtcNow() => now;
+        public DateTimeOffset Now { get; set; } = now;
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     private sealed class ManualDispatcher : IAsrJobDispatcher
     {
         public bool IsAvailable => true;
-        public HashSet<(Guid Owner, Guid RequestId)> Pending { get; } = new();
+        public Queue<(Guid Owner, Guid RequestId)> Pending { get; } = new();
 
         public string Enqueue(Guid owner, Guid clientRequestId)
         {
-            Pending.Add((owner, clientRequestId));
+            Pending.Enqueue((owner, clientRequestId));
             return clientRequestId.ToString("N");
         }
     }
 
     private sealed class SyntheticAsrProvider : HttpMessageHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        public int Calls { get; private set; }
+        public bool FailNext { get; set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Calls++;
+            if (FailNext)
+            {
+                FailNext = false;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+                {
+                    Content = new StringContent("""{"error":{"message":"synthetic rejection"}}""",
+                        Encoding.UTF8, "application/json")
+                });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent("""
                     {"id":"j09","object":"chat.completion","created":1780000000,"model":"mimo-v2.5-asr",
@@ -156,5 +198,6 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
                      "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}
                     """, Encoding.UTF8, "application/json")
             });
+        }
     }
 }

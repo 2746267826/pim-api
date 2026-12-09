@@ -236,26 +236,10 @@ public sealed class AiUsageLimitService(
         {
             return await WithIsolatedContextAsync(lockDb => AdvisoryLock.RunAsync(lockDb, LockKey(id), async () =>
             {
-                var rule = await lockDb.AiUsageLimitRules.AsNoTracking()
-                    .SingleOrDefaultAsync(x => x.ConnectionId == id, ct);
-                if (rule is null || !rule.Enabled ||
-                    (rule.TokenLimit is null && rule.CostLimit is null))
-                    return AiUsageLimitDecision.Allow();
-
-                var scope = ResolvePeriod(rule.Period, null, now, rule.TimeZoneId);
-                var usage = await ComputeUsageAsync(lockDb, id, "", rule, scope, key, ct);
-                if (rule.TokenLimit is { } tokenLimit && usage.TotalTokens >= tokenLimit)
-                    return AiUsageLimitDecision.Deny("usage_limit_reached",
-                        "本周期已记录的Token用量已达到该连接上限，未发送模型请求");
-                if (rule.CostLimit is { } costLimit && usage.EstimatedCost >= costLimit)
-                    return AiUsageLimitDecision.Deny("usage_limit_reached",
-                        "本周期已记录的费用已达到该连接上限，未发送模型请求");
-                if (rule.TokenLimit is not null && usage.TokenUnknownRequestCount > 0)
-                    return AiUsageLimitDecision.Deny("usage_limit_unknown",
-                        "本周期存在未上报Token的调用记录，无法确认是否低于上限；本次未发送模型请求");
-                if (rule.CostLimit is not null && usage.CostUnknownRequestCount > 0)
-                    return AiUsageLimitDecision.Deny("usage_limit_unknown",
-                        "本周期存在缺少所选币种费用的调用记录，无法确认是否低于上限；本次未发送模型请求");
+                var rule = await EnabledRuleAsync(lockDb, id, ct);
+                if (rule is null) return AiUsageLimitDecision.Allow();
+                var decision = await CheckRecordedUsageAsync(lockDb, rule, key, now, ct);
+                if (!decision.Allowed) return decision;
 
                 await RemoveExpiredLeasesAsync(lockDb, now, ct);
                 if (await lockDb.AiUsageLimitLeases.AsNoTracking()
@@ -303,6 +287,43 @@ public sealed class AiUsageLimitService(
             }
             return true;
         });
+    }
+
+    // Read-only scheduling hint. The worker still checks the current period and acquires its
+    // normal lease immediately before the first provider call.
+    internal async Task<bool> CanResumeAsync(Guid connectionId, CancellationToken ct)
+    {
+        var rule = await EnabledRuleAsync(db, connectionId, ct);
+        if (rule is null) return true;
+        var now = Now;
+        var decision = await CheckRecordedUsageAsync(db, rule, null, now, ct);
+        return decision.Allowed && !await db.AiUsageLimitLeases.AnyAsync(x =>
+            x.ConnectionId == connectionId && x.ExpiresAt > now, ct);
+    }
+
+    private static Task<AiUsageLimitRuleEntity?> EnabledRuleAsync(PimDbContext context,
+        Guid connectionId, CancellationToken ct) =>
+        context.AiUsageLimitRules.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.ConnectionId == connectionId && x.Enabled && (x.TokenLimit != null || x.CostLimit != null), ct);
+
+    private static async Task<AiUsageLimitDecision> CheckRecordedUsageAsync(PimDbContext context,
+        AiUsageLimitRuleEntity rule, string? excludedRequestKey, DateTimeOffset now, CancellationToken ct)
+    {
+        var scope = ResolvePeriod(rule.Period, null, now, rule.TimeZoneId);
+        var usage = await ComputeUsageAsync(context, rule.ConnectionId, "", rule, scope, excludedRequestKey, ct);
+        if (rule.TokenLimit is { } tokenLimit && usage.TotalTokens >= tokenLimit)
+            return AiUsageLimitDecision.Deny("usage_limit_reached",
+                "本周期已记录的Token用量已达到该连接上限，未发送模型请求");
+        if (rule.CostLimit is { } costLimit && usage.EstimatedCost >= costLimit)
+            return AiUsageLimitDecision.Deny("usage_limit_reached",
+                "本周期已记录的费用已达到该连接上限，未发送模型请求");
+        if (rule.TokenLimit is not null && usage.TokenUnknownRequestCount > 0)
+            return AiUsageLimitDecision.Deny("usage_limit_unknown",
+                "本周期存在未上报Token的调用记录，无法确认是否低于上限；本次未发送模型请求");
+        if (rule.CostLimit is not null && usage.CostUnknownRequestCount > 0)
+            return AiUsageLimitDecision.Deny("usage_limit_unknown",
+                "本周期存在缺少所选币种费用的调用记录，无法确认是否低于上限；本次未发送模型请求");
+        return AiUsageLimitDecision.Allow();
     }
 
     public async Task EvaluateAsync(Guid connectionId, CancellationToken ct = default)

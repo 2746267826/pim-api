@@ -1,9 +1,11 @@
+using System.Text.Json;
 using Pim.Core.Ai;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Pim.UnitTests.Ai;
 
-public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host)
+public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host, ITestOutputHelper output)
     : IClassFixture<J09UsageReminderFixture>
 {
     [Theory]
@@ -129,32 +131,162 @@ public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host)
     }
 
     [Theory]
-    [InlineData(79, 7, null)]
     [InlineData(100, 7, "tokens")]
     [InlineData(79, 10, "cost-CNY")]
-    public async Task QueuedTranscriptionCompletesAfterUsageIsRecorded(
-        int tokens, int amount, string? reachedMetric)
+    public async Task QueuedTranscriptionWaitsAtLimitAndAutomaticallyResumesOnce(
+        int tokens, int amount, string reachedMetric)
     {
+        var calls = host.ProviderCalls;
         var rule = await host.CreateRuleAsync();
         var queued = await host.QueueTranscriptionAsync(rule.ConnectionId);
         Assert.Equal(AiAsrJobStatus.Queued, queued.Status);
         await host.RecordAsync(rule.ConnectionId, tokens, amount);
-        var reminders = await host.RemindersAsync(rule.ConnectionId);
-        if (reachedMetric is null)
+        var reached = Assert.Single(await host.RemindersAsync(rule.ConnectionId));
+        Assert.Equal(AiUsageLimitLevels.Reached, reached.Level);
+        Assert.Equal(reachedMetric, Assert.Single(reached.Metrics));
+
+        Assert.Equal(1, await host.DeliverAsync());
+        var blocked = await ReadSameJobAsync(queued);
+        Assert.Equal((AiAsrJobStatus.Blocked, "usage_limit_reached", false),
+            (blocked.Status, blocked.ErrorCode, blocked.Diagnostics.ProviderAttempted));
+        Assert.Null(blocked.ResponseText);
+        Assert.Null(blocked.FinishedAt);
+        Assert.Equal("因单项额度已达上限，本任务未发送；调整上限或进入新周期后自动继续",
+            blocked.ErrorMessage);
+        Assert.Equal(calls, host.ProviderCalls);
+        await ReportReadbackAsync(tokens, amount, reached, blocked, host.ProviderCalls - calls);
+
+        if (reachedMetric == "cost-CNY")
         {
-            Assert.Empty(reminders);
+            var cycle = await host.UsageAsync(rule.ConnectionId);
+            // The Shanghai calendar boundary is 16:00 UTC on the previous UTC date.
+            Assert.Equal(16, cycle.EndsAt.UtcDateTime.Hour);
+            host.SetTime(cycle.EndsAt.AddSeconds(-1));
+            await host.ScanAsync();
+            Assert.Equal(0, await host.DeliverAsync());
+            host.SetTime(cycle.EndsAt);
+            Assert.NotEqual(cycle.CycleKey, (await host.UsageAsync(rule.ConnectionId)).CycleKey);
         }
         else
         {
-            var reached = Assert.Single(reminders);
-            Assert.Equal(AiUsageLimitLevels.Reached, reached.Level);
-            Assert.Equal(reachedMetric, Assert.Single(reached.Metrics));
+            await host.ScanAsync();
+            Assert.Equal(0, await host.DeliverAsync());
+            await host.SaveRuleAsync(rule, "CNY", tokenLimit: 101);
         }
 
-        var result = await host.ProcessQueuedAsync(queued.ClientRequestId);
+        Assert.Equal(calls, host.ProviderCalls);
+        await host.ScanAsync();
+        await host.ScanAsync();
+        Assert.Equal(2, await host.DeliverAsync());
+        var resumed = await ReadSameJobAsync(queued);
+        AssertSucceeded(resumed);
+        Assert.Equal(calls + 1, host.ProviderCalls);
+        await ReportReadbackAsync(tokens, amount, reached, resumed, host.ProviderCalls - calls);
+        Assert.Equal(reached.Id, Assert.Single(await host.RemindersAsync(rule.ConnectionId)).Id);
+        await host.ScanAsync();
+        Assert.Equal(0, await host.DeliverAsync());
+    }
+
+    [Fact]
+    public async Task QueuedTranscriptionBelowBothLimitsCompletesNormally()
+    {
+        var calls = host.ProviderCalls;
+        var rule = await host.CreateRuleAsync();
+        var queued = await host.QueueTranscriptionAsync(rule.ConnectionId);
+        Assert.Equal(AiAsrJobStatus.Queued, queued.Status);
+        await host.RecordAsync(rule.ConnectionId, 79, 7m);
+        Assert.Empty(await host.RemindersAsync(rule.ConnectionId));
+        Assert.Equal(1, await host.DeliverAsync());
+        var result = await ReadSameJobAsync(queued);
+        AssertSucceeded(result);
+        Assert.Equal(calls + 1, host.ProviderCalls);
+        await ReportReadbackAsync(79, 7, null, result, host.ProviderCalls - calls);
+    }
+
+    [Fact]
+    public async Task CancellingWhileWaitingPreventsRecovery()
+    {
+        var calls = host.ProviderCalls;
+        var rule = await host.CreateRuleAsync();
+        var queued = await host.QueueTranscriptionAsync(rule.ConnectionId);
+        await host.RecordAsync(rule.ConnectionId, 100, 7m);
+        Assert.Equal(1, await host.DeliverAsync());
+        Assert.Equal("usage_limit_reached", (await ReadSameJobAsync(queued)).ErrorCode);
+        var cancelled = await host.CancelJobAsync(queued.ClientRequestId);
+        Assert.Equal(AiAsrJobStatus.Cancelled, cancelled.Status);
+        await host.SaveRuleAsync(rule, "CNY", tokenLimit: 101);
+        await host.ScanAsync();
+        Assert.Equal(0, await host.DeliverAsync());
+        var result = await ReadSameJobAsync(queued);
+        Assert.Equal((AiAsrJobStatus.Cancelled, "user_cancelled_before_send", false),
+            (result.Status, result.ErrorCode, result.Diagnostics.ProviderAttempted));
+        Assert.Equal(calls, host.ProviderCalls);
+    }
+
+    [Fact]
+    public async Task UnknownCostRemainsBlockedAfterPeriodChange()
+    {
+        var calls = host.ProviderCalls;
+        var rule = await host.CreateRuleAsync();
+        var queued = await host.QueueTranscriptionAsync(rule.ConnectionId);
+        await host.RecordAsync(rule.ConnectionId, 1, null);
+        Assert.Equal(1, await host.DeliverAsync());
+        var blocked = await ReadSameJobAsync(queued);
+        Assert.Equal((AiAsrJobStatus.Blocked, "usage_limit_unknown", false),
+            (blocked.Status, blocked.ErrorCode, blocked.Diagnostics.ProviderAttempted));
+        Assert.NotNull(blocked.FinishedAt);
+        host.SetTime((await host.UsageAsync(rule.ConnectionId)).EndsAt);
+        await host.ScanAsync();
+        Assert.Equal(0, await host.DeliverAsync());
+        Assert.Equal("usage_limit_unknown", (await ReadSameJobAsync(queued)).ErrorCode);
+        Assert.Equal(calls, host.ProviderCalls);
+    }
+
+    [Fact]
+    public async Task AlreadyAttemptedProviderFailureIsNotResent()
+    {
+        var calls = host.ProviderCalls;
+        var rule = await host.CreateRuleAsync();
+        var queued = await host.QueueTranscriptionAsync(rule.ConnectionId);
+        host.FailNextProviderCall();
+        Assert.Equal(1, await host.DeliverAsync());
+        var failed = await ReadSameJobAsync(queued);
+        Assert.Equal(AiAsrJobStatus.Failed, failed.Status);
+        Assert.True(failed.Diagnostics.ProviderAttempted);
+        await host.SaveRuleAsync(rule, "CNY", tokenLimit: 101);
+        await host.ScanAsync();
+        Assert.Equal(0, await host.DeliverAsync());
+        Assert.Equal(failed.ErrorCode, (await ReadSameJobAsync(queued)).ErrorCode);
+        Assert.Equal(calls + 1, host.ProviderCalls);
+    }
+
+    private async Task<AiAsrJobResultDto> ReadSameJobAsync(AiAsrJobResultDto queued)
+    {
+        var result = await host.GetJobAsync(queued.ClientRequestId);
+        Assert.Equal(queued.ClientRequestId, result.ClientRequestId);
         Assert.Equal(queued.LogId, result.LogId);
+        return result;
+    }
+
+    // The CI console logger lists failures only. Keep the synthetic per-request readbacks
+    // in the test output and, when available, the runner's step summary.
+    private async Task ReportReadbackAsync(int tokens, int amount, AiUsageReminderDto? reminder,
+        AiAsrJobResultDto result, int providerCalls)
+    {
+        var row = JsonSerializer.Serialize(new { tokens, amount, reminderId = reminder?.Id,
+            level = reminder?.Level, metrics = reminder?.Metrics, result.ClientRequestId, result.LogId,
+            status = result.Status.ToString(), result.ErrorCode, result.Diagnostics.ProviderAttempted,
+            providerCalls, result.ResponseText });
+        output.WriteLine(row);
+        if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary)
+            await File.AppendAllTextAsync(summary, $"\nJ09 ASR readback\n\n```json\n{row}\n```\n");
+    }
+
+    private static void AssertSucceeded(AiAsrJobResultDto result)
+    {
         Assert.Equal((AiAsrJobStatus.Succeeded, (string?)null, true),
             (result.Status, result.ErrorCode, result.Diagnostics.ProviderAttempted));
         Assert.Equal("J09 合成转写", result.ResponseText);
+        Assert.NotNull(result.FinishedAt);
     }
 }
