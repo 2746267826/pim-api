@@ -205,6 +205,31 @@ public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host, 
     }
 
     [Fact]
+    public async Task NewerQueuedWorkDoesNotPreventAnOlderQuotaWaiterFromResuming()
+    {
+        var calls = host.ProviderCalls;
+        var rule = await host.CreateRuleAsync();
+        var older = await host.QueueTranscriptionAsync(rule.ConnectionId);
+        await host.RecordAsync(rule.ConnectionId, 100, 7m);
+        Assert.Equal(1, await host.DeliverAsync());
+        Assert.Equal("usage_limit_reached", (await ReadSameJobAsync(older)).ErrorCode);
+
+        var newer = await host.QueueTranscriptionAsync(rule.ConnectionId);
+        Assert.Equal(AiAsrJobStatus.Queued, newer.Status);
+        await host.SaveRuleAsync(rule, "CNY", tokenLimit: 101);
+        await host.ScanAsync();
+        Assert.Equal(AiAsrJobStatus.Queued, (await ReadSameJobAsync(older)).Status);
+        Assert.Equal(calls, host.ProviderCalls);
+
+        // The earlier job is already back on the queue. Keep the later job's provider
+        // usage out of this check and deliver every message the scheduler produced.
+        Assert.Equal(AiAsrJobStatus.Cancelled, (await host.CancelJobAsync(newer.ClientRequestId)).Status);
+        await host.DeliverAsync();
+        AssertSucceeded(await ReadSameJobAsync(older));
+        Assert.Equal(calls + 1, host.ProviderCalls);
+    }
+
+    [Fact]
     public async Task CancellingWhileWaitingPreventsRecovery()
     {
         var calls = host.ProviderCalls;

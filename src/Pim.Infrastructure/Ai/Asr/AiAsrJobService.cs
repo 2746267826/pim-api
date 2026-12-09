@@ -791,13 +791,15 @@ public sealed class AiAsrJobService(
 
         // Check a connection's accounting once per scan, regardless of its backlog. Release
         // the oldest waiter first so these jobs do not race each other for a single lease.
+        // A newer queued intent has not consumed that lease and must not starve older work.
         var connections = await waiting.Select(x => x.ConnectionId).Distinct().ToListAsync(ct);
         foreach (var connectionId in connections)
         {
             if (!await usageLimits.CanResumeAsync(connectionId, ct)) continue;
             var job = await waiting.Where(x => x.ConnectionId == connectionId)
                 .Where(x => !db.AiRequestLogs.Any(active => active.ProviderConnectionId == x.ConnectionId &&
-                    active.Purpose == "ai.asr-job" && (active.Status == "queued" || active.Status == "running")))
+                    active.Purpose == "ai.asr-job" && (active.Status == "queued" || active.Status == "running") &&
+                    (active.InitiatedAt ?? active.StartedAt) <= x.Job.CreatedAt))
                 .OrderBy(x => x.Job.CreatedAt).ThenBy(x => x.Job.Id)
                 .Select(x => x.Job).FirstOrDefaultAsync(ct);
             if (job is not null) await MarkQueuedAsync(job, ct);

@@ -100,7 +100,7 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
         var presets = await Read<AiAsrPresetDto[]>(_client.GetAsync($"{Api}/asr-presets"));
         var preset = Assert.Single(presets, p => p.Id == "mimo-asr");
         var model = await Read<AiModelDto>(_client.PostAsJsonAsync($"{Api}/models",
-            new SaveAiModelRequest($"J09-ASR-{connectionId:N}", "https://j09.invalid/v1/",
+            new SaveAiModelRequest($"J09-ASR-{Guid.NewGuid():N}", "https://j09.invalid/v1/",
                 "mimo-v2.5-asr", true, [AiModelCapability.Transcription], ApiKey: "synthetic-j09",
                 AsrPresetId: preset.Id, ProviderConnectionId: connectionId)));
         var runtime = await Read<AiModelSettingsDto>(_client.GetAsync($"{Api}/model-settings"));
