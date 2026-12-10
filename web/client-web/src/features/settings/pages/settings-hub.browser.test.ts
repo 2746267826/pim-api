@@ -566,7 +566,9 @@ describe.skipIf(!runSettingsAcceptance())('N03 双服设置验收', () => {
           count: () => queued.length,
           release: () => {
             window.removeEventListener('storage', hold, true)
-            for (const event of queued) window.dispatchEvent(event)
+            for (const { key, oldValue, newValue, url } of queued) {
+              window.dispatchEvent(new StorageEvent('storage', { key, oldValue, newValue, url, storageArea: localStorage }))
+            }
           },
         }
       }, [STORAGE_KEYS.accessToken, STORAGE_KEYS.refreshToken])
@@ -575,6 +577,7 @@ describe.skipIf(!runSettingsAcceptance())('N03 双服设置验收', () => {
       const member = await signIn(writer, memberName, memberPassword, 'user')
       expect(member.id).not.toBe(administrator.id)
       await expect.poll(() => changes.evaluate(queue => queue.count())).toBe(4)
+      await peer.bringToFront()
       const [confirmation] = await Promise.all([
         peer.waitForResponse(r => r.url() === member.server + '/api/v1/auth/me' && r.request().method() === 'GET'),
         changes.evaluate(queue => queue.release()),
