@@ -83,13 +83,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!confirmingBrowserIdentity || !dialog) return
     // The modal covers and inerts the rest of the document, including app portals.
     dialog.showModal()
-    const block = (event: KeyboardEvent) => {
+    const blockBackgroundKeys = (event: KeyboardEvent) => {
+      if (event.target instanceof Node && dialog.contains(event.target)) return
       event.preventDefault()
       event.stopPropagation()
     }
-    window.addEventListener('keydown', block, true)
+    const keepDialogKeysInside = (event: KeyboardEvent) => event.stopPropagation()
+    // Native modal focus trapping owns Tab and button activation. Stop those
+    // events after the dialog handles them so app-level shortcuts stay inert,
+    // while keys that somehow target the background remain fully blocked.
+    window.addEventListener('keydown', blockBackgroundKeys, true)
+    dialog.addEventListener('keydown', keepDialogKeysInside)
     return () => {
-      window.removeEventListener('keydown', block, true)
+      window.removeEventListener('keydown', blockBackgroundKeys, true)
+      dialog.removeEventListener('keydown', keepDialogKeysInside)
       dialog.close()
     }
   }, [confirmingBrowserIdentity])
