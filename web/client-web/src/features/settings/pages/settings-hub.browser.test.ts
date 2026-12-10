@@ -13,18 +13,32 @@ function record(step: string, values: Record<string, unknown>) {
   console.info('N03 evidence ' + JSON.stringify({ step, ...values }))
 }
 
-// This workflow retains its log. Only capture the known, synthetic settings hub,
-// cropped to the main panel; login forms, headers and browser storage are excluded.
+// Keep only the verified hub and personal preference panels in the run log.
+// Login forms, request headers and browser storage are never captured.
+async function capturePanel(main: Locator, label: string) {
+  const jpeg = await main.screenshot({ type: 'jpeg', quality: 50, animations: 'disabled' })
+  for (const [index, part] of (jpeg.toString('base64').match(/.{1,4096}/g) ?? []).entries()) {
+    console.info(`N03 screenshot ${label} ${index} ${part}`)
+  }
+  return createHash('sha256').update(jpeg).digest('hex')
+}
+
 async function captureHub(page: Page, role: string) {
   const main = page.getByRole('main')
+  expect(new URL(page.url()).pathname).toBe('/settings')
   await main.getByRole('heading', { name: '设置', exact: true, level: 1 }).waitFor()
-  const jpeg = await main.screenshot({ type: 'jpeg', quality: 50, animations: 'disabled' })
-  const digest = createHash('sha256').update(jpeg).digest('hex')
   record('hub', { role, url: page.url(), sections: await main.locator('section > h2').allTextContents(),
-    cards: await main.locator('a h3').allTextContents(), screenshotSha256: digest })
-  for (const [index, part] of (jpeg.toString('base64').match(/.{1,4096}/g) ?? []).entries()) {
-    console.info(`N03 screenshot ${role} ${index} ${part}`)
-  }
+    cards: await main.locator('a h3').allTextContents(), screenshotSha256: await capturePanel(main, role) })
+}
+
+async function capturePreference(page: Page, actor: Actor, value: Preference) {
+  const main = page.getByRole('main')
+  expect(new URL(page.url()).pathname).toBe('/settings/note-processing')
+  await main.getByRole('heading', { name: '结束后自动处理笔记', exact: true }).waitFor()
+  expect(await autoSwitch(page).isChecked()).toBe(value.autoProcessingEnabled)
+  const label = actor.role + '-preference'
+  record('preference-screen', { label, owner: actor.id, url: page.url(), ...value,
+    screenshotSha256: await capturePanel(main, label) })
 }
 
 async function home(page: Page) {
@@ -48,7 +62,7 @@ async function signIn(page: Page, username: string, password: string, role: stri
     page.getByRole('button', { name: '登录', exact: true }).click(),
   ])
   expect(response.status()).toBe(200)
-  const session = (await response.json()).data
+  const session = (await response.json().catch(() => { throw new Error('Invalid login response JSON') })).data
   const { id, username: name, role: observedRole } = session.user
   expect(name).toBe(username)
   expect(observedRole).toBe(role)
@@ -57,11 +71,14 @@ async function signIn(page: Page, username: string, password: string, role: stri
   await home(page)
   record('login', actor)
   for (const path of ['/api/v1/ai/model-settings', '/api/v1/admin/users']) {
-    const read = await page.request.get(actor.server + path, {
+    // Use fetch for credentialed service probes: Playwright's request error
+    // diagnostics can include the outgoing headers in the Actions log.
+    const read = await fetch(actor.server + path, {
       headers: { Authorization: 'Bearer ' + session.accessToken },
+      signal: AbortSignal.timeout(15_000),
     })
-    expect(read.status()).toBe(role === 'admin' ? 200 : 403)
-    record('service-permission', { actor: username, role, server: actor.server, path, status: read.status() })
+    expect(read.status).toBe(role === 'admin' ? 200 : 403)
+    record('service-permission', { actor: username, role, server: actor.server, path, status: read.status })
   }
   return actor
 }
@@ -208,15 +225,12 @@ async function selectServer(page: Page, destination: string) {
   await page.getByLabel('API 地址').fill(destination)
   await page.getByRole('button', { name: '保存并重新登录' }).click()
   await page.waitForFunction(base => localStorage.getItem('pim.apiBase') === base, destination)
-  // ServerForm is owned outside the hub. Distinguish an automatic login transition
-  // from recovery after a reload so a stale shell cannot be reported as a pass.
+  // Wait for the login screen without a reload or a second navigation.
   await page.waitForURL(/\/(settings|login)$/)
   const immediatePath = new URL(page.url()).pathname
-  const login = page.getByRole('heading', { name: '登录 PIM', exact: true })
-  const automaticLogin = await login.waitFor({ timeout: 5000 }).then(() => true, () => false)
-  record('server-selection', { destination, immediatePath, automaticLogin })
-  if (!automaticLogin) await page.reload()
-  await login.waitFor()
+  await page.getByRole('heading', { name: '登录 PIM', exact: true }).waitFor()
+  expect(new URL(page.url()).pathname).toBe('/login')
+  record('server-selection', { destination, immediatePath, automaticLogin: true })
 }
 
 it.skipIf(!runSettingsAcceptance())('N03 设置壳在同一浏览器切换身份、导航并独立读回双方的服务端偏好', async () => {
@@ -285,9 +299,11 @@ it.skipIf(!runSettingsAcceptance())('N03 设置壳在同一浏览器切换身份
       const adminSaved = await saveAndReload(page, admin, adminEnabled)
       expect(adminSaved.autoProcessingEnabled).not.toBe(memberSaved.autoProcessingEnabled)
       expect(adminSaved.revision).not.toBe(memberSaved.revision)
+      await capturePreference(page, admin, adminSaved)
       await signOut(page)
       expect((await signIn(page, memberName, memberPassword, 'user')).id).toBe(member.id)
       expect(await openPreference(page, member)).toEqual(memberSaved)
+      await capturePreference(page, member, memberSaved)
       record('account-isolation', { member: member.id, memberSaved, administrator: admin.id, adminBefore, adminSaved })
 
       const rolePath = `/api/v1/admin/users/${member.id}/role`

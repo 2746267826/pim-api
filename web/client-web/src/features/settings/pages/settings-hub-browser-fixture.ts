@@ -56,8 +56,9 @@ export async function withSettingsServers(check: (first: Server, second: Server)
     const state = await (await fetch(origin + '/api/setup/status')).json()
     if (state.needsSetup !== true) throw new Error('Expected a new, uninitialized N03 database')
     // Read only this run's private bootstrap file. Do not log or attach its contents.
-    const privateRecord = await compose(site, 'exec', '-T', 'api', 'cat', privateLog)
-    const token = JSON.parse(privateRecord.stdout).BootstrapToken
+    const token = await compose(site, 'exec', '-T', 'api', 'cat', privateLog)
+      .then(record => JSON.parse(record.stdout).BootstrapToken)
+      .catch(() => { throw new Error('Could not read the isolated bootstrap receipt') })
     if (typeof token !== 'string' || !token) throw new Error('Missing isolated bootstrap receipt')
     console.info('N03 evidence ' + JSON.stringify({ step: 'embedded-build', head, webSha: web.gitSha,
       apiVersion: version.version, database: `n03_${site}`, origin }))
