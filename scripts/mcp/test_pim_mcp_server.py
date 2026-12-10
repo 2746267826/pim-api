@@ -5,6 +5,7 @@ Run from the repo root:  python3 -m pytest scripts/mcp/test_pim_mcp_server.py -q
 
 import asyncio
 import json
+import logging
 import os
 import re
 import sys
@@ -121,6 +122,19 @@ def test_removed_parameter_cannot_be_combined_with_canonical_argument():
     wire = result.model_dump(by_alias=True)
     assert wire["isError"] is True
     assert wire["structuredContent"]["parameter"] == "from_time"
+
+
+def test_http_app_filters_sdk_logs_that_include_session_headers(caplog):
+    s._build_http_app()
+    manager = logging.getLogger("mcp.server.streamable_http_manager")
+    transport = logging.getLogger("mcp.server.streamable_http")
+    with caplog.at_level(logging.INFO):
+        manager.info("Created new transport with session ID: synthetic-session")
+        manager.warning("Rejecting request for session %s: credential does not match", "synthetic-session")
+        transport.info("Terminating session: synthetic-session")
+        manager.warning("Refusing to open a new session: %d sessions are already open", 1)
+    assert "synthetic-session" not in caplog.text
+    assert "Refusing to open a new session" in caplog.text
 
 
 def test_write_flag_matches_catalog():

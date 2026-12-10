@@ -3406,12 +3406,25 @@ class _RequireBearer:
 
 def _build_http_app() -> Any:
     """Starlette app for HTTP mode with a bearer-required guard in front of FastMCP."""
+    for logger_name in ("mcp.server.streamable_http", "mcp.server.streamable_http_manager"):
+        logging.getLogger(logger_name).addFilter(_filter_sdk_session_logs)
     if _MCP_SDK_V2:
         # mcp 2.x: streamable_http_path 从构造器移到 app 方法
         app = mcp.streamable_http_app(streamable_http_path=_MCP_PATH)
     else:
         app = mcp.streamable_http_app()
     return _RequireBearer(app)
+
+
+def _filter_sdk_session_logs(record: logging.LogRecord) -> bool:
+    # Both SDKs can put the raw MCP session header in these transport records.
+    return not record.getMessage().startswith((
+        "Created new transport with session ID:",
+        "Terminating session:",
+        "Rejecting request for session ",
+        "Rejected request with unknown or expired session ID:",
+        "Session ",
+    ))
 
 
 def _run_check() -> None:
