@@ -17,14 +17,28 @@ const row: CallDetail = {
 afterEach(cleanup)
 
 it.each([
-  ['{', '请求正文捕获：未记录 · 回复完整性：未记录'],
+  ['{', '请求正文捕获：— · 回复完整性：—'],
   ['{"requestBodyCaptured":true,"responseBodyComplete":false}', '请求正文捕获：已捕获 · 回复完整性：未完整保存'],
   ['{"requestBodyCaptured":false,"responseTooLarge":true}', '请求正文捕获：未捕获 · 回复完整性：超过 4 MiB，未完整保存'],
 ])('按捕获证据展示状态，并保留已有回复和原始数据 %s', (metadataJson, expected) => {
   render(<CallRecordContent row={{ ...row, metadataJson }} viewer="j03-owner" />)
   expect(screen.getByText(expected)).toBeTruthy()
-  expect((screen.getByLabelText('实际回复') as HTMLTextAreaElement).value).toBe(row.responseText)
-  expect(screen.getByText(row.requestPayloadJson)).toBeTruthy()
+  expect((screen.getByLabelText('实际回复') as HTMLTextAreaElement).value).toBe('已保存的部分内容')
+  expect(screen.getByText('{"n":9007199254740993}')).toBeTruthy()
+})
+
+it('缺省字段保持可选并在缺少内容时显示破折号', () => {
+  render(<CallRecordContent row={{
+    ...row, requestMessagesJson: undefined, requestPayloadJson: undefined, responseRawJson: undefined,
+    responseText: undefined, metadataJson: undefined, sourceObjectId: undefined, sourceObjectType: undefined,
+    attemptNumber: undefined, maxAttempts: undefined,
+  }} viewer="j03-owner" />)
+  expect(screen.getByText('请求正文捕获：— · 回复完整性：—')).toBeTruthy()
+  expect(screen.getByText('来源：— · —')).toBeTruthy()
+  expect(screen.getByText('客户端请求标识：— · 尝试 — / —')).toBeTruthy()
+  expect(screen.getByText('模型 合成模型 · 配置修订 — · —')).toBeTruthy()
+  expect((screen.getByLabelText('请求消息与上下文') as HTMLTextAreaElement).value).toBe('—')
+  expect((screen.getByLabelText('实际回复') as HTMLTextAreaElement).value).toBe('—')
 })
 
 it('URL 预检与持久 ASR 任务分别标记快照来源', () => {

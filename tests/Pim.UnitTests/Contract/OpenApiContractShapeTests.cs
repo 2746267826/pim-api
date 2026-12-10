@@ -620,6 +620,56 @@ public sealed class OpenApiContractShapeTests
     }
 
     [Fact]
+    public void AiRequestDetailPrivateFieldsAreOptionalWithoutChangingTheirTypes()
+    {
+        var schema = Schema("AiRequestLogDetailDto");
+        var expectedTypes = new Dictionary<string, (string? Type, string? Format, string? Reference)>
+        {
+            ["attemptNumber"] = ("integer", "int32", null),
+            ["correlationId"] = ("string", null, null),
+            ["id"] = ("string", "uuid", null),
+            ["maxAttempts"] = ("integer", "int32", null),
+            ["metadataJson"] = ("string", null, null),
+            ["model"] = ("string", null, null),
+            ["module"] = ("string", null, null),
+            ["provider"] = ("string", null, null),
+            ["purpose"] = ("string", null, null),
+            ["requestMessagesJson"] = ("string", null, null),
+            ["requestPayloadJson"] = ("string", null, null),
+            ["responseRawJson"] = ("string", null, null),
+            ["schemaValidationErrorsJson"] = ("string", null, null),
+            ["sourceObjectId"] = ("string", null, null),
+            ["sourceObjectType"] = ("string", null, null),
+            ["startedAt"] = ("string", "date-time", null),
+            ["status"] = (null, null, "AiRequestStatus"),
+            ["usage"] = (null, null, "AiTokenUsage")
+        };
+        string[] ownerOnlyFields =
+        [
+            "attemptNumber", "correlationId", "maxAttempts", "metadataJson", "module", "provider",
+            "requestMessagesJson", "requestPayloadJson", "responseRawJson",
+            "schemaValidationErrorsJson", "sourceObjectId", "sourceObjectType"
+        ];
+        string[] diagnosticFields = ["id", "model", "purpose", "startedAt", "status", "usage"];
+
+        Assert.Equal(
+            diagnosticFields.Order(StringComparer.Ordinal),
+            RequiredOf(schema).Order(StringComparer.Ordinal));
+        foreach (var (field, expected) in expectedTypes)
+        {
+            Assert.True(schema.Properties.TryGetValue(field, out var property), $"契约缺少字段：{field}");
+            Assert.Equal(expected.Type, property!.Type);
+            Assert.Equal(expected.Format, property.Format);
+            Assert.Equal(expected.Reference, property.Reference?.Id);
+            Assert.False(property.Nullable, $"{field} 只允许省略，不能改成 nullable");
+        }
+        foreach (var field in ownerOnlyFields)
+            Assert.DoesNotContain(field, RequiredOf(schema));
+        Assert.False(schema.AdditionalPropertiesAllowed,
+            "J03 单 DTO 仍必须拒绝白名单外的属性");
+    }
+
+    [Fact]
     public void LocalOnlyAsrDestinationsAreOptionalAndNullableWithoutWeakeningOtherProperties()
     {
         var start = Schema("StartNoteAsrRequest");

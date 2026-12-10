@@ -5,7 +5,8 @@ import { CallAudio } from './asr-call'
 import { AsrResultInsights } from './asr-result-insights'
 import { CallImages } from './vision-call'
 
-function jsonObject(json: string): Record<string, unknown> {
+function jsonObject(json: string | null | undefined): Record<string, unknown> {
+  if (!json) return {}
   try {
     const value: unknown = JSON.parse(json)
     return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -14,12 +15,13 @@ function jsonObject(json: string): Record<string, unknown> {
   }
 }
 const flag = (value: unknown, yes: string, no: string) =>
-  value === true ? yes : value === false ? no : '未记录'
-const field = (value: unknown) => typeof value === 'string' || typeof value === 'number' ? value : '未记录'
+  value === true ? yes : value === false ? no : '—'
+const field = (value: unknown) => typeof value === 'string' || typeof value === 'number' ? value : '—'
 
 const roleNames: Record<string, string> = { system: '系统提示', developer: '开发者提示', user: '用户提示', assistant: '助手消息', tool: '工具消息' }
 
-function readMessages(json: string) {
+function readMessages(json: string | null | undefined) {
+  if (!json) return null
   try {
     const values: unknown = JSON.parse(json)
     if (!Array.isArray(values) || values.length === 0) return null
@@ -76,16 +78,16 @@ export function CallRecordContent({ row, viewer }: { row: CallDetail; viewer: st
   return <>
     <p className="break-all text-xs text-text-3">用途：{row.purpose} · 记录格式：{field(meta.recordFormat)}</p>
     <p className="text-xs text-text-3">请求正文捕获：{evidence.request} · 回复完整性：{evidence.response}</p>
-    <p className="text-xs text-text-3">尝试发送：{flag(meta.providerAttempted, '是', '否')} · 结束原因：{row.finishReason ?? '未记录'}</p>
+    <p className="text-xs text-text-3">尝试发送：{flag(meta.providerAttempted, '是', '否')} · 结束原因：{row.finishReason ?? '—'}</p>
     {row.errorMessage && <p role="alert" className="rounded-ctl bg-surface p-3 text-sm text-text-2">{row.errorMessage}</p>}
     {row.contentRedacted && <p className="text-xs text-text-3">本条记录已遮盖敏感内容。</p>}
     <section aria-label="提示词与材料" className="space-y-2">
       <h3 className="text-sm font-semibold">提示词与材料</h3>
-      <p className="break-all text-xs text-text-3">来源：{row.sourceObjectType || '未记录'} · {row.sourceObjectId || '未记录'}</p>
+      <p className="break-all text-xs text-text-3">来源：{row.sourceObjectType || '—'} · {row.sourceObjectId || '—'}</p>
       {messages ? messages.map((message, i) => <div key={i} className="space-y-1">
         <h4 className="text-xs font-medium text-text-2">{Object.hasOwn(roleNames, message.role) ? roleNames[message.role] : message.role}</h4>
         {message.parts.map((part, j) => <pre key={j} className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-sm">{part}</pre>)}
-      </div>) : <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-sm">{row.requestMessagesJson}</pre>}
+      </div>) : <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-sm">{row.requestMessagesJson || '—'}</pre>}
       {vision && <CallImages logId={row.id} owner={row.userId} viewer={viewer} running={running} />}
       {isUrl && <p className="break-all text-xs text-text-3">PIM 预检：{flag(meta.urlPreflightVerified, '已核验', '未核验')} · 服务商读取字节：{flag(meta.providerFetchVerified, '已核验', '未核验')} · 预检 SHA256：{field(meta.urlPreflightSha256)}</p>}
       {asr && <CallAudio key={`${row.id}/${running}`} logId={row.id} owner={row.userId} viewer={viewer}
@@ -100,7 +102,7 @@ export function CallRecordContent({ row, viewer }: { row: CallDetail; viewer: st
     <section className="space-y-2">
       <h3 className="text-sm font-semibold">模型回复</h3>
       <Label htmlFor="ai-record-reply">实际回复</Label>
-      <Textarea id="ai-record-reply" readOnly rows={6} value={row.responseText ?? '没有已保存的文本回复。'} />
+      <Textarea id="ai-record-reply" readOnly rows={6} value={row.responseText ?? '—'} />
       {asr && <>
         <p className="text-xs text-text-3">ASR 预设 {field(meta.asrPresetId)} · 版本 {field(meta.asrPresetVersion)} · 语言 {field(meta.language)} · 服务商报告时长 {typeof meta.reportedAudioSeconds === 'number' ? `${meta.reportedAudioSeconds} 秒` : '未知'}</p>
         <p className="text-xs text-text-3">中断来源 {field(meta.abortSource)} · 结果已知 {flag(meta.outcomeKnown, '是', '否')} · 网关状态 {field(meta.gatewayStatus)} · 服务商状态 {field(meta.upstreamStatus)} · 输出上限 {field(meta.maxOutputTokens)} token</p>
@@ -110,14 +112,14 @@ export function CallRecordContent({ row, viewer }: { row: CallDetail; viewer: st
     <details className="text-xs text-text-3">
       <summary className="cursor-pointer">原始数据</summary>
       <div className="mt-2 space-y-2">
-        <p className="break-all">模型 {row.model} · 配置修订 {row.modelRevision ?? '未记录'} · {row.modelEndpoint ?? '未记录地址'}</p>
-        <p className="break-all">客户端请求标识：{row.clientRequestId ?? '未记录'} · 尝试 {row.attemptNumber ?? '未知'} / {row.maxAttempts ?? '未知'}</p>
+        <p className="break-all">模型 {row.model} · 配置修订 {row.modelRevision ?? '—'} · {row.modelEndpoint ?? '—'}</p>
+        <p className="break-all">客户端请求标识：{row.clientRequestId ?? '—'} · 尝试 {row.attemptNumber ?? '—'} / {row.maxAttempts ?? '—'}</p>
         <Label htmlFor="ai-record-messages">请求消息与上下文</Label>
-        <Textarea id="ai-record-messages" className="font-mono text-xs" readOnly rows={5} value={row.requestMessagesJson} />
+        <Textarea id="ai-record-messages" className="font-mono text-xs" readOnly rows={5} value={row.requestMessagesJson || '—'} />
         <h4>已保存的请求快照</h4>
-        <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words">{row.requestPayloadJson}</pre>
+        <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words">{row.requestPayloadJson || '—'}</pre>
         <h4>已保存的回复快照</h4>
-        <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words">{row.responseRawJson}</pre>
+        <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words">{row.responseRawJson || '—'}</pre>
       </div>
     </details>
   </>
