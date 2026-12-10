@@ -406,7 +406,8 @@ class TransactionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "不是原 dispatch 的后继"):
                 admit.verified_inputs(self.config, wrong_data)
 
-        consumer = row("X02", "mobile", ["src/consumer"], "android", reads={"files": "b" * 40})
+        consumer = row("X02", "mobile", ["src/consumer"], "android", order="WO-X01",
+                       reads={"files": "b" * 40})
         data["contracts"]["files"] = {"b" * 40: {"state": "merged", "evidence": "old pin"}}
         plan_data = snapshot([consumer], [active])
         plan_data["contracts"] = data["contracts"]
