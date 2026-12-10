@@ -25,16 +25,15 @@ export function RemindersPage() {
     () => all.filter((r) => r.status === 'Dismissed').sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt)),
     [all],
   )
-  const [range, setRange] = useState<'all' | 'today' | 'overdue' | 'dismissed'>('all')
+  const [range, setRange] = useState<'all' | 'today' | 'missed' | 'dismissed'>('all')
   const filtered = useMemo(() => {
     if (range === 'dismissed') return dismissed
-    const now = new Date()
-    const todayStr = now.toISOString().slice(0, 10)
-    return pending.filter((r) => {
-      if (range === 'today') return r.scheduledAt.slice(0, 10) === todayStr
-      if (range === 'overdue') return r.isMissed || new Date(r.scheduledAt).getTime() < now.getTime()
-      return true
-    })
+    if (range === 'missed') return pending.filter((r) => r.isMissed)
+    if (range === 'today') {
+      const today = new Date().toISOString().slice(0, 10)
+      return pending.filter((r) => r.scheduledAt.slice(0, 10) === today)
+    }
+    return pending
   }, [pending, dismissed, range])
 
   return (
@@ -56,7 +55,7 @@ export function RemindersPage() {
               [
                 { v: 'all', label: '全部' },
                 { v: 'today', label: '今天' },
-                { v: 'overdue', label: '已错过' },
+                { v: 'missed', label: '已错过' },
                 { v: 'dismissed', label: '已忽略' },
               ] as const
             ).map((o) => (

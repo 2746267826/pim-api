@@ -2,7 +2,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tansta
 import { deferredIntervalMs, standardIntervalMs } from '@/lib/polling'
 import { useApiBaseBinding } from '@/lib/use-api-base-binding'
 import { useAuth } from '@/features/auth/auth-context'
-import { calendarsApi, checklistApi, domainProjectsApi, eventsApi, layersApi, reportsApi, segmentsApi, taskBooksApi, taskTimerApi, tasksApi } from './api'
+import { calendarsApi, checklistApi, domainProjectsApi, eventsApi, layersApi, remindersApi, reportsApi, segmentsApi, taskBooksApi, taskTimerApi, tasksApi } from './api'
 import type { components } from '@/api/generated/calendar'
 import type { TaskResponse, TasksPagedParams } from './types'
 import { TASK_STATUS } from './types'
@@ -356,7 +356,10 @@ export function useTaskTimerActions() {
 
 export const calendarExtraKeys = {
   reminders: ['calendar', 'reminders'] as const,
-  deliveryLog: ['calendar', 'reminders', 'delivery-log'] as const,
+  reminderList: (ownerId: string, serverBinding: string) =>
+    [...calendarExtraKeys.reminders, ownerId, serverBinding] as const,
+  deliveryLog: (ownerId: string, serverBinding: string) =>
+    [...calendarExtraKeys.reminderList(ownerId, serverBinding), 'delivery-log'] as const,
   reports: ['calendar', 'reports'] as const,
   domainProjects: ['calendar', 'domain-projects'] as const,
   habits: ['calendar', 'habits'] as const,
@@ -370,22 +373,24 @@ export const calendarExtraKeys = {
 }
 
 export function useReminders() {
+  const { user } = useAuth()
+  const serverBinding = useApiBaseBinding()
   return useQuery({
-    queryKey: calendarExtraKeys.reminders,
-    queryFn: remindersApiList,
+    queryKey: calendarExtraKeys.reminderList(user?.id ?? '', serverBinding),
+    queryFn: ({ signal }) => remindersApi.list({ signal, cache: 'no-store' }),
+    enabled: user != null,
+    refetchOnMount: 'always',
     refetchInterval: () => standardIntervalMs(),
   })
 }
 
-function remindersApiList() {
-  return import('./api').then((m) => m.remindersApi.list())
-}
-
 export function useDeliveryLog(enabled: boolean) {
+  const { user } = useAuth()
+  const serverBinding = useApiBaseBinding()
   return useQuery({
-    queryKey: calendarExtraKeys.deliveryLog,
-    queryFn: () => import('./api').then((m) => m.remindersApi.deliveryLog()),
-    enabled,
+    queryKey: calendarExtraKeys.deliveryLog(user?.id ?? '', serverBinding),
+    queryFn: ({ signal }) => remindersApi.deliveryLog({ signal, cache: 'no-store' }),
+    enabled: enabled && user != null,
   })
 }
 
@@ -445,7 +450,7 @@ export function useAiActions() {
 export function useReminderActions() {
   const qc = useQueryClient()
   const invalidate = () => {
-    void qc.invalidateQueries({ queryKey: ['calendar', 'reminders'] })
+    void qc.invalidateQueries({ queryKey: calendarExtraKeys.reminders })
     void qc.invalidateQueries({ queryKey: ['today'] })
   }
   return {

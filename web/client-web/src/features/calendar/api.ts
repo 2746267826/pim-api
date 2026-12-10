@@ -213,7 +213,8 @@ export const scheduleApi = {
 /* ── 提醒 ─────────────────────────────────────────────────── */
 
 export const remindersApi = {
-  list: () => apiGet<import('./types').ReminderResponse[]>('/api/v1/calendar/reminders'),
+  list: (options?: FetchOptions) =>
+    apiGet<import('./types').ReminderResponse[]>('/api/v1/calendar/reminders', options),
   snooze: (id: string, scheduledAt?: string) =>
     apiPost<import('./types').ReminderResponse>(
       `/api/v1/calendar/reminders/${id}/snooze${scheduledAt ? `?scheduledAt=${encodeURIComponent(scheduledAt)}` : ''}`,
@@ -225,7 +226,8 @@ export const remindersApi = {
     apiPost<import('./types').ReminderResponse>(`/api/v1/calendar/reminders/${id}/restore`, {}),
   action: (id: string, action: string) =>
     apiPost<import('./types').ReminderActionResponse>(`/api/v1/calendar/reminders/${id}/actions/${action}`, {}),
-  deliveryLog: () => apiGet<import('./types').ReminderDelivery[]>('/api/v1/calendar/reminders/delivery-log'),
+  deliveryLog: (options?: FetchOptions) =>
+    apiGet<import('./types').ReminderDelivery[]>('/api/v1/calendar/reminders/delivery-log', options),
 }
 
 /* ── 报告 ─────────────────────────────────────────────────── */
