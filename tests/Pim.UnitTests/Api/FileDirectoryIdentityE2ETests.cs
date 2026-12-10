@@ -47,6 +47,7 @@ public sealed class FileDirectoryIdentityE2ETests(ITestOutputHelper output)
         await Rename(client, replacement.Id, "replacement");
         await Rename(client, selected.Id, "selected");
         AssertPage(await ReadPage(client, guarded), selected.Id, 0);
+        AssertPage(await ReadPage(client, legacy), selected.Id, 0);
         var child = await CreateFolder(client, disk, "/selected/child");
         var first = await ReadPage(client, guarded);
         AssertPage(first, selected.Id, 1, child.Id);
@@ -70,15 +71,61 @@ public sealed class FileDirectoryIdentityE2ETests(ITestOutputHelper output)
             Path = selected.Path, ItemType = "folder"
         };
         db.AddRange(cloud, sibling);
-        db.Add(new FileItemEntity
+        var stale = new FileItemEntity
         {
             ProviderId = disk, Path = "/selected/stale", Name = "stale", ExternalFileId = "stale-child",
             ParentExternalFileId = replacement.ExternalFileId, ItemType = "file"
-        });
+        };
+        db.Add(stale);
         await db.SaveChangesAsync();
         AssertPage(await ReadPage(client, guarded), selected.Id, 1, child.Id);
         await AssertError(await client.GetAsync(ListUrl(cloud.Id, selected.Path, selected.Id)), HttpStatusCode.NotFound, 5304);
         AssertPage(await ReadPage(client, ListUrl(cloud.Id, sibling.Path, sibling.Id)), sibling.Id, 0);
+
+        var second = await CreateFolder(client, disk, "/selected/child-a");
+        await AssertFilteredFolderMarkersAsync(client, selected, replacement, child, second, stale);
+    }
+
+    private async Task AssertFilteredFolderMarkersAsync(HttpClient client, FileItemDto selected, FileItemDto replacement,
+        FileItemDto child, FileItemDto second, FileItemEntity stale)
+    {
+        var legacy = ListUrl(selected.ProviderId, selected.Path);
+        var guarded = ListUrl(selected.ProviderId, selected.Path, selected.Id);
+        var firstChild = (child.Id, selected.ExternalFileId, child.Path);
+        var secondChild = (second.Id, selected.ExternalFileId, second.Path);
+        var wrongParent = (stale.Id, replacement.ExternalFileId, stale.Path);
+        var markers = new List<(string Request, Guid? Expected, Guid? Actual)>();
+
+        async Task Check(string route, string query, int number, Guid? marker, int count,
+            params (Guid Id, string? Parent, string Path)[] members)
+        {
+            var request = $"{route}&q={query}&sort=name&order=asc&page={number}&pageSize=1";
+            var page = await ReadPage(client, request);
+            Assert.Equal((number, 1), (page.Page, page.PageSize));
+            Assert.Equal(count, page.TotalCount);
+            Assert.Equal(count, page.TotalPages); // One member per page.
+            Assert.All(page.Items, item => Assert.Equal(selected.ProviderId, item.ProviderId));
+            Assert.Equal(members, page.Items.Select(item => (item.Id, item.ParentExternalFileId, item.Path)));
+            var rows = string.Join(", ", page.Items.Select(item => $"{item.Id} (parent {item.ParentExternalFileId})"));
+            output.WriteLine($"{request} -> folderId={page.FolderId}, count={page.TotalCount}, rows=[{rows}]");
+            markers.Add((request, marker, page.FolderId));
+        }
+
+        // The same unchanged index drives every request below.
+        await Check(guarded, "stale", 1, selected.Id, 0);
+        await Check(legacy, "stale", 1, null, 1, wrongParent);
+        // "a" matches child-a and stale. Page 1 alone contains only a genuine child.
+        await Check(legacy, "a", 1, null, 2, secondChild);
+        await Check(legacy, "a", 2, null, 2, wrongParent);
+        await Check(legacy, "a", 3, null, 2);
+        await Check(guarded, "a", 1, selected.Id, 1, secondChild);
+        await Check(guarded, "a", 2, selected.Id, 1);
+        // Excluding the stale file by name or type makes the whole matching set attributable.
+        await Check(legacy, "child", 1, selected.Id, 2, firstChild);
+        await Check(legacy, "child", 2, selected.Id, 2, secondChild);
+        await Check(legacy + "&type=folder", "a", 1, selected.Id, 1, secondChild);
+        await Check(legacy, "absent", 1, selected.Id, 0);
+        Assert.All(markers, m => Assert.Equal(m.Expected, m.Actual));
     }
 
     [SkippableFact]
@@ -181,7 +228,8 @@ public sealed class FileDirectoryIdentityE2ETests(ITestOutputHelper output)
     }
 
     private sealed record ObservedListing(ObservedPage Result);
-    private sealed record ObservedPage(Guid? FolderId, int TotalCount, IReadOnlyList<FileItemDto> Items);
+    private sealed record ObservedPage(Guid? FolderId, int Page, int PageSize, int TotalCount, int TotalPages,
+        IReadOnlyList<FileItemDto> Items);
 
     private static async Task<Guid> LocalSource(HttpClient client) =>
         Assert.Single(await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers")),
