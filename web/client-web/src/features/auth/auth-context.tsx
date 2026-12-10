@@ -407,7 +407,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     <AuthContext.Provider value={value}>
       <div
         key={browserIdentityGeneration}
-        className={confirmingBrowserIdentity ? 'invisible' : undefined}
+        className={confirmingBrowserIdentity ? 'hidden' : undefined}
         aria-hidden={confirmingBrowserIdentity || undefined}
         inert={confirmingBrowserIdentity || undefined}
       >
