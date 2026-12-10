@@ -9,6 +9,8 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { MemoryRouter } from 'react-router'
 
 const authState = { user: { id: 'u1', username: 'someone', displayName: null, role: 'user' } as { role: string } | null }
 
@@ -23,11 +25,11 @@ vi.mock('@/api/version', () => ({
 
 vi.mock('@/lib/apiBase', () => ({ getApiBase: () => '' }))
 
-vi.mock('react-router', () => ({
-  Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a>,
-}))
+import { SettingsHubPage } from './settings-hub-page'
 
-import { CloudAccountsPage, SettingsHubPage } from './settings-hub-page'
+function renderHub(initialEntry = '/settings') {
+  return render(<MemoryRouter initialEntries={[initialEntry]}><SettingsHubPage /></MemoryRouter>)
+}
 
 /** 返回承载该文案的分组标题（设置中心里卡片都包在 <section><h2>分组名</h2> 内） */
 function sectionOf(label: string): string | null {
@@ -40,7 +42,7 @@ describe('REQ-14 设置中心「账号安全」卡', () => {
 
   it('AC-14.1 普通用户（role=user）也能看到「账号安全」卡，且卡片文案逐字一致', () => {
     authState.user = { role: 'user' }
-    render(<SettingsHubPage />)
+    renderHub()
 
     expect(screen.getByText('账号安全')).toBeTruthy()
     expect(screen.getByText('修改登录密码')).toBeTruthy()
@@ -53,7 +55,7 @@ describe('REQ-14 设置中心「账号安全」卡', () => {
 
   it('AC-14.1 账号安全卡不与管理员专属分组「组织 / 用户管理」同组', () => {
     authState.user = { role: 'admin' }
-    render(<SettingsHubPage />)
+    renderHub()
 
     const securitySection = sectionOf('账号安全')
     const usersSection = sectionOf('用户管理')
@@ -64,7 +66,7 @@ describe('REQ-14 设置中心「账号安全」卡', () => {
 
   it('AC-14.5 既有分组与卡片不被破坏：连接 / 智能与自动化 / 数据 仍在', () => {
     authState.user = { role: 'user' }
-    render(<SettingsHubPage />)
+    renderHub()
 
     expect(sectionOf('服务器')).toBe('连接')
     expect(sectionOf('MCP 连接')).toBe('智能与自动化')
@@ -76,7 +78,7 @@ describe('REQ-14 设置中心「账号安全」卡', () => {
 
   it('AC-14.5 管理员仍能看到「组织」分组里的「用户管理」入口', () => {
     authState.user = { role: 'admin' }
-    render(<SettingsHubPage />)
+    renderHub()
 
     expect(sectionOf('用户管理')).toBe('组织')
     expect(screen.getByText('账号安全')).toBeTruthy()
@@ -84,20 +86,20 @@ describe('REQ-14 设置中心「账号安全」卡', () => {
 
   it('管理员可从设置中心直达 ASR 配置，普通用户不显示该入口', () => {
     authState.user = { role: 'admin' }
-    const admin = render(<SettingsHubPage />)
+    const admin = renderHub()
     const link = screen.getByText('AI 与 ASR').closest('a')
     expect(link?.getAttribute('href')).toBe('/settings/ai?tab=asr')
     expect(screen.getByText('ASR 转写、模型与调用记录')).toBeTruthy()
     admin.unmount()
 
     authState.user = { role: 'user' }
-    render(<SettingsHubPage />)
+    renderHub()
     expect(screen.queryByText('AI 与 ASR')).toBeNull()
   })
 
   it('数据分组提供「存储与缓存」入口', () => {
     authState.user = { role: 'user' }
-    render(<SettingsHubPage />)
+    renderHub()
 
     expect(sectionOf('存储与缓存')).toBe('数据')
     expect(screen.getByText('清理查询、缩略图、播放器与传输历史')).toBeTruthy()
@@ -108,19 +110,23 @@ describe('REQ-14 设置中心「账号安全」卡', () => {
 describe('N03 设置首页导航', () => {
   afterEach(cleanup)
 
-  it('云盘平台选择页可进入各自文件授权页并返回设置', () => {
-    render(<CloudAccountsPage />)
+  it('云盘平台选择页可直接打开、选平台并返回设置', async () => {
+    const user = userEvent.setup()
+    renderHub('/settings?view=cloud-accounts')
     expect(screen.getByRole('link', { name: /OneDrive/ }).getAttribute('href')).toBe('/settings/microsoft?tab=onedrive')
     expect(screen.getByRole('link', { name: /Google Drive/ }).getAttribute('href')).toBe('/settings/google')
-    expect(screen.getByRole('link', { name: '返回设置' }).getAttribute('href')).toBe('/settings')
+    await user.click(screen.getByRole('link', { name: '返回设置' }))
+    expect(screen.getByRole('heading', { name: '设置', exact: true, level: 1 })).toBeTruthy()
+    await user.click(screen.getByRole('link', { name: /云盘账户/ }))
+    expect(screen.getByRole('heading', { name: '云盘账户', level: 1 })).toBeTruthy()
   })
 
   it.each(['user', 'admin'])('%s 从对应分组进入云盘账户、Outlook、文件存储和日历与任务回收站', (role) => {
     authState.user = { role }
-    render(<SettingsHubPage />)
+    renderHub()
 
     for (const [label, group, to] of [
-      ['云盘账户', '连接', '/settings/cloud-accounts'],
+      ['云盘账户', '连接', '/settings?view=cloud-accounts'],
       ['Outlook 日历同步', '连接', '/settings/microsoft?tab=outlook'],
       ['文件存储', '数据', '/files'],
       ['日历与任务回收站', '数据', '/settings/recycle-bin'],

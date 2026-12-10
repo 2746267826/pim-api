@@ -3,10 +3,8 @@ import type { RouteObject } from 'react-router'
 import { lazyPage } from '@/app/lazy-page'
 
 const settingsPages = () => import('@/features/settings/pages/settings-pages')
-const settingsHub = () => import('@/features/settings/pages/settings-hub-page')
 const ServerSettingsPage = lazyPage(() => import('@/features/server/pages/server-settings-page'), 'ServerSettingsPage')
-const SettingsHubPage = lazyPage(settingsHub, 'SettingsHubPage')
-const CloudAccountsPage = lazyPage(settingsHub, 'CloudAccountsPage')
+const SettingsHubPage = lazyPage(() => import('@/features/settings/pages/settings-hub-page'), 'SettingsHubPage')
 const StorageCachePage = lazyPage(() => import('@/features/settings/pages/storage-cache-page'), 'StorageCachePage')
 const MicrosoftPage = lazyPage(() => import('@/features/settings/microsoft/microsoft-page'), 'MicrosoftPage')
 const GoogleDrivePage = lazyPage(() => import('@/features/settings/google/google-page'), 'GoogleDrivePage')
@@ -20,7 +18,6 @@ const AccountSecurityPage = lazyPage(() => import('@/features/settings/pages/acc
 
 export const settingsRoutes = [
   { path: 'settings', element: <SettingsHubPage /> },
-  { path: 'settings/cloud-accounts', element: <CloudAccountsPage /> },
   { path: 'settings/server', element: <ServerSettingsPage /> },
   { path: 'settings/storage', element: <StorageCachePage /> },
   { path: 'settings/microsoft', element: <MicrosoftPage /> },

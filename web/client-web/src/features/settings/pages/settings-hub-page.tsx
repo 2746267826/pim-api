@@ -1,4 +1,4 @@
-import { Link } from 'react-router'
+import { Link, useSearchParams } from 'react-router'
 import {
   Activity,
   BookOpen,
@@ -18,11 +18,10 @@ import {
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { useAuth } from '@/features/auth/auth-context'
-import { useVersionInfo } from '@/api/version'
+import { APP_VERSION, useVersionInfo } from '@/api/version'
 import { Card, CardSubtitle, CardTitle, Chip, PageHeader, StatusBadge } from '@/components/ui'
 import { getApiBase } from '@/lib/apiBase'
 import { notifySuccess } from '@/lib/notify'
-import { APP_VERSION } from '@/api/version'
 
 interface SettingCard {
   to: string
@@ -63,11 +62,11 @@ const SECTIONS: SettingSection[] = [
       {
         to: '/settings/server',
         title: '服务器',
-        description: 'API 地址、连接测试与最近连接',
+        description: '此浏览器的 API 地址、连接测试与最近连接',
         icon: Server,
       },
       {
-        to: '/settings/cloud-accounts',
+        to: '/settings?view=cloud-accounts',
         title: '云盘账户',
         description: '管理 OneDrive 和 Google Drive 账户',
         icon: Cloud,
@@ -83,7 +82,7 @@ const SECTIONS: SettingSection[] = [
   {
     label: '智能与自动化',
     cards: [
-      { to: '/settings/note-processing', title: '笔记处理', description: '结束后的自动处理与状态偏好', icon: Bot },
+      { to: '/settings/note-processing', title: '笔记处理', description: '本账号在服务器保存的自动处理偏好', icon: Bot },
       { to: '/settings/ai?tab=asr', title: 'AI 与 ASR', description: 'ASR 转写、模型与调用记录', icon: Bot, adminOnly: true },
       { to: '/settings/mcp', title: 'MCP 连接', description: '客户端、令牌与工具权限', icon: Plug },
     ],
@@ -125,10 +124,15 @@ function SettingTile({ card }: { card: SettingCard }) {
   )
 }
 
-export function CloudAccountsPage() {
+function CloudAccountsPage() {
   return (
     <div className="max-w-[880px]">
-      <PageHeader title="云盘账户" actions={<Link to="/settings" className="text-sm text-primary underline-offset-2 hover:underline">返回设置</Link>} />
+      <PageHeader
+        title="云盘账户"
+        actions={
+          <Link to="/settings" className="text-sm text-primary underline-offset-2 hover:underline">返回设置</Link>
+        }
+      />
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <SettingTile card={{ to: '/settings/microsoft?tab=onedrive', title: 'OneDrive', description: '绑定账户与文件同步', icon: Cloud }} />
         <SettingTile card={{ to: '/settings/google', title: 'Google Drive', description: '网盘授权与账户管理', icon: HardDrive }} />
@@ -138,6 +142,11 @@ export function CloudAccountsPage() {
 }
 
 export function SettingsHubPage() {
+  const [params] = useSearchParams()
+  return params.get('view') === 'cloud-accounts' ? <CloudAccountsPage /> : <SettingsOverview />
+}
+
+function SettingsOverview() {
   const { user } = useAuth()
   const { data: version } = useVersionInfo()
 
