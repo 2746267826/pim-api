@@ -33,6 +33,28 @@ public sealed class LocalFileProviderTests : IDisposable
     private Task<IFileProviderSession> Session(Guid? user = null) => _provider.OpenSessionAsync(new(LocalFileProvider.IdFor(user ?? _user),
         user ?? _user, "local", null, null, "builtin", _ => throw new Exception("Local storage must never request an OAuth token")));
 
+    [Theory]
+    [InlineData("text/plain", true)]
+    [InlineData("text/plain; charset=utf-8", true)]
+    [InlineData("Text/Plain \t;\t CharSet=\"UtF-8\"", true)]
+    [InlineData("image/png", true)]
+    [InlineData("image/jpeg", true)]
+    [InlineData("image/webp", true)]
+    [InlineData("image/gif", true)]
+    [InlineData("application/pdf", true)]
+    [InlineData("text/plain; charset=utf-16", false)]
+    [InlineData("text/plain; charset=", false)]
+    [InlineData("text/plain; charset=\"utf-8", false)]
+    [InlineData("text/plain; charset=utf-8; charset=utf-16", false)]
+    [InlineData("text/plain+other; charset=utf-8", false)]
+    [InlineData("text/plain; format=flowed", false)]
+    [InlineData("image/svg+xml", false)]
+    [InlineData("image/png; charset=utf-8", false)]
+    [InlineData("application/pdf; charset=utf-8", false)]
+    [InlineData(null, false)]
+    public void PreviewUsesTheMediaTypeAndCharset(string? mime, bool expected)
+        => Assert.Equal(expected, LocalFileGrants.CanPreview(mime));
+
     [Fact]
     public async Task NoOAuthFileFolderRenameMoveReadAndTrashRestoreUseTheCommonProvider()
     {
