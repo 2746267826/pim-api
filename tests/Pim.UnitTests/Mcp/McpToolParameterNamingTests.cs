@@ -152,6 +152,8 @@ public sealed class McpToolParameterNamingTests
         var error = McpToolInputPolicy.RejectLegacyAliases([legacy]);
 
         Assert.Equal(400, error!["code"]!.GetValue<int>());
+        Assert.Equal(legacy, (string?)error["parameter"]);
+        Assert.Equal(canonical, (string?)error["replacement"]);
         var message = error["error"]!.GetValue<string>();
         Assert.Contains(legacy, message);
         Assert.Contains(canonical, message);
