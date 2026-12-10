@@ -263,10 +263,6 @@ async function waitForRecordCount(dialog, count) {
   assert.equal(await dialog.locator('[data-upload-record]').count(), count)
 }
 
-async function settleObservation(page) {
-  await page.waitForTimeout(150)
-}
-
 async function rowKeys(dialog) {
   return dialog.locator('[data-upload-record]').evaluateAll((nodes) =>
     nodes.map((node) => node.getAttribute('data-upload-record')))
@@ -473,6 +469,7 @@ export async function verifyE02UploadRecords({
   const read = { primary: [], secondary: [] }
   let activePage = null
   let secondary = null
+  const responseBodyJobs = []
 
   function recordRequest(request) {
     const url = new URL(request.url())
@@ -503,9 +500,14 @@ export async function verifyE02UploadRecords({
     responseLog.push(entry)
     report.responses.push(entry)
     if (url.pathname === sourcesPath && response.status() === 200) {
-      response.json().then((body) => {
+      let job
+      job = response.json().then((body) => {
         const page = dataOf(body)
-        const bucket = url.origin === primaryBase ? read.primary : read.secondary
+        // The A02/A04 harness serves the product and proxies /api through webBase;
+        // only the second isolated API has its own direct origin.
+        const bucket = secondary?.status === 'PASS' && url.origin === secondary.base
+          ? read.secondary
+          : read.primary
         entry.body = {
           total: page?.total,
           offset: page?.offset,
@@ -527,7 +529,17 @@ export async function verifyE02UploadRecords({
           itemCount: page?.items?.length,
           itemKeys: (page?.items ?? []).map(sourceKey),
         })
-      }).catch(() => undefined)
+      }).catch(() => undefined).finally(() => {
+        const index = responseBodyJobs.indexOf(job)
+        if (index >= 0) responseBodyJobs.splice(index, 1)
+      })
+      responseBodyJobs.push(job)
+    }
+  }
+
+  async function flushResponseBodies() {
+    while (responseBodyJobs.length > 0) {
+      await Promise.all([...responseBodyJobs])
     }
   }
 
@@ -767,7 +779,7 @@ export async function verifyE02UploadRecords({
       const total = Number(await dialog.locator('[aria-label="上传记录列表"]').getAttribute('data-upload-total'))
       assert.equal(total, 111)
       pass('跨三页稳定集合完整显示 111 个唯一版本，当前版唯一')
-      await settleObservation(page)
+      await flushResponseBodies()
       const stableSnapshot = await dialog.locator('[aria-label="上传记录列表"]').getAttribute('data-upload-snapshot')
       assert.ok(stableSnapshot)
       const sourceReads = read.primary.filter((item) => item.itemKeys?.some((key) => key.includes(noteId)))
@@ -846,7 +858,7 @@ export async function verifyE02UploadRecords({
       const total = Number(await dialog.locator('[aria-label="上传记录列表"]').getAttribute('data-upload-total'))
       assert.equal(total, 102)
       pass('total 保持 102，首尾 current 标记从最新版换到最旧版')
-      await settleObservation(page)
+      await flushResponseBodies()
       const stableSnapshot = await dialog.locator('[aria-label="上传记录列表"]').getAttribute('data-upload-snapshot')
       const sourceReads = read.primary.filter((item) => item.itemKeys?.some((key) => key.includes(noteId)))
       const totals = [...new Set(sourceReads.map((item) => item.total))]
@@ -1010,7 +1022,7 @@ export async function verifyE02UploadRecords({
       await rowFor(dialog, secondaryNote, secondaryVersion).waitFor()
       assert.equal(await rowFor(dialog, primaryNote, primaryVersion).count(), 0)
       pass('通过“设置 → 服务器连接 → 保存并重新登录”后只显示目标服务器记录')
-      await settleObservation(page)
+      await flushResponseBodies()
       const switchedReads = read.secondary.filter((item) =>
         item.itemKeys?.some((key) => key.includes(secondaryNote)))
       assert.ok(switchedReads.length > 0, '切服后上传记录请求必须来自第二服务器')
