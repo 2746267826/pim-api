@@ -11,6 +11,11 @@ public static class McpTokenService
     /// <summary>Random payload length in bytes (=> 48 hex chars).</summary>
     private const int RandomBytes = 24;
 
+    internal static bool HasGeneratedFormat(string token) =>
+        token.Length == Prefix.Length + RandomBytes * 2 &&
+        token.StartsWith(Prefix, StringComparison.Ordinal) &&
+        token.AsSpan(Prefix.Length).IndexOfAnyExcept("0123456789abcdef") < 0;
+
     /// <summary>Generates a fresh raw token: <c>pim_mcp_</c> + 48 URL-safe hex chars.</summary>
     public static string GenerateToken()
     {

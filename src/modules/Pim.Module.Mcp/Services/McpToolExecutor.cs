@@ -82,8 +82,16 @@ public sealed class McpToolExecutor
         JsonNode? result;
         try
         {
-            var aliasError = McpToolInputPolicy.RejectLegacyAliases(requestParams.Arguments?.Keys);
-            result = aliasError is null ? await ExecuteSpecAsync(spec, args, ct) : aliasError;
+            if (McpToolInputPolicy.RejectLegacyAliases(requestParams.Arguments?.Keys) is { } aliasError)
+            {
+                var requestId = Guid.NewGuid().ToString("N");
+                aliasError["requestId"] = requestId;
+                await _verifyService.LogParameterRejectionAsync(ExtractBearerToken(), toolName,
+                    (string)aliasError["parameter"]!, (string)aliasError["replacement"]!, requestId, ct);
+                RecordActivity(startedAt, toolName, 400, null);
+                return ToToolResult(aliasError);
+            }
+            result = await ExecuteSpecAsync(spec, args, ct);
             RecordActivity(startedAt, toolName, IsToolError(result) ? GetInt(result as JsonObject, "code") ?? 500 : 200, args);
         }
         catch (McpToolAuthException auth)
