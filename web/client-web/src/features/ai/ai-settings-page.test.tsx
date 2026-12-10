@@ -179,7 +179,7 @@ describe('AI文字调用完整页面', () => {
   })
 
   it('调用详情展示实际消息和回复，统计不把未知用量或费用解释为零', async () => {
-    const detail = { id: logId, status: 'Succeeded', purpose: 'ai.text-call', module: 'system', model: 'fixture-model',
+    const detail = { id: logId, userId: fixture.user.id, status: 'Succeeded', purpose: 'ai.text-call', module: 'system', model: 'fixture-model',
       modelProfileName: '文字主模型', startedAt: '2026-10-27T00:00:00Z', finishReason: 'stop', requestMessagesJson: '[{"role":"user","content":"<script>正文</script>"}]',
       requestPayloadJson: '{}', responseRawJson: '{}', responseText: '逐字回复\n第二行', contentRedacted: false,
       usage: { promptTokens: 7, completionTokens: 11, totalTokens: 18 }, durationMs: 123 } as CallDetail
@@ -190,13 +190,31 @@ describe('AI文字调用完整页面', () => {
     await userEvent.click(await screen.findByRole('button', { name: /文字主模型/ }))
     await screen.findByRole('dialog')
     expect((screen.getByLabelText('实际回复') as HTMLTextAreaElement).value).toBe(detail.responseText)
-    expect((screen.getByLabelText('实际请求消息／上下文') as HTMLTextAreaElement).value).toContain('<script>正文</script>')
+    expect((screen.getByLabelText('请求消息与上下文') as HTMLTextAreaElement).value).toContain('<script>正文</script>')
     expect([...document.scripts].some((s) => s.textContent?.includes('正文'))).toBe(false)
     await userEvent.click(within(screen.getByRole('dialog')).getAllByRole('button', { name: '关闭' })[0]!)
     await userEvent.click(screen.getByText('统计', { exact: true }))
     await screen.findByText('50.0%')
     expect(screen.getByText(/2 条未完整上报/)).toBeTruthy()
     expect(screen.getByText(/费用未提供，不能按零费用解释/)).toBeTruthy()
+  })
+
+  it.each(['another-owner', null])('归属为 %s 时仅展示排障字段，正文及自由文本错误不进入详情', async userId => {
+    const secret = 'J03 合成私有正文'
+    const detail = { id: logId, userId, status: 'Failed', purpose: 'ai.vision-call', model: 'J03 模型',
+      startedAt: '2026-12-01T12:00:00Z', durationMs: 240, errorCode: 'provider_failed',
+      finishReason: secret, requestMessagesJson: secret, responseText: secret, errorMessage: secret,
+      requestPayloadJson: secret, responseRawJson: secret, modelEndpoint: secret, metadataJson: secret }
+    fixture.api.detail.mockResolvedValue(detail)
+    fixture.api.history.mockResolvedValue({ items: [detail], totalCount: 1, totalPages: 1 })
+    open('/settings/ai?tab=history')
+    await userEvent.click(await screen.findByRole('button', { name: /J03 模型/ }))
+    const dialog = await screen.findByRole('dialog')
+    expect(await within(dialog).findByText('仅显示排障信息')).toBeTruthy()
+    expect(dialog.textContent).toContain('240ms')
+    expect(dialog.textContent).toContain(logId)
+    expect(dialog.textContent).not.toContain(secret)
+    expect(dialog.querySelector('textarea, img, audio')).toBeNull()
   })
 
   it('普通账号不读取任何管理员AI数据', () => {
