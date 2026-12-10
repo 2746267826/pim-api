@@ -116,7 +116,7 @@ describe('N03 设置首页导航', () => {
     expect(screen.getByRole('link', { name: /OneDrive/ }).getAttribute('href')).toBe('/settings/microsoft?tab=onedrive')
     expect(screen.getByRole('link', { name: /Google Drive/ }).getAttribute('href')).toBe('/settings/google')
     await user.click(screen.getByRole('link', { name: '返回设置' }))
-    expect(screen.getByRole('heading', { name: '设置', exact: true, level: 1 })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: '设置', level: 1 })).toBeTruthy()
     await user.click(screen.getByRole('link', { name: /云盘账户/ }))
     expect(screen.getByRole('heading', { name: '云盘账户', level: 1 })).toBeTruthy()
   })
