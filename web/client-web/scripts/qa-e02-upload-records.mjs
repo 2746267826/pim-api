@@ -986,6 +986,7 @@ export async function verifyE02UploadRecords({
         reason: secondary.reason ?? null,
         log: secondary.log ?? null,
       }
+      report.secondaryApi = record.secondaryApi
       if (secondary.log) report.artifacts.push(secondary.log)
       if (secondary.status !== 'PASS') {
         record.evidenceGaps = [{
