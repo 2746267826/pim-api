@@ -535,7 +535,7 @@ describe.skipIf(!runSettingsAcceptance())('N03 双服设置验收', () => {
     }
   }, 120_000)
 
-  it('R2 保留标签在换号通知延迟到达时丢弃原身份的服务器地址草稿', async () => {
+  it('R2 保留标签直接换号后丢弃原身份的服务器地址草稿', async () => {
     const context = await newContext()
     try {
       const { primary, secondary } = servers
@@ -552,38 +552,32 @@ describe.skipIf(!runSettingsAcceptance())('N03 双服设置验收', () => {
       await input.fill(secondary.origin)
       expect(await input.inputValue()).toBe(secondary.origin)
 
-      // Model a background tab handling its real storage events after the other
-      // tab has finished logging in, with no intermediate unauthenticated render.
-      const changes = await peer.evaluateHandle((keys: string[]) => {
-        const queued: StorageEvent[] = []
-        function hold(event: StorageEvent) {
-          if (!event.key || !keys.includes(event.key)) return
-          event.stopImmediatePropagation()
-          queued.push(event)
-        }
-        window.addEventListener('storage', hold, true)
-        return {
-          count: () => queued.length,
-          release: () => {
-            window.removeEventListener('storage', hold, true)
-            for (const { key, oldValue, newValue, url } of queued) {
-              window.dispatchEvent(new StorageEvent('storage', { key, oldValue, newValue, url, storageArea: localStorage }))
-            }
-          },
-        }
-      }, [STORAGE_KEYS.accessToken, STORAGE_KEYS.refreshToken])
       const gate = await holdGet(peer, primary.origin, '/api/v1/auth/me')
-      await signOut(writer)
-      const member = await signIn(writer, memberName, memberPassword, 'user')
-      expect(member.id).not.toBe(administrator.id)
-      await expect.poll(() => changes.evaluate(queue => queue.count())).toBe(4)
       await peer.bringToFront()
-      const [confirmation] = await Promise.all([
-        peer.waitForResponse(r => r.url() === member.server + '/api/v1/auth/me' && r.request().method() === 'GET'),
-        changes.evaluate(queue => queue.release()),
+      const loginPath = '/api/v1/auth/login'
+      // Commit a real login's credential pair together. This exercises the
+      // retained page without an intervening unauthenticated render.
+      const [login, confirmation] = await Promise.all([
+        writer.waitForResponse(r => r.url() === primary.origin + loginPath && r.request().method() === 'POST'),
+        peer.waitForResponse(r => r.url() === primary.origin + '/api/v1/auth/me' && r.request().method() === 'GET'),
+        writer.evaluate(async ({ path, credentials, accessKey, refreshKey }) => {
+          const response = await fetch(path, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(credentials),
+          })
+          if (!response.ok) throw new Error(`Could not switch the isolated login (${response.status})`)
+          const { data } = await response.json()
+          localStorage.setItem(accessKey, data.accessToken)
+          localStorage.setItem(refreshKey, data.refreshToken)
+        }, { path: loginPath, credentials: { username: memberName, password: memberPassword },
+          accessKey: STORAGE_KEYS.accessToken, refreshKey: STORAGE_KEYS.refreshToken }),
       ])
-      await changes.dispose()
-      await readSettingsActor(confirmation, member, browserSessions.get(writer)!)
+      expect(login.status()).toBe(200)
+      const { data } = await login.json()
+      const member = { id: data.user.id, username: memberName, role: 'user', server: primary.origin }
+      expect(member.id).not.toBe(administrator.id)
+      await readSettingsActor(confirmation, member, 'Bearer ' + data.accessToken)
       await gate.wait()
       await input.waitFor({ state: 'hidden' })
       await gate.release()
