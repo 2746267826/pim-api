@@ -32,6 +32,7 @@ const failureText = (error: unknown, showVersionDetails: boolean, fallback: stri
 
 export interface BatchMonitorPanelProps {
   jobs: BatchJobView[]
+  viewer?: string
   onPoll?: (id: string) => void | Promise<void>
   onCancel?: (id: string) => void | Promise<void>
   loading?: boolean
@@ -44,6 +45,7 @@ export interface BatchMonitorPanelProps {
 
 export function BatchMonitorPanel({
   jobs,
+  viewer,
   onPoll,
   onCancel,
   loading = false,
@@ -149,7 +151,9 @@ export function BatchMonitorPanel({
           ? '已取得输出文件，仍需核对 UNKNOWN/失败项后才能发布完整结果。'
           : '已取得输出文件，仍需核对未完成项后才能发布完整结果。'}</p>}
         {showVersionDetails && job.errorLabel && <p className="mt-2 break-words text-xs text-warn">{job.errorLabel}</p>}
-        <BatchCallDetails resultJson={job.resultJson} showVersionDetails={showVersionDetails} />
+        <BatchCallDetails resultJson={job.resultJson} showVersionDetails={showVersionDetails}
+          source={viewer && job.taskId && job.attemptId && job.providerRequestId
+            ? { viewer, taskId: job.taskId, attemptId: job.attemptId, batchId: job.providerRequestId } : undefined} />
         {!showVersionDetails && ['failed', 'expired', 'unknown'].includes(job.status) && <p className="mt-2 break-words text-xs text-warn">
           本次处理未完整成功，请刷新核对；页面不会自动重发。
         </p>}

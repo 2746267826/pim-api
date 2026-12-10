@@ -66,6 +66,8 @@ export function NoteAsrRoutingView({ userId }: { userId: string }) {
     return {
       id: job.id,
       resultJson: job.resultJson,
+      taskId: job.taskId,
+      attemptId: job.attemptId,
       title: `Batch ${job.model}`,
       status,
       createdAtLabel: dateTime(job.createdAt),
@@ -146,7 +148,7 @@ export function NoteAsrRoutingView({ userId }: { userId: string }) {
       onSave={save}
     />}
     {pollError && <InlineAlert tone="crit" title="Batch操作失败">{pollError}；任务记录保持不变，不会自动重建。</InlineAlert>}
-    <BatchMonitorPanel jobs={jobs} onPoll={poll} onCancel={cancel} loading={batches.isPending}
+    <BatchMonitorPanel jobs={jobs} viewer={userId} onPoll={poll} onCancel={cancel} loading={batches.isPending}
       loadError={batches.isError ? 'Batch任务读取失败' : null} />
     <Card className="space-y-2 p-5">
       <h2 className="text-sm font-semibold text-text-1">本机节点</h2>

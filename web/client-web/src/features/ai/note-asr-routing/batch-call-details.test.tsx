@@ -32,7 +32,7 @@ it('按 CustomId 选择回复，结果顺序变化后仍指向同一项，原始
   expect(screen.getByText('缺少结果行')).toBeTruthy()
   expect(screen.queryByText(first.Content)).toBeNull()
   expect(screen.queryByText(first.RawBody)).toBeNull()
-  expect(screen.getByText(/该项未提供请求正文和材料引用/)).toBeTruthy()
+  expect(screen.getByText(/该项未提供实际请求正文和发送时的音频副本/)).toBeTruthy()
 })
 
 it('区分服务端对账的重复结果和含歧义标识的无效快照', async () => {
@@ -44,4 +44,15 @@ it('区分服务端对账的重复结果和含歧义标识的无效快照', asyn
   view.rerender(<BatchMonitorPanel jobs={[job([first, { ...second, CustomId: first.CustomId }])]} />)
   expect(screen.getByText(/无法核对逐项记录/)).toBeTruthy()
   expect(screen.queryByText(first.Content)).toBeNull()
+})
+
+it('批次外返回的标识无法绑定原请求，正文和原始快照不作为本人结果展示', async () => {
+  const orphan = { ...first, CustomId: 'unexpected', Disposition: 7 }
+  render(<BatchMonitorPanel jobs={[job([orphan])]} showVersionDetails={false} />)
+  await userEvent.click(screen.getByRole('button', { name: '逐项调用详情' }))
+  await userEvent.selectOptions(screen.getByLabelText('批次项（custom_id）'), orphan.CustomId)
+  expect(screen.getByText('批次外的标识')).toBeTruthy()
+  expect(screen.getByText(/回复归属未确认/)).toBeTruthy()
+  expect(screen.queryByText(orphan.Content)).toBeNull()
+  expect(screen.queryByText(orphan.RawBody)).toBeNull()
 })

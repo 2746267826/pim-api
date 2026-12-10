@@ -112,7 +112,7 @@ function StoredImage({ image, logId }: { image: CallImage; logId: string }) {
     return () => { abort.abort(); if (source) URL.revokeObjectURL(source) }
   }, [logId, image.id, image.stored, retry])
   return <div className="min-w-0 space-y-2 rounded-ctl border border-border p-3"><p className="break-all text-xs font-medium text-text-1">图{image.index + 1} · {image.name}</p>
-    {!image.stored ? <p className="text-xs text-text-3">本次材料尚未成功保存，尚无完整图片集的发送记录。</p> : error ? <div className="text-xs text-text-3"><p>图片无法读取或解码，可能已移除、改动或文件来源不可用。{error}</p><Button variant="ghost" size="sm" onClick={() => { setUrl(''); setError(''); setRetry((value) => value + 1) }}>重试图片</Button></div>
+    {!image.stored ? <p className="text-xs text-text-3">清单中没有可读取的图片副本。</p> : error ? <div className="text-xs text-text-3"><p>图片无法读取或解码，可能已移除、改动或文件来源不可用。{error}</p><Button variant="ghost" size="sm" onClick={() => { setUrl(''); setError(''); setRetry((value) => value + 1) }}>重试图片</Button></div>
       : url ? <img src={url} alt={`本次输入图${image.index + 1}：${image.name}`} className="max-h-64 w-full rounded-ctl bg-surface object-contain" onError={() => setError('图片解码失败')} /> : <Skeleton className="h-28" />}
     <details className="text-xs text-text-3"><summary className="cursor-pointer">图片指纹</summary><p>{image.contentType} · {image.sizeBytes} bytes</p><p className="break-all">材料标识 {image.id}</p><p className="break-all font-mono">SHA256 {image.sha256}</p></details>
   </div>

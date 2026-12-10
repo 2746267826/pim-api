@@ -66,6 +66,8 @@ export type BatchStatusView =
 export interface BatchJobView {
   id: string
   resultJson?: string | null
+  taskId?: string
+  attemptId?: string | null
   title: string
   status: BatchStatusView
   createdAtLabel: string

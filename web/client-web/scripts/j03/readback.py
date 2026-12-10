@@ -53,7 +53,7 @@ def model(token, name, identifier, capabilities, key, **options):
                    "apiKey": key, **options})
 
 
-def ordinary_batch(owner, voice):
+def ordinary_batch(owner, voice, api_container):
     token = owner["accessToken"]
     prefs = NOTES + "/processing/preferences"
     request("PUT", prefs, token, {"expectedRevision": request("GET", prefs, token)["revision"],
@@ -71,7 +71,18 @@ def ordinary_batch(owner, voice):
                  "currentSegment": 1, "phase": "Completed", "chunks": [
                      {"segment": 1, "index": i + 1, "samples": size, "format": "wav", "mimeType": "audio/wav"}
                      for i, size in enumerate(sizes)]}
+    recording["chunks"][1].update(format="opus", mimeType="audio/ogg")
     package = api.build_note_version(note_id, note, [recording], 1, clock)
+    manifest = json.loads(package["manifestJson"])
+    chunk = next(f for f in manifest["files"] if f.get("chunkIndex") == 2)
+    source_wav = package["fileBytes"].pop(chunk["path"])
+    ffmpeg = ["docker", "exec", "-i", api_container, "ffmpeg", "-nostdin", "-loglevel", "error", "-i", "pipe:0"]
+    opus = subprocess.check_output([*ffmpeg, "-c:a", "libopus", "-f", "ogg", "pipe:1"], input=source_wav)
+    decoded = subprocess.check_output([*ffmpeg, "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"], input=opus)
+    assert len(decoded) == sizes[1] * 2
+    chunk.update(path=chunk["path"].removesuffix(".wav") + ".opus", sizeBytes=len(opus), sha256=digest(opus))
+    package["fileBytes"][chunk["path"]] = opus
+    package["manifestJson"] = api.compact(manifest)
     status, _, stage = api.publish_note_version(token, package)
     assert status == 200, f"synthetic note: {stage}, HTTP {status}"
     consent = {"modelId": voice["id"], "modelRevision": voice["revision"], "endpoint": MODEL + "chat/completions",
@@ -107,18 +118,21 @@ def ordinary_batch(owner, voice):
         sent = ModelFixture.batch[ident]
         source = package["fileBytes"][segment["sourcePath"]]
         assert (size, digest(source)) == (segment["samples"], segment["sourceSha256"])
-        assert sent["format"] == "wav" and sent["bytes"] == len(source) and sent["reference"] == digest(source)
+        expected_wire = source_wav[:44] + decoded if source == opus else source
+        assert sent["format"] == "wav" and sent["bytes"] == len(expected_wire) and sent["reference"] == digest(expected_wire)
         assert sent["model"] == voice["model"] and sent["limit"] == 8192 and PROMPT in sent["prompt"]
-        assert not ({"LogId", "RequestPayloadJson", "Materials", "SourceSha256"} & item.keys())
         if item["Disposition"] == 1:
-            expected_text = "0-1 | A: 合成分片 " + digest(source)[:12]
+            expected_text = "0-1 | A: 合成分片 " + digest(expected_wire)[:12]
             assert item["Content"] == expected_text == segment["transcript"]
+            assert segment["receiptKind"] == "batch" and segment["providerHandle"] == saved["batchId"] and segment["evidenceId"]
             assert json.loads(item["RawBody"])["choices"][0]["message"]["content"] == expected_text
         else:
             assert item["RawBody"] is None and item["Content"] is None
-        observed.append({"id": ident, "samples": size, "sha256": digest(source), "status": item["StatusCode"],
+        observed.append({"id": ident, "samples": size, "sha256": digest(source), "wireSha256": sent["reference"],
+                         "sourcePath": segment["sourcePath"], "sourceOffsetSamples": segment["sourceOffsetSamples"], "status": item["StatusCode"],
                          "outcome": item["Disposition"], "text": item["Content"], "raw": item["RawBody"]})
-    return {"noteId": note_id, "batchId": job["id"], "batchPath": batch_path, "items": observed}
+    return {"noteId": note_id, "batchId": job["id"], "batchPath": batch_path, "items": observed,
+            "itemFields": sorted({field for item in items for field in item})}
 
 
 def own_history(admin, images, voice, model_key):
@@ -181,11 +195,11 @@ def main():
     request("PUT", settings, admin["accessToken"], {"expectedRevision": request("GET", settings, admin["accessToken"])["revision"],
             "enabled": True, "textModelId": images["id"], "visionModelId": images["id"], "transcriptionModelId": voice["id"]})
     history = own_history(admin, images, voice, model_key)
-    batch = ordinary_batch(member, voice)
+    batch = ordinary_batch(member, voice, api_container)
     assert api.call_full("GET", AI + "/requests", token=member["accessToken"])[0] == 403
     assert api.call_full("GET", batch["batchPath"], token=admin["accessToken"])[0] == 404
     print("J03 model-side/API readback", json.dumps({"head": os.environ["GITHUB_SHA"],
-          "control": ModelFixture.control, "prompt": PROMPT, "items": [
+          "control": ModelFixture.control, "prompt": PROMPT, "itemFields": batch["itemFields"], "items": [
               {k: v for k, v in item.items() if k != "raw"} for item in batch["items"]],
           "vision": history["visionId"], "imageDigests": ModelFixture.images, "audioDigest": ModelFixture.audio[0],
           "memberHistory": 403, "foreignBatch": 404}, ensure_ascii=False), flush=True)

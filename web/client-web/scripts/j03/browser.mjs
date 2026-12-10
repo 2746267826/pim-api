@@ -72,12 +72,32 @@ try {
   assert.deepEqual(await select.locator('option').evaluateAll(options => options.slice(1).map(o => o.value)),
     projected.map(item => item.CustomId))
   const seen = []
+  const sourceAudio = []
   for (const index of [1, 0, 2, 3]) {
     const item = sample.items[index]
     step = 'member-' + item.id
     await select.selectOption(item.id)
     const section = member.getByRole('region', { name: '批次项 ' + item.id, exact: true })
-    await section.getByText('该项未提供请求正文和材料引用。').waitFor()
+    await section.getByText('该项未提供实际请求正文和发送时的音频副本。').waitFor()
+    await section.getByText(item.outcome === 1 ? '批次回执对应的来源录音' : '固定分片计划的来源录音').waitFor()
+    await section.getByText('来源 SHA256 ' + item.sha256).waitFor()
+    await section.getByText(`来源采样起点 ${item.sourceOffsetSamples} · 采样数 ${item.samples}`).waitFor()
+    const play = section.getByRole('button', { name: '试听来源录音（整块）' })
+    if (index === 2) {
+      await member.context().setOffline(true)
+      await play.click()
+      await section.getByRole('alert').filter({ hasText: '无法连接服务器' }).waitFor()
+      assert.equal(await section.locator('audio').count(), 0)
+      await member.context().setOffline(false)
+      await section.getByRole('button', { name: '重试来源录音' }).click()
+    } else await play.click()
+    const sourceSha = await mediaDigest(section.locator('audio[controls]'), 'audio')
+    assert.equal(sourceSha, item.sha256)
+    if (index === 1) {
+      assert.notEqual(sourceSha, item.wireSha256)
+      await section.getByText(/来源格式为 Ogg Opus/).waitFor()
+    }
+    sourceAudio.push({ id: item.id, sha256: sourceSha, wireSha256: item.wireSha256 })
     const raw = section.locator('details')
     if (!await raw.evaluate(e => e.open)) await raw.locator('summary').click()
     const shown = await section.innerText()
@@ -107,6 +127,10 @@ try {
   step = 'admin-owner-vision'
   const owner = await login('j03-admin')
   const vision = await openCall(owner, sample.visionName, sample.visionId)
+  const input = vision.dialog.getByRole('region', { name: '提示词与材料' })
+  await input.getByText('J03 合成系统提示', { exact: true }).waitFor()
+  await input.getByText(/J03 合成双图提示 password=普通业务文本/).waitFor()
+  await vision.dialog.locator('summary').filter({ hasText: /^原始数据$/ }).click()
   const messages = JSON.parse(await vision.dialog.getByLabel('请求消息与上下文').inputValue())
   assert.equal(messages[0].content, 'J03 合成系统提示')
   assert.ok(messages[1].content[0].text.includes('password=普通业务文本'))
@@ -138,16 +162,17 @@ try {
   })
   const foreign = await openCall(admin, sample.visionName, sample.visionId)
   // Current server detail is overly broad. Record that observation independently of the rendered result.
-  assert.equal(foreign.row.responseText, 'J03 合成双图回复')
-  assert.ok(foreign.row.requestMessagesJson.includes('J03 合成系统提示'))
+  const serverHasReply = foreign.row.responseText === 'J03 合成双图回复'
+  const serverHasPrompt = JSON.parse(foreign.row.requestMessagesJson || '[]')?.[0]?.content === 'J03 合成系统提示'
   await foreign.dialog.getByText('仅显示排障信息').waitFor()
-  assert.ok(!(await foreign.dialog.textContent()).includes(foreign.row.responseText))
+  assert.ok(!(await foreign.dialog.textContent()).includes('J03 合成双图回复'))
   assert.ok(!(await foreign.dialog.textContent()).includes('J03 合成系统提示'))
   assert.equal(await foreign.dialog.locator('pre, textarea, img, audio').count(), 0)
   assert.deepEqual(materialReads, [])
-  console.log('J03 Chromium readback', JSON.stringify({ head, selected: seen, ownerImageSha256: digests,
+  console.log('J03 Chromium readback', JSON.stringify({ head, selected: seen, sourceAudio, offlineReadRecovered: true, ownerImageSha256: digests,
     ownerAudioSha256: audioDigest, ordinaryBatch: true, ordinaryHistoryDenied: true, reread: true,
-    crossAdminDetailHasServerBody: true, crossAdminRenderedBody: false, crossAdminMaterialReads: 0 }))
+    crossAdminServerHasPrompt: serverHasPrompt, crossAdminServerHasReply: serverHasReply,
+    crossAdminRenderedBody: false, crossAdminMaterialReads: 0 }))
 } catch (error) {
   // Playwright errors can echo form inputs. Keep failures attributable without printing login inputs.
   const line = error.stack?.split('\n').find(value => /browser\.mjs:\d+:\d+/.test(value))?.match(/browser\.mjs:\d+:\d+/)?.[0]

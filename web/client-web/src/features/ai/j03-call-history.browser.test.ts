@@ -4,8 +4,7 @@ import { it } from 'vitest'
 
 // The manual CI dispatch for this audit provisions its own backend and PostgreSQL.
 // Normal Web test runs use the adjacent component regressions.
-const live = process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
-  process.env.GITHUB_REF_NAME === 'codex-linux/j03-batch-call-details'
+const live = process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_EVENT_NAME === 'workflow_dispatch'
 
 it.skipIf(!live)('J03 隔离 PostgreSQL、正式 API、模型端收发与 Chromium 用户入口', async () => {
   const runner = fileURLToPath(new URL('../../../scripts/j03/run.sh', import.meta.url))

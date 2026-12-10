@@ -36,6 +36,8 @@ function toView(job: NoteAsrBatchJob, showVersionDetails: boolean): BatchJobView
   return {
     id: job.id,
     resultJson: job.resultJson,
+    taskId: job.taskId,
+    attemptId: job.attemptId,
     title: showVersionDetails ? `Batch ${job.model}` : 'Batch 任务',
     status: batchStatus(job),
     createdAtLabel: dateTime(job.createdAt),
@@ -117,7 +119,7 @@ export function NoteAsrOwnerBatches({ task, userId, serverBinding, onCreated, sh
 
   return <div className="min-w-0 space-y-3">
     {pollError && <InlineAlert tone="crit" title="Batch 操作未确认">{pollError}；记录保持不变，不会自动重建或假报成功。</InlineAlert>}
-    <BatchMonitorPanel jobs={views} loading={jobs.isPending}
+    <BatchMonitorPanel jobs={views} viewer={userId} loading={jobs.isPending}
       loadError={jobs.isError ? 'Batch 任务读取失败；不会自动重建或重发' : null}
       onPoll={poll} onCancel={cancel} showVersionDetails={showVersionDetails} />
     {eligible.length > 0 && <BatchFailedRetry task={task} jobs={eligible} userId={userId}

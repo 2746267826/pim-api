@@ -113,7 +113,8 @@ try {
       await page.waitForFunction((text) => document.getElementById('ai-record-reply')?.value === text, transcript); await shot('transcript')
       await dialog.locator('audio').scrollIntoViewIfNeeded(); await page.waitForFunction(() => { const audio = document.querySelector('audio[aria-label="本次原音频"]'); return audio && audio.readyState >= 1 && Number.isFinite(audio.duration) && audio.duration > 0 }); await shot('original-audio')
       await dialog.getByRole('button', { name: '关闭', exact: true }).first().click(); await page.getByRole('button', { name: /另一账号的ASR调用/ }).waitFor(); await page.getByRole('button', { name: /另一账号的ASR调用/ }).click()
-      dialog = page.getByRole('dialog'); await dialog.getByText('原音频仅调用发起账号可查看。', { exact: true }).waitFor(); await shot('other-owner')
+      dialog = page.getByRole('dialog'); await dialog.getByText('仅显示排障信息', { exact: true }).waitFor()
+      assert.equal(await dialog.locator('textarea, pre, audio').count(), 0); await shot('other-owner')
       await dialog.getByRole('button', { name: '关闭', exact: true }).first().click(); changedAudio = true
       await page.getByRole('button', { name: /课堂ASR/ }).click(); dialog = page.getByRole('dialog'); await dialog.getByText(/原音频无法读取或播放/).waitFor(); await dialog.getByText(/原音频无法读取或播放/).scrollIntoViewIfNeeded(); await shot('audio-changed')
       assert.equal(await dialog.getByLabel('实际回复', { exact: true }).inputValue(), transcript)
