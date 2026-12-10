@@ -1,5 +1,6 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { authApi } from '@/api/auth'
 import { ApiError, clearTokens, getAccessToken, setTokens } from '@/api/client'
@@ -60,6 +61,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [bootNonce, setBootNonce] = useState(0)
   const queryClient = useQueryClient()
   const browserIdentity = useRef<BrowserIdentity | null>(null)
+  const [browserIdentityGeneration, setBrowserIdentityGeneration] = useState(0)
   const [confirmingBrowserIdentity, setConfirmingBrowserIdentity] = useState(false)
   const pendingBrowserRead = useRef<{ server: string; token: string } | null>(null)
   const userRef = useRef<UserInfo | null>(null)
@@ -68,22 +70,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [hostStatus, setHostStatus] = useState<HostStatus>('pending')
   const [hostAuthenticated, setHostAuthenticated] = useState(false)
   const [hostLogoutError, setHostLogoutError] = useState(false)
-  const confirmStatusRef = useRef<HTMLDivElement>(null)
+  const confirmDialogRef = useRef<HTMLDialogElement>(null)
 
-  useEffect(() => {
-    if (!confirmingBrowserIdentity) return
-    const active = document.activeElement
-    if (active instanceof HTMLElement) active.blur()
-    confirmStatusRef.current?.focus()
+  useLayoutEffect(() => {
+    userRef.current = user
+  }, [user])
+
+  useLayoutEffect(() => {
+    const dialog = confirmDialogRef.current
+    if (!confirmingBrowserIdentity || !dialog) return
+    // The modal covers and inerts the rest of the document, including app portals.
+    dialog.showModal()
     const block = (event: KeyboardEvent) => {
       event.preventDefault()
       event.stopPropagation()
     }
     window.addEventListener('keydown', block, true)
-    return () => window.removeEventListener('keydown', block, true)
+    return () => {
+      window.removeEventListener('keydown', block, true)
+      dialog.close()
+    }
   }, [confirmingBrowserIdentity])
-
-  userRef.current = user
 
   const discardBrowserQueries = useCallback(() => {
     // After /auth/me confirms a different identity, drop cached results and
@@ -97,6 +104,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const next = nextUser ? { id: nextUser.id, role: nextUser.role, server } : null
     if (previous && (previous.server !== next?.server || previous.id !== next?.id || previous.role !== next?.role)) {
       discardBrowserQueries()
+      // A peer can receive logout storage events after the new tokens are
+      // already present, with the old route still mounted until confirmation.
+      if (next) setBrowserIdentityGeneration(generation => generation + 1)
     }
     browserIdentity.current = next
     setUser(nextUser)
@@ -352,26 +362,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   return (
     <AuthContext.Provider value={value}>
       <div
+        key={browserIdentityGeneration}
         className={confirmingBrowserIdentity ? 'invisible' : undefined}
         aria-hidden={confirmingBrowserIdentity || undefined}
         inert={confirmingBrowserIdentity || undefined}
       >
         {children}
       </div>
-      {confirmingBrowserIdentity && (
-        <div
-          ref={confirmStatusRef}
-          className="fixed inset-0 z-50 grid min-h-dvh place-items-center bg-surface"
-          role="status"
-          tabIndex={-1}
-          aria-busy="true"
-          onKeyDownCapture={event => {
-            event.preventDefault()
-            event.stopPropagation()
-          }}
+      {confirmingBrowserIdentity && createPortal(
+        <dialog
+          ref={confirmDialogRef}
+          className="pointer-events-auto fixed inset-0 m-0 size-full max-h-none max-w-none border-0 bg-surface p-0"
+          aria-label="正在确认登录身份"
+          onCancel={event => event.preventDefault()}
         >
-          <Spinner className="size-6" />
-        </div>
+          <div className="grid h-full place-items-center" role="status" aria-busy="true">
+            <Spinner className="size-6" />
+          </div>
+        </dialog>,
+        document.body,
       )}
     </AuthContext.Provider>
   )
