@@ -242,6 +242,7 @@ describe.skipIf(!runSettingsAcceptance())('N03 双服设置验收', () => {
   let servers: Awaited<ReturnType<typeof startSettingsServers>>
   let browser: Browser
   let administrator: string
+  let primaryMemberId: string
   const adminName = 'n03-admin'
   const memberName = 'n03-member'
   const secondaryMemberName = 'n03-member-b'
@@ -265,8 +266,10 @@ describe.skipIf(!runSettingsAcceptance())('N03 双服设置验收', () => {
     const seedLogin = await post('/api/v1/auth/login', { username: adminName, password: adminPassword })
     expect(seedLogin.status).toBe(200)
     administrator = (await seedLogin.json()).data.accessToken
-    expect((await post('/api/v1/admin/users', { username: memberName, displayName: memberName,
-      email: 'n03-member@example.invalid', password: memberPassword, role: 'user' }, administrator)).status).toBe(201)
+    const firstMember = await post('/api/v1/admin/users', { username: memberName, displayName: memberName,
+      email: 'n03-member@example.invalid', password: memberPassword, role: 'user' }, administrator)
+    expect(firstMember.status).toBe(201)
+    primaryMemberId = (await firstMember.json()).data.id
 
     const secondLogin = await fetch(servers.secondary.origin + '/api/v1/auth/login', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -510,6 +513,8 @@ describe.skipIf(!runSettingsAcceptance())('N03 双服设置验收', () => {
       expect(await peer.evaluate(() => performance.timeOrigin)).toBe(peerDocument)
     } finally {
       await context.close()
+      const restored = await post(`/api/v1/admin/users/${primaryMemberId}/status`, { isActive: true }, administrator)
+      expect(restored.status).toBe(200)
     }
   }, 120_000)
 

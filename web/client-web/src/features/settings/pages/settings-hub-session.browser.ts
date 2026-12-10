@@ -342,6 +342,14 @@ export async function checkDraftDuringRefresh(peer: Page, writer: Page, actor: S
   const testConnection = peer.getByRole('button', { name: '测试连接' })
   expect(await save.isEnabled()).toBe(true)
   expect(await testConnection.isEnabled()).toBe(true)
+  await peer.setViewportSize({ width: 390, height: 844 })
+  await peer.getByRole('button', { name: '打开导航' }).click()
+  const closeDrawer = peer.getByRole('button', { name: '关闭', exact: true, includeHidden: true })
+  const drawerReceivesPointer = () => closeDrawer.evaluate(button => {
+    const rect = button.getBoundingClientRect()
+    return button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))
+  })
+  await expect.poll(drawerReceivesPointer).toBe(true)
   const gate = await holdGet(peer, actor.server, mePath)
 
   // Trigger the app's ordinary 401 → refresh → replay against the isolated
@@ -370,15 +378,19 @@ export async function checkDraftDuringRefresh(peer: Page, writer: Page, actor: S
   await nextPaint(peer)
   const pending = { input: await input.isVisible(), testConnection: await testConnection.isVisible(),
     save: await save.isVisible(), effective: await readBase() }
+  const drawerBlocked = !(await drawerReceivesPointer())
   expect(pending).toEqual({ input: false, testConnection: false, save: false, effective })
+  await peer.keyboard.press('Escape')
   await peer.keyboard.type('blocked')
   await gate.release()
+  await closeDrawer.click()
   await input.waitFor()
   const after = await input.inputValue()
   evidence('same-identity-draft', { server: actor.server, owner: actor.id, role: actor.role, denied: denied.status(),
     refresh: refreshed.status(), replay: replayed.status(), me: me.status(), currentSession: true,
-    draft, before: effective, pending, after, effectiveAfter: await readBase(),
+    draft, before: effective, pending, drawerBlocked, after, effectiveAfter: await readBase(),
     sameDocument: await peer.evaluate(() => performance.timeOrigin) === documentStart })
+  expect(drawerBlocked).toBe(true)
   expect(after).toBe(draft)
   expect(await readBase()).toBe(effective)
   expect(await peer.evaluate(() => performance.timeOrigin)).toBe(documentStart)
