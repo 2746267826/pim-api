@@ -372,25 +372,34 @@ export const calendarExtraKeys = {
     [...calendarExtraKeys.dataCenterScope(ownerId, serverBinding), params] as const,
 }
 
+function useReminderSession() {
+  const { user, hostChannel, browserSession } = useAuth()
+  const enabled = user != null && (hostChannel === 'host' || browserSession != null)
+  return {
+    ownerId: enabled ? user.id : '',
+    server: browserSession?.server ?? '',
+    enabled,
+    options: { browserSession: browserSession ?? undefined },
+  }
+}
+
 export function useReminders() {
-  const { user } = useAuth()
-  const serverBinding = useApiBaseBinding()
+  const { ownerId, server, enabled, options } = useReminderSession()
   return useQuery({
-    queryKey: calendarExtraKeys.reminderList(user?.id ?? '', serverBinding),
-    queryFn: ({ signal }) => remindersApi.list({ signal, cache: 'no-store' }),
-    enabled: user != null,
+    queryKey: calendarExtraKeys.reminderList(ownerId, server),
+    queryFn: ({ signal }) => remindersApi.list({ ...options, signal, cache: 'no-store' }),
+    enabled,
     refetchOnMount: 'always',
     refetchInterval: () => standardIntervalMs(),
   })
 }
 
 export function useDeliveryLog(enabled: boolean) {
-  const { user } = useAuth()
-  const serverBinding = useApiBaseBinding()
+  const session = useReminderSession()
   return useQuery({
-    queryKey: calendarExtraKeys.deliveryLog(user?.id ?? '', serverBinding),
-    queryFn: ({ signal }) => remindersApi.deliveryLog({ signal, cache: 'no-store' }),
-    enabled: enabled && user != null,
+    queryKey: calendarExtraKeys.deliveryLog(session.ownerId, session.server),
+    queryFn: ({ signal }) => remindersApi.deliveryLog({ ...session.options, signal, cache: 'no-store' }),
+    enabled: enabled && session.enabled,
   })
 }
 
@@ -449,26 +458,32 @@ export function useAiActions() {
 
 export function useReminderActions() {
   const qc = useQueryClient()
+  const { ownerId, server, enabled, options } = useReminderSession()
+  const requestOptions = {
+    ...options,
+    assertActive: () => {
+      if (!enabled) throw new DOMException('请求所属会话已结束', 'AbortError')
+    },
+  }
   const invalidate = () => {
-    void qc.invalidateQueries({ queryKey: calendarExtraKeys.reminders })
+    void qc.invalidateQueries({ queryKey: calendarExtraKeys.reminderList(ownerId, server) })
     void qc.invalidateQueries({ queryKey: ['today'] })
   }
   return {
     snooze: useMutation({
-      mutationFn: ({ id, at }: { id: string; at?: string }) => import('./api').then((m) => m.remindersApi.snooze(id, at)),
+      mutationFn: ({ id, at }: { id: string; at?: string }) => remindersApi.snooze(id, at, requestOptions),
       onSuccess: invalidate,
     }),
     dismiss: useMutation({
-      mutationFn: (id: string) => import('./api').then((m) => m.remindersApi.dismiss(id)),
+      mutationFn: (id: string) => remindersApi.dismiss(id, requestOptions),
       onSuccess: invalidate,
     }),
     restore: useMutation({
-      mutationFn: (id: string) => import('./api').then((m) => m.remindersApi.restore(id)),
+      mutationFn: (id: string) => remindersApi.restore(id, requestOptions),
       onSuccess: invalidate,
     }),
     action: useMutation({
-      mutationFn: ({ id, action }: { id: string; action: string }) =>
-        import('./api').then((m) => m.remindersApi.action(id, action)),
+      mutationFn: ({ id, action }: { id: string; action: string }) => remindersApi.action(id, action, requestOptions),
       onSuccess: invalidate,
     }),
   }

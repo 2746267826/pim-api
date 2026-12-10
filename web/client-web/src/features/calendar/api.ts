@@ -215,17 +215,18 @@ export const scheduleApi = {
 export const remindersApi = {
   list: (options?: FetchOptions) =>
     apiGet<import('./types').ReminderResponse[]>('/api/v1/calendar/reminders', options),
-  snooze: (id: string, scheduledAt?: string) =>
+  snooze: (id: string, scheduledAt?: string, options?: FetchOptions) =>
     apiPost<import('./types').ReminderResponse>(
       `/api/v1/calendar/reminders/${id}/snooze${scheduledAt ? `?scheduledAt=${encodeURIComponent(scheduledAt)}` : ''}`,
       {},
+      options,
     ),
-  dismiss: (id: string) =>
-    apiPost<import('./types').ReminderResponse>(`/api/v1/calendar/reminders/${id}/dismiss`, {}),
-  restore: (id: string) =>
-    apiPost<import('./types').ReminderResponse>(`/api/v1/calendar/reminders/${id}/restore`, {}),
-  action: (id: string, action: string) =>
-    apiPost<import('./types').ReminderActionResponse>(`/api/v1/calendar/reminders/${id}/actions/${action}`, {}),
+  dismiss: (id: string, options?: FetchOptions) =>
+    apiPost<import('./types').ReminderResponse>(`/api/v1/calendar/reminders/${id}/dismiss`, {}, options),
+  restore: (id: string, options?: FetchOptions) =>
+    apiPost<import('./types').ReminderResponse>(`/api/v1/calendar/reminders/${id}/restore`, {}, options),
+  action: (id: string, action: string, options?: FetchOptions) =>
+    apiPost<import('./types').ReminderActionResponse>(`/api/v1/calendar/reminders/${id}/actions/${action}`, {}, options),
   deliveryLog: (options?: FetchOptions) =>
     apiGet<import('./types').ReminderDelivery[]>('/api/v1/calendar/reminders/delivery-log', options),
 }

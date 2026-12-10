@@ -6,7 +6,7 @@
  * - HTML 响应识别（SPA fallback 兜底保护）
  * - allowStatuses：Outlook 写回 409/412 走正常解包
  */
-import { apiUrl, getApiBase } from '@/lib/apiBase'
+import { apiUrl, candidateUrl, getApiBase } from '@/lib/apiBase'
 import { authSessionRevision, markAuthSessionChanged } from '@/lib/auth-session-revision'
 import { detectHostChannel } from '@/lib/host-channel'
 import { getHostSession } from '@/lib/host-session'
@@ -80,13 +80,46 @@ export function getRefreshToken(): string | undefined {
   return getString(STORAGE_KEYS.refreshToken) ?? undefined
 }
 
+export interface BrowserRequestSession {
+  readonly server: string
+  isCurrent(): boolean
+  invalidate(): void
+}
+
+// The credential pair stays private to the transport. A verified local refresh
+// carries the same handle forward. Shared storage edits require a new /auth/me.
+interface BoundBrowserCredentials {
+  session: BrowserRequestSession
+  accessToken: string | undefined
+  refreshToken: string | undefined
+}
+
+let boundBrowserCredentials: BoundBrowserCredentials | undefined
+
+export function bindBrowserRequestSession(): BrowserRequestSession {
+  const session: BrowserRequestSession = {
+    server: getApiBase(),
+    isCurrent: () => boundBrowserCredentials?.session === session &&
+      session.server === getApiBase() &&
+      boundBrowserCredentials.accessToken === getAccessToken() &&
+      boundBrowserCredentials.refreshToken === getRefreshToken(),
+    invalidate: () => {
+      if (boundBrowserCredentials?.session === session) boundBrowserCredentials = undefined
+    },
+  }
+  boundBrowserCredentials = { session, accessToken: getAccessToken(), refreshToken: getRefreshToken() }
+  return session
+}
+
 export function setTokens(accessToken: string, refreshToken: string): void {
+  boundBrowserCredentials = undefined
   setString(STORAGE_KEYS.accessToken, accessToken)
   setString(STORAGE_KEYS.refreshToken, refreshToken)
   markAuthSessionChanged()
 }
 
 export function clearTokens(): void {
+  boundBrowserCredentials = undefined
   remove(STORAGE_KEYS.accessToken)
   remove(STORAGE_KEYS.refreshToken)
   markAuthSessionChanged()
@@ -102,6 +135,8 @@ export function broadcastUnauthorized(): void {
 export interface FetchOptions {
   /** 是否携带 Bearer（默认 true；匿名端点可显式 false） */
   auth?: boolean
+  /** Require this browser request to stay on the service and credential source that owns it. */
+  browserSession?: BrowserRequestSession
   /** 透传给 fetch 的缓存模式（如 no-store：公开 setup 状态禁止复用旧值） */
   cache?: RequestCache
   /** 视为"可正常解包业务体"的 HTTP 状态（如 Outlook 写回的 409/412） */
@@ -142,11 +177,15 @@ async function rawFetch(path: string, init: RawInit, opts: FetchOptions): Promis
    */
   const host = detectHostChannel() === 'host'
   if (!host && (opts.auth ?? true) && !headers.has('Authorization')) {
-    const token = getAccessToken()
+    const token = opts.browserSession ? boundBrowserCredentials?.accessToken : getAccessToken()
     if (token) headers.set('Authorization', `Bearer ${token}`)
   }
+  const target = apiUrl(path)
+  if (opts.browserSession && target !== candidateUrl(opts.browserSession.server, path)) {
+    throw new DOMException('请求所属会话已结束', 'AbortError')
+  }
   assertRequestActive(opts)
-  return fetch(apiUrl(path), {
+  return fetch(target, {
     method: init.method ?? (init.body !== undefined ? 'POST' : 'GET'),
     headers,
     cache: opts.cache,
@@ -161,11 +200,9 @@ async function rawFetch(path: string, init: RawInit, opts: FetchOptions): Promis
   })
 }
 
-function assertRequestActive(opts: Pick<FetchOptions, 'signal' | 'assertActive'>): void {
-  if (opts.signal?.aborted) {
-    const error = new Error('请求所属会话已结束')
-    error.name = 'AbortError'
-    throw error
+function assertRequestActive(opts: Pick<FetchOptions, 'signal' | 'assertActive' | 'browserSession'>): void {
+  if (opts.signal?.aborted || (opts.browserSession && !opts.browserSession.isCurrent())) {
+    throw new DOMException('请求所属会话已结束', 'AbortError')
   }
   opts.assertActive?.()
 }
@@ -205,7 +242,7 @@ function authSessionBinding(): string {
   return `browser:${getApiBase()}`
 }
 
-function captureAuthSession(): AuthSessionSnapshot {
+function captureAuthSession(browserSession?: BrowserRequestSession): AuthSessionSnapshot {
   const channel = detectHostChannel()
   if (channel === 'host') {
     // Host credentials stay outside page storage by contract.
@@ -218,11 +255,11 @@ function captureAuthSession(): AuthSessionSnapshot {
   return {
     revision: authSessionRevision(),
     channel,
-    binding: authSessionBinding(),
+    binding: browserSession ? `browser:${browserSession.server}` : authSessionBinding(),
     // This opaque pair is the browser-side auth-session identity. It is held in
     // memory only and is never included in errors or logs.
-    accessToken: getAccessToken(),
-    refreshToken: getRefreshToken(),
+    accessToken: browserSession ? boundBrowserCredentials?.accessToken : getAccessToken(),
+    refreshToken: browserSession ? boundBrowserCredentials?.refreshToken : getRefreshToken(),
   }
 }
 
@@ -267,7 +304,9 @@ async function doRefresh(snapshot: AuthSessionSnapshot): Promise<RefreshResult> 
   const refreshToken = snapshot.refreshToken
   if (!refreshToken) return refreshResult('failed', snapshot)
   try {
-    const res = await fetch(apiUrl('/api/v1/auth/refresh'), {
+    const target = apiUrl('/api/v1/auth/refresh')
+    if (!sessionStillCurrent(snapshot)) return refreshResult('session-changed', snapshot)
+    const res = await fetch(target, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ refreshToken }),
@@ -280,7 +319,12 @@ async function doRefresh(snapshot: AuthSessionSnapshot): Promise<RefreshResult> 
     if (!sessionStillCurrent(snapshot)) {
       return { status: 'session-changed', session: snapshot }
     }
+    const binding = boundBrowserCredentials
+    const preserveBinding = binding?.session.isCurrent()
     setTokens(body.data.accessToken, body.data.refreshToken)
+    if (binding && preserveBinding) {
+      boundBrowserCredentials = { session: binding.session, ...body.data }
+    }
     return { status: 'ok', session: captureAuthSession() }
   } catch {
     return refreshResult('failed', snapshot)
@@ -341,7 +385,8 @@ async function apiFetchInner<T>(
   opts: FetchOptions = {},
 ): Promise<T> {
   const allow = new Set(opts.allowStatuses ?? [])
-  const requestSession = (opts.auth ?? true) ? captureAuthSession() : undefined
+  assertRequestActive(opts)
+  const requestSession = (opts.auth ?? true) ? captureAuthSession(opts.browserSession) : undefined
   let res = await rawFetch(path, init, opts)
   assertRequestActive(opts)
 
