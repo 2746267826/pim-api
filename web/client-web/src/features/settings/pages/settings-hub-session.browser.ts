@@ -488,3 +488,164 @@ export async function checkDraftAfterTransientConfirmationFailure(peer: Page, wr
   expect(effectiveAfter).toBe(effective)
   expect(sameDocument).toBe(true)
 }
+
+export async function checkKeyboardRetryAfterTransientConfirmationFailure(peer: Page, writer: Page, actor: SettingsActor,
+  originalAuthorization: string, draft: string, openWriterUsers: () => Promise<void>) {
+  const input = peer.getByLabel('API 地址')
+  const readBase = () => peer.evaluate(() => localStorage.getItem('pim.apiBase'))
+  const effective = await readBase()
+  expect(effective).toBe(actor.server)
+  expect(await input.inputValue()).toBe(effective)
+  const documentStart = await peer.evaluate(() => performance.timeOrigin)
+  await input.fill(draft)
+
+  await peer.setViewportSize({ width: 390, height: 844 })
+  await peer.getByRole('button', { name: '打开导航' }).click()
+  const closeDrawer = peer.getByRole('button', { name: '关闭', exact: true, includeHidden: true })
+  const drawerReceivesPointer = () => closeDrawer.evaluate(button => {
+    const rect = button.getBoundingClientRect()
+    return button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))
+  })
+  await expect.poll(drawerReceivesPointer).toBe(true)
+
+  await peer.route(actor.server + mePath, async route => {
+    await route.fulfill({
+      status: 503,
+      contentType: 'application/json',
+      body: JSON.stringify({ code: 50300, message: 'temporary identity confirmation failure' }),
+    })
+  }, { times: 1 })
+
+  await writer.route(actor.server + usersPath, async route => {
+    const headers = { ...route.request().headers() }
+    delete headers.authorization
+    await route.continue({ headers })
+  }, { times: 1 })
+  const [denied, refreshed, replayed, failedMe] = await Promise.all([
+    writer.waitForResponse(r => r.url() === actor.server + usersPath && r.status() === 401),
+    writer.waitForResponse(r => r.url() === actor.server + '/api/v1/auth/refresh' &&
+      r.request().method() === 'POST'),
+    writer.waitForResponse(r => r.url() === actor.server + usersPath && r.status() === 200),
+    peer.waitForResponse(r => r.url() === actor.server + mePath &&
+      r.request().method() === 'GET' && r.status() === 503),
+    openWriterUsers(),
+  ])
+  const authorization = 'Bearer ' + (await refreshed.json()).data.accessToken
+  expect(denied.request().method()).toBe('GET')
+  expect(refreshed.status()).toBe(200)
+  expect(authorization !== originalAuthorization).toBe(true)
+  expect(await replayed.request().headerValue('authorization') === authorization).toBe(true)
+  expect(await failedMe.request().headerValue('authorization') === authorization).toBe(true)
+
+  const dialog = peer.getByRole('dialog', { name: '正在确认登录身份' })
+  await dialog.getByText('身份确认暂时失败', { exact: true }).waitFor()
+  const retry = dialog.getByRole('button', { name: '重试' })
+  const focusState = () => peer.evaluate(() => {
+    const active = document.activeElement
+    const modal = document.querySelector('dialog')
+    return {
+      tag: active?.tagName ?? null,
+      text: active?.textContent?.trim() ?? '',
+      insideDialog: Boolean(active && modal?.contains(active)),
+      visible: Boolean(active instanceof HTMLElement && active.getClientRects().length &&
+        getComputedStyle(active).visibility !== 'hidden'),
+    }
+  })
+  const retryFocused = () => retry.evaluate(button => document.activeElement === button)
+  const initialFocus = await focusState()
+  const blocked = {
+    input: await input.isVisible(),
+    testConnection: await peer.getByRole('button', { name: '测试连接' }).isVisible(),
+    save: await peer.getByRole('button', { name: '保存并重新登录' }).isVisible(),
+    drawerReceivesPointer: await drawerReceivesPointer(),
+    effective: await readBase(),
+  }
+  const wrappedByHiddenOrInert = await input.evaluate(element => {
+    let node: Element | null = element
+    while (node) {
+      if ((node instanceof HTMLElement && node.inert) || node.getAttribute('aria-hidden') === 'true') return true
+      node = node.parentElement
+    }
+    return false
+  })
+  expect(blocked).toEqual({
+    input: false,
+    testConnection: false,
+    save: false,
+    drawerReceivesPointer: false,
+    effective,
+  })
+  expect(wrappedByHiddenOrInert).toBe(true)
+
+  await peer.keyboard.press('Tab')
+  await expect.poll(retryFocused).toBe(true)
+  const tabFocus = await focusState()
+  expect(tabFocus).toMatchObject({ text: '重试', insideDialog: true, visible: true })
+
+  await peer.keyboard.press('Shift+Tab')
+  await expect.poll(retryFocused).toBe(true)
+  const shiftTabFocus = await focusState()
+  expect(shiftTabFocus).toMatchObject({ text: '重试', insideDialog: true, visible: true })
+
+  const backgroundFocusBlocked = await closeDrawer.evaluate(button => {
+    button.focus()
+    return document.activeElement !== button
+  })
+  expect(backgroundFocusBlocked).toBe(true)
+
+  // Keep the keyboard path testable for both activation keys. Enter receives a
+  // second transient failure, then Space performs the successful retry.
+  await peer.route(actor.server + mePath, async route => {
+    await route.fulfill({
+      status: 503,
+      contentType: 'application/json',
+      body: JSON.stringify({ code: 50300, message: 'temporary identity confirmation failure' }),
+    })
+  }, { times: 1 })
+  const enterResponse = peer.waitForResponse(r => r.url() === actor.server + mePath &&
+    r.request().method() === 'GET' && r.status() === 503)
+  await peer.keyboard.press('Enter')
+  const enterRetry = await enterResponse
+  expect(await enterRetry.request().headerValue('authorization') === authorization).toBe(true)
+  await dialog.getByText('身份确认暂时失败', { exact: true }).waitFor()
+
+  await peer.keyboard.press('Tab')
+  await expect.poll(retryFocused).toBe(true)
+  const spaceFocus = await focusState()
+  const spaceResponse = peer.waitForResponse(r => r.url() === actor.server + mePath &&
+    r.request().method() === 'GET' && r.status() === 200)
+  await peer.keyboard.press('Space')
+  const retriedMe = await spaceResponse
+  expect(await retriedMe.request().headerValue('authorization') === authorization).toBe(true)
+  await readSettingsActor(retriedMe, actor, authorization)
+  await dialog.waitFor({ state: 'hidden' })
+  await closeDrawer.click()
+  await input.waitFor()
+
+  const after = await input.inputValue()
+  const effectiveAfter = await readBase()
+  const sameDocument = await peer.evaluate(() => performance.timeOrigin) === documentStart
+  evidence('same-identity-keyboard-retry', {
+    server: actor.server,
+    owner: actor.id,
+    role: actor.role,
+    denied: denied.status(),
+    refresh: refreshed.status(),
+    replay: replayed.status(),
+    firstMe: failedMe.status(),
+    enterRetry: enterRetry.status(),
+    spaceRetry: retriedMe.status(),
+    blocked,
+    wrappedByHiddenOrInert,
+    backgroundFocusBlocked,
+    focus: { initial: initialFocus, tab: tabFocus, shiftTab: shiftTabFocus, beforeSpace: spaceFocus },
+    draft,
+    before: effective,
+    after,
+    effectiveAfter,
+    sameDocument,
+  })
+  expect(after).toBe(draft)
+  expect(effectiveAfter).toBe(effective)
+  expect(sameDocument).toBe(true)
+}

@@ -6,7 +6,7 @@ import { STORAGE_KEYS } from '@/lib/storage'
 import { runSettingsAcceptance, startSettingsServers } from './settings-hub-browser-fixture'
 import {
   checkAdminUsersAfterSwitch, checkDraftAfterTransientConfirmationFailure, checkDraftDuringRefresh,
-  checkPeerIdentity, checkRecycleEntry, createRecycledCalendar, holdAdminUsers,
+  checkKeyboardRetryAfterTransientConfirmationFailure, checkPeerIdentity, checkRecycleEntry, createRecycledCalendar, holdAdminUsers,
   holdCurrentCalendarFilter, holdGet, readSettingsActor, type SettingsActor,
 } from './settings-hub-session.browser'
 
@@ -547,6 +547,23 @@ describe.skipIf(!runSettingsAcceptance())('N03 双服设置验收', () => {
       const peer = await context.newPage()
       await peer.goto(servers.primary.origin + '/settings/server')
       await checkDraftAfterTransientConfirmationFailure(peer, writer, secondary, browserSessions.get(writer)!,
+        servers.primary.origin, () => card(writer, '组织', '用户管理').click())
+    } finally {
+      await context.close()
+    }
+  }, 120_000)
+
+  it('R2-B2K 同身份续期暂时失败后可用键盘重试并保留服务器地址草稿', async () => {
+    const context = await newContext()
+    try {
+      const writer = await context.newPage()
+      await writer.goto(servers.primary.origin + '/settings')
+      await signIn(writer, adminName, adminPassword, 'admin')
+      await selectServer(writer, servers.secondary.origin)
+      const secondary = await signIn(writer, adminName, adminPassword, 'admin')
+      const peer = await context.newPage()
+      await peer.goto(servers.primary.origin + '/settings/server')
+      await checkKeyboardRetryAfterTransientConfirmationFailure(peer, writer, secondary, browserSessions.get(writer)!,
         servers.primary.origin, () => card(writer, '组织', '用户管理').click())
     } finally {
       await context.close()
