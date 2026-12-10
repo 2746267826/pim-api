@@ -383,7 +383,7 @@ export async function checkDraftDuringRefresh(peer: Page, writer: Page, actor: S
   await peer.keyboard.press('Escape')
   await peer.keyboard.type('blocked')
   await gate.release()
-  await closeDrawer.click()
+  await peer.getByRole('dialog', { name: '正在确认登录身份' }).waitFor({ state: 'hidden' })
   await input.waitFor()
   const after = await input.inputValue()
   evidence('same-identity-draft', { server: actor.server, owner: actor.id, role: actor.role, denied: denied.status(),

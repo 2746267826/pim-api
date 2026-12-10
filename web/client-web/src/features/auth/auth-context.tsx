@@ -66,6 +66,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [confirmingBrowserIdentity, setConfirmingBrowserIdentity] = useState(false)
   const [browserIdentityError, setBrowserIdentityError] = useState(false)
   const pendingBrowserRead = useRef<{ server: string; token: string } | null>(null)
+  const retryIdentityButtonRef = useRef<HTMLButtonElement>(null)
   const userRef = useRef<UserInfo | null>(null)
 
   const [bootError, setBootError] = useState(false)
@@ -89,18 +90,45 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       event.preventDefault()
       event.stopPropagation()
     }
-    const keepDialogKeysInside = (event: KeyboardEvent) => event.stopPropagation()
-    // Native modal focus trapping owns Tab and button activation. Stop those
-    // events after the dialog handles them so app-level shortcuts stay inert,
-    // while keys that somehow target the background remain fully blocked.
+    const focusableControls = () => Array.from(dialog.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    )).filter(control => control.getClientRects().length > 0 && getComputedStyle(control).visibility !== 'hidden')
+    const keepDialogKeysInside = (event: KeyboardEvent) => {
+      if (event.key === 'Tab') {
+        const controls = focusableControls()
+        const current = controls.indexOf(document.activeElement as HTMLElement)
+        const next = current < 0
+          ? (event.shiftKey ? controls.length - 1 : 0)
+          : (current + (event.shiftKey ? -1 : 1) + controls.length) % controls.length
+        event.preventDefault()
+        if (controls.length) controls[next].focus()
+        else dialog.focus()
+      }
+      event.stopPropagation()
+    }
+    const keepFocusInside = (event: FocusEvent) => {
+      if (event.target instanceof Node && dialog.contains(event.target)) return
+      const control = focusableControls()[0]
+      if (control) control.focus()
+      else dialog.focus()
+    }
+    // Keep native button activation while explicitly cycling Tab, because
+    // Chromium can otherwise leave a one-control modal when that control
+    // already owns the focus. Stop the event before app shortcuts see it.
     window.addEventListener('keydown', blockBackgroundKeys, true)
     dialog.addEventListener('keydown', keepDialogKeysInside)
+    document.addEventListener('focusin', keepFocusInside, true)
     return () => {
       window.removeEventListener('keydown', blockBackgroundKeys, true)
       dialog.removeEventListener('keydown', keepDialogKeysInside)
+      document.removeEventListener('focusin', keepFocusInside, true)
       dialog.close()
     }
   }, [confirmingBrowserIdentity])
+
+  useLayoutEffect(() => {
+    if (confirmingBrowserIdentity && browserIdentityError) retryIdentityButtonRef.current?.focus()
+  }, [browserIdentityError, confirmingBrowserIdentity])
 
   const discardBrowserQueries = useCallback(() => {
     // After /auth/me confirms a different identity, drop cached results and
@@ -409,7 +437,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                   <div role="alert" className="max-w-md space-y-3">
                     <p className="font-medium text-text-1">身份确认暂时失败</p>
                     <p className="text-sm leading-6 text-text-2">暂时无法重新确认当前登录身份。页面内容尚未改动，请检查网络后重试。</p>
-                    <Button autoFocus onClick={retryBrowserIdentity}>重试</Button>
+                    <Button ref={retryIdentityButtonRef} onClick={retryBrowserIdentity}>重试</Button>
                   </div>
                 )
               : <Spinner className="size-6" />}
