@@ -15,24 +15,67 @@ const browserPath = [chromium.executablePath(), '/usr/bin/google-chrome'].find(e
 const mePath = '/api/v1/auth/me'
 const reminderPath = '/api/v1/calendar/reminders'
 const deliveryPath = `${reminderPath}/delivery-log`
+// A real second API origin for the server-switch probe. Every request is
+// fulfilled by the local Playwright fixture; nothing is sent to this address.
+const secondaryOrigin = 'http://localhost:65002'
 const users = {
   a: { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', username: 'a', displayName: 'L06 甲', role: 'user' },
   b: { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', username: 'b', displayName: 'L06 乙', role: 'user' },
+  secondary: { id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', username: 'a', displayName: 'L06 甲（二级）', role: 'user' },
 } as const
 const credentials = {
   a: 'l06-fixture-a',
   b: 'l06-fixture-b',
   renewal: 'l06-fixture-a-renewed',
   loginA: 'l06-fixture-a-second-login',
+  secondaryA: 'l06-fixture-secondary-a',
 } as const
 const refreshTokens = {
   a: 'l06-fixture-refresh-a',
   b: 'l06-fixture-refresh-b',
   renewal: 'l06-fixture-refresh-a-renewed',
   loginA: 'l06-fixture-refresh-a-second-login',
+  secondaryA: 'l06-fixture-refresh-secondary-a',
 } as const
 type Account = keyof typeof users
 type Session = keyof typeof credentials
+type RequestTab = 'retained' | 'peer'
+type ApiRequestRead = {
+  tab: RequestTab
+  origin: string
+  method: string
+  path: string
+  session: Session | undefined
+  at: number
+}
+type DeliveryRead = {
+  tab: RequestTab
+  origin: string
+  path: string
+  session: Session | undefined
+  status: 401 | 200
+  at: number
+}
+type IdentityRead = {
+  tab: RequestTab
+  origin: string
+  session: Session
+  account: Account
+  at: number
+}
+type ServerSwitchFrame = {
+  at: number
+  path: string
+  address: boolean
+  addressValue: string | null
+  addressEditable: boolean
+  draftVisible: boolean
+  dialog: boolean
+  login: boolean
+  base: string | null
+  tokenPresent: boolean
+}
+type ServerSwitchEvent = { at: number; key: string | null; value: string | null }
 type SharedStorageGate = {
   hold: boolean
   release: () => { count: number; errors: string[] }
@@ -51,8 +94,18 @@ type SharedRecorder = {
   }
   mark: (name: string) => void
 }
-const titles = { a: 'L06 甲的忽略项', b: 'L06 乙的忽略项', late: 'L06 甲的迟到项' }
-const deliveryLabels = { a: 'L06 甲的发送渠道', b: 'L06 乙的发送渠道' }
+const titles = { a: 'L06 甲的忽略项', b: 'L06 乙的忽略项', late: 'L06 甲的迟到项', secondary: 'L06 甲的二级服务项' }
+const deliveryLabels = { a: 'L06 甲的发送渠道', b: 'L06 乙的发送渠道', secondary: 'L06 甲的二级发送渠道' }
+
+function sessionAccount(session: Session): Account {
+  if (session === 'secondaryA') return 'secondary'
+  if (session === 'b') return 'b'
+  return 'a'
+}
+
+function sessionMatchesOrigin(session: Session, requestOrigin: string, primaryOrigin: string): boolean {
+  return session === 'secondaryA' ? requestOrigin === secondaryOrigin : requestOrigin === primaryOrigin
+}
 
 function reminder(account: Account, title: string) {
   return {
@@ -87,7 +140,10 @@ async function fixture(browser: Browser, origin: string) {
   })
   const retained = await context.newPage()
   const peer = await context.newPage()
-  const reads: { tab: 'retained' | 'peer'; path: string; session: Session | undefined; at: number }[] = []
+  const reads: { tab: RequestTab; origin: string; path: string; session: Session | undefined; at: number }[] = []
+  const requests: ApiRequestRead[] = []
+  const deliveryReads: DeliveryRead[] = []
+  const identityReads: IdentityRead[] = []
   let holdMe: Session | undefined
   let holdBList = false
   let holdBDelivery = false
@@ -103,31 +159,55 @@ async function fixture(browser: Browser, origin: string) {
   const renewalFailure = delayResponse()
   const bList = delayResponse()
   const bDelivery = delayResponse()
-  const refreshReads: { tab: 'retained' | 'peer'; session: Session | undefined; at: number }[] = []
-  const ok = (route: Route, data: unknown) => route.fulfill({ json: { code: 0, data } })
+  const refreshReads: { tab: RequestTab; origin: string; session: Session | undefined; at: number }[] = []
+  const corsHeaders = {
+    'access-control-allow-origin': origin,
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-headers': 'authorization, content-type',
+    'access-control-max-age': '600',
+  }
+  const ok = (route: Route, data: unknown) => route.fulfill({ json: { code: 0, data }, headers: corsHeaders })
+  const fail = (route: Route, status: number, body: unknown = { code: status }) =>
+    route.fulfill({ status, json: body, headers: corsHeaders })
 
   await context.route('**/*', async route => {
     const request = route.request()
     const url = new URL(request.url())
-    if (url.origin !== origin) return route.abort()
-    if (!url.pathname.startsWith('/api/')) return route.continue()
+    if (url.origin !== origin && url.origin !== secondaryOrigin) return route.abort()
+    if (!url.pathname.startsWith('/api/')) {
+      return url.origin === origin ? route.continue() : route.abort()
+    }
+    if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: corsHeaders })
     const tab = request.frame().page() === retained ? 'retained' : 'peer'
     const session = (Object.keys(credentials) as Session[]).find(
       name => request.headers().authorization === `Bearer ${credentials[name]}`,
     )
-    const account = session === 'b' ? 'b' : 'a'
+    requests.push({
+      tab,
+      origin: url.origin,
+      method: request.method(),
+      path: url.pathname,
+      session,
+      at: Date.now(),
+    })
     switch (url.pathname) {
       case '/api/setup/status':
         return ok(route, { needsSetup: false })
       case '/api/version':
-        return route.fulfill({ json: { version: 'L06-fixture' } })
+        return route.fulfill({ json: { version: 'L06-fixture' }, headers: corsHeaders })
       case '/api/v1/auth/login': {
         const { username } = request.postDataJSON() as { username: Account }
-        const rotated = rotateLoginA && username === 'a'
+        const loginAccount: Account = url.origin === secondaryOrigin ? 'secondary' : username
+        const rotated = url.origin === origin && rotateLoginA && username === 'a'
+        const primarySession = username as Session
         return ok(route, {
-          user: users[username],
-          accessToken: rotated ? credentials.loginA : credentials[username],
-          refreshToken: rotated ? refreshTokens.loginA : refreshTokens[username],
+          user: users[loginAccount],
+          accessToken: url.origin === secondaryOrigin
+            ? credentials.secondaryA
+            : rotated ? credentials.loginA : credentials[primarySession],
+          refreshToken: url.origin === secondaryOrigin
+            ? refreshTokens.secondaryA
+            : rotated ? refreshTokens.loginA : refreshTokens[primarySession],
         })
       }
       case '/api/v1/auth/refresh': {
@@ -135,7 +215,16 @@ async function fixture(browser: Browser, origin: string) {
         const refreshSession = (Object.keys(refreshTokens) as Session[]).find(
           name => refreshTokens[name] === refreshToken,
         )
-        refreshReads.push({ tab, session: refreshSession, at: Date.now() })
+        refreshReads.push({ tab, origin: url.origin, session: refreshSession, at: Date.now() })
+        if (url.origin === secondaryOrigin) {
+          if (refreshSession === 'secondaryA') {
+            return ok(route, {
+              accessToken: credentials.secondaryA,
+              refreshToken: refreshTokens.secondaryA,
+            })
+          }
+          return fail(route, 401)
+        }
         if (tab === 'retained' && refreshSession === 'a' && refreshRetainedA) {
           return ok(route, {
             accessToken: credentials.renewal,
@@ -146,20 +235,32 @@ async function fixture(browser: Browser, origin: string) {
           accessToken: credentials.renewal,
           refreshToken: refreshTokens.renewal,
         })
-        return route.fulfill({ status: 401, json: { code: 401 } })
+        return fail(route, 401)
       }
       case mePath:
       case reminderPath:
       case deliveryPath:
-        if (request.method() !== 'GET') return route.fulfill({ status: 405 })
-        if (!session) return route.fulfill({ status: 401, json: { code: 401 } })
-        reads.push({ tab, path: url.pathname, session, at: Date.now() })
+        if (request.method() !== 'GET') return fail(route, 405)
+        if (!session || !sessionMatchesOrigin(session, url.origin, origin)) {
+          if (url.pathname === deliveryPath) {
+            deliveryReads.push({
+              tab,
+              origin: url.origin,
+              path: url.pathname,
+              session,
+              status: 401,
+              at: Date.now(),
+            })
+          }
+          return fail(route, 401)
+        }
+        reads.push({ tab, origin: url.origin, path: url.pathname, session, at: Date.now() })
         if (url.pathname === mePath) {
           if (tab === 'retained' && session === holdMe) {
             if (holdMe === 'renewal' && failRenewalMe > 0) {
               failRenewalMe -= 1
               await renewalFailure.pending
-              await route.fulfill({ status: 503, json: { code: 503, message: 'L06 fixture transient identity failure' } })
+              await fail(route, 503, { code: 503, message: 'L06 fixture transient identity failure' })
               renewalMe503Served += 1
               return
             }
@@ -169,24 +270,48 @@ async function fixture(browser: Browser, origin: string) {
             }
             await me.pending
           }
-          return ok(route, users[account])
+          identityReads.push({
+            tab,
+            origin: url.origin,
+            session,
+            account: sessionAccount(session),
+            at: Date.now(),
+          })
+          return ok(route, users[sessionAccount(session)])
         }
         if (url.pathname === deliveryPath) {
           if (tab === 'retained' && session === 'a' && expireRetainedDelivery) {
-            return route.fulfill({ status: 401, json: { code: 401 } })
+            deliveryReads.push({
+              tab,
+              origin: url.origin,
+              path: url.pathname,
+              session,
+              status: 401,
+              at: Date.now(),
+            })
+            return fail(route, 401)
           }
+          deliveryReads.push({
+            tab,
+            origin: url.origin,
+            path: url.pathname,
+            session,
+            status: 200,
+            at: Date.now(),
+          })
           if (tab === 'retained' && session === 'b' && holdBDelivery) await bDelivery.pending
           return ok(route, [{
-            id: users[account].id,
-            channel: deliveryLabels[account],
+            id: users[sessionAccount(session)].id,
+            channel: deliveryLabels[sessionAccount(session)],
             status: 'Created',
             createdAt: '2026-12-10T03:36:55.000Z',
           }])
         }
         if (tab === 'peer' && session === 'a' && renewA) {
-          return route.fulfill({ status: 401, json: { code: 401 } })
+          return fail(route, 401)
         }
         if (tab === 'retained' && session === 'b' && holdBList) await bList.pending
+        const account = sessionAccount(session)
         return ok(route, [reminder(account, tab === 'retained' && account === 'a' && lateA ? titles.late : titles[account])])
       default:
         return ok(route, [])
@@ -197,6 +322,9 @@ async function fixture(browser: Browser, origin: string) {
     retained,
     peer,
     reads,
+    requests,
+    deliveryReads,
+    identityReads,
     holdLateA: () => { lateA = true },
     waitOnB: () => { holdMe = 'b'; holdBList = true; holdBDelivery = true },
     holdIdentity: (session: Session) => { holdMe = session },
@@ -206,6 +334,7 @@ async function fixture(browser: Browser, origin: string) {
     rotateLogin: () => { rotateLoginA = true },
     expireRetainedDelivery: () => { expireRetainedDelivery = true; refreshRetainedA = true },
     refreshReads,
+    secondaryOrigin,
     renewalMe503Served: () => renewalMe503Served,
     me,
     renewalFailure,
@@ -245,6 +374,89 @@ function storedSession(page: Page) {
     access: STORAGE_KEYS.accessToken,
     refresh: STORAGE_KEYS.refreshToken,
     base: STORAGE_KEYS.apiBase,
+  })
+}
+
+function sessionLabel(session: { access: string | null; refresh: string | null }) {
+  return (Object.keys(credentials) as Session[]).find(name =>
+    credentials[name] === session.access && refreshTokens[name] === session.refresh) ?? null
+}
+
+// Frames and storage events around a cross-tab server switch. The retained
+// document is never reloaded, so this captures the exact moment the old draft
+// disappears relative to the apiBase event, token removal, and new identity.
+async function observeServerSwitch(page: Page, draft: string) {
+  return page.evaluateHandle(({ draft, keys }) => {
+    const frames: ServerSwitchFrame[] = []
+    const events: ServerSwitchEvent[] = []
+    const marks: Record<string, number> = {}
+    const sample = () => {
+      const input = document.querySelector<HTMLInputElement>('#api-base')
+      const visible = Boolean(input && input.getClientRects().length > 0 &&
+        getComputedStyle(input).visibility !== 'hidden')
+      const values = Array.from(document.querySelectorAll<HTMLInputElement>('input, textarea'))
+        .map(field => field.value)
+      return {
+        at: performance.now(),
+        path: location.pathname,
+        address: visible,
+        addressValue: visible ? input?.value ?? null : null,
+        addressEditable: Boolean(visible && input && !input.disabled && !input.readOnly),
+        draftVisible: values.includes(draft) || document.body.innerText.includes(draft),
+        dialog: Boolean(document.querySelector('dialog[aria-label="正在确认登录身份"]')),
+        login: Boolean(document.querySelector('#login-username')),
+        base: localStorage.getItem(keys.base),
+        tokenPresent: Boolean(localStorage.getItem(keys.access)),
+      }
+    }
+    const onStorage = (event: StorageEvent) => {
+      if (!event.isTrusted || event.key === null) return
+      if (event.key !== keys.base && event.key !== keys.access && event.key !== keys.refresh) return
+      events.push({
+        at: performance.now(),
+        key: event.key,
+        value: event.key === keys.base ? event.newValue : event.newValue ? 'present' : 'removed',
+      })
+    }
+    window.addEventListener('storage', onStorage)
+    let frame: number
+    const paint = () => {
+      frames.push(sample())
+      frame = requestAnimationFrame(paint)
+    }
+    frame = requestAnimationFrame(paint)
+    const recorder = {
+      snapshot: () => ({ frames, events, marks, now: sample() }),
+      mark: (name: string) => { marks[name] = performance.now() },
+      stop: () => {
+        cancelAnimationFrame(frame)
+        window.removeEventListener('storage', onStorage)
+      },
+    }
+    ;(window as Window & { __l06ServerSwitch?: typeof recorder }).__l06ServerSwitch = recorder
+    return recorder
+  }, {
+    draft,
+    keys: {
+      base: STORAGE_KEYS.apiBase,
+      access: STORAGE_KEYS.accessToken,
+      refresh: STORAGE_KEYS.refreshToken,
+    },
+  })
+}
+
+function frameTransitions(frames: ServerSwitchFrame[]) {
+  return frames.filter((frame, index) => {
+    if (index === 0) return true
+    const previous = frames[index - 1]
+    return frame.path !== previous.path ||
+      frame.address !== previous.address ||
+      frame.addressValue !== previous.addressValue ||
+      frame.draftVisible !== previous.draftVisible ||
+      frame.dialog !== previous.dialog ||
+      frame.login !== previous.login ||
+      frame.base !== previous.base ||
+      frame.tokenPresent !== previous.tokenPresent
   })
 }
 
@@ -1027,34 +1239,128 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
         { timeout: 8000 },
       ).toBe(true)
       await expect.poll(() => lateRefresh.evaluate(gate => gate.state().buffered), { timeout: 8000 }).toBe(true)
+      const beforeRelease = {
+        deliveryReads: app.deliveryReads.map(read => ({
+          tab: read.tab,
+          origin: read.origin,
+          session: read.session,
+          status: read.status,
+        })),
+        retainedRefreshSessions: app.refreshReads
+          .filter(read => read.tab === 'retained')
+          .map(read => read.session),
+      }
+      expect(beforeRelease.deliveryReads).toEqual([{
+        tab: 'retained',
+        origin,
+        session: 'a',
+        status: 401,
+      }])
+      expect(beforeRelease.retainedRefreshSessions).toEqual(['a'])
 
       await logout(peer)
       await login(peer, 'b')
       await dismissed(retained)
       await retained.getByText(titles.b, { exact: true }).waitFor()
       await nextPaint(retained)
-      expect(await storedSession(retained)).toMatchObject({
+      const bConfirmedAt = Date.now()
+      const bSession = await storedSession(retained)
+      const bIdentity = app.identityReads.filter(read => read.tab === 'retained').at(-1)
+      expect(bSession).toMatchObject({
         access: credentials.b,
         refresh: refreshTokens.b,
       })
+      expect(bIdentity).toMatchObject({ origin, session: 'b', account: 'b' })
 
       await lateRefresh.evaluate(gate => gate.release())
       await expect.poll(() => lateRefresh.evaluate(gate => gate.state().delivered), { timeout: 8000 }).toBe(true)
       await retained.waitForTimeout(100)
       await nextPaint(retained)
-      const after = {
+      const legacyAssertions = {
         bVisible: await retained.getByText(titles.b, { exact: true }).isVisible(),
         aCount: await retained.getByText(titles.a, { exact: true }).count(),
-        session: await storedSession(retained),
         retainedRefreshSessions: app.refreshReads
           .filter(read => read.tab === 'retained')
           .map(read => read.session),
       }
-      console.info('L06 ADV-2 late refresh after login', JSON.stringify(after))
-      expect(after.session).toMatchObject({ access: credentials.b, refresh: refreshTokens.b })
-      expect(after.bVisible).toBe(true)
-      expect(after.aCount).toBe(0)
-      expect(after.retainedRefreshSessions).toEqual(['a'])
+      const afterReleaseSession = await storedSession(retained)
+      const afterReleaseIdentity = app.identityReads.filter(read => read.tab === 'retained').at(-1)
+      const afterRelease = {
+        deliveryReads: app.deliveryReads.map(read => ({
+          tab: read.tab,
+          origin: read.origin,
+          session: read.session,
+          status: read.status,
+        })),
+        deliveryRequestCount: app.requests.filter(request => request.path === deliveryPath).length,
+        deliveryRequestsAfterBConfirmed: app.requests.filter(request =>
+          request.path === deliveryPath && request.at >= bConfirmedAt).length,
+        replayCount: app.deliveryReads.filter(read => read.at >= bConfirmedAt).length,
+        finalIdentity: afterReleaseIdentity
+          ? {
+              origin: afterReleaseIdentity.origin,
+              session: afterReleaseIdentity.session,
+              account: afterReleaseIdentity.account,
+            }
+          : null,
+        storedSession: sessionLabel(afterReleaseSession),
+        requestSequence: app.requests.map(request => ({
+          tab: request.tab,
+          origin: request.origin,
+          method: request.method,
+          path: request.path,
+          session: request.session,
+        })),
+      }
+      console.info('L06 ADV-2 legacy assertions and new evidence', JSON.stringify({
+        beforeRelease,
+        legacyAssertions,
+        afterRelease,
+      }))
+      // The old assertions alone still pass with the buffered refresh released.
+      expect(legacyAssertions).toEqual({ bVisible: true, aCount: 0, retainedRefreshSessions: ['a'] })
+      expect(afterReleaseSession).toMatchObject({ access: credentials.b, refresh: refreshTokens.b })
+
+      // New evidence: the original A delivery GET was the only request before
+      // B's explicit history click, and it was not replayed after B confirmed.
+      expect(afterRelease.deliveryReads).toEqual([{
+        tab: 'retained',
+        origin,
+        session: 'a',
+        status: 401,
+      }])
+      expect(afterRelease.deliveryRequestCount).toBe(1)
+      expect(afterRelease.deliveryRequestsAfterBConfirmed).toBe(0)
+      expect(afterRelease.replayCount).toBe(0)
+      expect(afterRelease.finalIdentity).toEqual({ origin, session: 'b', account: 'b' })
+      expect(afterRelease.storedSession).toBe('b')
+
+      const bHistoryClickAt = Date.now()
+      await retained.getByRole('radio', { name: '发送历史' }).click()
+      await retained.getByText(deliveryLabels.b, { exact: true }).waitFor()
+      const afterBHistory = {
+        aReads: app.deliveryReads.filter(read => read.session === 'a').length,
+        bReads: app.deliveryReads.filter(read =>
+          read.at >= bHistoryClickAt && read.session === 'b' && read.status === 200),
+        finalStored: sessionLabel(await storedSession(retained)),
+      }
+      console.info('L06 ADV-2 B history read', JSON.stringify({
+        bHistoryClickAt,
+        afterBHistory: {
+          aReads: afterBHistory.aReads,
+          bReads: afterBHistory.bReads.map(read => ({
+            tab: read.tab,
+            origin: read.origin,
+            session: read.session,
+            status: read.status,
+          })),
+          finalStored: afterBHistory.finalStored,
+        },
+      }))
+      expect(afterBHistory.aReads).toBe(1)
+      expect(afterBHistory.bReads).toHaveLength(1)
+      expect(afterBHistory.bReads[0]).toMatchObject({ tab: 'retained', origin, session: 'b', status: 200 })
+      expect(afterBHistory.finalStored).toBe('b')
     } finally {
       await app.close()
     }
@@ -1176,46 +1482,263 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
 
   it('[L06-ADV-5] switching the server binding drops the old draft before confirming the new identity', async () => {
     const app = await fixture(browser, origin)
-    const { retained, peer, reads } = app
+    const { retained, peer } = app
     try {
+      expect(app.secondaryOrigin).not.toBe(origin)
       await retained.goto('/settings/server')
       await login(retained, 'a')
       const address = retained.getByLabel('API 地址', { exact: true })
       const draft = 'https://unsaved-l06-adv5.invalid'
       await address.fill(draft)
-      const document = await retained.evaluate(() => performance.timeOrigin)
+      const documentStart = await retained.evaluate(() => performance.timeOrigin)
       await peer.goto('/settings/server')
       await peer.getByLabel('API 地址', { exact: true }).waitFor()
+      const recorder = await observeServerSwitch(retained, draft)
+      const switchAt = Date.now()
+      await recorder.evaluate(rec => rec.mark('switchStart'))
 
       await peer.evaluate(({ key, value }) => localStorage.setItem(key, value), {
         key: STORAGE_KEYS.apiBase,
-        value: origin,
+        value: app.secondaryOrigin,
       })
-      app.rotateLogin()
-      await logout(peer)
-      await login(peer, 'a')
-      await retained.getByRole('dialog', { name: '正在确认登录身份' }).waitFor({ state: 'hidden' })
-      await address.waitFor()
-      const after = {
-        draft: await address.inputValue(),
-        errorVisible: await retained.getByText('身份确认暂时失败', { exact: true }).isVisible().catch(() => false),
-        sameDocument: await retained.evaluate(() => performance.timeOrigin) === document,
-        session: await storedSession(retained),
-        retainedMeSessions: reads
-          .filter(read => read.tab === 'retained' && read.path === mePath)
-          .map(read => read.session),
+      await expect.poll(
+        () => retained.evaluate(key => localStorage.getItem(key), STORAGE_KEYS.apiBase),
+        { timeout: 8000 },
+      ).toBe(app.secondaryOrigin)
+      await expect.poll(() => address.count(), { timeout: 8000 }).toBe(0)
+      await retained.getByRole('heading', { name: '登录 PIM', exact: true }).waitFor()
+      await nextPaint(retained)
+      await recorder.evaluate(rec => rec.mark('stage1'))
+      const stage1Snapshot = await recorder.evaluate(rec => rec.snapshot())
+      const baseEvent = stage1Snapshot.events.find(event =>
+        event.key === STORAGE_KEYS.apiBase && event.value === app.secondaryOrigin)
+      expect(baseEvent).toBeTruthy()
+      const stage1Session = await storedSession(retained)
+      const stage1Frames = stage1Snapshot.frames.filter(frame =>
+        baseEvent !== undefined && frame.at >= baseEvent.at && frame.at <= stage1Snapshot.marks.stage1)
+      const stage1 = {
+        path: await retained.evaluate(() => location.pathname),
+        addressCount: await address.count(),
+        draftVisible: await retained.evaluate(value =>
+          Array.from(document.querySelectorAll<HTMLInputElement>('input, textarea'))
+            .some(field => field.value === value), draft),
+        sameDocument: await retained.evaluate(() => performance.timeOrigin) === documentStart,
+        session: stage1Session,
+        frames: stage1Frames,
+        events: stage1Snapshot.events,
       }
-      console.info('L06 ADV-5 server switch cleanup', JSON.stringify(after))
-      expect(after.draft).toBe(origin)
-      expect(after.errorVisible).toBe(false)
-      expect(after.sameDocument).toBe(true)
-      expect(after.session).toMatchObject({
-        access: credentials.loginA,
-        refresh: refreshTokens.loginA,
-        base: origin,
+      console.info('L06 ADV-5 stage 1 server switch', JSON.stringify({
+        path: stage1.path,
+        addressCount: stage1.addressCount,
+        draftVisible: stage1.draftVisible,
+        sameDocument: stage1.sameDocument,
+        session: sessionLabel(stage1Session),
+        base: stage1Session.base,
+        frames: frameTransitions(stage1.frames),
+        events: stage1.events,
+      }))
+      // The apiBase storage event alone unmounts the old draft and redirects
+      // to login while the old A tokens are still present: this is a server
+      // switch cleanup, not a logout cleanup.
+      expect(stage1.path).toBe('/login')
+      expect(stage1.addressCount).toBe(0)
+      expect(stage1.draftVisible).toBe(false)
+      expect(stage1.sameDocument).toBe(true)
+      expect(stage1.session).toMatchObject({
+        access: credentials.a,
+        refresh: refreshTokens.a,
+        base: app.secondaryOrigin,
       })
-      expect(after.retainedMeSessions.at(-1)).toBe('loginA')
-      expect(after.retainedMeSessions).not.toContain('b')
+      expect(stage1.frames.length).toBeGreaterThan(0)
+      expect(stage1.frames.every(frame => !frame.address && !frame.draftVisible)).toBe(true)
+      expect(stage1.events.some(event =>
+        (event.key === STORAGE_KEYS.accessToken || event.key === STORAGE_KEYS.refreshToken) &&
+        event.value === 'removed')).toBe(false)
+
+      await recorder.evaluate(rec => rec.mark('peerReload'))
+      await peer.reload()
+      await peer.getByRole('heading', { name: '登录 PIM', exact: true }).waitFor()
+      await expect.poll(async () => (await storedSession(peer)).access, { timeout: 8000 }).toBeNull()
+
+      app.holdIdentity('secondaryA')
+      await login(peer, 'a')
+      const retainedSecondaryMe = () => app.reads.filter(read =>
+        read.tab === 'retained' && read.path === mePath &&
+        read.origin === app.secondaryOrigin && read.session === 'secondaryA')
+      await expect.poll(() => retainedSecondaryMe().length, { timeout: 8000 }).toBe(1)
+      await nextPaint(retained)
+      await recorder.evaluate(rec => rec.mark('mePending'))
+      const stage2Snapshot = await recorder.evaluate(rec => rec.snapshot())
+      const stage2Session = await storedSession(retained)
+      const stage2Frames = stage2Snapshot.frames.filter(frame =>
+        baseEvent !== undefined && frame.at >= baseEvent.at && frame.at <= stage2Snapshot.marks.mePending)
+      const stage2 = {
+        path: await retained.evaluate(() => location.pathname),
+        addressCount: await address.count(),
+        draftVisible: await retained.evaluate(value =>
+          Array.from(document.querySelectorAll<HTMLInputElement>('input, textarea'))
+            .some(field => field.value === value), draft),
+        pendingIdentityReads: retainedSecondaryMe().length,
+        session: stage2Session,
+        frames: stage2Frames,
+        events: stage2Snapshot.events,
+      }
+      const events = stage2.events
+      const removedAt = events.findIndex(event =>
+        event.key === STORAGE_KEYS.accessToken && event.value === 'removed')
+      const presentAt = events.findIndex((event, index) =>
+        index > removedAt && event.key === STORAGE_KEYS.accessToken && event.value === 'present')
+      const baseAt = events.findIndex(event =>
+        event.key === STORAGE_KEYS.apiBase && event.value === app.secondaryOrigin)
+      console.info('L06 ADV-5 stage 2 identity pending', JSON.stringify({
+        path: stage2.path,
+        addressCount: stage2.addressCount,
+        draftVisible: stage2.draftVisible,
+        pendingIdentityReads: stage2.pendingIdentityReads,
+        session: sessionLabel(stage2Session),
+        base: stage2Session.base,
+        eventOrder: { baseAt, removedAt, presentAt },
+        events,
+        frames: frameTransitions(stage2.frames),
+      }))
+      // Before the new identity is confirmed, the old draft is already gone
+      // and the pending /auth/me is bound to the second origin, not the first.
+      expect(stage2.path).toBe('/login')
+      expect(stage2.addressCount).toBe(0)
+      expect(stage2.draftVisible).toBe(false)
+      expect(stage2.pendingIdentityReads).toBe(1)
+      expect(stage2.session).toMatchObject({
+        access: credentials.secondaryA,
+        refresh: refreshTokens.secondaryA,
+        base: app.secondaryOrigin,
+      })
+      expect(baseAt).toBeGreaterThanOrEqual(0)
+      expect(removedAt).toBeGreaterThan(baseAt)
+      expect(presentAt).toBeGreaterThan(removedAt)
+      expect(stage2.frames.length).toBeGreaterThan(0)
+      expect(stage2.frames.every(frame => !frame.address && !frame.draftVisible)).toBe(true)
+      const pendingMe = retainedSecondaryMe()[0]
+      expect(pendingMe).toMatchObject({ origin: app.secondaryOrigin, session: 'secondaryA' })
+
+      await recorder.evaluate(rec => rec.mark('release'))
+      app.me.release()
+      await address.waitFor()
+      await expect.poll(() => address.inputValue(), { timeout: 8000 }).toBe(app.secondaryOrigin)
+      await nextPaint(retained)
+      await recorder.evaluate(rec => rec.mark('confirmed'))
+      const stage3Snapshot = await recorder.evaluate(rec => rec.snapshot())
+      const stage3Session = await storedSession(retained)
+      const firstFormFrame = stage3Snapshot.frames.find(frame =>
+        frame.at >= stage3Snapshot.marks.release && frame.address)
+      const stage3Identity = app.identityReads.filter(read =>
+        read.tab === 'retained' && read.origin === app.secondaryOrigin).at(-1)
+      const stage3 = {
+        addressValue: await address.inputValue(),
+        addressEditable: await address.isEditable(),
+        firstFormFrame,
+        sameDocument: await retained.evaluate(() => performance.timeOrigin) === documentStart,
+        session: stage3Session,
+        identity: stage3Identity,
+        meReads: app.reads
+          .filter(read => read.tab === 'retained' && read.path === mePath && read.origin === app.secondaryOrigin)
+          .map(read => read.session),
+        identityReadsAfterSwitch: app.reads.filter(read =>
+          read.tab === 'retained' && read.at >= switchAt),
+      }
+      console.info('L06 ADV-5 stage 3 confirmed', JSON.stringify({
+        addressValue: stage3.addressValue,
+        addressEditable: stage3.addressEditable,
+        firstFormFrame: stage3.firstFormFrame,
+        sameDocument: stage3.sameDocument,
+        session: sessionLabel(stage3Session),
+        base: stage3Session.base,
+        identity: stage3.identity,
+        meReads: stage3.meReads,
+        requestOrigins: stage3.identityReadsAfterSwitch.map(read => ({
+          path: read.path,
+          origin: read.origin,
+          session: read.session,
+        })),
+      }))
+      expect(stage3.addressValue).toBe(app.secondaryOrigin)
+      expect(stage3.addressEditable).toBe(true)
+      expect(stage3.firstFormFrame).toBeTruthy()
+      expect(stage3.firstFormFrame).toMatchObject({
+        address: true,
+        addressValue: app.secondaryOrigin,
+        addressEditable: true,
+        draftVisible: false,
+        base: app.secondaryOrigin,
+      })
+      expect(stage3.sameDocument).toBe(true)
+      expect(stage3.session).toMatchObject({
+        access: credentials.secondaryA,
+        refresh: refreshTokens.secondaryA,
+        base: app.secondaryOrigin,
+      })
+      expect(stage3.identity).toMatchObject({
+        origin: app.secondaryOrigin,
+        session: 'secondaryA',
+        account: 'secondary',
+      })
+      expect(stage3.meReads.at(-1)).toBe('secondaryA')
+      expect(stage3.identityReadsAfterSwitch.every(read => read.origin === app.secondaryOrigin)).toBe(true)
+
+      await retained.locator('nav a[href="/reminders"]:visible').click()
+      await retained.getByRole('heading', { name: '提醒', exact: true }).waitFor()
+      await dismissed(retained)
+      await retained.getByText(titles.secondary, { exact: true }).waitFor()
+      await retained.getByRole('radio', { name: '发送历史' }).click()
+      await retained.getByText(deliveryLabels.secondary, { exact: true }).waitFor()
+      const scopeSession = await storedSession(retained)
+      const scope = {
+        secondaryTitle: await retained.getByText(titles.secondary, { exact: true }).isVisible(),
+        oldTitleCounts: [
+          await retained.getByText(titles.a, { exact: true }).count(),
+          await retained.getByText(titles.b, { exact: true }).count(),
+        ],
+        secondaryDelivery: await retained.getByText(deliveryLabels.secondary, { exact: true }).isVisible(),
+        oldDeliveryCounts: [
+          await retained.getByText(deliveryLabels.a, { exact: true }).count(),
+          await retained.getByText(deliveryLabels.b, { exact: true }).count(),
+        ],
+        sameDocument: await retained.evaluate(() => performance.timeOrigin) === documentStart,
+        session: scopeSession,
+        reads: app.reads.filter(read =>
+          read.tab === 'retained' && read.origin === app.secondaryOrigin &&
+          (read.path === reminderPath || read.path === deliveryPath)),
+      }
+      console.info('L06 ADV-5 final account scope', JSON.stringify({
+        secondaryTitle: scope.secondaryTitle,
+        oldTitleCounts: scope.oldTitleCounts,
+        secondaryDelivery: scope.secondaryDelivery,
+        oldDeliveryCounts: scope.oldDeliveryCounts,
+        sameDocument: scope.sameDocument,
+        session: sessionLabel(scopeSession),
+        base: scopeSession.base,
+        reads: scope.reads.map(read => ({ path: read.path, origin: read.origin, session: read.session })),
+        finalRequests: app.requests
+          .filter(request => request.tab === 'retained' && request.at >= switchAt)
+          .map(request => ({
+            origin: request.origin,
+            method: request.method,
+            path: request.path,
+            session: request.session,
+          })),
+      }))
+      expect(scope.secondaryTitle).toBe(true)
+      expect(scope.oldTitleCounts).toEqual([0, 0])
+      expect(scope.secondaryDelivery).toBe(true)
+      expect(scope.oldDeliveryCounts).toEqual([0, 0])
+      expect(scope.sameDocument).toBe(true)
+      expect(scope.session).toMatchObject({
+        access: credentials.secondaryA,
+        refresh: refreshTokens.secondaryA,
+        base: app.secondaryOrigin,
+      })
+      expect(scope.reads.length).toBeGreaterThanOrEqual(2)
+      expect(scope.reads.every(read => read.session === 'secondaryA')).toBe(true)
+      await recorder.evaluate(rec => rec.stop())
     } finally {
       await app.close()
     }
