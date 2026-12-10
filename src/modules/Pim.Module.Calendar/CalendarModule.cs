@@ -60,6 +60,7 @@ public class CalendarModule : IModule
         services.AddScoped<DataCenterQueryService>();
         services.AddScoped<DataCenterGovernanceService>();
         services.AddScoped<ReminderService>();
+        services.AddScoped<RestoredReminderDeliveryJob>();
         services.AddScoped<ReportService>();
 
         services.AddScoped<ISearchProvider, TaskSearchProvider>();
@@ -464,7 +465,7 @@ public class CalendarModule : IModule
             CancellationToken ct) =>
             Results.Ok(ApiResponse<ReminderResponse>.Ok(await svc.SnoozeAsync(
                 id,
-                scheduledAt ?? DateTimeOffset.UtcNow.AddMinutes(15),
+                scheduledAt,
                 ct))))
         .Produces<ApiResponse<ReminderResponse>>(200)
         .Produces(401)
@@ -476,6 +477,19 @@ public class CalendarModule : IModule
             [FromServices] ReminderService svc,
             CancellationToken ct) =>
             Results.Ok(ApiResponse<ReminderResponse>.Ok(await svc.DismissAsync(id, ct))))
+        .Produces<ApiResponse<ReminderResponse>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(500);
+
+        group.MapPost("/reminders/{id:guid}/restore", async (
+            Guid id,
+            [FromServices] ReminderService svc,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<ReminderResponse>.Ok(await svc.RestoreAsync(id, ct))))
+        .WithSummary("Restore a dismissed reminder in place")
+        .WithDescription("Keeps the ID and scheduled time. Only Dismissed transitions to Open. "
+            + "An expired time is marked isMissed and is excluded from due delivery until rescheduled into the future.")
         .Produces<ApiResponse<ReminderResponse>>(200)
         .Produces(401)
         .Produces<ApiResponse<string>>(400)
@@ -1852,13 +1866,22 @@ public class CalendarModule : IModule
                 "Interrupted batch cleanup was skipped because the database is unavailable.");
         }
 
+        var logger = serviceProvider.GetService<ILogger<CalendarModule>>();
+        try
+        {
+            serviceProvider.GetService<IRecurringJobManager>()?.AddOrUpdate<RestoredReminderDeliveryJob>(
+                RestoredReminderDeliveryJob.RecurringId, job => job.RunAsync(CancellationToken.None), Cron.Minutely);
+        }
+        catch (Exception exception)
+        {
+            logger?.LogWarning(exception, "Failed to schedule restored reminder delivery.");
+        }
+
         // Schedule recurring job
         try
         {
             var jobClient = serviceProvider.GetService<IBackgroundJobClient>();
             var recurringJobs = serviceProvider.GetService<IRecurringJobManager>();
-            var logger = serviceProvider.GetService<ILogger<CalendarModule>>();
-
             if (jobClient is null || recurringJobs is null)
             {
                 logger?.LogWarning(

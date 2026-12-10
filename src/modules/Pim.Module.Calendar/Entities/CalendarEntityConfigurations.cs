@@ -347,9 +347,13 @@ public class ReminderEntityConfiguration : IEntityTypeConfiguration<ReminderEnti
         builder.HasQueryFilter(r => r.DeletedAt == null);
         builder.Property(r => r.ChannelsJson).HasDefaultValue("[]");
         builder.Property(r => r.Status).HasDefaultValue("Open");
+        builder.Property(r => r.RestoreDeliveryState).HasConversion<string>();
         builder.Property(r => r.CreatedAt).HasDefaultValueSql("now()");
         builder.HasIndex(r => new { r.UserId, r.Status, r.ScheduledAt });
         builder.HasIndex(r => new { r.RelatedObjectType, r.RelatedObjectId });
+        builder.HasIndex(r => r.ScheduledAt)
+            .HasDatabaseName("IX_reminders_restored_pending_due")
+            .HasFilter("restore_delivery_state = 'Pending' AND deleted_at IS NULL AND status IN ('Open', 'Snoozed')");
     }
 }
 
