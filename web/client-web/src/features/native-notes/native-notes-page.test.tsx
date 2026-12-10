@@ -47,9 +47,16 @@ const quickApi = vi.hoisted(() => ({
 const authState = vi.hoisted(() => ({
   userId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
   role: 'admin' as 'admin' | 'user',
+  hostChannel: 'browser' as 'browser' | 'host',
+  browserSession: null as null | {
+    server: string
+    isCurrent: () => boolean
+    invalidate: () => void
+  },
 }))
+const bindNativeNotesApiMock = vi.hoisted(() => vi.fn())
 vi.mock('./api', () => ({
-  bindNativeNotesApi: () => nativeApi,
+  bindNativeNotesApi: bindNativeNotesApiMock,
 }))
 vi.mock('@/features/quick-notes/api', () => ({ quickNotesApi: quickApi }))
 vi.mock('@/features/auth/auth-context', () => ({
@@ -60,6 +67,8 @@ vi.mock('@/features/auth/auth-context', () => ({
       displayName: '合成用户',
       role: authState.role,
     },
+    hostChannel: authState.hostChannel,
+    browserSession: authState.browserSession,
   }),
 }))
 
@@ -328,10 +337,10 @@ function page(initialEntry = '/native-notes') {
   return render(<RouterProvider router={testRouter} />)
 }
 
-function pageWithRetries(initialEntry = '/native-notes', retry = 2) {
+function pageWithRetries(initialEntry = '/native-notes', retry = 2, gcTime = 0) {
   client = new QueryClient({
     defaultOptions: {
-      queries: { retry, retryDelay: 0, gcTime: 0 },
+      queries: { retry, retryDelay: 0, gcTime },
       mutations: { retry: false },
     },
   })
@@ -376,6 +385,9 @@ beforeEach(() => {
   }
   authState.userId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
   authState.role = 'admin'
+  authState.hostChannel = 'browser'
+  authState.browserSession = null
+  bindNativeNotesApiMock.mockReturnValue(nativeApi)
   Object.defineProperties(URL, {
     createObjectURL: { configurable: true, value: vi.fn(() => 'blob:synthetic-note-image') },
     revokeObjectURL: { configurable: true, value: vi.fn() },
@@ -881,6 +893,117 @@ describe('NativeNotesPage', () => {
     expect(await within(dialog).findByText('最近一次读取失败（未覆盖终止错误）')).toBeTruthy()
     expect(dialog.innerHTML).toContain('e02-terminal-c')
     expect(dialog.innerHTML).toContain('e02-later-d')
+  })
+
+  it('keeps the account history out of the full single-note upload dialog path', async () => {
+    page()
+    expect(await screen.findByText('课堂笔记')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '展开 课堂笔记 的处理详情' }))
+    await userEvent.click(screen.getByRole('button', { name: '查看本篇上传记录' }))
+    let dialog = await screen.findByRole('dialog', { name: '上传记录' })
+    expect(await within(dialog).findByText('当前版')).toBeTruthy()
+    expect(within(dialog).queryByRole('button', { name: '查看全部上传记录' })).toBeNull()
+    expect(within(dialog).queryByRole('menuitem', { name: /上传记录/ })).toBeNull()
+    expect(nativeApi.uploadSources).not.toHaveBeenCalled()
+    expect(nativeApi.versions).toHaveBeenCalledTimes(1)
+    expect(nativeApi.versions.mock.calls[0]?.[0]).toBe(noteId)
+
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '上传记录' })).toBeNull())
+    await userEvent.click(screen.getByRole('button', { name: '查看本篇上传记录' }))
+    dialog = await screen.findByRole('dialog', { name: '上传记录' })
+    expect(await within(dialog).findByText('当前版')).toBeTruthy()
+    expect(within(dialog).queryByRole('button', { name: '查看全部上传记录' })).toBeNull()
+    expect(nativeApi.uploadSources).not.toHaveBeenCalled()
+    expect(nativeApi.versions).toHaveBeenCalledTimes(2)
+    expect(nativeApi.versions.mock.calls[1]?.[0]).toBe(noteId)
+
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '上传记录' })).toBeNull())
+    await openAccountUploads()
+    await waitFor(() => expect(nativeApi.uploadSources).toHaveBeenCalledTimes(1))
+    expect(nativeApi.versions).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps cached rows and both failures when reopening A/B/C and retrying successfully', async () => {
+    const cached = uploadSource({
+      versionId,
+      title: '缓存中的已提交记录',
+      phase: 'Uploaded',
+      isCurrent: true,
+    })
+    const recovered = uploadSource({
+      versionId: historyVersionId,
+      title: '缓存重开后的真实恢复记录',
+      phase: 'Uploaded',
+      isCurrent: true,
+    })
+    const firstFailure = new ApiError('缓存重开首败 A', 50301, 503, null, null, 'e02-cache-a')
+    const middleFailure = new ApiError('缓存重开重试失败 B', 50301, 503, null, null, 'e02-cache-b')
+    const terminalFailure = new ApiError('缓存重开终止失败 C', 50301, 503, null, null, 'e02-cache-c')
+    nativeApi.uploadSources.mockResolvedValueOnce({
+      total: 1,
+      offset: 0,
+      items: [cached],
+      snapshotId: 'cached-snapshot',
+    })
+
+    pageWithRetries('/native-notes', 2, 60_000)
+    await screen.findByText('课堂笔记')
+    let dialog = await openAccountUploads()
+    expect(await within(dialog).findByText('缓存中的已提交记录')).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(1)
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '上传记录' })).toBeNull())
+
+    nativeApi.uploadSources
+      .mockRejectedValueOnce(firstFailure)
+      .mockRejectedValueOnce(middleFailure)
+      .mockRejectedValueOnce(terminalFailure)
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [recovered],
+        snapshotId: 'recovered-after-cache',
+      })
+    dialog = await openAccountUploads()
+    expect(await within(dialog).findByText('上传记录刷新失败')).toBeTruthy()
+    expect(within(dialog).getByText('缓存中的已提交记录')).toBeTruthy()
+    expect(dialog.innerHTML).toContain('e02-cache-c')
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(4)
+    await userEvent.click(within(dialog).getByText('首次读取失败（仍可回看）'))
+    expect(dialog.innerHTML).toContain('e02-cache-a')
+    expect(dialog.innerHTML).toContain('HTTP 503')
+
+    await userEvent.click(within(dialog).getByRole('button', { name: '重试刷新' }))
+    expect(await within(dialog).findByText('缓存重开后的真实恢复记录')).toBeTruthy()
+    expect(within(dialog).queryByText('缓存中的已提交记录')).toBeNull()
+    expect(within(dialog).queryByText('上传记录刷新失败')).toBeNull()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(5)
+    await userEvent.click(within(dialog).getByText('上次读取失败（已恢复，仍可回看）'))
+    expect(dialog.innerHTML).toContain('e02-cache-a')
+    expect(dialog.innerHTML).toContain('e02-cache-c')
+    expect(dialog.querySelector('[data-upload-snapshot]')?.getAttribute('data-upload-snapshot'))
+      .toBe('recovered-after-cache')
+  })
+
+  it('binds native-note requests to the confirmed browser session only', async () => {
+    const session = {
+      server: 'https://pim.example',
+      isCurrent: () => true,
+      invalidate: vi.fn(),
+    }
+    authState.browserSession = session
+
+    page()
+    await screen.findByText('课堂笔记')
+
+    const context = bindNativeNotesApiMock.mock.calls.at(-1)?.[0] as {
+      getBrowserSession?: () => unknown
+      requireBrowserSession?: boolean
+    }
+    expect(context.getBrowserSession?.()).toBe(session)
+    expect(context.requireBrowserSession).toBe(true)
   })
 
   it('hands the loaded-title filter to server full-text search with note scope', async () => {
