@@ -190,7 +190,7 @@ describe('AI文字调用完整页面', () => {
     await userEvent.click(await screen.findByRole('button', { name: /文字主模型/ }))
     await screen.findByRole('dialog')
     expect((screen.getByLabelText('实际回复') as HTMLTextAreaElement).value).toBe(detail.responseText)
-    expect((screen.getByLabelText('实际请求消息／上下文') as HTMLTextAreaElement).value).toContain('<script>正文</script>')
+    expect((screen.getByLabelText('请求消息与上下文') as HTMLTextAreaElement).value).toContain('<script>正文</script>')
     expect([...document.scripts].some((s) => s.textContent?.includes('正文'))).toBe(false)
     await userEvent.click(within(screen.getByRole('dialog')).getAllByRole('button', { name: '关闭' })[0]!)
     await userEvent.click(screen.getByText('统计', { exact: true }))

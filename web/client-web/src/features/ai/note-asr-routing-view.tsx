@@ -65,6 +65,7 @@ export function NoteAsrRoutingView({ userId }: { userId: string }) {
     const status = batchStatus(job)
     return {
       id: job.id,
+      resultJson: job.resultJson,
       title: `Batch ${job.model}`,
       status,
       createdAtLabel: dateTime(job.createdAt),

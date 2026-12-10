@@ -35,6 +35,7 @@ function batchStatus(job: NoteAsrBatchJob): BatchStatusView {
 function toView(job: NoteAsrBatchJob, showVersionDetails: boolean): BatchJobView {
   return {
     id: job.id,
+    resultJson: job.resultJson,
     title: showVersionDetails ? `Batch ${job.model}` : 'Batch 任务',
     status: batchStatus(job),
     createdAtLabel: dateTime(job.createdAt),

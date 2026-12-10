@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Button, Card, Checkbox, EmptyState, InlineAlert, Skeleton, StatusBadge } from '@/components/ui'
 import type { BatchJobView, BatchStatusView } from './types'
+import { BatchCallDetails } from './batch-call-details'
 
 const statusMeta: Record<BatchStatusView, { label: string; tone: 'ok' | 'warn' | 'crit' | 'info' | 'neutral' }> = {
   validating: { label: '校验中', tone: 'info' },
@@ -148,6 +149,7 @@ export function BatchMonitorPanel({
           ? '已取得输出文件，仍需核对 UNKNOWN/失败项后才能发布完整结果。'
           : '已取得输出文件，仍需核对未完成项后才能发布完整结果。'}</p>}
         {showVersionDetails && job.errorLabel && <p className="mt-2 break-words text-xs text-warn">{job.errorLabel}</p>}
+        <BatchCallDetails resultJson={job.resultJson} showVersionDetails={showVersionDetails} />
         {!showVersionDetails && ['failed', 'expired', 'unknown'].includes(job.status) && <p className="mt-2 break-words text-xs text-warn">
           本次处理未完整成功，请刷新核对；页面不会自动重发。
         </p>}

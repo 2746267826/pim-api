@@ -547,7 +547,7 @@ export function AsrCall({ userId, models, settings, changed, showDetail, renderS
   </Card>
 }
 
-export function CallAudio({ logId, owner, viewer, running = false }: { logId: string; owner: string | null | undefined; viewer: string; running?: boolean }) {
+export function CallAudio({ logId, owner, viewer, running = false, label = '本次原音频' }: { logId: string; owner: string | null | undefined; viewer: string; running?: boolean; label?: string }) {
   const allowed = owner === viewer
   const source = useQuery({ queryKey: ['ai', viewer, 'audio', logId, running], queryFn: ({ signal }) => aiApi.audio(logId, signal), enabled: allowed, refetchInterval: running ? 3000 : false })
   const cachedAudio = useCachedBlobUrl(
@@ -565,10 +565,10 @@ export function CallAudio({ logId, owner, viewer, running = false }: { logId: st
   if (source.isError) return <EmptyState title="音频清单读取失败" action={<Button onClick={() => void source.refetch()}>重试</Button>} />
   const audio = source.data
   if (!audio) return <p className="text-xs text-text-3">没有音频材料记录。</p>
-  return <div className="space-y-2 rounded-ctl border border-border p-3"><h3 className="text-sm font-medium text-text-1">本次原音频</h3><p className="break-all text-xs text-text-2">{audio.name} · {audio.sizeBytes} bytes</p>
+  return <div className="space-y-2 rounded-ctl border border-border p-3"><h3 className="text-sm font-medium text-text-1">{label}</h3><p className="break-all text-xs text-text-2">{audio.name} · {audio.contentType} · {audio.sizeBytes} bytes</p>
     {!audio.stored ? <p className="text-xs text-text-3">音频尚未保存，尚无完整输入的发送记录。</p> : audioError ? <div className="text-xs text-text-3"><p>原音频无法读取或播放，可能已移除、改动或来源不可用。{audioError}</p>
       <Button size="sm" variant="ghost" onClick={cachedAudio.reload}>重试原音频</Button></div>
-      : cachedAudio.url ? <audio src={cachedAudio.url} controls preload="metadata" aria-label="本次原音频" className="w-full" onError={() => setDecodeFailure({ key: decodeKey, message: '音频解码失败' })} /> : <Skeleton className="h-12" />}
-    <details className="text-xs text-text-3"><summary className="cursor-pointer">音频指纹</summary><p className="break-all font-mono">SHA256 {audio.sha256}</p></details>
+      : cachedAudio.url ? <audio src={cachedAudio.url} controls preload="metadata" aria-label={label} className="w-full" onError={() => setDecodeFailure({ key: decodeKey, message: '音频解码失败' })} /> : <Skeleton className="h-12" />}
+    <details className="text-xs text-text-3"><summary className="cursor-pointer">音频指纹</summary><p className="break-all">材料标识 {audio.id}</p><p className="break-all font-mono">SHA256 {audio.sha256}</p></details>
   </div>
 }
