@@ -71,13 +71,13 @@ function BatchItems({ json, showVersionDetails }: { json: string; showVersionDet
       <h4 className="font-medium">模型回复</h4>
       {item.Content != null ? <pre className="whitespace-pre-wrap break-words">{item.Content}</pre>
         : <p className="text-text-3">没有已保存的文本回复。</p>}
-      {showVersionDetails && <details className="text-xs text-text-3">
+      <details className="text-xs text-text-3">
         <summary className="cursor-pointer">原始数据</summary>
-        <p>HTTP 状态 {item.StatusCode ?? '未记录'}</p>
-        {item.ErrorCode && <p className="break-words">{item.ErrorCode} · {item.ErrorMessage}</p>}
+        {showVersionDetails && <p>HTTP 状态 {item.StatusCode ?? '未记录'}</p>}
+        {showVersionDetails && item.ErrorCode && <p className="break-words">{item.ErrorCode} · {item.ErrorMessage}</p>}
         {item.RawBody != null ? <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words">{item.RawBody}</pre>
           : <p>没有已保存的原始回复。</p>}
-      </details>}
+      </details>
     </section>}
   </>
 }
