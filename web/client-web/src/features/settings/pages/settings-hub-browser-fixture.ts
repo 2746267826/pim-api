@@ -25,6 +25,7 @@ type OwnerPreference = { owner: string; enabled: boolean; revision: string }
 export async function withSettingsServer(check: (origin: string, bootstrap: string) => Promise<OwnerPreference[]>) {
   const { stdout } = await exec('git', ['rev-parse', 'HEAD'], { cwd: root })
   const head = stdout.trim()
+  const webSha = head.slice(0, 7)
   if (head !== process.env.GITHUB_SHA) throw new Error('Settings acceptance checkout differs from the dispatched SHA')
   const temp = await mkdtemp(join(tmpdir(), 'n03-settings-'))
   const project = `n03-${randomBytes(6).toString('hex')}`
@@ -35,7 +36,7 @@ export async function withSettingsServer(check: (origin: string, bootstrap: stri
   const compose = (...args: string[]) => exec('docker', [...composeArgs, ...args], { cwd: root, env, maxBuffer: 16 * 1024 * 1024 })
   try {
     await writeFile(override, JSON.stringify({ services: { api: {
-      build: { args: { PIM_WEB_SHA: head, PIM_VERSION: `0.0.0-n03.${head}` } },
+      build: { args: { PIM_WEB_SHA: webSha, PIM_VERSION: `0.0.0-n03.${head}` } },
       environment: { PIM_BOOTSTRAP_LOG_PATH: privateLog },
     } } }))
     await compose('up', '--detach', '--build', '--wait', '--wait-timeout', '180')
@@ -44,7 +45,7 @@ export async function withSettingsServer(check: (origin: string, bootstrap: stri
     const origin = `http://${binding}`
     const version = await (await fetch(origin + '/api/version')).json()
     const web = await (await fetch(origin + '/web-version.json')).json()
-    if (web.gitSha !== head || version.webSha !== head || !version.version.includes(head)) {
+    if (web.gitSha !== webSha || version.webSha !== webSha || !version.version.includes(head)) {
       throw new Error('The embedded Web or API build does not identify the requested head')
     }
     const state = await (await fetch(origin + '/api/setup/status')).json()

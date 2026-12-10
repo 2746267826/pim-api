@@ -7,6 +7,7 @@ import { runSettingsAcceptance, withSettingsServer } from './settings-hub-browse
 const preferences = '/api/v1/native-notes/processing/preferences'
 type Preference = { autoProcessingEnabled: boolean; revision: string }
 type Actor = { id: string; username: string; role: string }
+const browserSessions = new WeakMap<Page, string>()
 
 function record(step: string, values: Record<string, unknown>) {
   console.info('N03 evidence ' + JSON.stringify({ step, ...values }))
@@ -52,6 +53,7 @@ async function signIn(page: Page, username: string, password: string, role: stri
   expect(name).toBe(username)
   expect(observedRole).toBe(role)
   const actor = { id, username: name, role: observedRole }
+  browserSessions.set(page, 'Bearer ' + session.accessToken)
   await home(page)
   record('login', actor)
   for (const path of ['/api/v1/ai/model-settings', '/api/v1/admin/users']) {
@@ -70,6 +72,18 @@ async function signOut(page: Page) {
 }
 
 async function checkDestinations(page: Page, actor: Actor) {
+  const accountResources = new Set(['/api/v1/files/providers', '/api/v1/calendar/outlook/settings',
+    '/api/v1/mcp/clients', '/api/v1/calendar/recycle-bin'])
+  const reads: Promise<{ path: string; status: number; sameSession: boolean }>[] = []
+  const observe = (response: Response) => {
+    const path = new URL(response.url()).pathname
+    if (accountResources.has(path) && response.request().method() === 'GET') {
+      reads.push(response.request().headerValue('authorization').then(header => ({
+        path, status: response.status(), sameSession: header === browserSessions.get(page),
+      })))
+    }
+  }
+  page.on('response', observe)
   await captureHub(page, actor.role)
   const admin = actor.role === 'admin'
   expect(await card(page, '智能与自动化', 'AI 与 ASR').count()).toBe(admin ? 1 : 0)
@@ -125,6 +139,10 @@ async function checkDestinations(page: Page, actor: Actor) {
     if (!admin) await page.getByText(`当前账户「${actor.username}」为普通用户`, { exact: false }).waitFor()
     record('direct', { actor: actor.username, path, result })
   }
+  page.off('response', observe)
+  const observed = await Promise.all(reads)
+  record('account-resource-reads', { actor: actor.username, observed,
+    unobserved: [...accountResources].filter(path => !observed.some(read => read.path === path)) })
   await home(page)
 }
 
@@ -144,10 +162,11 @@ async function readPreference(response: Response, actor: Actor, step: string): P
   return value
 }
 
-const autoSwitch = (page: Page) => page.getByRole('switch', { name: '结束后自动处理笔记' })
+const autoSwitch = (page: Page) => page.getByRole('main').getByRole('switch')
 
 async function openPreference(page: Page, actor: Actor) {
   await card(page, '智能与自动化', '笔记处理').click()
+  await page.getByRole('heading', { name: '结束后自动处理笔记' }).waitFor()
   await autoSwitch(page).waitFor()
   const [response] = await Promise.all([waitPreference(page, 'GET'), page.getByRole('button', { name: '刷新', exact: true }).click()])
   const value = await readPreference(response, actor, 'personal-read')
