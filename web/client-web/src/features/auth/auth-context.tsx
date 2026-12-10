@@ -83,6 +83,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!confirmingBrowserIdentity || !dialog) return
     // The modal covers and inerts the rest of the document, including app portals.
     dialog.showModal()
+    dialog.focus()
     const blockBackgroundKeys = (event: KeyboardEvent) => {
       if (event.target instanceof Node && dialog.contains(event.target)) return
       event.preventDefault()
@@ -408,7 +409,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                   <div role="alert" className="max-w-md space-y-3">
                     <p className="font-medium text-text-1">身份确认暂时失败</p>
                     <p className="text-sm leading-6 text-text-2">暂时无法重新确认当前登录身份。页面内容尚未改动，请检查网络后重试。</p>
-                    <Button onClick={retryBrowserIdentity}>重试</Button>
+                    <Button autoFocus onClick={retryBrowserIdentity}>重试</Button>
                   </div>
                 )
               : <Spinner className="size-6" />}

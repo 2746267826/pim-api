@@ -553,6 +553,11 @@ export async function checkKeyboardRetryAfterTransientConfirmationFailure(peer: 
   })
   const retryFocused = () => retry.evaluate(button => document.activeElement === button)
   const initialFocus = await focusState()
+  evidence('same-identity-keyboard-focus-start', {
+    server: actor.server,
+    owner: actor.id,
+    initialFocus,
+  })
   const blocked = {
     input: await input.isVisible(),
     testConnection: await peer.getByRole('button', { name: '测试连接' }).isVisible(),
