@@ -5,6 +5,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { authApi } from '@/api/auth'
 import { ApiError, clearTokens, getAccessToken, setTokens } from '@/api/client'
 import type { UserInfo } from '@/api/types'
+import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
 import { getApiBase } from '@/lib/apiBase'
 import { authSessionRevision, subscribeToSharedSession } from '@/lib/auth-session-revision'
@@ -63,6 +64,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const browserIdentity = useRef<BrowserIdentity | null>(null)
   const [browserIdentityGeneration, setBrowserIdentityGeneration] = useState(0)
   const [confirmingBrowserIdentity, setConfirmingBrowserIdentity] = useState(false)
+  const [browserIdentityError, setBrowserIdentityError] = useState(false)
   const pendingBrowserRead = useRef<{ server: string; token: string } | null>(null)
   const userRef = useRef<UserInfo | null>(null)
 
@@ -116,6 +118,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     pendingBrowserRead.current = null
     commitBrowserIdentity(null, getApiBase())
     setConfirmingBrowserIdentity(false)
+    setBrowserIdentityError(false)
     setBootError(false)
     setBooting(false)
   }, [commitBrowserIdentity])
@@ -126,6 +129,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // its cache is destroyed only after the replacement identity is confirmed.
     setUser(null)
     setConfirmingBrowserIdentity(false)
+    setBrowserIdentityError(false)
     setBootError(false)
     setBooting(false)
   }, [])
@@ -142,6 +146,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!token) return suspendBrowserIdentity()
       const read = { server, token }
       pendingBrowserRead.current = read
+      setBrowserIdentityError(false)
       setBootError(false)
       // Same-identity renewal keeps the live page mounted and covers it.
       // After logout or a server reset the user is already null, so boot
@@ -162,12 +167,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // A successful refresh can rotate credentials inside the original /me request.
       if (token !== getAccessToken()) { void confirm(); return }
       if (failed) {
-        setUser(null)
-        setBootError(true)
+        if (retained) {
+          // Keep the confirmed page mounted behind the modal. A transient
+          // identity read must not unmount forms that hold unsaved state.
+          setBrowserIdentityError(true)
+          setBootError(false)
+        } else {
+          setUser(null)
+          setBootError(true)
+          setConfirmingBrowserIdentity(false)
+        }
       } else {
+        setBrowserIdentityError(false)
         commitBrowserIdentity(me, server)
+        setConfirmingBrowserIdentity(false)
       }
-      setConfirmingBrowserIdentity(false)
       setBooting(false)
     }
 
@@ -282,6 +296,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [hostChannel, bootNonce])
 
   const retryBoot = useCallback(() => setBootNonce((n) => n + 1), [])
+  const retryBrowserIdentity = useCallback(() => {
+    setBrowserIdentityError(false)
+    setBootNonce((n) => n + 1)
+  }, [])
 
   const login = useCallback(
     async (username: string, password: string) => {
@@ -299,6 +317,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setTokens(res.accessToken, res.refreshToken)
       commitBrowserIdentity(res.user, server)
       setConfirmingBrowserIdentity(false)
+      setBrowserIdentityError(false)
       setBootError(false)
       setBooting(false)
     },
@@ -376,8 +395,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           aria-label="正在确认登录身份"
           onCancel={event => event.preventDefault()}
         >
-          <div className="grid h-full place-items-center" role="status" aria-busy="true">
-            <Spinner className="size-6" />
+          <div className="grid h-full place-items-center p-6 text-center" aria-busy={!browserIdentityError}>
+            {browserIdentityError
+              ? (
+                  <div role="alert" className="max-w-md space-y-3">
+                    <p className="font-medium text-text-1">身份确认暂时失败</p>
+                    <p className="text-sm leading-6 text-text-2">暂时无法重新确认当前登录身份。页面内容尚未改动，请检查网络后重试。</p>
+                    <Button onClick={retryBrowserIdentity}>重试</Button>
+                  </div>
+                )
+              : <Spinner className="size-6" />}
           </div>
         </dialog>,
         document.body,
