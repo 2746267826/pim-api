@@ -1,0 +1,269 @@
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { chromium, type Locator, type Page, type Response } from 'playwright'
+import { expect, it } from 'vitest'
+import { runSettingsAcceptance, withSettingsServer } from './settings-hub-browser-fixture'
+
+const preferences = '/api/v1/native-notes/processing/preferences'
+type Preference = { autoProcessingEnabled: boolean; revision: string }
+type Actor = { id: string; username: string; role: string }
+
+function record(step: string, values: Record<string, unknown>) {
+  console.info('N03 evidence ' + JSON.stringify({ step, ...values }))
+}
+
+// This workflow retains its log. Only capture the known, synthetic settings hub,
+// cropped to the main panel; login forms, headers and browser storage are excluded.
+async function captureHub(page: Page, role: string) {
+  const main = page.getByRole('main')
+  await main.getByRole('heading', { name: '设置', exact: true, level: 1 }).waitFor()
+  const jpeg = await main.screenshot({ type: 'jpeg', quality: 50, animations: 'disabled' })
+  const digest = createHash('sha256').update(jpeg).digest('hex')
+  record('hub', { role, url: page.url(), sections: await main.locator('section > h2').allTextContents(),
+    cards: await main.locator('a h3').allTextContents(), screenshotSha256: digest })
+  for (const [index, part] of (jpeg.toString('base64').match(/.{1,4096}/g) ?? []).entries()) {
+    console.info(`N03 screenshot ${role} ${index} ${part}`)
+  }
+}
+
+async function home(page: Page) {
+  await page.getByRole('navigation').getByRole('link', { name: '设置', exact: true }).click()
+  await page.getByRole('heading', { level: 1, name: '设置', exact: true }).waitFor()
+}
+
+function card(page: Page, section: string, name: string): Locator {
+  const group = page.getByRole('main').locator('section')
+    .filter({ has: page.getByRole('heading', { name: section, exact: true, level: 2 }) })
+  return group.getByRole('link').filter({ has: page.getByRole('heading', { name, exact: true }) })
+}
+
+async function signIn(page: Page, username: string, password: string, role: string): Promise<Actor> {
+  await page.getByLabel('用户名或邮箱').fill(username)
+  const passwordField = page.getByLabel('密码', { exact: true })
+  await passwordField.waitFor()
+  await passwordField.fill(password).catch(() => { throw new Error('Could not fill isolated login form') })
+  const [response] = await Promise.all([
+    page.waitForResponse(r => new URL(r.url()).pathname === '/api/v1/auth/login' && r.request().method() === 'POST'),
+    page.getByRole('button', { name: '登录', exact: true }).click(),
+  ])
+  expect(response.status()).toBe(200)
+  const session = (await response.json()).data
+  const { id, username: name, role: observedRole } = session.user
+  expect(name).toBe(username)
+  expect(observedRole).toBe(role)
+  const actor = { id, username: name, role: observedRole }
+  await home(page)
+  record('login', actor)
+  for (const path of ['/api/v1/ai/model-settings', '/api/v1/admin/users']) {
+    const read = await page.request.get(new URL(path, page.url()).href, {
+      headers: { Authorization: 'Bearer ' + session.accessToken },
+    })
+    expect(read.status()).toBe(role === 'admin' ? 200 : 403)
+    record('service-permission', { actor: username, role, path, status: read.status() })
+  }
+  return actor
+}
+
+async function signOut(page: Page) {
+  await page.getByRole('button', { name: '退出登录', exact: true }).click()
+  await page.getByRole('heading', { name: '登录 PIM', exact: true }).waitFor()
+}
+
+async function checkDestinations(page: Page, actor: Actor) {
+  await captureHub(page, actor.role)
+  const admin = actor.role === 'admin'
+  expect(await card(page, '智能与自动化', 'AI 与 ASR').count()).toBe(admin ? 1 : 0)
+  expect(await card(page, '组织', '用户管理').count()).toBe(admin ? 1 : 0)
+  expect(await page.getByRole('heading', { level: 2, name: '组织', exact: true }).count()).toBe(admin ? 1 : 0)
+
+  const routes = [
+    ['账户', '账号安全', '/settings/account', '账号安全'],
+    ['连接', '服务器', '/settings/server', '服务器连接'],
+    ['连接', 'Outlook 日历同步', '/settings/microsoft?tab=outlook', 'Microsoft 账户'],
+    ['智能与自动化', 'MCP 连接', '/settings/mcp', 'MCP 设置'],
+    ['数据', '文件存储', '/files', '文件'],
+    ['数据', '存储与缓存', '/settings/storage', '存储与缓存'],
+    ['数据', '数据可信度', '/settings/data-reliability', '数据可信度'],
+    ['数据', '日程数据管理', '/settings/calendar-data', '日程数据管理'],
+    ['数据', '日历与任务回收站', '/settings/recycle-bin', '回收站'],
+    ['数据', 'PC 明细查询', '/settings/pc-data', 'PC 明细查询'],
+  ]
+  if (admin) routes.push(['智能与自动化', 'AI 与 ASR', '/settings/ai?tab=asr', 'AI 设置'],
+    ['组织', '用户管理', '/settings/users', '用户管理'])
+  const origin = new URL(page.url()).origin
+  for (const [group, label, path, heading] of routes) {
+    await card(page, group, label).click()
+    await page.getByRole('main').getByRole('heading', { level: 1, name: heading, exact: true }).waitFor()
+    expect(page.url()).toBe(origin + path)
+    if (label === 'Outlook 日历同步') await page.getByText('设备码授权、同步操作与历史', { exact: true }).waitFor()
+    record('navigation', { actor: actor.username, group, label, path, heading })
+    if (label === 'AI 与 ASR') {
+      await page.getByRole('tablist').getByText('调用记录', { exact: true }).click()
+      await page.getByRole('heading', { name: '调用记录', exact: true }).waitFor()
+      expect(new URL(page.url()).searchParams.get('tab')).toBe('history')
+      record('admin-history', { actor: actor.username, url: page.url() })
+    }
+    await home(page)
+  }
+  await card(page, '连接', '云盘账户').click()
+  for (const [label, path, target] of [
+    ['OneDrive', '/settings/microsoft?tab=onedrive', 'OneDrive 绑定'],
+    ['Google Drive', '/settings/google', '连接 Google Drive'],
+  ]) {
+    await page.getByRole('main').getByRole('link').filter({ has: page.getByRole('heading', { name: label, exact: true }) }).click()
+    await page.getByRole('heading', { name: target, exact: true }).waitFor()
+    expect(page.url()).toBe(origin + path)
+    record('cloud-account', { actor: actor.username, label, path, target })
+    await page.goBack()
+    await page.getByRole('heading', { level: 1, name: '云盘账户', exact: true }).waitFor()
+  }
+  await page.getByRole('link', { name: '返回设置' }).click()
+  for (const [path, heading] of [['/settings/ai?tab=asr', 'AI 设置'], ['/settings/users', '用户管理']]) {
+    await page.goto(origin + path)
+    const result = admin ? heading : '需要管理员权限'
+    await page.getByRole('main').getByText(result, { exact: true }).first().waitFor()
+    if (!admin) await page.getByText(`当前账户「${actor.username}」为普通用户`, { exact: false }).waitFor()
+    record('direct', { actor: actor.username, path, result })
+  }
+  await home(page)
+}
+
+function waitPreference(page: Page, method: string) {
+  return page.waitForResponse(r => new URL(r.url()).pathname === preferences && r.request().method() === method)
+}
+
+async function readPreference(response: Response, actor: Actor, step: string): Promise<Preference> {
+  expect(response.status()).toBe(200)
+  const { data, code } = await response.json()
+  expect(code).toBe(0)
+  expect(typeof data.autoProcessingEnabled).toBe('boolean')
+  expect(data.revision).toMatch(/^[0-9a-f-]{36}$/i)
+  const value = { autoProcessingEnabled: data.autoProcessingEnabled, revision: data.revision }
+  record(step, { actor: actor.username, userId: actor.id, method: response.request().method(), path: preferences,
+    status: response.status(), ...value })
+  return value
+}
+
+const autoSwitch = (page: Page) => page.getByRole('switch', { name: '结束后自动处理笔记' })
+
+async function openPreference(page: Page, actor: Actor) {
+  await card(page, '智能与自动化', '笔记处理').click()
+  await autoSwitch(page).waitFor()
+  const [response] = await Promise.all([waitPreference(page, 'GET'), page.getByRole('button', { name: '刷新', exact: true }).click()])
+  const value = await readPreference(response, actor, 'personal-read')
+  expect(await autoSwitch(page).isChecked()).toBe(value.autoProcessingEnabled)
+  return value
+}
+
+async function saveAndReload(page: Page, actor: Actor, old: Preference) {
+  const [write] = await Promise.all([waitPreference(page, 'PUT'), autoSwitch(page).click()])
+  const saved = await readPreference(write, actor, 'personal-save')
+  expect(write.request().postDataJSON()).toEqual({ expectedRevision: old.revision, autoProcessingEnabled: !old.autoProcessingEnabled })
+  expect(saved.autoProcessingEnabled).toBe(!old.autoProcessingEnabled)
+  expect(saved.revision).not.toBe(old.revision)
+  const [get, me] = await Promise.all([waitPreference(page, 'GET'),
+    page.waitForResponse(r => new URL(r.url()).pathname === '/api/v1/auth/me'), page.reload()])
+  expect(me.status()).toBe(200)
+  expect((await me.json()).data.id).toBe(actor.id)
+  expect(await readPreference(get, actor, 'personal-reload')).toEqual(saved)
+  await autoSwitch(page).waitFor()
+  expect(await autoSwitch(page).isChecked()).toBe(saved.autoProcessingEnabled)
+  return saved
+}
+
+it.skipIf(!runSettingsAcceptance())('N03 设置壳在同一浏览器切换身份、导航并独立读回双方的服务端偏好', async () => {
+  await withSettingsServer(async (origin, bootstrap) => {
+    const adminName = 'n03-admin'
+    const memberName = 'n03-member'
+    const adminPassword = 'N03!' + randomBytes(16).toString('hex')
+    const memberPassword = 'N03!' + randomBytes(16).toString('hex')
+    const post = (path: string, body: object, token?: string) => fetch(origin + path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: JSON.stringify(body),
+    })
+    expect((await post('/api/setup/initialize', { token: bootstrap, username: adminName, password: adminPassword })).status).toBe(201)
+    const seedLogin = await post('/api/v1/auth/login', { username: adminName, password: adminPassword })
+    expect(seedLogin.status).toBe(200)
+    const administrator = (await seedLogin.json()).data.accessToken as string
+    expect((await post('/api/v1/admin/users', { username: memberName, displayName: memberName,
+      email: 'n03-member@example.invalid', password: memberPassword, role: 'user' }, administrator)).status).toBe(201)
+
+    const browser = await chromium.launch({ executablePath: existsSync(chromium.executablePath()) ? chromium.executablePath() : '/usr/bin/google-chrome' })
+    try {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' })
+      const page = await context.newPage()
+      await page.goto(origin + '/settings')
+      const admin = await signIn(page, adminName, adminPassword, 'admin')
+      await checkDestinations(page, admin)
+      const adminBefore = await openPreference(page, admin)
+      await signOut(page)
+      const member = await signIn(page, memberName, memberPassword, 'user')
+      expect(member.id).not.toBe(admin.id)
+      await checkDestinations(page, member)
+      await page.setViewportSize({ width: 390, height: 844 })
+      await page.getByRole('button', { name: '打开导航' }).click()
+      await home(page)
+      await captureHub(page, 'user-mobile')
+      await page.setViewportSize({ width: 1440, height: 900 })
+      const before = await openPreference(page, member)
+      const stale = await context.newPage()
+      await stale.goto(page.url())
+      await autoSwitch(stale).waitFor()
+      const memberSaved = await saveAndReload(page, member, before)
+      // Both tabs read the old revision before the first save.
+      const [conflict, current] = await Promise.all([waitPreference(stale, 'PUT'), waitPreference(stale, 'GET'), autoSwitch(stale).click()])
+      expect(conflict.status()).toBe(409)
+      expect((await conflict.json()).code).toBe(40901)
+      expect(conflict.request().postDataJSON().expectedRevision).toBe(before.revision)
+      expect(await readPreference(current, member, 'after-stale-save')).toEqual(memberSaved)
+      await stale.getByText('笔记处理设置已变化，请刷新后重试', { exact: true }).waitFor()
+      record('duplicate-old-revision', { actor: member.username, status: 409, code: 40901, preservedRevision: memberSaved.revision })
+      await stale.close()
+      await signOut(page)
+      expect((await signIn(page, adminName, adminPassword, 'admin')).id).toBe(admin.id)
+      const control = await openPreference(page, admin)
+      expect(control).toEqual(adminBefore)
+      const adminEnabled = await saveAndReload(page, admin, control)
+      const adminSaved = await saveAndReload(page, admin, adminEnabled)
+      expect(adminSaved.autoProcessingEnabled).not.toBe(memberSaved.autoProcessingEnabled)
+      expect(adminSaved.revision).not.toBe(memberSaved.revision)
+      await signOut(page)
+      expect((await signIn(page, memberName, memberPassword, 'user')).id).toBe(member.id)
+      expect(await openPreference(page, member)).toEqual(memberSaved)
+      record('account-isolation', { member: member.id, memberSaved, administrator: admin.id, adminBefore, adminSaved })
+
+      const rolePath = `/api/v1/admin/users/${member.id}/role`
+      expect((await post(rolePath, { role: 'admin' }, administrator)).status).toBe(200)
+      await signOut(page)
+      expect((await signIn(page, memberName, memberPassword, 'admin')).id).toBe(member.id)
+      await card(page, '组织', '用户管理').click()
+      await page.getByRole('heading', { level: 1, name: '用户管理' }).waitFor()
+      expect((await post(rolePath, { role: 'user' }, administrator)).status).toBe(200)
+      const [roleRead] = await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === '/api/v1/auth/me'), page.reload()])
+      const updated = (await roleRead.json()).data
+      expect([updated.id, updated.role]).toEqual([member.id, 'user'])
+      await page.getByRole('main').getByText('需要管理员权限', { exact: true }).waitFor()
+      record('demotion', { actor: member.username, userId: member.id, role: updated.role, blocked: '/settings/users' })
+      await home(page)
+      expect(await card(page, '智能与自动化', 'AI 与 ASR').count()).toBe(0)
+      await card(page, '连接', '服务器').click()
+      await page.getByLabel('API 地址').fill(origin)
+      await page.getByRole('button', { name: '保存并重新登录' }).click()
+      await page.waitForFunction(base => localStorage.getItem('pim.apiBase') === base, origin)
+      await page.goto(origin + '/settings')
+      await signIn(page, adminName, adminPassword, 'admin')
+      await card(page, '连接', '服务器').click()
+      expect(await page.getByLabel('API 地址').inputValue()).toBe(origin)
+      const clean = await browser.newContext()
+      const other = await clean.newPage()
+      await other.goto(origin + '/login')
+      expect(await other.evaluate(() => localStorage.getItem('pim.apiBase'))).toBeNull()
+      record('browser-local-server', { valueAfterAccountSwitch: origin, freshContext: null })
+      await clean.close()
+      return [ { owner: admin.id, enabled: adminSaved.autoProcessingEnabled, revision: adminSaved.revision },
+        { owner: member.id, enabled: memberSaved.autoProcessingEnabled, revision: memberSaved.revision } ]
+    } finally {
+      await browser.close()
+    }
+  })
+}, 20 * 60_000)

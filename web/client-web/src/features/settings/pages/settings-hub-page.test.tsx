@@ -27,7 +27,7 @@ vi.mock('react-router', () => ({
   Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a>,
 }))
 
-import { SettingsHubPage } from './settings-hub-page'
+import { CloudAccountsPage, SettingsHubPage } from './settings-hub-page'
 
 /** 返回承载该文案的分组标题（设置中心里卡片都包在 <section><h2>分组名</h2> 内） */
 function sectionOf(label: string): string | null {
@@ -107,6 +107,13 @@ describe('REQ-14 设置中心「账号安全」卡', () => {
 
 describe('N03 设置首页导航', () => {
   afterEach(cleanup)
+
+  it('云盘平台选择页可进入各自文件授权页并返回设置', () => {
+    render(<CloudAccountsPage />)
+    expect(screen.getByRole('link', { name: /OneDrive/ }).getAttribute('href')).toBe('/settings/microsoft?tab=onedrive')
+    expect(screen.getByRole('link', { name: /Google Drive/ }).getAttribute('href')).toBe('/settings/google')
+    expect(screen.getByRole('link', { name: '返回设置' }).getAttribute('href')).toBe('/settings')
+  })
 
   it.each(['user', 'admin'])('%s 从对应分组进入云盘账户、Outlook、文件存储和日历与任务回收站', (role) => {
     authState.user = { role }
