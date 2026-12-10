@@ -190,9 +190,14 @@ public sealed class FilesModule : IModule
         .Produces<ApiResponse<string>>(500);
 
         group.MapGet("/items", ListItemsAsync)
+        .WithDescription("expectedFolderId 可传所选目录的 FileItemDto.id。服务在同一次读取中核对来源和目录，"
+            + "在 data.result 返回 folderId、子项和总数，空页也返回目录 ID。目标目录缺失返回 404/5304，"
+            + "路径已对应同一来源的其他目录返回 409/40901。省略参数时沿用按路径列项，没有唯一目录时 folderId 为 null。")
         .Produces<ApiResponse<FileListResponse>>(200)
         .Produces(401)
         .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(404)
+        .Produces<ApiResponse<string>>(409)
         .Produces<ApiResponse<string>>(500);
         group.MapGet("/items/{id:guid}", GetItemAsync)
         .Produces<ApiResponse<FileItemDto>>(200)
@@ -790,13 +795,14 @@ public sealed class FilesModule : IModule
         [FromQuery] string? sort,
         [FromQuery] string? order,
         [FromQuery] string? type,
+        [FromQuery] Guid? expectedFolderId,
         [FromServices] FileOperationService service,
         CancellationToken ct)
         // 默认页大小 = P3 确认的 100/页：旧默认 50 会让直接调用该端点（含 MCP get_files）
         // 拿到的条数与前端不一致，也与工单口径不符（复审 Important）。
         => Results.Ok(ApiResponse<FileListResponse>.Ok(new FileListResponse(
             await service.ListItemsAsync(
-                new FileListQuery(path, q, sort, order, type),
+                new FileListQuery(path, q, sort, order, type, expectedFolderId),
                 page ?? 1,
                 pageSize ?? FileOperationService.DefaultPageSize,
                 providerId,
