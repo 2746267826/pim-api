@@ -1030,6 +1030,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
 
       await logout(peer)
       await login(peer, 'b')
+      await dismissed(retained)
       await retained.getByText(titles.b, { exact: true }).waitFor()
       await nextPaint(retained)
       expect(await storedSession(retained)).toMatchObject({
@@ -1135,6 +1136,8 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
       await retained.getByText(titles.a, { exact: true }).waitFor()
       await peer.goto('/reminders')
       await peer.getByRole('heading', { name: '提醒', exact: true }).waitFor()
+      await peer.goto('/settings/server')
+      await peer.getByLabel('API 地址', { exact: true }).waitFor()
 
       const lateMe = await delayLateMe(retained, credentials.renewal)
       app.renewPeer(false)
@@ -1143,6 +1146,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
 
       await logout(peer)
       await login(peer, 'b')
+      await dismissed(retained)
       await retained.getByText(titles.b, { exact: true }).waitFor()
       await nextPaint(retained)
 
