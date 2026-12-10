@@ -67,10 +67,8 @@ describe('REQ-14 设置中心「账号安全」卡', () => {
     render(<SettingsHubPage />)
 
     expect(sectionOf('服务器')).toBe('连接')
-    expect(sectionOf('Microsoft 账户')).toBe('连接')
     expect(sectionOf('MCP 连接')).toBe('智能与自动化')
     expect(sectionOf('数据可信度')).toBe('数据')
-    expect(sectionOf('回收站')).toBe('数据')
 
     // 普通用户不该看到管理员专属入口
     expect(screen.queryByText('用户管理')).toBeNull()
@@ -104,5 +102,25 @@ describe('REQ-14 设置中心「账号安全」卡', () => {
     expect(sectionOf('存储与缓存')).toBe('数据')
     expect(screen.getByText('清理查询、缩略图、播放器与传输历史')).toBeTruthy()
     expect(screen.getByText('存储与缓存').closest('a')?.getAttribute('href')).toBe('/settings/storage')
+  })
+})
+
+describe('N03 设置首页导航', () => {
+  afterEach(cleanup)
+
+  it.each(['user', 'admin'])('%s 从对应分组进入云盘账户、Outlook、文件存储和日历与任务回收站', (role) => {
+    authState.user = { role }
+    render(<SettingsHubPage />)
+
+    for (const [label, group, to] of [
+      ['云盘账户', '连接', '/settings/cloud-accounts'],
+      ['Outlook 日历同步', '连接', '/settings/microsoft?tab=outlook'],
+      ['文件存储', '数据', '/files'],
+      ['日历与任务回收站', '数据', '/settings/recycle-bin'],
+      ['笔记处理', '智能与自动化', '/settings/note-processing'],
+    ]) {
+      expect(sectionOf(label)).toBe(group)
+      expect(screen.getByText(label).closest('a')?.getAttribute('href')).toBe(to)
+    }
   })
 })
