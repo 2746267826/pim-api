@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Pim.Core.Exceptions;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
@@ -20,11 +21,13 @@ public sealed class ReminderService
 
     private readonly PimDbContext _db;
     private readonly ICurrentUserService _currentUser;
+    private readonly TimeProvider _clock;
 
-    public ReminderService(PimDbContext db, ICurrentUserService currentUser)
+    public ReminderService(PimDbContext db, ICurrentUserService currentUser, TimeProvider? clock = null)
     {
         _db = db;
         _currentUser = currentUser;
+        _clock = clock ?? TimeProvider.System;
     }
 
     private Guid UserId => _currentUser.UserId ?? throw new DomainException(01002, "Login required");
@@ -38,6 +41,7 @@ public sealed class ReminderService
             throw new DomainException(02043, "RelatedObjectId must be a valid GUID.");
         if (request.ScheduledAt is null)
             throw new DomainException(02044, "ScheduledAt is required.");
+        var now = _clock.GetUtcNow();
         var entity = new ReminderEntity
         {
             UserId = UserId,
@@ -52,8 +56,8 @@ public sealed class ReminderService
             DoNotDisturbEnd = request.DoNotDisturbEnd,
             ScheduledAt = request.ScheduledAt!.Value.ToUniversalTime(),
             Status = "Open",
-            CreatedAt = DateTimeOffset.UtcNow,
-            UpdatedAt = DateTimeOffset.UtcNow
+            CreatedAt = now,
+            UpdatedAt = now
         };
 
         _db.Set<ReminderEntity>().Add(entity);
@@ -72,55 +76,53 @@ public sealed class ReminderService
         return reminders.Select(Map).ToList();
     }
 
-    public async Task<ReminderResponse> SnoozeAsync(Guid id, DateTimeOffset scheduledAt, CancellationToken ct = default)
-    {
-        var reminder = await LoadAsync(id, ct);
-        reminder.ScheduledAt = scheduledAt.ToUniversalTime();
-        reminder.Status = "Snoozed";
-        reminder.UpdatedAt = DateTimeOffset.UtcNow;
-        await _db.SaveChangesAsync(ct);
-        return Map(reminder);
-    }
-
-    public async Task<ReminderResponse> DismissAsync(Guid id, CancellationToken ct = default)
-    {
-        var reminder = await LoadAsync(id, ct);
-        reminder.Status = "Dismissed";
-        reminder.UpdatedAt = DateTimeOffset.UtcNow;
-        await _db.SaveChangesAsync(ct);
-        return Map(reminder);
-    }
-
-    public async Task<ReminderActionResponse> HandleActionAsync(
-        Guid id,
-        string action,
-        CancellationToken ct = default)
-    {
-        var reminder = await LoadAsync(id, ct);
-        var normalizedAction = Normalize(action, "open").ToLowerInvariant();
-        if (HighRiskLevels.Contains(reminder.RiskLevel)
-            && normalizedAction is not "open" and not "snooze" and not "dismiss")
+    public Task<ReminderResponse> SnoozeAsync(Guid id, DateTimeOffset? scheduledAt, CancellationToken ct = default)
+        => ChangeAsync(id, (reminder, now) =>
         {
-            await RecordDeliveryAsync(reminder, "Web", "OpenDetailRequired", normalizedAction, ct);
-            await _db.SaveChangesAsync(ct);
-            return new ReminderActionResponse("OpenDetailRequired", reminder.Status, DetailUrl(reminder));
-        }
+            Snooze(reminder, scheduledAt ?? now.AddMinutes(15), now);
+            return Map(reminder);
+        }, ct);
 
-        if (normalizedAction == "dismiss")
+    public Task<ReminderResponse> DismissAsync(Guid id, CancellationToken ct = default)
+        => ChangeAsync(id, (reminder, now) =>
         {
             reminder.Status = "Dismissed";
-        }
-        else if (normalizedAction == "snooze")
-        {
-            reminder.Status = "Snoozed";
-            reminder.ScheduledAt = DateTimeOffset.UtcNow.AddMinutes(15);
-        }
+            reminder.UpdatedAt = now;
+            return Map(reminder);
+        }, ct);
 
-        reminder.UpdatedAt = DateTimeOffset.UtcNow;
-        await RecordDeliveryAsync(reminder, "Web", "Executed", normalizedAction, ct);
-        await _db.SaveChangesAsync(ct);
-        return new ReminderActionResponse("Executed", reminder.Status, DetailUrl(reminder));
-    }
+    public Task<ReminderResponse> RestoreAsync(Guid id, CancellationToken ct = default)
+        => ChangeAsync(id, (reminder, now) =>
+        {
+            if (reminder.Status == "Dismissed")
+            {
+                reminder.Status = "Open";
+                reminder.UpdatedAt = now;
+                reminder.RestoreDeliveryState = DeliveryStateFor(reminder.ScheduledAt, now);
+            }
+            return Map(reminder);
+        }, ct);
+
+    public Task<ReminderActionResponse> HandleActionAsync(Guid id, string action, CancellationToken ct = default)
+        => ChangeAsync(id, (reminder, now) =>
+        {
+            var normalizedAction = Normalize(action, "open").ToLowerInvariant();
+            var result = "OpenDetailRequired";
+            if (!HighRiskLevels.Contains(reminder.RiskLevel)
+                || normalizedAction is "open" or "snooze" or "dismiss")
+            {
+                result = "Executed";
+                if (normalizedAction == "dismiss")
+                    reminder.Status = "Dismissed";
+                else if (normalizedAction == "snooze")
+                    Snooze(reminder, now.AddMinutes(15), now);
+
+                reminder.UpdatedAt = now;
+            }
+            _db.Set<ReminderDeliveryEntity>().Add(CreateDelivery(reminder, BuildPayload(reminder),
+                "Web", result, now, normalizedAction));
+            return new ReminderActionResponse(result, reminder.Status, DetailUrl(reminder));
+        }, ct);
 
     public async Task<ReminderNotificationPayloadDto> BuildNotificationPayloadAsync(
         Guid id,
@@ -128,16 +130,8 @@ public sealed class ReminderService
         CancellationToken ct = default)
     {
         var reminder = await LoadAsync(id, ct);
-        var payload = new ReminderNotificationPayloadDto(
-            reminder.Id,
-            reminder.Title,
-            reminder.Body,
-            reminder.RiskLevel,
-            reminder.RelatedObjectType,
-            reminder.RelatedObjectId,
-            DetailUrl(reminder),
-            ["open", "snooze", "dismiss"]);
-        await RecordDeliveryAsync(reminder, channel, "Created", null, ct, payload);
+        var payload = BuildPayload(reminder);
+        _db.Set<ReminderDeliveryEntity>().Add(CreateDelivery(reminder, payload, channel, "Created", _clock.GetUtcNow()));
         await _db.SaveChangesAsync(ct);
         return payload;
     }
@@ -166,15 +160,50 @@ public sealed class ReminderService
             .FirstOrDefaultAsync(r => r.Id == id && r.UserId == UserId, ct)
             ?? throw new DomainException(02041, "Reminder does not exist.");
 
-    private async Task RecordDeliveryAsync(
-        ReminderEntity reminder,
-        string channel,
-        string status,
-        string? action,
-        CancellationToken ct,
-        ReminderNotificationPayloadDto? payload = null)
+    private async Task<TResult> ChangeAsync<TResult>(Guid id,
+        Func<ReminderEntity, DateTimeOffset, TResult> change, CancellationToken ct)
     {
-        payload ??= new ReminderNotificationPayloadDto(
+        if (!_db.Database.IsNpgsql())
+        {
+            var result = change(await LoadAsync(id, ct), _clock.GetUtcNow());
+            await _db.SaveChangesAsync(ct);
+            return result;
+        }
+
+        var userId = UserId;
+        return await _db.Database.CreateExecutionStrategy().ExecuteAsync(async token =>
+        {
+            // Reload on each retry and serialize changes against due work for this same row.
+            _db.ChangeTracker.Clear();
+            await using var transaction = await _db.Database.BeginTransactionAsync(token);
+            var reminder = await _db.Set<ReminderEntity>().FromSqlInterpolated($"""
+                SELECT * FROM reminders
+                WHERE id = {id} AND user_id = {userId} AND deleted_at IS NULL
+                FOR UPDATE
+                """).SingleOrDefaultAsync(token)
+                ?? throw new DomainException(02041, "Reminder does not exist.");
+            var result = change(reminder, _clock.GetUtcNow());
+            await _db.SaveChangesAsync(token);
+            await transaction.CommitAsync(token);
+            return result;
+        }, ct);
+    }
+
+    private static void Snooze(ReminderEntity reminder, DateTimeOffset scheduledAt, DateTimeOffset now)
+    {
+        var scheduledUtc = scheduledAt.ToUniversalTime();
+        if (reminder.RestoreDeliveryState.HasValue && scheduledUtc != reminder.ScheduledAt)
+            reminder.RestoreDeliveryState = DeliveryStateFor(scheduledUtc, now);
+        reminder.ScheduledAt = scheduledUtc;
+        reminder.Status = "Snoozed";
+        reminder.UpdatedAt = now;
+    }
+
+    private static RestoredReminderDeliveryState DeliveryStateFor(DateTimeOffset scheduledAt, DateTimeOffset now)
+        => scheduledAt > now ? RestoredReminderDeliveryState.Pending : RestoredReminderDeliveryState.Missed;
+
+    internal static ReminderNotificationPayloadDto BuildPayload(ReminderEntity reminder)
+        => new(
             reminder.Id,
             reminder.Title,
             reminder.Body,
@@ -183,7 +212,10 @@ public sealed class ReminderService
             reminder.RelatedObjectId,
             DetailUrl(reminder),
             ["open", "snooze", "dismiss"]);
-        _db.Set<ReminderDeliveryEntity>().Add(new ReminderDeliveryEntity
+    internal static ReminderDeliveryEntity CreateDelivery(
+        ReminderEntity reminder, ReminderNotificationPayloadDto payload,
+        string channel, string status, DateTimeOffset now, string? action = null)
+        => new()
         {
             ReminderId = reminder.Id,
             UserId = reminder.UserId,
@@ -191,11 +223,9 @@ public sealed class ReminderService
             Status = status,
             Action = action,
             PayloadJson = JsonSerializer.Serialize(payload, JsonOptions),
-            CreatedAt = DateTimeOffset.UtcNow,
-            RespondedAt = action is null ? null : DateTimeOffset.UtcNow
-        });
-        await Task.CompletedTask;
-    }
+            CreatedAt = now,
+            RespondedAt = action is null ? null : now
+        };
 
     private static ReminderResponse Map(ReminderEntity entity)
         => new(
@@ -210,9 +240,10 @@ public sealed class ReminderService
             entity.DoNotDisturbStart,
             entity.DoNotDisturbEnd,
             entity.ScheduledAt,
-            entity.Status);
+            entity.Status,
+            entity.RestoreDeliveryState == RestoredReminderDeliveryState.Missed);
 
-    private static IReadOnlyList<string> ReadChannels(string json)
+    internal static IReadOnlyList<string> ReadChannels(string json)
     {
         try
         {
@@ -224,7 +255,7 @@ public sealed class ReminderService
         }
     }
 
-    private static string[] NormalizeChannels(IReadOnlyList<string>? channels)
+    internal static string[] NormalizeChannels(IReadOnlyList<string>? channels)
         => channels is null
             ? []
             : channels

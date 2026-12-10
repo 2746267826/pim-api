@@ -4380,6 +4380,11 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("character varying(80)")
                         .HasColumnName("related_object_type");
 
+                    b.Property<string>("RestoreDeliveryState")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("restore_delivery_state");
+
                     b.Property<string>("RiskLevel")
                         .IsRequired()
                         .HasMaxLength(80)
@@ -4418,6 +4423,10 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnName("user_id");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("ScheduledAt")
+                        .HasDatabaseName("IX_reminders_restored_pending_due")
+                        .HasFilter("restore_delivery_state = 'Pending' AND deleted_at IS NULL AND status IN ('Open', 'Snoozed')");
 
                     b.HasIndex("RelatedObjectType", "RelatedObjectId");
 

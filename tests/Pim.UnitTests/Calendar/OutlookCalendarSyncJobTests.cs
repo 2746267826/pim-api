@@ -157,7 +157,7 @@ public sealed class OutlookCalendarSyncJobTests
     }
 
     [Fact]
-    public async Task InitializeAsync_SchedulesRecurringJob()
+    public async Task InitializeAsync_SchedulesOutlookSyncAndRestoredReminderDelivery()
     {
         var dbName = "init-recurring-" + Guid.NewGuid();
         PimDbContext.RegisterModuleAssembly(typeof(CalendarEntity).Assembly);
@@ -176,12 +176,21 @@ public sealed class OutlookCalendarSyncJobTests
         var module = new CalendarModule();
         await module.InitializeAsync(services.BuildServiceProvider());
 
-        Assert.Single(fakeRecurring.AddedOrUpdated);
-        var (id, job, cron) = fakeRecurring.AddedOrUpdated[0];
-        Assert.Equal("outlook-calendar-sync", id);
-        Assert.Equal(typeof(OutlookCalendarSyncJob), job.Type);
-        Assert.Equal("RunAllAsync", job.Method.Name);
-        Assert.Equal("*/5 * * * *", cron);
+        Assert.Collection(fakeRecurring.AddedOrUpdated.OrderBy(entry => entry.Id),
+            reminder =>
+            {
+                Assert.Equal("calendar-restored-reminders", reminder.Id);
+                Assert.Equal(typeof(RestoredReminderDeliveryJob), reminder.Job.Type);
+                Assert.Equal(nameof(RestoredReminderDeliveryJob.RunAsync), reminder.Job.Method.Name);
+                Assert.Equal("* * * * *", reminder.Cron);
+            },
+            outlook =>
+            {
+                Assert.Equal("outlook-calendar-sync", outlook.Id);
+                Assert.Equal(typeof(OutlookCalendarSyncJob), outlook.Job.Type);
+                Assert.Equal(nameof(OutlookCalendarSyncJob.RunAllAsync), outlook.Job.Method.Name);
+                Assert.Equal("*/5 * * * *", outlook.Cron);
+            });
     }
 
     [Fact]

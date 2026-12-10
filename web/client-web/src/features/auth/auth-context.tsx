@@ -1,9 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { createPortal } from 'react-dom'
+import { createPortal, flushSync } from 'react-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { authApi } from '@/api/auth'
-import { ApiError, clearTokens, getAccessToken, setTokens } from '@/api/client'
+import { ApiError, bindBrowserRequestSession, clearTokens, getAccessToken, setTokens, type BrowserRequestSession } from '@/api/client'
 import type { UserInfo } from '@/api/types'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
@@ -15,6 +15,8 @@ import { notifyError } from '@/lib/notify'
 
 interface AuthContextValue {
   user: UserInfo | null
+  /** Set after login or /auth/me confirms the current browser credentials. */
+  browserSession: BrowserRequestSession | null
   /**
    * 会话通道（host 嵌入页 / 普通浏览器）。
    * 见 `@/lib/host-channel` 与 `remediation/host-session/reviewed-spec.md`。
@@ -47,7 +49,12 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null)
 
 interface BrowserIdentity extends Pick<UserInfo, 'id' | 'role'> {
-  server: string
+  session: BrowserRequestSession
+}
+
+interface BrowserConfirmation {
+  session: BrowserRequestSession
+  controller: AbortController
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -62,10 +69,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [bootNonce, setBootNonce] = useState(0)
   const queryClient = useQueryClient()
   const browserIdentity = useRef<BrowserIdentity | null>(null)
+  const [browserSession, setBrowserSession] = useState<BrowserRequestSession | null>(null)
   const [browserIdentityGeneration, setBrowserIdentityGeneration] = useState(0)
   const [confirmingBrowserIdentity, setConfirmingBrowserIdentity] = useState(false)
   const [browserIdentityError, setBrowserIdentityError] = useState(false)
-  const pendingBrowserRead = useRef<{ server: string; token: string } | null>(null)
+  const pendingBrowserRead = useRef<BrowserConfirmation | null>(null)
   const retryIdentityButtonRef = useRef<HTMLButtonElement>(null)
   const userRef = useRef<UserInfo | null>(null)
 
@@ -104,6 +112,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (controls.length) controls[next].focus()
         else dialog.focus()
       }
+      // Native button activation keeps working; app-level shortcuts stay inert.
       event.stopPropagation()
     }
     const keepFocusInside = (event: FocusEvent) => {
@@ -112,9 +121,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (control) control.focus()
       else dialog.focus()
     }
-    // Keep native button activation while explicitly cycling Tab, because
-    // Chromium can otherwise leave a one-control modal when that control
-    // already owns the focus. Stop the event before app shortcuts see it.
     window.addEventListener('keydown', blockBackgroundKeys, true)
     dialog.addEventListener('keydown', keepDialogKeysInside)
     document.addEventListener('focusin', keepFocusInside, true)
@@ -137,51 +143,67 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     queryClient.clear()
   }, [queryClient])
 
-  const commitBrowserIdentity = useCallback((nextUser: UserInfo | null, server: string) => {
+  const commitBrowserIdentity = useCallback((nextUser: UserInfo | null, session: BrowserRequestSession | null) => {
     const previous = browserIdentity.current
-    const next = nextUser ? { id: nextUser.id, role: nextUser.role, server } : null
-    if (previous && (previous.server !== next?.server || previous.id !== next?.id || previous.role !== next?.role)) {
+    const next = nextUser && session ? { id: nextUser.id, role: nextUser.role, session } : null
+    if (previous && (previous.session.server !== next?.session.server || previous.id !== next?.id || previous.role !== next?.role)) {
       discardBrowserQueries()
       // A peer can receive logout storage events after the new tokens are
       // already present, with the old route still mounted until confirmation.
       if (next) setBrowserIdentityGeneration(generation => generation + 1)
     }
     browserIdentity.current = next
+    setBrowserSession(next?.session ?? null)
     setUser(nextUser)
   }, [discardBrowserQueries])
 
-  const resetBrowserSession = useCallback(() => {
+  const cancelBrowserConfirmation = useCallback(() => {
+    pendingBrowserRead.current?.controller.abort()
+    pendingBrowserRead.current?.session.invalidate()
     pendingBrowserRead.current = null
-    commitBrowserIdentity(null, getApiBase())
+  }, [])
+
+  const resetBrowserSession = useCallback(() => {
+    cancelBrowserConfirmation()
+    browserIdentity.current?.session.invalidate()
+    commitBrowserIdentity(null, null)
     setConfirmingBrowserIdentity(false)
     setBrowserIdentityError(false)
     setBootError(false)
     setBooting(false)
-  }, [commitBrowserIdentity])
+  }, [cancelBrowserConfirmation, commitBrowserIdentity])
 
   const suspendBrowserIdentity = useCallback(() => {
-    pendingBrowserRead.current = null
+    cancelBrowserConfirmation()
+    browserIdentity.current?.session.invalidate()
     // Hide protected routes immediately. Keep the old identity snapshot so
     // its cache is destroyed only after the replacement identity is confirmed.
     setUser(null)
+    setBrowserSession(null)
     setConfirmingBrowserIdentity(false)
     setBrowserIdentityError(false)
     setBootError(false)
     setBooting(false)
-  }, [])
+  }, [cancelBrowserConfirmation])
 
   /* ── browser 通道：恢复本标签的会话，或重新确认另一标签更换的身份 ── */
   useEffect(() => {
     if (hostChannel !== 'browser') return
+    let sharedConfirmationTimer: number | undefined
+    const cancelSharedConfirmation = () => {
+      if (sharedConfirmationTimer === undefined) return
+      window.clearTimeout(sharedConfirmationTimer)
+      sharedConfirmationTimer = undefined
+    }
+
     async function confirm() {
-      const token = getAccessToken()
-      const server = getApiBase()
       // Access and refresh credentials are written separately by the other tab.
-      const pending = pendingBrowserRead.current
-      if (pending && pending.server === server && pending.token === token) return
-      if (!token) return suspendBrowserIdentity()
-      const read = { server, token }
+      if (pendingBrowserRead.current?.session.isCurrent()) return
+      if (!getAccessToken()) return suspendBrowserIdentity()
+      cancelBrowserConfirmation()
+      const read = { session: bindBrowserRequestSession(), controller: new AbortController() }
       pendingBrowserRead.current = read
+      setBrowserSession(null)
       setBrowserIdentityError(false)
       setBootError(false)
       // Same-identity renewal keeps the live page mounted and covers it.
@@ -193,21 +215,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       let me: UserInfo | null = null
       let failed = false
       try {
-        me = await authApi.me()
+        me = await authApi.me({ browserSession: read.session, signal: read.controller.signal, cache: 'no-store' })
       } catch (err) {
         failed = !(err instanceof ApiError && err.status === 401)
       }
       if (pendingBrowserRead.current !== read) return
       pendingBrowserRead.current = null
-      if (server !== getApiBase()) return suspendBrowserIdentity()
-      // A successful refresh can rotate credentials inside the original /me request.
-      if (token !== getAccessToken()) { void confirm(); return }
+      if (read.session.server !== getApiBase()) return suspendBrowserIdentity()
+      if (!read.session.isCurrent()) { void confirm(); return }
       if (failed) {
+        read.session.invalidate()
         if (retained) {
           // Keep the confirmed page mounted behind the modal. A transient
           // identity read must not unmount forms that hold unsaved state.
           setBrowserIdentityError(true)
           setBootError(false)
+          setConfirmingBrowserIdentity(true)
         } else {
           setUser(null)
           setBootError(true)
@@ -215,28 +238,52 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       } else {
         setBrowserIdentityError(false)
-        commitBrowserIdentity(me, server)
+        commitBrowserIdentity(me, read.session)
         setConfirmingBrowserIdentity(false)
       }
       setBooting(false)
     }
 
+    const scheduleSharedConfirmation = () => {
+      if (sharedConfirmationTimer !== undefined) return
+      // setTokens writes access and refresh separately. Coalesce those storage
+      // events so /auth/me binds one complete credential pair, not two mixed ones.
+      sharedConfirmationTimer = window.setTimeout(() => {
+        sharedConfirmationTimer = undefined
+        if (!getAccessToken()) suspendBrowserIdentity()
+        else if (!browserIdentity.current?.session.isCurrent()) void confirm()
+        else setConfirmingBrowserIdentity(false)
+      }, 25)
+    }
+
     const unsubscribe = subscribeToSharedSession(change => {
       // A server change clears the old identity. Credentials for the new server
       // arrive through its login, which triggers a separate confirmation.
-      if (change === 'reset') suspendBrowserIdentity()
-      else void confirm()
+      flushSync(() => {
+        if (change === 'reset' || !getAccessToken()) {
+          cancelSharedConfirmation()
+          suspendBrowserIdentity()
+        } else {
+          // The peer may have already written the replacement pair when this
+          // queued notification arrives. Cover the confirmed page in this
+          // synchronous window; the coalesced /auth/me below decides identity.
+          if (userRef.current !== null) setConfirmingBrowserIdentity(true)
+          setBrowserIdentityError(false)
+          scheduleSharedConfirmation()
+        }
+      })
     })
     window.addEventListener('pim:unauthorized', resetBrowserSession)
     window.addEventListener('pim:api-base-changed', suspendBrowserIdentity)
     void confirm()
     return () => {
-      pendingBrowserRead.current = null
+      cancelSharedConfirmation()
+      cancelBrowserConfirmation()
       unsubscribe()
       window.removeEventListener('pim:unauthorized', resetBrowserSession)
       window.removeEventListener('pim:api-base-changed', suspendBrowserIdentity)
     }
-  }, [bootNonce, hostChannel, commitBrowserIdentity, resetBrowserSession, suspendBrowserIdentity])
+  }, [bootNonce, hostChannel, cancelBrowserConfirmation, commitBrowserIdentity, resetBrowserSession, suspendBrowserIdentity])
 
   /* ── host 通道：握手 → /auth/me 守卫（规格 §1/§6.1） ──────── */
   useEffect(() => {
@@ -349,15 +396,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (authSessionRevision() !== revision || getApiBase() !== server) {
         throw new ApiError('登录会话已切换，请重新登录', 401, 401)
       }
-      pendingBrowserRead.current = null
+      cancelBrowserConfirmation()
       setTokens(res.accessToken, res.refreshToken)
-      commitBrowserIdentity(res.user, server)
+      commitBrowserIdentity(res.user, bindBrowserRequestSession())
       setConfirmingBrowserIdentity(false)
       setBrowserIdentityError(false)
       setBootError(false)
       setBooting(false)
     },
-    [hostChannel, commitBrowserIdentity],
+    [hostChannel, cancelBrowserConfirmation, commitBrowserIdentity],
   )
 
   const logout = useCallback(() => {
@@ -390,6 +437,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const value = useMemo(
     () => ({
       user,
+      browserSession,
       hostChannel,
       hostStatus,
       hostAuthenticated,
@@ -402,6 +450,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }),
     [
       user,
+      browserSession,
       hostChannel,
       hostStatus,
       hostAuthenticated,
@@ -418,7 +467,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     <AuthContext.Provider value={value}>
       <div
         key={browserIdentityGeneration}
-        className={confirmingBrowserIdentity ? 'invisible' : undefined}
+        className={confirmingBrowserIdentity ? 'hidden' : undefined}
         aria-hidden={confirmingBrowserIdentity || undefined}
         inert={confirmingBrowserIdentity || undefined}
       >

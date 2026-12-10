@@ -142,6 +142,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @description expectedFolderId 可传所选目录的 FileItemDto.id。服务在同一次读取中核对来源和目录，在 data.result 返回 folderId、子项和总数，空页也返回目录 ID。目标目录缺失返回 404/5304，路径已对应同一来源的其他目录返回 409/40901。省略参数时沿用按路径列项，没有唯一目录时 folderId 为 null。 */
         get: {
             parameters: {
                 query?: {
@@ -153,6 +154,7 @@ export interface paths {
                     sort?: string;
                     order?: string;
                     type?: string;
+                    expectedFolderId?: string;
                 };
                 header?: never;
                 path?: never;
@@ -184,6 +186,24 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
                 };
                 426: components["responses"]["PimHttpsRequired"];
                 /** @description Internal Server Error */
@@ -3357,6 +3377,8 @@ export interface components {
             timestamp: string;
         };
         FileItemDtoPagedResult: {
+            /** Format: uuid */
+            folderId?: string | null;
             items: components["schemas"]["FileItemDto"][];
             /** Format: int32 */
             page: number;

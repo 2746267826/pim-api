@@ -10,14 +10,35 @@
 - 仓库 master 已包含 `scripts/mcp/pim_mcp_server.py`（v3，当前 147 工具；已退役）。
 - 生产机 Python >= 3.10，安装依赖：
   ```bash
-  python3 -m pip install mcp httpx uvicorn
-  # mcp 1.x 或 2.x 均可（脚本自动适配）；mcp>=2 时 httpx 缺省会自动回退 httpx2
+  # SDK 1.x
+  python3 -m pip install 'mcp==1.*' httpx uvicorn
+  # SDK 2.x
+  python3 -m pip install 'mcp>=2,<3' httpx2 uvicorn
   ```
 - 自检（部署前必跑）：
   ```bash
   python3 scripts/mcp/pim_mcp_server.py --check
   # 期望输出: OK tools read=98 write=49 total=147
   ```
+
+## 独立包的工具参数
+
+历史独立包的 HTTP 与 stdio 客户端通过 `tools/list` 获取 camelCase 参数。
+
+| 工具 | 参数 | 必填 |
+|---|---|---|
+| `get_task_segments`、`get_task_by_id`、`get_task_checklist` | `taskId` | 是 |
+| `get_file`、`read_file_text`、`get_file_open_link` | `fileId` | 是 |
+| `get_event_by_id` | `eventId` | 是 |
+| `get_calendar_by_id` | `calendarId` | 是 |
+| `get_habit_occurrences` | `habitId`、`start`、`end` | 是 |
+| `get_quick_note` | `noteId` | 是 |
+| `get_quick_note_attachment_meta` | `attachmentId` | 是 |
+| `get_report` | `reportId` | 是 |
+| `get_ai_requests` | `fromTime` | 否 |
+| `get_ai_usage_summary` | `fromTime` | 是 |
+
+使用旧名时，`tools/call` 返回 `isError: true`。`structuredContent` 和文本内容都包含 `code: 400`、`parameter`、`replacement` 与服务端生成的 `requestId`。服务器在分派业务 REST 前拒绝请求。将 `parameter` 指定的键替换为 `replacement`，保留原值和其他参数即可重试。例如旧任务参数 `task_id` 的替换键是 `taskId`。
 
 ## 1. systemd 单元
 

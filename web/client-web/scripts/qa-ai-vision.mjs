@@ -110,7 +110,8 @@ try {
       assert.ok(box && close && box.y + box.height <= close.y + 2 && box.y >= 0, 'Second input image must be reachable above the dialog footer')
       await dialog.getByRole('button', { name: '关闭', exact: true }).first().click()
       await page.getByRole('button', { name: /另一账号的视觉调用/ }).waitFor(); await page.getByRole('button', { name: /另一账号的视觉调用/ }).click()
-      dialog = page.getByRole('dialog'); await dialog.getByText('原始图片仅调用发起账号可查看。', { exact: true }).waitFor(); await shot('other-owner')
+      dialog = page.getByRole('dialog'); await dialog.getByText('仅显示排障信息', { exact: true }).waitFor()
+      assert.equal(await dialog.locator('textarea, pre, img').count(), 0); await shot('other-owner')
       await dialog.getByRole('button', { name: '关闭', exact: true }).first().click(); changedImage = true
       await page.getByRole('button', { name: /课堂视觉模型/ }).click(); dialog = page.getByRole('dialog')
       await dialog.getByText(/图片无法读取或解码/).waitFor(); await dialog.getByText(/图片无法读取或解码/).scrollIntoViewIfNeeded(); await shot('material-changed')
