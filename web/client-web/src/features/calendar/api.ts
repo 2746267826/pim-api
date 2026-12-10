@@ -221,6 +221,8 @@ export const remindersApi = {
     ),
   dismiss: (id: string) =>
     apiPost<import('./types').ReminderResponse>(`/api/v1/calendar/reminders/${id}/dismiss`, {}),
+  restore: (id: string) =>
+    apiPost<import('./types').ReminderResponse>(`/api/v1/calendar/reminders/${id}/restore`, {}),
   action: (id: string, action: string) =>
     apiPost<import('./types').ReminderActionResponse>(`/api/v1/calendar/reminders/${id}/actions/${action}`, {}),
   deliveryLog: () => apiGet<import('./types').ReminderDelivery[]>('/api/v1/calendar/reminders/delivery-log'),

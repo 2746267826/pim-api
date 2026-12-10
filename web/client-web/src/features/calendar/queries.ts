@@ -457,6 +457,10 @@ export function useReminderActions() {
       mutationFn: (id: string) => import('./api').then((m) => m.remindersApi.dismiss(id)),
       onSuccess: invalidate,
     }),
+    restore: useMutation({
+      mutationFn: (id: string) => import('./api').then((m) => m.remindersApi.restore(id)),
+      onSuccess: invalidate,
+    }),
     action: useMutation({
       mutationFn: ({ id, action }: { id: string; action: string }) =>
         import('./api').then((m) => m.remindersApi.action(id, action)),

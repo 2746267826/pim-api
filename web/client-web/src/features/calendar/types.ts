@@ -316,6 +316,8 @@ export interface ReminderResponse {
   doNotDisturbEnd: string | null
   scheduledAt: string
   status: 'Open' | 'Snoozed' | 'Dismissed'
+  /** 恢复后原定时间已过：列表显式「已错过」，不补投，直到用户把时间改到未来。 */
+  isMissed: boolean
 }
 
 export interface ReminderDelivery {
