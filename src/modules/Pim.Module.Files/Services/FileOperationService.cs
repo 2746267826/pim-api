@@ -120,6 +120,14 @@ public sealed class FileOperationService(
         }
 
         var totalCount = await items.CountAsync(ct);
+        if (query.ExpectedFolderId is null && folderId.HasValue && totalCount > 0)
+        {
+            // A path-only page can name the folder only if every row counted belongs to it.
+            var parentId = matches[0].ExternalFileId;
+            if (string.IsNullOrEmpty(parentId) ||
+                await items.AnyAsync(item => item.ParentExternalFileId == null || item.ParentExternalFileId != parentId, ct))
+                folderId = null;
+        }
         var totalPages = totalCount == 0 ? 0 : (int)Math.Ceiling(totalCount / (double)pageSize);
 
         var rows = await ApplySort(items, query.Sort, query.Order)
