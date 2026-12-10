@@ -114,6 +114,25 @@ def observe(config):
     return {"open_prs": prs, "sessions": agents(config), "workers": workers(config)}
 
 
+def verify_sync(config, row):
+    ref = row["reads"].get(row["module"])
+    require(isinstance(ref, str) and HEX.fullmatch(ref), "同步 PR 须声明所消费模块的完整已合入 SHA")
+    pr = invoke(["gh", "pr", "view", row["prs"][0].split("#")[1], "--repo", config["repos"][row["repo"]]["github"],
+                 "--json", "headRefName,isCrossRepository,state,files,changedFiles,labels"])
+    paths = {entry["path"] for entry in pr.get("files", [])}
+    require(pr.get("state") == "OPEN" and pr.get("isCrossRepository") is False
+            and pr.get("headRefName") == "contract-sync-linux/modules-" + ref[:12]
+            and "contract:" + row["module"] in [label["name"] for label in pr["labels"]]
+            and paths == set(row["writes"]) and len(paths) == pr["changedFiles"]
+            and "contract/locks/" + row["module"] + ".json" in paths,
+            "不是与此 pin、模块标签和完整变更路径相符的开放同步 PR")
+    for path in paths:
+        require(path in {f"contract/locks/{row['module']}.json", f"contract/modules/{row['module']}.json",
+                         f"scripts/contract/operations/{row['module']}.json"} or
+                re.fullmatch(r"src/.+/[Cc]ontract/Contract(?:Models|Requests|Operations)[A-Za-z0-9]*\.(?:kt|cs)", path),
+                "同步 PR 含非生成路径，需要按原始业务工单登记")
+
+
 def verified_inputs(config, snapshot):
     validate_snapshot(snapshot)
     store.fresh(snapshot, config)
@@ -123,6 +142,10 @@ def verified_inputs(config, snapshot):
     for row in snapshot["occupied"]:
         errors = declaration(row, occupied=True)
         require(not errors, f"在飞项缺声明：{errors}")
+        if row.get("kind") == "contract-sync":
+            verify_sync(config, row)
+            require(snapshot["contracts"].get(row["module"], {}).get(row["reads"][row["module"]], {}).get("state") == "merged",
+                    "同步 PR 的源契约必须登记为已合入")
         claimed_prs.update(row["prs"])
         if row.get("dispatch"):
             dispatches.add(row["dispatch"])

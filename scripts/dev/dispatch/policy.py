@@ -68,8 +68,8 @@ def surfaces(row):
             groups.add("workflows")
         if ("generated" in parts or overlaps(path, "web/client-web/src/api/generated")
                 and row["repo"] == "pim-api" or overlaps(path, "contract/locks")
-                or parts[-1].startswith("contract.lock")):
-            groups.add("contract-generated")
+                or parts[-1].startswith("contract.lock") or parts[-1].startswith("contractmodels")):
+            groups.add(row["repo"] + ":contract-generated")
     return groups
 
 
@@ -77,11 +77,22 @@ def declaration(row, occupied=False):
     if not isinstance(row, dict):
         return ["记录不是对象"]
     bad = []
-    for field in ("key", "number", "order", "module"):
+    sync = row.get("kind") == "contract-sync"
+    for field in ("key", "order", "module"):
         if not named(row.get(field)):
             bad.append(field)
-    if not isinstance(row.get("number"), str) or not re.fullmatch(r"[A-Z][0-9]{2}", row["number"]):
+    if not sync and (not isinstance(row.get("number"), str) or not re.fullmatch(r"[A-Z][0-9]{2}", row["number"])):
         bad.append("number：每行一个原始编号")
+    extra = row.get("also_numbers", [])
+    if not strings(extra) or any(not re.fullmatch(r"[A-Z][0-9]{2}", number) for number in extra) or (
+            extra and (not occupied or sync or row.get("number") in extra)):
+        bad.append("also_numbers：仅已在飞联合交付可附其他不同原始编号")
+    if sync and (not occupied or "number" not in row or row["number"] is not None or
+                 row.get("domains") != [] or row.get("repo") not in ("pim-android", "pim-windows")
+                 or row.get("owner") != row.get("repo", "").removeprefix("pim-")
+                 or row.get("changes") or row.get("launch") or row.get("dispatch") or row.get("session")
+                 or not strings(row.get("prs")) or len(row["prs"]) != 1):
+        bad.append("contract-sync 只记录已核实的原生端同步 PR；不派 worker、不占原编号容量")
     if not named(row.get("module")) or row["module"] not in MODULES:
         bad.append("module：需要规范主模块")
     if not named(row.get("pr_group", row.get("order"))):
@@ -99,7 +110,7 @@ def declaration(row, occupied=False):
     if not named(repo) or repo not in DOMAINS.values():
         bad.append("repo")
     domains = row.get("domains")
-    if not strings(domains, True) or any(DOMAINS.get(domain) != repo for domain in domains):
+    if not strings(domains, not sync) or any(DOMAINS.get(domain) != repo for domain in domains):
         bad.append("domains")
     reads = row.get("reads")
     if not isinstance(reads, dict) or not all(named(mod) and named(ref) for mod, ref in reads.items()):
@@ -204,6 +215,10 @@ def identity(row):
             row.get("pr_group", row["order"]))
 
 
+def numbers(row):
+    return {row["number"], *row.get("also_numbers", [])} - {None}
+
+
 def enlarge(old, new):
     require(identity(old) == identity(new), "原编号、工单、负责人、仓或主模块不同，不得接管")
     require(not old.get("worktree") or new.get("worktree", old["worktree"]) == old["worktree"],
@@ -211,6 +226,7 @@ def enlarge(old, new):
     require(not any(module in old["reads"] and old["reads"][module] != ref
                     for module, ref in new["reads"].items()), "活动工位不能替换已固定的读取版本")
     return {**old, **new, "key": old["key"], "reads": {**old["reads"], **new["reads"]},
+            "also_numbers": sorted(set(old.get("also_numbers", []) + new.get("also_numbers", []))),
             "changes": {**old.get("changes", {}), **new.get("changes", {})},
             "resources": sorted(set(old.get("resources", []) + new.get("resources", []))),
             "writes": sorted(set(old["writes"] + new["writes"])),
@@ -233,7 +249,7 @@ def conflict(row, other):
         if row["reads"][module] != other["reads"][module]:
             reasons.append(f"共享读取 {module} 未固定同版")
     if row["repo"] == other["repo"]:
-        if row["number"] == other["number"]:
+        if numbers(row) & numbers(other):
             reasons.append("同编号同仓工位")
         same_group = row.get("pr_group", row["order"]) == other.get("pr_group", other["order"])
         if (row["order"] == other["order"] or same_group) and row["pr_slot"] and other["pr_slot"]:
@@ -254,16 +270,17 @@ def blockers(row, occupied):
         if hits:
             reasons.append(f"{other['key']} ({other['owner']}; {other['evidence']})：" + "、".join(hits))
     for domain in row["domains"]:
-        owners = {other["number"]: other for other in occupied if domain in other["domains"]}
-        if row["number"] not in owners and len(owners) >= CAPACITY:
-            where = ", ".join(f"{other['key']} ({other['evidence']})" for other in owners.values())
-            reasons.append(f"{domain} 在飞 {len(owners)}/{CAPACITY}：{where}")
+        owners = {number: other for other in occupied if domain in other["domains"] for number in numbers(other)}
+        added = numbers(row) - owners.keys()
+        if added and len(owners) + len(added) > CAPACITY:
+            where = ", ".join(f"{number}:{other['key']} ({other['evidence']})" for number, other in owners.items())
+            reasons.append(f"{domain} 在飞 {len(owners)}/{CAPACITY}，容不下 {sorted(added)}：{where}")
     return reasons
 
 
 def maximum(rows, occupied):
     """Priority-first exact search, bounded by remaining domain slots and incompatibility."""
-    free = {domain: max(0, CAPACITY - len({row["number"] for row in occupied if domain in row["domains"]}))
+    free = {domain: max(0, CAPACITY - len({number for row in occupied if domain in row["domains"] for number in numbers(row)}))
             for domain in DOMAINS}
     masks = {domain: sum(1 << idx for idx, row in enumerate(rows) if domain in row["domains"])
              for domain in DOMAINS}
@@ -327,8 +344,8 @@ def plan(snapshot, occupied=None, repos=None):
     inventory = snapshot["occupied"] if occupied is None else occupied
     bad_inventory, known = [], []
     for row in inventory:
-        errors = declaration(row, occupied=True) if occupied is None else declaration(
-            {field: value for field, value in row.items() if field not in ("prs", "dispatch", "session", "worktree")})
+        errors = declaration(row, occupied=True) if occupied is None or row.get("kind") == "contract-sync" else declaration(
+            {field: value for field, value in row.items() if field not in ("prs", "dispatch", "session", "worktree", "also_numbers")})
         if errors:
             bad_inventory.append({"key": row.get("key") if isinstance(row, dict) else None, "missing": errors})
         else:
@@ -351,7 +368,7 @@ def plan(snapshot, occupied=None, repos=None):
         decision["contracts"] = {mod: {"ref": ref, **snapshot["contracts"].get(mod, {}).get(ref, {})}
                                  for mod, ref in row["reads"].items()}
         mine = [other for other in effective if other["key"] == key or
-                (other["number"], other["repo"]) == (row["number"], row["repo"])]
+                (row["repo"] == other["repo"] and row["number"] in numbers(other))]
         if len(mine) == 1 and identity(row) == identity(mine[0]):
             incumbent = mine[0]
             try:
@@ -396,10 +413,16 @@ def plan(snapshot, occupied=None, repos=None):
         for left, right in itertools.combinations(known, 2) if (hits := write_conflicts(left, right))
     ]
     counts = Counter(decision["status"] for decision in decisions)
+    domains = {domain: sorted({number for row in known if domain in row["domains"] for number in numbers(row)})
+               for domain in DOMAINS}
     return {"as_of": snapshot["as_of"], "evidence": snapshot["evidence"],
             "queue_complete": snapshot["queue_complete"], "inventory_complete": snapshot["inventory_complete"],
             "global_verifiable": bool(snapshot["queue_complete"] and snapshot["inventory_complete"]
                                       and not counts["missing"] and not bad_inventory),
             "candidates": len(rows), "occupied": len(inventory), "counts": dict(counts),
+            "known_domain_occupancy": {domain: {"numbers": items, "remaining": max(0, CAPACITY - len(items))}
+                                       for domain, items in domains.items()},
+            "missing_candidates": counts["missing"], "missing_occupied": len(bad_inventory),
+            "pr_only_syncs": sum(row.get("kind") == "contract-sync" for row in known),
             "invalid_occupied": bad_inventory, "duplicate_write_pairs": duplicates,
             "selected": selected, "decisions": decisions}

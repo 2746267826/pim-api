@@ -167,7 +167,10 @@ def remember(conn, request, role, verb, value):
 def queue(conn):
     config, _, revision, snapshot = context(conn)
     require(snapshot is not None, "尚无核对快照")
-    return {"revision": revision, **plan(snapshot, [row for row, _ in claims(conn).values()], config["repos"])}
+    decision = plan(snapshot, [row for row, _ in claims(conn).values()], config["repos"])
+    current = 0 <= time.time() - instant(snapshot["as_of"]).timestamp() <= config["max_age_seconds"]
+    return {**decision, "revision": revision, "inventory_fresh": current,
+            "global_verifiable": current and decision["global_verifiable"]}
 
 
 def reserve(conn, expected, request):

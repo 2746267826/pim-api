@@ -44,6 +44,39 @@ def occupied(entry, prs=None, dispatch=None):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_joint_open_pr_consumes_two_original_numbers_only_one_write_position(self):
+        active = occupied(row("X08", "files", ["workbench"], "windows"), ["pim-windows#7"])
+        active["also_numbers"] = ["X09"]
+        waiting = row("X10", "pc", ["tray"], "windows")
+        result = policy.plan(snapshot([waiting], [active]))
+        self.assertEqual(result["counts"], {"blocked": 1})
+        self.assertEqual(result["known_domain_occupancy"]["windows"], {"numbers": ["X08", "X09"], "remaining": 0})
+        self.assertFalse(result["duplicate_write_pairs"])
+
+    def test_sync_pr_holds_module_not_a_fictitious_number_or_other_repos_generator(self):
+        holds = []
+        for repo in ("pim-android", "pim-windows"):
+            holds.append({"kind": "contract-sync", "key": repo, "number": None, "repo": repo,
+                          "owner": repo.removeprefix("pim-"), "order": "sync", "module": "files", "domains": [],
+                          "writes": ["contract/locks/files.json"], "reads": {"files": PIN}, "pr_slot": True,
+                          "prs": [repo + "#1"], "evidence": "open sync"})
+        group = [row("X01", "files", ["feature/files"]), row("X02", "ai", ["a"], "android"),
+                 row("X03", "mobile", ["b"], "android")]
+        report = policy.plan(snapshot(group, holds))
+        self.assertEqual(report["pr_only_syncs"], 2)
+        self.assertEqual(report["invalid_occupied"], [])
+        self.assertEqual(report["duplicate_write_pairs"], [])
+        self.assertEqual(report["selected"], [group[1]["key"], group[2]["key"]])
+        self.assertIn("同主模块 files", str(report["decisions"][0]["reasons"]))
+        pr = {"state": "OPEN", "isCrossRepository": False, "headRefName": "contract-sync-linux/modules-" + PIN[:12],
+              "files": [{"path": "contract/locks/files.json"}], "changedFiles": 1, "labels": [{"name": "contract:files"}]}
+        with patch.object(admit, "invoke", return_value=pr):
+            config = {"repos": {"pim-android": {"github": "example/pim-android"}}}
+            admit.verify_sync(config, holds[0])
+            pr["files"].append({"path": "feature/real.kt"})
+            with self.assertRaises(ValueError):
+                admit.verify_sync(config, holds[0])
+
     def test_incumbent_extension_has_priority_over_new_writes(self):
         incumbent = row("X01", "files", ["old"], "api")
         fresh = row("X02", "calendar", ["new"])
