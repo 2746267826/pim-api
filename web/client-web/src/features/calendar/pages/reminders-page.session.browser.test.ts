@@ -1688,15 +1688,17 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
       await retained.getByRole('heading', { name: '提醒', exact: true }).waitFor()
       await dismissed(retained)
       await retained.getByText(titles.secondary, { exact: true }).waitFor()
+      const secondaryTitle = await retained.getByText(titles.secondary, { exact: true }).isVisible()
+      const oldTitleCounts = [
+        await retained.getByText(titles.a, { exact: true }).count(),
+        await retained.getByText(titles.b, { exact: true }).count(),
+      ]
       await retained.getByRole('radio', { name: '发送历史' }).click()
       await retained.getByText(deliveryLabels.secondary, { exact: true }).waitFor()
       const scopeSession = await storedSession(retained)
       const scope = {
-        secondaryTitle: await retained.getByText(titles.secondary, { exact: true }).isVisible(),
-        oldTitleCounts: [
-          await retained.getByText(titles.a, { exact: true }).count(),
-          await retained.getByText(titles.b, { exact: true }).count(),
-        ],
+        secondaryTitle,
+        oldTitleCounts,
         secondaryDelivery: await retained.getByText(deliveryLabels.secondary, { exact: true }).isVisible(),
         oldDeliveryCounts: [
           await retained.getByText(deliveryLabels.a, { exact: true }).count(),
