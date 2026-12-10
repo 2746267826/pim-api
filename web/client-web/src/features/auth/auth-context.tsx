@@ -1,8 +1,10 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { Activity, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { authApi } from '@/api/auth'
 import { ApiError, clearTokens, getAccessToken, setTokens } from '@/api/client'
 import type { UserInfo } from '@/api/types'
+import { Spinner } from '@/components/ui/spinner'
 import { getApiBase } from '@/lib/apiBase'
 import { authSessionRevision, subscribeToSharedSession } from '@/lib/auth-session-revision'
 import { detectHostChannel, type HostChannel } from '@/lib/host-channel'
@@ -42,6 +44,10 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null)
 
+interface BrowserIdentity extends Pick<UserInfo, 'id' | 'role'> {
+  server: string
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   /*
    * 启动时读一次宿主通道标记（规格 §1）。
@@ -52,6 +58,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<UserInfo | null>(null)
   const [booting, setBooting] = useState(true)
   const [bootNonce, setBootNonce] = useState(0)
+  const queryClient = useQueryClient()
+  const browserIdentity = useRef<BrowserIdentity | null>(null)
+  const [routeGeneration, setRouteGeneration] = useState(0)
+  const [confirmingBrowserIdentity, setConfirmingBrowserIdentity] = useState(false)
   const pendingBrowserRead = useRef<{ server: string; token: string } | null>(null)
 
   const [bootError, setBootError] = useState(false)
@@ -59,28 +69,53 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [hostAuthenticated, setHostAuthenticated] = useState(false)
   const [hostLogoutError, setHostLogoutError] = useState(false)
 
+  const commitBrowserIdentity = useCallback((nextUser: UserInfo | null, server: string) => {
+    const previous = browserIdentity.current
+    const next = nextUser ? { id: nextUser.id, role: nextUser.role, server } : null
+    if (previous && (previous.server !== next?.server || previous.id !== next?.id || previous.role !== next?.role)) {
+      // Destroy the previous identity's cached queries and in-flight results
+      // before rendering observers for the newly confirmed identity.
+      queryClient.clear()
+      setRouteGeneration(generation => generation + 1)
+    }
+    browserIdentity.current = next
+    setUser(nextUser)
+  }, [queryClient])
+
+  const resetBrowserSession = useCallback(() => {
+    pendingBrowserRead.current = null
+    commitBrowserIdentity(null, getApiBase())
+    setConfirmingBrowserIdentity(false)
+    setBootError(false)
+    setBooting(false)
+  }, [commitBrowserIdentity])
+
+  const suspendBrowserIdentity = useCallback(() => {
+    pendingBrowserRead.current = null
+    // Hide protected routes immediately. Keep the old identity snapshot so
+    // its cache is destroyed only after the replacement identity is confirmed.
+    setUser(null)
+    setConfirmingBrowserIdentity(false)
+    setBootError(false)
+    setBooting(false)
+  }, [])
+
   /* ── browser 通道：恢复本标签的会话，或重新确认另一标签更换的身份 ── */
   useEffect(() => {
     if (hostChannel !== 'browser') return
-    function reset() {
-      pendingBrowserRead.current = null
-      setUser(null)
-      setBootError(false)
-      setBooting(false)
-    }
-
     async function confirm() {
       const token = getAccessToken()
       const server = getApiBase()
       // Access and refresh credentials are written separately by the other tab.
       const pending = pendingBrowserRead.current
       if (pending && pending.server === server && pending.token === token) return
-      if (!token) return reset()
+      if (!token) return suspendBrowserIdentity()
       const read = { server, token }
       pendingBrowserRead.current = read
-      setUser(null)
       setBootError(false)
-      setBooting(true)
+      const retained = browserIdentity.current !== null
+      setConfirmingBrowserIdentity(retained)
+      setBooting(!retained)
       let me: UserInfo | null = null
       let failed = false
       try {
@@ -90,30 +125,35 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       if (pendingBrowserRead.current !== read) return
       pendingBrowserRead.current = null
-      if (server !== getApiBase()) return reset()
+      if (server !== getApiBase()) return suspendBrowserIdentity()
       // A successful refresh can rotate credentials inside the original /me request.
       if (token !== getAccessToken()) { void confirm(); return }
-      setUser(me)
-      setBootError(failed)
+      if (failed) {
+        setUser(null)
+        setBootError(true)
+      } else {
+        commitBrowserIdentity(me, server)
+      }
+      setConfirmingBrowserIdentity(false)
       setBooting(false)
     }
 
     const unsubscribe = subscribeToSharedSession(change => {
       // A server change clears the old identity. Credentials for the new server
       // arrive through its login, which triggers a separate confirmation.
-      if (change === 'reset') reset()
+      if (change === 'reset') suspendBrowserIdentity()
       else void confirm()
     })
-    window.addEventListener('pim:unauthorized', reset)
-    window.addEventListener('pim:api-base-changed', reset)
+    window.addEventListener('pim:unauthorized', resetBrowserSession)
+    window.addEventListener('pim:api-base-changed', suspendBrowserIdentity)
     void confirm()
     return () => {
       pendingBrowserRead.current = null
       unsubscribe()
-      window.removeEventListener('pim:unauthorized', reset)
-      window.removeEventListener('pim:api-base-changed', reset)
+      window.removeEventListener('pim:unauthorized', resetBrowserSession)
+      window.removeEventListener('pim:api-base-changed', suspendBrowserIdentity)
     }
-  }, [bootNonce, hostChannel])
+  }, [bootNonce, hostChannel, commitBrowserIdentity, resetBrowserSession, suspendBrowserIdentity])
 
   /* ── host 通道：握手 → /auth/me 守卫（规格 §1/§6.1） ──────── */
   useEffect(() => {
@@ -224,11 +264,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       pendingBrowserRead.current = null
       setTokens(res.accessToken, res.refreshToken)
-      setUser(res.user)
+      commitBrowserIdentity(res.user, server)
+      setConfirmingBrowserIdentity(false)
       setBootError(false)
       setBooting(false)
     },
-    [hostChannel],
+    [hostChannel, commitBrowserIdentity],
   )
 
   const logout = useCallback(() => {
@@ -254,12 +295,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
       return
     }
-    pendingBrowserRead.current = null
     clearTokens()
-    setUser(null)
-    setBootError(false)
-    setBooting(false)
-  }, [hostChannel])
+    resetBrowserSession()
+  }, [hostChannel, resetBrowserSession])
 
   const value = useMemo(
     () => ({
@@ -288,7 +326,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     ],
   )
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
+  return (
+    <AuthContext.Provider value={value}>
+      <Activity key={routeGeneration} mode={confirmingBrowserIdentity ? 'hidden' : 'visible'}>
+        {children}
+      </Activity>
+      {confirmingBrowserIdentity && (
+        <div className="grid min-h-dvh place-items-center" role="status">
+          <Spinner className="size-6" />
+        </div>
+      )}
+    </AuthContext.Provider>
+  )
 }
 
 export function useAuth(): AuthContextValue {

@@ -297,6 +297,13 @@ export async function checkAdminUsersAfterSwitch(page: Page, actor: SettingsActo
   expect(expected.filter(card => card.mine)).toHaveLength(1)
   expect(members.some(member => oldList.members.some(old => old.id === member.id))).toBe(false)
   await gate.wait()
+  await nextPaint(page)
+  const first = await frames.evaluate(observed => observed.snapshot())
+  expect(first.first).toEqual([])
+  expect(first.states.flat().some(card => card.label === oldList.sample)).toBe(false)
+  evidence('admin-first-paint', { server: actor.server, owner: actor.id,
+    responseServer: new URL(response.url()).origin, responseMembers: members, first: first.first,
+    displayed: first.states })
   await gate.release()
   await page.getByText('我', { exact: true }).waitFor()
   await oldList.release()
