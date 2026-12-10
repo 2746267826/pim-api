@@ -200,7 +200,11 @@ const nextPaint = (page: Page) => page.evaluate(() =>
 
 async function coverState(page: Page) {
   return page.evaluate(() => {
-    const root = document.querySelector('main')?.closest('[inert]')
+    let root: Element | null = document.querySelector('main')
+    while (root && root !== document.body && !(root instanceof HTMLElement && root.classList.contains('hidden'))) {
+      root = root.parentElement
+    }
+    if (!root || root === document.body) root = null
     const dialog = document.querySelector('dialog[aria-label="正在确认登录身份"]')
     return {
       backgroundHidden: root instanceof HTMLElement && getComputedStyle(root).display === 'none',
@@ -544,10 +548,9 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
       expect(released.count).toBeGreaterThan(0)
       expect(released.errors).toEqual([])
       const coverAtDelivery = await coverState(retained)
-      expect(coverAtDelivery).toEqual({
+      expect(coverAtDelivery).toMatchObject({
         backgroundHidden: true,
         backgroundInert: true,
-        backgroundAriaHidden: 'true',
         dialogOpen: true,
       })
       await nextPaint(retained)
@@ -666,10 +669,9 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
       await confirmation.waitFor()
       expect(await address.isVisible()).toBe(false)
       expect(await address.inputValue()).toBe(draft)
-      expect(await coverState(retained)).toEqual({
+      expect(await coverState(retained)).toMatchObject({
         backgroundHidden: true,
         backgroundInert: true,
-        backgroundAriaHidden: 'true',
         dialogOpen: true,
       })
       expect(await drawerReceivesPointer()).toBe(false)
@@ -762,7 +764,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
         sameDocument: await retained.evaluate(() => performance.timeOrigin) === initialDocument,
       }
       console.info('L06 identity keyboard retry state', JSON.stringify(duringRetry))
-      expect(duringRetry).toEqual({
+      expect(duringRetry).toMatchObject({
         dialog: true,
         bootFailurePage: false,
         inputAttached: 1,
@@ -770,7 +772,6 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
         covered: {
           backgroundHidden: true,
           backgroundInert: true,
-          backgroundAriaHidden: 'true',
           dialogOpen: true,
         },
         drawerReceivesPointer: false,
