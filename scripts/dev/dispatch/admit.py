@@ -72,11 +72,11 @@ def pages(config, verb, field, *args):
         more = ["--cursor", cursor] if cursor else []
         reply = orca(config, verb, "--limit", "100", *args, *more)
         page = reply.get("result", {})
-        require(reply.get("ok") is True and isinstance(page.get(field), list)
-                and "nextCursor" in page, f"{verb} 未返回完整的可分页清单")
+        require(reply.get("ok") is True and isinstance(page.get(field), list), f"{verb} 未返回可分页清单")
         yield page
-        cursor = page["nextCursor"]
+        cursor = page.get("nextCursor")
         if cursor is None:
+            require(not page.get("warnings") and not page.get("truncated"), f"{verb} 有警告但无续页凭据")
             break
         require(nonempty(cursor) and cursor not in cursors, f"{verb} 未取得下一页")
         cursors.add(cursor)

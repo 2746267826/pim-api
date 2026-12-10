@@ -292,14 +292,14 @@ class CliTests(unittest.TestCase):
     def test_bound_worker_list_cannot_hide_another_runs_structured_worker(self):
         def receipt(config, verb, *args):
             if verb == "run-list":
-                page = {"runs": [{"id": "run_example"}], "nextCursor": None}
+                page = {"runs": [{"id": "run_example"}]}
             elif "--run" not in args:
                 page = {"scope": {"source": "bound"}, "workers": [], "nextCursor": None}
             elif "--cursor" not in args:
                 page = {"workers": [], "nextCursor": "second"}
             else:
-                page = {"nextCursor": None, "workers": [{"dispatchId": "ctx_example", "workspace": "repo::/demo",
-                                                         "liveness": "unknown", "terminalState": "release_unknown"}]}
+                page = {"workers": [{"dispatchId": "ctx_example", "workspace": "repo::/demo",
+                                     "liveness": "unknown", "terminalState": "release_unknown"}]}
             return {"ok": True, "result": page}
 
         with patch.object(admit, "orca", side_effect=receipt):
