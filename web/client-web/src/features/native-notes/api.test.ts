@@ -131,7 +131,7 @@ describe('native notes workspace-bound API', () => {
     }))
   })
 
-  it('stops an old identity read and rejects its late response until the new session reads', async () => {
+  it('fences a two-tab identity switch while /auth/me is pending, then reads only in the new session', async () => {
     let sessionCurrent = true
     const oldSession = {
       server: 'https://old.example',

@@ -401,7 +401,7 @@ function makeEvidence(out) {
     schemaVersion: 1,
     boundary:
       '真实构建产物、真实 Test API、一次性 PostgreSQL、隔离材料存储。'
-      + '业务写入和成功读取均走真实 HTTP；仅场景 4 的首败三次 503 在浏览器路由层注入。'
+      + '业务写入和成功读取均走真实 HTTP；仅场景 4 在缓存重开后注入本轮首败三次 503。'
       + '第二服务器使用同一一次性数据库、同一 JWT 私钥、独立材料与日志目录。',
     startedAt: new Date().toISOString(),
     scenarios: [],
@@ -715,12 +715,36 @@ export async function verifyE02UploadRecords({
       ])
       assert.equal(await scoped.locator(`[data-upload-record="${siblingId}/${sibling}"]`).count(), 0)
       assert.equal(requestLog.slice(scopedStart).filter((item) => item.path === sourcesPath).length, 0)
-      pass('单篇“查看本篇上传记录”只显示目标 noteId，且不请求账户 sources')
+      assert.equal(await scoped.getByRole('button', { name: '查看全部上传记录', exact: true }).count(), 0,
+        '单篇弹窗必须没有切到账户上传记录的第二入口')
+      assert.ok(requestLog.slice(scopedStart)
+        .some((item) => item.path === `/api/v1/native-notes/${noteId}/versions`),
+      '单篇入口必须只读取目标 noteId 的 versions')
+      pass('单篇“查看本篇上传记录”只显示目标 noteId，无账户切换入口，且不请求账户 sources')
+      await closeDialog(page, scoped)
+
+      const scopedReopenStart = requestLog.length
+      await card.getByRole('button', { name: '查看本篇上传记录', exact: true }).click()
+      const reopenedScoped = page.getByRole('dialog', { name: '上传记录' })
+      await reopenedScoped.waitFor()
+      await rowFor(reopenedScoped, noteId, conflict).waitFor()
+      assert.equal(await reopenedScoped.getByRole('button', {
+        name: '查看全部上传记录',
+        exact: true,
+      }).count(), 0, '重新打开单篇弹窗仍不得出现账户入口')
+      assert.equal(requestLog.slice(scopedReopenStart)
+        .filter((item) => item.path === sourcesPath).length, 0,
+      '重新打开单篇弹窗不得请求账户 sources')
+      assert.ok(requestLog.slice(scopedReopenStart)
+        .some((item) => item.path === `/api/v1/native-notes/${noteId}/versions`),
+      '重新打开单篇弹窗仍只读取目标 noteId 的 versions')
+      pass('关闭重开单篇弹窗仍只有目标 versions，没有第二账户入口')
       record.rows = {
         account: keys.length,
         scoped: scopedKeys.length,
         targetVersions: [conflict, submittedCurrent, uploading, submitted],
       }
+      await closeDialog(page, reopenedScoped)
     })
 
     await scenario('E02-2 三页快照中插入版本：不混页、全部 versionId 唯一、current 唯一', async ({
@@ -877,7 +901,10 @@ export async function verifyE02UploadRecords({
       await page.unroute((url) => url.pathname === sourcesPath)
     })
 
-    await scenario('E02-4 首读三次 503：保留首败、手动重试后仍可回看', async ({ record, pass }) => {
+    await scenario('E02-4 缓存重开三次 503：保留首败、手动重试后仍可回看', async ({
+      record,
+      pass,
+    }) => {
       const owner = await createMember(primaryBase, adminToken, 'retry', tag)
       accounts.retry = safeMember(owner)
       const noteId = randomUUID()
@@ -886,6 +913,21 @@ export async function verifyE02UploadRecords({
         title: `E02 首败恢复 ${tag}`,
         body: 'E02 真实恢复记录',
         revision: 1,
+      })
+      await signIn(page, webBase, owner)
+      await page.locator(`article[data-note-id="${noteId}"]`).waitFor()
+      const warm = await openAccountHistory(page)
+      await rowFor(warm, noteId, versionId).waitFor()
+      assert.equal(await warm.locator('[data-upload-record]').count(), 1)
+      pass('先成功读取一次，建立可重开的查询缓存')
+      await closeDialog(page, warm)
+
+      const refreshedVersionId = await uploadNote(primaryBase, owner.token, {
+        noteId,
+        title: `E02 首败恢复 ${tag}`,
+        body: 'E02 缓存重开后的真实服务记录',
+        revision: 2,
+        baseVersionId: versionId,
       })
       const faults = [
         { id: 'e02-read-a', status: 503, message: '隔离首败 A' },
@@ -907,34 +949,39 @@ export async function verifyE02UploadRecords({
           json: { code: 50301, message: fault.message },
         })
       })
-      await signIn(page, webBase, owner)
-      await page.locator(`article[data-note-id="${noteId}"]`).waitFor()
       const dialog = await openAccountHistory(page)
-      await dialog.getByText('上传记录读取失败', { exact: true }).waitFor({ timeout: 35_000 })
+      await rowFor(dialog, noteId, versionId).waitFor({ timeout: 35_000 })
+      await dialog.getByText('上传记录刷新失败', { exact: true }).waitFor({ timeout: 35_000 })
       assert.equal(failures, 3, '全局重试应恰好再试两次')
+      assert.equal(await dialog.locator('[data-upload-record]').count(), 1,
+        '临时失败不能覆盖已缓存的成功列表')
       const initialText = await dialog.innerText()
       assert.match(initialText, /e02-read-c/)
       assert.match(initialText, /HTTP 503/)
       assert.match(initialText, /50301/)
-      pass('首败详情显示自动重试耗尽后的终止错误 C')
-      await dialog.getByText('首次读取失败（自动重试前，仍可回看）', { exact: true }).click()
+      pass('缓存重开暴露终止错误 C，同时保留原成功列表')
+      await dialog.getByText('首次读取失败（仍可回看）', { exact: true }).click()
       const withFirst = await dialog.innerText()
       assert.match(withFirst, /e02-read-a/)
       assert.match(withFirst, /隔离首败 A/)
-      pass('首败 A 的原因、HTTP 503、错误码和关联编号仍可展开回看')
-      await dialog.getByRole('button', { name: '重试读取', exact: true }).click()
-      await rowFor(dialog, noteId, versionId).getByText('当前版', { exact: true }).waitFor()
+      pass('缓存非空时本轮首败 A 仍被记录并可展开回看')
+      await dialog.getByRole('button', { name: '重试刷新', exact: true }).click()
+      await rowFor(dialog, noteId, refreshedVersionId).getByText('当前版', { exact: true })
+        .waitFor({ timeout: 35_000 })
       assert.equal(failures, 3)
-      assert.equal(await dialog.locator('[data-upload-record]').count(), 1)
-      pass('手动重试成功后显示真实服务当前版记录')
+      assert.equal(await dialog.locator('[data-upload-record]').count(), 2)
+      assert.equal(await dialog.getByText('上传记录刷新失败', { exact: true }).count(), 0)
+      pass('手动重试成功后显示真实服务新增的当前版，而非缓存副本')
       await dialog.getByText('上次读取失败（已恢复，仍可回看）', { exact: true }).click()
       const recoveredText = await dialog.innerText()
       assert.match(recoveredText, /e02-read-a/)
       assert.match(recoveredText, /e02-read-c/)
       pass('恢复成功后首败与终止失败均未被抹掉')
       record.failures = faults.map((fault) => fault.id)
-      record.requestCount = 4
+      record.cachedReopen = true
+      record.requestCount = 5
       record.rowVersionId = versionId
+      record.refreshedVersionId = refreshedVersionId
       await closeDialog(page, dialog)
       await page.unroute((url) => url.pathname === sourcesPath)
     })

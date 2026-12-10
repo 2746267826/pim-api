@@ -4,7 +4,7 @@ import { Link, useBlocker, useNavigate, useSearchParams } from 'react-router'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { ChevronRight, FilePlus2, FolderPlus, Home, Mic, MoreHorizontal, RefreshCw, Search, Sparkles, Upload } from 'lucide-react'
 import { Button, Card, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, EmptyState, InlineAlert, Input, PageHeader, Segmented, Skeleton } from '@/components/ui'
-import { ApiError } from '@/api/client'
+import { ApiError, type BrowserRequestSession } from '@/api/client'
 import { getApiBase } from '@/lib/apiBase'
 import { formatTime } from '@/lib/datetime'
 import { useAuth } from '@/features/auth/auth-context'
@@ -126,7 +126,7 @@ function isUsableDirectoryFocusTarget(element: HTMLElement | null): element is H
 type NoteListPageKey = { offset: number; cursor: string | null }
 
 export function NativeNotesPage() {
-  const { user } = useAuth()
+  const { user, browserSession, hostChannel } = useAuth()
   const [serverBinding, setServerBinding] = useState(currentBinding)
   useEffect(() => {
     const update = () => setServerBinding(currentBinding())
@@ -138,10 +138,24 @@ export function NativeNotesPage() {
     ownerId={user?.id ?? ''}
     role={user?.role}
     serverBinding={serverBinding}
+    browserSession={browserSession}
+    requireConfirmedSession={hostChannel === 'browser'}
   />
 }
 
-function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: string; serverBinding: string }) {
+function Workspace({
+  ownerId,
+  role,
+  serverBinding,
+  browserSession,
+  requireConfirmedSession,
+}: {
+  ownerId: string
+  role?: string
+  serverBinding: string
+  browserSession: BrowserRequestSession | null
+  requireConfirmedSession: boolean
+}) {
   const canViewVersions = role === 'admin'
   const navigate = useNavigate()
   const qc = useQueryClient()
@@ -276,10 +290,14 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
     [],
   )
 
+  const getBrowserSession = useCallback(() => browserSession, [browserSession])
+
   const requestApi = useMemo(() => bindNativeNotesApi({
     getSignal: getSessionSignal,
     assertActive: assertSessionActive,
-  }), [assertSessionActive, getSessionSignal])
+    getBrowserSession,
+    requireBrowserSession: requireConfirmedSession,
+  }), [assertSessionActive, getBrowserSession, getSessionSignal, requireConfirmedSession])
 
   const blocker = useBlocker(({ currentLocation, nextLocation }) =>
     editorDirty &&
@@ -1634,7 +1652,6 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       serverBinding={serverBinding}
       api={requestApi}
       onClose={() => setUploadRecordsTarget(null)}
-      onShowAll={() => setUploadRecordsTarget({ noteId: null, noteTitle: '' })}
     />}
     <Dialog open={directoryDialog !== null} onOpenChange={(open) => { if (!open) closeDirectoryDialog() }}>
       <DialogContent className="max-w-[460px]" onCloseAutoFocus={(event) => {

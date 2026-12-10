@@ -7,6 +7,7 @@ import {
   fetchBlob,
   fetchBoundedDownload,
   MAX_BOUNDED_DOWNLOAD_BYTES,
+  type BrowserRequestSession,
 } from '@/api/client'
 import type { components, paths } from '@/api/generated/native-notes'
 import type { NoteMaterialUpload, NoteMaterialVersion } from './material-model'
@@ -39,16 +40,53 @@ export interface NativeNotesRequestContext {
   getSignal?: () => AbortSignal | undefined
   /** Called at each request boundary, including a 401 refresh replay. */
   assertActive: () => void
+  /**
+   * The browser identity confirmed by /auth/me. While a replacement identity is
+   * pending this is null, so the old workspace cannot fall back to new
+   * credentials or a new API base.
+   */
+  getBrowserSession?: () => BrowserRequestSession | null | undefined
+  /** Browser channel requests must carry a confirmed session; host uses its own fence. */
+  requireBrowserSession?: boolean
 }
 
 function createNativeNotesApi(context: NativeNotesRequestContext) {
+  function requestSessionEnded(): Error {
+    const error = new Error('请求所属会话已结束')
+    error.name = 'AbortError'
+    return error
+  }
+
+  function confirmedBrowserSession(): BrowserRequestSession | undefined {
+    const session = context.getBrowserSession?.() ?? undefined
+    if (context.requireBrowserSession && (!session || !session.isCurrent())) {
+      throw requestSessionEnded()
+    }
+    return session
+  }
+
+  function assertRequestActive(): void {
+    context.assertActive()
+    confirmedBrowserSession()
+  }
+
   function scoped<T>(
     querySignal: AbortSignal | undefined,
-    action: (options: { signal?: AbortSignal; assertActive: () => void }) => Promise<T>,
+    action: (options: {
+      signal?: AbortSignal
+      assertActive: () => void
+      browserSession?: BrowserRequestSession
+    }) => Promise<T>,
   ): Promise<T> {
-    context.assertActive()
+    assertRequestActive()
+    const browserSession = confirmedBrowserSession()
     const merged = mergeAbortSignals(context.getSignal?.() ?? context.signal, querySignal)
-    return action({ signal: merged.signal, assertActive: context.assertActive })
+    return action({ signal: merged.signal, assertActive: context.assertActive, browserSession })
+      .then((value) => {
+        // A late success must not be written under the old owner/server key.
+        assertRequestActive()
+        return value
+      })
       .finally(merged.dispose)
   }
 

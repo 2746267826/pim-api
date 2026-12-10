@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { RefreshCw, Upload } from 'lucide-react'
 import { Button, Dialog, DialogBody, DialogContent, DialogHeader, EmptyState, InlineAlert, Skeleton, StatusBadge } from '@/components/ui'
 import type { Tone } from '@/components/ui'
@@ -40,6 +40,7 @@ interface ReadFailures {
   first: CapturedFailure | null
   terminal: CapturedFailure | null
   recent: CapturedFailure | null
+  recovered: boolean
 }
 
 interface UploadSourcesSnapshot {
@@ -53,7 +54,12 @@ interface UploadSourcesSnapshot {
 const uploadSourcePageSize = 50
 const uploadSourceSnapshotAttempts = 3
 
-const EMPTY_READ_FAILURES: ReadFailures = { first: null, terminal: null, recent: null }
+const EMPTY_READ_FAILURES: ReadFailures = {
+  first: null,
+  terminal: null,
+  recent: null,
+  recovered: false,
+}
 
 class UploadSourceSnapshotChanged extends Error {
   constructor() {
@@ -68,39 +74,39 @@ export function UploadRecordsDialog({
   serverBinding,
   api,
   onClose,
-  onShowAll,
 }: {
   target: UploadRecordsTarget
   ownerId: string
   serverBinding: string
   api: NativeNotesClient
   onClose: () => void
-  onShowAll: () => void
 }) {
   const noteId = target.noteId
   const scoped = Boolean(noteId)
-  const queryClient = useQueryClient()
   const [readFailures, setReadFailures] = useState<ReadFailures>(EMPTY_READ_FAILURES)
   const noteQueryKey = ['native-notes', ownerId, serverBinding, 'upload-records', 'note', noteId] as const
   const accountQueryKey = ['native-notes', ownerId, serverBinding, 'upload-records', 'account'] as const
 
-  function captureAttemptFailure(failure: unknown, key: readonly unknown[]) {
-    if (queryClient.getQueryData(key) !== undefined) return
+  function captureAttemptFailure(failure: unknown) {
     const captured = { error: failure, at: new Date().toISOString() }
-    setReadFailures((current) => ({
-      first: current.first ?? captured,
-      terminal: current.terminal,
-      recent: captured,
-    }))
+    setReadFailures((current) => current.recovered
+      ? { first: captured, terminal: null, recent: captured, recovered: false }
+      : { ...current, first: current.first ?? captured, recent: captured })
+  }
+
+  function markAttemptSuccess() {
+    setReadFailures((current) => current.recovered ? current : { ...current, recovered: true })
   }
 
   const noteVersions = useQuery({
     queryKey: noteQueryKey,
     queryFn: async ({ signal }) => {
       try {
-        return await api.versions(noteId ?? '', signal)
+        const versions = await api.versions(noteId ?? '', signal)
+        markAttemptSuccess()
+        return versions
       } catch (failure) {
-        captureAttemptFailure(failure, noteQueryKey)
+        captureAttemptFailure(failure)
         throw failure
       }
     },
@@ -113,9 +119,11 @@ export function UploadRecordsDialog({
     queryKey: accountQueryKey,
     queryFn: async ({ signal }) => {
       try {
-        return await readUploadSourcesSnapshot(api, signal)
+        const snapshot = await readUploadSourcesSnapshot(api, signal)
+        markAttemptSuccess()
+        return snapshot
       } catch (failure) {
-        captureAttemptFailure(failure, accountQueryKey)
+        captureAttemptFailure(failure)
         throw failure
       }
     },
@@ -175,9 +183,6 @@ export function UploadRecordsDialog({
           : '当前登录账号与当前服务器绑定下的全部上传版本，含进行中的未完成上传。'}
       />
       <DialogBody className="space-y-3">
-        {scoped && <Button size="sm" variant="ghost" className="self-start" onClick={onShowAll}>
-          查看全部上传记录
-        </Button>}
         {!scoped && <p className="text-[11px] leading-5 text-text-4">
           这里汇总当前账号与当前服务器绑定下的上传版本；进行中的版本会标注为上传中，未提交完成前不会成为当前版本。
         </p>}
