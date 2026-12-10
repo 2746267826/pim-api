@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { unzipSync } from 'fflate'
 import { chromium } from 'playwright'
+import { verifyE02UploadRecords } from './qa-e02-upload-records.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const dist = resolve(root, 'dist')
@@ -4061,6 +4062,16 @@ async function verifyResumedSaveClock(token) {
 
 try {
   browser = await chromium.launch()
+  await run('E02 上传记录：默认入口、三页快照、单篇范围、首败恢复、账号与服务器隔离', () =>
+    verifyE02UploadRecords({
+      browser,
+      webBase: base,
+      primaryBase: API_BASE,
+      adminToken: jia.token,
+      evidenceDir: out,
+      head: report.head,
+      tree: spawnSync('git', ['rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).stdout.trim(),
+    }), { fatal: false })
   const page = await newContext(jia.token)
 
   await run('列表：每张卡片同时显示创建与最后编辑时间（真实 API 数据）', async () => {

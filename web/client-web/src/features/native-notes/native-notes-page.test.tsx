@@ -8,7 +8,7 @@ import { navGroupsForRole } from '@/app/nav'
 import { ApiError } from '@/api/client'
 import { setApiBase } from '@/lib/apiBase'
 import { NativeNotesPage } from './native-notes-page'
-import type { NativeNoteSummary } from './api'
+import type { NativeNoteSummary, NativeNoteUploadSource } from './api'
 import { buildMaterialBundle, sha256Hex, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
 import { exportAndroidNotePackage } from './material-package'
 import { readLocalNoteCache } from '@/features/search/local-note-search'
@@ -29,6 +29,7 @@ const nativeApi = vi.hoisted(() => ({
   asrTask: vi.fn(),
   asrSegments: vi.fn(),
   versions: vi.fn(),
+  uploadSources: vi.fn(),
   version: vi.fn(),
   begin: vi.fn(),
   clone: vi.fn(),
@@ -308,7 +309,7 @@ function SearchPage() {
 function page(initialEntry = '/native-notes') {
   client = new QueryClient({
     defaultOptions: {
-      queries: { retry: false, gcTime: 0 },
+      queries: { retry: false, retryDelay: 0, gcTime: 0 },
       mutations: { retry: false },
     },
   })
@@ -327,6 +328,25 @@ function page(initialEntry = '/native-notes') {
   return render(<RouterProvider router={testRouter} />)
 }
 
+function pageWithRetries(initialEntry = '/native-notes', retry = 2) {
+  client = new QueryClient({
+    defaultOptions: {
+      queries: { retry, retryDelay: 0, gcTime: 0 },
+      mutations: { retry: false },
+    },
+  })
+  testRouter = createMemoryRouter([
+    {
+      path: '/native-notes',
+      element:
+      <QueryClientProvider client={client}>
+        <NativeNotesPage />
+      </QueryClientProvider>,
+    },
+  ], { initialEntries: [initialEntry] })
+  return render(<RouterProvider router={testRouter} />)
+}
+
 /** 列表读请求的实际参数；`signal` 不参与比较，只核 offset / limit / sort / cursor。 */
 function queryCalls() {
   return nativeApi.notes.mock.calls.map((call) => ({
@@ -341,6 +361,19 @@ beforeEach(() => {
   vi.resetAllMocks()
   localStorage.clear()
   sessionStorage.clear()
+  Object.defineProperties(Element.prototype, {
+    hasPointerCapture: { configurable: true, value: () => false },
+    setPointerCapture: { configurable: true, value: () => undefined },
+    releasePointerCapture: { configurable: true, value: () => undefined },
+    scrollIntoView: { configurable: true, value: () => undefined },
+  })
+  if (!globalThis.ResizeObserver) {
+    vi.stubGlobal('ResizeObserver', class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    })
+  }
   authState.userId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
   authState.role = 'admin'
   Object.defineProperties(URL, {
@@ -396,6 +429,12 @@ beforeEach(() => {
   nativeApi.asrTask.mockRejectedValue(new Error('合成测试未配置转写任务'))
   nativeApi.asrSegments.mockResolvedValue({ total: 0, offset: 0, items: [] })
   nativeApi.versions.mockResolvedValue([material.upload])
+  nativeApi.uploadSources.mockResolvedValue({
+    total: 0,
+    offset: 0,
+    items: [],
+    snapshotId: 'empty-snapshot',
+  })
   nativeApi.version.mockImplementation(async (id: string) =>
     id === conflictVersionId ? conflictMaterial : id === historyVersionId ? historyMaterial : material)
   nativeApi.begin.mockImplementation(async (body: {
@@ -490,6 +529,50 @@ async function consentToStorage() {
   await userEvent.click(screen.getByLabelText('确认保存到当前服务器'))
 }
 
+function uploadSource({
+  versionId: sourceVersionId,
+  title,
+  phase,
+  isCurrent = false,
+  hasConflict = false,
+  recordings = 0,
+  totalSamples = 0,
+  noteId: sourceNoteId = noteId,
+  createdAt = '2026-11-01T10:00:00Z',
+}: {
+  versionId: string
+  title: string
+  phase: string
+  isCurrent?: boolean
+  hasConflict?: boolean
+  recordings?: number
+  totalSamples?: number
+  noteId?: string
+  createdAt?: string
+}): NativeNoteUploadSource {
+  return {
+    noteId: sourceNoteId,
+    versionId: sourceVersionId,
+    title,
+    createdAt,
+    isCurrent,
+    hasConflict,
+    recordings,
+    totalSamples,
+    sampleRate: 16_000,
+    phase,
+  }
+}
+
+async function openAccountUploads() {
+  const trigger = screen.getByRole('button', { name: /^更多$/ })
+  fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false })
+  fireEvent.click(trigger)
+  const item = await screen.findByRole('menuitem', { name: /^上传记录$/ })
+  fireEvent.click(item)
+  return screen.findByRole('dialog', { name: '上传记录' })
+}
+
 describe('NativeNotesPage', () => {
   it('keeps notes as the sole collection entry and hides admin governance from ordinary users', () => {
     const collection = navGroupsForRole('user').find((group) => group.label === '收集')
@@ -517,6 +600,287 @@ describe('NativeNotesPage', () => {
     expect(screen.getByText(/仅用于可选的 Android 文件交换或备份恢复/)).toBeTruthy()
     expect(screen.getByRole('button', { name: '选择笔记包' })).toBeTruthy()
     expect(screen.getByText(/不会自动合并、覆盖或删除旧记录/)).toBeTruthy()
+  })
+
+  it('keeps upload records out of the default library and opens them only from More', async () => {
+    const accountSource = uploadSource({
+      noteId,
+      versionId,
+      title: '课堂笔记',
+      phase: 'Uploaded',
+      isCurrent: true,
+    })
+    nativeApi.uploadSources.mockResolvedValue({
+      total: 1,
+      offset: 0,
+      items: [accountSource],
+      snapshotId: 'account-snapshot-1',
+    })
+
+    page()
+    await screen.findByText('课堂笔记')
+    expect(nativeApi.uploadSources).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog', { name: '上传记录' })).toBeNull()
+
+    const dialog = await openAccountUploads()
+    expect(await within(dialog).findByText('当前版')).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(1)
+    expect(nativeApi.uploadSources.mock.calls[0]?.slice(0, 3))
+      .toEqual([0, 50, true])
+
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '上传记录' })).toBeNull())
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(1)
+
+    const reopened = await openAccountUploads()
+    expect(await within(reopened).findByText('当前版')).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(2)
+  })
+
+  it('discards mixed pages and rebuilds the full set when the total stays equal', async () => {
+    const filler = Array.from({ length: 50 }, (_, index) => uploadSource({
+      noteId: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+      versionId: `10000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+      title: `固定历史 ${String(index + 1).padStart(2, '0')}`,
+      phase: 'Uploaded',
+      isCurrent: true,
+    }))
+    const sourceA = uploadSource({
+      noteId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      versionId: '2aaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      title: '旧首条 A',
+      phase: 'Uploaded',
+      isCurrent: true,
+      createdAt: '2026-12-02T10:00:00Z',
+    })
+    const sourceC = uploadSource({
+      noteId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      versionId: '2ccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      title: '旧尾条 C',
+      phase: 'Conflict',
+      isCurrent: false,
+      hasConflict: true,
+      createdAt: '2026-10-01T10:00:00Z',
+    })
+    const sourceB = uploadSource({
+      noteId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      versionId: '2bbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      title: '新首条 B',
+      phase: 'Uploaded',
+      isCurrent: true,
+      createdAt: '2026-12-03T10:00:00Z',
+    })
+    const sourceD = uploadSource({
+      noteId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      versionId: '2ddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      title: '新尾条 D',
+      phase: 'Uploading',
+      isCurrent: false,
+      createdAt: '2026-09-30T10:00:00Z',
+    })
+    const oldSet = [sourceA, ...filler, sourceC]
+    const newSet = [sourceB, ...filler, sourceD]
+    const firstPage = (items: NativeNoteUploadSource[], snapshotId: string) => ({
+      total: items.length,
+      offset: 0,
+      items: items.slice(0, 50),
+      snapshotId,
+    })
+    const tailPage = (items: NativeNoteUploadSource[], snapshotId: string) => ({
+      total: items.length,
+      offset: 50,
+      items: items.slice(50),
+      snapshotId,
+    })
+    nativeApi.uploadSources
+      .mockResolvedValueOnce(firstPage(oldSet, 'snapshot-old'))
+      .mockResolvedValueOnce(tailPage(newSet, 'snapshot-new'))
+      .mockResolvedValueOnce(firstPage(oldSet, 'snapshot-old'))
+      .mockResolvedValueOnce(firstPage(newSet, 'snapshot-stable'))
+      .mockResolvedValueOnce(tailPage(newSet, 'snapshot-stable'))
+
+    page()
+    await screen.findByText('课堂笔记')
+    const dialog = await openAccountUploads()
+    await within(dialog).findByText('新首条 B')
+
+    const rows = Array.from(dialog.querySelectorAll<HTMLElement>('[data-upload-record]'))
+    expect(rows).toHaveLength(52)
+    expect(rows[0]?.dataset.uploadRecord).toBe(`${sourceB.noteId}/${sourceB.versionId}`)
+    expect(rows.at(-1)?.dataset.uploadRecord).toBe(`${sourceD.noteId}/${sourceD.versionId}`)
+    expect(new Set(rows.map((row) => row.dataset.uploadRecord)).size).toBe(52)
+    expect(within(dialog).queryByText('旧首条 A')).toBeNull()
+    expect(within(dialog).queryByText('旧尾条 C')).toBeNull()
+    expect(dialog.querySelector('[data-upload-snapshot]')?.getAttribute('data-upload-snapshot'))
+      .toBe('snapshot-stable')
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(5)
+  })
+
+  it('keeps an explicit reread entry after bounded snapshot retries cannot settle', async () => {
+    const first = Array.from({ length: 50 }, (_, index) => uploadSource({
+      noteId: `30000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+      versionId: `40000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+      title: `待收敛 ${String(index + 1).padStart(2, '0')}`,
+      phase: 'Uploaded',
+      isCurrent: true,
+    }))
+    const tail = [
+      uploadSource({
+        noteId: '50000000-0000-4000-8000-000000000051',
+        versionId: '60000000-0000-4000-8000-000000000051',
+        title: '待收敛 51',
+        phase: 'Uploaded',
+        isCurrent: true,
+      }),
+      uploadSource({
+        noteId: '50000000-0000-4000-8000-000000000052',
+        versionId: '60000000-0000-4000-8000-000000000052',
+        title: '待收敛 52',
+        phase: 'Uploaded',
+        isCurrent: true,
+      }),
+    ]
+    let settled = false
+    let reads = 0
+    nativeApi.uploadSources.mockImplementation(async (offset: number) => {
+      reads += 1
+      if (!settled) {
+        return offset === 0
+          ? { total: 52, offset: 0, items: first, snapshotId: `moving-${reads}` }
+          : { total: 52, offset: 50, items: tail, snapshotId: `other-${reads}` }
+      }
+      return offset === 0
+        ? { total: 52, offset: 0, items: first, snapshotId: 'settled' }
+        : { total: 52, offset: 50, items: tail, snapshotId: 'settled' }
+    })
+
+    page()
+    await screen.findByText('课堂笔记')
+    const dialog = await openAccountUploads()
+    expect(await within(dialog).findByText('上传记录分页尚未稳定')).toBeTruthy()
+    expect(dialog.querySelectorAll('[data-upload-record]')).toHaveLength(50)
+    expect(dialog.querySelectorAll('[data-upload-current="true"]')).toHaveLength(0)
+    expect(dialog.querySelectorAll('[data-upload-unconfirmed-current="true"]').length).toBeGreaterThan(0)
+    expect(within(dialog).getByRole('button', { name: '重新读取上传记录' })).toBeTruthy()
+
+    settled = true
+    await userEvent.click(within(dialog).getByRole('button', { name: '重新读取上传记录' }))
+    expect(await within(dialog).findByText('待收敛 52')).toBeTruthy()
+    expect(within(dialog).queryByText('上传记录分页尚未稳定')).toBeNull()
+    expect(dialog.querySelectorAll('[data-upload-record]')).toHaveLength(52)
+    expect(dialog.querySelector('[data-upload-snapshot]')?.getAttribute('data-upload-snapshot')).toBe('settled')
+  })
+
+  it('shows only the named note versions from its abnormal processing details', async () => {
+    nativeApi.versions.mockResolvedValue([
+      {
+        ...material.upload,
+        versionId: '66666666-6666-4666-8666-666666666666',
+        phase: 'Uploading',
+        isCurrent: false,
+      },
+      conflictMaterial.upload,
+      material.upload,
+    ])
+
+    page()
+    expect(await screen.findByText('课堂笔记')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '展开 课堂笔记 的处理详情' }))
+    await userEvent.click(screen.getByRole('button', { name: '查看本篇上传记录' }))
+    const dialog = await screen.findByRole('dialog', { name: '上传记录' })
+
+    expect(await within(dialog).findByText('冲突候选')).toBeTruthy()
+    expect(within(dialog).getByText('未完成上传')).toBeTruthy()
+    expect(within(dialog).getByText('当前版')).toBeTruthy()
+    expect(dialog.querySelectorAll('[data-upload-record]')).toHaveLength(3)
+    expect([...dialog.querySelectorAll<HTMLElement>('[data-upload-record]')]
+      .every((row) => row.dataset.uploadRecord?.startsWith(`${noteId}/`))).toBe(true)
+    expect(nativeApi.uploadSources).not.toHaveBeenCalled()
+  })
+
+  it('keeps the first and exhausted failures reviewable after a successful manual retry', async () => {
+    const firstFailure = new ApiError('读取失败 A', 50301, 503, null, null, 'e02-read-a')
+    const middleFailure = new ApiError('读取失败 B', 50301, 503, null, null, 'e02-read-b')
+    const terminalFailure = new ApiError('读取失败 C', 50301, 503, null, null, 'e02-read-c')
+    nativeApi.uploadSources
+      .mockRejectedValueOnce(firstFailure)
+      .mockRejectedValueOnce(middleFailure)
+      .mockRejectedValueOnce(terminalFailure)
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [uploadSource({
+          versionId,
+          title: '真实恢复记录',
+          phase: 'Uploaded',
+          isCurrent: true,
+        })],
+        snapshotId: 'recovered-snapshot',
+      })
+
+    pageWithRetries()
+    await screen.findByText('课堂笔记')
+    const dialog = await openAccountUploads()
+    expect(await within(dialog).findByText('上传记录读取失败')).toBeTruthy()
+    expect(dialog.innerHTML).toContain('e02-read-c')
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(3)
+
+    await userEvent.click(within(dialog).getByText('首次读取失败（自动重试前，仍可回看）'))
+    expect(dialog.innerHTML).toContain('e02-read-a')
+    expect(dialog.innerHTML).toContain('HTTP 503')
+    expect(dialog.innerHTML).toContain('50301')
+
+    await userEvent.click(within(dialog).getByRole('button', { name: '重试读取' }))
+    expect(await within(dialog).findByText('真实恢复记录')).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(4)
+    await userEvent.click(within(dialog).getByText('上次读取失败（已恢复，仍可回看）'))
+    expect(dialog.innerHTML).toContain('e02-read-a')
+    expect(dialog.innerHTML).toContain('e02-read-c')
+    expect(dialog.querySelector('[data-upload-snapshot]')?.getAttribute('data-upload-snapshot'))
+      .toBe('recovered-snapshot')
+  })
+
+  it('keeps the first failure reviewable when the automatic retry succeeds', async () => {
+    const transient = new ApiError('自动恢复前的失败', 50301, 503, null, null, 'e02-auto-recovered')
+    nativeApi.uploadSources
+      .mockRejectedValueOnce(transient)
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [uploadSource({
+          versionId,
+          title: '自动恢复记录',
+          phase: 'Uploaded',
+          isCurrent: true,
+        })],
+        snapshotId: 'automatic-recovered-snapshot',
+      })
+
+    pageWithRetries()
+    await screen.findByText('课堂笔记')
+    const dialog = await openAccountUploads()
+    expect(await within(dialog).findByText('自动恢复记录')).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(2)
+    await userEvent.click(within(dialog).getByText('上次读取失败（已恢复，仍可回看）'))
+    expect(dialog.innerHTML).toContain('e02-auto-recovered')
+    expect(dialog.innerHTML).toContain('自动恢复前的失败')
+  })
+
+  it('does not let a later retry failure replace the terminal failure already shown', async () => {
+    const terminal = new ApiError('终止失败 C', 50301, 503, null, null, 'e02-terminal-c')
+    const later = new ApiError('后续失败 D', 50301, 503, null, null, 'e02-later-d')
+    nativeApi.uploadSources.mockRejectedValueOnce(terminal).mockRejectedValueOnce(later)
+
+    pageWithRetries('/native-notes', 0)
+    await screen.findByText('课堂笔记')
+    const dialog = await openAccountUploads()
+    expect(await within(dialog).findByText('上传记录读取失败')).toBeTruthy()
+    expect(dialog.innerHTML).toContain('e02-terminal-c')
+
+    await userEvent.click(within(dialog).getByRole('button', { name: '重试读取' }))
+    expect(await within(dialog).findByText('最近一次读取失败（未覆盖终止错误）')).toBeTruthy()
+    expect(dialog.innerHTML).toContain('e02-terminal-c')
+    expect(dialog.innerHTML).toContain('e02-later-d')
   })
 
   it('hands the loaded-title filter to server full-text search with note scope', async () => {

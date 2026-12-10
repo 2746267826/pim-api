@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useBlocker, useNavigate, useSearchParams } from 'react-router'
-import { ChevronRight, FilePlus2, FolderPlus, Home, Mic, RefreshCw, Search, Sparkles, Upload } from 'lucide-react'
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
+import { ChevronRight, FilePlus2, FolderPlus, Home, Mic, MoreHorizontal, RefreshCw, Search, Sparkles, Upload } from 'lucide-react'
 import { Button, Card, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, EmptyState, InlineAlert, Input, PageHeader, Segmented, Skeleton } from '@/components/ui'
 import { ApiError } from '@/api/client'
 import { getApiBase } from '@/lib/apiBase'
@@ -38,6 +39,7 @@ import {
   type StoredNoteDraft,
 } from './note-draft-storage'
 import { FolderRow, ObjectMenu, NoteLibraryCard, type ObjectMenuSelection, type ObjectMenuState } from './note-library-rows'
+import { UploadRecordsDialog, type UploadRecordsTarget } from './upload-records-panel'
 
 function currentBinding() {
   return getApiBase() || window.location.origin
@@ -156,6 +158,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
   const [directoryDialog, setDirectoryDialog] = useState<DirectoryDialogState | null>(null)
   const [dialogError, setDialogError] = useState('')
   const [objectMenu, setObjectMenu] = useState<ObjectMenuState | null>(null)
+  const [uploadRecordsTarget, setUploadRecordsTarget] = useState<UploadRecordsTarget | null>(null)
   const objectMenuRef = useRef<HTMLDivElement>(null)
   const directoryDialogSequenceRef = useRef(0)
   const activeDirectoryDialogRef = useRef(0)
@@ -1330,6 +1333,24 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                 </Button>
                 <Button size="sm" variant="ghost" aria-label="刷新笔记库" loading={sources.isFetching}
                   onClick={() => void sources.refetch()}><RefreshCw className="size-4" aria-hidden /></Button>
+                <DropdownMenu.Root>
+                  <DropdownMenu.Trigger asChild>
+                    <Button size="sm" variant="ghost" aria-label="更多">
+                      <MoreHorizontal className="size-4" aria-hidden />更多
+                    </Button>
+                  </DropdownMenu.Trigger>
+                  <DropdownMenu.Portal>
+                    <DropdownMenu.Content sideOffset={4} align="end"
+                      className="z-50 min-w-40 rounded-ctl border border-border bg-bg p-1 shadow-overlay">
+                      <DropdownMenu.Item
+                        onSelect={() => setUploadRecordsTarget({ noteId: null, noteTitle: '' })}
+                        className="flex cursor-default items-center gap-2 rounded-ctl px-2 py-1.5 text-[13px] text-text-1 outline-none data-[highlighted]:bg-surface"
+                      >
+                        <Upload className="size-3.5" aria-hidden />上传记录
+                      </DropdownMenu.Item>
+                    </DropdownMenu.Content>
+                  </DropdownMenu.Portal>
+                </DropdownMenu.Root>
               </div>
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -1410,6 +1431,7 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
                         pending={pending}
                         saveFailure={pending ? saveFailures[item.noteId] : undefined}
                         onOpen={() => openVersion(item)}
+                        onOpenUploads={() => setUploadRecordsTarget({ noteId: item.noteId, noteTitle: item.title })}
                         onManage={(x, y, trigger) => setObjectMenu({ kind: 'note', note: item, x, y, trigger })}
                         onToggleStatus={() => setExpandedStatus((current) =>
                           current.includes(item.noteId)
@@ -1604,6 +1626,15 @@ function Workspace({ ownerId, role, serverBinding }: { ownerId: string; role?: s
       menuRef={objectMenuRef}
       onClose={closeObjectMenu}
       onSelect={selectObjectMenu}
+    />}
+    {uploadRecordsTarget && <UploadRecordsDialog
+      key={`${ownerId}/${serverBinding}/${uploadRecordsTarget.noteId ?? 'account'}`}
+      target={uploadRecordsTarget}
+      ownerId={ownerId}
+      serverBinding={serverBinding}
+      api={requestApi}
+      onClose={() => setUploadRecordsTarget(null)}
+      onShowAll={() => setUploadRecordsTarget({ noteId: null, noteTitle: '' })}
     />}
     <Dialog open={directoryDialog !== null} onOpenChange={(open) => { if (!open) closeDirectoryDialog() }}>
       <DialogContent className="max-w-[460px]" onCloseAutoFocus={(event) => {
