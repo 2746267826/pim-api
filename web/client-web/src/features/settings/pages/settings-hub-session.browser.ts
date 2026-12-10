@@ -624,7 +624,6 @@ export async function checkKeyboardRetryAfterTransientConfirmationFailure(peer: 
   expect(await retriedMe.request().headerValue('authorization') === authorization).toBe(true)
   await readSettingsActor(retriedMe, actor, authorization)
   await dialog.waitFor({ state: 'hidden' })
-  await closeDrawer.click()
   await input.waitFor()
 
   const after = await input.inputValue()
