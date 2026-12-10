@@ -159,6 +159,15 @@ def restrictions(row):
     if changes and (row["repo"] != "pim-api" or row["owner"] != "api-web" or "contract" not in row["domains"]):
         reasons.append("权威契约需要 API/Web 单写并占契约域")
     if row["repo"] == "pim-api":
+        if any(overlaps(path, "src") or overlaps(path, "tests/Pim.UnitTests") for path in row["writes"]) and "api" not in row["domains"]:
+            reasons.append("后端实现/专测须占 API 域")
+        if any(overlaps(path, "web/client-web") and not path.startswith("web/client-web/src/api/generated/")
+               for path in row["writes"]) and "web" not in row["domains"]:
+            reasons.append("Web 产品写位须占 Web 域")
+        for module in changes:
+            prefix = "contract/" if module in ("shared", "fallback") else "contract/modules/"
+            if prefix + module + ".json" not in row["writes"]:
+                reasons.append(f"{module} 契约变更缺对应的权威文件写位")
         for path in row["writes"]:
             if overlaps(path.casefold(), "contract"):
                 match = re.fullmatch(r"contract/(?:modules/([a-z0-9-]+)|(shared|fallback))\.json", path)
@@ -183,7 +192,7 @@ def validate_snapshot(snapshot):
         require(module in MODULES | {"shared", "fallback"} and isinstance(versions, dict), "无效的契约登记")
         for ref, record in versions.items():
             require(named(ref) and isinstance(record, dict) and nonempty(record.get("evidence"))
-                    and (record.get("state") == "pending" or record.get("state") == "merged"
+                    and (record.get("state") == "pending" or record.get("state") in ("merged", "legacy-occupied")
                          and HEX.fullmatch(ref)), f"无效的契约事实 {module}@{ref}")
     approvals = snapshot.get("authorizations", {})
     require(isinstance(approvals, dict) and all(isinstance(entries, dict) for entries in approvals.values()),
@@ -194,10 +203,25 @@ def validate_snapshot(snapshot):
 
 def facts(row, snapshot):
     missing, blocked = [], restrictions(row)
+    if "_catalog" in snapshot:
+        original = snapshot["_catalog"]["records"].get(row["number"])
+        if not original:
+            blocked.append("原编号不在已核对的工单总表")
+        elif row["number"] in snapshot.get("not_queued", {}):
+            blocked.append("本轮已有不入队裁定：" + snapshot["not_queued"][row["number"]])
+        elif original["assignment"] == "不排期" or original["assignment"].startswith("随 "):
+            blocked.append(f"{original['evidence']} 当前裁定：{original['assignment']}，不单独启动")
+        elif not original["orders"]:
+            missing.append(f"{original['evidence']} 缺原工单号")
+        elif (row["owner"] not in original["owners"] or row["order"] not in original["orders"]
+              or row["module"] != original["module"]):
+            blocked.append(f"{original['evidence']} 原岗、原工单或主模块与总表不符")
     for module, ref in row["reads"].items():
         proof = snapshot["contracts"].get(module, {}).get(ref)
         if proof is None:
             missing.append(f"缺 {module}@{ref} 合入状态证据")
+        elif proof["state"] == "legacy-occupied":
+            blocked.append(f"{module}@{ref} 仅用于登记旧聚合 PR 占位，不能据此另启新单：{proof['evidence']}")
         elif proof["state"] != "merged":
             blocked.append(f"{module}@{ref} 尚未合入：{proof['evidence']}")
     for module, intent in row.get("changes", {}).items():
@@ -263,7 +287,7 @@ def conflict(row, other):
     return list(dict.fromkeys(reasons))
 
 
-def blockers(row, occupied):
+def blockers(row, occupied, incumbent=None):
     reasons = []
     for other in occupied:
         hits = conflict(row, other)
@@ -271,6 +295,8 @@ def blockers(row, occupied):
             reasons.append(f"{other['key']} ({other['owner']}; {other['evidence']})：" + "、".join(hits))
     for domain in row["domains"]:
         owners = {number: other for other in occupied if domain in other["domains"] for number in numbers(other)}
+        if incumbent is not None and domain in incumbent["domains"]:
+            owners.update({number: incumbent for number in numbers(incumbent)})
         added = numbers(row) - owners.keys()
         if added and len(owners) + len(added) > CAPACITY:
             where = ", ".join(f"{number}:{other['key']} ({other['evidence']})" for number, other in owners.items())
@@ -354,19 +380,23 @@ def plan(snapshot, occupied=None, repos=None):
     keys = Counter(row["key"] for row in rows if isinstance(row, dict) and named(row.get("key")))
     effective = known.copy()
     decisions = []
-    for row in rows:
+    for rank, row in enumerate(rows, 1):
         errors = declaration(row)
         key = row.get("key") if isinstance(row, dict) else None
-        decision = {"key": key, "evidence": row.get("evidence") if isinstance(row, dict) else None}
+        decision = {"key": key, "rank": rank, "evidence": row.get("evidence") if isinstance(row, dict) else None}
         decisions.append(decision)
+        if isinstance(row, dict):
+            decision["claim"] = {field: row[field] for field in ("number", "order", "owner", "repo", "module", "domains", "writes", "resources")
+                                 if field in row}
+            if isinstance(row.get("reads"), dict):
+                decision["contracts"] = {mod: {"ref": ref, **snapshot["contracts"].get(mod, {}).get(ref, {})}
+                                         for mod, ref in row["reads"].items() if named(ref)}
         if named(key) and keys[key] > 1:
             errors.append("候选 key 重复")
         if errors:
             decision.update(status="missing", reasons=errors)
             continue
         missing, denied = facts(row, snapshot)
-        decision["contracts"] = {mod: {"ref": ref, **snapshot["contracts"].get(mod, {}).get(ref, {})}
-                                 for mod, ref in row["reads"].items()}
         mine = [other for other in effective if other["key"] == key or
                 (row["repo"] == other["repo"] and row["number"] in numbers(other))]
         if len(mine) == 1 and identity(row) == identity(mine[0]):
@@ -374,7 +404,7 @@ def plan(snapshot, occupied=None, repos=None):
             try:
                 expanded = enlarge(incumbent, row)
                 missing, denied = facts(expanded, snapshot)
-                denied += blockers(expanded, [other for other in effective if other is not incumbent])
+                denied += blockers(expanded, [other for other in effective if other is not incumbent], incumbent)
             except ValueError as exc:
                 denied.append(str(exc))
             decision["incumbent"] = incumbent["key"]
@@ -389,6 +419,8 @@ def plan(snapshot, occupied=None, repos=None):
                 missing += launch_errors(row, repos)
             if mine:
                 denied.extend(f"已有 {other['key']} ({other['owner']}; {other['evidence']})，不得另起" for other in mine)
+            if denied:
+                denied.extend(blockers(row, effective))
         if missing or denied:
             decision.update(status="missing" if missing else "blocked", reasons=missing + denied)
     eligible = []
@@ -405,7 +437,9 @@ def plan(snapshot, occupied=None, repos=None):
     for decision, row in zip(decisions, rows):
         if "status" not in decision:
             if row["key"] in selected:
-                decision.update(status="selected", reasons=["在已声明候选中按最大组、队列优先序入选"])
+                seats = ", ".join(row["domains"])
+                decision.update(status="selected", reasons=[f"{seats} 有名额，已核写位互不重叠；"
+                                                            f"在可并发的最大 {len(winners)} 项组内按顺位 {decision['rank']} 入选"])
             else:
                 decision.update(status="deferred", reasons=blockers(row, effective + winners))
     duplicates = [
@@ -417,7 +451,8 @@ def plan(snapshot, occupied=None, repos=None):
                for domain in DOMAINS}
     return {"as_of": snapshot["as_of"], "evidence": snapshot["evidence"],
             "queue_complete": snapshot["queue_complete"], "inventory_complete": snapshot["inventory_complete"],
-            "global_verifiable": bool(snapshot["queue_complete"] and snapshot["inventory_complete"]
+            "global_verifiable": bool(repos is not None and "_catalog" in snapshot
+                                      and snapshot["queue_complete"] and snapshot["inventory_complete"]
                                       and not counts["missing"] and not bad_inventory),
             "candidates": len(rows), "occupied": len(inventory), "counts": dict(counts),
             "known_domain_occupancy": {domain: {"numbers": items, "remaining": max(0, CAPACITY - len(items))}

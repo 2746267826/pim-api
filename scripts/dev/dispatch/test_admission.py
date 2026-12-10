@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import admit
+import catalog
 import policy
 import store
 
@@ -24,7 +25,7 @@ PIN = "a" * 40
 
 def row(number, module, writes, domain="web", **overrides):
     repo = policy.DOMAINS[domain]
-    return {"key": number + "-" + domain, "number": number, "order": "order-" + number,
+    return {"key": number + "-" + domain, "number": number, "order": "WO-" + number,
             "owner": {"pim-api": "api-web", "pim-android": "android", "pim-windows": "windows"}[repo],
             "repo": repo, "module": module, "domains": [domain], "reads": {"shared": PIN},
             "writes": writes, "pr_slot": False, "evidence": "sample declaration:" + number,
@@ -44,6 +45,27 @@ def occupied(entry, prs=None, dispatch=None):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_open_pr_diff_needs_both_names_of_a_rename(self):
+        row_data = row("X01", "files", ["new"])
+        pr = {"state": "OPEN", "headRefOid": PIN, "changedFiles": 1, "labels": []}
+        files = [{"path": "new/item", "previous": "old/item"}]
+        config = {"repos": {"pim-api": {"github": "example/pim-api"}}}
+        with patch.object(admit, "invoke", side_effect=[pr, files, {"headRefOid": PIN}]):
+            with self.assertRaisesRegex(ValueError, "old/item"):
+                admit.verify_open_pr(config, row_data, "pim-api#1", PIN)
+        row_data["writes"].append("old")
+        with patch.object(admit, "invoke", side_effect=[pr, files, {"headRefOid": PIN}]):
+            verified = admit.verify_open_pr(config, row_data, "pim-api#1", PIN)
+        self.assertEqual(verified["files"], [{"path": "new/item"}, {"path": "old/item"}])
+
+    def test_newly_discovered_overcapacity_does_not_charge_an_existing_repair_twice(self):
+        existing = [row("X01", "files", ["a"]), row("X02", "ai", ["b"]), row("X03", "calendar", ["c"])]
+        held = [occupied(entry, [f"pim-api#{index}"]) for index, entry in enumerate(existing, 1)]
+        extra = row("X04", "workspace", ["d"])
+        decision = policy.plan(snapshot([existing[0], extra], held))
+        self.assertEqual(decision["counts"], {"reuse": 1, "blocked": 1})
+        self.assertEqual(decision["known_domain_occupancy"]["web"]["remaining"], 0)
+
     def test_joint_open_pr_consumes_two_original_numbers_only_one_write_position(self):
         active = occupied(row("X08", "files", ["workbench"], "windows"), ["pim-windows#7"])
         active["also_numbers"] = ["X09"]
@@ -159,6 +181,7 @@ class TransactionTests(unittest.TestCase):
         target.start()
         self.addCleanup(target.stop)
         self.config = {"scope": "pim", "orca": sys.executable, "max_age_seconds": 300,
+                       "approved_csv": str(Path(self.home.name) / "orders.csv"),
                        "roles": {role: [role] for role in policy.ROLES},
                        "repos": {repo: {"id": repo, "github": "example/" + repo} for repo in policy.DOMAINS.values()}}
         store.init(self.config)
@@ -289,6 +312,21 @@ class TransactionTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_catalog_refuses_unaccounted_numbers_and_non_owner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "orders.csv"
+            path.write_text("编号,所属模块,负责人,材料包位置,状态\nX01,mcp,API 与 Web 负责人,索引；WO-X01,QUEUED\n"
+                            "X02,pc,Windows 负责人,索引；不排期,QUEUED\n", encoding="utf-8")
+            template = catalog.draft(path)
+            self.assertEqual(list(template["not_queued"]), ["X02"])
+            self.assertNotIn("writes", template["candidates"][0])
+            data = snapshot([row("X01", "mcp", ["mcp"], "windows")])
+            with self.assertRaisesRegex(ValueError, "X02"):
+                catalog.bind(data, path)
+            data["not_queued"] = template["not_queued"]
+            catalog.bind(data, path)
+            self.assertEqual(policy.plan(data)["counts"], {"blocked": 1})
+
     def test_bound_worker_list_cannot_hide_another_runs_structured_worker(self):
         def receipt(config, verb, *args):
             if verb == "run-list":
@@ -322,9 +360,11 @@ class CliTests(unittest.TestCase):
                     tool.chmod(0o700)
                 orca = home / ("fixture-orca.cmd" if os.name == "nt" else "fixture-orca")
                 config = {"scope": "pim", "orca": str(orca), "max_age_seconds": 300, "root": str(root), "pin": pin,
+                          "approved_csv": str(home / "orders.csv"),
                           "roles": {role: [role] for role in policy.ROLES},
                           "repos": {repo: {"id": repo, "github": "example/" + repo} for repo in policy.DOMAINS.values()}}
                 config_file = home / "fixture.json"
+                (home / "orders.csv").write_text("编号,所属模块,负责人,材料包位置,状态\nX01,mcp,API 与 Web 负责人,索引；WO-X01,QUEUED\n", encoding="utf-8")
                 config_file.write_text(json.dumps(config))
                 env = {**os.environ, "HOME": directory, "USERPROFILE": directory, "PIM_FIXTURE_HOME": directory,
                        "ORCA_TERMINAL_HANDLE": "", "PATH": directory + os.pathsep + os.environ["PATH"]}

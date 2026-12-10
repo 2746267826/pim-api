@@ -23,6 +23,8 @@ def database():
 
 def validate_config(config):
     require(isinstance(config, dict) and config.get("scope") == "pim", "配置仅支持 PIM")
+    require(nonempty(config.get("approved_csv")) and Path(config["approved_csv"]).is_absolute(),
+            "请配置本机权威原始工单总表的绝对路径 approved_csv")
     roles = config.get("roles")
     require(isinstance(roles, dict) and set(roles) == ROLES and all(strings(ids, True) for ids in roles.values()),
             "请登记五岗的本机会话身份")
@@ -211,7 +213,7 @@ def candidate(snapshot, key):
 def expanded(row, proposed, snapshot, others):
     merged = enlarge(row, proposed)
     missing, blocked = facts(merged, snapshot)
-    reasons = missing + blocked + blockers(merged, others)
+    reasons = missing + blocked + blockers(merged, others, row)
     require(not reasons, "；".join(reasons))
     return merged
 

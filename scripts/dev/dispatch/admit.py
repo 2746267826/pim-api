@@ -12,6 +12,7 @@ from itertools import chain
 from pathlib import Path
 
 import store
+import catalog
 from policy import HEX, declaration, instant, nonempty, plan, require, validate_snapshot
 
 
@@ -114,11 +115,38 @@ def observe(config):
     return {"open_prs": prs, "sessions": agents(config), "workers": workers(config)}
 
 
-def verify_sync(config, row):
+def verify_open_pr(config, row, ref, expected):
+    repo, number = ref.split("#")
+    source = config["repos"][repo]["github"]
+    view = ["gh", "pr", "view", number, "--repo", source, "--json"]
+    pr = invoke([*view, "state,headRefOid,headRefName,isCrossRepository,changedFiles,labels"])
+    count = pr.get("changedFiles")
+    require(pr.get("state") == "OPEN" and pr.get("headRefOid") == expected
+            and all(label["name"] != "SUSPENDED" for label in pr["labels"])
+            and type(count) is int and 0 < count <= 3000, f"{ref} 已变化或无法核对完整 diff")
+    paths, filenames = set(), set()
+    for page in range((count + 99) // 100):
+        files = invoke(["gh", "api", f"repos/{source}/pulls/{number}/files?per_page=100&page={page + 1}",
+                        "--jq", "[.[] | {path:.filename, previous:.previous_filename}]"])
+        require(isinstance(files, list), f"{ref} 文件清单不可用")
+        for item in files:
+            filenames.add(item["path"])
+            paths.add(item["path"])
+            if item.get("previous"):
+                paths.add(item["previous"])
+    require(len(filenames) == count and invoke([*view, "headRefOid"]).get("headRefOid") == expected,
+            f"{ref} 核对期间 head 或文件数变化")
+    uncovered = sorted(path for path in paths if not any(path == claim or path.startswith(claim + "/") for claim in row["writes"]))
+    require(not uncovered, f"{ref} 实际写位漏报：{uncovered}")
+    return {**pr, "files": [{"path": path} for path in sorted(paths)]}
+
+
+def verify_sync(config, row, pr=None):
     ref = row["reads"].get(row["module"])
     require(isinstance(ref, str) and HEX.fullmatch(ref), "同步 PR 须声明所消费模块的完整已合入 SHA")
-    pr = invoke(["gh", "pr", "view", row["prs"][0].split("#")[1], "--repo", config["repos"][row["repo"]]["github"],
-                 "--json", "headRefName,isCrossRepository,state,files,changedFiles,labels"])
+    if pr is None:
+        pr = invoke(["gh", "pr", "view", row["prs"][0].split("#")[1], "--repo", config["repos"][row["repo"]]["github"],
+                     "--json", "headRefName,isCrossRepository,state,files,changedFiles,labels"])
     paths = {entry["path"] for entry in pr.get("files", [])}
     require(pr.get("state") == "OPEN" and pr.get("isCrossRepository") is False
             and pr.get("headRefName") == "contract-sync-linux/modules-" + ref[:12]
@@ -136,16 +164,23 @@ def verify_sync(config, row):
 def verified_inputs(config, snapshot):
     validate_snapshot(snapshot)
     store.fresh(snapshot, config)
+    catalog.bind(snapshot, config["approved_csv"])
     actual = verify_target(config)
     seen = observe(config)
     claimed_prs, sessions, dispatches = set(), set(), set()
     for row in snapshot["occupied"]:
         errors = declaration(row, occupied=True)
         require(not errors, f"在飞项缺声明：{errors}")
-        if row.get("kind") == "contract-sync":
-            verify_sync(config, row)
-            require(snapshot["contracts"].get(row["module"], {}).get(row["reads"][row["module"]], {}).get("state") == "merged",
-                    "同步 PR 的源契约必须登记为已合入")
+        for module, pin in row["reads"].items():
+            state = snapshot["contracts"].get(module, {}).get(pin, {}).get("state")
+            allowed = ("merged",) if row.get("kind") == "contract-sync" or not row["prs"] else ("merged", "legacy-occupied")
+            require(state in allowed, f"{row['key']} 缺可信的在飞读取版本 {module}@{pin}")
+        for ref in row["prs"]:
+            require(ref not in claimed_prs and ref in seen["open_prs"] and not seen["open_prs"][ref]["suspended"],
+                    f"{ref} 重复映射或不在活动 PR 清单，联合编号须在同一行")
+            details = verify_open_pr(config, row, ref, seen["open_prs"][ref]["head"])
+            if row.get("kind") == "contract-sync":
+                verify_sync(config, row, details)
         claimed_prs.update(row["prs"])
         if row.get("dispatch"):
             dispatches.add(row["dispatch"])
@@ -161,8 +196,6 @@ def verified_inputs(config, snapshot):
     for dispatch in seen["workers"].keys() - dispatches:
         require(nonempty(snapshot.get("excluded_dispatches", {}).get(dispatch)),
                 f"{dispatch} 缺在飞映射或只读/范围外/明确结束依据")
-    for ref in claimed_prs:
-        require(ref in seen["open_prs"] and not seen["open_prs"][ref]["suspended"], f"{ref} 已不在活动 PR 清单")
     for ref, details in seen["open_prs"].items():
         if not details["suspended"] and ref not in claimed_prs:
             require(nonempty(snapshot.get("out_of_scope_prs", {}).get(ref)), f"{ref} 缺原编号映射或范围外裁决")
@@ -176,9 +209,11 @@ def verified_inputs(config, snapshot):
     require(HEX.fullmatch(head), "无法核实当前远端 master")
     for module, versions in snapshot["contracts"].items():
         for ref, record in versions.items():
-            if record["state"] != "merged":
+            if record["state"] == "pending":
                 continue
             path = ("contract/" if module in ("shared", "fallback") else "contract/modules/") + module + ".json"
+            if record["state"] == "legacy-occupied":
+                path = "contract/openapi.json"
             for args in (["merge-base", "--is-ancestor", ref, head], ["cat-file", "-e", ref + ":" + path]):
                 require(subprocess.run(["git", "-C", root, *args], capture_output=True, timeout=15).returncode == 0,
                         f"{module}@{ref} 未证明来自已合入的 master；先 fetch 并核对该模块")
@@ -304,6 +339,8 @@ def release(args):
         config, role, snapshot, row, state, _ = store.incumbent(conn, args.key, args.revision)
     require(state != "pending" and all(entry["key"] != args.key for entry in snapshot["occupied"]),
             "仍在在飞表或启动未确认；不释放")
+    require(not any(isinstance(entry, dict) and entry.get("key") == args.key for entry in snapshot["candidates"]),
+            "请先由 Home 从本轮新启动队列撤下已办结的 key，再释放")
     proof = {"inventory": snapshot["evidence"], "prs": {}}
     if row.get("session") and not row.get("dispatch"):
         require(any(entry["session"] == row["session"] and entry["state"] == "done"
@@ -333,11 +370,14 @@ def release(args):
 
 def run(args):
     verb = args.command
+    if verb == "draft":
+        return catalog.draft(args.file)
     if verb == "replay":
         return plan(read(args.file))
     if verb == "init":
         config = read(args.file)
         store.validate_config(config)
+        catalog.read_catalog(config["approved_csv"])
         verify_target(config)
         return store.init(config)
     if verb == "launch":
@@ -377,14 +417,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (
-        ("replay", "只读离线快照（明确与实时台账隔离）"), ("init", "一次性配置同机共享台账"),
+        ("draft", "从原始总表起草声明，绝不推测拟写路径"), ("replay", "只读离线快照（与实时台账隔离）"),
+        ("init", "一次性配置同机共享台账"),
         ("observe", "只读三仓开放 PR 和本机相关会话"), ("publish", "Home 提交已核对的完整快照"), ("queue", "只读排队，不占位"),
         ("reserve", "单事务预留整组，不启动"), ("launch", "原负责人凭预留启动或原位续派"),
         ("expand", "原工位扩写/开 PR 前重查并占位"), ("recover", "以宿主回执恢复票据，绝不发单"),
         ("release", "核验新鲜全量对账、worker 与 open PR 后解除占位"), ("status", "读回工位与未决票据")
     ):
         sub = commands.add_parser(name, help=help_text)
-        if name in ("init", "replay", "publish"):
+        if name in ("init", "draft", "replay", "publish"):
             sub.add_argument("file")
         if name in ("expand", "launch", "release"):
             sub.add_argument("key")

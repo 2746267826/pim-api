@@ -18,7 +18,7 @@ Home 从已批准总表及原岗材料生成一次带时区的快照；`candidat
 | `changes` | 仅契约变更填：逐模块 `{"by":"授权人","id":"授权号","scope":"授权范围原文","evidence":"事前回执"}`；快照 `authorizations[module][id]` 须独立列 number、order、by、scope、evidence。不跨越业务 PR 等契约手动合入的边界。共享定义由 API/Web 单写。 |
 | `evidence` | 本机可复查的声明、裁决或回执位置；不是启动许可本身。 |
 
-`contracts[module][ref]` 记录 `state: merged|pending` 和 evidence。在线 publish 用 GitHub 上实际的 API master、Git 祖先关系和该提交的模块文件核对每一个 merged pin。缺项保留在分母；只要候选缺声明或当前占用不完整，不能由局部决策推出全局零漏派。
+`contracts[module][ref]` 记录 `state: merged|pending` 和 evidence。在线 publish 用 GitHub 上实际的 API master、Git 祖先关系和该提交的模块文件核对每一个 merged pin。模块拆分前的老 PR 可用 `legacy-occupied` 指向已合入的聚合契约提交：仅登记旧占用，不准据此另开业务。已有 PR 的最新 head、完整文件数与实际变更（含重命名前路径）必须落在已声明写位内。缺项保留在分母；只要候选缺声明或当前占用不完整，不能由局部决策推出全局零漏派。
 
 `occupied` 单独列出**所有**实际写位（活动 worker **或**未挂起的 open PR）。声明字段同上，并附 `prs: ["pim-api#123"]` 或空数组、已知 `dispatch`、宿主完整 `worktree` 和 `session`。直接启动的会话可没有 dispatch。多域按原编号去重；同一个 worker 与其 PR 必须登记在同一行。只读复审不占业务写位，PR 本身仍可能占。不要把退出、沉默、无人回应、三天未更新当作关闭/挂起凭据。
 
@@ -34,10 +34,13 @@ Home 从已批准总表及原岗材料生成一次带时区的快照；`candidat
 ```json
 {
   "scope":"pim", "orca":"/absolute/path/to/orca", "max_age_seconds":300,
+  "approved_csv":"/absolute/path/to/approved-orders.csv",
   "roles":{"home":["HOME-SESSION"],"api-web":["API-SESSION"],"android":["ANDROID-SESSION"],"windows":["WINDOWS-SESSION"],"qa":["QA-SESSION"]},
   "repos":{"pim-api":{"id":"API-ID","github":"OWNER/pim-api"},"pim-android":{"id":"ANDROID-ID","github":"OWNER/pim-android"},"pim-windows":{"id":"WINDOWS-ID","github":"OWNER/pim-windows"}}
 }
 ```
+
+先用 `admit.py draft /absolute/path/to/approved-orders.csv` 产生仅供补全的队列草案。草案不推测拟写资源，不把 CSV 行序当作派工优先级，也不把代码关 PASS 自动当作所有验收完成。保留全部编号的去向，已完结、随主单、主人不排期等可用 `not_queued[编号]="裁定与回执"` 登记。在线 publish 重新读取配置中的权威表，核对原编号、原工单、原岗、主模块以及全表分母；声明缺失的仍单列。离线 replay 不自证全局完整。
 
 3. `admit.py observe` 只读列出三仓 open PR、本机相关会话及各 Run 中未证实释放的受管 worker（翻完所有分页）。Home 与原岗把清单同总表、在飞表、已接修者、现行授权核对；`out_of_scope_prs[仓#号]`、`excluded_sessions[会话ID]`、`excluded_dispatches[派工ID]` 仅可填写已确认范围外、只读或已结束的**具名依据**。不要用它们略过未知占用。补齐快照，标 `scope:pim`、`as_of`、`evidence`；仅在确实全量时置两个 complete 为 true。必要时先在已绑定 API 仓 fetch master（不 checkout/rebase）。用 `admit.py status` 取 revision；`admit.py publish snapshot.json --revision 0` 首次发布。后续用实际 revision。失败先补源数据，不要清空库重试。
 4. **下一张已授权新单**：只列其实际可写范围及已发布依赖，既有已接修任务记 occupied，不再启动。新工位声明 `"launch":{"kind":"new","agent":"<agent>","name":"<name>","brief":"原工单全文"}`；已有 worktree 用 `kind:existing`、agent、worktree（完整 `repoId::/path`）、brief；已结束 dispatch 的修单用 `kind:followup`、dispatch、brief。无路由也能排队，不能启动。既有人员正在接修时维持该工位，不重复投递。
@@ -57,9 +60,9 @@ Home 从已批准总表及原岗材料生成一次带时区的快照；`candidat
 |---|---|---|
 | 新 worktree、已有 worktree | reserve → 原岗 launch → worker-start；绑定本地 PIM 仓。已有树拒绝主干/归档及仍在使用的工位。 | GUI 新建、原生 CLI、直接 agent launch 不会访问本库。 |
 | 原岗返修、结构化会话 | 先核旧 dispatch 确已结束，再 send 至原 dispatch；新 Task 以 followUpOf 和票据核验。活动工位只复用。 | 直接 send/结构化启动、恢复与已运行会话自行扩写不受脚本强制。 |
-| 自动化 | 自动化**显式调用本入口**，按原岗身份且声明齐全，才有同样的原子检查。 | 原生定时启动/人工粘贴提示不是 admission；本工具不安装外部插件。 |
+| 自动化 | 自动化**显式调用本入口**，按原岗身份且声明齐全，才有同样的原子检查。 | 宿主的 `--precheck` 仅在定时运行前检查退出码；Run now / `automations run` 明确绕过它。不能用始终能成功输出计划的 queue 作准入退出码。 |
 
-Orca 1.4.291 的该运行时不提供 plugin service。文档中的 agent.launch.before 只拦终端 agent CLI 启动，不拦恢复；不是结构化/返修的共同闸口。这里没有替换 Orca、加全局 shell 包装器或改变权限。要实现真正强制，需要宿主在**已解析本地 PIM 仓/角色之后、创建 worktree/Task/worker 或投递 prompt 之前**调用同一 admission 服务；将 UI、已有树、automation、structured start 和已结束 dispatch 的 follow-up 都接入，透传唯一票据、幂等请求和最终回执。对活动工位的 scope 变更还需接入扩写授权，文件系统本身不被此 CLI 拦截。未接通前只声称团队入口内强制。
+Orca 1.4.291 的该运行时不提供 plugin service。文档中的 agent.launch.before 只拦终端 agent CLI 启动，不拦恢复；不是结构化/返修的共同闸口。原生 gate-create 必须指定已有 Task，并非对所有新 Task 生效。这里没有替换 Orca、加全局 shell 包装器或改变权限。要实现真正强制，需要宿主在**已解析本地 PIM 仓/角色之后、创建 worktree/Task/worker 或投递 prompt 之前**调用同一 admission 服务；将 UI、已有树、automation、structured start 和已结束 dispatch 的 follow-up 都接入，透传唯一票据、幂等请求和最终回执。对活动工位的 scope 变更还需接入扩写授权，文件系统本身不被此 CLI 拦截。未接通前只声称团队入口内强制。
 
 ## 验证
 
