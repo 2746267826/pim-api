@@ -283,9 +283,16 @@ class TransactionTests(unittest.TestCase):
         new = copy.deepcopy(original)
         new["dispatch"].update(taskId="task_next", dispatchedAt="now", followUpOf="ctx_old")
         new["projection"].update(evidence={"durable": True}, stage={"detail": "input_accepted"})
+        misplaced = copy.deepcopy(new)
+        misplaced["projection"]["workspace"]["id"] = "pim-api::/another-tree"
         args.request = "followup"
-        with patch.object(admit, "show", side_effect=[original, new]), patch.object(admit, "orca", side_effect=transport):
-            self.assertEqual(admit.execute_launch(args)["receipt"]["dispatch"], "ctx_next")
+        with patch.object(admit, "show", side_effect=[original, misplaced, misplaced, new]), patch.object(admit, "orca", side_effect=transport):
+            pending = admit.execute_launch(args)
+            self.assertEqual(pending["state"], "pending")
+            recovery = Namespace(ticket=pending["ticket"], dispatch="ctx_next")
+            with self.assertRaisesRegex(ValueError, "不在原工位"):
+                admit.recover(recovery)
+            self.assertEqual(admit.recover(recovery)["receipt"]["dispatch"], "ctx_next")
             self.assertEqual(admit.execute_launch(args)["state"], "confirmed")
         self.assertEqual(len(sent), 1)
 

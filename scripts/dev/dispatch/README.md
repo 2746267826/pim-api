@@ -59,7 +59,7 @@ Home 从已批准总表及原岗材料生成一次带时区的快照；`candidat
 | 五岗路径 | 经过此入口 | 绕开此入口的实际边界 |
 |---|---|---|
 | 新 worktree、已有 worktree | reserve → 原岗 launch → worker-start；绑定本地 PIM 仓。已有树拒绝主干/归档及仍在使用的工位。 | GUI 新建、原生 CLI、直接 agent launch 不会访问本库。 |
-| 原岗返修、结构化会话 | 先核旧 dispatch 确已结束，再 send 至原 dispatch；新 Task 以 followUpOf 和票据核验。活动工位只复用。 | 直接 send/结构化启动、恢复与已运行会话自行扩写不受脚本强制。 |
+| 原岗返修、结构化会话 | 先核旧 dispatch 确已结束，再 send 至原 dispatch；新 Task 须同时匹配 followUpOf、原 worktree 和票据，同仓异树不予确认。活动工位只复用。 | 直接 send/结构化启动、恢复与已运行会话自行扩写不受脚本强制。 |
 | 自动化 | 自动化**显式调用本入口**，按原岗身份且声明齐全，才有同样的原子检查。 | 宿主的 `--precheck` 仅在定时运行前检查退出码；Run now / `automations run` 明确绕过它。不能用始终能成功输出计划的 queue 作准入退出码。 |
 
 Orca 1.4.291 的该运行时不提供 plugin service。文档中的 agent.launch.before 只拦终端 agent CLI 启动，不拦恢复；不是结构化/返修的共同闸口。原生 gate-create 必须指定已有 Task，并非对所有新 Task 生效。这里没有替换 Orca、加全局 shell 包装器或改变权限。要实现真正强制，需要宿主在**已解析本地 PIM 仓/角色之后、创建 worktree/Task/worker 或投递 prompt 之前**调用同一 admission 服务；将 UI、已有树、automation、structured start 和已结束 dispatch 的 follow-up 都接入，透传唯一票据、幂等请求和最终回执。对活动工位的 scope 变更还需接入扩写授权，文件系统本身不被此 CLI 拦截。未接通前只声称团队入口内强制。

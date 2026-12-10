@@ -241,6 +241,7 @@ def validate_worker(config, row, ticket, dispatch):
         require(projection["workspace"]["id"] == route["worktree"], "不是指定的既有工位")
     if route["kind"] == "followup":
         require(record["followUpOf"] == route["dispatch"], "不是原 dispatch 的续派")
+        require(projection["workspace"]["id"] == row.get("worktree"), "续派回执不在原工位；占位保留")
     brief = orca(config, "brief", "--dispatch", dispatch)
     proof = brief.get("result", {})
     require(brief.get("ok") is True and proof.get("dispatchId") == dispatch
