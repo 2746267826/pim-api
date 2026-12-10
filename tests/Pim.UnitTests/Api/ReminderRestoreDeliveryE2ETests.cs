@@ -128,9 +128,11 @@ public sealed partial class ReminderRestoreE2ETests
 
         // The published snooze route still accepts a past time. That edit and a stale
         // restore request must preserve the missed flag on a Snoozed row.
-        AssertReminder(await SnoozeAsync(relogged, id, original), id, original, "Snoozed", true);
+        var adjustedPast = original.AddMinutes(15);
+        AssertReminder(await SnoozeAsync(relogged, id, adjustedPast), id, adjustedPast, "Snoozed", true);
+        AssertReminder(await FindAsync(otherLogin, id), id, adjustedPast, "Snoozed", true);
         AssertReminder(await DataAsync(await otherLogin.PostAsync($"{Route}/{id}/restore", null)),
-            id, original, "Snoozed", true);
+            id, adjustedPast, "Snoozed", true);
         var newDue = WholeSecond(clock.GetUtcNow()).AddMinutes(1);
         AssertReminder(await SnoozeAsync(relogged, id, newDue), id, newDue, "Snoozed", false);
         AssertReminder(await FindAsync(otherLogin, id), id, newDue, "Snoozed", false);
