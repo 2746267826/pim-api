@@ -280,6 +280,8 @@ describe.skipIf(!runSettingsAcceptance())('N03 双服设置验收', () => {
         email: 'n03-member-b@example.invalid', password: memberPassword, role: 'user' }),
     })
     expect(secondMember.status).toBe(201)
+    record('admin-fixture', { server: servers.secondary.origin, owner: secondarySession.user.id,
+      status: secondMember.status, sample: secondaryMemberName, sampleId: (await secondMember.json()).data.id })
 
     browser = await chromium.launch({ executablePath: existsSync(chromium.executablePath()) ? chromium.executablePath() : '/usr/bin/google-chrome' })
   }, 20 * 60_000)
@@ -483,21 +485,27 @@ describe.skipIf(!runSettingsAcceptance())('N03 双服设置验收', () => {
       const peer = await context.newPage()
       await peer.goto(servers.primary.origin + '/settings')
       const peerDocument = await peer.evaluate(() => performance.timeOrigin)
+      await peer.getByRole('heading', { name: '设置', exact: true, level: 1 }).waitFor()
       const openUsers = () => card(peer, '组织', '用户管理').click()
       const held = await holdAdminUsers(peer, primary, browserSessions.get(writer)!, memberName, openUsers)
-      await home(peer)
 
       const meGate = await holdGet(peer, servers.secondary.origin, '/api/v1/auth/me')
-      const confirm = peer.waitForResponse(r => r.url() === servers.secondary.origin + '/api/v1/auth/me' && r.status() === 200)
+      const confirm = peer.waitForResponse(r => r.url() === servers.secondary.origin + '/api/v1/auth/me' &&
+        r.request().method() === 'GET' && r.status() === 200)
       await selectServer(writer, servers.secondary.origin)
       const secondary = await signIn(writer, adminName, adminPassword, 'admin')
       const me = await confirm
-      expect(secondary.id).not.toBe(primary.id)
       const authorization = browserSessions.get(writer)!
+      expect(secondary.id).not.toBe(primary.id)
       await readSettingsActor(me, secondary, authorization)
       await meGate.wait()
-      await meGate.release()
-      await checkAdminUsersAfterSwitch(peer, secondary, authorization, held, secondaryMemberName, openUsers)
+      await peer.getByRole('heading', { name: '登录 PIM', exact: true }).waitFor()
+      const pending = { url: new URL(peer.url()).pathname,
+        oldMember: await peer.getByText(memberName, { exact: true }).count(),
+        oldRoute: await peer.getByRole('heading', { name: '用户管理', exact: true }).count() }
+      expect(pending).toEqual({ url: '/login', oldMember: 0, oldRoute: 0 })
+      record('admin-pending-identity', { server: secondary.server, owner: secondary.id, confirmed: true, ...pending })
+      await checkAdminUsersAfterSwitch(peer, secondary, authorization, held, secondaryMemberName, meGate.release)
       expect(await peer.evaluate(() => performance.timeOrigin)).toBe(peerDocument)
     } finally {
       await context.close()

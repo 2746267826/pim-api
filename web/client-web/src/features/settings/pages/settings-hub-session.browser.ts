@@ -269,7 +269,7 @@ export async function holdAdminUsers(page: Page, actor: SettingsActor, authoriza
   page.once('dialog', dialog => void dialog.accept())
   const [older] = await Promise.all([
     page.waitForResponse(r => r.url() === path && r.request().method() === 'GET'),
-    card.locator('../..').getByRole('button', { name: '停用', exact: true }).click(),
+    card.locator('xpath=../../..').getByRole('button', { name: '停用', exact: true }).click(),
   ])
   const heldMembers = await adminList(older, actor, authorization)
   expect(heldMembers.find(member => member.username === sample)?.isActive).toBe(false)
@@ -280,22 +280,17 @@ export async function holdAdminUsers(page: Page, actor: SettingsActor, authoriza
 }
 
 export async function checkAdminUsersAfterSwitch(page: Page, actor: SettingsActor, authorization: string,
-  oldList: Awaited<ReturnType<typeof holdAdminUsers>>, sample: string, open: () => Promise<void>) {
-  await page.bringToFront()
+  oldList: Awaited<ReturnType<typeof holdAdminUsers>>, sample: string, releaseIdentity: () => Promise<void>) {
   const frames = await observeUserCards(page)
   const gate = await holdGet(page, actor.server, usersPath)
-  const read = page.waitForResponse(r => r.url() === actor.server + usersPath && r.request().method() === 'GET')
-  // A stale fresh cache can render without making the required new GET.
-  void read.catch(() => {})
-  await open()
+  const read = page.waitForResponse(r => r.url() === actor.server + usersPath &&
+    r.request().method() === 'GET' && r.status() === 200)
+  const ownRead = page.waitForResponse(r => r.url() === actor.server + mePath && r.request().method() === 'GET')
+  await page.bringToFront()
+  await releaseIdentity()
   await page.getByRole('heading', { name: '用户管理', exact: true, level: 1 }).waitFor()
-  await nextPaint(page)
-  const initial = await frames.evaluate(observed => observed.snapshot())
-  evidence('admin-first-paint', { server: actor.server, owner: actor.id, first: initial.first, displayed: initial.states })
-  expect(initial.paints).toBeGreaterThan(0)
-  expect(initial.states.flat().some(card => card.label === oldList.sample)).toBe(false)
-
-  const response = await read
+  const [response, ownResponse] = await Promise.all([read, ownRead])
+  await readSettingsActor(ownResponse, actor, authorization)
   const members = await adminList(response, actor, authorization)
   expect(members.some(member => member.username === sample)).toBe(true)
   const expected = expectedCards(members, actor.id)
@@ -315,10 +310,14 @@ export async function checkAdminUsersAfterSwitch(page: Page, actor: SettingsActo
   expect(states.states.flat().every(card => expected.some(wanted => wanted.label === card.label &&
     (card.mine ? wanted.mine : true)))).toBe(true)
   expect(states.states.at(-1)).toEqual(expected)
+  expect(states.states.flat().some(card => card.label === oldList.sample)).toBe(false)
+  expect(states.states.filter(cards => cards.length > 0).every(cards =>
+    cards.filter(card => card.mine).length === 1)).toBe(true)
   const elapsedMs = Math.ceil(performance.now() - oldList.firstReadAt)
   expect(elapsedMs).toBeLessThan(30_000)
   evidence('admin-new-list', { server: actor.server, owner: actor.id, role: actor.role, status: response.status(),
-    sameSession: true, members, ...states, elapsedMs, releasedPrevious: true })
+    sameSession: true, members, first: states.first, displayed: states.states, paints: states.paints,
+    elapsedMs, releasedPrevious: true })
 }
 
 export async function checkDraftDuringRefresh(peer: Page, writer: Page, actor: SettingsActor,
