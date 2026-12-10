@@ -13,9 +13,11 @@ public static class AiAsrJobRecovery
     /// A restart must not relabel an interrupted provider call as a user cancellation. Running and
     /// cancelling jobs become an explicit unknown outcome and are never automatically replayed.
     /// </summary>
-    public static async Task RecoverExpiredAsync(PimDbContext db, CancellationToken ct)
+    public static Task RecoverExpiredAsync(PimDbContext db, CancellationToken ct) =>
+        RecoverExpiredAsync(db, DateTimeOffset.UtcNow, ct);
+
+    internal static async Task RecoverExpiredAsync(PimDbContext db, DateTimeOffset now, CancellationToken ct)
     {
-        var now = DateTimeOffset.UtcNow;
         var expired = db.AiAsrJobs.Where(x =>
             (x.Status == "preparing" || x.Status == "running" || x.Status == "cancelling") &&
             x.ExecutionExpiresAt != null && x.ExecutionExpiresAt < now);
