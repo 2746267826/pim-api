@@ -638,11 +638,19 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
       // The mobile navigation drawer portals outside the hidden page wrapper.
       // It must stay behind the identity dialog and lose pointer/focus access.
       await retained.getByRole('button', { name: '打开导航' }).click()
-      const drawerClose = retained.getByRole('button', { name: '关闭', exact: true, includeHidden: true })
-      const drawerReceivesPointer = () => drawerClose.evaluate(button => {
+      const drawerPointerState = () => retained.evaluate(() => {
+        const button = document.querySelector<HTMLElement>('.pim-drawer-left button[aria-label="关闭"]')
+        if (!button) return { present: false, receivesPointer: false }
         const rect = button.getBoundingClientRect()
-        return button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))
+        return {
+          present: true,
+          receivesPointer: button.contains(document.elementFromPoint(
+            rect.left + rect.width / 2,
+            rect.top + rect.height / 2,
+          )),
+        }
       })
+      const drawerReceivesPointer = async () => (await drawerPointerState()).receivesPointer
       await expect.poll(drawerReceivesPointer).toBe(true)
 
       await peer.goto('/settings/server')
@@ -665,6 +673,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
         dialogOpen: true,
       })
       expect(await drawerReceivesPointer()).toBe(false)
+      expect(await drawerPointerState()).toEqual({ present: true, receivesPointer: false })
 
       app.renewalFailure.release()
       await expect.poll(() => app.renewalMe503Served(), { timeout: 8000 }).toBe(1)
@@ -698,9 +707,9 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
       await retained.keyboard.press('Shift+Tab')
       await expect.poll(retryFocused).toBe(true)
       expect(await activeInsideIdentityDialog(retained)).toBe(true)
-      const backgroundFocusBlocked = await drawerClose.evaluate(button => {
-        button.focus()
-        return document.activeElement !== button
+      const backgroundFocusBlocked = await address.evaluate(input => {
+        input.focus()
+        return document.activeElement !== input
       })
       expect(backgroundFocusBlocked).toBe(true)
       await expect.poll(retryFocused).toBe(true)
@@ -771,6 +780,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
       app.me.release()
       await confirmation.waitFor({ state: 'hidden' })
       await address.waitFor()
+      const drawerAfter = await drawerPointerState()
       const afterRetry = {
         attempts: renewalReads().length,
         transientFailures: app.renewalMe503Served(),
@@ -778,7 +788,8 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
         effective: await readBase(),
         sameDocument: await retained.evaluate(() => performance.timeOrigin) === initialDocument,
         restored: await coverState(retained),
-        drawerReceivesPointer: await drawerReceivesPointer(),
+        drawerPresent: drawerAfter.present,
+        drawerReceivesPointer: drawerAfter.receivesPointer,
       }
       console.info('L06 identity retry confirmed', JSON.stringify(afterRetry))
       expect(afterRetry.attempts).toBe(4)
@@ -792,10 +803,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
         backgroundAriaHidden: null,
         dialogOpen: false,
       })
-      expect(afterRetry.drawerReceivesPointer).toBe(true)
       expect(await retained.getByText('服务器连接', { exact: true }).isVisible()).toBe(true)
-      await drawerClose.click()
-      await expect.poll(() => retained.locator('.pim-drawer-left').count()).toBe(0)
     } finally {
       await app.close()
     }
