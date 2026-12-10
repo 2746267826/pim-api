@@ -22,6 +22,16 @@ const users = {
 const credentials = { a: 'l06-fixture-a', b: 'l06-fixture-b', renewal: 'l06-fixture-a-renewed' } as const
 type Account = keyof typeof users
 type Session = keyof typeof credentials
+type SharedStorageGate = {
+  hold: boolean
+  release: () => { count: number; errors: string[] }
+}
+type SharedRecorder = {
+  record: () => void
+  snapshot: () => {
+    now: { a: boolean; late: boolean; actions: string[] }
+  }
+}
 const titles = { a: 'L06 甲的忽略项', b: 'L06 乙的忽略项', late: 'L06 甲的迟到项' }
 const deliveryLabels = { a: 'L06 甲的发送渠道', b: 'L06 乙的发送渠道' }
 
@@ -64,7 +74,10 @@ async function fixture(browser: Browser, origin: string) {
   let holdBDelivery = false
   let lateA = false
   let renewA = false
+  let failRenewalMe = 0
+  let renewalMe503Served = 0
   const me = delayResponse()
+  const renewalFailure = delayResponse()
   const bList = delayResponse()
   const bDelivery = delayResponse()
   const ok = (route: Route, data: unknown) => route.fulfill({ json: { code: 0, data } })
@@ -105,7 +118,16 @@ async function fixture(browser: Browser, origin: string) {
         if (!session) return route.fulfill({ status: 401, json: { code: 401 } })
         reads.push({ tab, path: url.pathname, session })
         if (url.pathname === mePath) {
-          if (tab === 'retained' && session === holdMe) await me.pending
+          if (tab === 'retained' && session === holdMe) {
+            if (holdMe === 'renewal' && failRenewalMe > 0) {
+              failRenewalMe -= 1
+              await renewalFailure.pending
+              await route.fulfill({ status: 503, json: { code: 503, message: 'L06 fixture transient identity failure' } })
+              renewalMe503Served += 1
+              return
+            }
+            await me.pending
+          }
           return ok(route, users[account])
         }
         if (url.pathname === deliveryPath) {
@@ -134,11 +156,15 @@ async function fixture(browser: Browser, origin: string) {
     holdLateA: () => { lateA = true },
     waitOnB: () => { holdMe = 'b'; holdBList = true; holdBDelivery = true },
     renewPeer: () => { holdMe = 'renewal'; renewA = true },
+    failNextRenewalMe: () => { failRenewalMe = 1 },
+    renewalMe503Served: () => renewalMe503Served,
     me,
+    renewalFailure,
     bList,
     bDelivery,
     close: async () => {
       me.release()
+      renewalFailure.release()
       bList.release()
       bDelivery.release()
       await context.close()
@@ -195,7 +221,10 @@ async function delayLateList(page: Page) {
 async function observeSharedChange(page: Page) {
   return page.evaluateHandle(({ key, oldTitle, lateTitle }) => {
     let delivered = false
-    const frames: { a: boolean; late: boolean; actions: string[] }[] = []
+    let confirmed = false
+    let firstEventAt: number | null = null
+    let confirmedAt: number | null = null
+    const frames: { at: number; a: boolean; late: boolean; actions: string[] }[] = []
     const visible = (element: Element) =>
       element.getClientRects().length > 0 && getComputedStyle(element).visibility === 'visible' && !element.closest('[inert]')
     function sample() {
@@ -207,21 +236,81 @@ async function observeSharedChange(page: Page) {
         actions: ['恢复', '稍后提醒', '忽略'].filter(label => visibleText.includes(label)),
       }
     }
+    function record() {
+      if (!delivered || confirmed) return
+      frames.push({ at: performance.now(), ...sample() })
+    }
     const onStorage = (event: StorageEvent) => {
-      if (event.isTrusted && event.key === key) delivered = true
+      if (!event.isTrusted || event.key !== key) return
+      delivered = true
+      if (firstEventAt === null) firstEventAt = performance.now()
     }
     window.addEventListener('storage', onStorage)
     let frame: number
     function paint() {
-      if (delivered) frames.push(sample())
+      record()
       frame = requestAnimationFrame(paint)
     }
     frame = requestAnimationFrame(paint)
-    return {
-      snapshot: () => ({ delivered, frames, now: sample() }),
+    const recorder = {
+      snapshot: () => ({ delivered, firstEventAt, confirmedAt, frames, now: sample() }),
+      record,
+      markConfirmed: () => {
+        confirmedAt = performance.now()
+        confirmed = true
+      },
       stop: () => { cancelAnimationFrame(frame); window.removeEventListener('storage', onStorage) },
     }
+    ;(window as Window & { __l06SharedRecorder?: typeof recorder }).__l06SharedRecorder = recorder
+    return recorder
   }, { key: STORAGE_KEYS.accessToken, oldTitle: titles.a, lateTitle: titles.late })
+}
+
+// Hold the browser's storage notifications until the peer has finished writing
+// the replacement credential pair. Replaying the native events afterwards
+// models a background tab that only processes its queued notification late.
+async function queueSharedStorage(page: Page) {
+  await page.addInitScript(() => {
+    const nativeAdd = EventTarget.prototype.addEventListener
+    const queued: { event: Event; listener: EventListenerOrEventListenerObject }[] = []
+    const gate = {
+      hold: false,
+      release: () => {
+        gate.hold = false
+        const pending = queued.splice(0)
+        const errors: string[] = []
+        for (const { event, listener } of pending) {
+          try {
+            if (typeof listener === 'function') listener.call(window, event)
+            else listener.handleEvent(event)
+          } catch (error) {
+            errors.push(error instanceof Error ? error.message : String(error))
+          }
+        }
+        return { count: pending.length, errors }
+      },
+    }
+    ;(window as Window & { __l06SharedStorage?: typeof gate }).__l06SharedStorage = gate
+    EventTarget.prototype.addEventListener = function (
+      this: EventTarget,
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      options?: boolean | AddEventListenerOptions,
+    ) {
+      if (type !== 'storage' || listener === null) {
+        return nativeAdd.call(this, type, listener, options)
+      }
+      const deliver = (event: Event) => {
+        if (gate.hold) {
+          queued.push({ event, listener })
+          return
+        }
+        if (typeof listener === 'function') listener.call(this, event)
+        else listener.handleEvent(event)
+      }
+      return nativeAdd.call(this, type, deliver, options)
+    } as typeof EventTarget.prototype.addEventListener
+  })
 }
 
 describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chromium', () => {
@@ -358,4 +447,157 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
       await app.close()
     }
   }, 55_000)
+
+  it('hides A when a queued shared change arrives after B credentials are written', async () => {
+    const app = await fixture(browser, origin)
+    const { retained, peer, reads } = app
+    try {
+      await queueSharedStorage(retained)
+      await retained.goto('/reminders')
+      await login(retained, 'a')
+      await dismissed(retained)
+      await retained.getByText(titles.a, { exact: true }).waitFor()
+      await retained.getByRole('radio', { name: '发送历史' }).click()
+      await retained.getByText(deliveryLabels.a, { exact: true }).waitFor()
+      await retained.getByRole('radio', { name: '待提醒' }).click()
+      await retained.getByRole('button', { name: '恢复', exact: true }).waitFor()
+
+      await peer.goto('/reminders')
+      await peer.getByRole('heading', { name: '提醒', exact: true }).waitFor()
+      const recorder = await observeSharedChange(retained)
+      await retained.bringToFront()
+      await retained.evaluate(() => {
+        const gate = (window as Window & { __l06SharedStorage?: SharedStorageGate }).__l06SharedStorage
+        if (!gate) throw new Error('shared storage gate is unavailable')
+        gate.hold = true
+      })
+      app.waitOnB()
+      await logout(peer)
+      await login(peer, 'b')
+      const written = await peer.evaluate(keys => ({
+        access: localStorage.getItem(keys.access),
+        refresh: localStorage.getItem(keys.refresh),
+      }), { access: STORAGE_KEYS.accessToken, refresh: STORAGE_KEYS.refreshToken })
+      expect(written).toEqual({ access: credentials.b, refresh: 'l06-fixture-refresh-b' })
+      const before = await recorder.evaluate(rec => rec.snapshot())
+      expect(before.delivered).toBe(false)
+      expect(before.now.a).toBe(true)
+      expect(before.now.actions).toContain('恢复')
+
+      const released = await retained.evaluate(() => {
+        const gate = (window as Window & { __l06SharedStorage?: SharedStorageGate }).__l06SharedStorage
+        if (!gate) throw new Error('shared storage gate is unavailable')
+        const result = gate.release()
+        const recorder = (window as Window & { __l06SharedRecorder?: SharedRecorder }).__l06SharedRecorder
+        recorder?.record()
+        return { ...result, sample: recorder?.snapshot().now }
+      })
+      expect(released.count).toBeGreaterThan(0)
+      expect(released.errors).toEqual([])
+      await nextPaint(retained)
+      const pending = await recorder.evaluate(rec => rec.snapshot())
+      const bReads = () => reads.filter(read => read.tab === 'retained' && read.session === 'b').map(read => read.path)
+      await expect.poll(bReads, { timeout: 8000 }).toEqual([mePath])
+      console.info('L06 queued shared change', JSON.stringify({
+        queued: released.count,
+        sampleAtDelivery: released.sample,
+        frames: pending.frames.length,
+        firstEventAt: pending.firstEventAt,
+        dirtyFrames: pending.frames.filter(frame => frame.a || frame.late || frame.actions.length > 0).length,
+        bReads: bReads(),
+      }))
+      expect.soft(released.sample).toEqual({ a: false, late: false, actions: [] })
+      expect.soft(pending.frames.length).toBeGreaterThan(0)
+      expect.soft(pending.frames.every(frame => !frame.a && !frame.late && frame.actions.length === 0)).toBe(true)
+
+      app.me.release()
+      await expect.poll(bReads, { timeout: 8000 }).toEqual([mePath, reminderPath])
+      await retained.getByRole('dialog', { name: '正在确认登录身份' }).waitFor({ state: 'hidden' })
+      await dismissed(retained)
+      await recorder.evaluate(rec => rec.markConfirmed())
+      app.bList.release()
+      await retained.getByText(titles.b, { exact: true }).waitFor()
+      await nextPaint(retained)
+      expect(await retained.getByText(titles.b, { exact: true }).isVisible()).toBe(true)
+      expect(await retained.getByText(titles.a, { exact: true }).isVisible()).toBe(false)
+      await recorder.evaluate(rec => rec.stop())
+    } finally {
+      await app.close()
+    }
+  }, 75_000)
+
+  it('keeps the server settings draft covered through a 503 retry and same-identity confirmation', async () => {
+    const app = await fixture(browser, origin)
+    const { retained, peer, reads } = app
+    try {
+      await retained.goto('/settings/server')
+      await login(retained, 'a')
+      const address = retained.getByLabel('API 地址', { exact: true })
+      const draft = 'https://unsaved-l06.invalid'
+      expect(await retained.evaluate(key => localStorage.getItem(key), STORAGE_KEYS.apiBase)).toBeNull()
+      await address.fill(draft)
+      const document = await retained.evaluate(() => performance.timeOrigin)
+
+      await peer.goto('/settings/server')
+      await peer.getByLabel('API 地址', { exact: true }).waitFor()
+      app.failNextRenewalMe()
+      app.renewPeer()
+      await peer.locator('nav a[href="/reminders"]:visible').click()
+
+      const renewalReads = () =>
+        reads.filter(read => read.tab === 'retained' && read.session === 'renewal' && read.path === mePath)
+      await expect.poll(() => renewalReads().length, { timeout: 8000 }).toBe(1)
+      const confirmation = retained.getByRole('dialog', { name: '正在确认登录身份' })
+      await confirmation.waitFor()
+      expect(await address.isVisible()).toBe(false)
+      expect(await address.inputValue()).toBe(draft)
+
+      app.renewalFailure.release()
+      await expect.poll(() => app.renewalMe503Served(), { timeout: 8000 }).toBe(1)
+      await nextPaint(retained)
+      await retained.waitForTimeout(200)
+      const afterFailure = {
+        dialog: await confirmation.isVisible(),
+        error: await retained.getByText('会话恢复失败', { exact: true }).isVisible().catch(() => false),
+        inputAttached: await address.count(),
+      }
+      const draftAfterFailure = afterFailure.inputAttached > 0 ? await address.inputValue().catch(() => null) : null
+      console.info('L06 identity 503 state', JSON.stringify({ ...afterFailure, draftAfterFailure }))
+      expect.soft(afterFailure).toEqual({ dialog: true, error: false, inputAttached: 1 })
+      expect.soft(draftAfterFailure).toBe(draft)
+
+      const retry = retained.getByRole('button', { name: '重试', exact: true })
+      if (await retry.isVisible().catch(() => false)) await retry.click()
+      await expect.poll(() => renewalReads().length, { timeout: 8000 }).toBeGreaterThanOrEqual(2)
+
+      await nextPaint(retained)
+      const duringRetry = {
+        dialog: await confirmation.isVisible(),
+        error: await retained.getByText('会话恢复失败', { exact: true }).isVisible().catch(() => false),
+        inputAttached: await address.count(),
+      }
+      const draftDuringRetry = duringRetry.inputAttached > 0 ? await address.inputValue().catch(() => null) : null
+      console.info('L06 identity retry state', JSON.stringify({ ...duringRetry, draftDuringRetry }))
+      expect.soft(duringRetry).toEqual({ dialog: true, error: false, inputAttached: 1 })
+      expect.soft(draftDuringRetry).toBe(draft)
+
+      app.me.release()
+      await confirmation.waitFor({ state: 'hidden' })
+      await address.waitFor()
+      const afterRetry = {
+        attempts: renewalReads().length,
+        draft: await address.inputValue(),
+        effective: await retained.evaluate(key => localStorage.getItem(key), STORAGE_KEYS.apiBase),
+        sameDocument: await retained.evaluate(() => performance.timeOrigin) === document,
+      }
+      console.info('L06 identity retry confirmed', JSON.stringify(afterRetry))
+      expect(afterRetry.attempts).toBe(2)
+      expect(afterRetry.draft).toBe(draft)
+      expect(afterRetry.effective).toBeNull()
+      expect(afterRetry.sameDocument).toBe(true)
+      expect(await retained.getByText('服务器连接', { exact: true }).isVisible()).toBe(true)
+    } finally {
+      await app.close()
+    }
+  }, 75_000)
 })
