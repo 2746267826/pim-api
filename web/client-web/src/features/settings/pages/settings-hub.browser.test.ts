@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { chromium, type Browser, type Locator, type Page, type Response } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { STORAGE_KEYS } from '@/lib/storage'
 import { runSettingsAcceptance, startSettingsServers } from './settings-hub-browser-fixture'
 import {
   checkAdminUsersAfterSwitch, checkDraftDuringRefresh, checkPeerIdentity, checkRecycleEntry,
@@ -524,6 +525,73 @@ describe.skipIf(!runSettingsAcceptance())('N03 双服设置验收', () => {
       await peer.goto(servers.primary.origin + '/settings/server')
       await checkDraftDuringRefresh(peer, writer, secondary, browserSessions.get(writer)!,
         servers.primary.origin, () => card(writer, '组织', '用户管理').click())
+    } finally {
+      await context.close()
+    }
+  }, 120_000)
+
+  it('R2 保留标签在换号通知延迟到达时丢弃原身份的服务器地址草稿', async () => {
+    const context = await newContext()
+    try {
+      const { primary, secondary } = servers
+      const writer = await context.newPage()
+      await writer.goto(primary.origin + '/settings')
+      const administrator = await signIn(writer, adminName, adminPassword, 'admin')
+      const peer = await context.newPage()
+      await peer.goto(primary.origin + '/settings/server')
+      const peerDocument = await peer.evaluate(() => performance.timeOrigin)
+      const input = peer.getByLabel('API 地址')
+      const readBase = () => peer.evaluate(key => localStorage.getItem(key), STORAGE_KEYS.apiBase)
+      const saved = await input.inputValue()
+      const effective = await readBase()
+      await input.fill(secondary.origin)
+      expect(await input.inputValue()).toBe(secondary.origin)
+
+      // Model a background tab handling its real storage events after the other
+      // tab has finished logging in, with no intermediate unauthenticated render.
+      const changes = await peer.evaluateHandle((keys: string[]) => {
+        const queued: StorageEvent[] = []
+        function hold(event: StorageEvent) {
+          if (!event.key || !keys.includes(event.key)) return
+          event.stopImmediatePropagation()
+          queued.push(event)
+        }
+        window.addEventListener('storage', hold, true)
+        return {
+          count: () => queued.length,
+          release: () => {
+            window.removeEventListener('storage', hold, true)
+            for (const event of queued) window.dispatchEvent(event)
+          },
+        }
+      }, [STORAGE_KEYS.accessToken, STORAGE_KEYS.refreshToken])
+      const gate = await holdGet(peer, primary.origin, '/api/v1/auth/me')
+      await signOut(writer)
+      const member = await signIn(writer, memberName, memberPassword, 'user')
+      expect(member.id).not.toBe(administrator.id)
+      await expect.poll(() => changes.evaluate(queue => queue.count())).toBe(4)
+      const [confirmation] = await Promise.all([
+        peer.waitForResponse(r => r.url() === member.server + '/api/v1/auth/me' && r.request().method() === 'GET'),
+        changes.evaluate(queue => queue.release()),
+      ])
+      await changes.dispose()
+      await readSettingsActor(confirmation, member, browserSessions.get(writer)!)
+      await gate.wait()
+      await input.waitFor({ state: 'hidden' })
+      await gate.release()
+      await input.waitFor()
+      const after = await input.inputValue()
+      const effectiveAfter = await readBase()
+      const sameDocument = await peer.evaluate(() => performance.timeOrigin) === peerDocument
+      await home(peer)
+      const adminEntry = await card(peer, '组织', '用户管理').count()
+      record('account-switch-draft', { server: member.server, from: administrator.id, owner: member.id,
+        role: member.role, me: confirmation.status(), sameSession: true, draft: secondary.origin, saved,
+        after, effective, effectiveAfter, sameDocument, adminEntry })
+      expect(after).toBe(saved)
+      expect(effectiveAfter).toBe(effective)
+      expect(sameDocument).toBe(true)
+      expect(adminEntry).toBe(0)
     } finally {
       await context.close()
     }
