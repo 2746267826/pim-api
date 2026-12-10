@@ -888,9 +888,9 @@ export async function verifyE02UploadRecords({
         revision: 1,
       })
       const faults = [
-        { id: 'e02-read-a', message: '隔离首败 A' },
-        { id: 'e02-read-b', message: '隔离重试失败 B' },
-        { id: 'e02-read-c', message: '自动重试耗尽 C' },
+        { id: 'e02-read-a', status: 503, message: '隔离首败 A' },
+        { id: 'e02-read-b', status: 503, message: '隔离重试失败 B' },
+        { id: 'e02-read-c', status: 503, message: '自动重试耗尽 C' },
       ]
       let failures = 0
       await page.route((url) => url.pathname === sourcesPath, async (route) => {
@@ -1015,10 +1015,10 @@ export async function verifyE02UploadRecords({
       await page.getByText(/已连接 · PIM API/).waitFor()
       await page.getByRole('button', { name: '保存并重新登录', exact: true }).click()
       await page.getByRole('heading', { name: '登录 PIM', exact: true }).waitFor()
-      await page.getByLabel('用户名或邮箱').fill(ownerServer.username)
-      await page.getByLabel('密码', { exact: true }).fill(ownerServer.password)
-      await page.getByRole('button', { name: '登录', exact: true }).click()
-      await page.getByRole('heading', { name: '根目录', exact: true }).waitFor()
+      // The settings form sends an authenticated user back to /settings after
+      // re-login. Use the shared sign-in path so the assertion enters the note
+      // library through the same guard redirect a user would.
+      await signIn(page, webBase, ownerServer)
       dialog = await openAccountHistory(page)
       await rowFor(dialog, secondaryNote, secondaryVersion).waitFor()
       assert.equal(await rowFor(dialog, primaryNote, primaryVersion).count(), 0)
