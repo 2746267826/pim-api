@@ -276,6 +276,34 @@ public sealed class McpClientService
         McpToolCatalog.ReadTools.ToList(),
         McpToolCatalog.WriteTools.ToList());
 
+    internal async Task LogParameterRejectionAsync(string? rawToken, string tool, string parameter,
+        string replacement, string requestId, CancellationToken ct)
+    {
+        // Resolve only the public client ID for diagnostics. Verification would issue a JWT,
+        // advance counters and, for write tools, record a write that never happened.
+        var clientId = rawToken is null ? "stdio" : "unknown";
+        if (rawToken is not null && McpTokenService.HasGeneratedFormat(rawToken))
+        {
+            using var lookup = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            lookup.CancelAfter(TimeSpan.FromSeconds(2));
+            try
+            {
+                var hash = McpTokenService.HashToken(rawToken);
+                var id = await _db.Set<McpClientEntity>().AsNoTracking()
+                    .Where(client => client.TokenHash == hash && client.Status == "active")
+                    .Select(client => (Guid?)client.Id).SingleOrDefaultAsync(lookup.Token);
+                if (id.HasValue) clientId = id.Value.ToString("D");
+            }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                // An unavailable diagnostic lookup must not replace the actionable 400.
+                clientId = "unresolved";
+            }
+        }
+        _logger.LogInformation("MCP rejected {McpTool}.{McpParameter}. Use {McpReplacement} " +
+            "(client {McpClientId}, request {McpRequestId})", tool, parameter, replacement, clientId, requestId);
+    }
+
     /// <summary>Keeps only catalog-known tools. Sections absent from the input are left untouched.</summary>
     private static Dictionary<string, Dictionary<string, bool>> SanitizePermissions(
         Dictionary<string, Dictionary<string, bool>> permissions)
