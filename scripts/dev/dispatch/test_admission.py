@@ -352,6 +352,8 @@ class TransactionTests(unittest.TestCase):
             unapproved["authorizations"] = {}
             with self.assertRaisesRegex(ValueError, "缺 files 的独立事前授权"):
                 admit.verified_inputs(self.config, unapproved)
+            with store.transaction(True) as conn, self.assertRaisesRegex(ValueError, "契约变更授权不完整"):
+                store.publish(conn, unapproved, 0)
             admitted = admit.verified_inputs(self.config, data)
         self.assertEqual(admitted["successors"], {})
         with store.transaction(True) as conn:
