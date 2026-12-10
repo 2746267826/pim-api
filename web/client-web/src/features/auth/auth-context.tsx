@@ -5,6 +5,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { authApi } from '@/api/auth'
 import { ApiError, bindBrowserRequestSession, clearTokens, getAccessToken, setTokens, type BrowserRequestSession } from '@/api/client'
 import type { UserInfo } from '@/api/types'
+import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
 import { getApiBase } from '@/lib/apiBase'
 import { authSessionRevision, subscribeToSharedSession } from '@/lib/auth-session-revision'
@@ -71,7 +72,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [browserSession, setBrowserSession] = useState<BrowserRequestSession | null>(null)
   const [browserIdentityGeneration, setBrowserIdentityGeneration] = useState(0)
   const [confirmingBrowserIdentity, setConfirmingBrowserIdentity] = useState(false)
+  const [browserIdentityError, setBrowserIdentityError] = useState(false)
   const pendingBrowserRead = useRef<BrowserConfirmation | null>(null)
+  const retryIdentityButtonRef = useRef<HTMLButtonElement>(null)
   const userRef = useRef<UserInfo | null>(null)
 
   const [bootError, setBootError] = useState(false)
@@ -89,16 +92,49 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!confirmingBrowserIdentity || !dialog) return
     // The modal covers and inerts the rest of the document, including app portals.
     dialog.showModal()
-    const block = (event: KeyboardEvent) => {
+    dialog.focus()
+    const blockBackgroundKeys = (event: KeyboardEvent) => {
+      if (event.target instanceof Node && dialog.contains(event.target)) return
       event.preventDefault()
       event.stopPropagation()
     }
-    window.addEventListener('keydown', block, true)
+    const focusableControls = () => Array.from(dialog.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    )).filter(control => control.getClientRects().length > 0 && getComputedStyle(control).visibility !== 'hidden')
+    const keepDialogKeysInside = (event: KeyboardEvent) => {
+      if (event.key === 'Tab') {
+        const controls = focusableControls()
+        const current = controls.indexOf(document.activeElement as HTMLElement)
+        const next = current < 0
+          ? (event.shiftKey ? controls.length - 1 : 0)
+          : (current + (event.shiftKey ? -1 : 1) + controls.length) % controls.length
+        event.preventDefault()
+        if (controls.length) controls[next].focus()
+        else dialog.focus()
+      }
+      // Native button activation keeps working; app-level shortcuts stay inert.
+      event.stopPropagation()
+    }
+    const keepFocusInside = (event: FocusEvent) => {
+      if (event.target instanceof Node && dialog.contains(event.target)) return
+      const control = focusableControls()[0]
+      if (control) control.focus()
+      else dialog.focus()
+    }
+    window.addEventListener('keydown', blockBackgroundKeys, true)
+    dialog.addEventListener('keydown', keepDialogKeysInside)
+    document.addEventListener('focusin', keepFocusInside, true)
     return () => {
-      window.removeEventListener('keydown', block, true)
+      window.removeEventListener('keydown', blockBackgroundKeys, true)
+      dialog.removeEventListener('keydown', keepDialogKeysInside)
+      document.removeEventListener('focusin', keepFocusInside, true)
       dialog.close()
     }
   }, [confirmingBrowserIdentity])
+
+  useLayoutEffect(() => {
+    if (confirmingBrowserIdentity && browserIdentityError) retryIdentityButtonRef.current?.focus()
+  }, [browserIdentityError, confirmingBrowserIdentity])
 
   const discardBrowserQueries = useCallback(() => {
     // After /auth/me confirms a different identity, drop cached results and
@@ -132,6 +168,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     browserIdentity.current?.session.invalidate()
     commitBrowserIdentity(null, null)
     setConfirmingBrowserIdentity(false)
+    setBrowserIdentityError(false)
     setBootError(false)
     setBooting(false)
   }, [cancelBrowserConfirmation, commitBrowserIdentity])
@@ -144,6 +181,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(null)
     setBrowserSession(null)
     setConfirmingBrowserIdentity(false)
+    setBrowserIdentityError(false)
     setBootError(false)
     setBooting(false)
   }, [cancelBrowserConfirmation])
@@ -166,6 +204,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const read = { session: bindBrowserRequestSession(), controller: new AbortController() }
       pendingBrowserRead.current = read
       setBrowserSession(null)
+      setBrowserIdentityError(false)
       setBootError(false)
       // Same-identity renewal keeps the live page mounted and covers it.
       // After logout or a server reset the user is already null, so boot
@@ -186,12 +225,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!read.session.isCurrent()) { void confirm(); return }
       if (failed) {
         read.session.invalidate()
-        setUser(null)
-        setBootError(true)
+        if (retained) {
+          // Keep the confirmed page mounted behind the modal. A transient
+          // identity read must not unmount forms that hold unsaved state.
+          setBrowserIdentityError(true)
+          setBootError(false)
+          setConfirmingBrowserIdentity(true)
+        } else {
+          setUser(null)
+          setBootError(true)
+          setConfirmingBrowserIdentity(false)
+        }
       } else {
+        setBrowserIdentityError(false)
         commitBrowserIdentity(me, read.session)
+        setConfirmingBrowserIdentity(false)
       }
-      setConfirmingBrowserIdentity(false)
       setBooting(false)
     }
 
@@ -203,6 +252,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         sharedConfirmationTimer = undefined
         if (!getAccessToken()) suspendBrowserIdentity()
         else if (!browserIdentity.current?.session.isCurrent()) void confirm()
+        else setConfirmingBrowserIdentity(false)
       }, 25)
     }
 
@@ -214,6 +264,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           cancelSharedConfirmation()
           suspendBrowserIdentity()
         } else {
+          // The peer may have already written the replacement pair when this
+          // queued notification arrives. Cover the confirmed page in this
+          // synchronous window; the coalesced /auth/me below decides identity.
+          if (userRef.current !== null) setConfirmingBrowserIdentity(true)
+          setBrowserIdentityError(false)
           scheduleSharedConfirmation()
         }
       })
@@ -324,6 +379,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [hostChannel, bootNonce])
 
   const retryBoot = useCallback(() => setBootNonce((n) => n + 1), [])
+  const retryBrowserIdentity = useCallback(() => {
+    setBrowserIdentityError(false)
+    setBootNonce((n) => n + 1)
+  }, [])
 
   const login = useCallback(
     async (username: string, password: string) => {
@@ -341,6 +400,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setTokens(res.accessToken, res.refreshToken)
       commitBrowserIdentity(res.user, bindBrowserRequestSession())
       setConfirmingBrowserIdentity(false)
+      setBrowserIdentityError(false)
       setBootError(false)
       setBooting(false)
     },
@@ -420,8 +480,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           aria-label="正在确认登录身份"
           onCancel={event => event.preventDefault()}
         >
-          <div className="grid h-full place-items-center" role="status" aria-busy="true">
-            <Spinner className="size-6" />
+          <div className="grid h-full place-items-center p-6 text-center" aria-busy={!browserIdentityError}>
+            {browserIdentityError
+              ? (
+                  <div role="alert" className="max-w-md space-y-3">
+                    <p className="font-medium text-text-1">身份确认暂时失败</p>
+                    <p className="text-sm leading-6 text-text-2">暂时无法重新确认当前登录身份。页面内容尚未改动，请检查网络后重试。</p>
+                    <Button ref={retryIdentityButtonRef} onClick={retryBrowserIdentity}>重试</Button>
+                  </div>
+                )
+              : <Spinner className="size-6" />}
           </div>
         </dialog>,
         document.body,

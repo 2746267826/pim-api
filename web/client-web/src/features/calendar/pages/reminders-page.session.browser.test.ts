@@ -29,8 +29,16 @@ type SharedStorageGate = {
 type SharedRecorder = {
   record: () => void
   snapshot: () => {
+    coverAt: number | null
+    confirmedAt: number | null
+    delivered: boolean
+    firstEventAt: number | null
+    frames: { at: number; a: boolean; late: boolean; actions: string[]; cover: boolean }[]
+    marks: Record<string, number>
     now: { a: boolean; late: boolean; actions: string[] }
+    uncoverAt: number | null
   }
+  mark: (name: string) => void
 }
 const titles = { a: 'L06 甲的忽略项', b: 'L06 乙的忽略项', late: 'L06 甲的迟到项' }
 const deliveryLabels = { a: 'L06 甲的发送渠道', b: 'L06 乙的发送渠道' }
@@ -68,7 +76,7 @@ async function fixture(browser: Browser, origin: string) {
   })
   const retained = await context.newPage()
   const peer = await context.newPage()
-  const reads: { tab: 'retained' | 'peer'; path: string; session: Session | undefined }[] = []
+  const reads: { tab: 'retained' | 'peer'; path: string; session: Session | undefined; at: number }[] = []
   let holdMe: Session | undefined
   let holdBList = false
   let holdBDelivery = false
@@ -116,7 +124,7 @@ async function fixture(browser: Browser, origin: string) {
       case deliveryPath:
         if (request.method() !== 'GET') return route.fulfill({ status: 405 })
         if (!session) return route.fulfill({ status: 401, json: { code: 401 } })
-        reads.push({ tab, path: url.pathname, session })
+        reads.push({ tab, path: url.pathname, session, at: Date.now() })
         if (url.pathname === mePath) {
           if (tab === 'retained' && session === holdMe) {
             if (holdMe === 'renewal' && failRenewalMe > 0) {
@@ -156,7 +164,7 @@ async function fixture(browser: Browser, origin: string) {
     holdLateA: () => { lateA = true },
     waitOnB: () => { holdMe = 'b'; holdBList = true; holdBDelivery = true },
     renewPeer: () => { holdMe = 'renewal'; renewA = true },
-    failNextRenewalMe: () => { failRenewalMe = 1 },
+    failNextRenewalMe: (count = 1) => { failRenewalMe = count },
     renewalMe503Served: () => renewalMe503Served,
     me,
     renewalFailure,
@@ -189,6 +197,27 @@ function logout(page: Page) {
 
 const nextPaint = (page: Page) => page.evaluate(() =>
   new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+
+async function coverState(page: Page) {
+  return page.evaluate(() => {
+    const root = document.querySelector('main')?.closest('[inert]')
+    const dialog = document.querySelector('dialog[aria-label="正在确认登录身份"]')
+    return {
+      backgroundHidden: root instanceof HTMLElement && getComputedStyle(root).display === 'none',
+      backgroundInert: root?.hasAttribute('inert') ?? false,
+      backgroundAriaHidden: root?.getAttribute('aria-hidden') ?? null,
+      dialogOpen: dialog instanceof HTMLDialogElement && dialog.open,
+    }
+  })
+}
+
+async function activeInsideIdentityDialog(page: Page) {
+  return page.evaluate(() => {
+    const dialog = document.querySelector('dialog[aria-label="正在确认登录身份"]')
+    const active = document.activeElement
+    return Boolean(dialog && active && (dialog === active || dialog.contains(active)))
+  })
+}
 
 // Buffer a successful A response before delaying its delivery to the app, so
 // it can still finish with 200 even when the original request is cancelled.
@@ -224,9 +253,17 @@ async function observeSharedChange(page: Page) {
     let confirmed = false
     let firstEventAt: number | null = null
     let confirmedAt: number | null = null
-    const frames: { at: number; a: boolean; late: boolean; actions: string[] }[] = []
+    let coverAt: number | null = null
+    let uncoverAt: number | null = null
+    const marks: Record<string, number> = {}
+    const frames: { at: number; a: boolean; late: boolean; actions: string[]; cover: boolean }[] = []
     const visible = (element: Element) =>
       element.getClientRects().length > 0 && getComputedStyle(element).visibility === 'visible' && !element.closest('[inert]')
+    const covered = () => {
+      const dialog = document.querySelector('dialog[aria-label="正在确认登录身份"]')
+      return dialog instanceof HTMLDialogElement && dialog.open &&
+        Boolean(document.querySelector('main')?.closest('[inert]'))
+    }
     function sample() {
       const visibleText = Array.from(document.querySelectorAll('main span, main p, main button'))
         .filter(visible).map(element => element.textContent?.trim())
@@ -238,7 +275,11 @@ async function observeSharedChange(page: Page) {
     }
     function record() {
       if (!delivered || confirmed) return
-      frames.push({ at: performance.now(), ...sample() })
+      const at = performance.now()
+      const cover = covered()
+      if (cover && coverAt === null) coverAt = at
+      if (!cover && coverAt !== null && uncoverAt === null) uncoverAt = at
+      frames.push({ at, cover, ...sample() })
     }
     const onStorage = (event: StorageEvent) => {
       if (!event.isTrusted || event.key !== key) return
@@ -253,8 +294,9 @@ async function observeSharedChange(page: Page) {
     }
     frame = requestAnimationFrame(paint)
     const recorder = {
-      snapshot: () => ({ delivered, firstEventAt, confirmedAt, frames, now: sample() }),
+      snapshot: () => ({ coverAt, delivered, firstEventAt, confirmedAt, frames, marks, now: sample(), uncoverAt }),
       record,
+      mark: (name: string) => { marks[name] = performance.now() },
       markConfirmed: () => {
         confirmedAt = performance.now()
         confirmed = true
@@ -453,6 +495,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
     const { retained, peer, reads } = app
     try {
       await queueSharedStorage(retained)
+      await retained.clock.install()
       await retained.goto('/reminders')
       await login(retained, 'a')
       await dismissed(retained)
@@ -461,6 +504,11 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
       await retained.getByText(deliveryLabels.a, { exact: true }).waitFor()
       await retained.getByRole('radio', { name: '待提醒' }).click()
       await retained.getByRole('button', { name: '恢复', exact: true }).waitFor()
+
+      app.holdLateA()
+      const late = await delayLateList(retained)
+      await retained.clock.fastForward(31 * 60_000)
+      await expect.poll(() => late.evaluate(gate => gate.state().buffered), { timeout: 8000 }).toBe(true)
 
       await peer.goto('/reminders')
       await peer.getByRole('heading', { name: '提醒', exact: true }).waitFor()
@@ -490,37 +538,84 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
         const result = gate.release()
         const recorder = (window as Window & { __l06SharedRecorder?: SharedRecorder }).__l06SharedRecorder
         recorder?.record()
-        return { ...result, sample: recorder?.snapshot().now }
+        const snapshot = recorder?.snapshot()
+        return { ...result, coverAt: snapshot?.coverAt, firstEventAt: snapshot?.firstEventAt, sample: snapshot?.now }
       })
       expect(released.count).toBeGreaterThan(0)
       expect(released.errors).toEqual([])
+      const coverAtDelivery = await coverState(retained)
+      expect(coverAtDelivery).toEqual({
+        backgroundHidden: true,
+        backgroundInert: true,
+        backgroundAriaHidden: 'true',
+        dialogOpen: true,
+      })
       await nextPaint(retained)
       const pending = await recorder.evaluate(rec => rec.snapshot())
       const bReads = () => reads.filter(read => read.tab === 'retained' && read.session === 'b').map(read => read.path)
       await expect.poll(bReads, { timeout: 8000 }).toEqual([mePath])
+      const readTimeline = reads.filter(read => read.tab === 'retained').map(({ path, session, at }) => ({ path, session, at }))
       console.info('L06 queued shared change', JSON.stringify({
         queued: released.count,
         sampleAtDelivery: released.sample,
         frames: pending.frames.length,
         firstEventAt: pending.firstEventAt,
+        coverAt: pending.coverAt,
+        coverDelayMs: pending.coverAt === null || pending.firstEventAt === null
+          ? null
+          : pending.coverAt - pending.firstEventAt,
+        coveredFrames: pending.frames.filter(frame => frame.cover).length,
         dirtyFrames: pending.frames.filter(frame => frame.a || frame.late || frame.actions.length > 0).length,
         bReads: bReads(),
+        readTimeline,
       }))
       expect.soft(released.sample).toEqual({ a: false, late: false, actions: [] })
       expect.soft(pending.frames.length).toBeGreaterThan(0)
       expect.soft(pending.frames.every(frame => !frame.a && !frame.late && frame.actions.length === 0)).toBe(true)
+      expect.soft(pending.frames.every(frame => frame.cover)).toBe(true)
+      expect.soft(pending.coverAt).not.toBeNull()
 
       app.me.release()
       await expect.poll(bReads, { timeout: 8000 }).toEqual([mePath, reminderPath])
       await retained.getByRole('dialog', { name: '正在确认登录身份' }).waitFor({ state: 'hidden' })
+      const uncovered = await coverState(retained)
+      expect(uncovered).toEqual({
+        backgroundHidden: false,
+        backgroundInert: false,
+        backgroundAriaHidden: null,
+        dialogOpen: false,
+      })
+      await recorder.evaluate(rec => rec.mark('dialogHidden'))
       await dismissed(retained)
-      await recorder.evaluate(rec => rec.markConfirmed())
+      await recorder.evaluate(rec => rec.mark('dismissedSelected'))
       app.bList.release()
       await retained.getByText(titles.b, { exact: true }).waitFor()
+      await recorder.evaluate(rec => rec.mark('bTitleVisible'))
+      await late.evaluate(gate => gate.release())
+      await expect.poll(() => late.evaluate(gate => gate.state().delivered)).toBe(true)
       await nextPaint(retained)
+      const complete = await recorder.evaluate(rec => rec.snapshot())
+      const lateState = await late.evaluate(gate => gate.state())
       expect(await retained.getByText(titles.b, { exact: true }).isVisible()).toBe(true)
       expect(await retained.getByText(titles.a, { exact: true }).isVisible()).toBe(false)
+      expect(complete.frames.every(frame => !frame.a && !frame.late)).toBe(true)
+      expect(lateState.aborted).toBe(true)
+      console.info('L06 queued shared change confirmed', JSON.stringify({
+        firstEventAt: complete.firstEventAt,
+        coverAt: complete.coverAt,
+        uncoverAt: complete.uncoverAt,
+        marks: complete.marks,
+        frames: complete.frames.length,
+        coveredFrames: complete.frames.filter(frame => frame.cover).length,
+        dirtyFrames: complete.frames.filter(frame => frame.a || frame.late || frame.actions.length > 0).length,
+        bReads: bReads(),
+        readTimeline,
+        lateState,
+        bVisible: true,
+        aVisible: false,
+      }))
       await recorder.evaluate(rec => rec.stop())
+      await late.dispose()
     } finally {
       await app.close()
     }
@@ -530,17 +625,29 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
     const app = await fixture(browser, origin)
     const { retained, peer, reads } = app
     try {
+      await retained.setViewportSize({ width: 390, height: 844 })
       await retained.goto('/settings/server')
       await login(retained, 'a')
       const address = retained.getByLabel('API 地址', { exact: true })
       const draft = 'https://unsaved-l06.invalid'
-      expect(await retained.evaluate(key => localStorage.getItem(key), STORAGE_KEYS.apiBase)).toBeNull()
+      const readBase = () => retained.evaluate(key => localStorage.getItem(key), STORAGE_KEYS.apiBase)
+      expect(await readBase()).toBeNull()
       await address.fill(draft)
-      const document = await retained.evaluate(() => performance.timeOrigin)
+      const initialDocument = await retained.evaluate(() => performance.timeOrigin)
+
+      // The mobile navigation drawer portals outside the hidden page wrapper.
+      // It must stay behind the identity dialog and lose pointer/focus access.
+      await retained.getByRole('button', { name: '打开导航' }).click()
+      const drawerClose = retained.getByRole('button', { name: '关闭', exact: true, includeHidden: true })
+      const drawerReceivesPointer = () => drawerClose.evaluate(button => {
+        const rect = button.getBoundingClientRect()
+        return button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))
+      })
+      await expect.poll(drawerReceivesPointer).toBe(true)
 
       await peer.goto('/settings/server')
       await peer.getByLabel('API 地址', { exact: true }).waitFor()
-      app.failNextRenewalMe()
+      app.failNextRenewalMe(3)
       app.renewPeer()
       await peer.locator('nav a[href="/reminders"]:visible').click()
 
@@ -551,53 +658,146 @@ describe.skipIf(!browserPath && !process.env.CI)('L06 跨标签提醒会话 Chro
       await confirmation.waitFor()
       expect(await address.isVisible()).toBe(false)
       expect(await address.inputValue()).toBe(draft)
+      expect(await coverState(retained)).toEqual({
+        backgroundHidden: true,
+        backgroundInert: true,
+        backgroundAriaHidden: 'true',
+        dialogOpen: true,
+      })
+      expect(await drawerReceivesPointer()).toBe(false)
 
       app.renewalFailure.release()
       await expect.poll(() => app.renewalMe503Served(), { timeout: 8000 }).toBe(1)
+      const retry = confirmation.getByRole('button', { name: '重试', exact: true })
+      await retry.waitFor()
+      const retryFocused = () => retry.evaluate(button => document.activeElement === button)
+      await expect.poll(retryFocused).toBe(true)
       await nextPaint(retained)
-      await retained.waitForTimeout(200)
       const afterFailure = {
         dialog: await confirmation.isVisible(),
-        error: await retained.getByText('会话恢复失败', { exact: true }).isVisible().catch(() => false),
+        bootFailurePage: await retained.getByText('会话恢复失败', { exact: true }).isVisible().catch(() => false),
         inputAttached: await address.count(),
+        draft: await address.inputValue(),
+        drawerReceivesPointer: await drawerReceivesPointer(),
+        sameDocument: await retained.evaluate(() => performance.timeOrigin) === initialDocument,
       }
-      const draftAfterFailure = afterFailure.inputAttached > 0 ? await address.inputValue().catch(() => null) : null
-      console.info('L06 identity 503 state', JSON.stringify({ ...afterFailure, draftAfterFailure }))
-      expect.soft(afterFailure).toEqual({ dialog: true, error: false, inputAttached: 1 })
-      expect.soft(draftAfterFailure).toBe(draft)
+      console.info('L06 identity 503 state', JSON.stringify(afterFailure))
+      expect(afterFailure).toEqual({
+        dialog: true,
+        bootFailurePage: false,
+        inputAttached: 1,
+        draft,
+        drawerReceivesPointer: false,
+        sameDocument: true,
+      })
+      expect(await activeInsideIdentityDialog(retained)).toBe(true)
 
-      const retry = retained.getByRole('button', { name: '重试', exact: true })
-      if (await retry.isVisible().catch(() => false)) await retry.click()
-      await expect.poll(() => renewalReads().length, { timeout: 8000 }).toBeGreaterThanOrEqual(2)
+      await retained.keyboard.press('Tab')
+      await expect.poll(retryFocused).toBe(true)
+      expect(await activeInsideIdentityDialog(retained)).toBe(true)
+      await retained.keyboard.press('Shift+Tab')
+      await expect.poll(retryFocused).toBe(true)
+      expect(await activeInsideIdentityDialog(retained)).toBe(true)
+      const backgroundFocusBlocked = await drawerClose.evaluate(button => {
+        button.focus()
+        return document.activeElement !== button
+      })
+      expect(backgroundFocusBlocked).toBe(true)
+      await expect.poll(retryFocused).toBe(true)
 
+      // Mouse retry receives a second transient failure.
+      await retry.click()
+      await expect.poll(() => app.renewalMe503Served(), { timeout: 8000 }).toBe(2)
+      await expect.poll(() => renewalReads().length, { timeout: 8000 }).toBe(2)
+      await retry.waitFor()
+      await expect.poll(retryFocused).toBe(true)
+      await nextPaint(retained)
+      const afterMouseRetry = {
+        dialog: await confirmation.isVisible(),
+        bootFailurePage: await retained.getByText('会话恢复失败', { exact: true }).isVisible().catch(() => false),
+        inputAttached: await address.count(),
+        draft: await address.inputValue(),
+        drawerReceivesPointer: await drawerReceivesPointer(),
+        sameDocument: await retained.evaluate(() => performance.timeOrigin) === initialDocument,
+      }
+      console.info('L06 identity mouse retry 503 state', JSON.stringify(afterMouseRetry))
+      expect(afterMouseRetry).toEqual({
+        dialog: true,
+        bootFailurePage: false,
+        inputAttached: 1,
+        draft,
+        drawerReceivesPointer: false,
+        sameDocument: true,
+      })
+
+      // Keyboard Enter receives the third transient failure; Space then retries
+      // the same identity successfully while the page stays mounted and covered.
+      await retained.keyboard.press('Enter')
+      await expect.poll(() => app.renewalMe503Served(), { timeout: 8000 }).toBe(3)
+      await expect.poll(() => renewalReads().length, { timeout: 8000 }).toBe(3)
+      await retry.waitFor()
+      await expect.poll(retryFocused).toBe(true)
+      await retained.keyboard.press('Tab')
+      await expect.poll(retryFocused).toBe(true)
+
+      await retained.keyboard.press('Space')
+      await expect.poll(() => renewalReads().length, { timeout: 8000 }).toBe(4)
       await nextPaint(retained)
       const duringRetry = {
         dialog: await confirmation.isVisible(),
-        error: await retained.getByText('会话恢复失败', { exact: true }).isVisible().catch(() => false),
+        bootFailurePage: await retained.getByText('会话恢复失败', { exact: true }).isVisible().catch(() => false),
         inputAttached: await address.count(),
+        draft: await address.inputValue(),
+        covered: await coverState(retained),
+        drawerReceivesPointer: await drawerReceivesPointer(),
+        sameDocument: await retained.evaluate(() => performance.timeOrigin) === initialDocument,
       }
-      const draftDuringRetry = duringRetry.inputAttached > 0 ? await address.inputValue().catch(() => null) : null
-      console.info('L06 identity retry state', JSON.stringify({ ...duringRetry, draftDuringRetry }))
-      expect.soft(duringRetry).toEqual({ dialog: true, error: false, inputAttached: 1 })
-      expect.soft(draftDuringRetry).toBe(draft)
+      console.info('L06 identity keyboard retry state', JSON.stringify(duringRetry))
+      expect(duringRetry).toEqual({
+        dialog: true,
+        bootFailurePage: false,
+        inputAttached: 1,
+        draft,
+        covered: {
+          backgroundHidden: true,
+          backgroundInert: true,
+          backgroundAriaHidden: 'true',
+          dialogOpen: true,
+        },
+        drawerReceivesPointer: false,
+        sameDocument: true,
+      })
 
       app.me.release()
       await confirmation.waitFor({ state: 'hidden' })
       await address.waitFor()
       const afterRetry = {
         attempts: renewalReads().length,
+        transientFailures: app.renewalMe503Served(),
         draft: await address.inputValue(),
-        effective: await retained.evaluate(key => localStorage.getItem(key), STORAGE_KEYS.apiBase),
-        sameDocument: await retained.evaluate(() => performance.timeOrigin) === document,
+        effective: await readBase(),
+        sameDocument: await retained.evaluate(() => performance.timeOrigin) === initialDocument,
+        restored: await coverState(retained),
+        drawerReceivesPointer: await drawerReceivesPointer(),
       }
       console.info('L06 identity retry confirmed', JSON.stringify(afterRetry))
-      expect(afterRetry.attempts).toBe(2)
+      expect(afterRetry.attempts).toBe(4)
+      expect(afterRetry.transientFailures).toBe(3)
       expect(afterRetry.draft).toBe(draft)
       expect(afterRetry.effective).toBeNull()
       expect(afterRetry.sameDocument).toBe(true)
+      expect(afterRetry.restored).toEqual({
+        backgroundHidden: false,
+        backgroundInert: false,
+        backgroundAriaHidden: null,
+        dialogOpen: false,
+      })
+      expect(afterRetry.drawerReceivesPointer).toBe(true)
       expect(await retained.getByText('服务器连接', { exact: true }).isVisible()).toBe(true)
+      await drawerClose.click()
+      await expect.poll(() => retained.locator('.pim-drawer-left').count()).toBe(0)
     } finally {
       await app.close()
     }
-  }, 75_000)
+  }, 120_000)
 })
