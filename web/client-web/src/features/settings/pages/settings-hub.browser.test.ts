@@ -3,7 +3,10 @@ import { existsSync } from 'node:fs'
 import { chromium, type Browser, type Locator, type Page, type Response } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { runSettingsAcceptance, startSettingsServers } from './settings-hub-browser-fixture'
-import { checkPeerIdentity, checkRecycleEntry, createRecycledCalendar, holdCurrentCalendarFilter, type SettingsActor } from './settings-hub-session.browser'
+import {
+  checkAdminUsersAfterSwitch, checkDraftDuringRefresh, checkPeerIdentity, checkRecycleEntry,
+  createRecycledCalendar, holdAdminUsers, holdCurrentCalendarFilter, holdGet, readSettingsActor, type SettingsActor,
+} from './settings-hub-session.browser'
 
 const preferences = '/api/v1/native-notes/processing/preferences'
 type Preference = { autoProcessingEnabled: boolean; revision: string }
@@ -240,6 +243,7 @@ describe.skipIf(!runSettingsAcceptance())('N03 双服设置验收', () => {
   let administrator: string
   const adminName = 'n03-admin'
   const memberName = 'n03-member'
+  const secondaryMemberName = 'n03-member-b'
   const adminPassword = 'N03!' + randomBytes(16).toString('hex')
   const memberPassword = 'N03!' + randomBytes(16).toString('hex')
   const post = (path: string, body: object, token?: string) => fetch(servers.primary.origin + path, {
@@ -262,6 +266,20 @@ describe.skipIf(!runSettingsAcceptance())('N03 双服设置验收', () => {
     administrator = (await seedLogin.json()).data.accessToken
     expect((await post('/api/v1/admin/users', { username: memberName, displayName: memberName,
       email: 'n03-member@example.invalid', password: memberPassword, role: 'user' }, administrator)).status).toBe(201)
+
+    const secondLogin = await fetch(servers.secondary.origin + '/api/v1/auth/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: adminName, password: adminPassword }),
+    })
+    expect(secondLogin.status).toBe(200)
+    const secondarySession = (await secondLogin.json()).data
+    const secondMember = await fetch(servers.secondary.origin + '/api/v1/admin/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + secondarySession.accessToken },
+      body: JSON.stringify({ username: secondaryMemberName, displayName: secondaryMemberName,
+        email: 'n03-member-b@example.invalid', password: memberPassword, role: 'user' }),
+    })
+    expect(secondMember.status).toBe(201)
 
     browser = await chromium.launch({ executablePath: existsSync(chromium.executablePath()) ? chromium.executablePath() : '/usr/bin/google-chrome' })
   }, 20 * 60_000)
@@ -451,6 +469,53 @@ describe.skipIf(!runSettingsAcceptance())('N03 双服设置验收', () => {
         return signIn(writer, adminName, adminPassword, 'admin')
       }, peerDocument)
       expect(second.id).not.toBe(first.id)
+    } finally {
+      await context.close()
+    }
+  }, 120_000)
+
+  it('R2-A 保留管理员标签切服后的首帧、真实列表与迟到结果属于当前服务', async () => {
+    const context = await newContext()
+    try {
+      const writer = await context.newPage()
+      await writer.goto(servers.primary.origin + '/settings')
+      const primary = await signIn(writer, adminName, adminPassword, 'admin')
+      const peer = await context.newPage()
+      await peer.goto(servers.primary.origin + '/settings')
+      const peerDocument = await peer.evaluate(() => performance.timeOrigin)
+      const openUsers = () => card(peer, '组织', '用户管理').click()
+      const held = await holdAdminUsers(peer, primary, browserSessions.get(writer)!, memberName, openUsers)
+      await home(peer)
+
+      const meGate = await holdGet(peer, servers.secondary.origin, '/api/v1/auth/me')
+      const confirm = peer.waitForResponse(r => r.url() === servers.secondary.origin + '/api/v1/auth/me' && r.status() === 200)
+      await selectServer(writer, servers.secondary.origin)
+      const secondary = await signIn(writer, adminName, adminPassword, 'admin')
+      const me = await confirm
+      expect(secondary.id).not.toBe(primary.id)
+      const authorization = browserSessions.get(writer)!
+      await readSettingsActor(me, secondary, authorization)
+      await meGate.wait()
+      await meGate.release()
+      await checkAdminUsersAfterSwitch(peer, secondary, authorization, held, secondaryMemberName, openUsers)
+      expect(await peer.evaluate(() => performance.timeOrigin)).toBe(peerDocument)
+    } finally {
+      await context.close()
+    }
+  }, 120_000)
+
+  it('R2-B 保留标签同一身份续期时遮挡操作并保留服务器地址草稿', async () => {
+    const context = await newContext()
+    try {
+      const writer = await context.newPage()
+      await writer.goto(servers.primary.origin + '/settings')
+      await signIn(writer, adminName, adminPassword, 'admin')
+      await selectServer(writer, servers.secondary.origin)
+      const secondary = await signIn(writer, adminName, adminPassword, 'admin')
+      const peer = await context.newPage()
+      await peer.goto(servers.primary.origin + '/settings/server')
+      await checkDraftDuringRefresh(peer, writer, secondary, browserSessions.get(writer)!,
+        servers.primary.origin, () => card(writer, '组织', '用户管理').click())
     } finally {
       await context.close()
     }

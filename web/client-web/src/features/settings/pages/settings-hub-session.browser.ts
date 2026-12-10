@@ -3,8 +3,11 @@ import { expect } from 'vitest'
 
 export type SettingsActor = { id: string; username: string; role: string; server: string }
 type BinItem = { id: string; title: string }
+type AdminMember = { id: string; username: string; displayName: string | null; isActive: boolean }
+type MemberCard = { label: string; mine: boolean }
 const binPath = '/api/v1/calendar/recycle-bin'
 const mePath = '/api/v1/auth/me'
+const usersPath = '/api/v1/admin/users'
 
 function evidence(step: string, fields: Record<string, unknown>) {
   console.info('N03 evidence ' + JSON.stringify({ step, ...fields }))
@@ -12,7 +15,7 @@ function evidence(step: string, fields: Record<string, unknown>) {
 
 // Delay delivery only after the actual service has responded. Playwright still sees
 // the original HTTP response; the browser uses its own credentials and response body.
-async function holdGet(page: Page, server: string, path: typeof binPath | typeof mePath, type?: string) {
+export async function holdGet(page: Page, server: string, path: string, type?: string) {
   if (new URL(server).hostname !== '127.0.0.1') throw new Error('Expected the disposable settings Test server')
   const gate = await page.evaluateHandle(({ server, path, type }) => {
     const original = window.fetch
@@ -22,7 +25,8 @@ async function holdGet(page: Page, server: string, path: typeof binPath | typeof
     const wrapped: typeof fetch = async (...args) => {
       const response = await original.apply(window, args)
       const url = new URL(response.url)
-      if (response.ok && url.origin === server && url.pathname === path &&
+      if ((args[1]?.method ?? 'GET') === 'GET' &&
+        response.ok && url.origin === server && url.pathname === path &&
         (!type || url.searchParams.get('type') === type)) {
         held++
         await wait
@@ -39,6 +43,13 @@ async function holdGet(page: Page, server: string, path: typeof binPath | typeof
     wait: () => expect.poll(() => gate.evaluate(g => g.count()), { timeout: 10_000 }).toBeGreaterThan(0),
     release: async () => { await gate.evaluate(g => g.release()); await gate.dispose() },
   }
+}
+
+export async function readSettingsActor(response: Response, expected: SettingsActor, authorization: string) {
+  const { id, username, role } = (await response.json()).data
+  expect({ id, username, role, server: new URL(response.url()).origin }).toEqual(expected)
+  expect(response.status()).toBe(200)
+  expect(await response.request().headerValue('authorization') === authorization).toBe(true)
 }
 
 export async function createRecycledCalendar(actor: SettingsActor, authorization: string, title: string): Promise<BinItem> {
@@ -184,4 +195,183 @@ export async function checkPeerIdentity(peer: Page, server: string, switchAccoun
   evidence('peer-confirmation', { webOrigin: new URL(peer.url()).origin, server, id, username, role, sameDocument: true,
     pending: [directPending, hubPending], ai, users, organization, directResult })
   return actor
+}
+
+async function adminList(response: Response, actor: SettingsActor, authorization: string) {
+  expect(new URL(response.url()).origin).toBe(actor.server)
+  expect(response.request().method()).toBe('GET')
+  expect(response.status()).toBe(200)
+  expect(await response.request().headerValue('authorization') === authorization).toBe(true)
+  const { data } = await response.json() as { data: AdminMember[] }
+  return data.map(({ id, username, displayName, isActive }) => ({ id, username, displayName, isActive }))
+}
+
+function expectedCards(members: AdminMember[], owner: string): MemberCard[] {
+  return members.map(member => ({ label: member.displayName || member.username, mine: member.id === owner }))
+}
+
+async function observeUserCards(page: Page) {
+  return page.evaluateHandle(() => {
+    const states: MemberCard[][] = []
+    let first: MemberCard[] | undefined
+    let paints = 0
+    let frame: number
+    function sample() {
+      const heading = document.querySelector('main h1')
+      if (location.pathname !== '/settings/users' || heading?.textContent !== '用户管理' ||
+          !heading.getClientRects().length) return
+      const cards = Array.from(document.querySelectorAll('main button'))
+        .filter(button => button.textContent?.trim() === '重置密码' && button.getClientRects().length)
+        .map(button => {
+          const identity = button.parentElement?.previousElementSibling
+          return {
+            label: identity?.querySelector('span.truncate')?.textContent ?? '',
+            mine: Array.from(identity?.querySelectorAll('span') ?? []).some(span => span.textContent === '我'),
+          }
+        })
+      if (JSON.stringify(states.at(-1)) !== JSON.stringify(cards)) states.push(cards)
+      return cards
+    }
+    const changes = new MutationObserver(sample)
+    changes.observe(document.body, { childList: true, characterData: true, subtree: true })
+    function paint() {
+      const cards = sample()
+      if (cards) {
+        first ??= cards
+        paints++
+      }
+      frame = requestAnimationFrame(paint)
+    }
+    frame = requestAnimationFrame(paint)
+    return {
+      snapshot: () => ({ first, states, paints }),
+      stop() { changes.disconnect(); cancelAnimationFrame(frame) },
+    }
+  })
+}
+
+export async function holdAdminUsers(page: Page, actor: SettingsActor, authorization: string,
+  sample: string, open: () => Promise<void>) {
+  const path = actor.server + usersPath
+  const [initial] = await Promise.all([
+    page.waitForResponse(r => r.url() === path && r.request().method() === 'GET'),
+    open(),
+  ])
+  const members = await adminList(initial, actor, authorization)
+  expect(members.some(member => member.username === sample)).toBe(true)
+  const card = page.getByText(sample, { exact: true })
+  await card.waitFor()
+  const mine = page.getByText('我', { exact: true })
+  await mine.waitFor()
+  const firstReadAt = performance.now()
+
+  const gate = await holdGet(page, actor.server, usersPath)
+  page.once('dialog', dialog => void dialog.accept())
+  const [older] = await Promise.all([
+    page.waitForResponse(r => r.url() === path && r.request().method() === 'GET'),
+    card.locator('../..').getByRole('button', { name: '停用', exact: true }).click(),
+  ])
+  const heldMembers = await adminList(older, actor, authorization)
+  expect(heldMembers.find(member => member.username === sample)?.isActive).toBe(false)
+  await gate.wait()
+  evidence('admin-old-list', { server: actor.server, owner: actor.id, status: older.status(),
+    sameSession: true, members, heldMembers, sample, mineVisible: await mine.isVisible() })
+  return { members, sample, firstReadAt, release: gate.release }
+}
+
+export async function checkAdminUsersAfterSwitch(page: Page, actor: SettingsActor, authorization: string,
+  oldList: Awaited<ReturnType<typeof holdAdminUsers>>, sample: string, open: () => Promise<void>) {
+  await page.bringToFront()
+  const frames = await observeUserCards(page)
+  const gate = await holdGet(page, actor.server, usersPath)
+  const read = page.waitForResponse(r => r.url() === actor.server + usersPath && r.request().method() === 'GET')
+  // A stale fresh cache can render without making the required new GET.
+  void read.catch(() => {})
+  await open()
+  await page.getByRole('heading', { name: '用户管理', exact: true, level: 1 }).waitFor()
+  await nextPaint(page)
+  const initial = await frames.evaluate(observed => observed.snapshot())
+  evidence('admin-first-paint', { server: actor.server, owner: actor.id, first: initial.first, displayed: initial.states })
+  expect(initial.paints).toBeGreaterThan(0)
+  expect(initial.states.flat().some(card => card.label === oldList.sample)).toBe(false)
+
+  const response = await read
+  const members = await adminList(response, actor, authorization)
+  expect(members.some(member => member.username === sample)).toBe(true)
+  const expected = expectedCards(members, actor.id)
+  expect(expected.filter(card => card.mine)).toHaveLength(1)
+  expect(members.some(member => oldList.members.some(old => old.id === member.id))).toBe(false)
+  await gate.wait()
+  await gate.release()
+  await page.getByText('我', { exact: true }).waitFor()
+  await oldList.release()
+  await nextPaint(page)
+  const states = await frames.evaluate(observed => {
+    const snapshot = observed.snapshot()
+    observed.stop()
+    return snapshot
+  })
+  await frames.dispose()
+  expect(states.states.flat().every(card => expected.some(wanted => wanted.label === card.label &&
+    (card.mine ? wanted.mine : true)))).toBe(true)
+  expect(states.states.at(-1)).toEqual(expected)
+  const elapsedMs = Math.ceil(performance.now() - oldList.firstReadAt)
+  expect(elapsedMs).toBeLessThan(30_000)
+  evidence('admin-new-list', { server: actor.server, owner: actor.id, role: actor.role, status: response.status(),
+    sameSession: true, members, ...states, elapsedMs, releasedPrevious: true })
+}
+
+export async function checkDraftDuringRefresh(peer: Page, writer: Page, actor: SettingsActor,
+  originalAuthorization: string, draft: string, openWriterUsers: () => Promise<void>) {
+  const input = peer.getByLabel('API 地址')
+  const readBase = () => peer.evaluate(() => localStorage.getItem('pim.apiBase'))
+  const effective = await readBase()
+  expect(effective).toBe(actor.server)
+  expect(await input.inputValue()).toBe(effective)
+  const documentStart = await peer.evaluate(() => performance.timeOrigin)
+  await input.fill(draft)
+  const save = peer.getByRole('button', { name: '保存并重新登录' })
+  const testConnection = peer.getByRole('button', { name: '测试连接' })
+  expect(await save.isEnabled()).toBe(true)
+  expect(await testConnection.isEnabled()).toBe(true)
+  const gate = await holdGet(peer, actor.server, mePath)
+
+  // Trigger the app's ordinary 401 → refresh → replay against the isolated
+  // service without waiting for the real access token to expire.
+  await writer.route(actor.server + usersPath, async route => {
+    const headers = { ...route.request().headers() }
+    delete headers.authorization
+    await route.continue({ headers })
+  }, { times: 1 })
+  const [denied, refreshed, replayed, me] = await Promise.all([
+    writer.waitForResponse(r => r.url() === actor.server + usersPath && r.status() === 401),
+    writer.waitForResponse(r => r.url() === actor.server + '/api/v1/auth/refresh' && r.request().method() === 'POST'),
+    writer.waitForResponse(r => r.url() === actor.server + usersPath && r.status() === 200),
+    peer.waitForResponse(r => r.url() === actor.server + mePath && r.status() === 200),
+    openWriterUsers(),
+  ])
+  expect(denied.request().method()).toBe('GET')
+  expect(refreshed.status()).toBe(200)
+  const authorization = 'Bearer ' + (await refreshed.json()).data.accessToken
+  expect(authorization !== originalAuthorization).toBe(true)
+  expect(await replayed.request().headerValue('authorization') === authorization).toBe(true)
+  expect(await me.request().headerValue('authorization') === authorization).toBe(true)
+  await readSettingsActor(me, actor, authorization)
+  await gate.wait()
+  await peer.bringToFront()
+  await nextPaint(peer)
+  const pending = { input: await input.isVisible(), testConnection: await testConnection.isVisible(),
+    save: await save.isVisible(), effective: await readBase() }
+  expect(pending).toEqual({ input: false, testConnection: false, save: false, effective })
+  await peer.keyboard.type('blocked')
+  await gate.release()
+  await input.waitFor()
+  const after = await input.inputValue()
+  evidence('same-identity-draft', { server: actor.server, owner: actor.id, role: actor.role, denied: denied.status(),
+    refresh: refreshed.status(), replay: replayed.status(), me: me.status(), currentSession: true,
+    draft, before: effective, pending, after, effectiveAfter: await readBase(),
+    sameDocument: await peer.evaluate(() => performance.timeOrigin) === documentStart })
+  expect(after).toBe(draft)
+  expect(await readBase()).toBe(effective)
+  expect(await peer.evaluate(() => performance.timeOrigin)).toBe(documentStart)
 }
