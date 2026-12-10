@@ -253,18 +253,35 @@ interface McpClient {
 }
 
 export function McpSettingsPage() {
+  const { user, booting } = useAuth()
+  if (!user || booting) return null
+  const server = new URL(apiUrl('/'), window.location.origin).href
+  return <McpSettingsList key={JSON.stringify([server, user.id])} server={server} userId={user.id} />
+}
+
+function McpSettingsList({ server, userId }: { server: string; userId: string }) {
   const qc = useQueryClient()
   /* 固定 10 秒轮询（规格） */
-  const clients = useQuery({ queryKey: ['mcp', 'clients'], queryFn: () => apiGet<McpClient[]>('/api/v1/mcp/clients'), refetchInterval: 10_000 })
-  const activity = useQuery({
-    queryKey: ['mcp', 'activity'],
-    queryFn: () => apiGet<McpActivityEntry[]>('/api/v1/mcp/activity'),
+  const clients = useQuery({
+    queryKey: ['mcp', 'clients', server, userId],
+    queryFn: ({ signal }) => apiGet<McpClient[]>('/api/v1/mcp/clients', { signal }),
     refetchInterval: 10_000,
+    refetchOnMount: 'always',
+    placeholderData: undefined,
+  })
+  const activity = useQuery({
+    queryKey: ['mcp', 'activity', server, userId],
+    queryFn: ({ signal }) => apiGet<McpActivityEntry[]>('/api/v1/mcp/activity', { signal }),
+    refetchInterval: 10_000,
+    refetchOnMount: 'always',
+    placeholderData: undefined,
   })
   const catalog = useQuery({
-    queryKey: ['mcp', 'catalog'],
-    queryFn: () => apiGet<{ read: { name: string; group: string; description: string }[]; write: { name: string; group: string; description: string }[] }>('/api/v1/mcp/catalog'),
+    queryKey: ['mcp', 'catalog', server, userId],
+    queryFn: ({ signal }) => apiGet<{ read: { name: string; group: string; description: string }[]; write: { name: string; group: string; description: string }[] }>('/api/v1/mcp/catalog', { signal }),
     staleTime: Infinity,
+    refetchOnMount: 'always',
+    placeholderData: undefined,
   })
   const [newOpen, setNewOpen] = useState(false)
   const [newName, setNewName] = useState('')
@@ -1233,14 +1250,31 @@ const RESET_HINT = {
 } as const
 
 export function AdminUsersPage() {
+  const { user, booting } = useAuth()
+  if (!user || booting) return null
+  const server = new URL(apiUrl('/'), window.location.origin).href
+  return <AdminUsersList key={JSON.stringify([server, user.id])} server={server} userId={user.id} />
+}
+
+function AdminUsersList({ server, userId }: { server: string; userId: string }) {
   const qc = useQueryClient()
-  const me = useQuery({ queryKey: ['auth', 'me'], queryFn: () => apiGet<{ id: string }>('/api/v1/auth/me') })
-  const users = useQuery({ queryKey: ['admin', 'users'], queryFn: () => apiGet<AdminUser[]>('/api/v1/admin/users') })
+  const me = useQuery({
+    queryKey: ['auth', 'me', server, userId],
+    queryFn: ({ signal }) => apiGet<{ id: string }>('/api/v1/auth/me', { signal }),
+    refetchOnMount: 'always',
+    placeholderData: undefined,
+  })
+  const users = useQuery({
+    queryKey: ['admin', 'users', server, userId],
+    queryFn: ({ signal }) => apiGet<AdminUser[]>('/api/v1/admin/users', { signal }),
+    refetchOnMount: 'always',
+    placeholderData: undefined,
+  })
   const [error, setError] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
   const [resetTarget, setResetTarget] = useState<AdminUser | null>(null)
 
-  const invalidate = () => void qc.invalidateQueries({ queryKey: ['admin', 'users'] })
+  const invalidate = () => void qc.invalidateQueries({ queryKey: ['admin', 'users', server, userId] })
 
   async function run(fn: () => Promise<unknown>, okMessage: string) {
     setError(null)
@@ -1272,7 +1306,7 @@ export function AdminUsersPage() {
         <div className="mb-3 rounded-ctl border border-crit-border bg-crit-soft px-3 py-2 text-[13px] text-crit">{error}</div>
       )}
       <div className="space-y-2">
-        {users.isLoading
+        {users.isPending
           ? Array.from({ length: 3 }, (_, i) => <Skeleton key={i} className="h-16" />)
           : (users.data ?? []).map((u) => (
               <Card key={u.id} className="flex flex-wrap items-center gap-3 p-4">

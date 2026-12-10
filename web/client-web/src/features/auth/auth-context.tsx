@@ -1,4 +1,4 @@
-import { Activity, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { authApi } from '@/api/auth'
@@ -60,27 +60,47 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [bootNonce, setBootNonce] = useState(0)
   const queryClient = useQueryClient()
   const browserIdentity = useRef<BrowserIdentity | null>(null)
-  const [routeGeneration, setRouteGeneration] = useState(0)
   const [confirmingBrowserIdentity, setConfirmingBrowserIdentity] = useState(false)
   const pendingBrowserRead = useRef<{ server: string; token: string } | null>(null)
+  const userRef = useRef<UserInfo | null>(null)
 
   const [bootError, setBootError] = useState(false)
   const [hostStatus, setHostStatus] = useState<HostStatus>('pending')
   const [hostAuthenticated, setHostAuthenticated] = useState(false)
   const [hostLogoutError, setHostLogoutError] = useState(false)
+  const confirmStatusRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!confirmingBrowserIdentity) return
+    const active = document.activeElement
+    if (active instanceof HTMLElement) active.blur()
+    confirmStatusRef.current?.focus()
+    const block = (event: KeyboardEvent) => {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    window.addEventListener('keydown', block, true)
+    return () => window.removeEventListener('keydown', block, true)
+  }, [confirmingBrowserIdentity])
+
+  userRef.current = user
+
+  const discardBrowserQueries = useCallback(() => {
+    // After /auth/me confirms a different identity, drop cached results and
+    // abort in-flight observers so a late previous-identity response cannot land.
+    void queryClient.cancelQueries(undefined, { revert: true })
+    queryClient.clear()
+  }, [queryClient])
 
   const commitBrowserIdentity = useCallback((nextUser: UserInfo | null, server: string) => {
     const previous = browserIdentity.current
     const next = nextUser ? { id: nextUser.id, role: nextUser.role, server } : null
     if (previous && (previous.server !== next?.server || previous.id !== next?.id || previous.role !== next?.role)) {
-      // Destroy the previous identity's cached queries and in-flight results
-      // before rendering observers for the newly confirmed identity.
-      queryClient.clear()
-      setRouteGeneration(generation => generation + 1)
+      discardBrowserQueries()
     }
     browserIdentity.current = next
     setUser(nextUser)
-  }, [queryClient])
+  }, [discardBrowserQueries])
 
   const resetBrowserSession = useCallback(() => {
     pendingBrowserRead.current = null
@@ -113,7 +133,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const read = { server, token }
       pendingBrowserRead.current = read
       setBootError(false)
-      const retained = browserIdentity.current !== null
+      // Same-identity renewal keeps the live page mounted and covers it.
+      // After logout or a server reset the user is already null, so boot
+      // (or stay on /login) until /auth/me confirms the replacement.
+      const retained = userRef.current !== null
       setConfirmingBrowserIdentity(retained)
       setBooting(!retained)
       let me: UserInfo | null = null
@@ -328,11 +351,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   return (
     <AuthContext.Provider value={value}>
-      <Activity key={routeGeneration} mode={confirmingBrowserIdentity ? 'hidden' : 'visible'}>
+      <div
+        className={confirmingBrowserIdentity ? 'invisible' : undefined}
+        aria-hidden={confirmingBrowserIdentity || undefined}
+        inert={confirmingBrowserIdentity || undefined}
+      >
         {children}
-      </Activity>
+      </div>
       {confirmingBrowserIdentity && (
-        <div className="grid min-h-dvh place-items-center" role="status">
+        <div
+          ref={confirmStatusRef}
+          className="fixed inset-0 z-50 grid min-h-dvh place-items-center bg-surface"
+          role="status"
+          tabIndex={-1}
+          aria-busy="true"
+          onKeyDownCapture={event => {
+            event.preventDefault()
+            event.stopPropagation()
+          }}
+        >
           <Spinner className="size-6" />
         </div>
       )}

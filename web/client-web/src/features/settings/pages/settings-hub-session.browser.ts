@@ -289,6 +289,8 @@ export async function checkAdminUsersAfterSwitch(page: Page, actor: SettingsActo
   await page.bringToFront()
   await releaseIdentity()
   await page.getByRole('heading', { name: '用户管理', exact: true, level: 1 }).waitFor()
+  expect(await page.getByText(oldList.sample, { exact: true }).count()).toBe(0)
+  expect(await page.getByText('我', { exact: true }).count()).toBe(0)
   const [response, ownResponse] = await Promise.all([read, ownRead])
   await readSettingsActor(ownResponse, actor, authorization)
   const members = await adminList(response, actor, authorization)
