@@ -1,12 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { chromium, type Locator, type Page, type Response } from 'playwright'
-import { expect, it } from 'vitest'
-import { runSettingsAcceptance, withSettingsServers } from './settings-hub-browser-fixture'
+import { chromium, type Browser, type Locator, type Page, type Response } from 'playwright'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { runSettingsAcceptance, startSettingsServers } from './settings-hub-browser-fixture'
+import { checkPeerIdentity, checkRecycleEntry, createRecycledCalendar, holdCurrentCalendarFilter, type SettingsActor } from './settings-hub-session.browser'
 
 const preferences = '/api/v1/native-notes/processing/preferences'
 type Preference = { autoProcessingEnabled: boolean; revision: string }
-type Actor = { id: string; username: string; role: string; server: string }
+type Actor = SettingsActor
 const browserSessions = new WeakMap<Page, string>()
 
 function record(step: string, values: Record<string, unknown>) {
@@ -233,18 +234,23 @@ async function selectServer(page: Page, destination: string) {
   record('server-selection', { destination, immediatePath, automaticLogin: true })
 }
 
-it.skipIf(!runSettingsAcceptance())('N03 设置壳在同一浏览器切换身份、导航并独立读回双方的服务端偏好', async () => {
-  await withSettingsServers(async (primary, secondary) => {
-    const origin = primary.origin
-    const adminName = 'n03-admin'
-    const memberName = 'n03-member'
-    const adminPassword = 'N03!' + randomBytes(16).toString('hex')
-    const memberPassword = 'N03!' + randomBytes(16).toString('hex')
-    const post = (path: string, body: object, token?: string) => fetch(origin + path, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
-      body: JSON.stringify(body),
-    })
-    for (const server of [primary, secondary]) {
+describe.skipIf(!runSettingsAcceptance())('N03 双服设置验收', () => {
+  let servers: Awaited<ReturnType<typeof startSettingsServers>>
+  let browser: Browser
+  let administrator: string
+  const adminName = 'n03-admin'
+  const memberName = 'n03-member'
+  const adminPassword = 'N03!' + randomBytes(16).toString('hex')
+  const memberPassword = 'N03!' + randomBytes(16).toString('hex')
+  const post = (path: string, body: object, token?: string) => fetch(servers.primary.origin + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+    body: JSON.stringify(body),
+  })
+  const newContext = () => browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' })
+
+  beforeAll(async () => {
+    servers = await startSettingsServers()
+    for (const server of [servers.primary, servers.secondary]) {
       const result = await fetch(server.origin + '/api/setup/initialize', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: server.bootstrap, username: adminName, password: adminPassword }),
@@ -253,13 +259,26 @@ it.skipIf(!runSettingsAcceptance())('N03 设置壳在同一浏览器切换身份
     }
     const seedLogin = await post('/api/v1/auth/login', { username: adminName, password: adminPassword })
     expect(seedLogin.status).toBe(200)
-    const administrator = (await seedLogin.json()).data.accessToken as string
+    administrator = (await seedLogin.json()).data.accessToken
     expect((await post('/api/v1/admin/users', { username: memberName, displayName: memberName,
       email: 'n03-member@example.invalid', password: memberPassword, role: 'user' }, administrator)).status).toBe(201)
 
-    const browser = await chromium.launch({ executablePath: existsSync(chromium.executablePath()) ? chromium.executablePath() : '/usr/bin/google-chrome' })
+    browser = await chromium.launch({ executablePath: existsSync(chromium.executablePath()) ? chromium.executablePath() : '/usr/bin/google-chrome' })
+  }, 20 * 60_000)
+
+  afterAll(async () => {
     try {
-      const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' })
+      await browser?.close()
+    } finally {
+      await servers?.close()
+    }
+  }, 120_000)
+
+  it('设置壳在同一浏览器切换身份、导航并独立读回双方的服务端偏好', async () => {
+    const { primary, secondary } = servers
+    const origin = primary.origin
+    const context = await newContext()
+    try {
       const page = await context.newPage()
       await page.goto(origin + '/settings')
       const admin = await signIn(page, adminName, adminPassword, 'admin')
@@ -353,13 +372,87 @@ it.skipIf(!runSettingsAcceptance())('N03 设置壳在同一浏览器切换身份
       expect(await other.evaluate(() => localStorage.getItem('pim.apiBase'))).toBeNull()
       record('browser-local-server', { valueAfterAccountSwitch: origin, freshContext: null })
       await clean.close()
-      return {
-        primary: [{ owner: admin.id, enabled: adminSaved.autoProcessingEnabled, revision: adminSaved.revision },
-          { owner: member.id, enabled: memberSaved.autoProcessingEnabled, revision: memberSaved.revision }],
-        secondary: [{ owner: secondAdmin.id, enabled: secondSaved.autoProcessingEnabled, revision: secondSaved.revision }],
-      }
+      await servers.verifyOwners('primary', [
+        { owner: admin.id, enabled: adminSaved.autoProcessingEnabled, revision: adminSaved.revision },
+        { owner: member.id, enabled: memberSaved.autoProcessingEnabled, revision: memberSaved.revision },
+      ])
+      await servers.verifyOwners('secondary', [
+        { owner: secondAdmin.id, enabled: secondSaved.autoProcessingEnabled, revision: secondSaved.revision },
+      ])
     } finally {
-      await browser.close()
+      await context.close()
     }
-  })
-}, 20 * 60_000)
+  }, 5 * 60_000)
+
+  it('R1 回收站首帧、占位和在途列表按服务与当前账号显示', async () => {
+    const context = await newContext()
+    try {
+      const page = await context.newPage()
+      await page.goto(servers.primary.origin + '/settings')
+      const documentStart = await page.evaluate(() => performance.timeOrigin)
+      const admin = await signIn(page, adminName, adminPassword, 'admin')
+      const adminSession = browserSessions.get(page)!
+      const adminItem = await createRecycledCalendar(admin, adminSession, 'N03 主服管理员日历')
+      const started = performance.now()
+      await checkRecycleEntry(page, admin, adminSession, adminItem)
+      const releaseFilter = await holdCurrentCalendarFilter(page, admin, adminSession, adminItem)
+
+      await signOut(page)
+      const member = await signIn(page, memberName, memberPassword, 'user')
+      const memberSession = browserSessions.get(page)!
+      const memberItem = await createRecycledCalendar(member, memberSession, 'N03 主服成员日历')
+      expect(memberItem.id).not.toBe(adminItem.id)
+      await checkRecycleEntry(page, member, memberSession, memberItem, releaseFilter)
+      const elapsedMs = Math.ceil(performance.now() - started)
+      expect(elapsedMs).toBeLessThan(30_000)
+      record('recycle-account-switch', { from: admin.id, to: member.id, server: member.server, elapsedMs })
+
+      await signOut(page)
+      const returned = await signIn(page, adminName, adminPassword, 'admin')
+      expect(returned).toEqual(admin)
+      await checkRecycleEntry(page, returned, browserSessions.get(page)!, adminItem)
+
+      await selectServer(page, servers.secondary.origin)
+      const second = await signIn(page, adminName, adminPassword, 'admin')
+      expect(second.server).toBe(servers.secondary.origin)
+      const secondSession = browserSessions.get(page)!
+      const secondItem = await createRecycledCalendar(second, secondSession, 'N03 次服管理员日历')
+      await checkRecycleEntry(page, second, secondSession, secondItem)
+      expect(await page.evaluate(() => performance.timeOrigin)).toBe(documentStart)
+    } finally {
+      await context.close()
+    }
+  }, 120_000)
+
+  it('R2 同源保留标签在换号与切服后自行核对身份、设置入口和管理员直达', async () => {
+    const context = await newContext()
+    try {
+      const writer = await context.newPage()
+      await writer.goto(servers.primary.origin + '/settings')
+      const first = await signIn(writer, adminName, adminPassword, 'admin')
+      const peer = await context.newPage()
+      const [initial] = await Promise.all([
+        peer.waitForResponse(r => r.url() === first.server + '/api/v1/auth/me'),
+        peer.goto(first.server + '/settings'),
+      ])
+      expect((await initial.json()).data.id).toBe(first.id)
+      const peerDocument = await peer.evaluate(() => performance.timeOrigin)
+      await card(peer, '组织', '用户管理').click()
+      await peer.getByRole('heading', { level: 1, name: '用户管理' }).waitFor()
+      await home(peer)
+
+      const member = await checkPeerIdentity(peer, first.server, async () => {
+        await signOut(writer)
+        return signIn(writer, memberName, memberPassword, 'user')
+      }, peerDocument)
+      expect(member.id).not.toBe(first.id)
+      const second = await checkPeerIdentity(peer, servers.secondary.origin, async () => {
+        await selectServer(writer, servers.secondary.origin)
+        return signIn(writer, adminName, adminPassword, 'admin')
+      }, peerDocument)
+      expect(second.id).not.toBe(first.id)
+    } finally {
+      await context.close()
+    }
+  }, 120_000)
+})

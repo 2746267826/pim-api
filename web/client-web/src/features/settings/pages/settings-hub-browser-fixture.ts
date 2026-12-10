@@ -24,7 +24,7 @@ type OwnerPreference = { owner: string; enabled: boolean; revision: string }
 type Site = 'primary' | 'secondary'
 type Server = { origin: string; bootstrap: string }
 
-export async function withSettingsServers(check: (first: Server, second: Server) => Promise<Record<Site, OwnerPreference[]>>) {
+export async function startSettingsServers() {
   const { stdout } = await exec('git', ['rev-parse', 'HEAD'], { cwd: root })
   const head = stdout.trim()
   const webSha = head.slice(0, 7)
@@ -76,6 +76,15 @@ export async function withSettingsServers(check: (first: Server, second: Server)
     console.info('N03 evidence ' + JSON.stringify({ step: 'database-readback', head, database: `n03_${site}`, rows: actual }))
   }
 
+  async function close() {
+    try {
+      await Promise.all([compose('primary', 'down', '--volumes', '--remove-orphans'),
+        compose('secondary', 'down', '--volumes', '--remove-orphans')])
+    } finally {
+      await rm(temp, { recursive: true, force: true })
+    }
+  }
+
   try {
     await writeFile(override, JSON.stringify({ services: { api: {
       image, pull_policy: 'never',
@@ -85,15 +94,9 @@ export async function withSettingsServers(check: (first: Server, second: Server)
     const first = await start('primary')
     webOrigin = first.origin
     const second = await start('secondary')
-    const expected = await check(first, second)
-    await verifyOwners('primary', expected.primary)
-    await verifyOwners('secondary', expected.secondary)
-  } finally {
-    try {
-      await Promise.all([compose('primary', 'down', '--volumes', '--remove-orphans'),
-        compose('secondary', 'down', '--volumes', '--remove-orphans')])
-    } finally {
-      await rm(temp, { recursive: true, force: true })
-    }
+    return { primary: first, secondary: second, verifyOwners, close }
+  } catch (error) {
+    await close()
+    throw error
   }
 }

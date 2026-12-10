@@ -8,6 +8,8 @@ import { downloadCsv, downloadJson } from '@/lib/download'
 import { formatTime } from '@/lib/datetime'
 
 import { notifyError, notifySuccess } from '@/lib/notify'
+import { useAuth } from '@/features/auth/auth-context'
+import { apiUrl } from '@/lib/apiBase'
 import { Button, Card, CardTitle, Chip, ConfirmDialog, Dialog, DialogBody, DialogClose, DialogContent, DialogFooter, DialogHeader, EmptyState, InlineAlert, Input, Label, PageHeader, Segmented, Select, Skeleton, StatusBadge, Switch } from '@/components/ui'
 import { EventEditorDialog } from '@/features/calendar/components/event-editor-dialog'
 import { useCalendars } from '@/features/calendar/queries'
@@ -896,6 +898,14 @@ interface RecycleItem {
 }
 
 export function RecycleBinPage() {
+  const { user, booting } = useAuth()
+  if (!user || booting) return null
+  const server = new URL(apiUrl('/'), window.location.origin).href
+  // Remount the list observer and its local preview when the owner changes.
+  return <RecycleBinList key={JSON.stringify([server, user.id])} server={server} userId={user.id} />
+}
+
+function RecycleBinList({ server, userId }: { server: string; userId: string }) {
   const qc = useQueryClient()
   const [type, setType] = useState('all')
   const [search, setSearch] = useState('')
@@ -905,8 +915,9 @@ export function RecycleBinPage() {
   const [previewLoading, setPreviewLoading] = useState(false)
 
   const list = useQuery({
-    queryKey: ['calendar', 'recycle-bin', type, search, page],
-    queryFn: () => apiGet<{ items: RecycleItem[]; totalCount: number; totalPages: number }>(`/api/v1/calendar/recycle-bin?type=${type}&page=${page}&pageSize=50${search ? `&search=${encodeURIComponent(search)}` : ''}`),
+    queryKey: ['calendar', 'recycle-bin', server, userId, type, search, page],
+    queryFn: ({ signal }) => apiGet<{ items: RecycleItem[]; totalCount: number; totalPages: number }>(`/api/v1/calendar/recycle-bin?type=${type}&page=${page}&pageSize=50${search ? `&search=${encodeURIComponent(search)}` : ''}`, { signal }),
+    refetchOnMount: 'always',
     placeholderData: (prev) => prev,
   })
 

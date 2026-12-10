@@ -1,8 +1,10 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { authApi } from '@/api/auth'
 import { ApiError, clearTokens, getAccessToken, setTokens } from '@/api/client'
 import type { UserInfo } from '@/api/types'
+import { getApiBase } from '@/lib/apiBase'
+import { authSessionRevision, subscribeToSharedSession } from '@/lib/auth-session-revision'
 import { detectHostChannel, type HostChannel } from '@/lib/host-channel'
 import { getHostSession, type HostHandshake, type HostStatus } from '@/lib/host-session'
 import { notifyError } from '@/lib/notify'
@@ -50,45 +52,66 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<UserInfo | null>(null)
   const [booting, setBooting] = useState(true)
   const [bootNonce, setBootNonce] = useState(0)
+  const pendingBrowserRead = useRef<{ server: string; token: string } | null>(null)
 
   const [bootError, setBootError] = useState(false)
   const [hostStatus, setHostStatus] = useState<HostStatus>('pending')
   const [hostAuthenticated, setHostAuthenticated] = useState(false)
   const [hostLogoutError, setHostLogoutError] = useState(false)
 
-  /* ── browser 通道：今天的会话恢复（不改行为） ─────────────── */
+  /* ── browser 通道：恢复本标签的会话，或重新确认另一标签更换的身份 ── */
   useEffect(() => {
     if (hostChannel !== 'browser') return
-    let cancelled = false
-    async function boot() {
+    function reset() {
+      pendingBrowserRead.current = null
+      setUser(null)
+      setBootError(false)
+      setBooting(false)
+    }
+
+    async function confirm() {
+      const token = getAccessToken()
+      const server = getApiBase()
+      // Access and refresh credentials are written separately by the other tab.
+      const pending = pendingBrowserRead.current
+      if (pending && pending.server === server && pending.token === token) return
+      if (!token) return reset()
+      const read = { server, token }
+      pendingBrowserRead.current = read
+      setUser(null)
       setBootError(false)
       setBooting(true)
-      if (!getAccessToken()) {
-        setBooting(false)
-        return
-      }
+      let me: UserInfo | null = null
+      let failed = false
       try {
-        const me = await authApi.me()
-        if (!cancelled) setUser(me)
+        me = await authApi.me()
       } catch (err) {
-        // 401 时 client 已清令牌并广播 → 未登录；
-        // 其余（5xx/网络）不能当成未登录：保留令牌并标记引导失败，等待重试。
-        const status = err instanceof ApiError ? err.status : -1
-        if (!cancelled) {
-          if (status === 401) setUser(null)
-          else setBootError(true)
-        }
-      } finally {
-        if (!cancelled) setBooting(false)
+        failed = !(err instanceof ApiError && err.status === 401)
       }
+      if (pendingBrowserRead.current !== read) return
+      pendingBrowserRead.current = null
+      if (server !== getApiBase()) return reset()
+      // A successful refresh can rotate credentials inside the original /me request.
+      if (token !== getAccessToken()) { void confirm(); return }
+      setUser(me)
+      setBootError(failed)
+      setBooting(false)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- bootNonce 变化重放引导
-    void boot()
-    const onUnauthorized = () => setUser(null)
-    window.addEventListener('pim:unauthorized', onUnauthorized)
+
+    const unsubscribe = subscribeToSharedSession(change => {
+      // A server change clears the old identity. Credentials for the new server
+      // arrive through its login, which triggers a separate confirmation.
+      if (change === 'reset') reset()
+      else void confirm()
+    })
+    window.addEventListener('pim:unauthorized', reset)
+    window.addEventListener('pim:api-base-changed', reset)
+    void confirm()
     return () => {
-      cancelled = true
-      window.removeEventListener('pim:unauthorized', onUnauthorized)
+      pendingBrowserRead.current = null
+      unsubscribe()
+      window.removeEventListener('pim:unauthorized', reset)
+      window.removeEventListener('pim:api-base-changed', reset)
     }
   }, [bootNonce, hostChannel])
 
@@ -193,9 +216,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (hostChannel === 'host') {
         throw new ApiError('宿主通道不提供网页登录：请在桌面客户端登录后点重试', -1, 0)
       }
+      const revision = authSessionRevision()
+      const server = getApiBase()
       const res = await authApi.login(username, password)
+      if (authSessionRevision() !== revision || getApiBase() !== server) {
+        throw new ApiError('登录会话已切换，请重新登录', 401, 401)
+      }
+      pendingBrowserRead.current = null
       setTokens(res.accessToken, res.refreshToken)
       setUser(res.user)
+      setBootError(false)
+      setBooting(false)
     },
     [hostChannel],
   )
@@ -223,8 +254,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
       return
     }
+    pendingBrowserRead.current = null
     clearTokens()
     setUser(null)
+    setBootError(false)
+    setBooting(false)
   }, [hostChannel])
 
   const value = useMemo(
