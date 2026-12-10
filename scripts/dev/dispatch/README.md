@@ -15,12 +15,12 @@ Home 从已批准总表及原岗材料生成一次带时区的快照；`candidat
 | `module / reads` | 主模块取本仓模块名；不同原工单同主模块排队。另列所有只读契约（含使用的 shared），值为固定主干提交的完整 SHA；明确无依赖写 `{}`。同版只读不占独写位。待合入前提可用命名引用，状态为 pending；找不到合入事实是缺声明，不是已验证阻塞。 |
 | `writes / resources` | 完整的仓内文件或目录，目录包括全部子项；不用 glob、绝对路径、符号链接或路径别名。跨仓逻辑写位另用相同的 `resources` 名称；迁移、工作流、典型生成文件及已知工位另行自动归并。先声明，后扩写。 |
 | `pr_slot / pr_group` | 正式 PR 占位取 true，独立分支准备可取 false。同工单每仓一条；一个批单共用 PR 位时再填相同的 pr_group。开 PR 前用 expand 改为 true，不改变原工单或合并人。 |
-| `changes` | 仅契约变更填：逐模块 `{"by":"授权人","id":"授权号","scope":"授权范围原文","evidence":"事前回执"}`；快照 `authorizations[module][id]` 须独立列 number、order、by、scope、evidence。不跨越业务 PR 等契约手动合入的边界。共享定义由 API/Web 单写。 |
+| `changes` | 仅契约变更填：逐模块 `{"by":"授权人","id":"授权号","scope":"授权范围原文","evidence":"事前回执"}`；快照 `authorizations[module][id]` 须独立列 number、order、by、scope、evidence。在线 publish 会按每个普通开放 PR 的完整文件清单归纳 `contract/modules/<module>.json`、`contract/shared.json`、`contract/fallback.json` 的实际差量；实际集合必须与 `changes` 完全相同，每个权威文件须逐文件在 `writes` 中且授权通过，否则拒绝发布。跨仓消费者即使固定旧 pin，也会因写入者的 `changes` 与读取模块相交而被互斥。不跨越业务 PR 等契约手动合入的边界。共享定义由 API/Web 单写。 |
 | `evidence` | 本机可复查的声明、裁决或回执位置；不是启动许可本身。 |
 
 `contracts[module][ref]` 记录 `state: merged|pending` 和 evidence。在线 publish 用 GitHub 上实际的 API master、Git 祖先关系和该提交的模块文件核对每一个 merged pin。模块拆分前的老 PR 可用 `legacy-occupied` 指向已合入的聚合契约提交：仅登记旧占用，不准据此另开业务。已有 PR 的最新 head、完整文件数与实际变更（含重命名前路径）必须落在已声明写位内。缺项保留在分母；只要候选缺声明或当前占用不完整，不能由局部决策推出全局零漏派。
 
-`occupied` 单独列出**所有**实际写位（活动 worker **或**未挂起的 open PR）。声明字段同上，并附 `prs: ["pim-api#123"]` 或空数组、已知 `dispatch`、宿主完整 `worktree` 和 `session`。直接启动的会话可没有 dispatch。多域按原编号去重；同一个 worker 与其 PR 必须登记在同一行。只读复审不占业务写位，PR 本身仍可能占。不要把退出、沉默、无人回应、三天未更新当作关闭/挂起凭据。
+`occupied` 单独列出**所有**实际写位（活动 worker **或**未挂起的 open PR）。声明字段同上，并附 `prs: ["pim-api#123"]` 或空数组、已知 `dispatch`、宿主完整 `worktree` 和 `session`。直接启动的会话可没有 dispatch。多域按原编号去重；同一个 worker 与其 PR 必须登记在同一行。结构化 worker 在原 worktree 续派时，新 dispatch 只有经宿主回执确认 `followUpOf` 指向旧 dispatch、形成新 Task、并保持同一 worktree，才能替换在飞的 dispatch；publish 保留原 PR 和写位。不是该原位后继的回执被拒绝，不能静默替换。只读复审不占业务写位，PR 本身仍可能占。不要把退出、沉默、无人回应、三天未更新当作关闭/挂起凭据。
 
 一个在飞业务 PR 对应多个原始编号时，用同一行的 `also_numbers` 列出其余编号；每个编号占域容量，写位只计一份。原生端**另单自动同步 PR**可在 occupied 登记为 `kind:contract-sync`，用 `number:null, domains:[]`，保留原同步 order、单一模块、该模块完整 reads pin、全部变更路径、实际仓/负责人、单一 open PR 与证据。publish 回读非 fork 的同步分支、标签、完整生成物路径及实际合入 pin；不能把普通业务 PR 伪装成此类记录。它占该模块和本仓生成物/PR 位，但不是新业务编号；同一同步单的两仓不会因为生成不同语言的文件被算成重叠写入。
 

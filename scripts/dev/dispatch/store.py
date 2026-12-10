@@ -9,7 +9,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from policy import DOMAINS, ROLES, blockers, declaration, enlarge, facts, identity
+from policy import DOMAINS, ROLES, blockers, change_errors, declaration, enlarge, facts, identity
 from policy import instant, named, nonempty, plan, require, strings, validate_snapshot
 
 
@@ -110,7 +110,7 @@ def save(conn, row, state):
                  (row["key"], encode(row), state))
 
 
-def publish(conn, snapshot, expected):
+def publish(conn, snapshot, expected, successors=None):
     config, role, revision, old = context(conn)
     require(role == "home" and revision == expected, "需要 Home 且版本未变化；请回读 revision")
     validate_snapshot(snapshot)
@@ -121,6 +121,9 @@ def publish(conn, snapshot, expected):
     for row in snapshot["occupied"]:
         errors = declaration(row, occupied=True)
         require(not errors, f"占用缺声明：{errors}")
+        change_missing, change_blocked = change_errors(row, snapshot)
+        require(not change_missing and not change_blocked,
+                f"{row.get('key')} 契约变更授权不完整：" + "；".join(change_missing + change_blocked))
         key = row["key"]
         if row.get("dispatch") or row.get("session"):
             require(nonempty(row.get("worktree")) and
@@ -131,10 +134,15 @@ def publish(conn, snapshot, expected):
         require(not any(other != key and identity(entry) == identity(row)
                         for other, (entry, _) in held.items()), "同一占用改名；请复用原 key")
         prior, state = held.get(key, (row, "observed"))
+        prior_dispatch = prior.get("dispatch")
+        new_dispatch = row.get("dispatch")
+        successor = successors.get(key) if successors else None
         require(state not in {"reserved", "pending"} or row.get("dispatch") in (None, prior.get("dispatch")),
                 f"{key} 已有预留或待核启动，请先按票据恢复，不得从快照认领")
-        require(not prior.get("dispatch") or not row.get("dispatch") or prior["dispatch"] == row["dispatch"],
-                f"{key} 活动 dispatch 改变，请先核验原工位与续派回执")
+        if prior_dispatch and new_dispatch and prior_dispatch != new_dispatch:
+            require(isinstance(successor, dict) and successor.get("from") == prior_dispatch
+                    and successor.get("to") == new_dispatch and successor.get("worktree") == row.get("worktree"),
+                    f"{key} 活动 dispatch 改变，但未核实为原工位后继；保留原票据")
         merged = enlarge(prior, row)
         if key in held:
             require(all(set(merged.get(field, [])) == set(prior.get(field, []))
@@ -144,7 +152,7 @@ def publish(conn, snapshot, expected):
         if "launch" in prior:
             merged["launch"] = prior["launch"]
         merged["prs"] = sorted(set(prior.get("prs", [])) | set(row["prs"]))
-        merged["dispatch"] = prior.get("dispatch") or row.get("dispatch")
+        merged["dispatch"] = new_dispatch if successor else prior_dispatch or new_dispatch
         save(conn, merged, state)
         held[key] = merged, state
     conn.execute("UPDATE system SET revision=?, snapshot=?", (revision + 1, encode(snapshot)))

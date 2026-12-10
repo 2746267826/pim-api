@@ -201,8 +201,23 @@ def validate_snapshot(snapshot):
         require(isinstance(snapshot.get(field, {}), dict), f"{field} 需要逐项登记")
 
 
+def change_errors(row, snapshot):
+    missing, blocked = [], []
+    for module, intent in row.get("changes", {}).items():
+        auth = snapshot.get("authorizations", {}).get(module, {}).get(intent["id"])
+        if not isinstance(auth, dict) or not nonempty(auth.get("evidence")):
+            missing.append(f"缺 {module} 的独立事前授权回执 {intent['id']}")
+        elif (auth.get("number"), auth.get("order"), auth.get("by"), auth.get("scope")) != (
+                row["number"], row["order"], intent["by"], intent["scope"]):
+            blocked.append(f"{module} 事前授权不属于此工单：{auth['evidence']}")
+    return missing, blocked
+
+
 def facts(row, snapshot):
     missing, blocked = [], restrictions(row)
+    change_missing, change_blocked = change_errors(row, snapshot)
+    missing += change_missing
+    blocked += change_blocked
     if "_catalog" in snapshot:
         original = snapshot["_catalog"]["records"].get(row["number"])
         if not original:
@@ -224,13 +239,6 @@ def facts(row, snapshot):
             blocked.append(f"{module}@{ref} 仅用于登记旧聚合 PR 占位，不能据此另启新单：{proof['evidence']}")
         elif proof["state"] != "merged":
             blocked.append(f"{module}@{ref} 尚未合入：{proof['evidence']}")
-    for module, intent in row.get("changes", {}).items():
-        auth = snapshot.get("authorizations", {}).get(module, {}).get(intent["id"])
-        if not isinstance(auth, dict) or not nonempty(auth.get("evidence")):
-            missing.append(f"缺 {module} 的独立事前授权回执 {intent['id']}")
-        elif (auth.get("number"), auth.get("order"), auth.get("by"), auth.get("scope")) != (
-                row["number"], row["order"], intent["by"], intent["scope"]):
-            blocked.append(f"{module} 事前授权不属于此工单：{auth['evidence']}")
     return missing, blocked
 
 

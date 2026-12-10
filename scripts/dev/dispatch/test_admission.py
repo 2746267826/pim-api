@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from argparse import Namespace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -295,6 +296,121 @@ class TransactionTests(unittest.TestCase):
             self.assertEqual(admit.recover(recovery)["receipt"]["dispatch"], "ctx_next")
             self.assertEqual(admit.execute_launch(args)["state"], "confirmed")
         self.assertEqual(len(sent), 1)
+
+    def test_publish_contract_delta_and_in_place_successor(self):
+        orders = Path(self.home.name) / "orders.csv"
+        orders.write_text("编号,所属模块,负责人,材料包位置,状态\n"
+                          "X01,files,API 与 Web 负责人,索引；WO-X01,WORKING\n", encoding="utf-8")
+        change = {"by": "owner", "id": "authorization", "scope": "paging", "evidence": "order"}
+        entry = row("X01", "files", ["contract/modules/files.json"], "api",
+                    changes={"files": change}, pr_slot=True)
+        active = occupied(entry, ["pim-api#1"], "ctx_old")
+        data = snapshot([], [active])
+        at = datetime.now(timezone.utc)
+        data["as_of"] = (at - timedelta(seconds=2)).isoformat()
+        data["authorizations"] = {"files": {"authorization": {
+            "number": "X01", "order": "WO-X01", "by": "owner", "scope": "paging", "evidence": "owner receipt"}}}
+        pr = {"state": "OPEN", "headRefOid": PIN, "headRefName": "branch",
+              "isCrossRepository": False, "changedFiles": 1, "labels": []}
+
+        def gh(argv, body=None, timeout=None):
+            if argv[:3] == ["gh", "pr", "view"]:
+                return pr
+            if argv[:2] == ["gh", "api"] and "pulls/1/files" in argv[2]:
+                return [{"path": "contract/modules/files.json"}]
+            if argv[:2] == ["gh", "api"] and "git/ref/heads/master" in argv[2]:
+                return {"object": {"sha": PIN}}
+            raise AssertionError(argv)
+
+        def receipt(config, dispatch):
+            ids = {
+                "ctx_old": {"task": "task_old", "follow": None},
+                "ctx_new": {"task": "task_new", "follow": "ctx_old"},
+                "ctx_wrong": {"task": "task_wrong", "follow": "ctx_other"},
+            }
+            item = ids[dispatch]
+            return {"dispatch": {"id": dispatch, "taskId": item["task"], "followUpOf": item["follow"],
+                                 "dispatchedAt": "now"},
+                    "projection": {"workspace": {"id": "pim-api::/fixture"}, "outcome": "in_progress"}}
+
+        missing = copy.deepcopy(entry)
+        missing.pop("changes")
+        with patch.object(admit, "verify_target", return_value={"pim-api": {"path": "/tmp"}}), \
+                patch.object(admit, "observe", return_value={"open_prs": {
+                    "pim-api#1": {"head": PIN, "url": "fixture", "suspended": False}},
+                    "sessions": [], "workers": {"ctx_old": {}}}), \
+                patch.object(admit, "show", side_effect=receipt), \
+                patch.object(admit, "invoke", side_effect=gh), \
+                patch.object(admit.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
+            with self.assertRaisesRegex(ValueError, "权威契约文件差量"):
+                admit.verified_inputs(self.config, snapshot([], [occupied(missing, ["pim-api#1"], "ctx_old")]))
+            mismatch = copy.deepcopy(entry)
+            mismatch["changes"] = {"mcp": change}
+            with self.assertRaisesRegex(ValueError, "权威契约文件差量"):
+                admit.verified_inputs(self.config, snapshot([], [occupied(mismatch, ["pim-api#1"], "ctx_old")]))
+            unapproved = copy.deepcopy(data)
+            unapproved["authorizations"] = {}
+            with self.assertRaisesRegex(ValueError, "缺 files 的独立事前授权"):
+                admit.verified_inputs(self.config, unapproved)
+            admitted = admit.verified_inputs(self.config, data)
+        self.assertEqual(admitted["successors"], {})
+        with store.transaction(True) as conn:
+            store.publish(conn, data, 0, admitted["successors"])
+        with store.transaction() as conn:
+            claim = store.claims(conn)[entry["key"]]
+        self.assertEqual(claim[0]["dispatch"], "ctx_old")
+        self.assertEqual(claim[0]["prs"], ["pim-api#1"])
+        self.assertEqual(claim[0]["writes"], entry["writes"])
+
+        successor = copy.deepcopy(active)
+        successor["dispatch"] = "ctx_new"
+        next_data = snapshot([], [successor])
+        next_data["as_of"] = (at - timedelta(seconds=1)).isoformat()
+        next_data["authorizations"] = data["authorizations"]
+        with patch.object(admit, "verify_target", return_value={"pim-api": {"path": "/tmp"}}), \
+                patch.object(admit, "observe", return_value={"open_prs": {
+                    "pim-api#1": {"head": PIN, "url": "fixture", "suspended": False}},
+                    "sessions": [], "workers": {"ctx_new": {}}}), \
+                patch.object(admit, "show", side_effect=receipt), \
+                patch.object(admit, "invoke", side_effect=gh), \
+                patch.object(admit.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
+            admitted = admit.verified_inputs(self.config, next_data)
+        self.assertEqual(admitted["successors"], {entry["key"]: {
+            "from": "ctx_old", "to": "ctx_new", "worktree": "pim-api::/fixture"}})
+        with store.transaction(True) as conn:
+            store.publish(conn, next_data, 1, admitted["successors"])
+        with store.transaction() as conn:
+            claim = store.claims(conn)[entry["key"]]
+        self.assertEqual(claim[0]["dispatch"], "ctx_new")
+        self.assertEqual(claim[0]["prs"], ["pim-api#1"])
+        self.assertEqual(claim[0]["writes"], entry["writes"])
+        bad_change = copy.deepcopy(next_data)
+        bad_change["occupied"][0]["dispatch"] = "ctx_bad"
+        bad_change["as_of"] = (at - timedelta(milliseconds=500)).isoformat()
+        with store.transaction(True) as conn, self.assertRaisesRegex(ValueError, "未核实为原工位后继"):
+            store.publish(conn, bad_change, 2)
+        wrong = copy.deepcopy(successor)
+        wrong["dispatch"] = "ctx_wrong"
+        wrong_data = snapshot([], [wrong])
+        wrong_data["as_of"] = (at - timedelta(milliseconds=500)).isoformat()
+        wrong_data["authorizations"] = data["authorizations"]
+        with patch.object(admit, "verify_target", return_value={"pim-api": {"path": "/tmp"}}), \
+                patch.object(admit, "observe", return_value={"open_prs": {
+                    "pim-api#1": {"head": PIN, "url": "fixture", "suspended": False}},
+                    "sessions": [], "workers": {"ctx_wrong": {}}}), \
+                patch.object(admit, "show", side_effect=receipt), \
+                patch.object(admit, "invoke", side_effect=gh), \
+                patch.object(admit.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
+            with self.assertRaisesRegex(ValueError, "不是原 dispatch 的后继"):
+                admit.verified_inputs(self.config, wrong_data)
+
+        consumer = row("X02", "mobile", ["src/consumer"], "android", reads={"files": "b" * 40})
+        data["contracts"]["files"] = {"b" * 40: {"state": "merged", "evidence": "old pin"}}
+        plan_data = snapshot([consumer], [active])
+        plan_data["contracts"] = data["contracts"]
+        report = policy.plan(plan_data)
+        self.assertEqual(report["counts"], {"blocked": 1})
+        self.assertIn("契约写入 files", str(report["decisions"][0]["reasons"]))
 
     def test_expand_is_atomic_and_snapshot_cannot_shrink_claims(self):
         first, second = row("X01", "files", ["one"]), row("X02", "ai", ["two"])

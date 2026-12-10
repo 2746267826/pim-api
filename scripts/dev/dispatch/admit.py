@@ -13,7 +13,7 @@ from pathlib import Path
 
 import store
 import catalog
-from policy import HEX, declaration, instant, nonempty, plan, require, validate_snapshot
+from policy import HEX, MODULES, change_errors, declaration, instant, nonempty, plan, require, validate_snapshot
 
 
 def read(path):
@@ -141,6 +141,39 @@ def verify_open_pr(config, row, ref, expected):
     return {**pr, "files": [{"path": path} for path in sorted(paths)]}
 
 
+def contract_modules(details):
+    modules = set()
+    for item in details["files"]:
+        path = item["path"]
+        if path == "contract/shared.json":
+            modules.add("shared")
+        elif path == "contract/fallback.json":
+            modules.add("fallback")
+        else:
+            match = re.fullmatch(r"contract/modules/([a-z0-9-]+)\.json", path)
+            if match:
+                modules.add(match.group(1))
+    return modules
+
+
+def verify_contract_delta(row, ref, details, snapshot):
+    if row.get("kind") == "contract-sync":
+        return
+    actual = contract_modules(details)
+    declared = set(row.get("changes", {}))
+    require(actual == declared,
+            f"{ref} 权威契约文件差量与 changes 不一致：实际 {sorted(actual)}，声明 {sorted(declared)}")
+    for module in actual:
+        require(module in MODULES | {"shared", "fallback"}, f"{ref} 含未登记的权威契约文件：{module}")
+    actual_paths = {item["path"] for item in details["files"] if
+                    item["path"] in {"contract/shared.json", "contract/fallback.json"}
+                    or re.fullmatch(r"contract/modules/[a-z0-9-]+\.json", item["path"])}
+    missing_paths = sorted(actual_paths - set(row["writes"]))
+    require(not missing_paths, f"{ref} 权威契约文件未逐文件登记写位：{missing_paths}")
+    missing, blocked = change_errors(row, snapshot)
+    require(not missing and not blocked, f"{ref} 契约变更缺少事前授权：" + "；".join(missing + blocked))
+
+
 def verify_sync(config, row, pr=None):
     ref = row["reads"].get(row["module"])
     require(isinstance(ref, str) and HEX.fullmatch(ref), "同步 PR 须声明所消费模块的完整已合入 SHA")
@@ -165,9 +198,12 @@ def verified_inputs(config, snapshot):
     validate_snapshot(snapshot)
     store.fresh(snapshot, config)
     catalog.bind(snapshot, config["approved_csv"])
+    with store.transaction() as conn:
+        previous = {key: row for key, (row, _) in store.claims(conn).items()}
     actual = verify_target(config)
     seen = observe(config)
     claimed_prs, sessions, dispatches = set(), set(), set()
+    successors = {}
     for row in snapshot["occupied"]:
         errors = declaration(row, occupied=True)
         require(not errors, f"在飞项缺声明：{errors}")
@@ -181,6 +217,8 @@ def verified_inputs(config, snapshot):
             details = verify_open_pr(config, row, ref, seen["open_prs"][ref]["head"])
             if row.get("kind") == "contract-sync":
                 verify_sync(config, row, details)
+            else:
+                verify_contract_delta(row, ref, details, snapshot)
         claimed_prs.update(row["prs"])
         if row.get("dispatch"):
             dispatches.add(row["dispatch"])
@@ -188,6 +226,10 @@ def verified_inputs(config, snapshot):
             require(row.get("worktree") == data["projection"]["workspace"]["id"]
                     and data["projection"]["outcome"] not in ("failed", "cancelled"),
                     "在飞工位与宿主回执不一致")
+            prior_dispatch = previous.get(row["key"], {}).get("dispatch")
+            if prior_dispatch and prior_dispatch != row["dispatch"]:
+                successors[row["key"]] = verify_successor(config, row, prior_dispatch, data)
+                dispatches.add(prior_dispatch)
         if row.get("session"):
             if not row.get("dispatch"):
                 require(any(entry["session"] == row["session"] and entry["worktree"] == row.get("worktree")
@@ -218,7 +260,7 @@ def verified_inputs(config, snapshot):
                 require(subprocess.run(["git", "-C", root, *args], capture_output=True, timeout=15).returncode == 0,
                         f"{module}@{ref} 未证明来自已合入的 master；先 fetch 并核对该模块")
     return {"master": head, "open_prs": len(seen["open_prs"]), "visible_sessions": len(seen["sessions"]),
-            "unreleased_dispatches": len(seen["workers"])}
+            "unreleased_dispatches": len(seen["workers"]), "successors": successors}
 
 
 def show(config, dispatch):
@@ -228,6 +270,22 @@ def show(config, dispatch):
     require(reply.get("ok") is True and data.get("dispatch", {}).get("id") == dispatch,
             "不能核实原 dispatch 的宿主回执")
     return data
+
+
+def verify_successor(config, row, prior_dispatch, data):
+    prior = show(config, prior_dispatch)
+    old_workspace = prior["projection"]["workspace"]["id"]
+    new_workspace = data["projection"]["workspace"]["id"]
+    require(row.get("worktree") == old_workspace == new_workspace,
+            "续派回执不在原工位；保留占位")
+    require(data["dispatch"].get("followUpOf") == prior_dispatch,
+            "新 dispatch 不是原 dispatch 的后继；保留占位")
+    require(nonempty(data["dispatch"].get("taskId"))
+            and data["dispatch"]["taskId"] != prior["dispatch"].get("taskId"),
+            "续派未形成新 Task；保留占位")
+    require(data["projection"].get("outcome") not in ("failed", "cancelled"),
+            "续派回执失败或取消；保留占位")
+    return {"from": prior_dispatch, "to": data["dispatch"]["id"], "worktree": new_workspace}
 
 
 def validate_worker(config, row, ticket, dispatch):
@@ -395,8 +453,9 @@ def run(args):
         require(role == "home" and revision == args.revision, "需要 Home 和当前 revision")
         snapshot = read(args.file)
         proof = verified_inputs(config, snapshot)
+        successors = proof.pop("successors")
         with store.transaction(True) as conn:
-            return {**store.publish(conn, snapshot, args.revision), "checked": proof}
+            return {**store.publish(conn, snapshot, args.revision, successors), "checked": proof}
     with store.transaction(verb not in ("queue", "status")) as conn:
         if verb == "queue":
             return store.queue(conn)
