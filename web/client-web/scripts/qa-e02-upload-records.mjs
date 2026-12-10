@@ -1054,6 +1054,33 @@ export async function verifyE02UploadRecords({
   if (failed.length > 0) {
     throw new Error(`E02 浏览器场景失败：${failed.map((item) => item.name).join('；')}`)
   }
+  const summary = {
+    head: report.head,
+    tree: report.tree,
+    boundary: report.boundary,
+    requestCount: report.requests.length,
+    responseCount: report.responses.length,
+    injectedFaults: report.injectedFaults.map((fault) => ({
+      id: fault.id,
+      status: fault.status,
+      message: fault.message,
+    })),
+    scenarios: report.scenarios.map((scenario) => ({
+      name: scenario.name,
+      status: scenario.status,
+      assertions: scenario.assertions.map((assertion) => assertion.label),
+      screenshots: scenario.screenshots.map((screenshot) => ({
+        file: screenshot.path.split('/').slice(-2).join('/'),
+        sha256: screenshot.sha256,
+      })),
+    })),
+    artifacts: report.artifacts.map((artifact) => ({
+      file: artifact.name.split('/').pop(),
+      sha256: artifact.sha256,
+      bytes: artifact.bytes,
+    })),
+  }
+  process.stdout.write(`E02_EVIDENCE_SUMMARY ${JSON.stringify(summary)}\n`)
   return {
     evidenceDir: out,
     scenarios: report.scenarios.map((item) => ({
