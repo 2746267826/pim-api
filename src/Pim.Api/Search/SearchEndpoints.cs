@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.OpenApi.Models;
 using Pim.Api.Infrastructure;
 using Pim.Core.Common;
 using Pim.Core.Exceptions;
@@ -60,10 +61,11 @@ public static class SearchEndpoints
             var domains = ResolveDomains(scope, type,
                 allowLegacyFile: string.IsNullOrWhiteSpace(scope) && !string.IsNullOrWhiteSpace(type));
             var noteSearch = domains.Count == 1 && domains[0] == "note";
+            var crossDomainSearch = !noteSearch && domains.Count > 0;
             if (resultSetRevision is not null
-                && (!noteSearch || requestedPage == 1
+                && (requestedPage == 1
                     || resultSetRevision.Length != 64 || !resultSetRevision.All(Uri.IsHexDigit)))
-                throw new DomainException(40001, "resultSetRevision 只接受笔记续页的有效结果版本");
+                throw new DomainException(40001, "resultSetRevision 只接受续页的 64 位十六进制结果版本");
 
             var trimmed = q?.Trim() ?? string.Empty;
             if (trimmed.Length > MaxQueryLength)
@@ -77,7 +79,7 @@ public static class SearchEndpoints
             if (terms.Count == 0)
             {
                 if (resultSetRevision is not null)
-                    throw new DomainException(40001, "笔记续页须保留原搜索关键词");
+                    throw new DomainException(40001, "续页须保留原搜索关键词");
                 return Results.Ok(ApiResponse<GlobalSearchResult>.Ok(new GlobalSearchResult(
                     Array.Empty<SearchResult>(),
                     requestedPage,
@@ -133,6 +135,24 @@ public static class SearchEndpoints
                     !string.Equals(resultSetRevision, revision, StringComparison.OrdinalIgnoreCase))
                     throw new DomainException(40901, "搜索结果已更新，请从第一页重新搜索");
             }
+            else if (crossDomainSearch && runs.All(run => run.Failure is null))
+            {
+                revision = BuildCrossDomainRevision(
+                    user.UserId,
+                    domains,
+                    trimmed,
+                    terms,
+                    requestedMatch,
+                    noteFieldSelection,
+                    requestedSort,
+                    requestedPageSize,
+                    totalCount,
+                    ordered,
+                    runs);
+                if (resultSetRevision is not null &&
+                    !string.Equals(resultSetRevision, revision, StringComparison.OrdinalIgnoreCase))
+                    throw new DomainException(4001, "搜索结果已更新，请从第一页重新搜索");
+            }
 
             var totalPages = totalCount == 0
                 ? 0
@@ -167,7 +187,8 @@ public static class SearchEndpoints
         .Produces(401)
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(409)
-        .Produces<ApiResponse<string>>(500);
+        .Produces<ApiResponse<string>>(500)
+        .WithMetadata(CreateSearchOperationMetadata());
     }
 
     private static async Task<DomainRun> RunDomainAsync(
@@ -280,6 +301,96 @@ public static class SearchEndpoints
 
     private static string OptionTime(DateTimeOffset? value) =>
         value is { } stamp ? stamp.ToString("O", CultureInfo.InvariantCulture) : "none";
+
+    private static string BuildCrossDomainRevision(
+        Guid? userId,
+        IReadOnlyList<string> domains,
+        string query,
+        IReadOnlyList<string> terms,
+        SearchMatchMode match,
+        string noteFields,
+        SearchSort sort,
+        int pageSize,
+        int totalCount,
+        IReadOnlyList<SearchResult> ordered,
+        IReadOnlyList<DomainRun> runs)
+    {
+        var serialized = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            UserId = userId,
+            Domains = domains,
+            Scope = FormatDomains(domains),
+            Query = query,
+            Terms = terms,
+            Match = FormatMatch(match),
+            NoteFields = noteFields,
+            Sort = FormatSort(sort),
+            PageSize = pageSize,
+            TotalCount = totalCount,
+            GroupTotals = runs.Select(run => new
+            {
+                run.Domain,
+                Total = run.Response?.Total ?? 0
+            }).ToArray(),
+            Items = ordered,
+        });
+        return Convert.ToHexString(SHA256.HashData(serialized)).ToLowerInvariant();
+    }
+
+    private static OpenApiOperation CreateSearchOperationMetadata() => new()
+    {
+        Tags = [new OpenApiTag { Name = "Pim.Api" }],
+        Parameters =
+        [
+            QueryParameter("q", "搜索词，最多 200 个字符；按空白拆分为最多 10 个词。"),
+            QueryParameter("type", "旧客户端领域参数；保留 task、event、calendar 和 file 的既有兼容行为。"),
+            QueryParameter("limit", "旧客户端每页数量；1 到 100，超过 100 按 100 处理。"),
+            QueryParameter("scope", "领域范围 all、note、task、event 或 calendar；省略时等同 all。"),
+            QueryParameter("match", "匹配方式 all 或 any；省略或空值等同 all。"),
+            QueryParameter("sort", "排序 relevance、recent_edited 或 recent_created。"),
+            QueryParameter("page", "页码，从 1 开始。"),
+            QueryParameter("pageSize", "每页数量 1 到 100，默认 20。"),
+            QueryParameter("noteFields",
+                "笔记字段范围 title、body、transcript、summary、overview、tags 的逗号列表；省略表示全部。"),
+            QueryParameter("resultSetRevision",
+                "仅 page 大于 1 时可传的结果集版本，必须为 64 位十六进制。"
+                + "跨任务、日程、笔记且所有选中领域成功时，同版本续页取得同一稳定结果集；"
+                + "查询条件或可见内容变化时返回 HTTP 409 / 业务码 4001。"
+                + "scope=notes 的续页继续使用 HTTP 409 / 业务码 40901；page=1 不接受该参数。")
+        ],
+        Responses = new OpenApiResponses
+        {
+            ["200"] = JsonResponse(
+                "搜索成功。跨任务、日程、笔记且所有选中领域成功时，resultSetRevision 绑定用户、"
+                + "范围、查询、匹配、笔记字段、排序、页大小、总数和完整有序结果；同版本续页稳定且不重复。"
+                + "选中领域失败时仍返回 HTTP 200 部分结果，但不返回该版本。scope=notes 的版本语义保持原行为。"),
+            ["400"] = JsonResponse(
+                "参数校验失败，业务码 40001；包括非法分页、排序、匹配、noteFields、scope，"
+                + "以及不是 64 位十六进制的 resultSetRevision。"),
+            ["401"] = new OpenApiResponse { Description = "Unauthorized" },
+            ["409"] = JsonResponse(
+                "续页结果集已过期：非笔记范围返回业务码 4001；scope=notes 保留业务码 40901。"
+                + "两者的 HTTP 状态均为 409，客户端应清理旧窗口并从第一页重取。"),
+            ["500"] = JsonResponse("Internal Server Error")
+        }
+    };
+
+    private static OpenApiParameter QueryParameter(string name, string description) => new()
+    {
+        Name = name,
+        In = ParameterLocation.Query,
+        Description = description,
+        Required = false
+    };
+
+    private static OpenApiResponse JsonResponse(string description) => new()
+    {
+        Description = description,
+        Content = new Dictionary<string, OpenApiMediaType>
+        {
+            ["application/json"] = new()
+        }
+    };
 
     private static int ParsePage(int? page)
     {
