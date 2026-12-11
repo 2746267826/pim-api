@@ -589,6 +589,32 @@ public class PlanningModelService
             entity.Status,
             entity.Description);
 
+    public async Task<IReadOnlyList<HabitOccurrenceDto>> ListHabitOccurrencesAsync(
+        Guid habitId,
+        DateTimeOffset start,
+        DateTimeOffset end,
+        CancellationToken ct = default)
+    {
+        if (end <= start)
+            throw new DomainException(02029, "Habit occurrence end must be after start");
+
+        var habit = await FindOwnHabitAsync(habitId, ct);
+        var userId = UserId;
+        var startsBefore = end.ToUniversalTime();
+        var endsAfter = start.ToUniversalTime();
+        return await _db.Set<HabitOccurrenceEntity>()
+            .AsNoTracking()
+            .Where(o => o.UserId == userId &&
+                o.HabitRoutineId == habit.Id &&
+                o.StartsAt < startsBefore &&
+                o.EndsAt > endsAfter)
+            .OrderBy(o => o.StartsAt)
+            .ThenBy(o => o.EndsAt)
+            .ThenBy(o => o.Id)
+            .Select(o => new HabitOccurrenceDto(o.Id, o.HabitRoutineId, o.StartsAt, o.EndsAt, o.Status))
+            .ToListAsync(ct);
+    }
+
     public async Task<HabitOccurrenceDto> CreateHabitOccurrenceAsync(
         Guid habitId,
         CreateHabitOccurrenceRequest request,
