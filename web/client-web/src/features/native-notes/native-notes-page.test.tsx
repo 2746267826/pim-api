@@ -987,6 +987,91 @@ describe('NativeNotesPage', () => {
       .toBe('recovered-after-cache')
   })
 
+  it('keeps the original first and terminal failures when a later focus failure D is auto-recovered in the same dialog', async () => {
+    const focusVersionId = '88888888-8888-4888-8888-888888888888'
+    const cached = uploadSource({
+      versionId,
+      title: '聚焦重读前的缓存记录',
+      phase: 'Uploaded',
+      isCurrent: true,
+    })
+    const recoveredAfterAbc = uploadSource({
+      versionId: historyVersionId,
+      title: '第一次恢复后的记录',
+      phase: 'Uploaded',
+      isCurrent: true,
+    })
+    const recoveredAfterFocus = uploadSource({
+      versionId: focusVersionId,
+      title: '聚焦重读恢复后的记录',
+      phase: 'Uploaded',
+      isCurrent: true,
+    })
+    const firstFailure = new ApiError('缓存重开首败 A', 50301, 503, null, null, 'e02-focus-a')
+    const middleFailure = new ApiError('缓存重开重试失败 B', 50301, 503, null, null, 'e02-focus-b')
+    const terminalFailure = new ApiError('缓存重开终止失败 C', 50301, 503, null, null, 'e02-focus-c')
+    const focusFailure = new ApiError('聚焦重读临时失败 D', 50301, 503, null, null, 'e02-focus-d')
+    nativeApi.uploadSources.mockResolvedValueOnce({
+      total: 1,
+      offset: 0,
+      items: [cached],
+      snapshotId: 'focus-cached-snapshot',
+    })
+
+    pageWithRetries('/native-notes', 2, 60_000)
+    await screen.findByText('课堂笔记')
+    let dialog = await openAccountUploads()
+    expect(await within(dialog).findByText('聚焦重读前的缓存记录')).toBeTruthy()
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '上传记录' })).toBeNull())
+
+    nativeApi.uploadSources
+      .mockRejectedValueOnce(firstFailure)
+      .mockRejectedValueOnce(middleFailure)
+      .mockRejectedValueOnce(terminalFailure)
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [recoveredAfterAbc],
+        snapshotId: 'recovered-after-abc',
+      })
+    dialog = await openAccountUploads()
+    expect(await within(dialog).findByText('上传记录刷新失败')).toBeTruthy()
+    expect(dialog.innerHTML).toContain('e02-focus-c')
+    await userEvent.click(within(dialog).getByText('首次读取失败（仍可回看）'))
+    expect(dialog.innerHTML).toContain('e02-focus-a')
+
+    await userEvent.click(within(dialog).getByRole('button', { name: '重试刷新' }))
+    expect(await within(dialog).findByText('第一次恢复后的记录')).toBeTruthy()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(5)
+    await userEvent.click(within(dialog).getByText('上次读取失败（已恢复，仍可回看）'))
+    expect(dialog.innerHTML).toContain('e02-focus-a')
+    expect(dialog.innerHTML).toContain('e02-focus-c')
+
+    nativeApi.uploadSources
+      .mockRejectedValueOnce(focusFailure)
+      .mockResolvedValueOnce({
+        total: 1,
+        offset: 0,
+        items: [recoveredAfterFocus],
+        snapshotId: 'recovered-after-focus',
+      })
+    fireEvent(window, new Event('visibilitychange'))
+
+    await waitFor(() => expect(nativeApi.uploadSources).toHaveBeenCalledTimes(7))
+    expect(await within(dialog).findByText('聚焦重读恢复后的记录')).toBeTruthy()
+    expect(within(dialog).queryByText('上传记录刷新失败')).toBeNull()
+    await userEvent.click(within(dialog).getByText('上次读取失败（已恢复，仍可回看）'))
+    expect(within(dialog).getByText('首次失败')).toBeTruthy()
+    expect(within(dialog).getByText('终止失败')).toBeTruthy()
+    expect(within(dialog).getByText('最近一次失败')).toBeTruthy()
+    expect(dialog.innerHTML).toContain('e02-focus-a')
+    expect(dialog.innerHTML).toContain('e02-focus-c')
+    expect(dialog.innerHTML).toContain('e02-focus-d')
+    expect(dialog.querySelector('[data-upload-snapshot]')?.getAttribute('data-upload-snapshot'))
+      .toBe('recovered-after-focus')
+  })
+
   it('binds native-note requests to the confirmed browser session only', async () => {
     const session = {
       server: 'https://pim.example',
