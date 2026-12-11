@@ -2393,7 +2393,57 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        get: {
+            parameters: {
+                query: {
+                    start: string;
+                    end: string;
+                };
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["HabitOccurrenceDtoIReadOnlyListApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
         put?: never;
         post: {
             parameters: {
@@ -4315,6 +4365,73 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ReminderResponseApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/calendar/reminders/{id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restore a dismissed reminder in place
+         * @description Keeps the ID and scheduled time. Only Dismissed transitions to Open. An expired time is marked isMissed and is excluded from due delivery until rescheduled into the future.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -6920,6 +7037,14 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        HabitOccurrenceDtoIReadOnlyListApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["HabitOccurrenceDto"][] | null;
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
         HabitRoutineDto: {
             cadence: components["schemas"]["HabitCadence"];
             description?: string | null;
@@ -7262,6 +7387,7 @@ export interface components {
             doNotDisturbStart?: string | null;
             /** Format: uuid */
             id: string;
+            isMissed: boolean;
             /** Format: uuid */
             relatedObjectId: string;
             relatedObjectType: string;

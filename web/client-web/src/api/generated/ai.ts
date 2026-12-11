@@ -2773,11 +2773,11 @@ export interface components {
         };
         AiRequestLogDetailDto: {
             /** Format: int32 */
-            attemptNumber: number;
+            attemptNumber?: number;
             /** Format: uuid */
             clientRequestId?: string | null;
             contentRedacted?: boolean | null;
-            correlationId: string;
+            correlationId?: string;
             /** Format: int64 */
             durationMs?: number | null;
             errorCode?: string | null;
@@ -2791,8 +2791,8 @@ export interface components {
             initiatedAt?: string | null;
             liteLlmRequestId?: string | null;
             /** Format: int32 */
-            maxAttempts: number;
-            metadataJson: string;
+            maxAttempts?: number;
+            metadataJson?: string;
             model: string;
             modelEndpoint?: string | null;
             /** Format: uuid */
@@ -2800,22 +2800,22 @@ export interface components {
             modelProfileName?: string | null;
             /** Format: uuid */
             modelRevision?: string | null;
-            module: string;
+            module?: string;
             parsedOutputJson?: string | null;
-            provider: string;
+            provider?: string;
             /** Format: uuid */
             providerConnectionId?: string | null;
             purpose: string;
-            requestMessagesJson: string;
-            requestPayloadJson: string;
-            responseRawJson: string;
+            requestMessagesJson?: string;
+            requestPayloadJson?: string;
+            responseRawJson?: string;
             responseText?: string | null;
             schemaJsonSnapshot?: string | null;
             schemaName?: string | null;
-            schemaValidationErrorsJson: string;
+            schemaValidationErrorsJson?: string;
             schemaVersion?: string | null;
-            sourceObjectId: string;
-            sourceObjectType: string;
+            sourceObjectId?: string;
+            sourceObjectType?: string;
             /** Format: date-time */
             startedAt: string;
             status: components["schemas"]["AiRequestStatus"];

@@ -1411,21 +1411,9 @@
           }
         },
         "required": [
-          "attemptNumber",
-          "correlationId",
           "id",
-          "maxAttempts",
-          "metadataJson",
           "model",
-          "module",
-          "provider",
           "purpose",
-          "requestMessagesJson",
-          "requestPayloadJson",
-          "responseRawJson",
-          "schemaValidationErrorsJson",
-          "sourceObjectId",
-          "sourceObjectType",
           "startedAt",
           "status",
           "usage"

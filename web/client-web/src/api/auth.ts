@@ -1,4 +1,4 @@
-import { apiGet, apiPost } from './client'
+import { apiGet, apiPost, type FetchOptions } from './client'
 import type { AuthResponse, UserInfo } from './types'
 
 /*
@@ -12,5 +12,5 @@ export const authApi = {
     apiPost<AuthResponse>('/api/v1/auth/login', { username, password }, { auth: false }),
 
   /** 当前用户（页面刷新后恢复会话） */
-  me: () => apiGet<UserInfo>('/api/v1/auth/me'),
+  me: (options?: FetchOptions) => apiGet<UserInfo>('/api/v1/auth/me', options),
 }
