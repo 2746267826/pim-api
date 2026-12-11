@@ -355,6 +355,19 @@ public class CalendarModule : IModule
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(500);
 
+        group.MapGet("/habits/{id:guid}/occurrences", async (
+            Guid id,
+            [FromQuery] DateTimeOffset start,
+            [FromQuery] DateTimeOffset end,
+            [FromServices] PlanningModelService svc,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<IReadOnlyList<HabitOccurrenceDto>>.Ok(
+                await svc.ListHabitOccurrencesAsync(id, start, end, ct))))
+        .Produces<ApiResponse<IReadOnlyList<HabitOccurrenceDto>>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(500);
+
         group.MapPost("/habits/{id:guid}/occurrences", async (
             Guid id,
             [FromBody] CreateHabitOccurrenceRequest req,
