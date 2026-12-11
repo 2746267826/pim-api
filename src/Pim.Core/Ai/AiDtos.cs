@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Pim.Core.Ai;
 
 public sealed record AiTokenUsage(
@@ -83,6 +85,29 @@ public sealed record AiRequestLogDetailDto(
     bool? ContentRedacted = null,
     Guid? ProviderConnectionId = null,
     DateTimeOffset? InitiatedAt = null);
+
+/// <summary>
+/// Cross-account diagnostics for an AI request. Every property is either in the
+/// approved public field matrix or nullable and omitted when unknown.
+/// </summary>
+public sealed record AiRequestLogDiagnosticDto(
+    Guid Id,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? UserId,
+    string Purpose,
+    string Model,
+    AiRequestStatus Status,
+    DateTimeOffset StartedAt,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? InitiatedAt,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? FinishedAt,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? DurationMs,
+    AiTokenUsage Usage,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ErrorCode,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ErrorMessage);
+
+/// <summary>Server-selected view of an AI request detail response.</summary>
+public sealed record AiRequestDetailView(
+    AiRequestLogDetailDto? Complete,
+    AiRequestLogDiagnosticDto? Diagnostic);
 
 public sealed record AiUsageGroupDto(
     string GroupKey,

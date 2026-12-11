@@ -117,6 +117,69 @@ it('省略的 HTTP 200 响应经正式详情请求路径显示破折号', async 
   client.clear()
 })
 
+it('跨账号诊断响应在正式详情页显示固定原因和破折号且不请求材料', async () => {
+  const logId = '44444444-4444-4444-8444-444444444444'
+  const ownerId = '55555555-5555-4555-8555-555555555555'
+  const modelId = '22222222-2222-4222-8222-222222222222'
+  const revision = '33333333-3333-4333-8333-333333333333'
+  const reason = 'AI 服务当前限流，请稍后重试。'
+  const json = (data: unknown) => new Response(JSON.stringify({
+    code: 0, message: 'success', data, timestamp: '2026-12-11T05:00:00+00:00',
+  }), { status: 200, headers: { 'content-type': 'application/json' } })
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    const path = new URL(raw, 'http://localhost').pathname
+    if (path === `/api/v1/ai/requests/${logId}`)
+      return json({
+        id: logId, userId: ownerId, purpose: 'ai.vision-call', model: 'synthetic-model',
+        status: 'Failed', startedAt: '2026-12-11T05:00:00+00:00',
+        initiatedAt: '2026-12-11T04:59:59+00:00', finishedAt: '2026-12-11T05:00:02+00:00',
+        durationMs: 25, usage: { promptTokens: 4, completionTokens: 1, totalTokens: 5 },
+        errorCode: 'upstream_http_429', errorMessage: reason,
+      })
+    if (path === '/api/v1/ai/requests')
+      return json({ items: [{
+        id: logId, startedAt: '2026-12-11T05:00:00+00:00', module: 'system', purpose: 'ai.vision-call',
+        model: 'synthetic-model', modelProfileName: '合成模型', status: 'Failed', totalTokens: 5,
+        durationMs: 25, sourceObjectType: 'note', sourceObjectId: 'synthetic-note', errorSummary: null,
+      }], totalCount: 1, page: 1, pageSize: 20, totalPages: 1 })
+    if (path === '/api/v1/ai/models')
+      return json([{ id: modelId, revision, name: '合成模型', baseUrl: 'https://fixture.invalid/v1/',
+        model: 'synthetic-model', enabled: true, capabilities: ['Text'], hasApiKey: true, timeoutSeconds: 60,
+        maxOutputTokens: 1024, createdAt: '2026-12-11T05:00:00+00:00', updatedAt: '2026-12-11T05:00:00+00:00' }])
+    if (path === '/api/v1/ai/model-settings')
+      return json({ revision, enabled: true, textModelId: modelId, visionModelId: null, transcriptionModelId: null })
+    if (path === '/api/v1/ai/connections') return json([])
+    return json({})
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: 0 } } })
+  render(<MemoryRouter initialEntries={['/settings/ai?tab=history']}>
+    <QueryClientProvider client={client}><AiSettingsPage /></QueryClientProvider>
+  </MemoryRouter>)
+
+  await userEvent.click(await screen.findByRole('button', { name: /合成模型/ }))
+  const dialog = await screen.findByRole('dialog')
+  expect(await within(dialog).findByText(reason)).toBeTruthy()
+  expect(within(dialog).getByText(/用途 ai\.vision-call/)).toBeTruthy()
+  expect(within(dialog).getByText(new RegExp(`归属 ${ownerId}`))).toBeTruthy()
+  expect(within(dialog).getByText(/错误代码：upstream_http_429/)).toBeTruthy()
+  expect(within(dialog).getByText(/总 Token 5/)).toBeTruthy()
+  expect(within(dialog).getByText('请求正文捕获：— · 回复完整性：—')).toBeTruthy()
+  expect(within(dialog).getByText('来源：— · —')).toBeTruthy()
+  expect((within(dialog).getByLabelText('请求消息与上下文') as HTMLTextAreaElement).value).toBe('—')
+  expect((within(dialog).getByLabelText('实际回复') as HTMLTextAreaElement).value).toBe('—')
+  expect(dialog.textContent).not.toContain('undefined')
+  expect(dialog.textContent).not.toContain('private-marker')
+  expect(within(dialog).queryByText('仅显示排障信息')).toBeNull()
+  const paths = fetchMock.mock.calls.map(([input]) => {
+    const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    return new URL(raw, 'http://localhost').pathname
+  })
+  expect(paths.some(path => path.includes('/images') || path.includes('/audio'))).toBe(false)
+  client.clear()
+})
+
 it('URL 预检与持久 ASR 任务分别标记快照来源', () => {
   const metadataJson = JSON.stringify({ requestBodyCaptured: true, responseBodyComplete: true,
     urlPreflightVerified: true, providerFetchVerified: false, urlPreflightSha256: 'a'.repeat(64) })

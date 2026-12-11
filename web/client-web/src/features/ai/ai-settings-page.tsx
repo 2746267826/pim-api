@@ -6,7 +6,7 @@ import { useAuth } from '@/features/auth/auth-context'
 import { notifyError, notifySuccess } from '@/lib/notify'
 import { formatTime } from '@/lib/datetime'
 import { Button, Card, Chip, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, EmptyState, Input, Label, PageHeader, Segmented, Select, Skeleton, StatusBadge, Switch, Textarea } from '@/components/ui'
-import { aiApi, type AsrPreset, type CallRequest, type CallResult, type ConnectionTestSummary, type Model, type ModelSettings, type SaveSettings } from './api'
+import { aiApi, type AsrPreset, type CallDetail, type CallRequest, type CallResult, type ConnectionTestSummary, type Model, type ModelSettings, type SaveSettings } from './api'
 import { createAiRequestId } from './request-id'
 import { capabilities, capabilityNames, ModelEditor } from './model-editor'
 import { VisionCall } from './vision-call'
@@ -310,10 +310,17 @@ function Detail({ id, prefix, close }: { id: string; prefix: string[]; close: ()
       const row = await aiApi.detail(id, signal)
       if (row.id !== id) throw new Error('返回的调用标识与所选记录不符。')
       const owned = row.userId === viewer
-      // Keep another account's body and free-text errors out of the client query cache.
+      // Cross-account data is already server-projected; keep a local allowlist so the
+      // diagnostic view can render missing owner content as em dashes without materials.
+      const diagnostic: CallDetail = {
+        id: row.id, userId: row.userId, purpose: row.purpose, model: row.model, status: row.status,
+        startedAt: row.startedAt, initiatedAt: row.initiatedAt, finishedAt: row.finishedAt,
+        durationMs: row.durationMs, usage: row.usage, errorCode: row.errorCode, errorMessage: row.errorMessage,
+      }
       return { id: row.id, model: owned ? row.modelProfileName ?? row.model : row.model,
         status: row.status, startedAt: row.startedAt, durationMs: row.durationMs, usage: row.usage,
-        errorCode: row.errorCode, content: owned ? row : null }
+        purpose: row.purpose, userId: row.userId, initiatedAt: row.initiatedAt, finishedAt: row.finishedAt,
+        errorCode: row.errorCode, content: owned ? row : diagnostic, owned }
     },
     refetchInterval: q => q.state.data?.status === 'Running' ? 3000 : false,
   })
@@ -327,8 +334,10 @@ function Detail({ id, prefix, close }: { id: string; prefix: string[]; close: ()
           <div className="flex flex-wrap items-center gap-3"><State value={row.status} />
             <span className="break-all text-xs text-text-3">调用标识：{row.id}</span></div>
           <p className="text-xs text-text-3">输入 Token {row.usage?.promptTokens ?? '未上报'} · 输出 Token {row.usage?.completionTokens ?? '未上报'} · 总 Token {row.usage?.totalTokens ?? '未上报'} · 耗时 {row.durationMs == null ? '未记录' : `${row.durationMs}ms`} · 费用 {row.usage?.estimatedCost == null ? '未知' : `${row.usage.estimatedCost} ${row.usage.currency ?? '（币种未提供）'}（估算）`}</p>
+          <p className="break-all text-xs text-text-3">用途 {row.purpose} · 模型 {row.model} · 归属 {row.userId ?? '—'}</p>
+          <p className="break-all text-xs text-text-3">发起 {row.initiatedAt ? formatTime(row.initiatedAt) : '—'} · 完成 {row.finishedAt ? formatTime(row.finishedAt) : '—'} · 耗时 {row.durationMs == null ? '—' : `${row.durationMs}ms`}</p>
           {row.errorCode && <p className="break-all text-xs text-text-3">错误代码：{row.errorCode}</p>}
-          {row.content ? <CallRecordContent row={row.content} viewer={viewer} /> : <p>仅显示排障信息</p>}
+          <CallRecordContent row={row.content} viewer={viewer} allowMaterials={row.owned} />
         </>}
       </DialogBody>
       <DialogFooter><Button variant="secondary" onClick={close}>关闭</Button></DialogFooter>
