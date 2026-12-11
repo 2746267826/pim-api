@@ -165,13 +165,16 @@ it('跨账号诊断响应在正式详情页显示固定原因和破折号且不�
   expect(within(dialog).getByText(new RegExp(`归属 ${ownerId}`))).toBeTruthy()
   expect(within(dialog).getByText(/错误代码：upstream_http_429/)).toBeTruthy()
   expect(within(dialog).getByText(/总 Token 5/)).toBeTruthy()
-  expect(within(dialog).getByText('请求正文捕获：— · 回复完整性：—')).toBeTruthy()
-  expect(within(dialog).getByText('来源：— · —')).toBeTruthy()
-  expect((within(dialog).getByLabelText('请求消息与上下文') as HTMLTextAreaElement).value).toBe('—')
-  expect((within(dialog).getByLabelText('实际回复') as HTMLTextAreaElement).value).toBe('—')
+  expect(within(dialog).getByText('仅显示排障信息')).toBeTruthy()
+  expect(within(dialog).getByText('提示词与材料')).toBeTruthy()
+  expect(within(dialog).getByText('模型回复')).toBeTruthy()
+  expect(within(dialog).getByText('请求与回复快照')).toBeTruthy()
+  expect(within(dialog).getByText('解析结果、Schema 与元数据')).toBeTruthy()
+  expect(within(dialog).getByText('来源对象')).toBeTruthy()
+  expect(within(dialog).getByText('材料请求')).toBeTruthy()
+  expect(dialog.querySelector('textarea, img, audio')).toBeNull()
   expect(dialog.textContent).not.toContain('undefined')
   expect(dialog.textContent).not.toContain('private-marker')
-  expect(within(dialog).queryByText('仅显示排障信息')).toBeNull()
   const paths = fetchMock.mock.calls.map(([input]) => {
     const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
     return new URL(raw, 'http://localhost').pathname

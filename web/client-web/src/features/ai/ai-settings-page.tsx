@@ -6,7 +6,7 @@ import { useAuth } from '@/features/auth/auth-context'
 import { notifyError, notifySuccess } from '@/lib/notify'
 import { formatTime } from '@/lib/datetime'
 import { Button, Card, Chip, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, EmptyState, Input, Label, PageHeader, Segmented, Select, Skeleton, StatusBadge, Switch, Textarea } from '@/components/ui'
-import { aiApi, type AsrPreset, type CallDetail, type CallRequest, type CallResult, type ConnectionTestSummary, type Model, type ModelSettings, type SaveSettings } from './api'
+import { aiApi, type AsrPreset, type CallRequest, type CallResult, type ConnectionTestSummary, type Model, type ModelSettings, type SaveSettings } from './api'
 import { createAiRequestId } from './request-id'
 import { capabilities, capabilityNames, ModelEditor } from './model-editor'
 import { VisionCall } from './vision-call'
@@ -33,6 +33,27 @@ function State({ value }: { value: string }) {
   return <StatusBadge dot={false} tone={value === 'Succeeded' ? 'ok' : ['Running', 'Queued', 'Cancelling'].includes(value) ? 'info' : ['Blocked', 'Cancelled', 'Incomplete', 'TimedOut'].includes(value) ? 'warn' : 'crit'}>{states[value as keyof typeof states] ?? value}</StatusBadge>
 }
 const errorText = (error: unknown) => error instanceof Error ? error.message : '请求失败，请稍后重试'
+const publicDiagnosticReasons = new Set([
+  'AI 服务拒绝了本次调用。',
+  'AI 服务未找到本次调用所需的资源。',
+  'AI 服务响应超时，请稍后重试。',
+  'AI 服务当前限流，请稍后重试。',
+  'AI 服务暂时不可用，请稍后重试。',
+  'AI 服务未能处理本次调用。',
+  'AI 调用未成功，请稍后重试。',
+  'AI 调用超时，结果可能未确认。',
+  'AI 服务未能返回完整结果。',
+  'AI 模型配置当前不可用。',
+  'AI 服务繁忙，请稍后重试。',
+  'AI 服务暂时熔断，请稍后重试。',
+  '已达到 AI 用量限制。',
+  '调用已取消。',
+  'AI 调用结果未确认。',
+  'AI 调用被阻止。',
+  'AI 返回内容未通过校验。',
+])
+const publicDiagnosticReason = (value: string | null | undefined) =>
+  value && publicDiagnosticReasons.has(value) ? value : null
 
 function ConnectionTestBadge({ model, tests }: { model: Model; tests: ConnectionTestSummary[] }) {
   const latest = tests.filter((test) => test.modelId === model.id)
@@ -310,17 +331,13 @@ function Detail({ id, prefix, close }: { id: string; prefix: string[]; close: ()
       const row = await aiApi.detail(id, signal)
       if (row.id !== id) throw new Error('返回的调用标识与所选记录不符。')
       const owned = row.userId === viewer
-      // Cross-account data is already server-projected; keep a local allowlist so the
-      // diagnostic view can render missing owner content as em dashes without materials.
-      const diagnostic: CallDetail = {
-        id: row.id, userId: row.userId, purpose: row.purpose, model: row.model, status: row.status,
-        startedAt: row.startedAt, initiatedAt: row.initiatedAt, finishedAt: row.finishedAt,
-        durationMs: row.durationMs, usage: row.usage, errorCode: row.errorCode, errorMessage: row.errorMessage,
-      }
+      // Cross-account data is already server-projected. Keep the local allowlist and
+      // reject unknown free text so an older or misconfigured server cannot leak it.
       return { id: row.id, model: owned ? row.modelProfileName ?? row.model : row.model,
         status: row.status, startedAt: row.startedAt, durationMs: row.durationMs, usage: row.usage,
         purpose: row.purpose, userId: row.userId, initiatedAt: row.initiatedAt, finishedAt: row.finishedAt,
-        errorCode: row.errorCode, content: owned ? row : diagnostic, owned }
+        errorCode: row.errorCode, errorMessage: owned ? row.errorMessage : publicDiagnosticReason(row.errorMessage),
+        content: owned ? row : null, owned }
     },
     refetchInterval: q => q.state.data?.status === 'Running' ? 3000 : false,
   })
@@ -337,7 +354,19 @@ function Detail({ id, prefix, close }: { id: string; prefix: string[]; close: ()
           <p className="break-all text-xs text-text-3">用途 {row.purpose} · 模型 {row.model} · 归属 {row.userId ?? '—'}</p>
           <p className="break-all text-xs text-text-3">发起 {row.initiatedAt ? formatTime(row.initiatedAt) : '—'} · 完成 {row.finishedAt ? formatTime(row.finishedAt) : '—'} · 耗时 {row.durationMs == null ? '—' : `${row.durationMs}ms`}</p>
           {row.errorCode && <p className="break-all text-xs text-text-3">错误代码：{row.errorCode}</p>}
-          <CallRecordContent row={row.content} viewer={viewer} allowMaterials={row.owned} />
+          {row.content ? <CallRecordContent row={row.content} viewer={viewer} /> : <section aria-label="仅显示排障信息" className="space-y-3 rounded-ctl border border-border p-4">
+            <p className="text-sm font-medium text-text-1">仅显示排障信息</p>
+            <p className="text-xs leading-5 text-text-3">当前账号不是该调用的归属账号，仅展示公开排障字段；本人内容与材料不会读取。</p>
+            {row.errorMessage && <p role="alert" className="rounded-ctl bg-surface p-3 text-sm text-text-2">{row.errorMessage}</p>}
+            <dl className="grid gap-2 text-xs text-text-3 sm:grid-cols-2">
+              <div><dt>提示词与材料</dt><dd>—</dd></div>
+              <div><dt>模型回复</dt><dd>—</dd></div>
+              <div><dt>请求与回复快照</dt><dd>—</dd></div>
+              <div><dt>解析结果、Schema 与元数据</dt><dd>—</dd></div>
+              <div><dt>来源对象</dt><dd>—</dd></div>
+              <div><dt>材料请求</dt><dd>未发起</dd></div>
+            </dl>
+          </section>}
         </>}
       </DialogBody>
       <DialogFooter><Button variant="secondary" onClick={close}>关闭</Button></DialogFooter>
