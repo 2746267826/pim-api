@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
@@ -84,7 +85,7 @@ public sealed class McpExternalParameterNamingTests(ITestOutputHelper output)
         update.EnsureSuccessStatusCode();
         await CheckCalendarReadsAsync(api, mcp, taskId);
         await CheckNoteAndFileReadsAsync(api, mcp);
-        await CheckHabitWindowAsync(api, mcp);
+        await CheckHabitWindowAsync(admin, api, mcp, address);
 
         // The published AI usage routes require an active admin. The ordinary owner's grant
         // above is deliberately not elevated; issue a separate, real MCP grant for these reads.
@@ -170,7 +171,11 @@ public sealed class McpExternalParameterNamingTests(ITestOutputHelper output)
         });
     }
 
-    private async Task CheckHabitWindowAsync(HttpClient api, McpNamingHttpClient mcp)
+    private async Task CheckHabitWindowAsync(
+        HttpClient admin,
+        HttpClient api,
+        McpNamingHttpClient mcp,
+        Uri address)
     {
         const string habits = "/api/v1/calendar/habits";
         var sameTitle = new { title = "R01 same title" };
@@ -185,8 +190,55 @@ public sealed class McpExternalParameterNamingTests(ITestOutputHelper output)
         }
         var expected = await CreateOccurrence(selected, "2026-11-22T08:10:00Z", "2026-11-22T08:20:00Z");
         var other = await CreateOccurrence(sibling, "2026-11-22T08:10:00Z", "2026-11-22T08:20:00Z");
-        var outside = await CreateOccurrence(selected, "2026-11-22T10:10:00Z", "2026-11-22T10:20:00Z");
-        using var direct = await api.GetAsync($"{habits}/{selected}/occurrences?start={Start}&end={End}");
+        var crossStart = await CreateOccurrence(selected, "2026-11-22T07:50:00Z", "2026-11-22T08:10:00Z");
+        var crossEnd = await CreateOccurrence(selected, "2026-11-22T08:50:00Z", "2026-11-22T09:10:00Z");
+        var before = await CreateOccurrence(selected, "2026-11-22T07:00:00Z", "2026-11-22T07:10:00Z");
+        var after = await CreateOccurrence(selected, "2026-11-22T09:10:00Z", "2026-11-22T09:20:00Z");
+        var path = $"{habits}/{selected}/occurrences?start={Uri.EscapeDataString(Start)}&end={Uri.EscapeDataString(End)}";
+        var direct = await GetJsonAsync(api, path, HttpStatusCode.OK);
+        static Guid[] RestOccurrences(JsonObject payload) =>
+            payload["data"]!.AsArray().Select(item => (Guid)item!["id"]!).ToArray();
+        var directIds = RestOccurrences(direct);
+        Guid[] expectedIds = [crossStart, expected, crossEnd];
+        Assert.Equal(expectedIds, directIds);
+        Assert.All(direct["data"]!.AsArray(), row =>
+        {
+            Assert.Equal(selected, (Guid?)row!["habitRoutineId"]);
+            Assert.Equal("Planned", (string?)row["status"]);
+        });
+        var empty = await GetJsonAsync(api,
+            $"{habits}/{selected}/occurrences?start=2026-11-22T12%3A00%3A00Z&end=2026-11-22T13%3A00%3A00Z",
+            HttpStatusCode.OK);
+        Assert.Empty(empty["data"]!.AsArray());
+
+        var missingStart = await GetJsonAsync(api,
+            $"{habits}/{selected}/occurrences?end={Uri.EscapeDataString(End)}", HttpStatusCode.BadRequest);
+        var invalidStart = await GetJsonAsync(api,
+            $"{habits}/{selected}/occurrences?start=not-a-date&end={Uri.EscapeDataString(End)}",
+            HttpStatusCode.BadRequest);
+        var reversed = await GetJsonAsync(api,
+            $"{habits}/{selected}/occurrences?start={Uri.EscapeDataString(End)}&end={Uri.EscapeDataString(Start)}",
+            HttpStatusCode.BadRequest);
+        Assert.Equal(40000, (int?)missingStart["code"]);
+        Assert.Equal(40000, (int?)invalidStart["code"]);
+        Assert.Equal(02029, (int?)reversed["code"]);
+
+        var password = NewPassword();
+        const string otherUsername = "r01-external-other";
+        await PostAsync(admin, "/api/v1/admin/users", new
+        {
+            username = otherUsername, password,
+            email = "other@example.invalid", displayName = "R01 other fixture", role = "user",
+        });
+        using var otherUser = new HttpClient { BaseAddress = address };
+        await LoginAsync(otherUser, otherUsername, password);
+        var crossAccount = await GetJsonAsync(otherUser,
+            $"{habits}/{selected}/occurrences?start={Uri.EscapeDataString(Start)}&end={Uri.EscapeDataString(End)}",
+            HttpStatusCode.BadRequest);
+        Assert.Equal(02030, (int?)crossAccount["code"]);
+        Assert.Equal("Habit does not exist", (string?)crossAccount["message"]);
+        Assert.Null(crossAccount["data"]);
+
         const string tool = "get_habit_occurrences";
         var calls = await mcp.ExerciseAsync(tool, new() { ["habitId"] = selected.ToString(), ["start"] = Start, ["end"] = End });
         _rejections.Add(tool, (mcp.Id, calls.RequestId));
@@ -199,15 +251,18 @@ public sealed class McpExternalParameterNamingTests(ITestOutputHelper output)
         var original = Occurrences(calls.Original);
         var retry = Occurrences(calls.Retry);
         var matches = !calls.Original.IsError && !calls.Retry.IsError &&
-            original.SequenceEqual([expected]) && retry.SequenceEqual([expected]);
-        await ReportAsync("habit", new { selected, sibling, expected, other, outside, start = Start, end = End,
-            restStatus = (int)direct.StatusCode, original, retry, originalCode = (int?)calls.Original.Payload["code"],
-            retryCode = (int?)calls.Retry.Payload["code"], originalIsError = calls.Original.IsError,
-            retryIsError = calls.Retry.IsError, matches });
-        if (direct.IsSuccessStatusCode)
-            Assert.True(matches, "get_habit_occurrences must return just the selected in-window occurrence");
-        else
-            Assert.Contains((int)direct.StatusCode, new[] { 404, 405 }); // Calendar GET dependency, separately reported.
+            original.SequenceEqual(expectedIds) && retry.SequenceEqual(expectedIds);
+        await ReportAsync("habit", new
+        {
+            selected, sibling, expected, other, crossStart, crossEnd, before, after,
+            start = Start, end = End, directIds, emptyIds = Array.Empty<Guid>(), original, retry,
+            originalCode = (int?)calls.Original.Payload["code"], retryCode = (int?)calls.Retry.Payload["code"],
+            originalIsError = calls.Original.IsError, retryIsError = calls.Retry.IsError, matches,
+            missingStartCode = (int?)missingStart["code"], invalidStartCode = (int?)invalidStart["code"],
+            reversedCode = (int?)reversed["code"], crossAccountStatus = (int)HttpStatusCode.BadRequest,
+            crossAccountCode = (int?)crossAccount["code"], crossAccountMessage = (string?)crossAccount["message"],
+        });
+        Assert.True(matches, "get_habit_occurrences must return the selected parent's in-window occurrences");
     }
 
     private async Task CheckReadAsync(McpNamingHttpClient client, string tool, JsonObject args, Action<JsonNode> check)
@@ -243,5 +298,15 @@ public sealed class McpExternalParameterNamingTests(ITestOutputHelper output)
         using var response = await api.PostAsJsonAsync(path, body);
         Assert.True(response.IsSuccessStatusCode, $"POST {path}: HTTP {(int)response.StatusCode}");
         return (await response.Content.ReadFromJsonAsync<JsonObject>())!["data"]!;
+    }
+
+    private static async Task<JsonObject> GetJsonAsync(
+        HttpClient api,
+        string path,
+        HttpStatusCode expectedStatus)
+    {
+        using var response = await api.GetAsync(path);
+        Assert.Equal(expectedStatus, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<JsonObject>())!;
     }
 }

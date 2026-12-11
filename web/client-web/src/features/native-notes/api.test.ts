@@ -79,4 +79,131 @@ describe('native notes workspace-bound API', () => {
       expect.objectContaining({ assertActive }),
     )
   })
+
+  it('reads account upload sources with uploading versions and snapshot paging', async () => {
+    const assertActive = vi.fn()
+    const api = bindNativeNotesApi({ assertActive })
+    apiGet.mockResolvedValue({
+      total: 0,
+      offset: 50,
+      items: [],
+      snapshotId: 'snapshot-1',
+    })
+
+    await api.uploadSources(50, 25, true)
+
+    expect(apiGet).toHaveBeenCalledWith(
+      '/api/v1/native-notes/asr-tasks/sources?offset=50&limit=25&includeUploading=true',
+      expect.objectContaining({ assertActive }),
+    )
+  })
+
+  it('binds account sources and note versions to the confirmed browser session', async () => {
+    const session = {
+      server: 'https://pim.example',
+      isCurrent: () => true,
+      invalidate: vi.fn(),
+    }
+    const assertActive = vi.fn()
+    const context = {
+      assertActive,
+      getBrowserSession: () => session,
+      requireBrowserSession: true,
+    }
+    const api = bindNativeNotesApi(context)
+    apiGet.mockResolvedValueOnce({
+      total: 0,
+      offset: 0,
+      items: [],
+      snapshotId: 'session-snapshot',
+    }).mockResolvedValueOnce([])
+
+    await api.uploadSources(0, 50, true)
+    await api.versions('note-id')
+
+    expect(apiGet.mock.calls[0]?.[1]).toEqual(expect.objectContaining({
+      assertActive,
+      browserSession: session,
+    }))
+    expect(apiGet.mock.calls[1]?.[1]).toEqual(expect.objectContaining({
+      assertActive,
+      browserSession: session,
+    }))
+  })
+
+  it('fences a two-tab identity switch while /auth/me is pending, then reads only in the new session', async () => {
+    let sessionCurrent = true
+    const oldSession = {
+      server: 'https://old.example',
+      isCurrent: () => sessionCurrent,
+      invalidate: vi.fn(),
+    }
+    let confirmedSession: typeof oldSession | null = oldSession
+    const context = {
+      assertActive: vi.fn(),
+      getBrowserSession: () => confirmedSession,
+      requireBrowserSession: true,
+    }
+    const api = bindNativeNotesApi(context)
+    let resolveOld!: (value: unknown) => void
+    apiGet.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveOld = resolve
+    }))
+
+    const inFlight = api.uploadSources(0, 50, true)
+    expect(apiGet).toHaveBeenCalledTimes(1)
+
+    // A second tab writes replacement credentials. /auth/me has not confirmed
+    // the new identity yet, so the old workspace must not start more reads.
+    sessionCurrent = false
+    confirmedSession = null
+    resolveOld({
+      total: 1,
+      offset: 0,
+      items: [{
+        noteId: 'note-id',
+        versionId: 'version-id',
+        title: '旧身份迟到记录',
+        createdAt: '2026-12-11T00:00:00Z',
+        isCurrent: true,
+        hasConflict: false,
+        recordings: 0,
+        totalSamples: 0,
+        sampleRate: 16_000,
+        phase: 'Uploaded',
+      }],
+      snapshotId: 'old-snapshot',
+    })
+
+    await expect(inFlight).rejects.toMatchObject({ name: 'AbortError' })
+    expect(() => api.uploadSources(0, 50, true)).toThrow(/会话/)
+    expect(() => api.versions('note-id')).toThrow(/会话/)
+    expect(apiGet).toHaveBeenCalledTimes(1)
+
+    // /auth/me confirms the replacement identity; only then may the new
+    // server/credential scope issue reads.
+    const newSession = {
+      server: 'https://new.example',
+      isCurrent: () => true,
+      invalidate: vi.fn(),
+    }
+    confirmedSession = newSession
+    apiGet.mockResolvedValueOnce({
+      total: 0,
+      offset: 0,
+      items: [],
+      snapshotId: 'new-snapshot',
+    })
+
+    await expect(api.uploadSources(0, 50, true)).resolves.toEqual({
+      total: 0,
+      offset: 0,
+      items: [],
+      snapshotId: 'new-snapshot',
+    })
+    expect(apiGet).toHaveBeenLastCalledWith(
+      '/api/v1/native-notes/asr-tasks/sources?offset=0&limit=50&includeUploading=true',
+      expect.objectContaining({ browserSession: newSession }),
+    )
+  })
 })
