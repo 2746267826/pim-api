@@ -412,18 +412,20 @@ public sealed class SearchEndpointTests
     {
         var failNote = false;
         var noteIds = new[] { Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("D") };
+        var taskIds = new[] { Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("D") };
+        var eventIds = new[] { Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("D") };
         var note = new StubProvider("note", _ => failNote
             ? throw new InvalidOperationException("synthetic note failure")
             : Response("note",
                 Hit("note", noteIds[0], "alpha note 1", 10),
                 Hit("note", noteIds[1], "alpha note 2", 40)));
         var task = new StubProvider("task", _ => Response("task",
-            Hit("task", Guid.NewGuid().ToString("D"), "alpha task 1", 20),
-            Hit("task", Guid.NewGuid().ToString("D"), "alpha task 2", 50)));
+            Hit("task", taskIds[0], "alpha task 1", 20),
+            Hit("task", taskIds[1], "alpha task 2", 50)));
         var @event = new StubProvider("event", _ => Response("event",
-            Hit("event", Guid.NewGuid().ToString("D"), "alpha event 1", 30,
+            Hit("event", eventIds[0], "alpha event 1", 30,
                 recurrenceId: "2026-01-01T09:00:00Z"),
-            Hit("event", Guid.NewGuid().ToString("D"), "alpha event 2", 60,
+            Hit("event", eventIds[1], "alpha event 2", 60,
                 recurrenceId: "2026-01-02T09:00:00Z")));
         using var factory = CreateHost(note, task, @event);
         using var client = await AuthedClientAsync(factory, "search-cross-provider-failure");
