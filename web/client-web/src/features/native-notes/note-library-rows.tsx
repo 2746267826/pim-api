@@ -208,6 +208,7 @@ export function NoteLibraryCard({
   pending,
   saveFailure,
   onOpen,
+  onOpenUploads,
   onManage,
   onToggleStatus,
 }: {
@@ -219,6 +220,7 @@ export function NoteLibraryCard({
   pending: boolean
   saveFailure?: string
   onOpen: () => void
+  onOpenUploads: () => void
   onManage: (x: number, y: number, trigger: HTMLElement) => void
   onToggleStatus: () => void
 }) {
@@ -303,6 +305,9 @@ export function NoteLibraryCard({
           <div className="flex gap-2"><dt className="text-text-4">整理任务更新</dt><dd>{taskTimeLabel(item.processing.organizationUpdatedAt)}</dd></div>
         </dl>
         : <p className="mt-1">当前服务未返回逐篇处理详情，无法判断该篇的转写和整理结果。</p>}
+      <button type="button" className="mt-2 text-xs font-medium text-primary hover:underline" onClick={onOpenUploads}>
+        查看本篇上传记录
+      </button>
     </div>}
   </article>
 }
