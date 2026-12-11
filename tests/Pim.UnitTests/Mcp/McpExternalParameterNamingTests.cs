@@ -199,7 +199,8 @@ public sealed class McpExternalParameterNamingTests(ITestOutputHelper output)
         static Guid[] RestOccurrences(JsonObject payload) =>
             payload["data"]!.AsArray().Select(item => (Guid)item!["id"]!).ToArray();
         var directIds = RestOccurrences(direct);
-        Assert.Equal([crossStart, expected, crossEnd], directIds);
+        Guid[] expectedIds = [crossStart, expected, crossEnd];
+        Assert.Equal(expectedIds, directIds);
         Assert.All(direct["data"]!.AsArray(), row =>
         {
             Assert.Equal(selected, (Guid?)row!["habitRoutineId"]);
@@ -249,7 +250,6 @@ public sealed class McpExternalParameterNamingTests(ITestOutputHelper output)
         }
         var original = Occurrences(calls.Original);
         var retry = Occurrences(calls.Retry);
-        var expectedIds = new[] { crossStart, expected, crossEnd };
         var matches = !calls.Original.IsError && !calls.Retry.IsError &&
             original.SequenceEqual(expectedIds) && retry.SequenceEqual(expectedIds);
         await ReportAsync("habit", new
