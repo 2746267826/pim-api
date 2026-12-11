@@ -89,9 +89,12 @@ export function UploadRecordsDialog({
 
   function captureAttemptFailure(failure: unknown) {
     const captured = { error: failure, at: new Date().toISOString() }
-    setReadFailures((current) => current.recovered
-      ? { first: captured, terminal: null, recent: captured, recovered: false }
-      : { ...current, first: current.first ?? captured, recent: captured })
+    setReadFailures((current) => ({
+      ...current,
+      first: current.first ?? captured,
+      recent: captured,
+      recovered: false,
+    }))
   }
 
   function markAttemptSuccess() {

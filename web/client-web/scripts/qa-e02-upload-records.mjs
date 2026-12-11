@@ -935,7 +935,25 @@ export async function verifyE02UploadRecords({
         { id: 'e02-read-c', status: 503, message: '自动重试耗尽 C' },
       ]
       let failures = 0
+      let focusFaultArmed = false
+      let focusFailures = 0
       await page.route((url) => url.pathname === sourcesPath, async (route) => {
+        if (focusFaultArmed) {
+          focusFaultArmed = false
+          focusFailures += 1
+          const fault = {
+            id: 'e02-focus-d',
+            status: 503,
+            message: '聚焦重读临时失败 D',
+          }
+          report.injectedFaults.push({ scenario: 'E02-4', ...fault, at: new Date().toISOString() })
+          await route.fulfill({
+            status: 503,
+            headers: { 'x-correlation-id': fault.id },
+            json: { code: 50301, message: fault.message },
+          })
+          return
+        }
         if (failures >= faults.length) {
           await route.continue()
           return
@@ -977,9 +995,38 @@ export async function verifyE02UploadRecords({
       assert.match(recoveredText, /e02-read-a/)
       assert.match(recoveredText, /e02-read-c/)
       pass('恢复成功后首败与终止失败均未被抹掉')
+      focusFaultArmed = true
+      const focusedRead = page.waitForResponse(
+        (response) => new URL(response.url()).pathname === sourcesPath && response.status() === 200,
+        { timeout: 35_000 },
+      )
+      await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
+      await focusedRead
+      assert.equal(focusFailures, 1, '聚焦重读应先命中一次注入的 503 D')
+      pass('聚焦重读注入 503 D，随后自动重试成功并回到真实服务')
+      await dialog.getByText(/聚焦重读临时失败 D/).first().waitFor({ state: 'attached' })
+      const retainedFailures = dialog.locator('details').filter({
+        hasText: '上次读取失败（已恢复，仍可回看）',
+      })
+      await retainedFailures.waitFor()
+      const retainedHtml = await retainedFailures.innerHTML()
+      assert.match(retainedHtml, /e02-read-a/)
+      assert.match(retainedHtml, /e02-read-c/)
+      assert.match(retainedHtml, /e02-focus-d/)
+      if (!(await retainedFailures.evaluate((element) => element.open))) {
+        await retainedFailures.locator('summary').click()
+      }
+      assert.equal(await retainedFailures.evaluate((element) => element.open), true)
+      const retainedText = await retainedFailures.innerText()
+      assert.match(retainedText, /e02-read-a/)
+      assert.match(retainedText, /e02-read-c/)
+      assert.match(retainedText, /e02-focus-d/)
+      pass('第二次恢复后首败 A、终止失败 C 与最近失败 D 仍可展开回看')
       record.failures = faults.map((fault) => fault.id)
       record.cachedReopen = true
-      record.requestCount = 5
+      record.focusFailure = 'e02-focus-d'
+      record.focusFailures = focusFailures
+      record.requestCount = 7
       record.rowVersionId = versionId
       record.refreshedVersionId = refreshedVersionId
       await closeDialog(page, dialog)
