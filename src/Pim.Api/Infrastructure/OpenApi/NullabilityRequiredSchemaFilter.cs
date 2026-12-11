@@ -1,5 +1,6 @@
 using System.Reflection;
 using Microsoft.OpenApi.Models;
+using Pim.Core.Ai;
 using Swashbuckle.AspNetCore.SwaggerGen;
 
 namespace Pim.Api.Infrastructure.OpenApi;
@@ -33,6 +34,25 @@ public sealed class NullabilityRequiredSchemaFilter : ISchemaFilter
             nameof(Pim.Core.Notes.ReprocessNoteAsrRequest.Consent))
     };
 
+    // J03 uses one response DTO for the owner's complete detail and the active
+    // administrator's cross-account diagnostics. These owner-only properties may
+    // be omitted from the latter, while their field types remain unchanged.
+    private static readonly HashSet<(Type Type, string Property)> OptionalResponseProperties = new()
+    {
+        (typeof(AiRequestLogDetailDto), nameof(AiRequestLogDetailDto.AttemptNumber)),
+        (typeof(AiRequestLogDetailDto), nameof(AiRequestLogDetailDto.CorrelationId)),
+        (typeof(AiRequestLogDetailDto), nameof(AiRequestLogDetailDto.MaxAttempts)),
+        (typeof(AiRequestLogDetailDto), nameof(AiRequestLogDetailDto.MetadataJson)),
+        (typeof(AiRequestLogDetailDto), nameof(AiRequestLogDetailDto.Module)),
+        (typeof(AiRequestLogDetailDto), nameof(AiRequestLogDetailDto.Provider)),
+        (typeof(AiRequestLogDetailDto), nameof(AiRequestLogDetailDto.RequestMessagesJson)),
+        (typeof(AiRequestLogDetailDto), nameof(AiRequestLogDetailDto.RequestPayloadJson)),
+        (typeof(AiRequestLogDetailDto), nameof(AiRequestLogDetailDto.ResponseRawJson)),
+        (typeof(AiRequestLogDetailDto), nameof(AiRequestLogDetailDto.SchemaValidationErrorsJson)),
+        (typeof(AiRequestLogDetailDto), nameof(AiRequestLogDetailDto.SourceObjectId)),
+        (typeof(AiRequestLogDetailDto), nameof(AiRequestLogDetailDto.SourceObjectType))
+    };
+
     public void Apply(OpenApiSchema schema, SchemaFilterContext context)
     {
         var type = context.Type;
@@ -58,6 +78,11 @@ public sealed class NullabilityRequiredSchemaFilter : ISchemaFilter
             var camel = ToCamelCase(prop.Name);
             if (!schema.Properties.TryGetValue(camel, out var propertySchema))
                 continue;
+            if (OptionalResponseProperties.Contains((type, prop.Name)))
+            {
+                schema.Required?.Remove(camel);
+                continue;
+            }
             var nullability = Nullability.Create(prop);
 
             // readOnly 属性的 required 只对响应方向成立，而本项目同时用同一份 DTO 生成
