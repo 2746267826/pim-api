@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
@@ -668,6 +670,172 @@ public sealed class OpenApiContractShapeTests
         Assert.False(schema.AdditionalPropertiesAllowed,
             "J03 单 DTO 仍必须拒绝白名单外的属性");
     }
+
+    [Fact]
+    public void AiRequestDetailCompleteAndOmittedEnvelopesPassTheExportedContract()
+    {
+        using var complete = JsonDocument.Parse(J03CompleteResponseJson);
+        using var omitted = JsonDocument.Parse(J03OmittedResponseJson);
+        Assert.Empty(ValidateJ03Response(complete.RootElement));
+        Assert.Empty(ValidateJ03Response(omitted.RootElement));
+
+        string[] ownerOnlyFields =
+        [
+            "attemptNumber", "correlationId", "maxAttempts", "metadataJson", "module", "provider",
+            "requestMessagesJson", "requestPayloadJson", "responseRawJson",
+            "schemaValidationErrorsJson", "sourceObjectId", "sourceObjectType"
+        ];
+        string[] diagnosticFields = ["id", "model", "purpose", "startedAt", "status", "usage"];
+        var completeFields = complete.RootElement.GetProperty("data").EnumerateObject()
+            .Select(property => property.Name).Order(StringComparer.Ordinal).ToArray();
+        var omittedFields = omitted.RootElement.GetProperty("data").EnumerateObject()
+            .Select(property => property.Name).Order(StringComparer.Ordinal).ToArray();
+
+        Assert.Equal(ownerOnlyFields.Concat(diagnosticFields).Order(StringComparer.Ordinal), completeFields);
+        Assert.Equal(diagnosticFields.Order(StringComparer.Ordinal), omittedFields);
+        Assert.All(omitted.RootElement.GetProperty("data").EnumerateObject(),
+            property => Assert.NotEqual(JsonValueKind.Null, property.Value.ValueKind));
+    }
+
+    private static List<string> ValidateJ03Response(JsonElement envelope)
+    {
+        var errors = new List<string>();
+        ValidateSchemaValue(envelope, Schema("AiRequestLogDetailDtoApiResponse"), "$", errors);
+        return errors;
+    }
+
+    private static void ValidateSchemaValue(JsonElement value, OpenApiSchema schema, string path, List<string> errors)
+    {
+        schema = Resolve(schema);
+        if (value.ValueKind == JsonValueKind.Null)
+        {
+            if (!schema.Nullable) errors.Add($"{path}: null 不被契约允许");
+            return;
+        }
+
+        switch (schema.Type)
+        {
+            case "object":
+                if (value.ValueKind != JsonValueKind.Object)
+                {
+                    errors.Add($"{path}: 应为 object，实际为 {value.ValueKind}");
+                    return;
+                }
+                foreach (var required in schema.Required ?? new HashSet<string>())
+                    if (!value.TryGetProperty(required, out _))
+                        errors.Add($"{path}.{required}: 缺少 required 属性");
+                foreach (var property in value.EnumerateObject())
+                {
+                    if (schema.Properties.TryGetValue(property.Name, out var propertySchema))
+                        ValidateSchemaValue(property.Value, propertySchema, $"{path}.{property.Name}", errors);
+                    else if (!schema.AdditionalPropertiesAllowed)
+                        errors.Add($"{path}.{property.Name}: additionalProperties=false");
+                }
+                return;
+            case "array":
+                if (value.ValueKind != JsonValueKind.Array)
+                {
+                    errors.Add($"{path}: 应为 array，实际为 {value.ValueKind}");
+                    return;
+                }
+                var index = 0;
+                foreach (var item in value.EnumerateArray())
+                    ValidateSchemaValue(item, schema.Items, $"{path}[{index++}]", errors);
+                return;
+            case "string":
+                if (value.ValueKind != JsonValueKind.String)
+                {
+                    errors.Add($"{path}: 应为 string，实际为 {value.ValueKind}");
+                    return;
+                }
+                var text = value.GetString() ?? string.Empty;
+                if (schema.Format == "uuid" && !Guid.TryParse(text, out _))
+                    errors.Add($"{path}: 不是合法 uuid");
+                if (schema.Format == "date-time" &&
+                    !DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out _))
+                    errors.Add($"{path}: 不是合法 date-time");
+                var allowed = schema.Enum.OfType<OpenApiString>().Select(item => item.Value).ToHashSet(StringComparer.Ordinal);
+                if (allowed.Count > 0 && !allowed.Contains(text))
+                    errors.Add($"{path}: {text} 不在固定枚举内");
+                return;
+            case "integer":
+                if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt64(out var integer))
+                {
+                    errors.Add($"{path}: 应为 integer，实际为 {value.ValueKind}");
+                    return;
+                }
+                if (schema.Format == "int32" && (integer < int.MinValue || integer > int.MaxValue))
+                    errors.Add($"{path}: 超出 int32 范围");
+                return;
+            case "number":
+                if (value.ValueKind != JsonValueKind.Number || !value.TryGetDecimal(out _))
+                    errors.Add($"{path}: 应为 number，实际为 {value.ValueKind}");
+                return;
+            case "boolean":
+                if (value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                    errors.Add($"{path}: 应为 boolean，实际为 {value.ValueKind}");
+                return;
+            default:
+                errors.Add($"{path}: 契约未声明可校验的类型");
+                return;
+        }
+    }
+
+    private const string J03CompleteResponseJson = """
+        {
+          "code": 0,
+          "message": "success",
+          "data": {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "model": "synthetic-model",
+            "purpose": "ai.text-call",
+            "startedAt": "2026-12-11T05:00:00+00:00",
+            "status": "Succeeded",
+            "usage": {
+              "promptTokens": 7,
+              "completionTokens": 11,
+              "totalTokens": 18,
+              "estimatedCost": 0.000123,
+              "currency": "USD"
+            },
+            "attemptNumber": 1,
+            "correlationId": "j03-correlation",
+            "maxAttempts": 3,
+            "metadataJson": "{\"synthetic\":true}",
+            "module": "system",
+            "provider": "fixture-provider",
+            "requestMessagesJson": "[{\"role\":\"user\",\"content\":\"synthetic\"}]",
+            "requestPayloadJson": "{\"model\":\"synthetic-model\"}",
+            "responseRawJson": "{\"ok\":true}",
+            "schemaValidationErrorsJson": "[]",
+            "sourceObjectId": "synthetic-note",
+            "sourceObjectType": "note"
+          },
+          "timestamp": "2026-12-11T05:00:00+00:00"
+        }
+        """;
+
+    private const string J03OmittedResponseJson = """
+        {
+          "code": 0,
+          "message": "success",
+          "data": {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "model": "synthetic-model",
+            "purpose": "ai.text-call",
+            "startedAt": "2026-12-11T05:00:00+00:00",
+            "status": "Succeeded",
+            "usage": {
+              "promptTokens": 7,
+              "completionTokens": 11,
+              "totalTokens": 18,
+              "estimatedCost": 0.000123,
+              "currency": "USD"
+            }
+          },
+          "timestamp": "2026-12-11T05:00:00+00:00"
+        }
+        """;
 
     [Fact]
     public void LocalOnlyAsrDestinationsAreOptionalAndNullableWithoutWeakeningOtherProperties()
