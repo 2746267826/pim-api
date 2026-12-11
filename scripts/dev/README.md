@@ -1,5 +1,7 @@
 # 并行联调
 
+团队派工、只读排队、原工位续派和接入边界见 [派工 CLI](dispatch/README.md)。
+
 每条开发分支使用独立 worktree。需要同时启动多套 API 时，为每个工作树选一个独立名称和本地端口。
 
 ```powershell

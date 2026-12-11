@@ -1,0 +1,540 @@
+import copy
+import hashlib
+import itertools
+import json
+import os
+import random
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from argparse import Namespace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+import admit
+import catalog
+import policy
+import store
+
+
+PIN = "a" * 40
+
+
+def row(number, module, writes, domain="web", **overrides):
+    repo = policy.DOMAINS[domain]
+    return {"key": number + "-" + domain, "number": number, "order": "WO-" + number,
+            "owner": {"pim-api": "api-web", "pim-android": "android", "pim-windows": "windows"}[repo],
+            "repo": repo, "module": module, "domains": [domain], "reads": {"shared": PIN},
+            "writes": writes, "pr_slot": False, "evidence": "sample declaration:" + number,
+            "launch": {"kind": "new", "name": "sample-" + number, "agent": "codex", "brief": "sample"},
+            **overrides}
+
+
+def snapshot(rows, occupied=()):
+    return {"scope": "pim", "as_of": datetime.now(timezone.utc).isoformat(), "evidence": "fixture inventory",
+            "queue_complete": True, "inventory_complete": True, "occupied": list(occupied),
+            "candidates": rows, "contracts": {"shared": {PIN: {"state": "merged", "evidence": "sample merge"}}}}
+
+
+def occupied(entry, prs=None, dispatch=None):
+    return {**entry, "prs": prs or [], "dispatch": dispatch, "pr_slot": bool(prs) or entry["pr_slot"],
+            **({"worktree": entry["repo"] + "::/fixture"} if dispatch else {})}
+
+
+class PolicyTests(unittest.TestCase):
+    def test_open_pr_diff_needs_both_names_of_a_rename(self):
+        row_data = row("X01", "files", ["new"])
+        pr = {"state": "OPEN", "headRefOid": PIN, "changedFiles": 1, "labels": []}
+        files = [{"path": "new/item", "previous": "old/item"}]
+        config = {"repos": {"pim-api": {"github": "example/pim-api"}}}
+        with patch.object(admit, "invoke", side_effect=[pr, files, {"headRefOid": PIN}]):
+            with self.assertRaisesRegex(ValueError, "old/item"):
+                admit.verify_open_pr(config, row_data, "pim-api#1", PIN)
+        row_data["writes"].append("old")
+        with patch.object(admit, "invoke", side_effect=[pr, files, {"headRefOid": PIN}]):
+            verified = admit.verify_open_pr(config, row_data, "pim-api#1", PIN)
+        self.assertEqual(verified["files"], [{"path": "new/item"}, {"path": "old/item"}])
+
+    def test_newly_discovered_overcapacity_does_not_charge_an_existing_repair_twice(self):
+        existing = [row("X01", "files", ["a"]), row("X02", "ai", ["b"]), row("X03", "calendar", ["c"])]
+        held = [occupied(entry, [f"pim-api#{index}"]) for index, entry in enumerate(existing, 1)]
+        extra = row("X04", "workspace", ["d"])
+        decision = policy.plan(snapshot([existing[0], extra], held))
+        self.assertEqual(decision["counts"], {"reuse": 1, "blocked": 1})
+        self.assertEqual(decision["known_domain_occupancy"]["web"]["remaining"], 0)
+
+    def test_joint_open_pr_consumes_two_original_numbers_only_one_write_position(self):
+        active = occupied(row("X08", "files", ["workbench"], "windows"), ["pim-windows#7"])
+        active["also_numbers"] = ["X09"]
+        waiting = row("X10", "pc", ["tray"], "windows")
+        result = policy.plan(snapshot([waiting], [active]))
+        self.assertEqual(result["counts"], {"blocked": 1})
+        self.assertEqual(result["known_domain_occupancy"]["windows"], {"numbers": ["X08", "X09"], "remaining": 0})
+        self.assertFalse(result["duplicate_write_pairs"])
+
+    def test_sync_pr_holds_module_not_a_fictitious_number_or_other_repos_generator(self):
+        holds = []
+        for repo in ("pim-android", "pim-windows"):
+            holds.append({"kind": "contract-sync", "key": repo, "number": None, "repo": repo,
+                          "owner": repo.removeprefix("pim-"), "order": "sync", "module": "files", "domains": [],
+                          "writes": ["contract/locks/files.json"], "reads": {"files": PIN}, "pr_slot": True,
+                          "prs": [repo + "#1"], "evidence": "open sync"})
+        group = [row("X01", "files", ["feature/files"]), row("X02", "ai", ["a"], "android"),
+                 row("X03", "mobile", ["b"], "android")]
+        report = policy.plan(snapshot(group, holds))
+        self.assertEqual(report["pr_only_syncs"], 2)
+        self.assertEqual(report["invalid_occupied"], [])
+        self.assertEqual(report["duplicate_write_pairs"], [])
+        self.assertEqual(report["selected"], [group[1]["key"], group[2]["key"]])
+        self.assertIn("同主模块 files", str(report["decisions"][0]["reasons"]))
+        pr = {"state": "OPEN", "isCrossRepository": False, "headRefName": "contract-sync-linux/modules-" + PIN[:12],
+              "files": [{"path": "contract/locks/files.json"}], "changedFiles": 1, "labels": [{"name": "contract:files"}]}
+        with patch.object(admit, "invoke", return_value=pr):
+            config = {"repos": {"pim-android": {"github": "example/pim-android"}}}
+            admit.verify_sync(config, holds[0])
+            pr["files"].append({"path": "feature/real.kt"})
+            with self.assertRaises(ValueError):
+                admit.verify_sync(config, holds[0])
+
+    def test_incumbent_extension_has_priority_over_new_writes(self):
+        incumbent = row("X01", "files", ["old"], "api")
+        fresh = row("X02", "calendar", ["new"])
+        data = snapshot([fresh, {**incumbent, "writes": ["old", "new"]}],
+                        [occupied(incumbent, ["pim-api#1"])])
+        report = policy.plan(data)
+        self.assertEqual(report["selected"], [])
+        self.assertEqual(report["counts"], {"reuse": 1, "blocked": 1})
+        self.assertIn("new", str(report["decisions"][0]["reasons"]))
+
+    def test_maximum_group_skips_blocked_head_and_greedy_trap(self):
+        head = row("X01", "operations", ["pending"], reads={"workspace": "next"})
+        greedy = row("X02", "native-notes", ["alpha/test", "beta"])
+        first = row("X03", "ai", ["alpha"])
+        second = row("X04", "files", ["beta/test"])
+        incomplete = row("X05", "pc", [])
+        partial = snapshot([head, greedy, first, second, incomplete])
+        partial["contracts"]["workspace"] = {"next": {"state": "pending", "evidence": "unmerged PR"}}
+        report = policy.plan(partial)
+        self.assertEqual(report["selected"], [first["key"], second["key"]])
+        self.assertEqual(report["counts"], {"blocked": 1, "deferred": 1, "selected": 2, "missing": 1})
+        self.assertIn("unmerged PR", str(report["decisions"][0]["reasons"]))
+        self.assertIn("alpha", str(report["decisions"][1]["reasons"]))
+        self.assertFalse(report["global_verifiable"])
+
+    def test_module_contract_pr_slot_and_missing_proof(self):
+        old = occupied(row("X09", "files", ["api/delta"], "api"), ["pim-api#1"])
+        fixed = row("X10", "workspace", ["app/search"], reads={"files": PIN})
+        write = row("X11", "files", ["contract/modules/files.json"], "contract",
+                    changes={"files": {"by": "owner", "id": "authorization", "scope": "paging", "evidence": "order"}})
+        same_pr = row("X12", "mcp", ["mcp"], "api", order=old["order"], pr_slot=True)
+        branch = row("X13", "pc", ["pc"], "api", order=old["order"], pr_slot=False)
+        other_module_writer = row("X14", "files", ["feature"], "windows")
+        wrong_version = row("X15", "mobile", ["notes"], reads={"shared": "b" * 40})
+        data = snapshot([fixed, write, same_pr, branch, other_module_writer, wrong_version], [old])
+        data["contracts"]["files"] = {PIN: {"state": "merged", "evidence": "merge on master"}}
+        report = policy.plan(data)
+        self.assertEqual([item["status"] for item in report["decisions"]],
+                         ["selected", "missing", "blocked", "selected", "blocked", "missing"])
+        data["authorizations"] = {"files": {"authorization": {"number": "X11", "order": write["order"],
+                                                             "by": "owner", "scope": "paging", "evidence": "owner receipt"}}}
+        data.update(occupied=[], candidates=[fixed, write])
+        self.assertEqual(policy.plan(data)["selected"], [fixed["key"]])
+        data["candidates"].reverse()
+        self.assertEqual(policy.plan(data)["selected"], [write["key"]])
+
+    def test_exact_search_agrees_with_exhaustive_small_queues(self):
+        rng = random.Random(2026)
+        for _ in range(35):
+            rows = [row(f"X{idx:02}", rng.choice(sorted(policy.MODULES)), [str(rng.randrange(6))],
+                        rng.choice(list(policy.DOMAINS))) for idx in range(8)]
+            for entry in rows:
+                if entry["domains"] == ["api"] and rng.random() < 0.5:
+                    entry["domains"].append("contract")
+            alternatives = []
+            for size in range(len(rows) + 1):
+                for group in itertools.combinations(rows, size):
+                    if all(not policy.blockers(entry, group[:idx]) for idx, entry in enumerate(group)):
+                        alternatives.append(group)
+            expected = max(alternatives, key=len)
+            self.assertEqual(policy.plan(snapshot(rows))["selected"], [entry["key"] for entry in expected])
+
+    def test_unknown_occupation_and_invalid_keys_are_not_verified_blocks(self):
+        invalid = snapshot([{}, None, row("X01", "ai", ["../bad"])], [{}])
+        result = policy.plan(invalid)
+        self.assertEqual(result["counts"], {"missing": 3})
+        self.assertEqual(len(result["invalid_occupied"]), 1)
+        self.assertFalse(result["global_verifiable"])
+
+
+class TransactionTests(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        self.env = patch.dict(os.environ, HOME=self.home.name, USERPROFILE=self.home.name,
+                              ORCA_AGENT_SESSION_ID="home", ORCA_TERMINAL_HANDLE="")
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        target = patch.object(admit, "verify_target")
+        target.start()
+        self.addCleanup(target.stop)
+        self.config = {"scope": "pim", "orca": sys.executable, "max_age_seconds": 300,
+                       "approved_csv": str(Path(self.home.name) / "orders.csv"),
+                       "roles": {role: [role] for role in policy.ROLES},
+                       "repos": {repo: {"id": repo, "github": "example/" + repo} for repo in policy.DOMAINS.values()}}
+        store.init(self.config)
+
+    def publish(self, data, revision=0):
+        with patch.dict(os.environ, ORCA_AGENT_SESSION_ID="home"), store.transaction(True) as conn:
+            store.publish(conn, data, revision)
+
+    def test_five_processes_race_for_one_shared_write_position(self):
+        first = row("X01", "calendar", ["ui/one"], "android", resources=["shared-fixture"])
+        second = row("X02", "pc", ["ui/two"], "windows", resources=["shared-fixture"])
+        third = row("X03", "files", ["src/files"], "api")
+        self.publish(snapshot([first, second, third]))
+        before = hashlib.sha256(store.database().read_bytes()).digest()
+        with store.transaction() as conn:
+            self.assertEqual(store.queue(conn)["selected"], [first["key"], third["key"]])
+        self.assertEqual(before, hashlib.sha256(store.database().read_bytes()).digest())
+        processes = [subprocess.Popen(
+            [sys.executable, str(Path(admit.__file__)), "reserve", "--revision", "1", "--request", role],
+            env={**os.environ, "ORCA_AGENT_SESSION_ID": role}, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            for role in sorted(policy.ROLES)]
+        receipts = []
+        for process in processes:
+            output, error = process.communicate(timeout=15)
+            self.assertEqual(process.returncode, 0, error)
+            receipts.append(json.loads(output)["reserved"])
+        self.assertCountEqual(receipts, [[first["key"], third["key"]], [], [], [], []])
+        with store.transaction() as conn:
+            self.assertEqual(set(store.claims(conn)), {first["key"], third["key"]})
+        self.assertEqual(list(Path(self.home.name).rglob("*.sqlite3")), [store.database()])
+
+    def test_unknown_launch_fenced_recovery_and_occupied_pr(self):
+        entry = row("X01", "files", ["feature"], "api", launch={"kind": "new", "agent": "codex",
+                                                               "name": "demo", "brief": "fixture only"})
+        self.publish(snapshot([entry]))
+        with store.transaction(True) as conn:
+            store.reserve(conn, 1, "reserve")
+            self.assertEqual(store.reserve(conn, 1, "reserve")["reserved"], [entry["key"]])
+        args = Namespace(key=entry["key"], request="once", revision=1)
+        with self.assertRaisesRegex(ValueError, "原负责人"):
+            admit.execute_launch(args)
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        with patch.object(admit, "orca", side_effect=TimeoutError) as lost:
+            unknown = admit.execute_launch(args)
+            self.assertEqual(unknown["state"], "pending")
+            self.assertEqual(admit.execute_launch(args)["ticket"], unknown["ticket"])
+            args.request = "other"
+            with self.assertRaisesRegex(ValueError, "未确认"):
+                admit.execute_launch(args)
+            lost.assert_called_once()
+        ticket = unknown["ticket"]
+        proof = {"dispatch": {"id": "ctx_sample", "taskId": "task_sample", "dispatchedAt": "now",
+                              "status": "completed", "completedAt": "2020-01-01T00:00:00Z"},
+                 "projection": {"workspace": {"id": "pim-api::/fixture"}, "evidence": {"durable": True},
+                                "stage": {"detail": "settled"}}}
+        recover = Namespace(ticket=ticket, dispatch="ctx_sample")
+        brief = {"ok": True, "result": {"dispatchId": "ctx_sample", "taskId": "task_sample", "preamble": "elsewhere"}}
+        with patch.object(admit, "show", return_value=proof), patch.object(admit, "orca", return_value=brief):
+            with self.assertRaisesRegex(ValueError, "票据未绑定"):
+                admit.recover(recover)
+            brief["result"]["preamble"] = f"[pim-admission:{ticket}]"
+            self.assertEqual(admit.recover(recover)["state"], "confirmed")
+        entry.update(pr_slot=True)
+        self.publish(snapshot([entry]), 1)
+        with store.transaction(True) as conn:
+            store.expand(conn, entry["key"], 2)
+        self.publish(snapshot([entry], [occupied(entry, ["pim-api#1"], "ctx_sample")]), 2)
+        self.publish(snapshot([]), 3)
+        args.revision = 4
+        with patch.object(admit, "show", return_value=proof), patch.object(admit, "invoke") as gh:
+            gh.return_value = {"number": 1, "state": "OPEN", "labels": []}
+            with self.assertRaisesRegex(ValueError, "保留占位"):
+                admit.release(args)
+            with store.transaction() as conn:
+                self.assertIn(entry["key"], store.claims(conn))
+            gh.return_value = {"number": 1, "state": "MERGED", "labels": []}
+            self.assertEqual(admit.release(args)["released"], entry["key"])
+
+    def test_followup_reuses_active_worker_then_accepts_receipt_bound_to_prior_dispatch(self):
+        route = {"kind": "followup", "dispatch": "ctx_old", "brief": "repair"}
+        entry = row("X01", "files", ["feature"], "api", launch=route)
+        self.publish(snapshot([entry], [occupied(entry, ["pim-api#2"], "ctx_old")]))
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        args = Namespace(key=entry["key"], revision=1, request="active")
+        original = {"dispatch": {"status": "dispatched"}, "projection": {"workspace": {"id": "pim-api::/fixture"}}}
+        with patch.object(admit, "show", return_value=original), patch.object(admit, "orca") as transport:
+            self.assertEqual(admit.execute_launch(args)["state"], "not-sent")
+            transport.assert_not_called()
+        original["dispatch"].update(completedAt="2020-01-01T00:00:00Z", status="completed")
+        sent = []
+
+        def transport(config, verb, *argv, body=None):
+            if verb == "send":
+                self.assertIn("dispatch:ctx_old", argv)
+                sent.append(body)
+                return {"ok": True, "result": {"dispatchId": "ctx_next"}}
+            return {"ok": True, "result": {"dispatchId": "ctx_next", "taskId": "task_next", "preamble": sent[0]}}
+
+        new = copy.deepcopy(original)
+        new["dispatch"].update(taskId="task_next", dispatchedAt="now", followUpOf="ctx_old")
+        new["projection"].update(evidence={"durable": True}, stage={"detail": "input_accepted"})
+        misplaced = copy.deepcopy(new)
+        misplaced["projection"]["workspace"]["id"] = "pim-api::/another-tree"
+        args.request = "followup"
+        with patch.object(admit, "show", side_effect=[original, misplaced, misplaced, new]), patch.object(admit, "orca", side_effect=transport):
+            pending = admit.execute_launch(args)
+            self.assertEqual(pending["state"], "pending")
+            recovery = Namespace(ticket=pending["ticket"], dispatch="ctx_next")
+            with self.assertRaisesRegex(ValueError, "不在原工位"):
+                admit.recover(recovery)
+            self.assertEqual(admit.recover(recovery)["receipt"]["dispatch"], "ctx_next")
+            self.assertEqual(admit.execute_launch(args)["state"], "confirmed")
+        self.assertEqual(len(sent), 1)
+
+    def test_publish_contract_delta_and_in_place_successor(self):
+        orders = Path(self.home.name) / "orders.csv"
+        orders.write_text("编号,所属模块,负责人,材料包位置,状态\n"
+                          "X01,files,API 与 Web 负责人,索引；WO-X01,WORKING\n", encoding="utf-8")
+        change = {"by": "owner", "id": "authorization", "scope": "paging", "evidence": "order"}
+        entry = row("X01", "files", ["contract/modules/files.json"], "api",
+                    changes={"files": change}, pr_slot=True)
+        active = occupied(entry, ["pim-api#1"], "ctx_old")
+        data = snapshot([], [active])
+        at = datetime.now(timezone.utc)
+        data["as_of"] = (at - timedelta(seconds=2)).isoformat()
+        data["authorizations"] = {"files": {"authorization": {
+            "number": "X01", "order": "WO-X01", "by": "owner", "scope": "paging", "evidence": "owner receipt"}}}
+        pr = {"state": "OPEN", "headRefOid": PIN, "headRefName": "branch",
+              "isCrossRepository": False, "changedFiles": 1, "labels": []}
+
+        def gh(argv, body=None, timeout=None):
+            if argv[:3] == ["gh", "pr", "view"]:
+                return pr
+            if argv[:2] == ["gh", "api"] and "pulls/1/files" in argv[2]:
+                return [{"path": "contract/modules/files.json"}]
+            if argv[:2] == ["gh", "api"] and "git/ref/heads/master" in argv[2]:
+                return {"object": {"sha": PIN}}
+            raise AssertionError(argv)
+
+        def receipt(config, dispatch):
+            ids = {
+                "ctx_old": {"task": "task_old", "follow": None},
+                "ctx_new": {"task": "task_new", "follow": "ctx_old"},
+                "ctx_wrong": {"task": "task_wrong", "follow": "ctx_other"},
+            }
+            item = ids[dispatch]
+            return {"dispatch": {"id": dispatch, "taskId": item["task"], "followUpOf": item["follow"],
+                                 "dispatchedAt": "now"},
+                    "projection": {"workspace": {"id": "pim-api::/fixture"}, "outcome": "in_progress"}}
+
+        missing = copy.deepcopy(entry)
+        missing.pop("changes")
+        with patch.object(admit, "verify_target", return_value={"pim-api": {"path": "/tmp"}}), \
+                patch.object(admit, "observe", return_value={"open_prs": {
+                    "pim-api#1": {"head": PIN, "url": "fixture", "suspended": False}},
+                    "sessions": [], "workers": {"ctx_old": {}}}), \
+                patch.object(admit, "show", side_effect=receipt), \
+                patch.object(admit, "invoke", side_effect=gh), \
+                patch.object(admit.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
+            with self.assertRaisesRegex(ValueError, "权威契约文件差量"):
+                admit.verified_inputs(self.config, snapshot([], [occupied(missing, ["pim-api#1"], "ctx_old")]))
+            mismatch = copy.deepcopy(entry)
+            mismatch["changes"] = {"mcp": change}
+            with self.assertRaisesRegex(ValueError, "权威契约文件差量"):
+                admit.verified_inputs(self.config, snapshot([], [occupied(mismatch, ["pim-api#1"], "ctx_old")]))
+            unapproved = copy.deepcopy(data)
+            unapproved["authorizations"] = {}
+            with self.assertRaisesRegex(ValueError, "缺 files 的独立事前授权"):
+                admit.verified_inputs(self.config, unapproved)
+            with store.transaction(True) as conn, self.assertRaisesRegex(ValueError, "契约变更授权不完整"):
+                store.publish(conn, unapproved, 0)
+            admitted = admit.verified_inputs(self.config, data)
+        self.assertEqual(admitted["successors"], {})
+        with store.transaction(True) as conn:
+            store.publish(conn, data, 0, admitted["successors"])
+        with store.transaction() as conn:
+            claim = store.claims(conn)[entry["key"]]
+        self.assertEqual(claim[0]["dispatch"], "ctx_old")
+        self.assertEqual(claim[0]["prs"], ["pim-api#1"])
+        self.assertEqual(claim[0]["writes"], entry["writes"])
+
+        successor = copy.deepcopy(active)
+        successor["dispatch"] = "ctx_new"
+        next_data = snapshot([], [successor])
+        next_data["as_of"] = (at - timedelta(seconds=1)).isoformat()
+        next_data["authorizations"] = data["authorizations"]
+        with patch.object(admit, "verify_target", return_value={"pim-api": {"path": "/tmp"}}), \
+                patch.object(admit, "observe", return_value={"open_prs": {
+                    "pim-api#1": {"head": PIN, "url": "fixture", "suspended": False}},
+                    "sessions": [], "workers": {"ctx_new": {}}}), \
+                patch.object(admit, "show", side_effect=receipt), \
+                patch.object(admit, "invoke", side_effect=gh), \
+                patch.object(admit.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
+            admitted = admit.verified_inputs(self.config, next_data)
+        self.assertEqual(admitted["successors"], {entry["key"]: {
+            "from": "ctx_old", "to": "ctx_new", "worktree": "pim-api::/fixture"}})
+        with store.transaction(True) as conn:
+            store.publish(conn, next_data, 1, admitted["successors"])
+        with store.transaction() as conn:
+            claim = store.claims(conn)[entry["key"]]
+        self.assertEqual(claim[0]["dispatch"], "ctx_new")
+        self.assertEqual(claim[0]["prs"], ["pim-api#1"])
+        self.assertEqual(claim[0]["writes"], entry["writes"])
+        bad_change = copy.deepcopy(next_data)
+        bad_change["occupied"][0]["dispatch"] = "ctx_bad"
+        bad_change["as_of"] = (at - timedelta(milliseconds=500)).isoformat()
+        with store.transaction(True) as conn, self.assertRaisesRegex(ValueError, "未核实为原工位后继"):
+            store.publish(conn, bad_change, 2)
+        wrong = copy.deepcopy(successor)
+        wrong["dispatch"] = "ctx_wrong"
+        wrong_data = snapshot([], [wrong])
+        wrong_data["as_of"] = (at - timedelta(milliseconds=500)).isoformat()
+        wrong_data["authorizations"] = data["authorizations"]
+        with patch.object(admit, "verify_target", return_value={"pim-api": {"path": "/tmp"}}), \
+                patch.object(admit, "observe", return_value={"open_prs": {
+                    "pim-api#1": {"head": PIN, "url": "fixture", "suspended": False}},
+                    "sessions": [], "workers": {"ctx_wrong": {}}}), \
+                patch.object(admit, "show", side_effect=receipt), \
+                patch.object(admit, "invoke", side_effect=gh), \
+                patch.object(admit.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
+            with self.assertRaisesRegex(ValueError, "不是原 dispatch 的后继"):
+                admit.verified_inputs(self.config, wrong_data)
+
+        consumer = row("X02", "mobile", ["src/consumer"], "android", order="WO-X01",
+                       reads={"files": "b" * 40})
+        data["contracts"]["files"] = {"b" * 40: {"state": "merged", "evidence": "old pin"}}
+        plan_data = snapshot([consumer], [active])
+        plan_data["contracts"] = data["contracts"]
+        report = policy.plan(plan_data)
+        self.assertEqual(report["counts"], {"blocked": 1})
+        self.assertIn("契约写入 files", str(report["decisions"][0]["reasons"]))
+
+    def test_expand_is_atomic_and_snapshot_cannot_shrink_claims(self):
+        first, second = row("X01", "files", ["one"]), row("X02", "ai", ["two"])
+        self.publish(snapshot([first, second]))
+        with store.transaction(True) as conn:
+            store.reserve(conn, 1, "batch")
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        expanded = {**first, "writes": ["two/new"]}
+        self.publish(snapshot([expanded, second]), 1)
+        with self.assertRaisesRegex(ValueError, "two"), store.transaction(True) as conn:
+            store.expand(conn, first["key"], 2)
+        expanded["writes"] = ["three"]
+        self.publish(snapshot([expanded, second]), 2)
+        with store.transaction(True) as conn:
+            self.assertEqual(store.expand(conn, first["key"], 3)["writes"], ["one", "three"])
+        expired = snapshot([first])
+        expired["as_of"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        with self.assertRaisesRegex(ValueError, "过期"):
+            self.publish(expired, 3)
+        with self.assertRaisesRegex(ValueError, "全量"):
+            self.publish({**snapshot([]), "inventory_complete": False}, 3)
+
+
+class CliTests(unittest.TestCase):
+    def test_catalog_refuses_unaccounted_numbers_and_non_owner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "orders.csv"
+            path.write_text("编号,所属模块,负责人,材料包位置,状态\nX01,mcp,API 与 Web 负责人,索引；WO-X01,QUEUED\n"
+                            "X02,pc,Windows 负责人,索引；不排期,QUEUED\n", encoding="utf-8")
+            template = catalog.draft(path)
+            self.assertEqual(list(template["not_queued"]), ["X02"])
+            self.assertNotIn("writes", template["candidates"][0])
+            data = snapshot([row("X01", "mcp", ["mcp"], "windows")])
+            with self.assertRaisesRegex(ValueError, "X02"):
+                catalog.bind(data, path)
+            data["not_queued"] = template["not_queued"]
+            catalog.bind(data, path)
+            self.assertEqual(policy.plan(data)["counts"], {"blocked": 1})
+
+    def test_bound_worker_list_cannot_hide_another_runs_structured_worker(self):
+        def receipt(config, verb, *args):
+            if verb == "run-list":
+                page = {"runs": [{"id": "run_example"}]}
+            elif "--run" not in args:
+                page = {"scope": {"source": "bound"}, "workers": [], "nextCursor": None}
+            elif "--cursor" not in args:
+                page = {"workers": [], "nextCursor": "second"}
+            else:
+                page = {"workers": [{"dispatchId": "ctx_example", "workspace": "repo::/demo",
+                                     "liveness": "unknown", "terminalState": "release_unknown"}]}
+            return {"ok": True, "result": page}
+
+        with patch.object(admit, "orca", side_effect=receipt):
+            actual = admit.workers({"repos": {"pim-api": {"id": "repo"}}})
+        self.assertEqual(set(actual), {"ctx_example"})
+        self.assertEqual(actual["ctx_example"]["liveness"], "unknown")
+
+    def test_end_to_end_owner_race_with_receipted_fixture_host(self):
+        entry = Path(admit.__file__).resolve()
+        root = entry.parents[3]
+        pin = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+        for kind in ("existing", "new"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                shim = entry.with_name("fixture_host.py")
+                for name in ("fixture-orca", "gh"):
+                    tool = home / (name + (".cmd" if os.name == "nt" else ""))
+                    tool.write_text((f'@"{sys.executable}" -B "{shim}" %*\n' if os.name == "nt"
+                                     else f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -B {shlex.quote(str(shim))} \"$@\"\n"))
+                    tool.chmod(0o700)
+                orca = home / ("fixture-orca.cmd" if os.name == "nt" else "fixture-orca")
+                config = {"scope": "pim", "orca": str(orca), "max_age_seconds": 300, "root": str(root), "pin": pin,
+                          "approved_csv": str(home / "orders.csv"),
+                          "roles": {role: [role] for role in policy.ROLES},
+                          "repos": {repo: {"id": repo, "github": "example/" + repo} for repo in policy.DOMAINS.values()}}
+                config_file = home / "fixture.json"
+                (home / "orders.csv").write_text("编号,所属模块,负责人,材料包位置,状态\nX01,mcp,API 与 Web 负责人,索引；WO-X01,QUEUED\n", encoding="utf-8")
+                config_file.write_text(json.dumps(config))
+                env = {**os.environ, "HOME": directory, "USERPROFILE": directory, "PIM_FIXTURE_HOME": directory,
+                       "ORCA_TERMINAL_HANDLE": "", "PATH": directory + os.pathsep + os.environ["PATH"]}
+                command = [sys.executable, "-B", str(entry)]
+
+                def call(role, *args, code=0):
+                    output = subprocess.run(command + list(args), env={**env, "ORCA_AGENT_SESSION_ID": role},
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertEqual(output.returncode, code, output.stderr)
+                    return json.loads(output.stdout if code == 0 else output.stderr)
+
+                call("home", "init", str(config_file))
+                route = {"kind": kind, "brief": "synthetic order", "agent": "codex", "name": "demo",
+                         "worktree": "pim-api::/fixture"}
+                order = row("X01", "mcp", ["mcp"], "api", launch=route, reads={"mcp": pin})
+                data = snapshot([order])
+                data["contracts"] = {"mcp": {pin: {"state": "merged", "evidence": "fixture master"}}}
+                queue_file = home / "queue.json"
+                queue_file.write_text(json.dumps(data))
+                config["open_prs"] = [{"number": 9, "headRefOid": pin, "url": "fixture", "labels": []}]
+                config_file.write_text(json.dumps(config))
+                self.assertIn("缺原编号", call("home", "publish", str(queue_file), "--revision", "0", code=2)["error"])
+                config.pop("open_prs")
+                config_file.write_text(json.dumps(config))
+                call("home", "publish", str(queue_file), "--revision", "0")
+                self.assertEqual(call("qa", "queue")["selected"], [order["key"]])
+                self.assertFalse((home / "starts").exists())
+                self.assertEqual(call("windows", "reserve", "--revision", "1", "--request", "group")["reserved"], [order["key"]])
+                launch = ["launch", order["key"], "--revision", "1", "--request", "one-attempt"]
+                processes = [subprocess.Popen(command + launch, env={**env, "ORCA_AGENT_SESSION_ID": "api-web"},
+                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+                receipts = []
+                for process in processes:
+                    output, error = process.communicate(timeout=15)
+                    self.assertIn(process.returncode, (0, 3), error)
+                    receipts.append(json.loads(output))
+                self.assertEqual(receipts[0]["ticket"], receipts[1]["ticket"])
+                self.assertIn("confirmed", [receipt["state"] for receipt in receipts])
+                self.assertEqual(call("api-web", *launch)["receipt"]["dispatch"], "ctx_fixture")
+                starts = (home / "starts").read_text().splitlines()
+                self.assertEqual(len(starts), 1)
+                self.assertIn("new-top-level" if kind == "new" else "id:pim-api::/fixture", json.loads(starts[0])["argv"])
+                self.assertEqual(call("qa", "status")["claims"][order["key"]]["state"], "confirmed")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

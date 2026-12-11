@@ -1,0 +1,299 @@
+"""One SQLite authority per local PIM installation, independent of worktree/cwd."""
+
+import json
+import os
+import sqlite3
+import time
+import uuid
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+from policy import DOMAINS, ROLES, blockers, change_errors, declaration, enlarge, facts, identity
+from policy import instant, named, nonempty, plan, require, strings, validate_snapshot
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def database():
+    return Path.home() / ".local/state/pim-team-dispatch/admission.sqlite3"
+
+
+def validate_config(config):
+    require(isinstance(config, dict) and config.get("scope") == "pim", "配置仅支持 PIM")
+    require(nonempty(config.get("approved_csv")) and Path(config["approved_csv"]).is_absolute(),
+            "请配置本机权威原始工单总表的绝对路径 approved_csv")
+    roles = config.get("roles")
+    require(isinstance(roles, dict) and set(roles) == ROLES and all(strings(ids, True) for ids in roles.values()),
+            "请登记五岗的本机会话身份")
+    members = [session for ids in roles.values() for session in ids]
+    require(len(set(members)) == len(members), "会话不能兼任两岗")
+    repos = config.get("repos")
+    require(isinstance(repos, dict) and set(repos) == set(DOMAINS.values()), "需要三仓身份配置")
+    for name, repo in repos.items():
+        require(isinstance(repo, dict) and named(repo.get("id")) and nonempty(repo.get("github"))
+                and len(repo["github"].split("/")) == 2 and repo["github"].split("/")[1] == name
+                and named(repo["github"].split("/")[0]), f"{name} 缺 repo id/GitHub 全名")
+    require(len({repo["id"] for repo in repos.values()}) == len(repos), "不同仓必须用不同 Orca repo ID")
+    require(isinstance(config.get("orca"), str) and Path(config["orca"]).is_absolute()
+            and os.access(config["orca"], os.X_OK), "需要可执行的绝对路径 orca")
+    require(type(config.get("max_age_seconds")) is int and 0 < config["max_age_seconds"] <= 900,
+            "核对有效期应为 1–900 秒")
+
+
+def init(config):
+    validate_config(config)
+    path = database()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executescript("""
+          CREATE TABLE system (revision INTEGER NOT NULL, config TEXT NOT NULL, snapshot TEXT);
+          CREATE TABLE claims (key TEXT PRIMARY KEY, declaration TEXT NOT NULL, state TEXT NOT NULL);
+          CREATE TABLE requests (id TEXT PRIMARY KEY, role TEXT, verb TEXT, result TEXT NOT NULL);
+          CREATE TABLE attempts (ticket TEXT PRIMARY KEY, key TEXT NOT NULL, state TEXT NOT NULL,
+                                 origin TEXT, receipt TEXT);
+          CREATE UNIQUE INDEX one_pending ON attempts(key) WHERE state='pending';
+          CREATE TABLE history (at TEXT NOT NULL, role TEXT, verb TEXT, detail TEXT NOT NULL);
+        """)
+        conn.execute("INSERT INTO system VALUES(0,?,NULL)", (encode(config),))
+    return {"database": str(path), "revision": 0}
+
+
+@contextmanager
+def transaction(write=False):
+    uri = database().as_uri() + ("?mode=rw" if write else "?mode=ro")
+    conn = sqlite3.connect(uri, uri=True, timeout=15, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def context(conn):
+    system = conn.execute("SELECT * FROM system").fetchone()
+    config = json.loads(system["config"])
+    session = os.environ.get("ORCA_AGENT_SESSION_ID", "")
+    handles = {session, "orca_session_id:" + session} if session else set()
+    if os.environ.get("ORCA_TERMINAL_HANDLE"):
+        handles.add(os.environ["ORCA_TERMINAL_HANDLE"])
+    matches = [role for role, members in config["roles"].items() if handles.intersection(members)]
+    require(len(matches) == 1, "此调用未绑定唯一已配置的 PIM 岗位")
+    return config, matches[0], system["revision"], json.loads(system["snapshot"] or "null")
+
+
+def fresh(snapshot, config):
+    require(snapshot is not None, "请先发布经过对账的快照")
+    age = time.time() - instant(snapshot["as_of"]).timestamp()
+    require(0 <= age <= config["max_age_seconds"], "快照过期或在未来；请重核 PR、worker 和契约")
+    require(snapshot["inventory_complete"] and snapshot["queue_complete"], "非全量快照只可 replay")
+
+
+def log(conn, role, verb, detail):
+    conn.execute("INSERT INTO history VALUES(?,?,?,?)",
+                 (datetime.now(timezone.utc).isoformat(), role, verb, encode(detail)))
+
+
+def claims(conn):
+    return {record["key"]: (json.loads(record["declaration"]), record["state"])
+            for record in conn.execute("SELECT * FROM claims ORDER BY key")}
+
+
+def save(conn, row, state):
+    conn.execute("INSERT INTO claims VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET "
+                 "declaration=excluded.declaration, state=excluded.state",
+                 (row["key"], encode(row), state))
+
+
+def publish(conn, snapshot, expected, successors=None):
+    config, role, revision, old = context(conn)
+    require(role == "home" and revision == expected, "需要 Home 且版本未变化；请回读 revision")
+    validate_snapshot(snapshot)
+    fresh(snapshot, config)
+    require(old is None or instant(old["as_of"]) < instant(snapshot["as_of"]), "拒绝旧快照或同时间覆盖")
+    held = claims(conn)
+    seen = set()
+    for row in snapshot["occupied"]:
+        errors = declaration(row, occupied=True)
+        require(not errors, f"占用缺声明：{errors}")
+        change_missing, change_blocked = change_errors(row, snapshot)
+        require(not change_missing and not change_blocked,
+                f"{row.get('key')} 契约变更授权不完整：" + "；".join(change_missing + change_blocked))
+        key = row["key"]
+        if row.get("dispatch") or row.get("session"):
+            require(nonempty(row.get("worktree")) and
+                    row["worktree"].startswith(config["repos"][row["repo"]]["id"] + "::/"),
+                    f"{key} 缺原 dispatch 对应的本仓工位 ID")
+        require(key not in seen, f"占用 key 重复：{key}")
+        seen.add(key)
+        require(not any(other != key and identity(entry) == identity(row)
+                        for other, (entry, _) in held.items()), "同一占用改名；请复用原 key")
+        prior, state = held.get(key, (row, "observed"))
+        prior_dispatch = prior.get("dispatch")
+        new_dispatch = row.get("dispatch")
+        successor = successors.get(key) if successors else None
+        require(state not in {"reserved", "pending"} or row.get("dispatch") in (None, prior.get("dispatch")),
+                f"{key} 已有预留或待核启动，请先按票据恢复，不得从快照认领")
+        if prior_dispatch and new_dispatch and prior_dispatch != new_dispatch:
+            require(isinstance(successor, dict) and successor.get("from") == prior_dispatch
+                    and successor.get("to") == new_dispatch and successor.get("worktree") == row.get("worktree"),
+                    f"{key} 活动 dispatch 改变，但未核实为原工位后继；保留原票据")
+        merged = enlarge(prior, row)
+        if key in held:
+            require(all(set(merged.get(field, [])) == set(prior.get(field, []))
+                        for field in ("writes", "domains", "resources", "changes", "reads"))
+                    and merged["pr_slot"] == prior["pr_slot"],
+                    f"{key} 发现未登记扩写；停止派单，先核对并用 expand 占位")
+        if "launch" in prior:
+            merged["launch"] = prior["launch"]
+        merged["prs"] = sorted(set(prior.get("prs", [])) | set(row["prs"]))
+        merged["dispatch"] = new_dispatch if successor else prior_dispatch or new_dispatch
+        save(conn, merged, state)
+        held[key] = merged, state
+    conn.execute("UPDATE system SET revision=?, snapshot=?", (revision + 1, encode(snapshot)))
+    log(conn, role, "publish", {"revision": revision + 1, "evidence": snapshot["evidence"]})
+    return {"revision": revision + 1, "retained_claims": len(held)}
+
+
+def result(conn, request, role, verb):
+    require(named(request), "需要稳定的 --request 标识")
+    record = conn.execute("SELECT * FROM requests WHERE id=?", (request,)).fetchone()
+    if record:
+        require((record["role"], record["verb"]) == (role, verb), "请求号已被其他操作使用")
+        return json.loads(record["result"])
+
+
+def remember(conn, request, role, verb, value):
+    conn.execute("INSERT INTO requests VALUES(?,?,?,?)", (request, role, verb, encode(value)))
+    log(conn, role, verb, {"request": request, **value})
+    return value
+
+
+def queue(conn):
+    config, _, revision, snapshot = context(conn)
+    require(snapshot is not None, "尚无核对快照")
+    decision = plan(snapshot, [row for row, _ in claims(conn).values()], config["repos"])
+    current = 0 <= time.time() - instant(snapshot["as_of"]).timestamp() <= config["max_age_seconds"]
+    return {**decision, "revision": revision, "inventory_fresh": current,
+            "global_verifiable": current and decision["global_verifiable"]}
+
+
+def reserve(conn, expected, request):
+    config, role, revision, snapshot = context(conn)
+    verb = f"reserve:{expected}"
+    cached = result(conn, request, role, verb)
+    if cached is not None:
+        return cached
+    require(revision == expected, "队列版本已变化")
+    fresh(snapshot, config)
+    decision = queue(conn)
+    selected = set(decision["selected"])
+    for row in snapshot["candidates"]:
+        if isinstance(row, dict) and named(row.get("key")) and row["key"] in selected:
+            save(conn, {**row, "prs": [], "dispatch": None}, "reserved")
+    return remember(conn, request, role, verb, {**decision, "reserved": decision["selected"]})
+
+
+def incumbent(conn, key, expected):
+    config, role, revision, snapshot = context(conn)
+    fresh(snapshot, config)
+    require(revision == expected, "快照版本已变化")
+    held = claims(conn)
+    require(key in held, "没有该占位；先 queue / reserve")
+    row, state = held.pop(key)
+    require(row["owner"] == role, "只能由原负责人操作")
+    return config, role, snapshot, row, state, [entry for entry, _ in held.values()]
+
+
+def candidate(snapshot, key):
+    matches = [row for row in snapshot["candidates"] if isinstance(row, dict) and row.get("key") == key]
+    require(len(matches) == 1, "需要当前队列内的唯一声明，不得按旧派单启动")
+    errors = declaration(matches[0])
+    require(not errors, f"声明不完整：{errors}")
+    return matches[0]
+
+
+def expanded(row, proposed, snapshot, others):
+    merged = enlarge(row, proposed)
+    missing, blocked = facts(merged, snapshot)
+    reasons = missing + blocked + blockers(merged, others, row)
+    require(not reasons, "；".join(reasons))
+    return merged
+
+
+def expand(conn, key, expected):
+    _, role, snapshot, row, state, others = incumbent(conn, key, expected)
+    require(state != "pending", "启动未核实，不得扩写")
+    merged = expanded(row, candidate(snapshot, key), snapshot, others)
+    decision = next(item for item in queue(conn)["decisions"] if item["key"] == key)
+    require(decision["status"] == "reuse", "；".join(decision["reasons"]))
+    save(conn, merged, state)
+    log(conn, role, "expand", merged)
+    return {"key": key, "writes": merged["writes"], "domains": merged["domains"], "pr_slot": merged["pr_slot"]}
+
+
+def begin_launch(conn, key, expected, request):
+    config, role, _, _ = context(conn)
+    verb = f"launch:{key}"
+    cached = result(conn, request, role, verb)
+    if cached:
+        return None, {**cached, **attempt(conn, cached["ticket"])}
+    _, _, snapshot, row, state, others = incumbent(conn, key, expected)
+    require(state != "pending", "已有未确认启动；核对原票据，不得再次发送")
+    proposed = candidate(snapshot, key)
+    merged = expanded(row, proposed, snapshot, others)
+    decision = next(item for item in queue(conn)["decisions"] if item["key"] == key)
+    require(decision["status"] == "reuse", "；".join(decision["reasons"]))
+    route = proposed.get("launch")
+    require(isinstance(route, dict) and nonempty(route.get("brief")), "缺派单原文")
+    kind = route.get("kind")
+    repo_id = config["repos"][row["repo"]]["id"]
+    require(state == "reserved" and kind in ("new", "existing") or
+            state == "observed" and kind == "existing" and row.get("prs") and
+            not row.get("dispatch") and not row.get("session") or
+            state in ("observed", "confirmed") and kind == "followup" and
+            row.get("dispatch") and route.get("dispatch") == row["dispatch"],
+            "已有工位不得新建；续派仅发给原 dispatch；未知原工位先对账")
+    if kind != "followup":
+        require(named(route.get("agent")), "缺指定 agent")
+        if kind == "new":
+            require(named(route.get("name")), "缺新工位名称")
+        else:
+            worktree = route.get("worktree")
+            require(nonempty(worktree) and worktree.startswith(repo_id + "::/"), "已有工位必须属于已配置的 PIM 仓")
+            require(not row.get("worktree") or row["worktree"] == worktree, "须复用原工位")
+    ticket = uuid.uuid4().hex
+    conn.execute("INSERT INTO attempts VALUES(?,?, 'pending',?,NULL)", (ticket, key, state))
+    save(conn, merged, "pending")
+    info = remember(conn, request, role, verb, {"ticket": ticket, "key": key})
+    return (config, route, merged), {**info, "state": "pending"}
+
+
+def attempt(conn, ticket):
+    record = conn.execute("SELECT * FROM attempts WHERE ticket=?", (ticket,)).fetchone()
+    require(record, "票据不存在")
+    return {"ticket": ticket, "key": record["key"], "state": record["state"],
+            "receipt": json.loads(record["receipt"] or "null")}
+
+
+def settle(conn, ticket, status, receipt):
+    info = attempt(conn, ticket)
+    if info["state"] != "pending":
+        return info
+    record = conn.execute("SELECT origin FROM attempts WHERE ticket=?", (ticket,)).fetchone()
+    row, state = claims(conn)[info["key"]]
+    require(state == "pending", "票据与在飞登记不一致")
+    if status == "confirmed":
+        row["dispatch"] = receipt["dispatch"]
+        row["worktree"] = receipt["workspace"]
+        save(conn, row, "confirmed")
+    elif status == "not-sent":
+        save(conn, row, record["origin"])
+    conn.execute("UPDATE attempts SET state=?,receipt=? WHERE ticket=?", (status, encode(receipt), ticket))
+    log(conn, row["owner"], status, {"ticket": ticket, **receipt})
+    return attempt(conn, ticket)
