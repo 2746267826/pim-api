@@ -12,15 +12,25 @@ export interface paths {
         get: {
             parameters: {
                 query?: {
+                    /** @description 搜索词，最多 200 个字符；按空白拆分为最多 10 个词。 */
                     q?: string;
+                    /** @description 旧客户端领域参数；保留 task、event、calendar 和 file 的既有兼容行为。 */
                     type?: string;
+                    /** @description 旧客户端每页数量；1 到 100，超过 100 按 100 处理。 */
                     limit?: number;
+                    /** @description 领域范围 all、note、task、event 或 calendar；省略时等同 all。 */
                     scope?: string;
+                    /** @description 匹配方式 all 或 any；省略或空值等同 all。 */
                     match?: string;
+                    /** @description 排序 relevance、recent_edited 或 recent_created。 */
                     sort?: string;
+                    /** @description 页码，从 1 开始。 */
                     page?: number;
+                    /** @description 每页数量 1 到 100，默认 20。 */
                     pageSize?: number;
+                    /** @description 笔记字段范围 title、body、transcript、summary、overview、tags 的逗号列表；省略表示全部。 */
                     noteFields?: string;
+                    /** @description 仅 page 大于 1 时可传的结果集版本，必须为 64 位十六进制。跨任务、日程、笔记且所有选中领域成功时，同版本续页取得同一稳定结果集；查询条件或可见内容变化时返回 HTTP 409 / 业务码 4001。scope=notes 的续页继续使用 HTTP 409 / 业务码 40901；page=1 不接受该参数。 */
                     resultSetRevision?: string;
                 };
                 header?: never;
@@ -29,7 +39,7 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description OK */
+                /** @description 搜索成功。跨任务、日程、笔记且所有选中领域成功时，resultSetRevision 绑定用户、范围、查询、匹配、笔记字段、排序、页大小、总数和完整有序结果；同版本续页稳定且不重复。选中领域失败时仍返回 HTTP 200 部分结果，但不返回该版本。scope=notes 的版本语义保持原行为。 */
                 200: {
                     headers: {
                         [name: string]: unknown;
@@ -38,7 +48,7 @@ export interface paths {
                         "application/json": components["schemas"]["GlobalSearchResultApiResponse"];
                     };
                 };
-                /** @description Bad Request */
+                /** @description 参数校验失败，业务码 40001；包括非法分页、排序、匹配、noteFields、scope，以及不是 64 位十六进制的 resultSetRevision。 */
                 400: {
                     headers: {
                         [name: string]: unknown;
@@ -54,7 +64,7 @@ export interface paths {
                     };
                     content?: never;
                 };
-                /** @description Conflict */
+                /** @description 续页结果集已过期：非笔记范围返回业务码 4001；scope=notes 保留业务码 40901。两者的 HTTP 状态均为 409，客户端应清理旧窗口并从第一页重取。 */
                 409: {
                     headers: {
                         [name: string]: unknown;
