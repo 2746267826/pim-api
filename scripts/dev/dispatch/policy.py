@@ -152,6 +152,7 @@ def station_seats(rows):
             continue
         station = station_of(row)
         if station:
+            # One worktree counts once even when it carries also_numbers.
             counts[station] += 1
     return counts
 
@@ -519,12 +520,18 @@ def _cap_blockers(row, occupied, incumbent=None):
     station = station_of(row)
     if station is not None:
         holders_at = [other for other in holders if station_of(other) == station]
-        mine = numbers(row) if incumbent is None or station_of(incumbent) != station else set()
-        # count distinct holders (rows), incumbent excluded from added count
-        present = len(holders_at) if incumbent is None else len([o for o in holders_at if o is not incumbent])
-        if incumbent is None and mine and present + 1 > STATION_MAX:
-            where = ", ".join(f"{other['key']} ({other['evidence']})" for other in holders_at)
-            reasons.append(f"{station} 岗执行名额 {present}/{STATION_MAX} 已满，容不下 {row['key']}：{where}")
+        if incumbent is None:
+            present_numbers = {number for other in holders_at for number in numbers(other)}
+            added = numbers(row) - present_numbers
+            # A joint holder (also_numbers) still spends the holder's seats:
+            # each distinct number needs a seat slot up to STATION_MAX, so a
+            # holder carrying two numbers spends two number-slots (its writes
+            # stay one protection). Existing holders are never evicted; only
+            # additions are refused.
+            present = len(present_numbers)
+            if added and present + len(added) > STATION_MAX:
+                where = ", ".join(f"{other['key']} ({other['evidence']})" for other in holders_at)
+                reasons.append(f"{station} 岗执行名额 {present}/{STATION_MAX} 已满，容不下 {sorted(added)}：{where}")
     if incumbent is not None and incumbent.get("kind") == "contract-sync":
         pass
     # authoritative contract cap (number-based, stopped-writing excluded)
@@ -560,24 +567,31 @@ def _maximum_new(rows, occupied):
     """
     holders, _ = capacity_holders(occupied)
     station_used = station_seats(holders)
-    free_station = {s: max(0, STATION_MAX - station_used.get(s, 0)) for s in STATIONS}
+    def station_numbers_in(occupied_rows):
+        return {s: {number for other in occupied_rows if station_of(other) == s for number in numbers(other)} for s in STATIONS}
+
+    base_numbers = station_numbers_in(holders)
+    free_station = {s: max(0, STATION_MAX - len(base_numbers[s])) for s in STATIONS}
     contract_used = contract_numbers(occupied)
-    free_contract = max(0, CONTRACT_MAX_NUMBERS - len(contract_used))
     masks = {s: sum(1 << idx for idx, row in enumerate(rows) if station_of(row) == s) for s in STATIONS}
-    contract_mask = sum(1 << idx for idx, row in enumerate(rows) if "contract" in row.get("domains", []))
     neighbors = [0] * len(rows)
     for left, right in itertools.combinations(range(len(rows)), 2):
         if not conflict(rows[left], rows[right]):
             neighbors[left] |= 1 << right
+    # Contract-number feasibility is part of neighbor compatibility: a pair
+    # (or triple) whose contract numbers would exceed the cap together with
+    # already-held numbers must not be co-selected. The search enforces it
+    # incrementally via the held-number set carried in visit().
     best = []
     best_key = None
 
     def key_of(chosen):
-        profile = {s: station_used.get(s, 0) for s in STATIONS}
+        profile = {s: len(base_numbers[s]) for s in STATIONS}
         for idx in chosen:
             station = station_of(rows[idx])
             if station:
-                profile[station] += 1
+                profile[station] += len(numbers(rows[idx]) - base_numbers[station] - {
+                    number for prev in chosen if station_of(rows[prev]) == station for number in numbers(rows[prev])})
         # Lexicographic: stations meeting target first (in fixed order), then total.
         met = tuple(min(profile[s], STATION_TARGET) for s in STATIONS)
         total = len(chosen)
@@ -605,7 +619,14 @@ def _maximum_new(rows, occupied):
             best = chosen.copy()
             best_key = key
         while available:
-            bound = sum(min(free_station[s], (available & masks[s]).bit_count()) for s in STATIONS)
+            held_station = {s: len(base_numbers[s]) + len({
+                number for prev in chosen if station_of(rows[prev]) == s
+                for number in numbers(rows[prev]) - base_numbers[s]}) for s in STATIONS}
+            held_contract = contract_used | {
+                number for prev in chosen if "contract" in rows[prev].get("domains", [])
+                for number in numbers(rows[prev])}
+            free_now = {s: max(0, STATION_MAX - held_station[s]) for s in STATIONS}
+            bound = sum(min(free_now[s], (available & masks[s]).bit_count()) for s in STATIONS)
             limit = min(bound, available.bit_count())
             if limit < 1:
                 return
@@ -619,16 +640,17 @@ def _maximum_new(rows, occupied):
             available ^= first
             following = available & neighbors[idx]
             station = station_of(rows[idx])
+            overflow = False
             if station:
-                free_station[station] -= 1
-                if not free_station[station]:
-                    following &= ~masks[station]
-            # Contract number cap is enforced exactly in blockers(); the
-            # station bound above is the search prune. Final winners are
-            # rechecked against blockers in plan().
+                cur = base_numbers[station] | {number for prev in chosen if station_of(rows[prev]) == station for number in numbers(rows[prev])}
+                if len(cur | numbers(rows[idx])) > STATION_MAX and numbers(rows[idx]) - cur:
+                    overflow = True
+            if "contract" in rows[idx].get("domains", []):
+                if len(held_contract | numbers(rows[idx])) > CONTRACT_MAX_NUMBERS and numbers(rows[idx]) - held_contract:
+                    overflow = True
+            if overflow:
+                continue
             visit(following, chosen + [idx])
-            if station:
-                free_station[station] += 1
     visit((1 << len(rows)) - 1, [])
     return [rows[idx] for idx in best]
 

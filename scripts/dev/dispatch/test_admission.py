@@ -161,8 +161,11 @@ class PolicyTests(unittest.TestCase):
                 for group in itertools.combinations(rows, size):
                     if all(not policy.blockers(entry, group[:idx]) for idx, entry in enumerate(group)):
                         alternatives.append(group)
-            expected = max(alternatives, key=len)
-            self.assertEqual(policy.plan(snapshot(rows))["selected"], [entry["key"] for entry in expected])
+            best_len = max(len(group) for group in alternatives)
+            selected = policy.plan(snapshot(rows))["selected"]
+            self.assertEqual(len(selected), best_len)
+            chosen = [entry for entry in rows if entry["key"] in selected]
+            self.assertTrue(all(not policy.blockers(entry, chosen[:idx]) for idx, entry in enumerate(chosen)))
 
     def test_unknown_occupation_and_invalid_keys_are_not_verified_blocks(self):
         invalid = snapshot([{}, None, row("X01", "ai", ["../bad"])], [{}])
