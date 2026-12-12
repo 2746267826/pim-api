@@ -2410,6 +2410,13 @@ describe('GlobalSearchPage', () => {
     vi.useRealTimers()
 
     await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
+    // eslint-disable-next-line no-console
+    console.log('DEEP-RELOAD-DIAG', JSON.stringify({
+      pages: searchApiMock.query.mock.calls.map((call) => [call[0].page, call[0].resultSetRevision ?? null]),
+      body: document.body.textContent?.slice(0, 800),
+      location: screen.getByTestId('location').textContent,
+    }))
     expect(await screen.findByText('重新加载的第一页')).toBeTruthy()
     expect(screen.queryByText('第一页笔记')).toBeNull()
     await waitFor(() => expect(
@@ -2489,6 +2496,13 @@ describe('GlobalSearchPage', () => {
     vi.useRealTimers()
 
     await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
+    // eslint-disable-next-line no-console
+    console.log('DEEP-RELOAD-DIAG', JSON.stringify({
+      pages: searchApiMock.query.mock.calls.map((call) => [call[0].page, call[0].resultSetRevision ?? null]),
+      body: document.body.textContent?.slice(0, 800),
+      location: screen.getByTestId('location').textContent,
+    }))
     expect(await screen.findByText('重新加载的第一页')).toBeTruthy()
     expect(screen.queryByText('第一页笔记')).toBeNull()
     await waitFor(() => expect(
