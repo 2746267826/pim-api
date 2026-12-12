@@ -4,7 +4,7 @@ import itertools
 import os
 import re
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -104,8 +104,9 @@ def stopped_writing(row):
 
 
 def frees_seat(row):
-    """Stopped-writing holders keep protections but no execution/lane seat."""
-    return stopped_writing(row) is not None
+    """A stopped-writing new-work holder frees its execution seat; a repair
+    row keeps counting in the repair lane (see capacity_holders)."""
+    return stopped_writing(row) is not None and not is_repair_row(row)
 
 
 def row_receipts(row):
@@ -132,17 +133,43 @@ def receipt_ok(receipt):
 def capacity_holders(rows):
     """Split known rows into execution-seat holders and repair-lane holders.
 
-    Contract-sync rows hold protections only. Awaiting (stopped-writing)
-    rows hold protections only, whatever their lane was.
+    Contract-sync rows hold protections only. Stopped-writing new-work
+    rows hold protections only; repair rows count in the lane even when a
+    stopped-writing receipt is still carried for audit (a resumed seat),
+    so pending/confirmed repairs are never silently uncounted.
     """
     execution, repairs = [], []
     for row in rows:
         if not isinstance(row, dict) or row.get("kind") == "contract-sync":
             continue
-        if stopped_writing(row) is not None:
+        if stopped_writing(row) is not None and not is_repair_row(row):
             continue
         (repairs if is_repair_row(row) else execution).append(row)
     return execution, repairs
+
+
+def active_repair_holders(rows):
+    """Repair holders counting toward the lane: repair rows regardless of a
+    carried stopped-writing receipt. A resumed repair keeps its receipt in
+    storage for audit; its execution is decided by lane, not by that receipt.
+    New-work stopped-writing rows never count here.
+    """
+    _, repairs = capacity_holders(rows)
+    return repairs
+
+
+def contract_numbers(rows):
+    found = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("kind") == "contract-sync":
+            continue
+        # Stopped-writing new work frees its contract number; a resumed
+        # repair holding contract work still occupies a number slot.
+        if stopped_writing(row) is not None and not is_repair_row(row):
+            continue
+        if "contract" in (row.get("domains") or []):
+            found |= numbers(row)
+    return found
 
 
 def station_seats(rows):
@@ -157,14 +184,6 @@ def station_seats(rows):
     return counts
 
 
-def contract_numbers(rows):
-    found = set()
-    for row in rows:
-        if not isinstance(row, dict) or row.get("kind") == "contract-sync" or stopped_writing(row):
-            continue
-        if "contract" in (row.get("domains") or []):
-            found |= numbers(row)
-    return found
 
 
 def require(condition, message):
@@ -458,14 +477,26 @@ def enlarge(old, new):
             "writes": sorted(set(old["writes"] + new["writes"])),
             "domains": sorted(set(old["domains"] + new["domains"])),
             "pr_slot": old["pr_slot"] or new["pr_slot"]}
+    if old.get("receipts") or new.get("receipts"):
+        merged["receipts"] = list(old.get("receipts", [])) + [r for r in new.get("receipts", []) if r not in old.get("receipts", [])]
     # Lane/receipts are cumulative: a repair continuation keeps the original
     # key/number/pr protections; a new-work touch never silently drops them.
     if is_repair_row(old) or is_repair_row(new):
         merged["kind"] = "repair"
         merged["lane"] = "repair"
         merged["return_evidence"] = new.get("return_evidence") or old.get("return_evidence")
-    if old.get("receipts") or new.get("receipts"):
-        merged["receipts"] = list(old.get("receipts", [])) + [r for r in new.get("receipts", []) if r not in old.get("receipts", [])]
+        # Explicit state transition: resuming repair on a stopped-writing
+        # seat consumes a repair-lane slot from now on. Keep the original
+        # receipt verbatim for audit (capacity keys off lane for repairs),
+        # and append a repair-resumed receipt so the transition carries its
+        # own identity instead of silently dropping the old receipt. Merge
+        # receipts first (above) so the appended receipt is not overwritten.
+        if stopped_writing(old) is not None:
+            receipts = list(merged.get("receipts", []) or [])
+            if not any(isinstance(r, dict) and r.get("kind") == "repair-resumed" for r in receipts):
+                receipts.append({"kind": "repair-resumed", "evidence": (new.get("return_evidence") or old.get("return_evidence") or "repair resumed"),
+                                 "at": (new.get("evidence_at") or old.get("evidence_at") or datetime.now(timezone.utc).isoformat())})
+            merged["receipts"] = receipts
     if "awaiting" in old and "awaiting" not in new:
         merged["awaiting"] = old["awaiting"]
     if "prs" in old and "prs" not in new:
@@ -514,29 +545,38 @@ def _cap_blockers(row, occupied, incumbent=None):
     others = list(occupied)
     if incumbent is not None:
         others = [other for other in occupied if other is not incumbent]
-    if lane == "repair":
-        return reasons
-    holders, _repairs = capacity_holders(others + ([incumbent] if incumbent is not None else []))
-    station = station_of(row)
-    if station is not None:
-        holders_at = [other for other in holders if station_of(other) == station]
-        if incumbent is None:
-            # Station seats count worktrees (rows), not original numbers: a
-            # joint holder carrying also_numbers is one seat here. The
-            # authoritative-contract cap below remains number-based.
-            present = len(holders_at)
-            if present + 1 > STATION_MAX:
-                where = ", ".join(f"{other['key']} ({other['evidence']})" for other in holders_at)
-                reasons.append(f"{station} 岗执行工位 {present}/{STATION_MAX} 已满，容不下工位 {row['key']}：{where}")
-    if incumbent is not None and incumbent.get("kind") == "contract-sync":
-        pass
-    # authoritative contract cap (number-based, stopped-writing excluded)
+    # The authoritative-contract cap applies to BOTH lanes (repairs are
+    # independent of new-work seats, never of the contract-number ceiling).
+    # Incumbent reuse already holding its number adds nothing new.
     if "contract" in row.get("domains", []):
         present_numbers = contract_numbers(others + ([incumbent] if incumbent is not None else []))
         added = numbers(row) - present_numbers
         if added and len(present_numbers) + len(added) > CONTRACT_MAX_NUMBERS:
             where = ", ".join(sorted(present_numbers))
             reasons.append(f"contract 权威编号在飞 {len(present_numbers)}/{CONTRACT_MAX_NUMBERS}，容不下 {sorted(added)}（{where}）")
+    if lane == "repair":
+        # Resumed stopped-writing repairs count in the lane (see
+        # capacity_holders): a seat that was stopped new work and now resumes
+        # as repair is a NEW lane occupant and waits when the lane is full,
+        # even on the reuse path. An incumbent already counted in the lane
+        # adds no new seat (in-flight work is retained, never double-counted).
+        counted = incumbent is not None and is_repair_row(incumbent) and incumbent.get("kind") != "contract-sync"
+        if not counted:
+            present_repairs = active_repair_holders(others)
+            if len(present_repairs) + 1 > REPAIR_CAPACITY:
+                where = ", ".join(f"{other['key']} ({other['evidence']})" for other in present_repairs)
+                reasons.append(f"返修线名额 {REPAIR_CAPACITY}/{REPAIR_CAPACITY} 已满（全队共用）；{row['key']} 须等空位：{where}")
+        return reasons
+    holders, _repairs = capacity_holders(others + ([incumbent] if incumbent is not None else []))
+    station = station_of(row)
+    if station is not None and incumbent is None:
+        holders_at = [other for other in holders if station_of(other) == station]
+        # Station seats count worktrees (rows), not original numbers: a
+        # joint holder carrying also_numbers is one seat here.
+        present = len(holders_at)
+        if present + 1 > STATION_MAX:
+            where = ", ".join(f"{other['key']} ({other['evidence']})" for other in holders_at)
+            reasons.append(f"{station} 岗执行工位 {present}/{STATION_MAX} 已满，容不下工位 {row['key']}：{where}")
     return reasons
 
 
@@ -552,93 +592,117 @@ def blockers(row, occupied, incumbent=None):
     return list(dict.fromkeys(reasons))
 
 
-def _maximum_new(rows, occupied):
-    """Priority-first exact search for the new-work lane only.
+def _maximum_joint(rows, occupied):
+    """Exact joint search over new-work + repair candidates on one protection set.
 
-    Objective: maximise total selected, then prefer reaching the per-station
-    target of two before admitting thirds (lexicographic station profile),
-    then queue order. Implemented as search over subsets ordered by that key;
-    test queues are small and the branch-and-bound below prunes by remaining
-    station capacity.
+    Objective (lexicographic, in this order):
+      1. maximise total simultaneously-startable worktrees (new + repair);
+      2. then maximise how many stations reach the target of 2 new worktrees
+         (sum of min(new_at_station, target) over stations — a total, not a
+         fixed station ordering, so no station is privileged);
+      3. then the original queue order (smaller rank-sum wins), which is
+         stable and deterministic for equal-size combinations.
+    Caps enforced inside the search: per-station new-worktree seats,
+    team-wide repair lane (counting holders on occupied), and the
+    authoritative-contract number ceiling for both lanes. Compatibility is
+    the shared conflict() relation against occupied and within the chosen set.
+    Returns the chosen row indexes in queue order.
     """
-    holders, _ = capacity_holders(occupied)
-    station_used = station_seats(holders)
-    # Station seats count worktrees (rows) everywhere: a joint holder with
-    # also_numbers is one seat. Only the contract cap counts numbers.
-    base_worktrees = {s: sum(1 for other in holders if station_of(other) == s) for s in STATIONS}
-    contract_used = contract_numbers(occupied)
-    masks = {s: sum(1 << idx for idx, row in enumerate(rows) if station_of(row) == s) for s in STATIONS}
-    neighbors = [0] * len(rows)
-    for left, right in itertools.combinations(range(len(rows)), 2):
-        if not conflict(rows[left], rows[right]):
-            neighbors[left] |= 1 << right
+    holders, repairs_held = capacity_holders(occupied)
+    base_new = {s: sum(1 for other in holders if station_of(other) == s) for s in STATIONS}
+    base_repairs = len(repairs_held)
+    contract_base = contract_numbers(occupied)
+    n = len(rows)
+    compatible = [[True] * n for _ in range(n)]
+    for left, right in itertools.combinations(range(n), 2):
+        ok = not conflict(rows[left], rows[right])
+        compatible[left][right] = compatible[right][left] = ok
+    # Suffix counts for the capacity bound in visit(): remaining candidates
+    # per lane/station so branches that cannot reach the best total prune.
+    station_index = {name: pos for pos, name in enumerate(STATIONS)}
+    suffix_new = [[0] * len(STATIONS) for _ in range(n + 1)]
+    suffix_repair = [0] * (n + 1)
+    suffix_other = [0] * (n + 1)
+    for idx in range(n - 1, -1, -1):
+        suffix_new[idx] = suffix_new[idx + 1][:]
+        suffix_repair[idx] = suffix_repair[idx + 1]
+        suffix_other[idx] = suffix_other[idx + 1]
+        if is_repair_row(rows[idx]):
+            suffix_repair[idx] += 1
+        elif station_of(rows[idx]) in station_index:
+            suffix_new[idx][station_index[station_of(rows[idx])]] += 1
+        else:
+            suffix_other[idx] += 1
     best = []
     best_key = None
 
     def key_of(chosen):
-        profile = dict(base_worktrees)
+        new_at = dict(base_new)
+        repairs_now = base_repairs
         for idx in chosen:
+            if is_repair_row(rows[idx]):
+                repairs_now += 1
+            else:
+                station = station_of(rows[idx])
+                if station:
+                    new_at[station] += 1
+        target_met = sum(min(new_at[s], STATION_TARGET) for s in STATIONS)
+        return (len(chosen), target_met, -sum(chosen))
+
+    def feasible_with(chosen, idx):
+        # caps against occupied + chosen
+        if is_repair_row(rows[idx]):
+            if base_repairs + sum(1 for prev in chosen if is_repair_row(rows[prev])) + 1 > REPAIR_CAPACITY:
+                return False
+        else:
             station = station_of(rows[idx])
-            if station:
-                profile[station] += 1
-        # Lexicographic: stations meeting target first (in fixed order), then total.
-        met = tuple(min(profile[s], STATION_TARGET) for s in STATIONS)
-        total = len(chosen)
-        # Prefer earlier queue positions: smaller rank-sum is better.
-        rank_sum = sum(chosen)
-        return (met, total, -rank_sum)
+            if station and base_new[station] + sum(1 for prev in chosen if not is_repair_row(rows[prev]) and station_of(rows[prev]) == station) + 1 > STATION_MAX:
+                return False
+        if "contract" in rows[idx].get("domains", []):
+            held = contract_base | {number for prev in chosen if "contract" in rows[prev].get("domains", []) for number in numbers(rows[prev])}
+            if numbers(rows[idx]) - held and len(held | numbers(rows[idx])) > CONTRACT_MAX_NUMBERS:
+                return False
+        return True
 
-    def color_bound(available, needed):
-        colors = 0
-        while available and colors < needed:
-            color = available
-            while color:
-                member = color & -color
-                available ^= member
-                color ^= member
-                color &= ~neighbors[member.bit_length() - 1]
-            colors += 1
-        return colors
-
-    def visit(available, chosen):
+    def visit(start, chosen):
         nonlocal best, best_key
         key = key_of(chosen)
-        total_key = (key[0], key[1])
-        if best_key is None or total_key > (best_key[0], best_key[1]) or (total_key == (best_key[0], best_key[1]) and key[2] > best_key[2]):
-            best = chosen.copy()
+        if best_key is None or key > best_key:
             best_key = key
-        while available:
-            held_station = {s: base_worktrees[s] + sum(1 for prev in chosen if station_of(rows[prev]) == s) for s in STATIONS}
-            held_contract = contract_used | {
-                number for prev in chosen if "contract" in rows[prev].get("domains", [])
-                for number in numbers(rows[prev])}
-            free_now = {s: max(0, STATION_MAX - held_station[s]) for s in STATIONS}
-            bound = sum(min(free_now[s], (available & masks[s]).bit_count()) for s in STATIONS)
-            limit = min(bound, available.bit_count())
-            if limit < 1:
+            best = chosen.copy()
+        # Branch and bound: even taking everything left cannot beat best on
+        # total (primary objective), so stop. Ties on total may still win on
+        # target_met/rank, so only prune when strictly below on total.
+        if best_key is not None and len(chosen) + (n - start) < best_key[0]:
+            return
+        if best_key is not None:
+            chosen_new = {name: 0 for name in STATIONS}
+            chosen_repairs = 0
+            for prev in chosen:
+                if is_repair_row(rows[prev]):
+                    chosen_repairs += 1
+                elif station_of(rows[prev]) in chosen_new:
+                    chosen_new[station_of(rows[prev])] += 1
+            bound = min(suffix_repair[start], max(0, REPAIR_CAPACITY - base_repairs - chosen_repairs))
+            bound += suffix_other[start]
+            bound += sum(min(suffix_new[start][station_index[name]],
+                             max(0, STATION_MAX - base_new[name] - chosen_new[name])) for name in STATIONS)
+            if len(chosen) + bound < best_key[0]:
                 return
-            if best_key is not None and len(chosen) + min(bound, available.bit_count()) < best_key[1]:
-                return
-            needed = (best_key[1] + 1 - len(chosen)) if best_key else 1
-            if needed > 0 and color_bound(available, needed) < needed and len(chosen) + available.bit_count() <= (best_key[1] if best_key else 0):
-                return
-            first = available & -available
-            idx = first.bit_length() - 1
-            available ^= first
-            following = available & neighbors[idx]
-            station = station_of(rows[idx])
-            overflow = False
-            if station:
-                if held_station[station] + 1 > STATION_MAX:
-                    overflow = True
-            if "contract" in rows[idx].get("domains", []):
-                if len(held_contract | numbers(rows[idx])) > CONTRACT_MAX_NUMBERS and numbers(rows[idx]) - held_contract:
-                    overflow = True
-            if overflow:
+        for idx in range(start, n):
+            if any(not compatible[idx][prev] for prev in chosen):
                 continue
-            visit(following, chosen + [idx])
-    visit((1 << len(rows)) - 1, [])
-    return [rows[idx] for idx in best]
+            if not feasible_with(chosen, idx):
+                continue
+            visit(idx + 1, chosen + [idx])
+    visit(0, [])
+    return best
+
+
+def _maximum_new(rows, occupied):
+    """Backward-compatible entry: joint search restricted to new-work rows."""
+    chosen = _maximum_joint(rows, occupied)
+    return [rows[idx] for idx in chosen]
 
 
 def maximum(rows, occupied):
@@ -647,26 +711,24 @@ def maximum(rows, occupied):
 
 
 def _repair_blockers(candidates_rows, occupied):
-    """Greedy-by-priority repair selection: at most REPAIR_CAPACITY, first wins."""
-    holders, repairs = capacity_holders(occupied)
-    chosen = list(repairs)
+    """Legacy greedy shape kept for callers/tests that ask per-row blockers
+    against occupied only. plan() no longer uses this for selection: joint
+    search in _maximum_joint decides new+repair together. This helper now
+    also honours the contract-number ceiling via blockers()."""
     result = []
+    chosen_rows = []
+    _, repairs = capacity_holders(occupied)
     for row in candidates_rows:
-        if len(chosen) >= REPAIR_CAPACITY:
+        if len(repairs) + len(chosen_rows) >= REPAIR_CAPACITY:
             result.append((row, [f"返修线名额 {REPAIR_CAPACITY}/{REPAIR_CAPACITY} 已满（全队共用）；{row['key']} 须等空位"]))
             continue
-        hits = []
-        for other in occupied + result_rows(result):
-            if other.get("key") == row.get("key"):
-                continue
-            found = conflict(row, other)
-            if found:
-                hits.append(f"{other['key']} ({other['owner']}; {other['evidence']})：" + "、".join(found))
+        hits = blockers(row, list(occupied) + chosen_rows)
+        hits = [hit for hit in hits if not hit.startswith(f"{row.get('key')} ")]
         if hits:
             result.append((row, hits))
         else:
             result.append((row, []))
-            chosen.append(row)
+            chosen_rows.append(row)
     return result
 
 
@@ -678,11 +740,17 @@ def launch_errors(row, repos):
     route = row.get("launch", {})
     kind = route.get("kind")
     if kind == "followup":
-        return []
-    if kind == "repair":
-        if nonempty(route.get("brief")) and nonempty(route.get("dispatch")) and re.fullmatch(r"ctx_[a-zA-Z0-9]+", str(route.get("dispatch"))):
+        if (nonempty(route.get("brief")) and nonempty(route.get("dispatch"))
+                and re.fullmatch(r"ctx_[a-zA-Z0-9]+", str(route.get("dispatch")))
+                and nonempty(route.get("worktree"))):
             return []
-        return ["缺返修续派的原 dispatch 与 brief"]
+        return ["缺原 dispatch、原工位 worktree 与 brief（待对账：原派工绑定不完整）"]
+    if kind == "repair":
+        if (nonempty(route.get("brief")) and nonempty(route.get("dispatch"))
+                and re.fullmatch(r"ctx_[a-zA-Z0-9]+", str(route.get("dispatch")))
+                and nonempty(route.get("worktree"))):
+            return []
+        return ["缺返修续派的原 dispatch、原工位 worktree 与 brief（待对账：原派工绑定不完整）"]
     if not nonempty(route.get("brief")) or not named(route.get("agent")):
         return ["缺新启动的原工单 brief 或 agent"]
     if kind == "new" and named(route.get("name")):
@@ -750,44 +818,40 @@ def plan(snapshot, occupied=None, repos=None):
                 denied.extend(blockers(row, effective))
         if missing or denied:
             decision.update(status="missing" if missing else "blocked", reasons=missing + denied)
-    # Rolling selection: new-work and repair lanes share protections but not caps.
-    new_eligible, repair_candidates = [], []
+    # Rolling selection: one joint exact search over new-work + repair
+    # candidates on the shared effective set (protections, station seats,
+    # repair lane and contract ceiling all enforced together). Unselected
+    # disagreements keep concrete reasons against occupied + winners.
+    eligible = []
     for decision, row in zip(decisions, rows):
         if "status" in decision:
-            continue
-        if is_repair_row(row):
-            repair_candidates.append(row)
             continue
         denied = blockers(row, effective)
         if denied:
             decision.update(status="blocked", reasons=denied)
         else:
-            new_eligible.append(row)
-    winners = maximum(new_eligible, effective)
-    selected = [row["key"] for row in winners]
-    holders_occupied, incumbent_repairs = capacity_holders(effective)
-    repair_free_initial = max(0, REPAIR_CAPACITY - len(incumbent_repairs))
-    repair_results = _repair_blockers(repair_candidates, effective) if repair_candidates else []
-    repair_selected_rows = [row for row, reasons in repair_results if not reasons]
+            eligible.append(row)
+    chosen_idx = _maximum_joint(eligible, effective)
+    winners = [eligible[idx] for idx in chosen_idx]
+    new_winners = [row for row in winners if not is_repair_row(row)]
+    repair_selected_rows = [row for row in winners if is_repair_row(row)]
+    selected = [row["key"] for row in new_winners]
     repair_selected = [row["key"] for row in repair_selected_rows]
+    winner_keys = {row["key"] for row in winners}
     for decision, row in zip(decisions, rows):
         if "status" in decision:
             continue
-        if is_repair_row(row):
-            continue
-        if row["key"] in selected:
-            station = station_of(row)
-            decision.update(status="selected", reasons=[f"{station} 岗有名额（优先补至 {STATION_TARGET} 条），"
-                                                        f"已核写位互不重叠；在可并发的最大 {len(winners)} 项新活组内、顺位 {decision['rank']} 入选"])
+        if row["key"] in winner_keys:
+            if is_repair_row(row):
+                decision.update(status="repair-selected", reasons=[f"返修线（全队共用 {REPAIR_CAPACITY}）有空位；"
+                                                                    f"原岗原工位续派 {row['key']}，与新活名额无关；"
+                                                                    f"与同轮入选 {len(winners)} 项在共同保护集合上互不冲突，顺位 {decision['rank']}"])
+            else:
+                station = station_of(row)
+                decision.update(status="selected", reasons=[f"{station} 岗有名额（优先补至 {STATION_TARGET} 条），"
+                                                            f"已核写位互不重叠；在可同时启动的最大 {len(winners)} 项联合组合内、顺位 {decision['rank']} 入选"])
         else:
-            decision.update(status="deferred", reasons=blockers(row, effective + winners))
-    for row, reasons in repair_results:
-        decision = next(item for item in decisions if item["key"] == row["key"])
-        if reasons:
-            decision.update(status="blocked", reasons=reasons)
-        else:
-            decision.update(status="repair-selected", reasons=[f"返修线（全队共用 {REPAIR_CAPACITY}）有空位；"
-                                                                f"原岗原工位续派 {row['key']}，与新活名额无关"])
+            decision.update(status="deferred", reasons=blockers(row, effective + winners) or ["与同轮最大组合的容量/互斥约束冲突"])
     duplicates = [
         {"keys": [left["key"], right["key"]], "resources": hits}
         for left, right in itertools.combinations(known, 2) if (hits := write_conflicts(left, right))
@@ -800,14 +864,15 @@ def plan(snapshot, occupied=None, repos=None):
     stations_report = {}
     for name in STATIONS:
         used = seats.get(name, 0)
-        picked = sum(1 for item in winners if station_of(item) == name)
+        picked = sum(1 for item in new_winners if station_of(item) == name)
         stations_report[name] = {"active_new": used, "target": STATION_TARGET, "max": STATION_MAX,
                                  "shortfall_to_target": max(0, STATION_TARGET - used - picked),
                                  "free_after_selected": max(0, STATION_MAX - used - picked),
                                  "selected_now": picked}
     awaiting_rows = [row for row in known if stopped_writing(row) is not None]
     contract_active = sorted(contract_numbers(known))
-    domains = {domain: sorted({number for row in execution_holders if domain in row["domains"] for number in numbers(row)})
+    all_holders = execution_holders + repair_holders
+    domains = {domain: sorted({number for row in all_holders if domain in row["domains"] for number in numbers(row)})
                for domain in DOMAINS}
     return {"as_of": snapshot["as_of"], "evidence": snapshot["evidence"],
             "queue_complete": snapshot["queue_complete"], "inventory_complete": snapshot["inventory_complete"],
@@ -825,7 +890,7 @@ def plan(snapshot, occupied=None, repos=None):
             "awaiting_merge": [{"key": row["key"], "owner": row.get("owner"),
                                 "receipt": stopped_writing(row)} for row in awaiting_rows],
             "contract_active_numbers": contract_active,
-            "total_selected_now": len(winners) + len(repair_selected_rows),
+            "total_selected_now": len(winners),
             "known_domain_occupancy": {domain: {"numbers": items, "remaining": max(0, CAPACITY - len(items))}
                                        for domain, items in domains.items()},
             "missing_candidates": counts["missing"], "missing_occupied": len(bad_inventory),
