@@ -259,9 +259,11 @@ function UsageView({
   const [refreshing, setRefreshing] = useState(false)
 
   // Important 3：筛选已切换但新数据未返回（占位借用旧范围）时，旧结果不得显示在新范围下；
-  // 同范围刷新（isFetching 且非占位）可保留已成功内容。范围标识由是否借用旧数据决定。
-  const scopeSwitching =
+  // 同范围刷新保留已成功内容。force 只是把刷新意图写入查询键，键一变也会占位借用同范围旧数据，
+  // 不得把同范围刷新误判为跨范围切换；真正切换设备/分类/包名/噪声/日期（filter 与 range 变化）才隔离旧值。
+  const rawScopeSwitching =
     usesStaleScope(overview) || usesStaleScope(blocks) || usesStaleScope(charts) || usesStaleScope(heatmap)
+  const scopeSwitching = force ? false : rawScopeSwitching
   const visibleOverview = scopeSwitching ? undefined : o
   const visibleBlocks = scopeSwitching ? undefined : blocks.data
   const visibleCharts = scopeSwitching ? undefined : charts.data

@@ -416,8 +416,8 @@ describe('MobileRecordsPage P02 筛选', () => {
     expect(drillParams.includeSystemNoise).toBe(true)
     expect(drillParams.timezone).toBe('Asia/Shanghai')
     expect(drillParams.rangeStartUtc).toBeTruthy()
-    // 有数据会话回读：原会话 ID 对应行可见，不是成功空响应冒充
-    expect((await screen.findAllByText('系统界面')).length).toBeGreaterThanOrEqual(2)
+    // 有数据会话回读：原会话 ID 对应行可见（会话行再次出现系统界面），不是成功空响应冒充
+    await waitFor(() => expect(screen.getAllByText('系统界面').length).toBeGreaterThanOrEqual(2))
     expect(screen.queryByText('无会话明细')).toBeNull()
   })
 
