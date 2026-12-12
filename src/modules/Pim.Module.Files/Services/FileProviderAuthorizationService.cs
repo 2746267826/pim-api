@@ -402,8 +402,22 @@ public sealed class FileProviderAuthorizationService
                     && row.Id != existingSameAccount.Id, ct);
             if (!userHasDefault)
             {
-                var builtin = await BuiltinLocalAccount.EnsureAsync(_db, existingSameAccount.UserId, ct);
-                _ = builtin;
+                // 仅当该用户目前只有这一条账号行且无任何默认时，补位才经 BuiltinLocalAccount
+                // 另建内置行；已有其他账号行时直接把复用行本身升为默认（与旧补位语义一致，
+                // 也不再凭空多出一行，WO-K01 复验 48938032614 唯一 Files 回归即源于此）。
+                var otherRowExists = await _db.Set<FileProviderEntity>()
+                    .AsNoTracking()
+                    .AnyAsync(row => row.UserId == existingSameAccount.UserId
+                        && row.Id != existingSameAccount.Id
+                        && row.Id != provider.Id, ct);
+                if (otherRowExists)
+                {
+                    existingSameAccount.IsDefault = true;
+                }
+                else
+                {
+                    await BuiltinLocalAccount.EnsureAsync(_db, existingSameAccount.UserId, ct);
+                }
             }
 
             _db.Set<FileProviderEntity>().Remove(provider);
