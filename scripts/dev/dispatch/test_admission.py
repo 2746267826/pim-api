@@ -74,9 +74,12 @@ class PolicyTests(unittest.TestCase):
         active["also_numbers"] = ["X09"]
         waiting = row("X10", "pc", ["tray"], "windows")
         result = policy.plan(snapshot([waiting], [active]))
-        self.assertEqual(result["counts"], {"blocked": 1})
+        # Rolling policy: one joint holder spends two number-slots at the
+        # windows station, leaving one of three for a third independent item.
+        self.assertEqual(result["counts"], {"selected": 1})
         self.assertEqual(result["known_domain_occupancy"]["windows"], {"numbers": ["X08", "X09"], "remaining": 0})
         self.assertFalse(result["duplicate_write_pairs"])
+        self.assertEqual(result["stations"]["windows"]["active_new"], 1)
 
     def test_sync_pr_holds_module_not_a_fictitious_number_or_other_repos_generator(self):
         holds = []
