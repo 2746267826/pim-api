@@ -440,13 +440,23 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
                 // UtcDateTimeOffsetParameterInterceptor 是现行装配（替换会丢两者），
                 // 本例只在现行 options 上叠加冻结门拦截器，并把连接串切到迁移临时库。
                 var existingOptions = services.SingleOrDefault(d => d.ServiceType == typeof(DbContextOptions<PimDbContext>));
+                var registeredFactory = existingOptions?.ImplementationFactory;
                 if (existingOptions is not null) services.Remove(existingOptions);
                 services.AddDbContext<PimDbContext>((sp, options) =>
                 {
-                    var registered = (DbContextOptions<PimDbContext>)sp.GetService<IDbContextOptions>();
-                    var registeredInterceptors = registered.FindExtension<CoreOptionsExtension>()?.Interceptors ?? [];
+                    // 保留已注册装配的拦截器（现行 UtcDateTimeOffsetParameterInterceptor），
+                    // 只叠加冻结门。那条拦截器是无状态的，跨 options 复用同一实例安全；
+                    // 其类型取自 Infrastructure 程序集，本测试程序集不直接引用该类型，
+                    // 故按程序集限定名匹配，避免对内部类型的编译依赖。
+                    IEnumerable<object> registeredInterceptors = [];
+                    if (registeredFactory?.Invoke(sp) is DbContextOptions<PimDbContext> registered)
+                    {
+                        registeredInterceptors = registered.FindExtension<CoreOptionsExtension>()?.Interceptors
+                            .Where(i => i.GetType().Assembly.GetName().Name == "Pim.Infrastructure")
+                            .Cast<object>() ?? [];
+                    }
                     options.UseNpgsql(temp.ConnectionString, npgsql => npgsql.EnableRetryOnFailure(3))
-                        .AddInterceptors(registeredInterceptors)
+                        .AddInterceptors(registeredInterceptors.Cast<IInterceptor>())
                         .AddInterceptors(healGate.Interceptor);
                 });
                 var graphDescriptor = services.SingleOrDefault(d => d.ServiceType == typeof(Pim.Module.Files.Providers.IOneDriveGraphClient));
