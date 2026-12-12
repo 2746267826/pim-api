@@ -1281,19 +1281,16 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
 
             private static bool IsDisconnectExistingBuiltinQuery(DbCommand command)
             {
-                // 断开新建分支查询已连接 local 行：SELECT ... WHERE user_id AND provider='local'
-                // AND status='connected' ... LIMIT 2，随后 SingleOrDefault 只保留 Id 匹配的行。
-                // 必须要求参数中确有 local，否则 EnsureAsync 的缺失行读取（也带 LIMIT 2）
-                // 会在断开尚未停稳前抢走唯一暂停窗口。
+                // 直接命中断开新建分支的 SingleOrDefault(Id && UserId && Provider=local
+                // && Status=connected)：SQL 含 file_providers/id/provider/status，参数数量
+                // 为 4。EnsureAsync 缺失行读取只有 Id/UserId 两参数，不会误触。
                 var sql = command.CommandText;
                 return sql.Contains("file_providers", StringComparison.OrdinalIgnoreCase)
+                    && sql.Contains("id", StringComparison.OrdinalIgnoreCase)
                     && sql.Contains("user_id", StringComparison.OrdinalIgnoreCase)
                     && sql.Contains("provider", StringComparison.OrdinalIgnoreCase)
                     && sql.Contains("status", StringComparison.OrdinalIgnoreCase)
-                    && sql.Contains("LIMIT", StringComparison.OrdinalIgnoreCase)
-                    && command.Parameters.Cast<DbParameter>()
-                        .Any(parameter => string.Equals(parameter.Value as string, "local", StringComparison.Ordinal))
-                    && !sql.Contains("EXISTS", StringComparison.OrdinalIgnoreCase);
+                    && command.Parameters.Count >= 4;
             }
         }
     }
