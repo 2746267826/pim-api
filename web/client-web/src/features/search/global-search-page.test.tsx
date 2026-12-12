@@ -2470,7 +2470,6 @@ describe('GlobalSearchPage', () => {
     searchApiMock.query
       .mockResolvedValueOnce(first)
       .mockResolvedValueOnce(secondExpired)
-      .mockResolvedValueOnce(third)
       .mockResolvedValue(reopened)
 
     vi.useFakeTimers({ shouldAdvanceTime: true })
