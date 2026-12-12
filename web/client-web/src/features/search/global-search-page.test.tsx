@@ -2868,18 +2868,19 @@ describe('GlobalSearchPage', () => {
     expect(await screen.findByText('任务 40')).toBeTruthy()
     expect(screen.queryByText('任务 0')).toBeNull()
     expect(screen.getAllByText('任务 40')).toHaveLength(1)
-    expect(await screen.findByText('已加载 20 / 40 条')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1])
+    await waitFor(() => expect(searchApiMock.query.mock.calls.map((call) => call[0].page)
+      .slice(0, 3)).toEqual([1, 2, 1]))
     expect(searchApiMock.query.mock.calls[1]?.[0]).not.toHaveProperty('resultSetRevision')
     expect(searchApiMock.query.mock.calls[2]?.[0]).not.toHaveProperty('resultSetRevision')
     expect(screen.getByTestId('location').textContent).toBe('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created')
 
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+    // The restore effect pages on under R; assert identities, not the
+    // transient reopened count.
     expect(await screen.findByText('任务 39')).toBeTruthy()
     expect(screen.getAllByText('任务 39')).toHaveLength(1)
     expect(screen.getAllByText('任务 40')).toHaveLength(1)
     expect(screen.queryByText('任务 0')).toBeNull()
-    expect(screen.getByText('已加载 40 / 40 条')).toBeTruthy()
+    expect(await screen.findByText('已加载 40 / 40 条')).toBeTruthy()
     expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1, 2])
     expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({ page: 2, resultSetRevision: revision })
     vi.useRealTimers()

@@ -716,32 +716,9 @@ export function GlobalSearchPage() {
     // cleanup from the superseded reopen cannot clear a newer window's lock.
     // The increment above already advanced past the owning generation, so
     // release any lock recorded before it (null means no reopen is active).
-    const supersededGeneration = reopeningGenerationRef.current
     if (reopeningGenerationRef.current !== null &&
         reopeningGenerationRef.current < retryGeneration.current) {
       reopeningGenerationRef.current = null
-      // The superseded window's first-revision marker must not survive into
-      // its reopened cache; otherwise every later refresh batch holds.
-      if (supersededGeneration !== null) {
-        const staleKey = searchKeys.global(
-          identity.ownerId,
-          identity.serverBinding,
-          searchParams,
-          searchSource,
-        )
-        queryClient.setQueryData<InfiniteData<GlobalSearchResult>>(
-          staleKey,
-          (current) => current
-            ? {
-              ...current,
-              pages: current.pages.map((loaded) =>
-                loaded.firstRevisionOnAppend
-                  ? { ...loaded, firstRevisionOnAppend: false }
-                  : loaded),
-            }
-            : current,
-        )
-      }
     }
     return () => {
       retryGeneration.current += 1
