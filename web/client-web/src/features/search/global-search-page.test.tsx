@@ -2368,14 +2368,6 @@ describe('GlobalSearchPage', () => {
       ], 2, 3),
       totalCount: 45,
     }
-    const third = {
-      ...response([
-        group('note', '笔记', [hit('88888888-8888-4888-8888-888888888888', '第三页笔记')], 45),
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 3, 3),
-      totalCount: 45,
-    }
     const reopened = {
       ...response([
         group('note', '笔记', [hit('99999999-9999-4999-8999-999999999999', '重新加载的第一页')], 45),
@@ -2448,14 +2440,6 @@ describe('GlobalSearchPage', () => {
         group('task', '任务', [hit('77777777-7777-4777-8777-777777777777', '第二页任务')], 45),
         group('event', '日程', []),
       ], 2, 3),
-      totalCount: 45,
-    }
-    const third = {
-      ...response([
-        group('note', '笔记', [hit('88888888-8888-4888-8888-888888888888', '第三页笔记')], 45),
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 3, 3),
       totalCount: 45,
     }
     const reopened = {
