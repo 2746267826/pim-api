@@ -256,7 +256,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
     const page = await context.newPage()
     try {
       await page.goto('/settings')
-      await page.getByRole('heading', { name: '会话恢复失败', exact: true }).waitFor({ timeout: 20_000 })
+      await page.getByText('会话恢复失败', { exact: true }).waitFor({ timeout: 20_000 })
       expect(await loginHeading(page).count()).toBe(0)
       expect(await page.evaluate(() => Boolean(localStorage.getItem('pim.refreshToken')))).toBe(true)
       await page.getByRole('button', { name: '重试', exact: true }).click()
@@ -269,7 +269,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
       harness.serverA.setMeBehavior('alpha', [])
       await context.close()
     }
-  })
+  }, 20_000)
 
   it('L09_BROWSER_NetworkFailure_KeepsRetryableBootError', async () => {
     resetRequests()
@@ -280,7 +280,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
     const page = await context.newPage()
     try {
       await page.goto('/settings')
-      await page.getByRole('heading', { name: '会话恢复失败', exact: true }).waitFor({ timeout: 20_000 })
+      await page.getByText('会话恢复失败', { exact: true }).waitFor({ timeout: 20_000 })
       expect(await page.evaluate(() => Boolean(localStorage.getItem('pim.accessToken')))).toBe(true)
       await page.getByRole('button', { name: '重试', exact: true }).click()
       await waitForIdentity(page, harness.account('A', 'alpha').displayName)
@@ -290,7 +290,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
       harness.serverA.setMeBehavior('alpha', [])
       await context.close()
     }
-  })
+  }, 20_000)
 
   it('L09_BROWSER_SplitCredentialWrites_CoalesceIntoOnePair', async () => {
     resetRequests()

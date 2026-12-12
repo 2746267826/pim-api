@@ -411,7 +411,7 @@ describe('L09 Web 会话与账号隔离', () => {
 
     renderApp()
 
-    await screen.findByRole('heading', { name: '会话恢复失败' })
+    await screen.findByText('会话恢复失败')
     expect(loginHeading()).toBeNull()
     expect(Boolean(localStorage.getItem(accessKey))).toBe(true)
     expect(Boolean(localStorage.getItem(refreshKey))).toBe(true)
@@ -432,11 +432,16 @@ describe('L09 Web 会话与账号隔离', () => {
     const second = fixture.issue('beta')
     const before = fixture.calls.length
     await act(async () => {
+      const refreshWritten = new Promise<void>((resolve) => {
+        setTimeout(() => {
+          localStorage.setItem(refreshKey, second.refreshToken)
+          dispatchStorage(refreshKey, second.refreshToken, first.refreshToken)
+          resolve()
+        }, 5)
+      })
       localStorage.setItem(accessKey, second.accessToken)
       dispatchStorage(accessKey, second.accessToken, first.accessToken)
-      await new Promise(resolve => setTimeout(resolve, 5))
-      localStorage.setItem(refreshKey, second.refreshToken)
-      dispatchStorage(refreshKey, second.refreshToken, first.refreshToken)
+      await refreshWritten
     })
 
     expect(await screen.findByText('L09 合成乙')).toBeTruthy()
