@@ -278,6 +278,125 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
         }
     }
 
+    /// <summary>
+    /// WO-K01 合后跟进（评审 6311658284 Important 1）：旧版本创建的内置行
+    /// （`connected` + `IsDefault=false`）在连接合成云盘后不得静默改变附件落点。
+    /// 从旧形状入场（非空库）：预置旧内置行与根目录 → `StoreAsync(before)` 落内置盘 →
+    /// 只走绑定+状态查询（不调 POST default，断言 Graph 零写入）→ GET 唯一默认仍为内置 →
+    /// `StoreAsync(after)` 仍落内置盘 → 显式 POST default + GET 读回后下一笔才进合成 Graph。
+    /// </summary>
+    [Fact]
+    public async Task LegacyBuiltinRow_CloudConnectKeepsAttachmentOnBuiltin_UntilExplicitDefault()
+    {
+        var graph = new SyntheticGraphClient();
+        var dbName = AuthRegistrationTestHost.NewDbName("k01-legacy-e2e");
+        var root = Path.Combine(Path.GetTempPath(), "pim-k01-legacy-http", Guid.NewGuid().ToString("N"));
+        using var factory = AuthRegistrationTestHost.Create(dbName)
+            .WithWebHostBuilder(builder => builder.UseEnvironment("Test")
+                .UseSetting("ManagedStorage:Root", Path.Combine(root, "storage"))
+                .UseSetting("DataProtection:KeysPath", Path.Combine(root, "keys"))
+                .ConfigureServices(services =>
+                {
+                    var descriptor = services.SingleOrDefault(d => d.ServiceType == typeof(Pim.Module.Files.Providers.IOneDriveGraphClient));
+                    if (descriptor is not null) services.Remove(descriptor);
+                    services.AddScoped<Pim.Module.Files.Providers.IOneDriveGraphClient>(_ => graph);
+                }));
+        try
+        {
+            var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, "k01-legacy-owner");
+            using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+
+            // 1) 预置旧形状内置行：IdFor 确定性 id、connected、IsDefault=false、根目录条目；账号只有内置盘。
+            var builtinId = Pim.Module.Files.Providers.Local.LocalFileProvider.IdFor(owner.UserId);
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                db.Set<FileProviderEntity>().Add(new FileProviderEntity
+                {
+                    Id = builtinId,
+                    UserId = owner.UserId,
+                    Provider = "local",
+                    AccountId = "builtin",
+                    AccountName = "内置存储（服务器）",
+                    Status = "connected",
+                    IsDefault = false,
+                });
+                db.Set<Pim.Module.Files.Entities.FileItemEntity>().Add(new Pim.Module.Files.Entities.FileItemEntity
+                {
+                    ProviderId = builtinId,
+                    ExternalFileId = Pim.Module.Files.Providers.Local.LocalFileStore.RootId,
+                    Name = "内置存储",
+                    Path = "/",
+                    ItemType = "folder",
+                });
+                await db.SaveChangesAsync();
+            }
+
+            // 2) before.txt 落内置盘（单盘回退实际落点即内置，Graph 零写入）。
+            using (var scope = factory.Services.CreateScope())
+            {
+                var store = scope.ServiceProvider.GetRequiredService<Pim.Core.Storage.IFileAttachmentStore>();
+                var before = await store.StoreAsync(owner.UserId, "k01/before.txt", new MemoryStream("before"u8.ToArray()), "text/plain", 6);
+                Assert.Equal(builtinId, before.ProviderId);
+                Assert.Equal("local", before.ProviderKey);
+                Assert.Empty(graph.PutNewFileCalls);
+            }
+
+            // 3) 只走合成绑定 + 状态查询，不调用 POST /providers/{id}/default。
+            var start = await Data<ProviderBindingStartDto>(await client.PostAsJsonAsync("/api/v1/files/providers/onedrive", new { clientId = "cid-k01" }));
+            var cloudId = start.ProviderId;
+            var status = await Data<ProviderBindingStatusDto>(await client.GetAsync($"/api/v1/files/providers/{cloudId}/binding-status"));
+            Assert.Equal("connected", status.Status);
+            Assert.Equal("acc-k01", status.AccountId);
+            Assert.Empty(graph.PutNewFileCalls);
+
+            // 4) GET 只显示内置盘为唯一默认（库内同样仅内置为默认；修复前此处零默认 → RED）。
+            var afterConnect = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+            Assert.Equal(2, afterConnect.Count);
+            Assert.True(afterConnect.Single(p => p.Id == builtinId).IsDefault);
+            Assert.False(afterConnect.Single(p => p.Id == cloudId).IsDefault);
+            Assert.Single(afterConnect.Where(p => p.IsDefault));
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                Assert.True((await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(p => p.Id == builtinId)).IsDefault);
+                Assert.False((await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(p => p.Id == cloudId)).IsDefault);
+            }
+
+            // 5) after.txt 仍落内置盘，Graph 仍零写入。
+            using (var scope = factory.Services.CreateScope())
+            {
+                var store = scope.ServiceProvider.GetRequiredService<Pim.Core.Storage.IFileAttachmentStore>();
+                var after = await store.StoreAsync(owner.UserId, "k01/after.txt", new MemoryStream("after!"u8.ToArray()), "text/plain", 6);
+                Assert.Equal(builtinId, after.ProviderId);
+                Assert.Equal("local", after.ProviderKey);
+                Assert.Empty(graph.PutNewFileCalls);
+            }
+
+            // 6) 显式 POST default + GET 读回后，下一笔附件才进合成 Graph 的 /PIM/k01/after.txt。
+            var setDefault = await client.PostAsync($"/api/v1/files/providers/{cloudId}/default", null);
+            Assert.Equal(HttpStatusCode.OK, setDefault.StatusCode);
+            var afterSwitch = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+            Assert.True(afterSwitch.Single(p => p.Id == cloudId).IsDefault);
+            Assert.False(afterSwitch.Single(p => p.Id == builtinId).IsDefault);
+            Assert.Single(afterSwitch.Where(p => p.IsDefault));
+            using (var scope = factory.Services.CreateScope())
+            {
+                var store = scope.ServiceProvider.GetRequiredService<Pim.Core.Storage.IFileAttachmentStore>();
+                var switched = await store.StoreAsync(owner.UserId, "k01/after.txt", new MemoryStream("after!"u8.ToArray()), "text/plain", 6);
+                Assert.Equal(cloudId, switched.ProviderId);
+                Assert.Equal("onedrive", switched.ProviderKey);
+                var put = Assert.Single(graph.PutNewFileCalls);
+                Assert.Equal("/PIM/k01/after.txt", put.ItemPath);
+                Assert.Equal("after!"u8.ToArray(), put.Bytes);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
     /// <summary>最小合成 Graph 客户端：只实现绑定与按路径上传落点，其余沿用与 E2E 同形的安全默认。</summary>
     private sealed class SyntheticGraphClient : Pim.Module.Files.Providers.IOneDriveGraphClient
     {
