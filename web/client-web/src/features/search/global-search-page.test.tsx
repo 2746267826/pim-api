@@ -2191,4 +2191,144 @@ describe('GlobalSearchPage', () => {
     expect(await screen.findByText('没有找到匹配内容')).toBeTruthy()
     expect(screen.queryByText('研究组会')).toBeNull()
   })
+
+  it('quotes the cross-domain revision on append and reopens on explicit HTTP 409 business code 4001', async () => {
+    const hit = (id: string, title: string) => result(
+      'note',
+      id,
+      title,
+      `/native-notes?note=${id}`,
+    )
+    const first = {
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, '第一页笔记', `/native-notes?note=${NOTE_ID}`)], 45),
+        group('task', '任务', [result('task', TASK_ID, '第一页任务', `/calendar?task=${TASK_ID}`)], 45),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+      resultSetRevision: 'a'.repeat(64),
+    }
+    const reopened = {
+      ...response([
+        group('note', '笔记', [hit('99999999-9999-4999-8999-999999999999', '重新加载的第一页')], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+      resultSetRevision: 'b'.repeat(64),
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new ApiError(
+        '搜索结果已更新，请从第一页重新搜索',
+        4001,
+        409,
+        null,
+        null,
+        'corr-cross-4001',
+      ))
+      .mockResolvedValueOnce(reopened)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6')
+
+    expect(await screen.findByText('第一页笔记')).toBeTruthy()
+    expect(screen.getByText('第一页任务')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+
+    expect(searchApiMock.query).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ page: 2, resultSetRevision: 'a'.repeat(64) }),
+      expect.anything(),
+    )
+    expect(await screen.findByText(/搜索结果已变化，旧续页不能继续/)).toBeTruthy()
+    expect(screen.getByText(/HTTP 409 \/ 4001/)).toBeTruthy()
+    expect(screen.getByText(/corr-cross-4001/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /重试加载/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
+    expect(await screen.findByText('重新加载的第一页')).toBeTruthy()
+    expect(screen.queryByText('第一页笔记')).toBeNull()
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1])
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
+  })
+
+  it('treats an in-group 4001 failure code as expired and keeps 40901 on the notes path', async () => {
+    const hit = (id: string, title: string) => result(
+      'note',
+      id,
+      title,
+      `/native-notes?note=${id}`,
+    )
+    const first = {
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, '第一页笔记', `/native-notes?note=${NOTE_ID}`)], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+      resultSetRevision: 'c'.repeat(64),
+    }
+    const secondStale = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 0,
+          items: [],
+          failure: {
+            code: '4001',
+            message: '搜索结果已变化',
+            correlationId: 'corr-group-4001',
+            retryable: false,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 2, 3),
+      totalCount: 45,
+      resultSetRevision: 'c'.repeat(64),
+    }
+    const reopened = {
+      ...response([
+        group('note', '笔记', [hit('99999999-9999-4999-8999-999999999999', '重新加载的第一页')], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+      resultSetRevision: 'd'.repeat(64),
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(secondStale)
+      .mockResolvedValueOnce(reopened)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+
+    expect(await screen.findByText('第一页笔记')).toBeTruthy()
+    expect(screen.queryByText('搜索结果已变化')).toBeNull()
+    expect(await screen.findByText(/搜索结果已变化，旧续页不能继续/)).toBeTruthy()
+    expect(screen.getByText(/corr-group-4001/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /重试该领域/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
+    expect(await screen.findByText('重新加载的第一页')).toBeTruthy()
+    expect(screen.queryByText('第一页笔记')).toBeNull()
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1])
+  })
+
+  it('keeps malformed-time validation failures ordinary and does not report them as expired', async () => {
+    searchApiMock.query.mockRejectedValue(
+      new ApiError('时间范围无效', 40001, 400, null, null, 'corr-bad-time'),
+    )
+
+    page('/search?q=%E7%A0%94%E7%A9%B6')
+
+    expect(await screen.findByText('时间范围无效')).toBeTruthy()
+    expect(screen.getByText(/错误码 40001/)).toBeTruthy()
+    expect(screen.getByText(/corr-bad-time/)).toBeTruthy()
+    expect(screen.queryByText(/搜索结果已变化，旧续页不能继续/)).toBeNull()
+    expect(screen.queryByRole('button', { name: '重新加载搜索结果' })).toBeNull()
+  })
 })
