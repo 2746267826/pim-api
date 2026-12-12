@@ -14,7 +14,8 @@ namespace Pim.UnitTests.Api;
 ///
 /// <para>
 /// 覆盖：公开状态只回 <c>needsSetup</c>、初始化必须携带一次性 token、失败文案统一、
-/// token 过期/复用/换发后失效、初始化成功后两个入口关闭、限流、密码不进入响应。
+/// token 过期/复用/换发后失效、初始化成功后两个入口关闭、限流、密码不进入响应、
+/// 首管管理第二账号（建号/改角色/停用）与普通用户/匿名受限、无自助注册。
 /// 真实 PostgreSQL 上的并发/多进程/重启证据见 <c>FirstAdminSetupRealDbTests</c>。
 /// </para>
 /// </summary>
@@ -430,6 +431,36 @@ public sealed class FirstAdminSetupE2ETests
         Assert.Equal(HttpStatusCode.Forbidden,
             (await memberClient.GetAsync("/api/v1/admin/users")).StatusCode);
 
+        // 普通用户不能借管理端点自建账号（含管理员角色）；匿名无 token 为 401。
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await memberClient.PostAsJsonAsync("/api/v1/admin/users", new
+            {
+                username = "member-evil",
+                email = "member-evil@example.com",
+                password = Password,
+                role = "admin"
+            })).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await anon.GetAsync("/api/v1/admin/users")).StatusCode);
+        Assert.Null(await AuthRegistrationTestHost.FindUserAsync(factory, "member-evil"));
+
+        // 普通用户也没有自助注册路径：带登录态调注册/初始化仍关闭。
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await memberClient.PostAsJsonAsync("/api/v1/auth/register", new
+            {
+                username = "member-self",
+                email = "member-self@example.com",
+                password = Password
+            })).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await memberClient.PostAsJsonAsync("/api/setup/initialize", new
+            {
+                token = "anything",
+                username = "member-self",
+                password = Password
+            })).StatusCode);
+        Assert.Null(await AuthRegistrationTestHost.FindUserAsync(factory, "member-self"));
+
         using var listDoc = JsonDocument.Parse(
             await (await adminClient.GetAsync("/api/v1/admin/users")).Content.ReadAsStringAsync());
         var users = listDoc.RootElement.GetProperty("data");
@@ -440,14 +471,34 @@ public sealed class FirstAdminSetupE2ETests
         var promote = await adminClient.PostAsJsonAsync($"/api/v1/admin/users/{memberId}/role",
             new { role = "admin" });
         Assert.Equal(HttpStatusCode.OK, promote.StatusCode);
+        using (var promotedDoc = JsonDocument.Parse(
+            await promote.Content.ReadAsStringAsync()))
+        {
+            Assert.Equal("admin",
+                promotedDoc.RootElement.GetProperty("data")
+                    .GetProperty("role").GetString());
+        }
 
         var demote = await adminClient.PostAsJsonAsync($"/api/v1/admin/users/{memberId}/role",
             new { role = "user" });
         Assert.Equal(HttpStatusCode.OK, demote.StatusCode);
+        using (var demotedDoc = JsonDocument.Parse(
+            await demote.Content.ReadAsStringAsync()))
+        {
+            Assert.Equal("user",
+                demotedDoc.RootElement.GetProperty("data")
+                    .GetProperty("role").GetString());
+        }
 
         var disable = await adminClient.PostAsJsonAsync($"/api/v1/admin/users/{memberId}/status",
             new { isActive = false });
         Assert.Equal(HttpStatusCode.OK, disable.StatusCode);
+        using (var disabledDoc = JsonDocument.Parse(
+            await disable.Content.ReadAsStringAsync()))
+        {
+            Assert.False(disabledDoc.RootElement.GetProperty("data")
+                .GetProperty("isActive").GetBoolean());
+        }
 
         var disabledLogin = await anon.PostAsJsonAsync("/api/v1/auth/login", new
         {
@@ -471,6 +522,15 @@ public sealed class FirstAdminSetupE2ETests
                 username = "member-three",
                 password = Password
             })).StatusCode);
+        Assert.Null(await AuthRegistrationTestHost.FindUserAsync(factory, "member-three"));
+
+        // 收尾：全库恰好首管 + 第二账号，唯一管理员仍是首管。
+        var finalCounts = await AuthRegistrationTestHost.TableCountsAsync(factory);
+        Assert.Equal(2, finalCounts.Users);
+        var finalMember = await AuthRegistrationTestHost.FindUserAsync(factory, "member-two");
+        Assert.NotNull(finalMember);
+        Assert.Equal(AdminBootstrap.UserRole, finalMember!.Role);
+        Assert.False(finalMember.IsActive);
     }
 
     [Fact]
