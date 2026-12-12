@@ -3032,15 +3032,6 @@ describe('GlobalSearchPage', () => {
     expect(await screen.findByText('任务 59')).toBeTruthy()
     expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 3])
 
-    const key = searchKeys.global(
-      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-      'https://192.0.2.10:5858',
-      {
-        q: '研究', scope: 'all', match: 'all', sort: 'recent_created',
-        page: 3, pageSize: 20, noteFields: undefined,
-      },
-      'server',
-    )
     searchApiMock.query.mockClear()
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5_000)
