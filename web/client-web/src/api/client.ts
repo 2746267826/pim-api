@@ -203,8 +203,10 @@ const IDENTITY_CONFIRMATION_PATH = '/api/v1/auth/me'
 const CREDENTIAL_PAIR_WAIT_LIMIT_MS = 10_000
 const CREDENTIAL_PAIR_WAIT_SLICE_MS = 250
 
-function abortError(): DOMException {
-  return new DOMException('请求所属会话已结束', 'AbortError')
+function abortError(): Error {
+  const error = new Error('请求所属会话已结束')
+  error.name = 'AbortError'
+  return error
 }
 
 function waitForSharedSessionChange(
