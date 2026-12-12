@@ -5,17 +5,18 @@ import { useQueryClient } from '@tanstack/react-query'
 import {
   useLiveness,
   useMobileCharts,
+  useMobileDevices,
   useMobileHeatmap,
   useMobileOverview,
   useTimelineBlocks,
 } from '../queries'
 import { mobileApi } from '../api'
 import { todayBusinessDay, businessDayShift, businessDayRange } from '@/lib/businessDay'
-import { LIFE_CATEGORY_COLOR } from '@/lib/enums'
+import { LIFE_CATEGORIES, LIFE_CATEGORY_COLOR } from '@/lib/enums'
 import { formatDuration, formatTime } from '@/lib/datetime'
 import { EChartsBox, asTooltipItem, chartTooltip, isTooltipList, resolveCssColors } from '@/components/viz/echarts-box'
 import { GitHubHeatmap, HEAT_RAMP_GREEN } from '@/components/viz/github-heatmap'
-import { Button, Card, CardTitle, Chip, EmptyState, Input, MetricCard, PageHeader, Segmented, Skeleton, StatusBadge } from '@/components/ui'
+import { Button, Card, CardTitle, Chip, EmptyState, Input, Label, MetricCard, PageHeader, Segmented, Skeleton, StatusBadge, Switch } from '@/components/ui'
 import { cn } from '@/lib/utils'
 
 /**
@@ -40,6 +41,64 @@ function lifeColor(cat: string | null): string {
   const raw = LIFE_CATEGORY_COLOR[cat as keyof typeof LIFE_CATEGORY_COLOR] ?? 'var(--color-cat-other)'
   // ECharts canvas 不解析 var()，取实际色值
   return resolveCssColors({ c: raw }).c
+}
+
+/** 分类筛选选项：服务端 Category 参数只认生活分类（工具/系统为系统噪声专用，不进用户可选） */
+const FILTER_CATEGORY_OPTIONS = LIFE_CATEGORIES.filter((c) => c !== '工具/系统').map((c) => ({
+  value: c,
+  label: c,
+}))
+
+/** 时段类图表 key（仅汇总时必须隐藏，不得把汇总窗口画成具体时段） */
+const PERIOD_CHART_KEYS = new Set(['hour-distribution', 'switch-trend'])
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) return error.message
+  if (typeof error === 'string' && error.trim()) return error
+  return '请求失败，请稍后重试'
+}
+
+/** 区块失败的局部状态：保留原因并提供该区块自己的重试，不影响已成功区块 */
+function SectionError({ title, error, onRetry }: { title: string; error: unknown; onRetry: () => void }) {
+  return (
+    <div className="rounded-ctl border border-crit-border bg-crit-soft px-3 py-2.5" role="alert">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-[13px] font-medium text-crit">{title}加载失败</span>
+        <span className="min-w-0 flex-1 truncate text-[13px] text-text-2">{errorMessage(error)}</span>
+        <Button variant="secondary" size="sm" onClick={onRetry}>
+          重试
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+/** 服务端时间线块在手写类型外附带来源混合；仅在页面内按 unknown 收窄读取，五路径外不改类型文件 */
+type TimelineBlockSource = {
+  sourceMix?: Record<string, number> | null
+  qualityFlags?: string[]
+}
+
+function isSummaryOnlyBlock(raw: unknown): boolean {
+  const b = (raw ?? {}) as TimelineBlockSource
+  const mix = b.sourceMix ?? {}
+  const eventsSeconds = mix.events ?? 0
+  const fallbackSeconds = mix.fallback ?? 0
+  if (eventsSeconds > 0) return false
+  if (fallbackSeconds > 0) return true
+  return (b.qualityFlags ?? []).includes('fallback-only')
+}
+
+/** 时间线块确实含有同筛选下可见的前台事件（禁止用含隐藏噪声的概览质量口径冒充） */
+function blockHasVisibleEvents(raw: unknown): boolean {
+  const b = (raw ?? {}) as TimelineBlockSource
+  const mix = b.sourceMix ?? {}
+  return (mix.events ?? 0) > 0
+}
+
+/** 查询是否正借用上一筛选的占位数据（切换范围未返回前不得挂在新范围下展示） */
+function usesStaleScope(q: { isPlaceholderData?: boolean; isFetching?: boolean }): boolean {
+  return q.isPlaceholderData === true
 }
 
 const RANGE_OPTIONS: { value: RangeKey; label: string }[] = [
@@ -159,25 +218,79 @@ function UsageView({
   range: Record<string, string>
 }) {
   const qc = useQueryClient()
-  const [force, setForce] = useState(false)
   const [page, setPage] = useState(1)
   const [expanded, setExpanded] = useState<string | null>(null)
+  const [deviceId, setDeviceId] = useState('')
+  const [category, setCategory] = useState('')
+  const [packageName, setPackageName] = useState('')
+  const [includeSystemNoise, setIncludeSystemNoise] = useState(false)
+  const devicesQuery = useMobileDevices('active')
+  const deviceOptions = useMemo(
+    () => [
+      { value: '', label: '全部设备' },
+      ...(devicesQuery.data ?? []).map((d) => ({ value: d.deviceId, label: d.displayName })),
+    ],
+    [devicesQuery.data],
+  )
+  const selectedDeviceLabel = useMemo(
+    () => (devicesQuery.data ?? []).find((d) => d.deviceId === deviceId)?.displayName ?? deviceId,
+    [deviceId, devicesQuery.data],
+  )
+  const scopeLabel = deviceId ? `范围：${selectedDeviceLabel}（单设备）` : '范围：全部设备累计'
 
-  const forceParam = force ? { force: true } : {}
-  const overview = useMobileOverview({ ...range, ...forceParam })
-  const heatmap = useMobileHeatmap({ ...range, granularity: 'hour', ...forceParam })
-  const charts = useMobileCharts({ ...range, ...forceParam })
-  const blocks = useTimelineBlocks({ ...range, page, pageSize: 20, ...forceParam })
+  // P02 筛选：设备/分类/包名/系统噪声必须同时传入四个分析查询，业务日窗口统一上海 04:00
+  const filterParams = useMemo(() => {
+    const p: Record<string, unknown> = { timezone: 'Asia/Shanghai' }
+    if (deviceId) p.deviceId = deviceId
+    if (category) p.category = category
+    const pkg = packageName.trim()
+    if (pkg) p.packageName = pkg
+    p.includeSystemNoise = includeSystemNoise
+    return p
+  }, [deviceId, category, packageName, includeSystemNoise])
+  const overview = useMobileOverview({ ...range, ...filterParams })
+  const heatmap = useMobileHeatmap({ ...range, ...filterParams, granularity: 'hour' })
+  const charts = useMobileCharts({ ...range, ...filterParams })
+  const blocks = useTimelineBlocks({ ...range, ...filterParams, page, pageSize: 20 })
 
   const o = overview.data
   const [refreshing, setRefreshing] = useState(false)
 
+  // Important 3：筛选已切换但新数据未返回（占位借用旧范围）时，旧结果不得显示在新范围下；
+  // 同范围刷新（查询键不变、仅 refetch）保留已成功内容并原位提示错误，不触发占位隔离。
+  const scopeSwitching =
+    usesStaleScope(overview) || usesStaleScope(blocks) || usesStaleScope(charts) || usesStaleScope(heatmap)
+  const visibleOverview = scopeSwitching ? undefined : o
+  const visibleBlocks = scopeSwitching ? undefined : blocks.data
+  const visibleCharts = scopeSwitching ? undefined : charts.data
+  const visibleHeatmap = scopeSwitching ? undefined : heatmap.data
+
+  // Important 2：纯汇总必须按同一筛选下可见的实际事件判断（时间线块来源），
+  // 不再用含隐藏系统噪声的概览质量口径；来源未确认（未到/失败/借用旧范围）时先隐藏时段图。
+  const periodSourceState = useMemo((): 'confirmed-events' | 'confirmed-summary' | 'unconfirmed' => {
+    if (scopeSwitching) return 'unconfirmed'
+    if (blocks.isLoading) return 'unconfirmed'
+    if (blocks.isError && !visibleBlocks) return 'unconfirmed'
+    const items = visibleBlocks?.items ?? []
+    if (items.some((b) => blockHasVisibleEvents(b))) return 'confirmed-events'
+    if (!blocks.isLoading && !blocks.isError && visibleBlocks) return 'confirmed-summary'
+    // 块数据尚不可用时（如概览/图表先到、概览失败）不能默认有事件
+    if (visibleBlocks && items.length > 0) return 'confirmed-summary'
+    return 'unconfirmed'
+  }, [scopeSwitching, blocks.isLoading, blocks.isError, visibleBlocks])
+  const summaryOnly = periodSourceState === 'confirmed-summary'
+  const periodUnconfirmed = periodSourceState === 'unconfirmed'
+  const hidePeriodCharts = summaryOnly || periodUnconfirmed
+
   async function forceRefresh() {
     setRefreshing(true)
-    setForce(true)
     await qc.invalidateQueries({ queryKey: ['mobile'] })
-    setTimeout(() => setForce(false), 800)
     setRefreshing(false)
+  }
+
+  function resetPage() {
+    setPage(1)
+    setExpanded(null)
   }
 
   /*
@@ -186,7 +299,7 @@ function UsageView({
    * 现按天求和展示，小时级分布交由下方服务端小时分布图承担。
    */
   const heatDays = useMemo(() => {
-    const buckets = heatmap.data ?? []
+    const buckets = visibleHeatmap ?? []
     const byDate = new Map<string, number>()
     for (const b of buckets) {
       byDate.set(b.localDate, (byDate.get(b.localDate) ?? 0) + b.foregroundSeconds / 60)
@@ -194,7 +307,7 @@ function UsageView({
     return [...byDate.entries()]
       .map(([date, v]) => ({ date, value: Math.round(v) }))
       .sort((a, b) => a.date.localeCompare(b.date))
-  }, [heatmap.data])
+  }, [visibleHeatmap])
 
   /*
    * 图表网格（服务端 8 张预设，按 chartType 分发）。
@@ -202,132 +315,262 @@ function UsageView({
    * 统一换算为分钟（等比缩放不改变饼图角度），tooltip 再给中文时长。
    */
   const chartCards = useMemo(() => {
-    return (charts.data ?? []).map((c0) => {
+    return (visibleCharts ?? []).map((c0) => {
       const toMinutes = c0.unit === 'seconds'
       const c = toMinutes
         ? { ...c0, unit: '分钟', points: c0.points.map((pt) => ({ ...pt, value: Math.round((pt.value / 60) * 10) / 10 })) }
         : c0
       return { c, option: chartToOption(c) }
     })
-  }, [charts.data])
+  }, [visibleCharts])
 
   return (
     <div className="space-y-5">
-      {/* 筛选行：预设天数 + 自定义范围 */}
-      <div className="flex flex-wrap items-center gap-2">
-        <RangePicker
-          days={days}
-          setDays={setDays}
-          custom={custom}
-          setCustom={setCustom}
-          onAfterChange={() => setPage(1)}
-        />
-        <Chip onClick={() => void forceRefresh()}>
-          <RefreshCw className={cn('mr-1 inline size-3', refreshing && 'animate-spin')} aria-hidden /> 强制刷新
-        </Chip>
+      {/* 筛选行：预设天数 + 自定义范围 + 设备/分类/包名/系统噪声（参数真正传入四查询） */}
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <RangePicker
+            days={days}
+            setDays={setDays}
+            custom={custom}
+            setCustom={setCustom}
+            onAfterChange={resetPage}
+          />
+          <Chip onClick={() => void forceRefresh()}>
+            <RefreshCw className={cn('mr-1 inline size-3', refreshing && 'animate-spin')} aria-hidden /> 强制刷新
+          </Chip>
+        </div>
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="flex flex-col gap-1">
+            <Label htmlFor="mobile-device-filter">设备</Label>
+            <select
+              id="mobile-device-filter"
+              aria-label="设备筛选"
+              value={deviceId}
+              onChange={(e) => { setDeviceId(e.target.value); resetPage() }}
+              className="h-8 min-w-36 rounded-ctl border border-border bg-bg px-2 text-[13px] text-text-1 outline-none focus:border-primary"
+            >
+              {deviceOptions.map((o) => (
+                <option key={o.value || '__all__'} value={o.value}>{o.label}</option>
+              ))}
+            </select>
+          </div>
+          <div className="flex flex-col gap-1">
+            <Label htmlFor="mobile-category-filter">分类</Label>
+            <select
+              id="mobile-category-filter"
+              aria-label="分类筛选"
+              value={category}
+              onChange={(e) => { setCategory(e.target.value); resetPage() }}
+              className="h-8 min-w-32 rounded-ctl border border-border bg-bg px-2 text-[13px] text-text-1 outline-none focus:border-primary"
+            >
+              <option value="">全部分类</option>
+              {FILTER_CATEGORY_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>{o.label}</option>
+              ))}
+            </select>
+          </div>
+          <div className="flex flex-col gap-1">
+            <Label htmlFor="mobile-package-filter">包名</Label>
+            <Input
+              id="mobile-package-filter"
+              aria-label="包名筛选"
+              className="h-8 w-52 text-[13px]"
+              placeholder="如 com.tencent.mm"
+              value={packageName}
+              onChange={(e) => { setPackageName(e.target.value); resetPage() }}
+            />
+          </div>
+          <div className="flex items-center gap-2 pb-1">
+            <Switch
+              id="mobile-noise-filter"
+              checked={includeSystemNoise}
+              onCheckedChange={(v) => { setIncludeSystemNoise(v); resetPage() }}
+            />
+            <Label htmlFor="mobile-noise-filter">包含系统噪声</Label>
+          </div>
+          <span className="pb-1 text-xs text-text-3" aria-label="当前筛选范围">
+            {scopeSwitching ? '范围切换中…' : scopeLabel}
+          </span>
+          {summaryOnly && (
+            <StatusBadge tone="warn" dot={false}>仅有时长汇总</StatusBadge>
+          )}
+        </div>
+        {devicesQuery.isError ? (
+          <SectionError title="设备列表" error={devicesQuery.error} onRetry={() => void devicesQuery.refetch()} />
+        ) : null}
       </div>
 
       {/* 概览指标条 */}
-      {overview.isLoading ? (
+      {overview.isLoading || (scopeSwitching && !visibleOverview) ? (
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">{Array.from({ length: 4 }, (_, i) => <Skeleton key={i} className="h-20" />)}</div>
+      ) : overview.isError && !visibleOverview ? (
+        <SectionError title="概览" error={overview.error} onRetry={() => void overview.refetch()} />
       ) : (
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <MetricCard label="使用总时长" value={formatDuration(o?.totalForegroundSeconds ?? 0)} icon={Smartphone} />
-          <MetricCard label="日均" value={formatDuration(o?.dailyAverageSeconds ?? 0)} />
-          <MetricCard label="应用数" value={o?.appCount ?? 0} />
-          <MetricCard
-            label="完整度"
-            value={`${Math.round((o?.completeness ?? 0) * 100)}%`}
-            hint={(o?.quality.fallbackShare ?? 0) > 0.3 ? 'fallback 占比偏高' : undefined}
-            hintTone="warn"
-          />
+        <div className="space-y-2">
+          {overview.isError && visibleOverview ? (
+            <SectionError title="概览" error={overview.error} onRetry={() => void overview.refetch()} />
+          ) : null}
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <MetricCard label="使用总时长" value={formatDuration(visibleOverview?.totalForegroundSeconds ?? 0)} icon={Smartphone} />
+            <MetricCard label="日均" value={formatDuration(visibleOverview?.dailyAverageSeconds ?? 0)} />
+            <MetricCard label="应用数" value={visibleOverview?.appCount ?? 0} />
+            <MetricCard
+              label="完整度"
+              value={`${Math.round((visibleOverview?.completeness ?? 0) * 100)}%`}
+              hint={(visibleOverview?.quality.fallbackShare ?? 0) > 0.3 ? 'fallback 占比偏高' : undefined}
+              hintTone="warn"
+            />
+          </div>
+          {summaryOnly ? (
+            <p className="text-xs text-text-3">该范围只有应用累计时长（仅有时长汇总），不显示具体使用时段。</p>
+          ) : null}
+          {periodUnconfirmed ? (
+            <p className="text-xs text-text-3">使用时段待确认，确认前不显示小时图。</p>
+          ) : null}
         </div>
       )}
 
-      {/* 热力图（GitHub 贡献图风格，按天汇总） */}
-      <Card className="p-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <CardTitle>使用热力图</CardTitle>
-          <span className="text-xs text-text-4">按天汇总的前台使用分钟数</span>
-        </div>
-        <div className="mt-3">
-          {heatDays.length === 0 ? (
-            <EmptyState size="sm" title="暂无使用数据" />
-          ) : (
-            <GitHubHeatmap days={heatDays} ramp={HEAT_RAMP_GREEN} unit="分钟" />
-          )}
-        </div>
-      </Card>
+      {/* 热力图（GitHub 贡献图风格，按天汇总）；仅汇总或来源未确认时不画，避免暗示时段分布 */}
+      {!hidePeriodCharts ? (
+        <Card className="p-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <CardTitle>使用热力图</CardTitle>
+            <span className="text-xs text-text-4">按天汇总的前台使用分钟数</span>
+          </div>
+          <div className="mt-3">
+            {heatmap.isError && heatDays.length === 0 ? (
+              <SectionError title="使用热力图" error={heatmap.error} onRetry={() => void heatmap.refetch()} />
+            ) : heatDays.length === 0 ? (
+              <EmptyState size="sm" title="暂无使用数据" />
+            ) : (
+              <div className="space-y-2">
+                {heatmap.isError ? <SectionError title="使用热力图" error={heatmap.error} onRetry={() => void heatmap.refetch()} /> : null}
+                <GitHubHeatmap days={heatDays} ramp={HEAT_RAMP_GREEN} unit="分钟" />
+              </div>
+            )}
+          </div>
+        </Card>
+      ) : (
+        <Card className="p-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <CardTitle>应用累计</CardTitle>
+            {summaryOnly ? (
+              <StatusBadge tone="warn" dot={false}>仅有时长汇总</StatusBadge>
+            ) : (
+              <StatusBadge tone="neutral" dot={false}>时段待确认</StatusBadge>
+            )}
+          </div>
+          <p className="mt-2 text-[13px] text-text-3">
+            {summaryOnly
+              ? '只有应用累计时长，没有可确认的具体使用时段，因此不绘制小时热力图。'
+              : '尚未确认该范围是否有可确认的使用时段，因此暂不绘制小时热力图。'}
+          </p>
+          {heatmap.isError ? (
+            <div className="mt-3">
+              <SectionError title="使用热力图" error={heatmap.error} onRetry={() => void heatmap.refetch()} />
+            </div>
+          ) : null}
+        </Card>
+      )}
 
       {/* 图表网格（服务端定义） */}
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        {chartCards.map(({ c, option }) => (
-          <Card key={c.key} className="p-4">
-            <CardTitle>{c.title}</CardTitle>
-            <div className="mt-2">
-              {c.points.length === 0 ? (
-                <EmptyState size="sm" title="暂无数据" />
-              ) : (
-                <EChartsBox option={option} height={200} />
-              )}
-            </div>
-          </Card>
-        ))}
-      </div>
+      {charts.isError && chartCards.length === 0 ? (
+        <SectionError title="图表" error={charts.error} onRetry={() => void charts.refetch()} />
+      ) : (
+        <div className="space-y-2">
+          {charts.isError && chartCards.length > 0 ? (
+            <SectionError title="图表" error={charts.error} onRetry={() => void charts.refetch()} />
+          ) : null}
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            {chartCards
+              .filter(({ c }) => !(hidePeriodCharts && PERIOD_CHART_KEYS.has(c.key)))
+              .map(({ c, option }) => (
+              <Card key={c.key} className="p-4">
+                <CardTitle>{c.title}</CardTitle>
+                <div className="mt-2">
+                  {c.points.length === 0 ? (
+                    <EmptyState size="sm" title="暂无数据" />
+                  ) : (
+                    <EChartsBox option={option} height={200} />
+                  )}
+                </div>
+              </Card>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* 时间线下钻（块 → 会话） */}
       <Card className="p-4">
         <div className="flex items-center gap-2">
           <CardTitle>时间线块</CardTitle>
           <div className="ml-auto flex items-center gap-2 text-xs text-text-3">
-            <span className="tnum">共 {blocks.data?.totalCount ?? 0} 块</span>
+            <span className="tnum">共 {visibleBlocks?.totalCount ?? 0} 块</span>
             <Button variant="secondary" size="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>上一页</Button>
             <span className="tnum">{page}</span>
-            <Button variant="secondary" size="sm" disabled={!blocks.data?.hasMore} onClick={() => setPage((p) => p + 1)}>下一页</Button>
+            <Button variant="secondary" size="sm" disabled={!visibleBlocks?.hasMore} onClick={() => setPage((p) => p + 1)}>下一页</Button>
           </div>
         </div>
         <div className="mt-3 space-y-1.5">
-          {(blocks.data?.items ?? []).map((b) => (
+          {blocks.isError && (visibleBlocks?.items?.length ?? 0) === 0 ? (
+            <SectionError title="时间线块" error={blocks.error} onRetry={() => void blocks.refetch()} />
+          ) : null}
+          {blocks.isError && (visibleBlocks?.items?.length ?? 0) > 0 ? (
+            <SectionError title="时间线块" error={blocks.error} onRetry={() => void blocks.refetch()} />
+          ) : null}
+          {scopeSwitching ? (
+            <div className="py-2"><Skeleton className="h-8" /></div>
+          ) : null}
+          {!scopeSwitching ? (visibleBlocks?.items ?? []).map((b) => (
             <div key={b.id} className="rounded-ctl border border-border">
               <button
                 type="button"
-                onClick={() => setExpanded(expanded === b.id ? null : b.id)}
+                onClick={() => setExpanded(isSummaryOnlyBlock(b) ? null : expanded === b.id ? null : b.id)}
                 className="flex w-full items-center gap-3 px-3 py-2 text-left outline-none"
               >
                 <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: lifeColor(b.lifeCategory) }} aria-hidden />
-                <span className="tnum text-xs text-text-3">{b.localStart}–{b.localEnd}</span>
+                {isSummaryOnlyBlock(b) ? (
+                  <span className="tnum shrink-0 text-xs text-text-3">仅有时长汇总</span>
+                ) : (
+                  <span className="tnum text-xs text-text-3">{b.localStart}–{b.localEnd}</span>
+                )}
                 <span className="truncate text-[13px] font-medium text-text-1">{b.topApps[0]?.displayName ?? b.lifeCategory}{b.appCount > 1 ? ` 等 ${b.appCount} 个应用` : ''}</span>
-                <span className="tnum ml-auto shrink-0 text-xs text-text-3">{formatDuration(b.foregroundSeconds)}</span>
+                <span className="tnum ml-auto shrink-0 text-xs text-text-3">
+                  {isSummaryOnlyBlock(b) ? `累计 ${formatDuration(b.foregroundSeconds)}` : formatDuration(b.foregroundSeconds)}
+                </span>
               </button>
-              {expanded === b.id && <BlockSessions blockId={b.id} range={range} />}
+              {expanded === b.id && !isSummaryOnlyBlock(b) && (
+                <BlockSessions blockId={b.id} range={range} filterParams={filterParams} />
+              )}
             </div>
-          ))}
-          {(blocks.data?.items?.length ?? 0) === 0 && <EmptyState size="sm" title="暂无时间线块" />}
+          )) : null}
+          {!scopeSwitching && !blocks.isError && (visibleBlocks?.items?.length ?? 0) === 0 && <EmptyState size="sm" title="暂无时间线块" />}
         </div>
       </Card>
 
       {/* 异常与建议 */}
-      {(o?.anomalies?.length ?? 0) > 0 || (o?.suggestions?.length ?? 0) > 0 ? (
+      {(visibleOverview?.anomalies?.length ?? 0) > 0 || (visibleOverview?.suggestions?.length ?? 0) > 0 ? (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <Card className="p-4">
             <CardTitle>异常</CardTitle>
             <div className="mt-2 space-y-1.5">
-              {(o?.anomalies ?? []).map((a) => (
+              {(visibleOverview?.anomalies ?? []).map((a) => (
                 <div key={a.code} className="rounded-ctl bg-warn-soft px-3 py-2 text-[13px]">
                   <b className="text-warn">{a.title}</b>
                   <span className="ml-2 text-text-2">{a.evidence}</span>
                 </div>
               ))}
-              {(o?.anomalies?.length ?? 0) === 0 && <p className="text-[13px] text-text-4">无异常</p>}
+              {(visibleOverview?.anomalies?.length ?? 0) === 0 && <p className="text-[13px] text-text-4">无异常</p>}
             </div>
           </Card>
           <Card className="p-4">
             <CardTitle>建议</CardTitle>
             <div className="mt-2 space-y-1.5">
-              {(o?.suggestions ?? []).map((s) => (
+              {(visibleOverview?.suggestions ?? []).map((s) => (
                 <div key={s.code} className="rounded-ctl bg-surface px-3 py-2 text-[13px] text-text-2">{s.text}</div>
               ))}
-              {(o?.suggestions?.length ?? 0) === 0 && <p className="text-[13px] text-text-4">无建议</p>}
+              {(visibleOverview?.suggestions?.length ?? 0) === 0 && <p className="text-[13px] text-text-4">无建议</p>}
             </div>
           </Card>
         </div>
@@ -337,23 +580,50 @@ function UsageView({
 }
 
 /** 块内会话列表（二级下钻） */
-function BlockSessions({ blockId, range }: { blockId: string; range: Record<string, string> }) {
-  const [loaded, setLoaded] = useState(false)
+function BlockSessions({
+  blockId,
+  range,
+  filterParams,
+}: {
+  blockId: string
+  range: Record<string, string>
+  filterParams: Record<string, unknown>
+}) {
+  // Important 1：下钻必须继承生成该块的有效筛选（设备/分类/包名/系统噪声），
+  // 否则服务端按默认口径重建后过滤掉原块条目，含噪声包名筛选会假空。
+  const drillParams = useMemo(() => ({ ...range, ...filterParams }), [range, filterParams])
+  const [attempt, setAttempt] = useState(0)
   const [sessions, setSessions] = useState<{ id: string; displayName: string; startUtc: string; endUtc: string | null; durationSeconds: number }[] | null>(null)
+  const [error, setError] = useState<unknown>(null)
   /* 三级下钻：块 → 会话 → 原始事件 */
   const [eventSession, setEventSession] = useState<string | null>(null)
 
-  if (!loaded) {
-    setLoaded(true)
+  useEffect(() => {
+    let cancelled = false
     void mobileApi
-      .blockSessions(blockId, range)
-      .then(setSessions)
-      .catch(() => setSessions([]))
-  }
+      .blockSessions(blockId, drillParams)
+      .then((res) => {
+        if (!cancelled) {
+          setError(null)
+          setSessions(res)
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err)
+          setSessions([])
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [blockId, drillParams, attempt])
 
   return (
     <div className="border-t border-divider bg-surface px-3 py-2">
-      {sessions == null ? (
+      {error != null ? (
+        <SectionError title="会话明细" error={error} onRetry={() => setAttempt((n) => n + 1)} />
+      ) : sessions == null ? (
         <Skeleton className="h-8" />
       ) : sessions.length === 0 ? (
         <p className="py-1 text-xs text-text-4">无会话明细</p>
@@ -386,18 +656,31 @@ const CATEGORY_FALLBACK_PALETTE = ['#2563EB', '#16A34A', '#F59E0B', '#8B5CF6', '
 
 /** 会话原始事件（三级下钻最内层，规格 mobile.md:915） */
 function SessionEvents({ sessionId }: { sessionId: string }) {
+  const [attempt, setAttempt] = useState(0)
+  const [error, setError] = useState<unknown>(null)
   const [events, setEvents] = useState<{ id: string; eventType: string; eventTimeUtc: string; className: string | null }[] | null>(null)
   useEffect(() => {
     let cancelled = false
     void mobileApi
       .sessionEvents(sessionId)
-      .then((res) => !cancelled && setEvents(res))
-      .catch(() => !cancelled && setEvents([]))
+      .then((res) => {
+        if (!cancelled) {
+          setError(null)
+          setEvents(res)
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err)
+          setEvents([])
+        }
+      })
     return () => {
       cancelled = true
     }
-  }, [sessionId])
+  }, [sessionId, attempt])
 
+  if (error != null) return <div className="px-2 py-1"><SectionError title="事件明细" error={error} onRetry={() => setAttempt((n) => n + 1)} /></div>
   if (events == null) return <div className="px-2 py-1"><Skeleton className="h-6" /></div>
   if (events.length === 0) return <p className="px-2 py-1 text-[11px] text-text-4">无事件明细</p>
   return (
