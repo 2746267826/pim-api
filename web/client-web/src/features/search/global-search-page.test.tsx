@@ -3068,4 +3068,85 @@ describe('GlobalSearchPage', () => {
     expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({ page: 3, resultSetRevision: revisionR })
     vi.useRealTimers()
   })
+
+  it('does not let a superseded continuation write page 2 back over the reopen', async () => {
+    const taskItem = (id: string, title: string) => result('task', id, title, `/tasks?task=${id}`)
+    const taskIdAt = (i: number) => `77777777-7777-4777-8777-${String(i).padStart(12, '0')}`
+    const taskAt = (i: number) => taskItem(taskIdAt(i), `任务 ${i}`)
+    const range = (from: number, count: number) =>
+      Array.from({ length: count }, (_, i) => taskAt(from + i))
+    const revision = 'c'.repeat(64)
+    const legacyFirst = {
+      ...response([
+        group('note', '笔记', [], 0),
+        group('task', '任务', range(0, 20), 40),
+        group('event', '日程', [], 0),
+      ], 1, 2),
+      totalCount: 40,
+    }
+    const versionedSecond = {
+      ...response([
+        group('note', '笔记', [], 0),
+        group('task', '任务', range(20, 20), 40),
+        group('event', '日程', [], 0),
+      ], 2, 2),
+      totalCount: 40, resultSetRevision: revision,
+    }
+    const versionedFirst = {
+      ...response([
+        group('note', '笔记', [], 0),
+        group('task', '任务', [taskAt(40), ...range(1, 19)], 40),
+        group('event', '日程', [], 0),
+      ], 1, 2),
+      totalCount: 40, resultSetRevision: revision,
+    }
+    const continuation = deferred<ReturnType<typeof versionedSecond>>()
+    const reopened = deferred<ReturnType<typeof versionedFirst>>()
+    searchApiMock.query
+      .mockResolvedValueOnce(legacyFirst)
+      .mockImplementationOnce(() => continuation.promise)
+      .mockImplementationOnce(() => reopened.promise)
+      .mockResolvedValueOnce(versionedSecond)
+
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created')
+
+    expect(await screen.findByText('任务 0')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(2))
+
+    // The continuation first reveals R while the reopened first page is
+    // still in flight: URL and query must stay on the reopened window, no
+    // page-2 writeback and no extra request before the user clicks again.
+    await act(async () => {
+      continuation.resolve(versionedSecond)
+    })
+    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(3))
+    await act(async () => {})
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1])
+    expect(searchApiMock.query.mock.calls[2]?.[0]).not.toHaveProperty('resultSetRevision')
+    expect(screen.getByTestId('location').textContent)
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created')
+    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(3))
+
+    await act(async () => {
+      reopened.resolve(versionedFirst)
+    })
+    expect(await screen.findByText('任务 40')).toBeTruthy()
+    expect(screen.queryByText('任务 0')).toBeNull()
+    expect(screen.getAllByText('任务 40')).toHaveLength(1)
+    await waitFor(() => expect(screen.getByRole('button', { name: '加载更多搜索结果' }))
+      .toBeTruthy())
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1])
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+    expect(await screen.findByText('任务 39')).toBeTruthy()
+    expect(screen.getAllByText('任务 39')).toHaveLength(1)
+    expect(screen.queryByText('任务 0')).toBeNull()
+    expect(await screen.findByText('已加载 40 / 40 条')).toBeTruthy()
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1, 2])
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0])
+      .toMatchObject({ page: 2, resultSetRevision: revision })
+    vi.useRealTimers()
+  })
 })
