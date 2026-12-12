@@ -2869,7 +2869,7 @@ describe('GlobalSearchPage', () => {
     expect(await screen.findByText('任务 40')).toBeTruthy()
     expect(screen.queryByText('任务 0')).toBeNull()
     expect(screen.getAllByText('任务 40')).toHaveLength(1)
-    expect(screen.getByText('已加载 20 / 40 条')).toBeTruthy()
+    expect(await screen.findByText('已加载 20 / 40 条')).toBeTruthy()
     expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1])
     expect(searchApiMock.query.mock.calls[1]?.[0]).not.toHaveProperty('resultSetRevision')
     expect(searchApiMock.query.mock.calls[2]?.[0]).not.toHaveProperty('resultSetRevision')
