@@ -52,9 +52,11 @@ export type GlobalSearchResult = Omit<
   groups: SearchGroup[]
   items: SearchResult[]
   /**
-   * Snapshot token for the note result window. The API-side follow-up returns it
-   * on the first and successful pages; older deployments omit it and keep the
-   * page-number-only protocol.
+   * Snapshot token for the result window (cross-domain or notes-only).
+   * The server returns it on successful first and follow-up pages when every
+   * selected domain succeeded; older deployments omit it and keep the
+   * page-number-only protocol. Cross-domain continuations echo it back;
+   * a mismatch surfaces as HTTP 409 / business code 4001 (notes-only: 40901).
    */
   resultSetRevision?: string | null
   /**

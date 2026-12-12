@@ -201,6 +201,42 @@ function errorDetails(error: unknown): {
   }
 }
 
+const CROSS_DOMAIN_EXPIRED_CODE = '4001'
+const NOTE_ONLY_EXPIRED_CODE = '40901'
+
+/**
+ * Whether an ApiError means the loaded result window expired.
+ * Cross-domain requires the explicit pair HTTP 409 + business code 4001;
+ * notes-only requires HTTP 409 + business code 40901. HTTP status alone
+ * never suffices, so validation (40001/400), transport failures, and
+ * provider failures never surface as an expired window.
+ */
+function isExpiredResultSetError(error: unknown, scope: SearchScope): boolean {
+  if (!(error instanceof ApiError)) return false
+  if (scope === 'note') {
+    return error.status === 409 && error.code === 40901
+  }
+  return error.code === 4001 && error.status === 409
+}
+
+type ExpiredGroupFailure = SearchGroup['failure']
+
+/**
+ * Whether a per-domain group failure means the loaded prefix expired.
+ * Notes-only keeps 40901; every other scope accepts the cross-domain
+ * 4001 code. Ordinary provider failures (5xxxx) and validation (40001)
+ * stay ordinary domain failures.
+ */
+function isExpiredGroupFailure(
+  failure: ExpiredGroupFailure,
+  scope: SearchScope,
+): boolean {
+  if (!failure) return false
+  if (failure.code === NOTE_ONLY_EXPIRED_CODE) return true
+  if (failure.code === CROSS_DOMAIN_EXPIRED_CODE) return scope !== 'note'
+  return false
+}
+
 interface MergedSearchGroups {
   groups: SearchGroup[]
   failurePages: Partial<Record<SearchDomain, number>>
@@ -480,6 +516,7 @@ function SearchGroupSection({
   returnedAnchor: string | null
   onActivateResult: (item: SearchResult) => void
   onRetry: () => void
+  suppressFailureAlert?: boolean
 }) {
   return (
     <section aria-labelledby={`search-group-${group.domain}`} className="space-y-2">
@@ -503,7 +540,7 @@ function SearchGroupSection({
           </Button>
         )}
       </div>
-      {group.failure && (
+      {group.failure && !suppressFailureAlert && (
         <InlineAlert tone="crit">
           <div className="space-y-1">
             <div>{group.failure.message}</div>
@@ -840,7 +877,7 @@ export function GlobalSearchPage() {
       const group = result.groups.find((item) => item.domain === domain)
       if (!group) throw new Error('重试响应缺少对应领域结果')
       if (group.failure) {
-        if (group.failure.code === '40901') {
+        if (isExpiredGroupFailure(group.failure, scope)) {
           if (!readLiveRetryState().current) return
           setManualSnapshotConflict({
             message: group.failure.message,
@@ -923,7 +960,7 @@ export function GlobalSearchPage() {
     } catch (error) {
       if (controller.signal.aborted || generation !== retryGeneration.current) return
       const detail = errorDetails(error)
-      if (error instanceof ApiError && (error.status === 409 || error.code === 40901)) {
+      if (isExpiredResultSetError(error, scope)) {
         if (!readLiveRetryState().current) return
         setManualSnapshotConflict({
           ...detail,
@@ -1002,8 +1039,7 @@ export function GlobalSearchPage() {
   const globalError = !search.data && search.isError ? errorDetails(search.error) : null
   const appendError = search.isFetchNextPageError ? errorDetails(search.error) : null
   const snapshotConflict = search.isFetchNextPageError && search.data !== undefined &&
-    search.error instanceof ApiError &&
-    (search.error.status === 409 || search.error.code === 40901)
+    isExpiredResultSetError(search.error, scope)
       ? errorDetails(search.error)
       : null
   const manualConflictPage = manualSnapshotConflict
@@ -1016,7 +1052,25 @@ export function GlobalSearchPage() {
       manualConflictPage.clientPageRequestId === manualSnapshotConflict.pageRequestId)
       ? manualSnapshotConflict
       : null
-  const visibleSnapshotConflict = snapshotConflict ?? manualConflict
+  // A loaded page can also carry the expiry as a per-domain group failure
+  // (deep-link restore of an intermediate page). Promote it to the same
+  // snapshot-conflict alert so the user reloads from page 1 instead of
+  // seeing an ordinary domain failure with a dead retry affordance.
+  const expiredGroupConflict = useMemo(() => {
+    for (const page of pages) {
+      for (const group of page.groups) {
+        if (!isExpiredGroupFailure(group.failure, scope)) continue
+        return {
+          message: group.failure!.message,
+          code: group.failure!.code,
+          status: 409,
+          correlationId: group.failure!.correlationId,
+        }
+      }
+    }
+    return null
+  }, [pages, scope])
+  const visibleSnapshotConflict = snapshotConflict ?? manualConflict ?? expiredGroupConflict
   const loadedCount = groups.reduce((sum, group) => sum + group.items.length, 0)
   const scrollWindow = useMemo<SearchWindowIdentity>(() => ({
     ownerId: identity.ownerId,
@@ -1343,6 +1397,7 @@ export function GlobalSearchPage() {
                   ? visibleRetryError.message
                   : null}
                 retryBlocked={Boolean(visibleSnapshotConflict)}
+                suppressFailureAlert={isExpiredGroupFailure(group.failure, scope)}
                 returnedAnchor={returnedAnchor}
                 onActivateResult={(item) => {
                   rememberScroll(resultAnchor(item))
@@ -1383,6 +1438,7 @@ export function GlobalSearchPage() {
                   ? visibleRetryError.message
                   : null}
                 retryBlocked={Boolean(visibleSnapshotConflict)}
+                suppressFailureAlert={isExpiredGroupFailure(group.failure, scope)}
                 returnedAnchor={returnedAnchor}
                 onActivateResult={(item) => {
                   rememberScroll(resultAnchor(item))
