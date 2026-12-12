@@ -953,8 +953,13 @@ export function GlobalSearchPage() {
       const cachedRevision = live.page?.resultSetRevision ?? null
       if (cachedRevision !== null && expectedRevision !== null &&
           cachedRevision !== expectedRevision) return
+      // A retry response carrying a complete revision is authoritative for
+      // its page slice: replace the failed page instead of merging, whether
+      // the revision was already known or is first obtained here.
       const rebuildFromRevision = !hadCompleteRevision && expectedRevision !== null
-      const mergedRetryGroups = rebuildFromRevision
+      const replacePageSlice = result.resultSetRevision !== null &&
+        result.resultSetRevision !== undefined
+      const mergedRetryGroups = (rebuildFromRevision || replacePageSlice)
         ? replaceRetryPageGroups(live.page?.groups ?? [], result.groups)
         : mergeRetryPageGroups(live.page?.groups ?? [], result.groups)
       setRetryPages((current) => {
@@ -979,25 +984,34 @@ export function GlobalSearchPage() {
           if (!current) return current
           const pagesWithTotals = current.pages.map((loaded) => {
             if (rebuildFromRevision) {
-              if (loaded.page !== retryPage) {
-                return { ...loaded, groups: [], items: [], totalCount: 0 }
-              }
+              // First complete revision on a later page: the recovered page
+              // alone is not a continuous prefix. Empty placeholder pages
+              // would strand the cursor past page 1, so drop every other
+              // loaded page and reopen from page 1 under the new revision.
+              if (loaded.page !== retryPage) return null
               const groups = replaceRetryPageGroups(loaded.groups, result.groups)
               return {
                 ...loaded,
+                // Reopen as a fresh window: the single cached entry becomes
+                // page 1 (its groups still carry the recovered slice), and
+                // the next fetch continues from page 2 under the revision.
+                page: 1,
                 groups,
                 items: groups.flatMap((item) => item.items),
                 totalCount: groups.reduce((sum, item) => sum + item.totalCount, 0),
               }
             }
             if (loaded.page !== retryPage) return loaded
-            const groups = mergeRetryPageGroups(loaded.groups, result.groups)
+            const groups = replacePageSlice
+              ? replaceRetryPageGroups(loaded.groups, result.groups)
+              : mergeRetryPageGroups(loaded.groups, result.groups)
             return {
               ...loaded,
               groups,
+              items: groups.flatMap((item) => item.items),
               totalCount: groups.reduce((sum, item) => sum + item.totalCount, 0),
             }
-          })
+          }).filter((loaded) => loaded !== null)
           const totalCount = Math.max(
             ...pagesWithTotals.map((loaded) => loaded.totalCount),
             0,
@@ -1012,9 +1026,15 @@ export function GlobalSearchPage() {
                 ? { resultSetRevision: expectedRevision }
                 : {}),
             })),
+            ...(rebuildFromRevision && retryPage > 1
+              ? { pageParams: [{ page: 1, revision: expectedRevision }] }
+              : {}),
           }
         },
       )
+      if (rebuildFromRevision && retryPage > 1) {
+        updateParams({ page: 1 })
+      }
     } catch (error) {
       if (controller.signal.aborted || generation !== retryGeneration.current) return
       const detail = errorDetails(error)
