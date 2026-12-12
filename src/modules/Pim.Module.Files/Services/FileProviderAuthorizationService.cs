@@ -8,6 +8,7 @@ using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Secrets;
 using Pim.Module.Files.Entities;
 using Pim.Module.Files.Providers.Abstractions;
+using Pim.Module.Files.Providers.Local;
 
 namespace Pim.Module.Files.Services;
 
@@ -356,10 +357,12 @@ public sealed class FileProviderAuthorizationService
 
             if (wasDefault)
             {
-                // 默认账号被删掉后补位到下一个已连接云盘（WO-K01 原默认不动的断开例外：
-                // 原默认已不存在，必须有明确落点）；无云盘时由 FindDefault 回退内置存储且不误标云盘。
-                // 补位前在锁内重读：窗口内若已有显式默认（锁序列化下只能是本事务前已提交者），
-                // 不再额外提升，避免与显式选择并存为双默认。
+                // 默认账号被删掉后必须有明确持久化落点（WO-K01 原默认不动的断开例外）：
+                // 先在锁内重读持久化默认——窗口内若已有显式默认（锁序列化下只能是本事务前
+                // 已提交者）则补位让位，不再额外提升，避免双默认；无默认时按既有顺序补位到
+                // 下一个已连接云盘；无其他已连接云盘时补回内置行持久化为默认
+                // （评审 6312714069 Important 1）。不得留零默认提交再靠后续 GET 治愈掩盖，
+                // 不得为此改走只读 FindDefault；补位与删除同锁同事务一并提交。
                 var hasDefault = await _db.Set<FileProviderEntity>()
                     .AnyAsync(row => row.UserId == userId && row.IsDefault, ct);
                 if (!hasDefault)
@@ -373,6 +376,54 @@ public sealed class FileProviderAuthorizationService
                         replacement.IsDefault = true;
                         replacement.UpdatedAt = _clock.GetUtcNow();
                         await _db.SaveChangesAsync(ct);
+                    }
+                    else
+                    {
+                        var builtin = await _db.Set<FileProviderEntity>()
+                            .Where(row => row.UserId == userId && row.Provider == "local" && row.Status == "connected")
+                            .FirstOrDefaultAsync(ct);
+                        if (builtin is not null)
+                        {
+                            builtin.IsDefault = true;
+                            builtin.UpdatedAt = _clock.GetUtcNow();
+                            await _db.SaveChangesAsync(ct);
+                        }
+                        else
+                        {
+                            // 旧账户尚无内置行（评审 6312907471）：仍在同一锁与同一事务内，
+                            // 按 BuiltinLocalAccount 现有规则新建内置账户及根目录项并落为唯一默认。
+                            // 不得锁外另开独立上下文补写（会与等待同键锁的显式默认交错），
+                            // 不得只依赖后续 GET 的 EnsureAsync 治愈。IdFor 确定性主键 +
+                            // 同键串行保证并发/重复调用不产生第二内置行或第二根目录。
+                            var builtinId = LocalFileProvider.IdFor(userId);
+                            var existingBuiltin = await _db.Set<FileProviderEntity>()
+                                .AsNoTracking()
+                                .SingleOrDefaultAsync(row => row.Id == builtinId && row.UserId == userId, ct);
+                            if (existingBuiltin is null)
+                            {
+                                _db.Set<FileProviderEntity>().Add(new FileProviderEntity
+                                {
+                                    Id = builtinId, UserId = userId, Provider = LocalFileProvider.Key,
+                                    AccountId = "builtin", AccountName = "内置存储（服务器）",
+                                    Status = "connected", IsDefault = true,
+                                });
+                                _db.Set<FileItemEntity>().Add(new FileItemEntity
+                                {
+                                    ProviderId = builtinId, ExternalFileId = LocalFileStore.RootId,
+                                    Name = "内置存储", Path = "/", ItemType = "folder",
+                                });
+                                await _db.SaveChangesAsync(ct);
+                            }
+                            else if (existingBuiltin.Status == "connected" && !existingBuiltin.IsDefault)
+                            {
+                                // 已有但未连接判定的旧行（非本轮主分支）：锁内提升既有行，不新建第二行。
+                                var trackedBuiltin = await _db.Set<FileProviderEntity>()
+                                    .SingleAsync(row => row.Id == builtinId && row.UserId == userId, ct);
+                                trackedBuiltin.IsDefault = true;
+                                trackedBuiltin.UpdatedAt = _clock.GetUtcNow();
+                                await _db.SaveChangesAsync(ct);
+                            }
+                        }
                     }
                 }
             }
