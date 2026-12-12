@@ -2784,7 +2784,8 @@ describe('GlobalSearchPage', () => {
     expect(screen.getByText('任务 20')).toBeTruthy()
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-    await waitFor(() => expect(screen.getByText('任务 0')).toBeTruthy())
+    // The rebuilt prefix is observed before any timer-driven continuation.
+    expect(await screen.findByText('任务 0')).toBeTruthy()
     expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
     // The prefix is rebuilt continuously: page 1 identities are present and
     // the partial T20-T39 slice is replaced by the R page-2 slice.
