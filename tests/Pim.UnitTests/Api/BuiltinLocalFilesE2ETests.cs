@@ -802,6 +802,112 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
     }
 
     /// <summary>
+    /// WO-K01 #681 返修（评审 6313153744 Important 1）：断开补位的「无内置行」读数与
+    /// 首次创建的 missing-row 入口必须共用同一 DefaultLockKey 用户锁域。确定性编排：
+    /// 先暂停断开的 existingBuiltin 空查询返回后窗口，再让 GET 触发的 EnsureAsync
+    /// 在锁外抢先提交同主键内置行与根目录；放行断开后，修复前重复插入会唯一键冲突
+    /// 并使 DELETE 失败。断开返回后直读库断言 DELETE 成功、内置账户、根目录与唯一
+    /// 持久化默认各恰一份；随后列表与附件落点复核为 local。无库环境显式跳过。
+    /// </summary>
+    [SkippableFact]
+    public async Task DisconnectAndEnsure_FirstCreationRace_CommitsSingleBuiltinDefault()
+    {
+        RealDbTestConnection.SkipIfUnavailable();
+        PimDbContext.RegisterModuleAssembly(typeof(FileProviderEntity).Assembly);
+        await using var temp = await TempMigrationDatabase.CreateAsync("k01_disc_create_race");
+        await temp.MigrateAsync();
+        var graph = new SyntheticGraphClient();
+        var root = Path.Combine(Path.GetTempPath(), "pim-k01-disc-create-race", Guid.NewGuid().ToString("N"));
+        var healGate = new HealPauseGate();
+        using var factory = CreateRealDbFactory(temp.ConnectionString, root, graph, healGate);
+        try
+        {
+            var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, "k01-create-race-owner");
+            using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+            var builtinId = Pim.Module.Files.Providers.Local.LocalFileProvider.IdFor(owner.UserId);
+
+            var cloudId = Guid.NewGuid();
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                db.Set<FileProviderEntity>().Add(new FileProviderEntity
+                {
+                    Id = cloudId, UserId = owner.UserId, Provider = "onedrive",
+                    AccountId = "acc-k01", AccountName = "K01 User",
+                    Status = "connected", IsDefault = true,
+                });
+                await db.SaveChangesAsync();
+                var seeded = await db.Set<FileProviderEntity>().AsNoTracking()
+                    .Where(r => r.UserId == owner.UserId).ToListAsync();
+                Assert.Single(seeded);
+                Assert.Equal(cloudId, seeded[0].Id);
+                Assert.Empty(seeded.Where(r => r.Provider == "local"));
+            }
+
+            healGate.Arm(FreezeMode.DisconnectExistingBuiltin);
+            var disconnectTask = Task.Run(() => client.DeleteAsync($"/api/v1/files/providers/{cloudId}"));
+            var ensureTask = Task.Run(async () =>
+            {
+                using var scope = factory.Services.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                await Pim.Module.Files.Services.BuiltinLocalAccount.EnsureAsync(db, owner.UserId, CancellationToken.None);
+            });
+            try
+            {
+                var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
+                while (!healGate.Paused.IsCompleted && DateTimeOffset.UtcNow < deadline)
+                    await Task.Delay(50);
+                Assert.True(healGate.Paused.IsCompleted, "断开的无内置行窗口未建立");
+
+                var ensureDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
+                while (!ensureTask.IsCompleted && DateTimeOffset.UtcNow < ensureDeadline)
+                    await Task.Delay(50);
+                Assert.True(ensureTask.IsCompleted, "EnsureAsync 未能在断开窗口内抢先创建内置行");
+                if (ensureTask.IsCompleted) await ensureTask;
+            }
+            finally
+            {
+                healGate.ReleaseHeal();
+                healGate.Disarm();
+            }
+
+            var disconnected = await disconnectTask;
+            Assert.Equal(HttpStatusCode.OK, disconnected.StatusCode);
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                var rows = await db.Set<FileProviderEntity>().AsNoTracking()
+                    .Where(r => r.UserId == owner.UserId).ToListAsync();
+                Assert.DoesNotContain(rows, r => r.Id == cloudId);
+                var locals = Assert.Single(rows, r => r.Provider == "local");
+                Assert.Equal(builtinId, locals.Id);
+                Assert.Equal("connected", locals.Status);
+                Assert.Single(rows.Where(r => r.IsDefault));
+                Assert.True(rows.Single(r => r.Id == builtinId).IsDefault);
+                var rootItems = await db.Set<FileItemEntity>().AsNoTracking()
+                    .Where(i => i.ProviderId == builtinId && i.ExternalFileId == Pim.Module.Files.Providers.Local.LocalFileStore.RootId)
+                    .ToListAsync();
+                Assert.Single(rootItems);
+            }
+            var listed = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+            Assert.Single(listed.Where(p => p.IsDefault));
+            Assert.True(listed.Single(p => p.Id == builtinId).IsDefault);
+            using (var scope = factory.Services.CreateScope())
+            {
+                var store = scope.ServiceProvider.GetRequiredService<Pim.Core.Storage.IFileAttachmentStore>();
+                var stored = await store.StoreAsync(owner.UserId, "k01/create-race.txt", new MemoryStream("race!"u8.ToArray()), "text/plain", 5);
+                Assert.Equal(builtinId, stored.ProviderId);
+                Assert.Equal("local", stored.ProviderKey);
+                Assert.Empty(graph.PutNewFileCalls);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    /// <summary>
     /// WO-K01 #680 合后跟进（评审 6312714069 Important 1）：断开唯一默认云盘后，
     /// 同锁同事务内须把已连接内置行持久化为默认，不得以零默认提交、靠后续 GET 治愈掩盖。
     /// 入场：local connected IsDefault=false，唯一已连接云盘 A 为默认，无其他已连接云盘。
@@ -1063,6 +1169,7 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
         HealExistence,
         RebindExistence,
         DisconnectPromotion,
+        DisconnectExistingBuiltin,
     }
 
     private sealed class HealPauseGate
@@ -1124,6 +1231,7 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
                     FreezeMode.HealExistence => IsHealExistenceQuery(command) && !IsRebindExistenceQuery(command),
                     FreezeMode.RebindExistence => IsRebindExistenceQuery(command),
                     FreezeMode.DisconnectPromotion => IsDisconnectPromotionQuery(command),
+                FreezeMode.DisconnectExistingBuiltin => IsDisconnectExistingBuiltinQuery(command),
                     _ => false,
                 };
                 if (hit)
@@ -1163,6 +1271,20 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
                 // 同窗口内 SetDefault 也查 file_providers，须排除 EXISTS 形态，只命中 LIMIT 选取。
                 var sql = command.CommandText;
                 return sql.Contains("file_providers", StringComparison.OrdinalIgnoreCase)
+                    && sql.Contains("LIMIT", StringComparison.OrdinalIgnoreCase)
+                    && !sql.Contains("EXISTS", StringComparison.OrdinalIgnoreCase);
+            }
+
+            private static bool IsDisconnectExistingBuiltinQuery(DbCommand command)
+            {
+                // 断开新建分支查询已连接 local 行：SELECT ... WHERE user_id AND provider
+                // AND status ... LIMIT 2，随后 SingleOrDefault 只保留 Id 匹配的行。
+                // 与补位选取一样排除 EXISTS；通过列组合避免误命中普通 limit 列表。
+                var sql = command.CommandText;
+                return sql.Contains("file_providers", StringComparison.OrdinalIgnoreCase)
+                    && sql.Contains("user_id", StringComparison.OrdinalIgnoreCase)
+                    && sql.Contains("provider", StringComparison.OrdinalIgnoreCase)
+                    && sql.Contains("status", StringComparison.OrdinalIgnoreCase)
                     && sql.Contains("LIMIT", StringComparison.OrdinalIgnoreCase)
                     && !sql.Contains("EXISTS", StringComparison.OrdinalIgnoreCase);
             }
