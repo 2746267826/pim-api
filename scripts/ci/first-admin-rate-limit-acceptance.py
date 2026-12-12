@@ -8,11 +8,14 @@ Q01 / e377：初始化关闭优先于限流与正文绑定（真实 PostgreSQL�
   - 另一个共享同库的进程完成初始化；
   - 原进程即使配额耗尽，坏 JSON / 错类型 / 空体 / 合法重放也必须回到 404；
   - 全库仍只有一个管理员，token 与密码不进入响应。
+  - 初始化后首管可建第二账号，普通用户 admin 端点 403、匿名 401，
+    无自助注册（register/initialize 均 404），停用后登录被拒。
 
 环境变量：
   FIRST_ADMIN_RATE_BASE_A / _B       两个进程的基地址
   PIM_BOOTSTRAP_TOKEN_A / _B         分别从两个进程启动日志提取的 token
   FIRST_ADMIN_RATE_USERNAME / PASSWORD
+  FIRST_ADMIN_RATE_MEMBER_USERNAME      第二账号用户名（默认 <FIRST_ADMIN_RATE_USERNAME>-member）
   FIRST_ADMIN_RATE_PROBE_MAX         探测 429 的最大请求数（默认 20）
 
 退出码：0 全部通过，1 有断言失败，2 环境缺失。
@@ -38,6 +41,8 @@ TOKEN_A = os.environ.get("PIM_BOOTSTRAP_TOKEN_A", "").strip()
 TOKEN_B = os.environ.get("PIM_BOOTSTRAP_TOKEN_B", "").strip()
 USERNAME = os.environ.get("FIRST_ADMIN_RATE_USERNAME", "ci-rate-admin").strip()
 PASSWORD = os.environ.get("FIRST_ADMIN_RATE_PASSWORD", "").strip()
+MEMBER_USERNAME = os.environ.get("FIRST_ADMIN_RATE_MEMBER_USERNAME", "").strip() or f"{USERNAME}-member"
+MEMBER_EMAIL = f"{MEMBER_USERNAME}@example.invalid"
 PROBE_MAX = int(os.environ.get("FIRST_ADMIN_RATE_PROBE_MAX", "20"))
 
 FIXTURE_TOKEN = "fixture-token-not-issued"
@@ -153,6 +158,16 @@ def status_needs_setup(base: str, expected: bool, label: str) -> bool:
           cacheControlNoStore=(
               "no-store" in headers.get("cache-control", "").lower()))
     return status == 200 and isinstance(body, dict) and body.get("needsSetup") is expected
+
+
+def find_user(users, username):
+    """只在内存中按用户名定位用户对象；不把 id 或正文写进控制台。"""
+    if not isinstance(users, list):
+        return None
+    for user in users:
+        if isinstance(user, dict) and user.get("username") == username:
+            return user
+    return None
 
 
 def main() -> int:
@@ -321,6 +336,115 @@ def main() -> int:
     })
     check("旧公开注册入口 → 404", status == 404,
           status=status, payload=register)
+
+    print("\n[E] 第二账号管理：建号、改角色、停用与普通用户受限")
+    if access:
+        # 进程 A 的初始化限流分区已耗尽，管理端点不在初始化限额内，仍须可用。
+        status, created_member = call(BASE_A, "POST", "/api/v1/admin/users", token=access, body={
+            "username": MEMBER_USERNAME,
+            "email": MEMBER_EMAIL,
+            "password": PASSWORD,
+            "role": "user",
+        })
+        created_data = data_of(created_member)
+        check("首管新增第二账号 → 201", status == 201,
+              status=status, payload=created_member)
+        check("第二账号新建为普通用户",
+              isinstance(created_data, dict)
+              and created_data.get("role") == "user"
+              and created_data.get("isActive") is True,
+              payload=created_member)
+
+        status, member_login = call(BASE_B, "POST", "/api/v1/auth/login", body={
+            "username": MEMBER_USERNAME,
+            "password": PASSWORD,
+        })
+        member_body = data_of(member_login)
+        member_access = member_body.get("accessToken") if isinstance(member_body, dict) else None
+        check("第二账号登录 → 200", status == 200, status=status, payload=member_login)
+        check("第二账号返回 accessToken", bool(member_access), error="missing-access-token")
+
+        if member_access:
+            status, member_users = call(BASE_B, "GET", "/api/v1/admin/users", token=member_access)
+            check("普通用户访问 admin 用户列表 → 403", status == 403,
+                  status=status, payload=member_users)
+            status, member_create = call(BASE_B, "POST", "/api/v1/admin/users", token=member_access, body={
+                "username": MEMBER_USERNAME + "-evil",
+                "email": MEMBER_USERNAME + "-evil@example.invalid",
+                "password": PASSWORD,
+                "role": "admin",
+            })
+            check("普通用户不能自建管理员 → 403", status == 403,
+                  status=status, payload=member_create)
+            status, member_register = call(BASE_B, "POST", "/api/v1/auth/register", token=member_access, body={
+                "username": MEMBER_USERNAME + "-self",
+                "email": MEMBER_USERNAME + "-self@example.invalid",
+                "password": PASSWORD,
+            })
+            check("普通用户 POST register → 404", status == 404,
+                  status=status, payload=member_register)
+            status, member_init = call(BASE_A, "POST", "/api/setup/initialize", token=member_access, body={
+                "token": TOKEN_B,
+                "username": MEMBER_USERNAME + "-init",
+                "password": PASSWORD,
+            })
+            check("普通用户调用 initialize → 404", status == 404,
+                  status=status, payload=member_init)
+
+        status, anon_users = call(BASE_B, "GET", "/api/v1/admin/users")
+        check("匿名无 token 访问 admin 用户列表 → 401", status == 401,
+              status=status, payload=anon_users)
+
+        status, user_list = call(BASE_A, "GET", "/api/v1/admin/users", token=access)
+        users = data_of(user_list)
+        member = find_user(users, MEMBER_USERNAME)
+        member_id = member.get("id") if isinstance(member, dict) else None
+        check("管理员回读到第二账号普通用户",
+              status == 200 and member is not None and member.get("role") == "user",
+              status=status, payload=user_list)
+
+        if member_id:
+            status, promoted = call(BASE_A, "POST", f"/api/v1/admin/users/{member_id}/role",
+                                    token=access, body={"role": "admin"})
+            promoted_data = data_of(promoted)
+            check("首管把第二账号设为管理员 → 200",
+                  status == 200 and isinstance(promoted_data, dict)
+                  and promoted_data.get("role") == "admin",
+                  status=status, payload=promoted)
+            status, demoted = call(BASE_A, "POST", f"/api/v1/admin/users/{member_id}/role",
+                                   token=access, body={"role": "user"})
+            demoted_data = data_of(demoted)
+            check("首管把第二账号降为普通用户 → 200",
+                  status == 200 and isinstance(demoted_data, dict)
+                  and demoted_data.get("role") == "user",
+                  status=status, payload=demoted)
+            status, disabled = call(BASE_B, "POST", f"/api/v1/admin/users/{member_id}/status",
+                                    token=access, body={"isActive": False})
+            disabled_data = data_of(disabled)
+            check("首管停用第二账号 → 200",
+                  status == 200 and isinstance(disabled_data, dict)
+                  and disabled_data.get("isActive") is False,
+                  status=status, payload=disabled)
+            status, disabled_login = call(BASE_B, "POST", "/api/v1/auth/login", body={
+                "username": MEMBER_USERNAME,
+                "password": PASSWORD,
+            })
+            check("停用第二账号登录被拒 → 403", status == 403,
+                  status=status, payload=disabled_login)
+            status, final_users = call(BASE_A, "GET", "/api/v1/admin/users", token=access)
+            final_list = data_of(final_users)
+            final_admins = [
+                user for user in final_list
+                if isinstance(user, dict) and user.get("role") == "admin"
+            ] if isinstance(final_list, list) else []
+            final_member = find_user(final_list, MEMBER_USERNAME)
+            check("收尾全库仅首管一名管理员且第二账号已停用",
+                  status == 200 and isinstance(final_list, list)
+                  and len(final_list) == 2 and len(final_admins) == 1
+                  and final_member is not None
+                  and final_member.get("isActive") is False,
+                  status=status, users=len(final_list or []),
+                  memberCount=1 if final_member is not None else 0)
 
     print("\n" + "=" * 68)
     print(f"结果：{PASSED} passed, {FAILED} failed")
