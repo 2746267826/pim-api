@@ -1764,6 +1764,30 @@ describe('NativeNotesPage', () => {
     })).toBeUndefined()
   })
 
+  it('N02_AdminReturnDeepLink_SelectsNoteAndVersionWithoutSessionStorage', async () => {
+    authState.role = 'admin'
+    expect(sessionStorage.length).toBe(0)
+
+    page(`/native-notes?noteId=${noteId}&version=${historyVersionId}`)
+
+    const card = (await screen.findByText('课堂笔记')).closest('article')
+    expect(card).toBeTruthy()
+    await waitFor(() => expect(card?.className).toContain('border-primary'))
+    expect(nativeApi.current).toHaveBeenCalledWith(noteId, expect.any(AbortSignal))
+    expect(nativeApi.versions).toHaveBeenCalledWith(noteId, expect.any(AbortSignal))
+    expect((screen.getByLabelText('笔记标题') as HTMLInputElement).value).toBe('历史版本笔记')
+    expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toContain('保留原文')
+    expect(screen.getByText('当前载入版本 ID')).toBeTruthy()
+    expect(screen.getByText(historyVersionId)).toBeTruthy()
+    expect(nativeApi.version).toHaveBeenCalledWith(historyVersionId, expect.any(AbortSignal))
+    await waitFor(() => {
+      const params = new URLSearchParams(testRouter.state.location.search)
+      expect(params.get('note')).toBe(noteId)
+      expect(params.get('version')).toBe(historyVersionId)
+      expect(params.get('noteId')).toBeNull()
+    })
+  })
+
   it('creates a legacy quick-note copy only after an explicit user action', async () => {
     page()
     await screen.findByText('课堂笔记')

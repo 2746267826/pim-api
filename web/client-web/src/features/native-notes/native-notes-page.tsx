@@ -213,7 +213,8 @@ function Workspace({
   const [promotingVersionId, setPromotingVersionId] = useState('')
   const [resolvingVersionId, setResolvingVersionId] = useState('')
   const allowInternalNavigationRef = useRef(false)
-  const selectedNoteId = params.get('note') ?? ''
+  const compatibleNoteId = canViewVersions ? params.get('noteId') ?? '' : ''
+  const selectedNoteId = params.get('note') ?? compatibleNoteId
   const selectedVersionId = canViewVersions ? params.get('version') ?? '' : ''
   const currentFolderId = params.get('folder') ?? ''
   const includeDescendants = !params.has('subtree') || params.get('subtree') !== '0'
@@ -254,11 +255,19 @@ function Workspace({
   }, [canViewVersions, changeInternalNavigation, params, setParams])
 
   useEffect(() => {
-    if (!returnNoteId || params.has('note')) return
+    if (!canViewVersions || !params.has('noteId')) return
+    const next = new URLSearchParams(params)
+    if (!next.get('note') && compatibleNoteId) next.set('note', compatibleNoteId)
+    next.delete('noteId')
+    changeInternalNavigation(() => setParams(next, { replace: true }))
+  }, [canViewVersions, changeInternalNavigation, compatibleNoteId, params, setParams])
+
+  useEffect(() => {
+    if (!returnNoteId || params.has('note') || (canViewVersions && params.has('noteId'))) return
     const next = directoryParams()
     next.set('note', returnNoteId)
     changeInternalNavigation(() => setParams(next, { replace: true }))
-  }, [changeInternalNavigation, params, returnNoteId, setParams])
+  }, [canViewVersions, changeInternalNavigation, params, returnNoteId, setParams])
 
   const sessionIsActive = useCallback(() => {
     const session = sessionRef.current
