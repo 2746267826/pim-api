@@ -64,6 +64,12 @@ export type GlobalSearchResult = Omit<
    * base query replaces the page from the server and is never sent to the API.
    */
   clientPageRequestId?: string
+  /**
+   * Client-only: this appended page is the first in the window to reveal a
+   * complete revision. Earlier cached pages were fetched without one, so the
+   * window must reopen from page 1 instead of stitching onto the stale prefix.
+   */
+  firstRevisionOnAppend?: boolean
   /** Present when the page was produced from this device's offline note cache. */
   localCache?: {
     mode: 'offline'

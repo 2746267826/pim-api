@@ -752,12 +752,13 @@ export function GlobalSearchPage() {
     if (retryError && !visibleRetryError) setRetryError(null)
   }, [retryError, visibleRetryError])
   const activeRetryPages = useMemo(() => {
+    if (pages.some((loaded) => loaded.firstRevisionOnAppend)) return {}
     if (!latestResultRevision) return retryPages
     return Object.fromEntries(Object.entries(retryPages).filter(([, entry]) =>
       entry.revision === null
         ? entry.quotedRevision === latestResultRevision
         : entry.revision === latestResultRevision))
-  }, [latestResultRevision, retryPages])
+  }, [latestResultRevision, pages, retryPages])
   const merged = mergePages(pages, new Map(Object.entries(activeRetryPages)))
   const groups = merged.groups
   const failurePages = merged.failurePages
@@ -772,6 +773,42 @@ export function GlobalSearchPage() {
   const pagingHeld = pages.some((loaded) =>
       loaded.groups.some((group) => isExpiredGroupFailure(group.failure))) ||
     (!latestResultRevision && groups.some((group) => group.failure))
+
+  const appendFirstRevisionPage = pages.find((loaded) => loaded.firstRevisionOnAppend) ?? null
+  const reopeningRef = useRef(false)
+  const retryGenerationRef = retryGeneration
+  useEffect(() => {
+    if (!appendFirstRevisionPage || reopeningRef.current) return
+    const generation = retryGenerationRef.current
+    reopeningRef.current = true
+    snapshotReloadingRef.current = true
+    setSnapshotReloading(true)
+    retryAbort.current?.abort()
+    retryAbort.current = null
+    setRetryPages({})
+    setRetryError(null)
+    setRetryDomain(null)
+    setManualSnapshotConflict(null)
+    const queryKey = searchKeys.global(
+      identity.ownerId,
+      identity.serverBinding,
+      searchParams,
+      searchSource,
+    )
+    updateParams({ page: 1 })
+    void (async () => {
+      try {
+        await queryClient.cancelQueries({ queryKey, exact: true })
+        await queryClient.resetQueries({ queryKey, exact: true })
+      } finally {
+        if (generation === retryGenerationRef.current) {
+          reopeningRef.current = false
+          snapshotReloadingRef.current = false
+          setSnapshotReloading(false)
+        }
+      }
+    })()
+  }, [appendFirstRevisionPage, identity.ownerId, identity.serverBinding, queryClient, searchParams, searchSource])
 
   useEffect(() => {
     if (!query

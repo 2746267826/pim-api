@@ -132,9 +132,17 @@ export function useGlobalSearchWithSource(
       }
       try {
         const serverResult = await searchApi.query(request, { signal })
+        const merged = mergePendingDraftsIntoServerResult(identity, request, serverResult)
         return {
-          ...mergePendingDraftsIntoServerResult(identity, request, serverResult),
+          ...merged,
           clientPageRequestId,
+          // An appended page that first reveals a complete revision cannot be
+          // stitched onto an earlier revisionless prefix; mark it so the page
+          // can reopen a fresh window. First pages and pages that already
+          // quoted a revision are unaffected.
+          ...(pageParam.page > 1 && !pageParam.revision && merged.resultSetRevision
+            ? { firstRevisionOnAppend: true }
+            : {}),
         }
       } catch (error) {
         // A browser-level network failure means the server was never reached.
