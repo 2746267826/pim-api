@@ -3100,8 +3100,8 @@ describe('GlobalSearchPage', () => {
       ], 1, 2),
       totalCount: 40, resultSetRevision: revision,
     }
-    const continuation = deferred<ReturnType<typeof versionedSecond>>()
-    const reopened = deferred<ReturnType<typeof versionedFirst>>()
+    const continuation = deferred<typeof versionedSecond>()
+    const reopened = deferred<typeof versionedFirst>()
     searchApiMock.query
       .mockResolvedValueOnce(legacyFirst)
       .mockImplementationOnce(() => continuation.promise)
