@@ -962,11 +962,18 @@ export function GlobalSearchPage() {
       const mergedRetryGroups = (rebuildFromRevision || replacePageSlice)
         ? replaceRetryPageGroups(live.page?.groups ?? [], result.groups)
         : mergeRetryPageGroups(live.page?.groups ?? [], result.groups)
-      const overridePage = rebuildFromRevision && retryPage > 1 ? 1 : retryPage
       setRetryPages((current) => {
         const next = { ...current }
+        if (rebuildFromRevision && retryPage > 1) {
+          // The cache below is rewritten to a single rebuilt page 1; drop
+          // stale overrides for the discarded prefix so mergePages cannot
+          // resurrect the partial slice.
+          for (const key of Object.keys(next)) {
+            if (key.endsWith(`:${retryPage}`)) delete next[key]
+          }
+        }
         for (const mergedGroup of mergedRetryGroups) {
-          next[`${mergedGroup.domain}:${overridePage}`] = {
+          next[`${mergedGroup.domain}:${retryPage}`] = {
             group: mergedGroup,
             revision: expectedRevision,
             quotedRevision: retryRevision,
