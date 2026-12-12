@@ -6,10 +6,13 @@
  * - 启动恢复只走 /auth/me，不先登录或续期；
  * - 401 清当前 server 令牌并回登录页；
  * - 503 / 网络失败保留可重试 bootError，不误踢已登录用户；
- * - 两个标签分次写入 access/refresh 时合并成同一完整凭据对再确认；
+ * - access 过期而 refresh 仍有效时，续期临时失败必须保留两枚原凭据；
+ * - 续期 fetch 必须使用上层取消信号，上层取消后不能继续等待；
+ * - 两个标签分次写入 access/refresh 时，完整凭据对到齐后才确认身份；
  * - 切 server 立即遮住旧页、忽略迟到旧 /auth/me、清理旧身份查询缓存；
  * - A/B server 各自登录不同账号后只恢复各自身份；
- * - 登出只清当前绑定的令牌，保留 server、历史和草稿。
+ * - 登出只清当前绑定，另一 server 的独立会话仍可读回；
+ * - 无凭据冷启动直接进入登录页且不发起 /auth/me。
  *
  * 所有密码与令牌均在运行时生成，只存在于测试进程内存；fixture、断言、
  * console、report 和页面 DOM 均不写原值。
@@ -20,7 +23,7 @@ import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { clearTokens, resetRefreshState } from '@/api/client'
+import { apiGet, clearTokens, resetRefreshState } from '@/api/client'
 import { setApiBase } from '@/lib/apiBase'
 import { STORAGE_KEYS } from '@/lib/storage'
 import { AuthProvider, useAuth } from './auth-context'
@@ -28,8 +31,10 @@ import { LoginPage } from './pages/login-page'
 import { RequireAuth } from '@/app/guards'
 
 type AccountId = 'alpha' | 'beta'
+type ServerLabel = 'A' | 'B'
+type OriginLabel = ServerLabel | 'unknown' | 'absent'
 type MeBehavior = 'ok' | '401' | '503' | 'network' | 'hold'
-type RefreshBehavior = 'ok' | '401' | '503' | 'network'
+type RefreshBehavior = 'ok' | '401' | '503' | 'network' | 'hold'
 
 interface Account {
   id: AccountId
@@ -43,12 +48,25 @@ interface TokenPair {
   refreshToken: string
 }
 
+interface TokenOwner {
+  account: AccountId
+  server: ServerLabel
+}
+
 interface RequestCall {
-  server: string
+  server: ServerLabel
   method: string
   path: string
-  account: AccountId | 'anonymous' | 'unknown'
-  refreshAccount: AccountId | 'absent' | 'unknown'
+  accessPresent: boolean
+  accessServer: OriginLabel
+  accessAccount: AccountId | 'unknown' | 'absent'
+  refreshPresent: boolean
+  refreshServer: OriginLabel
+  refreshAccount: AccountId | 'unknown' | 'absent'
+  storedRefreshPresent: boolean
+  storedRefreshServer: OriginLabel
+  storedRefreshAccount: AccountId | 'unknown' | 'absent'
+  loginAccount: AccountId | 'absent'
   status: number
 }
 
@@ -73,6 +91,17 @@ function envelope<T>(data: T) {
   return { code: 0, message: 'ok', data, timestamp: '2026-12-13T00:00:00.000Z' }
 }
 
+function labelOf(server: string): ServerLabel {
+  return server === serverB ? 'B' : 'A'
+}
+
+function formatCall(call: RequestCall) {
+  return `${call.method} ${call.server}${call.path} access=${call.accessServer}/${call.accessAccount} ` +
+    `refresh=${call.refreshServer}/${call.refreshAccount} ` +
+    `storedRefresh=${call.storedRefreshServer}/${call.storedRefreshAccount} ` +
+    `login=${call.loginAccount} status=${call.status}`
+}
+
 class L09Fixture {
   readonly accounts: Record<AccountId, Account> = {
     alpha: {
@@ -91,9 +120,10 @@ class L09Fixture {
 
   readonly calls: RequestCall[] = []
   readonly secrets = new Set<string>()
+  readonly signals: { path: string; signal?: AbortSignal }[] = []
 
-  private readonly accessTokens = new Map<string, AccountId>()
-  private readonly refreshTokens = new Map<string, AccountId>()
+  private readonly accessTokens = new Map<string, TokenOwner>()
+  private readonly refreshTokens = new Map<string, TokenOwner>()
   private readonly meBehaviors = new Map<AccountId, MeBehavior[]>()
   private readonly refreshBehaviors = new Map<AccountId, RefreshBehavior[]>()
   private readonly holds: (() => void)[] = []
@@ -105,12 +135,12 @@ class L09Fixture {
     }
   }
 
-  issue(accountId: AccountId): TokenPair {
+  issue(accountId: AccountId, server: ServerLabel): TokenPair {
     const serial = ++this.serial
     const accessToken = runtimeValue(`l09-access-${accountId}-${serial}`)
     const refreshToken = runtimeValue(`l09-refresh-${accountId}-${serial}`)
-    this.accessTokens.set(accessToken, accountId)
-    this.refreshTokens.set(refreshToken, accountId)
+    this.accessTokens.set(accessToken, { account: accountId, server })
+    this.refreshTokens.set(refreshToken, { account: accountId, server })
     this.secrets.add(accessToken)
     this.secrets.add(refreshToken)
     return { accessToken, refreshToken }
@@ -131,6 +161,11 @@ class L09Fixture {
   releaseHolds() {
     const pending = this.holds.splice(0)
     for (const release of pending) release()
+  }
+
+  signalFor(path: string) {
+    const matches = this.signals.filter(entry => entry.path === path)
+    return matches.at(-1)?.signal
   }
 
   matchesStoredPair(pair: TokenPair) {
@@ -163,14 +198,30 @@ class L09Fixture {
 
   private async handle(url: URL, init?: RequestInit): Promise<Response> {
     const method = init?.method ?? 'GET'
-    const header = new Headers(init?.headers).get('authorization')
-    const accessToken = header?.startsWith('Bearer ') ? header.slice('Bearer '.length) : undefined
-    const accountId = accessToken ? this.accessTokens.get(accessToken) : undefined
-    const storedRefresh = localStorage.getItem(refreshKey)
-    const refreshAccount = storedRefresh
-      ? (this.refreshTokens.get(storedRefresh) ?? 'unknown')
-      : 'absent'
-    const account = accountId ?? (accessToken ? 'unknown' : 'anonymous')
+    const target = labelOf(url.origin)
+    const authorization = new Headers(init?.headers).get('authorization')
+    const accessToken = authorization?.startsWith('Bearer ')
+      ? authorization.slice('Bearer '.length)
+      : undefined
+    const accessOwner = accessToken ? this.accessTokens.get(accessToken) : undefined
+    const storedRefresh = localStorage.getItem(refreshKey) ?? undefined
+    const storedRefreshOwner = storedRefresh ? this.refreshTokens.get(storedRefresh) : undefined
+    const base: Omit<RequestCall, 'status'> = {
+      server: target,
+      method,
+      path: url.pathname,
+      accessPresent: Boolean(accessToken),
+      accessServer: accessToken ? (accessOwner?.server ?? 'unknown') : 'absent',
+      accessAccount: accessToken ? (accessOwner?.account ?? 'unknown') : 'absent',
+      refreshPresent: false,
+      refreshServer: 'absent',
+      refreshAccount: 'absent',
+      storedRefreshPresent: Boolean(storedRefresh),
+      storedRefreshServer: storedRefresh ? (storedRefreshOwner?.server ?? 'unknown') : 'absent',
+      storedRefreshAccount: storedRefresh ? (storedRefreshOwner?.account ?? 'unknown') : 'absent',
+      loginAccount: 'absent',
+    }
+    this.signals.push({ path: url.pathname, signal: init?.signal ?? undefined })
 
     if (url.pathname === '/api/v1/auth/login' && method === 'POST') {
       const body = JSON.parse(String(init?.body ?? '{}')) as {
@@ -180,11 +231,11 @@ class L09Fixture {
       const matched = Object.values(this.accounts).find(item =>
         item.username === body.username && item.password === body.password)
       if (!matched) {
-        this.record({ server: url.origin, method, path: url.pathname, account: 'anonymous', refreshAccount, status: 401 })
+        this.record({ ...base, status: 401 })
         return json(401, { code: 40101, message: '用户名或密码错误' })
       }
-      const pair = this.issue(matched.id)
-      this.record({ server: url.origin, method, path: url.pathname, account: matched.id, refreshAccount, status: 200 })
+      const pair = this.issue(matched.id, target)
+      this.record({ ...base, loginAccount: matched.id, status: 200 })
       return json(200, envelope({
         user: this.user(matched.id),
         accessToken: pair.accessToken,
@@ -194,94 +245,70 @@ class L09Fixture {
     }
 
     if (url.pathname === '/api/v1/auth/me' && method === 'GET') {
-      if (!accountId) {
-        this.record({ server: url.origin, method, path: url.pathname, account, refreshAccount, status: 401 })
+      if (!accessOwner) {
+        this.record({ ...base, status: 401 })
         return json(401, { code: 40100, message: 'unauthorized' })
       }
+      const accountId = accessOwner.account
       const behavior = this.next(this.meBehaviors, accountId)
       if (behavior === '401') {
-        this.record({ server: url.origin, method, path: url.pathname, account, refreshAccount, status: 401 })
+        this.record({ ...base, status: 401 })
         return json(401, { code: 40100, message: 'unauthorized' })
       }
       if (behavior === '503') {
-        this.record({ server: url.origin, method, path: url.pathname, account, refreshAccount, status: 503 })
+        this.record({ ...base, status: 503 })
         return json(503, { code: 50300, message: 'temporary unavailable' })
       }
       if (behavior === 'network') {
-        this.record({ server: url.origin, method, path: url.pathname, account, refreshAccount, status: 0 })
+        this.record({ ...base, status: 0 })
         throw new TypeError('synthetic network failure')
       }
       if (behavior === 'hold') {
         await new Promise<void>((resolve) => { this.holds.push(resolve) })
       }
-      this.record({ server: url.origin, method, path: url.pathname, account, refreshAccount, status: 200 })
+      this.record({ ...base, status: 200 })
       return json(200, envelope(this.user(accountId)))
     }
 
     if (url.pathname === '/api/v1/auth/refresh' && method === 'POST') {
       const body = JSON.parse(String(init?.body ?? '{}')) as { refreshToken?: string }
-      const refreshAccountId = body.refreshToken ? this.refreshTokens.get(body.refreshToken) : undefined
-      if (!refreshAccountId) {
-        this.record({
-          server: url.origin,
-          method,
-          path: url.pathname,
-          account: 'unknown',
-          refreshAccount,
-          status: 401,
-        })
+      const refreshToken = typeof body.refreshToken === 'string' ? body.refreshToken : undefined
+      const refreshOwner = refreshToken ? this.refreshTokens.get(refreshToken) : undefined
+      const refreshBase: Omit<RequestCall, 'status'> = {
+        ...base,
+        refreshPresent: Boolean(refreshToken),
+        refreshServer: refreshToken ? (refreshOwner?.server ?? 'unknown') : 'absent',
+        refreshAccount: refreshToken ? (refreshOwner?.account ?? 'unknown') : 'absent',
+      }
+      if (!refreshOwner) {
+        this.record({ ...refreshBase, status: 401 })
         return json(401, { code: 40100, message: 'unauthorized' })
       }
-      const behavior = this.next(this.refreshBehaviors, refreshAccountId)
+      const behavior = this.next(this.refreshBehaviors, refreshOwner.account)
       if (behavior === '401') {
-        this.record({
-          server: url.origin,
-          method,
-          path: url.pathname,
-          account: refreshAccountId,
-          refreshAccount,
-          status: 401,
-        })
+        this.record({ ...refreshBase, status: 401 })
         return json(401, { code: 40100, message: 'unauthorized' })
       }
       if (behavior === '503') {
-        this.record({
-          server: url.origin,
-          method,
-          path: url.pathname,
-          account: refreshAccountId,
-          refreshAccount,
-          status: 503,
-        })
+        this.record({ ...refreshBase, status: 503 })
         return json(503, { code: 50300, message: 'temporary unavailable' })
       }
       if (behavior === 'network') {
-        this.record({
-          server: url.origin,
-          method,
-          path: url.pathname,
-          account: refreshAccountId,
-          refreshAccount,
-          status: 0,
-        })
+        this.record({ ...refreshBase, status: 0 })
         throw new TypeError('synthetic network failure')
       }
-      const pair = this.issue(refreshAccountId)
-      this.record({
-        server: url.origin,
-        method,
-        path: url.pathname,
-        account: refreshAccountId,
-        refreshAccount,
-        status: 200,
-      })
+      if (behavior === 'hold') {
+        await new Promise<void>((resolve) => { this.holds.push(resolve) })
+      }
+      const pair = this.issue(refreshOwner.account, target)
+      this.record({ ...refreshBase, status: 200 })
       return json(200, envelope({
         accessToken: pair.accessToken,
         refreshToken: pair.refreshToken,
       }))
     }
 
-    this.record({ server: url.origin, method, path: url.pathname, account, refreshAccount, status: 404 })
+    this.record({ ...base, status: 404 })
     return json(404, { code: 40400, message: 'not found' })
   }
 }
@@ -298,7 +325,7 @@ function dispatchStorage(key: string, newValue: string | null, oldValue: string 
 }
 
 function seedSession(fixture: L09Fixture, server: string, accountId: AccountId) {
-  const pair = fixture.issue(accountId)
+  const pair = fixture.issue(accountId, labelOf(server))
   localStorage.setItem(baseKey, server)
   localStorage.setItem(accessKey, pair.accessToken)
   localStorage.setItem(refreshKey, pair.refreshToken)
@@ -353,6 +380,79 @@ function containsSecret(text: string, fixture: L09Fixture) {
   return false
 }
 
+function pageEvidence() {
+  const values = [document.body.innerHTML, document.body.innerText]
+  for (const input of document.querySelectorAll('input,textarea,select')) {
+    values.push(String((input as HTMLInputElement).value ?? ''))
+  }
+  const attributes = ['aria-label', 'title', 'placeholder', 'alt', 'data-testid', 'value']
+  for (const element of document.querySelectorAll(
+    '[aria-label],[title],[placeholder],[alt],[data-testid],[value]',
+  )) {
+    for (const attribute of attributes) {
+      const value = element.getAttribute(attribute)
+      if (value) values.push(value)
+    }
+  }
+  return values.join('\n')
+}
+
+function expectNoSecretsInDom(fixture: L09Fixture) {
+  expect(containsSecret(pageEvidence(), fixture)).toBe(false)
+}
+
+function assertNoCrossServerTokens(fixture: L09Fixture, target: ServerLabel) {
+  const failures: string[] = []
+  for (const call of fixture.calls.filter(item => item.server === target)) {
+    if (call.accessServer === 'unknown' || call.accessAccount === 'unknown' ||
+        call.refreshServer === 'unknown' || call.refreshAccount === 'unknown' ||
+        call.storedRefreshServer === 'unknown' || call.storedRefreshAccount === 'unknown') {
+      failures.push(`unknown origin: ${formatCall(call)}`)
+      continue
+    }
+    if (call.accessPresent && call.accessServer !== target) {
+      failures.push(`access from ${call.accessServer}: ${formatCall(call)}`)
+    }
+    if (call.refreshPresent && call.refreshServer !== target) {
+      failures.push(`refresh from ${call.refreshServer}: ${formatCall(call)}`)
+    }
+    if (call.storedRefreshPresent && call.storedRefreshServer !== target) {
+      failures.push(`stored refresh from ${call.storedRefreshServer}: ${formatCall(call)}`)
+    }
+  }
+  expect(failures).toEqual([])
+}
+
+function serialize(value: unknown, seen = new WeakSet<object>()): string {
+  if (typeof value === 'string') return value
+  if (value === null) return 'null'
+  if (typeof value !== 'object') return String(value)
+  if (seen.has(value)) return '[circular]'
+  seen.add(value)
+  if (Array.isArray(value)) return `[${value.map(item => serialize(item, seen)).join(',')}]`
+  if (value instanceof Error) return `${value.name}:${value.message}`
+  if (value instanceof Date) return value.toISOString()
+  if (value instanceof Map) {
+    const entries = [...value].map(([key, item]) =>
+      `${serialize(key, seen)}=>${serialize(item, seen)}`).join(',')
+    return `Map(${entries})`
+  }
+  if (value instanceof Set) return `Set(${[...value].map(item => serialize(item, seen)).join(',')})`
+  const entries = Object.entries(value as Record<string, unknown>)
+    .map(([key, item]) => `${key}:${serialize(item, seen)}`).join(',')
+  return `{${entries}}`
+}
+
+function trackUnauthorized() {
+  let count = 0
+  const listener = () => { count += 1 }
+  window.addEventListener('pim:unauthorized', listener)
+  return {
+    get count() { return count },
+    dispose: () => window.removeEventListener('pim:unauthorized', listener),
+  }
+}
+
 beforeAll(() => {
   const proto = HTMLDialogElement.prototype
   proto.showModal = function showModal() { this.open = true }
@@ -385,9 +485,18 @@ describe('L09 Web 会话与账号隔离', () => {
     expect(loginHeading()).toBeNull()
     const meCalls = fixture.calls.filter(call => call.path === '/api/v1/auth/me')
     expect(meCalls).toHaveLength(1)
-    expect(meCalls[0]).toMatchObject({ server: serverA, account: 'alpha', status: 200 })
+    expect(meCalls[0]).toMatchObject({
+      server: 'A',
+      accessServer: 'A',
+      accessAccount: 'alpha',
+      storedRefreshServer: 'A',
+      storedRefreshAccount: 'alpha',
+      status: 200,
+    })
     expect(fixture.calls.some(call =>
       call.path === '/api/v1/auth/login' || call.path === '/api/v1/auth/refresh')).toBe(false)
+    assertNoCrossServerTokens(fixture, 'A')
+    expectNoSecretsInDom(fixture)
   })
 
   it('L09_401_ClearsCurrentServerTokensAndEntersLogin', async () => {
@@ -406,7 +515,10 @@ describe('L09 Web 会话与账号隔离', () => {
     })
     expect(localStorage.getItem(baseKey)).toBe(serverA)
     expect(fixture.calls.some(call =>
-      call.path === '/api/v1/auth/refresh' && call.refreshAccount === 'alpha')).toBe(true)
+      call.path === '/api/v1/auth/refresh' && call.refreshServer === 'A' &&
+      call.refreshAccount === 'alpha' && call.status === 401)).toBe(true)
+    assertNoCrossServerTokens(fixture, 'A')
+    expectNoSecretsInDom(fixture)
   })
 
   it.each([
@@ -424,13 +536,129 @@ describe('L09 Web 会话与账号隔离', () => {
     expect(loginHeading()).toBeNull()
     expect(Boolean(localStorage.getItem(accessKey))).toBe(true)
     expect(Boolean(localStorage.getItem(refreshKey))).toBe(true)
+    expectNoSecretsInDom(fixture)
 
     await userEvent.click(screen.getByRole('button', { name: '重试' }))
     expect(await screen.findByText('L09 合成甲')).toBeTruthy()
     expect(fixture.calls.filter(call => call.path === '/api/v1/auth/me')).toHaveLength(2)
+    assertNoCrossServerTokens(fixture, 'A')
+    expectNoSecretsInDom(fixture)
   })
 
-  it('L09_SplitCredentialWrites_CoalesceIntoOneCompletePair', async () => {
+  it('L09_ExpiredAccess_Refresh503_PreservesPairAndRetryableBootError', async () => {
+    const fixture = new L09Fixture()
+    seedSession(fixture, serverA, 'alpha')
+    fixture.setMeBehavior('alpha', ['401', '401'])
+    fixture.setRefreshBehavior('alpha', ['503'])
+    vi.stubGlobal('fetch', fixture.fetch)
+    const unauthorized = trackUnauthorized()
+    try {
+      renderApp()
+      const outcome = await screen.findByText('会话恢复失败')
+        .then(() => 'retryable', () => 'not-retryable')
+      const snapshot = {
+        outcome,
+        accessRetained: Boolean(localStorage.getItem(accessKey)),
+        refreshRetained: Boolean(localStorage.getItem(refreshKey)),
+        unauthorizedCount: unauthorized.count,
+        loginVisible: Boolean(loginHeading()),
+        calls: fixture.calls.map(formatCall),
+      }
+      expect(snapshot).toMatchObject({
+        outcome: 'retryable',
+        accessRetained: true,
+        refreshRetained: true,
+        unauthorizedCount: 0,
+        loginVisible: false,
+      })
+      await userEvent.click(screen.getByRole('button', { name: '重试' }))
+      expect(await screen.findByText('L09 合成甲')).toBeTruthy()
+      assertNoCrossServerTokens(fixture, 'A')
+      expectNoSecretsInDom(fixture)
+    } finally {
+      unauthorized.dispose()
+    }
+  })
+
+  it('L09_ExpiredAccess_RefreshNetworkFailure_PreservesPairAndRetryableBootError', async () => {
+    const fixture = new L09Fixture()
+    seedSession(fixture, serverA, 'alpha')
+    fixture.setMeBehavior('alpha', ['401', '401'])
+    fixture.setRefreshBehavior('alpha', ['network'])
+    vi.stubGlobal('fetch', fixture.fetch)
+    const unauthorized = trackUnauthorized()
+    try {
+      renderApp()
+      const outcome = await screen.findByText('会话恢复失败')
+        .then(() => 'retryable', () => 'not-retryable')
+      const snapshot = {
+        outcome,
+        accessRetained: Boolean(localStorage.getItem(accessKey)),
+        refreshRetained: Boolean(localStorage.getItem(refreshKey)),
+        unauthorizedCount: unauthorized.count,
+        loginVisible: Boolean(loginHeading()),
+        calls: fixture.calls.map(formatCall),
+      }
+      expect(snapshot).toMatchObject({
+        outcome: 'retryable',
+        accessRetained: true,
+        refreshRetained: true,
+        unauthorizedCount: 0,
+        loginVisible: false,
+      })
+      await userEvent.click(screen.getByRole('button', { name: '重试' }))
+      expect(await screen.findByText('L09 合成甲')).toBeTruthy()
+      assertNoCrossServerTokens(fixture, 'A')
+      expectNoSecretsInDom(fixture)
+    } finally {
+      unauthorized.dispose()
+    }
+  })
+
+  it('L09_ExpiredAccess_RefreshTimeout_UsesCallerAbortSignal', async () => {
+    const fixture = new L09Fixture()
+    seedSession(fixture, serverA, 'alpha')
+    fixture.setMeBehavior('alpha', ['401'])
+    fixture.setRefreshBehavior('alpha', ['hold'])
+    vi.stubGlobal('fetch', fixture.fetch)
+    const controller = new AbortController()
+    const request = apiGet('/api/v1/auth/me', { signal: controller.signal })
+    const settled = request.then(
+      () => 'fulfilled',
+      (error: unknown) => `rejected:${error instanceof Error ? error.name : 'Error'}`,
+    )
+    try {
+      await waitFor(() => expect(fixture.pendingHolds()).toBe(1))
+      const meSignal = fixture.signalFor('/api/v1/auth/me')
+      const refreshSignal = fixture.signalFor('/api/v1/auth/refresh')
+      const snapshot = {
+        sameSignal: meSignal === refreshSignal,
+        refreshSignalPresent: Boolean(refreshSignal),
+        refreshAbortedBefore: refreshSignal?.aborted ?? null,
+      }
+      controller.abort()
+      const outcome = await Promise.race([
+        settled,
+        new Promise<string>((resolve) => setTimeout(() => resolve('pending'), 150)),
+      ])
+      expect({
+        ...snapshot,
+        outcome,
+        meAborted: meSignal?.aborted ?? null,
+        refreshAborted: refreshSignal?.aborted ?? null,
+      }).toMatchObject({
+        sameSignal: true,
+        refreshSignalPresent: true,
+        outcome: 'rejected:AbortError',
+        refreshAborted: true,
+      })
+    } finally {
+      fixture.releaseHolds()
+      await settled.catch(() => undefined)
+    }
+  })
+
+  it('L09_SplitCredentialWrites_LatchPastCoalescingWindow_NoEarlyConfirmation', async () => {
     const fixture = new L09Fixture()
     const first = seedSession(fixture, serverA, 'alpha')
     vi.stubGlobal('fetch', fixture.fetch)
@@ -438,26 +666,54 @@ describe('L09 Web 会话与账号隔离', () => {
     renderApp()
     expect(await screen.findByText('L09 合成甲')).toBeTruthy()
 
-    const second = fixture.issue('beta')
-    const before = fixture.calls.length
-    await act(async () => {
-      const refreshWritten = new Promise<void>((resolve) => {
-        setTimeout(() => {
-          localStorage.setItem(refreshKey, second.refreshToken)
-          dispatchStorage(refreshKey, second.refreshToken, first.refreshToken)
-          resolve()
-        }, 5)
-      })
+    const second = fixture.issue('beta', 'A')
+    const marker = fixture.calls.length
+    let refreshWritten = false
+    const writeRefresh = () => {
+      if (refreshWritten) return
+      refreshWritten = true
+      localStorage.setItem(refreshKey, second.refreshToken)
+      dispatchStorage(refreshKey, second.refreshToken, first.refreshToken)
+    }
+    try {
       localStorage.setItem(accessKey, second.accessToken)
       dispatchStorage(accessKey, second.accessToken, first.accessToken)
-      await refreshWritten
-    })
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      })
+      const early = fixture.calls.slice(marker).filter(call => call.path === '/api/v1/auth/me')
+      expect({
+        earlyMeCount: early.length,
+        calls: fixture.calls.slice(marker).map(formatCall),
+      }).toMatchObject({ earlyMeCount: 0 })
 
-    expect(await screen.findByText('L09 合成乙')).toBeTruthy()
-    const meCalls = fixture.calls.slice(before).filter(call => call.path === '/api/v1/auth/me')
-    expect(meCalls).toHaveLength(1)
-    expect(meCalls[0]).toMatchObject({ account: 'beta', refreshAccount: 'beta', status: 200 })
-    expect(fixture.matchesStoredPair(second)).toBe(true)
+      await act(async () => {
+        writeRefresh()
+        await Promise.resolve()
+      })
+      expect(await screen.findByText('L09 合成乙')).toBeTruthy()
+      const betaMe = fixture.calls.slice(marker).filter(call =>
+        call.path === '/api/v1/auth/me' && call.accessAccount === 'beta')
+      expect(betaMe).toHaveLength(1)
+      expect(betaMe[0]).toMatchObject({
+        accessServer: 'A',
+        accessAccount: 'beta',
+        storedRefreshServer: 'A',
+        storedRefreshAccount: 'beta',
+        status: 200,
+      })
+      expect(fixture.matchesStoredPair(second)).toBe(true)
+      assertNoCrossServerTokens(fixture, 'A')
+      expectNoSecretsInDom(fixture)
+    } finally {
+      if (!refreshWritten) {
+        await act(async () => {
+          writeRefresh()
+          await Promise.resolve()
+        })
+        await screen.findByText('L09 合成乙').catch(() => undefined)
+      }
+    }
   })
 
   it('L09_ServerSwitch_MasksOldPageDropsLateMeAndClearsOldCache', async () => {
@@ -468,7 +724,7 @@ describe('L09 Web 会话与账号隔离', () => {
     expect(await screen.findByText('L09 合成甲')).toBeTruthy()
     client.setQueryData(['l09-old-account'], { owner: 'alpha' })
 
-    const rotated = fixture.issue('alpha')
+    const rotated = fixture.issue('alpha', 'A')
     fixture.setMeBehavior('alpha', ['hold'])
     await act(async () => {
       localStorage.setItem(accessKey, rotated.accessToken)
@@ -479,6 +735,7 @@ describe('L09 Web 会话与账号隔离', () => {
     await waitFor(() => expect(fixture.pendingHolds()).toBe(1))
 
     expect(screen.getByTestId('identity').closest('[aria-hidden="true"]')).not.toBeNull()
+    expectNoSecretsInDom(fixture)
 
     await act(async () => {
       setApiBase(serverB)
@@ -489,19 +746,17 @@ describe('L09 Web 会话与账号隔离', () => {
     expect(screen.queryByTestId('identity')).toBeNull()
     await act(async () => {
       fixture.releaseHolds()
-      await new Promise(resolve => setTimeout(resolve, 0))
+      await new Promise((resolve) => setTimeout(resolve, 0))
     })
     expect(screen.queryByText('L09 合成甲')).toBeNull()
     expect(loginHeading()).not.toBeNull()
-    expect(fixture.calls.filter(call => call.server === serverB)).toHaveLength(0)
+    expect(fixture.calls.filter(call => call.server === 'B')).toHaveLength(0)
 
     await signIn(fixture.accounts.beta)
     expect(await screen.findByText('L09 合成乙')).toBeTruthy()
     expect(client.getQueryCache().getAll()).toHaveLength(0)
-    expect(fixture.calls.some(call =>
-      call.server === serverB && call.account === 'unknown')).toBe(false)
-    expect(fixture.calls.some(call =>
-      call.server === serverB && call.account === 'alpha')).toBe(false)
+    assertNoCrossServerTokens(fixture, 'B')
+    expectNoSecretsInDom(fixture)
   })
 
   it('L09_ABServers_RestoreOnlyTheirOwnIdentity', async () => {
@@ -520,6 +775,8 @@ describe('L09 Web 会话与账号隔离', () => {
     await signIn(fixture.accounts.beta)
     expect(await screen.findByText('L09 合成乙')).toBeTruthy()
     expect(screen.queryByText('L09 合成甲')).toBeNull()
+    assertNoCrossServerTokens(fixture, 'B')
+    expectNoSecretsInDom(fixture)
 
     await act(async () => {
       setApiBase(serverA)
@@ -529,11 +786,12 @@ describe('L09 Web 会话与账号隔离', () => {
     await signIn(fixture.accounts.alpha)
     expect(await screen.findByText('L09 合成甲')).toBeTruthy()
     expect(screen.queryByText('L09 合成乙')).toBeNull()
-
-    expect(fixture.calls.some(call =>
-      call.server === serverB && call.account === 'alpha')).toBe(false)
-    expect(fixture.calls.some(call =>
-      call.server === serverA && call.account === 'beta')).toBe(false)
+    assertNoCrossServerTokens(fixture, 'A')
+    expect(fixture.calls.filter(call =>
+      call.path === '/api/v1/auth/login' && call.loginAccount === 'beta' && call.server === 'B')).toHaveLength(1)
+    expect(fixture.calls.filter(call =>
+      call.path === '/api/v1/auth/login' && call.loginAccount === 'alpha' && call.server === 'A')).toHaveLength(1)
+    expectNoSecretsInDom(fixture)
   })
 
   it('L09_Logout_ClearsOnlyCurrentBinding', async () => {
@@ -555,6 +813,44 @@ describe('L09 Web 会话与账号隔离', () => {
     expect(localStorage.getItem(STORAGE_KEYS.apiBaseHistory)).toBe(JSON.stringify([serverA, serverB]))
     expect(localStorage.getItem(draftKey)).toBe('other-server-draft')
     expect(fixture.calls.some(call => call.path === '/api/v1/auth/logout')).toBe(false)
+    expectNoSecretsInDom(fixture)
+  })
+
+  it('L09_Logout_PreservesOtherServerSessionAndRestoresIt', async () => {
+    const fixture = new L09Fixture()
+    seedSession(fixture, serverA, 'alpha')
+    const betaPair = fixture.issue('beta', 'B')
+    vi.stubGlobal('fetch', fixture.fetch)
+
+    renderApp()
+    expect(await screen.findByText('L09 合成甲')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: 'probe-logout' }))
+    await screen.findByRole('heading', { name: '登录 PIM' })
+    expect(localStorage.getItem(accessKey)).toBeNull()
+    expect(localStorage.getItem(refreshKey)).toBeNull()
+
+    cleanup()
+    localStorage.setItem(baseKey, serverB)
+    localStorage.setItem(accessKey, betaPair.accessToken)
+    localStorage.setItem(refreshKey, betaPair.refreshToken)
+    renderApp()
+    expect(await screen.findByText('L09 合成乙')).toBeTruthy()
+    expect(screen.queryByText('L09 合成甲')).toBeNull()
+    assertNoCrossServerTokens(fixture, 'B')
+    expectNoSecretsInDom(fixture)
+  })
+
+  it('L09_ColdStart_NoCredentialsShowsLoginWithoutMe', async () => {
+    const fixture = new L09Fixture()
+    localStorage.setItem(baseKey, serverA)
+    vi.stubGlobal('fetch', fixture.fetch)
+
+    renderApp()
+
+    await screen.findByRole('heading', { name: '登录 PIM' })
+    expect(screen.queryByText('会话恢复失败')).toBeNull()
+    expect(fixture.calls.filter(call => call.path === '/api/v1/auth/me')).toHaveLength(0)
+    expectNoSecretsInDom(fixture)
   })
 
   it('L09_Redaction_NoSyntheticSecretInConsoleDomOrDiagnostics', async () => {
@@ -565,26 +861,29 @@ describe('L09 Web 会话与账号隔离', () => {
     const methods = ['log', 'info', 'warn', 'error', 'debug'] as const
     const spies = methods.map(method =>
       vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
-        consoleLines.push(args.map(value =>
-          typeof value === 'string' ? value : String(value)).join(' '))
+        consoleLines.push(args.map(value => serialize(value)).join(' '))
       }))
 
     renderApp()
     expect(await screen.findByText('L09 合成甲')).toBeTruthy()
+    expectNoSecretsInDom(fixture)
     await act(async () => {
       setApiBase(serverB)
       clearTokens()
     })
     await screen.findByRole('heading', { name: '登录 PIM' })
+    expectNoSecretsInDom(fixture)
     await signIn(fixture.accounts.beta)
     expect(await screen.findByText('L09 合成乙')).toBeTruthy()
+    expectNoSecretsInDom(fixture)
     await userEvent.click(screen.getByRole('button', { name: 'probe-logout' }))
     await screen.findByRole('heading', { name: '登录 PIM' })
+    expectNoSecretsInDom(fixture)
 
     for (const spy of spies) spy.mockRestore()
     const diagnostic = localStorage.getItem(STORAGE_KEYS.clientDiagnosticLog) ?? ''
     expect(containsSecret(consoleLines.join('\n'), fixture)).toBe(false)
-    expect(containsSecret(document.body.innerHTML, fixture)).toBe(false)
+    expect(containsSecret(pageEvidence(), fixture)).toBe(false)
     expect(containsSecret(diagnostic, fixture)).toBe(false)
   })
 })

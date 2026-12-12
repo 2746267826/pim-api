@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { chromium, type Browser, type Page } from 'playwright'
+import { chromium, type Browser, type ConsoleMessage, type Page } from 'playwright'
 import { preview, type PreviewServer } from 'vite'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { STORAGE_KEYS } from '@/lib/storage'
@@ -22,6 +22,8 @@ import { STORAGE_KEYS } from '@/lib/storage'
 import { startL09AuthServers } from '../../../../scripts/qa/qa-l09-auth-session.mjs'
 
 type AccountId = 'alpha' | 'beta'
+type ServerLabel = 'A' | 'B'
+type OriginLabel = ServerLabel | 'unknown' | 'absent'
 
 interface TokenPair {
   accessToken: string
@@ -37,11 +39,16 @@ interface SyntheticAccount {
 }
 
 interface RequestRecord {
-  server: string
+  server: ServerLabel
   method: string
   path: string
-  account: string
+  accessPresent: boolean
+  accessServer: OriginLabel
+  accessAccount: string
+  refreshPresent: boolean
+  refreshServer: OriginLabel
   refreshAccount: string
+  loginAccount: string
   status: number
 }
 
@@ -57,8 +64,8 @@ interface SyntheticServer {
 interface L09Harness {
   serverA: SyntheticServer
   serverB: SyntheticServer
-  account: (server: 'A' | 'B', accountId: AccountId) => SyntheticAccount
-  issue: (server: 'A' | 'B', accountId: AccountId) => TokenPair
+  account: (server: ServerLabel, accountId: AccountId) => SyntheticAccount
+  issue: (server: ServerLabel, accountId: AccountId) => TokenPair
   secrets: () => Set<string>
   close: () => Promise<void>
 }
@@ -75,6 +82,7 @@ let browser: Browser | undefined
 let harness: L09Harness | undefined
 let origin = ''
 let consoleLines: string[] = []
+let consoleQueue: Promise<void>[] = []
 
 function loginHeading(page: Page) {
   return page.getByRole('heading', { name: '登录 PIM', exact: true })
@@ -83,7 +91,7 @@ function loginHeading(page: Page) {
 function containsSecret(text: string) {
   if (!harness) return false
   for (const secret of harness.secrets()) {
-    if (text.includes(secret)) return true
+    if (secret && text.includes(secret)) return true
   }
   return false
 }
@@ -92,7 +100,37 @@ function expectNoSecrets(text: string) {
   expect(containsSecret(text)).toBe(false)
 }
 
-async function newContext(seed?: { base: string; pair: TokenPair }) {
+async function captureConsole(message: ConsoleMessage) {
+  const parts = [message.text()]
+  for (const arg of message.args()) {
+    try {
+      parts.push(await arg.evaluate((value) => {
+        try {
+          return JSON.stringify(value)
+        } catch {
+          return String(value)
+        }
+      }))
+    } catch {
+      parts.push('[unserializable]')
+    }
+  }
+  consoleLines.push(parts.join(' '))
+}
+
+async function flushConsole() {
+  await Promise.allSettled(consoleQueue.splice(0))
+}
+
+async function expectConsoleSafe() {
+  await flushConsole()
+  expectNoSecrets(consoleLines.join('\n'))
+}
+
+async function newContext(
+  seed?: { base: string; pair: TokenPair },
+  options: { baseOnly?: boolean } = {},
+) {
   if (!browser) throw new Error('browser is not ready')
   const context = await browser.newContext({
     baseURL: origin,
@@ -101,8 +139,10 @@ async function newContext(seed?: { base: string; pair: TokenPair }) {
     reducedMotion: 'reduce',
   })
   context.on('page', (page) => {
-    page.on('console', (message) => { consoleLines.push(message.text()) })
-    page.on('pageerror', (error) => { consoleLines.push(error.message) })
+    page.on('console', (message) => {
+      consoleQueue.push(captureConsole(message))
+    })
+    page.on('pageerror', (error) => { consoleLines.push(`pageerror ${error.message}`) })
   })
   if (seed) {
     await context.addInitScript((data) => {
@@ -118,6 +158,10 @@ async function newContext(seed?: { base: string; pair: TokenPair }) {
       access: seed.pair.accessToken,
       refresh: seed.pair.refreshToken,
     })
+  } else if (options.baseOnly) {
+    await context.addInitScript((data) => {
+      localStorage.setItem(data.baseKey, data.base)
+    }, { baseKey, base: options.baseOnly ? harness!.serverA.origin : '' })
   }
   return context
 }
@@ -141,10 +185,39 @@ async function switchServer(page: Page, serverOrigin: string) {
   await loginHeading(page).waitFor({ timeout: 20_000 })
 }
 
+async function waitUntil(predicate: () => boolean, timeout = 20_000, interval = 25) {
+  const deadline = Date.now() + timeout
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise((resolve) => setTimeout(resolve, interval))
+  }
+  throw new Error('waitUntil timeout')
+}
+
+async function pageEvidence(page: Page) {
+  return page.evaluate(() => {
+    const values = [document.body?.innerText ?? '']
+    for (const input of document.querySelectorAll('input,textarea,select')) {
+      values.push(String((input as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement).value ?? ''))
+    }
+    const attributes = ['aria-label', 'title', 'placeholder', 'alt', 'data-testid', 'value']
+    for (const element of document.querySelectorAll(
+      '[aria-label],[title],[placeholder],[alt],[data-testid],[value]',
+    )) {
+      for (const attribute of attributes) {
+        const value = element.getAttribute(attribute)
+        if (value) values.push(value)
+      }
+    }
+    return values.join('\n')
+  })
+}
+
 async function screenshot(page: Page, name: string) {
   if (!screenshotDir) throw new Error('screenshot directory is not ready')
-  const text = await page.locator('body').innerText()
-  expectNoSecrets(text)
+  await expectConsoleSafe()
+  const evidence = await pageEvidence(page)
+  expectNoSecrets(evidence)
   await page.screenshot({
     path: join(screenshotDir, `${name}.png`),
     animations: 'disabled',
@@ -156,16 +229,35 @@ function resetRequests() {
   harness.serverA.requests.length = 0
   harness.serverB.requests.length = 0
   consoleLines = []
+  consoleQueue = []
 }
 
-function requests(serverLabel: 'A' | 'B') {
+function requests(serverLabel: ServerLabel) {
   if (!harness) throw new Error('fixture is not ready')
   return serverLabel === 'A' ? harness.serverA.requests : harness.serverB.requests
 }
 
-async function seedPair(accountId: AccountId) {
+function issue(serverLabel: ServerLabel, accountId: AccountId) {
   if (!harness) throw new Error('fixture is not ready')
-  return harness.issue('A', accountId)
+  return harness.issue(serverLabel, accountId)
+}
+
+function assertNoCrossServerTokens(serverLabel: ServerLabel) {
+  const failures = requests(serverLabel).flatMap((request) => {
+    const problems: string[] = []
+    if (request.accessServer === 'unknown' || request.accessAccount === 'unknown' ||
+        request.refreshServer === 'unknown' || request.refreshAccount === 'unknown') {
+      problems.push(`unknown origin ${request.method} ${request.path}`)
+    }
+    if (request.accessPresent && request.accessServer !== serverLabel) {
+      problems.push(`access ${request.accessServer} on ${serverLabel}${request.path}`)
+    }
+    if (request.refreshPresent && request.refreshServer !== serverLabel) {
+      problems.push(`refresh ${request.refreshServer} on ${serverLabel}${request.path}`)
+    }
+    return problems
+  })
+  expect(failures).toEqual([])
 }
 
 describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 Chromium', () => {
@@ -193,6 +285,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
   }, 180_000)
 
   afterAll(async () => {
+    await flushConsole()
     await browser?.close()
     await server?.close()
     await harness?.close()
@@ -202,7 +295,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
   it('L09_BROWSER_ValidSession_OnlyMeRestoresPage', async () => {
     resetRequests()
     if (!harness) throw new Error('fixture is not ready')
-    const pair = await seedPair('alpha')
+    const pair = issue('A', 'alpha')
     const context = await newContext({ base: harness.serverA.origin, pair })
     const page = await context.newPage()
     try {
@@ -210,13 +303,14 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
       await waitForIdentity(page, harness.account('A', 'alpha').displayName)
       expect(await loginHeading(page).count()).toBe(0)
       const me = requests('A').filter((request) =>
-        request.path === '/api/v1/auth/me' && request.account === 'alpha' && request.status === 200)
+        request.path === '/api/v1/auth/me' && request.accessServer === 'A' &&
+        request.accessAccount === 'alpha' && request.status === 200)
       expect(me).toHaveLength(1)
       expect(requests('A').some((request) => request.path === '/api/v1/auth/login')).toBe(false)
       expect(requests('A').some((request) => request.path === '/api/v1/auth/refresh')).toBe(false)
       expect(await page.evaluate(() => Boolean(localStorage.getItem('pim.accessToken')))).toBe(true)
+      assertNoCrossServerTokens('A')
       await screenshot(page, 'valid-session')
-      expectNoSecrets(consoleLines.join('\n'))
     } finally {
       await context.close()
     }
@@ -225,7 +319,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
   it('L09_BROWSER_401_ClearsCurrentServerTokens', async () => {
     resetRequests()
     if (!harness) throw new Error('fixture is not ready')
-    const pair = await seedPair('alpha')
+    const pair = issue('A', 'alpha')
     harness.serverA.revoke(pair)
     const context = await newContext({ base: harness.serverA.origin, pair })
     const page = await context.newPage()
@@ -239,9 +333,10 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
       }))
       expect(session).toEqual({ access: null, refresh: null, base: harness.serverA.origin })
       expect(requests('A').some((request) =>
-        request.path === '/api/v1/auth/refresh' && request.status === 401)).toBe(true)
+        request.path === '/api/v1/auth/refresh' && request.refreshServer === 'A' &&
+        request.refreshAccount === 'alpha' && request.status === 401)).toBe(true)
+      assertNoCrossServerTokens('A')
       await screenshot(page, 'login-401')
-      expectNoSecrets(consoleLines.join('\n'))
     } finally {
       await context.close()
     }
@@ -250,7 +345,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
   it('L09_BROWSER_503_KeepsRetryableBootError', async () => {
     resetRequests()
     if (!harness) throw new Error('fixture is not ready')
-    const pair = await seedPair('alpha')
+    const pair = issue('A', 'alpha')
     harness.serverA.setMeBehavior('alpha', ['503'])
     const context = await newContext({ base: harness.serverA.origin, pair })
     const page = await context.newPage()
@@ -259,12 +354,14 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
       await page.getByText('会话恢复失败', { exact: true }).waitFor({ timeout: 20_000 })
       expect(await loginHeading(page).count()).toBe(0)
       expect(await page.evaluate(() => Boolean(localStorage.getItem('pim.refreshToken')))).toBe(true)
+      expect(requests('A').filter((request) =>
+        request.path === '/api/v1/auth/me' && request.status === 503)).toHaveLength(1)
       await page.getByRole('button', { name: '重试', exact: true }).click()
       await waitForIdentity(page, harness.account('A', 'alpha').displayName)
       expect(requests('A').filter((request) =>
         request.path === '/api/v1/auth/me' && request.status === 200)).toHaveLength(1)
+      assertNoCrossServerTokens('A')
       await screenshot(page, '503-retry')
-      expectNoSecrets(consoleLines.join('\n'))
     } finally {
       harness.serverA.setMeBehavior('alpha', [])
       await context.close()
@@ -274,57 +371,57 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
   it('L09_BROWSER_NetworkFailure_KeepsRetryableBootError', async () => {
     resetRequests()
     if (!harness) throw new Error('fixture is not ready')
-    const pair = await seedPair('alpha')
+    const pair = issue('A', 'alpha')
     harness.serverA.setMeBehavior('alpha', Array.from({ length: 8 }, () => 'network'))
     const context = await newContext({ base: harness.serverA.origin, pair })
     const page = await context.newPage()
     try {
       await page.goto('/settings')
       await page.getByText('会话恢复失败', { exact: true }).waitFor({ timeout: 20_000 })
+      expect(await loginHeading(page).count()).toBe(0)
       expect(requests('A').some((request) =>
         request.path === '/api/v1/auth/me' && request.status === 0)).toBe(true)
       harness.serverA.setMeBehavior('alpha', [])
       expect(await page.evaluate(() => Boolean(localStorage.getItem('pim.accessToken')))).toBe(true)
       await page.getByRole('button', { name: '重试', exact: true }).click()
       await waitForIdentity(page, harness.account('A', 'alpha').displayName)
+      assertNoCrossServerTokens('A')
       await screenshot(page, 'network-retry')
-      expectNoSecrets(consoleLines.join('\n'))
     } finally {
       harness.serverA.setMeBehavior('alpha', [])
       await context.close()
     }
   }, 20_000)
 
-  it('L09_BROWSER_SplitCredentialWrites_CoalesceIntoOnePair', async () => {
+  it('L09_BROWSER_SplitCredentialWrites_LatchPastCoalescingWindow', async () => {
     resetRequests()
     if (!harness) throw new Error('fixture is not ready')
-    const first = await seedPair('alpha')
+    const first = issue('A', 'alpha')
     const context = await newContext({ base: harness.serverA.origin, pair: first })
     const retained = await context.newPage()
     const peer = await context.newPage()
+    let released = false
+    let second: TokenPair | null = null
     try {
       await retained.goto('/settings')
       await waitForIdentity(retained, harness.account('A', 'alpha').displayName)
       await peer.goto('/settings')
       await waitForIdentity(peer, harness.account('A', 'alpha').displayName)
-      const second = harness.issue('A', 'beta')
+      second = issue('A', 'beta')
       await peer.evaluate((data) => {
         localStorage.setItem(data.accessKey, data.access)
-        return new Promise<void>((resolveWrite) => {
-          setTimeout(() => {
-            localStorage.setItem(data.refreshKey, data.refresh)
-            resolveWrite()
-          }, 5)
-        })
-      }, {
-        accessKey,
-        refreshKey,
-        access: second.accessToken,
-        refresh: second.refreshToken,
-      })
+      }, { accessKey, access: second.accessToken })
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      expect(requests('A').filter((request) =>
+        request.path === '/api/v1/auth/me' && request.accessAccount === 'beta')).toHaveLength(0)
+      await peer.evaluate((data) => {
+        localStorage.setItem(data.refreshKey, data.refresh)
+      }, { refreshKey, refresh: second.refreshToken })
+      released = true
       await waitForIdentity(retained, harness.account('A', 'beta').displayName)
       const me = requests('A').filter((request) =>
-        request.path === '/api/v1/auth/me' && request.account === 'beta' && request.status === 200)
+        request.path === '/api/v1/auth/me' && request.accessServer === 'A' &&
+        request.accessAccount === 'beta' && request.status === 200)
       expect(me).toHaveLength(1)
       expect(await retained.evaluate((data) =>
         localStorage.getItem(data.accessKey) === data.access &&
@@ -335,9 +432,14 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
         access: second.accessToken,
         refresh: second.refreshToken,
       })).toBe(true)
+      assertNoCrossServerTokens('A')
       await screenshot(retained, 'split-writes')
-      expectNoSecrets(consoleLines.join('\n'))
     } finally {
+      if (!released) {
+        await peer.evaluate((data) => {
+          localStorage.setItem(data.refreshKey, data.refresh)
+        }, { refreshKey, refresh: second?.refreshToken ?? '' }).catch(() => undefined)
+      }
       await context.close()
     }
   })
@@ -345,7 +447,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
   it('L09_BROWSER_ServerSwitch_MasksOldPageDropsLateMeAndDoesNotLeakToken', async () => {
     resetRequests()
     if (!harness) throw new Error('fixture is not ready')
-    const first = await seedPair('alpha')
+    const first = issue('A', 'alpha')
     const context = await newContext({ base: harness.serverA.origin, pair: first })
     const retained = await context.newPage()
     const peer = await context.newPage()
@@ -355,7 +457,7 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
       await peer.goto('/settings')
       await waitForIdentity(peer, harness.account('A', 'alpha').displayName)
 
-      const rotated = harness.issue('A', 'alpha')
+      const rotated = issue('A', 'alpha')
       harness.serverA.setMeBehavior('alpha', ['hold'])
       await peer.evaluate((data) => {
         localStorage.setItem(data.accessKey, data.access)
@@ -366,8 +468,13 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
         access: rotated.accessToken,
         refresh: rotated.refreshToken,
       })
-      await retained.getByRole('dialog', { name: '正在确认登录身份', exact: true }).waitFor({ timeout: 20_000 })
+      await waitUntil(() => harness!.serverA.pendingHolds() >= 1)
+      await retained.getByRole('dialog', { name: '正在确认登录身份', exact: true })
+        .waitFor({ timeout: 20_000 })
 
+      const beforeLate = requests('A').filter((request) =>
+        request.path === '/api/v1/auth/me' && request.accessAccount === 'alpha' &&
+        request.status === 200).length
       await peer.goto('/settings/server')
       const address = peer.getByLabel('API 地址', { exact: true })
       await address.fill(harness.serverB.origin)
@@ -376,29 +483,31 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
       expect(await retained.getByRole('dialog', { name: '正在确认登录身份', exact: true }).count()).toBe(0)
 
       harness.serverA.releaseHolds()
-      await retained.waitForTimeout(300)
+      await waitUntil(() => requests('A').filter((request) =>
+        request.path === '/api/v1/auth/me' && request.accessAccount === 'alpha' &&
+        request.status === 200).length > beforeLate)
       expect(await retained.getByText(harness.account('A', 'alpha').displayName, { exact: true }).count()).toBe(0)
-      expect(requests('B').some((request) =>
-        request.account === 'unknown' || request.account === 'alpha')).toBe(false)
+      assertNoCrossServerTokens('B')
 
       await signIn(retained, harness.account('B', 'beta'))
       await waitForIdentity(retained, harness.account('B', 'beta').displayName)
       expect(requests('B').filter((request) =>
-        request.path === '/api/v1/auth/me' && request.account === 'beta' && request.status === 200)).toHaveLength(1)
+        request.path === '/api/v1/auth/me' && request.accessAccount === 'beta' &&
+        request.status === 200)).toHaveLength(1)
       expect(await retained.evaluate(() => localStorage.getItem('pim.apiBase'))).toBe(harness.serverB.origin)
+      assertNoCrossServerTokens('B')
       await screenshot(retained, 'server-switch-b')
-      expectNoSecrets(consoleLines.join('\n'))
     } finally {
       harness.serverA.setMeBehavior('alpha', [])
       harness.serverA.releaseHolds()
       await context.close()
     }
-  })
+  }, 30_000)
 
   it('L09_BROWSER_ABServers_RestoreOwnIdentity', async () => {
     resetRequests()
     if (!harness) throw new Error('fixture is not ready')
-    const first = await seedPair('alpha')
+    const first = issue('A', 'alpha')
     const context = await newContext({ base: harness.serverA.origin, pair: first })
     const page = await context.newPage()
     try {
@@ -408,34 +517,44 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
       await signIn(page, harness.account('B', 'beta'))
       await waitForIdentity(page, harness.account('B', 'beta').displayName)
       expect(await page.getByText(harness.account('A', 'alpha').displayName, { exact: true }).count()).toBe(0)
+      assertNoCrossServerTokens('B')
+      expect(requests('B').filter((request) =>
+        request.path === '/api/v1/auth/login' && request.loginAccount === 'beta')).toHaveLength(1)
+
       await switchServer(page, harness.serverA.origin)
       await signIn(page, harness.account('A', 'alpha'))
       await waitForIdentity(page, harness.account('A', 'alpha').displayName)
       expect(await page.getByText(harness.account('B', 'beta').displayName, { exact: true }).count()).toBe(0)
-      expect(requests('B').some((request) => request.account === 'alpha')).toBe(false)
-      expect(requests('A').some((request) => request.account === 'beta')).toBe(false)
+      assertNoCrossServerTokens('A')
+      expect(requests('A').filter((request) =>
+        request.path === '/api/v1/auth/login' && request.loginAccount === 'alpha')).toHaveLength(1)
       await screenshot(page, 'ab-switch-back')
-      expectNoSecrets(consoleLines.join('\n'))
     } finally {
       await context.close()
     }
   })
 
-  it('L09_BROWSER_Logout_ClearsOnlyCurrentBinding', async () => {
+  it('L09_BROWSER_Logout_PreservesIndependentSessionAndColdStart', async () => {
     resetRequests()
     if (!harness) throw new Error('fixture is not ready')
-    const pair = await seedPair('alpha')
-    const context = await newContext({ base: harness.serverA.origin, pair })
-    const page = await context.newPage()
+    const pairA = issue('A', 'alpha')
+    const pairB = issue('B', 'beta')
+    const contextA = await newContext({ base: harness.serverA.origin, pair: pairA })
+    const contextB = await newContext({ base: harness.serverB.origin, pair: pairB })
+    const pageA = await contextA.newPage()
+    const pageB = await contextB.newPage()
     try {
-      await page.goto('/settings')
-      await waitForIdentity(page, harness.account('A', 'alpha').displayName)
-      await page.evaluate(() => {
+      await pageA.goto('/settings')
+      await waitForIdentity(pageA, harness.account('A', 'alpha').displayName)
+      await pageB.goto('/settings')
+      await waitForIdentity(pageB, harness.account('B', 'beta').displayName)
+      await pageA.evaluate(() => {
         localStorage.setItem('pim.nativeNoteDraft.v1.l09-other-server', 'other-server-draft')
       })
-      await page.locator('button[title^="退出登录"]:visible').click()
-      await loginHeading(page).waitFor({ timeout: 20_000 })
-      const session = await page.evaluate(() => ({
+
+      await pageA.locator('button[title^="退出登录"]:visible').click()
+      await loginHeading(pageA).waitFor({ timeout: 20_000 })
+      const session = await pageA.evaluate(() => ({
         access: localStorage.getItem('pim.accessToken'),
         refresh: localStorage.getItem('pim.refreshToken'),
         base: localStorage.getItem('pim.apiBase'),
@@ -447,11 +566,34 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
         base: harness.serverA.origin,
         draft: 'other-server-draft',
       })
+      await waitForIdentity(pageB, harness.account('B', 'beta').displayName)
+
+      await pageA.evaluate((serverOrigin) => {
+        localStorage.setItem('pim.apiBase', serverOrigin)
+      }, harness.serverB.origin)
+      await pageA.goto('/settings')
+      await signIn(pageA, harness.account('B', 'beta'))
+      await waitForIdentity(pageA, harness.account('B', 'beta').displayName)
+      assertNoCrossServerTokens('B')
       expect(requests('A').some((request) => request.path === '/api/v1/auth/logout')).toBe(false)
-      await screenshot(page, 'logout')
-      expectNoSecrets(consoleLines.join('\n'))
+
+      const meBefore = requests('B').filter((request) =>
+        request.path === '/api/v1/auth/me').length
+      const cold = await newContext(undefined, { baseOnly: true })
+      const coldPage = await cold.newPage()
+      try {
+        await coldPage.goto('/settings')
+        await loginHeading(coldPage).waitFor({ timeout: 20_000 })
+        expect(requests('B').filter((request) =>
+          request.path === '/api/v1/auth/me').length).toBe(meBefore)
+        expect(await coldPage.getByText('会话恢复失败', { exact: true }).count()).toBe(0)
+      } finally {
+        await cold.close()
+      }
+      await screenshot(pageA, 'logout-independent')
     } finally {
-      await context.close()
+      await contextA.close()
+      await contextB.close()
     }
-  })
+  }, 30_000)
 })
