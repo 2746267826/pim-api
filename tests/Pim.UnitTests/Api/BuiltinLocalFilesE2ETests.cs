@@ -6,10 +6,13 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
 using Pim.Core.Common;
 using Pim.Infrastructure.Data;
+using Pim.Infrastructure.Auth;
 using Pim.Module.Files.DTOs;
 using Pim.Module.Files.Entities;
+using Pim.UnitTests.Harness.RealDb;
 using Xunit;
 
 namespace Pim.UnitTests.Api;
@@ -389,6 +392,143 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
                 var put = Assert.Single(graph.PutNewFileCalls);
                 Assert.Equal("/PIM/k01/after.txt", put.ItemPath);
                 Assert.Equal("after!"u8.ToArray(), put.Bytes);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    /// <summary>
+    /// WO-K01 合后跟进（评审 6311990537 Important 1）：治愈与显式设默认交错不得双默认。
+    /// 真实 PostgreSQL 宿主 + 确定性编排（另一连接先持用户 advisory 锁，锁内提交显式默认后放行）：
+    /// 修复前 `EnsureAsync` 不取锁，会读到无默认并把旧内置行也写为默认 → 双默认 → RED；
+    /// 修复后 heal 阻塞在同一把锁上，放行后重读到显式默认而跳过提升 → 恰一默认且为显式云盘。
+    /// 无库环境显式 Skip；串行旧行场景由上一例覆盖，此例只测交错窗口。
+    /// </summary>
+    [SkippableFact]
+    public async Task LegacyHeal_InterleavedWithExplicitCloudDefault_KeepsSingleExplicitDefault()
+    {
+        RealDbTestConnection.SkipIfUnavailable();
+        PimDbContext.RegisterModuleAssembly(typeof(FileProviderEntity).Assembly);
+        await using var temp = await TempMigrationDatabase.CreateAsync("k01_atomic");
+        await temp.MigrateAsync();
+        var graph = new SyntheticGraphClient();
+        var root = Path.Combine(Path.GetTempPath(), "pim-k01-atomic-http", Guid.NewGuid().ToString("N"));
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment("Test");
+            builder.UseSetting("DisableHangfire", "true");
+            builder.UseSetting("Database:Migrations:FailFast", "false");
+            builder.UseSetting("GitHub:Repo", "invalid/invalid-test-repo-xyz");
+            builder.UseSetting("ConnectionStrings:DefaultConnection", temp.ConnectionString);
+            builder.UseSetting("ManagedStorage:Root", Path.Combine(root, "storage"));
+            builder.UseSetting("DataProtection:KeysPath", Path.Combine(root, "keys"));
+            builder.ConfigureServices(services =>
+            {
+                services.AddScoped<Pim.Module.Files.Providers.IOneDriveGraphClient>(_ => graph);
+            });
+        });
+        try
+        {
+            var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, "k01-atomic-owner");
+            using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+            var key = Pim.Module.Files.Services.BuiltinLocalAccount.DefaultLockKey(owner.UserId);
+
+            // 1) 旧形状入场：local=false + 已连接 onedrive=false，两行皆非默认。
+            var builtinId = Pim.Module.Files.Providers.Local.LocalFileProvider.IdFor(owner.UserId);
+            Guid cloudId; // 由下方合成绑定铸造（真凭据），再回填为旧形状双 false
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                db.Set<FileProviderEntity>().Add(new FileProviderEntity
+                {
+                    Id = builtinId, UserId = owner.UserId, Provider = "local",
+                    AccountId = "builtin", AccountName = "内置存储（服务器）",
+                    Status = "connected", IsDefault = false,
+                });
+                db.Set<FileItemEntity>().Add(new FileItemEntity
+                {
+                    ProviderId = builtinId,
+                    ExternalFileId = Pim.Module.Files.Providers.Local.LocalFileStore.RootId,
+                    Name = "内置存储", Path = "/", ItemType = "folder",
+                });
+                await db.SaveChangesAsync();
+            }
+
+            // 1b) 合成绑定铸造云盘行（真 protector 凭据），再回填旧形状：两行皆非默认。
+            var start = await Data<ProviderBindingStartDto>(await client.PostAsJsonAsync("/api/v1/files/providers/onedrive", new { clientId = "cid-k01" }));
+            cloudId = start.ProviderId;
+            var bindStatus = await Data<ProviderBindingStatusDto>(await client.GetAsync($"/api/v1/files/providers/{cloudId}/binding-status"));
+            Assert.Equal("connected", bindStatus.Status);
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                var cloudRow = await db.Set<FileProviderEntity>().SingleAsync(p => p.Id == cloudId);
+                cloudRow.IsDefault = false;
+                cloudRow.UpdatedAt = DateTimeOffset.UtcNow;
+                var builtinRow = await db.Set<FileProviderEntity>().SingleAsync(p => p.Id == builtinId);
+                builtinRow.IsDefault = false;
+                builtinRow.UpdatedAt = DateTimeOffset.UtcNow;
+                await db.SaveChangesAsync();
+            }
+
+            // 2) 另一连接持用户默认域锁（与治愈/设默认同键）；锁内提交显式 POST 云盘默认。
+            await using var lockConnection = new NpgsqlConnection(temp.ConnectionString);
+            await lockConnection.OpenAsync();
+            await using var lockTx = await lockConnection.BeginTransactionAsync();
+            await using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@key)", lockConnection, lockTx))
+            {
+                lockCmd.Parameters.AddWithValue("key", key);
+                await lockCmd.ExecuteNonQueryAsync();
+            }
+
+            var healTask = Task.Run(async () =>
+            {
+                using var scope = factory.Services.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                await Pim.Module.Files.Services.BuiltinLocalAccount.EnsureAsync(db, owner.UserId, CancellationToken.None);
+            });
+
+            var setDefault = await client.PostAsync($"/api/v1/files/providers/{cloudId}/default", null);
+            if (setDefault.StatusCode != HttpStatusCode.OK)
+            {
+                // 修复后 SetDefault 与 heal 同锁：POST 会等 heal 先行（heal 尚未完成时 POST 阻塞），
+                // 故不能在持锁连接上同步等 POST。改为先放锁再等两者收口，断言仍单默认保显式选择。
+                await lockTx.CommitAsync();
+                await healTask;
+                Assert.Equal(HttpStatusCode.OK, setDefault.StatusCode);
+            }
+            else
+            {
+                // 修复前：POST 不取锁直接完成；heal 仍在无默认窗口内。放行 heal 后断言双默认缺口。
+                await lockTx.CommitAsync();
+                await healTask;
+            }
+
+            // 3) 最终恰一默认且云盘仍为显式选择；库、GET、附件落点三者一致。
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                var rows = await db.Set<FileProviderEntity>().AsNoTracking()
+                    .Where(p => p.UserId == owner.UserId).ToListAsync();
+                var defaults = rows.Where(p => p.IsDefault).ToList();
+                Assert.Single(defaults);
+                Assert.Equal(cloudId, defaults[0].Id);
+                Assert.False(rows.Single(p => p.Id == builtinId).IsDefault);
+            }
+            var listed = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+            Assert.Single(listed.Where(p => p.IsDefault));
+            Assert.True(listed.Single(p => p.Id == cloudId).IsDefault);
+            using (var scope = factory.Services.CreateScope())
+            {
+                var store = scope.ServiceProvider.GetRequiredService<Pim.Core.Storage.IFileAttachmentStore>();
+                var stored = await store.StoreAsync(owner.UserId, "k01/atomic.txt", new MemoryStream("atomic"u8.ToArray()), "text/plain", 6);
+                Assert.Equal(cloudId, stored.ProviderId);
+                Assert.Equal("onedrive", stored.ProviderKey);
+                var put = Assert.Single(graph.PutNewFileCalls);
+                Assert.Equal("/PIM/k01/atomic.txt", put.ItemPath);
             }
         }
         finally
