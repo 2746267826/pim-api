@@ -2581,4 +2581,82 @@ describe('GlobalSearchPage', () => {
     expect(screen.getAllByText('任务 39')).toHaveLength(1)
     expect(screen.getByText('已加载 60 / 60 条')).toBeTruthy()
   })
+  it('rebuilds the first page from the recovered revision without carrying stale tasks', async () => {
+    const noteItem = (id: string, title: string) => result('note', id, title, `/native-notes?note=${id}`)
+    const taskItem = (id: string, title: string) => result('task', id, title, `/tasks?task=${id}`)
+    const noteIdAt = (i: number) => `66666666-6666-4666-8666-${String(i).padStart(12, '0')}`
+    const taskIdAt = (i: number) => `77777777-7777-4777-8777-${String(i).padStart(12, '0')}`
+    const notes = Array.from({ length: 20 }, (_, i) => noteItem(noteIdAt(i), `恢复笔记 ${i}`))
+    const staleTasks = Array.from({ length: 20 }, (_, i) => taskItem(taskIdAt(i), `旧任务 ${i}`))
+    // Server order is global recent_created then slicing: R page 1 is the 20
+    // recovered notes, page 2 is T1-T20, page 3 is T21-T40. T0 left the set
+    // and T40 entered it, so the total stays 40 tasks.
+    const page2Tasks = Array.from({ length: 20 }, (_, i) => taskItem(taskIdAt(i + 1), `任务 ${i + 1}`))
+    const page3Tasks = Array.from({ length: 20 }, (_, i) => taskItem(taskIdAt(i + 21), `任务 ${i + 21}`))
+    const revision = '9'.repeat(64)
+    const partialFirst = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 0,
+          items: [],
+          failure: { code: '50001', message: '笔记服务暂时不可用', correlationId: 'corr-rebuild-note', retryable: true },
+        },
+        group('task', '任务', staleTasks, 40),
+        group('event', '日程', [], 0),
+      ], 1, 2),
+      totalCount: 40,
+    }
+    const recoveredFirst = {
+      ...response([
+        group('note', '笔记', notes, 20),
+        group('task', '任务', [], 40),
+        group('event', '日程', [], 0),
+      ], 1, 3),
+      totalCount: 60,
+      resultSetRevision: revision,
+    }
+    const secondPage = {
+      ...response([group('note', '笔记', [], 20), group('task', '任务', page2Tasks, 40), group('event', '日程', [], 0)], 2, 3),
+      totalCount: 60, resultSetRevision: revision,
+    }
+    const thirdPage = {
+      ...response([group('note', '笔记', [], 20), group('task', '任务', page3Tasks, 40), group('event', '日程', [], 0)], 3, 3),
+      totalCount: 60, resultSetRevision: revision,
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(partialFirst)
+      .mockResolvedValueOnce(recoveredFirst)
+      .mockResolvedValueOnce(secondPage)
+      .mockResolvedValueOnce(thirdPage)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created')
+
+    expect(await screen.findByText('旧任务 0')).toBeTruthy()
+    expect(screen.getByText('笔记服务暂时不可用')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+    expect(await screen.findByText('恢复笔记 0')).toBeTruthy()
+    expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
+    // First complete revision rebuilds page 1: stale T0 must not carry over.
+    expect(screen.queryByText('旧任务 0')).toBeNull()
+    expect(screen.getByText('已加载 20 / 60 条')).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+    expect(await screen.findByText('任务 1')).toBeTruthy()
+    expect(screen.queryByText('旧任务 0')).toBeNull()
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+    expect(await screen.findByText('任务 40')).toBeTruthy()
+    expect(screen.queryByText('旧任务 0')).toBeNull()
+    expect(screen.getAllByText('任务 40')).toHaveLength(1)
+    expect(screen.getAllByText('恢复笔记 0')).toHaveLength(1)
+    expect(screen.getByText('已加载 60 / 60 条')).toBeTruthy()
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 1, 2, 3])
+    expect(searchApiMock.query.mock.calls[2]?.[0]).toMatchObject({ page: 2, resultSetRevision: revision })
+    expect(searchApiMock.query.mock.calls[3]?.[0]).toMatchObject({ page: 3, resultSetRevision: revision })
+  })
+
 })
