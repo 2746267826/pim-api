@@ -938,7 +938,9 @@ public sealed class MobileCoverageTests
         await db.SaveChangesAsync();
         var svc = CreateUsageAgg(db, BaseTime);
         var res = await svc.GetOverviewAsync(new MobileAnalyticsQueryRequest(winStart, winStart.AddHours(2)));
-        Assert.Equal(3600, res.TotalForegroundSeconds);
+        // duplicate_summary 600s 必须被过滤；仅保留 partial/stale 的 1800s，
+        // 且按真实上报秒数累计（不是 fallback 窗口长度 3600）。
+        Assert.Equal(1800, res.TotalForegroundSeconds);
         Assert.Contains("partial-sync", res.Quality.QualityFlags);
         Assert.Contains("stale-aggregate", res.Quality.QualityFlags);
         Assert.Contains("fallback-only", res.Quality.QualityFlags);
