@@ -6,11 +6,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { NoteProcessingPanel } from './note-processing-panel'
 import type { NoteProcessingStatus } from './api'
 
-const api = vi.hoisted(() => ({
-  status: vi.fn(),
-  start: vi.fn(),
+const http = vi.hoisted(() => ({
+  apiGet: vi.fn(),
+  apiPost: vi.fn(),
+  apiPut: vi.fn(),
 }))
-vi.mock('./api', () => ({ noteProcessingApi: api }))
+vi.mock('@/api/client', () => http)
 
 const ownerId = '11111111-1111-4111-8111-111111111111'
 const noteId = '22222222-2222-4222-8222-222222222222'
@@ -74,9 +75,10 @@ function page(showVersionDetails = false) {
 
 beforeEach(() => {
   cleanup()
-  api.status.mockReset()
-  api.start.mockReset()
-  api.status.mockResolvedValue(processing)
+  http.apiGet.mockReset()
+  http.apiPost.mockReset()
+  http.apiPut.mockReset()
+  http.apiGet.mockResolvedValue(processing)
 })
 
 it('hides raw processing state, backend reasons and diagnostics from ordinary users', async () => {
@@ -107,7 +109,7 @@ it('keeps raw processing state, backend reasons and diagnostics for admins', asy
 })
 
 it('binds the status payload to the exact note and version, and retries a mismatched read', async () => {
-  api.status
+  http.apiGet
     .mockResolvedValueOnce({ ...processing, versionId: otherVersionId })
     .mockResolvedValueOnce(processing)
   page(true)
@@ -115,16 +117,19 @@ it('binds the status payload to the exact note and version, and retries a mismat
   expect(await screen.findByText('处理状态读取失败')).toBeTruthy()
   expect(screen.getByText('处理状态与所选笔记版本不一致，请刷新核对')).toBeTruthy()
   expect(screen.queryByText('VendorOverallState')).toBeNull()
-  expect(api.status).toHaveBeenCalledWith(noteId, versionId, expect.any(AbortSignal))
+  expect(http.apiGet).toHaveBeenCalledWith(
+    `/api/v1/native-notes/processing?noteId=${noteId}&versionId=${versionId}`,
+    expect.objectContaining({ signal: expect.any(AbortSignal) }),
+  )
 
   await userEvent.click(screen.getByRole('button', { name: '重试读取处理状态' }))
   expect(await screen.findByText('VendorOverallState')).toBeTruthy()
-  expect(api.status).toHaveBeenCalledTimes(2)
+  expect(http.apiGet).toHaveBeenCalledTimes(2)
 })
 
 it('rejects a start response for another note or version and retries with the original binding', async () => {
-  api.status.mockResolvedValue({ ...processing, state: 'PendingProcessing' as NoteProcessingStatus['state'] })
-  api.start
+  http.apiGet.mockResolvedValue({ ...processing, state: 'PendingProcessing' as NoteProcessingStatus['state'] })
+  http.apiPost
     .mockResolvedValueOnce({ ...processing, noteId: otherNoteId })
     .mockResolvedValueOnce(processing)
   page(true)
@@ -135,14 +140,17 @@ it('rejects a start response for another note or version and retries with the or
   expect(screen.queryByText('VendorOverallState')).toBeNull()
 
   await userEvent.click(screen.getByRole('button', { name: '重试发起' }))
-  await waitFor(() => expect(api.start).toHaveBeenCalledTimes(2))
+  await waitFor(() => expect(http.apiPost).toHaveBeenCalledTimes(2))
   await waitFor(() => expect(screen.queryByText('发起未完成')).toBeNull())
-  expect(api.start).toHaveBeenLastCalledWith({ noteId, versionId })
+  expect(http.apiPost).toHaveBeenLastCalledWith(
+    '/api/v1/native-notes/processing/start',
+    { noteId, versionId },
+  )
   expect(await screen.findByText('VendorOverallState')).toBeTruthy()
 })
 
 it('uses a generic action failure for ordinary users and keeps the backend error for admins', async () => {
-  api.start.mockRejectedValue(new Error('MiMo provider start failure'))
+  http.apiPost.mockRejectedValue(new Error('MiMo provider start failure'))
   const ordinary = page(false)
 
   await userEvent.click(await screen.findByRole('button', { name: '使用账号默认模型发起' }))
