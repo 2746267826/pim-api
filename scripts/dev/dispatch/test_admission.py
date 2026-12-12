@@ -259,11 +259,21 @@ class PolicyTests(unittest.TestCase):
                   "owner": "api-web", "repo": "pim-api", "module": "files", "domains": ["web"],
                   "reads": {"shared": PIN}, "writes": ["repair/only"], "pr_slot": False,
                   "evidence": "regression failed", "return_evidence": "CI regression receipt",
-                  "launch": {"kind": "followup", "dispatch": "ctx_orig", "brief": "repair regression"}}
-        report = policy.plan(snapshot([repair]))
+                  "launch": {"kind": "followup", "dispatch": "ctx_orig", "brief": "repair regression",
+                             "worktree": "pim-api::/fixture"}}
+        report = policy.plan(snapshot([repair]), repos=None)
         self.assertEqual(report["decisions"][0]["status"], "repair-selected")
         self.assertEqual(report["repair_selected"], ["X20-web"])
         self.assertEqual(report["total_selected_now"], 1)
+        # Binding gap: followup without the original worktree cannot be
+        # selected for reservation; it waits for reconciliation with a
+        # concrete reason instead of a silent dead reservation.
+        unbound = copy.deepcopy(repair)
+        unbound["launch"] = {"kind": "followup", "dispatch": "ctx_orig", "brief": "repair regression"}
+        repos = {name: {"id": name, "github": "example/" + name} for name in policy.DOMAINS.values()}
+        gated = policy.plan(snapshot([unbound]), repos=repos)
+        self.assertNotIn("X20-web", gated["repair_selected"])
+        self.assertIn("待对账", str(gated["decisions"][0]["reasons"]))
 
     def test_fourth_repair_waits_for_lane(self):
         rows = []
@@ -277,7 +287,7 @@ class PolicyTests(unittest.TestCase):
                          "launch": {"kind": "followup", "dispatch": f"ctx_r{idx}", "brief": "fix"}})
         report = policy.plan(snapshot(rows))
         self.assertEqual(len(report["repair_selected"]), 3)
-        self.assertEqual(report["decisions"][-1]["status"], "blocked")
+        self.assertEqual(report["decisions"][-1]["status"], "deferred")
         self.assertIn("返修线", str(report["decisions"][-1]["reasons"]))
 
     def test_contract_cap_counts_two_numbers(self):
@@ -294,6 +304,60 @@ class PolicyTests(unittest.TestCase):
         # validate_snapshot must not raise the misleading empty-catalog error
         # when invoked from a checkout-relative path.
         policy.validate_snapshot(snapshot([]))
+
+    # --- Independent review 6311559843 (five Important findings) ---
+
+    def _repair_candidate(self, number, module, writes, worktree=None, dispatch="ctx_orig"):
+        return {"kind": "repair", "lane": "repair", "key": number + "-web", "number": number,
+                "order": "WO-" + number, "owner": "api-web", "repo": "pim-api", "module": module,
+                "domains": ["web"], "reads": {"shared": PIN}, "writes": writes, "pr_slot": False,
+                "evidence": "returned", "return_evidence": "review receipt",
+                "launch": {"kind": "followup", "dispatch": dispatch, "brief": "fix",
+                           **({"worktree": worktree} if worktree else {})}}
+
+    def test_new_and_repair_contesting_one_write_select_only_one(self):
+        fresh = row("X01", "files", ["contest/file"], "web")
+        repair = self._repair_candidate("X02", "ai", ["contest/file/x"])
+        report = policy.plan(snapshot([fresh, repair]))
+        chosen = report["selected"] + report["repair_selected"]
+        self.assertEqual(len(chosen), 1)
+        self.assertEqual(report["total_selected_now"], 1)
+        statuses = {d["key"]: d["status"] for d in report["decisions"]}
+        loser = repair if fresh["key"] in report["selected"] else fresh
+        self.assertNotEqual(statuses[loser["key"]], "selected")
+        self.assertNotEqual(statuses[loser["key"]], "repair-selected")
+        self.assertIn("contest", str([d for d in report["decisions"] if d["key"] == loser["key"]][0]["reasons"]))
+
+    def test_three_station_counterexample_selects_two_compatible(self):
+        api = row("X01", "files", ["trap/shared-a", "trap/shared-b"], "web", resources=["trap-a", "trap-b"])
+        android = row("X02", "mobile", ["trap/android"], "android", resources=["trap-a"])
+        windows = row("X03", "pc", ["trap/windows"], "windows", resources=["trap-b"])
+        report = policy.plan(snapshot([api, android, windows]))
+        self.assertEqual(report["selected"], [android["key"], windows["key"]])
+        self.assertEqual(report["total_selected_now"], 2)
+        api_decision = [d for d in report["decisions"] if d["key"] == api["key"]][0]
+        self.assertEqual(api_decision["status"], "deferred")
+        self.assertTrue(api_decision["reasons"])
+
+    def test_third_contract_number_repair_still_waits_with_authorization(self):
+        stamp = datetime.now(timezone.utc).isoformat()
+        held = []
+        for index, (number, module) in enumerate([("X01", "files"), ("X02", "ai")], 1):
+            entry = row(number, module, [f"held/{number}"], "api", domains=["api", "contract"], pr_slot=True)
+            held.append(occupied(entry, [f"pim-api#{index}"], f"ctx_held{index}"))
+        change = {"by": "owner", "id": "auth-calendar", "scope": "paging", "evidence": "order"}
+        repair = {"kind": "repair", "lane": "repair", "key": "X03-api", "number": "X03", "order": "WO-X03",
+                  "owner": "api-web", "repo": "pim-api", "module": "calendar", "domains": ["api", "contract"],
+                  "reads": {"shared": PIN}, "writes": ["contract/modules/calendar.json", "repair/calendar"],
+                  "pr_slot": False, "evidence": "returned", "return_evidence": "review receipt",
+                  "changes": {"calendar": change},
+                  "launch": {"kind": "followup", "dispatch": "ctx_orig", "brief": "fix"}}
+        data = snapshot([repair], held)
+        data["authorizations"] = {"calendar": {"auth-calendar": {"number": "X03", "order": "WO-X03", "by": "owner",
+                                                                 "scope": "paging", "evidence": "owner receipt"}}}
+        report = policy.plan(data)
+        self.assertNotIn(repair["key"], report["repair_selected"])
+        self.assertIn("contract", str(report["decisions"][0]["reasons"]))
 
 
 class TransactionTests(unittest.TestCase):
@@ -562,13 +626,203 @@ class TransactionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "全量"):
             self.publish({**snapshot([]), "inventory_complete": False}, 3)
 
+    def _completed_receipt(self, workspace="pim-api::/fixture"):
+        return {"dispatch": {"status": "completed", "completedAt": "2020-01-01T00:00:00Z"},
+                "projection": {"workspace": {"id": workspace}}}
+
+    def test_joint_reserve_one_write_position_and_launch_ticket(self):
+        fresh = row("X01", "files", ["joint/file"], "api")
+        repair = {"kind": "repair", "lane": "repair", "key": "X02-api", "number": "X02", "order": "WO-X02",
+                  "owner": "api-web", "repo": "pim-api", "module": "ai", "domains": ["api"],
+                  "reads": {"shared": PIN}, "writes": ["joint/file/x"], "pr_slot": False,
+                  "evidence": "returned", "return_evidence": "review receipt",
+                  "launch": {"kind": "followup", "dispatch": "ctx_rep", "brief": "fix joint",
+                             "worktree": "pim-api::/fixture"}}
+        self.publish(snapshot([fresh, repair]))
+        with store.transaction(True) as conn:
+            reserved = store.reserve(conn, 1, "joint-batch")
+        winners = reserved["reserved"]
+        self.assertEqual(len(winners), 1)
+        with store.transaction() as conn:
+            self.assertEqual(set(store.claims(conn)), set(winners))
+            loser = [d for d in reserved["decisions"] if d["key"] not in winners][0]
+        self.assertIn("joint", str(loser["reasons"]))
+        winner_key = winners[0]
+        loser_key = loser["key"]
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        if winner_key == repair["key"]:
+            sent = []
+
+            def transport(config, verb, *argv, body=None):
+                if verb == "send":
+                    sent.append(body)
+                    return {"ok": True, "result": {"dispatchId": "ctx_rep2"}}
+                return {"ok": True, "result": {"dispatchId": "ctx_rep2", "taskId": "t2", "preamble": sent[0]}}
+
+            done = self._completed_receipt()
+            newr = copy.deepcopy(done)
+            newr["dispatch"].update(taskId="t2", dispatchedAt="now", followUpOf="ctx_rep")
+            newr["projection"].update(evidence={"durable": True}, stage={"detail": "input_accepted"})
+            args = Namespace(key=winner_key, revision=1, request="joint-launch")
+            with patch.object(admit, "show", side_effect=[done, newr]), patch.object(admit, "orca", side_effect=transport):
+                launched = admit.execute_launch(args)
+            self.assertEqual(launched["state"], "confirmed")
+            with store.transaction() as conn:
+                self.assertEqual(store.queue(conn)["repairs"]["active"], 1)
+        else:
+            args = Namespace(key=winner_key, request="joint-launch", revision=1)
+            with patch.object(admit, "orca", side_effect=TimeoutError) as lost:
+                pending = admit.execute_launch(args)
+            self.assertEqual(pending["state"], "pending")
+            self.assertEqual(admit.execute_launch(args)["ticket"], pending["ticket"])
+            lost.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "没有该占位|不得|冲突|已有"):
+            with store.transaction(True) as conn:
+                store.begin_launch(conn, loser_key, 1, "loser-launch")
+
+    def test_resumed_stopped_writing_repair_counts_in_lane_pending_and_confirmed(self):
+        ts = datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat()
+        actives = []
+        for index, module in enumerate(["files", "ai", "calendar"], 1):
+            number = f"X{index:02}"
+            entry = row(number, module, [f"active/{number}"], "web",
+                        kind="repair", lane="repair", return_evidence="review receipt",
+                        pr_slot=True)
+            claim = occupied(entry, [f"pim-api#{10 + index}"], f"ctx_act{index}")
+            claim["worktree"] = f"pim-api::/fixture-act{index}"
+            actives.append(claim)
+        draft = row("X04", "workspace", ["resume/main"], "web", pr_slot=True)
+        awaiting = occupied(draft, ["pim-api#40"], "ctx_old")
+        awaiting["worktree"] = "pim-api::/fixture-resume"
+        awaiting["receipts"] = [{"kind": "stopped-writing", "evidence": "submitted and stopped", "at": ts}]
+        awaiting["pr_head"] = PIN
+        repair_candidate = {"kind": "repair", "lane": "repair", "key": awaiting["key"], "number": "X04",
+                            "order": "WO-X04", "owner": "api-web", "repo": "pim-api", "module": "workspace",
+                            "domains": ["web"], "reads": {"shared": PIN}, "writes": ["resume/fix"],
+                            "pr_slot": True, "evidence": "returned after review", "return_evidence": "review returned",
+                            "launch": {"kind": "followup", "dispatch": "ctx_old", "brief": "resume repair"}}
+        self.publish(snapshot([repair_candidate], actives + [awaiting]))
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        # Queue must refuse the fourth repair on the reuse path too, with
+        # the lane-full reason — not just the launch transaction.
+        with store.transaction() as conn:
+            queued_decision = [d for d in store.queue(conn)["decisions"] if d["key"] == awaiting["key"]][0]
+            self.assertEqual(queued_decision["status"], "blocked")
+            self.assertIn("返修线名额", str(queued_decision["reasons"]))
+        args = Namespace(key=awaiting["key"], revision=1, request="resume-full")
+        done = self._completed_receipt(workspace=awaiting["worktree"])
+        with patch.object(admit, "show", return_value=done), patch.object(admit, "orca") as transport:
+            with self.assertRaisesRegex(ValueError, "返修线"):
+                admit.execute_launch(args)
+            transport.assert_not_called()
+        with store.transaction() as conn:
+            self.assertEqual(store.queue(conn)["repairs"]["active"], 3)
+        # Release one lane seat through the formal release path (finished
+        # dispatch + merged PR), then the same worktree resumes. Simply
+        # dropping the row from the next snapshot would retain its claim.
+        remaining = snapshot([repair_candidate], actives[:2] + [awaiting])
+        self.publish(remaining, 1)
+        ended = {"dispatch": {"id": "ctx_act3", "taskId": "task_act3", "status": "completed",
+                              "completedAt": "2020-01-01T00:00:00Z"},
+                 "projection": {"workspace": {"id": actives[2]["worktree"]},
+                                "stage": {"detail": "settled"}, "evidence": {"durable": True}}}
+        with patch.object(admit, "show", return_value=ended), \
+                patch.object(admit, "invoke", return_value={"number": 13, "state": "MERGED", "labels": []}):
+            self.assertEqual(admit.release(Namespace(key=actives[2]["key"], revision=2))["released"],
+                             actives[2]["key"])
+        with store.transaction() as conn:
+            self.assertEqual(store.queue(conn)["repairs"]["active"], 2)
+        sent = []
+
+        def transport2(config, verb, *argv, body=None):
+            if verb == "send":
+                sent.append(body)
+                return {"ok": True, "result": {"dispatchId": "ctx_next"}}
+            return {"ok": True, "result": {"dispatchId": "ctx_next", "taskId": "task_next", "preamble": sent[0]}}
+
+        newr = copy.deepcopy(self._completed_receipt(workspace=awaiting["worktree"]))
+        newr["dispatch"].update(taskId="task_next", dispatchedAt="now", followUpOf="ctx_old")
+        newr["projection"].update(evidence={"durable": True}, stage={"detail": "input_accepted"})
+        misplaced = copy.deepcopy(newr)
+        misplaced["projection"]["workspace"]["id"] = "pim-api::/another-tree"
+        args.revision = 2
+        args.request = "resume-ok"
+        with patch.object(admit, "show", side_effect=[self._completed_receipt(workspace=awaiting["worktree"]), misplaced, newr]), \
+                patch.object(admit, "orca", side_effect=transport2):
+            pending_view = admit.execute_launch(args)
+            self.assertEqual(pending_view["state"], "pending")
+            with store.transaction() as conn:
+                claim, claim_state = store.claims(conn)[awaiting["key"]]
+                self.assertEqual(claim_state, "pending")
+                self.assertEqual(store.queue(conn)["repairs"]["active"], 3)
+                self.assertIn("pim-api#40", claim["prs"])
+                self.assertIn("resume/main", claim["writes"])
+                self.assertTrue(any(r.get("kind") == "repair-resumed" for r in claim.get("receipts", [])))
+            self.assertEqual(admit.execute_launch(args)["ticket"], pending_view["ticket"])
+            self.assertEqual(admit.recover(Namespace(ticket=pending_view["ticket"], dispatch="ctx_next"))["state"],
+                             "confirmed")
+            self.assertEqual(admit.execute_launch(args)["state"], "confirmed")
+            self.assertEqual(len(sent), 1)
+        with store.transaction() as conn:
+            claim, claim_state = store.claims(conn)[awaiting["key"]]
+            self.assertEqual(claim_state, "confirmed")
+            self.assertEqual(claim["dispatch"], "ctx_next")
+            self.assertEqual(store.queue(conn)["repairs"]["active"], 3)
+
+    def test_standalone_repair_reserve_binds_and_recovers_with_same_ticket(self):
+        repair = {"kind": "repair", "lane": "repair", "key": "X20-api", "number": "X20", "order": "WO-X20",
+                  "owner": "api-web", "repo": "pim-api", "module": "files", "domains": ["api"],
+                  "reads": {"shared": PIN}, "writes": ["standalone/fix"], "pr_slot": True,
+                  "evidence": "returned", "return_evidence": "review receipt",
+                  "launch": {"kind": "followup", "dispatch": "ctx_orig", "brief": "fix standalone",
+                             "worktree": "pim-api::/fixture"}}
+        # Candidate rows may not carry prs; binding is persisted at reserve
+        # from the verified route (dispatch+worktree) for launch/recover.
+        self.publish(snapshot([repair]))
+        with store.transaction() as conn:
+            queued = store.queue(conn)
+        self.assertEqual(queued["repair_selected"], ["X20-api"])
+        with store.transaction(True) as conn:
+            store.reserve(conn, 1, "standalone-batch")
+            claim, claim_state = store.claims(conn)["X20-api"]
+            self.assertEqual(claim_state, "reserved")
+            self.assertEqual(claim["dispatch"], "ctx_orig")
+            self.assertEqual(claim["worktree"], "pim-api::/fixture")
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        sent = []
+
+        def transport(config, verb, *argv, body=None):
+            if verb == "send":
+                sent.append(body)
+                return {"ok": True, "result": {"dispatchId": "ctx_new20"}}
+            return {"ok": True, "result": {"dispatchId": "ctx_new20", "taskId": "task20", "preamble": sent[0]}}
+
+        done = self._completed_receipt()
+        newr = copy.deepcopy(done)
+        newr["dispatch"].update(taskId="task20", dispatchedAt="now", followUpOf="ctx_orig")
+        newr["projection"].update(evidence={"durable": True}, stage={"detail": "input_accepted"})
+        misplaced = copy.deepcopy(newr)
+        misplaced["projection"]["workspace"]["id"] = "pim-api::/another-tree"
+        args = Namespace(key="X20-api", revision=1, request="standalone-launch")
+        with patch.object(admit, "show", side_effect=[done, misplaced, newr]), \
+                patch.object(admit, "orca", side_effect=transport):
+            pending = admit.execute_launch(args)
+            self.assertEqual(pending["state"], "pending")
+            self.assertEqual(admit.execute_launch(args)["ticket"], pending["ticket"])
+            recovery = Namespace(ticket=pending["ticket"], dispatch="ctx_new20")
+            self.assertEqual(admit.recover(recovery)["state"], "confirmed")
+        self.assertEqual(len(sent), 1)
+        with store.transaction() as conn:
+            claim, _ = store.claims(conn)["X20-api"]
+            self.assertEqual(claim["dispatch"], "ctx_new20")
+            self.assertEqual(claim["worktree"], "pim-api::/fixture")
+
 
 class CliTests(unittest.TestCase):
     def test_reserve_covers_repair_and_duplicate_launch_starts_once(self):
-        # In-process structural check: reserve() must include repair keys and
-        # a repeated launch request must return the same ticket (no 2nd send).
-        # Full process-level proof lives in
-        # test_followup_reuses_active_worker... and the CLI race test below.
+        # Structural anchor only; behavioural proof is in TransactionTests
+        # (joint reserve, resumed-repair lane counting, bound standalone
+        # repair reserve->launch->recover) and the followup dedupe test.
         self.assertTrue(hasattr(store, "reserve"))
         self.assertTrue(hasattr(policy, "REPAIR_CAPACITY"))
 

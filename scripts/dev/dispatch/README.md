@@ -12,8 +12,8 @@ Home 从已批准总表及原岗材料生成一次带时区的快照；`candidat
 |---|---|
 | `key / number / order` | 稳定工位键、单个原始编号、原工单。一个跨域切片用一个 key 和多个 domains，不要为同一工位重复建行。 |
 | `owner / repo / domains` | 三个 Tech Lead：`api-web / android / windows`；仓为 `pim-api / pim-android / pim-windows`。容量域为 `api / web / android / windows / contract`。新活名额按**工位**计：每岗优先 2 条、最多 3 条工位（同一工位带 `also_numbers` 仍只计一条工位，跨域计一，见「滚动派工政策」）；仅权威契约单独最多 2 个原始编号（含 `also_numbers`）。Home、QA 可排队/占整组，不能替负责人启动。 |
-| `lane / kind=repair + return_evidence` | 返修线单独声明：`kind:"repair", lane:"repair"` 带真实退回或回归失败依据 `return_evidence`，且有原 PR/dispatch 锚点（在飞）或原 dispatch 的 `launch.kind=followup/repair`（候选续派）。候选不能自称返修绕过退回依据。全队共用返修线上限 3 条，与新活名额无关；由原岗原工位续派。 |
-| `receipts[].kind=stopped-writing` | 原稿已送审停写的凭据：`{"kind":"stopped-writing","evidence":"...","at":"带时区时间"}`，须附真实 open PR（`prs` 非空，`pr_slot:true`）。交位只交执行名额：该行退出岗级名额与集中契约编号计数，但 `writes/module/resources/PR位` 继续保护；无此回执不得交位，沉默/超时不算。恢复写入时由 Home 在新快照中撤销该回执并重新排队（publish 不丢既有回执，须显式更新）。 |
+| `lane / kind=repair + return_evidence` | 返修线单独声明：`kind:"repair", lane:"repair"` 带真实退回或回归失败依据 `return_evidence`，且有原 PR/dispatch 锚点（在飞）或原 dispatch 的 `launch.kind=followup/repair`（候选续派，须带原 `dispatch`、原工位 `worktree` 与 `brief` 供预留持久化绑定）。候选不能自称返修绕过退回依据；绑定缺失列为待对账。返修只独立于新活席数：仍受文件/资源互斥、每仓一条 PR 位与权威契约最多 2 编号约束。全队共用返修线上限 3 条；由原岗原工位续派。 |
+| `receipts[].kind=stopped-writing` | 原稿已送审停写的凭据：`{"kind":"stopped-writing","evidence":"...","at":"带时区时间"}`，须附真实 open PR（`prs` 非空，`pr_slot:true`）。交位只交新活执行名额：新活停写行退出岗名额与集中契约编号计数（返修恢复行仍计入返修线与契约编号，见下），但 `writes/module/resources/PR位` 继续保护；无此回执不得交位，沉默/超时不算。停写行恢复返修是显式状态转换：`enlarge`/启动在同一事务重计返修席，保留原 PR/写位/后继凭据与停写回执审计记录，`pending`/`confirmed` 两态均计入返修在途；三席满时第四条拒绝（释放一席后原位接续）。新活恢复须由 Home 在新快照中撤销该回执并重新排队（publish 不丢既有回执，须显式更新）。 |
 | `module / reads` | 主模块取本仓模块名；不同原工单同主模块排队。另列所有只读契约（含使用的 shared），值为固定主干提交的完整 SHA；明确无依赖写 `{}`。同版只读不占独写位。待合入前提可用命名引用，状态为 pending；找不到合入事实是缺声明，不是已验证阻塞。 |
 | `writes / resources` | 完整的仓内文件或目录，目录包括全部子项；不用 glob、绝对路径、符号链接或路径别名。跨仓逻辑写位另用相同的 `resources` 名称；迁移、工作流、典型生成文件及已知工位另行自动归并。先声明，后扩写。 |
 | `pr_slot / pr_group` | 正式 PR 占位取 true，独立分支准备可取 false。同工单每仓一条；一个批单共用 PR 位时再填相同的 pr_group。开 PR 前用 expand 改为 true，不改变原工单或合并人。 |
@@ -26,15 +26,15 @@ Home 从已批准总表及原岗材料生成一次带时区的快照；`candidat
 
 一个在飞业务 PR 对应多个原始编号时，用同一行的 `also_numbers` 列出其余编号；该工位只占一条岗工位名额、写位只计一份，仅权威契约上限按编号数计（含 `also_numbers`）。原生端**另单自动同步 PR**可在 occupied 登记为 `kind:contract-sync`，用 `number:null, domains:[]`，保留原同步 order、单一模块、该模块完整 reads pin、全部变更路径、实际仓/负责人、单一 open PR 与证据。publish 回读非 fork 的同步分支、标签、完整生成物路径及实际合入 pin；不能把普通业务 PR 伪装成此类记录。它占该模块和本仓生成物/PR 位，但不是新业务编号；同一同步单的两仓不会因为生成不同语言的文件被算成重叠写入。
 
-计划先复用已有归属，跳过具体阻塞，在空位内精确选择最多的新切片；同样大小时按队列顺序。输出逐项原因、对手/证据、缺声明数、可见重复写位对。selected 表示选中，reserved 表示占位，confirmed 仅表示宿主有绑定票据的持久输入回执；不能混作已交首件或产品验收。
+计划先复用已有归属，跳过具体阻塞，在空位内于共同保护集合上精确选择可同时启动数量最大的新活+返修联合组合（同一组互斥/席位/契约约束）；同规模时先看各岗达 2 工位的总进度、再按原优先序稳定定序。输出逐项原因、对手/证据、缺声明数、可见重复写位对；未入选给出具体冲突对手或容量原因。selected/repair-selected 表示选中，reserved 表示占位，confirmed 仅表示宿主有绑定票据的持久输入回执；不能混作已交首件或产品验收。
 
 ### 滚动派工政策（2026-12-12 起）
 
 - **执行名额（新活）按岗按工位计算，不再按域双额。** 三岗 `api-web / android / windows` 各优先补到 2 条工位、最多 3 条工位；API/Web 合为一岗，同一工位跨 `api+web` 只计 1 次（`station` 取 `owner`）。一个工位承接多个原始编号（`also_numbers` 联合交付）仍只占一条工位名额；仅权威契约单独最多 2 个原始编号（含 `also_numbers`，编号口径）。选单、准入、预留、启动与报表（`station_seats`）统一按工位计数，不得按编号数扣减岗名额。
-- **最大选择仍在同套保护下精确求解**：同主模块异单、写位/资源/工位、共享读取同版、契约写入互斥、每仓一条 PR 位、版本/授权/挂起规则全部保留；只是把旧「每域 2 编号」的帽子换成「每岗 3 工位（先保 2）」与「契约 2 编号」两顶帽子。队首受阻或缺声明继续检查后续候选，一次 `reserve` 可补多岗多空位。
-- **返修独立排队**：全队共用 1 条返修线、上限 3 条并行。真实退回/回归失败由原岗在原工位续派原单（`launch.kind=followup` 指原 dispatch、`pr_slot`/写位不另起），与新活名额互不占用。候选返修状态为 `repair-selected`；已在飞返修计入 `repairs.active`，第 4 条须等空位并逐项给出原因。
-- **待审交位**：原稿送审后停写并留下 `stopped-writing` 回执（见上表），occ 的执行名额即时释放，Home 可立即补位；该 PR 的文件/模块/PR 位在合并或关闭前继续保护，新活撞写位仍被挡。`queue` 输出 `awaiting_merge` 与 `stations.*.shortfall_to_target` 让 Home 看清待补数。
-- **输出新增**：`policy / stations{api-web,android,windows}.{active_new,target,max,shortfall_to_target,free_after_selected,selected_now} / repairs{active,selected_now,free_after_selected,keys_*} / awaiting_merge[] / contract_active_numbers / total_selected_now / repair_selected[]`。`known_domain_occupancy` 保留为契约编号视角（`remaining` 按 2 计），判岗名额请看 `stations`。
+- **最大选择在共同保护集合上联合精确求解**：新活与返修共用同一组约束——同主模块异单、写位/资源/工位、共享读取同版、契约写入互斥、每仓一条 PR 位、版本/授权/挂起规则、岗工位帽、返修线帽与契约 2 编号帽。目标依次为：①可同时启动总数最大；②各岗达 2 工位总进度最大（求和，不按固定岗序偏向）；③原优先序稳定定序。队首受阻或缺声明继续检查后续候选，一次 `reserve` 在同一写事务预留相容整组并复验，落选逐项给出对手/容量原因。
+- **返修独立排队但不独立于保护**：全队共用 1 条返修线、上限 3 条并行。真实退回/回归失败由原岗在原工位续派原单（`launch.kind=followup` 指原 dispatch、`pr_slot`/写位不另起），只独立于新活席数（仍受互斥与契约 2 编号约束）。独立候选须先具备可信原 dispatch 与原工位 `worktree`；`reserve` 将原 dispatch/工位/PR 绑定持久化到台账行，之后同票据可 `launch` 并在失联时 `recover`，重复通知不二次启动；绑定不齐列待对账。候选状态 `repair-selected`；已在飞（含停写恢复后 `pending`/`confirmed`）计入 `repairs.active`，第 4 条须等空位。
+- **待审交位与恢复转换**：原稿送审停写后交出新活名额（返修恢复另计返修席），Home 可立即补位；该 PR 的文件/模块/PR 位在合并或关闭前继续保护。停写行恢复返修是显式转换（同一启动事务重计、保留原 PR/写位/后继与票据），不靠丢回执静默生效。`queue` 输出 `awaiting_merge` 与 `stations.*.shortfall_to_target` 让 Home 看清待补数。
+- **输出新增**：`policy / stations{api-web,android,windows}.{active_new,target,max,shortfall_to_target,free_after_selected,selected_now}`（`selected_now` 只数新活工位）`/ repairs{active,selected_now,free_after_selected,keys_*}`（含停写恢复返修）`/ awaiting_merge[] / contract_active_numbers`（含返修编号）`/ total_selected_now`（新活+返修联合入选总数）`/ selected[] / repair_selected[]`。`known_domain_occupancy` 保留为编号视角（`remaining` 按 2 计，含返修行），判岗名额请看 `stations`。
 - **契约目录定位**：`policy.MODULES` 由脚本所在仓的 `contract/modules` 发现（其次当前目录祖先，其次环境变量 `PIM_CONTRACT_MODULES_DIR`），与调用目录无关；三岗读同一版本队列不再因 cwd 不同得到「无效的契约登记」。找不到目录时显式报错、不跳过校验。五岗仍须用同一 commit 的本目录并保留 `contract/modules`。
 - **旧声明安全升级**：旧台账行无 `lane/receipts` 时默认新活线，在飞行原样保留；`publish` 不丢已有返修标记与停写回执，扩写/续派/释放路径不变。已占位超新上限的在飞新活不被追溯赶走，只挡新增补位。
 

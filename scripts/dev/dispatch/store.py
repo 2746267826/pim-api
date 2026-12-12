@@ -9,7 +9,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from policy import DOMAINS, ROLES, blockers, capacity_holders, change_errors, declaration, enlarge, facts, identity, is_repair_row
+from policy import CONTRACT_MAX_NUMBERS, DOMAINS, REPAIR_CAPACITY, ROLES, STATION_MAX, STATIONS, blockers, capacity_holders, change_errors, contract_numbers, declaration, enlarge, facts, identity, is_repair_row, station_of, station_seats
 from policy import instant, named, nonempty, plan, require, stopped_writing, strings, validate_snapshot
 
 
@@ -214,9 +214,97 @@ def reserve(conn, expected, request):
     fresh(snapshot, config)
     decision = queue(conn)
     selected = set(decision["selected"]) | set(decision.get("repair_selected", []))
+    repair_selected = set(decision.get("repair_selected", []))
+    held = claims(conn)
+    # Approved binding for a reservable repair: root dispatch/worktree/prs
+    # resolved from the candidate's verified route (launch.dispatch) or an
+    # existing claim of the same key. Bindings are persisted at reserve time
+    # so the launch route check (root dispatch match) stays meaningful and
+    # recover() can verify against the original worktree.
+    def repair_binding(row):
+        route = row.get("launch") or {}
+        prior = held.get(row["key"], (None, None))[0] or {}
+        dispatch = prior.get("dispatch") or route.get("dispatch")
+        worktree = prior.get("worktree") or route.get("worktree") or row.get("worktree")
+        prs = sorted(set(prior.get("prs", [])) | set(row.get("prs", [])))
+        return dispatch, worktree, prs
+    # A bound repair must carry its original worktree: without it the row can
+    # never launch (launch/recover keys off the stored worktree), so stop in
+    #待对账 instead of persisting an unlaunchable reservation. The queue
+    # already flags the same gap via launch_errors; re-check here so reserve
+    # never writes a dead binding.
+    for row in snapshot["candidates"]:
+        if isinstance(row, dict) and row.get("key") in repair_selected:
+            dispatch, worktree, _prs = repair_binding(row)
+            require(bool(worktree), f"预留复验失败 {row['key']}：缺原工位 worktree 绑定（待对账：原派工绑定不完整）")
+            require(bool(dispatch), f"预留复验失败 {row['key']}：缺原 dispatch 绑定（待对账：原派工绑定不完整）")
     for row in snapshot["candidates"]:
         if isinstance(row, dict) and named(row.get("key")) and row["key"] in selected:
-            save(conn, {**row, "prs": [], "dispatch": None}, "reserved")
+            if row["key"] in repair_selected:
+                dispatch, worktree, prs = repair_binding(row)
+                bound = {**row, "prs": prs, "dispatch": dispatch}
+                if worktree:
+                    bound["worktree"] = worktree
+                elif dispatch:
+                    # keep key present so publish/reserve re-runs are stable
+                    bound.setdefault("worktree", None)
+                save(conn, bound, "reserved")
+            else:
+                save(conn, {**row, "prs": [], "dispatch": None}, "reserved")
+    # Re-verify the persisted joint set in the same write transaction: no two
+    # reserved/held rows may conflict, and caps must still hold for the
+    # newly reserved set. Mirror the queue rules exactly: plan() already
+    # guarantees the batch is compatible with settled holders and within
+    # caps, so re-verify only guards against a batch member conflicting
+    # with a settled/batch row persisted in this same transaction — cap
+    # reasons that merely restate a pre-existing legacy over-capacity
+    # holder are not new violations. Caps are enforced below by counting
+    # only this batch's increment over settled holders (legacy over-capacity
+    # rows are retained, never retroactively evicted).
+    final_rows = [row for row, _ in claims(conn).values()]
+    by_key = {row["key"]: row for row in final_rows}
+    batch_rows = [by_key[key] for key in selected if key in by_key]
+    settled = [row for row in final_rows if row["key"] not in selected]
+    for candidate_row in batch_rows:
+        others = [other for other in final_rows if other["key"] != candidate_row["key"]]
+        reasons = blockers(candidate_row, others, incumbent=candidate_row)
+        conflict_reasons = [r for r in reasons if r.split(" (")[0] in {o["key"] for o in others}]
+        require(not conflict_reasons,
+                f"预留复验失败 {candidate_row['key']}：" + "；".join(conflict_reasons))
+        # Caps for THIS batch over settled holders: a batch member that is a
+        # repair already counted settled-side adds nothing; a new-work
+        # incumbent reuse whose settled row already holds the seat likewise
+        # adds nothing (it is re-saved, not newly occupied).
+        held_exec, held_repairs_list = capacity_holders(settled)
+        held_at_station = station_seats(held_exec)
+        held_numbers = contract_numbers(settled)
+        batch_repairs_new = [row for row in batch_rows if is_repair_row(row) and row["key"] not in {s["key"] for s in settled}]
+        if is_repair_row(candidate_row) and candidate_row["key"] not in {s["key"] for s in settled}:
+            require(len(held_repairs_list) + len(batch_repairs_new) <= REPAIR_CAPACITY,
+                    f"预留复验失败 {candidate_row['key']}：返修线名额 {REPAIR_CAPACITY}/{REPAIR_CAPACITY} 已满（全队共用）；须等空位")
+            if "contract" in candidate_row.get("domains", []):
+                candidate_numbers = {candidate_row["number"], *candidate_row.get("also_numbers", [])} - {None}
+                batch_numbers = set()
+                for row in batch_rows:
+                    if is_repair_row(row) and "contract" in row.get("domains", []) and row["key"] not in {s["key"] for s in settled}:
+                        batch_numbers |= {row["number"], *row.get("also_numbers", [])}
+                batch_numbers.discard(None)
+                require(len(held_numbers | batch_numbers) <= CONTRACT_MAX_NUMBERS,
+                        f"预留复验失败 {candidate_row['key']}：contract 权威编号在飞 {len(held_numbers | batch_numbers)}/{CONTRACT_MAX_NUMBERS}，容不下 {sorted(batch_numbers - held_numbers)}")
+        elif not is_repair_row(candidate_row):
+            station = station_of(candidate_row)
+            if station and candidate_row["key"] not in {s["key"] for s in settled}:
+                batch_at = sum(1 for row in batch_rows if not is_repair_row(row) and station_of(row) == station and row["key"] not in {s["key"] for s in settled})
+                require(held_at_station.get(station, 0) + batch_at <= STATION_MAX,
+                        f"预留复验失败 {candidate_row['key']}：{station} 岗执行工位 {held_at_station.get(station, 0) + batch_at}/{STATION_MAX} 已满，容不下工位 {candidate_row['key']}")
+            if "contract" in candidate_row.get("domains", []):
+                batch_numbers = set()
+                for row in batch_rows:
+                    if not is_repair_row(row) and "contract" in row.get("domains", []) and row["key"] not in {s["key"] for s in settled}:
+                        batch_numbers |= {row["number"], *row.get("also_numbers", [])}
+                batch_numbers.discard(None)
+                require(len(held_numbers | batch_numbers) <= CONTRACT_MAX_NUMBERS,
+                        f"预留复验失败 {candidate_row['key']}：contract 权威编号在飞 {len(held_numbers | batch_numbers)}/{CONTRACT_MAX_NUMBERS}，容不下 {sorted(batch_numbers - held_numbers)}")
     return remember(conn, request, role, verb, {**decision, "reserved": sorted(selected),
                                                 "reserved_new": decision["selected"],
                                                 "reserved_repair": decision.get("repair_selected", [])})
@@ -254,7 +342,14 @@ def expand(conn, key, expected):
     require(state != "pending", "启动未核实，不得扩写")
     merged = expanded(row, candidate(snapshot, key), snapshot, others)
     decision = next(item for item in queue(conn)["decisions"] if item["key"] == key)
-    require(decision["status"] == "reuse", "；".join(decision["reasons"]))
+    require(decision["status"] in ("reuse", "repair-selected"), "；".join(decision["reasons"]))
+    # A repair enlargement must also respect the team-wide lane in the same
+    # transaction (resumed stopped-writing seats included), so expand()
+    # cannot smuggle a fourth repair past the cap.
+    if is_repair_row(merged) and not is_repair_row(row):
+        _, repairs = capacity_holders(others)
+        require(len(repairs) + 1 <= REPAIR_CAPACITY,
+                "返修线已满（全队共用 3 条）；须等空位（当前在途 " + str(len(repairs)) + " 条）")
     save(conn, merged, state)
     log(conn, role, "expand", merged)
     return {"key": key, "writes": merged["writes"], "domains": merged["domains"], "pr_slot": merged["pr_slot"]}
@@ -272,9 +367,24 @@ def begin_launch(conn, key, expected, request):
     merged = expanded(row, proposed, snapshot, others)
     decision = next(item for item in queue(conn)["decisions"] if item["key"] == key)
     require(decision["status"] in ("reuse", "repair-selected"), "；".join(decision["reasons"]))
-    if decision["status"] == "repair-selected":
-        holders, repairs = capacity_holders(others + [row])
-        require(len(repairs) <= 3, "返修线已满（全队共用 3 条）")
+    # One transaction, one count: expanded() already ran blockers() (both
+    # lanes, contract ceiling, resumed-repair lane counting) against others
+    # with this row as incumbent. Re-assert the repair lane explicitly for
+    # both reuse and repair-selected so a resumed stopped-writing seat can
+    # never slip past on the reuse path.
+    if is_repair_row(merged):
+        if is_repair_row(row):
+            # Incumbent already occupies a lane seat: re-launch on the same
+            # worktree adds nothing (in-flight retained, never double-count).
+            _, repairs = capacity_holders(others + [row])
+            require(len(repairs) <= REPAIR_CAPACITY,
+                    "返修线已满（全队共用 3 条）；当前在途 " + str(len(repairs)) + " 条")
+        else:
+            # Resuming a stopped-writing (new-work) seat as repair: one new
+            # lane occupant. Retain prior lane holders; refuse the fourth.
+            _, repairs = capacity_holders(others)
+            require(len(repairs) + 1 <= REPAIR_CAPACITY,
+                    "返修线已满（全队共用 3 条）；须等空位（当前在途 " + str(len(repairs)) + " 条）")
     route = proposed.get("launch")
     require(isinstance(route, dict) and nonempty(route.get("brief")), "缺派单原文")
     kind = route.get("kind")
@@ -282,7 +392,7 @@ def begin_launch(conn, key, expected, request):
     require(state == "reserved" and kind in ("new", "existing") or
             state == "observed" and kind == "existing" and row.get("prs") and
             not row.get("dispatch") and not row.get("session") or
-            state in ("observed", "confirmed") and kind == "followup" and
+            state in ("reserved", "observed", "confirmed") and kind == "followup" and
             row.get("dispatch") and route.get("dispatch") == row["dispatch"] or
             state in ("reserved", "observed", "confirmed") and kind == "repair" and
             row.get("dispatch") and route.get("dispatch") == row["dispatch"],
