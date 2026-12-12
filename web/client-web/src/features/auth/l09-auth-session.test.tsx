@@ -200,6 +200,30 @@ class L09Fixture {
     this.calls.push(call)
   }
 
+  private holdUntilReleased(signal?: AbortSignal | null): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      let settled = false
+      const cleanup = () => signal?.removeEventListener('abort', onAbort)
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(new DOMException('synthetic request aborted', 'AbortError'))
+      }
+      if (signal?.aborted) {
+        onAbort()
+        return
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      this.holds.push(() => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve()
+      })
+    })
+  }
+
   private async handle(url: URL, init?: RequestInit): Promise<Response> {
     const method = init?.method ?? 'GET'
     const target = labelOf(url.origin)
@@ -308,7 +332,12 @@ class L09Fixture {
       if (behavior === 'hold') {
         const pending = { ...refreshBase, status: -1 }
         this.calls.push(pending)
-        await new Promise<void>((resolve) => { this.holds.push(resolve) })
+        try {
+          await this.holdUntilReleased(init?.signal)
+        } catch (error) {
+          pending.status = 0
+          throw error
+        }
         const pair = this.issue(refreshOwner.account, target)
         pending.status = 200
         return json(200, envelope({
@@ -648,7 +677,6 @@ describe('L09 Web 会话与账号隔离', () => {
       const meSignal = fixture.signalFor('/api/v1/auth/me')
       const refreshSignal = fixture.signalFor('/api/v1/auth/refresh')
       const snapshot = {
-        sameSignal: meSignal === refreshSignal,
         refreshSignalPresent: Boolean(refreshSignal),
         refreshAbortedBefore: refreshSignal?.aborted ?? null,
       }
@@ -661,15 +689,97 @@ describe('L09 Web 会话与账号隔离', () => {
         outcome,
         meAborted: meSignal?.aborted ?? null,
         refreshAborted: refreshSignal?.aborted ?? null,
+        accessRetained: Boolean(localStorage.getItem(accessKey)),
+        refreshRetained: Boolean(localStorage.getItem(refreshKey)),
       }, requestSequence(fixture.calls)).toMatchObject({
-        sameSignal: true,
         refreshSignalPresent: true,
         outcome: 'rejected:AbortError',
         refreshAborted: true,
+        accessRetained: true,
+        refreshRetained: true,
       })
     } finally {
       fixture.releaseHolds()
       await settled.catch(() => undefined)
+    }
+  })
+
+  it('L09_SharedRefresh_FirstCallerAbort_PreservesSecondWaiter', async () => {
+    const fixture = new L09Fixture()
+    const initialPair = seedSession(fixture, serverA, 'alpha')
+    fixture.setMeBehavior('alpha', ['401', '401', 'ok'])
+    fixture.setRefreshBehavior('alpha', ['hold'])
+    vi.stubGlobal('fetch', fixture.fetch)
+    const unauthorized = trackUnauthorized()
+    const callerA = new AbortController()
+    const callerB = new AbortController()
+
+    const settle = (request: Promise<unknown>) => request.then(
+      (value) => ({
+        outcome: 'fulfilled',
+        displayName: (value as { displayName?: string }).displayName ?? null,
+      }),
+      (error: unknown) => ({
+        outcome: `rejected:${error instanceof Error ? error.name : 'Error'}`,
+        displayName: error instanceof Error ? error.message : String(error),
+      }),
+    )
+    const requestA = settle(apiGet('/api/v1/auth/me', { signal: callerA.signal }))
+    let requestB: ReturnType<typeof settle> | undefined
+    try {
+      await waitFor(() => expect(fixture.pendingHolds()).toBe(1))
+      expect(fixture.calls.filter(call =>
+        call.path === '/api/v1/auth/refresh')).toHaveLength(1)
+
+      requestB = settle(apiGet('/api/v1/auth/me', { signal: callerB.signal }))
+      await waitFor(() => expect(fixture.calls.filter(call =>
+        call.path === '/api/v1/auth/me' && call.status === 401)).toHaveLength(2))
+      expect(fixture.calls.filter(call =>
+        call.path === '/api/v1/auth/refresh')).toHaveLength(1)
+
+      callerA.abort()
+      const a = await requestA
+      fixture.releaseHolds()
+      const b = await requestB
+      const rotatedPairPresent = !fixture.matchesStoredPair(initialPair) &&
+        Boolean(localStorage.getItem(accessKey)) &&
+        Boolean(localStorage.getItem(refreshKey))
+      const replayMe = fixture.calls.filter(call =>
+        call.path === '/api/v1/auth/me' && call.status === 200 &&
+        call.accessServer === 'A' && call.accessAccount === 'alpha')
+      const snapshot = {
+        callerA: a.outcome,
+        callerB: b.outcome,
+        callerBIdentity: b.displayName,
+        refreshCalls: fixture.calls.filter(call =>
+          call.path === '/api/v1/auth/refresh').length,
+        meCalls: fixture.calls.filter(call =>
+          call.path === '/api/v1/auth/me').length,
+        replayMeCalls: replayMe.length,
+        replayStoredRefresh: replayMe[0]?.storedRefreshServer ?? 'absent',
+        rotatedPairPresent,
+        unauthorizedCount: unauthorized.count,
+        requests: fixture.calls.map(formatCall),
+      }
+      expect(snapshot, requestSequence(fixture.calls)).toMatchObject({
+        callerA: 'rejected:AbortError',
+        callerB: 'fulfilled',
+        callerBIdentity: 'L09 合成甲',
+        refreshCalls: 1,
+        meCalls: 3,
+        replayMeCalls: 1,
+        replayStoredRefresh: 'A',
+        rotatedPairPresent: true,
+        unauthorizedCount: 0,
+      })
+      assertNoCrossServerTokens(fixture, 'A')
+      expectNoSecretsInDom(fixture)
+    } finally {
+      callerB.abort()
+      fixture.releaseHolds()
+      await requestA.catch(() => undefined)
+      await requestB?.catch(() => undefined)
+      unauthorized.dispose()
     }
   })
 
