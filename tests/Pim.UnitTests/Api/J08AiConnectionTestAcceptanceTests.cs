@@ -337,8 +337,8 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
             ? encoded[(encoded.IndexOf(',') + 1)..]
             : encoded;
         var bytes = Convert.FromBase64String(payload);
-        Assert.Equal(ConnectionTestMedia.Audio, bytes);
-        Assert.Equal(ConnectionTestMedia.AudioSha256,
+        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.Audio, bytes);
+        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.AudioSha256,
             Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
     }
 
