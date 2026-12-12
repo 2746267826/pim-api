@@ -907,10 +907,19 @@ export function GlobalSearchPage() {
     // append the URL must stay on the last loaded page so retry asks for the same
     // page instead of advancing again (which would also trigger the restore effect).
     const nextPage = loadedPage + 1
+    const requestedGeneration = retryGeneration.current
     // fetchNextPage resolves with an error result instead of rejecting, so gate the
     // URL writeback on the result; a failed append must keep the previous page.
     const result = await search.fetchNextPage()
     if (result.isError) return
+    const landedPage = result.data?.pages.find((loaded) => loaded.page === nextPage)
+    // A continuation that first revealed the complete revision belongs to
+    // the reopen flow: never write its page number back to the URL, or the
+    // restored page=2 would drive auto-continuation on the reopened window.
+    if (landedPage?.firstRevisionOnAppend) return
+    // The window changed while this continuation was in flight (reopen page
+    // correction or a new search term); its late completion must not win.
+    if (requestedGeneration !== retryGeneration.current) return
     const currentWindow = latestSearchWindow.current
     if (!currentWindow || !sameSearchWindow(currentWindow, requestedWindow)) return
     // A deep link may need several pages; retrying an intermediate page must not
