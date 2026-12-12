@@ -1,0 +1,515 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Logging;
+using Pim.Core.Ai;
+using Pim.Core.Common;
+using Pim.UnitTests.Harness.RealDb;
+using Xunit;
+
+namespace Pim.UnitTests.Api;
+
+/// <summary>
+/// J08 API acceptance against one throwaway PostgreSQL database and one synthetic loopback
+/// Kestrel provider. Nothing here contacts a third-party model or writes to pim_prod/pim_test.
+/// </summary>
+public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
+{
+    private const string SyntheticPngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR42mO4o6FBU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAIahsD0l4r5QAAAAAElFTkSuQmCC";
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private readonly SemaphoreSlim _hostGate = new(1, 1);
+    private J08AcceptanceHost? _host;
+
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    [SkippableFact]
+    public async Task AdminSavedRevisionReplaysOneAuditedProbeWithoutEchoingTheCredential()
+    {
+        var host = await HostAsync();
+        var admin = await SeedAdminAsync(host, "j08-replay-admin");
+        var secret = "j08-synthetic-" + Guid.NewGuid().ToString("N");
+        var model = await CreateModelAsync(admin, host.Provider, "text-main", secret);
+        await EnableRuntimeAsync(admin);
+
+        var modelList = await admin.GetAsync("/api/v1/ai/models");
+        var modelListBody = await modelList.Content.ReadAsStringAsync();
+        Assert.Equal(HttpStatusCode.OK, modelList.StatusCode);
+        Assert.True(model.HasApiKey);
+        Assert.DoesNotContain(secret, modelListBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("apiKeySecret", modelListBody, StringComparison.OrdinalIgnoreCase);
+
+        var requestId = Guid.NewGuid();
+        var first = await PostTestAsync(admin, model.Id, requestId, model.Revision, AiModelCapability.Text);
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        Assert.NotNull(first.Result);
+        Assert.Equal(AiConnectionTestStatus.Succeeded, first.Result!.Status);
+        Assert.Equal("text-minimal", first.Result.Probe);
+        Assert.True(first.Result.ProviderAttempted);
+        Assert.False(first.Result.Replayed);
+        Assert.Equal("OK", first.Result.ResponsePreview);
+        Assert.Equal(1, host.Provider.Calls("text-main"));
+        Assert.Equal("Bearer " + secret, host.Provider.Authorization("text-main"));
+        Assert.DoesNotContain(secret, first.Body, StringComparison.Ordinal);
+
+        var latest = await ReadDataAsync<AiConnectionTestResultDto>(await admin.GetAsync(
+            $"/api/v1/ai/models/{model.Id}/connection-tests/latest?revision={model.Revision}&capability=Text"));
+        var latestByRequest = await ReadDataAsync<AiConnectionTestResultDto>(await admin.GetAsync(
+            $"/api/v1/ai/models/{model.Id}/connection-tests/latest?revision={model.Revision}&capability=Text&clientRequestId={requestId}"));
+        Assert.Equal(first.Result.LogId, latest.LogId);
+        Assert.Equal(first.Result.LogId, latestByRequest.LogId);
+
+        var replay = await PostTestAsync(admin, model.Id, requestId, model.Revision, AiModelCapability.Text);
+        Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
+        Assert.NotNull(replay.Result);
+        Assert.True(replay.Result!.Replayed);
+        Assert.Equal(first.Result.LogId, replay.Result.LogId);
+        Assert.Equal(1, host.Provider.Calls("text-main"));
+        Assert.DoesNotContain(secret, replay.Body, StringComparison.Ordinal);
+
+        var log = await admin.GetAsync($"/api/v1/ai/requests/{first.Result.LogId}");
+        var logBody = await log.Content.ReadAsStringAsync();
+        var detail = JsonSerializer.Deserialize<ApiResponse<AiRequestLogDetailDto>>(logBody, Json)!.Data!;
+        Assert.Equal("ai.connection-test", detail.Purpose);
+        Assert.Equal(AiRequestStatus.Succeeded, detail.Status);
+        Assert.Equal(model.Id, detail.ModelProfileId);
+        Assert.Equal(model.Revision, detail.ModelRevision);
+        Assert.Equal("OK", detail.ResponseText);
+        Assert.DoesNotContain(secret, logBody, StringComparison.Ordinal);
+
+        var mismatchedIdentity = await admin.PostAsJsonAsync(
+            $"/api/v1/ai/models/{model.Id}/connection-test",
+            new AiConnectionTestRequest(requestId, model.Revision, AiModelCapability.Vision));
+        Assert.Equal(HttpStatusCode.Conflict, mismatchedIdentity.StatusCode);
+        Assert.Equal(1, host.Provider.Calls("text-main"));
+    }
+
+    [SkippableFact]
+    public async Task SavingANewRevisionRejectsAStaleProbeAndOrdinaryAccountsBeforeAnyUpstreamCall()
+    {
+        var host = await HostAsync();
+        var admin = await SeedAdminAsync(host, "j08-revision-admin");
+        var secret = "j08-revision-" + Guid.NewGuid().ToString("N");
+        var model = await CreateModelAsync(admin, host.Provider, "revision", secret);
+        await EnableRuntimeAsync(admin);
+
+        var ordinary = await AuthRegistrationTestHost.SeedAndLoginAsync(host.Factory,
+            "j08-ordinary-" + Guid.NewGuid().ToString("N"));
+        using var ordinaryClient = AuthRegistrationTestHost.Authed(host.Factory, ordinary.AccessToken);
+        var forbidden = await ordinaryClient.PostAsJsonAsync(
+            $"/api/v1/ai/models/{model.Id}/connection-test",
+            new AiConnectionTestRequest(Guid.NewGuid(), model.Revision, AiModelCapability.Text));
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+        Assert.Equal(0, host.Provider.Calls("revision"));
+
+        var updateResponse = await admin.PutAsJsonAsync($"/api/v1/ai/models/{model.Id}",
+            new SaveAiModelRequest(model.Name, model.BaseUrl, model.Model, true, model.Capabilities,
+                model.TimeoutSeconds, model.MaxOutputTokens, ExpectedRevision: model.Revision));
+        var updateBody = await updateResponse.Content.ReadAsStringAsync();
+        Assert.Equal(HttpStatusCode.OK, updateResponse.StatusCode);
+        var updated = JsonSerializer.Deserialize<ApiResponse<AiModelDto>>(updateBody, Json)!.Data!;
+        Assert.NotEqual(model.Revision, updated.Revision);
+        Assert.True(updated.HasApiKey);
+        Assert.DoesNotContain(secret, updateBody, StringComparison.Ordinal);
+
+        var stale = await admin.PostAsJsonAsync($"/api/v1/ai/models/{model.Id}/connection-test",
+            new AiConnectionTestRequest(Guid.NewGuid(), model.Revision, AiModelCapability.Text));
+        var staleBody = await stale.Content.ReadAsStringAsync();
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        Assert.Contains("40901", staleBody, StringComparison.Ordinal);
+        Assert.Equal(0, host.Provider.Calls("revision"));
+
+        var current = await PostTestAsync(admin, model.Id, Guid.NewGuid(), updated.Revision,
+            AiModelCapability.Text);
+        Assert.Equal(HttpStatusCode.OK, current.StatusCode);
+        Assert.Equal(AiConnectionTestStatus.Succeeded, current.Result!.Status);
+        Assert.Equal(1, host.Provider.Calls("revision"));
+    }
+
+    [SkippableTheory]
+    [InlineData(401, "auth_failed")]
+    [InlineData(429, "rate_limited")]
+    [InlineData(500, "provider_unavailable")]
+    public async Task ProviderAuthRateLimitAndServerErrorsAreClassifiedWithOneAttempt(int status,
+        string expectedCode)
+    {
+        var host = await HostAsync();
+        var admin = await SeedAdminAsync(host, "j08-http-" + status);
+        var scenario = "http-" + status;
+        var model = await CreateModelAsync(admin, host.Provider, scenario,
+            "j08-http-secret-" + Guid.NewGuid().ToString("N"));
+        await EnableRuntimeAsync(admin);
+
+        var result = await PostTestAsync(admin, model.Id, Guid.NewGuid(), model.Revision,
+            AiModelCapability.Text);
+
+        Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+        Assert.NotNull(result.Result);
+        Assert.Equal(AiConnectionTestStatus.Failed, result.Result!.Status);
+        Assert.Equal(expectedCode, result.Result.ErrorCode);
+        Assert.True(result.Result.ProviderAttempted);
+        Assert.Equal(1, host.Provider.Calls(scenario));
+        Assert.Contains("HTTP " + status, result.Result.ErrorMessage, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task TimeoutIsReportedAsTimedOutWithProviderAttemptAndNoRetry()
+    {
+        var host = await HostAsync();
+        var admin = await SeedAdminAsync(host, "j08-timeout-admin");
+        var model = await CreateModelAsync(admin, host.Provider, "timeout",
+            "j08-timeout-secret-" + Guid.NewGuid().ToString("N"), timeoutSeconds: 1);
+        await EnableRuntimeAsync(admin);
+
+        var stopwatch = Stopwatch.StartNew();
+        var result = await PostTestAsync(admin, model.Id, Guid.NewGuid(), model.Revision,
+            AiModelCapability.Text);
+        stopwatch.Stop();
+
+        Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+        Assert.NotNull(result.Result);
+        Assert.Equal(AiConnectionTestStatus.TimedOut, result.Result!.Status);
+        Assert.Equal("timeout", result.Result.ErrorCode);
+        Assert.True(result.Result.ProviderAttempted);
+        Assert.Equal(1, host.Provider.Calls("timeout"));
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(15), stopwatch.Elapsed.ToString());
+    }
+
+    [SkippableFact]
+    public async Task HttpTwoHundredWithUnparseableBodyIsAFailureAndTheRawBodyIsAudited()
+    {
+        var host = await HostAsync();
+        var admin = await SeedAdminAsync(host, "j08-invalid-admin");
+        var model = await CreateModelAsync(admin, host.Provider, "invalid",
+            "j08-invalid-secret-" + Guid.NewGuid().ToString("N"));
+        await EnableRuntimeAsync(admin);
+
+        var result = await PostTestAsync(admin, model.Id, Guid.NewGuid(), model.Revision,
+            AiModelCapability.Text);
+
+        Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+        Assert.NotNull(result.Result);
+        Assert.Equal(AiConnectionTestStatus.Failed, result.Result!.Status);
+        Assert.Equal("invalid_response", result.Result.ErrorCode);
+        Assert.True(result.Result.ProviderAttempted);
+        Assert.Null(result.Result.ResponsePreview);
+        Assert.Equal(1, host.Provider.Calls("invalid"));
+
+        var log = await ReadDataAsync<AiRequestLogDetailDto>(
+            await admin.GetAsync($"/api/v1/ai/requests/{result.Result.LogId}"));
+        Assert.Equal(AiRequestStatus.Failed, log.Status);
+        Assert.Contains("not-json-but-http-200", log.ResponseRawJson, StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task TranscriptionSuccessRequiresTheBuiltInSampleAndMismatchesFail()
+    {
+        var host = await HostAsync();
+        var admin = await SeedAdminAsync(host, "j08-asr-admin");
+        var mismatch = await CreateModelAsync(admin, host.Provider, "asr-mismatch",
+            "j08-asr-secret-" + Guid.NewGuid().ToString("N"),
+            capabilities: [AiModelCapability.Transcription], model: "mimo-v2.5-asr",
+            asrPresetId: "mimo-asr");
+        await EnableRuntimeAsync(admin);
+
+        var mismatchResult = await PostTestAsync(admin, mismatch.Id, Guid.NewGuid(), mismatch.Revision,
+            AiModelCapability.Transcription);
+
+        Assert.Equal(HttpStatusCode.OK, mismatchResult.StatusCode);
+        Assert.NotNull(mismatchResult.Result);
+        Assert.Equal(AiConnectionTestStatus.Failed, mismatchResult.Result!.Status);
+        Assert.Equal("asr_probe_mismatch", mismatchResult.Result.ErrorCode);
+        Assert.Equal("asr-speech-mp3", mismatchResult.Result.Probe);
+        Assert.True(mismatchResult.Result.ProviderAttempted);
+        Assert.Equal(1, host.Provider.Calls("asr-mismatch"));
+        Assert.Contains("input_audio", host.Provider.Body("asr-mismatch"), StringComparison.Ordinal);
+
+        var matching = await CreateModelAsync(admin, host.Provider, "asr-match",
+            "j08-asr-match-secret-" + Guid.NewGuid().ToString("N"),
+            capabilities: [AiModelCapability.Transcription], model: "mimo-v2.5-asr",
+            asrPresetId: "mimo-asr");
+        var matchResult = await PostTestAsync(admin, matching.Id, Guid.NewGuid(), matching.Revision,
+            AiModelCapability.Transcription);
+
+        Assert.Equal(HttpStatusCode.OK, matchResult.StatusCode);
+        Assert.Equal(AiConnectionTestStatus.Succeeded, matchResult.Result!.Status);
+        Assert.Equal(1, host.Provider.Calls("asr-match"));
+    }
+
+    [SkippableFact]
+    public async Task VisionProbeCarriesTheSyntheticThirtyTwoPixelPng()
+    {
+        var host = await HostAsync();
+        var admin = await SeedAdminAsync(host, "j08-vision-admin");
+        var secret = "j08-vision-secret-" + Guid.NewGuid().ToString("N");
+        var model = await CreateModelAsync(admin, host.Provider, "vision", secret,
+            capabilities: [AiModelCapability.Vision]);
+        await EnableRuntimeAsync(admin);
+
+        var result = await PostTestAsync(admin, model.Id, Guid.NewGuid(), model.Revision,
+            AiModelCapability.Vision);
+
+        Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+        Assert.NotNull(result.Result);
+        Assert.Equal(AiConnectionTestStatus.Succeeded, result.Result!.Status);
+        Assert.Equal("vision-32x32-png", result.Result.Probe);
+        Assert.True(result.Result.ProviderAttempted);
+        Assert.Equal(1, host.Provider.Calls("vision"));
+        Assert.Equal("Bearer " + secret, host.Provider.Authorization("vision"));
+
+        using var body = JsonDocument.Parse(host.Provider.Body("vision"));
+        var imageUrl = body.RootElement.GetProperty("messages").EnumerateArray()
+            .SelectMany(message => message.GetProperty("content").EnumerateArray())
+            .Where(part => part.TryGetProperty("type", out var type) && type.GetString() == "image_url")
+            .Select(part => part.GetProperty("image_url").GetProperty("url").GetString())
+            .Single();
+        Assert.NotNull(imageUrl);
+        Assert.StartsWith("data:image/png;base64,", imageUrl, StringComparison.Ordinal);
+        var png = Convert.FromBase64String(imageUrl!["data:image/png;base64,".Length..]);
+        var expected = Convert.FromBase64String(SyntheticPngBase64);
+        Assert.Equal(expected, png);
+        Assert.Equal(32u, BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(16, 4)));
+        Assert.Equal(32u, BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(20, 4)));
+        Assert.DoesNotContain(secret, host.Provider.Body("vision"), StringComparison.Ordinal);
+    }
+
+    private async Task<J08AcceptanceHost> HostAsync()
+    {
+        if (_host is not null) return _host;
+        await _hostGate.WaitAsync();
+        try
+        {
+            if (_host is not null) return _host;
+            RealDbTestConnection.SkipIfUnavailable();
+            _host = await J08AcceptanceHost.CreateAsync();
+            return _host;
+        }
+        finally
+        {
+            _hostGate.Release();
+        }
+    }
+
+    private static async Task<HttpClient> SeedAdminAsync(J08AcceptanceHost host, string prefix)
+    {
+        var session = await AuthRegistrationTestHost.SeedAndLoginAsync(host.Factory,
+            prefix + "-" + Guid.NewGuid().ToString("N"), "admin");
+        return AuthRegistrationTestHost.Authed(host.Factory, session.AccessToken);
+    }
+
+    private static async Task<AiModelDto> CreateModelAsync(HttpClient admin, J08LoopbackProvider provider,
+        string scenario, string secret, AiModelCapability[]? capabilities = null,
+        string model = "j08-loopback-model", int timeoutSeconds = 5, string? asrPresetId = null)
+    {
+        var response = await admin.PostAsJsonAsync("/api/v1/ai/models",
+            new SaveAiModelRequest("J08 " + scenario + " " + Guid.NewGuid().ToString("N"),
+                provider.Address + "/" + scenario + "/v1", model, true,
+                capabilities ?? [AiModelCapability.Text], timeoutSeconds, 64, secret,
+                AsrPresetId: asrPresetId));
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.DoesNotContain(secret, body, StringComparison.Ordinal);
+        return JsonSerializer.Deserialize<ApiResponse<AiModelDto>>(body, Json)!.Data!;
+    }
+
+    private static async Task EnableRuntimeAsync(HttpClient admin)
+    {
+        var settings = await ReadDataAsync<AiModelSettingsDto>(
+            await admin.GetAsync("/api/v1/ai/model-settings"));
+        await ReadDataAsync<AiModelSettingsDto>(await admin.PutAsJsonAsync("/api/v1/ai/model-settings",
+            new SaveAiModelSettingsRequest(settings.Revision, true, null, null, null)));
+    }
+
+    private static async Task<(HttpStatusCode StatusCode, AiConnectionTestResultDto? Result, string Body)>
+        PostTestAsync(HttpClient client, Guid modelId, Guid requestId, Guid revision,
+            AiModelCapability capability)
+    {
+        var response = await client.PostAsJsonAsync($"/api/v1/ai/models/{modelId}/connection-test",
+            new AiConnectionTestRequest(requestId, revision, capability));
+        var body = await response.Content.ReadAsStringAsync();
+        var result = response.StatusCode == HttpStatusCode.OK
+            ? JsonSerializer.Deserialize<ApiResponse<AiConnectionTestResultDto>>(body, Json)?.Data
+            : null;
+        return (response.StatusCode, result, body);
+    }
+
+    private static async Task<T> ReadDataAsync<T>(HttpResponseMessage response)
+    {
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var envelope = JsonSerializer.Deserialize<ApiResponse<T>>(body, Json);
+        Assert.NotNull(envelope?.Data);
+        return envelope!.Data!;
+    }
+
+    public async Task DisposeAsync()
+    {
+        if (_host is not null) await _host.DisposeAsync();
+        _hostGate.Dispose();
+    }
+
+    internal sealed class J08AcceptanceHost : IAsyncDisposable
+    {
+        private readonly string _root;
+
+        private J08AcceptanceHost(TempMigrationDatabase database, J08LoopbackProvider provider,
+            WebApplicationFactory<Program> factory, string root)
+        {
+            Database = database;
+            Provider = provider;
+            Factory = factory;
+            _root = root;
+        }
+
+        public TempMigrationDatabase Database { get; }
+        public J08LoopbackProvider Provider { get; }
+        public WebApplicationFactory<Program> Factory { get; }
+
+        public static async Task<J08AcceptanceHost> CreateAsync()
+        {
+            var database = await TempMigrationDatabase.CreateAsync("test_j08_acceptance");
+            await database.MigrateAsync();
+            var provider = new J08LoopbackProvider();
+            await provider.StartAsync();
+            var root = Path.Combine(Path.GetTempPath(), "pim-j08-acceptance",
+                Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            WebApplicationFactory<Program>? factory = null;
+            try
+            {
+                factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+                    builder.UseEnvironment("Test")
+                        .UseSetting("DisableHangfire", "true")
+                        .UseSetting("Database:Migrations:FailFast", "false")
+                        .UseSetting("ConnectionStrings:DefaultConnection", database.ConnectionString)
+                        .UseSetting("DataProtection:KeysPath", Path.Combine(root, "keys"))
+                        .UseSetting("NativeNotes:StorageRoot", Path.Combine(root, "native-notes"))
+                        .UseSetting("ManagedStorage:Root", Path.Combine(root, "managed-storage"))
+                        .UseSetting("Logging:LogDir", Path.Combine(root, "logs"))
+                        .UseSetting("PIM_OPS_KEY", "j08-temporary-ops-key")
+                        .UseSetting("PIM_OPS_RO_CONNECTION", database.ConnectionString)
+                        .UseSetting("GitHub:Repo", "invalid/invalid-test-repo-xyz")
+                        .UseSetting("Auth:Setup:LogBootstrapToken", "false"));
+                using (var warm = factory.CreateClient())
+                {
+                    Assert.NotNull(warm);
+                }
+                return new J08AcceptanceHost(database, provider, factory, root);
+            }
+            catch
+            {
+                factory?.Dispose();
+                await provider.DisposeAsync();
+                await database.DisposeAsync();
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+                throw;
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            Factory.Dispose();
+            await Provider.DisposeAsync();
+            await Database.DisposeAsync();
+            if (Directory.Exists(_root)) Directory.Delete(_root, true);
+        }
+    }
+
+    internal sealed class J08LoopbackProvider : IAsyncDisposable
+    {
+        private readonly ConcurrentDictionary<string, int> _calls = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, string> _authorizations = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, string> _bodies = new(StringComparer.Ordinal);
+        private WebApplication? _app;
+
+        public string Address { get; private set; } = "";
+
+        public int Calls(string scenario) => _calls.TryGetValue(scenario, out var value) ? value : 0;
+
+        public string Authorization(string scenario) =>
+            _authorizations.TryGetValue(scenario, out var value) ? value : "";
+
+        public string Body(string scenario) =>
+            _bodies.TryGetValue(scenario, out var value) ? value : "";
+
+        public async Task StartAsync()
+        {
+            var builder = WebApplication.CreateBuilder();
+            builder.Logging.ClearProviders();
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+            var app = builder.Build();
+            app.MapPost("/{scenario}/v1/chat/completions", HandleAsync);
+            await app.StartAsync();
+            _app = app;
+            Address = app.Urls.Single();
+        }
+
+        private async Task<IResult> HandleAsync(string scenario, HttpContext request)
+        {
+            var body = await new StreamReader(request.Request.Body, Encoding.UTF8).ReadToEndAsync();
+            var call = _calls.AddOrUpdate(scenario, 1, static (_, value) => value + 1);
+            _authorizations[scenario] = request.Request.Headers.Authorization.ToString();
+            _bodies[scenario] = body;
+
+            switch (scenario)
+            {
+                case "http-401":
+                    return Results.Json(new { error = new { message = "synthetic unauthorized" } },
+                        statusCode: 401);
+                case "http-429":
+                    request.Response.Headers["Retry-After"] = "0";
+                    return Results.Json(new { error = new { message = "synthetic rate limit" } },
+                        statusCode: 429);
+                case "http-500":
+                    return Results.Json(new { error = new { message = "synthetic server error" } },
+                        statusCode: 500);
+                case "invalid":
+                    return Results.Text("not-json-but-http-200", "application/json");
+                case "timeout":
+                    await Task.Delay(TimeSpan.FromSeconds(30), request.RequestAborted);
+                    return Results.StatusCode(200);
+                case "asr-mismatch":
+                    return Results.Json(Completion("OK"));
+                case "asr-match":
+                    return Results.Json(Completion("Connection test."));
+                case "revision":
+                case "text-main":
+                case "vision":
+                    return Results.Json(Completion("OK"));
+                default:
+                    return Results.Json(Completion("OK"));
+            }
+        }
+
+        private static object Completion(string text) => new
+        {
+            id = "chatcmpl-j08-" + Guid.NewGuid().ToString("N"),
+            @object = "chat.completion",
+            created = 1780000000,
+            model = "j08-loopback-model",
+            choices = new[]
+            {
+                new
+                {
+                    index = 0,
+                    finish_reason = "stop",
+                    message = new { role = "assistant", content = text }
+                }
+            },
+            usage = new { prompt_tokens = 2, completion_tokens = 1, total_tokens = 3 }
+        };
+
+        public async ValueTask DisposeAsync()
+        {
+            if (_app is not null) await _app.DisposeAsync();
+        }
+    }
+}
