@@ -68,7 +68,9 @@ public class FileProviderBindingServiceTests
         Assert.Equal("connected", builtin.Status);
         Assert.Null(builtin.TokenExpiresAt);
         var provider = Assert.Single(providers.Where(item => item.Provider == "onedrive"));
-        Assert.True(provider.IsDefault);
+        // WO-K01：内置在创建时已落库为默认，预置的云盘行（从未被设默认）不再被读回临时晋升。
+        Assert.True(builtin.IsDefault);
+        Assert.False(provider.IsDefault);
         Assert.DoesNotContain(providers, item => item.ClientId == "cid-other");
         Assert.Equal("onedrive", provider.Provider);
         Assert.Equal("cid-mine", provider.ClientId);
@@ -88,5 +90,63 @@ public class FileProviderBindingServiceTests
             () => service.ListProvidersAsync());
 
         Assert.Equal(1002, error.ErrorCode);
+    }
+
+    /// <summary>
+    /// WO-K01-FILES-E2E：新账号首次打开文件列表时，内置存储必须**服务端落库**为默认落点，
+    /// 而不是只在本次响应的 effective 计算里临时标成默认（GET 读回必须与库内状态一致）。
+    /// </summary>
+    [Fact]
+    public async Task ListProvidersAsync_NewUserBuiltinIsPersistedDefault()
+    {
+        PimDbContext.RegisterModuleAssembly(typeof(FileProviderEntity).Assembly);
+        var options = new DbContextOptionsBuilder<PimDbContext>()
+            .UseInMemoryDatabase($"file-binding-{Guid.NewGuid()}")
+            .Options;
+        await using var db = new PimDbContext(options);
+        var service = CreateService(db, UserId);
+
+        var providers = await service.ListProvidersAsync();
+
+        var builtin = Assert.Single(providers);
+        Assert.Equal("local", builtin.Provider);
+        Assert.Equal("connected", builtin.Status);
+        Assert.True(builtin.IsDefault);
+
+        await using var reader = new PimDbContext(options);
+        var stored = await reader.Set<FileProviderEntity>().AsNoTracking().SingleAsync();
+        Assert.Equal("local", stored.Provider);
+        Assert.True(stored.IsDefault);
+    }
+
+    /// <summary>
+    /// WO-K01-FILES-E2E：内置存储已是默认时，连接合成云盘不得抢占默认落点（原默认不动），
+    /// 直到用户显式调用 POST /providers/{id}/default 切换。
+    /// </summary>
+    [Fact]
+    public async Task ListProvidersAsync_ConnectedCloudDoesNotStealBuiltinDefault()
+    {
+        await using var db = CreateDb();
+        var service = CreateService(db, UserId);
+        var before = Assert.Single(await service.ListProvidersAsync());
+        Assert.True(before.IsDefault);
+
+        db.Set<FileProviderEntity>().Add(new FileProviderEntity
+        {
+            UserId = UserId,
+            Provider = "onedrive",
+            AccountId = "acc-k01",
+            Status = "connected",
+            IsDefault = false,
+            CreatedAt = DateTimeOffset.UtcNow.AddMinutes(1),
+        });
+        await db.SaveChangesAsync();
+
+        var providers = await service.ListProvidersAsync();
+
+        Assert.Equal(2, providers.Count);
+        Assert.True(providers.Single(provider => provider.Id == before.Id).IsDefault);
+        Assert.False(providers.Single(provider => provider.Provider == "onedrive").IsDefault);
+        Assert.Single(providers.Where(provider => provider.IsDefault));
     }
 }

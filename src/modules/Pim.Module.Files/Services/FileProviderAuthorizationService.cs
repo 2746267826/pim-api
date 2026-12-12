@@ -342,8 +342,13 @@ public sealed class FileProviderAuthorizationService
 
         if (wasDefault)
         {
-            // 默认账号被删掉后必须补位，否则附件/闪念会「没有落点」
-            var replacement = await FileProviderLookup.FindDefaultAsync(_db, userId, ct: ct);
+            // 默认账号被删掉后补位到下一个已连接云盘（WO-K01 原默认不动的断开例外：
+            // 原默认已不存在，必须有明确落点）；无云盘时由 FindDefault 回退内置存储且不误标云盘。
+            var replacement = await _db.Set<FileProviderEntity>()
+                .Where(row => row.UserId == userId && row.Status == "connected" && row.Provider != "local")
+                .OrderBy(row => row.CreatedAt)
+                .FirstOrDefaultAsync(ct)
+                ?? await FileProviderLookup.FindDefaultAsync(_db, userId, ct: ct);
             if (replacement is not null)
             {
                 replacement.IsDefault = true;
@@ -389,13 +394,17 @@ public sealed class FileProviderAuthorizationService
             existingSameAccount.ClientId = provider.ClientId ?? existingSameAccount.ClientId;
 
             // 复用的行可能不是默认落点（例如它在迁移回填时处于 expired、本来是 false）。
-            // 若整个用户没有任何默认账号，这里必须补上，否则附件/闪念会「没有落点」。
+            // WO-K01：用户已有默认（包括内置存储）时原默认不动；仅当全用户无默认时才补位，
+            // 且补位必须经 BuiltinLocalAccount 落库为默认，避免新连接云盘抢占原默认。
             var userHasDefault = await _db.Set<FileProviderEntity>()
                 .AnyAsync(row => row.UserId == existingSameAccount.UserId
                     && row.IsDefault
                     && row.Id != existingSameAccount.Id, ct);
             if (!userHasDefault)
             {
+                // 重绑复用分支**不新建**任何行：把复用行本身升为默认（旧补位语义）。
+                // WO-K01 复验 48938032614/48939711301 的唯一 Files 回归正是这里凭空
+                // 多建一行内置导致同账号行数变 2；新建账号分支才经 BuiltinLocalAccount 补位。
                 existingSameAccount.IsDefault = true;
             }
 
@@ -414,8 +423,7 @@ public sealed class FileProviderAuthorizationService
             .AnyAsync(row => row.UserId == provider.UserId && row.IsDefault && row.Id != provider.Id, ct);
         if (!hasDefault)
         {
-            // 第一个连接成功的账号自动成为默认落点
-            provider.IsDefault = true;
+            await BuiltinLocalAccount.EnsureAsync(_db, provider.UserId, ct);
         }
 
         await _db.SaveChangesAsync(ct);

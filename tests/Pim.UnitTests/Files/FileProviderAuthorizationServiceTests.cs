@@ -159,8 +159,10 @@ public class FileProviderAuthorizationServiceTests
         Assert.Null(provider.PendingAuthorizationSecretEncrypted);
         Assert.Null(provider.UserCode);
         Assert.True(provider.TokenExpiresAt > Now.AddMinutes(30));
-        // 第一个连接成功的账号自动成为附件/闪念的默认落点
-        Assert.True(provider.IsDefault);
+        // WO-K01：仅连接云盘不再自动成为默认；无默认时补位落到内置存储（显式 SetDefault 才切默认）
+        Assert.False(provider.IsDefault);
+        var builtinAfterConnect = await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(p => p.Provider == "local" && p.UserId == UserId);
+        Assert.True(builtinAfterConnect.IsDefault);
     }
 
     [Fact]
@@ -322,7 +324,12 @@ public class FileProviderAuthorizationServiceTests
         graph.Me = new OneDriveAccountInfo("acc-2", "Second User");
         var second = await service.StartAsync(UserId, "onedrive", "cid-1");
         await service.GetStatusAsync(UserId, second.ProviderId);
-        Assert.True((await db.Set<FileProviderEntity>().SingleAsync(p => p.Id == first.ProviderId)).IsDefault);
+        // WO-K01：连接两条云盘都不自动成为默认，落点仍在内置存储上。
+        var builtinRow = await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(p => p.Provider == "local" && p.UserId == UserId);
+        Assert.True(builtinRow.IsDefault);
+        Assert.False((await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(p => p.Id == first.ProviderId)).IsDefault);
+        await service.SetDefaultAsync(UserId, first.ProviderId);
+        Assert.True((await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(p => p.Id == first.ProviderId)).IsDefault);
 
         await service.DisconnectAsync(UserId, first.ProviderId);
 
@@ -439,5 +446,40 @@ public class FileProviderAuthorizationServiceTests
             () => service.StartAsync(UserId, "google", null));
 
         Assert.Equal(0, await db.Set<FileProviderEntity>().CountAsync());
+    }
+
+    /// <summary>
+    /// WO-K01-FILES-E2E：内置存储已是默认落点时，新连接的云盘账号不得自动成为默认；
+    /// 显式 SetDefault 才切换，且切换后 GET 读回与库内状态一致（原默认服务端清除）。
+    /// </summary>
+    [Fact]
+    public async Task MarkConnected_AfterBuiltinDefault_DoesNotStealDefault_UntilExplicitSwitch()
+    {
+        await using var db = CreateDb();
+        var graph = new FakeOneDriveGraphClient();
+        var service = CreateService(db, graph);
+
+        var builtin = await BuiltinLocalAccount.EnsureAsync(db, UserId, default);
+        Assert.True((await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(p => p.Id == builtin.Id)).IsDefault);
+
+        var start = await service.StartAsync(UserId, "onedrive", "cid-1");
+        var status = await service.GetStatusAsync(UserId, start.ProviderId);
+        Assert.Equal("connected", status.Status);
+
+        var rowsAfterConnect = await db.Set<FileProviderEntity>().AsNoTracking()
+            .Where(p => p.UserId == UserId).ToListAsync();
+        var cloudAfterConnect = rowsAfterConnect.Single(p => p.Id == start.ProviderId);
+        Assert.Equal("connected", cloudAfterConnect.Status);
+        Assert.False(cloudAfterConnect.IsDefault);
+        Assert.True(rowsAfterConnect.Single(p => p.Id == builtin.Id).IsDefault);
+        Assert.Single(rowsAfterConnect.Where(p => p.IsDefault));
+
+        await service.SetDefaultAsync(UserId, start.ProviderId);
+
+        var rowsAfterSwitch = await db.Set<FileProviderEntity>().AsNoTracking()
+            .Where(p => p.UserId == UserId).ToListAsync();
+        Assert.Single(rowsAfterSwitch.Where(p => p.IsDefault));
+        Assert.True(rowsAfterSwitch.Single(p => p.Id == start.ProviderId).IsDefault);
+        Assert.False(rowsAfterSwitch.Single(p => p.Id == builtin.Id).IsDefault);
     }
 }

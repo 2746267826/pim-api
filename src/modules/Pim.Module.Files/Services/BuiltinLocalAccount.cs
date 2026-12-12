@@ -17,10 +17,13 @@ public static class BuiltinLocalAccount
         var id = LocalFileProvider.IdFor(userId);
         var existing = await db.Set<FileProviderEntity>().AsNoTracking().SingleOrDefaultAsync(item => item.Id == id && item.UserId == userId, ct);
         if (existing is not null) return existing;
+        var hasDefault = await db.Set<FileProviderEntity>()
+            .AsNoTracking()
+            .AnyAsync(item => item.UserId == userId && item.IsDefault, ct);
         var row = new FileProviderEntity
         {
             Id = id, UserId = userId, Provider = LocalFileProvider.Key, AccountId = "builtin", AccountName = "内置存储（服务器）",
-            Status = "connected", IsDefault = false
+            Status = "connected", IsDefault = !hasDefault
         };
         db.Add(row);
         db.Add(new FileItemEntity { ProviderId = id, ExternalFileId = LocalFileStore.RootId, Name = "内置存储", Path = "/", ItemType = "folder" });
