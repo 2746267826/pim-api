@@ -2776,6 +2776,7 @@ describe('GlobalSearchPage', () => {
       .mockResolvedValueOnce(firstRebuilt)
       .mockResolvedValueOnce(thirdPage)
 
+    vi.useFakeTimers({ shouldAdvanceTime: true })
     page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=2')
 
     expect(await screen.findByText('笔记 0')).toBeTruthy()
@@ -2784,12 +2785,6 @@ describe('GlobalSearchPage', () => {
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
     await waitFor(() => expect(screen.getByText('任务 0')).toBeTruthy())
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
-    // eslint-disable-next-line no-console
-    console.log('PREFIX-DIAG', JSON.stringify({
-      calls: searchApiMock.query.mock.calls.map((call) => [call[0].page, call[0].resultSetRevision ?? null]),
-      body: document.body.textContent?.slice(0, 900),
-    }))
     expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
     // The prefix is rebuilt continuously: page 1 identities are present and
     // the partial T20-T39 slice is replaced by the R page-2 slice.
@@ -2802,6 +2797,7 @@ describe('GlobalSearchPage', () => {
     expect(screen.getAllByText('任务 39')).toHaveLength(1)
     expect(screen.getAllByText('笔记 0')).toHaveLength(1)
     expect(screen.getByText('已加载 60 / 60 条')).toBeTruthy()
+    vi.useRealTimers()
   })
 
 })
