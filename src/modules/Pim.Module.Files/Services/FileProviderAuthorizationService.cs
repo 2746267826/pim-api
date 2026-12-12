@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Pim.Core.Exceptions;
+using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Secrets;
 using Pim.Module.Files.Entities;
@@ -307,24 +308,31 @@ public sealed class FileProviderAuthorizationService
     /// <summary>切换附件/闪念图片的默认落点账号（F2 补充设计）。</summary>
     public async Task SetDefaultAsync(Guid userId, Guid providerId, CancellationToken ct = default)
     {
-        var provider = await LoadOwnedAsync(userId, providerId, ct);
-        if (provider.Status != "connected")
+        // 与 BuiltinLocalAccount 治愈同域串行（同键同锁）：显式选择与治愈不能交错成双默认；
+        // 锁内先清空现有默认再置新默认，至多一默认由序列化保证（无唯一约束依赖）。
+        await AdvisoryLock.RunAsync(_db, BuiltinLocalAccount.DefaultLockKey(userId), async () =>
         {
-            throw new DomainException(5321, "文件来源尚未完成绑定");
-        }
+            _db.ChangeTracker.Clear();
+            var provider = await LoadOwnedAsync(userId, providerId, ct);
+            if (provider.Status != "connected")
+            {
+                throw new DomainException(5321, "文件来源尚未完成绑定");
+            }
 
-        var all = await _db.Set<FileProviderEntity>()
-            .Where(row => row.UserId == userId && row.IsDefault)
-            .ToListAsync(ct);
-        foreach (var row in all)
-        {
-            row.IsDefault = false;
-            row.UpdatedAt = _clock.GetUtcNow();
-        }
+            var all = await _db.Set<FileProviderEntity>()
+                .Where(row => row.UserId == userId && row.IsDefault)
+                .ToListAsync(ct);
+            foreach (var row in all)
+            {
+                row.IsDefault = false;
+                row.UpdatedAt = _clock.GetUtcNow();
+            }
 
-        provider.IsDefault = true;
-        provider.UpdatedAt = _clock.GetUtcNow();
-        await _db.SaveChangesAsync(ct);
+            provider.IsDefault = true;
+            provider.UpdatedAt = _clock.GetUtcNow();
+            await _db.SaveChangesAsync(ct);
+            return true;
+        }, ct);
     }
 
     public async Task DisconnectAsync(Guid userId, Guid providerId, CancellationToken ct = default)
