@@ -656,7 +656,7 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
                     if (lastPgLocks) { windowEstablished = true; break; }
                 }
                 Assert.True(windowEstablished,
-                    $"重绑交错窗口未建立（门信号={healGate.Paused.IsCompleted}，pg_locks={lastPgLocks}）");
+                    $"重绑交错窗口未建立（门信号={healGate.Paused.IsCompleted}，pg_locks={lastPgLocks}，最近存在性SQL={healGate.LastExistenceSql}）");
 
                 var postWaitDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
                 while (!postTask.IsCompleted && DateTimeOffset.UtcNow < postWaitDeadline)
@@ -785,7 +785,7 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
                     if (lastPgLocks) { windowEstablished = true; break; }
                 }
                 Assert.True(windowEstablished,
-                    $"断开交错窗口未建立（门信号={healGate.Paused.IsCompleted}，pg_locks={lastPgLocks}）");
+                    $"断开交错窗口未建立（门信号={healGate.Paused.IsCompleted}，pg_locks={lastPgLocks}，最近存在性SQL={healGate.LastExistenceSql}）");
 
                 var postWaitDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
                 while (!postTask.IsCompleted && DateTimeOffset.UtcNow < postWaitDeadline)
@@ -923,6 +923,12 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
 
         public FreezeMode Mode => (FreezeMode)Volatile.Read(ref _mode);
 
+        private volatile string? _lastExistenceSql;
+
+        public string? LastExistenceSql => _lastExistenceSql;
+
+        public void ObserveExistenceSql(string sql) => _lastExistenceSql = sql;
+
         public async Task PauseOnceIfArmedAsync()
         {
             if (Volatile.Read(ref _armed) == 0) return;
@@ -937,6 +943,8 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
                 DbCommand command, CommandExecutedEventData eventData, DbDataReader result,
                 CancellationToken cancellationToken = default)
             {
+                if (IsHealExistenceQuery(command))
+                    owner.ObserveExistenceSql(command.CommandText);
                 var hit = owner.Mode switch
                 {
                     FreezeMode.HealExistence => IsHealExistenceQuery(command) && !IsRebindExistenceQuery(command),
@@ -964,11 +972,14 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
             private static bool IsRebindExistenceQuery(DbCommand command)
             {
                 // 重绑补位：AnyAsync(UserId && IsDefault && Id != @id) 同样生成 EXISTS，
-                // 但带 Id 不等条件（治愈的 AnyAsync 无此条件）；以 Id 不等把两者分开，
-                // 否则同一武装下会先命中更早的查询冻结错位。
+                // 但比治愈的 AnyAsync 多一个 Id 参数（治愈只有 userId/is_default 两参数）。
+                // 不能靠谓词文本猜测：EF 对 != 的 SQL 形态随版本变（<> / NOT(=)），
+                // 上一版以 "id <> " 为签名在真实 SQL 上未命中、整段不冻结造成假绿
+                // （48964140847 重绑例修复前误绿）。改以参数个数为签名：重绑存在性
+                // 查询恒有 3 个参数（userId、排除的 Id、is_default 字面量或参数随翻译，
+                // 参数只多不少），治愈恒 2 个。两者同窗口内不会同时出现（治愈不在重绑路径）。
                 var sql = command.CommandText;
-                return IsHealExistenceQuery(command)
-                    && sql.Contains("id <> ", StringComparison.OrdinalIgnoreCase);
+                return IsHealExistenceQuery(command) && command.Parameters.Count >= 3;
             }
 
             private static bool IsDisconnectPromotionQuery(DbCommand command)
