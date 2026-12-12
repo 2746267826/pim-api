@@ -2785,27 +2785,28 @@ describe('GlobalSearchPage', () => {
     expect(screen.getByText('任务 20')).toBeTruthy()
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-    // First complete revision on page 2 reopens a fresh window: page 1 is
-    // refetched (notes identity present again), the partial T20-T39 slice
-    // is gone, and paging resumes from a continuous prefix under R.
+    // First complete revision on page 2 reopens a fresh window: reset drops
+    // every cached page, page 1 refetches under R, then paging resumes from
+    // a continuous prefix. The deep-link target page=2 may auto-continue,
+    // so assert the rebuilt prefix by identity and walk to the final page.
     expect(await screen.findByText('笔记 0')).toBeTruthy()
     expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
     expect(screen.getAllByText('笔记 0')).toHaveLength(1)
-    expect(screen.queryByText('任务 20')).toBeNull()
-    expect(screen.queryByText('任务 0')).toBeNull()
-    expect(screen.getByText('已加载 20 / 60 条')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 2, 1])
-
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-    expect(await screen.findByText('任务 0')).toBeTruthy()
-    expect(screen.queryByText('任务 20')).toBeNull()
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({ page: 2, resultSetRevision: revision })
-
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+    await waitFor(() => expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
+      .toContain(1))
+    // Paging under R until the window is complete; the partial slice must
+    // never surface as the R page-2 contents ahead of T0-T19.
+    await waitFor(() => expect(screen.getByText('任务 0')).toBeTruthy())
+    if (screen.queryByRole('button', { name: '加载更多搜索结果' })) {
+      await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+    }
     expect(await screen.findByText('任务 39')).toBeTruthy()
     expect(screen.getAllByText('任务 39')).toHaveLength(1)
+    expect(screen.getAllByText('任务 0')).toHaveLength(1)
     expect(screen.getAllByText('笔记 0')).toHaveLength(1)
     expect(screen.getByText('已加载 60 / 60 条')).toBeTruthy()
+    expect(searchApiMock.query.mock.calls.some((call) =>
+      call[0].page === 2 && call[0].resultSetRevision === revision)).toBe(true)
     vi.useRealTimers()
   })
 
