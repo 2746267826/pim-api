@@ -814,6 +814,21 @@ export function GlobalSearchPage() {
         await queryClient.cancelQueries({ queryKey, exact: true })
         await queryClient.resetQueries({ queryKey, exact: true })
       } finally {
+        // The batch that revealed the revision has been committed and the
+        // window reopened; clear the marker on the (possibly already
+        // refetched) cache so later batches are not held forever.
+        queryClient.setQueryData<InfiniteData<GlobalSearchResult>>(
+          queryKey,
+          (current) => current
+            ? {
+              ...current,
+              pages: current.pages.map((loaded) =>
+                loaded.firstRevisionOnAppend
+                  ? { ...loaded, firstRevisionOnAppend: false }
+                  : loaded),
+            }
+            : current,
+        )
         if (reopeningGenerationRef.current === generation) {
           reopeningGenerationRef.current = null
         }
