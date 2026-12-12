@@ -688,9 +688,12 @@ class TransactionTests(unittest.TestCase):
             entry = row(number, module, [f"active/{number}"], "web",
                         kind="repair", lane="repair", return_evidence="review receipt",
                         pr_slot=True)
-            actives.append(occupied(entry, [f"pim-api#{10 + index}"], f"ctx_act{index}"))
+            claim = occupied(entry, [f"pim-api#{10 + index}"], f"ctx_act{index}")
+            claim["worktree"] = f"pim-api::/fixture-act{index}"
+            actives.append(claim)
         draft = row("X04", "workspace", ["resume/main"], "web", pr_slot=True)
         awaiting = occupied(draft, ["pim-api#40"], "ctx_old")
+        awaiting["worktree"] = "pim-api::/fixture-resume"
         awaiting["receipts"] = [{"kind": "stopped-writing", "evidence": "submitted and stopped", "at": ts}]
         awaiting["pr_head"] = PIN
         repair_candidate = {"kind": "repair", "lane": "repair", "key": awaiting["key"], "number": "X04",
@@ -707,7 +710,7 @@ class TransactionTests(unittest.TestCase):
             self.assertEqual(queued_decision["status"], "blocked")
             self.assertIn("返修线名额", str(queued_decision["reasons"]))
         args = Namespace(key=awaiting["key"], revision=1, request="resume-full")
-        done = self._completed_receipt()
+        done = self._completed_receipt(workspace=awaiting["worktree"])
         with patch.object(admit, "show", return_value=done), patch.object(admit, "orca") as transport:
             with self.assertRaisesRegex(ValueError, "返修线"):
                 admit.execute_launch(args)
@@ -721,7 +724,7 @@ class TransactionTests(unittest.TestCase):
         self.publish(remaining, 1)
         ended = {"dispatch": {"id": "ctx_act3", "taskId": "task_act3", "status": "completed",
                               "completedAt": "2020-01-01T00:00:00Z"},
-                 "projection": {"workspace": {"id": "pim-api::/fixture"},
+                 "projection": {"workspace": {"id": actives[2]["worktree"]},
                                 "stage": {"detail": "settled"}, "evidence": {"durable": True}}}
         with patch.object(admit, "show", return_value=ended), \
                 patch.object(admit, "invoke", return_value={"number": 13, "state": "MERGED", "labels": []}):
@@ -737,14 +740,14 @@ class TransactionTests(unittest.TestCase):
                 return {"ok": True, "result": {"dispatchId": "ctx_next"}}
             return {"ok": True, "result": {"dispatchId": "ctx_next", "taskId": "task_next", "preamble": sent[0]}}
 
-        newr = copy.deepcopy(self._completed_receipt())
+        newr = copy.deepcopy(self._completed_receipt(workspace=awaiting["worktree"]))
         newr["dispatch"].update(taskId="task_next", dispatchedAt="now", followUpOf="ctx_old")
         newr["projection"].update(evidence={"durable": True}, stage={"detail": "input_accepted"})
         misplaced = copy.deepcopy(newr)
         misplaced["projection"]["workspace"]["id"] = "pim-api::/another-tree"
         args.revision = 2
         args.request = "resume-ok"
-        with patch.object(admit, "show", side_effect=[self._completed_receipt(), misplaced, newr]), \
+        with patch.object(admit, "show", side_effect=[self._completed_receipt(workspace=awaiting["worktree"]), misplaced, newr]), \
                 patch.object(admit, "orca", side_effect=transport2):
             pending_view = admit.execute_launch(args)
             self.assertEqual(pending_view["state"], "pending")
