@@ -40,6 +40,36 @@ public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> op
         CheckPath(path); return path;
     }
 
+    /// <summary>
+    /// Reads one account-local snapshot while holding the same exclusive lock as
+    /// put, append, seal, delete and collection delete.
+    /// </summary>
+    public async Task<ManagedBinaryUsage> GetUsageAsync(Guid userId, CancellationToken ct = default)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        ct.ThrowIfCancellationRequested();
+        long usedBytes = 0;
+        var objectCount = 0;
+        foreach (var path in Objects(userId))
+        {
+            ct.ThrowIfCancellationRequested();
+            var info = new FileInfo(path);
+            if (!info.Exists) continue;
+            usedBytes = checked(usedBytes + info.Length);
+            objectCount = checked(objectCount + 1);
+        }
+        var quotaBytes = _options.MaxUserBytes;
+        var objectQuota = _options.MaxUserObjects;
+        return new ManagedBinaryUsage(
+            usedBytes,
+            quotaBytes,
+            quotaBytes > usedBytes ? quotaBytes - usedBytes : 0,
+            objectCount,
+            objectQuota,
+            objectQuota > objectCount ? objectQuota - objectCount : 0,
+            DateTimeOffset.UtcNow);
+    }
+
     public async Task<ManagedBinaryObject> PutAsync(Guid userId, string scope, Guid collectionId, Stream input,
         long maxBytes, CancellationToken ct = default, string? key = null, string? expectedSha256 = null)
     {
