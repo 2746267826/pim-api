@@ -218,7 +218,6 @@ function UsageView({
   range: Record<string, string>
 }) {
   const qc = useQueryClient()
-  const [force, setForce] = useState(false)
   const [page, setPage] = useState(1)
   const [expanded, setExpanded] = useState<string | null>(null)
   const [deviceId, setDeviceId] = useState('')
@@ -239,7 +238,6 @@ function UsageView({
   )
   const scopeLabel = deviceId ? `范围：${selectedDeviceLabel}（单设备）` : '范围：全部设备累计'
 
-  const forceParam = force ? { force: true } : {}
   // P02 筛选：设备/分类/包名/系统噪声必须同时传入四个分析查询，业务日窗口统一上海 04:00
   const filterParams = useMemo(() => {
     const p: Record<string, unknown> = { timezone: 'Asia/Shanghai' }
@@ -250,20 +248,18 @@ function UsageView({
     p.includeSystemNoise = includeSystemNoise
     return p
   }, [deviceId, category, packageName, includeSystemNoise])
-  const overview = useMobileOverview({ ...range, ...filterParams, ...forceParam })
-  const heatmap = useMobileHeatmap({ ...range, ...filterParams, granularity: 'hour', ...forceParam })
-  const charts = useMobileCharts({ ...range, ...filterParams, ...forceParam })
-  const blocks = useTimelineBlocks({ ...range, ...filterParams, page, pageSize: 20, ...forceParam })
+  const overview = useMobileOverview({ ...range, ...filterParams })
+  const heatmap = useMobileHeatmap({ ...range, ...filterParams, granularity: 'hour' })
+  const charts = useMobileCharts({ ...range, ...filterParams })
+  const blocks = useTimelineBlocks({ ...range, ...filterParams, page, pageSize: 20 })
 
   const o = overview.data
   const [refreshing, setRefreshing] = useState(false)
 
   // Important 3：筛选已切换但新数据未返回（占位借用旧范围）时，旧结果不得显示在新范围下；
-  // 同范围刷新保留已成功内容。force 只是把刷新意图写入查询键，键一变也会占位借用同范围旧数据，
-  // 不得把同范围刷新误判为跨范围切换；真正切换设备/分类/包名/噪声/日期（filter 与 range 变化）才隔离旧值。
-  const rawScopeSwitching =
+  // 同范围刷新（查询键不变、仅 refetch）保留已成功内容并原位提示错误，不触发占位隔离。
+  const scopeSwitching =
     usesStaleScope(overview) || usesStaleScope(blocks) || usesStaleScope(charts) || usesStaleScope(heatmap)
-  const scopeSwitching = force ? false : rawScopeSwitching
   const visibleOverview = scopeSwitching ? undefined : o
   const visibleBlocks = scopeSwitching ? undefined : blocks.data
   const visibleCharts = scopeSwitching ? undefined : charts.data
@@ -288,9 +284,7 @@ function UsageView({
 
   async function forceRefresh() {
     setRefreshing(true)
-    setForce(true)
     await qc.invalidateQueries({ queryKey: ['mobile'] })
-    setTimeout(() => setForce(false), 800)
     setRefreshing(false)
   }
 

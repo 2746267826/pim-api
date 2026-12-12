@@ -409,8 +409,8 @@ describe('MobileRecordsPage P02 筛选', () => {
     })
 
     fireEvent.click(await screen.findByText('系统界面'))
-    expect((await screen.findAllByText('系统界面')).length).toBeGreaterThanOrEqual(2)
-    await waitFor(() => expect(apiMocks.blockSessions).toHaveBeenCalled())
+    await waitFor(() => expect(screen.getAllByText('系统界面').length).toBeGreaterThanOrEqual(2))
+    expect(apiMocks.blockSessions).toHaveBeenCalled()
     const [, drillParams] = apiMocks.blockSessions.mock.calls.at(-1) as [string, Record<string, unknown>]
     expect(drillParams.packageName).toBe('com.android.systemui')
     expect(drillParams.includeSystemNoise).toBe(true)
@@ -576,7 +576,7 @@ describe('MobileRecordsPage P02 筛选', () => {
     await settle()
     expect(screen.getAllByText(/30 分钟/).length).toBeGreaterThan(0)
 
-    // 强制刷新触发同范围 refetch：旧成功值保留，错误只在概览区提示
+    // 强制刷新（同键 invalidate refetch，筛选不变）：旧成功值保留，错误只在概览区提示
     fireEvent.click(screen.getByText(/强制刷新/))
     expect(await screen.findByText(/刷新超时/)).toBeTruthy()
     expect(screen.getAllByText(/30 分钟/).length).toBeGreaterThan(0)
