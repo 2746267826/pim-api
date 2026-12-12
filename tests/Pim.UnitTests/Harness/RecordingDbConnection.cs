@@ -31,6 +31,12 @@ internal sealed class RecordingDbConnection : DbConnection
     /// </summary>
     public List<IReadOnlyDictionary<string, object?>> ExecutedParameterValues { get; } = new();
 
+    /// <summary>ExecuteScalar/ExecuteScalarAsync 的返回值；默认保留旧的 0L 行为。</summary>
+    public object? ScalarResult { get; set; } = 0L;
+
+    /// <summary>设置后所有命令执行都抛出该异常，用于验证诊断查询失败时端点仍降级。</summary>
+    public Exception? ExecuteException { get; set; }
+
     /// <summary>
     /// 当前还没被释放的 DataReader 数量。真实 Npgsql 在同一连接上"上一条命令还没读完"时
     /// 会抛 <c>A command is already in progress</c>；这个桩复刻该行为，
@@ -97,6 +103,10 @@ internal sealed class RecordingDbCommand : DbCommand
         {
             throw new InvalidOperationException($"A command is already in progress: {CommandText}");
         }
+        if (_connection.ExecuteException is { } exception)
+        {
+            throw exception;
+        }
 
         _connection.ExecutedCommands.Add(CommandText);
         var bound = Parameters.Cast<DbParameter>().ToList();
@@ -134,13 +144,13 @@ internal sealed class RecordingDbCommand : DbCommand
     public override object? ExecuteScalar()
     {
         Record();
-        return 0L;
+        return _connection.ScalarResult;
     }
 
     public override Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken)
     {
         Record();
-        return Task.FromResult<object?>(0L);
+        return Task.FromResult(_connection.ScalarResult);
     }
 
     public override void Prepare() { }
