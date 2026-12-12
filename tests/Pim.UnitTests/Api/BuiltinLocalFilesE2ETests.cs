@@ -714,6 +714,91 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
     }
 
     /// <summary>
+    /// WO-K01 #680 合后跟进（评审 6312714069 Important 1）：断开唯一默认云盘后，
+    /// 同锁同事务内须把已连接内置行持久化为默认，不得以零默认提交、靠后续 GET 治愈掩盖。
+    /// 入场：local connected IsDefault=false，唯一已连接云盘 A 为默认，无其他已连接云盘。
+    /// DELETE 断开 A 成功后**立即直读数据库**断言恰一持久化默认且为 local——
+    /// 修复前候选（仅 Provider != local）为空即零默认提交 → RED；
+    /// 修复后锁内按既有顺序选取：无其他已连接云盘时持久化 local 行。
+    /// 直读断言在任何 GET / 附件写入之前，不触发治愈掩盖空窗。随后走正式列表与
+    /// 附件落点复核 effectiveDefault 与持久化默认一致。
+    /// </summary>
+    [SkippableFact]
+    public async Task DisconnectOnlyDefaultCloud_PersistsBuiltinAsDefault_WithoutGetHeal()
+    {
+        RealDbTestConnection.SkipIfUnavailable();
+        PimDbContext.RegisterModuleAssembly(typeof(FileProviderEntity).Assembly);
+        await using var temp = await TempMigrationDatabase.CreateAsync("k01_disc_fallback");
+        await temp.MigrateAsync();
+        var graph = new SyntheticGraphClient();
+        var root = Path.Combine(Path.GetTempPath(), "pim-k01-disc-fallback-http", Guid.NewGuid().ToString("N"));
+        var healGate = new HealPauseGate();
+        using var factory = CreateRealDbFactory(temp.ConnectionString, root, graph, healGate);
+        try
+        {
+            var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, "k01-discfb-owner");
+            using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+
+            // 入场：内置盘（连接后清为非默认）+ 唯一默认云盘 A。
+            var initial = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+            var builtinId = Assert.Single(initial, p => p.Provider == "local").Id;
+            Assert.True(initial.Single(p => p.Id == builtinId).IsDefault);
+            var start = await Data<ProviderBindingStartDto>(await client.PostAsJsonAsync("/api/v1/files/providers/onedrive", new { clientId = "cid-k01" }));
+            var cloudId = start.ProviderId;
+            Assert.Equal("connected", (await Data<ProviderBindingStatusDto>(await client.GetAsync($"/api/v1/files/providers/{cloudId}/binding-status"))).Status);
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                var c = await db.Set<FileProviderEntity>().SingleAsync(r => r.Id == cloudId);
+                c.IsDefault = true; c.UpdatedAt = DateTimeOffset.UtcNow;
+                var l = await db.Set<FileProviderEntity>().SingleAsync(r => r.Id == builtinId);
+                l.IsDefault = false; l.UpdatedAt = DateTimeOffset.UtcNow;
+                await db.SaveChangesAsync();
+                // 前置断言：入场形状成立（local 已连接非默认、云盘唯一默认）。
+                var rows = await db.Set<FileProviderEntity>().AsNoTracking()
+                    .Where(r => r.UserId == owner.UserId).ToListAsync();
+                Assert.Equal("connected", rows.Single(r => r.Id == builtinId).Status);
+                Assert.False(rows.Single(r => r.Id == builtinId).IsDefault);
+                Assert.True(rows.Single(r => r.Id == cloudId).IsDefault);
+                Assert.Single(rows.Where(r => r.IsDefault && r.Provider != "local"));
+            }
+
+            // 断开唯一默认云盘。断开返回后立即直读库，不经任何 GET/附件（不触发治愈）。
+            var disconnected = await client.DeleteAsync($"/api/v1/files/providers/{cloudId}");
+            Assert.Equal(HttpStatusCode.OK, disconnected.StatusCode);
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                var rows = await db.Set<FileProviderEntity>().AsNoTracking()
+                    .Where(r => r.UserId == owner.UserId).ToListAsync();
+                Assert.DoesNotContain(rows, r => r.Id == cloudId);
+                var defaults = rows.Where(r => r.IsDefault).ToList();
+                Assert.Single(defaults);
+                Assert.Equal(builtinId, defaults[0].Id);
+            }
+
+            // 正式列表读回：内置为唯一默认（effectiveDefault 与持久化一致）。
+            var listed = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+            Assert.Single(listed.Where(p => p.IsDefault));
+            Assert.True(listed.Single(p => p.Id == builtinId).IsDefault);
+
+            // 附件落点与持久化默认一致：进内置本地层，合成 Graph 零写入。
+            using (var scope = factory.Services.CreateScope())
+            {
+                var store = scope.ServiceProvider.GetRequiredService<Pim.Core.Storage.IFileAttachmentStore>();
+                var stored = await store.StoreAsync(owner.UserId, "k01/disc-fallback.txt", new MemoryStream("fallback"u8.ToArray()), "text/plain", 8);
+                Assert.Equal(builtinId, stored.ProviderId);
+                Assert.Equal("local", stored.ProviderKey);
+                Assert.Empty(graph.PutNewFileCalls);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    /// <summary>
     /// WO-K01 #679 合后跟进（评审 6312405692 Important 1，断开交错）：断开默认云盘的补位
     /// 在锁外写默认可与锁内显式默认交错成双默认。
     /// 入场：cloudA 默认、local=false、cloudB 已连接 false。请求 A=DELETE 断开 cloudA：
