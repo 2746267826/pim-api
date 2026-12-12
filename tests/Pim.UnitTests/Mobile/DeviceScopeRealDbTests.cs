@@ -179,9 +179,10 @@ public sealed class DeviceScopeRealDbTests
     /// </para>
     ///
     /// <para>
-    /// 观测口径的差别很重要：<c>TotalForegroundSeconds</c> 是**时间并集**，
-    /// 这两条汇总覆盖同一段墙上时钟，所以并集在合并前后都一样（3,600s）；
-    /// 而小时桶是**逐行求和**，才看得到 1,800 → 1,200 的收缩。
+    /// 观测口径的差别很重要：<c>TotalForegroundSeconds</c> 按设备**真实上报秒数累计**
+    /// （不做跨设备并集，也不得用设备数乘窗口长度兜底），合并前为 1,200 + 600 = 1,800s；
+    /// 显式合并后按重叠下界回落 1,200s。而小时桶原本就是**逐行求和**，
+    /// 看得到 1,800 → 1,200 的收缩。
     /// 收缩来自两条既有规则：合并的冲突消解（唯一键 (package, window_start, window_end,
     /// source_kind) 相同 → 保留目标那份）与读路径的 (device, package, 本地小时) 去重。
     /// 若两台设备的使用时间其实真的并行，合并后就会少算 —— 这一点必须写进 PR，
@@ -201,10 +202,10 @@ public sealed class DeviceScopeRealDbTests
 
         var aggregation = CreateAggregationService(db);
 
-        // 时间并集口径：两条汇总覆盖同一段墙上时钟，合并前后都读到 3,600s。
+        // Important4 修订：合并前按真实上报累计（1200 + 600），显式合并后回落 1200。
         var unionBefore = await aggregation.GetOverviewAsync(
             new MobileAnalyticsQueryRequest(WindowStart, WindowEnd), CancellationToken.None);
-        Assert.Equal(3_600, unionBefore.TotalForegroundSeconds);
+        Assert.Equal(1_800, unionBefore.TotalForegroundSeconds);
 
         // 小时桶口径：合并前两台设备各算一份（1,200 + 600）。
         var bucketsBefore = await aggregation.GetHeatmapAsync(
