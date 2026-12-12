@@ -170,6 +170,185 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
         form.Add(content, "file", Path.GetFileName(path));
         return await Data<FileItemDto>(await client.PostAsync("/api/v1/files/items/upload", form));
     }
+
+    /// <summary>
+    /// WO-K01-FILES-E2E 真实宿主装配：隔离账号/库/存储下，新账号内置存储落库为默认；
+    /// 连接合成云盘（真实绑定状态机 + 假 Graph，不访问真实 OneDrive）后原默认不动；
+    /// POST /providers/{cloudId}/default 后 GET 读回已切换；附件实际落点随默认切换
+    /// （切换前落本地字节层，切换后落合成云盘 PutNewFileByPath）。
+    /// </summary>
+    [Fact]
+    public async Task SyntheticCloudConnectKeepsBuiltinDefault_UntilExplicitDefaultSwitch_ThenAttachmentFollowsDefault()
+    {
+        var graph = new SyntheticGraphClient();
+        var dbName = AuthRegistrationTestHost.NewDbName("k01-files-e2e");
+        var root = Path.Combine(Path.GetTempPath(), "pim-k01-http", Guid.NewGuid().ToString("N"));
+        using var factory = AuthRegistrationTestHost.Create(dbName)
+            .WithWebHostBuilder(builder => builder.UseEnvironment("Test")
+                .UseSetting("ManagedStorage:Root", Path.Combine(root, "storage"))
+                .UseSetting("DataProtection:KeysPath", Path.Combine(root, "keys"))
+                .ConfigureServices(services =>
+                {
+                    var descriptor = services.SingleOrDefault(d => d.ServiceType == typeof(Pim.Module.Files.Providers.IOneDriveGraphClient));
+                    if (descriptor is not null) services.Remove(descriptor);
+                    services.AddScoped<Pim.Module.Files.Providers.IOneDriveGraphClient>(_ => graph);
+                }));
+        try
+        {
+            var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, "k01-owner");
+            using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+
+            // 1) 新账号首次打开文件列表：内置存储被创建且在 GET 读回中为默认，库内同样落库。
+            var initial = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+            var disk = Assert.Single(initial);
+            Assert.Equal("local", disk.Provider);
+            Assert.Equal("connected", disk.Status);
+            Assert.True(disk.IsDefault);
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                var stored = await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync();
+                Assert.Equal(disk.Id, stored.Id);
+                Assert.True(stored.IsDefault);
+            }
+
+            // 2) 连接合成云盘：真实 StartAsync → binding-status 状态机落 connected。
+            var start = await Data<ProviderBindingStartDto>(await client.PostAsJsonAsync("/api/v1/files/providers/onedrive", new { clientId = "cid-k01" }));
+            var cloudId = start.ProviderId;
+            var status = await Data<ProviderBindingStatusDto>(await client.GetAsync($"/api/v1/files/providers/{cloudId}/binding-status"));
+            Assert.Equal("connected", status.Status);
+            Assert.Equal("acc-k01", status.AccountId);
+
+            // 3) 原默认不动：GET 读回仍只有内置存储为默认，库内云盘行 IsDefault=false。
+            var afterConnect = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+            Assert.Equal(2, afterConnect.Count);
+            Assert.True(afterConnect.Single(p => p.Id == disk.Id).IsDefault);
+            Assert.False(afterConnect.Single(p => p.Id == cloudId).IsDefault);
+            Assert.Single(afterConnect.Where(p => p.IsDefault));
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                Assert.False((await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(p => p.Id == cloudId)).IsDefault);
+                Assert.True((await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(p => p.Id == disk.Id)).IsDefault);
+            }
+
+            // 4) 切换前附件实际落点是内置本地字节层。
+            using (var scope = factory.Services.CreateScope())
+            {
+                var store = scope.ServiceProvider.GetRequiredService<Pim.Core.Storage.IFileAttachmentStore>();
+                var before = await store.StoreAsync(owner.UserId, "k01/before.txt", new MemoryStream("before"u8.ToArray()), "text/plain", 6);
+                Assert.Equal(disk.Id, before.ProviderId);
+                Assert.Equal("local", before.ProviderKey);
+                Assert.Empty(graph.PutNewFileCalls);
+                var localRoot = Path.Combine(root, "storage", owner.UserId.ToString("D"));
+                Assert.True(Directory.Exists(localRoot));
+                Assert.Contains(Directory.EnumerateFiles(localRoot, "*.blob", SearchOption.AllDirectories), path => new FileInfo(path).Length == 6);
+            }
+
+            // 5) POST /providers/{cloudId}/default 服务端持久化，GET 读回已切换且库内一致。
+            var setDefault = await client.PostAsync($"/api/v1/files/providers/{cloudId}/default", null);
+            Assert.Equal(HttpStatusCode.OK, setDefault.StatusCode);
+            var afterSwitch = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+            Assert.True(afterSwitch.Single(p => p.Id == cloudId).IsDefault);
+            Assert.False(afterSwitch.Single(p => p.Id == disk.Id).IsDefault);
+            Assert.Single(afterSwitch.Where(p => p.IsDefault));
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                Assert.True((await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(p => p.Id == cloudId)).IsDefault);
+                Assert.False((await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(p => p.Id == disk.Id)).IsDefault);
+            }
+
+            // 6) 切换后附件实际落点是合成云盘（真实会话工厂走假 Graph 的 PutNewFileByPath）。
+            using (var scope = factory.Services.CreateScope())
+            {
+                var store = scope.ServiceProvider.GetRequiredService<Pim.Core.Storage.IFileAttachmentStore>();
+                var after = await store.StoreAsync(owner.UserId, "k01/after.txt", new MemoryStream("after!"u8.ToArray()), "text/plain", 6);
+                Assert.Equal(cloudId, after.ProviderId);
+                Assert.Equal("onedrive", after.ProviderKey);
+                var put = Assert.Single(graph.PutNewFileCalls);
+                Assert.Equal("/PIM/k01/after.txt", put.ItemPath);
+                Assert.Equal("after!"u8.ToArray(), put.Bytes);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    /// <summary>最小合成 Graph 客户端：只实现绑定与按路径上传落点，其余沿用与 E2E 同形的安全默认。</summary>
+    private sealed class SyntheticGraphClient : Pim.Module.Files.Providers.IOneDriveGraphClient
+    {
+        public List<(string AccessToken, string ItemPath, byte[] Bytes, string ContentType)> PutNewFileCalls { get; } = [];
+
+        public Task<Pim.Module.Files.Providers.OneDriveDeviceCodeStart> RequestDeviceCodeAsync(string clientId, CancellationToken ct = default)
+            => Task.FromResult(new Pim.Module.Files.Providers.OneDriveDeviceCodeStart("k01-device", "K01-CODE", "https://www.microsoft.com/link", 900));
+
+        public Task<Pim.Module.Files.Providers.OneDriveTokenResult> PollDeviceCodeAsync(string clientId, string deviceCode, CancellationToken ct = default)
+            => Task.FromResult(new Pim.Module.Files.Providers.OneDriveTokenResult("k01-access", "k01-refresh", 3600, "Files.ReadWrite.All"));
+
+        public Task<Pim.Module.Files.Providers.OneDriveTokenResult> RefreshAsync(string clientId, string refreshToken, CancellationToken ct = default)
+            => Task.FromResult(new Pim.Module.Files.Providers.OneDriveTokenResult("k01-access-refreshed", "k01-refresh", 3600, "Files.ReadWrite.All"));
+
+        public Task<Pim.Module.Files.Providers.OneDriveDriveInfo> GetDriveAsync(string accessToken, CancellationToken ct = default)
+            => Task.FromResult(new Pim.Module.Files.Providers.OneDriveDriveInfo("drive-k01", "personal", 1, 2));
+
+        public Task<Pim.Module.Files.Providers.OneDriveAccountInfo> GetMeAsync(string accessToken, CancellationToken ct = default)
+            => Task.FromResult(new Pim.Module.Files.Providers.OneDriveAccountInfo("acc-k01", "K01 User"));
+
+        public Task<Pim.Module.Files.Providers.OneDriveDeltaPage> GetDeltaPageAsync(string accessToken, string url, CancellationToken ct = default)
+            => Task.FromResult(new Pim.Module.Files.Providers.OneDriveDeltaPage([], null, "https://graph.microsoft.com/v1.0/me/drive/root/delta?$deltatoken=k01"));
+
+        public Task<string?> GetDownloadUrlAsync(string accessToken, string itemId, CancellationToken ct = default)
+            => Task.FromResult<string?>("https://dl.k01.example.com/x");
+
+        public Task<string?> GetThumbnailUrlAsync(string accessToken, string itemId, string size, CancellationToken ct = default)
+            => Task.FromResult<string?>("https://thumb.k01.example.com/medium");
+
+        public Task<string?> GetPreviewUrlAsync(string accessToken, string itemId, string size, CancellationToken ct = default)
+            => Task.FromResult<string?>("https://preview.k01.example.com/embed");
+
+        public Task<Pim.Module.Files.Providers.OneDriveSmallContent?> DownloadSmallAsync(string accessToken, string itemId, long maxBytes, CancellationToken ct = default)
+            => Task.FromResult<Pim.Module.Files.Providers.OneDriveSmallContent?>(new Pim.Module.Files.Providers.OneDriveSmallContent("synthetic"u8.ToArray(), "text/plain"));
+
+        public Task PutSmallContentAsync(string accessToken, string itemId, byte[] bytes, string contentType, CancellationToken ct = default) => Task.CompletedTask;
+
+        public Task<string> PatchItemAsync(string accessToken, string itemId, string? newName, string? newParentId, CancellationToken ct = default)
+            => Task.FromResult(itemId);
+
+        public Task DeleteItemAsync(string accessToken, string itemId, CancellationToken ct = default) => Task.CompletedTask;
+
+        public Task<Pim.Module.Files.Providers.OneDriveShareLink> CreateShareLinkAsync(string accessToken, string itemId, Pim.Module.Files.Providers.OneDriveSharePermission permission, DateTimeOffset? expiration, CancellationToken ct = default)
+            => Task.FromResult(new Pim.Module.Files.Providers.OneDriveShareLink("https://1drv.ms/view/" + itemId, "view", "perm-k01", expiration));
+
+        public Task RevokeSharePermissionAsync(string accessToken, string itemId, string permissionId, CancellationToken ct = default) => Task.CompletedTask;
+
+        public Task<IReadOnlyList<Pim.Module.Files.Providers.OneDriveShareLink>> ListSharePermissionsAsync(string accessToken, string itemId, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<Pim.Module.Files.Providers.OneDriveShareLink>>([]);
+
+        public Task<string> CreateFolderAsync(string accessToken, string folderPath, string name, CancellationToken ct = default)
+            => Task.FromResult("k01-folder");
+
+        public Task<Pim.Module.Files.Providers.OneDrivePathItem?> GetItemByPathAsync(string accessToken, string itemPath, CancellationToken ct = default)
+            => Task.FromResult<Pim.Module.Files.Providers.OneDrivePathItem?>(null);
+
+        public Task<Pim.Module.Files.Providers.OneDrivePathItem?> GetItemByIdAsync(string accessToken, string itemId, CancellationToken ct = default)
+            => Task.FromResult<Pim.Module.Files.Providers.OneDrivePathItem?>(null);
+
+        public Task<string> PutNewFileByPathAsync(string accessToken, string itemPath, byte[] bytes, string contentType, CancellationToken ct = default)
+        {
+            PutNewFileCalls.Add((accessToken, itemPath, bytes, contentType));
+            return Task.FromResult("k01-cloud-item");
+        }
+
+        public Task<Pim.Module.Files.Providers.OneDriveUploadSession> CreateUploadSessionAsync(string accessToken, string itemPath, string fileName, CancellationToken ct = default)
+            => Task.FromResult(new Pim.Module.Files.Providers.OneDriveUploadSession("https://upload.k01.example.com/session", DateTimeOffset.UtcNow.AddHours(1)));
+
+        public Task<string?> GetItemWebUrlAsync(string accessToken, string itemId, CancellationToken ct = default)
+            => Task.FromResult<string?>("https://onedrive.live.com/redir?resid=k01");
+    }
+
     private static async Task<T> Data<T>(HttpResponseMessage response)
     {
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
