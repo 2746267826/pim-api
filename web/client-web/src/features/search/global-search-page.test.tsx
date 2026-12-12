@@ -2306,7 +2306,9 @@ describe('GlobalSearchPage', () => {
     page('/search?q=%E7%A0%94%E7%A9%B6&page=2')
 
     expect(await screen.findByText('第一页笔记')).toBeTruthy()
-    expect(screen.queryByText('搜索结果已变化')).toBeNull()
+    // The group failure must surface once as the snapshot alert, not as an
+    // ordinary domain failure card (which would duplicate its message).
+    expect(screen.queryAllByText('搜索结果已变化')).toHaveLength(0)
     expect(await screen.findByText(/搜索结果已变化，旧续页不能继续/)).toBeTruthy()
     expect(screen.getByText(/corr-group-4001/)).toBeTruthy()
     expect(screen.queryByRole('button', { name: /重试该领域/ })).toBeNull()

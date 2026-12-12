@@ -206,35 +206,31 @@ const NOTE_ONLY_EXPIRED_CODE = '40901'
 
 /**
  * Whether an ApiError means the loaded result window expired.
- * Cross-domain requires the explicit pair HTTP 409 + business code 4001;
- * notes-only requires HTTP 409 + business code 40901. HTTP status alone
- * never suffices, so validation (40001/400), transport failures, and
- * provider failures never surface as an expired window.
+ * The classification is by explicit business code only: cross-domain
+ * 4001 and notes-only 40901 are both expired result sets regardless of
+ * which scope the URL currently carries, because the server decides the
+ * code from the domains it actually searched. HTTP status alone never
+ * suffices, so validation (40001/400), transport failures, and provider
+ * failures never surface as an expired window.
  */
-function isExpiredResultSetError(error: unknown, scope: SearchScope): boolean {
+function isExpiredResultSetError(error: unknown): boolean {
   if (!(error instanceof ApiError)) return false
-  if (scope === 'note') {
-    return error.status === 409 && error.code === 40901
-  }
-  return error.code === 4001 && error.status === 409
+  return error.code === 4001 || error.code === 40901
 }
 
 type ExpiredGroupFailure = SearchGroup['failure']
 
 /**
  * Whether a per-domain group failure means the loaded prefix expired.
- * Notes-only keeps 40901; every other scope accepts the cross-domain
- * 4001 code. Ordinary provider failures (5xxxx) and validation (40001)
+ * The server emits 4001 for cross-domain windows and 40901 for
+ * notes-only windows; either explicit code means the loaded prefix
+ * expired. Ordinary provider failures (5xxxx) and validation (40001)
  * stay ordinary domain failures.
  */
-function isExpiredGroupFailure(
-  failure: ExpiredGroupFailure,
-  scope: SearchScope,
-): boolean {
+function isExpiredGroupFailure(failure: ExpiredGroupFailure): boolean {
   if (!failure) return false
-  if (failure.code === NOTE_ONLY_EXPIRED_CODE) return true
-  if (failure.code === CROSS_DOMAIN_EXPIRED_CODE) return scope !== 'note'
-  return false
+  return failure.code === NOTE_ONLY_EXPIRED_CODE ||
+    failure.code === CROSS_DOMAIN_EXPIRED_CODE
 }
 
 interface MergedSearchGroups {
@@ -878,7 +874,7 @@ export function GlobalSearchPage() {
       const group = result.groups.find((item) => item.domain === domain)
       if (!group) throw new Error('重试响应缺少对应领域结果')
       if (group.failure) {
-        if (isExpiredGroupFailure(group.failure, scope)) {
+        if (isExpiredGroupFailure(group.failure)) {
           if (!readLiveRetryState().current) return
           setManualSnapshotConflict({
             message: group.failure.message,
@@ -961,7 +957,7 @@ export function GlobalSearchPage() {
     } catch (error) {
       if (controller.signal.aborted || generation !== retryGeneration.current) return
       const detail = errorDetails(error)
-      if (isExpiredResultSetError(error, scope)) {
+      if (isExpiredResultSetError(error)) {
         if (!readLiveRetryState().current) return
         setManualSnapshotConflict({
           ...detail,
@@ -1040,7 +1036,7 @@ export function GlobalSearchPage() {
   const globalError = !search.data && search.isError ? errorDetails(search.error) : null
   const appendError = search.isFetchNextPageError ? errorDetails(search.error) : null
   const snapshotConflict = search.isFetchNextPageError && search.data !== undefined &&
-    isExpiredResultSetError(search.error, scope)
+    isExpiredResultSetError(search.error)
       ? errorDetails(search.error)
       : null
   const manualConflictPage = manualSnapshotConflict
@@ -1060,7 +1056,7 @@ export function GlobalSearchPage() {
   const expiredGroupConflict = useMemo(() => {
     for (const page of pages) {
       for (const group of page.groups) {
-        if (!isExpiredGroupFailure(group.failure, scope)) continue
+        if (!isExpiredGroupFailure(group.failure)) continue
         return {
           message: group.failure!.message,
           code: group.failure!.code,
@@ -1070,7 +1066,7 @@ export function GlobalSearchPage() {
       }
     }
     return null
-  }, [pages, scope])
+  }, [pages])
   const visibleSnapshotConflict = snapshotConflict ?? manualConflict ?? expiredGroupConflict
   const loadedCount = groups.reduce((sum, group) => sum + group.items.length, 0)
   const scrollWindow = useMemo<SearchWindowIdentity>(() => ({
@@ -1398,7 +1394,7 @@ export function GlobalSearchPage() {
                   ? visibleRetryError.message
                   : null}
                 retryBlocked={Boolean(visibleSnapshotConflict)}
-                suppressFailureAlert={isExpiredGroupFailure(group.failure, scope)}
+                suppressFailureAlert={isExpiredGroupFailure(group.failure)}
                 returnedAnchor={returnedAnchor}
                 onActivateResult={(item) => {
                   rememberScroll(resultAnchor(item))
@@ -1439,7 +1435,7 @@ export function GlobalSearchPage() {
                   ? visibleRetryError.message
                   : null}
                 retryBlocked={Boolean(visibleSnapshotConflict)}
-                suppressFailureAlert={isExpiredGroupFailure(group.failure, scope)}
+                suppressFailureAlert={isExpiredGroupFailure(group.failure)}
                 returnedAnchor={returnedAnchor}
                 onActivateResult={(item) => {
                   rememberScroll(resultAnchor(item))
