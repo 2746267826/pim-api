@@ -2388,7 +2388,6 @@ describe('GlobalSearchPage', () => {
     searchApiMock.query
       .mockResolvedValueOnce(first)
       .mockResolvedValueOnce(secondExpired)
-      .mockResolvedValueOnce(third)
       .mockResolvedValue(reopened)
 
     vi.useFakeTimers({ shouldAdvanceTime: true })
@@ -2410,18 +2409,10 @@ describe('GlobalSearchPage', () => {
     vi.useRealTimers()
 
     await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
-    // eslint-disable-next-line no-console
-    console.log('DEEP-RELOAD-DIAG', JSON.stringify({
-      pages: searchApiMock.query.mock.calls.map((call) => [call[0].page, call[0].resultSetRevision ?? null]),
-      body: document.body.textContent?.slice(0, 800),
-      location: screen.getByTestId('location').textContent,
-    }))
     expect(await screen.findByText('重新加载的第一页')).toBeTruthy()
     expect(screen.queryByText('第一页笔记')).toBeNull()
-    await waitFor(() => expect(
-      searchApiMock.query.mock.calls.some((call) =>
-        call[0].page === 1 && !('resultSetRevision' in call[0]))).toBe(true))
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1])
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
   })
 
   it('stops deep-link restore at an explicitly expired intermediate page (40901) until reload', async () => {
@@ -2496,18 +2487,10 @@ describe('GlobalSearchPage', () => {
     vi.useRealTimers()
 
     await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
-    // eslint-disable-next-line no-console
-    console.log('DEEP-RELOAD-DIAG', JSON.stringify({
-      pages: searchApiMock.query.mock.calls.map((call) => [call[0].page, call[0].resultSetRevision ?? null]),
-      body: document.body.textContent?.slice(0, 800),
-      location: screen.getByTestId('location').textContent,
-    }))
     expect(await screen.findByText('重新加载的第一页')).toBeTruthy()
     expect(screen.queryByText('第一页笔记')).toBeNull()
-    await waitFor(() => expect(
-      searchApiMock.query.mock.calls.some((call) =>
-        call[0].page === 1 && !('resultSetRevision' in call[0]))).toBe(true))
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1])
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
   })
 
   it('holds later pages until a failed first page recovers the full revision', async () => {
