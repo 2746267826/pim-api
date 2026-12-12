@@ -89,13 +89,6 @@ function isSummaryOnlyBlock(raw: unknown): boolean {
   return (b.qualityFlags ?? []).includes('fallback-only')
 }
 
-/** 时间线块确实含有同筛选下可见的前台事件（禁止用含隐藏噪声的概览质量口径冒充） */
-function blockHasVisibleEvents(raw: unknown): boolean {
-  const b = (raw ?? {}) as TimelineBlockSource
-  const mix = b.sourceMix ?? {}
-  return (mix.events ?? 0) > 0
-}
-
 /** 查询是否正借用上一筛选的占位数据（切换范围未返回前不得挂在新范围下展示） */
 function usesStaleScope(q: { isPlaceholderData?: boolean; isFetching?: boolean }): boolean {
   return q.isPlaceholderData === true
@@ -252,6 +245,12 @@ function UsageView({
   const heatmap = useMobileHeatmap({ ...range, ...filterParams, granularity: 'hour' })
   const charts = useMobileCharts({ ...range, ...filterParams })
   const blocks = useTimelineBlocks({ ...range, ...filterParams, page, pageSize: 20 })
+  /*
+   * 全范围来源证据：同一筛选/范围下发一次 events-only 探测，用返回的 totalCount
+   * （服务端在分页前对全范围计数）判断是否存在可见事件块。分页只用于下方时段明细，
+   * 不能再拿当前页 items 推断整个范围只有时长汇总。
+   */
+  const rangeSource = useTimelineBlocks({ ...range, ...filterParams, source: 'events', page: 1, pageSize: 1 })
 
   const o = overview.data
   const [refreshing, setRefreshing] = useState(false)
@@ -259,25 +258,22 @@ function UsageView({
   // Important 3：筛选已切换但新数据未返回（占位借用旧范围）时，旧结果不得显示在新范围下；
   // 同范围刷新（查询键不变、仅 refetch）保留已成功内容并原位提示错误，不触发占位隔离。
   const scopeSwitching =
-    usesStaleScope(overview) || usesStaleScope(blocks) || usesStaleScope(charts) || usesStaleScope(heatmap)
+    usesStaleScope(overview) || usesStaleScope(charts) || usesStaleScope(heatmap) || usesStaleScope(rangeSource)
   const visibleOverview = scopeSwitching ? undefined : o
   const visibleBlocks = scopeSwitching ? undefined : blocks.data
   const visibleCharts = scopeSwitching ? undefined : charts.data
   const visibleHeatmap = scopeSwitching ? undefined : heatmap.data
+  // 分页占位只表示时段明细尚未返回，不能影响已成功的范围级概览/图表/热力。
+  const blockPageLoading = !scopeSwitching && blocks.isPlaceholderData
 
-  // Important 2：纯汇总必须按同一筛选下可见的实际事件判断（时间线块来源），
-  // 不再用含隐藏系统噪声的概览质量口径；来源未确认（未到/失败/借用旧范围）时先隐藏时段图。
+  // Important 2：纯汇总必须按同一筛选范围的全范围事件证据判断，
+  // 不能用当前页 items，也不能用含隐藏系统噪声的概览质量口径；
+  // 来源未确认（未到/失败/借用旧范围）时先隐藏时段图。
   const periodSourceState = useMemo((): 'confirmed-events' | 'confirmed-summary' | 'unconfirmed' => {
     if (scopeSwitching) return 'unconfirmed'
-    if (blocks.isLoading) return 'unconfirmed'
-    if (blocks.isError && !visibleBlocks) return 'unconfirmed'
-    const items = visibleBlocks?.items ?? []
-    if (items.some((b) => blockHasVisibleEvents(b))) return 'confirmed-events'
-    if (!blocks.isLoading && !blocks.isError && visibleBlocks) return 'confirmed-summary'
-    // 块数据尚不可用时（如概览/图表先到、概览失败）不能默认有事件
-    if (visibleBlocks && items.length > 0) return 'confirmed-summary'
-    return 'unconfirmed'
-  }, [scopeSwitching, blocks.isLoading, blocks.isError, visibleBlocks])
+    if (rangeSource.isLoading || rangeSource.isError || !rangeSource.data) return 'unconfirmed'
+    return rangeSource.data.totalCount > 0 ? 'confirmed-events' : 'confirmed-summary'
+  }, [scopeSwitching, rangeSource.isLoading, rangeSource.isError, rangeSource.data])
   const summaryOnly = periodSourceState === 'confirmed-summary'
   const periodUnconfirmed = periodSourceState === 'unconfirmed'
   const hidePeriodCharts = summaryOnly || periodUnconfirmed
@@ -523,9 +519,9 @@ function UsageView({
           <CardTitle>时间线块</CardTitle>
           <div className="ml-auto flex items-center gap-2 text-xs text-text-3">
             <span className="tnum">共 {visibleBlocks?.totalCount ?? 0} 块</span>
-            <Button variant="secondary" size="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>上一页</Button>
+            <Button variant="secondary" size="sm" disabled={page <= 1 || blockPageLoading} onClick={() => setPage((p) => p - 1)}>上一页</Button>
             <span className="tnum">{page}</span>
-            <Button variant="secondary" size="sm" disabled={!visibleBlocks?.hasMore} onClick={() => setPage((p) => p + 1)}>下一页</Button>
+            <Button variant="secondary" size="sm" disabled={!visibleBlocks?.hasMore || blockPageLoading} onClick={() => setPage((p) => p + 1)}>下一页</Button>
           </div>
         </div>
         <div className="mt-3 space-y-1.5">
@@ -535,10 +531,10 @@ function UsageView({
           {blocks.isError && (visibleBlocks?.items?.length ?? 0) > 0 ? (
             <SectionError title="时间线块" error={blocks.error} onRetry={() => void blocks.refetch()} />
           ) : null}
-          {scopeSwitching ? (
+          {scopeSwitching || blockPageLoading ? (
             <div className="py-2"><Skeleton className="h-8" /></div>
           ) : null}
-          {!scopeSwitching ? (visibleBlocks?.items ?? []).map((b) => (
+          {!scopeSwitching && !blockPageLoading ? (visibleBlocks?.items ?? []).map((b) => (
             <div key={b.id} className="rounded-ctl border border-border">
               <button
                 type="button"
@@ -561,7 +557,7 @@ function UsageView({
               )}
             </div>
           )) : null}
-          {!scopeSwitching && !blocks.isError && (visibleBlocks?.items?.length ?? 0) === 0 && <EmptyState size="sm" title="暂无时间线块" />}
+          {!scopeSwitching && !blockPageLoading && !blocks.isError && (visibleBlocks?.items?.length ?? 0) === 0 && <EmptyState size="sm" title="暂无时间线块" />}
         </div>
       </Card>
 
