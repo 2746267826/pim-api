@@ -18,6 +18,7 @@ const noteId = '22222222-2222-4222-8222-222222222222'
 const versionId = '33333333-3333-4333-8333-333333333333'
 const otherNoteId = '77777777-7777-4777-8777-777777777777'
 const otherVersionId = '88888888-8888-4888-8888-888888888888'
+let client: QueryClient
 const processing: NoteProcessingStatus = {
   processingId: '44444444-4444-4444-8444-444444444444',
   noteId,
@@ -66,7 +67,7 @@ const processing: NoteProcessingStatus = {
 }
 
 function page(showVersionDetails = false) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } } })
+  client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } } })
   return render(<QueryClientProvider client={client}>
     <NoteProcessingPanel ownerId={ownerId} serverBinding="https://synthetic.invalid"
       noteId={noteId} versionId={versionId} showVersionDetails={showVersionDetails} />
@@ -147,6 +148,51 @@ it('rejects a start response for another note or version and retries with the or
     { noteId, versionId },
   )
   expect(await screen.findByText('VendorOverallState')).toBeTruthy()
+})
+
+it('N02_StartRetry_SuccessResponseUpdatesCacheAndProcessingState', async () => {
+  const queued: NoteProcessingStatus = {
+    ...processing,
+    state: 'Processing',
+    manualStartAvailable: false,
+    pendingReason: null,
+    derived: {
+      ...processing.derived,
+      state: 'Queued',
+      taskCreated: true,
+      waitingReason: null,
+    },
+  }
+  http.apiGet.mockResolvedValue({
+    ...processing,
+    state: 'PendingProcessing' as NoteProcessingStatus['state'],
+    manualStartAvailable: true,
+  })
+  http.apiPost
+    .mockRejectedValueOnce(new Error('synthetic transient start failure'))
+    .mockResolvedValueOnce(queued)
+  page(true)
+
+  await userEvent.click(await screen.findByRole('button', { name: '使用账号默认模型发起' }))
+  expect(await screen.findByText('发起未完成')).toBeTruthy()
+  expect(screen.getByText('synthetic transient start failure')).toBeTruthy()
+
+  await userEvent.click(screen.getByRole('button', { name: '重试发起' }))
+  expect(await screen.findByText('处理中')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /使用账号默认模型发起|重试发起/ })).toBeNull()
+  expect(screen.getByText('排队中')).toBeTruthy()
+  expect(client.getQueryData([
+    'note-processing',
+    ownerId,
+    'https://synthetic.invalid',
+    noteId,
+    versionId,
+  ])).toEqual(queued)
+  expect(http.apiPost).toHaveBeenCalledTimes(2)
+  expect(http.apiPost).toHaveBeenLastCalledWith(
+    '/api/v1/native-notes/processing/start',
+    { noteId, versionId },
+  )
 })
 
 it('uses a generic action failure for ordinary users and keeps the backend error for admins', async () => {

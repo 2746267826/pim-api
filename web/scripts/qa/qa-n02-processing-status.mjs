@@ -9,21 +9,28 @@
  *   PIM_QA_SEED_CREDENTIALS  disposable account credentials (never printed)
  *   PIM_QA_ACCOUNT        manifest account to drive, defaults to yi (ordinary user); jia is admin
  *   PIM_QA_NOTE_KEY       manifest note key, defaults to the first note of that account
+ *   PIM_QA_MODEL_BASE_URL optional OpenAI-compatible loopback base URL for the disposable model;
+ *                         when omitted the script starts scripts/ci/fake-ai-server.mjs locally
+ *   PIM_QA_MODEL_NAME     optional stable model profile name, defaults to N02 browser QA loopback
  *
  * The script reads the actual role from the login response and asserts the matching
  * ordinary/admin copy and return path. It injects one status-read failure burst and one
  * manual-start 503, performs both retries on the processing page, then verifies the return.
- * All other requests go to the real isolated API. It does not create notes, models or
- * background jobs, and never points at production.
+ * It reuses or prepares one disposable default note-organization model so the second real
+ * start POST can succeed. All other requests go to the real isolated API. It does not create
+ * notes or background jobs manually, and never points at production.
  */
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+const repoRoot = resolve(root, '..')
 const requireFromWeb = createRequire(resolve(root, 'client-web/package.json'))
 const { chromium } = requireFromWeb('playwright')
 
@@ -63,6 +70,7 @@ const manifestPath = required('PIM_QA_SEED_MANIFEST')
 const credentialsPath = required('PIM_QA_SEED_CREDENTIALS')
 const manifest = readJson(manifestPath, '种子清单')
 const credentials = readJson(credentialsPath, '种子凭据')
+assert.equal(manifest.seedOnly, true, '种子清单必须来自一次性 seed_only 隔离环境')
 const apiBase = (env.PIM_QA_API_BASE || manifest.apiBase || '').replace(/\/+$/, '')
 assert.ok(apiBase, '缺少 PIM_QA_API_BASE 或种子清单 apiBase')
 const webBase = required('PIM_QA_WEB_BASE').replace(/\/+$/, '')
@@ -80,7 +88,8 @@ assert.ok(otherCredentials?.username && otherCredentials?.[passwordField], `种�
 
 const report = {
   boundary: '真实隔离 API + 正式 Web 构建入口；按登录回执角色断言普通/管理员文案；'
-    + '在处理页完成状态读取与手动发起各一次故障和重试后再返回。'
+    + '准备可复用的环回默认整理模型；在处理页完成状态读取与手动发起各一次故障和重试，'
+    + '第二次 200 响应必须驱动发起按钮消失与状态卡更新后再返回；管理员返回页读回实际笔记、正文和固定版本。'
     + '浏览器层故障不替代服务端鉴权、处理编排或真实 provider 验收。',
   head: spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).stdout.trim(),
   worktreeDirty: spawnSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).stdout.trim(),
@@ -126,6 +135,64 @@ const requestJson = (request) => {
   }
 }
 
+const managedChildren = []
+const sleep = (milliseconds) => new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds))
+
+async function waitUntil(check, message, timeoutMilliseconds = 30_000) {
+  const deadline = Date.now() + timeoutMilliseconds
+  let lastError
+  while (Date.now() < deadline) {
+    try {
+      if (await check()) return
+    } catch (error) {
+      lastError = error
+    }
+    await sleep(100)
+  }
+  throw new Error(lastError ? `${message}: ${lastError.message}` : message)
+}
+
+function freeLoopbackPort() {
+  return new Promise((resolvePort, reject) => {
+    const server = createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      const port = address && typeof address === 'object' ? address.port : null
+      server.close((error) => {
+        if (error) reject(error)
+        else if (port) resolvePort(port)
+        else reject(new Error('无法分配环回模型端口'))
+      })
+    })
+  })
+}
+
+async function startLoopbackModel() {
+  const port = await freeLoopbackPort()
+  const child = spawn(process.execPath, [resolve(repoRoot, 'scripts/ci/fake-ai-server.mjs')], {
+    cwd: repoRoot,
+    env: { ...env, FAKE_AI_PORT: String(port) },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  })
+  managedChildren.push(child)
+  let stderr = ''
+  child.stderr.on('data', (chunk) => {
+    if (stderr.length < 4000) stderr += chunk.toString()
+  })
+  await waitUntil(async () => {
+    if (child.exitCode !== null) {
+      throw new Error(stderr.trim() || `环回模型提前退出：${child.exitCode}`)
+    }
+    const response = await fetch(`http://127.0.0.1:${port}/health`)
+    return response.ok
+  }, '环回模型未就绪')
+  return {
+    baseUrl: `http://127.0.0.1:${port}/v1/`,
+    source: 'repo fake-ai-server',
+  }
+}
+
 async function login(credentials) {
   const result = await api('/api/v1/auth/login', {
     method: 'POST',
@@ -135,6 +202,99 @@ async function login(credentials) {
   const data = dataOf(result.payload)
   assert.ok(data?.accessToken && data?.user?.id, '登录回执缺少会话或 owner')
   return { token: data.accessToken, ownerId: data.user.id, role: data.user.role }
+}
+
+async function prepareProcessingModel(adminToken) {
+  const configuredBaseUrl = env.PIM_QA_MODEL_BASE_URL?.trim()
+  const upstream = configuredBaseUrl
+    ? { baseUrl: configuredBaseUrl, source: 'PIM_QA_MODEL_BASE_URL' }
+    : await startLoopbackModel()
+  const modelName = env.PIM_QA_MODEL_NAME?.trim() || 'N02 browser QA loopback'
+  const listed = await api('/api/v1/ai/models', { token: adminToken })
+  assert.equal(listed.status, 200, '读取隔离模型列表失败')
+  const models = dataOf(listed.payload)
+  assert.ok(Array.isArray(models), '隔离模型列表格式无效')
+  const existing = models.find((model) => model?.name === modelName)
+  const profileBody = {
+    name: modelName,
+    baseUrl: upstream.baseUrl,
+    model: 'n02-browser-qa',
+    enabled: true,
+    capabilities: ['Text', 'Vision'],
+    timeoutSeconds: 30,
+    maxOutputTokens: 1024,
+    apiKey: randomUUID(),
+    ...(existing?.revision ? { expectedRevision: existing.revision } : {}),
+  }
+  const saved = await api(
+    existing?.id ? `/api/v1/ai/models/${existing.id}` : '/api/v1/ai/models',
+    { method: existing?.id ? 'PUT' : 'POST', token: adminToken, body: profileBody },
+  )
+  assert.equal(saved.status, 200, '准备隔离模型失败')
+  const profile = dataOf(saved.payload)
+  assert.ok(profile?.id && profile?.enabled, '隔离模型回执缺少可用配置')
+  assert.ok(Array.isArray(profile.capabilities) && profile.capabilities.includes('Text'),
+    '隔离模型缺少文本能力')
+
+  const settingsRead = await api('/api/v1/ai/model-settings', { token: adminToken })
+  assert.equal(settingsRead.status, 200, '读取隔离 AI 设置失败')
+  const settings = dataOf(settingsRead.payload)
+  assert.ok(settings && typeof settings.revision === 'string', '隔离 AI 设置缺少 revision')
+  const settingsSaved = await api('/api/v1/ai/model-settings', {
+    method: 'PUT',
+    token: adminToken,
+    body: {
+      expectedRevision: settings.revision,
+      enabled: true,
+      textModelId: settings.textModelId ?? profile.id,
+      visionModelId: settings.visionModelId ?? profile.id,
+      transcriptionModelId: settings.transcriptionModelId ?? null,
+      noteOrganizationModelId: profile.id,
+    },
+  })
+  assert.equal(settingsSaved.status, 200, '绑定隔离笔记整理默认模型失败')
+  const effective = dataOf(settingsSaved.payload)
+  assert.equal(effective?.enabled, true, '隔离 AI 服务未启用')
+  assert.equal(
+    String(effective?.noteOrganizationModelId).toLowerCase(),
+    String(profile.id).toLowerCase(),
+    '隔离笔记整理默认模型未绑定',
+  )
+  return { profile, effectiveSettings: effective, source: upstream.source }
+}
+
+async function preflightProcessing(token, settings, adminToken) {
+  const result = await api(
+    `/api/v1/native-notes/processing?noteId=${encodeURIComponent(noteId)}&versionId=${encodeURIComponent(versionId)}`,
+    { token },
+  )
+  assert.equal(result.status, 200, '处理状态前置读取失败')
+  const status = dataOf(result.payload)
+  assert.ok(status && typeof status === 'object', '处理状态前置读取缺少响应体')
+  assert.equal(String(status.noteId).toLowerCase(), noteId.toLowerCase(),
+    '处理状态前置 noteId 不一致')
+  assert.equal(String(status.versionId).toLowerCase(), versionId.toLowerCase(),
+    '处理状态前置 versionId 不一致')
+  assert.equal(status.manualStartAvailable, true,
+    `当前处理状态不可手动发起：state=${status.state} pendingReason=${status.pendingReason ?? ''}`)
+
+  const asrNeedsModel = status.asr?.state !== 'NotApplicable' && !status.asr?.taskCreated
+  if (asrNeedsModel) {
+    const modelsResult = await api('/api/v1/ai/models', { token: adminToken })
+    assert.equal(modelsResult.status, 200, '读取隔离模型列表失败')
+    const models = dataOf(modelsResult.payload)
+    const transcriptionId = settings.effectiveSettings?.transcriptionModelId
+    const transcription = Array.isArray(models)
+      ? models.find((model) => String(model?.id).toLowerCase() === String(transcriptionId).toLowerCase())
+      : null
+    assert.ok(
+      transcription?.enabled &&
+        Array.isArray(transcription.capabilities) &&
+        transcription.capabilities.includes('Transcription'),
+      '所选笔记需要 ASR，但隔离 API 没有可用的默认语音转写模型',
+    )
+  }
+  return status
 }
 
 function record(name, detail, status = 'PASS') {
@@ -170,6 +330,37 @@ try {
   report.otherRole = other.role
   report.ownerId = primary.ownerId
   report.otherOwnerId = other.ownerId
+
+  const admin = primary.role === 'admin' ? primary : other.role === 'admin' ? other : null
+  assert.ok(admin, '隔离种子必须包含一个管理员账号来准备默认模型')
+  step = 'model-preparation'
+  const model = await prepareProcessingModel(admin.token)
+  report.modelPreparation = {
+    source: model.source,
+    modelId: model.profile.id,
+    noteOrganizationModelId: model.effectiveSettings.noteOrganizationModelId,
+    enabled: model.effectiveSettings.enabled,
+    capabilities: model.profile.capabilities,
+  }
+  record('model-preparation', {
+    source: model.source,
+    modelId: model.profile.id,
+    noteOrganizationModelId: model.effectiveSettings.noteOrganizationModelId,
+    enabled: model.effectiveSettings.enabled,
+    capabilities: model.profile.capabilities,
+  })
+
+  step = 'processing-preflight'
+  const preflight = await preflightProcessing(primary.token, model, admin.token)
+  report.processingPreflight = {
+    manualStartAvailable: preflight.manualStartAvailable,
+    state: preflight.state,
+    asrState: preflight.asr?.state,
+    asrTaskCreated: preflight.asr?.taskCreated,
+    derivedState: preflight.derived?.state,
+    derivedTaskCreated: preflight.derived?.taskCreated,
+  }
+  record('processing-preflight', report.processingPreflight)
 
   browser = await chromium.launch({
     executablePath: [chromium.executablePath(), '/usr/bin/google-chrome'].find(existsSync),
@@ -349,8 +540,17 @@ try {
     '第二次 POST 响应 noteId 与所选笔记不一致')
   assert.equal(String(secondStatus.versionId).toLowerCase(), versionId.toLowerCase(),
     '第二次 POST 响应 versionId 与所选版本不一致')
+  assert.equal(secondStatus.manualStartAvailable, false,
+    '第二次成功响应仍可手动发起，不能证明处理已入队')
+  assert.equal(secondStatus.derived?.taskCreated, true,
+    '第二次成功响应未写入已创建的多模态整理任务')
   await page.getByText('发起未完成', { exact: true }).waitFor({ state: 'hidden', timeout: 20_000 })
   await page.getByRole('heading', { name: '服务器笔记处理', exact: true }).waitFor({ timeout: 20_000 })
+  await page.getByRole('button', { name: /使用账号默认模型发起|重试发起/ })
+    .waitFor({ state: 'detached', timeout: 20_000 })
+  const overallAfterStart = overallLabels[secondStatus.state] ??
+    (canViewVersions ? secondStatus.state : '处理状态待核对')
+  await page.getByText(overallAfterStart, { exact: true }).first().waitFor({ timeout: 20_000 })
   await page.unroute('**/api/v1/native-notes/processing/start')
   record('start-retry', {
     role: primary.role,
@@ -365,6 +565,13 @@ try {
       noteId: secondStatus.noteId,
       versionId: secondStatus.versionId,
       state: secondStatus.state,
+      manualStartAvailable: secondStatus.manualStartAvailable,
+      derivedState: secondStatus.derived?.state,
+      derivedTaskCreated: secondStatus.derived?.taskCreated,
+    },
+    returnedCacheEcho: {
+      manualStartButtonDetached: true,
+      overallState: overallAfterStart,
     },
     recovered: true,
     originalBinding: { noteId, versionId },
@@ -379,12 +586,58 @@ try {
   const back = page.getByRole('link', { name: '返回所选笔记' })
   const href = await back.getAttribute('href')
   assert.equal(href, expectedReturn, `返回路径不符：${href}`)
+  const versionReadPromise = canViewVersions
+    ? page.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET' &&
+        url.pathname === `/api/v1/native-notes/versions/${versionId}` &&
+        response.status() === 200
+    }, { timeout: 30_000 })
+    : null
   await back.click()
-  await page.waitForURL((url) => url.pathname === '/native-notes')
-  const landed = new URL(page.url())
+  await page.waitForURL((url) => {
+    if (url.pathname !== '/native-notes' || url.searchParams.get('version') !== versionId) return false
+    return (url.searchParams.get('note') ?? url.searchParams.get('noteId')) === noteId
+  })
   if (canViewVersions) {
-    assert.equal(landed.searchParams.get('noteId'), noteId, '返回页未绑定原笔记 noteId')
+    await page.waitForURL((url) =>
+      url.pathname === '/native-notes' &&
+      url.searchParams.get('note') === noteId &&
+      url.searchParams.get('version') === versionId &&
+      url.searchParams.get('noteId') === null)
+  }
+  const landed = new URL(page.url())
+  let selectedCard = null
+  let selectedTitle = ''
+  let bodyCharacters = 0
+  let versionRead = null
+  if (canViewVersions) {
+    const versionResponse = await versionReadPromise
+    versionRead = dataOf(await versionResponse.json())
+    assert.equal(versionResponse.status(), 200, '返回页固定版本读取失败')
+    assert.equal(String(versionRead?.upload?.noteId).toLowerCase(), noteId.toLowerCase(),
+      '返回页版本 noteId 与所选笔记不一致')
+    assert.equal(String(versionRead?.upload?.versionId).toLowerCase(), versionId.toLowerCase(),
+      '返回页版本 versionId 与所选版本不一致')
+    selectedCard = page.locator('article').filter({ hasText: noteTitle }).first()
+    await selectedCard.waitFor({ timeout: 20_000 })
+    await waitUntil(async () => ((await selectedCard.getAttribute('class')) ?? '').includes('border-primary'),
+      '返回页未选中原笔记卡片')
+    const title = page.getByLabel('笔记标题', { exact: true })
+    await title.waitFor({ timeout: 20_000 })
+    await waitUntil(async () => (await title.inputValue()) === noteTitle,
+      `返回页笔记标题不符，期望 ${noteTitle}`)
+    const body = page.getByLabel('正文块 1', { exact: true })
+    await body.waitFor({ timeout: 20_000 })
+    await waitUntil(async () => (await body.inputValue()).trim().length > 0,
+      '返回页正文为空')
+    await page.getByText('当前载入版本 ID', { exact: true }).waitFor()
+    await page.getByText(versionId, { exact: true }).first().waitFor()
+    selectedTitle = await title.inputValue()
+    bodyCharacters = (await body.inputValue()).length
+    assert.equal(landed.searchParams.get('note'), noteId, '返回页未规范化为原笔记 note')
     assert.equal(landed.searchParams.get('version'), versionId, '返回页未绑定原版本')
+    assert.equal(landed.searchParams.get('noteId'), null, '返回页遗留 noteId 兼容参数')
   } else {
     assert.equal(landed.searchParams.get('note'), noteId, '返回页未绑定原笔记')
     assert.equal(landed.searchParams.get('version'), null, '普通账号返回页不应带版本参数')
@@ -395,9 +648,19 @@ try {
     canViewVersions,
     href,
     landed: `${landed.pathname}${landed.search}`,
-    landedNoteId: canViewVersions ? landed.searchParams.get('noteId') : landed.searchParams.get('note'),
+    landedNoteId: landed.searchParams.get('note') ?? landed.searchParams.get('noteId'),
     landedVersionId: canViewVersions ? landed.searchParams.get('version') : null,
-    titleVisible: canViewVersions ? null : true,
+    canonicalNoteParam: canViewVersions ? landed.searchParams.get('note') === noteId : null,
+    legacyNoteIdRemoved: canViewVersions ? landed.searchParams.get('noteId') === null : null,
+    selectedCard: canViewVersions ? true : null,
+    selectedTitle: canViewVersions ? selectedTitle : null,
+    bodyCharacters: canViewVersions ? bodyCharacters : null,
+    versionRead: canViewVersions ? {
+      status: 200,
+      noteId: versionRead?.upload?.noteId,
+      versionId: versionRead?.upload?.versionId,
+    } : null,
+    titleVisible: true,
   })
 
   step = 'owner-isolation'
@@ -429,4 +692,7 @@ try {
   throw new Error(`N02 处理状态验收失败于 ${step}（${error instanceof Error ? error.message : error}）`)
 } finally {
   await browser?.close()
+  for (const child of managedChildren) {
+    if (child.exitCode === null) child.kill('SIGTERM')
+  }
 }
