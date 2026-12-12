@@ -32,6 +32,24 @@ public class FileProviderBindingServiceTests
         return new PimDbContext(options);
     }
 
+    /// <summary>
+    /// WO-K01 #679 合后跟进（评审 6312405692 Minor 1）：默认锁键不得只用 Guid 低 32 位。
+    /// 构造两用户仅首 4 字节相同、其余字节不同：修复前同键（无关用户被串行化）→ RED；
+    /// 修复后用满 128 位熵稳定派生 → 不同键，且与既有用户锁键原语一致（跨进程稳定）。
+    /// </summary>
+    [Fact]
+    public void DefaultLockKey_UsesFullGuidEntropy_NotJustLow32Bits()
+    {
+        var a = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        var b = Guid.Parse("11111111-1111-9999-9999-999999999999");
+        Assert.Equal(a.ToByteArray().Take(4), b.ToByteArray().Take(4));
+        Assert.NotEqual(a, b);
+
+        var keyA = BuiltinLocalAccount.DefaultLockKey(a);
+        var keyB = BuiltinLocalAccount.DefaultLockKey(b);
+        Assert.NotEqual(keyA, keyB);
+    }
+
     private static FileProviderBindingService CreateService(PimDbContext db, Guid? userId)
         => new(db, new StubCurrentUser(userId));
 
