@@ -264,7 +264,7 @@ describe('MobileRecordsPage P02 筛选', () => {
 
     // 选单台设备后范围标识变为该设备，参数传入全部四查询
     fireEvent.change(screen.getByLabelText('设备筛选'), { target: { value: 'phone-main' } })
-    await waitFor(() => expect(screen.getByText(/主力手机/)).toBeTruthy())
+    await waitFor(() => expect(screen.getByLabelText('当前筛选范围').textContent).toContain('主力手机'))
     await waitFor(() => {
       for (const mock of [overviewMock, heatmapMock, chartsMock, blocksMock]) {
         const last = mock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined
@@ -323,7 +323,8 @@ describe('MobileRecordsPage P02 筛选', () => {
     expect(screen.queryByText('使用热力图')).toBeNull()
     expect(screen.getByText('Top App')).toBeTruthy()
     // 时间线块只标累计，不下钻会话
-    expect(screen.getByText(/累计/)).toBeTruthy()
+    expect(screen.getAllByText(/累计/).length).toBeGreaterThan(0)
+    // 仅汇总块本身不可下钻：点击第一处时间线行标题不应触发会话查询
     fireEvent.click(screen.getByText('微信'))
     expect(screen.queryByText('无会话明细')).toBeNull()
     expect(blockSessionsMock).not.toHaveBeenCalled()
