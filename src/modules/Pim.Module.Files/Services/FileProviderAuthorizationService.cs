@@ -8,6 +8,7 @@ using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Secrets;
 using Pim.Module.Files.Entities;
 using Pim.Module.Files.Providers.Abstractions;
+using Pim.Module.Files.Providers.Local;
 
 namespace Pim.Module.Files.Services;
 
@@ -386,6 +387,42 @@ public sealed class FileProviderAuthorizationService
                             builtin.IsDefault = true;
                             builtin.UpdatedAt = _clock.GetUtcNow();
                             await _db.SaveChangesAsync(ct);
+                        }
+                        else
+                        {
+                            // 旧账户尚无内置行（评审 6312907471）：仍在同一锁与同一事务内，
+                            // 按 BuiltinLocalAccount 现有规则新建内置账户及根目录项并落为唯一默认。
+                            // 不得锁外另开独立上下文补写（会与等待同键锁的显式默认交错），
+                            // 不得只依赖后续 GET 的 EnsureAsync 治愈。IdFor 确定性主键 +
+                            // 同键串行保证并发/重复调用不产生第二内置行或第二根目录。
+                            var builtinId = LocalFileProvider.IdFor(userId);
+                            var existingBuiltin = await _db.Set<FileProviderEntity>()
+                                .AsNoTracking()
+                                .SingleOrDefaultAsync(row => row.Id == builtinId && row.UserId == userId, ct);
+                            if (existingBuiltin is null)
+                            {
+                                _db.Set<FileProviderEntity>().Add(new FileProviderEntity
+                                {
+                                    Id = builtinId, UserId = userId, Provider = LocalFileProvider.Key,
+                                    AccountId = "builtin", AccountName = "内置存储（服务器）",
+                                    Status = "connected", IsDefault = true,
+                                });
+                                _db.Set<FileItemEntity>().Add(new FileItemEntity
+                                {
+                                    ProviderId = builtinId, ExternalFileId = LocalFileStore.RootId,
+                                    Name = "内置存储", Path = "/", ItemType = "folder",
+                                });
+                                await _db.SaveChangesAsync(ct);
+                            }
+                            else if (existingBuiltin.Status == "connected" && !existingBuiltin.IsDefault)
+                            {
+                                // 已有但未连接判定的旧行（非本轮主分支）：锁内提升既有行，不新建第二行。
+                                var trackedBuiltin = await _db.Set<FileProviderEntity>()
+                                    .SingleAsync(row => row.Id == builtinId && row.UserId == userId, ct);
+                                trackedBuiltin.IsDefault = true;
+                                trackedBuiltin.UpdatedAt = _clock.GetUtcNow();
+                                await _db.SaveChangesAsync(ct);
+                            }
                         }
                     }
                 }
