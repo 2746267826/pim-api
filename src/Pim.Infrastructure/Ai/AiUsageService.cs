@@ -180,8 +180,57 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
             l.FinishedAt,
             l.DurationMs,
             new AiTokenUsage(l.PromptTokens, l.CompletionTokens, l.TotalTokens, l.EstimatedCost, l.Currency),
-            succeeded ? null : l.ErrorCode,
+            succeeded ? null : PublicDiagnosticErrorCode(status, l.ErrorCode),
             succeeded ? null : PublicDiagnosticErrorMessage(status, l.ErrorCode));
+    }
+
+    /// <summary>
+    /// Maps a stored error code to its confirmed-public diagnostic value.
+    /// Only codes that <see cref="PublicDiagnosticErrorMessage"/> already maps
+    /// to a fixed public reason are kept (normalized the same way: trimmed,
+    /// lowercased, with the <c>upstream_http_</c> family collapsed to its
+    /// three-digit status). Unknown upstream or historical internal codes
+    /// return null so the field is omitted instead of leaking the raw code
+    /// to another account; the fixed public reason still carries the
+    /// diagnostic category. The owner path never calls this method.
+    /// </summary>
+    internal static string? PublicDiagnosticErrorCode(AiRequestStatus status, string? errorCode)
+    {
+        if (status == AiRequestStatus.Succeeded)
+        {
+            return null;
+        }
+
+        var code = errorCode?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(code))
+        {
+            return null;
+        }
+
+        if (code.StartsWith("upstream_http_", StringComparison.Ordinal))
+        {
+            var upstreamStatus = code["upstream_http_".Length..];
+            return upstreamStatus.Length == 3 && upstreamStatus.All(char.IsDigit)
+                ? $"upstream_http_{upstreamStatus}"
+                : null;
+        }
+
+        return code switch
+        {
+            "provider_timeout" or "provider_timeout_unknown" or "provider_timeout_outcome_unknown"
+                or "worker_timeout" or "worker_timeout_before_send" or "url_preflight_timeout" or "timeout"
+                or "provider_error" or "provider_incomplete" or "incomplete_output"
+                or "output_limit_reached" or "response_too_large" or "asr_request_mismatch"
+                or "audio_manifest_mismatch" or "image_manifest_mismatch"
+                or "configuration_unavailable" or "busy" or "circuit_open"
+                or "usage_limit_blocked" or "usage_limit_reached" or "usage_limit_unknown"
+                or "usage_limit_busy"
+                or "user_cancelled" or "user_cancelled_before_send" or "user_cancel_requested"
+                or "user_cancel_outcome_unknown" or "user_cancel_late" or "caller_disconnect"
+                or "outcome_unknown" or "preparation_interrupted" or "worker_lost_outcome_unknown"
+                => code,
+            _ => null
+        };
     }
 
     /// <summary>

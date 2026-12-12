@@ -54,6 +54,28 @@ const publicDiagnosticReasons = new Set([
 ])
 const publicDiagnosticReason = (value: string | null | undefined) =>
   value && publicDiagnosticReasons.has(value) ? value : null
+// Cross-account error codes: only the server-confirmed public set may show.
+// Keep this in step with AiUsageService.PublicDiagnosticErrorCode: the
+// named public codes plus the upstream_http_<3-digit status> family. Any
+// other code (older server, unknown upstream or historical internal code)
+// is dropped entirely so it is never rendered for another account.
+const publicDiagnosticCodes = new Set([
+  'provider_timeout', 'provider_timeout_unknown', 'provider_timeout_outcome_unknown',
+  'worker_timeout', 'worker_timeout_before_send', 'url_preflight_timeout', 'timeout',
+  'provider_error', 'provider_incomplete', 'incomplete_output', 'output_limit_reached',
+  'response_too_large', 'asr_request_mismatch', 'audio_manifest_mismatch', 'image_manifest_mismatch',
+  'configuration_unavailable', 'busy', 'circuit_open',
+  'usage_limit_blocked', 'usage_limit_reached', 'usage_limit_unknown', 'usage_limit_busy',
+  'user_cancelled', 'user_cancelled_before_send', 'user_cancel_requested',
+  'user_cancel_outcome_unknown', 'user_cancel_late', 'caller_disconnect',
+  'outcome_unknown', 'preparation_interrupted', 'worker_lost_outcome_unknown',
+])
+const publicDiagnosticCode = (value: string | null | undefined) => {
+  if (!value) return null
+  const code = value.trim().toLowerCase()
+  if (/^upstream_http_\d{3}$/.test(code)) return code
+  return publicDiagnosticCodes.has(code) ? code : null
+}
 
 function ConnectionTestBadge({ model, tests }: { model: Model; tests: ConnectionTestSummary[] }) {
   const latest = tests.filter((test) => test.modelId === model.id)
@@ -336,7 +358,8 @@ function Detail({ id, prefix, close }: { id: string; prefix: string[]; close: ()
       return { id: row.id, model: owned ? row.modelProfileName ?? row.model : row.model,
         status: row.status, startedAt: row.startedAt, durationMs: row.durationMs, usage: row.usage,
         purpose: row.purpose, userId: row.userId, initiatedAt: row.initiatedAt, finishedAt: row.finishedAt,
-        errorCode: row.errorCode, errorMessage: owned ? row.errorMessage : publicDiagnosticReason(row.errorMessage),
+        errorCode: owned ? row.errorCode : publicDiagnosticCode(row.errorCode),
+        errorMessage: owned ? row.errorMessage : publicDiagnosticReason(row.errorMessage),
         content: owned ? row : null, owned }
     },
     refetchInterval: q => q.state.data?.status === 'Running' ? 3000 : false,

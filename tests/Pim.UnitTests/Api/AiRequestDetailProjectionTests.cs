@@ -73,10 +73,13 @@ public sealed class AiRequestDetailProjectionTests(ITestOutputHelper output)
         var unclaimed = CreateLog(
             null, "ai.text-call", "pim-ai-image:", "failed",
             "legacy_private_code", "unclaimed-private-error");
+        var unknownOwned = CreateLog(
+            imageOwner.UserId, "ai.vision-call", "pim-ai-image:", "failed",
+            "vendor_secret_500", "unknown-owned-private-error");
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-            db.AiRequestLogs.AddRange(image, audio, success, unclaimed);
+            db.AiRequestLogs.AddRange(image, audio, success, unclaimed, unknownOwned);
             await db.SaveChangesAsync();
         }
 
@@ -98,10 +101,20 @@ public sealed class AiRequestDetailProjectionTests(ITestOutputHelper output)
         Assert.Equal(image.Provider, ownerDetail.GetProperty("provider").GetString());
         Assert.Equal(image.CorrelationId, ownerDetail.GetProperty("correlationId").GetString());
         Assert.Equal(image.ErrorMessage, ownerDetail.GetProperty("errorMessage").GetString());
+        Assert.Equal(image.ErrorCode, ownerDetail.GetProperty("errorCode").GetString());
         Assert.All(OwnerOnlyFields,
             field => Assert.True(ownerDetail.TryGetProperty(field, out _), $"owner detail must contain {field}"));
         Assert.Contains("pim-ai-image:", ownerCall.Body, StringComparison.Ordinal);
         RecordShape("owner administrator", "self / image", ownerCall);
+
+        // The owner keeps the raw stored code/message even when the code is
+        // not in the confirmed-public set; only cross-account reads map it.
+        var ownerUnknownCall = await CallDetailAsync(imageOwnerClient, unknownOwned.Id);
+        Assert.Equal(HttpStatusCode.OK, ownerUnknownCall.Status);
+        var ownerUnknownDetail = ownerUnknownCall.Envelope.GetProperty("data");
+        Assert.Equal(unknownOwned.ErrorCode, ownerUnknownDetail.GetProperty("errorCode").GetString());
+        Assert.Equal(unknownOwned.ErrorMessage, ownerUnknownDetail.GetProperty("errorMessage").GetString());
+        RecordShape("owner administrator", "self / unknown-code", ownerUnknownCall);
 
         using var audioOwnerClient = AuthRegistrationTestHost.Authed(factory, audioOwner.AccessToken);
         var ordinarySelf = await CallDetailAsync(audioOwnerClient, audio.Id);
@@ -143,10 +156,16 @@ public sealed class AiRequestDetailProjectionTests(ITestOutputHelper output)
 
         var audioCall = await CallDetailAsync(administratorClient, audio.Id);
         Assert.Equal(HttpStatusCode.OK, audioCall.Status);
-        AssertDiagnostic(
-            audioCall, audio, audioOwner.UserId, "vendor_audio_private_500",
+        // Unknown stored codes must be mapped away entirely: the raw code
+        // may not appear anywhere in the cross-account HTTP body, while the
+        // fixed public reason (fallback for this code) still shows.
+        var audioDetail = AssertDiagnostic(
+            audioCall, audio, audioOwner.UserId, null,
             AiUsageService.PublicDiagnosticErrorMessage(AiRequestStatus.Failed, "vendor_audio_private_500")!,
             expectOwnerId: true);
+        Assert.False(audioDetail.TryGetProperty("errorCode", out _),
+            "an unconfirmed stored error code must be omitted cross-account");
+        Assert.DoesNotContain("vendor_audio_private_500", audioCall.Body, StringComparison.Ordinal);
         RecordShape("peer administrator", "other / audio", audioCall);
 
         var successCall = await CallDetailAsync(administratorClient, success.Id);
@@ -165,15 +184,29 @@ public sealed class AiRequestDetailProjectionTests(ITestOutputHelper output)
         var unclaimedCall = await CallDetailAsync(administratorClient, unclaimed.Id);
         Assert.Equal(HttpStatusCode.OK, unclaimedCall.Status);
         var unclaimedDetail = AssertDiagnostic(
-            unclaimedCall, unclaimed, null, "legacy_private_code",
+            unclaimedCall, unclaimed, null, null,
             AiUsageService.PublicDiagnosticErrorMessage(AiRequestStatus.Failed, "legacy_private_code")!,
             expectOwnerId: false);
+        Assert.False(unclaimedDetail.TryGetProperty("errorCode", out _),
+            "a legacy internal error code must be omitted cross-account");
+        Assert.DoesNotContain("legacy_private_code", unclaimedCall.Body, StringComparison.Ordinal);
         Assert.Equal(
             AiUsageService.PublicDiagnosticErrorMessage(AiRequestStatus.Failed, "legacy_private_code"),
             AiUsageService.PublicDiagnosticErrorMessage(AiRequestStatus.Failed, "vendor_audio_private_500"));
         RecordShape("peer administrator", "unclaimed / legacy", unclaimedCall);
 
-        Assert.Equal(5, recorder.Paths.Count);
+        var unknownOwnedCall = await CallDetailAsync(administratorClient, unknownOwned.Id);
+        Assert.Equal(HttpStatusCode.OK, unknownOwnedCall.Status);
+        var unknownOwnedDetail = AssertDiagnostic(
+            unknownOwnedCall, unknownOwned, imageOwner.UserId, null,
+            AiUsageService.PublicDiagnosticErrorMessage(AiRequestStatus.Failed, "vendor_secret_500")!,
+            expectOwnerId: true);
+        Assert.False(unknownOwnedDetail.TryGetProperty("errorCode", out _),
+            "an unconfirmed stored error code must be omitted cross-account even for an owned record");
+        Assert.DoesNotContain("vendor_secret_500", unknownOwnedCall.Body, StringComparison.Ordinal);
+        RecordShape("peer administrator", "other / unknown-code", unknownOwnedCall);
+
+        Assert.Equal(6, recorder.Paths.Count);
         Assert.All(recorder.Paths, path => Assert.False(IsMaterialPath(path), $"material request observed: {path}"));
         Assert.DoesNotContain("pim-ai-image:", imageCall.Body, StringComparison.Ordinal);
         Assert.DoesNotContain("pim-ai-audio:", audioCall.Body, StringComparison.Ordinal);
@@ -188,14 +221,15 @@ public sealed class AiRequestDetailProjectionTests(ITestOutputHelper output)
         DetailCall call,
         AiRequestLogEntity log,
         Guid? expectedOwner,
-        string expectedErrorCode,
+        string? expectedErrorCode,
         string expectedErrorMessage,
         bool expectOwnerId)
     {
         var detail = call.Envelope.GetProperty("data");
-        var expectedFields = expectOwnerId
-            ? DiagnosticFields
-            : DiagnosticFields.Where(field => field != "userId").ToArray();
+        var expectedFields = DiagnosticFields
+            .Where(field => expectOwnerId || field != "userId")
+            .Where(field => expectedErrorCode is not null || field != "errorCode")
+            .ToArray();
 
         Assert.Equal(expectedFields.Order(StringComparer.Ordinal), Fields(detail));
         Assert.Equal(log.Id, detail.GetProperty("id").GetGuid());
@@ -210,7 +244,10 @@ public sealed class AiRequestDetailProjectionTests(ITestOutputHelper output)
         Assert.Equal(log.FinishedAt!.Value, detail.GetProperty("finishedAt").GetDateTimeOffset());
         Assert.Equal(log.DurationMs!.Value, detail.GetProperty("durationMs").GetInt64());
         Assert.Equal(log.TotalTokens!.Value, detail.GetProperty("usage").GetProperty("totalTokens").GetInt32());
-        Assert.Equal(expectedErrorCode, detail.GetProperty("errorCode").GetString());
+        if (expectedErrorCode is not null)
+        {
+            Assert.Equal(expectedErrorCode, detail.GetProperty("errorCode").GetString());
+        }
         Assert.Equal(expectedErrorMessage, detail.GetProperty("errorMessage").GetString());
         Assert.NotEqual(log.ErrorMessage, expectedErrorMessage);
         AssertNoPrivateFixtureContent(call.Body, log);
