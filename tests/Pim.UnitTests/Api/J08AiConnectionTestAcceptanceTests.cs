@@ -346,8 +346,9 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         var body = await response.Content.ReadAsStringAsync();
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var envelope = JsonSerializer.Deserialize<ApiResponse<T>>(body, Json);
-        Assert.NotNull(envelope?.Data);
-        return envelope!.Data!;
+        Assert.NotNull(envelope);
+        if (envelope.Data is null) throw new InvalidOperationException("API response contained no data.");
+        return envelope.Data!;
     }
 
     public async Task DisposeAsync()

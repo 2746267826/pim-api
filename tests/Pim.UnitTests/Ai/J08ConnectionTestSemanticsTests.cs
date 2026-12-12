@@ -182,7 +182,8 @@ public sealed class J08ConnectionTestSemanticsTests
             builder.Logging.ClearProviders();
             builder.WebHost.UseUrls("http://127.0.0.1:0");
             var app = builder.Build();
-            app.MapPost("/semantics/v1/chat/completions", HandleAsync);
+            app.MapPost("/semantics/v1/chat/completions",
+                (Func<HttpContext, Task<IResult>>)HandleAsync);
             await app.StartAsync();
             _app = app;
             Address = app.Urls.Single();
