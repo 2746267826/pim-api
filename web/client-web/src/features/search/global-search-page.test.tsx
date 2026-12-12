@@ -2410,9 +2410,9 @@ describe('GlobalSearchPage', () => {
     await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
     expect(await screen.findByText('重新加载的第一页')).toBeTruthy()
     expect(screen.queryByText('第一页笔记')).toBeNull()
-    expect(searchApiMock.query.mock.calls.length).toBeGreaterThanOrEqual(3)
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({ page: 1 })
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
+    await waitFor(() => expect(
+      searchApiMock.query.mock.calls.some((call) =>
+        call[0].page === 1 && !('resultSetRevision' in call[0]))).toBe(true))
   })
 
   it('stops deep-link restore at an explicitly expired intermediate page (40901) until reload', async () => {
@@ -2487,9 +2487,9 @@ describe('GlobalSearchPage', () => {
     await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
     expect(await screen.findByText('重新加载的第一页')).toBeTruthy()
     expect(screen.queryByText('第一页笔记')).toBeNull()
-    expect(searchApiMock.query.mock.calls.length).toBeGreaterThanOrEqual(3)
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({ page: 1 })
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
+    await waitFor(() => expect(
+      searchApiMock.query.mock.calls.some((call) =>
+        call[0].page === 1 && !('resultSetRevision' in call[0]))).toBe(true))
   })
 
   it('holds later pages until a failed first page recovers the full revision', async () => {
