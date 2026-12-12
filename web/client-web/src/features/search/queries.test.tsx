@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import { ApiError } from '@/api/client'
 import type { GlobalSearchParams, GlobalSearchResult, SearchGroup } from './types'
-import { useGlobalSearch, useSearchIdentity } from './queries'
+import { searchKeys, useGlobalSearch, useSearchIdentity } from './queries'
 
 const authState = vi.hoisted(() => ({ userId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }))
 const searchApiMock = vi.hoisted(() => ({ query: vi.fn() }))
@@ -226,7 +226,8 @@ describe('useGlobalSearch identity fence', () => {
     const healthy = () => [healthyGroup('note'), healthyGroup('task'), healthyGroup('event')]
     searchApiMock.query
       .mockResolvedValueOnce(groupedResult(1, 3, healthy(), revisionA))
-      .mockResolvedValue(groupedResult(2, 3, healthy(), revisionA))
+      .mockResolvedValueOnce(groupedResult(2, 3, healthy(), revisionA))
+      .mockResolvedValueOnce(groupedResult(3, 3, healthy(), revisionA))
       .mockResolvedValueOnce(groupedResult(1, 3, healthy(), revisionA))
       .mockResolvedValueOnce(groupedResult(2, 3, [
         failedNoteGroup('4001'),
@@ -247,7 +248,7 @@ describe('useGlobalSearch identity fence', () => {
     await waitFor(() => expect(hook.result.current.data?.pages).toHaveLength(3))
     expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 3])
 
-    const key = client.getQueryCache().find({ queryKey: ['search', 'global'] })!.queryKey
+    const key = searchKeys.global(authState.userId, client.getQueryCache().findAll({ queryKey: ['search', 'global'] })[0]!.queryKey[3] as string, params, 'server')
     searchApiMock.query.mockClear()
     await act(async () => {
       await client.refetchQueries({ queryKey: key, exact: true })
@@ -285,7 +286,7 @@ describe('useGlobalSearch identity fence', () => {
     await waitFor(() => expect(hook.result.current.data?.pages).toHaveLength(2))
     expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2])
 
-    const key = client.getQueryCache().find({ queryKey: ['search', 'global'] })!.queryKey
+    const key = searchKeys.global(authState.userId, client.getQueryCache().findAll({ queryKey: ['search', 'global'] })[0]!.queryKey[3] as string, params, 'server')
     searchApiMock.query.mockClear()
     await act(async () => {
       await client.refetchQueries({ queryKey: key, exact: true })

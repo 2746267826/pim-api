@@ -396,6 +396,38 @@ function mergeRetryPageGroups(
   })
 }
 
+/**
+ * Groups for a retry that first obtains a complete revision: the response is
+ * the authoritative slice for its page, so stale cached items from the
+ * partial prefix must not be carried into the rebuilt window.
+ */
+function replaceRetryPageGroups(
+  cachedGroups: readonly SearchGroup[],
+  freshGroups: readonly SearchGroup[],
+): SearchGroup[] {
+  const cachedByDomain = new Map(cachedGroups.map((group) => [group.domain, group]))
+  const domains = [
+    ...cachedGroups.map((group) => group.domain),
+    ...freshGroups
+      .map((group) => group.domain)
+      .filter((domain) => !cachedByDomain.has(domain)),
+  ]
+  const freshByDomain = new Map(freshGroups.map((group) => [group.domain, group]))
+  return domains.map((domain) => {
+    const cached = cachedByDomain.get(domain)
+    const fresh = freshByDomain.get(domain)
+    if (!fresh) return cached!
+    if (!cached) return fresh
+    return {
+      ...cached,
+      label: fresh.label,
+      totalCount: fresh.failure ? cached.totalCount : fresh.totalCount,
+      items: [...fresh.items],
+      failure: fresh.failure,
+    }
+  })
+}
+
 function revisionBeforePage(
   pages: readonly GlobalSearchResult[],
   targetPage: number,
@@ -847,6 +879,9 @@ export function GlobalSearchPage() {
     const retryRevision = revisionBeforePage(pages, retryPage)
     const retryPageSnapshot = pages.find((loaded) => loaded.page === retryPage)
     const retryPageRequestId = retryPageSnapshot?.clientPageRequestId ?? null
+    // Whether the loaded window already carries a complete revision. A retry
+    // that first obtains one rebuilds its page from the response alone.
+    const hadCompleteRevision = latestResultRevision !== null
     // A failed page normally has no revision of its own, so bind the retry error
     // to the revision its window quoted; if the page does carry one, that page
     // revision is the identity a later poll would replace.
@@ -918,7 +953,10 @@ export function GlobalSearchPage() {
       const cachedRevision = live.page?.resultSetRevision ?? null
       if (cachedRevision !== null && expectedRevision !== null &&
           cachedRevision !== expectedRevision) return
-      const mergedRetryGroups = mergeRetryPageGroups(live.page?.groups ?? [], result.groups)
+      const rebuildFromRevision = !hadCompleteRevision && expectedRevision !== null
+      const mergedRetryGroups = rebuildFromRevision
+        ? replaceRetryPageGroups(live.page?.groups ?? [], result.groups)
+        : mergeRetryPageGroups(live.page?.groups ?? [], result.groups)
       setRetryPages((current) => {
         const next = { ...current }
         for (const mergedGroup of mergedRetryGroups) {
@@ -940,6 +978,18 @@ export function GlobalSearchPage() {
         (current) => {
           if (!current) return current
           const pagesWithTotals = current.pages.map((loaded) => {
+            if (rebuildFromRevision) {
+              if (loaded.page !== retryPage) {
+                return { ...loaded, groups: [], items: [], totalCount: 0 }
+              }
+              const groups = replaceRetryPageGroups(loaded.groups, result.groups)
+              return {
+                ...loaded,
+                groups,
+                items: groups.flatMap((item) => item.items),
+                totalCount: groups.reduce((sum, item) => sum + item.totalCount, 0),
+              }
+            }
             if (loaded.page !== retryPage) return loaded
             const groups = mergeRetryPageGroups(loaded.groups, result.groups)
             return {

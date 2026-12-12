@@ -47,6 +47,27 @@ function beginSearchPageRequest(): string {
   return `search-page-${nextSearchPageRequestId}`
 }
 
+const EXPIRED_GROUP_CODES = new Set(['4001', '40901'])
+
+/**
+ * Whether this refresh batch must stop before the next page. An explicitly
+ * expired group failure ends the batch, and a still-failing domain without a
+ * complete revision also ends it: continuing would stitch a later slice of a
+ * recovered result set onto a partial prefix. Windows without any failure
+ * keep the legacy revisionless paging protocol.
+ */
+function shouldHoldNextPage(pages: readonly GlobalSearchResult[]): boolean {
+  const revision = latestResultSetRevision(pages)
+  for (const page of pages) {
+    for (const group of page.groups) {
+      if (!group.failure) continue
+      if (EXPIRED_GROUP_CODES.has(group.failure.code)) return true
+      if (!revision) return true
+    }
+  }
+  return false
+}
+
 function latestResultSetRevision(pages: readonly GlobalSearchResult[]): string | null {
   for (let index = pages.length - 1; index >= 0; index -= 1) {
     const revision = pages[index]?.resultSetRevision
@@ -138,12 +159,14 @@ export function useGlobalSearchWithSource(
       }
     },
     initialPageParam: { page: 1, revision: null } as SearchPageParam,
-    getNextPageParam: (last, allPages): SearchPageParam | undefined => last.page < last.totalPages
-      ? {
+    getNextPageParam: (last, allPages): SearchPageParam | undefined => {
+      if (last.page >= last.totalPages) return undefined
+      if (shouldHoldNextPage(allPages)) return undefined
+      return {
         page: last.page + 1,
         revision: last.resultSetRevision ?? latestResultSetRevision(allPages),
       }
-      : undefined,
+    },
     // A reader may confirm or adopt a conflict and then return to the same
     // query string. Always re-read so the hit is judged against final content
     // rather than the pre-confirmation result set.
