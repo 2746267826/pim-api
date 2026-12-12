@@ -84,6 +84,7 @@ function openSettings() {
 }
 
 beforeEach(() => {
+  sessionStorage.clear()
   vi.resetAllMocks()
   fixture.api.connectionTestLatest.mockResolvedValue(null)
   fixture.api.models.mockResolvedValue([model])

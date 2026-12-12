@@ -26,6 +26,44 @@ const probeNames: Record<string, string> = {
   'asr-speech-mp3': '内置短语音转写请求',
 }
 
+const pendingIdentityPrefix = 'pim.ai.connectionTest.pending.v1/'
+const pendingIdentityMessage = '测试请求标识已保留；请用同一标识核对，不要改用其他标识。'
+
+function pendingIdentityKey(modelId: string, revision: string, capability: Capability) {
+  return `${pendingIdentityPrefix}${modelId}/${revision}/${capability}`
+}
+
+function readPendingIdentity(modelId: string, revision: string, capability: Capability) {
+  try {
+    if (typeof window === 'undefined') return null
+    return window.sessionStorage.getItem(pendingIdentityKey(modelId, revision, capability)) || null
+  } catch {
+    return null
+  }
+}
+
+function rememberPendingIdentity(modelId: string, revision: string, capability: Capability, requestId: string) {
+  try {
+    if (typeof window === 'undefined') return
+    window.sessionStorage.setItem(pendingIdentityKey(modelId, revision, capability), requestId)
+  } catch {
+    return
+  }
+}
+
+function forgetPendingIdentity(modelId: string, revision: string, capability: Capability) {
+  try {
+    if (typeof window === 'undefined') return
+    window.sessionStorage.removeItem(pendingIdentityKey(modelId, revision, capability))
+  } catch {
+    return
+  }
+}
+
+function keepsPendingIdentity(result: ConnectionTestResult) {
+  return result.status === 'Running' || result.status === 'Unknown'
+}
+
 function tone(result: ConnectionTestResult | null) {
   if (!result) return 'info' as const
   if (result.status === 'Succeeded') return 'ok' as const
@@ -44,19 +82,47 @@ export function ConnectionTestDialog({ model, close, onShowLog }: {
   onShowLog?: (logId: string) => void
 }) {
   const testable = model.capabilities.filter((capability) => capability in capabilityNames)
-  const [capability, setCapability] = useState<Capability>(testable[0] ?? 'Text')
+  const initialCapability = testable[0] ?? 'Text'
+  const initialPending = readPendingIdentity(model.id, model.revision, initialCapability)
+  const [capability, setCapability] = useState<Capability>(initialCapability)
   const [confirmed, setConfirmed] = useState(false)
-  const [requestId, setRequestId] = useState(() => createAiRequestId())
+  const [requestId, setRequestId] = useState(() => initialPending ?? createAiRequestId())
   const [busy, setBusy] = useState(false)
   const [loadingLatest, setLoadingLatest] = useState(false)
-  const [attempted, setAttempted] = useState(false)
+  const [attempted, setAttempted] = useState(() => initialPending !== null)
   const [result, setResult] = useState<ConnectionTestResult | null>(null)
-  const [error, setError] = useState('')
+  const [error, setError] = useState(() => initialPending ? pendingIdentityMessage : '')
 
   useEffect(() => {
     let active = true
+    const pending = readPendingIdentity(model.id, model.revision, capability)
     setLoadingLatest(true)
     setResult(null)
+    if (pending) {
+      setRequestId(pending)
+      setAttempted(true)
+      setError(pendingIdentityMessage)
+      void aiApi.connectionTestLatest(model.id, model.revision, capability, pending)
+        .then((latest) => {
+          if (!active || !latest) return
+          if (latest.clientRequestId !== pending || latest.modelRevision !== model.revision ||
+            latest.capability !== capability) {
+            setError('核对结果与本次请求标识不一致，已拒绝显示其他请求或修订的结果；请保留原请求标识后再核对。')
+            return
+          }
+          setResult(latest)
+          setError('')
+          if (!keepsPendingIdentity(latest)) forgetPendingIdentity(model.id, model.revision, capability)
+        })
+        .catch((failure: unknown) => {
+          if (active) setError(failure instanceof Error
+            ? `读取本次测试记录失败：${failure.message}。${pendingIdentityMessage}`
+            : pendingIdentityMessage)
+        })
+        .finally(() => { if (active) setLoadingLatest(false) })
+      return () => { active = false }
+    }
+    setAttempted(false)
     setError('')
     void aiApi.connectionTestLatest(model.id, model.revision, capability)
       .then((latest) => {
@@ -83,7 +149,10 @@ export function ConnectionTestDialog({ model, close, onShowLog }: {
         capability,
       })
       setResult(value)
+      if (keepsPendingIdentity(value)) rememberPendingIdentity(model.id, model.revision, capability, id)
+      else forgetPendingIdentity(model.id, model.revision, capability)
     } catch (failure) {
+      rememberPendingIdentity(model.id, model.revision, capability, id)
       setError(failure instanceof Error
         ? `${failure.message}。测试请求标识已保留；若结果未确认，请用同一标识重试核对，不要改用其他标识。`
         : '测试失败，请刷新核对；不会自动再次发送。')
@@ -109,6 +178,8 @@ export function ConnectionTestDialog({ model, close, onShowLog }: {
         return
       }
       setResult(latest)
+      if (keepsPendingIdentity(latest)) rememberPendingIdentity(model.id, model.revision, capability, requestIdentity)
+      else forgetPendingIdentity(model.id, model.revision, capability)
     } catch (failure) {
       setError(failure instanceof Error ? `核对失败：${failure.message}` : '核对失败，请稍后重试。')
     } finally {
@@ -117,6 +188,7 @@ export function ConnectionTestDialog({ model, close, onShowLog }: {
   }
 
   function restart() {
+    forgetPendingIdentity(model.id, model.revision, capability)
     setRequestId(createAiRequestId())
     setResult(null)
     setError('')
