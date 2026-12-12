@@ -676,6 +676,10 @@ export function GlobalSearchPage() {
   const snapshotReloadingRef = useRef(false)
   const latestSearchWindow = useRef<SearchWindow | null>(null)
   const retryGeneration = useRef(0)
+  // At most one reopen owns the lock at a time, keyed by the retry generation
+  // that started it: the window-change effect releases a superseded lock and
+  // the reopen's own cleanup only releases while its generation is current.
+  const reopeningGenerationRef = useRef<number | null>(null)
   const retryAbort = useRef<AbortController | null>(null)
   const identity = useSearchIdentity()
   const queryClient = useQueryClient()
@@ -706,6 +710,13 @@ export function GlobalSearchPage() {
     setManualSnapshotConflict(null)
     snapshotReloadingRef.current = false
     setSnapshotReloading(false)
+    // The window this effect ran for changed (page-correction reopen or a
+    // new search term in the same mount): release the reopen lock it owned
+    // so a later window can reopen again. Keyed by generation, so a late
+    // cleanup from the superseded reopen cannot clear a newer window's lock.
+    if (reopeningGenerationRef.current === retryGeneration.current) {
+      reopeningGenerationRef.current = null
+    }
     return () => {
       retryGeneration.current += 1
       retryAbort.current?.abort()
@@ -775,12 +786,11 @@ export function GlobalSearchPage() {
     (!latestResultRevision && groups.some((group) => group.failure))
 
   const appendFirstRevisionPage = pages.find((loaded) => loaded.firstRevisionOnAppend) ?? null
-  const reopeningRef = useRef(false)
   const retryGenerationRef = retryGeneration
   useEffect(() => {
-    if (!appendFirstRevisionPage || reopeningRef.current) return
+    if (!appendFirstRevisionPage || reopeningGenerationRef.current !== null) return
     const generation = retryGenerationRef.current
-    reopeningRef.current = true
+    reopeningGenerationRef.current = generation
     snapshotReloadingRef.current = true
     setSnapshotReloading(true)
     retryAbort.current?.abort()
@@ -801,8 +811,10 @@ export function GlobalSearchPage() {
         await queryClient.cancelQueries({ queryKey, exact: true })
         await queryClient.resetQueries({ queryKey, exact: true })
       } finally {
+        if (reopeningGenerationRef.current === generation) {
+          reopeningGenerationRef.current = null
+        }
         if (generation === retryGenerationRef.current) {
-          reopeningRef.current = false
           snapshotReloadingRef.current = false
           setSnapshotReloading(false)
         }

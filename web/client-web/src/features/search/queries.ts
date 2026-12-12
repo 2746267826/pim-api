@@ -57,6 +57,11 @@ const EXPIRED_GROUP_CODES = new Set(['4001', '40901'])
  * keep the legacy revisionless paging protocol.
  */
 function shouldHoldNextPage(pages: readonly GlobalSearchResult[]): boolean {
+  // A page that first revealed the complete revision on append ends this
+  // batch: continuing would fetch later slices of the new result set while
+  // the stale revisionless prefix is still the visible window, and a later
+  // page failure would discard the whole batch (and the reopen marker).
+  if (pages.some((page) => page.firstRevisionOnAppend)) return true
   const revision = latestResultSetRevision(pages)
   for (const page of pages) {
     for (const group of page.groups) {
