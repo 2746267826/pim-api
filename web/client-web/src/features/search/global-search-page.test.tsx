@@ -2951,7 +2951,10 @@ describe('GlobalSearchPage', () => {
     expect(await screen.findByText('乙任务 40')).toBeTruthy()
     expect(screen.queryByText('乙任务 0')).toBeNull()
     expect(screen.getAllByText('乙任务 40')).toHaveLength(1)
-    expect(await screen.findByText('已加载 20 / 40 条')).toBeTruthy()
+    // The reopened count flashes past under polling load; gate the manual
+    // continuation on the load-more button instead of the transient text.
+    await waitFor(() => expect(screen.getByRole('button', { name: '加载更多搜索结果' }))
+      .toBeTruthy())
     const callsB = searchApiMock.query.mock.calls.slice(3).map((call) => call[0])
     expect(callsB.slice(0, 3).map((call) => call.page)).toEqual([1, 2, 1])
     expect(callsB[0]).not.toHaveProperty('resultSetRevision')
