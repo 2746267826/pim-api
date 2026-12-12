@@ -268,7 +268,11 @@ class L09Fixture {
         throw new TypeError('synthetic network failure')
       }
       if (behavior === 'hold') {
+        const pending = { ...base, status: -1 }
+        this.calls.push(pending)
         await new Promise<void>((resolve) => { this.holds.push(resolve) })
+        pending.status = 200
+        return json(200, envelope(this.user(accountId)))
       }
       this.record({ ...base, status: 200 })
       return json(200, envelope(this.user(accountId)))
@@ -302,7 +306,15 @@ class L09Fixture {
         throw new TypeError('synthetic network failure')
       }
       if (behavior === 'hold') {
+        const pending = { ...refreshBase, status: -1 }
+        this.calls.push(pending)
         await new Promise<void>((resolve) => { this.holds.push(resolve) })
+        const pair = this.issue(refreshOwner.account, target)
+        pending.status = 200
+        return json(200, envelope({
+          accessToken: pair.accessToken,
+          refreshToken: pair.refreshToken,
+        }))
       }
       const pair = this.issue(refreshOwner.account, target)
       this.record({ ...refreshBase, status: 200 })
