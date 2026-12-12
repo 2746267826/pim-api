@@ -540,6 +540,33 @@ describe('MobileRecordsPage P02 筛选', () => {
     expect(screen.getAllByText(/10 分钟/).length).toBeGreaterThan(0)
   })
 
+  it('Important4：全部设备累计显式未去重并可展开逐设备明细', async () => {
+    apiMocks.overview.mockResolvedValue(overviewData({
+      totalForegroundSeconds: 1800,
+      dailyAverageSeconds: 1800,
+      suggestions: [{
+        code: 'device-cumulative-unduplicated',
+        text: '全部设备为“设备累计·未去重”：phone-main 1200 秒 [2026-12-10 21:00–22:00]；phone-alt 600 秒 [2026-12-10 21:00–22:00]',
+        drilldownTarget: 'overview:total',
+      }],
+    }))
+
+    renderPage()
+    await settle()
+    expect(screen.getAllByText(/30 分钟/).length).toBeGreaterThan(0)
+
+    const details = screen.getByLabelText('设备累计明细') as HTMLDetailsElement
+    expect(details.open).toBe(false)
+    expect(details.textContent).toContain('phone-main 1200 秒')
+    expect(details.textContent).toContain('phone-alt 600 秒')
+    expect(details.textContent).toContain('2026-12-10 21:00–22:00')
+
+    fireEvent.click(screen.getByText('设备累计·未去重（展开逐设备明细）'))
+    expect(details.open).toBe(true)
+    // 明细条目从通用建议中移出，避免同一口径在建议区重复出现
+    expect(screen.queryAllByText(/全部设备为“设备累计·未去重”/)).toHaveLength(1)
+  })
+
   it('Important3：切换后首次失败占位消失显错，重试点同范围恢复', async () => {
     let mainAttempts = 0
     apiMocks.overview.mockImplementation(async (p: Record<string, unknown>) => {

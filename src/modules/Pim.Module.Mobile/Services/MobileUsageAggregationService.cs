@@ -63,7 +63,7 @@ public sealed class MobileUsageAggregationService
 
         var goal = await FirstGoalProgressAsync(totalSeconds, ct);
         var anomalies = BuildAnomalies(rows, totalSeconds);
-        var suggestions = BuildSuggestions(rows);
+        var suggestions = BuildSuggestions(rows, timeZoneInfo);
         var fallbackSeconds = rows.Where(row => row.Source == "fallback").Sum(row => row.ForegroundSeconds);
         var qualityFallbackSeconds = qualityRows.Where(row => row.Source == "fallback").Sum(row => row.ForegroundSeconds);
         var systemNoiseSeconds = qualityRows.Where(row => row.IsSystemNoise).Sum(row => row.ForegroundSeconds);
@@ -766,7 +766,9 @@ public sealed class MobileUsageAggregationService
         return anomalies;
     }
 
-    private static IReadOnlyList<MobileSuggestionDto> BuildSuggestions(IReadOnlyList<UsageRow> rows)
+    private static IReadOnlyList<MobileSuggestionDto> BuildSuggestions(
+        IReadOnlyList<UsageRow> rows,
+        TimeZoneInfo timeZoneInfo)
     {
         var topCategory = rows
             .GroupBy(row => row.LifeCategory)
@@ -774,16 +776,40 @@ public sealed class MobileUsageAggregationService
             .OrderByDescending(item => item.Seconds)
             .FirstOrDefault();
 
-        if (topCategory is null)
-            return [];
-
-        return
-        [
-            new MobileSuggestionDto(
+        var suggestions = new List<MobileSuggestionDto>();
+        if (topCategory is not null)
+        {
+            suggestions.Add(new MobileSuggestionDto(
                 "top-category-review",
                 $"{topCategory.LifeCategory} 是当前主要使用分类，可点击分类图表继续查看",
-                $"category:{topCategory.LifeCategory}")
-        ];
+                $"category:{topCategory.LifeCategory}"));
+        }
+
+        var deviceBreakdowns = rows
+            .GroupBy(row => row.DeviceId, StringComparer.Ordinal)
+            .Select(group => new
+            {
+                DeviceId = group.Key,
+                Seconds = ComputeDeviceCumulativeSeconds(group.ToList()),
+                WindowStartUtc = group.Min(row => row.StartUtc),
+                WindowEndUtc = group.Max(row => row.EndUtc),
+            })
+            .OrderBy(item => item.DeviceId, StringComparer.Ordinal)
+            .ToList();
+        if (deviceBreakdowns.Count > 1)
+        {
+            var detail = string.Join("；", deviceBreakdowns.Select(item =>
+            {
+                var localStart = TimeZoneInfo.ConvertTime(item.WindowStartUtc, timeZoneInfo);
+                var localEnd = TimeZoneInfo.ConvertTime(item.WindowEndUtc, timeZoneInfo);
+                return $"{item.DeviceId} {item.Seconds} 秒 [{localStart:yyyy-MM-dd HH:mm}–{localEnd:HH:mm}]";
+            }));
+            suggestions.Add(new MobileSuggestionDto(
+                "device-cumulative-unduplicated",
+                $"全部设备为“设备累计·未去重”：{detail}",
+                "overview:total"));
+        }
+        return suggestions;
     }
 
     private static MobileAnalyticsChartPointDto ChartPoint(
@@ -816,28 +842,50 @@ public sealed class MobileUsageAggregationService
         return end.DayNumber - start.DayNumber + 1;
     }
 
-    // Important 4：“全部设备累计”必须按设备分别并集再求和，跨设备重叠时长不得去重。
-    // 单设备内重叠仍并集（同一设备同一时刻不能重复计）；排行按应用求和与概览同分母。
+    // Important 4（R44 裁定）：全部设备累计以设备真实上报秒数汇总，跨设备不按墙上时钟去重；
+    // 禁止用设备数乘窗口长度兜底。单设备内事件仍按区间并集，fallback 汇总按上报的
+    // TotalTimeVisibleMs 折算秒数；单设备结果不得超过该设备窗口并集，全部设备结果不得超过
+    // 请求窗裁剪后的实际窗口并集，满足 单设备最大 ≤ 总时长 ≤ 窗口并集。
     private static long ComputeUnionSeconds(IReadOnlyList<UsageRow> rows)
     {
         if (rows.Count == 0) return 0;
-        long total = 0;
-        foreach (var deviceRows in rows.GroupBy(r => r.DeviceId, StringComparer.Ordinal))
+        var windowUnionSeconds = UnionSeconds(rows.Select(row => (row.StartUtc, row.EndUtc)));
+        var deviceTotals = rows
+            .GroupBy(row => row.DeviceId, StringComparer.Ordinal)
+            .Select(group => ComputeDeviceCumulativeSeconds(group.ToList()))
+            .ToList();
+        return Math.Min(windowUnionSeconds, deviceTotals.Sum());
+    }
+
+    private static long ComputeDeviceCumulativeSeconds(IReadOnlyList<UsageRow> deviceRows)
+    {
+        var deviceWindowSeconds = UnionSeconds(deviceRows.Select(row => (row.StartUtc, row.EndUtc)));
+        var eventSeconds = UnionSeconds(deviceRows
+            .Where(row => row.Source == "events")
+            .Select(row => (row.StartUtc, row.EndUtc)));
+        var fallbackReportedSeconds = deviceRows
+            .Where(row => row.Source == "fallback")
+            .Sum(row => row.ForegroundSeconds);
+        // fallback 窗口可能长于上报时长；事件与 fallback 也可能跨应用重叠，
+        // 因此以设备窗口并集为上限，避免把窗口长度冒充为真实使用时长。
+        return Math.Min(deviceWindowSeconds, eventSeconds + fallbackReportedSeconds);
+    }
+
+    private static long UnionSeconds(IEnumerable<(DateTimeOffset Start, DateTimeOffset End)> source)
+    {
+        var intervals = source.OrderBy(interval => interval.Start).ToList();
+        if (intervals.Count == 0) return 0;
+        var merged = new List<(DateTimeOffset Start, DateTimeOffset End)> { intervals[0] };
+        for (var i = 1; i < intervals.Count; i++)
         {
-            var intervals = deviceRows.Select(r => (r.StartUtc, r.EndUtc)).OrderBy(i => i.StartUtc).ToList();
-            var merged = new List<(DateTimeOffset Start, DateTimeOffset End)> { intervals[0] };
-            for (int i = 1; i < intervals.Count; i++)
-            {
-                var last = merged[^1];
-                var cur = intervals[i];
-                if (cur.StartUtc <= last.End)
-                    merged[^1] = (last.Start, cur.EndUtc > last.End ? cur.EndUtc : last.End);
-                else
-                    merged.Add(cur);
-            }
-            total += merged.Sum(p => (long)(p.End - p.Start).TotalSeconds);
+            var last = merged[^1];
+            var current = intervals[i];
+            if (current.Start <= last.End)
+                merged[^1] = (last.Start, current.End > last.End ? current.End : last.End);
+            else
+                merged.Add(current);
         }
-        return total;
+        return merged.Sum(interval => (long)(interval.End - interval.Start).TotalSeconds);
     }
 
     private static string LocalDate(DateTimeOffset value, TimeZoneInfo timeZoneInfo)

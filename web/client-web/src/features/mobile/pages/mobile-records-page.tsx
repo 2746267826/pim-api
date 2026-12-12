@@ -281,6 +281,14 @@ function UsageView({
   const summaryOnly = periodSourceState === 'confirmed-summary'
   const periodUnconfirmed = periodSourceState === 'unconfirmed'
   const hidePeriodCharts = summaryOnly || periodUnconfirmed
+  // Important4：全部设备累计由服务端按真实上报秒数汇总，并显式给出“设备累计·未去重”明细；
+  // 该建议条目从通用建议中移出，改在概览区以可展开明细展示，避免只看到总额。
+  const deviceCumulativeDetail = (visibleOverview?.suggestions ?? []).find(
+    (item) => item.code === 'device-cumulative-unduplicated',
+  )
+  const generalSuggestions = (visibleOverview?.suggestions ?? []).filter(
+    (item) => item.code !== 'device-cumulative-unduplicated',
+  )
 
   async function forceRefresh() {
     setRefreshing(true)
@@ -428,6 +436,14 @@ function UsageView({
           {periodUnconfirmed ? (
             <p className="text-xs text-text-3">使用时段待确认，确认前不显示小时图。</p>
           ) : null}
+          {deviceCumulativeDetail ? (
+            <details aria-label="设备累计明细" className="rounded-ctl border border-border bg-surface px-3 py-2">
+              <summary className="cursor-pointer text-[13px] font-medium text-text-2">
+                设备累计·未去重（展开逐设备明细）
+              </summary>
+              <p className="mt-1.5 text-xs leading-5 text-text-3">{deviceCumulativeDetail.text}</p>
+            </details>
+          ) : null}
         </div>
       )}
 
@@ -550,7 +566,7 @@ function UsageView({
       </Card>
 
       {/* 异常与建议 */}
-      {(visibleOverview?.anomalies?.length ?? 0) > 0 || (visibleOverview?.suggestions?.length ?? 0) > 0 ? (
+      {(visibleOverview?.anomalies?.length ?? 0) > 0 || generalSuggestions.length > 0 ? (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <Card className="p-4">
             <CardTitle>异常</CardTitle>
@@ -567,10 +583,10 @@ function UsageView({
           <Card className="p-4">
             <CardTitle>建议</CardTitle>
             <div className="mt-2 space-y-1.5">
-              {(visibleOverview?.suggestions ?? []).map((s) => (
+              {generalSuggestions.map((s) => (
                 <div key={s.code} className="rounded-ctl bg-surface px-3 py-2 text-[13px] text-text-2">{s.text}</div>
               ))}
-              {(visibleOverview?.suggestions?.length ?? 0) === 0 && <p className="text-[13px] text-text-4">无建议</p>}
+              {generalSuggestions.length === 0 && <p className="text-[13px] text-text-4">无建议</p>}
             </div>
           </Card>
         </div>

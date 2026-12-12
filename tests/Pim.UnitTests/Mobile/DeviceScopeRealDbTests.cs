@@ -206,6 +206,16 @@ public sealed class DeviceScopeRealDbTests
         var unionBefore = await aggregation.GetOverviewAsync(
             new MobileAnalyticsQueryRequest(WindowStart, WindowEnd), CancellationToken.None);
         Assert.Equal(1_800, unionBefore.TotalForegroundSeconds);
+        var breakdownBefore = Assert.Single(
+            unionBefore.Suggestions,
+            item => item.Code == "device-cumulative-unduplicated");
+        Assert.Contains("android-realdb-target 1200 秒", breakdownBefore.Text, StringComparison.Ordinal);
+        Assert.Contains("android-realdb-source 600 秒", breakdownBefore.Text, StringComparison.Ordinal);
+        Assert.Contains("2026-09-10 05:00", breakdownBefore.Text, StringComparison.Ordinal);
+        // 不变量：单设备最大 ≤ 全部设备累计 ≤ 请求窗裁剪后的实际窗口并集。
+        // 两条汇总覆盖同一小时；实际窗口并集为 1 小时，不是设备数乘请求窗长度。
+        var windowUnionSeconds = 3_600L;
+        Assert.InRange(unionBefore.TotalForegroundSeconds, 1_200, windowUnionSeconds);
 
         // 小时桶口径：合并前两台设备各算一份（1,200 + 600）。
         var bucketsBefore = await aggregation.GetHeatmapAsync(
@@ -218,8 +228,12 @@ public sealed class DeviceScopeRealDbTests
 
         // 合并后：同一 (device, package, hour) 只剩一份，取可见时长更大的那条。
         var deviceScoped = new MobileAnalyticsQueryRequest(WindowStart, WindowEnd, DeviceId: TargetDeviceId);
+        var overviewAfter = await aggregation.GetOverviewAsync(deviceScoped, CancellationToken.None);
+        Assert.Equal(1_200, overviewAfter.TotalForegroundSeconds);
         var bucketsAfter = await aggregation.GetHeatmapAsync(deviceScoped, CancellationToken.None);
         Assert.Equal(1_200, bucketsAfter.Sum(bucket => bucket.ForegroundSeconds));
+        Assert.True(overviewAfter.TotalForegroundSeconds <= unionBefore.TotalForegroundSeconds);
+        Assert.InRange(overviewAfter.TotalForegroundSeconds, 1_200, windowUnionSeconds);
 
         // 收缩发生在**写入侧**：两条汇总的 (package, window_start, window_end, source_kind)
         // 完全相同，改挂同一 device_id 会撞唯一索引，合并的冲突消解直接删掉一条（保留目标设备那份）。
