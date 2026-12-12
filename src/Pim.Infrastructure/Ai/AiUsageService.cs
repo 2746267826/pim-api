@@ -55,19 +55,51 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
         CancellationToken ct = default)
     {
         await AiCallRecovery.RecoverExpiredAsync(db, ct);
-        var l = await db.AiRequestLogs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
-        if (l is null)
+        // First query: ownership + diagnostics only. The SELECT list is the
+        // 15 diagnostic columns (id, user_id, purpose, model, status,
+        // started_at, initiated_at, finished_at, duration_ms, the five usage
+        // columns, error_code) — full-detail columns such as
+        // request_messages_json, response_text or error_message are never
+        // selected on this path, so a cross-account read cannot load them
+        // into memory even before the view is chosen.
+        var probe = await db.AiRequestLogs.AsNoTracking()
+            .Where(x => x.Id == id)
+            .Select(x => new AiRequestDetailProbe(
+                x.Id,
+                x.UserId,
+                x.Purpose,
+                x.Model,
+                x.Status,
+                x.StartedAt,
+                x.InitiatedAt,
+                x.FinishedAt,
+                x.DurationMs,
+                x.PromptTokens,
+                x.CompletionTokens,
+                x.TotalTokens,
+                x.EstimatedCost,
+                x.Currency,
+                x.ErrorCode))
+            .SingleOrDefaultAsync(ct);
+        if (probe is null)
         {
             return null;
         }
 
-        var status = FromStorageStatus(l.Status);
-        if (l.UserId is Guid ownerUserId && ownerUserId == requesterUserId)
+        if (probe.UserId is Guid ownerUserId && ownerUserId == requesterUserId)
         {
-            return new AiRequestDetailView(Complete(l, status), null);
+            // Second query, reachable only after the minimal projection has
+            // confirmed ownership: load the full detail columns.
+            var l = await db.AiRequestLogs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
+            if (l is null)
+            {
+                return null;
+            }
+
+            return new AiRequestDetailView(Complete(l, FromStorageStatus(l.Status)), null);
         }
 
-        return new AiRequestDetailView(null, Diagnostic(l, status));
+        return new AiRequestDetailView(null, Diagnostic(probe));
     }
 
     private static AiRequestLogDetailDto Complete(AiRequestLogEntity l, AiRequestStatus status) =>
@@ -111,8 +143,31 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
             l.ProviderConnectionId,
             l.InitiatedAt);
 
-    private static AiRequestLogDiagnosticDto Diagnostic(AiRequestLogEntity l, AiRequestStatus status)
+    /// <summary>
+    /// Minimal ownership/diagnostic projection. Only the whitelisted diagnostic
+    /// columns are populated; full-detail columns do not exist on this type, so
+    /// EF can only translate the SELECT to these properties.
+    /// </summary>
+    private sealed record AiRequestDetailProbe(
+        Guid Id,
+        Guid? UserId,
+        string Purpose,
+        string Model,
+        string Status,
+        DateTimeOffset StartedAt,
+        DateTimeOffset? InitiatedAt,
+        DateTimeOffset? FinishedAt,
+        long? DurationMs,
+        int? PromptTokens,
+        int? CompletionTokens,
+        int? TotalTokens,
+        decimal? EstimatedCost,
+        string? Currency,
+        string? ErrorCode);
+
+    private static AiRequestLogDiagnosticDto Diagnostic(AiRequestDetailProbe l)
     {
+        var status = FromStorageStatus(l.Status);
         var succeeded = status == AiRequestStatus.Succeeded;
         return new AiRequestLogDiagnosticDto(
             l.Id,
