@@ -17,8 +17,9 @@ public sealed class MobileAnalyticsQueryServiceTests
         Assert.Equal("Asia/Shanghai", query.Range.Timezone);
         Assert.Equal("2026-07-02", query.Range.LocalStartDate);
         Assert.Equal("2026-07-08", query.Range.LocalEndDate);
-        Assert.Equal(DateTimeOffset.Parse("2026-07-01T16:00:00Z"), query.Range.RangeStartUtc);
-        Assert.Equal(DateTimeOffset.Parse("2026-07-08T16:00:00Z"), query.Range.RangeEndUtc);
+        // Important 5：默认窗业务日边界为 04:00 本地时刻（UTC 前一日 20:00），不再是本地零点
+        Assert.Equal(DateTimeOffset.Parse("2026-07-01T20:00:00Z"), query.Range.RangeStartUtc);
+        Assert.Equal(DateTimeOffset.Parse("2026-07-08T20:00:00Z"), query.Range.RangeEndUtc);
         Assert.False(query.IncludeSystemNoise);
         Assert.Equal(1, query.MinDurationSeconds);
         Assert.Equal(1, query.Page);
@@ -75,8 +76,10 @@ public sealed class MobileAnalyticsQueryServiceTests
         Assert.Equal(DateTimeOffset.Parse("2026-12-11T20:00:00Z"), query.Range.RangeStartUtc);
         Assert.Equal(DateTimeOffset.Parse("2026-12-12T20:00:00Z"), query.Range.RangeEndUtc);
         Assert.Equal("Asia/Shanghai", query.Range.Timezone);
-        // 窗口中点在上海为凌晨 04:00 之后、次日 04:00 之前，仍属同一业务日 2026-12-12
+        // Important 5：04:00 业务日标签须按业务日归属（窗口起点上海 12-12 04:00 归业务日 12-12，
+        // 窗口末端前一刻上海 12-13 03:59 仍归业务日 12-12），不得按自然日拆成两天。
         Assert.Equal("2026-12-12", query.Range.LocalStartDate);
+        Assert.Equal("2026-12-12", query.Range.LocalEndDate);
     }
 
     [Fact]

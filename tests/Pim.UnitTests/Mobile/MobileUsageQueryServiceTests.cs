@@ -161,6 +161,85 @@ public sealed class MobileUsageQueryServiceTests
         Assert.Equal("com.tencent.mobileqq", topApps.Points[0].PackageName);
     }
 
+    // P02 Important 4：两台设备同一半小时用同一应用时，全部设备累计须为各设备之和（不做跨设备并集去重）。
+    [Fact]
+    public async Task P02_Important4_OverlappingMultiDevice_AllDevicesSumsPerDeviceAndMatchesRanking()
+    {
+        var now = DateTimeOffset.Parse("2026-07-08T10:00:00Z");
+        await using var db = MobileTestHelpers.CreateDb();
+        SeedDeviceSession(db, "phone-main", "com.tencent.mobileqq", DateTimeOffset.Parse("2026-07-06T13:00:00Z"), DateTimeOffset.Parse("2026-07-06T13:30:00Z"));
+        SeedDeviceSession(db, "phone-alt", "com.tencent.mobileqq", DateTimeOffset.Parse("2026-07-06T13:00:00Z"), DateTimeOffset.Parse("2026-07-06T13:30:00Z"));
+        await db.SaveChangesAsync();
+
+        var service = CreateAggregationService(db, now);
+        var range = new MobileAnalyticsQueryRequest(
+            DateTimeOffset.Parse("2026-07-06T00:00:00Z"),
+            DateTimeOffset.Parse("2026-07-07T00:00:00Z"),
+            "Asia/Shanghai");
+
+        var mainOnly = await service.GetOverviewAsync(range with { DeviceId = "phone-main" }, CancellationToken.None);
+        var altOnly = await service.GetOverviewAsync(range with { DeviceId = "phone-alt" }, CancellationToken.None);
+        var all = await service.GetOverviewAsync(range, CancellationToken.None);
+
+        Assert.Equal(1800, mainOnly.TotalForegroundSeconds);
+        Assert.Equal(1800, altOnly.TotalForegroundSeconds);
+        Assert.Equal(3600, all.TotalForegroundSeconds);
+        Assert.Equal(mainOnly.TotalForegroundSeconds + altOnly.TotalForegroundSeconds, all.TotalForegroundSeconds);
+
+        var charts = await service.GetChartsAsync(range, CancellationToken.None);
+        var topApps = Assert.Single(charts, c => c.Key == "top-apps");
+        var qq = Assert.Single(topApps.Points);
+        Assert.Equal(3600, qq.ForegroundSeconds ?? (long)qq.Value);
+
+        // 质量口径同步：全部设备的完整度/覆盖以同一“分设备累计”分母计算，不得再以并集分母冒充满覆盖
+        Assert.Equal(1.0, all.Completeness);
+        Assert.Equal(0, all.Quality.FallbackShare);
+    }
+
+    // P02 Important 5：单个 04:00 业务日内跨午夜事件，日均分母、日桶与窗口上限同口径。
+    // 业务日 2026-12-11 = [上海 12-11 04:00, 12-12 04:00) = [2026-12-10T20:00Z, 2026-12-11T20:00Z)。
+    [Fact]
+    public async Task P02_Important5_SingleBusinessDay_CrossMidnightDailyAverageAndBuckets()
+    {
+        var now = DateTimeOffset.Parse("2026-12-12T08:00:00Z");
+        await using var db = MobileTestHelpers.CreateDb();
+        // 上海 12-12 01:00-02:00（UTC 12-11 17:00-18:00），仍在业务日 12-11 内
+        SeedDeviceSession(db, "phone-main", "com.tencent.mobileqq",
+            DateTimeOffset.Parse("2026-12-11T17:00:00Z"), DateTimeOffset.Parse("2026-12-11T18:00:00Z"));
+        await db.SaveChangesAsync();
+
+        var service = CreateAggregationService(db, now);
+        var query = new MobileAnalyticsQueryRequest(
+            DateTimeOffset.Parse("2026-12-10T20:00:00Z"),
+            DateTimeOffset.Parse("2026-12-11T20:00:00Z"),
+            "Asia/Shanghai");
+
+        var overview = await service.GetOverviewAsync(query, CancellationToken.None);
+        Assert.Equal(3600, overview.TotalForegroundSeconds);
+        // 分母必须为 1 个业务日：日均 60 分钟，不得按自然日跨两天摊成 30 分钟
+        Assert.Equal(3600, overview.DailyAverageSeconds);
+        Assert.Equal("2026-12-11", overview.Range.LocalStartDate);
+        Assert.Equal("2026-12-11", overview.Range.LocalEndDate);
+
+        var charts = await service.GetChartsAsync(query, CancellationToken.None);
+        var daily = Assert.Single(charts, c => c.Key == "daily-total");
+        var point = Assert.Single(daily.Points);
+        Assert.Equal("2026-12-11", point.LocalDate);
+        Assert.Equal(3600, point.ForegroundSeconds ?? (long)point.Value);
+
+        var categoryTrend = Assert.Single(charts, c => c.Key == "category-trend");
+        Assert.All(categoryTrend.Points, p => Assert.Equal("2026-12-11", p.LocalDate));
+
+        // 窗口上限：次日业务日凌晨事件不得被本窗口日桶吞入（另查时应归下一业务日）
+        var nextDay = await service.GetOverviewAsync(query with {
+            RangeStartUtc = DateTimeOffset.Parse("2026-12-11T20:00:00Z"),
+            RangeEndUtc = DateTimeOffset.Parse("2026-12-12T20:00:00Z"),
+        }, CancellationToken.None);
+        Assert.Equal(0, nextDay.TotalForegroundSeconds);
+        Assert.Equal("2026-12-12", nextDay.Range.LocalStartDate);
+        Assert.Equal("2026-12-12", nextDay.Range.LocalEndDate);
+    }
+
     // P02 具名读回归档：只有 fallback 汇总时，概览质量全 fallback、时间线块来源全 fallback，
     // 且汇总窗口不得被当作真实时段会话下钻（块 sourceMix 只有 fallback）。
     [Fact]

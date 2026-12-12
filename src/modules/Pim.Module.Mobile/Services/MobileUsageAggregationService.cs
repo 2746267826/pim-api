@@ -250,7 +250,7 @@ public sealed class MobileUsageAggregationService
             .ThenBy(point => point.Label, StringComparer.Ordinal)
             .ToList();
         var switchTrend = rows
-            .GroupBy(row => LocalDate(row.StartUtc, timeZoneInfo))
+            .GroupBy(row => MobileAnalyticsQueryService.BusinessDayString(row.StartUtc, timeZoneInfo))
             .Select(group => new MobileAnalyticsChartPointDto(group.Key, group.Key, group.Count(), null, null, null, group.Key, null))
             .OrderBy(point => point.Key, StringComparer.Ordinal)
             .ToList();
@@ -481,7 +481,9 @@ public sealed class MobileUsageAggregationService
     private static DateTime FloorLocalBucket(DateTimeOffset local, TimeSpan bucketSize, string granularity)
     {
         if (granularity == "day")
-            return new DateTime(local.Year, local.Month, local.Day, 0, 0, 0);
+            // Important 5：日桶按 04:00 业务日起点切分（业务日 D = [D 04:00, D+1 04:00) 本地时刻），
+            // 凌晨 0-4 点归前一业务日，与标准化日期标签同口径。
+            return new DateTime(local.Year, local.Month, local.Day, 4, 0, 0).AddDays(local.Hour < 4 ? -1 : 0);
 
         var bucketMinutes = bucketSize.TotalMinutes >= 60 ? 60 : (int)bucketSize.TotalMinutes;
         var minute = bucketMinutes >= 60 ? 0 : (local.Minute / bucketMinutes) * bucketMinutes;
@@ -807,21 +809,28 @@ public sealed class MobileUsageAggregationService
         return end.DayNumber - start.DayNumber + 1;
     }
 
+    // Important 4：“全部设备累计”必须按设备分别并集再求和，跨设备重叠时长不得去重。
+    // 单设备内重叠仍并集（同一设备同一时刻不能重复计）；排行按应用求和与概览同分母。
     private static long ComputeUnionSeconds(IReadOnlyList<UsageRow> rows)
     {
         if (rows.Count == 0) return 0;
-        var intervals = rows.Select(r => (r.StartUtc, r.EndUtc)).OrderBy(i => i.StartUtc).ToList();
-        var merged = new List<(DateTimeOffset Start, DateTimeOffset End)> { intervals[0] };
-        for (int i = 1; i < intervals.Count; i++)
+        long total = 0;
+        foreach (var deviceRows in rows.GroupBy(r => r.DeviceId, StringComparer.Ordinal))
         {
-            var last = merged[^1];
-            var cur = intervals[i];
-            if (cur.StartUtc <= last.End)
-                merged[^1] = (last.Start, cur.EndUtc > last.End ? cur.EndUtc : last.End);
-            else
-                merged.Add(cur);
+            var intervals = deviceRows.Select(r => (r.StartUtc, r.EndUtc)).OrderBy(i => i.StartUtc).ToList();
+            var merged = new List<(DateTimeOffset Start, DateTimeOffset End)> { intervals[0] };
+            for (int i = 1; i < intervals.Count; i++)
+            {
+                var last = merged[^1];
+                var cur = intervals[i];
+                if (cur.StartUtc <= last.End)
+                    merged[^1] = (last.Start, cur.EndUtc > last.End ? cur.EndUtc : last.End);
+                else
+                    merged.Add(cur);
+            }
+            total += merged.Sum(p => (long)(p.End - p.Start).TotalSeconds);
         }
-        return merged.Sum(p => (long)(p.End - p.Start).TotalSeconds);
+        return total;
     }
 
     private static string LocalDate(DateTimeOffset value, TimeZoneInfo timeZoneInfo)

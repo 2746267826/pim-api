@@ -20,7 +20,7 @@ export function useMobileOverview(params: Record<string, unknown>) {
     queryKey: mobileKeys.overview(params),
     queryFn: () => mobileApi.analyticsOverview(params),
     refetchInterval: () => deferredIntervalMs(),
-    // 筛选变更/刷新失败时保留上一份成功数据，不把已成功区块清空
+    // 仅供同范围刷新保留已成功内容；跨筛选借用由页面按 isPlaceholderData 隔离，不得挂在新范围下
     placeholderData: (prev) => prev,
   })
 }
