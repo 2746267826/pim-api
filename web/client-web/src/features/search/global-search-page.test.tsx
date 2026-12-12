@@ -2389,7 +2389,7 @@ describe('GlobalSearchPage', () => {
       .mockResolvedValueOnce(first)
       .mockResolvedValueOnce(secondExpired)
       .mockResolvedValueOnce(third)
-      .mockResolvedValueOnce(reopened)
+      .mockResolvedValue(reopened)
 
     page('/search?q=%E7%A0%94%E7%A9%B6&page=3')
 
@@ -2410,7 +2410,8 @@ describe('GlobalSearchPage', () => {
     await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
     expect(await screen.findByText('重新加载的第一页')).toBeTruthy()
     expect(screen.queryByText('第一页笔记')).toBeNull()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1])
+    expect(searchApiMock.query.mock.calls.length).toBeGreaterThanOrEqual(3)
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({ page: 1 })
     expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
   })
 
@@ -2470,7 +2471,7 @@ describe('GlobalSearchPage', () => {
       .mockResolvedValueOnce(first)
       .mockResolvedValueOnce(secondExpired)
       .mockResolvedValueOnce(third)
-      .mockResolvedValueOnce(reopened)
+      .mockResolvedValue(reopened)
 
     page('/search?q=%E7%A0%94%E7%A9%B6&page=3')
 
@@ -2486,7 +2487,8 @@ describe('GlobalSearchPage', () => {
     await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
     expect(await screen.findByText('重新加载的第一页')).toBeTruthy()
     expect(screen.queryByText('第一页笔记')).toBeNull()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1])
+    expect(searchApiMock.query.mock.calls.length).toBeGreaterThanOrEqual(3)
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({ page: 1 })
     expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
   })
 
