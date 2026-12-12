@@ -2497,8 +2497,9 @@ describe('GlobalSearchPage', () => {
       noteItem(noteIdAt(index), `恢复笔记 ${index}`))
     const tasksFirst20 = Array.from({ length: 20 }, (_, index) =>
       taskItem(taskIdAt(index), `任务 ${index}`))
-    const tasksNext20 = Array.from({ length: 20 }, (_, index) =>
-      taskItem(taskIdAt(index + 20), `任务 ${index + 20}`))
+    // Server slices after global ordering: after recovery the 20 notes take
+    // page 1, so page 2 holds T0-T19, not a second block of new tasks.
+    const tasksNext20 = tasksFirst20
 
     const revision = '9'.repeat(64)
     const partialFirst = {
@@ -2560,8 +2561,10 @@ describe('GlobalSearchPage', () => {
     expect(await screen.findByText('恢复笔记 0')).toBeTruthy()
     expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
     expect(screen.getAllByText('恢复笔记 0')).toHaveLength(1)
-    expect(screen.getAllByText('任务 0')).toHaveLength(1)
-    expect(screen.getByText('已加载 40 / 60 条')).toBeTruthy()
+    // The recovered first page is rebuilt from revision R: its task slice is
+    // empty, so the partial prefix tasks return only on the next R page.
+    expect(screen.queryByText('任务 0')).toBeNull()
+    expect(screen.getByText('已加载 20 / 60 条')).toBeTruthy()
     expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 1])
     expect(searchApiMock.query.mock.calls[1]?.[0]).toMatchObject({
       page: 1,
@@ -2570,7 +2573,7 @@ describe('GlobalSearchPage', () => {
     expect(searchApiMock.query.mock.calls[1]?.[0]).not.toHaveProperty('resultSetRevision')
 
     await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-    expect(await screen.findByText('任务 39')).toBeTruthy()
+    expect(await screen.findByText('任务 0')).toBeTruthy()
     expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 1, 2])
     expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({
       page: 2,
@@ -2578,8 +2581,8 @@ describe('GlobalSearchPage', () => {
       resultSetRevision: revision,
     })
     expect(screen.getAllByText('恢复笔记 0')).toHaveLength(1)
-    expect(screen.getAllByText('任务 39')).toHaveLength(1)
-    expect(screen.getByText('已加载 60 / 60 条')).toBeTruthy()
+    expect(screen.getAllByText('任务 0')).toHaveLength(1)
+    expect(screen.getByText('已加载 40 / 60 条')).toBeTruthy()
   })
   it('rebuilds the first page from the recovered revision without carrying stale tasks', async () => {
     const noteItem = (id: string, title: string) => result('note', id, title, `/native-notes?note=${id}`)
