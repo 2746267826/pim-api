@@ -52,9 +52,11 @@ export type GlobalSearchResult = Omit<
   groups: SearchGroup[]
   items: SearchResult[]
   /**
-   * Snapshot token for the note result window. The API-side follow-up returns it
-   * on the first and successful pages; older deployments omit it and keep the
-   * page-number-only protocol.
+   * Snapshot token for the result window (cross-domain or notes-only).
+   * The server returns it on successful first and follow-up pages when every
+   * selected domain succeeded; older deployments omit it and keep the
+   * page-number-only protocol. Cross-domain continuations echo it back;
+   * a mismatch surfaces as HTTP 409 / business code 4001 (notes-only: 40901).
    */
   resultSetRevision?: string | null
   /**
@@ -62,6 +64,12 @@ export type GlobalSearchResult = Omit<
    * base query replaces the page from the server and is never sent to the API.
    */
   clientPageRequestId?: string
+  /**
+   * Client-only: this appended page is the first in the window to reveal a
+   * complete revision. Earlier cached pages were fetched without one, so the
+   * window must reopen from page 1 instead of stitching onto the stale prefix.
+   */
+  firstRevisionOnAppend?: boolean
   /** Present when the page was produced from this device's offline note cache. */
   localCache?: {
     mode: 'offline'
