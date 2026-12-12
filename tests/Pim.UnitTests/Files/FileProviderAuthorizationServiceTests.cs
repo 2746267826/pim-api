@@ -324,7 +324,12 @@ public class FileProviderAuthorizationServiceTests
         graph.Me = new OneDriveAccountInfo("acc-2", "Second User");
         var second = await service.StartAsync(UserId, "onedrive", "cid-1");
         await service.GetStatusAsync(UserId, second.ProviderId);
-        Assert.True((await db.Set<FileProviderEntity>().SingleAsync(p => p.Id == first.ProviderId)).IsDefault);
+        // WO-K01：连接两条云盘都不自动成为默认，落点仍在内置存储上。
+        var builtinRow = await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(p => p.Provider == "local" && p.UserId == UserId);
+        Assert.True(builtinRow.IsDefault);
+        Assert.False((await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(p => p.Id == first.ProviderId)).IsDefault);
+        await service.SetDefaultAsync(UserId, first.ProviderId);
+        Assert.True((await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(p => p.Id == first.ProviderId)).IsDefault);
 
         await service.DisconnectAsync(UserId, first.ProviderId);
 

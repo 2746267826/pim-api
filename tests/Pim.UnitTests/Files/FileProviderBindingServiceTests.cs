@@ -68,7 +68,9 @@ public class FileProviderBindingServiceTests
         Assert.Equal("connected", builtin.Status);
         Assert.Null(builtin.TokenExpiresAt);
         var provider = Assert.Single(providers.Where(item => item.Provider == "onedrive"));
-        Assert.True(provider.IsDefault);
+        // WO-K01：内置在创建时已落库为默认，预置的云盘行（从未被设默认）不再被读回临时晋升。
+        Assert.True(builtin.IsDefault);
+        Assert.False(provider.IsDefault);
         Assert.DoesNotContain(providers, item => item.ClientId == "cid-other");
         Assert.Equal("onedrive", provider.Provider);
         Assert.Equal("cid-mine", provider.ClientId);

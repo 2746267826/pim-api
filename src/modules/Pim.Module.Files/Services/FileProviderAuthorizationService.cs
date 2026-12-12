@@ -342,8 +342,13 @@ public sealed class FileProviderAuthorizationService
 
         if (wasDefault)
         {
-            // 默认账号被删掉后必须补位，否则附件/闪念会「没有落点」
-            var replacement = await FileProviderLookup.FindDefaultAsync(_db, userId, ct: ct);
+            // 默认账号被删掉后补位到下一个已连接云盘（WO-K01 原默认不动的断开例外：
+            // 原默认已不存在，必须有明确落点）；无云盘时由 FindDefault 回退内置存储且不误标云盘。
+            var replacement = await _db.Set<FileProviderEntity>()
+                .Where(row => row.UserId == userId && row.Status == "connected" && row.Provider != "local")
+                .OrderBy(row => row.CreatedAt)
+                .FirstOrDefaultAsync(ct)
+                ?? await FileProviderLookup.FindDefaultAsync(_db, userId, ct: ct);
             if (replacement is not null)
             {
                 replacement.IsDefault = true;
