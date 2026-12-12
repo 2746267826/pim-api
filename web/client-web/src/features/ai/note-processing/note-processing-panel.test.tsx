@@ -123,6 +123,7 @@ it('binds the status payload to the exact note and version, and retries a mismat
 })
 
 it('rejects a start response for another note or version and retries with the original binding', async () => {
+  api.status.mockResolvedValue({ ...processing, state: 'PendingProcessing' as NoteProcessingStatus['state'] })
   api.start
     .mockResolvedValueOnce({ ...processing, noteId: otherNoteId })
     .mockResolvedValueOnce(processing)
