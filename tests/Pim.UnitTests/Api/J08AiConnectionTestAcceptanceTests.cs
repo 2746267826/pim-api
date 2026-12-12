@@ -96,8 +96,8 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
     public async Task SavingANewRevisionRejectsAStaleProbeAndOrdinaryAccountsBeforeAnyUpstreamCall()
     {
         var host = await HostAsync();
-        var admin = await SeedAdminAsync(host, "j08-revision-admin");
-        var secret = "j08-revision-" + Guid.NewGuid().ToString("N");
+        var admin = await SeedAdminAsync(host, "j08-rev-admin");
+        var secret = "j08-rev-" + Guid.NewGuid().ToString("N");
         var model = await CreateModelAsync(admin, host.Provider, "revision", secret);
         await EnableRuntimeAsync(admin);
 
