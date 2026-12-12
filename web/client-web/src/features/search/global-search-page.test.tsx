@@ -2735,7 +2735,9 @@ describe('GlobalSearchPage', () => {
     const taskItem = (id: string, title: string) => result('task', id, title, `/tasks?task=${id}`)
     const noteIdAt = (i: number) => `11111111-1111-4111-8111-${String(i).padStart(12, '0')}`
     const taskIdAt = (i: number) => `77777777-7777-4777-8777-${String(i).padStart(12, '0')}`
-    const notes = Array.from({ length: 20 }, (_, i) => noteItem(noteIdAt(i), `笔记 ${i}`))
+    const notes = Array.from({ length: 20 }, (_, i) => noteItem(noteIdAt(i), `旧首屏笔记 ${i}`))
+    const notesRebuilt = Array.from({ length: 20 }, (_, i) =>
+      noteItem(`22222222-2222-4222-8222-${String(i).padStart(12, '0')}`, `新首屏笔记 ${i}`))
     const taskAt = (i: number) => taskItem(taskIdAt(i), `任务 ${i}`)
     const tasks0to19 = Array.from({ length: 20 }, (_, i) => taskAt(i))
     const tasks20to39 = Array.from({ length: 20 }, (_, i) => taskAt(i + 20))
@@ -2762,7 +2764,7 @@ describe('GlobalSearchPage', () => {
       totalCount: 60, resultSetRevision: revision,
     }
     const firstRebuilt = {
-      ...response([group('note', '笔记', notes, 20), group('task', '任务', [], 40), group('event', '日程', [], 0)], 1, 3),
+      ...response([group('note', '笔记', notesRebuilt, 20), group('task', '任务', [], 40), group('event', '日程', [], 0)], 1, 3),
       totalCount: 60, resultSetRevision: revision,
     }
     const thirdPage = {
@@ -2780,20 +2782,22 @@ describe('GlobalSearchPage', () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=2')
 
-    expect(await screen.findByText('笔记 0')).toBeTruthy()
+    expect(await screen.findByText('旧首屏笔记 0')).toBeTruthy()
     expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
     expect(screen.getByText('任务 20')).toBeTruthy()
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
     // First complete revision on page 2 reopens a fresh window: reset drops
-    // every cached page, page 1 refetches under R, then paging resumes from
-    // a continuous prefix. The deep-link target page=2 may auto-continue,
-    // so assert the rebuilt prefix by identity and walk to the final page.
-    expect(await screen.findByText('笔记 0')).toBeTruthy()
+    // every cached page, page 1 refetches without a revision, then paging
+    // resumes from a continuous prefix under R.
+    expect(await screen.findByText('新首屏笔记 0')).toBeTruthy()
     expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
-    expect(screen.getAllByText('笔记 0')).toHaveLength(1)
+    expect(screen.queryByText('旧首屏笔记 0')).toBeNull()
+    expect(screen.getAllByText('新首屏笔记 0')).toHaveLength(1)
     await waitFor(() => expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
-      .toContain(1))
+      .toEqual(expect.arrayContaining([1, 2, 2, 1])))
+    expect(searchApiMock.query.mock.calls.filter((call) => call[0].page === 1)
+      .at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
     // Paging under R until the window is complete; the partial slice must
     // never surface as the R page-2 contents ahead of T0-T19.
     await waitFor(() => expect(screen.getByText('任务 0')).toBeTruthy())
@@ -2803,11 +2807,82 @@ describe('GlobalSearchPage', () => {
     expect(await screen.findByText('任务 39')).toBeTruthy()
     expect(screen.getAllByText('任务 39')).toHaveLength(1)
     expect(screen.getAllByText('任务 0')).toHaveLength(1)
-    expect(screen.getAllByText('笔记 0')).toHaveLength(1)
+    expect(screen.getAllByText('新首屏笔记 0')).toHaveLength(1)
+    expect(screen.queryByText('旧首屏笔记 0')).toBeNull()
     expect(screen.getByText('已加载 60 / 60 条')).toBeTruthy()
     expect(searchApiMock.query.mock.calls.some((call) =>
       call[0].page === 2 && call[0].resultSetRevision === revision)).toBe(true)
     vi.useRealTimers()
+  })
+
+  it('reopens from page 1 when a plain continuation first returns the full revision', async () => {
+    const taskItem = (id: string, title: string) => result('task', id, title, `/tasks?task=${id}`)
+    const taskIdAt = (i: number) => `77777777-7777-4777-8777-${String(i).padStart(12, '0')}`
+    const taskAt = (i: number) => taskItem(taskIdAt(i), `任务 ${i}`)
+    const oldFirst = Array.from({ length: 20 }, (_, i) => taskAt(i))
+    const newFirstTasks = Array.from({ length: 20 }, (_, i) => taskAt(i + 21))
+    const secondTasks = Array.from({ length: 20 }, (_, i) => taskAt(i + 21))
+    const revision = 'c'.repeat(64)
+    // Legacy healthy page 1 has no revision and shows T0-T19 (total 40).
+    // The versioned service has T0 unmatched and T40 as newest match, so
+    // its page 1 is T40,T1..T19 and page 2 is T20..T39 under revision R.
+    const legacyFirst = {
+      ...response([
+        group('note', '笔记', [], 0),
+        group('task', '任务', oldFirst, 40),
+        group('event', '日程', [], 0),
+      ], 1, 2),
+      totalCount: 40,
+    }
+    const versionedSecond = {
+      ...response([
+        group('note', '笔记', [], 0),
+        group('task', '任务', secondTasks, 40),
+        group('event', '日程', [], 0),
+      ], 2, 2),
+      totalCount: 40, resultSetRevision: revision,
+    }
+    const versionedFirst = {
+      ...response([
+        group('note', '笔记', [], 0),
+        group('task', '任务', [taskAt(40), ...oldFirst.slice(1)], 40),
+        group('event', '日程', [], 0),
+      ], 1, 2),
+      totalCount: 40, resultSetRevision: revision,
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(legacyFirst)
+      .mockResolvedValueOnce(versionedSecond)
+      .mockResolvedValueOnce(versionedFirst)
+      .mockResolvedValue(versionedSecond)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created')
+
+    expect(await screen.findByText('任务 0')).toBeTruthy()
+    expect(screen.queryByText('任务 40')).toBeNull()
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1])
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+
+    // The continuation first reveals R: the window must reopen from page 1
+    // without a revision, replacing stale T0 with the R first-page identity.
+    expect(await screen.findByText('任务 40')).toBeTruthy()
+    expect(screen.queryByText('任务 0')).toBeNull()
+    expect(screen.getAllByText('任务 40')).toHaveLength(1)
+    expect(screen.getByText('已加载 20 / 40 条')).toBeTruthy()
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1])
+    expect(searchApiMock.query.mock.calls[1]?.[0]).not.toHaveProperty('resultSetRevision')
+    expect(searchApiMock.query.mock.calls[2]?.[0]).not.toHaveProperty('resultSetRevision')
+    expect(screen.getByTestId('location').textContent).toBe('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created')
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+    expect(await screen.findByText('任务 39')).toBeTruthy()
+    expect(screen.getAllByText('任务 39')).toHaveLength(1)
+    expect(screen.getAllByText('任务 40')).toHaveLength(1)
+    expect(screen.queryByText('任务 0')).toBeNull()
+    expect(screen.getByText('已加载 40 / 40 条')).toBeTruthy()
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1, 2])
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({ page: 2, resultSetRevision: revision })
   })
 
 })
