@@ -2819,9 +2819,8 @@ describe('GlobalSearchPage', () => {
     const taskItem = (id: string, title: string) => result('task', id, title, `/tasks?task=${id}`)
     const taskIdAt = (i: number) => `77777777-7777-4777-8777-${String(i).padStart(12, '0')}`
     const taskAt = (i: number) => taskItem(taskIdAt(i), `任务 ${i}`)
-    const oldFirst = Array.from({ length: 20 }, (_, i) => taskAt(i))
-    const newFirstTasks = Array.from({ length: 20 }, (_, i) => taskAt(i + 21))
-    const secondTasks = Array.from({ length: 20 }, (_, i) => taskAt(i + 21))
+    const range = (from: number, count: number) =>
+      Array.from({ length: count }, (_, i) => taskAt(from + i))
     const revision = 'c'.repeat(64)
     // Legacy healthy page 1 has no revision and shows T0-T19 (total 40).
     // The versioned service has T0 unmatched and T40 as newest match, so
@@ -2829,7 +2828,7 @@ describe('GlobalSearchPage', () => {
     const legacyFirst = {
       ...response([
         group('note', '笔记', [], 0),
-        group('task', '任务', oldFirst, 40),
+        group('task', '任务', range(0, 20), 40),
         group('event', '日程', [], 0),
       ], 1, 2),
       totalCount: 40,
@@ -2837,7 +2836,7 @@ describe('GlobalSearchPage', () => {
     const versionedSecond = {
       ...response([
         group('note', '笔记', [], 0),
-        group('task', '任务', secondTasks, 40),
+        group('task', '任务', range(20, 20), 40),
         group('event', '日程', [], 0),
       ], 2, 2),
       totalCount: 40, resultSetRevision: revision,
@@ -2845,7 +2844,7 @@ describe('GlobalSearchPage', () => {
     const versionedFirst = {
       ...response([
         group('note', '笔记', [], 0),
-        group('task', '任务', [taskAt(40), ...oldFirst.slice(1)], 40),
+        group('task', '任务', [taskAt(40), ...range(1, 19)], 40),
         group('event', '日程', [], 0),
       ], 1, 2),
       totalCount: 40, resultSetRevision: revision,
@@ -2854,8 +2853,9 @@ describe('GlobalSearchPage', () => {
       .mockResolvedValueOnce(legacyFirst)
       .mockResolvedValueOnce(versionedSecond)
       .mockResolvedValueOnce(versionedFirst)
-      .mockResolvedValue(versionedSecond)
+      .mockResolvedValueOnce(versionedSecond)
 
+    vi.useFakeTimers({ shouldAdvanceTime: true })
     page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created')
 
     expect(await screen.findByText('任务 0')).toBeTruthy()
@@ -2883,6 +2883,6 @@ describe('GlobalSearchPage', () => {
     expect(screen.getByText('已加载 40 / 40 条')).toBeTruthy()
     expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1, 2])
     expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({ page: 2, resultSetRevision: revision })
+    vi.useRealTimers()
   })
-
 })
