@@ -625,8 +625,8 @@ describe('L09 Web 会话与账号隔离', () => {
     fixture.setMeBehavior('alpha', ['401'])
     fixture.setRefreshBehavior('alpha', ['hold'])
     vi.stubGlobal('fetch', fixture.fetch)
-    const controller = new AbortController()
-    const request = apiGet('/api/v1/auth/me', { signal: controller.signal })
+    const timeoutSignal = AbortSignal.timeout(250)
+    const request = apiGet('/api/v1/auth/me', { signal: timeoutSignal })
     const settled = request.then(
       () => 'fulfilled',
       (error: unknown) => `rejected:${error instanceof Error ? error.name : 'Error'}`,
@@ -640,10 +640,9 @@ describe('L09 Web 会话与账号隔离', () => {
         refreshSignalPresent: Boolean(refreshSignal),
         refreshAbortedBefore: refreshSignal?.aborted ?? null,
       }
-      controller.abort()
       const outcome = await Promise.race([
         settled,
-        new Promise<string>((resolve) => setTimeout(() => resolve('pending'), 150)),
+        new Promise<string>((resolve) => setTimeout(() => resolve('pending'), 750)),
       ])
       expect({
         ...snapshot,
