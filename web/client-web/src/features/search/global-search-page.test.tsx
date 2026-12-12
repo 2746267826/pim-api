@@ -2391,6 +2391,7 @@ describe('GlobalSearchPage', () => {
       .mockResolvedValueOnce(third)
       .mockResolvedValue(reopened)
 
+    vi.useFakeTimers({ shouldAdvanceTime: true })
     page('/search?q=%E7%A0%94%E7%A9%B6&page=3')
 
     expect(await screen.findByText('第一页笔记')).toBeTruthy()
@@ -2413,6 +2414,7 @@ describe('GlobalSearchPage', () => {
     await waitFor(() => expect(
       searchApiMock.query.mock.calls.some((call) =>
         call[0].page === 1 && !('resultSetRevision' in call[0]))).toBe(true))
+    vi.useRealTimers()
   })
 
   it('stops deep-link restore at an explicitly expired intermediate page (40901) until reload', async () => {
@@ -2473,6 +2475,7 @@ describe('GlobalSearchPage', () => {
       .mockResolvedValueOnce(third)
       .mockResolvedValue(reopened)
 
+    vi.useFakeTimers({ shouldAdvanceTime: true })
     page('/search?q=%E7%A0%94%E7%A9%B6&page=3')
 
     expect(await screen.findByText('第一页笔记')).toBeTruthy()
@@ -2490,6 +2493,7 @@ describe('GlobalSearchPage', () => {
     await waitFor(() => expect(
       searchApiMock.query.mock.calls.some((call) =>
         call[0].page === 1 && !('resultSetRevision' in call[0]))).toBe(true))
+    vi.useRealTimers()
   })
 
   it('holds later pages until a failed first page recovers the full revision', async () => {

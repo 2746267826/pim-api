@@ -1010,13 +1010,13 @@ export function GlobalSearchPage() {
     try {
       // A changed snapshot invalidates every loaded page; reopen from page 1 so
       // the new revision and first-page identities are the only visible result.
-      await queryClient.cancelQueries({ queryKey, exact: true })
-      await queryClient.resetQueries({ queryKey, exact: true })
       updateParams({ page: 1 })
       setRetryPages({})
       setRetryError(null)
       setRetryDomain(null)
       setManualSnapshotConflict(null)
+      await queryClient.cancelQueries({ queryKey, exact: true })
+      await queryClient.resetQueries({ queryKey, exact: true })
     } finally {
       if (generation === retryGeneration.current) {
         snapshotReloadingRef.current = false
