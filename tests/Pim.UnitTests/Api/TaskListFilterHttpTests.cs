@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Linq;
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Xunit;
@@ -193,5 +194,33 @@ public sealed class TaskListFilterHttpTests : IClassFixture<TaskListFilterHttpTe
             Assert.Equal(9, item.GetProperty("priority").GetInt32());
             Assert.StartsWith("A1 open", item.GetProperty("title").GetString()!);
         });
+    }
+
+    [Fact]
+    public async Task ClearedStatusAndTaskBookSwitchKeepTotalsAndItemsScoped()
+    {
+        var (statusA1, rootA1) = await GetRawAsync(
+            _host.ClientA,
+            $"taskBookId={_host.BookA1}&page=1&pageSize=100");
+
+        Assert.Equal(HttpStatusCode.OK, statusA1);
+        var dataA1 = rootA1.GetProperty("data");
+        Assert.Equal(7, dataA1.GetProperty("totalCount").GetInt32());
+        var itemsA1 = dataA1.GetProperty("items").EnumerateArray().ToArray();
+        Assert.Equal(7, itemsA1.Length);
+        Assert.Equal(7, itemsA1.Select(item => item.GetProperty("id").GetGuid()).Distinct().Count());
+        Assert.All(itemsA1, item => Assert.Equal(_host.BookA1, item.GetProperty("taskBookId").GetGuid()));
+        Assert.Contains(itemsA1, item => item.GetProperty("status").GetString() == "COMPLETED");
+
+        var (statusA2, rootA2) = await GetRawAsync(
+            _host.ClientA,
+            $"taskBookId={_host.BookA2}&page=1&pageSize=100");
+
+        Assert.Equal(HttpStatusCode.OK, statusA2);
+        var dataA2 = rootA2.GetProperty("data");
+        Assert.Equal(1, dataA2.GetProperty("totalCount").GetInt32());
+        var itemA2 = Assert.Single(dataA2.GetProperty("items").EnumerateArray());
+        Assert.Equal(_host.BookA2, itemA2.GetProperty("taskBookId").GetGuid());
+        Assert.Equal("A2 open", itemA2.GetProperty("title").GetString());
     }
 }
