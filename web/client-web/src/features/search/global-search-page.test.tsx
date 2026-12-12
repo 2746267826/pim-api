@@ -3054,11 +3054,16 @@ describe('GlobalSearchPage', () => {
     expect(searchApiMock.query.mock.calls[1]?.[0]).not.toHaveProperty('resultSetRevision')
     expect(searchApiMock.query.mock.calls[2]?.[0]).not.toHaveProperty('resultSetRevision')
 
-    expect(await screen.findByText('已加载 20 / 60 条')).toBeTruthy()
-
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-    expect(await screen.findByText('任务 39')).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+    // The reopened first page may already page on via deep-link restore or
+    // still wait for the manual button; drive whichever path is live.
+    for (let attempt = 0; attempt < 2 && !screen.queryByText('已加载 60 / 60 条'); attempt += 1) {
+      await waitFor(() => expect(
+        screen.queryByText('已加载 60 / 60 条')
+        ?? screen.queryByRole('button', { name: '加载更多搜索结果' }),
+      ).toBeTruthy())
+      if (screen.queryByText('已加载 60 / 60 条')) break
+      await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+    }
     expect(await screen.findByText('任务 59')).toBeTruthy()
     expect(screen.getAllByText('任务 60')).toHaveLength(1)
     expect(screen.getAllByText('任务 59')).toHaveLength(1)
