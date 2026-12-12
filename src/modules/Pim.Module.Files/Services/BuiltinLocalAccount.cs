@@ -57,23 +57,53 @@ public static class BuiltinLocalAccount
             }
             return existing;
         }
-        var hasDefault = await db.Set<FileProviderEntity>()
-            .AsNoTracking()
-            .AnyAsync(item => item.UserId == userId && item.IsDefault, ct);
-        var row = new FileProviderEntity
+        return await AdvisoryLock.RunAsync(db, DefaultLockKey(userId), async () =>
         {
-            Id = id, UserId = userId, Provider = LocalFileProvider.Key, AccountId = "builtin", AccountName = "内置存储（服务器）",
-            Status = "connected", IsDefault = !hasDefault
-        };
-        db.Add(row);
-        db.Add(new FileItemEntity { ProviderId = id, ExternalFileId = LocalFileStore.RootId, Name = "内置存储", Path = "/", ItemType = "folder" });
-        try { await db.SaveChangesAsync(ct); return row; }
-        catch (DbUpdateException)
+            var lockDb = db;
+            // 并发首次创建（评审 6313153744）：missing-row 读、hasDefault 读、插行、提交
+            // 与冲突恢复都必须在同一 DefaultLockKey 域内。锁外抢先创建会与断开事务的
+            // existingBuiltin 空读交错，后者再插入确定性主键即唯一键冲突。
+            var existing = await lockDb.Set<FileProviderEntity>().AsNoTracking()
+                .SingleOrDefaultAsync(item => item.Id == id && item.UserId == userId, ct);
+            if (existing is not null)
         {
-            db.ChangeTracker.Clear();
-            var winner = await db.Set<FileProviderEntity>().AsNoTracking().SingleOrDefaultAsync(item => item.Id == id && item.UserId == userId, ct);
-            if (winner is null) throw;
-            return winner;
-        }
+                var hasDefault = await lockDb.Set<FileProviderEntity>().AsNoTracking()
+                    .AnyAsync(item => item.UserId == userId && item.IsDefault, ct);
+                if (!hasDefault)
+                {
+                    var tracked = await lockDb.Set<FileProviderEntity>()
+                        .SingleAsync(item => item.Id == id && item.UserId == userId, ct);
+                    tracked.IsDefault = true;
+                    tracked.UpdatedAt = DateTimeOffset.UtcNow;
+                    await lockDb.SaveChangesAsync(ct);
+                    return tracked;
+                }
+                return await lockDb.Set<FileProviderEntity>().AsNoTracking()
+                    .SingleAsync(item => item.Id == id && item.UserId == userId, ct);
+            }
+
+            var hasDefault = await lockDb.Set<FileProviderEntity>().AsNoTracking()
+                .AnyAsync(item => item.UserId == userId && item.IsDefault, ct);
+            var row = new FileProviderEntity
+            {
+                Id = id, UserId = userId, Provider = LocalFileProvider.Key, AccountId = "builtin", AccountName = "内置存储（服务器）",
+                Status = "connected", IsDefault = !hasDefault
+            };
+            lockDb.Add(row);
+            lockDb.Add(new FileItemEntity { ProviderId = id, ExternalFileId = LocalFileStore.RootId, Name = "内置存储", Path = "/", ItemType = "folder" });
+            try
+            {
+                await lockDb.SaveChangesAsync(ct);
+                return row;
+            }
+            catch (DbUpdateException)
+            {
+                lockDb.ChangeTracker.Clear();
+                var winner = await lockDb.Set<FileProviderEntity>().AsNoTracking()
+                    .SingleOrDefaultAsync(item => item.Id == id && item.UserId == userId, ct);
+                if (winner is null) throw;
+                return winner;
+            }
+        }, ct);
     }
 }
