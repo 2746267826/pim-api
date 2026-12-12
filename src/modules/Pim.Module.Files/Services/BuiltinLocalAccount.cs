@@ -11,19 +11,13 @@ namespace Pim.Module.Files.Services;
 public static class BuiltinLocalAccount
 {
     /// <summary>
-    /// 用户文件默认状态的串行域键（WO-K01 合后跟进，评审 6311990537）：
-    /// 旧内置行治愈与显式 <c>SetDefaultAsync</c> 共用这把事务级 advisory lock，
-    /// 锁内重读默认状态，保证「至多一默认、显式选择不被覆盖」。
-    /// 键由命名空间常量与 userId 稳定派生（两 int 形态，与 Calendar RunningSegments 同款）。
+    /// 用户文件默认状态的串行域键（WO-K01 合后跟进，评审 6311990537 / 6312405692）：
+    /// 旧内置行治愈、显式 <c>SetDefaultAsync</c>、断开补位与重绑补位共用这把
+    /// 事务级 advisory lock，锁内重读默认状态，保证「至多一默认、显式选择不被覆盖」。
+    /// 键直接复用既有用户锁键原语 <see cref="UserSessionLock.KeyFor"/>（高低 64 位异或，
+    /// 用满 Guid 128 位熵、跨进程稳定）；此前只取低 32 位会让无关用户同键串行（6312405692 Minor 1）。
     /// </summary>
-    private const int DefaultDomainNamespace = 0x4B3031; // "K01"
-
-    public static long DefaultLockKey(Guid userId)
-    {
-        var bytes = userId.ToByteArray();
-        var idLow = BitConverter.ToInt32(bytes, 0);
-        return ((long)DefaultDomainNamespace << 32) | (uint)idLow;
-    }
+    public static long DefaultLockKey(Guid userId) => UserSessionLock.KeyFor(userId);
 
     public static async Task<FileProviderEntity> EnsureAsync(PimDbContext caller, Guid userId, CancellationToken ct)
     {

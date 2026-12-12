@@ -337,36 +337,51 @@ public sealed class FileProviderAuthorizationService
 
     public async Task DisconnectAsync(Guid userId, Guid providerId, CancellationToken ct = default)
     {
-        var provider = await LoadOwnedAsync(userId, providerId, ct);
-        if (provider.Provider == "local") throw new DomainException(5323, "内置存储无需连接，不能断开；可在文件中管理内容");
-
-        var items = await _db.Set<FileItemEntity>()
-            .Where(item => item.ProviderId == providerId)
-            .ToListAsync(ct);
-        _db.Set<FileItemEntity>().RemoveRange(items);
-        var wasDefault = provider.IsDefault;
-        _db.Set<FileProviderEntity>().Remove(provider);
-        await _db.SaveChangesAsync(ct);
-
-        if (wasDefault)
+        // 删除与补位同在默认锁域内（评审 6312405692 Important 1）：锁外预读后直接写默认
+        // 可与锁内显式设默认交错成双默认。锁内先清空跟踪再重读归属与当前默认状态，
+        // 删除、补位选取与提交在同一事务内完成；显式选择先提交则补位让位（锁内重读可见）。
+        var providerKey = await AdvisoryLock.RunAsync(_db, BuiltinLocalAccount.DefaultLockKey(userId), async () =>
         {
-            // 默认账号被删掉后补位到下一个已连接云盘（WO-K01 原默认不动的断开例外：
-            // 原默认已不存在，必须有明确落点）；无云盘时由 FindDefault 回退内置存储且不误标云盘。
-            var replacement = await _db.Set<FileProviderEntity>()
-                .Where(row => row.UserId == userId && row.Status == "connected" && row.Provider != "local")
-                .OrderBy(row => row.CreatedAt)
-                .FirstOrDefaultAsync(ct)
-                ?? await FileProviderLookup.FindDefaultAsync(_db, userId, ct: ct);
-            if (replacement is not null)
+            _db.ChangeTracker.Clear();
+            var provider = await LoadOwnedAsync(userId, providerId, ct);
+            if (provider.Provider == "local") throw new DomainException(5323, "内置存储无需连接，不能断开；可在文件中管理内容");
+
+            var items = await _db.Set<FileItemEntity>()
+                .Where(item => item.ProviderId == providerId)
+                .ToListAsync(ct);
+            _db.Set<FileItemEntity>().RemoveRange(items);
+            var wasDefault = provider.IsDefault;
+            _db.Set<FileProviderEntity>().Remove(provider);
+            await _db.SaveChangesAsync(ct);
+
+            if (wasDefault)
             {
-                replacement.IsDefault = true;
-                replacement.UpdatedAt = _clock.GetUtcNow();
-                await _db.SaveChangesAsync(ct);
+                // 默认账号被删掉后补位到下一个已连接云盘（WO-K01 原默认不动的断开例外：
+                // 原默认已不存在，必须有明确落点）；无云盘时由 FindDefault 回退内置存储且不误标云盘。
+                // 补位前在锁内重读：窗口内若已有显式默认（锁序列化下只能是本事务前已提交者），
+                // 不再额外提升，避免与显式选择并存为双默认。
+                var hasDefault = await _db.Set<FileProviderEntity>()
+                    .AnyAsync(row => row.UserId == userId && row.IsDefault, ct);
+                if (!hasDefault)
+                {
+                    var replacement = await _db.Set<FileProviderEntity>()
+                        .Where(row => row.UserId == userId && row.Status == "connected" && row.Provider != "local")
+                        .OrderBy(row => row.CreatedAt)
+                        .FirstOrDefaultAsync(ct);
+                    if (replacement is not null)
+                    {
+                        replacement.IsDefault = true;
+                        replacement.UpdatedAt = _clock.GetUtcNow();
+                        await _db.SaveChangesAsync(ct);
+                    }
+                }
             }
-        }
+
+            return provider.Provider;
+        }, ct);
 
         _logger?.LogInformation(
-            "Files provider disconnected for user {UserId} ({ProviderKey})", userId, provider.Provider);
+            "Files provider disconnected for user {UserId} ({ProviderKey})", userId, providerKey);
     }
 
     /// <summary>
@@ -396,33 +411,41 @@ public sealed class FileProviderAuthorizationService
             // 与在途刷新串行：否则旧的刷新结果可能在重绑之后覆盖新凭据（复审 Important）。
             using var refreshScope = await _tokenCache.EnterRefreshAsync(existingSameAccount.Id, ct);
             await _db.Entry(existingSameAccount).ReloadAsync(ct);
-            ApplyConnection(existingSameAccount, result, now, resetSyncState: true);
-            // 换 clientId 重绑时必须一并更新客户端身份：新 refresh token 属于新的客户端，
-            // 继续用旧 clientId 刷新会直接 invalid_client（复审 Important）。
-            existingSameAccount.ClientId = provider.ClientId ?? existingSameAccount.ClientId;
 
-            // 复用的行可能不是默认落点（例如它在迁移回填时处于 expired、本来是 false）。
-            // WO-K01：用户已有默认（包括内置存储）时原默认不动；仅当全用户无默认时才补位，
-            // 且补位必须经 BuiltinLocalAccount 落库为默认，避免新连接云盘抢占原默认。
-            var userHasDefault = await _db.Set<FileProviderEntity>()
-                .AnyAsync(row => row.UserId == existingSameAccount.UserId
-                    && row.IsDefault
-                    && row.Id != existingSameAccount.Id, ct);
-            if (!userHasDefault)
+            // 补位判定与写入进默认锁域（评审 6312405692 Important 1）：锁外读到无默认、
+            // 锁内显式默认先行提交时不得再把复用行写为默认（双默认）。锁序固定为
+            // refreshScope(进程内) → advisory(库内)，与在途刷新路径一致，不引入反序死锁。
+            // AdvisoryLock 每次尝试先 Clear 跟踪，故凭据应用、补位判定与删 pending 行
+            // 全部在锁内按 Id 重取跟踪行后完成；复用行不新建（旧补位语义），
+            // WO-K01：已有默认（包括内置）时原默认不动，仅全用户无默认时才把复用行升为默认。
+            var canonical = await AdvisoryLock.RunAsync(_db, BuiltinLocalAccount.DefaultLockKey(existingSameAccount.UserId), async () =>
             {
-                // 重绑复用分支**不新建**任何行：把复用行本身升为默认（旧补位语义）。
-                // WO-K01 复验 48938032614/48939711301 的唯一 Files 回归正是这里凭空
-                // 多建一行内置导致同账号行数变 2；新建账号分支才经 BuiltinLocalAccount 补位。
-                existingSameAccount.IsDefault = true;
-            }
-
-            _db.Set<FileProviderEntity>().Remove(provider);
-            await _db.SaveChangesAsync(ct);
+                _db.ChangeTracker.Clear();
+                var tracked = await _db.Set<FileProviderEntity>()
+                    .SingleAsync(row => row.Id == existingSameAccount.Id, ct);
+                ApplyConnection(tracked, result, now, resetSyncState: true);
+                // 换 clientId 重绑时必须一并更新客户端身份：新 refresh token 属于新的客户端，
+                // 继续用旧 clientId 刷新会直接 invalid_client（复审 Important）。
+                var pending = await _db.Set<FileProviderEntity>()
+                    .SingleAsync(row => row.Id == provider.Id, ct);
+                tracked.ClientId = pending.ClientId ?? tracked.ClientId;
+                var userHasDefault = await _db.Set<FileProviderEntity>()
+                    .AnyAsync(row => row.UserId == tracked.UserId
+                        && row.IsDefault
+                        && row.Id != tracked.Id, ct);
+                if (!userHasDefault)
+                {
+                    tracked.IsDefault = true;
+                }
+                _db.Set<FileProviderEntity>().Remove(pending);
+                await _db.SaveChangesAsync(ct);
+                return tracked;
+            }, ct);
             _tokenCache.Invalidate(existingSameAccount.Id);
             _logger?.LogInformation(
                 "Files provider reconnected for user {UserId} ({ProviderKey}, account {AccountId}); existing row reused",
-                existingSameAccount.UserId, existingSameAccount.Provider, existingSameAccount.AccountId);
-            return existingSameAccount;
+                canonical.UserId, canonical.Provider, canonical.AccountId);
+            return canonical;
         }
 
         ApplyConnection(provider, result, now, resetSyncState: false);

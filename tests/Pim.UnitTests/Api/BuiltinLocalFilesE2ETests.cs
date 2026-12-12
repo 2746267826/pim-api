@@ -425,53 +425,16 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
         var graph = new SyntheticGraphClient();
         var root = Path.Combine(Path.GetTempPath(), "pim-k01-atomic-http", Guid.NewGuid().ToString("N"));
         var healGate = new HealPauseGate();
-        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
-        {
-            builder.UseEnvironment("Test");
-            builder.UseSetting("DisableHangfire", "true");
-            builder.UseSetting("Database:Migrations:FailFast", "false");
-            builder.UseSetting("GitHub:Repo", "invalid/invalid-test-repo-xyz");
-            builder.UseSetting("ConnectionStrings:DefaultConnection", temp.ConnectionString);
-            builder.UseSetting("ManagedStorage:Root", Path.Combine(root, "storage"));
-            builder.UseSetting("DataProtection:KeysPath", Path.Combine(root, "keys"));
-            builder.ConfigureServices(services =>
-            {
-                // 不替换已注册的 DbContextOptions：其 EnableRetryOnFailure 与
-                // UtcDateTimeOffsetParameterInterceptor 是现行装配（替换会丢两者），
-                // 本例只在现行 options 上叠加冻结门拦截器，并把连接串切到迁移临时库。
-                var existingOptions = services.SingleOrDefault(d => d.ServiceType == typeof(DbContextOptions<PimDbContext>));
-                var registeredFactory = existingOptions?.ImplementationFactory;
-                if (existingOptions is not null) services.Remove(existingOptions);
-                services.AddDbContext<PimDbContext>((sp, options) =>
-                {
-                    // 保留已注册装配的拦截器（现行 UtcDateTimeOffsetParameterInterceptor），
-                    // 只叠加冻结门。那条拦截器是无状态的，跨 options 复用同一实例安全；
-                    // 其类型取自 Infrastructure 程序集，本测试程序集不直接引用该类型，
-                    // 故按程序集限定名匹配，避免对内部类型的编译依赖。
-                    IEnumerable<object> registeredInterceptors = [];
-                    if (registeredFactory?.Invoke(sp) is DbContextOptions<PimDbContext> registered)
-                    {
-                        registeredInterceptors = registered.FindExtension<CoreOptionsExtension>()?.Interceptors
-                            .Where(i => i.GetType().Assembly.GetName().Name == "Pim.Infrastructure")
-                            .Cast<object>() ?? [];
-                    }
-                    options.UseNpgsql(temp.ConnectionString, npgsql => npgsql.EnableRetryOnFailure(3))
-                        .AddInterceptors(registeredInterceptors.Cast<IInterceptor>())
-                        .AddInterceptors(healGate.Interceptor);
-                });
-                var graphDescriptor = services.SingleOrDefault(d => d.ServiceType == typeof(Pim.Module.Files.Providers.IOneDriveGraphClient));
-                if (graphDescriptor is not null) services.Remove(graphDescriptor);
-                services.AddScoped<Pim.Module.Files.Providers.IOneDriveGraphClient>(_ => graph);
-            });
-        });
+        using var factory = CreateRealDbFactory(temp.ConnectionString, root, graph, healGate);
         try
         {
             var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, "k01-atomic-owner");
             using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
-            // 与产品派生一致的同用户 advisory lock 键（两 int 形态：高 32 位为
-            // 固定域命名空间，低 32 位为 userId 首 4 字节）。本例本地派生，不引用
-            // 产品成员，确保旧基线也能编译并跑出业务 RED。
-            var key = ((long)0x4B3031 << 32) | (uint)BitConverter.ToInt32(owner.UserId.ToByteArray(), 0);
+            // 与产品修复后派生一致的同用户 advisory lock 键：UserSessionLock.KeyFor
+            //（高低 64 位异或、满 128 位熵、跨进程稳定）。外锁须与产品同键，本例直接
+            // 引用该既有原语（基线代码已有此原语，不构成产品新成员依赖），
+            // 修复前三条交错据此在旧基线成立并跑出业务 RED。
+            var key = Pim.Infrastructure.Auth.UserSessionLock.KeyFor(owner.UserId);
 
             // 1) 旧形状入场：local=false + 已连接 onedrive=false，两行皆非默认。
             var builtinId = Pim.Module.Files.Providers.Local.LocalFileProvider.IdFor(owner.UserId);
@@ -627,18 +590,315 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
     }
 
     /// <summary>
-    /// 治愈冻结门：命中 file_providers 上「按 user_id + is_default 的存在性查询」
-    /// （治愈的 AnyAsync，SQL 含 EXISTS 且声明 file_providers）时，在该查询已执行
-    /// （ReaderExecuted）之后把当前 DbContext 冻结，直到主线程放行。
+    /// WO-K01 #679 合后跟进（评审 6312405692 Important 1，重绑交错）：同账号重绑补位
+    /// 在锁外写默认可与锁内显式默认交错成双默认。
+    /// 入场：local=false、已连接 cloud=false、无默认。请求 A=同账号再绑定一轮并轮询状态：
+    /// MarkConnectedAsync 读到无默认（AnyAsync 带 Id != 排除自身）后被冻结门暂停，
+    /// 尚未把复用行写回为默认。请求 B=HTTP POST local/default 先行提交（local=true）。
+    /// 放行 A 后：修复前 A 把复用云盘行写为默认 → 双默认（RED）；修复后重绑补位
+    /// 在同键锁内重读，B 已提交则跳过提升（恰一默认 local），GET 与落点查 local。
+    /// 外锁与窗口信号同断开例：门的或 pg_locks 等待者任一成立即窗口建立。
+    /// </summary>
+    [SkippableFact]
+    public async Task RebindPromotion_InterleavedWithExplicitLocalDefault_KeepsSingleExplicitDefault()
+    {
+        RealDbTestConnection.SkipIfUnavailable();
+        PimDbContext.RegisterModuleAssembly(typeof(FileProviderEntity).Assembly);
+        await using var temp = await TempMigrationDatabase.CreateAsync("k01_rebind");
+        await temp.MigrateAsync();
+        var graph = new SyntheticGraphClient();
+        var root = Path.Combine(Path.GetTempPath(), "pim-k01-rebind-http", Guid.NewGuid().ToString("N"));
+        var healGate = new HealPauseGate();
+        using var factory = CreateRealDbFactory(temp.ConnectionString, root, graph, healGate);
+        try
+        {
+            var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, "k01-rebind-owner");
+            using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+            var key = Pim.Infrastructure.Auth.UserSessionLock.KeyFor(owner.UserId);
+
+            var initial = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+            var builtinId = Assert.Single(initial, p => p.Provider == "local").Id;
+            var start1 = await Data<ProviderBindingStartDto>(await client.PostAsJsonAsync("/api/v1/files/providers/onedrive", new { clientId = "cid-k01" }));
+            var cloudId = start1.ProviderId;
+            Assert.Equal("connected", (await Data<ProviderBindingStatusDto>(await client.GetAsync($"/api/v1/files/providers/{cloudId}/binding-status"))).Status);
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                var c = await db.Set<FileProviderEntity>().SingleAsync(r => r.Id == cloudId);
+                c.IsDefault = false; c.UpdatedAt = DateTimeOffset.UtcNow;
+                var l = await db.Set<FileProviderEntity>().SingleAsync(r => r.Id == builtinId);
+                l.IsDefault = false; l.UpdatedAt = DateTimeOffset.UtcNow;
+                await db.SaveChangesAsync();
+            }
+
+            // 第二轮同账号绑定：新建 pending 行，轮询时走重绑复用分支。
+            var start2 = await Data<ProviderBindingStartDto>(await client.PostAsJsonAsync("/api/v1/files/providers/onedrive", new { clientId = "cid-k01" }));
+
+            healGate.Arm(FreezeMode.RebindExistence);
+            await using var lockConnection = new NpgsqlConnection(temp.ConnectionString);
+            await lockConnection.OpenAsync();
+            await using var lockTx = await lockConnection.BeginTransactionAsync();
+            await using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@key)", lockConnection, lockTx))
+            {
+                lockCmd.Parameters.AddWithValue("key", key);
+                await lockCmd.ExecuteNonQueryAsync();
+            }
+            var rebindTask = Task.Run(() => client.GetAsync($"/api/v1/files/providers/{start2.ProviderId}/binding-status"));
+            var postTask = Task.Run(() => client.PostAsync($"/api/v1/files/providers/{builtinId}/default", null));
+            try
+            {
+                var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
+                var windowEstablished = false;
+                var lastPgLocks = false;
+                while (DateTimeOffset.UtcNow < deadline)
+                {
+                    if (healGate.Paused.IsCompleted) { windowEstablished = true; break; }
+                    lastPgLocks = await TryWaitForBlockedOnKeyAsync(temp.ConnectionString, key, TimeSpan.FromMilliseconds(250));
+                    if (lastPgLocks) { windowEstablished = true; break; }
+                }
+                Assert.True(windowEstablished,
+                    $"重绑交错窗口未建立（门信号={healGate.Paused.IsCompleted}，pg_locks={lastPgLocks}，最近存在性SQL={healGate.LastExistenceSql}）");
+
+                var postWaitDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
+                while (!postTask.IsCompleted && DateTimeOffset.UtcNow < postWaitDeadline)
+                {
+                    if (await TryWaitForBlockedOnKeyAsync(temp.ConnectionString, key, TimeSpan.FromMilliseconds(250)))
+                        break;
+                }
+                var postDoneBeforeRelease = postTask.IsCompleted;
+                await lockTx.CommitAsync();
+                healGate.ReleaseHeal();
+
+                HttpResponseMessage setDefault;
+                if (postDoneBeforeRelease)
+                {
+                    setDefault = await postTask;
+                }
+                else
+                {
+                    await rebindTask;
+                    setDefault = await postTask;
+                }
+                await rebindTask;
+                Assert.Equal(HttpStatusCode.OK, setDefault.StatusCode);
+            }
+            finally
+            {
+                healGate.ReleaseHeal();
+                healGate.Disarm();
+            }
+
+            // 重绑复用同一云盘行（唯一键），不新增第二行；最终恰一默认且为显式 local。
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                var cloudRows = await db.Set<FileProviderEntity>().AsNoTracking()
+                    .Where(r => r.UserId == owner.UserId && r.Provider == "onedrive").ToListAsync();
+                var cloud = Assert.Single(cloudRows);
+                Assert.Equal(cloudId, cloud.Id);
+                var rows = await db.Set<FileProviderEntity>().AsNoTracking()
+                    .Where(r => r.UserId == owner.UserId).ToListAsync();
+                var defaults = rows.Where(r => r.IsDefault).ToList();
+                Assert.Single(defaults);
+                Assert.Equal(builtinId, defaults[0].Id);
+                Assert.False(cloud.IsDefault);
+            }
+            var listed = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+            Assert.Single(listed.Where(p => p.IsDefault));
+            Assert.True(listed.Single(p => p.Id == builtinId).IsDefault);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    /// <summary>
+    /// WO-K01 #679 合后跟进（评审 6312405692 Important 1，断开交错）：断开默认云盘的补位
+    /// 在锁外写默认可与锁内显式默认交错成双默认。
+    /// 入场：cloudA 默认、local=false、cloudB 已连接 false。请求 A=DELETE 断开 cloudA：
+    /// 删除已提交、补位选取（LIMIT）返回后被冻结门暂停（已选定 cloudB、尚未写回）。
+    /// 请求 B=HTTP POST local/default 先行提交显式默认（local=true）。放行 A 后：
+    /// 修复前 A 把 cloudB 写为默认 → 双默认（RED）；修复后断开全程在同键锁内，
+    /// B 被串在 A 之后，A 先把 cloudB 补为唯一默认并提交，B 再覆盖为 local（恰一默认）。
+    /// 外锁按修复前签名设计：修复前断开不取锁，故窗口内 B 可直接提交；
+    /// 修复后断开持同键锁，B 阻塞在锁上，主线程观察到 pg_locks 等待者后短路放行。
+    /// </summary>
+    [SkippableFact]
+    public async Task DisconnectPromotion_InterleavedWithExplicitLocalDefault_KeepsSingleExplicitDefault()
+    {
+        RealDbTestConnection.SkipIfUnavailable();
+        PimDbContext.RegisterModuleAssembly(typeof(FileProviderEntity).Assembly);
+        await using var temp = await TempMigrationDatabase.CreateAsync("k01_disconnect");
+        await temp.MigrateAsync();
+        var graph = new SyntheticGraphClient();
+        var root = Path.Combine(Path.GetTempPath(), "pim-k01-disconnect-http", Guid.NewGuid().ToString("N"));
+        var healGate = new HealPauseGate();
+        using var factory = CreateRealDbFactory(temp.ConnectionString, root, graph, healGate);
+        try
+        {
+            var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, "k01-disconnect-owner");
+            using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+            var key = Pim.Infrastructure.Auth.UserSessionLock.KeyFor(owner.UserId);
+
+            var initial = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+            var builtinId = Assert.Single(initial, p => p.Provider == "local").Id;
+            var startA = await Data<ProviderBindingStartDto>(await client.PostAsJsonAsync("/api/v1/files/providers/onedrive", new { clientId = "cid-k01" }));
+            var cloudAId = startA.ProviderId;
+            Assert.Equal("connected", (await Data<ProviderBindingStatusDto>(await client.GetAsync($"/api/v1/files/providers/{cloudAId}/binding-status"))).Status);
+            graph.MeAccountId = "acc-k01-b";
+            var startB = await Data<ProviderBindingStartDto>(await client.PostAsJsonAsync("/api/v1/files/providers/onedrive", new { clientId = "cid-k01" }));
+            var cloudBId = startB.ProviderId;
+            Assert.Equal("connected", (await Data<ProviderBindingStatusDto>(await client.GetAsync($"/api/v1/files/providers/{cloudBId}/binding-status"))).Status);
+            graph.MeAccountId = "acc-k01";
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                var a = await db.Set<FileProviderEntity>().SingleAsync(r => r.Id == cloudAId);
+                a.IsDefault = true; a.UpdatedAt = DateTimeOffset.UtcNow;
+                var b = await db.Set<FileProviderEntity>().SingleAsync(r => r.Id == cloudBId);
+                b.IsDefault = false; b.UpdatedAt = DateTimeOffset.UtcNow;
+                var l = await db.Set<FileProviderEntity>().SingleAsync(r => r.Id == builtinId);
+                l.IsDefault = false; l.UpdatedAt = DateTimeOffset.UtcNow;
+                await db.SaveChangesAsync();
+            }
+
+            healGate.Arm(FreezeMode.DisconnectPromotion);
+            await using var lockConnection = new NpgsqlConnection(temp.ConnectionString);
+            await lockConnection.OpenAsync();
+            await using var lockTx = await lockConnection.BeginTransactionAsync();
+            await using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@key)", lockConnection, lockTx))
+            {
+                lockCmd.Parameters.AddWithValue("key", key);
+                await lockCmd.ExecuteNonQueryAsync();
+            }
+            var disconnectTask = Task.Run(() => client.DeleteAsync($"/api/v1/files/providers/{cloudAId}"));
+            var postTask = Task.Run(() => client.PostAsync($"/api/v1/files/providers/{builtinId}/default", null));
+            try
+            {
+                var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
+                var windowEstablished = false;
+                var lastPgLocks = false;
+                while (DateTimeOffset.UtcNow < deadline)
+                {
+                    if (healGate.Paused.IsCompleted) { windowEstablished = true; break; }
+                    lastPgLocks = await TryWaitForBlockedOnKeyAsync(temp.ConnectionString, key, TimeSpan.FromMilliseconds(250));
+                    if (lastPgLocks) { windowEstablished = true; break; }
+                }
+                Assert.True(windowEstablished,
+                    $"断开交错窗口未建立（门信号={healGate.Paused.IsCompleted}，pg_locks={lastPgLocks}，最近存在性SQL={healGate.LastExistenceSql}）");
+
+                var postWaitDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
+                while (!postTask.IsCompleted && DateTimeOffset.UtcNow < postWaitDeadline)
+                {
+                    if (await TryWaitForBlockedOnKeyAsync(temp.ConnectionString, key, TimeSpan.FromMilliseconds(250)))
+                        break;
+                }
+                var postDoneBeforeRelease = postTask.IsCompleted;
+                await lockTx.CommitAsync();
+                healGate.ReleaseHeal();
+
+                HttpResponseMessage setDefault;
+                if (postDoneBeforeRelease)
+                {
+                    setDefault = await postTask;
+                }
+                else
+                {
+                    await disconnectTask;
+                    setDefault = await postTask;
+                }
+                await disconnectTask;
+                Assert.Equal(HttpStatusCode.OK, setDefault.StatusCode);
+            }
+            finally
+            {
+                healGate.ReleaseHeal();
+                healGate.Disarm();
+            }
+
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                var rows = await db.Set<FileProviderEntity>().AsNoTracking()
+                    .Where(r => r.UserId == owner.UserId).ToListAsync();
+                Assert.DoesNotContain(rows, r => r.Id == cloudAId);
+                var defaults = rows.Where(r => r.IsDefault).ToList();
+                Assert.Single(defaults);
+                Assert.Equal(builtinId, defaults[0].Id);
+            }
+            var listed = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+            Assert.Single(listed.Where(p => p.IsDefault));
+            Assert.True(listed.Single(p => p.Id == builtinId).IsDefault);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    /// <summary>
+    /// 冻结门：命中 file_providers 上目标查询（签名见 <see cref="FreezeMode"/>）时，
+    /// 在该查询已执行（ReaderExecuted）之后把当前 DbContext 冻结，直到主线程放行。
     /// 冻结发生在检查结果已返回、写入尚未发送的窗口——正是交错竞态窗口。
     /// 与 AuthSessionRaceRealDbTests 同款拦截器模式；Arm 之后只命中一次，Disarm 后不再触发。
+    /// 三种签名分别对应治愈 AnyAsync、重绑 AnyAsync（带 Id != @id）、断开补位 LIMIT 选取；
+    /// 武装前播种的查询不会被冻结。
     /// </summary>
+    /// <summary>
+    /// 真库宿主工厂：连接串切到迁移临时库，在现行已注册 DbContextOptions
+    /// （EnableRetryOnFailure + UtcDateTimeOffsetParameterInterceptor）上叠加冻结门，
+    /// 并替换为合成 Graph。抽出共用以便治愈/重绑/断开三条交错同口径装配。
+    /// </summary>
+    private static WebApplicationFactory<Program> CreateRealDbFactory(
+        string connectionString, string root, SyntheticGraphClient graph, HealPauseGate healGate)
+        => new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment("Test");
+            builder.UseSetting("DisableHangfire", "true");
+            builder.UseSetting("Database:Migrations:FailFast", "false");
+            builder.UseSetting("GitHub:Repo", "invalid/invalid-test-repo-xyz");
+            builder.UseSetting("ConnectionStrings:DefaultConnection", connectionString);
+            builder.UseSetting("ManagedStorage:Root", Path.Combine(root, "storage"));
+            builder.UseSetting("DataProtection:KeysPath", Path.Combine(root, "keys"));
+            builder.ConfigureServices(services =>
+            {
+                var existingOptions = services.SingleOrDefault(d => d.ServiceType == typeof(DbContextOptions<PimDbContext>));
+                var registeredFactory = existingOptions?.ImplementationFactory;
+                if (existingOptions is not null) services.Remove(existingOptions);
+                services.AddDbContext<PimDbContext>((sp, options) =>
+                {
+                    IEnumerable<object> registeredInterceptors = [];
+                    if (registeredFactory?.Invoke(sp) is DbContextOptions<PimDbContext> registered)
+                    {
+                        registeredInterceptors = registered.FindExtension<CoreOptionsExtension>()?.Interceptors
+                            .Where(i => i.GetType().Assembly.GetName().Name == "Pim.Infrastructure")
+                            .Cast<object>() ?? [];
+                    }
+                    options.UseNpgsql(connectionString, npgsql => npgsql.EnableRetryOnFailure(3))
+                        .AddInterceptors(registeredInterceptors.Cast<IInterceptor>())
+                        .AddInterceptors(healGate.Interceptor);
+                });
+                var graphDescriptor = services.SingleOrDefault(d => d.ServiceType == typeof(Pim.Module.Files.Providers.IOneDriveGraphClient));
+                if (graphDescriptor is not null) services.Remove(graphDescriptor);
+                services.AddScoped<Pim.Module.Files.Providers.IOneDriveGraphClient>(_ => graph);
+            });
+        });
+
+    private enum FreezeMode
+    {
+        HealExistence,
+        RebindExistence,
+        DisconnectPromotion,
+    }
+
     private sealed class HealPauseGate
     {
         private readonly TaskCompletionSource _paused = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _armed = 0;
         private int _pausedOnce = 0;
+        private int _mode = (int)FreezeMode.HealExistence;
 
         public HealPauseGate() => Interceptor = new HealPauseInterceptor(this);
 
@@ -646,7 +906,11 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
 
         public Task Paused => _paused.Task;
 
-        public void Arm() => Volatile.Write(ref _armed, 1);
+        public void Arm(FreezeMode mode = FreezeMode.HealExistence)
+        {
+            Volatile.Write(ref _mode, (int)mode);
+            Volatile.Write(ref _armed, 1);
+        }
 
         public void Disarm() => Volatile.Write(ref _armed, 0);
 
@@ -657,6 +921,14 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
             var done = await Task.WhenAny(_paused.Task, Task.Delay(timeout));
             return done == _paused.Task;
         }
+
+        public FreezeMode Mode => (FreezeMode)Volatile.Read(ref _mode);
+
+        private volatile string? _lastExistenceSql;
+
+        public string? LastExistenceSql => _lastExistenceSql;
+
+        public void ObserveExistenceSql(string sql) => _lastExistenceSql = sql;
 
         public async Task PauseOnceIfArmedAsync()
         {
@@ -673,6 +945,15 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
                 CancellationToken cancellationToken = default)
             {
                 if (IsHealExistenceQuery(command))
+                    owner.ObserveExistenceSql(command.CommandText);
+                var hit = owner.Mode switch
+                {
+                    FreezeMode.HealExistence => IsHealExistenceQuery(command) && !IsRebindExistenceQuery(command),
+                    FreezeMode.RebindExistence => IsRebindExistenceQuery(command),
+                    FreezeMode.DisconnectPromotion => IsDisconnectPromotionQuery(command),
+                    _ => false,
+                };
+                if (hit)
                     await owner.PauseOnceIfArmedAsync();
                 return result;
             }
@@ -687,6 +968,30 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
                 return sql.Contains("EXISTS", StringComparison.OrdinalIgnoreCase)
                     && sql.Contains("file_providers", StringComparison.OrdinalIgnoreCase)
                     && sql.Contains("is_default", StringComparison.OrdinalIgnoreCase);
+            }
+
+            private static bool IsRebindExistenceQuery(DbCommand command)
+            {
+                // 重绑补位：AnyAsync(UserId && IsDefault && Id != @id) 同样生成 EXISTS，
+                // 但比治愈的 AnyAsync 多一个 Id 参数（治愈只有 userId/is_default 两参数）。
+                // 不能靠谓词文本猜测：EF 对 != 的 SQL 形态随版本变（<> / NOT(=)），
+                // 上一版以 "id <> " 为签名在真实 SQL 上未命中、整段不冻结造成假绿
+                // （48964140847 重绑例修复前误绿）。改以参数个数为签名：重绑存在性
+                // 查询恒有 3 个参数（userId、排除的 Id、is_default 字面量或参数随翻译，
+                // 参数只多不少），治愈恒 2 个。两者同窗口内不会同时出现（治愈不在重绑路径）。
+                var sql = command.CommandText;
+                return IsHealExistenceQuery(command) && command.Parameters.Count >= 3;
+            }
+
+            private static bool IsDisconnectPromotionQuery(DbCommand command)
+            {
+                // 断开补位：FirstOrDefaultAsync(connected && Provider != local).OrderBy(CreatedAt)
+                // 生成 SELECT ... FROM file_providers ... ORDER BY ... LIMIT 1。
+                // 同窗口内 SetDefault 也查 file_providers，须排除 EXISTS 形态，只命中 LIMIT 选取。
+                var sql = command.CommandText;
+                return sql.Contains("file_providers", StringComparison.OrdinalIgnoreCase)
+                    && sql.Contains("LIMIT", StringComparison.OrdinalIgnoreCase)
+                    && !sql.Contains("EXISTS", StringComparison.OrdinalIgnoreCase);
             }
         }
     }
@@ -708,8 +1013,10 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
         public Task<Pim.Module.Files.Providers.OneDriveDriveInfo> GetDriveAsync(string accessToken, CancellationToken ct = default)
             => Task.FromResult(new Pim.Module.Files.Providers.OneDriveDriveInfo("drive-k01", "personal", 1, 2));
 
+        public string MeAccountId { get; set; } = "acc-k01";
+
         public Task<Pim.Module.Files.Providers.OneDriveAccountInfo> GetMeAsync(string accessToken, CancellationToken ct = default)
-            => Task.FromResult(new Pim.Module.Files.Providers.OneDriveAccountInfo("acc-k01", "K01 User"));
+            => Task.FromResult(new Pim.Module.Files.Providers.OneDriveAccountInfo(MeAccountId, "K01 User"));
 
         public Task<Pim.Module.Files.Providers.OneDriveDeltaPage> GetDeltaPageAsync(string accessToken, string url, CancellationToken ct = default)
             => Task.FromResult(new Pim.Module.Files.Providers.OneDriveDeltaPage([], null, "https://graph.microsoft.com/v1.0/me/drive/root/delta?$deltatoken=k01"));
