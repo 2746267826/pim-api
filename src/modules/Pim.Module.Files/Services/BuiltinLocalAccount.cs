@@ -67,9 +67,9 @@ public static class BuiltinLocalAccount
                 .SingleOrDefaultAsync(item => item.Id == id && item.UserId == userId, ct);
             if (current is not null)
             {
-                var hasDefault = await lockDb.Set<FileProviderEntity>().AsNoTracking()
+                var anyDefault = await lockDb.Set<FileProviderEntity>().AsNoTracking()
                     .AnyAsync(item => item.UserId == userId && item.IsDefault, ct);
-                if (!hasDefault)
+                if (!anyDefault)
                 {
                     var tracked = await lockDb.Set<FileProviderEntity>()
                         .SingleAsync(item => item.Id == id && item.UserId == userId, ct);
