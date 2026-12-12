@@ -9,8 +9,8 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from policy import DOMAINS, ROLES, blockers, change_errors, declaration, enlarge, facts, identity
-from policy import instant, named, nonempty, plan, require, strings, validate_snapshot
+from policy import DOMAINS, ROLES, blockers, capacity_holders, change_errors, declaration, enlarge, facts, identity, is_repair_row
+from policy import instant, named, nonempty, plan, require, stopped_writing, strings, validate_snapshot
 
 
 def encode(value):
@@ -149,6 +149,27 @@ def publish(conn, snapshot, expected, successors=None):
                         for field in ("writes", "domains", "resources", "changes", "reads"))
                     and merged["pr_slot"] == prior["pr_slot"],
                     f"{key} 发现未登记扩写；停止派单，先核对并用 expand 占位")
+        # Carry receipts (awaiting stopped-writing / handoff) forward so a
+        # later snapshot that merely re-states the row cannot drop the
+        # protection or silently regain the execution seat.
+        prior_receipt = stopped_writing(prior)
+        new_receipt = stopped_writing(row)
+        if prior_receipt is not None:
+            seen_kinds = {(r.get("kind"), r.get("evidence")) for r in merged.get("receipts", []) if isinstance(r, dict)}
+            if (prior_receipt.get("kind"), prior_receipt.get("evidence")) not in seen_kinds:
+                merged.setdefault("receipts", [])
+                merged["receipts"] = list(merged.get("receipts", [])) + [prior_receipt]
+            if new_receipt is None:
+                merged["receipts"] = [r for r in merged.get("receipts", [])
+                                      if not (isinstance(r, dict) and r.get("kind") in ("stopped-writing", "awaiting-merge")
+                                              and r.get("evidence") == prior_receipt.get("evidence"))]
+                merged["receipts"] = merged["receipts"] + [prior_receipt]
+        if is_repair_row(prior) and not is_repair_row(row):
+            merged["kind"] = "repair"
+            merged["lane"] = "repair"
+            merged["return_evidence"] = row.get("return_evidence") or prior.get("return_evidence")
+        if "return_evidence" in row and "return_evidence" not in merged:
+            merged["return_evidence"] = row["return_evidence"]
         if "launch" in prior:
             merged["launch"] = prior["launch"]
         merged["prs"] = sorted(set(prior.get("prs", [])) | set(row["prs"]))
@@ -192,11 +213,13 @@ def reserve(conn, expected, request):
     require(revision == expected, "队列版本已变化")
     fresh(snapshot, config)
     decision = queue(conn)
-    selected = set(decision["selected"])
+    selected = set(decision["selected"]) | set(decision.get("repair_selected", []))
     for row in snapshot["candidates"]:
         if isinstance(row, dict) and named(row.get("key")) and row["key"] in selected:
             save(conn, {**row, "prs": [], "dispatch": None}, "reserved")
-    return remember(conn, request, role, verb, {**decision, "reserved": decision["selected"]})
+    return remember(conn, request, role, verb, {**decision, "reserved": sorted(selected),
+                                                "reserved_new": decision["selected"],
+                                                "reserved_repair": decision.get("repair_selected", [])})
 
 
 def incumbent(conn, key, expected):
@@ -248,7 +271,10 @@ def begin_launch(conn, key, expected, request):
     proposed = candidate(snapshot, key)
     merged = expanded(row, proposed, snapshot, others)
     decision = next(item for item in queue(conn)["decisions"] if item["key"] == key)
-    require(decision["status"] == "reuse", "；".join(decision["reasons"]))
+    require(decision["status"] in ("reuse", "repair-selected"), "；".join(decision["reasons"]))
+    if decision["status"] == "repair-selected":
+        holders, repairs = capacity_holders(others + [row])
+        require(len(repairs) <= 3, "返修线已满（全队共用 3 条）")
     route = proposed.get("launch")
     require(isinstance(route, dict) and nonempty(route.get("brief")), "缺派单原文")
     kind = route.get("kind")
@@ -257,9 +283,11 @@ def begin_launch(conn, key, expected, request):
             state == "observed" and kind == "existing" and row.get("prs") and
             not row.get("dispatch") and not row.get("session") or
             state in ("observed", "confirmed") and kind == "followup" and
+            row.get("dispatch") and route.get("dispatch") == row["dispatch"] or
+            state in ("reserved", "observed", "confirmed") and kind == "repair" and
             row.get("dispatch") and route.get("dispatch") == row["dispatch"],
             "已有工位不得新建；续派仅发给原 dispatch；未知原工位先对账")
-    if kind != "followup":
+    if kind not in ("followup", "repair"):
         require(named(route.get("agent")), "缺指定 agent")
         if kind == "new":
             require(named(route.get("name")), "缺新工位名称")

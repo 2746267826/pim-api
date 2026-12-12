@@ -1,6 +1,7 @@
 """Pure admission decisions. Rows in the input queue are in priority order."""
 
 import itertools
+import os
 import re
 from collections import Counter
 from datetime import datetime
@@ -10,10 +11,159 @@ from pathlib import Path
 DOMAINS = {"api": "pim-api", "web": "pim-api", "contract": "pim-api",
            "android": "pim-android", "windows": "pim-windows"}
 ROLES = {"home", "api-web", "android", "windows", "qa"}
-CAPACITY = 2
+# Rolling capacity: a station is the owning Tech Lead (api-web merges the api
+# and web domains of pim-api; one cross-domain worktree counts once). Prefer
+# two active new items per station and allow a third when an independent
+# candidate passes every protection. Repairs run on one team-wide lane.
+STATIONS = ("api-web", "android", "windows")
+DOMAIN_STATION = {"api": "api-web", "web": "api-web", "contract": "api-web",
+                  "android": "android", "windows": "windows"}
+STATION_TARGET = 2
+STATION_MAX = 3
+REPAIR_CAPACITY = 3
+CONTRACT_MAX_NUMBERS = 2
+CAPACITY = CONTRACT_MAX_NUMBERS
+AWAITING_STATES = {"submitted", "awaiting-merge"}
 HEX = re.compile(r"[0-9a-f]{40}\Z")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}\Z")
-MODULES = {path.stem for path in (Path(__file__).resolve().parents[3] / "contract/modules").glob("*.json")}
+
+
+def discover_modules():
+    """Locate contract/modules independently of the caller's working directory.
+
+    Precedence: PIM_CONTRACT_MODULES_DIR, then the checkout that contains this
+    script, then the caller's directory ancestors (for a copy kept in a
+    private directory). The nearest containing directory wins so the same
+    script version always yields the same catalog on a given host.
+    """
+    override = os.environ.get("PIM_CONTRACT_MODULES_DIR", "")
+    candidates = [Path(override).expanduser()] if override else []
+    if not candidates:
+        for start in (Path(__file__).resolve().parent, Path.cwd()):
+            hit = next((parent / "contract" / "modules"
+                        for parent in (start, *start.parents)
+                        if (parent / "contract" / "modules").is_dir()), None)
+            if hit is not None:
+                candidates = [hit]
+                break
+    modules = set()
+    for directory in candidates:
+        if directory.is_dir():
+            modules.update(path.stem for path in directory.glob("*.json"))
+    return modules
+
+
+MODULES = discover_modules()
+MODULES_ERROR = ("无法定位 contract/modules（已检查脚本所在仓与当前目录）；请从 pim-api checkout "
+                 "运行、把 dispatch 目录放在仓内，或设置 PIM_CONTRACT_MODULES_DIR；契约校验不跳过")
+
+
+def nonempty_modules():
+    require(bool(MODULES), MODULES_ERROR)
+    return MODULES
+
+
+def station_of(row):
+    owner = row.get("owner")
+    if owner in STATIONS:
+        return owner
+    domains = row.get("domains") or []
+    stations = {DOMAIN_STATION[d] for d in domains if d in DOMAIN_STATION}
+    return stations.pop() if len(stations) == 1 else None
+
+
+def is_repair_row(row):
+    return isinstance(row, dict) and (row.get("kind") == "repair" or row.get("lane") == "repair"
+                                      or (row.get("launch") or {}).get("kind") == "repair")
+
+
+def awaiting_state(row):
+    if not isinstance(row, dict):
+        return None
+    state = row.get("awaiting") or row.get("handoff")
+    if state in AWAITING_STATES:
+        return state
+    return None
+
+
+def stopped_writing(row):
+    """A stopped-writing receipt (原稿送审后停写) that frees the execution seat."""
+    if not isinstance(row, dict):
+        return None
+    for source in (row, row.get("awaiting") if isinstance(row.get("awaiting"), dict) else {}):
+        receipts = source.get("receipts") if isinstance(source, dict) else None
+        if receipts is None and isinstance(source, dict):
+            receipts = source.get("handoff_receipts")
+        if not isinstance(receipts, list):
+            continue
+        for receipt in receipts:
+            if (isinstance(receipt, dict) and receipt.get("kind") in ("stopped-writing", "awaiting-merge")
+                    and nonempty(receipt.get("evidence")) and nonempty(receipt.get("at"))):
+                return receipt
+    return None
+
+
+def frees_seat(row):
+    """Stopped-writing holders keep protections but no execution/lane seat."""
+    return stopped_writing(row) is not None
+
+
+def row_receipts(row):
+    found = []
+    if isinstance(row, dict):
+        if isinstance(row.get("receipts"), list):
+            found += row["receipts"]
+        awaiting = row.get("awaiting")
+        if isinstance(awaiting, dict) and isinstance(awaiting.get("receipts"), list):
+            found += awaiting["receipts"]
+    return found
+
+
+def receipt_ok(receipt):
+    if not isinstance(receipt, dict) or not nonempty(receipt.get("kind")) or not nonempty(receipt.get("evidence")):
+        return False
+    try:
+        instant(receipt.get("at"))
+    except (ValueError, TypeError):
+        return False
+    return True
+
+
+def capacity_holders(rows):
+    """Split known rows into execution-seat holders and repair-lane holders.
+
+    Contract-sync rows hold protections only. Awaiting (stopped-writing)
+    rows hold protections only, whatever their lane was.
+    """
+    execution, repairs = [], []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("kind") == "contract-sync":
+            continue
+        if stopped_writing(row) is not None:
+            continue
+        (repairs if is_repair_row(row) else execution).append(row)
+    return execution, repairs
+
+
+def station_seats(rows):
+    counts = Counter()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("kind") == "contract-sync" or is_repair_row(row) or stopped_writing(row):
+            continue
+        station = station_of(row)
+        if station:
+            counts[station] += 1
+    return counts
+
+
+def contract_numbers(rows):
+    found = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("kind") == "contract-sync" or stopped_writing(row):
+            continue
+        if "contract" in (row.get("domains") or []):
+            found |= numbers(row)
+    return found
 
 
 def require(condition, message):
@@ -58,6 +208,8 @@ def surfaces(row):
         groups.add("worktree:" + row["worktree"])
     if route.get("kind") == "existing" and nonempty(route.get("worktree")):
         groups.add("worktree:" + route["worktree"])
+    if route.get("kind") in ("followup", "repair") and nonempty(route.get("worktree")):
+        groups.add("worktree:" + route["worktree"])
     if route.get("kind") == "new" and named(route.get("name")):
         groups.add("new-worktree:" + row["repo"] + ":" + route["name"])
     for path in paths:
@@ -78,12 +230,30 @@ def declaration(row, occupied=False):
         return ["记录不是对象"]
     bad = []
     sync = row.get("kind") == "contract-sync"
+    repair = is_repair_row(row)
     for field in ("key", "order", "module"):
         if not named(row.get(field)):
             bad.append(field)
     if not sync and (not isinstance(row.get("number"), str) or not re.fullmatch(r"[A-Z][0-9]{2}", row["number"])):
         bad.append("number：每行一个原始编号")
     extra = row.get("also_numbers", [])
+    lane_bad = row.get("lane") not in (None, "new", "repair")
+    if lane_bad:
+        bad.append("lane：仅返修行可置 repair；kind=repair 与 lane=repair 须一致")
+    elif row.get("lane") == "repair" and not repair:
+        bad.append("lane：仅返修行可置 repair；kind=repair 与 lane=repair 须一致")
+    if repair and row.get("kind") == "repair" and row.get("lane", "repair") != "repair":
+        bad.append("lane：返修行须置 lane=repair")
+    if repair and (row.get("lane") == "new" or row.get("number") in extra
+                   or not nonempty(row.get("return_evidence"))):
+        route = row.get("launch") or {}
+        standalone_ok = (not occupied and nonempty(row.get("return_evidence"))
+                         and route.get("kind") in ("followup", "repair")
+                         and isinstance(route.get("dispatch"), str)
+                         and bool(re.fullmatch(r"ctx_[a-zA-Z0-9]+", route["dispatch"]))
+                         and nonempty(route.get("brief")))
+        if not standalone_ok:
+            bad.append("repair：返修须在飞占位，或带原 dispatch/return_evidence 的续派候选（真实退回/回归失败依据）")
     if not strings(extra) or any(not re.fullmatch(r"[A-Z][0-9]{2}", number) for number in extra) or (
             extra and (not occupied or sync or row.get("number") in extra)):
         bad.append("also_numbers：仅已在飞联合交付可附其他不同原始编号")
@@ -93,7 +263,9 @@ def declaration(row, occupied=False):
                  or row.get("changes") or row.get("launch") or row.get("dispatch") or row.get("session")
                  or not strings(row.get("prs")) or len(row["prs"]) != 1):
         bad.append("contract-sync 只记录已核实的原生端同步 PR；不派 worker、不占原编号容量")
-    if not named(row.get("module")) or row["module"] not in MODULES:
+    if not MODULES:
+        bad.append("module：" + MODULES_ERROR)
+    elif not named(row.get("module")) or row["module"] not in MODULES:
         bad.append("module：需要规范主模块")
     if not named(row.get("pr_group", row.get("order"))):
         bad.append("pr_group：每仓一条正式 PR 的所属工单")
@@ -145,9 +317,29 @@ def declaration(row, occupied=False):
             bad.append("session")
         if not row.get("prs") and not dispatch and not row.get("session"):
             bad.append("在飞项缺 PR、dispatch 或直接启动会话回执")
+        if repair and occupied:
+            if not row.get("prs") and not dispatch:
+                bad.append("repair：在飞返修须有原 PR 或原 dispatch 锚点")
+            if row.get("kind") == "repair" and row.get("lane", "repair") != "repair":
+                bad.append("lane：返修行须置 lane=repair")
+        for receipt in row_receipts(row):
+            if not receipt_ok(receipt):
+                bad.append("receipts：每项须有 kind、evidence 与带时区 at")
+        for receipt in row_receipts(row):
+            if isinstance(receipt, dict) and receipt.get("kind") in ("stopped-writing", "awaiting-merge"):
+                if not row.get("prs"):
+                    bad.append("stopped-writing：须有真实送审 PR 才能交出名额")
+                if receipt.get("kind") == "stopped-writing" and nonempty(receipt.get("prhead")) and receipt["prhead"] != row.get("pr_head"):
+                    bad.append("stopped-writing：回执 prhead 与登记 pr_head 不一致")
     elif any(field in row for field in ("prs", "dispatch", "session", "worktree")):
         bad.append("候选不能声明宿主回执、已用工位或已占 PR")
     return bad
+
+
+def lane_of(row):
+    if isinstance(row, dict) and is_repair_row(row):
+        return "repair"
+    return "new"
 
 
 def restrictions(row):
@@ -179,6 +371,7 @@ def restrictions(row):
 
 
 def validate_snapshot(snapshot):
+    require(bool(MODULES), MODULES_ERROR)
     require(isinstance(snapshot, dict) and snapshot.get("scope") == "pim", "仅接受 scope=pim")
     instant(snapshot.get("as_of"))
     require(nonempty(snapshot.get("evidence")), "快照缺核对证据")
@@ -257,13 +450,32 @@ def enlarge(old, new):
             "活动工位的 worktree 不得改变")
     require(not any(module in old["reads"] and old["reads"][module] != ref
                     for module, ref in new["reads"].items()), "活动工位不能替换已固定的读取版本")
-    return {**old, **new, "key": old["key"], "reads": {**old["reads"], **new["reads"]},
+    merged = {**old, **new, "key": old["key"], "reads": {**old["reads"], **new["reads"]},
             "also_numbers": sorted(set(old.get("also_numbers", []) + new.get("also_numbers", []))),
             "changes": {**old.get("changes", {}), **new.get("changes", {})},
             "resources": sorted(set(old.get("resources", []) + new.get("resources", []))),
             "writes": sorted(set(old["writes"] + new["writes"])),
             "domains": sorted(set(old["domains"] + new["domains"])),
             "pr_slot": old["pr_slot"] or new["pr_slot"]}
+    # Lane/receipts are cumulative: a repair continuation keeps the original
+    # key/number/pr protections; a new-work touch never silently drops them.
+    if is_repair_row(old) or is_repair_row(new):
+        merged["kind"] = "repair"
+        merged["lane"] = "repair"
+        merged["return_evidence"] = new.get("return_evidence") or old.get("return_evidence")
+    if old.get("receipts") or new.get("receipts"):
+        merged["receipts"] = list(old.get("receipts", [])) + [r for r in new.get("receipts", []) if r not in old.get("receipts", [])]
+    if "awaiting" in old and "awaiting" not in new:
+        merged["awaiting"] = old["awaiting"]
+    if "prs" in old and "prs" not in new:
+        merged["prs"] = old["prs"]
+    if "dispatch" in old and "dispatch" not in new:
+        merged["dispatch"] = old["dispatch"]
+    if "worktree" in old and "worktree" not in new:
+        merged["worktree"] = old["worktree"]
+    if "pr_head" in old and "pr_head" not in new:
+        merged["pr_head"] = old["pr_head"]
+    return merged
 
 
 def write_conflicts(left, right):
@@ -295,34 +507,83 @@ def conflict(row, other):
     return list(dict.fromkeys(reasons))
 
 
-def blockers(row, occupied, incumbent=None):
+def _cap_blockers(row, occupied, incumbent=None):
     reasons = []
-    for other in occupied:
-        hits = conflict(row, other)
-        if hits:
-            reasons.append(f"{other['key']} ({other['owner']}; {other['evidence']})：" + "、".join(hits))
-    for domain in row["domains"]:
-        owners = {number: other for other in occupied if domain in other["domains"] for number in numbers(other)}
-        if incumbent is not None and domain in incumbent["domains"]:
-            owners.update({number: incumbent for number in numbers(incumbent)})
-        added = numbers(row) - owners.keys()
-        if added and len(owners) + len(added) > CAPACITY:
-            where = ", ".join(f"{number}:{other['key']} ({other['evidence']})" for number, other in owners.items())
-            reasons.append(f"{domain} 在飞 {len(owners)}/{CAPACITY}，容不下 {sorted(added)}：{where}")
+    lane = lane_of(row)
+    others = list(occupied)
+    if incumbent is not None:
+        others = [other for other in occupied if other is not incumbent]
+    if lane == "repair":
+        return reasons
+    holders, _repairs = capacity_holders(others + ([incumbent] if incumbent is not None else []))
+    station = station_of(row)
+    if station is not None:
+        holders_at = [other for other in holders if station_of(other) == station]
+        mine = numbers(row) if incumbent is None or station_of(incumbent) != station else set()
+        # count distinct holders (rows), incumbent excluded from added count
+        present = len(holders_at) if incumbent is None else len([o for o in holders_at if o is not incumbent])
+        if incumbent is None and mine and present + 1 > STATION_MAX:
+            where = ", ".join(f"{other['key']} ({other['evidence']})" for other in holders_at)
+            reasons.append(f"{station} 岗执行名额 {present}/{STATION_MAX} 已满，容不下 {row['key']}：{where}")
+    if incumbent is not None and incumbent.get("kind") == "contract-sync":
+        pass
+    # authoritative contract cap (number-based, stopped-writing excluded)
+    if "contract" in row.get("domains", []):
+        present_numbers = contract_numbers(others + ([incumbent] if incumbent is not None else []))
+        added = numbers(row) - present_numbers
+        if added and len(present_numbers) + len(added) > CONTRACT_MAX_NUMBERS:
+            where = ", ".join(sorted(present_numbers))
+            reasons.append(f"contract 权威编号在飞 {len(present_numbers)}/{CONTRACT_MAX_NUMBERS}，容不下 {sorted(added)}（{where}）")
     return reasons
 
 
-def maximum(rows, occupied):
-    """Priority-first exact search, bounded by remaining domain slots and incompatibility."""
-    free = {domain: max(0, CAPACITY - len({number for row in occupied if domain in row["domains"] for number in numbers(row)}))
-            for domain in DOMAINS}
-    masks = {domain: sum(1 << idx for idx, row in enumerate(rows) if domain in row["domains"])
-             for domain in DOMAINS}
+def blockers(row, occupied, incumbent=None):
+    reasons = []
+    for other in occupied:
+        if incumbent is not None and other is incumbent:
+            continue
+        hits = conflict(row, other)
+        if hits:
+            reasons.append(f"{other['key']} ({other['owner']}; {other['evidence']})：" + "、".join(hits))
+    reasons += _cap_blockers(row, occupied, incumbent)
+    return list(dict.fromkeys(reasons))
+
+
+def _maximum_new(rows, occupied):
+    """Priority-first exact search for the new-work lane only.
+
+    Objective: maximise total selected, then prefer reaching the per-station
+    target of two before admitting thirds (lexicographic station profile),
+    then queue order. Implemented as search over subsets ordered by that key;
+    test queues are small and the branch-and-bound below prunes by remaining
+    station capacity.
+    """
+    holders, _ = capacity_holders(occupied)
+    station_used = station_seats(holders)
+    free_station = {s: max(0, STATION_MAX - station_used.get(s, 0)) for s in STATIONS}
+    contract_used = contract_numbers(occupied)
+    free_contract = max(0, CONTRACT_MAX_NUMBERS - len(contract_used))
+    masks = {s: sum(1 << idx for idx, row in enumerate(rows) if station_of(row) == s) for s in STATIONS}
+    contract_mask = sum(1 << idx for idx, row in enumerate(rows) if "contract" in row.get("domains", []))
     neighbors = [0] * len(rows)
     for left, right in itertools.combinations(range(len(rows)), 2):
         if not conflict(rows[left], rows[right]):
             neighbors[left] |= 1 << right
     best = []
+    best_key = None
+
+    def key_of(chosen):
+        profile = {s: station_used.get(s, 0) for s in STATIONS}
+        for idx in chosen:
+            station = station_of(rows[idx])
+            if station:
+                profile[station] += 1
+        # Lexicographic: stations meeting target first (in fixed order), then total.
+        met = tuple(min(profile[s], STATION_TARGET) for s in STATIONS)
+        total = len(chosen)
+        # Prefer earlier queue positions: smaller rank-sum is better.
+        rank_sum = sum(chosen)
+        return (met, total, -rank_sum)
 
     def color_bound(available, needed):
         colors = 0
@@ -337,33 +598,83 @@ def maximum(rows, occupied):
         return colors
 
     def visit(available, chosen):
-        nonlocal best
-        if len(chosen) > len(best):
+        nonlocal best, best_key
+        key = key_of(chosen)
+        total_key = (key[0], key[1])
+        if best_key is None or total_key > (best_key[0], best_key[1]) or (total_key == (best_key[0], best_key[1]) and key[2] > best_key[2]):
             best = chosen.copy()
+            best_key = key
         while available:
-            bound = sum(min(free[domain], (available & mask).bit_count()) for domain, mask in masks.items())
-            needed = len(best) + 1 - len(chosen)
-            if min(bound, available.bit_count()) < needed or color_bound(available, needed) < needed:
+            bound = sum(min(free_station[s], (available & masks[s]).bit_count()) for s in STATIONS)
+            limit = min(bound, available.bit_count())
+            if limit < 1:
+                return
+            if best_key is not None and len(chosen) + min(bound, available.bit_count()) < best_key[1]:
+                return
+            needed = (best_key[1] + 1 - len(chosen)) if best_key else 1
+            if needed > 0 and color_bound(available, needed) < needed and len(chosen) + available.bit_count() <= (best_key[1] if best_key else 0):
                 return
             first = available & -available
             idx = first.bit_length() - 1
             available ^= first
             following = available & neighbors[idx]
-            for domain in rows[idx]["domains"]:
-                free[domain] -= 1
-                if not free[domain]:
-                    following &= ~masks[domain]
+            station = station_of(rows[idx])
+            if station:
+                free_station[station] -= 1
+                if not free_station[station]:
+                    following &= ~masks[station]
+            # Contract number cap is enforced exactly in blockers(); the
+            # station bound above is the search prune. Final winners are
+            # rechecked against blockers in plan().
             visit(following, chosen + [idx])
-            for domain in rows[idx]["domains"]:
-                free[domain] += 1
-
+            if station:
+                free_station[station] += 1
     visit((1 << len(rows)) - 1, [])
     return [rows[idx] for idx in best]
+
+
+def maximum(rows, occupied):
+    """Backward-compatible entry: rolling maximum over the new-work lane."""
+    return _maximum_new(rows, occupied)
+
+
+def _repair_blockers(candidates_rows, occupied):
+    """Greedy-by-priority repair selection: at most REPAIR_CAPACITY, first wins."""
+    holders, repairs = capacity_holders(occupied)
+    chosen = list(repairs)
+    result = []
+    for row in candidates_rows:
+        if len(chosen) >= REPAIR_CAPACITY:
+            result.append((row, [f"返修线名额 {REPAIR_CAPACITY}/{REPAIR_CAPACITY} 已满（全队共用）；{row['key']} 须等空位"]))
+            continue
+        hits = []
+        for other in occupied + result_rows(result):
+            if other.get("key") == row.get("key"):
+                continue
+            found = conflict(row, other)
+            if found:
+                hits.append(f"{other['key']} ({other['owner']}; {other['evidence']})：" + "、".join(found))
+        if hits:
+            result.append((row, hits))
+        else:
+            result.append((row, []))
+            chosen.append(row)
+    return result
+
+
+def result_rows(pairs):
+    return [row for row, reasons in pairs if not reasons]
 
 
 def launch_errors(row, repos):
     route = row.get("launch", {})
     kind = route.get("kind")
+    if kind == "followup":
+        return []
+    if kind == "repair":
+        if nonempty(route.get("brief")) and nonempty(route.get("dispatch")) and re.fullmatch(r"ctx_[a-zA-Z0-9]+", str(route.get("dispatch"))):
+            return []
+        return ["缺返修续派的原 dispatch 与 brief"]
     if not nonempty(route.get("brief")) or not named(route.get("agent")):
         return ["缺新启动的原工单 brief 或 agent"]
     if kind == "new" and named(route.get("name")):
@@ -431,31 +742,64 @@ def plan(snapshot, occupied=None, repos=None):
                 denied.extend(blockers(row, effective))
         if missing or denied:
             decision.update(status="missing" if missing else "blocked", reasons=missing + denied)
-    eligible = []
+    # Rolling selection: new-work and repair lanes share protections but not caps.
+    new_eligible, repair_candidates = [], []
     for decision, row in zip(decisions, rows):
         if "status" in decision:
+            continue
+        if is_repair_row(row):
+            repair_candidates.append(row)
             continue
         denied = blockers(row, effective)
         if denied:
             decision.update(status="blocked", reasons=denied)
         else:
-            eligible.append(row)
-    winners = maximum(eligible, effective)
+            new_eligible.append(row)
+    winners = maximum(new_eligible, effective)
     selected = [row["key"] for row in winners]
+    holders_occupied, incumbent_repairs = capacity_holders(effective)
+    repair_free_initial = max(0, REPAIR_CAPACITY - len(incumbent_repairs))
+    repair_results = _repair_blockers(repair_candidates, effective) if repair_candidates else []
+    repair_selected_rows = [row for row, reasons in repair_results if not reasons]
+    repair_selected = [row["key"] for row in repair_selected_rows]
     for decision, row in zip(decisions, rows):
-        if "status" not in decision:
-            if row["key"] in selected:
-                seats = ", ".join(row["domains"])
-                decision.update(status="selected", reasons=[f"{seats} 有名额，已核写位互不重叠；"
-                                                            f"在可并发的最大 {len(winners)} 项组内按顺位 {decision['rank']} 入选"])
-            else:
-                decision.update(status="deferred", reasons=blockers(row, effective + winners))
+        if "status" in decision:
+            continue
+        if is_repair_row(row):
+            continue
+        if row["key"] in selected:
+            station = station_of(row)
+            decision.update(status="selected", reasons=[f"{station} 岗有名额（优先补至 {STATION_TARGET} 条），"
+                                                        f"已核写位互不重叠；在可并发的最大 {len(winners)} 项新活组内、顺位 {decision['rank']} 入选"])
+        else:
+            decision.update(status="deferred", reasons=blockers(row, effective + winners))
+    for row, reasons in repair_results:
+        decision = next(item for item in decisions if item["key"] == row["key"])
+        if reasons:
+            decision.update(status="blocked", reasons=reasons)
+        else:
+            decision.update(status="repair-selected", reasons=[f"返修线（全队共用 {REPAIR_CAPACITY}）有空位；"
+                                                                f"原岗原工位续派 {row['key']}，与新活名额无关"])
     duplicates = [
         {"keys": [left["key"], right["key"]], "resources": hits}
         for left, right in itertools.combinations(known, 2) if (hits := write_conflicts(left, right))
     ]
     counts = Counter(decision["status"] for decision in decisions)
-    domains = {domain: sorted({number for row in known if domain in row["domains"] for number in numbers(row)})
+    execution_holders, repair_holders = capacity_holders(known)
+    seats = station_seats(execution_holders)
+    _, selected_repairs_now = capacity_holders(repair_selected_rows)
+    repair_now_count = len(repair_holders) + len(repair_selected_rows)
+    stations_report = {}
+    for name in STATIONS:
+        used = seats.get(name, 0)
+        picked = sum(1 for item in winners if station_of(item) == name)
+        stations_report[name] = {"active_new": used, "target": STATION_TARGET, "max": STATION_MAX,
+                                 "shortfall_to_target": max(0, STATION_TARGET - used - picked),
+                                 "free_after_selected": max(0, STATION_MAX - used - picked),
+                                 "selected_now": picked}
+    awaiting_rows = [row for row in known if stopped_writing(row) is not None]
+    contract_active = sorted(contract_numbers(known))
+    domains = {domain: sorted({number for row in execution_holders if domain in row["domains"] for number in numbers(row)})
                for domain in DOMAINS}
     return {"as_of": snapshot["as_of"], "evidence": snapshot["evidence"],
             "queue_complete": snapshot["queue_complete"], "inventory_complete": snapshot["inventory_complete"],
@@ -463,9 +807,20 @@ def plan(snapshot, occupied=None, repos=None):
                                       and snapshot["queue_complete"] and snapshot["inventory_complete"]
                                       and not counts["missing"] and not bad_inventory),
             "candidates": len(rows), "occupied": len(inventory), "counts": dict(counts),
+            "policy": {"station_target": STATION_TARGET, "station_max": STATION_MAX,
+                       "repair_capacity": REPAIR_CAPACITY, "contract_max_numbers": CONTRACT_MAX_NUMBERS},
+            "stations": stations_report,
+            "repairs": {"active": len(repair_holders), "selected_now": len(repair_selected_rows),
+                        "free_after_selected": max(0, REPAIR_CAPACITY - repair_now_count),
+                        "keys_active": sorted(row["key"] for row in repair_holders),
+                        "keys_selected": repair_selected},
+            "awaiting_merge": [{"key": row["key"], "owner": row.get("owner"),
+                                "receipt": stopped_writing(row)} for row in awaiting_rows],
+            "contract_active_numbers": contract_active,
+            "total_selected_now": len(winners) + len(repair_selected_rows),
             "known_domain_occupancy": {domain: {"numbers": items, "remaining": max(0, CAPACITY - len(items))}
                                        for domain, items in domains.items()},
             "missing_candidates": counts["missing"], "missing_occupied": len(bad_inventory),
             "pr_only_syncs": sum(row.get("kind") == "contract-sync" for row in known),
             "invalid_occupied": bad_inventory, "duplicate_write_pairs": duplicates,
-            "selected": selected, "decisions": decisions}
+            "selected": selected, "repair_selected": repair_selected, "decisions": decisions}

@@ -12,6 +12,7 @@
   "candidates": [
     {"key":"example-a","number":"X01","order":"example-a","owner":"api-web","repo":"pim-api","module":"files","domains":["web"],"reads":{"files":"revision-next"},"writes":["example/file-picker"],"pr_slot":false,"evidence":"队首依赖尚未合入"},
     {"key":"example-b","number":"X02","order":"example-b","owner":"api-web","repo":"pim-api","module":"calendar","domains":["web"],"reads":{"shared":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"writes":["example/calendar"],"pr_slot":false,"evidence":"日历切片"},
-    {"key":"example-c","number":"X03","order":"example-c","owner":"android","repo":"pim-android","module":"mobile","domains":["android"],"reads":{"shared":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"writes":["example/permissions"],"pr_slot":false,"evidence":"权限切片"}
+    {"key":"example-c","number":"X03","order":"example-c","owner":"android","repo":"pim-android","module":"mobile","domains":["android"],"reads":{"shared":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"writes":["example/permissions"],"pr_slot":false,"evidence":"权限切片"},
+    {"key":"example-d","number":"X04","order":"example-d","owner":"windows","repo":"pim-windows","module":"pc","domains":["windows"],"reads":{"shared":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"writes":["example/tray"],"pr_slot":false,"evidence":"Windows 切片"}
   ]
 }

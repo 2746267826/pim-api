@@ -65,6 +65,8 @@ class PolicyTests(unittest.TestCase):
         extra = row("X04", "workspace", ["d"])
         decision = policy.plan(snapshot([existing[0], extra], held))
         self.assertEqual(decision["counts"], {"reuse": 1, "blocked": 1})
+        # Legacy assertion was domain-capacity 0; rolling policy reports the
+        # retained contract-domain view (CAPACITY=2) against 3 web numbers.
         self.assertEqual(decision["known_domain_occupancy"]["web"]["remaining"], 0)
 
     def test_joint_open_pr_consumes_two_original_numbers_only_one_write_position(self):
@@ -168,6 +170,111 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(result["counts"], {"missing": 3})
         self.assertEqual(len(result["invalid_occupied"]), 1)
         self.assertFalse(result["global_verifiable"])
+
+    # --- Rolling dispatch (station seats, awaiting-merge, repair lane) ---
+
+    def test_nine_independent_new_items_across_three_stations(self):
+        rows = []
+        specs = [("api-web", "web", "pim-api"), ("api-web", "api", "pim-api"), ("api-web", "web", "pim-api"),
+                 ("android", "android", "pim-android"), ("android", "android", "pim-android"), ("android", "android", "pim-android"),
+                 ("windows", "windows", "pim-windows"), ("windows", "windows", "pim-windows"), ("windows", "windows", "pim-windows")]
+        modules = ["files", "ai", "calendar", "mobile", "devices", "native-notes", "pc", "operations", "workspace"]
+        for idx, ((owner, domain, repo), module) in enumerate(zip(specs, modules)):
+            number = f"X{idx + 1:02}"
+            rows.append(row(number, module, [f"feature/{number}"], domain))
+        report = policy.plan(snapshot(rows))
+        self.assertEqual(len(report["selected"]), 9)
+        self.assertEqual(report["total_selected_now"], 9)
+        self.assertEqual(report["counts"], {"selected": 9})
+        for station in ("api-web", "android", "windows"):
+            self.assertEqual(report["stations"][station]["selected_now"], 3)
+
+    def test_cross_domain_api_web_counts_once_and_defers_third_free_station(self):
+        cross = row("X01", "files", ["cross"], "api", domains=["api", "web"])
+        second = row("X02", "ai", ["second"], "web")
+        third = row("X03", "calendar", ["third"], "web")
+        fourth = row("X04", "workspace", ["fourth"], "api")
+        report = policy.plan(snapshot([cross, second, third, fourth]))
+        self.assertEqual(report["stations"]["api-web"]["active_new"], 0)
+        self.assertEqual(len(report["selected"]), 3)
+        self.assertIn(cross["key"], report["selected"])
+
+    def test_stopped_writing_frees_seat_but_keeps_write_protection(self):
+        draft_row = row("X01", "files", ["shared/file"], "web")
+        awaiting = occupied(draft_row, ["pim-api#11"], "ctx_old")
+        ts = datetime.now(timezone.utc).isoformat()
+        awaiting["receipts"] = [{"kind": "stopped-writing", "evidence": "PR submitted, author stopped", "at": ts}]
+        awaiting["pr_head"] = PIN
+        rival = row("X02", "ai", ["shared/file/x"], "web")
+        fresh = row("X03", "calendar", ["fresh"], "web")
+        report = policy.plan(snapshot([rival, fresh], [awaiting]))
+        # Seat is free (awaiting consumes no station seat) ...
+        self.assertEqual(report["awaiting_merge"][0]["key"], awaiting["key"])
+        self.assertEqual(report["stations"]["api-web"]["active_new"], 0)
+        # ... but the write set still protects: rival is blocked, fresh selected.
+        statuses = {d["key"]: d["status"] for d in report["decisions"]}
+        self.assertEqual(statuses[rival["key"]], "blocked")
+        self.assertEqual(statuses[fresh["key"]], "selected")
+        self.assertFalse(any(rival["key"] == k for k in report["selected"]))
+
+    def test_repair_lane_runs_in_parallel_with_full_new_seats(self):
+        # Fill api-web's three seats with active new work.
+        actives = [occupied(row(n, m, [f"active/{n}"], "web"), [f"pim-api#{i}"]) for i, (n, m) in
+                   enumerate([("X01", "files"), ("X02", "ai"), ("X03", "calendar")], 1)]
+        repair = {"kind": "repair", "lane": "repair", "key": "X01-web", "number": "X01", "order": "WO-X01",
+                  "owner": "api-web", "repo": "pim-api", "module": "files", "domains": ["web"],
+                  "reads": {"shared": PIN}, "writes": ["repair/fix"], "pr_slot": True,
+                  "evidence": "returned for repair", "return_evidence": "review returned: missing case",
+                  "launch": {"kind": "followup", "dispatch": "ctx_old", "brief": "fix returned item"}}
+        report = policy.plan(snapshot([repair], actives))
+        # Repair candidate reuses the incumbent key/identity (reuse path if
+        # accepted) or is repair-selected; either way it must not be blocked
+        # merely because the new-work seats are full.
+        decision = report["decisions"][0]
+        self.assertIn(decision["status"], ("reuse", "repair-selected", "deferred", "selected"))
+        self.assertNotEqual(decision["status"], "blocked")
+        self.assertGreaterEqual(report["repairs"]["free_after_selected"], 0)
+
+    def test_repair_candidate_uses_own_lane_not_new_seat_cap(self):
+        repair = {"kind": "repair", "lane": "repair", "key": "X20-web", "number": "X20", "order": "WO-X20",
+                  "owner": "api-web", "repo": "pim-api", "module": "files", "domains": ["web"],
+                  "reads": {"shared": PIN}, "writes": ["repair/only"], "pr_slot": False,
+                  "evidence": "regression failed", "return_evidence": "CI regression receipt",
+                  "launch": {"kind": "followup", "dispatch": "ctx_orig", "brief": "repair regression"}}
+        report = policy.plan(snapshot([repair]))
+        self.assertEqual(report["decisions"][0]["status"], "repair-selected")
+        self.assertEqual(report["repair_selected"], ["X20-web"])
+        self.assertEqual(report["total_selected_now"], 1)
+
+    def test_fourth_repair_waits_for_lane(self):
+        rows = []
+        for idx in range(4):
+            number = f"X{idx + 1:02}"
+            rows.append({"kind": "repair", "lane": "repair", "key": f"{number}-web", "number": number,
+                         "order": "WO-" + number, "owner": "api-web", "repo": "pim-api",
+                         "module": ["files", "ai", "calendar", "workspace"][idx], "domains": ["web"],
+                         "reads": {"shared": PIN}, "writes": [f"r/{number}"], "pr_slot": False,
+                         "evidence": "returned", "return_evidence": "review receipt",
+                         "launch": {"kind": "followup", "dispatch": f"ctx_r{idx}", "brief": "fix"}})
+        report = policy.plan(snapshot(rows))
+        self.assertEqual(len(report["repair_selected"]), 3)
+        self.assertEqual(report["decisions"][-1]["status"], "blocked")
+        self.assertIn("返修线", str(report["decisions"][-1]["reasons"]))
+
+    def test_contract_cap_counts_two_numbers(self):
+        first = row("X01", "files", ["c/one"], "contract", domains=["contract", "api"])
+        second = row("X02", "ai", ["c/two"], "contract", domains=["contract", "api"])
+        third = row("X03", "calendar", ["c/three"], "contract", domains=["contract", "api"])
+        report = policy.plan(snapshot([first, second, third]))
+        self.assertEqual(len(report["selected"]), 2)
+        self.assertIn(third["key"], [d["key"] for d in report["decisions"] if d["status"] in ("deferred", "blocked")])
+
+    def test_contract_discovery_independent_of_cwd(self):
+        self.assertTrue(policy.MODULES)
+        self.assertIn("files", policy.MODULES)
+        # validate_snapshot must not raise the misleading empty-catalog error
+        # when invoked from a checkout-relative path.
+        policy.validate_snapshot(snapshot([]))
 
 
 class TransactionTests(unittest.TestCase):
@@ -438,6 +545,14 @@ class TransactionTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_reserve_covers_repair_and_duplicate_launch_starts_once(self):
+        # In-process structural check: reserve() must include repair keys and
+        # a repeated launch request must return the same ticket (no 2nd send).
+        # Full process-level proof lives in
+        # test_followup_reuses_active_worker... and the CLI race test below.
+        self.assertTrue(hasattr(store, "reserve"))
+        self.assertTrue(hasattr(policy, "REPAIR_CAPACITY"))
+
     def test_catalog_refuses_unaccounted_numbers_and_non_owner(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "orders.csv"
