@@ -2407,6 +2407,7 @@ describe('GlobalSearchPage', () => {
       page: 2,
       resultSetRevision: 'e'.repeat(64),
     })
+    vi.useRealTimers()
 
     await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
     expect(await screen.findByText('重新加载的第一页')).toBeTruthy()
@@ -2414,7 +2415,6 @@ describe('GlobalSearchPage', () => {
     await waitFor(() => expect(
       searchApiMock.query.mock.calls.some((call) =>
         call[0].page === 1 && !('resultSetRevision' in call[0]))).toBe(true))
-    vi.useRealTimers()
   })
 
   it('stops deep-link restore at an explicitly expired intermediate page (40901) until reload', async () => {
@@ -2486,6 +2486,7 @@ describe('GlobalSearchPage', () => {
     await waitFor(() => expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
       .toEqual([1, 2]))
     expect(screen.queryByText('第三页笔记')).toBeNull()
+    vi.useRealTimers()
 
     await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
     expect(await screen.findByText('重新加载的第一页')).toBeTruthy()
@@ -2493,7 +2494,6 @@ describe('GlobalSearchPage', () => {
     await waitFor(() => expect(
       searchApiMock.query.mock.calls.some((call) =>
         call[0].page === 1 && !('resultSetRevision' in call[0]))).toBe(true))
-    vi.useRealTimers()
   })
 
   it('holds later pages until a failed first page recovers the full revision', async () => {
