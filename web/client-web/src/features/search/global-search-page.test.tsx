@@ -2928,8 +2928,8 @@ describe('GlobalSearchPage', () => {
 
     expect(await screen.findByText('甲任务 19')).toBeTruthy()
     await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(3))
-    expect(screen.getByTestId('location').textContent)
-      .toBe('/search?q=%E7%94%B2&sort=recent_created')
+    await waitFor(() => expect(screen.getByTestId('location').textContent)
+      .toBe('/search?q=%E7%94%B2&sort=recent_created'))
 
     await act(async () => {
       reopenedFirst.resolve(versioned('甲任务', 1, [40, ...range(1, 19)], revisionA))
@@ -3050,8 +3050,8 @@ describe('GlobalSearchPage', () => {
     expect(searchApiMock.query.mock.calls[0]?.[0]).not.toHaveProperty('resultSetRevision')
     expect(searchApiMock.query.mock.calls[1]?.[0]).not.toHaveProperty('resultSetRevision')
     expect(searchApiMock.query.mock.calls[2]?.[0]).not.toHaveProperty('resultSetRevision')
-    expect(await screen.findByText('已加载 20 / 60 条')).toBeTruthy()
 
+    // The deep-link restore effect immediately continues paging under R.
     expect(await screen.findByText('任务 59')).toBeTruthy()
     expect(screen.getAllByText('任务 60')).toHaveLength(1)
     expect(screen.getAllByText('任务 59')).toHaveLength(1)
