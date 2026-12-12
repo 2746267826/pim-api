@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Module.Files.Entities;
 using Pim.Module.Files.Providers.Local;
@@ -9,6 +10,21 @@ namespace Pim.Module.Files.Services;
 
 public static class BuiltinLocalAccount
 {
+    /// <summary>
+    /// 用户文件默认状态的串行域键（WO-K01 合后跟进，评审 6311990537）：
+    /// 旧内置行治愈与显式 <c>SetDefaultAsync</c> 共用这把事务级 advisory lock，
+    /// 锁内重读默认状态，保证「至多一默认、显式选择不被覆盖」。
+    /// 键由命名空间常量与 userId 稳定派生（两 int 形态，与 Calendar RunningSegments 同款）。
+    /// </summary>
+    private const int DefaultDomainNamespace = 0x4B3031; // "K01"
+
+    public static long DefaultLockKey(Guid userId)
+    {
+        var bytes = userId.ToByteArray();
+        var idLow = BitConverter.ToInt32(bytes, 0);
+        return ((long)DefaultDomainNamespace << 32) | (uint)idLow;
+    }
+
     public static async Task<FileProviderEntity> EnsureAsync(PimDbContext caller, Guid userId, CancellationToken ct)
     {
         if (userId == Guid.Empty) throw new DomainException(40101, "请先登录");
@@ -24,26 +40,26 @@ public static class BuiltinLocalAccount
             // 不触碰调用方未保存的业务实体（沿用既有独立上下文模式）。
             if (!existing.IsDefault)
             {
-                var hasAnyDefault = await db.Set<FileProviderEntity>()
-                    .AsNoTracking()
-                    .AnyAsync(item => item.UserId == userId && item.IsDefault, ct);
-                if (!hasAnyDefault)
+                // 与 SetDefaultAsync 同域串行（同键同锁）：检查→写入在同一事务内完成，
+                // 交错时后到者必重读到先提交者留下的显式默认而跳过，不产生双默认。
+                // AdvisoryLock 在非 PG（内存库）直接执行操作（串行用例语义不变）。
+                return await AdvisoryLock.RunAsync(db, DefaultLockKey(userId), async () =>
                 {
-                    var tracked = await db.Set<FileProviderEntity>().SingleAsync(item => item.Id == id && item.UserId == userId, ct);
+                    var lockDb = db;
+                    var hasAnyDefault = await lockDb.Set<FileProviderEntity>()
+                        .AsNoTracking()
+                        .AnyAsync(item => item.UserId == userId && item.IsDefault, ct);
+                    if (hasAnyDefault)
+                    {
+                        return await lockDb.Set<FileProviderEntity>().AsNoTracking()
+                            .SingleAsync(item => item.Id == id && item.UserId == userId, ct);
+                    }
+                    var tracked = await lockDb.Set<FileProviderEntity>().SingleAsync(item => item.Id == id && item.UserId == userId, ct);
                     tracked.IsDefault = true;
                     tracked.UpdatedAt = DateTimeOffset.UtcNow;
-                    try
-                    {
-                        await db.SaveChangesAsync(ct);
-                        return tracked;
-                    }
-                    catch (DbUpdateConcurrencyException)
-                    {
-                        db.ChangeTracker.Clear();
-                        var fresh = await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(item => item.Id == id && item.UserId == userId, ct);
-                        return fresh;
-                    }
-                }
+                    await lockDb.SaveChangesAsync(ct);
+                    return tracked;
+                }, ct);
             }
             return existing;
         }
