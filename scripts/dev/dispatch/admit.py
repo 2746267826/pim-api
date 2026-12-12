@@ -13,7 +13,7 @@ from pathlib import Path
 
 import store
 import catalog
-from policy import HEX, MODULES, change_errors, declaration, instant, nonempty, plan, require, validate_snapshot
+from policy import HEX, MODULES, capacity_holders, change_errors, declaration, instant, is_repair_row, nonempty, plan, require, station_seats, stopped_writing, validate_snapshot
 
 
 def read(path):
@@ -297,7 +297,7 @@ def validate_worker(config, row, ticket, dispatch):
     route = row["launch"]
     if route["kind"] == "existing":
         require(projection["workspace"]["id"] == route["worktree"], "不是指定的既有工位")
-    if route["kind"] == "followup":
+    if route["kind"] in ("followup", "repair"):
         require(record["followUpOf"] == route["dispatch"], "不是原 dispatch 的续派")
         require(projection["workspace"]["id"] == row.get("worktree"), "续派回执不在原工位；占位保留")
     brief = orca(config, "brief", "--dispatch", dispatch)
@@ -347,7 +347,7 @@ def execute_launch(args):
                              "--json", "headRefName,isCrossRepository,state"])
                 require(pr.get("state") == "OPEN" and pr.get("isCrossRepository") is False and
                         pr["headRefName"] == tree["branch"].removeprefix("refs/heads/"), "既有工位不是本单开放 PR 分支")
-        if route["kind"] == "followup":
+        if route["kind"] in ("followup", "repair"):
             original = show(config, route["dispatch"])
             require(original["projection"]["workspace"]["id"] == row.get("worktree"), "原 dispatch 与在飞工位不符")
             require(original["dispatch"].get("completedAt") and original["dispatch"]["status"] == "completed",
@@ -464,7 +464,14 @@ def run(args):
         if verb == "expand":
             return store.expand(conn, args.key, args.revision)
         _, role, revision, snapshot = store.context(conn)
+        held_rows = [row for row, _state in store.claims(conn).values()]
+        _exec, _repairs = capacity_holders(held_rows)
         return {"revision": revision, "role": role, "as_of": snapshot and snapshot["as_of"],
+                "policy": {"station_target": 2, "station_max": 3, "repair_capacity": 3},
+                "stations": {name: {"active_new": count} for name, count in station_seats(_exec).items()},
+                "repairs_active": len(_repairs),
+                "awaiting_merge": [{"key": row["key"], "receipt": stopped_writing(row)}
+                                   for row in held_rows if stopped_writing(row) is not None],
                 "claims": {key: {"state": state, "owner": row["owner"], "number": row["number"],
                                  "writes": row["writes"], "dispatch": row.get("dispatch"), "prs": row.get("prs", [])}
                            for key, (row, state) in store.claims(conn).items()},
