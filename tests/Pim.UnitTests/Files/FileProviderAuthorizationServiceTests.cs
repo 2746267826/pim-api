@@ -159,8 +159,10 @@ public class FileProviderAuthorizationServiceTests
         Assert.Null(provider.PendingAuthorizationSecretEncrypted);
         Assert.Null(provider.UserCode);
         Assert.True(provider.TokenExpiresAt > Now.AddMinutes(30));
-        // 第一个连接成功的账号自动成为附件/闪念的默认落点
-        Assert.True(provider.IsDefault);
+        // WO-K01：仅连接云盘不再自动成为默认；无默认时补位落到内置存储（显式 SetDefault 才切默认）
+        Assert.False(provider.IsDefault);
+        var builtinAfterConnect = await db.Set<FileProviderEntity>().AsNoTracking().SingleAsync(p => p.Provider == "local" && p.UserId == UserId);
+        Assert.True(builtinAfterConnect.IsDefault);
     }
 
     [Fact]
