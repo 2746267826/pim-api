@@ -504,6 +504,7 @@ function SearchGroupSection({
   retryBusy,
   retryError,
   retryBlocked,
+  suppressFailureAlert,
   returnedAnchor,
   onActivateResult,
   onRetry,
