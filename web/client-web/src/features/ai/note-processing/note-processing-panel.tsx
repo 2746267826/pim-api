@@ -98,6 +98,7 @@ export function NoteProcessingPanel({ ownerId, serverBinding, noteId, versionId,
       return value === 'Processing' || value === 'PartiallyCompleted' ? 5000 : false
     },
   })
+  const retryStatus = () => void status.refetch().catch(() => undefined)
 
   async function start() {
     setBusy(true)
@@ -124,8 +125,8 @@ export function NoteProcessingPanel({ ownerId, serverBinding, noteId, versionId,
   if (status.isError || !status.data) {
     return <InlineAlert tone="crit" title="处理状态读取失败">
       {showVersionDetails ? errorText(status.error) : '处理状态暂时无法读取，请重试；页面不会自动重发。'}
-      <Button size="sm" variant="ghost" onClick={() => void status.refetch()}>
-        <RefreshCw className="size-4" aria-hidden />重试
+      <Button size="sm" variant="ghost" aria-label="重试读取处理状态" onClick={retryStatus}>
+        <RefreshCw className="size-4" aria-hidden />重试读取状态
       </Button>
     </InlineAlert>
   }
@@ -145,9 +146,9 @@ export function NoteProcessingPanel({ ownerId, serverBinding, noteId, versionId,
       </div>
       <div className="flex flex-wrap gap-2">
         {value.manualStartAvailable && <Button size="sm" variant="primary" loading={busy} onClick={() => void start()}>
-          <Play className="size-4" aria-hidden />使用账号默认模型发起
+          <Play className="size-4" aria-hidden />{actionError ? '重试发起' : '使用账号默认模型发起'}
         </Button>}
-        <Button size="sm" variant="secondary" disabled={busy} onClick={() => void status.refetch()}>
+        <Button size="sm" variant="secondary" disabled={busy} onClick={retryStatus}>
           <RefreshCw className="size-4" aria-hidden />刷新状态
         </Button>
       </div>
