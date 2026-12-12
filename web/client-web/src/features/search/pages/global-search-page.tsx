@@ -962,10 +962,11 @@ export function GlobalSearchPage() {
       const mergedRetryGroups = (rebuildFromRevision || replacePageSlice)
         ? replaceRetryPageGroups(live.page?.groups ?? [], result.groups)
         : mergeRetryPageGroups(live.page?.groups ?? [], result.groups)
+      const overridePage = rebuildFromRevision && retryPage > 1 ? 1 : retryPage
       setRetryPages((current) => {
         const next = { ...current }
         for (const mergedGroup of mergedRetryGroups) {
-          next[`${mergedGroup.domain}:${retryPage}`] = {
+          next[`${mergedGroup.domain}:${overridePage}`] = {
             group: mergedGroup,
             revision: expectedRevision,
             quotedRevision: retryRevision,
