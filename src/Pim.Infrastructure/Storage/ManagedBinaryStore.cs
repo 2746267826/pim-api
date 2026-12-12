@@ -50,9 +50,7 @@ public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> op
         ct.ThrowIfCancellationRequested();
         long usedBytes = 0;
         var objectCount = 0;
-        // Temporary business RED: only the files scope is counted; corrected in the next commit.
-        foreach (var path in Objects(userId).Where(path => path.Contains(
-            Path.DirectorySeparatorChar + Files + Path.DirectorySeparatorChar, StringComparison.Ordinal)))
+        foreach (var path in Objects(userId))
         {
             ct.ThrowIfCancellationRequested();
             var info = new FileInfo(path);
