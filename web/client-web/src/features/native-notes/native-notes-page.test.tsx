@@ -1777,8 +1777,8 @@ describe('NativeNotesPage', () => {
     expect(nativeApi.versions).toHaveBeenCalledWith(noteId, expect.any(AbortSignal))
     expect((screen.getByLabelText('笔记标题') as HTMLInputElement).value).toBe('历史版本笔记')
     expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toContain('保留原文')
-    expect(screen.getByText('当前载入版本 ID')).toBeTruthy()
-    expect(screen.getByText(historyVersionId)).toBeTruthy()
+    const loadedVersionLabel = screen.getByText('当前载入版本 ID')
+    expect(loadedVersionLabel.nextElementSibling?.textContent).toBe(historyVersionId)
     expect(nativeApi.version).toHaveBeenCalledWith(historyVersionId, expect.any(AbortSignal))
     await waitFor(() => {
       const params = new URLSearchParams(testRouter.state.location.search)
