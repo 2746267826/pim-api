@@ -825,6 +825,7 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
             var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, "k01-create-race-owner");
             using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
             var builtinId = Pim.Module.Files.Providers.Local.LocalFileProvider.IdFor(owner.UserId);
+            var key = Pim.Infrastructure.Auth.UserSessionLock.KeyFor(owner.UserId);
 
             var cloudId = Guid.NewGuid();
             using (var scope = factory.Services.CreateScope())
@@ -846,6 +847,7 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
 
             healGate.Arm(FreezeMode.DisconnectExistingBuiltin);
             var disconnectTask = Task.Run(() => client.DeleteAsync($"/api/v1/files/providers/{cloudId}"));
+            Task? ensureTask = null;
             try
             {
                 var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
@@ -856,7 +858,7 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
                 // 断开已停在 existingBuiltin 空读后的写前窗口；先撤下冻结门，避免
                 // EnsureAsync 自己的同表 SELECT LIMIT 误触同一暂停。
                 healGate.Disarm();
-                var ensureTask = Task.Run(async () =>
+                ensureTask = Task.Run(async () =>
                 {
                     using var scope = factory.Services.CreateScope();
                     var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
@@ -864,9 +866,24 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
                 });
 
                 var ensureDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
-                while (!ensureTask.IsCompleted && DateTimeOffset.UtcNow < ensureDeadline)
-                    await Task.Delay(50);
-                Assert.True(ensureTask.IsCompleted, "EnsureAsync 未能在断开窗口内抢先创建内置行");
+                var ensureEnteredWindow = false;
+                var ensureBlockedOnLock = false;
+                while (DateTimeOffset.UtcNow < ensureDeadline)
+                {
+                    if (ensureTask.IsCompleted)
+                    {
+                        ensureEnteredWindow = true;
+                        break;
+                    }
+                    if (await TryWaitForBlockedOnKeyAsync(temp.ConnectionString, key, TimeSpan.FromMilliseconds(250)))
+                    {
+                        ensureEnteredWindow = true;
+                        ensureBlockedOnLock = true;
+                        break;
+                    }
+                }
+                Assert.True(ensureEnteredWindow,
+                    $"EnsureAsync 未进入断开窗口（完成={ensureTask.IsCompleted}，同键锁等待={ensureBlockedOnLock}）");
                 if (ensureTask.IsCompleted) await ensureTask;
             }
             finally
@@ -877,6 +894,7 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
 
             var disconnected = await disconnectTask;
             Assert.Equal(HttpStatusCode.OK, disconnected.StatusCode);
+            if (ensureTask is not null) await ensureTask;
             using (var scope = factory.Services.CreateScope())
             {
                 var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
