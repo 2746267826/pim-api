@@ -356,10 +356,12 @@ public sealed class FileProviderAuthorizationService
 
             if (wasDefault)
             {
-                // 默认账号被删掉后补位到下一个已连接云盘（WO-K01 原默认不动的断开例外：
-                // 原默认已不存在，必须有明确落点）；无云盘时由 FindDefault 回退内置存储且不误标云盘。
-                // 补位前在锁内重读：窗口内若已有显式默认（锁序列化下只能是本事务前已提交者），
-                // 不再额外提升，避免与显式选择并存为双默认。
+                // 默认账号被删掉后必须有明确持久化落点（WO-K01 原默认不动的断开例外）：
+                // 先在锁内重读持久化默认——窗口内若已有显式默认（锁序列化下只能是本事务前
+                // 已提交者）则补位让位，不再额外提升，避免双默认；无默认时按既有顺序补位到
+                // 下一个已连接云盘；无其他已连接云盘时补回内置行持久化为默认
+                // （评审 6312714069 Important 1）。不得留零默认提交再靠后续 GET 治愈掩盖，
+                // 不得为此改走只读 FindDefault；补位与删除同锁同事务一并提交。
                 var hasDefault = await _db.Set<FileProviderEntity>()
                     .AnyAsync(row => row.UserId == userId && row.IsDefault, ct);
                 if (!hasDefault)
@@ -373,6 +375,18 @@ public sealed class FileProviderAuthorizationService
                         replacement.IsDefault = true;
                         replacement.UpdatedAt = _clock.GetUtcNow();
                         await _db.SaveChangesAsync(ct);
+                    }
+                    else
+                    {
+                        var builtin = await _db.Set<FileProviderEntity>()
+                            .Where(row => row.UserId == userId && row.Provider == "local" && row.Status == "connected")
+                            .FirstOrDefaultAsync(ct);
+                        if (builtin is not null)
+                        {
+                            builtin.IsDefault = true;
+                            builtin.UpdatedAt = _clock.GetUtcNow();
+                            await _db.SaveChangesAsync(ct);
+                        }
                     }
                 }
             }
