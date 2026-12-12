@@ -2774,6 +2774,7 @@ describe('GlobalSearchPage', () => {
       .mockResolvedValueOnce(secondFailed)
       .mockResolvedValueOnce(secondRecovered)
       .mockResolvedValueOnce(firstRebuilt)
+      .mockResolvedValueOnce(secondRecovered)
       .mockResolvedValueOnce(thirdPage)
 
     vi.useFakeTimers({ shouldAdvanceTime: true })
@@ -2784,14 +2785,21 @@ describe('GlobalSearchPage', () => {
     expect(screen.getByText('任务 20')).toBeTruthy()
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-    // The rebuilt prefix is observed before any timer-driven continuation.
-    expect(await screen.findByText('任务 0')).toBeTruthy()
+    // First complete revision on page 2 reopens a fresh window: page 1 is
+    // refetched (notes identity present again), the partial T20-T39 slice
+    // is gone, and paging resumes from a continuous prefix under R.
+    expect(await screen.findByText('笔记 0')).toBeTruthy()
     expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
-    // The prefix is rebuilt continuously: page 1 identities are present and
-    // the partial T20-T39 slice is replaced by the R page-2 slice.
     expect(screen.getAllByText('笔记 0')).toHaveLength(1)
     expect(screen.queryByText('任务 20')).toBeNull()
-    expect(screen.getByText('已加载 40 / 60 条')).toBeTruthy()
+    expect(screen.queryByText('任务 0')).toBeNull()
+    expect(screen.getByText('已加载 20 / 60 条')).toBeTruthy()
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 2, 1])
+
+    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+    expect(await screen.findByText('任务 0')).toBeTruthy()
+    expect(screen.queryByText('任务 20')).toBeNull()
+    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({ page: 2, resultSetRevision: revision })
 
     await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
     expect(await screen.findByText('任务 39')).toBeTruthy()

@@ -959,19 +959,24 @@ export function GlobalSearchPage() {
       const rebuildFromRevision = !hadCompleteRevision && expectedRevision !== null
       const replacePageSlice = result.resultSetRevision !== null &&
         result.resultSetRevision !== undefined
+      if (rebuildFromRevision && retryPage > 1) {
+        // The first complete revision arrived on a later page, so the
+        // recovered slice alone is not a continuous prefix. Reopen a fresh
+        // window from page 1: resetting the infinite query drops every
+        // cached page and page-param with it, and page 1 refetches under
+        // the new revision instead of stranding the cursor past it.
+        setRetryPages({})
+        setRetryError(null)
+        updateParams({ page: 1 })
+        await queryClient.cancelQueries({ queryKey: retryQueryKey, exact: true })
+        await queryClient.resetQueries({ queryKey: retryQueryKey, exact: true })
+        return
+      }
       const mergedRetryGroups = (rebuildFromRevision || replacePageSlice)
         ? replaceRetryPageGroups(live.page?.groups ?? [], result.groups)
         : mergeRetryPageGroups(live.page?.groups ?? [], result.groups)
       setRetryPages((current) => {
         const next = { ...current }
-        if (rebuildFromRevision && retryPage > 1) {
-          // The cache below is rewritten to a single rebuilt page 1; drop
-          // stale overrides for the discarded prefix so mergePages cannot
-          // resurrect the partial slice.
-          for (const key of Object.keys(next)) {
-            if (key.endsWith(`:${retryPage}`)) delete next[key]
-          }
-        }
         for (const mergedGroup of mergedRetryGroups) {
           next[`${mergedGroup.domain}:${retryPage}`] = {
             group: mergedGroup,
@@ -992,18 +997,12 @@ export function GlobalSearchPage() {
           if (!current) return current
           const pagesWithTotals = current.pages.map((loaded) => {
             if (rebuildFromRevision) {
-              // First complete revision on a later page: the recovered page
-              // alone is not a continuous prefix. Empty placeholder pages
-              // would strand the cursor past page 1, so drop every other
-              // loaded page and reopen from page 1 under the new revision.
+              // First complete revision on page 1: rebuilt page 1 is the
+              // whole continuous prefix; partial later slices are dropped.
               if (loaded.page !== retryPage) return null
               const groups = replaceRetryPageGroups(loaded.groups, result.groups)
               return {
                 ...loaded,
-                // Reopen as a fresh window: the single cached entry becomes
-                // page 1 (its groups still carry the recovered slice), and
-                // the next fetch continues from page 2 under the revision.
-                page: 1,
                 groups,
                 items: groups.flatMap((item) => item.items),
                 totalCount: groups.reduce((sum, item) => sum + item.totalCount, 0),
@@ -1034,15 +1033,9 @@ export function GlobalSearchPage() {
                 ? { resultSetRevision: expectedRevision }
                 : {}),
             })),
-            ...(rebuildFromRevision && retryPage > 1
-              ? { pageParams: [{ page: 1, revision: expectedRevision }] }
-              : {}),
           }
         },
       )
-      if (rebuildFromRevision && retryPage > 1) {
-        updateParams({ page: 1 })
-      }
     } catch (error) {
       if (controller.signal.aborted || generation !== retryGeneration.current) return
       const detail = errorDetails(error)
