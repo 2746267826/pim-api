@@ -338,11 +338,19 @@ interface RefreshResult {
   failureStatus?: number
 }
 
-let refreshInFlight: { key: string; promise: Promise<RefreshResult> } | null = null
+interface RefreshFlight {
+  key: string
+  promise: Promise<RefreshResult>
+  controller: AbortController
+  waiters: number
+}
+
+let refreshInFlight: RefreshFlight | null = null
 let completedRefresh: { sourceKey: string; result: RefreshResult } | null = null
 
 /** 测试辅助：复位共享刷新 Promise */
 export function resetRefreshState(): void {
+  refreshInFlight?.controller.abort()
   refreshInFlight = null
   completedRefresh = null
 }
@@ -456,24 +464,43 @@ async function doRefresh(
   }
 }
 
-function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise
-  if (signal.aborted) return Promise.reject(abortError())
-  return new Promise<T>((resolve, reject) => {
-    const cleanup = () => signal.removeEventListener('abort', onAbort)
-    const onAbort = () => {
+/**
+ * One refresh request may have several 401 callers. Their cancellation is
+ * waiter-local: only when every waiter has aborted may the shared fetch be
+ * aborted. Otherwise a single caller's timeout would fail callers that still
+ * hold a valid request signal.
+ */
+function joinRefreshFlight(flight: RefreshFlight, signal?: AbortSignal): Promise<RefreshResult> {
+  flight.waiters += 1
+  return new Promise<RefreshResult>((resolve, reject) => {
+    let settled = false
+    const cleanup = () => signal?.removeEventListener('abort', onAbort)
+    const finish = (): boolean => {
+      if (settled) return false
+      settled = true
       cleanup()
+      flight.waiters -= 1
+      return true
+    }
+    const onAbort = () => {
+      if (!finish()) return
+      if (flight.waiters === 0) {
+        if (refreshInFlight === flight) refreshInFlight = null
+        flight.controller.abort()
+      }
       reject(abortError())
     }
-    signal.addEventListener('abort', onAbort, { once: true })
-    promise.then(
-      (value) => {
-        cleanup()
-        resolve(value)
+    if (signal?.aborted) {
+      onAbort()
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    flight.promise.then(
+      (result) => {
+        if (finish()) resolve(result)
       },
       (error) => {
-        cleanup()
-        reject(error)
+        if (finish()) reject(error)
       },
     )
   })
@@ -481,7 +508,7 @@ function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T>
 
 function refreshOnce(snapshot: AuthSessionSnapshot, signal?: AbortSignal): Promise<RefreshResult> {
   const key = `${snapshot.revision}\0${snapshot.channel}\0${snapshot.binding}`
-  if (refreshInFlight?.key === key) return raceWithAbort(refreshInFlight.promise, signal)
+  if (refreshInFlight?.key === key) return joinRefreshFlight(refreshInFlight, signal)
   if (completedRefresh?.sourceKey === key
     && completedRefresh.result.status === 'ok'
     && sessionStillCurrent(completedRefresh.result.session)) {
@@ -491,8 +518,9 @@ function refreshOnce(snapshot: AuthSessionSnapshot, signal?: AbortSignal): Promi
     return Promise.resolve({ status: 'session-changed', session: snapshot })
   }
 
-  const promise = doRefresh(snapshot, signal)
-  const flight = { key, promise }
+  const controller = new AbortController()
+  const promise = doRefresh(snapshot, controller.signal)
+  const flight: RefreshFlight = { key, promise, controller, waiters: 0 }
   refreshInFlight = flight
   void promise.then(
     (result) => {
@@ -504,7 +532,7 @@ function refreshOnce(snapshot: AuthSessionSnapshot, signal?: AbortSignal): Promi
     if (refreshInFlight === flight) refreshInFlight = null
   }
   void promise.then(clearFlight, clearFlight)
-  return raceWithAbort(promise, signal)
+  return joinRefreshFlight(flight, signal)
 }
 
 function throwRefreshFailure(result: RefreshResult): never {
