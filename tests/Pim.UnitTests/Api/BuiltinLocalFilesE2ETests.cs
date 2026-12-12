@@ -846,18 +846,22 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
 
             healGate.Arm(FreezeMode.DisconnectExistingBuiltin);
             var disconnectTask = Task.Run(() => client.DeleteAsync($"/api/v1/files/providers/{cloudId}"));
-            var ensureTask = Task.Run(async () =>
-            {
-                using var scope = factory.Services.CreateScope();
-                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-                await Pim.Module.Files.Services.BuiltinLocalAccount.EnsureAsync(db, owner.UserId, CancellationToken.None);
-            });
             try
             {
                 var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
                 while (!healGate.Paused.IsCompleted && DateTimeOffset.UtcNow < deadline)
                     await Task.Delay(50);
                 Assert.True(healGate.Paused.IsCompleted, "断开的无内置行窗口未建立");
+
+                // 断开已停在 existingBuiltin 空读后的写前窗口；先撤下冻结门，避免
+                // EnsureAsync 自己的同表 SELECT LIMIT 误触同一暂停。
+                healGate.Disarm();
+                var ensureTask = Task.Run(async () =>
+                {
+                    using var scope = factory.Services.CreateScope();
+                    var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                    await Pim.Module.Files.Services.BuiltinLocalAccount.EnsureAsync(db, owner.UserId, CancellationToken.None);
+                });
 
                 var ensureDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
                 while (!ensureTask.IsCompleted && DateTimeOffset.UtcNow < ensureDeadline)
@@ -1277,15 +1281,18 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
 
             private static bool IsDisconnectExistingBuiltinQuery(DbCommand command)
             {
-                // 断开新建分支查询已连接 local 行：SELECT ... WHERE user_id AND provider
-                // AND status ... LIMIT 2，随后 SingleOrDefault 只保留 Id 匹配的行。
-                // 与补位选取一样排除 EXISTS；通过列组合避免误命中普通 limit 列表。
+                // 断开新建分支查询已连接 local 行：SELECT ... WHERE user_id AND provider='local'
+                // AND status='connected' ... LIMIT 2，随后 SingleOrDefault 只保留 Id 匹配的行。
+                // 必须要求参数中确有 local，否则 EnsureAsync 的缺失行读取（也带 LIMIT 2）
+                // 会在断开尚未停稳前抢走唯一暂停窗口。
                 var sql = command.CommandText;
                 return sql.Contains("file_providers", StringComparison.OrdinalIgnoreCase)
                     && sql.Contains("user_id", StringComparison.OrdinalIgnoreCase)
                     && sql.Contains("provider", StringComparison.OrdinalIgnoreCase)
                     && sql.Contains("status", StringComparison.OrdinalIgnoreCase)
                     && sql.Contains("LIMIT", StringComparison.OrdinalIgnoreCase)
+                    && command.Parameters.Cast<DbParameter>()
+                        .Any(parameter => string.Equals(parameter.Value as string, "local", StringComparison.Ordinal))
                     && !sql.Contains("EXISTS", StringComparison.OrdinalIgnoreCase);
             }
         }
