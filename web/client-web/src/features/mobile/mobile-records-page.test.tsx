@@ -123,8 +123,19 @@ function overviewData(overrides: Record<string, unknown> = {}) {
   }
 }
 
+const CHART_TITLES: Record<string, string> = {
+  'category-share': '分类占比',
+  'top-apps': 'Top App',
+  'daily-total': '每日趋势',
+  'hour-distribution': '小时分布',
+  'category-trend': '分类趋势',
+  'switch-trend': '切换趋势',
+  comparison: '周期对比',
+  'goal-marker': '目标进度',
+}
+
 function chart(key: string, chartType: string, points: unknown[] = []) {
-  return { key, title: key, chartType, unit: 'seconds', points }
+  return { key, title: CHART_TITLES[key] ?? key, chartType, unit: 'seconds', points }
 }
 
 function block(overrides: Record<string, unknown> = {}) {
