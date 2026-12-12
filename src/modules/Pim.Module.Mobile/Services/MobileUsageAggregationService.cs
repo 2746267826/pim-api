@@ -844,17 +844,16 @@ public sealed class MobileUsageAggregationService
 
     // Important 4（R44 裁定）：全部设备累计以设备真实上报秒数汇总，跨设备不按墙上时钟去重；
     // 禁止用设备数乘窗口长度兜底。单设备内事件仍按区间并集，fallback 汇总按上报的
-    // TotalTimeVisibleMs 折算秒数；单设备结果不得超过该设备窗口并集，全部设备结果不得超过
-    // 请求窗裁剪后的实际窗口并集，满足 单设备最大 ≤ 总时长 ≤ 窗口并集。
+    // TotalTimeVisibleMs 折算秒数；单设备结果不得超过该设备窗口并集，全部设备结果为各设备
+    // 累计之和，并以请求窗裁剪后的逐设备实际窗口并集之和为上限，满足
+    // 单设备最大 ≤ 总时长 ≤ 逐设备窗口并集之和。
     private static long ComputeUnionSeconds(IReadOnlyList<UsageRow> rows)
     {
         if (rows.Count == 0) return 0;
-        var windowUnionSeconds = UnionSeconds(rows.Select(row => (row.StartUtc, row.EndUtc)));
-        var deviceTotals = rows
+        return rows
             .GroupBy(row => row.DeviceId, StringComparer.Ordinal)
             .Select(group => ComputeDeviceCumulativeSeconds(group.ToList()))
-            .ToList();
-        return Math.Min(windowUnionSeconds, deviceTotals.Sum());
+            .Sum();
     }
 
     private static long ComputeDeviceCumulativeSeconds(IReadOnlyList<UsageRow> deviceRows)
