@@ -102,6 +102,10 @@ function formatCall(call: RequestCall) {
     `login=${call.loginAccount} status=${call.status}`
 }
 
+function requestSequence(calls: RequestCall[]) {
+  return calls.length === 0 ? '<no requests>' : calls.map(formatCall).join('\n')
+}
+
 class L09Fixture {
   readonly accounts: Record<AccountId, Account> = {
     alpha: {
@@ -564,7 +568,7 @@ describe('L09 Web 会话与账号隔离', () => {
         loginVisible: Boolean(loginHeading()),
         calls: fixture.calls.map(formatCall),
       }
-      expect(snapshot).toMatchObject({
+      expect(snapshot, requestSequence(fixture.calls)).toMatchObject({
         outcome: 'retryable',
         accessRetained: true,
         refreshRetained: true,
@@ -599,7 +603,7 @@ describe('L09 Web 会话与账号隔离', () => {
         loginVisible: Boolean(loginHeading()),
         calls: fixture.calls.map(formatCall),
       }
-      expect(snapshot).toMatchObject({
+      expect(snapshot, requestSequence(fixture.calls)).toMatchObject({
         outcome: 'retryable',
         accessRetained: true,
         refreshRetained: true,
@@ -646,7 +650,7 @@ describe('L09 Web 会话与账号隔离', () => {
         outcome,
         meAborted: meSignal?.aborted ?? null,
         refreshAborted: refreshSignal?.aborted ?? null,
-      }).toMatchObject({
+      }, requestSequence(fixture.calls)).toMatchObject({
         sameSignal: true,
         refreshSignalPresent: true,
         outcome: 'rejected:AbortError',
@@ -685,7 +689,7 @@ describe('L09 Web 会话与账号隔离', () => {
       expect({
         earlyMeCount: early.length,
         calls: fixture.calls.slice(marker).map(formatCall),
-      }).toMatchObject({ earlyMeCount: 0 })
+      }, requestSequence(fixture.calls.slice(marker))).toMatchObject({ earlyMeCount: 0 })
 
       await act(async () => {
         writeRefresh()

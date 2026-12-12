@@ -242,6 +242,12 @@ function issue(serverLabel: ServerLabel, accountId: AccountId) {
   return harness.issue(serverLabel, accountId)
 }
 
+function requestSummary(request: RequestRecord) {
+  return `${request.method} ${request.server}${request.path} ` +
+    `access=${request.accessServer}/${request.accessAccount} ` +
+    `refresh=${request.refreshServer}/${request.refreshAccount} status=${request.status}`
+}
+
 function assertNoCrossServerTokens(serverLabel: ServerLabel) {
   const failures = requests(serverLabel).flatMap((request) => {
     const problems: string[] = []
@@ -412,8 +418,9 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
         localStorage.setItem(data.accessKey, data.access)
       }, { accessKey, access: second.accessToken })
       await new Promise((resolve) => setTimeout(resolve, 150))
-      expect(requests('A').filter((request) =>
-        request.path === '/api/v1/auth/me' && request.accessAccount === 'beta')).toHaveLength(0)
+      const early = requests('A').filter((request) =>
+        request.path === '/api/v1/auth/me' && request.accessAccount === 'beta')
+      expect(early.map(requestSummary), early.map(requestSummary).join('\n')).toEqual([])
       await peer.evaluate((data) => {
         localStorage.setItem(data.refreshKey, data.refresh)
       }, { refreshKey, refresh: second.refreshToken })
