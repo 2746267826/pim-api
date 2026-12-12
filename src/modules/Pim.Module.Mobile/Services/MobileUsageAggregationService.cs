@@ -409,8 +409,11 @@ public sealed class MobileUsageAggregationService
 
             var nextLocalBucket = NextLocalBucket(localBucket, bucketSize, granularity);
             var bucketEndUtc = LocalBucketUtc(nextLocalBucket, timeZoneInfo);
-            // DST safety: ensure bucket maps to a unique local date via DateOnly.FromDateTime
-            var localBucketDate = DateOnly.FromDateTime(localBucket).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            // DST safety: ensure bucket maps to a unique business date via DateOnly.FromDateTime.
+            // Important 5 recheck: LocalDate is the business-day label, not the natural calendar
+            // date. Day buckets start at 04:00 (label = that day); hour buckets in 00:00-03:59
+            // belong to the previous business day. LocalHour stays the actual wall-clock hour.
+            var localBucketDate = DateOnly.FromDateTime(BusinessDayOfLocal(localBucket)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             var bucketKey = $"{localBucketDate}:{localBucket:HH:mm}";
             if (!seenBuckets.Add(bucketKey) && granularity == "day")
             {
@@ -489,6 +492,10 @@ public sealed class MobileUsageAggregationService
         var minute = bucketMinutes >= 60 ? 0 : (local.Minute / bucketMinutes) * bucketMinutes;
         return new DateTime(local.Year, local.Month, local.Day, local.Hour, minute, 0);
     }
+
+    // Business day (04:00 cut) of a local wall-clock bucket start; mirrors BusinessDayOf(DateTimeOffset).
+    private static DateTime BusinessDayOfLocal(DateTime localBucket)
+        => localBucket.Hour < 4 ? localBucket.Date.AddDays(-1) : localBucket.Date;
 
     private static DateTime NextLocalBucket(DateTime localBucket, TimeSpan bucketSize, string granularity)
         => granularity == "day" ? localBucket.AddDays(1) : localBucket.Add(bucketSize);
@@ -577,7 +584,7 @@ public sealed class MobileUsageAggregationService
                 row.LifeCategory,
                 row.BucketStartUtc,
                 row.BucketEndUtc,
-                MobileAnalyticsBucketLocal.LocalDate(row.BucketStartUtc, timeZoneInfo),
+                MobileAnalyticsQueryService.BusinessDayString(row.BucketStartUtc, timeZoneInfo),
                 MobileAnalyticsBucketLocal.LocalHour(row.BucketStartUtc, timeZoneInfo, context.Granularity),
                 row.ForegroundSeconds,
                 row.Source,

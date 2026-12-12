@@ -409,7 +409,7 @@ describe('MobileRecordsPage P02 筛选', () => {
     })
 
     fireEvent.click(await screen.findByText('系统界面'))
-    expect(await screen.findByText('系统界面')).toBeTruthy()
+    expect((await screen.findAllByText('系统界面')).length).toBeGreaterThanOrEqual(2)
     await waitFor(() => expect(apiMocks.blockSessions).toHaveBeenCalled())
     const [, drillParams] = apiMocks.blockSessions.mock.calls.at(-1) as [string, Record<string, unknown>]
     expect(drillParams.packageName).toBe('com.android.systemui')
@@ -417,7 +417,7 @@ describe('MobileRecordsPage P02 筛选', () => {
     expect(drillParams.timezone).toBe('Asia/Shanghai')
     expect(drillParams.rangeStartUtc).toBeTruthy()
     // 有数据会话回读：原会话 ID 对应行可见，不是成功空响应冒充
-    expect(await screen.findByText('系统界面')).toBeTruthy()
+    expect((await screen.findAllByText('系统界面')).length).toBeGreaterThanOrEqual(2)
     expect(screen.queryByText('无会话明细')).toBeNull()
   })
 
@@ -521,13 +521,13 @@ describe('MobileRecordsPage P02 筛选', () => {
 
     renderPage()
     await settle()
-    expect(screen.getByText(/30 分钟/)).toBeTruthy()
+    expect(screen.getAllByText(/30 分钟/).length).toBeGreaterThan(0)
     expect(screen.getByText(/全部设备累计/)).toBeTruthy()
 
     fireEvent.change(screen.getByLabelText('设备筛选'), { target: { value: 'phone-main' } })
     // 新键未返回：范围标识不得已显示新设备且数值仍为旧值；旧数值不应挂在新范围下
     await waitFor(() => expect(screen.getByLabelText('当前筛选范围').textContent).toContain('范围切换中'))
-    expect(screen.queryByText(/30 分钟/)).toBeNull()
+    expect(screen.queryAllByText(/30 分钟/)).toHaveLength(0)
     expect(screen.queryByText('备用应用')).toBeNull()
 
     mainBlocks.resolve({
@@ -537,7 +537,7 @@ describe('MobileRecordsPage P02 筛选', () => {
       nextCursor: null,
     })
     await waitFor(() => expect(screen.getByLabelText('当前筛选范围').textContent).toContain('主力手机'))
-    expect(screen.getByText(/10 分钟/)).toBeTruthy()
+    expect(screen.getAllByText(/10 分钟/).length).toBeGreaterThan(0)
   })
 
   it('Important3：切换后首次失败占位消失显错，重试点同范围恢复', async () => {
@@ -557,10 +557,10 @@ describe('MobileRecordsPage P02 筛选', () => {
 
     expect(await screen.findByText(/主力手机概览超时/)).toBeTruthy()
     // 失败态不应继续借用全部设备的 30 分钟冒充主力手机
-    expect(screen.queryByText(/30 分钟/)).toBeNull()
+    expect(screen.queryAllByText(/30 分钟/)).toHaveLength(0)
 
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
-    await waitFor(() => expect(screen.getByText(/10 分钟/)).toBeTruthy())
+    await waitFor(() => expect(screen.getAllByText(/10 分钟/).length).toBeGreaterThan(0))
     expect(screen.getByLabelText('当前筛选范围').textContent).toContain('主力手机')
   })
 
@@ -574,12 +574,12 @@ describe('MobileRecordsPage P02 筛选', () => {
 
     renderPage()
     await settle()
-    expect(screen.getByText(/30 分钟/)).toBeTruthy()
+    expect(screen.getAllByText(/30 分钟/).length).toBeGreaterThan(0)
 
     // 强制刷新触发同范围 refetch：旧成功值保留，错误只在概览区提示
     fireEvent.click(screen.getByText(/强制刷新/))
     expect(await screen.findByText(/刷新超时/)).toBeTruthy()
-    expect(screen.getByText(/30 分钟/)).toBeTruthy()
+    expect(screen.getAllByText(/30 分钟/).length).toBeGreaterThan(0)
     expect(screen.getByLabelText('当前筛选范围').textContent).toContain('全部设备累计')
   })
 })

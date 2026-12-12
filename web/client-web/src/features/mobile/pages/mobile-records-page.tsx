@@ -470,6 +470,11 @@ function UsageView({
               ? '只有应用累计时长，没有可确认的具体使用时段，因此不绘制小时热力图。'
               : '尚未确认该范围是否有可确认的使用时段，因此暂不绘制小时热力图。'}
           </p>
+          {heatmap.isError ? (
+            <div className="mt-3">
+              <SectionError title="使用热力图" error={heatmap.error} onRetry={() => void heatmap.refetch()} />
+            </div>
+          ) : null}
         </Card>
       )}
 

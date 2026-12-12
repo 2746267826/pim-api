@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using Pim.Module.Mobile.DTOs;
 using Pim.Module.Mobile.Entities;
 using Pim.Module.Mobile.Services;
@@ -229,6 +229,15 @@ public sealed class MobileUsageQueryServiceTests
 
         var categoryTrend = Assert.Single(charts, c => c.Key == "category-trend");
         Assert.All(categoryTrend.Points, p => Assert.Equal("2026-12-11", p.LocalDate));
+
+        // 热力图小时桶 LocalDate 同为业务日标签：上海 12-12 01:00 桶归业务日 2026-12-11，
+        // LocalHour 仍为实际墙上小时 1，不得标成自然日 2026-12-12 让跨午夜小时在业务日内脱钩。
+        var heatmap = await service.GetHeatmapAsync(query, CancellationToken.None);
+        Assert.All(heatmap, b => Assert.Equal("2026-12-11", b.LocalDate));
+        Assert.All(heatmap, b => Assert.Equal(1, b.LocalHour));
+        Assert.Equal(3600, heatmap.Sum(b => b.ForegroundSeconds));
+        // 概览“最高使用日”同样按业务日桶给出，不得再报自然日次日
+        Assert.Equal("2026-12-11", overview.HighestUseLocalDate);
 
         // 窗口上限：次日业务日凌晨事件不得被本窗口日桶吞入（另查时应归下一业务日）
         var nextDay = await service.GetOverviewAsync(query with {
