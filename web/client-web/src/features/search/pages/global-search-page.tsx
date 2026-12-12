@@ -714,7 +714,10 @@ export function GlobalSearchPage() {
     // new search term in the same mount): release the reopen lock it owned
     // so a later window can reopen again. Keyed by generation, so a late
     // cleanup from the superseded reopen cannot clear a newer window's lock.
-    if (reopeningGenerationRef.current === retryGeneration.current) {
+    // The increment above already advanced past the owning generation, so
+    // release any lock recorded before it (null means no reopen is active).
+    if (reopeningGenerationRef.current !== null &&
+        reopeningGenerationRef.current < retryGeneration.current) {
       reopeningGenerationRef.current = null
     }
     return () => {
