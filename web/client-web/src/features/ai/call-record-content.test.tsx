@@ -240,7 +240,10 @@ it('跨账号未知错误码在正式详情页不出现，已知公开码仍显�
   expect(unknownDialog.textContent).not.toContain('错误代码')
   expect(within(unknownDialog).getByText('仅显示排障信息')).toBeTruthy()
   expect(unknownDialog.querySelector('textarea, img, audio')).toBeNull()
-  await userEvent.click(within(unknownDialog).getByRole('button', { name: '关闭' }))
+  // The dialog has two controls named 关闭 (footer text button and the
+  // corner icon button); click the footer one (last in DOM order).
+  const closeButtons = within(unknownDialog).getAllByRole('button', { name: '关闭' })
+  await userEvent.click(closeButtons[closeButtons.length - 1]!)
 
   await userEvent.click((await screen.findAllByRole('button', { name: /合成模型/ }))[1]!)
   const knownDialog = await screen.findByRole('dialog')
