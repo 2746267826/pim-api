@@ -74,7 +74,8 @@ function page(showVersionDetails = false) {
 
 beforeEach(() => {
   cleanup()
-  vi.clearAllMocks()
+  api.status.mockReset()
+  api.start.mockReset()
   api.status.mockResolvedValue(processing)
 })
 

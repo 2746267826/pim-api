@@ -7,16 +7,30 @@ export type StartNoteProcessing = components['schemas']['StartNoteProcessingRequ
 export type NoteProcessingPreferences = components['schemas']['NoteProcessingPreferencesDto']
 export type SaveNoteProcessingPreferences = components['schemas']['SaveNoteProcessingPreferencesRequest']
 
+const identityMismatch = '处理状态与所选笔记版本不一致，请刷新核对'
+const sameId = (left: string, right: string) =>
+  left.trim().toLowerCase() === right.trim().toLowerCase()
+const bindStatus = (status: NoteProcessingStatus, noteId: string, versionId: string) => {
+  if (!sameId(status.noteId, noteId) || !sameId(status.versionId, versionId)) {
+    throw new Error(identityMismatch)
+  }
+  return status
+}
+
 export const noteProcessingApi = {
   preferences: (signal?: AbortSignal) =>
     apiGet<NoteProcessingPreferences>('/api/v1/native-notes/processing/preferences', { signal }),
   savePreferences: (body: SaveNoteProcessingPreferences) =>
     apiPut<NoteProcessingPreferences>('/api/v1/native-notes/processing/preferences', body),
-  status: (noteId: string, versionId: string, signal?: AbortSignal) =>
-    apiGet<NoteProcessingStatus>(
+  status: async (noteId: string, versionId: string, signal?: AbortSignal) =>
+    bindStatus(await apiGet<NoteProcessingStatus>(
       `/api/v1/native-notes/processing?noteId=${encodeURIComponent(noteId)}&versionId=${encodeURIComponent(versionId)}`,
       { signal },
+    ), noteId, versionId),
+  start: async (body: StartNoteProcessing) =>
+    bindStatus(
+      await apiPost<NoteProcessingStatus>('/api/v1/native-notes/processing/start', body),
+      body.noteId,
+      body.versionId,
     ),
-  start: (body: StartNoteProcessing) =>
-    apiPost<NoteProcessingStatus>('/api/v1/native-notes/processing/start', body),
 }
