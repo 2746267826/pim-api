@@ -140,6 +140,7 @@ jobs:
               # 所有 flag 全不亮 → build-api 整条跳过 → CI 全绿但契约从未被校验。
               - 'contract/**'
               - 'scripts/ci/**'
+              - 'scripts/dev/dispatch/**'
               - '.github/workflows/build-api.yml'
               - '.github/workflows/ci.yml'
               - '.github/actions/**'
