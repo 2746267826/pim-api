@@ -208,6 +208,7 @@ class L09Fixture {
         return json(503, { code: 50300, message: 'temporary unavailable' })
       }
       if (behavior === 'network') {
+        this.record({ server: url.origin, method, path: url.pathname, account, refreshAccount, status: 0 })
         throw new TypeError('synthetic network failure')
       }
       if (behavior === 'hold') {
@@ -255,6 +256,14 @@ class L09Fixture {
         return json(503, { code: 50300, message: 'temporary unavailable' })
       }
       if (behavior === 'network') {
+        this.record({
+          server: url.origin,
+          method,
+          path: url.pathname,
+          account: refreshAccountId,
+          refreshAccount,
+          status: 0,
+        })
         throw new TypeError('synthetic network failure')
       }
       const pair = this.issue(refreshAccountId)

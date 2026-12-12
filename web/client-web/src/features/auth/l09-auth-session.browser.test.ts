@@ -275,12 +275,15 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
     resetRequests()
     if (!harness) throw new Error('fixture is not ready')
     const pair = await seedPair('alpha')
-    harness.serverA.setMeBehavior('alpha', ['network'])
+    harness.serverA.setMeBehavior('alpha', Array.from({ length: 8 }, () => 'network'))
     const context = await newContext({ base: harness.serverA.origin, pair })
     const page = await context.newPage()
     try {
       await page.goto('/settings')
       await page.getByText('会话恢复失败', { exact: true }).waitFor({ timeout: 20_000 })
+      expect(requests('A').some((request) =>
+        request.path === '/api/v1/auth/me' && request.status === 0)).toBe(true)
+      harness.serverA.setMeBehavior('alpha', [])
       expect(await page.evaluate(() => Boolean(localStorage.getItem('pim.accessToken')))).toBe(true)
       await page.getByRole('button', { name: '重试', exact: true }).click()
       await waitForIdentity(page, harness.account('A', 'alpha').displayName)
