@@ -2,12 +2,12 @@
 /*
  * P02 手机记录正式页返修验收（真实 MobileRecordsPage + 真实 queries hooks）：
  * 只替换 mobileApi 网络边界，用 deferred Promise 驱动真实查询状态机，
- * 断言筛选传参、下钻继承筛选、按可见事件判纯汇总、切换范围不借用旧数据，
- * 图表 series 输入与逐层局部重试。ECharts canvas 在 jsdom 不可用，图表
- * option 的真实值由 mock 捕获断言，画布渲染归浏览器 QA。
+ * 断言筛选传参、下钻继承筛选、按**全范围事件证据**判纯汇总、切换范围不借用旧数据，
+ * 翻页只影响时段明细、图表 series 输入与逐层局部重试。ECharts canvas 在 jsdom
+ * 不可用，图表 option 的真实值由 mock 捕获断言，画布渲染归浏览器 QA。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 
@@ -136,6 +136,47 @@ function defaultCharts(): ChartFixture[] {
   ]
 }
 
+type TimelinePage = {
+  items: unknown[]
+  hasMore: boolean
+  totalCount: number
+  nextCursor: string | null
+}
+
+function pageOf(all: unknown[], page: number, pageSize = 20): TimelinePage {
+  const start = (page - 1) * pageSize
+  return {
+    items: all.slice(start, start + pageSize),
+    hasMore: start + pageSize < all.length,
+    totalCount: all.length,
+    nextCursor: null,
+  }
+}
+
+function blockHasEvents(raw: unknown): boolean {
+  const mix = ((raw ?? {}) as { sourceMix?: Record<string, number> | null }).sourceMix ?? {}
+  return (mix.events ?? 0) > 0
+}
+
+/**
+ * 模拟真实 timeline-blocks 的两种查询：
+ * - source=events 只返回事件块，但 totalCount 覆盖**整个筛选范围**（不是当前页）；
+ * - 普通查询按 page/pageSize 分页，供时段明细使用。
+ */
+function mockTimelinePages(all: unknown[], eventBlocks = all.filter(blockHasEvents)) {
+  apiMocks.blocks.mockImplementation(async (p: Record<string, unknown>) => {
+    if (p.source === 'events') {
+      return {
+        items: eventBlocks.slice(0, Number(p.pageSize ?? 1)),
+        hasMore: eventBlocks.length > 1,
+        totalCount: eventBlocks.length,
+        nextCursor: null,
+      }
+    }
+    return pageOf(all, Number(p.page ?? 1), Number(p.pageSize ?? 20))
+  })
+}
+
 function deferred<T>() {
   let resolve!: (v: T) => void
   let reject!: (e: unknown) => void
@@ -180,7 +221,9 @@ beforeEach(() => {
   apiMocks.overview.mockResolvedValue(overviewData())
   apiMocks.heatmap.mockResolvedValue([])
   apiMocks.charts.mockResolvedValue(defaultCharts())
-  apiMocks.blocks.mockResolvedValue({ items: [], hasMore: false, totalCount: 0, nextCursor: null })
+  apiMocks.blocks.mockImplementation(async (p: Record<string, unknown>) => ({
+    ...pageOf([], Number(p.page ?? 1), Number(p.pageSize ?? 20)),
+  }))
   apiMocks.devicesManage.mockResolvedValue(DEVICES)
   apiMocks.blockSessions.mockResolvedValue([])
   apiMocks.sessionEvents.mockResolvedValue([])
@@ -275,12 +318,7 @@ describe('MobileRecordsPage P02 筛选', () => {
       chart('category-trend', 'category-trend'),
       chart('switch-trend', 'switch-trend', [{ key: '2026-12-12', label: '2026-12-12', value: 2, localDate: '2026-12-12' }]),
     ])
-    apiMocks.blocks.mockResolvedValue({
-      items: [block({ sourceMix: { fallback: 1800 } })],
-      hasMore: false,
-      totalCount: 1,
-      nextCursor: null,
-    })
+    mockTimelinePages([block({ sourceMix: { fallback: 1800 } })], [])
 
     renderPage()
     await settle()
@@ -321,12 +359,7 @@ describe('MobileRecordsPage P02 筛选', () => {
 
   it('Important2：概览失败时不默认有事件，时段图先隐藏且概览区保留原因', async () => {
     apiMocks.overview.mockRejectedValue(new Error('概览服务不可用'))
-    apiMocks.blocks.mockResolvedValue({
-      items: [block({ sourceMix: { fallback: 1800 } })],
-      hasMore: false,
-      totalCount: 1,
-      nextCursor: null,
-    })
+    mockTimelinePages([block({ sourceMix: { fallback: 1800 } })], [])
     apiMocks.charts.mockResolvedValue([
       chart('top-apps', 'top-apps', [{ key: 'com.tencent.mm', label: '微信', value: 3600, packageName: 'com.tencent.mm' }]),
       chart('hour-distribution', 'hour-distribution', [{ key: '20', label: '20:00', value: 3600, localHour: 20 }]),
@@ -338,37 +371,218 @@ describe('MobileRecordsPage P02 筛选', () => {
     expect(screen.getByText('Top App')).toBeTruthy()
   })
 
-  it('Minor1：四区块失败时逐区保留原因并各自重试，已成功区块保留', async () => {
-    const chartsFirst = deferred<unknown>()
-    const heatmapFirst = deferred<unknown>()
-    const blocksFirst = deferred<unknown>()
-    apiMocks.charts.mockReturnValueOnce(chartsFirst.promise)
-    apiMocks.heatmap.mockReturnValueOnce(heatmapFirst.promise)
-    apiMocks.blocks.mockReturnValueOnce(blocksFirst.promise)
+  it('Important1：全范围事件证据判定来源，第一页纯汇总不隐藏图表且翻页前后稳定，切换筛选重新判定', async () => {
+    const summaryBlocks = Array.from({ length: 20 }, (_, i) => block({
+      id: `summary-${i}`,
+      localStart: '2026-12-12 20:00',
+      localEnd: '2026-12-12 20:30',
+      foregroundSeconds: 1800,
+      sourceMix: { fallback: 1800 },
+      qualityFlags: ['fallback-only'],
+      topApps: [{ packageName: 'com.summary.app', displayName: '汇总应用', foregroundSeconds: 1800 }],
+    }))
+    const eventBlock = block({
+      id: 'event-older',
+      localStart: '2026-12-06 04:00',
+      localEnd: '2026-12-06 04:30',
+      foregroundSeconds: 1200,
+      sourceMix: { events: 1200 },
+      topApps: [{ packageName: 'com.event.app', displayName: '早期事件应用', foregroundSeconds: 1200 }],
+    })
+    const allBlocks = [...summaryBlocks, eventBlock]
+    const page2 = deferred<TimelinePage>()
+
+    apiMocks.overview.mockResolvedValue(overviewData({
+      totalForegroundSeconds: 7200,
+      dailyAverageSeconds: 1028,
+    }))
+    apiMocks.heatmap.mockResolvedValue([{
+      bucketStartUtc: '2026-12-05T20:00:00.000Z',
+      bucketEndUtc: '2026-12-05T21:00:00.000Z',
+      localDate: '2026-12-06',
+      localHour: 4,
+      lifeCategory: '聊天',
+      foregroundSeconds: 600,
+      qualityFlags: [],
+    }])
+    apiMocks.charts.mockResolvedValue([
+      chart('top-apps', 'top-apps', [{ key: 'com.event.app', label: '早期事件应用', value: 3600, packageName: 'com.event.app' }]),
+      chart('hour-distribution', 'hour-distribution', [{ key: '4', label: '04:00', value: 1200, localHour: 4 }]),
+    ])
+    apiMocks.blocks.mockImplementation(async (p: Record<string, unknown>) => {
+      const summaryFilter = p.packageName === 'com.summary.app'
+      const visibleBlocks = summaryFilter ? summaryBlocks : allBlocks
+      const eventBlocks = summaryFilter ? [] : [eventBlock]
+      if (p.source === 'events') {
+        return {
+          items: eventBlocks.slice(0, 1),
+          hasMore: eventBlocks.length > 1,
+          totalCount: eventBlocks.length,
+          nextCursor: null,
+        }
+      }
+      const pageNo = Number(p.page ?? 1)
+      if (!summaryFilter && pageNo === 2) return page2.promise
+      return pageOf(visibleBlocks, pageNo, Number(p.pageSize ?? 20))
+    })
+
+    type CapturedOption = {
+      xAxis?: { data?: unknown[] }
+      yAxis?: { data?: unknown[] }
+      series?: { data?: unknown[] }[]
+    }
+    const chartOption = (predicate: (option: CapturedOption) => boolean) =>
+      (chartOptions as CapturedOption[]).find(predicate)
+    const hourOption = () => chartOption((option) => option.xAxis?.data?.[0] === '04:00')
+    const topAppsOption = () => chartOption((option) => option.yAxis?.data?.includes('早期事件应用') === true)
+    const eventProbeCalls = () => apiMocks.blocks.mock.calls
+      .filter(([p]) => (p as Record<string, unknown>).source === 'events')
 
     renderPage()
-    await screen.findByText('使用总时长')
-    chartsFirst.reject(new Error('连接服务器超时'))
-    heatmapFirst.reject(new Error('热力图服务不可用'))
-    blocksFirst.reject(new Error('时间线服务不可用'))
+    await settle()
+    expect(await screen.findByText('小时分布')).toBeTruthy()
+    expect(screen.queryByText(/该范围只有应用累计时长/)).toBeNull()
+    expect(screen.getByText('使用热力图')).toBeTruthy()
+    expect((await screen.findAllByText('汇总应用')).length).toBeGreaterThan(0)
+    expect(screen.queryByText('早期事件应用')).toBeNull()
+    expect(screen.getAllByText(/2 小时/).length).toBeGreaterThan(0)
+    expect(await screen.findByLabelText(/2026-12-06 周日 · 10分钟/)).toBeTruthy()
+    await waitFor(() => expect(hourOption()?.series?.[0]?.data).toEqual([20]))
+    expect(topAppsOption()?.series?.[0]?.data).toEqual([60])
 
-    expect(await screen.findByText(/连接服务器超时/)).toBeTruthy()
-    expect(screen.getByText(/热力图服务不可用/)).toBeTruthy()
-    expect(screen.getByText(/时间线服务不可用/)).toBeTruthy()
-    expect(screen.getByText('使用总时长')).toBeTruthy()
+    const overviewCalls = apiMocks.overview.mock.calls.length
+    const heatmapCalls = apiMocks.heatmap.mock.calls.length
+    const chartsCalls = apiMocks.charts.mock.calls.length
+    const probesBeforePaging = eventProbeCalls().length
 
-    const chartsBefore = apiMocks.charts.mock.calls.length
-    const heatmapBefore = apiMocks.heatmap.mock.calls.length
-    const blocksBefore = apiMocks.blocks.mock.calls.length
-    // 逐个点区块重试：每次应只触发对应查询再次调用
-    for (const btn of screen.getAllByRole('button', { name: '重试' })) {
-      fireEvent.click(btn)
-    }
-    await waitFor(() => {
-      expect(apiMocks.charts.mock.calls.length).toBeGreaterThan(chartsBefore)
-      expect(apiMocks.heatmap.mock.calls.length).toBeGreaterThan(heatmapBefore)
-      expect(apiMocks.blocks.mock.calls.length).toBeGreaterThan(blocksBefore)
+    fireEvent.click(screen.getByRole('button', { name: '下一页' }))
+    await waitFor(() => expect(apiMocks.blocks.mock.calls.some(
+      ([p]) => (p as Record<string, unknown>).source !== 'events'
+        && Number((p as Record<string, unknown>).page) === 2,
+    )).toBe(true))
+
+    // 第二页尚未返回时（placeholder 阶段）：范围级概览/图表/热力必须保持，
+    // 不能被时间线分页占位清空；分页只影响时段明细。
+    expect(screen.getAllByText(/2 小时/).length).toBeGreaterThan(0)
+    expect(screen.getByText('小时分布')).toBeTruthy()
+    expect(screen.getByText('使用热力图')).toBeTruthy()
+    expect(screen.getByLabelText(/2026-12-06 周日 · 10分钟/)).toBeTruthy()
+    expect(hourOption()?.series?.[0]?.data).toEqual([20])
+    expect(apiMocks.overview.mock.calls.length).toBe(overviewCalls)
+    expect(apiMocks.heatmap.mock.calls.length).toBe(heatmapCalls)
+    expect(apiMocks.charts.mock.calls.length).toBe(chartsCalls)
+    expect(eventProbeCalls().length).toBe(probesBeforePaging)
+    expect(eventProbeCalls().every(([p]) => Number((p as Record<string, unknown>).page) === 1)).toBe(true)
+
+    page2.resolve(pageOf(allBlocks, 2, 20))
+    expect(await screen.findByText('早期事件应用')).toBeTruthy()
+    expect(screen.getAllByText(/2 小时/).length).toBeGreaterThan(0)
+    expect(screen.getByText('小时分布')).toBeTruthy()
+    expect(screen.getByText('使用热力图')).toBeTruthy()
+    expect(screen.getByLabelText(/2026-12-06 周日 · 10分钟/)).toBeTruthy()
+    expect(hourOption()?.series?.[0]?.data).toEqual([20])
+    expect(topAppsOption()?.series?.[0]?.data).toEqual([60])
+
+    // 切到只有汇总的筛选：全范围事件证据重新判定为 0，时段内容必须重新隐藏。
+    const probesBeforeSummaryFilter = eventProbeCalls().length
+    fireEvent.change(screen.getByLabelText('包名筛选'), { target: { value: 'com.summary.app' } })
+    await waitFor(() => expect(eventProbeCalls().length).toBeGreaterThan(probesBeforeSummaryFilter))
+    await waitFor(() => expect(screen.queryByText('小时分布')).toBeNull())
+    expect(screen.queryByText('使用热力图')).toBeNull()
+    expect(screen.getAllByText(/该范围只有应用累计时长/).length).toBeGreaterThan(0)
+
+    // 清掉筛选后又必须重新判定为有事件，而不是缓存成纯汇总。
+    const probesBeforeClear = eventProbeCalls().length
+    fireEvent.change(screen.getByLabelText('包名筛选'), { target: { value: '' } })
+    await waitFor(() => expect(eventProbeCalls().length).toBeGreaterThan(probesBeforeClear))
+    await waitFor(() => expect(screen.getByText('小时分布')).toBeTruthy())
+    expect(screen.getByText('使用热力图')).toBeTruthy()
+  })
+
+  it('Minor1：四区块失败时逐区保留原因并各自重试，接线互换会暴露', async () => {
+    let blockPageAttempts = 0
+    apiMocks.overview
+      .mockRejectedValueOnce(new Error('概览服务不可用'))
+      .mockResolvedValue(overviewData())
+    apiMocks.charts
+      .mockRejectedValueOnce(new Error('连接服务器超时'))
+      .mockResolvedValue(defaultCharts())
+    apiMocks.heatmap
+      .mockRejectedValueOnce(new Error('热力图服务不可用'))
+      .mockResolvedValue([])
+    apiMocks.blocks.mockImplementation(async (p: Record<string, unknown>) => {
+      if (p.source === 'events') return pageOf([], 1, 1)
+      blockPageAttempts += 1
+      if (blockPageAttempts === 1) throw new Error('时间线服务不可用')
+      return pageOf([], 1, 20)
     })
+
+    renderPage()
+    expect(await screen.findByText(/概览服务不可用/)).toBeTruthy()
+    expect(await screen.findByText(/连接服务器超时/)).toBeTruthy()
+    expect(await screen.findByText(/热力图服务不可用/)).toBeTruthy()
+    expect(await screen.findByText(/时间线服务不可用/)).toBeTruthy()
+
+    const blockPageCalls = () => apiMocks.blocks.mock.calls
+      .filter(([p]) => (p as Record<string, unknown>).source !== 'events').length
+    const eventProbeCalls = () => apiMocks.blocks.mock.calls
+      .filter(([p]) => (p as Record<string, unknown>).source === 'events').length
+
+    function clickRetryFor(title: string) {
+      const alert = screen.getByText(title).closest('[role="alert"]')
+      expect(alert).toBeTruthy()
+      fireEvent.click(within(alert as HTMLElement).getByRole('button', { name: '重试' }))
+    }
+
+    // 逐区点击自己的重试按钮：只有对应查询重新调用；只比较总调用数会让两个按钮
+    // 接线互换后仍然通过，因此这里每次都锁定其他查询的调用数不变。
+    let overviewCalls = apiMocks.overview.mock.calls.length
+    let chartsCalls = apiMocks.charts.mock.calls.length
+    let heatmapCalls = apiMocks.heatmap.mock.calls.length
+    let blockCalls = blockPageCalls()
+    let probeCalls = eventProbeCalls()
+    clickRetryFor('概览加载失败')
+    await waitFor(() => expect(apiMocks.overview.mock.calls.length).toBeGreaterThan(overviewCalls))
+    expect(apiMocks.charts.mock.calls.length).toBe(chartsCalls)
+    expect(apiMocks.heatmap.mock.calls.length).toBe(heatmapCalls)
+    expect(blockPageCalls()).toBe(blockCalls)
+    expect(eventProbeCalls()).toBe(probeCalls)
+
+    overviewCalls = apiMocks.overview.mock.calls.length
+    chartsCalls = apiMocks.charts.mock.calls.length
+    heatmapCalls = apiMocks.heatmap.mock.calls.length
+    blockCalls = blockPageCalls()
+    probeCalls = eventProbeCalls()
+    clickRetryFor('使用热力图加载失败')
+    await waitFor(() => expect(apiMocks.heatmap.mock.calls.length).toBeGreaterThan(heatmapCalls))
+    expect(apiMocks.overview.mock.calls.length).toBe(overviewCalls)
+    expect(apiMocks.charts.mock.calls.length).toBe(chartsCalls)
+    expect(blockPageCalls()).toBe(blockCalls)
+    expect(eventProbeCalls()).toBe(probeCalls)
+
+    overviewCalls = apiMocks.overview.mock.calls.length
+    chartsCalls = apiMocks.charts.mock.calls.length
+    heatmapCalls = apiMocks.heatmap.mock.calls.length
+    blockCalls = blockPageCalls()
+    probeCalls = eventProbeCalls()
+    clickRetryFor('图表加载失败')
+    await waitFor(() => expect(apiMocks.charts.mock.calls.length).toBeGreaterThan(chartsCalls))
+    expect(apiMocks.overview.mock.calls.length).toBe(overviewCalls)
+    expect(apiMocks.heatmap.mock.calls.length).toBe(heatmapCalls)
+    expect(blockPageCalls()).toBe(blockCalls)
+    expect(eventProbeCalls()).toBe(probeCalls)
+
+    overviewCalls = apiMocks.overview.mock.calls.length
+    chartsCalls = apiMocks.charts.mock.calls.length
+    heatmapCalls = apiMocks.heatmap.mock.calls.length
+    blockCalls = blockPageCalls()
+    probeCalls = eventProbeCalls()
+    clickRetryFor('时间线块加载失败')
+    await waitFor(() => expect(blockPageCalls()).toBeGreaterThan(blockCalls))
+    expect(apiMocks.overview.mock.calls.length).toBe(overviewCalls)
+    expect(apiMocks.charts.mock.calls.length).toBe(chartsCalls)
+    expect(apiMocks.heatmap.mock.calls.length).toBe(heatmapCalls)
+    expect(eventProbeCalls()).toBe(probeCalls)
     expect(screen.getByText('使用总时长')).toBeTruthy()
   })
 
@@ -490,10 +704,19 @@ describe('MobileRecordsPage P02 筛选', () => {
     renderPage()
     await screen.findByText('Top App')
     await waitFor(() => expect(chartOptions.length).toBeGreaterThan(0))
-    const serialized = JSON.stringify(chartOptions)
-    expect(serialized).toContain('微信')
-    expect(serialized).toContain('抖音')
-    expect(serialized).toContain('20:00')
+    type CapturedOption = {
+      xAxis?: { data?: unknown[] }
+      yAxis?: { data?: unknown[] }
+      series?: { data?: unknown[] }[]
+    }
+    const options = chartOptions as CapturedOption[]
+    // 排行图把秒换算成分钟：1800s→30、3600s→60，且按 reverse 后的 y 轴顺序输出。
+    const topApps = options.find((option) => option.yAxis?.data?.includes('微信') === true)
+    expect(topApps?.yAxis?.data).toEqual(['抖音', '微信'])
+    expect(topApps?.series?.[0]?.data).toEqual([30, 60])
+    // 小时分布的具体柱值同样是分钟（1800s→30），不是只断言标签出现过。
+    const hourDistribution = options.find((option) => option.xAxis?.data?.[0] === '20:00')
+    expect(hourDistribution?.series?.[0]?.data).toEqual([30])
   })
 
   it('Important3：切换设备延迟未返回时不借用旧范围，失败显错重试恢复', async () => {
