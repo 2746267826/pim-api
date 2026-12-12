@@ -201,6 +201,38 @@ function errorDetails(error: unknown): {
   }
 }
 
+const CROSS_DOMAIN_EXPIRED_CODE = '4001'
+const NOTE_ONLY_EXPIRED_CODE = '40901'
+
+/**
+ * Whether an ApiError means the loaded result window expired.
+ * The classification is by explicit business code only: cross-domain
+ * 4001 and notes-only 40901 are both expired result sets regardless of
+ * which scope the URL currently carries, because the server decides the
+ * code from the domains it actually searched. HTTP status alone never
+ * suffices, so validation (40001/400), transport failures, and provider
+ * failures never surface as an expired window.
+ */
+function isExpiredResultSetError(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false
+  return error.code === 4001 || error.code === 40901
+}
+
+type ExpiredGroupFailure = SearchGroup['failure']
+
+/**
+ * Whether a per-domain group failure means the loaded prefix expired.
+ * The server emits 4001 for cross-domain windows and 40901 for
+ * notes-only windows; either explicit code means the loaded prefix
+ * expired. Ordinary provider failures (5xxxx) and validation (40001)
+ * stay ordinary domain failures.
+ */
+function isExpiredGroupFailure(failure: ExpiredGroupFailure): boolean {
+  if (!failure) return false
+  return failure.code === NOTE_ONLY_EXPIRED_CODE ||
+    failure.code === CROSS_DOMAIN_EXPIRED_CODE
+}
+
 interface MergedSearchGroups {
   groups: SearchGroup[]
   failurePages: Partial<Record<SearchDomain, number>>
@@ -364,6 +396,38 @@ function mergeRetryPageGroups(
   })
 }
 
+/**
+ * Groups for a retry that first obtains a complete revision: the response is
+ * the authoritative slice for its page, so stale cached items from the
+ * partial prefix must not be carried into the rebuilt window.
+ */
+function replaceRetryPageGroups(
+  cachedGroups: readonly SearchGroup[],
+  freshGroups: readonly SearchGroup[],
+): SearchGroup[] {
+  const cachedByDomain = new Map(cachedGroups.map((group) => [group.domain, group]))
+  const domains = [
+    ...cachedGroups.map((group) => group.domain),
+    ...freshGroups
+      .map((group) => group.domain)
+      .filter((domain) => !cachedByDomain.has(domain)),
+  ]
+  const freshByDomain = new Map(freshGroups.map((group) => [group.domain, group]))
+  return domains.map((domain) => {
+    const cached = cachedByDomain.get(domain)
+    const fresh = freshByDomain.get(domain)
+    if (!fresh) return cached!
+    if (!cached) return fresh
+    return {
+      ...cached,
+      label: fresh.label,
+      totalCount: fresh.failure ? cached.totalCount : fresh.totalCount,
+      items: [...fresh.items],
+      failure: fresh.failure,
+    }
+  })
+}
+
 function revisionBeforePage(
   pages: readonly GlobalSearchResult[],
   targetPage: number,
@@ -468,6 +532,7 @@ function SearchGroupSection({
   retryBusy,
   retryError,
   retryBlocked,
+  suppressFailureAlert,
   returnedAnchor,
   onActivateResult,
   onRetry,
@@ -480,6 +545,7 @@ function SearchGroupSection({
   returnedAnchor: string | null
   onActivateResult: (item: SearchResult) => void
   onRetry: () => void
+  suppressFailureAlert?: boolean
 }) {
   return (
     <section aria-labelledby={`search-group-${group.domain}`} className="space-y-2">
@@ -503,7 +569,7 @@ function SearchGroupSection({
           </Button>
         )}
       </div>
-      {group.failure && (
+      {group.failure && !suppressFailureAlert && (
         <InlineAlert tone="crit">
           <div className="space-y-1">
             <div>{group.failure.message}</div>
@@ -610,6 +676,10 @@ export function GlobalSearchPage() {
   const snapshotReloadingRef = useRef(false)
   const latestSearchWindow = useRef<SearchWindow | null>(null)
   const retryGeneration = useRef(0)
+  // At most one reopen owns the lock at a time, keyed by the retry generation
+  // that started it: the window-change effect releases a superseded lock and
+  // the reopen's own cleanup only releases while its generation is current.
+  const reopeningGenerationRef = useRef<number | null>(null)
   const retryAbort = useRef<AbortController | null>(null)
   const identity = useSearchIdentity()
   const queryClient = useQueryClient()
@@ -640,6 +710,16 @@ export function GlobalSearchPage() {
     setManualSnapshotConflict(null)
     snapshotReloadingRef.current = false
     setSnapshotReloading(false)
+    // The window this effect ran for changed (page-correction reopen or a
+    // new search term in the same mount): release the reopen lock it owned
+    // so a later window can reopen again. Keyed by generation, so a late
+    // cleanup from the superseded reopen cannot clear a newer window's lock.
+    // The increment above already advanced past the owning generation, so
+    // release any lock recorded before it (null means no reopen is active).
+    if (reopeningGenerationRef.current !== null &&
+        reopeningGenerationRef.current < retryGeneration.current) {
+      reopeningGenerationRef.current = null
+    }
     return () => {
       retryGeneration.current += 1
       retryAbort.current?.abort()
@@ -686,20 +766,68 @@ export function GlobalSearchPage() {
     if (retryError && !visibleRetryError) setRetryError(null)
   }, [retryError, visibleRetryError])
   const activeRetryPages = useMemo(() => {
+    if (pages.some((loaded) => loaded.firstRevisionOnAppend)) return {}
     if (!latestResultRevision) return retryPages
     return Object.fromEntries(Object.entries(retryPages).filter(([, entry]) =>
       entry.revision === null
         ? entry.quotedRevision === latestResultRevision
         : entry.revision === latestResultRevision))
-  }, [latestResultRevision, retryPages])
+  }, [latestResultRevision, pages, retryPages])
   const merged = mergePages(pages, new Map(Object.entries(activeRetryPages)))
   const groups = merged.groups
   const failurePages = merged.failurePages
   const fetchNextPage = search.fetchNextPage
   const loadedPage = search.data?.pages.at(-1)?.page ?? 0
+  // An explicitly expired group failure stops every later page until reload.
+  // A loaded window that still has a domain failure but no complete revision
+  // also holds paging: continuing could fetch a later slice of the recovered
+  // set and dedupe away the recovered domain's first page. Retrying the
+  // failed domain folds its recovered total and revision back in; windows
+  // without any failure keep the legacy revisionless paging protocol.
+  const pagingHeld = pages.some((loaded) =>
+      loaded.groups.some((group) => isExpiredGroupFailure(group.failure))) ||
+    (!latestResultRevision && groups.some((group) => group.failure))
+
+  const appendFirstRevisionPage = pages.find((loaded) => loaded.firstRevisionOnAppend) ?? null
+  const retryGenerationRef = retryGeneration
+  useEffect(() => {
+    if (!appendFirstRevisionPage || reopeningGenerationRef.current !== null) return
+    const generation = retryGenerationRef.current
+    reopeningGenerationRef.current = generation
+    snapshotReloadingRef.current = true
+    setSnapshotReloading(true)
+    retryAbort.current?.abort()
+    retryAbort.current = null
+    setRetryPages({})
+    setRetryError(null)
+    setRetryDomain(null)
+    setManualSnapshotConflict(null)
+    const queryKey = searchKeys.global(
+      identity.ownerId,
+      identity.serverBinding,
+      searchParams,
+      searchSource,
+    )
+    updateParams({ page: 1 })
+    void (async () => {
+      try {
+        await queryClient.cancelQueries({ queryKey, exact: true })
+        await queryClient.resetQueries({ queryKey, exact: true })
+      } finally {
+        if (reopeningGenerationRef.current === generation) {
+          reopeningGenerationRef.current = null
+        }
+        if (generation === retryGenerationRef.current) {
+          snapshotReloadingRef.current = false
+          setSnapshotReloading(false)
+        }
+      }
+    })()
+  }, [appendFirstRevisionPage, identity.ownerId, identity.serverBinding, queryClient, searchParams, searchSource])
 
   useEffect(() => {
     if (!query
+      || pagingHeld
       || snapshotReloadingRef.current
       || page <= loadedPage
       || search.isPending
@@ -714,6 +842,7 @@ export function GlobalSearchPage() {
     fetchNextPage,
     loadedPage,
     page,
+    pagingHeld,
     query,
     search.hasNextPage,
     search.isError,
@@ -772,16 +901,25 @@ export function GlobalSearchPage() {
   }
 
   async function loadMore() {
-    if (!search.hasNextPage || search.isFetchingNextPage) return
+    if (pagingHeld || !search.hasNextPage || search.isFetchingNextPage) return
     const requestedWindow = searchWindow
     // Always append the page after the last successfully loaded one. On a failed
     // append the URL must stay on the last loaded page so retry asks for the same
     // page instead of advancing again (which would also trigger the restore effect).
     const nextPage = loadedPage + 1
+    const requestedGeneration = retryGeneration.current
     // fetchNextPage resolves with an error result instead of rejecting, so gate the
     // URL writeback on the result; a failed append must keep the previous page.
     const result = await search.fetchNextPage()
     if (result.isError) return
+    const landedPage = result.data?.pages.find((loaded) => loaded.page === nextPage)
+    // A continuation that first revealed the complete revision belongs to
+    // the reopen flow: never write its page number back to the URL, or the
+    // restored page=2 would drive auto-continuation on the reopened window.
+    if (landedPage?.firstRevisionOnAppend) return
+    // The window changed while this continuation was in flight (reopen page
+    // correction or a new search term); its late completion must not win.
+    if (requestedGeneration !== retryGeneration.current) return
     const currentWindow = latestSearchWindow.current
     if (!currentWindow || !sameSearchWindow(currentWindow, requestedWindow)) return
     // A deep link may need several pages; retrying an intermediate page must not
@@ -802,6 +940,9 @@ export function GlobalSearchPage() {
     const retryRevision = revisionBeforePage(pages, retryPage)
     const retryPageSnapshot = pages.find((loaded) => loaded.page === retryPage)
     const retryPageRequestId = retryPageSnapshot?.clientPageRequestId ?? null
+    // Whether the loaded window already carries a complete revision. A retry
+    // that first obtains one rebuilds its page from the response alone.
+    const hadCompleteRevision = latestResultRevision !== null
     // A failed page normally has no revision of its own, so bind the retry error
     // to the revision its window quoted; if the page does carry one, that page
     // revision is the identity a later poll would replace.
@@ -840,7 +981,7 @@ export function GlobalSearchPage() {
       const group = result.groups.find((item) => item.domain === domain)
       if (!group) throw new Error('重试响应缺少对应领域结果')
       if (group.failure) {
-        if (group.failure.code === '40901') {
+        if (isExpiredGroupFailure(group.failure)) {
           if (!readLiveRetryState().current) return
           setManualSnapshotConflict({
             message: group.failure.message,
@@ -873,7 +1014,28 @@ export function GlobalSearchPage() {
       const cachedRevision = live.page?.resultSetRevision ?? null
       if (cachedRevision !== null && expectedRevision !== null &&
           cachedRevision !== expectedRevision) return
-      const mergedRetryGroups = mergeRetryPageGroups(live.page?.groups ?? [], result.groups)
+      // A retry response carrying a complete revision is authoritative for
+      // its page slice: replace the failed page instead of merging, whether
+      // the revision was already known or is first obtained here.
+      const rebuildFromRevision = !hadCompleteRevision && expectedRevision !== null
+      const replacePageSlice = result.resultSetRevision !== null &&
+        result.resultSetRevision !== undefined
+      if (rebuildFromRevision && retryPage > 1) {
+        // The first complete revision arrived on a later page, so the
+        // recovered slice alone is not a continuous prefix. Reopen a fresh
+        // window from page 1: resetting the infinite query drops every
+        // cached page and page-param with it, and page 1 refetches under
+        // the new revision instead of stranding the cursor past it.
+        setRetryPages({})
+        setRetryError(null)
+        updateParams({ page: 1 })
+        await queryClient.cancelQueries({ queryKey: retryQueryKey, exact: true })
+        await queryClient.resetQueries({ queryKey: retryQueryKey, exact: true })
+        return
+      }
+      const mergedRetryGroups = (rebuildFromRevision || replacePageSlice)
+        ? replaceRetryPageGroups(live.page?.groups ?? [], result.groups)
+        : mergeRetryPageGroups(live.page?.groups ?? [], result.groups)
       setRetryPages((current) => {
         const next = { ...current }
         for (const mergedGroup of mergedRetryGroups) {
@@ -895,14 +1057,29 @@ export function GlobalSearchPage() {
         (current) => {
           if (!current) return current
           const pagesWithTotals = current.pages.map((loaded) => {
+            if (rebuildFromRevision) {
+              // First complete revision on page 1: rebuilt page 1 is the
+              // whole continuous prefix; partial later slices are dropped.
+              if (loaded.page !== retryPage) return null
+              const groups = replaceRetryPageGroups(loaded.groups, result.groups)
+              return {
+                ...loaded,
+                groups,
+                items: groups.flatMap((item) => item.items),
+                totalCount: groups.reduce((sum, item) => sum + item.totalCount, 0),
+              }
+            }
             if (loaded.page !== retryPage) return loaded
-            const groups = mergeRetryPageGroups(loaded.groups, result.groups)
+            const groups = replacePageSlice
+              ? replaceRetryPageGroups(loaded.groups, result.groups)
+              : mergeRetryPageGroups(loaded.groups, result.groups)
             return {
               ...loaded,
               groups,
+              items: groups.flatMap((item) => item.items),
               totalCount: groups.reduce((sum, item) => sum + item.totalCount, 0),
             }
-          })
+          }).filter((loaded) => loaded !== null)
           const totalCount = Math.max(
             ...pagesWithTotals.map((loaded) => loaded.totalCount),
             0,
@@ -923,7 +1100,7 @@ export function GlobalSearchPage() {
     } catch (error) {
       if (controller.signal.aborted || generation !== retryGeneration.current) return
       const detail = errorDetails(error)
-      if (error instanceof ApiError && (error.status === 409 || error.code === 40901)) {
+      if (isExpiredResultSetError(error)) {
         if (!readLiveRetryState().current) return
         setManualSnapshotConflict({
           ...detail,
@@ -1002,8 +1179,7 @@ export function GlobalSearchPage() {
   const globalError = !search.data && search.isError ? errorDetails(search.error) : null
   const appendError = search.isFetchNextPageError ? errorDetails(search.error) : null
   const snapshotConflict = search.isFetchNextPageError && search.data !== undefined &&
-    search.error instanceof ApiError &&
-    (search.error.status === 409 || search.error.code === 40901)
+    isExpiredResultSetError(search.error)
       ? errorDetails(search.error)
       : null
   const manualConflictPage = manualSnapshotConflict
@@ -1016,7 +1192,25 @@ export function GlobalSearchPage() {
       manualConflictPage.clientPageRequestId === manualSnapshotConflict.pageRequestId)
       ? manualSnapshotConflict
       : null
-  const visibleSnapshotConflict = snapshotConflict ?? manualConflict
+  // A loaded page can also carry the expiry as a per-domain group failure
+  // (deep-link restore of an intermediate page). Promote it to the same
+  // snapshot-conflict alert so the user reloads from page 1 instead of
+  // seeing an ordinary domain failure with a dead retry affordance.
+  const expiredGroupConflict = useMemo(() => {
+    for (const page of pages) {
+      for (const group of page.groups) {
+        if (!isExpiredGroupFailure(group.failure)) continue
+        return {
+          message: group.failure!.message,
+          code: group.failure!.code,
+          status: null,
+          correlationId: group.failure!.correlationId,
+        }
+      }
+    }
+    return null
+  }, [pages])
+  const visibleSnapshotConflict = snapshotConflict ?? manualConflict ?? expiredGroupConflict
   const loadedCount = groups.reduce((sum, group) => sum + group.items.length, 0)
   const scrollWindow = useMemo<SearchWindowIdentity>(() => ({
     ownerId: identity.ownerId,
@@ -1343,6 +1537,7 @@ export function GlobalSearchPage() {
                   ? visibleRetryError.message
                   : null}
                 retryBlocked={Boolean(visibleSnapshotConflict)}
+                suppressFailureAlert={isExpiredGroupFailure(group.failure)}
                 returnedAnchor={returnedAnchor}
                 onActivateResult={(item) => {
                   rememberScroll(resultAnchor(item))
@@ -1383,6 +1578,7 @@ export function GlobalSearchPage() {
                   ? visibleRetryError.message
                   : null}
                 retryBlocked={Boolean(visibleSnapshotConflict)}
+                suppressFailureAlert={isExpiredGroupFailure(group.failure)}
                 returnedAnchor={returnedAnchor}
                 onActivateResult={(item) => {
                   rememberScroll(resultAnchor(item))
@@ -1397,7 +1593,7 @@ export function GlobalSearchPage() {
                 onReload={() => void reloadAfterSnapshotConflict()}
               />
             )}
-            {appendError && !visibleSnapshotConflict && (
+            {appendError && !visibleSnapshotConflict && !pagingHeld && (
               <InlineAlert tone="crit">
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="min-w-0 flex-1">
@@ -1415,7 +1611,7 @@ export function GlobalSearchPage() {
                 </div>
               </InlineAlert>
             )}
-            {!appendError && !visibleSnapshotConflict && search.hasNextPage && (
+            {!appendError && !visibleSnapshotConflict && !pagingHeld && search.hasNextPage && (
               <div className="flex justify-center border-t border-divider pt-3">
                 <Button
                   size="sm"

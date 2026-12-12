@@ -47,6 +47,32 @@ function beginSearchPageRequest(): string {
   return `search-page-${nextSearchPageRequestId}`
 }
 
+const EXPIRED_GROUP_CODES = new Set(['4001', '40901'])
+
+/**
+ * Whether this refresh batch must stop before the next page. An explicitly
+ * expired group failure ends the batch, and a still-failing domain without a
+ * complete revision also ends it: continuing would stitch a later slice of a
+ * recovered result set onto a partial prefix. Windows without any failure
+ * keep the legacy revisionless paging protocol.
+ */
+function shouldHoldNextPage(pages: readonly GlobalSearchResult[]): boolean {
+  // A page that first revealed the complete revision on append ends this
+  // batch: continuing would fetch later slices of the new result set while
+  // the stale revisionless prefix is still the visible window, and a later
+  // page failure would discard the whole batch (and the reopen marker).
+  if (pages.some((page) => page.firstRevisionOnAppend)) return true
+  const revision = latestResultSetRevision(pages)
+  for (const page of pages) {
+    for (const group of page.groups) {
+      if (!group.failure) continue
+      if (EXPIRED_GROUP_CODES.has(group.failure.code)) return true
+      if (!revision) return true
+    }
+  }
+  return false
+}
+
 function latestResultSetRevision(pages: readonly GlobalSearchResult[]): string | null {
   for (let index = pages.length - 1; index >= 0; index -= 1) {
     const revision = pages[index]?.resultSetRevision
@@ -111,9 +137,17 @@ export function useGlobalSearchWithSource(
       }
       try {
         const serverResult = await searchApi.query(request, { signal })
+        const merged = mergePendingDraftsIntoServerResult(identity, request, serverResult)
         return {
-          ...mergePendingDraftsIntoServerResult(identity, request, serverResult),
+          ...merged,
           clientPageRequestId,
+          // An appended page that first reveals a complete revision cannot be
+          // stitched onto an earlier revisionless prefix; mark it so the page
+          // can reopen a fresh window. First pages and pages that already
+          // quoted a revision are unaffected.
+          ...(pageParam.page > 1 && !pageParam.revision && merged.resultSetRevision
+            ? { firstRevisionOnAppend: true }
+            : {}),
         }
       } catch (error) {
         // A browser-level network failure means the server was never reached.
@@ -138,12 +172,14 @@ export function useGlobalSearchWithSource(
       }
     },
     initialPageParam: { page: 1, revision: null } as SearchPageParam,
-    getNextPageParam: (last, allPages): SearchPageParam | undefined => last.page < last.totalPages
-      ? {
+    getNextPageParam: (last, allPages): SearchPageParam | undefined => {
+      if (last.page >= last.totalPages) return undefined
+      if (shouldHoldNextPage(allPages)) return undefined
+      return {
         page: last.page + 1,
         revision: last.resultSetRevision ?? latestResultSetRevision(allPages),
       }
-      : undefined,
+    },
     // A reader may confirm or adopt a conflict and then return to the same
     // query string. Always re-read so the hit is judged against final content
     // rather than the pre-confirmation result set.
