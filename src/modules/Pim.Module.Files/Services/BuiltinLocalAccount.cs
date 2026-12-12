@@ -63,10 +63,10 @@ public static class BuiltinLocalAccount
             // 并发首次创建（评审 6313153744）：missing-row 读、hasDefault 读、插行、提交
             // 与冲突恢复都必须在同一 DefaultLockKey 域内。锁外抢先创建会与断开事务的
             // existingBuiltin 空读交错，后者再插入确定性主键即唯一键冲突。
-            var existing = await lockDb.Set<FileProviderEntity>().AsNoTracking()
+            var current = await lockDb.Set<FileProviderEntity>().AsNoTracking()
                 .SingleOrDefaultAsync(item => item.Id == id && item.UserId == userId, ct);
-            if (existing is not null)
-        {
+            if (current is not null)
+            {
                 var hasDefault = await lockDb.Set<FileProviderEntity>().AsNoTracking()
                     .AnyAsync(item => item.UserId == userId && item.IsDefault, ct);
                 if (!hasDefault)
