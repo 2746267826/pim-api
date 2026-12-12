@@ -11,7 +11,7 @@ Home 从已批准总表及原岗材料生成一次带时区的快照；`candidat
 | 字段 | 约定 |
 |---|---|
 | `key / number / order` | 稳定工位键、单个原始编号、原工单。一个跨域切片用一个 key 和多个 domains，不要为同一工位重复建行。 |
-| `owner / repo / domains` | 三个 Tech Lead：`api-web / android / windows`；仓为 `pim-api / pim-android / pim-windows`。容量域为 `api / web / android / windows / contract`，每域最多两个不同原始编号。Home、QA 可排队/占整组，不能替负责人启动。 |
+| `owner / repo / domains` | 三个 Tech Lead：`api-web / android / windows`；仓为 `pim-api / pim-android / pim-windows`。容量域为 `api / web / android / windows / contract`。新活名额按**工位**计：每岗优先 2 条、最多 3 条工位（同一工位带 `also_numbers` 仍只计一条工位，跨域计一，见「滚动派工政策」）；仅权威契约单独最多 2 个原始编号（含 `also_numbers`）。Home、QA 可排队/占整组，不能替负责人启动。 |
 | `lane / kind=repair + return_evidence` | 返修线单独声明：`kind:"repair", lane:"repair"` 带真实退回或回归失败依据 `return_evidence`，且有原 PR/dispatch 锚点（在飞）或原 dispatch 的 `launch.kind=followup/repair`（候选续派）。候选不能自称返修绕过退回依据。全队共用返修线上限 3 条，与新活名额无关；由原岗原工位续派。 |
 | `receipts[].kind=stopped-writing` | 原稿已送审停写的凭据：`{"kind":"stopped-writing","evidence":"...","at":"带时区时间"}`，须附真实 open PR（`prs` 非空，`pr_slot:true`）。交位只交执行名额：该行退出岗级名额与集中契约编号计数，但 `writes/module/resources/PR位` 继续保护；无此回执不得交位，沉默/超时不算。恢复写入时由 Home 在新快照中撤销该回执并重新排队（publish 不丢既有回执，须显式更新）。 |
 | `module / reads` | 主模块取本仓模块名；不同原工单同主模块排队。另列所有只读契约（含使用的 shared），值为固定主干提交的完整 SHA；明确无依赖写 `{}`。同版只读不占独写位。待合入前提可用命名引用，状态为 pending；找不到合入事实是缺声明，不是已验证阻塞。 |
@@ -24,14 +24,14 @@ Home 从已批准总表及原岗材料生成一次带时区的快照；`candidat
 
 `occupied` 单独列出**所有**实际写位（活动 worker **或**未挂起的 open PR）。声明字段同上，并附 `prs: ["pim-api#123"]` 或空数组、已知 `dispatch`、宿主完整 `worktree` 和 `session`。直接启动的会话可没有 dispatch。多域按原编号去重；同一个 worker 与其 PR 必须登记在同一行。结构化 worker 在原 worktree 续派时，新 dispatch 只有经宿主回执确认 `followUpOf` 指向旧 dispatch、形成新 Task、并保持同一 worktree，才能替换在飞的 dispatch；publish 保留原 PR 和写位。不是该原位后继的回执被拒绝，不能静默替换。只读复审不占业务写位，PR 本身仍可能占。不要把退出、沉默、无人回应、三天未更新当作关闭/挂起凭据。
 
-一个在飞业务 PR 对应多个原始编号时，用同一行的 `also_numbers` 列出其余编号；每个编号占域容量，写位只计一份。原生端**另单自动同步 PR**可在 occupied 登记为 `kind:contract-sync`，用 `number:null, domains:[]`，保留原同步 order、单一模块、该模块完整 reads pin、全部变更路径、实际仓/负责人、单一 open PR 与证据。publish 回读非 fork 的同步分支、标签、完整生成物路径及实际合入 pin；不能把普通业务 PR 伪装成此类记录。它占该模块和本仓生成物/PR 位，但不是新业务编号；同一同步单的两仓不会因为生成不同语言的文件被算成重叠写入。
+一个在飞业务 PR 对应多个原始编号时，用同一行的 `also_numbers` 列出其余编号；该工位只占一条岗工位名额、写位只计一份，仅权威契约上限按编号数计（含 `also_numbers`）。原生端**另单自动同步 PR**可在 occupied 登记为 `kind:contract-sync`，用 `number:null, domains:[]`，保留原同步 order、单一模块、该模块完整 reads pin、全部变更路径、实际仓/负责人、单一 open PR 与证据。publish 回读非 fork 的同步分支、标签、完整生成物路径及实际合入 pin；不能把普通业务 PR 伪装成此类记录。它占该模块和本仓生成物/PR 位，但不是新业务编号；同一同步单的两仓不会因为生成不同语言的文件被算成重叠写入。
 
 计划先复用已有归属，跳过具体阻塞，在空位内精确选择最多的新切片；同样大小时按队列顺序。输出逐项原因、对手/证据、缺声明数、可见重复写位对。selected 表示选中，reserved 表示占位，confirmed 仅表示宿主有绑定票据的持久输入回执；不能混作已交首件或产品验收。
 
 ### 滚动派工政策（2026-12-12 起）
 
-- **执行名额（新活）按岗计算，不再按域双额。** 三岗 `api-web / android / windows` 各优先补到 2 条、最多 3 条；API/Web 合为一岗，同一工位跨 `api+web` 只计 1 次（`station` 取 `owner`）。权威契约仍单独最多 2 个原始编号（`contract` 域编号口径不变，含 `also_numbers`）。
-- **最大选择仍在同套保护下精确求解**：同主模块异单、写位/资源/工位、共享读取同版、契约写入互斥、每仓一条 PR 位、版本/授权/挂起规则全部保留；只是把「每域 2」的帽子换成「每岗 3（先保 2）和契约 2 编号」。队首受阻或缺声明继续检查后续候选，一次 `reserve` 可补多岗多空位。
+- **执行名额（新活）按岗按工位计算，不再按域双额。** 三岗 `api-web / android / windows` 各优先补到 2 条工位、最多 3 条工位；API/Web 合为一岗，同一工位跨 `api+web` 只计 1 次（`station` 取 `owner`）。一个工位承接多个原始编号（`also_numbers` 联合交付）仍只占一条工位名额；仅权威契约单独最多 2 个原始编号（含 `also_numbers`，编号口径）。选单、准入、预留、启动与报表（`station_seats`）统一按工位计数，不得按编号数扣减岗名额。
+- **最大选择仍在同套保护下精确求解**：同主模块异单、写位/资源/工位、共享读取同版、契约写入互斥、每仓一条 PR 位、版本/授权/挂起规则全部保留；只是把旧「每域 2 编号」的帽子换成「每岗 3 工位（先保 2）」与「契约 2 编号」两顶帽子。队首受阻或缺声明继续检查后续候选，一次 `reserve` 可补多岗多空位。
 - **返修独立排队**：全队共用 1 条返修线、上限 3 条并行。真实退回/回归失败由原岗在原工位续派原单（`launch.kind=followup` 指原 dispatch、`pr_slot`/写位不另起），与新活名额互不占用。候选返修状态为 `repair-selected`；已在飞返修计入 `repairs.active`，第 4 条须等空位并逐项给出原因。
 - **待审交位**：原稿送审后停写并留下 `stopped-writing` 回执（见上表），occ 的执行名额即时释放，Home 可立即补位；该 PR 的文件/模块/PR 位在合并或关闭前继续保护，新活撞写位仍被挡。`queue` 输出 `awaiting_merge` 与 `stations.*.shortfall_to_target` 让 Home 看清待补数。
 - **输出新增**：`policy / stations{api-web,android,windows}.{active_new,target,max,shortfall_to_target,free_after_selected,selected_now} / repairs{active,selected_now,free_after_selected,keys_*} / awaiting_merge[] / contract_active_numbers / total_selected_now / repair_selected[]`。`known_domain_occupancy` 保留为契约编号视角（`remaining` 按 2 计），判岗名额请看 `stations`。

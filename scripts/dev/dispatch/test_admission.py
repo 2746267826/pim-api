@@ -74,12 +74,25 @@ class PolicyTests(unittest.TestCase):
         active["also_numbers"] = ["X09"]
         waiting = row("X10", "pc", ["tray"], "windows")
         result = policy.plan(snapshot([waiting], [active]))
-        # Rolling policy: one joint holder spends two number-slots at the
-        # windows station, leaving one of three for a third independent item.
+        # Station seats count worktrees: the joint holder is one seat, so a
+        # second independent worktree fits (domain-number view still lists both).
         self.assertEqual(result["counts"], {"selected": 1})
         self.assertEqual(result["known_domain_occupancy"]["windows"], {"numbers": ["X08", "X09"], "remaining": 0})
         self.assertFalse(result["duplicate_write_pairs"])
         self.assertEqual(result["stations"]["windows"]["active_new"], 1)
+
+    def test_joint_worktree_is_one_station_seat_third_fits_fourth_blocked(self):
+        joint = occupied(row("X08", "files", ["joint/main"], "windows"), ["pim-windows#7"])
+        joint["also_numbers"] = ["X09"]
+        second = row("X10", "pc", ["second/main"], "windows")
+        third = row("X11", "operations", ["third/main"], "windows")
+        fourth = row("X12", "workspace", ["fourth/main"], "windows")
+        report = policy.plan(snapshot([second, third, fourth], [joint]))
+        self.assertEqual(report["selected"], [second["key"], third["key"]])
+        statuses = {d["key"]: d["status"] for d in report["decisions"]}
+        self.assertEqual(statuses[fourth["key"]], "deferred")
+        self.assertEqual(report["stations"]["windows"]["active_new"], 1)
+        self.assertEqual(report["stations"]["windows"]["selected_now"], 2)
 
     def test_sync_pr_holds_module_not_a_fictitious_number_or_other_repos_generator(self):
         holds = []
