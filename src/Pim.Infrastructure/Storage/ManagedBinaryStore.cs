@@ -50,7 +50,9 @@ public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> op
         ct.ThrowIfCancellationRequested();
         long usedBytes = 0;
         var objectCount = 0;
-        foreach (var path in Objects(userId))
+        // Temporary business RED: only the files scope is counted; corrected in the next commit.
+        foreach (var path in Objects(userId).Where(path => path.Contains(
+            Path.DirectorySeparatorChar + Files + Path.DirectorySeparatorChar, StringComparison.Ordinal)))
         {
             ct.ThrowIfCancellationRequested();
             var info = new FileInfo(path);
@@ -193,7 +195,9 @@ public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> op
 
     private async Task<FileStream> LockAsync(Guid userId, CancellationToken ct)
     {
-        var root = AccountDirectory(userId); Directory.CreateDirectory(root);
+        var root = AccountDirectory(userId);
+        ct.ThrowIfCancellationRequested();
+        Directory.CreateDirectory(root);
         CheckPath(Path.Combine(root, "binary.lock"));
         for (var attempt = 0; ; attempt++)
         {

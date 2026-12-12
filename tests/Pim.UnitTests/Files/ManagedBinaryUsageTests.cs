@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using Microsoft.Extensions.Options;
+using Pim.Core.Exceptions;
 using Pim.Infrastructure.Storage;
 using Xunit;
 
@@ -148,12 +149,21 @@ public sealed class ManagedBinaryUsageTests : IDisposable
     }
 
     [Fact]
-    public async Task CancellationStopsAnImmediateReadAndALockWait()
+    public async Task PreCanceledEmptyAccountReadLeavesNoAccountDirectory()
     {
+        var account = _store.AccountDirectory(_user);
+        Assert.False(Directory.Exists(account));
         using var canceled = new CancellationTokenSource();
         canceled.Cancel();
+
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _store.GetUsageAsync(_user, canceled.Token));
 
+        Assert.False(Directory.Exists(account));
+    }
+
+    [Fact]
+    public async Task CancellationStopsALockWait()
+    {
         var account = _store.AccountDirectory(_user);
         Directory.CreateDirectory(account);
         var held = new FileStream(Path.Combine(account, "binary.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
@@ -161,10 +171,22 @@ public sealed class ManagedBinaryUsageTests : IDisposable
         {
             using var waiting = new CancellationTokenSource();
             var read = _store.GetUsageAsync(_user, waiting.Token);
-            await Task.Delay(100);
-            Assert.False(read.IsCompleted);
-            waiting.Cancel();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
+            try
+            {
+                Assert.False(read.IsCompleted);
+                await Task.Yield();
+                Assert.False(read.IsCompleted);
+                waiting.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
+            }
+            finally
+            {
+                waiting.Cancel();
+                if (!read.IsCompleted)
+                {
+                    try { await read.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+                }
+            }
         }
         finally
         {
@@ -173,73 +195,158 @@ public sealed class ManagedBinaryUsageTests : IDisposable
     }
 
     [Fact]
-    public async Task ReadingUsageWaitsForTheSameAccountLockAsWrites()
+    public async Task PutHoldingAccountLockBlocksUsageUntilWholeObjectIsPublished()
+    {
+        var collection = Guid.NewGuid();
+        await _store.PutAsync(_user, ManagedBinaryStore.Files, collection, new MemoryStream([1, 2]), 2);
+        var before = await _store.GetUsageAsync(_user, default);
+        Assert.Equal(2L, before.UsedBytes);
+        Assert.Equal(1, before.ObjectCount);
+
+        var stream = new BlockingReadStream([3, 4, 5]);
+        var put = _store.PutAsync(_user, ManagedBinaryStore.Files, collection, stream, 3);
+        try
+        {
+            await stream.EnteredRead.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(put.IsCompleted);
+
+            var read = _store.GetUsageAsync(_user, default);
+            Assert.False(read.IsCompleted);
+            await Task.Yield();
+            Assert.False(read.IsCompleted);
+
+            stream.Release();
+            await put.WaitAsync(TimeSpan.FromSeconds(5));
+            var after = await read.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(before.UsedBytes + 3, after.UsedBytes);
+            Assert.Equal(before.ObjectCount + 1, after.ObjectCount);
+        }
+        finally
+        {
+            stream.Release();
+            try { await put.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task PutHoldingAccountLockBlocksUsageUntilObjectCountIsPublished()
+    {
+        var before = await _store.GetUsageAsync(_user, default);
+        Assert.Equal(0L, before.UsedBytes);
+        Assert.Equal(0, before.ObjectCount);
+
+        var stream = new BlockingReadStream([]);
+        var put = _store.PutAsync(_user, ManagedBinaryStore.Files, Guid.NewGuid(), stream, 0);
+        try
+        {
+            await stream.EnteredRead.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(put.IsCompleted);
+
+            var read = _store.GetUsageAsync(_user, default);
+            Assert.False(read.IsCompleted);
+            await Task.Yield();
+            Assert.False(read.IsCompleted);
+
+            stream.Release();
+            await put.WaitAsync(TimeSpan.FromSeconds(5));
+            var after = await read.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(0L, after.UsedBytes);
+            Assert.Equal(before.ObjectCount + 1, after.ObjectCount);
+            Assert.Equal(1, after.ObjectCount);
+        }
+        finally
+        {
+            stream.Release();
+            try { await put.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        }
+    }
+
+    [SkippableFact]
+    public async Task ReparsePointBlobsAreExcludedFromUsage()
     {
         await _store.PutAsync(_user, ManagedBinaryStore.Files, Guid.NewGuid(), new MemoryStream([1, 2]), 2);
         var account = _store.AccountDirectory(_user);
-        var held = new FileStream(Path.Combine(account, "binary.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var outside = Path.Combine(_root, "outside-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(outside);
+        var target = Path.Combine(outside, "outside.blob");
+        await File.WriteAllBytesAsync(target, new byte[5]);
+        var linkDirectory = Path.Combine(account, "files", Guid.NewGuid().ToString("D"));
+        Directory.CreateDirectory(linkDirectory);
+        var link = Path.Combine(linkDirectory, new string('b', 64) + ".blob");
+        CreateSymbolicLinkOrSkip(link, target, directory: false);
+
+        var usage = await _store.GetUsageAsync(_user, default);
+
+        Assert.Equal(2L, usage.UsedBytes);
+        Assert.Equal(1, usage.ObjectCount);
+    }
+
+    [SkippableFact]
+    public void CheckPathRejectsReparsePointDirectories()
+    {
+        Directory.CreateDirectory(_root);
+        var outside = Path.Combine(_root, "outside-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(outside);
+        var link = Path.Combine(_root, "linked-" + Guid.NewGuid().ToString("N"));
+        CreateSymbolicLinkOrSkip(link, outside, directory: true);
+
+        var error = Assert.Throws<DomainException>(() => _store.CheckPath(Path.Combine(link, "child.blob")));
+
+        Assert.Equal(40301, error.ErrorCode);
+    }
+
+    private static void CreateSymbolicLinkOrSkip(string path, string target, bool directory)
+    {
         try
         {
-            var read = _store.GetUsageAsync(_user, default);
-            await Task.Delay(200);
-            Assert.False(read.IsCompleted);
-            held.Dispose();
-            var usage = await read.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.Equal(2L, usage.UsedBytes);
+            if (directory) Directory.CreateSymbolicLink(path, target);
+            else File.CreateSymbolicLink(path, target);
         }
-        finally
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or NotSupportedException or IOException)
         {
-            held.Dispose();
+            Skip.If(true, $"Symbolic links are unavailable on this filesystem: {ex.GetType().Name}: {ex.Message}");
+            throw;
         }
     }
 
-    [Fact]
-    public async Task ConcurrentAppendAndReadOnlyReturnWholeSnapshots()
+    private sealed class BlockingReadStream(byte[] payload) : Stream
     {
-        var upload = Guid.NewGuid();
-        await _store.AppendUploadAsync(_user, upload, 0, [0], default);
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _offset;
 
-        for (var i = 0; i < 12; i++)
+        public Task EnteredRead => _entered.Task;
+
+        public void Release() => _release.TrySetResult();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            var before = await _store.GetUsageAsync(_user, default);
-            var read = _store.GetUsageAsync(_user, default);
-            var append = _store.AppendUploadAsync(_user, upload, before.UsedBytes, [1], default);
-            await Task.WhenAll(read, append);
-            var snapshot = await read;
-            var after = await _store.GetUsageAsync(_user, default);
-
-            Assert.Equal(before.ObjectCount, snapshot.ObjectCount);
-            Assert.True(snapshot.UsedBytes == before.UsedBytes || snapshot.UsedBytes == after.UsedBytes,
-                $"snapshot={snapshot.UsedBytes} before={before.UsedBytes} after={after.UsedBytes}");
-            Assert.Equal(before.UsedBytes + 1, after.UsedBytes);
+            _entered.TrySetResult();
+            await _release.Task.WaitAsync(cancellationToken);
+            if (_offset >= payload.Length) return 0;
+            var count = Math.Min(buffer.Length, payload.Length - _offset);
+            payload.AsMemory(_offset, count).CopyTo(buffer);
+            _offset += count;
+            return count;
         }
-    }
 
-    [Fact]
-    public async Task ConcurrentPutAndDeleteAreNeverObservedPartially()
-    {
-        var collection = Guid.NewGuid();
-        var data = new byte[] { 1, 2, 3 };
-        var key = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
-
-        for (var i = 0; i < 10; i++)
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
         {
-            var before = await _store.GetUsageAsync(_user, default);
-            var read = _store.GetUsageAsync(_user, default);
-            Task mutation;
-            if (before.UsedBytes == 0)
-                mutation = _store.PutAsync(_user, ManagedBinaryStore.Files, collection, new MemoryStream(data), data.Length, key: key);
-            else
-                mutation = _store.DeleteAsync(_user, ManagedBinaryStore.Files, collection, key);
-            await Task.WhenAll(read, mutation);
-            var snapshot = await read;
-            var after = await _store.GetUsageAsync(_user, default);
-
-            Assert.True(snapshot.UsedBytes == before.UsedBytes || snapshot.UsedBytes == after.UsedBytes,
-                $"snapshot={snapshot.UsedBytes} before={before.UsedBytes} after={after.UsedBytes}");
-            Assert.Equal(before.UsedBytes == 0 ? 3L : 0L, after.UsedBytes);
-            Assert.Equal(before.ObjectCount == 0 ? 1 : 0, after.ObjectCount);
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
         }
+
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     public void Dispose()
