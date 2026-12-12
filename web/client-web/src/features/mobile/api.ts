@@ -1,4 +1,4 @@
-import { apiDelete, apiGet, apiPatch, apiPost } from '@/api/client'
+import { apiDelete, apiFetch, apiGet, apiPost } from '@/api/client'
 import type { components } from '@/api/generated'
 import type {
   DeviceDeletePreview,
@@ -114,7 +114,10 @@ export const mobileApi = {
   correctPoint: (
     pointId: string,
     body: { latitude: number; longitude: number; revision: number; excluded?: boolean | null; reason?: string | null },
-  ) => apiPatch<LocationPointMutationResult>(`/api/v1/mobile/location/points/${encodeURIComponent(pointId)}`, body),
+  ) => apiFetch<LocationPointMutationResult>(
+    `/api/v1/mobile/location/points/${encodeURIComponent(pointId)}`,
+    { method: 'PATCH', body },
+  ),
   restorePoint: (pointId: string, body: { revision: number; reason?: string | null }) =>
     apiPost<LocationPointMutationResult>(
       `/api/v1/mobile/location/points/${encodeURIComponent(pointId)}/restore`,
@@ -155,7 +158,10 @@ export const mobileApi = {
     radiusMeters: number
   }) => apiPost<SavedPlace>('/api/v1/mobile/location/places', body),
   updateSavedPlace: (placeId: string, body: { name: string; type?: string; revision: number }) =>
-    apiPatch<SavedPlace>(`/api/v1/mobile/location/places/${encodeURIComponent(placeId)}`, body),
+    apiFetch<SavedPlace>(
+      `/api/v1/mobile/location/places/${encodeURIComponent(placeId)}`,
+      { method: 'PATCH', body },
+    ),
 
   /** 全站唯一 cursor 分页（历史位置原始点表，cursor 栈回退） */
   rawPointsPager(segmentId: string, base: Record<string, unknown>) {
