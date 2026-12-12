@@ -193,19 +193,21 @@ it('跨账号未知错误码在正式详情页不出现，已知公开码仍显�
   const json = (data: unknown) => new Response(JSON.stringify({
     code: 0, message: 'success', data, timestamp: '2026-12-11T05:00:00+00:00',
   }), { status: 200, headers: { 'content-type': 'application/json' } })
-  const detailFor = (id: string, errorCode: string | undefined, errorMessage: string) => ({
+  const detailFor = (id: string, errorCode: string | null, errorMessage: string) => ({
     id, userId: ownerId, purpose: 'ai.asr-call', model: 'synthetic-model',
     status: 'Failed', startedAt: '2026-12-11T05:00:00+00:00',
     initiatedAt: '2026-12-11T04:59:59+00:00', finishedAt: '2026-12-11T05:00:02+00:00',
     durationMs: 25, usage: { promptTokens: 4, completionTokens: 1, totalTokens: 5 },
-    ...(errorCode === undefined ? {} : { errorCode }),
+    ...(errorCode === null ? {} : { errorCode }),
     errorMessage,
   })
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
     const path = new URL(raw, 'http://localhost').pathname
     if (path === `/api/v1/ai/requests/${unknownLogId}`)
-      return json(detailFor(unknownLogId, undefined, fallbackReason))
+      // The server must never emit this unknown code cross-account; if it
+      // (or an older server) does, the page must drop it, not render it.
+      return json(detailFor(unknownLogId, 'vendor_audio_private_500', fallbackReason))
     if (path === `/api/v1/ai/requests/${knownLogId}`)
       return json(detailFor(knownLogId, 'upstream_http_429', 'AI 服务当前限流，请稍后重试。'))
     if (path === '/api/v1/ai/requests')
