@@ -632,7 +632,7 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
 
         public HealPauseGate() => Interceptor = new HealPauseInterceptor(this);
 
-        public HealPauseInterceptor Interceptor { get; }
+        public DbCommandInterceptor Interceptor { get; }
 
         public Task Paused => _paused.Task;
 
@@ -659,7 +659,7 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
         private sealed class HealPauseInterceptor(HealPauseGate owner) : DbCommandInterceptor
         {
             public override async ValueTask<DbDataReader> ReaderExecutedAsync(
-                DbCommand command, CommandEventData eventData, DbDataReader result,
+                DbCommand command, CommandExecutedEventData eventData, DbDataReader result,
                 CancellationToken cancellationToken = default)
             {
                 if (IsHealExistenceQuery(command))
