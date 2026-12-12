@@ -2784,6 +2784,12 @@ describe('GlobalSearchPage', () => {
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
     await waitFor(() => expect(screen.getByText('任务 0')).toBeTruthy())
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
+    // eslint-disable-next-line no-console
+    console.log('PREFIX-DIAG', JSON.stringify({
+      calls: searchApiMock.query.mock.calls.map((call) => [call[0].page, call[0].resultSetRevision ?? null]),
+      body: document.body.textContent?.slice(0, 900),
+    }))
     expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
     // The prefix is rebuilt continuously: page 1 identities are present and
     // the partial T20-T39 slice is replaced by the R page-2 slice.
