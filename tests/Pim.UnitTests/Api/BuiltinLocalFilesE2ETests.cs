@@ -714,6 +714,94 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
     }
 
     /// <summary>
+    /// WO-K01 #681 返修（评审 6312907471 Important 1）：旧账户只有默认云盘 A 且尚无内置行时，
+    /// 断开 A 必须在同一 DefaultLockKey 锁与同一事务内创建内置行（含根目录项）并持久化为唯一默认。
+    /// 入场直种：只有已连接云盘 A 且 IsDefault=true，用户无任何 local 行；不预先 GET 创建内置行，
+    /// 也不走合成绑定铸造（新绑定分支无默认时经 EnsureAsync 建内置行，会污染入场）。
+    /// DELETE 断开 A 成功后先直读数据库，再核列表与附件落点：
+    /// 修复前候选（连接云盘/已有 local 行）皆空仍成功并以零默认提交 → RED（新内置行与持久化默认皆缺失）；
+    /// 修复后锁内无候选时按 BuiltinLocalAccount 现有规则在同锁同事务内建行并落默认。
+    /// </summary>
+    [SkippableFact]
+    public async Task DisconnectOnlyDefaultCloud_WithoutBuiltinRow_CreatesBuiltinDefaultInLock()
+    {
+        RealDbTestConnection.SkipIfUnavailable();
+        PimDbContext.RegisterModuleAssembly(typeof(FileProviderEntity).Assembly);
+        await using var temp = await TempMigrationDatabase.CreateAsync("k01_disc_nolocal");
+        await temp.MigrateAsync();
+        var graph = new SyntheticGraphClient();
+        var root = Path.Combine(Path.GetTempPath(), "pim-k01-disc-nolocal-http", Guid.NewGuid().ToString("N"));
+        var healGate = new HealPauseGate();
+        using var factory = CreateRealDbFactory(temp.ConnectionString, root, graph, healGate);
+        try
+        {
+            var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, "k01-discnolocal-owner");
+            using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+            var builtinId = Pim.Module.Files.Providers.Local.LocalFileProvider.IdFor(owner.UserId);
+
+            // 入场（直种，不经 GET/绑定）：唯一已连接默认云盘 A，用户无任何 local 行。
+            var cloudId = Guid.NewGuid();
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                db.Set<FileProviderEntity>().Add(new FileProviderEntity
+                {
+                    Id = cloudId, UserId = owner.UserId, Provider = "onedrive",
+                    AccountId = "acc-k01", AccountName = "K01 User",
+                    Status = "connected", IsDefault = true,
+                });
+                await db.SaveChangesAsync();
+                var seeded = await db.Set<FileProviderEntity>().AsNoTracking()
+                    .Where(r => r.UserId == owner.UserId).ToListAsync();
+                Assert.Single(seeded);
+                Assert.Equal(cloudId, seeded[0].Id);
+                Assert.Empty(seeded.Where(r => r.Provider == "local"));
+            }
+
+            // 断开唯一默认云盘；返回后立即直读库（不经 GET/附件治愈）。
+            var disconnected = await client.DeleteAsync($"/api/v1/files/providers/{cloudId}");
+            Assert.Equal(HttpStatusCode.OK, disconnected.StatusCode);
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+                var rows = await db.Set<FileProviderEntity>().AsNoTracking()
+                    .Where(r => r.UserId == owner.UserId).ToListAsync();
+                Assert.DoesNotContain(rows, r => r.Id == cloudId);
+                var locals = rows.Where(r => r.Provider == "local").ToList();
+                var local = Assert.Single(locals);
+                Assert.Equal(builtinId, local.Id);
+                Assert.Equal("connected", local.Status);
+                Assert.Equal("builtin", local.AccountId);
+                var defaults = rows.Where(r => r.IsDefault).ToList();
+                Assert.Single(defaults);
+                Assert.Equal(builtinId, defaults[0].Id);
+                var rootItem = await db.Set<FileItemEntity>().AsNoTracking()
+                    .SingleAsync(i => i.ProviderId == builtinId);
+                Assert.Equal(Pim.Module.Files.Providers.Local.LocalFileStore.RootId, rootItem.ExternalFileId);
+                Assert.Equal("/", rootItem.Path);
+                Assert.Equal("folder", rootItem.ItemType);
+            }
+
+            // 正式列表：新建内置为唯一默认；附件落点与持久化默认一致（进内置、Graph 零写入）。
+            var listed = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
+            Assert.Single(listed.Where(p => p.IsDefault));
+            Assert.True(listed.Single(p => p.Id == builtinId).IsDefault);
+            using (var scope = factory.Services.CreateScope())
+            {
+                var store = scope.ServiceProvider.GetRequiredService<Pim.Core.Storage.IFileAttachmentStore>();
+                var stored = await store.StoreAsync(owner.UserId, "k01/disc-nolocal.txt", new MemoryStream("nolocal!"u8.ToArray()), "text/plain", 8);
+                Assert.Equal(builtinId, stored.ProviderId);
+                Assert.Equal("local", stored.ProviderKey);
+                Assert.Empty(graph.PutNewFileCalls);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    /// <summary>
     /// WO-K01 #680 合后跟进（评审 6312714069 Important 1）：断开唯一默认云盘后，
     /// 同锁同事务内须把已连接内置行持久化为默认，不得以零默认提交、靠后续 GET 治愈掩盖。
     /// 入场：local connected IsDefault=false，唯一已连接云盘 A 为默认，无其他已连接云盘。
