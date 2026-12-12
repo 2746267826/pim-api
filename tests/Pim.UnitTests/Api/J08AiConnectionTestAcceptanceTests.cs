@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
@@ -12,6 +13,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Logging;
 using Pim.Core.Ai;
 using Pim.Core.Common;
+using Pim.Infrastructure.Ai;
 using Pim.UnitTests.Harness.RealDb;
 using Xunit;
 
@@ -231,6 +233,7 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.True(mismatchResult.Result.ProviderAttempted);
         Assert.Equal(1, host.Provider.Calls("asr-mismatch"));
         Assert.Contains("input_audio", host.Provider.Body("asr-mismatch"), StringComparison.Ordinal);
+        AssertBuiltInAudioWireBody(host.Provider.Body("asr-mismatch"));
 
         var matching = await CreateModelAsync(admin, host.Provider, "asr-match",
             "j08-asr-match-secret-" + Guid.NewGuid().ToString("N"),
@@ -242,6 +245,20 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, matchResult.StatusCode);
         Assert.Equal(AiConnectionTestStatus.Succeeded, matchResult.Result!.Status);
         Assert.Equal(1, host.Provider.Calls("asr-match"));
+
+        var empty = await CreateModelAsync(admin, host.Provider, "asr-empty",
+            "j08-asr-empty-secret-" + Guid.NewGuid().ToString("N"),
+            capabilities: [AiModelCapability.Transcription], model: "mimo-v2.5-asr",
+            asrPresetId: "mimo-asr");
+        var emptyResult = await PostTestAsync(admin, empty.Id, Guid.NewGuid(), empty.Revision,
+            AiModelCapability.Transcription);
+
+        Assert.Equal(HttpStatusCode.OK, emptyResult.StatusCode);
+        Assert.Equal(AiConnectionTestStatus.Failed, emptyResult.Result!.Status);
+        Assert.Equal("asr_probe_mismatch", emptyResult.Result.ErrorCode);
+        Assert.True(emptyResult.Result.ProviderAttempted);
+        Assert.Equal(1, host.Provider.Calls("asr-empty"));
+        AssertBuiltInAudioWireBody(host.Provider.Body("asr-empty"));
     }
 
     [SkippableFact]
@@ -303,6 +320,26 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         var session = await AuthRegistrationTestHost.SeedAndLoginAsync(host.Factory,
             prefix + "-" + Guid.NewGuid().ToString("N"), "admin");
         return AuthRegistrationTestHost.Authed(host.Factory, session.AccessToken);
+    }
+
+    private static void AssertBuiltInAudioWireBody(string body)
+    {
+        using var document = JsonDocument.Parse(body);
+        var data = document.RootElement.GetProperty("messages").EnumerateArray()
+            .SelectMany(message => message.GetProperty("content").EnumerateArray())
+            .Where(part => part.TryGetProperty("type", out var type) && type.GetString() == "input_audio")
+            .Select(part => part.GetProperty("input_audio"))
+            .Single();
+        Assert.Equal("mp3", data.GetProperty("format").GetString());
+        var encoded = data.GetProperty("data").GetString();
+        Assert.NotNull(encoded);
+        var payload = encoded!.Contains(',')
+            ? encoded[(encoded.IndexOf(',') + 1)..]
+            : encoded;
+        var bytes = Convert.FromBase64String(payload);
+        Assert.Equal(ConnectionTestMedia.Audio, bytes);
+        Assert.Equal(ConnectionTestMedia.AudioSha256,
+            Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
     }
 
     private static async Task<AiModelDto> CreateModelAsync(HttpClient admin, J08LoopbackProvider provider,
@@ -481,6 +518,8 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
                     return Results.Json(Completion("OK"));
                 case "asr-match":
                     return Results.Json(Completion("Connection test."));
+                case "asr-empty":
+                    return Results.Json(Completion(""));
                 case "revision":
                 case "text-main":
                 case "vision":

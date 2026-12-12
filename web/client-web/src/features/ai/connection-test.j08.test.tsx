@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter } from 'react-router'
+import { AiSettingsPage } from './ai-settings-page'
 import { ConnectionTestDialog } from './connection-test'
 import type { Capability, ConnectionTestResult, Model } from './api'
 
@@ -9,10 +12,18 @@ const fixture = vi.hoisted(() => ({
   api: {
     testConnection: vi.fn(),
     connectionTestLatest: vi.fn(),
+    models: vi.fn(),
+    settings: vi.fn(),
+    connections: vi.fn(),
+    connectionTests: vi.fn(),
   },
 }))
 
 vi.mock('./api', () => ({ aiApi: fixture.api }))
+vi.mock('@/features/auth/auth-context', () => ({
+  useAuth: () => ({ user: { id: '11111111-1111-4111-8111-111111111111', role: 'admin' } }),
+}))
+vi.mock('@/lib/notify', () => ({ notifySuccess: vi.fn(), notifyError: vi.fn() }))
 
 const modelId = '11111111-1111-4111-8111-111111111111'
 const revision = '22222222-2222-4222-8222-222222222222'
@@ -57,9 +68,34 @@ function open(value: Model = model) {
   return render(<ConnectionTestDialog model={value} close={() => undefined} />)
 }
 
+let pageClient: QueryClient | undefined
+
+function openSettings() {
+  pageClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: 0 } },
+  })
+  return render(
+    <MemoryRouter initialEntries={['/settings/ai']}>
+      <QueryClientProvider client={pageClient}>
+        <AiSettingsPage />
+      </QueryClientProvider>
+    </MemoryRouter>,
+  )
+}
+
 beforeEach(() => {
   vi.resetAllMocks()
   fixture.api.connectionTestLatest.mockResolvedValue(null)
+  fixture.api.models.mockResolvedValue([model])
+  fixture.api.settings.mockResolvedValue({
+    revision,
+    enabled: true,
+    textModelId: modelId,
+    visionModelId: null,
+    transcriptionModelId: null,
+  })
+  fixture.api.connections.mockResolvedValue([])
+  fixture.api.connectionTests.mockResolvedValue([])
   Object.defineProperties(HTMLElement.prototype, {
     hasPointerCapture: { configurable: true, value: () => false },
     setPointerCapture: { configurable: true, value: () => undefined },
@@ -68,7 +104,11 @@ beforeEach(() => {
   })
 })
 
-afterEach(() => cleanup())
+afterEach(() => {
+  cleanup()
+  pageClient?.clear()
+  pageClient = undefined
+})
 
 describe('J08 连接测试对话框', () => {
   it('按 modelId、revision 与 capability 读取最近结果，切换能力后重新读取', async () => {
@@ -155,6 +195,55 @@ describe('J08 连接测试对话框', () => {
     await userEvent.click(screen.getByRole('button', { name: '用同一标识核对' }))
     expect(await screen.findByText('测试进行中')).toBeTruthy()
     expect(screen.getByText('本次未发送服务商请求，不产生服务商费用。')).toBeTruthy()
+  })
+
+  it('关闭并重开同一模型、修订与能力时保留待核对身份，旧成功记录不能冒充当前请求', async () => {
+    const oldRequestId = '66666666-6666-4666-8666-666666666666'
+    const oldSuccess = result({ clientRequestId: oldRequestId, replayed: true })
+    fixture.api.connectionTestLatest.mockResolvedValueOnce(null)
+    fixture.api.testConnection.mockRejectedValue(new Error('网络中断，结果未确认'))
+    openSettings()
+
+    await userEvent.click(await screen.findByRole('button', { name: '测试连接 连接测试模型' }))
+    let dialog = screen.getByRole('dialog')
+    await waitFor(() => expect(fixture.api.connectionTestLatest)
+      .toHaveBeenCalledWith(modelId, revision, 'Text'))
+    await userEvent.click(within(dialog).getByRole('checkbox', {
+      name: /我已核对模型、地址与能力/,
+    }))
+    await userEvent.click(within(dialog).getByRole('button', { name: '开始测试' }))
+    expect(await within(dialog).findByText(/测试请求标识已保留/)).toBeTruthy()
+    const posted = fixture.api.testConnection.mock.calls[0] as
+      | [string, { clientRequestId: string }]
+      | undefined
+    expect(posted).toBeDefined()
+    const currentRequestId = posted![1].clientRequestId
+    expect(currentRequestId).not.toBe(oldRequestId)
+
+    await userEvent.click(within(dialog).getAllByRole('button', { name: '关闭' })[0]!)
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    fixture.api.connectionTestLatest.mockImplementation(async (
+      _modelId: string, _revision: string, _capability: Capability, requestIdentity?: string,
+    ) => requestIdentity ? null : oldSuccess)
+
+    await userEvent.click(screen.getByRole('button', { name: '测试连接 连接测试模型' }))
+    dialog = screen.getByRole('dialog')
+    await waitFor(() => expect(fixture.api.connectionTestLatest).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(within(dialog).queryByText(/正在读取当前修订/)).toBeNull())
+    expect(within(dialog).queryByText('连接成功')).toBeNull()
+    expect(await within(dialog).findByText(/测试请求标识已保留/)).toBeTruthy()
+
+    fixture.api.connectionTestLatest.mockResolvedValueOnce(result({
+      clientRequestId: currentRequestId,
+      status: 'Running',
+      responsePreview: null,
+      providerAttempted: false,
+    }))
+    await userEvent.click(within(dialog).getByRole('button', { name: '用同一标识核对' }))
+    expect(fixture.api.connectionTestLatest).toHaveBeenLastCalledWith(
+      modelId, revision, 'Text', currentRequestId)
+    expect(await within(dialog).findByText('测试进行中')).toBeTruthy()
+    expect(fixture.api.testConnection).toHaveBeenCalledTimes(1)
   })
 
   const statuses: Array<{

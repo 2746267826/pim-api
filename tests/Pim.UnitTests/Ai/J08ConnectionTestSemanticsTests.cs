@@ -90,6 +90,12 @@ public sealed class J08ConnectionTestSemanticsTests
         Assert.Equal(AiConnectionTestStatus.Succeeded, probe.Status);
         Assert.True(probe.ProviderAttempted);
         Assert.Equal(4, provider.Calls);
+
+        var recovered = await host.Service.TestAsync(host.Model.Id,
+            new(Guid.NewGuid(), host.Model.Revision, AiModelCapability.Text), default);
+        Assert.Equal(AiConnectionTestStatus.Succeeded, recovered.Status);
+        Assert.True(recovered.ProviderAttempted);
+        Assert.Equal(5, provider.Calls);
     }
 
     private sealed class ServiceHost : IAsyncDisposable
