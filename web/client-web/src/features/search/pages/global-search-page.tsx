@@ -731,9 +731,19 @@ export function GlobalSearchPage() {
   const failurePages = merged.failurePages
   const fetchNextPage = search.fetchNextPage
   const loadedPage = search.data?.pages.at(-1)?.page ?? 0
+  // An explicitly expired group failure stops every later page until reload.
+  // A loaded window that still has a domain failure but no complete revision
+  // also holds paging: continuing could fetch a later slice of the recovered
+  // set and dedupe away the recovered domain's first page. Retrying the
+  // failed domain folds its recovered total and revision back in; windows
+  // without any failure keep the legacy revisionless paging protocol.
+  const pagingHeld = pages.some((loaded) =>
+    loaded.groups.some((group) => isExpiredGroupFailure(group.failure))) ||
+    (!latestResultRevision && groups.some((group) => group.failure))
 
   useEffect(() => {
     if (!query
+      || pagingHeld
       || snapshotReloadingRef.current
       || page <= loadedPage
       || search.isPending
@@ -748,6 +758,7 @@ export function GlobalSearchPage() {
     fetchNextPage,
     loadedPage,
     page,
+    pagingHeld,
     query,
     search.hasNextPage,
     search.isError,
@@ -806,7 +817,7 @@ export function GlobalSearchPage() {
   }
 
   async function loadMore() {
-    if (!search.hasNextPage || search.isFetchingNextPage) return
+    if (pagingHeld || !search.hasNextPage || search.isFetchingNextPage) return
     const requestedWindow = searchWindow
     // Always append the page after the last successfully loaded one. On a failed
     // append the URL must stay on the last loaded page so retry asks for the same
@@ -1060,7 +1071,7 @@ export function GlobalSearchPage() {
         return {
           message: group.failure!.message,
           code: group.failure!.code,
-          status: 409,
+          status: null,
           correlationId: group.failure!.correlationId,
         }
       }
@@ -1450,7 +1461,7 @@ export function GlobalSearchPage() {
                 onReload={() => void reloadAfterSnapshotConflict()}
               />
             )}
-            {appendError && !visibleSnapshotConflict && (
+            {appendError && !visibleSnapshotConflict && !pagingHeld && (
               <InlineAlert tone="crit">
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="min-w-0 flex-1">
@@ -1468,7 +1479,7 @@ export function GlobalSearchPage() {
                 </div>
               </InlineAlert>
             )}
-            {!appendError && !visibleSnapshotConflict && search.hasNextPage && (
+            {!appendError && !visibleSnapshotConflict && !pagingHeld && search.hasNextPage && (
               <div className="flex justify-center border-t border-divider pt-3">
                 <Button
                   size="sm"

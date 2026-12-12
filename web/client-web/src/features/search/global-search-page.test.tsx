@@ -2490,7 +2490,7 @@ describe('GlobalSearchPage', () => {
     expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
   })
 
-  it('keeps a recovered first page when a later page first obtains the full revision', async () => {
+  it('holds later pages until a failed first page recovers the full revision', async () => {
     const taskItem = (id: string, title: string) => result(
       'task',
       id,
@@ -2514,6 +2514,7 @@ describe('GlobalSearchPage', () => {
     const tasksNext20 = Array.from({ length: 20 }, (_, index) =>
       taskItem(taskIdAt(index + 20), `任务 ${index + 20}`))
 
+    const revision = '9'.repeat(64)
     const partialFirst = {
       ...response([
         {
@@ -2533,15 +2534,6 @@ describe('GlobalSearchPage', () => {
       ], 1, 2),
       totalCount: 40,
     }
-    const partialSecond = {
-      ...response([
-        group('note', '笔记', notes, 20),
-        group('task', '任务', tasksFirst20, 40),
-        group('event', '日程', [], 0),
-      ], 2, 3),
-      totalCount: 60,
-      resultSetRevision: '9'.repeat(64),
-    }
     const recoveredFirst = {
       ...response([
         group('note', '笔记', notes, 20),
@@ -2549,57 +2541,58 @@ describe('GlobalSearchPage', () => {
         group('event', '日程', [], 0),
       ], 1, 3),
       totalCount: 60,
-      resultSetRevision: '9'.repeat(64),
+      resultSetRevision: revision,
     }
-    const thirdPage = {
+    const secondPage = {
       ...response([
         group('note', '笔记', [], 20),
         group('task', '任务', tasksNext20, 40),
         group('event', '日程', [], 0),
-      ], 3, 3),
+      ], 2, 3),
       totalCount: 60,
-      resultSetRevision: '9'.repeat(64),
+      resultSetRevision: revision,
     }
     searchApiMock.query
       .mockResolvedValueOnce(partialFirst)
-      .mockResolvedValueOnce(partialSecond)
       .mockResolvedValueOnce(recoveredFirst)
-      .mockResolvedValueOnce(thirdPage)
+      .mockResolvedValueOnce(secondPage)
 
     page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created')
 
     expect(await screen.findByText('任务 0')).toBeTruthy()
     expect(screen.getByText('笔记服务暂时不可用')).toBeTruthy()
     expect(screen.queryByText('恢复笔记 0')).toBeNull()
-
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+    // The partial first page has no complete revision yet: later pages stay
+    // held so a recovered domain cannot be silently deduped away. The user
+    // first retries the failed domain, then paging resumes under revision R.
+    expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
     await waitFor(() => expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
-      .toEqual([1, 2]))
-    expect(screen.queryByText('恢复笔记 0')).toBeNull()
-    expect(screen.queryByText('笔记服务暂时不可用')).toBeTruthy()
+      .toEqual([1]))
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
 
     expect(await screen.findByText('恢复笔记 0')).toBeTruthy()
     expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
-    // Each identity appears exactly once after the prefix rebuild: the 20
-    // recovered notes plus the 20 already-loaded tasks from the partial pages.
     expect(screen.getAllByText('恢复笔记 0')).toHaveLength(1)
     expect(screen.getAllByText('任务 0')).toHaveLength(1)
     expect(screen.getByText('已加载 40 / 60 条')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls[2]?.[0]).toMatchObject({
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 1])
+    expect(searchApiMock.query.mock.calls[1]?.[0]).toMatchObject({
       page: 1,
       sort: 'recent_created',
     })
-    expect(searchApiMock.query.mock.calls[2]?.[0]).not.toHaveProperty('resultSetRevision')
+    expect(searchApiMock.query.mock.calls[1]?.[0]).not.toHaveProperty('resultSetRevision')
 
     await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
     expect(await screen.findByText('任务 39')).toBeTruthy()
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 1, 2])
     expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({
-      page: 3,
+      page: 2,
       sort: 'recent_created',
-      resultSetRevision: '9'.repeat(64),
+      resultSetRevision: revision,
     })
+    expect(screen.getAllByText('恢复笔记 0')).toHaveLength(1)
     expect(screen.getAllByText('任务 39')).toHaveLength(1)
+    expect(screen.getByText('已加载 60 / 60 条')).toBeTruthy()
   })
 })
