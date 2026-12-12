@@ -737,8 +737,9 @@ export function GlobalSearchPage() {
   // set and dedupe away the recovered domain's first page. Retrying the
   // failed domain folds its recovered total and revision back in; windows
   // without any failure keep the legacy revisionless paging protocol.
-  const pagingHeld = pages.some((loaded) =>
-    loaded.groups.some((group) => isExpiredGroupFailure(group.failure))) ||
+  const pagingHeld = snapshotReloadingRef.current ||
+    pages.some((loaded) =>
+      loaded.groups.some((group) => isExpiredGroupFailure(group.failure))) ||
     (!latestResultRevision && groups.some((group) => group.failure))
 
   useEffect(() => {
