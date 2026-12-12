@@ -306,7 +306,7 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
         public Task<string?> GetThumbnailUrlAsync(string accessToken, string itemId, string size, CancellationToken ct = default)
             => Task.FromResult<string?>("https://thumb.k01.example.com/medium");
 
-        public Task<string?> GetPreviewUrlAsync(string accessToken, string itemId, string size, CancellationToken ct = default)
+        public Task<string?> GetPreviewUrlAsync(string accessToken, string itemId, CancellationToken ct = default)
             => Task.FromResult<string?>("https://preview.k01.example.com/embed");
 
         public Task<Pim.Module.Files.Providers.OneDriveSmallContent?> DownloadSmallAsync(string accessToken, string itemId, long maxBytes, CancellationToken ct = default)
