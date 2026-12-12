@@ -67,7 +67,11 @@ function capture(row: CallDetail, meta: Record<string, unknown>) {
   }
 }
 
-export function CallRecordContent({ row, viewer }: { row: CallDetail; viewer: string }) {
+export function CallRecordContent({ row, viewer, allowMaterials = true }: {
+  row: CallDetail
+  viewer: string
+  allowMaterials?: boolean
+}) {
   const messages = useMemo(() => readMessages(row.requestMessagesJson), [row.requestMessagesJson])
   const meta = jsonObject(row.metadataJson)
   const evidence = capture(row, meta)
@@ -88,9 +92,9 @@ export function CallRecordContent({ row, viewer }: { row: CallDetail; viewer: st
         <h4 className="text-xs font-medium text-text-2">{Object.hasOwn(roleNames, message.role) ? roleNames[message.role] : message.role}</h4>
         {message.parts.map((part, j) => <pre key={j} className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-sm">{part}</pre>)}
       </div>) : <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-sm">{row.requestMessagesJson || '—'}</pre>}
-      {vision && <CallImages logId={row.id} owner={row.userId} viewer={viewer} running={running} />}
+      {vision && allowMaterials && <CallImages logId={row.id} owner={row.userId} viewer={viewer} running={running} />}
       {isUrl && <p className="break-all text-xs text-text-3">PIM 预检：{flag(meta.urlPreflightVerified, '已核验', '未核验')} · 服务商读取字节：{flag(meta.providerFetchVerified, '已核验', '未核验')} · 预检 SHA256：{field(meta.urlPreflightSha256)}</p>}
-      {asr && <CallAudio key={`${row.id}/${running}`} logId={row.id} owner={row.userId} viewer={viewer}
+      {asr && allowMaterials && <CallAudio key={`${row.id}/${running}`} logId={row.id} owner={row.userId} viewer={viewer}
         running={running} label={isUrl ? 'PIM 预检音频' : '本次原音频'} />}
       {meta.recordFormat === 'sdk-audio-v1' && Array.isArray(meta.audioInputsSha256) && <div className="text-xs text-text-3">
         <p className="break-all">来源笔记 {field(meta.audioContextNoteId)} · 材料版本 {field(meta.audioContextSourceVersionId)}</p>

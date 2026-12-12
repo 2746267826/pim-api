@@ -45,12 +45,26 @@ public static class AiEndpoints
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(500);
 
-        group.MapGet("/requests/{id:guid}", async (Guid id, [FromServices] IAiUsageService usage, CancellationToken ct) =>
+        group.MapGet("/requests/{id:guid}", async (
+            Guid id,
+            [FromServices] IAiUsageService usage,
+            [FromServices] ICurrentUserService currentUser,
+            CancellationToken ct) =>
         {
-            var detail = await usage.GetRequestDetailAsync(id, ct);
-            return detail is null
-                ? Results.NotFound(ApiResponse<string>.Error(404, "AI 请求日志不存在。"))
-                : Results.Ok(ApiResponse<AiRequestLogDetailDto>.Ok(detail));
+            if (currentUser.UserId is not Guid requesterUserId)
+            {
+                return Results.Unauthorized();
+            }
+
+            var detail = await usage.GetRequestDetailAsync(id, requesterUserId, ct);
+            if (detail is null)
+            {
+                return Results.NotFound(ApiResponse<string>.Error(404, "AI 请求日志不存在。"));
+            }
+
+            return detail.Complete is not null
+                ? Results.Ok(ApiResponse<AiRequestLogDetailDto>.Ok(detail.Complete))
+                : Results.Ok(ApiResponse<AiRequestLogDiagnosticDto>.Ok(detail.Diagnostic!));
         })
         .Produces<ApiResponse<AiRequestLogDetailDto>>(200)
         .Produces(401)

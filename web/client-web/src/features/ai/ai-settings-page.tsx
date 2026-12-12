@@ -33,6 +33,49 @@ function State({ value }: { value: string }) {
   return <StatusBadge dot={false} tone={value === 'Succeeded' ? 'ok' : ['Running', 'Queued', 'Cancelling'].includes(value) ? 'info' : ['Blocked', 'Cancelled', 'Incomplete', 'TimedOut'].includes(value) ? 'warn' : 'crit'}>{states[value as keyof typeof states] ?? value}</StatusBadge>
 }
 const errorText = (error: unknown) => error instanceof Error ? error.message : '请求失败，请稍后重试'
+const publicDiagnosticReasons = new Set([
+  'AI 服务拒绝了本次调用。',
+  'AI 服务未找到本次调用所需的资源。',
+  'AI 服务响应超时，请稍后重试。',
+  'AI 服务当前限流，请稍后重试。',
+  'AI 服务暂时不可用，请稍后重试。',
+  'AI 服务未能处理本次调用。',
+  'AI 调用未成功，请稍后重试。',
+  'AI 调用超时，结果可能未确认。',
+  'AI 服务未能返回完整结果。',
+  'AI 模型配置当前不可用。',
+  'AI 服务繁忙，请稍后重试。',
+  'AI 服务暂时熔断，请稍后重试。',
+  '已达到 AI 用量限制。',
+  '调用已取消。',
+  'AI 调用结果未确认。',
+  'AI 调用被阻止。',
+  'AI 返回内容未通过校验。',
+])
+const publicDiagnosticReason = (value: string | null | undefined) =>
+  value && publicDiagnosticReasons.has(value) ? value : null
+// Cross-account error codes: only the server-confirmed public set may show.
+// Keep this in step with AiUsageService.PublicDiagnosticErrorCode: the
+// named public codes plus the upstream_http_<3-digit status> family. Any
+// other code (older server, unknown upstream or historical internal code)
+// is dropped entirely so it is never rendered for another account.
+const publicDiagnosticCodes = new Set([
+  'provider_timeout', 'provider_timeout_unknown', 'provider_timeout_outcome_unknown',
+  'worker_timeout', 'worker_timeout_before_send', 'url_preflight_timeout', 'timeout',
+  'provider_error', 'provider_incomplete', 'incomplete_output', 'output_limit_reached',
+  'response_too_large', 'asr_request_mismatch', 'audio_manifest_mismatch', 'image_manifest_mismatch',
+  'configuration_unavailable', 'busy', 'circuit_open',
+  'usage_limit_blocked', 'usage_limit_reached', 'usage_limit_unknown', 'usage_limit_busy',
+  'user_cancelled', 'user_cancelled_before_send', 'user_cancel_requested',
+  'user_cancel_outcome_unknown', 'user_cancel_late', 'caller_disconnect',
+  'outcome_unknown', 'preparation_interrupted', 'worker_lost_outcome_unknown',
+])
+const publicDiagnosticCode = (value: string | null | undefined) => {
+  if (!value) return null
+  const code = value.trim().toLowerCase()
+  if (/^upstream_http_\d{3}$/.test(code)) return code
+  return publicDiagnosticCodes.has(code) ? code : null
+}
 
 function ConnectionTestBadge({ model, tests }: { model: Model; tests: ConnectionTestSummary[] }) {
   const latest = tests.filter((test) => test.modelId === model.id)
@@ -310,10 +353,14 @@ function Detail({ id, prefix, close }: { id: string; prefix: string[]; close: ()
       const row = await aiApi.detail(id, signal)
       if (row.id !== id) throw new Error('返回的调用标识与所选记录不符。')
       const owned = row.userId === viewer
-      // Keep another account's body and free-text errors out of the client query cache.
+      // Cross-account data is already server-projected. Keep the local allowlist and
+      // reject unknown free text so an older or misconfigured server cannot leak it.
       return { id: row.id, model: owned ? row.modelProfileName ?? row.model : row.model,
         status: row.status, startedAt: row.startedAt, durationMs: row.durationMs, usage: row.usage,
-        errorCode: row.errorCode, content: owned ? row : null }
+        purpose: row.purpose, userId: row.userId, initiatedAt: row.initiatedAt, finishedAt: row.finishedAt,
+        errorCode: owned ? row.errorCode : publicDiagnosticCode(row.errorCode),
+        errorMessage: owned ? row.errorMessage : publicDiagnosticReason(row.errorMessage),
+        content: owned ? row : null, owned }
     },
     refetchInterval: q => q.state.data?.status === 'Running' ? 3000 : false,
   })
@@ -327,8 +374,22 @@ function Detail({ id, prefix, close }: { id: string; prefix: string[]; close: ()
           <div className="flex flex-wrap items-center gap-3"><State value={row.status} />
             <span className="break-all text-xs text-text-3">调用标识：{row.id}</span></div>
           <p className="text-xs text-text-3">输入 Token {row.usage?.promptTokens ?? '未上报'} · 输出 Token {row.usage?.completionTokens ?? '未上报'} · 总 Token {row.usage?.totalTokens ?? '未上报'} · 耗时 {row.durationMs == null ? '未记录' : `${row.durationMs}ms`} · 费用 {row.usage?.estimatedCost == null ? '未知' : `${row.usage.estimatedCost} ${row.usage.currency ?? '（币种未提供）'}（估算）`}</p>
+          <p className="break-all text-xs text-text-3">用途 {row.purpose} · 模型 {row.model} · 归属 {row.userId ?? '—'}</p>
+          <p className="break-all text-xs text-text-3">发起 {row.initiatedAt ? formatTime(row.initiatedAt) : '—'} · 完成 {row.finishedAt ? formatTime(row.finishedAt) : '—'} · 耗时 {row.durationMs == null ? '—' : `${row.durationMs}ms`}</p>
           {row.errorCode && <p className="break-all text-xs text-text-3">错误代码：{row.errorCode}</p>}
-          {row.content ? <CallRecordContent row={row.content} viewer={viewer} /> : <p>仅显示排障信息</p>}
+          {row.content ? <CallRecordContent row={row.content} viewer={viewer} /> : <section aria-label="仅显示排障信息" className="space-y-3 rounded-ctl border border-border p-4">
+            <p className="text-sm font-medium text-text-1">仅显示排障信息</p>
+            <p className="text-xs leading-5 text-text-3">当前账号不是该调用的归属账号，仅展示公开排障字段；本人内容与材料不会读取。</p>
+            {row.errorMessage && <p role="alert" className="rounded-ctl bg-surface p-3 text-sm text-text-2">{row.errorMessage}</p>}
+            <dl className="grid gap-2 text-xs text-text-3 sm:grid-cols-2">
+              <div><dt>提示词与材料</dt><dd>—</dd></div>
+              <div><dt>模型回复</dt><dd>—</dd></div>
+              <div><dt>请求与回复快照</dt><dd>—</dd></div>
+              <div><dt>解析结果、Schema 与元数据</dt><dd>—</dd></div>
+              <div><dt>来源对象</dt><dd>—</dd></div>
+              <div><dt>材料请求</dt><dd>未发起</dd></div>
+            </dl>
+          </section>}
         </>}
       </DialogBody>
       <DialogFooter><Button variant="secondary" onClick={close}>关闭</Button></DialogFooter>
