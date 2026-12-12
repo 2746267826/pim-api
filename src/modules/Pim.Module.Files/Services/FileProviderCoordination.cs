@@ -140,6 +140,11 @@ public static class FileProviderLookup
             if (explicitDefault.Status != "connected") throw new Pim.Core.Exceptions.DomainException(5322, "默认文件来源不可用，请重新连接或明确切换默认存储");
             return explicitDefault;
         }
+        if (providerKey is null)
+        {
+            var builtin = await BuiltinLocalAccount.EnsureAsync(db, userId, ct);
+            return await db.Set<FileProviderEntity>().SingleAsync(row => row.Id == builtin.Id && row.UserId == userId, ct);
+        }
         var connected = await query.Where(row => row.Status == "connected")
             .OrderBy(row => row.Provider == "local")
             .ThenBy(row => row.CreatedAt)

@@ -45,8 +45,7 @@ public sealed class FileProviderBindingService(
                 .Select(group => new { ProviderId = group.Key, Total = (long)group.Count() })
                 .ToDictionaryAsync(item => item.ProviderId, item => item.Total, ct);
 
-        var effectiveDefault = providers.FirstOrDefault(provider => provider.IsDefault)
-            ?? providers.Where(provider => provider.Status == "connected").OrderBy(provider => provider.Provider == "local").ThenBy(provider => provider.CreatedAt).FirstOrDefault();
+        var effectiveDefault = providers.FirstOrDefault(provider => provider.IsDefault);
         return providers
             .Select(provider => MapProvider(
                 provider,

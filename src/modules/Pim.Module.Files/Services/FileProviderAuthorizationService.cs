@@ -389,14 +389,16 @@ public sealed class FileProviderAuthorizationService
             existingSameAccount.ClientId = provider.ClientId ?? existingSameAccount.ClientId;
 
             // 复用的行可能不是默认落点（例如它在迁移回填时处于 expired、本来是 false）。
-            // 若整个用户没有任何默认账号，这里必须补上，否则附件/闪念会「没有落点」。
+            // WO-K01：用户已有默认（包括内置存储）时原默认不动；仅当全用户无默认时才补位，
+            // 且补位必须经 BuiltinLocalAccount 落库为默认，避免新连接云盘抢占原默认。
             var userHasDefault = await _db.Set<FileProviderEntity>()
                 .AnyAsync(row => row.UserId == existingSameAccount.UserId
                     && row.IsDefault
                     && row.Id != existingSameAccount.Id, ct);
             if (!userHasDefault)
             {
-                existingSameAccount.IsDefault = true;
+                var builtin = await BuiltinLocalAccount.EnsureAsync(_db, existingSameAccount.UserId, ct);
+                _ = builtin;
             }
 
             _db.Set<FileProviderEntity>().Remove(provider);
@@ -414,8 +416,7 @@ public sealed class FileProviderAuthorizationService
             .AnyAsync(row => row.UserId == provider.UserId && row.IsDefault && row.Id != provider.Id, ct);
         if (!hasDefault)
         {
-            // 第一个连接成功的账号自动成为默认落点
-            provider.IsDefault = true;
+            await BuiltinLocalAccount.EnsureAsync(_db, provider.UserId, ct);
         }
 
         await _db.SaveChangesAsync(ct);
