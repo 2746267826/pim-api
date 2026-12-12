@@ -430,10 +430,11 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
         {
             var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, "k01-atomic-owner");
             using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
-            // 与产品派生一致的同用户 advisory lock 键（两 int 形态：高 32 位为
-            // 固定域命名空间，低 32 位为 userId 首 4 字节）。本例本地派生，不引用
-            // 产品成员，确保旧基线也能编译并跑出业务 RED。
-            var key = ((long)0x4B3031 << 32) | (uint)BitConverter.ToInt32(owner.UserId.ToByteArray(), 0);
+            // 与产品修复后派生一致的同用户 advisory lock 键：UserSessionLock.KeyFor
+            //（高低 64 位异或、满 128 位熵、跨进程稳定）。外锁须与产品同键，本例直接
+            // 引用该既有原语（基线代码已有此原语，不构成产品新成员依赖），
+            // 修复前三条交错据此在旧基线成立并跑出业务 RED。
+            var key = Pim.Infrastructure.Auth.UserSessionLock.KeyFor(owner.UserId);
 
             // 1) 旧形状入场：local=false + 已连接 onedrive=false，两行皆非默认。
             var builtinId = Pim.Module.Files.Providers.Local.LocalFileProvider.IdFor(owner.UserId);
@@ -613,7 +614,7 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
         {
             var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, "k01-rebind-owner");
             using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
-            var key = ((long)0x4B3031 << 32) | (uint)BitConverter.ToInt32(owner.UserId.ToByteArray(), 0);
+            var key = Pim.Infrastructure.Auth.UserSessionLock.KeyFor(owner.UserId);
 
             var initial = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
             var builtinId = Assert.Single(initial, p => p.Provider == "local").Id;
@@ -738,7 +739,7 @@ public sealed class BuiltinLocalFilesE2ETests : IDisposable
         {
             var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, "k01-disconnect-owner");
             using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
-            var key = ((long)0x4B3031 << 32) | (uint)BitConverter.ToInt32(owner.UserId.ToByteArray(), 0);
+            var key = Pim.Infrastructure.Auth.UserSessionLock.KeyFor(owner.UserId);
 
             var initial = await Data<List<FileProviderDto>>(await client.GetAsync("/api/v1/files/providers"));
             var builtinId = Assert.Single(initial, p => p.Provider == "local").Id;
