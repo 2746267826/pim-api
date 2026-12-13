@@ -4079,6 +4079,219 @@ async function runSyntheticPreflightSelfTest() {
     assert.equal(preflightFetch.calls.length, 1, '预检传输异常后仍继续后续预检')
   })
 
+  await test('important1-seed-proxy-preflight-header-allowlist', async () => {
+    const api = resolveApiBase(baseManifest, baseEnv)
+    const binding = createSeedBinding({ manifest: baseManifest, api, web: webBase })
+    const guard = createPreflightRouteGuard({
+      web: webBase,
+      fetchImpl: createFetchSpy(),
+    })
+    const seedFetch = createFetchSpy([{
+      match: (url, method) =>
+        method === 'GET' && url === 'http://127.0.0.1:6101/api/version',
+      respond: (url) => fakeBinaryResponse(url, fakeVersionIdentity()),
+    }], { recordHeaders: true })
+    const transport = createSeedBoundTransport({
+      binding,
+      web: webBase,
+      api,
+      fetchImpl: seedFetch,
+    })
+    transport.setPreflightGuard(guard)
+    const context = createFakeBrowserContext()
+    await transport.install(context)
+    const allowed = {
+      accept: 'application/json',
+      'accept-language': 'zh-CN',
+      'cache-control': 'no-store',
+      'user-agent': 'n02-preflight-test',
+    }
+    const result = await context.invoke(fakeBrowserRequest(
+      'http://127.0.0.1:4173/api/version',
+      {
+        headers: {
+          ...allowed,
+          'proxy-authorization': 'Basic c2VlZA==',
+          'x-n02-unknown': 'must-not-forward',
+        },
+      },
+    ))
+    assert.equal(result.fulfilled?.status, 200, '种子代理预检只读探针未完成')
+    assert.equal(seedFetch.calls.length, 1, '种子代理预检请求未到达上游')
+    const forwarded = seedFetch.calls[0].headers
+    for (const name of Object.keys(forwarded)) {
+      assert.ok(
+        Object.keys(allowed).some((candidate) =>
+          candidate.toLowerCase() === name.toLowerCase()),
+        `种子代理预检转发了非允许请求头：${name}`,
+      )
+    }
+    assert.equal(
+      forwarded['proxy-authorization'],
+      undefined,
+      '种子代理预检转发了代理凭据',
+    )
+    assert.equal(
+      forwarded['x-n02-unknown'],
+      undefined,
+      '种子代理预检转发了未知请求头',
+    )
+    const credentialHeaders = await context.invoke(fakeBrowserRequest(
+      'http://127.0.0.1:4173/api/version',
+      {
+        headers: {
+          ...allowed,
+          cookie: 'browser_seed=browser-only',
+          authorization: 'Bearer browser-session',
+          'proxy-authorization': 'Basic c2VlZA==',
+        },
+      },
+    ))
+    assert.equal(
+      credentialHeaders.aborted,
+      'blockedbyclient',
+      '种子代理预检未拒绝 Cookie/Authorization',
+    )
+    assert.equal(seedFetch.calls.length, 1, '凭据请求被拒绝后仍发送到上游')
+  })
+
+  await test('important1-preflight-phase-pinned-during-header-read', async () => {
+    const fetchSpy = createFetchSpy([{
+      match: (url, method) =>
+        method === 'GET' && url === 'http://127.0.0.1:4173/api/version',
+      respond: (url) => fakeBinaryResponse(url, fakeVersionIdentity()),
+    }], { recordHeaders: true })
+    const guard = createPreflightRouteGuard({ web: webBase, fetchImpl: fetchSpy })
+    const headersStarted = createDeferred()
+    const headers = createDeferred()
+    const request = fakeBrowserRequest('http://127.0.0.1:4173/api/version', {
+      allHeadersImpl: () => {
+        headersStarted.resolve()
+        return headers.promise
+      },
+    })
+    const result = {
+      aborted: null,
+      fulfilled: null,
+      continued: 0,
+      aborts: 0,
+      fulfills: 0,
+    }
+    const route = {
+      request: () => request,
+      continue: async () => {
+        result.continued += 1
+      },
+      abort: async (code) => {
+        result.aborted = code
+        result.aborts += 1
+      },
+      fulfill: async (response) => {
+        result.fulfilled = response
+        result.fulfills += 1
+      },
+    }
+    const pending = guard.handler(route)
+    await headersStarted.promise
+    guard.beginLoginPhase('synthetic phase advance')
+    headers.resolve({
+      accept: 'application/json',
+      authorization: 'Bearer browser-session',
+    })
+    await pending
+    assert.equal(
+      result.fulfilled,
+      null,
+      '预检期请求在阶段推进后被当作登录请求放行',
+    )
+    assert.equal(result.aborted, 'blockedbyclient', '预检期请求未 fail closed')
+    assert.equal(fetchSpy.calls.length, 0, '预检期请求在阶段推进后仍发送到上游')
+    assert.equal(
+      result.aborts + result.fulfills + result.continued,
+      1,
+      '原 route 未恰好结束一次',
+    )
+  })
+
+  await test('important1-preflight-body-timeout-terminates-route', async () => {
+    const hangingFetch = createFetchSpy([{
+      match: (url) => url === `${webBase.base}/login`,
+      respond: () => ({
+        status: 200,
+        headers: new Map([['content-type', 'text/html']]),
+        arrayBuffer: () => new Promise(() => {}),
+      }),
+    }], { recordHeaders: true })
+    const guard = createPreflightRouteGuard({
+      web: webBase,
+      fetchImpl: hangingFetch,
+      timeoutMilliseconds: 40,
+    })
+    const result = {
+      aborted: null,
+      fulfilled: null,
+      continued: 0,
+      aborts: 0,
+      fulfills: 0,
+    }
+    const route = {
+      request: () => fakeBrowserRequest(`${webBase.base}/login`, {
+        headers: { accept: 'text/html' },
+      }),
+      continue: async () => {
+        result.continued += 1
+      },
+      abort: async (code) => {
+        result.aborted = code
+        result.aborts += 1
+      },
+      fulfill: async (response) => {
+        result.fulfilled = response
+        result.fulfills += 1
+      },
+    }
+    const credentials = createCredentialSpy()
+    const startedAt = Date.now()
+    let rejection = null
+    const outcome = await Promise.race([
+      loadVerifiedInputs({
+        manifest: baseManifest,
+        env: baseEnv,
+        readCredentials: credentials.read,
+        fetchImpl: createFetchSpy([directVersionRoute]),
+        browserProbe: async () => {
+          await guard.handler(route)
+          throw guard.state.failure ?? new Error('预检正文读取未失败')
+        },
+        startModel: healthyModel,
+        probeHealthImpl: healthyProbe,
+      }).then(
+        () => 'resolved',
+        (error) => {
+          rejection = error
+          return 'rejected'
+        },
+      ),
+      sleep(1_000).then(() => 'test-timeout'),
+    ])
+    assert.equal(outcome, 'rejected', '预检正文读取无超时，route 未在期限内结束')
+    assert.ok(rejection, '预检正文超时未终止前置')
+    assert.ok(
+      Date.now() - startedAt < 1_000,
+      '预检正文超时未在期限内触发',
+    )
+    assert.equal(result.aborted, 'blockedbyclient', '预检正文超时后原 route 未 abort')
+    assert.equal(result.fulfilled, null, '预检正文超时后原 route 仍返回响应')
+    assert.equal(
+      result.aborts + result.fulfills + result.continued,
+      1,
+      '原 route 未恰好结束一次',
+    )
+    assert.equal(credentials.state.calls, 0, '预检正文超时后仍读取 seed 凭据')
+    assert.equal(hangingFetch.calls.length, 1, '预检正文超时后仍继续后续预检')
+    assert.equal(guard.state.phase, 'preflight', '预检正文超时后进入登录或工作阶段')
+  })
+
   await test('important2-concurrent-request-stops-after-first-failure', async () => {
     const harness = await createStartHarness(startTarget(), [{
       match: (url, method) =>
