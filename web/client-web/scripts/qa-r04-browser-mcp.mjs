@@ -410,6 +410,32 @@ function createBrowserTargetGuard(approvedOrigin) {
   }
 }
 
+function createBrowserGuardSession({
+  approvedOrigin,
+  entry,
+  runtimeState = runtime,
+  record = caseRecord,
+}) {
+  const guard = createBrowserTargetGuard(approvedOrigin)
+  let recorded = false
+  return {
+    guard,
+    finalize() {
+      if (recorded) return null
+      recorded = true
+      const result = guard.finalize()
+      record('browser/api-origin-guard', result.status, result.detail, {
+        ...result.evidence,
+        apiBinding: entry.binding.instanceBinding,
+        buildIdentity: entry.binding.identity,
+        staticBuildIdentity: entry.binding.staticIdentity,
+      })
+      if (result.status === 'FAIL') runtimeState.browser = 'FAILED'
+      return result
+    },
+  }
+}
+
 function initialBrowserRequestUrl(request) {
   let current = request
   for (let depth = 0; depth < 20; depth += 1) {
@@ -1188,21 +1214,7 @@ async function runBrowser(fixture, account, entry) {
   }
 
   let browser
-  let guard
-  let guardRecorded = false
-  let approvedBrowserOrigin = ''
-  const finalizeBrowserTargetGuard = () => {
-    if (!guard || guardRecorded) return
-    guardRecorded = true
-    const result = guard.finalize()
-    caseRecord('browser/api-origin-guard', result.status, result.detail, {
-      ...result.evidence,
-      apiBinding: entry.binding.instanceBinding,
-      buildIdentity: entry.binding.identity,
-      staticBuildIdentity: entry.binding.staticIdentity,
-    })
-    if (result.status === 'FAIL') runtime.browser = 'FAILED'
-  }
+  let guardSession
   try {
     const baseUrl = entry.baseUrl
     runtime.webBase = baseUrl
@@ -1211,8 +1223,11 @@ async function runBrowser(fixture, account, entry) {
       executablePath: process.env.PIM_QA_CHROMIUM_EXECUTABLE || undefined,
     })
     const context = await browser.newContext({ ...BROWSER_CONTEXT_OPTIONS })
-    approvedBrowserOrigin = new URL(baseUrl).origin
-    guard = createBrowserTargetGuard(approvedBrowserOrigin)
+    guardSession = createBrowserGuardSession({
+      approvedOrigin: new URL(baseUrl).origin,
+      entry,
+    })
+    const guard = guardSession.guard
     await context.route('**/*', async (route) => {
       const request = route.request()
       if (!isBrowserApiUrl(request.url())) {
@@ -1467,7 +1482,7 @@ async function runBrowser(fixture, account, entry) {
       safePreview(error instanceof Error ? error.message : String(error), 1000),
     )
   } finally {
-    finalizeBrowserTargetGuard()
+    if (guardSession) guardSession.finalize()
     if (browser) await browser.close().catch(() => undefined)
   }
 }
@@ -1981,6 +1996,30 @@ function runChildProcess(args, env, timeout = 30000) {
   })
 }
 
+function writeCredentialReadCounter(dir) {
+  const countFile = join(dir, 'credential-reads')
+  const preload = join(dir, 'count-credential-reads.cjs')
+  writeFileSync(
+    preload,
+    `const fs = require('node:fs')\n` +
+      `const file = process.env.PIM_QA_CREDENTIAL_COUNT_FILE\n` +
+      `const original = process.env\n` +
+      `let reads = 0\n` +
+      `fs.writeFileSync(file, '0')\n` +
+      `const watched = new Set(['PIM_QA_USERNAME', 'PIM_QA_PASSWORD'])\n` +
+      `const proxy = new Proxy(original, {\n` +
+      `  get(target, property, receiver) {\n` +
+      `    if (watched.has(property)) { reads += 1; fs.writeFileSync(file, String(reads)) }\n` +
+      `    return Reflect.get(target, property, receiver)\n` +
+      `  },\n` +
+      `  set(target, property, value, receiver) { return Reflect.set(target, property, value, receiver) },\n` +
+      `})\n` +
+      `Object.defineProperty(process, 'env', { value: proxy, configurable: true, writable: true, enumerable: true })\n`,
+    'utf8',
+  )
+  return { countFile, preload }
+}
+
 function checkBoundaryRedaction(check) {
   const dir = mkdtempSync(join(tmpdir(), 'pim-r04-boundary-self-test-'))
   const secret = `SYN-BOUNDARY-"/&?=+${randomBytes(12).toString('hex')}`
@@ -2232,22 +2271,57 @@ async function checkBrowserTargets(check) {
     `serviceWorkers=${BROWSER_CONTEXT_OPTIONS.serviceWorkers}`,
   )
 
-  const lateGuard = createBrowserTargetGuard('http://127.0.0.1:3301')
-  lateGuard.recordRequest('http://127.0.0.1:3301/api/v1/calendar/tasks?taskBookId=A&pageSize=100')
-  lateGuard.recordResponse({
+  const syntheticGuardCases = []
+  const syntheticRuntime = { browser: 'PASS' }
+  const lateSession = createBrowserGuardSession({
+    approvedOrigin: 'http://127.0.0.1:3301',
+    entry: {
+      binding: {
+        instanceBinding: 'synthetic-session->fixed-upstream',
+        identity: versionPayload,
+        staticIdentity: {
+          version: versionPayload.webVersion,
+          gitSha: versionPayload.webSha,
+          builtAt: versionPayload.webBuiltAt,
+        },
+      },
+    },
+    runtimeState: syntheticRuntime,
+    record: (name, status, detail, evidence) => {
+      syntheticGuardCases.push({ name, status, detail, evidence })
+    },
+  })
+  lateSession.guard.recordRequest(
+    'http://127.0.0.1:3301/api/v1/calendar/tasks?taskBookId=A&pageSize=100',
+  )
+  lateSession.guard.recordResponse({
     url: 'http://127.0.0.1:3301/api/v1/calendar/tasks?taskBookId=A&pageSize=100',
     status: 200,
     requestUrl: 'http://127.0.0.1:3301/api/v1/calendar/tasks?taskBookId=A&pageSize=100',
   })
   const dualStatusPassed = true
   const taskBookSwitchPassed = true
-  lateGuard.recordRequest('http://127.0.0.1:3302/api/v1/settings/probe')
-  const lateResult = lateGuard.finalize()
+  lateSession.guard.recordResponse({
+    url: 'http://127.0.0.1:3302/api/v1/settings/probe',
+    status: 200,
+    requestUrl: 'http://127.0.0.1:3302/api/v1/settings/probe',
+  })
+  const lateResult = lateSession.finalize()
+  const duplicateFinalize = lateSession.finalize()
+  const lateGuardCases = syntheticGuardCases.filter((item) => item.name === 'browser/api-origin-guard')
   check(
     'browser-guard-late-violation-business-pass',
-    dualStatusPassed && taskBookSwitchPassed && lateResult.status === 'FAIL' && lateResult.evidence.violationCount > 0,
-    `dual=${dualStatusPassed} switch=${taskBookSwitchPassed} guard=${lateResult.status} ` +
-      `violations=${lateResult.evidence.violationCount}`,
+    dualStatusPassed &&
+      taskBookSwitchPassed &&
+      lateResult?.status === 'FAIL' &&
+      lateResult.evidence.violationCount > 0 &&
+      duplicateFinalize === null &&
+      lateGuardCases.length === 1 &&
+      lateGuardCases[0].status === 'FAIL' &&
+      syntheticRuntime.browser === 'FAILED',
+    `dual=${dualStatusPassed} switch=${taskBookSwitchPassed} guard=${lateResult?.status} duplicate=${duplicateFinalize} ` +
+      `cases=${lateGuardCases.length} runtime=${syntheticRuntime.browser} ` +
+      `violations=${lateResult?.evidence.violationCount ?? 0}`,
   )
 
   const redirectGuard = createBrowserTargetGuard('http://127.0.0.1:3301')
@@ -2414,26 +2488,7 @@ async function checkUnboundWebEntryBeforeCredentials(check) {
     res.end('not found')
   })
   const staticBase = await listenLoopback(staticSource)
-  const countFile = join(dir, 'credential-reads')
-  const preload = join(dir, 'count-credential-reads.cjs')
-  writeFileSync(
-    preload,
-    `const fs = require('node:fs')\n` +
-      `const file = process.env.PIM_QA_CREDENTIAL_COUNT_FILE\n` +
-      `const original = process.env\n` +
-      `let reads = 0\n` +
-      `fs.writeFileSync(file, '0')\n` +
-      `const watched = new Set(['PIM_QA_USERNAME', 'PIM_QA_PASSWORD'])\n` +
-      `const proxy = new Proxy(original, {\n` +
-      `  get(target, property, receiver) {\n` +
-      `    if (watched.has(property)) { reads += 1; fs.writeFileSync(file, String(reads)) }\n` +
-      `    return Reflect.get(target, property, receiver)\n` +
-      `  },\n` +
-      `  set(target, property, value, receiver) { return Reflect.set(target, property, value, receiver) },\n` +
-      `})\n` +
-      `Object.defineProperty(process, 'env', { value: proxy, configurable: true, writable: true, enumerable: true })\n`,
-    'utf8',
-  )
+  const { countFile, preload } = writeCredentialReadCounter(dir)
   const secret = syntheticSecret('UNBOUND-ACCOUNT')
   const env = {
     ...process.env,
@@ -2464,6 +2519,87 @@ async function checkUnboundWebEntryBeforeCredentials(check) {
   } finally {
     await new Promise((resolvePromise) => direct.close(resolvePromise))
     await new Promise((resolvePromise) => staticSource.close(resolvePromise))
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+async function checkBrowserRequestedEntryBlockedBeforeCredentials(check) {
+  const dir = mkdtempSync(join(tmpdir(), 'pim-r04-entry-blocked-self-test-'))
+  const dist = join(dir, 'dist')
+  mkdirSync(dist, { recursive: true })
+  let loginHits = 0
+  let fixtureWrites = 0
+  const hits = []
+  const server = createHttpServer((req, res) => {
+    const path = (req.url ?? '').split('?')[0]
+    hits.push(`${req.method} ${path}`)
+    if (path === '/api/v1/auth/login') {
+      loginHits += 1
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ code: 0, data: { accessToken: 'synthetic-entry-blocked-token' } }))
+      return
+    }
+    if (req.method === 'POST' && path === '/api/v1/calendar/task-books') {
+      fixtureWrites += 1
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ code: 0, data: { id: `book-${fixtureWrites}` } }))
+      return
+    }
+    if (req.method === 'POST' && path === '/api/v1/calendar/tasks') {
+      fixtureWrites += 1
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ code: 0, data: { id: `task-${fixtureWrites}` } }))
+      return
+    }
+    if (req.method === 'GET' && path === '/api/v1/calendar/tasks') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ code: 0, data: { items: [], totalCount: 0 } }))
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ code: 404 }))
+  })
+  const base = await listenLoopback(server)
+  const { countFile, preload } = writeCredentialReadCounter(dir)
+  const secret = syntheticSecret('ENTRY-BLOCKED-ACCOUNT')
+  const env = {
+    ...process.env,
+    PIM_QA_API_BASE: base,
+    PIM_QA_DIST: dist,
+    PIM_QA_USERNAME: 'synthetic-r04',
+    PIM_QA_PASSWORD: secret,
+    PIM_QA_BROWSER: '1',
+    PIM_QA_MCP: '0',
+    PIM_QA_OUT: join(dir, 'out'),
+    PIM_QA_TAG: 'r04-selftest-entry-blocked',
+    PIM_QA_CREDENTIAL_COUNT_FILE: countFile,
+    NODE_OPTIONS: [process.env.NODE_OPTIONS, `--require=${preload}`].filter(Boolean).join(' '),
+  }
+  delete env.PIM_QA_WEB_BASE
+  try {
+    const child = await runChildProcess([process.argv[1]], env)
+    const text = `${child.stdout ?? ''}\n${child.stderr ?? ''}`
+    const credentialReads = existsSync(countFile) ? Number(readFileSync(countFile, 'utf8')) : -1
+    let summaryResult = null
+    try {
+      summaryResult = JSON.parse(readFileSync(join(dir, 'out', 'summary.json'), 'utf8')).result
+    } catch {
+      /* summary may be absent when the run fails before finalization */
+    }
+    check(
+      'browser-requested-entry-blocked-before-credentials',
+      child.status === 3 &&
+        credentialReads === 0 &&
+        loginHits === 0 &&
+        fixtureWrites === 0 &&
+        summaryResult === 'BLOCKED' &&
+        /BLOCKED/.test(text),
+      `exit=${child.status} credentialReads=${credentialReads} loginHits=${loginHits} ` +
+        `fixtureWrites=${fixtureWrites} summary=${summaryResult} hits=${hits.join(',')} ` +
+        `output=${safePreview(text, 240)}`,
+    )
+  } finally {
+    await new Promise((resolvePromise) => server.close(resolvePromise))
     rmSync(dir, { recursive: true, force: true })
   }
 }
@@ -2570,6 +2706,7 @@ async function runSelfTests() {
   await checkRedirectAndFinalTarget(check)
   await checkBrowserTargets(check)
   await checkUnboundWebEntryBeforeCredentials(check)
+  await checkBrowserRequestedEntryBlockedBeforeCredentials(check)
   if (failures.length > 0) process.exit(1)
 }
 
@@ -2640,8 +2777,44 @@ async function runCheck() {
   if (report.configError) process.exit(2)
 }
 
+function finalizeRun() {
+  const failures = cases.filter((item) => item.status === 'FAIL')
+  const blocked = cases.filter((item) => item.status === 'BLOCKED')
+  const notVerified = cases.filter((item) => item.status === 'NOT-VERIFIED')
+  const passed = cases.filter((item) => item.status === 'PASS')
+  const summary = buildSummary(runtime, {
+    finishedAt: new Date().toISOString(),
+    counts: {
+      pass: passed.length,
+      fail: failures.length,
+      blocked: blocked.length,
+      notVerified: notVerified.length,
+    },
+    result:
+      failures.length > 0
+        ? 'FAIL'
+        : blocked.length > 0
+          ? 'BLOCKED'
+          : notVerified.length > 0
+            ? 'NOT-VERIFIED'
+            : 'PASS',
+  })
+  writeJson(join(OUT, 'cases.json'), cases)
+  writeJson(join(OUT, 'summary.json'), summary)
+  writeFileSync(
+    join(OUT, 'requests.jsonl'),
+    `${requestLog.map((item) => JSON.stringify(sanitizeArtifactValue(item))).join('\n')}\n`,
+    'utf8',
+  )
+  log('')
+  log(`RESULT ${summary.result} pass=${passed.length} fail=${failures.length} blocked=${blocked.length} notVerified=${notVerified.length}`)
+  if (failures.length > 0) process.exitCode = 1
+  else if (blocked.length > 0) process.exitCode = ALLOW_PARTIAL ? 0 : 3
+  else if (notVerified.length > 0) process.exitCode = ALLOW_PARTIAL ? 0 : 4
+  return summary
+}
+
 async function run() {
-  requireAccountEnvPresence()
   assertPaths()
   log(`R04 QA tag: ${TAG}`)
   log(`API: ${API_BASE}`)
@@ -2650,6 +2823,14 @@ async function run() {
   let browserEntry
   try {
     browserEntry = await prepareBrowserEntry()
+    if (RUN_BROWSER && browserEntry.mode === 'BLOCKED') {
+      runtime.browser = 'BLOCKED'
+      caseRecord('browser/execution', 'BLOCKED', browserEntry.reason)
+      finalizeRun()
+      return
+    }
+
+    requireAccountEnvPresence()
     const accountConfig = requireAccountConfig()
     const account = await login(accountConfig)
     const fixture = await prepareFixture(account.token)
@@ -2675,40 +2856,7 @@ async function run() {
       )
     }
 
-    const failures = cases.filter((item) => item.status === 'FAIL')
-    const blocked = cases.filter((item) => item.status === 'BLOCKED')
-    const notVerified = cases.filter((item) => item.status === 'NOT-VERIFIED')
-    const passed = cases.filter((item) => item.status === 'PASS')
-    const summary = buildSummary(runtime, {
-      finishedAt: new Date().toISOString(),
-      counts: {
-        pass: passed.length,
-        fail: failures.length,
-        blocked: blocked.length,
-        notVerified: notVerified.length,
-      },
-      result:
-        failures.length > 0
-          ? 'FAIL'
-          : blocked.length > 0
-            ? 'BLOCKED'
-            : notVerified.length > 0
-              ? 'NOT-VERIFIED'
-              : 'PASS',
-    })
-    writeJson(join(OUT, 'cases.json'), cases)
-    writeJson(join(OUT, 'summary.json'), summary)
-    writeFileSync(
-      join(OUT, 'requests.jsonl'),
-      `${requestLog.map((item) => JSON.stringify(sanitizeArtifactValue(item))).join('\n')}\n`,
-      'utf8',
-    )
-    log('')
-    log(`RESULT ${summary.result} pass=${passed.length} fail=${failures.length} blocked=${blocked.length} notVerified=${notVerified.length}`)
-
-    if (failures.length > 0) process.exitCode = 1
-    else if (blocked.length > 0) process.exitCode = ALLOW_PARTIAL ? 0 : 3
-    else if (notVerified.length > 0) process.exitCode = ALLOW_PARTIAL ? 0 : 4
+    finalizeRun()
   } finally {
     if (browserEntry?.server) await browserEntry.server.close().catch(() => undefined)
   }
