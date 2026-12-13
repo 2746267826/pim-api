@@ -17,11 +17,14 @@ const browserPath = [chromium.executablePath(), '/usr/bin/google-chrome'].find(e
 const adminId = '11111111-1111-4111-8111-111111111111'
 const modelId = '22222222-2222-4222-8222-222222222222'
 const initialRevision = '33333333-3333-4333-8333-333333333333'
-const rotatedRevision = '44444444-4444-4444-8444-444444444444'
+const blankSavedRevision = '44444444-4444-4444-8444-444444444444'
+const rotatedRevision = '55555555-5555-4555-8555-555555555555'
 const oldSecret = 'j07-old-synthetic-credential-4e9a'
 const oldCiphertext = 'CfDJ8-j07-synthetic-ciphertext-7a2c'
 const newSecret = 'j07-new-synthetic-credential-b83f'
 const newCiphertext = 'CfDJ8-j07-synthetic-rotated-ciphertext-9f3d'
+const syntheticCookieName = 'j07-surface-cookie'
+const syntheticCookieValue = 'j07-surface-cookie-value'
 const initialEndpoint = 'https://j07-initial.invalid/v1/'
 const rotatedEndpoint = 'https://j07-rotated.invalid/v1'
 const endpointMessage = 'API 地址已变化，必须重新输入 API Key；不会沿用旧地址的凭据。'
@@ -29,6 +32,12 @@ const secretNames = ['oldPlain', 'oldCipher', 'newPlain', 'newCipher'] as const
 
 type SecretName = typeof secretNames[number]
 type SecretHits = Record<SecretName, boolean>
+type HeaderSource = {
+  headers(): Record<string, string> | Promise<Record<string, string>>
+  allHeaders(): Promise<Record<string, string>>
+}
+type HeaderRead = { text: string; failed: boolean }
+type FixtureSecretKind = 'old' | 'new'
 type SecretSurface = {
   url: SecretHits
   query: SecretHits
@@ -43,12 +52,16 @@ type RequestAudit = {
   hasQuery: boolean
   resourceType: string
   hits: SecretSurface
+  headersFailed: boolean
+  sawSyntheticCookie: boolean
   topLevelApiKeyIsNewPlain: boolean
   newPlainOutsideTopLevelApiKey: boolean
   blockedReason: string | null
 }
 type StaticRequest = { method: string; path: string }
 type BlockedRequest = { stage: string; method: string; path: string; reason: string }
+type ListRead = { stage: string; revision: string; secretKind: FixtureSecretKind }
+type PutResponse = { stage: string; revision: string; secretKind: FixtureSecretKind }
 type SaveRequestAudit = {
   path: string
   apiKeyWasNull: boolean
@@ -121,6 +134,18 @@ const hasNewPlainOutsideTopLevelApiKey = (body: string) => {
   }
 }
 
+const readCompleteRequestHeaders = async (request: HeaderSource): Promise<HeaderRead> => {
+  try {
+    const headers = await request.headers()
+    return {
+      text: Object.entries(headers).map(([key, value]) => `${key}: ${value}`).join('\n'),
+      failed: false,
+    }
+  } catch {
+    return { text: '', failed: true }
+  }
+}
+
 const contentType = (path: string) => {
   switch (extname(path).toLowerCase()) {
     case '.html': return 'text/html; charset=utf-8'
@@ -137,6 +162,87 @@ const contentType = (path: string) => {
     default: return 'application/octet-stream'
   }
 }
+
+it.skipIf(!browserPath)('J07 请求审计读取完整 HTTP 头，Cookie 安全表面不可漏检', async () => {
+  const server = createServer((_request, response) => {
+    response.writeHead(204, { 'cache-control': 'no-store' }).end()
+  })
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
+  try {
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once('error', rejectListen)
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', rejectListen)
+        resolveListen()
+      })
+    })
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('J07 header control server did not bind to a TCP port')
+    const origin = `http://127.0.0.1:${(address as AddressInfo).port}`
+
+    browser = await chromium.launch({ executablePath: browserPath })
+    const context = await browser.newContext({ serviceWorkers: 'block' })
+    try {
+      await context.addCookies([{
+        name: syntheticCookieName,
+        value: syntheticCookieValue,
+        url: origin + '/',
+        httpOnly: true,
+        secure: false,
+        sameSite: 'Lax',
+      }])
+      let observe!: (value: {
+        partial: Record<string, string>
+        complete: Record<string, string>
+        read: HeaderRead
+      }) => void
+      const observed = new Promise<{
+        partial: Record<string, string>
+        complete: Record<string, string>
+        read: HeaderRead
+      }>(resolveObserved => {
+        observe = resolveObserved
+      })
+      await context.route('**/*', async route => {
+        const request = route.request()
+        observe({
+          partial: await request.headers(),
+          complete: await request.allHeaders(),
+          read: await readCompleteRequestHeaders(request),
+        })
+        await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: '<!doctype html><title>J07 header control</title>' })
+      })
+      const page = await context.newPage()
+      await page.goto(origin + '/j07-header-control')
+      const { partial, complete, read } = await observed
+      const headerText = (headers: Record<string, string>) =>
+        Object.entries(headers).map(([key, value]) => `${key}: ${value}`).join('\n')
+
+      expect(partial.cookie).toBeUndefined()
+      expect(complete.cookie).toBe(syntheticCookieValue)
+      expect(read.failed).toBe(false)
+      // The legacy audit over request.headers() misses the Cookie surface entirely.
+      expect(headerText(partial).includes(syntheticCookieValue)).toBe(false)
+      // The complete-header audit must catch what the legacy audit omits.
+      expect(read.text.includes(syntheticCookieValue)).toBe(true)
+
+      const failedClosed = await readCompleteRequestHeaders({
+        headers: async () => ({ 'x-j07-control': 'partial-only' }),
+        allHeaders: async () => {
+          throw new Error('synthetic allHeaders failure')
+        },
+      })
+      expect(failedClosed).toEqual({ text: '', failed: true })
+    } finally {
+      await context.close()
+    }
+  } finally {
+    if (browser) await browser.close()
+    await new Promise<void>((resolveClose, rejectClose) => {
+      server.close(error => error ? rejectClose(error) : resolveClose())
+    })
+  }
+}, 60_000)
 
 // Serve the production bundle from a proxy-free loopback static server. Never use
 // vite preview here: vite.config.ts proxies /api to PIM_API_TARGET.
@@ -249,13 +355,24 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
     try {
       const context = await browser.newContext({ serviceWorkers: 'block' })
       try {
+        await context.addCookies([{
+          name: syntheticCookieName,
+          value: syntheticCookieValue,
+          url: origin + '/',
+          httpOnly: true,
+          secure: false,
+          sameSite: 'Lax',
+        }])
         let stage = 'boot'
         const requestAudits: RequestAudit[] = []
         const blockedRequests: BlockedRequest[] = []
+        const listReads: ListRead[] = []
+        const putResponses: PutResponse[] = []
         const saveRequests: SaveRequestAudit[] = []
         const consoleSecretNames: SecretName[] = []
         const pageErrorSecretNames: SecretName[] = []
         let pageErrorCount = 0
+        let fixtureSecretKind: FixtureSecretKind = 'old'
         let model: FixtureModel = {
           id: modelId,
           revision: initialRevision,
@@ -302,6 +419,7 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
               return true
             case '/api/v1/ai/models':
               if (method !== 'GET') return false
+              listReads.push({ stage, revision: model.revision, secretKind: fixtureSecretKind })
               await ok([model])
               return true
             case `/api/v1/ai/models/${modelId}`:
@@ -325,6 +443,7 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
                   baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : null,
                 })
                 const submittedBaseUrl = String(body.baseUrl ?? '')
+                fixtureSecretKind = 'new'
                 model = {
                   ...model,
                   baseUrl: submittedBaseUrl.replace(/\/+$/, '') + '/',
@@ -333,6 +452,7 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
                   apiKey: newSecret,
                   apiKeySecret: newCiphertext,
                 }
+                putResponses.push({ stage, revision: model.revision, secretKind: fixtureSecretKind })
                 await ok(model)
                 return true
               }
@@ -363,7 +483,8 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
           const url = new URL(request.url())
           const method = request.method()
           const urlText = request.url()
-          const headersText = Object.entries(request.headers()).map(([key, value]) => `${key}: ${value}`).join('\n')
+          const headerRead = await readCompleteRequestHeaders(request)
+          const headersText = headerRead.text
           let bodyText = ''
           try {
             bodyText = request.postData() ?? ''
@@ -391,6 +512,8 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
               body: hitsFor(bodyText),
               full: hitsFor(fullText),
             },
+            headersFailed: headerRead.failed,
+            sawSyntheticCookie: headersText.includes(`${syntheticCookieName}=${syntheticCookieValue}`),
             topLevelApiKeyIsNewPlain: hasTopLevelNewPlain(bodyText),
             newPlainOutsideTopLevelApiKey: hasNewPlainOutsideTopLevelApiKey(bodyText),
             blockedReason: null,
@@ -401,6 +524,7 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
             blockedRequests.push({ stage: audit.stage, method, path: audit.path, reason })
             return route.abort('blockedbyclient')
           }
+          if (headerRead.failed) return abort('headers-unavailable')
           if (url.origin !== origin) return abort('external')
           if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
             if (await fulfillApi(route, method, url.pathname, bodyText)) return
@@ -430,10 +554,24 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
             sessionStorage: JSON.stringify({ ...sessionStorage }),
           }))
           const aria = await page.locator('body').ariaSnapshot()
-          const serialized = JSON.stringify({ ...snapshot, aria })
+          const cookies = (await context.cookies()).map(cookie => ({
+            name: cookie.name,
+            value: cookie.value,
+            domain: cookie.domain,
+            path: cookie.path,
+            expires: cookie.expires,
+            httpOnly: cookie.httpOnly,
+            secure: cookie.secure,
+            sameSite: cookie.sameSite,
+          }))
+          const serialized = JSON.stringify({ ...snapshot, cookies, aria })
           for (const secret of Object.values(secrets)) {
             expect(serialized.includes(secret), `${stageName} leaked a synthetic credential`).toBe(false)
           }
+          expect(cookies.some(cookie => cookie.name === syntheticCookieName && cookie.value === syntheticCookieValue),
+            `${stageName} did not read the synthetic Cookie surface`).toBe(true)
+          expect(cookies.some(cookie => cookie.name === syntheticCookieName && cookie.httpOnly),
+            `${stageName} did not read Cookie security attributes`).toBe(true)
         }
 
         await page.addInitScript(({ keys, token }) => {
@@ -468,6 +606,10 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
         expect(unchanged.expectedRevision).toBe(initialRevision)
         expect(unchanged.baseUrl).toBe(initialEndpoint)
         await page.getByRole('dialog').waitFor({ state: 'detached' })
+        await expect.poll(() => listReads.find(read => read.stage === 'blank-save'), { timeout: 5_000 })
+          .toMatchObject({ revision: blankSavedRevision, secretKind: 'old' })
+        expect(putResponses).toHaveLength(1)
+        expect(putResponses[0]).toMatchObject({ stage: 'blank-save', revision: blankSavedRevision, secretKind: 'old' })
 
         stage = 'changed-endpoint'
         await page.getByRole('button', { name: `编辑 ${model.name}` }).waitFor()
@@ -490,21 +632,28 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
         stage = 'rotate-save'
         await movedKey.fill(newSecret)
         const savesBeforeRotate = saveRequests.length
+        const listReadsBeforeRotate = listReads.length
         await movedDialog.getByRole('button', { name: '保存模型' }).click()
         await expect.poll(() => saveRequests.length).toBe(savesBeforeRotate + 1)
         const rotated = saveRequests[savesBeforeRotate]!
         expect(rotated.path).toBe(`/api/v1/ai/models/${modelId}`)
         expect(rotated.apiKeyWasNull).toBe(false)
         expect(rotated.apiKeyWasRotated).toBe(true)
-        expect(rotated.expectedRevision).toBe(rotatedRevision)
+        expect(rotated.expectedRevision).toBe(blankSavedRevision)
         expect(rotated.baseUrl?.replace(/\/+$/, '')).toBe(rotatedEndpoint)
+        await expect.poll(() => listReads.slice(listReadsBeforeRotate)
+          .find(read => read.revision === rotatedRevision && read.secretKind === 'new'), { timeout: 10_000 })
+          .toMatchObject({ stage: 'rotate-save', secretKind: 'new' })
+        expect(listReads.slice(0, listReadsBeforeRotate).filter(read => read.secretKind === 'new')).toEqual([])
+        expect(putResponses).toHaveLength(2)
+        expect(putResponses[1]).toMatchObject({ stage: 'rotate-save', revision: rotatedRevision, secretKind: 'new' })
+        expect(putResponses[0]!.revision).not.toBe(putResponses[1]!.revision)
+        expect(putResponses[0]!.secretKind).not.toBe(putResponses[1]!.secretKind)
         await page.waitForTimeout(750)
         expect(saveRequests.length).toBe(savesBeforeRotate + 1)
         expect(saveRequests).toHaveLength(2)
         stage = 'post-save'
         await page.getByRole('dialog').waitFor({ state: 'detached' })
-        expect(requestAudits.filter(audit => audit.method === 'GET' && audit.path === '/api/v1/ai/models').length)
-          .toBeGreaterThanOrEqual(2)
         await assertNoSecretAtRest('保存后')
 
         stage = 'reopen'
@@ -539,6 +688,8 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
         expect(probeAudit?.method).toBe('POST')
         expect(probeAudit?.blockedReason).toBe('unmatched-api')
 
+        expect(requestAudits.filter(audit => audit.headersFailed)).toEqual([])
+        expect(requestAudits.some(audit => audit.sawSyntheticCookie)).toBe(true)
         expect(blockedRequests).toEqual([
           { stage: 'unauthorized-probe', method: 'POST', path: '/api/j07-unauthorized-probe', reason: 'unmatched-api' },
         ])
