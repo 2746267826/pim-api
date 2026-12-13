@@ -308,8 +308,7 @@ public sealed class MobileLocationAggregationService
                 || IsStayGapBreak(precedent, points[index], gap, currentEvidence))
             {
                 segments.Add(BuildSegment(current, KindOf(currentEvidence), driftPointIds, jumpPointIds, context, trackId));
-                // 保留切分边界点：新段从上一计数点开始，但不得把缺口边作为首段边重复计入里程。
-                current = [precedent, points[index]];
+                current = [points[index]];
                 currentEvidence = PairEvidence.None;
                 lastCountedIndex = index;
                 continue;
