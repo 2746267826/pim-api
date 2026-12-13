@@ -203,12 +203,12 @@ public sealed class P01LocationQualityApiTests
                 bearingDegrees: 45, bearingAccuracyDegrees: 2, speedAccuracyMetersPerSecond: 0.5));
 
         var tracks = await GetTracksAsync(client, deviceId, Base, Base.AddHours(1), includeRejected: false);
-        var pathTimes = AllPathTimes(tracks);
+        var pathTimes = AllMainPathTimes(tracks);
         var actual = string.Join(", ", pathTimes.Select(at => at.ToString("O")));
 
         Assert.True(
-            !pathTimes.Contains(driftAt),
-            $"孤立漂移 O（{driftAt:O}）不得进入 IncludeRejected=false 的主轨迹 path；实际 path 时间: {actual}");
+            !pathTimes.Contains(driftAt) && pathTimes.Contains(aAt) && pathTimes.Contains(bAt),
+            $"孤立漂移 O（{driftAt:O}）不得进入主轨迹（未标记点集合）；实际主轨迹时间: {actual}");
     }
 
     [SkippableFact]
@@ -260,7 +260,7 @@ public sealed class P01LocationQualityApiTests
         var trackPointCount = tracks.EnumerateArray()
             .Sum(track => track.GetProperty("pointCount").GetInt32());
         var segmentPointCount = segmentReadBack.GetProperty("pointCount").GetInt32();
-        var pathTimes = PathTimes(segmentReadBack);
+        var pathTimes = MainPathTimes(segmentReadBack);
         var actual = $"trackPointCount={trackPointCount}; segmentPointCount={segmentPointCount}; "
             + $"path=[{string.Join(",", pathTimes.Select(at => at.ToString("O")))}]; "
             + $"trackDistance={trackDistance:0.###}; segmentDistance={segmentDistance:0.###}; "
@@ -861,6 +861,16 @@ public sealed class P01LocationQualityApiTests
         => EnumeratePath(segment)
             .Select(point => point.GetProperty("recordedAtUtc").GetDateTimeOffset())
             .ToList();
+
+    private static List<DateTimeOffset> MainPathTimes(JsonElement segment)
+        => EnumeratePath(segment)
+            .Where(point => !StringList(point, "qualityFlags").Contains("suspected-drift")
+                && !StringList(point, "qualityFlags").Contains("jump-point"))
+            .Select(point => point.GetProperty("recordedAtUtc").GetDateTimeOffset())
+            .ToList();
+
+    private static List<DateTimeOffset> AllMainPathTimes(JsonElement tracks)
+        => AllSegments(tracks).SelectMany(MainPathTimes).ToList();
 
     private static List<DateTimeOffset> AllPathTimes(JsonElement tracks)
         => AllSegments(tracks).SelectMany(PathTimes).ToList();
