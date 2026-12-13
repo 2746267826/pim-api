@@ -7,7 +7,11 @@
  * - allowStatuses：Outlook 写回 409/412 走正常解包
  */
 import { apiUrl, candidateUrl, getApiBase } from '@/lib/apiBase'
-import { authSessionRevision, markAuthSessionChanged } from '@/lib/auth-session-revision'
+import {
+  authSessionRevision,
+  markAuthSessionChanged,
+  subscribeToSharedSession,
+} from '@/lib/auth-session-revision'
 import { detectHostChannel } from '@/lib/host-channel'
 import { getHostSession } from '@/lib/host-session'
 import { STORAGE_KEYS, getString, remove, setString } from '@/lib/storage'
@@ -94,9 +98,43 @@ interface BoundBrowserCredentials {
   refreshToken: string | undefined
 }
 
+interface BrowserCredentialPair {
+  accessToken: string | undefined
+  refreshToken: string | undefined
+}
+
 let boundBrowserCredentials: BoundBrowserCredentials | undefined
+let lastCompleteBrowserPair: BrowserCredentialPair | undefined
+const pendingCredentialPairSessions = new WeakSet<BrowserRequestSession>()
+
+function readBrowserCredentialPair(): BrowserCredentialPair {
+  return {
+    accessToken: getAccessToken(),
+    refreshToken: getRefreshToken(),
+  }
+}
+
+/**
+ * A cross-tab login writes access and refresh as two storage events. Compare
+ * the current pair with the last complete pair so an update that changed only
+ * one half is not mistaken for a complete credential replacement.
+ */
+function isCompleteBrowserCredentialPair(
+  next: BrowserCredentialPair,
+  previous: BrowserCredentialPair | undefined,
+): boolean {
+  if (!previous) return true
+  if (!next.accessToken && !next.refreshToken) return true
+  if (!next.accessToken || !next.refreshToken) return false
+  const accessChanged = next.accessToken !== previous.accessToken
+  const refreshChanged = next.refreshToken !== previous.refreshToken
+  return accessChanged === refreshChanged
+}
 
 export function bindBrowserRequestSession(): BrowserRequestSession {
+  const pair = readBrowserCredentialPair()
+  const complete = isCompleteBrowserCredentialPair(pair, lastCompleteBrowserPair)
+  if (complete) lastCompleteBrowserPair = pair
   const session: BrowserRequestSession = {
     server: getApiBase(),
     isCurrent: () => boundBrowserCredentials?.session === session &&
@@ -107,7 +145,8 @@ export function bindBrowserRequestSession(): BrowserRequestSession {
       if (boundBrowserCredentials?.session === session) boundBrowserCredentials = undefined
     },
   }
-  boundBrowserCredentials = { session, accessToken: getAccessToken(), refreshToken: getRefreshToken() }
+  boundBrowserCredentials = { session, ...pair }
+  if (!complete) pendingCredentialPairSessions.add(session)
   return session
 }
 
@@ -115,6 +154,7 @@ export function setTokens(accessToken: string, refreshToken: string): void {
   boundBrowserCredentials = undefined
   setString(STORAGE_KEYS.accessToken, accessToken)
   setString(STORAGE_KEYS.refreshToken, refreshToken)
+  lastCompleteBrowserPair = { accessToken, refreshToken }
   markAuthSessionChanged()
 }
 
@@ -122,6 +162,7 @@ export function clearTokens(): void {
   boundBrowserCredentials = undefined
   remove(STORAGE_KEYS.accessToken)
   remove(STORAGE_KEYS.refreshToken)
+  lastCompleteBrowserPair = { accessToken: undefined, refreshToken: undefined }
   markAuthSessionChanged()
 }
 
@@ -158,8 +199,79 @@ interface RawInit {
   headers?: Record<string, string>
 }
 
+const IDENTITY_CONFIRMATION_PATH = '/api/v1/auth/me'
+const CREDENTIAL_PAIR_WAIT_LIMIT_MS = 10_000
+const CREDENTIAL_PAIR_WAIT_SLICE_MS = 250
+
+function abortError(): Error {
+  const error = new Error('请求所属会话已结束')
+  error.name = 'AbortError'
+  return error
+}
+
+function waitForSharedSessionChange(
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError())
+      return
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let unsubscribe: (() => void) | undefined
+    const cleanup = () => {
+      unsubscribe?.()
+      if (timer !== undefined) clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const finish = () => {
+      cleanup()
+      resolve()
+    }
+    const onAbort = () => {
+      cleanup()
+      reject(abortError())
+    }
+    unsubscribe = subscribeToSharedSession(finish)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    timer = setTimeout(finish, timeoutMs)
+  })
+}
+
+/**
+ * Shared storage writes can expose access before refresh (or the reverse).
+ * Do not let /auth/me confirm a mixed pair: hold the identity request until
+ * the pair changes again or the caller aborts, then let auth-context bind the
+ * now-complete pair and confirm it.
+ */
+async function waitForCompleteCredentialPair(
+  session: BrowserRequestSession,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (!pendingCredentialPairSessions.has(session)) return
+  const deadline = Date.now() + CREDENTIAL_PAIR_WAIT_LIMIT_MS
+  while (pendingCredentialPairSessions.has(session)) {
+    if (signal?.aborted || !session.isCurrent()) throw abortError()
+    const pair = readBrowserCredentialPair()
+    if (isCompleteBrowserCredentialPair(pair, lastCompleteBrowserPair)) {
+      lastCompleteBrowserPair = pair
+      pendingCredentialPairSessions.delete(session)
+      return
+    }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      throw new ApiError('会话凭据写入不完整，请重试', -1, 0)
+    }
+    await waitForSharedSessionChange(signal, Math.min(remaining, CREDENTIAL_PAIR_WAIT_SLICE_MS))
+  }
+}
+
 async function rawFetch(path: string, init: RawInit, opts: FetchOptions): Promise<Response> {
   assertRequestActive(opts)
+  if (opts.browserSession && path === IDENTITY_CONFIRMATION_PATH) {
+    await waitForCompleteCredentialPair(opts.browserSession, opts.signal)
+  }
   const headers = new Headers(init.headers)
   const isForm = init.bodyKind === 'form' ||
     (init.bodyKind == null && typeof FormData !== 'undefined' && init.body instanceof FormData)
@@ -209,7 +321,7 @@ function assertRequestActive(opts: Pick<FetchOptions, 'signal' | 'assertActive' 
 
 /* ── 401 共享单次刷新 ─────────────────────────────────────── */
 
-type RefreshStatus = 'ok' | 'failed' | 'session-changed'
+type RefreshStatus = 'ok' | 'failed' | 'unauthorized' | 'session-changed'
 
 interface AuthSessionSnapshot {
   revision: number
@@ -222,13 +334,23 @@ interface AuthSessionSnapshot {
 interface RefreshResult {
   status: RefreshStatus
   session: AuthSessionSnapshot
+  /** HTTP status of a retryable refresh failure; used for boot-error classification. */
+  failureStatus?: number
 }
 
-let refreshInFlight: { key: string; promise: Promise<RefreshResult> } | null = null
+interface RefreshFlight {
+  key: string
+  promise: Promise<RefreshResult>
+  controller: AbortController
+  waiters: number
+}
+
+let refreshInFlight: RefreshFlight | null = null
 let completedRefresh: { sourceKey: string; result: RefreshResult } | null = null
 
 /** 测试辅助：复位共享刷新 Promise */
 export function resetRefreshState(): void {
+  refreshInFlight?.controller.abort()
   refreshInFlight = null
   completedRefresh = null
 }
@@ -275,14 +397,19 @@ function sessionStillCurrent(snapshot: AuthSessionSnapshot): boolean {
 function refreshResult(
   status: RefreshStatus,
   snapshot: AuthSessionSnapshot,
+  failureStatus?: number,
 ): RefreshResult {
   return {
     status: sessionStillCurrent(snapshot) ? status : 'session-changed',
     session: snapshot,
+    failureStatus,
   }
 }
 
-async function doRefresh(snapshot: AuthSessionSnapshot): Promise<RefreshResult> {
+async function doRefresh(
+  snapshot: AuthSessionSnapshot,
+  signal?: AbortSignal,
+): Promise<RefreshResult> {
   /*
    * host 通道（规格 §6.2）：页面没有 refresh token，也不回退浏览器端点。
    * 发一条 `page.refresh`，等匹配 requestId 的 `host.refresh.result`，最长 8 秒。
@@ -302,7 +429,8 @@ async function doRefresh(snapshot: AuthSessionSnapshot): Promise<RefreshResult> 
     }
   }
   const refreshToken = snapshot.refreshToken
-  if (!refreshToken) return refreshResult('failed', snapshot)
+  if (!refreshToken) return refreshResult('unauthorized', snapshot, 401)
+  if (signal?.aborted) return refreshResult('failed', snapshot, 0)
   try {
     const target = apiUrl('/api/v1/auth/refresh')
     if (!sessionStillCurrent(snapshot)) return refreshResult('session-changed', snapshot)
@@ -310,10 +438,15 @@ async function doRefresh(snapshot: AuthSessionSnapshot): Promise<RefreshResult> 
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ refreshToken }),
+      signal,
     })
-    if (!res.ok) return refreshResult('failed', snapshot)
+    if (signal?.aborted) return refreshResult('failed', snapshot, 0)
+    if (res.status === 401) return refreshResult('unauthorized', snapshot, 401)
+    if (!res.ok) return refreshResult('failed', snapshot, res.status)
     const body = (await res.json()) as ApiResponse<{ accessToken: string; refreshToken: string }>
-    if (body.code !== 0) return refreshResult('failed', snapshot)
+    if (signal?.aborted) return refreshResult('failed', snapshot, 0)
+    if (body.code === 40101) return refreshResult('unauthorized', snapshot, 401)
+    if (body.code !== 0) return refreshResult('failed', snapshot, res.status)
     // The old refresh may finish after login, logout, or a server switch.
     // Only the exact credential session that issued it may receive its tokens.
     if (!sessionStillCurrent(snapshot)) {
@@ -331,9 +464,51 @@ async function doRefresh(snapshot: AuthSessionSnapshot): Promise<RefreshResult> 
   }
 }
 
-function refreshOnce(snapshot: AuthSessionSnapshot): Promise<RefreshResult> {
+/**
+ * One refresh request may have several 401 callers. Their cancellation is
+ * waiter-local: only when every waiter has aborted may the shared fetch be
+ * aborted. Otherwise a single caller's timeout would fail callers that still
+ * hold a valid request signal.
+ */
+function joinRefreshFlight(flight: RefreshFlight, signal?: AbortSignal): Promise<RefreshResult> {
+  flight.waiters += 1
+  return new Promise<RefreshResult>((resolve, reject) => {
+    let settled = false
+    const cleanup = () => signal?.removeEventListener('abort', onAbort)
+    const finish = (): boolean => {
+      if (settled) return false
+      settled = true
+      cleanup()
+      flight.waiters -= 1
+      return true
+    }
+    const onAbort = () => {
+      if (!finish()) return
+      if (flight.waiters === 0) {
+        if (refreshInFlight === flight) refreshInFlight = null
+        flight.controller.abort()
+      }
+      reject(abortError())
+    }
+    if (signal?.aborted) {
+      onAbort()
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    flight.promise.then(
+      (result) => {
+        if (finish()) resolve(result)
+      },
+      (error) => {
+        if (finish()) reject(error)
+      },
+    )
+  })
+}
+
+function refreshOnce(snapshot: AuthSessionSnapshot, signal?: AbortSignal): Promise<RefreshResult> {
   const key = `${snapshot.revision}\0${snapshot.channel}\0${snapshot.binding}`
-  if (refreshInFlight?.key === key) return refreshInFlight.promise
+  if (refreshInFlight?.key === key) return joinRefreshFlight(refreshInFlight, signal)
   if (completedRefresh?.sourceKey === key
     && completedRefresh.result.status === 'ok'
     && sessionStillCurrent(completedRefresh.result.session)) {
@@ -343,8 +518,9 @@ function refreshOnce(snapshot: AuthSessionSnapshot): Promise<RefreshResult> {
     return Promise.resolve({ status: 'session-changed', session: snapshot })
   }
 
-  const promise = doRefresh(snapshot)
-  const flight = { key, promise }
+  const controller = new AbortController()
+  const promise = doRefresh(snapshot, controller.signal)
+  const flight: RefreshFlight = { key, promise, controller, waiters: 0 }
   refreshInFlight = flight
   void promise.then(
     (result) => {
@@ -356,7 +532,7 @@ function refreshOnce(snapshot: AuthSessionSnapshot): Promise<RefreshResult> {
     if (refreshInFlight === flight) refreshInFlight = null
   }
   void promise.then(clearFlight, clearFlight)
-  return promise
+  return joinRefreshFlight(flight, signal)
 }
 
 function throwRefreshFailure(result: RefreshResult): never {
@@ -371,6 +547,11 @@ function throwRefreshFailure(result: RefreshResult): never {
    */
   if (result.session.channel === 'host') {
     throw new ApiError('宿主会话刷新失败，请重试或重新登录', 401, 401)
+  }
+  if (result.status === 'failed') {
+    // 503/network/timeout are temporary: keep the current credential pair and
+    // let the caller render a retryable boot error instead of logging out.
+    throw new ApiError('登录会话续期暂时失败，请重试', -1, result.failureStatus ?? 0)
   }
   clearTokens()
   broadcastUnauthorized()
@@ -392,7 +573,7 @@ async function apiFetchInner<T>(
 
   if (res.status === 401 && (opts.auth ?? true) && !allow.has(401)) {
     assertRequestActive(opts)
-    const refreshed = await refreshOnce(requestSession ?? captureAuthSession())
+    const refreshed = await refreshOnce(requestSession ?? captureAuthSession(), opts.signal)
     assertRequestActive(opts)
     if (refreshed.status !== 'ok') throwRefreshFailure(refreshed)
     // A refresh can complete while another tab switches account or server.
@@ -776,7 +957,7 @@ async function fetchDownloadResponse(
   if (res.status === 401 && (opts.refreshOn401 || host)) {
     discardDownloadBody(res)
     assertRequestActive(requestOptions)
-    const refreshed = await refreshOnce(requestSession ?? captureAuthSession())
+    const refreshed = await refreshOnce(requestSession ?? captureAuthSession(), signal)
     assertRequestActive(requestOptions)
     if (refreshed.status !== 'ok') throwRefreshFailure(refreshed)
     if (!sessionStillCurrent(refreshed.session)) throwRefreshFailure(refreshed)
