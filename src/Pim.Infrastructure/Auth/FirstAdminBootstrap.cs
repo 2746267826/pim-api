@@ -160,6 +160,12 @@ public sealed class FirstAdminBootstrapTokenStore(
     PimDbContext db,
     IFirstAdminBootstrapStartupLog startupLog) : IFirstAdminBootstrapTokenStore
 {
+    /// <summary>
+    /// 私有启动日志写入的最大尝试次数（含首次）。token 已在同一事务内持久化，
+    /// 瞬时 I/O 失败时只允许用同一个 token 有限次重试；耗尽后异常继续传播。
+    /// </summary>
+    internal const int StartupLogWriteMaxAttempts = 3;
+
     public async Task<string?> RotateIfDatabaseEmptyAsync(CancellationToken ct)
         => await AdvisoryLock.RunAsync(db, AdvisoryLock.BootstrapRegistrationKey, async () =>
         {
@@ -185,7 +191,30 @@ public sealed class FirstAdminBootstrapTokenStore(
             await db.SaveChangesAsync(ct);
             // 与数据库轮换处于同一 advisory lock 内：共享同库的多个进程不会出现
             // “文件里是 A 的 token、数据库里是 B 的 token”的错位。
-            await startupLog.WriteAsync(token, now, ct);
+            await WriteStartupLogWithRetryAsync(token, now, ct);
             return token;
         }, ct);
+
+    /// <summary>
+    /// 只重试同一个明文 token：token 已在本次事务内持久化，绝不重新生成或重新写库。
+    /// 只把 <see cref="IOException"/> 视为可恢复的瞬时写失败；取消立即传播；
+    /// 达到 <see cref="StartupLogWriteMaxAttempts"/> 后仍抛出最后一次异常（fail-closed）。
+    /// </summary>
+    private async Task WriteStartupLogWithRetryAsync(
+        string token, DateTimeOffset createdAt, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                await startupLog.WriteAsync(token, createdAt, ct);
+                return;
+            }
+            catch (IOException) when (attempt < StartupLogWriteMaxAttempts)
+            {
+                // 瞬时失败：不重新生成 token、不重复 SaveChanges，直接重试同一 token。
+            }
+        }
+    }
 }
