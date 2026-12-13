@@ -902,7 +902,7 @@ class TransactionTests(unittest.TestCase):
         misplaced = copy.deepcopy(newr)
         misplaced["projection"]["workspace"]["id"] = "pim-api::/fixture-elsewhere"
         launch_args = Namespace(key=entry["key"], revision=5, request="ac1-repair-launch")
-        with patch.object(admit, "show", side_effect=[done, misplaced, misplaced, newr]), \
+        with patch.object(admit, "show", side_effect=[done, misplaced, newr]), \
                 patch.object(admit, "orca", side_effect=transport):
             pending2 = admit.execute_launch(launch_args)
             self.assertEqual(pending2["state"], "pending")

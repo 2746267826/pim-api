@@ -731,17 +731,21 @@ def _maximum_joint(rows, occupied, conversions=None):
         return (len(chosen), target_met, -sum(chosen))
 
     def feasible_with(chosen, idx):
-        # Caps against the effective set after adding idx: fail only when
-        # idx increases a count beyond its cap (legacy over-capacity base
-        # holders stay, they just block further increases). Contract
-        # numbers follow the same rule against the *base* set (without
-        # conversions): legacy over-capacity numbering blocks new numbers.
+        # Caps against the effective set after adding idx, measured
+        # against the BASE counts (before any chosen bid): a pool row is
+        # infeasible when its addition pushes a station/lane/contract
+        # count above cap relative to base. Legacy over-capacity base
+        # holders are retained — they simply block any further increase
+        # (adding beyond an already-full base fails the >base test).
+        # Conversions that *replace* an incumbent rather than add do not
+        # increase the count over base and stay feasible when the seat
+        # was already occupied.
         before_new, before_repairs, before_numbers = _counts_of(_effective_set(occupied, rows, chosen, conversions))
         after_new, after_repairs, after_numbers = _counts_of(_effective_set(occupied, rows, chosen + [idx], conversions))
         for station in STATIONS:
-            if after_new[station] > before_new[station] and after_new[station] > STATION_MAX:
+            if after_new[station] > base_new[station] and after_new[station] > STATION_MAX:
                 return False
-        if after_repairs > before_repairs and after_repairs > REPAIR_CAPACITY:
+        if after_repairs > base_repairs and after_repairs > REPAIR_CAPACITY:
             return False
         if "contract" in rows[idx].get("domains", []):
             base_numbers = contract_base

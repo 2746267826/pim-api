@@ -484,9 +484,10 @@ def begin_launch(conn, key, expected, request):
     # attempt: only a not-yet-confirmed resume returns its lane seat.
     if currently_stopped(row) is not None and is_repair_row(merged):
         receipts = list(merged.get("receipts", []) or [])
-        for entry in reversed(receipts):
+        for pos in range(len(receipts) - 1, -1, -1):
+            entry = receipts[pos]
             if isinstance(entry, dict) and entry.get("kind") == "repair-resumed":
-                entry["ticket"] = ticket
+                receipts[pos] = {**entry, "ticket": ticket}
                 break
         else:
             receipts.append({"kind": "repair-resumed",
