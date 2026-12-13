@@ -32,8 +32,16 @@
  * - Web must serve /api/version through the same formal build entry; its response identity
  *   is compared item-by-item with the direct manifest API, /web-version.json must match the
  *   API-embedded Web build, and browser requests must stay on the Web origin.
+ * - After the build-identity probe, the browser is bound to the manifest seed API: every
+ *   browser /api request is forwarded to manifest.apiBase through a guard that re-checks the
+ *   seed identity before forwarding. A missing or mismatched binding fails before credentials,
+ *   login, model writes or processing/start.
  * - The model defaults to a disposable loopback fake-ai-server owned by this process. PID,
  *   port, /health and the baseUrl saved into model-settings are recorded and cross-checked.
+ * - When the selected note needs a new ASR task, the effective account/global cloud route is
+ *   resolved and the exact model base URL must be loopback, manifest-authorized and healthy
+ *   before processing/start. A manifest without an ASR allowlist is only safe for samples that
+ *   do not create a new ASR requirement.
  * - Only after API/Web/model gates pass are credentials read, login sent, model settings
  *   written, or processing/start posted.
  *
@@ -41,9 +49,11 @@
  *   node web/scripts/qa/qa-n02-processing-status.mjs --self-test
  * The self-test exercises the preflight failure gates and proves they stop before credentials
  * or writes. It is explicitly NOT a real browser run and does not stand in for browser QA.
+ * Static prerequisite check (no browser, credentials or network):
+ *   node web/scripts/qa/qa-n02-processing-status.mjs --check
  */
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
@@ -71,6 +81,8 @@ const VERSION_IDENTITY_FIELDS = [
 
 const MODEL_ALLOWLIST_KEYS = 'modelBaseUrls / isolation.modelBaseUrls / '
   + 'seedIsolation.modelBaseUrls / isolationModelBaseUrls'
+const ASR_CLOUD_ROUTES = new Set(['cloud-asr', 'cloud-multimodal'])
+const EMPTY_GUID = '00000000-0000-0000-0000-000000000000'
 
 const overallLabels = {
   WaitingForMaterial: '等待材料',
@@ -177,6 +189,246 @@ function modelAllowlistEntries(manifest) {
   }
   return entries.map((value, index) =>
     normalizeLoopbackHttpBase(value, `manifest 模型隔离白名单[${index}]`, { allowPath: true }))
+}
+
+function sha256Hex(value) {
+  return createHash('sha256').update(value).digest('hex')
+}
+
+function stableJson(value) {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map((key) =>
+      `${JSON.stringify(key)}:${stableJson(value[key])}`).join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
+function seedManifestIdentity(manifest, apiBase) {
+  const declared = manifest?.seedInstanceId ?? manifest?.instanceId ?? manifest?.seed?.instanceId
+  if (typeof declared === 'string' && declared.trim()) return declared.trim()
+  const notes = manifest?.notes ?? manifest?.seed?.notes
+  assert.ok(
+    notes && typeof notes === 'object',
+    '种子清单缺少 notes，无法派生 seed 实例身份',
+  )
+  return `derived:${sha256Hex(stableJson({
+    schemaVersion: manifest.schemaVersion ?? null,
+    apiBase,
+    notes,
+    accounts: manifest.accounts ?? manifest.seed?.accounts ?? null,
+  }))}`
+}
+
+function seedManifestFingerprint(manifest, apiBase) {
+  return sha256Hex(stableJson({
+    seedOnly: manifest?.seedOnly,
+    apiBase,
+    notes: manifest?.notes ?? null,
+    accounts: manifest?.accounts ?? manifest?.seed?.accounts ?? null,
+    seed: manifest?.seed ?? null,
+  }))
+}
+
+function createSeedBinding({ manifest, api, web }) {
+  const identity = seedManifestIdentity(manifest, api.base)
+  const fingerprint = seedManifestFingerprint(manifest, api.base)
+  let installed = false
+  const assertStable = (label) => {
+    assert.equal(api.base, binding.apiBase, `种子实例 API 基址已变化，拒绝${label}`)
+    assert.equal(web.origin, binding.webOrigin, `种子实例 Web origin 已变化，拒绝${label}`)
+    assert.equal(
+      seedManifestIdentity(manifest, api.base),
+      binding.identity,
+      `种子实例身份已变化，拒绝${label}`,
+    )
+    assert.equal(
+      seedManifestFingerprint(manifest, api.base),
+      binding.fingerprint,
+      `种子实例清单指纹已变化，拒绝${label}`,
+    )
+  }
+  const binding = {
+    kind: 'seed-bound-transport',
+    identity,
+    fingerprint,
+    apiBase: api.base,
+    apiOrigin: api.origin,
+    apiPath: api.path,
+    webOrigin: web.origin,
+    get installed() {
+      return installed
+    },
+    install(label = '安装种子实例代理绑定') {
+      assert.equal(installed, false, '种子实例代理绑定不得重复安装')
+      assertStable(label)
+      installed = true
+    },
+    assertBound(label) {
+      assert.ok(installed, `种子实例绑定缺失或尚未安装，拒绝${label}`)
+      assertStable(label)
+    },
+  }
+  return binding
+}
+
+function buildSeedApiTarget(api, sourceUrl) {
+  const target = new URL(`${api.base}${sourceUrl.pathname}${sourceUrl.search}`)
+  assert.equal(target.origin, api.origin, `种子 API 目标 origin 不匹配：${target.origin}`)
+  const expectedPrefix = `${api.path}/api`
+  assert.ok(
+    target.pathname === expectedPrefix || target.pathname.startsWith(`${expectedPrefix}/`),
+    `种子 API 目标路径越界：${target.pathname}`,
+  )
+  return target
+}
+
+function createGuardedApi({ apiBase, transport, fetchImpl = fetch }) {
+  assert.ok(
+    transport && typeof transport.assertBound === 'function',
+    '种子实例绑定缺失，拒绝创建直接 API 客户端',
+  )
+  const assertGuarded = (label) => {
+    if (typeof transport.assertHealthy === 'function') transport.assertHealthy(label)
+    else transport.assertBound(label)
+  }
+  return async (path, { method = 'GET', token, body } = {}) => {
+    assertGuarded(`直接 API ${method} ${path}`)
+    assert.ok(typeof path === 'string' && path.startsWith('/'), '直接 API 路径必须以 / 开头')
+    const target = new URL(`${apiBase}${path}`)
+    const basePath = new URL(apiBase).pathname.replace(/\/+$/, '')
+    const expectedPrefix = `${basePath}/api`
+    assert.ok(
+      target.pathname === expectedPrefix || target.pathname.startsWith(`${expectedPrefix}/`),
+      `直接 API 必须留在 ${expectedPrefix} 路径下：${target.pathname}`,
+    )
+    const headers = { accept: 'application/json' }
+    if (token) headers.authorization = `Bearer ${token}`
+    if (body !== undefined) headers['content-type'] = 'application/json'
+    const response = await fetchWithTimeout(fetchImpl, target.href, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'manual',
+    }, 60_000)
+    const text = await response.text()
+    let payload = text
+    try {
+      payload = text ? JSON.parse(text) : null
+    } catch {
+      // Keep non-JSON transport errors out of the report.
+    }
+    return { status: response.status, payload }
+  }
+}
+
+async function forwardBrowserApiRequest({ request, target, fetchImpl = fetch }) {
+  const sourceHeaders = await request.allHeaders()
+  const headers = {}
+  for (const [name, value] of Object.entries(sourceHeaders)) {
+    const lower = name.toLowerCase()
+    if ([
+      'host',
+      'content-length',
+      'connection',
+      'accept-encoding',
+      'origin',
+      'referer',
+      'cookie',
+      'sec-fetch-mode',
+      'sec-fetch-site',
+      'sec-fetch-dest',
+    ].includes(lower)) continue
+    headers[name] = value
+  }
+  const postData = request.postDataBuffer()
+  const response = await fetchWithTimeout(fetchImpl, target.href, {
+    method: request.method(),
+    headers,
+    body: postData && postData.length ? postData : undefined,
+    redirect: 'manual',
+  }, 60_000)
+  const body = Buffer.from(await response.arrayBuffer())
+  const responseHeaders = {}
+  for (const [name, value] of response.headers.entries()) {
+    const lower = name.toLowerCase()
+    if (['content-length', 'content-encoding', 'transfer-encoding', 'connection', 'set-cookie']
+      .includes(lower)) continue
+    responseHeaders[name] = value
+  }
+  return { status: response.status, headers: responseHeaders, body }
+}
+
+function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
+  const state = {
+    installed: false,
+    browserRequests: 0,
+    forwarded: 0,
+    blocked: 0,
+    sensitiveRequests: 0,
+    failure: null,
+    requests: [],
+  }
+  const handler = async (route) => {
+    const request = route.request()
+    const url = new URL(request.url())
+    const isApi = url.pathname === '/api' || url.pathname.startsWith('/api/')
+    if (!isApi) return route.continue()
+    try {
+      binding.assertBound(`浏览器 ${request.method()} ${url.pathname}`)
+      assert.equal(state.installed, true, '种子实例代理绑定尚未安装，拒绝浏览器 API 请求')
+      assert.equal(
+        url.origin,
+        web.origin,
+        `浏览器 API 请求必须走 Web 同源入口，实际 ${url.origin}`,
+      )
+      state.browserRequests += 1
+      const target = buildSeedApiTarget(api, url)
+      state.requests.push({ method: request.method(), source: request.url(), target: target.href })
+      if (request.method() !== 'GET' && request.method() !== 'HEAD') state.sensitiveRequests += 1
+      if (transport.beforeSensitiveRequest) {
+        await transport.beforeSensitiveRequest({ method: request.method(), url, target, request })
+      }
+      const response = await forwardBrowserApiRequest({ request, target, fetchImpl })
+      state.forwarded += 1
+      await route.fulfill(response)
+    } catch (error) {
+      state.blocked += 1
+      state.failure = error
+      await route.abort('blockedbyclient').catch(() => undefined)
+    }
+  }
+  const transport = {
+    binding,
+    state,
+    beforeSensitiveRequest: null,
+    async install(context) {
+      assert.ok(context && typeof context.route === 'function',
+        '种子实例代理绑定缺少浏览器上下文')
+      assert.equal(state.installed, false, '种子实例代理绑定不得重复安装')
+      binding.install('安装种子实例代理绑定')
+      state.installed = true
+      try {
+        await context.route('**/*', handler)
+      } catch (error) {
+        state.installed = false
+        throw error
+      }
+    },
+    assertBound(label) {
+      binding.assertBound(label)
+    },
+    assertHealthy(label) {
+      assert.equal(state.installed, true, `种子实例代理绑定尚未安装，拒绝${label}`)
+      binding.assertBound(label)
+      if (state.failure) throw state.failure
+    },
+    setSensitiveGuard(guard) {
+      assert.equal(typeof guard, 'function', '敏感请求守卫必须是函数')
+      transport.beforeSensitiveRequest = guard
+    },
+  }
+  return transport
 }
 
 function resolveApiBase(manifest, envLike) {
@@ -344,6 +596,14 @@ function assertModelHeld(model) {
     assert.ok(Number.isInteger(model.pid) && model.pid > 0, '脚本启动的环回模型缺少 PID')
     assert.equal(model.child.exitCode, null, '脚本持有的环回模型进程已退出')
     assert.equal(model.child.killed, false, '脚本持有的环回模型进程已被终止')
+    if (model.readiness) {
+      assert.equal(model.readiness.pid, model.pid, '模型就绪信号 PID 与子进程不一致')
+      assert.equal(model.readiness.port, model.port, '模型就绪信号端口与子进程不一致')
+      assert.ok(
+        model.readiness.line.includes(`127.0.0.1:${model.port}`),
+        '模型就绪信号未绑定当前环回端口',
+      )
+    }
     return
   }
   assert.equal(model.pid, null, '外部模型不得伪造本地 PID')
@@ -389,10 +649,12 @@ async function startLoopbackModel() {
   const child = spawn(process.execPath, [resolve(repoRoot, 'scripts/ci/fake-ai-server.mjs')], {
     cwd: repoRoot,
     env: { ...env, FAKE_AI_PORT: String(port) },
-    stdio: ['ignore', 'ignore', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe'],
   })
   managedChildren.push(child)
+  let stdout = ''
   let stderr = ''
+  const startedAt = Date.now()
   child.stderr.on('data', (chunk) => {
     if (stderr.length < 4_000) stderr += chunk.toString()
   })
@@ -400,6 +662,31 @@ async function startLoopbackModel() {
     stderr += error.message
   })
   assert.ok(Number.isInteger(child.pid) && child.pid > 0, '无法启动环回模型进程')
+  const readiness = await new Promise((resolveReady, rejectReady) => {
+    const expected = `fake-ai-server listening on http://127.0.0.1:${port}`
+    const timer = setTimeout(() => {
+      rejectReady(new Error(`环回模型子进程未在超时前输出就绪信号：${expected}`))
+    }, 15_000)
+    const finish = (error, line) => {
+      clearTimeout(timer)
+      if (error) rejectReady(error)
+      else resolveReady({ line, elapsedMs: Date.now() - startedAt, pid: child.pid, port })
+    }
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString()
+      const line = stdout.split(/\r?\n/).find((entry) => entry.includes(expected))
+      if (line) finish(null, line.trim())
+    })
+    child.once('exit', (code, signal) => {
+      finish(new Error(
+        `环回模型子进程在就绪前退出：code=${code} signal=${signal} stderr=${stderr.trim()}`,
+      ))
+    })
+    child.once('error', (error) => finish(error))
+  }).catch((error) => {
+    if (child.exitCode === null) child.kill('SIGTERM')
+    throw error
+  })
   return {
     source: 'repo fake-ai-server',
     pid: child.pid,
@@ -407,6 +694,8 @@ async function startLoopbackModel() {
     baseUrl: `http://127.0.0.1:${port}/v1/`,
     healthUrl: `http://127.0.0.1:${port}/health`,
     child,
+    readiness,
+    stdout: () => stdout.trim(),
     stderr: () => stderr.trim(),
   }
 }
@@ -596,9 +885,15 @@ async function runIsolationPreflight({
   browserProbe = probeWebVersionInBrowser,
   startModel = startLoopbackModel,
   probeHealthImpl = probeHealth,
+  bindingFactory = createSeedBinding,
+  transportFactory = createSeedBoundTransport,
 }) {
   const api = resolveApiBase(manifest, envLike)
   const web = validateWebBase(envLike)
+  const binding = bindingFactory({ manifest, api, web })
+  assert.ok(binding, '种子实例绑定缺失，拒绝继续隔离前置')
+  const transport = transportFactory({ binding, web, api, fetchImpl })
+  assert.ok(transport, '种子实例代理绑定缺失，拒绝继续隔离前置')
   const model = await resolveModelUpstream({
     manifest,
     env: envLike,
@@ -632,13 +927,38 @@ async function runIsolationPreflight({
     assert.deepEqual(webProbe.forbiddenRequests ?? [], [], '登录前出现凭据或写请求')
     assertSameVersionIdentity(direct.identity, webProbe.identity, 'Web 同源代理')
     assertWebVersionFileMatches(direct.identity, webProbe.webVersionFile)
+    await transport.install(webProbe.context)
+    transport.assertHealthy('初始构建身份校验后的敏感请求')
+    const boundVersion = await webProbe.page.evaluate(async () => {
+      const response = await fetch('/api/version', { cache: 'no-store', credentials: 'omit' })
+      let body = null
+      try {
+        body = await response.json()
+      } catch {
+        body = null
+      }
+      return { status: response.status, url: response.url, body }
+    })
+    assert.equal(boundVersion.status, 200, '种子绑定代理 /api/version 返回 HTTP 失败')
+    assert.ok(
+      boundVersion.body && typeof boundVersion.body === 'object',
+      '种子绑定代理 /api/version 不是 JSON 对象',
+    )
+    assert.equal(
+      new URL(boundVersion.url).origin,
+      web.origin,
+      '种子绑定代理 /api/version 未保持 Web 同源入口',
+    )
+    assertSameVersionIdentity(direct.identity, versionIdentity(boundVersion.body), '种子绑定代理')
+    transport.assertHealthy('绑定后版本复核')
+    const finalHealth = await probeHealthImpl(fetchImpl, model.healthUrl, '模型上游', { attempts: 1 })
+    assertModelIdentity(model, finalHealth)
+    transport.assertHealthy('前置完成后的敏感请求')
+    return { api, web, model, direct, webProbe, boundVersion, finalHealth, binding, transport }
   } catch (error) {
     await webProbe?.browser?.close?.()
     throw error
   }
-  const finalHealth = await probeHealthImpl(fetchImpl, model.healthUrl, '模型上游', { attempts: 1 })
-  assertModelIdentity(model, finalHealth)
-  return { api, web, model, direct, webProbe, finalHealth }
 }
 
 async function loadVerifiedInputs({ manifest, env: envLike, readCredentials, ...deps }) {
@@ -646,6 +966,8 @@ async function loadVerifiedInputs({ manifest, env: envLike, readCredentials, ...
   let preflight
   try {
     preflight = await runIsolationPreflight({ manifest, env: envLike, ...deps })
+    assert.ok(preflight?.transport, '种子实例代理绑定缺失，拒绝读取凭据')
+    preflight.transport.assertHealthy('读取种子凭据')
     const credentials = await readCredentials()
     return { preflight, credentials }
   } catch (error) {
@@ -666,8 +988,15 @@ async function login(api, credentials) {
   return { token: data.accessToken, ownerId: data.user.id, role: data.user.role }
 }
 
-async function prepareProcessingModel(api, adminToken, upstream) {
-  const preWriteHealth = await probeHealth(fetch, upstream.healthUrl, '模型上游', { attempts: 1 })
+async function prepareProcessingModel(
+  api,
+  adminToken,
+  upstream,
+  { probeHealthImpl = probeHealth, fetchImpl = fetch } = {},
+) {
+  const preWriteHealth = await probeHealthImpl(fetchImpl, upstream.healthUrl, '模型上游', {
+    attempts: 1,
+  })
   assertModelIdentity(upstream, preWriteHealth)
   const modelName = env.PIM_QA_MODEL_NAME?.trim() || 'N02 browser QA loopback'
   const listed = await api('/api/v1/ai/models', { token: adminToken })
@@ -728,9 +1057,24 @@ async function prepareProcessingModel(api, adminToken, upstream) {
     String(profile.id).toLowerCase(),
     '隔离笔记整理默认模型未绑定',
   )
+  const settingsAfter = await api('/api/v1/ai/model-settings', { token: adminToken })
+  assert.equal(settingsAfter.status, 200, '独立回读隔离 AI 设置失败')
+  const settingsReadBack = dataOf(settingsAfter.payload)
+  assert.equal(settingsReadBack?.enabled, true, '独立回读隔离 AI 服务未启用')
+  assert.equal(
+    String(settingsReadBack?.noteOrganizationModelId).toLowerCase(),
+    String(profile.id).toLowerCase(),
+    '独立回读笔记整理默认模型未绑定',
+  )
+  assert.equal(
+    String(settingsReadBack?.revision),
+    String(effective?.revision),
+    '独立回读 AI 设置 revision 与 PUT 响应不一致',
+  )
   return {
     profile,
     effectiveSettings: effective,
+    settingsReadBack,
     source: upstream.source,
     pid: upstream.pid,
     port: upstream.port,
@@ -739,10 +1083,150 @@ async function prepareProcessingModel(api, adminToken, upstream) {
     savedBaseUrl: savedRow.baseUrl,
     preWriteHealth,
     initialHealth: upstream.health,
+    readiness: upstream.readiness ?? null,
   }
 }
 
-async function preflightProcessing(api, token, settings, adminToken, noteId, versionId) {
+function asrNeedsStart(status) {
+  assert.ok(status?.asr && typeof status.asr === 'object', '处理状态缺少 ASR 状态')
+  return status.asr.state !== 'NotApplicable' && !status.asr.taskCreated
+}
+
+function resolveAsrTargetRefs(routeConfig) {
+  assert.ok(routeConfig && typeof routeConfig === 'object', 'ASR 路由配置缺失')
+  const declared = routeConfig.defaultRoute
+  assert.ok(
+    declared === 'local' || ASR_CLOUD_ROUTES.has(declared),
+    `ASR 默认执行位置无效：${declared ?? 'missing'}`,
+  )
+  const noConfig = String(routeConfig.revision ?? '').toLowerCase() === EMPTY_GUID
+  if (declared === 'local' && !noConfig) {
+    return {
+      route: 'local',
+      modelId: routeConfig.localModelId ?? null,
+      source: 'local',
+    }
+  }
+  const route = declared === 'local'
+    ? routeConfig.effectiveCloudRoute ?? routeConfig.globalCloudRoute ?? null
+    : declared
+  const modelId = routeConfig.cloudModelId
+    ?? routeConfig.effectiveCloudModelId
+    ?? routeConfig.globalCloudModelId
+    ?? null
+  return {
+    route,
+    modelId,
+    source: routeConfig.cloudModelId ? 'account' : 'global',
+  }
+}
+
+function validateAsrTarget({ status, routeConfig, models, manifest }) {
+  if (!asrNeedsStart(status)) return { required: false }
+  const refs = resolveAsrTargetRefs(routeConfig)
+  if (refs.route === 'local') {
+    assert.ok(refs.modelId, 'ASR 本机路由缺少本机模型标识')
+    return {
+      required: true,
+      route: 'local',
+      cloud: false,
+      modelId: refs.modelId,
+      source: 'local',
+    }
+  }
+  assert.ok(
+    ASR_CLOUD_ROUTES.has(refs.route),
+    `ASR 路由配置缺少有效云端目标：${refs.route ?? 'missing'}`,
+  )
+  const modelId = refs.modelId
+  assert.ok(modelId, '所选笔记需要 ASR，但账号和全局默认都没有有效的云端转写目标')
+  const model = Array.isArray(models)
+    ? models.find((item) => String(item?.id).toLowerCase() === String(modelId).toLowerCase())
+    : null
+  assert.ok(model, `ASR 有效云端目标 ${modelId} 不在隔离模型列表中`)
+  assert.equal(model.enabled, true, `ASR 有效云端目标 ${model.name} 未启用`)
+  assert.ok(
+    Array.isArray(model.capabilities) && model.capabilities.includes('Transcription'),
+    `ASR 有效云端目标 ${model.name} 缺少 Transcription 能力`,
+  )
+  const isMultimodal = model.asrPresetId === 'mimo-multimodal'
+  if (refs.route === 'cloud-multimodal') {
+    assert.ok(
+      isMultimodal,
+      `ASR 多模态路由必须使用 MiMo 多模态模型：${model.name}`,
+    )
+  } else {
+    assert.ok(
+      !isMultimodal,
+      `ASR 云端转写路由不能使用 MiMo 多模态模型：${model.name}`,
+    )
+  }
+  const normalized = normalizeLoopbackHttpBase(
+    model.baseUrl,
+    `ASR 有效云端目标 ${model.name} baseUrl`,
+    { allowPath: true },
+  )
+  const allowlist = modelAllowlistEntries(manifest)
+  assert.ok(
+    allowlist.length > 0,
+    '所选笔记需要 ASR，但 manifest 未声明授权隔离白名单；请改用无需新建 ASR 的样本',
+  )
+  assert.ok(
+    allowlist.some((entry) =>
+      entry.origin === normalized.origin && entry.path === normalized.path),
+    `ASR 有效云端目标 ${normalized.base} 未在 manifest 模型隔离白名单中精确出现`,
+  )
+  return {
+    required: true,
+    route: refs.route,
+    cloud: true,
+    modelId: model.id,
+    modelName: model.name,
+    asrPresetId: model.asrPresetId ?? null,
+    baseUrl: normalized.base,
+    source: refs.source,
+    allowlisted: true,
+  }
+}
+
+function assertAsrTargetPresent(routeConfig) {
+  const refs = resolveAsrTargetRefs(routeConfig)
+  if (refs.route === 'local') return
+  assert.ok(
+    ASR_CLOUD_ROUTES.has(refs.route),
+    `ASR 路由配置缺少有效云端目标：${refs.route ?? 'missing'}`,
+  )
+  assert.ok(refs.modelId, '所选笔记需要 ASR，但账号和全局默认都没有有效的云端转写目标')
+}
+
+async function assertAuthorizedAsrTarget({
+  status,
+  routeConfig,
+  models,
+  manifest,
+  fetchImpl = fetch,
+  probeHealthImpl = probeHealth,
+}) {
+  const target = validateAsrTarget({ status, routeConfig, models, manifest })
+  if (!target.cloud) return target
+  const healthUrl = `${new URL(target.baseUrl).origin}/health`
+  const health = await probeHealthImpl(
+    fetchImpl,
+    healthUrl,
+    `ASR 目标 ${target.modelName}`,
+    { attempts: 3 },
+  )
+  return { ...target, healthUrl, healthStatus: health.status, health: health.body }
+}
+
+async function preflightProcessing(
+  api,
+  token,
+  adminToken,
+  noteId,
+  versionId,
+  { manifest, fetchImpl = fetch, probeHealthImpl = probeHealth } = {},
+) {
   const result = await api(
     `/api/v1/native-notes/processing?noteId=${encodeURIComponent(noteId)}&versionId=${encodeURIComponent(versionId)}`,
     { token },
@@ -757,23 +1241,29 @@ async function preflightProcessing(api, token, settings, adminToken, noteId, ver
   assert.equal(status.manualStartAvailable, true,
     `当前处理状态不可手动发起：state=${status.state} pendingReason=${status.pendingReason ?? ''}`)
 
-  const asrNeedsModel = status.asr?.state !== 'NotApplicable' && !status.asr?.taskCreated
-  if (asrNeedsModel) {
-    const modelsResult = await api('/api/v1/ai/models', { token: adminToken })
-    assert.equal(modelsResult.status, 200, '读取隔离模型列表失败')
-    const models = dataOf(modelsResult.payload)
-    const transcriptionId = settings.effectiveSettings?.transcriptionModelId
-    const transcription = Array.isArray(models)
-      ? models.find((model) => String(model?.id).toLowerCase() === String(transcriptionId).toLowerCase())
-      : null
-    assert.ok(
-      transcription?.enabled &&
-        Array.isArray(transcription.capabilities) &&
-        transcription.capabilities.includes('Transcription'),
-      '所选笔记需要 ASR，但隔离 API 没有可用的默认语音转写模型',
-    )
+  let asrTarget = { required: false }
+  if (asrNeedsStart(status)) {
+    const configResult = await api('/api/v1/native-notes/asr-routing/config', { token })
+    assert.equal(configResult.status, 200, '读取隔离 ASR 路由配置失败')
+    const routeConfig = dataOf(configResult.payload)
+    let models = []
+    if (resolveAsrTargetRefs(routeConfig).route !== 'local') {
+      assertAsrTargetPresent(routeConfig)
+      const modelsResult = await api('/api/v1/ai/models', { token: adminToken })
+      assert.equal(modelsResult.status, 200, '读取隔离模型列表失败')
+      models = dataOf(modelsResult.payload)
+      assert.ok(Array.isArray(models), '隔离模型列表格式无效')
+    }
+    asrTarget = await assertAuthorizedAsrTarget({
+      status,
+      routeConfig,
+      models,
+      manifest,
+      fetchImpl,
+      probeHealthImpl,
+    })
   }
-  return status
+  return { status, asrTarget }
 }
 
 const dataOf = (payload) => payload && typeof payload === 'object' && 'data' in payload
@@ -800,6 +1290,19 @@ async function waitUntil(check, message, timeoutMilliseconds = 30_000) {
     await sleep(100)
   }
   throw new Error(lastError ? `${message}: ${lastError.message}` : message)
+}
+
+function returnPathMatches(rawUrl, { canViewVersions, noteId, versionId }) {
+  const url = rawUrl instanceof URL ? rawUrl : new URL(rawUrl)
+  if (url.pathname !== '/native-notes') return false
+  if (url.searchParams.get('note') !== noteId) return false
+  if (url.searchParams.get('noteId') !== null) return false
+  if (canViewVersions) {
+    if (url.searchParams.get('version') !== versionId) return false
+  } else if (url.searchParams.get('version') !== null) {
+    return false
+  }
+  return true
 }
 
 function fakeModelUpstream(overrides = {}) {
@@ -848,6 +1351,18 @@ function fakeJsonResponse(url, body, { status = 200 } = {}) {
   }
 }
 
+function fakeBinaryResponse(url, body, { status = 200, headers = {} } = {}) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    url,
+    headers: new Map(Object.entries({ 'content-type': 'application/json', ...headers })),
+    async arrayBuffer() {
+      return Buffer.from(JSON.stringify(body))
+    },
+  }
+}
+
 function createFetchSpy(routes = []) {
   const calls = []
   const impl = async (url, options = {}) => {
@@ -857,6 +1372,57 @@ function createFetchSpy(routes = []) {
       if (route.match(String(url), method)) return route.respond(String(url), method)
     }
     throw new Error(`unexpected fetch ${method} ${url}`)
+  }
+  impl.calls = calls
+  return impl
+}
+
+function fakeBrowserRequest(url, { method = 'GET', headers = {}, postData = null } = {}) {
+  return {
+    url: () => url,
+    method: () => method,
+    allHeaders: async () => headers,
+    postDataBuffer: () => postData,
+  }
+}
+
+function createFakeBrowserContext() {
+  const handlers = []
+  return {
+    handlers,
+    async route(pattern, handler) {
+      handlers.push({ pattern, handler })
+    },
+    async invoke(request) {
+      assert.equal(handlers.length, 1, '浏览器上下文必须只注册一个全局绑定路由')
+      const result = { continued: 0, fulfilled: null, aborted: null }
+      const route = {
+        request: () => request,
+        continue: async () => {
+          result.continued += 1
+        },
+        fulfill: async (response) => {
+          result.fulfilled = response
+        },
+        abort: async (code) => {
+          result.aborted = code
+        },
+      }
+      await handlers[0].handler(route)
+      return result
+    },
+  }
+}
+
+function createApiStub(routes = []) {
+  const calls = []
+  const impl = async (path, options = {}) => {
+    const method = options.method ?? 'GET'
+    calls.push(`${method} ${path}`)
+    for (const route of routes) {
+      if (route.match(path, method)) return route.respond(path, method)
+    }
+    throw new Error(`unexpected api ${method} ${path}`)
   }
   impl.calls = calls
   return impl
@@ -875,6 +1441,15 @@ function createCredentialSpy() {
 
 function fakeBrowserProbe(overrides = {}) {
   return {
+    browser: { close: async () => undefined },
+    context: { route: async () => undefined },
+    page: {
+      evaluate: async () => ({
+        status: 200,
+        url: 'http://127.0.0.1:4173/api/version',
+        body: fakeVersionIdentity(),
+      }),
+    },
     identity: fakeVersionIdentity(),
     webVersionFile: {
       version: '26.12.13',
@@ -901,7 +1476,18 @@ async function runSyntheticPreflightSelfTest() {
       process.stdout.write(`FAIL synthetic:${name}: ${error instanceof Error ? error.message : error}\n`)
     }
   }
-  const baseManifest = { seedOnly: true, apiBase: 'http://127.0.0.1:6101' }
+  const baseManifest = {
+    seedOnly: true,
+    apiBase: 'http://127.0.0.1:6101',
+    notes: {
+      n1: {
+        account: 'yi',
+        noteId: '11111111-1111-4111-8111-111111111111',
+        readBack: { currentVersionId: '22222222-2222-4222-8222-222222222222' },
+      },
+    },
+    accounts: { yi: { id: '33333333-3333-4333-8333-333333333333' } },
+  }
   const baseEnv = { PIM_QA_WEB_BASE: 'http://127.0.0.1:4173' }
   const directVersionRoute = {
     match: (url, method) => method === 'GET' && url === 'http://127.0.0.1:6101/api/version',
@@ -1140,18 +1726,18 @@ async function runSyntheticPreflightSelfTest() {
   })
 
   const invalidTargets = [
-    ['api-external-host', 'api', 'http://10.0.0.5:5858'],
-    ['api-userinfo', 'api', 'http://user:demo-only@127.0.0.1:5858'],
-    ['api-query', 'api', 'http://127.0.0.1:5858?x=1'],
-    ['web-external-host', 'web', 'http://example.com:4173'],
-    ['web-path', 'web', 'http://127.0.0.1:4173/sub'],
-    ['web-fragment', 'web', 'http://127.0.0.1:4173/#x'],
-    ['model-external-host', 'model', 'http://10.0.0.5:55999/v1/'],
-    ['model-userinfo', 'model', 'http://user:demo-only@127.0.0.1:55999/v1/'],
-    ['model-query', 'model', 'http://127.0.0.1:55999/v1/?x=1'],
-    ['model-fragment', 'model', 'http://127.0.0.1:55999/v1/#x'],
+    ['api-external-host', 'api', 'http://10.0.0.5:5858', /manifest\.apiBase 必须是 loopback origin/],
+    ['api-userinfo', 'api', 'http://user:demo-only@127.0.0.1:5858', /不得包含 userinfo 用户名/],
+    ['api-query', 'api', 'http://127.0.0.1:5858?x=1', /不得包含 query/],
+    ['web-external-host', 'web', 'http://example.com:4173', /PIM_QA_WEB_BASE 必须是 loopback origin/],
+    ['web-path', 'web', 'http://127.0.0.1:4173/sub', /PIM_QA_WEB_BASE 必须是 origin 根/],
+    ['web-fragment', 'web', 'http://127.0.0.1:4173/#x', /不得包含 fragment/],
+    ['model-external-host', 'model', 'http://10.0.0.5:55999/v1/', /必须是 loopback origin/],
+    ['model-userinfo', 'model', 'http://user:demo-only@127.0.0.1:55999/v1/', /不得包含 userinfo 用户名/],
+    ['model-query', 'model', 'http://127.0.0.1:55999/v1/?x=1', /不得包含 query/],
+    ['model-fragment', 'model', 'http://127.0.0.1:55999/v1/#x', /不得包含 fragment/],
   ]
-  for (const [name, target, value] of invalidTargets) {
+  for (const [name, target, value, expectedError] of invalidTargets) {
     await test(name, async () => {
       const credentials = createCredentialSpy()
       const fetchSpy = createFetchSpy()
@@ -1181,11 +1767,629 @@ async function runSyntheticPreflightSelfTest() {
             throw new Error('health must not run')
           },
         }),
+        expectedError,
       )
       assert.equal(credentials.state.calls, 0, '非法地址在凭据读取前未失败')
       assert.equal(fetchSpy.calls.length, 0, '非法地址仍发生网络请求')
     })
   }
+
+  const noteId = baseManifest.notes.n1.noteId
+  const versionId = baseManifest.notes.n1.readBack.currentVersionId
+  const asrModelId = '44444444-4444-4444-8444-444444444444'
+  const asrGlobalModelId = '55555555-5555-4555-8555-555555555555'
+  const asrModel = {
+    id: asrModelId,
+    name: 'account-asr',
+    baseUrl: 'http://127.0.0.1:55999/v1/',
+    enabled: true,
+    capabilities: ['Transcription'],
+    asrPresetId: 'mimo-asr',
+  }
+  const asrGlobalModel = {
+    ...asrModel,
+    id: asrGlobalModelId,
+    name: 'global-multimodal-asr',
+    asrPresetId: 'mimo-multimodal',
+  }
+  const asrManifest = {
+    ...baseManifest,
+    isolation: { modelBaseUrls: ['http://127.0.0.1:55999/v1/'] },
+  }
+  const asrStatus = {
+    noteId,
+    versionId,
+    manualStartAvailable: true,
+    state: 'PendingProcessing',
+    asr: { state: 'PendingProcessing', taskCreated: false },
+  }
+
+  await test('important1-seed-binding-absent-blocks-credentials', async () => {
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy([directVersionRoute])
+    let modelStarts = 0
+    await assert.rejects(
+      loadVerifiedInputs({
+        manifest: baseManifest,
+        env: baseEnv,
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+        startModel: async () => {
+          modelStarts += 1
+          return fakeModelUpstream()
+        },
+        browserProbe: async () => fakeBrowserProbe(),
+        probeHealthImpl: healthyProbe,
+        transportFactory: () => null,
+      }),
+      /种子实例代理绑定缺失/,
+    )
+    assert.equal(credentials.state.calls, 0, '绑定缺失时仍读取凭据')
+    assert.equal(modelStarts, 0, '绑定缺失时仍启动模型')
+    assert.equal(fetchSpy.calls.length, 0, '绑定缺失时仍发生网络请求')
+  })
+
+  await test('important1-seed-binding-mismatch-blocks-first-api-request', async () => {
+    const fetchSpy = createFetchSpy()
+    const guarded = createGuardedApi({
+      apiBase: baseManifest.apiBase,
+      transport: {
+        assertBound(label) {
+          throw new Error(`种子实例身份已变化，拒绝${label}`)
+        },
+      },
+      fetchImpl: fetchSpy,
+    })
+    await assert.rejects(
+      guarded('/api/v1/auth/login', { method: 'POST', body: { username: 'yi' } }),
+      /种子实例身份已变化，拒绝直接 API POST \/api\/v1\/auth\/login/,
+    )
+    assert.equal(fetchSpy.calls.length, 0, '绑定不匹配时仍发出首个敏感请求')
+  })
+
+  await test('important1-guarded-api-honors-transport-failure', async () => {
+    const fetchSpy = createFetchSpy()
+    const guarded = createGuardedApi({
+      apiBase: baseManifest.apiBase,
+      transport: {
+        assertBound() {
+          throw new Error('不应只检查绑定安装标记')
+        },
+        assertHealthy(label) {
+          throw new Error(`种子实例代理已失效，拒绝${label}`)
+        },
+      },
+      fetchImpl: fetchSpy,
+    })
+    await assert.rejects(
+      guarded('/api/v1/auth/login', { method: 'POST', body: { username: 'yi' } }),
+      /种子实例代理已失效，拒绝直接 API POST \/api\/v1\/auth\/login/,
+    )
+    assert.equal(fetchSpy.calls.length, 0, '代理失效时仍发出直接 API 请求')
+  })
+
+  await test('important1-browser-transport-forwards-api-to-seed', async () => {
+    const api = resolveApiBase(baseManifest, baseEnv)
+    const web = validateWebBase(baseEnv)
+    const binding = createSeedBinding({ manifest: baseManifest, api, web })
+    const fetchSpy = createFetchSpy([
+      {
+        match: (url, method) =>
+          method === 'POST' && url === 'http://127.0.0.1:6101/api/v1/auth/login',
+        respond: (url) => fakeBinaryResponse(url, { data: { accessToken: 'token' } }),
+      },
+    ])
+    const transport = createSeedBoundTransport({ binding, web, api, fetchImpl: fetchSpy })
+    const context = createFakeBrowserContext()
+    await transport.install(context)
+    const result = await context.invoke(fakeBrowserRequest(
+      'http://127.0.0.1:4173/api/v1/auth/login',
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'http://127.0.0.1:4173',
+          cookie: 'leak=must-not-forward',
+        },
+        postData: Buffer.from('{"username":"yi"}'),
+      },
+    ))
+    assert.equal(result.aborted, null, '绑定有效时浏览器 API 请求被中止')
+    assert.equal(result.fulfilled?.status, 200, '浏览器 API 请求未取得转发响应')
+    assert.deepEqual(fetchSpy.calls, [
+      { url: 'http://127.0.0.1:6101/api/v1/auth/login', method: 'POST' },
+    ])
+    assert.equal(transport.state.forwarded, 1)
+    assert.equal(transport.state.sensitiveRequests, 1)
+  })
+
+  await test('important1-browser-transport-aborts-after-seed-identity-change', async () => {
+    const manifest = structuredClone(baseManifest)
+    const api = resolveApiBase(manifest, baseEnv)
+    const web = validateWebBase(baseEnv)
+    const binding = createSeedBinding({ manifest, api, web })
+    const fetchSpy = createFetchSpy()
+    const transport = createSeedBoundTransport({ binding, web, api, fetchImpl: fetchSpy })
+    const context = createFakeBrowserContext()
+    await transport.install(context)
+    manifest.notes.n1.noteId = '99999999-9999-4999-8999-999999999999'
+    const result = await context.invoke(fakeBrowserRequest(
+      'http://127.0.0.1:4173/api/v1/auth/login',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        postData: Buffer.from('{"username":"yi"}'),
+      },
+    ))
+    assert.equal(result.aborted, 'blockedbyclient', '种子身份变化后浏览器请求未被中止')
+    assert.equal(fetchSpy.calls.length, 0, '种子身份变化后仍转发敏感请求')
+    assert.match(
+      String(transport.state.failure?.message ?? transport.state.failure),
+      /种子实例身份已变化/,
+    )
+    assert.throws(() => transport.assertHealthy('测试'), /种子实例身份已变化/)
+  })
+
+  await test('important1-browser-transport-leaves-non-api-assets-alone', async () => {
+    const api = resolveApiBase(baseManifest, baseEnv)
+    const web = validateWebBase(baseEnv)
+    const binding = createSeedBinding({ manifest: baseManifest, api, web })
+    const fetchSpy = createFetchSpy()
+    const transport = createSeedBoundTransport({ binding, web, api, fetchImpl: fetchSpy })
+    const context = createFakeBrowserContext()
+    await transport.install(context)
+    const result = await context.invoke(fakeBrowserRequest('http://127.0.0.1:4173/assets/app.js'))
+    assert.equal(result.continued, 1)
+    assert.equal(result.fulfilled, null)
+    assert.equal(fetchSpy.calls.length, 0)
+  })
+
+  await test('important2-asr-target-account-configured', () => {
+    const target = validateAsrTarget({
+      status: asrStatus,
+      routeConfig: {
+        defaultRoute: 'cloud-asr',
+        cloudModelId: asrModelId,
+        effectiveCloudModelId: asrModelId,
+      },
+      models: [asrModel, asrGlobalModel],
+      manifest: asrManifest,
+    })
+    assert.equal(target.required, true)
+    assert.equal(target.cloud, true)
+    assert.equal(target.source, 'account')
+    assert.equal(target.modelId, asrModelId)
+    assert.equal(target.baseUrl, 'http://127.0.0.1:55999/v1')
+  })
+
+  await test('important2-asr-target-global-default', () => {
+    const target = validateAsrTarget({
+      status: asrStatus,
+      routeConfig: {
+        revision: EMPTY_GUID,
+        defaultRoute: 'local',
+        cloudModelId: null,
+        effectiveCloudModelId: asrGlobalModelId,
+        effectiveCloudRoute: 'cloud-multimodal',
+        globalCloudModelId: asrGlobalModelId,
+        globalCloudRoute: 'cloud-multimodal',
+      },
+      models: [asrModel, asrGlobalModel],
+      manifest: asrManifest,
+    })
+    assert.equal(target.required, true)
+    assert.equal(target.cloud, true)
+    assert.equal(target.source, 'global')
+    assert.equal(target.modelId, asrGlobalModelId)
+  })
+
+  await test('important2-asr-target-configured-local', () => {
+    const target = validateAsrTarget({
+      status: asrStatus,
+      routeConfig: {
+        revision: 'abababab-abab-4bab-8bab-abababababab',
+        defaultRoute: 'local',
+        localModelId: 'local-whisper',
+        cloudModelId: null,
+        effectiveCloudModelId: asrGlobalModelId,
+      },
+      models: [asrGlobalModel],
+      manifest: asrManifest,
+    })
+    assert.equal(target.required, true)
+    assert.equal(target.route, 'local')
+    assert.equal(target.cloud, false)
+    assert.equal(target.modelId, 'local-whisper')
+  })
+
+  await test('important2-asr-target-missing', () => {
+    assert.throws(
+      () => validateAsrTarget({
+        status: asrStatus,
+        routeConfig: {
+          defaultRoute: 'cloud-asr',
+          cloudModelId: null,
+          effectiveCloudModelId: null,
+          globalCloudModelId: null,
+        },
+        models: [],
+        manifest: asrManifest,
+      }),
+      /都没有有效的云端转写目标/,
+    )
+  })
+
+  await test('important2-asr-target-mismatched', () => {
+    assert.throws(
+      () => validateAsrTarget({
+        status: asrStatus,
+        routeConfig: {
+          defaultRoute: 'cloud-asr',
+          cloudModelId: asrModelId,
+          effectiveCloudModelId: asrModelId,
+        },
+        models: [{ ...asrModel, baseUrl: 'http://127.0.0.1:55998/v1/' }],
+        manifest: asrManifest,
+      }),
+      /未在 manifest 模型隔离白名单中精确出现/,
+    )
+  })
+
+  await test('important2-asr-target-route-preset-mismatch', () => {
+    assert.throws(
+      () => validateAsrTarget({
+        status: asrStatus,
+        routeConfig: {
+          defaultRoute: 'cloud-asr',
+          cloudModelId: asrModelId,
+          effectiveCloudModelId: asrModelId,
+        },
+        models: [{ ...asrModel, asrPresetId: 'mimo-multimodal' }],
+        manifest: asrManifest,
+      }),
+      /云端转写路由不能使用 MiMo 多模态模型/,
+    )
+    assert.throws(
+      () => validateAsrTarget({
+        status: asrStatus,
+        routeConfig: {
+          defaultRoute: 'cloud-multimodal',
+          cloudModelId: asrModelId,
+          effectiveCloudModelId: asrModelId,
+        },
+        models: [asrModel],
+        manifest: asrManifest,
+      }),
+      /多模态路由必须使用 MiMo 多模态模型/,
+    )
+  })
+
+  await test('important2-asr-target-prefers-account-override', () => {
+    assert.throws(
+      () => validateAsrTarget({
+        status: asrStatus,
+        routeConfig: {
+          defaultRoute: 'cloud-asr',
+          cloudModelId: asrModelId,
+          effectiveCloudModelId: asrGlobalModelId,
+        },
+        models: [
+          { ...asrModel, baseUrl: 'http://10.0.0.5/v1/' },
+          asrGlobalModel,
+        ],
+        manifest: asrManifest,
+      }),
+      /ASR 有效云端目标 account-asr baseUrl 必须是 loopback origin/,
+    )
+  })
+
+  await test('important2-asr-target-not-needed', () => {
+    const target = validateAsrTarget({
+      status: { ...asrStatus, asr: { state: 'NotApplicable', taskCreated: false } },
+      routeConfig: null,
+      models: [],
+      manifest: asrManifest,
+    })
+    assert.equal(target.required, false)
+  })
+
+  await test('important2-asr-preflight-call-sequence', async () => {
+    const processingPath = `/api/v1/native-notes/processing?noteId=${encodeURIComponent(noteId)}`
+      + `&versionId=${encodeURIComponent(versionId)}`
+    const apiStub = createApiStub([
+      {
+        match: (path, method) => method === 'GET' && path === processingPath,
+        respond: () => ({ status: 200, payload: { data: asrStatus } }),
+      },
+      {
+        match: (path, method) => method === 'GET' &&
+          path === '/api/v1/native-notes/asr-routing/config',
+        respond: () => ({
+          status: 200,
+          payload: {
+            data: {
+              defaultRoute: 'cloud-asr',
+              cloudModelId: asrModelId,
+              effectiveCloudModelId: asrModelId,
+            },
+          },
+        }),
+      },
+      {
+        match: (path, method) => method === 'GET' && path === '/api/v1/ai/models',
+        respond: () => ({ status: 200, payload: { data: [asrModel] } }),
+      },
+    ])
+    const result = await preflightProcessing(
+      apiStub,
+      'primary-token',
+      'admin-token',
+      noteId,
+      versionId,
+      {
+        manifest: asrManifest,
+        probeHealthImpl: async (_fetch, url) => fakeHealth(url),
+      },
+    )
+    assert.equal(result.asrTarget.required, true)
+    assert.deepEqual(apiStub.calls, [
+      `GET ${processingPath}`,
+      'GET /api/v1/native-notes/asr-routing/config',
+      'GET /api/v1/ai/models',
+    ])
+  })
+
+  await test('important2-asr-missing-target-stops-before-models', async () => {
+    const processingPath = `/api/v1/native-notes/processing?noteId=${encodeURIComponent(noteId)}`
+      + `&versionId=${encodeURIComponent(versionId)}`
+    const apiStub = createApiStub([
+      {
+        match: (path, method) => method === 'GET' && path === processingPath,
+        respond: () => ({ status: 200, payload: { data: asrStatus } }),
+      },
+      {
+        match: (path, method) => method === 'GET' &&
+          path === '/api/v1/native-notes/asr-routing/config',
+        respond: () => ({
+          status: 200,
+          payload: { data: { defaultRoute: 'cloud-asr', effectiveCloudModelId: null } },
+        }),
+      },
+    ])
+    await assert.rejects(
+      preflightProcessing(apiStub, 'primary-token', 'admin-token', noteId, versionId, {
+        manifest: asrManifest,
+      }),
+      /都没有有效的云端转写目标/,
+    )
+    assert.deepEqual(apiStub.calls, [
+      `GET ${processingPath}`,
+      'GET /api/v1/native-notes/asr-routing/config',
+    ])
+  })
+
+  await test('important3-ordinary-return-without-version', () => {
+    assert.equal(returnPathMatches(
+      `http://127.0.0.1:4173/native-notes?note=${noteId}`,
+      { canViewVersions: false, noteId, versionId },
+    ), true)
+  })
+
+  await test('important3-ordinary-return-rejects-version', () => {
+    assert.equal(returnPathMatches(
+      `http://127.0.0.1:4173/native-notes?note=${noteId}&version=${versionId}`,
+      { canViewVersions: false, noteId, versionId },
+    ), false)
+  })
+
+  await test('important3-admin-return-normalizes-fixed-version', () => {
+    assert.equal(returnPathMatches(
+      `http://127.0.0.1:4173/native-notes?note=${noteId}&version=${versionId}`,
+      { canViewVersions: true, noteId, versionId },
+    ), true)
+    assert.equal(returnPathMatches(
+      `http://127.0.0.1:4173/native-notes?noteId=${noteId}&version=${versionId}`,
+      { canViewVersions: true, noteId, versionId },
+    ), false)
+    assert.equal(returnPathMatches(
+      `http://127.0.0.1:4173/native-notes?note=${noteId}`,
+      { canViewVersions: true, noteId, versionId },
+    ), false)
+  })
+
+  await test('minor1-invalid-address-error-source', async () => {
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy()
+    let modelStarts = 0
+    await assert.rejects(
+      loadVerifiedInputs({
+        manifest: { ...baseManifest, apiBase: 'http://example.com:5858' },
+        env: baseEnv,
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+        startModel: async () => {
+          modelStarts += 1
+          throw new Error('model must not start')
+        },
+      }),
+      /manifest\.apiBase 必须是 loopback origin/,
+    )
+    assert.equal(credentials.state.calls, 0)
+    assert.equal(modelStarts, 0)
+    assert.equal(fetchSpy.calls.length, 0)
+  })
+
+  await test('minor1-web-runtime-error-source', async () => {
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy([directVersionRoute])
+    let modelStarts = 0
+    let healthCalls = 0
+    await assert.rejects(
+      loadVerifiedInputs({
+        manifest: baseManifest,
+        env: baseEnv,
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+        browserProbe: async () => fakeBrowserProbe({
+          requestUrl: 'http://127.0.0.1:4999/api/version',
+        }),
+        startModel: async () => {
+          modelStarts += 1
+          return fakeModelUpstream()
+        },
+        probeHealthImpl: async (_fetch, url) => {
+          healthCalls += 1
+          return fakeHealth(url)
+        },
+      }),
+      /Web \/api\/version 请求 origin 不一致/,
+    )
+    assert.deepEqual(fetchSpy.calls, [
+      { url: 'http://127.0.0.1:6101/api/version', method: 'GET' },
+    ])
+    assert.equal(modelStarts, 1)
+    assert.equal(healthCalls, 1, '运行时身份拒绝前发生了额外健康探针')
+    assert.equal(credentials.state.calls, 0)
+  })
+
+  await test('minor2-settings-independent-readback', async () => {
+    const profileId = '66666666-6666-4666-8666-666666666666'
+    const profile = {
+      id: profileId,
+      revision: '77777777-7777-4777-8777-777777777777',
+      name: 'N02 browser QA loopback',
+      baseUrl: 'http://127.0.0.1:55999/v1/',
+      enabled: true,
+      capabilities: ['Text', 'Vision'],
+    }
+    const calls = []
+    let modelLists = 0
+    let settingsReads = 0
+    const api = async (path, options = {}) => {
+      const method = options.method ?? 'GET'
+      calls.push(`${method} ${path}`)
+      if (path === '/api/v1/ai/models' && method === 'GET') {
+        modelLists += 1
+        return { status: 200, payload: { data: modelLists === 1 ? [] : [profile] } }
+      }
+      if (path === '/api/v1/ai/models' && method === 'POST') {
+        return { status: 200, payload: { data: profile } }
+      }
+      if (path === '/api/v1/ai/model-settings' && method === 'GET') {
+        settingsReads += 1
+        return {
+          status: 200,
+          payload: {
+            data: {
+              revision: settingsReads === 1
+                ? '88888888-8888-4888-8888-888888888888'
+                : '99999999-9999-4999-8999-999999999999',
+              enabled: true,
+              noteOrganizationModelId: profileId,
+            },
+          },
+        }
+      }
+      if (path === '/api/v1/ai/model-settings' && method === 'PUT') {
+        return {
+          status: 200,
+          payload: {
+            data: {
+              revision: '99999999-9999-4999-8999-999999999999',
+              enabled: true,
+              noteOrganizationModelId: profileId,
+            },
+          },
+        }
+      }
+      throw new Error(`unexpected api ${method} ${path}`)
+    }
+    const result = await prepareProcessingModel(api, 'admin-token', fakeModelUpstream(), {
+      probeHealthImpl: async (_fetch, url) => fakeHealth(url),
+    })
+    assert.equal(
+      calls.filter((call) => call === 'GET /api/v1/ai/model-settings').length,
+      2,
+      'PUT 后缺少独立的设置 GET',
+    )
+    assert.deepEqual(calls.slice(-2), [
+      'PUT /api/v1/ai/model-settings',
+      'GET /api/v1/ai/model-settings',
+    ])
+    assert.equal(result.settingsReadBack.noteOrganizationModelId, profileId)
+  })
+
+  await test('minor2-spawned-model-readiness-signal', async () => {
+    const model = await startLoopbackModel()
+    try {
+      assert.ok(
+        model.readiness.line.includes(`fake-ai-server listening on http://127.0.0.1:${model.port}`),
+        '模型就绪信号未绑定实际环回端口',
+      )
+      assert.equal(model.readiness.pid, model.pid, '模型就绪信号 PID 与子进程不一致')
+      assert.equal(model.readiness.port, model.port, '模型就绪信号端口与子进程不一致')
+      assertModelIdentity(model, fakeHealth(model.healthUrl))
+    } finally {
+      if (model.child.exitCode === null && !model.child.killed) {
+        model.child.kill('SIGTERM')
+        await new Promise((resolveExit) => model.child.once('exit', resolveExit))
+      }
+    }
+  })
+
+  await test('minor2-model-readiness-mismatch', () => {
+    assert.throws(
+      () => assertModelHeld(fakeModelUpstream({
+        readiness: {
+          pid: 4_243,
+          port: 55_999,
+          line: 'fake-ai-server listening on http://127.0.0.1:55999',
+        },
+      })),
+      /模型就绪信号 PID 与子进程不一致/,
+    )
+    assert.throws(
+      () => assertModelHeld(fakeModelUpstream({
+        readiness: {
+          pid: 4_242,
+          port: 55_999,
+          line: 'fake-ai-server listening on http://127.0.0.1:55998',
+        },
+      })),
+      /模型就绪信号未绑定当前环回端口/,
+    )
+  })
+
+  await test('minor3-final-probe-failure-closes-browser', async () => {
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy([directVersionRoute])
+    let closed = 0
+    let healthCalls = 0
+    await assert.rejects(
+      loadVerifiedInputs({
+        manifest: baseManifest,
+        env: baseEnv,
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+        browserProbe: async () => fakeBrowserProbe({
+          browser: {
+            close: async () => {
+              closed += 1
+            },
+          },
+        }),
+        startModel: async () => fakeModelUpstream(),
+        probeHealthImpl: async (_fetch, url) => {
+          healthCalls += 1
+          if (healthCalls === 2) throw new Error('final probe failed')
+          return fakeHealth(url)
+        },
+      }),
+      /final probe failed/,
+    )
+    assert.equal(closed, 1, '最后一次模型探针失败后浏览器未关闭')
+    assert.equal(credentials.state.calls, 0)
+  })
 
   const failed = results.filter((result) => result.status === 'FAIL').length
   process.stdout.write(
@@ -1196,11 +2400,43 @@ async function runSyntheticPreflightSelfTest() {
   return failed === 0
 }
 
+function runCheckOnly() {
+  const playwright = loadPlaywright()
+  const executable = [playwright.chromium.executablePath(), '/usr/bin/google-chrome']
+    .find((candidate) => candidate && existsSync(candidate))
+  assert.ok(executable, '找不到 Playwright Chromium 或 /usr/bin/google-chrome')
+  const fakeAiServer = resolve(repoRoot, 'scripts/ci/fake-ai-server.mjs')
+  assert.ok(existsSync(fakeAiServer), `缺少 ${fakeAiServer}`)
+  const plannedCases = [
+    'isolation-preflight',
+    'web-version-identity',
+    'model-preparation',
+    'processing-preflight',
+    'asr-target-recheck',
+    'status-detail-binding',
+    'status-read-retry',
+    'start-retry',
+    'return-path',
+    'owner-isolation',
+  ]
+  process.stdout.write(`${JSON.stringify({
+    mode: 'check',
+    browserRun: false,
+    network: false,
+    executable,
+    fakeAiServer,
+    credentialsRead: false,
+    plannedCases,
+  }, null, 2)}\n`)
+}
+
 async function main() {
   const out = resolve(process.argv[2] ?? '/tmp/pim-n02-processing-status')
   mkdirSync(out, { recursive: true })
   const report = {
     boundary: '真实隔离 API + 正式 Web 构建入口；登录前校验 API/Web/模型 seed 身份与 loopback 隔离；'
+      + '构建身份通过后浏览器 /api 流量由 seed 绑定代理转发到 manifest.apiBase；'
+      + '需要新建 ASR 时解析实际账号/全局云端目标并校验环回、白名单与健康；'
       + '按登录回执角色断言普通/管理员文案；准备可复用的环回默认整理模型；'
       + '在处理页完成状态读取与手动发起各一次故障和重试，第二次 200 响应必须驱动发起按钮消失与状态卡更新后再返回；'
       + '管理员返回页读回实际笔记、正文和固定版本。浏览器层故障不替代服务端鉴权、处理编排或真实 provider 验收。',
@@ -1230,25 +2466,11 @@ async function main() {
       report.cases.push({ name, status, detail })
       process.stdout.write(`${status} ${name}\n`)
     }
-    const api = async (path, { method = 'GET', token, body } = {}) => {
-      const headers = { accept: 'application/json' }
-      if (token) headers.authorization = `Bearer ${token}`
-      if (body !== undefined) headers['content-type'] = 'application/json'
-      const response = await fetch(apiBase + path, {
-        method,
-        headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
-        redirect: 'manual',
-      })
-      const text = await response.text()
-      let payload = text
-      try {
-        payload = text ? JSON.parse(text) : null
-      } catch {
-        // Keep non-JSON transport errors out of the report.
-      }
-      return { status: response.status, payload }
-    }
+    const api = createGuardedApi({
+      apiBase,
+      transport: preflight.transport,
+      fetchImpl: fetch,
+    })
 
     const account = env.PIM_QA_ACCOUNT?.trim() || 'yi'
     const otherAccount = account === 'jia' ? 'yi' : 'jia'
@@ -1269,6 +2491,14 @@ async function main() {
     report.noteKey = noteKey
     report.noteId = noteId
     report.versionId = versionId
+    report.seedBinding = {
+      kind: preflight.binding.kind,
+      identity: preflight.binding.identity,
+      fingerprint: preflight.binding.fingerprint,
+      apiBase: preflight.binding.apiBase,
+      webOrigin: preflight.binding.webOrigin,
+      installed: preflight.transport.state.installed,
+    }
     report.isolation = {
       api: {
         source: preflight.api.source,
@@ -1283,6 +2513,11 @@ async function main() {
         path: preflight.web.path,
         versionRequestUrl: preflight.webProbe.requestUrl,
         versionIdentity: preflight.webProbe.identity,
+        boundVersion: {
+          status: preflight.boundVersion.status,
+          url: preflight.boundVersion.url,
+          identity: versionIdentity(preflight.boundVersion.body),
+        },
         sameOrigin: true,
         forbiddenRequests: preflight.webProbe.forbiddenRequests ?? [],
       },
@@ -1294,13 +2529,16 @@ async function main() {
         healthUrl: preflight.model.healthUrl,
         healthStatus: preflight.model.health.status,
         finalHealthStatus: preflight.finalHealth.status,
+        readiness: preflight.model.readiness ?? null,
       },
     }
     record('isolation-preflight', report.isolation)
     record('web-version-identity', {
       directApi: preflight.direct.identity,
       webProxy: preflight.webProbe.identity,
+      seedBound: versionIdentity(preflight.boundVersion.body),
       requestUrl: preflight.webProbe.requestUrl,
+      seedBoundRequestUrl: preflight.boundVersion.url,
       sameOrigin: true,
     })
 
@@ -1332,6 +2570,11 @@ async function main() {
       source: model.source,
       modelId: model.profile.id,
       noteOrganizationModelId: model.effectiveSettings.noteOrganizationModelId,
+      settingsReadBack: {
+        noteOrganizationModelId: model.settingsReadBack?.noteOrganizationModelId,
+        enabled: model.settingsReadBack?.enabled,
+        revision: model.settingsReadBack?.revision,
+      },
       enabled: model.effectiveSettings.enabled,
       capabilities: model.profile.capabilities,
       pid: model.pid,
@@ -1341,18 +2584,20 @@ async function main() {
       health: model.preWriteHealth.body,
       baseUrl: model.baseUrl,
       savedBaseUrl: model.savedBaseUrl,
+      readiness: model.readiness,
     }
     record('model-preparation', report.modelPreparation)
 
     step = 'processing-preflight'
-    const preflightStatus = await preflightProcessing(
+    const processingPreflight = await preflightProcessing(
       api,
       primary.token,
-      model,
       admin.token,
       noteId,
       versionId,
+      { manifest },
     )
+    const preflightStatus = processingPreflight.status
     report.processingPreflight = {
       manualStartAvailable: preflightStatus.manualStartAvailable,
       state: preflightStatus.state,
@@ -1360,8 +2605,47 @@ async function main() {
       asrTaskCreated: preflightStatus.asr?.taskCreated,
       derivedState: preflightStatus.derived?.state,
       derivedTaskCreated: preflightStatus.derived?.taskCreated,
+      asrTarget: processingPreflight.asrTarget,
     }
     record('processing-preflight', report.processingPreflight)
+
+    const asrRechecks = []
+    const recheckAsrTarget = async (label) => {
+      const current = await preflightProcessing(
+        api,
+        primary.token,
+        admin.token,
+        noteId,
+        versionId,
+        { manifest },
+      )
+      const before = processingPreflight.asrTarget
+      const after = current.asrTarget
+      assert.equal(after.required, before.required, 'ASR 目标要求在发起前发生变化')
+      if (before.required) {
+        assert.equal(after.route, before.route, 'ASR 路由在发起前发生变化')
+        assert.equal(after.cloud, before.cloud, 'ASR 云端/本机属性在发起前发生变化')
+        assert.equal(
+          String(after.modelId ?? ''),
+          String(before.modelId ?? ''),
+          'ASR 有效模型在发起前发生变化',
+        )
+        assert.equal(
+          after.baseUrl ?? null,
+          before.baseUrl ?? null,
+          'ASR 有效目标地址在发起前发生变化',
+        )
+      }
+      asrRechecks.push({ label, asrTarget: after })
+      report.asrTargetRechecks = asrRechecks
+      record(`asr-target-recheck:${label}`, after)
+      return current
+    }
+    preflight.transport.setSensitiveGuard(async ({ method, url }) => {
+      if (method === 'POST' && url.pathname === '/api/v1/native-notes/processing/start') {
+        await recheckAsrTarget('transport-before-start')
+      }
+    })
 
     step = 'browser-login'
     await page.getByLabel('用户名或邮箱').fill(primaryCredentials.username)
@@ -1428,11 +2712,11 @@ async function main() {
     let failedReads = 0
     const statusReadRoute = /\/api\/v1\/native-notes\/processing\?/
     await page.route(statusReadRoute, async (route) => {
-      if (route.request().method() !== 'GET' || !failStatusReads) return route.continue()
+      if (route.request().method() !== 'GET' || !failStatusReads) return route.fallback()
       const requestUrl = new URL(route.request().url())
       if (requestUrl.searchParams.get('noteId') !== noteId ||
           requestUrl.searchParams.get('versionId') !== versionId) {
-        return route.continue()
+        return route.fallback()
       }
       failedReads += 1
       return route.fulfill({
@@ -1478,6 +2762,8 @@ async function main() {
     const start = page.getByRole('button', { name: '使用账号默认模型发起', exact: true })
     assert.equal(await start.count(), 1,
       `当前状态不可手动发起：state=${status.state} manualStartAvailable=${status.manualStartAvailable}`)
+    preflight.transport.assertHealthy('发起处理前')
+    await recheckAsrTarget('before-first-start')
     let failStart = true
     await page.route('**/api/v1/native-notes/processing/start', async (route) => {
       if (failStart) {
@@ -1488,7 +2774,7 @@ async function main() {
           body: JSON.stringify({ code: 50301, message: 'synthetic transient start failure', data: null }),
         })
       }
-      return route.continue()
+      return route.fallback()
     })
     const firstRequestPromise = page.waitForRequest((request) =>
       request.method() === 'POST' &&
@@ -1515,6 +2801,7 @@ async function main() {
         url.pathname === '/api/v1/native-notes/processing/start' &&
         response.status() === 200
     }, { timeout: 30_000 })
+    preflight.transport.assertHealthy('重试发起前')
     await page.getByRole('button', { name: '重试发起', exact: true }).click()
     const secondResponse = await secondResponsePromise
     const secondRequest = secondResponse.request()
@@ -1583,17 +2870,10 @@ async function main() {
       }, { timeout: 30_000 })
       : null
     await back.click()
-    await page.waitForURL((url) => {
-      if (url.pathname !== '/native-notes' || url.searchParams.get('version') !== versionId) return false
-      return (url.searchParams.get('note') ?? url.searchParams.get('noteId')) === noteId
-    })
-    if (canViewVersions) {
-      await page.waitForURL((url) =>
-        url.pathname === '/native-notes' &&
-        url.searchParams.get('note') === noteId &&
-        url.searchParams.get('version') === versionId &&
-        url.searchParams.get('noteId') === null)
-    }
+    const returnExpectation = { canViewVersions, noteId, versionId }
+    await page.waitForURL((url) => returnPathMatches(url, returnExpectation), { timeout: 30_000 })
+    assert.ok(returnPathMatches(new URL(page.url()), returnExpectation),
+      `返回页 URL 仍不符合角色要求：${page.url()}`)
     const landed = new URL(page.url())
     let selectedCard = null
     let selectedTitle = ''
@@ -1629,17 +2909,23 @@ async function main() {
     } else {
       assert.equal(landed.searchParams.get('note'), noteId, '返回页未绑定原笔记')
       assert.equal(landed.searchParams.get('version'), null, '普通账号返回页不应带版本参数')
-      await page.getByText(noteTitle, { exact: false }).first().waitFor()
+      const title = page.getByText(noteTitle, { exact: false }).first()
+      await title.waitFor({ timeout: 20_000 })
+      assert.ok(
+        ((await title.textContent()) ?? '').includes(noteTitle),
+        `普通账号返回页缺少笔记标题：${noteTitle}`,
+      )
     }
     record('return-path', {
       role: primary.role,
       canViewVersions,
       href,
+      expectedHref: expectedReturn,
       landed: `${landed.pathname}${landed.search}`,
       landedNoteId: landed.searchParams.get('note') ?? landed.searchParams.get('noteId'),
       landedVersionId: canViewVersions ? landed.searchParams.get('version') : null,
-      canonicalNoteParam: canViewVersions ? landed.searchParams.get('note') === noteId : null,
-      legacyNoteIdRemoved: canViewVersions ? landed.searchParams.get('noteId') === null : null,
+      canonicalNoteParam: landed.searchParams.get('note') === noteId,
+      legacyNoteIdRemoved: landed.searchParams.get('noteId') === null,
       selectedCard: canViewVersions ? true : null,
       selectedTitle: canViewVersions ? selectedTitle : null,
       bodyCharacters: canViewVersions ? bodyCharacters : null,
@@ -1668,6 +2954,13 @@ async function main() {
     await page.screenshot({ path: resolve(out, 'n02-return-path.png'), fullPage: true })
     report.screenshots = ['n02-processing-status.png', 'n02-return-path.png']
     report.consoleErrors = consoleErrors
+    report.seedBinding.browserRequests = preflight.transport.state.browserRequests
+    report.seedBinding.forwarded = preflight.transport.state.forwarded
+    report.seedBinding.blocked = preflight.transport.state.blocked
+    report.seedBinding.sensitiveRequests = preflight.transport.state.sensitiveRequests
+    report.seedBinding.failure = preflight.transport.state.failure
+      ? String(preflight.transport.state.failure.message ?? preflight.transport.state.failure)
+      : null
     report.finishedAt = new Date().toISOString()
     assert.deepEqual(consoleErrors, [], `页面出现控制台错误：${consoleErrors.join(',')}`)
     writeFileSync(resolve(out, 'report.json'), JSON.stringify(report, null, 2))
@@ -1690,7 +2983,9 @@ async function main() {
   }
 }
 
-if (process.argv.includes('--self-test')) {
+if (process.argv.includes('--check')) {
+  runCheckOnly()
+} else if (process.argv.includes('--self-test')) {
   const ok = await runSyntheticPreflightSelfTest()
   process.exitCode = ok ? 0 : 1
 } else {
