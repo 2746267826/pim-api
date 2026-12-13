@@ -20,10 +20,11 @@ namespace Pim.UnitTests.Calendar;
 /// 本类不重复映射层断言，只验证经真实 HTTP 写入后、再经真实 HTTP 读回时：
 /// 事件时区十个字段可判定、绝对时刻不被墙钟改写、未知时区不猜测、
 /// 全天日期独立于 UTC 日期、DST 墙钟语义在窗口读回中保持。
-/// 复审 6320104027 返修补强：Windows 来源同一事件补列表十字段（区分详情 Map 与
+/// 复审 6320104027 两轮返修补强：Windows 来源同一事件补列表十字段（区分详情 Map 与
 /// 列表 MapExpanded 两条投影路径）；全天补「独立日期与遗留绝对边界相反」的直写
-/// 夹具行（旧边界相交误命中、新日期规则正确排除），并在详情与列表各核两个绝对
-/// 边界；DST 补半开端点双排除与真实相交窄窗。
+/// 夹具行，双向判别纳入（NextDay 命中）与排除（LegacyMorning 遗留命中而日期规则
+/// 不命中须排除），并在详情与列表各核两个绝对边界；DST 补半开端点双排除与真实
+/// 相交窄窗。
 /// </summary>
 /// <remarks>
 /// 宿主选择：与 R03 同构走真实 PostgreSQL 隔离库加 WebApplicationFactory，
@@ -214,8 +215,11 @@ public sealed class R02TimezoneDeterminacyApiTests
     }
 
     /// <summary>
-    /// 全天独立日期优先（复审 Important 2）：直写一行独立日期与遗留绝对边界不一致的
-    /// 全天记录，使「旧边界相交」与「日期规则成员」结论相反。
+    /// 全天独立日期双向判别（复审 Important 2 两轮）：直写一行独立日期与遗留绝对
+    /// 边界不一致的全天记录，同时证明纳入与排除两方向——正向窗日期规则命中而
+    /// 旧边界排除须返回，反向窗旧边界命中而日期规则排除须不返回。
+    /// 两套边界：遗留存量 [2026-07-11T16:00Z, 2026-07-12T16:00Z)，独立日期重算
+    /// [2026-07-12T10:00Z, 2026-07-13T10:00Z)。
     /// 夹具几何：独立日期 = 2026-07-13（Kiritimati），正确绝对区间为
     /// 2026-07-12T10:00Z ~ 2026-07-13T10:00Z；遗留存量边界故意存为
     /// 2026-07-11T16:00Z ~ 2026-07-12T16:00Z（上海 2026-07-12 一天）。
@@ -234,7 +238,7 @@ public sealed class R02TimezoneDeterminacyApiTests
     /// 本用例逐面如实锁定并断言独立日期位两面一致，不倒填为产品缺陷。
     /// </summary>
     [SkippableFact]
-    public async Task AllDayIndependentDates_TakePriorityOverLegacyAbsoluteBounds()
+    public async Task AllDayIndependentDates_SelectAndRejectAgainstLegacyBounds()
     {
         var (db, factory) = await NewIsolatedHostAsync();
         await using var _ = db;
@@ -247,7 +251,7 @@ public sealed class R02TimezoneDeterminacyApiTests
         // 经真实宿主 DbContext 落库，读回仍走真实 HTTP，不绕过查询与投影。
         var fixtureId = await SeedAllDayLegacyBoundsFixtureAsync(factory, userId, calendarId);
 
-        // 判别窗 NextDay：上海 2026-07-13（Jul12 16:00Z ~ Jul13 16:00Z）。
+        // 纳入判别窗 NextDay：上海 2026-07-13（Jul12 16:00Z ~ Jul13 16:00Z）。
         // 遗留边界终点 Jul12 16:00Z 恰为窗起点，旧边界半开相交排除；
         // 日期重算区间（Jul12 10:00Z ~ Jul13 10:00Z）与本窗大段相交，必须命中。
         // 退化为旧边界判定即在此 RED，退化为按存量端点投影亦在此 RED。
@@ -265,10 +269,23 @@ public sealed class R02TimezoneDeterminacyApiTests
             new DateTimeOffset(2026, 7, 13, 10, 0, 0, TimeSpan.Zero),
             listed.GetProperty("dtEnd").GetDateTimeOffset());
 
+        // 排除判别窗 LegacyMorning（第二轮 Important）：2026-07-12T00:00Z ~ 09:00Z。
+        // 两套边界对照：遗留 [Jul11 16:00Z, Jul12 16:00Z) 与本窗大段相交（旧判定命中）；
+        // 重算 [Jul12 10:00Z, Jul13 10:00Z) 自 10:00Z 起，与窗终点 09:00Z 尚差一小时、
+        // 完全不交。SQL 候选窗放宽后（Jul10..Jul14）仍含 07-13，行可达展开，
+        // 但展开相交为假须排除——按同一事件 ID 断言不返回。
+        // 新旧边界并用的退化实现（SQL 按日期放行 + 展开按存量交集，或任一处用遗留端点）
+        // 在本窗误命中而 RED，与 NextDay 窗共同封住「只纳不排」退化。
+        var legacyMorning = await client.GetAsync(
+            "/api/v1/calendar/events?start=2026-07-12T00:00:00Z&end=2026-07-12T09:00:00Z&page=1&pageSize=20");
+        Assert.Equal(HttpStatusCode.OK, legacyMorning.StatusCode);
+        var inLegacyMorning = EnumerateListItems(await ReadDataAsync(legacyMorning));
+        Assert.DoesNotContain(inLegacyMorning, item => item.GetProperty("id").GetGuid() == fixtureId);
+
         // 对照窗 PrevDay：上海 2026-07-11（Jul10 16:00Z ~ Jul11 16:00Z）。
         // 遗留边界起点 Jul11 16:00Z 恰为窗终点，半开相接排除；
         // 日期候选窗（Jul09..Jul13）不含 07-13，正确规则亦排除，两规则同排，
-        // 本窗只锁定半开相接面，不作判别（判别面在 NextDay）。
+        // 本窗只锁定半开相接面，不作判别（纳入判别面在 NextDay，排除判别面在 LegacyMorning）。
         var prevDay = await client.GetAsync(
             "/api/v1/calendar/events?start=2026-07-10T16:00:00Z&end=2026-07-11T16:00:00Z&page=1&pageSize=20");
         Assert.Equal(HttpStatusCode.OK, prevDay.StatusCode);
