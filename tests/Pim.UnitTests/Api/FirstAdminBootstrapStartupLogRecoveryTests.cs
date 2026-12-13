@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
@@ -36,8 +37,9 @@ public sealed class FirstAdminBootstrapStartupLogRecoveryTests
 
         Assert.False(string.IsNullOrWhiteSpace(token));
         Assert.Equal(2, startupLog.AttemptedTokens.Count);
-        Assert.All(startupLog.AttemptedTokens, attempted => Assert.Equal(token, attempted));
-        Assert.Equal(token, startupLog.WrittenToken);
+        AssertTokensMatch(token!, startupLog.AttemptedTokens);
+        Assert.NotNull(startupLog.WrittenToken);
+        AssertTokensMatch(token!, [startupLog.WrittenToken!]);
         var row = await db.FirstAdminBootstrapTokens.SingleAsync();
         Assert.True(FirstAdminBootstrapTokens.Matches(row.TokenHash, token!));
     }
@@ -59,9 +61,7 @@ public sealed class FirstAdminBootstrapStartupLogRecoveryTests
         Assert.Equal(
             FirstAdminBootstrapTokenStore.StartupLogWriteMaxAttempts,
             startupLog.AttemptedTokens.Count);
-        Assert.All(
-            startupLog.AttemptedTokens,
-            attempted => Assert.Equal(startupLog.AttemptedTokens[0], attempted));
+        AssertTokensMatch(startupLog.AttemptedTokens[0], startupLog.AttemptedTokens);
         Assert.Null(startupLog.WrittenToken);
     }
 
@@ -79,7 +79,9 @@ public sealed class FirstAdminBootstrapStartupLogRecoveryTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => store.RotateIfDatabaseEmptyAsync(cts.Token));
 
-        Assert.Single(startupLog.AttemptedTokens);
+        Assert.True(
+            startupLog.AttemptedTokens.Count == 1,
+            "cancellation did not stop before a retry");
         Assert.Null(startupLog.WrittenToken);
     }
 
@@ -105,8 +107,9 @@ public sealed class FirstAdminBootstrapStartupLogRecoveryTests
 
         Assert.False(string.IsNullOrWhiteSpace(token));
         Assert.Equal(2, flaky.AttemptedTokens.Count);
-        Assert.All(flaky.AttemptedTokens, attempted => Assert.Equal(token, attempted));
-        Assert.Equal(token, flaky.WrittenToken);
+        AssertTokensMatch(token!, flaky.AttemptedTokens);
+        Assert.NotNull(flaky.WrittenToken);
+        AssertTokensMatch(token!, [flaky.WrittenToken!]);
 
         await using (var verify = OpenPostgres(database.ConnectionString))
         {
@@ -132,9 +135,7 @@ public sealed class FirstAdminBootstrapStartupLogRecoveryTests
         Assert.Equal(
             FirstAdminBootstrapTokenStore.StartupLogWriteMaxAttempts,
             exhausted.AttemptedTokens.Count);
-        Assert.All(
-            exhausted.AttemptedTokens,
-            attempted => Assert.Equal(exhausted.AttemptedTokens[0], attempted));
+        AssertTokensMatch(exhausted.AttemptedTokens[0], exhausted.AttemptedTokens);
         Assert.Null(exhausted.WrittenToken);
 
         await using (var verify = OpenPostgres(database.ConnectionString))
@@ -147,6 +148,22 @@ public sealed class FirstAdminBootstrapStartupLogRecoveryTests
         => new(new DbContextOptionsBuilder<PimDbContext>()
             .UseNpgsql(connectionString)
             .Options);
+
+    /// <summary>
+    /// 用固定时间哈希比较替代直接比较明文，确保任何失败消息都不会把 token 写进 CI 日志。
+    /// </summary>
+    private static void AssertTokensMatch(string expected, IEnumerable<string> actuals)
+    {
+        var expectedHash = FirstAdminBootstrapTokens.Hash(expected);
+        foreach (var actual in actuals)
+        {
+            Assert.True(
+                CryptographicOperations.FixedTimeEquals(
+                    expectedHash,
+                    FirstAdminBootstrapTokens.Hash(actual)),
+                "token mismatch");
+        }
+    }
 
     /// <summary>
     /// 第一次写入抛 <see cref="IOException"/>、之后记录成功。只用于证明控制流，
