@@ -130,6 +130,13 @@ def current_transition(row):
             continue
         if latest_index[(receipt["kind"], receipt["evidence"], receipt["at"])] != index:
             continue
+        if receipt.get("kind") == "repair-resumed" and not nonempty(receipt.get("ticket")):
+            # Draft resumes appended by enlarge() are not executions yet;
+            # only ticket-stamped resumes (persisted by begin_launch)
+            # move the seat. Seat holders are only ever read from
+            # persisted claims/snapshots, so an unstamped resume carries
+            # no execution state and must not supersede a stopped seat.
+            continue
         key = (instant(receipt["at"]), index)
         if best_key is None or key > best_key:
             best, best_key = receipt, key
@@ -747,9 +754,9 @@ def _maximum_joint(rows, occupied, conversions=None):
         before_new, before_repairs, before_numbers = _counts_of(_effective_set(occupied, rows, chosen, conversions))
         after_new, after_repairs, after_numbers = _counts_of(_effective_set(occupied, rows, chosen + [idx], conversions))
         for station in STATIONS:
-            if after_new[station] > STATION_MAX and after_new[station] > before_new[station]:
+            if after_new[station] > STATION_MAX and after_new[station] > max(base_new[station], before_new[station]):
                 return False
-        if after_repairs > REPAIR_CAPACITY and after_repairs > before_repairs:
+        if after_repairs > REPAIR_CAPACITY and after_repairs > max(base_repairs, before_repairs):
             return False
         if "contract" in rows[idx].get("domains", []):
             base_numbers = contract_base
