@@ -79,7 +79,7 @@ public sealed class FirstAdminBootstrapStartupLogRecoveryTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => store.RotateIfDatabaseEmptyAsync(cts.Token));
 
-        Assert.Equal(1, startupLog.AttemptedTokens.Count);
+        Assert.Single(startupLog.AttemptedTokens);
         Assert.Null(startupLog.WrittenToken);
     }
 
