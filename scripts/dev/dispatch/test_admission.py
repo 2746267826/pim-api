@@ -955,7 +955,7 @@ class TransactionTests(unittest.TestCase):
     def test_repair_not_sent_returns_lane_seat_and_next_repair_enters(self):
         actives, awaiting, candidate_row = self._ac2_setup("ac2a")
         next_repair = {"kind": "repair", "lane": "repair", "key": "X20-web", "number": "X20",
-                       "order": "WO-X20", "owner": "api-web", "repo": "pim-api", "module": "files",
+                       "order": "WO-X20", "owner": "api-web", "repo": "pim-api", "module": "operations",
                        "domains": ["web"], "reads": {"shared": PIN}, "writes": ["ac2a/next-fix"],
                        "pr_slot": False, "evidence": "returned", "return_evidence": "review receipt",
                        "launch": {"kind": "followup", "dispatch": "ctx_ac2anext", "brief": "next fix",
@@ -986,15 +986,25 @@ class TransactionTests(unittest.TestCase):
             self.assertEqual(latest["ticket"], outcome["ticket"])
             after = store.queue(conn)
         self.assertEqual(after["repairs"]["active"], 2)
-        self.assertIn(next_repair["key"], after["repair_selected"])
+        # The freed seat is refilled by the first eligible candidate in
+        # queue order: the failed resume itself re-bids (still stopped,
+        # still waiting for its owner to retry) until Home withdraws it.
+        self.assertIn(awaiting["key"], after["repair_selected"])
+        # Home formally republishes without the failed bid; the next
+        # independent repair then enters and reserves on the freed seat.
+        self.publish(snapshot([next_repair], actives[:2] + [awaiting]), 1)
+        with store.transaction() as conn:
+            queued2 = store.queue(conn)
+            self.assertEqual(queued2["repairs"]["active"], 2)
+            self.assertIn(next_repair["key"], queued2["repair_selected"])
         with store.transaction(True) as conn:
-            store.reserve(conn, 1, "ac2a-reserve-next")
+            store.reserve(conn, 2, "ac2a-reserve-next")
             self.assertIn(next_repair["key"], store.claims(conn))
 
     def test_repair_restopped_on_new_head_returns_lane_seat(self):
         actives, awaiting, candidate_row = self._ac2_setup("ac2b")
         next_repair = {"kind": "repair", "lane": "repair", "key": "X21-web", "number": "X21",
-                       "order": "WO-X21", "owner": "api-web", "repo": "pim-api", "module": "files",
+                       "order": "WO-X21", "owner": "api-web", "repo": "pim-api", "module": "operations",
                        "domains": ["web"], "reads": {"shared": PIN}, "writes": ["ac2b/next-fix"],
                        "pr_slot": False, "evidence": "returned", "return_evidence": "review receipt",
                        "launch": {"kind": "followup", "dispatch": "ctx_ac2bnext", "brief": "next fix",

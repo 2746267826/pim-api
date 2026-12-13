@@ -687,6 +687,18 @@ def _effective_set(occupied, rows, chosen, conversions):
     return effective
 
 
+def _counted_set(occupied, rows, chosen, conversions):
+    """Effective set plus fresh chosen rows, for seat/number counting.
+
+    Conversion bids replace their incumbent (already handled by
+    _effective_set); fresh winners are new occupants and must count
+    toward caps and the target metric, otherwise the search would
+    admit sets past the station/repair/contract caps.
+    """
+    effective = _effective_set(occupied, rows, chosen, conversions)
+    return effective + [rows[idx] for idx in chosen if idx not in conversions]
+
+
 def _maximum_joint(rows, occupied, conversions=None):
     """Exact joint search over new-work + repair candidates on one protection set.
 
@@ -738,7 +750,7 @@ def _maximum_joint(rows, occupied, conversions=None):
     best_key = None
 
     def key_of(chosen):
-        new_at, _repairs_now, _numbers_now = _counts_of(_effective_set(occupied, rows, chosen, conversions))
+        new_at, _repairs_now, _numbers_now = _counts_of(_counted_set(occupied, rows, chosen, conversions))
         target_met = sum(min(new_at[s], STATION_TARGET) for s in STATIONS)
         return (len(chosen), target_met, -sum(chosen))
 
@@ -751,8 +763,8 @@ def _maximum_joint(rows, occupied, conversions=None):
         # fails; a conversion that merely replaces its incumbent keeps
         # the count flat and stays feasible. Contract numbers use the
         # base set plus already-chosen rows (see below).
-        before_new, before_repairs, before_numbers = _counts_of(_effective_set(occupied, rows, chosen, conversions))
-        after_new, after_repairs, after_numbers = _counts_of(_effective_set(occupied, rows, chosen + [idx], conversions))
+        before_new, before_repairs, before_numbers = _counts_of(_counted_set(occupied, rows, chosen, conversions))
+        after_new, after_repairs, after_numbers = _counts_of(_counted_set(occupied, rows, chosen + [idx], conversions))
         for station in STATIONS:
             if after_new[station] > STATION_MAX and after_new[station] > max(base_new[station], before_new[station]):
                 return False
@@ -974,9 +986,9 @@ def plan(snapshot, occupied=None, repos=None, released=None):
                 missing, denied = facts(expanded, snapshot)
                 route = row.get("launch") or {}
                 if route.get("kind") in ("followup", "repair"):
-                    if route.get("dispatch") and route["dispatch"] != incumbent.get("dispatch"):
+                    if route.get("dispatch") and incumbent.get("dispatch") and route["dispatch"] != incumbent["dispatch"]:
                         denied.append("待对账：续派 route dispatch 与在飞绑定不一致")
-                    if route.get("worktree") and route["worktree"] != incumbent.get("worktree"):
+                    if route.get("worktree") and incumbent.get("worktree") and route["worktree"] != incumbent["worktree"]:
                         denied.append("待对账：续派 route worktree 与在飞工位不一致")
                     route_prs = route.get("prs")
                     if route_prs is not None and not set(route_prs) <= set(incumbent.get("prs") or []):

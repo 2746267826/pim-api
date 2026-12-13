@@ -336,6 +336,20 @@ def reserve(conn, expected, request):
     by_key = {row["key"]: row for row in final_rows}
     batch_rows = [by_key[key] for key in selected if key in by_key]
     settled = [row for row in final_rows if row["key"] not in selected]
+    # Counting here follows capacity_holders/contract_numbers: a batch
+    # row already seated on the settled side adds nothing new. A
+    # conversion incumbent (same key, replaced in place) counts as new
+    # only when its settled form held no seat (currently stopped), so
+    # re-reserving a seated reuse never trips the cap.
+    settled_by_key = {row["key"]: row for row in settled}
+    batch_is_new = {}
+    for row in batch_rows:
+        prior = settled_by_key.get(row["key"])
+        seated = prior is not None and not currently_stopped(prior)
+        if is_repair_row(row):
+            batch_is_new[row["key"]] = not (seated and is_repair_row(prior))
+        else:
+            batch_is_new[row["key"]] = not seated
     for candidate_row in batch_rows:
         others = [other for other in final_rows if other["key"] != candidate_row["key"]]
         reasons = blockers(candidate_row, others, incumbent=candidate_row)
@@ -349,29 +363,29 @@ def reserve(conn, expected, request):
         held_exec, held_repairs_list = capacity_holders(settled)
         held_at_station = station_seats(held_exec)
         held_numbers = contract_numbers(settled)
-        batch_repairs_new = [row for row in batch_rows if is_repair_row(row) and row["key"] not in {s["key"] for s in settled}]
-        if is_repair_row(candidate_row) and candidate_row["key"] not in {s["key"] for s in settled}:
+        batch_repairs_new = [row for row in batch_rows if is_repair_row(row) and batch_is_new[row["key"]]]
+        if is_repair_row(candidate_row) and batch_is_new[candidate_row["key"]]:
             require(len(held_repairs_list) + len(batch_repairs_new) <= REPAIR_CAPACITY,
                     f"预留复验失败 {candidate_row['key']}：返修线名额 {REPAIR_CAPACITY}/{REPAIR_CAPACITY} 已满（全队共用）；须等空位")
             if "contract" in candidate_row.get("domains", []):
                 candidate_numbers = {candidate_row["number"], *candidate_row.get("also_numbers", [])} - {None}
                 batch_numbers = set()
                 for row in batch_rows:
-                    if is_repair_row(row) and "contract" in row.get("domains", []) and row["key"] not in {s["key"] for s in settled}:
+                    if is_repair_row(row) and "contract" in row.get("domains", []) and batch_is_new[row["key"]]:
                         batch_numbers |= {row["number"], *row.get("also_numbers", [])}
                 batch_numbers.discard(None)
                 require(len(held_numbers | batch_numbers) <= CONTRACT_MAX_NUMBERS,
                         f"预留复验失败 {candidate_row['key']}：contract 权威编号在飞 {len(held_numbers | batch_numbers)}/{CONTRACT_MAX_NUMBERS}，容不下 {sorted(batch_numbers - held_numbers)}")
         elif not is_repair_row(candidate_row):
             station = station_of(candidate_row)
-            if station and candidate_row["key"] not in {s["key"] for s in settled}:
-                batch_at = sum(1 for row in batch_rows if not is_repair_row(row) and station_of(row) == station and row["key"] not in {s["key"] for s in settled})
+            if station and batch_is_new[candidate_row["key"]]:
+                batch_at = sum(1 for row in batch_rows if not is_repair_row(row) and station_of(row) == station and batch_is_new[row["key"]])
                 require(held_at_station.get(station, 0) + batch_at <= STATION_MAX,
                         f"预留复验失败 {candidate_row['key']}：{station} 岗执行工位 {held_at_station.get(station, 0) + batch_at}/{STATION_MAX} 已满，容不下工位 {candidate_row['key']}")
             if "contract" in candidate_row.get("domains", []):
                 batch_numbers = set()
                 for row in batch_rows:
-                    if not is_repair_row(row) and "contract" in row.get("domains", []) and row["key"] not in {s["key"] for s in settled}:
+                    if not is_repair_row(row) and "contract" in row.get("domains", []) and batch_is_new[row["key"]]:
                         batch_numbers |= {row["number"], *row.get("also_numbers", [])}
                 batch_numbers.discard(None)
                 require(len(held_numbers | batch_numbers) <= CONTRACT_MAX_NUMBERS,
