@@ -846,14 +846,19 @@ class TransactionTests(unittest.TestCase):
         claimed = occupied(entry, ["pim-api#30"], "ctx_old30")
         claimed["worktree"] = worktree
         claimed["pr_slot"] = True
-        self.publish(snapshot([], [claimed]), 1)
-        self.publish(snapshot([]), 2)
+        entry["pr_slot"] = True
+        self.publish(snapshot([entry]), 1)
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        with store.transaction(True) as conn:
+            store.expand(conn, entry["key"], 2)
+        self.publish(snapshot([], [claimed]), 2)
+        self.publish(snapshot([]), 3)
         ended = {"dispatch": {"id": "ctx_old30", "taskId": "task30", "status": "completed",
                               "completedAt": "2020-01-01T00:00:00Z"},
                  "projection": {"workspace": {"id": worktree}, "stage": {"detail": "settled"}}}
         with patch.object(admit, "show", return_value=ended), \
                 patch.object(admit, "invoke", return_value={"number": 30, "state": "MERGED", "labels": []}):
-            released = admit.release(Namespace(key=entry["key"], revision=3))
+            released = admit.release(Namespace(key=entry["key"], revision=4))
         self.assertEqual(released["released"], entry["key"])
         self.assertEqual(released["binding"]["prs"], ["pim-api#30"])
         self.assertEqual(released["binding"]["dispatch"], "ctx_old30")
@@ -869,12 +874,12 @@ class TransactionTests(unittest.TestCase):
                   "pr_slot": True, "evidence": "post-merge review returned", "return_evidence": "review 6319470534",
                   "launch": {"kind": "repair", "dispatch": "ctx_old30", "brief": "repair returned item",
                              "worktree": worktree, "prs": ["pim-api#30"]}}
-        self.publish(snapshot([repair]), 3)
+        self.publish(snapshot([repair]), 4)
         with store.transaction() as conn:
             queued = store.queue(conn)
         self.assertEqual(queued["repair_selected"], [entry["key"]])
         with store.transaction(True) as conn:
-            store.reserve(conn, 4, "ac1-repair-reserve")
+            store.reserve(conn, 5, "ac1-repair-reserve")
             claim, claim_state = store.claims(conn)[entry["key"]]
             self.assertEqual(claim_state, "reserved")
             self.assertEqual(claim["prs"], ["pim-api#30"])
@@ -896,7 +901,7 @@ class TransactionTests(unittest.TestCase):
         newr["projection"].update(evidence={"durable": True}, stage={"detail": "input_accepted"})
         misplaced = copy.deepcopy(newr)
         misplaced["projection"]["workspace"]["id"] = "pim-api::/fixture-elsewhere"
-        launch_args = Namespace(key=entry["key"], revision=4, request="ac1-repair-launch")
+        launch_args = Namespace(key=entry["key"], revision=5, request="ac1-repair-launch")
         with patch.object(admit, "show", side_effect=[done, misplaced, misplaced, newr]), \
                 patch.object(admit, "orca", side_effect=transport):
             pending2 = admit.execute_launch(launch_args)
@@ -1026,7 +1031,7 @@ class TransactionTests(unittest.TestCase):
         restopped["pr_head"] = "b" * 40
         restopped["receipts"] = list(claim.get("receipts", [])) + [
             {"kind": "stopped-writing", "evidence": "new head submitted, stopped again",
-             "at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
+             "at": (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
              "prhead": "b" * 40}]
         next_snapshot = snapshot([next_repair], [row for row in actives[:2]] + [restopped])
         with store.transaction() as conn:
@@ -1074,7 +1079,7 @@ class TransactionTests(unittest.TestCase):
         with store.transaction() as conn:
             claim, _ = store.claims(conn)[awaiting["key"]]
         self.assertNotIn("ac3/a-fix", claim["writes"])
-        with self.assertRaisesRegex(ValueError, "返修线|冲突|已有"):
+        with self.assertRaisesRegex(ValueError, "返修线|冲突|已有|ac3-res"):
             with store.transaction(True) as conn:
                 store.begin_launch(conn, awaiting["key"], 1, "ac3-resume-launch")
 

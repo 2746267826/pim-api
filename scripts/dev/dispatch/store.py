@@ -272,15 +272,17 @@ def reserve(conn, expected, request):
     # never launch (launch/recover keys off the stored worktree), so stop in
     # 待对账 instead of persisting an unlaunchable reservation. The queue
     # already flags the same gap via launch_errors; re-check here so reserve
-    # never writes a dead binding. A standalone (released-key) repair must
-    # additionally recover its original PRs from the released binding.
+    # never writes a dead binding. A released-key repair (its key is in the
+    # releases ledger and has no live claim) must additionally recover its
+    # original PRs from that binding; a never-claimed standalone repair
+    # binds by dispatch/worktree route alone.
     for row in snapshot["candidates"]:
         if isinstance(row, dict) and row.get("key") in repair_selected:
             dispatch, worktree, _prs = repair_binding(row)
             require(bool(worktree), f"预留复验失败 {row['key']}：缺原工位 worktree 绑定（待对账：原派工绑定不完整）")
             require(bool(dispatch), f"预留复验失败 {row['key']}：缺原 dispatch 绑定（待对账：原派工绑定不完整）")
-            if row["key"] not in held:
-                require(row["key"] in released_map and binding_prs(row["key"]),
+            if row["key"] in released_map and row["key"] not in held:
+                require(binding_prs(row["key"]),
                         f"预留复验失败 {row['key']}：缺已释放原 PR 绑定（待对账：原派工绑定不完整）")
                 route_prs = (row.get("launch") or {}).get("prs")
                 if route_prs is not None:
@@ -527,11 +529,12 @@ def settle(conn, ticket, status, receipt):
                 resumed = entry
                 break
         if resumed is not None and resumed.get("ticket") == ticket:
-            not_sent_at = datetime.now(timezone.utc)
+            # not-sent is terminal for this attempt: stamp it strictly
+            # after the resume it cancels (the resume may carry a future
+            # evidence timestamp), so it wins as the current transition.
+            from datetime import timedelta
             resumed_instant = instant(resumed["at"])
-            if not_sent_at <= resumed_instant:
-                from datetime import timedelta
-                not_sent_at = resumed_instant + timedelta(seconds=1)
+            not_sent_at = max(datetime.now(timezone.utc), resumed_instant + timedelta(seconds=1))
             receipts.append({"kind": "repair-not-sent",
                              "evidence": f"host reported not sent (ticket {ticket})",
                              "at": not_sent_at.isoformat(), "ticket": ticket})

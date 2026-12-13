@@ -733,7 +733,9 @@ def _maximum_joint(rows, occupied, conversions=None):
     def feasible_with(chosen, idx):
         # Caps against the effective set after adding idx: fail only when
         # idx increases a count beyond its cap (legacy over-capacity base
-        # holders stay, they just block further increases).
+        # holders stay, they just block further increases). Contract
+        # numbers follow the same rule against the *base* set (without
+        # conversions): legacy over-capacity numbering blocks new numbers.
         before_new, before_repairs, before_numbers = _counts_of(_effective_set(occupied, rows, chosen, conversions))
         after_new, after_repairs, after_numbers = _counts_of(_effective_set(occupied, rows, chosen + [idx], conversions))
         for station in STATIONS:
@@ -741,8 +743,11 @@ def _maximum_joint(rows, occupied, conversions=None):
                 return False
         if after_repairs > before_repairs and after_repairs > REPAIR_CAPACITY:
             return False
-        if "contract" in rows[idx].get("domains", []) and after_numbers != before_numbers:
-            if len(after_numbers) > CONTRACT_MAX_NUMBERS and not after_numbers <= before_numbers:
+        if "contract" in rows[idx].get("domains", []):
+            base_numbers = contract_base
+            chosen_numbers = {number for prev in chosen if "contract" in rows[prev].get("domains", []) for number in numbers(rows[prev])}
+            held = base_numbers | chosen_numbers
+            if numbers(rows[idx]) - held and len(held | numbers(rows[idx])) > CONTRACT_MAX_NUMBERS:
                 return False
         return True
 
@@ -873,7 +878,14 @@ def released_binding_errors(row, released=None):
     if route.get("kind") not in ("followup", "repair"):
         return []
     if not released:
-        return ["待对账：缺已释放原 PR 绑定，无法核对原派工 route（dispatch/worktree/prs）"]
+        # No binding ledger at all: a route that names an original PR is
+        # unverifiable (待对账); a route without a PR claim binds purely by
+        # dispatch/worktree and is checked at reserve/launch against the
+        # claim it reuses. Released-key recovery (binding present but
+        # empty PRs) is still rejected below.
+        if route.get("prs"):
+            return ["待对账：缺已释放原 PR 绑定，无法核对原派工 route（dispatch/worktree/prs）"]
+        return []
     binding = released.get(row.get("key")) if isinstance(released, dict) else None
     if binding is None and isinstance(released, dict):
         for candidate_binding in released.values():
@@ -980,7 +992,7 @@ def plan(snapshot, occupied=None, repos=None, released=None):
         else:
             if repos is not None and not mine:
                 route_errors = launch_errors(row, repos)
-                if not route_errors:
+                if not route_errors and released is not None:
                     route_errors = released_binding_errors(row, released)
                 missing += route_errors
             if mine:
