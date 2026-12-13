@@ -97,27 +97,49 @@ beforeEach(() => {
 afterEach(() => { cleanup(); client?.clear() })
 
 describe('J02 管理员模型设置读回与保存消费边界', () => {
-  it('页面展示来自服务端读回值，读回前不以本地默认值冒充已保存状态', async () => {
+  it('设置 pending 窗口：模型列表已到而设置未回时无伪造默认控件，释放后按可区分读回值展示', async () => {
+    // 可区分读回：三处按用途默认分别指向不同模型，避免均为 null 时字段互换仍通过。
+    serverSettings = {
+      revision: rev1, enabled: false,
+      textModelId: textBId, visionModelId: visionCId, transcriptionModelId: asrDId,
+      noteOrganizationModelId: textAId, noteTodoModelId: textBId, calendarPlanningModelId: textAId,
+    }
+    let releaseSettings!: (value: ModelSettings) => void
+    const settingsGate = new Promise<ModelSettings>((resolve) => { releaseSettings = resolve })
+    fixture.api.settings.mockImplementation(() => settingsGate)
     open()
-    // 读回完成前只有骨架屏：开关与各默认模型下拉都不应出现，更不能显示伪造的选择值。
+    // 先等挂起的 settings 确实已发起（而不是尚在挂载瞬间），再证明 models 已单独完成。
+    await waitFor(() => expect(fixture.api.settings).toHaveBeenCalled())
+    await waitFor(() => expect(fixture.api.models).toHaveBeenCalled())
+    // React Query 在 settings pending 时仍无 data：页面只渲染骨架屏，
+    // 开关与六个默认下拉（含转写默认）都不得以伪造已保存状态出现。
     expect(screen.queryByRole('switch', { name: '启用 SDK 直连' })).toBeNull()
     expect(screen.queryByRole('combobox', { name: '默认文本模型' })).toBeNull()
     expect(screen.queryByRole('combobox', { name: '默认视觉模型' })).toBeNull()
     expect(screen.queryByRole('combobox', { name: '默认语音转写模型' })).toBeNull()
+    expect(screen.queryByRole('combobox', { name: '笔记整理默认模型' })).toBeNull()
+    expect(screen.queryByRole('combobox', { name: '提取待办默认模型' })).toBeNull()
+    expect(screen.queryByRole('combobox', { name: '日历排程默认模型' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '添加模型' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '编辑 J02 文本甲' })).toBeNull()
+    expect(screen.queryByText('J02 文本甲')).toBeNull()
+    expect(fixture.api.saveSettings).not.toHaveBeenCalled()
 
+    releaseSettings({ ...serverSettings })
     const enabledSwitch = await screen.findByRole('switch', { name: '启用 SDK 直连' })
-    expect(fixture.api.settings).toHaveBeenCalled()
-    expect(fixture.api.models).toHaveBeenCalled()
     // 读回 enabled=false：若页面本地伪造默认 true，这里会立刻露馅。
     expect(enabledSwitch.getAttribute('aria-checked')).toBe('false')
-    // 文本 / 视觉 / 转写默认与三项按用途默认都按各自读回字段展示。
+    // 文本 / 视觉 / 转写默认与三项按用途默认都按各自读回字段展示（用途字段取可区分值）。
     expect(screen.getByRole('combobox', { name: '默认文本模型' }).textContent).toContain('J02 文本乙')
     expect(screen.getByRole('combobox', { name: '默认文本模型' }).textContent).not.toContain('J02 文本甲')
     expect(screen.getByRole('combobox', { name: '默认视觉模型' }).textContent).toContain('J02 视觉丙')
     expect(screen.getByRole('combobox', { name: '默认语音转写模型' }).textContent).toContain('J02 转写丁')
-    expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent).toContain('J02 文本乙')
-    expect(screen.getByRole('combobox', { name: '提取待办默认模型' }).textContent).toContain('沿用类型默认')
-    expect(screen.getByRole('combobox', { name: '日历排程默认模型' }).textContent).toContain('沿用类型默认')
+    expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent).toContain('J02 文本甲')
+    expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent).not.toContain('J02 文本乙')
+    expect(screen.getByRole('combobox', { name: '提取待办默认模型' }).textContent).toContain('J02 文本乙')
+    expect(screen.getByRole('combobox', { name: '提取待办默认模型' }).textContent).not.toContain('J02 文本甲')
+    expect(screen.getByRole('combobox', { name: '日历排程默认模型' }).textContent).toContain('J02 文本甲')
+    expect(screen.getByRole('combobox', { name: '日历排程默认模型' }).textContent).not.toContain('沿用类型默认')
     // 模型清单同样来自读回列表（同一名称还会出现在调用区下拉选项文字中，故用 getAllByText）。
     expect(screen.getAllByText('J02 文本甲').length).toBeGreaterThan(0)
     expect(screen.getAllByText('J02 转写丁').length).toBeGreaterThan(0)
@@ -126,11 +148,26 @@ describe('J02 管理员模型设置读回与保存消费边界', () => {
     expect(fixture.api.saveSettings).not.toHaveBeenCalled()
   })
 
-  it('保存携带读回 revision，成功后以服务端返回的新 revision 继续下一次保存', async () => {
-    const savedRevisions = [rev2, rev3]
+  it('保存采纳服务端回包：回包改写字段与新 revision 均被界面及下一次保存采纳', async () => {
+    // 服务端回包与提交快照至少一字段不同：本次提交把文本默认改为甲，
+    // 服务端规范化回包却把笔记整理默认改写为视觉丙（合法 Text+Vision 模型），
+    // 且返回独立新 revision rev2；第二次保存须同时携带 rev2 与回包的整理字段。
+    const serverRewrittenNoteOrganizationModelId = visionCId
+    let saveCount = 0
     fixture.api.saveSettings.mockImplementation(async (body) => {
-      const { expectedRevision: _expectedRevision, ...fields } = body
-      serverSettings = { ...serverSettings, ...fields, revision: savedRevisions.shift()! }
+      saveCount += 1
+      if (saveCount === 1) {
+        serverSettings = {
+          revision: rev2, enabled: body.enabled,
+          textModelId: body.textModelId, visionModelId: body.visionModelId,
+          transcriptionModelId: body.transcriptionModelId,
+          noteOrganizationModelId: serverRewrittenNoteOrganizationModelId,
+          noteTodoModelId: body.noteTodoModelId, calendarPlanningModelId: body.calendarPlanningModelId,
+        }
+      } else {
+        const { expectedRevision: _expectedRevision, ...fields } = body
+        serverSettings = { ...serverSettings, ...fields, revision: rev3 }
+      }
       return { ...serverSettings }
     })
     open()
@@ -151,16 +188,23 @@ describe('J02 管理员模型设置读回与保存消费边界', () => {
       calendarPlanningModelId: null,
     }))
     await waitFor(() => expect(fixture.notifySuccess).toHaveBeenCalledWith('模型设置已保存'))
-    // 成功后页面以服务端返回为准：文本默认已切到甲，且页面已持有新 revision rev2。
+    // 成功后界面以服务端回包为准：文本默认是本次提交的甲，
+    // 笔记整理却是回包改写的丙，而不是刚提交的乙——若页面仍持本地提交值，此处必红。
     await waitFor(() => expect(screen.getByRole('combobox', { name: '默认文本模型' }).textContent).toContain('J02 文本甲'))
+    expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent).toContain('J02 视觉丙')
+    expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent).not.toContain('J02 文本乙')
+    expect(screen.getByRole('combobox', { name: '默认视觉模型' }).textContent).toContain('J02 视觉丙')
+    expect(screen.getByRole('combobox', { name: '默认语音转写模型' }).textContent).toContain('J02 转写丁')
 
-    // 第二次保存：切换启用开关，必须改用服务端返回的 rev2，而不是沿用旧 rev1。
+    // 第二次保存：切换启用开关（不覆盖整理字段），请求须携带回包 rev2
+    // 与回包改写的整理字段丙，而不是只复制上次提交的乙或沿用旧 rev1。
     await userEvent.click(screen.getByRole('switch', { name: '启用 SDK 直连' }))
     await waitFor(() => expect(fixture.api.saveSettings).toHaveBeenCalledTimes(2))
     expect(fixture.api.saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({
       expectedRevision: rev2,
       enabled: true,
       textModelId: textAId,
+      noteOrganizationModelId: serverRewrittenNoteOrganizationModelId,
     }))
     await waitFor(() => expect(screen.getByRole('switch', { name: '启用 SDK 直连' }).getAttribute('aria-checked')).toBe('true'))
     expect(fixture.notifySuccess).toHaveBeenCalledTimes(2)
