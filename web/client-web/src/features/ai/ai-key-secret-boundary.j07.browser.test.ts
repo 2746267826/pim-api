@@ -231,7 +231,7 @@ it.skipIf(!browserPath)('J07 请求审计读取完整 HTTP 头，Cookie 安全�
         Object.entries(headers).map(([key, value]) => `${key}: ${value}`).join('\n')
 
       expect(partial.cookie).toBeUndefined()
-      expect(complete.cookie).toBe(syntheticCookieValue)
+      expect(complete.cookie).toBe(`${syntheticCookieName}=${syntheticCookieValue}`)
       expect(read.failed).toBe(false)
       // The legacy audit over request.headers() misses the Cookie surface entirely.
       expect(headerText(partial).includes(syntheticCookieValue)).toBe(false)
