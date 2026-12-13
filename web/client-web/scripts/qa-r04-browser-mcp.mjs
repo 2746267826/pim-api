@@ -36,8 +36,10 @@
  *                                      registration is never used
  *
  * Optional inputs
- *   PIM_QA_WEB_BASE                    use an already-running Web server
- *                                      (must proxy /api to PIM_QA_API_BASE)
+ *   PIM_QA_WEB_BASE                    serve the already-built Web assets from
+ *                                      this loopback server through a script-
+ *                                      owned gateway; browser /api is always
+ *                                      bound directly to PIM_QA_API_BASE
  *   PIM_QA_DIST                        built dist directory (default ./dist)
  *   PIM_QA_TAG                         fixture name prefix
  *   PIM_QA_CHROMIUM_EXECUTABLE         explicit Chromium binary
@@ -89,6 +91,12 @@ const DIST = resolve(process.env.PIM_QA_DIST ?? join(WEB_ROOT, 'dist'))
 const OUT = resolve(process.env.PIM_QA_OUT ?? join(tmpdir(), 'pim-r04-browser-mcp'))
 const TAG = process.env.PIM_QA_TAG ?? `r04-${randomBytes(4).toString('hex')}`
 const STATIC_SERVER_ORIGIN = 'http://127.0.0.1'
+const BROWSER_CONTEXT_OPTIONS = Object.freeze({
+  viewport: { width: 1440, height: 900 },
+  locale: 'zh-CN',
+  timezoneId: 'Asia/Shanghai',
+  serviceWorkers: 'block',
+})
 const SUMMARY_PUBLIC_FIELDS = [
   'startedAt',
   'tag',
@@ -103,9 +111,7 @@ const SUMMARY_PUBLIC_FIELDS = [
   'counts',
   'result',
 ]
-const ENV_PASSWORD = process.env.PIM_QA_PASSWORD ?? ''
 const redactionSecrets = new Set()
-if (ENV_PASSWORD) redactionSecrets.add(ENV_PASSWORD)
 const RUN_BROWSER = process.env.PIM_QA_BROWSER !== '0'
 const RUN_MCP = process.env.PIM_QA_MCP !== '0'
 const ALLOW_PARTIAL = process.env.PIM_QA_ALLOW_PARTIAL === '1'
@@ -333,6 +339,87 @@ function browserApiRequestApproved(approvedOrigin, rawUrl) {
   return Boolean(approved && actual && actual.origin === approved.origin)
 }
 
+function isBrowserApiUrl(rawUrl) {
+  const parsed = parseUrl(rawUrl)
+  return Boolean(parsed && (parsed.pathname === '/api' || parsed.pathname.startsWith('/api/')))
+}
+
+function createBrowserTargetGuard(approvedOrigin) {
+  const approved = parseUrl(approvedOrigin)
+  if (!approved) throw new ConfigError(`approved browser origin is invalid: ${safePreview(approvedOrigin, 200)}`)
+  const violations = []
+  const addViolation = (kind, { url, method = null, status = null, requestUrl = null } = {}) => {
+    if (violations.length >= 50) return
+    const actual = parseUrl(url)
+    const initial = parseUrl(requestUrl ?? url)
+    violations.push({
+      kind,
+      method,
+      status,
+      origin: actual?.origin ?? null,
+      path: actual?.pathname ?? null,
+      expectedOrigin: initial?.origin ?? null,
+      expectedPath: initial?.pathname ?? null,
+    })
+  }
+  return {
+    approvedOrigin: approved.origin,
+    recordRequest(rawUrl, method = 'GET') {
+      if (!isBrowserApiUrl(rawUrl)) return true
+      if (browserApiRequestApproved(approved.origin, rawUrl)) return true
+      addViolation('request-origin', { url: rawUrl, method })
+      return false
+    },
+    recordResponse({ url, status = null, requestUrl = url, method = 'GET', redirected = false }) {
+      if (!isBrowserApiUrl(requestUrl) && !isBrowserApiUrl(url)) return
+      const initial = parseUrl(requestUrl)
+      const actual = parseUrl(url)
+      if (typeof status === 'number' && status >= 300 && status < 400) {
+        addViolation('redirect-response', { url, method, status, requestUrl })
+      }
+      if (redirected) addViolation('redirect-chain', { url, method, status, requestUrl })
+      if (!actual || actual.origin !== approved.origin) {
+        addViolation('final-origin', { url, method, status, requestUrl })
+      }
+      if (
+        initial &&
+        actual &&
+        isBrowserApiUrl(requestUrl) &&
+        (actual.origin !== initial.origin ||
+          actual.pathname !== initial.pathname ||
+          actual.search !== initial.search)
+      ) {
+        addViolation('final-target', { url, method, status, requestUrl })
+      }
+    },
+    finalize() {
+      return {
+        status: violations.length === 0 ? 'PASS' : 'FAIL',
+        detail:
+          `full-session browser /api target guard on ${approved.origin}; ` +
+          `violations=${violations.length}`,
+        evidence: {
+          approvedOrigin: approved.origin,
+          violationCount: violations.length,
+          violations,
+          scope: 'request before send + redirects + final response target for the complete browser case',
+          serviceWorkers: BROWSER_CONTEXT_OPTIONS.serviceWorkers,
+        },
+      }
+    },
+  }
+}
+
+function initialBrowserRequestUrl(request) {
+  let current = request
+  for (let depth = 0; depth < 20; depth += 1) {
+    const previous = current.redirectedFrom?.()
+    if (!previous) break
+    current = previous
+  }
+  return current.url()
+}
+
 function isLoopback(raw) {
   const parsed = parseUrl(raw)
   const hostname = parsed?.hostname.toLowerCase().replace(/^\[|\]$/g, '') ?? ''
@@ -543,52 +630,142 @@ function jsonIdentity(payload) {
   if (!payload || typeof payload !== 'object') return null
   return {
     version: typeof payload.version === 'string' ? payload.version : null,
-    webVersion: typeof payload.web?.version === 'string' ? payload.web.version : null,
-    webGitSha: typeof payload.web?.gitSha === 'string' ? payload.web.gitSha : null,
+    webVersion: typeof payload.webVersion === 'string' ? payload.webVersion : null,
+    webSha: typeof payload.webSha === 'string' ? payload.webSha : null,
+    webBuiltAt: typeof payload.webBuiltAt === 'string' ? payload.webBuiltAt : null,
   }
 }
 
-async function verifyWebProxyTarget(webBase, apiBase = API_BASE) {
-  assertLoopbackBase(webBase, 'Web base')
+function validVersionIdentity(identity) {
+  return Boolean(
+    identity &&
+      typeof identity.version === 'string' &&
+      identity.version.length > 0 &&
+      identity.version !== '0.0.0(unknown)' &&
+      ['webVersion', 'webSha', 'webBuiltAt'].every(
+        (field) =>
+          typeof identity[field] === 'string' &&
+          identity[field].length > 0 &&
+          identity[field] !== 'unknown',
+      ),
+  )
+}
+
+function assertSameVersionIdentity(expected, actual, label) {
+  for (const field of ['version', 'webVersion', 'webSha', 'webBuiltAt']) {
+    if (actual?.[field] !== expected?.[field]) {
+      throw new ConfigError(
+        `${label} build identity mismatch for ${field}: ` +
+          `direct=${JSON.stringify(expected?.[field] ?? null)} actual=${JSON.stringify(actual?.[field] ?? null)}`,
+      )
+    }
+  }
+}
+
+function assertWebVersionFileMatches(identity, file, label) {
+  if (!file || typeof file !== 'object' || Array.isArray(file)) {
+    throw new ConfigError(`${label} /web-version.json is not a JSON object`)
+  }
+  const actual = {
+    version: file.version,
+    gitSha: file.gitSha,
+    builtAt: file.builtAt,
+  }
+  const expected = {
+    version: identity.webVersion,
+    gitSha: identity.webSha,
+    builtAt: identity.webBuiltAt,
+  }
+  for (const field of ['version', 'gitSha', 'builtAt']) {
+    if (actual[field] !== expected[field]) {
+      throw new ConfigError(
+        `${label} /web-version.json ${field} mismatch: ` +
+          `API=${JSON.stringify(expected[field] ?? null)} Web=${JSON.stringify(actual[field] ?? null)}`,
+      )
+    }
+  }
+}
+
+async function readWebVersionFile(base, label) {
+  assertLoopbackBase(base, `${label} base`)
+  const path = '/web-version.json'
+  const response = await fetch(new URL(path, `${base}/`), {
+    headers: { Accept: 'application/json' },
+    redirect: 'manual',
+    cache: 'no-store',
+  })
+  if (response.status >= 300 && response.status < 400) {
+    throw new ConfigError(
+      `${label} /web-version.json rejected HTTP ${response.status} redirect to ` +
+        safePreview(response.headers.get('location') ?? '(missing location)', 300),
+    )
+  }
+  assertFinalApiTarget(base, path, response.url, `${label} /web-version.json`)
+  const text = await response.text()
+  if (response.status !== 200) {
+    throw new ConfigError(`${label} /web-version.json failed: HTTP ${response.status} ${safePreview(text, 300)}`)
+  }
+  let json
+  try {
+    json = text ? JSON.parse(text) : null
+  } catch {
+    throw new ConfigError(`${label} /web-version.json is not JSON: ${safePreview(text, 300)}`)
+  }
+  if (!json || typeof json !== 'object' || Array.isArray(json)) {
+    throw new ConfigError(`${label} /web-version.json is not a JSON object`)
+  }
+  return { status: response.status, json, text, finalUrl: response.url }
+}
+
+async function verifyBrowserEntryBinding({ gatewayBase, apiBase = API_BASE, staticBase = gatewayBase } = {}) {
+  assertLoopbackBase(gatewayBase, 'script Web gateway')
   assertLoopbackBase(apiBase, 'API base')
+  assertLoopbackBase(staticBase, 'Web static source')
   const direct = await apiCall('/api/version', { base: apiBase })
   if (direct.status !== 200 || !direct.json) {
     throw new ConfigError(`direct /api/version failed: HTTP ${direct.status} ${safePreview(direct.text, 300)}`)
   }
   const directIdentity = jsonIdentity(direct.json)
-  if (!directIdentity?.version) {
-    throw new ConfigError('direct /api/version did not contain a version string')
-  }
-  const proxyUrl = new URL('/api/version', `${webBase}/`).toString()
-  const response = await fetch(proxyUrl, {
-    headers: { Accept: 'application/json' },
-    redirect: 'manual',
-  })
-  if (response.status >= 300 && response.status < 400) {
+  if (!validVersionIdentity(directIdentity)) {
     throw new ConfigError(
-      `Web proxy /api/version rejected HTTP ${response.status} redirect to ` +
-        safePreview(response.headers.get('location') ?? '(missing location)', 300),
+      'direct /api/version must expose top-level version, webVersion, webSha and webBuiltAt; ' +
+        `got ${JSON.stringify(directIdentity)}`,
     )
   }
-  assertFinalApiTarget(webBase, '/api/version', response.url, 'Web proxy /api/version')
-  if (response.status !== 200) {
-    throw new ConfigError(`Web proxy /api/version failed: HTTP ${response.status} ${safePreview(await response.text(), 300)}`)
-  }
-  const proxyText = await response.text()
-  let proxyJson = null
-  try {
-    proxyJson = proxyText ? JSON.parse(proxyText) : null
-  } catch {
-    proxyJson = null
-  }
-  const proxyIdentity = jsonIdentity(proxyJson)
-  if (!proxyIdentity || JSON.stringify(directIdentity) !== JSON.stringify(proxyIdentity)) {
+  const gateway = await apiCall('/api/version', { base: gatewayBase })
+  if (gateway.status !== 200 || !gateway.json) {
     throw new ConfigError(
-      'Web proxy /api/version does not match PIM_QA_API_BASE identity: ' +
-        `direct=${JSON.stringify(directIdentity)} proxy=${JSON.stringify(proxyIdentity)}`,
+      `script Web gateway /api/version failed: HTTP ${gateway.status} ${safePreview(gateway.text, 300)}`,
     )
   }
-  return { status: response.status, identity: directIdentity, proxyUrl }
+  const gatewayIdentity = jsonIdentity(gateway.json)
+  if (!validVersionIdentity(gatewayIdentity)) {
+    throw new ConfigError(
+      'script Web gateway /api/version must expose top-level version, webVersion, webSha and webBuiltAt',
+    )
+  }
+  assertSameVersionIdentity(directIdentity, gatewayIdentity, 'script Web gateway')
+
+  const staticSource = await readWebVersionFile(staticBase, 'Web static source')
+  assertWebVersionFileMatches(directIdentity, staticSource.json, 'Web static source')
+  if (staticBase !== gatewayBase) {
+    const gatewayStatic = await readWebVersionFile(gatewayBase, 'script Web gateway')
+    assertWebVersionFileMatches(directIdentity, gatewayStatic.json, 'script Web gateway')
+  }
+  return {
+    status: gateway.status,
+    identity: directIdentity,
+    gatewayIdentity,
+    staticIdentity: {
+      version: staticSource.json.version,
+      gitSha: staticSource.json.gitSha,
+      builtAt: staticSource.json.builtAt,
+    },
+    gatewayBase,
+    apiBase,
+    staticBase,
+    instanceBinding: 'script-loopback-gateway->fixed-PIM_QA_API_BASE',
+  }
 }
 
 async function apiOk(path, options, label) {
@@ -599,9 +776,29 @@ async function apiOk(path, options, label) {
   return result
 }
 
+let credentialEnvReads = 0
+
+function requireAccountEnvPresence(env = process.env) {
+  const missing = []
+  if (!Object.hasOwn(env, 'PIM_QA_USERNAME')) missing.push('PIM_QA_USERNAME')
+  if (!Object.hasOwn(env, 'PIM_QA_PASSWORD')) missing.push('PIM_QA_PASSWORD')
+  if (missing.length > 0) {
+    throw new ConfigError(
+      `isolated account credentials missing: ${missing.join(', ')}; ` +
+        'set both PIM_QA_USERNAME and PIM_QA_PASSWORD to an authorized isolated account ' +
+        '(public registration is not used)',
+    )
+  }
+}
+
+function readAccountEnv(env, name) {
+  credentialEnvReads += 1
+  return String(env[name] ?? '')
+}
+
 function resolveAccountConfig(env = process.env) {
-  const username = String(env.PIM_QA_USERNAME ?? '').trim()
-  const password = String(env.PIM_QA_PASSWORD ?? '')
+  const username = readAccountEnv(env, 'PIM_QA_USERNAME').trim()
+  const password = readAccountEnv(env, 'PIM_QA_PASSWORD')
   const missing = []
   if (!username) missing.push('PIM_QA_USERNAME')
   if (!password) missing.push('PIM_QA_PASSWORD')
@@ -621,6 +818,7 @@ function resolveAccountConfig(env = process.env) {
 function requireAccountConfig() {
   const account = resolveAccountConfig()
   if (!account.ok) throw new ConfigError(account.reason)
+  registerSecret(account.password)
   return account
 }
 
@@ -765,7 +963,17 @@ function proxyApi(req, res, apiBase, requestUrl) {
       headers: { ...req.headers, host: target.host },
     },
     (upstream) => {
-      res.writeHead(upstream.statusCode ?? 502, upstream.headers)
+      const status = upstream.statusCode ?? 502
+      if (status >= 300 && status < 400) {
+        upstream.resume()
+        res.writeHead(502, {
+          'content-type': 'text/plain; charset=utf-8',
+          'cache-control': 'no-store',
+        })
+        res.end(`upstream redirect rejected: HTTP ${status}`)
+        return
+      }
+      res.writeHead(status, upstream.headers)
       upstream.pipe(res)
     },
   )
@@ -774,6 +982,57 @@ function proxyApi(req, res, apiBase, requestUrl) {
     res.end(`upstream error: ${safePreview(error.message, 300)}`)
   })
   req.pipe(request)
+}
+
+function proxyStatic(req, res, requestUrl, webBase) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { allow: 'GET, HEAD' })
+    res.end('method not allowed')
+    return
+  }
+  const base = new URL(`${webBase}/`)
+  const target = new URL(requestUrl, base)
+  if (target.origin !== base.origin) {
+    res.writeHead(403)
+    res.end('forbidden')
+    return
+  }
+  const request = (target.protocol === 'https:' ? httpsRequest : httpRequest)(
+    target,
+    {
+      method: req.method,
+      headers: {
+        accept: req.headers.accept ?? '*/*',
+        'accept-encoding': req.headers['accept-encoding'] ?? 'identity',
+        'user-agent': req.headers['user-agent'] ?? 'pim-r04-qa-gateway',
+        host: target.host,
+      },
+    },
+    (upstream) => {
+      const status = upstream.statusCode ?? 502
+      if (status >= 300 && status < 400) {
+        upstream.resume()
+        res.writeHead(502, {
+          'content-type': 'text/plain; charset=utf-8',
+          'cache-control': 'no-store',
+        })
+        res.end(`static upstream redirect rejected: HTTP ${status}`)
+        return
+      }
+      res.writeHead(status, upstream.headers)
+      if (req.method === 'HEAD') {
+        upstream.resume()
+        res.end()
+        return
+      }
+      upstream.pipe(res)
+    },
+  )
+  request.on('error', (error) => {
+    if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end(`static upstream error: ${safePreview(error.message, 300)}`)
+  })
+  request.end()
 }
 
 function serveStatic(req, res, pathname, distRoot) {
@@ -800,7 +1059,8 @@ function serveStatic(req, res, pathname, distRoot) {
   createReadStream(file).pipe(res)
 }
 
-async function startStaticServer({ dist = DIST, apiBase = API_BASE } = {}) {
+async function startStaticServer({ dist = DIST, apiBase = API_BASE, webBase = '' } = {}) {
+  if (webBase) assertLoopbackBase(webBase, 'Web static source')
   const server = createHttpServer((req, res) => {
     const parsed = parseUrl(req.url ?? '/', STATIC_SERVER_ORIGIN)
     if (!parsed) {
@@ -812,6 +1072,10 @@ async function startStaticServer({ dist = DIST, apiBase = API_BASE } = {}) {
       proxyApi(req, res, apiBase, `${parsed.pathname}${parsed.search}`)
       return
     }
+    if (webBase) {
+      proxyStatic(req, res, `${parsed.pathname}${parsed.search}`, webBase)
+      return
+    }
     serveStatic(req, res, parsed.pathname, dist)
   })
   await new Promise((resolvePromise, rejectPromise) => {
@@ -821,6 +1085,7 @@ async function startStaticServer({ dist = DIST, apiBase = API_BASE } = {}) {
   const address = server.address()
   return {
     url: `http://127.0.0.1:${address.port}`,
+    mode: webBase ? 'reused-gateway' : 'local-dist-gateway',
     close: () => new Promise((resolvePromise) => server.close(resolvePromise)),
   }
 }
@@ -862,16 +1127,55 @@ async function assertVisibleTitles(page, titles, absentTitles = []) {
   }
 }
 
-async function runBrowser(fixture, account) {
+async function prepareBrowserEntry({
+  runBrowser = RUN_BROWSER,
+  webBase = WEB_BASE_INPUT,
+  dist = DIST,
+  apiBase = API_BASE,
+} = {}) {
+  if (!runBrowser) {
+    return { mode: 'NOT-VERIFIED', reason: 'PIM_QA_BROWSER=0' }
+  }
+  if (!webBase && !existsSync(join(dist, 'index.html'))) {
+    return {
+      mode: 'BLOCKED',
+      reason: `built Web entry not found: ${join(dist, 'index.html')}; run "npm run build"`,
+    }
+  }
+  let server
+  try {
+    server = await startStaticServer({ dist, apiBase, webBase })
+    const binding = await verifyBrowserEntryBinding({
+      gatewayBase: server.url,
+      apiBase,
+      staticBase: webBase || server.url,
+    })
+    return {
+      mode: server.mode,
+      baseUrl: server.url,
+      server,
+      binding,
+      staticSource: webBase || dist,
+    }
+  } catch (error) {
+    if (server) await server.close().catch(() => undefined)
+    throw error
+  }
+}
+
+async function runBrowser(fixture, account, entry) {
   if (!RUN_BROWSER) {
     runtime.browser = 'NOT-VERIFIED'
     caseRecord('browser/execution', 'NOT-VERIFIED', 'PIM_QA_BROWSER=0')
     return
   }
-  if (!WEB_BASE_INPUT && !existsSync(join(DIST, 'index.html'))) {
+  if (!entry || entry.mode === 'BLOCKED' || entry.mode === 'NOT-VERIFIED') {
     runtime.browser = 'BLOCKED'
-    caseRecord('browser/execution', 'BLOCKED', `built Web entry not found: ${join(DIST, 'index.html')}; run "npm run build"`)
+    caseRecord('browser/execution', 'BLOCKED', entry?.reason ?? 'browser entry was not prepared')
     return
+  }
+  if (!entry.baseUrl || !entry.binding) {
+    throw new ConfigError('browser entry is missing its bound gateway identity')
   }
 
   let playwright
@@ -883,29 +1187,39 @@ async function runBrowser(fixture, account) {
     return
   }
 
-  let server
   let browser
+  let guard
+  let guardRecorded = false
   let approvedBrowserOrigin = ''
-  let browserApiOriginViolations = []
+  const finalizeBrowserTargetGuard = () => {
+    if (!guard || guardRecorded) return
+    guardRecorded = true
+    const result = guard.finalize()
+    caseRecord('browser/api-origin-guard', result.status, result.detail, {
+      ...result.evidence,
+      apiBinding: entry.binding.instanceBinding,
+      buildIdentity: entry.binding.identity,
+      staticBuildIdentity: entry.binding.staticIdentity,
+    })
+    if (result.status === 'FAIL') runtime.browser = 'FAILED'
+  }
   try {
-    server = WEB_BASE_INPUT ? null : await startStaticServer()
-    const baseUrl = WEB_BASE_INPUT || server.url
+    const baseUrl = entry.baseUrl
     runtime.webBase = baseUrl
-    const proxyIdentity = await verifyWebProxyTarget(baseUrl)
     browser = await playwright.chromium.launch({
       headless: true,
       executablePath: process.env.PIM_QA_CHROMIUM_EXECUTABLE || undefined,
     })
-    const context = await browser.newContext({
-      viewport: { width: 1440, height: 900 },
-      locale: 'zh-CN',
-      timezoneId: 'Asia/Shanghai',
-    })
+    const context = await browser.newContext({ ...BROWSER_CONTEXT_OPTIONS })
     approvedBrowserOrigin = new URL(baseUrl).origin
-    await context.route('**/api/**', async (route) => {
-      const requestUrl = route.request().url()
-      if (!browserApiRequestApproved(approvedBrowserOrigin, requestUrl)) {
-        browserApiOriginViolations.push(redact(requestUrl))
+    guard = createBrowserTargetGuard(approvedBrowserOrigin)
+    await context.route('**/*', async (route) => {
+      const request = route.request()
+      if (!isBrowserApiUrl(request.url())) {
+        await route.continue()
+        return
+      }
+      if (!guard.recordRequest(request.url(), request.method())) {
         await route.abort('blockedbyclient').catch(() => undefined)
         return
       }
@@ -914,6 +1228,15 @@ async function runBrowser(fixture, account) {
     const page = await context.newPage()
     page.setDefaultTimeout(20000)
     page.on('response', (response) => {
+      const request = response.request()
+      const initialUrl = initialBrowserRequestUrl(request)
+      guard.recordResponse({
+        url: response.url(),
+        status: response.status(),
+        requestUrl: initialUrl,
+        method: request.method(),
+        redirected: initialUrl !== request.url() || Boolean(request.redirectedFrom?.()),
+      })
       const parsed = parseUrl(response.url())
       if (parsed && parsed.pathname.startsWith('/api/')) {
         requestLog.push({
@@ -939,16 +1262,6 @@ async function runBrowser(fixture, account) {
       page.getByRole('button', { name: '登录', exact: true }).click(),
     ])
     assertSameOrigin(baseUrl, page.url(), 'browser login result')
-    caseRecord(
-      'browser/api-origin-guard',
-      browserApiOriginViolations.length === 0 ? 'PASS' : 'FAIL',
-      `browser /api requests stayed on ${approvedBrowserOrigin}; violations=${browserApiOriginViolations.length}`,
-      {
-        approvedOrigin: approvedBrowserOrigin,
-        violations: browserApiOriginViolations,
-        proxyIdentity: proxyIdentity.identity,
-      },
-    )
 
     const initialResponse = waitForMainTaskResponse(page, (params) => params.get('taskBookId') === fixture.books.a1.id)
     await page.goto(`${baseUrl}/tasks?taskBookId=${encodeURIComponent(fixture.books.a1.id)}`, {
@@ -1133,14 +1446,6 @@ async function runBrowser(fixture, account) {
           screenshot,
         })
       }
-      if (browserApiOriginViolations.length > 0) {
-        caseRecord(
-          'browser/api-origin-guard',
-          'FAIL',
-          `browser /api requests left ${approvedBrowserOrigin}: ${browserApiOriginViolations.length} violation(s)`,
-          { approvedOrigin: approvedBrowserOrigin, violations: browserApiOriginViolations },
-        )
-      }
       runtime.browser = 'FAILED'
       for (const name of [
         'browser/dual-status',
@@ -1162,8 +1467,8 @@ async function runBrowser(fixture, account) {
       safePreview(error instanceof Error ? error.message : String(error), 1000),
     )
   } finally {
+    finalizeBrowserTargetGuard()
     if (browser) await browser.close().catch(() => undefined)
-    if (server) await server.close()
   }
 }
 
@@ -1552,6 +1857,11 @@ async function checkStaticServerOriginForm(check) {
   const upstreamHits = []
   const upstream = createHttpServer((req, res) => {
     upstreamHits.push({ method: req.method, url: req.url })
+    if (req.url === '/api/redirect-probe') {
+      res.writeHead(302, { location: '/api/v1/redirected' })
+      res.end()
+      return
+    }
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
     res.end(JSON.stringify({ code: 0, data: { ok: true, path: req.url } }))
   })
@@ -1572,6 +1882,8 @@ async function checkStaticServerOriginForm(check) {
     const assetText = await asset.text()
     const proxied = await fetch(`${server.url}/api/v1/calendar/tasks?probe=1`)
     const proxiedText = await proxied.text()
+    const rejectedRedirect = await fetch(`${server.url}/api/redirect-probe`, { redirect: 'manual' })
+    const rejectedRedirectText = await rejectedRedirect.text()
     let proxiedJson = null
     try {
       proxiedJson = JSON.parse(proxiedText)
@@ -1594,9 +1906,17 @@ async function checkStaticServerOriginForm(check) {
       'static-origin-api-proxy',
       proxied.status === 200 &&
         proxiedJson?.data?.ok === true &&
-        upstreamHits.length === 1 &&
-        upstreamHits[0].url === '/api/v1/calendar/tasks?probe=1',
+        upstreamHits.filter((hit) => hit.url === '/api/v1/calendar/tasks?probe=1').length === 1,
       `status=${proxied.status} upstream=${upstreamHits.map((hit) => hit.url).join(',')} body=${safePreview(proxiedText, 80)}`,
+    )
+    check(
+      'static-proxy-rejects-upstream-3xx',
+      rejectedRedirect.status === 502 &&
+        !rejectedRedirect.headers.get('location') &&
+        rejectedRedirectText.includes('redirect rejected') &&
+        upstreamHits.filter((hit) => hit.url === '/api/redirect-probe').length === 1,
+      `status=${rejectedRedirect.status} location=${rejectedRedirect.headers.get('location') ?? 'none'} ` +
+        `body=${safePreview(rejectedRedirectText, 80)}`,
     )
   } finally {
     if (server) await server.close()
@@ -1891,48 +2211,260 @@ async function checkBrowserTargets(check) {
 
   const versionPayload = {
     version: '1.0.0-synthetic',
-    capabilities: ['r04'],
-    web: { version: 'web-synthetic', gitSha: 'abc123' },
+    webVersion: 'web-synthetic',
+    webSha: 'abc1234',
+    webBuiltAt: '2026-12-13T00:00:00Z',
   }
+  const nestedPayload = {
+    version: '1.0.0-synthetic',
+    web: { version: 'web-synthetic', gitSha: 'abc1234' },
+  }
+  check(
+    'web-top-level-build-identity',
+    validVersionIdentity(jsonIdentity(versionPayload)) &&
+      !validVersionIdentity(jsonIdentity(nestedPayload)) &&
+      jsonIdentity(nestedPayload)?.webVersion === null,
+    `topLevel=${JSON.stringify(jsonIdentity(versionPayload))} nested=${JSON.stringify(jsonIdentity(nestedPayload))}`,
+  )
+  check(
+    'browser-service-workers-disabled',
+    BROWSER_CONTEXT_OPTIONS.serviceWorkers === 'block',
+    `serviceWorkers=${BROWSER_CONTEXT_OPTIONS.serviceWorkers}`,
+  )
+
+  const lateGuard = createBrowserTargetGuard('http://127.0.0.1:3301')
+  lateGuard.recordRequest('http://127.0.0.1:3301/api/v1/calendar/tasks?taskBookId=A&pageSize=100')
+  lateGuard.recordResponse({
+    url: 'http://127.0.0.1:3301/api/v1/calendar/tasks?taskBookId=A&pageSize=100',
+    status: 200,
+    requestUrl: 'http://127.0.0.1:3301/api/v1/calendar/tasks?taskBookId=A&pageSize=100',
+  })
+  const dualStatusPassed = true
+  const taskBookSwitchPassed = true
+  lateGuard.recordRequest('http://127.0.0.1:3302/api/v1/settings/probe')
+  const lateResult = lateGuard.finalize()
+  check(
+    'browser-guard-late-violation-business-pass',
+    dualStatusPassed && taskBookSwitchPassed && lateResult.status === 'FAIL' && lateResult.evidence.violationCount > 0,
+    `dual=${dualStatusPassed} switch=${taskBookSwitchPassed} guard=${lateResult.status} ` +
+      `violations=${lateResult.evidence.violationCount}`,
+  )
+
+  const redirectGuard = createBrowserTargetGuard('http://127.0.0.1:3301')
+  const redirectRequest = 'http://127.0.0.1:3301/api/v1/calendar/tasks'
+  redirectGuard.recordRequest(redirectRequest)
+  redirectGuard.recordResponse({ url: redirectRequest, status: 302, requestUrl: redirectRequest })
+  const redirectResult = redirectGuard.finalize()
+  check(
+    'browser-guard-rejects-redirect',
+    redirectResult.status === 'FAIL' && redirectResult.evidence.violationCount > 0,
+    `guard=${redirectResult.status} violations=${redirectResult.evidence.violationCount}`,
+  )
+
+  const reusedGuard = createBrowserTargetGuard('http://127.0.0.1:3301')
+  reusedGuard.recordRequest('http://127.0.0.1:3302/api/v1/calendar/tasks')
+  const reusedResult = reusedGuard.finalize()
+  check(
+    'browser-reused-entry-api-target',
+    reusedResult.status === 'FAIL' && reusedResult.evidence.violationCount > 0,
+    `guard=${reusedResult.status} violations=${reusedResult.evidence.violationCount}`,
+  )
+
+  const directHits = []
   const direct = createHttpServer((req, res) => {
+    directHits.push(req.url)
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
-    res.end(JSON.stringify(versionPayload))
+    res.end(JSON.stringify(req.url === '/api/version' ? versionPayload : { code: 0, data: { ok: true } }))
   })
   const directBase = await listenLoopback(direct)
-  const proxyHits = []
-  const proxy = createHttpServer((req, res) => {
-    proxyHits.push(req.url)
-    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
-    res.end(JSON.stringify(versionPayload))
+  const webVersionFile = {
+    version: versionPayload.webVersion,
+    gitSha: versionPayload.webSha,
+    builtAt: versionPayload.webBuiltAt,
+  }
+  const reuseHits = []
+  const reuseApiHits = []
+  const reuse = createHttpServer((req, res) => {
+    reuseHits.push(req.url)
+    if (req.url?.startsWith('/api/')) reuseApiHits.push(req.url)
+    if (req.url === '/web-version.json') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify(webVersionFile))
+      return
+    }
+    if (req.url === '/api/version') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify(versionPayload))
+      return
+    }
+    if (req.url === '/login') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>synthetic login</title>')
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
   })
-  const proxyBase = await listenLoopback(proxy)
+  const reuseBase = await listenLoopback(reuse)
   const mismatch = createHttpServer((req, res) => {
-    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
-    res.end(JSON.stringify({ ...versionPayload, version: '9.9.9-other' }))
+    if (req.url === '/web-version.json') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ ...webVersionFile, gitSha: 'def5678' }))
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
   })
   const mismatchBase = await listenLoopback(mismatch)
+  let gateway
+  let mismatchGateway
   try {
-    const bound = await verifyWebProxyTarget(proxyBase, directBase)
+    gateway = await startStaticServer({ apiBase: directBase, webBase: reuseBase })
+    const bound = await verifyBrowserEntryBinding({
+      gatewayBase: gateway.url,
+      apiBase: directBase,
+      staticBase: reuseBase,
+    })
+    const probe = await fetch(`${gateway.url}/api/v1/synthetic-probe`)
+    const probeText = await probe.text()
+    check(
+      'web-proxy-target-identity',
+      bound?.status === 200 &&
+        validVersionIdentity(bound.identity) &&
+        reuseHits.includes('/web-version.json'),
+      `status=${bound?.status} reuseHits=${reuseHits.join(',')} identity=${JSON.stringify(bound?.identity)}`,
+    )
+    check(
+      'web-same-build-fixed-instance-binding',
+      probe.status === 200 &&
+        probeText.includes('"ok":true') &&
+        directHits.includes('/api/v1/synthetic-probe') &&
+        reuseApiHits.length === 0,
+      `gatewayProbe=${probe.status} directHits=${directHits.join(',')} reuseApiHits=${reuseApiHits.length}`,
+    )
+
+    mismatchGateway = await startStaticServer({ apiBase: directBase, webBase: mismatchBase })
     let mismatchError = null
+    credentialEnvReads = 0
     try {
-      await verifyWebProxyTarget(mismatchBase, directBase)
+      await verifyBrowserEntryBinding({
+        gatewayBase: mismatchGateway.url,
+        apiBase: directBase,
+        staticBase: mismatchBase,
+      })
     } catch (error) {
       mismatchError = error
     }
     check(
-      'web-proxy-target-identity',
-      bound?.status === 200 && proxyHits.length === 1,
-      `status=${bound?.status} proxyHits=${proxyHits.length}`,
+      'web-same-api-version-web-build-diff-before-login',
+      mismatchError instanceof ConfigError &&
+        /gitSha|webSha|build identity/i.test(mismatchError.message) &&
+        credentialEnvReads === 0,
+      `error=${mismatchError?.message ?? 'none'} credentialReads=${credentialEnvReads}`,
     )
+  } finally {
+    if (mismatchGateway) await mismatchGateway.close()
+    if (gateway) await gateway.close()
+    await new Promise((resolvePromise) => direct.close(resolvePromise))
+    await new Promise((resolvePromise) => reuse.close(resolvePromise))
+    await new Promise((resolvePromise) => mismatch.close(resolvePromise))
+  }
+}
+
+async function checkUnboundWebEntryBeforeCredentials(check) {
+  const dir = mkdtempSync(join(tmpdir(), 'pim-r04-unbound-web-self-test-'))
+  const directHits = []
+  const direct = createHttpServer((req, res) => {
+    directHits.push(req.url)
+    if (req.url === '/api/version') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(
+        JSON.stringify({
+          version: '1.0.0-synthetic',
+          webVersion: 'web-synthetic',
+          webSha: 'abc1234',
+          webBuiltAt: '2026-12-13T00:00:00Z',
+        }),
+      )
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ code: 404 }))
+  })
+  const directBase = await listenLoopback(direct)
+  const staticHits = []
+  const staticSource = createHttpServer((req, res) => {
+    staticHits.push(req.url)
+    if (req.url === '/login') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><title>synthetic login</title>')
+      return
+    }
+    if (req.url === '/web-version.json') {
+      res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ code: 404 }))
+      return
+    }
+    if (req.url?.startsWith('/api/')) {
+      res.writeHead(500)
+      res.end('reused upstream API must not be called')
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+  const staticBase = await listenLoopback(staticSource)
+  const countFile = join(dir, 'credential-reads')
+  const preload = join(dir, 'count-credential-reads.cjs')
+  writeFileSync(
+    preload,
+    `const fs = require('node:fs')\n` +
+      `const file = process.env.PIM_QA_CREDENTIAL_COUNT_FILE\n` +
+      `const original = process.env\n` +
+      `let reads = 0\n` +
+      `fs.writeFileSync(file, '0')\n` +
+      `const watched = new Set(['PIM_QA_USERNAME', 'PIM_QA_PASSWORD'])\n` +
+      `const proxy = new Proxy(original, {\n` +
+      `  get(target, property, receiver) {\n` +
+      `    if (watched.has(property)) { reads += 1; fs.writeFileSync(file, String(reads)) }\n` +
+      `    return Reflect.get(target, property, receiver)\n` +
+      `  },\n` +
+      `  set(target, property, value, receiver) { return Reflect.set(target, property, value, receiver) },\n` +
+      `})\n` +
+      `Object.defineProperty(process, 'env', { value: proxy, configurable: true, writable: true, enumerable: true })\n`,
+    'utf8',
+  )
+  const secret = syntheticSecret('UNBOUND-ACCOUNT')
+  const env = {
+    ...process.env,
+    PIM_QA_API_BASE: directBase,
+    PIM_QA_WEB_BASE: staticBase,
+    PIM_QA_USERNAME: 'synthetic-r04',
+    PIM_QA_PASSWORD: secret,
+    PIM_QA_BROWSER: '1',
+    PIM_QA_MCP: '0',
+    PIM_QA_OUT: join(dir, 'out'),
+    PIM_QA_TAG: 'r04-selftest-unbound-web',
+    PIM_QA_CREDENTIAL_COUNT_FILE: countFile,
+    NODE_OPTIONS: [process.env.NODE_OPTIONS, `--require=${preload}`].filter(Boolean).join(' '),
+  }
+  try {
+    const child = await runChildProcess([process.argv[1]], env)
+    const text = `${child.stdout ?? ''}\n${child.stderr ?? ''}`
+    const credentialReads = existsSync(countFile) ? Number(readFileSync(countFile, 'utf8')) : -1
     check(
-      'web-proxy-target-mismatch',
-      mismatchError instanceof ConfigError,
-      `error=${mismatchError?.message ?? 'none'}`,
+      'web-same-build-unbound-before-credentials',
+      child.status === 2 &&
+        credentialReads === 0 &&
+        directHits.includes('/api/version') &&
+        !directHits.some((url) => url.includes('/auth/')),
+        `exit=${child.status} credentialReads=${credentialReads} directHits=${directHits.join(',')} ` +
+          `staticHits=${staticHits.join(',')} output=${safePreview(text, 240)}`,
     )
   } finally {
     await new Promise((resolvePromise) => direct.close(resolvePromise))
-    await new Promise((resolvePromise) => proxy.close(resolvePromise))
-    await new Promise((resolvePromise) => mismatch.close(resolvePromise))
+    await new Promise((resolvePromise) => staticSource.close(resolvePromise))
+    rmSync(dir, { recursive: true, force: true })
   }
 }
 
@@ -2037,6 +2569,7 @@ async function runSelfTests() {
   await checkNoDefaultRegistration(check)
   await checkRedirectAndFinalTarget(check)
   await checkBrowserTargets(check)
+  await checkUnboundWebEntryBeforeCredentials(check)
   if (failures.length > 0) process.exit(1)
 }
 
@@ -2108,70 +2641,77 @@ async function runCheck() {
 }
 
 async function run() {
-  const accountConfig = requireAccountConfig()
+  requireAccountEnvPresence()
   assertPaths()
   log(`R04 QA tag: ${TAG}`)
   log(`API: ${API_BASE}`)
   log(`Artifacts: ${OUT}`)
 
-  const account = await login(accountConfig)
-  const fixture = await prepareFixture(account.token)
-  writeJson(join(OUT, 'fixture.json'), {
-    tag: TAG,
-    username: account.username,
-    taskBooks: {
-      a1: { id: fixture.books.a1.id, name: fixture.books.a1.name },
-      a2: { id: fixture.books.a2.id, name: fixture.books.a2.name },
-    },
-    expected: fixture.expected,
-  })
-
-  await runBrowser(fixture, account)
+  let browserEntry
   try {
-    await runExternalMcp(fixture, account.token)
-  } catch (error) {
-    runtime.externalMcp = 'FAILED'
-    caseRecord(
-      'mcp/external-execution',
-      'FAIL',
-      safePreview(error instanceof Error ? error.message : String(error), 1000),
+    browserEntry = await prepareBrowserEntry()
+    const accountConfig = requireAccountConfig()
+    const account = await login(accountConfig)
+    const fixture = await prepareFixture(account.token)
+    writeJson(join(OUT, 'fixture.json'), {
+      tag: TAG,
+      username: account.username,
+      taskBooks: {
+        a1: { id: fixture.books.a1.id, name: fixture.books.a1.name },
+        a2: { id: fixture.books.a2.id, name: fixture.books.a2.name },
+      },
+      expected: fixture.expected,
+    })
+
+    await runBrowser(fixture, account, browserEntry)
+    try {
+      await runExternalMcp(fixture, account.token)
+    } catch (error) {
+      runtime.externalMcp = 'FAILED'
+      caseRecord(
+        'mcp/external-execution',
+        'FAIL',
+        safePreview(error instanceof Error ? error.message : String(error), 1000),
+      )
+    }
+
+    const failures = cases.filter((item) => item.status === 'FAIL')
+    const blocked = cases.filter((item) => item.status === 'BLOCKED')
+    const notVerified = cases.filter((item) => item.status === 'NOT-VERIFIED')
+    const passed = cases.filter((item) => item.status === 'PASS')
+    const summary = buildSummary(runtime, {
+      finishedAt: new Date().toISOString(),
+      counts: {
+        pass: passed.length,
+        fail: failures.length,
+        blocked: blocked.length,
+        notVerified: notVerified.length,
+      },
+      result:
+        failures.length > 0
+          ? 'FAIL'
+          : blocked.length > 0
+            ? 'BLOCKED'
+            : notVerified.length > 0
+              ? 'NOT-VERIFIED'
+              : 'PASS',
+    })
+    writeJson(join(OUT, 'cases.json'), cases)
+    writeJson(join(OUT, 'summary.json'), summary)
+    writeFileSync(
+      join(OUT, 'requests.jsonl'),
+      `${requestLog.map((item) => JSON.stringify(sanitizeArtifactValue(item))).join('\n')}\n`,
+      'utf8',
     )
+    log('')
+    log(`RESULT ${summary.result} pass=${passed.length} fail=${failures.length} blocked=${blocked.length} notVerified=${notVerified.length}`)
+
+    if (failures.length > 0) process.exitCode = 1
+    else if (blocked.length > 0) process.exitCode = ALLOW_PARTIAL ? 0 : 3
+    else if (notVerified.length > 0) process.exitCode = ALLOW_PARTIAL ? 0 : 4
+  } finally {
+    if (browserEntry?.server) await browserEntry.server.close().catch(() => undefined)
   }
-
-  const failures = cases.filter((item) => item.status === 'FAIL')
-  const blocked = cases.filter((item) => item.status === 'BLOCKED')
-  const notVerified = cases.filter((item) => item.status === 'NOT-VERIFIED')
-  const passed = cases.filter((item) => item.status === 'PASS')
-  const summary = buildSummary(runtime, {
-    finishedAt: new Date().toISOString(),
-    counts: {
-      pass: passed.length,
-      fail: failures.length,
-      blocked: blocked.length,
-      notVerified: notVerified.length,
-    },
-    result:
-      failures.length > 0
-        ? 'FAIL'
-        : blocked.length > 0
-          ? 'BLOCKED'
-          : notVerified.length > 0
-            ? 'NOT-VERIFIED'
-            : 'PASS',
-  })
-  writeJson(join(OUT, 'cases.json'), cases)
-  writeJson(join(OUT, 'summary.json'), summary)
-  writeFileSync(
-    join(OUT, 'requests.jsonl'),
-    `${requestLog.map((item) => JSON.stringify(sanitizeArtifactValue(item))).join('\n')}\n`,
-    'utf8',
-  )
-  log('')
-  log(`RESULT ${summary.result} pass=${passed.length} fail=${failures.length} blocked=${blocked.length} notVerified=${notVerified.length}`)
-
-  if (failures.length > 0) process.exitCode = 1
-  else if (blocked.length > 0) process.exitCode = ALLOW_PARTIAL ? 0 : 3
-  else if (notVerified.length > 0) process.exitCode = ALLOW_PARTIAL ? 0 : 4
 }
 
 if (HELP) {
