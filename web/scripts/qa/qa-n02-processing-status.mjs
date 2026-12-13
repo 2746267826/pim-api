@@ -419,6 +419,28 @@ function assertUpstreamResponseAllowed(status, headers, label) {
   )
 }
 
+const BROWSER_FORWARD_EXCLUDED_HEADERS = new Set([
+  'host',
+  'content-length',
+  'connection',
+  'accept-encoding',
+  'origin',
+  'referer',
+  'cookie',
+  'sec-fetch-mode',
+  'sec-fetch-site',
+  'sec-fetch-dest',
+])
+
+function browserForwardHeaders(headers) {
+  const forwarded = {}
+  for (const [name, value] of Object.entries(headers ?? {})) {
+    if (BROWSER_FORWARD_EXCLUDED_HEADERS.has(name.toLowerCase())) continue
+    forwarded[name] = value
+  }
+  return forwarded
+}
+
 async function forwardBrowserApiRequest({
   request,
   target,
@@ -426,25 +448,13 @@ async function forwardBrowserApiRequest({
   sourceHeaders,
   body,
   beforeFetch,
+  preflight = false,
+  timeoutMilliseconds = 60_000,
 }) {
   const requestHeaders = sourceHeaders ?? await request.allHeaders()
-  const headers = {}
-  for (const [name, value] of Object.entries(requestHeaders)) {
-    const lower = name.toLowerCase()
-    if ([
-      'host',
-      'content-length',
-      'connection',
-      'accept-encoding',
-      'origin',
-      'referer',
-      'cookie',
-      'sec-fetch-mode',
-      'sec-fetch-site',
-      'sec-fetch-dest',
-    ].includes(lower)) continue
-    headers[name] = value
-  }
+  const headers = preflight
+    ? preflightForwardHeaders(requestHeaders)
+    : browserForwardHeaders(requestHeaders)
   const postData = body === undefined ? request.postDataBuffer() : body
   if (beforeFetch) {
     const pending = beforeFetch()
@@ -453,28 +463,40 @@ async function forwardBrowserApiRequest({
       '浏览器代理上游发送前检查必须是同步回调',
     )
   }
-  const response = await fetchWithTimeout(fetchImpl, target.href, {
-    method: request.method(),
-    headers,
-    body: postData && postData.length ? postData : undefined,
-    redirect: 'manual',
-  }, 60_000)
-  assertUpstreamResponseAllowed(response.status, response.headers, '浏览器代理')
-  const responseBody = Buffer.from(await response.arrayBuffer())
-  const responseHeaders = {}
-  for (const [name, value] of response.headers.entries()) {
-    const lower = name.toLowerCase()
-    if ([
-      'content-length',
-      'content-encoding',
-      'transfer-encoding',
-      'connection',
-      'set-cookie',
-      'location',
-    ].includes(lower)) continue
-    responseHeaders[name] = value
+  const deadline = createUpstreamDeadline(timeoutMilliseconds, '浏览器代理上游')
+  try {
+    const response = await deadline.race(fetchImpl(target.href, {
+      method: request.method(),
+      headers,
+      body: postData && postData.length ? postData : undefined,
+      redirect: 'manual',
+      signal: deadline.signal,
+    }))
+    assertUpstreamResponseAllowed(response.status, response.headers, '浏览器代理')
+    const responseBody = Buffer.from(await deadline.race(response.arrayBuffer()))
+    const responseHeaders = {}
+    for (const [name, value] of response.headers.entries()) {
+      const lower = name.toLowerCase()
+      if ([
+        'content-length',
+        'content-encoding',
+        'transfer-encoding',
+        'connection',
+        'set-cookie',
+        'location',
+      ].includes(lower)) continue
+      responseHeaders[name] = value
+    }
+    return {
+      status: response.status,
+      headers: responseHeaders,
+      body: responseBody,
+      dispose: () => deadline.dispose(),
+    }
+  } catch (error) {
+    deadline.dispose()
+    throw error
   }
-  return { status: response.status, headers: responseHeaders, body: responseBody }
 }
 
 function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
@@ -503,10 +525,10 @@ function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
       return
     }
     const isApi = pathKind.kind === 'api'
-    const preflightActive = () =>
-      state.preflightGuard && !state.preflightGuard.isWorkPhase()
+    const preflightAtEntry = Boolean(state.preflightGuard) &&
+      !state.preflightGuard.isWorkPhase()
     if (!isApi) {
-      if (!preflightActive()) return route.continue()
+      if (!preflightAtEntry) return route.continue()
       try {
         const decision = await state.preflightGuard.screen(route, request)
         if (decision.kind === 'asset') {
@@ -522,7 +544,7 @@ function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
     }
     try {
       let requestHeaders = null
-      if (preflightActive()) {
+      if (preflightAtEntry) {
         const decision = await state.preflightGuard.screen(route, request)
         if (decision.kind === 'api' || decision.kind === 'auth') {
           requestHeaders = decision.headers ?? null
@@ -580,17 +602,24 @@ function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
       if (startKind === 'canonical') {
         body = assertProcessingStartRequest({ postDataBuffer: () => body }, expectedStart)
       }
-      const response = await forwardBrowserApiRequest({
+      const forwarded = await forwardBrowserApiRequest({
         request,
         target,
         fetchImpl,
         sourceHeaders: requestHeaders,
         body,
+        preflight: preflightAtEntry,
+        timeoutMilliseconds: preflightAtEntry ? 15_000 : 60_000,
         beforeFetch: () =>
           transport.assertHealthy(`浏览器 ${request.method()} ${url.pathname} 上游发送前`),
       })
-      state.forwarded += 1
-      await route.fulfill(response)
+      const { dispose, ...response } = forwarded
+      try {
+        await route.fulfill(response)
+        state.forwarded += 1
+      } finally {
+        dispose?.()
+      }
     } catch (error) {
       state.blocked += 1
       state.failure = state.failure ?? error
@@ -709,6 +738,33 @@ async function fetchWithTimeout(fetchImpl, url, options = {}, timeoutMillisecond
     return await fetchImpl(url, { ...options, signal: controller.signal })
   } finally {
     clearTimeout(timer)
+  }
+}
+
+function createUpstreamDeadline(timeoutMilliseconds, label) {
+  const controller = new AbortController()
+  let timer = null
+  let timedOut = false
+  const deadline = new Promise((_, rejectDeadline) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+      rejectDeadline(new Error(
+        `${label}超过 ${timeoutMilliseconds}ms 未完成（含响应正文）`,
+      ))
+    }, timeoutMilliseconds)
+    timer.unref?.()
+  })
+  deadline.catch(() => undefined)
+  return {
+    signal: controller.signal,
+    race: (promise) => Promise.race([promise, deadline]),
+    timedOut: () => timedOut,
+    dispose: () => {
+      if (!timer) return
+      clearTimeout(timer)
+      timer = null
+    },
   }
 }
 
@@ -1051,13 +1107,37 @@ function headerEntriesToObject(headers) {
   return result
 }
 
-function createPreflightRouteGuard({ web, fetchImpl = fetch }) {
+function createPreflightRouteGuard({
+  web,
+  fetchImpl = fetch,
+  timeoutMilliseconds = 15_000,
+}) {
   const state = {
     phase: 'preflight',
     allowed: [],
     blocked: [],
     failure: null,
   }
+  const settledRoutes = new WeakSet()
+  const settleRoute = async (route, settle) => {
+    if (settledRoutes.has(route)) return false
+    settledRoutes.add(route)
+    await settle()
+    return true
+  }
+  const abortRoute = async (route) => settleRoute(route, async () => {
+    await route.abort('blockedbyclient').catch(() => undefined)
+  })
+  const fulfillRoute = async (route, response) => settleRoute(route, async () => {
+    try {
+      await route.fulfill(response)
+    } catch {
+      await route.abort('blockedbyclient').catch(() => undefined)
+    }
+  })
+  const continueRoute = async (route) => settleRoute(route, async () => {
+    await route.continue().catch(() => undefined)
+  })
   const reject = async (route, request, url, reason) => {
     state.blocked.push({
       reason,
@@ -1069,12 +1149,13 @@ function createPreflightRouteGuard({ web, fetchImpl = fetch }) {
       `预检路由拦截 ${reason}：${request.method()} ${url.pathname}`,
     )
     state.failure = state.failure ?? error
-    await route.abort('blockedbyclient').catch(() => undefined)
+    await abortRoute(route)
     throw error
   }
   const screen = async (route, requestArg) => {
     const request = requestArg ?? route.request()
-    if (state.phase === 'work') return { kind: 'work' }
+    const entryPhase = state.phase
+    if (entryPhase === 'work') return { kind: 'work' }
     let url
     try {
       url = new URL(request.url())
@@ -1087,7 +1168,12 @@ function createPreflightRouteGuard({ web, fetchImpl = fetch }) {
       return reject(route, request, url, pathKind.reason)
     }
     const method = request.method().toUpperCase()
-    if (state.phase !== 'login' && method !== 'GET' && method !== 'HEAD') {
+    const phase = entryPhase === 'preflight' || state.phase === 'preflight'
+      ? 'preflight'
+      : entryPhase === 'login' || state.phase === 'login'
+        ? 'login'
+        : 'work'
+    if (phase !== 'login' && method !== 'GET' && method !== 'HEAD') {
       return reject(route, request, url, 'write')
     }
     let headers
@@ -1096,7 +1182,7 @@ function createPreflightRouteGuard({ web, fetchImpl = fetch }) {
     } catch {
       return reject(route, request, url, 'headers-unreadable')
     }
-    if (state.phase === 'login') {
+    if (phase === 'login') {
       if (isPreflightAuthTransition(method, url.pathname)) {
         state.allowed.push({ kind: 'auth', method, path: url.pathname })
         return { kind: 'auth', headers }
@@ -1111,7 +1197,7 @@ function createPreflightRouteGuard({ web, fetchImpl = fetch }) {
       return reject(route, request, url, 'credential')
     }
     state.allowed.push({ kind: pathKind.kind, method, path: url.pathname })
-    return { kind: pathKind.kind, headers }
+    return { kind: pathKind.kind, headers: preflightForwardHeaders(headers) }
   }
   const recordForwardFailure = (request, url, reason, error) => {
     state.blocked.push({
@@ -1122,18 +1208,15 @@ function createPreflightRouteGuard({ web, fetchImpl = fetch }) {
     })
     state.failure = state.failure ?? error
   }
-  const abortRoute = async (route) => {
-    await route.abort('blockedbyclient').catch(() => undefined)
-  }
   const rejectForwardResponse = async (route, status) => {
-    await route.fulfill({
+    await fulfillRoute(route, {
       status: 502,
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         error: 'preflight upstream response rejected',
         upstreamStatus: status,
       }),
-    }).catch(() => abortRoute(route))
+    })
   }
   const forwardAsset = async (route, decision) => {
     const request = route.request()
@@ -1147,53 +1230,69 @@ function createPreflightRouteGuard({ web, fetchImpl = fetch }) {
       await abortRoute(route)
       return
     }
-    let response
+    const deadline = createUpstreamDeadline(timeoutMilliseconds, '预检上游')
     try {
-      response = await fetchWithTimeout(fetchImpl, url.href, {
-        method,
-        headers: preflightForwardHeaders(headers),
-        redirect: 'manual',
-      }, 15_000)
-    } catch (error) {
-      recordForwardFailure(request, url, 'upstream-fetch-failed', error)
-      await abortRoute(route)
-      return
+      let response
+      try {
+        response = await deadline.race(fetchImpl(url.href, {
+          method,
+          headers: preflightForwardHeaders(headers),
+          redirect: 'manual',
+          signal: deadline.signal,
+        }))
+      } catch (error) {
+        recordForwardFailure(
+          request,
+          url,
+          deadline.timedOut() ? 'upstream-timeout' : 'upstream-fetch-failed',
+          error,
+        )
+        await abortRoute(route)
+        return
+      }
+      let status
+      try {
+        status = response.status
+        assertUpstreamResponseAllowed(status, response.headers, '预检路由')
+      } catch (error) {
+        recordForwardFailure(request, url, 'upstream-response-rejected', error)
+        await rejectForwardResponse(route, status ?? null)
+        return
+      }
+      let body
+      try {
+        body = Buffer.from(await deadline.race(response.arrayBuffer()))
+      } catch (error) {
+        recordForwardFailure(
+          request,
+          url,
+          deadline.timedOut() ? 'upstream-body-timeout' : 'upstream-body-unreadable',
+          error,
+        )
+        await abortRoute(route)
+        return
+      }
+      const responseHeaders = {}
+      for (const [name, value] of Object.entries(headerEntriesToObject(response.headers))) {
+        if ([
+          'location',
+          'content-encoding',
+          'content-length',
+          'transfer-encoding',
+          'connection',
+          'set-cookie',
+        ].includes(name.toLowerCase())) continue
+        responseHeaders[name] = value
+      }
+      await fulfillRoute(route, { status, headers: responseHeaders, body })
+    } finally {
+      deadline.dispose()
     }
-    let status
-    try {
-      status = response.status
-      assertUpstreamResponseAllowed(status, response.headers, '预检路由')
-    } catch (error) {
-      recordForwardFailure(request, url, 'upstream-response-rejected', error)
-      await rejectForwardResponse(route, status ?? null)
-      return
-    }
-    let body
-    try {
-      body = Buffer.from(await response.arrayBuffer())
-    } catch (error) {
-      recordForwardFailure(request, url, 'upstream-body-unreadable', error)
-      await abortRoute(route)
-      return
-    }
-    const responseHeaders = {}
-    for (const [name, value] of Object.entries(headerEntriesToObject(response.headers))) {
-      if ([
-        'location',
-        'content-encoding',
-        'content-length',
-        'transfer-encoding',
-        'connection',
-        'set-cookie',
-      ].includes(name.toLowerCase())) continue
-      responseHeaders[name] = value
-    }
-    await route.fulfill({ status, headers: responseHeaders, body }).catch(() => abortRoute(route))
   }
   const handler = async (route) => {
     try {
       const decision = await screen(route)
-      if (decision.kind === 'work') return route.continue()
+      if (decision.kind === 'work') return continueRoute(route)
       return await forwardAsset(route, decision)
     } catch (error) {
       state.failure = state.failure ?? error
@@ -1232,7 +1331,11 @@ function createPreflightRouteGuard({ web, fetchImpl = fetch }) {
   }
 }
 
-async function probeWebVersionInBrowser({ webBase, fetchImpl = fetch }) {
+async function probeWebVersionInBrowser({
+  webBase,
+  fetchImpl = fetch,
+  preflightTimeoutMilliseconds = 15_000,
+}) {
   const { chromium } = loadPlaywright()
   let browser
   let context
@@ -1247,7 +1350,11 @@ async function probeWebVersionInBrowser({ webBase, fetchImpl = fetch }) {
       serviceWorkers: 'block',
       viewport: { width: 1_280, height: 960 },
     })
-    preflight = createPreflightRouteGuard({ web: webBase, fetchImpl })
+    preflight = createPreflightRouteGuard({
+      web: webBase,
+      fetchImpl,
+      timeoutMilliseconds: preflightTimeoutMilliseconds,
+    })
     await context.route('**/*', preflight.handler)
     routeInstalled = true
     const page = await context.newPage()
