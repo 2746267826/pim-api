@@ -687,16 +687,36 @@ def _effective_set(occupied, rows, chosen, conversions):
     return effective
 
 
-def _counted_set(occupied, rows, chosen, conversions):
-    """Effective set plus fresh chosen rows, for seat/number counting.
+def _executing_view(row):
+    """Seat-counting view of a winning bid: a chosen conversion executes
+    from launch even before begin_launch stamps its ticket, so drop the
+    transition receipts that would otherwise keep it looking stopped.
+    Protections (writes/resources/reads) are untouched."""
+    view = {**row}
+    view.pop("receipts", None)
+    for field in ("awaiting", "handoff"):
+        if isinstance(view.get(field), dict):
+            nested = {**view[field]}
+            nested.pop("receipts", None)
+            nested.pop("handoff_receipts", None)
+            view[field] = nested
+    return view
 
-    Conversion bids replace their incumbent (already handled by
-    _effective_set); fresh winners are new occupants and must count
-    toward caps and the target metric, otherwise the search would
-    admit sets past the station/repair/contract caps.
+
+def _counted_set(occupied, rows, chosen, conversions):
+    """Occupied rows with winning bids substituted by their executing
+    views and fresh winners appended, for cap/target counting.
+
+    Conversion incumbents are removed and replaced exactly once; fresh
+    winners are new occupants. Counting a conversion as executing (not
+    merely replacing its stopped form) is what makes a resumed seat
+    consume the lane/station cap in the same search that spends it.
     """
-    effective = _effective_set(occupied, rows, chosen, conversions)
-    return effective + [rows[idx] for idx in chosen if idx not in conversions]
+    conversion_ids = {id(conversions[idx]) for idx in chosen if idx in conversions}
+    counted = [other for other in occupied if id(other) not in conversion_ids]
+    for idx in chosen:
+        counted.append(_executing_view(rows[idx]) if idx in conversions else rows[idx])
+    return counted
 
 
 def _maximum_joint(rows, occupied, conversions=None):
