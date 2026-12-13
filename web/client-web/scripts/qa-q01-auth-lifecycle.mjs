@@ -188,6 +188,16 @@ function recordCaseFailure(name, label, fields = {}) {
   console.log(`  ❌ ${label}${safe ? ` ${safe}` : ''}`)
 }
 
+function renderCaseResults(results, names = CASES) {
+  const rows = []
+  for (const name of names) {
+    const result = results.get(name)
+    const ok = result && result.failed === 0 && result.passed > 0
+    rows.push(`CASE_RESULT ${name} ${ok ? 'PASS' : 'FAIL'}`)
+  }
+  return rows
+}
+
 function isLoopbackOrigin(value) {
   try {
     const url = new URL(value)
@@ -1039,13 +1049,71 @@ if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('-
     && r.outcome.exitCode === 2 && r.outcome.kind === kind
     && r.outcome.summary.includes(summaryPart)
     && r.caseResult === 'FAIL' && r.caseOk === false
+  // 主聚合负对照：实际走全局 caseResults/passed/failed 与 recordCaseFailure，
+  // 再经主流程共用的 renderCaseResults 生成末尾行。unknown 先登记一个通过
+  // 检查模拟“分类检查已过”，随后经 recordCaseFailure 补失败；committed 后
+  // 异常用同一路径。断言最终 CREATE 行、聚合计数、退出码与文案一致。
+  const savedCurrentCase = currentCase
+  const savedPassed = passed
+  const savedFailed = failed
+  const savedFailureRecorded = caseFailureRecorded
+  const savedCreateStarted = createLifecycleStarted
+  const savedCreateResult = caseResults.get(CASE_CREATE)
+    ? { ...caseResults.get(CASE_CREATE) } : null
+  const runMainAggregate = (phase) => {
+    // 模拟主流程已通过的四态检查：全局 passed 与 CASE 聚合各记 1。
+    caseResults.set(CASE_CREATE, { passed: 1, failed: 0 })
+    currentCase = CASE_CREATE
+    createLifecycleStarted = true
+    caseFailureRecorded = false
+    passed += 1
+    const failedBefore = failed
+    const caseFailedBefore = caseResults.get(CASE_CREATE).failed
+    recordCaseFailure(CASE_CREATE, '初始化生命周期进入 BLOCKED，CASE_CREATE 不得 PASS', {
+      preWriteBlocked: true,
+      writeCommitted: phase === 'committed',
+      writeUnknown: phase === 'unknown',
+    })
+    const result = caseResults.get(CASE_CREATE)
+    const rows = renderCaseResults(caseResults, [CASE_CREATE])
+    const outcome = summarizeOutcome({
+      currentCase: CASE_CREATE, writePhase: phase, postWriteVerified: false,
+    })
+    // 恢复本路临时全局增量前先记录断言需要的总体计数；自检结束后统一恢复。
+    passed -= 1
+    return {
+      result: { ...result }, rows, outcome,
+      failedIncreased: result.failed === caseFailedBefore + 1 && failed === failedBefore + 1,
+    }
+  }
+  const unknownAggregate = runMainAggregate('unknown', 1)
+  const committedAggregate = runMainAggregate('committed', 1)
+  const mainAggregateOk = unknownAggregate.failedIncreased
+    && committedAggregate.failedIncreased
+    && unknownAggregate.result.passed === 1 && unknownAggregate.result.failed === 1
+    && committedAggregate.result.passed === 1 && committedAggregate.result.failed === 1
+    && unknownAggregate.rows[0] === `CASE_RESULT ${CASE_CREATE} FAIL`
+    && committedAggregate.rows[0] === `CASE_RESULT ${CASE_CREATE} FAIL`
+    && unknownAggregate.outcome.kind === 'initialize-unknown'
+    && unknownAggregate.outcome.exitCode === 2
+    && unknownAggregate.outcome.summary.includes('写入结果未知')
+    && committedAggregate.outcome.kind === 'post-write-verify-failed'
+    && committedAggregate.outcome.exitCode === 2
+    && committedAggregate.outcome.summary.includes('已写入后核验失败')
+  currentCase = savedCurrentCase
+  passed = savedPassed
+  failed = savedFailed
+  caseFailureRecorded = savedFailureRecorded
+  createLifecycleStarted = savedCreateStarted
+  if (savedCreateResult === null) caseResults.delete(CASE_CREATE)
+  else caseResults.set(CASE_CREATE, savedCreateResult)
   if (!preClickOk || !flowOk(rejectedFlow, 'initialize-rejected', '初始化被明确拒绝')
     || !flowOk(unknownFlow, 'initialize-unknown', '写入结果未知')
     || unknownFlow.outcome.summary.includes('初始化未成功')
     || !unexpectedOk || !post201Ok || !post201VerifyFailureOk
     || !flowOk(navTimeoutFlow, 'post-write-verify-failed', '已写入后核验失败')
     || !flowOk(verifyThrowFlow, 'post-write-verify-failed', '已写入后核验失败')
-    || !lateFlowOk) {
+    || !lateFlowOk || !mainAggregateOk) {
     console.error('::error::初始化控制流对照失败')
     process.exit(1)
   }
@@ -1602,11 +1670,7 @@ try {
   await browser?.close().catch(() => {})
 }
 
-for (const name of CASES) {
-  const result = caseResults.get(name)
-  const ok = result && result.failed === 0 && result.passed > 0
-  console.log(`CASE_RESULT ${name} ${ok ? 'PASS' : 'FAIL'}`)
-}
+for (const row of renderCaseResults(caseResults)) console.log(row)
 if (blocked) {
   const finalOutcome = summarizeOutcome({
     currentCase, writePhase: flowState.writePhase, postWriteVerified: flowState.postWriteVerified,
