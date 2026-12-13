@@ -1169,8 +1169,11 @@ function createPreflightRouteGuard({
   const settleRoute = async (route, settle) => {
     if (settledRoutes.has(route)) return false
     settledRoutes.add(route)
-    pendingRoutes.delete(route)
-    await settle()
+    try {
+      await settle()
+    } finally {
+      pendingRoutes.delete(route)
+    }
     return true
   }
   const abortRoute = async (route) => settleRoute(route, async () => {
