@@ -4637,6 +4637,69 @@ async function runSyntheticPreflightSelfTest() {
     assert.equal(settlements, 1, '并发预检请求未恰好收尾一次')
   })
 
+  await test('important1c-delayed-route-settlement-blocks-credential-read', async () => {
+    const assetFetch = createFetchSpy([{
+      match: (url) => url === `${webBase.base}/api/version`,
+      respond: (url) => fakeBinaryResponse(url, fakeVersionIdentity()),
+    }], { recordHeaders: true })
+    const guard = createPreflightRouteGuard({ web: webBase, fetchImpl: assetFetch })
+    const fulfillStarted = createDeferred()
+    const fulfillGate = createDeferred()
+    const result = { aborts: 0, fulfills: 0, continued: 0 }
+    const route = {
+      request: () => fakeBrowserRequest(`${webBase.base}/api/version`, {
+        headers: { accept: 'application/json' },
+      }),
+      continue: async () => {
+        result.continued += 1
+      },
+      abort: async () => {
+        result.aborts += 1
+      },
+      fulfill: async () => {
+        result.fulfills += 1
+        fulfillStarted.resolve()
+        await fulfillGate.promise
+      },
+    }
+    const pending = guard.handler(route)
+    await fulfillStarted.promise
+    const pendingDuringSettlement = guard.state.pending
+    const credentials = createCredentialSpy()
+    let rejection = null
+    try {
+      await loadVerifiedInputs({
+        manifest: baseManifest,
+        env: baseEnv,
+        readCredentials: credentials.read,
+        fetchImpl: createFetchSpy([directVersionRoute]),
+        browserProbe: async () => fakeBrowserProbe({ preflight: guard }),
+        startModel: healthyModel,
+        probeHealthImpl: healthyProbe,
+      })
+    } catch (error) {
+      rejection = error
+    } finally {
+      fulfillGate.resolve()
+      await pending.catch(() => undefined)
+    }
+    assert.equal(
+      pendingDuringSettlement,
+      1,
+      '路由收尾未完成时预检请求已从待结算集合移除',
+    )
+    assert.ok(rejection, '路由收尾延迟期间仍继续前置并读取凭据')
+    assert.match(String(rejection), /未结算|pending|预检/)
+    assert.equal(credentials.state.calls, 0, '路由收尾延迟期间读取 seed 凭据')
+    assert.equal(assetFetch.calls.length, 1, '预检探针上游调用次数不符合预期')
+    assert.equal(guard.state.pending, 0, '路由收尾完成后待结算状态未解除')
+    assert.equal(
+      result.aborts + result.fulfills + result.continued,
+      1,
+      '延迟收尾的原 route 未恰好结束一次',
+    )
+  })
+
   await test('important3-login-phase-preserves-auth-headers', async () => {
     const api = resolveApiBase(baseManifest, baseEnv)
     const binding = createSeedBinding({ manifest: baseManifest, api, web: webBase })
