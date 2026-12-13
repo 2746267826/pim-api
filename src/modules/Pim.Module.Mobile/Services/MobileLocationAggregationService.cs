@@ -489,7 +489,7 @@ public sealed class MobileLocationAggregationService
         if (directionDifference > HighSpeedEvidenceDirectionToleranceDegrees)
             return false;
 
-        if (middle.BearingDegrees is { } bearing)
+        if (middle.BearingDegrees is { } bearingDecimal && Convert.ToDouble(bearingDecimal) is { } bearing)
         {
             var reportedDifference = Math.Abs(((secondDirection - bearing + 540) % 360) - 180);
             if (reportedDifference > HighSpeedEvidenceDirectionToleranceDegrees)
@@ -549,10 +549,16 @@ public sealed class MobileLocationAggregationService
 
         var speed = DistanceMeters(from, to) / seconds;
         var direction = BearingDegrees(from, to);
-        var fromBearing = from.BearingDegrees is { } fromValue
+        var fromBearingValue = from.BearingDegrees is { } fromDecimal
+            ? (double?)Convert.ToDouble(fromDecimal)
+            : null;
+        var fromBearing = fromBearingValue is { } fromValue
             ? Math.Abs(((direction - fromValue + 540) % 360) - 180)
             : 0;
-        var toBearing = to.BearingDegrees is { } toValue
+        var toBearingValue = to.BearingDegrees is { } toDecimal
+            ? (double?)Convert.ToDouble(toDecimal)
+            : null;
+        var toBearing = toBearingValue is { } toValue
             ? Math.Abs(((direction - toValue + 540) % 360) - 180)
             : 0;
         var consistent = speed <= SupportedGapMaxSpeedMetersPerSecond
