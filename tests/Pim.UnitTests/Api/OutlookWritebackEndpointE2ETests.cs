@@ -570,6 +570,8 @@ public sealed class OutlookWritebackEndpointE2ETests
         graph.Enqueue(HttpStatusCode.Created, GraphEventJson);
         graph.ObservationPhase = "create";
         var created = await CallMcpToolRawAsync(mcp, "create_event", createArguments);
+        var earlyMarkers = BuildSensitiveMarkers(mcpToken, "", "");
+        AssertNoSensitiveMarkersBeforeValueAssertions(created, earlyMarkers, "create-before-value-assertions");
         Assert.False(created.IsError);
         Assert.Equal(HttpStatusCode.OK, created.StatusCode);
         Assert.Equal(0, created.Payload.GetProperty("code").GetInt32());
@@ -610,6 +612,7 @@ public sealed class OutlookWritebackEndpointE2ETests
 
         graph.ObservationPhase = "replay";
         var replayed = await CallMcpToolRawAsync(mcp, "create_event", createArguments);
+        AssertNoSensitiveMarkersBeforeValueAssertions(replayed, earlyMarkers, "replay-before-value-assertions");
         Assert.False(replayed.IsError);
         Assert.Equal(HttpStatusCode.OK, replayed.StatusCode);
         Assert.Equal(0, replayed.Payload.GetProperty("code").GetInt32());
@@ -759,21 +762,8 @@ public sealed class OutlookWritebackEndpointE2ETests
             transportFailureOperationId,
             seed.BindingId);
 
-        var markers = new[]
-        {
-            new SensitiveMarker("graph-token", "e2e-access-token"),
-            new SensitiveMarker("mcp-token", mcpToken),
-            new SensitiveMarker("graph-http-body", graphFailureBodyMarker),
-            new SensitiveMarker("graph-transport-body", transportBodyMarker),
-            new SensitiveMarker("raw-graph-body", "RAW-GRAPH-BODY"),
-            new SensitiveMarker("odata-etag-field", "@odata.etag"),
-            new SensitiveMarker("change-key-field", "changeKey"),
-            new SensitiveMarker(
-                "provider-http-etag", "W/\"http-secret-etag\""),
-            new SensitiveMarker(
-                "provider-http-change-key", "http-secret-change-key"),
-            new SensitiveMarker("bearer-prefix", "Bearer "),
-        };
+        var markers = BuildSensitiveMarkers(
+            mcpToken, graphFailureBodyMarker, transportBodyMarker);
         AssertNoSensitiveMarkers("create", created, markers);
         AssertNoSensitiveMarkers("replay", replayed, markers);
         AssertNoSensitiveMarkers("conflict", conflict, markers);
@@ -2019,6 +2009,12 @@ public sealed class OutlookWritebackEndpointE2ETests
     private static void AssertSensitiveScannerSelfTest()
     {
         var valueMarker = $"SELFTEST-VALUE-{Guid.NewGuid():N}";
+        AssertNestedObjectScannerSelfTest(valueMarker);
+        AssertStringValueScannerSelfTest(valueMarker);
+    }
+
+    private static void AssertNestedObjectScannerSelfTest(string valueMarker)
+    {
         var nameMarker = $"SELFTEST-NAME-{Guid.NewGuid():N}";
         var escapedValue = EscapeAsJsonUnicode(valueMarker);
         var escapedName = EscapeAsJsonUnicode(nameMarker);
@@ -2042,69 +2038,103 @@ public sealed class OutlookWritebackEndpointE2ETests
         });
         var payloadRaw = JsonSerializer.Serialize(
             new { wrapper = nestedJson });
-        Assert.False(
-            jsonRpcRaw.Contains(valueMarker, StringComparison.Ordinal),
-            "selftest: raw JSON-RPC unexpectedly contained the value marker.");
-        Assert.False(
-            jsonRpcRaw.Contains(nameMarker, StringComparison.Ordinal),
-            "selftest: raw JSON-RPC unexpectedly contained the name marker.");
-        Assert.False(
-            jsonRpcRaw.Contains("@odata.etag", StringComparison.Ordinal),
-            "selftest: raw JSON-RPC unexpectedly contained the etag name.");
-        Assert.False(
-            payloadRaw.Contains(valueMarker, StringComparison.Ordinal),
-            "selftest: raw payload unexpectedly contained the value marker.");
-        Assert.False(
-            payloadRaw.Contains(nameMarker, StringComparison.Ordinal),
-            "selftest: raw payload unexpectedly contained the name marker.");
-        Assert.False(
-            payloadRaw.Contains("@odata.etag", StringComparison.Ordinal),
-            "selftest: raw payload unexpectedly contained the etag name.");
+        AssertEscapedFormAbsent(jsonRpcRaw, valueMarker, "selftest-object-json-rpc-value");
+        AssertEscapedFormAbsent(jsonRpcRaw, nameMarker, "selftest-object-json-rpc-name");
+        AssertEscapedFormAbsent(jsonRpcRaw, "@odata.etag", "selftest-object-json-rpc-etag-name");
+        AssertEscapedFormAbsent(payloadRaw, valueMarker, "selftest-object-payload-value");
+        AssertEscapedFormAbsent(payloadRaw, nameMarker, "selftest-object-payload-name");
+        AssertEscapedFormAbsent(payloadRaw, "@odata.etag", "selftest-object-payload-etag-name");
 
-        var response = new McpToolResponse(
-            HttpStatusCode.OK,
-            jsonRpcRaw,
-            new[] { ParseJsonElement(jsonRpcRaw) },
-            ParseJsonElement(payloadRaw),
-            false);
+        var response = NewSelfTestResponse(jsonRpcRaw, payloadRaw);
         var markers = new[]
         {
             new SensitiveMarker("selftest-value", valueMarker),
             new SensitiveMarker("selftest-name", nameMarker),
             new SensitiveMarker("odata-etag-field", "@odata.etag"),
         };
+        AssertSelfTestHits(
+            "selftest-object",
+            response,
+            markers,
+            new[] { "selftest-value", "selftest-name", "odata-etag-field" },
+            new[] { valueMarker, nameMarker, "@odata.etag", escapedValue, escapedName, escapedEtagName });
+    }
+
+    private static void AssertStringValueScannerSelfTest(string valueMarker)
+    {
+        var escapedValue = EscapeAsJsonUnicode(valueMarker);
+        var stringJson = JsonSerializer.Serialize(valueMarker);
+        var encodedJson = JsonSerializer.Serialize(stringJson);
+        var jsonRpcRaw = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 1,
+            result = new
+            {
+                content = new[]
+                {
+                    new { type = "text", text = encodedJson },
+                },
+                structuredContent = new { wrapper = encodedJson },
+            },
+        });
+        var payloadRaw = JsonSerializer.Serialize(
+            new { wrapper = encodedJson });
+        AssertEscapedFormAbsent(jsonRpcRaw, valueMarker, "selftest-string-json-rpc-value");
+        AssertEscapedFormAbsent(payloadRaw, valueMarker, "selftest-string-payload-value");
+        Assert.True(
+            jsonRpcRaw.Contains(escapedValue, StringComparison.Ordinal),
+            "selftest-string: encoded JSON did not contain the escaped marker form.");
+
+        var response = NewSelfTestResponse(jsonRpcRaw, payloadRaw);
+        var markers = new[]
+        {
+            new SensitiveMarker("selftest-value", valueMarker),
+        };
+        AssertSelfTestHits(
+            "selftest-string",
+            response,
+            markers,
+            new[] { "selftest-value" },
+            new[] { valueMarker, escapedValue });
+    }
+
+    private static McpToolResponse NewSelfTestResponse(
+        string jsonRpcRaw, string payloadRaw)
+        => new(
+            HttpStatusCode.OK,
+            jsonRpcRaw,
+            new[] { ParseJsonElement(jsonRpcRaw) },
+            ParseJsonElement(payloadRaw),
+            false);
+
+    private static void AssertEscapedFormAbsent(
+        string raw, string marker, string label)
+    {
+        Assert.False(
+            raw.Contains(marker, StringComparison.Ordinal),
+            $"{label}: raw self-test unexpectedly contained the literal marker.");
+    }
+
+    private static void AssertSelfTestHits(
+        string phase,
+        McpToolResponse response,
+        IReadOnlyList<SensitiveMarker> markers,
+        IReadOnlyList<string> expectedMarkerNames,
+        IReadOnlyList<string> forbiddenFragments)
+    {
         var hits = FindSensitiveMarkerHits(response, markers);
-        Assert.True(
-            hits.Any(hit => hit.Contains(
-                "selftest-value", StringComparison.Ordinal)),
-            "selftest: scanner did not detect the nested value marker.");
-        Assert.True(
-            hits.Any(hit => hit.Contains(
-                "selftest-name", StringComparison.Ordinal)),
-            "selftest: scanner did not detect the nested property-name marker.");
-        Assert.True(
-            hits.Any(hit => hit.Contains(
-                "odata-etag-field", StringComparison.Ordinal)),
-            "selftest: scanner did not detect the nested etag property name.");
-        var message = FormatSensitiveHitMessage("selftest", hits);
-        Assert.False(
-            message.Contains(valueMarker, StringComparison.Ordinal),
-            "selftest: diagnostic leaked the nested value marker.");
-        Assert.False(
-            message.Contains(nameMarker, StringComparison.Ordinal),
-            "selftest: diagnostic leaked the nested property-name marker.");
-        Assert.False(
-            message.Contains("@odata.etag", StringComparison.Ordinal),
-            "selftest: diagnostic leaked the nested etag property name.");
-        Assert.False(
-            message.Contains(escapedValue, StringComparison.Ordinal),
-            "selftest: diagnostic leaked the escaped value marker.");
-        Assert.False(
-            message.Contains(escapedName, StringComparison.Ordinal),
-            "selftest: diagnostic leaked the escaped property-name marker.");
-        Assert.False(
-            message.Contains(escapedEtagName, StringComparison.Ordinal),
-            "selftest: diagnostic leaked the escaped etag property name.");
+        foreach (var expected in expectedMarkerNames)
+        {
+            Assert.Contains(expected, FormatSensitiveHitMessage(phase, hits));
+        }
+        var message = FormatSensitiveHitMessage(phase, hits);
+        foreach (var fragment in forbiddenFragments)
+        {
+            Assert.False(
+                message.Contains(fragment, StringComparison.Ordinal),
+                $"{phase}: diagnostic leaked a classified fragment.");
+        }
     }
 
     private static string EscapeAsJsonUnicode(string value)
@@ -2119,10 +2149,11 @@ public sealed class OutlookWritebackEndpointE2ETests
         var hits = new List<string>();
         foreach (var marker in markers)
         {
-            if (response.RawBody.Contains(
-                    marker.Value, StringComparison.Ordinal))
+            if (ContainsMarkerForm(response.RawBody, marker.Value)
+                || ContainsMarkerForm(response.RawBody,
+                    JsonSerializer.Serialize(marker.Value)))
             {
-                hits.Add($"{marker.Name} at $raw");
+                hits.Add(FormatSensitiveHit(marker.Name, "$raw"));
             }
             for (var index = 0;
                  index < response.JsonRpcBodies.Count;
@@ -2147,6 +2178,40 @@ public sealed class OutlookWritebackEndpointE2ETests
             .ToList();
     }
 
+    private static bool ContainsMarkerForm(
+        string haystack, string marker)
+        => haystack.Contains(marker, StringComparison.Ordinal);
+
+    private static IReadOnlyList<string> BuildSensitiveMarkers(
+        string mcpToken,
+        string graphFailureBodyMarker,
+        string transportBodyMarker)
+        => new[]
+        {
+            new SensitiveMarker("graph-token", "e2e-access-token"),
+            new SensitiveMarker("mcp-token", mcpToken),
+            new SensitiveMarker("graph-http-body", graphFailureBodyMarker),
+            new SensitiveMarker("graph-transport-body", transportBodyMarker),
+            new SensitiveMarker("raw-graph-body", "RAW-GRAPH-BODY"),
+            new SensitiveMarker("odata-etag-field", "@odata.etag"),
+            new SensitiveMarker("change-key-field", "changeKey"),
+            new SensitiveMarker(
+                "success-change-key", "change-1"),
+            new SensitiveMarker(
+                "provider-http-etag", "W/\"http-secret-etag\""),
+            new SensitiveMarker(
+                "provider-http-change-key", "http-secret-change-key"),
+            new SensitiveMarker("bearer-prefix", "Bearer "),
+        };
+
+    private static void AssertNoSensitiveMarkersBeforeValueAssertions(
+        McpToolResponse response,
+        IReadOnlyList<SensitiveMarker> markers,
+        string phase)
+    {
+        AssertNoSensitiveMarkers(phase, response, markers);
+    }
+
     private static void AssertNoSensitiveMarkers(
         string phase,
         McpToolResponse response,
@@ -2166,7 +2231,10 @@ public sealed class OutlookWritebackEndpointE2ETests
 
     private static string FormatSensitiveHitMessage(
         string phase, IReadOnlyList<string> hits)
-        => $"{phase}: sensitive marker hit at {string.Join(", ", hits)}";
+        => $"{phase}: classified sensitive hits [{string.Join(", ", hits)}].";
+
+    private static string FormatSensitiveHit(string markerName, string path)
+        => $"{markerName}@{path}";
 
     private static void ScanJsonForMarker(
         JsonElement element,
@@ -2186,9 +2254,9 @@ public sealed class OutlookWritebackEndpointE2ETests
                     if (property.Name.Contains(
                             marker.Value, StringComparison.Ordinal))
                     {
-                        hits.Add(
-                            $"{marker.Name} at "
-                            + $"{path}.object[{memberIndex}].name");
+                        hits.Add(FormatSensitiveHit(
+                            marker.Name,
+                            $"{path}.object[{memberIndex}].name"));
                     }
                     ScanJsonForMarker(
                         property.Value,
@@ -2216,9 +2284,12 @@ public sealed class OutlookWritebackEndpointE2ETests
                 var value = element.GetString();
                 if (value is null)
                     return;
-                if (value.Contains(marker.Value, StringComparison.Ordinal))
+                if (ContainsMarkerForm(value, marker.Value)
+                    || ContainsMarkerForm(value,
+                        JsonSerializer.Serialize(marker.Value)))
                 {
-                    hits.Add($"{marker.Name} at {path}.string");
+                    hits.Add(FormatSensitiveHit(
+                        marker.Name, $"{path}.string"));
                 }
                 if (TryParseJsonString(value, out var nested))
                 {
@@ -2229,7 +2300,49 @@ public sealed class OutlookWritebackEndpointE2ETests
                         hits,
                         depth + 1);
                 }
+                if (TryParseJsonStringValue(value, out var decodedValue))
+                {
+                    ScanJsonStringValue(
+                        decodedValue,
+                        $"{path}.string-json-value",
+                        marker,
+                        hits,
+                        depth + 1);
+                }
                 break;
+        }
+    }
+
+    private static void ScanJsonStringValue(
+        string value,
+        string path,
+        SensitiveMarker marker,
+        ICollection<string> hits,
+        int depth)
+    {
+        if (depth > 64)
+            return;
+        if (value.Contains(marker.Value, StringComparison.Ordinal))
+        {
+            hits.Add(FormatSensitiveHit(marker.Name, $"{path}.string"));
+        }
+        if (TryParseJsonString(value, out var nested))
+        {
+            ScanJsonForMarker(
+                nested,
+                $"{path}.object",
+                marker,
+                hits,
+                depth + 1);
+        }
+        if (TryParseJsonStringValue(value, out var decodedValue))
+        {
+            ScanJsonStringValue(
+                decodedValue,
+                $"{path}.string-json-value",
+                marker,
+                hits,
+                depth + 1);
         }
     }
 
@@ -2247,6 +2360,31 @@ public sealed class OutlookWritebackEndpointE2ETests
         {
             using var document = JsonDocument.Parse(trimmed);
             parsed = document.RootElement.Clone();
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryParseJsonStringValue(
+        string value, out string decodedValue)
+    {
+        decodedValue = string.Empty;
+        var trimmed = value.Trim();
+        if (trimmed.Length < 2 || trimmed[0] != '"')
+        {
+            return false;
+        }
+        try
+        {
+            using var document = JsonDocument.Parse(trimmed);
+            if (document.RootElement.ValueKind != JsonValueKind.String)
+            {
+                return false;
+            }
+            decodedValue = document.RootElement.GetString() ?? string.Empty;
             return true;
         }
         catch (JsonException)
