@@ -543,6 +543,216 @@ public sealed class OutlookWritebackEndpointE2ETests
     }
 
     [SkippableFact]
+    public async Task McpCreateEvent_OutlookRouteReplayAndPayloadConflict_RunThroughRealHost()
+    {
+        var graph = new GraphQueueHandler();
+        var (temp, factory) = await NewIsolatedHostAsync(graph);
+        await using var _ = temp;
+        using var factoryScope = factory;
+        var seed = await SeedAsync(temp);
+        var rest = Authed(factory, seed.UserId);
+        var mcpToken = await CreateMcpWriteClientAsync(rest);
+        var mcp = factory.CreateClient();
+        mcp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+            "Bearer", mcpToken);
+
+        var operationId = Guid.NewGuid();
+        var createArguments = new
+        {
+            calendarId = seed.CalendarId,
+            title = "Created Subject",
+            dtStart = "2026-11-30T09:00:00Z",
+            dtEnd = "2026-11-30T10:00:00Z",
+            clientOperationId = operationId,
+        };
+
+        graph.Enqueue(HttpStatusCode.Created, GraphEventJson);
+        var queueField = typeof(GraphQueueHandler).GetField(
+            "_queue",
+            System.Reflection.BindingFlags.Instance
+            | System.Reflection.BindingFlags.NonPublic)!;
+        var queue = (Queue<Func<HttpRequestMessage, HttpResponseMessage>>)
+            queueField.GetValue(graph)!;
+        Func<HttpRequestMessage, HttpResponseMessage> queuedCreate;
+        lock (queue)
+            queuedCreate = queue.Dequeue();
+        string? graphRequestBody = null;
+        string? graphAuthorization = null;
+        lock (queue)
+        {
+            queue.Enqueue(request =>
+            {
+                graphAuthorization = request.Headers.Authorization?.ToString();
+                graphRequestBody = request.Content?.ReadAsStringAsync()
+                    .GetAwaiter().GetResult();
+                return queuedCreate(request);
+            });
+        }
+
+        var created = await CallMcpToolAsync(mcp, "create_event", createArguments);
+        Assert.False(created.IsError);
+        Assert.Equal(0, created.Payload.GetProperty("code").GetInt32());
+        var createdData = created.Payload.GetProperty("data");
+        var eventId = createdData.GetProperty("id").GetGuid();
+        Assert.NotEqual(Guid.Empty, eventId);
+        Assert.Equal(seed.CalendarId, createdData.GetProperty("calendarId").GetGuid());
+        Assert.Equal("Created Subject", createdData.GetProperty("title").GetString());
+        Assert.Equal("graph-event-1",
+            createdData.GetProperty("outlookEventId").GetString());
+        Assert.Equal("W/\"etag-1\"",
+            createdData.GetProperty("outlookEtag").GetString());
+        Assert.Equal(operationId,
+            createdData.GetProperty("clientOperationId").GetGuid());
+        Assert.True(createdData.GetProperty("undoAvailable").GetBoolean());
+        Assert.False(createdData.GetProperty("requiresConfirmation").GetBoolean());
+        Assert.False(createdData.GetProperty("replayed").GetBoolean());
+
+        var graphCreate = Assert.Single(graph.CoreRequests);
+        Assert.Equal("POST", graphCreate.Method);
+        Assert.Equal(
+            "https://graph.microsoft.com/v1.0/me/calendars/graph-cal-1/events",
+            graphCreate.Uri);
+        Assert.Equal("Bearer e2e-access-token", graphAuthorization);
+        Assert.False(string.IsNullOrWhiteSpace(graphRequestBody));
+        using (var graphPayload = JsonDocument.Parse(graphRequestBody!))
+        {
+            var root = graphPayload.RootElement;
+            Assert.Equal("Created Subject", root.GetProperty("subject").GetString());
+            Assert.Equal(operationId.ToString("D"),
+                root.GetProperty("transactionId").GetString());
+            Assert.Equal("UTC",
+                root.GetProperty("start").GetProperty("timeZone").GetString());
+            Assert.Equal("UTC",
+                root.GetProperty("end").GetProperty("timeZone").GetString());
+            Assert.Equal(
+                DateTime.Parse(
+                    "2026-11-30T09:00:00.0000000Z",
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal),
+                DateTime.Parse(
+                    root.GetProperty("start").GetProperty("dateTime").GetString()!,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal));
+            Assert.Equal(
+                DateTime.Parse(
+                    "2026-11-30T10:00:00.0000000Z",
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal),
+                DateTime.Parse(
+                    root.GetProperty("end").GetProperty("dateTime").GetString()!,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal));
+        }
+
+        temp.Db.ChangeTracker.Clear();
+        var persisted = await temp.Db.Set<EventEntity>().AsNoTracking()
+            .SingleAsync(e => e.CalendarId == seed.CalendarId);
+        Assert.Equal(eventId, persisted.Id);
+        Assert.Equal(seed.BindingId, persisted.OutlookCalendarBindingId);
+        Assert.Equal("graph-event-1", persisted.OutlookEventId);
+        Assert.Equal("W/\"etag-1\"", persisted.OutlookEtag);
+        Assert.Equal("Created Subject", persisted.Title);
+        Assert.Equal(new DateTimeOffset(2026, 11, 30, 9, 0, 0, TimeSpan.Zero),
+            persisted.DtStart.ToUniversalTime());
+        Assert.Equal(new DateTimeOffset(2026, 11, 30, 10, 0, 0, TimeSpan.Zero),
+            persisted.DtEnd.ToUniversalTime());
+        Assert.Equal(1, await temp.Db.Set<EventEntity>()
+            .CountAsync(e => e.CalendarId == seed.CalendarId));
+        var persistedOperation = await temp.Db.Set<OutlookWritebackOperationEntity>()
+            .AsNoTracking()
+            .SingleAsync(o => o.ClientOperationId == operationId);
+        Assert.Equal("completed", persistedOperation.State);
+        Assert.Equal(eventId, persistedOperation.ResultEventId);
+
+        var replayed = await CallMcpToolAsync(mcp, "create_event", createArguments);
+        Assert.False(replayed.IsError);
+        Assert.Equal(0, replayed.Payload.GetProperty("code").GetInt32());
+        var replayData = replayed.Payload.GetProperty("data");
+        Assert.Equal(eventId, replayData.GetProperty("id").GetGuid());
+        Assert.Equal("graph-event-1",
+            replayData.GetProperty("outlookEventId").GetString());
+        Assert.Equal("W/\"etag-1\"",
+            replayData.GetProperty("outlookEtag").GetString());
+        Assert.Equal(operationId,
+            replayData.GetProperty("clientOperationId").GetGuid());
+        Assert.True(replayData.GetProperty("undoAvailable").GetBoolean());
+        Assert.True(replayData.GetProperty("replayed").GetBoolean());
+        Assert.Single(graph.CoreRequests);
+        Assert.Equal(1, await temp.Db.Set<EventEntity>()
+            .CountAsync(e => e.CalendarId == seed.CalendarId));
+
+        var conflict = await CallMcpToolAsync(mcp, "create_event", new
+        {
+            calendarId = seed.CalendarId,
+            title = "Conflicting Subject",
+            dtStart = "2026-11-30T11:00:00Z",
+            dtEnd = "2026-11-30T12:00:00Z",
+            clientOperationId = operationId,
+        });
+        Assert.True(conflict.IsError);
+        Assert.Equal(409, conflict.Payload.GetProperty("code").GetInt32());
+        Assert.Equal("conflict", conflict.Payload.GetProperty("status").GetString());
+        Assert.Equal("IDEMPOTENCY_CONFLICT",
+            conflict.Payload.GetProperty("errorCode").GetString());
+        Assert.True(conflict.Payload.GetProperty("noChangesApplied").GetBoolean());
+        Assert.Equal(operationId,
+            conflict.Payload.GetProperty("clientOperationId").GetGuid());
+        Assert.Single(graph.CoreRequests);
+
+        temp.Db.ChangeTracker.Clear();
+        var afterConflict = await temp.Db.Set<EventEntity>().AsNoTracking()
+            .SingleAsync(e => e.Id == eventId);
+        Assert.Equal(seed.CalendarId, afterConflict.CalendarId);
+        Assert.Equal("Created Subject", afterConflict.Title);
+        Assert.Equal("Created description", afterConflict.Description);
+        Assert.Equal("Room A", afterConflict.Location);
+        Assert.Equal(new DateTimeOffset(2026, 11, 30, 9, 0, 0, TimeSpan.Zero),
+            afterConflict.DtStart.ToUniversalTime());
+        Assert.Equal(new DateTimeOffset(2026, 11, 30, 10, 0, 0, TimeSpan.Zero),
+            afterConflict.DtEnd.ToUniversalTime());
+        Assert.Equal("W/\"etag-1\"", afterConflict.OutlookEtag);
+        Assert.Equal("graph-event-1", afterConflict.OutlookEventId);
+        Assert.Equal(1, await temp.Db.Set<EventEntity>()
+            .CountAsync(e => e.CalendarId == seed.CalendarId));
+
+        graph.EnqueueException(new HttpRequestException(
+            "Bearer e2e-access-token RAW-GRAPH-BODY"));
+        var providerFailure = await CallMcpToolAsync(mcp, "create_event", new
+        {
+            calendarId = seed.CalendarId,
+            title = "Provider failure",
+            dtStart = "2026-11-30T09:00:00Z",
+            dtEnd = "2026-11-30T10:00:00Z",
+            clientOperationId = Guid.NewGuid(),
+        });
+        Assert.True(providerFailure.IsError);
+        Assert.Equal(502, providerFailure.Payload.GetProperty("code").GetInt32());
+        Assert.Equal("PROVIDER_UNAVAILABLE",
+            providerFailure.Payload.GetProperty("errorCode").GetString());
+        Assert.Equal(2, graph.CoreRequests.Count);
+        Assert.Equal(1, await temp.Db.Set<EventEntity>()
+            .CountAsync(e => e.CalendarId == seed.CalendarId));
+
+        foreach (var payload in new[]
+                 {
+                     created.Payload, replayed.Payload,
+                     conflict.Payload, providerFailure.Payload
+                 })
+        {
+            var text = payload.GetRawText();
+            Assert.DoesNotContain("e2e-access-token", text);
+            Assert.DoesNotContain(mcpToken, text);
+            Assert.DoesNotContain("RAW-GRAPH-BODY", text);
+            Assert.DoesNotContain("@odata.etag", text);
+            Assert.DoesNotContain("changeKey", text);
+            Assert.DoesNotContain("Bearer ", text);
+        }
+
+        _output.WriteLine(
+            "MCP create_event ran through the real /mcp, JWT and PostgreSQL pipeline: one Graph POST targeted graph-cal-1 with the requested subject/start/end and transactionId; the receipt exposed the local event id, outlookEtag and undoAvailable; the identical replay returned replayed=true without a second Graph write; a changed payload with the same clientOperationId returned 409 IDEMPOTENCY_CONFLICT/noChangesApplied=true with the persisted event, ETag and row count unchanged; responses exposed neither Graph credentials nor raw provider bodies.");
+    }
+
+    [SkippableFact]
     public async Task OriginalEventIdMismatch_RejectsUpdateAndDeleteWithoutGraphOrLocalChange()
     {
         var graph = new GraphQueueHandler();
