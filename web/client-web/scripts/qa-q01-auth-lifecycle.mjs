@@ -413,7 +413,12 @@ function writeOutcomeClass(input) {
  */
 function summarizeOutcome(state) {
   const stepName = STEPS.has(state.currentCase) ? state.currentCase : 'start'
-  if (state.writePhase === 'committed' && !state.postWriteVerified) {
+  // 201 后任何未走完的阶段都归写后核验失败：postWriteVerified 只在全流程
+  // 无异常走完后置 true；若流程中途抛错进到这里，verified 尚未置位。
+  // lateAfterVerified 专记写后交叉核已过、后续迟到抛错仍须归写后失败，
+  // 不得落到 browser-exception 退出 1 而丢弃已写入分类。
+  if (state.writePhase === 'committed'
+    && (!state.postWriteVerified || state.lateAfterVerified)) {
     return {
       kind: 'post-write-verify-failed', exitCode: 2, stepName,
       summary: '已写入后核验失败（管理员已创建，后置核验未通过）',
@@ -821,6 +826,16 @@ if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('-
     observeInitialize: async () => ({ status: 201 }),
     verifyAfterWrite: async () => { throw new Error('probe failed') },
   })
+  // 写后交叉核已过、后续阶段迟到抛错：仍归写后失败退出 2。
+  // 直接驱动 summarizeOutcome 的迟到分支（主流程 catch 同一路径），
+  // 断言它不得落到 browser-exception 退出 1 而丢失已写入分类。
+  const lateAfterCommitted = summarizeOutcome({
+    currentCase: CASE_CREATE, writePhase: 'committed',
+    postWriteVerified: true, lateAfterVerified: true,
+  })
+  const lateFlowOk = lateAfterCommitted.exitCode === 2
+    && lateAfterCommitted.kind === 'post-write-verify-failed'
+    && lateAfterCommitted.summary.includes('已写入后核验失败')
   const flowOk = (r, kind, summaryPart) => r.initializePostCount === 1
     && r.outcome.exitCode === 2 && r.outcome.kind === kind
     && r.outcome.summary.includes(summaryPart)
@@ -828,7 +843,8 @@ if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('-
     || !flowOk(unknownFlow, 'initialize-unknown', '写入结果未知')
     || unknownFlow.outcome.summary.includes('初始化未成功')
     || !flowOk(navTimeoutFlow, 'post-write-verify-failed', '已写入后核验失败')
-    || !flowOk(verifyThrowFlow, 'post-write-verify-failed', '已写入后核验失败')) {
+    || !flowOk(verifyThrowFlow, 'post-write-verify-failed', '已写入后核验失败')
+    || !lateFlowOk) {
     console.error('::error::初始化控制流对照失败')
     process.exit(1)
   }
@@ -1006,7 +1022,6 @@ try {
       throw new Error('post-write-verify-failed')
     }
   }
-  flowState.postWriteVerified = true
   await login(adminPage, ADMIN_USER, ADMIN_PASSWORD)
   await adminPage.waitForURL('**/today', { timeout: 20_000 })
   await adminPage.goto(`${BASE}/settings/users`, { waitUntil: 'domcontentloaded' })
@@ -1295,6 +1310,9 @@ try {
   check('成员页面无未捕获异常', memberPageErrors === 0, {
     errorCount: memberPageErrors, consoleErrorCount: memberConsoleErrors,
   })
+  // 全流程无异常走到末尾才认定写后核验完成：此前只确认了初始化与写后
+  // 交叉核，后续任一阶段抛错都仍归 post-write-verify-failed、退出 2。
+  flowState.postWriteVerified = true
 } catch (error) {
   // 第五轮 Important 3：201 已确认后（writePhase === 'committed'），导航、
   // 挂载、核验接口等任何抛错都统一升级为 post-write-verify-failed，退出 2
@@ -1310,8 +1328,13 @@ try {
     // 已识别的栈/初始化分类按 BLOCKED 语义结束（退出码 2）。文案与退出码由
     // summarizeOutcome 从同一 flowState 合成，与自检驱动路径共用同一函数。
     blocked = true
+    // committed 后任何异常都必须是写后失败；verified 只在全流程末尾置 true，
+    // 抛错时它仍为 false。若此处为 true 只可能是非 committed 异常被误升，
+    // 仍统一走写后条目，避免落到 browser-exception 退出 1。
+    const lateAfterVerified = alreadyCommitted && flowState.postWriteVerified
     const outcomeNow = summarizeOutcome({
       currentCase, writePhase: flowState.writePhase, postWriteVerified: flowState.postWriteVerified,
+      lateAfterVerified,
     })
     const phaseWord = outcomeNow.kind
     console.log(`  ❌ 隔离栈/初始化分类停写 phase=${phaseWord}`)
@@ -1336,6 +1359,7 @@ for (const name of CASES) {
 if (blocked) {
   const finalOutcome = summarizeOutcome({
     currentCase, writePhase: flowState.writePhase, postWriteVerified: flowState.postWriteVerified,
+    lateAfterVerified: flowState.writePhase === 'committed' && flowState.postWriteVerified,
   })
   console.log(`\n结果：BLOCKED ${finalOutcome.summary}`)
   process.exit(finalOutcome.exitCode)
