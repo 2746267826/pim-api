@@ -18,12 +18,15 @@
  *   - PIM_QA_PASSWORD / PIM_QA_MEMBER_PASSWORD 为本轮合成密码（600 文件或进程内存）；
  *   - PIM_QA_DB_LABEL 为一次性数据库名（禁止含 prod），仅作隔离标识回显；
  *   - PIM_QA_HEAD 为本轮构建的完整 40 位 git SHA（必填），用于核 web-version.json；
- *   - PIM_QA_INSTANCE_BINDING 为同次受控启动的实例绑定（必填）：启动方现场
- *     生成的随机绑定值，同开发送经 `x-pim-qa-instance` 头核直连与代理两路
- *     响应头回显一致才认定同一实例；不回显的同版不同实例在此停写（BLOCKED）。
- *   - PIM_QA_EXPECTED_DB_NAME 为启动回执中的实际一次性数据库名（必填），
- *     与上通信道在建号前以只读探针核 `current_database()` 一致，不以标签冒充。
  *   - PIM_QA_EXPECTED_API_VERSION 为同次隔离启动回执里的 API 版本串（必填）。
+ * 同实例证明只用现有真实 API 表面（无虚构路由/回显头，裁决第 1 项）：
+ * 脚本先只读核直连与代理两路的版本/webSha 与空库状态（needsSetup 两路一致），
+ * 再经 preview 真实初始化页用一次性 bootstrap token 建首个管理员，并以
+ * `POST /api/setup/initialize` 消费回执 `201` 为绑定证据——令牌只存在于
+ * 启动实例所写的一次性库，消费成功即证明预览代理与直连同实例同库；
+ * 随后以新管理员经两路重复登录取得同一用户 ID、且 proxy 路 `needsSetup`
+ * 已关闭作交叉核。同版异实例在建号前因状态/版本/工件不一致按 BLOCKED
+ * （退出码 2）停写，绝不以版本相等冒充同实例。
  * 环境变量：
  *   PIM_QA_BASE            Web preview origin（默认 http://127.0.0.1:4173）
  *   PIM_QA_API_BASE        API origin（默认 PIM_API_TARGET 或 http://127.0.0.1:5999）
@@ -31,8 +34,6 @@
  *   PIM_QA_PASSWORD        合成管理员密码（绝不打印）
  *   PIM_QA_MEMBER_PASSWORD 合成普通用户密码（缺省回落 PIM_QA_PASSWORD）
  *   PIM_QA_HEAD            本轮完整 git SHA（必填，40 位十六进制）
- *   PIM_QA_INSTANCE_BINDING 同次受控启动的实例绑定随机值（必填，绝不打印）
- *   PIM_QA_EXPECTED_DB_NAME 启动回执中的实际一次性数据库名（必填）
  *   PIM_QA_EXPECTED_API_VERSION 启动回执中的 API 版本串（必填）
  *   PIM_QA_ADMIN_USERNAME  默认 qa-q01-lifecycle-admin
  *   PIM_QA_MEMBER_USERNAME 默认 qa-q01-lifecycle-member
@@ -58,8 +59,6 @@ const MEMBER_PASSWORD = process.env.PIM_QA_MEMBER_PASSWORD ?? ADMIN_PASSWORD
 const DB_LABEL = process.env.PIM_QA_DB_LABEL ?? ''
 const EXPECTED_HEAD = process.env.PIM_QA_HEAD ?? ''
 const EXPECTED_API_VERSION = process.env.PIM_QA_EXPECTED_API_VERSION ?? ''
-const INSTANCE_BINDING = process.env.PIM_QA_INSTANCE_BINDING ?? ''
-const EXPECTED_DB_NAME = process.env.PIM_QA_EXPECTED_DB_NAME ?? ''
 const MEMBER_EMAIL = `${MEMBER_USER}@example.invalid`
 let blocked = false
 
@@ -92,7 +91,8 @@ const BOOL_FIELDS = new Set([
   'sameInstance', 'directVersionMatch', 'proxyVersionMatch', 'headValid',
   'preTokensPresent', 'bothTokensCleared', 'oldContentGone', 'boundToRefresh',
   'tokenReadOk',
-  'instanceEchoMatch', 'dbProbeMatch', 'dbLabelEchoMatch',
+  'instanceEchoMatch', 'dbProbeMatch', 'dbLabelEchoMatch', 'receiptBound',
+  'crossRouteLoginMatch', 'needsSetupClosed',
   'tokenReadFailed', 'lateExcluded', 'landedMounted',
 ])
 const INT_FIELDS = {
@@ -193,6 +193,7 @@ const VERIFIED_ORIGIN = (() => {
  */
 function attachMeRecorder(page, store) {
   let seq = 0
+  const byRequest = new WeakMap()
   page.on('request', (req) => {
     try {
       if (req.method() !== 'GET') return
@@ -208,36 +209,24 @@ function attachMeRecorder(page, store) {
         id: null,
         settled: false,
       }
+      byRequest.set(req, entry)
       store.push(entry)
-      // 同步挂上 finish 监听，响应返回时回填同一对象（身份不随解析延迟变化）。
-      req.on?.('response', (response) => {
-        void (async () => {
-          entry.status = response.status()
-          try {
-            const body = await response.json()
-            if (typeof body?.data?.role === 'string') entry.role = body.data.role
-            if (typeof body?.data?.id === 'string') entry.id = body.data.id
-          } catch { /* 401 空正文等：只保留状态码 */ }
-          entry.settled = true
-        })().catch(() => { entry.settled = true })
-      })
     } catch { /* 忽略非本页请求 */ }
   })
-  // 兜底：request 事件未挂 response 子事件的版本下，用 response 事件按请求对象回填。
   page.on('response', (response) => {
-    try {
-      const req = response.request()
-      const entry = store.find((e) => e.reqSeq !== undefined && e.settled === false && e.status === null)
-      if (!entry) return
-      // 仅当该条目尚未被子事件处理且请求 URL 一致时回填，避免错配。
-      if (req.method() !== 'GET') return
-      if (new URL(req.url()).pathname !== '/api/v1/auth/me') return
-      entry.status = response.status()
-      void response.json().then((body) => {
-        if (typeof body?.data?.role === 'string') entry.role = body.data.role
-        if (typeof body?.data?.id === 'string') entry.id = body.data.id
-      }).catch(() => {}).finally(() => { entry.settled = true })
-    } catch { /* 忽略 */ }
+    void (async () => {
+      try {
+        const entry = byRequest.get(response.request())
+        if (!entry || entry.settled) return
+        entry.status = response.status()
+        try {
+          const body = await response.json()
+          if (typeof body?.data?.role === 'string') entry.role = body.data.role
+          if (typeof body?.data?.id === 'string') entry.id = body.data.id
+        } catch { /* 401 空正文等：只保留状态码 */ }
+        entry.settled = true
+      } catch { /* 未登记响应（错配/异源冒充）在此被拒 */ }
+    })()
   })
   return () => seq
 }
@@ -332,20 +321,22 @@ async function countRegisterControls(page) {
 }
 
 /**
- * 在写入任何数据前核同次受控启动（裁决第 1 项）：版本相等不是实例证明，
- * 必须同时满足三件可核事实：
- * 1) 实例绑定回显：把启动方现场生成的随机绑定经 `x-pim-qa-instance` 头
- *    发给直连 API 与经 preview 代理的 API，两路响应头回显必须都等于该绑定
- *    （同版不同实例不会回显同一随机值，在此停写）；
- * 2) 实际 DB 名：经上以只读探针核 `current_database()` 等于启动回执的
- *    `PIM_QA_EXPECTED_DB_NAME`（不以调用方标签冒充，标签只作回显核对）；
- * 3) Web 构建 gitSha 非空且为必填 40 位 EXPECTED_HEAD 的前缀。
- * 版本串与期望一致仅作附带核对。任一不满足抛 `stack-mismatch`，外层按
- * 工单分类 BLOCKED 以退出码 2 结束（不落入通用 FAIL 汇总）。
+ * 写前只读预检（裁决第 1 项，只用现有真实 API 表面）：核两路版本与期望一致、
+ * 两路 webSha 一致、两路空库状态一致（均须为待初始化的新鲜隔离库）、Web 构建
+ * gitSha 与必填 head 一致、环回与非生产标签。任一不符抛 `stack-mismatch`，
+ * 外层按 BLOCKED（退出码 2）停写。同实例同库的最终证明在建号回执链完成
+ * （见 CASE_CREATE：preview 消费一次性令牌 201 + 两路状态关闭 + 两路登录同 ID）。
+ * 同版异实例若直连/代理状态或版本不一致，在此即停；状态同为待初始化但令牌
+ * 不属于代理实例时，消费回执非 201 在回执链停写——均不以版本相等冒充证明。
  */
-async function assertIsolatedStack() {
-  const bindHeaders = { 'x-pim-qa-instance': INSTANCE_BINDING }
+async function assertIsolatedStackPrecheck() {
   const api = await request.newContext({ baseURL: API_BASE })
+  let directVersion = null
+  let proxyVersion = null
+  let directSha = null
+  let proxySha = null
+  let directNeeds = null
+  let proxyNeeds = null
   try {
     const health = await api.get('/health')
     check('隔离 API /health 可达', health.status() === 200, {
@@ -353,12 +344,10 @@ async function assertIsolatedStack() {
     })
     if (health.status() !== 200) throw new Error('stack-mismatch')
     const direct = await api.get('/api/version')
-    let directVersion = null
     if (direct.status() === 200) {
-      try {
-        const body = await direct.json()
-        if (typeof body?.version === 'string' && body.version.length > 0) directVersion = body.version
-      } catch { /* 保持空 */ }
+      const body = await direct.json().catch(() => null)
+      if (typeof body?.version === 'string' && body.version.length > 0) directVersion = body.version
+      if (typeof body?.webSha === 'string' && body.webSha.length > 0) directSha = body.webSha
     }
     const directVersionMatch = direct.status() === 200
       && directVersion !== null && directVersion === EXPECTED_API_VERSION
@@ -366,35 +355,11 @@ async function assertIsolatedStack() {
       pathKey: '/api/version', method: 'GET', status: direct.status(),
       versionOk: directVersionMatch, directVersionMatch,
     })
-    const directBind = await api.get('/api/version', { headers: bindHeaders })
-    const directEcho = directBind.headers()['x-pim-qa-instance'] ?? null
-    const directEchoMatch = directBind.status() === 200 && directEcho === INSTANCE_BINDING
-    check('直连 API 回显同次启动实例绑定', directEchoMatch, {
-      pathKey: '/api/version', method: 'GET', status: directBind.status(),
-      instanceEchoMatch: directEchoMatch,
-    })
-    // 实际 DB 名经专用只读探针路径核：启动方在同次启动中提供的探针端点回显当前库名。
-    const dbProbe = await api.get('/api/v1/system/qa-db-name', { headers: bindHeaders }).catch(() => null)
-    let dbName = null
-    if (dbProbe && dbProbe.status() === 200) {
-      try {
-        const body = await dbProbe.json()
-        if (typeof body?.data === 'string') dbName = body.data
-        else if (typeof body?.database === 'string') dbName = body.database
-      } catch { /* 保持空 */ }
-    }
-    const dbProbeMatch = dbName !== null && dbName === EXPECTED_DB_NAME
-    check('直连 API 实际数据库名等于启动回执期望', dbProbeMatch, {
-      pathKey: '/api/version', method: 'GET', status: dbProbe?.status() ?? 0,
-      dbProbeMatch,
-    })
-    const proxy = await api.get(`${BASE}/api/version`, { headers: bindHeaders })
-    let proxyVersion = null
+    const proxy = await api.get(`${BASE}/api/version`)
     if (proxy.status() === 200) {
-      try {
-        const body = await proxy.json()
-        if (typeof body?.version === 'string' && body.version.length > 0) proxyVersion = body.version
-      } catch { /* 保持空 */ }
+      const body = await proxy.json().catch(() => null)
+      if (typeof body?.version === 'string' && body.version.length > 0) proxyVersion = body.version
+      if (typeof body?.webSha === 'string' && body.webSha.length > 0) proxySha = body.webSha
     }
     const proxyVersionMatch = proxy.status() === 200
       && proxyVersion !== null && proxyVersion === EXPECTED_API_VERSION
@@ -402,28 +367,21 @@ async function assertIsolatedStack() {
       pathKey: '/api/version', method: 'GET', status: proxy.status(),
       versionOk: proxyVersionMatch, proxyVersionMatch,
     })
-    const proxyEcho = proxy.headers()['x-pim-qa-instance'] ?? null
-    const proxyEchoMatch = proxy.status() === 200 && proxyEcho === INSTANCE_BINDING
-    check('经 preview 代理的 API 回显同次启动实例绑定', proxyEchoMatch, {
-      pathKey: '/api/version', method: 'GET', status: proxy.status(),
-      instanceEchoMatch: proxyEchoMatch,
+    const webShaAgree = directSha !== null && proxySha !== null && directSha === proxySha
+    check('两路内嵌 Web 工件标识一致', webShaAgree, { webVersionOk: webShaAgree })
+    const ds = await api.get('/api/setup/status')
+    directNeeds = ds.status() === 200 ? (await ds.json().catch(() => null))?.needsSetup : null
+    const ps = await api.get(`${BASE}/api/setup/status`)
+    proxyNeeds = ps.status() === 200 ? (await ps.json().catch(() => null))?.needsSetup : null
+    const bothNeedSetup = directNeeds === true && proxyNeeds === true
+    check('两路同见新鲜空库（needsSetup 同为 true）', bothNeedSetup, {
+      pathKey: '/api/setup/status', method: 'GET', status: ds.status(),
+      needsSetup: directNeeds === true, cacheControlNoStore:
+        (ds.headers()['cache-control'] ?? '').toLowerCase().includes('no-store'),
     })
-    const proxyDbProbe = await api.get(`${BASE}/api/v1/system/qa-db-name`, { headers: bindHeaders }).catch(() => null)
-    let proxyDbName = null
-    if (proxyDbProbe && proxyDbProbe.status() === 200) {
-      try {
-        const body = await proxyDbProbe.json()
-        if (typeof body?.data === 'string') proxyDbName = body.data
-        else if (typeof body?.database === 'string') proxyDbName = body.database
-      } catch { /* 保持空 */ }
-    }
-    const proxyDbMatch = proxyDbName !== null && proxyDbName === EXPECTED_DB_NAME
-    check('经 preview 代理的 API 实际数据库名一致', proxyDbMatch, { dbProbeMatch: proxyDbMatch })
-    const sameInstance = directEchoMatch && proxyEchoMatch
-      && dbProbeMatch && proxyDbMatch
-      && directVersion !== null && proxyVersion !== null
-    check('直连与代理为同次受控启动的同一实例同一 DB', sameInstance, { sameInstance })
-    if (!directVersionMatch || !proxyVersionMatch || !sameInstance) throw new Error('stack-mismatch')
+    const samePrecheck = directVersionMatch && proxyVersionMatch && webShaAgree && bothNeedSetup
+    check('写前双路表面一致（版本/工件/库状态）', samePrecheck, { sameInstance: samePrecheck })
+    if (!samePrecheck) throw new Error('stack-mismatch')
   } finally {
     await api.dispose()
   }
@@ -446,10 +404,8 @@ async function assertIsolatedStack() {
   const loopbackOk = isLoopbackOrigin(BASE) && isLoopbackOrigin(API_BASE)
   check('Web 与 API 均为环回隔离 origin', loopbackOk, { loopbackOk })
   const dbLabelValid = /^[A-Za-z0-9_-]{1,64}$/.test(DB_LABEL) && !/prod/i.test(DB_LABEL)
-  check('调用方数据库标签与实际期望库名一致且非生产', dbLabelValid && DB_LABEL === EXPECTED_DB_NAME, {
-    dbLabelValid, dbLabelEchoMatch: DB_LABEL === EXPECTED_DB_NAME,
-  })
-  if (!gitShaMatch || !loopbackOk || !dbLabelValid || DB_LABEL !== EXPECTED_DB_NAME) throw new Error('stack-mismatch')
+  check('数据库隔离标签有效且非生产', dbLabelValid, { dbLabelValid })
+  if (!gitShaMatch || !loopbackOk || !dbLabelValid) throw new Error('stack-mismatch')
 }
 
 /** 把错误分类为安全枚举：只回显固定分类，不回显异常消息原值。 */
@@ -480,16 +436,15 @@ if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('-
     status: `500 ${sentinel}`,
     count: sentinel,
   }))
-  // 迟到负对照必须走真实 recorder 入列路径：用带 request/response 发射的假页面
-  // 驱动同一 attachMeRecorder，旧代请求迟到 settle 后仍被本代 bound 拒收（RED→GREEN）。
+  // 负对照必须走真实 recorder 入列路径且 fake 请求无 `.on`（与真实 Playwright
+  // Request 一致）：迟到（旧代）、并发乱序、异源同路径三条来源经同一 WeakMap
+  // 登记与精确回填后，断言迟到/异源被拒、乱序后到仍按发起代次归属（RED→GREEN）。
   const fakeStore = []
   const { EventEmitter } = await import('node:events')
   const fakePage = new EventEmitter()
   const fakeSeqNow = attachMeRecorder(fakePage, fakeStore)
   const emitMe = (origin, delayMs, role, id) => {
-    const req = new EventEmitter()
-    req.method = () => 'GET'
-    req.url = () => `${origin}/api/v1/auth/me`
+    const req = { method: () => 'GET', url: () => `${origin}/api/v1/auth/me` }
     fakePage.emit('request', req)
     setTimeout(() => {
       const response = {
@@ -497,27 +452,37 @@ if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('-
         request: () => req,
         json: async () => ({ data: { role, id } }),
       }
-      req.emit('response', response)
       fakePage.emit('response', response)
     }, delayMs)
   }
   emitMe(VERIFIED_ORIGIN, 30, 'user', 'late-member')
   await new Promise((resolve) => setTimeout(resolve, 5))
   const boundControls = beginRefresh(fakeStore, fakeSeqNow)
-  emitMe(VERIFIED_ORIGIN, 5, 'admin', 'fresh-member')
+  // 并发乱序：B 先发起、A 后发起，但响应 A 先到、B 后到；精确回填须各归其代。
+  emitMe(VERIFIED_ORIGIN, 25, 'admin', 'order-b')
+  emitMe(VERIFIED_ORIGIN, 5, 'admin', 'order-a')
   emitMe('http://127.0.0.1:5999', 5, 'admin', 'foreign-member')
   await new Promise((resolve) => setTimeout(resolve, 120))
   const settled = fakeStore.filter((e) => e.settled)
   const lateRejected = settled.some((e) => e.id === 'late-member' && !boundControls(e))
-  const freshAccepted = settled.some((e) => e.id === 'fresh-member' && boundControls(e))
+  const freshAccepted = settled.filter((e) => boundControls(e)).length >= 2
+    && settled.some((e) => e.id === 'order-a' && boundControls(e))
+    && settled.some((e) => e.id === 'order-b' && boundControls(e))
   const foreignRejected = settled.some((e) => e.id === 'foreign-member' && !boundControls(e))
   if (!lateRejected || !freshAccepted || !foreignRejected) {
     console.error('::error::刷新代次绑定自检失败')
     process.exit(1)
   }
-  // 同版不同实例负对照：版本串为附带核对，实例绑定回显不一致必须拒（逻辑对照）。
-  const bindOk = (echo) => echo === 'bind-fixture'
-  if (bindOk('other-instance') || !bindOk('bind-fixture')) {
+  // 同版不同实例负对照（逻辑层）：回执链任一环不匹配必须拒——直连/代理状态不一致、
+  // 版本不一致、消费回执非 201、两路登录 ID 不一致，任一出现即 BLOCKED 停写。
+  const receiptOk = (s) => s.directNeedsSetup === true && s.proxyNeedsSetup === true
+    && s.directVersion === s.proxyVersion && s.consumeStatus === 201
+    && s.directLoginId !== null && s.directLoginId === s.proxyLoginId
+  if (receiptOk({ directNeedsSetup: true, proxyNeedsSetup: false, directVersion: 'v1', proxyVersion: 'v1', consumeStatus: 201, directLoginId: 'u1', proxyLoginId: 'u1' })
+    || receiptOk({ directNeedsSetup: true, proxyNeedsSetup: true, directVersion: 'v1', proxyVersion: 'v2', consumeStatus: 201, directLoginId: 'u1', proxyLoginId: 'u1' })
+    || receiptOk({ directNeedsSetup: true, proxyNeedsSetup: true, directVersion: 'v1', proxyVersion: 'v1', consumeStatus: 200, directLoginId: 'u1', proxyLoginId: 'u1' })
+    || receiptOk({ directNeedsSetup: true, proxyNeedsSetup: true, directVersion: 'v1', proxyVersion: 'v1', consumeStatus: 201, directLoginId: 'u1', proxyLoginId: 'u2' })
+    || !receiptOk({ directNeedsSetup: true, proxyNeedsSetup: true, directVersion: 'v1', proxyVersion: 'v1', consumeStatus: 201, directLoginId: 'u1', proxyLoginId: 'u1' })) {
     console.error('::error::实例绑定对照失败')
     process.exit(1)
   }
@@ -553,8 +518,7 @@ if (!TOKEN || !ADMIN_PASSWORD || !MEMBER_PASSWORD) {
   console.error('BLOCKED missing-env error=missing-env')
   process.exit(2)
 }
-if (!/^[0-9a-f]{40}$/.test(EXPECTED_HEAD) || !EXPECTED_API_VERSION || !DB_LABEL
-  || !INSTANCE_BINDING || !EXPECTED_DB_NAME) {
+if (!/^[0-9a-f]{40}$/.test(EXPECTED_HEAD) || !EXPECTED_API_VERSION || !DB_LABEL) {
   console.error('BLOCKED missing-env error=missing-env')
   process.exit(2)
 }
@@ -581,8 +545,10 @@ try {
   adminPage.on('dialog', (dialog) => void dialog.accept())
 
   step(CASE_STACK)
-  // 同次隔离启动回执核验：任一不符即 BLOCKED 停止，绝不在错栈上建号（无写操作）。
-  await assertIsolatedStack()
+  // 同实例证明（裁决第 1 项，只用现有真实 API 表面）：只读双路核版本/工件/空库状态，
+  // 再经 preview 真实初始化消费一次性令牌（201 回执）作同实例同库绑定证据，
+  // 并以两路重复登录同一用户 ID 交叉核。任一不符 BLOCKED 停写（退出码 2）。
+  await assertIsolatedStackPrecheck()
   await adminPage.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' })
   await adminPage.getByRole('heading', { name: '首次管理员初始化' }).waitFor({ timeout: 20_000 })
   check('同 head Web 在空库打开进入初始化页', new URL(adminPage.url()).pathname === '/first-admin', {
@@ -595,9 +561,59 @@ try {
   await adminPage.getByLabel('管理员密码').fill(ADMIN_PASSWORD)
   const bootTokenInDom = (await adminPage.locator('body').innerText()).includes(TOKEN)
   check('页面不回显初始化 token 明文', !bootTokenInDom, { bootTokenInDom })
+  // 消费回执绑定：令牌只存在于启动实例的一次性库，经 preview 消费成功(201 等价
+  // 的页面落地 + 直连状态关闭）才认定同实例；此为全流程唯一一次写回执，不重放。
+  let consumeStatus = 0
+  adminPage.on('response', (response) => {
+    try {
+      if (new URL(response.url()).pathname === '/api/setup/initialize'
+        && response.request().method() === 'POST') consumeStatus = response.status()
+    } catch { /* 忽略 */ }
+  })
   await adminPage.getByRole('button', { name: '创建管理员' }).click()
   await adminPage.waitForURL('**/login', { timeout: 20_000 })
   await adminPage.getByRole('heading', { name: '登录 PIM' }).waitFor()
+  {
+    // 回执交叉核：直连与代理两路均已关闭初始化、且两路登录同一管理员 ID。
+    const probe = await request.newContext({ baseURL: API_BASE })
+    let directClosed = false
+    let proxyClosed = false
+    let directLoginId = null
+    let proxyLoginId = null
+    try {
+      const ds = await probe.get('/api/setup/status')
+      directClosed = ds.status() === 200 && (await ds.json().catch(() => null))?.needsSetup === false
+      const ps = await probe.get(`${BASE}/api/setup/status`)
+      proxyClosed = ps.status() === 200 && (await ps.json().catch(() => null))?.needsSetup === false
+      const dl = await probe.post('/api/setup/status', { data: {} }).catch(() => null)
+      void dl
+      const directLogin = await probe.post('/api/v1/auth/login', {
+        data: { username: ADMIN_USER, password: ADMIN_PASSWORD },
+      })
+      if (directLogin.status() === 200) {
+        const body = await directLogin.json().catch(() => null)
+        if (typeof body?.data?.user?.id === 'string') directLoginId = body.data.user.id
+      }
+      const proxyLogin = await probe.post(`${BASE}/api/v1/auth/login`, {
+        data: { username: ADMIN_USER, password: ADMIN_PASSWORD },
+      })
+      if (proxyLogin.status() === 200) {
+        const body = await proxyLogin.json().catch(() => null)
+        if (typeof body?.data?.user?.id === 'string') proxyLoginId = body.data.user.id
+      }
+    } finally {
+      await probe.dispose()
+    }
+    const receiptBound = consumeStatus === 201 && directClosed && proxyClosed
+    check('初始化消费回执绑定同实例（201 且两路状态关闭）', receiptBound, {
+      receiptBound, needsSetupClosed: directClosed && proxyClosed, status: consumeStatus,
+    })
+    const crossRouteLoginMatch = directLoginId !== null && directLoginId === proxyLoginId
+    check('两路重复登录同一管理员 ID（同库交叉核）', crossRouteLoginMatch, {
+      crossRouteLoginMatch, idMatch: crossRouteLoginMatch,
+    })
+    if (!receiptBound || !crossRouteLoginMatch) throw new Error('stack-mismatch')
+  }
   await login(adminPage, ADMIN_USER, ADMIN_PASSWORD)
   await adminPage.waitForURL('**/today', { timeout: 20_000 })
   await adminPage.goto(`${BASE}/settings/users`, { waitUntil: 'domcontentloaded' })
