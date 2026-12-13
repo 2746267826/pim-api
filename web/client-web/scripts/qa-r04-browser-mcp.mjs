@@ -14,7 +14,8 @@
  * Isolation and safety
  * - `PIM_QA_API_BASE` must be loopback. This script refuses production or any
  *   non-loopback host. It creates synthetic tasks in fresh task books and never
- *   reads production data.
+ *   reads production data. It never calls the public registration endpoint; an
+ *   explicit isolated account is required and missing credentials fail closed.
  * - Tokens and passwords are passed in memory/stdin only; artifacts contain no
  *   credentials.
  *
@@ -29,9 +30,12 @@
  *   PIM_QA_OUT=/tmp/pim-r04-qa \
  *   node scripts/qa-r04-browser-mcp.mjs
  *
+ * Required inputs
+ *   PIM_QA_API_BASE                    isolated loopback API origin
+ *   PIM_QA_USERNAME / PIM_QA_PASSWORD  authorized isolated account; public
+ *                                      registration is never used
+ *
  * Optional inputs
- *   PIM_QA_USERNAME / PIM_QA_PASSWORD  reuse an isolated account instead of
- *                                      registering a fresh one
  *   PIM_QA_WEB_BASE                    use an already-running Web server
  *                                      (must proxy /api to PIM_QA_API_BASE)
  *   PIM_QA_DIST                        built dist directory (default ./dist)
@@ -43,7 +47,8 @@
  *
  * Modes
  *   --check       validate inputs/dependencies and print the planned cases;
- *                 does not contact the API or launch a browser
+ *                 reports missing account prerequisites; does not contact the
+ *                 API or launch a browser
  *   --self-test   run pure query/redaction assertions plus loopback-only
  *                 synthetic summary/static-server serialization regressions
  *   --help        print usage
@@ -58,7 +63,7 @@
  *   3 browser section blocked
  *   4 external MCP section not verified
  */
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
   createReadStream,
@@ -98,7 +103,6 @@ const SUMMARY_PUBLIC_FIELDS = [
   'counts',
   'result',
 ]
-const ENV_USERNAME = process.env.PIM_QA_USERNAME ?? ''
 const ENV_PASSWORD = process.env.PIM_QA_PASSWORD ?? ''
 const redactionSecrets = new Set()
 if (ENV_PASSWORD) redactionSecrets.add(ENV_PASSWORD)
@@ -125,26 +129,79 @@ const EXPECTED_MCP_PROPERTIES = [
 
 const MCP_PY = String.raw`
 import asyncio
+import base64
 import json
+import os
 import sys
+import urllib.parse
 
 
-def unwrap(text):
+def _variants(secret):
+    values = {
+        secret,
+        urllib.parse.quote(secret, safe=""),
+        json.dumps(secret)[1:-1],
+        base64.b64encode(secret.encode("utf-8")).decode("ascii"),
+        base64.urlsafe_b64encode(secret.encode("utf-8")).decode("ascii").rstrip("="),
+    }
+    return sorted((item for item in values if item), key=len, reverse=True)
+
+
+def redact_text(value, secrets):
+    text = "" if value is None else str(value)
+    normalized = sorted({str(item) for item in secrets if item}, key=len, reverse=True)
+    for secret in normalized:
+        for variant in _variants(secret):
+            text = text.replace(variant, "[REDACTED]")
+    return text
+
+
+def preview(value, limit, secrets):
+    text = redact_text(value, secrets)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "...[truncated {} chars]".format(len(text) - limit)
+
+
+def sanitize(value, secrets):
+    if isinstance(value, str):
+        return redact_text(value, secrets)
+    if isinstance(value, list):
+        return [sanitize(item, secrets) for item in value]
+    if isinstance(value, dict):
+        return {key: sanitize(item, secrets) for key, item in value.items()}
+    return value
+
+
+def unwrap(text, secrets):
     try:
         value = json.loads(text)
     except Exception:
-        return {"_raw": text[:4000]}
+        return {"_textPreview": preview(text, 4000, secrets)}
     if isinstance(value, dict) and value.get("code") == 0 and "data" in value:
         return value["data"]
     return value
 
 
+def redaction_selftest():
+    payload = json.load(sys.stdin)
+    secrets = [str(item) for item in (payload.get("secrets") or []) if item]
+    limit = int(payload.get("limit") or 500)
+    print(json.dumps({
+        "preview": preview(payload.get("text") or "", limit, secrets),
+        "error": preview(payload.get("error") or "", limit, secrets),
+        "nested": sanitize({"text": payload.get("text") or ""}, secrets),
+    }, ensure_ascii=False))
+    return 0
+
+
 async def main():
     cfg = json.load(sys.stdin)
+    secrets = [str(item) for item in (cfg.get("redactionSecrets") or []) if item]
     try:
         from mcp import ClientSession
     except Exception as exc:
-        print(json.dumps({"status": "NOT-VERIFIED", "reason": "official mcp SDK unavailable: " + str(exc)[:300]}))
+        print(json.dumps({"status": "NOT-VERIFIED", "reason": "official mcp SDK unavailable: " + preview(str(exc), 300, secrets)}))
         return 0
 
     try:
@@ -184,8 +241,8 @@ async def main():
                     results.append({
                         "name": check["name"],
                         "isError": bool(getattr(result, "isError", False)),
-                        "text": text[:12000],
-                        "data": unwrap(text),
+                        "text": preview(text, 12000, secrets),
+                        "data": unwrap(text, secrets),
                     })
 
     try:
@@ -193,16 +250,19 @@ async def main():
     except Exception as exc:
         print(json.dumps({
             "status": "ERROR",
-            "error": type(exc).__name__ + ": " + str(exc)[:500],
-            "results": results,
+            "error": preview(type(exc).__name__ + ": " + str(exc), 500, secrets),
+            "results": sanitize(results, secrets),
         }, ensure_ascii=False))
         return 1
 
-    print(json.dumps({"status": "EXECUTED", "results": results}, ensure_ascii=False))
+    print(json.dumps(sanitize({"status": "EXECUTED", "results": results}, secrets), ensure_ascii=False))
     return 0
 
 
-sys.exit(asyncio.run(main()))
+if __name__ == "__main__":
+    if str(os.environ.get("PIM_QA_MCP_REDACTION_SELFTEST") or "") == "1":
+        sys.exit(redaction_selftest())
+    sys.exit(asyncio.run(main()))
 `
 
 const cases = []
@@ -231,6 +291,46 @@ function parseUrl(raw, base) {
   } catch {
     return null
   }
+}
+
+function sameOrigin(expectedBase, actualUrl) {
+  const expected = parseUrl(expectedBase)
+  const actual = parseUrl(actualUrl)
+  return Boolean(expected && actual && expected.origin === actual.origin)
+}
+
+function assertSameOrigin(expectedBase, actualUrl, label) {
+  const expected = parseUrl(expectedBase)
+  if (!sameOrigin(expectedBase, actualUrl)) {
+    throw new ConfigError(
+      `${label} must stay on approved origin ${redact(expected?.origin ?? expectedBase)}, got ${safePreview(actualUrl, 300)}`,
+    )
+  }
+}
+
+function assertFinalApiTarget(base, path, finalUrl, label) {
+  const expected = new URL(path, `${base}/`)
+  const actual = parseUrl(finalUrl)
+  if (
+    !actual ||
+    actual.origin !== expected.origin ||
+    actual.pathname !== expected.pathname ||
+    actual.search !== expected.search
+  ) {
+    throw new ConfigError(
+      `${label} final target mismatch: expected ${redact(expected.origin)}${redact(expected.pathname)}${redact(expected.search)}, ` +
+        `got ${safePreview(finalUrl, 300)}`,
+    )
+  }
+  if (!isLoopback(actual.origin)) {
+    throw new ConfigError(`${label} final target is not loopback: ${safePreview(actual.origin, 300)}`)
+  }
+}
+
+function browserApiRequestApproved(approvedOrigin, rawUrl) {
+  const approved = parseUrl(approvedOrigin)
+  const actual = parseUrl(rawUrl)
+  return Boolean(approved && actual && actual.origin === approved.origin)
 }
 
 function isLoopback(raw) {
@@ -270,12 +370,25 @@ function redact(value) {
   let text = String(value ?? '')
   for (const secret of redactionSecrets) {
     if (!secret) continue
-    const variants = new Set([secret, encodeURIComponent(secret), JSON.stringify(secret).slice(1, -1)])
-    for (const variant of variants) {
+    const variants = new Set([
+      secret,
+      encodeURIComponent(secret),
+      JSON.stringify(secret).slice(1, -1),
+      Buffer.from(secret, 'utf8').toString('base64'),
+      Buffer.from(secret, 'utf8').toString('base64url'),
+    ])
+    for (const variant of [...variants].filter(Boolean).sort((left, right) => right.length - left.length)) {
       if (variant) text = text.split(variant).join('[REDACTED]')
     }
   }
   return text
+}
+
+function safePreview(value, limit = 500) {
+  const text = redact(value)
+  const max = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : text.length
+  if (text.length <= max) return text
+  return `${text.slice(0, max)}...[truncated ${text.length - max} chars]`
 }
 
 function log(message) {
@@ -336,13 +449,22 @@ function queryStatuses(raw) {
   return parsed.searchParams.getAll('status')
 }
 
+function isMainTaskParams(params) {
+  return params.get('pageSize') === '100' && params.has('taskBookId')
+}
+
+function isMainTaskEntry(entry, taskBookId) {
+  if (entry.method !== 'GET' || entry.path !== '/api/v1/calendar/tasks') return false
+  const params = new URLSearchParams(entry.query ?? '')
+  if (!isMainTaskParams(params)) return false
+  return !taskBookId || params.get('taskBookId') === taskBookId
+}
+
 function mainTaskStatusSequence(entries, taskBookId) {
   const sequence = []
   for (const entry of entries) {
-    if (entry.method !== 'GET' || entry.path !== '/api/v1/calendar/tasks') continue
-    const params = new URLSearchParams(entry.query ?? '')
-    if (taskBookId && params.get('taskBookId') !== taskBookId) continue
-    const statuses = params.getAll('status')
+    if (!isMainTaskEntry(entry, taskBookId)) continue
+    const statuses = new URLSearchParams(entry.query ?? '').getAll('status')
     if (sequence.length === 0 || !sameOrdered(sequence[sequence.length - 1], statuses)) {
       sequence.push(statuses)
     }
@@ -363,18 +485,18 @@ function sameOrdered(left, right) {
 function isMainTaskRequest(raw) {
   const parsed = parseUrl(raw)
   if (!parsed || parsed.pathname !== '/api/v1/calendar/tasks') return false
-  if (parsed.searchParams.get('pageSize') !== '100') return false
-  return parsed.searchParams.has('taskBookId')
+  return isMainTaskParams(parsed.searchParams)
 }
 
 function caseRecord(name, status, detail, evidence = {}) {
+  const safeDetail = safePreview(detail, 6000)
   cases.push({
     name,
     status,
-    detail: redact(detail),
+    detail: safeDetail,
     evidence: sanitizeArtifactValue(evidence),
   })
-  log(`${status}  ${name}  ${detail}`)
+  log(`${status}  ${name}  ${safeDetail}`)
 }
 
 function requireCase(name, condition, detail, evidence = {}) {
@@ -386,15 +508,27 @@ function requireCase(name, condition, detail, evidence = {}) {
   throw new CaseFailure(name)
 }
 
-async function apiCall(path, { method = 'GET', token, body } = {}) {
+async function apiCall(path, { method = 'GET', token, body, base = API_BASE } = {}) {
+  assertLoopbackBase(base, 'API base')
+  if (!path.startsWith('/')) {
+    throw new ConfigError(`API path must be origin-form, got ${safePreview(path, 100)}`)
+  }
   const headers = { Accept: 'application/json' }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (token) headers.Authorization = `Bearer ${token}`
-  const response = await fetch(`${API_BASE}${path}`, {
+  const response = await fetch(`${base}${path}`, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
+    redirect: 'manual',
   })
+  if (response.status >= 300 && response.status < 400) {
+    throw new ConfigError(
+      `${method} ${path} rejected HTTP ${response.status} redirect to ` +
+        safePreview(response.headers.get('location') ?? '(missing location)', 300),
+    )
+  }
+  assertFinalApiTarget(base, path, response.url, `${method} ${path}`)
   const text = await response.text()
   let json = null
   try {
@@ -402,57 +536,109 @@ async function apiCall(path, { method = 'GET', token, body } = {}) {
   } catch {
     json = null
   }
-  return { status: response.status, json, text }
+  return { status: response.status, json, text, finalUrl: response.url }
+}
+
+function jsonIdentity(payload) {
+  if (!payload || typeof payload !== 'object') return null
+  return {
+    version: typeof payload.version === 'string' ? payload.version : null,
+    webVersion: typeof payload.web?.version === 'string' ? payload.web.version : null,
+    webGitSha: typeof payload.web?.gitSha === 'string' ? payload.web.gitSha : null,
+  }
+}
+
+async function verifyWebProxyTarget(webBase, apiBase = API_BASE) {
+  assertLoopbackBase(webBase, 'Web base')
+  assertLoopbackBase(apiBase, 'API base')
+  const direct = await apiCall('/api/version', { base: apiBase })
+  if (direct.status !== 200 || !direct.json) {
+    throw new ConfigError(`direct /api/version failed: HTTP ${direct.status} ${safePreview(direct.text, 300)}`)
+  }
+  const directIdentity = jsonIdentity(direct.json)
+  if (!directIdentity?.version) {
+    throw new ConfigError('direct /api/version did not contain a version string')
+  }
+  const proxyUrl = new URL('/api/version', `${webBase}/`).toString()
+  const response = await fetch(proxyUrl, {
+    headers: { Accept: 'application/json' },
+    redirect: 'manual',
+  })
+  if (response.status >= 300 && response.status < 400) {
+    throw new ConfigError(
+      `Web proxy /api/version rejected HTTP ${response.status} redirect to ` +
+        safePreview(response.headers.get('location') ?? '(missing location)', 300),
+    )
+  }
+  assertFinalApiTarget(webBase, '/api/version', response.url, 'Web proxy /api/version')
+  if (response.status !== 200) {
+    throw new ConfigError(`Web proxy /api/version failed: HTTP ${response.status} ${safePreview(await response.text(), 300)}`)
+  }
+  const proxyText = await response.text()
+  let proxyJson = null
+  try {
+    proxyJson = proxyText ? JSON.parse(proxyText) : null
+  } catch {
+    proxyJson = null
+  }
+  const proxyIdentity = jsonIdentity(proxyJson)
+  if (!proxyIdentity || JSON.stringify(directIdentity) !== JSON.stringify(proxyIdentity)) {
+    throw new ConfigError(
+      'Web proxy /api/version does not match PIM_QA_API_BASE identity: ' +
+        `direct=${JSON.stringify(directIdentity)} proxy=${JSON.stringify(proxyIdentity)}`,
+    )
+  }
+  return { status: response.status, identity: directIdentity, proxyUrl }
 }
 
 async function apiOk(path, options, label) {
   const result = await apiCall(path, options)
   if (result.status < 200 || result.status >= 300) {
-    throw new ConfigError(`${label} failed: HTTP ${result.status} ${redact(result.text).slice(0, 300)}`)
+    throw new ConfigError(`${label} failed: HTTP ${result.status} ${safePreview(result.text, 300)}`)
   }
   return result
 }
 
-async function registerOrLogin() {
-  if (ENV_USERNAME || ENV_PASSWORD) {
-    if (!ENV_USERNAME || !ENV_PASSWORD) {
-      throw new ConfigError('PIM_QA_USERNAME and PIM_QA_PASSWORD must be set together')
+function resolveAccountConfig(env = process.env) {
+  const username = String(env.PIM_QA_USERNAME ?? '').trim()
+  const password = String(env.PIM_QA_PASSWORD ?? '')
+  const missing = []
+  if (!username) missing.push('PIM_QA_USERNAME')
+  if (!password) missing.push('PIM_QA_PASSWORD')
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      missing,
+      reason:
+        `isolated account credentials missing: ${missing.join(', ')}; ` +
+        'set both PIM_QA_USERNAME and PIM_QA_PASSWORD to an authorized isolated account ' +
+        '(public registration is not used)',
     }
-    const login = await apiCall('/api/v1/auth/login', {
-      method: 'POST',
-      body: { username: ENV_USERNAME, password: ENV_PASSWORD },
-    })
-    if (login.status !== 200) {
-      throw new ConfigError(`isolated account login failed: HTTP ${login.status} ${redact(login.text).slice(0, 300)}`)
-    }
-    const data = unwrap(login.json)
-    if (!data?.accessToken) throw new ConfigError('login response did not contain accessToken')
-    registerSecret(data.accessToken)
-    return { username: ENV_USERNAME, password: ENV_PASSWORD, token: data.accessToken }
   }
+  return { ok: true, username, password }
+}
 
-  const username = `r04qa_${TAG}`.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 48)
-  const password = `Qa-${randomBytes(18).toString('base64url')}`
-  registerSecret(password)
-  const register = await apiCall('/api/v1/auth/register', {
+function requireAccountConfig() {
+  const account = resolveAccountConfig()
+  if (!account.ok) throw new ConfigError(account.reason)
+  return account
+}
+
+async function login(account) {
+  registerSecret(account.password)
+  const response = await apiCall('/api/v1/auth/login', {
     method: 'POST',
-    body: {
-      username,
-      email: `${username}@example.invalid`,
-      password,
-      displayName: username,
-    },
+    body: { username: account.username, password: account.password },
   })
-  if (register.status !== 201) {
-    throw new ConfigError(
-      `isolated registration failed: HTTP ${register.status} ${redact(register.text).slice(0, 300)}. ` +
-        'Use an isolated empty database or set PIM_QA_USERNAME/PIM_QA_PASSWORD.',
-    )
+  if (response.status !== 200) {
+    throw new ConfigError(`isolated account login failed: HTTP ${response.status} ${safePreview(response.text, 300)}`)
   }
-  const data = unwrap(register.json)
-  if (!data?.accessToken) throw new ConfigError('registration response did not contain accessToken')
+  const data = unwrap(response.json)
+  if (!data?.accessToken || typeof data.accessToken !== 'string') {
+    throw new ConfigError('login response did not contain accessToken')
+  }
   registerSecret(data.accessToken)
-  return { username, password, token: data.accessToken }
+  return { username: account.username, password: account.password, token: data.accessToken }
 }
 
 async function createBook(token, name) {
@@ -462,14 +648,14 @@ async function createBook(token, name) {
     `create task book ${name}`,
   )
   const data = unwrap(response.json)
-  if (!data?.id) throw new ConfigError(`task book response did not contain id: ${redact(response.text).slice(0, 200)}`)
+  if (!data?.id) throw new ConfigError(`task book response did not contain id: ${safePreview(response.text, 200)}`)
   return data.id
 }
 
 async function createTask(token, body) {
   const response = await apiOk('/api/v1/calendar/tasks', { method: 'POST', token, body }, `create task ${body.title}`)
   const data = unwrap(response.json)
-  if (!data?.id) throw new ConfigError(`task response did not contain id: ${redact(response.text).slice(0, 200)}`)
+  if (!data?.id) throw new ConfigError(`task response did not contain id: ${safePreview(response.text, 200)}`)
   return data
 }
 
@@ -585,7 +771,7 @@ function proxyApi(req, res, apiBase, requestUrl) {
   )
   request.on('error', (error) => {
     if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' })
-    res.end(`upstream error: ${redact(error.message)}`)
+    res.end(`upstream error: ${safePreview(error.message, 300)}`)
   })
   req.pipe(request)
 }
@@ -699,10 +885,13 @@ async function runBrowser(fixture, account) {
 
   let server
   let browser
+  let approvedBrowserOrigin = ''
+  let browserApiOriginViolations = []
   try {
     server = WEB_BASE_INPUT ? null : await startStaticServer()
     const baseUrl = WEB_BASE_INPUT || server.url
     runtime.webBase = baseUrl
+    const proxyIdentity = await verifyWebProxyTarget(baseUrl)
     browser = await playwright.chromium.launch({
       headless: true,
       executablePath: process.env.PIM_QA_CHROMIUM_EXECUTABLE || undefined,
@@ -711,6 +900,16 @@ async function runBrowser(fixture, account) {
       viewport: { width: 1440, height: 900 },
       locale: 'zh-CN',
       timezoneId: 'Asia/Shanghai',
+    })
+    approvedBrowserOrigin = new URL(baseUrl).origin
+    await context.route('**/api/**', async (route) => {
+      const requestUrl = route.request().url()
+      if (!browserApiRequestApproved(approvedBrowserOrigin, requestUrl)) {
+        browserApiOriginViolations.push(redact(requestUrl))
+        await route.abort('blockedbyclient').catch(() => undefined)
+        return
+      }
+      await route.continue()
     })
     const page = await context.newPage()
     page.setDefaultTimeout(20000)
@@ -726,15 +925,30 @@ async function runBrowser(fixture, account) {
       }
     })
     const pageErrors = []
-    page.on('pageerror', (error) => pageErrors.push(error.message))
+    page.on('pageerror', (error) => pageErrors.push(redact(error.message)))
 
     await page.goto(`${baseUrl}/login`, { waitUntil: 'domcontentloaded' })
+    assertSameOrigin(baseUrl, page.url(), 'browser login navigation')
+    if (new URL(page.url()).pathname !== '/login') {
+      throw new ConfigError(`browser login navigation ended at unexpected path ${new URL(page.url()).pathname}`)
+    }
     await page.getByLabel('用户名或邮箱').fill(account.username)
     await page.getByLabel('密码').fill(account.password)
     await Promise.all([
       page.waitForURL((url) => url.pathname === '/today' || url.pathname === '/tasks', { timeout: 30000 }),
       page.getByRole('button', { name: '登录', exact: true }).click(),
     ])
+    assertSameOrigin(baseUrl, page.url(), 'browser login result')
+    caseRecord(
+      'browser/api-origin-guard',
+      browserApiOriginViolations.length === 0 ? 'PASS' : 'FAIL',
+      `browser /api requests stayed on ${approvedBrowserOrigin}; violations=${browserApiOriginViolations.length}`,
+      {
+        approvedOrigin: approvedBrowserOrigin,
+        violations: browserApiOriginViolations,
+        proxyIdentity: proxyIdentity.identity,
+      },
+    )
 
     const initialResponse = waitForMainTaskResponse(page, (params) => params.get('taskBookId') === fixture.books.a1.id)
     await page.goto(`${baseUrl}/tasks?taskBookId=${encodeURIComponent(fixture.books.a1.id)}`, {
@@ -854,10 +1068,7 @@ async function runBrowser(fixture, account) {
         [],
       ]
       const httpSequence = mainTaskStatusSequence(sequenceLog, fixture.books.a1.id)
-      const sequenceResponses = sequenceLog.filter((entry) => {
-        if (entry.method !== 'GET' || entry.path !== '/api/v1/calendar/tasks') return false
-        return new URLSearchParams(entry.query ?? '').get('taskBookId') === fixture.books.a1.id
-      })
+      const sequenceResponses = sequenceLog.filter((entry) => isMainTaskEntry(entry, fixture.books.a1.id))
       const sequenceOk =
         sameOrdered(httpSequence, expectedHttpSequence) &&
         sequenceResponses.every((entry) => entry.status === 200)
@@ -906,7 +1117,7 @@ async function runBrowser(fixture, account) {
       )
 
       if (pageErrors.length > 0) {
-        caseRecord('browser/page-errors', 'FAIL', pageErrors.join(' | ').slice(0, 500))
+        caseRecord('browser/page-errors', 'FAIL', safePreview(pageErrors.join(' | '), 500))
       }
       runtime.browser = 'EXECUTED'
       runtime.initialTotal = initial.totalCount
@@ -918,7 +1129,17 @@ async function runBrowser(fixture, account) {
         /* page may already be closed */
       }
       if (!(error instanceof CaseFailure)) {
-        caseRecord(currentCase, 'FAIL', error instanceof Error ? error.message : String(error), { screenshot })
+        caseRecord(currentCase, 'FAIL', safePreview(error instanceof Error ? error.message : String(error), 1000), {
+          screenshot,
+        })
+      }
+      if (browserApiOriginViolations.length > 0) {
+        caseRecord(
+          'browser/api-origin-guard',
+          'FAIL',
+          `browser /api requests left ${approvedBrowserOrigin}: ${browserApiOriginViolations.length} violation(s)`,
+          { approvedOrigin: approvedBrowserOrigin, violations: browserApiOriginViolations },
+        )
       }
       runtime.browser = 'FAILED'
       for (const name of [
@@ -935,7 +1156,11 @@ async function runBrowser(fixture, account) {
   } catch (error) {
     const launched = Boolean(browser)
     runtime.browser = launched ? 'FAILED' : 'BLOCKED'
-    caseRecord('browser/execution', launched ? 'FAIL' : 'BLOCKED', error instanceof Error ? error.message : String(error))
+    caseRecord(
+      'browser/execution',
+      launched ? 'FAIL' : 'BLOCKED',
+      safePreview(error instanceof Error ? error.message : String(error), 1000),
+    )
   } finally {
     if (browser) await browser.close().catch(() => undefined)
     if (server) await server.close()
@@ -944,6 +1169,40 @@ async function runBrowser(fixture, account) {
 
 function queryStatusesFromParams(params) {
   return params.getAll('status')
+}
+
+function parseJsonObject(text) {
+  try {
+    const value = JSON.parse(String(text ?? ''))
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null
+  } catch {
+    return null
+  }
+}
+
+function mcpErrorBody(raw) {
+  if (raw?.data && typeof raw.data === 'object' && !Array.isArray(raw.data)) return raw.data
+  return parseJsonObject(raw?.text)
+}
+
+function mcpErrorAttribution(raw) {
+  const isError = raw?.isError === true
+  const body = mcpErrorBody(raw)
+  if (!isError || !body) return { ok: false, isError, httpStatus: null, businessCode: null }
+  const explicitHttpStatus = [body.httpStatus, body.status].find((value) => Number.isInteger(value))
+  const httpStatus = explicitHttpStatus ?? (body.code === 400 ? 400 : null)
+  const detailsCode =
+    body.details &&
+    typeof body.details === 'object' &&
+    !Array.isArray(body.details) &&
+    Number.isInteger(body.details.code)
+      ? body.details.code
+      : null
+  const businessCode = Number.isInteger(body.businessCode)
+    ? body.businessCode
+    : detailsCode ??
+      (httpStatus === 400 && Number.isInteger(body.code) && body.code !== 400 ? body.code : null)
+  return { ok: httpStatus === 400 && businessCode === 2057, isError, httpStatus, businessCode }
 }
 
 function evaluateMcpCase(check, raw) {
@@ -974,8 +1233,18 @@ function evaluateMcpCase(check, raw) {
     }
   }
   if (check.expect.kind === 'error') {
-    const ok = raw.isError === true && /(?:2057|"code"\s*:\s*400|\b400\b)/.test(String(raw.text))
-    return { ok, detail: `isError=${raw.isError} text=${String(raw.text).slice(0, 300)}` }
+    const attribution = mcpErrorAttribution(raw)
+    return {
+      ok: attribution.ok,
+      detail:
+        `isError=${attribution.isError} httpStatus=${attribution.httpStatus ?? 'missing'} ` +
+        `businessCode=${attribution.businessCode ?? 'missing'}`,
+      attribution: {
+        isError: attribution.isError,
+        httpStatus: attribution.httpStatus,
+        businessCode: attribution.businessCode,
+      },
+    }
   }
   return { ok: false, detail: `unknown expectation ${check.expect.kind}` }
 }
@@ -1072,6 +1341,7 @@ async function runExternalMcp(fixture, token) {
     baseUrl: API_BASE,
     token: mcpData.token,
     expectedProperties: EXPECTED_MCP_PROPERTIES,
+    redactionSecrets: [...redactionSecrets],
     checks: checks.map(({ name, arguments: args }) => ({ name, arguments: args })),
     timeoutSeconds: 90,
   }
@@ -1085,8 +1355,8 @@ async function runExternalMcp(fixture, token) {
   writeJson(join(OUT, 'mcp', 'raw.json'), {
     exitCode: child.status,
     signal: child.signal,
-    stderr: redact(child.stderr ?? '').slice(0, 8000),
-    stdout: redact(child.stdout ?? '').slice(0, 200000),
+    stderr: safePreview(child.stderr ?? '', 8000),
+    stdout: safePreview(child.stdout ?? '', 200000),
   })
   let parsed
   try {
@@ -1097,7 +1367,7 @@ async function runExternalMcp(fixture, token) {
       'mcp/external-execution',
       'FAIL',
       `client exited ${child.status ?? child.signal} with non-JSON output: ${error.message}; ` +
-        redact(child.stderr ?? '').slice(0, 300),
+        safePreview(child.stderr ?? '', 300),
     )
     return
   }
@@ -1118,16 +1388,16 @@ async function runExternalMcp(fixture, token) {
     const rawName = check.expect.kind === 'schema' ? 'schema' : check.name
     const raw = byName.get(rawName)
     const evaluated = evaluateMcpCase(check, raw)
-    caseRecord(check.name, evaluated.ok ? 'PASS' : 'FAIL', evaluated.detail, {
-      arguments: check.arguments,
-      result: raw?.data ?? null,
-    })
+    const evidence =
+      check.expect.kind === 'error'
+        ? { arguments: check.arguments, attribution: evaluated.attribution ?? null }
+        : { arguments: check.arguments, result: raw?.data ?? null }
+    caseRecord(check.name, evaluated.ok ? 'PASS' : 'FAIL', evaluated.detail, evidence)
     mcpCases.push({
       name: check.name,
       status: evaluated.ok ? 'PASS' : 'FAIL',
       detail: evaluated.detail,
-      arguments: check.arguments,
-      result: raw?.data ?? null,
+      ...evidence,
     })
   }
   writeJson(join(OUT, 'mcp', 'cases.json'), mcpCases)
@@ -1326,12 +1596,343 @@ async function checkStaticServerOriginForm(check) {
         proxiedJson?.data?.ok === true &&
         upstreamHits.length === 1 &&
         upstreamHits[0].url === '/api/v1/calendar/tasks?probe=1',
-      `status=${proxied.status} upstream=${upstreamHits.map((hit) => hit.url).join(',')} body=${proxiedText.slice(0, 80)}`,
+      `status=${proxied.status} upstream=${upstreamHits.map((hit) => hit.url).join(',')} body=${safePreview(proxiedText, 80)}`,
     )
   } finally {
     if (server) await server.close()
     await new Promise((resolvePromise) => upstream.close(resolvePromise))
     rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+async function listenLoopback(server) {
+  await new Promise((resolvePromise, rejectPromise) => {
+    server.once('error', rejectPromise)
+    server.listen(0, '127.0.0.1', resolvePromise)
+  })
+  return `http://127.0.0.1:${server.address().port}`
+}
+
+function secretVariants(secret) {
+  return [
+    secret,
+    encodeURIComponent(secret),
+    JSON.stringify(secret).slice(1, -1),
+    Buffer.from(secret, 'utf8').toString('base64'),
+    Buffer.from(secret, 'utf8').toString('base64url'),
+  ].filter(Boolean)
+}
+
+function secretFragments(secret) {
+  return [
+    secret.slice(0, 10),
+    secret.slice(10, 20),
+    secret.slice(20, 30),
+    secret.slice(-10),
+  ].filter(Boolean)
+}
+
+function runChildProcess(args, env, timeout = 30000) {
+  return new Promise((resolvePromise) => {
+    const child = spawn(process.execPath, args, {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const stdout = []
+    const stderr = []
+    let settled = false
+    const timer = setTimeout(() => {
+      if (!settled) child.kill('SIGKILL')
+    }, timeout)
+    child.stdout.on('data', (chunk) => stdout.push(String(chunk)))
+    child.stderr.on('data', (chunk) => stderr.push(String(chunk)))
+    child.once('error', (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolvePromise({ status: null, signal: null, stdout: stdout.join(''), stderr: stderr.join(''), error })
+    })
+    child.once('close', (code, signal) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolvePromise({ status: code, signal, stdout: stdout.join(''), stderr: stderr.join('') })
+    })
+  })
+}
+
+function checkBoundaryRedaction(check) {
+  const dir = mkdtempSync(join(tmpdir(), 'pim-r04-boundary-self-test-'))
+  const secret = `SYN-BOUNDARY-"/&?=+${randomBytes(12).toString('hex')}`
+  const previousCaseCount = cases.length
+  registerSecret(secret)
+  try {
+    const limit = 300
+    const payload = `${'A'.repeat(limit - 20)}${secret}${'B'.repeat(120)}`
+    const rawText = `${'C'.repeat(250)}${secret}${'D'.repeat(120)}`
+    const evaluated = evaluateMcpCase(
+      { name: 'synthetic/boundary', expect: { kind: 'error' } },
+      { isError: true, text: JSON.stringify({ code: 400, error: rawText, details: { code: 2057 } }) },
+    )
+    const output = captureProcessOutput(() => {
+      caseRecord('synthetic/boundary-redaction', 'FAIL', evaluated.detail, {
+        preview: safePreview(payload, limit),
+      })
+      log(`synthetic boundary ${safePreview(payload, limit)}`)
+      warn(`synthetic boundary error ${safePreview(payload, limit)}`)
+    })
+    mkdirSync(join(dir, 'mcp'), { recursive: true })
+    writeJson(
+      join(dir, 'summary.json'),
+      buildSummary(
+        {
+          ...runtime,
+          browser: safePreview(payload, limit),
+          externalMcp: safePreview(payload, limit),
+        },
+        {
+          finishedAt: '2026-12-13T00:00:00.000Z',
+          counts: { pass: 0, fail: 1, blocked: 0, notVerified: 0 },
+          result: 'FAIL',
+        },
+      ),
+    )
+    writeJson(join(dir, 'fixture.json'), { preview: safePreview(payload, limit) })
+    writeJson(join(dir, 'mcp', 'raw.json'), {
+      stdout: safePreview(payload, limit),
+      stderr: safePreview(payload, limit),
+    })
+    writeJson(join(dir, 'cases.json'), cases)
+    writeFileSync(
+      join(dir, 'requests.jsonl'),
+      `${JSON.stringify(sanitizeArtifactValue({ query: `token=${payload}` }))}\n`,
+      'utf8',
+    )
+    const artifactText = ['summary.json', 'fixture.json', 'cases.json', 'requests.jsonl', 'mcp/raw.json']
+      .map((name) => readFileSync(join(dir, name), 'utf8'))
+      .join('\n')
+    const combined = `${artifactText}\n${output.stdout}\n${output.stderr}`
+    const leaked = [...secretVariants(secret), ...secretFragments(secret)].filter((value) =>
+      combined.includes(value),
+    )
+    check(
+      'diagnostic-redaction-before-truncation',
+      leaked.length === 0 && combined.includes('[REDACTED]'),
+      `summary+fixture+cases+requests+mcp-raw+stdout+stderr leaked=${leaked.length}`,
+    )
+  } finally {
+    redactionSecrets.delete(secret)
+    cases.length = previousCaseCount
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function checkPythonRedaction(check) {
+  const secret = `SYN-PY-"/&?=+${randomBytes(12).toString('hex')}`
+  const limit = 300
+  const payload = {
+    secrets: [secret],
+    limit,
+    text: `${'A'.repeat(limit - 20)}${secret}${'B'.repeat(120)}`,
+    error: `${'C'.repeat(limit - 20)}${secret}${'D'.repeat(120)}`,
+  }
+  const child = spawnSync('python3', ['-c', MCP_PY], {
+    input: JSON.stringify(payload),
+    encoding: 'utf8',
+    timeout: 30000,
+    env: { ...process.env, PIM_QA_MCP_REDACTION_SELFTEST: '1' },
+  })
+  const combined = `${child.stdout ?? ''}\n${child.stderr ?? ''}`
+  const leaked = [...secretVariants(secret), ...secretFragments(secret)].filter((value) =>
+    combined.includes(value),
+  )
+  check(
+    'python-preview-redaction-boundary',
+    child.status === 0 && leaked.length === 0 && combined.includes('[REDACTED]'),
+    `status=${child.status} leaked=${leaked.length}`,
+  )
+}
+
+async function checkNoDefaultRegistration(check) {
+  const hits = []
+  const server = createHttpServer((req, res) => {
+    hits.push(`${req.method} ${req.url}`)
+    res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ code: 403, message: 'synthetic no-registration server' }))
+  })
+  const base = await listenLoopback(server)
+  const dir = mkdtempSync(join(tmpdir(), 'pim-r04-account-self-test-'))
+  const env = {
+    ...process.env,
+    PIM_QA_API_BASE: base,
+    PIM_QA_OUT: join(dir, 'out'),
+    PIM_QA_BROWSER: '0',
+    PIM_QA_MCP: '0',
+    PIM_QA_TAG: 'r04-selftest-no-account',
+  }
+  delete env.PIM_QA_USERNAME
+  delete env.PIM_QA_PASSWORD
+  delete env.PIM_QA_WEB_BASE
+  try {
+    const runChild = await runChildProcess([process.argv[1]], env)
+    const runHits = [...hits]
+    hits.length = 0
+    const checkChild = await runChildProcess([process.argv[1], '--check'], env)
+    const checkHits = [...hits]
+    const runText = `${runChild.stdout ?? ''}\n${runChild.stderr ?? ''}`
+    const checkText = `${checkChild.stdout ?? ''}\n${checkChild.stderr ?? ''}`
+    check(
+      'default-account-no-registration',
+      runChild.status === 2 && runHits.length === 0 && /PIM_QA_USERNAME|isolated account/i.test(runText),
+      `exit=${runChild.status} requests=${JSON.stringify(runHits)}`,
+    )
+    check(
+      'check-account-prerequisite',
+      checkChild.status === 2 && checkHits.length === 0 && /PIM_QA_USERNAME|PIM_QA_PASSWORD|BLOCKED/i.test(checkText),
+      `exit=${checkChild.status} requests=${JSON.stringify(checkHits)}`,
+    )
+  } finally {
+    await new Promise((resolvePromise) => server.close(resolvePromise))
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+async function checkRedirectAndFinalTarget(check) {
+  const targetHits = []
+  const target = createHttpServer((req, res) => {
+    targetHits.push(req.url)
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ code: 0, data: { ok: true } }))
+  })
+  const targetBase = await listenLoopback(target)
+  const sourceHits = []
+  const source = createHttpServer((req, res) => {
+    sourceHits.push(`${req.method} ${req.url}`)
+    res.writeHead(302, { location: `${targetBase}/api/v1/auth/login` })
+    res.end()
+  })
+  const sourceBase = await listenLoopback(source)
+  try {
+    let redirectError = null
+    try {
+      await apiCall('/api/v1/auth/login', {
+        method: 'POST',
+        body: { username: 'synthetic', password: 'synthetic' },
+        base: sourceBase,
+      })
+    } catch (error) {
+      redirectError = error
+    }
+    check(
+      'redirect-manual-3xx',
+      targetHits.length === 0 &&
+        sourceHits.length === 1 &&
+        redirectError instanceof ConfigError &&
+        /redirect/i.test(redirectError.message),
+      `targetHits=${targetHits.length} sourceHits=${sourceHits.length} error=${redirectError?.message ?? 'none'}`,
+    )
+  } finally {
+    await new Promise((resolvePromise) => target.close(resolvePromise))
+    await new Promise((resolvePromise) => source.close(resolvePromise))
+  }
+
+  const okHits = []
+  const okServer = createHttpServer((req, res) => {
+    okHits.push(req.url)
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ version: '1.0.0-synthetic' }))
+  })
+  const okBase = await listenLoopback(okServer)
+  try {
+    const result = await apiCall('/api/version?probe=1', { base: okBase })
+    check(
+      'api-final-target-binding',
+      result.status === 200 &&
+        result.finalUrl === `${okBase}/api/version?probe=1` &&
+        okHits.length === 1,
+      `status=${result.status} final=${result.finalUrl ?? 'missing'} hits=${okHits.length}`,
+    )
+  } finally {
+    await new Promise((resolvePromise) => okServer.close(resolvePromise))
+  }
+}
+
+async function checkBrowserTargets(check) {
+  let originError = null
+  try {
+    assertSameOrigin('http://127.0.0.1:3301', 'http://127.0.0.1:3302/login', 'synthetic browser')
+  } catch (error) {
+    originError = error
+  }
+  check(
+    'browser-final-origin',
+    sameOrigin('http://127.0.0.1:3301', 'http://127.0.0.1:3301/today') &&
+      !sameOrigin('http://127.0.0.1:3301', 'http://127.0.0.1:3302/today') &&
+      !sameOrigin('http://127.0.0.1:3301', 'https://evil.example/today') &&
+      originError instanceof ConfigError,
+    'navigation must stay on the approved Web origin',
+  )
+  check(
+    'browser-api-proxy-binding',
+    browserApiRequestApproved(
+      'http://127.0.0.1:3301',
+      'http://127.0.0.1:3301/api/v1/calendar/tasks',
+    ) &&
+      !browserApiRequestApproved(
+        'http://127.0.0.1:3301',
+        'http://127.0.0.1:3302/api/v1/calendar/tasks',
+      ) &&
+      !browserApiRequestApproved(
+        'http://127.0.0.1:3301',
+        'https://evil.example/api/v1/calendar/tasks',
+      ),
+    'browser /api requests must stay on the approved proxy origin',
+  )
+
+  const versionPayload = {
+    version: '1.0.0-synthetic',
+    capabilities: ['r04'],
+    web: { version: 'web-synthetic', gitSha: 'abc123' },
+  }
+  const direct = createHttpServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify(versionPayload))
+  })
+  const directBase = await listenLoopback(direct)
+  const proxyHits = []
+  const proxy = createHttpServer((req, res) => {
+    proxyHits.push(req.url)
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify(versionPayload))
+  })
+  const proxyBase = await listenLoopback(proxy)
+  const mismatch = createHttpServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ ...versionPayload, version: '9.9.9-other' }))
+  })
+  const mismatchBase = await listenLoopback(mismatch)
+  try {
+    const bound = await verifyWebProxyTarget(proxyBase, directBase)
+    let mismatchError = null
+    try {
+      await verifyWebProxyTarget(mismatchBase, directBase)
+    } catch (error) {
+      mismatchError = error
+    }
+    check(
+      'web-proxy-target-identity',
+      bound?.status === 200 && proxyHits.length === 1,
+      `status=${bound?.status} proxyHits=${proxyHits.length}`,
+    )
+    check(
+      'web-proxy-target-mismatch',
+      mismatchError instanceof ConfigError,
+      `error=${mismatchError?.message ?? 'none'}`,
+    )
+  } finally {
+    await new Promise((resolvePromise) => direct.close(resolvePromise))
+    await new Promise((resolvePromise) => proxy.close(resolvePromise))
+    await new Promise((resolvePromise) => mismatch.close(resolvePromise))
   }
 }
 
@@ -1349,7 +1950,8 @@ async function runSelfTests() {
   check(
     'main-request',
     isMainTaskRequest('http://127.0.0.1/api/v1/calendar/tasks?taskBookId=b&pageSize=100') &&
-      !isMainTaskRequest('http://127.0.0.1/api/v1/calendar/tasks?pageSize=100'),
+      !isMainTaskRequest('http://127.0.0.1/api/v1/calendar/tasks?pageSize=100') &&
+      !isMainTaskRequest('http://127.0.0.1/api/v1/calendar/tasks?taskBookId=b&pageSize=20'),
     'only task-book scoped paged requests are selected',
   )
   check(
@@ -1364,6 +1966,34 @@ async function runSelfTests() {
   )
   check('expected-schema', sameOrdered([...EXPECTED_MCP_PROPERTIES].sort(), EXPECTED_MCP_PROPERTIES), 'MCP get_tasks property list is sorted')
   check(
+    'mcp-conflict-exact-2057',
+    (() => {
+      const conflictCheck = { name: 'synthetic/conflict', expect: { kind: 'error' } }
+      const exact = evaluateMcpCase(conflictCheck, {
+        isError: true,
+        text: JSON.stringify({
+          code: 400,
+          error: 'HTTP 400: status and statuses conflict',
+          details: { code: 2057, message: 'status and statuses cannot both be provided' },
+        }),
+      })
+      const broad = evaluateMcpCase(conflictCheck, {
+        isError: true,
+        text: JSON.stringify({ code: 400, error: 'some unrelated 400' }),
+      })
+      const wrongBusiness = evaluateMcpCase(conflictCheck, {
+        isError: true,
+        text: JSON.stringify({ code: 400, error: 'HTTP 400', details: { code: 2009 } }),
+      })
+      const notError = evaluateMcpCase(conflictCheck, {
+        isError: false,
+        text: JSON.stringify({ code: 400, details: { code: 2057 } }),
+      })
+      return exact.ok && !broad.ok && !wrongBusiness.ok && !notError.ok
+    })(),
+    'only structured HTTP 400 with business code 2057 is accepted',
+  )
+  check(
     'request-sequence-http-order',
     (() => {
       const entries = [
@@ -1372,6 +2002,12 @@ async function runSelfTests() {
           path: '/api/v1/calendar/tasks',
           query: '?taskBookId=A&pageSize=100&status=NEEDS-ACTION',
           status: 200,
+        },
+        {
+          method: 'GET',
+          path: '/api/v1/calendar/tasks',
+          query: '?taskBookId=A&pageSize=20&status=COMPLETED',
+          status: 500,
         },
         {
           method: 'GET',
@@ -1396,6 +2032,11 @@ async function runSelfTests() {
   )
   checkSummarySerialization(check)
   await checkStaticServerOriginForm(check)
+  checkBoundaryRedaction(check)
+  checkPythonRedaction(check)
+  await checkNoDefaultRegistration(check)
+  await checkRedirectAndFinalTarget(check)
+  await checkBrowserTargets(check)
   if (failures.length > 0) process.exit(1)
 }
 
@@ -1409,10 +2050,16 @@ async function runCheck() {
     browser: 'CHECK-ONLY',
     externalMcp: 'CHECK-ONLY',
   }
+  const account = resolveAccountConfig()
+  report.account = account.ok
+    ? 'CONFIGURED: isolated account credentials present'
+    : `BLOCKED: ${account.reason}`
+  if (!account.ok) report.configError = account.reason
   try {
     assertPaths()
   } catch (error) {
-    report.configError = error instanceof Error ? error.message : String(error)
+    const message = error instanceof Error ? error.message : String(error)
+    report.configError = report.configError ? `${report.configError}; ${message}` : message
   }
   if (!WEB_BASE_INPUT && !existsSync(join(DIST, 'index.html'))) {
     report.browser = 'BLOCKED: dist/index.html missing (run npm run build)'
@@ -1437,8 +2084,9 @@ async function runCheck() {
     encoding: 'utf8',
     timeout: 30000,
   })
-  report.mcpClientSyntax = pySyntax.status === 0 ? 'valid' : `invalid: ${(pySyntax.stderr ?? '').slice(0, 300)}`
+  report.mcpClientSyntax = pySyntax.status === 0 ? 'valid' : `invalid: ${safePreview(pySyntax.stderr ?? '', 300)}`
   report.plannedCases = [
+    'browser/api-origin-guard',
     'browser/dual-status',
     'browser/clear-status',
     'browser/request-sequence',
@@ -1460,12 +2108,13 @@ async function runCheck() {
 }
 
 async function run() {
+  const accountConfig = requireAccountConfig()
   assertPaths()
   log(`R04 QA tag: ${TAG}`)
   log(`API: ${API_BASE}`)
   log(`Artifacts: ${OUT}`)
 
-  const account = await registerOrLogin()
+  const account = await login(accountConfig)
   const fixture = await prepareFixture(account.token)
   writeJson(join(OUT, 'fixture.json'), {
     tag: TAG,
@@ -1482,7 +2131,11 @@ async function run() {
     await runExternalMcp(fixture, account.token)
   } catch (error) {
     runtime.externalMcp = 'FAILED'
-    caseRecord('mcp/external-execution', 'FAIL', error instanceof Error ? error.message : String(error))
+    caseRecord(
+      'mcp/external-execution',
+      'FAIL',
+      safePreview(error instanceof Error ? error.message : String(error), 1000),
+    )
   }
 
   const failures = cases.filter((item) => item.status === 'FAIL')
@@ -1524,7 +2177,9 @@ async function run() {
 if (HELP) {
   log(`Usage: node scripts/qa-r04-browser-mcp.mjs [--check|--self-test]
 
-Required: PIM_QA_API_BASE pointing at an isolated loopback API.
+Required: PIM_QA_API_BASE pointing at an isolated loopback API and
+PIM_QA_USERNAME/PIM_QA_PASSWORD for an authorized isolated account
+(public registration is not used).
 Build the Web first (npm run build) or set PIM_QA_WEB_BASE.
 Install Chromium (npx playwright install --with-deps chromium) and the official
 Python MCP SDK (python3 -m pip install "mcp>=1,<3") for full execution.
@@ -1537,7 +2192,7 @@ Artifacts go to PIM_QA_OUT (default: a temporary directory).`)
   try {
     await run()
   } catch (error) {
-    warn(redact(error instanceof Error ? error.stack ?? error.message : String(error)))
+    warn(safePreview(error instanceof Error ? error.stack ?? error.message : String(error), 4000))
     process.exitCode = 2
   }
 }
