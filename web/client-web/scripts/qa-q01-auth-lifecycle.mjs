@@ -116,7 +116,7 @@ const ENUM_FIELDS = {
   error: new Set([
     'browser-exception', 'missing-env', 'upstream-response-invalid',
     'stack-mismatch', 'refresh-unbound', 'initialize-rejected',
-    'initialize-unknown', 'post-write-verify-failed',
+    'initialize-unknown', 'initialize-unexpected', 'post-write-verify-failed',
   ]),
   role: new Set(['admin', 'user']),
   method: new Set(['GET', 'POST']),
@@ -403,7 +403,8 @@ function writeOutcomeClass(input) {
   if (!input.postSent) return 'not-executed'
   if (input.status === 201) return 'committed'
   if (input.status === 400 || input.status === 404 || input.status === 429) return 'rejected'
-  return 'unknown'
+  if (input.status === null || input.status === undefined) return 'unknown'
+  return 'unexpected'
 }
 
 /**
@@ -422,6 +423,12 @@ function summarizeOutcome(state) {
     return {
       kind: 'post-write-verify-failed', exitCode: 2, stepName,
       summary: '已写入后核验失败（管理员已创建，后置核验未通过）',
+    }
+  }
+  if (state.writePhase === 'unexpected') {
+    return {
+      kind: 'initialize-unexpected', exitCode: 2, stepName,
+      summary: '初始化返回非预期状态（请求已发出，管理员是否已创建未知）',
     }
   }
   if (state.writePhase === 'unknown') {
@@ -592,14 +599,17 @@ function safeErrorKind(error) {
   if (message === 'refresh-unbound') return 'refresh-unbound'
   if (message === 'initialize-rejected') return 'initialize-rejected'
   if (message === 'initialize-unknown') return 'initialize-unknown'
+  if (message === 'initialize-unexpected') return 'initialize-unexpected'
   if (message === 'post-write-verify-failed') return 'post-write-verify-failed'
   return 'browser-exception'
 }
 
 /**
- * 初始化响应关联谓词（第五轮 Minor 1）：除路径与 POST 外，必须同为已验证
- * preview origin，且响应须归属本轮记录到的 Request 对象身份（同一发起请求
- * 的响应才计入；异源或无关请求的同路径响应一律不计）。
+ * 初始化响应关联谓词（第五轮 Minor 1、第六轮 Minor 1）：除路径与 POST 外，
+ * 必须同为已验证 preview origin，且响应须归属本轮记录到的 Request 对象
+ * 身份（同一发起请求的响应才计入；异源或无关请求的同路径响应一律不计）。
+ * expectedRequestRef 尚无登记（本轮 POST 尚未发出）时 fail closed，登记前
+ * 同源同路径响应绝不计入本轮回执。
  */
 function makeInitializePredicate(page, expectedRequestRef) {
   return (response) => {
@@ -609,9 +619,8 @@ function makeInitializePredicate(page, expectedRequestRef) {
       if (url.pathname !== '/api/setup/initialize') return false
       const request = response.request()
       if (request.method() !== 'POST') return false
-      if (expectedRequestRef.current !== null && request !== expectedRequestRef.current) {
-        return false
-      }
+      if (expectedRequestRef.current === null) return false
+      if (request !== expectedRequestRef.current) return false
       return true
     } catch { return false }
   }
@@ -622,7 +631,7 @@ function makeInitializePredicate(page, expectedRequestRef) {
  * 在下一次提交时以 WeakMap 身份登记为 expectedRequestRef，仅响应回填时
  * 精确命中同一对象。无关请求的响应不进入写入结果判定。
  */
-function trackInitializeRequest(page, registry) {
+function trackInitializeRequest(page, registry, onSent) {
   page.on('request', (req) => {
     try {
       const url = new URL(req.url())
@@ -630,20 +639,59 @@ function trackInitializeRequest(page, registry) {
         && url.pathname === '/api/setup/initialize'
         && req.method() === 'POST') {
         registry.current = req
+        if (typeof onSent === 'function') onSent(req)
       }
     } catch { /* 忽略非本页请求 */ }
   })
 }
 
 /**
- * 驱动一次控制流场景（第五轮 Minor 2）：预检 →（可能）提交 → 回执 → 汇总，
- * 全程走真实函数路径。deps 注入隔离栈双路只读表面与初始化响应观察结果，
- * 以便在不启动浏览器的前提下断言初始化请求计数、退出码与安全文案。
- * 返回 {initializePostCount, outcome}：前者只在通过回执门并真正发出
- * 提交后才递增；后者由 summarizeOutcome 合成。
+ * 初始化提交与回执归类共用同一控制流（第六轮 Important 2/3、Minor 2）：
+ * 主流程与自检共用本函数。deps.click 发起点击；deps.waitStatus 以有界
+ * 等待返回该请求响应状态或 null（未取得回执）。onObserve 在观察到响应
+ * 的同一时刻回调，供主流程立即保留 committed；请求是否真实发出由
+ * deps.postSent 回填登记（点击前为 false，请求事件到达时置 true）。
+ * 点击在请求发出前失败 → not-executed；已发出无回执 → unknown；观察到
+ * 201 后点击抛错 → committed。返回 {phase, status}，状态分类只由真实
+ * 发出与真实回执更新，不在点击前预置。
+ */
+async function submitInitialize(deps, state) {
+  const postRef = { sent: false }
+  const markSent = () => { postRef.sent = true }
+  if (typeof deps.onSentReady === 'function') deps.onSentReady(markSent)
+  const onObserve = deps.onObserve ?? (() => {})
+  const observe = async () => {
+    const status = await deps.waitStatus()
+    if (status !== null) onObserve(status)
+    return status
+  }
+  let clickError = null
+  const clickPromise = (async () => {
+    try { await deps.click(postRef, markSent) } catch (error) { clickError = error }
+  })()
+  const status = await observe()
+  await clickPromise
+  if (state.writePhase === 'committed') return { phase: 'committed', status }
+  if (clickError !== null && !postRef.sent) {
+    state.writePhase = 'not-executed'
+    return { phase: 'not-executed', status }
+  }
+  const phase = writeOutcomeClass({ postSent: postRef.sent, status })
+  state.writePhase = phase
+  return { phase, status }
+}
+
+/**
+ * 驱动一次控制流场景（第五轮 Minor 2、第六轮 Minor 2）：预检 → 经共用
+ * submitInitialize 发起真实点击 → 同一观察与外层汇总顺序。deps 注入隔离
+ * 栈双路表面、click 行为（发出请求/点击前失败/201 后抛错）与观察回执。
+ * 返回 {initializePostCount, errorKind, caseOk, outcome}：计数只在请求
+ * 真实发出后递增；caseOk 镜像主流程 CASE_CREATE（committed 才可能 PASS）。
  */
 async function runPreWriteAndSubmit(deps) {
   let initializePostCount = 0
+  let errorKind = null
+  let caseOk = false
   const gate = {
     receipt: deps.receipt,
     apiBase: deps.apiBase,
@@ -669,24 +717,45 @@ async function runPreWriteAndSubmit(deps) {
     postWriteVerified: false,
   }
   if (!preWriteGateOk(gate)) {
-    return { initializePostCount, outcome: summarizeOutcome(state) }
+    return {
+      initializePostCount, errorKind: 'stack-mismatch', caseOk,
+      outcome: summarizeOutcome(state),
+    }
   }
-  // 通过回执门后才允许发出初始化提交；计数只在此递增。
-  initializePostCount += 1
-  const observed = await deps.observeInitialize()
-  state.writePhase = writeOutcomeClass({
-    postSent: true,
-    status: observed === null ? null : observed.status,
-  })
+  const { phase, status } = await submitInitialize({
+    click: async (postRef, markSent) => {
+      await deps.click(postRef, () => { markSent(); initializePostCount += 1 })
+    },
+    waitStatus: async () => {
+      const observed = await deps.observeInitialize()
+      return observed === null ? null : observed.status
+    },
+    onObserve: (observedStatus) => {
+      if (observedStatus === 201) state.writePhase = 'committed'
+    },
+  }, state)
+  if (phase === 'rejected' || phase === 'unexpected') {
+    errorKind = phase === 'rejected' ? 'initialize-rejected' : 'initialize-unexpected'
+    return { initializePostCount, errorKind, caseOk, outcome: summarizeOutcome(state) }
+  }
+  if (phase !== 'committed') {
+    errorKind = phase === 'unknown' ? 'initialize-unknown' : 'stack-mismatch'
+    return { initializePostCount, errorKind, caseOk, outcome: summarizeOutcome(state) }
+  }
+  caseOk = true
   if (state.writePhase === 'committed') {
     try {
-      state.postWriteVerified = await deps.verifyAfterWrite()
+      state.postWriteVerified = await deps.verifyAfterWrite({ phase, status })
       if (!state.postWriteVerified) state.writePhase = 'committed'
     } catch {
       state.postWriteVerified = false
+      errorKind = 'post-write-verify-failed'
     }
   }
-  return { initializePostCount, outcome: summarizeOutcome(state) }
+  if (state.postWriteVerified === false && errorKind === null) {
+    errorKind = 'post-write-verify-failed'
+  }
+  return { initializePostCount, errorKind, caseOk, outcome: summarizeOutcome(state) }
 }
 
 if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('--self-test')) {
@@ -780,19 +849,29 @@ if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('-
     loopbackOk: true, webVersionGitShaMatch: true,
   }
   const forbiddenSubmit = async () => { throw new Error('不应发出初始化提交') }
+  // 合成点击：正常发出登记；点击前失败不登记、直接抛错；201 后抛错先登记再抛。
+  const sendClick = async (_postRef, markSent) => { markSent() }
+  const preClickFail = async () => { throw new Error('click failed before request') }
+  const post201ClickThrow = async (_postRef, markSent) => {
+    markSent()
+    throw new Error('click failed after 201 observed')
+  }
   const alienInstance = await runPreWriteAndSubmit({
     ...selfBase,
     receipt: { ...selfReceipt, instanceId: 'self-instance-b' },
+    click: forbiddenSubmit,
     observeInitialize: forbiddenSubmit, verifyAfterWrite: async () => true,
   })
   const alienDatabase = await runPreWriteAndSubmit({
     ...selfBase,
     receipt: { ...selfReceipt, databaseName: 'pim_qa_other_db' },
     apiBase: 'http://127.0.0.1:5998',
+    click: forbiddenSubmit,
     observeInitialize: forbiddenSubmit, verifyAfterWrite: async () => true,
   })
   const missingReceipt = await runPreWriteAndSubmit({
     ...selfBase, receipt: null,
+    click: forbiddenSubmit,
     observeInitialize: forbiddenSubmit, verifyAfterWrite: async () => true,
   })
   const gateOk = (r) => r.initializePostCount === 0 && r.outcome.exitCode === 2
@@ -802,27 +881,68 @@ if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('-
     console.error('::error::写前双绑定控制流对照失败')
     process.exit(1)
   }
+  // 点击前失败（请求未发出）：not-executed、计数 0、写前文案、CASE 不记 PASS。
+  const preClickFlow = await runPreWriteAndSubmit({
+    ...selfBase,
+    click: preClickFail,
+    observeInitialize: async () => null,
+    verifyAfterWrite: async () => true,
+  })
+  const preClickOk = preClickFlow.initializePostCount === 0
+    && preClickFlow.outcome.exitCode === 2 && preClickFlow.outcome.kind === 'stack-mismatch'
+    && preClickFlow.outcome.summary.includes('写入前停止')
+    && preClickFlow.outcome.summary.includes('未发出初始化 POST')
+    && preClickFlow.caseOk === false && preClickFlow.errorKind === 'stack-mismatch'
   // 400 明确拒绝：真实路径记 FAIL 后 BLOCKED 退出 2，不得记 PASS。
   const rejectedFlow = await runPreWriteAndSubmit({
     ...selfBase,
+    click: sendClick,
     observeInitialize: async () => ({ status: 400 }),
     verifyAfterWrite: async () => true,
   })
   // 已发出 POST 但无回执：unknown，三分文案不得写“初始化未成功”。
   const unknownFlow = await runPreWriteAndSubmit({
     ...selfBase,
+    click: sendClick,
     observeInitialize: async () => null,
     verifyAfterWrite: async () => true,
   })
+  // 非预期状态（如 500）：已发出但不得误记 PASS，单列 unexpected 退出 2。
+  const unexpectedFlow = await runPreWriteAndSubmit({
+    ...selfBase,
+    click: sendClick,
+    observeInitialize: async () => ({ status: 500 }),
+    verifyAfterWrite: async () => true,
+  })
+  const unexpectedOk = unexpectedFlow.initializePostCount === 1
+    && unexpectedFlow.outcome.exitCode === 2
+    && unexpectedFlow.outcome.kind === 'initialize-unexpected'
+    && unexpectedFlow.outcome.summary.includes('非预期状态')
+    && unexpectedFlow.caseOk === false
+    && unexpectedFlow.errorKind === 'initialize-unexpected'
+  // 观察到 201 后 click 抛错：committed 在观察同一时刻保留，外层归写后失败。
+  const post201ThrowFlow = await runPreWriteAndSubmit({
+    ...selfBase,
+    click: post201ClickThrow,
+    observeInitialize: async () => ({ status: 201 }),
+    verifyAfterWrite: async () => { throw new Error('post-click verify failed') },
+  })
+  const post201Ok = post201ThrowFlow.initializePostCount === 1
+    && post201ThrowFlow.outcome.exitCode === 2
+    && post201ThrowFlow.outcome.kind === 'post-write-verify-failed'
+    && post201ThrowFlow.outcome.summary.includes('已写入后核验失败')
+    && post201ThrowFlow.errorKind === 'post-write-verify-failed'
   // 201 后导航超时：写后失败。
   const navTimeoutFlow = await runPreWriteAndSubmit({
     ...selfBase,
+    click: sendClick,
     observeInitialize: async () => ({ status: 201 }),
     verifyAfterWrite: async () => { throw new Error('navigation timeout') },
   })
   // 201 后核验接口抛错：写后失败。
   const verifyThrowFlow = await runPreWriteAndSubmit({
     ...selfBase,
+    click: sendClick,
     observeInitialize: async () => ({ status: 201 }),
     verifyAfterWrite: async () => { throw new Error('probe failed') },
   })
@@ -839,26 +959,30 @@ if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('-
   const flowOk = (r, kind, summaryPart) => r.initializePostCount === 1
     && r.outcome.exitCode === 2 && r.outcome.kind === kind
     && r.outcome.summary.includes(summaryPart)
-  if (!flowOk(rejectedFlow, 'initialize-rejected', '初始化被明确拒绝')
+  if (!preClickOk || !flowOk(rejectedFlow, 'initialize-rejected', '初始化被明确拒绝')
+    || rejectedFlow.caseOk !== false
     || !flowOk(unknownFlow, 'initialize-unknown', '写入结果未知')
     || unknownFlow.outcome.summary.includes('初始化未成功')
+    || !unexpectedOk || !post201Ok
     || !flowOk(navTimeoutFlow, 'post-write-verify-failed', '已写入后核验失败')
     || !flowOk(verifyThrowFlow, 'post-write-verify-failed', '已写入后核验失败')
     || !lateFlowOk) {
     console.error('::error::初始化控制流对照失败')
     process.exit(1)
   }
-  // Minor 1 响应关联：已验证 origin + 同一 Request 身份才计入；异源同路径
-  // 与无关 Request 的同路径响应都不计（经同一 makeInitializePredicate 路径）。
+  // Minor 1 响应关联：登记前（current=null）fail closed；登记后已验证
+  // origin + 同一 Request 身份才计入；异源与无关 Request 都不计。
   const selfReqRef = { current: null }
   const selfPage = new EventEmitter()
   trackInitializeRequest(selfPage, selfReqRef)
   const predicate = makeInitializePredicate(selfPage, selfReqRef)
   const fakeReq = { method: () => 'POST', url: () => `${VERIFIED_ORIGIN}/api/setup/initialize` }
   const fakeOtherReq = { method: () => 'POST', url: () => `${VERIFIED_ORIGIN}/api/setup/initialize` }
-  selfPage.emit('request', fakeReq)
   const respOf = (req, origin) => ({ url: () => `${origin}/api/setup/initialize`, request: () => req })
-  if (!predicate(respOf(fakeReq, VERIFIED_ORIGIN))
+  const preRegisterRejected = !predicate(respOf(fakeReq, VERIFIED_ORIGIN))
+  selfPage.emit('request', fakeReq)
+  if (!preRegisterRejected
+    || !predicate(respOf(fakeReq, VERIFIED_ORIGIN))
     || predicate(respOf(fakeOtherReq, VERIFIED_ORIGIN))
     || predicate(respOf(fakeReq, 'http://127.0.0.1:5999'))) {
     console.error('::error::初始化响应关联自检失败')
@@ -943,25 +1067,35 @@ try {
   await adminPage.getByLabel('管理员密码').fill(ADMIN_PASSWORD)
   const bootTokenInDom = (await adminPage.locator('body').innerText()).includes(TOKEN)
   check('页面不回显初始化 token 明文', !bootTokenInDom, { bootTokenInDom })
-  // 初始化响应先行分类（第五轮裁决第 2/3 项、Minor 1）：点击前登记本轮
-  // Request 身份；点击后先以有界等待观察该请求的响应（须同为已验证 origin
-  // 且同一 Request 对象），再三分写入结果——明确 400/404/429 为 rejected，
-  // 无回执为 unknown（可能已提交），201 为 committed。确认 committed 的同一
-  // 瞬间立刻记已写入；此后导航/挂载/核验任一抛错都由外层统一归写后失败。
+  // 初始化提交与回执归类（第六轮 Important 2/3、Minor 1/2）：经共用
+  // submitInitialize 发起点击。点击前不预置 writePhase；请求真实发出由
+  // 本页 request 事件回填。观察器一旦确认匹配 201 的同一时刻回调立即记
+  // committed（不等 click 返回），其后 click 抛错仍保留已写入事实。
+  // 谓词在 Request 尚未登记时 fail closed；明确 400/404/429 为 rejected，
+  // 无回执为 unknown，非预期状态单列 unexpected，均不得误记 CASE_CREATE PASS。
   const initializeRequestRef = { current: null }
-  trackInitializeRequest(adminPage, initializeRequestRef)
+  let markInitializeSent = () => {}
+  trackInitializeRequest(adminPage, initializeRequestRef, () => markInitializeSent())
   const initializeResponsePromise = adminPage.waitForResponse(
     makeInitializePredicate(adminPage, initializeRequestRef),
     { timeout: 20_000 },
   ).then((response) => response.status()).catch(() => null)
-  flowState.writePhase = 'unknown'
-  await adminPage.getByRole('button', { name: '创建管理员' }).click()
-  const consumeStatus = await initializeResponsePromise
-  flowState.writePhase = writeOutcomeClass({ postSent: true, status: consumeStatus })
+  const { phase: initializePhase, status: consumeStatus } = await submitInitialize({
+    click: async () => { await adminPage.getByRole('button', { name: '创建管理员' }).click() },
+    waitStatus: () => initializeResponsePromise,
+    onSentReady: (markSent) => { markInitializeSent = markSent },
+    onObserve: (observedStatus) => {
+      if (observedStatus === 201) flowState.writePhase = 'committed'
+    },
+  }, flowState)
+  if (flowState.writePhase !== 'committed') flowState.writePhase = initializePhase
   const rejectedOutcome = flowState.writePhase === 'rejected'
   const unknownOutcome = flowState.writePhase === 'unknown'
+  const unexpectedOutcome = flowState.writePhase === 'unexpected'
   check('初始化写入结果已三分（明确拒绝/无回执未知/已提交）',
-    flowState.writePhase === 'committed' || consumeStatus !== null, {
+    flowState.writePhase === 'committed' || initializePhase === 'rejected'
+      || initializePhase === 'unknown' || initializePhase === 'unexpected'
+      || initializePhase === 'not-executed', {
     pathKey: '/api/setup/status', method: 'POST', status: consumeStatus ?? 0,
     writeAttempted: true, initializeRejected: rejectedOutcome, writeUnknown: unknownOutcome,
     writeCommitted: flowState.writePhase === 'committed',
@@ -974,6 +1108,16 @@ try {
     })
     throw new Error('initialize-rejected')
   }
+  // 非预期 HTTP 状态（非 201/400/404/429）：先记 FAIL 再 BLOCKED，不得记 PASS。
+  if (unexpectedOutcome) {
+    check('初始化返回非预期状态，本用例不得记 PASS', false, {
+      pathKey: '/api/setup/status', method: 'POST', status: consumeStatus ?? 0,
+      initializeRejected: false, writeUnknown: false,
+    })
+    throw new Error('initialize-unexpected')
+  }
+  // 点击在请求发出前失败：未执行，停写且不冒充已发出。
+  if (initializePhase === 'not-executed') throw new Error('stack-mismatch')
   // 已发出 POST 但无回执：结果未知（可能已提交），文案绝不写“初始化未成功”。
   if (unknownOutcome) throw new Error('initialize-unknown')
   // 到此 writePhase === 'committed'：201 已确认。下列等待/挂载/核验若抛错，
@@ -1321,7 +1465,7 @@ try {
   const alreadyCommitted = flowState.writePhase === 'committed'
   const kind = alreadyCommitted ? 'post-write-verify-failed' : rawKind
   const blockedKinds = new Set([
-    'stack-mismatch', 'initialize-rejected', 'initialize-unknown',
+    'stack-mismatch', 'initialize-rejected', 'initialize-unknown', 'initialize-unexpected',
     'post-write-verify-failed',
   ])
   if (blockedKinds.has(kind)) {
