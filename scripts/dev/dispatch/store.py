@@ -251,6 +251,9 @@ def reserve(conn, expected, request):
                            if isinstance(row, dict) and row.get("key") in converted_keys}
     released_map = releases(conn)
     held = claims(conn)
+    # Pre-batch claims drive the recount below: conversions overwrite
+    # `held` in place, so keep a frozen copy of the originals.
+    pre_batch_held = {key: (record[0], record[1]) for key, record in held.items()}
     # Approved binding for a reservable repair: root dispatch/worktree/prs
     # resolved from the existing claim, the released original-PR binding
     # ledger, or the candidate's verified route (launch.dispatch). The
@@ -342,15 +345,14 @@ def reserve(conn, expected, request):
     # state. A batch row whose key matches a settled row in the *other*
     # lane (e.g. a new->repair conversion of a stopped incumbent) is a
     # new occupant of its lane and counts once.
-    settled_by_key = {row["key"]: row for row in settled}
     batch_is_new = {}
     for row in batch_rows:
         # A conversion incumbent keeps its key on the batch side while
-        # its pre-conversion row still sits in final_rows under the same
-        # key, so settled_by_key never sees it. Look at the pre-batch
-        # snapshot instead: held (taken before conversions are applied)
-        # still carries the incumbent in its original lane/state.
-        prior_claim = held.get(row["key"], (None, None))[0]
+        # its pre-conversion row sits in final_rows under the same key
+        # (placed last by ORDER BY), so a settled-side lookup never
+        # sees it. pre_batch_held keeps the incumbent's original
+        # lane/state from before this transaction applied conversions.
+        prior_claim = pre_batch_held.get(row["key"], (None, None))[0]
         seated_here = False
         if prior_claim is not None and not currently_stopped(prior_claim):
             seated_here = is_repair_row(prior_claim) == is_repair_row(row)
