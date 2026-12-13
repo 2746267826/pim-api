@@ -32,15 +32,24 @@
  * - Web must serve /api/version through the same formal build entry; its response identity
  *   is compared item-by-item with the direct manifest API, /web-version.json must match the
  *   API-embedded Web build, and browser requests must stay on the Web origin.
- * - Before the first /login navigation, a restrictive preflight route permits only same-origin,
- *   credential-free GET/HEAD API probes. Login, write and cross-origin requests are aborted
- *   before transport, and any blocked attempt fails the preflight before seed credentials.
- * - After the build-identity probe, the browser is bound to the manifest seed API: every
- *   browser /api request is forwarded to manifest.apiBase through a guard that re-checks the
- *   seed identity before forwarding. A missing or mismatched binding fails before credentials,
- *   login, model writes or processing/start. Upstream redirects are rejected inside the proxy,
- *   and the actual processing/start body must match the selected seed note/version/owner.
- *   resumePending or recycleStopped recovery has no verified task target and fails closed.
+ * - One restrictive route is installed before the first /login navigation and stays active
+ *   through the build-identity probes, seed-proxy handoff, and final model health probe. During
+ *   that phase only same-origin, credential-free GET/HEAD resources and probes are admitted;
+ *   login, write, cross-origin and unreadable-header requests are aborted before transport.
+ *   Upstream 3xx and any Location response is converted to a failure with no Location. A late
+ *   request during the handoff is still screened. Only after every prerequisite passes is the
+ *   route switch made explicit and the bound work-phase proxy enabled.
+ * - In the work phase every browser /api request is forwarded to manifest.apiBase through the
+ *   seed binding, and the binding plus first-failure state are re-checked after all asynchronous
+ *   work and immediately before the upstream fetch. A missing or mismatched binding fails before
+ *   credentials, login, model writes or processing/start. All upstream 3xx and any Location
+ *   response are rejected. processing/start must use the canonical route; case, MCP, encoded,
+ *   trailing-slash and other unapproved forms fail closed. The actual body may contain one
+ *   unambiguous noteId/versionId identity, is validated against the selected seed sample and
+ *   re-serialized before forwarding. resumePending or recycleStopped recovery has no verified
+ *   task target and fails closed.
+ * - After browser login the browser session is proved through /api/v1/auth/me and must match the
+ *   preselected manifest owner; later sensitive browser writes must use that verified session.
  * - The model defaults to a disposable loopback fake-ai-server owned by this process. PID,
  *   port, /health and the baseUrl saved into model-settings are recorded and cross-checked.
  * - When the selected note needs a new ASR task, the effective account/global cloud route is
@@ -88,7 +97,8 @@ const MODEL_ALLOWLIST_KEYS = 'modelBaseUrls / isolation.modelBaseUrls / '
   + 'seedIsolation.modelBaseUrls / isolationModelBaseUrls'
 const ASR_CLOUD_ROUTES = new Set(['cloud-asr', 'cloud-multimodal'])
 const EMPTY_GUID = '00000000-0000-0000-0000-000000000000'
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+const PROCESSING_START_CANONICAL_PATH = '/api/v1/native-notes/processing/start'
+const PROCESSING_START_SUFFIX = /\/processing\/start\/?$/
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 const overallLabels = {
@@ -282,12 +292,18 @@ function createSeedBinding({ manifest, api, web }) {
 function buildSeedApiTarget(api, sourceUrl) {
   const target = new URL(`${api.base}${sourceUrl.pathname}${sourceUrl.search}`)
   assert.equal(target.origin, api.origin, `种子 API 目标 origin 不匹配：${target.origin}`)
-  const expectedPrefix = `${api.path}/api`
+  const targetPath = target.pathname.toLowerCase()
+  const expectedPrefix = `${api.path}/api`.toLowerCase()
   assert.ok(
-    target.pathname === expectedPrefix || target.pathname.startsWith(`${expectedPrefix}/`),
+    targetPath === expectedPrefix || targetPath.startsWith(`${expectedPrefix}/`),
     `种子 API 目标路径越界：${target.pathname}`,
   )
   return target
+}
+
+function isApiPath(pathname) {
+  const lower = pathname.toLowerCase()
+  return lower === '/api' || lower.startsWith('/api/')
 }
 
 function createGuardedApi({ apiBase, transport, fetchImpl = fetch }) {
@@ -329,10 +345,41 @@ function createGuardedApi({ apiBase, transport, fetchImpl = fetch }) {
   }
 }
 
-async function forwardBrowserApiRequest({ request, target, fetchImpl = fetch }) {
-  const sourceHeaders = await request.allHeaders()
+function headerValue(headers, name) {
+  if (!headers) return null
+  if (typeof headers.get === 'function') return headers.get(name)
+  const key = Object.keys(headers).find((candidate) => candidate.toLowerCase() === name)
+  return key === undefined ? null : headers[key]
+}
+
+function hasHeader(headers, name) {
+  if (!headers) return false
+  if (typeof headers.has === 'function') return headers.has(name)
+  return Object.keys(headers).some((candidate) => candidate.toLowerCase() === name)
+}
+
+function assertUpstreamResponseAllowed(status, headers, label) {
+  assert.ok(
+    !(status >= 300 && status < 400),
+    `${label}拒绝上游 3xx 重定向：HTTP ${status}`,
+  )
+  assert.ok(
+    !hasHeader(headers, 'location'),
+    `${label}拒绝任一上游 Location 响应头：HTTP ${status}`,
+  )
+}
+
+async function forwardBrowserApiRequest({
+  request,
+  target,
+  fetchImpl = fetch,
+  sourceHeaders,
+  body,
+  beforeFetch,
+}) {
+  const requestHeaders = sourceHeaders ?? await request.allHeaders()
   const headers = {}
-  for (const [name, value] of Object.entries(sourceHeaders)) {
+  for (const [name, value] of Object.entries(requestHeaders)) {
     const lower = name.toLowerCase()
     if ([
       'host',
@@ -348,21 +395,16 @@ async function forwardBrowserApiRequest({ request, target, fetchImpl = fetch }) 
     ].includes(lower)) continue
     headers[name] = value
   }
-  const postData = request.postDataBuffer()
+  const postData = body === undefined ? request.postDataBuffer() : body
+  if (beforeFetch) await beforeFetch()
   const response = await fetchWithTimeout(fetchImpl, target.href, {
     method: request.method(),
     headers,
     body: postData && postData.length ? postData : undefined,
     redirect: 'manual',
   }, 60_000)
-  const upstreamLocation = response.headers.get('location')
-  if (REDIRECT_STATUSES.has(response.status) || upstreamLocation) {
-    throw new Error(
-      `浏览器代理拒绝上游重定向：HTTP ${response.status}`
-        + `${upstreamLocation ? ' 带 Location' : ''}`,
-    )
-  }
-  const body = Buffer.from(await response.arrayBuffer())
+  assertUpstreamResponseAllowed(response.status, response.headers, '浏览器代理')
+  const responseBody = Buffer.from(await response.arrayBuffer())
   const responseHeaders = {}
   for (const [name, value] of response.headers.entries()) {
     const lower = name.toLowerCase()
@@ -376,7 +418,7 @@ async function forwardBrowserApiRequest({ request, target, fetchImpl = fetch }) 
     ].includes(lower)) continue
     responseHeaders[name] = value
   }
-  return { status: response.status, headers: responseHeaders, body }
+  return { status: response.status, headers: responseHeaders, body: responseBody }
 }
 
 function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
@@ -388,13 +430,43 @@ function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
     sensitiveRequests: 0,
     failure: null,
     requests: [],
+    preflightGuard: null,
+    context: null,
+    expectedSessionToken: null,
+    sessionOwnerId: null,
   }
   const handler = async (route) => {
     const request = route.request()
     const url = new URL(request.url())
-    const isApi = url.pathname === '/api' || url.pathname.startsWith('/api/')
-    if (!isApi) return route.continue()
+    const isApi = isApiPath(url.pathname)
+    const preflightActive = () =>
+      state.preflightGuard && !state.preflightGuard.isWorkPhase()
+    if (!isApi) {
+      if (!preflightActive()) return route.continue()
+      try {
+        const decision = await state.preflightGuard.screen(route, request)
+        if (decision.kind === 'asset') {
+          await state.preflightGuard.forwardAsset(route)
+        } else if (decision.kind === 'work') {
+          await route.continue()
+        }
+      } catch (error) {
+        state.blocked += 1
+        state.failure = state.failure ?? error
+      }
+      return
+    }
     try {
+      let requestHeaders = null
+      if (preflightActive()) {
+        const decision = await state.preflightGuard.screen(route, request)
+        if (decision.kind === 'api') {
+          requestHeaders = decision.headers ?? null
+        } else if (decision.kind === 'asset') {
+          await state.preflightGuard.forwardAsset(route)
+          return
+        }
+      }
       transport.assertHealthy(`浏览器 ${request.method()} ${url.pathname}`)
       assert.equal(
         url.origin,
@@ -405,17 +477,49 @@ function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
       const target = buildSeedApiTarget(api, url)
       state.requests.push({ method: request.method(), source: request.url(), target: target.href })
       if (request.method() !== 'GET' && request.method() !== 'HEAD') state.sensitiveRequests += 1
-      if (isProcessingStartRequest(request.method(), url)) {
-        const expected = typeof transport.expectedStart === 'function'
+      const startKind = classifyProcessingStartPath(url.pathname)
+      if (startKind === 'unapproved') {
+        throw new Error(`processing/start 路由形式未获批准，拒绝转发：${url.pathname}`)
+      }
+      let expectedStart = null
+      if (startKind === 'canonical') {
+        expectedStart = typeof transport.expectedStart === 'function'
           ? transport.expectedStart()
           : null
-        assert.ok(expected, 'processing/start 缺少受验证的种子身份目标')
-        assertProcessingStartRequest(request, expected)
+        assert.ok(expectedStart, 'processing/start 缺少受验证的种子身份目标')
       }
       if (transport.beforeSensitiveRequest) {
         await transport.beforeSensitiveRequest({ method: request.method(), url, target, request })
       }
-      const response = await forwardBrowserApiRequest({ request, target, fetchImpl })
+      requestHeaders = requestHeaders ?? await request.allHeaders()
+      const sensitive = request.method() !== 'GET' && request.method() !== 'HEAD'
+      const authTransition = ['/api/v1/auth/login', '/api/v1/auth/refresh']
+        .includes(url.pathname.toLowerCase())
+      const expectedSessionToken = transport.expectedSessionToken ?? state.expectedSessionToken
+      if (sensitive && expectedSessionToken && !authTransition) {
+        const authorization = headerValue(requestHeaders, 'authorization')
+        assert.ok(authorization, '浏览器敏感请求缺少已核验会话令牌，拒绝转发')
+        const match = /^Bearer[ \t]+(\S+)$/i.exec(String(authorization).trim())
+        assert.ok(match, '浏览器会话必须使用单一 Bearer 令牌')
+        assert.equal(
+          match[1],
+          expectedSessionToken,
+          '浏览器敏感请求会话令牌与已核验会话不一致',
+        )
+      }
+      let body = request.postDataBuffer()
+      if (startKind === 'canonical') {
+        body = assertProcessingStartRequest({ postDataBuffer: () => body }, expectedStart)
+      }
+      const response = await forwardBrowserApiRequest({
+        request,
+        target,
+        fetchImpl,
+        sourceHeaders: requestHeaders,
+        body,
+        beforeFetch: () =>
+          transport.assertHealthy(`浏览器 ${request.method()} ${url.pathname} 上游发送前`),
+      })
       state.forwarded += 1
       await route.fulfill(response)
     } catch (error) {
@@ -427,14 +531,35 @@ function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
   const transport = {
     binding,
     state,
+    expectedSessionToken: null,
+    sessionOwnerId: null,
     expectedStart: null,
     beforeSensitiveRequest: null,
+    setPreflightGuard(guard) {
+      assert.ok(
+        guard &&
+          typeof guard.screen === 'function' &&
+          typeof guard.forwardAsset === 'function' &&
+          typeof guard.isWorkPhase === 'function',
+        '限制路由守卫不可用，拒绝安装种子实例代理',
+      )
+      state.preflightGuard = guard
+    },
+    bindSession({ token, ownerId }) {
+      assert.ok(typeof token === 'string' && token.trim(), '浏览器会话令牌缺失')
+      assert.ok(typeof ownerId === 'string' && ownerId.trim(), '浏览器会话 owner 缺失')
+      state.expectedSessionToken = token
+      state.sessionOwnerId = ownerId
+      transport.expectedSessionToken = token
+      transport.sessionOwnerId = ownerId
+    },
     async install(context) {
       assert.ok(context && typeof context.route === 'function',
         '种子实例代理绑定缺少浏览器上下文')
       assert.equal(state.installed, false, '种子实例代理绑定不得重复安装')
       binding.install('安装种子实例代理绑定')
       state.installed = true
+      state.context = context
       try {
         await context.route('**/*', handler)
       } catch (error) {
@@ -449,10 +574,20 @@ function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
       assert.equal(state.installed, true, `种子实例代理绑定尚未安装，拒绝${label}`)
       binding.assertBound(label)
       if (state.failure) throw state.failure
+      if (state.preflightGuard?.state?.failure) throw state.preflightGuard.state.failure
     },
     setSensitiveGuard(guard) {
       assert.equal(typeof guard, 'function', '敏感请求守卫必须是函数')
       transport.beforeSensitiveRequest = guard
+    },
+    async beginWorkPhase(label) {
+      assert.equal(state.installed, true, `种子实例代理绑定尚未安装，拒绝${label}`)
+      assert.ok(state.preflightGuard, `限制路由缺失，拒绝${label}`)
+      state.preflightGuard.assertClean(`${label}前限制路由`)
+      state.preflightGuard.beginWorkPhase(label)
+      if (state.context && typeof state.context.unroute === 'function') {
+        await state.context.unroute('**/*', state.preflightGuard.handler)
+      }
     },
   }
   return transport
@@ -777,29 +912,41 @@ function loadPlaywright() {
 }
 
 function isForbiddenPreLoginRequest(method, url) {
-  const path = url.pathname
-  if (method === 'POST' && (path === '/api/v1/auth/login' || path === '/api/v1/auth/refresh')) {
+  const path = url.pathname.toLowerCase()
+  const verb = method.toUpperCase()
+  if (verb === 'POST' && (path === '/api/v1/auth/login' || path === '/api/v1/auth/refresh')) {
     return true
   }
-  if (method === 'POST' && path === '/api/v1/ai/models') return true
-  if (method === 'PUT' && /^\/api\/v1\/ai\/models\/[^/]+$/.test(path)) return true
-  if (method === 'PUT' && path === '/api/v1/ai/model-settings') return true
-  if (method === 'POST' &&
-      /^\/api\/v1\/native-notes\/(?:[^/]+\/)?processing\/start$/.test(path)) {
-    return true
-  }
+  if (verb === 'POST' && path === '/api/v1/ai/models') return true
+  if (verb === 'PUT' && /^\/api\/v1\/ai\/models\/[^/]+$/.test(path)) return true
+  if (verb === 'PUT' && path === '/api/v1/ai/model-settings') return true
+  if (verb === 'POST' && classifyProcessingStartPath(url.pathname)) return true
   return false
+}
+
+function classifyProcessingStartPath(pathname) {
+  let decoded = pathname
+  try {
+    decoded = decodeURIComponent(pathname)
+  } catch {
+    decoded = pathname
+  }
+  const routed = decoded.replace(/\\/g, '/').toLowerCase()
+  if (!PROCESSING_START_SUFFIX.test(routed)) return null
+  return pathname === PROCESSING_START_CANONICAL_PATH ? 'canonical' : 'unapproved'
 }
 
 function isProcessingStartRequest(method, url) {
   return method.toUpperCase() === 'POST' &&
-    url.pathname === '/api/v1/native-notes/processing/start'
+    classifyProcessingStartPath(url.pathname) === 'canonical'
 }
 
 function createPreflightRouteGuard({ web }) {
   const state = {
+    phase: 'preflight',
     allowed: [],
     blocked: [],
+    failure: null,
   }
   const reject = async (route, request, url, reason) => {
     state.blocked.push({
@@ -808,39 +955,98 @@ function createPreflightRouteGuard({ web }) {
       url: request.url(),
       path: url.pathname,
     })
+    const error = new Error(
+      `预检路由拦截 ${reason}：${request.method()} ${url.pathname}`,
+    )
+    state.failure = state.failure ?? error
     await route.abort('blockedbyclient').catch(() => undefined)
+    throw error
   }
-  const handler = async (route) => {
-    const request = route.request()
+  const screen = async (route, requestArg) => {
+    const request = requestArg ?? route.request()
+    if (state.phase === 'work') return { kind: 'work' }
     let url
     try {
       url = new URL(request.url())
     } catch {
-      return reject(route, request, { pathname: '(invalid-url)' }, 'invalid-url')
+      return reject(route, request, { pathname: '(invalid-url)', search: '' }, 'invalid-url')
     }
     if (url.origin !== web.origin) return reject(route, request, url, 'cross-origin')
     const method = request.method().toUpperCase()
     if (method !== 'GET' && method !== 'HEAD') return reject(route, request, url, 'write')
-    const isApi = url.pathname === '/api' || url.pathname.startsWith('/api/')
-    if (isApi) {
-      let headers = {}
-      try {
-        headers = await request.allHeaders()
-      } catch {
-        headers = {}
-      }
-      const cookie = headers.cookie ?? headers.Cookie ?? ''
-      const authorization = headers.authorization ?? headers.Authorization ?? ''
-      if (String(cookie).trim() || String(authorization).trim()) {
-        return reject(route, request, url, 'credential')
-      }
-      state.allowed.push({ kind: 'api', method, path: url.pathname })
-    } else {
-      state.allowed.push({ kind: 'asset', method, path: url.pathname })
+    let headers
+    try {
+      headers = await request.allHeaders()
+    } catch {
+      return reject(route, request, url, 'headers-unreadable')
     }
-    return route.continue()
+    if (hasHeader(headers, 'cookie') || hasHeader(headers, 'authorization')) {
+      return reject(route, request, url, 'credential')
+    }
+    const isApi = isApiPath(url.pathname)
+    state.allowed.push({ kind: isApi ? 'api' : 'asset', method, path: url.pathname })
+    return { kind: isApi ? 'api' : 'asset', headers }
+  }
+  const recordForwardFailure = (request, url, reason, error) => {
+    state.blocked.push({
+      reason,
+      method: request.method(),
+      url: request.url(),
+      path: url.pathname,
+    })
+    state.failure = state.failure ?? error
+  }
+  const forwardAsset = async (route) => {
+    const request = route.request()
+    const url = new URL(request.url())
+    let response
+    try {
+      response = await route.fetch({ maxRedirects: 0 })
+    } catch (error) {
+      recordForwardFailure(request, url, 'upstream-fetch-failed', error)
+      throw error
+    }
+    const status = response.status()
+    const headers = response.headers()
+    try {
+      assertUpstreamResponseAllowed(status, headers, '预检路由')
+    } catch (error) {
+      recordForwardFailure(request, url, 'upstream-redirect', error)
+      await route.fulfill({
+        status: 502,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          error: 'preflight upstream redirect rejected',
+          upstreamStatus: status,
+        }),
+      })
+      return
+    }
+    const responseHeaders = {}
+    for (const [name, value] of Object.entries(headers)) {
+      if ([
+        'location',
+        'content-encoding',
+        'content-length',
+        'transfer-encoding',
+        'connection',
+        'set-cookie',
+      ].includes(name.toLowerCase())) continue
+      responseHeaders[name] = value
+    }
+    await route.fulfill({ status, headers: responseHeaders, body: await response.body() })
+  }
+  const handler = async (route) => {
+    try {
+      const decision = await screen(route)
+      if (decision.kind === 'work') return route.continue()
+      return await forwardAsset(route)
+    } catch {
+      return undefined
+    }
   }
   const assertClean = (label) => {
+    if (state.failure) throw state.failure
     assert.deepEqual(
       state.blocked,
       [],
@@ -848,7 +1054,19 @@ function createPreflightRouteGuard({ web }) {
         `${entry.reason}:${entry.method} ${entry.path}`).join(', ')}`,
     )
   }
-  return { state, handler, assertClean }
+  const beginWorkPhase = (label) => {
+    assertClean(`${label}前`)
+    state.phase = 'work'
+  }
+  return {
+    state,
+    handler,
+    screen,
+    forwardAsset,
+    assertClean,
+    beginWorkPhase,
+    isWorkPhase: () => state.phase === 'work',
+  }
 }
 
 async function probeWebVersionInBrowser({ webBase }) {
@@ -879,7 +1097,7 @@ async function probeWebVersionInBrowser({ webBase }) {
     })
     const onRequest = (request) => {
       const requestUrl = new URL(request.url())
-      if (requestUrl.pathname !== '/api' && !requestUrl.pathname.startsWith('/api/')) return
+      if (!isApiPath(requestUrl.pathname)) return
       apiRequests.push({
         method: request.method(),
         url: request.url(),
@@ -903,6 +1121,7 @@ async function probeWebVersionInBrowser({ webBase }) {
     }
     page.on('request', onRequest)
     await page.goto('/login')
+    preflight.assertClean('首次导航上游响应')
     assert.equal(
       new URL(page.url()).origin,
       webBase.origin,
@@ -936,8 +1155,6 @@ async function probeWebVersionInBrowser({ webBase }) {
     })
     page.off('request', onRequest)
     preflight.assertClean('登录前浏览器预检')
-    await context.unroute('**/*', preflight.handler)
-    routeInstalled = false
     assert.equal(result.status, 200, `Web 同源 /api/version 返回 HTTP ${result.status}`)
     assert.ok(result.body && typeof result.body === 'object', 'Web 同源 /api/version 不是 JSON 对象')
     const requestUrl = new URL(result.url)
@@ -963,10 +1180,7 @@ async function probeWebVersionInBrowser({ webBase }) {
       identity: versionIdentity(result.body),
       webVersionFile: webVersionResult.body,
       requestUrl: result.url,
-      preflight: {
-        allowed: preflight.state.allowed,
-        blocked: preflight.state.blocked,
-      },
+      preflight,
       sameOrigin: true,
       apiRequests,
       forbiddenRequests,
@@ -1011,6 +1225,12 @@ async function runIsolationPreflight({
       webProbe.identity && typeof webProbe.identity === 'object',
       'Web 同源探针缺少版本身份',
     )
+    assert.ok(
+      webProbe.preflight &&
+        typeof webProbe.preflight.assertClean === 'function' &&
+        typeof webProbe.preflight.screen === 'function',
+      'Web 同源探针缺少全程限制路由',
+    )
     assert.equal(webProbe.sameOrigin, true, '浏览器 /api/version 请求未证明同源')
     const requestUrl = new URL(webProbe.requestUrl)
     assert.equal(
@@ -1028,6 +1248,8 @@ async function runIsolationPreflight({
     assert.deepEqual(webProbe.forbiddenRequests ?? [], [], '登录前出现凭据或写请求')
     assertSameVersionIdentity(direct.identity, webProbe.identity, 'Web 同源代理')
     assertWebVersionFileMatches(direct.identity, webProbe.webVersionFile)
+    webProbe.preflight.assertClean('构建身份核验')
+    transport.setPreflightGuard(webProbe.preflight)
     await transport.install(webProbe.context)
     transport.assertHealthy('初始构建身份校验后的敏感请求')
     const boundVersion = await webProbe.page.evaluate(async () => {
@@ -1055,8 +1277,14 @@ async function runIsolationPreflight({
     const finalHealth = await probeHealthImpl(fetchImpl, model.healthUrl, '模型上游', { attempts: 1 })
     assertModelIdentity(model, finalHealth)
     transport.assertHealthy('前置完成后的敏感请求')
+    webProbe.preflight.assertClean('隔离前置')
+    await transport.beginWorkPhase('隔离前置完成')
     return { api, web, model, direct, webProbe, boundVersion, finalHealth, binding, transport }
   } catch (error) {
+    if (webProbe?.context?.unroute) {
+      await webProbe.context.unroute('**/*', webProbe?.preflight?.handler)
+        .catch(() => undefined)
+    }
     await webProbe?.browser?.close?.()
     throw error
   }
@@ -1358,6 +1586,131 @@ function createProcessingStartTarget({ manifest, account, noteKey, note, ownerId
   })
 }
 
+function parseStrictJsonObject(source, label) {
+  let index = 0
+  const fail = (message) => {
+    throw new Error(`${label}不是合法 JSON：${message}`)
+  }
+  const skipWhitespace = () => {
+    while (index < source.length && ' \t\n\r'.includes(source[index])) index += 1
+  }
+  const readString = () => {
+    if (source[index] !== '"') fail('字符串缺少引号')
+    index += 1
+    let value = ''
+    while (index < source.length) {
+      const character = source[index]
+      if (character === '"') {
+        index += 1
+        return value
+      }
+      if (character === '\\') {
+        index += 1
+        const escape = source[index]
+        if (escape === '"' || escape === '\\' || escape === '/') {
+          value += escape
+          index += 1
+          continue
+        }
+        if (escape === 'b') { value += '\b'; index += 1; continue }
+        if (escape === 'f') { value += '\f'; index += 1; continue }
+        if (escape === 'n') { value += '\n'; index += 1; continue }
+        if (escape === 'r') { value += '\r'; index += 1; continue }
+        if (escape === 't') { value += '\t'; index += 1; continue }
+        if (escape === 'u') {
+          const hex = source.slice(index + 1, index + 5)
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) fail('Unicode 转义无效')
+          value += String.fromCharCode(parseInt(hex, 16))
+          index += 5
+          continue
+        }
+        fail('未知转义')
+      }
+      if (character.charCodeAt(0) < 0x20) fail('字符串包含控制字符')
+      value += character
+      index += 1
+    }
+    return fail('字符串未结束')
+  }
+  const readNumber = () => {
+    const match = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(source.slice(index))
+    if (!match) fail('数字格式无效')
+    index += match[0].length
+    return Number(match[0])
+  }
+  const readLiteral = (literal, value) => {
+    if (!source.startsWith(literal, index)) fail('未知字面量')
+    index += literal.length
+    return value
+  }
+  const readValue = () => {
+    skipWhitespace()
+    const character = source[index]
+    if (character === '"') return readString()
+    if (character === '{') {
+      index += 1
+      const object = {}
+      const keys = new Set()
+      skipWhitespace()
+      if (source[index] === '}') {
+        index += 1
+        return object
+      }
+      while (true) {
+        skipWhitespace()
+        const key = readString()
+        if (keys.has(key)) fail(`重复字段 ${key}`)
+        keys.add(key)
+        skipWhitespace()
+        if (source[index] !== ':') fail('对象字段缺少冒号')
+        index += 1
+        object[key] = readValue()
+        skipWhitespace()
+        if (source[index] === ',') {
+          index += 1
+          continue
+        }
+        if (source[index] === '}') {
+          index += 1
+          return object
+        }
+        fail('对象未结束')
+      }
+    }
+    if (character === '[') {
+      index += 1
+      const array = []
+      skipWhitespace()
+      if (source[index] === ']') {
+        index += 1
+        return array
+      }
+      while (true) {
+        array.push(readValue())
+        skipWhitespace()
+        if (source[index] === ',') {
+          index += 1
+          continue
+        }
+        if (source[index] === ']') {
+          index += 1
+          return array
+        }
+        fail('数组未结束')
+      }
+    }
+    if (character === 't') return readLiteral('true', true)
+    if (character === 'f') return readLiteral('false', false)
+    if (character === 'n') return readLiteral('null', null)
+    if (character === '-' || (character >= '0' && character <= '9')) return readNumber()
+    return fail('未知值')
+  }
+  const value = readValue()
+  skipWhitespace()
+  if (index !== source.length) fail('存在多余内容')
+  return value
+}
+
 function assertProcessingStartRequest(request, target) {
   assert.ok(target && typeof target === 'object', 'processing/start 缺少种子身份目标')
   assert.equal(
@@ -1387,14 +1740,33 @@ function assertProcessingStartRequest(request, target) {
     'processing/start 无法读取实际请求体')
   const buffer = request.postDataBuffer()
   assert.ok(buffer && buffer.length > 0, 'processing/start 缺少 JSON 请求体')
-  let body
-  try {
-    body = JSON.parse(buffer.toString('utf8'))
-  } catch {
-    throw new Error('processing/start 请求体不是合法 JSON')
-  }
+  const body = parseStrictJsonObject(buffer.toString('utf8'), 'processing/start 请求体')
   assert.ok(body && typeof body === 'object' && !Array.isArray(body),
     'processing/start 请求体必须是 JSON 对象')
+  const approvedKeys = new Map([
+    ['noteid', 'noteId'],
+    ['versionid', 'versionId'],
+    ['resumepending', 'resumePending'],
+  ])
+  for (const key of Object.keys(body)) {
+    const canonical = approvedKeys.get(key.toLowerCase())
+    assert.ok(
+      canonical,
+      `processing/start 请求体包含未获批准字段：${key}`,
+    )
+    assert.equal(
+      key,
+      canonical,
+      `processing/start 请求体字段 ${key} 大小写未获批准，必须是 ${canonical}`,
+    )
+  }
+  if (body.resumePending !== undefined) {
+    assert.equal(
+      typeof body.resumePending,
+      'boolean',
+      'processing/start 请求体 resumePending 必须是布尔值',
+    )
+  }
   if (body.resumePending === true) {
     throw new Error('processing/start 请求体声明 resumePending，恢复目标未验证，拒绝转发')
   }
@@ -1410,6 +1782,52 @@ function assertProcessingStartRequest(request, target) {
     target.versionId.toLowerCase(),
     'processing/start 实际 versionId 与所选种子版本不一致',
   )
+  return Buffer.from(JSON.stringify({
+    noteId: target.noteId,
+    versionId: target.versionId,
+  }))
+}
+
+function assertBrowserSessionOwner(session, { ownerId, account, manifestAccountId }) {
+  assert.ok(session && typeof session === 'object', '浏览器会话缺少用户身份')
+  assertUuid(session.id, '浏览器会话用户 id')
+  assert.ok(typeof ownerId === 'string' && ownerId.trim(), '预选种子 owner 缺失')
+  assert.equal(
+    session.id.toLowerCase(),
+    ownerId.toLowerCase(),
+    `浏览器会话 owner 与预选种子账号 ${account} 不一致`,
+  )
+  if (manifestAccountId) {
+    assert.equal(
+      manifestAccountId.toLowerCase(),
+      session.id.toLowerCase(),
+      `浏览器会话 owner 与 manifest 账号 ${account} 不一致`,
+    )
+  }
+  return session
+}
+
+async function readBrowserSessionIdentity(page, webBase) {
+  const result = await page.evaluate(async () => {
+    const token = localStorage.getItem('pim.accessToken')
+    const headers = token ? { authorization: `Bearer ${token}` } : {}
+    const response = await fetch('/api/v1/auth/me', { cache: 'no-store', headers })
+    let body = null
+    try {
+      body = await response.json()
+    } catch {
+      body = null
+    }
+    return { status: response.status, url: response.url, token, body }
+  })
+  assert.equal(result.status, 200, `浏览器会话回执 /api/v1/auth/me 返回 HTTP ${result.status}`)
+  const url = new URL(result.url)
+  assert.equal(url.origin, webBase.origin, '浏览器会话回执未走 Web 同源入口')
+  assert.equal(url.pathname, '/api/v1/auth/me', '浏览器会话回执路径不一致')
+  assert.ok(typeof result.token === 'string' && result.token, '浏览器登录后缺少 pim.accessToken')
+  const user = dataOf(result.body)
+  assert.ok(user && typeof user === 'object', '浏览器会话回执缺少用户身份')
+  return { token: result.token, user, url: result.url, status: result.status }
 }
 
 async function preflightProcessing(
@@ -1669,8 +2087,10 @@ function fakeBrowserProbe(overrides = {}) {
     assertClean: () => undefined,
     screen: async () => ({ kind: 'api' }),
     forwardAsset: async () => undefined,
-    isWorkPhase: () => false,
-    beginWorkPhase: () => undefined,
+    isWorkPhase: () => preflight.state.phase === 'work',
+    beginWorkPhase: () => {
+      preflight.state.phase = 'work'
+    },
   }
   const context = {
     route: async () => undefined,
@@ -3566,6 +3986,7 @@ function runCheckOnly() {
   const plannedCases = [
     'isolation-preflight',
     'web-version-identity',
+    'browser-session-binding',
     'model-preparation',
     'processing-preflight',
     'asr-target-recheck',
@@ -3590,8 +4011,10 @@ async function main() {
   const out = resolve(process.argv[2] ?? '/tmp/pim-n02-processing-status')
   mkdirSync(out, { recursive: true })
   const report = {
-    boundary: '真实隔离 API + 正式 Web 构建入口；登录前校验 API/Web/模型 seed 身份与 loopback 隔离；'
-      + '构建身份通过后浏览器 /api 流量由 seed 绑定代理转发到 manifest.apiBase；'
+    boundary: '真实隔离 API + 正式 Web 构建入口；首次导航到最终健康探针共用限制路由校验 API/Web/模型 '
+      + 'seed 身份与 loopback 隔离；构建身份通过后浏览器 /api 流量由 seed 绑定代理转发到 '
+      + 'manifest.apiBase，并在上游发送前复核绑定与首次失败；'
+      + 'processing/start 仅接受标准路由与唯一规范化身份，浏览器会话须经 /api/v1/auth/me 绑定预选 owner；'
       + '需要新建 ASR 时解析实际账号/全局云端目标并校验环回、白名单与健康；'
       + '按登录回执角色断言普通/管理员文案；准备可复用的环回默认整理模型；'
       + '在处理页完成状态读取与手动发起各一次故障和重试，第二次 200 响应必须驱动发起按钮消失与状态卡更新后再返回；'
@@ -3827,6 +4250,34 @@ async function main() {
     await page.getByLabel('密码', { exact: true }).fill(primaryCredentials[passwordField])
     await page.getByRole('button', { name: '登录', exact: true }).click()
     await page.waitForURL((url) => url.pathname !== '/login')
+
+    step = 'browser-session-binding'
+    await page.waitForFunction(
+      () => Boolean(localStorage.getItem('pim.accessToken')),
+      undefined,
+      { timeout: 30_000 },
+    )
+    const browserSession = await readBrowserSessionIdentity(page, webBase)
+    assertBrowserSessionOwner(browserSession.user, {
+      ownerId: primary.ownerId,
+      account,
+      manifestAccountId: declaredOwnerId,
+    })
+    assert.equal(browserSession.user.role, primary.role, '浏览器会话角色与直连登录角色不一致')
+    preflight.transport.bindSession({
+      token: browserSession.token,
+      ownerId: browserSession.user.id,
+    })
+    report.browserSession = {
+      status: browserSession.status,
+      endpoint: '/api/v1/auth/me',
+      userId: browserSession.user.id,
+      username: browserSession.user.username,
+      role: browserSession.user.role,
+      ownerMatchesManifest: true,
+      tokenSha256: createHash('sha256').update(browserSession.token).digest('hex'),
+    }
+    record('browser-session-binding', report.browserSession)
 
     step = 'status-detail-binding'
     const processingUrl = `/native-notes/processing?noteId=${encodeURIComponent(noteId)}&versionId=${encodeURIComponent(versionId)}`
@@ -4134,8 +4585,9 @@ async function main() {
     report.seedBinding.blocked = preflight.transport.state.blocked
     report.seedBinding.sensitiveRequests = preflight.transport.state.sensitiveRequests
     report.seedBinding.preflight = {
-      allowed: preflight.webProbe.preflight?.allowed ?? [],
-      blocked: preflight.webProbe.preflight?.blocked ?? [],
+      phase: preflight.webProbe.preflight?.state?.phase ?? null,
+      allowed: preflight.webProbe.preflight?.state?.allowed ?? [],
+      blocked: preflight.webProbe.preflight?.state?.blocked ?? [],
     }
     report.seedBinding.failure = preflight.transport.state.failure
       ? String(preflight.transport.state.failure.message ?? preflight.transport.state.failure)
