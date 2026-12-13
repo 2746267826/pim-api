@@ -1,6 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
-using System.Text;
+using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -50,10 +50,11 @@ public sealed class P01LocationQualityApiTests
 
         var preciseAt = Base.AddMinutes(10);
         var coarseAt = Base.AddMinutes(20);
-        var precise = await SubmitPointAsync(client, deviceId, preciseAt, accuracyMeters: 12);
-        var coarse = await SubmitPointAsync(client, deviceId, coarseAt, accuracyMeters: 120);
-        Assert.Equal("usable", precise.GetProperty("quality").GetString());
-        Assert.Equal("rejected", coarse.GetProperty("quality").GetString());
+        var upload = await SubmitBatchAsync(client,
+            Point(deviceId, preciseAt, accuracyMeters: 12),
+            Point(deviceId, coarseAt, accuracyMeters: 120));
+        Assert.Equal(1, upload.GetProperty("acceptedCount").GetInt32());
+        Assert.Equal(1, upload.GetProperty("rejectedCount").GetInt32());
 
         // 默认口径（maxAccuracyMeters=50）：120m 精度点被过滤，计数与时间窗一致。
         var start = Base;
@@ -213,31 +214,41 @@ public sealed class P01LocationQualityApiTests
     private static async Task<JsonElement> SubmitPointAsync(
         HttpClient client, string deviceId, DateTimeOffset recordedAtUtc, double accuracyMeters)
     {
-        var body = $$"""
-        {
-          "deviceId": "{{deviceId}}",
-          "recordedAtUtc": "{{recordedAtUtc:O}}",
-          "latitude": 31.230416,
-          "longitude": 121.473701,
-          "horizontalAccuracyMeters": {{accuracyMeters}},
-          "provider": "gps",
-          "sourceKind": "manual",
-          "altitudeMeters": null,
-          "verticalAccuracyMeters": null,
-          "speedMetersPerSecond": null,
-          "speedAccuracyMetersPerSecond": null,
-          "bearingDegrees": null,
-          "bearingAccuracyDegrees": null,
-          "isAutoSubmitted": false,
-          "rawJson": "{}"
-        }
-        """;
-        var response = await client.PostAsync(
+        var response = await client.PostAsJsonAsync(
             "/api/v1/mobile/location/points",
-            new StringContent(body, Encoding.UTF8, "application/json"));
+            Point(deviceId, recordedAtUtc, accuracyMeters));
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         return await ReadDataAsync(response);
     }
+
+    private static async Task<JsonElement> SubmitBatchAsync(
+        HttpClient client, params MobileLocationPointRequest[] points)
+    {
+        var response = await client.PostAsJsonAsync(
+            "/api/v1/mobile/location/points/batch",
+            new MobileLocationPointsUploadRequest(points));
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        return await ReadDataAsync(response);
+    }
+
+    private static MobileLocationPointRequest Point(
+        string deviceId, DateTimeOffset recordedAtUtc, double accuracyMeters)
+        => new(
+            deviceId,
+            recordedAtUtc,
+            31.230416,
+            121.473701,
+            accuracyMeters,
+            "gps",
+            "manual",
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            false,
+            "{}");
 
     private static async Task<JsonElement> GetHistoryAsync(
         HttpClient client,
