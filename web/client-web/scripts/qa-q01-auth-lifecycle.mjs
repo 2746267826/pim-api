@@ -652,8 +652,9 @@ function trackInitializeRequest(page, registry, onSent) {
  * 的同一时刻回调，供主流程立即保留 committed；请求是否真实发出由
  * deps.postSent 回填登记（点击前为 false，请求事件到达时置 true）。
  * 点击在请求发出前失败 → not-executed；已发出无回执 → unknown；观察到
- * 201 后点击抛错 → committed。返回 {phase, status}，状态分类只由真实
- * 发出与真实回执更新，不在点击前预置。
+ * 201 后点击抛错 → committed 且透传 clickError（绝不内部吞掉，调用方须
+ * 归 post-write-verify-failed）。返回 {phase, status, clickError}，状态
+ * 分类只由真实发出与真实回执更新，不在点击前预置。
  */
 async function submitInitialize(deps, state) {
   const postRef = { sent: false }
@@ -671,27 +672,29 @@ async function submitInitialize(deps, state) {
   })()
   const status = await observe()
   await clickPromise
-  if (state.writePhase === 'committed') return { phase: 'committed', status }
+  if (state.writePhase === 'committed') return { phase: 'committed', status, clickError }
   if (clickError !== null && !postRef.sent) {
     state.writePhase = 'not-executed'
-    return { phase: 'not-executed', status }
+    return { phase: 'not-executed', status, clickError }
   }
   const phase = writeOutcomeClass({ postSent: postRef.sent, status })
   state.writePhase = phase
-  return { phase, status }
+  return { phase, status, clickError }
 }
 
 /**
  * 驱动一次控制流场景（第五轮 Minor 2、第六轮 Minor 2）：预检 → 经共用
  * submitInitialize 发起真实点击 → 同一观察与外层汇总顺序。deps 注入隔离
  * 栈双路表面、click 行为（发出请求/点击前失败/201 后抛错）与观察回执。
- * 返回 {initializePostCount, errorKind, caseOk, outcome}：计数只在请求
- * 真实发出后递增；caseOk 镜像主流程 CASE_CREATE（committed 才可能 PASS）。
+ * 返回 {initializePostCount, errorKind, caseOk, caseResult, outcome}：
+ * 计数只在请求真实发出后递增；caseOk/caseResult 镜像主流程 CASE_CREATE
+ * 判读（blocked 分支 result===null 必须 FAIL，exit 2 与 PASS 不并存）。
  */
 async function runPreWriteAndSubmit(deps) {
   let initializePostCount = 0
   let errorKind = null
   let caseOk = false
+  let caseRegistered = false
   const gate = {
     receipt: deps.receipt,
     apiBase: deps.apiBase,
@@ -718,11 +721,11 @@ async function runPreWriteAndSubmit(deps) {
   }
   if (!preWriteGateOk(gate)) {
     return {
-      initializePostCount, errorKind: 'stack-mismatch', caseOk,
+      initializePostCount, errorKind: 'stack-mismatch', caseOk, caseResult: 'FAIL',
       outcome: summarizeOutcome(state),
     }
   }
-  const { phase, status } = await submitInitialize({
+  const { phase, status, clickError } = await submitInitialize({
     click: async (postRef, markSent) => {
       await deps.click(postRef, () => { markSent(); initializePostCount += 1 })
     },
@@ -736,13 +739,30 @@ async function runPreWriteAndSubmit(deps) {
   }, state)
   if (phase === 'rejected' || phase === 'unexpected') {
     errorKind = phase === 'rejected' ? 'initialize-rejected' : 'initialize-unexpected'
-    return { initializePostCount, errorKind, caseOk, outcome: summarizeOutcome(state) }
+    return {
+      initializePostCount, errorKind, caseOk, caseResult: 'FAIL',
+      outcome: summarizeOutcome(state),
+    }
   }
   if (phase !== 'committed') {
     errorKind = phase === 'unknown' ? 'initialize-unknown' : 'stack-mismatch'
-    return { initializePostCount, errorKind, caseOk, outcome: summarizeOutcome(state) }
+    return {
+      initializePostCount, errorKind, caseOk, caseResult: 'FAIL',
+      outcome: summarizeOutcome(state),
+    }
+  }
+  // 第七轮 Important 3：201 已观察但 click 本身抛错——即使后续核验成功，
+  // 也归 post-write-verify-failed、退出 2，绝不凭核验通过放行为正常完成。
+  if (clickError !== null) {
+    errorKind = 'post-write-verify-failed'
+    state.postWriteVerified = false
+    return {
+      initializePostCount, errorKind, caseOk, caseResult: 'FAIL',
+      outcome: summarizeOutcome(state),
+    }
   }
   caseOk = true
+  caseRegistered = true
   if (state.writePhase === 'committed') {
     try {
       state.postWriteVerified = await deps.verifyAfterWrite({ phase, status })
@@ -755,7 +775,10 @@ async function runPreWriteAndSubmit(deps) {
   if (state.postWriteVerified === false && errorKind === null) {
     errorKind = 'post-write-verify-failed'
   }
-  return { initializePostCount, errorKind, caseOk, outcome: summarizeOutcome(state) }
+  const caseResult = caseRegistered && caseOk && errorKind === null ? 'PASS' : 'FAIL'
+  return {
+    initializePostCount, errorKind, caseOk, caseResult, outcome: summarizeOutcome(state),
+  }
 }
 
 if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('--self-test')) {
@@ -893,6 +916,7 @@ if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('-
     && preClickFlow.outcome.summary.includes('写入前停止')
     && preClickFlow.outcome.summary.includes('未发出初始化 POST')
     && preClickFlow.caseOk === false && preClickFlow.errorKind === 'stack-mismatch'
+    && preClickFlow.caseResult === 'FAIL'
   // 400 明确拒绝：真实路径记 FAIL 后 BLOCKED 退出 2，不得记 PASS。
   const rejectedFlow = await runPreWriteAndSubmit({
     ...selfBase,
@@ -920,18 +944,20 @@ if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('-
     && unexpectedFlow.outcome.summary.includes('非预期状态')
     && unexpectedFlow.caseOk === false
     && unexpectedFlow.errorKind === 'initialize-unexpected'
-  // 观察到 201 后 click 抛错：committed 在观察同一时刻保留，外层归写后失败。
+  // 观察到 201 后 click 抛错且后续核验成功：clickError 透传使全程归写后失败，
+  // 不得因核验成功而放行为正常完成（第七轮 Important 3）。
   const post201ThrowFlow = await runPreWriteAndSubmit({
     ...selfBase,
     click: post201ClickThrow,
     observeInitialize: async () => ({ status: 201 }),
-    verifyAfterWrite: async () => { throw new Error('post-click verify failed') },
+    verifyAfterWrite: async () => true,
   })
   const post201Ok = post201ThrowFlow.initializePostCount === 1
     && post201ThrowFlow.outcome.exitCode === 2
     && post201ThrowFlow.outcome.kind === 'post-write-verify-failed'
     && post201ThrowFlow.outcome.summary.includes('已写入后核验失败')
     && post201ThrowFlow.errorKind === 'post-write-verify-failed'
+    && post201ThrowFlow.caseOk === false
   // 201 后导航超时：写后失败。
   const navTimeoutFlow = await runPreWriteAndSubmit({
     ...selfBase,
@@ -1080,7 +1106,7 @@ try {
     makeInitializePredicate(adminPage, initializeRequestRef),
     { timeout: 20_000 },
   ).then((response) => response.status()).catch(() => null)
-  const { phase: initializePhase, status: consumeStatus } = await submitInitialize({
+  const { phase: initializePhase, status: consumeStatus, clickError: initializeClickError } = await submitInitialize({
     click: async () => { await adminPage.getByRole('button', { name: '创建管理员' }).click() },
     waitStatus: () => initializeResponsePromise,
     onSentReady: (markSent) => { markInitializeSent = markSent },
@@ -1092,10 +1118,12 @@ try {
   const rejectedOutcome = flowState.writePhase === 'rejected'
   const unknownOutcome = flowState.writePhase === 'unknown'
   const unexpectedOutcome = flowState.writePhase === 'unexpected'
+  const notExecutedOutcome = flowState.writePhase === 'not-executed'
+  const clickFailedAfter201 = initializePhase === 'committed' && initializeClickError !== null
   check('初始化写入结果已三分（明确拒绝/无回执未知/已提交）',
-    flowState.writePhase === 'committed' || initializePhase === 'rejected'
-      || initializePhase === 'unknown' || initializePhase === 'unexpected'
-      || initializePhase === 'not-executed', {
+    !notExecutedOutcome && !clickFailedAfter201
+      && (flowState.writePhase === 'committed' || initializePhase === 'rejected'
+        || initializePhase === 'unknown' || initializePhase === 'unexpected'), {
     pathKey: '/api/setup/status', method: 'POST', status: consumeStatus ?? 0,
     writeAttempted: true, initializeRejected: rejectedOutcome, writeUnknown: unknownOutcome,
     writeCommitted: flowState.writePhase === 'committed',
@@ -1116,8 +1144,24 @@ try {
     })
     throw new Error('initialize-unexpected')
   }
-  // 点击在请求发出前失败：未执行，停写且不冒充已发出。
-  if (initializePhase === 'not-executed') throw new Error('stack-mismatch')
+  // 点击在请求发出前失败：先登记失败使 CASE_CREATE=FAIL，再 BLOCKED 停写；
+  // 不得出现退出 2 与用例 PASS 并存（第七轮 Important 2）。
+  if (notExecutedOutcome) {
+    check('点击在请求发出前失败（未执行），本用例不得记 PASS', false, {
+      pathKey: '/api/setup/status', method: 'POST', status: consumeStatus ?? 0,
+      writeAttempted: false, initializeRejected: false, writeUnknown: false,
+    })
+    throw new Error('stack-mismatch')
+  }
+  // 201 已观察但 click 本身抛错：已写入事实保留，归写后失败退出 2；
+  // 即使后续页面本可成功也不继续（第七轮 Important 3）。
+  if (clickFailedAfter201) {
+    check('201 已观察但点击随后抛错，已写入后核验按失败登记', false, {
+      pathKey: '/api/setup/status', method: 'POST', status: consumeStatus ?? 0,
+      writeCommitted: true, writeAttempted: true,
+    })
+    throw new Error('post-write-verify-failed')
+  }
   // 已发出 POST 但无回执：结果未知（可能已提交），文案绝不写“初始化未成功”。
   if (unknownOutcome) throw new Error('initialize-unknown')
   // 到此 writePhase === 'committed'：201 已确认。下列等待/挂载/核验若抛错，
