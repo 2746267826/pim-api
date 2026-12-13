@@ -4,13 +4,19 @@
  *
  * Inputs come from the disposable API seed written by scripts/ci/api-acceptance.py:
  *   PIM_QA_WEB_BASE       built Web entry, for example http://127.0.0.1:4173
- *   PIM_QA_API_BASE       isolated API base, defaults to the seed manifest apiBase
+ *   PIM_QA_API_BASE       isolated API base; when set it must normalize to the exact
+ *                         manifest.apiBase origin/path, otherwise the script fails closed
  *   PIM_QA_SEED_MANIFEST  seed manifest containing noteId/currentVersionId
  *   PIM_QA_SEED_CREDENTIALS  disposable account credentials (never printed)
  *   PIM_QA_ACCOUNT        manifest account to drive, defaults to yi (ordinary user); jia is admin
  *   PIM_QA_NOTE_KEY       manifest note key, defaults to the first note of that account
  *   PIM_QA_MODEL_BASE_URL optional OpenAI-compatible loopback base URL for the disposable model;
- *                         when omitted the script starts scripts/ci/fake-ai-server.mjs locally
+ *                         when omitted the script starts scripts/ci/fake-ai-server.mjs locally.
+ *                         An external override is accepted only when the same normalized
+ *                         origin/path appears in manifest.modelBaseUrls,
+ *                         manifest.isolation.modelBaseUrls,
+ *                         manifest.seedIsolation.modelBaseUrls or
+ *                         manifest.isolationModelBaseUrls, and /health is ready first.
  *   PIM_QA_MODEL_NAME     optional stable model profile name, defaults to N02 browser QA loopback
  *
  * The script reads the actual role from the login response and asserts the matching
@@ -19,6 +25,22 @@
  * It reuses or prepares one disposable default note-organization model so the second real
  * start POST can succeed. All other requests go to the real isolated API. It does not create
  * notes or background jobs manually, and never points at production.
+ *
+ * Isolation gate (all checks run before credentials are read or any login/write request):
+ * - manifest.seedOnly must be true and manifest.apiBase must exist.
+ * - API, Web and model bases must be http(s) loopback origins with no userinfo/query/fragment.
+ * - Web must serve /api/version through the same formal build entry; its response identity
+ *   is compared item-by-item with the direct manifest API, /web-version.json must match the
+ *   API-embedded Web build, and browser requests must stay on the Web origin.
+ * - The model defaults to a disposable loopback fake-ai-server owned by this process. PID,
+ *   port, /health and the baseUrl saved into model-settings are recorded and cross-checked.
+ * - Only after API/Web/model gates pass are credentials read, login sent, model settings
+ *   written, or processing/start posted.
+ *
+ * Offline synthetic regression (no browser, no credentials, no network):
+ *   node web/scripts/qa/qa-n02-processing-status.mjs --self-test
+ * The self-test exercises the preflight failure gates and proves they stop before credentials
+ * or writes. It is explicitly NOT a real browser run and does not stand in for browser QA.
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -31,12 +53,36 @@ import { spawn, spawnSync } from 'node:child_process'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const repoRoot = resolve(root, '..')
-const requireFromWeb = createRequire(resolve(root, 'client-web/package.json'))
-const { chromium } = requireFromWeb('playwright')
-
 const env = process.env
-const out = resolve(process.argv[2] ?? '/tmp/pim-n02-processing-status')
-mkdirSync(out, { recursive: true })
+
+const VERSION_IDENTITY_FIELDS = [
+  // checkedAt/error are volatile GitHub release snapshot fields; the stable identity is compared.
+  'version',
+  'capabilities',
+  'latestVersion',
+  'windowsVersion',
+  'androidVersion',
+  'shellWindowsVersion',
+  'shellAndroidVersion',
+  'webVersion',
+  'webSha',
+  'webBuiltAt',
+]
+
+const MODEL_ALLOWLIST_KEYS = 'modelBaseUrls / isolation.modelBaseUrls / '
+  + 'seedIsolation.modelBaseUrls / isolationModelBaseUrls'
+
+const overallLabels = {
+  WaitingForMaterial: '等待材料',
+  PendingProcessing: '待发起处理',
+  Processing: '处理中',
+  PartiallyCompleted: '部分完成',
+  Completed: '处理完成',
+  NeedsAttention: '需要处理或阻断',
+}
+
+const managedChildren = []
+const sleep = (milliseconds) => new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds))
 
 function required(name) {
   const value = env[name]?.trim()
@@ -52,7 +98,7 @@ function readJson(path, name) {
   }
 }
 
-function pickNote(manifest, credentials, account, noteKey) {
+function pickNote(manifest, account, noteKey) {
   const notes = manifest.notes ?? {}
   if (noteKey) {
     const note = notes[noteKey]
@@ -66,90 +112,260 @@ function pickNote(manifest, credentials, account, noteKey) {
   return { key: entry[0], note: entry[1] }
 }
 
-const manifestPath = required('PIM_QA_SEED_MANIFEST')
-const credentialsPath = required('PIM_QA_SEED_CREDENTIALS')
-const manifest = readJson(manifestPath, '种子清单')
-const credentials = readJson(credentialsPath, '种子凭据')
-assert.equal(manifest.seedOnly, true, '种子清单必须来自一次性 seed_only 隔离环境')
-const apiBase = (env.PIM_QA_API_BASE || manifest.apiBase || '').replace(/\/+$/, '')
-assert.ok(apiBase, '缺少 PIM_QA_API_BASE 或种子清单 apiBase')
-const webBase = required('PIM_QA_WEB_BASE').replace(/\/+$/, '')
-const account = env.PIM_QA_ACCOUNT?.trim() || 'yi'
-const otherAccount = account === 'jia' ? 'yi' : 'jia'
-const { key: noteKey, note } = pickNote(manifest, credentials, account, env.PIM_QA_NOTE_KEY?.trim())
-const noteId = note.noteId
-const versionId = note.readBack.currentVersionId
-const noteTitle = note.title
-const primaryCredentials = credentials[account]
-const otherCredentials = credentials[otherAccount]
-const passwordField = 'pass' + 'word'
-assert.ok(primaryCredentials?.username && primaryCredentials?.[passwordField], `种子凭据缺少 ${account}`)
-assert.ok(otherCredentials?.username && otherCredentials?.[passwordField], `种子凭据缺少 ${otherAccount}`)
-
-const report = {
-  boundary: '真实隔离 API + 正式 Web 构建入口；按登录回执角色断言普通/管理员文案；'
-    + '准备可复用的环回默认整理模型；在处理页完成状态读取与手动发起各一次故障和重试，'
-    + '第二次 200 响应必须驱动发起按钮消失与状态卡更新后再返回；管理员返回页读回实际笔记、正文和固定版本。'
-    + '浏览器层故障不替代服务端鉴权、处理编排或真实 provider 验收。',
-  head: spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).stdout.trim(),
-  worktreeDirty: spawnSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).stdout.trim(),
-  apiBase,
-  webBase,
-  account,
-  otherAccount,
-  noteKey,
-  noteId,
-  versionId,
-  cases: [],
-  startedAt: new Date().toISOString(),
+function loopbackHostname(hostname) {
+  const host = hostname.toLowerCase()
+  if (host === 'localhost' || host === '[::1]' || host === '::1') return true
+  if (!/^127(?:\.\d{1,3}){3}$/.test(host)) return false
+  return host.split('.').every((part) => Number(part) <= 255)
 }
 
-async function api(path, { method = 'GET', token, body } = {}) {
-  const headers = { accept: 'application/json' }
-  if (token) headers.authorization = `Bearer ${token}`
-  if (body !== undefined) headers['content-type'] = 'application/json'
-  const response = await fetch(apiBase + path, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  })
+function portOf(url) {
+  if (url.port) return Number(url.port)
+  return url.protocol === 'https:' ? 443 : 80
+}
+
+function normalizeLoopbackHttpBase(raw, label, { allowPath = true } = {}) {
+  assert.ok(typeof raw === 'string' && raw.trim().length > 0, `${label} 必须是非空绝对地址`)
+  let url
+  try {
+    url = new URL(raw.trim())
+  } catch {
+    throw new Error(`${label} 不是合法绝对地址`)
+  }
+  assert.ok(
+    url.protocol === 'http:' || url.protocol === 'https:',
+    `${label} 只接受 http(s) loopback origin`,
+  )
+  assert.equal(url.username, '', `${label} 不得包含 userinfo 用户名`)
+  assert.equal(url.password, '', `${label} 不得包含 userinfo 密码`)
+  assert.equal(url.search, '', `${label} 不得包含 query`)
+  assert.equal(url.hash, '', `${label} 不得包含 fragment`)
+  assert.ok(loopbackHostname(url.hostname), `${label} 必须是 loopback origin，拒绝外部主机 ${url.hostname}`)
+  const path = url.pathname.replace(/\/+$/, '')
+  assert.ok(allowPath || path === '', `${label} 必须是 origin 根，不得包含路径 ${path || '/'}`)
+  return {
+    raw: raw.trim(),
+    url,
+    origin: url.origin,
+    path,
+    base: url.origin + path,
+    hostname: url.hostname,
+    port: portOf(url),
+  }
+}
+
+function canonicalModelBaseUrl(entry) {
+  return `${entry.origin}${entry.path}/`
+}
+
+function modelAllowlistEntries(manifest) {
+  const containers = [
+    manifest?.modelBaseUrls,
+    manifest?.modelBaseUrl,
+    manifest?.isolationModelBaseUrls,
+    manifest?.isolation?.modelBaseUrls,
+    manifest?.isolation?.modelBaseUrl,
+    manifest?.seedIsolation?.modelBaseUrls,
+    manifest?.seedIsolation?.modelBaseUrl,
+  ]
+  const entries = []
+  for (const value of containers) {
+    if (value === undefined || value === null) continue
+    if (Array.isArray(value)) entries.push(...value)
+    else if (typeof value === 'string') entries.push(value)
+    else throw new Error('manifest 模型隔离白名单必须是字符串或字符串数组')
+  }
+  return entries.map((value, index) =>
+    normalizeLoopbackHttpBase(value, `manifest 模型隔离白名单[${index}]`, { allowPath: true }))
+}
+
+function resolveApiBase(manifest, envLike) {
+  assert.ok(manifest?.seedOnly === true, '种子清单必须来自一次性 seed_only 隔离环境')
+  const manifestApi = normalizeLoopbackHttpBase(manifest?.apiBase, 'manifest.apiBase', { allowPath: true })
+  const overrideRaw = envLike.PIM_QA_API_BASE?.trim()
+  if (!overrideRaw) {
+    return {
+      ...manifestApi,
+      source: 'manifest.apiBase',
+      manifestBase: manifestApi.base,
+    }
+  }
+  const override = normalizeLoopbackHttpBase(overrideRaw, 'PIM_QA_API_BASE', { allowPath: true })
+  assert.equal(
+    override.origin,
+    manifestApi.origin,
+    `PIM_QA_API_BASE 与 manifest.apiBase 的 origin 不一致：${override.origin} != ${manifestApi.origin}`,
+  )
+  assert.equal(
+    override.path,
+    manifestApi.path,
+    `PIM_QA_API_BASE 与 manifest.apiBase 的 path 不一致：${override.path || '/'} != ${manifestApi.path || '/'}`,
+  )
+  return {
+    ...override,
+    source: 'PIM_QA_API_BASE',
+    manifestBase: manifestApi.base,
+  }
+}
+
+function validateWebBase(envLike) {
+  const raw = envLike.PIM_QA_WEB_BASE?.trim()
+  assert.ok(raw, '缺少环境变量 PIM_QA_WEB_BASE')
+  return normalizeLoopbackHttpBase(raw, 'PIM_QA_WEB_BASE', { allowPath: false })
+}
+
+async function fetchWithTimeout(fetchImpl, url, options = {}, timeoutMilliseconds = 5_000) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMilliseconds)
+  try {
+    return await fetchImpl(url, { ...options, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function normalizedIdentity(identity) {
+  const normalized = {}
+  for (const field of VERSION_IDENTITY_FIELDS) normalized[field] = identity?.[field] ?? null
+  if (Array.isArray(normalized.capabilities)) normalized.capabilities = [...normalized.capabilities].sort()
+  return normalized
+}
+
+function versionIdentity(payload) {
+  assert.ok(
+    payload && typeof payload === 'object' && !Array.isArray(payload),
+    '版本响应必须是 JSON 对象',
+  )
+  return normalizedIdentity(payload)
+}
+
+function assertSameVersionIdentity(direct, proxied, label) {
+  const expected = normalizedIdentity(direct)
+  const actual = normalizedIdentity(proxied)
+  for (const field of VERSION_IDENTITY_FIELDS) {
+    assert.deepEqual(
+      actual[field],
+      expected[field],
+      `${label} 身份字段 ${field} 不一致：${JSON.stringify(actual[field])} != ${JSON.stringify(expected[field])}`,
+    )
+  }
+  assert.ok(
+    typeof expected.version === 'string' && expected.version.length > 0 &&
+      expected.version !== '0.0.0(unknown)',
+    'direct manifest API /api/version 缺少有效 version',
+  )
+  assert.ok(Array.isArray(expected.capabilities), 'direct manifest API /api/version 缺少 capabilities')
+  for (const field of ['webVersion', 'webSha', 'webBuiltAt']) {
+    assert.ok(
+      typeof expected[field] === 'string' && expected[field].length > 0 && expected[field] !== 'unknown',
+      `direct manifest API /api/version 缺少有效 ${field}`,
+    )
+  }
+}
+
+function assertWebVersionFileMatches(apiIdentity, file) {
+  assert.ok(file && typeof file === 'object', 'Web /web-version.json 缺少结果')
+  assert.equal(
+    file.version,
+    apiIdentity.webVersion,
+    'Web /web-version.json version 与 API 内嵌 Web 版本不一致',
+  )
+  assert.equal(
+    file.gitSha,
+    apiIdentity.webSha,
+    'Web /web-version.json gitSha 与 API 内嵌 Web SHA 不一致',
+  )
+  assert.equal(
+    file.builtAt,
+    apiIdentity.webBuiltAt,
+    'Web /web-version.json builtAt 与 API 内嵌 Web 构建时间不一致',
+  )
+}
+
+async function readVersionIdentity(fetchImpl, url, label) {
+  let response
+  try {
+    response = await fetchWithTimeout(fetchImpl, url, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: { accept: 'application/json' },
+    })
+  } catch (error) {
+    throw new Error(`${label} /api/version 不可达：${error instanceof Error ? error.message : error}`)
+  }
   const text = await response.text()
-  let payload = text
+  assert.equal(response.status, 200, `${label} /api/version 返回 HTTP ${response.status}`)
+  assert.equal(response.url || url, url, `${label} /api/version 被重定向到 ${response.url}`)
+  let payload
   try {
-    payload = text ? JSON.parse(text) : null
+    payload = JSON.parse(text)
   } catch {
-    // Keep non-JSON transport errors out of the report.
+    throw new Error(`${label} /api/version 不是 JSON`)
   }
-  return { status: response.status, payload }
-}
-
-const dataOf = (payload) => payload && typeof payload === 'object' && 'data' in payload
-  ? payload.data
-  : payload
-
-const requestJson = (request) => {
-  try {
-    return request.postDataJSON()
-  } catch {
-    return null
+  return {
+    url,
+    status: response.status,
+    payload,
+    identity: versionIdentity(payload),
   }
 }
 
-const managedChildren = []
-const sleep = (milliseconds) => new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds))
-
-async function waitUntil(check, message, timeoutMilliseconds = 30_000) {
-  const deadline = Date.now() + timeoutMilliseconds
+async function probeHealth(fetchImpl, url, label, { attempts = 20, delayMilliseconds = 100 } = {}) {
   let lastError
-  while (Date.now() < deadline) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
-      if (await check()) return
+      const response = await fetchWithTimeout(fetchImpl, url, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: { accept: 'application/json' },
+      }, 3_000)
+      const text = await response.text()
+      if (response.status !== 200) {
+        throw new Error(`${label} /health 返回 HTTP ${response.status}`)
+      }
+      let body
+      try {
+        body = JSON.parse(text)
+      } catch {
+        throw new Error(`${label} /health 不是 JSON`)
+      }
+      assert.equal(body?.status, 'ok', `${label} /health 状态不是 ok`)
+      return { url, status: response.status, body }
     } catch (error) {
       lastError = error
+      if (attempt + 1 < attempts) await sleep(delayMilliseconds)
     }
-    await sleep(100)
   }
-  throw new Error(lastError ? `${message}: ${lastError.message}` : message)
+  throw new Error(`${label} /health 未就绪：${lastError?.message ?? 'unknown'}`)
+}
+
+function assertModelHeld(model) {
+  if (model.child) {
+    assert.ok(Number.isInteger(model.pid) && model.pid > 0, '脚本启动的环回模型缺少 PID')
+    assert.equal(model.child.exitCode, null, '脚本持有的环回模型进程已退出')
+    assert.equal(model.child.killed, false, '脚本持有的环回模型进程已被终止')
+    return
+  }
+  assert.equal(model.pid, null, '外部模型不得伪造本地 PID')
+}
+
+function assertModelIdentity(model, health) {
+  assert.ok(model && typeof model === 'object', '模型前置结果缺失')
+  assert.ok(model.source, '模型前置结果缺少 source')
+  assert.ok(model.baseUrl, '模型前置结果缺少 baseUrl')
+  assert.ok(model.healthUrl, '模型前置结果缺少 healthUrl')
+  const base = new URL(model.baseUrl)
+  const healthUrl = new URL(model.healthUrl)
+  assert.equal(base.origin, healthUrl.origin, '模型 baseUrl 与 /health origin 不一致')
+  assert.equal(portOf(base), model.port, '模型端口与 baseUrl 不一致')
+  assert.equal(portOf(healthUrl), model.port, '模型端口与 /health 不一致')
+  assert.equal(healthUrl.pathname, '/health', '模型健康探针路径必须是 /health')
+  assert.equal(healthUrl.search, '', '模型 /health 不得带 query')
+  assert.equal(healthUrl.hash, '', '模型 /health 不得带 fragment')
+  assert.equal(health.url, model.healthUrl, '模型 /health 探针地址不一致')
+  assert.equal(health.status, 200, '模型 /health 未返回 200')
+  assert.equal(health.body?.status, 'ok', '模型 /health 状态不是 ok')
+  assertModelHeld(model)
 }
 
 function freeLoopbackPort() {
@@ -178,22 +394,268 @@ async function startLoopbackModel() {
   managedChildren.push(child)
   let stderr = ''
   child.stderr.on('data', (chunk) => {
-    if (stderr.length < 4000) stderr += chunk.toString()
+    if (stderr.length < 4_000) stderr += chunk.toString()
   })
-  await waitUntil(async () => {
-    if (child.exitCode !== null) {
-      throw new Error(stderr.trim() || `环回模型提前退出：${child.exitCode}`)
-    }
-    const response = await fetch(`http://127.0.0.1:${port}/health`)
-    return response.ok
-  }, '环回模型未就绪')
+  child.once('error', (error) => {
+    stderr += error.message
+  })
+  assert.ok(Number.isInteger(child.pid) && child.pid > 0, '无法启动环回模型进程')
   return {
-    baseUrl: `http://127.0.0.1:${port}/v1/`,
     source: 'repo fake-ai-server',
+    pid: child.pid,
+    port,
+    baseUrl: `http://127.0.0.1:${port}/v1/`,
+    healthUrl: `http://127.0.0.1:${port}/health`,
+    child,
+    stderr: () => stderr.trim(),
   }
 }
 
-async function login(credentials) {
+async function resolveModelUpstream({
+  manifest,
+  env: envLike,
+  fetchImpl = fetch,
+  startModel = startLoopbackModel,
+  probeHealthImpl = probeHealth,
+}) {
+  const configuredRaw = envLike.PIM_QA_MODEL_BASE_URL?.trim()
+  if (!configuredRaw) {
+    const model = await startModel()
+    assert.equal(model?.source, 'repo fake-ai-server', '内部模型启动来源不一致')
+    const health = await probeHealthImpl(fetchImpl, model.healthUrl, '脚本启动的环回模型', {
+      attempts: 50,
+    })
+    assertModelIdentity(model, health)
+    return { ...model, health }
+  }
+
+  const external = normalizeLoopbackHttpBase(
+    configuredRaw,
+    'PIM_QA_MODEL_BASE_URL',
+    { allowPath: true },
+  )
+  const allowlist = modelAllowlistEntries(manifest)
+  assert.ok(
+    allowlist.length > 0,
+    `使用 PIM_QA_MODEL_BASE_URL 时，manifest 模型隔离白名单必须通过 ${MODEL_ALLOWLIST_KEYS} 精确列出该地址`,
+  )
+  assert.ok(
+    allowlist.some((entry) => entry.origin === external.origin && entry.path === external.path),
+    `PIM_QA_MODEL_BASE_URL ${external.base} 未在 manifest 模型隔离白名单中精确出现`,
+  )
+  const model = {
+    source: 'PIM_QA_MODEL_BASE_URL',
+    pid: null,
+    port: external.port,
+    baseUrl: canonicalModelBaseUrl(external),
+    healthUrl: `${external.origin}/health`,
+  }
+  const health = await probeHealthImpl(fetchImpl, model.healthUrl, '外部模型', { attempts: 20 })
+  assertModelIdentity(model, health)
+  return { ...model, health }
+}
+
+function loadPlaywright() {
+  const requireFromWeb = createRequire(resolve(root, 'client-web/package.json'))
+  return requireFromWeb('playwright')
+}
+
+function isForbiddenPreLoginRequest(method, url) {
+  const path = url.pathname
+  if (method === 'POST' && (path === '/api/v1/auth/login' || path === '/api/v1/auth/refresh')) {
+    return true
+  }
+  if (method === 'POST' && path === '/api/v1/ai/models') return true
+  if (method === 'PUT' && /^\/api\/v1\/ai\/models\/[^/]+$/.test(path)) return true
+  if (method === 'PUT' && path === '/api/v1/ai/model-settings') return true
+  if (method === 'POST' &&
+      /^\/api\/v1\/native-notes\/(?:[^/]+\/)?processing\/start$/.test(path)) {
+    return true
+  }
+  return false
+}
+
+async function probeWebVersionInBrowser({ webBase }) {
+  const { chromium } = loadPlaywright()
+  let browser
+  try {
+    browser = await chromium.launch({
+      executablePath: [chromium.executablePath(), '/usr/bin/google-chrome'].find(existsSync),
+    })
+    const context = await browser.newContext({
+      baseURL: webBase.base,
+      serviceWorkers: 'block',
+      viewport: { width: 1_280, height: 960 },
+    })
+    const page = await context.newPage()
+    const consoleErrors = []
+    const apiRequests = []
+    const forbiddenRequests = []
+    page.on('pageerror', (error) => consoleErrors.push(error.name))
+    page.on('console', (message) => {
+      if (message.type() === 'error') consoleErrors.push('console')
+    })
+    const onRequest = (request) => {
+      const requestUrl = new URL(request.url())
+      if (requestUrl.pathname !== '/api' && !requestUrl.pathname.startsWith('/api/')) return
+      apiRequests.push({
+        method: request.method(),
+        url: request.url(),
+        origin: requestUrl.origin,
+        path: requestUrl.pathname,
+      })
+      if (requestUrl.origin !== webBase.origin) {
+        forbiddenRequests.push({
+          reason: 'cross-origin-api-request',
+          method: request.method(),
+          url: request.url(),
+        })
+      }
+      if (isForbiddenPreLoginRequest(request.method(), requestUrl)) {
+        forbiddenRequests.push({
+          reason: 'credential-or-write-before-login',
+          method: request.method(),
+          url: request.url(),
+        })
+      }
+    }
+    page.on('request', onRequest)
+    await page.goto('/login')
+    assert.equal(
+      new URL(page.url()).origin,
+      webBase.origin,
+      'Web 登录入口重定向到异源，无法证明请求走同一正式构建入口',
+    )
+    const apiBaseOverride = await page.evaluate(() => localStorage.getItem('pim.apiBase'))
+    assert.equal(
+      apiBaseOverride,
+      null,
+      '登录前浏览器已存在 pim.apiBase 覆盖，无法证明请求走 Web 同源代理',
+    )
+    const result = await page.evaluate(async () => {
+      const response = await fetch('/api/version', { cache: 'no-store', credentials: 'omit' })
+      let body = null
+      try {
+        body = await response.json()
+      } catch {
+        body = null
+      }
+      return { status: response.status, url: response.url, body }
+    })
+    const webVersionResult = await page.evaluate(async () => {
+      const response = await fetch('/web-version.json', { cache: 'no-store', credentials: 'omit' })
+      let body = null
+      try {
+        body = await response.json()
+      } catch {
+        body = null
+      }
+      return { status: response.status, url: response.url, body }
+    })
+    page.off('request', onRequest)
+    assert.equal(result.status, 200, `Web 同源 /api/version 返回 HTTP ${result.status}`)
+    assert.ok(result.body && typeof result.body === 'object', 'Web 同源 /api/version 不是 JSON 对象')
+    const requestUrl = new URL(result.url)
+    assert.equal(requestUrl.origin, webBase.origin, '浏览器 /api/version 请求未走 Web 同源代理')
+    assert.equal(requestUrl.pathname, '/api/version', '浏览器 /api/version 请求路径不一致')
+    assert.equal(requestUrl.search, '', '浏览器 /api/version 请求不得带 query')
+    assert.equal(requestUrl.hash, '', '浏览器 /api/version 请求不得带 fragment')
+    assert.equal(webVersionResult.status, 200, `Web 同源 /web-version.json 返回 HTTP ${webVersionResult.status}`)
+    assert.ok(
+      webVersionResult.body && typeof webVersionResult.body === 'object',
+      'Web 同源 /web-version.json 不是 JSON 对象',
+    )
+    const webVersionUrl = new URL(webVersionResult.url)
+    assert.equal(webVersionUrl.origin, webBase.origin, '浏览器 /web-version.json 未走 Web 同源入口')
+    assert.equal(webVersionUrl.pathname, '/web-version.json', '浏览器 /web-version.json 路径不一致')
+    assert.equal(webVersionUrl.search, '', '浏览器 /web-version.json 不得带 query')
+    assert.equal(webVersionUrl.hash, '', '浏览器 /web-version.json 不得带 fragment')
+    assert.deepEqual(forbiddenRequests, [], '登录前出现凭据或写请求')
+    return {
+      browser,
+      context,
+      page,
+      identity: versionIdentity(result.body),
+      webVersionFile: webVersionResult.body,
+      requestUrl: result.url,
+      sameOrigin: true,
+      apiRequests,
+      forbiddenRequests,
+      consoleErrors,
+    }
+  } catch (error) {
+    await browser?.close()
+    throw error
+  }
+}
+
+async function runIsolationPreflight({
+  manifest,
+  env: envLike,
+  fetchImpl = fetch,
+  browserProbe = probeWebVersionInBrowser,
+  startModel = startLoopbackModel,
+  probeHealthImpl = probeHealth,
+}) {
+  const api = resolveApiBase(manifest, envLike)
+  const web = validateWebBase(envLike)
+  const model = await resolveModelUpstream({
+    manifest,
+    env: envLike,
+    fetchImpl,
+    startModel,
+    probeHealthImpl,
+  })
+  const direct = await readVersionIdentity(fetchImpl, `${api.base}/api/version`, 'direct manifest API')
+  let webProbe
+  try {
+    webProbe = await browserProbe({ webBase: web, directIdentity: direct.identity, fetchImpl })
+    assert.ok(webProbe && typeof webProbe === 'object', 'Web 同源探针缺少结果')
+    assert.ok(
+      webProbe.identity && typeof webProbe.identity === 'object',
+      'Web 同源探针缺少版本身份',
+    )
+    assert.equal(webProbe.sameOrigin, true, '浏览器 /api/version 请求未证明同源')
+    const requestUrl = new URL(webProbe.requestUrl)
+    assert.equal(
+      requestUrl.origin,
+      web.origin,
+      `Web /api/version 请求 origin 不一致：${requestUrl.origin} != ${web.origin}`,
+    )
+    assert.equal(
+      requestUrl.pathname,
+      '/api/version',
+      `Web /api/version 请求路径不一致：${requestUrl.pathname}`,
+    )
+    assert.equal(requestUrl.search, '', 'Web /api/version 请求不得带 query')
+    assert.equal(requestUrl.hash, '', 'Web /api/version 请求不得带 fragment')
+    assert.deepEqual(webProbe.forbiddenRequests ?? [], [], '登录前出现凭据或写请求')
+    assertSameVersionIdentity(direct.identity, webProbe.identity, 'Web 同源代理')
+    assertWebVersionFileMatches(direct.identity, webProbe.webVersionFile)
+  } catch (error) {
+    await webProbe?.browser?.close?.()
+    throw error
+  }
+  const finalHealth = await probeHealthImpl(fetchImpl, model.healthUrl, '模型上游', { attempts: 1 })
+  assertModelIdentity(model, finalHealth)
+  return { api, web, model, direct, webProbe, finalHealth }
+}
+
+async function loadVerifiedInputs({ manifest, env: envLike, readCredentials, ...deps }) {
+  assert.equal(typeof readCredentials, 'function', 'loadVerifiedInputs 缺少凭据读取回调')
+  let preflight
+  try {
+    preflight = await runIsolationPreflight({ manifest, env: envLike, ...deps })
+    const credentials = await readCredentials()
+    return { preflight, credentials }
+  } catch (error) {
+    await preflight?.webProbe?.browser?.close?.()
+    throw error
+  }
+}
+
+async function login(api, credentials) {
+  const passwordField = 'pass' + 'word'
   const result = await api('/api/v1/auth/login', {
     method: 'POST',
     body: { username: credentials.username, [passwordField]: credentials[passwordField] },
@@ -204,11 +666,9 @@ async function login(credentials) {
   return { token: data.accessToken, ownerId: data.user.id, role: data.user.role }
 }
 
-async function prepareProcessingModel(adminToken) {
-  const configuredBaseUrl = env.PIM_QA_MODEL_BASE_URL?.trim()
-  const upstream = configuredBaseUrl
-    ? { baseUrl: configuredBaseUrl, source: 'PIM_QA_MODEL_BASE_URL' }
-    : await startLoopbackModel()
+async function prepareProcessingModel(api, adminToken, upstream) {
+  const preWriteHealth = await probeHealth(fetch, upstream.healthUrl, '模型上游', { attempts: 1 })
+  assertModelIdentity(upstream, preWriteHealth)
   const modelName = env.PIM_QA_MODEL_NAME?.trim() || 'N02 browser QA loopback'
   const listed = await api('/api/v1/ai/models', { token: adminToken })
   assert.equal(listed.status, 200, '读取隔离模型列表失败')
@@ -233,8 +693,16 @@ async function prepareProcessingModel(adminToken) {
   assert.equal(saved.status, 200, '准备隔离模型失败')
   const profile = dataOf(saved.payload)
   assert.ok(profile?.id && profile?.enabled, '隔离模型回执缺少可用配置')
+  assert.equal(profile.baseUrl, upstream.baseUrl, '模型保存的 baseUrl 与前置模型地址不一致')
   assert.ok(Array.isArray(profile.capabilities) && profile.capabilities.includes('Text'),
     '隔离模型缺少文本能力')
+
+  const listedAfter = await api('/api/v1/ai/models', { token: adminToken })
+  assert.equal(listedAfter.status, 200, '回读隔离模型列表失败')
+  const savedRow = dataOf(listedAfter.payload).find((model) =>
+    String(model?.id).toLowerCase() === String(profile.id).toLowerCase())
+  assert.ok(savedRow, '回读模型列表缺少已保存配置')
+  assert.equal(savedRow.baseUrl, upstream.baseUrl, '回读模型 baseUrl 与前置模型地址不一致')
 
   const settingsRead = await api('/api/v1/ai/model-settings', { token: adminToken })
   assert.equal(settingsRead.status, 200, '读取隔离 AI 设置失败')
@@ -260,10 +728,21 @@ async function prepareProcessingModel(adminToken) {
     String(profile.id).toLowerCase(),
     '隔离笔记整理默认模型未绑定',
   )
-  return { profile, effectiveSettings: effective, source: upstream.source }
+  return {
+    profile,
+    effectiveSettings: effective,
+    source: upstream.source,
+    pid: upstream.pid,
+    port: upstream.port,
+    healthUrl: upstream.healthUrl,
+    baseUrl: upstream.baseUrl,
+    savedBaseUrl: savedRow.baseUrl,
+    preWriteHealth,
+    initialHealth: upstream.health,
+  }
 }
 
-async function preflightProcessing(token, settings, adminToken) {
+async function preflightProcessing(api, token, settings, adminToken, noteId, versionId) {
   const result = await api(
     `/api/v1/native-notes/processing?noteId=${encodeURIComponent(noteId)}&versionId=${encodeURIComponent(versionId)}`,
     { token },
@@ -297,402 +776,923 @@ async function preflightProcessing(token, settings, adminToken) {
   return status
 }
 
-function record(name, detail, status = 'PASS') {
-  report.cases.push({ name, status, detail })
-  process.stdout.write(`${status} ${name}\n`)
+const dataOf = (payload) => payload && typeof payload === 'object' && 'data' in payload
+  ? payload.data
+  : payload
+
+const requestJson = (request) => {
+  try {
+    return request.postDataJSON()
+  } catch {
+    return null
+  }
 }
 
-const overallLabels = {
-  WaitingForMaterial: '等待材料',
-  PendingProcessing: '待发起处理',
-  Processing: '处理中',
-  PartiallyCompleted: '部分完成',
-  Completed: '处理完成',
-  NeedsAttention: '需要处理或阻断',
-}
-
-let browser
-let step = 'login-api'
-try {
-  const primary = await login(primaryCredentials)
-  const other = await login(otherCredentials)
-  const canViewVersions = primary.role === 'admin'
-  assert.ok(primary.role === 'admin' || primary.role === 'user', `未知登录角色：${primary.role}`)
-  const declaredRole = manifest.accounts?.[account]?.role
-  if (declaredRole) {
-    assert.equal(primary.role, declaredRole, `登录角色与种子账号不一致：${primary.role} != ${declaredRole}`)
-  }
-  const declaredOwnerId = manifest.accounts?.[account]?.id
-  if (declaredOwnerId) assert.equal(primary.ownerId, declaredOwnerId, '登录 owner 与种子账号不一致')
-  assert.ok(primary.ownerId !== other.ownerId, '隔离账号 owner 不应相同')
-  report.role = primary.role
-  report.canViewVersions = canViewVersions
-  report.otherRole = other.role
-  report.ownerId = primary.ownerId
-  report.otherOwnerId = other.ownerId
-
-  const admin = primary.role === 'admin' ? primary : other.role === 'admin' ? other : null
-  assert.ok(admin, '隔离种子必须包含一个管理员账号来准备默认模型')
-  step = 'model-preparation'
-  const model = await prepareProcessingModel(admin.token)
-  report.modelPreparation = {
-    source: model.source,
-    modelId: model.profile.id,
-    noteOrganizationModelId: model.effectiveSettings.noteOrganizationModelId,
-    enabled: model.effectiveSettings.enabled,
-    capabilities: model.profile.capabilities,
-  }
-  record('model-preparation', {
-    source: model.source,
-    modelId: model.profile.id,
-    noteOrganizationModelId: model.effectiveSettings.noteOrganizationModelId,
-    enabled: model.effectiveSettings.enabled,
-    capabilities: model.profile.capabilities,
-  })
-
-  step = 'processing-preflight'
-  const preflight = await preflightProcessing(primary.token, model, admin.token)
-  report.processingPreflight = {
-    manualStartAvailable: preflight.manualStartAvailable,
-    state: preflight.state,
-    asrState: preflight.asr?.state,
-    asrTaskCreated: preflight.asr?.taskCreated,
-    derivedState: preflight.derived?.state,
-    derivedTaskCreated: preflight.derived?.taskCreated,
-  }
-  record('processing-preflight', report.processingPreflight)
-
-  browser = await chromium.launch({
-    executablePath: [chromium.executablePath(), '/usr/bin/google-chrome'].find(existsSync),
-  })
-  const context = await browser.newContext({ baseURL: webBase, serviceWorkers: 'block',
-    viewport: { width: 1280, height: 960 } })
-  const page = await context.newPage()
-  const consoleErrors = []
-  page.on('pageerror', (error) => consoleErrors.push(error.name))
-  page.on('console', (message) => {
-    if (message.type() === 'error') consoleErrors.push('console')
-  })
-
-  step = 'browser-login'
-  await page.goto('/login')
-  await page.getByLabel('用户名或邮箱').fill(primaryCredentials.username)
-  await page.getByLabel('密码', { exact: true }).fill(primaryCredentials[passwordField])
-  await page.getByRole('button', { name: '登录', exact: true }).click()
-  await page.waitForURL((url) => url.pathname !== '/login')
-
-  step = 'status-detail-binding'
-  const processingUrl = `/native-notes/processing?noteId=${encodeURIComponent(noteId)}&versionId=${encodeURIComponent(versionId)}`
-  const statusResponse = page.waitForResponse((response) => {
-    const url = new URL(response.url())
-    return response.request().method() === 'GET' &&
-      url.pathname === '/api/v1/native-notes/processing' &&
-      url.searchParams.get('noteId') === noteId &&
-      url.searchParams.get('versionId') === versionId
-  }, { timeout: 30_000 })
-  await page.goto(processingUrl)
-  const statusHttp = await statusResponse
-  assert.equal(statusHttp.status(), 200, '处理状态读取失败')
-  const status = dataOf(await statusHttp.json())
-  assert.equal(status.noteId.toLowerCase(), noteId.toLowerCase(), '状态 noteId 与请求不一致')
-  assert.equal(status.versionId.toLowerCase(), versionId.toLowerCase(), '状态 versionId 与请求不一致')
-  await page.getByRole('heading', { name: '继续处理这篇笔记', exact: true }).waitFor()
-  await page.getByRole('heading', { name: '服务器笔记处理', exact: true }).waitFor()
-  const detailCopy = canViewVersions ? '固定版本的全材料处理状态' : '当前内容的处理状态'
-  const otherDetailCopy = canViewVersions ? '当前内容的处理状态' : '固定版本的全材料处理状态'
-  await page.getByText(detailCopy, { exact: false }).waitFor()
-  assert.equal(await page.getByText(detailCopy, { exact: false }).count(), 1,
-    `角色文案缺失：${detailCopy}`)
-  assert.equal(await page.getByText(otherDetailCopy, { exact: false }).count(), 0,
-    `角色文案串味：${otherDetailCopy}`)
-  const selectorCopy = canViewVersions ? '选择笔记材料' : '选择笔记内容'
-  const otherSelectorCopy = canViewVersions ? '选择笔记内容' : '选择笔记材料'
-  await page.getByText(selectorCopy, { exact: true }).first().waitFor()
-  assert.equal(await page.getByText(otherSelectorCopy, { exact: true }).count(), 0,
-    `版本选择口径串味：${otherSelectorCopy}`)
-  const roleNotice = canViewVersions
-    ? '管理员可在设置 → AI 与 ASR 维护共享目标'
-    : '普通账号只能使用管理员启用的共享目标'
-  const otherRoleNotice = canViewVersions
-    ? '普通账号只能使用管理员启用的共享目标'
-    : '管理员可在设置 → AI 与 ASR 维护共享目标'
-  await page.getByText('隐私与处理说明', { exact: true }).click()
-  await page.getByText(roleNotice, { exact: false }).waitFor()
-  assert.equal(await page.getByText(otherRoleNotice, { exact: false }).count(), 0,
-    `角色说明串味：${otherRoleNotice}`)
-  await page.getByText('ASR 转写', { exact: true }).waitFor()
-  await page.getByText('多模态整理', { exact: true }).waitFor()
-  const overall = overallLabels[status.state] ?? (canViewVersions ? status.state : '处理状态待核对')
-  await page.getByText(overall, { exact: true }).first().waitFor()
-  record('status-detail-binding', {
-    role: primary.role,
-    canViewVersions,
-    detailCopy,
-    selectorCopy,
-    request: { noteId, versionId },
-    response: { noteId: status.noteId, versionId: status.versionId, state: status.state,
-      asr: status.asr?.state, derived: status.derived?.state,
-      artifacts: status.artifacts?.length ?? 0, issues: status.issues?.length ?? 0 },
-  })
-
-  step = 'status-read-retry'
-  let failStatusReads = true
-  let failedReads = 0
-  const statusReadRoute = /\/api\/v1\/native-notes\/processing\?/
-  await page.route(statusReadRoute, async (route) => {
-    if (route.request().method() !== 'GET' || !failStatusReads) return route.continue()
-    const requestUrl = new URL(route.request().url())
-    if (requestUrl.searchParams.get('noteId') !== noteId ||
-        requestUrl.searchParams.get('versionId') !== versionId) {
-      return route.continue()
+async function waitUntil(check, message, timeoutMilliseconds = 30_000) {
+  const deadline = Date.now() + timeoutMilliseconds
+  let lastError
+  while (Date.now() < deadline) {
+    try {
+      if (await check()) return
+    } catch (error) {
+      lastError = error
     }
-    failedReads += 1
-    return route.fulfill({
-      status: 503,
-      contentType: 'application/json',
-      body: JSON.stringify({ code: 50301, message: 'synthetic transient read failure', data: null }),
-    })
-  })
-  await page.getByRole('button', { name: '刷新状态', exact: true }).click()
-  await page.getByText('处理状态读取失败', { exact: true }).waitFor({ timeout: 20_000 })
-  assert.ok(failedReads >= 3, `状态读取故障注入次数不足：${failedReads}`)
-  failStatusReads = false
-  const recoveredResponsePromise = page.waitForResponse((response) => {
-    const url = new URL(response.url())
-    return response.request().method() === 'GET' &&
-      url.pathname === '/api/v1/native-notes/processing' &&
-      url.searchParams.get('noteId') === noteId &&
-      url.searchParams.get('versionId') === versionId &&
-      response.status() === 200
-  }, { timeout: 30_000 })
-  await page.getByRole('button', { name: '重试读取处理状态', exact: true }).click()
-  const recoveredResponse = await recoveredResponsePromise
-  const recovered = dataOf(await recoveredResponse.json())
-  assert.equal(recovered.noteId.toLowerCase(), noteId.toLowerCase(), '重试读取 noteId 与请求不一致')
-  assert.equal(recovered.versionId.toLowerCase(), versionId.toLowerCase(), '重试读取 versionId 与请求不一致')
-  await page.getByText('处理状态读取失败', { exact: true }).waitFor({ state: 'hidden', timeout: 20_000 })
-  await page.getByRole('heading', { name: '服务器笔记处理', exact: true }).waitFor({ timeout: 20_000 })
-  await page.getByText(detailCopy, { exact: false }).waitFor()
-  await page.unroute(statusReadRoute)
-  record('status-read-retry', {
-    role: primary.role,
-    injectedHttpFailures: failedReads,
-    visibleFailure: true,
-    recovered: true,
-    recoveredResponse: {
-      noteId: recovered.noteId,
-      versionId: recovered.versionId,
-      state: recovered.state,
+    await sleep(100)
+  }
+  throw new Error(lastError ? `${message}: ${lastError.message}` : message)
+}
+
+function fakeModelUpstream(overrides = {}) {
+  return {
+    source: 'repo fake-ai-server',
+    pid: 4_242,
+    port: 55_999,
+    baseUrl: 'http://127.0.0.1:55999/v1/',
+    healthUrl: 'http://127.0.0.1:55999/health',
+    child: { exitCode: null, killed: false },
+    ...overrides,
+  }
+}
+
+function fakeHealth(url) {
+  return { url, status: 200, body: { status: 'ok' } }
+}
+
+function fakeVersionIdentity(overrides = {}) {
+  return {
+    version: '26.12.13.1',
+    capabilities: ['androidEmbedV1', 'mobileItemResultsV1'],
+    latestVersion: '26.12.13.1',
+    windowsVersion: null,
+    androidVersion: null,
+    shellWindowsVersion: null,
+    shellAndroidVersion: null,
+    webVersion: '26.12.13',
+    webSha: 'abcdef1234567890',
+    webBuiltAt: '2026-12-13T00:00:00Z',
+    ...overrides,
+  }
+}
+
+function fakeJsonResponse(url, body, { status = 200 } = {}) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    url,
+    async text() {
+      return JSON.stringify(body)
     },
+    async json() {
+      return body
+    },
+  }
+}
+
+function createFetchSpy(routes = []) {
+  const calls = []
+  const impl = async (url, options = {}) => {
+    const method = options.method ?? 'GET'
+    calls.push({ url: String(url), method })
+    for (const route of routes) {
+      if (route.match(String(url), method)) return route.respond(String(url), method)
+    }
+    throw new Error(`unexpected fetch ${method} ${url}`)
+  }
+  impl.calls = calls
+  return impl
+}
+
+function createCredentialSpy() {
+  const state = { calls: 0 }
+  return {
+    state,
+    read: () => {
+      state.calls += 1
+      return { yi: {}, jia: {} }
+    },
+  }
+}
+
+function fakeBrowserProbe(overrides = {}) {
+  return {
+    identity: fakeVersionIdentity(),
+    webVersionFile: {
+      version: '26.12.13',
+      gitSha: 'abcdef1234567890',
+      builtAt: '2026-12-13T00:00:00Z',
+    },
+    requestUrl: 'http://127.0.0.1:4173/api/version',
+    sameOrigin: true,
+    forbiddenRequests: [],
+    consoleErrors: [],
+    ...overrides,
+  }
+}
+
+async function runSyntheticPreflightSelfTest() {
+  const results = []
+  const test = async (name, body) => {
+    try {
+      await body()
+      results.push({ name, status: 'PASS' })
+      process.stdout.write(`PASS synthetic:${name}\n`)
+    } catch (error) {
+      results.push({ name, status: 'FAIL', error: error instanceof Error ? error.message : String(error) })
+      process.stdout.write(`FAIL synthetic:${name}: ${error instanceof Error ? error.message : error}\n`)
+    }
+  }
+  const baseManifest = { seedOnly: true, apiBase: 'http://127.0.0.1:6101' }
+  const baseEnv = { PIM_QA_WEB_BASE: 'http://127.0.0.1:4173' }
+  const directVersionRoute = {
+    match: (url, method) => method === 'GET' && url === 'http://127.0.0.1:6101/api/version',
+    respond: (url) => fakeJsonResponse(url, fakeVersionIdentity()),
+  }
+  const healthyModel = async () => fakeModelUpstream()
+  const healthyProbe = async (_fetchImpl, url) => fakeHealth(url)
+
+  await test('seed-only-required', async () => {
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy()
+    await assert.rejects(
+      loadVerifiedInputs({
+        manifest: { apiBase: baseManifest.apiBase },
+        env: baseEnv,
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+      }),
+      /seed_only/,
+    )
+    assert.equal(credentials.state.calls, 0)
+    assert.equal(fetchSpy.calls.length, 0)
   })
 
-  step = 'start-retry'
-  const start = page.getByRole('button', { name: '使用账号默认模型发起', exact: true })
-  assert.equal(await start.count(), 1,
-    `当前状态不可手动发起：state=${status.state} manualStartAvailable=${status.manualStartAvailable}`)
-  let failStart = true
-  await page.route('**/api/v1/native-notes/processing/start', async (route) => {
-    if (failStart) {
-      failStart = false
+  await test('manifest-api-base-required', async () => {
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy()
+    await assert.rejects(
+      loadVerifiedInputs({
+        manifest: { seedOnly: true },
+        env: baseEnv,
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+      }),
+      /manifest\.apiBase/,
+    )
+    assert.equal(credentials.state.calls, 0)
+    assert.equal(fetchSpy.calls.length, 0)
+  })
+
+  await test('api-override-different-port', async () => {
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy()
+    await assert.rejects(
+      loadVerifiedInputs({
+        manifest: baseManifest,
+        env: { ...baseEnv, PIM_QA_API_BASE: 'http://127.0.0.1:6102' },
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+        browserProbe: async () => {
+          throw new Error('browser must not run')
+        },
+        startModel: async () => {
+          throw new Error('model must not start')
+        },
+        probeHealthImpl: async () => {
+          throw new Error('health must not run')
+        },
+      }),
+      /PIM_QA_API_BASE.*origin/,
+    )
+    assert.equal(credentials.state.calls, 0, '凭据在 API 地址不一致时被读取')
+    assert.equal(fetchSpy.calls.length, 0, 'API 地址不一致时仍发生网络请求')
+  })
+
+  await test('api-override-different-path', async () => {
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy()
+    await assert.rejects(
+      loadVerifiedInputs({
+        manifest: baseManifest,
+        env: { ...baseEnv, PIM_QA_API_BASE: 'http://127.0.0.1:6101/other' },
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+      }),
+      /PIM_QA_API_BASE.*path/,
+    )
+    assert.equal(credentials.state.calls, 0)
+    assert.equal(fetchSpy.calls.length, 0)
+  })
+
+  await test('web-proxy-different-origin', async () => {
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy([directVersionRoute])
+    await assert.rejects(
+      loadVerifiedInputs({
+        manifest: baseManifest,
+        env: baseEnv,
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+        browserProbe: async () => fakeBrowserProbe({
+          requestUrl: 'http://127.0.0.1:4999/api/version',
+        }),
+        startModel: healthyModel,
+        probeHealthImpl: healthyProbe,
+      }),
+      /请求 origin 不一致/,
+    )
+    assert.equal(credentials.state.calls, 0, 'Web 代理指向异端口时凭据被读取')
+    assert.ok(fetchSpy.calls.every((call) =>
+      call.method === 'GET' && new URL(call.url).pathname === '/api/version'))
+  })
+
+  await test('web-proxy-identity-mismatch', async () => {
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy([directVersionRoute])
+    await assert.rejects(
+      loadVerifiedInputs({
+        manifest: baseManifest,
+        env: baseEnv,
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+        browserProbe: async () => fakeBrowserProbe({
+          identity: fakeVersionIdentity({ webSha: 'different-environment' }),
+        }),
+        startModel: healthyModel,
+        probeHealthImpl: healthyProbe,
+      }),
+      /身份字段 webSha/,
+    )
+    assert.equal(credentials.state.calls, 0, 'Web 代理身份不一致时凭据被读取')
+    assert.ok(fetchSpy.calls.every((call) =>
+      call.method === 'GET' && new URL(call.url).pathname === '/api/version'))
+  })
+
+  await test('web-version-file-mismatch', async () => {
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy([directVersionRoute])
+    await assert.rejects(
+      loadVerifiedInputs({
+        manifest: baseManifest,
+        env: baseEnv,
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+        browserProbe: async () => fakeBrowserProbe({
+          webVersionFile: {
+            version: 'different-static-build',
+            gitSha: 'abcdef1234567890',
+            builtAt: '2026-12-13T00:00:00Z',
+          },
+        }),
+        startModel: healthyModel,
+        probeHealthImpl: healthyProbe,
+      }),
+      /web-version\.json version/,
+    )
+    assert.equal(credentials.state.calls, 0, '静态 Web 构建不一致时凭据被读取')
+    assert.ok(fetchSpy.calls.every((call) =>
+      call.method === 'GET' && new URL(call.url).pathname === '/api/version'))
+  })
+
+  await test('external-model-without-isolation-marker', async () => {
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy()
+    let modelStarts = 0
+    await assert.rejects(
+      loadVerifiedInputs({
+        manifest: baseManifest,
+        env: { ...baseEnv, PIM_QA_MODEL_BASE_URL: 'http://127.0.0.1:55999/v1/' },
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+        browserProbe: async () => {
+          throw new Error('browser must not run')
+        },
+        startModel: async () => {
+          modelStarts += 1
+          return fakeModelUpstream()
+        },
+        probeHealthImpl: async () => {
+          throw new Error('health must not run')
+        },
+      }),
+      /模型隔离白名单/,
+    )
+    assert.equal(credentials.state.calls, 0, '外部模型缺少隔离 marker 时凭据被读取')
+    assert.equal(fetchSpy.calls.length, 0, '外部模型缺少隔离 marker 时仍发生网络请求')
+    assert.equal(modelStarts, 0, '外部模型缺少隔离 marker 时仍启动内部模型')
+  })
+
+  await test('external-model-marker-mismatch', async () => {
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy()
+    await assert.rejects(
+      loadVerifiedInputs({
+        manifest: {
+          ...baseManifest,
+          isolation: { modelBaseUrls: ['http://127.0.0.1:55998/v1/'] },
+        },
+        env: { ...baseEnv, PIM_QA_MODEL_BASE_URL: 'http://127.0.0.1:55999/v1/' },
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+        browserProbe: async () => {
+          throw new Error('browser must not run')
+        },
+        startModel: async () => {
+          throw new Error('external model must not start internal')
+        },
+        probeHealthImpl: async () => {
+          throw new Error('health must not run')
+        },
+      }),
+      /未在 manifest 模型隔离白名单中精确出现/,
+    )
+    assert.equal(credentials.state.calls, 0)
+    assert.equal(fetchSpy.calls.length, 0)
+  })
+
+  await test('external-model-marker-exact-and-healthy', async () => {
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy([directVersionRoute])
+    const healthCalls = []
+    const loaded = await loadVerifiedInputs({
+      manifest: {
+        ...baseManifest,
+        isolation: { modelBaseUrls: ['http://127.0.0.1:55999/v1/'] },
+      },
+      env: { ...baseEnv, PIM_QA_MODEL_BASE_URL: 'http://127.0.0.1:55999/v1/' },
+      readCredentials: credentials.read,
+      fetchImpl: fetchSpy,
+      browserProbe: async () => fakeBrowserProbe(),
+      startModel: async () => {
+        throw new Error('external model must not start internal')
+      },
+      probeHealthImpl: async (_fetchImpl, url) => {
+        healthCalls.push(url)
+        return fakeHealth(url)
+      },
+    })
+    assert.equal(loaded.preflight.model.source, 'PIM_QA_MODEL_BASE_URL')
+    assert.equal(loaded.preflight.model.baseUrl, 'http://127.0.0.1:55999/v1/')
+    assert.equal(loaded.preflight.model.pid, null)
+    assert.equal(loaded.preflight.model.port, 55_999)
+    assert.equal(loaded.preflight.model.healthUrl, 'http://127.0.0.1:55999/health')
+    assert.equal(credentials.state.calls, 1, '通过前置后应读取一次凭据')
+    assert.ok(healthCalls.length >= 1)
+  })
+
+  const invalidTargets = [
+    ['api-external-host', 'api', 'http://10.0.0.5:5858'],
+    ['api-userinfo', 'api', 'http://user:demo-only@127.0.0.1:5858'],
+    ['api-query', 'api', 'http://127.0.0.1:5858?x=1'],
+    ['web-external-host', 'web', 'http://example.com:4173'],
+    ['web-path', 'web', 'http://127.0.0.1:4173/sub'],
+    ['web-fragment', 'web', 'http://127.0.0.1:4173/#x'],
+    ['model-external-host', 'model', 'http://10.0.0.5:55999/v1/'],
+    ['model-userinfo', 'model', 'http://user:demo-only@127.0.0.1:55999/v1/'],
+    ['model-query', 'model', 'http://127.0.0.1:55999/v1/?x=1'],
+    ['model-fragment', 'model', 'http://127.0.0.1:55999/v1/#x'],
+  ]
+  for (const [name, target, value] of invalidTargets) {
+    await test(name, async () => {
+      const credentials = createCredentialSpy()
+      const fetchSpy = createFetchSpy()
+      const manifest = target === 'model'
+        ? { ...baseManifest, isolation: { modelBaseUrls: [value] } }
+        : target === 'api'
+          ? { ...baseManifest, apiBase: value }
+          : baseManifest
+      const envLike = target === 'model'
+        ? { ...baseEnv, PIM_QA_MODEL_BASE_URL: value }
+        : target === 'web'
+          ? { ...baseEnv, PIM_QA_WEB_BASE: value }
+          : baseEnv
+      await assert.rejects(
+        loadVerifiedInputs({
+          manifest,
+          env: envLike,
+          readCredentials: credentials.read,
+          fetchImpl: fetchSpy,
+          browserProbe: async () => {
+            throw new Error('browser must not run')
+          },
+          startModel: async () => {
+            throw new Error('model must not start')
+          },
+          probeHealthImpl: async () => {
+            throw new Error('health must not run')
+          },
+        }),
+      )
+      assert.equal(credentials.state.calls, 0, '非法地址在凭据读取前未失败')
+      assert.equal(fetchSpy.calls.length, 0, '非法地址仍发生网络请求')
+    })
+  }
+
+  const failed = results.filter((result) => result.status === 'FAIL').length
+  process.stdout.write(
+    `\nSYNTHETIC PREFLIGHT SUMMARY: ${results.length - failed} PASS / ${failed} FAIL `
+      + '(offline; not a browser run)\n',
+  )
+  process.stdout.write(`${JSON.stringify({ mode: 'synthetic-preflight', browserRun: false, results }, null, 2)}\n`)
+  return failed === 0
+}
+
+async function main() {
+  const out = resolve(process.argv[2] ?? '/tmp/pim-n02-processing-status')
+  mkdirSync(out, { recursive: true })
+  const report = {
+    boundary: '真实隔离 API + 正式 Web 构建入口；登录前校验 API/Web/模型 seed 身份与 loopback 隔离；'
+      + '按登录回执角色断言普通/管理员文案；准备可复用的环回默认整理模型；'
+      + '在处理页完成状态读取与手动发起各一次故障和重试，第二次 200 响应必须驱动发起按钮消失与状态卡更新后再返回；'
+      + '管理员返回页读回实际笔记、正文和固定版本。浏览器层故障不替代服务端鉴权、处理编排或真实 provider 验收。',
+    head: spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).stdout.trim(),
+    worktreeDirty: spawnSync('git', ['status', '--porcelain'], { cwd: repoRoot, encoding: 'utf8' }).stdout.trim(),
+    cases: [],
+    startedAt: new Date().toISOString(),
+  }
+  let browser
+  let step = 'manifest'
+  try {
+    const manifest = readJson(required('PIM_QA_SEED_MANIFEST'), '种子清单')
+    step = 'isolation-preflight'
+    const loaded = await loadVerifiedInputs({
+      manifest,
+      env,
+      readCredentials: () => readJson(required('PIM_QA_SEED_CREDENTIALS'), '种子凭据'),
+    })
+    const { preflight, credentials } = loaded
+    browser = preflight.webProbe.browser
+    const context = preflight.webProbe.context
+    const page = preflight.webProbe.page
+    const apiBase = preflight.api.base
+    const webBase = preflight.web.base
+    const consoleErrors = preflight.webProbe.consoleErrors ?? []
+    const record = (name, detail, status = 'PASS') => {
+      report.cases.push({ name, status, detail })
+      process.stdout.write(`${status} ${name}\n`)
+    }
+    const api = async (path, { method = 'GET', token, body } = {}) => {
+      const headers = { accept: 'application/json' }
+      if (token) headers.authorization = `Bearer ${token}`
+      if (body !== undefined) headers['content-type'] = 'application/json'
+      const response = await fetch(apiBase + path, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        redirect: 'manual',
+      })
+      const text = await response.text()
+      let payload = text
+      try {
+        payload = text ? JSON.parse(text) : null
+      } catch {
+        // Keep non-JSON transport errors out of the report.
+      }
+      return { status: response.status, payload }
+    }
+
+    const account = env.PIM_QA_ACCOUNT?.trim() || 'yi'
+    const otherAccount = account === 'jia' ? 'yi' : 'jia'
+    const { key: noteKey, note } = pickNote(manifest, account, env.PIM_QA_NOTE_KEY?.trim())
+    const noteId = note.noteId
+    const versionId = note.readBack.currentVersionId
+    const noteTitle = note.title
+    const primaryCredentials = credentials[account]
+    const otherCredentials = credentials[otherAccount]
+    const passwordField = 'pass' + 'word'
+    assert.ok(primaryCredentials?.username && primaryCredentials?.[passwordField], `种子凭据缺少 ${account}`)
+    assert.ok(otherCredentials?.username && otherCredentials?.[passwordField], `种子凭据缺少 ${otherAccount}`)
+
+    report.apiBase = apiBase
+    report.webBase = webBase
+    report.account = account
+    report.otherAccount = otherAccount
+    report.noteKey = noteKey
+    report.noteId = noteId
+    report.versionId = versionId
+    report.isolation = {
+      api: {
+        source: preflight.api.source,
+        manifestBase: preflight.api.manifestBase,
+        selectedBase: preflight.api.base,
+        origin: preflight.api.origin,
+        path: preflight.api.path,
+      },
+      web: {
+        base: webBase,
+        origin: preflight.web.origin,
+        path: preflight.web.path,
+        versionRequestUrl: preflight.webProbe.requestUrl,
+        versionIdentity: preflight.webProbe.identity,
+        sameOrigin: true,
+        forbiddenRequests: preflight.webProbe.forbiddenRequests ?? [],
+      },
+      model: {
+        source: preflight.model.source,
+        pid: preflight.model.pid,
+        port: preflight.model.port,
+        baseUrl: preflight.model.baseUrl,
+        healthUrl: preflight.model.healthUrl,
+        healthStatus: preflight.model.health.status,
+        finalHealthStatus: preflight.finalHealth.status,
+      },
+    }
+    record('isolation-preflight', report.isolation)
+    record('web-version-identity', {
+      directApi: preflight.direct.identity,
+      webProxy: preflight.webProbe.identity,
+      requestUrl: preflight.webProbe.requestUrl,
+      sameOrigin: true,
+    })
+
+    step = 'login-api'
+    const primary = await login(api, primaryCredentials)
+    const other = await login(api, otherCredentials)
+    const canViewVersions = primary.role === 'admin'
+    assert.ok(primary.role === 'admin' || primary.role === 'user', `未知登录角色：${primary.role}`)
+    const declaredRole = manifest.accounts?.[account]?.role
+    if (declaredRole) {
+      assert.equal(primary.role, declaredRole, `登录角色与种子账号不一致：${primary.role} != ${declaredRole}`)
+    }
+    const declaredOwnerId = manifest.accounts?.[account]?.id
+    if (declaredOwnerId) assert.equal(primary.ownerId, declaredOwnerId, '登录 owner 与种子账号不一致')
+    assert.ok(primary.ownerId !== other.ownerId, '隔离账号 owner 不应相同')
+    report.role = primary.role
+    report.canViewVersions = canViewVersions
+    report.otherRole = other.role
+    report.ownerId = primary.ownerId
+    report.otherOwnerId = other.ownerId
+
+    const admin = primary.role === 'admin' ? primary : other.role === 'admin' ? other : null
+    assert.ok(admin, '隔离种子必须包含一个管理员账号来准备默认模型')
+    step = 'model-preparation'
+    const model = await prepareProcessingModel(api, admin.token, preflight.model)
+    report.isolation.model.savedBaseUrl = model.savedBaseUrl
+    report.isolation.model.savedModelId = model.profile.id
+    report.modelPreparation = {
+      source: model.source,
+      modelId: model.profile.id,
+      noteOrganizationModelId: model.effectiveSettings.noteOrganizationModelId,
+      enabled: model.effectiveSettings.enabled,
+      capabilities: model.profile.capabilities,
+      pid: model.pid,
+      port: model.port,
+      healthUrl: model.healthUrl,
+      healthStatus: model.preWriteHealth.status,
+      health: model.preWriteHealth.body,
+      baseUrl: model.baseUrl,
+      savedBaseUrl: model.savedBaseUrl,
+    }
+    record('model-preparation', report.modelPreparation)
+
+    step = 'processing-preflight'
+    const preflightStatus = await preflightProcessing(
+      api,
+      primary.token,
+      model,
+      admin.token,
+      noteId,
+      versionId,
+    )
+    report.processingPreflight = {
+      manualStartAvailable: preflightStatus.manualStartAvailable,
+      state: preflightStatus.state,
+      asrState: preflightStatus.asr?.state,
+      asrTaskCreated: preflightStatus.asr?.taskCreated,
+      derivedState: preflightStatus.derived?.state,
+      derivedTaskCreated: preflightStatus.derived?.taskCreated,
+    }
+    record('processing-preflight', report.processingPreflight)
+
+    step = 'browser-login'
+    await page.getByLabel('用户名或邮箱').fill(primaryCredentials.username)
+    await page.getByLabel('密码', { exact: true }).fill(primaryCredentials[passwordField])
+    await page.getByRole('button', { name: '登录', exact: true }).click()
+    await page.waitForURL((url) => url.pathname !== '/login')
+
+    step = 'status-detail-binding'
+    const processingUrl = `/native-notes/processing?noteId=${encodeURIComponent(noteId)}&versionId=${encodeURIComponent(versionId)}`
+    const statusResponse = page.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET' &&
+        url.pathname === '/api/v1/native-notes/processing' &&
+        url.searchParams.get('noteId') === noteId &&
+        url.searchParams.get('versionId') === versionId
+    }, { timeout: 30_000 })
+    await page.goto(processingUrl)
+    const statusHttp = await statusResponse
+    assert.equal(statusHttp.status(), 200, '处理状态读取失败')
+    const status = dataOf(await statusHttp.json())
+    assert.equal(status.noteId.toLowerCase(), noteId.toLowerCase(), '状态 noteId 与请求不一致')
+    assert.equal(status.versionId.toLowerCase(), versionId.toLowerCase(), '状态 versionId 与请求不一致')
+    await page.getByRole('heading', { name: '继续处理这篇笔记', exact: true }).waitFor()
+    await page.getByRole('heading', { name: '服务器笔记处理', exact: true }).waitFor()
+    const detailCopy = canViewVersions ? '固定版本的全材料处理状态' : '当前内容的处理状态'
+    const otherDetailCopy = canViewVersions ? '当前内容的处理状态' : '固定版本的全材料处理状态'
+    await page.getByText(detailCopy, { exact: false }).waitFor()
+    assert.equal(await page.getByText(detailCopy, { exact: false }).count(), 1,
+      `角色文案缺失：${detailCopy}`)
+    assert.equal(await page.getByText(otherDetailCopy, { exact: false }).count(), 0,
+      `角色文案串味：${otherDetailCopy}`)
+    const selectorCopy = canViewVersions ? '选择笔记材料' : '选择笔记内容'
+    const otherSelectorCopy = canViewVersions ? '选择笔记内容' : '选择笔记材料'
+    await page.getByText(selectorCopy, { exact: true }).first().waitFor()
+    assert.equal(await page.getByText(otherSelectorCopy, { exact: true }).count(), 0,
+      `版本选择口径串味：${otherSelectorCopy}`)
+    const roleNotice = canViewVersions
+      ? '管理员可在设置 → AI 与 ASR 维护共享目标'
+      : '普通账号只能使用管理员启用的共享目标'
+    const otherRoleNotice = canViewVersions
+      ? '普通账号只能使用管理员启用的共享目标'
+      : '管理员可在设置 → AI 与 ASR 维护共享目标'
+    await page.getByText('隐私与处理说明', { exact: true }).click()
+    await page.getByText(roleNotice, { exact: false }).waitFor()
+    assert.equal(await page.getByText(otherRoleNotice, { exact: false }).count(), 0,
+      `角色说明串味：${otherRoleNotice}`)
+    await page.getByText('ASR 转写', { exact: true }).waitFor()
+    await page.getByText('多模态整理', { exact: true }).waitFor()
+    const overall = overallLabels[status.state] ?? (canViewVersions ? status.state : '处理状态待核对')
+    await page.getByText(overall, { exact: true }).first().waitFor()
+    record('status-detail-binding', {
+      role: primary.role,
+      canViewVersions,
+      detailCopy,
+      selectorCopy,
+      request: { noteId, versionId },
+      response: { noteId: status.noteId, versionId: status.versionId, state: status.state,
+        asr: status.asr?.state, derived: status.derived?.state,
+        artifacts: status.artifacts?.length ?? 0, issues: status.issues?.length ?? 0 },
+    })
+
+    step = 'status-read-retry'
+    let failStatusReads = true
+    let failedReads = 0
+    const statusReadRoute = /\/api\/v1\/native-notes\/processing\?/
+    await page.route(statusReadRoute, async (route) => {
+      if (route.request().method() !== 'GET' || !failStatusReads) return route.continue()
+      const requestUrl = new URL(route.request().url())
+      if (requestUrl.searchParams.get('noteId') !== noteId ||
+          requestUrl.searchParams.get('versionId') !== versionId) {
+        return route.continue()
+      }
+      failedReads += 1
       return route.fulfill({
         status: 503,
         contentType: 'application/json',
-        body: JSON.stringify({ code: 50301, message: 'synthetic transient start failure', data: null }),
+        body: JSON.stringify({ code: 50301, message: 'synthetic transient read failure', data: null }),
       })
-    }
-    return route.continue()
-  })
-  const firstRequestPromise = page.waitForRequest((request) =>
-    request.method() === 'POST' &&
-    new URL(request.url()).pathname === '/api/v1/native-notes/processing/start',
-  { timeout: 30_000 })
-  const firstResponsePromise = page.waitForResponse((response) => {
-    const url = new URL(response.url())
-    return response.request().method() === 'POST' &&
-      url.pathname === '/api/v1/native-notes/processing/start' &&
-      response.status() === 503
-  }, { timeout: 30_000 })
-  await start.click()
-  const firstRequest = await firstRequestPromise
-  const firstResponse = await firstResponsePromise
-  assert.equal(firstResponse.status(), 503, '首次 POST 未取得注入的 503')
-  const firstBody = requestJson(firstRequest)
-  assert.ok(firstBody && typeof firstBody === 'object', '首次 POST 缺少 JSON 主体')
-  assert.equal(firstBody.noteId, noteId, '首次 POST noteId 与所选笔记不一致')
-  assert.equal(firstBody.versionId, versionId, '首次 POST versionId 与所选版本不一致')
-  await page.getByRole('button', { name: '重试发起', exact: true }).waitFor()
-  const secondResponsePromise = page.waitForResponse((response) => {
-    const url = new URL(response.url())
-    return response.request().method() === 'POST' &&
-      url.pathname === '/api/v1/native-notes/processing/start' &&
-      response.status() === 200
-  }, { timeout: 30_000 })
-  await page.getByRole('button', { name: '重试发起', exact: true }).click()
-  const secondResponse = await secondResponsePromise
-  const secondRequest = secondResponse.request()
-  const secondBody = requestJson(secondRequest)
-  assert.ok(secondBody && typeof secondBody === 'object', '第二次 POST 缺少 JSON 主体')
-  assert.equal(secondBody.noteId, noteId, '第二次 POST noteId 与所选笔记不一致')
-  assert.equal(secondBody.versionId, versionId, '第二次 POST versionId 与所选版本不一致')
-  const secondStatus = dataOf(await secondResponse.json())
-  assert.ok(secondStatus && typeof secondStatus === 'object', '第二次 POST 响应缺少处理状态')
-  assert.equal(String(secondStatus.noteId).toLowerCase(), noteId.toLowerCase(),
-    '第二次 POST 响应 noteId 与所选笔记不一致')
-  assert.equal(String(secondStatus.versionId).toLowerCase(), versionId.toLowerCase(),
-    '第二次 POST 响应 versionId 与所选版本不一致')
-  assert.equal(secondStatus.manualStartAvailable, false,
-    '第二次成功响应仍可手动发起，不能证明处理已入队')
-  assert.equal(secondStatus.derived?.taskCreated, true,
-    '第二次成功响应未写入已创建的多模态整理任务')
-  await page.getByText('发起未完成', { exact: true }).waitFor({ state: 'hidden', timeout: 20_000 })
-  await page.getByRole('heading', { name: '服务器笔记处理', exact: true }).waitFor({ timeout: 20_000 })
-  await page.getByRole('button', { name: /使用账号默认模型发起|重试发起/ })
-    .waitFor({ state: 'detached', timeout: 20_000 })
-  const overallAfterStart = overallLabels[secondStatus.state] ??
-    (canViewVersions ? secondStatus.state : '处理状态待核对')
-  await page.getByText(overallAfterStart, { exact: true }).first().waitFor({ timeout: 20_000 })
-  await page.unroute('**/api/v1/native-notes/processing/start')
-  record('start-retry', {
-    role: primary.role,
-    injectedFailures: 1,
-    firstResponseStatus: firstResponse.status(),
-    requests: [
-      { body: firstBody, noteId: firstBody.noteId, versionId: firstBody.versionId },
-      { body: secondBody, noteId: secondBody.noteId, versionId: secondBody.versionId },
-    ],
-    secondResponse: {
-      status: secondResponse.status(),
-      noteId: secondStatus.noteId,
-      versionId: secondStatus.versionId,
-      state: secondStatus.state,
-      manualStartAvailable: secondStatus.manualStartAvailable,
-      derivedState: secondStatus.derived?.state,
-      derivedTaskCreated: secondStatus.derived?.taskCreated,
-    },
-    returnedCacheEcho: {
-      manualStartButtonDetached: true,
-      overallState: overallAfterStart,
-    },
-    recovered: true,
-    originalBinding: { noteId, versionId },
-  })
-
-  await page.screenshot({ path: resolve(out, 'n02-processing-status.png'), fullPage: true })
-
-  step = 'return-path'
-  const expectedReturn = canViewVersions
-    ? `/native-notes?noteId=${encodeURIComponent(noteId)}&version=${encodeURIComponent(versionId)}`
-    : `/native-notes?note=${encodeURIComponent(noteId)}`
-  const back = page.getByRole('link', { name: '返回所选笔记' })
-  const href = await back.getAttribute('href')
-  assert.equal(href, expectedReturn, `返回路径不符：${href}`)
-  const versionReadPromise = canViewVersions
-    ? page.waitForResponse((response) => {
+    })
+    await page.getByRole('button', { name: '刷新状态', exact: true }).click()
+    await page.getByText('处理状态读取失败', { exact: true }).waitFor({ timeout: 20_000 })
+    assert.ok(failedReads >= 3, `状态读取故障注入次数不足：${failedReads}`)
+    failStatusReads = false
+    const recoveredResponsePromise = page.waitForResponse((response) => {
       const url = new URL(response.url())
       return response.request().method() === 'GET' &&
-        url.pathname === `/api/v1/native-notes/versions/${versionId}` &&
+        url.pathname === '/api/v1/native-notes/processing' &&
+        url.searchParams.get('noteId') === noteId &&
+        url.searchParams.get('versionId') === versionId &&
         response.status() === 200
     }, { timeout: 30_000 })
-    : null
-  await back.click()
-  await page.waitForURL((url) => {
-    if (url.pathname !== '/native-notes' || url.searchParams.get('version') !== versionId) return false
-    return (url.searchParams.get('note') ?? url.searchParams.get('noteId')) === noteId
-  })
-  if (canViewVersions) {
-    await page.waitForURL((url) =>
-      url.pathname === '/native-notes' &&
-      url.searchParams.get('note') === noteId &&
-      url.searchParams.get('version') === versionId &&
-      url.searchParams.get('noteId') === null)
-  }
-  const landed = new URL(page.url())
-  let selectedCard = null
-  let selectedTitle = ''
-  let bodyCharacters = 0
-  let versionRead = null
-  if (canViewVersions) {
-    const versionResponse = await versionReadPromise
-    versionRead = dataOf(await versionResponse.json())
-    assert.equal(versionResponse.status(), 200, '返回页固定版本读取失败')
-    assert.equal(String(versionRead?.upload?.noteId).toLowerCase(), noteId.toLowerCase(),
-      '返回页版本 noteId 与所选笔记不一致')
-    assert.equal(String(versionRead?.upload?.versionId).toLowerCase(), versionId.toLowerCase(),
-      '返回页版本 versionId 与所选版本不一致')
-    selectedCard = page.locator('article').filter({ hasText: noteTitle }).first()
-    await selectedCard.waitFor({ timeout: 20_000 })
-    await waitUntil(async () => ((await selectedCard.getAttribute('class')) ?? '').includes('border-primary'),
-      '返回页未选中原笔记卡片')
-    const title = page.getByLabel('笔记标题', { exact: true })
-    await title.waitFor({ timeout: 20_000 })
-    await waitUntil(async () => (await title.inputValue()) === noteTitle,
-      `返回页笔记标题不符，期望 ${noteTitle}`)
-    const body = page.getByLabel('正文块 1', { exact: true })
-    await body.waitFor({ timeout: 20_000 })
-    await waitUntil(async () => (await body.inputValue()).trim().length > 0,
-      '返回页正文为空')
-    await page.getByText('当前载入版本 ID', { exact: true }).waitFor()
-    await page.getByText(versionId, { exact: true }).first().waitFor()
-    selectedTitle = await title.inputValue()
-    bodyCharacters = (await body.inputValue()).length
-    assert.equal(landed.searchParams.get('note'), noteId, '返回页未规范化为原笔记 note')
-    assert.equal(landed.searchParams.get('version'), versionId, '返回页未绑定原版本')
-    assert.equal(landed.searchParams.get('noteId'), null, '返回页遗留 noteId 兼容参数')
-  } else {
-    assert.equal(landed.searchParams.get('note'), noteId, '返回页未绑定原笔记')
-    assert.equal(landed.searchParams.get('version'), null, '普通账号返回页不应带版本参数')
-    await page.getByText(noteTitle, { exact: false }).first().waitFor()
-  }
-  record('return-path', {
-    role: primary.role,
-    canViewVersions,
-    href,
-    landed: `${landed.pathname}${landed.search}`,
-    landedNoteId: landed.searchParams.get('note') ?? landed.searchParams.get('noteId'),
-    landedVersionId: canViewVersions ? landed.searchParams.get('version') : null,
-    canonicalNoteParam: canViewVersions ? landed.searchParams.get('note') === noteId : null,
-    legacyNoteIdRemoved: canViewVersions ? landed.searchParams.get('noteId') === null : null,
-    selectedCard: canViewVersions ? true : null,
-    selectedTitle: canViewVersions ? selectedTitle : null,
-    bodyCharacters: canViewVersions ? bodyCharacters : null,
-    versionRead: canViewVersions ? {
-      status: 200,
-      noteId: versionRead?.upload?.noteId,
-      versionId: versionRead?.upload?.versionId,
-    } : null,
-    titleVisible: true,
-  })
+    await page.getByRole('button', { name: '重试读取处理状态', exact: true }).click()
+    const recoveredResponse = await recoveredResponsePromise
+    const recovered = dataOf(await recoveredResponse.json())
+    assert.equal(recovered.noteId.toLowerCase(), noteId.toLowerCase(), '重试读取 noteId 与请求不一致')
+    assert.equal(recovered.versionId.toLowerCase(), versionId.toLowerCase(), '重试读取 versionId 与请求不一致')
+    await page.getByText('处理状态读取失败', { exact: true }).waitFor({ state: 'hidden', timeout: 20_000 })
+    await page.getByRole('heading', { name: '服务器笔记处理', exact: true }).waitFor({ timeout: 20_000 })
+    await page.getByText(detailCopy, { exact: false }).waitFor()
+    await page.unroute(statusReadRoute)
+    record('status-read-retry', {
+      role: primary.role,
+      injectedHttpFailures: failedReads,
+      visibleFailure: true,
+      recovered: true,
+      recoveredResponse: {
+        noteId: recovered.noteId,
+        versionId: recovered.versionId,
+        state: recovered.state,
+      },
+    })
 
-  step = 'owner-isolation'
-  const foreign = await api(
-    `/api/v1/native-notes/processing?noteId=${encodeURIComponent(noteId)}&versionId=${encodeURIComponent(versionId)}`,
-    { token: other.token },
-  )
-  assert.equal(foreign.status, 404, `跨 owner 读取状态应 404，实际 ${foreign.status}`)
-  record('owner-isolation', {
-    ownerId: primary.ownerId,
-    otherOwnerId: other.ownerId,
-    otherRole: other.role,
-    foreignStatus: foreign.status,
-    foreignCode: foreign.payload?.code ?? null,
-  })
+    step = 'start-retry'
+    const start = page.getByRole('button', { name: '使用账号默认模型发起', exact: true })
+    assert.equal(await start.count(), 1,
+      `当前状态不可手动发起：state=${status.state} manualStartAvailable=${status.manualStartAvailable}`)
+    let failStart = true
+    await page.route('**/api/v1/native-notes/processing/start', async (route) => {
+      if (failStart) {
+        failStart = false
+        return route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ code: 50301, message: 'synthetic transient start failure', data: null }),
+        })
+      }
+      return route.continue()
+    })
+    const firstRequestPromise = page.waitForRequest((request) =>
+      request.method() === 'POST' &&
+      new URL(request.url()).pathname === '/api/v1/native-notes/processing/start',
+    { timeout: 30_000 })
+    const firstResponsePromise = page.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'POST' &&
+        url.pathname === '/api/v1/native-notes/processing/start' &&
+        response.status() === 503
+    }, { timeout: 30_000 })
+    await start.click()
+    const firstRequest = await firstRequestPromise
+    const firstResponse = await firstResponsePromise
+    assert.equal(firstResponse.status(), 503, '首次 POST 未取得注入的 503')
+    const firstBody = requestJson(firstRequest)
+    assert.ok(firstBody && typeof firstBody === 'object', '首次 POST 缺少 JSON 主体')
+    assert.equal(firstBody.noteId, noteId, '首次 POST noteId 与所选笔记不一致')
+    assert.equal(firstBody.versionId, versionId, '首次 POST versionId 与所选版本不一致')
+    await page.getByRole('button', { name: '重试发起', exact: true }).waitFor()
+    const secondResponsePromise = page.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return response.request().method() === 'POST' &&
+        url.pathname === '/api/v1/native-notes/processing/start' &&
+        response.status() === 200
+    }, { timeout: 30_000 })
+    await page.getByRole('button', { name: '重试发起', exact: true }).click()
+    const secondResponse = await secondResponsePromise
+    const secondRequest = secondResponse.request()
+    const secondBody = requestJson(secondRequest)
+    assert.ok(secondBody && typeof secondBody === 'object', '第二次 POST 缺少 JSON 主体')
+    assert.equal(secondBody.noteId, noteId, '第二次 POST noteId 与所选笔记不一致')
+    assert.equal(secondBody.versionId, versionId, '第二次 POST versionId 与所选版本不一致')
+    const secondStatus = dataOf(await secondResponse.json())
+    assert.ok(secondStatus && typeof secondStatus === 'object', '第二次 POST 响应缺少处理状态')
+    assert.equal(String(secondStatus.noteId).toLowerCase(), noteId.toLowerCase(),
+      '第二次 POST 响应 noteId 与所选笔记不一致')
+    assert.equal(String(secondStatus.versionId).toLowerCase(), versionId.toLowerCase(),
+      '第二次 POST 响应 versionId 与所选版本不一致')
+    assert.equal(secondStatus.manualStartAvailable, false,
+      '第二次成功响应仍可手动发起，不能证明处理已入队')
+    assert.equal(secondStatus.derived?.taskCreated, true,
+      '第二次成功响应未写入已创建的多模态整理任务')
+    await page.getByText('发起未完成', { exact: true }).waitFor({ state: 'hidden', timeout: 20_000 })
+    await page.getByRole('heading', { name: '服务器笔记处理', exact: true }).waitFor({ timeout: 20_000 })
+    await page.getByRole('button', { name: /使用账号默认模型发起|重试发起/ })
+      .waitFor({ state: 'detached', timeout: 20_000 })
+    const overallAfterStart = overallLabels[secondStatus.state] ??
+      (canViewVersions ? secondStatus.state : '处理状态待核对')
+    await page.getByText(overallAfterStart, { exact: true }).first().waitFor({ timeout: 20_000 })
+    await page.unroute('**/api/v1/native-notes/processing/start')
+    record('start-retry', {
+      role: primary.role,
+      injectedFailures: 1,
+      firstResponseStatus: firstResponse.status(),
+      requests: [
+        { body: firstBody, noteId: firstBody.noteId, versionId: firstBody.versionId },
+        { body: secondBody, noteId: secondBody.noteId, versionId: secondBody.versionId },
+      ],
+      secondResponse: {
+        status: secondResponse.status(),
+        noteId: secondStatus.noteId,
+        versionId: secondStatus.versionId,
+        state: secondStatus.state,
+        manualStartAvailable: secondStatus.manualStartAvailable,
+        derivedState: secondStatus.derived?.state,
+        derivedTaskCreated: secondStatus.derived?.taskCreated,
+      },
+      returnedCacheEcho: {
+        manualStartButtonDetached: true,
+        overallState: overallAfterStart,
+      },
+      recovered: true,
+      originalBinding: { noteId, versionId },
+    })
 
-  await page.screenshot({ path: resolve(out, 'n02-return-path.png'), fullPage: true })
-  report.screenshots = ['n02-processing-status.png', 'n02-return-path.png']
-  report.consoleErrors = consoleErrors
-  report.finishedAt = new Date().toISOString()
-  assert.deepEqual(consoleErrors, [], `页面出现控制台错误：${consoleErrors.join(',')}`)
-  await context.close()
-  writeFileSync(resolve(out, 'report.json'), JSON.stringify(report, null, 2))
-  process.stdout.write(`${JSON.stringify({ cases: report.cases, report: resolve(out, 'report.json') }, null, 2)}\n`)
-} catch (error) {
-  report.finishedAt = new Date().toISOString()
-  report.failure = { step, name: error instanceof Error ? error.name : 'Error' }
-  writeFileSync(resolve(out, 'report.json'), JSON.stringify(report, null, 2))
-  throw new Error(`N02 处理状态验收失败于 ${step}（${error instanceof Error ? error.message : error}）`)
-} finally {
-  await browser?.close()
-  for (const child of managedChildren) {
-    if (child.exitCode === null) child.kill('SIGTERM')
+    await page.screenshot({ path: resolve(out, 'n02-processing-status.png'), fullPage: true })
+
+    step = 'return-path'
+    const expectedReturn = canViewVersions
+      ? `/native-notes?noteId=${encodeURIComponent(noteId)}&version=${encodeURIComponent(versionId)}`
+      : `/native-notes?note=${encodeURIComponent(noteId)}`
+    const back = page.getByRole('link', { name: '返回所选笔记' })
+    const href = await back.getAttribute('href')
+    assert.equal(href, expectedReturn, `返回路径不符：${href}`)
+    const versionReadPromise = canViewVersions
+      ? page.waitForResponse((response) => {
+        const url = new URL(response.url())
+        return response.request().method() === 'GET' &&
+          url.pathname === `/api/v1/native-notes/versions/${versionId}` &&
+          response.status() === 200
+      }, { timeout: 30_000 })
+      : null
+    await back.click()
+    await page.waitForURL((url) => {
+      if (url.pathname !== '/native-notes' || url.searchParams.get('version') !== versionId) return false
+      return (url.searchParams.get('note') ?? url.searchParams.get('noteId')) === noteId
+    })
+    if (canViewVersions) {
+      await page.waitForURL((url) =>
+        url.pathname === '/native-notes' &&
+        url.searchParams.get('note') === noteId &&
+        url.searchParams.get('version') === versionId &&
+        url.searchParams.get('noteId') === null)
+    }
+    const landed = new URL(page.url())
+    let selectedCard = null
+    let selectedTitle = ''
+    let bodyCharacters = 0
+    let versionRead = null
+    if (canViewVersions) {
+      const versionResponse = await versionReadPromise
+      versionRead = dataOf(await versionResponse.json())
+      assert.equal(versionResponse.status(), 200, '返回页固定版本读取失败')
+      assert.equal(String(versionRead?.upload?.noteId).toLowerCase(), noteId.toLowerCase(),
+        '返回页版本 noteId 与所选笔记不一致')
+      assert.equal(String(versionRead?.upload?.versionId).toLowerCase(), versionId.toLowerCase(),
+        '返回页版本 versionId 与所选版本不一致')
+      selectedCard = page.locator('article').filter({ hasText: noteTitle }).first()
+      await selectedCard.waitFor({ timeout: 20_000 })
+      await waitUntil(async () => ((await selectedCard.getAttribute('class')) ?? '').includes('border-primary'),
+        '返回页未选中原笔记卡片')
+      const title = page.getByLabel('笔记标题', { exact: true })
+      await title.waitFor({ timeout: 20_000 })
+      await waitUntil(async () => (await title.inputValue()) === noteTitle,
+        `返回页笔记标题不符，期望 ${noteTitle}`)
+      const body = page.getByLabel('正文块 1', { exact: true })
+      await body.waitFor({ timeout: 20_000 })
+      await waitUntil(async () => (await body.inputValue()).trim().length > 0,
+        '返回页正文为空')
+      await page.getByText('当前载入版本 ID', { exact: true }).waitFor()
+      await page.getByText(versionId, { exact: true }).first().waitFor()
+      selectedTitle = await title.inputValue()
+      bodyCharacters = (await body.inputValue()).length
+      assert.equal(landed.searchParams.get('note'), noteId, '返回页未规范化为原笔记 note')
+      assert.equal(landed.searchParams.get('version'), versionId, '返回页未绑定原版本')
+      assert.equal(landed.searchParams.get('noteId'), null, '返回页遗留 noteId 兼容参数')
+    } else {
+      assert.equal(landed.searchParams.get('note'), noteId, '返回页未绑定原笔记')
+      assert.equal(landed.searchParams.get('version'), null, '普通账号返回页不应带版本参数')
+      await page.getByText(noteTitle, { exact: false }).first().waitFor()
+    }
+    record('return-path', {
+      role: primary.role,
+      canViewVersions,
+      href,
+      landed: `${landed.pathname}${landed.search}`,
+      landedNoteId: landed.searchParams.get('note') ?? landed.searchParams.get('noteId'),
+      landedVersionId: canViewVersions ? landed.searchParams.get('version') : null,
+      canonicalNoteParam: canViewVersions ? landed.searchParams.get('note') === noteId : null,
+      legacyNoteIdRemoved: canViewVersions ? landed.searchParams.get('noteId') === null : null,
+      selectedCard: canViewVersions ? true : null,
+      selectedTitle: canViewVersions ? selectedTitle : null,
+      bodyCharacters: canViewVersions ? bodyCharacters : null,
+      versionRead: canViewVersions ? {
+        status: 200,
+        noteId: versionRead?.upload?.noteId,
+        versionId: versionRead?.upload?.versionId,
+      } : null,
+      titleVisible: true,
+    })
+
+    step = 'owner-isolation'
+    const foreign = await api(
+      `/api/v1/native-notes/processing?noteId=${encodeURIComponent(noteId)}&versionId=${encodeURIComponent(versionId)}`,
+      { token: other.token },
+    )
+    assert.equal(foreign.status, 404, `跨 owner 读取状态应 404，实际 ${foreign.status}`)
+    record('owner-isolation', {
+      ownerId: primary.ownerId,
+      otherOwnerId: other.ownerId,
+      otherRole: other.role,
+      foreignStatus: foreign.status,
+      foreignCode: foreign.payload?.code ?? null,
+    })
+
+    await page.screenshot({ path: resolve(out, 'n02-return-path.png'), fullPage: true })
+    report.screenshots = ['n02-processing-status.png', 'n02-return-path.png']
+    report.consoleErrors = consoleErrors
+    report.finishedAt = new Date().toISOString()
+    assert.deepEqual(consoleErrors, [], `页面出现控制台错误：${consoleErrors.join(',')}`)
+    writeFileSync(resolve(out, 'report.json'), JSON.stringify(report, null, 2))
+    await context.close()
+    process.stdout.write(`${JSON.stringify({ cases: report.cases, report: resolve(out, 'report.json') }, null, 2)}\n`)
+  } catch (error) {
+    report.finishedAt = new Date().toISOString()
+    report.failure = {
+      step,
+      name: error instanceof Error ? error.name : 'Error',
+      message: error instanceof Error ? error.message : String(error),
+    }
+    writeFileSync(resolve(out, 'report.json'), JSON.stringify(report, null, 2))
+    throw new Error(`N02 处理状态验收失败于 ${step}（${error instanceof Error ? error.message : error}）`)
+  } finally {
+    await browser?.close()
+    for (const child of managedChildren) {
+      if (child.exitCode === null) child.kill('SIGTERM')
+    }
   }
+}
+
+if (process.argv.includes('--self-test')) {
+  const ok = await runSyntheticPreflightSelfTest()
+  process.exitCode = ok ? 0 : 1
+} else {
+  await main()
 }
