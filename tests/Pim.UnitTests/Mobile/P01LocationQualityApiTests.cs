@@ -158,7 +158,8 @@ public sealed class P01LocationQualityApiTests
         Assert.Equal(3, upload.GetProperty("acceptedCount").GetInt32());
 
         var tracks = await GetTracksAsync(client, deviceId, Base, Base.AddHours(1), includeRejected: true);
-        var segment = RequireSegmentContaining(tracks, driftAt);
+        // 漂移点已退出主 Path，故按段起止时间窗定位承载它的分段，再经 segment points 取证。
+        var segment = RequireSegmentSpanning(tracks, driftAt);
         var segmentId = segment.GetProperty("id").GetString()!;
         var page = await GetSegmentPointsAsync(
             client, segmentId, deviceId, Base, Base.AddHours(1), includeRejected: true);
@@ -973,6 +974,18 @@ public sealed class P01LocationQualityApiTests
         Assert.True(
             found.ValueKind != JsonValueKind.Undefined,
             $"没有 segment 包含点 {at:O}; segments={DescribeSegments(segments)}");
+        return found;
+    }
+
+    private static JsonElement RequireSegmentSpanning(JsonElement tracks, DateTimeOffset at)
+    {
+        var segments = AllSegments(tracks);
+        var found = segments.FirstOrDefault(segment =>
+            at >= segment.GetProperty("startUtc").GetDateTimeOffset()
+            && at <= segment.GetProperty("endUtc").GetDateTimeOffset());
+        Assert.True(
+            found.ValueKind != JsonValueKind.Undefined,
+            $"没有 segment 时间窗覆盖点 {at:O}; segments={DescribeSegments(segments)}");
         return found;
     }
 

@@ -308,9 +308,11 @@ public sealed class MobileLocationAggregationService
             if (IsUnsupportedGap(precedent, points[index], gap)
                 || IsStayGapBreak(precedent, points[index], gap, currentEvidence))
             {
-                segments.Add(BuildSegment(current, KindOf(currentEvidence), driftPointIds, jumpPointIds, context, trackId, pendingGapFlags));
                 var gapSeconds = Convert.ToInt64(gap.TotalSeconds);
-                pendingGapFlags = ["large-gap", $"large-gap:{gapSeconds}"];
+                var gapFlags = new List<string> { "large-gap", $"large-gap:{gapSeconds}" };
+                segments.Add(BuildSegment(current, KindOf(currentEvidence), driftPointIds, jumpPointIds, context, trackId,
+                    pendingGapFlags.Concat(gapFlags).Distinct(StringComparer.Ordinal).ToList()));
+                pendingGapFlags = gapFlags;
                 current = [points[index]];
                 currentEvidence = PairEvidence.None;
                 lastCountedIndex = index;
