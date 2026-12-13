@@ -2338,17 +2338,27 @@ function createFakeBrowserContext() {
     },
     async invoke(request) {
       assert.equal(handlers.length, 1, '浏览器上下文必须只注册一个全局绑定路由')
-      const result = { continued: 0, fulfilled: null, aborted: null }
+      const result = {
+        continued: 0,
+        fulfilled: null,
+        aborted: null,
+        continueCalls: 0,
+        fulfillCalls: 0,
+        abortCalls: 0,
+      }
       const route = {
         request: () => request,
         continue: async () => {
           result.continued += 1
+          result.continueCalls += 1
         },
         fulfill: async (response) => {
           result.fulfilled = response
+          result.fulfillCalls += 1
         },
         abort: async (code) => {
           result.aborted = code
+          result.abortCalls += 1
         },
       }
       await handlers[0].handler(route)
@@ -4397,6 +4407,226 @@ async function runSyntheticPreflightSelfTest() {
     assert.equal(credentials.state.calls, 0, '预检正文超时后仍读取 seed 凭据')
     assert.equal(hangingFetch.calls.length, 1, '预检正文超时后仍继续后续预检')
     assert.equal(guard.state.phase, 'preflight', '预检正文超时后进入登录或工作阶段')
+  })
+
+  await test('important1-seed-proxy-reject-settles-route-once', async () => {
+    const api = resolveApiBase(baseManifest, baseEnv)
+    const binding = createSeedBinding({ manifest: baseManifest, api, web: webBase })
+    const seedFetch = createFetchSpy([{
+      match: (url, method) =>
+        method === 'GET' && url === 'http://127.0.0.1:6101/api/version',
+      respond: (url) => fakeBinaryResponse(url, fakeVersionIdentity()),
+    }], { recordHeaders: true })
+    const guard = createPreflightRouteGuard({
+      web: webBase,
+      fetchImpl: createFetchSpy(),
+    })
+    const transport = createSeedBoundTransport({
+      binding,
+      web: webBase,
+      api,
+      fetchImpl: seedFetch,
+    })
+    transport.setPreflightGuard(guard)
+    const context = createFakeBrowserContext()
+    await transport.install(context)
+    const headersStarted = createDeferred()
+    const headers = createDeferred()
+    const pending = context.invoke(fakeBrowserRequest(
+      'http://127.0.0.1:4173/api/version',
+      {
+        allHeadersImpl: () => {
+          headersStarted.resolve()
+          return headers.promise
+        },
+      },
+    ))
+    await headersStarted.promise
+    guard.beginLoginPhase('synthetic phase advance')
+    headers.resolve({
+      accept: 'application/json',
+      authorization: 'Bearer browser-session',
+    })
+    const result = await pending
+    assert.equal(result.aborted, 'blockedbyclient', '预检凭据请求未被拒绝')
+    assert.equal(seedFetch.calls.length, 0, '预检凭据请求仍发送到上游')
+    assert.equal(result.abortCalls, 1, '守卫拒绝后原 route 被重复 abort')
+    assert.equal(
+      result.abortCalls + result.fulfillCalls + result.continueCalls,
+      1,
+      '种子代理请求未恰好收尾一次',
+    )
+  })
+
+  await test('important1-asset-header-enumeration-error-settles-route', async () => {
+    const api = resolveApiBase(baseManifest, baseEnv)
+    const binding = createSeedBinding({ manifest: baseManifest, api, web: webBase })
+    const assetFetch = createFetchSpy([{
+      match: (url) => url === `${webBase.base}/assets/app.js`,
+      respond: () => ({
+        status: 200,
+        headers: {
+          has: () => false,
+          entries: () => {
+            throw new Error('synthetic response header enumeration failure')
+          },
+        },
+        arrayBuffer: async () => Buffer.from('asset-body'),
+      }),
+    }])
+    const guard = createPreflightRouteGuard({ web: webBase, fetchImpl: assetFetch })
+    const transport = createSeedBoundTransport({
+      binding,
+      web: webBase,
+      api,
+      fetchImpl: createFetchSpy(),
+    })
+    transport.setPreflightGuard(guard)
+    const context = createFakeBrowserContext()
+    await transport.install(context)
+    const result = await context.invoke(fakeBrowserRequest(
+      `${webBase.base}/assets/app.js`,
+      { headers: { accept: '*/*' } },
+    ))
+    assert.equal(assetFetch.calls.length, 1, '资产请求未到达独立复取上游')
+    assert.equal(
+      result.aborted,
+      'blockedbyclient',
+      '响应头枚举异常未收尾原 route',
+    )
+    assert.equal(result.fulfilled, null, '响应头枚举异常仍返回响应')
+    assert.equal(
+      result.abortCalls + result.fulfillCalls + result.continueCalls,
+      1,
+      '资产请求未恰好收尾一次',
+    )
+    assert.ok(
+      transport.state.failure || guard.state.failure,
+      '响应头枚举异常未登记失败',
+    )
+  })
+
+  await test('important1-pending-preflight-blocks-credential-read', async () => {
+    const assetFetch = createFetchSpy([{
+      match: (url) => url === `${webBase.base}/api/version`,
+      respond: (url) => fakeBinaryResponse(url, fakeVersionIdentity()),
+    }], { recordHeaders: true })
+    const guard = createPreflightRouteGuard({ web: webBase, fetchImpl: assetFetch })
+    const headersStarted = createDeferred()
+    const headers = createDeferred()
+    let settlements = 0
+    const request = fakeBrowserRequest(`${webBase.base}/api/version`, {
+      allHeadersImpl: () => {
+        headersStarted.resolve()
+        return headers.promise
+      },
+    })
+    const route = {
+      request: () => request,
+      continue: async () => {
+        settlements += 1
+      },
+      abort: async () => {
+        settlements += 1
+      },
+      fulfill: async () => {
+        settlements += 1
+      },
+    }
+    const pending = guard.handler(route)
+    await headersStarted.promise
+    const credentials = createCredentialSpy()
+    let rejection = null
+    try {
+      await loadVerifiedInputs({
+        manifest: baseManifest,
+        env: baseEnv,
+        readCredentials: credentials.read,
+        fetchImpl: createFetchSpy([directVersionRoute]),
+        browserProbe: async () => fakeBrowserProbe({ preflight: guard }),
+        startModel: healthyModel,
+        probeHealthImpl: healthyProbe,
+      })
+    } catch (error) {
+      rejection = error
+    } finally {
+      headers.resolve({ accept: 'application/json' })
+      await pending.catch(() => undefined)
+    }
+    assert.ok(rejection, '仍有未结算预检请求时仍继续前置')
+    assert.match(String(rejection), /未结算|pending|预检/)
+    assert.equal(credentials.state.calls, 0, '预检未结算时读取 seed 凭据')
+    assert.equal(settlements, 1, '并发预检请求未恰好收尾一次')
+  })
+
+  await test('important3-login-phase-preserves-auth-headers', async () => {
+    const api = resolveApiBase(baseManifest, baseEnv)
+    const binding = createSeedBinding({ manifest: baseManifest, api, web: webBase })
+    const seedFetch = createFetchSpy([
+      {
+        match: (url, method) =>
+          method === 'POST' && url === 'http://127.0.0.1:6101/api/v1/auth/login',
+        respond: (url) => fakeBinaryResponse(url, {
+          data: { accessToken: 'login-token' },
+        }),
+      },
+      {
+        match: (url, method) =>
+          method === 'GET' && url === 'http://127.0.0.1:6101/api/v1/auth/me',
+        respond: (url) => fakeBinaryResponse(url, {
+          data: { id: sessionOwnerId, username: 'yi' },
+        }),
+      },
+    ], { recordHeaders: true })
+    const guard = createPreflightRouteGuard({
+      web: webBase,
+      fetchImpl: createFetchSpy(),
+    })
+    const transport = createSeedBoundTransport({
+      binding,
+      web: webBase,
+      api,
+      fetchImpl: seedFetch,
+    })
+    transport.setPreflightGuard(guard)
+    const context = createFakeBrowserContext()
+    await transport.install(context)
+    guard.beginLoginPhase('synthetic login phase')
+    const login = await context.invoke(fakeBrowserRequest(
+      'http://127.0.0.1:4173/api/v1/auth/login',
+      {
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+        },
+        postData: Buffer.from(JSON.stringify({ username: 'yi', password: 'x' })),
+      },
+    ))
+    assert.equal(login.fulfilled?.status, 200, '登录阶段登录请求未完成')
+    const loginCall = seedFetch.calls.find((call) => call.method === 'POST')
+    assert.equal(
+      loginCall?.headers?.['content-type'],
+      'application/json',
+      '登录阶段丢失 Content-Type',
+    )
+    const me = await context.invoke(fakeBrowserRequest(
+      'http://127.0.0.1:4173/api/v1/auth/me',
+      {
+        headers: {
+          accept: 'application/json',
+          authorization: 'Bearer login-token',
+        },
+      },
+    ))
+    assert.equal(me.fulfilled?.status, 200, '登录阶段会话回执未完成')
+    const meCall = seedFetch.calls.find((call) => call.method === 'GET')
+    assert.equal(
+      meCall?.headers?.authorization,
+      'Bearer login-token',
+      '登录阶段丢失 Authorization',
+    )
+    assert.equal(seedFetch.calls.length, 2, '登录与会话回执请求数不一致')
   })
 
   await test('important2-concurrent-request-stops-after-first-failure', async () => {
