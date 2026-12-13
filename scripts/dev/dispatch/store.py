@@ -345,10 +345,15 @@ def reserve(conn, expected, request):
     settled_by_key = {row["key"]: row for row in settled}
     batch_is_new = {}
     for row in batch_rows:
-        prior = settled_by_key.get(row["key"])
+        # A conversion incumbent keeps its key on the batch side while
+        # its pre-conversion row still sits in final_rows under the same
+        # key, so settled_by_key never sees it. Look at the pre-batch
+        # snapshot instead: held (taken before conversions are applied)
+        # still carries the incumbent in its original lane/state.
+        prior_claim = held.get(row["key"], (None, None))[0]
         seated_here = False
-        if prior is not None and not currently_stopped(prior):
-            seated_here = is_repair_row(prior) == is_repair_row(row)
+        if prior_claim is not None and not currently_stopped(prior_claim):
+            seated_here = is_repair_row(prior_claim) == is_repair_row(row)
         batch_is_new[row["key"]] = not seated_here
     for candidate_row in batch_rows:
         others = [other for other in final_rows if other["key"] != candidate_row["key"]]
