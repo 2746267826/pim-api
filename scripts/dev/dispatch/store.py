@@ -336,20 +336,20 @@ def reserve(conn, expected, request):
     by_key = {row["key"]: row for row in final_rows}
     batch_rows = [by_key[key] for key in selected if key in by_key]
     settled = [row for row in final_rows if row["key"] not in selected]
-    # Counting here follows capacity_holders/contract_numbers: a batch
-    # row already seated on the settled side adds nothing new. A
-    # conversion incumbent (same key, replaced in place) counts as new
-    # only when its settled form held no seat (currently stopped), so
-    # re-reserving a seated reuse never trips the cap.
+    # "Already seated, adds nothing new" must mirror capacity_holders
+    # exactly: a settled row occupying the candidate's lane (repair lane
+    # for repairs, station seat for new work) by current execution
+    # state. A batch row whose key matches a settled row in the *other*
+    # lane (e.g. a new->repair conversion of a stopped incumbent) is a
+    # new occupant of its lane and counts once.
     settled_by_key = {row["key"]: row for row in settled}
     batch_is_new = {}
     for row in batch_rows:
         prior = settled_by_key.get(row["key"])
-        seated = prior is not None and not currently_stopped(prior)
-        if is_repair_row(row):
-            batch_is_new[row["key"]] = not (seated and is_repair_row(prior))
-        else:
-            batch_is_new[row["key"]] = not seated
+        seated_here = False
+        if prior is not None and not currently_stopped(prior):
+            seated_here = is_repair_row(prior) == is_repair_row(row)
+        batch_is_new[row["key"]] = not seated_here
     for candidate_row in batch_rows:
         others = [other for other in final_rows if other["key"] != candidate_row["key"]]
         reasons = blockers(candidate_row, others, incumbent=candidate_row)
