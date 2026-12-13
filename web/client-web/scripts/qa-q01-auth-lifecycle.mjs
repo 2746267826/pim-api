@@ -585,8 +585,6 @@ try {
       directClosed = ds.status() === 200 && (await ds.json().catch(() => null))?.needsSetup === false
       const ps = await probe.get(`${BASE}/api/setup/status`)
       proxyClosed = ps.status() === 200 && (await ps.json().catch(() => null))?.needsSetup === false
-      const dl = await probe.post('/api/setup/status', { data: {} }).catch(() => null)
-      void dl
       const directLogin = await probe.post('/api/v1/auth/login', {
         data: { username: ADMIN_USER, password: ADMIN_PASSWORD },
       })
