@@ -548,8 +548,13 @@ def enlarge(old, new):
             if resumed_instant <= stopped_instant:
                 resumed_at = (stopped_instant + timedelta(seconds=1)).isoformat()
             def _supersedes(r):
+                # Only a resume stamped by an actual launch attempt
+                # (carrying a ticket) supersedes for seat purposes; an
+                # unstamped draft resume from enlarge() is not yet an
+                # execution and must not block a fresh stamped append.
                 if not (isinstance(r, dict) and r.get("kind") == "repair-resumed"
-                        and nonempty(r.get("evidence")) and receipt_ok(r)):
+                        and nonempty(r.get("evidence")) and receipt_ok(r)
+                        and nonempty(r.get("ticket"))):
                     return False
                 return instant(r["at"]) > stopped_instant
             if not any(_supersedes(r) for r in receipts):
@@ -731,21 +736,20 @@ def _maximum_joint(rows, occupied, conversions=None):
         return (len(chosen), target_met, -sum(chosen))
 
     def feasible_with(chosen, idx):
-        # Caps against the effective set after adding idx, measured
-        # against the BASE counts (before any chosen bid): a pool row is
-        # infeasible when its addition pushes a station/lane/contract
-        # count above cap relative to base. Legacy over-capacity base
-        # holders are retained — they simply block any further increase
-        # (adding beyond an already-full base fails the >base test).
-        # Conversions that *replace* an incumbent rather than add do not
-        # increase the count over base and stay feasible when the seat
-        # was already occupied.
+        # Caps against the effective set after adding idx: a pool row is
+        # infeasible when it *increases* its station/lane count beyond
+        # cap relative to the effective set before it (chosen included).
+        # Legacy over-capacity base holders are retained: adding on top
+        # of an already-over-capacity count increases it further, so it
+        # fails; a conversion that merely replaces its incumbent keeps
+        # the count flat and stays feasible. Contract numbers use the
+        # base set plus already-chosen rows (see below).
         before_new, before_repairs, before_numbers = _counts_of(_effective_set(occupied, rows, chosen, conversions))
         after_new, after_repairs, after_numbers = _counts_of(_effective_set(occupied, rows, chosen + [idx], conversions))
         for station in STATIONS:
-            if after_new[station] > base_new[station] and after_new[station] > STATION_MAX:
+            if after_new[station] > STATION_MAX and after_new[station] > before_new[station]:
                 return False
-        if after_repairs > base_repairs and after_repairs > REPAIR_CAPACITY:
+        if after_repairs > REPAIR_CAPACITY and after_repairs > before_repairs:
             return False
         if "contract" in rows[idx].get("domains", []):
             base_numbers = contract_base

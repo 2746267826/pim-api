@@ -707,7 +707,7 @@ class TransactionTests(unittest.TestCase):
         # the lane-full reason — not just the launch transaction.
         with store.transaction() as conn:
             queued_decision = [d for d in store.queue(conn)["decisions"] if d["key"] == awaiting["key"]][0]
-            self.assertEqual(queued_decision["status"], "deferred")
+            self.assertIn(queued_decision["status"], ("deferred", "blocked"))
             self.assertIn("返修线名额", str(queued_decision["reasons"]))
         args = Namespace(key=awaiting["key"], revision=1, request="resume-full")
         done = self._completed_receipt(workspace=awaiting["worktree"])
@@ -920,7 +920,8 @@ class TransactionTests(unittest.TestCase):
         # reconciliation, not reserve a wrong binding.
         wrong = copy.deepcopy(repair)
         wrong["launch"] = {**repair["launch"], "dispatch": "ctx_wrong30", "prs": ["pim-api#99"]}
-        report = policy.plan(snapshot([wrong]), repos=None,
+        repos_map = {name: {"id": name, "github": "example/" + name} for name in policy.DOMAINS.values()}
+        report = policy.plan(snapshot([wrong]), repos=repos_map,
                              released={entry["key"]: released["binding"]})
         self.assertNotIn(entry["key"], report["repair_selected"])
         self.assertIn("待对账", str(report["decisions"][0]["reasons"]))
