@@ -136,7 +136,7 @@ const hasNewPlainOutsideTopLevelApiKey = (body: string) => {
 
 const readCompleteRequestHeaders = async (request: HeaderSource): Promise<HeaderRead> => {
   try {
-    const headers = await request.headers()
+    const headers = await request.allHeaders()
     return {
       text: Object.entries(headers).map(([key, value]) => `${key}: ${value}`).join('\n'),
       failed: false,
