@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging.Abstractions;
 using Pim.Api.Infrastructure.Http;
@@ -189,9 +190,7 @@ public class TransportSecurityMiddlewareTests
         await loopbackMiddleware.InvokeAsync(loopbackContext);
 
         Assert.True(loopbackNextCalled);
-        Assert.Equal(
-            TransportSecurityMiddleware.CleartextValue,
-            loopbackContext.Response.Headers[TransportSecurityMiddleware.TransportHeaderName]);
+        Assert.Equal("cleartext", loopbackContext.Response.Headers["X-Pim-Transport"]);
 
         // 2. IPv4-mapped remote address is rejected with the fail-closed 426 contract.
         var remoteContext = new DefaultHttpContext();
@@ -210,14 +209,16 @@ public class TransportSecurityMiddlewareTests
 
         Assert.False(remoteNextCalled);
         Assert.Equal(StatusCodes.Status426UpgradeRequired, remoteContext.Response.StatusCode);
-        Assert.Equal(
-            TransportSecurityMiddleware.HttpsRequiredValue,
-            remoteContext.Response.Headers[TransportSecurityMiddleware.TransportHeaderName]);
+        Assert.Equal("https-required", remoteContext.Response.Headers["X-Pim-Transport"]);
         Assert.Equal("TLS/1.2", remoteContext.Response.Headers["Upgrade"]);
         Assert.Equal("no-store", remoteContext.Response.Headers["Cache-Control"]);
+        Assert.StartsWith("application/json", remoteContext.Response.ContentType);
         remoteContext.Response.Body.Position = 0;
         var remoteBody = await new StreamReader(remoteContext.Response.Body, Encoding.UTF8).ReadToEndAsync();
-        Assert.Contains("42600", remoteBody);
+        using var remoteJson = JsonDocument.Parse(remoteBody);
+        var remoteCode = remoteJson.RootElement.GetProperty("code");
+        Assert.Equal(JsonValueKind.Number, remoteCode.ValueKind);
+        Assert.Equal(42600, remoteCode.GetInt32());
 
         // 3. Missing remote address fails closed with the same 426 contract.
         var missingContext = new DefaultHttpContext();
@@ -235,14 +236,16 @@ public class TransportSecurityMiddlewareTests
 
         Assert.False(missingNextCalled);
         Assert.Equal(StatusCodes.Status426UpgradeRequired, missingContext.Response.StatusCode);
-        Assert.Equal(
-            TransportSecurityMiddleware.HttpsRequiredValue,
-            missingContext.Response.Headers[TransportSecurityMiddleware.TransportHeaderName]);
+        Assert.Equal("https-required", missingContext.Response.Headers["X-Pim-Transport"]);
         Assert.Equal("TLS/1.2", missingContext.Response.Headers["Upgrade"]);
         Assert.Equal("no-store", missingContext.Response.Headers["Cache-Control"]);
+        Assert.StartsWith("application/json", missingContext.Response.ContentType);
         missingContext.Response.Body.Position = 0;
         var missingBody = await new StreamReader(missingContext.Response.Body, Encoding.UTF8).ReadToEndAsync();
-        Assert.Contains("42600", missingBody);
+        using var missingJson = JsonDocument.Parse(missingBody);
+        var missingCode = missingJson.RootElement.GetProperty("code");
+        Assert.Equal(JsonValueKind.Number, missingCode.ValueKind);
+        Assert.Equal(42600, missingCode.GetInt32());
     }
 
     private static TransportSecurityMiddleware CreateMiddleware(
