@@ -356,6 +356,12 @@ def reserve(conn, expected, request):
         seated_here = False
         if prior_claim is not None and not currently_stopped(prior_claim):
             seated_here = is_repair_row(prior_claim) == is_repair_row(row)
+        elif prior_claim is not None and row["key"] in converted_keys:
+            # Stopped resume keeps its seat identity: the queue search
+            # counted the expanded row against the *replaced* set, so
+            # re-verification must not charge it again on top of the
+            # settled repairs.
+            seated_here = True
         batch_is_new[row["key"]] = not seated_here
     for candidate_row in batch_rows:
         others = [other for other in final_rows if other["key"] != candidate_row["key"]]
