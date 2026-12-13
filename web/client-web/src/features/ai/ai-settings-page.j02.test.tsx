@@ -29,6 +29,8 @@ const textAId = '22222222-2222-4222-8222-222222222222'
 const textBId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const visionCId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 const asrDId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+const textEId = '88888888-8888-4888-8888-888888888888'
+const textFId = '99999999-9999-4999-8999-999999999999'
 const rev1 = '33333333-3333-4333-8333-333333333333'
 const rev2 = '44444444-4444-4444-8444-444444444444'
 const rev3 = '55555555-5555-4555-8555-555555555555'
@@ -72,6 +74,8 @@ beforeEach(() => {
     model({ id: textBId, name: 'J02 文本乙' }),
     model({ id: visionCId, name: 'J02 视觉丙', capabilities: ['Text', 'Vision'] }),
     model({ id: asrDId, name: 'J02 转写丁', capabilities: ['Transcription'] }),
+    model({ id: textEId, name: 'J02 文本戊' }),
+    model({ id: textFId, name: 'J02 文本己' }),
   ]
   serverSettings = {
     revision: rev1, enabled: false,
@@ -98,20 +102,38 @@ afterEach(() => { cleanup(); client?.clear() })
 
 describe('J02 管理员模型设置读回与保存消费边界', () => {
   it('设置 pending 窗口：模型列表已到而设置未回时无伪造默认控件，释放后按可区分读回值展示', async () => {
-    // 可区分读回：三处按用途默认分别指向不同模型，避免均为 null 时字段互换仍通过。
+    // 全区分读回：文本 / 视觉 / 转写与整理 / 待办 / 日历六字段互不相同且可单字段定位；
+    // 任一字段误读相邻用途字段（尤其整理与日历同值互换）都必须在此失败。
     serverSettings = {
       revision: rev1, enabled: false,
-      textModelId: textBId, visionModelId: visionCId, transcriptionModelId: asrDId,
-      noteOrganizationModelId: textAId, noteTodoModelId: textBId, calendarPlanningModelId: textAId,
+      textModelId: textAId, visionModelId: visionCId, transcriptionModelId: asrDId,
+      noteOrganizationModelId: textEId, noteTodoModelId: textBId, calendarPlanningModelId: textFId,
     }
     let releaseSettings!: (value: ModelSettings) => void
     const settingsGate = new Promise<ModelSettings>((resolve) => { releaseSettings = resolve })
     fixture.api.settings.mockImplementation(() => settingsGate)
     open()
-    // 先等挂起的 settings 确实已发起（而不是尚在挂载瞬间），再证明 models 已单独完成。
+    // 稳定观测点（双重肯定，禁止只以 models.toHaveBeenCalled() 或挂载瞬间充数）：
+    // (1) settings 查询确已发起且仍 pending（deferred 未释放，窗口不会自行推进）；
+    // (2) models 查询已 settle 为 success、完整六模型数据已进入查询缓存。
+    // 两者同时成立才是「模型已读回而设置仍 pending」的稳定窗口。
+    const userId = fixture.user?.id
+    expect(userId).toBeTruthy()
     await waitFor(() => expect(fixture.api.settings).toHaveBeenCalled())
-    await waitFor(() => expect(fixture.api.models).toHaveBeenCalled())
-    // React Query 在 settings pending 时仍无 data：页面只渲染骨架屏，
+    await waitFor(() => {
+      const modelsState = client.getQueryCache().find({ queryKey: ['ai', userId, 'models'] })?.state
+      const settingsState = client.getQueryCache().find({ queryKey: ['ai', userId, 'settings'] })?.state
+      expect(modelsState?.status).toBe('success')
+      expect(settingsState?.status).toBe('pending')
+      expect(settingsState?.data).toBeUndefined()
+      const cachedIds = Array.isArray(modelsState?.data)
+        ? (modelsState.data as Model[]).map((m) => m.id)
+        : []
+      expect(cachedIds).toEqual(expect.arrayContaining([textAId, textBId, visionCId, asrDId, textEId, textFId]))
+      expect(cachedIds).toHaveLength(models.length)
+    })
+    // 窗口内再确认设置查询仍在 pending（未被释放路径偷跑），然后才断言无伪造控件：
+    // 页面在设置未回时只渲染骨架屏，模型缓存虽已就绪但尚未被视图消费成已保存状态，
     // 开关与六个默认下拉（含转写默认）都不得以伪造已保存状态出现。
     expect(screen.queryByRole('switch', { name: '启用 SDK 直连' })).toBeNull()
     expect(screen.queryByRole('combobox', { name: '默认文本模型' })).toBeNull()
@@ -123,26 +145,39 @@ describe('J02 管理员模型设置读回与保存消费边界', () => {
     expect(screen.queryByRole('button', { name: '添加模型' })).toBeNull()
     expect(screen.queryByRole('button', { name: '编辑 J02 文本甲' })).toBeNull()
     expect(screen.queryByText('J02 文本甲')).toBeNull()
+    expect(screen.queryByText('模型配置（6）')).toBeNull()
     expect(fixture.api.saveSettings).not.toHaveBeenCalled()
 
     releaseSettings({ ...serverSettings })
     const enabledSwitch = await screen.findByRole('switch', { name: '启用 SDK 直连' })
     // 读回 enabled=false：若页面本地伪造默认 true，这里会立刻露馅。
     expect(enabledSwitch.getAttribute('aria-checked')).toBe('false')
-    // 文本 / 视觉 / 转写默认与三项按用途默认都按各自读回字段展示（用途字段取可区分值）。
-    expect(screen.getByRole('combobox', { name: '默认文本模型' }).textContent).toContain('J02 文本乙')
-    expect(screen.getByRole('combobox', { name: '默认文本模型' }).textContent).not.toContain('J02 文本甲')
-    expect(screen.getByRole('combobox', { name: '默认视觉模型' }).textContent).toContain('J02 视觉丙')
-    expect(screen.getByRole('combobox', { name: '默认语音转写模型' }).textContent).toContain('J02 转写丁')
-    expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent).toContain('J02 文本甲')
-    expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent).not.toContain('J02 文本乙')
-    expect(screen.getByRole('combobox', { name: '提取待办默认模型' }).textContent).toContain('J02 文本乙')
-    expect(screen.getByRole('combobox', { name: '提取待办默认模型' }).textContent).not.toContain('J02 文本甲')
-    expect(screen.getByRole('combobox', { name: '日历排程默认模型' }).textContent).toContain('J02 文本甲')
+    // 六字段全区分逐字段断言：每格须含自身值且不得含其余五值；
+    // 整理（戊）与日历（己）不得同值、不得互换，此处双向封口。
+    const fieldExpectations = [
+      ['默认文本模型', 'J02 文本甲'],
+      ['默认视觉模型', 'J02 视觉丙'],
+      ['默认语音转写模型', 'J02 转写丁'],
+      ['笔记整理默认模型', 'J02 文本戊'],
+      ['提取待办默认模型', 'J02 文本乙'],
+      ['日历排程默认模型', 'J02 文本己'],
+    ] as const
+    const allFieldValues = fieldExpectations.map(([, value]) => value)
+    for (const [label, expected] of fieldExpectations) {
+      const text = screen.getByRole('combobox', { name: label }).textContent ?? ''
+      expect(text).toContain(expected)
+      for (const other of allFieldValues) {
+        if (other !== expected) expect(text).not.toContain(other)
+      }
+    }
+    expect(screen.getByRole('combobox', { name: '日历排程默认模型' }).textContent).not.toContain('J02 文本戊')
     expect(screen.getByRole('combobox', { name: '日历排程默认模型' }).textContent).not.toContain('沿用类型默认')
+    expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent).not.toContain('J02 文本己')
     // 模型清单同样来自读回列表（同一名称还会出现在调用区下拉选项文字中，故用 getAllByText）。
+    expect(screen.getByText('模型配置（6）')).toBeTruthy()
     expect(screen.getAllByText('J02 文本甲').length).toBeGreaterThan(0)
     expect(screen.getAllByText('J02 转写丁').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('J02 文本己').length).toBeGreaterThan(0)
     expect(screen.getByRole('button', { name: '编辑 J02 转写丁' })).toBeTruthy()
     // 纯读回不发出任何保存请求。
     expect(fixture.api.saveSettings).not.toHaveBeenCalled()
@@ -153,6 +188,8 @@ describe('J02 管理员模型设置读回与保存消费边界', () => {
     // 服务端规范化回包却把笔记整理默认改写为视觉丙（合法 Text+Vision 模型），
     // 且返回独立新 revision rev2；第二次保存须同时携带 rev2 与回包的整理字段。
     const serverRewrittenNoteOrganizationModelId = visionCId
+    const serverRewrittenNoteTodoModelId = textFId
+    const serverRewrittenCalendarPlanningModelId = textEId
     let saveCount = 0
     fixture.api.saveSettings.mockImplementation(async (body) => {
       saveCount += 1
@@ -162,7 +199,8 @@ describe('J02 管理员模型设置读回与保存消费边界', () => {
           textModelId: body.textModelId, visionModelId: body.visionModelId,
           transcriptionModelId: body.transcriptionModelId,
           noteOrganizationModelId: serverRewrittenNoteOrganizationModelId,
-          noteTodoModelId: body.noteTodoModelId, calendarPlanningModelId: body.calendarPlanningModelId,
+          noteTodoModelId: serverRewrittenNoteTodoModelId,
+          calendarPlanningModelId: serverRewrittenCalendarPlanningModelId,
         }
       } else {
         const { expectedRevision: _expectedRevision, ...fields } = body
@@ -193,6 +231,10 @@ describe('J02 管理员模型设置读回与保存消费边界', () => {
     await waitFor(() => expect(screen.getByRole('combobox', { name: '默认文本模型' }).textContent).toContain('J02 文本甲'))
     expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent).toContain('J02 视觉丙')
     expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent).not.toContain('J02 文本乙')
+    expect(screen.getByRole('combobox', { name: '提取待办默认模型' }).textContent).toContain('J02 文本己')
+    expect(screen.getByRole('combobox', { name: '提取待办默认模型' }).textContent).not.toContain('J02 文本戊')
+    expect(screen.getByRole('combobox', { name: '日历排程默认模型' }).textContent).toContain('J02 文本戊')
+    expect(screen.getByRole('combobox', { name: '日历排程默认模型' }).textContent).not.toContain('J02 文本己')
     expect(screen.getByRole('combobox', { name: '默认视觉模型' }).textContent).toContain('J02 视觉丙')
     expect(screen.getByRole('combobox', { name: '默认语音转写模型' }).textContent).toContain('J02 转写丁')
 
@@ -205,6 +247,8 @@ describe('J02 管理员模型设置读回与保存消费边界', () => {
       enabled: true,
       textModelId: textAId,
       noteOrganizationModelId: serverRewrittenNoteOrganizationModelId,
+      noteTodoModelId: serverRewrittenNoteTodoModelId,
+      calendarPlanningModelId: serverRewrittenCalendarPlanningModelId,
     }))
     await waitFor(() => expect(screen.getByRole('switch', { name: '启用 SDK 直连' }).getAttribute('aria-checked')).toBe('true'))
     expect(fixture.notifySuccess).toHaveBeenCalledTimes(2)
