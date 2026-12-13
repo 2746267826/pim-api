@@ -640,6 +640,7 @@ public sealed class OutlookWritebackEndpointE2ETests
             dtEnd = "2026-11-30T12:00:00Z",
             clientOperationId = operationId,
         });
+        AssertNoSensitiveMarkersBeforeValueAssertions(conflict, earlyMarkers, "conflict-before-value-assertions");
         Assert.True(conflict.IsError);
         Assert.Equal(HttpStatusCode.OK, conflict.StatusCode);
         Assert.Equal(409, conflict.Payload.GetProperty("code").GetInt32());
@@ -679,6 +680,10 @@ public sealed class OutlookWritebackEndpointE2ETests
             dtEnd = "2026-11-30T10:00:00Z",
             clientOperationId = graphFailureOperationId,
         });
+        AssertNoSensitiveMarkersBeforeValueAssertions(
+            graphFailure,
+            BuildSensitiveMarkers(mcpToken, graphFailureBodyMarker, ""),
+            "graph-http-failure-before-value-assertions");
         Assert.True(graphFailure.IsError);
         Assert.Equal(HttpStatusCode.OK, graphFailure.StatusCode);
         Assert.Equal(502, graphFailure.Payload.GetProperty("code").GetInt32());
@@ -727,6 +732,11 @@ public sealed class OutlookWritebackEndpointE2ETests
             dtEnd = "2026-11-30T10:00:00Z",
             clientOperationId = transportFailureOperationId,
         });
+        AssertNoSensitiveMarkersBeforeValueAssertions(
+            providerFailure,
+            BuildSensitiveMarkers(
+                mcpToken, graphFailureBodyMarker, transportBodyMarker),
+            "graph-transport-failure-before-value-assertions");
         Assert.True(providerFailure.IsError);
         Assert.Equal(HttpStatusCode.OK, providerFailure.StatusCode);
         Assert.Equal(502, providerFailure.Payload.GetProperty("code").GetInt32());
@@ -2063,8 +2073,7 @@ public sealed class OutlookWritebackEndpointE2ETests
     private static void AssertStringValueScannerSelfTest(string valueMarker)
     {
         var escapedValue = EscapeAsJsonUnicode(valueMarker);
-        var stringJson = JsonSerializer.Serialize(valueMarker);
-        var encodedJson = JsonSerializer.Serialize(stringJson);
+        var stringJson = "\"" + escapedValue + "\"";
         var jsonRpcRaw = JsonSerializer.Serialize(new
         {
             jsonrpc = "2.0",
@@ -2073,18 +2082,31 @@ public sealed class OutlookWritebackEndpointE2ETests
             {
                 content = new[]
                 {
-                    new { type = "text", text = encodedJson },
+                    new { type = "text", text = stringJson },
                 },
-                structuredContent = new { wrapper = encodedJson },
+                structuredContent = new { wrapper = stringJson },
             },
         });
         var payloadRaw = JsonSerializer.Serialize(
-            new { wrapper = encodedJson });
+            new { wrapper = stringJson });
         AssertEscapedFormAbsent(jsonRpcRaw, valueMarker, "selftest-string-json-rpc-value");
         AssertEscapedFormAbsent(payloadRaw, valueMarker, "selftest-string-payload-value");
+        var parsedText = ParseJsonElement(jsonRpcRaw)
+            .GetProperty("result")
+            .GetProperty("content")[0]
+            .GetProperty("text")
+            .GetString();
+        Assert.Equal(stringJson, parsedText);
         Assert.True(
-            jsonRpcRaw.Contains(escapedValue, StringComparison.Ordinal),
-            "selftest-string: encoded JSON did not contain the escaped marker form.");
+            parsedText!.Contains(escapedValue, StringComparison.Ordinal),
+            "selftest-string: decoded text did not contain the escaped marker form.");
+        Assert.False(
+            parsedText.Contains(valueMarker, StringComparison.Ordinal),
+            "selftest-string: decoded text unexpectedly contained the literal marker.");
+        var parsedWrapper = ParseJsonElement(payloadRaw)
+            .GetProperty("wrapper")
+            .GetString();
+        Assert.Equal(stringJson, parsedWrapper);
 
         var response = NewSelfTestResponse(jsonRpcRaw, payloadRaw);
         var markers = new[]
@@ -2180,9 +2202,10 @@ public sealed class OutlookWritebackEndpointE2ETests
 
     private static bool ContainsMarkerForm(
         string haystack, string marker)
-        => haystack.Contains(marker, StringComparison.Ordinal);
+        => !string.IsNullOrEmpty(marker)
+            && haystack.Contains(marker, StringComparison.Ordinal);
 
-    private static IReadOnlyList<string> BuildSensitiveMarkers(
+    private static IReadOnlyList<SensitiveMarker> BuildSensitiveMarkers(
         string mcpToken,
         string graphFailureBodyMarker,
         string transportBodyMarker)
@@ -2202,7 +2225,9 @@ public sealed class OutlookWritebackEndpointE2ETests
             new SensitiveMarker(
                 "provider-http-change-key", "http-secret-change-key"),
             new SensitiveMarker("bearer-prefix", "Bearer "),
-        };
+        }
+        .Where(marker => !string.IsNullOrEmpty(marker.Value))
+        .ToArray();
 
     private static void AssertNoSensitiveMarkersBeforeValueAssertions(
         McpToolResponse response,
