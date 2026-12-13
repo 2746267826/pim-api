@@ -32,10 +32,15 @@
  * - Web must serve /api/version through the same formal build entry; its response identity
  *   is compared item-by-item with the direct manifest API, /web-version.json must match the
  *   API-embedded Web build, and browser requests must stay on the Web origin.
+ * - Before the first /login navigation, a restrictive preflight route permits only same-origin,
+ *   credential-free GET/HEAD API probes. Login, write and cross-origin requests are aborted
+ *   before transport, and any blocked attempt fails the preflight before seed credentials.
  * - After the build-identity probe, the browser is bound to the manifest seed API: every
  *   browser /api request is forwarded to manifest.apiBase through a guard that re-checks the
  *   seed identity before forwarding. A missing or mismatched binding fails before credentials,
- *   login, model writes or processing/start.
+ *   login, model writes or processing/start. Upstream redirects are rejected inside the proxy,
+ *   and the actual processing/start body must match the selected seed note/version/owner.
+ *   resumePending or recycleStopped recovery has no verified task target and fails closed.
  * - The model defaults to a disposable loopback fake-ai-server owned by this process. PID,
  *   port, /health and the baseUrl saved into model-settings are recorded and cross-checked.
  * - When the selected note needs a new ASR task, the effective account/global cloud route is
@@ -83,6 +88,8 @@ const MODEL_ALLOWLIST_KEYS = 'modelBaseUrls / isolation.modelBaseUrls / '
   + 'seedIsolation.modelBaseUrls / isolationModelBaseUrls'
 const ASR_CLOUD_ROUTES = new Set(['cloud-asr', 'cloud-multimodal'])
 const EMPTY_GUID = '00000000-0000-0000-0000-000000000000'
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 const overallLabels = {
   WaitingForMaterial: '等待材料',
@@ -348,12 +355,25 @@ async function forwardBrowserApiRequest({ request, target, fetchImpl = fetch }) 
     body: postData && postData.length ? postData : undefined,
     redirect: 'manual',
   }, 60_000)
+  const upstreamLocation = response.headers.get('location')
+  if (REDIRECT_STATUSES.has(response.status) || upstreamLocation) {
+    throw new Error(
+      `浏览器代理拒绝上游重定向：HTTP ${response.status}`
+        + `${upstreamLocation ? ' 带 Location' : ''}`,
+    )
+  }
   const body = Buffer.from(await response.arrayBuffer())
   const responseHeaders = {}
   for (const [name, value] of response.headers.entries()) {
     const lower = name.toLowerCase()
-    if (['content-length', 'content-encoding', 'transfer-encoding', 'connection', 'set-cookie']
-      .includes(lower)) continue
+    if ([
+      'content-length',
+      'content-encoding',
+      'transfer-encoding',
+      'connection',
+      'set-cookie',
+      'location',
+    ].includes(lower)) continue
     responseHeaders[name] = value
   }
   return { status: response.status, headers: responseHeaders, body }
@@ -375,8 +395,7 @@ function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
     const isApi = url.pathname === '/api' || url.pathname.startsWith('/api/')
     if (!isApi) return route.continue()
     try {
-      binding.assertBound(`浏览器 ${request.method()} ${url.pathname}`)
-      assert.equal(state.installed, true, '种子实例代理绑定尚未安装，拒绝浏览器 API 请求')
+      transport.assertHealthy(`浏览器 ${request.method()} ${url.pathname}`)
       assert.equal(
         url.origin,
         web.origin,
@@ -386,6 +405,13 @@ function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
       const target = buildSeedApiTarget(api, url)
       state.requests.push({ method: request.method(), source: request.url(), target: target.href })
       if (request.method() !== 'GET' && request.method() !== 'HEAD') state.sensitiveRequests += 1
+      if (isProcessingStartRequest(request.method(), url)) {
+        const expected = typeof transport.expectedStart === 'function'
+          ? transport.expectedStart()
+          : null
+        assert.ok(expected, 'processing/start 缺少受验证的种子身份目标')
+        assertProcessingStartRequest(request, expected)
+      }
       if (transport.beforeSensitiveRequest) {
         await transport.beforeSensitiveRequest({ method: request.method(), url, target, request })
       }
@@ -394,13 +420,14 @@ function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
       await route.fulfill(response)
     } catch (error) {
       state.blocked += 1
-      state.failure = error
+      state.failure = state.failure ?? error
       await route.abort('blockedbyclient').catch(() => undefined)
     }
   }
   const transport = {
     binding,
     state,
+    expectedStart: null,
     beforeSensitiveRequest: null,
     async install(context) {
       assert.ok(context && typeof context.route === 'function',
@@ -764,18 +791,84 @@ function isForbiddenPreLoginRequest(method, url) {
   return false
 }
 
+function isProcessingStartRequest(method, url) {
+  return method.toUpperCase() === 'POST' &&
+    url.pathname === '/api/v1/native-notes/processing/start'
+}
+
+function createPreflightRouteGuard({ web }) {
+  const state = {
+    allowed: [],
+    blocked: [],
+  }
+  const reject = async (route, request, url, reason) => {
+    state.blocked.push({
+      reason,
+      method: request.method(),
+      url: request.url(),
+      path: url.pathname,
+    })
+    await route.abort('blockedbyclient').catch(() => undefined)
+  }
+  const handler = async (route) => {
+    const request = route.request()
+    let url
+    try {
+      url = new URL(request.url())
+    } catch {
+      return reject(route, request, { pathname: '(invalid-url)' }, 'invalid-url')
+    }
+    if (url.origin !== web.origin) return reject(route, request, url, 'cross-origin')
+    const method = request.method().toUpperCase()
+    if (method !== 'GET' && method !== 'HEAD') return reject(route, request, url, 'write')
+    const isApi = url.pathname === '/api' || url.pathname.startsWith('/api/')
+    if (isApi) {
+      let headers = {}
+      try {
+        headers = await request.allHeaders()
+      } catch {
+        headers = {}
+      }
+      const cookie = headers.cookie ?? headers.Cookie ?? ''
+      const authorization = headers.authorization ?? headers.Authorization ?? ''
+      if (String(cookie).trim() || String(authorization).trim()) {
+        return reject(route, request, url, 'credential')
+      }
+      state.allowed.push({ kind: 'api', method, path: url.pathname })
+    } else {
+      state.allowed.push({ kind: 'asset', method, path: url.pathname })
+    }
+    return route.continue()
+  }
+  const assertClean = (label) => {
+    assert.deepEqual(
+      state.blocked,
+      [],
+      `${label}拦截了不允许的浏览器请求：${state.blocked.map((entry) =>
+        `${entry.reason}:${entry.method} ${entry.path}`).join(', ')}`,
+    )
+  }
+  return { state, handler, assertClean }
+}
+
 async function probeWebVersionInBrowser({ webBase }) {
   const { chromium } = loadPlaywright()
   let browser
+  let context
+  let preflight
+  let routeInstalled = false
   try {
     browser = await chromium.launch({
       executablePath: [chromium.executablePath(), '/usr/bin/google-chrome'].find(existsSync),
     })
-    const context = await browser.newContext({
+    context = await browser.newContext({
       baseURL: webBase.base,
       serviceWorkers: 'block',
       viewport: { width: 1_280, height: 960 },
     })
+    preflight = createPreflightRouteGuard({ web: webBase })
+    await context.route('**/*', preflight.handler)
+    routeInstalled = true
     const page = await context.newPage()
     const consoleErrors = []
     const apiRequests = []
@@ -842,6 +935,9 @@ async function probeWebVersionInBrowser({ webBase }) {
       return { status: response.status, url: response.url, body }
     })
     page.off('request', onRequest)
+    preflight.assertClean('登录前浏览器预检')
+    await context.unroute('**/*', preflight.handler)
+    routeInstalled = false
     assert.equal(result.status, 200, `Web 同源 /api/version 返回 HTTP ${result.status}`)
     assert.ok(result.body && typeof result.body === 'object', 'Web 同源 /api/version 不是 JSON 对象')
     const requestUrl = new URL(result.url)
@@ -867,12 +963,17 @@ async function probeWebVersionInBrowser({ webBase }) {
       identity: versionIdentity(result.body),
       webVersionFile: webVersionResult.body,
       requestUrl: result.url,
+      preflight: {
+        allowed: preflight.state.allowed,
+        blocked: preflight.state.blocked,
+      },
       sameOrigin: true,
       apiRequests,
       forbiddenRequests,
       consoleErrors,
     }
   } catch (error) {
+    if (routeInstalled) await context?.unroute('**/*', preflight?.handler).catch(() => undefined)
     await browser?.close()
     throw error
   }
@@ -1219,6 +1320,98 @@ async function assertAuthorizedAsrTarget({
   return { ...target, healthUrl, healthStatus: health.status, health: health.body }
 }
 
+function assertUuid(value, label) {
+  assert.equal(typeof value, 'string', `${label} 必须是字符串 UUID`)
+  assert.match(value, UUID_PATTERN, `${label} 不是合法 UUID`)
+}
+
+function createProcessingStartTarget({ manifest, account, noteKey, note, ownerId, status }) {
+  assert.ok(note && typeof note === 'object', '种子笔记缺失，无法建立 processing/start 身份')
+  assert.equal(note.account, account, '种子笔记账号与所选账号不一致')
+  assert.ok(typeof ownerId === 'string' && ownerId.trim(), '登录回执缺少 owner 身份')
+  const manifestAccountId = manifest?.accounts?.[account]?.id ?? null
+  if (manifestAccountId) {
+    assert.equal(
+      manifestAccountId.toLowerCase(),
+      ownerId.toLowerCase(),
+      '登录 owner 与种子账号不一致',
+    )
+  }
+  assertUuid(note.noteId, '种子笔记 noteId')
+  assertUuid(note.readBack?.currentVersionId, '种子笔记 currentVersionId')
+  const recovery = status?.resumePending === true
+    ? 'resumePending'
+    : status?.recycleStopped === true
+      ? 'recycleStopped'
+      : null
+  return Object.freeze({
+    account,
+    noteKey,
+    ownerId,
+    noteId: note.noteId,
+    versionId: note.readBack.currentVersionId,
+    noteAccount: note.account,
+    manifestAccountId,
+    manifestNoteId: note.noteId,
+    manifestVersionId: note.readBack.currentVersionId,
+    recovery,
+  })
+}
+
+function assertProcessingStartRequest(request, target) {
+  assert.ok(target && typeof target === 'object', 'processing/start 缺少种子身份目标')
+  assert.equal(
+    target.recovery,
+    null,
+    `processing/start 恢复路径 ${target.recovery} 的现有任务目标未验证，拒绝转发`,
+  )
+  assert.equal(target.noteAccount, target.account, 'processing/start 目标账号与种子笔记不一致')
+  assert.equal(
+    target.manifestNoteId.toLowerCase(),
+    target.noteId.toLowerCase(),
+    'processing/start 目标 noteId 与种子笔记不一致',
+  )
+  assert.equal(
+    target.manifestVersionId.toLowerCase(),
+    target.versionId.toLowerCase(),
+    'processing/start 目标 versionId 与种子版本不一致',
+  )
+  if (target.manifestAccountId) {
+    assert.equal(
+      target.manifestAccountId.toLowerCase(),
+      target.ownerId.toLowerCase(),
+      'processing/start 目标 owner 与种子账号不一致',
+    )
+  }
+  assert.ok(request && typeof request.postDataBuffer === 'function',
+    'processing/start 无法读取实际请求体')
+  const buffer = request.postDataBuffer()
+  assert.ok(buffer && buffer.length > 0, 'processing/start 缺少 JSON 请求体')
+  let body
+  try {
+    body = JSON.parse(buffer.toString('utf8'))
+  } catch {
+    throw new Error('processing/start 请求体不是合法 JSON')
+  }
+  assert.ok(body && typeof body === 'object' && !Array.isArray(body),
+    'processing/start 请求体必须是 JSON 对象')
+  if (body.resumePending === true) {
+    throw new Error('processing/start 请求体声明 resumePending，恢复目标未验证，拒绝转发')
+  }
+  assertUuid(body.noteId, 'processing/start body.noteId')
+  assertUuid(body.versionId, 'processing/start body.versionId')
+  assert.equal(
+    body.noteId.toLowerCase(),
+    target.noteId.toLowerCase(),
+    'processing/start 实际 noteId 与所选种子笔记不一致',
+  )
+  assert.equal(
+    body.versionId.toLowerCase(),
+    target.versionId.toLowerCase(),
+    'processing/start 实际 versionId 与所选种子版本不一致',
+  )
+}
+
 async function preflightProcessing(
   api,
   token,
@@ -1238,6 +1431,10 @@ async function preflightProcessing(
     '处理状态前置 noteId 不一致')
   assert.equal(String(status.versionId).toLowerCase(), versionId.toLowerCase(),
     '处理状态前置 versionId 不一致')
+  assert.notEqual(status.resumePending, true,
+    '种子样本处于 resumePending 恢复路径；现有任务目标未验证，拒绝发起处理')
+  assert.notEqual(status.recycleStopped, true,
+    '种子样本处于 recycleStopped 恢复路径；现有任务目标未验证，拒绝发起处理')
   assert.equal(status.manualStartAvailable, true,
     `当前处理状态不可手动发起：state=${status.state} pendingReason=${status.pendingReason ?? ''}`)
 
@@ -2560,7 +2757,7 @@ async function runSyntheticPreflightSelfTest() {
     )
     assert.equal(credentials.state.calls, 0, '预检阶段违规请求触发种子凭据读取')
     assert.ok(rejection, '预检阶段出现违规请求后仍继续执行')
-    assert.match(String(rejection?.message), /预检路由拦截|登录前出现凭据或写请求/)
+    assert.match(String(rejection?.message), /预检路由拦截|预检拦截|登录前出现凭据或写请求/)
   }
 
   await test('important1-preflight-login-blocked-before-forwarding', async () => {
@@ -2996,6 +3193,15 @@ async function main() {
       { manifest },
     )
     const preflightStatus = processingPreflight.status
+    const startTarget = createProcessingStartTarget({
+      manifest,
+      account,
+      noteKey,
+      note,
+      ownerId: primary.ownerId,
+      status: preflightStatus,
+    })
+    preflight.transport.expectedStart = () => startTarget
     report.processingPreflight = {
       manualStartAvailable: preflightStatus.manualStartAvailable,
       state: preflightStatus.state,
@@ -3004,6 +3210,16 @@ async function main() {
       derivedState: preflightStatus.derived?.state,
       derivedTaskCreated: preflightStatus.derived?.taskCreated,
       asrTarget: processingPreflight.asrTarget,
+      startTarget: {
+        account: startTarget.account,
+        noteKey: startTarget.noteKey,
+        noteId: startTarget.noteId,
+        versionId: startTarget.versionId,
+        ownerMatchesManifest: startTarget.manifestAccountId
+          ? startTarget.manifestAccountId.toLowerCase() === startTarget.ownerId.toLowerCase()
+          : null,
+        recovery: startTarget.recovery,
+      },
     }
     record('processing-preflight', report.processingPreflight)
 
@@ -3040,7 +3256,7 @@ async function main() {
       return current
     }
     preflight.transport.setSensitiveGuard(async ({ method, url }) => {
-      if (method === 'POST' && url.pathname === '/api/v1/native-notes/processing/start') {
+      if (isProcessingStartRequest(method, url)) {
         await recheckAsrTarget('transport-before-start')
       }
     })
@@ -3356,6 +3572,10 @@ async function main() {
     report.seedBinding.forwarded = preflight.transport.state.forwarded
     report.seedBinding.blocked = preflight.transport.state.blocked
     report.seedBinding.sensitiveRequests = preflight.transport.state.sensitiveRequests
+    report.seedBinding.preflight = {
+      allowed: preflight.webProbe.preflight?.allowed ?? [],
+      blocked: preflight.webProbe.preflight?.blocked ?? [],
+    }
     report.seedBinding.failure = preflight.transport.state.failure
       ? String(preflight.transport.state.failure.message ?? preflight.transport.state.failure)
       : null
