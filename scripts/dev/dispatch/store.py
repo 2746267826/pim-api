@@ -9,7 +9,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from policy import CONTRACT_MAX_NUMBERS, DOMAINS, REPAIR_CAPACITY, ROLES, STATION_MAX, STATIONS, blockers, capacity_holders, change_errors, contract_numbers, declaration, enlarge, facts, identity, is_repair_row, station_of, station_seats
+from policy import CONTRACT_MAX_NUMBERS, DOMAINS, REPAIR_CAPACITY, ROLES, STATION_MAX, STATIONS, blockers, capacity_holders, change_errors, contract_numbers, currently_stopped, declaration, enlarge, facts, identity, is_repair_row, receipt_ok, row_receipts, station_of, station_seats
 from policy import instant, named, nonempty, plan, require, stopped_writing, strings, validate_snapshot
 
 
@@ -52,6 +52,7 @@ def init(config):
         conn.executescript("""
           CREATE TABLE system (revision INTEGER NOT NULL, config TEXT NOT NULL, snapshot TEXT);
           CREATE TABLE claims (key TEXT PRIMARY KEY, declaration TEXT NOT NULL, state TEXT NOT NULL);
+          CREATE TABLE releases (key TEXT PRIMARY KEY, binding TEXT NOT NULL, at TEXT NOT NULL);
           CREATE TABLE requests (id TEXT PRIMARY KEY, role TEXT, verb TEXT, result TEXT NOT NULL);
           CREATE TABLE attempts (ticket TEXT PRIMARY KEY, key TEXT NOT NULL, state TEXT NOT NULL,
                                  origin TEXT, receipt TEXT);
@@ -60,6 +61,34 @@ def init(config):
         """)
         conn.execute("INSERT INTO system VALUES(0,?,NULL)", (encode(config),))
     return {"database": str(path), "revision": 0}
+
+
+def ensure_releases_table(conn):
+    """Create the releases ledger on an existing (pre-#676) database.
+
+    init refuses to re-create an existing ledger, so write transactions
+    lazily add the table; read paths use releases() which tolerates its
+    absence. Historical attempts/requests rows are untouched.
+    """
+    conn.execute("CREATE TABLE IF NOT EXISTS releases (key TEXT PRIMARY KEY, binding TEXT NOT NULL, at TEXT NOT NULL)")
+
+
+def releases(conn):
+    """Released original-PR bindings by key; {} when the table is absent."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='releases'").fetchone()
+    if not exists:
+        return {}
+    return {record["key"]: json.loads(record["binding"])
+            for record in conn.execute("SELECT * FROM releases ORDER BY key")}
+
+
+def save_release(conn, binding):
+    ensure_releases_table(conn)
+    at = binding.get("released_at") or datetime.now(timezone.utc).isoformat()
+    conn.execute("INSERT INTO releases VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET "
+                 "binding=excluded.binding, at=excluded.at",
+                 (binding["key"], encode(binding), at))
 
 
 @contextmanager
@@ -149,21 +178,22 @@ def publish(conn, snapshot, expected, successors=None):
                         for field in ("writes", "domains", "resources", "changes", "reads"))
                     and merged["pr_slot"] == prior["pr_slot"],
                     f"{key} 发现未登记扩写；停止派单，先核对并用 expand 占位")
-        # Carry receipts (awaiting stopped-writing / handoff) forward so a
-        # later snapshot that merely re-states the row cannot drop the
-        # protection or silently regain the execution seat.
+        # Carry the prior *current* stopped receipt (and any later
+        # transitions: resumed / not-sent) forward so a later snapshot
+        # that merely re-states the row cannot drop the protection or
+        # silently regain the execution seat. Only re-append when no
+        # later transition supersedes it — re-adding an old stopped
+        # receipt at the list end must never beat a newer resume.
         prior_receipt = stopped_writing(prior)
         new_receipt = stopped_writing(row)
-        if prior_receipt is not None:
-            seen_kinds = {(r.get("kind"), r.get("evidence")) for r in merged.get("receipts", []) if isinstance(r, dict)}
-            if (prior_receipt.get("kind"), prior_receipt.get("evidence")) not in seen_kinds:
+        if prior_receipt is not None and new_receipt is None:
+            transitions = [r for r in row_receipts(prior) if receipt_ok(r)
+                           and r.get("kind") in ("stopped-writing", "awaiting-merge", "repair-resumed", "repair-not-sent")]
+            latest = max(transitions, key=lambda r: (instant(r["at"]), row_receipts(prior).index(r))) if transitions else None
+            if latest is not None and latest.get("kind") in ("stopped-writing", "awaiting-merge", "repair-not-sent"):
                 merged.setdefault("receipts", [])
-                merged["receipts"] = list(merged.get("receipts", [])) + [prior_receipt]
-            if new_receipt is None:
-                merged["receipts"] = [r for r in merged.get("receipts", [])
-                                      if not (isinstance(r, dict) and r.get("kind") in ("stopped-writing", "awaiting-merge")
-                                              and r.get("evidence") == prior_receipt.get("evidence"))]
-                merged["receipts"] = merged["receipts"] + [prior_receipt]
+                if prior_receipt not in merged["receipts"]:
+                    merged["receipts"] = list(merged["receipts"]) + [prior_receipt]
         if is_repair_row(prior) and not is_repair_row(row):
             merged["kind"] = "repair"
             merged["lane"] = "repair"
@@ -198,7 +228,8 @@ def remember(conn, request, role, verb, value):
 def queue(conn):
     config, _, revision, snapshot = context(conn)
     require(snapshot is not None, "尚无核对快照")
-    decision = plan(snapshot, [row for row, _ in claims(conn).values()], config["repos"])
+    decision = plan(snapshot, [row for row, _ in claims(conn).values()], config["repos"],
+                    released=releases(conn))
     current = 0 <= time.time() - instant(snapshot["as_of"]).timestamp() <= config["max_age_seconds"]
     return {**decision, "revision": revision, "inventory_fresh": current,
             "global_verifiable": current and decision["global_verifiable"]}
@@ -215,31 +246,68 @@ def reserve(conn, expected, request):
     decision = queue(conn)
     selected = set(decision["selected"]) | set(decision.get("repair_selected", []))
     repair_selected = set(decision.get("repair_selected", []))
+    converted_keys = set(decision.get("converted_now", []))
+    applied_conversions = {row["key"] for row in snapshot["candidates"]
+                           if isinstance(row, dict) and row.get("key") in converted_keys}
+    released_map = releases(conn)
     held = claims(conn)
     # Approved binding for a reservable repair: root dispatch/worktree/prs
-    # resolved from the candidate's verified route (launch.dispatch) or an
-    # existing claim of the same key. Bindings are persisted at reserve time
-    # so the launch route check (root dispatch match) stays meaningful and
-    # recover() can verify against the original worktree.
+    # resolved from the existing claim, the released original-PR binding
+    # ledger, or the candidate's verified route (launch.dispatch). The
+    # union is persisted at reserve time so launch/recover verify against
+    # the original worktree and original PRs.
     def repair_binding(row):
         route = row.get("launch") or {}
         prior = held.get(row["key"], (None, None))[0] or {}
+        binding = released_map.get(row["key"]) or {}
         dispatch = prior.get("dispatch") or route.get("dispatch")
         worktree = prior.get("worktree") or route.get("worktree") or row.get("worktree")
-        prs = sorted(set(prior.get("prs", [])) | set(row.get("prs", [])))
+        prs = sorted(set(prior.get("prs", [])) | set(row.get("prs", []))
+                     | set(binding.get("prs", [])) | set(route.get("prs") or []))
         return dispatch, worktree, prs
+    def binding_prs(key):
+        binding = released_map.get(key) or {}
+        return sorted(set(binding.get("prs", [])))
     # A bound repair must carry its original worktree: without it the row can
     # never launch (launch/recover keys off the stored worktree), so stop in
-    #待对账 instead of persisting an unlaunchable reservation. The queue
+    # 待对账 instead of persisting an unlaunchable reservation. The queue
     # already flags the same gap via launch_errors; re-check here so reserve
-    # never writes a dead binding.
+    # never writes a dead binding. A standalone (released-key) repair must
+    # additionally recover its original PRs from the released binding.
     for row in snapshot["candidates"]:
         if isinstance(row, dict) and row.get("key") in repair_selected:
             dispatch, worktree, _prs = repair_binding(row)
             require(bool(worktree), f"预留复验失败 {row['key']}：缺原工位 worktree 绑定（待对账：原派工绑定不完整）")
             require(bool(dispatch), f"预留复验失败 {row['key']}：缺原 dispatch 绑定（待对账：原派工绑定不完整）")
+            if row["key"] not in held:
+                require(row["key"] in released_map and binding_prs(row["key"]),
+                        f"预留复验失败 {row['key']}：缺已释放原 PR 绑定（待对账：原派工绑定不完整）")
+                route_prs = (row.get("launch") or {}).get("prs")
+                if route_prs is not None:
+                    require(set(route_prs) <= set(binding_prs(row["key"])),
+                            f"预留复验失败 {row['key']}：route prs 不在已释放绑定 PR 内（待对账）")
+    # Apply winning conversions atomically in this same write transaction:
+    # the incumbent claim is replaced by its expanded form (held state and
+    # protections preserved) together with fresh reservations, so queue
+    # and reserve can never diverge on lane changes or stopped resumes.
+    for key in sorted(converted_keys):
+        prior, prior_state = held[key]
+        proposed = candidate(snapshot, key)
+        merged = enlarge(prior, proposed)
+        route = proposed.get("launch") or {}
+        dispatch, worktree, prs = repair_binding(proposed) if is_repair_row(proposed) else (
+            prior.get("dispatch"), prior.get("worktree"), sorted(set(prior.get("prs", [])) | set(route.get("prs") or [])))
+        if dispatch:
+            merged["dispatch"] = dispatch
+        if worktree:
+            merged["worktree"] = worktree
+        merged["prs"] = sorted(set(prior.get("prs", [])) | set(merged.get("prs", [])) | set(prs))
+        save(conn, merged, prior_state)
+        held[key] = (merged, prior_state)
     for row in snapshot["candidates"]:
         if isinstance(row, dict) and named(row.get("key")) and row["key"] in selected:
+            if row["key"] in applied_conversions:
+                continue
             if row["key"] in repair_selected:
                 dispatch, worktree, prs = repair_binding(row)
                 bound = {**row, "prs": prs, "dispatch": dispatch}
@@ -258,9 +326,10 @@ def reserve(conn, expected, request):
     # caps, so re-verify only guards against a batch member conflicting
     # with a settled/batch row persisted in this same transaction — cap
     # reasons that merely restate a pre-existing legacy over-capacity
-    # holder are not new violations. Caps are enforced below by counting
-    # only this batch's increment over settled holders (legacy over-capacity
-    # rows are retained, never retroactively evicted).
+    # holder are not new violations. `settled` excludes applied-conversion
+    # keys (their post-conversion rows are part of the batch), so a
+    # new->repair conversion correctly frees its station seat for the
+    # fresh candidate reserved beside it in this same transaction.
     final_rows = [row for row, _ in claims(conn).values()]
     by_key = {row["key"]: row for row in final_rows}
     batch_rows = [by_key[key] for key in selected if key in by_key]
@@ -306,6 +375,7 @@ def reserve(conn, expected, request):
                 require(len(held_numbers | batch_numbers) <= CONTRACT_MAX_NUMBERS,
                         f"预留复验失败 {candidate_row['key']}：contract 权威编号在飞 {len(held_numbers | batch_numbers)}/{CONTRACT_MAX_NUMBERS}，容不下 {sorted(batch_numbers - held_numbers)}")
     return remember(conn, request, role, verb, {**decision, "reserved": sorted(selected),
+                                                "converted": sorted(converted_keys),
                                                 "reserved_new": decision["selected"],
                                                 "reserved_repair": decision.get("repair_selected", [])})
 
@@ -367,21 +437,17 @@ def begin_launch(conn, key, expected, request):
     merged = expanded(row, proposed, snapshot, others)
     decision = next(item for item in queue(conn)["decisions"] if item["key"] == key)
     require(decision["status"] in ("reuse", "repair-selected"), "；".join(decision["reasons"]))
-    # One transaction, one count: expanded() already ran blockers() (both
-    # lanes, contract ceiling, resumed-repair lane counting) against others
-    # with this row as incumbent. Re-assert the repair lane explicitly for
-    # both reuse and repair-selected so a resumed stopped-writing seat can
-    # never slip past on the reuse path.
+    # One transaction, one count following current execution state:
+    # expanded() already ran blockers() against others with this row as
+    # incumbent. Re-assert the repair lane explicitly so a resumed
+    # currently-stopped seat (a NEW lane occupant) can never slip past,
+    # while an already-executing repair incumbent adds nothing.
     if is_repair_row(merged):
-        if is_repair_row(row):
-            # Incumbent already occupies a lane seat: re-launch on the same
-            # worktree adds nothing (in-flight retained, never double-count).
+        if is_repair_row(row) and currently_stopped(row) is None:
             _, repairs = capacity_holders(others + [row])
             require(len(repairs) <= REPAIR_CAPACITY,
                     "返修线已满（全队共用 3 条）；当前在途 " + str(len(repairs)) + " 条")
         else:
-            # Resuming a stopped-writing (new-work) seat as repair: one new
-            # lane occupant. Retain prior lane holders; refuse the fourth.
             _, repairs = capacity_holders(others)
             require(len(repairs) + 1 <= REPAIR_CAPACITY,
                     "返修线已满（全队共用 3 条）；须等空位（当前在途 " + str(len(repairs)) + " 条）")
@@ -397,6 +463,11 @@ def begin_launch(conn, key, expected, request):
             state in ("reserved", "observed", "confirmed") and kind == "repair" and
             row.get("dispatch") and route.get("dispatch") == row["dispatch"],
             "已有工位不得新建；续派仅发给原 dispatch；未知原工位先对账")
+    if kind in ("followup", "repair"):
+        route_prs = route.get("prs")
+        if route_prs is not None:
+            require(set(route_prs) <= set(merged.get("prs") or []),
+                    "待对账：续派 route prs 不在原 PR 集合内")
     if kind not in ("followup", "repair"):
         require(named(route.get("agent")), "缺指定 agent")
         if kind == "new":
@@ -406,6 +477,20 @@ def begin_launch(conn, key, expected, request):
             require(nonempty(worktree) and worktree.startswith(repo_id + "::/"), "已有工位必须属于已配置的 PIM 仓")
             require(not row.get("worktree") or row["worktree"] == worktree, "须复用原工位")
     ticket = uuid.uuid4().hex
+    # Stamp the resumed transition with this ticket BEFORE persisting, so
+    # settle(not-sent) can tie the not-sent receipt to exactly this
+    # attempt: only a not-yet-confirmed resume returns its lane seat.
+    if currently_stopped(row) is not None and is_repair_row(merged):
+        receipts = list(merged.get("receipts", []) or [])
+        for entry in reversed(receipts):
+            if isinstance(entry, dict) and entry.get("kind") == "repair-resumed":
+                entry["ticket"] = ticket
+                break
+        else:
+            receipts.append({"kind": "repair-resumed",
+                             "evidence": merged.get("return_evidence") or "repair resumed",
+                             "at": datetime.now(timezone.utc).isoformat(), "ticket": ticket})
+        merged["receipts"] = receipts
     conn.execute("INSERT INTO attempts VALUES(?,?, 'pending',?,NULL)", (ticket, key, state))
     save(conn, merged, "pending")
     info = remember(conn, request, role, verb, {"ticket": ticket, "key": key})
@@ -431,6 +516,26 @@ def settle(conn, ticket, status, receipt):
         row["worktree"] = receipt["workspace"]
         save(conn, row, "confirmed")
     elif status == "not-sent":
+        # Return the lane seat only when this attempt's resume never
+        # reached the host: the latest repair-resumed receipt must carry
+        # this ticket. A confirmed execution re-launch that reports
+        # not-sent must not free a previously confirmed seat.
+        receipts = list(row.get("receipts", []) or [])
+        resumed = None
+        for entry in reversed(receipts):
+            if isinstance(entry, dict) and entry.get("kind") == "repair-resumed" and receipt_ok(entry):
+                resumed = entry
+                break
+        if resumed is not None and resumed.get("ticket") == ticket:
+            not_sent_at = datetime.now(timezone.utc)
+            resumed_instant = instant(resumed["at"])
+            if not_sent_at <= resumed_instant:
+                from datetime import timedelta
+                not_sent_at = resumed_instant + timedelta(seconds=1)
+            receipts.append({"kind": "repair-not-sent",
+                             "evidence": f"host reported not sent (ticket {ticket})",
+                             "at": not_sent_at.isoformat(), "ticket": ticket})
+            row["receipts"] = receipts
         save(conn, row, record["origin"])
     conn.execute("UPDATE attempts SET state=?,receipt=? WHERE ticket=?", (status, encode(receipt), ticket))
     log(conn, row["owner"], status, {"ticket": ticket, **receipt})

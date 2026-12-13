@@ -13,7 +13,7 @@ from pathlib import Path
 
 import store
 import catalog
-from policy import HEX, MODULES, capacity_holders, change_errors, declaration, instant, is_repair_row, nonempty, plan, require, station_seats, stopped_writing, validate_snapshot
+from policy import HEX, MODULES, capacity_holders, change_errors, currently_stopped, declaration, instant, is_repair_row, nonempty, plan, require, station_seats, stopped_writing, validate_snapshot
 
 
 def read(path):
@@ -200,6 +200,7 @@ def verified_inputs(config, snapshot):
     catalog.bind(snapshot, config["approved_csv"])
     with store.transaction() as conn:
         previous = {key: row for key, (row, _) in store.claims(conn).items()}
+        released_map = store.releases(conn)
     actual = verify_target(config)
     seen = observe(config)
     claimed_prs, sessions, dispatches = set(), set(), set()
@@ -207,6 +208,12 @@ def verified_inputs(config, snapshot):
     for row in snapshot["occupied"]:
         errors = declaration(row, occupied=True)
         require(not errors, f"在飞项缺声明：{errors}")
+        # A row whose key was released earlier must not silently re-enter
+        # as occupied under a different original-PR identity: its prs
+        # must stay within the released binding set.
+        binding = released_map.get(row["key"])
+        if binding is not None and set(row.get("prs") or []) - set(binding.get("prs") or []):
+            require(False, f"{row['key']} 已释放原 PR 绑定的 prs 与当前在飞声明不一致；保留原绑定")
         for module, pin in row["reads"].items():
             state = snapshot["contracts"].get(module, {}).get(pin, {}).get("state")
             allowed = ("merged",) if row.get("kind") == "contract-sync" or not row["prs"] else ("merged", "legacy-occupied")
@@ -404,6 +411,8 @@ def release(args):
     if row.get("session") and not row.get("dispatch"):
         require(any(entry["session"] == row["session"] and entry["state"] == "done"
                     for entry in agents(config, row["worktree"])), "直接启动的旧会话没有明确结束回执")
+    proof["dispatch"] = row.get("dispatch")
+    proof["worktree"] = row.get("worktree")
     if row.get("dispatch"):
         data = show(config, row["dispatch"])
         ended = data["dispatch"].get("completedAt")
@@ -422,9 +431,30 @@ def release(args):
     with store.transaction(True) as conn:
         _, _, _, latest, latest_state, _ = store.incumbent(conn, args.key, args.revision)
         require((row, state) == (latest, latest_state), "核对期间状态已变，请重读")
+        # Persist the verified original-PR binding before deleting the
+        # claim, in the same write transaction. A later standalone repair
+        # candidate on this released key matches its route against this
+        # ledger (dispatch/worktree/prs); historical attempts stay intact.
+        binding = {
+            "key": latest["key"], "number": latest.get("number"),
+            "order": latest.get("order"), "owner": latest.get("owner"),
+            "repo": latest.get("repo"), "module": latest.get("module"),
+            "pr_group": latest.get("pr_group", latest.get("order")),
+            "also_numbers": list(latest.get("also_numbers", [])),
+            "dispatch": latest.get("dispatch"), "worktree": latest.get("worktree"),
+            "prs": list(latest.get("prs", [])), "pr_head": latest.get("pr_head"),
+            "writes": list(latest.get("writes", [])), "domains": list(latest.get("domains", [])),
+            "resources": list(latest.get("resources", [])), "changes": latest.get("changes", {}),
+            "reads": latest.get("reads", {}),
+            "released_at": snapshot["as_of"],
+            "pr_states": {ref: proof["prs"][ref].get("state") for ref in proof["prs"]},
+            "dispatch_ended": proof.get("dispatch_ended"),
+            "evidence": snapshot["evidence"],
+        }
+        store.save_release(conn, binding)
         conn.execute("DELETE FROM claims WHERE key=?", (args.key,))
         store.log(conn, role, "release", {"key": args.key, **proof})
-    return {"released": args.key, "proof": proof}
+    return {"released": args.key, "proof": proof, "binding": binding}
 
 
 def run(args):
@@ -470,8 +500,8 @@ def run(args):
                 "policy": {"station_target": 2, "station_max": 3, "repair_capacity": 3},
                 "stations": {name: {"active_new": count} for name, count in station_seats(_exec).items()},
                 "repairs_active": len(_repairs),
-                "awaiting_merge": [{"key": row["key"], "receipt": stopped_writing(row)}
-                                   for row in held_rows if stopped_writing(row) is not None],
+                "awaiting_merge": [{"key": row["key"], "receipt": currently_stopped(row)}
+                                   for row in held_rows if currently_stopped(row) is not None],
                 "claims": {key: {"state": state, "owner": row["owner"], "number": row["number"],
                                  "writes": row["writes"], "dispatch": row.get("dispatch"), "prs": row.get("prs", [])}
                            for key, (row, state) in store.claims(conn).items()},
