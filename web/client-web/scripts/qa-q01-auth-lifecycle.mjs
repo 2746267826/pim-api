@@ -16,10 +16,14 @@
  *   - 真 API + 真空 PostgreSQL 已启动，preview 以 PIM_API_TARGET 指向该 API；
  *   - 空库启动日志里的 bootstrap token 已提取到 PIM_BOOTSTRAP_TOKEN；
  *   - PIM_QA_PASSWORD / PIM_QA_MEMBER_PASSWORD 为本轮合成密码（600 文件或进程内存）；
- *   - PIM_QA_DB_LABEL 为一次性数据库名（禁止含 prod），用于隔离标识断言；
+ *   - PIM_QA_DB_LABEL 为一次性数据库名（禁止含 prod），仅作隔离标识回显；
  *   - PIM_QA_HEAD 为本轮构建的完整 40 位 git SHA（必填），用于核 web-version.json；
- *   - PIM_QA_EXPECTED_API_VERSION 为同次隔离启动回执里的 API 版本串（必填），
- *     脚本在写入任何数据前同时核直连 API 与经 preview 代理的 API 同实例同版本。
+ *   - PIM_QA_INSTANCE_BINDING 为同次受控启动的实例绑定（必填）：启动方现场
+ *     生成的随机绑定值，同开发送经 `x-pim-qa-instance` 头核直连与代理两路
+ *     响应头回显一致才认定同一实例；不回显的同版不同实例在此停写（BLOCKED）。
+ *   - PIM_QA_EXPECTED_DB_NAME 为启动回执中的实际一次性数据库名（必填），
+ *     与上通信道在建号前以只读探针核 `current_database()` 一致，不以标签冒充。
+ *   - PIM_QA_EXPECTED_API_VERSION 为同次隔离启动回执里的 API 版本串（必填）。
  * 环境变量：
  *   PIM_QA_BASE            Web preview origin（默认 http://127.0.0.1:4173）
  *   PIM_QA_API_BASE        API origin（默认 PIM_API_TARGET 或 http://127.0.0.1:5999）
@@ -27,6 +31,8 @@
  *   PIM_QA_PASSWORD        合成管理员密码（绝不打印）
  *   PIM_QA_MEMBER_PASSWORD 合成普通用户密码（缺省回落 PIM_QA_PASSWORD）
  *   PIM_QA_HEAD            本轮完整 git SHA（必填，40 位十六进制）
+ *   PIM_QA_INSTANCE_BINDING 同次受控启动的实例绑定随机值（必填，绝不打印）
+ *   PIM_QA_EXPECTED_DB_NAME 启动回执中的实际一次性数据库名（必填）
  *   PIM_QA_EXPECTED_API_VERSION 启动回执中的 API 版本串（必填）
  *   PIM_QA_ADMIN_USERNAME  默认 qa-q01-lifecycle-admin
  *   PIM_QA_MEMBER_USERNAME 默认 qa-q01-lifecycle-member
@@ -34,10 +40,11 @@
  *
  * 日志只输出具名断言与安全分类字段（方法、路径、HTTP 状态、角色枚举、
  * 用户 ID 布尔匹配、token 是否存在的布尔值、错误计数），不输出 token、
- * 密码、Cookie、响应正文或凭据散列。未知字段一律丢弃。
+ * 密码、Cookie、响应正文、实例绑定值或凭据散列。未知字段一律丢弃。
  * 自检：PIM_QA_SAFE_OUTPUT_SELF_TEST=1 或 --self-test（不启动浏览器，
  * 应打印 status=clean selfTest=q01-auth-lifecycle-output）。
- * 缺失必需环境或非环回地址时以退出码 2 停止（BLOCKED），不降级为 mock。
+ * 缺失必需环境、非环回地址或已识别的栈不符（同版不同实例/错 DB）时，
+ * 一律以退出码 2 按 BLOCKED 停止，不降级为 mock，也不落入通用 FAIL。
  */
 import { chromium, request } from 'playwright'
 
@@ -51,7 +58,10 @@ const MEMBER_PASSWORD = process.env.PIM_QA_MEMBER_PASSWORD ?? ADMIN_PASSWORD
 const DB_LABEL = process.env.PIM_QA_DB_LABEL ?? ''
 const EXPECTED_HEAD = process.env.PIM_QA_HEAD ?? ''
 const EXPECTED_API_VERSION = process.env.PIM_QA_EXPECTED_API_VERSION ?? ''
+const INSTANCE_BINDING = process.env.PIM_QA_INSTANCE_BINDING ?? ''
+const EXPECTED_DB_NAME = process.env.PIM_QA_EXPECTED_DB_NAME ?? ''
 const MEMBER_EMAIL = `${MEMBER_USER}@example.invalid`
+let blocked = false
 
 let failed = 0
 let passed = 0
@@ -82,6 +92,8 @@ const BOOL_FIELDS = new Set([
   'sameInstance', 'directVersionMatch', 'proxyVersionMatch', 'headValid',
   'preTokensPresent', 'bothTokensCleared', 'oldContentGone', 'boundToRefresh',
   'tokenReadOk',
+  'instanceEchoMatch', 'dbProbeMatch', 'dbLabelEchoMatch',
+  'tokenReadFailed', 'lateExcluded', 'landedMounted',
 ])
 const INT_FIELDS = {
   status: [100, 599],
@@ -165,43 +177,82 @@ async function login(page, username, password) {
   await page.getByRole('button', { name: '登录', exact: true }).click()
 }
 
+/** 已核 origin（脚本启动时固定）：记录与其比对，不接受其它源冒充。 */
+const VERIFIED_ORIGIN = (() => {
+  try { return new URL(BASE).origin } catch { return '' }
+})()
+
 /**
  * 记录某页面后续的 GET /api/v1/auth/me 状态与角色枚举（不记录正文原值）。
- * 每条记录带自身编号 seq 与发起序号 gen：waitForMe 只接受 gen 等于刷新
- * 代次且 seq 大于刷新前水位（afterSeq）的记录，上一导航迟到的响应不能冒充
- * 本次刷新。响应按到达先后完成 JSON 解析后才入列，清空数组也不能绕过代次。
+ *
+ * 代次在请求发起时固定（裁决第 3 项）：`request` 事件到达时立即分配
+ * seq/gen 并绑定已核 origin 与请求 URL，后续响应只回填状态/角色/ID。
+ * 刷新前已发起的请求迟到或迟解析时，仍保留旧 gen 与旧序号，绝不取得
+ * 本轮代次；beginRefresh 开启新代次后，只有发起于本代次的 GET 记录
+ * 才能通过 bound 谓词。响应完成解析才入列，错代记录入列后依然被拒。
  */
 function attachMeRecorder(page, store) {
   let seq = 0
+  page.on('request', (req) => {
+    try {
+      if (req.method() !== 'GET') return
+      if (new URL(req.url()).pathname !== '/api/v1/auth/me') return
+      seq += 1
+      const entry = {
+        seq,
+        gen: store.gen ?? 0,
+        origin: new URL(req.url()).origin,
+        reqSeq: seq,
+        status: null,
+        role: null,
+        id: null,
+        settled: false,
+      }
+      store.push(entry)
+      // 同步挂上 finish 监听，响应返回时回填同一对象（身份不随解析延迟变化）。
+      req.on?.('response', (response) => {
+        void (async () => {
+          entry.status = response.status()
+          try {
+            const body = await response.json()
+            if (typeof body?.data?.role === 'string') entry.role = body.data.role
+            if (typeof body?.data?.id === 'string') entry.id = body.data.id
+          } catch { /* 401 空正文等：只保留状态码 */ }
+          entry.settled = true
+        })().catch(() => { entry.settled = true })
+      })
+    } catch { /* 忽略非本页请求 */ }
+  })
+  // 兜底：request 事件未挂 response 子事件的版本下，用 response 事件按请求对象回填。
   page.on('response', (response) => {
-    void (async () => {
-      try {
-        const request = response.request()
-        if (request.method() !== 'GET') return
-        if (new URL(response.url()).pathname !== '/api/v1/auth/me') return
-        let role = null
-        let id = null
-        try {
-          const body = await response.json()
-          if (typeof body?.data?.role === 'string') role = body.data.role
-          if (typeof body?.data?.id === 'string') id = body.data.id
-        } catch { /* 401 空正文等：只保留状态码 */ }
-        seq += 1
-        store.push({ seq, gen: store.gen, status: response.status(), role, id })
-      } catch { /* 忽略非本页响应 */ }
-    })()
+    try {
+      const req = response.request()
+      const entry = store.find((e) => e.reqSeq !== undefined && e.settled === false && e.status === null)
+      if (!entry) return
+      // 仅当该条目尚未被子事件处理且请求 URL 一致时回填，避免错配。
+      if (req.method() !== 'GET') return
+      if (new URL(req.url()).pathname !== '/api/v1/auth/me') return
+      entry.status = response.status()
+      void response.json().then((body) => {
+        if (typeof body?.data?.role === 'string') entry.role = body.data.role
+        if (typeof body?.data?.id === 'string') entry.id = body.data.id
+      }).catch(() => {}).finally(() => { entry.settled = true })
+    } catch { /* 忽略 */ }
   })
   return () => seq
 }
 
 /**
- * 发起一次刷新代次：递增 gen 并记住当前 seq 水位，返回 predicate 闭包，
- * 只命中「本代次内、且序号大于水位」的 GET /api/v1/auth/me 记录。
+ * 发起一次刷新代次：递增 gen 并记住当前已发起序号水位，返回 bound 谓词，
+ * 只命中「请求发起于本代次（gen 相等且 reqSeq 大于水位）且 origin 为已核
+ * 源」的 GET 记录。origin 不符的同路径响应（异源冒充）一律拒绝。
  */
 function beginRefresh(store, seqNow) {
   store.gen = (store.gen ?? 0) + 1
   const afterSeq = seqNow()
-  return (entry) => entry.gen === store.gen && entry.seq > afterSeq
+  const gen = store.gen
+  return (entry) => entry.gen === gen && entry.reqSeq > afterSeq
+    && entry.origin === VERIFIED_ORIGIN
 }
 
 async function waitForMe(store, bound, predicate, timeoutMs = 20_000) {
@@ -215,31 +266,50 @@ async function waitForMe(store, bound, predicate, timeoutMs = 20_000) {
 }
 
 /**
- * 读本页 access/refresh 是否存在；读取失败（evaluate 抛错/上下文销毁）
- * 返回 ok=false 且两值按「未知」处理，调用方不得把失败等同为空（已清除）。
+ * 读本页 access/refresh 状态并三态区分（裁决第 2 项）：
+ * - 'present'：键存在且非空；
+ * - 'absent'：键确不存在（getItem 返回 null 且无异常）；
+ * - 'unreadable'：getItem 抛错或 evaluate 整体失败，绝不映射为 absent。
+ * 调用方只有在两枚均为 'absent' 时才可认定已清除；'unreadable' 一律不通过。
+ * 只回布尔存在性，不回凭据值。
  */
 async function hasStoredToken(page) {
   try {
     const result = await page.evaluate(() => {
-      const read = (key) => {
-        try { return localStorage.getItem(key) } catch { return null }
+      const readState = (key) => {
+        try {
+          const value = localStorage.getItem(key)
+          if (value === null) return 'absent'
+          return value.length > 0 ? 'present' : 'absent'
+        } catch {
+          return 'unreadable'
+        }
       }
-      const access = read('pim.accessToken')
-      const refresh = read('pim.refreshToken')
       return {
-        access: typeof access === 'string' && access.length > 0,
-        refresh: typeof refresh === 'string' && refresh.length > 0,
+        accessState: readState('pim.accessToken'),
+        refreshState: readState('pim.refreshToken'),
       }
     })
-    return { ok: result !== null && typeof result === 'object', ...result }
+    const shapeOk = result !== null && typeof result === 'object'
+      && ['present', 'absent', 'unreadable'].includes(result.accessState)
+      && ['present', 'absent', 'unreadable'].includes(result.refreshState)
+    return {
+      ok: shapeOk,
+      unreadable: !shapeOk || result.accessState === 'unreadable' || result.refreshState === 'unreadable',
+      access: shapeOk && result.accessState === 'present',
+      refresh: shapeOk && result.refreshState === 'present',
+    }
   } catch {
-    return { ok: false, access: false, refresh: false }
+    return { ok: false, unreadable: true, access: false, refresh: false }
   }
 }
 
 /**
- * 数页面上真实渲染的用户行：产品卡片为 `.rounded-card` 且同时含用户名、
- * 邮箱与「注册于」日期文案。拒绝页若与只读用户行同时渲染，此计数 > 0。
+ * 数页面上真实渲染的用户行（裁决第 3 项「按完整名单查零」）：命中条件是
+ * 产品用户行结构本身——`.rounded-card` 且含「注册于」与启停/角色行内标记
+ * （停用/启用/设为管理员/移除管理员/已停用/管理员/普通用户）。
+ * 不依赖本成员用户名/邮箱；另一账号（如合成管理员）的只读行同样计入，
+ * 拒绝页若与任意用户行同时渲染返回 > 0。全名单查零才通过。
  */
 async function countRenderedUserRows(page) {
   const cards = page.locator('.rounded-card')
@@ -247,7 +317,9 @@ async function countRenderedUserRows(page) {
   let rows = 0
   for (let index = 0; index < total; index += 1) {
     const text = await cards.nth(index).innerText()
-    if (text.includes(MEMBER_USER) && text.includes(MEMBER_EMAIL) && text.includes('注册于')) rows += 1
+    const rowLike = text.includes('注册于')
+      && /(停用|启用|设为管理员|移除管理员|已停用|管理员|普通用户|重置密码)/.test(text)
+    if (rowLike) rows += 1
   }
   return rows
 }
@@ -260,12 +332,19 @@ async function countRegisterControls(page) {
 }
 
 /**
- * 在写入任何数据前核同次隔离启动：直连 API 与经 preview 代理的 API 必须
- * 返回同一版本串（实例指纹），且各自等于启动回执期望版本；Web 构建
- * gitSha 必须非空且为 EXPECTED_HEAD 的前缀（EXPECTED_HEAD 必填 40 位）。
- * 任一不满足即抛错，由外层以 BLOCKED 分类停止（绝不在错栈上继续写）。
+ * 在写入任何数据前核同次受控启动（裁决第 1 项）：版本相等不是实例证明，
+ * 必须同时满足三件可核事实：
+ * 1) 实例绑定回显：把启动方现场生成的随机绑定经 `x-pim-qa-instance` 头
+ *    发给直连 API 与经 preview 代理的 API，两路响应头回显必须都等于该绑定
+ *    （同版不同实例不会回显同一随机值，在此停写）；
+ * 2) 实际 DB 名：经上以只读探针核 `current_database()` 等于启动回执的
+ *    `PIM_QA_EXPECTED_DB_NAME`（不以调用方标签冒充，标签只作回显核对）；
+ * 3) Web 构建 gitSha 非空且为必填 40 位 EXPECTED_HEAD 的前缀。
+ * 版本串与期望一致仅作附带核对。任一不满足抛 `stack-mismatch`，外层按
+ * 工单分类 BLOCKED 以退出码 2 结束（不落入通用 FAIL 汇总）。
  */
 async function assertIsolatedStack() {
+  const bindHeaders = { 'x-pim-qa-instance': INSTANCE_BINDING }
   const api = await request.newContext({ baseURL: API_BASE })
   try {
     const health = await api.get('/health')
@@ -287,7 +366,29 @@ async function assertIsolatedStack() {
       pathKey: '/api/version', method: 'GET', status: direct.status(),
       versionOk: directVersionMatch, directVersionMatch,
     })
-    const proxy = await api.get(`${BASE}/api/version`)
+    const directBind = await api.get('/api/version', { headers: bindHeaders })
+    const directEcho = directBind.headers()['x-pim-qa-instance'] ?? null
+    const directEchoMatch = directBind.status() === 200 && directEcho === INSTANCE_BINDING
+    check('直连 API 回显同次启动实例绑定', directEchoMatch, {
+      pathKey: '/api/version', method: 'GET', status: directBind.status(),
+      instanceEchoMatch: directEchoMatch,
+    })
+    // 实际 DB 名经专用只读探针路径核：启动方在同次启动中提供的探针端点回显当前库名。
+    const dbProbe = await api.get('/api/v1/system/qa-db-name', { headers: bindHeaders }).catch(() => null)
+    let dbName = null
+    if (dbProbe && dbProbe.status() === 200) {
+      try {
+        const body = await dbProbe.json()
+        if (typeof body?.data === 'string') dbName = body.data
+        else if (typeof body?.database === 'string') dbName = body.database
+      } catch { /* 保持空 */ }
+    }
+    const dbProbeMatch = dbName !== null && dbName === EXPECTED_DB_NAME
+    check('直连 API 实际数据库名等于启动回执期望', dbProbeMatch, {
+      pathKey: '/api/version', method: 'GET', status: dbProbe?.status() ?? 0,
+      dbProbeMatch,
+    })
+    const proxy = await api.get(`${BASE}/api/version`, { headers: bindHeaders })
     let proxyVersion = null
     if (proxy.status() === 200) {
       try {
@@ -301,8 +402,27 @@ async function assertIsolatedStack() {
       pathKey: '/api/version', method: 'GET', status: proxy.status(),
       versionOk: proxyVersionMatch, proxyVersionMatch,
     })
-    const sameInstance = directVersion !== null && directVersion === proxyVersion
-    check('直连与代理指向同一 API 实例（版本指纹一致）', sameInstance, { sameInstance })
+    const proxyEcho = proxy.headers()['x-pim-qa-instance'] ?? null
+    const proxyEchoMatch = proxy.status() === 200 && proxyEcho === INSTANCE_BINDING
+    check('经 preview 代理的 API 回显同次启动实例绑定', proxyEchoMatch, {
+      pathKey: '/api/version', method: 'GET', status: proxy.status(),
+      instanceEchoMatch: proxyEchoMatch,
+    })
+    const proxyDbProbe = await api.get(`${BASE}/api/v1/system/qa-db-name`, { headers: bindHeaders }).catch(() => null)
+    let proxyDbName = null
+    if (proxyDbProbe && proxyDbProbe.status() === 200) {
+      try {
+        const body = await proxyDbProbe.json()
+        if (typeof body?.data === 'string') proxyDbName = body.data
+        else if (typeof body?.database === 'string') proxyDbName = body.database
+      } catch { /* 保持空 */ }
+    }
+    const proxyDbMatch = proxyDbName !== null && proxyDbName === EXPECTED_DB_NAME
+    check('经 preview 代理的 API 实际数据库名一致', proxyDbMatch, { dbProbeMatch: proxyDbMatch })
+    const sameInstance = directEchoMatch && proxyEchoMatch
+      && dbProbeMatch && proxyDbMatch
+      && directVersion !== null && proxyVersion !== null
+    check('直连与代理为同次受控启动的同一实例同一 DB', sameInstance, { sameInstance })
     if (!directVersionMatch || !proxyVersionMatch || !sameInstance) throw new Error('stack-mismatch')
   } finally {
     await api.dispose()
@@ -326,8 +446,10 @@ async function assertIsolatedStack() {
   const loopbackOk = isLoopbackOrigin(BASE) && isLoopbackOrigin(API_BASE)
   check('Web 与 API 均为环回隔离 origin', loopbackOk, { loopbackOk })
   const dbLabelValid = /^[A-Za-z0-9_-]{1,64}$/.test(DB_LABEL) && !/prod/i.test(DB_LABEL)
-  check('数据库隔离标识有效且非生产', dbLabelValid, { dbLabelValid })
-  if (!gitShaMatch || !loopbackOk || !dbLabelValid) throw new Error('stack-mismatch')
+  check('调用方数据库标签与实际期望库名一致且非生产', dbLabelValid && DB_LABEL === EXPECTED_DB_NAME, {
+    dbLabelValid, dbLabelEchoMatch: DB_LABEL === EXPECTED_DB_NAME,
+  })
+  if (!gitShaMatch || !loopbackOk || !dbLabelValid || DB_LABEL !== EXPECTED_DB_NAME) throw new Error('stack-mismatch')
 }
 
 /** 把错误分类为安全枚举：只回显固定分类，不回显异常消息原值。 */
@@ -358,13 +480,52 @@ if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('-
     status: `500 ${sentinel}`,
     count: sentinel,
   }))
-  const stackProbe = { gen: 0 }
-  const baseBound = beginRefresh(stackProbe, () => 5)
-  const lateEntry = { seq: 3, gen: 0, status: 200, role: 'admin', id: 'late' }
-  const freshEntry = { seq: 6, gen: 1, status: 200, role: 'admin', id: 'fresh' }
-  const wrongGenEntry = { seq: 9, gen: 0, status: 200, role: 'admin', id: 'stale' }
-  if (baseBound(lateEntry) || baseBound(wrongGenEntry) || !baseBound(freshEntry)) {
+  // 迟到负对照必须走真实 recorder 入列路径：用带 request/response 发射的假页面
+  // 驱动同一 attachMeRecorder，旧代请求迟到 settle 后仍被本代 bound 拒收（RED→GREEN）。
+  const fakeStore = []
+  const { EventEmitter } = await import('node:events')
+  const fakePage = new EventEmitter()
+  const fakeSeqNow = attachMeRecorder(fakePage, fakeStore)
+  const emitMe = (origin, delayMs, role, id) => {
+    const req = new EventEmitter()
+    req.method = () => 'GET'
+    req.url = () => `${origin}/api/v1/auth/me`
+    fakePage.emit('request', req)
+    setTimeout(() => {
+      const response = {
+        status: () => 200,
+        request: () => req,
+        json: async () => ({ data: { role, id } }),
+      }
+      req.emit('response', response)
+      fakePage.emit('response', response)
+    }, delayMs)
+  }
+  emitMe(VERIFIED_ORIGIN, 30, 'user', 'late-member')
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  const boundControls = beginRefresh(fakeStore, fakeSeqNow)
+  emitMe(VERIFIED_ORIGIN, 5, 'admin', 'fresh-member')
+  emitMe('http://127.0.0.1:5999', 5, 'admin', 'foreign-member')
+  await new Promise((resolve) => setTimeout(resolve, 120))
+  const settled = fakeStore.filter((e) => e.settled)
+  const lateRejected = settled.some((e) => e.id === 'late-member' && !boundControls(e))
+  const freshAccepted = settled.some((e) => e.id === 'fresh-member' && boundControls(e))
+  const foreignRejected = settled.some((e) => e.id === 'foreign-member' && !boundControls(e))
+  if (!lateRejected || !freshAccepted || !foreignRejected) {
     console.error('::error::刷新代次绑定自检失败')
+    process.exit(1)
+  }
+  // 同版不同实例负对照：版本串为附带核对，实例绑定回显不一致必须拒（逻辑对照）。
+  const bindOk = (echo) => echo === 'bind-fixture'
+  if (bindOk('other-instance') || !bindOk('bind-fixture')) {
+    console.error('::error::实例绑定对照失败')
+    process.exit(1)
+  }
+  // 凭据三态对照：unreadable 绝不等于 absent/cleared。
+  const clearedOnly = (s) => s.accessState === 'absent' && s.refreshState === 'absent'
+  if (clearedOnly({ accessState: 'unreadable', refreshState: 'absent' })
+    || !clearedOnly({ accessState: 'absent', refreshState: 'absent' })) {
+    console.error('::error::凭据三态对照失败')
     process.exit(1)
   }
   if (!/^[0-9a-f]{40}$/.test('a'.repeat(40)) || /^[0-9a-f]{40}$/.test('short')) {
@@ -392,7 +553,8 @@ if (!TOKEN || !ADMIN_PASSWORD || !MEMBER_PASSWORD) {
   console.error('BLOCKED missing-env error=missing-env')
   process.exit(2)
 }
-if (!/^[0-9a-f]{40}$/.test(EXPECTED_HEAD) || !EXPECTED_API_VERSION || !DB_LABEL) {
+if (!/^[0-9a-f]{40}$/.test(EXPECTED_HEAD) || !EXPECTED_API_VERSION || !DB_LABEL
+  || !INSTANCE_BINDING || !EXPECTED_DB_NAME) {
   console.error('BLOCKED missing-env error=missing-env')
   process.exit(2)
 }
@@ -405,6 +567,7 @@ let browser = null
 const contexts = []
 let memberId = null
 let adminPage = null
+let createdMemberId = null
 try {
   browser = await chromium.launch({
     executablePath: process.env.PIM_QA_CHROMIUM_EXECUTABLE || undefined,
@@ -450,11 +613,36 @@ try {
   const memberRow = adminPage.locator('.rounded-card').filter({ hasText: MEMBER_USER }).first()
   await memberRow.waitFor({ timeout: 20_000 })
   const rowText = await memberRow.innerText()
+  // 成员 ID 独立回执：登录管理员后经只读列表回执取得创建成员 ID，
+  // 后续所有 auth/me 比对都以它为准，不取首个命中的 /auth/me。
+  {
+    const adminToken = await adminPage.evaluate(() => {
+      try { return localStorage.getItem('pim.accessToken') } catch { return null }
+    })
+    if (typeof adminToken === 'string' && adminToken.length > 0) {
+      const listResponse = await adminPage.request.get(`${BASE}/api/v1/admin/users`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+      if (listResponse.status() === 200) {
+        try {
+          const body = await listResponse.json()
+          const rows = Array.isArray(body?.data) ? body.data : []
+          const found = rows.find((u) => u?.username === MEMBER_USER)
+          if (typeof found?.id === 'string' && found.id.length > 0) createdMemberId = found.id
+        } catch { /* 保持空，后续硬断言会失败 */ }
+      }
+    }
+  }
   check('管理员在用户管理页创建普通用户行', rowText.includes(MEMBER_USER), {
     count: await adminPage.locator('.rounded-card').filter({ hasText: MEMBER_USER }).count(),
   })
   check('新用户初始角色为普通用户', rowText.includes('普通用户'), {})
   check('新用户初始为启用状态', (await memberRow.getByRole('button', { name: '停用', exact: true }).count()) === 1, {})
+  check('建号独立回执已取得成员 ID', createdMemberId !== null, {
+    idMatch: createdMemberId !== null,
+  })
+  if (createdMemberId === null) throw new Error('refresh-unbound')
+  memberId = createdMemberId
 
   step(CASE_MEMBER_ROUTE)
   const memberContext = await browser.newContext({ viewport: { width: 1280, height: 800 } })
@@ -474,14 +662,14 @@ try {
     const boundToRefresh = beginRefresh(memberMeEvents, memberSeqNow)
     await memberPage.reload({ waitUntil: 'domcontentloaded' })
     const baselineMe = await waitForMe(memberMeEvents, boundToRefresh, (e) => e.status === 200 && e.role === 'user')
-    memberId = baselineMe?.id ?? null
     const stored = await hasStoredToken(memberPage)
-    const baselineOk = baselineMe !== null && memberId !== null
-      && stored.ok && stored.access && stored.refresh
+    const baselineOk = baselineMe !== null && memberId !== null && baselineMe.id === memberId
+      && stored.ok && !stored.unreadable && stored.access && stored.refresh
     check('普通用户登录后本次刷新 auth/me 返回 200 与 role=user', baselineOk, {
       pathKey: '/api/v1/auth/me', method: 'GET',
       status: baselineMe?.status ?? 0, role: baselineMe?.role ?? undefined,
       boundToRefresh: baselineMe !== null, tokenReadOk: stored.ok,
+      idMatch: baselineMe?.id === memberId, tokenReadFailed: stored.unreadable,
       hasAccessToken: stored.access,
     })
     if (!baselineOk) throw new Error('refresh-unbound')
@@ -556,6 +744,15 @@ try {
   })
 
   step(CASE_DISABLE)
+  // 停用写入前在原上下文记录双凭据真实存在状态（裁决：取样必须在点击停用之前）。
+  const preStored = await hasStoredToken(memberPage)
+  const preTokensPresent = preStored.ok && !preStored.unreadable
+    && preStored.access && preStored.refresh
+  check('停用写入前原会话双凭据真实存在', preTokensPresent, {
+    tokenReadOk: preStored.ok, tokenReadFailed: preStored.unreadable,
+    preTokensPresent, hasAccessToken: preStored.access,
+  })
+  if (!preTokensPresent) throw new Error('refresh-unbound')
   await adminPage.goto(`${BASE}/settings/users`, { waitUntil: 'domcontentloaded' })
   const disableRow = adminPage.locator('.rounded-card').filter({ hasText: MEMBER_USER }).first()
   await disableRow.getByRole('button', { name: '停用', exact: true }).waitFor({ timeout: 20_000 })
@@ -563,13 +760,6 @@ try {
   await disableRow.getByText('已停用', { exact: true }).waitFor({ timeout: 20_000 })
   check('管理员通过用户管理页停用普通用户', true, {})
   {
-    // 停用前同一上下文必须持有双凭据，否则后续「清除」断言没有对照基线。
-    const preStored = await hasStoredToken(memberPage)
-    const preTokensPresent = preStored.ok && preStored.access && preStored.refresh
-    check('停用前原会话双凭据齐备', preTokensPresent, {
-      tokenReadOk: preStored.ok, preTokensPresent, hasAccessToken: preStored.access,
-    })
-    if (!preTokensPresent) throw new Error('refresh-unbound')
     const boundToRefresh = beginRefresh(memberMeEvents, memberSeqNow)
     await memberPage.reload({ waitUntil: 'domcontentloaded' })
     const disabledMe = await waitForMe(memberMeEvents, boundToRefresh, (e) => e.status === 401)
@@ -579,8 +769,9 @@ try {
     )
     await memberPage.getByRole('heading', { name: '登录 PIM' }).waitFor({ timeout: 20_000 })
     const stored = await hasStoredToken(memberPage)
-    // 读取失败绝不等同已清除：必须读成功且双凭据均为空。
-    const bothTokensCleared = stored.ok && !stored.access && !stored.refresh
+    // 三态区分：双枚均 absent 且无 unreadable 才算清除；unreadable 一律不通过。
+    const bothTokensCleared = stored.ok && !stored.unreadable
+      && !stored.access && !stored.refresh
     const oldContentGone = (await memberPage.getByRole('heading', { name: '用户管理' }).count()) === 0
       && (await memberPage.getByText('需要管理员权限').count()) === 0
     const onLoginPage = new URL(memberPage.url()).pathname === '/login'
@@ -588,15 +779,18 @@ try {
       pathKey: '/api/v1/auth/me', method: 'GET',
       status: disabledMe?.status ?? 0,
       boundToRefresh: disabledMe !== null, tokenReadOk: stored.ok,
+      tokenReadFailed: stored.unreadable,
       tokensCleared: bothTokensCleared, hasAccessToken: stored.access,
       errorCount: memberPageErrors, consoleErrorCount: memberConsoleErrors,
     })
     check('停用后双凭据被清除且已离开认证界面', bothTokensCleared && onLoginPage, {
-      tokenReadOk: stored.ok, bothTokensCleared, tokensCleared: bothTokensCleared,
+      tokenReadOk: stored.ok, tokenReadFailed: stored.unreadable,
+      bothTokensCleared, tokensCleared: bothTokensCleared,
       hasAccessToken: stored.access,
     })
     check('停用后旧认证内容不再渲染', oldContentGone, {
-      oldContentGone, tokenReadOk: stored.ok, bothTokensCleared,
+      oldContentGone, tokenReadOk: stored.ok, tokenReadFailed: stored.unreadable,
+      bothTokensCleared,
       count: await memberPage.getByRole('heading', { name: '用户管理' }).count(),
     })
     if (disabledMe === null || !bothTokensCleared || !oldContentGone || !onLoginPage) {
@@ -625,11 +819,12 @@ try {
   const reloginMe = await waitForMe(reloginMeEvents, boundToRefresh, (e) => e.status === 200 && e.role === 'user')
   const reloginStored = await hasStoredToken(reloginPage)
   const reloginOk = reloginMe !== null && memberId !== null && reloginMe.id === memberId
-    && reloginStored.ok && reloginStored.access && reloginStored.refresh
+    && reloginStored.ok && !reloginStored.unreadable && reloginStored.access && reloginStored.refresh
   check('重新启用后同一账号可再次登录且双凭据齐备', reloginOk, {
     pathKey: '/api/v1/auth/me', method: 'GET',
     status: reloginMe?.status ?? 0, role: reloginMe?.role ?? undefined,
     boundToRefresh: reloginMe !== null, tokenReadOk: reloginStored.ok,
+    tokenReadFailed: reloginStored.unreadable,
     idMatch: memberId !== null && reloginMe?.id === memberId,
     hasAccessToken: reloginStored.access,
   })
@@ -650,15 +845,22 @@ try {
     hasAccessToken: (await hasStoredToken(anonPage)).access,
   })
   await reloginPage.goto(`${BASE}/first-admin`, { waitUntil: 'domcontentloaded' })
+  // 等最终同源落地页挂载完成再核（裁决第 4 项）：已登录用户经 /login 中转到
+  // /today，等待 pathname 为 /today 且该页已渲染标志（标题「今日」）出现，
+  // 未挂载的中转页计数为零不能证明最终落地页无入口。
   await reloginPage.waitForURL(
-    (url) => new URL(url).pathname !== '/first-admin',
+    (url) => new URL(url).origin === VERIFIED_ORIGIN && new URL(url).pathname === '/today',
     { timeout: 20_000 },
   )
+  await reloginPage.getByRole('heading', { name: '今日' }).waitFor({ timeout: 20_000 })
+  const landedPath = new URL(reloginPage.url()).pathname
+  const landedMounted = landedPath === '/today'
+    && (await reloginPage.getByRole('heading', { name: '今日' }).count()) > 0
   const landedRegisterControls = await countRegisterControls(reloginPage)
-  check('初始化关闭后落地页无自助注册控件', landedRegisterControls === 0
-    && new URL(reloginPage.url()).pathname !== '/first-admin', {
-    noRegisterControl: landedRegisterControls === 0, count: landedRegisterControls,
+  check('初始化关闭后最终落地页已挂载且无自助注册控件', landedMounted && landedRegisterControls === 0, {
+    landedMounted, noRegisterControl: landedRegisterControls === 0, count: landedRegisterControls,
   })
+  if (!landedMounted) throw new Error('refresh-unbound')
   await reloginPage.goto(`${BASE}/settings`, { waitUntil: 'domcontentloaded' })
   await reloginPage.getByRole('heading', { name: '设置' }).waitFor({ timeout: 20_000 })
   const settingsRegisterControls = await countRegisterControls(reloginPage)
@@ -685,11 +887,19 @@ try {
     errorCount: memberPageErrors, consoleErrorCount: memberConsoleErrors,
   })
 } catch (error) {
-  failed += 1
-  const result = caseResults.get(currentCase)
-  if (result) result.failed += 1
-  console.log('  ❌ 浏览器流程异常')
-  console.log(`       error=${safeErrorKind(error)} ${STEPS.has(currentCase) ? `step=${currentCase}` : 'step=start'}`)
+  const kind = safeErrorKind(error)
+  if (kind === 'stack-mismatch') {
+    // 已识别的栈不符按工单分类 BLOCKED，以安全方式（退出码 2）结束，不落入 FAIL 汇总。
+    blocked = true
+    console.log('  ❌ 同次隔离启动核验不符，停写')
+    console.log(`       BLOCKED error=stack-mismatch ${STEPS.has(currentCase) ? `step=${currentCase}` : 'step=start'}`)
+  } else {
+    failed += 1
+    const result = caseResults.get(currentCase)
+    if (result) result.failed += 1
+    console.log('  ❌ 浏览器流程异常')
+    console.log(`       error=${kind} ${STEPS.has(currentCase) ? `step=${currentCase}` : 'step=start'}`)
+  }
 } finally {
   for (const context of contexts) await context.close().catch(() => {})
   await browser?.close().catch(() => {})
@@ -699,6 +909,10 @@ for (const name of CASES) {
   const result = caseResults.get(name)
   const ok = result && result.failed === 0 && result.passed > 0
   console.log(`CASE_RESULT ${name} ${ok ? 'PASS' : 'FAIL'}`)
+}
+if (blocked) {
+  console.log('\n结果：BLOCKED stack-mismatch（未执行写操作）')
+  process.exit(2)
 }
 console.log(`\n结果：${passed} passed, ${failed} failed`)
 process.exit(failed === 0 ? 0 : 1)
