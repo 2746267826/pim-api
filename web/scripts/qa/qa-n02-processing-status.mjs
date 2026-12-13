@@ -1554,6 +1554,12 @@ function fakeBinaryResponse(url, body, { status = 200, headers = {} } = {}) {
     ok: status >= 200 && status < 300,
     url,
     headers: new Map(Object.entries({ 'content-type': 'application/json', ...headers })),
+    async text() {
+      return JSON.stringify(body)
+    },
+    async json() {
+      return body
+    },
     async arrayBuffer() {
       return Buffer.from(JSON.stringify(body))
     },
@@ -1928,6 +1934,10 @@ async function runSyntheticPreflightSelfTest() {
   const directVersionRoute = {
     match: (url, method) => method === 'GET' && url === 'http://127.0.0.1:6101/api/version',
     respond: (url) => fakeJsonResponse(url, fakeVersionIdentity()),
+  }
+  const browserVersionRoute = {
+    match: (url, method) => method === 'GET' && url === 'http://127.0.0.1:6101/api/version',
+    respond: (url) => fakeBinaryResponse(url, fakeVersionIdentity()),
   }
   const healthyModel = async () => fakeModelUpstream()
   const healthyProbe = async (_fetchImpl, url) => fakeHealth(url)
@@ -3121,7 +3131,7 @@ async function runSyntheticPreflightSelfTest() {
     const fake = createFakePreflightPlaywright({ webBase })
     const credentials = createCredentialSpy()
     const fetchSpy = createFetchSpy([
-      directVersionRoute,
+      browserVersionRoute,
       {
         match: (url, method) =>
           method === 'POST' && url.endsWith('/api/v1/auth/login'),
@@ -3461,6 +3471,80 @@ async function runSyntheticPreflightSelfTest() {
       id: '33333333-3333-4333-8333-333333333333',
       role: 'user',
     }, expected), '匹配的浏览器会话 owner 被误拒绝')
+  })
+
+  await test('important1-final-health-probe-late-write-blocked', async () => {
+    const fake = createFakePreflightPlaywright({ webBase })
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy([
+      browserVersionRoute,
+      {
+        match: (url, method) =>
+          method === 'PUT' && url.endsWith('/api/v1/ai/model-settings'),
+        respond: (url) => fakeBinaryResponse(url, { data: { enabled: true } }),
+      },
+    ])
+    let healthCalls = 0
+    const probe = async (_fetchImpl, url) => {
+      healthCalls += 1
+      if (healthCalls === 2) {
+        await fake.dispatch({
+          url: 'http://127.0.0.1:4173/api/v1/ai/model-settings',
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          postData: Buffer.from('{"enabled":true}'),
+        })
+      }
+      return fakeHealth(url)
+    }
+    let rejection = null
+    try {
+      await withFakePlaywright(fake.playwright, () => loadVerifiedInputs({
+        manifest: baseManifest,
+        env: baseEnv,
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+        startModel: healthyModel,
+        probeHealthImpl: probe,
+      }))
+    } catch (error) {
+      rejection = error
+    }
+    assert.ok(rejection, '最终健康探针期间的迟发写请求未被限制路由拦截')
+    assert.equal(
+      fake.violationForwards(),
+      0,
+      `最终健康探针期间的迟发写请求被转发 ${fake.violationForwards()} 次`,
+    )
+    assert.equal(credentials.state.calls, 0, '最终健康探针期间的迟到写请求触发种子凭据读取')
+  })
+
+  await test('important3-recycle-stopped-preflight-fails-closed', async () => {
+    const processingPath = `/api/v1/native-notes/processing?noteId=${encodeURIComponent(noteId)}`
+      + `&versionId=${encodeURIComponent(versionId)}`
+    const apiStub = createApiStub([{
+      match: (path, method) => method === 'GET' && path === processingPath,
+      respond: () => ({
+        status: 200,
+        payload: {
+          data: {
+            noteId,
+            versionId,
+            manualStartAvailable: true,
+            state: 'NeedsAttention',
+            recycleStopped: true,
+            asr: { state: 'NotApplicable', taskCreated: false },
+          },
+        },
+      }),
+    }])
+    await assert.rejects(
+      preflightProcessing(apiStub, 'primary-token', 'admin-token', noteId, versionId, {
+        manifest: asrManifest,
+      }),
+      /recycleStopped|恢复|回收/,
+    )
+    assert.deepEqual(apiStub.calls, [`GET ${processingPath}`])
   })
 
   const failed = results.filter((result) => result.status === 'FAIL').length
