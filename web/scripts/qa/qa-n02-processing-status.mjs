@@ -1564,7 +1564,13 @@ function createFetchSpy(routes = []) {
   const calls = []
   const impl = async (url, options = {}) => {
     const method = options.method ?? 'GET'
-    calls.push({ url: String(url), method })
+    const call = { url: String(url), method }
+    if (options.body !== undefined) {
+      call.body = Buffer.isBuffer(options.body)
+        ? options.body.toString('utf8')
+        : String(options.body)
+    }
+    calls.push(call)
     for (const route of routes) {
       if (route.match(String(url), method)) return route.respond(String(url), method)
     }
@@ -1574,13 +1580,28 @@ function createFetchSpy(routes = []) {
   return impl
 }
 
-function fakeBrowserRequest(url, { method = 'GET', headers = {}, postData = null } = {}) {
+function fakeBrowserRequest(url, {
+  method = 'GET',
+  headers = {},
+  postData = null,
+  allHeadersImpl = null,
+} = {}) {
   return {
     url: () => url,
     method: () => method,
-    allHeaders: async () => headers,
+    allHeaders: allHeadersImpl ?? (async () => headers),
     postDataBuffer: () => postData,
   }
+}
+
+function createDeferred() {
+  let resolvePromise
+  let rejectPromise
+  const promise = new Promise((resolveValue, rejectValue) => {
+    resolvePromise = resolveValue
+    rejectPromise = rejectValue
+  })
+  return { promise, resolve: resolvePromise, reject: rejectPromise }
 }
 
 function createFakeBrowserContext() {
@@ -1637,9 +1658,21 @@ function createCredentialSpy() {
 }
 
 function fakeBrowserProbe(overrides = {}) {
+  const preflight = {
+    state: { phase: 'preflight', allowed: [], blocked: [], failure: null },
+    assertClean: () => undefined,
+    screen: async () => ({ kind: 'api' }),
+    forwardAsset: async () => undefined,
+    isWorkPhase: () => false,
+    beginWorkPhase: () => undefined,
+  }
+  const context = {
+    route: async () => undefined,
+    unroute: async () => undefined,
+  }
   return {
     browser: { close: async () => undefined },
-    context: { route: async () => undefined },
+    context,
     page: {
       evaluate: async () => ({
         status: 200,
@@ -1647,6 +1680,7 @@ function fakeBrowserProbe(overrides = {}) {
         body: fakeVersionIdentity(),
       }),
     },
+    preflight,
     identity: fakeVersionIdentity(),
     webVersionFile: {
       version: '26.12.13',
@@ -1661,35 +1695,108 @@ function fakeBrowserProbe(overrides = {}) {
   }
 }
 
-function createFakePreflightPlaywright({ webBase, violations = [] }) {
+function createFakePreflightPlaywright({
+  webBase,
+  violations = [],
+  loginRedirect = null,
+} = {}) {
   const handlers = []
   const events = new Map()
   const upstream = []
+  const browserVisibleLocations = []
   let closed = 0
   const emit = (event, payload) => {
     for (const listener of events.get(event) ?? []) listener(payload)
+  }
+  const responseFor = (url) => {
+    const target = new URL(url)
+    if (loginRedirect && target.pathname === '/login') {
+      return {
+        status: 302,
+        headers: { location: loginRedirect, 'content-type': 'text/plain' },
+        body: '',
+      }
+    }
+    if (target.pathname === '/api/version') {
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(fakeVersionIdentity()),
+      }
+    }
+    if (target.pathname === '/web-version.json') {
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          version: '26.12.13',
+          gitSha: 'abcdef1234567890',
+          builtAt: '2026-12-13T00:00:00Z',
+        }),
+      }
+    }
+    return {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ok: true, path: target.pathname }),
+    }
+  }
+  const recordVisibleLocation = (url, headers) => {
+    const locationEntry = Object.entries(headers ?? {})
+      .find(([name]) => name.toLowerCase() === 'location')
+    if (locationEntry) {
+      browserVisibleLocations.push({ url, location: locationEntry[1] })
+    }
   }
   const dispatch = async ({ url, method = 'GET', headers = {}, postData = null }) => {
     const request = fakeBrowserRequest(url, { method, headers, postData })
     request.resourceType = () => 'fetch'
     emit('request', request)
-    const result = { continued: 0, fulfilled: null, aborted: null }
+    const result = { continued: 0, fetched: 0, fulfilled: null, aborted: null }
     const route = {
       request: () => request,
       continue: async () => {
         result.continued += 1
-        upstream.push({ method, url })
+        upstream.push({ method, url, via: 'continue' })
+        const response = responseFor(url)
+        if (response.status >= 300 && response.status < 400) {
+          recordVisibleLocation(url, response.headers)
+        }
+      },
+      fetch: async (options = {}) => {
+        result.fetched += 1
+        upstream.push({
+          method,
+          url,
+          via: 'fetch',
+          maxRedirects: options.maxRedirects ?? null,
+        })
+        const response = responseFor(url)
+        return {
+          status: () => response.status,
+          headers: () => ({ ...response.headers }),
+          body: async () => Buffer.from(response.body),
+          text: async () => response.body,
+          json: async () => JSON.parse(response.body || 'null'),
+        }
       },
       fulfill: async (response) => {
         result.fulfilled = response
+        recordVisibleLocation(url, response?.headers)
       },
       abort: async (code) => {
         result.aborted = code
       },
     }
-    const entry = handlers[0]
+    const entry = handlers[handlers.length - 1]
     if (entry) await entry.handler(route)
-    else upstream.push({ method, url, unrouted: true })
+    else {
+      upstream.push({ method, url, unrouted: true })
+      const response = responseFor(url)
+      if (response.status >= 300 && response.status < 400) {
+        recordVisibleLocation(url, response.headers)
+      }
+    }
     return result
   }
   const page = {
@@ -1715,12 +1822,14 @@ function createFakePreflightPlaywright({ webBase, violations = [] }) {
       if (source.includes('localStorage')) return null
       if (source.includes('/api/version')) {
         const url = `${webBase.base}/api/version`
-        await dispatch({ url, method: 'GET', headers: {} })
+        const dispatched = await dispatch({ url, method: 'GET', headers: {} })
+        if (dispatched.aborted) throw new Error('fake 浏览器 /api/version 请求被中止')
         return { status: 200, url, body: fakeVersionIdentity() }
       }
       if (source.includes('/web-version.json')) {
         const url = `${webBase.base}/web-version.json`
-        await dispatch({ url, method: 'GET', headers: {} })
+        const dispatched = await dispatch({ url, method: 'GET', headers: {} })
+        if (dispatched.aborted) throw new Error('fake 浏览器 /web-version.json 请求被中止')
         return {
           status: 200,
           url,
@@ -1764,6 +1873,12 @@ function createFakePreflightPlaywright({ webBase, violations = [] }) {
     },
     handlers,
     upstream,
+    browserVisibleLocations,
+    dispatch,
+    violationForwards: () => upstream.filter((entry) => {
+      const origin = new URL(entry.url).origin
+      return (entry.method !== 'GET' && entry.method !== 'HEAD') || origin !== webBase.origin
+    }).length,
     page,
     get closed() {
       return closed
@@ -2218,7 +2333,11 @@ async function runSyntheticPreflightSelfTest() {
     assert.equal(result.aborted, null, '绑定有效时浏览器 API 请求被中止')
     assert.equal(result.fulfilled?.status, 200, '浏览器 API 请求未取得转发响应')
     assert.deepEqual(fetchSpy.calls, [
-      { url: 'http://127.0.0.1:6101/api/v1/auth/login', method: 'POST' },
+      {
+        url: 'http://127.0.0.1:6101/api/v1/auth/login',
+        method: 'POST',
+        body: '{"username":"yi"}',
+      },
     ])
     assert.equal(transport.state.forwarded, 1)
     assert.equal(transport.state.sensitiveRequests, 1)
@@ -2889,10 +3008,16 @@ async function runSyntheticPreflightSelfTest() {
       method === 'POST' && url === 'http://127.0.0.1:6101/api/v1/native-notes/processing/start',
     respond: (url) => fakeBinaryResponse(url, { data: { noteId, versionId } }),
   }
-  const createStartHarness = async (target) => {
+  const anyStartFetchRoute = {
+    match: (url, method) =>
+      method === 'POST' &&
+      new URL(url).pathname.toLowerCase().endsWith('/processing/start'),
+    respond: (url) => fakeBinaryResponse(url, { data: { noteId, versionId } }),
+  }
+  const createStartHarness = async (target, extraRoutes = []) => {
     const api = resolveApiBase(baseManifest, baseEnv)
     const binding = createSeedBinding({ manifest: baseManifest, api, web: webBase })
-    const fetchSpy = createFetchSpy([startFetchRoute])
+    const fetchSpy = createFetchSpy([startFetchRoute, anyStartFetchRoute, ...extraRoutes])
     const transport = createSeedBoundTransport({ binding, web: webBase, api, fetchImpl: fetchSpy })
     const context = createFakeBrowserContext()
     await transport.install(context)
@@ -2903,6 +3028,11 @@ async function runSyntheticPreflightSelfTest() {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     postData: Buffer.from(JSON.stringify(body)),
+  })
+  const startRequestRaw = (raw) => fakeBrowserRequest(startUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    postData: Buffer.from(raw),
   })
 
   await test('important3-processing-start-body-note-mismatch-blocked', async () => {
@@ -2955,6 +3085,7 @@ async function runSyntheticPreflightSelfTest() {
     assert.deepEqual(harness.fetchSpy.calls, [{
       url: 'http://127.0.0.1:6101/api/v1/native-notes/processing/start',
       method: 'POST',
+      body: JSON.stringify({ noteId, versionId }),
     }])
   })
 
@@ -2984,6 +3115,352 @@ async function runSyntheticPreflightSelfTest() {
       /resumePending|恢复/,
     )
     assert.deepEqual(apiStub.calls, [`GET ${processingPath}`])
+  })
+
+  const runHandoffLateViolation = async (lateRequest) => {
+    const fake = createFakePreflightPlaywright({ webBase })
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy([
+      directVersionRoute,
+      {
+        match: (url, method) =>
+          method === 'POST' && url.endsWith('/api/v1/auth/login'),
+        respond: (url) => fakeBinaryResponse(url, { data: { accessToken: 'token' } }),
+      },
+      {
+        match: (url, method) =>
+          method === 'PUT' && url.endsWith('/api/v1/ai/model-settings'),
+        respond: (url) => fakeBinaryResponse(url, { data: { enabled: true } }),
+      },
+      {
+        match: (url, method) =>
+          method === 'GET' && url.endsWith('/api/v1/version'),
+        respond: (url) => fakeBinaryResponse(url, { version: '26.12.13.1' }),
+      },
+    ])
+    const guardedProbe = async (args) => {
+      const probe = await probeWebVersionInBrowser(args)
+      await fake.dispatch(lateRequest)
+      return probe
+    }
+    let rejection = null
+    try {
+      await withFakePlaywright(fake.playwright, () => loadVerifiedInputs({
+        manifest: baseManifest,
+        env: baseEnv,
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+        startModel: healthyModel,
+        probeHealthImpl: healthyProbe,
+        browserProbe: guardedProbe,
+      }))
+    } catch (error) {
+      rejection = error
+    }
+    assert.ok(rejection, '代理交接期间的迟到请求未被限制路由拦截')
+    assert.equal(
+      fake.violationForwards(),
+      0,
+      `代理交接期间的迟到请求被转发 ${fake.violationForwards()} 次`,
+    )
+    assert.equal(credentials.state.calls, 0, '代理交接期间的迟到请求触发种子凭据读取')
+  }
+
+  await test('important1-first-navigation-upstream-redirect-blocked', async () => {
+    const fake = createFakePreflightPlaywright({
+      webBase,
+      loginRedirect: 'http://127.0.0.1:6101/login',
+    })
+    const credentials = createCredentialSpy()
+    const fetchSpy = createFetchSpy([directVersionRoute])
+    let rejection = null
+    try {
+      await withFakePlaywright(fake.playwright, () => loadVerifiedInputs({
+        manifest: baseManifest,
+        env: baseEnv,
+        readCredentials: credentials.read,
+        fetchImpl: fetchSpy,
+        startModel: healthyModel,
+        probeHealthImpl: healthyProbe,
+      }))
+    } catch (error) {
+      rejection = error
+    }
+    assert.ok(rejection, '首次导航上游重定向未被预检路由拦截')
+    assert.deepEqual(
+      fake.browserVisibleLocations,
+      [],
+      `浏览器收到上游 Location：${JSON.stringify(fake.browserVisibleLocations)}`,
+    )
+    assert.equal(fake.violationForwards(), 0, '首次导航重定向导致违规请求转发')
+    assert.equal(credentials.state.calls, 0, '首次导航重定向触发种子凭据读取')
+  })
+
+  await test('important1-handoff-late-login-blocked', async () => {
+    await runHandoffLateViolation({
+      url: 'http://127.0.0.1:4173/api/v1/auth/login',
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      postData: Buffer.from(JSON.stringify({ username: 'seed-user', credential: 'redacted' })),
+    })
+  })
+
+  await test('important1-handoff-late-write-blocked', async () => {
+    await runHandoffLateViolation({
+      url: 'http://127.0.0.1:4173/api/v1/ai/model-settings',
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      postData: Buffer.from('{"enabled":true}'),
+    })
+  })
+
+  await test('important1-handoff-late-cross-origin-api-blocked', async () => {
+    await runHandoffLateViolation({
+      url: 'http://127.0.0.1:6101/api/version',
+      method: 'GET',
+      headers: {},
+    })
+  })
+
+  await test('important1-unreadable-headers-fail-closed', async () => {
+    const guard = createPreflightRouteGuard({ web: webBase })
+    const request = fakeBrowserRequest('http://127.0.0.1:4173/api/version', {
+      allHeadersImpl: async () => {
+        throw new Error('synthetic header read failure')
+      },
+    })
+    const result = { continued: 0, aborted: null, fulfilled: null }
+    const route = {
+      request: () => request,
+      continue: async () => {
+        result.continued += 1
+      },
+      abort: async (code) => {
+        result.aborted = code
+      },
+      fulfill: async (response) => {
+        result.fulfilled = response
+      },
+      fetch: async () => {
+        throw new Error('unreadable headers must not be forwarded')
+      },
+    }
+    await guard.handler(route)
+    assert.equal(result.aborted, 'blockedbyclient', '请求头不可读时未 fail closed')
+    assert.equal(result.continued, 0, '请求头不可读时仍继续转发')
+    assert.equal(result.fulfilled, null, '请求头不可读时仍返回响应')
+  })
+
+  await test('important2-concurrent-request-stops-after-first-failure', async () => {
+    const harness = await createStartHarness(startTarget(), [{
+      match: (url, method) =>
+        method === 'GET' && url === 'http://127.0.0.1:6101/api/v1/native-notes',
+      respond: (url) => fakeBinaryResponse(url, { data: [] }),
+    }])
+    const headersStarted = createDeferred()
+    const headers = createDeferred()
+    const pending = harness.context.invoke(fakeBrowserRequest(
+      'http://127.0.0.1:4173/api/v1/native-notes',
+      {
+        allHeadersImpl: () => {
+          headersStarted.resolve()
+          return headers.promise
+        },
+      },
+    ))
+    await headersStarted.promise
+    const failing = await harness.context.invoke(startRequest({
+      noteId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      versionId,
+    }))
+    assert.equal(failing.aborted, 'blockedbyclient', '首次失败请求未被中止')
+    headers.resolve({ accept: 'application/json' })
+    const raced = await pending
+    assert.equal(raced.aborted, 'blockedbyclient', '并发请求在首次失败后仍继续发送')
+    assert.equal(harness.fetchSpy.calls.length, 0, '并发请求在首次失败后仍发送到上游')
+  })
+
+  const createGetHarness = async (responseOptions) => {
+    const api = resolveApiBase(baseManifest, baseEnv)
+    const binding = createSeedBinding({ manifest: baseManifest, api, web: webBase })
+    const fetchSpy = createFetchSpy([{
+      match: (url, method) =>
+        method === 'GET' && url === 'http://127.0.0.1:6101/api/v1/native-notes',
+      respond: (url) => fakeBinaryResponse(url, { data: [] }, responseOptions),
+    }])
+    const transport = createSeedBoundTransport({ binding, web: webBase, api, fetchImpl: fetchSpy })
+    const context = createFakeBrowserContext()
+    await transport.install(context)
+    return { fetchSpy, context }
+  }
+
+  await test('important2-any-3xx-without-location-blocked', async () => {
+    for (const status of [300, 304, 305, 306, 399]) {
+      const harness = await createGetHarness({ status })
+      const result = await harness.context.invoke(
+        fakeBrowserRequest('http://127.0.0.1:4173/api/v1/native-notes'),
+      )
+      assert.equal(result.aborted, 'blockedbyclient', `HTTP ${status} 未被代理拒绝`)
+      assert.equal(harness.fetchSpy.calls.length, 1, `HTTP ${status} 上游请求数不一致`)
+    }
+  })
+
+  await test('important2-location-on-non-redirect-status-blocked', async () => {
+    const harness = await createGetHarness({
+      status: 201,
+      headers: { location: 'http://127.0.0.1:6101/next' },
+    })
+    const result = await harness.context.invoke(
+      fakeBrowserRequest('http://127.0.0.1:4173/api/v1/native-notes'),
+    )
+    assert.equal(result.aborted, 'blockedbyclient', '带非空 Location 的 201 未被代理拒绝')
+    assert.equal(result.fulfilled, null, '带非空 Location 的 201 仍被交给浏览器')
+  })
+
+  await test('important2-empty-location-header-blocked', async () => {
+    const harness = await createGetHarness({ status: 200, headers: { location: '' } })
+    const result = await harness.context.invoke(
+      fakeBrowserRequest('http://127.0.0.1:4173/api/v1/native-notes'),
+    )
+    assert.equal(result.aborted, 'blockedbyclient', '存在空 Location 响应头时未被拒绝')
+    assert.equal(result.fulfilled, null, '存在空 Location 响应头时仍被交给浏览器')
+  })
+
+  await test('important3-processing-start-route-case-variant-blocked', async () => {
+    const harness = await createStartHarness(startTarget())
+    const result = await harness.context.invoke(fakeBrowserRequest(
+      'http://127.0.0.1:4173/API/V1/NATIVE-NOTES/PROCESSING/START',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        postData: Buffer.from(JSON.stringify({ noteId, versionId })),
+      },
+    ))
+    assert.equal(result.aborted, 'blockedbyclient', '大小写变体发起路由未被拒绝')
+    assert.equal(harness.fetchSpy.calls.length, 0, '大小写变体发起路由仍被转发')
+  })
+
+  await test('important3-processing-start-route-mcp-shape-blocked', async () => {
+    const harness = await createStartHarness(startTarget())
+    const result = await harness.context.invoke(fakeBrowserRequest(
+      `http://127.0.0.1:4173/api/v1/native-notes/mcp/notes/${noteId}/processing/start`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        postData: Buffer.from(JSON.stringify({ requestId: noteId, versionId })),
+      },
+    ))
+    assert.equal(result.aborted, 'blockedbyclient', '未获批准的 MCP 发起路由未被拒绝')
+    assert.equal(harness.fetchSpy.calls.length, 0, '未获批准的 MCP 发起路由仍被转发')
+  })
+
+  await test('important3-processing-start-route-trailing-slash-blocked', async () => {
+    const harness = await createStartHarness(startTarget())
+    const result = await harness.context.invoke(fakeBrowserRequest(
+      `${startUrl}/`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        postData: Buffer.from(JSON.stringify({ noteId, versionId })),
+      },
+    ))
+    assert.equal(result.aborted, 'blockedbyclient', '尾斜杠发起路由未被拒绝')
+    assert.equal(harness.fetchSpy.calls.length, 0, '尾斜杠发起路由仍被转发')
+  })
+
+  await test('important3-processing-start-json-case-variant-blocked', async () => {
+    const harness = await createStartHarness(startTarget())
+    const result = await harness.context.invoke(startRequestRaw(JSON.stringify({
+      noteId,
+      NoteId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      versionId,
+    })))
+    assert.equal(result.aborted, 'blockedbyclient', '同一主体的大小写变体未被拒绝')
+    assert.equal(harness.fetchSpy.calls.length, 0, '同一主体的大小写变体仍被转发')
+  })
+
+  await test('important3-processing-start-json-duplicate-identity-blocked', async () => {
+    const harness = await createStartHarness(startTarget())
+    const result = await harness.context.invoke(startRequestRaw(
+      `{"noteId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",`
+        + `"noteId":"${noteId}","versionId":"${versionId}"}`,
+    ))
+    assert.equal(result.aborted, 'blockedbyclient', '重复主体字段未被拒绝')
+    assert.equal(harness.fetchSpy.calls.length, 0, '重复主体字段仍被转发')
+  })
+
+  await test('important3-processing-start-json-unapproved-identity-key-blocked', async () => {
+    const harness = await createStartHarness(startTarget())
+    const result = await harness.context.invoke(startRequestRaw(JSON.stringify({
+      noteId,
+      versionId,
+      NOTEID: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    })))
+    assert.equal(result.aborted, 'blockedbyclient', '未获批准的身份字段变体未被拒绝')
+    assert.equal(harness.fetchSpy.calls.length, 0, '未获批准的身份字段变体仍被转发')
+  })
+
+  await test('important3-processing-start-json-canonicalized-before-forward', async () => {
+    const harness = await createStartHarness(startTarget())
+    const raw = `{\n  "versionId": "${versionId}",\n  "noteId": "${noteId}"\n}`
+    const result = await harness.context.invoke(startRequestRaw(raw))
+    assert.equal(result.aborted, null, '标准主体被误拒绝')
+    assert.deepEqual(harness.fetchSpy.calls, [{
+      url: 'http://127.0.0.1:6101/api/v1/native-notes/processing/start',
+      method: 'POST',
+      body: JSON.stringify({ noteId, versionId }),
+    }], '转发主体不是规范化后的唯一身份')
+  })
+
+  await test('important3-processing-start-session-token-mismatch-blocked', async () => {
+    const harness = await createStartHarness(startTarget())
+    harness.transport.expectedSessionToken = 'session-token'
+    const result = await harness.context.invoke(fakeBrowserRequest(startUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer other-token',
+      },
+      postData: Buffer.from(JSON.stringify({ noteId, versionId })),
+    }))
+    assert.equal(result.aborted, 'blockedbyclient', '浏览器会话令牌不一致的发起未被拒绝')
+    assert.equal(harness.fetchSpy.calls.length, 0, '浏览器会话令牌不一致的发起仍被转发')
+  })
+
+  await test('important3-processing-start-session-token-match-forwards', async () => {
+    const harness = await createStartHarness(startTarget())
+    harness.transport.expectedSessionToken = 'session-token'
+    const result = await harness.context.invoke(fakeBrowserRequest(startUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer session-token',
+      },
+      postData: Buffer.from(JSON.stringify({ noteId, versionId })),
+    }))
+    assert.equal(result.aborted, null, '匹配的浏览器会话令牌被误拒绝')
+    assert.equal(result.fulfilled?.status, 200)
+    assert.equal(harness.fetchSpy.calls.length, 1)
+  })
+
+  await test('important3-browser-session-owner-difference-blocked', () => {
+    const expected = {
+      ownerId: '33333333-3333-4333-8333-333333333333',
+      account: 'yi',
+      manifestAccountId: '33333333-3333-4333-8333-333333333333',
+    }
+    assert.throws(
+      () => assertBrowserSessionOwner({
+        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        role: 'user',
+      }, expected),
+      /浏览器会话/,
+      '浏览器会话 owner 与预选种子账号不一致时未拒绝',
+    )
+    assert.doesNotThrow(() => assertBrowserSessionOwner({
+      id: '33333333-3333-4333-8333-333333333333',
+      role: 'user',
+    }, expected), '匹配的浏览器会话 owner 被误拒绝')
   })
 
   const failed = results.filter((result) => result.status === 'FAIL').length
