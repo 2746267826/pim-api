@@ -555,29 +555,26 @@ public sealed class MobileLocationAggregationService
         MobileLocationPointEntity to,
         TimeSpan gap)
     {
-        if (!IsGapCandidate(from, to, gap))
-            return false;
-
         if (gap > UnsupportedGapThreshold)
             return true;
+
+        if (gap <= SupportedGapLimit)
+            return false;
 
         var seconds = gap.TotalSeconds;
         if (seconds <= 0)
             return true;
 
         var speed = DistanceMeters(from, to) / seconds;
+        if (speed >= MoveSpeedThresholdMetersPerSecond)
+            return false;
+
         var direction = BearingDegrees(from, to);
-        var fromBearingValue = from.BearingDegrees is { } fromDecimal
-            ? (double?)Convert.ToDouble(fromDecimal)
-            : null;
-        var fromBearing = fromBearingValue is { } fromValue
-            ? Math.Abs(((direction - fromValue + 540) % 360) - 180)
+        var fromBearing = from.BearingDegrees is { } fromDecimal
+            ? Math.Abs(((direction - Convert.ToDouble(fromDecimal) + 540) % 360) - 180)
             : 0;
-        var toBearingValue = to.BearingDegrees is { } toDecimal
-            ? (double?)Convert.ToDouble(toDecimal)
-            : null;
-        var toBearing = toBearingValue is { } toValue
-            ? Math.Abs(((direction - toValue + 540) % 360) - 180)
+        var toBearing = to.BearingDegrees is { } toDecimal
+            ? Math.Abs(((direction - Convert.ToDouble(toDecimal) + 540) % 360) - 180)
             : 0;
         var consistent = speed <= SupportedGapMaxSpeedMetersPerSecond
             && speed >= MoveSpeedThresholdMetersPerSecond
