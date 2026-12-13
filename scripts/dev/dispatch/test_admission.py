@@ -956,28 +956,25 @@ class TransactionTests(unittest.TestCase):
         actives, awaiting, candidate_row = self._ac2_setup("ac2a")
         next_repair = {"kind": "repair", "lane": "repair", "key": "X20-web", "number": "X20",
                        "order": "WO-X20", "owner": "api-web", "repo": "pim-api", "module": "operations",
-                       "domains": ["web"], "reads": {"shared": PIN}, "writes": ["ac2a/next-fix"],
+                       "domains": ["web"], "reads": {"shared": PIN}, "writes": ["ac2a-resume/fix/x"],
                        "pr_slot": False, "evidence": "returned", "return_evidence": "review receipt",
                        "launch": {"kind": "followup", "dispatch": "ctx_ac2anext", "brief": "next fix",
                                   "worktree": "pim-api::/fixture-ac2anext"}}
         self.publish(snapshot([candidate_row, next_repair], actives[:2] + [awaiting]))
         os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
-        # Two actives hold seats; one free seat fits both the resume bid
-        # and the next repair in the same maximum joint set (3/3).
+        # Two actives hold seats; the third is free, so the stopped
+        # resume fills it. The next repair is visible but conflicts with
+        # the resume write set until Home withdraws the failed bid.
         with store.transaction() as conn:
             queued = store.queue(conn)
         self.assertEqual(queued["repairs"]["active"], 2)
         self.assertIn(awaiting["key"], queued["repair_selected"])
-        self.assertIn(next_repair["key"], queued["repair_selected"])
+        self.assertNotIn(next_repair["key"], queued["repair_selected"])
         with store.transaction(True) as conn:
             store.reserve(conn, 1, "ac2a-reserve")
-        # Home withdraws the to-be-launched resume's competitor so the
-        # seat it occupied for the launch attempt is the one freed by
-        # not-sent: republish with only the resume bid.
-        self.publish(snapshot([candidate_row], actives[:2] + [awaiting]), 1)
         # Host explicitly reports the send produced no effects.
         done = self._completed_receipt(workspace=awaiting["worktree"])
-        args = Namespace(key=awaiting["key"], revision=2, request="ac2a-launch")
+        args = Namespace(key=awaiting["key"], revision=1, request="ac2a-launch")
         no_effect = {"ok": False, "error": {"code": "host_rejected", "data": {"effectsApplied": False}}}
         with patch.object(admit, "show", return_value=done), patch.object(admit, "orca", return_value=no_effect):
             outcome = admit.execute_launch(args)
@@ -996,13 +993,13 @@ class TransactionTests(unittest.TestCase):
         self.assertIn(awaiting["key"], after["repair_selected"])
         # Home formally republishes without the failed bid; the next
         # independent repair then enters and reserves on the freed seat.
-        self.publish(snapshot([next_repair], actives[:2] + [awaiting]), 2)
+        self.publish(snapshot([next_repair], actives[:2] + [awaiting]), 1)
         with store.transaction() as conn:
             queued2 = store.queue(conn)
             self.assertEqual(queued2["repairs"]["active"], 2)
             self.assertIn(next_repair["key"], queued2["repair_selected"])
         with store.transaction(True) as conn:
-            store.reserve(conn, 3, "ac2a-reserve-next")
+            store.reserve(conn, 2, "ac2a-reserve-next")
             self.assertIn(next_repair["key"], store.claims(conn))
 
     def test_repair_restopped_on_new_head_returns_lane_seat(self):
