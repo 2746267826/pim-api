@@ -1,13 +1,15 @@
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { existsSync, statSync } from 'node:fs'
+import type { Stats } from 'node:fs'
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { chromium } from 'playwright'
-import { preview } from 'vite'
+import { chromium, type Route } from 'playwright'
 import { expect, it } from 'vitest'
 import { STORAGE_KEYS } from '@/lib/storage'
 
@@ -19,10 +21,41 @@ const rotatedRevision = '44444444-4444-4444-8444-444444444444'
 const oldSecret = 'j07-old-synthetic-credential-4e9a'
 const oldCiphertext = 'CfDJ8-j07-synthetic-ciphertext-7a2c'
 const newSecret = 'j07-new-synthetic-credential-b83f'
+const newCiphertext = 'CfDJ8-j07-synthetic-rotated-ciphertext-9f3d'
 const initialEndpoint = 'https://j07-initial.invalid/v1/'
 const rotatedEndpoint = 'https://j07-rotated.invalid/v1'
 const endpointMessage = 'API 地址已变化，必须重新输入 API Key；不会沿用旧地址的凭据。'
+const secretNames = ['oldPlain', 'oldCipher', 'newPlain', 'newCipher'] as const
 
+type SecretName = typeof secretNames[number]
+type SecretHits = Record<SecretName, boolean>
+type SecretSurface = {
+  url: SecretHits
+  query: SecretHits
+  headers: SecretHits
+  body: SecretHits
+  full: SecretHits
+}
+type RequestAudit = {
+  stage: string
+  method: string
+  path: string
+  hasQuery: boolean
+  resourceType: string
+  hits: SecretSurface
+  topLevelApiKeyIsNewPlain: boolean
+  newPlainOutsideTopLevelApiKey: boolean
+  blockedReason: string | null
+}
+type StaticRequest = { method: string; path: string }
+type BlockedRequest = { stage: string; method: string; path: string; reason: string }
+type SaveRequestAudit = {
+  path: string
+  apiKeyWasNull: boolean
+  apiKeyWasRotated: boolean
+  expectedRevision: string | null
+  baseUrl: string | null
+}
 type FixtureModel = {
   id: string
   revision: string
@@ -39,36 +72,190 @@ type FixtureModel = {
   apiKey: string
   apiKeySecret: string
 }
-
 type SavedBody = Record<string, unknown>
 
-// Exercise the production bundle in Chromium. Only HTTP responses are synthetic:
-// the credential never reaches a provider, a real API, or persistent browser storage.
+const secrets: Record<SecretName, string> = {
+  oldPlain: oldSecret,
+  oldCipher: oldCiphertext,
+  newPlain: newSecret,
+  newCipher: newCiphertext,
+}
+
+const hitsFor = (text: string): SecretHits => ({
+  oldPlain: text.includes(secrets.oldPlain),
+  oldCipher: text.includes(secrets.oldCipher),
+  newPlain: text.includes(secrets.newPlain),
+  newCipher: text.includes(secrets.newCipher),
+})
+
+const containsSecret = (text: string) => secretNames.some(name => text.includes(secrets[name]))
+const secretNamesIn = (text: string) => secretNames.filter(name => text.includes(secrets[name]))
+
+const redactPath = (path: string) => {
+  let decoded = path
+  try {
+    decoded = decodeURIComponent(path)
+  } catch {
+    decoded = path
+  }
+  return containsSecret(path) || containsSecret(decoded) ? '[redacted-path]' : path
+}
+
+const hasTopLevelNewPlain = (body: string) => {
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>
+    return parsed.apiKey === newSecret
+  } catch {
+    return false
+  }
+}
+
+const hasNewPlainOutsideTopLevelApiKey = (body: string) => {
+  if (!body.includes(newSecret)) return false
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>
+    const { apiKey, ...rest } = parsed
+    return apiKey !== newSecret || JSON.stringify(rest).includes(newSecret)
+  } catch {
+    return true
+  }
+}
+
+const contentType = (path: string) => {
+  switch (extname(path).toLowerCase()) {
+    case '.html': return 'text/html; charset=utf-8'
+    case '.js': return 'text/javascript; charset=utf-8'
+    case '.css': return 'text/css; charset=utf-8'
+    case '.json': return 'application/json; charset=utf-8'
+    case '.svg': return 'image/svg+xml'
+    case '.png': return 'image/png'
+    case '.ico': return 'image/x-icon'
+    case '.woff': return 'font/woff'
+    case '.woff2': return 'font/woff2'
+    case '.ttf': return 'font/ttf'
+    case '.map': return 'application/json; charset=utf-8'
+    default: return 'application/octet-stream'
+  }
+}
+
+// Serve the production bundle from a proxy-free loopback static server. Never use
+// vite preview here: vite.config.ts proxies /api to PIM_API_TARGET.
 it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地址变化前强制重填且只保存一次', async () => {
   const outDir = await mkdtemp(join(tmpdir(), 'j07-browser-'))
   const root = fileURLToPath(new URL('../../../', import.meta.url))
   const vitePackage = createRequire(import.meta.url).resolve('vite/package.json')
+  const staticRequests: StaticRequest[] = []
+  const spaRoutes = new Set(['/', '/settings/ai', '/settings/ai/'])
+  const knownStaticPaths = new Set(['/web-version.json', '/favicon.ico', '/robots.txt'])
+  let server: ReturnType<typeof createServer> | undefined
   try {
     // Both the JSX transform and React's conditional exports must use production mode.
     // Running the build inside Vitest inherits its test-mode JSX runtime.
     await promisify(execFile)(process.execPath, [join(dirname(vitePackage), 'bin/vite.js'),
       'build', '--mode', 'production', '--outDir', outDir, '--logLevel', 'error'],
     { cwd: root, env: { ...process.env, NODE_ENV: 'production' } })
-    const server = await preview({ root, build: { outDir }, logLevel: 'error',
-      preview: { host: '127.0.0.1', port: 0 } })
-    try {
-      const origin = new URL(server.resolvedUrls!.local[0]!).origin
-      const browser = await chromium.launch({ executablePath: browserPath })
-      try {
-        const page = await browser.newPage({ serviceWorkers: 'block' })
-        const consoleMessages: string[] = []
-        const pageErrors: string[] = []
-        const externalRequests: string[] = []
-        const apiPaths: string[] = []
-        const saveRequests: Array<{ path: string; body: SavedBody }> = []
-        page.on('console', message => consoleMessages.push(`${message.type()}: ${message.text()}`))
-        page.on('pageerror', error => pageErrors.push(error.message))
 
+    server = createServer(async (request, response) => {
+      const method = request.method ?? 'GET'
+      const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+      staticRequests.push({ method, path: redactPath(url.pathname) })
+      if (method !== 'GET' && method !== 'HEAD') {
+        response.writeHead(405).end()
+        return
+      }
+      let decoded: string
+      try {
+        decoded = decodeURIComponent(url.pathname)
+      } catch {
+        response.writeHead(400).end()
+        return
+      }
+      if (decoded.split(/[\\/]/).includes('..')) {
+        response.writeHead(403).end()
+        return
+      }
+      let filePath = resolve(outDir, decoded.replace(/^\/+/, ''))
+      if (filePath !== outDir && !filePath.startsWith(outDir + sep)) {
+        response.writeHead(403).end()
+        return
+      }
+      let fileStat: Stats | undefined
+      try {
+        fileStat = await stat(filePath)
+      } catch {
+        fileStat = undefined
+      }
+      if (!fileStat?.isFile() && spaRoutes.has(url.pathname)) {
+        filePath = join(outDir, 'index.html')
+        try {
+          fileStat = await stat(filePath)
+        } catch {
+          fileStat = undefined
+        }
+      }
+      if (!fileStat?.isFile()) {
+        response.writeHead(404).end()
+        return
+      }
+      try {
+        const body = await readFile(filePath)
+        response.writeHead(200, {
+          'content-type': contentType(filePath),
+          'content-length': body.byteLength,
+          'cache-control': 'no-store',
+        })
+        if (method === 'HEAD') response.end()
+        else response.end(body)
+      } catch {
+        response.writeHead(500).end()
+      }
+    })
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server!.once('error', rejectListen)
+      server!.listen(0, '127.0.0.1', () => {
+        server!.off('error', rejectListen)
+        resolveListen()
+      })
+    })
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('J07 static server did not bind to a TCP port')
+    const origin = `http://127.0.0.1:${(address as AddressInfo).port}`
+
+    const filePathFor = (pathname: string): string | null => {
+      let decoded: string
+      try {
+        decoded = decodeURIComponent(pathname)
+      } catch {
+        return null
+      }
+      if (decoded.split(/[\\/]/).includes('..')) return null
+      const filePath = resolve(outDir, decoded.replace(/^\/+/, ''))
+      if (filePath !== outDir && !filePath.startsWith(outDir + sep)) return null
+      try {
+        return statSync(filePath).isFile() ? filePath : null
+      } catch {
+        return null
+      }
+    }
+    const allowedStatic = (pathname: string) =>
+      spaRoutes.has(pathname) || knownStaticPaths.has(pathname) || filePathFor(pathname) !== null
+
+    const traversal = await fetch(origin + '/%2e%2e/%2e%2e/etc/passwd')
+    expect([403, 404]).toContain(traversal.status)
+    const postStatic = await fetch(origin + '/settings/ai', { method: 'POST' })
+    expect(postStatic.status).toBe(405)
+
+    const browser = await chromium.launch({ executablePath: browserPath })
+    try {
+      const context = await browser.newContext({ serviceWorkers: 'block' })
+      try {
+        let stage = 'boot'
+        const requestAudits: RequestAudit[] = []
+        const blockedRequests: BlockedRequest[] = []
+        const saveRequests: SaveRequestAudit[] = []
+        const consoleSecretNames: SecretName[] = []
+        const pageErrorSecretNames: SecretName[] = []
+        let pageErrorCount = 0
         let model: FixtureModel = {
           id: modelId,
           revision: initialRevision,
@@ -94,18 +281,158 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
           transcriptionModelId: null,
         }
 
-        const assertNoSecretAtRest = async (stage: string) => {
+        const fulfillApi = async (route: Route, method: string, pathname: string, bodyText: string): Promise<boolean> => {
+          const ok = (data: unknown) => route.fulfill({ json: { code: 0, data, message: 'success' } })
+          switch (pathname) {
+            case '/api/setup/status':
+              if (method !== 'GET') return false
+              await ok({ needsSetup: false })
+              return true
+            case '/api/v1/auth/me':
+              if (method !== 'GET') return false
+              await ok({ id: adminId, role: 'admin', username: 'j07-admin', displayName: 'J07 Admin' })
+              return true
+            case '/api/version':
+              if (method !== 'GET') return false
+              await route.fulfill({ json: { version: 'j07-fixture' } })
+              return true
+            case '/api/v1/status/summary':
+              if (method !== 'GET') return false
+              await ok({ status: 0, label: '正常', checkedAt: '2026-12-13T00:00:00Z' })
+              return true
+            case '/api/v1/ai/models':
+              if (method !== 'GET') return false
+              await ok([model])
+              return true
+            case `/api/v1/ai/models/${modelId}`:
+              if (method === 'GET') {
+                await ok(model)
+                return true
+              }
+              if (method !== 'PUT') return false
+              {
+                let body: SavedBody
+                try {
+                  body = JSON.parse(bodyText) as SavedBody
+                } catch {
+                  return false
+                }
+                saveRequests.push({
+                  path: pathname,
+                  apiKeyWasNull: body.apiKey === null,
+                  apiKeyWasRotated: body.apiKey === newSecret,
+                  expectedRevision: typeof body.expectedRevision === 'string' ? body.expectedRevision : null,
+                  baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : null,
+                })
+                const submittedBaseUrl = String(body.baseUrl ?? '')
+                model = {
+                  ...model,
+                  baseUrl: submittedBaseUrl.replace(/\/+$/, '') + '/',
+                  revision: rotatedRevision,
+                  updatedAt: '2026-12-13T00:05:00Z',
+                  apiKey: newSecret,
+                  apiKeySecret: newCiphertext,
+                }
+                await ok(model)
+                return true
+              }
+            case '/api/v1/ai/model-settings':
+              if (method !== 'GET') return false
+              await ok(settings)
+              return true
+            case '/api/v1/ai/connections':
+              if (method !== 'GET') return false
+              await ok([])
+              return true
+            case '/api/v1/ai/models/connection-tests/latest':
+              if (method !== 'GET') return false
+              await ok([])
+              return true
+            case '/api/v1/calendar/calendars':
+            case '/api/v1/calendar/task-books':
+              if (method !== 'GET') return false
+              await ok([])
+              return true
+            default:
+              return false
+          }
+        }
+
+        await context.route('**/*', async route => {
+          const request = route.request()
+          const url = new URL(request.url())
+          const method = request.method()
+          const urlText = request.url()
+          const headersText = Object.entries(request.headers()).map(([key, value]) => `${key}: ${value}`).join('\n')
+          let bodyText = ''
+          try {
+            bodyText = request.postData() ?? ''
+          } catch {
+            bodyText = ''
+          }
+          if (!bodyText) {
+            try {
+              bodyText = request.postDataBuffer()?.toString('utf8') ?? ''
+            } catch {
+              bodyText = ''
+            }
+          }
+          const fullText = [urlText, headersText, bodyText].join('\n')
+          const audit: RequestAudit = {
+            stage,
+            method,
+            path: redactPath(url.pathname),
+            hasQuery: url.search.length > 0,
+            resourceType: request.resourceType(),
+            hits: {
+              url: hitsFor(urlText),
+              query: hitsFor(url.search),
+              headers: hitsFor(headersText),
+              body: hitsFor(bodyText),
+              full: hitsFor(fullText),
+            },
+            topLevelApiKeyIsNewPlain: hasTopLevelNewPlain(bodyText),
+            newPlainOutsideTopLevelApiKey: hasNewPlainOutsideTopLevelApiKey(bodyText),
+            blockedReason: null,
+          }
+          requestAudits.push(audit)
+          const abort = (reason: string) => {
+            audit.blockedReason = reason
+            blockedRequests.push({ stage: audit.stage, method, path: audit.path, reason })
+            return route.abort('blockedbyclient')
+          }
+          if (url.origin !== origin) return abort('external')
+          if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+            if (await fulfillApi(route, method, url.pathname, bodyText)) return
+            return abort('unmatched-api')
+          }
+          if (method !== 'GET' && method !== 'HEAD') return abort('non-static-method')
+          if (!allowedStatic(url.pathname)) return abort('unknown-static')
+          return route.continue()
+        })
+
+        const page = await context.newPage()
+        page.on('console', message => consoleSecretNames.push(...secretNamesIn(message.text())))
+        page.on('pageerror', error => {
+          pageErrorCount += 1
+          pageErrorSecretNames.push(...secretNamesIn(error.message))
+        })
+
+        const assertNoSecretAtRest = async (stageName: string) => {
           const snapshot = await page.evaluate(() => ({
             html: document.documentElement.outerHTML,
+            renderedText: document.body.innerText,
+            textContent: document.body.textContent ?? '',
             inputValues: Array.from(document.querySelectorAll('input, textarea'))
               .map(element => (element as HTMLInputElement | HTMLTextAreaElement).value).join('\n'),
             url: location.href,
             localStorage: JSON.stringify({ ...localStorage }),
             sessionStorage: JSON.stringify({ ...sessionStorage }),
           }))
-          const serialized = JSON.stringify(snapshot)
-          for (const secret of [oldSecret, oldCiphertext, newSecret]) {
-            expect(serialized.includes(secret), `${stage} leaked a synthetic credential`).toBe(false)
+          const aria = await page.locator('body').ariaSnapshot()
+          const serialized = JSON.stringify({ ...snapshot, aria })
+          for (const secret of Object.values(secrets)) {
+            expect(serialized.includes(secret), `${stageName} leaked a synthetic credential`).toBe(false)
           }
         }
 
@@ -113,52 +440,14 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
           localStorage.setItem(keys.accessToken, token)
         }, { keys: STORAGE_KEYS, token: 'j07-synthetic-session-token' })
 
-        await page.route('**/*', async route => {
-          const url = new URL(route.request().url())
-          if (url.origin !== origin) {
-            externalRequests.push(url.href)
-            return route.abort()
-          }
-          if (!url.pathname.startsWith('/api/')) return route.continue()
-          const method = route.request().method()
-          apiPaths.push(`${method} ${url.pathname}`)
-          const ok = (data: unknown) => route.fulfill({ json: { code: 0, data, message: 'success' } })
-          switch (url.pathname) {
-            case '/api/setup/status': return ok({ needsSetup: false })
-            case '/api/v1/auth/me': return ok({ id: adminId, role: 'admin', username: 'j07-admin', displayName: 'J07 Admin' })
-            case '/api/version': return route.fulfill({ json: { version: 'j07-fixture' } })
-            case '/api/v1/status/summary': return ok({ status: 0, label: '正常', checkedAt: '2026-12-13T00:00:00Z' })
-            case '/api/v1/ai/models':
-              return method === 'GET' ? ok([model]) : route.fulfill({ status: 404 })
-            case `/api/v1/ai/models/${modelId}`:
-              if (method !== 'PUT') return route.fulfill({ status: 404 })
-              {
-                const body = route.request().postDataJSON() as SavedBody
-                saveRequests.push({ path: url.pathname, body })
-                const submittedBaseUrl = String(body.baseUrl ?? '')
-                model = {
-                  ...model,
-                  baseUrl: submittedBaseUrl.replace(/\/+$/, '') + '/',
-                  revision: rotatedRevision,
-                  updatedAt: '2026-12-13T00:05:00Z',
-                }
-                return ok(model)
-              }
-            case '/api/v1/ai/model-settings': return ok(settings)
-            case '/api/v1/ai/connections': return ok([])
-            case '/api/v1/ai/models/connection-tests/latest': return ok([])
-            case '/api/v1/calendar/calendars':
-            case '/api/v1/calendar/task-books': return ok([])
-            default: return route.fulfill({ status: 404 })
-          }
-        })
-
         await page.goto(origin + '/settings/ai')
         await page.getByRole('heading', { name: 'AI 设置', exact: true }).waitFor()
+        stage = 'list'
         const editButton = page.getByRole('button', { name: `编辑 ${model.name}` })
         await editButton.waitFor()
         await assertNoSecretAtRest('列表')
 
+        stage = 'open-editor'
         await editButton.click()
         const dialog = page.getByRole('dialog')
         await dialog.getByRole('heading', { name: '编辑模型', exact: true }).waitFor()
@@ -168,16 +457,19 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
         await dialog.getByText('API Key（已保存）', { exact: true }).waitFor()
         await assertNoSecretAtRest('编辑框')
 
+        stage = 'blank-save'
         const savesBeforeUnchanged = saveRequests.length
         await dialog.getByRole('button', { name: '保存模型' }).click()
         await expect.poll(() => saveRequests.length).toBe(savesBeforeUnchanged + 1)
         const unchanged = saveRequests[savesBeforeUnchanged]!
         expect(unchanged.path).toBe(`/api/v1/ai/models/${modelId}`)
-        expect(unchanged.body.apiKey).toBeNull()
-        expect(unchanged.body.expectedRevision).toBe(initialRevision)
-        expect(unchanged.body.baseUrl).toBe(initialEndpoint)
+        expect(unchanged.apiKeyWasNull).toBe(true)
+        expect(unchanged.apiKeyWasRotated).toBe(false)
+        expect(unchanged.expectedRevision).toBe(initialRevision)
+        expect(unchanged.baseUrl).toBe(initialEndpoint)
         await page.getByRole('dialog').waitFor({ state: 'detached' })
 
+        stage = 'changed-endpoint'
         await page.getByRole('button', { name: `编辑 ${model.name}` }).waitFor()
         await page.getByRole('button', { name: `编辑 ${model.name}` }).click()
         const movedDialog = page.getByRole('dialog')
@@ -195,21 +487,27 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
         expect(saveRequests.length).toBe(savesBeforeMoved)
         expect(await movedDialog.isVisible()).toBe(true)
 
+        stage = 'rotate-save'
         await movedKey.fill(newSecret)
         const savesBeforeRotate = saveRequests.length
         await movedDialog.getByRole('button', { name: '保存模型' }).click()
         await expect.poll(() => saveRequests.length).toBe(savesBeforeRotate + 1)
         const rotated = saveRequests[savesBeforeRotate]!
         expect(rotated.path).toBe(`/api/v1/ai/models/${modelId}`)
-        expect(rotated.body.apiKey).toBe(newSecret)
-        expect(rotated.body.expectedRevision).toBe(rotatedRevision)
-        expect(String(rotated.body.baseUrl).replace(/\/+$/, '')).toBe(rotatedEndpoint)
+        expect(rotated.apiKeyWasNull).toBe(false)
+        expect(rotated.apiKeyWasRotated).toBe(true)
+        expect(rotated.expectedRevision).toBe(rotatedRevision)
+        expect(rotated.baseUrl?.replace(/\/+$/, '')).toBe(rotatedEndpoint)
         await page.waitForTimeout(750)
         expect(saveRequests.length).toBe(savesBeforeRotate + 1)
         expect(saveRequests).toHaveLength(2)
+        stage = 'post-save'
         await page.getByRole('dialog').waitFor({ state: 'detached' })
+        expect(requestAudits.filter(audit => audit.method === 'GET' && audit.path === '/api/v1/ai/models').length)
+          .toBeGreaterThanOrEqual(2)
         await assertNoSecretAtRest('保存后')
 
+        stage = 'reopen'
         await page.getByRole('button', { name: `编辑 ${model.name}` }).click()
         const reopenedDialog = page.getByRole('dialog')
         await reopenedDialog.waitFor()
@@ -217,21 +515,70 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
         await reopenedDialog.getByText('API Key（已保存）', { exact: true }).waitFor()
         await assertNoSecretAtRest('保存后重开')
 
-        expect(externalRequests).toEqual([])
-        expect(apiPaths.filter(path => /(text-calls|vision-calls|asr-calls|connection-test)(\/|$)/.test(path))).toEqual([])
-        expect(apiPaths.filter(path => path.startsWith('POST '))).toEqual([])
-        expect(pageErrors).toEqual([])
-        const consoleText = consoleMessages.join('\n')
-        for (const secret of [oldSecret, oldCiphertext, newSecret]) {
-          expect(consoleText).not.toContain(secret)
+        stage = 'probe-settle'
+        await page.waitForLoadState('networkidle')
+        await page.waitForTimeout(500)
+        stage = 'unauthorized-probe'
+        const staticCountBeforeProbe = staticRequests.length
+        const probeResult = await page.evaluate(async () => {
+          try {
+            const response = await fetch('/api/j07-unauthorized-probe', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ probe: 'j07' }),
+            })
+            return { failed: false, status: response.status }
+          } catch {
+            return { failed: true, status: 0 }
+          }
+        })
+        expect(probeResult.failed).toBe(true)
+        await page.waitForTimeout(250)
+        expect(staticRequests.length).toBe(staticCountBeforeProbe)
+        const probeAudit = requestAudits.find(audit => audit.path === '/api/j07-unauthorized-probe')
+        expect(probeAudit?.method).toBe('POST')
+        expect(probeAudit?.blockedReason).toBe('unmatched-api')
+
+        expect(blockedRequests).toEqual([
+          { stage: 'unauthorized-probe', method: 'POST', path: '/api/j07-unauthorized-probe', reason: 'unmatched-api' },
+        ])
+        const newPlainRequests = requestAudits.filter(audit => audit.hits.full.newPlain)
+        expect(newPlainRequests).toHaveLength(1)
+        const rotationRequest = newPlainRequests[0]!
+        expect(rotationRequest.stage).toBe('rotate-save')
+        expect(rotationRequest.method).toBe('PUT')
+        expect(rotationRequest.path).toBe(`/api/v1/ai/models/${modelId}`)
+        expect(rotationRequest.topLevelApiKeyIsNewPlain).toBe(true)
+        expect(rotationRequest.newPlainOutsideTopLevelApiKey).toBe(false)
+        expect(rotationRequest.hits.url.newPlain).toBe(false)
+        expect(rotationRequest.hits.query.newPlain).toBe(false)
+        expect(rotationRequest.hits.headers.newPlain).toBe(false)
+        expect(rotationRequest.hits.body.newPlain).toBe(true)
+        for (const audit of requestAudits) {
+          if (audit === rotationRequest) continue
+          expect(audit.hits.full.newPlain).toBe(false)
         }
+        expect(requestAudits.filter(audit => audit.hits.full.oldPlain)).toEqual([])
+        expect(requestAudits.filter(audit => audit.hits.full.oldCipher)).toEqual([])
+        expect(requestAudits.filter(audit => audit.hits.full.newCipher)).toEqual([])
+        expect(requestAudits.filter(audit => audit.newPlainOutsideTopLevelApiKey)).toEqual([])
+        expect(requestAudits.filter(audit => audit.method === 'POST' && audit.blockedReason === null)).toEqual([])
+        expect(blockedRequests.filter(request => request.reason === 'external')).toEqual([])
+        expect(pageErrorCount).toBe(0)
+        expect(consoleSecretNames).toEqual([])
+        expect(pageErrorSecretNames).toEqual([])
       } finally {
-        await browser.close()
+        await context.close()
       }
     } finally {
-      await server.close()
+      await browser.close()
     }
   } finally {
+    if (server) {
+      await new Promise<void>((resolveClose, rejectClose) => {
+        server!.close(error => error ? rejectClose(error) : resolveClose())
+      })
+    }
     await rm(outDir, { recursive: true, force: true })
   }
 }, 240_000)

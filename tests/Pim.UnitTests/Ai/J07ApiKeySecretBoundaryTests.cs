@@ -123,18 +123,36 @@ public sealed class J07ApiKeySecretBoundaryTests : IDisposable
         var original = await SnapshotAsync();
         Assert.Equal(InitialKey, _protector.Unprotect(original.Secret));
 
-        var rotated = await _settings.SaveAsync(created.Id,
-            UpdateRequest(created, RotatedKey, RotatedEndpoint), default);
+        var rotationRequest = UpdateRequest(created, RotatedKey, RotatedEndpoint);
+        var rotated = await _settings.SaveAsync(created.Id, rotationRequest, default);
 
         var after = await SnapshotAsync();
         Assert.True(rotated.HasApiKey);
         Assert.NotEqual(created.Revision, rotated.Revision);
+        Assert.NotEqual(created.Revision, after.Revision);
+        Assert.Equal(rotated.Revision, after.Revision);
         Assert.Equal(RotatedEndpoint + "/", rotated.BaseUrl);
         Assert.Equal(RotatedEndpoint + "/", after.BaseUrl);
         Assert.NotEqual(original.Secret, after.Secret);
         Assert.Equal(RotatedKey, _protector.Unprotect(after.Secret));
         Assert.NotEqual(InitialKey, _protector.Unprotect(after.Secret));
         Assert.DoesNotContain(InitialKey, after.Secret, StringComparison.Ordinal);
+        Assert.DoesNotContain(RotatedKey, after.Secret, StringComparison.Ordinal);
+
+        var rotatedJson = JsonSerializer.Serialize(rotated, WebJson);
+        var rotatedListJson = JsonSerializer.Serialize(await _settings.ListAsync(default), WebJson);
+        foreach (var payload in new[] { rotatedJson, rotatedListJson })
+        {
+            Assert.Contains("\"hasApiKey\":true", payload, StringComparison.Ordinal);
+            Assert.DoesNotContain(RotatedKey, payload, StringComparison.Ordinal);
+            Assert.DoesNotContain(after.Secret, payload, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"apiKey\":", payload, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"apiKeySecret\":", payload, StringComparison.Ordinal);
+        }
+
+        var rotationRequestText = rotationRequest.ToString();
+        Assert.DoesNotContain(RotatedKey, rotationRequestText, StringComparison.Ordinal);
+        Assert.Contains("ApiKey = [protected]", rotationRequestText, StringComparison.Ordinal);
     }
 
     [Theory]
