@@ -89,7 +89,7 @@ public sealed class MobileLocationAggregationService
 
     /// <summary>
     /// 复用 GetTracksAsync 的既有分段输出，返回按设备分组的 move 段扁平列表
-    /// （疑似漂移点已从主 path 与里程剔除，与轨迹页口径一致）。供移动统计复用里程算法，避免复制。
+    /// （疑似漂移点已从主轨迹 path 与里程剔除，仅在 segment points 原始详情取证）。
     /// </summary>
     public async Task<IReadOnlyList<MobileMovementSegmentDto>> GetMovementSegmentsAsync(
         MobileLocationQueryRequest request,
@@ -294,6 +294,7 @@ public sealed class MobileLocationAggregationService
         var current = new List<MobileLocationPointEntity> { points[0] };
         var currentEvidence = PairEvidence.None;
         var lastCountedIndex = 0;
+        var pendingGapFlags = new List<string>();
         for (var index = 1; index < points.Count; index++)
         {
             if (driftPointIds.Contains(points[index].Id))
@@ -307,7 +308,9 @@ public sealed class MobileLocationAggregationService
             if (IsUnsupportedGap(precedent, points[index], gap)
                 || IsStayGapBreak(precedent, points[index], gap, currentEvidence))
             {
-                segments.Add(BuildSegment(current, KindOf(currentEvidence), driftPointIds, jumpPointIds, context, trackId));
+                segments.Add(BuildSegment(current, KindOf(currentEvidence), driftPointIds, jumpPointIds, context, trackId, pendingGapFlags));
+                var gapSeconds = Convert.ToInt64(gap.TotalSeconds);
+                pendingGapFlags = ["large-gap", $"large-gap:{gapSeconds}"];
                 current = [points[index]];
                 currentEvidence = PairEvidence.None;
                 lastCountedIndex = index;
@@ -323,7 +326,8 @@ public sealed class MobileLocationAggregationService
                 }
                 else if (classification.Evidence != currentEvidence)
                 {
-                    segments.Add(BuildSegment(current, KindOf(currentEvidence), driftPointIds, jumpPointIds, context, trackId));
+                    segments.Add(BuildSegment(current, KindOf(currentEvidence), driftPointIds, jumpPointIds, context, trackId, pendingGapFlags));
+                    pendingGapFlags = [];
                     current = [points[lastCountedIndex]];
                     currentEvidence = classification.Evidence;
                 }
@@ -333,7 +337,7 @@ public sealed class MobileLocationAggregationService
             lastCountedIndex = index;
         }
 
-        segments.Add(BuildSegment(current, KindOf(currentEvidence), driftPointIds, jumpPointIds, context, trackId));
+        segments.Add(BuildSegment(current, KindOf(currentEvidence), driftPointIds, jumpPointIds, context, trackId, pendingGapFlags));
         return segments;
     }
 
@@ -343,9 +347,14 @@ public sealed class MobileLocationAggregationService
         IReadOnlySet<Guid> driftPointIds,
         IReadOnlySet<Guid> jumpPointIds,
         MobileLocationQueryContext context,
-        string trackId)
+        string trackId,
+        IReadOnlyList<string>? leadingGapFlags = null)
     {
-        var displayPoints = points;
+        // 主轨迹 Path 排除疑似漂移点：现行 Web 直接连线 path 点，不读取点级 flags，
+        // 故必须在服务端剔除，漂移点仅经 segment points 原始详情取证（时间窗回读）。
+        var displayPoints = points.Where(point => !driftPointIds.Contains(point.Id)).ToList();
+        if (displayPoints.Count == 0)
+            displayPoints = points;
         var mainPointCount = points.Count(point => !driftPointIds.Contains(point.Id));
         var mainPoints = points.Where(point => !driftPointIds.Contains(point.Id)).ToList();
         var first = displayPoints[0];
@@ -353,10 +362,15 @@ public sealed class MobileLocationAggregationService
         var distanceMeters = kind == "move" ? MoveDistanceMeters(points, driftPointIds, jumpPointIds) : 0;
         var durationSeconds = DurationSeconds(first.RecordedAtUtc, last.RecordedAtUtc);
         var qualityFlags = SegmentQualityFlags(points, context, driftPointIds, jumpPointIds);
+        if (leadingGapFlags is { Count: > 0 })
+        {
+            qualityFlags = qualityFlags.Concat(leadingGapFlags).Distinct(StringComparer.Ordinal).ToList();
+        }
+
         var quality = qualityFlags.Count == 0 ? "usable" : "review";
 
         return new MobileLocationSegmentDto(
-            StableId("segment", first.Id, last.Id),
+            StableId("segment", points[0].Id, points[^1].Id),
             trackId,
             first.DeviceId,
             kind,
@@ -368,11 +382,11 @@ public sealed class MobileLocationAggregationService
             Math.Round(distanceMeters, 1),
             mainPointCount,
             durationSeconds <= 0 ? 0 : Math.Round(distanceMeters / durationSeconds, 3),
-            Math.Round(AverageAccuracyMeters(mainPoints.Count > 0 ? mainPoints : displayPoints), 1),
+            Math.Round(AverageAccuracyMeters(mainPoints.Count > 0 ? mainPoints : points), 1),
             Math.Round(mainPoints.Count == 0 ? 0 : mainPoints.Max(AccuracyMeters), 1),
             quality,
             qualityFlags,
-            Bounds(mainPoints.Count > 0 ? mainPoints : displayPoints),
+            Bounds(mainPoints.Count > 0 ? mainPoints : points),
             displayPoints.Select(point => MapPathPoint(point, jumpPointIds.Contains(point.Id), driftPointIds.Contains(point.Id))).ToList());
     }
 
@@ -501,9 +515,16 @@ public sealed class MobileLocationAggregationService
                 return false;
         }
 
-        return SamplingProfile(middle) is { } profile
-            && string.Equals(profile, SamplingProfile(last), StringComparison.OrdinalIgnoreCase)
-            && string.Equals(profile, SamplingProfile(first), StringComparison.OrdinalIgnoreCase);
+        // 旧记录缺 speed/bearing/samplingProfile 时以坐标、时间、精度和连续性为准：
+        // 三点齐备才要求档位一致，任一缺失档位不单独否决连续高速证据链。
+        var firstProfile = SamplingProfile(first);
+        var middleProfile = SamplingProfile(middle);
+        var lastProfile = SamplingProfile(last);
+        if (firstProfile is null || middleProfile is null || lastProfile is null)
+            return true;
+
+        return string.Equals(firstProfile, middleProfile, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(middleProfile, lastProfile, StringComparison.OrdinalIgnoreCase);
     }
 
     private static double BearingDegrees(MobileLocationPointEntity from, MobileLocationPointEntity to)
@@ -778,7 +799,10 @@ public sealed class MobileLocationAggregationService
             var gap = points[index].RecordedAtUtc - points[index - 1].RecordedAtUtc;
             if (IsUnsupportedGap(points[index - 1], points[index], gap))
             {
+                // 经现有 qualityFlags 字段承载缺失秒数（契约无新增时长字段）：
+                // large-gap 为向后兼容标记，large-gap:<seconds> 为可读回断言的实际时长。
                 flags.Add("large-gap");
+                flags.Add($"large-gap:{Convert.ToInt64(gap.TotalSeconds)}");
                 break;
             }
         }

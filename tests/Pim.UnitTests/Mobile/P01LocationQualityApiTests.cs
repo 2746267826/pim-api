@@ -98,7 +98,9 @@ public sealed class P01LocationQualityApiTests
         Assert.Equal(0d, movement.GetProperty("distanceMeters").GetDouble());
         Assert.Equal(JsonValueKind.Null, movement.GetProperty("maxSpeedMetersPerSecond").ValueKind);
 
-        // 取证通道：IncludeRejected=true 的 track/segment 能带出 rejected 点，
+        // 取证通道语义（与主轨迹区分）：IncludeRejected=true 是原始取证通道，
+        // tracks/segment path 保留 rejected 点供定位问题，但该通道不作为呈现主轨迹；
+        // 默认 IncludeRejected=false 才是主轨迹与主指标口径（上方已断言 rejected 不进入）。
         // segment points 回读完整原始字段。
         var forensicTracks = await GetTracksAsync(client, deviceId, start, end, includeRejected: true);
         var rejectedSegment = RequireSegmentContaining(forensicTracks, rejectedAt);
@@ -108,6 +110,8 @@ public sealed class P01LocationQualityApiTests
         Assert.Equal(120d, rejectedPathPoint.GetProperty("horizontalAccuracyMeters").GetDouble());
         Assert.Equal(31.230416, rejectedPathPoint.GetProperty("latitude").GetDouble(), 6);
         Assert.Equal(121.473701, rejectedPathPoint.GetProperty("longitude").GetDouble(), 6);
+        Assert.Contains(rejectedAt, AllPathTimes(forensicTracks));
+        Assert.Contains(acceptedAt, AllPathTimes(forensicTracks));
 
         var segmentId = rejectedSegment.GetProperty("id").GetString()!;
         var segmentReadBack = await GetSegmentAsync(
@@ -203,12 +207,12 @@ public sealed class P01LocationQualityApiTests
                 bearingDegrees: 45, bearingAccuracyDegrees: 2, speedAccuracyMetersPerSecond: 0.5));
 
         var tracks = await GetTracksAsync(client, deviceId, Base, Base.AddHours(1), includeRejected: false);
-        var pathTimes = AllMainPathTimes(tracks);
+        var pathTimes = AllPathTimes(tracks);
         var actual = string.Join(", ", pathTimes.Select(at => at.ToString("O")));
 
         Assert.True(
             !pathTimes.Contains(driftAt) && pathTimes.Contains(aAt) && pathTimes.Contains(bAt),
-            $"孤立漂移 O（{driftAt:O}）不得进入主轨迹（未标记点集合）；实际主轨迹时间: {actual}");
+            $"孤立漂移 O（{driftAt:O}）不得进入主轨迹 Path（服务端不得以 flags 标记代替排除）；实际主轨迹时间: {actual}");
     }
 
     [SkippableFact]
@@ -260,7 +264,7 @@ public sealed class P01LocationQualityApiTests
         var trackPointCount = tracks.EnumerateArray()
             .Sum(track => track.GetProperty("pointCount").GetInt32());
         var segmentPointCount = segmentReadBack.GetProperty("pointCount").GetInt32();
-        var pathTimes = MainPathTimes(segmentReadBack);
+        var pathTimes = PathTimes(segmentReadBack);
         var actual = $"trackPointCount={trackPointCount}; segmentPointCount={segmentPointCount}; "
             + $"path=[{string.Join(",", pathTimes.Select(at => at.ToString("O")))}]; "
             + $"trackDistance={trackDistance:0.###}; segmentDistance={segmentDistance:0.###}; "
@@ -350,6 +354,91 @@ public sealed class P01LocationQualityApiTests
     }
 
     [SkippableFact]
+    public async Task ContinuousHighSpeed_LegacyRecordsWithoutSpeedBearingProfile_FormMove()
+    {
+        var (db, factory) = await NewIsolatedHostAsync();
+        await using var _ = db;
+        using var factoryScope = factory;
+        var userId = await SeedUserAsync(factory);
+        var client = Authed(factory, userId);
+        const string deviceId = "p01-high-speed-legacy-device";
+
+        // 旧记录正对照：5 点同向、同间隔、合法精度，但缺 speed/bearing/samplingProfile，
+        // 仅以坐标、时间、精度和几何连续性判为连续移动。
+        var points = Enumerable.Range(0, 5)
+            .Select(index => Point(
+                deviceId,
+                Base.AddSeconds(index * 20),
+                12,
+                31.230416 + index * 0.0058,
+                121.473701,
+                speedMetersPerSecond: null,
+                rawJson: "{}",
+                bearingDegrees: null,
+                bearingAccuracyDegrees: null))
+            .ToArray();
+        var upload = await SubmitBatchAsync(client, points);
+        Assert.Equal(5, upload.GetProperty("acceptedCount").GetInt32());
+
+        var start = Base;
+        var end = Base.AddMinutes(5);
+        var tracks = await GetTracksAsync(client, deviceId, start, end, includeRejected: false);
+        var segments = AllSegments(tracks);
+        var expectedDistance = points
+            .Zip(points.Skip(1), (from, to) => DistanceMeters(from.Latitude, from.Longitude, to.Latitude, to.Longitude))
+            .Sum();
+        var trackDistance = tracks.EnumerateArray()
+            .Sum(track => track.GetProperty("distanceMeters").GetDouble());
+        var hasMove = segments.Any(segment => segment.GetProperty("kind").GetString() == "move");
+        var hasJumpFlag = segments.SelectMany(segment => StringList(segment, "qualityFlags")).Contains("jump-point");
+        var pathCount = segments.SelectMany(EnumeratePath).Count();
+        Assert.True(
+            hasMove && !hasJumpFlag && pathCount == 5 && Math.Abs(trackDistance - expectedDistance) < 200,
+            $"旧记录连续高速（缺 speed/bearing/profile）应按坐标/时间/精度/连续性形成 move；"
+            + $"hasMove={hasMove}, hasJumpFlag={hasJumpFlag}, pathCount={pathCount}, "
+            + $"trackDistance={trackDistance:0.###}, expectedDistance={expectedDistance:0.###}, segments={DescribeSegments(segments)}");
+    }
+
+    [SkippableFact]
+    public async Task ContinuousHighSpeed_LegacyRecordsWithDirectionBreak_RemainJumpExcluded()
+    {
+        var (db, factory) = await NewIsolatedHostAsync();
+        await using var _ = db;
+        using var factoryScope = factory;
+        var userId = await SeedUserAsync(factory);
+        var client = Authed(factory, userId);
+        const string deviceId = "p01-high-speed-legacy-break-device";
+
+        // 旧记录反对照：点距/间隔同为高速尺度，但方向在第 3 点折返，几何连续性不成立，
+        // 不得以缺字段为由整段豁免 jump 门限。
+        var latitudeSteps = new[] { 0.0, 0.0058, 0.0116, 0.0058, 0.0 };
+        var points = Enumerable.Range(0, 5)
+            .Select(index => Point(
+                deviceId,
+                Base.AddSeconds(index * 20),
+                12,
+                31.230416 + latitudeSteps[index],
+                121.473701,
+                speedMetersPerSecond: null,
+                rawJson: "{}",
+                bearingDegrees: null,
+                bearingAccuracyDegrees: null))
+            .ToArray();
+        var upload = await SubmitBatchAsync(client, points);
+        Assert.Equal(5, upload.GetProperty("acceptedCount").GetInt32());
+
+        var tracks = await GetTracksAsync(client, deviceId, Base, Base.AddMinutes(5), includeRejected: false);
+        var segments = AllSegments(tracks);
+        var trackDistance = tracks.EnumerateArray()
+            .Sum(track => track.GetProperty("distanceMeters").GetDouble());
+        var hasJumpFlag = segments.SelectMany(segment => StringList(segment, "qualityFlags")).Contains("jump-point");
+        Assert.True(
+            hasJumpFlag && trackDistance == 0,
+            $"旧记录高速方向折返不得被判为连续 move；hasJumpFlag={hasJumpFlag}, trackDistance={trackDistance:0.###}, "
+            + $"segments={DescribeSegments(segments)}");
+    }
+
+    [SkippableFact]
     public async Task SupportedShortGap_ConnectsMoveSegment()
     {
         var (db, factory) = await NewIsolatedHostAsync();
@@ -431,13 +520,16 @@ public sealed class P01LocationQualityApiTests
         var flags = segments.SelectMany(segment => StringList(segment, "qualityFlags"))
             .Concat(StringList(overview, "qualityFlags"))
             .ToList();
-        var hasMissingFlag = flags.Any(flag =>
-            flag.Contains("gap", StringComparison.OrdinalIgnoreCase)
-            || flag.Contains("missing", StringComparison.OrdinalIgnoreCase));
-        var hasBreakFlagOnGapSegment = gapSpanningSegments.Any(segment =>
-            StringList(segment, "qualityFlags").Any(flag =>
-                flag.Contains("gap", StringComparison.OrdinalIgnoreCase)
-                || flag.Contains("missing", StringComparison.OrdinalIgnoreCase)));
+        // 无条件要求：缺口两侧分段均须经现有 qualityFlags 字段读回 large-gap 与实际缺失秒数，
+        // 不以断点成立真空放行标记/时长要求。
+        var expectedGapFlag = $"large-gap:{(long)(bAt - aAt).TotalSeconds}";
+        var segmentsWithGapFlag = segments
+            .Count(segment => StringList(segment, "qualityFlags").Contains(expectedGapFlag));
+        var hasMissingFlag = flags.Contains(expectedGapFlag);
+        var hasBreakFlagOnGapSegment = segmentsWithGapFlag == segments.Count && segments.Count == 2;
+        var gapsAreBreakpoints = !spansGap
+            && segments.Count == 2
+            && segments.All(segment => segment.GetProperty("path").GetArrayLength() == 1);
         var movement = await GetMovementStatsAsync(client, deviceId, Base, Base.AddHours(1), includeRejected: false);
         var stays = overview.GetProperty("stayCount").GetInt32();
         var longestStaySeconds = overview.GetProperty("longestStaySeconds").GetInt64();
@@ -448,17 +540,15 @@ public sealed class P01LocationQualityApiTests
         var segmentDistance = segments.Sum(segment => segment.GetProperty("distanceMeters").GetDouble());
 
         Assert.True(
-            (!spansGap || hasMissingFlag)
-            && (!spansGap || hasBreakFlagOnGapSegment)
-            && (!spansGap || gapSpanningSegments.All(segment =>
-                segment.GetProperty("durationSeconds").GetInt64() <= TimeSpan.FromMinutes(5).TotalSeconds
-                || segment.GetProperty("quality").GetString() == "review"))
+            gapsAreBreakpoints
+            && hasMissingFlag
+            && hasBreakFlagOnGapSegment
             && longestStaySeconds < (long)TimeSpan.FromMinutes(30).TotalSeconds
             && trackDistance == 0
             && segmentDistance == 0
             && statsDistance == 0
             && maxSpeed is null,
-            $"证据不足的 40 分钟缺口不得连线、计里程、最高速度或 stay；实际 spansGap={spansGap}, gapEdgeSeconds={gapEdgeSeconds}, hasBreakFlagOnGapSegment={hasBreakFlagOnGapSegment}, "
+            $"证据不足的 40 分钟缺口必须断点且两侧分段读回 large-gap:{(long)(bAt - aAt).TotalSeconds}，并不得连线、计里程、最高速度或 stay；实际 spansGap={spansGap}, gapEdgeSeconds={gapEdgeSeconds}, gapsAreBreakpoints={gapsAreBreakpoints}, segmentsWithGapFlag={segmentsWithGapFlag}/{segments.Count}, hasBreakFlagOnGapSegment={hasBreakFlagOnGapSegment}, "
             + $"flags=[{string.Join(",", flags)}], stayCount={stays}, longestStaySeconds={longestStaySeconds}, "
             + $"track/segment/movement distance={trackDistance:0.###}/{segmentDistance:0.###}/{statsDistance:0.###}, "
             + $"maxSpeed={maxSpeed?.ToString("0.###") ?? "null"}, "
@@ -537,8 +627,17 @@ public sealed class P01LocationQualityApiTests
             var segmentTimes = PathTimes(segment);
             return segmentTimes.Contains(thirdAt) && segmentTimes.Contains(fourthAt);
         });
-        var hasGapMarker = flags.Any(flag => flag.Contains("gap", StringComparison.OrdinalIgnoreCase)
-            || flag.Contains("missing", StringComparison.OrdinalIgnoreCase));
+        var expectedGapFlag = $"large-gap:{(long)(fourthAt - thirdAt).TotalSeconds}";
+        var hasGapMarker = flags.Contains(expectedGapFlag);
+        var segmentsBorderingGap = segments
+            .Where(segment =>
+            {
+                var segmentTimes = PathTimes(segment);
+                return segmentTimes.Contains(thirdAt) || segmentTimes.Contains(fourthAt);
+            })
+            .ToList();
+        var gapBorderSegmentsCarryFlag = segmentsBorderingGap.Count == 2
+            && segmentsBorderingGap.All(segment => StringList(segment, "qualityFlags").Contains(expectedGapFlag));
         var segmentPages = new List<JsonElement>();
         foreach (var segment in segments)
             segmentPages.Add(await GetSegmentPointsAsync(
@@ -565,14 +664,16 @@ public sealed class P01LocationQualityApiTests
         var gapEdgeSeconds = (fourthAt - thirdAt).TotalSeconds;
         Assert.True(
             !coversGapEdge
-            && (!crossesGap || hasGapMarker)
+            && !crossesGap
+            && hasGapMarker
+            && gapBorderSegmentsCarryFlag
             && Math.Abs(trackDistance - expectedDistance) < 50
             && Math.Abs(segmentDistance - expectedDistance) < 50
             && Math.Abs(overviewDistance - expectedDistance) < 50
             && Math.Abs(movementDistance - expectedDistance) < 50
             && maxSpeed is not null && maxSpeed < 2,
-            $"30 分钟矛盾缺口不得跨线计入轨迹/分段/里程/最高速度；coversGapEdge={coversGapEdge}, gapEdgeSeconds={gapEdgeSeconds}, crossesGap={crossesGap}, "
-            + $"hasGapMarker={hasGapMarker}, flags=[{string.Join(",", flags)}], "
+            $"30 分钟矛盾缺口必须断点、两侧分段读回 large-gap:{(long)(fourthAt - thirdAt).TotalSeconds} 且不得跨线计入轨迹/分段/里程/最高速度；coversGapEdge={coversGapEdge}, gapEdgeSeconds={gapEdgeSeconds}, crossesGap={crossesGap}, "
+            + $"hasGapMarker={hasGapMarker}, gapBorderSegmentsCarryFlag={gapBorderSegmentsCarryFlag} ({segmentsBorderingGap.Count} segments), flags=[{string.Join(",", flags)}], "
             + $"distance track/segment/overview/movement={trackDistance:0.###}/{segmentDistance:0.###}/{overviewDistance:0.###}/{movementDistance:0.###}, "
             + $"expectedSupportedDistance={expectedDistance:0.###}, maxSpeed={maxSpeed?.ToString("0.###") ?? "null"}, "
             + $"segments={DescribeSegments(segments)}");
@@ -861,16 +962,6 @@ public sealed class P01LocationQualityApiTests
         => EnumeratePath(segment)
             .Select(point => point.GetProperty("recordedAtUtc").GetDateTimeOffset())
             .ToList();
-
-    private static List<DateTimeOffset> MainPathTimes(JsonElement segment)
-        => EnumeratePath(segment)
-            .Where(point => !StringList(point, "qualityFlags").Contains("suspected-drift")
-                && !StringList(point, "qualityFlags").Contains("jump-point"))
-            .Select(point => point.GetProperty("recordedAtUtc").GetDateTimeOffset())
-            .ToList();
-
-    private static List<DateTimeOffset> AllMainPathTimes(JsonElement tracks)
-        => AllSegments(tracks).SelectMany(MainPathTimes).ToList();
 
     private static List<DateTimeOffset> AllPathTimes(JsonElement tracks)
         => AllSegments(tracks).SelectMany(PathTimes).ToList();
