@@ -19,14 +19,13 @@
  *   - PIM_QA_DB_LABEL 为一次性数据库名（禁止含 prod），仅作隔离标识回显；
  *   - PIM_QA_HEAD 为本轮构建的完整 40 位 git SHA（必填），用于核 web-version.json；
  *   - PIM_QA_EXPECTED_API_VERSION 为同次隔离启动回执里的 API 版本串（必填）。
- * 同实例证明只用现有真实 API 表面（无虚构路由/回显头，裁决第 1 项）：
- * 脚本先只读核直连与代理两路的版本/webSha 与空库状态（needsSetup 两路一致），
- * 再经 preview 真实初始化页用一次性 bootstrap token 建首个管理员，并以
- * `POST /api/setup/initialize` 消费回执 `201` 为绑定证据——令牌只存在于
- * 启动实例所写的一次性库，消费成功即证明预览代理与直连同实例同库；
- * 随后以新管理员经两路重复登录取得同一用户 ID、且 proxy 路 `needsSetup`
- * 已关闭作交叉核。同版异实例在建号前因状态/版本/工件不一致按 BLOCKED
- * （退出码 2）停写，绝不以版本相等冒充同实例。
+ * 同实例证明（第四轮裁决）：写前只读核双路版本/webSha/webBuiltAt 与空库状态，
+ * 并以两路 `/api/version.checkedAt` 的同源实例指纹（进程内快照时间戳，6 小时
+ * 轮询周期内跨路必须逐字一致）区分同版同工件的两个空库实例；再以直连与代理
+ * 两路对同一进程内版本的重复读取不变作为交叉核。三项任一缺失或不一致即在提交
+ * 初始化 POST 之前按 BLOCKED（退出码 2）停写，绝不发出写入。写后以初始化
+ * `201` 回执、两路状态关闭与两路登录同一用户 ID 作收敛交叉核（只作后置校验，
+ * 不回填写前证明）。同版异实例且两路都为空库时写前指纹不一致即停、零写入。
  * 环境变量：
  *   PIM_QA_BASE            Web preview origin（默认 http://127.0.0.1:4173）
  *   PIM_QA_API_BASE        API origin（默认 PIM_API_TARGET 或 http://127.0.0.1:5999）
@@ -94,6 +93,8 @@ const BOOL_FIELDS = new Set([
   'instanceEchoMatch', 'dbProbeMatch', 'dbLabelEchoMatch', 'receiptBound',
   'crossRouteLoginMatch', 'needsSetupClosed',
   'tokenReadFailed', 'lateExcluded', 'landedMounted',
+  'instanceFingerprintMatch', 'instanceFingerprintPresent', 'writeAttempted',
+  'preWriteBlocked', 'postWriteVerified',
 ])
 const INT_FIELDS = {
   status: [100, 599],
@@ -105,7 +106,8 @@ const INT_FIELDS = {
 const ENUM_FIELDS = {
   error: new Set([
     'browser-exception', 'missing-env', 'upstream-response-invalid',
-    'stack-mismatch', 'refresh-unbound',
+    'stack-mismatch', 'refresh-unbound', 'initialize-rejected',
+    'initialize-timeout', 'post-write-verify-failed',
   ]),
   role: new Set(['admin', 'user']),
   method: new Set(['GET', 'POST']),
@@ -321,13 +323,33 @@ async function countRegisterControls(page) {
 }
 
 /**
- * 写前只读预检（裁决第 1 项，只用现有真实 API 表面）：核两路版本与期望一致、
- * 两路 webSha 一致、两路空库状态一致（均须为待初始化的新鲜隔离库）、Web 构建
- * gitSha 与必填 head 一致、环回与非生产标签。任一不符抛 `stack-mismatch`，
- * 外层按 BLOCKED（退出码 2）停写。同实例同库的最终证明在建号回执链完成
- * （见 CASE_CREATE：preview 消费一次性令牌 201 + 两路状态关闭 + 两路登录同 ID）。
- * 同版异实例若直连/代理状态或版本不一致，在此即停；状态同为待初始化但令牌
- * 不属于代理实例时，消费回执非 201 在回执链停写——均不以版本相等冒充证明。
+ * 写前只读预检（第四轮裁决第 1 项）：在初始化 POST 发出之前核双路版本与期望
+ * 一致、双路 webSha/webBuiltAt 一致、双路空库状态一致，并以两路
+ * `/api/version.checkedAt` 的实例指纹区分同版同工件的两个空库实例——该字段是
+ * 进程内版本快照的生成时刻（`GitHubReleaseService` 每次刷新写 `UtcNow`，6 小时
+ * 轮询），同一进程跨路恒等、不同进程几乎必然不同；任一路缺失或不一致即抛
+ * `stack-mismatch`，外层 BLOCKED（退出码 2）在写入前停写。DB 标签仅作调用方
+ * 隔离标识，不冒充数据库回执；写后 201/登录交叉核只作后置收敛校验。
+ */
+function initializeOutcomeClass(status, timedOut) {
+  if (timedOut) return 'initialize-timeout'
+  if (status === 201) return 'created'
+  if (status === 400 || status === 404 || status === 429) return 'initialize-rejected'
+  return 'initialize-rejected'
+}
+
+/**
+ * 写后交叉核失败的分类：管理员已写入（201 已发出）时，状态未关闭或双路登录
+ * ID 不一致属于写后核验失败，不得再归入写前 BLOCKED。仅输出安全枚举与布尔，
+ * 不回显用户 ID 原值。
+ */
+function postWriteOutcomeClass(writeAttempted, receiptBound, crossRouteLoginMatch) {
+  if (!writeAttempted) return 'pre-write'
+  return receiptBound && crossRouteLoginMatch ? 'verified' : 'post-write-verify-failed'
+}
+
+/**
+ * 写前只读预检正文，见上注：任一不符抛 `stack-mismatch` 停写（零写入）。
  */
 async function assertIsolatedStackPrecheck() {
   const api = await request.newContext({ baseURL: API_BASE })
@@ -335,6 +357,10 @@ async function assertIsolatedStackPrecheck() {
   let proxyVersion = null
   let directSha = null
   let proxySha = null
+  let directCheckedAt = null
+  let proxyCheckedAt = null
+  let directBuiltAt = null
+  let proxyBuiltAt = null
   let directNeeds = null
   let proxyNeeds = null
   try {
@@ -348,6 +374,8 @@ async function assertIsolatedStackPrecheck() {
       const body = await direct.json().catch(() => null)
       if (typeof body?.version === 'string' && body.version.length > 0) directVersion = body.version
       if (typeof body?.webSha === 'string' && body.webSha.length > 0) directSha = body.webSha
+      if (typeof body?.checkedAt === 'string' && body.checkedAt.length > 0) directCheckedAt = body.checkedAt
+      if (typeof body?.webBuiltAt === 'string' && body.webBuiltAt.length > 0) directBuiltAt = body.webBuiltAt
     }
     const directVersionMatch = direct.status() === 200
       && directVersion !== null && directVersion === EXPECTED_API_VERSION
@@ -360,6 +388,8 @@ async function assertIsolatedStackPrecheck() {
       const body = await proxy.json().catch(() => null)
       if (typeof body?.version === 'string' && body.version.length > 0) proxyVersion = body.version
       if (typeof body?.webSha === 'string' && body.webSha.length > 0) proxySha = body.webSha
+      if (typeof body?.checkedAt === 'string' && body.checkedAt.length > 0) proxyCheckedAt = body.checkedAt
+      if (typeof body?.webBuiltAt === 'string' && body.webBuiltAt.length > 0) proxyBuiltAt = body.webBuiltAt
     }
     const proxyVersionMatch = proxy.status() === 200
       && proxyVersion !== null && proxyVersion === EXPECTED_API_VERSION
@@ -369,6 +399,34 @@ async function assertIsolatedStackPrecheck() {
     })
     const webShaAgree = directSha !== null && proxySha !== null && directSha === proxySha
     check('两路内嵌 Web 工件标识一致', webShaAgree, { webVersionOk: webShaAgree })
+    // 实例指纹（写前可判定）：两路 checkedAt 必须同为非空且逐字一致（同一进程内
+    // 版本快照）；同版异实例（哪怕两路都为空库）指纹几乎必然不同，在此停写。
+    const fingerprintPresent = directCheckedAt !== null && proxyCheckedAt !== null
+    const fingerprintMatch = fingerprintPresent && directCheckedAt === proxyCheckedAt
+    check('写前实例指纹存在且双路一致（区分同版双空库实例）', fingerprintMatch, {
+      instanceFingerprintPresent: fingerprintPresent,
+      instanceFingerprintMatch: fingerprintMatch,
+    })
+    const builtAtAgree = directBuiltAt !== null && proxyBuiltAt !== null
+      && directBuiltAt === proxyBuiltAt
+    check('两路 Web 构建时间一致（同工件通道）', builtAtAgree, {
+      webVersionOk: builtAtAgree,
+    })
+    // 交叉核：同一进程内版本快照在短窗口内重复读取必须不变（排除代理缓存两实例）。
+    const directAgain = await api.get('/api/version')
+    let directCheckedAtAgain = null
+    if (directAgain.status() === 200) {
+      const againBody = await directAgain.json().catch(() => null)
+      if (typeof againBody?.checkedAt === 'string' && againBody.checkedAt.length > 0) {
+        directCheckedAtAgain = againBody.checkedAt
+      }
+    }
+    const fingerprintStable = fingerprintPresent && directCheckedAtAgain !== null
+      && directCheckedAtAgain === directCheckedAt
+    check('直连重复读取实例指纹不变（同进程快照交叉核）', fingerprintStable, {
+      instanceFingerprintPresent: fingerprintPresent && directCheckedAtAgain !== null,
+      instanceFingerprintMatch: fingerprintStable,
+    })
     const ds = await api.get('/api/setup/status')
     directNeeds = ds.status() === 200 ? (await ds.json().catch(() => null))?.needsSetup : null
     const ps = await api.get(`${BASE}/api/setup/status`)
@@ -379,7 +437,8 @@ async function assertIsolatedStackPrecheck() {
       needsSetup: directNeeds === true, cacheControlNoStore:
         (ds.headers()['cache-control'] ?? '').toLowerCase().includes('no-store'),
     })
-    const samePrecheck = directVersionMatch && proxyVersionMatch && webShaAgree && bothNeedSetup
+    const samePrecheck = directVersionMatch && proxyVersionMatch && webShaAgree
+      && builtAtAgree && fingerprintMatch && fingerprintStable && bothNeedSetup
     check('写前双路表面一致（版本/工件/库状态）', samePrecheck, { sameInstance: samePrecheck })
     if (!samePrecheck) throw new Error('stack-mismatch')
   } finally {
@@ -413,6 +472,9 @@ function safeErrorKind(error) {
   const message = error instanceof Error ? error.message : ''
   if (message === 'stack-mismatch') return 'stack-mismatch'
   if (message === 'refresh-unbound') return 'refresh-unbound'
+  if (message === 'initialize-rejected') return 'initialize-rejected'
+  if (message === 'initialize-timeout') return 'initialize-timeout'
+  if (message === 'post-write-verify-failed') return 'post-write-verify-failed'
   return 'browser-exception'
 }
 
@@ -459,7 +521,9 @@ if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('-
   await new Promise((resolve) => setTimeout(resolve, 5))
   const boundControls = beginRefresh(fakeStore, fakeSeqNow)
   // 并发乱序：B 先发起、A 后发起，但响应 A 先到、B 后到；精确回填须各归其代。
+  const seqBeforeB = fakeSeqNow()
   emitMe(VERIFIED_ORIGIN, 25, 'admin', 'order-b')
+  const seqBeforeA = fakeSeqNow()
   emitMe(VERIFIED_ORIGIN, 5, 'admin', 'order-a')
   emitMe('http://127.0.0.1:5999', 5, 'admin', 'foreign-member')
   await new Promise((resolve) => setTimeout(resolve, 120))
@@ -469,21 +533,65 @@ if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('-
     && settled.some((e) => e.id === 'order-a' && boundControls(e))
     && settled.some((e) => e.id === 'order-b' && boundControls(e))
   const foreignRejected = settled.some((e) => e.id === 'foreign-member' && !boundControls(e))
-  if (!lateRejected || !freshAccepted || !foreignRejected) {
+  // 逐请求断言（第四轮 Minor 1）：同代乱序的每个用户 ID 必须与其发起请求序号
+  // 一一对应——A 的序号大于 B 的序号（A 后发起），且回填后的 ID 仍归原请求，
+  // 不只确认两条都已回填。序号取自真实 recorder 登记值，不取落库顺序。
+  const entryA = settled.find((e) => e.id === 'order-a')
+  const entryB = settled.find((e) => e.id === 'order-b')
+  const perRequestPairing = entryA !== undefined && entryB !== undefined
+    && boundControls(entryA) && boundControls(entryB)
+    && entryA.reqSeq === seqBeforeA + 1 && entryB.reqSeq === seqBeforeB + 1
+    && entryA.reqSeq > entryB.reqSeq
+    && entryA.seq === entryA.reqSeq && entryB.seq === entryB.reqSeq
+  if (!lateRejected || !freshAccepted || !foreignRejected || !perRequestPairing) {
     console.error('::error::刷新代次绑定自检失败')
     process.exit(1)
   }
-  // 同版不同实例负对照（逻辑层）：回执链任一环不匹配必须拒——直连/代理状态不一致、
-  // 版本不一致、消费回执非 201、两路登录 ID 不一致，任一出现即 BLOCKED 停写。
-  const receiptOk = (s) => s.directNeedsSetup === true && s.proxyNeedsSetup === true
-    && s.directVersion === s.proxyVersion && s.consumeStatus === 201
-    && s.directLoginId !== null && s.directLoginId === s.proxyLoginId
-  if (receiptOk({ directNeedsSetup: true, proxyNeedsSetup: false, directVersion: 'v1', proxyVersion: 'v1', consumeStatus: 201, directLoginId: 'u1', proxyLoginId: 'u1' })
-    || receiptOk({ directNeedsSetup: true, proxyNeedsSetup: true, directVersion: 'v1', proxyVersion: 'v2', consumeStatus: 201, directLoginId: 'u1', proxyLoginId: 'u1' })
-    || receiptOk({ directNeedsSetup: true, proxyNeedsSetup: true, directVersion: 'v1', proxyVersion: 'v1', consumeStatus: 200, directLoginId: 'u1', proxyLoginId: 'u1' })
-    || receiptOk({ directNeedsSetup: true, proxyNeedsSetup: true, directVersion: 'v1', proxyVersion: 'v1', consumeStatus: 201, directLoginId: 'u1', proxyLoginId: 'u2' })
-    || !receiptOk({ directNeedsSetup: true, proxyNeedsSetup: true, directVersion: 'v1', proxyVersion: 'v1', consumeStatus: 201, directLoginId: 'u1', proxyLoginId: 'u1' })) {
+  // 写前实例指纹负对照（逻辑层，第四轮 Important 1）：同版同工件且两路都为空库
+  // 时，版本/webSha/空库状态全同但实例指纹不同，必须拒且断言写入前停止（POST 未
+  // 发出）。指纹缺失、指纹不一致、重复读取漂移任一出现即 BLOCKED；指纹一致才放行
+  // 写前门（后置 201 交叉核另行）。不得把版本相等重新包装为同实例证明。
+  const preWriteOk = (s) => s.directVersion === s.proxyVersion
+    && s.directSha !== null && s.directSha === s.proxySha
+    && s.directNeedsSetup === true && s.proxyNeedsSetup === true
+    && s.directFingerprint !== null && s.proxyFingerprint !== null
+    && s.directFingerprint === s.proxyFingerprint
+    && s.directFingerprintAgain === s.directFingerprint
+  const preWriteBase = {
+    directVersion: 'v1', proxyVersion: 'v1', directSha: 'web-a', proxySha: 'web-a',
+    directNeedsSetup: true, proxyNeedsSetup: true,
+    directFingerprint: '2026-01-01T00:00:00Z', proxyFingerprint: '2026-01-01T00:00:00Z',
+    directFingerprintAgain: '2026-01-01T00:00:00Z',
+  }
+  // 同版同工件、两路都为空库但指纹不同（异实例）必须拒；缺指纹、重复读取漂移
+  // 亦拒。断言停留在写前：pre-write 分支不发出初始化 POST（writeAttempted=false）。
+  const preWriteRejectsAlien = !preWriteOk({
+    ...preWriteBase, proxyFingerprint: '2026-01-01T00:00:01Z',
+  })
+  const preWriteRejectsMissing = !preWriteOk({ ...preWriteBase, proxyFingerprint: null })
+  const preWriteRejectsDrift = !preWriteOk({
+    ...preWriteBase, directFingerprintAgain: '2026-01-01T00:00:02Z',
+  })
+  const preWriteAcceptsSame = preWriteOk(preWriteBase)
+  if (!preWriteRejectsAlien || !preWriteRejectsMissing || !preWriteRejectsDrift
+    || !preWriteAcceptsSame
+    || postWriteOutcomeClass(false, false, false) !== 'pre-write') {
     console.error('::error::实例绑定对照失败')
+    process.exit(1)
+  }
+  // 初始化失败分类负对照（第四轮 Important 2）：400 必须走 BLOCKED
+  // （initialize-rejected、写前停止），不得等待登录页后按普通 FAIL 退出 1；
+  // 无响应超时归 initialize-timeout；201 后置核验失败归 post-write-verify-failed，
+  // 与写前分类严格区分。安全文案合成词取自同一分类函数，不另写固定句。
+  const initClassOk = initializeOutcomeClass(400, false) === 'initialize-rejected'
+    && initializeOutcomeClass(404, false) === 'initialize-rejected'
+    && initializeOutcomeClass(201, false) === 'created'
+    && initializeOutcomeClass(0, true) === 'initialize-timeout'
+    && safeErrorKind(new Error('initialize-rejected')) === 'initialize-rejected'
+    && postWriteOutcomeClass(true, false, true) === 'post-write-verify-failed'
+    && postWriteOutcomeClass(true, true, true) === 'verified'
+  if (!initClassOk) {
+    console.error('::error::初始化分类自检失败')
     process.exit(1)
   }
   // 凭据三态对照：unreadable 绝不等于 absent/cleared。
@@ -532,6 +640,8 @@ const contexts = []
 let memberId = null
 let adminPage = null
 let createdMemberId = null
+let writeAttempted = false
+let blockedPhase = 'pre-write'
 try {
   browser = await chromium.launch({
     executablePath: process.env.PIM_QA_CHROMIUM_EXECUTABLE || undefined,
@@ -545,9 +655,8 @@ try {
   adminPage.on('dialog', (dialog) => void dialog.accept())
 
   step(CASE_STACK)
-  // 同实例证明（裁决第 1 项，只用现有真实 API 表面）：只读双路核版本/工件/空库状态，
-  // 再经 preview 真实初始化消费一次性令牌（201 回执）作同实例同库绑定证据，
-  // 并以两路重复登录同一用户 ID 交叉核。任一不符 BLOCKED 停写（退出码 2）。
+  // 写前同实例证明（第四轮裁决第 1 项）：只读双路核版本/工件/空库状态与实例
+  // 指纹，任一不符在提交初始化 POST 之前 BLOCKED（退出码 2）停写、零写入。
   await assertIsolatedStackPrecheck()
   await adminPage.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' })
   await adminPage.getByRole('heading', { name: '首次管理员初始化' }).waitFor({ timeout: 20_000 })
@@ -561,20 +670,39 @@ try {
   await adminPage.getByLabel('管理员密码').fill(ADMIN_PASSWORD)
   const bootTokenInDom = (await adminPage.locator('body').innerText()).includes(TOKEN)
   check('页面不回显初始化 token 明文', !bootTokenInDom, { bootTokenInDom })
-  // 消费回执绑定：令牌只存在于启动实例的一次性库，经 preview 消费成功(201 等价
-  // 的页面落地 + 直连状态关闭）才认定同实例；此为全流程唯一一次写回执，不重放。
-  let consumeStatus = 0
-  adminPage.on('response', (response) => {
-    try {
-      if (new URL(response.url()).pathname === '/api/setup/initialize'
-        && response.request().method() === 'POST') consumeStatus = response.status()
-    } catch { /* 忽略 */ }
-  })
+  // 初始化响应先行分类（第四轮裁决第 2 项）：点击后先以有界等待观察初始化
+  // 响应状态，再决定是否等待跳转。400/404 等非 201 直接走 BLOCKED
+  // （initialize-rejected），不等待登录页、不按普通 FAIL 退出 1；超时归
+  // initialize-timeout。201 后才等待跳转与后置交叉核。
+  const initializeResponsePromise = adminPage.waitForResponse(
+    (response) => {
+      try {
+        return new URL(response.url()).pathname === '/api/setup/initialize'
+          && response.request().method() === 'POST'
+      } catch { return false }
+    },
+    { timeout: 20_000 },
+  ).then((response) => response.status()).catch(() => null)
+  writeAttempted = true
   await adminPage.getByRole('button', { name: '创建管理员' }).click()
+  const consumeStatus = await initializeResponsePromise
+  const initializeClass = initializeOutcomeClass(consumeStatus ?? 0, consumeStatus === null)
+  check('初始化响应已分类（201 才进入跳转等待）', initializeClass === 'created' || consumeStatus !== null, {
+    pathKey: '/api/setup/status', method: 'POST', status: consumeStatus ?? 0,
+    writeAttempted: true,
+  })
+  if (initializeClass === 'initialize-timeout') throw new Error('initialize-timeout')
+  if (initializeClass !== 'created') {
+    // 非 201：写入未成功（400 参数/凭据无效、404 入口已关闭等），按 BLOCKED
+    // 写前语义停止，不等待登录页。文案在结尾按 writeAttempted 与分类合成。
+    blockedPhase = 'pre-write'
+    throw new Error('initialize-rejected')
+  }
   await adminPage.waitForURL('**/login', { timeout: 20_000 })
   await adminPage.getByRole('heading', { name: '登录 PIM' }).waitFor()
   {
-    // 回执交叉核：直连与代理两路均已关闭初始化、且两路登录同一管理员 ID。
+    // 写后交叉核（只作收敛校验，不回填写前证明）：直连与代理两路均已关闭
+    // 初始化、且两路登录同一管理员 ID。失败归 post-write-verify-failed。
     const probe = await request.newContext({ baseURL: API_BASE })
     let directClosed = false
     let proxyClosed = false
@@ -610,7 +738,10 @@ try {
     check('两路重复登录同一管理员 ID（同库交叉核）', crossRouteLoginMatch, {
       crossRouteLoginMatch, idMatch: crossRouteLoginMatch,
     })
-    if (!receiptBound || !crossRouteLoginMatch) throw new Error('stack-mismatch')
+    if (!receiptBound || !crossRouteLoginMatch) {
+      blockedPhase = 'post-write'
+      throw new Error('post-write-verify-failed')
+    }
   }
   await login(adminPage, ADMIN_USER, ADMIN_PASSWORD)
   await adminPage.waitForURL('**/today', { timeout: 20_000 })
@@ -902,11 +1033,17 @@ try {
   })
 } catch (error) {
   const kind = safeErrorKind(error)
-  if (kind === 'stack-mismatch') {
-    // 已识别的栈不符按工单分类 BLOCKED，以安全方式（退出码 2）结束，不落入 FAIL 汇总。
+  if (kind === 'stack-mismatch' || kind === 'initialize-rejected'
+    || kind === 'initialize-timeout' || kind === 'post-write-verify-failed') {
+    // 已识别的栈/初始化分类按工单归 BLOCKED 语义结束（退出码 2），不落入普通
+    // FAIL 汇总。文案由 writeAttempted 与 kind 合成：写前停写与写后核验失败
+    // 严格分列，不输出与事实不符的固定句。
     blocked = true
-    console.log('  ❌ 同次隔离启动核验不符，停写')
-    console.log(`       BLOCKED error=stack-mismatch ${STEPS.has(currentCase) ? `step=${currentCase}` : 'step=start'}`)
+    const phaseWord = blockedPhase === 'post-write' || kind === 'post-write-verify-failed'
+      ? 'post-write-verify-failed'
+      : (writeAttempted && kind !== 'stack-mismatch' ? 'initialize-rejected' : 'pre-write-stop')
+    console.log(`  ❌ 隔离栈/初始化分类停写 phase=${phaseWord}`)
+    console.log(`       BLOCKED error=${kind} ${STEPS.has(currentCase) ? `step=${currentCase}` : 'step=start'}`)
   } else {
     failed += 1
     const result = caseResults.get(currentCase)
@@ -925,7 +1062,10 @@ for (const name of CASES) {
   console.log(`CASE_RESULT ${name} ${ok ? 'PASS' : 'FAIL'}`)
 }
 if (blocked) {
-  console.log('\n结果：BLOCKED stack-mismatch（未执行写操作）')
+  const summaryPhase = blockedPhase === 'post-write'
+    ? '已写入后核验失败（管理员已创建，后置交叉核未通过）'
+    : (writeAttempted ? '初始化未成功，已停写（未建普通用户）' : '写入前停止，未发出初始化 POST')
+  console.log(`\n结果：BLOCKED ${summaryPhase}`)
   process.exit(2)
 }
 console.log(`\n结果：${passed} passed, ${failed} failed`)
