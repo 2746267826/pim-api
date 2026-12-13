@@ -12,18 +12,10 @@ public sealed class MobileLocationAggregationService
 {
     private static readonly TimeSpan TrackGapThreshold = TimeSpan.FromHours(2);
 
-    // 缺口按采样节奏判定：相邻间隔超过期望节奏数倍即为缺样，证据不足时断点而非连线。
-    private static readonly TimeSpan SupportedGapLimit = TimeSpan.FromMinutes(5);
-    private static readonly TimeSpan UnsupportedGapThreshold = TimeSpan.FromMinutes(15);
-    private static readonly TimeSpan StayGapBreakThreshold = TimeSpan.FromMinutes(6);
-
     private const double NoiseDisplacementFloorMeters = 30;
     private const double StaySpeedThresholdMetersPerSecond = 0.3;
     private const double MoveSpeedThresholdMetersPerSecond = 1.0;
     private const double JumpSpeedThresholdMetersPerSecond = 30;
-    private const double HighSpeedEvidenceDirectionToleranceDegrees = 45;
-    private const double HighSpeedEvidenceSpeedToleranceRatio = 0.5;
-    private const double SupportedGapMaxSpeedMetersPerSecond = 3.5;
     private const double EarthRadiusMeters = 6371000;
 
     private readonly PimDbContext _db;
@@ -52,10 +44,7 @@ public sealed class MobileLocationAggregationService
         var usablePoints = rawPoints.Where(point => IsUsable(point, context)).ToList();
         var gaps = CountLargeGaps(usablePoints);
         var qualityFlags = QualityFlags(rawPoints, usablePoints, context, gaps).ToList();
-        var hasDrift = HasDriftPoints(usablePoints);
-        if (hasDrift)
-            qualityFlags.Add("suspected-drift");
-        if (HasJumpPoints(usablePoints) || hasDrift)
+        if (HasJumpPoints(usablePoints))
             qualityFlags.Add("jump-point");
         qualityFlags = qualityFlags.Distinct(StringComparer.Ordinal).ToList();
         var rejectedCount = rawPoints.Count - usablePoints.Count;
@@ -89,7 +78,7 @@ public sealed class MobileLocationAggregationService
 
     /// <summary>
     /// 复用 GetTracksAsync 的既有分段输出，返回按设备分组的 move 段扁平列表
-    /// （疑似漂移点已从主 path 与里程剔除，与轨迹页口径一致）。供移动统计复用里程算法，避免复制。
+    /// （jump 点已剔除，与轨迹页口径一致）。供移动统计复用里程算法，避免复制。
     /// </summary>
     public async Task<IReadOnlyList<MobileMovementSegmentDto>> GetMovementSegmentsAsync(
         MobileLocationQueryRequest request,
@@ -105,18 +94,6 @@ public sealed class MobileLocationAggregationService
                 segment.EndUtc,
                 segment.DistanceMeters))
             .ToList();
-    }
-
-    /// <summary>
-    /// 返回窗口内疑似漂移点 ID，与主轨迹剔除口径一致。供移动统计最高速度排除漂移点上报速度。
-    /// </summary>
-    public async Task<IReadOnlySet<Guid>> GetDriftPointIdsAsync(
-        MobileLocationQueryRequest request,
-        CancellationToken ct = default)
-    {
-        var context = _queryService.Normalize(request);
-        var points = await LoadUsablePointsForDriftAsync(context, ct);
-        return MarkDriftPoints(points);
     }
 
     public async Task<MobileLocationSegmentDto?> GetSegmentAsync(
@@ -143,13 +120,12 @@ public sealed class MobileLocationAggregationService
         if (segment is null)
             return new MobileLocationSegmentPointPageDto([], null, false);
 
-        var points = await LoadRawPointsAsync(context, ct);
         var segmentPointIds = segment.Path
             .Select(point => Guid.Parse(point.Id))
             .ToHashSet();
+        var points = await LoadRawPointsAsync(context, ct);
         var segmentPoints = points
-            .Where(point => IsInSegmentTimeWindow(point, segment)
-                || segmentPointIds.Contains(point.Id))
+            .Where(point => segmentPointIds.Contains(point.Id))
             .OrderBy(point => point.RecordedAtUtc)
             .ThenBy(point => point.Id)
             .ToList();
@@ -171,11 +147,7 @@ public sealed class MobileLocationAggregationService
             ? page[^1].Id.ToString()
             : null;
 
-        var driftPointIds = DriftPointIdsInWindow(points, segment);
-        return new MobileLocationSegmentPointPageDto(
-            page.Select(point => MapPoint(point, driftPointIds.Contains(point.Id))).ToList(),
-            nextCursor,
-            hasMore);
+        return new MobileLocationSegmentPointPageDto(page.Select(MapPoint).ToList(), nextCursor, hasMore);
     }
 
     private async Task<List<MobileLocationPointEntity>> LoadRawPointsAsync(
@@ -206,14 +178,6 @@ public sealed class MobileLocationAggregationService
         return points
             .Where(point => context.IncludeRejected || IsUsable(point, context))
             .ToList();
-    }
-
-    private async Task<List<MobileLocationPointEntity>> LoadUsablePointsForDriftAsync(
-        MobileLocationQueryContext context,
-        CancellationToken ct)
-    {
-        var points = await LoadRawPointsAsync(context, ct);
-        return points.Where(point => IsUsable(point, context)).ToList();
     }
 
     private static IReadOnlyList<MobileLocationTrackDto> BuildTracks(
@@ -253,18 +217,8 @@ public sealed class MobileLocationAggregationService
         var last = points[^1];
         var trackId = StableId("track", first.Id, last.Id);
         var segments = BuildSegments(points, context, trackId);
-        var mainPoints = segments.SelectMany(segment => segment.Path)
-            .Select(pathPoint => points.FirstOrDefault(point =>
-                point.Id.ToString() == pathPoint.Id))
-            .Where(point => point is not null)
-            .Select(point => point!)
-            .DistinctBy(point => point.Id)
-            .OrderBy(point => point.RecordedAtUtc)
-            .ThenBy(point => point.Id)
-            .ToList();
-        var bounds = Bounds(mainPoints.Count > 0 ? mainPoints : points);
+        var bounds = Bounds(points);
         var flags = segments.SelectMany(segment => segment.QualityFlags).Distinct(StringComparer.Ordinal).ToList();
-        var mainPointCount = segments.Sum(segment => segment.PointCount);
 
         return new MobileLocationTrackDto(
             trackId,
@@ -273,7 +227,7 @@ public sealed class MobileLocationAggregationService
             last.RecordedAtUtc,
             Math.Round(segments.Sum(segment => segment.DistanceMeters), 1),
             DurationSeconds(first.RecordedAtUtc, last.RecordedAtUtc),
-            mainPointCount,
+            points.Count,
             segments.Count,
             bounds,
             flags,
@@ -286,35 +240,15 @@ public sealed class MobileLocationAggregationService
         string trackId)
     {
         if (points.Count <= 1)
-            return [BuildSegment(points, "stay", new HashSet<Guid>(), new HashSet<Guid>(), context, trackId)];
+            return [BuildSegment(points, "stay", new HashSet<Guid>(), context, trackId)];
 
-        var driftPointIds = MarkDriftPoints(points);
-        var jumpPointIds = MarkJumpPoints(points, driftPointIds);
+        var jumpPointIds = MarkJumpPoints(points);
         var segments = new List<MobileLocationSegmentDto>();
         var current = new List<MobileLocationPointEntity> { points[0] };
         var currentEvidence = PairEvidence.None;
-        var lastCountedIndex = 0;
         for (var index = 1; index < points.Count; index++)
         {
-            if (driftPointIds.Contains(points[index].Id))
-            {
-                current.Add(points[index]);
-                continue;
-            }
-
-            var gap = points[index].RecordedAtUtc - points[lastCountedIndex].RecordedAtUtc;
-            var precedent = points[lastCountedIndex];
-            if (IsUnsupportedGap(precedent, points[index], gap)
-                || IsStayGapBreak(precedent, points[index], gap, currentEvidence))
-            {
-                segments.Add(BuildSegment(current, KindOf(currentEvidence), driftPointIds, jumpPointIds, context, trackId));
-                current = [points[index]];
-                currentEvidence = PairEvidence.None;
-                lastCountedIndex = index;
-                continue;
-            }
-
-            var classification = ClassifyPair(points, lastCountedIndex, index, currentEvidence);
+            var classification = ClassifyPair(points[index - 1], points[index], currentEvidence);
             if (classification.Evidence != PairEvidence.None)
             {
                 if (currentEvidence == PairEvidence.None)
@@ -323,36 +257,31 @@ public sealed class MobileLocationAggregationService
                 }
                 else if (classification.Evidence != currentEvidence)
                 {
-                    segments.Add(BuildSegment(current, KindOf(currentEvidence), driftPointIds, jumpPointIds, context, trackId));
-                    current = [points[lastCountedIndex]];
+                    segments.Add(BuildSegment(current, KindOf(currentEvidence), jumpPointIds, context, trackId));
+                    current = [points[index - 1]];
                     currentEvidence = classification.Evidence;
                 }
             }
 
             current.Add(points[index]);
-            lastCountedIndex = index;
         }
 
-        segments.Add(BuildSegment(current, KindOf(currentEvidence), driftPointIds, jumpPointIds, context, trackId));
+        segments.Add(BuildSegment(current, KindOf(currentEvidence), jumpPointIds, context, trackId));
         return segments;
     }
 
     private static MobileLocationSegmentDto BuildSegment(
         List<MobileLocationPointEntity> points,
         string kind,
-        IReadOnlySet<Guid> driftPointIds,
         IReadOnlySet<Guid> jumpPointIds,
         MobileLocationQueryContext context,
         string trackId)
     {
-        var displayPoints = points;
-        var mainPointCount = points.Count(point => !driftPointIds.Contains(point.Id));
-        var mainPoints = points.Where(point => !driftPointIds.Contains(point.Id)).ToList();
-        var first = displayPoints[0];
-        var last = displayPoints[^1];
-        var distanceMeters = kind == "move" ? MoveDistanceMeters(points, driftPointIds, jumpPointIds) : 0;
+        var first = points[0];
+        var last = points[^1];
+        var distanceMeters = kind == "move" ? MoveDistanceMeters(points, jumpPointIds) : 0;
         var durationSeconds = DurationSeconds(first.RecordedAtUtc, last.RecordedAtUtc);
-        var qualityFlags = SegmentQualityFlags(points, context, driftPointIds, jumpPointIds);
+        var qualityFlags = SegmentQualityFlags(points, context, jumpPointIds);
         var quality = qualityFlags.Count == 0 ? "usable" : "review";
 
         return new MobileLocationSegmentDto(
@@ -366,57 +295,22 @@ public sealed class MobileLocationAggregationService
             LocalLabel(last.RecordedAtUtc, context.Range.Timezone),
             durationSeconds,
             Math.Round(distanceMeters, 1),
-            mainPointCount,
+            points.Count,
             durationSeconds <= 0 ? 0 : Math.Round(distanceMeters / durationSeconds, 3),
-            Math.Round(AverageAccuracyMeters(mainPoints.Count > 0 ? mainPoints : displayPoints), 1),
-            Math.Round(mainPoints.Count == 0 ? 0 : mainPoints.Max(AccuracyMeters), 1),
+            Math.Round(AverageAccuracyMeters(points), 1),
+            Math.Round(points.Count == 0 ? 0 : points.Max(AccuracyMeters), 1),
             quality,
             qualityFlags,
-            Bounds(mainPoints.Count > 0 ? mainPoints : displayPoints),
-            displayPoints.Select(point => MapPathPoint(point, jumpPointIds.Contains(point.Id), driftPointIds.Contains(point.Id))).ToList());
+            Bounds(points),
+            points.Select(point => MapPathPoint(point, jumpPointIds.Contains(point.Id))).ToList());
     }
 
-    // 孤立漂移：内点与前后两条边都超 jump 门限，且邻点间直接连接可信（短间隔、低速）。
-    private static HashSet<Guid> MarkDriftPoints(IReadOnlyList<MobileLocationPointEntity> points)
+    private static IReadOnlySet<Guid> MarkJumpPoints(IReadOnlyList<MobileLocationPointEntity> points)
     {
-        var driftIds = new HashSet<Guid>();
-        for (var index = 1; index < points.Count - 1; index++)
-        {
-            if (!IsJumpPair(points[index - 1], points[index])
-                || !IsJumpPair(points[index], points[index + 1]))
-            {
-                continue;
-            }
-
-            var bridgeSeconds = DurationSeconds(points[index - 1].RecordedAtUtc, points[index + 1].RecordedAtUtc);
-            var bridgeDistance = DistanceMeters(points[index - 1], points[index + 1]);
-            if (bridgeSeconds <= 0)
-                continue;
-
-            if (bridgeDistance / bridgeSeconds <= JumpSpeedThresholdMetersPerSecond)
-                driftIds.Add(points[index].Id);
-        }
-
-        return driftIds;
-    }
-
-    private static HashSet<Guid> MarkJumpPoints(
-        IReadOnlyList<MobileLocationPointEntity> points,
-        IReadOnlySet<Guid>? driftPointIds = null)
-    {
-        var excluded = driftPointIds ?? new HashSet<Guid>();
         var jumpPairCount = new int[points.Count];
         for (var index = 0; index < points.Count - 1; index++)
         {
-            if (excluded.Contains(points[index].Id) || excluded.Contains(points[index + 1].Id))
-            {
-                jumpPairCount[index]++;
-                jumpPairCount[index + 1]++;
-                continue;
-            }
-
-            if (IsJumpPair(points[index], points[index + 1])
-                && !IsSustainedHighSpeedRun(points, index))
+            if (IsJumpPair(points[index], points[index + 1]))
             {
                 jumpPairCount[index]++;
                 jumpPairCount[index + 1]++;
@@ -426,9 +320,6 @@ public sealed class MobileLocationAggregationService
         var jumpIds = new HashSet<Guid>();
         for (var index = 0; index < points.Count; index++)
         {
-            if (excluded.Contains(points[index].Id))
-                continue;
-
             if (jumpPairCount[index] == 0)
                 continue;
 
@@ -441,201 +332,11 @@ public sealed class MobileLocationAggregationService
             var partnerIndex = index > 0 && IsJumpPair(points[index - 1], points[index])
                 ? index - 1
                 : index + 1;
-            if (partnerIndex >= 0
-                && partnerIndex < points.Count
-                && !excluded.Contains(points[partnerIndex].Id)
-                && jumpPairCount[partnerIndex] == 1)
+            if (jumpPairCount[partnerIndex] == 1)
                 jumpIds.Add(points[index].Id);
         }
 
         return jumpIds;
-    }
-
-    // 连续高速只有在至少三条边、四个点形成同向同速证据链时才豁免 jump 门限。
-    private static bool IsSustainedHighSpeedRun(IReadOnlyList<MobileLocationPointEntity> points, int edgeIndex)
-    {
-        var runStart = edgeIndex;
-        while (runStart > 0
-            && IsJumpPair(points[runStart - 1], points[runStart])
-            && HighSpeedEdgesCoherent(points[runStart - 1], points[runStart], points[runStart + 1]))
-            runStart--;
-
-        var runEnd = edgeIndex;
-        while (runEnd < points.Count - 2
-            && IsJumpPair(points[runEnd + 1], points[runEnd + 2])
-            && HighSpeedEdgesCoherent(points[runEnd], points[runEnd + 1], points[runEnd + 2]))
-            runEnd++;
-
-        return runEnd - runStart + 1 >= 3;
-    }
-
-    private static bool HighSpeedEdgesCoherent(
-        MobileLocationPointEntity first,
-        MobileLocationPointEntity middle,
-        MobileLocationPointEntity last)
-    {
-        var firstSeconds = DurationSeconds(first.RecordedAtUtc, middle.RecordedAtUtc);
-        var secondSeconds = DurationSeconds(middle.RecordedAtUtc, last.RecordedAtUtc);
-        if (firstSeconds <= 0 || secondSeconds <= 0)
-            return false;
-
-        var firstSpeed = DistanceMeters(first, middle) / firstSeconds;
-        var secondSpeed = DistanceMeters(middle, last) / secondSeconds;
-        if (firstSpeed <= 0 || secondSpeed <= 0)
-            return false;
-
-        var speedRatio = Math.Max(firstSpeed, secondSpeed) / Math.Min(firstSpeed, secondSpeed);
-        if (speedRatio - 1 > HighSpeedEvidenceSpeedToleranceRatio)
-            return false;
-
-        var firstDirection = BearingDegrees(first, middle);
-        var secondDirection = BearingDegrees(middle, last);
-        var directionDifference = Math.Abs(((secondDirection - firstDirection + 540) % 360) - 180);
-        if (directionDifference > HighSpeedEvidenceDirectionToleranceDegrees)
-            return false;
-
-        if (middle.BearingDegrees is { } bearingDecimal && Convert.ToDouble(bearingDecimal) is { } bearing)
-        {
-            var reportedDifference = Math.Abs(((secondDirection - bearing + 540) % 360) - 180);
-            if (reportedDifference > HighSpeedEvidenceDirectionToleranceDegrees)
-                return false;
-        }
-
-        return SamplingProfile(middle) is { } profile
-            && string.Equals(profile, SamplingProfile(last), StringComparison.OrdinalIgnoreCase)
-            && string.Equals(profile, SamplingProfile(first), StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static double BearingDegrees(MobileLocationPointEntity from, MobileLocationPointEntity to)
-    {
-        var deltaLon = DegreesToRadians(Longitude(to) - Longitude(from));
-        var lat1 = DegreesToRadians(Latitude(from));
-        var lat2 = DegreesToRadians(Latitude(to));
-        var y = Math.Sin(deltaLon) * Math.Cos(lat2);
-        var x = Math.Cos(lat1) * Math.Sin(lat2)
-            - Math.Sin(lat1) * Math.Cos(lat2) * Math.Cos(deltaLon);
-        return (Math.Atan2(y, x) * 180 / Math.PI + 360) % 360;
-    }
-
-    private static string? SamplingProfile(MobileLocationPointEntity point)
-    {
-        if (string.IsNullOrWhiteSpace(point.RawJson))
-            return null;
-
-        try
-        {
-            using var document = JsonDocument.Parse(point.RawJson);
-            return document.RootElement.ValueKind == JsonValueKind.Object
-                && document.RootElement.TryGetProperty("samplingProfile", out var profile)
-                && profile.ValueKind == JsonValueKind.String
-                ? profile.GetString()
-                : null;
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
-    }
-
-    private static bool IsStayGapBreak(
-        MobileLocationPointEntity from,
-        MobileLocationPointEntity to,
-        TimeSpan gap,
-        PairEvidence evidence)
-    {
-        if (gap <= StayGapBreakThreshold
-            || evidence == PairEvidence.Move
-            || evidence == PairEvidence.None
-            || IsUnsupportedGap(from, to, gap))
-            return false;
-
-        var seconds = gap.TotalSeconds;
-        return seconds > 0 && DistanceMeters(from, to) / seconds < StaySpeedThresholdMetersPerSecond;
-    }
-
-    private static bool IsUnsupportedGap(
-        MobileLocationPointEntity from,
-        MobileLocationPointEntity to,
-        TimeSpan gap)
-    {
-        if (gap > UnsupportedGapThreshold)
-            return true;
-
-        if (gap <= SupportedGapLimit || !IsGapCandidate(from, to, gap))
-            return false;
-
-        var seconds = gap.TotalSeconds;
-        if (seconds <= 0)
-            return true;
-
-        var speed = DistanceMeters(from, to) / seconds;
-        if (speed >= MoveSpeedThresholdMetersPerSecond)
-            return false;
-
-        var direction = BearingDegrees(from, to);
-        var fromBearing = from.BearingDegrees is { } fromDecimal
-            ? Math.Abs(((direction - Convert.ToDouble(fromDecimal) + 540) % 360) - 180)
-            : 0;
-        var toBearing = to.BearingDegrees is { } toDecimal
-            ? Math.Abs(((direction - Convert.ToDouble(toDecimal) + 540) % 360) - 180)
-            : 0;
-        var consistent = speed <= SupportedGapMaxSpeedMetersPerSecond
-            && speed >= MoveSpeedThresholdMetersPerSecond
-            && fromBearing <= HighSpeedEvidenceDirectionToleranceDegrees
-            && toBearing <= HighSpeedEvidenceDirectionToleranceDegrees
-            && IsMovingSignal(MotionSignalFromRawJson(from.RawJson))
-            && IsMovingSignal(MotionSignalFromRawJson(to.RawJson))
-            && SamplingProfile(from) is { } profile
-            && string.Equals(profile, SamplingProfile(to), StringComparison.OrdinalIgnoreCase);
-
-        return !consistent;
-    }
-
-    private static bool IsGapCandidate(
-        MobileLocationPointEntity from,
-        MobileLocationPointEntity to,
-        TimeSpan gap)
-    {
-        if (gap <= SupportedGapLimit)
-            return false;
-
-        var seconds = gap.TotalSeconds;
-        if (seconds <= 0)
-            return true;
-
-        var speed = DistanceMeters(from, to) / seconds;
-        if (speed >= MoveSpeedThresholdMetersPerSecond)
-            return true;
-
-        var direction = BearingDegrees(from, to);
-        var fromBearingDiff = from.BearingDegrees is { } fd
-            ? Math.Abs(((direction - Convert.ToDouble(fd) + 540) % 360) - 180)
-            : 0;
-        var toBearingDiff = to.BearingDegrees is { } td
-            ? Math.Abs(((direction - Convert.ToDouble(td) + 540) % 360) - 180)
-            : 0;
-        var movingSignals = IsMovingSignal(MotionSignalFromRawJson(from.RawJson))
-            && IsMovingSignal(MotionSignalFromRawJson(to.RawJson));
-        return movingSignals
-            && fromBearingDiff <= HighSpeedEvidenceDirectionToleranceDegrees
-            && toBearingDiff <= HighSpeedEvidenceDirectionToleranceDegrees;
-    }
-
-    private static bool IsInSegmentTimeWindow(
-        MobileLocationPointEntity point,
-        MobileLocationSegmentDto segment)
-        => point.RecordedAtUtc >= segment.StartUtc && point.RecordedAtUtc <= segment.EndUtc;
-
-    private static HashSet<Guid> DriftPointIdsInWindow(
-        IReadOnlyList<MobileLocationPointEntity> points,
-        MobileLocationSegmentDto segment)
-    {
-        var windowPoints = points
-            .Where(point => IsInSegmentTimeWindow(point, segment))
-            .OrderBy(point => point.RecordedAtUtc)
-            .ThenBy(point => point.Id)
-            .ToList();
-        return MarkDriftPoints(windowPoints);
     }
 
     private static bool IsJumpPair(MobileLocationPointEntity from, MobileLocationPointEntity to)
@@ -650,13 +351,10 @@ public sealed class MobileLocationAggregationService
     }
 
     private static PairClassification ClassifyPair(
-        IReadOnlyList<MobileLocationPointEntity> points,
-        int fromIndex,
-        int toIndex,
+        MobileLocationPointEntity from,
+        MobileLocationPointEntity to,
         PairEvidence carry)
     {
-        var from = points[fromIndex];
-        var to = points[toIndex];
         var elapsedSeconds = DurationSeconds(from.RecordedAtUtc, to.RecordedAtUtc);
         var distanceMeters = DistanceMeters(from, to);
         if (elapsedSeconds <= 0 || distanceMeters <= 0)
@@ -670,8 +368,7 @@ public sealed class MobileLocationAggregationService
             return new PairClassification(PairEvidence.None, false);
 
         var speedMetersPerSecond = distanceMeters / elapsedSeconds;
-        if (speedMetersPerSecond > JumpSpeedThresholdMetersPerSecond
-            && !(toIndex == fromIndex + 1 && IsSustainedHighSpeedRun(points, fromIndex)))
+        if (speedMetersPerSecond > JumpSpeedThresholdMetersPerSecond)
             return new PairClassification(PairEvidence.None, true);
 
         if (speedMetersPerSecond < StaySpeedThresholdMetersPerSecond)
@@ -726,25 +423,15 @@ public sealed class MobileLocationAggregationService
 
     private static double MoveDistanceMeters(
         IReadOnlyList<MobileLocationPointEntity> points,
-        IReadOnlySet<Guid> driftPointIds,
         IReadOnlySet<Guid> jumpPointIds)
     {
-        var countedPoints = points
-            .Where(point => !driftPointIds.Contains(point.Id))
-            .ToList();
         var distance = 0d;
-        for (var index = 1; index < countedPoints.Count; index++)
+        for (var index = 1; index < points.Count; index++)
         {
-            var from = countedPoints[index - 1];
-            var to = countedPoints[index];
-            if (jumpPointIds.Contains(from.Id) || jumpPointIds.Contains(to.Id))
+            if (jumpPointIds.Contains(points[index - 1].Id) || jumpPointIds.Contains(points[index].Id))
                 continue;
 
-            var gap = to.RecordedAtUtc - from.RecordedAtUtc;
-            if (IsUnsupportedGap(from, to, gap))
-                continue;
-
-            distance += DistanceMeters(from, to);
+            distance += DistanceMeters(points[index - 1], points[index]);
         }
 
         return distance;
@@ -756,7 +443,6 @@ public sealed class MobileLocationAggregationService
     private static IReadOnlyList<string> SegmentQualityFlags(
         IReadOnlyList<MobileLocationPointEntity> points,
         MobileLocationQueryContext context,
-        IReadOnlySet<Guid> driftPointIds,
         IReadOnlySet<Guid> jumpPointIds)
     {
         var flags = new List<string>();
@@ -766,23 +452,8 @@ public sealed class MobileLocationAggregationService
             flags.Add("low-accuracy");
         if (points.Any(point => string.Equals(point.Quality, "rejected", StringComparison.OrdinalIgnoreCase)))
             flags.Add("rejected-points");
-        if (points.Any(point => driftPointIds.Contains(point.Id)))
-        {
-            flags.Add("suspected-drift");
-            flags.Add("jump-point");
-        }
         if (points.Any(point => jumpPointIds.Contains(point.Id)))
             flags.Add("jump-point");
-        for (var index = 1; index < points.Count; index++)
-        {
-            var gap = points[index].RecordedAtUtc - points[index - 1].RecordedAtUtc;
-            if (IsUnsupportedGap(points[index - 1], points[index], gap))
-            {
-                flags.Add("large-gap");
-                break;
-            }
-        }
-
         return flags.Distinct(StringComparer.Ordinal).ToList();
     }
 
@@ -797,27 +468,11 @@ public sealed class MobileLocationAggregationService
             flags.Add("low-accuracy-cluster");
         if (rawPoints.Any(point => string.Equals(point.Quality, "rejected", StringComparison.OrdinalIgnoreCase)))
             flags.Add("rejected-points");
-        if (largeGapCount > 0 || HasUnsupportedGap(usablePoints))
+        if (largeGapCount > 0)
             flags.Add("large-gap");
         if (rawPoints.Count > 0 && usablePoints.Count == 0)
             flags.Add("no-usable-points");
         return flags;
-    }
-
-    private static bool HasUnsupportedGap(IReadOnlyList<MobileLocationPointEntity> points)
-    {
-        foreach (var devicePoints in points.GroupBy(point => point.DeviceId))
-        {
-            var ordered = devicePoints.OrderBy(point => point.RecordedAtUtc).ThenBy(point => point.Id).ToList();
-            for (var index = 1; index < ordered.Count; index++)
-            {
-                var gap = ordered[index].RecordedAtUtc - ordered[index - 1].RecordedAtUtc;
-                if (IsUnsupportedGap(ordered[index - 1], ordered[index], gap))
-                    return true;
-            }
-        }
-
-        return false;
     }
 
     private static bool HasJumpPoints(IReadOnlyList<MobileLocationPointEntity> points)
@@ -825,18 +480,7 @@ public sealed class MobileLocationAggregationService
         foreach (var devicePoints in points.GroupBy(p => p.DeviceId))
         {
             var ordered = devicePoints.OrderBy(p => p.RecordedAtUtc).ThenBy(p => p.Id).ToList();
-            if (MarkJumpPoints(ordered, MarkDriftPoints(ordered)).Count > 0)
-                return true;
-        }
-        return false;
-    }
-
-    private static bool HasDriftPoints(IReadOnlyList<MobileLocationPointEntity> points)
-    {
-        foreach (var devicePoints in points.GroupBy(p => p.DeviceId))
-        {
-            var ordered = devicePoints.OrderBy(p => p.RecordedAtUtc).ThenBy(p => p.Id).ToList();
-            if (MarkDriftPoints(ordered).Count > 0)
+            if (MarkJumpPoints(ordered).Count > 0)
                 return true;
         }
         return false;
@@ -896,7 +540,7 @@ public sealed class MobileLocationAggregationService
             points.Max(Longitude));
     }
 
-    private static MobileLocationPathPointDto MapPathPoint(MobileLocationPointEntity point, bool isJump, bool isDrift = false)
+    private static MobileLocationPathPointDto MapPathPoint(MobileLocationPointEntity point, bool isJump)
         => new(
             point.Id.ToString(),
             point.RecordedAtUtc,
@@ -904,9 +548,9 @@ public sealed class MobileLocationAggregationService
             Longitude(point),
             AccuracyMeters(point),
             point.Quality,
-            isDrift ? ["jump-point", "suspected-drift"] : isJump ? ["jump-point"] : []);
+            isJump ? ["jump-point"] : []);
 
-    private static MobileLocationPointDto MapPoint(MobileLocationPointEntity point, bool isSuspectedDrift = false)
+    private static MobileLocationPointDto MapPoint(MobileLocationPointEntity point)
         => new(
             point.Id,
             point.DeviceId,
@@ -924,7 +568,7 @@ public sealed class MobileLocationAggregationService
             DecimalToDouble(point.BearingDegrees),
             DecimalToDouble(point.BearingAccuracyDegrees),
             string.Equals(point.Source, "auto", StringComparison.OrdinalIgnoreCase),
-            isSuspectedDrift ? "suspected-drift" : point.Quality,
+            point.Quality,
             point.RawJson);
 
     private static bool IsUsable(MobileLocationPointEntity point, MobileLocationQueryContext context)
