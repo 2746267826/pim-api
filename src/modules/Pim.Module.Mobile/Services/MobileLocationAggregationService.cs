@@ -308,7 +308,8 @@ public sealed class MobileLocationAggregationService
                 || IsStayGapBreak(precedent, points[index], gap, currentEvidence))
             {
                 segments.Add(BuildSegment(current, KindOf(currentEvidence), driftPointIds, jumpPointIds, context, trackId));
-                current = [points[index]];
+                // 保留切分边界点：新段从上一计数点开始，但不得把缺口边作为首段边重复计入里程。
+                current = [precedent, points[index]];
                 currentEvidence = PairEvidence.None;
                 lastCountedIndex = index;
                 continue;
@@ -543,7 +544,10 @@ public sealed class MobileLocationAggregationService
         TimeSpan gap,
         PairEvidence evidence)
     {
-        if (gap <= StayGapBreakThreshold || evidence != PairEvidence.Stay)
+        if (gap <= StayGapBreakThreshold
+            || evidence == PairEvidence.Move
+            || evidence == PairEvidence.None
+            || IsUnsupportedGap(from, to, gap))
             return false;
 
         var seconds = gap.TotalSeconds;
