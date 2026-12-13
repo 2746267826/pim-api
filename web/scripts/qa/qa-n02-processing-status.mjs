@@ -513,6 +513,47 @@ function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
     expectedSessionToken: null,
     sessionOwnerId: null,
   }
+  const transportSettledRoutes = new WeakSet()
+  const guardOf = () => state.preflightGuard
+  const isRouteSettled = (route) =>
+    transportSettledRoutes.has(route) || guardOf()?.hasSettled?.(route) === true
+  const abortRouteOnce = async (route) => {
+    if (isRouteSettled(route)) return false
+    transportSettledRoutes.add(route)
+    const guard = guardOf()
+    if (guard && typeof guard.abortRoute === 'function') {
+      return guard.abortRoute(route)
+    }
+    await route.abort('blockedbyclient').catch(() => undefined)
+    return true
+  }
+  const fulfillRouteOnce = async (route, response) => {
+    if (isRouteSettled(route)) return false
+    transportSettledRoutes.add(route)
+    const guard = guardOf()
+    if (guard && typeof guard.fulfillRoute === 'function') {
+      return guard.fulfillRoute(route, response)
+    }
+    await route.fulfill(response)
+    return true
+  }
+  const continueRouteOnce = async (route) => {
+    if (isRouteSettled(route)) return false
+    transportSettledRoutes.add(route)
+    const guard = guardOf()
+    if (guard && typeof guard.continueRoute === 'function') {
+      return guard.continueRoute(route)
+    }
+    await route.continue().catch(() => undefined)
+    return true
+  }
+  const guardPhaseAtEntry = () => {
+    const guard = guardOf()
+    if (!guard) return 'work'
+    if (typeof guard.phase === 'function') return guard.phase()
+    if (guard.state && typeof guard.state.phase === 'string') return guard.state.phase
+    return guard.isWorkPhase() ? 'work' : 'preflight'
+  }
   const handler = async (route) => {
     const request = route.request()
     const url = new URL(request.url())
@@ -521,30 +562,32 @@ function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
       state.blocked += 1
       const error = new Error(`浏览器请求路径形式未获批准，拒绝转发：${url.pathname}`)
       state.failure = state.failure ?? error
-      await route.abort('blockedbyclient').catch(() => undefined)
+      await abortRouteOnce(route)
       return
     }
     const isApi = pathKind.kind === 'api'
-    const preflightAtEntry = Boolean(state.preflightGuard) &&
-      !state.preflightGuard.isWorkPhase()
+    const entryPhase = guardPhaseAtEntry()
+    const strictPreflightAtEntry = entryPhase === 'preflight'
+    const screenActiveAtEntry = Boolean(state.preflightGuard) && entryPhase !== 'work'
     if (!isApi) {
-      if (!preflightAtEntry) return route.continue()
+      if (!screenActiveAtEntry) return continueRouteOnce(route)
       try {
         const decision = await state.preflightGuard.screen(route, request)
         if (decision.kind === 'asset') {
           await state.preflightGuard.forwardAsset(route, decision)
         } else if (decision.kind === 'work') {
-          await route.continue()
+          await continueRouteOnce(route)
         }
       } catch (error) {
         state.blocked += 1
         state.failure = state.failure ?? error
+        await abortRouteOnce(route)
       }
       return
     }
     try {
       let requestHeaders = null
-      if (preflightAtEntry) {
+      if (screenActiveAtEntry) {
         const decision = await state.preflightGuard.screen(route, request)
         if (decision.kind === 'api' || decision.kind === 'auth') {
           requestHeaders = decision.headers ?? null
@@ -608,22 +651,22 @@ function createSeedBoundTransport({ binding, web, api, fetchImpl = fetch }) {
         fetchImpl,
         sourceHeaders: requestHeaders,
         body,
-        preflight: preflightAtEntry,
-        timeoutMilliseconds: preflightAtEntry ? 15_000 : 60_000,
+        preflight: strictPreflightAtEntry,
+        timeoutMilliseconds: strictPreflightAtEntry ? 15_000 : 60_000,
         beforeFetch: () =>
           transport.assertHealthy(`浏览器 ${request.method()} ${url.pathname} 上游发送前`),
       })
       const { dispose, ...response } = forwarded
       try {
-        await route.fulfill(response)
-        state.forwarded += 1
+        const fulfilled = await fulfillRouteOnce(route, response)
+        if (fulfilled) state.forwarded += 1
       } finally {
         dispose?.()
       }
     } catch (error) {
       state.blocked += 1
       state.failure = state.failure ?? error
-      await route.abort('blockedbyclient').catch(() => undefined)
+      await abortRouteOnce(route)
     }
   }
   const transport = {
@@ -1112,16 +1155,21 @@ function createPreflightRouteGuard({
   fetchImpl = fetch,
   timeoutMilliseconds = 15_000,
 }) {
+  const pendingRoutes = new Set()
   const state = {
     phase: 'preflight',
     allowed: [],
     blocked: [],
     failure: null,
+    get pending() {
+      return pendingRoutes.size
+    },
   }
   const settledRoutes = new WeakSet()
   const settleRoute = async (route, settle) => {
     if (settledRoutes.has(route)) return false
     settledRoutes.add(route)
+    pendingRoutes.delete(route)
     await settle()
     return true
   }
@@ -1156,6 +1204,7 @@ function createPreflightRouteGuard({
     const request = requestArg ?? route.request()
     const entryPhase = state.phase
     if (entryPhase === 'work') return { kind: 'work' }
+    pendingRoutes.add(route)
     let url
     try {
       url = new URL(request.url())
@@ -1272,17 +1321,24 @@ function createPreflightRouteGuard({
         await abortRoute(route)
         return
       }
-      const responseHeaders = {}
-      for (const [name, value] of Object.entries(headerEntriesToObject(response.headers))) {
-        if ([
-          'location',
-          'content-encoding',
-          'content-length',
-          'transfer-encoding',
-          'connection',
-          'set-cookie',
-        ].includes(name.toLowerCase())) continue
-        responseHeaders[name] = value
+      let responseHeaders
+      try {
+        responseHeaders = {}
+        for (const [name, value] of Object.entries(headerEntriesToObject(response.headers))) {
+          if ([
+            'location',
+            'content-encoding',
+            'content-length',
+            'transfer-encoding',
+            'connection',
+            'set-cookie',
+          ].includes(name.toLowerCase())) continue
+          responseHeaders[name] = value
+        }
+      } catch (error) {
+        recordForwardFailure(request, url, 'upstream-headers-unreadable', error)
+        await abortRoute(route)
+        return
       }
       await fulfillRoute(route, { status, headers: responseHeaders, body })
     } finally {
@@ -1308,9 +1364,23 @@ function createPreflightRouteGuard({
       `${label}拦截了不允许的浏览器请求：${state.blocked.map((entry) =>
         `${entry.reason}:${entry.method} ${entry.path}`).join(', ')}`,
     )
+    assert.equal(
+      pendingRoutes.size,
+      0,
+      `${label}仍有 ${pendingRoutes.size} 条未结算预检请求，拒绝继续`,
+    )
+  }
+  const assertNoRecordedFailure = (label) => {
+    if (state.failure) throw state.failure
+    assert.deepEqual(
+      state.blocked,
+      [],
+      `${label}拦截了不允许的浏览器请求：${state.blocked.map((entry) =>
+        `${entry.reason}:${entry.method} ${entry.path}`).join(', ')}`,
+    )
   }
   const beginLoginPhase = (label) => {
-    assertClean(`${label}前`)
+    assertNoRecordedFailure(`${label}前`)
     assert.equal(state.phase, 'preflight', '限制路由只能从预检阶段进入登录阶段')
     state.phase = 'login'
   }
@@ -1328,6 +1398,13 @@ function createPreflightRouteGuard({
     beginLoginPhase,
     beginWorkPhase,
     isWorkPhase: () => state.phase === 'work',
+    phase: () => state.phase,
+    pendingCount: () => pendingRoutes.size,
+    hasSettled: (route) => settledRoutes.has(route),
+    settleRoute,
+    abortRoute,
+    fulfillRoute,
+    continueRoute,
   }
 }
 
@@ -1580,6 +1657,7 @@ async function loadVerifiedInputs({ manifest, env: envLike, readCredentials, ...
     preflight = await runIsolationPreflight({ manifest, env: envLike, ...deps })
     assert.ok(preflight?.transport, '种子实例代理绑定缺失，拒绝读取凭据')
     preflight.transport.assertHealthy('读取种子凭据')
+    preflight.webProbe?.preflight?.assertClean?.('读取种子凭据前预检结算')
     const credentials = await readCredentials()
     return { preflight, credentials }
   } catch (error) {
