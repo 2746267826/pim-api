@@ -956,15 +956,15 @@ class TransactionTests(unittest.TestCase):
         actives, awaiting, candidate_row = self._ac2_setup("ac2a")
         next_repair = {"kind": "repair", "lane": "repair", "key": "X20-web", "number": "X20",
                        "order": "WO-X20", "owner": "api-web", "repo": "pim-api", "module": "operations",
-                       "domains": ["web"], "reads": {"shared": PIN}, "writes": ["ac2a-resume/fix/x"],
+                       "domains": ["web"], "reads": {"shared": PIN}, "writes": ["ac2a/next-fix"],
                        "pr_slot": False, "evidence": "returned", "return_evidence": "review receipt",
                        "launch": {"kind": "followup", "dispatch": "ctx_ac2anext", "brief": "next fix",
                                   "worktree": "pim-api::/fixture-ac2anext"}}
         self.publish(snapshot([candidate_row, next_repair], actives[:2] + [awaiting]))
         os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
-        # Two actives hold seats; the third is free, so the stopped
-        # resume fills it. The next repair is visible but conflicts with
-        # the resume write set until Home withdraws the failed bid.
+        # Two actives hold seats; the third is free. The resume bid and
+        # the next repair both fit that one seat, so the joint search
+        # keeps the earlier queue bid (resume) and defers the next.
         with store.transaction() as conn:
             queued = store.queue(conn)
         self.assertEqual(queued["repairs"]["active"], 2)
