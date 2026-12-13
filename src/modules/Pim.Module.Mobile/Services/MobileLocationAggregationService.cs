@@ -561,7 +561,7 @@ public sealed class MobileLocationAggregationService
         if (gap > UnsupportedGapThreshold)
             return true;
 
-        if (gap <= SupportedGapLimit)
+        if (gap <= SupportedGapLimit || !IsGapCandidate(from, to, gap))
             return false;
 
         var seconds = gap.TotalSeconds;
