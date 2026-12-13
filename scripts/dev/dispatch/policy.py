@@ -4,7 +4,7 @@ import itertools
 import os
 import re
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -24,6 +24,11 @@ REPAIR_CAPACITY = 3
 CONTRACT_MAX_NUMBERS = 2
 CAPACITY = CONTRACT_MAX_NUMBERS
 AWAITING_STATES = {"submitted", "awaiting-merge"}
+# Execution-state receipts: the latest one (by instant, then list order)
+# decides whether a holder currently occupies an execution/lane seat.
+# STOPPED_KINDS are the states that free the seat while protections stay.
+TRANSITION_KINDS = ("stopped-writing", "awaiting-merge", "repair-resumed", "repair-not-sent")
+STOPPED_KINDS = ("stopped-writing", "awaiting-merge", "repair-not-sent")
 HEX = re.compile(r"[0-9a-f]{40}\Z")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}\Z")
 
@@ -86,37 +91,83 @@ def awaiting_state(row):
     return None
 
 
-def stopped_writing(row):
-    """A stopped-writing receipt (原稿送审后停写) that frees the execution seat."""
+def _receipt_lists(row):
+    lists = []
     if not isinstance(row, dict):
-        return None
-    for source in (row, row.get("awaiting") if isinstance(row.get("awaiting"), dict) else {}):
-        receipts = source.get("receipts") if isinstance(source, dict) else None
-        if receipts is None and isinstance(source, dict):
-            receipts = source.get("handoff_receipts")
-        if not isinstance(receipts, list):
+        return lists
+    for source in (row,
+                   row.get("awaiting") if isinstance(row.get("awaiting"), dict) else {},
+                   row.get("handoff") if isinstance(row.get("handoff"), dict) else {}):
+        if not isinstance(source, dict):
             continue
-        for receipt in receipts:
-            if (isinstance(receipt, dict) and receipt.get("kind") in ("stopped-writing", "awaiting-merge")
-                    and nonempty(receipt.get("evidence")) and nonempty(receipt.get("at"))):
-                return receipt
-    return None
+        for field in ("receipts", "handoff_receipts"):
+            if isinstance(source.get(field), list):
+                lists.append(source[field])
+    return lists
+
+
+def current_transition(row):
+    """Latest execution-state receipt on a row, or None.
+
+    Receipts accumulate for audit (publish carries them forward, enlarge
+    appends transitions), so seat decisions must key off the *current*
+    state: identical (kind, evidence, at) receipts dedupe, then the winner
+    is the maximum by (instant(at), list index). A later repair-resumed
+    supersedes an older stopped-writing receipt; a newer stopped-writing
+    or repair-not-sent supersedes the resume. Duplicate republication of
+    the same receipt therefore never changes the outcome.
+    """
+    ordered = []
+    for lst in _receipt_lists(row):
+        ordered.extend(lst)
+    latest_index = {}
+    for index, receipt in enumerate(ordered):
+        if receipt_ok(receipt) and receipt.get("kind") in TRANSITION_KINDS:
+            latest_index[(receipt["kind"], receipt["evidence"], receipt["at"])] = index
+    best, best_key = None, None
+    for index, receipt in enumerate(ordered):
+        if not receipt_ok(receipt) or receipt.get("kind") not in TRANSITION_KINDS:
+            continue
+        if latest_index[(receipt["kind"], receipt["evidence"], receipt["at"])] != index:
+            continue
+        if receipt.get("kind") == "repair-resumed" and not nonempty(receipt.get("ticket")):
+            # Draft resumes appended by enlarge() are not executions yet;
+            # only ticket-stamped resumes (persisted by begin_launch)
+            # move the seat. Seat holders are only ever read from
+            # persisted claims/snapshots, so an unstamped resume carries
+            # no execution state and must not supersede a stopped seat.
+            continue
+        key = (instant(receipt["at"]), index)
+        if best_key is None or key > best_key:
+            best, best_key = receipt, key
+    return best
+
+
+def currently_stopped(row):
+    """The current seat-freeing receipt, if the row is currently stopped."""
+    end = current_transition(row)
+    return end if end is not None and end.get("kind") in STOPPED_KINDS else None
+
+
+def stopped_writing(row):
+    """Current stopped state (原稿送审停写 / repair-not-sent) freeing the seat.
+
+    Superseded receipts no longer count: once a repair resumes (pending or
+    confirmed) the old stopped-writing receipt is audit history only.
+    """
+    return currently_stopped(row)
 
 
 def frees_seat(row):
-    """A stopped-writing new-work holder frees its execution seat; a repair
-    row keeps counting in the repair lane (see capacity_holders)."""
-    return stopped_writing(row) is not None and not is_repair_row(row)
+    """A holder whose current execution state is stopped frees its seat
+    (new-work station seat or repair-lane seat alike); protections stay."""
+    return currently_stopped(row) is not None
 
 
 def row_receipts(row):
     found = []
-    if isinstance(row, dict):
-        if isinstance(row.get("receipts"), list):
-            found += row["receipts"]
-        awaiting = row.get("awaiting")
-        if isinstance(awaiting, dict) and isinstance(awaiting.get("receipts"), list):
-            found += awaiting["receipts"]
+    for lst in _receipt_lists(row):
+        found += lst
     return found
 
 
@@ -133,26 +184,27 @@ def receipt_ok(receipt):
 def capacity_holders(rows):
     """Split known rows into execution-seat holders and repair-lane holders.
 
-    Contract-sync rows hold protections only. Stopped-writing new-work
-    rows hold protections only; repair rows count in the lane even when a
-    stopped-writing receipt is still carried for audit (a resumed seat),
-    so pending/confirmed repairs are never silently uncounted.
+    Contract-sync rows hold protections only. Holders whose *current*
+    execution state is stopped (stopped-writing / awaiting-merge /
+    repair-not-sent as the latest transition) hold protections only, in
+    either lane. A repair that resumed (repair-resumed latest, pending or
+    confirmed) counts in the lane; a repair that stopped again or was
+    reported not-sent frees its lane seat immediately.
     """
     execution, repairs = [], []
     for row in rows:
         if not isinstance(row, dict) or row.get("kind") == "contract-sync":
             continue
-        if stopped_writing(row) is not None and not is_repair_row(row):
+        if currently_stopped(row) is not None:
             continue
         (repairs if is_repair_row(row) else execution).append(row)
     return execution, repairs
 
 
 def active_repair_holders(rows):
-    """Repair holders counting toward the lane: repair rows regardless of a
-    carried stopped-writing receipt. A resumed repair keeps its receipt in
-    storage for audit; its execution is decided by lane, not by that receipt.
-    New-work stopped-writing rows never count here.
+    """Repair holders counting toward the lane by current execution state:
+    executing repairs (including resumed pending/confirmed) count;
+    currently-stopped repairs (awaiting merge again, or not-sent) do not.
     """
     _, repairs = capacity_holders(rows)
     return repairs
@@ -163,9 +215,9 @@ def contract_numbers(rows):
     for row in rows:
         if not isinstance(row, dict) or row.get("kind") == "contract-sync":
             continue
-        # Stopped-writing new work frees its contract number; a resumed
-        # repair holding contract work still occupies a number slot.
-        if stopped_writing(row) is not None and not is_repair_row(row):
+        # Currently-stopped holders (either lane) free their contract
+        # number slot; executing holders occupy one.
+        if currently_stopped(row) is not None:
             continue
         if "contract" in (row.get("domains") or []):
             found |= numbers(row)
@@ -175,7 +227,7 @@ def contract_numbers(rows):
 def station_seats(rows):
     counts = Counter()
     for row in rows:
-        if not isinstance(row, dict) or row.get("kind") == "contract-sync" or is_repair_row(row) or stopped_writing(row):
+        if not isinstance(row, dict) or row.get("kind") == "contract-sync" or is_repair_row(row) or currently_stopped(row):
             continue
         station = station_of(row)
         if station:
@@ -479,23 +531,42 @@ def enlarge(old, new):
             "pr_slot": old["pr_slot"] or new["pr_slot"]}
     if old.get("receipts") or new.get("receipts"):
         merged["receipts"] = list(old.get("receipts", [])) + [r for r in new.get("receipts", []) if r not in old.get("receipts", [])]
-    # Lane/receipts are cumulative: a repair continuation keeps the original
-    # key/number/pr protections; a new-work touch never silently drops them.
+    # Lane/receipts are cumulative for audit, but seat accounting keys off
+    # the latest transition receipt (current_transition), so a repair
+    # continuation keeps protections while its execution state moves.
     if is_repair_row(old) or is_repair_row(new):
         merged["kind"] = "repair"
         merged["lane"] = "repair"
         merged["return_evidence"] = new.get("return_evidence") or old.get("return_evidence")
-        # Explicit state transition: resuming repair on a stopped-writing
-        # seat consumes a repair-lane slot from now on. Keep the original
-        # receipt verbatim for audit (capacity keys off lane for repairs),
-        # and append a repair-resumed receipt so the transition carries its
-        # own identity instead of silently dropping the old receipt. Merge
-        # receipts first (above) so the appended receipt is not overwritten.
-        if stopped_writing(old) is not None:
+        # Explicit state transition: resuming work on a currently-stopped
+        # seat consumes an execution/lane slot from now on. Keep the
+        # original receipt verbatim for audit and append repair-resumed
+        # so the transition carries its own identity. The resumed stamp
+        # must be strictly after the stopped receipt it supersedes, so it
+        # wins on instant alone regardless of which receipt list holds
+        # the older stopped receipt.
+        prior_stopped = currently_stopped(old)
+        if prior_stopped is not None:
             receipts = list(merged.get("receipts", []) or [])
-            if not any(isinstance(r, dict) and r.get("kind") == "repair-resumed" for r in receipts):
+            resumed_at = (new.get("evidence_at") or old.get("evidence_at")
+                          or datetime.now(timezone.utc).isoformat())
+            stopped_instant = instant(prior_stopped["at"])
+            resumed_instant = instant(resumed_at)
+            if resumed_instant <= stopped_instant:
+                resumed_at = (stopped_instant + timedelta(seconds=1)).isoformat()
+            def _supersedes(r):
+                # Only a resume stamped by an actual launch attempt
+                # (carrying a ticket) supersedes for seat purposes; an
+                # unstamped draft resume from enlarge() is not yet an
+                # execution and must not block a fresh stamped append.
+                if not (isinstance(r, dict) and r.get("kind") == "repair-resumed"
+                        and nonempty(r.get("evidence")) and receipt_ok(r)
+                        and nonempty(r.get("ticket"))):
+                    return False
+                return instant(r["at"]) > stopped_instant
+            if not any(_supersedes(r) for r in receipts):
                 receipts.append({"kind": "repair-resumed", "evidence": (new.get("return_evidence") or old.get("return_evidence") or "repair resumed"),
-                                 "at": (new.get("evidence_at") or old.get("evidence_at") or datetime.now(timezone.utc).isoformat())})
+                                 "at": resumed_at})
             merged["receipts"] = receipts
     if "awaiting" in old and "awaiting" not in new:
         merged["awaiting"] = old["awaiting"]
@@ -555,12 +626,14 @@ def _cap_blockers(row, occupied, incumbent=None):
             where = ", ".join(sorted(present_numbers))
             reasons.append(f"contract 权威编号在飞 {len(present_numbers)}/{CONTRACT_MAX_NUMBERS}，容不下 {sorted(added)}（{where}）")
     if lane == "repair":
-        # Resumed stopped-writing repairs count in the lane (see
-        # capacity_holders): a seat that was stopped new work and now resumes
-        # as repair is a NEW lane occupant and waits when the lane is full,
-        # even on the reuse path. An incumbent already counted in the lane
-        # adds no new seat (in-flight work is retained, never double-counted).
-        counted = incumbent is not None and is_repair_row(incumbent) and incumbent.get("kind") != "contract-sync"
+        # Lane counting follows current execution state: an incumbent that
+        # is already an executing repair adds no new seat (in-flight work
+        # is retained, never double-counted); a currently-stopped
+        # incumbent resuming as repair — or any fresh repair — is a NEW
+        # lane occupant and waits when the lane is full.
+        counted = (incumbent is not None and is_repair_row(incumbent)
+                   and incumbent.get("kind") != "contract-sync"
+                   and currently_stopped(incumbent) is None)
         if not counted:
             present_repairs = active_repair_holders(others)
             if len(present_repairs) + 1 > REPAIR_CAPACITY:
@@ -592,7 +665,61 @@ def blockers(row, occupied, incumbent=None):
     return list(dict.fromkeys(reasons))
 
 
-def _maximum_joint(rows, occupied):
+def _counts_of(rows_list):
+    holders, repairs = capacity_holders(rows_list)
+    by_station = {s: sum(1 for other in holders if station_of(other) == s) for s in STATIONS}
+    return by_station, len(repairs), contract_numbers(rows_list)
+
+
+def _effective_set(occupied, rows, chosen, conversions):
+    """Effective holder set for a chosen set: base holders with every
+    winning conversion incumbent replaced by its expanded row."""
+    replaced = set()
+    effective = list(occupied)
+    for idx in chosen:
+        incumbent = conversions.get(idx)
+        if incumbent is not None:
+            replaced.add(id(incumbent))
+            for pos, other in enumerate(effective):
+                if other is incumbent:
+                    effective[pos] = rows[idx]
+                    break
+    return effective
+
+
+def _executing_view(row):
+    """Seat-counting view of a winning bid: a chosen conversion executes
+    from launch even before begin_launch stamps its ticket, so drop the
+    transition receipts that would otherwise keep it looking stopped.
+    Protections (writes/resources/reads) are untouched."""
+    view = {**row}
+    view.pop("receipts", None)
+    for field in ("awaiting", "handoff"):
+        if isinstance(view.get(field), dict):
+            nested = {**view[field]}
+            nested.pop("receipts", None)
+            nested.pop("handoff_receipts", None)
+            view[field] = nested
+    return view
+
+
+def _counted_set(occupied, rows, chosen, conversions):
+    """Occupied rows with winning bids substituted by their executing
+    views and fresh winners appended, for cap/target counting.
+
+    Conversion incumbents are removed and replaced exactly once; fresh
+    winners are new occupants. Counting a conversion as executing (not
+    merely replacing its stopped form) is what makes a resumed seat
+    consume the lane/station cap in the same search that spends it.
+    """
+    conversion_ids = {id(conversions[idx]) for idx in chosen if idx in conversions}
+    counted = [other for other in occupied if id(other) not in conversion_ids]
+    for idx in chosen:
+        counted.append(_executing_view(rows[idx]) if idx in conversions else rows[idx])
+    return counted
+
+
+def _maximum_joint(rows, occupied, conversions=None):
     """Exact joint search over new-work + repair candidates on one protection set.
 
     Objective (lexicographic, in this order):
@@ -603,15 +730,20 @@ def _maximum_joint(rows, occupied):
       3. then the original queue order (smaller rank-sum wins), which is
          stable and deterministic for equal-size combinations.
     Caps enforced inside the search: per-station new-worktree seats,
-    team-wide repair lane (counting holders on occupied), and the
-    authoritative-contract number ceiling for both lanes. Compatibility is
-    the shared conflict() relation against occupied and within the chosen set.
+    team-wide repair lane, and the authoritative-contract number ceiling
+    for both lanes, all counted on the *effective* set. Conversions
+    (pool index -> incumbent row) participate as bids: choosing a bid
+    replaces its incumbent with the expanded row in the effective set, so
+    a new->repair conversion frees the station seat in the same search
+    that may spend it, and a stopped incumbent resuming competes on equal
+    footing with fresh candidates instead of being pre-applied. Legacy
+    over-capacity base holders are retained: a candidate is infeasible
+    only when it *increases* a count beyond its cap. Compatibility is the
+    shared conflict() relation against occupied and within the chosen set.
     Returns the chosen row indexes in queue order.
     """
-    holders, repairs_held = capacity_holders(occupied)
-    base_new = {s: sum(1 for other in holders if station_of(other) == s) for s in STATIONS}
-    base_repairs = len(repairs_held)
-    contract_base = contract_numbers(occupied)
+    conversions = conversions or {}
+    base_new, base_repairs, contract_base = _counts_of(occupied)
     n = len(rows)
     compatible = [[True] * n for _ in range(n)]
     for left, right in itertools.combinations(range(n), 2):
@@ -623,43 +755,45 @@ def _maximum_joint(rows, occupied):
     suffix_new = [[0] * len(STATIONS) for _ in range(n + 1)]
     suffix_repair = [0] * (n + 1)
     suffix_other = [0] * (n + 1)
-    for idx in range(n - 1, -1, -1):
-        suffix_new[idx] = suffix_new[idx + 1][:]
-        suffix_repair[idx] = suffix_repair[idx + 1]
-        suffix_other[idx] = suffix_other[idx + 1]
-        if is_repair_row(rows[idx]):
-            suffix_repair[idx] += 1
-        elif station_of(rows[idx]) in station_index:
-            suffix_new[idx][station_index[station_of(rows[idx])]] += 1
-        else:
-            suffix_other[idx] += 1
+    if not conversions:
+        for idx in range(n - 1, -1, -1):
+            suffix_new[idx] = suffix_new[idx + 1][:]
+            suffix_repair[idx] = suffix_repair[idx + 1]
+            suffix_other[idx] = suffix_other[idx + 1]
+            if is_repair_row(rows[idx]):
+                suffix_repair[idx] += 1
+            elif station_of(rows[idx]) in station_index:
+                suffix_new[idx][station_index[station_of(rows[idx])]] += 1
+            else:
+                suffix_other[idx] += 1
     best = []
     best_key = None
 
     def key_of(chosen):
-        new_at = dict(base_new)
-        repairs_now = base_repairs
-        for idx in chosen:
-            if is_repair_row(rows[idx]):
-                repairs_now += 1
-            else:
-                station = station_of(rows[idx])
-                if station:
-                    new_at[station] += 1
+        new_at, _repairs_now, _numbers_now = _counts_of(_counted_set(occupied, rows, chosen, conversions))
         target_met = sum(min(new_at[s], STATION_TARGET) for s in STATIONS)
         return (len(chosen), target_met, -sum(chosen))
 
     def feasible_with(chosen, idx):
-        # caps against occupied + chosen
-        if is_repair_row(rows[idx]):
-            if base_repairs + sum(1 for prev in chosen if is_repair_row(rows[prev])) + 1 > REPAIR_CAPACITY:
+        # Caps against the effective set after adding idx: a pool row is
+        # infeasible when it *increases* its station/lane count beyond
+        # cap relative to the effective set before it (chosen included).
+        # Legacy over-capacity base holders are retained: adding on top
+        # of an already-over-capacity count increases it further, so it
+        # fails; a conversion that merely replaces its incumbent keeps
+        # the count flat and stays feasible. Contract numbers use the
+        # base set plus already-chosen rows (see below).
+        before_new, before_repairs, before_numbers = _counts_of(_counted_set(occupied, rows, chosen, conversions))
+        after_new, after_repairs, after_numbers = _counts_of(_counted_set(occupied, rows, chosen + [idx], conversions))
+        for station in STATIONS:
+            if after_new[station] > STATION_MAX and after_new[station] > max(base_new[station], before_new[station]):
                 return False
-        else:
-            station = station_of(rows[idx])
-            if station and base_new[station] + sum(1 for prev in chosen if not is_repair_row(rows[prev]) and station_of(rows[prev]) == station) + 1 > STATION_MAX:
-                return False
+        if after_repairs > REPAIR_CAPACITY and after_repairs > max(base_repairs, before_repairs):
+            return False
         if "contract" in rows[idx].get("domains", []):
-            held = contract_base | {number for prev in chosen if "contract" in rows[prev].get("domains", []) for number in numbers(rows[prev])}
+            base_numbers = contract_base
+            chosen_numbers = {number for prev in chosen if "contract" in rows[prev].get("domains", []) for number in numbers(rows[prev])}
+            held = base_numbers | chosen_numbers
             if numbers(rows[idx]) - held and len(held | numbers(rows[idx])) > CONTRACT_MAX_NUMBERS:
                 return False
         return True
@@ -675,7 +809,7 @@ def _maximum_joint(rows, occupied):
         # target_met/rank, so only prune when strictly below on total.
         if best_key is not None and len(chosen) + (n - start) < best_key[0]:
             return
-        if best_key is not None:
+        if best_key is not None and not conversions:
             chosen_new = {name: 0 for name in STATIONS}
             chosen_repairs = 0
             for prev in chosen:
@@ -737,16 +871,22 @@ def result_rows(pairs):
 
 
 def launch_errors(row, repos):
+    # Optional original-PR route claim (launch.prs): format is part of the
+    # route contract; equality with the released binding is checked in
+    # plan()/reserve where the binding is available.
+    route_prs = row.get("launch", {}).get("prs")
+    prs_bad = route_prs is not None and (not strings(route_prs) or not all(
+        re.fullmatch(re.escape(row["repo"]) + r"#[1-9]\d*", ref) for ref in route_prs))
     route = row.get("launch", {})
     kind = route.get("kind")
     if kind == "followup":
-        if (nonempty(route.get("brief")) and nonempty(route.get("dispatch"))
+        if (not prs_bad and nonempty(route.get("brief")) and nonempty(route.get("dispatch"))
                 and re.fullmatch(r"ctx_[a-zA-Z0-9]+", str(route.get("dispatch")))
                 and nonempty(route.get("worktree"))):
             return []
         return ["缺原 dispatch、原工位 worktree 与 brief（待对账：原派工绑定不完整）"]
     if kind == "repair":
-        if (nonempty(route.get("brief")) and nonempty(route.get("dispatch"))
+        if (not prs_bad and nonempty(route.get("brief")) and nonempty(route.get("dispatch"))
                 and re.fullmatch(r"ctx_[a-zA-Z0-9]+", str(route.get("dispatch")))
                 and nonempty(route.get("worktree"))):
             return []
@@ -760,9 +900,67 @@ def launch_errors(row, repos):
     return ["缺本仓可执行的新建/既有工位路由"]
 
 
-def plan(snapshot, occupied=None, repos=None):
+def _binding_view(binding):
+    """Normalise a released binding (store releases table row) for matching."""
+    if not isinstance(binding, dict):
+        return None
+    return {
+        "key": binding.get("key"),
+        "dispatch": binding.get("dispatch"),
+        "worktree": binding.get("worktree"),
+        "prs": sorted(set(binding.get("prs") or [])),
+        "identity": (binding.get("number"), binding.get("order"), binding.get("owner"),
+                     binding.get("repo"), binding.get("module"), binding.get("pr_group", binding.get("order"))),
+    }
+
+
+def released_binding_errors(row, released=None):
+    """Verify a standalone followup/repair candidate against the released
+    original-PR binding ledger. The candidate's route must name the same
+    key/dispatch/worktree as the binding; when it lists prs they must be
+    contained in the binding PR set. A missing binding (or one without
+    PRs) is a 待对账 reason, never a silent pass.
+    """
+    route = row.get("launch") or {}
+    if route.get("kind") not in ("followup", "repair"):
+        return []
+    if not released:
+        # No binding ledger at all: a route that names an original PR is
+        # unverifiable (待对账); a route without a PR claim binds purely by
+        # dispatch/worktree and is checked at reserve/launch against the
+        # claim it reuses. Released-key recovery (binding present but
+        # empty PRs) is still rejected below.
+        if route.get("prs"):
+            return ["待对账：缺已释放原 PR 绑定，无法核对原派工 route（dispatch/worktree/prs）"]
+        return []
+    binding = released.get(row.get("key")) if isinstance(released, dict) else None
+    if binding is None and isinstance(released, dict):
+        for candidate_binding in released.values():
+            view = _binding_view(candidate_binding)
+            if view and view["identity"] == identity(row):
+                binding = candidate_binding
+                break
+    view = _binding_view(binding)
+    if view is None or view["key"] != row.get("key"):
+        return [f"待对账：已释放原 PR 绑定与候选 key {row.get('key')} 不对应，缺原 dispatch/原工位/原 PR 对账"]
+    errors = []
+    if route.get("dispatch") != view["dispatch"]:
+        errors.append(f"待对账：route dispatch {route.get('dispatch')} 与已释放绑定 dispatch {view['dispatch']} 不一致")
+    if route.get("worktree") != view["worktree"]:
+        errors.append(f"待对账：route worktree 与已释放绑定 worktree {view['worktree']} 不一致")
+    route_prs = route.get("prs")
+    if route_prs is not None and not set(route_prs) <= set(view["prs"]):
+        errors.append(f"待对账：route prs {sorted(route_prs)} 不在已释放绑定 PR {view['prs']} 内")
+    if not view["prs"]:
+        errors.append("待对账：缺已释放原 PR 绑定（绑定 prs 为空，无法恢复原 PR 身份）")
+    return errors
+
+
+def plan(snapshot, occupied=None, repos=None, released=None):
     validate_snapshot(snapshot)
     inventory = snapshot["occupied"] if occupied is None else occupied
+    if released is None and isinstance(snapshot.get("released_bindings"), dict):
+        released = snapshot["released_bindings"]
     bad_inventory, known = [], []
     for row in inventory:
         errors = declaration(row, occupied=True) if occupied is None or row.get("kind") == "contract-sync" else declaration(
@@ -773,7 +971,14 @@ def plan(snapshot, occupied=None, repos=None):
             known.append(row)
     rows = snapshot["candidates"]
     keys = Counter(row["key"] for row in rows if isinstance(row, dict) and named(row.get("key")))
-    effective = known.copy()
+    # `working` holds settled holders plus immediately-applied same-lane
+    # expansions. State-changing conversions (currently-stopped resume in
+    # either lane, or a lane change such as executing new -> repair) are
+    # NOT pre-applied: they enter the joint search as bids against their
+    # incumbent so queue selection and reserve apply/remove them under one
+    # constraint set (review 6319470534 #3).
+    working = known.copy()
+    conversion_bids = []  # (decision, expanded_row, incumbent_row)
     decisions = []
     for rank, row in enumerate(rows, 1):
         errors = declaration(row)
@@ -792,54 +997,103 @@ def plan(snapshot, occupied=None, repos=None):
             decision.update(status="missing", reasons=errors)
             continue
         missing, denied = facts(row, snapshot)
-        mine = [other for other in effective if other["key"] == key or
+        mine = [other for other in working if other["key"] == key or
                 (row["repo"] == other["repo"] and row["number"] in numbers(other))]
         if len(mine) == 1 and identity(row) == identity(mine[0]):
             incumbent = mine[0]
             try:
                 expanded = enlarge(incumbent, row)
                 missing, denied = facts(expanded, snapshot)
-                denied += blockers(expanded, [other for other in effective if other is not incumbent], incumbent)
+                route = row.get("launch") or {}
+                if route.get("kind") in ("followup", "repair"):
+                    if route.get("dispatch") and incumbent.get("dispatch") and route["dispatch"] != incumbent["dispatch"]:
+                        denied.append("待对账：续派 route dispatch 与在飞绑定不一致")
+                    if route.get("worktree") and incumbent.get("worktree") and route["worktree"] != incumbent["worktree"]:
+                        denied.append("待对账：续派 route worktree 与在飞工位不一致")
+                    route_prs = route.get("prs")
+                    if route_prs is not None and not set(route_prs) <= set(incumbent.get("prs") or []):
+                        denied.append("待对账：续派 route prs 不在在飞原 PR 集合内")
+                denied += blockers(expanded, [other for other in working if other is not incumbent], incumbent)
             except ValueError as exc:
                 denied.append(str(exc))
             decision["incumbent"] = incumbent["key"]
             if row["key"] != incumbent["key"]:
                 missing.append(f"请用原工位 key {incumbent['key']} 续办")
-            if not missing and not denied:
-                effective[effective.index(incumbent)] = expanded
+            if missing:
+                decision.update(status="missing", reasons=missing + denied)
+                continue
+            if denied:
+                decision.update(status="blocked", reasons=denied)
+                continue
+            # Same-lane executing expansions keep immediate reuse priority:
+            # the holder already occupies its seat. State-changing bids
+            # (resuming a stopped seat, lane change) defer to joint search.
+            same_lane = lane_of(row) == lane_of(incumbent)
+            resuming_stopped = currently_stopped(incumbent) is not None
+            if same_lane and not resuming_stopped:
+                working[working.index(incumbent)] = expanded
                 decision.update(status="reuse", reasons=[f"沿用 {incumbent['key']} ({incumbent['owner']}; {incumbent['evidence']})"])
                 continue
+            conversion_bids.append((decision, expanded, incumbent))
+            continue
         else:
             if repos is not None and not mine:
-                missing += launch_errors(row, repos)
+                route_errors = launch_errors(row, repos)
+                if not route_errors and released is not None:
+                    route_errors = released_binding_errors(row, released)
+                missing += route_errors
             if mine:
                 denied.extend(f"已有 {other['key']} ({other['owner']}; {other['evidence']})，不得另起" for other in mine)
             if denied:
-                denied.extend(blockers(row, effective))
+                denied.extend(blockers(row, working))
         if missing or denied:
             decision.update(status="missing" if missing else "blocked", reasons=missing + denied)
-    # Rolling selection: one joint exact search over new-work + repair
-    # candidates on the shared effective set (protections, station seats,
-    # repair lane and contract ceiling all enforced together). Unselected
-    # disagreements keep concrete reasons against occupied + winners.
+    # Rolling selection: one joint exact search over fresh new-work,
+    # standalone repairs and conversion bids on the shared protection set
+    # (protections, station seats, repair lane and contract ceiling all
+    # enforced together). Fresh candidates prefilter against `working`
+    # excluding bid incumbents, so a candidate that only fits *after* a
+    # winning conversion still enters the pool; the search then counts it
+    # against the effective set.
     eligible = []
+    eligible_bids = {}  # eligible index -> incumbent row (conversions only)
+    for decision, expanded, incumbent in conversion_bids:
+        eligible_bids[len(eligible)] = incumbent
+        eligible.append(expanded)
     for decision, row in zip(decisions, rows):
         if "status" in decision:
             continue
-        denied = blockers(row, effective)
+        incumbent_ids = {id(incumbent) for incumbent in eligible_bids.values()}
+        base = [other for other in working if id(other) not in incumbent_ids]
+        denied = blockers(row, base)
         if denied:
             decision.update(status="blocked", reasons=denied)
         else:
             eligible.append(row)
-    chosen_idx = _maximum_joint(eligible, effective)
+    chosen_idx = _maximum_joint(eligible, working, eligible_bids)
     winners = [eligible[idx] for idx in chosen_idx]
+    winner_bids = {idx: eligible_bids[idx] for idx in chosen_idx if idx in eligible_bids}
     new_winners = [row for row in winners if not is_repair_row(row)]
     repair_selected_rows = [row for row in winners if is_repair_row(row)]
+    fresh_repair_rows = [row for idx, row in enumerate(winners) if idx not in winner_bids and is_repair_row(row)]
     selected = [row["key"] for row in new_winners]
     repair_selected = [row["key"] for row in repair_selected_rows]
+    converted_keys = sorted({incumbent["key"] for incumbent in winner_bids.values()})
+    effective = _effective_set(working, eligible, chosen_idx, eligible_bids)
     winner_keys = {row["key"] for row in winners}
-    for decision, row in zip(decisions, rows):
-        if "status" in decision:
+    for idx, row in enumerate(eligible):
+        decision = next(item for item in decisions if item["key"] == row["key"])
+        if idx in winner_bids:
+            incumbent = winner_bids[idx]
+            if is_repair_row(row):
+                decision.update(status="repair-selected",
+                                reasons=[f"返修线（全队共用 {REPAIR_CAPACITY}）有空位；原岗原工位续派 {row['key']}（转换在飞工位 {incumbent['key']}），与新活名额无关；"
+                                         f"与同轮入选 {len(winners)} 项在共同保护集合上互不冲突，顺位 {decision['rank']}"],
+                                incumbent=incumbent["key"])
+            else:
+                decision.update(status="reuse",
+                                reasons=[f"沿用 {incumbent['key']} ({incumbent['owner']}; {incumbent['evidence']})；在可同时启动的最大 {len(winners)} 项联合组合内顺位 {decision['rank']} 入选"],
+                                incumbent=incumbent["key"])
             continue
         if row["key"] in winner_keys:
             if is_repair_row(row):
@@ -851,16 +1105,22 @@ def plan(snapshot, occupied=None, repos=None):
                 decision.update(status="selected", reasons=[f"{station} 岗有名额（优先补至 {STATION_TARGET} 条），"
                                                             f"已核写位互不重叠；在可同时启动的最大 {len(winners)} 项联合组合内、顺位 {decision['rank']} 入选"])
         else:
-            decision.update(status="deferred", reasons=blockers(row, effective + winners) or ["与同轮最大组合的容量/互斥约束冲突"])
+            others = [other for other in effective + winners
+                      if not (idx in eligible_bids and other is eligible_bids[idx])]
+            decision.update(status="deferred", reasons=blockers(row, others, eligible_bids.get(idx)) or ["与同轮最大组合的容量/互斥约束冲突"])
     duplicates = [
         {"keys": [left["key"], right["key"]], "resources": hits}
         for left, right in itertools.combinations(known, 2) if (hits := write_conflicts(left, right))
     ]
     counts = Counter(decision["status"] for decision in decisions)
+    # Post-selection occupancy follows the effective set (conversion
+    # incumbents replaced by their winning expansions).
+    post_execution, post_repairs = capacity_holders(effective)
+    reported_execution = [row for row in post_execution if row["key"] not in converted_keys]
     execution_holders, repair_holders = capacity_holders(known)
-    seats = station_seats(execution_holders)
-    _, selected_repairs_now = capacity_holders(repair_selected_rows)
-    repair_now_count = len(repair_holders) + len(repair_selected_rows)
+    seats = station_seats(reported_execution)
+    _, selected_repairs_now = capacity_holders(fresh_repair_rows)
+    repair_now_count = len(post_repairs)
     stations_report = {}
     for name in STATIONS:
         used = seats.get(name, 0)
@@ -869,8 +1129,10 @@ def plan(snapshot, occupied=None, repos=None):
                                  "shortfall_to_target": max(0, STATION_TARGET - used - picked),
                                  "free_after_selected": max(0, STATION_MAX - used - picked),
                                  "selected_now": picked}
-    awaiting_rows = [row for row in known if stopped_writing(row) is not None]
-    contract_active = sorted(contract_numbers(known))
+    newly_resumed_keys = {incumbent["key"] for incumbent in winner_bids.values()
+                          if currently_stopped(incumbent) is not None}
+    awaiting_rows = [row for row in known if currently_stopped(row) is not None and row["key"] not in newly_resumed_keys]
+    contract_active = sorted(contract_numbers(effective))
     all_holders = execution_holders + repair_holders
     domains = {domain: sorted({number for row in all_holders if domain in row["domains"] for number in numbers(row)})
                for domain in DOMAINS}
@@ -891,6 +1153,7 @@ def plan(snapshot, occupied=None, repos=None):
                                 "receipt": stopped_writing(row)} for row in awaiting_rows],
             "contract_active_numbers": contract_active,
             "total_selected_now": len(winners),
+            "converted_now": converted_keys,
             "known_domain_occupancy": {domain: {"numbers": items, "remaining": max(0, CAPACITY - len(items))}
                                        for domain, items in domains.items()},
             "missing_candidates": counts["missing"], "missing_occupied": len(bad_inventory),

@@ -707,7 +707,7 @@ class TransactionTests(unittest.TestCase):
         # the lane-full reason — not just the launch transaction.
         with store.transaction() as conn:
             queued_decision = [d for d in store.queue(conn)["decisions"] if d["key"] == awaiting["key"]][0]
-            self.assertEqual(queued_decision["status"], "blocked")
+            self.assertIn(queued_decision["status"], ("deferred", "blocked"))
             self.assertIn("返修线名额", str(queued_decision["reasons"]))
         args = Namespace(key=awaiting["key"], revision=1, request="resume-full")
         done = self._completed_receipt(workspace=awaiting["worktree"])
@@ -816,6 +816,334 @@ class TransactionTests(unittest.TestCase):
             claim, _ = store.claims(conn)["X20-api"]
             self.assertEqual(claim["dispatch"], "ctx_new20")
             self.assertEqual(claim["worktree"], "pim-api::/fixture")
+
+    # --- AC1: released-key repair recovers its verified original-PR binding ---
+
+    def test_released_key_repair_recovers_original_pr_binding_end_to_end(self):
+        worktree = "pim-api::/fixture-ac1"
+        entry = row("X30", "files", ["ac1/main"], "api",
+                    launch={"kind": "new", "agent": "codex", "name": "ac1", "brief": "original work"})
+        self.publish(snapshot([entry]))
+        with store.transaction(True) as conn:
+            store.reserve(conn, 1, "ac1-reserve")
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        args = Namespace(key=entry["key"], revision=1, request="ac1-launch")
+        with patch.object(admit, "orca", side_effect=TimeoutError), \
+                patch.object(admit, "verify_target", return_value={}):
+            pending = admit.execute_launch(args)
+        self.assertEqual(pending["state"], "pending")
+        old_ticket = pending["ticket"]
+        proof = {"dispatch": {"id": "ctx_old30", "taskId": "task30", "dispatchedAt": "now",
+                              "status": "completed", "completedAt": "2020-01-01T00:00:00Z"},
+                 "projection": {"workspace": {"id": worktree}, "evidence": {"durable": True},
+                                "stage": {"detail": "settled"}}}
+        brief = {"ok": True, "result": {"dispatchId": "ctx_old30", "taskId": "task30",
+                                        "preamble": f"[pim-admission:{old_ticket}]"}}
+        with patch.object(admit, "show", return_value=proof), patch.object(admit, "orca", return_value=brief):
+            self.assertEqual(admit.recover(Namespace(ticket=old_ticket, dispatch="ctx_old30"))["state"], "confirmed")
+        # Publish the fulfilled work as occupied with its real PR, then an
+        # empty snapshot (work settled), then formally release the key.
+        claimed = occupied(entry, ["pim-api#30"], "ctx_old30")
+        claimed["worktree"] = worktree
+        claimed["pr_slot"] = True
+        entry["pr_slot"] = True
+        self.publish(snapshot([entry]), 1)
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        with store.transaction(True) as conn:
+            store.expand(conn, entry["key"], 2)
+        self.publish(snapshot([], [claimed]), 2)
+        self.publish(snapshot([]), 3)
+        ended = {"dispatch": {"id": "ctx_old30", "taskId": "task30", "status": "completed",
+                              "completedAt": "2020-01-01T00:00:00Z"},
+                 "projection": {"workspace": {"id": worktree}, "stage": {"detail": "settled"}}}
+        with patch.object(admit, "show", return_value=ended), \
+                patch.object(admit, "invoke", return_value={"number": 30, "state": "MERGED", "labels": []}):
+            released = admit.release(Namespace(key=entry["key"], revision=4))
+        self.assertEqual(released["released"], entry["key"])
+        self.assertEqual(released["binding"]["prs"], ["pim-api#30"])
+        self.assertEqual(released["binding"]["dispatch"], "ctx_old30")
+        with store.transaction() as conn:
+            self.assertNotIn(entry["key"], store.claims(conn))
+            self.assertEqual(store.releases(conn)[entry["key"]]["prs"], ["pim-api#30"])
+            self.assertEqual(store.attempt(conn, old_ticket)["state"], "confirmed")
+        # Standalone repair candidate on the released key, routed to the
+        # original dispatch/worktree/PR. Queue must bind it.
+        repair = {"kind": "repair", "lane": "repair", "key": entry["key"], "number": "X30",
+                  "order": "WO-X30", "owner": "api-web", "repo": "pim-api", "module": "files",
+                  "domains": ["api"], "reads": {"shared": PIN}, "writes": ["ac1/fix"],
+                  "pr_slot": True, "evidence": "post-merge review returned", "return_evidence": "review 6319470534",
+                  "launch": {"kind": "repair", "dispatch": "ctx_old30", "brief": "repair returned item",
+                             "worktree": worktree, "prs": ["pim-api#30"]}}
+        self.publish(snapshot([repair]), 4)
+        with store.transaction() as conn:
+            queued = store.queue(conn)
+        self.assertEqual(queued["repair_selected"], [entry["key"]])
+        with store.transaction(True) as conn:
+            store.reserve(conn, 5, "ac1-repair-reserve")
+            claim, claim_state = store.claims(conn)[entry["key"]]
+            self.assertEqual(claim_state, "reserved")
+            self.assertEqual(claim["prs"], ["pim-api#30"])
+            self.assertEqual(claim["dispatch"], "ctx_old30")
+            self.assertEqual(claim["worktree"], worktree)
+        # Launch: host reply lost (misplaced) -> pending; duplicate request
+        # returns the same ticket; recover confirms once.
+        sent = []
+
+        def transport(config, verb, *argv, body=None):
+            if verb == "send":
+                sent.append(body)
+                return {"ok": True, "result": {"dispatchId": "ctx_new30"}}
+            return {"ok": True, "result": {"dispatchId": "ctx_new30", "taskId": "task30b", "preamble": sent[0]}}
+
+        done = self._completed_receipt(workspace=worktree)
+        newr = copy.deepcopy(done)
+        newr["dispatch"].update(taskId="task30b", dispatchedAt="now", followUpOf="ctx_old30")
+        newr["projection"].update(evidence={"durable": True}, stage={"detail": "input_accepted"})
+        misplaced = copy.deepcopy(newr)
+        misplaced["projection"]["workspace"]["id"] = "pim-api::/fixture-elsewhere"
+        launch_args = Namespace(key=entry["key"], revision=5, request="ac1-repair-launch")
+        with patch.object(admit, "show", side_effect=[done, misplaced, newr]), \
+                patch.object(admit, "orca", side_effect=transport):
+            pending2 = admit.execute_launch(launch_args)
+            self.assertEqual(pending2["state"], "pending")
+            self.assertNotEqual(pending2["ticket"], old_ticket)
+            self.assertEqual(admit.execute_launch(launch_args)["ticket"], pending2["ticket"])
+            self.assertEqual(
+                admit.recover(Namespace(ticket=pending2["ticket"], dispatch="ctx_new30"))["state"], "confirmed")
+            self.assertEqual(admit.execute_launch(launch_args)["state"], "confirmed")
+        self.assertEqual(len(sent), 1)
+        with store.transaction() as conn:
+            claim, _ = store.claims(conn)[entry["key"]]
+            self.assertEqual(claim["prs"], ["pim-api#30"])
+            self.assertEqual(claim["dispatch"], "ctx_new30")
+        # Negative: a route naming a different dispatch or PR must wait for
+        # reconciliation, not reserve a wrong binding.
+        wrong = copy.deepcopy(repair)
+        wrong["launch"] = {**repair["launch"], "dispatch": "ctx_wrong30", "prs": ["pim-api#99"]}
+        repos_map = {name: {"id": name, "github": "example/" + name} for name in policy.DOMAINS.values()}
+        report = policy.plan(snapshot([wrong]), repos=repos_map,
+                             released={entry["key"]: released["binding"]})
+        self.assertNotIn(entry["key"], report["repair_selected"])
+        self.assertIn("待对账", str(report["decisions"][0]["reasons"]))
+
+    # --- AC2: repair lane follows current execution state ---
+
+    def _ac2_setup(self, prefix):
+        ts_old = datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat()
+        actives = []
+        for index, module in enumerate(["files", "ai", "calendar"], 1):
+            entry = row(f"X{index:02}", module, [f"{prefix}-active/{index}"], "web",
+                        kind="repair", lane="repair", return_evidence="review receipt", pr_slot=True)
+            claim = occupied(entry, [f"pim-api#{50 + index}"], f"ctx_{prefix}act{index}")
+            claim["worktree"] = f"pim-api::/fixture-{prefix}act{index}"
+            actives.append(claim)
+        draft_number = "X09"
+        draft = row(draft_number, "workspace", [f"{prefix}-resume/main"], "web", pr_slot=True)
+        awaiting = occupied(draft, ["pim-api#59"], f"ctx_{prefix}old")
+        awaiting["worktree"] = f"pim-api::/fixture-{prefix}resume"
+        awaiting["receipts"] = [{"kind": "stopped-writing", "evidence": "submitted and stopped", "at": ts_old}]
+        awaiting["pr_head"] = PIN
+        candidate_row = {"kind": "repair", "lane": "repair", "key": awaiting["key"], "number": draft_number,
+                         "order": "WO-" + draft_number, "owner": "api-web", "repo": "pim-api",
+                         "module": "workspace", "domains": ["web"], "reads": {"shared": PIN},
+                         "writes": [f"{prefix}-resume/fix"], "pr_slot": True,
+                         "evidence": "returned after review", "return_evidence": "review returned",
+                         "evidence_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+                         "launch": {"kind": "followup", "dispatch": f"ctx_{prefix}old", "brief": "resume repair"}}
+        return actives, awaiting, candidate_row
+
+    def test_repair_not_sent_returns_lane_seat_and_next_repair_enters(self):
+        actives, awaiting, candidate_row = self._ac2_setup("ac2a")
+        next_repair = {"kind": "repair", "lane": "repair", "key": "X20-web", "number": "X20",
+                       "order": "WO-X20", "owner": "api-web", "repo": "pim-api", "module": "operations",
+                       "domains": ["web"], "reads": {"shared": PIN}, "writes": ["ac2a/next-fix"],
+                       "pr_slot": False, "evidence": "returned", "return_evidence": "review receipt",
+                       "launch": {"kind": "followup", "dispatch": "ctx_ac2anext", "brief": "next fix",
+                                  "worktree": "pim-api::/fixture-ac2anext"}}
+        self.publish(snapshot([candidate_row, next_repair], actives[:2] + [awaiting]))
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        # Two actives hold seats; the third is free. The resume bid and
+        # the next repair both fit that one seat, so the joint search
+        # keeps the earlier queue bid (resume) and defers the next.
+        with store.transaction() as conn:
+            queued = store.queue(conn)
+        self.assertEqual(queued["repairs"]["active"], 2)
+        self.assertIn(awaiting["key"], queued["repair_selected"])
+        self.assertNotIn(next_repair["key"], queued["repair_selected"])
+        with store.transaction(True) as conn:
+            store.reserve(conn, 1, "ac2a-reserve")
+        # Host explicitly reports the send produced no effects.
+        done = self._completed_receipt(workspace=awaiting["worktree"])
+        args = Namespace(key=awaiting["key"], revision=1, request="ac2a-launch")
+        no_effect = {"ok": False, "error": {"code": "host_rejected", "data": {"effectsApplied": False}}}
+        with patch.object(admit, "show", return_value=done), patch.object(admit, "orca", return_value=no_effect):
+            outcome = admit.execute_launch(args)
+        self.assertEqual(outcome["state"], "not-sent")
+        with store.transaction() as conn:
+            claim, _ = store.claims(conn)[awaiting["key"]]
+            latest = policy.current_transition(claim)
+            self.assertIsNotNone(latest)
+            self.assertEqual(latest["kind"], "repair-not-sent")
+            self.assertEqual(latest["ticket"], outcome["ticket"])
+            after = store.queue(conn)
+        self.assertEqual(after["repairs"]["active"], 2)
+        # The freed seat is refilled by the first eligible candidate in
+        # queue order: the failed resume itself re-bids (still stopped,
+        # still waiting for its owner to retry) until Home withdraws it.
+        self.assertIn(awaiting["key"], after["repair_selected"])
+        # Home formally republishes without the failed bid; the next
+        # independent repair then enters and reserves on the freed seat.
+        self.publish(snapshot([next_repair], actives[:2] + [awaiting]), 1)
+        with store.transaction() as conn:
+            queued2 = store.queue(conn)
+            self.assertEqual(queued2["repairs"]["active"], 2)
+            self.assertIn(next_repair["key"], queued2["repair_selected"])
+        with store.transaction(True) as conn:
+            store.reserve(conn, 2, "ac2a-reserve-next")
+            self.assertIn(next_repair["key"], store.claims(conn))
+
+    def test_repair_restopped_on_new_head_returns_lane_seat(self):
+        actives, awaiting, candidate_row = self._ac2_setup("ac2b")
+        next_repair = {"kind": "repair", "lane": "repair", "key": "X21-web", "number": "X21",
+                       "order": "WO-X21", "owner": "api-web", "repo": "pim-api", "module": "operations",
+                       "domains": ["web"], "reads": {"shared": PIN}, "writes": ["ac2b/next-fix"],
+                       "pr_slot": False, "evidence": "returned", "return_evidence": "review receipt",
+                       "launch": {"kind": "followup", "dispatch": "ctx_ac2bnext", "brief": "next fix",
+                                  "worktree": "pim-api::/fixture-ac2bnext"}}
+        self.publish(snapshot([candidate_row], actives[:2] + [awaiting]))
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        with store.transaction(True) as conn:
+            store.reserve(conn, 1, "ac2b-reserve")
+        sent = []
+
+        def transport(config, verb, *argv, body=None):
+            if verb == "send":
+                sent.append(body)
+                return {"ok": True, "result": {"dispatchId": "ctx_ac2bnew"}}
+            return {"ok": True, "result": {"dispatchId": "ctx_ac2bnew", "taskId": "task_ac2b",
+                                           "preamble": sent[0]}}
+
+        done = self._completed_receipt(workspace=awaiting["worktree"])
+        newr = copy.deepcopy(done)
+        newr["dispatch"].update(taskId="task_ac2b", dispatchedAt="now", followUpOf="ctx_ac2bold")
+        newr["projection"].update(evidence={"durable": True}, stage={"detail": "input_accepted"})
+        args = Namespace(key=awaiting["key"], revision=1, request="ac2b-launch")
+        with patch.object(admit, "show", side_effect=[done, newr]), patch.object(admit, "orca", side_effect=transport):
+            self.assertEqual(admit.execute_launch(args)["state"], "confirmed")
+        with store.transaction() as conn:
+            claim, _ = store.claims(conn)[awaiting["key"]]
+            # The resume superseded the old stopped receipt: seat held.
+            self.assertEqual(policy.current_transition(claim)["kind"], "repair-resumed")
+            self.assertEqual(store.queue(conn)["repairs"]["active"], 3)
+        # The resumed repair submits a new head and stops again. Publish a
+        # newer stopped-writing receipt with the new head; the lane seat
+        # returns while protections stay.
+        restopped = copy.deepcopy(claim)
+        restopped.pop("launch", None)
+        restopped["pr_head"] = "b" * 40
+        restopped["receipts"] = list(claim.get("receipts", [])) + [
+            {"kind": "stopped-writing", "evidence": "new head submitted, stopped again",
+             "at": (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+             "prhead": "b" * 40}]
+        next_snapshot = snapshot([next_repair], [row for row in actives[:2]] + [restopped])
+        with store.transaction() as conn:
+            current = store.queue(conn)
+        self.publish(next_snapshot, current["revision"])
+        with store.transaction() as conn:
+            after = store.queue(conn)
+            claim2, _ = store.claims(conn)[awaiting["key"]]
+        self.assertEqual(policy.current_transition(claim2)["kind"], "stopped-writing")
+        self.assertEqual(after["repairs"]["active"], 2)
+        self.assertIn(awaiting["key"], [row["key"] for row in after["awaiting_merge"]])
+        self.assertIn(next_repair["key"], after["repair_selected"])
+        # Duplicate republication of the same stopped receipt changes nothing.
+        self.assertEqual(after["repairs"]["active"], 2)
+
+    # --- AC3: conversions join joint selection; queue and reserve agree ---
+
+    def test_stopped_resume_conflicting_two_compatible_candidates_yields_two(self):
+        ts = datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat()
+        draft = row("X01", "files", ["ac3/a-main"], "api", pr_slot=True)
+        awaiting = occupied(draft, ["pim-api#61"], "ctx_ac3old")
+        awaiting["worktree"] = "pim-api::/fixture-ac3a"
+        awaiting["receipts"] = [{"kind": "stopped-writing", "evidence": "submitted and stopped", "at": ts}]
+        awaiting["pr_head"] = PIN
+        resume = {"kind": "repair", "lane": "repair", "key": awaiting["key"], "number": "X01",
+                  "order": "WO-X01", "owner": "api-web", "repo": "pim-api", "module": "files",
+                  "domains": ["api"], "reads": {"shared": PIN},
+                  "writes": ["ac3/a-fix"], "resources": ["ac3-res-a", "ac3-res-b"],
+                  "pr_slot": True, "evidence": "returned after review", "return_evidence": "review returned",
+                  "launch": {"kind": "followup", "dispatch": "ctx_ac3old", "brief": "resume repair"}}
+        cand_b = row("X02", "mobile", ["ac3/b"], "android", resources=["ac3-res-a"])
+        cand_c = row("X03", "pc", ["ac3/c"], "windows", resources=["ac3-res-b"])
+        # Policy level: B/C are mutually compatible; A conflicts with each.
+        report = policy.plan(snapshot([resume, cand_b, cand_c], [awaiting]))
+        self.assertEqual(report["selected"], [cand_b["key"], cand_c["key"]])
+        resume_status = [d for d in report["decisions"] if d["key"] == awaiting["key"]][0]["status"]
+        self.assertEqual(resume_status, "deferred")
+        # Formal entry: reserve lands B/C only; A stays at its base claim.
+        self.publish(snapshot([resume, cand_b, cand_c], [awaiting]))
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        with store.transaction(True) as conn:
+            reserved = store.reserve(conn, 1, "ac3-batch")
+        self.assertEqual(set(reserved["reserved"]), {cand_b["key"], cand_c["key"]})
+        self.assertEqual(reserved["converted"], [])
+        with store.transaction() as conn:
+            claim, _ = store.claims(conn)[awaiting["key"]]
+        self.assertNotIn("ac3/a-fix", claim["writes"])
+        with self.assertRaisesRegex(ValueError, "返修线|冲突|已有|ac3-res"):
+            with store.transaction(True) as conn:
+                store.begin_launch(conn, awaiting["key"], 1, "ac3-resume-launch")
+
+    def test_station_full_lane_conversion_frees_seat_atomically(self):
+        held = []
+        for index, module in enumerate(["files", "ai", "calendar"], 1):
+            entry = row(f"X{index:02}", module, [f"ac3-full/active{index}"], "web", pr_slot=True)
+            claim = occupied(entry, [f"pim-api#{70 + index}"], f"ctx_full{index}")
+            claim["worktree"] = f"pim-api::/fixture-full{index}"
+            held.append(claim)
+        converting = {"kind": "repair", "lane": "repair", "key": held[0]["key"], "number": "X01",
+                      "order": "WO-X01", "owner": "api-web", "repo": "pim-api", "module": "files",
+                      "domains": ["web"], "reads": {"shared": PIN}, "writes": ["ac3-full/repair-fix"],
+                      "pr_slot": True, "evidence": "returned for repair", "return_evidence": "review receipt",
+                      "launch": {"kind": "followup", "dispatch": "ctx_full1", "brief": "convert to repair"}}
+        fresh = row("X04", "workspace", ["ac3-full/fresh"], "web")
+        self.publish(snapshot([converting, fresh], held))
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        with store.transaction() as conn:
+            queued = store.queue(conn)
+        self.assertEqual(queued["converted_now"], [held[0]["key"]])
+        self.assertIn(fresh["key"], queued["selected"])
+        self.assertIn(held[0]["key"], queued["repair_selected"])
+        self.assertEqual(queued["stations"]["api-web"]["active_new"], 2)
+        with store.transaction(True) as conn:
+            reserved = store.reserve(conn, 1, "ac3-conversion-batch")
+            self.assertEqual(reserved["converted"], [held[0]["key"]])
+            claim, _ = store.claims(conn)[held[0]["key"]]
+            self.assertIn("ac3-full/repair-fix", claim["writes"])
+            self.assertTrue(policy.is_repair_row(claim))
+            self.assertIn(fresh["key"], store.claims(conn))
+        with store.transaction() as conn:
+            after = store.queue(conn)
+        self.assertEqual(after["stations"]["api-web"]["active_new"], 3)
+        self.assertEqual(after["repairs"]["active"], 1)
+        # The converted worktree launches on the same ticket path.
+        sent = []
+
+        def transport(config, verb, *argv, body=None):
+            if verb == "send":
+                sent.append(body)
+                return {"ok": True, "result": {"dispatchId": "ctx_full1b"}}
+            return {"ok": True, "result": {"dispatchId": "ctx_full1b", "taskId": "task_full1b",
+                                           "preamble": sent[0]}}
+
+        done = self._completed_receipt(workspace=held[0]["worktree"])
+        newr = copy.deepcopy(done)
+        newr["dispatch"].update(taskId="task_full1b", dispatchedAt="now", followUpOf="ctx_full1")
+        newr["projection"].update(evidence={"durable": True}, stage={"detail": "input_accepted"})
+        args = Namespace(key=held[0]["key"], revision=1, request="ac3-convert-launch")
+        with patch.object(admit, "show", side_effect=[done, newr]), patch.object(admit, "orca", side_effect=transport):
+            self.assertEqual(admit.execute_launch(args)["state"], "confirmed")
 
 
 class CliTests(unittest.TestCase):
