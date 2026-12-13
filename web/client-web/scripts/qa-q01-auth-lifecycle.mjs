@@ -71,6 +71,8 @@ let blocked = false
 let failed = 0
 let passed = 0
 let currentCase = 'start'
+let caseFailureRecorded = false
+let createLifecycleStarted = false
 const caseResults = new Map()
 
 // 具名验收（与任务书逐字一致）
@@ -155,6 +157,8 @@ function renderFields(fields = {}) {
 
 function step(name) {
   currentCase = name
+  caseFailureRecorded = false
+  if (name === CASE_CREATE) createLifecycleStarted = true
   if (CASES.has(name) && !caseResults.has(name)) caseResults.set(name, { passed: 0, failed: 0 })
   console.log(`== ${name} ==`)
 }
@@ -168,9 +172,20 @@ function check(name, ok, fields = {}) {
   } else {
     failed += 1
     if (result) result.failed += 1
+    if (currentCase === CASE_CREATE) caseFailureRecorded = true
     const safe = renderFields(fields)
     console.log(`  ❌ ${name}${safe ? ` ${safe}` : ''}`)
   }
+}
+
+function recordCaseFailure(name, label, fields = {}) {
+  const result = caseResults.get(name)
+  if (!result || result.failed > 0) return
+  failed += 1
+  result.failed += 1
+  if (name === CASE_CREATE) caseFailureRecorded = true
+  const safe = renderFields(fields)
+  console.log(`  ❌ ${label}${safe ? ` ${safe}` : ''}`)
 }
 
 function isLoopbackOrigin(value) {
@@ -751,29 +766,29 @@ async function runPreWriteAndSubmit(deps) {
       outcome: summarizeOutcome(state),
     }
   }
-  // 第七轮 Important 3：201 已观察但 click 本身抛错——即使后续核验成功，
-  // 也归 post-write-verify-failed、退出 2，绝不凭核验通过放行为正常完成。
-  if (clickError !== null) {
-    errorKind = 'post-write-verify-failed'
-    state.postWriteVerified = false
-    return {
-      initializePostCount, errorKind, caseOk, caseResult: 'FAIL',
-      outcome: summarizeOutcome(state),
-    }
-  }
-  caseOk = true
-  caseRegistered = true
+  // 第七轮 Minor 1：201 先到、click 后抛错时仍执行配置的写后核验；无论
+  // 核验成功或失败，clickError 都使最终结果归 post-write-verify-failed。
+  // 这保证 deferred 时序不会因提前 return 而跳过后置核验。
+  let verifyError = null
   if (state.writePhase === 'committed') {
     try {
       state.postWriteVerified = await deps.verifyAfterWrite({ phase, status })
       if (!state.postWriteVerified) state.writePhase = 'committed'
-    } catch {
+    } catch (error) {
       state.postWriteVerified = false
+      verifyError = error
       errorKind = 'post-write-verify-failed'
     }
   }
-  if (state.postWriteVerified === false && errorKind === null) {
+  if (clickError !== null || verifyError !== null) {
     errorKind = 'post-write-verify-failed'
+    state.lateAfterVerified = clickError !== null && state.postWriteVerified
+  } else if (state.postWriteVerified === false && errorKind === null) {
+    errorKind = 'post-write-verify-failed'
+  }
+  if (errorKind === null) {
+    caseOk = true
+    caseRegistered = true
   }
   const caseResult = caseRegistered && caseOk && errorKind === null ? 'PASS' : 'FAIL'
   return {
@@ -944,20 +959,58 @@ if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('-
     && unexpectedFlow.outcome.summary.includes('非预期状态')
     && unexpectedFlow.caseOk === false
     && unexpectedFlow.errorKind === 'initialize-unexpected'
-  // 观察到 201 后 click 抛错且后续核验成功：clickError 透传使全程归写后失败，
-  // 不得因核验成功而放行为正常完成（第七轮 Important 3）。
+  // deferred 时序：click 先登记请求并挂起，观察器先返回 201，再释放 click
+  // 让其抛错；分别核验后置成功/失败都保留 committed 并归写后失败。
+  let releaseClickAfter201 = null
+  let verifyAfter201SuccessRan = false
   const post201ThrowFlow = await runPreWriteAndSubmit({
     ...selfBase,
-    click: post201ClickThrow,
-    observeInitialize: async () => ({ status: 201 }),
-    verifyAfterWrite: async () => true,
+    click: async (_postRef, markSent) => {
+      markSent()
+      await new Promise((resolve) => { releaseClickAfter201 = resolve })
+      throw new Error('click failed after deferred 201')
+    },
+    observeInitialize: async () => {
+      await Promise.resolve()
+      releaseClickAfter201?.()
+      return { status: 201 }
+    },
+    verifyAfterWrite: async () => { verifyAfter201SuccessRan = true; return true },
   })
   const post201Ok = post201ThrowFlow.initializePostCount === 1
     && post201ThrowFlow.outcome.exitCode === 2
     && post201ThrowFlow.outcome.kind === 'post-write-verify-failed'
     && post201ThrowFlow.outcome.summary.includes('已写入后核验失败')
     && post201ThrowFlow.errorKind === 'post-write-verify-failed'
-    && post201ThrowFlow.caseOk === false
+    && post201ThrowFlow.caseOk === false && verifyAfter201SuccessRan
+  let releaseClickAfter201Failure = null
+  let verifyAfter201FailureRan = false
+  let verifyAfter201FailureThrew = false
+  const post201VerifyFailureFlow = await runPreWriteAndSubmit({
+    ...selfBase,
+    click: async (_postRef, markSent) => {
+      markSent()
+      await new Promise((resolve) => { releaseClickAfter201Failure = resolve })
+      throw new Error('click failed after deferred 201')
+    },
+    observeInitialize: async () => {
+      await Promise.resolve()
+      releaseClickAfter201Failure?.()
+      return { status: 201 }
+    },
+    verifyAfterWrite: async () => {
+      verifyAfter201FailureRan = true
+      verifyAfter201FailureThrew = true
+      throw new Error('post-write probe failed')
+    },
+  })
+  const post201VerifyFailureOk = post201VerifyFailureFlow.initializePostCount === 1
+    && post201VerifyFailureFlow.outcome.exitCode === 2
+    && post201VerifyFailureFlow.outcome.kind === 'post-write-verify-failed'
+    && post201VerifyFailureFlow.outcome.summary.includes('已写入后核验失败')
+    && post201VerifyFailureFlow.errorKind === 'post-write-verify-failed'
+    && post201VerifyFailureFlow.caseOk === false
+    && verifyAfter201FailureRan && verifyAfter201FailureThrew
   // 201 后导航超时：写后失败。
   const navTimeoutFlow = await runPreWriteAndSubmit({
     ...selfBase,
@@ -985,11 +1038,11 @@ if (process.env.PIM_QA_SAFE_OUTPUT_SELF_TEST === '1' || process.argv.includes('-
   const flowOk = (r, kind, summaryPart) => r.initializePostCount === 1
     && r.outcome.exitCode === 2 && r.outcome.kind === kind
     && r.outcome.summary.includes(summaryPart)
+    && r.caseResult === 'FAIL' && r.caseOk === false
   if (!preClickOk || !flowOk(rejectedFlow, 'initialize-rejected', '初始化被明确拒绝')
-    || rejectedFlow.caseOk !== false
     || !flowOk(unknownFlow, 'initialize-unknown', '写入结果未知')
     || unknownFlow.outcome.summary.includes('初始化未成功')
-    || !unexpectedOk || !post201Ok
+    || !unexpectedOk || !post201Ok || !post201VerifyFailureOk
     || !flowOk(navTimeoutFlow, 'post-write-verify-failed', '已写入后核验失败')
     || !flowOk(verifyThrowFlow, 'post-write-verify-failed', '已写入后核验失败')
     || !lateFlowOk) {
@@ -1513,6 +1566,16 @@ try {
     'post-write-verify-failed',
   ])
   if (blockedKinds.has(kind)) {
+    // Important 2：BLOCKED 不是成功的 CASE_CREATE。无回执、201 后导航/挂载/
+    // 核验异常和未执行分支均必须让生命周期用例最终为 FAIL，不能只改进程
+    // 退出码而留下 passed>0、failed===0 的 PASS 汇总。
+    if (currentCase === CASE_CREATE || flowState.writePhase !== 'not-executed') {
+      recordCaseFailure(CASE_CREATE, '初始化生命周期进入 BLOCKED，CASE_CREATE 不得 PASS', {
+        preWriteBlocked: true,
+        writeCommitted: flowState.writePhase === 'committed',
+        writeUnknown: flowState.writePhase === 'unknown',
+      })
+    }
     // 已识别的栈/初始化分类按 BLOCKED 语义结束（退出码 2）。文案与退出码由
     // summarizeOutcome 从同一 flowState 合成，与自检驱动路径共用同一函数。
     blocked = true
