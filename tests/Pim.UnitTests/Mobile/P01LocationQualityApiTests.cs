@@ -165,7 +165,7 @@ public sealed class P01LocationQualityApiTests
         Assert.Equal(7.3, aDetail.GetProperty("speedMetersPerSecond").GetDouble(), 3);
         Assert.Equal(0.5, aDetail.GetProperty("speedAccuracyMetersPerSecond").GetDouble(), 3);
         Assert.Equal(45d, aDetail.GetProperty("bearingDegrees").GetDouble());
-        Assert.Equal("usable", driftDetail.GetProperty("quality").GetString());
+        Assert.Equal("suspected-drift", driftDetail.GetProperty("quality").GetString());
         Assert.Equal(12d, driftDetail.GetProperty("horizontalAccuracyMeters").GetDouble());
         Assert.Equal(45d, driftDetail.GetProperty("speedMetersPerSecond").GetDouble());
         Assert.Equal(1d, driftDetail.GetProperty("speedAccuracyMetersPerSecond").GetDouble(), 3);
@@ -363,9 +363,9 @@ public sealed class P01LocationQualityApiTests
 
         await SubmitBatchAsync(client,
             Point(deviceId, aAt, 12, 31.230416, 121.473701, 3.3,
-                "{\"motionSignal\":\"Walking\",\"samplingProfile\":\"standard\"}", bearingDegrees: 90),
+                "{\"motionSignal\":\"Walking\",\"samplingProfile\":\"standard\"}", bearingDegrees: 0),
             Point(deviceId, bAt, 12, 31.232416, 121.473701, 3.3,
-                "{\"motionSignal\":\"Walking\",\"samplingProfile\":\"standard\"}", bearingDegrees: 90));
+                "{\"motionSignal\":\"Walking\",\"samplingProfile\":\"standard\"}", bearingDegrees: 0));
 
         var tracks = await GetTracksAsync(client, deviceId, Base, Base.AddHours(1), includeRejected: false);
         var trackSegment = RequireSegmentContaining(tracks, bAt);
@@ -417,6 +417,16 @@ public sealed class P01LocationQualityApiTests
             var pathTimes = PathTimes(segment);
             return pathTimes.Contains(aAt) && pathTimes.Contains(bAt);
         });
+        var gapSpanningSegments = segments
+            .Where(segment =>
+            {
+                var pathTimes = PathTimes(segment);
+                return pathTimes.Contains(aAt) && pathTimes.Contains(bAt);
+            })
+            .ToList();
+        var gapEdgeSeconds = gapSpanningSegments.Count == 0
+            ? 0
+            : (long)(bAt - aAt).TotalSeconds;
         var overview = await GetOverviewAsync(client, deviceId, Base, Base.AddHours(1), includeRejected: false);
         var flags = segments.SelectMany(segment => StringList(segment, "qualityFlags"))
             .Concat(StringList(overview, "qualityFlags"))
@@ -424,6 +434,10 @@ public sealed class P01LocationQualityApiTests
         var hasMissingFlag = flags.Any(flag =>
             flag.Contains("gap", StringComparison.OrdinalIgnoreCase)
             || flag.Contains("missing", StringComparison.OrdinalIgnoreCase));
+        var hasBreakFlagOnGapSegment = gapSpanningSegments.Any(segment =>
+            StringList(segment, "qualityFlags").Any(flag =>
+                flag.Contains("gap", StringComparison.OrdinalIgnoreCase)
+                || flag.Contains("missing", StringComparison.OrdinalIgnoreCase)));
         var movement = await GetMovementStatsAsync(client, deviceId, Base, Base.AddHours(1), includeRejected: false);
         var stays = overview.GetProperty("stayCount").GetInt32();
         var longestStaySeconds = overview.GetProperty("longestStaySeconds").GetInt64();
@@ -435,12 +449,16 @@ public sealed class P01LocationQualityApiTests
 
         Assert.True(
             (!spansGap || hasMissingFlag)
+            && (!spansGap || hasBreakFlagOnGapSegment)
+            && (!spansGap || gapSpanningSegments.All(segment =>
+                segment.GetProperty("durationSeconds").GetInt64() <= TimeSpan.FromMinutes(5).TotalSeconds
+                || segment.GetProperty("quality").GetString() == "review"))
             && longestStaySeconds < (long)TimeSpan.FromMinutes(30).TotalSeconds
             && trackDistance == 0
             && segmentDistance == 0
             && statsDistance == 0
             && maxSpeed is null,
-            $"证据不足的 40 分钟缺口不得连线、计里程、最高速度或 stay；实际 spansGap={spansGap}, "
+            $"证据不足的 40 分钟缺口不得连线、计里程、最高速度或 stay；实际 spansGap={spansGap}, gapEdgeSeconds={gapEdgeSeconds}, hasBreakFlagOnGapSegment={hasBreakFlagOnGapSegment}, "
             + $"flags=[{string.Join(",", flags)}], stayCount={stays}, longestStaySeconds={longestStaySeconds}, "
             + $"track/segment/movement distance={trackDistance:0.###}/{segmentDistance:0.###}/{statsDistance:0.###}, "
             + $"maxSpeed={maxSpeed?.ToString("0.###") ?? "null"}, "
@@ -533,14 +551,27 @@ public sealed class P01LocationQualityApiTests
 
         Assert.Equal(new[] { firstAt, secondAt, thirdAt, fourthAt, fifthAt }, pathTimes.OrderBy(at => at));
         Assert.Equal(new[] { firstAt, secondAt, thirdAt, fourthAt, fifthAt }, detailTimes);
+        var coversGapEdge = segments.Any(segment =>
+        {
+            var times = PathTimes(segment).OrderBy(at => at).ToList();
+            for (var i = 1; i < times.Count; i++)
+            {
+                if (times[i - 1] == thirdAt && times[i] == fourthAt)
+                    return true;
+            }
+
+            return false;
+        });
+        var gapEdgeSeconds = (fourthAt - thirdAt).TotalSeconds;
         Assert.True(
-            (!crossesGap || hasGapMarker)
+            !coversGapEdge
+            && (!crossesGap || hasGapMarker)
             && Math.Abs(trackDistance - expectedDistance) < 50
             && Math.Abs(segmentDistance - expectedDistance) < 50
             && Math.Abs(overviewDistance - expectedDistance) < 50
             && Math.Abs(movementDistance - expectedDistance) < 50
             && maxSpeed is not null && maxSpeed < 2,
-            $"30 分钟矛盾缺口不得跨线计入轨迹/分段/里程/最高速度；crossesGap={crossesGap}, "
+            $"30 分钟矛盾缺口不得跨线计入轨迹/分段/里程/最高速度；coversGapEdge={coversGapEdge}, gapEdgeSeconds={gapEdgeSeconds}, crossesGap={crossesGap}, "
             + $"hasGapMarker={hasGapMarker}, flags=[{string.Join(",", flags)}], "
             + $"distance track/segment/overview/movement={trackDistance:0.###}/{segmentDistance:0.###}/{overviewDistance:0.###}/{movementDistance:0.###}, "
             + $"expectedSupportedDistance={expectedDistance:0.###}, maxSpeed={maxSpeed?.ToString("0.###") ?? "null"}, "
