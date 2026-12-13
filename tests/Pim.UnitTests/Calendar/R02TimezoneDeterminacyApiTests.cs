@@ -20,6 +20,10 @@ namespace Pim.UnitTests.Calendar;
 /// 本类不重复映射层断言，只验证经真实 HTTP 写入后、再经真实 HTTP 读回时：
 /// 事件时区十个字段可判定、绝对时刻不被墙钟改写、未知时区不猜测、
 /// 全天日期独立于 UTC 日期、DST 墙钟语义在窗口读回中保持。
+/// 复审 6320104027 返修补强：Windows 来源同一事件补列表十字段（区分详情 Map 与
+/// 列表 MapExpanded 两条投影路径）；全天补「独立日期与遗留绝对边界相反」的直写
+/// 夹具行（旧边界相交误命中、新日期规则正确排除），并在详情与列表各核两个绝对
+/// 边界；DST 补半开端点双排除与真实相交窄窗。
 /// </summary>
 /// <remarks>
 /// 宿主选择：与 R03 同构走真实 PostgreSQL 隔离库加 WebApplicationFactory，
@@ -91,6 +95,15 @@ public sealed class R02TimezoneDeterminacyApiTests
         var detail = await client.GetAsync($"/api/v1/calendar/events/{eventId:D}");
         Assert.Equal(HttpStatusCode.OK, detail.StatusCode);
         AssertResolvedProjection(await ReadDataAsync(detail), "China Standard Time", "windows");
+
+        // Important 1：同一 Windows 来源事件经列表读回逐字段核十字段与两绝对时刻。
+        // 列表走 MapExpanded 投影（详情走 Map），两条路径的来源类型不得在展开时丢失。
+        var list = await client.GetAsync(
+            "/api/v1/calendar/events?start=2026-10-19T00:00:00Z&end=2026-10-20T00:00:00Z&page=1&pageSize=20");
+        Assert.Equal(HttpStatusCode.OK, list.StatusCode);
+        var listed = EnumerateListItems(await ReadDataAsync(list))
+            .Single(item => item.GetProperty("id").GetGuid() == eventId);
+        AssertResolvedProjection(listed, "China Standard Time", "windows");
     }
 
     [SkippableFact]
@@ -183,6 +196,116 @@ public sealed class R02TimezoneDeterminacyApiTests
         Assert.Equal(
             new DateTimeOffset(2026, 7, 12, 10, 0, 0, TimeSpan.Zero),
             readBack.GetProperty("dtStart").GetDateTimeOffset());
+        Assert.Equal(
+            new DateTimeOffset(2026, 7, 13, 10, 0, 0, TimeSpan.Zero),
+            readBack.GetProperty("dtEnd").GetDateTimeOffset());
+
+        // 列表读回同一全天事件：独立日期与两个绝对边界须与详情一致。
+        // 窗口 A 的列表项即该证据（MapExpanded 路径不得用遗留边界冒充任一端点）。
+        var listedAllDay = inWindowA.Single(item => item.GetProperty("id").GetGuid() == eventId);
+        Assert.Equal("2026-07-13", StringOrNull(listedAllDay, "allDayStartDate"));
+        Assert.Equal("2026-07-14", StringOrNull(listedAllDay, "allDayEndDateExclusive"));
+        Assert.Equal(
+            new DateTimeOffset(2026, 7, 12, 10, 0, 0, TimeSpan.Zero),
+            listedAllDay.GetProperty("dtStart").GetDateTimeOffset());
+        Assert.Equal(
+            new DateTimeOffset(2026, 7, 13, 10, 0, 0, TimeSpan.Zero),
+            listedAllDay.GetProperty("dtEnd").GetDateTimeOffset());
+    }
+
+    /// <summary>
+    /// 全天独立日期优先（复审 Important 2）：直写一行独立日期与遗留绝对边界不一致的
+    /// 全天记录，使「旧边界相交」与「日期规则成员」结论相反。
+    /// 夹具几何：独立日期 = 2026-07-13（Kiritimati），正确绝对区间为
+    /// 2026-07-12T10:00Z ~ 2026-07-13T10:00Z；遗留存量边界故意存为
+    /// 2026-07-11T16:00Z ~ 2026-07-12T16:00Z（上海 2026-07-12 一天）。
+    /// 两窗判别（真实 SQL 候选窗口含 ±1 天放宽，须逐窗验算）：
+    /// 窗口 LegacyOnly（上海 2026-07-12，Jul11 16:00Z ~ Jul12 16:00Z）恰为遗留边界整段：
+    /// 旧边界交集判定会命中，日期候选窗（Jul10..Jul14）放宽后含 07-13、
+    /// 展开阶段按日期重算区间（Jul12 10:00Z 起）与窗右端真实相交，
+    /// 故正确实现同样命中——本窗只做正对照，不作判别。判别窗选 LegacyOnly 的
+    /// 次日窗 NextDay（上海 2026-07-13，Jul12 16:00Z ~ Jul13 16:00Z）：
+    /// 遗留边界与之仅在 Jul12 16:00Z 相接（半开不相交），旧判定排除；
+    /// 正确区间（Jul12 10:00Z ~ Jul13 10:00Z）与之大段相交，必须命中且投影端点
+    /// 为日期重算值。反向判别窗 PrevDay（上海 2026-07-11，Jul10 16:00Z ~ Jul11 16:00Z）：
+    /// 遗留边界与之仅在 Jul11 16:00Z 相接同样排除，日期候选窗不含 07-13 亦排除，
+    /// 两规则同排——只作半开相接对照。详情端点（Map）按存量列投影遗留边界，
+    /// 列表端点（MapExpanded）按独立日期重算，两面端点值不同是既有设计事实，
+    /// 本用例逐面如实锁定并断言独立日期位两面一致，不倒填为产品缺陷。
+    /// </summary>
+    [SkippableFact]
+    public async Task AllDayIndependentDates_TakePriorityOverLegacyAbsoluteBounds()
+    {
+        var (db, factory) = await NewIsolatedHostAsync();
+        await using var _ = db;
+        using var factoryScope = factory;
+        var userId = await SeedUserAsync(factory);
+        using var client = Authed(factory, userId);
+        var calendarId = await CreateCalendarAsync(client);
+
+        // 直写夹具行：独立日期星期二（07-13），遗留绝对边界存上海星期一（07-12）。
+        // 经真实宿主 DbContext 落库，读回仍走真实 HTTP，不绕过查询与投影。
+        var fixtureId = await SeedAllDayLegacyBoundsFixtureAsync(factory, userId, calendarId);
+
+        // 判别窗 NextDay：上海 2026-07-13（Jul12 16:00Z ~ Jul13 16:00Z）。
+        // 遗留边界终点 Jul12 16:00Z 恰为窗起点，旧边界半开相交排除；
+        // 日期重算区间（Jul12 10:00Z ~ Jul13 10:00Z）与本窗大段相交，必须命中。
+        // 退化为旧边界判定即在此 RED，退化为按存量端点投影亦在此 RED。
+        var nextDay = await client.GetAsync(
+            "/api/v1/calendar/events?start=2026-07-12T16:00:00Z&end=2026-07-13T16:00:00Z&page=1&pageSize=20");
+        Assert.Equal(HttpStatusCode.OK, nextDay.StatusCode);
+        var inNextDay = EnumerateListItems(await ReadDataAsync(nextDay));
+        var listed = inNextDay.Single(item => item.GetProperty("id").GetGuid() == fixtureId);
+        Assert.Equal("2026-07-13", StringOrNull(listed, "allDayStartDate"));
+        Assert.Equal("2026-07-14", StringOrNull(listed, "allDayEndDateExclusive"));
+        Assert.Equal(
+            new DateTimeOffset(2026, 7, 12, 10, 0, 0, TimeSpan.Zero),
+            listed.GetProperty("dtStart").GetDateTimeOffset());
+        Assert.Equal(
+            new DateTimeOffset(2026, 7, 13, 10, 0, 0, TimeSpan.Zero),
+            listed.GetProperty("dtEnd").GetDateTimeOffset());
+
+        // 对照窗 PrevDay：上海 2026-07-11（Jul10 16:00Z ~ Jul11 16:00Z）。
+        // 遗留边界起点 Jul11 16:00Z 恰为窗终点，半开相接排除；
+        // 日期候选窗（Jul09..Jul13）不含 07-13，正确规则亦排除，两规则同排，
+        // 本窗只锁定半开相接面，不作判别（判别面在 NextDay）。
+        var prevDay = await client.GetAsync(
+            "/api/v1/calendar/events?start=2026-07-10T16:00:00Z&end=2026-07-11T16:00:00Z&page=1&pageSize=20");
+        Assert.Equal(HttpStatusCode.OK, prevDay.StatusCode);
+        var inPrevDay = EnumerateListItems(await ReadDataAsync(prevDay));
+        Assert.DoesNotContain(inPrevDay, item => item.GetProperty("id").GetGuid() == fixtureId);
+
+        // 正对照窗 LegacyOnly：上海 2026-07-12（Jul11 16:00Z ~ Jul12 16:00Z）恰为遗留边界整段。
+        // 正确区间尾段（Jul12 10:00Z ~ 16:00Z）与本窗相交，须命中；
+        // 命中项投影仍为日期重算端点而非遗留端点，锁定展开重算而非存量直传。
+        var legacyOnly = await client.GetAsync(
+            "/api/v1/calendar/events?start=2026-07-11T16:00:00Z&end=2026-07-12T16:00:00Z&page=1&pageSize=20");
+        Assert.Equal(HttpStatusCode.OK, legacyOnly.StatusCode);
+        var inLegacyOnly = EnumerateListItems(await ReadDataAsync(legacyOnly));
+        var listedInLegacy = inLegacyOnly.Single(item => item.GetProperty("id").GetGuid() == fixtureId);
+        Assert.Equal(
+            new DateTimeOffset(2026, 7, 12, 10, 0, 0, TimeSpan.Zero),
+            listedInLegacy.GetProperty("dtStart").GetDateTimeOffset());
+        Assert.Equal(
+            new DateTimeOffset(2026, 7, 13, 10, 0, 0, TimeSpan.Zero),
+            listedInLegacy.GetProperty("dtEnd").GetDateTimeOffset());
+
+        // 详情读回（Map 路径按存量 DtStart/DtEnd 投影）：独立日期位与列表一致，
+        // 绝对边界为夹具遗留存量值（Jul11 16:00Z / Jul12 16:00Z）。
+        // 此面差异是既有 Map/MapExpanded 双路径设计事实（详情不重算、列表按日期展开重算），
+        // 本用例如实锁定两面各自的绝对边界，不把差异倒填为新断言失败或产品缺陷；
+        // 若未来详情路径改为重算，本断言须同步更新（可见的 RED 点而非静默漂移）。
+        var detail = await client.GetAsync($"/api/v1/calendar/events/{fixtureId:D}");
+        Assert.Equal(HttpStatusCode.OK, detail.StatusCode);
+        var readBack = await ReadDataAsync(detail);
+        Assert.Equal("2026-07-13", StringOrNull(readBack, "allDayStartDate"));
+        Assert.Equal("2026-07-14", StringOrNull(readBack, "allDayEndDateExclusive"));
+        Assert.Equal(
+            new DateTimeOffset(2026, 7, 11, 16, 0, 0, TimeSpan.Zero),
+            readBack.GetProperty("dtStart").GetDateTimeOffset());
+        Assert.Equal(
+            new DateTimeOffset(2026, 7, 12, 16, 0, 0, TimeSpan.Zero),
+            readBack.GetProperty("dtEnd").GetDateTimeOffset());
     }
 
     [SkippableFact]
@@ -241,6 +364,43 @@ public sealed class R02TimezoneDeterminacyApiTests
             TimeSpan.FromHours(23),
             occurrences[7].GetProperty("dtStart").GetDateTimeOffset()
             - occurrences[6].GetProperty("dtStart").GetDateTimeOffset());
+
+        // Important 3（复审）：同一系列切换前后各取一次发生，补半开端点双排除与窄窗相交。
+        // 切换前发生：2026-03-07 09:00 EST = 14:00Z~15:00Z。
+        // 切换后发生：2026-03-08 09:00 EDT = 13:00Z~14:00Z。
+        // 半开区间 [start, end) 语义：发生终点等于查询起点、发生起点等于查询终点均排除。
+        // 只按 title 过滤本系列，逐窗断言该次发生的 localStart 是否出现。
+        async Task<bool> ContainsOccurrenceAsync(string start, string end, string expectedLocalStart)
+        {
+            var response = await client.GetAsync(
+                $"/api/v1/calendar/events?start={start}&end={end}&page=1&pageSize=100");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            return EnumerateListItems(await ReadDataAsync(response)).Any(item =>
+                StringOrNull(item, "title") == "R02 DST nine am"
+                && StringOrNull(item, "localStart") == expectedLocalStart);
+        }
+
+        // 排除一（终点等于起点）：查询起点恰为切换前发生终点 15:00Z 时，该次不得出现；
+        // 窗口内仍含切换后发生（起点 13:00Z 次日），双排除与正对照同窗互证。
+        Assert.False(await ContainsOccurrenceAsync(
+            "2026-03-07T15:00:00Z", "2026-03-09T00:00:00Z", "2026-03-07T09:00:00"));
+        Assert.True(await ContainsOccurrenceAsync(
+            "2026-03-07T15:00:00Z", "2026-03-09T00:00:00Z", "2026-03-08T09:00:00"));
+
+        // 排除二（起点等于终点）：查询终点恰为切换后发生起点 13:00Z 时，该次不得出现；
+        // 窗口内仍含切换前发生，排除与命中同窗对照。
+        Assert.False(await ContainsOccurrenceAsync(
+            "2026-03-07T00:00:00Z", "2026-03-08T13:00:00Z", "2026-03-08T09:00:00"));
+        Assert.True(await ContainsOccurrenceAsync(
+            "2026-03-07T00:00:00Z", "2026-03-08T13:00:00Z", "2026-03-07T09:00:00"));
+
+        // 真实相交窄窗：窗口只切入切换后发生中段（13:30Z ~ 13:45Z，纽约 09:30~09:45 墙钟），
+        // 发生虽不在窗内起点出现，半开相交仍须返回该次且投影完整。
+        Assert.True(await ContainsOccurrenceAsync(
+            "2026-03-08T13:30:00Z", "2026-03-08T13:45:00Z", "2026-03-08T09:00:00"));
+        // 切换前真实相交窄窗同理：窗口只切入 14:30Z ~ 14:45Z 中段。
+        Assert.True(await ContainsOccurrenceAsync(
+            "2026-03-07T14:30:00Z", "2026-03-07T14:45:00Z", "2026-03-07T09:00:00"));
     }
 
     private static void AssertResolvedProjection(JsonElement item, string expectedSourceId, string expectedSourceType)
@@ -339,6 +499,39 @@ public sealed class R02TimezoneDeterminacyApiTests
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         var data = await ReadDataAsync(response);
         return data.GetProperty("id").GetGuid();
+    }
+
+    /// <summary>
+    /// 直写全天夹具行：独立日期与遗留绝对边界故意相反（复审 Important 2）。
+    /// 独立日期 = 2026-07-13（Pacific/Kiritimati），遗留 DtStart/DtEnd 存上海
+    /// 2026-07-12 一天边界（Jul11 16:00Z ~ Jul12 16:00Z）。经宿主 DbContext 落库，
+    /// 之后全部断言走真实 HTTP 查询与投影，不直接读实体冒充接口证据。
+    /// </summary>
+    private static async Task<Guid> SeedAllDayLegacyBoundsFixtureAsync(
+        WebApplicationFactory<Program> factory, Guid userId, Guid calendarId)
+    {
+        var fixture = new EventEntity
+        {
+            Id = Guid.NewGuid(),
+            CalendarId = calendarId,
+            Uid = $"r02-allday-legacy-{Guid.NewGuid():N}",
+            Title = "R02 all-day legacy bounds",
+            DtStart = new DateTimeOffset(2026, 7, 11, 16, 0, 0, TimeSpan.Zero),
+            DtEnd = new DateTimeOffset(2026, 7, 12, 16, 0, 0, TimeSpan.Zero),
+            IsAllDay = true,
+            AllDayStartDate = new DateOnly(2026, 7, 13),
+            AllDayEndDateExclusive = new DateOnly(2026, 7, 14),
+            TimeZoneId = "Pacific/Kiritimati",
+            SourceTimeZoneId = "Pacific/Kiritimati",
+            Source = "manual",
+            Status = "CONFIRMED"
+        };
+        _ = userId;
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        db.Set<EventEntity>().Add(fixture);
+        await db.SaveChangesAsync();
+        return fixture.Id;
     }
 
     private static Task<HttpResponseMessage> PostJsonAsync(HttpClient client, string url, string body)
