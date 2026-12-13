@@ -164,7 +164,12 @@ const contentType = (path: string) => {
 }
 
 it.skipIf(!browserPath)('J07 请求审计读取完整 HTTP 头，Cookie 安全表面不可漏检', async () => {
-  const server = createServer((_request, response) => {
+  const server = createServer((request, response) => {
+    if (request.url === '/j07-header-control') {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+      response.end('<!doctype html><title>J07 header control</title>')
+      return
+    }
     response.writeHead(204, { 'cache-control': 'no-store' }).end()
   })
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
@@ -203,17 +208,24 @@ it.skipIf(!browserPath)('J07 请求审计读取完整 HTTP 头，Cookie 安全�
       }>(resolveObserved => {
         observe = resolveObserved
       })
-      await context.route('**/*', async route => {
-        const request = route.request()
-        observe({
-          partial: await request.headers(),
-          complete: await request.allHeaders(),
-          read: await readCompleteRequestHeaders(request),
+      // Observe an unrouted request: with routes installed Playwright may fold
+      // security headers into the provisional set. request.headers() is the
+      // API the audited implementation used, so the omission is demonstrated
+      // on the same request shape without any route interception.
+      context.on('request', request => {
+        if (!request.url().endsWith('/j07-header-probe')) return
+        const partial = request.headers()
+        void request.allHeaders().then(complete => {
+          void readCompleteRequestHeaders(request).then(read => {
+            observe({ partial, complete, read })
+          })
         })
-        await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: '<!doctype html><title>J07 header control</title>' })
       })
       const page = await context.newPage()
       await page.goto(origin + '/j07-header-control')
+      await page.evaluate(() => fetch('/j07-header-probe', {
+        headers: { authorization: 'Bearer j07-header-control-auth' },
+      }))
       const { partial, complete, read } = await observed
       const headerText = (headers: Record<string, string>) =>
         Object.entries(headers).map(([key, value]) => `${key}: ${value}`).join('\n')
@@ -443,14 +455,29 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
                   baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : null,
                 })
                 const submittedBaseUrl = String(body.baseUrl ?? '')
-                fixtureSecretKind = 'new'
-                model = {
-                  ...model,
-                  baseUrl: submittedBaseUrl.replace(/\/+$/, '') + '/',
-                  revision: rotatedRevision,
-                  updatedAt: '2026-12-13T00:05:00Z',
-                  apiKey: newSecret,
-                  apiKeySecret: newCiphertext,
+                const normalizedBaseUrl = submittedBaseUrl.replace(/\/+$/, '') + '/'
+                if (body.apiKey === null) {
+                  fixtureSecretKind = 'old'
+                  model = {
+                    ...model,
+                    baseUrl: normalizedBaseUrl,
+                    revision: blankSavedRevision,
+                    updatedAt: '2026-12-13T00:02:00Z',
+                    apiKey: oldSecret,
+                    apiKeySecret: oldCiphertext,
+                  }
+                } else if (body.apiKey === newSecret) {
+                  fixtureSecretKind = 'new'
+                  model = {
+                    ...model,
+                    baseUrl: normalizedBaseUrl,
+                    revision: rotatedRevision,
+                    updatedAt: '2026-12-13T00:05:00Z',
+                    apiKey: newSecret,
+                    apiKeySecret: newCiphertext,
+                  }
+                } else {
+                  return false
                 }
                 putResponses.push({ stage, revision: model.revision, secretKind: fixtureSecretKind })
                 await ok(model)
