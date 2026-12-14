@@ -41,6 +41,9 @@ export function BrowserPage() {
   const daily = useBrowserDaily(from, to, mode === 'range')
   const timeline = useBrowserTimeline(day, mode === 'day')
   const health = useTrackerHealthLatest()
+  const summaryRetained = Boolean(summary.showingRetainedData || summary.isPlaceholderData)
+  const timelineRetained = Boolean(timeline.showingRetainedData || timeline.isPlaceholderData)
+  const dailyRetained = Boolean(daily.showingRetainedData || daily.isPlaceholderData)
 
   /* 单日时段分布（甘特条） */
   const gantt = useMemo(() => {
@@ -159,12 +162,12 @@ export function BrowserPage() {
           title={summary.data ? '站点摘要更新失败（已保留已加载内容）' : '站点摘要加载失败'}
           error={summary.error}
           fallback="无法获取浏览器站点摘要"
-          retained={summary.showingRetainedData}
+          retained={summaryRetained}
           retrying={summary.isFetching}
           onRetry={() => void summary.refetch()}
         />
       )}
-      {summary.showingRetainedData && summary.isFetching && !summary.isError && (
+      {summaryRetained && summary.isFetching && !summary.isError && (
         <p className="text-[12px] text-text-3">正在刷新，当前显示上一次成功加载的站点摘要。</p>
       )}
 
@@ -189,11 +192,14 @@ export function BrowserPage() {
                 title={timeline.data ? '站点时间线更新失败（显示已加载内容）' : '站点时间线加载失败'}
                 error={timeline.error}
                 fallback="无法获取该业务日的站点时间线"
-                retained={timeline.showingRetainedData}
+                retained={timelineRetained}
                 retrying={timeline.isFetching}
                 onRetry={() => void timeline.refetch()}
               />
             </div>
+          )}
+          {timelineRetained && timeline.isFetching && !timeline.isError && (
+            <p className="mt-1 text-[11px] text-text-4">新日期加载中，显示上一次成功加载的时段分布。</p>
           )}
           <div className="mt-3">
             {gantt.length === 0 ? (
@@ -212,11 +218,14 @@ export function BrowserPage() {
                 title={daily.data ? '日趋势更新失败（显示已加载内容）' : '日趋势加载失败'}
                 error={daily.error}
                 fallback="无法获取浏览器站点日趋势"
-                retained={daily.showingRetainedData}
+                retained={dailyRetained}
                 retrying={daily.isFetching}
                 onRetry={() => void daily.refetch()}
               />
             </div>
+          )}
+          {dailyRetained && daily.isFetching && !daily.isError && (
+            <p className="mt-1 text-[11px] text-text-4">新日期加载中，显示上一次成功加载的日趋势。</p>
           )}
           <div className="mt-3">
             <EChartsBox option={trendOption} height={230} />
@@ -226,6 +235,9 @@ export function BrowserPage() {
 
       <Card className="p-4">
         <CardTitle>站点排行（专注分钟）</CardTitle>
+        {summaryRetained && summary.isFetching && !summary.isError && (
+          <p className="mt-1 text-[11px] text-text-4">新日期加载中，显示上一次成功加载的站点排行。</p>
+        )}
         <div className="mt-3">
           {(summary.data?.topHosts?.length ?? 0) === 0 ? (
             <EmptyState size="sm" title="暂无站点数据" />
@@ -285,7 +297,7 @@ function BrowserConnectionAlert({ health }: { health: ReturnType<typeof useTrack
         title={health.data ? '浏览器连接状态更新失败（显示已加载内容）' : '浏览器连接状态加载失败'}
         error={health.error}
         fallback="无法获取浏览器连接状态"
-        retained={health.showingRetainedData}
+        retained={Boolean(health.showingRetainedData || health.isPlaceholderData)}
         retrying={health.isFetching}
         onRetry={() => void health.refetch()}
       />
@@ -295,17 +307,17 @@ function BrowserConnectionAlert({ health }: { health: ReturnType<typeof useTrack
     return <p className="text-[12px] text-text-4">浏览器连接状态加载中…</p>
   }
   if (!health.data) {
-    return <p className="text-[12px] text-text-4">尚无守护进程上报，浏览器连接状态未知（不作断开推断）。</p>
+    return <p className="text-[12px] text-text-4">尚无守护进程上报，浏览器连接状态未知（不作断开推断）。此状态仅反映最近上报的设备，不能代表多设备整体连接情况。</p>
   }
   const view = browserHeartbeatView(health.data)
   const heartbeat = view.lastHeartbeatAtMs != null ? formatShanghaiDateTime(view.lastHeartbeatAtMs) : '—'
   const device = view.deviceId ? ` · 设备 ${view.deviceId}` : ''
-  const retainedNote = health.showingRetainedData ? '（上一次成功状态）' : ''
+  const retainedNote = (health.showingRetainedData || health.isPlaceholderData) ? '（上一次成功状态）' : ''
   if (view.state === 'disconnected') {
     return (
       <InlineAlert tone="warn" title="浏览器扩展已断开">
         <span className="tnum">
-          最后心跳 {heartbeat}（Asia/Shanghai）{device}{retainedNote}；断开后无站点事件的时段不代表未使用浏览器。
+          最后心跳 {heartbeat}（Asia/Shanghai）{device}{retainedNote}；此状态仅反映最近上报的设备，不能代表多设备整体连接情况；断开后无站点事件的时段不代表未使用浏览器。
         </span>
         <span className="ml-2 inline-block align-middle">
           <Button variant="secondary" size="sm" loading={health.isFetching} onClick={() => void health.refetch()}>

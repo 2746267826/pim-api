@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import type { UseQueryResult } from '@tanstack/react-query'
+import type { QueryClient, UseQueryResult } from '@tanstack/react-query'
 import { ApiError, apiGet } from '@/api/client'
 import { deferredIntervalMs } from '@/lib/polling'
 import { pcApi } from './api'
@@ -48,8 +48,10 @@ export function scopeKey(scope: PcScope): string {
  * - 契约（blob 0bfb4065…）中 summary/activity/aggregation/productivity/heatmap 与
  *   browser-tt 读取端点尚无 deviceId 参数：本片不向这些端点传服务端会忽略的参数，
  *   页面按多设备累计展示，单设备同范围筛选待最小契约变更获授权后另行接线；
- * - 失败保留：下列 hook 在查询失败/切换业务日时保留上一个成功结果（showingRetainedData
- *   明确标记），由页面在局部状态显示失败原因与重试入口，不清空已加载内容。
+ * - 失败保留：页面消费的全部读取 hook 都走 useRetainedQueryData（placeholderData 同键保留 +
+ *   按 QueryClient 保存的上次成功结果），在查询失败/切换业务日/跨路由 remount 时保留
+ *   已加载内容（showingRetainedData/isPlaceholderData 明确标记），由页面在各面板局部状态
+ *   显示失败原因与重试入口，不清空已加载内容、失败也不伪装成真实空结果。
  */
 
 export interface PcMissingSegment {
@@ -98,6 +100,11 @@ export function parseQualityMissingSegments(
     segments.push({ startUtc, endUtc, startMs, endMs })
   }
   return segments.sort((a, b) => a.startMs - b.startMs)
+}
+
+/** quality 响应是否含 tracker-events 组件（缺组件不得与「已确认无缺口」共用同一状态）。 */
+export function hasTrackerEventsQualityComponent(quality: PcQualityLike | null | undefined): boolean {
+  return Boolean(quality?.components?.some((c) => c?.key === 'tracker-events'))
 }
 
 /** 缺口总分钟数（按毫秒差合计，不取整丢秒）。 */
@@ -160,137 +167,198 @@ export function queryErrorText(error: unknown, fallback: string): string {
 }
 
 /**
- * 失败保留已有成功内容：记住最近一次成功 data；当前键无 data（加载中/失败）时
- * 继续暴露该保留值，并以 showingRetainedData=true 明确标记（页面据此提示「显示上次内容」）。
+ * 成功结果备份：保存到 QueryClient 层（按查询键去掉末尾参数后的前缀分桶），remount 后仍可读。
+ * 每桶保留最近一次成功 data；精确键无 data 时回退到桶内备份。
  */
-function useRetainedQueryData<T>(query: UseQueryResult<T, Error>) {
-  const [retained, setRetained] = useState<T | undefined>(undefined)
+const retainedStore = new WeakMap<QueryClient, Map<string, unknown>>()
+
+/**
+ * 备份桶键：查询键去掉末尾的可变参数段，同类查询共用一份备份。
+ * - 末尾是布尔 force 时去掉它（保留该 force 之前的完整范围键）；
+ * - 否则去掉最后一个字符串参数（日期/范围键）。须与下方各 hook 的查询键形状对应。
+ */
+function retainedBucketKey(queryKey: readonly unknown[]): string | null {
+  if (queryKey.length < 2) return null
+  const last = queryKey[queryKey.length - 1]
+  if (typeof last === 'boolean') return JSON.stringify(queryKey.slice(0, -1))
+  if (queryKey.length < 3) return null
+  return JSON.stringify(queryKey.slice(0, -1))
+}
+
+function useRetainedQueryData<T>(query: UseQueryResult<T, Error>, queryKey: readonly unknown[]) {
+  const queryClient = useQueryClient()
+  const bucket = useMemo(() => {
+    let store = retainedStore.get(queryClient)
+    if (!store) {
+      store = new Map<string, unknown>()
+      retainedStore.set(queryClient, store)
+    }
+    return store
+  }, [queryClient])
+  const bucketKey = retainedBucketKey(queryKey)
   const queryData = query.data
   useEffect(() => {
-    if (queryData !== undefined) setRetained(queryData)
-  }, [queryData])
-  const showingRetainedData = queryData === undefined && retained !== undefined
+    if (queryData !== undefined && bucketKey) bucket.set(bucketKey, queryData)
+  }, [queryData, bucketKey, bucket])
+  const backedUp = bucketKey ? (bucket.get(bucketKey) as T | undefined) : undefined
+  const showingRetainedData = queryData === undefined && backedUp !== undefined && !query.isPlaceholderData
   return Object.assign({}, query, {
-    data: queryData ?? retained,
+    data: queryData !== undefined ? queryData : backedUp,
     showingRetainedData,
   })
 }
 
 export function usePcSummary(date: string, force = false, enabled = true) {
+  const queryKey = [...pcKeys.summary(date), force] as const
   const query = useQuery({
-    queryKey: [...pcKeys.summary(date), force],
+    queryKey,
     queryFn: () => pcApi.summary(date, force),
     enabled,
     refetchInterval: () => deferredIntervalMs(),
+    placeholderData: (previous) => previous,
   })
-  return useRetainedQueryData(query)
+  return useRetainedQueryData(query, queryKey)
 }
 
 export function useHeatmapGrid(start: string, end: string, dimension: string, enabled = true, force = false) {
-  return useQuery({
-    queryKey: [...pcKeys.heatmap(start, end, dimension), force],
+  const queryKey = [...pcKeys.heatmap(start, end, dimension), force] as const
+  const query = useQuery({
+    queryKey,
     queryFn: () => pcApi.heatmapGrid({ start, end, dimension, force }),
     enabled,
+    placeholderData: (previous) => previous,
   })
+  return useRetainedQueryData(query, queryKey)
 }
 
 /** 键鼠范围聚合（GAP-1：30/90 天一次请求，字段与单日 keystats 同构） */
 export function useKeystatsRange(start: string, end: string, enabled = true, force = false) {
-  return useQuery({
-    queryKey: [...pcKeys.heatmap(start, end, 'keystats'), force],
+  const queryKey = [...pcKeys.heatmap(start, end, 'keystats'), force] as const
+  const query = useQuery({
+    queryKey,
     queryFn: () => pcApi.keystatsRange({ start, end, force }),
     enabled,
+    placeholderData: (previous) => previous,
   })
+  return useRetainedQueryData(query, queryKey)
 }
 
 export function useActivityAnalysis(date: string, enabled = true, force = false) {
+  const queryKey = [...pcKeys.activity(date), force] as const
   const query = useQuery({
-    queryKey: [...pcKeys.activity(date), force],
+    queryKey,
     queryFn: () => pcApi.activityAnalysis(date, 60, force),
     enabled,
     refetchInterval: () => deferredIntervalMs(),
+    placeholderData: (previous) => previous,
   })
-  return useRetainedQueryData(query)
+  return useRetainedQueryData(query, queryKey)
 }
 
 export function useAppUsage(scope: PcScope, enabled = true) {
   const key = scopeKey(scope)
-  return useQuery({
-    queryKey: pcKeys.appUsage(key),
+  const queryKey = pcKeys.appUsage(key)
+  const query = useQuery({
+    queryKey,
     queryFn: () => pcApi.appUsage({ ...scope, timezone: 'Asia/Shanghai', limit: 8 }),
     enabled,
+    placeholderData: (previous) => previous,
   })
+  return useRetainedQueryData(query, queryKey)
 }
 
 export function useCategoryDistribution(scope: PcScope, enabled = true) {
   const key = scopeKey(scope)
-  return useQuery({
-    queryKey: pcKeys.categories(key),
+  const queryKey = pcKeys.categories(key)
+  const query = useQuery({
+    queryKey,
     queryFn: () => pcApi.categoryDistribution({ ...scope, timezone: 'Asia/Shanghai' }),
     enabled,
+    placeholderData: (previous) => previous,
   })
+  return useRetainedQueryData(query, queryKey)
 }
 
 /** 专注块（今日页/总览页用；支持单日与范围） */
 export function useFocusBlocks(scope: PcScope, enabled = true) {
   const key = scopeKey(scope)
-  return useQuery({
-    queryKey: ['pc', 'focus-blocks', key],
+  const queryKey = ['pc', 'focus-blocks', key] as const
+  const query = useQuery({
+    queryKey,
     queryFn: () => pcApi.focusBlocks({ ...scope, timezone: 'Asia/Shanghai' }),
     enabled,
+    placeholderData: (previous) => previous,
   })
+  return useRetainedQueryData(query, queryKey)
 }
 
 /** 深夜使用（总览页用；支持单日与范围） */
 export function useLateNight(scope: PcScope, enabled = true) {
   const key = scopeKey(scope)
-  return useQuery({
-    queryKey: ['pc', 'late-night', key],
+  const queryKey = ['pc', 'late-night', key] as const
+  const query = useQuery({
+    queryKey,
     queryFn: () => pcApi.lateNight({ ...scope, timezone: 'Asia/Shanghai' }),
     enabled,
+    placeholderData: (previous) => previous,
   })
+  return useRetainedQueryData(query, queryKey)
 }
 
 export function useProductivity(date: string, enabled = true, force = false) {
-  return useQuery({
-    queryKey: [...pcKeys.productivity(date), force],
+  const queryKey = [...pcKeys.productivity(date), force] as const
+  const query = useQuery({
+    queryKey,
     queryFn: () => pcApi.productivity(date, force),
     enabled,
+    placeholderData: (previous) => previous,
   })
+  return useRetainedQueryData(query, queryKey)
 }
 
 export function useLabelingQueue(limit: number) {
-  return useQuery({
-    queryKey: pcKeys.queue(limit),
+  const queryKey = pcKeys.queue(limit)
+  const query = useQuery({
+    queryKey,
     queryFn: () => pcApi.classificationQueue(limit),
     refetchInterval: () => deferredIntervalMs(),
+    placeholderData: (previous) => previous,
   })
+  return useRetainedQueryData(query, queryKey)
 }
 
 export function useCategoryDictionary() {
-  return useQuery({
-    queryKey: pcKeys.dictionary,
+  const queryKey = pcKeys.dictionary
+  const query = useQuery({
+    queryKey,
     queryFn: () => pcApi.categoryDictionary(),
     staleTime: 60_000,
+    placeholderData: (previous) => previous,
   })
+  return useRetainedQueryData(query, queryKey)
 }
 
 export function useContextSuggestions(date: string) {
-  return useQuery({
-    queryKey: pcKeys.suggestions(date),
+  const queryKey = pcKeys.suggestions(date)
+  const query = useQuery({
+    queryKey,
     queryFn: () => pcApi.suggestions(date),
     refetchInterval: () => deferredIntervalMs(),
+    placeholderData: (previous) => previous,
   })
+  return useRetainedQueryData(query, queryKey)
 }
 
 /** 采集质量（按业务日）：供页面展示结构化缺口段，失败保留上一次成功结果。 */
 export function usePcQuality(date: string, enabled = true) {
+  const queryKey = pcKeys.quality(date)
   const query = useQuery<PcQualityLike>({
-    queryKey: pcKeys.quality(date),
+    queryKey,
     queryFn: ({ signal }) => apiGet<PcQualityLike>(pcQualityPath(date), { signal }),
     enabled,
+    placeholderData: (previous) => previous,
   })
-  return useRetainedQueryData(query)
+  return useRetainedQueryData(query, queryKey)
 }
 
 /**
@@ -298,8 +366,9 @@ export function usePcQuality(date: string, enabled = true) {
  * 服务端无任何上报时返回 404：那是「尚无数据」而非请求失败，译为 data=null。
  */
 export function useTrackerHealthLatest(enabled = true) {
+  const queryKey = pcKeys.trackerHealthLatest
   const query = useQuery<TrackerHealthLatestLike | null>({
-    queryKey: pcKeys.trackerHealthLatest,
+    queryKey,
     queryFn: async ({ signal }) => {
       try {
         return await apiGet<TrackerHealthLatestLike>(trackerHealthLatestPath, { signal })
@@ -309,39 +378,53 @@ export function useTrackerHealthLatest(enabled = true) {
       }
     },
     enabled,
+    placeholderData: (previous) => previous,
   })
-  return useRetainedQueryData(query)
+  return useRetainedQueryData(query, queryKey)
 }
 
 /** 浏览器站点摘要（单日 date 或范围 from/to；多设备累计，契约无设备参数）。 */
 export function useBrowserSummary(params: { date?: string; from?: string; to?: string }, enabled = true) {
   const key = params.date ?? `${params.from ?? ''}~${params.to ?? ''}`
+  const queryKey = pcKeys.browserSummary(key)
   const query = useQuery<SiteSummary>({
-    queryKey: pcKeys.browserSummary(key),
-    queryFn: () => pcApi.browserSummary(params),
+    queryKey,
+    // Minor-4：api.ts 签名未登记信号，本 hook 直连 apiGet 传 TanStack signal；路径与 api.ts 实现逐字一致、不带 deviceId。
+    queryFn: ({ signal }) => {
+      const q = new URLSearchParams()
+      if (params.date) q.set('date', params.date)
+      if (params.from) q.set('from', params.from)
+      if (params.to) q.set('to', params.to)
+      return apiGet<SiteSummary>(`/api/v1/pc/browser-tt/summary?${q}`, { signal })
+    },
     enabled,
+    placeholderData: (previous) => previous,
   })
-  return useRetainedQueryData(query)
+  return useRetainedQueryData(query, queryKey)
 }
 
 /** 浏览器站点日趋势（范围模式；多设备累计）。 */
 export function useBrowserDaily(from: string, to: string, enabled = true) {
+  const queryKey = pcKeys.browserDaily(from, to)
   const query = useQuery<SiteDailyRow[]>({
-    queryKey: pcKeys.browserDaily(from, to),
-    queryFn: () => pcApi.browserDaily({ from, to }),
+    queryKey,
+    queryFn: ({ signal }) => apiGet<SiteDailyRow[]>(`/api/v1/pc/browser-tt/daily?from=${from}&to=${to}`, { signal }),
     enabled,
+    placeholderData: (previous) => previous,
   })
-  return useRetainedQueryData(query)
+  return useRetainedQueryData(query, queryKey)
 }
 
 /** 浏览器单日站点时间线（只含有站点事件的时段；多设备累计）。 */
 export function useBrowserTimeline(date: string, enabled = true) {
+  const queryKey = pcKeys.browserTimeline(date)
   const query = useQuery<SiteTimelineRow[]>({
-    queryKey: pcKeys.browserTimeline(date),
-    queryFn: () => pcApi.browserTimeline(date),
+    queryKey,
+    queryFn: ({ signal }) => apiGet<SiteTimelineRow[]>(`/api/v1/pc/browser-tt/timeline?date=${date}`, { signal }),
     enabled,
+    placeholderData: (previous) => previous,
   })
-  return useRetainedQueryData(query)
+  return useRetainedQueryData(query, queryKey)
 }
 
 export function useLabelMutation() {

@@ -26,6 +26,7 @@ import {
   browserHeartbeatView,
   formatMissingSegment,
   formatShanghaiDateTime,
+  hasTrackerEventsQualityComponent,
   missingSegmentMinutes,
   parseQualityMissingSegments,
   queryErrorText,
@@ -72,7 +73,8 @@ export function PcTrackerPage() {
   const productivity = useProductivity(date, mode === 'day', force)
   const focusBlocks = useFocusBlocks(scope)
   const lateNight = useLateNight(scope)
-  const { data: suggestions = [] } = useContextSuggestions(date)
+  const suggestionsQuery = useContextSuggestions(date)
+  const suggestions = suggestionsQuery.data ?? []
   /* P03：采集缺口（按所选业务日）与浏览器连接状态（最新健康上报） */
   const quality = usePcQuality(date, mode === 'day')
   const trackerHealth = useTrackerHealthLatest()
@@ -319,12 +321,13 @@ export function PcTrackerPage() {
             <BrowserConnectionSummary health={trackerHealth} />
           </span>
         </div>
+        <p className="text-[11px] text-text-4">浏览器连接状态只反映最近上报的那台设备，不能代表多设备整体连接情况。</p>
         {trackerHealth.isError && (
           <LocalFailureAlert
             title={trackerHealth.data ? '浏览器连接状态更新失败（显示已加载内容）' : '浏览器连接状态加载失败'}
             error={trackerHealth.error}
             fallback="无法获取浏览器连接状态"
-            retained={trackerHealth.showingRetainedData}
+            retained={Boolean(trackerHealth.showingRetainedData || trackerHealth.isPlaceholderData)}
             retrying={trackerHealth.isFetching}
             onRetry={() => void trackerHealth.refetch()}
           />
@@ -337,7 +340,7 @@ export function PcTrackerPage() {
           title={summary.data ? '记录更新失败（已保留已加载内容）' : '记录加载失败'}
           error={summary.error}
           fallback="无法获取该业务日的记录"
-          retained={summary.showingRetainedData}
+          retained={Boolean(summary.showingRetainedData || summary.isPlaceholderData)}
           retrying={summary.isFetching}
           onRetry={() => void summary.refetch()}
         />
@@ -366,6 +369,8 @@ export function PcTrackerPage() {
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
           <Card className="p-4">
             <CardTitle>专注块</CardTitle>
+            {focusBlocks.isError && <PanelAlert query={focusBlocks} label="专注块" fallback="无法获取专注块" />}
+            {panelRetained(focusBlocks) && <p className="mt-1 text-[11px] text-text-4">显示上一次成功加载的专注块。</p>}
             <div className="mt-2 space-y-1.5">
               {(focusBlocks.data?.items?.length ?? 0) === 0 ? (
                 <EmptyState size="sm" title="当日暂无连续专注时段" />
@@ -390,6 +395,13 @@ export function PcTrackerPage() {
                 显示全部 24 小时
               </label>
             </div>
+            {activity.isError && <PanelAlert query={activity} label="时间块热力" fallback="无法获取逐小时活动数据" />}
+            {panelRetained(activity) && (
+              <p className="mt-1 text-[11px] text-text-4">显示上一次成功加载的时间块数据。</p>
+            )}
+            {summary.isError && mode === 'day' && (
+              <PanelAlert query={summary} label="小时条形（记录口径）" fallback="无法获取该业务日的逐小时记录" />
+            )}
             <div className="mt-3 space-y-1.5">
               {hourlyRows.length === 0 ? (
                 <EmptyState size="sm" title="暂无数据" />
@@ -467,6 +479,8 @@ export function PcTrackerPage() {
                 <span className="text-xs text-text-4">每天活动强度</span>
                 {heatDataRange && <span className="text-xs text-text-4">· 有效数据 {heatDataRange}</span>}
               </div>
+              {heatGrid.isError && <PanelAlert query={heatGrid} label="活动热力" fallback="无法获取活动热力数据" />}
+              {panelRetained(heatGrid) && <p className="mt-1 text-[11px] text-text-4">显示上一次成功加载的活动热力。</p>}
               <div className="mt-3">
                 {heatCells.length === 0 ? (
                   <EmptyState size="sm" title="暂无数据" />
@@ -485,6 +499,8 @@ export function PcTrackerPage() {
                 <CardTitle>深夜使用热力</CardTitle>
                 <span className="text-xs text-text-4">每天 00:00–04:00 的使用分钟</span>
               </div>
+              {lateNight.isError && <PanelAlert query={lateNight} label="深夜使用" fallback="无法获取深夜使用数据" />}
+              {panelRetained(lateNight) && <p className="mt-1 text-[11px] text-text-4">显示上一次成功加载的深夜数据。</p>}
               <div className="mt-3">
                 {(lateNight.data?.items?.length ?? 0) === 0 ? (
                   <EmptyState size="sm" title="暂无数据" />
@@ -502,6 +518,8 @@ export function PcTrackerPage() {
 
           <Card className="p-4">
             <CardTitle>分类时长分布</CardTitle>
+            {categories.isError && <PanelAlert query={categories} label="分类时长分布" fallback="无法获取分类时长数据" />}
+            {panelRetained(categories) && <p className="mt-1 text-[11px] text-text-4">显示上一次成功加载的分类分布。</p>}
             <div className="mt-2">
               {(categories.data?.items?.length ?? 0) === 0 ? (
                 <EmptyState size="sm" title="暂无分类数据" />
@@ -517,6 +535,8 @@ export function PcTrackerPage() {
       {mode === 'range' && (
         <Card className="p-4">
           <CardTitle>应用时长排行</CardTitle>
+          {appUsage.isError && <PanelAlert query={appUsage} label="应用时长排行" fallback="无法获取应用时长数据" />}
+          {panelRetained(appUsage) && <p className="mt-1 text-[11px] text-text-4">显示上一次成功加载的应用排行。</p>}
           <div className="mt-2">
             {(appUsage.data?.items?.length ?? 0) === 0 ? (
               <EmptyState size="sm" title="暂无应用数据" />
@@ -532,6 +552,8 @@ export function PcTrackerPage() {
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[280px_minmax(0,1fr)]">
         <Card className="flex flex-col items-center p-4">
           <CardTitle className="self-start">生产力仪表盘</CardTitle>
+          {productivity.isError && <PanelAlert query={productivity} label="生产力仪表盘" fallback="无法获取生产力数据" />}
+          {panelRetained(productivity) && <p className="mt-1 text-[11px] text-text-4">显示上一次成功加载的生产力数据。</p>}
           <EChartsBox
             option={{
               tooltip: chartTooltip({
@@ -558,6 +580,8 @@ export function PcTrackerPage() {
         </Card>
         <Card className="p-4">
           <CardTitle>近 7 天生产力趋势</CardTitle>
+          {productivity.isError && <PanelAlert query={productivity} label="近 7 天生产力趋势" fallback="无法获取生产力趋势数据" />}
+          {panelRetained(productivity) && <p className="mt-1 text-[11px] text-text-4">显示上一次成功加载的生产力趋势。</p>}
           <div className="mt-2">
             <EChartsBox option={trendOption} height={210} />
           </div>
@@ -571,6 +595,17 @@ export function PcTrackerPage() {
           <CardTitle>键盘热力图</CardTitle>
           {mode === 'range' && <span className="text-xs text-text-4">{range.start} ~ {range.end}</span>}
           <span className="tnum ml-auto text-xs text-text-4">峰值 KPS {ks?.peakKps ?? 0} · CPS {ks?.peakCps ?? 0}</span>
+        </div>
+        <div className="mt-2 space-y-1.5">
+          {mode === 'day' && summary.isError && (
+            <PanelAlert query={summary} label="键鼠统计（单日）" fallback="无法获取该业务日的键鼠统计" />
+          )}
+          {mode === 'range' && keystatsRange.isError && (
+            <PanelAlert query={keystatsRange} label="键鼠统计（范围）" fallback="无法获取该范围的键鼠统计" />
+          )}
+          {panelRetained(mode === 'day' ? summary : keystatsRange) && (
+            <p className="text-[11px] text-text-4">显示上一次成功加载的键鼠统计。</p>
+          )}
         </div>
         <div className="mt-3 grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_260px]">
           <KeyboardMatrix keyCounts={ks?.keyPressCounts ?? {}} />
@@ -591,6 +626,7 @@ export function PcTrackerPage() {
           <LabelingQueue limit={5} />
           <ContextConfirmationPanel
             suggestions={suggestions.filter((s) => s.status === 'pending')}
+            suggestionsQuery={suggestionsQuery}
             date={date}
           />
         </div>
@@ -657,6 +693,36 @@ function LocalFailureAlert({
   )
 }
 
+/** 各面板统一的行内失败样式：原因 + 面板内「重试」按钮（复审 Important-1）。 */
+function PanelAlert({
+  query,
+  label,
+  fallback,
+}: {
+  query: { error: unknown; data?: unknown; showingRetainedData: boolean; isFetching: boolean; refetch: () => unknown }
+  label: string
+  fallback: string
+}) {
+  return (
+    <InlineAlert tone="crit" title={`${label}加载失败`}>
+      <span>
+        {queryErrorText(query.error, fallback)}
+        {query.data !== undefined ? ' 当前显示上一次成功加载的内容。' : null}
+      </span>
+      <span className="ml-2 inline-block align-middle">
+        <Button variant="secondary" size="sm" loading={query.isFetching} onClick={() => void query.refetch()}>
+          重试
+        </Button>
+      </span>
+    </InlineAlert>
+  )
+}
+
+/** 该查询当前是否在用保留的上一次成功数据（加载中/切换日期后尚未取回，或请求已失败）。 */
+function panelRetained(query: { showingRetainedData: boolean; isPlaceholderData?: boolean }): boolean {
+  return Boolean(query.showingRetainedData || query.isPlaceholderData)
+}
+
 /** 浏览器连接摘要：连接正常/断开（含最后心跳）/尚无上报，与站点时长统计分开显示。 */
 function BrowserConnectionSummary({ health }: { health: ReturnType<typeof useTrackerHealthLatest> }) {
   if (health.isLoading && !health.data) {
@@ -671,7 +737,7 @@ function BrowserConnectionSummary({ health }: { health: ReturnType<typeof useTra
   const view = browserHeartbeatView(health.data)
   const heartbeat = view.lastHeartbeatAtMs != null ? formatShanghaiDateTime(view.lastHeartbeatAtMs) : '—'
   const device = view.deviceId ? ` · 设备 ${view.deviceId}` : ''
-  const retainedNote = health.showingRetainedData ? '（上一次成功状态）' : ''
+  const retainedNote = (health.showingRetainedData || health.isPlaceholderData) ? '（上一次成功状态）' : ''
   if (view.state === 'connected') {
     return (
       <span className="inline-flex flex-wrap items-center gap-1.5">
@@ -705,15 +771,20 @@ function CollectionGapCard({
 }) {
   const segments = useMemo(() => parseQualityMissingSegments(quality.data), [quality.data])
   const totalMinutes = Math.round(missingSegmentMinutes(segments))
+  const hasComponent = hasTrackerEventsQualityComponent(quality.data)
   return (
     <Card className="p-4">
       <div className="flex flex-wrap items-center gap-2">
         <CardTitle>采集缺口（电脑窗口）</CardTitle>
         <span className="text-xs text-text-4">业务日 {date} · Asia/Shanghai</span>
         {quality.data && (
-          <StatusBadge tone={segments.length ? 'warn' : 'ok'} dot={false} className="ml-auto">
-            {segments.length ? `缺口 ${segments.length} 段` : '无中段缺口'}
-          </StatusBadge>
+          hasComponent ? (
+            <StatusBadge tone={segments.length ? 'warn' : 'ok'} dot={false} className="ml-auto">
+              {segments.length ? `缺口 ${segments.length} 段` : '无已报告缺口'}
+            </StatusBadge>
+          ) : (
+            <StatusBadge tone="neutral" dot={false} className="ml-auto">质量数据不完整</StatusBadge>
+          )
         )}
       </div>
       {quality.isError && (
@@ -722,13 +793,13 @@ function CollectionGapCard({
             title={quality.data ? '采集缺口更新失败（显示已加载内容）' : '采集缺口加载失败'}
             error={quality.error}
             fallback="无法获取该业务日的采集质量"
-            retained={quality.showingRetainedData}
+            retained={Boolean(quality.showingRetainedData || quality.isPlaceholderData)}
             retrying={quality.isFetching}
             onRetry={() => void quality.refetch()}
           />
         </div>
       )}
-      {quality.showingRetainedData && (
+      {(quality.showingRetainedData || quality.isPlaceholderData) && (
         <p className="mt-2 text-[12px] text-text-3">当前显示上一个业务日已加载的缺口信息，新业务日结果尚未成功返回。</p>
       )}
       {quality.isLoading && !quality.data ? (
@@ -747,10 +818,14 @@ function CollectionGapCard({
               </li>
             ))}
           </ul>
-          <p className="mt-2 text-[11px] text-text-4">缺口合计约 {totalMinutes} 分钟（仅中段缺口；业务日首尾空白不在此列）。</p>
+          <p className="mt-2 text-[11px] text-text-4">缺口合计约 {totalMinutes} 分钟（含服务器报告的尾部断档；业务日开头的空白不计）。缺口按整小时粒度判定：尾部断档仅在最后一条数据距有效范围末尾 ≥1 小时时报告，短于 1 小时的尾部空白不列为缺口。</p>
         </>
       ) : quality.data ? (
-        <p className="mt-2 text-[13px] text-text-3">该业务日未发现中段采集缺口。</p>
+        hasComponent ? (
+          <p className="mt-2 text-[13px] text-text-3">该业务日未发现已报告的采集缺口（整小时粒度；短于 1 小时的尾部空白不计）。</p>
+        ) : (
+          <p className="mt-2 text-[13px] text-text-3">该业务日的质量响应缺少采集组件明细，无法确认缺口情况；这不等同于已确认无缺口。</p>
+        )
       ) : !quality.isError ? (
         <p className="mt-2 text-[13px] text-text-4">采集质量加载中…</p>
       ) : null}
@@ -760,8 +835,10 @@ function CollectionGapCard({
 
 /** 标注队列（可展开卡：建议分类快捷钮 + 自定义分类） */
 export function LabelingQueue({ limit }: { limit: number }) {
-  const { data, isLoading } = useLabelingQueue(limit)
-  const { data: dictionary = [] } = useCategoryDictionary()
+  const queue = useLabelingQueue(limit)
+  const dictionaryQuery = useCategoryDictionary()
+  const { data, isLoading } = queue
+  const dictionary = dictionaryQuery.data ?? []
   const label = useLabelMutation()
   const [custom, setCustom] = useState<Record<string, string>>({})
 
@@ -770,6 +847,14 @@ export function LabelingQueue({ limit }: { limit: number }) {
       <div className="flex items-center gap-2">
         <CardTitle>标注队列</CardTitle>
         <StatusBadge tone={data?.items?.length ? 'warn' : 'ok'} className="ml-auto">{data?.items?.length ?? 0}</StatusBadge>
+      </div>
+      <div className="mt-2 space-y-1.5">
+        {queue.isError && <PanelAlert query={queue} label="标注队列" fallback="无法获取标注队列" />}
+        {panelRetained(queue) && <p className="text-[11px] text-text-4">显示上一次成功加载的标注队列。</p>}
+        {dictionaryQuery.isError && (
+          <PanelAlert query={dictionaryQuery} label="分类字典" fallback="无法获取分类字典，快捷分类不可用" />
+        )}
+        {panelRetained(dictionaryQuery) && <p className="text-[11px] text-text-4">显示上一次成功加载的分类字典。</p>}
       </div>
       <div className="mt-3 space-y-2">
         {isLoading ? (
@@ -844,9 +929,11 @@ export function LabelingQueue({ limit }: { limit: number }) {
  */
 export function ContextConfirmationPanel({
   suggestions,
+  suggestionsQuery,
   date,
 }: {
   suggestions: { id: string; clusterKey?: string | null; appDisplayName: string | null; sampleCount: number; suggestedCategory: string | null; generatedForDate?: string | null }[]
+  suggestionsQuery?: ReturnType<typeof useContextSuggestions>
   date: string
 }) {
   const actions = useSuggestionActions()
@@ -876,6 +963,14 @@ export function ContextConfirmationPanel({
         之后同类应用自动归类。date 参数只决定扫描哪一天，返回的是全部待处理建议——
         预览/应用的影响范围见每条建议自身的业务日。
       </p>
+      {suggestionsQuery?.isError && (
+        <div className="mt-2">
+          <PanelAlert query={suggestionsQuery} label="上下文确认建议" fallback="无法获取分类建议" />
+        </div>
+      )}
+      {suggestionsQuery && panelRetained(suggestionsQuery) && (
+        <p className="mt-1 text-[11px] text-text-4">显示上一次成功加载的分类建议。</p>
+      )}
       <div className="mt-3 space-y-2">
         {suggestions.length === 0 ? (
           <EmptyState size="sm" title="没有待确认的分类建议" />

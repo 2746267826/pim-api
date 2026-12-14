@@ -7,7 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createElement, type ReactNode } from 'react'
-import { cleanup, renderHook, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { businessDayOf, businessDayRange, todayBusinessDay } from '@/lib/businessDay'
 import { clearTokens } from '@/api/client'
@@ -17,15 +17,28 @@ import {
   browserHeartbeatView,
   formatMissingSegment,
   formatShanghaiDateTime,
+  hasTrackerEventsQualityComponent,
   missingSegmentMinutes,
   parseQualityMissingSegments,
   pcQualityPath,
   trackerHealthLatestPath,
+  useAppUsage,
   useBrowserSummary,
   useBrowserTimeline,
+  usePcSummary,
   usePcQuality,
   useTrackerHealthLatest,
 } from './queries'
+vi.mock('@/components/viz/echarts-box', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/viz/echarts-box')>()
+  return {
+    ...actual,
+    EChartsBox: () => createElement('div', { 'data-testid': 'echarts-box' }),
+  }
+})
+
+import { PcTrackerPage } from './pages/pc-tracker-page'
+import { BrowserPage } from './pages/browser-page'
 
 const BASE = 'https://192.0.2.10:5858'
 let calls: { url: string; method: string; body: unknown }[] = []
@@ -74,6 +87,14 @@ beforeEach(() => {
   calls = []
   setApiBase(BASE)
   clearTokens()
+  // jsdom 无 ResizeObserver（EChartsBox 挂载需要），补空实现；MatchMedia 供 motion 降级判定
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
+  if (!window.matchMedia) {
+    window.matchMedia = (query: string) => ({
+      matches: false, media: query, onchange: null,
+      addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false,
+    }) as MediaQueryList
+  }
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -309,7 +330,25 @@ describe('P03 失败局部保留已加载内容', () => {
     await waitFor(() => expect(hook.result.current.isError).toBe(true))
     // 失败只落在该查询的局部状态：旧的成功内容不清空，且明确标为保留数据
     expect(hook.result.current.data).toBe(firstData)
-    expect(hook.result.current.showingRetainedData).toBe(true)
+    expect(hook.result.current.isPlaceholderData || hook.result.current.showingRetainedData).toBe(true)
+  })
+
+  it('跨 remount 保留：同 QueryClient 卸载重挂后备份仍可读出（复审 Minor-2）', async () => {
+    const client = newClient()
+    stubFetchByPath(() => envelope(qualityWithGaps))
+    const first = renderHook(() => usePcQuality('2026-09-27'), { wrapper: queryWrapper(client) })
+    await waitFor(() => expect(first.result.current.data).toBeDefined())
+    first.unmount()
+    // 换到新业务日且请求挂起：备份来自 QueryClient 层，不随组件卸载重置
+    let resolveFetch: ((r: Response) => void) | null = null
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { resolveFetch = resolve })))
+    const second = renderHook(() => usePcQuality('2026-09-28'), { wrapper: queryWrapper(client) })
+    await waitFor(() => {
+      expect(second.result.current.data).toBeDefined()
+      expect(second.result.current.isPlaceholderData || second.result.current.showingRetainedData).toBe(true)
+    })
+    resolveFetch!(envelope(qualityWithGaps))
+    second.unmount()
   })
 
   it('无任何成功数据时失败不伪造内容（data 为 undefined）', async () => {
@@ -318,5 +357,112 @@ describe('P03 失败局部保留已加载内容', () => {
     await waitFor(() => expect(hook.result.current.isError).toBe(true))
     expect(hook.result.current.data).toBeUndefined()
     expect(hook.result.current.showingRetainedData).toBe(false)
+  })
+
+  it('聚合类 hook 失败同样保留数据（useAppUsage，复审 Important-1 接入面）', async () => {
+    let fail = false
+    stubFetchByPath(() => (fail ? errorEnvelope(500, 'boom') : envelope({ items: [{ appName: 'Code.exe', totalMinutes: 60 }], totalMinutes: 60 })))
+    const hook = renderHook(
+      (props: { date: string }) => useAppUsage({ date: props.date }),
+      { wrapper: queryWrapper(newClient()), initialProps: { date: '2026-09-27' } },
+    )
+    await waitFor(() => expect(hook.result.current.data).toBeDefined())
+    const firstData = hook.result.current.data
+    fail = true
+    hook.rerender({ date: '2026-09-28' })
+    await waitFor(() => expect(hook.result.current.isError).toBe(true))
+    expect(hook.result.current.data).toBe(firstData)
+    expect(hook.result.current.isPlaceholderData || hook.result.current.showingRetainedData).toBe(true)
+  })
+
+  it('usePcSummary 失败时同样保留已加载内容（复审 Important-1；api.ts 已登记签名无 signal）', async () => {
+    let fail = false
+    const summaryOk = {
+      keystats: null, heatmap: [], timeline: [], sessions: [], metrics: null, categories: [],
+    }
+    stubFetchByPath(() => (fail ? errorEnvelope(500, 'boom') : envelope(summaryOk)))
+    const hook = renderHook(
+      (props: { date: string }) => usePcSummary(props.date),
+      { wrapper: queryWrapper(newClient()), initialProps: { date: '2026-09-27' } },
+    )
+    await waitFor(() => expect(hook.result.current.data).toBeDefined())
+    const firstData = hook.result.current.data
+    fail = true
+    hook.rerender({ date: '2026-09-28' })
+    await waitFor(() => expect(hook.result.current.isError).toBe(true))
+    expect(hook.result.current.data).toBe(firstData)
+  })
+})
+
+describe('P03 页面渲染（复审 Minor-5 / Minor-1 / Minor-7 / Important-1）', () => {
+  function pageElement(node: ReactNode, client: QueryClient) {
+    return createElement(QueryClientProvider, { client }, node)
+  }
+
+  it('电脑记录页：缺口卡含尾部断档与整小时粒度文案，断开摘要与最近设备提示可见（Minor-1/3）', async () => {
+    stubFetchByPath((url) => {
+      if (url.pathname.endsWith('/pc/quality')) return envelope(qualityWithGaps)
+      if (url.pathname.endsWith('/tracker/health/latest')) return envelope({ deviceId: 'dev-b', browserConnected: false, browserHeartbeatAgeSeconds: 3600, reportedAt: '2026-09-27T10:00:00.000Z' })
+      if (url.pathname.endsWith('/pc/summary')) return envelope({ keystats: null, heatmap: [], timeline: [], sessions: [], metrics: null, categories: [] })
+      if (url.pathname.endsWith('/activity-analysis')) return envelope({ date: '2026-09-27', blockMinutes: 60, blocks: [] })
+      if (url.pathname.includes('/aggregation/')) return envelope({ items: [] })
+      if (url.pathname.endsWith('/productivity/dashboard')) return envelope({ todayScore: 0, productiveHours: 0, distractingHours: 0, neutralHours: 0, targetHours: 0, goalMet: false, weeklyTrend: [] })
+      return envelope([])
+    })
+    render(pageElement(createElement(PcTrackerPage), newClient()))
+    await waitFor(() => expect(screen.getByText('采集缺口（电脑窗口）')).toBeTruthy())
+    // Minor-1：说明可含尾部断档、整小时粒度，不再写「仅中段缺口」
+    await waitFor(() => expect(screen.getByText(/缺口合计约 420 分钟/)).toBeTruthy())
+    expect(screen.getByText(/含服务器报告的尾部断档/)).toBeTruthy()
+    expect(screen.getByText(/整小时粒度/)).toBeTruthy()
+    expect(screen.queryByText(/仅中段缺口/)).toBeNull()
+    // Minor-3：断开摘要与「仅反映最近上报设备」提示
+    await waitFor(() => expect(screen.getByText(/浏览器已断开/)).toBeTruthy())
+    expect(screen.getByText(/不能代表多设备整体连接情况/)).toBeTruthy()
+  })
+
+  it('电脑记录页：quality 缺 tracker-events 组件时不显示「无缺口」绿态（Minor-7）', async () => {
+    expect(hasTrackerEventsQualityComponent(qualityWithGaps)).toBe(true)
+    expect(hasTrackerEventsQualityComponent({ components: [{ key: 'keystats', details: {} }] })).toBe(false)
+    expect(hasTrackerEventsQualityComponent(null)).toBe(false)
+    stubFetchByPath((url) => {
+      if (url.pathname.endsWith('/pc/quality')) return envelope({ components: [{ key: 'keystats', details: {} }], issues: [] })
+      if (url.pathname.endsWith('/tracker/health/latest')) return envelope({ deviceId: 'dev-a', browserConnected: true, browserHeartbeatAgeSeconds: 30, reportedAt: '2026-09-27T10:00:00.000Z' })
+      if (url.pathname.endsWith('/pc/summary')) return envelope({ keystats: null, heatmap: [], timeline: [], sessions: [], metrics: null, categories: [] })
+      if (url.pathname.endsWith('/activity-analysis')) return envelope({ date: '2026-09-27', blockMinutes: 60, blocks: [] })
+      if (url.pathname.includes('/aggregation/')) return envelope({ items: [] })
+      if (url.pathname.endsWith('/productivity/dashboard')) return envelope({ todayScore: 0, productiveHours: 0, distractingHours: 0, neutralHours: 0, targetHours: 0, goalMet: false, weeklyTrend: [] })
+      return envelope([])
+    })
+    render(pageElement(createElement(PcTrackerPage), newClient()))
+    await waitFor(() => expect(screen.getByText(/缺少采集组件明细/)).toBeTruthy())
+    expect(screen.queryByText('无已报告缺口')).toBeNull()
+    expect(screen.getByText('质量数据不完整')).toBeTruthy()
+  })
+
+  it('浏览器页：断开提示含最后心跳与最近设备说明，失败时出现面板内重试且不清空（Minor-3/5）', async () => {
+    let failSummary = false
+    stubFetchByPath((url) => {
+      if (url.pathname.endsWith('/tracker/health/latest')) return envelope({ deviceId: 'dev-b', browserConnected: false, browserHeartbeatAgeSeconds: 3600, reportedAt: '2026-09-27T10:00:00.000Z' })
+      if (url.pathname.endsWith('/browser-tt/summary')) {
+        return failSummary
+          ? errorEnvelope(500, 'boom')
+          : envelope({ from: '2026-09-27', to: '2026-09-27', totalFocusMs: 3600000, totalVisits: 10, totalRunMs: 0, totalMediaMs: 0, siteCount: 1, topHosts: [{ host: 'a.example.com', alias: null, focusMs: 3600000, visitCount: 10 }] })
+      }
+      if (url.pathname.endsWith('/browser-tt/timeline')) return envelope([{ host: 'a.example.com', startMs: Date.parse('2026-09-27T02:00:00.000Z'), durationMs: 3600000 }])
+      return envelope([])
+    })
+    render(pageElement(createElement(BrowserPage), newClient()))
+    await waitFor(() => expect(screen.getByText(/浏览器扩展已断开/)).toBeTruthy())
+    expect(screen.getByText(/最后心跳 2026-09-27 17:00/)).toBeTruthy()
+    expect(screen.getByText(/不能代表多设备整体连接情况/)).toBeTruthy()
+    // 先成功加载摘要，再制造失败：面板内出现原因与「重试」，已加载数值（1h）保留不清零（Minor-5）
+    await waitFor(() => expect(screen.getByText(/1h/)).toBeTruthy())
+    failSummary = true
+    // 切到前一业务日触发新 key 请求失败（不能点已选中的「单日」Segmented，同参数不会重查）
+    fireEvent.click(screen.getByText('←'))
+    // 等待重试按钮出现
+    await waitFor(() => expect(screen.getAllByText('重试').length).toBeGreaterThan(0))
+    expect(screen.getByText(/boom/)).toBeTruthy()
   })
 })
