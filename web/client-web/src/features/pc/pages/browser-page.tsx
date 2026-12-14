@@ -1,19 +1,34 @@
 import { useMemo, useState } from 'react'
-import { Upload } from 'lucide-react'
+import { RefreshCw, Upload } from 'lucide-react'
 import { pcApi } from '../api'
-import { pcKeys } from '../queries'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  browserHeartbeatView,
+  formatShanghaiDateTime,
+  queryErrorText,
+  useBrowserDaily,
+  useBrowserSummary,
+  useBrowserTimeline,
+  useTrackerHealthLatest,
+} from '../queries'
+import { useQueryClient } from '@tanstack/react-query'
 import { DayGanttBars } from '@/components/viz/day-gantt-bars'
 import { EChartsBox, asTooltipItem, chartTooltip } from '@/components/viz/echarts-box'
 import { todayBusinessDay, businessDayShift } from '@/lib/businessDay'
-import { MetricCard, Button, Card, CardTitle, Chip, Dialog, DialogBody, DialogContent, DialogHeader, EmptyState, Input, Label, PageHeader, Segmented, Textarea } from '@/components/ui'
+import { MetricCard, Button, Card, CardTitle, Chip, Dialog, DialogBody, DialogContent, DialogHeader, EmptyState, InlineAlert, Input, Label, PageHeader, Segmented, StatusBadge, Textarea } from '@/components/ui'
 import { notifySuccess } from '@/lib/notify'
 
 const PALETTE = ['#2563EB', '#16A34A', '#F59E0B', '#8B5CF6', '#EC4899', '#14B8A6', '#F97316', '#6366F1', '#84CC16', '#64748B']
 
 type Mode = 'day' | 'range'
 
-/** 浏览器使用（02 §pc-tracker/browser：单日/范围双模式 + 导入弹窗） */
+/**
+ * 浏览器使用（02 §pc-tracker/browser：单日/范围双模式 + 导入弹窗）
+ *
+ * P03 确认口径：本页只统计浏览器站点来源（多设备累计），与电脑记录页的窗口/键鼠
+ * 来源分开显示、不相加；时间轴只显示有站点事件的时段，扩展断开时明确提示并给出
+ * 最后心跳，空白时段不解释为「未使用」；各查询失败只落在局部告警并可重试，
+ * 已加载内容保留不清零。
+ */
 export function BrowserPage() {
   const [mode, setMode] = useState<Mode>('day')
   const [day, setDay] = useState(() => todayBusinessDay())
@@ -22,26 +37,15 @@ export function BrowserPage() {
   const [importOpen, setImportOpen] = useState(false)
   const qc = useQueryClient()
 
-  const summaryKey = mode === 'day' ? day : `${from}~${to}`
-  const { data: summary } = useQuery({
-    queryKey: pcKeys.browserSummary(summaryKey),
-    queryFn: () => pcApi.browserSummary(mode === 'day' ? { date: day } : { from, to }),
-  })
-  const { data: daily } = useQuery({
-    queryKey: pcKeys.browserDaily(from, to),
-    queryFn: () => pcApi.browserDaily({ from, to }),
-    enabled: mode === 'range',
-  })
-  const { data: timeline } = useQuery({
-    queryKey: pcKeys.browserTimeline(day),
-    queryFn: () => pcApi.browserTimeline(day),
-    enabled: mode === 'day',
-  })
+  const summary = useBrowserSummary(mode === 'day' ? { date: day } : { from, to })
+  const daily = useBrowserDaily(from, to, mode === 'range')
+  const timeline = useBrowserTimeline(day, mode === 'day')
+  const health = useTrackerHealthLatest()
 
   /* 单日时段分布（甘特条） */
   const gantt = useMemo(() => {
     const byHost = new Map<string, { start: number; dur: number }[]>()
-    for (const row of timeline ?? []) {
+    for (const row of timeline.data ?? []) {
       const list = byHost.get(row.host) ?? []
       list.push({ start: row.startMs, dur: row.durationMs })
       byHost.set(row.host, list)
@@ -57,11 +61,11 @@ export function BrowserPage() {
       }
     }
     return segs
-  }, [timeline])
+  }, [timeline.data])
 
   /* 范围日趋势（按日总专注柱状） */
   const trendOption = useMemo(() => {
-    const rows = daily ?? []
+    const rows = daily.data ?? []
     const byDate = new Map<string, { hours: number; visits: number }>()
     for (const r of rows) {
       const prev = byDate.get(r.date) ?? { hours: 0, visits: 0 }
@@ -83,11 +87,11 @@ export function BrowserPage() {
       yAxis: { type: 'value', name: '小时', nameTextStyle: { fontSize: 9, color: '#94A3B8' }, axisLabel: { fontSize: 10, color: '#94A3B8' } },
       series: [{ type: 'bar', barWidth: 18, itemStyle: { color: '#2563EB', borderRadius: [3, 3, 0, 0] }, data: dates.map((d) => Number((byDate.get(d)?.hours ?? 0).toFixed(2))) }],
     }
-  }, [daily])
+  }, [daily.data])
 
   /* 站点排行条形 */
   const hostsOption = useMemo(() => {
-    const hosts = (summary?.topHosts ?? []).slice(0, 8).slice().reverse()
+    const hosts = (summary.data?.topHosts ?? []).slice(0, 8).slice().reverse()
     return {
       tooltip: chartTooltip({
         trigger: 'axis',
@@ -103,15 +107,15 @@ export function BrowserPage() {
       yAxis: { type: 'category', data: hosts.map((h) => h.host), axisLabel: { fontSize: 11, color: '#64748B' } },
       series: [{ type: 'bar', barWidth: 12, itemStyle: { color: '#16A34A', borderRadius: [0, 3, 3, 0] }, data: hosts.map((h) => Math.round(h.focusMs / 60000)) }],
     }
-  }, [summary])
+  }, [summary.data])
 
-  const hours = Math.round((summary?.totalFocusMs ?? 0) / 3600_000 * 10) / 10
+  const hours = Math.round((summary.data?.totalFocusMs ?? 0) / 3600_000 * 10) / 10
 
   return (
     <div className="space-y-5">
       <PageHeader
         title="浏览器使用"
-        subtitle="站点级停留分析（Time Tracker 插件 + 守护进程通道）"
+        subtitle="站点级停留分析（浏览器来源单独统计，与电脑窗口记录分开，不相加）"
         actions={
           <>
             <Segmented
@@ -134,7 +138,7 @@ export function BrowserPage() {
       {mode === 'day' ? (
         <div className="flex items-center gap-2">
           <Button variant="ghost" size="sm" onClick={() => setDay(businessDayShift(day, -1))}>←</Button>
-          <Chip active className="tnum">{day}</Chip>
+          <Chip active className="tnum">{day}（业务日，04:00 起算）</Chip>
           <Button variant="ghost" size="sm" onClick={() => setDay(businessDayShift(day, 1))}>→</Button>
           <Chip onClick={() => setDay(todayBusinessDay())}>今天</Chip>
         </div>
@@ -142,27 +146,58 @@ export function BrowserPage() {
         <div className="flex flex-wrap items-center gap-2">
           <Chip active={from === businessDayShift(todayBusinessDay(), -6)} onClick={() => { setFrom(businessDayShift(todayBusinessDay(), -6)); setTo(todayBusinessDay()) }}>近 7 天</Chip>
           <Chip active={from === businessDayShift(todayBusinessDay(), -29)} onClick={() => { setFrom(businessDayShift(todayBusinessDay(), -29)); setTo(todayBusinessDay()) }}>近 30 天</Chip>
-          <Input type="date" className="w-40" value={from} onChange={(e) => setFrom(e.target.value)} />
+          <Input type="date" aria-label="业务日范围起始" className="w-40" value={from} onChange={(e) => setFrom(e.target.value)} />
           <span className="text-text-3">→</span>
-          <Input type="date" className="w-40" value={to} onChange={(e) => setTo(e.target.value)} />
+          <Input type="date" aria-label="业务日范围结束" className="w-40" value={to} onChange={(e) => setTo(e.target.value)} />
         </div>
+      )}
+
+      <BrowserConnectionAlert health={health} />
+
+      {summary.isError && (
+        <LocalFailureAlert
+          title={summary.data ? '站点摘要更新失败（已保留已加载内容）' : '站点摘要加载失败'}
+          error={summary.error}
+          fallback="无法获取浏览器站点摘要"
+          retained={summary.showingRetainedData}
+          retrying={summary.isFetching}
+          onRetry={() => void summary.refetch()}
+        />
+      )}
+      {summary.showingRetainedData && summary.isFetching && !summary.isError && (
+        <p className="text-[12px] text-text-3">正在刷新，当前显示上一次成功加载的站点摘要。</p>
       )}
 
       {/* 摘要卡条 */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <MetricCard label="总专注时长" value={`${hours}h`} />
-        <MetricCard label="总访问次数" value={(summary?.totalVisits ?? 0).toLocaleString()} />
-        <MetricCard label="站点数" value={summary?.siteCount ?? 0} />
-        <MetricCard label="媒体播放" value={`${Math.round((summary?.totalMediaMs ?? 0) / 60000)} 分钟`} />
+        <MetricCard label="总专注时长" value={`${hours}h`} hint="浏览器来源 · 多设备累计" />
+        <MetricCard label="总访问次数" value={(summary.data?.totalVisits ?? 0).toLocaleString()} />
+        <MetricCard label="站点数" value={summary.data?.siteCount ?? 0} hint="按域名去重" />
+        <MetricCard label="媒体播放" value={`${Math.round((summary.data?.totalMediaMs ?? 0) / 60000)} 分钟`} />
       </div>
 
       {/* 图表区 */}
       {mode === 'day' ? (
         <Card className="p-4">
-          <CardTitle>各域名时段分布</CardTitle>
+          <CardTitle>各域名时段分布（浏览器来源）</CardTitle>
+          <p className="mt-1 text-[12px] text-text-3">
+            只显示有站点事件的时段；空白时段不推断为未使用浏览器，连接状态见上方提示。
+          </p>
+          {timeline.isError && (
+            <div className="mt-2">
+              <LocalFailureAlert
+                title={timeline.data ? '站点时间线更新失败（显示已加载内容）' : '站点时间线加载失败'}
+                error={timeline.error}
+                fallback="无法获取该业务日的站点时间线"
+                retained={timeline.showingRetainedData}
+                retrying={timeline.isFetching}
+                onRetry={() => void timeline.refetch()}
+              />
+            </div>
+          )}
           <div className="mt-3">
             {gantt.length === 0 ? (
-              <EmptyState size="sm" title="当日暂无站点停留数据" />
+              <EmptyState size="sm" title="当日暂无站点停留数据" description="该业务日未采集到站点事件；空白时段不代表未使用浏览器，连接状态见上方提示。" />
             ) : (
               <DayGanttBars segments={gantt} height={30} />
             )}
@@ -171,6 +206,18 @@ export function BrowserPage() {
       ) : (
         <Card className="p-4">
           <CardTitle>专注时长日趋势</CardTitle>
+          {daily.isError && (
+            <div className="mt-2">
+              <LocalFailureAlert
+                title={daily.data ? '日趋势更新失败（显示已加载内容）' : '日趋势加载失败'}
+                error={daily.error}
+                fallback="无法获取浏览器站点日趋势"
+                retained={daily.showingRetainedData}
+                retrying={daily.isFetching}
+                onRetry={() => void daily.refetch()}
+              />
+            </div>
+          )}
           <div className="mt-3">
             <EChartsBox option={trendOption} height={230} />
           </div>
@@ -180,7 +227,7 @@ export function BrowserPage() {
       <Card className="p-4">
         <CardTitle>站点排行（专注分钟）</CardTitle>
         <div className="mt-3">
-          {(summary?.topHosts?.length ?? 0) === 0 ? (
+          {(summary.data?.topHosts?.length ?? 0) === 0 ? (
             <EmptyState size="sm" title="暂无站点数据" />
           ) : (
             <EChartsBox option={hostsOption} height={220} />
@@ -190,6 +237,96 @@ export function BrowserPage() {
 
       <ImportDialog open={importOpen} onClose={() => { setImportOpen(false); void qc.invalidateQueries({ queryKey: ['pc', 'browser'] }) }} />
     </div>
+  )
+}
+
+/**
+ * 局部失败状态（P03 规则 7）：只在本板块显示具体原因与重试入口；
+ * retained=true 时明确告知当前仍在显示上一次成功加载的内容，不清空、不冒充新数据。
+ */
+function LocalFailureAlert({
+  title,
+  error,
+  fallback,
+  retained,
+  retrying,
+  onRetry,
+}: {
+  title: string
+  error: unknown
+  fallback: string
+  retained?: boolean
+  retrying?: boolean
+  onRetry: () => void
+}) {
+  return (
+    <InlineAlert tone="crit" title={title}>
+      <span>
+        {queryErrorText(error, fallback)}
+        {retained ? ' 当前显示上一次成功加载的内容。' : null}
+      </span>
+      <span className="ml-2 inline-block align-middle">
+        <Button variant="secondary" size="sm" loading={retrying} onClick={onRetry}>
+          <RefreshCw className="size-3.5" aria-hidden /> 重试
+        </Button>
+      </span>
+    </InlineAlert>
+  )
+}
+
+/**
+ * 浏览器连接状态（P03 规则 2）：断开时明确提示并给出最后心跳；
+ * 尚无守护进程上报时只说未知，不作断开推断；请求失败只落在局部告警并可重试。
+ */
+function BrowserConnectionAlert({ health }: { health: ReturnType<typeof useTrackerHealthLatest> }) {
+  if (health.isError) {
+    return (
+      <LocalFailureAlert
+        title={health.data ? '浏览器连接状态更新失败（显示已加载内容）' : '浏览器连接状态加载失败'}
+        error={health.error}
+        fallback="无法获取浏览器连接状态"
+        retained={health.showingRetainedData}
+        retrying={health.isFetching}
+        onRetry={() => void health.refetch()}
+      />
+    )
+  }
+  if (health.isLoading && !health.data) {
+    return <p className="text-[12px] text-text-4">浏览器连接状态加载中…</p>
+  }
+  if (!health.data) {
+    return <p className="text-[12px] text-text-4">尚无守护进程上报，浏览器连接状态未知（不作断开推断）。</p>
+  }
+  const view = browserHeartbeatView(health.data)
+  const heartbeat = view.lastHeartbeatAtMs != null ? formatShanghaiDateTime(view.lastHeartbeatAtMs) : '—'
+  const device = view.deviceId ? ` · 设备 ${view.deviceId}` : ''
+  const retainedNote = health.showingRetainedData ? '（上一次成功状态）' : ''
+  if (view.state === 'disconnected') {
+    return (
+      <InlineAlert tone="warn" title="浏览器扩展已断开">
+        <span className="tnum">
+          最后心跳 {heartbeat}（Asia/Shanghai）{device}{retainedNote}；断开后无站点事件的时段不代表未使用浏览器。
+        </span>
+        <span className="ml-2 inline-block align-middle">
+          <Button variant="secondary" size="sm" loading={health.isFetching} onClick={() => void health.refetch()}>
+            <RefreshCw className="size-3.5" aria-hidden /> 刷新连接状态
+          </Button>
+        </span>
+      </InlineAlert>
+    )
+  }
+  if (view.state === 'connected') {
+    return (
+      <p className="flex flex-wrap items-center gap-1.5 text-[12px] text-text-3">
+        <StatusBadge tone="ok" dot={false}>浏览器已连接</StatusBadge>
+        <span className="tnum">最后心跳 {heartbeat}{device}{retainedNote}</span>
+      </p>
+    )
+  }
+  return (
+    <p className="text-[12px] text-text-3">
+      <span className="tnum">浏览器连接状态未知 · 最后心跳 {heartbeat}{retainedNote}</span>
+    </p>
   )
 }
 

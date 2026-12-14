@@ -17,15 +17,23 @@ import {
   useLabelingQueue,
   useLateNight,
   usePcSummary,
+  usePcQuality,
   useProductivity,
   useSuggestionActions,
   useKeystatsRange,
   useContextSuggestions,
+  useTrackerHealthLatest,
+  browserHeartbeatView,
+  formatMissingSegment,
+  formatShanghaiDateTime,
+  missingSegmentMinutes,
+  parseQualityMissingSegments,
+  queryErrorText,
 } from '../queries'
 import { todayBusinessDay, businessDayShift } from '@/lib/businessDay'
 import { buildHourlyHeatRows } from '../components/hourly-heat'
 
-import { Button, Card, CardTitle, Chip, EmptyState, Input, PageHeader, Segmented, Skeleton, StatusBadge, Switch } from '@/components/ui'
+import { Button, Card, CardTitle, Chip, EmptyState, InlineAlert, Input, PageHeader, Segmented, Skeleton, StatusBadge, Switch } from '@/components/ui'
 import { cn } from '@/lib/utils'
 import { notifyError, notifySuccess } from '@/lib/notify'
 
@@ -65,6 +73,9 @@ export function PcTrackerPage() {
   const focusBlocks = useFocusBlocks(scope)
   const lateNight = useLateNight(scope)
   const { data: suggestions = [] } = useContextSuggestions(date)
+  /* P03：采集缺口（按所选业务日）与浏览器连接状态（最新健康上报） */
+  const quality = usePcQuality(date, mode === 'day')
+  const trackerHealth = useTrackerHealthLatest()
   /* 键鼠范围聚合（GAP-1 已提供）：范围模式下键鼠热力的数据源 */
   const keystatsRange = useKeystatsRange(range.start, range.end, mode === 'range', force)
 
@@ -293,17 +304,61 @@ export function PcTrackerPage() {
         </span>
       </Card>
 
+      {/*
+        来源与设备范围（P03 确认规则 1/3/4）：
+        - 电脑窗口/键鼠与浏览器站点分别统计，本页不把两个来源的时长相加；
+        - 设备范围默认为多设备累计（当前契约的聚合端点无 deviceId 参数，
+          单设备筛选待最小契约变更授权后接线，此处如实标注，不伪装单机读数）。
+      */}
+      <Card className="space-y-2 p-3">
+        <div className="flex flex-wrap items-center gap-2 text-[12px] text-text-3">
+          <span className="font-medium text-text-1">来源与设备范围</span>
+          <StatusBadge tone="neutral" dot={false}>多设备累计</StatusBadge>
+          <span>本页为电脑窗口/键鼠来源；浏览器站点在「浏览器使用」页单独统计，两来源不相加</span>
+          <span className="ml-auto">
+            <BrowserConnectionSummary health={trackerHealth} />
+          </span>
+        </div>
+        {trackerHealth.isError && (
+          <LocalFailureAlert
+            title={trackerHealth.data ? '浏览器连接状态更新失败（显示已加载内容）' : '浏览器连接状态加载失败'}
+            error={trackerHealth.error}
+            fallback="无法获取浏览器连接状态"
+            retained={trackerHealth.showingRetainedData}
+            retrying={trackerHealth.isFetching}
+            onRetry={() => void trackerHealth.refetch()}
+          />
+        )}
+      </Card>
+
+      {/* 单日记录失败的局部状态：显示原因与重试，已加载内容（保留数据）不清空 */}
+      {mode === 'day' && summary.isError && (
+        <LocalFailureAlert
+          title={summary.data ? '记录更新失败（已保留已加载内容）' : '记录加载失败'}
+          error={summary.error}
+          fallback="无法获取该业务日的记录"
+          retained={summary.showingRetainedData}
+          retrying={summary.isFetching}
+          onRetry={() => void summary.refetch()}
+        />
+      )}
+
       {/* 今日复盘摘要瓦片（仅单日：summary 接口只接受 date） */}
       {mode === 'day' && (summary.isLoading ? (
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">{Array.from({ length: 5 }, (_, i) => <Skeleton key={i} className="h-20" />)}</div>
       ) : (
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-          <SummaryTile label="记录时长" value={m?.totalRecordedDuration ?? '—'} />
-          <SummaryTile label="活跃时长" value={fmtHm(activeMinutesTotal)} title="按 summary.heatmap 口径：包含仅有键盘输入、没有窗口事件的分钟，故可能高于记录时长" />
-          <SummaryTile label="按键总数" value={(ks?.keyPresses ?? 0).toLocaleString()} countValue={ks?.keyPresses} />
-          <SummaryTile label="点击总数" value={(ks?.totalClicks ?? 0).toLocaleString()} countValue={ks?.totalClicks} />
-          <SummaryTile label="待处理建议" value={String(suggestions.filter((s) => s.status === 'pending').length)} warn={suggestions.some((s) => s.status === 'pending')} />
-        </div>
+        <>
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+            <SummaryTile label="记录时长" value={m?.totalRecordedDuration ?? '—'} />
+            <SummaryTile label="活跃时长" value={fmtHm(activeMinutesTotal)} title="按 summary.heatmap 口径：包含仅有键盘输入、没有窗口事件的分钟，故可能高于记录时长" />
+            <SummaryTile label="按键总数" value={(ks?.keyPresses ?? 0).toLocaleString()} countValue={ks?.keyPresses} />
+            <SummaryTile label="点击总数" value={(ks?.totalClicks ?? 0).toLocaleString()} countValue={ks?.totalClicks} />
+            <SummaryTile label="待处理建议" value={String(suggestions.filter((s) => s.status === 'pending').length)} warn={suggestions.some((s) => s.status === 'pending')} />
+          </div>
+          <p className="mt-2 text-[11px] text-text-4">
+            以上指标来自电脑窗口/键鼠采集（多设备累计）；浏览器站点时长不在此页显示、不与此处相加。
+          </p>
+        </>
       ))}
 
       {/* 单日（详细）：专注块 + 时间块热力 */}
@@ -383,19 +438,19 @@ export function PcTrackerPage() {
         分类时间线（每小时一行的时间条图；仅单日有分钟级 timeline）。
         数据直接透传 summary.timeline —— 组件自身不发请求，时刻按 +08:00 墙钟解释。
       */}
+      {mode === 'day' && <CollectionGapCard quality={quality} date={date} />}
       {mode === 'day' && (
         <CategoryTimeline
           timeline={summary.data?.timeline}
           loading={summary.isLoading}
           /*
-           * 错误信息必须显式提取：失败时 summary.data 为 undefined，
-           * 若只传 data?.timeline，组件会把「请求失败」显示成「暂无数据」。
+           * 错误信息必须显式提取：无数据时失败必须可见（组件会把失败显示成空态）。
+           * 已有保留数据时不再向组件报 error——组件在 error 时会隐藏已加载的时间条，
+           * 本页用上方 LocalFailureAlert 局部承载失败原因与重试，保留成功内容不清空。
            */
           error={
-            summary.isError
-              ? summary.error instanceof Error
-                ? summary.error.message
-                : '无法获取该业务日的记录'
+            summary.isError && !summary.data
+              ? queryErrorText(summary.error, '无法获取该业务日的记录')
               : null
           }
           subtitle={`业务日 ${date}（+08:00 墙钟）`}
@@ -565,6 +620,141 @@ function SummaryTile({
         {countValue != null ? <CountUp value={countValue} /> : value}
       </div>
     </div>
+  )
+}
+
+/**
+ * 局部失败状态（P03 规则 7）：只在本板块显示具体原因与重试入口；
+ * retained=true 时明确告知当前仍在显示上一次成功加载的内容，不清空、不冒充新数据。
+ */
+function LocalFailureAlert({
+  title,
+  error,
+  fallback,
+  retained,
+  retrying,
+  onRetry,
+}: {
+  title: string
+  error: unknown
+  fallback: string
+  retained?: boolean
+  retrying?: boolean
+  onRetry: () => void
+}) {
+  return (
+    <InlineAlert tone="crit" title={title}>
+      <span>
+        {queryErrorText(error, fallback)}
+        {retained ? ' 当前显示上一次成功加载的内容。' : null}
+      </span>
+      <span className="ml-2 inline-block align-middle">
+        <Button variant="secondary" size="sm" loading={retrying} onClick={onRetry}>
+          重试
+        </Button>
+      </span>
+    </InlineAlert>
+  )
+}
+
+/** 浏览器连接摘要：连接正常/断开（含最后心跳）/尚无上报，与站点时长统计分开显示。 */
+function BrowserConnectionSummary({ health }: { health: ReturnType<typeof useTrackerHealthLatest> }) {
+  if (health.isLoading && !health.data) {
+    return <span className="text-text-4">浏览器连接状态加载中…</span>
+  }
+  if (health.isError && !health.data) {
+    return <span className="text-text-4">浏览器连接状态未知（加载失败，见下方告警）</span>
+  }
+  if (!health.data) {
+    return <span className="text-text-4">尚无守护进程上报，浏览器连接状态未知</span>
+  }
+  const view = browserHeartbeatView(health.data)
+  const heartbeat = view.lastHeartbeatAtMs != null ? formatShanghaiDateTime(view.lastHeartbeatAtMs) : '—'
+  const device = view.deviceId ? ` · 设备 ${view.deviceId}` : ''
+  const retainedNote = health.showingRetainedData ? '（上一次成功状态）' : ''
+  if (view.state === 'connected') {
+    return (
+      <span className="inline-flex flex-wrap items-center gap-1.5">
+        <StatusBadge tone="ok" dot={false}>浏览器已连接</StatusBadge>
+        <span className="tnum">最后心跳 {heartbeat}{device}{retainedNote}</span>
+      </span>
+    )
+  }
+  if (view.state === 'disconnected') {
+    return (
+      <span className="inline-flex flex-wrap items-center gap-1.5">
+        <StatusBadge tone="warn" dot={false}>浏览器已断开</StatusBadge>
+        <span className="tnum">最后心跳 {heartbeat}{device}{retainedNote}；断开后无站点事件的时段不代表未使用浏览器</span>
+      </span>
+    )
+  }
+  return <span className="tnum">浏览器连接状态未知 · 最后心跳 {heartbeat}{retainedNote}</span>
+}
+
+/**
+ * 采集缺口卡（P03 规则 2）：消费 /pc/quality 的结构化 missingSegments，
+ * 把「没有采集到数据」的时段显式标为未采集——不进入使用时长，也不被画成空白活动。
+ * 失败只落在卡片的局部告警，时间线等已加载内容保持不变。
+ */
+function CollectionGapCard({
+  quality,
+  date,
+}: {
+  quality: ReturnType<typeof usePcQuality>
+  date: string
+}) {
+  const segments = useMemo(() => parseQualityMissingSegments(quality.data), [quality.data])
+  const totalMinutes = Math.round(missingSegmentMinutes(segments))
+  return (
+    <Card className="p-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <CardTitle>采集缺口（电脑窗口）</CardTitle>
+        <span className="text-xs text-text-4">业务日 {date} · Asia/Shanghai</span>
+        {quality.data && (
+          <StatusBadge tone={segments.length ? 'warn' : 'ok'} dot={false} className="ml-auto">
+            {segments.length ? `缺口 ${segments.length} 段` : '无中段缺口'}
+          </StatusBadge>
+        )}
+      </div>
+      {quality.isError && (
+        <div className="mt-2">
+          <LocalFailureAlert
+            title={quality.data ? '采集缺口更新失败（显示已加载内容）' : '采集缺口加载失败'}
+            error={quality.error}
+            fallback="无法获取该业务日的采集质量"
+            retained={quality.showingRetainedData}
+            retrying={quality.isFetching}
+            onRetry={() => void quality.refetch()}
+          />
+        </div>
+      )}
+      {quality.showingRetainedData && (
+        <p className="mt-2 text-[12px] text-text-3">当前显示上一个业务日已加载的缺口信息，新业务日结果尚未成功返回。</p>
+      )}
+      {quality.isLoading && !quality.data ? (
+        <div className="mt-3"><Skeleton className="h-16" /></div>
+      ) : segments.length > 0 ? (
+        <>
+          <p className="mt-2 text-[12px] text-text-3">
+            以下时段没有采集到窗口事件，记为「未采集」缺口，不计入使用时长；缺口之外的记录照常显示在下方时间线。
+          </p>
+          <ul className="mt-2 space-y-1">
+            {segments.map((s) => (
+              <li key={`${s.startMs}-${s.endMs}`} className="flex flex-wrap items-center gap-2 text-[13px]">
+                <StatusBadge tone="warn" dot={false}>未采集</StatusBadge>
+                <span className="tnum text-text-1">{formatMissingSegment(s)}</span>
+                <span className="tnum text-text-3">{Math.round((s.endMs - s.startMs) / 60_000)} 分钟</span>
+              </li>
+            ))}
+          </ul>
+          <p className="mt-2 text-[11px] text-text-4">缺口合计约 {totalMinutes} 分钟（仅中段缺口；业务日首尾空白不在此列）。</p>
+        </>
+      ) : quality.data ? (
+        <p className="mt-2 text-[13px] text-text-3">该业务日未发现中段采集缺口。</p>
+      ) : !quality.isError ? (
+        <p className="mt-2 text-[13px] text-text-4">采集质量加载中…</p>
+      ) : null}
+    </Card>
   )
 }
 
