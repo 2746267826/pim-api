@@ -363,6 +363,21 @@ def reserve(conn, expected, request):
             # settled repairs.
             seated_here = True
         batch_is_new[row["key"]] = not seated_here
+    # Contract numbers use the same net-increment baseline as the queue
+    # search: converting an incumbent never adds a number it already
+    # held, so a legacy base already over the ceiling does not by itself
+    # block a conversion (or a compatible non-contract fresh row beside
+    # it). Only numbers genuinely new to the pre-batch base count against
+    # the ceiling; a truly new number that would cross it still fails.
+    base_numbers = contract_numbers([row for row, _ in pre_batch_held.values()])
+    pending_numbers = set()
+    for row in batch_rows:
+        if "contract" in row.get("domains", []) and batch_is_new[row["key"]]:
+            pending_numbers |= {row["number"], *row.get("also_numbers", [])}
+    pending_numbers.discard(None)
+    added_numbers = pending_numbers - base_numbers
+    require(not added_numbers or len(base_numbers | pending_numbers) <= CONTRACT_MAX_NUMBERS,
+            f"预留复验失败：contract 权威编号在飞 {len(base_numbers | pending_numbers)}/{CONTRACT_MAX_NUMBERS}，容不下 {sorted(added_numbers)}")
     for candidate_row in batch_rows:
         others = [other for other in final_rows if other["key"] != candidate_row["key"]]
         reasons = blockers(candidate_row, others, incumbent=candidate_row)
@@ -375,34 +390,16 @@ def reserve(conn, expected, request):
         # adds nothing (it is re-saved, not newly occupied).
         held_exec, held_repairs_list = capacity_holders(settled)
         held_at_station = station_seats(held_exec)
-        held_numbers = contract_numbers(settled)
         batch_repairs_new = [row for row in batch_rows if is_repair_row(row) and batch_is_new[row["key"]]]
         if is_repair_row(candidate_row) and batch_is_new[candidate_row["key"]]:
             require(len(held_repairs_list) + len(batch_repairs_new) <= REPAIR_CAPACITY,
                     f"预留复验失败 {candidate_row['key']}：返修线名额 {REPAIR_CAPACITY}/{REPAIR_CAPACITY} 已满（全队共用）；须等空位")
-            if "contract" in candidate_row.get("domains", []):
-                candidate_numbers = {candidate_row["number"], *candidate_row.get("also_numbers", [])} - {None}
-                batch_numbers = set()
-                for row in batch_rows:
-                    if is_repair_row(row) and "contract" in row.get("domains", []) and batch_is_new[row["key"]]:
-                        batch_numbers |= {row["number"], *row.get("also_numbers", [])}
-                batch_numbers.discard(None)
-                require(len(held_numbers | batch_numbers) <= CONTRACT_MAX_NUMBERS,
-                        f"预留复验失败 {candidate_row['key']}：contract 权威编号在飞 {len(held_numbers | batch_numbers)}/{CONTRACT_MAX_NUMBERS}，容不下 {sorted(batch_numbers - held_numbers)}")
         elif not is_repair_row(candidate_row):
             station = station_of(candidate_row)
             if station and batch_is_new[candidate_row["key"]]:
                 batch_at = sum(1 for row in batch_rows if not is_repair_row(row) and station_of(row) == station and batch_is_new[row["key"]])
                 require(held_at_station.get(station, 0) + batch_at <= STATION_MAX,
                         f"预留复验失败 {candidate_row['key']}：{station} 岗执行工位 {held_at_station.get(station, 0) + batch_at}/{STATION_MAX} 已满，容不下工位 {candidate_row['key']}")
-            if "contract" in candidate_row.get("domains", []):
-                batch_numbers = set()
-                for row in batch_rows:
-                    if not is_repair_row(row) and "contract" in row.get("domains", []) and batch_is_new[row["key"]]:
-                        batch_numbers |= {row["number"], *row.get("also_numbers", [])}
-                batch_numbers.discard(None)
-                require(len(held_numbers | batch_numbers) <= CONTRACT_MAX_NUMBERS,
-                        f"预留复验失败 {candidate_row['key']}：contract 权威编号在飞 {len(held_numbers | batch_numbers)}/{CONTRACT_MAX_NUMBERS}，容不下 {sorted(batch_numbers - held_numbers)}")
     return remember(conn, request, role, verb, {**decision, "reserved": sorted(selected),
                                                 "converted": sorted(converted_keys),
                                                 "reserved_new": decision["selected"],
