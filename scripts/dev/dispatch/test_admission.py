@@ -1197,6 +1197,78 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(claim["writes"], ["ac3neg/a-main"])
         self.assertNotIn("neg-res-a", claim.get("resources", []))
 
+    def _contract_held(self, number, module, write, also=None):
+        entry = row(number, module, [write], "api", domains=["api", "contract"], pr_slot=True)
+        if also:
+            entry["also_numbers"] = also
+        claim = occupied(entry, [f"pim-api#{int(number[1:]) + 100}"], f"ctx_{number.lower()}x")
+        claim["worktree"] = f"pim-api::/fixture-{number.lower()}"
+        return claim
+
+    def test_queue_reserve_agree_on_legacy_overcap_contract_conversion(self):
+        # Review 6325452248 negative control (formal queue -> reserve):
+        # the settled base already carries three authoritative contract
+        # numbers (legacy over-capacity), exceeding CONTRACT_MAX_NUMBERS=2.
+        # Executing incumbent A (X01, also carrying X09) bids a new->repair
+        # conversion that adds no contract number, and a compatible
+        # non-contract fresh candidate joins beside it. The queue search
+        # admits both on the net-increment baseline; reserve must accept
+        # exactly that combo instead of re-charging A's own number on top
+        # of the settled set and rolling the whole batch back.
+        held_a = self._contract_held("X01", "files", "net703/held-a", also=["X09"])
+        held_b = self._contract_held("X02", "ai", "net703/held-b")
+        resume = {"kind": "repair", "lane": "repair", "key": held_a["key"], "number": "X01",
+                  "order": "WO-X01", "owner": "api-web", "repo": "pim-api", "module": "files",
+                  "domains": ["api", "contract"], "reads": {"shared": PIN},
+                  "writes": ["net703/a-repair"], "pr_slot": True,
+                  "evidence": "returned for repair", "return_evidence": "review receipt",
+                  "launch": {"kind": "followup", "dispatch": held_a["dispatch"], "brief": "convert to repair"}}
+        fresh = row("X11", "calendar", ["net703/fresh"], "web")
+        self.publish(snapshot([resume, fresh], [held_a, held_b]))
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        with store.transaction() as conn:
+            queued = store.queue(conn)
+        self.assertEqual(queued["converted_now"], [held_a["key"]])
+        self.assertEqual(queued["repair_selected"], [held_a["key"]])
+        self.assertEqual(queued["selected"], [fresh["key"]])
+        self.assertEqual(queued["contract_active_numbers"], ["X01", "X02", "X09"])
+        with store.transaction(True) as conn:
+            reserved = store.reserve(conn, 1, "net703-batch")
+        self.assertEqual(sorted(reserved["reserved"]), sorted([held_a["key"], fresh["key"]]))
+        self.assertEqual(reserved["converted"], [held_a["key"]])
+        with store.transaction() as conn:
+            claims = store.claims(conn)
+            self.assertIn(fresh["key"], claims)
+            claim, _ = claims[held_a["key"]]
+        self.assertTrue(policy.is_repair_row(claim))
+        self.assertIn("net703/a-repair", claim["writes"])
+        self.assertIn("net703/held-a", claim["writes"])
+        with store.transaction() as conn:
+            after = store.queue(conn)
+        self.assertEqual(after["converted_now"], [])
+        self.assertEqual(after["contract_active_numbers"], ["X01", "X02", "X09"])
+
+    def test_new_contract_number_over_ceiling_refused_by_queue_and_reserve(self):
+        # Positive control: two settled authoritative numbers already fill
+        # the ceiling, so a genuinely new contract number is refused at
+        # queue and never lands in reserve.
+        held = [self._contract_held("X01", "files", "net703/h1"),
+                self._contract_held("X02", "ai", "net703/h2")]
+        fresh = row("X03", "calendar", ["net703/fresh3"], "api", domains=["api", "contract"])
+        self.publish(snapshot([fresh], held))
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        with store.transaction() as conn:
+            queued = store.queue(conn)
+        self.assertEqual(queued["selected"], [])
+        decision = [d for d in queued["decisions"] if d["key"] == fresh["key"]][0]
+        self.assertEqual(decision["status"], "blocked")
+        self.assertIn("contract", str(decision["reasons"]))
+        with store.transaction(True) as conn:
+            reserved = store.reserve(conn, 1, "net703-positive-batch")
+        self.assertEqual(reserved["reserved"], [])
+        with store.transaction() as conn:
+            self.assertNotIn(fresh["key"], store.claims(conn))
+
 
 class CliTests(unittest.TestCase):
     def test_reserve_covers_repair_and_duplicate_launch_starts_once(self):
