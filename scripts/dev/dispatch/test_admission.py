@@ -1145,6 +1145,58 @@ class TransactionTests(unittest.TestCase):
         with patch.object(admit, "show", side_effect=[done, newr]), patch.object(admit, "orca", side_effect=transport):
             self.assertEqual(admit.execute_launch(args)["state"], "confirmed")
 
+    def test_queue_reserve_agrees_when_candidate_conflicts_unwon_incumbent_original(self):
+        # Review 6324383387 negative control (formal queue -> reserve):
+        # stopped incumbent A bids a resume expansion. B conflicts A's
+        # ORIGINAL write set (so B can coexist with A in neither the
+        # unwon nor the won outcome); C conflicts only A's expanded
+        # resource while B/C are mutually compatible. The joint search
+        # must not select B+C (which reserve would roll back against
+        # A's surviving original row); queue and reserve agree on C.
+        ts = datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat()
+        draft = row("X01", "files", ["ac3neg/a-main"], "web", pr_slot=True)
+        awaiting = occupied(draft, ["pim-api#61"], "ctx_negold")
+        awaiting["worktree"] = "pim-api::/fixture-neg"
+        awaiting["receipts"] = [{"kind": "stopped-writing", "evidence": "submitted and stopped", "at": ts}]
+        awaiting["pr_head"] = PIN
+        resume = {"kind": "repair", "lane": "repair", "key": awaiting["key"], "number": "X01",
+                  "order": "WO-X01", "owner": "api-web", "repo": "pim-api", "module": "files",
+                  "domains": ["web"], "reads": {"shared": PIN},
+                  "writes": ["ac3neg/a-fix"], "resources": ["neg-res-a"],
+                  "pr_slot": True, "evidence": "returned after review", "return_evidence": "review returned",
+                  "launch": {"kind": "followup", "dispatch": "ctx_negold", "brief": "resume repair"}}
+        cand_b = row("X02", "ai", ["ac3neg/a-main/x"], "web")
+        cand_c = row("X03", "calendar", ["ac3neg/c"], "web", resources=["neg-res-a"])
+        # Policy level: B never enters (original protection kept), the
+        # maximum valid combo is C alone, and B's reason names A.
+        report = policy.plan(snapshot([resume, cand_b, cand_c], [awaiting]))
+        self.assertEqual(report["selected"], [cand_c["key"]])
+        self.assertEqual(report["repair_selected"], [])
+        self.assertEqual(report["converted_now"], [])
+        b_decision = [d for d in report["decisions"] if d["key"] == cand_b["key"]][0]
+        self.assertEqual(b_decision["status"], "blocked")
+        self.assertIn(awaiting["key"], str(b_decision["reasons"]))
+        # Formal entry: reserve accepts exactly the queue combo (no
+        # whole-batch rollback) and the unwon incumbent keeps only its
+        # original protections — the expansion writes are not applied.
+        self.publish(snapshot([resume, cand_b, cand_c], [awaiting]))
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        with store.transaction() as conn:
+            queued = store.queue(conn)
+        self.assertEqual(queued["selected"], [cand_c["key"]])
+        self.assertEqual(queued["repair_selected"], [])
+        self.assertEqual(queued["converted_now"], [])
+        with store.transaction(True) as conn:
+            reserved = store.reserve(conn, 1, "ac3neg-batch")
+        self.assertEqual(sorted(reserved["reserved"]), [cand_c["key"]])
+        self.assertEqual(reserved["converted"], [])
+        with store.transaction() as conn:
+            self.assertIn(cand_c["key"], store.claims(conn))
+            self.assertNotIn(cand_b["key"], store.claims(conn))
+            claim, _ = store.claims(conn)[awaiting["key"]]
+        self.assertEqual(claim["writes"], ["ac3neg/a-main"])
+        self.assertNotIn("neg-res-a", claim.get("resources", []))
+
 
 class CliTests(unittest.TestCase):
     def test_reserve_covers_repair_and_duplicate_launch_starts_once(self):
