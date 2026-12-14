@@ -775,6 +775,20 @@ def _maximum_joint(rows, occupied, conversions=None):
         return (len(chosen), target_met, -sum(chosen))
 
     def feasible_with(chosen, idx):
+        # Protections against the effective set after adding idx: every
+        # occupied row that remains in force must be compatible with the
+        # pool row. A conversion incumbent replaced by a chosen bid (or
+        # by idx itself) is skipped here because pairwise compatibility
+        # against the expanded row already covers it; an incumbent whose
+        # bid is NOT chosen keeps its original writes/resources/reads/PR
+        # protections, so a fresh candidate conflicting that original row
+        # can never enter a combo reserve would accept (review 6324383387).
+        replaced_ids = {id(conversions[prev]) for prev in chosen + [idx] if prev in conversions}
+        for other in occupied:
+            if id(other) in replaced_ids:
+                continue
+            if conflict(rows[idx], other):
+                return False
         # Caps against the effective set after adding idx: a pool row is
         # infeasible when it *increases* its station/lane count beyond
         # cap relative to the effective set before it (chosen included).
@@ -1052,9 +1066,12 @@ def plan(snapshot, occupied=None, repos=None, released=None):
     # standalone repairs and conversion bids on the shared protection set
     # (protections, station seats, repair lane and contract ceiling all
     # enforced together). Fresh candidates prefilter against `working`
-    # excluding bid incumbents, so a candidate that only fits *after* a
-    # winning conversion still enters the pool; the search then counts it
-    # against the effective set.
+    # excluding bid incumbents only for capacity blockers, so a candidate
+    # that only fits *after* a winning conversion still enters the pool;
+    # an incumbent's original protections still apply in full (the
+    # expanded row is a superset, so a candidate conflicting the original
+    # row can coexist with that worktree in neither outcome), and the
+    # search re-checks them against the effective set.
     eligible = []
     eligible_bids = {}  # eligible index -> incumbent row (conversions only)
     for decision, expanded, incumbent in conversion_bids:
@@ -1066,6 +1083,12 @@ def plan(snapshot, occupied=None, repos=None, released=None):
         incumbent_ids = {id(incumbent) for incumbent in eligible_bids.values()}
         base = [other for other in working if id(other) not in incumbent_ids]
         denied = blockers(row, base)
+        for other in working:
+            if id(other) not in incumbent_ids:
+                continue
+            hits = conflict(row, other)
+            if hits:
+                denied.append(f"{other['key']} ({other['owner']}; {other['evidence']})：" + "、".join(hits))
         if denied:
             decision.update(status="blocked", reasons=denied)
         else:
