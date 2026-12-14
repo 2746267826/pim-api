@@ -226,10 +226,21 @@ public sealed class MobileLocationAggregationServiceTests
         Assert.Contains("jump-point", segment.QualityFlags);
         Assert.True(segment.DistanceMeters < 120, $"distance must exclude jump pairs, was {segment.DistanceMeters}");
 
-        var jumpPoint = segment.Path.Single(point => point.Id == "33333333-3333-3333-3333-333333333333");
-        Assert.Contains("jump-point", jumpPoint.QualityFlags);
-        var normalPoints = segment.Path.Where(point => point.Id != "33333333-3333-3333-3333-333333333333");
-        Assert.All(normalPoints, point => Assert.DoesNotContain("jump-point", point.QualityFlags));
+        // 新口径：跳点/疑似漂移退出主 Path（服务端排除），segment 保留 jump-point 标记；
+        // 原始详情仍经 segment points 按时间窗取证，坐标/时间/精度完整保留。
+        Assert.DoesNotContain(segment.Path, point => point.Id == "33333333-3333-3333-3333-333333333333");
+        Assert.Equal(4, segment.PointCount);
+        Assert.Equal(4, segment.Path.Count);
+        Assert.All(segment.Path, point => Assert.DoesNotContain("jump-point", point.QualityFlags));
+
+        var page = await service.GetSegmentPointsAsync(segment.Id, new MobileLocationQueryRequest(
+            RangeStartUtc: DateTimeOffset.Parse("2026-07-07T00:00:00Z"),
+            RangeEndUtc: DateTimeOffset.Parse("2026-07-08T00:00:00Z")), CancellationToken.None);
+        var jumpDetail = Assert.Single(page.Items, item => item.Id == Guid.Parse("33333333-3333-3333-3333-333333333333"));
+        Assert.Equal("suspected-drift", jumpDetail.Quality);
+        Assert.Equal(31.240000, Convert.ToDouble(jumpDetail.Latitude), 6);
+        Assert.Equal(121.490000, Convert.ToDouble(jumpDetail.Longitude), 6);
+        Assert.Equal(12d, Convert.ToDouble(jumpDetail.HorizontalAccuracyMeters));
     }
 
     [Fact]
