@@ -17,6 +17,7 @@ Home 从已批准总表及原岗材料生成一次带时区的快照；`candidat
 | `module / reads` | 主模块取本仓模块名；不同原工单同主模块排队。另列所有只读契约（含使用的 shared），值为固定主干提交的完整 SHA；明确无依赖写 `{}`。同版只读不占独写位。待合入前提可用命名引用，状态为 pending；找不到合入事实是缺声明，不是已验证阻塞。 |
 | `writes / resources` | 完整的仓内文件或目录，目录包括全部子项；不用 glob、绝对路径、符号链接或路径别名。跨仓逻辑写位另用相同的 `resources` 名称；迁移、工作流、典型生成文件及已知工位另行自动归并。先声明，后扩写。 |
 | `pr_slot / pr_group` | 正式 PR 占位取 true，独立分支准备可取 false。同工单每仓一条；一个批单共用 PR 位时再填相同的 pr_group。开 PR 前用 expand 改为 true，不改变原工单或合并人。 |
+| `pending_expand_writes` | 仅 occupied 行可填的具名待扩写登记，每项恰含 `path/pr/head/key/dispatch/source/stopped`：`pr` 须在行内 `prs`、完整 `head` 须与该 PR 当前 head 一致、`key/dispatch` 须与原工位/原 dispatch 一致、`source` 注明声明来源（如扩写声明文件及 SHA-256）、`stopped` 须为 `true`（路径停写至 expand 成功）。登记路径不得与生效 `writes` 或彼此父子重叠。用途：活动 PR 已实际触及但尚未经 expand 授权的路径——publish 原样保留映射与原三写位、仅登记这些路径，在线核验按 `writes + pending` 接受 PR 实际文件并反向要求登记路径确在清单内，未登记额外路径仍拒绝；queue/reserve 的保护集合（write_conflicts/surfaces）自登记起覆盖这些路径，别人候选精确/父子命中即被挡。publish 不得撤销登记、不得借登记改动生效写位/域/资源/契约/读取/PR 位；`reserve` 的车道转换也不得提前转化。仅原岗 `expand` 在已发布候选覆盖全部待扩路径时，于同一写事务把它们转为生效写位并清除登记；候选未覆盖、版本过期或非原岗时拒绝且登记与 claim 原样可重试，重复 expand 幂等。`queue` 输出 `pending_expand[]`、`status` 的 claim 读回列出 `pending_expand_writes` 路径。旧快照/旧 claim 无此字段时按无待扩路径沿原入口工作。 |
 | `changes` | 仅契约变更填：逐模块 `{"by":"授权人","id":"授权号","scope":"授权范围原文","evidence":"事前回执"}`；快照 `authorizations[module][id]` 须独立列 number、order、by、scope、evidence。在线 publish 会按每个普通开放 PR 的完整文件清单归纳 `contract/modules/<module>.json`、`contract/shared.json`、`contract/fallback.json` 的实际差量；实际集合必须与 `changes` 完全相同，每个权威文件须逐文件在 `writes` 中且授权通过，否则拒绝发布。跨仓消费者即使固定旧 pin，也会因写入者的 `changes` 与读取模块相交而被互斥。不跨越业务 PR 等契约手动合入的边界。共享定义由 API/Web 单写。 |
 | `evidence` | 本机可复查的声明、裁决或回执位置；不是启动许可本身。 |
 
@@ -69,7 +70,7 @@ Home 从已批准总表及原岗材料生成一次带时区的快照；`candidat
 ## 故障与接续
 
 - `launch` 返回码 0 且 confirmed：已经确认投递。返回 3：查看 state。pending（丢回复、超时、崩溃等）继续占位。查 `status` 和原 Run 的 worker/Task，找 brief 带同一票据的 dispatch，原负责人用 `admit.py recover TICKET --dispatch ID` 只读核对后确认。异仓、异单或旧回执不能认领。没有可核验回执就保留票据、向宿主/负责人核实；**禁止猜测未启动后重发**。not-sent 只表示程序在调用前拒绝，或宿主明确报告未产生效果；纠正输入后才可用新请求号。
-- scope 变动：Home 更新候选声明并 publish；原岗先 `admit.py expand KEY --revision N`。该命令在一个共享写事务中重查新增/旧写位、PR 位、版本和容量，只增不减。被挡不能写。已启动的外部工位只做只读对账，未经原岗确认不发送任何指令。
+- scope 变动：Home 更新候选声明并 publish；原岗先 `admit.py expand KEY --revision N`。该命令在一个共享写事务中重查新增/旧写位、PR 位、版本和容量，只增不减。被挡不能写。已启动的外部工位只做只读对账，未经原岗确认不发送任何指令。行内有 `pending_expand_writes` 时候选须覆盖全部登记路径，成功后登记原子转为生效写位；未覆盖则拒绝且登记不变（Home 重发候选后可重试），此期间该工位不得 launch 提前使用待扩路径。
 - release：Home 核对新的完整快照（含结束后的时间及当前所有 open PR）并 publish；原岗运行 `admit.py release KEY --revision N`。漏列不会自动释放旧位；已知 PR 逐个从 GitHub 回读，仍 OPEN 且未 SUSPENDED 则拒绝；仍运行、未决或无明确结束证据的工位保留。挂起需实际标记，恢复时重新排队。不会关 PR、改标签、删分支或自动合并。
 - queue/status/observe 不写库。publish 只增/核对在飞声明；reserve 不创建 worker。未校准双时钟、身份不匹配、快照超过有效期、网络/源证据不完整时停止在线派单，replay 仍可用。角色身份映射是同用户操作约定，不是对拥有 shell 权限者的安全隔离。
 

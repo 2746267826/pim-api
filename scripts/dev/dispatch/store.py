@@ -9,7 +9,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from policy import CONTRACT_MAX_NUMBERS, DOMAINS, REPAIR_CAPACITY, ROLES, STATION_MAX, STATIONS, blockers, capacity_holders, change_errors, contract_numbers, currently_stopped, declaration, enlarge, facts, identity, is_repair_row, receipt_ok, row_receipts, station_of, station_seats
+from policy import CONTRACT_MAX_NUMBERS, DOMAINS, HEX, REPAIR_CAPACITY, ROLES, STATION_MAX, STATIONS, blockers, capacity_holders, change_errors, contract_numbers, currently_stopped, declaration, enlarge, facts, identity, is_repair_row, overlaps, pending_entries, pending_paths, receipt_ok, row_receipts, station_of, station_seats
 from policy import instant, named, nonempty, plan, require, stopped_writing, strings, validate_snapshot
 
 
@@ -204,6 +204,30 @@ def publish(conn, snapshot, expected, successors=None):
             merged["launch"] = prior["launch"]
         merged["prs"] = sorted(set(prior.get("prs", [])) | set(row["prs"]))
         merged["dispatch"] = new_dispatch if successor else prior_dispatch or new_dispatch
+        # Named pending registrations ride along without changing the
+        # effective writes/domains/resources/changes/reads equality above:
+        # publish may add or carry them, never drop or silently rebind
+        # one, and never let them become writes (that is expand's job).
+        # A verified successor rebinds the carried dispatch to the
+        # effective dispatch; every other binding field must still match
+        # the original key and a PR this row actually holds.
+        held_pending = pending_entries(prior) if key in held else []
+        merged_pending = pending_entries(merged)
+        require({(str(entry.get("path", "")).casefold(), entry.get("pr")) for entry in held_pending}
+                <= {(str(entry.get("path", "")).casefold(), entry.get("pr")) for entry in merged_pending},
+                f"{key} pending_expand_writes 不得在 publish 中被撤销；只能经 expand 转为生效写位")
+        if merged_pending:
+            normalized = []
+            for entry in merged_pending:
+                require(entry.get("key") == key and entry.get("pr") in merged["prs"]
+                        and isinstance(entry.get("head"), str) and HEX.fullmatch(entry["head"])
+                        and entry.get("stopped") is True,
+                        f"{key} pending_expand_writes 绑定与原 claim/PR/head 不一致：{entry.get('path')}")
+                normalized.append({**entry, "dispatch": merged.get("dispatch")})
+            merged["pending_expand_writes"] = sorted(
+                normalized, key=lambda entry: (entry["path"], entry["pr"]))
+        else:
+            merged.pop("pending_expand_writes", None)
         save(conn, merged, state)
         held[key] = merged, state
     conn.execute("UPDATE system SET revision=?, snapshot=?", (revision + 1, encode(snapshot)))
@@ -299,6 +323,13 @@ def reserve(conn, expected, request):
         prior, prior_state = held[key]
         proposed = candidate(snapshot, key)
         merged = enlarge(prior, proposed)
+        if pending_entries(prior):
+            # A reserve-applied lane conversion must not convert pending
+            # paths ahead of the original station's expand: keep the
+            # prior effective writes and the named pending set intact.
+            merged["writes"] = list(prior["writes"])
+            merged["pending_expand_writes"] = sorted(
+                pending_entries(prior), key=lambda entry: (entry["path"], entry.get("pr") or ""))
         route = proposed.get("launch") or {}
         dispatch, worktree, prs = repair_binding(proposed) if is_repair_row(proposed) else (
             prior.get("dispatch"), prior.get("worktree"), sorted(set(prior.get("prs", [])) | set(route.get("prs") or [])))
@@ -436,7 +467,19 @@ def expanded(row, proposed, snapshot, others):
 def expand(conn, key, expected):
     _, role, snapshot, row, state, others = incumbent(conn, key, expected)
     require(state != "pending", "启动未核实，不得扩写")
-    merged = expanded(row, candidate(snapshot, key), snapshot, others)
+    proposed = candidate(snapshot, key)
+    pending = pending_entries(row)
+    if pending:
+        uncovered = [entry["path"] for entry in pending
+                     if not any(overlaps(write.casefold(), entry["path"].casefold())
+                                for write in proposed["writes"])]
+        require(not uncovered,
+                f"待扩写声明与候选不一致：候选 writes 未覆盖待扩路径 {uncovered}；"
+                "请由 Home 发布覆盖全部待扩路径的候选声明后重试（pending 登记保持不变）")
+    merged = expanded(row, proposed, snapshot, others)
+    if pending:
+        require(not pending_paths(merged),
+                "expand 未将待扩路径全部转为生效写位；保持 pending 登记并重试")
     decision = next(item for item in queue(conn)["decisions"] if item["key"] == key)
     require(decision["status"] in ("reuse", "repair-selected"), "；".join(decision["reasons"]))
     # A repair enlargement must also respect the team-wide lane in the same
@@ -448,7 +491,9 @@ def expand(conn, key, expected):
                 "返修线已满（全队共用 3 条）；须等空位（当前在途 " + str(len(repairs)) + " 条）")
     save(conn, merged, state)
     log(conn, role, "expand", merged)
-    return {"key": key, "writes": merged["writes"], "domains": merged["domains"], "pr_slot": merged["pr_slot"]}
+    return {"key": key, "writes": merged["writes"], "domains": merged["domains"], "pr_slot": merged["pr_slot"],
+            "pending_expand_writes": pending_paths(merged),
+            "converted": [entry["path"] for entry in pending]}
 
 
 def begin_launch(conn, key, expected, request):
@@ -459,6 +504,8 @@ def begin_launch(conn, key, expected, request):
         return None, {**cached, **attempt(conn, cached["ticket"])}
     _, _, snapshot, row, state, others = incumbent(conn, key, expected)
     require(state != "pending", "已有未确认启动；核对原票据，不得再次发送")
+    require(not pending_entries(row),
+            "待扩写路径尚未经原岗 expand 转为生效写位，不得提前启动或使用这些路径；先由原负责人执行 expand")
     proposed = candidate(snapshot, key)
     merged = expanded(row, proposed, snapshot, others)
     decision = next(item for item in queue(conn)["decisions"] if item["key"] == key)
