@@ -147,3 +147,5 @@ def verify(module, pin, source_repo, upstream, client, is_merged):
     operations = load(client(f"scripts/contract/operations/{module}.json"))
     require(document == project(load(source), load(shared), operations),
             f"客户端 {module} 快照不是固定 API 源的操作投影")
+    return shared_pin if any(isinstance(pointer, str) and pointer.startswith("../shared.json")
+                             for _, pointer in refs(document)) else None

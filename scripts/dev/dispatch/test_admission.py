@@ -24,6 +24,7 @@ import store
 
 
 PIN = "a" * 40
+SHARED_PIN = "b" * 40
 
 
 def row(number, module, writes, domain="web", **overrides):
@@ -480,6 +481,8 @@ class PolicyTests(unittest.TestCase):
 
 
 class ClientSnapshotTests(unittest.TestCase):
+    missing_record = object()
+
     def setUp(self):
         self.path = "contract/modules/files.json"
         shared_ref = {"$ref": "../shared.json#/components/schemas/Page"}
@@ -506,23 +509,198 @@ class ClientSnapshotTests(unittest.TestCase):
                        "contract/shared.json": self.upstream["contract/shared.json"],
                        "contract/locks/files.json": client_snapshot.encode(self.lock),
                        "scripts/contract/operations/files.json": client_snapshot.encode(self.operations)}
-        self.shared_lock = {"schemaVersion": 1, "commit": PIN,
+        self.shared_lock = {"schemaVersion": 1, "commit": SHARED_PIN,
                             "snapshotSha256": hashlib.sha256(self.upstream["contract/shared.json"]).hexdigest(),
-                            "source": {"commit": PIN, "bytes": len(self.upstream["contract/shared.json"]),
+                            "source": {"commit": SHARED_PIN, "bytes": len(self.upstream["contract/shared.json"]),
                                        "sha256": hashlib.sha256(self.upstream["contract/shared.json"]).hexdigest(),
                                        "sourcePath": "contract/shared.json",
-                                       "sourceUrl": f"https://raw.githubusercontent.com/example/pim-api/{PIN}/contract/shared.json"}}
+                                       "sourceUrl": f"https://raw.githubusercontent.com/example/pim-api/{SHARED_PIN}/contract/shared.json"}}
         self.client["contract/locks/shared.json"] = client_snapshot.encode(self.shared_lock)
 
     def verify(self):
         client_snapshot.verify("files", PIN, "example/pim-api",
                                lambda path, source_pin=PIN: self.upstream[path],
-                               self.client.__getitem__, lambda source_pin: source_pin == PIN)
+                               self.client.__getitem__, lambda source_pin: source_pin in (PIN, SHARED_PIN))
+
+    def online_l07(self, reads=None, shared_record=None, shared_record_key=SHARED_PIN,
+                   shared_lock_pin=None):
+        entry = row("L07", "files", [self.path], "android",
+                    reads=reads or {"files": PIN, "shared": SHARED_PIN}, pr_slot=True)
+        data = snapshot([], [occupied(entry, ["pim-android#167"])])
+        data["contracts"]["files"] = {PIN: {"state": "merged", "evidence": "module source merged"}}
+        if shared_record is not self.missing_record:
+            if shared_record is None:
+                shared_record = {"state": "merged", "evidence": "shared source merged"}
+            data["contracts"]["shared"] = {shared_record_key: shared_record}
+        if shared_lock_pin is not None:
+            lock = copy.deepcopy(self.shared_lock)
+            lock["commit"] = shared_lock_pin
+            lock["source"]["commit"] = shared_lock_pin
+            lock["source"]["sourceUrl"] = (
+                f"https://raw.githubusercontent.com/example/pim-api/{shared_lock_pin}/contract/shared.json")
+            self.client["contract/locks/shared.json"] = client_snapshot.encode(lock)
+        details = {"headRefOid": "d" * 40, "files": [{"path": self.path}]}
+        config = {"repos": {"pim-api": {"github": "example/pim-api"},
+                             "pim-android": {"github": "example/pim-android"}}}
+        api_master = "c" * 40
+
+        def gh(argv):
+            route = argv[2]
+            if route == "repos/example/pim-api/git/ref/heads/master":
+                return {"object": {"sha": api_master}}
+            prefix = "repos/example/pim-android/contents/"
+            self.assertTrue(route.startswith(prefix))
+            path, query = route[len(prefix):].split("?")
+            self.assertEqual(query, "ref=" + details["headRefOid"])
+            content = self.client[path]
+            return {"type": "file", "encoding": "base64", "path": path, "size": len(content),
+                    "content": base64.b64encode(content).decode()}
+
+        def git(argv, **kwargs):
+            if argv[:5] == ["git", "-C", "/source", "merge-base", "--is-ancestor"]:
+                self.assertEqual(argv[6], api_master)
+                self.assertIn(argv[5], (PIN, SHARED_PIN))
+                return SimpleNamespace(returncode=0)
+            self.assertEqual(argv[:4], ["git", "-C", "/source", "show"])
+            source_pin, path = argv[4].split(":")
+            self.assertIn(source_pin, (PIN, SHARED_PIN))
+            return SimpleNamespace(stdout=self.upstream[path])
+
+        with patch.object(admit, "invoke", side_effect=gh), patch.object(admit.subprocess, "run", side_effect=git):
+            admit.verify_contract_delta(entry, "pim-android#167", details, data, config, "/source")
+        return entry, data
+
+    def verified_inputs(self, data):
+        head = "d" * 40
+        api_master = "c" * 40
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+                os.environ, HOME=directory, USERPROFILE=directory, ORCA_AGENT_SESSION_ID="home"):
+            orders = Path(directory) / "orders.csv"
+            orders.write_text("编号,所属模块,负责人,材料包位置,状态\n"
+                              "L07,files,Android 负责人,索引；WO-L07,WORKING\n", encoding="utf-8")
+            config = {"scope": "pim", "orca": sys.executable, "max_age_seconds": 300,
+                      "approved_csv": str(orders),
+                      "roles": {role: [role] for role in policy.ROLES},
+                      "repos": {repo: {"id": repo, "github": "example/" + repo}
+                                for repo in policy.DOMAINS.values()}}
+            store.init(config)
+
+            def gh(argv):
+                if argv[:3] == ["gh", "pr", "view"]:
+                    return {"state": "OPEN", "headRefOid": head, "headRefName": "fixture",
+                            "changedFiles": 1, "labels": [], "isCrossRepository": False}
+                route = argv[2]
+                if route == "repos/example/pim-api/git/ref/heads/master":
+                    return {"object": {"sha": api_master}}
+                if "/pulls/167/files?" in route:
+                    return [{"path": self.path}]
+                prefix = "repos/example/pim-android/contents/"
+                self.assertTrue(route.startswith(prefix))
+                path, query = route[len(prefix):].split("?")
+                self.assertEqual(query, "ref=" + head)
+                content = self.client[path]
+                return {"type": "file", "encoding": "base64", "path": path, "size": len(content),
+                        "content": base64.b64encode(content).decode()}
+
+            def git(argv, **kwargs):
+                if argv[3] == "show":
+                    source_pin, path = argv[4].split(":")
+                    self.assertIn(source_pin, (PIN, SHARED_PIN))
+                    return SimpleNamespace(stdout=self.upstream[path])
+                if argv[3] == "merge-base":
+                    self.assertEqual(argv[6], api_master)
+                return SimpleNamespace(returncode=0)
+
+            open_prs = {"pim-android#167": {"head": head, "url": "fixture", "suspended": False}}
+            with patch.object(admit, "verify_target", return_value={"pim-api": {"path": "/source"}}), \
+                    patch.object(admit, "observe", return_value={"open_prs": open_prs,
+                                                                  "sessions": [], "workers": {}}), \
+                    patch.object(admit, "invoke", side_effect=gh), \
+                    patch.object(admit.subprocess, "run", side_effect=git):
+                return admit.verified_inputs(config, data)
 
     def test_projected_module_uses_fewer_operations_without_changing_the_source(self):
         self.assertNotEqual(self.client[self.path], self.upstream[self.path])
         self.verify()
         self.assertIn("post", client_snapshot.load(self.upstream[self.path])["paths"]["/api/v1/files/items"])
+
+    def test_online_projection_requires_shared_read_declaration(self):
+        with self.assertRaisesRegex(ValueError, "reads.shared|shared.*读取"):
+            self.online_l07(reads={"files": PIN})
+
+    def test_online_projection_binds_declared_shared_pin_to_lock(self):
+        with self.assertRaisesRegex(ValueError, "reads.shared|shared.*pin"):
+            self.online_l07(reads={"files": PIN, "shared": "e" * 40})
+
+    def test_online_projection_requires_exact_merged_shared_snapshot_record(self):
+        cases = (
+            (self.missing_record, SHARED_PIN, "contracts.shared"),
+            ({"state": "merged", "evidence": "wrong pin record"}, "e" * 40, "contracts.shared"),
+            ({"state": "pending", "evidence": "not merged"}, SHARED_PIN, "merged"),
+        )
+        for record, pin, expected in cases:
+            with self.subTest(record=record), self.assertRaisesRegex(ValueError, expected):
+                self.online_l07(shared_record=record, shared_record_key=pin)
+
+    def test_online_projection_requires_shared_lock_pin_record_to_match(self):
+        with self.assertRaisesRegex(ValueError, "reads.shared|contracts.shared|shared@"):
+            self.online_l07(shared_lock_pin=PIN)
+
+    def test_valid_distinct_module_and_shared_pins_reach_queue_conflicts(self):
+        entry, data = self.online_l07()
+        self.assertEqual(entry["reads"], {"files": PIN, "shared": SHARED_PIN})
+        self.assertEqual(self.verified_inputs(data)["master"], "c" * 40)
+
+        def queue(candidates=(), occupied_rows=(), authorizations=None):
+            with tempfile.TemporaryDirectory() as directory, patch.dict(
+                    os.environ, HOME=directory, USERPROFILE=directory, ORCA_AGENT_SESSION_ID="home"):
+                config = {"scope": "pim", "orca": sys.executable, "max_age_seconds": 300,
+                          "approved_csv": str(Path(directory) / "orders.csv"),
+                          "roles": {role: [role] for role in policy.ROLES},
+                          "repos": {repo: {"id": repo, "github": "example/" + repo}
+                                    for repo in policy.DOMAINS.values()}}
+                store.init(config)
+                queue_data = snapshot(candidates, occupied_rows)
+                queue_data["contracts"]["files"] = {PIN: {"state": "merged", "evidence": "module source"}}
+                queue_data["contracts"]["shared"] = {
+                    SHARED_PIN: {"state": "merged", "evidence": "shared source"}}
+                if authorizations:
+                    queue_data["authorizations"] = authorizations
+                with store.transaction(True) as conn:
+                    store.publish(conn, queue_data, 0)
+                with store.transaction() as conn:
+                    return store.queue(conn)
+
+        candidate = {key: value for key, value in entry.items() if key not in ("prs", "dispatch", "worktree")}
+        alone = queue([candidate])
+        self.assertEqual(alone["selected"], [candidate["key"]])
+        free = row("X02", "pc", ["client/independent"], "windows", reads={"shared": SHARED_PIN})
+        together = queue([candidate, free])
+        self.assertEqual(set(together["selected"]), {candidate["key"], free["key"]})
+
+        intent = {"by": "owner", "id": "shared-change", "scope": "schema", "evidence": "fixture authority"}
+        writer = row("W01", "calendar", ["contract/shared.json"], "contract",
+                     reads={"shared": SHARED_PIN}, changes={"shared": intent})
+        auth = {"shared": {"shared-change": {"number": "W01", "order": writer["order"],
+                                               "by": "owner", "scope": "schema",
+                                               "evidence": "fixture authority"}}}
+        reader_occupied = occupied(entry, ["pim-android#167"])
+        blocked_writer = queue([writer], [reader_occupied], auth)
+        writer_decision = next(item for item in blocked_writer["decisions"] if item["key"] == writer["key"])
+        self.assertIn("契约写入 shared", str(writer_decision["reasons"]))
+        self.assertNotIn(writer["key"], blocked_writer["selected"])
+
+        writer_occupied = occupied(writer, ["pim-api#1"])
+        blocked_reader = queue([candidate], [writer_occupied], auth)
+        reader_decision = next(item for item in blocked_reader["decisions"] if item["key"] == candidate["key"])
+        self.assertIn("契约写入 shared", str(reader_decision["reasons"]))
+        self.assertNotIn(candidate["key"], blocked_reader["selected"])
+
+    def test_verified_inputs_publish_path_rejects_missing_shared_declaration(self):
+        _, data = self.online_l07()
+        data["occupied"][0]["reads"].pop("shared")
+        with self.assertRaisesRegex(ValueError, "reads.shared"):
+            self.verified_inputs(data)
 
     def test_client_cannot_change_a_response_even_with_a_matching_snapshot_digest(self):
         changed = copy.deepcopy(self.document)
@@ -562,9 +740,11 @@ class ClientSnapshotTests(unittest.TestCase):
             self.verify()
 
     def test_online_native_snapshot_preserves_writes_and_needs_no_authority_change(self):
-        entry = row("L07", "files", [self.path], "android", reads={"files": PIN}, pr_slot=True)
+        entry = row("L07", "files", [self.path], "android",
+                    reads={"files": PIN, "shared": SHARED_PIN}, pr_slot=True)
         data = snapshot([], [occupied(entry, ["pim-android#167"])])
         data["contracts"]["files"] = {PIN: {"state": "merged", "evidence": "merged source"}}
+        data["contracts"]["shared"] = {SHARED_PIN: {"state": "merged", "evidence": "shared source"}}
         details = {"headRefOid": "b" * 40, "files": [{"path": self.path}]}
         config = {"repos": {"pim-api": {"github": "example/pim-api"},
                             "pim-android": {"github": "example/pim-android"}}}
@@ -583,11 +763,12 @@ class ClientSnapshotTests(unittest.TestCase):
 
         def git(argv, **kwargs):
             if argv[:5] == ["git", "-C", "/source", "merge-base", "--is-ancestor"]:
-                self.assertEqual(argv[5:], [PIN, PIN])
+                self.assertIn(argv[5], (PIN, SHARED_PIN))
+                self.assertEqual(argv[6], PIN)
                 return SimpleNamespace(returncode=0)
             self.assertEqual(argv[:4], ["git", "-C", "/source", "show"])
             pin, path = argv[4].split(":")
-            self.assertEqual(pin, PIN)
+            self.assertIn(pin, (PIN, SHARED_PIN))
             return SimpleNamespace(stdout=self.upstream[path])
 
         original = copy.deepcopy(entry)
@@ -621,11 +802,14 @@ class ClientSnapshotTests(unittest.TestCase):
             self.verify()
 
     def test_shared_lock_needs_merged_source_and_matching_provenance(self):
-        self.shared_lock["commit"] = "b" * 40
+        self.shared_lock["commit"] = "c" * 40
         self.client["contract/locks/shared.json"] = client_snapshot.encode(self.shared_lock)
         with self.assertRaisesRegex(ValueError, "共享源不是已合入"):
             self.verify()
-        self.shared_lock["commit"] = PIN
+        self.shared_lock["commit"] = SHARED_PIN
+        self.shared_lock["source"]["commit"] = SHARED_PIN
+        self.shared_lock["source"]["sourceUrl"] = (
+            f"https://raw.githubusercontent.com/example/pim-api/{SHARED_PIN}/contract/shared.json")
         self.shared_lock["source"]["sha256"] = "b" * 64
         self.client["contract/locks/shared.json"] = client_snapshot.encode(self.shared_lock)
         with self.assertRaisesRegex(ValueError, "shared lock 来源"):

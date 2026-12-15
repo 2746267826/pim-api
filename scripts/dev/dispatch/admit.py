@@ -230,7 +230,15 @@ def verify_contract_delta(row, ref, details, snapshot, config=None, api_root=Non
                 require(len(content) == response.get("size"), f"{ref} 客户端快照不完整：{path}")
                 return content
 
-            client_snapshot.verify(module, pin, config["repos"]["pim-api"]["github"], upstream, client, is_merged)
+            shared_pin = client_snapshot.verify(module, pin, config["repos"]["pim-api"]["github"],
+                                                upstream, client, is_merged)
+            if shared_pin is not None:
+                declared_shared = row.get("reads", {}).get("shared")
+                require(declared_shared == shared_pin,
+                        f"{ref} 客户端 {module} 实际读取 shared@{shared_pin}，但 reads.shared={declared_shared!r}")
+                shared_record = snapshot.get("contracts", {}).get("shared", {}).get(shared_pin)
+                require(isinstance(shared_record, dict) and shared_record.get("state") == "merged",
+                        f"{ref} 客户端 shared@{shared_pin} 缺 snapshot.contracts.shared 的 merged 记录")
             actual.remove(module)
     declared = set(row.get("changes", {}))
     require(actual == declared,
