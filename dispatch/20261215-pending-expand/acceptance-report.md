@@ -2,7 +2,7 @@
 
 - 基线：`origin/master` `9488d451c7a90fad204b045e180a3711fa1127ca`（开工时与任务书最近核实的 master 一致）
 - 分支：`codex-linux/dispatch-pending-expand`（非 master）；工位 worktree `pim-dispatch-pending-expand-20261215`
-- PR：2746267826/pim-api（编号见 PR 内五行回执评论与本报告回填行）；完整 head 以 PR 当前头部为准，本报告所在提交即送审头之一，换头后须以新五行重新送审
+- PR：2746267826/pim-api#706 https://github.com/2746267826/pim-api/pull/706 ；完整 head 以 PR 当前头部为准（首推头 c4d14f69529d7cf3423866e69e5f01c28c62ce65），换头后须以新五行重新送审
 - 死锁原件：`20261215-r164-k03-entry-blocker-receipt.json` SHA-256 `40957c5172f508886ea109b3c49131a05f85c46310bc6fef375e79522d1fb127`（开工核对一致）
 - Windows 声明原件：`133-K03-windows-v2-expand-declaration-r164.json` SHA-256 `ca60118f44d33f7d2132fb01a4941c792570556df8d3ae73679ab98e1d8fa062`（与任务书一致）；PR 2746267826/pim-windows#101 五路径、head `61ab37dabb52efb604005e3f3522f2aa735c199b`、原 dispatch `ctx_9658a221a154`、原三写位以该原件与死锁回执为准
 - 写入边界：`scripts/dev/dispatch/{policy,store,admit,test_admission,README}` + 本报告目录；未触真实台账 SQLite、未操作真实 PR/dispatch、未写生产数据
@@ -56,7 +56,7 @@
 
 ### 验收 3：follow-up PR 与送审证据 — 进行中（以 PR/五行回执为准）
 
-- 本 PR 自 `9488d451` 起，差量限于派工工具五个文件 + 本报告；同头 Actions 以 PR checks 为准（`build-api` 内 `DispatchAdmissionTests` 执行同一 Python 套件）。
+- 本 PR #706 自 `9488d451` 起，差量限于派工工具五个文件 + 本报告；同头 Actions 以 PR checks 为准（`build-api` 内 `DispatchAdmissionTests` 执行同一 Python 套件），run 链接见五行回执评论。
 - 独立复审沿事项 53 由独立复审官签发绑定当前完整 head 的裁决；worker 不自审。五行回执在 PR 评论与本目录 `five-line-receipt.txt`（终局版随 CI 链接回填）。
 - 合并资格：最新同头 PASS + 全部必需检查（CI Gate 等）齐备后由 Home 按原授权链办理；换头须重新送审。
 - 实台账后续（publish→原岗 expand→release→补位）在实合版本核验后由 Home 与三岗绑定会话接续，不在本 PR 内执行。
