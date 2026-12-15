@@ -654,7 +654,12 @@ public sealed class Q04PublicHttpsProbeAcceptanceTests
                             {
                                 ServerCertificate = _serverCertificate,
                                 ClientCertificateRequired = false,
-                                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                                // TLS 1.2 only: in TLS 1.3 the server handshake can
+                                // appear to succeed before the client rejects the
+                                // certificate, which would make handshake-failure
+                                // counting nondeterministic. The probe requires
+                                // TLS 1.2+ (--tlsv1.2), so 1.2 exercises the path.
+                                EnabledSslProtocols = SslProtocols.Tls12,
                             },
                             handshakeTimeout.Token);
                     }
@@ -769,7 +774,11 @@ public sealed class Q04PublicHttpsProbeAcceptanceTests
             request.CertificateExtensions.Add(
                 new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
             _caCertificate = request.CreateSelfSigned(
-                DateTimeOffset.UtcNow.AddDays(-2),
+                // Backdated 30 days so an expired leaf (notBefore 3 days ago,
+                // notAfter yesterday) is still inside the issuer's validity
+                // window — CertificateRequest.Create rejects a leaf whose
+                // notBefore precedes the issuer's NotBefore.
+                DateTimeOffset.UtcNow.AddDays(-30),
                 DateTimeOffset.UtcNow.AddDays(2));
         }
 
