@@ -568,6 +568,125 @@ class TransactionTests(unittest.TestCase):
             gh.return_value = {"number": 1, "state": "MERGED", "labels": []}
             self.assertEqual(admit.release(args)["released"], entry["key"])
 
+    def _settled_release_claim(self, number, dispatch, worktree, prs=()):
+        entry = row(number, "calendar", [f"settled/{number.lower()}"], "api",
+                    launch={"kind": "new", "agent": "codex", "name": "settled", "brief": "fixture only"})
+        held = occupied(entry, list(prs), dispatch)
+        held["worktree"] = worktree
+        held["pr_slot"] = True
+        self.publish(snapshot([entry]))
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        with store.transaction(True) as conn:
+            store.reserve(conn, 1, f"reserve-{number}")
+        proof = {"dispatch": {"id": dispatch, "taskId": "task_" + number.lower(), "dispatchedAt": "now",
+                              "status": "completed", "completedAt": "2020-01-01T00:00:00Z"},
+                 "projection": {"workspace": {"id": worktree}, "evidence": {"durable": True},
+                                "stage": {"detail": "settled"}}}
+        with patch.object(admit, "orca", side_effect=TimeoutError), \
+                patch.object(admit, "verify_target", return_value={}):
+            pending = admit.execute_launch(Namespace(key=entry["key"], request=f"launch-{number}", revision=1))
+        self.assertEqual(pending["state"], "pending")
+        brief = {"ok": True, "result": {"dispatchId": dispatch, "taskId": "task_" + number.lower(),
+                                        "preamble": f"[pim-admission:{pending['ticket']}]"}}
+        proof["dispatch"]["status"] = "failed"
+        proof["dispatch"]["completedAt"] = "2020-01-02T00:00:00Z"
+        with patch.object(admit, "show", return_value=proof), patch.object(admit, "orca", return_value=brief):
+            self.assertEqual(admit.recover(Namespace(ticket=pending["ticket"], dispatch=dispatch))["state"], "confirmed")
+        entry["pr_slot"] = True
+        self.publish(snapshot([entry]), 1)
+        with store.transaction(True) as conn:
+            store.expand(conn, entry["key"], 2)
+        self.publish(snapshot([], [held]), 2)
+        self.publish(snapshot([]), 3)
+        return entry, held
+
+    def _failed_settled_proof(self, dispatch, number, worktree):
+        return {"dispatch": {"id": dispatch, "taskId": "task_" + number.lower(), "status": "failed",
+                             "completedAt": "2020-01-02T00:00:00Z"},
+                "projection": {"workspace": {"id": worktree}, "outcome": "failed",
+                               "stage": {"detail": "settled"}, "liveness": {"verdict": "exited"},
+                               "resource": {"state": "released", "releaseState": "released",
+                                            "terminalState": "released"}}}
+
+    def test_release_accepts_settled_failed_dispatch_without_live_worktree(self):
+        worktree = "pim-api::/fixture-l06"
+        entry, held = self._settled_release_claim("L06", "ctx_l06failed", worktree)
+        failed = self._failed_settled_proof("ctx_l06failed", "L06", worktree)
+
+        def hidden_agents(config, selected=None):
+            raise ValueError("worktree selector_not_found")
+
+        with patch.object(admit, "show", return_value=copy.deepcopy(failed)), \
+                patch.object(admit, "agents", side_effect=hidden_agents), \
+                patch.object(admit, "_worktree_absent", return_value=True), \
+                patch.object(admit, "invoke") as gh:
+            gh.side_effect = AssertionError("no PR listed; GitHub must not be consulted")
+            released = admit.release(Namespace(key=entry["key"], revision=4))
+        self.assertEqual(released["released"], entry["key"])
+        self.assertEqual(released["proof"]["dispatch_status"], "failed")
+        self.assertEqual(released["proof"]["dispatch_outcome"], "failed")
+        self.assertEqual(released["proof"]["dispatch_stage"], "settled")
+        self.assertEqual(released["proof"]["worktree_state"], "absent")
+        self.assertEqual(released["binding"]["dispatch"], "ctx_l06failed")
+        self.assertEqual(released["binding"]["prs"], [])
+        with store.transaction() as conn:
+            self.assertNotIn(entry["key"], store.claims(conn))
+            self.assertEqual(store.releases(conn)[entry["key"]]["dispatch"], "ctx_l06failed")
+
+    def test_release_rejects_ambiguous_settled_failed_states(self):
+        worktree = "pim-api::/fixture-l06x"
+        entry, held = self._settled_release_claim("L07", "ctx_l07failed", worktree)
+        base = self._failed_settled_proof("ctx_l07failed", "L07", worktree)
+        live_agents = [{"session": "ses_live", "worktree": worktree, "state": "running"}]
+        cases = []
+        case = copy.deepcopy(base)
+        case["dispatch"]["status"] = "dispatched"
+        cases.append((case, live_agents))
+        case = copy.deepcopy(base)
+        case["projection"]["stage"]["detail"] = "turn_started"
+        cases.append((case, live_agents))
+        case = copy.deepcopy(base)
+        case["projection"]["outcome"] = "running"
+        cases.append((case, live_agents))
+        case = copy.deepcopy(base)
+        case["projection"]["liveness"] = {"verdict": "running"}
+        cases.append((case, live_agents))
+        case = copy.deepcopy(base)
+        case["projection"]["resource"] = {"state": "active", "terminalState": "pending"}
+        cases.append((case, live_agents))
+        case = copy.deepcopy(base)
+        case["projection"]["workspace"]["id"] = "pim-api::/fixture-other"
+        cases.append((case, []))
+        case = copy.deepcopy(base)
+        case["dispatch"]["completedAt"] = "2999-01-01T00:00:00Z"
+        cases.append((case, []))
+        case = copy.deepcopy(base)
+        cases.append((case, live_agents))
+        for proof, sessions in cases:
+            with self.subTest(proof=proof, sessions=sessions), \
+                    patch.object(admit, "show", return_value=proof), \
+                    patch.object(admit, "agents", return_value=sessions), \
+                    patch.object(admit, "_worktree_absent", return_value=False), \
+                    patch.object(admit, "invoke") as gh:
+                gh.side_effect = AssertionError("ambiguous state must fail before PR checks")
+                with self.assertRaisesRegex(ValueError, "明确终结|活动会话|不是原工位|结束之后"):
+                    admit.release(Namespace(key=entry["key"], revision=4))
+            with store.transaction() as conn:
+                self.assertIn(entry["key"], store.claims(conn))
+
+    def test_release_settled_failed_still_rejects_open_pr(self):
+        worktree = "pim-api::/fixture-l06y"
+        entry, held = self._settled_release_claim("L08", "ctx_l08failed", worktree, prs=["pim-api#8"])
+        failed = self._failed_settled_proof("ctx_l08failed", "L08", worktree)
+        with patch.object(admit, "show", return_value=copy.deepcopy(failed)), \
+                patch.object(admit, "agents", return_value=[]), \
+                patch.object(admit, "_worktree_absent", return_value=False), \
+                patch.object(admit, "invoke", return_value={"number": 8, "state": "OPEN", "labels": []}):
+            with self.assertRaisesRegex(ValueError, "保留占位"):
+                admit.release(Namespace(key=entry["key"], revision=4))
+        with store.transaction() as conn:
+            self.assertIn(entry["key"], store.claims(conn))
+
     def test_followup_reuses_active_worker_then_accepts_receipt_bound_to_prior_dispatch(self):
         route = {"kind": "followup", "dispatch": "ctx_old", "brief": "repair"}
         entry = row("X01", "files", ["feature"], "api", launch=route)

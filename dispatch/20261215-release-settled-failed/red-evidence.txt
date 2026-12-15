@@ -1,0 +1,9 @@
+RED（基线 e60f8421 / origin/master，仅新增 3 项回归测试、未改 admit.py 时运行）：
+命令：python3 -B scripts/dev/dispatch/test_admission.py TransactionTests.test_release_accepts_settled_failed_dispatch_without_live_worktree TransactionTests.test_release_rejects_ambiguous_settled_failed_states TransactionTests.test_release_settled_failed_still_rejects_open_pr
+结果：Ran 3 tests FAILED (failures=1, errors=1)
+- test_release_accepts_settled_failed_dispatch_without_live_worktree ERROR：ValueError「需要在此 dispatch 结束之后重新核对全部工位与 open PR」于 admit.py:444，failed+settled、无活动工位、零 PR 的 L06 型 claim 无法释放（目标行为缺失，非夹具/环境错误）。
+- test_release_settled_failed_still_rejects_open_pr FAIL：期望 OPEN PR 命中「保留占位」，实际先在 dispatch status==completed 门禁拒绝（证明该门禁先于 PR 终局校验触发）。
+- test_release_rejects_ambiguous_settled_failed_states ok：含糊状态当前即被拒绝，修复须保持该拒绝面。
+
+真实 L06 宿主回执核对（协调者提供线索，本工位只读复核）：
+ctx_afcec9a6ea0e dispatch.status=failed，completedAt=2026-12-13T20:21:39.154Z，projection.stage.detail=settled，outcome=failed，liveness.verdict=exited（source=resource_release），resource.state/terminalState=released；原 worktree 路径不存在（worktree show selector_not_found）；worker-list bound 口径无该 dispatch（terminal released + liveness exited 被 observe 排除）。

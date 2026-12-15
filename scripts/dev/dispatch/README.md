@@ -71,7 +71,7 @@ Home 从已批准总表及原岗材料生成一次带时区的快照；`candidat
 
 - `launch` 返回码 0 且 confirmed：已经确认投递。返回 3：查看 state。pending（丢回复、超时、崩溃等）继续占位。查 `status` 和原 Run 的 worker/Task，找 brief 带同一票据的 dispatch，原负责人用 `admit.py recover TICKET --dispatch ID` 只读核对后确认。异仓、异单或旧回执不能认领。没有可核验回执就保留票据、向宿主/负责人核实；**禁止猜测未启动后重发**。not-sent 只表示程序在调用前拒绝，或宿主明确报告未产生效果；纠正输入后才可用新请求号。
 - scope 变动：Home 更新候选声明并 publish；原岗先 `admit.py expand KEY --revision N`。该命令在一个共享写事务中重查新增/旧写位、PR 位、版本和容量，只增不减。被挡不能写。已启动的外部工位只做只读对账，未经原岗确认不发送任何指令。行内有 `pending_expand_writes` 时候选须覆盖全部登记路径，成功后登记原子转为生效写位；未覆盖则拒绝且登记不变（Home 重发候选后可重试），此期间该工位不得 launch 提前使用待扩路径。
-- release：Home 核对新的完整快照（含结束后的时间及当前所有 open PR）并 publish；原岗运行 `admit.py release KEY --revision N`。漏列不会自动释放旧位；已知 PR 逐个从 GitHub 回读，仍 OPEN 且未 SUSPENDED 则拒绝；仍运行、未决或无明确结束证据的工位保留。挂起需实际标记，恢复时重新排队。不会关 PR、改标签、删分支或自动合并。
+- release：Home 核对新的完整快照（含结束后的时间及当前所有 open PR）并 publish；原岗运行 `admit.py release KEY --revision N`。漏列不会自动释放旧位；已知 PR 逐个从 GitHub 回读，仍 OPEN 且未 SUSPENDED 则拒绝；仍运行、未决或无明确结束证据的工位保留。挂起需实际标记，恢复时重新排队。不会关 PR、改标签、删分支或自动合并。dispatch 为 `failed`/`cancelled` 时与 `completed` 同样凭真实终结凭据交位，但须全齐：`projection.stage.detail=settled`、`outcome` 与状态一致、`liveness.verdict=exited`、`resource.state/terminalState=released`、`completedAt` 不晚于快照 `as_of`、回执工位等于登记工位且该工位无活动会话（工位已不存在记 `worktree_state=absent`）；任一缺失仍拒绝。`proof` 另记 `dispatch_status/outcome/stage` 与 `worktree_state` 便于回读。
 - queue/status/observe 不写库。publish 只增/核对在飞声明；reserve 不创建 worker。未校准双时钟、身份不匹配、快照超过有效期、网络/源证据不完整时停止在线派单，replay 仍可用。角色身份映射是同用户操作约定，不是对拥有 shell 权限者的安全隔离。
 
 ## 宿主覆盖：部分
