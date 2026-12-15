@@ -45,6 +45,37 @@ def occupied(entry, prs=None, dispatch=None):
             **({"worktree": entry["repo"] + "::/fixture"} if dispatch else {})}
 
 
+def pending_entry(path, **overrides):
+    entry = {"path": path, "pr": "pim-windows#101", "head": PIN, "key": "K03-windows-v2",
+             "dispatch": "ctx_k03orig",
+             "source": "133-K03-windows-v2-expand-declaration-r164.json sha256:ca60118f44d33f7d2132fb01a4941c792570556df8d3ae73679ab98e1d8fa062",
+             "stopped": True}
+    entry.update(overrides)
+    return entry
+
+
+K03_WRITES = ["src/client-windows/Pim.Client.App/NativeFilesWindow.xaml.cs",
+              "src/client-windows/Pim.Client.Core/Services/ApiClient.Files.cs",
+              "tests/ClientWindows/NativeFilesWindowTests.cs"]
+K03_PENDING = ["tests/ClientWindows/FileIdentityWindowTests.cs",
+               "tests/ClientWindows/IsolatedApiHarness.cs"]
+
+
+def k03_incumbent():
+    entry = row("K03", "files", list(K03_WRITES), "windows", key="K03-windows-v2", pr_slot=True, order="WO-K03-FILES-CLIENTS")
+    held = occupied(entry, ["pim-windows#101"], "ctx_k03orig")
+    held["pending_expand_writes"] = [pending_entry(path) for path in K03_PENDING]
+    held["pr_head"] = PIN
+    return held
+
+
+def k03_candidate(writes=None):
+    return row("K03", "files", list(writes or (K03_WRITES + K03_PENDING)), "windows",
+               key="K03-windows-v2", pr_slot=True, order="WO-K03-FILES-CLIENTS",
+               launch={"kind": "followup", "dispatch": "ctx_k03orig",
+                       "worktree": "pim-windows::/fixture", "brief": "expand once through original station"})
+
+
 class PolicyTests(unittest.TestCase):
     def test_open_pr_diff_needs_both_names_of_a_rename(self):
         row_data = row("X01", "files", ["new"])
@@ -58,6 +89,92 @@ class PolicyTests(unittest.TestCase):
         with patch.object(admit, "invoke", side_effect=[pr, files, {"headRefOid": PIN}]):
             verified = admit.verify_open_pr(config, row_data, "pim-api#1", PIN)
         self.assertEqual(verified["files"], [{"path": "new/item"}, {"path": "old/item"}])
+
+
+    def test_open_pr_diff_accepts_registered_pending_expand_paths(self):
+        held = k03_incumbent()
+        config = {"repos": {"pim-windows": {"github": "example/pim-windows"}}}
+        files = [{"path": path} for path in held["writes"] + K03_PENDING]
+
+        def run_verify(row_data, file_list):
+            view = {"state": "OPEN", "headRefOid": PIN, "changedFiles": len(file_list), "labels": []}
+            with patch.object(admit, "invoke", side_effect=[view, file_list, {"headRefOid": PIN}]):
+                return admit.verify_open_pr(config, row_data, "pim-windows#101", PIN)
+
+        verified = run_verify(held, files)
+        self.assertEqual({item["path"] for item in verified["files"]},
+                         {item["path"] for item in files})
+        with self.assertRaisesRegex(ValueError, "evil"):
+            run_verify(held, files + [{"path": "evil.cs"}])
+        with self.assertRaisesRegex(ValueError, "实际文件清单"):
+            run_verify(held, [{"path": path} for path in held["writes"]])
+        stale = copy.deepcopy(held)
+        stale["pending_expand_writes"][0]["head"] = "b" * 40
+        with self.assertRaisesRegex(ValueError, "head"):
+            run_verify(stale, files)
+        wrong_dispatch = copy.deepcopy(held)
+        wrong_dispatch["dispatch"] = "ctx_other"
+        with self.assertRaisesRegex(ValueError, "dispatch"):
+            run_verify(wrong_dispatch, files)
+
+    def test_pending_expand_declaration_binds_every_field(self):
+        good = k03_incumbent()
+        self.assertEqual(policy.declaration(good, occupied=True), [])
+
+        def variant(mutate):
+            row_data = copy.deepcopy(good)
+            mutate(row_data)
+            return row_data
+
+        cases = [
+            variant(lambda r: r["pending_expand_writes"][0].update(stopped=False)),
+            variant(lambda r: r["pending_expand_writes"][0].update(head="abc")),
+            variant(lambda r: r["pending_expand_writes"][0].update(pr="pim-windows#999")),
+            variant(lambda r: r["pending_expand_writes"][0].update(key="K99-windows-v2")),
+            variant(lambda r: r["pending_expand_writes"][0].update(dispatch="ctx_other")),
+            variant(lambda r: r["pending_expand_writes"][0].pop("source")),
+            variant(lambda r: r["pending_expand_writes"].append(pending_entry("src/client-windows"))),
+            variant(lambda r: r["pending_expand_writes"].append(pending_entry("tests/ClientWindows"))),
+            variant(lambda r: r["pending_expand_writes"][0].update(path="../escape")),
+            variant(lambda r: r["pending_expand_writes"].append(pending_entry(K03_PENDING[0]))),
+        ]
+        for row_data in cases:
+            errors = policy.declaration(row_data, occupied=True)
+            self.assertTrue(any("pending_expand_writes" in error for error in errors), errors)
+        candidate = k03_candidate()
+        candidate["pending_expand_writes"] = [pending_entry(K03_PENDING[0])]
+        self.assertTrue(any("pending_expand_writes" in error for error in policy.declaration(candidate)))
+
+    def test_pending_expand_paths_block_queue_candidates_until_expand(self):
+        held = k03_incumbent()
+        exact = row("K04", "ai", ["tests/ClientWindows/IsolatedApiHarness.cs"], "windows")
+        parent = row("K05", "pc", ["tests/ClientWindows"], "windows")
+        child = row("K06", "operations", ["tests/ClientWindows/IsolatedApiHarness.cs/extra"], "windows")
+        free = row("K07", "workspace", ["elsewhere/free"], "windows")
+        report = policy.plan(snapshot([exact, parent, child, free], [held]))
+        statuses = {d["key"]: d["status"] for d in report["decisions"]}
+        for candidate_row in (exact, parent, child):
+            self.assertNotIn(candidate_row["key"], report["selected"])
+            self.assertIn(statuses[candidate_row["key"]], ("blocked", "deferred"))
+            reasons = str([d for d in report["decisions"] if d["key"] == candidate_row["key"]][0]["reasons"])
+            self.assertIn("K03-windows-v2", reasons)
+        self.assertEqual(statuses[free["key"]], "selected")
+        summary = {item["key"]: item for item in report["pending_expand"]}
+        self.assertEqual(summary["K03-windows-v2"]["prs"], ["pim-windows#101"])
+        self.assertEqual({e["path"] for e in summary["K03-windows-v2"]["items"]}, set(K03_PENDING))
+        self.assertEqual({e["head"] for e in summary["K03-windows-v2"]["items"]}, {PIN})
+
+    def test_enlarge_converts_pending_only_when_writes_cover_them(self):
+        held = k03_incumbent()
+        partial = policy.enlarge(held, k03_candidate(K03_WRITES + [K03_PENDING[0]]))
+        self.assertIn(K03_PENDING[0], partial["writes"])
+        self.assertEqual([e["path"] for e in partial["pending_expand_writes"]], [K03_PENDING[1]])
+        full = policy.enlarge(held, k03_candidate())
+        self.assertEqual(sorted(full["writes"]), sorted(K03_WRITES + K03_PENDING))
+        self.assertNotIn("pending_expand_writes", full)
+        plain_old = row("X01", "files", ["one"])
+        plain = policy.enlarge(plain_old, {**plain_old, "writes": ["one", "two"]})
+        self.assertNotIn("pending_expand_writes", plain)
 
     def test_newly_discovered_overcapacity_does_not_charge_an_existing_repair_twice(self):
         existing = [row("X01", "files", ["a"]), row("X02", "ai", ["b"]), row("X03", "calendar", ["c"])]
@@ -1268,6 +1385,240 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(reserved["reserved"], [])
         with store.transaction() as conn:
             self.assertNotIn(fresh["key"], store.claims(conn))
+
+
+
+class PendingExpandTransactionTests(unittest.TestCase):
+    """事项3/56: publish named pending paths, protect them in queue/reserve,
+    and convert them to effective writes only through the original
+    station's expand. All state lives in an isolated temp-HOME ledger."""
+
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        self.env = patch.dict(os.environ, HOME=self.home.name, USERPROFILE=self.home.name,
+                              ORCA_AGENT_SESSION_ID="home", ORCA_TERMINAL_HANDLE="")
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        target = patch.object(admit, "verify_target")
+        target.start()
+        self.addCleanup(target.stop)
+        self.config = {"scope": "pim", "orca": sys.executable, "max_age_seconds": 300,
+                       "approved_csv": str(Path(self.home.name) / "orders.csv"),
+                       "roles": {role: [role] for role in policy.ROLES},
+                       "repos": {repo: {"id": repo, "github": "example/" + repo} for repo in policy.DOMAINS.values()}}
+        store.init(self.config)
+
+    def publish(self, data, revision=0):
+        with patch.dict(os.environ, ORCA_AGENT_SESSION_ID="home"), store.transaction(True) as conn:
+            store.publish(conn, data, revision)
+
+    def claim(self, key="K03-windows-v2"):
+        with store.transaction() as conn:
+            return store.claims(conn)[key]
+
+    def revision(self):
+        with store.transaction() as conn:
+            return store.context(conn)[2]
+
+    def pending_paths(self, row_data):
+        return [e["path"] for e in row_data.get("pending_expand_writes", [])]
+
+    def test_verified_publish_pending_expand_then_original_station_expand(self):
+        orders = Path(self.home.name) / "orders.csv"
+        orders.write_text("编号,所属模块,负责人,材料包位置,状态\n"
+                          "K03,files,Windows 负责人,索引；WO-K03-FILES-CLIENTS,WORKING\n", encoding="utf-8")
+        files = [{"path": path} for path in K03_WRITES + K03_PENDING]
+        pr = {"state": "OPEN", "headRefOid": PIN, "headRefName": "branch",
+              "isCrossRepository": False, "changedFiles": len(files), "labels": []}
+
+        def gh(argv, body=None, timeout=None):
+            if argv[:3] == ["gh", "pr", "view"]:
+                return pr
+            if argv[:2] == ["gh", "api"] and "pulls/101/files" in argv[2]:
+                return files
+            if argv[:2] == ["gh", "api"] and "git/ref/heads/master" in argv[2]:
+                return {"object": {"sha": PIN}}
+            raise AssertionError(argv)
+
+        def receipt(config, dispatch):
+            return {"dispatch": {"id": dispatch, "taskId": "task_k03", "dispatchedAt": "now"},
+                    "projection": {"workspace": {"id": "pim-windows::/fixture"}, "outcome": "in_progress"}}
+
+        data = snapshot([k03_candidate()], [k03_incumbent()])
+        with patch.object(admit, "verify_target", return_value={"pim-api": {"path": "/tmp"}}), \
+                patch.object(admit, "observe", return_value={"open_prs": {
+                    "pim-windows#101": {"head": PIN, "url": "fixture", "suspended": False}},
+                    "sessions": [], "workers": {"ctx_k03orig": {}}}), \
+                patch.object(admit, "show", side_effect=receipt), \
+                patch.object(admit, "invoke", side_effect=gh), \
+                patch.object(admit.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
+            admitted = admit.verified_inputs(self.config, data)
+            self.publish(data, 0)
+        self.assertEqual(admitted["successors"], {})
+        self.assertEqual(self.revision(), 1)
+        held, state = self.claim()
+        self.assertEqual(state, "observed")
+        self.assertEqual(sorted(held["writes"]), sorted(K03_WRITES))
+        self.assertEqual(sorted(self.pending_paths(held)), sorted(K03_PENDING))
+        self.assertEqual(held["prs"], ["pim-windows#101"])
+        self.assertEqual(held["dispatch"], "ctx_k03orig")
+        with store.transaction() as conn:
+            decision = [d for d in store.queue(conn)["decisions"] if d["key"] == "K03-windows-v2"][0]
+        self.assertIn(decision["status"], ("reuse", "repair-selected"))
+        os.environ["ORCA_AGENT_SESSION_ID"] = "windows"
+        with store.transaction(True) as conn:
+            expanded = store.expand(conn, "K03-windows-v2", 1)
+        self.assertEqual(sorted(expanded["writes"]), sorted(K03_WRITES + K03_PENDING))
+        self.assertEqual(expanded["pending_expand_writes"], [])
+        held, _ = self.claim()
+        self.assertEqual(sorted(held["writes"]), sorted(K03_WRITES + K03_PENDING))
+        self.assertEqual(self.pending_paths(held), [])
+        self.assertEqual(held["dispatch"], "ctx_k03orig")
+        # Loser of an expand race re-reads the converted claim in the same
+        # revision window: repeat expand is idempotent, never a second write.
+        with store.transaction(True) as conn:
+            repeated = store.expand(conn, "K03-windows-v2", 1)
+        self.assertEqual(sorted(repeated["writes"]), sorted(K03_WRITES + K03_PENDING))
+        # Next published snapshot closes out with the five effective writes.
+        closed = k03_incumbent()
+        closed["writes"] = list(K03_WRITES + K03_PENDING)
+        closed.pop("pending_expand_writes")
+        self.publish(snapshot([], [closed]), 1)
+        held, _ = self.claim()
+        self.assertEqual(sorted(held["writes"]), sorted(K03_WRITES + K03_PENDING))
+        self.assertEqual(self.pending_paths(held), [])
+
+    def test_verified_inputs_rejects_unregistered_extra_pr_path(self):
+        orders = Path(self.home.name) / "orders.csv"
+        orders.write_text("编号,所属模块,负责人,材料包位置,状态\n"
+                          "K03,files,Windows 负责人,索引；WO-K03-FILES-CLIENTS,WORKING\n", encoding="utf-8")
+        files = [{"path": path} for path in K03_WRITES + K03_PENDING + ["evil/extra.cs"]]
+        pr = {"state": "OPEN", "headRefOid": PIN, "headRefName": "branch",
+              "isCrossRepository": False, "changedFiles": len(files), "labels": []}
+
+        def gh(argv, body=None, timeout=None):
+            if argv[:3] == ["gh", "pr", "view"]:
+                return pr
+            if argv[:2] == ["gh", "api"] and "pulls/101/files" in argv[2]:
+                return files
+            raise AssertionError(argv)
+
+        data = snapshot([k03_candidate()], [k03_incumbent()])
+        with patch.object(admit, "verify_target", return_value={"pim-api": {"path": "/tmp"}}), \
+                patch.object(admit, "observe", return_value={"open_prs": {
+                    "pim-windows#101": {"head": PIN, "url": "fixture", "suspended": False}},
+                    "sessions": [], "workers": {"ctx_k03orig": {}}}), \
+                patch.object(admit, "show", return_value={
+                    "projection": {"workspace": {"id": "pim-windows::/fixture"}, "outcome": "in_progress"}}), \
+                patch.object(admit, "invoke", side_effect=gh):
+            with self.assertRaisesRegex(ValueError, "evil/extra.cs"):
+                admit.verified_inputs(self.config, data)
+        self.assertEqual(self.revision(), 0)
+        with store.transaction() as conn:
+            self.assertEqual(store.claims(conn), {})
+
+    def test_publish_pending_expand_cannot_smuggle_other_changes_or_drop_pending(self):
+        self.publish(snapshot([k03_candidate()], [k03_incumbent()]), 0)
+        five = k03_incumbent()
+        five["writes"] = list(K03_WRITES + K03_PENDING)
+        five.pop("pending_expand_writes")
+        with self.assertRaisesRegex(ValueError, "未登记扩写"), store.transaction(True) as conn:
+            store.publish(conn, snapshot([k03_candidate()], [five]), 1)
+        smuggled = k03_incumbent()
+        smuggled["resources"] = ["smuggled-resource"]
+        with self.assertRaisesRegex(ValueError, "未登记扩写"), store.transaction(True) as conn:
+            store.publish(conn, snapshot([k03_candidate()], [smuggled]), 1)
+        misbound = k03_incumbent()
+        misbound["pending_expand_writes"][0]["dispatch"] = "ctx_other"
+        with self.assertRaisesRegex(ValueError, "pending_expand_writes"), store.transaction(True) as conn:
+            store.publish(conn, snapshot([k03_candidate()], [misbound]), 1)
+        self.assertEqual(self.revision(), 1)
+        held, _ = self.claim()
+        self.assertEqual(sorted(held["writes"]), sorted(K03_WRITES))
+        self.assertEqual(sorted(self.pending_paths(held)), sorted(K03_PENDING))
+
+    def test_partial_candidate_expand_fails_intact_then_republish_and_retry(self):
+        partial = k03_candidate(K03_WRITES + [K03_PENDING[0]])
+        self.publish(snapshot([partial], [k03_incumbent()]), 0)
+        os.environ["ORCA_AGENT_SESSION_ID"] = "windows"
+        with self.assertRaisesRegex(ValueError, "未覆盖.*待扩|待扩.*未覆盖"), store.transaction(True) as conn:
+            store.expand(conn, "K03-windows-v2", 1)
+        with self.assertRaisesRegex(ValueError, "待扩写|expand"), store.transaction(True) as conn:
+            store.begin_launch(conn, "K03-windows-v2", 1, "early-launch")
+        held, state = self.claim()
+        self.assertEqual(state, "observed")
+        self.assertEqual(sorted(held["writes"]), sorted(K03_WRITES))
+        self.assertEqual(sorted(self.pending_paths(held)), sorted(K03_PENDING))
+        self.publish(snapshot([k03_candidate()], [k03_incumbent()]), 1)
+        # Republication of the same named pending set dedupes instead of
+        # duplicating or dropping registrations.
+        held, _ = self.claim()
+        self.assertEqual(sorted(self.pending_paths(held)), sorted(K03_PENDING))
+        with store.transaction(True) as conn:
+            expanded = store.expand(conn, "K03-windows-v2", 2)
+        self.assertEqual(sorted(expanded["writes"]), sorted(K03_WRITES + K03_PENDING))
+        held, _ = self.claim()
+        self.assertEqual(self.pending_paths(held), [])
+
+    def test_reserve_conversion_does_not_convert_pending_writes(self):
+        held = k03_incumbent()
+        held["receipts"] = [{"kind": "stopped-writing", "evidence": "PR submitted, author stopped on pending paths",
+                             "at": datetime.now(timezone.utc).isoformat(), "prhead": PIN}]
+        fresh_pending = row("K04", "ai", ["tests/ClientWindows/IsolatedApiHarness.cs"], "windows")
+        fresh_free = row("K05", "pc", ["elsewhere/free"], "windows")
+        self.publish(snapshot([k03_candidate(), fresh_pending, fresh_free], [held]), 0)
+        with store.transaction() as conn:
+            queued = store.queue(conn)
+        statuses = {d["key"]: d["status"] for d in queued["decisions"]}
+        self.assertIn(statuses["K03-windows-v2"], ("reuse", "repair-selected"))
+        self.assertNotIn(fresh_pending["key"], queued["selected"] + queued.get("repair_selected", []))
+        with store.transaction(True) as conn:
+            reserved = store.reserve(conn, 1, "pending-expand-batch")
+        self.assertIn("K03-windows-v2", reserved["converted"])
+        self.assertIn(fresh_free["key"], reserved["reserved"])
+        self.assertNotIn(fresh_pending["key"], reserved["reserved"])
+        claim_row, _ = self.claim()
+        self.assertEqual(sorted(claim_row["writes"]), sorted(K03_WRITES))
+        self.assertEqual(sorted(self.pending_paths(claim_row)), sorted(K03_PENDING))
+        os.environ["ORCA_AGENT_SESSION_ID"] = "windows"
+        with store.transaction(True) as conn:
+            expanded = store.expand(conn, "K03-windows-v2", 1)
+        self.assertEqual(sorted(expanded["writes"]), sorted(K03_WRITES + K03_PENDING))
+
+    def test_pending_expand_guards_role_revision_and_expiry(self):
+        self.publish(snapshot([k03_candidate()], [k03_incumbent()]), 0)
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        with self.assertRaisesRegex(ValueError, "原负责人"), store.transaction(True) as conn:
+            store.expand(conn, "K03-windows-v2", 1)
+        os.environ["ORCA_AGENT_SESSION_ID"] = "windows"
+        with self.assertRaisesRegex(ValueError, "版本"), store.transaction(True) as conn:
+            store.expand(conn, "K03-windows-v2", 99)
+        future = (datetime.now(timezone.utc) + timedelta(hours=1)).timestamp()
+        with patch.object(store.time, "time", return_value=future):
+            with self.assertRaisesRegex(ValueError, "过期"), store.transaction(True) as conn:
+                store.expand(conn, "K03-windows-v2", 1)
+        held, _ = self.claim()
+        self.assertEqual(sorted(held["writes"]), sorted(K03_WRITES))
+        self.assertEqual(sorted(self.pending_paths(held)), sorted(K03_PENDING))
+        with store.transaction(True) as conn:
+            self.assertEqual(sorted(store.expand(conn, "K03-windows-v2", 1)["writes"]),
+                             sorted(K03_WRITES + K03_PENDING))
+
+    def test_old_claim_without_pending_expands_along_normal_path(self):
+        entry = row("X01", "files", ["one"])
+        plain = occupied(entry, ["pim-api#1"], "ctx_sample")
+        self.assertNotIn("pending_expand_writes", plain)
+        self.publish(snapshot([{**entry, "writes": ["one", "three"]}], [plain]), 0)
+        held, _ = self.claim(entry["key"])
+        self.assertNotIn("pending_expand_writes", held)
+        os.environ["ORCA_AGENT_SESSION_ID"] = "api-web"
+        with store.transaction(True) as conn:
+            expanded = store.expand(conn, entry["key"], 1)
+        self.assertEqual(expanded["writes"], ["one", "three"])
+        self.assertEqual(expanded["pending_expand_writes"], [])
+        held, _ = self.claim(entry["key"])
+        self.assertNotIn("pending_expand_writes", held)
 
 
 class CliTests(unittest.TestCase):

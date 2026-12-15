@@ -272,8 +272,25 @@ def overlaps(left, right):
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
+def pending_entries(row):
+    """Named pending-expand registrations on a row (old rows have none)."""
+    if not isinstance(row, dict) or not isinstance(row.get("pending_expand_writes"), list):
+        return []
+    return [entry for entry in row["pending_expand_writes"] if isinstance(entry, dict)]
+
+
+def pending_paths(row):
+    return [entry["path"] for entry in pending_entries(row) if valid_path(entry.get("path"))]
+
+
+def protected_writes(row):
+    """Effective writes plus named pending paths: the full protection set
+    queue/reserve must honour from registration until expand converts."""
+    return list(row.get("writes") or []) + pending_paths(row)
+
+
 def surfaces(row):
-    paths = [path.casefold() for path in row["writes"]]
+    paths = [path.casefold() for path in protected_writes(row)]
     groups = set(row.get("resources", []))
     route = row.get("launch") or {}
     if row.get("worktree"):
@@ -375,6 +392,8 @@ def declaration(row, occupied=False):
         bad.append("pr_slot")
     if not nonempty(row.get("evidence")):
         bad.append("evidence")
+    if not occupied and "pending_expand_writes" in row:
+        bad.append("pending_expand_writes：仅在飞 occupied 行可登记待扩路径，候选须以 writes 声明扩写目标")
     if occupied:
         if not strings(row.get("prs")) or not all(
             re.fullmatch(re.escape(str(repo)) + r"#[1-9]\d*", ref) for ref in row["prs"]
@@ -385,6 +404,43 @@ def declaration(row, occupied=False):
         dispatch = row.get("dispatch")
         if dispatch is not None and not (isinstance(dispatch, str) and re.fullmatch(r"ctx_[a-zA-Z0-9]+", dispatch)):
             bad.append("dispatch")
+        pending_raw = row.get("pending_expand_writes")
+        if pending_raw is not None:
+            if sync and pending_raw:
+                bad.append("pending_expand_writes：contract-sync 行不得登记待扩写")
+            if not isinstance(pending_raw, list):
+                bad.append("pending_expand_writes：须为具名登记列表")
+            else:
+                seen_paths = []
+                for entry in pending_raw:
+                    if not isinstance(entry, dict) or set(entry) != {"path", "pr", "head", "key", "dispatch", "source", "stopped"}:
+                        bad.append("pending_expand_writes：每项须恰含 path/pr/head/key/dispatch/source/stopped")
+                        continue
+                    path = entry["path"]
+                    if not valid_path(path):
+                        bad.append(f"pending_expand_writes：路径不规范 {path!r}")
+                    if not isinstance(entry["head"], str) or not HEX.fullmatch(entry["head"]):
+                        bad.append("pending_expand_writes：head 须为完整 40 位 SHA")
+                    if entry["key"] != row.get("key"):
+                        bad.append("pending_expand_writes：key 须与原工位一致")
+                    dispatch_ok = (isinstance(entry["dispatch"], str)
+                                   and re.fullmatch(r"ctx_[a-zA-Z0-9]+", entry["dispatch"]))
+                    if entry["dispatch"] != dispatch or not dispatch_ok:
+                        bad.append("pending_expand_writes：dispatch 须与原 dispatch 一致")
+                    prs = row.get("prs") if isinstance(row.get("prs"), list) else []
+                    if entry["pr"] not in prs:
+                        bad.append("pending_expand_writes：pr 须在当前行 prs 内")
+                    if not nonempty(entry["source"]):
+                        bad.append("pending_expand_writes：source 须注明声明来源")
+                    if entry["stopped"] is not True:
+                        bad.append("pending_expand_writes：stopped 须为 true（待扩路径停写至 expand 成功）")
+                    if valid_path(path):
+                        if any(overlaps(path.casefold(), seen) for seen in seen_paths):
+                            bad.append(f"pending_expand_writes：路径重复或父子重叠 {path}")
+                        seen_paths.append(path.casefold())
+                        if any(isinstance(write, str) and overlaps(path.casefold(), write.casefold())
+                               for write in (row.get("writes") or [])):
+                            bad.append(f"pending_expand_writes：路径已是生效写位或与其父子重叠 {path}")
         if "session" in row and not nonempty(row["session"]):
             bad.append("session")
         if not row.get("prs") and not dispatch and not row.get("session"):
@@ -432,7 +488,7 @@ def restrictions(row):
             prefix = "contract/" if module in ("shared", "fallback") else "contract/modules/"
             if prefix + module + ".json" not in row["writes"]:
                 reasons.append(f"{module} 契约变更缺对应的权威文件写位")
-        for path in row["writes"]:
+        for path in protected_writes(row):
             if overlaps(path.casefold(), "contract"):
                 match = re.fullmatch(r"contract/(?:modules/([a-z0-9-]+)|(shared|fallback))\.json", path)
                 if not match or (match[1] or match[2]) not in changes:
@@ -578,13 +634,28 @@ def enlarge(old, new):
         merged["worktree"] = old["worktree"]
     if "pr_head" in old and "pr_head" not in new:
         merged["pr_head"] = old["pr_head"]
+    # Pending registrations accumulate by (path, pr); the newest
+    # declaration wins for head/dispatch/source. An entry whose path is
+    # now covered by effective writes is converted and drops out.
+    pending_by_path = {}
+    for source in (old, new):
+        for entry in pending_entries(source):
+            path = entry.get("path")
+            if valid_path(path) and nonempty(entry.get("pr")):
+                pending_by_path[(path.casefold(), entry["pr"])] = entry
+    kept = [entry for entry in pending_by_path.values()
+            if not any(overlaps(entry["path"].casefold(), write.casefold()) for write in merged["writes"])]
+    if kept:
+        merged["pending_expand_writes"] = sorted(kept, key=lambda entry: (entry["path"], entry["pr"]))
+    else:
+        merged.pop("pending_expand_writes", None)
     return merged
 
 
 def write_conflicts(left, right):
     paths = []
     if left["repo"] == right["repo"]:
-        for first, second in itertools.product(left["writes"], right["writes"]):
+        for first, second in itertools.product(protected_writes(left), protected_writes(right)):
             if overlaps(first.casefold(), second.casefold()):
                 paths.append(f"{left['repo']}:{first} ↔ {second}")
     return paths + sorted(surfaces(left) & surfaces(right))
@@ -978,7 +1049,7 @@ def plan(snapshot, occupied=None, repos=None, released=None):
     bad_inventory, known = [], []
     for row in inventory:
         errors = declaration(row, occupied=True) if occupied is None or row.get("kind") == "contract-sync" else declaration(
-            {field: value for field, value in row.items() if field not in ("prs", "dispatch", "session", "worktree", "also_numbers")})
+            {field: value for field, value in row.items() if field not in ("prs", "dispatch", "session", "worktree", "also_numbers", "pending_expand_writes")})
         if errors:
             bad_inventory.append({"key": row.get("key") if isinstance(row, dict) else None, "missing": errors})
         else:
@@ -1174,6 +1245,9 @@ def plan(snapshot, occupied=None, repos=None, released=None):
                         "keys_selected": repair_selected},
             "awaiting_merge": [{"key": row["key"], "owner": row.get("owner"),
                                 "receipt": stopped_writing(row)} for row in awaiting_rows],
+            "pending_expand": [{"key": row["key"], "owner": row.get("owner"),
+                                "prs": list(row.get("prs") or []), "items": pending_entries(row)}
+                               for row in known if pending_entries(row)],
             "contract_active_numbers": contract_active,
             "total_selected_now": len(winners),
             "converted_now": converted_keys,

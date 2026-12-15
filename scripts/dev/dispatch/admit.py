@@ -13,7 +13,7 @@ from pathlib import Path
 
 import store
 import catalog
-from policy import HEX, MODULES, capacity_holders, change_errors, currently_stopped, declaration, instant, is_repair_row, nonempty, plan, require, station_seats, stopped_writing, validate_snapshot
+from policy import HEX, MODULES, capacity_holders, change_errors, currently_stopped, declaration, instant, is_repair_row, nonempty, pending_entries, pending_paths, plan, require, station_seats, stopped_writing, validate_snapshot
 
 
 def read(path):
@@ -136,8 +136,31 @@ def verify_open_pr(config, row, ref, expected):
                 paths.add(item["previous"])
     require(len(filenames) == count and invoke([*view, "headRefOid"]).get("headRefOid") == expected,
             f"{ref} 核对期间 head 或文件数变化")
-    uncovered = sorted(path for path in paths if not any(path == claim or path.startswith(claim + "/") for claim in row["writes"]))
+    # Named pending-expand paths for this PR count as declared coverage
+    # (they are registered, stopped, and awaiting expand), but every
+    # registration must bind to this row's key/original dispatch and to
+    # the exact head GitHub just reported, and must actually be present
+    # in the PR diff. Anything else is an unregistered extra path.
+    pending_for_ref = [entry for entry in pending_entries(row) if entry.get("pr") == ref]
+    for entry in pending_for_ref:
+        require(isinstance(entry.get("path"), str) and bool(entry["path"]),
+                f"{ref} pending_expand_writes 路径缺失")
+        require(entry.get("key") == row.get("key"),
+                f"{ref} pending_expand_writes key 与原工位不一致：{entry.get('path')}")
+        require(entry.get("dispatch") == row.get("dispatch"),
+                f"{ref} pending_expand_writes dispatch 与原 dispatch 不一致：{entry.get('path')}")
+        require(entry.get("head") == expected,
+                f"{ref} pending_expand_writes head 与当前 PR head 不一致：{entry.get('path')}")
+        require(entry.get("stopped") is True,
+                f"{ref} pending_expand_writes 路径须停写至 expand 成功：{entry.get('path')}")
+    covered_claims = list(row["writes"]) + [entry["path"] for entry in pending_for_ref
+                                            if isinstance(entry.get("path"), str)]
+    uncovered = sorted(path for path in paths if not any(path == claim or path.startswith(claim + "/") for claim in covered_claims))
     require(not uncovered, f"{ref} 实际写位漏报：{uncovered}")
+    for entry in pending_for_ref:
+        path = entry["path"]
+        require(any(actual == path or actual.startswith(path + "/") for actual in paths),
+                f"{ref} pending_expand_writes 声明路径未在 PR 实际文件清单中：{path}")
     return {**pr, "files": [{"path": path} for path in sorted(paths)]}
 
 
@@ -168,7 +191,9 @@ def verify_contract_delta(row, ref, details, snapshot):
     actual_paths = {item["path"] for item in details["files"] if
                     item["path"] in {"contract/shared.json", "contract/fallback.json"}
                     or re.fullmatch(r"contract/modules/[a-z0-9-]+\.json", item["path"])}
-    missing_paths = sorted(actual_paths - set(row["writes"]))
+    covered_paths = set(row["writes"]) | {entry["path"] for entry in pending_entries(row)
+                                          if entry.get("pr") == ref and isinstance(entry.get("path"), str)}
+    missing_paths = sorted(actual_paths - covered_paths)
     require(not missing_paths, f"{ref} 权威契约文件未逐文件登记写位：{missing_paths}")
     missing, blocked = change_errors(row, snapshot)
     require(not missing and not blocked, f"{ref} 契约变更缺少事前授权：" + "；".join(missing + blocked))
@@ -503,7 +528,8 @@ def run(args):
                 "awaiting_merge": [{"key": row["key"], "receipt": currently_stopped(row)}
                                    for row in held_rows if currently_stopped(row) is not None],
                 "claims": {key: {"state": state, "owner": row["owner"], "number": row["number"],
-                                 "writes": row["writes"], "dispatch": row.get("dispatch"), "prs": row.get("prs", [])}
+                                 "writes": row["writes"], "pending_expand_writes": pending_paths(row),
+                                 "dispatch": row.get("dispatch"), "prs": row.get("prs", [])}
                            for key, (row, state) in store.claims(conn).items()},
                 "pending": [store.attempt(conn, record["ticket"]) for record in conn.execute(
                     "SELECT ticket FROM attempts WHERE state='pending'")]}
