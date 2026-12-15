@@ -18,7 +18,6 @@ import { cleanup, render, screen, waitFor, within } from '@testing-library/react
 import userEvent from '@testing-library/user-event'
 import { createMemoryRouter, RouterProvider } from 'react-router'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { ApiError } from '@/api/client'
 import { setApiBase } from '@/lib/apiBase'
 import { NativeNotesPage } from './native-notes-page'
 import type { NativeNoteSummary } from './api'
@@ -154,7 +153,7 @@ const historyMaterial: NoteMaterialVersion = {
   },
 }
 
-function summary(overrides: Partial<NativeNoteSummary> = {}): NativeNoteSummary {
+function summary(overrides: Partial<NativeNoteSummary> & Record<string, unknown> = {}): NativeNoteSummary {
   return {
     noteId,
     title: '课堂笔记',
@@ -162,8 +161,6 @@ function summary(overrides: Partial<NativeNoteSummary> = {}): NativeNoteSummary 
     hasConflict: false,
     createdAt: '2026-10-20T09:30:00Z',
     lastModifiedAt: '2026-10-31T12:00:00Z',
-    folderId: null,
-    folderPath: [],
     audio: {
       recordingCount: 1,
       totalSamples: 1_040_000,
@@ -179,7 +176,7 @@ function summary(overrides: Partial<NativeNoteSummary> = {}): NativeNoteSummary 
       transcriptionUpdatedAt: '2026-11-01T10:05:00Z',
       organizationUpdatedAt: '2026-11-01T10:07:00Z',
     },
-    ...overrides,
+    ...(overrides as Partial<NativeNoteSummary>),
   } as NativeNoteSummary
 }
 
@@ -356,7 +353,7 @@ describe('AC-N01-01 路由与服务端读回列表', () => {
     nativeApi.folders.mockResolvedValue([folder])
     nativeApi.directory.mockImplementation(async (
       requestedFolderId: string | null,
-      includeDescendants: boolean,
+      _includeDescendants: boolean,
       offset: number,
       limit: number,
       order?: string,
@@ -453,7 +450,11 @@ describe('AC-N01-02 本地草稿保护边界', () => {
 
     expect(await screen.findByLabelText('笔记标题')).toBeTruthy()
     expect((screen.getByLabelText('笔记标题') as HTMLInputElement).value).toBe('课堂笔记')
-    expect(screen.getByText('无未保存更改')).toBeTruthy()
+    // 管理员打开时编辑器徽标为「已从服务器载入」；普通账号为「无未保存更改」。
+    // 本用例默认管理员会话，核对与服务端读回一致的已载入徽标，不把草稿恢复提示冒充成功。
+    expect(await screen.findByText('已从服务器载入')).toBeTruthy()
+    expect(screen.queryByText('无未保存更改')).toBeNull()
+    expect(screen.queryByText('有未保存更改')).toBeNull()
     expect(screen.queryByText('已恢复本机未提交草稿')).toBeNull()
     expect(screen.queryByText('本机未提交草稿')).toBeNull()
     expect(listNoteDrafts(authState.userId, window.location.origin)).toEqual([])
@@ -488,8 +489,8 @@ describe('AC-N01-03 版本面板只读打开', () => {
     page(`/native-notes?note=${noteId}`)
     expect(await screen.findByRole('heading', { name: '版本与保存编号' })).toBeTruthy()
     expect(await screen.findByRole('list', { name: '版本历史列表' })).toBeTruthy()
-    expect(screen.getByText('当前版')).toBeTruthy()
-    expect(screen.getByText('历史版')).toBeTruthy()
+    expect(screen.getAllByText('当前版').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('历史版').length).toBeGreaterThan(0)
     expect(screen.getByText(versionId)).toBeTruthy()
     expect(screen.getByText(historyVersionId)).toBeTruthy()
     expect(screen.queryByText(/1 个版本 · 0 个冲突候选/)).toBeNull()
