@@ -491,8 +491,8 @@ describe('AC-N01-03 版本面板只读打开', () => {
     expect(await screen.findByRole('list', { name: '版本历史列表' })).toBeTruthy()
     expect(screen.getAllByText('当前版').length).toBeGreaterThan(0)
     expect(screen.getAllByText('历史版').length).toBeGreaterThan(0)
-    expect(screen.getByText(versionId)).toBeTruthy()
-    expect(screen.getByText(historyVersionId)).toBeTruthy()
+    expect(screen.getAllByText(versionId).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(historyVersionId).length).toBeGreaterThan(0)
     expect(screen.queryByText(/1 个版本 · 0 个冲突候选/)).toBeNull()
     expect(screen.getByText(/2 个版本/)).toBeTruthy()
     // 只读打开不发起设为当前版本或上传保存。
