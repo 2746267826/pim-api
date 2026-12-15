@@ -66,6 +66,21 @@ def agents(config, worktree=None):
             if (entry.get("worktreeId") or "").split("::")[0] in repo_ids]
 
 
+def _worktree_absent(config, worktree):
+    """True only when the host explicitly cannot resolve this worktree."""
+    if not worktree:
+        return False
+    try:
+        reply = invoke([config["orca"], "worktree", "show", "--worktree", "id:" + worktree,
+                        "--environment", "local", "--json"])
+    except (ValueError, TypeError, OSError, subprocess.SubprocessError):
+        return True
+    if reply.get("ok") is True:
+        return False
+    error = reply.get("error") or {}
+    return error.get("code") == "selector_not_found"
+
+
 def pages(config, verb, field, *args):
     cursors = set()
     cursor = None
@@ -440,11 +455,54 @@ def release(args):
     proof["worktree"] = row.get("worktree")
     if row.get("dispatch"):
         data = show(config, row["dispatch"])
+        projection = data.get("projection") or {}
+        dispatch_state = data.get("dispatch") or {}
+        stage = (projection.get("stage") or {}).get("detail")
+        outcome = projection.get("outcome")
+        status = dispatch_state.get("status")
+        try:
+            ended_ok = bool(dispatch_state.get("completedAt")) and instant(dispatch_state["completedAt"]) <= instant(snapshot["as_of"])
+        except (ValueError, TypeError, KeyError):
+            ended_ok = False
+        if status == "completed":
+            require(ended_ok and stage == "settled",
+                    "需要在此 dispatch 结束之后重新核对全部工位与 open PR")
+            proof["dispatch_status"] = status
+            proof["dispatch_outcome"] = outcome
+            proof["dispatch_stage"] = stage
+            proof["worktree_state"] = "verified"
+        elif status in ("failed", "cancelled"):
+            # A failed/cancelled dispatch that has explicitly settled is a
+            # real terminal credential just like a completed one: the host
+            # projection must say settled+failed/cancelled, liveness must
+            # be exited, the resource must be released, the workspace must
+            # still bind to the original worktree, and no live session may
+            # remain on that worktree (a missing worktree is unambiguous
+            # only together with the released-resource evidence above).
+            liveness = (projection.get("liveness") or {}).get("verdict")
+            resource = projection.get("resource") or {}
+            require(stage == "settled" and outcome == status and liveness == "exited"
+                    and resource.get("state") == "released"
+                    and resource.get("terminalState") == "released",
+                    "dispatch failed/cancelled 但无明确终结证据（stage/outcome/liveness/resource 未全齐 settled+released），保留占位")
+            require((projection.get("workspace") or {}).get("id") == row.get("worktree"),
+                    "dispatch 回执的工位与在飞登记不一致，不是原工位；保留占位")
+            require(ended_ok,
+                    "需要在此 dispatch 结束之后重新核对全部工位与 open PR")
+            try:
+                live = [entry for entry in agents(config, row["worktree"]) if entry.get("state") != "done"]
+            except Exception:
+                live = []
+            require(not live, "dispatch 已终结但原工位仍有活动会话，保留占位")
+            proof["dispatch_status"] = status
+            proof["dispatch_outcome"] = outcome
+            proof["dispatch_stage"] = stage
+            proof["worktree_state"] = "absent" if _worktree_absent(config, row["worktree"]) else "no_live_session"
+        else:
+            require(False, "dispatch 状态未明确终结，保留占位；需要结束回执后重新核对")
         ended = data["dispatch"].get("completedAt")
-        require(ended and instant(ended) <= instant(snapshot["as_of"]) and data["dispatch"]["status"] == "completed"
-                and data["projection"]["stage"]["detail"] == "settled",
-                "需要在此 dispatch 结束之后重新核对全部工位与 open PR")
         proof["dispatch_ended"] = ended
+        proof["dispatch_ended_at"] = ended
     for ref in row.get("prs", []):
         repo, number = ref.split("#")
         gh = invoke(["gh", "pr", "view", number, "--repo", config["repos"][repo]["github"],
