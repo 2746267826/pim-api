@@ -1,3 +1,4 @@
+import base64
 import copy
 import hashlib
 import itertools
@@ -17,6 +18,7 @@ from unittest.mock import patch
 
 import admit
 import catalog
+import client_snapshot
 import policy
 import store
 
@@ -475,6 +477,159 @@ class PolicyTests(unittest.TestCase):
         report = policy.plan(data)
         self.assertNotIn(repair["key"], report["repair_selected"])
         self.assertIn("contract", str(report["decisions"][0]["reasons"]))
+
+
+class ClientSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.path = "contract/modules/files.json"
+        shared_ref = {"$ref": "../shared.json#/components/schemas/Page"}
+        self.source = {"openapi": "3.0.1", "info": {"title": "PIM API files", "version": "1"},
+                       "paths": {"/api/v1/files/items": {"get": {"responses": {"200": shared_ref}},
+                                                         "post": {"responses": {"201": {}}}},
+                                 "/api/v1/files/unused": {"get": {"responses": {"200": {}}}}},
+                       "components": {"schemas": {"Unused": {"type": "string"}}}}
+        self.shared = {"paths": {}, "components": {"schemas": {"Page": {"type": "object"}}}}
+        self.document = {"openapi": "3.0.1", "info": {"title": "PIM API files", "version": "1"},
+                         "paths": {"/api/v1/files/items": {"get": {"responses": {"200": shared_ref}}}},
+                         "components": {}}
+        self.operations = {"schemaVersion": 1, "operations": [
+            {"method": "GET", "path": "/api/v1/files/items", "apiService": "listItems"}]}
+        self.upstream = {self.path: client_snapshot.encode(self.source),
+                         "contract/shared.json": client_snapshot.encode(self.shared)}
+        self.lock = {"schemaVersion": 1, "commit": PIN,
+                     "snapshotSha256": hashlib.sha256(client_snapshot.encode(self.document)).hexdigest(),
+                     "source": {"commit": PIN, "bytes": len(self.upstream[self.path]),
+                                "sha256": hashlib.sha256(self.upstream[self.path]).hexdigest(),
+                                "sourcePath": self.path,
+                                "sourceUrl": f"https://raw.githubusercontent.com/example/pim-api/{PIN}/{self.path}"}}
+        self.client = {self.path: client_snapshot.encode(self.document),
+                       "contract/shared.json": self.upstream["contract/shared.json"],
+                       "contract/locks/files.json": client_snapshot.encode(self.lock),
+                       "scripts/contract/operations/files.json": client_snapshot.encode(self.operations)}
+        self.shared_lock = {"schemaVersion": 1, "commit": PIN,
+                            "snapshotSha256": hashlib.sha256(self.upstream["contract/shared.json"]).hexdigest(),
+                            "source": {"commit": PIN, "bytes": len(self.upstream["contract/shared.json"]),
+                                       "sha256": hashlib.sha256(self.upstream["contract/shared.json"]).hexdigest(),
+                                       "sourcePath": "contract/shared.json",
+                                       "sourceUrl": f"https://raw.githubusercontent.com/example/pim-api/{PIN}/contract/shared.json"}}
+        self.client["contract/locks/shared.json"] = client_snapshot.encode(self.shared_lock)
+
+    def verify(self):
+        client_snapshot.verify("files", PIN, "example/pim-api",
+                               lambda path, source_pin=PIN: self.upstream[path],
+                               self.client.__getitem__, lambda source_pin: source_pin == PIN)
+
+    def test_projected_module_uses_fewer_operations_without_changing_the_source(self):
+        self.assertNotEqual(self.client[self.path], self.upstream[self.path])
+        self.verify()
+        self.assertIn("post", client_snapshot.load(self.upstream[self.path])["paths"]["/api/v1/files/items"])
+
+    def test_client_cannot_change_a_response_even_with_a_matching_snapshot_digest(self):
+        changed = copy.deepcopy(self.document)
+        changed["paths"]["/api/v1/files/items"]["get"]["responses"] = {"200": {"description": "invented"}}
+        self.client[self.path] = client_snapshot.encode(changed)
+        self.lock["snapshotSha256"] = hashlib.sha256(self.client[self.path]).hexdigest()
+        self.client["contract/locks/files.json"] = client_snapshot.encode(self.lock)
+        with self.assertRaisesRegex(ValueError, "不是固定 API 源的操作投影"):
+            self.verify()
+
+    def test_wrong_pin_source_identity_and_digest_are_rejected(self):
+        for field, value in (("commit", "b" * 40), ("sourcePath", "contract/modules/pc.json"),
+                             ("sourceUrl", "https://example.invalid/contract.json"),
+                             ("bytes", 1), ("sha256", "b" * 64)):
+            with self.subTest(field=field):
+                lock = copy.deepcopy(self.lock)
+                lock["source"][field] = value
+                self.client["contract/locks/files.json"] = client_snapshot.encode(lock)
+                with self.assertRaisesRegex(ValueError, "源与 reads pin 不符"):
+                    self.verify()
+
+    def test_shared_definition_drift_and_missing_proof_are_rejected(self):
+        self.client["contract/shared.json"] = b'{"paths":{},"components":{"schemas":{"Page":{"type":"string"}}}}'
+        with self.assertRaisesRegex(ValueError, "共享快照"):
+            self.verify()
+        self.client.pop("contract/locks/files.json")
+        with self.assertRaises(KeyError):
+            self.verify()
+
+    def test_unknown_operation_and_duplicate_json_keys_are_rejected(self):
+        self.operations["operations"][0]["path"] = "/api/v1/files/invented"
+        self.client["scripts/contract/operations/files.json"] = client_snapshot.encode(self.operations)
+        with self.assertRaisesRegex(ValueError, "操作不在固定源"):
+            self.verify()
+        self.client[self.path] = b'{"paths":{},"paths":{}}'
+        with self.assertRaisesRegex(ValueError, "JSON 键重复"):
+            self.verify()
+
+    def test_online_native_snapshot_preserves_writes_and_needs_no_authority_change(self):
+        entry = row("L07", "files", [self.path], "android", reads={"files": PIN}, pr_slot=True)
+        data = snapshot([], [occupied(entry, ["pim-android#167"])])
+        data["contracts"]["files"] = {PIN: {"state": "merged", "evidence": "merged source"}}
+        details = {"headRefOid": "b" * 40, "files": [{"path": self.path}]}
+        config = {"repos": {"pim-api": {"github": "example/pim-api"},
+                            "pim-android": {"github": "example/pim-android"}}}
+
+        def gh(argv):
+            route = argv[2]
+            if route == "repos/example/pim-api/git/ref/heads/master":
+                return {"object": {"sha": PIN}}
+            prefix = "repos/example/pim-android/contents/"
+            self.assertTrue(route.startswith(prefix))
+            path, query = route[len(prefix):].split("?")
+            self.assertEqual(query, "ref=" + details["headRefOid"])
+            content = self.client[path]
+            return {"type": "file", "encoding": "base64", "path": path, "size": len(content),
+                    "content": base64.b64encode(content).decode()}
+
+        def git(argv, **kwargs):
+            if argv[:5] == ["git", "-C", "/source", "merge-base", "--is-ancestor"]:
+                self.assertEqual(argv[5:], [PIN, PIN])
+                return SimpleNamespace(returncode=0)
+            self.assertEqual(argv[:4], ["git", "-C", "/source", "show"])
+            pin, path = argv[4].split(":")
+            self.assertEqual(pin, PIN)
+            return SimpleNamespace(stdout=self.upstream[path])
+
+        original = copy.deepcopy(entry)
+        with patch.object(admit, "invoke", side_effect=gh), patch.object(admit.subprocess, "run", side_effect=git):
+            admit.verify_contract_delta(entry, "pim-android#167", details, data, config, "/source")
+            self.assertEqual(entry, original)
+            data["contracts"]["files"][PIN]["state"] = "legacy-occupied"
+            with self.assertRaisesRegex(ValueError, "缺已合入的 reads pin"):
+                admit.verify_contract_delta(entry, "pim-android#167", details, data, config, "/source")
+        entry["repo"] = "pim-api"
+        with self.assertRaisesRegex(ValueError, "权威契约文件差量"):
+            admit.verify_contract_delta(entry, "pim-api#1", details, data, config, "/source")
+
+    def test_native_shared_and_fallback_deltas_still_need_authority_declarations(self):
+        entry = row("L07", "files", [self.path], "android", reads={"files": PIN})
+        for path in ("contract/shared.json", "contract/fallback.json"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "权威契约文件差量"):
+                admit.verify_contract_delta(entry, "pim-android#167", {"files": [{"path": path}]},
+                                            snapshot([]), {"repos": {}}, "/source")
+
+    def test_snapshot_digest_and_extra_local_schema_are_not_source_proof(self):
+        self.lock["snapshotSha256"] = "b" * 64
+        self.client["contract/locks/files.json"] = client_snapshot.encode(self.lock)
+        with self.assertRaisesRegex(ValueError, "lock 摘要"):
+            self.verify()
+        self.document["components"] = {"schemas": {"Invented": {"type": "boolean"}}}
+        self.client[self.path] = client_snapshot.encode(self.document)
+        self.lock["snapshotSha256"] = hashlib.sha256(self.client[self.path]).hexdigest()
+        self.client["contract/locks/files.json"] = client_snapshot.encode(self.lock)
+        with self.assertRaisesRegex(ValueError, "不是固定 API 源的操作投影"):
+            self.verify()
+
+    def test_shared_lock_needs_merged_source_and_matching_provenance(self):
+        self.shared_lock["commit"] = "b" * 40
+        self.client["contract/locks/shared.json"] = client_snapshot.encode(self.shared_lock)
+        with self.assertRaisesRegex(ValueError, "共享源不是已合入"):
+            self.verify()
+        self.shared_lock["commit"] = PIN
+        self.shared_lock["source"]["sha256"] = "b" * 64
+        self.client["contract/locks/shared.json"] = client_snapshot.encode(self.shared_lock)
+        with self.assertRaisesRegex(ValueError, "shared lock 来源"):
+            self.verify()
 
 
 class TransactionTests(unittest.TestCase):

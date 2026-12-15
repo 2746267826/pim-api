@@ -2,6 +2,7 @@
 """PIM 团队排队、占位和有回执的受管启动；无第三方依赖。"""
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import sys
 from itertools import chain
 from pathlib import Path
 
+import client_snapshot
 import store
 import catalog
 from policy import HEX, MODULES, capacity_holders, change_errors, currently_stopped, declaration, instant, is_repair_row, nonempty, pending_entries, pending_paths, plan, require, station_seats, stopped_writing, validate_snapshot
@@ -194,10 +196,42 @@ def contract_modules(details):
     return modules
 
 
-def verify_contract_delta(row, ref, details, snapshot):
+def verify_contract_delta(row, ref, details, snapshot, config=None, api_root=None):
     if row.get("kind") == "contract-sync":
         return
     actual = contract_modules(details)
+    if row.get("repo") in ("pim-android", "pim-windows") and actual and config:
+        require(api_root is not None, f"{ref} 缺 API 源仓")
+        for module in sorted(actual - {"shared", "fallback"}):
+            pin = row["reads"].get(module)
+            require(isinstance(pin, str) and HEX.fullmatch(pin)
+                    and snapshot["contracts"].get(module, {}).get(pin, {}).get("state") == "merged",
+                    f"{ref} 客户端 {module} 快照缺已合入的 reads pin")
+
+            def upstream(path, source_pin=pin):
+                return subprocess.run(["git", "-C", str(api_root), "show", source_pin + ":" + path],
+                                      capture_output=True, check=True, timeout=15).stdout
+
+            api_master = invoke(["gh", "api", "repos/" + config["repos"]["pim-api"]["github"]
+                                 + "/git/ref/heads/master"])["object"]["sha"]
+            require(isinstance(api_master, str) and HEX.fullmatch(api_master), "无法核实当前 API master")
+
+            def is_merged(source_pin):
+                return subprocess.run(["git", "-C", str(api_root), "merge-base", "--is-ancestor",
+                                       source_pin, api_master], capture_output=True, timeout=15).returncode == 0
+
+            def client(path):
+                source = config["repos"][row["repo"]]["github"]
+                response = invoke(["gh", "api", f"repos/{source}/contents/{path}?ref={details['headRefOid']}"])
+                require(isinstance(response, dict) and response.get("type") == "file"
+                        and response.get("encoding") == "base64" and response.get("path") == path
+                        and isinstance(response.get("content"), str), f"{ref} 客户端快照不可读：{path}")
+                content = base64.b64decode("".join(response["content"].split()), validate=True)
+                require(len(content) == response.get("size"), f"{ref} 客户端快照不完整：{path}")
+                return content
+
+            client_snapshot.verify(module, pin, config["repos"]["pim-api"]["github"], upstream, client, is_merged)
+            actual.remove(module)
     declared = set(row.get("changes", {}))
     require(actual == declared,
             f"{ref} 权威契约文件差量与 changes 不一致：实际 {sorted(actual)}，声明 {sorted(declared)}")
@@ -265,7 +299,8 @@ def verified_inputs(config, snapshot):
             if row.get("kind") == "contract-sync":
                 verify_sync(config, row, details)
             else:
-                verify_contract_delta(row, ref, details, snapshot)
+                verify_contract_delta(row, ref, details, snapshot, config,
+                                      actual[config["repos"]["pim-api"]["id"]]["path"])
         claimed_prs.update(row["prs"])
         if row.get("dispatch"):
             dispatches.add(row["dispatch"])
