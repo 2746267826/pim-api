@@ -132,8 +132,7 @@ public sealed class Q04PublicHttpsProbeAcceptanceTests
             Assert.Equal(10, result.ExitCode);
             Assert.Contains("stage=tls", result.Output);
             Assert.Equal(0, proxy.VersionRequestCount);
-            Assert.True(proxy.HandshakeFailureCount >= 1,
-                $"期望至少一次 TLS 握手失败，实际 HandshakeFailureCount={proxy.HandshakeFailureCount}");
+            await AssertAbortedBeforeAnyHttpRequestAsync(proxy);
         }
         finally
         {
@@ -177,8 +176,7 @@ public sealed class Q04PublicHttpsProbeAcceptanceTests
             Assert.Equal(10, result.ExitCode);
             Assert.Contains("stage=tls", result.Output);
             Assert.Equal(0, proxy.VersionRequestCount);
-            Assert.True(proxy.HandshakeFailureCount >= 1,
-                $"期望至少一次 TLS 握手失败，实际 HandshakeFailureCount={proxy.HandshakeFailureCount}");
+            await AssertAbortedBeforeAnyHttpRequestAsync(proxy);
         }
         finally
         {
@@ -221,8 +219,7 @@ public sealed class Q04PublicHttpsProbeAcceptanceTests
             Assert.Equal(10, result.ExitCode);
             Assert.Contains("stage=tls", result.Output);
             Assert.Equal(0, proxy.VersionRequestCount);
-            Assert.True(proxy.HandshakeFailureCount >= 1,
-                $"期望至少一次 TLS 握手失败，实际 HandshakeFailureCount={proxy.HandshakeFailureCount}");
+            await AssertAbortedBeforeAnyHttpRequestAsync(proxy);
         }
         finally
         {
@@ -424,6 +421,27 @@ public sealed class Q04PublicHttpsProbeAcceptanceTests
         Assert.False(string.IsNullOrWhiteSpace(version));
         Assert.True(root.GetProperty("capabilities").ValueKind == JsonValueKind.Array);
         return version!;
+    }
+
+    private static async Task AssertAbortedBeforeAnyHttpRequestAsync(TlsProbeProxy proxy)
+    {
+        // The probe process exits as soon as curl's own TLS stack rejects the
+        // certificate, while the proxy handles the connection on a background
+        // task: the server may only observe the client's abort a moment later.
+        // Wait (bounded) for that observation instead of racing it.
+        for (var attempt = 0; attempt < 200; attempt++)
+        {
+            if (proxy.HandshakeFailureCount >= 1)
+            {
+                return;
+            }
+
+            await Task.Delay(25);
+        }
+
+        Assert.True(
+            proxy.HandshakeFailureCount >= 1,
+            $"期望至少一次 TLS 中止（未进入 HTTP 请求），实际 HandshakeFailureCount={proxy.HandshakeFailureCount}");
     }
 
     private static string? HeaderValue(
@@ -672,21 +690,37 @@ public sealed class Q04PublicHttpsProbeAcceptanceTests
                     }
 
                     using var reader = new StreamReader(ssl, Encoding.ASCII, false, 1024, true);
-                    var requestLine = await reader.ReadLineAsync();
-                    if (string.IsNullOrWhiteSpace(requestLine))
-                    {
-                        return;
-                    }
-
+                    string requestLine;
                     var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                    string? line;
-                    while ((line = await reader.ReadLineAsync()) is not null && line.Length > 0)
+                    try
                     {
-                        var separator = line.IndexOf(':');
-                        if (separator > 0)
+                        var firstLine = await reader.ReadLineAsync();
+                        if (string.IsNullOrWhiteSpace(firstLine))
                         {
-                            headers[line[..separator].Trim()] = line[(separator + 1)..].Trim();
+                            Interlocked.Increment(ref _handshakeFailureCount);
+                            return;
                         }
+
+                        requestLine = firstLine;
+                        string? line;
+                        while ((line = await reader.ReadLineAsync()) is not null && line.Length > 0)
+                        {
+                            var separator = line.IndexOf(':');
+                            if (separator > 0)
+                            {
+                                headers[line[..separator].Trim()] = line[(separator + 1)..].Trim();
+                            }
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        // When the client aborts right after rejecting the
+                        // certificate, .NET may already have completed the
+                        // server handshake and only surface the abort (alert /
+                        // EOF) on this first read. That is still a TLS abort
+                        // that never became an HTTP business request.
+                        Interlocked.Increment(ref _handshakeFailureCount);
+                        return;
                     }
 
                     var parts = requestLine.Split(' ');
