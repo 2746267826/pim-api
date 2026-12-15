@@ -134,7 +134,7 @@ public sealed class R04RestMultiStatusFilterAcceptanceTests
         var data = AssertPagedOk(result);
         Assert.Equal(4, data.GetProperty("totalCount").GetInt32());
         Assert.Equal(
-            ["r04-a-open-1", "r04-a-open-2", "r04-a-proc-1", "r04-a-proc-2"],
+            new[] { "r04-a-open-1", "r04-a-open-2", "r04-a-proc-1", "r04-a-proc-2" },
             TitlesOf(data));
         Assert.All(
             data.GetProperty("items").EnumerateArray(),
@@ -149,11 +149,11 @@ public sealed class R04RestMultiStatusFilterAcceptanceTests
         var duplicated = AssertPagedOk(await GetRawAsync(
             "status=NEEDS-ACTION&status=NEEDS-ACTION&page=1&pageSize=100"));
         Assert.Equal(2, duplicated.GetProperty("totalCount").GetInt32());
-        Assert.Equal(["r04-a-open-1", "r04-a-open-2"], TitlesOf(duplicated));
+        Assert.Equal(new[] { "r04-a-open-1", "r04-a-open-2" }, TitlesOf(duplicated));
 
         var single = AssertPagedOk(await GetRawAsync("status=COMPLETED&page=1&pageSize=100"));
         Assert.Equal(1, single.GetProperty("totalCount").GetInt32());
-        Assert.Equal(["r04-a-done"], TitlesOf(single));
+        Assert.Equal(new[] { "r04-a-done" }, TitlesOf(single));
 
         // owner 隔离：并集里不得混入 B 的任务（B 恰好也有一条 NEEDS-ACTION）。
         Assert.DoesNotContain("r04-b-open", TitlesOf(duplicated));
@@ -201,7 +201,7 @@ public sealed class R04RestMultiStatusFilterAcceptanceTests
                 .OrderBy(title => title, StringComparer.Ordinal)
                 .ToArray());
         Assert.Equal(
-            ["CANCELLED", "COMPLETED", "IN-PROCESS", "NEEDS-ACTION"],
+            new[] { "CANCELLED", "COMPLETED", "IN-PROCESS", "NEEDS-ACTION" },
             items.Select(item => item.GetProperty("status").GetString()!)
                 .Distinct()
                 .OrderBy(status => status, StringComparer.Ordinal)
