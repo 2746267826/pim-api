@@ -2,6 +2,7 @@ import { useEffect, useMemo } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { QueryClient, UseQueryResult } from '@tanstack/react-query'
 import { ApiError, apiGet } from '@/api/client'
+import { authSessionRevision } from '@/lib/auth-session-revision'
 import { deferredIntervalMs } from '@/lib/polling'
 import { pcApi } from './api'
 import { parseUtcMs } from './components/timeline-model'
@@ -169,32 +170,52 @@ export function queryErrorText(error: unknown, fallback: string): string {
 /**
  * 成功结果备份：保存到 QueryClient 层（按查询键去掉末尾参数后的前缀分桶），remount 后仍可读。
  * 每桶保留最近一次成功 data；精确键无 data 时回退到桶内备份。
+ * 备份按账号/服务器代际隔离：auth-session 代际变化（登出/登录/切换服务器）时
+ * 在读取备份前同步清空，上一账号的备份不会串入新账号的首次加载或失败窗口。
+ * 代际仅为内存计数器，不含 token 或用户信息。
  */
-const retainedStore = new WeakMap<QueryClient, Map<string, unknown>>()
+interface RetainedStore {
+  generation: number
+  buckets: Map<string, unknown>
+}
+
+const retainedStore = new WeakMap<QueryClient, RetainedStore>()
 
 /**
  * 备份桶键：查询键去掉末尾的可变参数段，同类查询共用一份备份。
  * - 末尾是布尔 force 时去掉它（保留该 force 之前的完整范围键）；
- * - 否则去掉最后一个字符串参数（日期/范围键）。须与下方各 hook 的查询键形状对应。
+ * - browserDaily 的键末尾是 from/to 两个范围参数，须一起去掉（只去最后一个会把
+ *   备份误分到旧 from 上：改 to 时串到旧范围、改 from 时又读不到备份）；
+ * - 两段单例键（如 category-dictionary）没有可变尾参，整键即桶，不得因不足三段被丢弃；
+ * - 其余情形去掉最后一个参数段（日期/范围键）。须与下方各 hook 的查询键形状对应。
  */
-function retainedBucketKey(queryKey: readonly unknown[]): string | null {
+export function retainedBucketKey(queryKey: readonly unknown[]): string | null {
   if (queryKey.length < 2) return null
   const last = queryKey[queryKey.length - 1]
   if (typeof last === 'boolean') return JSON.stringify(queryKey.slice(0, -1))
-  if (queryKey.length < 3) return null
+  if (queryKey[0] === 'pc' && queryKey[1] === 'browser' && queryKey[2] === 'daily' && queryKey.length >= 5) {
+    return JSON.stringify(queryKey.slice(0, 3))
+  }
+  if (queryKey.length === 2) return JSON.stringify(queryKey)
   return JSON.stringify(queryKey.slice(0, -1))
 }
 
 function useRetainedQueryData<T>(query: UseQueryResult<T, Error>, queryKey: readonly unknown[]) {
   const queryClient = useQueryClient()
-  const bucket = useMemo(() => {
-    let store = retainedStore.get(queryClient)
-    if (!store) {
-      store = new Map<string, unknown>()
-      retainedStore.set(queryClient, store)
+  const store = useMemo(() => {
+    let entry = retainedStore.get(queryClient)
+    if (!entry) {
+      entry = { generation: authSessionRevision(), buckets: new Map<string, unknown>() }
+      retainedStore.set(queryClient, entry)
     }
-    return store
+    return entry
   }, [queryClient])
+  const generation = authSessionRevision()
+  if (store.generation !== generation) {
+    store.generation = generation
+    store.buckets.clear()
+  }
+  const bucket = store.buckets
   const bucketKey = retainedBucketKey(queryKey)
   const queryData = query.data
   useEffect(() => {

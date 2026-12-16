@@ -9,8 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createElement, type ReactNode } from 'react'
 import { cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { businessDayOf, businessDayRange, todayBusinessDay } from '@/lib/businessDay'
-import { clearTokens } from '@/api/client'
+import { businessDayOf, businessDayRange, businessDayShift, todayBusinessDay } from '@/lib/businessDay'
+import { clearTokens, setTokens } from '@/api/client'
 import { setApiBase } from '@/lib/apiBase'
 import { pcApi } from './api'
 import {
@@ -21,10 +21,13 @@ import {
   missingSegmentMinutes,
   parseQualityMissingSegments,
   pcQualityPath,
+  retainedBucketKey,
   trackerHealthLatestPath,
   useAppUsage,
+  useBrowserDaily,
   useBrowserSummary,
   useBrowserTimeline,
+  useCategoryDictionary,
   usePcSummary,
   usePcQuality,
   useTrackerHealthLatest,
@@ -351,6 +354,25 @@ describe('P03 失败局部保留已加载内容', () => {
     second.unmount()
   })
 
+  it('跨账号切换后旧备份不串用（Minor-B）：同 QueryClient 新代际首次失败不显示上一账号数据', async () => {
+    const client = newClient()
+    setTokens('account-a-access', 'account-a-refresh')
+    stubFetchByPath(() => envelope(qualityWithGaps))
+    const first = renderHook(() => usePcQuality('2026-09-27'), { wrapper: queryWrapper(client) })
+    await waitFor(() => expect(first.result.current.data).toBeDefined())
+    first.unmount()
+    // 登出并换账号登录：auth-session 代际递增，备份须同步失效（仅计数值变化，不涉及 token 内容断言）
+    clearTokens()
+    setTokens('account-b-access', 'account-b-refresh')
+    stubFetchByPath(() => errorEnvelope(500, 'boom-b'))
+    const second = renderHook(() => usePcQuality('2026-09-28'), { wrapper: queryWrapper(client) })
+    await waitFor(() => expect(second.result.current.isError).toBe(true))
+    expect(second.result.current.data).toBeUndefined()
+    expect(second.result.current.showingRetainedData).toBe(false)
+    expect(second.result.current.isPlaceholderData).toBe(false)
+    second.unmount()
+  })
+
   it('无任何成功数据时失败不伪造内容（data 为 undefined）', async () => {
     stubFetchByPath(() => errorEnvelope(500, 'boom'))
     const hook = renderHook(() => usePcQuality('2026-09-27'), { wrapper: queryWrapper(newClient()) })
@@ -394,10 +416,180 @@ describe('P03 失败局部保留已加载内容', () => {
   })
 })
 
+describe('Minor-C retainedBucketKey 桶边界与跨 remount 备份', () => {
+  it('browserDaily 桶去掉 from/to 两个范围段：改新范围不绑定旧 from', () => {
+    expect(retainedBucketKey(['pc', 'browser', 'daily', '2026-09-21', '2026-09-27']))
+      .toBe(JSON.stringify(['pc', 'browser', 'daily']))
+    expect(retainedBucketKey(['pc', 'browser', 'daily', '2026-09-01', '2026-09-07']))
+      .toBe(retainedBucketKey(['pc', 'browser', 'daily', '2026-09-21', '2026-09-27']))
+  })
+
+  it('category-dictionary 两段单例键整键成桶，不再无备份；单段/空键仍无桶', () => {
+    expect(retainedBucketKey(['pc', 'category-dictionary']))
+      .toBe(JSON.stringify(['pc', 'category-dictionary']))
+    expect(retainedBucketKey(['pc'])).toBeNull()
+    expect(retainedBucketKey([])).toBeNull()
+  })
+
+  it('既有桶形状不回归：force 键保留完整范围段，日期键去掉末段', () => {
+    expect(retainedBucketKey(['pc', 'summary', '2026-09-27', false]))
+      .toBe(JSON.stringify(['pc', 'summary', '2026-09-27']))
+    expect(retainedBucketKey(['pc', 'quality', '2026-09-27']))
+      .toBe(JSON.stringify(['pc', 'quality']))
+    expect(retainedBucketKey(['pc', 'browser', 'summary', '2026-09-21~2026-09-27']))
+      .toBe(JSON.stringify(['pc', 'browser', 'summary']))
+  })
+
+  it('分类字典跨 remount 备份可读（两段键边界）：挂起重挂先显示旧字典', async () => {
+    const client = newClient()
+    const dictionary = [{ id: 'd1', name: '编程', color: '#123456' }]
+    stubFetchByPath(() => envelope(dictionary))
+    const first = renderHook(() => useCategoryDictionary(), { wrapper: queryWrapper(client) })
+    await waitFor(() => expect(first.result.current.data).toEqual(dictionary))
+    first.unmount()
+    // 清 TanStack 缓存只留备份层：单例键同键重挂本会被缓存命中，挡不住桶断裂回归
+    client.clear()
+    let resolveFetch: ((r: Response) => void) | null = null
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { resolveFetch = resolve })))
+    const second = renderHook(() => useCategoryDictionary(), { wrapper: queryWrapper(client) })
+    await waitFor(() => {
+      expect(second.result.current.data).toEqual(dictionary)
+      expect(second.result.current.showingRetainedData || second.result.current.isPlaceholderData).toBe(true)
+    })
+    resolveFetch!(envelope(dictionary))
+    second.unmount()
+  })
+
+  it('浏览器日趋势跨 remount 改 from/to 后备份仍可读（桶边界）：挂起重挂先显示旧范围行', async () => {
+    const client = newClient()
+    const rows = [{ date: '2026-09-27', host: 'a.example.com', focusMs: 1000, visitCount: 1, runMs: 0, mediaMs: 0 }]
+    stubFetchByPath(() => envelope(rows))
+    const first = renderHook(() => useBrowserDaily('2026-09-21', '2026-09-27'), { wrapper: queryWrapper(client) })
+    await waitFor(() => expect(first.result.current.data).toEqual(rows))
+    first.unmount()
+    let resolveFetch: ((r: Response) => void) | null = null
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { resolveFetch = resolve })))
+    const second = renderHook(() => useBrowserDaily('2026-09-01', '2026-09-07'), { wrapper: queryWrapper(client) })
+    await waitFor(() => {
+      expect(second.result.current.data).toEqual(rows)
+      expect(second.result.current.showingRetainedData || second.result.current.isPlaceholderData).toBe(true)
+    })
+    resolveFetch!(envelope(rows))
+    second.unmount()
+  })
+})
+
 describe('P03 页面渲染（复审 Minor-5 / Minor-1 / Minor-7 / Important-1）', () => {
   function pageElement(node: ReactNode, client: QueryClient) {
     return createElement(QueryClientProvider, { client }, node)
   }
+
+  const summaryWithTimeline = {
+    keystats: null,
+    heatmap: [],
+    timeline: [{
+      start: '2026-09-27T03:00:00.0400000+00:00',
+      end: '2026-09-27T03:30:00.0400000+00:00',
+      durationMinutes: 30,
+      appName: 'code',
+      windowTitle: 'main.ts',
+      categoryName: '编程/折腾',
+      categoryColor: '#6B5EE4',
+      classificationConfidence: 1,
+    }],
+    sessions: [],
+    metrics: {
+      totalRecordedDuration: '7h 07m',
+      activeInputDuration: '',
+      idleDuration: '',
+      sessionCount: 0,
+      activeAppCount: 0,
+      totalKeyPresses: 0,
+      totalClicks: 0,
+      appSwitchCount: 0,
+      switchFrequency: 0,
+      mostFocusedApp: '',
+      keyClickRatio: 0,
+    },
+    categories: [],
+  }
+
+  const emptySummary = { keystats: null, heatmap: [], timeline: [], sessions: [], metrics: null, categories: [] }
+
+  /** PC 页分发 stub：summary 可返回挂起的 Promise 以冻结加载窗口，其余端点按既有用例同样应答。 */
+  function stubPcPageFetch(summary: () => Response | Promise<Response>, health: unknown) {
+    calls = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input))
+        calls.push({
+          url: String(input),
+          method: init?.method ?? 'GET',
+          body: typeof init?.body === 'string' ? JSON.parse(init.body) : null,
+        })
+        if (url.pathname.endsWith('/pc/summary')) return summary()
+        if (url.pathname.endsWith('/pc/quality')) return envelope(qualityWithGaps)
+        if (url.pathname.endsWith('/tracker/health/latest')) return envelope(health)
+        if (url.pathname.endsWith('/activity-analysis')) return envelope({ date: '2026-09-27', blockMinutes: 60, blocks: [] })
+        if (url.pathname.includes('/aggregation/')) return envelope({ items: [] })
+        if (url.pathname.endsWith('/productivity/dashboard')) return envelope({ todayScore: 0, productiveHours: 0, distractingHours: 0, neutralHours: 0, targetHours: 0, goalMet: false, weeklyTrend: [] })
+        return envelope([])
+      }),
+    )
+  }
+
+  it('Minor-A 加载中：摘要瓦片骨架+加载说明与时间线骨架+新业务日副标题同现，无保留标注', async () => {
+    let resolveSummary: ((r: Response) => void) | null = null
+    let summaryCalls = 0
+    stubPcPageFetch(() => {
+      summaryCalls += 1
+      if (summaryCalls === 1) return new Promise<Response>((resolve) => { resolveSummary = resolve })
+      return envelope(emptySummary)
+    }, { deviceId: 'dev-a', browserConnected: true, browserHeartbeatAgeSeconds: 30, reportedAt: '2026-09-27T10:00:00.000Z' })
+    render(pageElement(createElement(PcTrackerPage), newClient()))
+    await waitFor(() => expect(screen.getByText('正在加载所选业务日的记录…')).toBeTruthy())
+    expect(screen.queryByText('记录时长')).toBeNull()
+    expect(screen.queryByText(/显示上一次成功加载的摘要/)).toBeNull()
+    expect(screen.queryByText(/显示上一次成功加载的时间线/)).toBeNull()
+    expect(document.querySelector('[aria-label="时间线加载中"]')).toBeTruthy()
+    expect(screen.getByText(`业务日 ${todayBusinessDay()}（+08:00 墙钟）`)).toBeTruthy()
+    resolveSummary!(envelope(emptySummary))
+    await waitFor(() => expect(screen.getByText('记录时长')).toBeTruthy())
+  })
+
+  it('Minor-A 保留旧值：切换业务日加载窗口内瓦片保留旧值并标注，时间线副标题标注保留且旧时间条仍可见', async () => {
+    let hang = false
+    let resolveSummary: ((r: Response) => void) | null = null
+    stubPcPageFetch(() => {
+      if (!hang) return envelope(summaryWithTimeline)
+      return new Promise<Response>((resolve) => { resolveSummary = resolve })
+    }, { deviceId: 'dev-b', browserConnected: false, browserHeartbeatAgeSeconds: 3600, reportedAt: '2026-09-27T10:00:00.000Z' })
+    render(pageElement(createElement(PcTrackerPage), newClient()))
+    const firstDay = todayBusinessDay()
+    await waitFor(() => expect(screen.getByText('7h 07m')).toBeTruthy())
+    expect(screen.getByText(`业务日 ${firstDay}（+08:00 墙钟）`)).toBeTruthy()
+    expect(screen.queryByText(/显示上一次成功加载的摘要/)).toBeNull()
+    expect(screen.queryByText(/显示上一次成功加载的时间线/)).toBeNull()
+    hang = true
+    fireEvent.click(screen.getByLabelText('前一天'))
+    await waitFor(() => expect(screen.getByText(/显示上一次成功加载的摘要/)).toBeTruthy())
+    expect(screen.getByText('记录时长')).toBeTruthy()
+    expect(screen.getByText('7h 07m')).toBeTruthy()
+    expect(screen.getByText(`业务日 ${businessDayShift(firstDay, -1)}（+08:00 墙钟）· 显示上一次成功加载的时间线`)).toBeTruthy()
+    expect(screen.getAllByText(/编程\/折腾/).length).toBeGreaterThan(0)
+    expect(document.querySelector('[aria-label="时间线加载中"]')).toBeNull()
+    resolveSummary!(envelope(summaryWithTimeline))
+  })
+
+  it('Minor-C 已连接一行：最后心跳、设备与「仅反映最近上报设备」限定同行', async () => {
+    stubPcPageFetch(() => envelope(emptySummary), { deviceId: 'dev-a', browserConnected: true, browserHeartbeatAgeSeconds: 30, reportedAt: '2026-09-27T10:00:00.000Z' })
+    render(pageElement(createElement(PcTrackerPage), newClient()))
+    await waitFor(() => expect(screen.getByText('浏览器已连接')).toBeTruthy())
+    const row = screen.getByText(/最后心跳 2026-09-27 17:59/)
+    expect(row.textContent).toContain('设备 dev-a')
+    expect(row.textContent).toContain('仅反映最近上报的设备，不能代表多设备整体连接情况')
+  })
 
   it('电脑记录页：缺口卡含尾部断档与整小时粒度文案，断开摘要与最近设备提示可见（Minor-1/3）', async () => {
     stubFetchByPath((url) => {
