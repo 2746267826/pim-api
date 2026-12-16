@@ -347,8 +347,11 @@ export function PcTrackerPage() {
       )}
 
       {/* 今日复盘摘要瓦片（仅单日：summary 接口只接受 date） */}
-      {mode === 'day' && (summary.isLoading ? (
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">{Array.from({ length: 5 }, (_, i) => <Skeleton key={i} className="h-20" />)}</div>
+      {mode === 'day' && (summary.isLoading && !summary.data ? (
+        <div>
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">{Array.from({ length: 5 }, (_, i) => <Skeleton key={i} className="h-20" />)}</div>
+          <p className="mt-2 text-[11px] text-text-4">正在加载所选业务日的记录…</p>
+        </div>
       ) : (
         <>
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
@@ -358,6 +361,9 @@ export function PcTrackerPage() {
             <SummaryTile label="点击总数" value={(ks?.totalClicks ?? 0).toLocaleString()} countValue={ks?.totalClicks} />
             <SummaryTile label="待处理建议" value={String(suggestions.filter((s) => s.status === 'pending').length)} warn={suggestions.some((s) => s.status === 'pending')} />
           </div>
+          {panelRetained(summary) && (
+            <p className="mt-2 text-[11px] text-text-4">显示上一次成功加载的摘要，新业务日结果尚未返回。</p>
+          )}
           <p className="mt-2 text-[11px] text-text-4">
             以上指标来自电脑窗口/键鼠采集（多设备累计）；浏览器站点时长不在此页显示、不与此处相加。
           </p>
@@ -454,7 +460,7 @@ export function PcTrackerPage() {
       {mode === 'day' && (
         <CategoryTimeline
           timeline={summary.data?.timeline}
-          loading={summary.isLoading}
+          loading={summary.isLoading && !summary.data}
           /*
            * 错误信息必须显式提取：无数据时失败必须可见（组件会把失败显示成空态）。
            * 已有保留数据时不再向组件报 error——组件在 error 时会隐藏已加载的时间条，
@@ -465,7 +471,11 @@ export function PcTrackerPage() {
               ? queryErrorText(summary.error, '无法获取该业务日的记录')
               : null
           }
-          subtitle={`业务日 ${date}（+08:00 墙钟）`}
+          subtitle={
+            panelRetained(summary)
+              ? `业务日 ${date}（+08:00 墙钟）· 显示上一次成功加载的时间线`
+              : `业务日 ${date}（+08:00 墙钟）`
+          }
         />
       )}
 
@@ -742,7 +752,7 @@ function BrowserConnectionSummary({ health }: { health: ReturnType<typeof useTra
     return (
       <span className="inline-flex flex-wrap items-center gap-1.5">
         <StatusBadge tone="ok" dot={false}>浏览器已连接</StatusBadge>
-        <span className="tnum">最后心跳 {heartbeat}{device}{retainedNote}</span>
+        <span className="tnum">最后心跳 {heartbeat}{device}{retainedNote}；仅反映最近上报的设备，不能代表多设备整体连接情况</span>
       </span>
     )
   }
