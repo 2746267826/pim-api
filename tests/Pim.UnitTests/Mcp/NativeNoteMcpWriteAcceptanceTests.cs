@@ -13,8 +13,11 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Pim.Api.Endpoints;
+using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
+using Pim.Infrastructure.Notes;
 using Pim.Module.Mcp.Services;
+using Pim.Module.NoteTaskSuggestions.Services;
 using Pim.UnitTests.Api;
 using Pim.UnitTests.Harness.RealDb;
 using Pim.UnitTests.Notes;
@@ -257,6 +260,11 @@ public sealed class NativeNoteMcpWriteAcceptanceTests
     {
         var builder = WebApplication.CreateBuilder();
         builder.Services.AddAuthorization();
+        builder.Services.AddScoped<NativeNoteMcpService>();
+        builder.Services.AddScoped<NoteTaskSuggestionService>();
+        builder.Services.AddScoped<NoteMcpOperationStore>();
+        builder.Services.AddScoped<ICurrentUserService>(_ =>
+            throw new InvalidOperationException("Route inventory does not resolve services."));
         using var app = builder.Build();
         app.MapNoteMcpEndpoints();
 
@@ -378,9 +386,9 @@ public sealed class NativeNoteMcpWriteAcceptanceTests
             try
             {
                 var userA = await AuthRegistrationTestHost.SeedAndLoginAsync(factory,
-                    "native-note-write-a-" + Guid.NewGuid().ToString("N"), "admin");
+                    "r05-mcp-a-" + Guid.NewGuid().ToString("N"), "admin");
                 var userB = await AuthRegistrationTestHost.SeedAndLoginAsync(factory,
-                    "native-note-write-b-" + Guid.NewGuid().ToString("N"));
+                    "r05-mcp-b-" + Guid.NewGuid().ToString("N"));
                 var restA = AuthRegistrationTestHost.Authed(factory, userA.AccessToken);
                 var restB = AuthRegistrationTestHost.Authed(factory, userB.AccessToken);
                 var mcpARead = await CreateMcpClientAsync(restA, factory,
