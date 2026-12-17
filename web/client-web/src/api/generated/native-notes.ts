@@ -8198,7 +8198,7 @@ export interface components {
             verified: boolean;
         };
         /** @enum {string} */
-        NoteDerivedSourceKind: "TextBlock" | "TranscriptSegment" | "Photo" | "InkPreview";
+        NoteDerivedSourceKind: "TextBlock" | "TranscriptSegment" | "Photo" | "InkPreview" | "AudioSegment";
         NoteDerivedSourceReceiptDto: {
             asrReceiptKind?: string | null;
             bindings: components["schemas"]["NoteDerivedReceiptBindingDto"][];
@@ -8220,12 +8220,13 @@ export interface components {
         };
         NoteDerivedStepDto: {
             attempts: components["schemas"]["NoteDerivedAttemptDto"][];
+            dependsOn: string[];
             key: string;
             kind: components["schemas"]["NoteDerivedStepKind"];
             status: string;
         };
         /** @enum {string} */
-        NoteDerivedStepKind: "ImageEvidence" | "RecordSynthesis" | "AnalysisSynthesis";
+        NoteDerivedStepKind: "ImageEvidence" | "AudioBatchEvidence" | "RecordSynthesis" | "AnalysisSynthesis";
         NoteDerivedStepReceiptDto: {
             /** Format: uuid */
             aiCallLogId?: string | null;

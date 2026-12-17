@@ -4990,7 +4990,8 @@
           "TextBlock",
           "TranscriptSegment",
           "Photo",
-          "InkPreview"
+          "InkPreview",
+          "AudioSegment"
         ],
         "type": "string"
       },
@@ -5073,6 +5074,12 @@
             },
             "type": "array"
           },
+          "dependsOn": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "key": {
             "type": "string"
           },
@@ -5085,6 +5092,7 @@
         },
         "required": [
           "attempts",
+          "dependsOn",
           "key",
           "kind",
           "status"
@@ -5094,6 +5102,7 @@
       "NoteDerivedStepKind": {
         "enum": [
           "ImageEvidence",
+          "AudioBatchEvidence",
           "RecordSynthesis",
           "AnalysisSynthesis"
         ],
