@@ -114,7 +114,6 @@ public sealed class NoteProcessingService(
         try
         {
             var version = await materials.GetAsync(owner, versionId, ct);
-            if (version.Upload.Phase != "Uploaded" || !version.Upload.IsCurrent) return null;
             if (await materials.GetMcpNoteStatusAsync(owner, version.Upload.NoteId, ct) != "Active")
                 return null;
             var existing = await processing.TryReadAsync(owner,
@@ -123,7 +122,14 @@ public sealed class NoteProcessingService(
             // note into an automatic paid operation. The processing page remains the explicit
             // entry point for that note.
             if (existing?.AutomaticStartDeferred == true)
-                return null;
+            {
+                var existingAsr = await asrTasks.TryReadInitialForVersionAsync(owner, versionId, ct);
+                var existingDerived = await derivedTasks.TryReadInitialForVersionAsync(owner,
+                    versionId, ct);
+                if (existingAsr is null && existingDerived is null)
+                    return await BuildStatusAsync(owner, version, existing,
+                        existing.AutoProcessingEnabled, ct);
+            }
             // A recycle stop is sticky until the user explicitly starts processing after a
             // restore. Automatic reconciliation must never clear it or resume by itself.
             if (existing is { RecycleStopped: true } or { ResumePending: true })
@@ -333,6 +339,11 @@ public sealed class NoteProcessingService(
             var asrCreated = asrState is not null;
             var derivedCreated = derivedState is not null;
             var allRequiredCreated = (!hasAudio || asrCreated) && derivedCreated;
+            // A deferred automatic evaluation may only repair or complete a child chain that was
+            // already persisted. It must never turn a later settings change into a retroactive
+            // paid start for a material that had no child chain at evaluation time.
+            if (automatic && state.AutomaticStartDeferred && !asrCreated && !derivedCreated)
+                return await BuildStatusAsync(owner, version, state, autoEnabled, lockedCt);
             // A record with an authorization snapshot or start timestamp already owns its child
             // chains. Later target/authorization drift must not rewrite it back to a pending or
             // not-started explanation; execution-time consent checks still stop paid calls.
@@ -364,7 +375,7 @@ public sealed class NoteProcessingService(
                         "请先在笔记处理设置中核对当前目标并确认持续授权，再通过 MCP 发起处理");
                 if (automatic) state.AutomaticStartDeferred = true;
                 return await SavePendingAsync(state, "standing_authorization_required",
-                    "账号默认处理目标已变化或持续授权无效；请在设置中核对当前目标、材料范围与可能费用后重新开启",
+                    "账号默认处理目标已变化或持续授权无效；请在设置中核对当前目标、材料范围与可能费用后重新开启，并从处理页手动发起",
                     lockedCt);
             }
 

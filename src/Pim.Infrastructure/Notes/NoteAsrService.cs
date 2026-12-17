@@ -364,8 +364,15 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         {
             var hasActiveLease = await db.NoteAsrLeases.AsNoTracking().AnyAsync(l =>
                 l.OwnerId == owner && l.AttemptId == retryAttempt.Id && l.Status == "Active", ct);
+            var stoppedAttempt = before.StopRequested && retryAttempt.StopRequested &&
+                retryAttempt.State is "Failed" or "Unknown" or "Queued";
+            var partialSucceededAttempt = retryAttempt.State == "Succeeded" && before.StopRequested &&
+                request.SegmentIndexes.All(index => index >= 0 && index < before.Steps.Count &&
+                    before.Steps[index].Current.Status is not ("Succeeded" or "Running"));
+            var recoverableState = retryAttempt.State is "Failed" or "Unknown" or "Queued" ||
+                stoppedAttempt || partialSucceededAttempt;
             if (!AttemptIdentityMatches(before, retryAttempt) ||
-                hasActiveLease || retryAttempt.State is not ("Failed" or "Unknown" or "Queued"))
+                hasActiveLease || !recoverableState)
                 throw new DomainException(40901, "执行快照未处于可人工恢复状态，原记录保留");
         }
         var retryIntent = retryAttempt is null ? null : new NoteAsrRetryIntent
@@ -386,7 +393,9 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             if (state.Revision != request.ExpectedRevision) throw new DomainException(40901, "任务进度已变化，请刷新后核对");
             if (state.Retries.Count >= 50) throw new DomainException(41301, "本任务恢复次数已达50，原结果保留");
             foreach (var index in request.SegmentIndexes)
-                if (index < 0 || index >= state.Steps.Count || state.Steps[index].Current.Status is "Succeeded" or "Running" ||
+                if (index < 0 || index >= state.Steps.Count || state.Steps[index].Current.Status == "Succeeded" ||
+                    (state.Steps[index].Current.Status == "Running" &&
+                        !(state.StopRequested && retryAttempt?.StopRequested == true)) ||
                     state.Steps[index].Attempts.Count >= 10) throw new DomainException(40901, "不能重跑成功/执行中分片，或已达单片10次上限");
             foreach (var index in request.SegmentIndexes)
             {

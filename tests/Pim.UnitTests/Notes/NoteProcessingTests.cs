@@ -1135,7 +1135,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
             owner.UserId, material.VersionId, CancellationToken.None);
         Assert.Equal(duplicateDerivedId, canonicalDerived?.Request.TaskId);
         var directory = await Data<NativeNoteDirectoryPageDto>(
-            await client.GetAsync("/api/v1/native-notes/directory?limit=100"));
+            await client.GetAsync("/api/v1/native-notes/directory?limit=50"));
         var summary = Assert.Single(directory.Items,
             item => item.NoteId == material.NoteId).Processing;
         Assert.NotEqual(NoteProcessingChainState.PendingStart, summary.TranscriptionState);
