@@ -369,6 +369,8 @@ public sealed class DeviceScopeRealDbTests
                 DeviceScopedTables.UsageSessions,
                 DeviceScopedTables.UsageSummaries,
                 DeviceScopedTables.LocationPoints,
+                DeviceScopedTables.LocationPointRevisions,
+                DeviceScopedTables.LocationSegmentMerges,
                 DeviceScopedTables.SyncBatches,
                 "diagnostic_events",
                 DeviceScopedTables.ForensicEvents,
