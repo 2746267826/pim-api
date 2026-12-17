@@ -506,6 +506,64 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ProviderTimeoutAfterPersistedSendIntentStaysKnownAndRetryable()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var asr = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(AsrRoute,
+            new StartNoteAsrRequest(Guid.NewGuid(), _owner, material.VersionId, _asrConsent, "zh")));
+        using (var asrScope = _factory.Services.CreateScope())
+            await asrScope.ServiceProvider.GetRequiredService<NoteAsrJob>()
+                .RunAsync(_owner, asr.TaskId, default);
+
+        var task = await Data<NoteDerivedTaskDto>(await _client.PostAsJsonAsync(DerivedRoute,
+            new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId,
+                asr.TaskId, _consent)));
+        Interlocked.Exchange(ref _calls, 0);
+
+        using var scope = _factory.Services.CreateScope();
+        var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        await db.AiModelProfiles.Where(x => x.Id == _generationModel.Id)
+            .ExecuteUpdateAsync(update => update.SetProperty(x => x.TimeoutSeconds, 4));
+
+        var initialState = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        var imageStep = initialState.Steps.Single(x => x.Key == "image-batch:0001");
+        var dispatchIntentPersisted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var job = CreateJob(scope.ServiceProvider, beforeProviderDispatchProbe: async (key, token) =>
+        {
+            if (key != imageStep.Key) return;
+            dispatchIntentPersisted.TrySetResult(true);
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+        });
+
+        var run = job.RunAsync(_owner, task.TaskId, CancellationToken.None);
+        await dispatchIntentPersisted.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        await run.WaitAsync(TimeSpan.FromSeconds(30));
+
+        var completed = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        var timedOutStep = completed.Steps.Single(x => x.Key == imageStep.Key);
+        Assert.Equal("Failed", timedOutStep.Current.Status);
+        Assert.Equal("ai_call_timed_out_before_send", timedOutStep.Current.ErrorCode);
+        Assert.False(completed.StopRequested);
+
+        var receipt = await db.AiRequestLogs.AsNoTracking()
+            .SingleAsync(x => x.UserId == _owner && x.ClientRequestId == imageStep.Current.RequestId);
+        Assert.Equal("timed_out", receipt.Status);
+        Assert.False(JsonDocument.Parse(receipt.MetadataJson!)
+            .RootElement.GetProperty("providerAttempted").GetBoolean());
+        Assert.Equal(0, _calls);
+
+        var retry = await Data<NoteDerivedTaskDto>(await _client.PostAsJsonAsync(
+            $"{DerivedRoute}/{task.TaskId}/retry",
+            new RetryNoteDerivedTaskRequest(Guid.NewGuid(), _owner, completed.Revision,
+                [imageStep.Key], completed.Request.Consent, true)));
+        Assert.Equal("Queued", retry.Phase);
+    }
+
+    [Fact]
     public async Task StopBeforeDispatchCancelsQueuedStepsWithoutCallingTheProvider()
     {
         var material = NoteDerivedFixture.CreateMaterial(audioSamples: 16_000 * 181);

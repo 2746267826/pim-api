@@ -971,7 +971,7 @@ public sealed class NoteDerivedJob(
                 receipt.InitiatedAt = DateTimeOffset.UtcNow;
                 await db.SaveChangesAsync(CancellationToken.None);
                 if (beforeProviderDispatchProbe is not null)
-                    await beforeProviderDispatchProbe(step.Key, CancellationToken.None);
+                    await beforeProviderDispatchProbe(step.Key, transportToken);
                 if (ct.IsCancellationRequested)
                     throw new AiProviderSendRejectedException();
                 if (transportToken.IsCancellationRequested)
