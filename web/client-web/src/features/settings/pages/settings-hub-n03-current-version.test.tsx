@@ -111,7 +111,7 @@ describe('AC-N03-CUR-01/02 设置中心分组与目的地（当前主线）', ()
       { label: '连接', cards: ['服务器', '云盘账户', 'Outlook 日历同步'] },
       { label: '智能与自动化', cards: ['笔记处理', 'MCP 连接'] },
       { label: '数据', cards: ['文件存储', '存储与缓存', '数据可信度', '日程数据管理', '日历与任务回收站', 'PC 明细查询'] },
-      { label: '板块入口', cards: ['展览馆', '状态', '设备管理', '应用知识库'] },
+      { label: '板块入口', cards: ['展览馆', '状态', '诊断', '设备管理', '应用知识库'] },
       { label: '关于', cards: [] },
     ])
 
@@ -129,6 +129,7 @@ describe('AC-N03-CUR-01/02 设置中心分组与目的地（当前主线）', ()
       ['日历与任务回收站', '/settings/recycle-bin'],
       ['PC 明细查询', '/settings/pc-data'],
       ['状态', '/status'],
+      ['诊断', '/diagnostics'],
       ['设备管理', '/devices'],
       ['应用知识库', '/app-knowledge-base'],
     ] as const) {
@@ -146,7 +147,7 @@ describe('AC-N03-CUR-01/02 设置中心分组与目的地（当前主线）', ()
       { label: '智能与自动化', cards: ['笔记处理', 'AI 与 ASR', 'MCP 连接'] },
       { label: '数据', cards: ['文件存储', '存储与缓存', '数据可信度', '日程数据管理', '日历与任务回收站', 'PC 明细查询'] },
       { label: '组织', cards: ['用户管理'] },
-      { label: '板块入口', cards: ['展览馆', '状态', '设备管理', '应用知识库'] },
+      { label: '板块入口', cards: ['展览馆', '状态', '诊断', '设备管理', '应用知识库'] },
       { label: '关于', cards: [] },
     ])
     expect(hrefOf('AI 与 ASR')).toBe('/settings/ai?tab=asr')

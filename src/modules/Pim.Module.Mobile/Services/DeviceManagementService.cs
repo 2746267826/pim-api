@@ -187,7 +187,7 @@ public sealed class DeviceManagementService
     /// <summary>
     /// 删除源设备上与目标设备唯一键重复的行，使接下来的整体改写不会撞唯一索引。
     ///
-    /// 覆盖 events / summaries / sync_batches / forensic / location_points /
+    /// 覆盖 events / summaries / sync_batches / diagnostic_events / forensic / location_points /
     /// location_segment_merges 这些唯一索引含 device_id 的表。其余会被改写的移动端表不会冲突：sessions 没有唯一索引；
     /// dropped_reason_daily 走"相加"合并、app_catalog 走"保留最新一份"，
     /// 两者都在各自的方法里做冲突消解。派生表（timeline_blocks / usage_aggregates /
@@ -225,6 +225,15 @@ public sealed class DeviceManagementService
             .Where(b => b.UserId == userId && b.DeviceId == sourceDeviceId)
             .Where(b => batches.Any(t => t.UserId == userId && t.DeviceId == targetDeviceId
                 && t.BatchId == b.BatchId))
+            .ExecuteDeleteAsync(ct);
+
+        // diagnostic_events 的唯一键是 (user_id, device_id, client_event_id)。
+        // 同一用户的两台设备可能上报同一个客户端事件，保留目标设备已有行。
+        var diagnosticEvents = _db.Set<DiagnosticEventEntity>();
+        await diagnosticEvents
+            .Where(e => e.UserId == userId && e.DeviceId == sourceDeviceId)
+            .Where(e => diagnosticEvents.Any(t => t.UserId == userId && t.DeviceId == targetDeviceId
+                && t.ClientEventId == e.ClientEventId))
             .ExecuteDeleteAsync(ct);
 
         // 取证事件（阶段一 REQ-1~REQ-4）：幂等键是 (user, device, clientItemKey)，
@@ -515,6 +524,10 @@ public sealed class DeviceManagementService
             .Where(e => e.UserId == userId && e.DeviceId == sourceDeviceId)
             .ExecuteUpdateAsync(s => s.SetProperty(e => e.DeviceId, targetDeviceId), ct);
         await _db.Set<MobileSyncBatchEntity>().Where(e => e.UserId == userId && e.DeviceId == sourceDeviceId).ExecuteUpdateAsync(s => s.SetProperty(e => e.DeviceId, targetDeviceId), ct);
+        // 诊断事件已按客户端事件 ID 消解目标冲突，剩余行在同一合并事务中迁移。
+        await _db.Set<DiagnosticEventEntity>()
+            .Where(e => e.UserId == userId && e.DeviceId == sourceDeviceId)
+            .ExecuteUpdateAsync(s => s.SetProperty(e => e.DeviceId, targetDeviceId), ct);
         // 取证事件（REQ-1~REQ-4）与丢弃原因统计（REQ-9）随设备一起并入：
         // 它们是"这台设备当时活着/死了"的原始证据，丢掉就等于把合并前的死因取证抹掉。
         // 事件按上面的冲突规则去重后整体改写；统计的天然键是 (user, device, 本地日, 原因)，
@@ -990,6 +1003,9 @@ public sealed class DeviceManagementService
             new(DeviceScopedTables.SyncBatches,
                 ct => batches.CountAsync(e => e.UserId == userId && deviceIds.Contains(e.DeviceId), ct),
                 ct => batches.Where(e => e.UserId == userId && deviceIds.Contains(e.DeviceId)).ExecuteDeleteAsync(ct)),
+            new(DeviceScopedTables.DiagnosticEvents,
+                ct => _db.Set<DiagnosticEventEntity>().CountAsync(e => e.UserId == userId && deviceIds.Contains(e.DeviceId), ct),
+                ct => _db.Set<DiagnosticEventEntity>().Where(e => e.UserId == userId && deviceIds.Contains(e.DeviceId)).ExecuteDeleteAsync(ct)),
             new(DeviceScopedTables.ForensicEvents,
                 ct => forensic.CountAsync(e => e.UserId == userId && deviceIds.Contains(e.DeviceId), ct),
                 ct => forensic.Where(e => e.UserId == userId && deviceIds.Contains(e.DeviceId)).ExecuteDeleteAsync(ct)),
@@ -1219,6 +1235,7 @@ internal static class DeviceScopedTables{
     public const string LocationPointRevisions = "mobile_location_point_revisions";
     public const string LocationSegmentMerges = "mobile_location_segment_merges";
     public const string SyncBatches = "mobile_sync_batches";
+    public const string DiagnosticEvents = "diagnostic_events";
     public const string ForensicEvents = "mobile_forensic_events";
     public const string DroppedReasonDaily = "mobile_dropped_reason_daily";
     public const string AppCatalog = "mobile_app_catalog";

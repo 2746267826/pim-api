@@ -6,6 +6,12 @@ const ClientDiagnosticsPage = lazyPage(
   'ClientDiagnosticsPage',
 )
 
+const DiagnosticsPage = lazyPage(
+  () => import('@/features/diagnostics/pages/diagnostics-page'),
+  'DiagnosticsPage',
+)
+
 export const diagnosticsRoutes = [
+  { path: 'diagnostics', element: <DiagnosticsPage /> },
   { path: 'diagnostics/client', element: <ClientDiagnosticsPage /> },
 ] satisfies RouteObject[]
