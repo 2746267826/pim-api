@@ -419,8 +419,9 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         using var scope = _factory.Services.CreateScope();
         var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-        await db.AiModelProfiles.Where(x => x.Id == _generationModel.Id)
-            .ExecuteUpdateAsync(update => update.SetProperty(x => x.TimeoutSeconds, 4));
+        var modelProfile = await db.AiModelProfiles.SingleAsync(x => x.Id == _generationModel.Id);
+        modelProfile.TimeoutSeconds = 4;
+        await db.SaveChangesAsync();
 
         var state = await store.ReadTaskAsync(_owner, task.TaskId, default);
         var imageStep = state.Steps.Single(x => x.Key == "image-batch:0001");
@@ -525,8 +526,9 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         using var scope = _factory.Services.CreateScope();
         var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-        await db.AiModelProfiles.Where(x => x.Id == _generationModel.Id)
-            .ExecuteUpdateAsync(update => update.SetProperty(x => x.TimeoutSeconds, 4));
+        var modelProfile = await db.AiModelProfiles.SingleAsync(x => x.Id == _generationModel.Id);
+        modelProfile.TimeoutSeconds = 4;
+        await db.SaveChangesAsync();
 
         var initialState = await store.ReadTaskAsync(_owner, task.TaskId, default);
         var imageStep = initialState.Steps.Single(x => x.Key == "image-batch:0001");
@@ -566,7 +568,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     [Fact]
     public async Task StopBeforeDispatchCancelsQueuedStepsWithoutCallingTheProvider()
     {
-        var material = NoteDerivedFixture.CreateMaterial(audioSamples: 16_000 * 181);
+        var material = NoteDerivedFixture.CreateMaterial(audioSamples: 16_000 * 181, withVisuals: false);
         var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         await NoteDerivedFixture.UploadAsync(materials, _owner, material);
         var allowlist = new NoteDerivedAudioContextOptions
@@ -605,7 +607,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     [Fact]
     public async Task UnknownSiblingStateBlocksProviderSendAfterReceiptCreation()
     {
-        var material = NoteDerivedFixture.CreateMaterial(audioSamples: 16_000 * 181);
+        var material = NoteDerivedFixture.CreateMaterial(audioSamples: 16_000 * 181, withVisuals: false);
         var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         await NoteDerivedFixture.UploadAsync(materials, _owner, material);
         var allowlist = new NoteDerivedAudioContextOptions
@@ -695,7 +697,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     [Fact]
     public async Task OwnerStateUpdateCannotSlipBetweenSendIntentAndHttpDispatch()
     {
-        var material = NoteDerivedFixture.CreateMaterial(audioSamples: 16_000 * 181);
+        var material = NoteDerivedFixture.CreateMaterial(
+            audioSamples: 16_000 * 181, withVisuals: false);
         var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         await NoteDerivedFixture.UploadAsync(materials, _owner, material);
         var allowlist = new NoteDerivedAudioContextOptions
