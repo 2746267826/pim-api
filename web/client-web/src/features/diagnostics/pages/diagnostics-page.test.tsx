@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => ({
   flush: vi.fn(() => Promise.resolve()),
   clearPending: vi.fn(),
   overview: vi.fn(),
-  exportZip: vi.fn(),
+  buildLocalZip: vi.fn(),
   downloadBlob: vi.fn(),
   queueState: {
     configured: true,
@@ -25,8 +25,17 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../api', () => ({
   diagnosticsApi: {
     overview: mocks.overview,
-    exportZip: mocks.exportZip,
   },
+}))
+
+vi.mock('../local-export', () => ({
+  buildLocalDiagnosticZip: mocks.buildLocalZip,
+  LOCAL_DIAGNOSTIC_FILES: [
+    'manifest.json',
+    'browser-environment.json',
+    'render-errors.json',
+    'failed-requests.json',
+  ],
 }))
 
 vi.mock('../queue', () => ({
@@ -140,7 +149,7 @@ describe('DiagnosticsPage', () => {
       devices: [],
       items: [],
     })
-    mocks.exportZip
+    mocks.buildLocalZip
       .mockImplementationOnce((_params, signal: AbortSignal) => new Promise((_resolve, reject) => {
         signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
       }))
@@ -157,7 +166,7 @@ describe('DiagnosticsPage', () => {
     expect(mocks.downloadBlob).toHaveBeenCalledTimes(1)
   }, 20_000)
 
-  it('filters and exports by platform plus device id when the id is shared', async () => {
+  it('filters shared device ids by platform and exports the local bundle independently', async () => {
     mocks.overview.mockResolvedValue({
       totalCount: 0,
       last24HoursCount: 0,
@@ -167,7 +176,7 @@ describe('DiagnosticsPage', () => {
       ],
       items: [],
     })
-    mocks.exportZip.mockResolvedValue(new Blob(['zip'], { type: 'application/zip' }))
+    mocks.buildLocalZip.mockResolvedValue(new Blob(['zip'], { type: 'application/zip' }))
 
     renderPage()
     await screen.findByRole('option', { name: /Web · shared-id/ })
@@ -184,8 +193,8 @@ describe('DiagnosticsPage', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '一键导出 ZIP' }))
     await waitFor(() => {
-      expect(mocks.exportZip).toHaveBeenCalledWith(
-        expect.objectContaining({ deviceId: 'shared-id', platform: 'web', days: 7 }),
+      expect(mocks.buildLocalZip).toHaveBeenCalledWith(
+        { days: 7 },
         expect.anything(),
       )
     })

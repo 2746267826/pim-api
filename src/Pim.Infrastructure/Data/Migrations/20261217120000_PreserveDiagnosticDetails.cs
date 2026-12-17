@@ -1,12 +1,9 @@
-using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Pim.Infrastructure.Data;
 
 namespace Pim.Infrastructure.Data.Migrations;
 
-[DbContext(typeof(PimDbContext))]
-[Migration("20261217120000_PreserveDiagnosticDetails")]
-public sealed class PreserveDiagnosticDetails : Migration
+public sealed partial class PreserveDiagnosticDetails : Migration
 {
     protected override void Up(MigrationBuilder migrationBuilder)
     {

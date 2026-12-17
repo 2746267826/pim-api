@@ -87,7 +87,11 @@ public sealed class DiagnosticHttpTests : IClassFixture<SyntheticDiagnosticApiHo
                  {
                      "owner-secret",
                      "graph-android-secret",
+                     "graph-windows-secret",
+                     "graph-web-secret",
+                     "change-android-secret",
                      "change-windows-secret",
+                     "change-web-secret",
                      "sk-abcdefghijklmnopqrstuvwxyz",
                      "pim-private-log-line",
                      _host.LogFileName
@@ -96,7 +100,7 @@ public sealed class DiagnosticHttpTests : IClassFixture<SyntheticDiagnosticApiHo
             Assert.DoesNotContain(secret, combined, StringComparison.Ordinal);
         }
 
-        var payloadEntries = entries["diagnostic-events.json"] + entries["server-summary.json"];
+        using var exportedEvents = JsonDocument.Parse(entries["diagnostic-events.json"]);
         foreach (var sensitiveName in new[]
                  {
                      "graphEventId",
@@ -107,7 +111,12 @@ public sealed class DiagnosticHttpTests : IClassFixture<SyntheticDiagnosticApiHo
                      "details"
                  })
         {
-            Assert.DoesNotContain(sensitiveName, payloadEntries, StringComparison.OrdinalIgnoreCase);
+            foreach (var diagnosticEvent in exportedEvents.RootElement.EnumerateArray())
+            {
+                var attributes = diagnosticEvent.GetProperty("attributes");
+                Assert.False(attributes.EnumerateObject().Any(property =>
+                    string.Equals(property.Name, sensitiveName, StringComparison.OrdinalIgnoreCase)));
+            }
         }
 
         using var serverSummary = JsonDocument.Parse(entries["server-summary.json"]);
@@ -156,10 +165,14 @@ public sealed class DiagnosticHttpTests : IClassFixture<SyntheticDiagnosticApiHo
             await clientA.GetAsync("/api/v1/diagnostics/overview?deviceId=shared-q05-device"));
         using var overviewB = await ReadJsonAsync(
             await clientB.GetAsync("/api/v1/diagnostics/overview?deviceId=shared-q05-device"));
-        Assert.Equal("owner-a-only", overviewA.RootElement
-            .GetProperty("data").GetProperty("items")[0].GetProperty("message").GetString());
-        Assert.Equal("owner-b-only", overviewB.RootElement
-            .GetProperty("data").GetProperty("items")[0].GetProperty("message").GetString());
+        var messageA = overviewA.RootElement
+            .GetProperty("data").GetProperty("items")[0].GetProperty("message").GetString() ?? string.Empty;
+        var messageB = overviewB.RootElement
+            .GetProperty("data").GetProperty("items")[0].GetProperty("message").GetString() ?? string.Empty;
+        Assert.StartsWith("owner-a-only", messageA);
+        Assert.DoesNotContain("owner-b-only", messageA, StringComparison.Ordinal);
+        Assert.StartsWith("owner-b-only", messageB);
+        Assert.DoesNotContain("owner-a-only", messageB, StringComparison.Ordinal);
 
         var exportB = await ReadZipEntriesAsync(
             await clientB.GetAsync("/api/v1/diagnostics/export?deviceId=shared-q05-device&days=30"));

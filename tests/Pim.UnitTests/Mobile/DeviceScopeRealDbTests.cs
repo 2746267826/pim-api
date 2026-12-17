@@ -258,6 +258,21 @@ public sealed class DeviceScopeRealDbTests
         await using var scope = await RealDbScope.CreateAsync(MobileTestHelpers.UserId);
         var db = scope.Db;
         SeedDevice(db, MobileTestHelpers.UserId, TargetDeviceId, Now);
+        db.Set<DiagnosticEventEntity>().Add(new DiagnosticEventEntity
+        {
+            UserId = MobileTestHelpers.UserId,
+            DeviceId = TargetDeviceId,
+            Platform = "android",
+            ClientEventId = "delete-device-event",
+            ClientBatchId = "delete-device-batch",
+            Kind = "error",
+            Severity = "error",
+            AppVersion = "1.0.0",
+            OsVersion = "Android 15",
+            Message = "device deletion diagnostic event",
+            OccurredAtUtc = Now.AddDays(-1),
+            ReceivedAtUtc = Now.AddDays(-1),
+        });
         db.Set<MobileUsageEventEntity>().AddRange(
             UsageEvent(TargetDeviceId, "com.a", Now.AddDays(-1)),
             UsageEvent(TargetDeviceId, "com.b", Now.AddDays(-1)));
@@ -355,6 +370,7 @@ public sealed class DeviceScopeRealDbTests
                 DeviceScopedTables.UsageSummaries,
                 DeviceScopedTables.LocationPoints,
                 DeviceScopedTables.SyncBatches,
+                "diagnostic_events",
                 DeviceScopedTables.ForensicEvents,
                 DeviceScopedTables.DroppedReasonDaily,
                 DeviceScopedTables.AppCatalog,
@@ -381,6 +397,7 @@ public sealed class DeviceScopeRealDbTests
 
         // 2) 至少要有几处非 0，否则"全 0 相等"是假绿。
         Assert.Equal(2, preview.Tables.Single(t => t.Table == DeviceScopedTables.UsageEvents).RowCount);
+        Assert.Equal(1, preview.Tables.Single(t => t.Table == "diagnostic_events").RowCount);
         Assert.Equal(1, preview.Tables.Single(t => t.Table == DeviceScopedTables.DaemonHeartbeats).RowCount);
         Assert.Equal(1, preview.Tables.Single(t => t.Table == DeviceScopedTables.EndpointStatuses).RowCount);
         Assert.Equal(1, preview.Tables.Single(t => t.Table == DeviceScopedTables.EndpointNotificationActions).RowCount);
