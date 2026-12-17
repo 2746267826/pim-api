@@ -39,6 +39,12 @@ internal sealed class NoteProcessingRecord
     public Guid Revision { get; set; } = Guid.NewGuid();
     public bool AutoProcessingEnabled { get; set; }
     public bool AutoRequested { get; set; }
+    /// <summary>
+    /// Records that the material was evaluated for automatic processing and remained pending
+    /// because the user had not enabled a complete automatic target at that time. A later
+    /// settings change must require an explicit start instead of backfilling a paid chain.
+    /// </summary>
+    public bool AutomaticStartDeferred { get; set; }
     public bool AutoStarted { get; set; }
     public bool ManualStarted { get; set; }
     public bool RecycleStopped { get; set; }

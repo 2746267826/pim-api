@@ -119,6 +119,11 @@ public sealed class NoteProcessingService(
                 return null;
             var existing = await processing.TryReadAsync(owner,
                 NoteProcessingIdentity.Processing(owner, versionId), ct);
+            // Settings changes after a completed material must not retroactively turn a pending
+            // note into an automatic paid operation. The processing page remains the explicit
+            // entry point for that note.
+            if (existing?.AutomaticStartDeferred == true)
+                return null;
             // A recycle stop is sticky until the user explicitly starts processing after a
             // restore. Automatic reconciliation must never clear it or resume by itself.
             if (existing is { RecycleStopped: true } or { ResumePending: true })
@@ -346,14 +351,18 @@ public sealed class NoteProcessingService(
                 return await BuildStatusAsync(owner, version, state, autoEnabled, lockedCt);
             }
             if (automatic && !autoEnabled)
+            {
+                state.AutomaticStartDeferred = true;
                 return await SavePendingAsync(state, "auto_processing_disabled",
                     "自动笔记处理未开启；材料已完整，可在笔记处理页手动发起", lockedCt);
+            }
             if ((automatic || useStandingAuthorization) &&
                 !preferences.StandingAuthorizationValid)
             {
                 if (!automatic)
                     throw new DomainException(40901,
                         "请先在笔记处理设置中核对当前目标并确认持续授权，再通过 MCP 发起处理");
+                if (automatic) state.AutomaticStartDeferred = true;
                 return await SavePendingAsync(state, "standing_authorization_required",
                     "账号默认处理目标已变化或持续授权无效；请在设置中核对当前目标、材料范围与可能费用后重新开启",
                     lockedCt);
@@ -367,6 +376,7 @@ public sealed class NoteProcessingService(
             }
             catch (DomainException error)
             {
+                if (automatic) state.AutomaticStartDeferred = true;
                 state.PendingReason = error.Message;
                 state.Issues =
                 [
@@ -388,6 +398,7 @@ public sealed class NoteProcessingService(
                     "账号默认处理目标在生成处理计划时发生变化；请刷新处理计划后重新确认";
                 if (!automatic)
                     throw new DomainException(40901, message);
+                state.AutomaticStartDeferred = true;
                 state.PendingReason = message;
                 state.Issues =
                 [
@@ -404,6 +415,7 @@ public sealed class NoteProcessingService(
             {
                 if (!automatic)
                     throw new DomainException(40901, targetMismatch);
+                state.AutomaticStartDeferred = true;
                 state.PendingReason = targetMismatch;
                 state.Issues =
                 [

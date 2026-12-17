@@ -309,8 +309,15 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
 
         var dispatch = host.Factory.Services.GetRequiredService<NoteProcessingDispatchJob>();
         await dispatch.RunAsync(CancellationToken.None);
-        var started = await StatusAsync(client, material.NoteId, material.VersionId);
-        Assert.True(started.AutoStarted);
+        var stillPending = await StatusAsync(client, material.NoteId, material.VersionId);
+        Assert.False(stillPending.AutoStarted);
+        Assert.False(stillPending.Asr.TaskCreated);
+        Assert.False(stillPending.Derived.TaskCreated);
+        Assert.Contains("手动", stillPending.PendingReason);
+        Assert.Equal((Asr: 0, Derived: 0), TaskCounts(owner));
+
+        var started = await StartAsync(client, material);
+        Assert.False(started.AutoStarted);
         Assert.True(started.Asr.TaskCreated);
         Assert.True(started.Derived.TaskCreated);
         Assert.Equal((Asr: 1, Derived: 1), TaskCounts(owner));
