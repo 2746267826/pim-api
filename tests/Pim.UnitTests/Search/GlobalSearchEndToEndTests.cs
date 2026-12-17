@@ -35,7 +35,7 @@ public sealed class GlobalSearchEndToEndTests : IDisposable
         using var client = AuthRegistrationTestHost.Authed(factory, session.AccessToken);
         var note = await CreateNoteAsync(factory, session.UserId, "研究方法笔记", "课堂材料正文");
         await SeedCalendarObjectsAsync(factory, session.UserId);
-        await CreateNoteAsync(factory, other.UserId, "研究方法他人笔记", "他人正文");
+        var otherNote = await CreateNoteAsync(factory, other.UserId, "研究方法他人笔记", "他人正文");
         await SeedCalendarObjectsAsync(factory, other.UserId);
 
         using var response = await client.GetAsync(
@@ -63,14 +63,60 @@ public sealed class GlobalSearchEndToEndTests : IDisposable
             Assert.Equal("server", item.GetProperty("sourceState").GetString());
             Assert.NotEmpty(item.GetProperty("matchedFields").EnumerateArray());
         });
-        Assert.Contains(items, item =>
-            item.GetProperty("url").GetString() == $"/native-notes?note={note.NoteId:D}");
+        var noteResult = Assert.Single(items, item =>
+            item.GetProperty("domain").GetString() == "note");
+        Assert.Equal($"/native-notes?note={note.NoteId:D}", noteResult.GetProperty("url").GetString());
+        var titleLocation = Assert.Single(noteResult.GetProperty("fieldLocations").EnumerateArray(),
+            location => location.GetProperty("field").GetString() == "title");
+        Assert.Equal(note.VersionId, titleLocation.GetProperty("versionId").GetGuid());
 
         var body = await response.Content.ReadAsStringAsync();
-        Assert.False(body.Contains(note.VersionId.ToString("D"), StringComparison.OrdinalIgnoreCase));
+        Assert.False(body.Contains(otherNote.NoteId.ToString("D"), StringComparison.OrdinalIgnoreCase));
+        Assert.False(body.Contains(otherNote.VersionId.ToString("D"), StringComparison.OrdinalIgnoreCase));
         Assert.False(body.Contains("inputJson", StringComparison.OrdinalIgnoreCase));
         Assert.False(body.Contains("manifestJson", StringComparison.OrdinalIgnoreCase));
         Assert.False(body.Contains("storagePath", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task OtherOwnerCannotSeeOrReuseCrossDomainRevision()
+    {
+        using var factory = CreateHost();
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            factory, "search-revision-owner-" + Guid.NewGuid().ToString("N"));
+        var other = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            factory, "search-revision-other-" + Guid.NewGuid().ToString("N"));
+        using var ownerClient = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+        using var otherClient = AuthRegistrationTestHost.Authed(factory, other.AccessToken);
+        var ownerNote = await CreateNoteAsync(factory, owner.UserId, "研究方法主账号笔记", "主账号正文");
+        await SeedCalendarObjectsAsync(factory, owner.UserId);
+        var otherNote = await CreateNoteAsync(factory, other.UserId, "研究方法他人笔记", "他人正文");
+        await SeedCalendarObjectsAsync(factory, other.UserId);
+        var query = $"/api/v1/search?q={Uri.EscapeDataString("研究方法")}&page=1&pageSize=20";
+
+        using var ownerFirst = await ownerClient.GetAsync(query);
+        Assert.Equal(HttpStatusCode.OK, ownerFirst.StatusCode);
+        var ownerData = (await AuthRegistrationTestHost.ReadJsonAsync(ownerFirst)).GetProperty("data");
+        Assert.Equal(3, ownerData.GetProperty("totalCount").GetInt32());
+        var ownerRevision = ReadRevision(ownerData);
+
+        using var otherFirst = await otherClient.GetAsync(query);
+        Assert.Equal(HttpStatusCode.OK, otherFirst.StatusCode);
+        var otherData = (await AuthRegistrationTestHost.ReadJsonAsync(otherFirst)).GetProperty("data");
+        Assert.Equal(3, otherData.GetProperty("totalCount").GetInt32());
+        var otherRevision = ReadRevision(otherData);
+        Assert.NotEqual(ownerRevision, otherRevision);
+        var otherBody = await otherFirst.Content.ReadAsStringAsync();
+        Assert.False(otherBody.Contains(ownerNote.NoteId.ToString("D"), StringComparison.OrdinalIgnoreCase));
+        Assert.False(otherBody.Contains(ownerNote.VersionId.ToString("D"), StringComparison.OrdinalIgnoreCase));
+        Assert.True(otherBody.Contains(otherNote.NoteId.ToString("D"), StringComparison.OrdinalIgnoreCase));
+
+        using var reuse = await otherClient.GetAsync(
+            $"/api/v1/search?q={Uri.EscapeDataString("研究方法")}&page=2&pageSize=20"
+            + $"&resultSetRevision={ownerRevision}");
+
+        Assert.Equal(HttpStatusCode.Conflict, reuse.StatusCode);
+        Assert.Equal(4001, (await AuthRegistrationTestHost.ReadErrorAsync(reuse)).Code);
     }
 
     private WebApplicationFactory<Program> CreateHost()
@@ -158,6 +204,16 @@ public sealed class GlobalSearchEndToEndTests : IDisposable
             new MemoryStream(markdownBytes), default);
         await store.CompleteAsync(owner, versionId);
         return (noteId, versionId);
+    }
+
+    private static string ReadRevision(JsonElement data)
+    {
+        var value = data.GetProperty("resultSetRevision");
+        Assert.Equal(JsonValueKind.String, value.ValueKind);
+        var revision = value.GetString()!;
+        Assert.Equal(64, revision.Length);
+        Assert.All(revision, character => Assert.True(Uri.IsHexDigit(character)));
+        return revision;
     }
 
     private static string Hash(string value) =>

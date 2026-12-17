@@ -12,10 +12,12 @@ export function DialogContent({
   className,
   children,
   showClose = true,
+  onCloseAutoFocus,
 }: {
   className?: string
   children: ReactNode
   showClose?: boolean
+  onCloseAutoFocus?: (event: Event) => void
 }) {
   /* 退场兜底：动画时钟冻结（后台标签/WebView）时 Radix 等不到 animationend，需手动补发 */
   const [overlayNode, setOverlayNode] = useState<HTMLElement | null>(null)
@@ -31,6 +33,7 @@ export function DialogContent({
       />
       <DialogPrimitive.Content
         ref={setContentNode}
+        onCloseAutoFocus={onCloseAutoFocus}
         className={cn(
           'pim-dialog-content fixed top-1/2 left-1/2 z-50 flex max-h-[calc(100dvh-48px)] w-[calc(100dvw-32px)] max-w-[560px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-modal border border-border bg-bg shadow-modal outline-none animate-[pim-pop-in_200ms_cubic-bezier(.32,.72,.24,1)]',
           className,

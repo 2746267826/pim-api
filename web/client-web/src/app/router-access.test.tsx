@@ -100,3 +100,28 @@ describe('application route access', () => {
     expect(work?.items).toContainEqual(expect.objectContaining({ to: '/search', label: '搜索' }))
   })
 })
+
+it('registers the complete route table from the mainline baseline', () => {
+  function paths(routes: readonly RouteObject[]): string[] {
+    return routes.flatMap((route) => [
+      ...(route.path ? [route.path] : route.index ? ['<index>'] : []),
+      ...paths(route.children ?? []),
+    ])
+  }
+  expect(paths(router.routes).sort()).toEqual([
+    '/setup', '/login', '/first-admin', '/', '<index>',
+    'today', 'search', 'calendar', 'calendar-styles',
+    'workbench', 'tasks', 'confirmations', 'pc-tracker',
+    'pc-tracker/browser', 'mobile-records', 'location-history', 'quick-notes',
+    'native-notes', 'native-notes/processing', 'files', 'reminders',
+    'reports', 'habits', 'data-center', 'audit/:objectType/:objectId',
+    'status', 'diagnostics/client', 'settings', 'settings/server',
+    'settings/storage', 'settings/microsoft', 'settings/google', 'settings/data-reliability',
+    'settings/account', 'settings/note-processing', 'settings/sync', 'settings/ai',
+    'settings/users', 'settings/mcp', 'settings/calendar-data', 'settings/recycle-bin',
+    'settings/pc-data', 'app-knowledge-base', 'app-knowledge-base/categories', 'endpoint-shell',
+    'exhibition', 'devices', 'devices/:deviceId', 'sync',
+    'timeline', 'week', 'month', 'pc-categories',
+    'pc-classification', '*', '/embed/android/today', '/embed/android/tracks',
+  ].sort())
+})

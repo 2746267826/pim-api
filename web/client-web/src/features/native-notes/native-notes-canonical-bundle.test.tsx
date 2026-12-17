@@ -20,7 +20,8 @@ import {
 import { extractJsonValue } from './raw-json'
 
 const nativeApi = vi.hoisted(() => ({
-  limits: vi.fn(), notes: vi.fn(), current: vi.fn(), versions: vi.fn(), version: vi.fn(),
+  limits: vi.fn(), notes: vi.fn(), directory: vi.fn(), folders: vi.fn(),
+  current: vi.fn(), versions: vi.fn(), version: vi.fn(),
   begin: vi.fn(), clone: vi.fn(), uploadPart: vi.fn(), complete: vi.fn(), promote: vi.fn(),
   fileBytes: vi.fn(), downloadBundle: vi.fn(),
 }))
@@ -162,6 +163,16 @@ describe('Android golden consumer canonical native-note reading', () => {
         },
       }],
     })
+    nativeApi.directory.mockImplementation(async (
+      _folderId: string | null,
+      _includeDescendants: boolean,
+      offset: number,
+      limit: number,
+    ) => {
+      const page = await nativeApi.notes(offset, limit)
+      return { folder: null, path: [], folders: [], ...page }
+    })
+    nativeApi.folders.mockResolvedValue([])
     nativeApi.current.mockResolvedValue(material)
     nativeApi.versions.mockResolvedValue([material.upload])
     nativeApi.version.mockResolvedValue(material)

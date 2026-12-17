@@ -106,9 +106,11 @@ describe('calendar 域真实请求形状', () => {
     })
   })
 
-  it('tasksApi.listPaged：多选状态展开为重复 status 参数，空数组不发送状态', async () => {
+  it('tasksApi.listPaged：多选状态展开为重复 status 参数，任务本与快捷筛选同传，空数组不发送状态', async () => {
     await tasksApi.listPaged({
       status: [TASK_STATUS.needsAction, TASK_STATUS.inProcess, TASK_STATUS.needsAction],
+      taskBookId: 'book-1',
+      inbox: true,
       page: 1,
       pageSize: 50,
     })
@@ -118,6 +120,8 @@ describe('calendar 域真实请求形状', () => {
       TASK_STATUS.inProcess,
       TASK_STATUS.needsAction,
     ])
+    expect(selected.get('taskBookId')).toBe('book-1')
+    expect(selected.get('inbox')).toBe('true')
     expect(selected.get('page')).toBe('1')
     expect(selected.get('pageSize')).toBe('50')
 

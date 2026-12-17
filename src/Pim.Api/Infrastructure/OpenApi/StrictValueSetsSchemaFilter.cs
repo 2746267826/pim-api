@@ -110,6 +110,19 @@ public sealed class StrictValueSetsSchemaFilter : ISchemaFilter
         ["MobileUsageIngestResult.RetryAtUtc"] =
             "Present only when processingState=retry-scheduled. The server has scheduled a later retry; "
             + "retryAfterSeconds is an earliest-retry hint, not an exact retry time.",
+
+        ["BeginNoteMaterialUploadRequest.InputJson"] =
+            "材料原稿 JSON。note.blocks[] 中 kind=photo 的块可携带 placement："
+            + "inline（默认；缺省字段按 inline 处理）或 materialOnly。"
+            + "inline 照片会写入 document.md 的图片链接；materialOnly 照片仍保留在 note.json、"
+            + "清单的 Photo/blockId 与原始 asset 字节中并计入材料列表，但不生成 document.md 图片链接；"
+            + "两种落点都以 field=image、稳定版本/任务/证据身份参与搜索。其它 placement 值返回 400/40001。",
+
+        ["NoteMaterialVersionDto.InputJson"] =
+            "服务端保存的材料原稿 JSON。note.blocks[] 中 kind=photo 的 placement 取值："
+            + "inline（默认；旧包缺省字段按 inline 读回）或 materialOnly。"
+            + "materialOnly 照片保留在 note.json、材料清单与原始 asset 字节中并计入材料列表，"
+            + "但不生成 document.md 图片链接；两种落点都可按 field=image 搜索。",
     };
 
     public void Apply(OpenApiSchema schema, SchemaFilterContext context)

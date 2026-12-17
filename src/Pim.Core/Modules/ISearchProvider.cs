@@ -9,7 +9,8 @@ public interface ISearchProvider
 public sealed record SearchProviderQuery(
     string RawQuery,
     IReadOnlyList<string> Terms,
-    SearchMatchMode Match);
+    SearchMatchMode Match,
+    IReadOnlySet<string>? NoteFields = null);
 
 public enum SearchMatchMode
 {
@@ -44,13 +45,21 @@ public record SearchResult(
     string SourceState = "server",
     DateTimeOffset? UpdatedAt = null,
     DateTimeOffset? CreatedAt = null,
-    string? SortKey = null
+    string? SortKey = null,
+    bool HasConflict = false
 );
 
 public sealed record SearchFieldLocation(
     string Field,
     string Label,
-    int? Index = null
+    int? Index = null,
+    string? SourceId = null,
+    string? Excerpt = null,
+    Guid? VersionId = null,
+    Guid? TaskId = null,
+    int? SegmentIndex = null,
+    Guid? EvidenceId = null,
+    bool Pending = false
 );
 
 public sealed record SearchEventOccurrence(
@@ -86,5 +95,7 @@ public sealed record GlobalSearchResult(
     string Match,
     string Sort,
     IReadOnlyList<SearchGroup> Groups,
-    DateTimeOffset GeneratedAt
+    DateTimeOffset GeneratedAt,
+    string NoteFields = "all",
+    string? ResultSetRevision = null
 );

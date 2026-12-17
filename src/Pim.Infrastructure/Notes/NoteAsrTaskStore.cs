@@ -112,7 +112,22 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         state.Route is null or NoteAsrRoute.CloudAsr or NoteAsrRoute.CloudMultimodal;
     internal static bool Active(NoteAsrState state) => CloudPipeline(state) &&
         (state.Route is null || state.AttemptId is not null) &&
-        state.Steps.Any(x => x.Current.Status == "Running" || !state.StopRequested && x.Current.Status == "Queued");
+        (state.Steps.Any(x => x.Current.Status == "Running" ||
+             !state.StopRequested && x.Current.Status == "Queued") ||
+         AwaitingRoutedCommit(state));
+    internal static NoteAsrStep? RecoverableRoutedStep(NoteAsrState state) =>
+        state.Route is not null &&
+        NoteAsrRoute.IsCloud(state.Route) &&
+        state.AttemptId is not null &&
+        state.ExecutionMode != NoteAsrExecutionMode.Batch &&
+        !state.StopRequested &&
+        !state.CompletionAcknowledged
+            ? state.Steps.FirstOrDefault(x =>
+                (x.Current.Status is "Succeeded" or "Incomplete") &&
+                (x.Current.Status != "Succeeded" || x.Current.EvidenceId is null))
+            : null;
+    internal static bool AwaitingRoutedCommit(NoteAsrState state) =>
+        RecoverableRoutedStep(state) is not null;
     internal static NoteAsrTaskDto Describe(NoteAsrState state)
     {
         var done = state.Steps.Where(x => x.Current.Status == "Succeeded").ToArray();
@@ -121,7 +136,8 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
             (state.Route is null || state.CompletionAcknowledged);
         var phase = complete ? "Succeeded" : state.StopRequested ? "Stopped"
             : state.Steps.Any(x => x.Current.Status == "Running") ? "Running"
-            : state.Steps.Any(x => x.Current.Status == "Queued") ? "Queued" : "NeedsAttention";
+            : state.Steps.Any(x => x.Current.Status == "Queued") ? "Queued"
+            : AwaitingRoutedCommit(state) ? "Running" : "NeedsAttention";
         return new(state.Request.TaskId, state.Revision, state.NoteId, state.Request.VersionId, state.InputSha256,
             state.ManifestSha256, phase, state.Request.Language, state.Request.Consent, state.CreatedAt, state.UpdatedAt,
             state.Steps.Count, done.Length, failed, state.Steps.Sum(x => x.Samples), done.Sum(x => x.Samples),

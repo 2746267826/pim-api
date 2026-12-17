@@ -38,6 +38,9 @@ services:
       - PIM_LOG_RETAINED_FILES=${PIM_LOG_RETAINED_FILES:-2}
       - PIM_LOG_FILE_SIZE_LIMIT_BYTES=${PIM_LOG_FILE_SIZE_LIMIT_BYTES:-}
       - PIM_LOG_ROLL_ON_FILE_SIZE_LIMIT=${PIM_LOG_ROLL_ON_FILE_SIZE_LIMIT:-}
+      # 首次管理员 bootstrap token 的私有启动日志：位于持久卷内，刻意不在
+      # /data/pim/logs 下，OpsLogs API 不扫描该目录；授权运维用 docker exec 读取。
+      - PIM_BOOTSTRAP_LOG_PATH=/data/pim/bootstrap/pim-api-bootstrap.jsonl
       - LOKI_URL=${LOKI_URL:-}
     volumes:
       - pim_data:/data

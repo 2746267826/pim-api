@@ -12,6 +12,12 @@ import {
 } from './client'
 import { getApiBase, setApiBase } from '@/lib/apiBase'
 import { STORAGE_KEYS, getString, setString } from '@/lib/storage'
+import {
+  clearClientDiagnostics,
+  listClientDiagnostics,
+  readClientDiagnostic,
+  recordClientDiagnosticFailure,
+} from '@/lib/client-diagnostics'
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -23,12 +29,15 @@ function jsonResponse(body: unknown, status = 200): Response {
 function deferred<T>(): {
   promise: Promise<T>
   resolve: (value: T) => void
+  reject: (reason: unknown) => void
 } {
   let resolve!: (value: T) => void
-  const promise = new Promise<T>((done) => {
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((done, fail) => {
     resolve = done
+    reject = fail
   })
-  return { promise, resolve }
+  return { promise, resolve, reject }
 }
 
 function responseWithCancelSpy(status: number, headers: HeadersInit = {}): {
@@ -51,6 +60,7 @@ beforeEach(() => {
   resetRefreshState()
   setApiBase('')
   clearTokens()
+  clearClientDiagnostics()
 })
 
 afterEach(() => {
@@ -58,6 +68,141 @@ afterEach(() => {
 })
 
 describe('apiFetch 基础行为', () => {
+  it('请求超时先写持久诊断，错误信封带同一关联编号', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.stubGlobal('fetch', vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('aborted', 'AbortError'))
+          }, { once: true })
+        })))
+      const request = apiFetch('/api/v1/search?q=secret-token', {}, { timeoutMs: 5 })
+        .catch((failure) => failure)
+      await vi.advanceTimersByTimeAsync(5)
+      const error = await request as ApiError
+
+      expect(error).toBeInstanceOf(ApiError)
+      expect(error.message).toContain('请求超时')
+      expect(error.status).toBe(0)
+      expect(error.correlationId).toMatch(/^web-/)
+      const record = readClientDiagnostic(error.correlationId!)
+      expect(record?.attempts[0]).toMatchObject({ kind: 'timeout', outcome: 'failed' })
+      expect(JSON.stringify(record)).not.toContain('secret-token')
+      expect(JSON.stringify(record)).not.toContain('q=')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('调用方主动取消请求不写失败诊断', async () => {
+    vi.stubGlobal('fetch', vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('aborted', 'AbortError'))
+        }, { once: true })
+      })))
+    const controller = new AbortController()
+    const request = apiFetch('/api/v1/native-notes/current', {}, { signal: controller.signal })
+    controller.abort()
+    await expect(request).rejects.toMatchObject({ name: 'AbortError' })
+    expect(listClientDiagnostics()).toHaveLength(0)
+  })
+
+  it.each([
+    ['字符串', '40001'],
+    ['对象', { code: 40001 }],
+    ['布尔值', true],
+    ['小数', 40001.5],
+    ['超范围', 1_000_000],
+    ['负数', -2],
+  ])('非法业务码（%s）不得进入 ApiError 或持久诊断', async (_label, code) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ code, message: '坏业务码', data: null }, 400)),
+    )
+
+    const error = await apiFetch('/api/v1/bad-code').catch((failure) => failure) as ApiError
+
+    expect(error.status).toBe(400)
+    expect(error.code).toBe(-1)
+    const record = readClientDiagnostic(error.correlationId!)
+    expect(record?.attempts[0]).toMatchObject({
+      outcome: 'failed',
+      status: 400,
+      code: null,
+    })
+  })
+
+  it('迟到的失败仍写入请求开始时的账号与服务作用域', async () => {
+    const gate = deferred<Response>()
+    vi.stubGlobal('fetch', vi.fn(() => gate.promise))
+    setTokens('token-owner-a', 'refresh-owner-a')
+    setApiBase('https://server-a.example')
+
+    const request = apiFetch('/api/v1/search?q=late-account').catch((failure) => failure)
+    setTokens('token-owner-b', 'refresh-owner-b')
+    setApiBase('https://server-b.example')
+    gate.resolve(jsonResponse({ code: 50301, message: '旧作用域失败', data: null }, 503))
+    const error = await request as ApiError
+
+    expect(error.status).toBe(503)
+    expect(error.code).toBe(50301)
+    expect(listClientDiagnostics()).toHaveLength(0)
+
+    setTokens('token-owner-a', 'refresh-owner-a')
+    setApiBase('https://server-a.example')
+    expect(readClientDiagnostic(error.correlationId!)).toMatchObject({
+      resolved: false,
+      attempts: [{ outcome: 'failed', status: 503, code: 50301 }],
+    })
+  })
+
+  it('迟到的失败在只切换服务时也不会落进新服务作用域', async () => {
+    const gate = deferred<Response>()
+    vi.stubGlobal('fetch', vi.fn(() => gate.promise))
+    setTokens('token-owner-service', 'refresh-service')
+    setApiBase('https://server-owner.example')
+
+    const request = apiFetch('/api/v1/search?q=late-server').catch((failure) => failure)
+    setApiBase('https://server-other.example')
+    gate.reject(new TypeError('network down'))
+    const error = await request as ApiError
+
+    expect(error.status).toBe(0)
+    expect(listClientDiagnostics()).toHaveLength(0)
+
+    setApiBase('https://server-owner.example')
+    expect(readClientDiagnostic(error.correlationId!)?.attempts[0]).toMatchObject({
+      outcome: 'failed',
+      kind: 'network',
+    })
+  })
+
+  it('迟到的成功只结算请求开始时的账号作用域', async () => {
+    setTokens('token-success-a', 'refresh-success-a')
+    setApiBase('https://server-success-a.example')
+    const failedId = recordClientDiagnosticFailure({
+      method: 'GET',
+      path: '/api/v1/search?q=late-success',
+      kind: 'network',
+    })
+    const gate = deferred<Response>()
+    vi.stubGlobal('fetch', vi.fn(() => gate.promise))
+
+    const request = apiFetch('/api/v1/search?q=late-success')
+    setTokens('token-success-b', 'refresh-success-b')
+    gate.resolve(jsonResponse({ code: 0, message: 'ok', data: { items: [] } }))
+    await request
+
+    expect(listClientDiagnostics()).toHaveLength(0)
+    setTokens('token-success-a', 'refresh-success-a')
+    expect(readClientDiagnostic(failedId)?.resolved).toBe(true)
+    expect(readClientDiagnostic(failedId)?.attempts.at(-1)).toMatchObject({
+      outcome: 'succeeded',
+    })
+  })
+
   it('解包 ApiResponse 并返回 data 字段', async () => {
     vi.stubGlobal(
       'fetch',

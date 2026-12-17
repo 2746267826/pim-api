@@ -70,6 +70,10 @@ vi.mock('react-router', () => ({
   Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a>,
 }))
 
+vi.mock('@/features/auth/auth-context', () => ({
+  useAuth: () => ({ user: { id: 'me-admin', username: 'root', role: 'admin' }, booting: false }),
+}))
+
 import { AdminUsersPage } from './settings-pages'
 
 /**

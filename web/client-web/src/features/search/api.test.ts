@@ -63,4 +63,53 @@ describe('searchApi', () => {
     expect(url.searchParams.has('type')).toBe(false)
     expect(url.searchParams.has('limit')).toBe(false)
   })
+
+  it('quotes a result-set revision only when a follow-up page supplies one', async () => {
+    await searchApi.query({
+      q: '研究',
+      scope: 'note',
+      match: 'all',
+      sort: 'relevance',
+      page: 2,
+      pageSize: 20,
+      resultSetRevision: 'rs-42',
+    })
+    expect(new URL(urls.at(-1)!).searchParams.get('resultSetRevision')).toBe('rs-42')
+
+    await searchApi.query({
+      q: '研究',
+      scope: 'note',
+      match: 'all',
+      sort: 'relevance',
+      page: 1,
+      pageSize: 20,
+    })
+    expect(new URL(urls.at(-1)!).searchParams.has('resultSetRevision')).toBe(false)
+  })
+
+  it('sends the explicit note-field scope, including an empty one', async () => {
+    await searchApi.query({
+      q: '研究',
+      scope: 'note',
+      match: 'all',
+      sort: 'relevance',
+      page: 1,
+      pageSize: 20,
+      noteFields: ['title', 'summary'],
+    })
+    expect(new URL(urls.at(-1)!).searchParams.get('noteFields')).toBe('title,summary')
+
+    await searchApi.query({
+      q: '研究',
+      scope: 'note',
+      match: 'all',
+      sort: 'relevance',
+      page: 1,
+      pageSize: 20,
+      noteFields: [],
+    })
+    const url = new URL(urls.at(-1)!)
+    expect(url.searchParams.has('noteFields')).toBe(true)
+    expect(url.searchParams.get('noteFields')).toBe('')
+  })
 })

@@ -1,5 +1,5 @@
 import { apiGet, apiPost } from '@/api/client'
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/native-notes'
 
 export type NoteDerivedTask = components['schemas']['NoteDerivedTaskDto']
 export type NoteDerivedSteps = components['schemas']['NoteDerivedStepsDto']

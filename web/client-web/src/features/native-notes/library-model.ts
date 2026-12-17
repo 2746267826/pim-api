@@ -1,5 +1,6 @@
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/native-notes'
 import type { NoteLibrarySource } from './api'
+import type { NoteFolderPathSegment } from './folder-model'
 
 export interface NoteLibraryEntry {
   noteId: string
@@ -8,6 +9,8 @@ export interface NoteLibraryEntry {
   hasConflict: boolean
   createdAt: string | null
   lastModifiedAt: string | null
+  folderId: string | null
+  folderPath: NoteFolderPathSegment[]
   audio: NoteLibraryAudio
   processing: NoteLibraryProcessing
 }
@@ -44,17 +47,54 @@ export function groupNoteLibrary(items: NoteLibrarySource[]): NoteLibraryEntry[]
     hasConflict: item.hasConflict,
     createdAt: validTimestamp(item.createdAt),
     lastModifiedAt: validTimestamp(item.lastModifiedAt),
+    folderId: folderId(item),
+    folderPath: folderPath(item),
     audio: mapAudio(item.audio),
     processing: mapProcessing(item.processing),
   }) satisfies NoteLibraryEntry)
 }
 
-export function sortNoteLibrary(items: NoteLibraryEntry[]): NoteLibraryEntry[] {
+function folderId(item: NoteLibrarySource): string | null {
+  const value = (item as { folderId?: unknown }).folderId
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+function folderPath(item: NoteLibrarySource): NoteFolderPathSegment[] {
+  const value = (item as { folderPath?: unknown }).folderPath
+  if (!Array.isArray(value)) return []
+  return value.flatMap((segment) => {
+    if (!segment || typeof segment !== 'object') return []
+    const candidate = segment as { folderId?: unknown; name?: unknown }
+    return typeof candidate.folderId === 'string' && candidate.folderId.length > 0 &&
+      typeof candidate.name === 'string' && candidate.name.length > 0
+      ? [{ folderId: candidate.folderId, name: candidate.name }]
+      : []
+  })
+}
+
+export type NoteLibraryOrder = 'modified' | 'created'
+
+/**
+ * 列表排序：`modified` 为最近编辑在前（默认），`created` 为最近创建在前。
+ * 两种顺序都以 noteId 兜底，保证同一集合内结果稳定。
+ *
+ * 注意：服务端列表已在整组笔记上排好序再分页，页面不得用它重排已加载子集，
+ * 否则跨页顺序会与服务器不一致。这里只保留给「同一完整集合」的比较用例。
+ */
+export function sortNoteLibrary(
+  items: NoteLibraryEntry[],
+  order: NoteLibraryOrder = 'modified',
+): NoteLibraryEntry[] {
   return [...items].sort((left, right) => {
-    const byModified = compareTimestamp(right.lastModifiedAt, left.lastModifiedAt)
-    if (byModified !== 0) return byModified
-    const byCreated = compareTimestamp(right.createdAt, left.createdAt)
-    if (byCreated !== 0) return byCreated
+    // 与服务端一致：编辑时间未知时用创建时间参与比较，且只用于比较、不改写读回值。
+    const primary = order === 'created'
+      ? compareTimestamp(right.createdAt, left.createdAt)
+      : compareTimestamp(right.lastModifiedAt ?? right.createdAt, left.lastModifiedAt ?? left.createdAt)
+    if (primary !== 0) return primary
+    const secondary = order === 'created'
+      ? compareTimestamp(right.lastModifiedAt ?? right.createdAt, left.lastModifiedAt ?? left.createdAt)
+      : compareTimestamp(right.createdAt, left.createdAt)
+    if (secondary !== 0) return secondary
     return left.noteId.localeCompare(right.noteId)
   })
 }

@@ -63,7 +63,7 @@ public sealed class MobileUsageAggregationService
 
         var goal = await FirstGoalProgressAsync(totalSeconds, ct);
         var anomalies = BuildAnomalies(rows, totalSeconds);
-        var suggestions = BuildSuggestions(rows);
+        var suggestions = BuildSuggestions(rows, timeZoneInfo);
         var fallbackSeconds = rows.Where(row => row.Source == "fallback").Sum(row => row.ForegroundSeconds);
         var qualityFallbackSeconds = qualityRows.Where(row => row.Source == "fallback").Sum(row => row.ForegroundSeconds);
         var systemNoiseSeconds = qualityRows.Where(row => row.IsSystemNoise).Sum(row => row.ForegroundSeconds);
@@ -250,7 +250,7 @@ public sealed class MobileUsageAggregationService
             .ThenBy(point => point.Label, StringComparer.Ordinal)
             .ToList();
         var switchTrend = rows
-            .GroupBy(row => LocalDate(row.StartUtc, timeZoneInfo))
+            .GroupBy(row => MobileAnalyticsQueryService.BusinessDayString(row.StartUtc, timeZoneInfo))
             .Select(group => new MobileAnalyticsChartPointDto(group.Key, group.Key, group.Count(), null, null, null, group.Key, null))
             .OrderBy(point => point.Key, StringComparer.Ordinal)
             .ToList();
@@ -409,8 +409,11 @@ public sealed class MobileUsageAggregationService
 
             var nextLocalBucket = NextLocalBucket(localBucket, bucketSize, granularity);
             var bucketEndUtc = LocalBucketUtc(nextLocalBucket, timeZoneInfo);
-            // DST safety: ensure bucket maps to a unique local date via DateOnly.FromDateTime
-            var localBucketDate = DateOnly.FromDateTime(localBucket).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            // DST safety: ensure bucket maps to a unique business date via DateOnly.FromDateTime.
+            // Important 5 recheck: LocalDate is the business-day label, not the natural calendar
+            // date. Day buckets start at 04:00 (label = that day); hour buckets in 00:00-03:59
+            // belong to the previous business day. LocalHour stays the actual wall-clock hour.
+            var localBucketDate = DateOnly.FromDateTime(BusinessDayOfLocal(localBucket)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             var bucketKey = $"{localBucketDate}:{localBucket:HH:mm}";
             if (!seenBuckets.Add(bucketKey) && granularity == "day")
             {
@@ -481,12 +484,18 @@ public sealed class MobileUsageAggregationService
     private static DateTime FloorLocalBucket(DateTimeOffset local, TimeSpan bucketSize, string granularity)
     {
         if (granularity == "day")
-            return new DateTime(local.Year, local.Month, local.Day, 0, 0, 0);
+            // Important 5：日桶按 04:00 业务日起点切分（业务日 D = [D 04:00, D+1 04:00) 本地时刻），
+            // 凌晨 0-4 点归前一业务日，与标准化日期标签同口径。
+            return new DateTime(local.Year, local.Month, local.Day, 4, 0, 0).AddDays(local.Hour < 4 ? -1 : 0);
 
         var bucketMinutes = bucketSize.TotalMinutes >= 60 ? 60 : (int)bucketSize.TotalMinutes;
         var minute = bucketMinutes >= 60 ? 0 : (local.Minute / bucketMinutes) * bucketMinutes;
         return new DateTime(local.Year, local.Month, local.Day, local.Hour, minute, 0);
     }
+
+    // Business day (04:00 cut) of a local wall-clock bucket start; mirrors BusinessDayOf(DateTimeOffset).
+    private static DateTime BusinessDayOfLocal(DateTime localBucket)
+        => localBucket.Hour < 4 ? localBucket.Date.AddDays(-1) : localBucket.Date;
 
     private static DateTime NextLocalBucket(DateTime localBucket, TimeSpan bucketSize, string granularity)
         => granularity == "day" ? localBucket.AddDays(1) : localBucket.Add(bucketSize);
@@ -575,7 +584,7 @@ public sealed class MobileUsageAggregationService
                 row.LifeCategory,
                 row.BucketStartUtc,
                 row.BucketEndUtc,
-                MobileAnalyticsBucketLocal.LocalDate(row.BucketStartUtc, timeZoneInfo),
+                MobileAnalyticsQueryService.BusinessDayString(row.BucketStartUtc, timeZoneInfo),
                 MobileAnalyticsBucketLocal.LocalHour(row.BucketStartUtc, timeZoneInfo, context.Granularity),
                 row.ForegroundSeconds,
                 row.Source,
@@ -757,7 +766,9 @@ public sealed class MobileUsageAggregationService
         return anomalies;
     }
 
-    private static IReadOnlyList<MobileSuggestionDto> BuildSuggestions(IReadOnlyList<UsageRow> rows)
+    private static IReadOnlyList<MobileSuggestionDto> BuildSuggestions(
+        IReadOnlyList<UsageRow> rows,
+        TimeZoneInfo timeZoneInfo)
     {
         var topCategory = rows
             .GroupBy(row => row.LifeCategory)
@@ -765,16 +776,40 @@ public sealed class MobileUsageAggregationService
             .OrderByDescending(item => item.Seconds)
             .FirstOrDefault();
 
-        if (topCategory is null)
-            return [];
-
-        return
-        [
-            new MobileSuggestionDto(
+        var suggestions = new List<MobileSuggestionDto>();
+        if (topCategory is not null)
+        {
+            suggestions.Add(new MobileSuggestionDto(
                 "top-category-review",
                 $"{topCategory.LifeCategory} 是当前主要使用分类，可点击分类图表继续查看",
-                $"category:{topCategory.LifeCategory}")
-        ];
+                $"category:{topCategory.LifeCategory}"));
+        }
+
+        var deviceBreakdowns = rows
+            .GroupBy(row => row.DeviceId, StringComparer.Ordinal)
+            .Select(group => new
+            {
+                DeviceId = group.Key,
+                Seconds = ComputeDeviceCumulativeSeconds(group.ToList()),
+                WindowStartUtc = group.Min(row => row.StartUtc),
+                WindowEndUtc = group.Max(row => row.EndUtc),
+            })
+            .OrderBy(item => item.DeviceId, StringComparer.Ordinal)
+            .ToList();
+        if (deviceBreakdowns.Count > 1)
+        {
+            var detail = string.Join("；", deviceBreakdowns.Select(item =>
+            {
+                var localStart = TimeZoneInfo.ConvertTime(item.WindowStartUtc, timeZoneInfo);
+                var localEnd = TimeZoneInfo.ConvertTime(item.WindowEndUtc, timeZoneInfo);
+                return $"{item.DeviceId} {item.Seconds} 秒 [{localStart:yyyy-MM-dd HH:mm}–{localEnd:HH:mm}]";
+            }));
+            suggestions.Add(new MobileSuggestionDto(
+                "device-cumulative-unduplicated",
+                $"全部设备为“设备累计·未去重”：{detail}",
+                "overview:total"));
+        }
+        return suggestions;
     }
 
     private static MobileAnalyticsChartPointDto ChartPoint(
@@ -807,21 +842,49 @@ public sealed class MobileUsageAggregationService
         return end.DayNumber - start.DayNumber + 1;
     }
 
+    // Important 4（R44 裁定）：全部设备累计以设备真实上报秒数汇总，跨设备不按墙上时钟去重；
+    // 禁止用设备数乘窗口长度兜底。单设备内事件仍按区间并集，fallback 汇总按上报的
+    // TotalTimeVisibleMs 折算秒数；单设备结果不得超过该设备窗口并集，全部设备结果为各设备
+    // 累计之和，并以请求窗裁剪后的逐设备实际窗口并集之和为上限，满足
+    // 单设备最大 ≤ 总时长 ≤ 逐设备窗口并集之和。
     private static long ComputeUnionSeconds(IReadOnlyList<UsageRow> rows)
     {
         if (rows.Count == 0) return 0;
-        var intervals = rows.Select(r => (r.StartUtc, r.EndUtc)).OrderBy(i => i.StartUtc).ToList();
+        return rows
+            .GroupBy(row => row.DeviceId, StringComparer.Ordinal)
+            .Select(group => ComputeDeviceCumulativeSeconds(group.ToList()))
+            .Sum();
+    }
+
+    private static long ComputeDeviceCumulativeSeconds(IReadOnlyList<UsageRow> deviceRows)
+    {
+        var deviceWindowSeconds = UnionSeconds(deviceRows.Select(row => (row.StartUtc, row.EndUtc)));
+        var eventSeconds = UnionSeconds(deviceRows
+            .Where(row => row.Source == "events")
+            .Select(row => (row.StartUtc, row.EndUtc)));
+        var fallbackReportedSeconds = deviceRows
+            .Where(row => row.Source == "fallback")
+            .Sum(row => row.ForegroundSeconds);
+        // fallback 窗口可能长于上报时长；事件与 fallback 也可能跨应用重叠，
+        // 因此以设备窗口并集为上限，避免把窗口长度冒充为真实使用时长。
+        return Math.Min(deviceWindowSeconds, eventSeconds + fallbackReportedSeconds);
+    }
+
+    private static long UnionSeconds(IEnumerable<(DateTimeOffset Start, DateTimeOffset End)> source)
+    {
+        var intervals = source.OrderBy(interval => interval.Start).ToList();
+        if (intervals.Count == 0) return 0;
         var merged = new List<(DateTimeOffset Start, DateTimeOffset End)> { intervals[0] };
-        for (int i = 1; i < intervals.Count; i++)
+        for (var i = 1; i < intervals.Count; i++)
         {
             var last = merged[^1];
-            var cur = intervals[i];
-            if (cur.StartUtc <= last.End)
-                merged[^1] = (last.Start, cur.EndUtc > last.End ? cur.EndUtc : last.End);
+            var current = intervals[i];
+            if (current.Start <= last.End)
+                merged[^1] = (last.Start, current.End > last.End ? current.End : last.End);
             else
-                merged.Add(cur);
+                merged.Add(current);
         }
-        return merged.Sum(p => (long)(p.End - p.Start).TotalSeconds);
+        return merged.Sum(interval => (long)(interval.End - interval.Start).TotalSeconds);
     }
 
     private static string LocalDate(DateTimeOffset value, TimeZoneInfo timeZoneInfo)
