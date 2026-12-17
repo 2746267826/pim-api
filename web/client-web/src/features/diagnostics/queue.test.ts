@@ -294,6 +294,72 @@ describe('DiagnosticQueue', () => {
     expect(requests[1]!.events[0]!.message).toBe('user-b-pending')
   })
 
+  it('does not send an account queue after its browser credentials change', async () => {
+    const storage = new MemoryStorage()
+    const requests: DiagnosticEventUploadRequest[] = []
+    let sessionCurrent = true
+    const browserSession = {
+      server: 'https://server-a.example',
+      isCurrent: () => sessionCurrent,
+      invalidate: () => { sessionCurrent = false },
+    }
+    const queue = new DiagnosticQueue()
+    queue.configure({
+      ownerScope: 'https://server-a.example|user-a',
+      appVersion: '0.1.0',
+      browserSession,
+      storage,
+      autoFlush: false,
+      send: async (request) => {
+        requests.push(request)
+        return accepted(request)
+      },
+    })
+    queue.enqueue({ kind: 'error', severity: 'error', message: 'user-a-pending' })
+
+    // A peer tab replaced the shared access/refresh-token pair before this flush starts.
+    browserSession.invalidate()
+    await queue.flush()
+
+    expect(requests).toHaveLength(0)
+    expect(queue.getSnapshot()).toMatchObject({ pendingCount: 1, sentCount: 0, droppedCount: 0 })
+  })
+
+  it('does not accept an old queue receipt after its browser session changes in flight', async () => {
+    const storage = new MemoryStorage()
+    let sessionCurrent = true
+    let resolveUpload: ((result: DiagnosticUploadResult) => void) | undefined
+    let request: DiagnosticEventUploadRequest | undefined
+    const browserSession = {
+      server: 'https://server-a.example',
+      isCurrent: () => sessionCurrent,
+      invalidate: () => { sessionCurrent = false },
+    }
+    const queue = new DiagnosticQueue()
+    queue.configure({
+      ownerScope: 'https://server-a.example|user-a',
+      appVersion: '0.1.0',
+      browserSession,
+      storage,
+      autoFlush: false,
+      send: async (upload) => {
+        request = upload
+        return new Promise<DiagnosticUploadResult>((resolve) => {
+          resolveUpload = resolve
+        })
+      },
+    })
+    queue.enqueue({ kind: 'error', severity: 'error', message: 'user-a-in-flight' })
+
+    const flush = queue.flush()
+    expect(request).toBeDefined()
+    browserSession.invalidate()
+    resolveUpload?.(accepted(request!))
+    await flush
+
+    expect(queue.getSnapshot()).toMatchObject({ pendingCount: 1, sentCount: 0, droppedCount: 0 })
+  })
+
   it('caps the persistent queue and reports dropped events', () => {
     const storage = new MemoryStorage()
     const queue = new DiagnosticQueue()

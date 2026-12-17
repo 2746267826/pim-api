@@ -1,0 +1,85 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { strFromU8, unzipSync } from 'fflate'
+import { clearTokens } from '@/api/client'
+import { setApiBase } from '@/lib/apiBase'
+import {
+  captureClientDiagnosticScope,
+  clientDiagnosticStorageKey,
+  listClientDiagnostics,
+  recordClientDiagnosticFailure,
+} from '@/lib/client-diagnostics'
+import { setString } from '@/lib/storage'
+import { diagnosticQueue } from './queue'
+import { buildLocalDiagnosticZip } from './local-export'
+
+beforeEach(() => {
+  localStorage.clear()
+  clearTokens()
+  setApiBase('')
+  diagnosticQueue.detach()
+})
+
+afterEach(() => {
+  diagnosticQueue.detach()
+  localStorage.clear()
+  clearTokens()
+  setApiBase('')
+})
+
+describe('local diagnostic ZIP', () => {
+  it('exports local IDs separately from actual or absent server correlation IDs', async () => {
+    const localId = recordClientDiagnosticFailure({
+      method: 'GET',
+      path: '/api/v1/local-failure',
+      kind: 'network',
+    })
+    const serverCorrelationId = 'api-correlation-609'
+    const serverLocalId = recordClientDiagnosticFailure({
+      method: 'POST',
+      path: '/api/v1/server-failure',
+      kind: 'http',
+      status: 503,
+      correlationId: serverCorrelationId,
+    })
+
+    const legacyAt = new Date().toISOString()
+    const scope = captureClientDiagnosticScope()
+    const legacyRecord = {
+      id: 'web-legacy-local-id',
+      createdAt: legacyAt,
+      updatedAt: legacyAt,
+      method: 'PUT',
+      path: '/api/v1/legacy-failure',
+      requestKey: '/api/v1/legacy-failure#legacy',
+      attempts: [{ at: legacyAt, outcome: 'failed', kind: 'network', status: null, code: null }],
+      resolved: false,
+    }
+    setString(clientDiagnosticStorageKey(scope), JSON.stringify([
+      ...listClientDiagnostics(scope),
+      legacyRecord,
+    ]))
+
+    const blob = await buildLocalDiagnosticZip()
+    const archive = unzipSync(new Uint8Array(await blob.arrayBuffer()))
+    const requests = JSON.parse(strFromU8(archive['failed-requests.json']!)) as Array<{
+      clientDiagnosticId: string
+      correlationId: string | null
+    }>
+    const byClientId = new Map(requests.map((request) => [request.clientDiagnosticId, request]))
+
+    expect(byClientId.get(localId)).toMatchObject({
+      clientDiagnosticId: localId,
+      correlationId: null,
+    })
+    expect(byClientId.get(serverLocalId)).toMatchObject({
+      clientDiagnosticId: serverLocalId,
+      correlationId: serverCorrelationId,
+    })
+    expect(byClientId.get('web-legacy-local-id')).toMatchObject({
+      clientDiagnosticId: 'web-legacy-local-id',
+      correlationId: null,
+    })
+    expect(requests.every((request) => request.correlationId !== request.clientDiagnosticId)).toBe(true)
+  })
+})

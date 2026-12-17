@@ -1,4 +1,4 @@
-import { ApiError } from '@/api/client'
+import { ApiError, type BrowserRequestSession } from '@/api/client'
 import { getApiBase } from '@/lib/apiBase'
 import { STORAGE_KEYS, getString, remove, setString } from '@/lib/storage'
 import { diagnosticsApi } from './api'
@@ -55,6 +55,7 @@ export type DiagnosticBatchSender = (
   request: DiagnosticEventUploadRequest,
   signal?: AbortSignal,
   assertActive?: () => void,
+  browserSession?: BrowserRequestSession | null,
 ) => Promise<DiagnosticUploadResult>
 
 export interface ConfigureDiagnosticQueueOptions {
@@ -62,6 +63,7 @@ export interface ConfigureDiagnosticQueueOptions {
   appVersion: string
   deviceId?: string
   osVersion?: string
+  browserSession?: BrowserRequestSession | null
   storage?: DiagnosticQueueStorage
   send?: DiagnosticBatchSender
   now?: () => number
@@ -226,6 +228,7 @@ export class DiagnosticQueue {
   private maxBackoffMs = DEFAULT_MAX_BACKOFF_MS
   private autoFlush = true
   private ownerScope: string | null = null
+  private browserSession: BrowserRequestSession | null = null
   private deviceId = ''
   private appVersion = ''
   private osVersion = ''
@@ -250,6 +253,7 @@ export class DiagnosticQueue {
     this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS
     this.autoFlush = options.autoFlush ?? true
     this.ownerScope = options.ownerScope
+    this.browserSession = options.browserSession ?? null
     this.appVersion = options.appVersion
     this.osVersion = options.osVersion
       ?? (typeof navigator === 'undefined' ? 'web' : navigator.userAgent.slice(0, 128))
@@ -269,6 +273,7 @@ export class DiagnosticQueue {
     this.flushPromise = null
     this.flushing = false
     this.ownerScope = null
+    this.browserSession = null
     this.queue = { version: 1, events: [], sentCount: 0, droppedCount: 0 }
     this.lastError = null
     this.publish()
@@ -383,6 +388,9 @@ export class DiagnosticQueue {
   }
 
   private async runFlush(signal: AbortSignal | undefined, generation: number): Promise<void> {
+    const browserSession = this.browserSession
+    if (browserSession && !browserSession.isCurrent()) return
+
     const now = this.now()
     const batch: StoredDiagnosticEvent[] = []
     let bytes = 0
@@ -407,12 +415,14 @@ export class DiagnosticQueue {
     }
 
     try {
-      const result = await this.send(request, signal, () => {
-        if (generation !== this.generation) {
+      const assertActive = () => {
+        if (generation !== this.generation || (browserSession && !browserSession.isCurrent())) {
           throw new DOMException('请求所属账号已变更', 'AbortError')
         }
-      })
-      if (generation !== this.generation) return
+      }
+      assertActive()
+      const result = await this.send(request, signal, assertActive, browserSession)
+      assertActive()
       this.acceptResult(batch, result)
       this.lastError = null
     } catch (error) {
@@ -515,6 +525,7 @@ export class DiagnosticQueue {
 
   private scheduleNext(): void {
     if (!this.autoFlush || this.queue.events.length === 0 || typeof window === 'undefined') return
+    if (this.browserSession && !this.browserSession.isCurrent()) return
     if (this.timer) clearTimeout(this.timer)
     const due = Math.min(...this.queue.events.map((event) => event.nextAttemptAtMs))
     const delay = Math.max(0, due - this.now())

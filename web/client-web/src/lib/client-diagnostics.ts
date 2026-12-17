@@ -18,6 +18,8 @@ export interface ClientDiagnosticAttempt {
 
 export interface ClientDiagnosticRecord {
   id: string
+  /** API-provided correlation ID. Null when this record only has a local ID. */
+  correlationId?: string | null
   createdAt: string
   updatedAt: string
   method: string
@@ -103,6 +105,12 @@ function normalizeAttempts(attempts: readonly ClientDiagnosticAttempt[]): Client
   }))
 }
 
+function normalizeCorrelationId(record: Pick<ClientDiagnosticRecord, 'id' | 'correlationId'>): string | null {
+  if (typeof record.correlationId === 'string') return record.correlationId
+  if (record.correlationId === null || record.id.startsWith('web-')) return null
+  return record.id
+}
+
 function readAll(scope: string): ClientDiagnosticRecord[] {
   const raw = getString(clientDiagnosticStorageKey(scope))
   if (!raw) return []
@@ -121,7 +129,11 @@ function readAll(scope: string): ClientDiagnosticRecord[] {
           (record.requestKey === undefined || typeof record.requestKey === 'string') &&
           Array.isArray(record.attempts)
       })
-      .map((record) => ({ ...record, attempts: normalizeAttempts(record.attempts) }))
+      .map((record) => ({
+        ...record,
+        correlationId: normalizeCorrelationId(record),
+        attempts: normalizeAttempts(record.attempts),
+      }))
   } catch {
     return []
   }
@@ -176,12 +188,14 @@ export function recordClientDiagnosticFailure(input: {
   const key = requestKey(input.path)
   const records = readAll(scope)
   const serverCorrelationId = input.correlationId?.trim() || ''
-  const id = serverCorrelationId || localId()
+  const id = localId()
   const existingIndex = records.findIndex((record) =>
     !record.resolved &&
     record.method === method &&
     (record.requestKey ?? record.path) === key &&
-    record.id === id)
+    Boolean(serverCorrelationId) &&
+    (record.correlationId === serverCorrelationId ||
+      (!record.correlationId && record.id === serverCorrelationId)))
   // A server correlation id identifies one request attempt. Never fold it into
   // another attempt's record, or the UI would show an id the server never sent.
   const recentIndex = existingIndex >= 0
@@ -203,6 +217,7 @@ export function recordClientDiagnosticFailure(input: {
   if (recentIndex >= 0) {
     const record = records[recentIndex]!
     record.updatedAt = at
+    record.correlationId = serverCorrelationId || record.correlationId || null
     record.attempts = appendAttempt(record.attempts, attempt)
     records[recentIndex] = record
     writeAll(scope, records)
@@ -210,6 +225,7 @@ export function recordClientDiagnosticFailure(input: {
   }
   const record: ClientDiagnosticRecord = {
     id,
+    correlationId: serverCorrelationId || null,
     createdAt: at,
     updatedAt: at,
     method,
@@ -249,11 +265,12 @@ export function recordClientDiagnosticSuccess(
       (record.requestKey ?? record.path) === key &&
       now - Date.parse(record.updatedAt) <= RETRY_WINDOW_MS)
     .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))
-  // Prefer the exact server correlation id. A successful response normally carries a new id,
-  // so fall back to the newest unresolved attempt of this request key — never to every match.
-  const target = (correlationId
-    ? candidates.find((record) => record.id === correlationId)
-    : null) ?? candidates[0]
+  // A supplied server correlation id must match the same failed attempt. Responses without
+  // one settle the newest unresolved attempt for this request key.
+  const target = correlationId
+    ? candidates.find((record) => record.correlationId === correlationId ||
+      (!record.correlationId && record.id === correlationId))
+    : candidates[0]
   if (!target) return
   const at = new Date().toISOString()
   target.resolved = true
@@ -273,7 +290,7 @@ export function clearClientDiagnostics(scope = captureClientDiagnosticScope()): 
 }
 
 export function readClientDiagnostic(id: string, scope = captureClientDiagnosticScope()): ClientDiagnosticRecord | null {
-  return readAll(scope).find((record) => record.id === id) ?? null
+  return readAll(scope).find((record) => record.id === id || record.correlationId === id) ?? null
 }
 
 export function listClientDiagnostics(scope = captureClientDiagnosticScope()): ClientDiagnosticRecord[] {

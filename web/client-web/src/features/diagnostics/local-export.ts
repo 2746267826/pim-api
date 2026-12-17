@@ -76,7 +76,8 @@ export async function buildLocalDiagnosticZip(
   ]
   const requests = listClientDiagnostics().filter((record) => Date.parse(record.updatedAt) >= cutoff)
     .map((record) => ({
-      correlationId: redactDiagnosticText(record.id, 128, true),
+      clientDiagnosticId: redactDiagnosticText(record.id, 128, true),
+      correlationId: redactDiagnosticText(record.correlationId ?? '', 128, true) || null,
       method: record.method,
       path: redactDiagnosticText(record.path, 300, true),
       attempts: record.attempts.map((attempt) => ({

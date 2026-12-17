@@ -31,6 +31,10 @@ const REDACTIONS: Array<[RegExp, string]> = [
     `$1"${DIAGNOSTIC_REDACTION_MARKER}"`,
   ],
   [
+    /(\b(?:set-cookie|cookie)\b\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n]+)/gi,
+    '$1' + DIAGNOSTIC_REDACTION_MARKER,
+  ],
+  [
     /([?&](?:access_token|refresh_token|token|api_key|apikey|client_secret|secret|password|graphEventId|changeKey|signature|sig|cookie|private_key|credential)=)[^&\s#]+/gi,
     `$1${DIAGNOSTIC_REDACTION_MARKER}`,
   ],

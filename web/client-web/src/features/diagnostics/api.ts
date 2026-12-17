@@ -1,4 +1,4 @@
-import { apiGet, apiPost, fetchBlob } from '@/api/client'
+import { apiGet, apiPost, fetchBlob, type BrowserRequestSession } from '@/api/client'
 import type { DiagnosticEventUploadRequest, DiagnosticOverview, DiagnosticUploadResult } from './types'
 
 function query(params: Record<string, string | number | null | undefined>): string {
@@ -20,8 +20,17 @@ export const diagnosticsApi = {
       { signal },
     ),
 
-  uploadBatch: (request: DiagnosticEventUploadRequest, signal?: AbortSignal, assertActive?: () => void) =>
-    apiPost<DiagnosticUploadResult>('/api/v1/diagnostics/events', request, { signal, assertActive }),
+  uploadBatch: (
+    request: DiagnosticEventUploadRequest,
+    signal?: AbortSignal,
+    assertActive?: () => void,
+    browserSession?: BrowserRequestSession | null,
+  ) =>
+    apiPost<DiagnosticUploadResult>('/api/v1/diagnostics/events', request, {
+      signal,
+      assertActive,
+      browserSession: browserSession ?? undefined,
+    }),
 
   exportZip: (
     params: { deviceId?: string | null; platform?: string | null; days?: number },

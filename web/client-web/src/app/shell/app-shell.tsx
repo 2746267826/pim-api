@@ -43,7 +43,7 @@ export function AppShell() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const { pathname } = useLocation()
   const { collapsed, toggle } = useSidebarCollapsed()
-  const { user } = useAuth()
+  const { user, browserSession } = useAuth()
   const [apiBase, setApiBase] = useState(() => getApiBase())
 
   // 全局滚动活动跟踪（延迟轮询依赖）
@@ -63,13 +63,14 @@ export function AppShell() {
     configureDiagnosticQueue({
       ownerScope: `${apiBase}|${user.id}`,
       appVersion: APP_VERSION,
+      browserSession,
     })
     const stop = diagnosticQueue.start()
     return () => {
       stop()
       diagnosticQueue.detach()
     }
-  }, [apiBase, user])
+  }, [apiBase, browserSession, user])
 
   // 路由变化时收起移动抽屉
   useEffect(() => {
