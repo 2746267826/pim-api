@@ -1461,9 +1461,14 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
     private async Task<Guid> RequireActiveOwnerAsync(CancellationToken ct)
     {
         var owner = Owner;
+        await RequireActiveOwnerAsync(owner, ct);
+        return owner;
+    }
+
+    private async Task RequireActiveOwnerAsync(Guid owner, CancellationToken ct)
+    {
         if (!await db.Users.AsNoTracking().AnyAsync(x => x.Id == owner && x.IsActive, ct))
             throw new DomainException(40301, "账号已停用");
-        return owner;
     }
 
     /// <summary>
