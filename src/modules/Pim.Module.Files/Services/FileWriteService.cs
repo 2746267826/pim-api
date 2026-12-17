@@ -201,6 +201,12 @@ public sealed class FileWriteService
             throw new DomainException(5339, "该文件不在回收站中");
         }
 
+        if (item.ItemType == "folder" && item.DeletedAt is null)
+        {
+            throw new DomainException(5341,
+                "文件夹缺少删除时间，无法识别级联删除范围，文件夹及子项保持在回收站");
+        }
+
         var session = await _sessions.OpenAsync(provider, ct);
         if (session.Writer is IRestorableFileItemWriter restorable) await restorable.RestoreItemAsync(item.ExternalFileId, ct);
         if (!await RemoteItemExistsAsync(session, item.ExternalFileId, ct))
@@ -212,8 +218,7 @@ public sealed class FileWriteService
         // 否则会出现「父目录可见、子项仍是删除态」的残缺树。
         // 只恢复 DeletedAt 与父目录**完全相同**的子孙：那是同一次级联的标记，
         // 早先被单独删除的子项（DeletedAt 不同）不应被顺带复活。
-        // 父目录 DeletedAt 为 null（历史数据）时没有足够信息识别删除组，
-        // 子项保持删除态，避免把独立删除误判为级联删除。
+        // 历史数据若缺少 DeletedAt，会在访问 provider 前失败，避免只恢复父目录。
         var cascadeDeletedAt = item.DeletedAt;
         var restoredCount = 1;
         if (item.ItemType == "folder" && cascadeDeletedAt is { } deletedAt)

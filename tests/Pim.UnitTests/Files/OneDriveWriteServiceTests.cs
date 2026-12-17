@@ -704,7 +704,7 @@ public class FileWriteServiceTests
     /// 历史数据缺少级联删除时间时，不能仅凭路径推断子项属于同一删除组。
     /// </summary>
     [Fact]
-    public async Task RestoreFolder_WithLegacyNullDeletedAt_DoesNotGuessDescendantGroup()
+    public async Task RestoreFolder_WithLegacyNullDeletedAt_FailsWithoutChangingFolderOrDescendants()
     {
         await using var db = CreateDb();
         var (provider, _, folder) = SeedTree(db);
@@ -720,11 +720,11 @@ public class FileWriteServiceTests
         file.DeletedAt = null;
         await db.SaveChangesAsync();
 
-        await service.RestoreAsync(folder.Id);
+        var error = await Assert.ThrowsAsync<DomainException>(() => service.RestoreAsync(folder.Id));
 
-        Assert.False(folder.IsDeleted);
-        Assert.True(sub.IsDeleted, "缺少删除时间的历史子项应留在回收站，避免错误推断删除组");
-        Assert.True(file.IsDeleted);
+        Assert.Equal(5341, error.ErrorCode);
+        Assert.All(new[] { folder, sub, file }, item => Assert.True(item.IsDeleted));
+        Assert.All(new[] { folder, sub, file }, item => Assert.Null(item.DeletedAt));
     }
 }
 
