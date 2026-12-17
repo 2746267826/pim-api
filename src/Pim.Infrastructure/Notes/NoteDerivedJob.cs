@@ -936,6 +936,8 @@ public sealed class NoteDerivedJob(
         async Task<HttpResponseMessage> CanSendAndDispatchAsync(CancellationToken transportToken,
             Func<Task<HttpResponseMessage>> dispatch)
         {
+            ct.ThrowIfCancellationRequested();
+            transportToken.ThrowIfCancellationRequested();
             if (preProviderSendProbe is not null)
                 await preProviderSendProbe(step.Key, transportToken);
             ct.ThrowIfCancellationRequested();
@@ -979,7 +981,7 @@ public sealed class NoteDerivedJob(
                 // Await only the response after the lease is released to preserve batch parallelism.
                 dispatchTask = dispatch();
                 return true;
-            }, CancellationToken.None);
+            }, transportToken);
 
             if (!dispatched || dispatchTask is null)
                 throw new InvalidOperationException("Provider dispatch was not started");

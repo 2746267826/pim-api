@@ -420,7 +420,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
         await db.AiModelProfiles.Where(x => x.Id == _generationModel.Id)
-            .ExecuteUpdateAsync(update => update.SetProperty(x => x.TimeoutSeconds, 5));
+            .ExecuteUpdateAsync(update => update.SetProperty(x => x.TimeoutSeconds, 4));
 
         var state = await store.ReadTaskAsync(_owner, task.TaskId, default);
         var imageStep = state.Steps.Single(x => x.Key == "image-batch:0001");
@@ -460,12 +460,19 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             await ownerLeaseEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
             allowProviderProbeReturn.TrySetResult(true);
             await timeoutObserved.Task.WaitAsync(TimeSpan.FromSeconds(30));
-            await Task.Delay(50);
+            var receiptDeadline = DateTimeOffset.UtcNow.AddSeconds(2);
+            AiRequestLogEntity? receiptWhileWaiting = null;
+            while (DateTimeOffset.UtcNow < receiptDeadline)
+            {
+                receiptWhileWaiting = await db.AiRequestLogs.AsNoTracking()
+                    .SingleAsync(x => x.UserId == _owner &&
+                        x.ClientRequestId == imageStep.Current.RequestId);
+                if (receiptWhileWaiting.Status != "running") break;
+                await Task.Delay(25);
+            }
             Assert.False(run.IsCompleted);
-            var receiptWhileWaiting = await db.AiRequestLogs.AsNoTracking()
-                .SingleAsync(x => x.UserId == _owner &&
-                    x.ClientRequestId == imageStep.Current.RequestId);
-            Assert.Equal("running", receiptWhileWaiting.Status);
+            Assert.NotNull(receiptWhileWaiting);
+            Assert.Equal("timed_out", receiptWhileWaiting.Status);
             Assert.False(JsonDocument.Parse(receiptWhileWaiting.MetadataJson!)
                 .RootElement.GetProperty("providerAttempted").GetBoolean());
 
