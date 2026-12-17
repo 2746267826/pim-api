@@ -5065,6 +5065,14 @@
         ],
         "type": "object"
       },
+      "NoteDerivedStepDisplayKind": {
+        "enum": [
+          "ImageEvidence",
+          "RecordSynthesis",
+          "AnalysisSynthesis"
+        ],
+        "type": "string"
+      },
       "NoteDerivedStepDto": {
         "additionalProperties": false,
         "properties": {
@@ -5084,7 +5092,7 @@
             "type": "string"
           },
           "kind": {
-            "$ref": "#/components/schemas/NoteDerivedStepKind"
+            "$ref": "#/components/schemas/NoteDerivedStepDisplayKind"
           },
           "status": {
             "type": "string"
@@ -5098,15 +5106,6 @@
           "status"
         ],
         "type": "object"
-      },
-      "NoteDerivedStepKind": {
-        "enum": [
-          "ImageEvidence",
-          "AudioBatchEvidence",
-          "RecordSynthesis",
-          "AnalysisSynthesis"
-        ],
-        "type": "string"
       },
       "NoteDerivedStepReceiptDto": {
         "additionalProperties": false,
@@ -5131,7 +5130,7 @@
             "type": "array"
           },
           "kind": {
-            "$ref": "#/components/schemas/NoteDerivedStepKind"
+            "$ref": "#/components/schemas/NoteDerivedStepDisplayKind"
           },
           "requestId": {
             "format": "uuid",
