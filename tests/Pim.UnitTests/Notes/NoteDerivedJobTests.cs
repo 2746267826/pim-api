@@ -439,7 +439,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task UnknownBatchCancelsPreparedParallelBatchBeforeItCanSend()
+    public async Task UnknownBatchCancelsClaimedParallelBatchBeforeProviderCall()
     {
         var material = NoteDerivedFixture.CreateMaterial(audioSamples: 16_000 * 181);
         var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
@@ -455,7 +455,9 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFirstProvider = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously);
-        var secondBatchPrepared = new TaskCompletionSource<bool>(
+        var secondBatchClaimed = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondBatchCancellationRequested = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseSecondBatch = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -468,17 +470,20 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         _incompleteFirstAudioBatchOnce = true;
 
         using var scope = _factory.Services.CreateScope();
-        var job = CreateJob(scope.ServiceProvider, allowlist, beforeSendProbe: async (key, _) =>
+        var job = CreateJob(scope.ServiceProvider, allowlist, afterSendClaimProbe: async (key, ct) =>
         {
             if (key != "audio-batch:0002") return;
-            secondBatchPrepared.TrySetResult(true);
+            using var registration = ct.Register(() =>
+                secondBatchCancellationRequested.TrySetResult(true));
+            secondBatchClaimed.TrySetResult(true);
             await releaseSecondBatch.Task;
         });
         var run = job.RunAsync(_owner, task.TaskId, default);
 
-        await Task.WhenAll(firstProviderStarted.Task, secondBatchPrepared.Task)
+        await Task.WhenAll(firstProviderStarted.Task, secondBatchClaimed.Task)
             .WaitAsync(TimeSpan.FromSeconds(10));
         releaseFirstProvider.TrySetResult(true);
+        await secondBatchCancellationRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         var store = _factory.Services.GetRequiredService<NoteDerivedStore>();
         var deadline = DateTime.UtcNow.AddSeconds(10);
@@ -486,14 +491,14 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         do
         {
             state = await store.ReadTaskAsync(_owner, task.TaskId, default);
-            if (state.Steps.Single(x => x.Key == "audio-batch:0001").Current.Status == "Unknown" &&
-                state.Steps.Single(x => x.Key == "audio-batch:0002").Current.Status == "Cancelled")
+            if (state.Steps.Single(x => x.Key == "audio-batch:0001").Current.Status == "Unknown")
                 break;
             if (DateTime.UtcNow >= deadline)
-                throw new TimeoutException("The first batch did not cancel its prepared sibling");
+                throw new TimeoutException("The first batch did not reach an unknown outcome");
             await Task.Delay(20);
         } while (true);
 
+        Assert.Equal("Running", state.Steps.Single(x => x.Key == "audio-batch:0002").Current.Status);
         releaseSecondBatch.TrySetResult(true);
         await run.WaitAsync(TimeSpan.FromSeconds(10));
 
@@ -1209,7 +1214,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         NoteDerivedAudioContextOptions? audioContext = null,
         NoteMaterialUploadStore? materials = null,
         Func<CancellationToken, Task>? publishProbe = null,
-        Func<string, CancellationToken, Task>? beforeSendProbe = null) => new(
+        Func<string, CancellationToken, Task>? beforeSendProbe = null,
+        Func<string, CancellationToken, Task>? afterSendClaimProbe = null) => new(
         services.GetRequiredService<NoteDerivedStore>(),
         materials ?? services.GetRequiredService<NoteMaterialUploadStore>(),
         services.GetRequiredService<NoteAsrTaskStore>(),
@@ -1220,7 +1226,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         NullLogger<NoteDerivedJob>.Instance,
         services.GetRequiredService<IServiceScopeFactory>(),
         publishProbe,
-        beforeSendProbe);
+        beforeSendProbe,
+        afterSendClaimProbe);
 
     private async Task<NoteDerivedTaskDto> StartWithAudioContextAsync(
         NoteDerivedFixture.Material material, NoteDerivedAudioContextOptions audioContext)

@@ -61,7 +61,8 @@ public sealed class NoteDerivedJob(
     ILogger<NoteDerivedJob> logger,
     IServiceScopeFactory? scopeFactory = null,
     Func<CancellationToken, Task>? publishBoundaryProbe = null,
-    Func<string, CancellationToken, Task>? beforeSendProbe = null)
+    Func<string, CancellationToken, Task>? beforeSendProbe = null,
+    Func<string, CancellationToken, Task>? afterSendClaimProbe = null)
 {
     private static readonly TimeSpan UnknownWithoutReceiptAfter = TimeSpan.FromMinutes(15);
 
@@ -116,12 +117,31 @@ public sealed class NoteDerivedJob(
             var limit = Math.Clamp(audioContext.Value.MaxParallelCalls, 1,
                 NoteDerivedAudioContextOptions.HardMaxParallelCalls);
             var wave = ready.Take(limit).Select(x => x.Key).ToArray();
-            var outcomes = await Task.WhenAll(wave.Select(key =>
-                RunStepInScopeAsync(owner, taskId, key, ct)));
+            using var siblingStop = new CancellationTokenSource();
+            using var waveCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                ct, siblingStop.Token);
+            var outcomes = await Task.WhenAll(wave.Select(RunParallelStepAsync));
             for (var index = 0; index < wave.Length; index++)
             {
                 if (outcomes[index] == StepOutcome.Stop) return;
                 if (outcomes[index] == StepOutcome.Deferred) deferred.Add(wave[index]);
+            }
+
+            async Task<StepOutcome> RunParallelStepAsync(string key)
+            {
+                try
+                {
+                    var outcome = await RunStepInScopeAsync(owner, taskId, key,
+                        waveCancellation.Token);
+                    if (outcome == StepOutcome.Stop) siblingStop.Cancel();
+                    return outcome;
+                }
+                catch (OperationCanceledException) when (siblingStop.IsCancellationRequested &&
+                    !ct.IsCancellationRequested)
+                {
+                    await CancelSiblingBeforeSendAsync(owner, taskId, key);
+                    return StepOutcome.Deferred;
+                }
             }
         }
     }
@@ -170,7 +190,8 @@ public sealed class NoteDerivedJob(
             logger,
             scopeFactory: null,
             publishBoundaryProbe: publishBoundaryProbe,
-            beforeSendProbe: beforeSendProbe);
+            beforeSendProbe: beforeSendProbe,
+            afterSendClaimProbe: afterSendClaimProbe);
         return await job.RunStepLockedAsync(owner, taskId, stepKey, ct);
     }
 
@@ -284,6 +305,9 @@ public sealed class NoteDerivedJob(
 
         try
         {
+            if (afterSendClaimProbe is not null)
+                await afterSendClaimProbe(step.Key, ct);
+            ct.ThrowIfCancellationRequested();
             var result = await SendAsync(owner, state, step, prepared, requestId, ct);
             var receiptAfterSend = await FindReceiptAsync(owner, requestId, ct);
             return await ApplyResultAsync(owner, taskId, step.Key, requestId, result,
@@ -310,6 +334,25 @@ public sealed class NoteDerivedJob(
                 "材料或检查点读写中断，结果无法确认；任务已停止且不会自动重发", "Unknown", ct);
             return StepOutcome.Stop;
         }
+    }
+
+    private async Task CancelSiblingBeforeSendAsync(Guid owner, Guid taskId, string stepKey)
+    {
+        var state = await tasks.ReadTaskAsync(owner, taskId, CancellationToken.None);
+        var step = state.Steps.SingleOrDefault(x => x.Key == stepKey);
+        if (step?.Current.Status != "Running") return;
+        if (await FindReceiptAsync(owner, step.Current.RequestId, CancellationToken.None) is not null)
+            return;
+
+        var requestId = step.Current.RequestId;
+        await tasks.UpdateTaskAsync(owner, taskId, current =>
+        {
+            var stored = current.Steps.Single(x => x.Key == stepKey);
+            if (stored.Current.RequestId != requestId || stored.Current.Status != "Running") return;
+            stored.Current.Status = "Cancelled";
+            stored.Current.ErrorCode = "upstream_not_succeeded";
+            stored.Current.ErrorMessage = "前序步骤结果未能确认，此步骤尚未进入供应商请求";
+        }, CancellationToken.None);
     }
 
     private async Task<bool> MaterializeAsrInputsAsync(Guid owner, Guid taskId,
