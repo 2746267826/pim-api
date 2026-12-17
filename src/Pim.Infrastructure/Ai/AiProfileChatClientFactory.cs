@@ -43,8 +43,10 @@ public sealed class AiTextWireCapture : IDisposable
     public bool ResponseTooLarge { get; private set; }
     public bool RequestRejected { get; private set; }
     public bool ProviderAttempted { get; private set; }
-    // A durable worker must commit its first-send marker after validation and before HTTP dispatch.
+    // A durable worker commits its send marker and starts HTTP dispatch under one owner lease.
     internal Func<Task>? BeforeFirstSend { private get; init; }
+    internal Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
+        BeforeProviderDispatch { private get; init; }
     private IReadOnlyList<AiVisionAuditImage>? _images;
     private readonly IReadOnlyList<AiAudioContextInput>? _audio;
     private Func<byte[], string>? _requestAudit;
@@ -53,8 +55,10 @@ public sealed class AiTextWireCapture : IDisposable
         : _audio is not null ? 16 * 1024 * 1024
         : _images is null ? 2 * 1024 * 1024 : 12 * 1024 * 1024;
     public AiTextWireCapture(IReadOnlyList<AiVisionAuditImage>? images = null,
-        IReadOnlyList<AiAudioContextInput>? audio = null)
-    { _images = images; _audio = audio; Slot.Value = this; }
+        IReadOnlyList<AiAudioContextInput>? audio = null,
+        Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
+            beforeProviderDispatch = null)
+    { _images = images; _audio = audio; BeforeProviderDispatch = beforeProviderDispatch; Slot.Value = this; }
     public void SetImages(IReadOnlyList<AiVisionAuditImage> images) => _images = images;
     public void SetAsrAudit(Func<byte[], string> audit, long maxRequestBytes = 8L * 1024 * 1024)
     {
@@ -112,11 +116,36 @@ public sealed class AiTextWireCapture : IDisposable
         throw new InvalidDataException("SDK音频清单与固定材料不一致，本次未发送模型");
     }
     public void Attempt() => ProviderAttempted = true;
+    internal async Task<HttpResponseMessage> DispatchAsync(CancellationToken cancellationToken,
+        Func<Task<HttpResponseMessage>> dispatch)
+    {
+        async Task<HttpResponseMessage> DispatchWithMarkerAsync()
+        {
+            if (!ProviderAttempted && BeforeFirstSend is not null) await BeforeFirstSend();
+            Attempt();
+            return await dispatch();
+        }
+
+        try
+        {
+            return BeforeProviderDispatch is null
+                ? await DispatchWithMarkerAsync()
+                : await BeforeProviderDispatch(cancellationToken, DispatchWithMarkerAsync);
+        }
+        catch (AiProviderSendRejectedException)
+        {
+            DiscardRequestBody();
+            throw;
+        }
+    }
+
+    // Non-HTTP ASR adapters use this to commit their durable marker before invoking the provider.
     internal async Task AttemptAsync()
     {
         if (!ProviderAttempted && BeforeFirstSend is not null) await BeforeFirstSend();
         Attempt();
     }
+    internal void DiscardRequestBody() => RequestBody = null;
     public void Response(byte[] bytes) => ResponseBody = System.Text.Encoding.UTF8.GetString(bytes);
     public void TooLarge() => ResponseTooLarge = true;
     public void Dispose() => Slot.Value = _previous;
@@ -203,6 +232,7 @@ public sealed class AiProfileChatClientFactory(IHttpClientFactory http) : IAiPro
         private static Exception? UnwrapTransport(Exception error)
         {
             if (error is not ClientResultException { InnerException: { } inner }) return null;
+            if (inner is AiProviderSendRejectedException) return inner;
             if (inner is AiProviderCircuitOpenException) return inner;
             return inner is HttpRequestException && error is ClientResultException { Status: <= 0 }
                 ? inner
@@ -226,8 +256,9 @@ public sealed class AiTextResponseLimitHandler : DelegatingHandler
             foreach (var header in requestContent.Headers) replacement.Headers.TryAddWithoutValidation(header.Key, header.Value);
             request.Content = replacement; requestContent.Dispose();
         }
-        if (capture is not null) await capture.AttemptAsync();
-        var response = await base.SendAsync(request, ct);
+        var response = capture is null
+            ? await base.SendAsync(request, ct)
+            : await capture.DispatchAsync(ct, () => base.SendAsync(request, ct));
         try
         {
             var original = response.Content;

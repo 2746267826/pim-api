@@ -143,6 +143,14 @@ public sealed class AiProviderCircuitOpenException : HttpRequestException
     public TimeSpan RetryAfter { get; }
 }
 
+internal sealed class AiProviderSendRejectedException : OperationCanceledException
+{
+    public AiProviderSendRejectedException()
+        : base("处理状态已变化，发送资格被撤销，本次未启动供应商请求")
+    {
+    }
+}
+
 /// <summary>Applies the transport breaker before the request body handler can mark an attempt.</summary>
 public sealed class AiProviderCircuitBreakerHandler(AiProviderCircuitBreaker breaker) : DelegatingHandler
 {
@@ -165,6 +173,11 @@ public sealed class AiProviderCircuitBreakerHandler(AiProviderCircuitBreaker bre
             else
                 breaker.Reachable(key);
             return response;
+        }
+        catch (AiProviderSendRejectedException)
+        {
+            breaker.AbandonProbe(key);
+            throw;
         }
         catch (OperationCanceledException) when (AiProviderCircuitBreaker.IsCallerCancellation(cancellationToken))
         {
