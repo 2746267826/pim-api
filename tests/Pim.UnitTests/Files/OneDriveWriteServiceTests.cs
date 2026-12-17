@@ -709,7 +709,8 @@ public class FileWriteServiceTests
         await using var db = CreateDb();
         var (provider, _, folder) = SeedTree(db);
         var (sub, file) = SeedDescendants(db, provider, folder);
-        var service = CreateService(db, new FakeOneDriveGraphClient());
+        var graph = new FakeOneDriveGraphClient();
+        var service = CreateService(db, graph);
 
         // 模拟历史行：父子都是删除态，但 DeletedAt 为 null（早于该字段落库）
         folder.IsDeleted = true;
@@ -723,6 +724,7 @@ public class FileWriteServiceTests
         var error = await Assert.ThrowsAsync<DomainException>(() => service.RestoreAsync(folder.Id));
 
         Assert.Equal(5341, error.ErrorCode);
+        Assert.Empty(graph.DownloadUrlCalls);
         Assert.All(new[] { folder, sub, file }, item => Assert.True(item.IsDeleted));
         Assert.All(new[] { folder, sub, file }, item => Assert.Null(item.DeletedAt));
     }
