@@ -43,6 +43,7 @@ export const STORAGE_KEYS = {
   apiBase: 'pim.apiBase',
   apiBaseHistory: 'pim.apiBaseHistory',
   calendarLayerVisibility: 'pim.calendarLayers',
+  calendarTaskSort: 'pim.calendar.taskSort',
   asrJobReceipt: 'pim.asrJobReceipt',
   fileBrowserMemory: 'pim.fileBrowser',
   /** 文件页当前选中的网盘账号 id（多账号并存时记住选择） */
