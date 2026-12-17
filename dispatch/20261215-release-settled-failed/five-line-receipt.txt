@@ -1,0 +1,5 @@
+送审 PR #709 https://github.com/2746267826/pim-api/pull/709（L06 release 入口缺口 follow-up，#706 已合入不可续写）
+完整 head 4dfc4b6a343f6db14a85450f5bfeec1d4ddeca4a（基线 master e60f8421，分支 codex-linux/dispatch-release-settled-failed）
+run https://github.com/2746267826/pim-api/actions/runs/49490405742 workflow_dispatch force_all=true 同头终态 success（build-api/build-mcp/web-build/build-docker/CI Gate 全部实际执行并通过，Notify/release 按无契约变更 SKIPPED）
+范围 admit.py release 新增 failed/cancelled 全齐终结证据门禁 + 3 项回归 + README 语义 + 本报告；本地 55 项 test_admission.py OK 与同头 Actions shard-6 内 DispatchAdmissionTests 为同一载荷，仅执行环境不同；未改 SQLite、未执行真实 L06 release
+缺口 真实 L06 release 与 calendar/R04 续排待实合版由 Home publish + 原岗 release；独立复审待事项 53 绑定当前完整 head 裁决，worker 不自审；无其他代码缺口
