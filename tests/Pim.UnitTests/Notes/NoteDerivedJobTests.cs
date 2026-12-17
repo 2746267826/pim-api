@@ -53,6 +53,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     private int _activeAudioBatches;
     private int _maxActiveAudioBatches;
     private bool _failFirstAudioBatchOnce;
+    private bool _incompleteFirstAudioBatchOnce;
+    private Func<int, Task>? _audioBatchHook;
     private bool _failFirstRecordOnce;
     private Func<Task>? _recordHook;
     private readonly Dictionary<int, int> _audioBatchAttempts = [];
@@ -88,6 +90,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                     _maxActiveAudioBatches = Math.Max(_maxActiveAudioBatches, active);
                 try
                 {
+                    if (_audioBatchHook is { } batchHook) await batchHook(batch);
                     await Task.Delay(150);
                     int attempt;
                     lock (_audioBatchAttempts)
@@ -100,6 +103,11 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                     {
                         request.HttpContext.Response.StatusCode = 500;
                         return Completion(call, "synthetic upstream failure");
+                    }
+                    if (_incompleteFirstAudioBatchOnce && batch == 1 && attempt == 1)
+                    {
+                        _incompleteFirstAudioBatchOnce = false;
+                        return Completion(call, "incomplete batch output", "length");
                     }
                     lock (_audioBatchBodies) _audioBatchBodies.Add((batch, root.GetRawText()));
                     var evidence = $"批次证据 {batch}：本批录音已按时间顺序整理。";
@@ -428,6 +436,78 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         Assert.Empty(_analysisBodies);
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
         Assert.False(await db.AiRequestLogs.AsNoTracking().AnyAsync(x => x.UserId == _owner));
+    }
+
+    [Fact]
+    public async Task UnknownBatchCancelsPreparedParallelBatchBeforeItCanSend()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(audioSamples: 16_000 * 181);
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var allowlist = new NoteDerivedAudioContextOptions
+        {
+            ModelNames = ["derived-model"],
+            MaxBatchBytes = 2 * 1024 * 1024,
+            MaxParallelCalls = 2
+        };
+        var task = await StartWithAudioContextAsync(material, allowlist);
+        var firstProviderStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstProvider = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondBatchPrepared = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondBatch = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        _audioBatchHook = async batch =>
+        {
+            if (batch != 1) return;
+            firstProviderStarted.TrySetResult(true);
+            await releaseFirstProvider.Task;
+        };
+        _incompleteFirstAudioBatchOnce = true;
+
+        using var scope = _factory.Services.CreateScope();
+        var job = CreateJob(scope.ServiceProvider, allowlist, beforeSendProbe: async (key, _) =>
+        {
+            if (key != "audio-batch:0002") return;
+            secondBatchPrepared.TrySetResult(true);
+            await releaseSecondBatch.Task;
+        });
+        var run = job.RunAsync(_owner, task.TaskId, default);
+
+        await Task.WhenAll(firstProviderStarted.Task, secondBatchPrepared.Task)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        releaseFirstProvider.TrySetResult(true);
+
+        var store = _factory.Services.GetRequiredService<NoteDerivedStore>();
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        NoteDerivedTaskState state;
+        do
+        {
+            state = await store.ReadTaskAsync(_owner, task.TaskId, default);
+            if (state.Steps.Single(x => x.Key == "audio-batch:0001").Current.Status == "Unknown" &&
+                state.Steps.Single(x => x.Key == "audio-batch:0002").Current.Status == "Cancelled")
+                break;
+            if (DateTime.UtcNow >= deadline)
+                throw new TimeoutException("The first batch did not cancel its prepared sibling");
+            await Task.Delay(20);
+        } while (true);
+
+        releaseSecondBatch.TrySetResult(true);
+        await run.WaitAsync(TimeSpan.FromSeconds(10));
+
+        state = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        Assert.Equal("Unknown", state.Steps.Single(x => x.Key == "audio-batch:0001").Current.Status);
+        Assert.Equal("Cancelled", state.Steps.Single(x => x.Key == "audio-batch:0002").Current.Status);
+        Assert.Equal("upstream_not_succeeded",
+            state.Steps.Single(x => x.Key == "audio-batch:0002").Current.ErrorCode);
+        Assert.Equal(1, _audioBatchAttempts.GetValueOrDefault(1));
+        Assert.False(_audioBatchAttempts.ContainsKey(2));
+        using var dbScope = _factory.Services.CreateScope();
+        var db = dbScope.ServiceProvider.GetRequiredService<PimDbContext>();
+        Assert.Equal(1, await db.AiRequestLogs.CountAsync(x => x.UserId == _owner &&
+            x.Purpose == NoteDerivedPrompts.AudioBatchPurpose));
     }
 
     [Fact]
@@ -1128,7 +1208,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     private NoteDerivedJob CreateJob(IServiceProvider services,
         NoteDerivedAudioContextOptions? audioContext = null,
         NoteMaterialUploadStore? materials = null,
-        Func<CancellationToken, Task>? publishProbe = null) => new(
+        Func<CancellationToken, Task>? publishProbe = null,
+        Func<string, CancellationToken, Task>? beforeSendProbe = null) => new(
         services.GetRequiredService<NoteDerivedStore>(),
         materials ?? services.GetRequiredService<NoteMaterialUploadStore>(),
         services.GetRequiredService<NoteAsrTaskStore>(),
@@ -1138,7 +1219,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         Options.Create(audioContext ?? new NoteDerivedAudioContextOptions()),
         NullLogger<NoteDerivedJob>.Instance,
         services.GetRequiredService<IServiceScopeFactory>(),
-        publishProbe);
+        publishProbe,
+        beforeSendProbe);
 
     private async Task<NoteDerivedTaskDto> StartWithAudioContextAsync(
         NoteDerivedFixture.Material material, NoteDerivedAudioContextOptions audioContext)
@@ -1162,10 +1244,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
 
     private async Task Run(Guid taskId, NoteDerivedAudioContextOptions? audioContext = null,
         NoteMaterialUploadStore? materials = null,
-        Func<CancellationToken, Task>? publishProbe = null)
+        Func<CancellationToken, Task>? publishProbe = null,
+        Func<string, CancellationToken, Task>? beforeSendProbe = null)
     {
         using var scope = _factory.Services.CreateScope();
-        var job = CreateJob(scope.ServiceProvider, audioContext, materials, publishProbe);
+        var job = CreateJob(scope.ServiceProvider, audioContext, materials, publishProbe,
+            beforeSendProbe);
         await job.RunAsync(_owner, taskId, default);
     }
 
@@ -1441,7 +1525,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     private static string Hash(string value) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
 
-    private static object Completion(int call, string content) => new
+    private static object Completion(int call, string content, string finishReason = "stop") => new
     {
         id = "synthetic-derived-" + call,
         @object = "chat.completion",
@@ -1449,7 +1533,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         model = "derived-model",
         choices = new[]
         {
-            new { index = 0, finish_reason = "stop",
+            new { index = 0, finish_reason = finishReason,
                 message = new { role = "assistant", content } }
         },
         usage = new { prompt_tokens = 10, completion_tokens = 5, total_tokens = 15 }

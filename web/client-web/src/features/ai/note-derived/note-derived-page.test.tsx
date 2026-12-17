@@ -519,6 +519,60 @@ it('shows and submits the explicit retry scope including cancelled downstream st
   }))
 })
 
+it('does not include synthesis until every failed audio prerequisite is selected', async () => {
+  const attentionTask: NoteDerivedTask = {
+    ...task,
+    phase: 'NeedsAttention',
+    coverage: { ...coverage, complete: false },
+  }
+  const items = [
+    {
+      key: 'audio-batch:0001', kind: 'AudioBatchEvidence', status: 'Failed',
+      dependsOn: [], attempts: [{ requestId: 'abababab-abab-4bab-8bab-abababababab', status: 'Failed' }],
+    },
+    {
+      key: 'audio-batch:0002', kind: 'AudioBatchEvidence', status: 'Failed',
+      dependsOn: [], attempts: [{ requestId: 'bcbcbcbc-bcbc-4bcb-8bcb-bcbcbcbcbcbc', status: 'Failed' }],
+    },
+    {
+      key: 'record-synthesis', kind: 'RecordSynthesis', status: 'Cancelled',
+      dependsOn: ['audio-batch:0001', 'audio-batch:0002'], attempts: [],
+    },
+    {
+      key: 'analysis-synthesis', kind: 'AnalysisSynthesis', status: 'Cancelled',
+      dependsOn: ['record-synthesis'], attempts: [],
+    },
+  ]
+  derived.tasks.mockResolvedValue([attentionTask])
+  derived.task.mockResolvedValue(attentionTask)
+  derived.steps.mockResolvedValue({ total: items.length, offset: 0, items })
+
+  page(); await chooseSource()
+  await userEvent.click(await screen.findByText(/更多：历史任务与处理进度/))
+  await userEvent.click(await screen.findByRole('button', { name: /有材料缺口/ }))
+  await userEvent.click(await screen.findByText(/更多：任务详情、停止与恢复/))
+  const audioSteps = await screen.findAllByRole('checkbox', { name: /录音批次整理/ })
+  expect(audioSteps).toHaveLength(2)
+
+  await userEvent.click(audioSteps[0]!)
+  expect(await screen.findByText(/本次将重发 1 个步骤/)).toBeTruthy()
+  expect(screen.getByText(/要恢复下游步骤，还需选择未成功的前序：录音批次整理/)).toBeTruthy()
+  expect(derived.retry).not.toHaveBeenCalled()
+
+  await userEvent.click(audioSteps[1]!)
+  expect(await screen.findByText(/本次将重发 4 个步骤/)).toBeTruthy()
+  expect(screen.getByText(/其中 2 个下游缺口会一并恢复/)).toBeTruthy()
+  await userEvent.click(screen.getByRole('checkbox', { name: /确认恢复以上 4 个步骤/ }))
+  await userEvent.click(screen.getByRole('button', { name: '恢复已确认步骤' }))
+
+  await waitFor(() => expect(derived.retry).toHaveBeenCalledOnce())
+  expect(derived.retry.mock.calls[0]?.[1]).toEqual(expect.objectContaining({
+    expectedRevision: attentionTask.revision,
+    stepKeys: ['audio-batch:0001', 'audio-batch:0002', 'record-synthesis', 'analysis-synthesis'],
+    acknowledgePossibleDuplicateCharge: true,
+  }))
+})
+
 it('preselects the linked material version and preserves it in the return-to-note link', async () => {
   window.history.replaceState({}, '', `/native-notes/processing?version=${sourceVersionId}&from=processing`)
   page()

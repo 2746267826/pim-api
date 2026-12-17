@@ -60,7 +60,8 @@ public sealed class NoteDerivedJob(
     IOptions<NoteDerivedAudioContextOptions> audioContext,
     ILogger<NoteDerivedJob> logger,
     IServiceScopeFactory? scopeFactory = null,
-    Func<CancellationToken, Task>? publishBoundaryProbe = null)
+    Func<CancellationToken, Task>? publishBoundaryProbe = null,
+    Func<string, CancellationToken, Task>? beforeSendProbe = null)
 {
     private static readonly TimeSpan UnknownWithoutReceiptAfter = TimeSpan.FromMinutes(15);
 
@@ -168,7 +169,8 @@ public sealed class NoteDerivedJob(
             audioContext,
             logger,
             scopeFactory: null,
-            publishBoundaryProbe: publishBoundaryProbe);
+            publishBoundaryProbe: publishBoundaryProbe,
+            beforeSendProbe: beforeSendProbe);
         return await job.RunStepLockedAsync(owner, taskId, stepKey, ct);
     }
 
@@ -247,17 +249,38 @@ public sealed class NoteDerivedJob(
             return StepOutcome.Stop;
         }
 
+        if (beforeSendProbe is not null)
+            await beforeSendProbe(step.Key, ct);
+
         // The durable attempt is marked Running before the only possible external send.
+        var claimedSend = false;
         await tasks.UpdateTaskAsync(owner, taskId, current =>
         {
             var stored = current.Steps.Single(x => x.Key == step.Key);
             if (stored.Current.RequestId != requestId)
                 throw new InvalidDataException("Derived attempt changed during execution");
+            if (current.StopRequested || stored.Current.Status != "Queued") return;
             stored.InputCharacters = prepared.InputCharacters;
-            if (!current.StopRequested) stored.Current.Status = "Running";
+            stored.Current.Status = "Running";
+            claimedSend = true;
         }, ct);
-        if ((await tasks.ReadTaskAsync(owner, taskId, ct)).StopRequested)
+        if (!claimedSend)
             return StepOutcome.Deferred;
+
+        var afterClaim = await tasks.ReadTaskAsync(owner, taskId, ct);
+        if (afterClaim.StopRequested)
+        {
+            await tasks.UpdateTaskAsync(owner, taskId, current =>
+            {
+                var stored = current.Steps.Single(x => x.Key == step.Key);
+                if (!current.StopRequested || stored.Current.RequestId != requestId ||
+                    stored.Current.Status != "Running") return;
+                stored.Current.Status = "Cancelled";
+                stored.Current.ErrorCode = "stopped_by_user";
+                stored.Current.ErrorMessage = "任务已停止，此步骤尚未发送";
+            }, ct);
+            return StepOutcome.Deferred;
+        }
 
         try
         {

@@ -608,6 +608,16 @@ function RetryControls({ task, steps, ownerId, serverBinding, showVersionDetails
     return step ? `${stepLabel(step.kind, showVersionDetails, step.key)}${showVersionDetails ? ` · ${step.key}` : ''}` : key
   }
 
+  const effectiveSet = new Set(effective)
+  const blockedPrerequisites = [...new Set((steps?.items ?? []).flatMap((step) => {
+    if (!restorable.has(step.key) || effectiveSet.has(step.key) ||
+        !step.dependsOn.some((key) => effectiveSet.has(key))) return []
+    return step.dependsOn.filter((key) => {
+      const dependency = steps?.items.find((item) => item.key === key)
+      return dependency && dependency.status !== 'Succeeded' && !effectiveSet.has(key)
+    })
+  }))]
+
   async function submit(body: RetryNoteDerived) {
     const reserved = reserveAndPersistIntent(stored, 'retry', body.retryId, {}, JSON.stringify(body))
     if (!reserved.ok) { setMessage(reserved.error.message); return null }
@@ -654,6 +664,9 @@ function RetryControls({ task, steps, ownerId, serverBinding, showVersionDetails
     {pending && <div className="space-y-2 text-xs leading-5 text-text-2"><p>已有恢复意图{showVersionDetails ? ` ${pending.intentId}` : ''}，不会分配新标识。</p><Button size="sm" disabled={busy || !pending.requestJson} onClick={() => void replay()}>核对原恢复提交</Button></div>}
     {!pending && selected.length > 0 && <>
       <p className="text-xs leading-5 text-text-2">本次将重发 {effective.length} 个步骤：{effective.map(stepName).join('、')}。{downstream.length > 0 ? `其中 ${downstream.length} 个下游缺口会一并恢复；` : ''}服务端不会隐式追加未列出的步骤。</p>
+      {blockedPrerequisites.length > 0 && <p className="text-xs leading-5 text-text-2">
+        要恢复下游步骤，还需选择未成功的前序：{blockedPrerequisites.map(stepName).join('、')}。
+      </p>}
       <label className="flex items-start gap-2 text-xs leading-5 text-text-2"><input type="checkbox" checked={acknowledged} onChange={(event) => setApproved(event.target.checked ? approval : '')} /><span>确认恢复以上 {effective.length} 个步骤，理解它们都可能产生服务商调用与费用；成功或执行中步骤不重跑。</span></label>
       <Button size="sm" disabled={busy || !acknowledged} onClick={() => void retry()}>恢复已确认步骤</Button></>}
     {message && <p role="alert" className="text-xs leading-5 text-text-2">{message}</p>}
@@ -669,6 +682,11 @@ function retryScope(selected: string[], items: NoteDerivedSteps['items'],
     for (const step of items) {
       if (included.has(step.key) || !restorable.has(step.key)) continue
       if (!step.dependsOn.some((key) => included.has(key))) continue
+      const dependenciesSatisfied = step.dependsOn.every((key) => {
+        const dependency = items.find((item) => item.key === key)
+        return dependency?.status === 'Succeeded' || included.has(key)
+      })
+      if (!dependenciesSatisfied) continue
       included.add(step.key)
       changed = true
     }
