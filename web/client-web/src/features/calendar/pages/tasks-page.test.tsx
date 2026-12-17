@@ -220,7 +220,7 @@ describe('L04 任务列表', () => {
   it('按独立本优先显示双重归属，清空时只更新两个归属字段', async () => {
     respond = async () => page([task(1, { taskBookId: 'book', calendarId: 'old' }), task(2, { calendarId: 'old' })])
     renderPage()
-    await screen.findByText('工作（旧任务簿）')
+    await screen.findAllByText('工作（旧任务簿）')
     fireEvent.click(screen.getByText('报告 1'))
     click('编辑')
     await pick('任务本', '不指定任务本')
