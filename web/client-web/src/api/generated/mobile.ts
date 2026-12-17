@@ -1304,6 +1304,15 @@ export interface paths {
                     };
                     content?: never;
                 };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
                 426: components["responses"]["PimHttpsRequired"];
                 /** @description Internal Server Error */
                 500: {
@@ -2615,7 +2624,108 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/mobile/location/points": {
+    "/api/v1/mobile/location/places": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MobileSavedPlaceDtoIReadOnlyListApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MobileSavedPlaceCreateRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MobileSavedPlaceDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mobile/location/places/{placeId}": {
         parameters: {
             query?: never;
             header?: never;
@@ -2623,6 +2733,145 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    placeId: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MobileSavedPlaceUpdateRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MobileSavedPlaceDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        trace?: never;
+    };
+    "/api/v1/mobile/location/points": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query: {
+                    RangeStartUtc?: string;
+                    RangeEndUtc?: string;
+                    Timezone?: string;
+                    DeviceId?: string;
+                    SegmentId?: string;
+                    IncludeExcluded: boolean;
+                    Cursor?: string;
+                    PageSize?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MobileManagedLocationPointPageDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
         put?: never;
         post: {
             parameters: {
@@ -2726,6 +2975,555 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mobile/location/points/exclusions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MobileLocationPointExclusionRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MobileLocationBatchMutationResultApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mobile/location/points/fill": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MobileLocationFillRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MobileLocationPointMutationResultApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mobile/location/points/{pointId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: {
+            parameters: {
+                query?: {
+                    revision?: number;
+                };
+                header?: never;
+                path: {
+                    pointId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MobileLocationPointDeleteResultApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    pointId: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MobileLocationPointCorrectionRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MobileLocationPointMutationResultApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        trace?: never;
+    };
+    "/api/v1/mobile/location/points/{pointId}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    pointId: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MobileLocationPointRestoreRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MobileLocationPointMutationResultApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mobile/location/points/{pointId}/revisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    pointId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MobileLocationPointRevisionDtoIReadOnlyListApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mobile/location/segments/merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MobileLocationSegmentMergeRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MobileLocationSegmentMergeResultApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
                 };
                 426: components["responses"]["PimHttpsRequired"];
                 /** @description Internal Server Error */
@@ -3716,10 +4514,16 @@ export interface components {
             /** Format: double */
             centerLongitude: number;
             isHome: boolean;
+            name?: string | null;
             /** Format: int32 */
             pointCount: number;
             /** Format: double */
             radiusMeters: number;
+            /** Format: uuid */
+            savedPlaceId?: string | null;
+            /** Format: int32 */
+            savedPlaceRevision?: number | null;
+            type?: string | null;
             /** Format: int32 */
             visitDayCount: number;
         };
@@ -3917,6 +4721,39 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        MobileLocationBatchItemResult: {
+            message?: string | null;
+            outcome: string;
+            /** Format: uuid */
+            pointId: string;
+        };
+        MobileLocationBatchMutationResult: {
+            items: components["schemas"]["MobileLocationBatchItemResult"][];
+            /** Format: date-time */
+            recomputedAtUtc: string;
+            /** Format: int32 */
+            updatedCount: number;
+        };
+        MobileLocationBatchMutationResultApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["MobileLocationBatchMutationResult"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        MobileLocationFillRequest: {
+            deviceId: string;
+            /** Format: double */
+            horizontalAccuracyMeters?: number | null;
+            /** Format: double */
+            latitude: number;
+            /** Format: double */
+            longitude: number;
+            reason?: string | null;
+            /** Format: date-time */
+            recordedAtUtc: string;
+        };
         MobileLocationHistoryResponse: {
             deviceId?: string | null;
             /** Format: date-time */
@@ -3947,6 +4784,32 @@ export interface components {
             qualityFlags: string[];
             /** Format: date-time */
             recordedAtUtc: string;
+        };
+        MobileLocationPointCorrectionRequest: {
+            excluded?: boolean | null;
+            /** Format: double */
+            latitude: number;
+            /** Format: double */
+            longitude: number;
+            reason?: string | null;
+            /** Format: int32 */
+            revision: number;
+        };
+        MobileLocationPointDeleteResult: {
+            /** Format: date-time */
+            deletedAtUtc: string;
+            /** Format: uuid */
+            pointId: string;
+            /** Format: date-time */
+            recomputedAtUtc: string;
+        };
+        MobileLocationPointDeleteResultApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["MobileLocationPointDeleteResult"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
         };
         MobileLocationPointDto: {
             /** Format: double */
@@ -3989,6 +4852,30 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        MobileLocationPointExclusionItem: {
+            /** Format: uuid */
+            pointId: string;
+            /** Format: int32 */
+            revision: number;
+        };
+        MobileLocationPointExclusionRequest: {
+            excluded: boolean;
+            items: components["schemas"]["MobileLocationPointExclusionItem"][];
+            reason?: string | null;
+        };
+        MobileLocationPointMutationResult: {
+            point: components["schemas"]["MobileManagedLocationPointDto"];
+            /** Format: date-time */
+            recomputedAtUtc: string;
+        };
+        MobileLocationPointMutationResultApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["MobileLocationPointMutationResult"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
         MobileLocationPointRequest: {
             /** Format: double */
             altitudeMeters?: number | null;
@@ -4017,6 +4904,46 @@ export interface components {
             speedMetersPerSecond?: number | null;
             /** Format: double */
             verticalAccuracyMeters?: number | null;
+        };
+        MobileLocationPointRestoreRequest: {
+            reason?: string | null;
+            /** Format: int32 */
+            revision: number;
+        };
+        MobileLocationPointRevisionDto: {
+            /** Format: uuid */
+            actorUserId: string;
+            /** Format: date-time */
+            createdAtUtc: string;
+            deviceId: string;
+            excludedAfter?: boolean | null;
+            excludedBefore?: boolean | null;
+            /** Format: uuid */
+            id: string;
+            /** Format: double */
+            newLatitude?: number | null;
+            /** Format: double */
+            newLongitude?: number | null;
+            operation: string;
+            /** Format: double */
+            originalLatitude?: number | null;
+            /** Format: double */
+            originalLongitude?: number | null;
+            /** Format: uuid */
+            pointId: string;
+            reason?: string | null;
+            /** Format: int32 */
+            revisionAfter: number;
+            /** Format: int32 */
+            revisionBefore: number;
+        };
+        MobileLocationPointRevisionDtoIReadOnlyListApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["MobileLocationPointRevisionDto"][] | null;
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
         };
         MobileLocationPointsUploadRequest: {
             points: components["schemas"]["MobileLocationPointRequest"][];
@@ -4074,6 +5001,36 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        MobileLocationSegmentMergeRequest: {
+            deviceId?: string | null;
+            kind: string;
+            /** Format: date-time */
+            rangeEndUtc: string;
+            /** Format: date-time */
+            rangeStartUtc: string;
+            reason?: string | null;
+            segmentIds: string[];
+            timezone?: string | null;
+        };
+        MobileLocationSegmentMergeResult: {
+            /** Format: uuid */
+            boundaryPointId: string;
+            kind: string;
+            /** Format: date-time */
+            rangeEndUtc: string;
+            /** Format: date-time */
+            rangeStartUtc: string;
+            /** Format: date-time */
+            recomputedAtUtc: string;
+        };
+        MobileLocationSegmentMergeResultApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["MobileLocationSegmentMergeResult"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
         MobileLocationSegmentPointPageDto: {
             hasMore: boolean;
             items: components["schemas"]["MobileLocationPointDto"][];
@@ -4110,6 +5067,49 @@ export interface components {
             /** Format: int32 */
             code: number;
             data?: components["schemas"]["MobileLocationTrackDto"][] | null;
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        MobileManagedLocationPointDto: {
+            /** Format: date-time */
+            deletedAtUtc?: string | null;
+            deviceId: string;
+            /** Format: date-time */
+            excludedAtUtc?: string | null;
+            /** Format: double */
+            horizontalAccuracyMeters: number;
+            /** Format: uuid */
+            id: string;
+            isCorrected: boolean;
+            isExcluded: boolean;
+            /** Format: double */
+            latitude: number;
+            /** Format: double */
+            longitude: number;
+            /** Format: double */
+            originalLatitude?: number | null;
+            /** Format: double */
+            originalLongitude?: number | null;
+            provider: string;
+            quality: string;
+            /** Format: date-time */
+            recordedAtUtc: string;
+            /** Format: int32 */
+            revision: number;
+            sourceKind: string;
+            /** Format: date-time */
+            updatedAtUtc?: string | null;
+        };
+        MobileManagedLocationPointPageDto: {
+            hasMore: boolean;
+            items: components["schemas"]["MobileManagedLocationPointDto"][];
+            nextCursor?: string | null;
+        };
+        MobileManagedLocationPointPageDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["MobileManagedLocationPointPageDto"];
             message: string;
             /** Format: date-time */
             timestamp: string;
@@ -4205,6 +5205,57 @@ export interface components {
             message: string;
             /** Format: date-time */
             timestamp: string;
+        };
+        MobileSavedPlaceCreateRequest: {
+            /** Format: double */
+            centerLatitude: number;
+            /** Format: double */
+            centerLongitude: number;
+            name: string;
+            /** Format: double */
+            radiusMeters: number;
+            type?: string | null;
+        };
+        MobileSavedPlaceDto: {
+            /** Format: double */
+            centerLatitude: number;
+            /** Format: double */
+            centerLongitude: number;
+            /** Format: date-time */
+            createdAtUtc: string;
+            /** Format: uuid */
+            id: string;
+            isEnabled: boolean;
+            name: string;
+            /** Format: double */
+            radiusMeters: number;
+            /** Format: int32 */
+            revision: number;
+            type: string;
+            /** Format: date-time */
+            updatedAtUtc: string;
+        };
+        MobileSavedPlaceDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["MobileSavedPlaceDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        MobileSavedPlaceDtoIReadOnlyListApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["MobileSavedPlaceDto"][] | null;
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        MobileSavedPlaceUpdateRequest: {
+            name: string;
+            /** Format: int32 */
+            revision: number;
+            type?: string | null;
         };
         MobileSessionEventDto: {
             className?: string | null;

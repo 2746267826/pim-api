@@ -8282,7 +8282,7 @@ export interface components {
             verified: boolean;
         };
         /** @enum {string} */
-        NoteDerivedSourceKind: "TextBlock" | "TranscriptSegment" | "Photo" | "InkPreview";
+        NoteDerivedSourceKind: "TextBlock" | "TranscriptSegment" | "Photo" | "InkPreview" | "AudioSegment";
         NoteDerivedSourceReceiptDto: {
             asrReceiptKind?: string | null;
             bindings: components["schemas"]["NoteDerivedReceiptBindingDto"][];
@@ -8302,14 +8302,15 @@ export interface components {
             textCharacters?: number | null;
             textSha256?: string | null;
         };
+        /** @enum {string} */
+        NoteDerivedStepDisplayKind: "ImageEvidence" | "RecordSynthesis" | "AnalysisSynthesis";
         NoteDerivedStepDto: {
             attempts: components["schemas"]["NoteDerivedAttemptDto"][];
+            dependsOn: string[];
             key: string;
-            kind: components["schemas"]["NoteDerivedStepKind"];
+            kind: components["schemas"]["NoteDerivedStepDisplayKind"];
             status: string;
         };
-        /** @enum {string} */
-        NoteDerivedStepKind: "ImageEvidence" | "RecordSynthesis" | "AnalysisSynthesis";
         NoteDerivedStepReceiptDto: {
             /** Format: uuid */
             aiCallLogId?: string | null;
@@ -8317,7 +8318,7 @@ export interface components {
             /** Format: uuid */
             evidenceId?: string | null;
             issues: components["schemas"]["NoteDerivedIssueDto"][];
-            kind: components["schemas"]["NoteDerivedStepKind"];
+            kind: components["schemas"]["NoteDerivedStepDisplayKind"];
             /** Format: uuid */
             requestId?: string | null;
             status: string;
