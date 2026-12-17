@@ -7130,6 +7130,16 @@
           "401": {
             "description": "Unauthorized"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
           "426": {
             "$ref": "../shared.json#/components/responses/PimHttpsRequired"
           },
