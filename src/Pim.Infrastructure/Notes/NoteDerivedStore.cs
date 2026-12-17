@@ -520,11 +520,18 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
 
     internal static NoteDerivedStepDto DescribeStep(NoteDerivedStepState step) => new(
         step.Key,
-        step.Kind,
+        DisplayKind(step.Kind),
         step.Current.Status,
         step.DependsOn,
         step.Attempts.Select(x => new NoteDerivedAttemptDto(
             x.RequestId, x.LogId, x.Status, x.ErrorCode, x.ErrorMessage)).ToArray());
+
+    internal static NoteDerivedStepDisplayKind DisplayKind(NoteDerivedStepKind kind) => kind switch
+    {
+        NoteDerivedStepKind.ImageEvidence => NoteDerivedStepDisplayKind.ImageEvidence,
+        NoteDerivedStepKind.AnalysisSynthesis => NoteDerivedStepDisplayKind.AnalysisSynthesis,
+        _ => NoteDerivedStepDisplayKind.RecordSynthesis
+    };
 
     private async Task<NoteDerivedArtifactState> EnsureArtifactUnlockedAsync(Guid owner, Guid noteId,
         NoteDerivedArtifactKind kind, CancellationToken ct)

@@ -248,7 +248,7 @@ internal static class NoteDerivedReceipts
                     Pending(step, "step_receipt_missing", "步骤尚未形成可核验的回执");
                 return new NoteDerivedStepReceiptDto(
                     step.Key,
-                    step.Kind,
+                    NoteDerivedStore.DisplayKind(step.Kind),
                     StepStatus(step, verification),
                     step.Current.RequestId == Guid.Empty ? null : step.Current.RequestId,
                     step.Current.LogId,

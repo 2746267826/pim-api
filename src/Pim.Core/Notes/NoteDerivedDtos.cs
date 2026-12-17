@@ -26,6 +26,14 @@ public enum NoteDerivedStepKind
     AnalysisSynthesis
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum NoteDerivedStepDisplayKind
+{
+    ImageEvidence,
+    RecordSynthesis,
+    AnalysisSynthesis
+}
+
 public sealed record NoteDerivedGenerationConsent(
     Guid ModelId,
     Guid ModelRevision,
@@ -107,7 +115,7 @@ public sealed record NoteDerivedReceiptBindingDto(
 
 public sealed record NoteDerivedStepReceiptDto(
     string StepKey,
-    NoteDerivedStepKind Kind,
+    NoteDerivedStepDisplayKind Kind,
     string Status,
     Guid? RequestId,
     Guid? AiCallLogId,
@@ -167,7 +175,7 @@ public sealed record NoteDerivedAttemptDto(
 
 public sealed record NoteDerivedStepDto(
     string Key,
-    NoteDerivedStepKind Kind,
+    NoteDerivedStepDisplayKind Kind,
     string Status,
     IReadOnlyList<string> DependsOn,
     IReadOnlyList<NoteDerivedAttemptDto> Attempts);
