@@ -999,6 +999,24 @@ def _binding_view(binding):
     }
 
 
+def binding_matches_identity(binding, row):
+    """True only when a released binding names this row's exact identity.
+
+    A key can be reused by a different owner/repo/module (for example an
+    api-web/pim-api R04 released binding followed later by an
+    android/pim-android R04). The historical binding constrains only the
+    identity it was released under; it must not block, or lend its PRs to,
+    a different identity that happens to share the key.
+    """
+    view = _binding_view(binding)
+    if view is None or not isinstance(row, dict):
+        return False
+    try:
+        return view["identity"] == identity(row)
+    except (KeyError, TypeError):
+        return False
+
+
 def released_binding_errors(row, released=None):
     """Verify a standalone followup/repair candidate against the released
     original-PR binding ledger. The candidate's route must name the same
@@ -1018,13 +1036,22 @@ def released_binding_errors(row, released=None):
         if route.get("prs"):
             return ["待对账：缺已释放原 PR 绑定，无法核对原派工 route（dispatch/worktree/prs）"]
         return []
-    binding = released.get(row.get("key")) if isinstance(released, dict) else None
-    if binding is None and isinstance(released, dict):
+    binding = None
+    if isinstance(released, dict):
         for candidate_binding in released.values():
-            view = _binding_view(candidate_binding)
-            if view and view["identity"] == identity(row):
+            if binding_matches_identity(candidate_binding, row):
                 binding = candidate_binding
                 break
+    if binding is None:
+        # No released binding exists for this exact identity. A ledger row
+        # under the same key but a different owner/repo/module identity is
+        # a different original-PR identity, so it neither satisfies nor
+        # blocks this route: a route naming PRs is unverifiable against a
+        # binding for this identity (待对账), and a route without a PR claim
+        # binds by dispatch/worktree against the live claim at reserve.
+        if route.get("prs"):
+            return ["待对账：缺已释放原 PR 绑定，无法核对原派工 route（dispatch/worktree/prs）"]
+        return []
     view = _binding_view(binding)
     if view is None or view["key"] != row.get("key"):
         return [f"待对账：已释放原 PR 绑定与候选 key {row.get('key')} 不对应，缺原 dispatch/原工位/原 PR 对账"]

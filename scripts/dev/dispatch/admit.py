@@ -15,7 +15,7 @@ from pathlib import Path
 import client_snapshot
 import store
 import catalog
-from policy import HEX, MODULES, capacity_holders, change_errors, currently_stopped, declaration, instant, is_repair_row, nonempty, pending_entries, pending_paths, plan, require, station_seats, stopped_writing, validate_snapshot
+from policy import HEX, MODULES, binding_matches_identity, capacity_holders, change_errors, currently_stopped, declaration, instant, is_repair_row, nonempty, pending_entries, pending_paths, plan, require, station_seats, stopped_writing, validate_snapshot
 
 
 def read(path):
@@ -291,10 +291,16 @@ def verified_inputs(config, snapshot):
         errors = declaration(row, occupied=True)
         require(not errors, f"在飞项缺声明：{errors}")
         # A row whose key was released earlier must not silently re-enter
-        # as occupied under a different original-PR identity: its prs
-        # must stay within the released binding set.
+        # as occupied under the same original-PR identity with different
+        # PRs: for that identity its prs must stay within the released
+        # binding set. A historical binding recorded under a different
+        # owner/repo/module identity (same key reused by another lane)
+        # does not constrain this row; its PRs are still verified below
+        # against the live open-PR inventory and claimed here so no open
+        # PR escapes the in-scope mapping.
         binding = released_map.get(row["key"])
-        if binding is not None and set(row.get("prs") or []) - set(binding.get("prs") or []):
+        if binding is not None and binding_matches_identity(binding, row) \
+                and set(row.get("prs") or []) - set(binding.get("prs") or []):
             require(False, f"{row['key']} 已释放原 PR 绑定的 prs 与当前在飞声明不一致；保留原绑定")
         for module, pin in row["reads"].items():
             state = snapshot["contracts"].get(module, {}).get(pin, {}).get("state")

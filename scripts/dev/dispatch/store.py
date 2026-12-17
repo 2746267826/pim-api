@@ -9,7 +9,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from policy import CONTRACT_MAX_NUMBERS, DOMAINS, HEX, REPAIR_CAPACITY, ROLES, STATION_MAX, STATIONS, blockers, capacity_holders, change_errors, contract_numbers, currently_stopped, declaration, enlarge, facts, identity, is_repair_row, overlaps, pending_entries, pending_paths, receipt_ok, row_receipts, station_of, station_seats
+from policy import CONTRACT_MAX_NUMBERS, DOMAINS, HEX, REPAIR_CAPACITY, ROLES, STATION_MAX, STATIONS, binding_matches_identity, blockers, capacity_holders, change_errors, contract_numbers, currently_stopped, declaration, enlarge, facts, identity, is_repair_row, overlaps, pending_entries, pending_paths, receipt_ok, row_receipts, station_of, station_seats
 from policy import instant, named, nonempty, plan, require, stopped_writing, strings, validate_snapshot
 
 
@@ -286,14 +286,21 @@ def reserve(conn, expected, request):
     def repair_binding(row):
         route = row.get("launch") or {}
         prior = held.get(row["key"], (None, None))[0] or {}
+        # Only a binding released under this row's exact identity lends
+        # its PRs; a same-key binding from another owner/repo/module
+        # identity must not leak its PRs into this claim.
         binding = released_map.get(row["key"]) or {}
+        if not binding_matches_identity(binding, row):
+            binding = {}
         dispatch = prior.get("dispatch") or route.get("dispatch")
         worktree = prior.get("worktree") or route.get("worktree") or row.get("worktree")
         prs = sorted(set(prior.get("prs", [])) | set(row.get("prs", []))
                      | set(binding.get("prs", [])) | set(route.get("prs") or []))
         return dispatch, worktree, prs
-    def binding_prs(key):
-        binding = released_map.get(key) or {}
+    def binding_prs(row):
+        binding = released_map.get(row["key"]) or {}
+        if not binding_matches_identity(binding, row):
+            return []
         return sorted(set(binding.get("prs", [])))
     # A bound repair must carry its original worktree: without it the row can
     # never launch (launch/recover keys off the stored worktree), so stop in
@@ -308,12 +315,13 @@ def reserve(conn, expected, request):
             dispatch, worktree, _prs = repair_binding(row)
             require(bool(worktree), f"预留复验失败 {row['key']}：缺原工位 worktree 绑定（待对账：原派工绑定不完整）")
             require(bool(dispatch), f"预留复验失败 {row['key']}：缺原 dispatch 绑定（待对账：原派工绑定不完整）")
-            if row["key"] in released_map and row["key"] not in held:
-                require(binding_prs(row["key"]),
+            if binding_matches_identity(released_map.get(row["key"]), row) \
+                    and row["key"] not in held:
+                require(binding_prs(row),
                         f"预留复验失败 {row['key']}：缺已释放原 PR 绑定（待对账：原派工绑定不完整）")
                 route_prs = (row.get("launch") or {}).get("prs")
                 if route_prs is not None:
-                    require(set(route_prs) <= set(binding_prs(row["key"])),
+                    require(set(route_prs) <= set(binding_prs(row)),
                             f"预留复验失败 {row['key']}：route prs 不在已释放绑定 PR 内（待对账）")
     # Apply winning conversions atomically in this same write transaction:
     # the incumbent claim is replaced by its expanded form (held state and

@@ -179,6 +179,35 @@ class PolicyTests(unittest.TestCase):
         plain = policy.enlarge(plain_old, {**plain_old, "writes": ["one", "two"]})
         self.assertNotIn("pending_expand_writes", plain)
 
+    def test_released_binding_constrains_only_the_same_identity(self):
+        binding = {"key": "X01", "number": "X01", "order": "WO-X01",
+                   "owner": "api-web", "repo": "pim-api", "module": "calendar",
+                   "dispatch": "ctx_oldapi", "worktree": "pim-api::/old",
+                   "prs": ["pim-api#711"]}
+        released = {"X01": binding}
+        android = row("X01", "calendar", ["android/test"], "android", key="X01",
+                      kind="repair", lane="repair", return_evidence="review returned",
+                      launch={"kind": "followup", "dispatch": "ctx_newandroid",
+                              "brief": "repair", "worktree": "pim-android::/new",
+                              "prs": ["pim-android#172"]})
+        errors = policy.released_binding_errors(android, released)
+        self.assertTrue(errors and "缺已释放原 PR 绑定" in errors[0], errors)
+        android_no_prs = copy.deepcopy(android)
+        android_no_prs["launch"] = {field: value for field, value in android["launch"].items()
+                                    if field != "prs"}
+        self.assertEqual(policy.released_binding_errors(android_no_prs, released), [])
+        self.assertFalse(policy.binding_matches_identity(binding, android))
+        api_repair = row("X01", "calendar", ["api/test"], "api", key="X01",
+                         kind="repair", lane="repair", return_evidence="review returned",
+                         launch={"kind": "repair", "dispatch": "ctx_oldapi",
+                                 "brief": "repair", "worktree": "pim-api::/old",
+                                 "prs": ["pim-api#999"]})
+        self.assertTrue(policy.binding_matches_identity(binding, api_repair))
+        errors = policy.released_binding_errors(api_repair, released)
+        self.assertTrue(any("不在已释放绑定 PR" in error for error in errors), errors)
+        api_repair["launch"]["prs"] = ["pim-api#711"]
+        self.assertEqual(policy.released_binding_errors(api_repair, released), [])
+
     def test_newly_discovered_overcapacity_does_not_charge_an_existing_repair_twice(self):
         existing = [row("X01", "files", ["a"]), row("X02", "ai", ["b"]), row("X03", "calendar", ["c"])]
         held = [occupied(entry, [f"pim-api#{index}"]) for index, entry in enumerate(existing, 1)]
@@ -1179,6 +1208,54 @@ class TransactionTests(unittest.TestCase):
         report = policy.plan(plan_data)
         self.assertEqual(report["counts"], {"blocked": 1})
         self.assertIn("契约写入 files", str(report["decisions"][0]["reasons"]))
+
+    def test_verified_inputs_released_binding_scopes_to_same_identity(self):
+        orders = Path(self.home.name) / "orders.csv"
+        orders.write_text("编号,所属模块,负责人,材料包位置,状态\n"
+                          "X01,calendar,API 与 Web 负责人；Android 负责人,索引；WO-X01,WORKING\n",
+                          encoding="utf-8")
+        binding = {"key": "X01", "number": "X01", "order": "WO-X01",
+                   "owner": "api-web", "repo": "pim-api", "module": "calendar",
+                   "dispatch": "ctx_oldapi", "worktree": "pim-api::/old",
+                   "prs": ["pim-api#711"], "released_at": "2026-12-16T00:16:34.976Z"}
+        with store.transaction(True) as conn:
+            store.save_release(conn, binding)
+        pr_view = {"state": "OPEN", "headRefOid": PIN, "headRefName": "branch",
+                   "isCrossRepository": False, "changedFiles": 1, "labels": []}
+
+        def gh(argv, body=None, timeout=None):
+            if argv[:3] == ["gh", "pr", "view"]:
+                return pr_view
+            if argv[:2] == ["gh", "api"] and "pulls/" in argv[2]:
+                number = argv[2].split("pulls/")[1].split("/")[0]
+                return [{"path": "android/test" if number == "172" else "api/test"}]
+            if argv[:2] == ["gh", "api"] and "git/ref/heads/master" in argv[2]:
+                return {"object": {"sha": PIN}}
+            raise AssertionError(argv)
+
+        def run_case(entry, ref, dispatch):
+            held = occupied(entry, [ref], dispatch)
+            receipt = {"dispatch": {"id": dispatch, "taskId": "task_x", "followUpOf": None,
+                                    "dispatchedAt": "now"},
+                       "projection": {"workspace": {"id": entry["repo"] + "::/fixture"},
+                                      "outcome": "in_progress"}}
+            with patch.object(admit, "verify_target", return_value={"pim-api": {"path": "/tmp"}}), \
+                    patch.object(admit, "observe", return_value={"open_prs": {
+                        ref: {"head": PIN, "url": "fixture", "suspended": False}},
+                        "sessions": [], "workers": {dispatch: {}}}), \
+                    patch.object(admit, "show", return_value=receipt), \
+                    patch.object(admit, "invoke", side_effect=gh), \
+                    patch.object(admit.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
+                return admit.verified_inputs(self.config, snapshot([], [held]))
+
+        android = row("X01", "calendar", ["android/test"], "android", key="X01", pr_slot=True)
+        admitted = run_case(android, "pim-android#172", "ctx_newandroid")
+        self.assertEqual(admitted["successors"], {})
+        # Same identity as the released binding: a PR outside the binding
+        # set must still be rejected.
+        api_entry = row("X01", "calendar", ["api/test"], "api", key="X01", pr_slot=True)
+        with self.assertRaisesRegex(ValueError, "已释放原 PR 绑定"):
+            run_case(api_entry, "pim-api#999", "ctx_oldapi")
 
     def test_expand_is_atomic_and_snapshot_cannot_shrink_claims(self):
         first, second = row("X01", "files", ["one"]), row("X02", "ai", ["two"])
