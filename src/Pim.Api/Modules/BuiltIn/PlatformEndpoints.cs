@@ -10,6 +10,7 @@ public partial class ModuleRegistry
     {
         endpoints.MapSearchEndpoints();
         endpoints.MapStatusEndpoints();
+        endpoints.MapDiagnosticEndpoints();
         endpoints.MapDaemonEndpoints();
         endpoints.MapEndpointEndpoints();
         endpoints.MapOperationsEndpoints();

@@ -43,6 +43,7 @@ public sealed class DeviceMergeRealDbTests
         "mobile_location_point_revisions",
         "mobile_location_segment_merges",
         "mobile_sync_batches",
+        "diagnostic_events",
         "mobile_timeline_blocks",
         "mobile_usage_aggregates",
         "mobile_analytics_materializations",
@@ -65,6 +66,7 @@ public sealed class DeviceMergeRealDbTests
     private const string SourceDeviceA = "android-e2e-source-a";
     private const string SourceDeviceB = "android-e2e-source-b";
     private static readonly Guid UserId = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+    private static readonly Guid OtherUserId = Guid.Parse("cccccccc-cccc-cccc-cccc-cccccccccccc");
     private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-09-13T02:00:00Z");
 
     [SkippableFact]
@@ -120,6 +122,154 @@ public sealed class DeviceMergeRealDbTests
             Assert.Equal("com.legacy.app", app.PackageName);
             Assert.Equal("Legacy App", app.DisplayName);
             Assert.Equal("tools", app.CategoryName);
+        }
+        finally
+        {
+            await using var cleanup = new NpgsqlConnection(connStr);
+            await cleanup.OpenAsync();
+            await using var drop = new NpgsqlCommand($"DROP SCHEMA IF EXISTS \"{schema}\" CASCADE", cleanup);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [SkippableFact]
+    public async Task MergeAsync_OnPostgres_MovesDiagnosticEventsWithTargetPriorityAndUserIsolation()
+    {
+        var connStr = RealDbTestConnection.Require();
+        MobileTestHelpers.RegisterMobileModule();
+
+        await using var admin = new NpgsqlConnection(connStr);
+        await admin.OpenAsync();
+
+        var schema = $"test_device_merge_diagnostics_{Guid.NewGuid():N}";
+        try
+        {
+            await CreateSchemaAsync(admin, schema);
+
+            var searchPathConn = new NpgsqlConnectionStringBuilder(connStr) { SearchPath = schema }.ConnectionString;
+            var options = new DbContextOptionsBuilder<PimDbContext>()
+                .UseNpgsql(searchPathConn, npgsql => npgsql.EnableRetryOnFailure(3))
+                .Options;
+
+            await using var db = new PimDbContext(options);
+            var sharedClientEventId = "same-client-event";
+            var targetDuplicate = Diagnostic(UserId, TargetDeviceId, sharedClientEventId, "target payload");
+            var sourceDuplicate = Diagnostic(UserId, SourceDeviceA, sharedClientEventId, "source duplicate payload");
+            var sourceOnly = Diagnostic(UserId, SourceDeviceA, "source-only-event", "source-only payload");
+            var otherTarget = Diagnostic(OtherUserId, TargetDeviceId, "source-only-event", "other target payload");
+            var otherSource = Diagnostic(OtherUserId, SourceDeviceA, sharedClientEventId, "other source payload");
+
+            db.Set<MobileDeviceEntity>().AddRange(
+                Device(TargetDeviceId, Now),
+                Device(SourceDeviceA, Now.AddDays(-60)),
+                Device(OtherUserId, TargetDeviceId, Now),
+                Device(OtherUserId, SourceDeviceA, Now.AddDays(-60)));
+            db.Set<DiagnosticEventEntity>().AddRange(
+                targetDuplicate,
+                sourceDuplicate,
+                sourceOnly,
+                otherTarget,
+                otherSource);
+            await db.SaveChangesAsync();
+
+            var service = new DeviceManagementService(
+                db, MobileTestHelpers.CurrentUser(UserId), MobileTestHelpers.Time(Now));
+            await service.MergeAsync([SourceDeviceA], TargetDeviceId, CancellationToken.None);
+
+            db.ChangeTracker.Clear();
+            var events = await db.Set<DiagnosticEventEntity>()
+                .IgnoreQueryFilters()
+                .ToListAsync();
+            var userEvents = events.Where(item => item.UserId == UserId).ToList();
+            Assert.Equal(2, userEvents.Count);
+            Assert.All(userEvents, item => Assert.Equal(TargetDeviceId, item.DeviceId));
+
+            var retainedDuplicate = Assert.Single(userEvents, item => item.ClientEventId == sharedClientEventId);
+            Assert.Equal(targetDuplicate.Id, retainedDuplicate.Id);
+            Assert.Equal("target payload", retainedDuplicate.Message);
+            var movedSourceEvent = Assert.Single(userEvents, item => item.ClientEventId == "source-only-event");
+            Assert.Equal(sourceOnly.Id, movedSourceEvent.Id);
+
+            var otherUserEvents = events.Where(item => item.UserId == OtherUserId).ToList();
+            Assert.Equal(2, otherUserEvents.Count);
+            Assert.Equal(SourceDeviceA, Assert.Single(otherUserEvents, item => item.Id == otherSource.Id).DeviceId);
+            Assert.Equal(TargetDeviceId, Assert.Single(otherUserEvents, item => item.Id == otherTarget.Id).DeviceId);
+            Assert.True(await db.Set<MobileDeviceEntity>().IgnoreQueryFilters()
+                .AnyAsync(device => device.UserId == OtherUserId && device.DeviceId == SourceDeviceA));
+        }
+        finally
+        {
+            await using var cleanup = new NpgsqlConnection(connStr);
+            await cleanup.OpenAsync();
+            await using var drop = new NpgsqlCommand($"DROP SCHEMA IF EXISTS \"{schema}\" CASCADE", cleanup);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [SkippableFact]
+    public async Task MergeAsync_OnPostgres_RollsBackDiagnosticEventMovesWithTheDeviceMerge()
+    {
+        var connStr = RealDbTestConnection.Require();
+        MobileTestHelpers.RegisterMobileModule();
+
+        await using var admin = new NpgsqlConnection(connStr);
+        await admin.OpenAsync();
+
+        var schema = $"test_device_merge_diagnostic_rollback_{Guid.NewGuid():N}";
+        try
+        {
+            await CreateSchemaAsync(admin, schema);
+
+            await using (var function = new NpgsqlCommand($"""
+                CREATE FUNCTION "{schema}".fail_merge_device_delete() RETURNS trigger
+                LANGUAGE plpgsql AS $function$
+                BEGIN
+                    RAISE EXCEPTION 'forced merge transaction failure';
+                    RETURN OLD;
+                END;
+                $function$;
+                """, admin))
+            {
+                await function.ExecuteNonQueryAsync();
+            }
+
+            await using (var trigger = new NpgsqlCommand($"""
+                CREATE TRIGGER fail_merge_device_delete
+                BEFORE DELETE ON "{schema}"."mobile_devices"
+                FOR EACH ROW EXECUTE FUNCTION "{schema}".fail_merge_device_delete();
+                """, admin))
+            {
+                await trigger.ExecuteNonQueryAsync();
+            }
+
+            var searchPathConn = new NpgsqlConnectionStringBuilder(connStr) { SearchPath = schema }.ConnectionString;
+            var options = new DbContextOptionsBuilder<PimDbContext>()
+                .UseNpgsql(searchPathConn, npgsql => npgsql.EnableRetryOnFailure(3))
+                .Options;
+
+            await using var db = new PimDbContext(options);
+            var targetEvent = Diagnostic(UserId, TargetDeviceId, "target-event", "target payload");
+            var sourceEvent = Diagnostic(UserId, SourceDeviceA, "source-event", "source payload");
+            db.Set<MobileDeviceEntity>().AddRange(
+                Device(TargetDeviceId, Now),
+                Device(SourceDeviceA, Now.AddDays(-60)));
+            db.Set<DiagnosticEventEntity>().AddRange(targetEvent, sourceEvent);
+            await db.SaveChangesAsync();
+
+            var service = new DeviceManagementService(
+                db, MobileTestHelpers.CurrentUser(UserId), MobileTestHelpers.Time(Now));
+            var error = await Assert.ThrowsAsync<PostgresException>(
+                () => service.MergeAsync([SourceDeviceA], TargetDeviceId, CancellationToken.None));
+            Assert.Equal("P0001", error.SqlState);
+
+            db.ChangeTracker.Clear();
+            var events = await db.Set<DiagnosticEventEntity>()
+                .IgnoreQueryFilters()
+                .ToListAsync();
+            Assert.Equal(2, events.Count);
+            Assert.Equal(SourceDeviceA, Assert.Single(events, item => item.Id == sourceEvent.Id).DeviceId);
+            Assert.Equal(TargetDeviceId, Assert.Single(events, item => item.Id == targetEvent.Id).DeviceId);
+            Assert.Equal(2, await db.Set<MobileDeviceEntity>().CountAsync(device => device.UserId == UserId));
         }
         finally
         {
@@ -792,11 +942,14 @@ public sealed class DeviceMergeRealDbTests
         await db.SaveChangesAsync();
     }
 
-    private static MobileDeviceEntity Device(string deviceId, DateTimeOffset lastSeen) => new()
+    private static MobileDeviceEntity Device(string deviceId, DateTimeOffset lastSeen)
+        => Device(UserId, deviceId, lastSeen);
+
+    private static MobileDeviceEntity Device(Guid userId, string deviceId, DateTimeOffset lastSeen) => new()
     {
-        UserId = UserId,
+        UserId = userId,
         DeviceId = deviceId,
-        DeviceHash = $"hash-{deviceId}",
+        DeviceHash = $"hash-{userId}-{deviceId}",
         DisplayName = "OPPO PLG110",
         Brand = "OPPO",
         Model = "PLG110",
@@ -828,5 +981,28 @@ public sealed class DeviceMergeRealDbTests
         Category = category,
         CreatedAt = updatedAt,
         UpdatedAt = updatedAt,
+    };
+
+    private static DiagnosticEventEntity Diagnostic(
+        Guid userId,
+        string deviceId,
+        string clientEventId,
+        string message) => new()
+    {
+        UserId = userId,
+        DeviceId = deviceId,
+        Platform = "android",
+        ClientEventId = clientEventId,
+        ClientBatchId = "merge-test-batch",
+        Kind = "crash",
+        Severity = "error",
+        AppVersion = "test",
+        OsVersion = "test",
+        Message = message,
+        StackTrace = "test stack trace",
+        AttributesJson = "{}",
+        OccurredAtUtc = Now.AddDays(-1),
+        ReceivedAtUtc = Now.AddDays(-1),
+        CreatedAt = Now.AddDays(-1),
     };
 }

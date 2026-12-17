@@ -115,7 +115,7 @@ it('registers the complete route table from the mainline baseline', () => {
     'pc-tracker/browser', 'mobile-records', 'location-history', 'quick-notes',
     'native-notes', 'native-notes/processing', 'files', 'reminders',
     'reports', 'habits', 'data-center', 'audit/:objectType/:objectId',
-    'status', 'diagnostics/client', 'settings', 'settings/server',
+    'status', 'diagnostics', 'diagnostics/client', 'settings', 'settings/server',
     'settings/storage', 'settings/microsoft', 'settings/google', 'settings/data-reliability',
     'settings/account', 'settings/note-processing', 'settings/sync', 'settings/ai',
     'settings/users', 'settings/mcp', 'settings/calendar-data', 'settings/recycle-bin',

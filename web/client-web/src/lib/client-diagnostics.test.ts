@@ -66,7 +66,7 @@ describe('client diagnostics', () => {
     expect(record?.attempts.at(-1)).toMatchObject({ outcome: 'succeeded' })
   })
 
-  it('uses the server correlation id so the same failure remains queryable', () => {
+  it('keeps the local diagnostic id separate from the server correlation id', () => {
     const id = recordClientDiagnosticFailure({
       method: 'GET',
       path: '/api/v1/native-notes',
@@ -75,7 +75,8 @@ describe('client diagnostics', () => {
       code: 50301,
       correlationId: 'corr-list-1',
     })
-    expect(id).toBe('corr-list-1')
+    expect(id).toMatch(/^web-/)
+    expect(readClientDiagnostic(id)).toMatchObject({ id, correlationId: 'corr-list-1' })
     expect(readClientDiagnostic('corr-list-1')?.attempts[0]).toMatchObject({
       status: 503,
       code: 50301,
@@ -101,14 +102,14 @@ describe('client diagnostics', () => {
 
   it('closes only the matching correlation id, not every failure on the path', () => {
     const path = '/api/v1/search?q=first'
-    recordClientDiagnosticFailure({
+    const first = recordClientDiagnosticFailure({
       method: 'GET',
       path,
       kind: 'http',
       status: 503,
       correlationId: 'corr-first',
     })
-    recordClientDiagnosticFailure({
+    const second = recordClientDiagnosticFailure({
       method: 'GET',
       path,
       kind: 'http',
@@ -116,8 +117,8 @@ describe('client diagnostics', () => {
       correlationId: 'corr-second',
     })
     recordClientDiagnosticSuccess('GET', path, 'corr-first')
-    expect(readClientDiagnostic('corr-first')?.resolved).toBe(true)
-    expect(readClientDiagnostic('corr-second')?.resolved).toBe(false)
+    expect(readClientDiagnostic(first)?.resolved).toBe(true)
+    expect(readClientDiagnostic(second)?.resolved).toBe(false)
   })
 
   it('keeps two account scopes from reading each other', () => {

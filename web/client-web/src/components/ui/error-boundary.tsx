@@ -2,6 +2,9 @@ import { Component } from 'react'
 import type { ErrorInfo, ReactNode } from 'react'
 import { AlertTriangle } from 'lucide-react'
 import { Button } from './button'
+import { reportWebError } from '@/features/diagnostics/queue'
+import { redactDiagnosticText } from '@/features/diagnostics/redaction'
+import { recordLocalRenderError } from '@/features/diagnostics/local-export'
 
 interface ErrorBoundaryProps {
   /** page = 页面级错误边界（提示+重试+回首页）；card = 卡片级（模块内提示，不影响整页） */
@@ -22,11 +25,20 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   state: ErrorBoundaryState = { error: null, stack: null }
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    return { error, stack: error.stack?.split('\n').slice(1, 5).join('\n') ?? null }
+    const safe = new Error(redactDiagnosticText(error.message, 500))
+    safe.name = error.name
+    safe.stack = redactDiagnosticText(error.stack ?? '', 4_000)
+    return { error: safe, stack: safe.stack?.split('\n').slice(1, 5).join('\n') ?? null }
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error('[PIM] 渲染错误', error, info.componentStack)
+    reportWebError(error, info.componentStack ?? undefined)
+    recordLocalRenderError(error, info.componentStack ?? undefined)
+    console.error(
+      '[PIM] 渲染错误',
+      redactDiagnosticText(error.message, 500),
+      redactDiagnosticText(info.componentStack ?? '', 1_000),
+    )
   }
 
   private reset = () => this.setState({ error: null })
@@ -57,9 +69,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
         <div className="text-base font-semibold text-text-1">页面出错了</div>
         <div className="max-w-[420px] text-[13px] break-all text-text-3">{error.message}</div>
         {this.state.stack && (
-          <pre className="mono max-w-[720px] overflow-auto rounded-ctl bg-surface px-4 py-3 text-left text-xs text-text-3">
-            {this.state.stack}
-          </pre>
+          <details className="max-w-[720px] text-left text-xs text-text-3">
+            <summary className="cursor-pointer">查看诊断</summary>
+            <pre className="mono mt-2 overflow-auto whitespace-pre-wrap rounded-ctl bg-surface px-4 py-3">{this.state.stack}</pre>
+          </details>
         )}
         <div className="mt-2 flex gap-2">
           <Button variant="primary" onClick={this.reset}>

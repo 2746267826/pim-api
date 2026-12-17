@@ -344,6 +344,8 @@ builder.Services.AddScoped<ITodaySectionProvider, ClassificationSuggestionsToday
 builder.Services.AddSingleton(_ => new OpsLogsService(logDirectory, bootstrapLogPath));
 builder.Services.AddSingleton<SqlAstValidator>();
 builder.Services.AddScoped<OpsDbService>();
+builder.Services.AddScoped<DiagnosticExportService>();
+builder.Services.AddScoped<Pim.Module.Mobile.Diagnostics.DiagnosticRetentionJob>();
 builder.Services.AddSingleton<OpsRateLimiter>();
 builder.Services.AddClientShell(builder.Configuration);
 builder.Services.AddTileServices(builder.Configuration);
@@ -417,6 +419,7 @@ app.UseMiddleware<OpsRateLimitMiddleware>();
 app.UseMiddleware<OpsKeyMiddleware>();
 app.UseMiddleware<McpScopedTokenMiddleware>();
 app.UseAuthorization();
+app.UseMiddleware<DiagnosticRequestSizeMiddleware>();
 // Q01 / e377：关闭判断必须先于限流。库非空时即使同一限流分区配额耗尽，
 // POST /api/setup/initialize 也应返回 404，而不是 429。
 app.UseMiddleware<FirstAdminSetupMiddleware>();
@@ -551,6 +554,8 @@ else
 {
     try
     {
+        RecurringJob.AddOrUpdate<Pim.Module.Mobile.Diagnostics.DiagnosticRetentionJob>(
+            "diagnostic-retention", job => job.RunAsync(CancellationToken.None), Cron.Daily);
         RecurringJob.AddOrUpdate<Stage0DiagnosticJob>(
             "stage0-diagnostic",
             job => job.RunAsync(CancellationToken.None),
