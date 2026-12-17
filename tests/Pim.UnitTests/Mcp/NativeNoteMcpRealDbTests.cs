@@ -2181,6 +2181,18 @@ public sealed class NativeNoteMcpRealDbTests
         var versions = await host.CallAsync(host.McpARead, "get_native_note_versions",
             new { noteId });
         var revision = versions.Payload.GetProperty("data").GetProperty("revision").GetGuid();
+        var blockedStart = await host.CallAsync(host.McpAWrite,
+            "start_native_note_processing", new
+            {
+                noteId,
+                requestId = Guid.NewGuid().ToString("D"),
+                versionId = fixture.Request.VersionId.ToString("D"),
+                expectedRevision = revision.ToString("D"),
+            });
+        Assert.True(blockedStart.IsError, blockedStart.Payload.GetRawText());
+        Assert.Equal(409, blockedStart.Payload.GetProperty("code").GetInt32());
+        Assert.Empty(await host.DerivedStore.ListTasksAsync(host.UserA, noteId, default));
+        await host.AuthorizeProcessingAsync();
 
         var startArgs = new
         {
@@ -2842,6 +2854,21 @@ public sealed class NativeNoteMcpRealDbTests
                 new SaveAiModelSettingsRequest(settings.GetProperty("revision").GetGuid(), true,
                     modelId, null, null)));
             return modelId;
+        }
+
+        public async Task AuthorizeProcessingAsync()
+        {
+            var preferences = await SuccessAsync(await RestA.GetAsync(
+                "/api/v1/native-notes/processing/preferences"));
+            var targetRevision = preferences.GetProperty("currentDefaultTargetRevision")
+                .GetGuid();
+            var saved = await SuccessAsync(await RestA.PutAsJsonAsync(
+                "/api/v1/native-notes/processing/preferences",
+                new SaveNoteProcessingPreferencesRequest(
+                    preferences.GetProperty("revision").GetGuid(), true,
+                    ConfirmStandingAuthorization: true, AcknowledgePossibleCharge: true,
+                    DefaultTargetRevision: targetRevision)));
+            Assert.True(saved.GetProperty("standingAuthorizationValid").GetBoolean());
         }
 
         public async Task<NoteMaterialUploadStoreTests.Fixture> SeedNoteAsync(Guid owner,

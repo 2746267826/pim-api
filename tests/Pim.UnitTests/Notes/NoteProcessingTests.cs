@@ -1898,8 +1898,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
     {
         var owner = await OwnerAsync("recycle-asr-readonly");
         using var client = AuthRegistrationTestHost.Authed(host.Factory, owner.AccessToken);
-        var models = await ConfigureAsync(client, auto: true);
-        _ = await ConfigureCloudRouteAsync(client, models.Asr.Id);
+        _ = await ConfigureAsync(client, auto: true, cloudRoute: true);
         host.Models.Reset();
         var material = await CompleteMaterialAsync(owner, client, withAudio: true);
         var started = await StatusAsync(client, material.NoteId, material.VersionId);
@@ -2551,8 +2550,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
     {
         var owner = await OwnerAsync("asr-routed-commit-window");
         using var client = AuthRegistrationTestHost.Authed(host.Factory, owner.AccessToken);
-        var models = await ConfigureAsync(client, auto: true);
-        _ = await ConfigureCloudRouteAsync(client, models.Asr.Id);
+        _ = await ConfigureAsync(client, auto: true, cloudRoute: true);
         host.Models.Reset();
         var material = await CompleteMaterialAsync(owner, client, withAudio: true);
         var started = await StatusAsync(client, material.NoteId, material.VersionId);
