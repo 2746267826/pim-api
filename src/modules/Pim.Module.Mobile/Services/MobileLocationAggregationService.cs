@@ -191,6 +191,7 @@ public sealed class MobileLocationAggregationService
             .ThenBy(point => point.Id)
             .Take(context.PageSize + 1)
             .ToListAsync(ct);
+        var driftPointIds = MarkDriftPoints(page);
         var hasMore = page.Count > context.PageSize;
         if (hasMore)
             page.RemoveAt(page.Count - 1);
@@ -199,7 +200,7 @@ public sealed class MobileLocationAggregationService
             : null;
 
         return new MobileLocationSegmentPointPageDto(
-            page.Select(point => MapPoint(point)).ToList(),
+            page.Select(point => MapPoint(point, driftPointIds.Contains(point.Id))).ToList(),
             nextCursor,
             hasMore);
     }
