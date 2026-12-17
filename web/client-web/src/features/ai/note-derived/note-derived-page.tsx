@@ -660,7 +660,10 @@ function RetryControls({ task, steps, ownerId, serverBinding, showVersionDetails
   return <div className="space-y-3 rounded-ctl border border-warn-border p-3">
     <h3 className="text-xs font-medium text-text-2">显式恢复</h3>
     {!pending && candidates.map((step) => <label key={step.key} className="flex items-center gap-2 text-xs text-text-2"><input type="checkbox" checked={selected.includes(step.key)}
-      onChange={(event) => setSelected((current) => event.target.checked ? [...current, step.key] : current.filter((key) => key !== step.key))} disabled={busy} />{stepLabel(step.kind, showVersionDetails, step.key)}{showVersionDetails ? ` · ${step.key}` : ''}</label>)}
+      onChange={(event) => setSelected((current) => event.target.checked ? [...current, step.key] : current.filter((key) => key !== step.key))} disabled={busy || step.dependsOn.some((key) => {
+        const dependency = steps?.items.find((item) => item.key === key)
+        return dependency?.status !== 'Succeeded' && !effectiveSet.has(key)
+      })} />{stepLabel(step.kind, showVersionDetails, step.key)}{showVersionDetails ? ` · ${step.key}` : ''}</label>)}
     {pending && <div className="space-y-2 text-xs leading-5 text-text-2"><p>已有恢复意图{showVersionDetails ? ` ${pending.intentId}` : ''}，不会分配新标识。</p><Button size="sm" disabled={busy || !pending.requestJson} onClick={() => void replay()}>核对原恢复提交</Button></div>}
     {!pending && selected.length > 0 && <>
       <p className="text-xs leading-5 text-text-2">本次将重发 {effective.length} 个步骤：{effective.map(stepName).join('、')}。{downstream.length > 0 ? `其中 ${downstream.length} 个下游缺口会一并恢复；` : ''}服务端不会隐式追加未列出的步骤。</p>

@@ -557,11 +557,13 @@ it('does not include synthesis until every failed audio prerequisite is selected
   await userEvent.click(audioSteps[0]!)
   expect(await screen.findByText(/本次将重发 1 个步骤/)).toBeTruthy()
   expect(screen.getByText(/要恢复下游步骤，还需选择未成功的前序：录音批次整理/)).toBeTruthy()
+  expect(screen.getByRole('checkbox', { name: /完整记录整理/ }).hasAttribute('disabled')).toBe(true)
   expect(derived.retry).not.toHaveBeenCalled()
 
   await userEvent.click(audioSteps[1]!)
   expect(await screen.findByText(/本次将重发 4 个步骤/)).toBeTruthy()
   expect(screen.getByText(/其中 2 个下游缺口会一并恢复/)).toBeTruthy()
+  expect(screen.getByRole('checkbox', { name: /完整记录整理/ }).hasAttribute('disabled')).toBe(false)
   await userEvent.click(screen.getByRole('checkbox', { name: /确认恢复以上 4 个步骤/ }))
   await userEvent.click(screen.getByRole('button', { name: '恢复已确认步骤' }))
 
