@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { Link } from 'react-router'
 import { createPortal } from 'react-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import {
@@ -218,6 +219,14 @@ export function FilesPage() {
         subtitle={provider?.provider === 'local' ? '服务器持久化存储 · 无需连接云盘' : provider ? `${providerLabel(provider.provider)} · ${provider.accountName ?? '已连接'}` : '文件浏览器'}
         actions={
           <>
+            {memory.path === '/' && (
+              <Link
+                to="/recycle-bin"
+                className="inline-flex h-8 items-center gap-1.5 rounded-ctl px-3 text-[13px] font-medium text-text-2 transition-colors outline-none hover:bg-surface hover:text-text-1"
+              >
+                <Trash2 className="size-4" aria-hidden /> 回收站
+              </Link>
+            )}
             {/* 账号选择：两个及以上账号时必须能切换（工单 F2.3 / AC-5） */}
             {selectableAccounts.length > 1 && (
               <label className="flex min-w-0 max-w-full items-center gap-1.5 text-xs text-text-3">

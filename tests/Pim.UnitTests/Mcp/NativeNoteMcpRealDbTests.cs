@@ -1706,14 +1706,40 @@ public sealed class NativeNoteMcpRealDbTests
 
         var deletedRevision = deleted.Payload.GetProperty("data").GetProperty("result")
             .GetProperty("revision").GetGuid();
-        var restoredAgain = await host.CallAsync(host.McpAWrite, "restore_native_note", new
+        var unifiedRestoreRequestId = Guid.NewGuid();
+        var unifiedRestoreBody = new
         {
-            noteId, requestId = Guid.NewGuid().ToString("D"),
-            expectedRevision = deletedRevision.ToString("D"),
-        });
-        Assert.False(restoredAgain.IsError);
-        Assert.Equal("Active", restoredAgain.Payload.GetProperty("data").GetProperty("result")
-            .GetProperty("status").GetString());
+            items = new[]
+            {
+                new
+                {
+                    domain = "notes",
+                    type = "note",
+                    id = noteId,
+                    expectedRevision = deletedRevision,
+                    requestId = unifiedRestoreRequestId,
+                },
+            },
+        };
+        var unifiedRestore = await host.RestA.PostAsJsonAsync(
+            "/api/v1/recycle-bin/restore", unifiedRestoreBody);
+        Assert.Equal(HttpStatusCode.OK, unifiedRestore.StatusCode);
+        using var unifiedRestoreJson = JsonDocument.Parse(
+            await unifiedRestore.Content.ReadAsStringAsync());
+        var unifiedResult = unifiedRestoreJson.RootElement.GetProperty("data")
+            .GetProperty("results")[0];
+        Assert.Equal("succeeded", unifiedResult.GetProperty("status").GetString());
+        Assert.False(unifiedResult.GetProperty("replayed").GetBoolean());
+
+        var unifiedRestoreReplay = await host.RestA.PostAsJsonAsync(
+            "/api/v1/recycle-bin/restore", unifiedRestoreBody);
+        Assert.Equal(HttpStatusCode.OK, unifiedRestoreReplay.StatusCode);
+        using var unifiedReplayJson = JsonDocument.Parse(
+            await unifiedRestoreReplay.Content.ReadAsStringAsync());
+        var replayResult = unifiedReplayJson.RootElement.GetProperty("data")
+            .GetProperty("results")[0];
+        Assert.Equal("succeeded", replayResult.GetProperty("status").GetString());
+        Assert.True(replayResult.GetProperty("replayed").GetBoolean());
         Assert.Equal(1, (await host.CallAsync(host.McpARead, "get_native_notes", new { }))
             .Payload.GetProperty("data").GetProperty("total").GetInt32());
     }

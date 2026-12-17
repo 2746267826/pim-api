@@ -110,7 +110,7 @@ describe('AC-N03-CUR-01/02 设置中心分组与目的地（当前主线）', ()
       { label: '账户', cards: ['账号安全'] },
       { label: '连接', cards: ['服务器', '云盘账户', 'Outlook 日历同步'] },
       { label: '智能与自动化', cards: ['笔记处理', 'MCP 连接'] },
-      { label: '数据', cards: ['文件存储', '存储与缓存', '数据可信度', '日程数据管理', '日历与任务回收站', 'PC 明细查询'] },
+      { label: '数据', cards: ['文件存储', '存储与缓存', '数据可信度', '日程数据管理', '统一回收站', 'PC 明细查询'] },
       { label: '板块入口', cards: ['展览馆', '状态', '诊断', '设备管理', '应用知识库'] },
       { label: '关于', cards: [] },
     ])
@@ -126,7 +126,7 @@ describe('AC-N03-CUR-01/02 设置中心分组与目的地（当前主线）', ()
       ['存储与缓存', '/settings/storage'],
       ['数据可信度', '/settings/data-reliability'],
       ['日程数据管理', '/settings/calendar-data'],
-      ['日历与任务回收站', '/settings/recycle-bin'],
+      ['统一回收站', '/settings/recycle-bin'],
       ['PC 明细查询', '/settings/pc-data'],
       ['状态', '/status'],
       ['诊断', '/diagnostics'],
@@ -145,7 +145,7 @@ describe('AC-N03-CUR-01/02 设置中心分组与目的地（当前主线）', ()
       { label: '账户', cards: ['账号安全'] },
       { label: '连接', cards: ['服务器', '云盘账户', 'Outlook 日历同步'] },
       { label: '智能与自动化', cards: ['笔记处理', 'AI 与 ASR', 'MCP 连接'] },
-      { label: '数据', cards: ['文件存储', '存储与缓存', '数据可信度', '日程数据管理', '日历与任务回收站', 'PC 明细查询'] },
+      { label: '数据', cards: ['文件存储', '存储与缓存', '数据可信度', '日程数据管理', '统一回收站', 'PC 明细查询'] },
       { label: '组织', cards: ['用户管理'] },
       { label: '板块入口', cards: ['展览馆', '状态', '诊断', '设备管理', '应用知识库'] },
       { label: '关于', cards: [] },
@@ -155,7 +155,7 @@ describe('AC-N03-CUR-01/02 设置中心分组与目的地（当前主线）', ()
     expect(hrefOf('账号安全')).toBe('/settings/account')
     expect(hrefOf('笔记处理')).toBe('/settings/note-processing')
     expect(hrefOf('文件存储')).toBe('/files')
-    expect(hrefOf('日历与任务回收站')).toBe('/settings/recycle-bin')
+    expect(hrefOf('统一回收站')).toBe('/settings/recycle-bin')
   })
 
   it('AC-N03-CUR-03 账号安全对普通账号可见且归属「账户」而非管理员专属分组', () => {
@@ -205,7 +205,7 @@ describe('AC-N03-CUR-05/06 卡片点击落点与云盘子视图', () => {
         ['笔记处理', 'stub:/settings/note-processing'],
         ['存储与缓存', 'stub:/settings/storage'],
         ['文件存储', 'stub:/files'],
-        ['日历与任务回收站', 'stub:/settings/recycle-bin'],
+        ['统一回收站', 'stub:/settings/recycle-bin'],
         ['Outlook 日历同步', 'stub:/settings/microsoft?tab=outlook'],
       ] as const) {
         const view = renderHubWithStubRoutes()

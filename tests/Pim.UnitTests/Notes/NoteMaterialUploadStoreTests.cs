@@ -974,6 +974,33 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task RecycledNoteListExposesRecycleGenerationAndRestoreRejectsStaleRevision()
+    {
+        var fixture = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+        var active = await store.GetMcpSnapshotAsync(_user, fixture.Request.NoteId, 1);
+
+        var recycled = await store.RecycleAsync(_user, fixture.Request.NoteId, active.Revision);
+        var listed = await store.ListMcpNotesAsync(_user, "Recycled", 0, 50);
+        var item = Assert.Single(listed.Items);
+
+        Assert.Equal("Recycled", item.Status);
+        Assert.Equal(recycled.UpdatedAt, item.RecycledAt);
+        Assert.NotEqual(active.Revision, item.Revision);
+        await Error(40901, () => store.RestoreAsync(
+            _user, fixture.Request.NoteId, active.Revision));
+
+        var restored = await store.RestoreAsync(_user, fixture.Request.NoteId, item.Revision);
+        Assert.Equal("Active", restored.Status);
+        Assert.Equal("Active", await store.GetMcpNoteStatusAsync(_user, fixture.Request.NoteId));
+        var current = await store.GetCurrentAsync(_user, fixture.Request.NoteId);
+        Assert.Equal(fixture.Request.VersionId, current.VersionId);
+    }
+
+    [Fact]
     public async Task AccountIsolationAppliesToReadsPartsCompletionPromotionCancellationAndDeletion()
     {
         var fixture = Fixture.Create(); var other = Guid.NewGuid();

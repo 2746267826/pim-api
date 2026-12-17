@@ -28,6 +28,7 @@ import { knowledgeRoutes } from '@/features/knowledge/routes'
 import { endpointsRoutes } from '@/features/endpoints/routes'
 import { diagnosticsRoutes } from '@/features/diagnostics/routes'
 import { settingsRoutes, settingsAdminRoutes } from '@/features/settings/routes'
+import { recycleBinRoutes } from '@/features/recycle-bin/routes'
 
 const LoginPage = lazyPage(() => import('@/features/auth/pages/login-page'), 'LoginPage')
 const FirstAdminPage = lazyPage(() => import('@/features/auth/pages/first-admin-page'), 'FirstAdminPage')
@@ -76,6 +77,7 @@ export const router = createBrowserRouter([
                   ...quickNotesRoutes,
                   ...nativeNotesRoutes,
                   ...filesRoutes,
+                  ...recycleBinRoutes,
 
                   // ── 治理 ──
 

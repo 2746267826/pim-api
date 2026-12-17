@@ -1409,11 +1409,16 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 conflicts > 0,
                 versions.Length,
                 conflicts,
-                UpdatedAtOf(ledger, noteId)));
+                UpdatedAtOf(ledger, noteId),
+                ledger.Notes.TryGetValue(Key(noteId), out var noteState)
+                    ? noteState.RecycledAt
+                    : null));
         }
 
         var ordered = items
-            .OrderByDescending(item => item.UpdatedAt)
+            .OrderByDescending(item => normalizedStatus == "Recycled"
+                ? item.RecycledAt ?? DateTimeOffset.MinValue
+                : item.UpdatedAt)
             .ThenBy(item => item.NoteId)
             .ToArray();
         return new NativeNoteMcpPageDto(ordered.Length, offset, limit,
@@ -1607,6 +1612,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     {
         var builder = new StringBuilder(256);
         builder.Append(Key(noteId)).Append('|').Append(NoteStatus(ledger, noteId))
+            .Append("|recycled:")
+            .Append(ledger.Notes.TryGetValue(Key(noteId), out var noteState)
+                ? noteState.RecycledAt?.UtcTicks.ToString(CultureInfo.InvariantCulture) ?? "-"
+                : "-")
             .Append("|head:").Append(Current(ledger, noteId)?.ToString("D") ?? "-");
         foreach (var (key, entry) in ledger.Versions
                      .Where(item => item.Value.NoteId == noteId)

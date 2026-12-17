@@ -16,6 +16,6 @@
     "pc": ["/api/v1/pc"],
     "quick-notes": ["/api/v1/quick-notes"],
     "system": ["/api/v1/data-reliability", "/api/v1/status", "/api/setup", "/api/version", "/health"],
-    "workspace": ["/api/v1/search", "/api/v1/today"]
+    "workspace": ["/api/v1/search", "/api/v1/today", "/api/v1/recycle-bin"]
   }
 }

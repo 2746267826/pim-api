@@ -76,8 +76,8 @@ async function expectHubVisibility(page: Page, actor: Actor) {
     ? ['账户', '连接', '智能与自动化', '数据', '组织', '板块入口', '关于']
     : ['账户', '连接', '智能与自动化', '数据', '板块入口', '关于'])
   expect(linkCards).toEqual(admin
-    ? ['账号安全', '服务器', '云盘账户', 'Outlook 日历同步', '笔记处理', 'AI 与 ASR', 'MCP 连接', '文件存储', '存储与缓存', '数据可信度', '日程数据管理', '日历与任务回收站', 'PC 明细查询', '用户管理', '状态', '设备管理', '应用知识库']
-    : ['账号安全', '服务器', '云盘账户', 'Outlook 日历同步', '笔记处理', 'MCP 连接', '文件存储', '存储与缓存', '数据可信度', '日程数据管理', '日历与任务回收站', 'PC 明细查询', '状态', '设备管理', '应用知识库'])
+    ? ['账号安全', '服务器', '云盘账户', 'Outlook 日历同步', '笔记处理', 'AI 与 ASR', 'MCP 连接', '文件存储', '存储与缓存', '数据可信度', '日程数据管理', '统一回收站', 'PC 明细查询', '用户管理', '状态', '设备管理', '应用知识库']
+    : ['账号安全', '服务器', '云盘账户', 'Outlook 日历同步', '笔记处理', 'MCP 连接', '文件存储', '存储与缓存', '数据可信度', '日程数据管理', '统一回收站', 'PC 明细查询', '状态', '设备管理', '应用知识库'])
   expect(await card(page, '智能与自动化', 'AI 与 ASR').count()).toBe(admin ? 1 : 0)
   expect(await card(page, '组织', '用户管理').count()).toBe(admin ? 1 : 0)
   expect(await card(page, '账户', '账号安全').count()).toBe(1)
@@ -158,7 +158,7 @@ async function checkCommonDestinations(page: Page, origin: string) {
   await home(page)
   await clickCard(page, origin, '数据', '存储与缓存', '/settings/storage', '存储与缓存')
   await clickCard(page, origin, '数据', '文件存储', '/files', '文件')
-  await clickCard(page, origin, '数据', '日历与任务回收站', '/settings/recycle-bin', '回收站')
+  await clickCard(page, origin, '数据', '统一回收站', '/settings/recycle-bin', '回收站')
   await clickCard(page, origin, '连接', 'Outlook 日历同步', '/settings/microsoft?tab=outlook', 'Microsoft 账户')
 }
 

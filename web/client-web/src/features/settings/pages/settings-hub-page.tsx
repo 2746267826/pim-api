@@ -95,7 +95,7 @@ const SECTIONS: SettingSection[] = [
       { to: '/settings/storage', title: '存储与缓存', description: '清理查询、缩略图、播放器与传输历史', icon: HardDrive },
       { to: '/settings/data-reliability', title: '数据可信度', description: '13 规则数据体检', icon: ShieldCheck },
       { to: '/settings/calendar-data', title: '日程数据管理', description: '事件批量管理与 ICS 导入导出', icon: CalendarCog },
-      { to: '/settings/recycle-bin', title: '日历与任务回收站', description: '预览并恢复已删除的日历、任务本及条目', icon: Trash2 },
+      { to: '/settings/recycle-bin', title: '统一回收站', description: '浏览并恢复笔记、文件、任务和日历', icon: Trash2 },
       { to: '/settings/pc-data', title: 'PC 明细查询', description: 'PC 原始记录 14 字段明细', icon: Table },
     ],
   },

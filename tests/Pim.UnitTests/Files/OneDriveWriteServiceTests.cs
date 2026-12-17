@@ -701,11 +701,10 @@ public class FileWriteServiceTests
     }
 
     /// <summary>
-    /// 历史数据（父目录 IsDeleted=true 但 DeletedAt=null）恢复目录时，
-    /// 不能静默跳过整棵子树——否则用户看到父目录可见、子项永久消失（复审 N3-2）。
+    /// 历史数据缺少级联删除时间时，不能仅凭路径推断子项属于同一删除组。
     /// </summary>
     [Fact]
-    public async Task RestoreFolder_WithLegacyNullDeletedAt_StillRestoresDescendants()
+    public async Task RestoreFolder_WithLegacyNullDeletedAt_DoesNotGuessDescendantGroup()
     {
         await using var db = CreateDb();
         var (provider, _, folder) = SeedTree(db);
@@ -724,8 +723,8 @@ public class FileWriteServiceTests
         await service.RestoreAsync(folder.Id);
 
         Assert.False(folder.IsDeleted);
-        Assert.False(sub.IsDeleted, "历史数据也应整树恢复，不能静默跳过");
-        Assert.False(file.IsDeleted);
+        Assert.True(sub.IsDeleted, "缺少删除时间的历史子项应留在回收站，避免错误推断删除组");
+        Assert.True(file.IsDeleted);
     }
 }
 

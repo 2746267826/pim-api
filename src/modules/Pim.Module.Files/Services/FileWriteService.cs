@@ -216,10 +216,10 @@ public sealed class FileWriteService
         // 而不是静默什么都不做。
         var cascadeDeletedAt = item.DeletedAt;
         var restoredCount = 1;
-        if (item.ItemType == "folder")
+        if (item.ItemType == "folder" && cascadeDeletedAt is { } deletedAt)
         {
             restoredCount += await RestoreCascadeDescendantsAsync(
-                provider.Id, item.Path, cascadeDeletedAt, session, ct);
+                provider.Id, item.Path, deletedAt, session, ct);
         }
 
         item.IsDeleted = false;
@@ -236,16 +236,13 @@ public sealed class FileWriteService
     /// <summary>
     /// 恢复随 <paramref name="folderPath"/> 同一次级联删除的子孙。
     ///
-    /// 两条规则：
-    /// 1. <paramref name="cascadeDeletedAt"/> 有值时只恢复 DeletedAt 精确匹配的子孙；为 null
-    ///    （历史数据）时退回整棵子树，避免静默不恢复。
-    /// 2. 恢复前逐个校验子孙在远端仍在：远端已删除的项保持删除态，
-    ///    否则本地会「复活」一批访问即 404 的幽灵行。
+    /// 只恢复 DeletedAt 与父目录级联删除时间完全匹配的子孙。缺失时间的历史数据
+    /// 没有足够信息识别同一删除组，保持子项删除态。恢复前也会逐个确认远端仍存在。
     /// </summary>
     private async Task<int> RestoreCascadeDescendantsAsync(
         Guid providerId,
         string folderPath,
-        DateTimeOffset? cascadeDeletedAt,
+        DateTimeOffset cascadeDeletedAt,
         IFileProviderSession session,
         CancellationToken ct)
     {
@@ -253,11 +250,8 @@ public sealed class FileWriteService
         var query = _db.Set<FileItemEntity>()
             .Where(row => row.ProviderId == providerId
                 && row.Path.StartsWith(prefix)
-                && row.IsDeleted);
-        if (cascadeDeletedAt is { } cascadeAt)
-        {
-            query = query.Where(row => row.DeletedAt == cascadeAt);
-        }
+                && row.IsDeleted
+                && row.DeletedAt == cascadeDeletedAt);
 
         var descendants = await query.ToListAsync(ct);
         if (descendants.Count == 0)
