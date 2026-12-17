@@ -1,0 +1,127 @@
+{
+  "as_of": "2026-12-13T20:10:44.795Z",
+  "evidence": "Home fresh revision 139：保留 revision 138 已成功 reserve 的 G02 与 L06，未创建 worker/PR；用最新三仓 inventory 重核所有开放 PR、worker、session、契约与原工位。G02 范围内审计仍以 #120 OUT-OF-SCOPE 后的 19 个 Android PR 为准，L06 授权和 calendar 路径范围不变。两项只待原岗在新鲜 revision 内 launch。",
+  "queue_complete": true,
+  "inventory_complete": true,
+  "global_verifiable": false,
+  "candidates": 136,
+  "occupied": 8,
+  "counts": {
+    "reuse": 3,
+    "blocked": 14,
+    "selected": 5,
+    "deferred": 4,
+    "missing": 110
+  },
+  "policy": {
+    "station_target": 2,
+    "station_max": 3,
+    "repair_capacity": 3,
+    "contract_max_numbers": 2
+  },
+  "stations": {
+    "api-web": {
+      "active_new": 1,
+      "target": 2,
+      "max": 3,
+      "shortfall_to_target": 0,
+      "free_after_selected": 1,
+      "selected_now": 1
+    },
+    "android": {
+      "active_new": 1,
+      "target": 2,
+      "max": 3,
+      "shortfall_to_target": 0,
+      "free_after_selected": 0,
+      "selected_now": 2
+    },
+    "windows": {
+      "active_new": 0,
+      "target": 2,
+      "max": 3,
+      "shortfall_to_target": 0,
+      "free_after_selected": 1,
+      "selected_now": 2
+    }
+  },
+  "repairs": {
+    "active": 4,
+    "selected_now": 0,
+    "free_after_selected": 0,
+    "keys_active": [
+      "J02-followup",
+      "M04-windows",
+      "P01-api-only",
+      "Q01-web"
+    ],
+    "keys_selected": []
+  },
+  "awaiting_merge": [],
+  "contract_active_numbers": [
+    "L06"
+  ],
+  "total_selected_now": 5,
+  "converted_now": [],
+  "selected": [
+    "K03-windows-v2",
+    "N03-api-web",
+    "P01",
+    "Q04-windows-v2",
+    "Q04-android-system-tls"
+  ],
+  "repair_selected": [],
+  "selected_decisions": [
+    {
+      "key": "K03-windows-v2",
+      "status": "selected",
+      "reasons": [
+        "windows 岗有名额（优先补至 2 条），已核写位互不重叠；在可同时启动的最大 5 项联合组合内、顺位 4 入选"
+      ]
+    },
+    {
+      "key": "N03-api-web",
+      "status": "selected",
+      "reasons": [
+        "api-web 岗有名额（优先补至 2 条），已核写位互不重叠；在可同时启动的最大 5 项联合组合内、顺位 118 入选"
+      ]
+    },
+    {
+      "key": "P01",
+      "status": "selected",
+      "reasons": [
+        "android 岗有名额（优先补至 2 条），已核写位互不重叠；在可同时启动的最大 5 项联合组合内、顺位 123 入选"
+      ]
+    },
+    {
+      "key": "Q04-windows-v2",
+      "status": "selected",
+      "reasons": [
+        "windows 岗有名额（优先补至 2 条），已核写位互不重叠；在可同时启动的最大 5 项联合组合内、顺位 128 入选"
+      ]
+    },
+    {
+      "key": "Q04-android-system-tls",
+      "status": "selected",
+      "reasons": [
+        "android 岗有名额（优先补至 2 条），已核写位互不重叠；在可同时启动的最大 5 项联合组合内、顺位 136 入选"
+      ]
+    }
+  ],
+  "e02_contract_decision": [
+    {
+      "key": "E02-contract",
+      "status": "blocked",
+      "reasons": [
+        "G02-android-recording-transcript (android; 事项14 Android负责人 scoped fresh audit：master 1259bd58316e32edaefed7e418a139029d975e2b，native-notes/shared 锁一致；固定 pim-android#120 OUT-OF-SCOPE 后纳入 19 个范围内开放 Android PR，489 行/278 条去重路径与 G02 六条写位精确及父子交集为 0。未 reserve/launch。)：共享读取 native-notes 未固定同版、同主模块 native-notes 异单、契约写入 native-notes",
+        "L06 (api-web; 冻结 L06 / WO-L06-DEVICE-REMINDERS 的独立 calendar 契约声明。现有提醒端点包括 GET 与 POST /api/v1/calendar/reminders、delivery-log、dismiss、restore、snooze 与 actions/{action}；现行契约没有 reminder 级 mute 或 unmute 操作，ReminderResponse 也没有 isMuted。拟议操作仅为 POST /api/v1/calendar/reminders/{id}/mute 与 POST /api/v1/calendar/reminders/{id}/unmute，沿用持有人范围、Bearer 与 ReminderResponseApiResponse，拟新增 required boolean isMuted。两操作幂等设置同一提醒的静音状态，保留 status、scheduledAt、channels、DND 字段及其他提醒状态，不改变事件级 isMuted 或日历本 mute-policy 语义。后续业务实现需持久化提醒级状态，恢复后的到期投递只处理未静音提醒，静音提醒不得进入到期投递记录；dismiss、restore、snooze 状态机保持原语义。现行 deprecated dnd_start 与 dnd_end 不作为本工单静音语义来源。本声明仅准备独立契约 PR，等待 R03 与 Android Q08 相关 calendar 占用由统一入口实际释放并放行；契约经独立裁决和主人手动合入后，再按同一原键另开业务消费与 Android、Web 消费。)：pim-api:contract-generated",
+        "M04-windows (windows; GitHub 现头 706fff36，M04 原工位与实际 33 写位保持，等同头门禁。)：共享读取 native-notes 未固定同版、契约写入 native-notes"
+      ]
+    }
+  ],
+  "held_contract_numbers": [
+    "L06"
+  ],
+  "contract_max_numbers": 2,
+  "note": "policy.plan 对真实快照+真实claims 的只读重算（queue纯决策部分）；未走admit.py正式入口（本worker会话未登记岗位）、未写库。reserve净增量重验口径见store.py master blob 8b8e8cb8。"
+}

@@ -1,0 +1,6 @@
+after revision: 139
+after claims: 8 [('G02-android-recording-transcript', 'reserved'), ('J02-followup', 'confirmed'), ('K03-windows-v2', 'confirmed'), ('L06', 'confirmed'), ('L14', 'confirmed'), ('M04-windows', 'observed'), ('P01-api-only', 'confirmed'), ('Q01-web', 'confirmed')]
+after pending attempts: 0
+after requests: 64
+after history rows: 288
+after max history at: 2026-12-13T20:14:27.594353+00:00
