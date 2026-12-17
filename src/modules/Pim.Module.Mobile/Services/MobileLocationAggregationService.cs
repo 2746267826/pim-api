@@ -198,7 +198,10 @@ public sealed class MobileLocationAggregationService
             ? MobileLocationCursor.Encode(page[^1].RecordedAtUtc, page[^1].Id)
             : null;
 
-        return new MobileLocationSegmentPointPageDto(page.Select(MapPoint).ToList(), nextCursor, hasMore);
+        return new MobileLocationSegmentPointPageDto(
+            page.Select(point => MapPoint(point)).ToList(),
+            nextCursor,
+            hasMore);
     }
 
     private async Task<List<MobileLocationPointEntity>> LoadRawPointsAsync(
