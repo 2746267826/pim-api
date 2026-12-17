@@ -947,8 +947,11 @@ public sealed class NoteDerivedJob(
                 var current = await tasks.ReadTaskAsync(owner, state.Request.TaskId,
                     CancellationToken.None);
                 var currentStep = current.Steps.SingleOrDefault(x => x.Key == step.Key);
-                if (ct.IsCancellationRequested || transportToken.IsCancellationRequested ||
-                    current.StopRequested || current.Blocked ||
+                if (ct.IsCancellationRequested)
+                    throw new AiProviderSendRejectedException();
+                if (transportToken.IsCancellationRequested)
+                    throw new OperationCanceledException(transportToken);
+                if (current.StopRequested || current.Blocked ||
                     current.Steps.Any(x => x.Current.Status is "Unknown" or "Blocked") ||
                     currentStep is null || currentStep.Current.RequestId != requestId ||
                     currentStep.Current.Status != "Running")
@@ -967,8 +970,10 @@ public sealed class NoteDerivedJob(
                 await db.SaveChangesAsync(CancellationToken.None);
                 if (beforeProviderDispatchProbe is not null)
                     await beforeProviderDispatchProbe(step.Key, CancellationToken.None);
-                if (ct.IsCancellationRequested || transportToken.IsCancellationRequested)
+                if (ct.IsCancellationRequested)
                     throw new AiProviderSendRejectedException();
+                if (transportToken.IsCancellationRequested)
+                    throw new OperationCanceledException(transportToken);
 
                 // Start the HTTP pipeline while the owner lease still orders task-state changes.
                 // Await only the response after the lease is released to preserve batch parallelism.
@@ -1173,18 +1178,24 @@ public sealed class NoteDerivedJob(
             return StepOutcome.Continue;
         }
 
+        var timedOutBeforeSend = result.Status == AiRequestStatus.TimedOut &&
+            ReadProviderAttempted(receipt) == false;
         var status = result.Status switch
         {
             AiRequestStatus.Running => "Running",
             AiRequestStatus.Blocked => "Blocked",
             AiRequestStatus.Cancelled => "Cancelled",
+            AiRequestStatus.TimedOut when timedOutBeforeSend => "Failed",
             AiRequestStatus.Incomplete or AiRequestStatus.TimedOut => "Unknown",
             _ => "Failed"
         };
         var unknown = status == "Unknown";
         await StopWithIssueAsync(owner, taskId, stepKey,
-            unknown ? "ai_outcome_unknown" : "ai_call_failed",
-            unknown
+            timedOutBeforeSend ? "ai_call_timed_out_before_send" :
+                unknown ? "ai_outcome_unknown" : "ai_call_failed",
+            timedOutBeforeSend
+                ? result.ErrorMessage ?? "模型请求在发送前超时，本次未发送供应商请求"
+                : unknown
                 ? "调用结果未确认；不会自动重发，请显式确认可能重复收费后重试"
                 : result.ErrorMessage ?? "模型调用失败",
             status, ct, result.LogId,
@@ -1925,6 +1936,20 @@ public sealed class NoteDerivedJob(
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
     private static string Digest(byte[] bytes) =>
         Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+    private static bool? ReadProviderAttempted(AiRequestLogEntity? receipt)
+    {
+        if (receipt is null) return null;
+        try
+        {
+            return JsonNode.Parse(receipt.MetadataJson)?["providerAttempted"]?.GetValue<bool>();
+        }
+        catch (Exception error) when (error is System.Text.Json.JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
     private static NoteDerivedIssueDto Issue(string code, string message, string? stepKey = null,
         string? sourcePath = null) => new(code, message, sourcePath, StepKey: stepKey);
 
