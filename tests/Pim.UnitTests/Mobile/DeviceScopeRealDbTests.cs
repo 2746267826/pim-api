@@ -179,9 +179,10 @@ public sealed class DeviceScopeRealDbTests
     /// </para>
     ///
     /// <para>
-    /// 观测口径的差别很重要：<c>TotalForegroundSeconds</c> 是**时间并集**，
-    /// 这两条汇总覆盖同一段墙上时钟，所以并集在合并前后都一样（3,600s）；
-    /// 而小时桶是**逐行求和**，才看得到 1,800 → 1,200 的收缩。
+    /// 观测口径的差别很重要：<c>TotalForegroundSeconds</c> 按设备**真实上报秒数累计**
+    /// （不做跨设备并集，也不得用设备数乘窗口长度兜底），合并前为 1,200 + 600 = 1,800s；
+    /// 显式合并后按重叠下界回落 1,200s。而小时桶原本就是**逐行求和**，
+    /// 看得到 1,800 → 1,200 的收缩。
     /// 收缩来自两条既有规则：合并的冲突消解（唯一键 (package, window_start, window_end,
     /// source_kind) 相同 → 保留目标那份）与读路径的 (device, package, 本地小时) 去重。
     /// 若两台设备的使用时间其实真的并行，合并后就会少算 —— 这一点必须写进 PR，
@@ -201,10 +202,21 @@ public sealed class DeviceScopeRealDbTests
 
         var aggregation = CreateAggregationService(db);
 
-        // 时间并集口径：两条汇总覆盖同一段墙上时钟，合并前后都读到 3,600s。
+        // Important4 修订：合并前按真实上报累计（1200 + 600），显式合并后回落 1200。
         var unionBefore = await aggregation.GetOverviewAsync(
             new MobileAnalyticsQueryRequest(WindowStart, WindowEnd), CancellationToken.None);
-        Assert.Equal(3_600, unionBefore.TotalForegroundSeconds);
+        Assert.Equal(1_800, unionBefore.TotalForegroundSeconds);
+        var breakdownBefore = Assert.Single(
+            unionBefore.Suggestions,
+            item => item.Code == "device-cumulative-unduplicated");
+        Assert.Contains("android-realdb-target 1200 秒", breakdownBefore.Text, StringComparison.Ordinal);
+        Assert.Contains("android-realdb-source 600 秒", breakdownBefore.Text, StringComparison.Ordinal);
+        Assert.Contains("2026-09-10 05:00", breakdownBefore.Text, StringComparison.Ordinal);
+        // 不变量：单设备最大 ≤ 全部设备累计 ≤ 请求窗裁剪后的逐设备窗口并集之和。
+        // 两条汇总各覆盖同一小时，逐设备窗口并集之和为 7,200s；总额 1,800s 来自真实上报，
+        // 不是用该窗口上限冒充。
+        var deviceWindowUnionSeconds = 7_200L;
+        Assert.InRange(unionBefore.TotalForegroundSeconds, 1_200, deviceWindowUnionSeconds);
 
         // 小时桶口径：合并前两台设备各算一份（1,200 + 600）。
         var bucketsBefore = await aggregation.GetHeatmapAsync(
@@ -217,8 +229,12 @@ public sealed class DeviceScopeRealDbTests
 
         // 合并后：同一 (device, package, hour) 只剩一份，取可见时长更大的那条。
         var deviceScoped = new MobileAnalyticsQueryRequest(WindowStart, WindowEnd, DeviceId: TargetDeviceId);
+        var overviewAfter = await aggregation.GetOverviewAsync(deviceScoped, CancellationToken.None);
+        Assert.Equal(1_200, overviewAfter.TotalForegroundSeconds);
         var bucketsAfter = await aggregation.GetHeatmapAsync(deviceScoped, CancellationToken.None);
         Assert.Equal(1_200, bucketsAfter.Sum(bucket => bucket.ForegroundSeconds));
+        Assert.True(overviewAfter.TotalForegroundSeconds <= unionBefore.TotalForegroundSeconds);
+        Assert.InRange(overviewAfter.TotalForegroundSeconds, 1_200, 3_600L);
 
         // 收缩发生在**写入侧**：两条汇总的 (package, window_start, window_end, source_kind)
         // 完全相同，改挂同一 device_id 会撞唯一索引，合并的冲突消解直接删掉一条（保留目标设备那份）。

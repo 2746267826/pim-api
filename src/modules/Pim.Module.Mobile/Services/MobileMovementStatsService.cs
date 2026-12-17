@@ -50,7 +50,8 @@ public sealed class MobileMovementStatsService
         var usablePoints = await LoadUsablePointsAsync(context, ct);
         var segments = await _aggregationService.GetMovementSegmentsAsync(request, ct);
         var distanceMeters = Math.Round(segments.Sum(segment => segment.DistanceMeters), 1);
-        var maxSpeed = ComputeMaxSpeed(usablePoints, segments);
+        var driftPointIds = await _aggregationService.GetDriftPointIdsAsync(request, ct);
+        var maxSpeed = ComputeMaxSpeed(usablePoints, segments, driftPointIds);
 
         var frequentPlaces = await _frequentPlaceService.GetFrequentPlacesAsync(request, ct);
         var home = frequentPlaces.Home;
@@ -158,10 +159,12 @@ public sealed class MobileMovementStatsService
 
     private static double? ComputeMaxSpeed(
         IReadOnlyList<MobileLocationPointEntity> usablePoints,
-        IReadOnlyList<MobileMovementSegmentDto> segments)
+        IReadOnlyList<MobileMovementSegmentDto> segments,
+        IReadOnlySet<Guid>? driftPointIds = null)
     {
         var pointSpeeds = usablePoints
-            .Where(point => point.SpeedMetersPerSecond.HasValue)
+            .Where(point => point.SpeedMetersPerSecond.HasValue
+                && (driftPointIds is null || !driftPointIds.Contains(point.Id)))
             .Select(point => Convert.ToDouble(point.SpeedMetersPerSecond!.Value))
             .ToList();
         if (pointSpeeds.Count > 0)

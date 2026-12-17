@@ -142,7 +142,7 @@
 
 契约事实 [契约字节]：
 
-- 315 个 operation 中 **299 个带 `security`**：`bearerAuth` 292 个 + **`opsKey` 7 个**；16 个匿名（无顶层 `security`）。
+- 439 个 operation 中 **419 个带 `security`**：`bearerAuth` 412 个 + **`opsKey` 7 个**；20 个匿名（无顶层 `security`）。
 - `opsKey` 的 7 个 operation 全在 `/api/v1/ops/*`：`GET /api/v1/ops/db/describe`、`POST /api/v1/ops/db/query`、
   `GET /api/v1/ops/db/tables`、`GET /api/v1/ops/health`、`GET /api/v1/ops/logs/files`、`GET /api/v1/ops/logs/query`、
   `GET /api/v1/ops/logs/tail`（用 `X-PIM-Ops-Key` 头）。
@@ -150,10 +150,11 @@
 本仓消费面（可复算的方法：抽取 `client-web/src/**/*.ts(x)`（排除 `generated.ts`）里的 `/api/...` 路径字面量，
 把模板变量归一化后与契约 `paths` 做正则匹配）：
 
-- 179 个不同字面量 → 命中 **169 个 operation**，其中 **164 个带 security、5 个匿名**。
-- 5 个匿名 operation 是：`POST /api/v1/auth/login`、`POST /api/v1/auth/register`、`POST /api/v1/auth/refresh`、
-  `GET /api/version`、`GET /api/v1/tiles/{z}/{x}/{y}.png`。
-- 客户端显式 `auth: false` 的三处 —— `api/auth.ts:14`（login）、`api/auth.ts:18`（register）、`api/version.ts:12`（version）
+- Q01 前基线统计为 179 个不同字面量 → 命中 169 个 operation，其中 164 个带 security、5 个匿名；
+  本轮新增 `GET /api/setup/status` 与 `POST /api/setup/initialize`，并移除 `POST /api/v1/auth/register`。
+- 消费面涉及的匿名 operation 包括：`GET /api/setup/status`、`POST /api/setup/initialize`、`POST /api/v1/auth/login`、
+  `POST /api/v1/auth/refresh`、`GET /api/version`、`GET /api/v1/tiles/{z}/{x}/{y}.png`。
+- 客户端显式 `auth: false` 的四处 —— `api/auth.ts:14`（login）、`api/setup.ts:16`（status）、`api/setup.ts:24`（initialize）、`api/version.ts:12`（version）
   —— **正好都是契约里的匿名端点** → 无「契约要求鉴权而客户端匿名调用」的错配。`PASS`。
 - **`opsKey`：本仓对这 7 个 operation 零调用** → 无缺口，也无覆盖。`PASS`。
 

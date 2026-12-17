@@ -13,13 +13,13 @@ namespace Pim.UnitTests.Mcp;
 /// </summary>
 public sealed class McpToolParameterNamingTests
 {
-    private sealed record RemovedAlias(
+    internal sealed record RemovedAlias(
         string Tool,
         string Canonical,
         string Legacy,
         bool CanonicalRequired);
 
-    private static readonly RemovedAlias[] RemovedAliases =
+    internal static readonly RemovedAlias[] RemovedAliases =
     [
         new("get_report", "reportId", "report_id", true),
         new("get_task_segments", "taskId", "task_id", true),
@@ -152,6 +152,8 @@ public sealed class McpToolParameterNamingTests
         var error = McpToolInputPolicy.RejectLegacyAliases([legacy]);
 
         Assert.Equal(400, error!["code"]!.GetValue<int>());
+        Assert.Equal(legacy, (string?)error["parameter"]);
+        Assert.Equal(canonical, (string?)error["replacement"]);
         var message = error["error"]!.GetValue<string>();
         Assert.Contains(legacy, message);
         Assert.Contains(canonical, message);

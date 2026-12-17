@@ -21,16 +21,20 @@ export function RemindersPage() {
     [all],
   )
 
-  const [range, setRange] = useState<'all' | 'today' | 'overdue'>('all')
+  const dismissed = useMemo(
+    () => all.filter((r) => r.status === 'Dismissed').sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt)),
+    [all],
+  )
+  const [range, setRange] = useState<'all' | 'today' | 'missed' | 'dismissed'>('all')
   const filtered = useMemo(() => {
-    const now = new Date()
-    const todayStr = now.toISOString().slice(0, 10)
-    return pending.filter((r) => {
-      if (range === 'today') return r.scheduledAt.slice(0, 10) === todayStr
-      if (range === 'overdue') return new Date(r.scheduledAt).getTime() < now.getTime()
-      return true
-    })
-  }, [pending, range])
+    if (range === 'dismissed') return dismissed
+    if (range === 'missed') return pending.filter((r) => r.isMissed)
+    if (range === 'today') {
+      const today = new Date().toISOString().slice(0, 10)
+      return pending.filter((r) => r.scheduledAt.slice(0, 10) === today)
+    }
+    return pending
+  }, [pending, dismissed, range])
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -51,7 +55,8 @@ export function RemindersPage() {
               [
                 { v: 'all', label: '全部' },
                 { v: 'today', label: '今天' },
-                { v: 'overdue', label: '逾期' },
+                { v: 'missed', label: '已错过' },
+                { v: 'dismissed', label: '已忽略' },
               ] as const
             ).map((o) => (
               <Chip key={o.v} active={range === o.v} onClick={() => setRange(o.v)}>{o.label}</Chip>
@@ -62,7 +67,7 @@ export function RemindersPage() {
             <div className="space-y-2">{Array.from({ length: 3 }, (_, i) => <Skeleton key={i} className="h-28" />)}</div>
           ) : filtered.length === 0 ? (
             <Card>
-              <EmptyState icon={Inbox} title="没有待提醒" description="提醒队列是空的。" />
+              <EmptyState icon={Inbox} title={range === 'dismissed' ? '没有已忽略提醒' : '没有待提醒'} description={range === 'dismissed' ? '忽略后的提醒会出现在这里，可恢复为待处理。' : '提醒队列是空的。'} />
             </Card>
           ) : (
             <div className="space-y-3">
@@ -109,13 +114,15 @@ function ReminderCard({
   actions: ReturnType<typeof useReminderActions>
 }) {
   const risk = normalizeRiskLevel(reminder.riskLevel)
-  const overdue = new Date(reminder.scheduledAt).getTime() < Date.now()
+  const overdue = reminder.isMissed || new Date(reminder.scheduledAt).getTime() < Date.now()
+  const dismissed = reminder.status === 'Dismissed'
   return (
     <Card className="p-4">
       <div className="flex flex-wrap items-center gap-2">
         <span className="min-w-0 flex-1 truncate text-sm font-semibold text-text-1">{reminder.title}</span>
         <StatusBadge tone={riskTone(risk)}>{RISK_LABEL[risk]}</StatusBadge>
         <StatusBadge tone={reminder.status === 'Open' ? 'info' : 'neutral'} dot={false}>{reminder.status}</StatusBadge>
+        {reminder.isMissed && <StatusBadge tone="warn" dot={false}>已错过</StatusBadge>}
       </div>
       {reminder.body && <p className="mt-1 text-[13px] text-text-2">{reminder.body}</p>}
 
@@ -131,25 +138,38 @@ function ReminderCard({
         <span className={cn('tnum text-xs', overdue ? 'text-crit' : 'text-text-3')}>
           <Clock className="mr-1 inline size-3" aria-hidden />
           {formatTime(reminder.scheduledAt)}
-          {overdue && ' · 已逾期'}
+          {reminder.isMissed ? ' · 已错过' : overdue && ' · 已逾期'}
         </span>
         <div className="ml-auto flex gap-2">
-          <Button
-            variant="secondary"
-            size="sm"
-            loading={actions.snooze.isPending}
-            onClick={() => void actions.snooze.mutateAsync({ id: reminder.id })}
-          >
-            稍后提醒
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            loading={actions.dismiss.isPending}
-            onClick={() => void actions.dismiss.mutateAsync(reminder.id)}
-          >
-            忽略
-          </Button>
+          {dismissed ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={actions.restore.isPending}
+              onClick={() => void actions.restore.mutateAsync(reminder.id)}
+            >
+              恢复
+            </Button>
+          ) : (
+            <>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={actions.snooze.isPending}
+                onClick={() => void actions.snooze.mutateAsync({ id: reminder.id })}
+              >
+                稍后提醒
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                loading={actions.dismiss.isPending}
+                onClick={() => void actions.dismiss.mutateAsync(reminder.id)}
+              >
+                忽略
+              </Button>
+            </>
+          )}
         </div>
       </div>
     </Card>

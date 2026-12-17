@@ -8,7 +8,7 @@ namespace Pim.Infrastructure.Auth;
 ///
 /// <para>
 /// 用途：把「读后写」的临界区串行化。目前两处使用：
-/// 每用户的会话操作（<see cref="UserSessionLock"/>）与全新部署的首注册引导
+/// 每用户的会话操作（<see cref="UserSessionLock"/>）与全新空库的首次管理员初始化/令牌轮换
 /// （<see cref="BootstrapRegistrationKey"/>）。
 /// </para>
 /// <para>
@@ -21,12 +21,12 @@ namespace Pim.Infrastructure.Auth;
 public static class AdvisoryLock
 {
     /// <summary>
-    /// 「物理空库首注册」用的固定键。
+    /// 「物理空库首次管理员初始化」用的固定键。
     ///
     /// <para>
-    /// 只有当 <c>users</c> 表为空（全新部署引导）时，注册才会取这把全局锁：
-    /// 两个并发匿名首注册会同时看到空库，不串行化的话第二个仍会建号（核心验收口径
-    /// 「库非空时未登录第三方无法通过公开端点创建账号」就被绕过了）。
+    /// 只有当 <c>users</c> 表为空（全新部署引导）时，初始化与启动 token 轮换才会取这把全局锁：
+    /// 两个并发初始化会同时看到空库，不串行化的话第二个仍会建号；
+    /// 共享同库的多个进程启动时也需要串行轮换，保证最后写入的 token 才是有效值。
     /// </para>
     /// <para>
     /// 与用户键（<see cref="UserSessionLock.KeyFor"/>）碰撞的概率约 2⁻⁶⁴，且即便碰撞

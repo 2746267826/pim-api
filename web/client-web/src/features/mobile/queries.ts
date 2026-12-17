@@ -22,6 +22,8 @@ export function useMobileOverview(params: Record<string, unknown>) {
     queryKey: mobileKeys.overview(params),
     queryFn: () => mobileApi.analyticsOverview(params),
     refetchInterval: () => deferredIntervalMs(),
+    // 仅供同范围刷新保留已成功内容；跨筛选借用由页面按 isPlaceholderData 隔离，不得挂在新范围下
+    placeholderData: (prev) => prev,
   })
 }
 
@@ -30,6 +32,7 @@ export function useMobileHeatmap(params: Record<string, unknown>) {
     queryKey: mobileKeys.heatmap(params),
     queryFn: () => mobileApi.heatmap(params),
     refetchInterval: () => deferredIntervalMs(),
+    placeholderData: (prev) => prev,
   })
 }
 
@@ -39,6 +42,7 @@ export function useMobileCharts(params: Record<string, unknown>) {
     queryKey: mobileKeys.charts(params),
     queryFn: () => mobileApi.charts(params),
     refetchInterval: () => deferredIntervalMs(),
+    placeholderData: (prev) => prev,
   })
 }
 

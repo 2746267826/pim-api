@@ -3,12 +3,37 @@
 Run from the repo root:  python3 -m pytest scripts/mcp/test_pim_mcp_server.py -q
 """
 
+import asyncio
+import json
+import logging
 import os
+import re
 import sys
+from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import pim_mcp_server as s
+from parameter_naming_cases import PARAMETER_CASES
+
+
+def test_pim_api_url_allows_local_http():
+    assert s._validate_pim_api_url("http://127.0.0.1:5858/") == "http://127.0.0.1:5858"
+    assert s._validate_pim_api_url("http://localhost:5858") == "http://localhost:5858"
+    assert s._validate_pim_api_url("http://[::1]:5858") == "http://[::1]:5858"
+
+
+def test_pim_api_url_allows_remote_https():
+    assert s._validate_pim_api_url("https://pim.example.com/api/v1") == "https://pim.example.com/api/v1"
+
+
+def test_pim_api_url_rejects_remote_http_and_credentials():
+    with pytest.raises(RuntimeError, match="HTTPS"):
+        s._validate_pim_api_url("http://203.0.113.8:5858")
+    with pytest.raises(RuntimeError, match="账号或密码"):
+        s._validate_pim_api_url("https://user:password@pim.example.com")
 
 
 def test_strip_bearer():
@@ -40,6 +65,78 @@ def test_tool_inventory_counts():
     assert len(write) == 49
 
 
+def test_public_parameters_are_camel_case():
+    for tool in asyncio.run(s.mcp.list_tools()):
+        schema = tool.model_dump(by_alias=True)["inputSchema"]
+        for parameter in schema.get("properties", {}):
+            assert re.fullmatch(r"[a-z][a-zA-Z0-9]*", parameter), (tool.name, parameter)
+
+
+def test_renamed_parameters_match_confirmed_contract():
+    contract_file = (
+        Path(__file__).resolve().parents[2]
+        / "src/modules/Pim.Module.Mcp/Contract/mcp-tools.json"
+    )
+    confirmed = {
+        tool["name"]: tool["inputSchema"] for tool in json.loads(contract_file.read_text(encoding="utf-8"))
+    }
+    published = {
+        tool.name: tool.model_dump(by_alias=True)["inputSchema"]
+        for tool in asyncio.run(s.mcp.list_tools())
+    }
+    for tool, legacy, canonical, required in PARAMETER_CASES:
+        for schemas in (confirmed, published):
+            schema = schemas[tool]
+            assert legacy not in schema["properties"], tool
+            assert canonical in schema["properties"], tool
+            required_names = schema.get("required", [])
+            assert legacy not in required_names, tool
+            assert (canonical in required_names) is required, tool
+    assert set(published["get_habit_occurrences"]["required"]) == {"habitId", "start", "end"}
+
+
+@pytest.mark.parametrize("case", PARAMETER_CASES, ids=lambda case: case.tool)
+def test_removed_parameter_is_rejected_before_tool_dispatch(case, monkeypatch, caplog):
+    async def unexpected_call(*args, **kwargs):
+        pytest.fail("legacy parameter reached REST dispatch")
+
+    monkeypatch.setattr(s, "_call_api", unexpected_call)
+    monkeypatch.setattr(s, "_resolve_http_identity", unexpected_call)
+    result = asyncio.run(s.mcp.call_tool(case.tool, {case.legacy: "synthetic-value"}))
+    wire = result.model_dump(by_alias=True)
+    assert wire["isError"] is True
+    payload = wire["structuredContent"]
+    assert payload["code"] == 400
+    assert payload["parameter"] == case.legacy
+    assert payload["replacement"] == case.canonical
+    assert re.fullmatch(r"[0-9a-f]{32}", payload["requestId"])
+    assert json.loads(wire["content"][0]["text"]) == payload
+    assert payload["requestId"] in caplog.text
+    assert "synthetic-value" not in caplog.text
+
+
+def test_removed_parameter_cannot_be_combined_with_canonical_argument():
+    result = asyncio.run(s.mcp.call_tool(
+        "get_ai_requests", {"from_time": None, "fromTime": "2026-11-22T08:00:00Z"}
+    ))
+    wire = result.model_dump(by_alias=True)
+    assert wire["isError"] is True
+    assert wire["structuredContent"]["parameter"] == "from_time"
+
+
+def test_http_app_filters_sdk_logs_that_include_session_headers(caplog):
+    s._build_http_app()
+    manager = logging.getLogger("mcp.server.streamable_http_manager")
+    transport = logging.getLogger("mcp.server.streamable_http")
+    with caplog.at_level(logging.INFO):
+        manager.info("Created new transport with session ID: synthetic-session")
+        manager.warning("Rejecting request for session %s: credential does not match", "synthetic-session")
+        transport.info("Terminating session: synthetic-session")
+        manager.warning("Refusing to open a new session: %d sessions are already open", 1)
+    assert "synthetic-session" not in caplog.text
+    assert "Refusing to open a new session" in caplog.text
+
+
 def test_write_flag_matches_catalog():
     write_names = s._WRITE_TOOL_NAMES
     for t in s._list_tools_meta():
@@ -66,6 +163,17 @@ def test_http_mode_flag_default_stdio():
     assert s._http_mode() is False
 
 
+def test_http_bind_defaults_to_loopback_cleartext_only():
+    assert s._validate_http_bind("127.0.0.1") == "127.0.0.1"
+    assert s._validate_http_bind("::1") == "::1"
+    assert s._validate_http_bind("localhost") == "localhost"
+    with pytest.raises(RuntimeError, match="PIM_MCP_ALLOW_CLEARTEXT"):
+        s._validate_http_bind("0.0.0.0")
+    with pytest.raises(RuntimeError, match="PIM_MCP_ALLOW_CLEARTEXT"):
+        s._validate_http_bind("203.0.113.8")
+    assert s._validate_http_bind("0.0.0.0", allow_cleartext=True) == "0.0.0.0"
+
+
 def test_summarize_params_truncates():
     summary = s._summarize_params({"title": "x" * 1000})
     assert summary is not None
@@ -73,9 +181,7 @@ def test_summarize_params_truncates():
 
 
 def test_required_field_validation_returns_400():
-    import asyncio
-
-    result = asyncio.get_event_loop().run_until_complete(
+    result = asyncio.run(
         s.create_event(calendarId="", title="", dtStart="", dtEnd="")
     )
     assert isinstance(result, dict)

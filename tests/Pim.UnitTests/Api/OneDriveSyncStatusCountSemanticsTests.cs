@@ -47,9 +47,7 @@ public class OneDriveSyncStatusCountSemanticsTests
         {
             b.UseSetting("DisableHangfire", "true").UseSetting("Database:Migrations:FailFast", "false");
             b.UseSetting("GitHub:Repo", "invalid/invalid-test-repo-xyz");
-            // WO-AUTH-REGISTER-20261014：公开注册默认关闭；本文件靠注册造号，
-            // 按决策记录 §2 在测试工厂里显式开启开关（不是删用例/跳用例换绿灯）。
-            b.UseSetting("Auth:AllowPublicRegistration", "true");
+            // Q01 / e377：公开注册已移除；本文件用隔离夹具落用户后走真实登录。
             b.ConfigureServices(services =>
             {
                 var descriptor = services.SingleOrDefault(
@@ -59,19 +57,9 @@ public class OneDriveSyncStatusCountSemanticsTests
             });
         });
 
-    private static async Task<string> RegisterAndGetTokenAsync(HttpClient client, string username)
-    {
-        var response = await client.PostAsJsonAsync("/api/v1/auth/register", new
-        {
-            username,
-            email = $"{username}@example.com",
-            password = "password123",
-            displayName = username,
-        });
-        response.EnsureSuccessStatusCode();
-        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        return document.RootElement.GetProperty("data").GetProperty("accessToken").GetString()!;
-    }
+    private static async Task<string> CreateUserAndGetTokenAsync(
+        WebApplicationFactory<Program> factory, string username)
+        => (await AuthRegistrationTestHost.SeedAndLoginAsync(factory, username)).AccessToken;
 
     /// <summary>从数据库反查刚注册用户的 Id（注册响应不保证带 userId）。</summary>
     private static async Task<Guid> ResolveUserIdAsync(IServiceProvider services, string username)
@@ -132,7 +120,7 @@ public class OneDriveSyncStatusCountSemanticsTests
     {
         using var factory = CreateFactory($"sync-status-353-{Guid.NewGuid()}");
         var username = $"sync353_{Guid.NewGuid():N}"[..20];
-        var token = await RegisterAndGetTokenAsync(factory.CreateClient(), username);
+        var token = await CreateUserAndGetTokenAsync(factory, username);
         var userId = await ResolveUserIdAsync(factory.Services, username);
         var client = factory.CreateClient();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -172,7 +160,7 @@ public class OneDriveSyncStatusCountSemanticsTests
     {
         using var factory = CreateFactory($"sync-status-353b-{Guid.NewGuid()}");
         var username = $"sync353b_{Guid.NewGuid():N}"[..20];
-        var token = await RegisterAndGetTokenAsync(factory.CreateClient(), username);
+        var token = await CreateUserAndGetTokenAsync(factory, username);
         var userId = await ResolveUserIdAsync(factory.Services, username);
         var client = factory.CreateClient();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -197,7 +185,7 @@ public class OneDriveSyncStatusCountSemanticsTests
     {
         using var factory = CreateFactory($"sync-status-353c-{Guid.NewGuid()}");
         var username = $"sync353c_{Guid.NewGuid():N}"[..20];
-        var token = await RegisterAndGetTokenAsync(factory.CreateClient(), username);
+        var token = await CreateUserAndGetTokenAsync(factory, username);
         var userId = await ResolveUserIdAsync(factory.Services, username);
         var client = factory.CreateClient();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -230,7 +218,7 @@ public class OneDriveSyncStatusCountSemanticsTests
     {
         using var factory = CreateFactory($"sync-status-353d-{Guid.NewGuid()}");
         var username = $"sync353d_{Guid.NewGuid():N}"[..20];
-        var token = await RegisterAndGetTokenAsync(factory.CreateClient(), username);
+        var token = await CreateUserAndGetTokenAsync(factory, username);
         var userId = await ResolveUserIdAsync(factory.Services, username);
         var client = factory.CreateClient();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);

@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Pim.Api.Infrastructure;
 using Pim.Core.Common;
 using Pim.Core.Exceptions;
+using Pim.Core.Notes;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Module.Files.Providers;
@@ -35,6 +36,19 @@ public class ExceptionMiddleware
         try
         {
             await _next(context);
+        }
+        catch (NativeNoteMcpOperationException ex)
+        {
+            var statusCode = ResolveDomainStatusCode(ex.ErrorCode);
+            context.Response.StatusCode = statusCode;
+            context.Response.ContentType = "application/json";
+            var message = await SanitizeDomainMessageAsync(context, ex.Message, statusCode);
+            var response = new ApiResponse<NativeNoteMcpOperationFailureDto>(
+                ex.ErrorCode,
+                message,
+                new NativeNoteMcpOperationFailureDto(ex.Receipt with { Message = message }),
+                DateTimeOffset.UtcNow);
+            await context.Response.WriteAsync(JsonSerializer.Serialize(response, JsonOptions));
         }
         catch (DomainException ex)
         {
@@ -250,10 +264,10 @@ public class ExceptionMiddleware
         40401 or 4004 or 4006 or 5104 or 5300 or 5304 or 5305 => StatusCodes.Status404NotFound,
         40101 => StatusCodes.Status401Unauthorized,
         40301 or 40302 or 40303 => StatusCodes.Status403Forbidden,
-        40901 or 40902 or 40903 or 40904 or 6204 or 6205 => StatusCodes.Status409Conflict,
+        4001 or 40901 or 40902 or 40903 or 40904 or 6204 or 6205 => StatusCodes.Status409Conflict,
         41301 => StatusCodes.Status413PayloadTooLarge,
         42901 => StatusCodes.Status429TooManyRequests,
-        50301 or 50302 => StatusCodes.Status503ServiceUnavailable,
+        50301 or 50302 or 50303 => StatusCodes.Status503ServiceUnavailable,
         _ => StatusCodes.Status400BadRequest
     };
 

@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
@@ -23,6 +25,14 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     {
         StorageRoot = _root, MaxVersionBytes = 32 * 1024 * 1024, MaxUserReservedBytes = 64 * 1024 * 1024
     };
+
+    [Fact]
+    public async Task NoteWithoutLifecycleLedgerEntry_RemainsActiveForLegacyProcessing()
+    {
+        var status = await Store().GetMcpNoteStatusAsync(_user, Guid.NewGuid());
+
+        Assert.Equal("Active", status);
+    }
 
     [Fact]
     public async Task Batch_jsonl_uses_and_validates_the_profile_output_token_limit()
@@ -177,6 +187,519 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task ListAggregatesEveryRecordingChunkAndOrdersByMaterialTime()
+    {
+        var older = Fixture.Create(new[] { 16_000, 8_000 }, noteCreatedAtMillis: 100, inputCreatedAtMillis: 300);
+        var newer = Fixture.Create(new[] { 8_000 }, noteCreatedAtMillis: 200, inputCreatedAtMillis: 400);
+        var store = Store();
+        foreach (var fixture in new[] { older, newer })
+        {
+            await store.BeginAsync(_user, fixture.Request);
+            await UploadAll(store, fixture);
+            await store.CompleteAsync(_user, fixture.Request.VersionId);
+        }
+
+        var page = await store.ListForProcessingAsync(_user, 0, 20);
+
+        Assert.Equal(new[] { newer.Request.NoteId, older.Request.NoteId },
+            page.Items.Select(item => item.NoteId));
+        var olderItem = page.Items.Single(item => item.NoteId == older.Request.NoteId);
+        Assert.Equal(2, olderItem.Audio.RecordingCount);
+        Assert.Equal(24_000, olderItem.Audio.TotalSamples);
+        Assert.Equal(1_500, olderItem.Audio.TotalDurationMilliseconds);
+        Assert.Null(olderItem.LastModifiedAt);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(100), olderItem.CreatedAt);
+    }
+
+    [Fact]
+    public void MetadataClampsMaterialTimeThatPrecedesNoteCreation()
+    {
+        var input = """
+            {
+              "schemaVersion": 1,
+              "id": "11111111-1111-4111-8111-111111111111",
+              "createdAtMillis": 1000,
+              "note": {
+                "schemaVersion": 1,
+                "id": "22222222-2222-4222-8222-222222222222",
+                "revision": 1,
+                "title": "聚合录音",
+                "createdAtMillis": 3000,
+                "blocks": []
+              },
+              "recordings": [
+                { "chunks": [{ "samples": 16000 }, { "samples": 8000 }] },
+                { "chunks": [{ "samples": 8000 }] }
+              ]
+            }
+            """;
+
+        var metadata = NoteMaterialUploadStore.ReadMetadata(input);
+
+        Assert.Equal(2, metadata.Audio.RecordingCount);
+        Assert.Equal(32_000, metadata.Audio.TotalSamples);
+        Assert.Equal(2_000, metadata.Audio.TotalDurationMilliseconds);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(3000), metadata.CreatedAt);
+        Assert.Null(metadata.ContentSavedAtMillis);
+    }
+
+    [Fact]
+    public async Task SameBodyUploadOnlyVersionKeepsTheBodySaveClock()
+    {
+        // A02 L19–20、L106–108：同内容重包换版本 ID 与更晚包根，不得推进最后编辑。
+        // 正文保存时钟（5000）与 v2 包根（6000）刻意分开，避免包根冒充保存时间。
+        const long createdAtMillis = 1_000;
+        const long bodySaveMillis = 5_000;
+        const long bodyRootMillis = 6_000;
+        const long repackageRootMillis = 9_000;
+        var noteId = Guid.NewGuid();
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var created = BuildVersion(noteId, Guid.NewGuid(), null, createdAtMillis, createdAtMillis, 1,
+            "## 研究方法\n\n初稿。", createdAtMillis, markdownBlockId: blockId);
+        await UploadVersion(store, created);
+        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodyRootMillis,
+            createdAtMillis, 2, "## 研究方法\n\n正文在 T2 被真实修改。", bodySaveMillis,
+            markdownBlockId: blockId);
+        var afterEdit = await UploadVersion(store, edited);
+        var repackaged = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId, repackageRootMillis,
+            createdAtMillis, 2, "## 研究方法\n\n正文在 T2 被真实修改。", bodySaveMillis,
+            markdownBlockId: blockId);
+        var afterRepackage = await UploadVersion(store, repackaged);
+
+        Assert.Equal(createdAtMillis, afterEdit.CreatedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(bodySaveMillis, afterEdit.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(bodySaveMillis, afterRepackage.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(createdAtMillis, afterRepackage.CreatedAt.ToUnixTimeMilliseconds());
+    }
+
+    [Fact]
+    public async Task RepackageCarryingTheSameBodySaveClockKeepsTheLastEdit()
+    {
+        // 同内容重包另带一个过期的候选值（4000），读回必须继承可信的 5000，而不是盲信当前候选。
+        const long createdAtMillis = 1_000;
+        const long bodySaveMillis = 5_000;
+        const long bodyRootMillis = 6_000;
+        const long staleCandidate = 4_000;
+        const long repackageRootMillis = 9_000;
+        var noteId = Guid.NewGuid();
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var created = BuildVersion(noteId, Guid.NewGuid(), null, createdAtMillis, createdAtMillis, 1,
+            "## 研究方法\n\n初稿。", createdAtMillis, markdownBlockId: blockId);
+        await UploadVersion(store, created);
+        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodyRootMillis,
+            createdAtMillis, 2, "## 研究方法\n\n正文保存于 T2。", bodySaveMillis, markdownBlockId: blockId);
+        var afterEdit = await UploadVersion(store, edited);
+        var repackaged = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId, repackageRootMillis,
+            createdAtMillis, 2, "## 研究方法\n\n正文保存于 T2。", staleCandidate, markdownBlockId: blockId);
+        var afterRepackage = await UploadVersion(store, repackaged);
+
+        Assert.Equal(bodySaveMillis, afterEdit.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(bodySaveMillis, afterRepackage.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(createdAtMillis, afterRepackage.CreatedAt.ToUnixTimeMilliseconds());
+    }
+
+    [Fact]
+    public async Task RepackageWithoutAClockKeepsTheLastTrustedBodySave()
+    {
+        // 旧写入端重新组包时省略编辑时钟，块与材料身份不变：继承前版的 5000，不取包根。
+        const long createdAtMillis = 1_000;
+        const long bodySaveMillis = 5_000;
+        const long bodyRootMillis = 6_000;
+        const long repackageRootMillis = 9_000;
+        var noteId = Guid.NewGuid();
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var created = BuildVersion(noteId, Guid.NewGuid(), null, createdAtMillis, createdAtMillis, 1,
+            "## 研究方法\n\n初稿。", createdAtMillis, markdownBlockId: blockId);
+        await UploadVersion(store, created);
+        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodyRootMillis,
+            createdAtMillis, 2, "## 研究方法\n\n正文保存于 T2。", bodySaveMillis, markdownBlockId: blockId);
+        await UploadVersion(store, edited);
+        var repackaged = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId, repackageRootMillis,
+            createdAtMillis, 2, "## 研究方法\n\n正文保存于 T2。", null, stripClock: true,
+            markdownBlockId: blockId);
+        var afterRepackage = await UploadVersion(store, repackaged);
+
+        Assert.Equal(bodySaveMillis, afterRepackage.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(createdAtMillis, afterRepackage.CreatedAt.ToUnixTimeMilliseconds());
+    }
+
+    [Fact]
+    public async Task OldClientRealEditWithoutATrustedClockReadsBackUnknown()
+    {
+        // 旧端真的改了正文却仍带上一版候选：候选不属于这次保存，且内容已变，编辑时间应为未知。
+        const long createdAtMillis = 1_000;
+        const long bodySaveMillis = 5_000;
+        const long bodyRootMillis = 6_000;
+        const long staleCandidate = 3_000;
+        const long editRootMillis = 9_000;
+        var noteId = Guid.NewGuid();
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var created = BuildVersion(noteId, Guid.NewGuid(), null, createdAtMillis, createdAtMillis, 1,
+            "## 研究方法\n\n初稿。", createdAtMillis, markdownBlockId: blockId);
+        await UploadVersion(store, created);
+        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodyRootMillis,
+            createdAtMillis, 2, "## 研究方法\n\n正文保存于 T2。", bodySaveMillis, markdownBlockId: blockId);
+        await UploadVersion(store, edited);
+        var changedAgain = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId, editRootMillis,
+            createdAtMillis, 3, "## 研究方法\n\n旧端在别处又改了正文。", staleCandidate,
+            markdownBlockId: blockId);
+        var row = await UploadVersion(store, changedAgain);
+
+        Assert.Null(row.LastModifiedAt);
+        Assert.Equal(createdAtMillis, row.CreatedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(editRootMillis, changedAgain.RootMillis);
+    }
+
+    [Fact]
+    public async Task FirstUploadWithATrustedClockKeepsItAndWithoutOneIsUnknown()
+    {
+        // 服务端第一次受理该篇时，可能已经离线编辑多次：
+        // 带可信内容保存时钟的首传取该值；旧形状缺值则未知，创建时间只参与排序。
+        const long createdMillis = 1_000;
+        const long offlineEditMillis = 4_000;
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var knownNote = Guid.NewGuid();
+        var known = BuildVersion(knownNote, Guid.NewGuid(), null, createdMillis + 500, createdMillis, 2,
+            "## 研究方法\n\n离线编辑两次后的正文。", offlineEditMillis, markdownBlockId: blockId);
+        var knownRow = await UploadVersion(store, known);
+        var legacyNote = Guid.NewGuid();
+        var legacy = BuildVersion(legacyNote, Guid.NewGuid(), null, createdMillis + 900, createdMillis, 2,
+            "## 研究方法\n\n只有创建时间的旧稿。", null, stripClock: true, markdownBlockId: Guid.NewGuid().ToString("D"));
+        var legacyRow = await UploadVersion(store, legacy);
+
+        Assert.Equal(offlineEditMillis, knownRow.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(createdMillis, knownRow.CreatedAt.ToUnixTimeMilliseconds());
+        Assert.Null(legacyRow.LastModifiedAt);
+        Assert.Equal(createdMillis, legacyRow.CreatedAt.ToUnixTimeMilliseconds());
+    }
+
+    [Fact]
+    public async Task FirstCreateFromThisServerUsesItsCreationAsTheContentSaveClock()
+    {
+        // 明确由本服务新建（revision 0、无候选）的笔记，创建时刻就是内容保存时刻。
+        const long createdMillis = 1_000;
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var created = BuildVersion(Guid.NewGuid(), Guid.NewGuid(), null, createdMillis + 250,
+            createdMillis, 0, "## 研究方法\n\n新建内容。", null, stripClock: true,
+            markdownBlockId: blockId);
+        var row = await UploadVersion(store, created);
+
+        Assert.Equal(createdMillis, row.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(createdMillis, row.CreatedAt.ToUnixTimeMilliseconds());
+    }
+
+    [Fact]
+    public async Task FirstPhotoCardInsertedIntoTheBodyAdvancesTheLastEditToItsSaveClock()
+    {
+        // 正文插入照片卡片属内容保存：正文块与文本保持不变，新增照片块与文件，最后编辑取 8000。
+        const long createdMillis = 1_000;
+        const long bodySaveMillis = 5_000;
+        const long bodyRootMillis = 6_000;
+        const long photoSaveMillis = 8_000;
+        const long photoRootMillis = 9_000;
+        var noteId = Guid.NewGuid();
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var created = BuildVersion(noteId, Guid.NewGuid(), null, createdMillis, createdMillis, 0,
+            "## 研究方法\n\n初稿。", createdMillis, stripClock: true, markdownBlockId: blockId);
+        await UploadVersion(store, created);
+        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodyRootMillis,
+            createdMillis, 1, "## 研究方法\n\n正文保存于 T2。", bodySaveMillis, markdownBlockId: blockId);
+        await UploadVersion(store, edited);
+        var photoBlock = Guid.NewGuid();
+        var photoAsset = Guid.NewGuid();
+        var withPhoto = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId, photoRootMillis,
+            createdMillis, 2, "## 研究方法\n\n正文保存于 T2。", photoSaveMillis,
+            photo: (photoBlock, photoAsset, PhotoBytes()), markdownBlockId: blockId);
+        var afterPhoto = await UploadVersion(store, withPhoto);
+
+        Assert.Equal(photoSaveMillis, afterPhoto.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(createdMillis, afterPhoto.CreatedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(edited.Content.Count + 1, withPhoto.Content.Count);
+        Assert.Equal(0, afterPhoto.Audio.RecordingCount);
+    }
+
+    [Theory]
+    [InlineData("\n\n", 2, 8_000L, 8_000L)]
+    [InlineData("\r\n\r\n", 2, 8_000L, 8_000L)]
+    [InlineData("\n\n新正文", 2, 8_000L, null)]
+    [InlineData("\n\n", 3, 8_000L, null)]
+    [InlineData("\n\n", 3, 9_000L, 9_000L)]
+    public async Task RepackagingAnExistingPhotoOnlyIgnoresBlankLinesAtTheSameSaveBoundary(
+        string suffix, int cardRevision, long cardSaveMillis, long? expectedClock)
+    {
+        const long createdMillis = 1_000;
+        const long bodySaveMillis = 5_000;
+        const long photoSaveMillis = 8_000;
+        const string body = "梯度下降 学习率";
+        var noteId = Guid.NewGuid();
+        var assetId = Guid.NewGuid();
+        var image = PhotoBytes();
+        var store = Store();
+        var original = BuildVersion(noteId, Guid.NewGuid(), null, bodySaveMillis, createdMillis,
+            1, body, bodySaveMillis);
+        await UploadVersion(store, original);
+        var material = BuildVersion(noteId, Guid.NewGuid(), original.Request.VersionId,
+            photoSaveMillis, createdMillis, 2, body, photoSaveMillis,
+            photo: (Guid.NewGuid(), assetId, image));
+        var materialRow = await UploadVersion(store, material);
+        Assert.Equal(photoSaveMillis, materialRow.LastModifiedAt?.ToUnixTimeMilliseconds());
+
+        var card = BuildVersion(noteId, Guid.NewGuid(), material.Request.VersionId,
+            cardSaveMillis, createdMillis, cardRevision, body + suffix, cardSaveMillis,
+            photo: (Guid.NewGuid(), assetId, image));
+        var reopened = Store();
+        var cardRow = await UploadVersion(reopened, card);
+        Assert.Equal(card.Request.VersionId, cardRow.VersionId);
+        Assert.Equal(expectedClock, cardRow.LastModifiedAt?.ToUnixTimeMilliseconds());
+        Assert.Equal(card.Request.InputJson, (await reopened.GetCurrentAsync(_user, noteId)).InputJson);
+        var searchSource = Assert.Single(await reopened.ListSearchSourcesAsync(_user));
+        Assert.Equal(card.Request.VersionId, searchSource.VersionId);
+        Assert.Equal(expectedClock, searchSource.ContentSavedAtMillis);
+    }
+
+    [Fact]
+    public async Task FirstRecordingSavedToTheNoteAdvancesTheLastEditToItsSaveClockThenLaterRetriesKeepIt()
+    {
+        // 首次把一段新录音保存到本篇材料列表（正文与正文块身份不变），推进到 8000；
+        // 同一冻结版本随后再补传一次，保持 8000。
+        const long createdMillis = 1_000;
+        const long bodySaveMillis = 5_000;
+        const long bodyRootMillis = 6_000;
+        const long recordingSaveMillis = 8_000;
+        const long recordingRootMillis = 9_000;
+        var noteId = Guid.NewGuid();
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var created = BuildVersion(noteId, Guid.NewGuid(), null, createdMillis, createdMillis, 0,
+            "## 研究方法\n\n初稿。", createdMillis, stripClock: true, markdownBlockId: blockId);
+        await UploadVersion(store, created);
+        var edited = BuildVersion(noteId, Guid.NewGuid(), created.Request.VersionId, bodyRootMillis,
+            createdMillis, 1, "## 研究方法\n\n正文保存于 T2。", bodySaveMillis, markdownBlockId: blockId);
+        await UploadVersion(store, edited);
+        var withRecording = BuildVersion(noteId, Guid.NewGuid(), edited.Request.VersionId,
+            recordingRootMillis, createdMillis, 2, "## 研究方法\n\n正文保存于 T2。",
+            recordingSaveMillis, recording: (Guid.NewGuid(), 16_000), markdownBlockId: blockId);
+        var afterRecording = await UploadVersion(store, withRecording);
+
+        Assert.Equal(recordingSaveMillis, afterRecording.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(createdMillis, afterRecording.CreatedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(1, afterRecording.Audio.RecordingCount);
+        Assert.Equal(16_000, afterRecording.Audio.TotalSamples);
+
+        // 同一冻结版本再行 Begin → 分片 → Complete（补传），时钟与版本身份都不变。
+        await store.BeginAsync(_user, withRecording.Request);
+        await UploadAll(store, withRecording);
+        var repeated = await store.CompleteAsync(_user, withRecording.Request.VersionId);
+        var rows = await ListRows(store);
+        var row = Assert.Single(rows.Items);
+        Assert.Equal(withRecording.Request.VersionId, repeated.VersionId);
+        Assert.True(repeated.IsCurrent);
+        Assert.Equal(recordingSaveMillis, row.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(1, row.Audio.RecordingCount);
+    }
+
+    [Fact]
+    public async Task RedownloadingTheSameFrozenVersionKeepsTheContentSaveClock()
+    {
+        // 已发布版本的重复完成：同一版本、同一输入摘要，读回仍取 8000。
+        const long createdMillis = 1_000;
+        const long recordingSaveMillis = 8_000;
+        const long recordingRootMillis = 9_000;
+        var noteId = Guid.NewGuid();
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var withRecording = BuildVersion(noteId, Guid.NewGuid(), null, recordingRootMillis, createdMillis, 0,
+            "## 研究方法\n\n初稿。", recordingSaveMillis, recording: (Guid.NewGuid(), 16_000),
+            markdownBlockId: blockId);
+        var published = await UploadVersion(store, withRecording);
+        var frozenInput = withRecording.Request.InputJson;
+        var frozenVersion = withRecording.Request.VersionId;
+
+        await store.BeginAsync(_user, withRecording.Request);
+        await UploadAll(store, withRecording);
+        var repeated = await store.CompleteAsync(_user, withRecording.Request.VersionId);
+        var rows = await ListRows(store);
+
+        Assert.Equal(frozenVersion, repeated.VersionId);
+        Assert.Equal(frozenInput, (await store.GetAsync(_user, frozenVersion)).InputJson);
+        Assert.True(repeated.IsCurrent);
+        Assert.Equal(recordingSaveMillis, published.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(1, rows.Total);
+        var row = Assert.Single(rows.Items);
+        Assert.Equal(recordingSaveMillis, row.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(createdMillis, row.CreatedAt.ToUnixTimeMilliseconds());
+    }
+
+    [Fact]
+    public async Task DelayedFirstUploadOfAFrozenDraftKeepsItsContentSaveClock()
+    {
+        // 冻结稿先在 T1 组装，稍后在 T2 才第一次上传与受理；编辑时间仍是内容保存的 T1，
+        // 受理时刻只记录在版本身份上。
+        const long createdMillis = 1_000;
+        const long contentSaveMillis = 4_000;
+        const long rootMillis = 7_000;
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var draft = BuildVersion(Guid.NewGuid(), Guid.NewGuid(), null, rootMillis, createdMillis, 2,
+            "## 研究方法\n\n离线保存于 T1 的正文。", contentSaveMillis, markdownBlockId: blockId);
+        var row = await UploadVersion(store, draft);
+        var upload = (await store.GetAsync(_user, draft.Request.VersionId)).Upload;
+
+        Assert.Equal(contentSaveMillis, row.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(rootMillis, draft.RootMillis);
+        Assert.NotEqual(rootMillis, upload.CreatedAt.ToUnixTimeMilliseconds());
+    }
+
+    [Fact]
+    public async Task ResumingAPartialUploadKeepsTheContentSaveClock()
+    {
+        // 首次只传部分分片，重开存储后从同一任务续传剩余分片，编辑时间保持内容保存的 T1。
+        const long createdMillis = 1_000;
+        const long contentSaveMillis = 4_000;
+        const long rootMillis = 9_000;
+        var blockId = Guid.NewGuid().ToString("D");
+        var draft = BuildVersion(Guid.NewGuid(), Guid.NewGuid(), null, rootMillis, createdMillis, 1,
+            "## 研究方法\n\n分段续传的正文。", contentSaveMillis, markdownBlockId: blockId);
+        var store = Store();
+        await store.BeginAsync(_user, draft.Request);
+        await UploadPart(store, draft, 0, 0);
+        var reopened = Store();
+        var resumed = await reopened.BeginAsync(_user, draft.Request);
+        Assert.Equal(new[] { 0 }, resumed.Files[0].UploadedParts);
+        for (var file = 0; file < draft.Content.Count; file++)
+            for (var part = 0; part < (draft.Content[file].Length + NoteMaterialUploadOptions.PartSizeBytes - 1) /
+                 NoteMaterialUploadOptions.PartSizeBytes; part++)
+                if (file != 0 || part != 0)
+                    await UploadPart(reopened, draft, file, part);
+        await reopened.CompleteAsync(_user, draft.Request.VersionId);
+        var rows = await ListRows(reopened);
+
+        var row = Assert.Single(rows.Items);
+        Assert.Equal(contentSaveMillis, row.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Equal(createdMillis, row.CreatedAt.ToUnixTimeMilliseconds());
+    }
+
+    [Fact]
+    public async Task LegacyLedgerCacheIsMigratedAndRecomputedUnderTheTrustedClockRules()
+    {
+        // 存量 v1 缓存把包根写成 lastModifiedAt；升级后必须失效并重算，
+        // 有可信时钟的记录得到该值，纯旧形状记录读回未知。
+        const long createdMillis = 1_000;
+        const long contentSaveMillis = 4_000;
+        var blockId = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var known = BuildVersion(Guid.NewGuid(), Guid.NewGuid(), null, 7_000, createdMillis, 1,
+            "## 研究方法\n\n有可信保存时钟。", contentSaveMillis, markdownBlockId: blockId);
+        await UploadVersion(store, known);
+        var legacy = BuildVersion(Guid.NewGuid(), Guid.NewGuid(), null, 9_000, createdMillis, 1,
+            "## 研究方法\n\n旧形状没有时钟。", null, stripClock: true,
+            markdownBlockId: Guid.NewGuid().ToString("D"));
+        await UploadVersion(store, legacy);
+
+        var ledgerPath = Path.Combine(_root, _user.ToString("D"), "ledger.json");
+        var ledger = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
+        Assert.Equal(2, ledger["schemaVersion"]!.GetValue<int>());
+        foreach (var property in ledger["versions"]!.AsObject())
+        {
+            var version = property.Value!.AsObject();
+            // v1 的旧缓存形状：包根被当成编辑时间，且没有内容时钟相关字段。
+            version["lastModifiedAt"] = "2026-12-01T00:00:00+00:00";
+            version.AsObject().Remove("contentSavedAtMillis");
+            version.AsObject().Remove("contentFingerprint");
+            version.AsObject().Remove("contentClockResolved");
+            version.AsObject().Remove("noteCreatedAtMillis");
+        }
+        ledger["schemaVersion"] = 1;
+        await File.WriteAllTextAsync(ledgerPath, ledger.ToJsonString());
+
+        var reopened = Store();
+        var rows = await ListRows(reopened);
+        var knownRow = rows.Items.Single(item => item.NoteId == known.Request.NoteId);
+        var legacyRow = rows.Items.Single(item => item.NoteId == legacy.Request.NoteId);
+        Assert.Equal(contentSaveMillis, knownRow.LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Null(legacyRow.LastModifiedAt);
+        var migrated = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!;
+        Assert.Equal(2, migrated["schemaVersion"]!.GetValue<int>());
+
+        // A second store must use the migrated cache from disk for both list and search.
+        var afterMigration = Store();
+        var search = await afterMigration.ListSearchSourcesAsync(_user);
+        Assert.Equal(2, search.Count);
+        foreach (var row in rows.Items)
+        {
+            var source = Assert.Single(search, item => item.NoteId == row.NoteId);
+            var stored = migrated["versions"]![row.VersionId.ToString("D")]!;
+            Assert.Equal(row.VersionId, source.VersionId);
+            Assert.Equal(createdMillis, row.CreatedAt.ToUnixTimeMilliseconds());
+            Assert.Equal(row.CreatedAt, NoteMaterialUploadStore.ReadMetadata(source.InputJson).CreatedAt);
+            Assert.Equal(row.LastModifiedAt?.ToUnixTimeMilliseconds(), source.ContentSavedAtMillis);
+            Assert.Equal(createdMillis, stored["noteCreatedAtMillis"]!.GetValue<long>());
+            Assert.True(stored["contentClockResolved"]!.GetValue<bool>());
+        }
+        var afterMigrationRows = await ListRows(afterMigration);
+        Assert.Equal(rows.Items.ToArray(), afterMigrationRows.Items.ToArray());
+    }
+
+    [Fact]
+    public async Task ListOrdersThreeNotesByTrustedEditTimeAndUsesCreationForUnknown()
+    {
+        // 同账户三篇：甲一 9-1 建、9-18 改；甲二 9-14 建、编辑未知；甲三 9-5 建、9-12 改、9-20 仅补传同内容。
+        // 最近编辑应为甲一、甲二、甲三（甲二以创建时间参与比较）；最近创建为甲二、甲三、甲一。
+        var first = Sep(1);
+        var second = Sep(5);
+        var third = Sep(12);
+        var fourth = Sep(14);
+        var fifth = Sep(18);
+        var sixth = Sep(20);
+        var jiaYi = Guid.NewGuid();
+        var jiaEr = Guid.NewGuid();
+        var jiaSan = Guid.NewGuid();
+        var blockYi = Guid.NewGuid().ToString("D");
+        var blocksan = Guid.NewGuid().ToString("D");
+        var store = Store();
+        var one = BuildVersion(jiaYi, Guid.NewGuid(), null, first + 60, first, 0,
+            "甲一 初稿。", first, stripClock: true, markdownBlockId: blockYi);
+        await UploadVersion(store, one);
+        var oneEdited = BuildVersion(jiaYi, Guid.NewGuid(), one.Request.VersionId, first + 600, first, 1,
+            "甲一 正文编辑。", fifth, markdownBlockId: blockYi);
+        await UploadVersion(store, oneEdited);
+        var two = BuildVersion(jiaEr, Guid.NewGuid(), null, fourth + 60, fourth, 2,
+            "甲二 只有创建版本。", null, stripClock: true, markdownBlockId: Guid.NewGuid().ToString("D"));
+        await UploadVersion(store, two);
+        var three = BuildVersion(jiaSan, Guid.NewGuid(), null, second + 60, second, 0,
+            "甲三 初稿。", second, stripClock: true, markdownBlockId: blocksan);
+        await UploadVersion(store, three);
+        var threeEdited = BuildVersion(jiaSan, Guid.NewGuid(), three.Request.VersionId, second + 600, second, 1,
+            "甲三 正文编辑。", third, markdownBlockId: blocksan);
+        await UploadVersion(store, threeEdited);
+        var threeRepackage = BuildVersion(jiaSan, Guid.NewGuid(), threeEdited.Request.VersionId, sixth,
+            second, 1, "甲三 正文编辑。", third, markdownBlockId: blocksan);
+        await UploadVersion(store, threeRepackage);
+
+        var editedPageOne = await ListRows(store, 0, 2, NativeNoteSort.RecentEdited);
+        var editedPageTwo = await ListRows(store, 2, 2, NativeNoteSort.RecentEdited);
+        var createdPageOne = await ListRows(store, 0, 2, NativeNoteSort.RecentCreated);
+        var createdPageTwo = await ListRows(store, 2, 2, NativeNoteSort.RecentCreated);
+
+        Assert.Equal(3, editedPageOne.Total);
+        Assert.Equal(new[] { jiaYi, jiaEr }, editedPageOne.Items.Select(item => item.NoteId));
+        Assert.Equal(new[] { jiaSan }, editedPageTwo.Items.Select(item => item.NoteId));
+        Assert.Equal(new[] { jiaEr, jiaSan }, createdPageOne.Items.Select(item => item.NoteId));
+        Assert.Equal(new[] { jiaYi }, createdPageTwo.Items.Select(item => item.NoteId));
+        Assert.Equal(fifth, editedPageOne.Items[0].LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+        Assert.Null(editedPageOne.Items[1].LastModifiedAt);
+        Assert.Equal(fourth, editedPageOne.Items[1].CreatedAt.ToUnixTimeMilliseconds());
+        Assert.Equal(third, editedPageTwo.Items[0].LastModifiedAt!.Value.ToUnixTimeMilliseconds());
+    }
+
+    [Fact]
     public async Task ClonePreservesAudioPhotoAndEditableInkWhileRequiringNewDocumentUpload()
     {
         var original = Fixture.Create(audioSamples: 160_000);
@@ -313,6 +836,144 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task ConfirmingCompatibleCandidateRelabelsManifestToMergedBlockAndReadsBackCurrentVersion()
+    {
+        var baseVersion = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = NextVersion(baseVersion, 1, 2, "当前正文");
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+
+        var candidate = RelabelPhotoBlockAndAppendMarkdown(
+            NextVersion(baseVersion, 2, 2, "基础正文"), "候选新增内容");
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.Equal("Conflict", conflict.Phase);
+        Assert.Equal(current.Request.VersionId, conflict.CurrentVersionId);
+        var candidateBefore = await store.GetForMcpAsync(_user, candidate.Request.VersionId);
+        var currentBefore = await store.GetForMcpAsync(_user, current.Request.VersionId);
+
+        await store.ResolveConflictAsync(_user, candidate.Request.VersionId,
+            current.Request.VersionId);
+
+        var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        var candidateAfter = await store.GetForMcpAsync(_user, candidate.Request.VersionId);
+        var currentAfter = await store.GetForMcpAsync(_user, current.Request.VersionId);
+        Assert.Equal(candidateBefore.InputJson, candidateAfter.InputJson);
+        Assert.Equal(currentBefore.InputJson, currentAfter.InputJson);
+        Assert.NotEqual(candidateBefore.InputJson, merged.InputJson);
+
+        using var input = JsonDocument.Parse(merged.InputJson);
+        var note = input.RootElement.GetProperty("note");
+        var blocks = note.GetProperty("blocks").EnumerateArray().ToArray();
+        var photo = Assert.Single(blocks.Where(block =>
+            block.GetProperty("kind").GetString() == "photo"));
+        var mergedPhotoBlockId = photo.GetProperty("id").GetString();
+        Assert.NotEqual(PhotoBlockId(baseVersion), mergedPhotoBlockId);
+
+        using var manifest = JsonDocument.Parse(merged.ManifestJson);
+        var photoEntry = Assert.Single(manifest.RootElement.GetProperty("files").EnumerateArray()
+            .Where(file => file.GetProperty("kind").GetString() == "Photo"));
+        Assert.Equal(mergedPhotoBlockId, photoEntry.GetProperty("blockId").GetString());
+        Assert.Equal(PhotoPath(baseVersion), photoEntry.GetProperty("path").GetString());
+
+        var mergedTexts = blocks
+            .Where(block => block.GetProperty("kind").GetString() == "markdown")
+            .Select(block => block.GetProperty("text").GetString())
+            .ToArray();
+        Assert.Contains("当前正文", mergedTexts);
+        Assert.Contains("候选新增内容", mergedTexts);
+        for (var index = 0; index < merged.Upload.Files.Count; index++)
+        {
+            using var output = new MemoryStream();
+            await store.ReadFileAsync(_user, merged.Upload.VersionId, index, output);
+            Assert.True(output.Length > 0, $"合并后的材料文件 {index} 为空");
+        }
+
+        var noteFile = merged.Upload.Files.Single(file => file.Path == "note.json");
+        using var noteOutput = new MemoryStream();
+        await store.ReadFileAsync(_user, merged.Upload.VersionId, noteFile.Index, noteOutput);
+        using var persisted = JsonDocument.Parse(noteOutput.ToArray());
+        Assert.Equal(mergedPhotoBlockId, persisted.RootElement.GetProperty("blocks")
+            .EnumerateArray()
+            .Single(block => block.GetProperty("kind").GetString() == "photo")
+            .GetProperty("id").GetString());
+        var persistedTexts = persisted.RootElement.GetProperty("blocks").EnumerateArray()
+            .Where(block => block.GetProperty("kind").GetString() == "markdown")
+            .Select(block => block.GetProperty("text").GetString())
+            .ToArray();
+        Assert.Contains("当前正文", persistedTexts);
+        Assert.Contains("候选新增内容", persistedTexts);
+    }
+
+    [Fact]
+    public async Task RecycledNoteRejectsConflictConfirmationWithoutChangingCandidateCurrentVersionOrFiles()
+    {
+        var baseVersion = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = NextVersion(baseVersion, 1, 2, "当前正文");
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+
+        var candidate = NextVersion(baseVersion, 2, 2, "候选正文");
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.Equal("Conflict", conflict.Phase);
+
+        var recycled = await store.RecycleAsync(_user, baseVersion.Request.NoteId, null);
+        Assert.Equal("Recycled", recycled.Status);
+        var candidateBefore = await store.GetForMcpAsync(_user, candidate.Request.VersionId);
+        var currentBefore = await store.GetForMcpAsync(_user, current.Request.VersionId);
+        var versionsBefore = await store.ListNoteVersionIdsAsync(_user, baseVersion.Request.NoteId);
+        Assert.Equal("Conflict", candidateBefore.Upload.Phase);
+        Assert.False(candidateBefore.Upload.IsCurrent);
+        Assert.Equal(current.Request.VersionId, candidateBefore.Upload.CurrentVersionId);
+
+        await Error(40901, () => store.ResolveConflictAsync(_user, candidate.Request.VersionId,
+            current.Request.VersionId));
+
+        var candidateAfter = await store.GetForMcpAsync(_user, candidate.Request.VersionId);
+        var currentAfter = await store.GetForMcpAsync(_user, current.Request.VersionId);
+        Assert.Equal("Recycled",
+            await store.GetMcpNoteStatusAsync(_user, baseVersion.Request.NoteId));
+        Assert.Equal(versionsBefore.ToArray(), (await store.ListNoteVersionIdsAsync(_user,
+            baseVersion.Request.NoteId)).ToArray());
+        Assert.Equal("Conflict", candidateAfter.Upload.Phase);
+        Assert.True(candidateAfter.Upload.HasConflict);
+        Assert.Equal(current.Request.VersionId, candidateAfter.Upload.CurrentVersionId);
+        Assert.Equal(JsonSerializer.Serialize(candidateBefore, Json),
+            JsonSerializer.Serialize(candidateAfter, Json));
+        Assert.Equal(JsonSerializer.Serialize(currentBefore, Json),
+            JsonSerializer.Serialize(currentAfter, Json));
+
+        await store.RestoreAsync(_user, baseVersion.Request.NoteId, null);
+        var currentRead = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        Assert.Equal(currentBefore.InputJson, currentRead.InputJson);
+        var resolved = await store.ResolveConflictAsync(_user, candidate.Request.VersionId,
+            current.Request.VersionId);
+        Assert.Equal("Uploaded", resolved.Phase);
+        Assert.False(resolved.HasConflict);
+        for (var index = 0; index < candidateBefore.Upload.Files.Count; index++)
+        {
+            using var output = new MemoryStream();
+            await store.ReadFileAsync(_user, candidate.Request.VersionId, index, output);
+            Assert.Equal(candidate.Content[index], output.ToArray());
+        }
+    }
+
+    [Fact]
     public async Task AccountIsolationAppliesToReadsPartsCompletionPromotionCancellationAndDeletion()
     {
         var fixture = Fixture.Create(); var other = Guid.NewGuid();
@@ -426,6 +1087,25 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task CompletedBundleBytesAreStableAcrossWrites()
+    {
+        var fixture = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+
+        var first = await BundleAsync(store, fixture.Request.VersionId);
+        // DOS zip timestamps have two-second resolution; cross that window to prove the bytes
+        // no longer depend on when the package is generated.
+        await Task.Delay(TimeSpan.FromSeconds(2.2));
+        var second = await BundleAsync(store, fixture.Request.VersionId);
+
+        Assert.Equal(Hash(first), Hash(second));
+        Assert.Equal(first, second);
+    }
+
+    [Fact]
     public async Task DurableDeletionIntentIsFinishedWhenTheStoreReopens()
     {
         var fixture = Fixture.Create(); await Store().BeginAsync(_user, fixture.Request); await UploadPart(Store(), fixture, 0, 0);
@@ -455,8 +1135,897 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.True((await Store().CompleteAsync(_user, fixture.Request.VersionId)).IsCurrent);
     }
 
-    private NoteMaterialUploadStore Store(TimeProvider? time = null) => new(Options.Create(_options), time);
+    [Fact]
+    public async Task Legacy_wav_material_without_a_format_field_still_slices_to_the_same_bytes()
+    {
+        var fixture = Fixture.Create(audioSamples: 160);
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+
+        var slice = await store.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5, 0, 160,
+            CancellationToken.None);
+
+        Assert.Equal(fixture.Content[5], slice);
+        Assert.Equal(".wav", Path.GetExtension((await store.GetAsync(_user, fixture.Request.VersionId))
+            .Upload.Files[5].Path));
+    }
+
+    [Fact]
+    public async Task Wav_slicing_ignores_invalid_opus_decoder_configuration()
+    {
+        var fixture = Fixture.Create(audioSamples: 160);
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+        var options = new NoteMaterialUploadOptions
+        {
+            StorageRoot = _root, MaxVersionBytes = 32 * 1024 * 1024,
+            MaxUserReservedBytes = 64 * 1024 * 1024, FfmpegPath = " ",
+            AudioDecodeTimeoutSeconds = 0
+        };
+
+        var slice = await Store(options: options).ReadAudioSliceAsync(_user,
+            fixture.Request.VersionId, 5, 0, 160, CancellationToken.None);
+
+        Assert.Equal(fixture.Content[5], slice);
+    }
+
+    [Fact]
+    public async Task Opus_upload_and_download_keep_the_original_ogg_container()
+    {
+        var fixture = OpusFixture();
+        var store = Store();
+        var begun = await store.BeginAsync(_user, fixture.Request);
+        Assert.EndsWith(".opus", begun.Files[5].Path);
+        await UploadAll(store, fixture);
+
+        var completed = await store.CompleteAsync(_user, fixture.Request.VersionId);
+        Assert.Equal("Uploaded", completed.Phase);
+        Assert.True(completed.IsCurrent);
+
+        using var output = new MemoryStream();
+        await store.ReadFileAsync(_user, fixture.Request.VersionId, 5, output);
+        Assert.Equal(fixture.Content[5], output.ToArray());
+    }
+
+    [Fact]
+    public async Task Opus_clone_preserves_the_original_container_and_rejects_a_wav_relabel()
+    {
+        var original = OpusFixture();
+        var store = Store();
+        await store.BeginAsync(_user, original.Request);
+        await UploadAll(store, original);
+        await store.CompleteAsync(_user, original.Request.VersionId);
+        var next = CloneFixture(original);
+
+        var cloned = await store.CloneAsync(_user, original.Request.VersionId,
+            new CloneNoteMaterialVersionRequest(original.Request.VersionId, next.Request));
+        Assert.EndsWith(".opus", cloned.Files[5].Path);
+        Assert.Equal(cloned.Files[5].PartCount, cloned.Files[5].UploadedParts.Count);
+        await UploadPart(store, next, 0, 0);
+        await UploadPart(store, next, 1, 0);
+        Assert.True((await store.CompleteAsync(_user, next.Request.VersionId)).IsCurrent);
+        using (var output = new MemoryStream())
+        {
+            await store.ReadFileAsync(_user, next.Request.VersionId, 5, output);
+            Assert.Equal(original.Content[5], output.ToArray());
+        }
+
+        var relabelled = RewriteInput(next, input =>
+        {
+            AudioChunk(input)["format"] = "wav";
+            AudioChunk(input)["mimeType"] = "audio/wav";
+        });
+        await Error(40001, () => store.CloneAsync(_user, original.Request.VersionId,
+            new CloneNoteMaterialVersionRequest(original.Request.VersionId, relabelled.Request)));
+    }
+
+    [Fact]
+    public async Task Opus_mime_without_format_still_uses_the_canonical_opus_path()
+    {
+        var fixture = Fixture.Create(audioSamples: 1600, audio: TinyOpus(),
+            audioFormat: "opus", includeFormat: false);
+        var store = Store();
+        var begun = await store.BeginAsync(_user, fixture.Request);
+        Assert.EndsWith(".opus", begun.Files[5].Path);
+        await UploadAll(store, fixture);
+        Assert.Equal("Uploaded",
+            (await store.CompleteAsync(_user, fixture.Request.VersionId)).Phase);
+    }
+
+    [Fact]
+    public async Task Opus_with_truncated_container_or_wrong_sample_count_never_publishes()
+    {
+        await AssertOpusRejected(Fixture.Create(audioSamples: 1600, audio: TinyOpus()[..^1],
+            audioFormat: "opus"));
+        await AssertOpusRejected(Fixture.Create(audioSamples: 1599, audio: TinyOpus(),
+            audioFormat: "opus"));
+        await AssertOpusRejected(Fixture.Create(audioSamples: 1600,
+            audio: Encoding.UTF8.GetBytes("this is not an ogg opus recording"), audioFormat: "opus"));
+    }
+
+    [Fact]
+    public async Task Opus_with_corrupt_crc_or_inconsistent_pages_never_publishes()
+    {
+        var corruptCrc = TinyOpus();
+        corruptCrc[^1] ^= 1;
+        await AssertOpusRejected(Fixture.Create(audioSamples: 1600, audio: corruptCrc,
+            audioFormat: "opus"));
+
+        const uint serial = 0x12345678;
+        var gapped = OggOpusTestData.Concat([
+            OggOpusTestData.Page(0x02, serial, 0, 0, OggOpusTestData.OpusHead()),
+            OggOpusTestData.Page(0, serial, 2, 0, OggOpusTestData.OpusTags()),
+            OggOpusTestData.Page(0x04, serial, 3, 5112, OggOpusTestData.AudioPacket())
+        ]);
+        await AssertOpusRejected(Fixture.Create(audioSamples: 1600, audio: gapped,
+            audioFormat: "opus"));
+    }
+
+    [Fact]
+    public async Task Opus_manifest_rejects_unknown_conflicting_zero_sample_and_duplicate_chunks_at_begin()
+    {
+        var unknown = RewriteInput(OpusFixture(), input => AudioChunk(input)["format"] = "mp3");
+        await Error(40001, () => Store().BeginAsync(_user, unknown.Request));
+
+        var conflict = RewriteInput(OpusFixture(), input => AudioChunk(input)["format"] = "wav");
+        await Error(40001, () => Store().BeginAsync(_user, conflict.Request));
+
+        var zero = RewriteInput(OpusFixture(), input => AudioChunk(input)["samples"] = 0);
+        await Error(40001, () => Store().BeginAsync(_user, zero.Request));
+
+        var duplicate = RewriteInput(OpusFixture(), input =>
+        {
+            var chunks = input["recordings"]!.AsArray()[0]!["chunks"]!.AsArray();
+            var clone = AudioChunk(input).DeepClone().AsObject();
+            clone["format"] = "wav";
+            clone["mimeType"] = "audio/wav";
+            chunks.Add(clone);
+        });
+        await Error(40001, () => Store().BeginAsync(_user, duplicate.Request));
+    }
+
+    [Fact]
+    public async Task Opus_manifest_rejects_files_over_the_64_mib_declared_boundary_at_begin()
+    {
+        var fixture = OpusFixture();
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        manifest["files"]!.AsArray()[5]!["sizeBytes"] = NoteAudioFormats.MaxOpusFileBytes + 1;
+        var request = fixture.Request with { ManifestJson = manifest.ToJsonString(Json) };
+        var options = new NoteMaterialUploadOptions
+        {
+            StorageRoot = _root, MaxVersionBytes = 128 * 1024 * 1024,
+            MaxUserReservedBytes = 128 * 1024 * 1024
+        };
+
+        await Error(40001, () => Store(options: options).BeginAsync(_user, request));
+    }
+
+    [Fact]
+    public async Task Missing_opus_decoder_fails_with_safe_50303_and_keeps_the_original_downloadable()
+    {
+        var fixture = OpusFixture();
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+
+        var broken = new NoteMaterialUploadOptions
+        {
+            StorageRoot = _root, MaxVersionBytes = 32 * 1024 * 1024,
+            MaxUserReservedBytes = 64 * 1024 * 1024,
+            FfmpegPath = Path.Combine(_root, "missing-ffmpeg")
+        };
+        var error = await Assert.ThrowsAsync<DomainException>(() =>
+            Store(options: broken).ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5, 0, 1600,
+                CancellationToken.None));
+        Assert.Equal(50303, error.ErrorCode);
+        Assert.DoesNotContain(_root, error.Message);
+        Assert.DoesNotContain("missing-ffmpeg", error.Message);
+
+        using var output = new MemoryStream();
+        await Store().ReadFileAsync(_user, fixture.Request.VersionId, 5, output);
+        Assert.Equal(fixture.Content[5], output.ToArray());
+    }
+
+    [Fact]
+    public async Task Batch_generation_fails_before_provider_with_safe_50303_when_opus_decoder_is_missing()
+    {
+        var fixture = OpusFixture();
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+        var version = await store.GetAsync(_user, fixture.Request.VersionId);
+        var steps = NoteAsrPlan.Build(version, NoteAsrPlan.SamplesPerCall);
+        var broken = new NoteMaterialUploadOptions
+        {
+            StorageRoot = _root, MaxVersionBytes = 32 * 1024 * 1024,
+            MaxUserReservedBytes = 64 * 1024 * 1024,
+            FfmpegPath = Path.Combine(_root, "missing-ffmpeg")
+        };
+
+        var error = await Assert.ThrowsAsync<DomainException>(() =>
+            NoteAsrBatchJsonlReader.GenerateFromPlanAsync(_user, fixture.Request.VersionId, steps,
+                NoteAsrPlan.SamplesPerCall, "zh", "mimo-v2.6-flash", "逐字转写",
+                Store(options: broken), 4 * 1024 * 1024, ["seg-0"], [0], 4096,
+                CancellationToken.None));
+
+        Assert.Equal(50303, error.ErrorCode);
+        Assert.DoesNotContain(_root, error.Message);
+        Assert.DoesNotContain("missing-ffmpeg", error.Message);
+    }
+
+    [SkippableFact]
+    public async Task Opus_slice_is_decoded_to_exact_16k_wav_and_recovers_after_the_decoder_is_fixed()
+    {
+        Skip.IfNot(FfmpegAvailable(),
+            "CI waiver: GitHub-hosted ubuntu-latest in this workflow does not install FFmpeg; " +
+            "the deterministic fake-decoder tests below still exercise cache, offsets and concurrency");
+        var fixture = OpusFixture();
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+
+        var broken = new NoteMaterialUploadOptions
+        {
+            StorageRoot = _root, MaxVersionBytes = 32 * 1024 * 1024,
+            MaxUserReservedBytes = 64 * 1024 * 1024,
+            FfmpegPath = Path.Combine(_root, "missing-ffmpeg")
+        };
+        await Error(50303, () => Store(options: broken).ReadAudioSliceAsync(_user,
+            fixture.Request.VersionId, 5, 0, 1600, CancellationToken.None));
+
+        var decoded = Store();
+        var full = await decoded.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5, 0, 1600,
+            CancellationToken.None);
+        AssertWav(full, 1600);
+        Assert.Contains(full.AsSpan(44).ToArray(), value => value != 0);
+
+        var offset = await decoded.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5, 800, 800,
+            CancellationToken.None);
+        AssertWav(offset, 800);
+        Assert.Equal(full.AsSpan(44 + 800 * 2, 800 * 2).ToArray(), offset.AsSpan(44).ToArray());
+
+        using var output = new MemoryStream();
+        await decoded.ReadFileAsync(_user, fixture.Request.VersionId, 5, output);
+        Assert.Equal(fixture.Content[5], output.ToArray());
+    }
+
+    [SkippableFact]
+    public async Task Long_opus_file_is_verified_copied_and_decoded_once_for_all_slices()
+    {
+        Skip.If(OperatingSystem.IsWindows(),
+            "The deterministic decoder fixture is a POSIX shell script");
+        const int samples = 1_920_000;
+        const uint serial = 0x12345678;
+        var ogg = OggOpusTestData.Concat([
+            OggOpusTestData.Page(0x02, serial, 0, 0, OggOpusTestData.OpusHead()),
+            OggOpusTestData.Page(0, serial, 1, 0, OggOpusTestData.OpusTags()),
+            OggOpusTestData.Page(0x04, serial, 2, 312UL + (ulong)samples * 3,
+                OggOpusTestData.AudioPacket())
+        ]);
+        var fixture = Fixture.Create(audioSamples: samples, audio: ogg, audioFormat: "opus");
+        var upload = Store();
+        await upload.BeginAsync(_user, fixture.Request);
+        await UploadAll(upload, fixture);
+        await upload.CompleteAsync(_user, fixture.Request.VersionId);
+        var pcm = new byte[checked(samples * 2)];
+        for (var index = 0; index < samples; index++)
+            BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(index * 2), (short)(index % 30_000));
+        var decoder = Store(options: DecoderOptions(FakeDecoder("decode-once", pcm)));
+
+        var first = await decoder.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5, 0,
+            NoteAsrPlan.SamplesPerCall, CancellationToken.None, samples);
+        var second = await decoder.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5,
+            NoteAsrPlan.SamplesPerCall, NoteAsrPlan.SamplesPerCall, CancellationToken.None, samples);
+
+        AssertWav(first, NoteAsrPlan.SamplesPerCall);
+        AssertWav(second, NoteAsrPlan.SamplesPerCall);
+        Assert.Equal(pcm.AsSpan(0, NoteAsrPlan.SamplesPerCall * 2).ToArray(),
+            first.AsSpan(44).ToArray());
+        Assert.Equal(pcm.AsSpan(NoteAsrPlan.SamplesPerCall * 2).ToArray(),
+            second.AsSpan(44).ToArray());
+        Assert.Equal(1, Invocations("decode-once"));
+        var cache = Path.Combine(_root, "audio-cache",
+            Hash(ogg) + "-" + samples.ToString(CultureInfo.InvariantCulture) + ".pcm");
+        Assert.True(File.Exists(cache));
+        Assert.Equal(pcm.Length, new FileInfo(cache).Length);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(_root, "audio-work")));
+    }
+
+    [SkippableFact]
+    public async Task Opus_slice_accepts_an_explicit_two_minute_task_budget_and_reads_offsets()
+    {
+        Skip.If(OperatingSystem.IsWindows(),
+            "The deterministic decoder fixture is a POSIX shell script");
+        const int samples = 1_920_000;
+        const uint serial = 0x12345678;
+        var ogg = OggOpusTestData.Concat([
+            OggOpusTestData.Page(0x02, serial, 0, 0, OggOpusTestData.OpusHead()),
+            OggOpusTestData.Page(0, serial, 1, 0, OggOpusTestData.OpusTags()),
+            OggOpusTestData.Page(0x04, serial, 2, 312UL + (ulong)samples * 3,
+                OggOpusTestData.AudioPacket())
+        ]);
+        var fixture = Fixture.Create(audioSamples: samples, audio: ogg, audioFormat: "opus");
+        var upload = Store();
+        await upload.BeginAsync(_user, fixture.Request);
+        await UploadAll(upload, fixture);
+        await upload.CompleteAsync(_user, fixture.Request.VersionId);
+        var pcm = new byte[checked(samples * 2)];
+        for (var index = 0; index < samples; index++)
+            BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(index * 2), (short)(index % 31_000));
+        var decoder = Store(options: DecoderOptions(FakeDecoder("two-minute", pcm)));
+
+        var whole = await decoder.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5, 0,
+            samples, CancellationToken.None, samples);
+        var offset = await decoder.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5,
+            600_000, 300_000, CancellationToken.None, samples);
+
+        AssertWav(whole, samples);
+        Assert.Equal(pcm, whole.AsSpan(44).ToArray());
+        AssertWav(offset, 300_000);
+        Assert.Equal(pcm.AsSpan(600_000 * 2, 300_000 * 2).ToArray(), offset.AsSpan(44).ToArray());
+        Assert.Equal(1, Invocations("two-minute"));
+    }
+
+    [Fact]
+    public async Task Audio_slice_budget_is_bounded_by_the_task_budget_and_a_hard_ceiling()
+    {
+        var ceiling = NoteAsrPlan.MaxSamplesPerSlice;
+        var fixture = Fixture.Create(audioSamples: 1600);
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+
+        AssertWav(await store.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5, 0, 1_600,
+            CancellationToken.None, ceiling), 1_600);
+        AssertWav(await store.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5, 0, 1_600,
+            CancellationToken.None), 1_600);
+
+        // A caller may not widen the budget past the hard ceiling, nor read more than it declared.
+        await Error(40001, () => store.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5,
+            0, 1_600, CancellationToken.None, ceiling + 1));
+        await Error(40001, () => store.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5,
+            0, 1_601, CancellationToken.None, 1_600));
+        await Error(40001, () => store.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5,
+            0, 1, CancellationToken.None, 0));
+        await Error(40001, () => store.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5,
+            0, -1, CancellationToken.None, ceiling));
+        await Error(40001, () => store.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5,
+            1_600, 1, CancellationToken.None, ceiling));
+        await Error(40001, () => store.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5,
+            -1, 1, CancellationToken.None, ceiling));
+    }
+
+    [Fact]
+    public async Task Legacy_callers_without_a_budget_stay_at_one_minute_while_explicit_budgets_widen()
+    {
+        var samples = NoteAsrPlan.SamplesPerCall + 1;
+        var fixture = Fixture.Create(audioSamples: samples);
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+
+        await Error(40001, () => store.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5,
+            0, samples, CancellationToken.None));
+        await Error(40001, () => store.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5,
+            0, samples, CancellationToken.None, NoteAsrPlan.SamplesPerCall));
+        var widened = await store.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5, 0,
+            samples, CancellationToken.None, NoteAsrPlan.MaxSamplesPerSlice);
+        AssertWav(widened, samples);
+    }
+
+    [SkippableFact]
+    public async Task Deleting_a_note_removes_its_derived_opus_pcm_cache_but_not_other_notes()
+    {
+        Skip.If(OperatingSystem.IsWindows(),
+            "The deterministic decoder fixture is a POSIX shell script");
+        var target = Fixture.Create(audioSamples: 1600,
+            audio: OggOpusTestData.Valid(1600, serial: 0x12345678), audioFormat: "opus");
+        var keeper = Fixture.Create(audioSamples: 1600,
+            audio: OggOpusTestData.Valid(1600, serial: 0x87654321), audioFormat: "opus");
+        var store = Store();
+        var pcm = new byte[1600 * 2];
+        var decoder = Store(options: DecoderOptions(FakeDecoder("note-delete", pcm)));
+        foreach (var fixture in new[] { target, keeper })
+        {
+            await store.BeginAsync(_user, fixture.Request);
+            await UploadAll(store, fixture);
+            await store.CompleteAsync(_user, fixture.Request.VersionId);
+            await decoder.ReadAudioSliceAsync(_user, fixture.Request.VersionId, 5, 0, 1600,
+                CancellationToken.None, 1600);
+        }
+        var cache = Path.Combine(_root, "audio-cache");
+        var targetCache = Directory.GetFiles(cache, Hash(target.Content[5]) + "-*.pcm");
+        var keeperCache = Directory.GetFiles(cache, Hash(keeper.Content[5]) + "-*.pcm");
+        var targetCachePath = Assert.Single(targetCache);
+        var keeperCachePath = Assert.Single(keeperCache);
+
+        await store.DeleteNoteAsync(_user, target.Request.NoteId);
+
+        Assert.False(File.Exists(targetCachePath));
+        Assert.True(File.Exists(keeperCachePath));
+    }
+
+    [SkippableFact]
+    public async Task Audio_decode_concurrency_is_capped_and_crash_residue_is_pruned()
+    {
+        Skip.If(OperatingSystem.IsWindows(),
+            "The deterministic decoder fixture is a POSIX shell script");
+        var firstFixture = Fixture.Create(audioSamples: 1600,
+            audio: OggOpusTestData.Valid(1600, serial: 0x12345678), audioFormat: "opus");
+        var secondFixture = Fixture.Create(audioSamples: 1600,
+            audio: OggOpusTestData.Valid(1600, serial: 0x87654321), audioFormat: "opus");
+        var upload = Store();
+        await upload.BeginAsync(_user, firstFixture.Request);
+        await UploadAll(upload, firstFixture);
+        await upload.CompleteAsync(_user, firstFixture.Request.VersionId);
+        await upload.BeginAsync(_user, secondFixture.Request);
+        await UploadAll(upload, secondFixture);
+        await upload.CompleteAsync(_user, secondFixture.Request.VersionId);
+        var options = DecoderOptions(FakeDecoder("capped", new byte[1600 * 2], sleepSeconds: 0.4));
+        options.MaxConcurrentAudioDecodes = 1;
+        var store = Store(options: options);
+
+        await Task.WhenAll(
+            store.ReadAudioSliceAsync(_user, firstFixture.Request.VersionId, 5, 0, 1600,
+                CancellationToken.None),
+            store.ReadAudioSliceAsync(_user, secondFixture.Request.VersionId, 5, 0, 1600,
+                CancellationToken.None));
+
+        Assert.Equal(2, Invocations("capped"));
+        Assert.Equal(1, MaxConcurrentDecodes("capped"));
+
+        var work = Path.Combine(_root, "audio-work");
+        Directory.CreateDirectory(work);
+        var stale = Path.Combine(work, "stale.opus");
+        var fresh = Path.Combine(work, "fresh.opus");
+        await File.WriteAllTextAsync(stale, "stale");
+        await File.WriteAllTextAsync(fresh, "fresh");
+        File.SetLastWriteTimeUtc(stale, DateTime.UtcNow.AddHours(-2));
+        var cache = Path.Combine(_root, "audio-cache");
+        var expired = Path.Combine(cache, "expired.pcm");
+        await File.WriteAllTextAsync(expired, "expired");
+        File.SetLastWriteTimeUtc(expired, DateTime.UtcNow.AddHours(-25));
+
+        store.PruneAudioStorage(force: true);
+
+        Assert.False(File.Exists(stale));
+        Assert.True(File.Exists(fresh));
+        Assert.False(File.Exists(expired));
+        Assert.True(Directory.GetFiles(cache, "*.pcm").Sum(path => new FileInfo(path).Length) > 0);
+
+        var budget = DecoderOptions(Path.Combine(_root, "unused-ffmpeg"));
+        budget.AudioCacheMaxBytes = 100;
+        Store(options: budget).PruneAudioStorage(force: true);
+        Assert.True(Directory.GetFiles(cache, "*.pcm").Sum(path => new FileInfo(path).Length) <= 100);
+    }
+
+    [Fact]
+    public void Verification_cache_evicts_the_least_recently_used_entry()
+    {
+        var cache = new BoundedLruCache<string, int>(2);
+        cache.Set("a", 1);
+        cache.Set("b", 2);
+        Assert.True(cache.TryGet("a", out var a));
+        Assert.Equal(1, a);
+
+        cache.Set("c", 3);
+
+        Assert.False(cache.TryGet("b", out _));
+        Assert.True(cache.TryGet("a", out a));
+        Assert.Equal(1, a);
+        Assert.True(cache.TryGet("c", out var c));
+        Assert.Equal(3, c);
+        Assert.Equal(2, cache.Count);
+        Assert.Equal(1, cache.RemoveWhere(key => key == "a"));
+        Assert.False(cache.TryGet("a", out _));
+    }
+
+    [Fact]
+    public async Task Process_caches_are_bounded_across_material_versions_and_audio_keys()
+    {
+        var options = new NoteMaterialUploadOptions
+        {
+            StorageRoot = _root, MaxVersionBytes = 32 * 1024 * 1024,
+            MaxUserReservedBytes = 64 * 1024 * 1024, VerifiedFileCacheMaxEntries = 2
+        };
+        var store = Store(options: options);
+        var fixtures = Enumerable.Range(0, 3).Select(_ => Fixture.Create()).ToArray();
+        foreach (var fixture in fixtures)
+        {
+            await store.BeginAsync(_user, fixture.Request);
+            await UploadAll(store, fixture);
+            await store.CompleteAsync(_user, fixture.Request.VersionId);
+        }
+        foreach (var fixture in fixtures)
+            await store.VerifyAudioFileAsync(_user, fixture.Request.VersionId, 5, CancellationToken.None);
+
+        Assert.Equal(2, store.VerifiedFileCacheCount);
+        Assert.Equal(64, store.AudioDecodeGateSlotCount);
+    }
+
+    private NoteMaterialUploadStore Store(TimeProvider? time = null, NoteMaterialUploadOptions? options = null) =>
+        new(Options.Create(options ?? _options), time);
+
+    private NoteMaterialUploadOptions DecoderOptions(string ffmpeg) => new()
+    {
+        StorageRoot = _root, MaxVersionBytes = 32 * 1024 * 1024,
+        MaxUserReservedBytes = 64 * 1024 * 1024, FfmpegPath = ffmpeg
+    };
+
+    private string FakeDecoder(string tag, byte[] pcm, double sleepSeconds = 0)
+    {
+        var folder = Path.Combine(_root, "fake-ffmpeg-" + tag);
+        Directory.CreateDirectory(folder);
+        var pcmPath = Path.Combine(folder, "pcm.bin");
+        File.WriteAllBytes(pcmPath, pcm);
+        var countPath = Path.Combine(folder, "count");
+        var eventsPath = Path.Combine(folder, "events");
+        var script = Path.Combine(folder, "ffmpeg");
+        var sleep = sleepSeconds > 0
+            ? "sleep " + sleepSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "\n"
+            : "";
+        File.WriteAllText(script,
+            "#!/bin/sh\n" +
+            "printf 'S %s %s\\n' \"$$\" \"$(date +%s%N)\" >> " + ShellQuote(eventsPath) + "\n" +
+            sleep +
+            "printf x >> " + ShellQuote(countPath) + "\n" +
+            "cat " + ShellQuote(pcmPath) + "\n" +
+            "printf 'E %s %s\\n' \"$$\" \"$(date +%s%N)\" >> " + ShellQuote(eventsPath) + "\n");
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(script,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return script;
+    }
+
+    private int Invocations(string tag)
+    {
+        var path = Path.Combine(_root, "fake-ffmpeg-" + tag, "count");
+        return File.Exists(path) ? File.ReadAllText(path).Length : 0;
+    }
+
+    private int MaxConcurrentDecodes(string tag)
+    {
+        var path = Path.Combine(_root, "fake-ffmpeg-" + tag, "events");
+        if (!File.Exists(path)) return 0;
+        var events = File.ReadAllLines(path)
+            .Select(line => line.Split(' '))
+            .Where(parts => parts.Length == 3 && (parts[0] is "S" or "E"))
+            .Select(parts => (At: long.Parse(parts[2], CultureInfo.InvariantCulture),
+                Delta: parts[0] == "S" ? 1 : -1))
+            .OrderBy(item => item.At)
+            .ToArray();
+        var current = 0;
+        var maximum = 0;
+        foreach (var item in events)
+        {
+            current += item.Delta;
+            maximum = Math.Max(maximum, current);
+        }
+        return maximum;
+    }
+
+    private static string ShellQuote(string value) =>
+        "'" + value.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'";
+
+    private async Task AssertOpusRejected(Fixture fixture)
+    {
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        var error = await Assert.ThrowsAsync<DomainException>(() =>
+            store.CompleteAsync(_user, fixture.Request.VersionId));
+        Assert.Equal(40001, error.ErrorCode);
+        Assert.DoesNotContain(_root, error.Message);
+        Assert.Equal("Uploading", (await store.GetAsync(_user, fixture.Request.VersionId)).Upload.Phase);
+    }
+
+    private static Fixture OpusFixture() => Fixture.Create(audioSamples: 1600, audio: TinyOpus(),
+        audioFormat: "opus");
+
+    private static byte[] TinyOpus() => OggOpusTestData.TinyOpus();
+
+    private static Fixture RewriteInput(Fixture fixture, Action<JsonObject> edit)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        edit(input);
+        var inputJson = input.ToJsonString(Json);
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        return fixture with
+        {
+            Request = fixture.Request with
+            {
+                InputJson = inputJson, ManifestJson = manifest.ToJsonString(Json)
+            }
+        };
+    }
+
+    private static JsonObject AudioChunk(JsonObject input) =>
+        input["recordings"]!.AsArray()[0]!["chunks"]!.AsArray()[0]!.AsObject();
+
+    /// <summary>
+    /// 按真实材料协议派生下一个版本：新的版本标识、指向前一版本、可改正文块与包根时间，
+    /// 并同步重算 note.json、document.md 与清单散列，使其能通过校验、上传与持久化。
+    /// </summary>
+    private static Fixture NextVersion(Fixture fixture, long rootMillis, int revision, string text)
+    {
+        var versionId = Guid.NewGuid();
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        input["id"] = versionId.ToString("D");
+        input["createdAtMillis"] = rootMillis;
+        var note = input["note"]!.AsObject();
+        note["revision"] = revision;
+        note["blocks"]!.AsArray()[0]!["text"] = text;
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(note.ToJsonString(Json));
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        manifest["versionId"] = versionId.ToString("D");
+        manifest["revision"] = revision;
+        var files = manifest["files"]!.AsArray();
+        var photoPath = (string)files[2]!["path"]!;
+        var inkPath = (string)files[3]!["path"]!;
+        var markdown = $"{text}\n\n![照片]({photoPath})\n\n![手写卡片]({inkPath})\n"
+            + "<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->";
+        var markdownBytes = Encoding.UTF8.GetBytes(markdown);
+        files[0]!["sha256"] = Hash(noteBytes);
+        files[0]!["sizeBytes"] = noteBytes.Length;
+        files[1]!["sha256"] = Hash(markdownBytes);
+        files[1]!["sizeBytes"] = markdownBytes.Length;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        var content = new List<byte[]>(fixture.Content) { [0] = noteBytes, [1] = markdownBytes };
+        return new(fixture.Request with
+        {
+            VersionId = versionId,
+            BaseVersionId = fixture.Request.VersionId,
+            InputJson = inputJson,
+            ManifestJson = manifest.ToJsonString(Json),
+        }, content);
+    }
+
+    private static Fixture RelabelPhotoBlockAndAppendMarkdown(Fixture fixture, string text)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var note = input["note"]!.AsObject();
+        var blocks = note["blocks"]!.AsArray();
+        var photo = blocks.Single(block => block!["kind"]!.GetValue<string>() == "photo")!.AsObject();
+        var oldBlockId = photo["id"]!.GetValue<string>();
+        var newBlockId = Guid.NewGuid().ToString("D");
+        photo["id"] = newBlockId;
+        blocks.Add(new JsonObject
+        {
+            ["id"] = Guid.NewGuid().ToString("D"),
+            ["kind"] = "markdown",
+            ["text"] = text,
+        });
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(note.ToJsonString(Json));
+        var markdownBytes = Encoding.UTF8.GetBytes($"{Encoding.UTF8.GetString(fixture.Content[1])}\n\n{text}");
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        files[0]!["sha256"] = Hash(noteBytes);
+        files[0]!["sizeBytes"] = noteBytes.Length;
+        files[1]!["sha256"] = Hash(markdownBytes);
+        files[1]!["sizeBytes"] = markdownBytes.Length;
+        var photoFile = files.Single(file => file!["kind"]!.GetValue<string>() == "Photo")!;
+        Assert.Equal(oldBlockId, photoFile["blockId"]!.GetValue<string>());
+        photoFile["blockId"] = newBlockId;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        var content = new List<byte[]>(fixture.Content) { [0] = noteBytes, [1] = markdownBytes };
+        return new(fixture.Request with
+        {
+            InputJson = inputJson, ManifestJson = manifest.ToJsonString(Json)
+        }, content);
+    }
+
+    private static string PhotoBlockId(Fixture fixture)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        return input["note"]!["blocks"]!.AsArray()
+            .Single(block => block!["kind"]!.GetValue<string>() == "photo")!["id"]!
+            .GetValue<string>();
+    }
+
+    private static string PhotoPath(Fixture fixture)
+    {
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        return manifest["files"]!.AsArray()
+            .Single(file => file!["kind"]!.GetValue<string>() == "Photo")!["path"]!
+            .GetValue<string>();
+    }
+
+    private static long Sep(int day) =>
+        new DateTimeOffset(2026, 9, day, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds();
+
+    private static byte[] PhotoBytes() =>
+        Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8X8AAAAASUVORK5CYII=");
+
+    /// <summary>
+    /// 按真实材料协议构造版本，可带内容保存时钟、照片或录音，并能按旧写入端形状省略时钟。
+    /// 该夹具生成的 note.json、document.md 与清单均参与服务端校验、分片上传与持久化。
+    /// </summary>
+    private static Fixture BuildVersion(Guid noteId, Guid versionId, Guid? baseVersionId,
+        long rootMillis, long noteCreatedMillis, int revision, string text,
+        long? contentSaveMillis, (Guid BlockId, Guid AssetId, byte[] Bytes)? photo = null,
+        (Guid RecordingId, int Samples)? recording = null, bool stripClock = false,
+        string? markdownBlockId = null)
+    {
+        var blocks = new List<object>
+        {
+            new { id = markdownBlockId ?? Guid.NewGuid().ToString("D"), kind = "markdown", text }
+        };
+        var materials = new List<(string Path, string Kind, byte[] Bytes, string? BlockId)>();
+        if (photo is { } picture)
+        {
+            blocks.Add(new
+            {
+                id = picture.BlockId.ToString("D"), kind = "photo",
+                assetId = picture.AssetId.ToString("D"), mimeType = "image/png",
+                sha256 = Hash(picture.Bytes)
+            });
+            materials.Add(($"assets/{picture.AssetId:D}.png", "Photo", picture.Bytes,
+                picture.BlockId.ToString("D")));
+        }
+        var note = new Dictionary<string, object?>
+        {
+            ["schemaVersion"] = 1, ["id"] = noteId.ToString("D"), ["title"] = "研究方法",
+            ["revision"] = revision, ["createdAtMillis"] = noteCreatedMillis, ["blocks"] = blocks
+        };
+        if (!stripClock) note["updatedAtMillis"] = contentSaveMillis;
+        var noteJson = JsonSerializer.Serialize(note, Json);
+        var noteBytes = Encoding.UTF8.GetBytes(noteJson);
+        var markdownParts = new List<string> { text };
+        foreach (var material in materials) markdownParts.Add($"![照片]({material.Path})");
+        var markdownText = string.Join("\n\n", markdownParts);
+        var markdownBytes = Encoding.UTF8.GetBytes(markdownText);
+        var input = new Dictionary<string, object?>
+        {
+            ["schemaVersion"] = 1, ["id"] = versionId.ToString("D"), ["createdAtMillis"] = rootMillis,
+            ["note"] = JsonSerializer.Deserialize<JsonElement>(noteJson),
+            ["recordings"] = new List<object>()
+        };
+        var files = new List<object>
+        {
+            new { path = "note.json", kind = "Document", sha256 = Hash(noteBytes),
+                sizeBytes = noteBytes.Length },
+            new { path = "document.md", kind = "Markdown", sha256 = Hash(markdownBytes),
+                sizeBytes = markdownBytes.Length }
+        };
+        var content = new List<byte[]> { noteBytes, markdownBytes };
+        foreach (var (path, kind, bytes, blockId) in materials)
+        {
+            files.Add(new { path, kind, sha256 = Hash(bytes), sizeBytes = bytes.Length, blockId });
+            content.Add(bytes);
+        }
+        if (recording is { } track)
+        {
+            var manifest = JsonSerializer.Serialize(new
+            {
+                id = track.RecordingId.ToString("D"), schemaVersion = 1, createdAtMillis = 1L,
+                noteId = noteId.ToString("D"), phase = "Completed", currentSegment = 1,
+                problem = (string?)null,
+                chunks = new[] { new { segment = 1, index = 1, samples = track.Samples } }
+            }, Json);
+            var manifestBytes = Encoding.UTF8.GetBytes(manifest);
+            input["recordings"] = new List<object>
+            {
+                JsonSerializer.Deserialize<JsonElement>(manifest)
+            };
+            var wav = WavBytes(track.Samples);
+            var prefix = $"recordings/{track.RecordingId:D}";
+            files.Add(new
+            {
+                path = $"{prefix}/manifest.json", kind = "RecordingManifest",
+                sha256 = Hash(manifestBytes), sizeBytes = manifestBytes.Length,
+                recordingId = track.RecordingId.ToString("D")
+            });
+            files.Add(new
+            {
+                path = $"{prefix}/s0001-c000001.wav", kind = "AudioChunk", sha256 = Hash(wav),
+                sizeBytes = wav.Length, recordingId = track.RecordingId.ToString("D"),
+                segment = 1, chunkIndex = 1, samples = track.Samples
+            });
+            content.Add(manifestBytes);
+            content.Add(wav);
+        }
+        var contentJson = JsonSerializer.Serialize(input, Json);
+        var manifestJson = JsonSerializer.Serialize(new
+        {
+            schemaVersion = 1, versionId = versionId.ToString("D"), noteId = noteId.ToString("D"),
+            revision, inputSha256 = Hash(Encoding.UTF8.GetBytes(contentJson)), files
+        }, Json);
+        return new(new(versionId, noteId, baseVersionId, contentJson, manifestJson, true), content,
+            rootMillis, markdownBlockId);
+    }
+
+    private static byte[] WavBytes(int samples)
+    {
+        var wav = new byte[44 + samples * 2];
+        "RIFF"u8.CopyTo(wav);
+        BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(4), (uint)(wav.Length - 8));
+        "WAVEfmt "u8.CopyTo(wav.AsSpan(8));
+        BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(16), 16);
+        BinaryPrimitives.WriteUInt16LittleEndian(wav.AsSpan(20), 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(wav.AsSpan(22), 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(24), 16_000);
+        BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(28), 32_000);
+        BinaryPrimitives.WriteUInt16LittleEndian(wav.AsSpan(32), 2);
+        BinaryPrimitives.WriteUInt16LittleEndian(wav.AsSpan(34), 16);
+        "data"u8.CopyTo(wav.AsSpan(36));
+        BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(40), (uint)(samples * 2));
+        return wav;
+    }
+
+    /// <summary>真实上传并发布一个版本，读回该笔记在列表中的行。</summary>
+    private async Task<NoteMaterialUploadStore.NativeNoteListEntry> UploadVersion(
+        NoteMaterialUploadStore store, Fixture fixture)
+    {
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+        return (await store.ListForProcessingAsync(_user, 0, 20)).Items
+            .Single(item => item.NoteId == fixture.Request.NoteId);
+    }
+
+    private async Task<NoteMaterialUploadStore.NativeNoteListPage> ListRows(
+        NoteMaterialUploadStore store, int offset = 0, int limit = 20) =>
+        await store.ListForProcessingAsync(_user, offset, limit);
+
+    private async Task<NoteMaterialUploadStore.NativeNoteListPage> ListRows(
+        NoteMaterialUploadStore store, int offset, int limit, NativeNoteSort sort) =>
+        await store.ListForProcessingAsync(_user, offset, limit, sort);
+
+    private static void AssertWav(byte[] bytes, int samples)
+    {
+        Assert.Equal(44 + samples * 2, bytes.Length);
+        Assert.Equal("RIFF"u8.ToArray(), bytes[..4]);
+        Assert.Equal("WAVEfmt "u8.ToArray(), bytes.AsSpan(8, 8).ToArray());
+        Assert.Equal(16_000u, BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(24)));
+        Assert.Equal(32_000u, BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(28)));
+        Assert.Equal((uint)(samples * 2), BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(40)));
+    }
+
+    private static bool FfmpegAvailable()
+    {
+        try
+        {
+            var start = new ProcessStartInfo("ffmpeg")
+            {
+                UseShellExecute = false, RedirectStandardOutput = true,
+                RedirectStandardError = true, CreateNoWindow = true
+            };
+            start.ArgumentList.Add("-version");
+            using var process = Process.Start(start);
+            if (process is null) return false;
+            if (!process.WaitForExit(5000))
+            {
+                process.Kill(entireProcessTree: true);
+                return false;
+            }
+            return process.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static async Task Error(int code, Func<Task> action) => Assert.Equal(code, (await Assert.ThrowsAsync<DomainException>(action)).ErrorCode);
+    private async Task<byte[]> BundleAsync(NoteMaterialUploadStore store, Guid versionId)
+    {
+        using var output = new MemoryStream();
+        await store.WriteBundleAsync(_user, versionId, output, CancellationToken.None);
+        return output.ToArray();
+    }
     private async Task UploadAll(NoteMaterialUploadStore store, Fixture fixture)
     {
         for (var file = 0; file < fixture.Content.Count; file++)
@@ -512,19 +2081,31 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
-    internal sealed record Fixture(BeginNoteMaterialUploadRequest Request, List<byte[]> Content)
+    internal sealed record Fixture(BeginNoteMaterialUploadRequest Request, List<byte[]> Content,
+        long RootMillis = 0, string? MarkdownBlockId = null)
     {
-        internal static Fixture Create(int audioSamples = 160, Guid? noteId = null, Guid? baseId = null)
+        internal static Fixture Create(int audioSamples = 160, Guid? noteId = null, Guid? baseId = null,
+            byte[]? audio = null, string? audioFormat = null, bool includeFormat = true,
+            long noteCreatedAtMillis = 1, long inputCreatedAtMillis = 1)
+            => Create(new[] { audioSamples }, noteId, baseId, audio == null ? null : new[] { audio }, audioFormat,
+                includeFormat, noteCreatedAtMillis, inputCreatedAtMillis);
+
+        internal static Fixture Create(IReadOnlyList<int> recordingSamples, Guid? noteId = null, Guid? baseId = null,
+            IReadOnlyList<byte[]>? audio = null, string? audioFormat = null, bool includeFormat = true,
+            long noteCreatedAtMillis = 1, long inputCreatedAtMillis = 1)
         {
-            var version = Guid.NewGuid(); var note = noteId ?? Guid.NewGuid(); var recording = Guid.NewGuid();
+            var version = Guid.NewGuid(); var note = noteId ?? Guid.NewGuid();
+            var recordings = recordingSamples.Select(_ => Guid.NewGuid()).ToArray();
             var photoBlock = Guid.NewGuid(); var photo = Guid.NewGuid(); var inkBlock = Guid.NewGuid();
+            var opus = string.Equals(audioFormat, "opus", StringComparison.Ordinal);
             var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8X8AAAAASUVORK5CYII=");
             var ink = new { width = 320.0, height = 180.0, strokes = Array.Empty<object>() };
             var inkJson = JsonSerializer.Serialize(ink, Json); var inkPath = $"assets/{inkBlock:D}-{Hash(Encoding.UTF8.GetBytes(inkJson))}.png";
             var text = "## 研究方法\n\n保留全部课堂材料。";
             var noteJson = JsonSerializer.Serialize(new
             {
-                schemaVersion = 1, id = note.ToString("D"), title = "研究方法", revision = 1, createdAtMillis = 1,
+                schemaVersion = 1, id = note.ToString("D"), title = "研究方法", revision = 1,
+                createdAtMillis = noteCreatedAtMillis,
                 blocks = new object[]
                 {
                     new { id = Guid.NewGuid().ToString("D"), kind = "markdown", text },
@@ -532,19 +2113,57 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
                     new { id = inkBlock.ToString("D"), kind = "ink", ink }
                 }
             }, Json);
-            var sessionJson = JsonSerializer.Serialize(new
+            var sessionJson = recordings.Select((recording, index) =>
             {
-                id = recording.ToString("D"), schemaVersion = 1, createdAtMillis = 1, noteId = note.ToString("D"),
-                phase = "Completed", currentSegment = 1, problem = (string?)null,
-                chunks = new[] { new { segment = 1, index = 1, samples = audioSamples } }
-            }, Json);
+                var chunk = new Dictionary<string, object?>
+                {
+                    ["segment"] = 1, ["index"] = 1, ["samples"] = recordingSamples[index]
+                };
+                if (opus)
+                {
+                    if (includeFormat) chunk["format"] = "opus";
+                    chunk["mimeType"] = "audio/ogg";
+                }
+                return JsonSerializer.Serialize(new
+                {
+                    id = recording.ToString("D"), schemaVersion = 1, createdAtMillis = 1, noteId = note.ToString("D"),
+                    phase = "Completed", currentSegment = 1, problem = (string?)null,
+                    chunks = new[] { chunk }
+                }, Json);
+            }).ToArray();
             var input = JsonSerializer.Serialize(new
             {
-                schemaVersion = 1, id = version.ToString("D"), createdAtMillis = 1,
+                schemaVersion = 1, id = version.ToString("D"), createdAtMillis = inputCreatedAtMillis,
                 note = JsonSerializer.Deserialize<JsonElement>(noteJson),
-                recordings = new[] { JsonSerializer.Deserialize<JsonElement>(sessionJson) }
+                recordings = sessionJson.Select(json => JsonSerializer.Deserialize<JsonElement>(json)).ToArray()
             }, Json);
             var markdown = $"{text}\n\n![照片](assets/{photo:D}.png)\n\n![手写卡片]({inkPath})\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->";
+            var audioBytes = audio ?? recordingSamples.Select(Wav).ToArray();
+            var content = new List<byte[]> { Encoding.UTF8.GetBytes(noteJson), Encoding.UTF8.GetBytes(markdown), png, png };
+            content.AddRange(sessionJson.Select(json => Encoding.UTF8.GetBytes(json)));
+            content.AddRange(audioBytes);
+            var extension = opus ? ".opus" : ".wav";
+            var paths = new List<string> { "note.json", "document.md", $"assets/{photo:D}.png", inkPath };
+            paths.AddRange(recordings.Select(recording => $"recordings/{recording:D}/manifest.json"));
+            paths.AddRange(recordings.Select(recording => $"recordings/{recording:D}/s0001-c000001{extension}"));
+            var kinds = new List<string> { "Document", "Markdown", "Photo", "InkPreview" };
+            kinds.AddRange(recordings.Select(_ => "RecordingManifest"));
+            kinds.AddRange(recordings.Select(_ => "AudioChunk"));
+            var files = paths.Select((path, i) => new
+            {
+                path, kind = kinds[i], sha256 = Hash(content[i]), sizeBytes = content[i].Length,
+                blockId = i == 2 ? photoBlock.ToString("D") : i == 3 ? inkBlock.ToString("D") : null,
+                recordingId = i >= 4 ? recordings[(i - 4) % recordings.Length].ToString("D") : null,
+                segment = kinds[i] == "AudioChunk" ? (int?)1 : null, chunkIndex = kinds[i] == "AudioChunk" ? (int?)1 : null,
+                samples = kinds[i] == "AudioChunk" ? (long?)recordingSamples[(i - 4) % recordings.Length] : null
+            }).ToArray();
+            var manifest = JsonSerializer.Serialize(new { schemaVersion = 1, versionId = version.ToString("D"), noteId = note.ToString("D"),
+                revision = 1, inputSha256 = Hash(Encoding.UTF8.GetBytes(input)), files }, Json);
+            return new(new(version, note, baseId, input, manifest, true), content);
+        }
+
+        private static byte[] Wav(int audioSamples)
+        {
             var wav = new byte[44 + audioSamples * 2];
             "RIFF"u8.CopyTo(wav); BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(4), (uint)(wav.Length - 8));
             "WAVEfmt "u8.CopyTo(wav.AsSpan(8)); BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(16), 16);
@@ -552,21 +2171,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(24), 16_000); BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(28), 32_000);
             BinaryPrimitives.WriteUInt16LittleEndian(wav.AsSpan(32), 2); BinaryPrimitives.WriteUInt16LittleEndian(wav.AsSpan(34), 16);
             "data"u8.CopyTo(wav.AsSpan(36)); BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(40), (uint)(audioSamples * 2));
-            var content = new List<byte[]> { Encoding.UTF8.GetBytes(noteJson), Encoding.UTF8.GetBytes(markdown), png, png,
-                Encoding.UTF8.GetBytes(sessionJson), wav };
-            var paths = new[] { "note.json", "document.md", $"assets/{photo:D}.png", inkPath,
-                $"recordings/{recording:D}/manifest.json", $"recordings/{recording:D}/s0001-c000001.wav" };
-            var kinds = new[] { "Document", "Markdown", "Photo", "InkPreview", "RecordingManifest", "AudioChunk" };
-            var files = paths.Select((path, i) => new
-            {
-                path, kind = kinds[i], sha256 = Hash(content[i]), sizeBytes = content[i].Length,
-                blockId = i == 2 ? photoBlock.ToString("D") : i == 3 ? inkBlock.ToString("D") : null,
-                recordingId = i >= 4 ? recording.ToString("D") : null,
-                segment = i == 5 ? (int?)1 : null, chunkIndex = i == 5 ? (int?)1 : null, samples = i == 5 ? (long?)audioSamples : null
-            }).ToArray();
-            var manifest = JsonSerializer.Serialize(new { schemaVersion = 1, versionId = version.ToString("D"), noteId = note.ToString("D"),
-                revision = 1, inputSha256 = Hash(Encoding.UTF8.GetBytes(input)), files }, Json);
-            return new(new(version, note, baseId, input, manifest, true), content);
+            return wav;
         }
     }
 }

@@ -528,6 +528,20 @@ public class FileWriteServiceTests
         Assert.Contains("onedrive", url);
     }
 
+    [Fact]
+    public async Task OpenLink_InsecureHttpWebUrl_IsRejected()
+    {
+        await using var db = CreateDb();
+        var (_, item, _) = SeedTree(db);
+        var graph = new FakeOneDriveGraphClient { WebUrl = "http://web.example.com/open?tempauth=SECRET" };
+        var service = CreateService(db, graph, sensitivePolicy: new SensitivePathPolicy(null));
+
+        var error = await Assert.ThrowsAsync<DomainException>(() => service.GetWebUrlAsync(item.Id));
+
+        Assert.Equal(FileLinkSecurity.InsecureLinkCode, error.ErrorCode);
+        Assert.DoesNotContain("SECRET", error.Message);
+    }
+
     /// <summary>超过 4MB 的上传必须在读满内存前就拒绝。</summary>
     [Fact]
     public async Task Upload_OversizedStream_IsRejectedWithoutBufferingWholePayload()

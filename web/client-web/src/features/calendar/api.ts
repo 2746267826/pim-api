@@ -1,5 +1,5 @@
 import { apiDelete, apiGet, apiPost, apiPut, type FetchOptions } from '@/api/client'
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/calendar'
 import { normalizeHabitCadence } from '@/lib/enums'
 import type { PagedResult } from '@/api/types'
 import type {
@@ -100,6 +100,7 @@ function buildTasksQuery(params: TasksPagedParams): string {
   if (params.inbox !== undefined) q.set('inbox', String(params.inbox))
   if (params.search) q.set('search', params.search)
   if (params.calendarId) q.set('calendarId', params.calendarId)
+  if (params.taskBookId) q.set('taskBookId', params.taskBookId)
   for (const status of params.status ?? []) q.append('status', status)
   if (params.priority !== undefined) q.set('priority', String(params.priority))
   if (params.plannedFrom) q.set('plannedFrom', params.plannedFrom)
@@ -212,17 +213,22 @@ export const scheduleApi = {
 /* ── 提醒 ─────────────────────────────────────────────────── */
 
 export const remindersApi = {
-  list: () => apiGet<import('./types').ReminderResponse[]>('/api/v1/calendar/reminders'),
-  snooze: (id: string, scheduledAt?: string) =>
+  list: (options?: FetchOptions) =>
+    apiGet<import('./types').ReminderResponse[]>('/api/v1/calendar/reminders', options),
+  snooze: (id: string, scheduledAt?: string, options?: FetchOptions) =>
     apiPost<import('./types').ReminderResponse>(
       `/api/v1/calendar/reminders/${id}/snooze${scheduledAt ? `?scheduledAt=${encodeURIComponent(scheduledAt)}` : ''}`,
       {},
+      options,
     ),
-  dismiss: (id: string) =>
-    apiPost<import('./types').ReminderResponse>(`/api/v1/calendar/reminders/${id}/dismiss`, {}),
-  action: (id: string, action: string) =>
-    apiPost<import('./types').ReminderActionResponse>(`/api/v1/calendar/reminders/${id}/actions/${action}`, {}),
-  deliveryLog: () => apiGet<import('./types').ReminderDelivery[]>('/api/v1/calendar/reminders/delivery-log'),
+  dismiss: (id: string, options?: FetchOptions) =>
+    apiPost<import('./types').ReminderResponse>(`/api/v1/calendar/reminders/${id}/dismiss`, {}, options),
+  restore: (id: string, options?: FetchOptions) =>
+    apiPost<import('./types').ReminderResponse>(`/api/v1/calendar/reminders/${id}/restore`, {}, options),
+  action: (id: string, action: string, options?: FetchOptions) =>
+    apiPost<import('./types').ReminderActionResponse>(`/api/v1/calendar/reminders/${id}/actions/${action}`, {}, options),
+  deliveryLog: (options?: FetchOptions) =>
+    apiGet<import('./types').ReminderDelivery[]>('/api/v1/calendar/reminders/delivery-log', options),
 }
 
 /* ── 报告 ─────────────────────────────────────────────────── */

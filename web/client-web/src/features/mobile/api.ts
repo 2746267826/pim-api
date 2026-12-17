@@ -1,5 +1,5 @@
 import { apiDelete, apiFetch, apiGet, apiPost } from '@/api/client'
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/mobile'
 import type {
   DeviceDeletePreview,
   DeviceMergePreview,

@@ -10,14 +10,19 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Pim.Core.Ai;
 using Pim.Core.Common;
+using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Ai;
+using Pim.Infrastructure.Ai.Asr;
+using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Notes;
+using Pim.Infrastructure.Secrets;
 using Pim.UnitTests.Api;
 using Xunit;
 
@@ -38,6 +43,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
     private int _failCall;
     private bool _block;
     private bool _truncateFirst;
+    private int? _truncateCall;
     private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly List<byte[]> _received = [];
@@ -59,7 +65,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
             Assert.Equal(bytes.Length - 44, (int)BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(40)));
             _started.TrySetResult(); if (_block) await _release.Task;
             if (call == _failCall) return Results.StatusCode(503);
-            var truncated = _truncateFirst && call == 1;
+            var truncated = (_truncateFirst && call == 1) || call == _truncateCall;
             return Results.Json(new { id = "synthetic-note-asr-" + call, @object = "chat.completion", created = 1780000000, model = "mimo-v2.5-asr",
                 choices = new[] { new { index = 0, finish_reason = truncated ? "length" : "stop",
                     message = new { role = "assistant", content = truncated
@@ -71,7 +77,8 @@ public sealed class NoteAsrTests : IAsyncLifetime
         await _provider.StartAsync();
         _factory = AuthRegistrationTestHost.Create(AuthRegistrationTestHost.NewDbName("durable-asr"))
             .WithWebHostBuilder(b => b.UseEnvironment("Test").UseSetting("NativeNotes:StorageRoot", Path.Combine(_root, "materials"))
-                .UseSetting("ManagedStorage:Root", Path.Combine(_root, "binary")).UseSetting("DataProtection:KeysPath", Path.Combine(_root, "keys")));
+                .UseSetting("ManagedStorage:Root", Path.Combine(_root, "binary")).UseSetting("DataProtection:KeysPath", Path.Combine(_root, "keys"))
+                .UseSetting("NativeNotes:FfmpegPath", Path.Combine(_root, "missing-ffmpeg")));
         var session = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "note-asr-owner", "admin");
         _owner = session.UserId; _client = AuthRegistrationTestHost.Authed(_factory, session.AccessToken);
         _model = await Data<AiModelDto>(await _client.PostAsJsonAsync("/api/v1/ai/models", new SaveAiModelRequest("分片ASR",
@@ -107,6 +114,383 @@ public sealed class NoteAsrTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.NotFound, (await stranger.GetAsync($"{Route}/{task.TaskId}/segments")).StatusCode);
         Assert.Empty(await Data<NoteAsrTaskDto[]>(await stranger.GetAsync(Route)));
         Assert.Empty((await Data<NoteAsrSourcesDto>(await stranger.GetAsync(Route + "/sources"))).Items);
+    }
+
+    [Fact]
+    public async Task SourcePagesDistinguishAnInterleavedHistoryFromAStableSetWithTheSameTotal()
+    {
+        for (var i = 0; i < 5; i++)
+            await Upload(NoteMaterialUploadStoreTests.Fixture.Create(Array.Empty<int>()));
+        var sources = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+            Route + "/sources?offset=0&limit=5&includeUploading=true"));
+        Assert.Equal(5, sources.Total);
+        var a = sources.Items[0];
+        var b = sources.Items[1];
+        var middle = sources.Items[2];
+        var c = sources.Items[3];
+        var d = sources.Items[4];
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+
+        async Task Swap(NoteAsrSourceDto[] remove, NoteAsrSourceDto[] restore)
+        {
+            foreach (var source in remove)
+                await store.RecycleAsync(_owner, source.NoteId, expectedRevision: null);
+            foreach (var source in restore)
+                await store.RestoreAsync(_owner, source.NoteId, expectedRevision: null);
+        }
+
+        async Task<JsonObject> Read(int offset, params Guid[] expectedIds)
+        {
+            using var response = await _client.GetAsync(
+                $"{Route}/sources?offset={offset}&limit=2&includeUploading=true");
+            var page = await Data<JsonObject>(response);
+            Assert.Equal(3, page["total"]!.GetValue<int>());
+            Assert.Equal(offset, page["offset"]!.GetValue<int>());
+            Assert.Equal(expectedIds, page["items"]!.AsArray()
+                .Select(row => row!["versionId"]!.GetValue<Guid>()).ToArray());
+            return page;
+        }
+
+        // Serve A,middle,C for the prefix and B,middle,D for the tail. A and D
+        // never coexist, even during the transitions. Rechecking both pages
+        // observes the same disjoint keys with the same phases and current flags.
+        await Swap([b, d], []);
+        var first = await Read(0, a.VersionId, middle.VersionId);
+        await Swap([a, c], [b, d]);
+        var last = await Read(2, d.VersionId);
+        await Swap([d, b], [c, a]);
+        var firstAgain = await Read(0, a.VersionId, middle.VersionId);
+        await Swap([a, c], [b, d]);
+        var lastAgain = await Read(2, d.VersionId);
+
+        // Only now create the stable A,middle,D set as a positive control.
+        await Swap([b], [a]);
+        var stableFirst = await Read(0, a.VersionId, middle.VersionId);
+        var stableLast = await Read(2, d.VersionId);
+        Assert.True(JsonNode.DeepEquals(stableFirst, await Read(0, a.VersionId, middle.VersionId)));
+        Assert.True(JsonNode.DeepEquals(stableLast, await Read(2, d.VersionId)));
+        Assert.False(JsonNode.DeepEquals(first, stableFirst) && JsonNode.DeepEquals(last, stableLast) &&
+            JsonNode.DeepEquals(firstAgain, stableFirst) && JsonNode.DeepEquals(lastAgain, stableLast),
+            "The source responses for two alternating histories are indistinguishable from a stable " +
+            "history. A client can publish A,middle,D although A and D never coexisted while paging.");
+        static string Snapshot(JsonObject page) => page["snapshotId"]!.GetValue<string>();
+        Assert.False(string.IsNullOrWhiteSpace(Snapshot(first)));
+        Assert.Equal(Snapshot(first), Snapshot(firstAgain));
+        Assert.Equal(Snapshot(last), Snapshot(lastAgain));
+        Assert.Equal(Snapshot(stableFirst), Snapshot(stableLast));
+        Assert.NotEqual(Snapshot(first), Snapshot(last));
+        Assert.NotEqual(Snapshot(first), Snapshot(stableFirst));
+        Assert.NotEqual(Snapshot(last), Snapshot(stableLast));
+    }
+
+    [Fact]
+    public async Task SourcesSnapshotChangesForPhaseAndCurrentWithoutAddingOrReorderingVersions()
+    {
+        var original = NoteMaterialUploadStoreTests.Fixture.Create(Array.Empty<int>());
+        await Upload(original);
+        var candidate = NoteMaterialUploadStoreTests.Fixture.Create(Array.Empty<int>(), noteId: original.Request.NoteId);
+        await Begin(candidate);
+        async Task<NoteAsrSourcesSnapshotDto> Read() => await Data<NoteAsrSourcesSnapshotDto>(
+            await _client.GetAsync(Route + "/sources?includeUploading=true"));
+
+        var pending = await Read();
+        // Completing against the stale base changes only the candidate's phase and derived conflict flag.
+        await Upload(candidate);
+        var conflict = await Read();
+        Assert.Equal("Uploading", pending.Items.Single(i => i.VersionId == candidate.Request.VersionId).Phase);
+        Assert.Equal("Conflict", conflict.Items.Single(i => i.VersionId == candidate.Request.VersionId).Phase);
+        Assert.Equal(pending.Items.Select(i => (i.VersionId, i.IsCurrent)),
+            conflict.Items.Select(i => (i.VersionId, i.IsCurrent)));
+        Assert.NotEqual(pending.SnapshotId, conflict.SnapshotId);
+
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await store.PromoteAsync(_owner, candidate.Request.VersionId, original.Request.VersionId);
+        var candidateCurrent = await Read();
+        await store.PromoteAsync(_owner, original.Request.VersionId, candidate.Request.VersionId);
+        var originalCurrent = await Read();
+        Assert.Equal(candidateCurrent.Items.Select(i => (i.VersionId, i.Phase)),
+            originalCurrent.Items.Select(i => (i.VersionId, i.Phase)));
+        Assert.Equal(candidate.Request.VersionId, Assert.Single(candidateCurrent.Items, i => i.IsCurrent).VersionId);
+        Assert.Equal(original.Request.VersionId, Assert.Single(originalCurrent.Items, i => i.IsCurrent).VersionId);
+        Assert.NotEqual(candidateCurrent.SnapshotId, originalCurrent.SnapshotId);
+    }
+
+    [Fact]
+    public async Task SourcesIncludeUploadingOnlyOnRequestWithStoredPhaseAndStablePaging()
+    {
+        var submitted = new List<NoteMaterialUploadStoreTests.Fixture>();
+        for (var index = 0; index < 4; index++)
+        {
+            var fixture = NoteMaterialUploadStoreTests.Fixture.Create(160 + index);
+            await Upload(fixture);
+            submitted.Add(fixture);
+        }
+
+        var conflictNote = Guid.NewGuid();
+        var conflictBase = NoteMaterialUploadStoreTests.Fixture.Create(noteId: conflictNote);
+        await Upload(conflictBase);
+        var conflictCandidate = NoteMaterialUploadStoreTests.Fixture.Create(noteId: conflictNote);
+        await Upload(conflictCandidate);
+
+        var uploading = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(uploading);
+        var emptyUploading = NoteMaterialUploadStoreTests.Fixture.Create(Array.Empty<int>());
+        await Begin(emptyUploading);
+        var expiredUploading = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(expiredUploading);
+
+        var recycledNote = Guid.NewGuid();
+        var recycledSubmitted = NoteMaterialUploadStoreTests.Fixture.Create(noteId: recycledNote);
+        await Upload(recycledSubmitted);
+        var recycledUploading = NoteMaterialUploadStoreTests.Fixture.Create(noteId: recycledNote);
+        await Begin(recycledUploading);
+        using (var scope = _factory.Services.CreateScope())
+            await scope.ServiceProvider.GetRequiredService<NoteMaterialUploadStore>()
+                .RecycleAsync(_owner, recycledNote, expectedRevision: null);
+
+        var submittedExpected = new[]
+        {
+            submitted[0].Request.VersionId, submitted[1].Request.VersionId,
+            submitted[2].Request.VersionId, submitted[3].Request.VersionId,
+            conflictBase.Request.VersionId, conflictCandidate.Request.VersionId
+        };
+        var expected = submittedExpected.Concat(new[]
+        {
+            uploading.Request.VersionId, emptyUploading.Request.VersionId
+        }).ToArray();
+        var phases = new Dictionary<Guid, string>
+        {
+            [submitted[0].Request.VersionId] = "Uploaded",
+            [submitted[1].Request.VersionId] = "Uploaded",
+            [submitted[2].Request.VersionId] = "Uploaded",
+            [submitted[3].Request.VersionId] = "Uploaded",
+            [conflictBase.Request.VersionId] = "Uploaded",
+            [conflictCandidate.Request.VersionId] = "Conflict",
+            [uploading.Request.VersionId] = "Uploading",
+            [emptyUploading.Request.VersionId] = "Uploading",
+            [recycledSubmitted.Request.VersionId] = "Uploaded",
+            [recycledUploading.Request.VersionId] = "Uploading"
+        };
+
+        var ledgerPath = Path.Combine(_root, "materials", _owner.ToString("D"), "ledger.json");
+        var ledger = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
+        var createdAt = DateTimeOffset.Parse("2026-12-01T00:00:20Z");
+        foreach (var versionId in expected
+                     .Concat(new[] { recycledSubmitted.Request.VersionId, recycledUploading.Request.VersionId,
+                         expiredUploading.Request.VersionId }))
+        {
+            ledger["versions"]![versionId.ToString("D")]!["createdAt"] = createdAt.ToString("O");
+            createdAt = createdAt.AddSeconds(-1);
+        }
+        ledger["versions"]![expiredUploading.Request.VersionId.ToString("D")]!["expiresAt"] =
+            DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O");
+        await File.WriteAllTextAsync(ledgerPath, ledger.ToJsonString(Json));
+        var ledgerBytes = await File.ReadAllBytesAsync(ledgerPath);
+
+        async Task<List<NoteAsrSourcesDto>> ReadPagesAsync(string query, int total)
+        {
+            var pages = new List<NoteAsrSourcesDto>();
+            for (var offset = 0; offset < total; offset += 2)
+            {
+                var page = await Data<NoteAsrSourcesDto>(
+                    await _client.GetAsync($"{Route}/sources?offset={offset}&limit=2{query}"));
+                Assert.Equal(total, page.Total);
+                pages.Add(page);
+            }
+            return pages;
+        }
+
+        var defaultPages = await ReadPagesAsync("", submittedExpected.Length);
+        var defaultItems = defaultPages.SelectMany(page => page.Items).ToArray();
+        Assert.Equal(submittedExpected, defaultItems.Select(item => item.VersionId));
+        Assert.Equal(new[] { "Uploaded", "Uploaded", "Uploaded", "Uploaded", "Uploaded", "Conflict" },
+            defaultItems.Select(item => item.Phase));
+        Assert.DoesNotContain(defaultItems, item => item.Phase == "Uploading");
+        Assert.DoesNotContain(defaultItems, item =>
+            item.VersionId == recycledSubmitted.Request.VersionId ||
+            item.VersionId == recycledUploading.Request.VersionId ||
+            item.VersionId == expiredUploading.Request.VersionId);
+
+        var explicitFalse = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+            Route + "/sources?offset=0&limit=50&includeUploading=false"));
+        Assert.Equal(submittedExpected.Length, explicitFalse.Total);
+        Assert.Equal(submittedExpected, explicitFalse.Items.Select(item => item.VersionId));
+
+        var includedPages = await ReadPagesAsync("&includeUploading=true", expected.Length);
+        var included = includedPages.SelectMany(page => page.Items).ToArray();
+        Assert.Equal(expected, included.Select(item => item.VersionId));
+        Assert.Equal(expected.Length, included.Select(item => item.VersionId).Distinct().Count());
+        Assert.All(included, item => Assert.Equal(phases[item.VersionId], item.Phase));
+        var storedLedger = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
+        Assert.All(included, item => Assert.Equal(
+            storedLedger["versions"]![item.VersionId.ToString("D")]!["phase"]!.GetValue<string>(),
+            item.Phase));
+        Assert.DoesNotContain(included, item =>
+            item.VersionId == recycledSubmitted.Request.VersionId ||
+            item.VersionId == recycledUploading.Request.VersionId ||
+            item.VersionId == expiredUploading.Request.VersionId);
+        // Source reads no longer mutate the ledger: the expired row stays until a write or
+        // maintenance path prunes it, and no deletion intent is added on this path.
+        Assert.True(storedLedger["versions"]!.AsObject()
+            .ContainsKey(expiredUploading.Request.VersionId.ToString("D")));
+        Assert.Empty(storedLedger["deletions"]!.AsArray());
+        Assert.Equal(ledgerBytes, await File.ReadAllBytesAsync(ledgerPath));
+
+        var uploadingItem = Assert.Single(included, item => item.VersionId == uploading.Request.VersionId);
+        Assert.Equal(1, uploadingItem.Recordings);
+        Assert.Equal(160L, uploadingItem.TotalSamples);
+        Assert.Equal(NoteAsrPlan.SampleRate, uploadingItem.SampleRate);
+        var emptyItem = Assert.Single(included, item => item.VersionId == emptyUploading.Request.VersionId);
+        Assert.Equal(0, emptyItem.Recordings);
+        Assert.Equal(0L, emptyItem.TotalSamples);
+        Assert.Equal(NoteAsrPlan.SampleRate, emptyItem.SampleRate);
+
+        var other = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "uploading-source-other");
+        using var otherClient = AuthRegistrationTestHost.Authed(_factory, other.AccessToken);
+        var otherSubmitted = NoteMaterialUploadStoreTests.Fixture.Create();
+        await UploadAs(other.UserId, otherSubmitted);
+        var otherUploading = NoteMaterialUploadStoreTests.Fixture.Create();
+        await BeginAs(other.UserId, otherUploading);
+        var otherSources = await Data<NoteAsrSourcesDto>(await otherClient.GetAsync(
+            Route + "/sources?offset=0&limit=50&includeUploading=true"));
+        Assert.Equal(2, otherSources.Total);
+        Assert.Contains(otherSources.Items, item => item.VersionId == otherSubmitted.Request.VersionId);
+        Assert.Contains(otherSources.Items, item => item.VersionId == otherUploading.Request.VersionId);
+        Assert.DoesNotContain(otherSources.Items, item => item.VersionId == uploading.Request.VersionId ||
+            item.VersionId == submitted[0].Request.VersionId);
+        Assert.DoesNotContain(included, item => item.VersionId == otherSubmitted.Request.VersionId ||
+            item.VersionId == otherUploading.Request.VersionId);
+
+        using var anonymous = _factory.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await anonymous.GetAsync(Route + "/sources?includeUploading=true")).StatusCode);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            var owner = await db.Users.SingleAsync(x => x.Id == _owner);
+            owner.IsActive = false;
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await _client.GetAsync(Route + "/sources?includeUploading=true")).StatusCode);
+    }
+
+    [SkippableFact]
+    public async Task DefaultSourcesSucceedWithoutPruneWritesWhenExpiredUploadingIsUnwritable()
+    {
+        Skip.If(OperatingSystem.IsWindows(),
+            "POSIX directory permissions are required to block new ledger files");
+        var submitted = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Upload(submitted);
+        var expired = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(expired);
+        var ledgerPath = LedgerPath();
+        await ExpireUploadingAsync(ledgerPath, expired.Request.VersionId);
+        var ledgerBefore = await File.ReadAllBytesAsync(ledgerPath);
+
+        NoteAsrSourcesDto defaultSources = null!;
+        NoteAsrSourcesDto explicitFalse = null!;
+        await WithReadOnlyFolderAsync(Path.GetDirectoryName(ledgerPath)!, async () =>
+        {
+            defaultSources = await Data<NoteAsrSourcesDto>(await _client.GetAsync(Route + "/sources"));
+            explicitFalse = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+                Route + "/sources?offset=0&limit=50&includeUploading=false"));
+        });
+
+        Assert.Equal(1, defaultSources.Total);
+        var defaultItem = Assert.Single(defaultSources.Items);
+        Assert.Equal(submitted.Request.VersionId, defaultItem.VersionId);
+        Assert.Equal("Uploaded", defaultItem.Phase);
+        Assert.Equal(1, explicitFalse.Total);
+        Assert.Equal(submitted.Request.VersionId, Assert.Single(explicitFalse.Items).VersionId);
+        Assert.DoesNotContain(defaultSources.Items.Concat(explicitFalse.Items),
+            item => item.Phase == "Uploading" || item.VersionId == expired.Request.VersionId);
+        Assert.Equal(ledgerBefore, await File.ReadAllBytesAsync(ledgerPath));
+    }
+
+    [SkippableFact]
+    public async Task IncludeUploadingExcludesExpiredRowsOnUnprunedLedgerWhenCleanupCannotWrite()
+    {
+        Skip.If(OperatingSystem.IsWindows(),
+            "POSIX directory permissions are required to block new ledger files");
+        var submitted = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Upload(submitted);
+        var uploading = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(uploading);
+        var expired = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(expired);
+        var ledgerPath = LedgerPath();
+        await ExpireUploadingAsync(ledgerPath, expired.Request.VersionId);
+
+        NoteAsrSourcesDto sources = null!;
+        await WithReadOnlyFolderAsync(Path.GetDirectoryName(ledgerPath)!, async () =>
+        {
+            sources = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+                Route + "/sources?offset=0&limit=50&includeUploading=true"));
+        });
+
+        Assert.Equal(2, sources.Total);
+        Assert.Contains(sources.Items, item =>
+            item.VersionId == submitted.Request.VersionId && item.Phase == "Uploaded");
+        Assert.Contains(sources.Items, item =>
+            item.VersionId == uploading.Request.VersionId && item.Phase == "Uploading");
+        Assert.DoesNotContain(sources.Items, item => item.VersionId == expired.Request.VersionId);
+    }
+
+    [SkippableFact]
+    public async Task ConsecutiveSourceQueriesSucceedWhenPendingDeletionCannotBePurged()
+    {
+        Skip.If(OperatingSystem.IsWindows(),
+            "POSIX directory permissions are required to block physical deletion");
+        var submitted = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Upload(submitted);
+        var uploading = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(uploading);
+        var expired = NoteMaterialUploadStoreTests.Fixture.Create(160);
+        await Begin(expired);
+        var ledgerPath = LedgerPath();
+        await ExpireUploadingAsync(ledgerPath, expired.Request.VersionId);
+        await MoveVersionToDeletionsAsync(ledgerPath, expired.Request.VersionId);
+        var ledgerBefore = await File.ReadAllBytesAsync(ledgerPath);
+        var expiredFolder = Path.Combine(_root, "materials", _owner.ToString("D"),
+            expired.Request.VersionId.ToString("D"));
+
+        NoteAsrSourcesDto defaultSources = null!;
+        NoteAsrSourcesDto explicitFalse = null!;
+        NoteAsrSourcesDto included = null!;
+        await WithReadOnlyFolderAsync(expiredFolder, async () =>
+        {
+            defaultSources = await Data<NoteAsrSourcesDto>(await _client.GetAsync(Route + "/sources"));
+            explicitFalse = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+                Route + "/sources?offset=0&limit=50&includeUploading=false"));
+            included = await Data<NoteAsrSourcesDto>(await _client.GetAsync(
+                Route + "/sources?offset=0&limit=50&includeUploading=true"));
+        });
+
+        Assert.Equal(1, defaultSources.Total);
+        var defaultItem = Assert.Single(defaultSources.Items);
+        Assert.Equal(submitted.Request.VersionId, defaultItem.VersionId);
+        Assert.Equal("Uploaded", defaultItem.Phase);
+        Assert.Equal(1, explicitFalse.Total);
+        Assert.Equal(submitted.Request.VersionId, Assert.Single(explicitFalse.Items).VersionId);
+        Assert.DoesNotContain(defaultSources.Items.Concat(explicitFalse.Items),
+            item => item.Phase == "Uploading" || item.VersionId == expired.Request.VersionId);
+
+        Assert.Equal(2, included.Total);
+        Assert.Contains(included.Items, item =>
+            item.VersionId == submitted.Request.VersionId && item.Phase == "Uploaded");
+        Assert.Contains(included.Items, item =>
+            item.VersionId == uploading.Request.VersionId && item.Phase == "Uploading");
+        Assert.DoesNotContain(included.Items, item => item.VersionId == expired.Request.VersionId);
+
+        Assert.Equal(ledgerBefore, await File.ReadAllBytesAsync(ledgerPath));
+        var ledgerAfter = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
+        var expiredKey = expired.Request.VersionId.ToString("D");
+        Assert.False(ledgerAfter["versions"]!.AsObject().ContainsKey(expiredKey));
+        Assert.Equal(new[] { expiredKey },
+            ledgerAfter["deletions"]!.AsArray().Select(node => node!.GetValue<string>()));
+        Assert.True(File.Exists(Path.Combine(expiredFolder, "request.json")));
     }
 
     [Fact]
@@ -158,6 +542,79 @@ public sealed class NoteAsrTests : IAsyncLifetime
         await Run(task.TaskId); Assert.Equal(2, _calls); Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
     }
 
+    [Fact]
+    public async Task RetrySupersedesAnInFlightAdaptiveCallAndTheOldResultCannotOverwriteTheNewStep()
+    {
+        _block = true;
+        var multimodal = await Data<AiModelDto>(await _client.PostAsJsonAsync("/api/v1/ai/models",
+            new SaveAiModelRequest("多模态恢复竞态", _provider.Urls.Single() + "/v1/",
+                "mimo-v2.6-flash", true, [AiModelCapability.Transcription], 30, 1024,
+                "synthetic-multimodal-key", AsrPresetId: "mimo-multimodal")));
+        var current = await Data<NoteAsrRouteConfigDto>(await _client.GetAsync(
+            "/api/v1/native-notes/asr-routing/config"));
+        var routeConfig = await Data<NoteAsrRouteConfigDto>(await _client.PutAsJsonAsync(
+            "/api/v1/native-notes/asr-routing/config", new UpdateNoteAsrRouteConfigRequest(
+                current.Revision, NoteAsrRoute.CloudMultimodal, null, null, multimodal.Id, "batch-v1")));
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 60);
+        await Upload(fixture);
+        var consent = new AiAsrDestinationConsent(multimodal.Id, multimodal.Revision,
+            multimodal.BaseUrl + "chat/completions", "mimo-multimodal", "1", true);
+        var start = new StartNoteAsrRequest(Guid.NewGuid(), _owner, fixture.Request.VersionId,
+            consent, "zh", new NoteAsrRouteConsent(NoteAsrRoute.CloudMultimodal,
+                routeConfig.Revision, routeConfig.ConsentVersion, true,
+                NoteAsrExecutionMode.Realtime));
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, start));
+
+        var running = Run(task.TaskId);
+        Assert.True(await WaitForRunningChild(task.TaskId, TimeSpan.FromSeconds(10)));
+        await _started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var stopped = await Data<NoteAsrTaskDto>(await _client.PostAsync(
+            $"{Route}/{task.TaskId}/stop", null));
+        Assert.True(stopped.StopRequested);
+        var checkpoint = JsonNode.Parse(await File.ReadAllTextAsync(TaskPath(task.TaskId)))!;
+        var stepBefore = checkpoint["steps"]![0]!;
+        var epochBefore = stepBefore["executionEpoch"]!.GetValue<string>();
+        // Simulate the checkpoint already recording the provider failure while the old call is
+        // still blocked in flight. Retry must supersede this execution, not wait for its result.
+        stepBefore["attempts"]![0]!["status"] = "Failed";
+        stepBefore["attempts"]![0]!["errorMessage"] = "模拟供应商返回前已记录失败";
+        await File.WriteAllTextAsync(TaskPath(task.TaskId), checkpoint.ToJsonString());
+        var retried = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/retry", new RetryNoteAsrRequest(Guid.NewGuid(), _owner,
+                stopped.Revision, [0], consent, true)));
+        Assert.Equal("Queued", retried.Phase);
+        var afterRetry = JsonNode.Parse(await File.ReadAllTextAsync(TaskPath(task.TaskId)))!;
+        var step = afterRetry["steps"]![0]!;
+        Assert.NotEqual(epochBefore, step["executionEpoch"]!.GetValue<string>());
+        Assert.Equal(2, step["attempts"]!.AsArray().Count);
+        Assert.Equal("Failed", step["attempts"]![0]!["status"]!.GetValue<string>());
+        Assert.Equal("Queued", step["attempts"]![1]!["status"]!.GetValue<string>());
+
+        _release.TrySetResult();
+        await running;
+
+        var settledByOldExecution = await Get(task.TaskId);
+        Assert.Equal("Queued", settledByOldExecution.Phase);
+        var afterOld = JsonNode.Parse(await File.ReadAllTextAsync(TaskPath(task.TaskId)))!;
+        Assert.Equal("Failed",
+            afterOld["steps"]![0]!["attempts"]![0]!["status"]!.GetValue<string>());
+        Assert.Equal("Queued",
+            afterOld["steps"]![0]!["attempts"]![1]!["status"]!.GetValue<string>());
+
+        _block = false;
+        await Run(task.TaskId);
+        var completed = await Get(task.TaskId);
+        Assert.Equal("Succeeded", completed.Phase);
+        Assert.Equal(2, _calls);
+        var segment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.Equal("Succeeded", segment.Status);
+        Assert.Contains("合成分片转写 2", segment.Transcript);
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        Assert.Single(await db.NoteAsrSegmentEvidence.Where(x => x.OwnerId == _owner &&
+            x.TaskId == task.TaskId).ToListAsync());
+    }
+
     [Theory]
     [InlineData(100)]
     [InlineData(180)]
@@ -176,6 +633,134 @@ public sealed class NoteAsrTests : IAsyncLifetime
         Assert.Equal(2, all.Select(x => x.RecordingId).Distinct().Count());
         Assert.Equal(0, all[minutes / 2].RecordingOffsetSamples);
         Assert.All(all, x => Assert.Equal(0, x.SourceOffsetSamples)); Assert.Equal(task.TotalSamples, task.CompletedSamples);
+    }
+
+    [Fact]
+    public async Task RecordingScopedSegmentsReturnOnlySelectedRecordingInPlanOrderWithBoundaries()
+    {
+        var fixture = LongFixture(4);
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        await Run(task.TaskId);
+        Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
+
+        var recordings = RecordingIds(fixture);
+        Assert.Equal(2, recordings.Length);
+        var full = await Segments(task.TaskId);
+        Assert.Equal(4, full.Total);
+        Assert.Equal(new[] { recordings[0], recordings[0], recordings[1], recordings[1] },
+            full.Items.Select(x => x.RecordingId));
+
+        var first = await RecordingSegments(_owner, task.TaskId, recordings[0]);
+        Assert.Equal(2, first.Total);
+        Assert.Equal(0, first.Offset);
+        Assert.Equal(new[] { recordings[0], recordings[0] }, first.Items.Select(x => x.RecordingId));
+        Assert.Equal(new[] { 0, 1 }, first.Items.Select(x => x.Index));
+        Assert.Equal(new[] { 0L, 960_000L }, first.Items.Select(x => x.RecordingOffsetSamples));
+        Assert.Equal(new[] { 0L, 960_000L }, first.Items.Select(x => x.TimelineOffsetSamples));
+        Assert.Equal(new[] { 960_000L, 960_000L }, first.Items.Select(x => x.Samples));
+        Assert.Equal("合成分片转写 1\n合成分片转写 2",
+            string.Join("\n", first.Items.Select(x => x.Transcript)));
+        Assert.DoesNotContain(first.Items, x => x.RecordingId == recordings[1]);
+
+        var second = await RecordingSegments(_owner, task.TaskId, recordings[1]);
+        Assert.Equal(2, second.Total);
+        Assert.Equal(new[] { recordings[1], recordings[1] }, second.Items.Select(x => x.RecordingId));
+        Assert.Equal(new[] { 2, 3 }, second.Items.Select(x => x.Index));
+        Assert.Equal(new[] { 0L, 960_000L }, second.Items.Select(x => x.RecordingOffsetSamples));
+        Assert.Equal(new[] { 1_920_000L, 2_880_000L }, second.Items.Select(x => x.TimelineOffsetSamples));
+        Assert.Equal("合成分片转写 3\n合成分片转写 4",
+            string.Join("\n", second.Items.Select(x => x.Transcript)));
+        Assert.DoesNotContain(second.Items, x => x.RecordingId == recordings[0]);
+
+        var secondPage = await RecordingSegments(_owner, task.TaskId, recordings[0], offset: 1, limit: 1);
+        Assert.Equal(2, secondPage.Total);
+        Assert.Equal(1, secondPage.Offset);
+        var paged = Assert.Single(secondPage.Items);
+        Assert.Equal(1, paged.Index);
+        Assert.Equal(960_000L, paged.RecordingOffsetSamples);
+        Assert.Equal("合成分片转写 2", paged.Transcript);
+
+        var unchanged = await Segments(task.TaskId);
+        Assert.Equal(full.Total, unchanged.Total);
+        Assert.Equal(full.Items.Select(x => x.Index), unchanged.Items.Select(x => x.Index));
+    }
+
+    [Fact]
+    public async Task RecordingScopedSegmentsKeepEmptyAndNullTranscriptsForTheSelectedRecording()
+    {
+        var fixture = LongFixture(2);
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        await Run(task.TaskId);
+        var recordings = RecordingIds(fixture);
+        Assert.Equal(2, recordings.Length);
+
+        var checkpoint = JsonNode.Parse(await File.ReadAllTextAsync(TaskPath(task.TaskId)))!;
+        var firstAttempt = checkpoint["steps"]![0]!["attempts"]![0]!;
+        var secondAttempt = checkpoint["steps"]![1]!["attempts"]![0]!;
+        var secondLogId = Guid.Parse(secondAttempt["logId"]!.GetValue<string>());
+        firstAttempt["logId"] = null;
+        await File.WriteAllTextAsync(TaskPath(task.TaskId), checkpoint.ToJsonString());
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            var log = await db.AiRequestLogs.SingleAsync(x => x.Id == secondLogId);
+            log.ResponseText = "";
+            await db.SaveChangesAsync();
+        }
+
+        var first = await RecordingSegments(_owner, task.TaskId, recordings[0]);
+        var empty = Assert.Single(first.Items);
+        Assert.Equal(recordings[0], empty.RecordingId);
+        Assert.Equal("Succeeded", empty.Status);
+        Assert.Null(empty.Transcript);
+
+        var second = await RecordingSegments(_owner, task.TaskId, recordings[1]);
+        var blank = Assert.Single(second.Items);
+        Assert.Equal(recordings[1], blank.RecordingId);
+        Assert.Equal("Succeeded", blank.Status);
+        Assert.Equal("", blank.Transcript);
+    }
+
+    [Fact]
+    public async Task RecordingScopedSegmentsKeepExistingOwnerStatusAndUnknownRecordingBoundaries()
+    {
+        var fixture = LongFixture(2);
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        await Run(task.TaskId);
+        var recordings = RecordingIds(fixture);
+
+        var other = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "other-recording-viewer", "admin");
+        var foreign = await Assert.ThrowsAsync<DomainException>(() =>
+            RecordingSegments(other.UserId, task.TaskId, recordings[0]));
+        Assert.Equal(40401, foreign.ErrorCode);
+        using (var stranger = AuthRegistrationTestHost.Authed(_factory, other.AccessToken))
+        {
+            Assert.Equal(HttpStatusCode.NotFound,
+                (await stranger.GetAsync($"{Route}/{task.TaskId}/segments")).StatusCode);
+        }
+        using (var anonymous = _factory.CreateClient())
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized,
+                (await anonymous.GetAsync($"{Route}/{task.TaskId}/segments")).StatusCode);
+        }
+
+        var unknown = await Assert.ThrowsAsync<DomainException>(() =>
+            RecordingSegments(_owner, task.TaskId, Guid.NewGuid()));
+        Assert.Equal(40401, unknown.ErrorCode);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            var owner = await db.Users.SingleAsync(x => x.Id == _owner);
+            owner.IsActive = false;
+            await db.SaveChangesAsync();
+        }
+        var disabled = await Assert.ThrowsAsync<DomainException>(() =>
+            RecordingSegments(_owner, task.TaskId, recordings[0]));
+        Assert.Equal(40301, disabled.ErrorCode);
     }
 
     [Fact]
@@ -437,7 +1022,8 @@ public sealed class NoteAsrTests : IAsyncLifetime
         using var scope = _factory.Services.CreateScope();
         var dispatch = new NoteAsrDispatchJob(
             scope.ServiceProvider.GetRequiredService<NoteAsrTaskStore>(),
-            scope.ServiceProvider.GetRequiredService<NoteAsrService>(), jobs,
+            scope.ServiceProvider.GetRequiredService<NoteAsrService>(),
+            scope.ServiceProvider.GetRequiredService<NoteMaterialUploadStore>(), jobs,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<NoteAsrDispatchJob>.Instance);
         await dispatch.RunAsync(default);
         var job = Assert.Single(jobs.Items); Assert.Equal(typeof(NoteAsrJob), job.Type);
@@ -519,6 +1105,410 @@ public sealed class NoteAsrTests : IAsyncLifetime
             .NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == task.AttemptId);
         Assert.Equal(1, attempt.CompletedSegments);
         Assert.Equal("Succeeded", attempt.State);
+    }
+
+    [Fact]
+    public async Task AdaptiveCheckpointFailureCompensatesEvidenceAndRetryBindsFreshRequestAndEpoch()
+    {
+        _truncateFirst = true;
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 60);
+        await Upload(fixture);
+        var (task, consent) = await StartMultimodalAsync(fixture, "多模态检查点失败");
+        var tasks = _factory.Services.GetRequiredService<NoteAsrTaskStore>();
+        var injected = 0;
+        tasks.CheckpointWriteFailureForTests = state =>
+            state.Steps.Any(x => x.Current.Status == "Succeeded" && x.Current.EvidenceId is not null) &&
+            Interlocked.Exchange(ref injected, 1) == 0
+                ? new IOException("synthetic checkpoint write failure")
+                : null;
+
+        await Run(task.TaskId);
+        tasks.CheckpointWriteFailureForTests = null;
+
+        Assert.Equal(1, injected);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            Assert.Empty(await db.NoteAsrSegmentEvidence.Where(x => x.OwnerId == _owner &&
+                x.TaskId == task.TaskId).ToListAsync());
+        }
+        var failed = await Get(task.TaskId);
+        Assert.True(failed.StopRequested);
+        var failedSegment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.NotEqual("Succeeded", failedSegment.Status);
+        Assert.Null(failedSegment.EvidenceId);
+
+        var beforeRetry = JsonNode.Parse(await File.ReadAllTextAsync(TaskPath(task.TaskId)))!;
+        var oldRequestId = beforeRetry["steps"]![0]!["attempts"]![0]!["requestId"]!.GetValue<Guid>();
+        var oldEpoch = beforeRetry["steps"]![0]!["executionEpoch"]!.GetValue<Guid>();
+        var retried = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/retry", new RetryNoteAsrRequest(Guid.NewGuid(), _owner,
+                failed.Revision, [0], consent, true)));
+        Assert.Equal("Queued", retried.Phase);
+
+        var afterRetry = JsonNode.Parse(await File.ReadAllTextAsync(TaskPath(task.TaskId)))!;
+        var step = afterRetry["steps"]![0]!;
+        var newAttempt = step["attempts"]!.AsArray().Last()!;
+        var newRequestId = newAttempt["requestId"]!.GetValue<Guid>();
+        var newEpoch = step["executionEpoch"]!.GetValue<Guid>();
+        Assert.NotEqual(oldRequestId, newRequestId);
+        Assert.NotEqual(oldEpoch, newEpoch);
+
+        _truncateFirst = false;
+        _truncateCall = _calls + 1;
+        await Run(task.TaskId);
+        Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
+        var segment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.Equal("Succeeded", segment.Status);
+        Assert.Equal("adaptive", segment.ReceiptKind);
+        Assert.DoesNotContain("丢弃的截断尾段", segment.Transcript);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var evidence = await scope.ServiceProvider.GetRequiredService<PimDbContext>()
+                .NoteAsrSegmentEvidence.AsNoTracking().SingleAsync(x => x.OwnerId == _owner &&
+                    x.TaskId == task.TaskId);
+            Assert.Equal("adaptive:" + newRequestId.ToString("N"), evidence.ProviderHandle);
+            Assert.Contains(newEpoch.ToString("D"), evidence.CoverageJson);
+            Assert.DoesNotContain(oldRequestId.ToString("N"), evidence.CoverageJson);
+        }
+    }
+
+    [Fact]
+    public async Task RoutedProviderSuccessBeforeEvidenceCommitStaysRunningAndRecoversWithoutProviderCall()
+    {
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 60);
+        await Upload(fixture);
+        var (task, _) = await StartMultimodalAsync(fixture, "多模态证据提交窗口");
+        await Run(task.TaskId);
+        Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
+        Assert.Equal(1, _calls);
+
+        var store = _factory.Services.GetRequiredService<NoteAsrTaskStore>();
+        var committed = await store.ReadAsync(_owner, task.TaskId, CancellationToken.None);
+        Assert.NotNull(committed.Steps[0].Current.LogId);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            var attempt = await db.NoteAsrAttempts.SingleAsync(x => x.Id == task.AttemptId);
+            attempt.State = "Running";
+            attempt.CompletedSegments = 0;
+            db.NoteAsrSegmentEvidence.RemoveRange(await db.NoteAsrSegmentEvidence
+                .Where(x => x.OwnerId == _owner && x.TaskId == task.TaskId).ToListAsync());
+            await db.SaveChangesAsync();
+        }
+        _ = await store.UpdateAsync(_owner, task.TaskId, state =>
+        {
+            state.CompletionAcknowledged = false;
+            foreach (var step in state.Steps)
+            {
+                step.Current.Status = "Succeeded";
+                step.Current.ErrorMessage = null;
+                step.Current.EvidenceId = null;
+            }
+        }, CancellationToken.None);
+
+        var window = await store.ReadAsync(_owner, task.TaskId, CancellationToken.None);
+        Assert.Equal("Running", NoteAsrTaskStore.Describe(window).Phase);
+        Assert.True(NoteAsrTaskStore.Active(window));
+        Assert.Equal("Running", (await Get(task.TaskId)).Phase);
+
+        await Run(task.TaskId);
+
+        Assert.Equal(1, _calls);
+        Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
+        var segment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.Equal("Succeeded", segment.Status);
+        Assert.NotNull(segment.EvidenceId);
+    }
+
+    [Theory]
+    [InlineData(NoteAsrRoute.Local, "Succeeded", false)]
+    [InlineData(NoteAsrRoute.CloudAsr, "Failed", false)]
+    [InlineData(NoteAsrRoute.CloudMultimodal, "Failed", false)]
+    [InlineData(NoteAsrRoute.CloudAsr, "Succeeded", true)]
+    [InlineData(NoteAsrRoute.CloudAsr, "Incomplete", true)]
+    public void RecoverableRoutedCommitIsLimitedToCloudRealtimeReceiptWindows(
+        string route, string status, bool recoverable)
+    {
+        var state = new NoteAsrState
+        {
+            Owner = _owner,
+            Request = new StartNoteAsrRequest(Guid.NewGuid(), _owner, Guid.NewGuid(), null, "zh"),
+            Fingerprint = "routed-commit-window",
+            InputSha256 = "input",
+            ManifestSha256 = "manifest",
+            Route = route,
+            AttemptId = Guid.NewGuid(),
+            ExecutionMode = NoteAsrExecutionMode.Realtime,
+            Steps =
+            [
+                new NoteAsrStep
+                {
+                    Path = "segment.wav",
+                    Sha256 = "segment",
+                    Attempts = [new NoteAsrAttempt { Status = status }]
+                }
+            ]
+        };
+
+        Assert.Equal(recoverable, NoteAsrTaskStore.Active(state));
+        Assert.Equal(recoverable ? "Running" : "NeedsAttention",
+            NoteAsrTaskStore.Describe(state).Phase);
+    }
+
+    [Fact]
+    public async Task AdaptiveEvidenceLeftByAFailedCheckpointIsIgnoredAndReplacedAfterRetry()
+    {
+        _truncateFirst = true;
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 60);
+        await Upload(fixture);
+        var (task, consent) = await StartMultimodalAsync(fixture, "多模态旧证据隔离");
+        await Run(task.TaskId);
+        Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
+        Guid staleEvidenceId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            staleEvidenceId = (await scope.ServiceProvider.GetRequiredService<PimDbContext>()
+                .NoteAsrSegmentEvidence.AsNoTracking().SingleAsync(x => x.OwnerId == _owner &&
+                    x.TaskId == task.TaskId)).Id;
+        }
+
+        // Simulate a process crash after evidence commit but before the checkpoint write.
+        var path = TaskPath(task.TaskId);
+        var checkpoint = JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+        var step = checkpoint["steps"]![0]!;
+        step["attempts"]![0]!["evidenceId"] = null;
+        step["attempts"]![0]!["status"] = "Unknown";
+        step["attempts"]![0]!["errorMessage"] = "模拟 checkpoint 写入失败";
+        checkpoint["stopRequested"] = true;
+        checkpoint["completionAcknowledged"] = false;
+        await File.WriteAllTextAsync(path, checkpoint.ToJsonString());
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            var attempt = await db.NoteAsrAttempts.SingleAsync(x => x.Id == task.AttemptId);
+            attempt.State = "Unknown";
+            attempt.StopRequested = true;
+            attempt.UpdatedAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync();
+        }
+
+        var stale = await Get(task.TaskId);
+        Assert.True(stale.StopRequested);
+        var staleSegment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.NotEqual("Succeeded", staleSegment.Status);
+        Assert.Null(staleSegment.EvidenceId);
+
+        var beforeRetry = JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+        var oldRequestId = beforeRetry["steps"]![0]!["attempts"]![0]!["requestId"]!.GetValue<Guid>();
+        var oldEpoch = beforeRetry["steps"]![0]!["executionEpoch"]!.GetValue<Guid>();
+        _truncateFirst = false;
+        _truncateCall = _calls + 1;
+        var retried = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/retry", new RetryNoteAsrRequest(Guid.NewGuid(), _owner,
+                stale.Revision, [0], consent, true)));
+        Assert.Equal("Queued", retried.Phase);
+        await Run(task.TaskId);
+
+        Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
+        var segment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.Equal("Succeeded", segment.Status);
+        Assert.DoesNotContain("丢弃的截断尾段", segment.Transcript);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            var evidence = await db.NoteAsrSegmentEvidence.AsNoTracking()
+                .SingleAsync(x => x.OwnerId == _owner && x.TaskId == task.TaskId);
+            Assert.NotEqual(staleEvidenceId, evidence.Id);
+            var stepAfter = JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+            var newRequestId = stepAfter["steps"]![0]!["attempts"]!.AsArray().Last()!["requestId"]!
+                .GetValue<Guid>();
+            var newEpoch = stepAfter["steps"]![0]!["executionEpoch"]!.GetValue<Guid>();
+            Assert.Equal("adaptive:" + newRequestId.ToString("N"), evidence.ProviderHandle);
+            Assert.Contains(newEpoch.ToString("D"), evidence.CoverageJson);
+            Assert.DoesNotContain(oldRequestId.ToString("N"), evidence.CoverageJson);
+            Assert.NotEqual(oldEpoch, newEpoch);
+        }
+    }
+
+    [Fact]
+    public async Task AdaptiveConfigurationRejectionAfterPreparationPersistsTerminalAttemptWithoutProviderCall()
+    {
+        var multimodal = await Data<AiModelDto>(await _client.PostAsJsonAsync("/api/v1/ai/models",
+            new SaveAiModelRequest("多模态提示词缺失", _provider.Urls.Single() + "/v1/",
+                "mimo-v2.6-flash", true, [AiModelCapability.Transcription], 30, 1024,
+                "synthetic-multimodal-key", AsrPresetId: "mimo-multimodal")));
+        var current = await Data<NoteAsrRouteConfigDto>(await _client.GetAsync(
+            "/api/v1/native-notes/asr-routing/config"));
+        var routeConfig = await Data<NoteAsrRouteConfigDto>(await _client.PutAsJsonAsync(
+            "/api/v1/native-notes/asr-routing/config", new UpdateNoteAsrRouteConfigRequest(
+                current.Revision, NoteAsrRoute.CloudMultimodal, null, null, multimodal.Id, "batch-v1")));
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 60);
+        await Upload(fixture);
+        var consent = new AiAsrDestinationConsent(multimodal.Id, multimodal.Revision,
+            multimodal.BaseUrl + "chat/completions", "mimo-multimodal", "1", true);
+        var start = new StartNoteAsrRequest(Guid.NewGuid(), _owner, fixture.Request.VersionId, consent, "zh",
+            new NoteAsrRouteConsent(NoteAsrRoute.CloudMultimodal, routeConfig.Revision,
+                routeConfig.ConsentVersion, true, NoteAsrExecutionMode.Realtime));
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, start));
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            var attempt = await db.NoteAsrAttempts.SingleAsync(x => x.Id == task.AttemptId);
+            attempt.PromptRendered = null;
+            attempt.PromptSha256 = null;
+            attempt.PromptRevision = null;
+            attempt.PromptTemplateSha256 = null;
+            attempt.PromptTemplateRevision = null;
+            await db.SaveChangesAsync();
+        }
+
+        await Run(task.TaskId);
+
+        Assert.Equal(0, _calls);
+        Assert.True((await Get(task.TaskId)).StopRequested);
+        var segment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.Equal("Blocked", segment.Status);
+        Assert.DoesNotContain(segment.Attempts, x => x.Status == "Running");
+        Assert.DoesNotContain(segment.Attempts, x => x.Status == "Unknown");
+        Assert.All(segment.Attempts, x => Assert.DoesNotContain("http",
+            (x.ErrorMessage ?? "").ToLowerInvariant()));
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            Assert.Equal(0, await db.AiRequestLogs.CountAsync(x => x.UserId == _owner &&
+                x.SourceObjectId == task.TaskId.ToString()));
+            Assert.Equal("Failed", await db.NoteAsrAttempts.Where(x => x.Id == task.AttemptId)
+                .Select(x => x.State).SingleAsync());
+        }
+    }
+
+    [Fact]
+    public async Task AdaptiveStopAfterChildPreparationTerminalizesRunningAttemptAndKeepsTaskStopped()
+    {
+        _block = true;
+        var multimodal = await Data<AiModelDto>(await _client.PostAsJsonAsync("/api/v1/ai/models",
+            new SaveAiModelRequest("多模态停止竞态", _provider.Urls.Single() + "/v1/",
+                "mimo-v2.6-flash", true, [AiModelCapability.Transcription], 30, 1024,
+                "synthetic-multimodal-key", AsrPresetId: "mimo-multimodal")));
+        var current = await Data<NoteAsrRouteConfigDto>(await _client.GetAsync(
+            "/api/v1/native-notes/asr-routing/config"));
+        var routeConfig = await Data<NoteAsrRouteConfigDto>(await _client.PutAsJsonAsync(
+            "/api/v1/native-notes/asr-routing/config", new UpdateNoteAsrRouteConfigRequest(
+                current.Revision, NoteAsrRoute.CloudMultimodal, null, null, multimodal.Id, "batch-v1")));
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 60);
+        await Upload(fixture);
+        var consent = new AiAsrDestinationConsent(multimodal.Id, multimodal.Revision,
+            multimodal.BaseUrl + "chat/completions", "mimo-multimodal", "1", true);
+        var start = new StartNoteAsrRequest(Guid.NewGuid(), _owner, fixture.Request.VersionId, consent, "zh",
+            new NoteAsrRouteConsent(NoteAsrRoute.CloudMultimodal, routeConfig.Revision,
+                routeConfig.ConsentVersion, true, NoteAsrExecutionMode.Realtime));
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, start));
+
+        var running = Run(task.TaskId);
+        Assert.True(await WaitForRunningChild(task.TaskId, TimeSpan.FromSeconds(10)));
+        var stopped = await Data<NoteAsrTaskDto>(await _client.PostAsync(
+            $"{Route}/{task.TaskId}/stop", null));
+        Assert.True(stopped.StopRequested);
+        _release.TrySetResult();
+        await running;
+
+        var completed = await Get(task.TaskId);
+        Assert.True(completed.StopRequested);
+        Assert.Equal("Stopped", completed.Phase);
+        var segment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.DoesNotContain(segment.Attempts, x => x.Status is "Running" or "Unknown");
+        using var scope = _factory.Services.CreateScope();
+        var attempt = await scope.ServiceProvider.GetRequiredService<PimDbContext>()
+            .NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == task.AttemptId);
+        Assert.True(attempt.StopRequested);
+        Assert.Contains(attempt.State, new[] { "Succeeded", "Failed", "Cancelled" });
+        Assert.Equal(1, _calls);
+    }
+
+    [Fact]
+    public async Task RoutedCloudOpusDecodeFailureBlocksBeforeProviderWithoutUnknownOrRunningAttempt()
+    {
+        var multimodal = await Data<AiModelDto>(await _client.PostAsJsonAsync("/api/v1/ai/models",
+            new SaveAiModelRequest("多模态解码失败", _provider.Urls.Single() + "/v1/",
+                "mimo-v2.6-flash", true, [AiModelCapability.Transcription], 30, 1024,
+                "synthetic-multimodal-key", AsrPresetId: "mimo-multimodal")));
+        var current = await Data<NoteAsrRouteConfigDto>(await _client.GetAsync(
+            "/api/v1/native-notes/asr-routing/config"));
+        var routeConfig = await Data<NoteAsrRouteConfigDto>(await _client.PutAsJsonAsync(
+            "/api/v1/native-notes/asr-routing/config", new UpdateNoteAsrRouteConfigRequest(
+                current.Revision, NoteAsrRoute.CloudMultimodal, null, null, multimodal.Id, "batch-v1")));
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(audioSamples: 1600,
+            audio: OggOpusTestData.TinyOpus(), audioFormat: "opus");
+        await Upload(fixture);
+        var consent = new AiAsrDestinationConsent(multimodal.Id, multimodal.Revision,
+            multimodal.BaseUrl + "chat/completions", "mimo-multimodal", "1", true);
+        var start = new StartNoteAsrRequest(Guid.NewGuid(), _owner, fixture.Request.VersionId, consent, "zh",
+            new NoteAsrRouteConsent(NoteAsrRoute.CloudMultimodal, routeConfig.Revision,
+                routeConfig.ConsentVersion, true, NoteAsrExecutionMode.Realtime));
+
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, start));
+        await Run(task.TaskId);
+
+        Assert.Equal(0, _calls);
+        var view = await Get(task.TaskId);
+        Assert.True(view.StopRequested);
+        var segment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.Equal("Blocked", segment.Status);
+        Assert.DoesNotContain("Unknown", segment.Status);
+        var blocked = Assert.Single(segment.Attempts);
+        Assert.Equal("Blocked", blocked.Status);
+        Assert.DoesNotContain(_root, blocked.ErrorMessage ?? "");
+        Assert.DoesNotContain("missing-ffmpeg", blocked.ErrorMessage ?? "");
+        using var scope = _factory.Services.CreateScope();
+        var attempt = await scope.ServiceProvider.GetRequiredService<PimDbContext>()
+            .NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == task.AttemptId);
+        Assert.Equal("Failed", attempt.State);
+        Assert.Equal(0, attempt.CompletedSegments);
+        Assert.Equal(1, attempt.FailedSegments);
+    }
+
+    [Fact]
+    public async Task LegacyCloudOpusDecodeFailureBlocksBeforeProviderWithoutLeakingDecoderDetails()
+    {
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(audioSamples: 1600,
+            audio: OggOpusTestData.TinyOpus(), audioFormat: "opus");
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+
+        await Run(task.TaskId);
+
+        Assert.Equal(0, _calls);
+        Assert.True((await Get(task.TaskId)).StopRequested);
+        var segment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.Equal("Blocked", segment.Status);
+        var blocked = Assert.Single(segment.Attempts);
+        Assert.Equal("Blocked", blocked.Status);
+        Assert.DoesNotContain(_root, blocked.ErrorMessage ?? "");
+        Assert.DoesNotContain("missing-ffmpeg", blocked.ErrorMessage ?? "");
+    }
+
+    [Fact]
+    public async Task LegacyCloudWavReadFailureBlocksBeforeProviderWithoutUnknownOrLeakedPath()
+    {
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create();
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        var part = Path.Combine(_root, "binary", _owner.ToString("D"), "note-parts",
+            fixture.Request.VersionId.ToString("D"),
+            NoteMaterialManifestValidator.Hash("5/0") + ".blob");
+        Assert.True(File.Exists(part));
+        File.Delete(part);
+
+        await Run(task.TaskId);
+
+        Assert.Equal(0, _calls);
+        Assert.True((await Get(task.TaskId)).StopRequested);
+        var segment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.Equal("Blocked", segment.Status);
+        var blocked = Assert.Single(segment.Attempts);
+        Assert.Equal("Blocked", blocked.Status);
+        Assert.DoesNotContain(_root, blocked.ErrorMessage ?? "");
     }
 
     [Fact]
@@ -653,6 +1643,27 @@ public sealed class NoteAsrTests : IAsyncLifetime
                 current.Revision, NoteAsrRoute.Local, "local-model", "r1", null, "local-v1")));
     }
 
+    private async Task<(NoteAsrTaskDto Task, AiAsrDestinationConsent Consent)> StartMultimodalAsync(
+        NoteMaterialUploadStoreTests.Fixture fixture, string name)
+    {
+        var multimodal = await Data<AiModelDto>(await _client.PostAsJsonAsync("/api/v1/ai/models",
+            new SaveAiModelRequest(name, _provider.Urls.Single() + "/v1/",
+                "mimo-v2.6-flash", true, [AiModelCapability.Transcription], 30, 1024,
+                "synthetic-multimodal-key", AsrPresetId: "mimo-multimodal")));
+        var current = await Data<NoteAsrRouteConfigDto>(await _client.GetAsync(
+            "/api/v1/native-notes/asr-routing/config"));
+        var routeConfig = await Data<NoteAsrRouteConfigDto>(await _client.PutAsJsonAsync(
+            "/api/v1/native-notes/asr-routing/config", new UpdateNoteAsrRouteConfigRequest(
+                current.Revision, NoteAsrRoute.CloudMultimodal, null, null, multimodal.Id, "batch-v1")));
+        var consent = new AiAsrDestinationConsent(multimodal.Id, multimodal.Revision,
+            multimodal.BaseUrl + "chat/completions", "mimo-multimodal", "1", true);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route,
+            new StartNoteAsrRequest(Guid.NewGuid(), _owner, fixture.Request.VersionId, consent, "zh",
+                new NoteAsrRouteConsent(NoteAsrRoute.CloudMultimodal, routeConfig.Revision,
+                    routeConfig.ConsentVersion, true, NoteAsrExecutionMode.Realtime))));
+        return (task, consent);
+    }
+
     private sealed class RecordedJobs : Hangfire.IBackgroundJobClient
     {
         public List<Hangfire.Common.Job> Items { get; } = [];
@@ -711,6 +1722,12 @@ public sealed class NoteAsrTests : IAsyncLifetime
         static JsonObject Descriptor(string path, string kind, byte[] bytes, Guid recording) => new()
         { ["path"] = path, ["kind"] = kind, ["sizeBytes"] = bytes.Length, ["sha256"] = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), ["recordingId"] = recording.ToString("D") };
     }
+    private static Guid[] RecordingIds(NoteMaterialUploadStoreTests.Fixture fixture)
+    {
+        using var input = JsonDocument.Parse(fixture.Request.InputJson);
+        return input.RootElement.GetProperty("recordings").EnumerateArray()
+            .Select(x => x.GetProperty("id").GetGuid()).ToArray();
+    }
     private async Task Upload(NoteMaterialUploadStoreTests.Fixture fixture)
         => await UploadAs(_owner, fixture);
     private async Task UploadAs(Guid owner, NoteMaterialUploadStoreTests.Fixture fixture)
@@ -725,11 +1742,76 @@ public sealed class NoteAsrTests : IAsyncLifetime
             }
         await store.CompleteAsync(owner, fixture.Request.VersionId);
     }
+    private async Task Begin(NoteMaterialUploadStoreTests.Fixture fixture)
+        => await BeginAs(_owner, fixture);
+    private async Task BeginAs(Guid owner, NoteMaterialUploadStoreTests.Fixture fixture)
+        => await _factory.Services.GetRequiredService<NoteMaterialUploadStore>().BeginAsync(owner, fixture.Request);
     private async Task Run(Guid id) => await RunAs(_owner, id);
     private async Task RunAs(Guid owner, Guid id)
     { using var scope = _factory.Services.CreateScope(); await scope.ServiceProvider.GetRequiredService<NoteAsrJob>().RunAsync(owner, id, default); }
+    private async Task<bool> WaitForRunningChild(Guid id, TimeSpan timeout)
+    {
+        var tasks = _factory.Services.GetRequiredService<NoteAsrTaskStore>();
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            var state = await tasks.ReadAsync(_owner, id, CancellationToken.None);
+            if (state.Steps.SelectMany(x => x.Attempts).Any(HasRunningChild))
+                return true;
+            await Task.Delay(25);
+        }
+        return false;
+
+        static bool HasRunningChild(NoteAsrAttempt attempt) =>
+            attempt.Status == "Running" || attempt.Children.Any(HasRunningChild);
+    }
     private async Task<NoteAsrTaskDto> Get(Guid id) => await Data<NoteAsrTaskDto>(await _client.GetAsync($"{Route}/{id}"));
     private async Task<NoteAsrSegmentsDto> Segments(Guid id) => await Data<NoteAsrSegmentsDto>(await _client.GetAsync($"{Route}/{id}/segments"));
+    private string LedgerPath() =>
+        Path.Combine(_root, "materials", _owner.ToString("D"), "ledger.json");
+    private static async Task ExpireUploadingAsync(string ledgerPath, Guid versionId)
+    {
+        var ledger = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
+        ledger["versions"]![versionId.ToString("D")]!["expiresAt"] =
+            DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O");
+        await File.WriteAllTextAsync(ledgerPath, ledger.ToJsonString(Json));
+    }
+    private static async Task MoveVersionToDeletionsAsync(string ledgerPath, Guid versionId)
+    {
+        var ledger = JsonNode.Parse(await File.ReadAllTextAsync(ledgerPath))!.AsObject();
+        var key = versionId.ToString("D");
+        ledger["versions"]!.AsObject().Remove(key);
+        ledger["deletions"]!.AsArray().Add(key);
+        await File.WriteAllTextAsync(ledgerPath, ledger.ToJsonString(Json));
+    }
+    private static async Task WithReadOnlyFolderAsync(string path, Func<Task> action)
+    {
+        var original = File.GetUnixFileMode(path);
+        try
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            await action();
+        }
+        finally
+        {
+            File.SetUnixFileMode(path, original);
+        }
+    }
+    private async Task<NoteAsrSegmentsDto> RecordingSegments(Guid owner, Guid taskId, Guid recordingId,
+        int offset = 0, int limit = 20)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var service = new NoteAsrService(
+            scope.ServiceProvider.GetRequiredService<NoteAsrTaskStore>(),
+            scope.ServiceProvider.GetRequiredService<NoteMaterialUploadStore>(),
+            scope.ServiceProvider.GetRequiredService<PimDbContext>(),
+            new FixedCurrentUser(owner),
+            scope.ServiceProvider.GetRequiredService<AiAsrPresetRegistry>(),
+            scope.ServiceProvider.GetRequiredService<IConfiguration>(),
+            scope.ServiceProvider.GetRequiredService<ISecretProtector>(),
+            scope.ServiceProvider.GetRequiredService<NoteAsrRoutingService>());
+        return await service.SegmentsAsync(taskId, recordingId, offset, limit, CancellationToken.None);
+    }
     private string TaskPath(Guid id) => TaskPath(_owner, id);
     private string TaskPath(Guid owner, Guid id) => Path.Combine(_root, "materials", "asr-tasks", owner.ToString("D"), id.ToString("D") + ".json");
     private static async Task<T> Data<T>(HttpResponseMessage response)
@@ -738,5 +1820,11 @@ public sealed class NoteAsrTests : IAsyncLifetime
     {
         _release.TrySetResult(); _client?.Dispose(); if (_factory is not null) await _factory.DisposeAsync();
         if (_provider is not null) await _provider.DisposeAsync(); if (Directory.Exists(_root)) Directory.Delete(_root, true);
+    }
+
+    private sealed class FixedCurrentUser(Guid id) : ICurrentUserService
+    {
+        public Guid? UserId => id;
+        public string? Role => "user";
     }
 }

@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Pim.Infrastructure.Data;
 using Pim.Module.Files.Entities;
 using Pim.Module.Files.Providers.Abstractions;
+using Pim.Module.Files.Providers.Local;
 
 namespace Pim.Module.Files.Services;
 
@@ -162,43 +163,41 @@ public static class FileProviderLookup
         Guid userId,
         Guid? providerId,
         CancellationToken ct = default)
+        => await FindListScopeAsync(db, userId, providerId, ct)
+            ?? (await BuiltinLocalAccount.EnsureAsync(db, userId, ct)).Id;
+
+    // A null result requests first-use provisioning outside the listing's read snapshot.
+    internal static async Task<Guid?> FindListScopeAsync(
+        PimDbContext db, Guid userId, Guid? providerId, CancellationToken ct)
     {
+        var accounts = db.Set<FileProviderEntity>().AsNoTracking().Where(item => item.UserId == userId);
         if (providerId is { } explicitId)
         {
-            var row = await db.Set<FileProviderEntity>()
-                .AsNoTracking()
-                .Where(item => item.Id == explicitId && item.UserId == userId)
-                .Select(item => new { item.Status })
-                .FirstOrDefaultAsync(ct);
-            if (row is null)
-            {
-                throw new Pim.Core.Exceptions.DomainException(5320, "文件来源绑定不存在");
-            }
-
-            if (row.Status != "connected")
-            {
-                // 账号在但用不了：说清是「授权失效」，别让用户以为是文件没了
-                throw row.Status == "expired"
-                    ? new Pim.Core.Exceptions.DomainException(5322, "网盘授权已失效，请到设置页重新连接该账号")
-                    : new Pim.Core.Exceptions.DomainException(5321, "文件来源尚未完成绑定");
-            }
-
-            return explicitId;
+            accounts = accounts.Where(item => item.Id == explicitId);
+        }
+        else
+        {
+            var localId = LocalFileProvider.IdFor(userId);
+            accounts = accounts.Where(item => item.Id == localId
+                    || (item.Provider != LocalFileProvider.Key && item.Status == "connected"))
+                .OrderBy(item => item.Provider == LocalFileProvider.Key);
         }
 
-        var connected = await db.Set<FileProviderEntity>()
-            .Where(row => row.UserId == userId && row.Status == "connected" && row.Provider != "local")
-            .OrderByDescending(row => row.IsDefault)
-            .ThenBy(row => row.CreatedAt)
-            .Select(row => row.Id)
-            .ToListAsync(ct);
-
-        return connected.Count switch
+        // With the built-in fallback last, two rows suffice to detect an ambiguous cloud selection.
+        var candidates = await accounts.Select(item => new { item.Id, item.Provider, item.Status })
+            .Take(2).ToListAsync(ct);
+        if (candidates.Count == 0)
         {
-            0 => (await BuiltinLocalAccount.EnsureAsync(db, userId, ct)).Id,
-            1 => connected[0],
-            _ => throw new Pim.Core.Exceptions.DomainException(
-                5342, "存在多个网盘账号，请指定 providerId 后重试"),
-        };
+            if (providerId.HasValue) throw new Pim.Core.Exceptions.DomainException(5320, "文件来源绑定不存在");
+            return null;
+        }
+        if (candidates.Count == 2 && candidates[1].Provider != LocalFileProvider.Key)
+            throw new Pim.Core.Exceptions.DomainException(5342, "存在多个网盘账号，请指定 providerId 后重试");
+        var account = candidates[0];
+        if (account.Status != "connected")
+            throw account.Status == "expired"
+                ? new Pim.Core.Exceptions.DomainException(5322, "网盘授权已失效，请到设置页重新连接该账号")
+                : new Pim.Core.Exceptions.DomainException(5321, "文件来源尚未完成绑定");
+        return account.Id;
     }
 }
