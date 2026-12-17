@@ -11,13 +11,21 @@ const http = vi.hoisted(() => ({
   apiPost: vi.fn(),
   apiPut: vi.fn(),
 }))
-vi.mock('@/api/client', () => http)
+vi.mock('@/api/client', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/api/client')>(),
+  ...http,
+}))
 
 const ownerId = '11111111-1111-4111-8111-111111111111'
 const noteId = '22222222-2222-4222-8222-222222222222'
 const versionId = '33333333-3333-4333-8333-333333333333'
 const otherNoteId = '77777777-7777-4777-8777-777777777777'
 const otherVersionId = '88888888-8888-4888-8888-888888888888'
+const api = {
+  status: vi.fn(),
+  plan: vi.fn(),
+  start: vi.fn(),
+}
 let client: QueryClient
 const processing: NoteProcessingStatus = {
   processingId: '44444444-4444-4444-8444-444444444444',
@@ -125,12 +133,16 @@ function page(showVersionDetails = false) {
 
 beforeEach(() => {
   cleanup()
+  vi.clearAllMocks()
   http.apiGet.mockReset()
   http.apiPost.mockReset()
   http.apiPut.mockReset()
-  http.apiGet.mockImplementation((url: string) => Promise.resolve(
-    url.includes("/plan?") ? plan : processing,
-  ))
+  http.apiGet.mockImplementation((url: string) =>
+    url.includes('/plan?') ? api.plan() : api.status(),
+  )
+  http.apiPost.mockImplementation((_url: string, body: unknown) => api.start(body))
+  api.status.mockResolvedValue(processing)
+  api.plan.mockResolvedValue(plan)
 })
 
 it('hides raw processing state, backend reasons and diagnostics from ordinary users', async () => {
@@ -168,7 +180,7 @@ it('keeps raw processing state, backend reasons and diagnostics for admins', asy
 })
 
 it('binds the status payload to the exact note and version, and retries a mismatched read', async () => {
-  http.apiGet
+  api.status
     .mockResolvedValueOnce({ ...processing, versionId: otherVersionId })
     .mockResolvedValueOnce(processing)
   page(true)
@@ -183,11 +195,11 @@ it('binds the status payload to the exact note and version, and retries a mismat
 
   await userEvent.click(screen.getByRole('button', { name: '重试读取处理状态' }))
   expect(await screen.findByText('VendorOverallState')).toBeTruthy()
-  expect(http.apiGet).toHaveBeenCalledTimes(2)
+  expect(api.status).toHaveBeenCalledTimes(2)
 })
 
 it('rejects a start response for another note or version and retries with the original binding', async () => {
-  http.apiGet.mockResolvedValue({ ...processing, state: 'PendingProcessing' as NoteProcessingStatus['state'] })
+  api.status.mockResolvedValue({ ...processing, state: 'PendingProcessing' as NoteProcessingStatus['state'] })
   http.apiPost
     .mockResolvedValueOnce({ ...processing, noteId: otherNoteId })
     .mockResolvedValueOnce(processing)
@@ -203,7 +215,7 @@ it('rejects a start response for another note or version and retries with the or
   await waitFor(() => expect(screen.queryByText('发起未完成')).toBeNull())
   expect(http.apiPost).toHaveBeenLastCalledWith(
     '/api/v1/native-notes/processing/start',
-    { noteId, versionId },
+    expect.objectContaining({ noteId, versionId, consent: expect.objectContaining({ confirmed: true }) }),
   )
   expect(await screen.findByText('VendorOverallState')).toBeTruthy()
 })
@@ -221,7 +233,7 @@ it('N02_StartRetry_SuccessResponseUpdatesCacheAndProcessingState', async () => {
       waitingReason: null,
     },
   }
-  http.apiGet.mockResolvedValue({
+  api.status.mockResolvedValue({
     ...processing,
     state: 'PendingProcessing' as NoteProcessingStatus['state'],
     manualStartAvailable: true,
@@ -249,7 +261,7 @@ it('N02_StartRetry_SuccessResponseUpdatesCacheAndProcessingState', async () => {
   expect(http.apiPost).toHaveBeenCalledTimes(2)
   expect(http.apiPost).toHaveBeenLastCalledWith(
     '/api/v1/native-notes/processing/start',
-    { noteId, versionId },
+    expect.objectContaining({ noteId, versionId, consent: expect.objectContaining({ confirmed: true }) }),
   )
 })
 
@@ -293,7 +305,7 @@ it('shows the target, scope, cost and revision before sending the exact consent 
   await userEvent.click(button)
 
   expect(api.start).toHaveBeenCalledOnce()
-  expect(api.start).toHaveBeenCalledWith({
+  expect(http.apiPost).toHaveBeenCalledWith('/api/v1/native-notes/processing/start', {
     noteId,
     versionId,
     consent: {

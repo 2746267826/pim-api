@@ -832,6 +832,13 @@ export interface paths {
                     };
                     content?: never;
                 };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
                 426: components["responses"]["PimHttpsRequired"];
             };
         };
@@ -4822,6 +4829,80 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/native-notes/processing/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query: {
+                    noteId: string;
+                    versionId: string;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NoteProcessingPlanDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/native-notes/processing/preferences": {
         parameters: {
             query?: never;
@@ -7961,6 +8042,8 @@ export interface components {
             /** Format: uuid */
             attemptId?: string | null;
             backgroundProcessingAvailable?: boolean;
+            /** Format: uuid */
+            canonicalInitialTaskId?: string | null;
             /** Format: int64 */
             completedSamples: number;
             /** Format: int32 */
@@ -7972,6 +8055,7 @@ export interface components {
             /** Format: int32 */
             failedSegments: number;
             inputSha256: string;
+            isCanonicalInitial: boolean;
             language: string;
             manifestSha256: string;
             /** Format: uuid */
@@ -8262,11 +8346,14 @@ export interface components {
             asrTaskId?: string | null;
             awaitingAsr?: boolean;
             backgroundProcessingAvailable?: boolean;
+            /** Format: uuid */
+            canonicalInitialTaskId?: string | null;
             coverage: components["schemas"]["NoteDerivedCoverageDto"];
             /** Format: date-time */
             createdAt: string;
             destination: components["schemas"]["NoteDerivedGenerationConsent"];
             inputSha256: string;
+            isCanonicalInitial: boolean;
             issues: components["schemas"]["NoteDerivedIssueDto"][];
             manifestSha256: string;
             /** Format: uuid */
@@ -8486,6 +8573,22 @@ export interface components {
             headVersionId?: string | null;
             kind: components["schemas"]["NoteDerivedArtifactKind"];
         };
+        NoteProcessingAuthorizationDto: {
+            /** Format: uuid */
+            authorizationRevision: string;
+            confirmed: boolean;
+            costNotice: string;
+            materialScope: string;
+            materialScopeText: string;
+            possibleCharge: boolean;
+            possibleChargeAcknowledged: boolean;
+            purpose: string;
+            purposeText: string;
+            source: string;
+            /** Format: uuid */
+            standingAuthorizationRevision?: string | null;
+            targets: components["schemas"]["NoteProcessingTargetDto"][];
+        };
         NoteProcessingChainDto: {
             /** Format: int32 */
             completedItems: number;
@@ -8508,6 +8611,17 @@ export interface components {
         };
         /** @enum {string} */
         NoteProcessingChainState: "NotApplicable" | "WaitingForMaterial" | "WaitingForAsr" | "PendingStart" | "Queued" | "Running" | "Succeeded" | "NeedsAttention" | "Stopped";
+        NoteProcessingConsent: {
+            /** Format: uuid */
+            authorizationRevision: string;
+            confirmed: boolean;
+            costNotice: string;
+            materialScope: string;
+            possibleChargeAcknowledged: boolean;
+            purpose: string;
+            /** Format: uuid */
+            standingAuthorizationRevision?: string | null;
+        };
         NoteProcessingIssueDto: {
             code: string;
             message: string;
@@ -8518,10 +8632,51 @@ export interface components {
             key: string;
             state: string;
         };
+        NoteProcessingPlanDto: {
+            asrRequired: boolean;
+            /** Format: uuid */
+            authorizationRevision: string;
+            costNotice: string;
+            materialScope: string;
+            materialScopeText: string;
+            /** Format: uuid */
+            noteId: string;
+            possibleCharge: boolean;
+            purpose: string;
+            purposeText: string;
+            /** Format: uuid */
+            standingAuthorizationRevision?: string | null;
+            standingAuthorizationValid: boolean;
+            targets: components["schemas"]["NoteProcessingTargetDto"][];
+            /** Format: uuid */
+            versionId: string;
+        };
+        NoteProcessingPlanDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NoteProcessingPlanDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
         NoteProcessingPreferencesDto: {
             autoProcessingEnabled: boolean;
+            costNotice: string;
+            /** Format: uuid */
+            currentDefaultTargetRevision: string;
+            defaultTargets: string[];
+            materialScope: string;
+            materialScopeText: string;
+            possibleChargeAcknowledged: boolean;
+            purpose: string;
+            purposeText: string;
             /** Format: uuid */
             revision: string;
+            /** Format: uuid */
+            standingAuthorizationRevision?: string | null;
+            /** Format: uuid */
+            standingAuthorizationTargetRevision?: string | null;
+            standingAuthorizationValid: boolean;
         };
         NoteProcessingPreferencesDtoApiResponse: {
             /** Format: int32 */
@@ -8536,6 +8691,7 @@ export interface components {
         NoteProcessingStatusDto: {
             artifacts: components["schemas"]["NoteProcessingArtifactDto"][];
             asr: components["schemas"]["NoteProcessingChainDto"];
+            authorization?: components["schemas"]["NoteProcessingAuthorizationDto"] | null;
             autoProcessingEnabled: boolean;
             autoStarted: boolean;
             /** Format: date-time */
@@ -8565,6 +8721,25 @@ export interface components {
             message: string;
             /** Format: date-time */
             timestamp: string;
+        };
+        NoteProcessingTargetDto: {
+            endpoint?: string | null;
+            executionMode?: string | null;
+            kind: components["schemas"]["NoteProcessingTaskKind"];
+            model?: string | null;
+            /** Format: uuid */
+            modelId?: string | null;
+            modelName?: string | null;
+            /** Format: uuid */
+            modelRevision?: string | null;
+            paid: boolean;
+            presetId?: string | null;
+            presetVersion?: string | null;
+            required: boolean;
+            route?: string | null;
+            /** Format: uuid */
+            routeConfigRevision?: string | null;
+            routeConsentVersion?: string | null;
         };
         /** @enum {string} */
         NoteProcessingTaskKind: "Asr" | "Derived";
@@ -8775,7 +8950,11 @@ export interface components {
             revisionId: string;
         };
         SaveNoteProcessingPreferencesRequest: {
+            acknowledgePossibleCharge?: boolean;
             autoProcessingEnabled: boolean;
+            confirmStandingAuthorization?: boolean;
+            /** Format: uuid */
+            defaultTargetRevision?: string | null;
             /** Format: uuid */
             expectedRevision: string;
         };
@@ -8837,6 +9016,7 @@ export interface components {
             versionId: string;
         };
         StartNoteProcessingRequest: {
+            consent: components["schemas"]["NoteProcessingConsent"];
             /** Format: uuid */
             noteId: string;
             /** Format: uuid */
