@@ -428,33 +428,37 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseOwnerLease = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously);
-        var heldOwnerLease = store.WithOwnerLeaseAsync(_owner, async () =>
-        {
-            ownerLeaseEntered.TrySetResult(true);
-            await releaseOwnerLease.Task;
-            return true;
-        }, CancellationToken.None);
-        await ownerLeaseEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-
         var providerSendReached = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowProviderProbeReturn = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var timeoutObserved = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var timeoutRegistration = default(CancellationTokenRegistration);
-        var job = CreateJob(scope.ServiceProvider, preProviderSendProbe: (key, token) =>
+        var job = CreateJob(scope.ServiceProvider, preProviderSendProbe: async (key, token) =>
         {
             if (key == imageStep.Key)
             {
                 timeoutRegistration = token.Register(() => timeoutObserved.TrySetResult(true));
                 providerSendReached.TrySetResult(true);
+                await allowProviderProbeReturn.Task;
             }
-            return Task.CompletedTask;
         });
-        var run = job.RunAsync(_owner, task.TaskId, CancellationToken.None);
+        Task? run = null;
+        Task<bool>? heldOwnerLease = null;
 
         try
         {
+            run = job.RunAsync(_owner, task.TaskId, CancellationToken.None);
             await providerSendReached.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            heldOwnerLease = store.WithOwnerLeaseAsync(_owner, async () =>
+            {
+                ownerLeaseEntered.TrySetResult(true);
+                await releaseOwnerLease.Task;
+                return true;
+            }, CancellationToken.None);
+            await ownerLeaseEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            allowProviderProbeReturn.TrySetResult(true);
             await timeoutObserved.Task.WaitAsync(TimeSpan.FromSeconds(30));
             await Task.Delay(50);
             Assert.False(run.IsCompleted);
@@ -471,8 +475,11 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         }
         finally
         {
+            allowProviderProbeReturn.TrySetResult(true);
             timeoutRegistration.Dispose();
             releaseOwnerLease.TrySetResult(true);
+            if (heldOwnerLease is not null) await heldOwnerLease;
+            if (run is { IsCompleted: false }) await run.WaitAsync(TimeSpan.FromSeconds(30));
         }
 
         var completed = await store.ReadTaskAsync(_owner, task.TaskId, default);
