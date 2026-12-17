@@ -106,15 +106,31 @@ public sealed class UnifiedRecycleBinService(
             {
                 results.Add(await RestoreOneAsync(item, ct));
             }
+            catch (NativeNoteMcpOperationException error)
+            {
+                var status = error.Receipt.Status.Equals("failed", StringComparison.OrdinalIgnoreCase)
+                    ? "failed"
+                    : "unknown";
+                logger.LogWarning(
+                    "Recycle-bin note restore ended in {OperationStatus} with code {ErrorCode}",
+                    status, error.ErrorCode);
+                results.Add(new UnifiedRecycleBinRestoreResultDto(
+                    item.Domain, item.Type, item.Id, status, error.Message));
+            }
             catch (DomainException error)
             {
-                var sourcePending = error.ErrorCode == 5340;
+                var status = error.ErrorCode switch
+                {
+                    5340 => "source_pending",
+                    2020 => "conflict",
+                    _ => "failed",
+                };
                 logger.LogWarning(
                     "Recycle-bin restore failed for {Domain}/{ItemType} with code {ErrorCode}",
                     item.Domain, item.Type, error.ErrorCode);
                 results.Add(new UnifiedRecycleBinRestoreResultDto(
                     item.Domain, item.Type, item.Id,
-                    sourcePending ? "source_pending" : "failed", error.Message));
+                    status, error.Message));
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
@@ -147,12 +163,20 @@ public sealed class UnifiedRecycleBinService(
                     note.Receipt.Replayed);
 
             case "files" when type is "file" or "folder":
-                var provider = await fileOperations.GetRecycleBinRestoreScopeAsync(item.Id, ct);
+                var fileState = await fileOperations.GetRecycleBinRestoreStateAsync(item.Id, ct);
                 var isPimLocal = string.Equals(
-                    provider, LocalFileProvider.Key, StringComparison.OrdinalIgnoreCase);
+                    fileState.Provider, LocalFileProvider.Key, StringComparison.OrdinalIgnoreCase);
                 var restoreScope = isPimLocal
                     ? "pim-local-storage"
                     : "pim-soft-delete-only";
+                if (!fileState.IsDeleted)
+                {
+                    var message = isPimLocal
+                        ? "该项已在 PIM 内置存储恢复，可能由文件夹恢复操作一并恢复"
+                        : "该项已不在 PIM 侧回收站；来源网盘状态仍需在来源网盘确认";
+                    return new(domain, type, item.Id, "succeeded", message, false, restoreScope);
+                }
+
                 if (!isPimLocal)
                 {
                     return new(domain, type, item.Id, "source_pending",
@@ -160,7 +184,15 @@ public sealed class UnifiedRecycleBinService(
                         false, restoreScope);
                 }
 
-                await files.RestoreAsync(item.Id, ct);
+                try
+                {
+                    await files.RestoreAsync(item.Id, ct);
+                }
+                catch (DomainException error) when (error.ErrorCode == 5339)
+                {
+                    var currentState = await fileOperations.GetRecycleBinRestoreStateAsync(item.Id, ct);
+                    if (currentState.IsDeleted) throw;
+                }
                 return new(domain, type, item.Id, "succeeded", "已从 PIM 内置存储恢复", false, restoreScope);
 
             case "tasks" when type is "task" or "task-book":
@@ -305,10 +337,14 @@ internal static class UnifiedRecycleBinPaging
             .ThenBy(item => item.Domain, StringComparer.Ordinal)
             .ThenBy(item => item.Id)
             .ToArray();
+        var offset = (long)(page - 1) * pageSize;
+        var pageItems = offset >= ordered.LongLength
+            ? Array.Empty<UnifiedRecycleBinItemDto>()
+            : ordered.Skip((int)offset).Take(pageSize).ToArray();
         return new UnifiedRecycleBinPageDto(
             page,
             pageSize,
             ordered.Length,
-            ordered.Skip((page - 1) * pageSize).Take(pageSize).ToArray());
+            pageItems);
     }
 }

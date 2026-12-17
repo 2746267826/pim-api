@@ -1706,6 +1706,62 @@ public sealed class NativeNoteMcpRealDbTests
 
         var deletedRevision = deleted.Payload.GetProperty("data").GetProperty("result")
             .GetProperty("revision").GetGuid();
+        var missingRequestId = await host.RestA.PostAsJsonAsync(
+            "/api/v1/recycle-bin/restore", new
+            {
+                items = new[]
+                {
+                    new
+                    { domain = "notes", type = "note", id = noteId, expectedRevision = deletedRevision },
+                },
+            });
+        Assert.Equal(HttpStatusCode.BadRequest, missingRequestId.StatusCode);
+
+        var missingRevision = await host.RestA.PostAsJsonAsync(
+            "/api/v1/recycle-bin/restore", new
+            {
+                items = new[]
+                {
+                    new
+                    { domain = "notes", type = "note", id = noteId, requestId = Guid.NewGuid() },
+                },
+            });
+        Assert.Equal(HttpStatusCode.BadRequest, missingRevision.StatusCode);
+        Assert.Equal("Recycled", (await host.ReadNoteAsync(host.McpARead, noteId))
+            .GetProperty("data").GetProperty("status").GetString());
+
+        var failedRestoreBody = new
+        {
+            items = new[]
+            {
+                new
+                {
+                    domain = "notes",
+                    type = "note",
+                    id = noteId,
+                    expectedRevision = Guid.NewGuid(),
+                    requestId = Guid.NewGuid(),
+                },
+            },
+        };
+        var failedRestore = await host.RestA.PostAsJsonAsync(
+            "/api/v1/recycle-bin/restore", failedRestoreBody);
+        Assert.Equal(HttpStatusCode.OK, failedRestore.StatusCode);
+        using var failedRestoreJson = JsonDocument.Parse(
+            await failedRestore.Content.ReadAsStringAsync());
+        Assert.Equal("failed", failedRestoreJson.RootElement.GetProperty("data")
+            .GetProperty("results")[0].GetProperty("status").GetString());
+
+        var failedRestoreReplay = await host.RestA.PostAsJsonAsync(
+            "/api/v1/recycle-bin/restore", failedRestoreBody);
+        Assert.Equal(HttpStatusCode.OK, failedRestoreReplay.StatusCode);
+        using var failedReplayJson = JsonDocument.Parse(
+            await failedRestoreReplay.Content.ReadAsStringAsync());
+        Assert.Equal("failed", failedReplayJson.RootElement.GetProperty("data")
+            .GetProperty("results")[0].GetProperty("status").GetString());
+        Assert.Equal("Recycled", (await host.ReadNoteAsync(host.McpARead, noteId))
+            .GetProperty("data").GetProperty("status").GetString());
+
         var unifiedRestoreRequestId = Guid.NewGuid();
         var unifiedRestoreBody = new
         {

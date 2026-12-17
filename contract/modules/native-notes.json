@@ -799,6 +799,11 @@
             "format": "uuid",
             "type": "string"
           },
+          "recycledAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "revision": {
             "format": "uuid",
             "type": "string"

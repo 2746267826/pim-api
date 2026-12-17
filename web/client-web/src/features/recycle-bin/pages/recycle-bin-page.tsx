@@ -16,6 +16,7 @@ import {
 import { formatTime } from '@/lib/datetime'
 import { notifyError } from '@/lib/notify'
 import {
+  getNativeNoteRestoreRetryState,
   getUnifiedRecycleBin,
   recycleBinKey,
   restoreUnifiedRecycleBin,
@@ -25,6 +26,7 @@ import {
 } from '../api'
 
 const PAGE_SIZE = 50
+const MAX_RESTORE_BATCH = 100
 const DOMAIN_FILTERS = [
   { value: 'all', label: '全部' },
   { value: 'notes', label: '笔记' },
@@ -51,6 +53,10 @@ const TYPE_LABELS: Record<string, string> = {
 }
 
 type SelectedItems = Map<string, UnifiedRecycleBinItem>
+type RestoreSubmission = {
+  items: UnifiedRecycleBinRestoreItem[]
+  preserveFeedback: boolean
+}
 
 export function RecycleBinPage() {
   const queryClient = useQueryClient()
@@ -60,6 +66,7 @@ export function RecycleBinPage() {
   const [selected, setSelected] = useState<SelectedItems>(() => new Map())
   const [feedback, setFeedback] = useState<UnifiedRecycleBinRestoreResult[]>([])
   const [lastRestoreItems, setLastRestoreItems] = useState<UnifiedRecycleBinRestoreItem[]>([])
+  const [retryingKey, setRetryingKey] = useState<string | null>(null)
   const noteRequestIds = useState(() => new Map<string, string>())[0]
 
   const list = useQuery({
@@ -70,10 +77,31 @@ export function RecycleBinPage() {
   })
 
   const restore = useMutation({
-    mutationFn: (items: UnifiedRecycleBinRestoreItem[]) => restoreUnifiedRecycleBin(items),
-    onSuccess: (result, items) => {
-      setFeedback(result.results)
-      setLastRestoreItems(items)
+    mutationFn: ({ items }: RestoreSubmission) => restoreUnifiedRecycleBin(items),
+    onSuccess: (result, submission) => {
+      setFeedback((current) => {
+        if (!submission.preserveFeedback) return result.results
+        const merged = new Map(current.map((item) => [recycleBinKey(item), item]))
+        for (const item of result.results) merged.set(recycleBinKey(item), item)
+        return [...merged.values()]
+      })
+      setLastRestoreItems((current) => {
+        if (!submission.preserveFeedback) return submission.items
+        const merged = new Map(current.map((item) => [recycleBinKey(item), item]))
+        for (const item of submission.items) merged.set(recycleBinKey(item), item)
+        return [...merged.values()]
+      })
+      for (const item of result.results) {
+        if (item.domain !== 'notes') continue
+        const key = recycleBinKey(item)
+        if (item.status === 'succeeded') {
+          noteRequestIds.delete(key)
+        } else if (item.status === 'failed') {
+          // A durable failed operation is terminal for its requestId. A deliberate
+          // user retry is a new attempt, while transport retries keep the old id.
+          noteRequestIds.set(key, crypto.randomUUID())
+        }
+      }
       const succeeded = new Set(
         result.results
           .filter((item) => item.status === 'succeeded')
@@ -102,6 +130,10 @@ export function RecycleBinPage() {
 
   function toggleItem(item: UnifiedRecycleBinItem) {
     const key = recycleBinKey(item)
+    if (!selected.has(key) && selected.size >= MAX_RESTORE_BATCH) {
+      notifyError('一次最多选择100项')
+      return
+    }
     setSelected((current) => {
       const next = new Map(current)
       if (next.has(key)) next.delete(key)
@@ -111,6 +143,10 @@ export function RecycleBinPage() {
   }
 
   function togglePage() {
+    if (!allPageSelected && selected.size + items.length - selectedOnPage > MAX_RESTORE_BATCH) {
+      notifyError('一次最多选择100项，请减少选择后重试')
+      return
+    }
     setSelected((current) => {
       const next = new Map(current)
       if (allPageSelected) {
@@ -146,13 +182,74 @@ export function RecycleBinPage() {
 
   function submitRestore(itemsToRestore: UnifiedRecycleBinItem[]) {
     if (itemsToRestore.length === 0) return
-    restore.mutate(itemsToRestore.map(toRestoreRequest))
+    restore.mutate({ items: itemsToRestore.map(toRestoreRequest), preserveFeedback: false })
   }
 
-  function retryResult(result: UnifiedRecycleBinRestoreResult) {
+  async function retryResult(result: UnifiedRecycleBinRestoreResult) {
     const key = recycleBinKey(result)
-    const request = lastRestoreItems.find((item) => recycleBinKey(item) === key)
-    if (request) restore.mutate([request])
+    const previousRequest = lastRestoreItems.find((item) => recycleBinKey(item) === key)
+    if (!previousRequest) return
+
+    if (previousRequest.domain === 'notes') {
+      if (!previousRequest.requestId) {
+        notifyError('无法确认笔记恢复请求身份，请刷新回收站后重试')
+        return
+      }
+
+      setRetryingKey(key)
+      try {
+        const state = await getNativeNoteRestoreRetryState(result.id, previousRequest.requestId)
+        if (state.note.status === 'Active') {
+          setFeedback((current) => current.map((item) => recycleBinKey(item) === key
+            ? { ...item, status: 'succeeded', message: '已根据笔记状态确认恢复' }
+            : item))
+          setSelected((current) => {
+            const next = new Map(current)
+            next.delete(key)
+            return next
+          })
+          noteRequestIds.delete(key)
+          void queryClient.invalidateQueries({ queryKey: ['unified-recycle-bin'] })
+          return
+        }
+
+        if (state.note.status !== 'Recycled'
+          || state.operation.operation !== 'restore_native_note'
+          || state.operation.state !== 'failed') {
+          notifyError('笔记操作状态尚不能安全重试，请刷新回收站确认当前状态')
+          void queryClient.invalidateQueries({ queryKey: ['unified-recycle-bin'] })
+          return
+        }
+
+        const preparedRequestId = noteRequestIds.get(key)
+        const requestId = preparedRequestId && preparedRequestId !== previousRequest.requestId
+          ? preparedRequestId
+          : crypto.randomUUID()
+        noteRequestIds.set(key, requestId)
+        restore.mutate({ items: [{
+          ...previousRequest,
+          expectedRevision: state.note.revision,
+          requestId,
+        }], preserveFeedback: true })
+      } catch (error) {
+        notifyError(error instanceof Error ? error.message : '读取笔记恢复状态失败')
+      } finally {
+        setRetryingKey(null)
+      }
+      return
+    }
+
+    restore.mutate({ items: [previousRequest], preserveFeedback: true })
+  }
+
+  function restoreConflictAsCopy(result: UnifiedRecycleBinRestoreResult) {
+    const key = recycleBinKey(result)
+    const previousRequest = lastRestoreItems.find((item) => recycleBinKey(item) === key)
+    if (!previousRequest) return
+    restore.mutate({
+      items: [{ ...previousRequest, restoreAsCopy: true }],
+      preserveFeedback: true,
+    })
   }
 
   return (
@@ -208,16 +305,30 @@ export function RecycleBinPage() {
             {feedback.map((result) => {
               const succeeded = result.status === 'succeeded'
               const pending = result.status === 'source_pending'
+              const unknown = result.status === 'unknown'
+              const conflict = result.status === 'conflict'
+              const canRestoreAsCopy = conflict && (
+                (result.domain === 'calendar' && result.type === 'event')
+                || (result.domain === 'tasks' && result.type === 'task')
+              )
               return (
                 <div key={recycleBinKey(result) + '-' + result.message} className="flex flex-wrap items-center gap-2 text-[13px]">
-                  <StatusBadge tone={succeeded ? 'ok' : pending ? 'warn' : 'crit'} dot={false} size="xs">
-                    {succeeded ? '已恢复' : pending ? '来源待处理' : '失败'}
+                  <StatusBadge tone={succeeded ? 'ok' : pending || unknown || conflict ? 'warn' : 'crit'} dot={false} size="xs">
+                    {succeeded ? '已恢复' : pending ? '来源待处理' : unknown ? '状态待确认' : conflict ? '恢复冲突' : '失败'}
                   </StatusBadge>
                   <span className="min-w-0 flex-1 truncate text-text-2">{result.message}</span>
                   {!succeeded && (
-                    <Button variant="secondary" size="sm" disabled={restore.isPending} onClick={() => retryResult(result)}>
-                      重试
-                    </Button>
+                    conflict
+                      ? canRestoreAsCopy && (
+                        <Button variant="secondary" size="sm" disabled={restore.isPending} onClick={() => restoreConflictAsCopy(result)}>
+                          恢复为副本
+                        </Button>
+                      )
+                      : (
+                        <Button variant="secondary" size="sm" disabled={restore.isPending || retryingKey === recycleBinKey(result)} onClick={() => void retryResult(result)}>
+                          {result.domain === 'notes' ? '检查状态并继续' : '重试'}
+                        </Button>
+                      )
                   )}
                 </div>
               )

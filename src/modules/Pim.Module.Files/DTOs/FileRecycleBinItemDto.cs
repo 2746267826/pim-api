@@ -14,3 +14,7 @@ public sealed record FileRecycleBinItemDto(
     string? AccountName,
     int AffectedCount,
     string RestoreScope);
+
+public sealed record FileRecycleBinRestoreStateDto(
+    string Provider,
+    bool IsDeleted);

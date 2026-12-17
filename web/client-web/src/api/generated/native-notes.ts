@@ -6913,6 +6913,8 @@ export interface components {
             hasConflict: boolean;
             /** Format: uuid */
             noteId: string;
+            /** Format: date-time */
+            recycledAt?: string | null;
             /** Format: uuid */
             revision: string;
             status: string;

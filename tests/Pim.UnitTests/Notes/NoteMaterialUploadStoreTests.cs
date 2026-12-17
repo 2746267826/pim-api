@@ -997,7 +997,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal("Active", restored.Status);
         Assert.Equal("Active", await store.GetMcpNoteStatusAsync(_user, fixture.Request.NoteId));
         var current = await store.GetCurrentAsync(_user, fixture.Request.NoteId);
-        Assert.Equal(fixture.Request.VersionId, current.VersionId);
+        Assert.Equal(fixture.Request.VersionId, current.Upload.VersionId);
     }
 
     [Fact]

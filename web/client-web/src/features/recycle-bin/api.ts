@@ -1,49 +1,15 @@
 import { apiGet, apiPost } from '@/api/client'
+import type { components as NativeNoteComponents } from '@/api/generated/native-notes'
+import type { components } from '@/api/generated/workspace'
 
-// The public aggregate DTOs are generated from Test Swagger in CI. These source-facing
-// aliases keep the feature readable while the first CI export updates workspace.ts.
-export interface UnifiedRecycleBinItem {
-  domain: string
-  type: string
-  id: string
-  title: string
-  recycledAt: string | null
-  location: string | null
-  source: string
-  affectedCount: number
-  revision: string | null
-  sourceAccount: string | null
-  restoreScope: string | null
-}
-
-export interface UnifiedRecycleBinPage {
-  page: number
-  pageSize: number
-  totalCount: number
-  items: UnifiedRecycleBinItem[]
-}
-
-export interface UnifiedRecycleBinRestoreItem {
-  domain: string
-  type: string
-  id: string
-  expectedRevision?: string
-  requestId?: string
-  restoreAsCopy?: boolean
-}
-
-export interface UnifiedRecycleBinRestoreResult {
-  domain: string
-  type: string
-  id: string
-  status: string
-  message: string
-  replayed: boolean
-  restoreScope: string | null
-}
-
-export interface UnifiedRecycleBinRestoreResponse {
-  results: UnifiedRecycleBinRestoreResult[]
+export type UnifiedRecycleBinItem = components['schemas']['UnifiedRecycleBinItemDto']
+export type UnifiedRecycleBinPage = components['schemas']['UnifiedRecycleBinPageDto']
+export type UnifiedRecycleBinRestoreItem = components['schemas']['UnifiedRecycleBinRestoreItem']
+export type UnifiedRecycleBinRestoreResult = components['schemas']['UnifiedRecycleBinRestoreResultDto']
+export type UnifiedRecycleBinRestoreResponse = components['schemas']['UnifiedRecycleBinRestoreResponse']
+export type NativeNoteRestoreRetryState = {
+  note: NativeNoteComponents['schemas']['NativeNoteMcpDetailDto']
+  operation: NativeNoteComponents['schemas']['NativeNoteMcpOperationStatusDto']
 }
 
 export function getUnifiedRecycleBin(
@@ -61,6 +27,23 @@ export function restoreUnifiedRecycleBin(
   items: UnifiedRecycleBinRestoreItem[],
 ): Promise<UnifiedRecycleBinRestoreResponse> {
   return apiPost<UnifiedRecycleBinRestoreResponse>('/api/v1/recycle-bin/restore', { items })
+}
+
+export async function getNativeNoteRestoreRetryState(
+  noteId: string,
+  requestId: string,
+): Promise<NativeNoteRestoreRetryState> {
+  const encodedNoteId = encodeURIComponent(noteId)
+  const encodedRequestId = encodeURIComponent(requestId)
+  const [note, operation] = await Promise.all([
+    apiGet<NativeNoteComponents['schemas']['NativeNoteMcpDetailDto']>(
+      `/api/v1/native-notes/mcp/notes/${encodedNoteId}?includeResults=false&versionLimit=1`,
+    ),
+    apiGet<NativeNoteComponents['schemas']['NativeNoteMcpOperationStatusDto']>(
+      `/api/v1/native-notes/mcp/notes/${encodedNoteId}/operations/${encodedRequestId}`,
+    ),
+  ])
+  return { note, operation }
 }
 
 export function recycleBinKey(item: Pick<UnifiedRecycleBinItem, 'domain' | 'type' | 'id'>): string {

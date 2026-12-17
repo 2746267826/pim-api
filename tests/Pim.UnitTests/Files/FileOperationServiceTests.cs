@@ -190,6 +190,30 @@ public class FileOperationServiceTests
     }
 
     [Fact]
+    public async Task GetRecycleBinRestoreStateAsync_ScopesItemsToOwnerAndReportsCurrentLifecycle()
+    {
+        await using var db = CreateDb();
+        var mine = SeedProvider(db, UserId, "local", "本机");
+        var foreign = SeedProvider(db, OtherUserId, "local", "其他用户");
+        var deleted = SeedItem(db, mine, "/deleted.txt", "deleted.txt", deleted: true);
+        var active = SeedItem(db, mine, "/active.txt", "active.txt");
+        var privateItem = SeedItem(db, foreign, "/private.txt", "private.txt", deleted: true);
+        await db.SaveChangesAsync();
+        var service = CreateService(db, UserId);
+
+        var deletedState = await service.GetRecycleBinRestoreStateAsync(deleted.Id);
+        var activeState = await service.GetRecycleBinRestoreStateAsync(active.Id);
+        var foreignError = await Assert.ThrowsAsync<DomainException>(
+            () => service.GetRecycleBinRestoreStateAsync(privateItem.Id));
+
+        Assert.Equal("local", deletedState.Provider);
+        Assert.True(deletedState.IsDeleted);
+        Assert.Equal("local", activeState.Provider);
+        Assert.False(activeState.IsDeleted);
+        Assert.Equal(5300, foreignError.ErrorCode);
+    }
+
+    [Fact]
     public async Task ListRecycleBinItemsAsync_DoesNotHideChildrenBasedOnlyOnMatchingDeletedAt()
     {
         await using var db = CreateDb();

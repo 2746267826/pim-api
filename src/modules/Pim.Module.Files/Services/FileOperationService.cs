@@ -113,16 +113,18 @@ public sealed class FileOperationService(
             .ToArray();
     }
 
-    /// <summary>Returns the provider key for an owner's deleted item before restore.</summary>
-    public async Task<string> GetRecycleBinRestoreScopeAsync(Guid id, CancellationToken ct = default)
+    /// <summary>Returns the lifecycle state of an item owned by the current user.</summary>
+    public async Task<FileRecycleBinRestoreStateDto> GetRecycleBinRestoreStateAsync(
+        Guid id, CancellationToken ct = default)
     {
         var userId = UserId;
         return await db.Set<FileItemEntity>()
             .IgnoreQueryFilters()
             .AsNoTracking()
-            .Where(item => item.Id == id && item.IsDeleted
-                && item.Provider != null && item.Provider.UserId == userId)
-            .Select(item => item.Provider!.Provider)
+            .Where(item => item.Id == id && item.Provider != null
+                && item.Provider.UserId == userId)
+            .Select(item => new FileRecycleBinRestoreStateDto(
+                item.Provider!.Provider, item.IsDeleted))
             .FirstOrDefaultAsync(ct)
             ?? throw new DomainException(5300, "文件不存在或不在回收站中");
     }

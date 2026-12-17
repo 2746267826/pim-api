@@ -22,6 +22,17 @@ public sealed class UnifiedRecycleBinPagingTests
         Assert.Collection(secondPage.Items, item => Assert.Equal(notes.Id, item.Id));
     }
 
+    [Fact]
+    public void CreatePage_WithVeryLargePageNumberReturnsAnEmptyPageWithoutOverflow()
+    {
+        var item = NewItem("notes", "note", DateTimeOffset.Parse("2026-12-10T10:00:00Z"));
+
+        var result = UnifiedRecycleBinPaging.CreatePage([item], int.MaxValue, 100);
+
+        Assert.Equal(1, result.TotalCount);
+        Assert.Empty(result.Items);
+    }
+
     private static UnifiedRecycleBinItemDto NewItem(
         string domain, string type, DateTimeOffset recycledAt)
         => new(domain, type, Guid.NewGuid(), $"{domain}-{type}", recycledAt,

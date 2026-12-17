@@ -212,8 +212,8 @@ public sealed class FileWriteService
         // 否则会出现「父目录可见、子项仍是删除态」的残缺树。
         // 只恢复 DeletedAt 与父目录**完全相同**的子孙：那是同一次级联的标记，
         // 早先被单独删除的子项（DeletedAt 不同）不应被顺带复活。
-        // 父目录 DeletedAt 为 null（历史数据）时退回「整棵子树一起恢复」，
-        // 而不是静默什么都不做。
+        // 父目录 DeletedAt 为 null（历史数据）时没有足够信息识别删除组，
+        // 子项保持删除态，避免把独立删除误判为级联删除。
         var cascadeDeletedAt = item.DeletedAt;
         var restoredCount = 1;
         if (item.ItemType == "folder" && cascadeDeletedAt is { } deletedAt)
