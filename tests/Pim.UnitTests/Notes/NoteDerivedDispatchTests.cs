@@ -19,6 +19,10 @@ public sealed class NoteDerivedDispatchTests
             {
                 StorageRoot = root
             }));
+            var materials = new NoteMaterialUploadStore(Options.Create(new NoteMaterialUploadOptions
+            {
+                StorageRoot = root
+            }));
             var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
             var snapshot = NoteDerivedFixture.Snapshot(material);
             var plan = new NoteDerivedPlanner().Build(snapshot);
@@ -31,7 +35,7 @@ public sealed class NoteDerivedDispatchTests
                     consent), plan, "synthetic-fingerprint", default);
 
             var jobs = new RecordingJobs();
-            var dispatch = new NoteDerivedDispatchJob(store, jobs,
+            var dispatch = new NoteDerivedDispatchJob(store, materials, jobs,
                 NullLogger<NoteDerivedDispatchJob>.Instance);
 
             await dispatch.RunAsync(default);
