@@ -202,6 +202,12 @@ public record SetCalendarMutePolicyRequest(
 /// <summary>日历本静音策略的批量设定结果。</summary>
 public record CalendarMutePolicyResponse(Guid CalendarId, bool DefaultMuted, int AffectedEventCount);
 
+public static class TaskListSort
+{
+    public const string Due = "due";
+    public const string Priority = "priority";
+}
+
 public record CreateTaskRequest(
     Guid? CalendarId,
     [property:Required][property:MaxLength(255)] string Title,

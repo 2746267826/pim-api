@@ -130,4 +130,38 @@ describe('calendar 域真实请求形状', () => {
     expect(unfiltered.has('status')).toBe(false)
     expect(unfiltered.get('page')).toBe('1')
   })
+
+  it('任务列表同时传递标题、状态、未指定任务本、业务日、优先级和排序', async () => {
+    await tasksApi.listPaged({
+      search: 'A&B + C',
+      status: [TASK_STATUS.needsAction, TASK_STATUS.inProcess],
+      withoutTaskBook: true,
+      dueToday: true,
+      plannedToday: true,
+      priority: 9,
+      sortBy: 'priority',
+      page: 3,
+      pageSize: 50,
+    })
+    const url = new URL(calls.at(-1)!.url)
+    expect(url.pathname).toBe('/api/v1/calendar/tasks')
+    expect(url.searchParams.getAll('status')).toEqual(['NEEDS-ACTION', 'IN-PROCESS'])
+    url.searchParams.delete('status')
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      search: 'A&B + C', withoutTaskBook: 'true', dueToday: 'true', plannedToday: 'true',
+      priority: '9', sortBy: 'priority', page: '3', pageSize: '50',
+    })
+  })
+
+  it('保留旧数组入口和显式时间范围，不向旧请求补排序或业务日条件', async () => {
+    await tasksApi.listAll()
+    expect(calls.at(-1)!.url).toBe(`${BASE}/api/v1/calendar/tasks`)
+    await tasksApi.listAll({ inbox: false })
+    expect(calls.at(-1)!.url).toBe(`${BASE}/api/v1/calendar/tasks?inbox=false`)
+    const range = { plannedFrom: '2026-12-17T12:00:00Z', dueTo: '2026-12-18T12:00:00Z' }
+    await tasksApi.listPaged({ ...range, calendarId: 'calendar-1', page: 2 })
+    expect(Object.fromEntries(new URL(calls.at(-1)!.url).searchParams)).toEqual({
+      ...range, calendarId: 'calendar-1', page: '2',
+    })
+  })
 })

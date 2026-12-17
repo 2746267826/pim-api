@@ -1,5 +1,6 @@
 using Microsoft.OpenApi.Any;
 using Microsoft.OpenApi.Models;
+using Pim.Module.Calendar.DTOs;
 using Pim.Module.Calendar.Entities;
 using Swashbuckle.AspNetCore.SwaggerGen;
 
@@ -24,9 +25,24 @@ public sealed class TaskStatusQueryOperationFilter : IOperationFilter
             return;
         }
 
-        var status = operation.Parameters?
-            .FirstOrDefault(p => p.In == ParameterLocation.Query
-                && string.Equals(p.Name, "status", StringComparison.Ordinal));
+        OpenApiParameter? QueryParameter(string name) => operation.Parameters?
+            .FirstOrDefault(p => p.In == ParameterLocation.Query && p.Name == name);
+
+        if (QueryParameter("sortBy") is { } sortBy)
+        {
+            sortBy.Description = "due 按截止升序、优先级降序，priority 反转两个键的先后；截止空值后置，最后按 ID 升序。省略时沿用旧排序。";
+            sortBy.Schema.Enum = [new OpenApiString(TaskListSort.Due), new OpenApiString(TaskListSort.Priority)];
+        }
+        if (QueryParameter("taskBookId") is { } taskBookId)
+            taskBookId.Description = "筛选独立任务本。任务未关联独立本时，兼容当前账号有效的旧任务簿 ID。";
+        if (QueryParameter("withoutTaskBook") is { } withoutTaskBook)
+            withoutTaskBook.Description = "为 true 时只返回未指定任务本的任务，与 taskBookId 互斥。";
+        if (QueryParameter("dueToday") is { } dueToday)
+            dueToday.Description = "为 true 时筛选截止在当前上海业务日 [04:00, 次日 04:00) 内的任务。";
+        if (QueryParameter("plannedToday") is { } plannedToday)
+            plannedToday.Description = "为 true 时筛选有效计划段与上海业务日 [04:00, 次日 04:00) 相交的任务，兼容历史主计划。";
+
+        var status = QueryParameter("status");
         if (status is null)
             return;
 

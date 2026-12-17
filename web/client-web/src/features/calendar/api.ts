@@ -101,12 +101,16 @@ function buildTasksQuery(params: TasksPagedParams): string {
   if (params.search) q.set('search', params.search)
   if (params.calendarId) q.set('calendarId', params.calendarId)
   if (params.taskBookId) q.set('taskBookId', params.taskBookId)
+  if (params.withoutTaskBook !== undefined) q.set('withoutTaskBook', String(params.withoutTaskBook))
   for (const status of params.status ?? []) q.append('status', status)
   if (params.priority !== undefined) q.set('priority', String(params.priority))
   if (params.plannedFrom) q.set('plannedFrom', params.plannedFrom)
   if (params.plannedTo) q.set('plannedTo', params.plannedTo)
   if (params.dueFrom) q.set('dueFrom', params.dueFrom)
   if (params.dueTo) q.set('dueTo', params.dueTo)
+  if (params.dueToday !== undefined) q.set('dueToday', String(params.dueToday))
+  if (params.plannedToday !== undefined) q.set('plannedToday', String(params.plannedToday))
+  if (params.sortBy) q.set('sortBy', params.sortBy)
   if (params.page) q.set('page', String(params.page))
   if (params.pageSize) q.set('pageSize', String(params.pageSize))
   return q.toString()
@@ -115,9 +119,9 @@ function buildTasksQuery(params: TasksPagedParams): string {
 export const tasksApi = {
   get: (id: string, options?: FetchOptions) =>
     apiGet<TaskResponse>(`/api/v1/calendar/tasks/${id}`, options),
-  listPaged: (params: TasksPagedParams) => {
+  listPaged: (params: TasksPagedParams, options?: FetchOptions) => {
     const q = buildTasksQuery(params)
-    return apiGet<PagedResult<TaskResponse>>(`/api/v1/calendar/tasks${q ? `?${q}` : ''}`)
+    return apiGet<PagedResult<TaskResponse>>(`/api/v1/calendar/tasks${q ? `?${q}` : ''}`, options)
   },
   /** 旧版全量（收件箱侧板用全量+客户端过滤） */
   listAll: (params: { inbox?: boolean } = {}) => {
