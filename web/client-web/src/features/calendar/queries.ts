@@ -1,10 +1,10 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { type InfiniteData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { deferredIntervalMs, standardIntervalMs } from '@/lib/polling'
 import { useApiBaseBinding } from '@/lib/use-api-base-binding'
 import { useAuth } from '@/features/auth/auth-context'
 import { calendarsApi, checklistApi, domainProjectsApi, eventsApi, layersApi, remindersApi, reportsApi, segmentsApi, taskBooksApi, taskTimerApi, tasksApi } from './api'
 import type { components } from '@/api/generated/calendar'
-import type { TaskResponse, TasksPagedParams } from './types'
+import type { PagedResult, TaskResponse, TasksPagedParams } from './types'
 import { TASK_STATUS } from './types'
 
 /* ── queryKey 工厂（CONVENTIONS §4：禁止散写字符串数组） ───── */
@@ -147,10 +147,38 @@ export function useTaskTimer(taskId: string | null, running: boolean) {
   })
 }
 
-export function useTasksPaged(params: TasksPagedParams) {
+function useTaskListKey(params: TasksPagedParams, businessDay?: string) {
+  const { user } = useAuth()
+  const serverBinding = useApiBaseBinding()
+  return [...calendarKeys.tasks(params), user?.id, serverBinding, businessDay] as const
+}
+
+export function useTasksPaged(params: TasksPagedParams, businessDay?: string) {
   return useQuery({
-    queryKey: calendarKeys.tasks(params),
-    queryFn: () => tasksApi.listPaged(params),
+    queryKey: useTaskListKey(params, businessDay),
+    queryFn: ({ signal }) => tasksApi.listPaged(params, { signal }),
+  })
+}
+
+function collectTaskPages({ pages }: InfiniteData<PagedResult<TaskResponse>>) {
+  // 保留服务端顺序。翻页间数据变化导致 ID 重复时，用新值更新原位置。
+  const byId = new Map<string, TaskResponse>()
+  for (const page of pages) {
+    for (const task of page.items) byId.set(task.id, task)
+  }
+  return { items: [...byId.values()], totalCount: pages.at(-1)?.totalCount ?? 0 }
+}
+
+export function useTasksInfinite(params: Omit<TasksPagedParams, 'page'>, businessDay?: string) {
+  const key = useTaskListKey(params, businessDay)
+  return useInfiniteQuery({
+    queryKey: [...key, 'infinite'],
+    queryFn: ({ pageParam, signal }) => tasksApi.listPaged({ ...params, page: pageParam }, { signal }),
+    initialPageParam: 1,
+    getNextPageParam: (last) => last.page * last.pageSize < last.totalCount ? last.page + 1 : undefined,
+    select: collectTaskPages,
+    // 切换条件时丢弃旧范围，详情和编辑弹窗持续挂载当前列表。
+    gcTime: 0,
   })
 }
 

@@ -905,6 +905,10 @@ public class CalendarModule : IModule
             [FromQuery] DateTimeOffset? dueFrom,
             [FromQuery] DateTimeOffset? dueTo,
             [FromQuery] Guid? taskBookId,
+            [FromQuery] bool? withoutTaskBook,
+            [FromQuery] bool? dueToday,
+            [FromQuery] bool? plannedToday,
+            [FromQuery] string? sortBy,
             [FromQuery] int? page,
             [FromQuery] int? pageSize,
             [FromServices] CalendarService svc,
@@ -921,7 +925,8 @@ public class CalendarModule : IModule
 
             if (string.IsNullOrWhiteSpace(search) && calendarId is null && !request.Query.ContainsKey("status") && priority is null
                 && plannedFrom is null && plannedTo is null && dueFrom is null && dueTo is null
-                && taskBookId is null && page is null && pageSize is null)
+                && taskBookId is null && withoutTaskBook is null && dueToday is null && plannedToday is null
+                && sortBy is null && page is null && pageSize is null)
             {
                 return Results.Ok(ApiResponse<List<TaskResponse>>.Ok(await svc.GetTasksAsync(inbox, ct)));
             }
@@ -939,7 +944,11 @@ public class CalendarModule : IModule
                 taskBookId,
                 page ?? 1,
                 pageSize ?? 50,
-                ct);
+                ct,
+                sortBy: sortBy,
+                withoutTaskBook: withoutTaskBook == true,
+                dueToday: dueToday == true,
+                plannedToday: plannedToday == true);
             return Results.Ok(ApiResponse<PagedResult<TaskResponse>>.Ok(result));
         })
         // 双形态 200：同 /events，标注 PagedResult<TaskResponse>（规范形态）。

@@ -78,11 +78,11 @@ const STATUS_LABEL: Record<string, string> = {
 }
 
 const PRIORITY_LABEL: Record<number, string> = {
-  1: '最高',
-  3: '高',
+  1: '最低',
+  3: '低',
   5: '普通',
-  7: '低',
-  9: '最低',
+  7: '高',
+  9: '最高',
 }
 
 /** 重复规则的可读摘要（仅常见 FREQ/INTERVAL/COUNT/UNTIL 组合） */
