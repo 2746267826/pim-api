@@ -21,6 +21,7 @@ function open() {
 beforeEach(() => {
   vi.mocked(aiApi.noteAsrTask).mockResolvedValue({
     ...task, revision: 'r', noteId: 'note', language: 'zh', inputSha256: 'a', manifestSha256: 'b', phase: 'Succeeded',
+    canonicalInitialTaskId: task.taskId, isCanonicalInitial: true,
     totalSegments: 2, completedSegments: 2, failedSegments: 0, totalSamples: 32000, completedSamples: 32000,
     sampleRate: 16000, stopRequested: false, createdAt: '', updatedAt: '',
   })

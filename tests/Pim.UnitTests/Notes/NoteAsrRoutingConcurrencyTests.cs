@@ -1896,7 +1896,7 @@ public sealed class NoteAsrRoutingConcurrencyTests
             var tasks = new NoteAsrTaskStore(options);
             var jobs = new RecordingJobs();
             var service = NewNoteService(db, owner, materials, tasks, storageRoot);
-            var dispatch = new NoteAsrDispatchJob(tasks, service, jobs,
+            var dispatch = new NoteAsrDispatchJob(tasks, service, materials, jobs,
                 Microsoft.Extensions.Logging.Abstractions.NullLogger<NoteAsrDispatchJob>.Instance);
             await dispatch.RunAsync(CancellationToken.None);
             Assert.DoesNotContain(jobs.Items, item =>

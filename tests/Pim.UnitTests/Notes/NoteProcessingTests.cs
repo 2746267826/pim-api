@@ -142,9 +142,10 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         using var client = AuthRegistrationTestHost.Authed(host.Factory, owner.AccessToken);
         _ = await ConfigureAsync(client, auto: false);
         var material = await CompleteMaterialAsync(owner, client, withAudio: true);
+        var plan = await PlanAsync(client, material);
         var started = await Data<NoteProcessingStatusDto>(await client.PostAsJsonAsync(
             Processing + "/start", new StartNoteProcessingRequest(material.NoteId,
-                material.VersionId)));
+                material.VersionId, Consent(plan))));
 
         var page = await Data<NativeNotePageDto>(
             await client.GetAsync("/api/v1/native-notes?offset=0&limit=20"));
@@ -851,7 +852,8 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
 
         var jobs = new RecordingJobs();
         var asrService = host.Factory.Services.GetRequiredService<NoteAsrService>();
-        var asrDispatch = new NoteAsrDispatchJob(AsrStore(), asrService, jobs,
+        var materials = host.Factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        var asrDispatch = new NoteAsrDispatchJob(AsrStore(), asrService, materials, jobs,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<NoteAsrDispatchJob>.Instance);
         await asrDispatch.RunAsync(CancellationToken.None);
         var asrJob = Assert.Single(jobs.Items.Where(item => item.Type == typeof(NoteAsrJob) &&
@@ -860,7 +862,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         Assert.Equal(asrId, asrJob.Args[1]);
 
         jobs.Items.Clear();
-        var derivedDispatch = new NoteDerivedDispatchJob(DerivedStore(), jobs,
+        var derivedDispatch = new NoteDerivedDispatchJob(DerivedStore(), materials, jobs,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<NoteDerivedDispatchJob>.Instance);
         await derivedDispatch.RunAsync(CancellationToken.None);
         var derivedJob = Assert.Single(jobs.Items.Where(item => item.Type == typeof(NoteDerivedJob) &&
@@ -907,7 +909,8 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
 
         var jobs = new RecordingJobs();
         var asrDispatch = new NoteAsrDispatchJob(AsrStore(),
-            host.Factory.Services.GetRequiredService<NoteAsrService>(), jobs,
+            host.Factory.Services.GetRequiredService<NoteAsrService>(),
+            host.Factory.Services.GetRequiredService<NoteMaterialUploadStore>(), jobs,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<NoteAsrDispatchJob>.Instance);
         await asrDispatch.RunAsync(CancellationToken.None);
         var asrJob = Assert.Single(jobs.Items.Where(item => item.Type == typeof(NoteAsrJob) &&
@@ -916,7 +919,8 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         Assert.Equal(asrId, asrJob.Args[1]);
 
         jobs.Items.Clear();
-        var derivedDispatch = new NoteDerivedDispatchJob(DerivedStore(), jobs,
+        var derivedDispatch = new NoteDerivedDispatchJob(DerivedStore(),
+            host.Factory.Services.GetRequiredService<NoteMaterialUploadStore>(), jobs,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<NoteDerivedDispatchJob>.Instance);
         await derivedDispatch.RunAsync(CancellationToken.None);
         var derivedJob = Assert.Single(jobs.Items.Where(item => item.Type == typeof(NoteDerivedJob) &&
@@ -1874,8 +1878,9 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
             item => item.Args.Count > 0 && item.Args[0] is Guid jobOwner &&
                 jobOwner == owner.UserId);
 
+        var resumePlan = await PlanAsync(client, material);
         _ = await Data<NoteProcessingStatusDto>(await client.PostAsJsonAsync(Processing + "/start",
-            new StartNoteProcessingRequest(material.NoteId, material.VersionId)));
+            new StartNoteProcessingRequest(material.NoteId, material.VersionId, Consent(resumePlan))));
         var resumed = await StatusAsync(client, material.NoteId, material.VersionId);
         Assert.False(resumed.ResumePending);
         Assert.False(resumed.RecycleStopped);
