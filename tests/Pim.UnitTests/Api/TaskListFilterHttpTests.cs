@@ -3,6 +3,9 @@ using System.Net.Http.Json;
 using System.Linq;
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Pim.UnitTests.Harness;
 using Xunit;
 
 namespace Pim.UnitTests.Api;
@@ -92,6 +95,69 @@ public sealed class TaskListFilterHttpTests : IClassFixture<TaskListFilterHttpTe
     private readonly SharedHostFixture _host;
 
     public TaskListFilterHttpTests(SharedHostFixture host) => _host = host;
+
+    [Theory]
+    [InlineData("sortBy=unknown", 2062)]
+    [InlineData("sortBy=priority&status=UNKNOWN&withoutTaskBook=true", 2057)]
+    [InlineData("sortBy=due&status=COMPLETED&statuses=IN-PROCESS", 2057)]
+    [InlineData("withoutTaskBook=true&taskBookId=11111111-1111-1111-1111-111111111111", 2062)]
+    public async Task InvalidListFiltersRejectTheWholeRequest(string query, int code)
+    {
+        var (status, root) = await GetRawAsync(_host.ClientA, query);
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal(code, root.GetProperty("code").GetInt32());
+    }
+
+    [Fact]
+    public async Task TodayFiltersUseShanghaiFourAmAndRespectPlanRemovalOnTheHttpRoute()
+    {
+        // 上海 12 月 21 日 03:30，仍属于 12 月 20 日业务日。
+        var now = new DateTimeOffset(2026, 12, 20, 19, 30, 0, TimeSpan.Zero);
+        using var factory = AuthRegistrationTestHost.Create(AuthRegistrationTestHost.NewDbName("task-list-today"))
+            .WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+            {
+                services.RemoveAll<TimeProvider>();
+                services.AddSingleton(ServiceTestBase.Time(now));
+            }));
+        var session = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, "task-list-today");
+        using var client = AuthRegistrationTestHost.Authed(factory, session.AccessToken);
+        var end = now.AddMinutes(30);
+        var start = end.AddDays(-1);
+
+        async Task<Guid> CreateAsync(string title, DateTimeOffset due, int priority)
+        {
+            var task = await ReadDataAsync(await client.PostAsJsonAsync($"{Root}/tasks", new { title, priority, due }));
+            return task.GetProperty("id").GetGuid();
+        }
+
+        var atStart = await CreateAsync("start", start, 1);
+        await CreateAsync("before", start.AddTicks(-1), 9);
+        var beforeEnd = await CreateAsync("late", end.AddTicks(-1), 9);
+        await CreateAsync("next", end, 9);
+
+        async Task<Guid[]> QueryAsync(string filter)
+        {
+            var data = await ReadDataAsync(await client.GetAsync($"{Root}/tasks?{filter}"));
+            var ids = data.GetProperty("items").EnumerateArray().Select(t => t.GetProperty("id").GetGuid()).ToArray();
+            Assert.Equal(ids.Length, data.GetProperty("totalCount").GetInt32());
+            return ids;
+        }
+
+        Assert.Equal(new[] { atStart, beforeEnd }, await QueryAsync("dueToday=true&sortBy=due"));
+        Assert.Equal(new[] { beforeEnd, atStart }, await QueryAsync("dueToday=true&sortBy=priority"));
+        Assert.Equal(4, (await QueryAsync("withoutTaskBook=true")).Length);
+        Assert.Equal(4, (await QueryAsync("sortBy=due")).Length);
+
+        var segments = $"{Root}/tasks/{atStart}/segments";
+        var segment = await ReadDataAsync(await client.PostAsJsonAsync(segments, new
+        {
+            startsAt = start.AddHours(-1), endsAt = start.AddHours(1), status = "planned", source = "manual"
+        }));
+        const string planned = "plannedToday=true&withoutTaskBook=true&status=NEEDS-ACTION&status=IN-PROCESS";
+        Assert.Equal(new[] { atStart }, await QueryAsync(planned));
+        (await client.DeleteAsync($"{segments}/{segment.GetProperty("id").GetGuid()}")).EnsureSuccessStatusCode();
+        Assert.Empty(await QueryAsync(planned));
+    }
 
     private static async Task<JsonElement> ReadDataAsync(HttpResponseMessage response)
     {
