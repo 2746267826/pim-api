@@ -36,7 +36,14 @@ vi.mock('../queue', () => ({
     enqueue: mocks.enqueue,
     flush: mocks.flush,
     clearPending: mocks.clearPending,
+    getLocalEvents: () => [],
   },
+}))
+
+vi.mock('@/features/auth/auth-context', () => ({
+  useAuth: () => ({
+    user: { id: 'test-user', role: 'user' },
+  }),
 }))
 
 vi.mock('@/lib/download', () => ({

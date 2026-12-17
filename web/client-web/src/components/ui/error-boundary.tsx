@@ -4,6 +4,7 @@ import { AlertTriangle } from 'lucide-react'
 import { Button } from './button'
 import { reportWebError } from '@/features/diagnostics/queue'
 import { redactDiagnosticText } from '@/features/diagnostics/redaction'
+import { recordLocalRenderError } from '@/features/diagnostics/local-export'
 
 interface ErrorBoundaryProps {
   /** page = 页面级错误边界（提示+重试+回首页）；card = 卡片级（模块内提示，不影响整页） */
@@ -32,6 +33,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     reportWebError(error, info.componentStack ?? undefined)
+    recordLocalRenderError(error, info.componentStack ?? undefined)
     console.error(
       '[PIM] 渲染错误',
       redactDiagnosticText(error.message, 500),

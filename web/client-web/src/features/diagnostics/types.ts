@@ -1,4 +1,4 @@
-import type { components } from '@/api/generated/system'
+import type { components } from '@/api/generated/mobile'
 
 export type DiagnosticEventUploadRequest =
   components['schemas']['DiagnosticEventUploadRequest']

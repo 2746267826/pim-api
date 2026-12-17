@@ -2,6 +2,230 @@
 import type { components as SharedComponents } from './shared'
 
 export interface paths {
+    "/api/v1/diagnostics/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["DiagnosticEventUploadRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["DiagnosticUploadResultApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Content Too Large */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Too Many Requests */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/diagnostics/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: {
+                    deviceId?: string;
+                    platform?: string;
+                    days?: number;
+                    ownerUserId?: string;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/zip": string;
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Content Too Large */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/diagnostics/overview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: {
+                    deviceId?: string;
+                    platform?: string;
+                    limit?: number;
+                    ownerUserId?: string;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["DiagnosticOverviewDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mobile/analytics/charts": {
         parameters: {
             query?: never;
@@ -3290,6 +3514,91 @@ export interface components {
             /** Format: int32 */
             rowCount: number;
             table: string;
+        };
+        DiagnosticDeviceSummaryDto: {
+            deviceId: string;
+            /** Format: int32 */
+            eventCount: number;
+            /** Format: date-time */
+            lastEventAtUtc: string;
+            platform: string;
+        };
+        DiagnosticEventDto: {
+            appVersion: string;
+            attributes?: {
+                [key: string]: string;
+            } | null;
+            deviceId: string;
+            /** Format: uuid */
+            id: string;
+            kind: string;
+            message: string;
+            /** Format: date-time */
+            occurredAtUtc: string;
+            osVersion: string;
+            platform: string;
+            /** Format: date-time */
+            receivedAtUtc: string;
+            severity: string;
+            stackTrace?: string | null;
+        };
+        DiagnosticEventUploadItem: {
+            appVersion: string;
+            attributes?: {
+                [key: string]: string;
+            } | null;
+            clientEventId: string;
+            kind: string;
+            message: string;
+            /** Format: date-time */
+            occurredAtUtc: string;
+            osVersion: string;
+            severity: string;
+            stackTrace?: string | null;
+        };
+        DiagnosticEventUploadRequest: {
+            clientBatchId?: string | null;
+            deviceId: string;
+            events: components["schemas"]["DiagnosticEventUploadItem"][];
+            platform: string;
+        };
+        DiagnosticOverviewDto: {
+            devices: components["schemas"]["DiagnosticDeviceSummaryDto"][];
+            items: components["schemas"]["DiagnosticEventDto"][];
+            /** Format: int32 */
+            last24HoursCount: number;
+            /** Format: int32 */
+            totalCount: number;
+        };
+        DiagnosticOverviewDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["DiagnosticOverviewDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        DiagnosticUploadItemResult: {
+            clientEventId: string;
+            code: string;
+            outcome: string;
+        };
+        DiagnosticUploadResult: {
+            /** Format: int32 */
+            acceptedCount: number;
+            items: components["schemas"]["DiagnosticUploadItemResult"][];
+            /** Format: int32 */
+            rejectedCount: number;
+            /** Format: int32 */
+            skippedCount: number;
+        };
+        DiagnosticUploadResultApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["DiagnosticUploadResult"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
         };
         MissingAppMetadataPackageDto: {
             /** Format: int32 */

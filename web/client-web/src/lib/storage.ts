@@ -63,6 +63,8 @@ export const STORAGE_KEYS = {
   /** 客户端失败诊断；只记录方法、路径、状态和关联编号，不记录正文或令牌。 */
   diagnosticQueuePrefix: 'pim.diagnostics.queue.v1.',
   diagnosticDevicePrefix: 'pim.diagnostics.device.v1.',
+  /** 本机渲染错误详情，按 API 服务与账号隔离。 */
+  localRenderDiagnosticsPrefix: 'pim.diagnostics.render.v1.',
   clientDiagnosticLog: 'pim.clientDiagnostics.v1',
 } as const
 
