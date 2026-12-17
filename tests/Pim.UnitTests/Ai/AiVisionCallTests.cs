@@ -162,7 +162,7 @@ public sealed class AiVisionCallTests : IDisposable
     }
 
     [Fact]
-    public async Task CancelledAfterTransportKeepsAllInputsAndUnknownBilling()
+    public async Task CancellationAfterTransportKeepsInputsAndUnknownBilling()
     {
         var request = await Request(); _wire.Block = true;
         using var cancel = new CancellationTokenSource(); var running = Caller().CallVisionAsync(request, cancel.Token);
@@ -172,8 +172,9 @@ public sealed class AiVisionCallTests : IDisposable
             Assert.Equal(JsonValueKind.Null, pending.RootElement.GetProperty("providerAttempted").ValueKind);
         cancel.Cancel();
         var result = await running;
-        Assert.Equal(AiRequestStatus.Cancelled, result.Status);
-        var row = await _db.AiRequestLogs.SingleAsync(); Assert.Null(row.EstimatedCost); Assert.Null(row.TotalTokens);
+        Assert.Equal(AiRequestStatus.Incomplete, result.Status);
+        var row = await _db.AiRequestLogs.SingleAsync();
+        Assert.Equal("incomplete", row.Status); Assert.Null(row.EstimatedCost); Assert.Null(row.TotalTokens);
         Assert.Equal(2, (await Materials.ListAsync(result.LogId, default)).Count(x => x.Stored));
     }
 
