@@ -14,9 +14,33 @@ public static class LoggingConfig
     public const bool DefaultRollOnFileSizeLimit = true;
 
     /// <summary>
+    /// 生产日志目录（容器内固定路径，由 compose 挂载宿主机目录）。
+    /// </summary>
+    public const string DefaultLogDirectory = "/data/pim/logs";
+
+    /// <summary>
     /// 生产日志文件路径（容器内固定路径，由 compose 挂载宿主机目录）。
     /// </summary>
-    public const string DefaultLogFilePath = "/data/pim/logs/pim-api-.jsonl";
+    public const string DefaultLogFilePath = DefaultLogDirectory + "/pim-api-.jsonl";
+
+    /// <summary>
+    /// 日志目录的显式环境变量。隔离 runner 用它把 Serilog 文件 sink 与运维日志 API
+    /// 指向同一个临时目录，避免测试写入宿主固定路径，也让启动日志可被真实读取验证。
+    /// </summary>
+    public const string LogDirectoryEnvironmentVariable = "PIM_LOG_DIR";
+
+    /// <summary>
+    /// 私有启动日志目录（默认在持久数据卷内，不在 OpsLogsService 扫描的日志目录下）。
+    /// 一次性 bootstrap token 只写这里，供授权运维在部署启动阶段读取。
+    /// </summary>
+    public const string DefaultBootstrapLogDirectory = "/data/pim/bootstrap";
+
+    /// <summary>私有启动日志文件路径（默认生产路径；目录权限 0700、文件权限 0600）。</summary>
+    public const string DefaultBootstrapLogFilePath =
+        DefaultBootstrapLogDirectory + "/pim-api-bootstrap.jsonl";
+
+    /// <summary>私有启动日志路径的显式环境变量。</summary>
+    public const string BootstrapLogPathEnvironmentVariable = "PIM_BOOTSTRAP_LOG_PATH";
 
     /// <summary>
     /// 默认最低日志级别。选 Information 而不是 Debug：Debug 档下框架内务（EF 的实体跟踪 /
@@ -111,6 +135,155 @@ public static class LoggingConfig
         }
 
         return new LoggingLevels(minimumLevel, source, categories, invalid);
+    }
+
+    /// <summary>解析日志目录：显式值优先，空值回退到生产固定目录。</summary>
+    public static string ResolveLogDirectory(string? configuredDirectory)
+        => string.IsNullOrWhiteSpace(configuredDirectory)
+            ? DefaultLogDirectory
+            : configuredDirectory.Trim();
+
+    /// <summary>解析日志文件路径；文件 sink 与运维日志 API 必须共用同一个目录。</summary>
+    public static string ResolveLogFilePath(string? configuredDirectory)
+        => Path.Combine(ResolveLogDirectory(configuredDirectory), "pim-api-.jsonl");
+
+    /// <summary>
+    /// 解析私有启动日志路径：显式值优先；未显式设置时只有生产环境使用默认生产路径，
+    /// 测试/开发环境默认关闭，避免测试宿主把一次性凭据写到宿主机固定目录。
+    /// </summary>
+    public static string? ResolveBootstrapLogFilePath(
+        string? configuredPath, bool useDefaultWhenUnset)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredPath))
+            return Path.GetFullPath(configuredPath.Trim());
+        return useDefaultWhenUnset ? DefaultBootstrapLogFilePath : null;
+    }
+
+    /// <summary>按宿主平台比较路径的大小写语义。</summary>
+    public static StringComparison PathComparison
+        => OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+    /// <summary>
+    /// 解析真实文件系统路径：逐级解析已存在的符号链接/目录联接/重解析点，
+    /// 尚不存在的尾部按字面拼接。任一级解析失败（含悬空链接、链接环、权限失败）
+    /// 返回 <c>false</c>，调用方必须 fail-closed。
+    /// </summary>
+    public static bool TryResolveRealPath(string path, out string realPath)
+    {
+        realPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
+
+        try
+        {
+            var fullPath = Path.GetFullPath(path.Trim());
+            var root = Path.GetPathRoot(fullPath);
+            if (string.IsNullOrEmpty(root))
+                return false;
+
+            var segments = fullPath[root.Length..].Split(
+                [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                StringSplitOptions.RemoveEmptyEntries);
+            var current = root;
+            for (var index = 0; index < segments.Length; index++)
+            {
+                var candidate = Path.Combine(current, segments[index]);
+                if (!TryGetLinkInfo(
+                    candidate, out var isReparsePoint, out var isDirectory))
+                {
+                    // 不存在的组件不可能是链接；剩余部分按字面拼接。
+                    var tail = string.Join(Path.DirectorySeparatorChar, segments[index..]);
+                    realPath = Path.GetFullPath(Path.Combine(current, tail));
+                    return true;
+                }
+
+                if (isReparsePoint)
+                {
+                    var info = isDirectory
+                        ? (FileSystemInfo)new DirectoryInfo(candidate)
+                        : new FileInfo(candidate);
+                    var target = info.ResolveLinkTarget(returnFinalTarget: true);
+                    if (target is null
+                        || (!File.Exists(target.FullName)
+                            && !Directory.Exists(target.FullName)))
+                    {
+                        // 悬空链接/链接链断点：ResolveLinkTarget 可能返回不存在的目标，
+                        // 这里必须显式拒绝，不能把它当作“尚不存在的尾部”。
+                        return false;
+                    }
+                    current = Path.GetFullPath(target.FullName);
+                    if (!Directory.Exists(current) && index < segments.Length - 1)
+                        return false;
+                }
+                else
+                {
+                    current = candidate;
+                }
+            }
+
+            realPath = Path.GetFullPath(current);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException
+            or UnauthorizedAccessException
+            or ArgumentException
+            or NotSupportedException
+            or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryGetLinkInfo(
+        string path, out bool isReparsePoint, out bool isDirectory)
+    {
+        isReparsePoint = false;
+        isDirectory = false;
+        try
+        {
+            // File.GetAttributes 使用 lstat 语义：悬空链接也会返回 ReparsePoint，
+            // 不会像 File.Exists/Directory.Exists 那样把悬空链接当成“不存在”。
+            var attributes = File.GetAttributes(path);
+            isReparsePoint = (attributes & FileAttributes.ReparsePoint) != 0;
+            isDirectory = (attributes & FileAttributes.Directory) != 0;
+            return true;
+        }
+        catch (FileNotFoundException)
+        {
+            // 某些平台对悬空链接抛 FileNotFoundException；LinkTarget 非空说明
+            // 入口本身存在，必须按“无法解析的链接”向上传递并 fail-closed。
+            try
+            {
+                if (new FileInfo(path).LinkTarget is not null)
+                {
+                    isReparsePoint = true;
+                    return true;
+                }
+            }
+            catch
+            {
+                // 当作不存在处理。
+            }
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>判断文件是否位于指定目录内（用于阻止私有启动日志落进 OpsLogs 可读目录）。</summary>
+    public static bool IsPathWithinDirectory(string filePath, string directory)
+    {
+        var fullFile = Path.GetFullPath(filePath);
+        var fullDirectory = Path.GetFullPath(directory);
+        var relative = Path.GetRelativePath(fullDirectory, fullFile);
+        return relative == "."
+            || (!relative.Equals("..", StringComparison.Ordinal)
+                && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+                && !Path.IsPathRooted(relative));
     }
 
     /// <summary>解析级别名（大小写不敏感）。空值与非法值都不算成功。</summary>

@@ -51,6 +51,9 @@ const REDACTIONS: Array<[RegExp, string]> = [
     DIAGNOSTIC_REDACTION_MARKER,
   ],
   [/(https?:\/\/)[^/@\s:]+:[^/@\s]+@/gi, `$1${DIAGNOSTIC_REDACTION_MARKER}@`],
+]
+
+const PATH_REDACTIONS: Array<[RegExp, string]> = [
   [
     /\b[A-Z]:\\(?:Users\\[^\\\s]+\\AppData\\Local\\Temp|Windows\\Temp|Temp)\\[^\r\n\t"'<>|]+/gi,
     DIAGNOSTIC_PATH_MARKER,
@@ -69,11 +72,14 @@ export function truncateDiagnosticText(value: string, maxLength: number): string
   return value.length <= maxLength ? value : value.slice(0, maxLength)
 }
 
-export function redactDiagnosticText(value: string | null | undefined, maxLength: number): string {
+export function redactDiagnosticText(value: string | null | undefined, maxLength: number, preservePaths = false): string {
   if (!value?.trim()) return ''
   let text = value.replaceAll('\0', '')
   for (const [pattern, replacement] of REDACTIONS) {
     text = text.replace(pattern, replacement)
+  }
+  if (!preservePaths) {
+    for (const [pattern, replacement] of PATH_REDACTIONS) text = text.replace(pattern, replacement)
   }
   return truncateDiagnosticText(text.trim(), maxLength)
 }

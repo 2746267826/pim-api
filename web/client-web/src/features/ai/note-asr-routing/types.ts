@@ -65,6 +65,9 @@ export type BatchStatusView =
 
 export interface BatchJobView {
   id: string
+  resultJson?: string | null
+  taskId?: string
+  attemptId?: string | null
   title: string
   status: BatchStatusView
   createdAtLabel: string
@@ -89,6 +92,12 @@ export interface RouteConfigView {
   localModelRevision: string | null
   cloudConfigured: boolean
   cloudModelId: string | null
+  effectiveCloudModelId?: string | null
+  effectiveCloudModelName?: string | null
+  effectiveCloudRoute?: string | null
+  globalCloudModelId?: string | null
+  globalCloudModelName?: string | null
+  globalCloudRoute?: string | null
   consentVersion: string
   updatedAtLabel: string
 }

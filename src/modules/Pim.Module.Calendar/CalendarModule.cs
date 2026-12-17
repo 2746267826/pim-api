@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text.Json;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -59,6 +60,7 @@ public class CalendarModule : IModule
         services.AddScoped<DataCenterQueryService>();
         services.AddScoped<DataCenterGovernanceService>();
         services.AddScoped<ReminderService>();
+        services.AddScoped<RestoredReminderDeliveryJob>();
         services.AddScoped<ReportService>();
 
         services.AddScoped<ISearchProvider, TaskSearchProvider>();
@@ -69,6 +71,7 @@ public class CalendarModule : IModule
         services.AddScoped<EventAttachmentService>();
         services.AddScoped<OutlookCalendarSyncService>();
         services.AddScoped<OutlookEventWriteService>();
+        services.AddScoped<OutlookCalendarWritebackGateway>();
         services.AddScoped<OutlookCalendarSyncJob>();
     }
 
@@ -115,7 +118,11 @@ public class CalendarModule : IModule
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(500);
 
-        group.MapPost("/data-center/batch/preview", async (
+        var governanceGroup = group.MapGroup("/data-center")
+            .RequireAuthorization(new AuthorizeAttribute { Roles = AdminBootstrap.AdminRole })
+            .RequireCurrentActiveAdmin();
+
+        governanceGroup.MapPost("/batch/preview", async (
             [FromBody] DataCenterBatchOperationRequest req,
             [FromServices] DataCenterGovernanceService svc,
             CancellationToken ct) =>
@@ -123,10 +130,11 @@ public class CalendarModule : IModule
                 await svc.PreviewBatchOperationAsync(req, ct))))
         .Produces<ApiResponse<DataCenterBatchPreviewResponse>>(200)
         .Produces(401)
+        .Produces(403)
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(500);
 
-        group.MapPost("/data-center/batch/request-confirmation", async (
+        governanceGroup.MapPost("/batch/request-confirmation", async (
             [FromBody] DataCenterBatchOperationRequest req,
             [FromServices] DataCenterGovernanceService svc,
             CancellationToken ct) =>
@@ -134,10 +142,11 @@ public class CalendarModule : IModule
                 await svc.RequestBatchConfirmationAsync(req, ct))))
         .Produces<ApiResponse<OperationConfirmationDto>>(200)
         .Produces(401)
+        .Produces(403)
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(500);
 
-        group.MapPost("/data-center/batch/execute", async (
+        governanceGroup.MapPost("/batch/execute", async (
             [FromBody] DataCenterExecuteBatchRequest req,
             [FromServices] DataCenterGovernanceService svc,
             CancellationToken ct) =>
@@ -145,10 +154,11 @@ public class CalendarModule : IModule
                 await svc.ExecuteConfirmedBatchAsync(req.ConfirmationId, ct))))
         .Produces<ApiResponse<DataCenterBatchExecutionResponse>>(200)
         .Produces(401)
+        .Produces(403)
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(500);
 
-        group.MapGet("/data-center/audit/export", async (
+        governanceGroup.MapGet("/audit/export", async (
             [FromQuery] DateTimeOffset? start,
             [FromQuery] DateTimeOffset? end,
             [FromServices] DataCenterGovernanceService svc,
@@ -160,10 +170,11 @@ public class CalendarModule : IModule
                     ct))))
         .Produces<ApiResponse<Pim.Core.Audit.AuditExportResponse>>(200)
         .Produces(401)
+        .Produces(403)
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(500);
 
-        group.MapPost("/data-center/restore/preview", async (
+        governanceGroup.MapPost("/restore/preview", async (
             [FromBody] DataCenterRestoreRequest req,
             [FromServices] DataCenterGovernanceService svc,
             CancellationToken ct) =>
@@ -171,10 +182,11 @@ public class CalendarModule : IModule
                 await svc.PreviewRestoreAsync(req, ct))))
         .Produces<ApiResponse<Pim.Core.Audit.RestorePreviewResponse>>(200)
         .Produces(401)
+        .Produces(403)
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(500);
 
-        group.MapPost("/data-center/restore/request-confirmation", async (
+        governanceGroup.MapPost("/restore/request-confirmation", async (
             [FromBody] DataCenterRestoreRequest req,
             [FromServices] DataCenterGovernanceService svc,
             CancellationToken ct) =>
@@ -182,6 +194,7 @@ public class CalendarModule : IModule
                 await svc.RequestRestoreConfirmationAsync(req, ct))))
         .Produces<ApiResponse<OperationConfirmationDto>>(200)
         .Produces(401)
+        .Produces(403)
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(500);
 
@@ -342,6 +355,19 @@ public class CalendarModule : IModule
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(500);
 
+        group.MapGet("/habits/{id:guid}/occurrences", async (
+            Guid id,
+            [FromQuery] DateTimeOffset start,
+            [FromQuery] DateTimeOffset end,
+            [FromServices] PlanningModelService svc,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<IReadOnlyList<HabitOccurrenceDto>>.Ok(
+                await svc.ListHabitOccurrencesAsync(id, start, end, ct))))
+        .Produces<ApiResponse<IReadOnlyList<HabitOccurrenceDto>>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(500);
+
         group.MapPost("/habits/{id:guid}/occurrences", async (
             Guid id,
             [FromBody] CreateHabitOccurrenceRequest req,
@@ -452,7 +478,7 @@ public class CalendarModule : IModule
             CancellationToken ct) =>
             Results.Ok(ApiResponse<ReminderResponse>.Ok(await svc.SnoozeAsync(
                 id,
-                scheduledAt ?? DateTimeOffset.UtcNow.AddMinutes(15),
+                scheduledAt,
                 ct))))
         .Produces<ApiResponse<ReminderResponse>>(200)
         .Produces(401)
@@ -464,6 +490,19 @@ public class CalendarModule : IModule
             [FromServices] ReminderService svc,
             CancellationToken ct) =>
             Results.Ok(ApiResponse<ReminderResponse>.Ok(await svc.DismissAsync(id, ct))))
+        .Produces<ApiResponse<ReminderResponse>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(500);
+
+        group.MapPost("/reminders/{id:guid}/restore", async (
+            Guid id,
+            [FromServices] ReminderService svc,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<ReminderResponse>.Ok(await svc.RestoreAsync(id, ct))))
+        .WithSummary("Restore a dismissed reminder in place")
+        .WithDescription("Keeps the ID and scheduled time. Only Dismissed transitions to Open. "
+            + "An expired time is marked isMissed and is excluded from due delivery until rescheduled into the future.")
         .Produces<ApiResponse<ReminderResponse>>(200)
         .Produces(401)
         .Produces<ApiResponse<string>>(400)
@@ -644,15 +683,39 @@ public class CalendarModule : IModule
 
         group.MapPost("/events", async (
             [FromBody] CreateEventRequest req,
-            [FromServices] CalendarService svc, CancellationToken ct) =>
+            [FromQuery] Guid? clientOperationId,
+            [FromServices] CalendarService svc,
+            [FromServices] OutlookCalendarWritebackGateway outlookWriteback,
+            [FromServices] ICurrentUserService currentUser,
+            CancellationToken ct) =>
         {
-            var result = await svc.CreateEventAsync(req, ct);
-            return Results.Created($"/api/v1/calendar/events/{result.Id}",
-                ApiResponse<EventResponse>.Ok(result));
+            var operationId = clientOperationId is { } requested && requested != Guid.Empty
+                ? requested
+                : Guid.NewGuid();
+            try
+            {
+                var outlookResult = await outlookWriteback.CreateAsync(
+                    currentUser.UserId!.Value, req, operationId, ct);
+                if (outlookResult is not null)
+                    return MapOutlookWriteResult(outlookResult, created: true);
+
+                var result = await svc.CreateEventAsync(req, ct);
+                return Results.Created($"/api/v1/calendar/events/{result.Id}",
+                    ApiResponse<EventResponse>.Ok(result));
+            }
+            catch (DomainException ex)
+            {
+                return MapOutlookValidationError(ex, operationId);
+            }
         })
         .Produces<ApiResponse<EventResponse>>(201)
+        .Produces<ApiResponse<EventResponse>>(200)
+        .Produces<ApiResponse<OutlookWriteResult>>(403)
+        .Produces<ApiResponse<OutlookWriteResult>>(404)
+        .Produces<ApiResponse<OutlookWriteResult>>(409)
+        .Produces<ApiResponse<OutlookWriteResult>>(502)
         .Produces(401)
-        .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<OutlookWriteResult>>(400)
         .Produces<ApiResponse<string>>(500);
 
         group.MapPut("/events/{id:guid}", async (
@@ -660,34 +723,70 @@ public class CalendarModule : IModule
             [FromQuery] string? scope,
             [FromQuery] string? recurrenceId,
             [FromQuery] Guid? originalEventId,
-            [FromServices] CalendarService svc, CancellationToken ct) =>
+            [FromQuery] Guid? clientOperationId,
+            [FromQuery] string? expectedEtag,
+            [FromServices] CalendarService svc,
+            [FromServices] OutlookCalendarWritebackGateway outlookWriteback,
+            [FromServices] ICurrentUserService currentUser,
+            CancellationToken ct) =>
         {
-            string? normalizedRecurrenceId = recurrenceId;
-            if (!string.IsNullOrEmpty(recurrenceId))
+            var operationId = clientOperationId is { } requested && requested != Guid.Empty
+                ? requested
+                : Guid.NewGuid();
+            try
             {
-                if (!DateTimeOffset.TryParse(recurrenceId, out var parsed))
-                    throw new DomainException(02009, "RecurrenceId 格式无效");
-                normalizedRecurrenceId = parsed.ToString("O");
-                if (!string.IsNullOrEmpty(req.RecurrenceId) && !string.Equals(req.RecurrenceId, normalizedRecurrenceId, StringComparison.Ordinal) && !string.Equals(req.RecurrenceId, recurrenceId, StringComparison.Ordinal))
-                    throw new DomainException(02009, "RecurrenceId 与查询参数不一致");
-                if (string.IsNullOrEmpty(req.RecurrenceId))
-                    req = req with { RecurrenceId = normalizedRecurrenceId };
-                else if (!DateTimeOffset.TryParse(req.RecurrenceId, out var bodyParsed))
-                    throw new DomainException(02009, "RecurrenceId 格式无效");
-                else
-                    req = req with { RecurrenceId = bodyParsed.ToString("O") };
+                string? normalizedRecurrenceId = recurrenceId;
+                if (!string.IsNullOrEmpty(recurrenceId))
+                {
+                    if (!DateTimeOffset.TryParse(recurrenceId, out var parsed))
+                        throw new DomainException(02009, "RecurrenceId 格式无效");
+                    normalizedRecurrenceId = parsed.ToString("O");
+                    if (!string.IsNullOrEmpty(req.RecurrenceId) && !string.Equals(req.RecurrenceId, normalizedRecurrenceId, StringComparison.Ordinal) && !string.Equals(req.RecurrenceId, recurrenceId, StringComparison.Ordinal))
+                        throw new DomainException(02009, "RecurrenceId 与查询参数不一致");
+                    if (string.IsNullOrEmpty(req.RecurrenceId))
+                        req = req with { RecurrenceId = normalizedRecurrenceId };
+                    else if (!DateTimeOffset.TryParse(req.RecurrenceId, out var bodyParsed))
+                        throw new DomainException(02009, "RecurrenceId 格式无效");
+                    else
+                        req = req with { RecurrenceId = bodyParsed.ToString("O") };
+                }
+                else if (!string.IsNullOrEmpty(req.RecurrenceId))
+                {
+                    if (!DateTimeOffset.TryParse(req.RecurrenceId, out var bodyParsed2))
+                        throw new DomainException(02009, "RecurrenceId 格式无效");
+                    req = req with { RecurrenceId = bodyParsed2.ToString("O") };
+                }
+
+                var outlookResult = await outlookWriteback.UpdateAsync(
+                    currentUser.UserId!.Value,
+                    id,
+                    req,
+                    scope,
+                    normalizedRecurrenceId,
+                    originalEventId,
+                    operationId,
+                    expectedEtag,
+                    ct);
+                if (outlookResult is not null)
+                    return MapOutlookWriteResult(outlookResult, created: false);
+
+                return Results.Ok(ApiResponse<EventResponse>.Ok(
+                    await svc.UpdateEventAsync(id, req, scope, originalEventId, ct)));
             }
-            else if (!string.IsNullOrEmpty(req.RecurrenceId))
+            catch (DomainException ex)
             {
-                if (!DateTimeOffset.TryParse(req.RecurrenceId, out var bodyParsed2))
-                    throw new DomainException(02009, "RecurrenceId 格式无效");
-                req = req with { RecurrenceId = bodyParsed2.ToString("O") };
+                return MapOutlookValidationError(ex, operationId);
             }
-            return Results.Ok(ApiResponse<EventResponse>.Ok(await svc.UpdateEventAsync(id, req, scope, originalEventId, ct)));
         })
         .Produces<ApiResponse<EventResponse>>(200)
+        .Produces<ApiResponse<OutlookWriteResult>>(403)
+        .Produces<ApiResponse<OutlookWriteResult>>(404)
+        .Produces<ApiResponse<OutlookWriteResult>>(409)
+        .Produces<ApiResponse<OutlookWriteResult>>(429)
+        .Produces<ApiResponse<OutlookWriteResult>>(502)
+        .Produces<ApiResponse<OutlookWriteResult>>(504)
         .Produces(401)
-        .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<OutlookWriteResult>>(400)
         .Produces<ApiResponse<string>>(500);
 
         group.MapDelete("/events/{id:guid}", async (
@@ -695,14 +794,51 @@ public class CalendarModule : IModule
             [FromQuery] string? scope,
             [FromQuery] string? recurrenceId,
             [FromQuery] Guid? originalEventId,
-            [FromServices] CalendarService svc, CancellationToken ct) =>
+            [FromQuery] Guid? clientOperationId,
+            [FromQuery] string? expectedEtag,
+            [FromServices] CalendarService svc,
+            [FromServices] OutlookCalendarWritebackGateway outlookWriteback,
+            [FromServices] ICurrentUserService currentUser,
+            CancellationToken ct) =>
         {
-            await svc.DeleteEventAsync(id, scope, recurrenceId, originalEventId, ct);
-            return Results.Ok(ApiResponse<string>.Ok("已删除"));
+            var operationId = clientOperationId is { } requested && requested != Guid.Empty
+                ? requested
+                : Guid.NewGuid();
+            try
+            {
+                var outlookResult = await outlookWriteback.DeleteAsync(
+                    currentUser.UserId!.Value,
+                    id,
+                    scope,
+                    recurrenceId,
+                    originalEventId,
+                    operationId,
+                    expectedEtag,
+                    ct);
+                if (outlookResult is not null)
+                    return MapOutlookOperationResult(outlookResult);
+
+                await svc.DeleteEventAsync(id, scope, recurrenceId, originalEventId, ct);
+                return Results.Ok(ApiResponse<OutlookWriteResult>.Ok(new OutlookWriteResult(
+                    "deleted",
+                    ClientOperationId: operationId,
+                    UserMessage: "已删除。",
+                    NoChangesApplied: false)));
+            }
+            catch (DomainException ex)
+            {
+                return MapOutlookValidationError(ex, operationId);
+            }
         })
-        .Produces<ApiResponse<string>>(200)
+        .Produces<ApiResponse<OutlookWriteResult>>(200)
+        .Produces<ApiResponse<OutlookWriteResult>>(400)
+        .Produces<ApiResponse<OutlookWriteResult>>(403)
+        .Produces<ApiResponse<OutlookWriteResult>>(404)
+        .Produces<ApiResponse<OutlookWriteResult>>(409)
+        .Produces<ApiResponse<OutlookWriteResult>>(429)
+        .Produces<ApiResponse<OutlookWriteResult>>(502)
+        .Produces<ApiResponse<OutlookWriteResult>>(504)
         .Produces(401)
-        .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(500);
 
         group.MapPost("/events/{id:guid}/restore", async (
@@ -768,14 +904,24 @@ public class CalendarModule : IModule
             [FromQuery] DateTimeOffset? plannedTo,
             [FromQuery] DateTimeOffset? dueFrom,
             [FromQuery] DateTimeOffset? dueTo,
+            [FromQuery] Guid? taskBookId,
             [FromQuery] int? page,
             [FromQuery] int? pageSize,
             [FromServices] CalendarService svc,
             CancellationToken ct) =>
         {
+            // R04：REST 多选只认重复 status。未声明的旧 statuses 参数单独出现时继续按
+            // 未知参数忽略（兼容对照），但与 status 同时出现必须整单拒绝，不能静默选一个。
+            if (request.Query.ContainsKey("status") && request.Query.ContainsKey("statuses"))
+            {
+                throw new DomainException(
+                    CalendarService.InvalidTaskStatusErrorCode,
+                    "status 与 statuses 不能同时提供；REST 多选请重复 status 参数。");
+            }
+
             if (string.IsNullOrWhiteSpace(search) && calendarId is null && !request.Query.ContainsKey("status") && priority is null
                 && plannedFrom is null && plannedTo is null && dueFrom is null && dueTo is null
-                && page is null && pageSize is null)
+                && taskBookId is null && page is null && pageSize is null)
             {
                 return Results.Ok(ApiResponse<List<TaskResponse>>.Ok(await svc.GetTasksAsync(inbox, ct)));
             }
@@ -790,6 +936,7 @@ public class CalendarModule : IModule
                 plannedTo,
                 dueFrom,
                 dueTo,
+                taskBookId,
                 page ?? 1,
                 pageSize ?? 50,
                 ct);
@@ -1376,15 +1523,61 @@ public class CalendarModule : IModule
             [FromServices] OutlookEventWriteService writeSvc,
             CancellationToken ct) =>
         {
-            var result = await writeSvc.ExecuteAsync(currentUser.UserId!.Value, req, ct);
-            if (result.Status == "conflict" || result.ErrorCode == "CONFLICT")
-                return Results.Conflict(ApiResponse<OutlookWriteResult>.Ok(result));
-            return Results.Ok(ApiResponse<OutlookWriteResult>.Ok(result));
+            try
+            {
+                var result = await writeSvc.ExecuteAsync(currentUser.UserId!.Value, req, ct);
+                return MapLegacyOutlookWriteResult(result);
+            }
+            catch (DomainException ex)
+            {
+                return MapOutlookValidationError(ex, req.ClientOperationId);
+            }
+            catch (HttpRequestException)
+            {
+                return MapProviderUnavailable(ProviderUnavailable(req.ClientOperationId));
+            }
         })
         .Produces<ApiResponse<OutlookWriteResult>>(200)
+        .Produces<ApiResponse<OutlookWriteResult>>(400)
+        .Produces<ApiResponse<OutlookWriteResult>>(403)
+        .Produces<ApiResponse<OutlookWriteResult>>(404)
         .Produces<ApiResponse<OutlookWriteResult>>(409)
+        .Produces<ApiResponse<OutlookWriteResult>>(429)
+        .Produces<ApiResponse<OutlookWriteResult>>(502)
+        .Produces<ApiResponse<OutlookWriteResult>>(504)
         .Produces(401)
-        .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(500);
+
+        group.MapPost("/outlook/events/{clientOperationId:guid}/undo", async (
+            Guid clientOperationId,
+            [FromServices] ICurrentUserService currentUser,
+            [FromServices] OutlookEventWriteService writeSvc,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                var result = await writeSvc.UndoAsync(
+                    currentUser.UserId!.Value, clientOperationId, ct);
+                return MapOutlookOperationResult(result);
+            }
+            catch (DomainException ex)
+            {
+                return MapOutlookValidationError(ex, clientOperationId);
+            }
+            catch (HttpRequestException)
+            {
+                return MapProviderUnavailable(ProviderUnavailable(clientOperationId));
+            }
+        })
+        .Produces<ApiResponse<OutlookWriteResult>>(200)
+        .Produces<ApiResponse<OutlookWriteResult>>(400)
+        .Produces<ApiResponse<OutlookWriteResult>>(403)
+        .Produces<ApiResponse<OutlookWriteResult>>(404)
+        .Produces<ApiResponse<OutlookWriteResult>>(409)
+        .Produces<ApiResponse<OutlookWriteResult>>(429)
+        .Produces<ApiResponse<OutlookWriteResult>>(502)
+        .Produces<ApiResponse<OutlookWriteResult>>(504)
+        .Produces(401)
         .Produces<ApiResponse<string>>(500);
 
         group.MapPost("/outlook/disconnect", async (
@@ -1525,6 +1718,79 @@ public class CalendarModule : IModule
         .Produces<ApiResponse<string>>(500);
     }
 
+    private static IResult MapOutlookWriteResult(OutlookWriteResult result, bool created)
+    {
+        if (result.Status is not ("created" or "updated"))
+            return MapOutlookOperationResult(result);
+
+        if (result.Event is null)
+            return Results.Json(
+                ApiResponse<OutlookWriteResult>.Error(02099, "Outlook 写回完成，但缺少事件回执。"),
+                statusCode: StatusCodes.Status502BadGateway);
+
+        var response = ApiResponse<EventResponse>.Ok(result.Event);
+        return created && !result.Replayed
+            ? Results.Created($"/api/v1/calendar/events/{result.Event.Id}", response)
+            : Results.Ok(response);
+    }
+
+    private static IResult MapOutlookOperationResult(OutlookWriteResult result)
+    {
+        if (result.Status is "conflict" or "reauth-required")
+            return Results.Conflict(ApiResponse<OutlookWriteResult>.Ok(result));
+        if (result.Status == "invalid-request")
+            return MapOutlookError(result, StatusCodes.Status400BadRequest);
+        if (result.Status == "forbidden")
+            return MapOutlookError(result, StatusCodes.Status403Forbidden);
+        if (result.Status == "not-found")
+            return MapOutlookError(result, StatusCodes.Status404NotFound);
+        // Pre-write target resolution failed before any Graph write: surface the
+        // provider's own retry semantics instead of collapsing throttle/timeout
+        // into the generic 502 used when a remote write outcome is unknown.
+        if (result.NoChangesApplied && result.ErrorCode == "PROVIDER_RATE_LIMITED")
+            return MapOutlookError(result, StatusCodes.Status429TooManyRequests);
+        if (result.NoChangesApplied && result.ErrorCode == "PROVIDER_TIMEOUT")
+            return MapOutlookError(result, StatusCodes.Status504GatewayTimeout);
+        if (result.Status is "error" or "unknown")
+            return MapOutlookError(result, StatusCodes.Status502BadGateway);
+        return Results.Ok(ApiResponse<OutlookWriteResult>.Ok(result));
+    }
+
+    private static IResult MapLegacyOutlookWriteResult(OutlookWriteResult result)
+        => MapOutlookOperationResult(result);
+
+    private static IResult MapProviderUnavailable(OutlookWriteResult result)
+        => MapOutlookError(result, StatusCodes.Status502BadGateway);
+
+    private static IResult MapOutlookValidationError(DomainException ex, Guid clientOperationId)
+        => MapOutlookError(
+            new OutlookWriteResult(
+                "invalid-request",
+                ErrorCode: "INVALID_REQUEST",
+                ErrorMessage: ex.Message,
+                ClientOperationId: clientOperationId == Guid.Empty ? null : clientOperationId,
+                UserMessage: ex.Message,
+                NoChangesApplied: true),
+            StatusCodes.Status400BadRequest);
+
+    private static IResult MapOutlookError(OutlookWriteResult result, int statusCode)
+        => Results.Json(
+            new ApiResponse<OutlookWriteResult>(
+                02099,
+                result.UserMessage ?? result.ErrorMessage ?? "Outlook 写回失败。",
+                result,
+                DateTimeOffset.UtcNow),
+            statusCode: statusCode);
+
+    private static OutlookWriteResult ProviderUnavailable(Guid clientOperationId)
+        => new(
+            "error",
+            ErrorCode: "PROVIDER_UNAVAILABLE",
+            ErrorMessage: "Outlook 服务暂时不可用，请使用同一 clientOperationId 稍后重试。",
+            ClientOperationId: clientOperationId == Guid.Empty ? null : clientOperationId,
+            UserMessage: "Outlook 服务暂时不可用，请使用同一 clientOperationId 稍后重试。",
+            NoChangesApplied: false);
+
     private static OutlookSettingsResponse MapSettings(OutlookConnectionEntity? connection)
     {
         if (connection is null || string.IsNullOrWhiteSpace(connection.ClientId))
@@ -1613,13 +1879,22 @@ public class CalendarModule : IModule
                 "Interrupted batch cleanup was skipped because the database is unavailable.");
         }
 
+        var logger = serviceProvider.GetService<ILogger<CalendarModule>>();
+        try
+        {
+            serviceProvider.GetService<IRecurringJobManager>()?.AddOrUpdate<RestoredReminderDeliveryJob>(
+                RestoredReminderDeliveryJob.RecurringId, job => job.RunAsync(CancellationToken.None), Cron.Minutely);
+        }
+        catch (Exception exception)
+        {
+            logger?.LogWarning(exception, "Failed to schedule restored reminder delivery.");
+        }
+
         // Schedule recurring job
         try
         {
             var jobClient = serviceProvider.GetService<IBackgroundJobClient>();
             var recurringJobs = serviceProvider.GetService<IRecurringJobManager>();
-            var logger = serviceProvider.GetService<ILogger<CalendarModule>>();
-
             if (jobClient is null || recurringJobs is null)
             {
                 logger?.LogWarning(
@@ -1680,6 +1955,7 @@ public static class CalendarEndpointPaths
     public const string OutlookCalendarsDiscover = "/api/v1/calendar/outlook/calendars/discover";
     public const string OutlookCalendarsSelection = "/api/v1/calendar/outlook/calendars/selection";
     public const string OutlookEventsWriteback = "/api/v1/calendar/outlook/events/writeback";
+    public const string OutlookEventsUndo = "/api/v1/calendar/outlook/events/{clientOperationId}/undo";
     public const string OutlookDisconnect = "/api/v1/calendar/outlook/disconnect";
     public const string OutlookLocalDataPreview = "/api/v1/calendar/outlook/local-data/preview";
     public const string OutlookLocalDataDelete = "/api/v1/calendar/outlook/local-data";

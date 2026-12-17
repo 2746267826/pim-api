@@ -11,9 +11,10 @@ DEPRECATED (2026-09-01): MCP Server 已集成进 Pim.Api（.NET 8）进程内（
 - 本脚本中 create_category 同步修正为调用 POST /api/v1/pc/app-category-rules，彻底避免废弃脚本
   误调时向树形分类入口写入脏数据。
 
-Exposes 148 tools: 99 read-only (Calendar / PcTracker / Mobile / QuickNotes / Files / Core/Infra)
+Exposes 147 tools: 98 read-only (Calendar / PcTracker / Mobile / QuickNotes / Files / Core/Infra)
 plus 49 write tools (Calendar 30 + QuickNotes 8 + Files 5 + PcTracker 4 + Mobile 2).
-（WO-PC-BACKEND-20261001 REQ-6：get_pc_aw_heatmap 随遗留端点 pc/aw/heatmap 下线，149 → 148 / 100 → 99。）
+（WO-PC-BACKEND-20261001 REQ-6：get_pc_aw_heatmap 随遗留端点 pc/aw/heatmap 下线，149 → 148 / 100 → 99；
+  J05：移除旧 LiteLLM 网关 get_ai_status，148 → 147 / 99 → 98。）
 
 Transports:
 - stdio (default, v2-compatible): Bearer pass-through. Client obtains JWT via
@@ -36,7 +37,9 @@ Conventions:
 
 import base64
 import hashlib
+import ipaddress
 import json
+import logging
 import os
 import re
 import time
@@ -46,7 +49,11 @@ import contextvars
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
+from uuid import uuid4
 from zoneinfo import ZoneInfo
+
+from mcp.types import CallToolResult
 
 try:
     import httpx
@@ -68,7 +75,32 @@ except ImportError:
     from mcp.server.fastmcp import FastMCP
     _MCP_SDK_V2 = False
 
-PIM_API_URL = os.getenv("PIM_API_URL", "http://127.0.0.1:5858").rstrip("/")
+def _validate_pim_api_url(raw: str) -> str:
+    """Q04：远程 PIM API 必须使用 HTTPS；本机回环 HTTP 仅用于本地开发。"""
+    candidate = (raw or "").strip().rstrip("/")
+    parsed = urlsplit(candidate)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise RuntimeError("PIM_API_URL 必须是 http(s):// 绝对地址")
+    if parsed.username is not None or parsed.password is not None:
+        raise RuntimeError("PIM_API_URL 不能包含账号或密码")
+    if parsed.query or parsed.fragment:
+        raise RuntimeError("PIM_API_URL 不能包含查询参数或片段")
+    if parsed.scheme == "http":
+        host = parsed.hostname.lower()
+        loopback = host == "localhost"
+        if not loopback:
+            try:
+                loopback = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                loopback = False
+        if not loopback:
+            raise RuntimeError(
+                "PIM_API_URL 远程地址必须使用 HTTPS；只有 127.0.0.1、::1、localhost 允许 HTTP"
+            )
+    return candidate
+
+
+PIM_API_URL = _validate_pim_api_url(os.getenv("PIM_API_URL", "http://127.0.0.1:5858"))
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 
 # HTTP transport settings (Streamable HTTP). Only used when PIM_MCP_TRANSPORT=http.
@@ -76,6 +108,9 @@ _MCP_TRANSPORT = os.getenv("PIM_MCP_TRANSPORT", "stdio").strip().lower()
 _MCP_HOST = os.getenv("PIM_MCP_HOST", "0.0.0.0")
 _MCP_PORT = int(os.getenv("PIM_MCP_PORT", "8080"))
 _MCP_PATH = os.getenv("PIM_MCP_PATH", "/mcp")
+_MCP_ALLOW_CLEARTEXT = os.getenv("PIM_MCP_ALLOW_CLEARTEXT", "").strip().lower() in (
+    "1", "true", "yes"
+)
 
 # Token file candidates are checked in order; first existing file wins unless
 # PIM_TOKEN_FILE explicitly points to a path (even if not yet created).
@@ -103,13 +138,6 @@ _token_file_lock = threading.Lock()
 _refresh_lock = asyncio.Lock()
 _refresh_inflight: Optional[asyncio.Future] = None
 
-if _MCP_SDK_V2:
-    # mcp 2.x: transport 参数从构造器移到了 run()/streamable_http_app()（见 _build_http_app）
-    mcp = FastMCP("pim-mcp-server")
-else:
-    mcp = FastMCP("pim-mcp-server", host=_MCP_HOST, port=_MCP_PORT, streamable_http_path=_MCP_PATH)
-
-
 # ---------- HTTP mode: per-request identity via /api/v1/mcp/verify ----------
 #
 # In HTTP mode every tool call is first authorized against Pim.Api's /verify
@@ -130,12 +158,93 @@ _http_request_headers: contextvars.ContextVar[Optional[Dict[str, str]]] = contex
     "pim_mcp_http_headers", default=None
 )
 
+# R01: these names are recognized only to report the supported spelling.
+_REMOVED_PARAMETERS = {
+    "report_id": "reportId",
+    "task_id": "taskId",
+    "event_id": "eventId",
+    "habit_id": "habitId",
+    "calendar_id": "calendarId",
+    "note_id": "noteId",
+    "attachment_id": "attachmentId",
+    "file_id": "fileId",
+    "from_time": "fromTime",
+}
+_LOGGER = logging.getLogger("pim_mcp_server")
+
+
+def _removed_parameter_result(tool: str, parameter: str, replacement: str) -> CallToolResult:
+    request_id = uuid4().hex
+    # Correlate HTTP rejections within the SDK session without looking up an API
+    # client or logging the bearer, session header, or any argument values.
+    headers = _http_request_headers.get()
+    client = "stdio"
+    if headers is not None:
+        session = headers.get("mcp-session-id", "")
+        client = hashlib.sha256(session.encode()).hexdigest()[:12] if session else "http"
+    _LOGGER.warning(
+        "MCP rejected %s.%s. Use %s (client %s, request %s)",
+        tool, parameter, replacement, client, request_id,
+    )
+    payload = {
+        "error": f"{parameter} is no longer supported. Use {replacement} instead.",
+        "code": 400,
+        "parameter": parameter,
+        "replacement": replacement,
+        "requestId": request_id,
+    }
+    # Both SDKs read these wire aliases. Text also serves clients that read content only.
+    return CallToolResult.model_validate({
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+        "structuredContent": payload,
+        "isError": True,
+    })
+
+
+class PimMcpServer(FastMCP):
+    async def call_tool(self, name: str, arguments: Dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+        # Check raw keys before the SDK can drop unknown fields or reject a
+        # missing required field. SDK 2.x also passes its request context here.
+        for parameter in arguments:
+            replacement = _REMOVED_PARAMETERS.get(parameter)
+            if replacement and self._tool_manager.get_tool(name) is not None:
+                return _removed_parameter_result(name, parameter, replacement)
+        return await super().call_tool(name, arguments, *args, **kwargs)
+
+
+if _MCP_SDK_V2:
+    # mcp 2.x: transport 参数从构造器移到了 run()/streamable_http_app()（见 _build_http_app）
+    mcp = PimMcpServer("pim-mcp-server")
+else:
+    mcp = PimMcpServer("pim-mcp-server", host=_MCP_HOST, port=_MCP_PORT, streamable_http_path=_MCP_PATH)
+
 # Set of write tool names (Phase 3). Read tools are everything else.
 _WRITE_TOOL_NAMES: set = set()
 
 
 def _http_mode() -> bool:
     return _MCP_TRANSPORT in ("http", "streamable-http")
+
+
+def _validate_http_bind(host: str, allow_cleartext: bool = False) -> str:
+    """Q04：HTTP 入站默认只允许回环明文；非回环绑定必须显式声明并自行提供 TLS 入口。"""
+    candidate = (host or "").strip()
+    if not candidate:
+        raise RuntimeError("PIM_MCP_HOST 不能为空")
+    if allow_cleartext:
+        return candidate
+    loopback = candidate.lower() == "localhost"
+    if not loopback:
+        try:
+            loopback = ipaddress.ip_address(candidate).is_loopback
+        except ValueError:
+            loopback = False
+    if loopback:
+        return candidate
+    raise RuntimeError(
+        "PIM_MCP_TRANSPORT=http 绑定非回环地址时必须显式设置 PIM_MCP_ALLOW_CLEARTEXT=true，"
+        "并由反向代理提供 HTTPS 入口；否则拒绝启动明文 MCP 服务"
+    )
 
 
 def _get_raw_request_token() -> Optional[str]:
@@ -1272,9 +1381,9 @@ async def get_reports(
 
 
 @mcp.tool()
-async def get_report(report_id: str) -> Any:
+async def get_report(reportId: str) -> Any:
     """Get single report artifact by id. Returns ReportArtifact."""
-    return await _call_api("GET", f"/api/v1/calendar/reports/{report_id}")
+    return await _call_api("GET", f"/api/v1/calendar/reports/{reportId}")
 
 
 @mcp.tool()
@@ -1320,9 +1429,9 @@ async def get_tasks(
 
 
 @mcp.tool()
-async def get_task_segments(task_id: str) -> Any:
+async def get_task_segments(taskId: str) -> Any:
     """List execution segments for a task. Returns TaskExecutionSegment[]."""
-    return await _call_api("GET", f"/api/v1/calendar/tasks/{task_id}/segments")
+    return await _call_api("GET", f"/api/v1/calendar/tasks/{taskId}/segments")
 
 
 @mcp.tool()
@@ -1406,14 +1515,14 @@ async def get_outlook_local_data_preview(
 
 
 @mcp.tool()
-async def get_event_by_id(event_id: str) -> Any:
+async def get_event_by_id(eventId: str) -> Any:
     """Get single event by id. Tries direct fetch, falls back to filtered list. Returns Event. Note: fallback scans 730-day window page 1 only; if not found try broader search via search_pim."""
     # Try direct endpoint for forward-compat
-    res = await _call_api("GET", f"/api/v1/calendar/events/{event_id}")
+    res = await _call_api("GET", f"/api/v1/calendar/events/{eventId}")
     if isinstance(res, dict) and res.get("code") in (404, 405):
         # fallback 1: global search
         try:
-            search_res = await _call_api("GET", "/api/v1/search", params={"q": event_id, "type": "event", "limit": 20})
+            search_res = await _call_api("GET", "/api/v1/search", params={"q": eventId, "type": "event", "limit": 20})
             if isinstance(search_res, dict) and "data" in search_res:
                 data = search_res["data"]
                 items = data.get("items") if isinstance(data, dict) and "items" in data else data.get("data", {}).get("items") if isinstance(data, dict) else []
@@ -1421,16 +1530,16 @@ async def get_event_by_id(event_id: str) -> Any:
                 maybe = data.get("items") if isinstance(data, dict) and "items" in data else []
                 if isinstance(maybe, list):
                     for it in maybe:
-                        if isinstance(it, dict) and str(it.get("id")) == event_id or event_id in str(it.get("title", "")):
+                        if isinstance(it, dict) and str(it.get("id")) == eventId or eventId in str(it.get("title", "")):
                             # search result may contain object id in different field
                             pass
                 # fallback 1b: data-center query by exact object
-                dc = await _call_api("POST", "/api/v1/calendar/data-center/query", json_body={"search": event_id, "objectType": "event", "page": 1, "pageSize": 20})
+                dc = await _call_api("POST", "/api/v1/calendar/data-center/query", json_body={"search": eventId, "objectType": "event", "page": 1, "pageSize": 20})
                 if isinstance(dc, dict) and "data" in dc:
                     dc_data = dc["data"]
                     dc_items = dc_data.get("items") if isinstance(dc_data, dict) else []
                     for it in dc_items if isinstance(dc_items, list) else []:
-                        if isinstance(it, dict) and str(it.get("objectId")) == event_id:
+                        if isinstance(it, dict) and str(it.get("objectId")) == eventId:
                             return {"code": 0, "data": it, "note": "via data-center fallback"}
         except Exception:
             pass
@@ -1443,30 +1552,30 @@ async def get_event_by_id(event_id: str) -> Any:
             data = list_res["data"]
             items = data.get("items") if isinstance(data, dict) and "items" in data else data if isinstance(data, list) else []
             for it in items if isinstance(items, list) else []:
-                if isinstance(it, dict) and str(it.get("id")) == event_id:
+                if isinstance(it, dict) and str(it.get("id")) == eventId:
                     return {"code": 0, "data": it}
             if isinstance(data, dict) and "items" in data:
                 for it in data["items"]:
-                    if str(it.get("id")) == event_id:
+                    if str(it.get("id")) == eventId:
                         return {"code": 0, "data": it}
-        return {"error": f"event {event_id} not found (fallback scanned 730-day window page 1 only, use broader get_events search if needed)", "code": 404}
+        return {"error": f"event {eventId} not found (fallback scanned 730-day window page 1 only, use broader get_events search if needed)", "code": 404}
     return res
 
 
 @mcp.tool()
-async def get_task_by_id(task_id: str) -> Any:
+async def get_task_by_id(taskId: str) -> Any:
     """Get single task by id. Falls back to filtered list if direct endpoint missing. Returns Task. Fallback limited to page 1."""
-    res = await _call_api("GET", f"/api/v1/calendar/tasks/{task_id}")
+    res = await _call_api("GET", f"/api/v1/calendar/tasks/{taskId}")
     if isinstance(res, dict) and res.get("code") in (404, 405):
         # fallback via search and data-center
         try:
-            search_res = await _call_api("GET", "/api/v1/search", params={"q": task_id, "type": "task", "limit": 20})
-            dc = await _call_api("POST", "/api/v1/calendar/data-center/query", json_body={"search": task_id, "objectType": "task", "page": 1, "pageSize": 20})
+            search_res = await _call_api("GET", "/api/v1/search", params={"q": taskId, "type": "task", "limit": 20})
+            dc = await _call_api("POST", "/api/v1/calendar/data-center/query", json_body={"search": taskId, "objectType": "task", "page": 1, "pageSize": 20})
             if isinstance(dc, dict) and "data" in dc:
                 dc_data = dc["data"]
                 dc_items = dc_data.get("items") if isinstance(dc_data, dict) else []
                 for it in dc_items if isinstance(dc_items, list) else []:
-                    if isinstance(it, dict) and str(it.get("objectId")) == task_id:
+                    if isinstance(it, dict) and str(it.get("objectId")) == taskId:
                         return {"code": 0, "data": it, "note": "via data-center fallback"}
         except Exception:
             pass
@@ -1475,20 +1584,20 @@ async def get_task_by_id(task_id: str) -> Any:
             data = list_res["data"]
             items = data.get("items") if isinstance(data, dict) and "items" in data else data if isinstance(data, list) else []
             for it in items if isinstance(items, list) else []:
-                if isinstance(it, dict) and str(it.get("id")) == task_id:
+                if isinstance(it, dict) and str(it.get("id")) == taskId:
                     return {"code": 0, "data": it}
             if isinstance(data, dict) and "items" in data:
                 for it in data["items"]:
-                    if str(it.get("id")) == task_id:
+                    if str(it.get("id")) == taskId:
                         return {"code": 0, "data": it}
-        return {"error": f"task {task_id} not found (fallback page 1 only)", "code": 404}
+        return {"error": f"task {taskId} not found (fallback page 1 only)", "code": 404}
     if isinstance(res, dict) and "error" in res and "404" in str(res.get("error", "")):
         list_res = await _call_api("GET", "/api/v1/calendar/tasks", params={"page": 1, "pageSize": 100})
         if isinstance(list_res, dict) and "data" in list_res:
             data = list_res["data"]
             items = data.get("items") if isinstance(data, dict) and "items" in data else data if isinstance(data, list) else []
             for it in items if isinstance(items, list) else []:
-                if isinstance(it, dict) and str(it.get("id")) == task_id:
+                if isinstance(it, dict) and str(it.get("id")) == taskId:
                     return {"code": 0, "data": it}
         return res
     return res
@@ -1496,7 +1605,7 @@ async def get_task_by_id(task_id: str) -> Any:
 
 @mcp.tool()
 async def get_habit_occurrences(
-    habit_id: str,
+    habitId: str,
     start: str,
     end: str,
 ) -> Any:
@@ -1507,7 +1616,7 @@ async def get_habit_occurrences(
     # No dedicated GET /habits/{id}/occurrences exists (only POST for creation). Use data-center query directly.
     # Keep a best-effort attempt for future API, but primary is data-center.
     try:
-        res = await _call_api("GET", f"/api/v1/calendar/habits/{habit_id}/occurrences", params={"start": start, "end": end})
+        res = await _call_api("GET", f"/api/v1/calendar/habits/{habitId}/occurrences", params={"start": start, "end": end})
         if isinstance(res, dict) and res.get("code") in (404, 405):
             raise ValueError("fallback")
         if isinstance(res, dict) and "error" not in res:
@@ -1517,7 +1626,7 @@ async def get_habit_occurrences(
     fallback = await _call_api(
         "POST",
         "/api/v1/calendar/data-center/query",
-        json_body={"search": habit_id, "objectType": "habit-occurrence", "page": 1, "pageSize": 50},
+        json_body={"search": habitId, "objectType": "habit-occurrence", "page": 1, "pageSize": 50},
     )
     return fallback
 
@@ -1534,19 +1643,19 @@ async def get_schedule_preview(
 
 
 @mcp.tool()
-async def get_calendar_by_id(calendar_id: str) -> Any:
+async def get_calendar_by_id(calendarId: str) -> Any:
     """Get single calendar by id (via list filter). Returns Calendar."""
     res = await _call_api("GET", "/api/v1/calendar/calendars")
     if isinstance(res, dict) and "data" in res and isinstance(res["data"], list):
         for cal in res["data"]:
-            if isinstance(cal, dict) and str(cal.get("id")) == calendar_id:
+            if isinstance(cal, dict) and str(cal.get("id")) == calendarId:
                 return {"code": 0, "data": cal}
-        return {"error": f"calendar {calendar_id} not found", "code": 404}
+        return {"error": f"calendar {calendarId} not found", "code": 404}
     return res
 
 
 @mcp.tool()
-async def get_task_checklist(task_id: str) -> Any:
+async def get_task_checklist(taskId: str) -> Any:
     """Get checklist items for a task via GET /api/v1/calendar/tasks/{id}/checklist.
 
     Requires pim-api#443. Success returns the REST ApiResponse envelope
@@ -1561,7 +1670,7 @@ async def get_task_checklist(task_id: str) -> Any:
     TaskResponse never had such a field — it could never match, and it turned
     real 400/401/5xx errors into a misleading 404.
     """
-    return await _call_api("GET", f"/api/v1/calendar/tasks/{task_id}/checklist")
+    return await _call_api("GET", f"/api/v1/calendar/tasks/{taskId}/checklist")
 
 
 @mcp.tool()
@@ -1614,7 +1723,7 @@ async def search_calendar_tasks(
     return res
 
 
-# ===================== PcTracker 27 =====================
+# ===================== PcTracker 26 =====================
 
 @mcp.tool()
 async def get_pc_summary(
@@ -2235,20 +2344,20 @@ async def get_quick_notes(
 
 
 @mcp.tool()
-async def get_quick_note(note_id: str) -> Any:
+async def get_quick_note(noteId: str) -> Any:
     """Get single quick note by id. Returns QuickNoteDetailDto."""
-    return await _call_api("GET", f"/api/v1/quick-notes/{note_id}")
+    return await _call_api("GET", f"/api/v1/quick-notes/{noteId}")
 
 
 @mcp.tool()
-async def get_quick_note_attachment_meta(attachment_id: str) -> Any:
+async def get_quick_note_attachment_meta(attachmentId: str) -> Any:
     """Get quick note attachment metadata (not binary). Returns download info meta. If API streams binary, returns headers only."""
     # This endpoint normally streams file; for metadata we attempt HEAD or GET and return meta without consuming binary
     token = _get_token()
     if not token:
         return {"error": "missing bearer token: call MCP with Authorization: Bearer <PIM JWT>", "code": 401}
     headers = {"Authorization": f"Bearer {token}"}
-    url = f"{PIM_API_URL}/api/v1/quick-notes/attachments/{attachment_id}/download"
+    url = f"{PIM_API_URL}/api/v1/quick-notes/attachments/{attachmentId}/download"
     try:
         async with httpx.AsyncClient(timeout=15) as client:
             # Try HEAD first
@@ -2258,7 +2367,7 @@ async def get_quick_note_attachment_meta(attachment_id: str) -> Any:
                     return {
                         "code": 0,
                         "data": {
-                            "attachmentId": attachment_id,
+                            "attachmentId": attachmentId,
                             "headers": dict(resp.headers),
                             "status": resp.status_code,
                             "note": "metadata from HEAD, binary not downloaded",
@@ -2277,7 +2386,7 @@ async def get_quick_note_attachment_meta(attachment_id: str) -> Any:
             return {
                 "code": 0,
                 "data": {
-                    "attachmentId": attachment_id,
+                    "attachmentId": attachmentId,
                     "headers": dict(resp.headers),
                     "size": resp.headers.get("content-length"),
                     "contentType": resp.headers.get("content-type"),
@@ -2288,7 +2397,7 @@ async def get_quick_note_attachment_meta(attachment_id: str) -> Any:
         return {"error": f"request failed: {e}", "code": 500}
 
 
-# ===================== Files 8 =====================
+# ===================== Files 7 =====================
 
 @mcp.tool()
 async def get_file_providers() -> Any:
@@ -2315,18 +2424,18 @@ async def get_files(
 
 
 @mcp.tool()
-async def get_file(file_id: str) -> Any:
+async def get_file(fileId: str) -> Any:
     """Get single file item by id. Returns FileItemDto."""
-    return await _call_api("GET", f"/api/v1/files/items/{file_id}")
+    return await _call_api("GET", f"/api/v1/files/items/{fileId}")
 
 
 @mcp.tool()
-async def read_file_text(file_id: str, maxBytes: int = 65536) -> Any:
+async def read_file_text(fileId: str, maxBytes: int = 65536) -> Any:
     """Read a text-extractable OneDrive file's content (txt/md/docx/pptx; transient, never stored). Sensitive paths are rejected. Returns the extracted text plus truncation metadata."""
-    if not file_id:
-        return {"error": "file_id is required", "code": 400}
+    if not fileId:
+        return {"error": "fileId is required", "code": 400}
     params = _clean_params(maxBytes=maxBytes)
-    return await _call_api("GET", f"/api/v1/files/items/{file_id}/extracted-text", params=params)
+    return await _call_api("GET", f"/api/v1/files/items/{fileId}/extracted-text", params=params)
 
 
 @mcp.tool()
@@ -2357,9 +2466,9 @@ async def get_file_suggestions(
 
 
 @mcp.tool()
-async def get_file_open_link(file_id: str) -> Any:
+async def get_file_open_link(fileId: str) -> Any:
     """Get the OneDrive web URL for a file item. Returns {openLink}. Note: may contain url, hashed if redactUrls implicit. Sensitive paths are rejected."""
-    res = await _call_api("GET", f"/api/v1/files/items/{file_id}/open-link")
+    res = await _call_api("GET", f"/api/v1/files/items/{fileId}/open-link")
     # Apply redaction manually if needed; by default we hash urls
     if isinstance(res, dict) and "data" in res:
         # check if data contains url-like
@@ -2368,7 +2477,7 @@ async def get_file_open_link(file_id: str) -> Any:
     return res
 
 
-# ===================== Core/Infra 14 =====================
+# ===================== Core/Infra 13 =====================
 
 @mcp.tool()
 async def get_today_sections(
@@ -2460,14 +2569,8 @@ async def get_status_summary() -> Any:
 
 
 @mcp.tool()
-async def get_ai_status() -> Any:
-    """Get AI gateway status. Returns {enabled, model, health}. Maps to GET /ai/status."""
-    return await _call_api("GET", "/api/v1/ai/status")
-
-
-@mcp.tool()
 async def get_ai_requests(
-    from_time: Optional[str] = None,
+    fromTime: Optional[str] = None,
     to: Optional[str] = None,
     module: Optional[str] = None,
     status: Optional[str] = None,
@@ -2478,31 +2581,31 @@ async def get_ai_requests(
     err = _validate_pagination(page, pageSize)
     if err:
         return err
-    if from_time and to:
-        err2 = _validate_time_range(from_time, to)
+    if fromTime and to:
+        err2 = _validate_time_range(fromTime, to)
         if err2:
             return err2
-    params = _clean_params(**{"from": from_time, "to": to, "module": module, "status": status, "page": page, "pageSize": pageSize})
+    params = _clean_params(**{"from": fromTime, "to": to, "module": module, "status": status, "page": page, "pageSize": pageSize})
     return await _call_api("GET", "/api/v1/ai/requests", params=params)
 
 
 @mcp.tool()
 async def get_ai_usage_summary(
-    from_time: str,
+    fromTime: str,
     to: Optional[str] = None,
 ) -> Any:
     """Get AI usage summary in range. Returns {totalRequests, tokens, cost}. Maps to GET /ai/usage/summary?from&to."""
     if to:
-        err = _validate_time_range(from_time, to)
+        err = _validate_time_range(fromTime, to)
         if err:
             return err
     else:
-        # validate from_time alone is parseable
+        # validate fromTime alone is parseable
         try:
-            _parse_iso8601(from_time)
+            _parse_iso8601(fromTime)
         except ValueError as ve:
             return {"error": str(ve), "code": 400}
-    params = _clean_params(**{"from": from_time, "to": to})
+    params = _clean_params(**{"from": fromTime, "to": to})
     return await _call_api("GET", "/api/v1/ai/usage/summary", params=params)
 
 
@@ -3104,7 +3207,7 @@ async def delete_quick_note_attachment(attachmentId: str) -> Any:
     return await _call_api("DELETE", f"/api/v1/quick-notes/attachments/{attachmentId}")
 
 
-# ===================== Files Writes (6) =====================
+# ===================== Files Writes (5) =====================
 
 @mcp.tool()
 async def upload_file(providerId: str, path: str, fileContentBase64: str, fileName: str) -> Any:
@@ -3303,6 +3406,8 @@ class _RequireBearer:
 
 def _build_http_app() -> Any:
     """Starlette app for HTTP mode with a bearer-required guard in front of FastMCP."""
+    for logger_name in ("mcp.server.streamable_http", "mcp.server.streamable_http_manager"):
+        logging.getLogger(logger_name).addFilter(_filter_sdk_session_logs)
     if _MCP_SDK_V2:
         # mcp 2.x: streamable_http_path 从构造器移到 app 方法
         app = mcp.streamable_http_app(streamable_http_path=_MCP_PATH)
@@ -3311,8 +3416,19 @@ def _build_http_app() -> Any:
     return _RequireBearer(app)
 
 
+def _filter_sdk_session_logs(record: logging.LogRecord) -> bool:
+    # Both SDKs can put the raw MCP session header in these transport records.
+    return not record.getMessage().startswith((
+        "Created new transport with session ID:",
+        "Terminating session:",
+        "Rejecting request for session ",
+        "Rejected request with unknown or expired session ID:",
+        "Session ",
+    ))
+
+
 def _run_check() -> None:
-    """Self-check: verify tool inventory (99 read + 49 write) without starting a server."""
+    """Self-check: verify tool inventory (98 read + 49 write) without starting a server."""
     tools = _list_tools_meta()
     read = [t for t in tools if t["group"] == "read"]
     write = [t for t in tools if t["group"] == "write"]
@@ -3342,6 +3458,7 @@ def main() -> None:
     if _http_mode():
         import uvicorn
 
+        _validate_http_bind(_MCP_HOST, _MCP_ALLOW_CLEARTEXT)
         _wrap_tools_for_http()
         uvicorn.run(_build_http_app(), host=_MCP_HOST, port=_MCP_PORT, log_level="info")
     else:

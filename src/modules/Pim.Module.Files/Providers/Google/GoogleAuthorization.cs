@@ -405,10 +405,11 @@ public sealed class GoogleAuthorizer(GoogleDriveClient client) : IBrowserRedirec
             throw new FileProviderAuthorizationFailedException("Google Drive 未配置回调地址");
         }
 
-        if (!redirectUri.Contains(CallbackPathValue, StringComparison.Ordinal))
+        if (!IsStrictCallbackUri(redirectUri))
         {
             throw new FileProviderAuthorizationFailedException(
-                $"Google 回调地址必须包含 {CallbackPathValue}（当前为 {redirectUri}）；"
+                $"Google 回调地址无效：必须是绝对 HTTPS 地址，且路径精确为 {CallbackPathValue}；"
+                + "不接受用户信息、查询、片段或路径变体。"
                 + "该地址需同时在 Google Cloud Console 登记为 Authorized redirect URI");
         }
 
@@ -431,6 +432,56 @@ public sealed class GoogleAuthorizer(GoogleDriveClient client) : IBrowserRedirec
             FileProviderAuthorizationMode.BrowserRedirect,
             AuthorizationUrl: url,
             State: state));
+    }
+
+    /// <summary>
+    /// 严格校验回调地址。Google 按完整字符串匹配 redirect_uri，因此不能只找子串：
+    /// 相对地址、非 HTTPS、userinfo、query/fragment、路径前后缀，以及点段/反斜杠/
+    /// 百分号编码等会被 <see cref="Uri"/> 规范化成同一路径的畸形形状，都必须在发起授权前拒绝。
+    /// 异常消息只给出目标 path，不回显原始地址（可能含凭据）。
+    /// </summary>
+    private static bool IsStrictCallbackUri(string redirectUri)
+    {
+        if (redirectUri.Length == 0
+            || redirectUri.Any(char.IsWhiteSpace)
+            || redirectUri.Any(char.IsControl))
+        {
+            return false;
+        }
+
+        if (!Uri.TryCreate(redirectUri, UriKind.Absolute, out var uri)
+            || !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            || string.IsNullOrEmpty(uri.Host)
+            || !string.IsNullOrEmpty(uri.UserInfo)
+            || !string.IsNullOrEmpty(uri.Query)
+            || !string.IsNullOrEmpty(uri.Fragment)
+            || !string.Equals(uri.AbsolutePath, CallbackPathValue, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // Uri 会把点段和反斜杠规范化掉；原始字符串的 authority/path 必须保持精确形状，
+        // 否则 "google/./callback" 或 "google%2F.." 这类输入会被误当成合法回调。
+        var schemeSeparator = redirectUri.IndexOf("://", StringComparison.Ordinal);
+        if (schemeSeparator < 0)
+        {
+            return false;
+        }
+
+        var authorityStart = schemeSeparator + 3;
+        var pathStart = redirectUri.IndexOf('/', authorityStart);
+        if (pathStart < 0)
+        {
+            return false;
+        }
+
+        var authority = redirectUri[authorityStart..pathStart];
+        if (authority.Length == 0 || authority.Contains('@') || authority.Contains('\\'))
+        {
+            return false;
+        }
+
+        return string.Equals(redirectUri[pathStart..], CallbackPathValue, StringComparison.Ordinal);
     }
 
     public async Task<FileProviderAuthorizationResult> CompleteAsync(

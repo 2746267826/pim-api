@@ -6,6 +6,8 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Pim.Api.Infrastructure.Ops;
+using Pim.Core.Http;
 using Pim.Module.Mcp.Services;
 using Xunit;
 
@@ -21,7 +23,8 @@ public sealed class McpInProcessClientTests
     private sealed record EchoRequest(string? Title, string? Status);
 
     private static (McpInProcessClient Client, IServiceProvider RootServices) CreateClient(
-        Action<WebApplication> configure)
+        Action<WebApplication> configure,
+        IHttpContextAccessor? httpContextAccessor = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.Services.AddRouting();
@@ -47,7 +50,79 @@ public sealed class McpInProcessClientTests
 
         var dispatcher = new McpInProcessDispatcher();
         dispatcher.Initialize(pipeline, app.Services);
-        return (new McpInProcessClient(dispatcher), app.Services);
+        return (new McpInProcessClient(dispatcher, httpContextAccessor: httpContextAccessor), app.Services);
+    }
+
+    [Fact]
+    public async Task HttpCaller_PropagatesSourceAndKeepsHttpsScheme()
+    {
+        var accessor = new HttpContextAccessor { HttpContext = new DefaultHttpContext() };
+        accessor.HttpContext.Connection.RemoteIpAddress = IPAddress.Parse("203.0.113.10");
+        var (client, _) = CreateClient(
+            app => app.MapGet("/api/v1/source", (HttpContext ctx) => Results.Ok(new
+            {
+                scheme = ctx.Request.Scheme,
+                remote = ctx.Connection.RemoteIpAddress?.ToString(),
+                source = ctx.Features.Get<IMcpInProcessRequestFeature>()?.Source,
+                rateKey = OpsIpHelper.GetClientIp(ctx),
+            })),
+            accessor);
+
+        var request = new HttpRequestMessage(HttpMethod.Get, "/api/v1/source");
+        var response = await client.SendAsync(request, CancellationToken.None);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal("https", body.RootElement.GetProperty("scheme").GetString());
+        Assert.Equal("203.0.113.10", body.RootElement.GetProperty("remote").GetString());
+        var source = body.RootElement.GetProperty("source");
+        Assert.Equal(McpInProcessSource.HttpKind, source.GetProperty("kind").GetString());
+        Assert.Equal("203.0.113.10", source.GetProperty("callerAddress").GetString());
+        // 与真实调用方的直连请求共用同一限流桶，不能靠 MCP 通道多拿一份并发额度。
+        Assert.Equal("203.0.113.10", body.RootElement.GetProperty("rateKey").GetString());
+    }
+
+    [Fact]
+    public async Task StdioCaller_UsesDistinctSourceKeyAndNoLoopbackAddress()
+    {
+        var (client, _) = CreateClient(
+            app => app.MapGet("/api/v1/source", (HttpContext ctx) => Results.Ok(new
+            {
+                scheme = ctx.Request.Scheme,
+                remote = ctx.Connection.RemoteIpAddress?.ToString(),
+                source = ctx.Features.Get<IMcpInProcessRequestFeature>()?.Source,
+                rateKey = OpsIpHelper.GetClientIp(ctx),
+            })));
+
+        var response = await client.SendAsync(
+            new HttpRequestMessage(HttpMethod.Get, "/api/v1/source"),
+            CancellationToken.None);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal("https", body.RootElement.GetProperty("scheme").GetString());
+        Assert.Equal(JsonValueKind.Null, body.RootElement.GetProperty("remote").ValueKind);
+        Assert.Equal(McpInProcessSource.StdioKind, body.RootElement.GetProperty("source").GetProperty("kind").GetString());
+        Assert.Equal("mcp:stdio", body.RootElement.GetProperty("rateKey").GetString());
+        Assert.NotEqual("127.0.0.1", body.RootElement.GetProperty("rateKey").GetString());
+    }
+
+    [Fact]
+    public void InProcessRateLimitKey_IsIsolatedFromRealLoopback()
+    {
+        var httpContext = new DefaultHttpContext();
+        var callerContext = new DefaultHttpContext();
+        callerContext.Connection.RemoteIpAddress = IPAddress.Parse("198.51.100.7");
+        httpContext.Features.Set<IMcpInProcessRequestFeature>(
+            new McpInProcessRequestFeature(
+                McpInProcessSource.FromHttpContext(callerContext)));
+
+        Assert.Equal("198.51.100.7", OpsIpHelper.GetClientIp(httpContext));
+
+        var loopbackContext = new DefaultHttpContext();
+        loopbackContext.Connection.RemoteIpAddress = IPAddress.Loopback;
+        Assert.Equal("127.0.0.1", OpsIpHelper.GetClientIp(loopbackContext));
+        Assert.NotEqual(OpsIpHelper.GetClientIp(loopbackContext), OpsIpHelper.GetClientIp(httpContext));
     }
 
     [Fact]

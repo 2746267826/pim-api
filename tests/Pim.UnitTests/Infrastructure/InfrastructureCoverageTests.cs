@@ -552,16 +552,6 @@ public class InfrastructureCoverageTests : ServiceTestBase
     }
 
     [Fact]
-    public async Task DisabledAiGateway_ReturnsBlocked()
-    {
-        var gw = new DisabledAiGateway();
-        var req = new Pim.Core.Ai.AiGatewayRequest("m", "p", "type", "id", new List<Pim.Core.Ai.AiMessage> { new(Pim.Core.Ai.AiMessageRole.User, "hi") });
-        var result = await gw.CompleteAsync(req);
-        Assert.Equal(Pim.Core.Ai.AiRequestStatus.Blocked, result.Status);
-        Assert.Contains("not configured", result.UserFacingError, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
     public async Task Stage0DiagnosticJob_Runs()
     {
         var logger = Microsoft.Extensions.Logging.Abstractions.NullLogger<Stage0DiagnosticJob>.Instance;
@@ -642,11 +632,12 @@ public class InfrastructureCoverageTests : ServiceTestBase
         // seed settings and logs
         db.AiProviderSettings.Add(new AiProviderSettingEntity { Provider = "litellm", BaseUrl = "http://x", Status = "enabled", LastHealthCheckAt = DateTimeOffset.UtcNow, LastError = "err" });
         var logId = Guid.NewGuid();
+        var logOwner = Guid.NewGuid();
         db.AiRequestLogs.Add(new AiRequestLogEntity
         {
             Id = logId, Module = "cal", Purpose = "test", Model = "gpt-4", Status = "succeeded",
             StartedAt = DateTimeOffset.UtcNow, PromptTokens = 10, CompletionTokens = 20, TotalTokens = 30, EstimatedCost = 0.01m,
-            UserId = Guid.NewGuid()
+            UserId = logOwner
         });
         db.AiRequestLogs.Add(new AiRequestLogEntity
         {
@@ -654,13 +645,10 @@ public class InfrastructureCoverageTests : ServiceTestBase
             StartedAt = DateTimeOffset.UtcNow, PromptTokens = 5
         });
         await db.SaveChangesAsync();
-        var opts = Microsoft.Extensions.Options.Options.Create(new AiOptions { Enabled = true, Provider = "openai", BaseUrl = "http://x", DefaultModel = "gpt-4" });
-        var svc = new AiUsageService(db, opts);
-        var status = await svc.GetStatusAsync();
-        Assert.True(status.Enabled);
-        var detail = await svc.GetRequestDetailAsync(logId);
+        var svc = new AiUsageService(db);
+        var detail = await svc.GetRequestDetailAsync(logId, logOwner);
         Assert.NotNull(detail);
-        Assert.Null(await svc.GetRequestDetailAsync(Guid.NewGuid()));
+        Assert.Null(await svc.GetRequestDetailAsync(Guid.NewGuid(), logOwner));
         var summary = await svc.GetUsageSummaryAsync(null, null);
         Assert.Equal(2, summary.RequestCount);
         var list = await svc.ListRequestsAsync(new Pim.Core.Ai.AiRequestLogFilter(null, null, null, null, null, null, null, null, null));

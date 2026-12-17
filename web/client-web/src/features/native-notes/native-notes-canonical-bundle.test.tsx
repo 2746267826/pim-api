@@ -20,7 +20,8 @@ import {
 import { extractJsonValue } from './raw-json'
 
 const nativeApi = vi.hoisted(() => ({
-  limits: vi.fn(), notes: vi.fn(), current: vi.fn(), versions: vi.fn(), version: vi.fn(),
+  limits: vi.fn(), notes: vi.fn(), directory: vi.fn(), folders: vi.fn(),
+  current: vi.fn(), versions: vi.fn(), version: vi.fn(),
   begin: vi.fn(), clone: vi.fn(), uploadPart: vi.fn(), complete: vi.fn(), promote: vi.fn(),
   fileBytes: vi.fn(), downloadBundle: vi.fn(),
 }))
@@ -38,6 +39,7 @@ const expectedManifestSha256 = '31389e894159dc249501cbb7aa65605e6efda58f05482406
 
 interface GoldenInput {
   id: string
+  createdAtMillis: number
   note: { id: string; title: string; revision: number; createdAtMillis: number; blocks: Array<Record<string, unknown>> }
   recordings: unknown[]
 }
@@ -128,11 +130,49 @@ describe('Android golden consumer canonical native-note reading', () => {
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() })
     fixture = await readAndroidGolden()
     cloneReceipt = undefined
-    const { input, material, files, bytesByPath } = fixture
+    const { input, material, manifest, files, bytesByPath } = fixture
     const noteId = input.note.id
     const versionId = input.id
+    const audioFiles = manifest.files.filter((file) => file.kind === 'AudioChunk' && file.samples != null)
+    const totalSamples = audioFiles.reduce((sum, file) => sum + (file.samples ?? 0), 0)
     nativeApi.limits.mockResolvedValue(material.upload.limits)
-    nativeApi.notes.mockResolvedValue({ total: 1, offset: 0, items: [{ noteId, title: input.note.title, currentVersionId: versionId, hasConflict: false }] })
+    nativeApi.notes.mockResolvedValue({
+      total: 1,
+      offset: 0,
+      items: [{
+        noteId,
+        title: input.note.title,
+        currentVersionId: versionId,
+        hasConflict: false,
+        createdAt: new Date(input.note.createdAtMillis).toISOString(),
+        lastModifiedAt: new Date(input.createdAtMillis).toISOString(),
+        audio: {
+          recordingCount: new Set(audioFiles.map((file) => file.recordingId)).size,
+          totalSamples,
+          sampleRate: 16_000,
+          totalDurationMilliseconds: Math.floor(totalSamples * 1000 / 16_000),
+        },
+        processing: {
+          uploadPhase: material.upload.phase,
+          uploadCreatedAt: material.upload.createdAt,
+          state: 'PendingProcessing',
+          transcriptionState: 'PendingStart',
+          organizationState: 'PendingStart',
+          transcriptionUpdatedAt: null,
+          organizationUpdatedAt: null,
+        },
+      }],
+    })
+    nativeApi.directory.mockImplementation(async (
+      _folderId: string | null,
+      _includeDescendants: boolean,
+      offset: number,
+      limit: number,
+    ) => {
+      const page = await nativeApi.notes(offset, limit)
+      return { folder: null, path: [], folders: [], ...page }
+    })
+    nativeApi.folders.mockResolvedValue([])
     nativeApi.current.mockResolvedValue(material)
     nativeApi.versions.mockResolvedValue([material.upload])
     nativeApi.version.mockResolvedValue(material)
@@ -204,7 +244,7 @@ describe('Android golden consumer canonical native-note reading', () => {
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
     expect(nativeApi.clone).toHaveBeenCalledOnce()
     expect(nativeApi.uploadPart).toHaveBeenCalled()
-    expect(await screen.findByText(/新版本已完整保存/)).toBeTruthy()
+    expect(await screen.findByText('正文已同步。')).toBeTruthy()
 
     const [sourceVersionId, request] = nativeApi.clone.mock.calls[0] as [string, {
       expectedCurrentVersionId: string

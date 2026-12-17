@@ -48,11 +48,9 @@ public sealed class DiagnosticEventEntity : IUserOwnedEntity
     public string OsVersion { get; set; } = string.Empty;
 
     [Column("message")]
-    [MaxLength(DiagnosticLimits.MaxMessageLength)]
     public string Message { get; set; } = string.Empty;
 
     [Column("stack_trace")]
-    [MaxLength(DiagnosticLimits.MaxStackTraceLength)]
     public string? StackTrace { get; set; }
 
     [Column("attributes_json", TypeName = "jsonb")]

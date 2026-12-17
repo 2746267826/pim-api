@@ -155,6 +155,39 @@ public sealed class SearchProviderTests : IDisposable
         var generated = await derivedStore.GetArtifactAsync(owner, recordArtifact.ArtifactId, default);
         await derivedStore.SelectHeadAsync(owner, recordArtifact.ArtifactId,
             new Pim.Core.Notes.SelectNoteDerivedVersionRequest(generated.HeadRevision, recordVersion), default);
+        var taskId = Guid.NewGuid();
+        var version = await materials.GetAsync(owner, ownNote.VersionId);
+        var task = await asrStore.CreateAsync(owner,
+            new Pim.Core.Notes.StartNoteAsrRequest(taskId, owner, ownNote.VersionId, null, "auto"),
+            version,
+            [
+                new NoteAsrStep
+                {
+                    Index = 0,
+                    RecordingId = Guid.NewGuid(),
+                    RecordingSegment = 1,
+                    ChunkIndex = 1,
+                    FileIndex = 2,
+                    Path = "recordings/transcript.wav",
+                    Sha256 = new string('a', 64),
+                    Samples = 16_000,
+                    Attempts = [new NoteAsrAttempt()]
+                }
+            ], default);
+        var logId = Guid.NewGuid();
+        db.AiRequestLogs.Add(new AiRequestLogEntity
+        {
+            Id = logId,
+            UserId = owner,
+            Module = "notes",
+            Purpose = "ai.asr-call",
+            SourceObjectType = "native-note-asr-task",
+            SourceObjectId = taskId.ToString("D"),
+            ClientRequestId = task.Steps[0].Current.RequestId,
+            Status = "succeeded",
+            ResponseText = "课堂转写文字",
+            Provider = "local"
+        });
         db.NoteAsrSegmentEvidence.Add(new NoteAsrSegmentEvidenceEntity
         {
             OwnerId = owner,
@@ -163,10 +196,15 @@ public sealed class SearchProviderTests : IDisposable
             AttemptId = Guid.NewGuid(),
             Route = "local",
             SourceSha256 = new string('a', 64),
-            ResultText = "课堂转写文字",
+            ResultText = "未受理的转写证据",
             ResultSha256 = new string('b', 64)
         });
         await db.SaveChangesAsync();
+        await asrStore.UpdateAsync(owner, taskId, state =>
+        {
+            state.Steps[0].Current.Status = "Succeeded";
+            state.Steps[0].Current.LogId = logId;
+        }, default);
         var provider = new NoteSearchProvider(db, new FixedCurrentUserService(owner),
             materials, derivedStore, asrStore, NullLogger<NoteSearchProvider>.Instance);
 
@@ -183,7 +221,15 @@ public sealed class SearchProviderTests : IDisposable
 
         var transcript = await provider.SearchAsync(
             new SearchProviderQuery("课堂转写", ["课堂转写"], SearchMatchMode.All), default);
-        Assert.Contains("转写", Assert.Single(transcript.Items).MatchedFields!);
+        var transcriptHit = Assert.Single(transcript.Items);
+        Assert.Contains("转写", transcriptHit.MatchedFields!);
+        var transcriptLocation = Assert.Single(transcriptHit.FieldLocations!);
+        Assert.Equal(taskId, transcriptLocation.TaskId);
+        Assert.Equal(ownNote.VersionId, transcriptLocation.VersionId);
+        Assert.Equal(0, transcriptLocation.SegmentIndex);
+        var unaccepted = await provider.SearchAsync(
+            new SearchProviderQuery("未受理的转写证据", ["未受理的转写证据"], SearchMatchMode.All), default);
+        Assert.Empty(unaccepted.Items);
 
         var summary = await provider.SearchAsync(
             new SearchProviderQuery("总结检索词", ["总结检索词"], SearchMatchMode.All), default);
@@ -207,6 +253,112 @@ public sealed class SearchProviderTests : IDisposable
         var otherResult = await otherProvider.SearchAsync(
             new SearchProviderQuery("课堂材料", ["课堂材料"], SearchMatchMode.All), default);
         Assert.Empty(otherResult.Items);
+    }
+
+    [Fact]
+    public async Task NoteProviderReportsTrustedContentSaveClockAndUnknownEditTime()
+    {
+        // e139：列表与笔记搜索使用同一可信内容保存时钟；只有创建时间的旧记录编辑时间未知。
+        // 三篇都是服务端第一次受理（baseVersionId=null），其中两篇此前已离线编辑
+        // （revision>=1）：有可信保存时钟的取该值，旧形状缺值的为未知。
+        await using var db = CreateDb();
+        var options = Options.Create(new NoteMaterialUploadOptions { StorageRoot = _root });
+        var materials = new NoteMaterialUploadStore(options);
+        var derivedStore = new NoteDerivedStore(options);
+        var asrStore = new NoteAsrTaskStore(options);
+        var owner = Guid.NewGuid();
+        var block = Guid.NewGuid().ToString("D");
+        var known = await CreateClockedNoteAsync(materials, owner, "甲一", "同一关键词 甲一",
+            CreatedAt(2026, 9, 1), EditedAt(2026, 9, 18), EditedAt(2026, 9, 18), 1, block);
+        await CreateClockedNoteAsync(materials, owner, "甲二", "同一关键词 甲二",
+            CreatedAt(2026, 9, 14), null, CreatedAt(2026, 9, 15), 1, block);
+        var repackaged = await CreateClockedNoteAsync(materials, owner, "甲三", "同一关键词 甲三",
+            CreatedAt(2026, 9, 5), EditedAt(2026, 9, 12), EditedAt(2026, 9, 12), 1, block);
+        await RepackageAsync(materials, owner, repackaged, "同一关键词 甲三",
+            CreatedAt(2026, 9, 5), EditedAt(2026, 9, 12), EditedAt(2026, 9, 20), 1, block);
+        var provider = new NoteSearchProvider(db, new FixedCurrentUserService(owner),
+            materials, derivedStore, asrStore, NullLogger<NoteSearchProvider>.Instance);
+
+        var result = await provider.SearchAsync(
+            new SearchProviderQuery("同一关键词", ["同一关键词"], SearchMatchMode.All), default);
+
+        Assert.Equal(3, result.Total);
+        var byTitle = result.Items.ToDictionary(item => item.Title);
+        Assert.Equal(EditedAt(2026, 9, 18), byTitle["甲一"].UpdatedAt);
+        Assert.Equal(CreatedAt(2026, 9, 1), byTitle["甲一"].CreatedAt);
+        Assert.Null(byTitle["甲二"].UpdatedAt);
+        Assert.Equal(CreatedAt(2026, 9, 14), byTitle["甲二"].CreatedAt);
+        Assert.Equal(EditedAt(2026, 9, 12), byTitle["甲三"].UpdatedAt);
+        Assert.Equal(CreatedAt(2026, 9, 5), byTitle["甲三"].CreatedAt);
+    }
+
+    private static DateTimeOffset CreatedAt(int year, int month, int day) =>
+        new(year, month, day, 0, 0, 0, TimeSpan.Zero);
+
+    private static DateTimeOffset EditedAt(int year, int month, int day) =>
+        new(year, month, day, 2, 0, 0, TimeSpan.Zero);
+
+    private static async Task<(Guid NoteId, Guid VersionId)> CreateClockedNoteAsync(
+        NoteMaterialUploadStore store, Guid owner, string title, string body,
+        DateTimeOffset createdAt, DateTimeOffset? editedAt, DateTimeOffset rootAt,
+        int revision, string blockId)
+    {
+        var noteId = Guid.NewGuid();
+        var versionId = Guid.NewGuid();
+        await UploadClockedVersionAsync(store, owner, noteId, versionId, null, title, body,
+            createdAt, editedAt, rootAt, revision, blockId);
+        return (noteId, versionId);
+    }
+
+    private static async Task RepackageAsync(NoteMaterialUploadStore store, Guid owner,
+        (Guid NoteId, Guid VersionId) note, string body, DateTimeOffset createdAt,
+        DateTimeOffset? editedAt, DateTimeOffset rootAt, int revision, string blockId) =>
+        await UploadClockedVersionAsync(store, owner, note.NoteId, Guid.NewGuid(), note.VersionId,
+            "甲三", body, createdAt, editedAt, rootAt, revision, blockId);
+
+    private static async Task UploadClockedVersionAsync(NoteMaterialUploadStore store, Guid owner,
+        Guid noteId, Guid versionId, Guid? baseVersionId, string title, string body,
+        DateTimeOffset createdAt, DateTimeOffset? editedAt, DateTimeOffset rootAt, int revision,
+        string blockId)
+    {
+        var note = new Dictionary<string, object?>
+        {
+            ["schemaVersion"] = 1, ["id"] = noteId.ToString("D"), ["title"] = title,
+            ["revision"] = revision, ["createdAtMillis"] = createdAt.ToUnixTimeMilliseconds(),
+            ["blocks"] = new[]
+            {
+                new { id = blockId, kind = "markdown", text = body }
+            }
+        };
+        if (editedAt is { } edited) note["updatedAtMillis"] = edited.ToUnixTimeMilliseconds();
+        var noteJson = JsonSerializer.Serialize(note);
+        var noteBytes = Encoding.UTF8.GetBytes(noteJson);
+        var markdownBytes = Encoding.UTF8.GetBytes(body);
+        var inputJson = JsonSerializer.Serialize(new
+        {
+            schemaVersion = 1, id = versionId.ToString("D"),
+            createdAtMillis = rootAt.ToUnixTimeMilliseconds(),
+            note = JsonSerializer.Deserialize<JsonElement>(noteJson),
+            recordings = Array.Empty<object>()
+        });
+        var manifestJson = JsonSerializer.Serialize(new
+        {
+            schemaVersion = 1, versionId = versionId.ToString("D"), noteId = noteId.ToString("D"),
+            revision, inputSha256 = Hash(inputJson),
+            files = new[]
+            {
+                new { path = "note.json", kind = "Document", sha256 = Hash(noteJson),
+                    sizeBytes = noteBytes.Length },
+                new { path = "document.md", kind = "Markdown", sha256 = Hash(body),
+                    sizeBytes = markdownBytes.Length }
+            }
+        });
+        var request = new Pim.Core.Notes.BeginNoteMaterialUploadRequest(
+            versionId, noteId, baseVersionId, inputJson, manifestJson, true);
+        await store.BeginAsync(owner, request);
+        await UploadAsync(store, owner, versionId, 0, noteBytes);
+        await UploadAsync(store, owner, versionId, 1, markdownBytes);
+        await store.CompleteAsync(owner, versionId);
     }
 
     private static PimDbContext CreateDb()

@@ -143,11 +143,17 @@ public sealed class SearchEndpointTests
         var taskId = Guid.NewGuid().ToString();
         var eventId = Guid.NewGuid().ToString();
         var note = new StubProvider("note", _ => Response("note",
-            Hit("note", noteId, "低分", 10, DateTimeOffset.Parse("2026-01-01T00:00:00Z"))));
+            Hit("note", noteId, "低分", 10,
+                updated: DateTimeOffset.Parse("2026-01-05T00:00:00Z"),
+                created: DateTimeOffset.Parse("2026-01-01T00:00:00Z"))));
         var task = new StubProvider("task", _ => Response("task",
-            Hit("task", taskId, "高分", 30, DateTimeOffset.Parse("2026-01-02T00:00:00Z"))));
+            Hit("task", taskId, "高分", 30,
+                updated: DateTimeOffset.Parse("2026-01-04T00:00:00Z"),
+                created: DateTimeOffset.Parse("2026-01-02T00:00:00Z"))));
         var @event = new StubProvider("event", _ => Response("event",
-            Hit("event", eventId, "中分", 20, DateTimeOffset.Parse("2026-01-03T00:00:00Z"),
+            Hit("event", eventId, "中分", 20,
+                updated: DateTimeOffset.Parse("2026-01-03T00:00:00Z"),
+                created: DateTimeOffset.Parse("2026-01-03T00:00:00Z"),
                 recurrenceId: "2026-01-03T09:00:00Z")));
         using var factory = CreateHost(note, task, @event);
         using var client = await AuthedClientAsync(factory, "search-pagination");
@@ -164,7 +170,7 @@ public sealed class SearchEndpointTests
         using var recent = await client.GetAsync(
             $"/api/v1/search?q=%E7%A0%94%E7%A9%B6&page=1&pageSize=10&sort=recent_edited");
         var recentData = await ReadDataAsync(recent);
-        Assert.Equal(new[] { eventId, taskId, noteId },
+        Assert.Equal(new[] { noteId, taskId, eventId },
             recentData.GetProperty("items").EnumerateArray()
                 .Select(x => x.GetProperty("id").GetString()).ToArray());
 
@@ -198,6 +204,256 @@ public sealed class SearchEndpointTests
         var group = Assert.Single(data.GetProperty("groups").EnumerateArray());
         Assert.Equal(1_005, group.GetProperty("totalCount").GetInt32());
         Assert.Equal(5, group.GetProperty("items").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task CrossDomainFirstPageReturnsStableRevisionAndContinuation()
+    {
+        var noteIds = new[] { Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("D") };
+        var taskIds = new[] { Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("D") };
+        var eventIds = new[] { Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("D") };
+        var note = new StubProvider("note", _ => Response("note",
+            Hit("note", noteIds[0], "alpha note 1", 10),
+            Hit("note", noteIds[1], "alpha note 2", 50)));
+        var task = new StubProvider("task", _ => Response("task",
+            Hit("task", taskIds[0], "alpha task 1", 20),
+            Hit("task", taskIds[1], "alpha task 2", 60)));
+        var @event = new StubProvider("event", _ => Response("event",
+            Hit("event", eventIds[0], "alpha event 1", 30,
+                recurrenceId: "2026-01-01T09:00:00Z"),
+            Hit("event", eventIds[1], "alpha event 2", 70,
+                recurrenceId: "2026-01-02T09:00:00Z")));
+        using var factory = CreateHost(note, task, @event);
+        using var client = await AuthedClientAsync(factory, "search-cross-revision");
+        const string query = "/api/v1/search?q=alpha&pageSize=2";
+
+        using var first = await client.GetAsync($"{query}&page=1");
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        var firstData = await ReadDataAsync(first);
+        Assert.Equal(6, firstData.GetProperty("totalCount").GetInt32());
+        Assert.Equal(2, firstData.GetProperty("items").GetArrayLength());
+        var revision = ReadRevision(firstData);
+
+        using var repeated = await client.GetAsync($"{query}&page=1");
+        Assert.Equal(HttpStatusCode.OK, repeated.StatusCode);
+        Assert.Equal(revision, ReadRevision(await ReadDataAsync(repeated)));
+
+        using var second = await client.GetAsync(
+            $"{query}&page=2&resultSetRevision={revision}");
+        Assert.Equal(HttpStatusCode.OK, second.StatusCode);
+        var secondData = await ReadDataAsync(second);
+        Assert.Equal(revision, ReadRevision(secondData));
+        var firstIds = ItemIds(firstData);
+        var secondIds = ItemIds(secondData);
+        Assert.Equal(2, secondIds.Length);
+        Assert.Empty(firstIds.Intersect(secondIds, StringComparer.Ordinal));
+
+        using var third = await client.GetAsync(
+            $"{query}&page=3&resultSetRevision={revision}");
+        Assert.Equal(HttpStatusCode.OK, third.StatusCode);
+        var thirdData = await ReadDataAsync(third);
+        Assert.Equal(revision, ReadRevision(thirdData));
+        var thirdIds = ItemIds(thirdData);
+        Assert.Empty(firstIds.Concat(secondIds).Intersect(thirdIds, StringComparer.Ordinal));
+        Assert.Equal(
+            noteIds.Concat(taskIds).Concat(eventIds).OrderBy(id => id, StringComparer.Ordinal),
+            firstIds.Concat(secondIds).Concat(thirdIds).OrderBy(id => id, StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task CrossDomainChangedVisibleDataExpiresRevisionAs409And4001()
+    {
+        var noteId = Guid.NewGuid().ToString("D");
+        var title = "alpha note";
+        var note = new StubProvider("note", _ => Response("note",
+            Hit("note", noteId, title, 50)));
+        var task = new StubProvider("task", _ => Response("task",
+            Hit("task", Guid.NewGuid().ToString("D"), "alpha task", 60)));
+        var @event = new StubProvider("event", _ => Response("event",
+            Hit("event", Guid.NewGuid().ToString("D"), "alpha event", 70,
+                recurrenceId: "2026-01-01T09:00:00Z")));
+        using var factory = CreateHost(note, task, @event);
+        using var client = await AuthedClientAsync(factory, "search-cross-changed-data");
+
+        using var first = await client.GetAsync("/api/v1/search?q=alpha&page=1&pageSize=20");
+        var revision = ReadRevision(await ReadDataAsync(first));
+        title = "alpha note changed";
+
+        using var stale = await client.GetAsync(
+            $"/api/v1/search?q=alpha&page=2&pageSize=20&resultSetRevision={revision}");
+
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        Assert.Equal(4001, (await AuthRegistrationTestHost.ReadErrorAsync(stale)).Code);
+    }
+
+    [Fact]
+    public async Task CrossDomainChangedRequestContractExpiresRevisionAs409And4001()
+    {
+        var note = new StubProvider("note", _ => Response("note",
+            Hit("note", Guid.NewGuid().ToString("D"), "alpha note", 10)));
+        var task = new StubProvider("task", _ => Response("task",
+            Hit("task", Guid.NewGuid().ToString("D"), "alpha task", 20),
+            Hit("task", Guid.NewGuid().ToString("D"), "alpha task two", 50)));
+        var @event = new StubProvider("event", _ => Response("event",
+            Hit("event", Guid.NewGuid().ToString("D"), "alpha event", 30,
+                recurrenceId: "2026-01-01T09:00:00Z")));
+        using var factory = CreateHost(note, task, @event);
+        using var client = await AuthedClientAsync(factory, "search-cross-contract");
+
+        using var first = await client.GetAsync("/api/v1/search?q=alpha&page=1&pageSize=2");
+        var revision = ReadRevision(await ReadDataAsync(first));
+        var changedUrls = new[]
+        {
+            $"/api/v1/search?q=beta&page=2&pageSize=2&resultSetRevision={revision}",
+            $"/api/v1/search?q=alpha&page=2&pageSize=2&resultSetRevision={revision}&scope=task",
+            $"/api/v1/search?q=alpha&page=2&pageSize=2&resultSetRevision={revision}&sort=recent_created",
+            $"/api/v1/search?q=alpha&page=2&pageSize=2&resultSetRevision={revision}&match=any",
+            $"/api/v1/search?q=alpha&page=2&pageSize=3&resultSetRevision={revision}"
+        };
+
+        foreach (var url in changedUrls)
+        {
+            using var stale = await client.GetAsync(url);
+            Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+            Assert.Equal(4001, (await AuthRegistrationTestHost.ReadErrorAsync(stale)).Code);
+        }
+    }
+
+    [Fact]
+    public async Task NoteOnlyStaleContinuationKeeps40901()
+    {
+        var title = "alpha note";
+        var note = new StubProvider("note", _ => Response("note",
+            Hit("note", Guid.NewGuid().ToString("D"), title + " one", 10),
+            Hit("note", Guid.NewGuid().ToString("D"), title + " two", 20)));
+        using var factory = CreateHost(note);
+        using var client = await AuthedClientAsync(factory, "search-note-stale");
+
+        using var first = await client.GetAsync(
+            "/api/v1/search?q=alpha&scope=note&page=1&pageSize=1");
+        var revision = ReadRevision(await ReadDataAsync(first));
+        title = "alpha note changed";
+
+        using var stale = await client.GetAsync(
+            $"/api/v1/search?q=alpha&scope=note&page=2&pageSize=1&resultSetRevision={revision}");
+
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        Assert.Equal(40901, (await AuthRegistrationTestHost.ReadErrorAsync(stale)).Code);
+    }
+
+    [Fact]
+    public async Task MissingRevisionKeepsCrossDomainContinuationWorking()
+    {
+        var note = new StubProvider("note", _ => Response("note",
+            Hit("note", Guid.NewGuid().ToString("D"), "alpha note", 10)));
+        var task = new StubProvider("task", _ => Response("task",
+            Hit("task", Guid.NewGuid().ToString("D"), "alpha task", 20),
+            Hit("task", Guid.NewGuid().ToString("D"), "alpha task two", 30)));
+        using var factory = CreateHost(note, task);
+        using var client = await AuthedClientAsync(factory, "search-cross-missing-revision");
+
+        using var response = await client.GetAsync("/api/v1/search?q=alpha&page=2&pageSize=2");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var data = await ReadDataAsync(response);
+        Assert.Equal(3, data.GetProperty("totalCount").GetInt32());
+        Assert.Equal(1, data.GetProperty("items").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task MalformedCrossDomainRevisionIsValidationErrorBeforeProviders()
+    {
+        var note = new StubProvider("note", _ => Response("note",
+            Hit("note", Guid.NewGuid().ToString("D"), "alpha note", 10)));
+        var task = new StubProvider("task", _ => Response("task",
+            Hit("task", Guid.NewGuid().ToString("D"), "alpha task", 20)));
+        using var factory = CreateHost(note, task);
+        using var client = await AuthedClientAsync(factory, "search-cross-bad-revision");
+
+        foreach (var revision in new[] { "abc", new string('z', 64), new string('a', 63) })
+        {
+            using var response = await client.GetAsync(
+                $"/api/v1/search?q=alpha&page=2&pageSize=2&resultSetRevision={revision}");
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Equal(40001, (await AuthRegistrationTestHost.ReadErrorAsync(response)).Code);
+        }
+
+        Assert.Equal(0, note.Calls);
+        Assert.Equal(0, task.Calls);
+    }
+
+    [Fact]
+    public async Task EmptyCrossDomainResultIsSuccessfulAndRevisionBound()
+    {
+        var note = new StubProvider("note", _ => Response("note"));
+        var task = new StubProvider("task", _ => Response("task"));
+        var @event = new StubProvider("event", _ => Response("event"));
+        using var factory = CreateHost(note, task, @event);
+        using var client = await AuthedClientAsync(factory, "search-cross-empty");
+
+        using var first = await client.GetAsync("/api/v1/search?q=missing&page=1&pageSize=20");
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        var firstRoot = await ReadRootAsync(first);
+        Assert.Equal(0, firstRoot.GetProperty("code").GetInt32());
+        var firstData = firstRoot.GetProperty("data");
+        Assert.Equal(0, firstData.GetProperty("totalCount").GetInt32());
+        var revision = ReadRevision(firstData);
+
+        using var second = await client.GetAsync(
+            $"/api/v1/search?q=missing&page=2&pageSize=20&resultSetRevision={revision}");
+        Assert.Equal(HttpStatusCode.OK, second.StatusCode);
+        var secondData = await ReadDataAsync(second);
+        Assert.Equal(revision, ReadRevision(secondData));
+        Assert.Empty(secondData.GetProperty("items").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task ProviderFailureDoesNotTurnRevisionInto4001()
+    {
+        var failNote = false;
+        var noteIds = new[] { Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("D") };
+        var taskIds = new[] { Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("D") };
+        var eventIds = new[] { Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("D") };
+        var note = new StubProvider("note", _ => failNote
+            ? throw new InvalidOperationException("synthetic note failure")
+            : Response("note",
+                Hit("note", noteIds[0], "alpha note 1", 10),
+                Hit("note", noteIds[1], "alpha note 2", 40)));
+        var task = new StubProvider("task", _ => Response("task",
+            Hit("task", taskIds[0], "alpha task 1", 20),
+            Hit("task", taskIds[1], "alpha task 2", 50)));
+        var @event = new StubProvider("event", _ => Response("event",
+            Hit("event", eventIds[0], "alpha event 1", 30,
+                recurrenceId: "2026-01-01T09:00:00Z"),
+            Hit("event", eventIds[1], "alpha event 2", 60,
+                recurrenceId: "2026-01-02T09:00:00Z")));
+        using var factory = CreateHost(note, task, @event);
+        using var client = await AuthedClientAsync(factory, "search-cross-provider-failure");
+
+        using var first = await client.GetAsync("/api/v1/search?q=alpha&page=1&pageSize=2");
+        var revision = ReadRevision(await ReadDataAsync(first));
+        failNote = true;
+
+        using var failed = await client.GetAsync(
+            $"/api/v1/search?q=alpha&page=2&pageSize=2&resultSetRevision={revision}");
+        Assert.Equal(HttpStatusCode.OK, failed.StatusCode);
+        var failedRoot = await ReadRootAsync(failed);
+        Assert.Equal(0, failedRoot.GetProperty("code").GetInt32());
+        var failedData = failedRoot.GetProperty("data");
+        Assert.Equal(4, failedData.GetProperty("totalCount").GetInt32());
+        Assert.Equal(2, failedData.GetProperty("items").GetArrayLength());
+        Assert.All(failedData.GetProperty("items").EnumerateArray(),
+            item => Assert.Contains(item.GetProperty("domain").GetString(), new[] { "task", "event" }));
+        var noteGroup = failedData.GetProperty("groups").EnumerateArray()
+            .Single(group => group.GetProperty("domain").GetString() == "note");
+        Assert.Equal("50001", noteGroup.GetProperty("failure").GetProperty("code").GetString());
+        Assert.Equal(JsonValueKind.Null, failedData.GetProperty("resultSetRevision").ValueKind);
+
+        failNote = false;
+        using var recovered = await client.GetAsync(
+            $"/api/v1/search?q=alpha&page=2&pageSize=2&resultSetRevision={revision}");
+        Assert.Equal(HttpStatusCode.OK, recovered.StatusCode);
+        Assert.Equal(revision, ReadRevision(await ReadDataAsync(recovered)));
     }
 
     [Fact]
@@ -333,6 +589,52 @@ public sealed class SearchEndpointTests
     }
 
     [Fact]
+    public async Task NoteFieldsScopeIsParsedAndEchoedWithoutChangingOtherDomains()
+    {
+        var note = new StubProvider("note", _ => Response("note",
+            Hit("note", Guid.NewGuid().ToString(), "笔记", 10)));
+        var task = new StubProvider("task", _ => Response("task",
+            Hit("task", Guid.NewGuid().ToString(), "任务", 20)));
+        using var factory = CreateHost(note, task);
+        using var client = await AuthedClientAsync(factory, "search-note-fields");
+
+        using var selected = await client.GetAsync(
+            "/api/v1/search?q=%E7%A0%94%E7%A9%B6&noteFields=Title%2Cbody");
+        Assert.Equal(HttpStatusCode.OK, selected.StatusCode);
+        var selectedData = await ReadDataAsync(selected);
+        Assert.Equal("title,body", selectedData.GetProperty("noteFields").GetString());
+        Assert.Equal(new[] { "body", "title" },
+            note.LastQuery!.NoteFields!.Order(StringComparer.Ordinal).ToArray());
+        Assert.Contains(selectedData.GetProperty("items").EnumerateArray(),
+            item => item.GetProperty("domain").GetString() == "task");
+
+        using var empty = await client.GetAsync("/api/v1/search?q=%E7%A0%94%E7%A9%B6&noteFields=");
+        Assert.Equal(HttpStatusCode.OK, empty.StatusCode);
+        var emptyData = await ReadDataAsync(empty);
+        Assert.Equal(string.Empty, emptyData.GetProperty("noteFields").GetString());
+        Assert.Empty(note.LastQuery!.NoteFields!);
+
+        using var omitted = await client.GetAsync("/api/v1/search?q=%E7%A0%94%E7%A9%B6");
+        Assert.Equal(HttpStatusCode.OK, omitted.StatusCode);
+        Assert.Null(note.LastQuery!.NoteFields);
+        Assert.Equal("all", (await ReadDataAsync(omitted)).GetProperty("noteFields").GetString());
+    }
+
+    [Fact]
+    public async Task UnknownNoteFieldIsRejectedBeforeProvidersRun()
+    {
+        var note = new StubProvider("note", _ => Response("note"));
+        using var factory = CreateHost(note);
+        using var client = await AuthedClientAsync(factory, "search-note-fields-invalid");
+
+        using var response = await client.GetAsync("/api/v1/search?q=x&noteFields=title%2Cbogus");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(40001, (await AuthRegistrationTestHost.ReadErrorAsync(response)).Code);
+        Assert.Equal(0, note.Calls);
+    }
+
+    [Fact]
     public async Task ProviderItemsWithoutExplicitDomainAreNormalizedIntoTheirGroup()
     {
         var eventId = Guid.NewGuid().ToString("D");
@@ -377,6 +679,24 @@ public sealed class SearchEndpointTests
     private static async Task<JsonElement> ReadDataAsync(HttpResponseMessage response)
         => (await AuthRegistrationTestHost.ReadJsonAsync(response)).GetProperty("data");
 
+    private static async Task<JsonElement> ReadRootAsync(HttpResponseMessage response)
+        => await AuthRegistrationTestHost.ReadJsonAsync(response);
+
+    private static string ReadRevision(JsonElement data)
+    {
+        var value = data.GetProperty("resultSetRevision");
+        Assert.Equal(JsonValueKind.String, value.ValueKind);
+        var revision = value.GetString()!;
+        Assert.Equal(64, revision.Length);
+        Assert.All(revision, character => Assert.True(Uri.IsHexDigit(character)));
+        return revision;
+    }
+
+    private static string[] ItemIds(JsonElement data)
+        => data.GetProperty("items").EnumerateArray()
+            .Select(item => item.GetProperty("id").GetString()!)
+            .ToArray();
+
     private static SearchProviderResponse Response(string domain, params SearchResult[] items)
         => new(domain, items.Length, items);
 
@@ -386,6 +706,7 @@ public sealed class SearchEndpointTests
         string title,
         double score,
         DateTimeOffset? updated = null,
+        DateTimeOffset? created = null,
         string? recurrenceId = null)
     {
         var at = updated ?? DateTimeOffset.Parse("2026-01-01T00:00:00Z");
@@ -407,7 +728,7 @@ public sealed class SearchEndpointTests
                 : null,
             SourceState: "server",
             UpdatedAt: at,
-            CreatedAt: at.AddDays(-1),
+            CreatedAt: created ?? at.AddDays(-1),
             SortKey: $"{domain}|{id}|{recurrenceId ?? string.Empty}");
     }
 

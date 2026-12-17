@@ -124,8 +124,12 @@ public class OneDriveFilesEndpointsE2ETests
             string fileName,
             CancellationToken ct = default)
             => Task.FromResult(new OneDriveUploadSession(
-                "https://upload.example.com/session-test",
+                UploadSessionUrl,
                 DateTimeOffset.UtcNow.AddHours(1)));
+
+        /// <summary>Q04：上传会话 URL 由用例按需设置；默认是安全的 HTTPS 地址。</summary>
+        public string UploadSessionUrl { get; set; } = "https://upload.example.com/session-test";
+
         public Task<OneDriveShareLink> CreateShareLinkAsync(
             string accessToken,
             string itemId,
@@ -176,9 +180,7 @@ public class OneDriveFilesEndpointsE2ETests
         {
             b.UseSetting("DisableHangfire", "true").UseSetting("Database:Migrations:FailFast", "false");
             b.UseSetting("GitHub:Repo", "invalid/invalid-test-repo-xyz");
-            // WO-AUTH-REGISTER-20261014：公开注册默认关闭；本文件靠注册造号，
-            // 按决策记录 §2 在测试工厂里显式开启开关（不是删用例/跳用例换绿灯）。
-            b.UseSetting("Auth:AllowPublicRegistration", "true");
+            // Q01 / e377：公开注册已移除；本文件用隔离夹具落用户后走真实登录。
             b.ConfigureServices(services =>
             {
                 var descriptor = services.SingleOrDefault(
@@ -189,18 +191,11 @@ public class OneDriveFilesEndpointsE2ETests
             });
         });
 
-    internal static async Task<string> RegisterAndGetTokenAsync(HttpClient client, string username)
+    internal static async Task<string> SeedAndLoginAsync(
+        WebApplicationFactory<Program> factory, string username)
     {
-        var resp = await client.PostAsJsonAsync("/api/v1/auth/register", new
-        {
-            username,
-            email = $"{username}@example.com",
-            password = "password123",
-            displayName = username,
-        });
-        resp.EnsureSuccessStatusCode();
-        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
-        return doc.RootElement.GetProperty("data").GetProperty("accessToken").GetString()!;
+        var session = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, username);
+        return session.AccessToken;
     }
 
     internal static HttpClient Authed(WebApplicationFactory<Program> factory, string token)
@@ -215,8 +210,7 @@ public class OneDriveFilesEndpointsE2ETests
     {
         var graph = new E2EGraphClient();
         using var factory = CreateFactory($"onedrive-e2e-{Guid.NewGuid()}", graph);
-        var anon = factory.CreateClient();
-        var aliceToken = await RegisterAndGetTokenAsync(anon, "files-alice");
+        var aliceToken = await SeedAndLoginAsync(factory, "files-alice");
         var alice = Authed(factory, aliceToken);
 
         // 1. 启动绑定
@@ -277,14 +271,42 @@ public class OneDriveFilesEndpointsE2ETests
         }
     }
 
+    [Theory]
+    [InlineData("http://upload.example.com/session?sig=SECRET-SIGNATURE")]
+    [InlineData("javascript:alert(1)")]
+    [InlineData("not-a-url?sig=SECRET-SIGNATURE")]
+    public async Task UploadSession_RejectsUnsafePreauthorizedUrlAndDoesNotEchoSignature(string uploadUrl)
+    {
+        var graph = new E2EGraphClient { UploadSessionUrl = uploadUrl };
+        using var factory = CreateFactory($"onedrive-e2e-upload-url-{Guid.NewGuid()}", graph);
+        var token = await SeedAndLoginAsync(factory, $"files-upload-{Guid.NewGuid():N}");
+        var user = Authed(factory, token);
+
+        await user.PostAsJsonAsync("/api/v1/files/providers/onedrive", new { clientId = "cid-e2e" });
+        var providerId = await GetSingleProviderIdAsync(factory);
+        (await user.GetAsync($"/api/v1/files/providers/{providerId}/binding-status")).EnsureSuccessStatusCode();
+
+        using var response = await user.PostAsJsonAsync("/api/v1/files/items/upload-session", new
+        {
+            providerId,
+            path = "/",
+            fileName = "big.bin",
+        });
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("HTTPS", body);
+        Assert.DoesNotContain("SECRET-SIGNATURE", body);
+        Assert.DoesNotContain(uploadUrl, body);
+    }
+
     [Fact]
     public async Task OtherUser_CannotSeeOrOperateForeignProvider()
     {
         var graph = new E2EGraphClient();
         using var factory = CreateFactory($"onedrive-e2e-iso-{Guid.NewGuid()}", graph);
-        var anon = factory.CreateClient();
-        var aliceToken = await RegisterAndGetTokenAsync(anon, "files-carol");
-        var bobToken = await RegisterAndGetTokenAsync(anon, "files-dave");
+        var aliceToken = await SeedAndLoginAsync(factory, "files-carol");
+        var bobToken = await SeedAndLoginAsync(factory, "files-dave");
 
         var alice = Authed(factory, aliceToken);
         await alice.PostAsJsonAsync("/api/v1/files/providers/onedrive", new { clientId = "cid-e2e" });
@@ -309,8 +331,7 @@ public class OneDriveFilesEndpointsE2ETests
     {
         var graph = new E2EGraphClient();
         using var factory = CreateFactory($"onedrive-e2e-disc-{Guid.NewGuid()}", graph);
-        var anon = factory.CreateClient();
-        var token = await RegisterAndGetTokenAsync(anon, "files-eve");
+        var token = await SeedAndLoginAsync(factory, "files-eve");
         var user = Authed(factory, token);
 
         await user.PostAsJsonAsync("/api/v1/files/providers/onedrive", new { clientId = "cid-e2e" });

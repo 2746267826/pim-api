@@ -48,7 +48,7 @@ public sealed class McpScopedTokenMiddlewareTests
     [Fact]
     public async Task ReadToken_DeniesUnmappedHighRiskWrite()
     {
-        // Not in the 50-tool map, but must still be denied for read tokens.
+        // Not in the 50-endpoint map, but must still be denied for read tokens.
         Assert.Equal(403, await RunAsync("get_tasks", "POST", "/api/v1/calendar/data-center/batch/execute"));
     }
 
@@ -81,6 +81,39 @@ public sealed class McpScopedTokenMiddlewareTests
     public async Task ReadToken_AllowsRootHealth()
     {
         Assert.Equal(200, await RunAsync("get_system_health", "GET", "/health"));
+    }
+
+    [Fact]
+    public async Task GenericReadTokens_DeniedOnNativeNoteRoutes()
+    {
+        Assert.Equal(403, await RunAsync("get_tasks", "GET", "/api/v1/native-notes/mcp/notes"));
+        Assert.Equal(403, await RunAsync("get_events", "GET",
+            "/api/v1/native-notes/mcp/notes/note-1"));
+        Assert.Equal(403, await RunAsync("get_quick_notes", "GET",
+            "/api/v1/native-notes/note-1/current"));
+    }
+
+    [Fact]
+    public async Task NativeNoteReadTokens_AreBoundToTheirOwnRoute()
+    {
+        Assert.Equal(200, await RunAsync("get_native_notes", "GET",
+            "/api/v1/native-notes/mcp/notes"));
+        Assert.Equal(403, await RunAsync("get_native_notes", "GET",
+            "/api/v1/native-notes/mcp/notes/note-1"));
+        Assert.Equal(200, await RunAsync("get_native_note", "GET",
+            "/api/v1/native-notes/mcp/notes/note-1"));
+        Assert.Equal(403, await RunAsync("get_native_note", "GET",
+            "/api/v1/native-notes/mcp/notes/note-1/versions"));
+        Assert.Equal(200, await RunAsync("get_native_note_versions", "GET",
+            "/api/v1/native-notes/mcp/notes/note-1/versions"));
+        Assert.Equal(200, await RunAsync("get_native_note_operation", "GET",
+            "/api/v1/native-notes/mcp/notes/note-1/operations/request-1"));
+        Assert.Equal(403, await RunAsync("get_native_note_versions", "GET",
+            "/api/v1/native-notes/mcp/notes/note-1/package"));
+        Assert.Equal(403, await RunAsync("get_native_note", "GET",
+            "/api/v1/native-notes/mcp/notes/note-1/operations/request-1"));
+        Assert.Equal(403, await RunAsync("get_native_note", "GET",
+            "/api/v1/native-notes/mcp/notes/note-1/unmapped"));
     }
 
     [Fact]

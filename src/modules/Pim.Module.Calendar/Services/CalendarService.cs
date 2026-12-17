@@ -1297,6 +1297,7 @@ public class CalendarService
         DateTimeOffset? plannedTo,
         DateTimeOffset? dueFrom,
         DateTimeOffset? dueTo,
+        Guid? taskBookId = null,
         int page = 1,
         int pageSize = 50,
         CancellationToken ct = default)
@@ -1308,6 +1309,11 @@ public class CalendarService
 
         var query = _db.Set<TaskEntity>()
             .Where(t => t.UserId == UserId);
+
+        // 任务本属于任务查询的一部分：必须在 CountAsync/分页之前过滤，否则 totalCount
+        // 仍是全集，翻页会把另一任务本的任务带进来。未知或他人的任务本自然返回 0。
+        if (taskBookId.HasValue)
+            query = query.Where(t => t.TaskBookId == taskBookId.Value);
 
         if (inbox.HasValue)
             query = query.Where(t => t.IsInbox == inbox.Value);

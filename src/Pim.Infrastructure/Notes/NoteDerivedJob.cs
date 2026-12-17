@@ -15,6 +15,7 @@ namespace Pim.Infrastructure.Notes;
 
 public sealed class NoteDerivedDispatchJob(
     NoteDerivedStore tasks,
+    NoteMaterialUploadStore materials,
     IBackgroundJobClient jobs,
     ILogger<NoteDerivedDispatchJob> logger)
 {
@@ -27,6 +28,8 @@ public sealed class NoteDerivedDispatchJob(
             try
             {
                 var state = await tasks.ReadTaskAsync(owner, taskId, ct);
+                if (await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) != "Active")
+                    continue;
                 var needsStopCheckpoint = state.StopRequested &&
                     state.Steps.Any(step => step.Current.Status == "Queued");
                 if (!NoteDerivedStore.IsActive(state) && !needsStopCheckpoint) continue;
@@ -67,6 +70,12 @@ public sealed class NoteDerivedJob(
         {
             ct.ThrowIfCancellationRequested();
             var state = await tasks.ReadTaskAsync(owner, taskId, ct);
+            if (await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) == "Recycled")
+            {
+                await tasks.UpdateTaskAsync(owner, taskId,
+                    current => current.StopRequested = true, ct);
+                return;
+            }
             if (state.AwaitingAsr || NoteDerivedStore.NeedsAsrRecovery(state))
             {
                 if (!await MaterializeAsrInputsAsync(owner, taskId, ct)) return;
@@ -314,6 +323,13 @@ public sealed class NoteDerivedJob(
     internal async Task ReconcileLockedAsync(Guid owner, Guid taskId, CancellationToken ct)
     {
         var state = await tasks.ReadTaskAsync(owner, taskId, ct);
+        if (await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) != "Active")
+        {
+            if (!state.StopRequested)
+                await tasks.UpdateTaskAsync(owner, taskId,
+                    current => current.StopRequested = true, ct);
+            return;
+        }
         if (NoteDerivedStore.NeedsAsrRecovery(state))
         {
             _ = await MaterializeAsrInputsAsync(owner, taskId, ct);
@@ -356,6 +372,36 @@ public sealed class NoteDerivedJob(
             .Concat(state.Issues));
         return NoteDerivedReceipts.Build(state, actual.Images, source.CompletedLogIds,
             receiptContext, issues);
+    }
+
+    /// <summary>
+    /// Search may consume recognized image text only through the same accepted evidence path the
+    /// derived pipeline uses. LoadEvidenceAsync requires a succeeded step, a readable receipt,
+    /// complete wire metadata and an exact AiCallImages batch match; the extra output hash check
+    /// below also proves the stored response is the result that advanced the step.
+    /// </summary>
+    internal async Task<IReadOnlyList<NoteDerivedEvidence>> SearchEvidenceAsync(
+        NoteDerivedTaskState state, CancellationToken ct)
+    {
+        if (state.Steps.All(step => step.Kind != NoteDerivedStepKind.ImageEvidence ||
+                step.Current.Status != "Succeeded"))
+            return [];
+        var evidence = await LoadEvidenceAsync(state, ct);
+        if (evidence.Items.Count == 0) return [];
+        var logIds = evidence.Items.Select(item => item.LogId).ToArray();
+        var logs = await db.AiRequestLogs.AsNoTracking()
+            .Where(log => log.UserId == state.Owner && logIds.Contains(log.Id))
+            .ToDictionaryAsync(log => log.Id, ct);
+        return evidence.Items.Where(item =>
+        {
+            var step = state.Steps.Single(step => step.Key == item.StepKey);
+            return step.Current.LogId == item.LogId &&
+                   logs.TryGetValue(item.LogId, out var log) &&
+                   log.Status == "succeeded" &&
+                   log.ResponseText == item.Text &&
+                   log.OutputHash == Digest(item.Text) &&
+                   step.Current.ResultSha256 == log.OutputHash;
+        }).ToArray();
     }
 
     private async Task<NoteDerivedReceiptContext> LoadReceiptContextAsync(
@@ -565,13 +611,20 @@ public sealed class NoteDerivedJob(
             try
             {
                 bytes = await materials.ReadAudioSliceAsync(state.Owner, state.Request.VersionId,
-                    audio.FileIndex, audio.SourceOffsetSamples, audio.Samples, ct);
+                    audio.FileIndex, audio.SourceOffsetSamples, audio.Samples, ct,
+                    NoteDerivedAudioContext.MaxSamplesPerSlice);
             }
-            catch (Exception error) when (error is DomainException or IOException or InvalidDataException)
+            catch (DomainException error)
             {
                 return new([], Issue("audio_context_unreadable",
                     "无法读取固定原始录音片段，未发送音频上下文：" + error.Message,
                     stepKey, audio.Path));
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException or
+                UnauthorizedAccessException)
+            {
+                return new([], Issue("audio_context_unreadable",
+                    "无法读取固定原始录音片段，未发送音频上下文", stepKey, audio.Path));
             }
             if (bytes.Length != audio.SizeBytes)
                 return new([], Issue("audio_context_changed",

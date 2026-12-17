@@ -1,5 +1,5 @@
 import { apiDelete, apiGet, apiPost, apiPut, apiUpload } from '@/api/client'
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/quick-notes'
 import type { PagedResult } from '@/api/types'
 import type { QuickNoteAttachment, QuickNoteDetail, QuickNoteListItem } from './types'
 

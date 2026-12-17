@@ -11,13 +11,13 @@ PIM 的后端服务：数据接入、确定性处理、结论输出。**所有�
 | `src/Pim.Infrastructure` | 基础设施：数据库、鉴权、文件、外部集成 |
 | `src/modules/` | 业务模块 ×6：Calendar / Files / Mcp / Mobile / PcTracker / QuickNotes |
 | `tests/Pim.UnitTests` | 单元测试 |
-| `contract/` | **唯一契约出口**：`openapi.json`，同仓 Web 与外部 Android/Windows 据此生成类型 |
+| `contract/` | [OpenAPI 模块、共享组件和聚合发布](contract/README.md) |
 | `web/client-web/` | 原 pim-web 前端，内部应用结构保持不变 |
 | `sql/`、`deploy/`、`examples/` | 运维脚本、Grafana 看板、MCP 调用示例 |
 | `docs/mcp.md` | MCP 协议规范 |
 | `docs/release-channels.md` | 发版通道：显示版本号 / dev pre-release / 正式版提升 |
 | `docs/product/native-notes-roadmap.md` | 原生客户端与笔记的持续路线图、完整需求编号及分批交付边界 |
-| `docker-compose*.yml`、`nginx.conf`、`litellm-config.yaml` | 部署编排 |
+| `docker-compose*.yml`、`nginx.conf` | 部署编排 |
 
 ## 部署要点
 
@@ -25,6 +25,39 @@ PIM 的后端服务：数据接入、确定性处理、结论输出。**所有�
 docker compose --env-file .env.prod -f docker-compose.prod.yml up -d
 docker compose --env-file .env.prod -f docker-compose.prod.yml ps
 ```
+
+> **HTTPS 边界（Q04）**：生产编排只把 API 端口绑定到 `127.0.0.1:${PIM_HTTP_PORT}`，公网入口由现有
+> OpenResty/1Panel 反代提供。反代必须为所有 PIM 路径设置 `X-Forwarded-Proto: https`，并把实际来源
+> IP/CIDR 填进 `PIM_TRUSTED_PROXIES`（禁止 `0.0.0.0/0`）；API 只采信这些来源的转发头。
+> **生产环境必须显式配置 `PIM_TRUSTED_PROXIES`**，缺失时 API 启动失败（fail closed）；
+> 不会默认信任回环，也不会从 `PIM_NETWORK_SUBNET` 推导网关。使用默认网段
+> `172.31.240.0/24` 且反代经宿主机端口映射进入容器时，来源通常是 `172.31.240.1/32`；
+> 若反代是 `pim-net` 内的另一个容器或修改了网段，必须填实际反代 IP/CIDR。
+> `PIM_NETWORK_SUBNET` 只决定 compose 网络网段，不再是可信代理的隐式输入。
+> 开发/Test 环境未显式配置时只信任 `127.0.0.1/32`、`::1/128` 作为本机调试例外。
+> 生产环境默认对所有明文数据请求（包括回环反代漏传头）返回 `426`、JSON `code=42600`、
+> `X-Pim-Transport: https-required` 和 `Upgrade: TLS/1.2`；仅 `/health`、`/health/live|ready`、
+> `/api/version`、`/.well-known/acme-challenge/` 以及受 OpsKey/admin 鉴权保护的 `/metrics`
+> 保留明文。`/metrics` 只豁免传输门禁，不豁免鉴权：Prometheus 必须继续通过
+> `bearer_token_file` 携带 `PIM_OPS_KEY` 之一，否则返回 401。HTTPS 响应带 HSTS
+> （可用 `PIM_HSTS_MAX_AGE_SECONDS` 调整或置 0 关闭）。
+> 本机 `docker-compose.yml` 与 `Development` 环境显式保留回环明文用于开发；
+> 生产 compose 可用 `PIM_ALLOW_LOOPBACK_CLEARTEXT` 覆盖，但不建议开启。
+> 容器内 `/health` 仍走 HTTP，
+> 公网入口另有独立探测：
+> `bash scripts/deploy/verify-public-https.sh https://pim.example.com`。
+> 仓库自带 nginx 配置可用隔离拓扑验证（自签名证书、真实 nginx TLS/转发行为，不代表公网证书）：
+> `bash scripts/deploy/verify-https-topology.sh`。
+> 本地生产模式实例（`PIM_REQUIRE_HTTPS=true`、`PIM_ALLOW_LOOPBACK_CLEARTEXT=false`）可用
+> `PIM_OPS_KEY=... bash scripts/deploy/verify-transport-gate.sh http://127.0.0.1:5858`
+> 验证 `/health`、OpsKey 保护的 `/metrics`、数据路径 426，以及可信转发头放行数据路径。
+> 该生产模式探测由维护者在本地或隔离环境手动执行，仓库 CI 不启动生产模式容器；
+> CI 只覆盖常规镜像 smoke 与单元/集成测试。
+> Web 同源部署留空 API 地址；跨域浏览器来源只接受 HTTPS（本机回环 HTTP 仅开发用），
+> 需在 `.env.prod` 用 `PIM_CORS_ORIGINS` 明确列出。
+> Web、Windows 与 Android 都会在保存服务器地址和测试连接前拒绝远程 HTTP；仅本机回环
+> （Android 另含模拟器 `10.0.2.2`）保留明文开发例外。证书链、域名或有效期校验失败时连接被阻止，
+> 浏览器不会向页面暴露 TLS 细节，原生客户端会显示可执行的证书失败原因。
 
 > **密钥目录权限与预置要求**：生产编排只按两条具体路径挂载 —— `/data/keys/jwt_private.pem` 按只读方式挂载，应用运行期间无法改写该私钥文件；`/data/keys/data-protection` 按可写方式挂载，DataProtection 需要在其中写入主密钥（框架默认寿命 90 天）。两条宿主机路径都必须在**首次启动前**预置，两种缺失的后果不同：
 >
@@ -51,7 +84,7 @@ Web 构建、契约类型检查、镜像内容检查、启动健康检查和实�
 删除了 `web_dist_ref`、`rebuild_image_only` 两个跨仓输入；重跑完整构建可使用 `force_all=true`。
 
 **同仓开发**：前端源码位置与内部结构不变，见 `web/README.md`。
-`contract/openapi.json` 是唯一契约；API 形状变更后，在同一 PR 导出契约并运行
+API 形状变更后，在同一 PR 从 Test Swagger 重新导出模块契约并运行
 `bash web/scripts/ci/update-contract.sh` 更新 Web 类型。Android/Windows 仍通过独立仓接收通知。
 
 **迁移与回滚**：原始 Web 提交 `8bef21245a28da85fb16846d6d8c3c5a18730449` 及其历史未改写，
@@ -75,6 +108,19 @@ Web 构建、契约类型检查、镜像内容检查、启动健康检查和实�
 `--mcp-stdio` 模式与 HTTP 模式共用同一套级别配置，只是控制台输出改到 stderr（stdout 只走 MCP 协议）。
 
 启动日志里会有一条 `日志级别生效：MinimumLevel=… （来源：…）；类别覆盖：…`，用来核对实际生效值。
+
+## 首次管理员 bootstrap token
+
+空库启动时的一次性首次管理员 token 只写入容器内私有文件
+`/data/pim/bootstrap/pim-api-bootstrap.jsonl`（目录 0700、文件 0600，位于持久卷 `pim_data`），
+不进入 `/data/pim/logs` 下的 Serilog 文件，也不由 `/api/v1/ops/logs` 读取。授权运维可在服务启动后读取：
+
+```bash
+docker exec pim-pim-1 cat /data/pim/bootstrap/pim-api-bootstrap.jsonl
+```
+
+token 24 小时有效、首次成功初始化即作废；库仍为空时重启会覆盖为新的 token，旧值立即失效。
+读取后不要把原值写入工单、PR、聊天记录或上传工件。
 
 ## 开发
 

@@ -65,7 +65,7 @@ public sealed class DiagnosticEventService
                 $"单批诊断事件不能超过 {DiagnosticLimits.MaxEventsPerBatch} 条。");
         }
 
-        var clientBatchId = Truncate(request.ClientBatchId?.Trim() ?? string.Empty, 128);
+        var clientBatchId = DiagnosticRedaction.RedactText(request.ClientBatchId, 128);
         var results = new DiagnosticUploadItemResult[incoming.Count];
         var candidates = new List<PendingEvent>(incoming.Count);
         var seenClientIds = new HashSet<string>(StringComparer.Ordinal);
@@ -80,9 +80,10 @@ public sealed class DiagnosticEventService
             }
 
             var clientEventId = item.ClientEventId?.Trim() ?? string.Empty;
-            if (clientEventId.Length == 0 || clientEventId.Length > 128)
+            if (clientEventId.Length == 0 || clientEventId.Length > 128
+                || DiagnosticRedaction.RedactText(clientEventId, 128) != clientEventId)
             {
-                results[index] = Rejected(clientEventId, "invalid-client-event-id");
+                results[index] = Rejected(string.Empty, "invalid-client-event-id");
                 continue;
             }
 
@@ -204,9 +205,10 @@ public sealed class DiagnosticEventService
         string? deviceId,
         string? platform,
         int? limit,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Guid? ownerUserId = null)
     {
-        var userId = MobileUserContext.RequireUserId(_currentUser);
+        var userId = await ResolveOwnerAsync(ownerUserId, ct);
         var now = _timeProvider.GetUtcNow();
         var normalizedDeviceId = NormalizeOptionalDeviceId(deviceId);
         var normalizedPlatform = NormalizeOptionalPlatform(platform);
@@ -220,7 +222,8 @@ public sealed class DiagnosticEventService
 
         var scoped = _db.Set<DiagnosticEventEntity>()
             .AsNoTracking()
-            .Where(entity => entity.UserId == userId);
+            .Where(entity => entity.UserId == userId
+                && entity.ReceivedAtUtc >= now.AddDays(-90));
         if (normalizedDeviceId is not null)
         {
             scoped = scoped.Where(entity => entity.DeviceId == normalizedDeviceId);
@@ -237,7 +240,7 @@ public sealed class DiagnosticEventService
 
         var rawDevices = await _db.Set<DiagnosticEventEntity>()
             .AsNoTracking()
-            .Where(entity => entity.UserId == userId)
+            .Where(entity => entity.UserId == userId && entity.ReceivedAtUtc >= now.AddDays(-90))
             .GroupBy(entity => new { entity.DeviceId, entity.Platform })
             .Select(group => new
             {
@@ -280,7 +283,9 @@ public sealed class DiagnosticEventService
                 entity.ReceivedAtUtc,
                 DiagnosticRedaction.RedactText(entity.AppVersion, 64),
                 DiagnosticRedaction.RedactText(entity.OsVersion, 128),
-                DiagnosticRedaction.RedactText(entity.Message, DiagnosticLimits.MaxMessageLength)))
+                DiagnosticRedaction.RedactText(entity.Message, DiagnosticLimits.MaxMessageLength),
+                NullIfEmpty(DiagnosticRedaction.RedactText(entity.StackTrace, DiagnosticLimits.MaxStackTraceLength)),
+                DiagnosticRedaction.RedactAttributes(ParseAttributes(entity.AttributesJson))))
             .ToList();
 
         return new DiagnosticOverviewDto(totalCount, last24HoursCount, devices, items);
@@ -290,9 +295,10 @@ public sealed class DiagnosticEventService
         string? deviceId,
         string? platform,
         int days,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Guid? ownerUserId = null)
     {
-        var userId = MobileUserContext.RequireUserId(_currentUser);
+        var userId = await ResolveOwnerAsync(ownerUserId, ct);
         var normalizedDeviceId = NormalizeOptionalDeviceId(deviceId);
         var normalizedPlatform = NormalizeOptionalPlatform(platform);
         if (days is < 1 or > DiagnosticLimits.MaxExportDays)
@@ -345,6 +351,18 @@ public sealed class DiagnosticEventService
                 DiagnosticLimits.MaxStackTraceLength)),
             DiagnosticRedaction.RedactAttributes(ParseAttributes(entity.AttributesJson))))
             .ToList();
+    }
+
+    private async Task<Guid> ResolveOwnerAsync(Guid? ownerUserId, CancellationToken ct)
+    {
+        var current = MobileUserContext.RequireUserId(_currentUser);
+        if (ownerUserId is null || ownerUserId == current) return current;
+        var activeAdmin = string.Equals(_currentUser.Role, AdminBootstrap.AdminRole,
+            StringComparison.OrdinalIgnoreCase)
+            && await _db.Users.AsNoTracking().AnyAsync(user => user.Id == current
+                && user.IsActive && user.Role == AdminBootstrap.AdminRole, ct);
+        if (!activeAdmin) throw new DomainException(40301, "需要管理员权限才能查看其他账号的诊断。");
+        return ownerUserId.Value;
     }
 
     private async Task SaveWithDuplicateRecoveryAsync(

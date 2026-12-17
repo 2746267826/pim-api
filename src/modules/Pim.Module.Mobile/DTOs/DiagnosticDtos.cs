@@ -43,8 +43,8 @@ public static class DiagnosticLimits
     public const int MaxEventsInExport = 2_000;
     public const int MaxExportDays = 30;
     public const int MaxExportBytes = 8 * 1024 * 1024;
-    public const int MaxMessageLength = 2_000;
-    public const int MaxStackTraceLength = 12_000;
+    public const int MaxMessageLength = int.MaxValue;
+    public const int MaxStackTraceLength = int.MaxValue;
     public const int MaxAttributes = 16;
     public const int MaxAttributeKeyLength = 64;
     public const int MaxAttributeValueLength = 512;
@@ -88,7 +88,9 @@ public sealed record DiagnosticEventDto(
     DateTimeOffset ReceivedAtUtc,
     string AppVersion,
     string OsVersion,
-    string Message);
+    string Message,
+    string? StackTrace = null,
+    IReadOnlyDictionary<string, string>? Attributes = null);
 
 public sealed record DiagnosticDeviceSummaryDto(
     string DeviceId,

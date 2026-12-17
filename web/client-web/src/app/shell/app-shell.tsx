@@ -15,7 +15,7 @@ import { useSidebarCollapsed } from './use-sidebar-collapsed'
 import { CalendarVisibilityProvider } from '@/features/calendar/calendar-visibility'
 import { GlobalEditorsProvider } from './global-editors'
 import { useAuth } from '@/features/auth/auth-context'
-import { configureDiagnosticQueue, diagnosticQueue } from '@/features/diagnostics/queue'
+import { configureDiagnosticQueue, diagnosticQueue, setDiagnosticOwnerId } from '@/features/diagnostics/queue'
 
 /** 页脚：本地版本 / API 版本 / "有可用更新"标记 / 当前服务器 */
 function AppFooter() {
@@ -57,9 +57,11 @@ export function AppShell() {
 
   useEffect(() => {
     if (!user) {
+      setDiagnosticOwnerId('')
       diagnosticQueue.detach()
       return
     }
+    setDiagnosticOwnerId(user.id)
     configureDiagnosticQueue({
       ownerScope: `${apiBase}|${user.id}`,
       appVersion: APP_VERSION,
@@ -67,6 +69,7 @@ export function AppShell() {
     const stop = diagnosticQueue.start()
     return () => {
       stop()
+      setDiagnosticOwnerId('')
       diagnosticQueue.detach()
     }
   }, [apiBase, user])

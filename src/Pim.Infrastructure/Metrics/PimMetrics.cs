@@ -70,4 +70,31 @@ public static class PimMetrics
         "pim_build_info",
         "PIM build information",
         new GaugeConfiguration { LabelNames = ["version"] });
+
+    /// <summary>
+    /// Native-note MCP request-id identities per owner, including folded identities (e394
+    /// level-2 usage). Exposed only behind the protected /metrics endpoint.
+    /// </summary>
+    public static readonly Gauge NativeNoteMcpIdentities = Prometheus.Metrics.CreateGauge(
+        "pim_native_note_mcp_identities",
+        "Native-note MCP idempotency identities per owner, folded identities included",
+        new GaugeConfiguration { LabelNames = ["owner"] });
+
+    /// <summary>
+    /// Native-note MCP identities whose full response body is still retained per owner
+    /// (e394 level-1 usage). Exposed only behind the protected /metrics endpoint.
+    /// </summary>
+    public static readonly Gauge NativeNoteMcpRetainedResponses = Prometheus.Metrics.CreateGauge(
+        "pim_native_note_mcp_retained_responses",
+        "Native-note MCP identities with a retained full response body per owner",
+        new GaugeConfiguration { LabelNames = ["owner"] });
+
+    /// <summary>
+    /// Native-note MCP capacity warnings (level=identities|retained_responses) and explicit
+    /// identity-capacity rejections (level=identity_capacity_rejected).
+    /// </summary>
+    public static readonly Counter NativeNoteMcpCapacityWarnings = Prometheus.Metrics.CreateCounter(
+        "pim_native_note_mcp_capacity_warnings_total",
+        "Native-note MCP idempotency capacity warnings and rejections by level",
+        new CounterConfiguration { LabelNames = ["level"] });
 }

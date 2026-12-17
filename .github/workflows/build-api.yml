@@ -69,6 +69,19 @@ jobs:
       PIM_TEST_CONN: "Host=127.0.0.1;Port=5432;Database=pim_ci;Username=pim_ci;Password=pim_ci_temporary"
 
     steps:
+      # 防回归：test-shard 用 `| tee` 记录日志，必须取 PIPESTATUS[0] 才是 dotnet test 的退出码。
+      # 写成 RC=$? 会拿到 tee 的 0，测试失败被吞、job 报 success（2026-11-26 实际发生：
+      # shard-5 有 4 个用例失败却显示 success）。
+      - name: Guard - exit-code plumbing works
+        run: |
+          set +e
+          ( exit 7 ) | tee /dev/null > /dev/null
+          RC=${PIPESTATUS[0]}
+          if [ "$RC" -ne 7 ]; then
+            echo "::error::PIPESTATUS plumbing broken (got $RC, expected 7): shard failures would be swallowed as success"
+            exit 1
+          fi
+          echo "exit-code plumbing OK - dotnet test failures will fail the shard"
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -131,6 +144,13 @@ jobs:
             if curl -sf http://127.0.0.1:5999/health >/dev/null 2>&1; then READY=1; break; fi
             sleep 2
           done
+          # Q01：构建/测试 job 不使用 bootstrap token；一旦日志出现就立即原地脱敏，
+          # 避免失败分支或后续工件把它带出去。
+          if [ -f "$RUNNER_TEMP/api-init.log" ]; then
+            bash scripts/ci/bootstrap-token.sh redact-line \
+              < "$RUNNER_TEMP/api-init.log" > "$RUNNER_TEMP/api-init.log.tmp"
+            mv "$RUNNER_TEMP/api-init.log.tmp" "$RUNNER_TEMP/api-init.log"
+          fi
           # 顺便导出客户端契约（Test 环境映射了 Swagger 文档端点）
           if [ "$READY" = "1" ]; then
             if curl -sf http://127.0.0.1:5999/swagger/v1/swagger.json -o "$RUNNER_TEMP/openapi.raw.json"; then
@@ -149,16 +169,15 @@ jobs:
           sleep 2
           if [ "$READY" != "1" ]; then
             echo "::error::API 未在 120s 内就绪，运行时 schema 初始化可能未完成"
-            tail -50 "$RUNNER_TEMP/api-init.log"
+            tail -50 "$RUNNER_TEMP/api-init.log" \
+              | bash scripts/ci/bootstrap-token.sh redact-line
             exit 1
           fi
           echo "schema 初始化完成（迁移链 + 运行时初始化器）"
           # 保险：确认带 RID 的 assets 仍然可用
           dotnet restore Pim.sln --runtime linux-x64
 
-      # 用 Swashbuckle 官方 CLI 从程序集直接生成文档：不需要起服务、不猜端点路径。
-      # 契约必须与代码同步：客户端仓按 contract/openapi.json 生成类型，
-      # 过期会让前端拿到错的接口形状，所以这里硬校验。
+      # Compare the running Test export with the checked-in modules and client baselines.
       - name: Verify client contract is up to date
         shell: bash
         run: |
@@ -168,14 +187,12 @@ jobs:
             echo "::error::未生成契约文件，无法校验"
             exit 1
           fi
-          mkdir -p contract
-          if [ -f contract/openapi.json ] && diff -q contract/openapi.json "$GEN" >/dev/null 2>&1; then
-            echo "✅ contract/openapi.json 与当前代码一致"
-          else
+          if ! python3 scripts/ci/openapi_modules.py verify "$GEN"; then
             cp "$GEN" contract/openapi.json.generated
-            echo "::error::contract/openapi.json 与当前代码不一致；最新契约已作为 artifact 上传，下载后覆盖提交即可。"
             exit 1
           fi
+          python3 scripts/ci/test_client_compat.py
+          python3 scripts/ci/verify_client_compat.py "$GEN"
 
       - name: Upload generated contract (stale)
         if: failure()
@@ -252,14 +269,14 @@ jobs:
             desc: 'Api: PcKeystatsUploadValidationE2ETests（最慢单类，决定墙钟下限）'
             filter: 'FullyQualifiedName~Pim.UnitTests.Api.PcKeystatsUploadValidationE2ETests'
           - name: shard-2
-            desc: 'Api: PublicRegistrationGate + AuthPasswordChange + AdminCreateUser'
-            filter: 'FullyQualifiedName~Pim.UnitTests.Api.PublicRegistrationGateE2ETests|FullyQualifiedName~Pim.UnitTests.Api.AuthPasswordChangeE2ETests|FullyQualifiedName~Pim.UnitTests.Api.AdminCreateUserE2ETests'
+            desc: 'Api: FirstAdminSetup + AuthPasswordChange + AdminCreateUser'
+            filter: 'FullyQualifiedName~Pim.UnitTests.Api.FirstAdminSetupE2ETests|FullyQualifiedName~Pim.UnitTests.Api.AuthPasswordChangeE2ETests|FullyQualifiedName~Pim.UnitTests.Api.AdminCreateUserE2ETests'
           - name: shard-3
             desc: 'Api: PcTrackerEndpoints + FilesProviderErrorSurface + OneDriveContent + TaskChecklistGet'
             filter: 'FullyQualifiedName~Pim.UnitTests.Api.PcTrackerEndpointsE2ETests|FullyQualifiedName~Pim.UnitTests.Api.FilesProviderErrorSurfaceTests|FullyQualifiedName~Pim.UnitTests.Api.OneDriveContentEndpointsE2ETests|FullyQualifiedName~Pim.UnitTests.Api.TaskChecklistGetE2ETests'
           - name: shard-4
             desc: 'Api 其余类（排除前三个 shard 已分配的 8 个类）'
-            filter: 'FullyQualifiedName~Pim.UnitTests.Api&FullyQualifiedName!~PcKeystatsUploadValidationE2ETests&FullyQualifiedName!~PublicRegistrationGateE2ETests&FullyQualifiedName!~AuthPasswordChangeE2ETests&FullyQualifiedName!~AdminCreateUserE2ETests&FullyQualifiedName!~PcTrackerEndpointsE2ETests&FullyQualifiedName!~FilesProviderErrorSurfaceTests&FullyQualifiedName!~OneDriveContentEndpointsE2ETests&FullyQualifiedName!~TaskChecklistGetE2ETests'
+            filter: 'FullyQualifiedName~Pim.UnitTests.Api&FullyQualifiedName!~PcKeystatsUploadValidationE2ETests&FullyQualifiedName!~FirstAdminSetupE2ETests&FullyQualifiedName!~AuthPasswordChangeE2ETests&FullyQualifiedName!~AdminCreateUserE2ETests&FullyQualifiedName!~PcTrackerEndpointsE2ETests&FullyQualifiedName!~FilesProviderErrorSurfaceTests&FullyQualifiedName!~OneDriveContentEndpointsE2ETests&FullyQualifiedName!~TaskChecklistGetE2ETests'
           - name: shard-5
             desc: '非 Api-A：Notes + Files + Tiles + Services'
             filter: 'FullyQualifiedName~Pim.UnitTests.Notes|FullyQualifiedName~Pim.UnitTests.Files|FullyQualifiedName~Pim.UnitTests.Tiles|FullyQualifiedName~Pim.UnitTests.Services'
@@ -307,13 +324,20 @@ jobs:
             if curl -sf http://127.0.0.1:5999/health >/dev/null 2>&1; then READY=1; break; fi
             sleep 2
           done
+          # Q01：测试分片不使用 bootstrap token，日志出现即原地脱敏。
+          if [ -f "$RUNNER_TEMP/api-init.log" ]; then
+            bash scripts/ci/bootstrap-token.sh redact-line \
+              < "$RUNNER_TEMP/api-init.log" > "$RUNNER_TEMP/api-init.log.tmp"
+            mv "$RUNNER_TEMP/api-init.log.tmp" "$RUNNER_TEMP/api-init.log"
+          fi
           kill "$API_PID" 2>/dev/null || true
           wait "$API_PID" 2>/dev/null || true
           pkill -f "Pim.Api" 2>/dev/null || true
           sleep 2
           if [ "$READY" != "1" ]; then
             echo "::error::API 未在 120s 内就绪，运行时 schema 初始化未完成"
-            tail -50 "$RUNNER_TEMP/api-init.log"
+            tail -50 "$RUNNER_TEMP/api-init.log" \
+              | bash scripts/ci/bootstrap-token.sh redact-line
             exit 1
           fi
           echo "schema 初始化完成"
@@ -323,13 +347,17 @@ jobs:
           # matrix.filter 是本文件内硬编码常量，非外部输入，无注入风险
           SHARD_FILTER: ${{ matrix.filter }}
           SHARD_NAME: ${{ matrix.name }}
+          # Q01：测试宿主的空库也走同一启动路径；关闭 token 日志，避免一次性值进入测试日志工件。
+          Auth__Setup__LogBootstrapToken: 'false'
         run: |
           set +e
           START=$(date +%s)
           dotnet test Pim.sln --configuration Release --no-restore \
             --filter "$SHARD_FILTER" \
             --logger "console;verbosity=minimal" 2>&1 | tee "/tmp/${SHARD_NAME}.log"
-          RC=$?
+          # 必须取 PIPESTATUS[0]（dotnet test 的退出码）：`| tee` 会把 $? 变成 tee 的 0，
+          # 导致任何测试失败都被吞掉、job 报 success（false green）。不要改回 $?。
+          RC=${PIPESTATUS[0]}
           END=$(date +%s)
           echo "=== ${SHARD_NAME} 测试耗时: $((END-START)) 秒 ==="
           grep -E 'Passed!|Failed!|Total tests|Passed:|Failed:|Skipped:' "/tmp/${SHARD_NAME}.log" | tail -5

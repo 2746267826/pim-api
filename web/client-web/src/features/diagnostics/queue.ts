@@ -54,6 +54,7 @@ export interface DiagnosticQueueStorage {
 export type DiagnosticBatchSender = (
   request: DiagnosticEventUploadRequest,
   signal?: AbortSignal,
+  assertActive?: () => void,
 ) => Promise<DiagnosticUploadResult>
 
 export interface ConfigureDiagnosticQueueOptions {
@@ -86,6 +87,9 @@ const browserStorage: DiagnosticQueueStorage = {
 function queueKey(ownerScope: string): string {
   return `${STORAGE_KEYS.diagnosticQueuePrefix}${encodeURIComponent(ownerScope)}`
 }
+
+let currentOwnerId = ''
+export function setDiagnosticOwnerId(ownerId: string): void { currentOwnerId = ownerId }
 
 function deviceKey(ownerScope: string): string {
   return `${STORAGE_KEYS.diagnosticDevicePrefix}${encodeURIComponent(ownerScope)}`
@@ -159,8 +163,8 @@ function normalizeStoredEvent(value: unknown): StoredDiagnosticEvent | null {
     return null
   }
 
-  const safeMessage = redactDiagnosticText(message, 2_000)
-  const safeStackTrace = redactDiagnosticText(stackTrace ?? '', 12_000)
+  const safeMessage = redactDiagnosticText(message, Number.MAX_SAFE_INTEGER)
+  const safeStackTrace = redactDiagnosticText(stackTrace ?? '', Number.MAX_SAFE_INTEGER)
   if (!safeMessage && !safeStackTrace) return null
 
   return {
@@ -221,6 +225,7 @@ export class DiagnosticQueue {
   private maxBackoffMs = DEFAULT_MAX_BACKOFF_MS
   private autoFlush = true
   private ownerScope: string | null = null
+  private requestScope = ''
   private deviceId = ''
   private appVersion = ''
   private osVersion = ''
@@ -245,6 +250,7 @@ export class DiagnosticQueue {
     this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS
     this.autoFlush = options.autoFlush ?? true
     this.ownerScope = options.ownerScope
+    this.requestScope = options.ownerScope
     this.appVersion = options.appVersion
     this.osVersion = options.osVersion
       ?? (typeof navigator === 'undefined' ? 'web' : navigator.userAgent.slice(0, 128))
@@ -269,6 +275,11 @@ export class DiagnosticQueue {
     this.publish()
   }
 
+  private isCurrentOwner(generation: number): boolean {
+    return generation === this.generation
+      && this.requestScope === `${getApiBase()}|${currentOwnerId}`
+  }
+
   getSnapshot = (): DiagnosticQueueSnapshot => this.snapshot
 
   subscribe = (listener: () => void): (() => void) => {
@@ -278,8 +289,8 @@ export class DiagnosticQueue {
 
   enqueue(input: EnqueueDiagnosticInput): StoredDiagnosticEvent | null {
     if (!this.ownerScope) return null
-    const message = redactDiagnosticText(input.message, 2_000)
-    const stackTrace = redactDiagnosticText(input.stackTrace ?? '', 12_000)
+    const message = redactDiagnosticText(input.message, Number.MAX_SAFE_INTEGER)
+    const stackTrace = redactDiagnosticText(input.stackTrace ?? '', Number.MAX_SAFE_INTEGER)
     if (!message && !stackTrace) return null
 
     const event: StoredDiagnosticEvent = {
@@ -296,12 +307,39 @@ export class DiagnosticQueue {
       nextAttemptAtMs: 0,
     }
 
+    // Keep credential-redacted local detail after an automatic report is acknowledged.
+    // The local ZIP keeps file paths, as confirmed in Q05.
+    const history = this.getLocalEvents()
+    history.push({
+      ...event,
+      message: redactDiagnosticText(input.message, Number.MAX_SAFE_INTEGER, true),
+      stackTrace: redactDiagnosticText(input.stackTrace, Number.MAX_SAFE_INTEGER, true) || null,
+    })
+    while (history.length > MAX_QUEUE_EVENTS || byteLength(history) > MAX_QUEUE_BYTES) history.shift()
+    try { this.storage.setItem(queueKey(this.ownerScope) + '.history', JSON.stringify(history)) } catch { /* Best effort local history. */ }
     this.queue.events.push(event)
     this.enforceCaps()
     this.persist()
     this.publish()
     if (this.autoFlush) void this.flush()
     return event
+  }
+
+  getLocalEvents(): StoredDiagnosticEvent[] {
+    if (!this.ownerScope) return []
+    try {
+      const raw = this.storage.getItem(queueKey(this.ownerScope) + '.history')
+      const parsed: unknown = raw ? JSON.parse(raw) : []
+      if (!Array.isArray(parsed)) return []
+      return parsed.flatMap((value) => {
+        const valid = normalizeStoredEvent(value)
+        if (!valid) return []
+        return [{ ...valid,
+          message: redactDiagnosticText(value.message, Number.MAX_SAFE_INTEGER, true),
+          stackTrace: redactDiagnosticText(value.stackTrace, Number.MAX_SAFE_INTEGER, true) || null,
+        }]
+      })
+    } catch { return [] }
   }
 
   clearPending(): void {
@@ -372,12 +410,16 @@ export class DiagnosticQueue {
     }
 
     try {
-      const result = await this.send(request, signal)
-      if (generation !== this.generation) return
+      const result = await this.send(request, signal, () => {
+        if (!this.isCurrentOwner(generation)) {
+          throw new DOMException('请求所属账号已变更', 'AbortError')
+        }
+      })
+      if (!this.isCurrentOwner(generation)) return
       this.acceptResult(batch, result)
       this.lastError = null
     } catch (error) {
-      if (generation !== this.generation) return
+      if (!this.isCurrentOwner(generation)) return
       if (error instanceof DOMException && error.name === 'AbortError') {
         return
       }
@@ -387,11 +429,11 @@ export class DiagnosticQueue {
       if (error instanceof ApiError && error.status >= 400 && error.status < 500
         && PERMANENT_DROP_STATUSES.has(error.status)) {
         this.dropEvents(batch)
-        this.lastError = error.message.slice(0, 300)
+        this.lastError = redactDiagnosticText(error.message, 300)
       } else {
         const retryAfter = error instanceof ApiError ? error.retryAfterMs : null
         this.backoff(batch, retryAfter)
-        this.lastError = error instanceof Error ? error.message.slice(0, 300) : '诊断上报失败'
+        this.lastError = error instanceof Error ? redactDiagnosticText(error.message, 300) : '诊断上报失败'
       }
     } finally {
       if (generation === this.generation) {

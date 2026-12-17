@@ -95,6 +95,35 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.ToTable("audit_versions");
                 });
 
+            modelBuilder.Entity("Pim.Infrastructure.Auth.FirstAdminBootstrapTokenEntity", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedNever()
+                        .HasColumnType("integer")
+                        .HasColumnName("id");
+
+                    b.Property<DateTimeOffset?>("ConsumedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("consumed_at");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("expires_at");
+
+                    b.Property<byte[]>("TokenHash")
+                        .IsRequired()
+                        .HasColumnType("bytea")
+                        .HasColumnName("token_hash");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("first_admin_bootstrap_tokens");
+                });
+
             modelBuilder.Entity("Pim.Infrastructure.Data.Entities.AiAsrJobEntity", b =>
                 {
                     b.Property<Guid>("Id")
@@ -609,9 +638,21 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("character varying(16)")
                         .HasColumnName("id");
 
+                    b.Property<Guid?>("CalendarPlanningModelId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("calendar_planning_model_id");
+
                     b.Property<bool>("Enabled")
                         .HasColumnType("boolean")
                         .HasColumnName("enabled");
+
+                    b.Property<Guid?>("NoteOrganizationModelId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("note_organization_model_id");
+
+                    b.Property<Guid?>("NoteTodoModelId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("note_todo_model_id");
 
                     b.Property<Guid>("Revision")
                         .IsConcurrencyToken()
@@ -631,6 +672,12 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnName("vision_model_id");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("CalendarPlanningModelId");
+
+                    b.HasIndex("NoteOrganizationModelId");
+
+                    b.HasIndex("NoteTodoModelId");
 
                     b.HasIndex("TextModelId");
 
@@ -2252,6 +2299,106 @@ namespace Pim.Infrastructure.Data.Migrations
                         .IsUnique();
 
                     b.ToTable("note_asr_segment_evidence");
+                });
+
+            modelBuilder.Entity("Pim.Infrastructure.Data.Entities.NoteMcpOperationEntity", b =>
+                {
+                    b.Property<Guid>("OwnerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
+                    b.Property<Guid>("RequestId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("request_id");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("completed_at");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<int?>("ErrorCode")
+                        .HasColumnType("integer")
+                        .HasColumnName("error_code");
+
+                    b.Property<string>("ErrorMessage")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("error_message");
+
+                    b.Property<string>("Fingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("fingerprint");
+
+                    b.Property<string>("Message")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("message");
+
+                    b.Property<Guid>("NoteId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("note_id");
+
+                    b.Property<string>("Operation")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("operation");
+
+                    b.Property<string>("OperationId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("operation_id");
+
+                    b.Property<string>("ReceiptStatus")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("receipt_status");
+
+                    b.Property<string>("ResponseJson")
+                        .HasColumnType("text")
+                        .HasColumnName("response_json");
+
+                    b.Property<DateTimeOffset?>("ResponsePurgedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("response_purged_at");
+
+                    b.Property<Guid?>("Revision")
+                        .HasColumnType("uuid")
+                        .HasColumnName("revision");
+
+                    b.Property<string>("State")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("state");
+
+                    b.HasKey("OwnerId", "RequestId");
+
+                    b.HasIndex("OwnerId", "State", "CompletedAt");
+
+                    b.ToTable("note_mcp_operations");
+                });
+
+            modelBuilder.Entity("Pim.Infrastructure.Data.Entities.NoteMcpUsagePublishPendingEntity", b =>
+                {
+                    b.Property<Guid>("OwnerId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
+                    b.Property<DateTimeOffset>("RequestedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("requested_at");
+
+                    b.HasKey("OwnerId");
+
+                    b.ToTable("note_mcp_usage_publish_pending");
                 });
 
             modelBuilder.Entity("Pim.Infrastructure.Data.Entities.NoteProcessingPreferenceEntity", b =>
@@ -3937,6 +4084,143 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.ToTable("outlook_sync_batches");
                 });
 
+            modelBuilder.Entity("Pim.Module.Calendar.Entities.OutlookWritebackOperationEntity", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<int>("AttemptCount")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1)
+                        .HasColumnName("attempt_count");
+
+                    b.Property<Guid>("CalendarBindingId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("calendar_binding_id");
+
+                    b.Property<Guid>("ClientOperationId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("client_operation_id");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("completed_at");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at")
+                        .HasDefaultValueSql("now()");
+
+                    b.Property<string>("ErrorCode")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("error_code");
+
+                    b.Property<string>("ErrorMessage")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)")
+                        .HasColumnName("error_message");
+
+                    b.Property<Guid?>("EventId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("event_id");
+
+                    b.Property<string>("Operation")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("operation");
+
+                    b.Property<string>("PayloadHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("payload_hash");
+
+                    b.Property<string>("PreviousDraftJson")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("previous_draft_json");
+
+                    b.Property<Guid?>("RequestEventId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("request_event_id");
+
+                    b.Property<string>("RequestHash")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("request_hash");
+
+                    b.Property<Guid?>("ResultEventId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("result_event_id");
+
+                    b.Property<string>("ResultJson")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("result_json");
+
+                    b.Property<string>("ResultStatus")
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)")
+                        .HasColumnName("result_status");
+
+                    b.Property<string>("Scope")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("scope");
+
+                    b.Property<string>("State")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)")
+                        .HasDefaultValue("processing")
+                        .HasColumnName("state");
+
+                    b.Property<Guid?>("UndoOfOperationId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("undo_of_operation_id");
+
+                    b.Property<string>("UndoState")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)")
+                        .HasDefaultValue("unavailable")
+                        .HasColumnName("undo_state");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at")
+                        .HasDefaultValueSql("now()");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("State", "UpdatedAt");
+
+                    b.HasIndex("UserId", "ClientOperationId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_outlook_writeback_operations_user_client_operation");
+
+                    b.HasIndex("UserId", "UndoOfOperationId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_outlook_writeback_operations_user_undo_of")
+                        .HasFilter("\"undo_of_operation_id\" IS NOT NULL");
+
+                    b.HasIndex("UserId", "EventId", "CreatedAt");
+
+                    b.ToTable("outlook_writeback_operations");
+                });
+
             modelBuilder.Entity("Pim.Module.Calendar.Entities.PendingConfirmationEntity", b =>
                 {
                     b.Property<Guid>("Id")
@@ -4096,6 +4380,11 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("character varying(80)")
                         .HasColumnName("related_object_type");
 
+                    b.Property<string>("RestoreDeliveryState")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("restore_delivery_state");
+
                     b.Property<string>("RiskLevel")
                         .IsRequired()
                         .HasMaxLength(80)
@@ -4134,6 +4423,10 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnName("user_id");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("ScheduledAt")
+                        .HasDatabaseName("IX_reminders_restored_pending_due")
+                        .HasFilter("restore_delivery_state = 'Pending' AND deleted_at IS NULL AND status IN ('Open', 'Snoozed')");
 
                     b.HasIndex("RelatedObjectType", "RelatedObjectId");
 
@@ -5535,8 +5828,7 @@ namespace Pim.Infrastructure.Data.Migrations
 
                     b.Property<string>("Message")
                         .IsRequired()
-                        .HasMaxLength(2000)
-                        .HasColumnType("character varying(2000)")
+                        .HasColumnType("text")
                         .HasColumnName("message");
 
                     b.Property<DateTimeOffset>("OccurredAtUtc")
@@ -5568,8 +5860,7 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnName("severity");
 
                     b.Property<string>("StackTrace")
-                        .HasMaxLength(12000)
-                        .HasColumnType("character varying(12000)")
+                        .HasColumnType("text")
                         .HasColumnName("stack_trace");
 
                     b.Property<Guid>("UserId")
@@ -9200,6 +9491,21 @@ namespace Pim.Infrastructure.Data.Migrations
 
             modelBuilder.Entity("Pim.Infrastructure.Data.Entities.AiModelRuntimeEntity", b =>
                 {
+                    b.HasOne("Pim.Infrastructure.Data.Entities.AiModelProfileEntity", null)
+                        .WithMany()
+                        .HasForeignKey("CalendarPlanningModelId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Pim.Infrastructure.Data.Entities.AiModelProfileEntity", null)
+                        .WithMany()
+                        .HasForeignKey("NoteOrganizationModelId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Pim.Infrastructure.Data.Entities.AiModelProfileEntity", null)
+                        .WithMany()
+                        .HasForeignKey("NoteTodoModelId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("Pim.Infrastructure.Data.Entities.AiModelProfileEntity", null)
                         .WithMany()
                         .HasForeignKey("TextModelId")

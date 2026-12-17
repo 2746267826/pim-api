@@ -51,10 +51,13 @@ public enum McpToolKind
 
     /// <summary>ICS export — ids falls back to calendarId; calendarId sent only when ids absent.</summary>
     ExportIcs,
+
+    /// <summary>Native-note package download — returns base64 metadata instead of parsing a ZIP as text.</summary>
+    NativeNotePackage,
 }
 
 /// <summary>
-/// HTTP mapping for one of the 151 MCP tools. This table is the in-process twin of the
+/// HTTP mapping for one of the 167 MCP tools. This table is the in-process twin of the
 /// Python tool bodies: it decides which arguments go to the query string, which go to the
 /// JSON body, which are path segments, and which extra behaviors apply.
 /// </summary>
@@ -101,7 +104,7 @@ public sealed record McpToolSpec
 }
 
 /// <summary>
-/// Static table of all 151 MCP tools (101 read + 50 write). Source of truth for the
+/// Static table of all 167 MCP tools (107 read + 60 write). Source of truth for the
 /// executor's HTTP mapping; the wire contract (name/description/inputSchema) lives in
 /// the embedded <c>mcp-tools.json</c> dumped from the Python reference.
 /// </summary>
@@ -132,7 +135,10 @@ public static class McpToolTable
             S("get_report", "GET", "/api/v1/calendar/reports/{reportId}", req: R("reportId")),
             S("get_calendars", "GET", "/api/v1/calendar/calendars"),
             S("get_events", "GET", "/api/v1/calendar/events", Q("start", "end", "calendarId", "page", "pageSize"), redact: true),
-            S("get_tasks", "GET", "/api/v1/calendar/tasks", Q("status", "statuses=status", "calendarId", "page", "pageSize")),
+            S("get_tasks", "GET", "/api/v1/calendar/tasks", Q(
+                "status", "statuses=status", "search", "calendarId", "taskBookId",
+                "priority", "plannedFrom", "plannedTo", "dueFrom", "dueTo",
+                "page", "pageSize")),
             S("get_task_segments", "GET", "/api/v1/calendar/tasks/{taskId}/segments", req: R("taskId")),
             S("get_recycle_bin", "GET", "/api/v1/calendar/recycle-bin", Q("type", "start=deletedFrom", "end=deletedTo", "page", "pageSize")),
             S("preview_recycle_bin_restore", "POST", "/api/v1/calendar/recycle-bin/{type}/{id}/restore-preview", body: true),
@@ -207,7 +213,17 @@ public static class McpToolTable
             S("get_quick_note", "GET", "/api/v1/quick-notes/{noteId}", req: R("noteId")),
             S("get_quick_note_attachment_meta", "GET", "/api/v1/quick-notes/attachments/{attachmentId}/download", req: R("attachmentId"), kind: McpToolKind.AttachmentMeta),
 
-            // ===================== Files reads (8) =====================
+            // ===================== NativeNotes reads (8) =====================
+            S("get_native_notes", "GET", "/api/v1/native-notes/mcp/notes", Q("status", "offset", "limit")),
+            S("get_native_note", "GET", "/api/v1/native-notes/mcp/notes/{noteId}", Q("includeResults", "versionLimit"), req: R("noteId")),
+            S("get_native_note_versions", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/versions", Q("limit"), req: R("noteId")),
+            S("get_native_note_results", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/results", req: R("noteId")),
+            S("get_native_note_processing", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/processing", Q("versionId"), req: R("noteId")),
+            S("get_native_note_operation", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/operations/{requestId}", req: R("noteId", "requestId")),
+            S("get_native_note_package", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/package", Q("versionId"), req: R("noteId"), kind: McpToolKind.NativeNotePackage),
+            S("get_native_note_suggestions", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/suggestions", Q("status"), req: R("noteId")),
+
+            // ===================== Files reads (7) =====================
             S("get_file_providers", "GET", "/api/v1/files/providers"),
             S("get_files", "GET", "/api/v1/files/items", Q("folderId=path", "page", "pageSize"), redact: true),
             S("get_file", "GET", "/api/v1/files/items/{fileId}", req: R("fileId")),
@@ -216,14 +232,13 @@ public static class McpToolTable
             S("get_file_suggestions", "GET", "/api/v1/files/suggestions", Q("page", "pageSize")),
             S("get_file_open_link", "GET", "/api/v1/files/items/{fileId}/open-link", req: R("fileId"), kind: McpToolKind.FileOpenLink),
 
-            // ===================== Core/Infra reads (14) =====================
+            // ===================== Core/Infra reads (13) =====================
             S("get_today_sections", "GET", "/api/v1/today/sections", Q("date", "timezone")),
             S("get_today_section", "GET", "/api/v1/today/sections/{sectionId}", Q("date")),
             S("search_pim", "GET", "/api/v1/search", Q("q", "type", "limit")),
             S("get_system_status", "GET", "/api/v1/status"),
             S("get_system_health", "GET", "/health", kind: McpToolKind.Health),
             S("get_status_summary", "GET", "/api/v1/status/summary"),
-            S("get_ai_status", "GET", "/api/v1/ai/status"),
             S("get_ai_requests", "GET", "/api/v1/ai/requests", Q("fromTime=from", "to", "module", "status", "page", "pageSize")),
             S("get_ai_usage_summary", "GET", "/api/v1/ai/usage/summary", Q("fromTime=from", "to"), req: R("fromTime")),
             S("get_audit_timeline", "GET", "/api/v1/operations/audit/{objectType}/{objectId}"),
@@ -233,9 +248,9 @@ public static class McpToolTable
             S("get_version", "GET", "/api/version", kind: McpToolKind.Version),
 
             // ===================== Calendar writes (30) =====================
-            W("create_event", "POST", "/api/v1/calendar/events", req: R("calendarId", "title", "dtStart", "dtEnd")),
-            W("update_event", "PUT", "/api/v1/calendar/events/{eventId}", query: Q("scope", "recurrenceId", "originalEventId"), req: R("eventId")),
-            W("delete_event", "DELETE", "/api/v1/calendar/events/{eventId}", query: Q("scope", "recurrenceId", "originalEventId"), req: R("eventId")),
+            W("create_event", "POST", "/api/v1/calendar/events", query: Q("clientOperationId"), req: R("calendarId", "title", "dtStart", "dtEnd")),
+            W("update_event", "PUT", "/api/v1/calendar/events/{eventId}", query: Q("scope", "recurrenceId", "originalEventId", "clientOperationId", "expectedEtag"), req: R("eventId")),
+            W("delete_event", "DELETE", "/api/v1/calendar/events/{eventId}", query: Q("scope", "recurrenceId", "originalEventId", "clientOperationId", "expectedEtag"), req: R("eventId")),
             W("restore_event", "POST", "/api/v1/calendar/events/{eventId}/restore", req: R("eventId")),
             W("batch_delete_events", "POST", "/api/v1/calendar/events/batch-delete", req: R("ids")),
 
@@ -278,7 +293,22 @@ public static class McpToolTable
             W("upload_quick_note_attachment", "POST", "/api/v1/quick-notes/attachments", req: R("fileContentBase64", "fileName"), multipart: true),
             W("delete_quick_note_attachment", "DELETE", "/api/v1/quick-notes/attachments/{attachmentId}", req: R("attachmentId")),
 
-            // ===================== Files writes (6) =====================
+            // ===================== NativeNotes writes (11) =====================
+            W("upload_native_note_package", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/package", req: R("noteId", "requestId", "packageBase64")),
+            W("promote_native_note_version", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/promote", req: R("noteId", "requestId", "versionId")),
+            W("cancel_native_note_upload", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/cancel-upload", req: R("noteId", "requestId", "versionId")),
+            W("restore_native_note", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/restore", req: R("noteId", "requestId")),
+            W("delete_native_note", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/recycle", req: R("noteId", "requestId")),
+            W("start_native_note_processing", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/processing/start", req: R("noteId", "requestId", "versionId")),
+            // expectedRevision is optional (note snapshot or organization task revision CAS),
+            // so it stays out of the Required list and is forwarded as a body argument.
+            W("retry_native_note_processing", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/processing/retry", req: R("noteId", "requestId", "stepKeys", "consent")),
+            W("adopt_native_note_result", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/results/{artifactId}/adopt", req: R("noteId", "artifactId", "requestId", "versionId", "expectedHeadRevision")),
+            W("extract_native_note_suggestions", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/suggestions/extractions", req: R("noteId", "requestId", "artifactId", "versionId", "expectedContentSha256", "consent")),
+            W("confirm_native_note_suggestion", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/suggestions/{suggestionId}/confirm", req: R("noteId", "suggestionId", "requestId", "expectedRevision")),
+            W("dismiss_native_note_suggestion", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/suggestions/{suggestionId}/dismiss", req: R("noteId", "suggestionId", "requestId", "expectedRevision")),
+
+            // ===================== Files writes (5) =====================
             W("upload_file", "POST", "/api/v1/files/items/upload", req: R("providerId", "path", "fileContentBase64", "fileName"), multipart: true),
             W("move_file", "POST", "/api/v1/files/items/{fileId}/move", req: R("fileId", "destinationPath")),
             W("rename_file", "POST", "/api/v1/files/items/{fileId}/rename", req: R("fileId", "name")),

@@ -105,7 +105,8 @@ public sealed record FileListQuery(
     string? Q = null,
     string? Sort = null,
     string? Order = null,
-    string? Type = null);
+    string? Type = null,
+    Guid? ExpectedFolderId = null);
 public sealed record FileSearchQuery(string? Q, string? Mode);
 /// <summary>
 /// 元数据搜索结果（REQ-8 / P7）。
@@ -165,4 +166,7 @@ public sealed record RenameFileRequest(string Name);
 public sealed record FileOpenLinkDto(string Url, string Mode);
 public sealed record FileIndexJobDto(Guid Id, Guid FileItemId, Guid? VersionId, string Status, string Stage, int AttemptCount, string? LastError);
 public sealed record FileSuggestionStatusRequest(string Status);
-public sealed record FileListResponse(PagedResult<FileItemDto> Result);
+public sealed record FileItemDtoPagedResult(
+    IReadOnlyList<FileItemDto> Items, int Page, int PageSize, int TotalCount, int TotalPages, Guid? FolderId)
+    : PagedResult<FileItemDto>(Items, Page, PageSize, TotalCount, TotalPages);
+public sealed record FileListResponse(FileItemDtoPagedResult Result);

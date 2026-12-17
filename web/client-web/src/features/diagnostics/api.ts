@@ -12,7 +12,7 @@ function query(params: Record<string, string | number | null | undefined>): stri
 
 export const diagnosticsApi = {
   overview: (
-    params: { deviceId?: string | null; platform?: string | null; limit?: number } = {},
+    params: { deviceId?: string | null; platform?: string | null; limit?: number; ownerUserId?: string } = {},
     signal?: AbortSignal,
   ) =>
     apiGet<DiagnosticOverview>(
@@ -20,8 +20,8 @@ export const diagnosticsApi = {
       { signal },
     ),
 
-  uploadBatch: (request: DiagnosticEventUploadRequest, signal?: AbortSignal) =>
-    apiPost<DiagnosticUploadResult>('/api/v1/diagnostics/events', request, { signal }),
+  uploadBatch: (request: DiagnosticEventUploadRequest, signal?: AbortSignal, assertActive?: () => void) =>
+    apiPost<DiagnosticUploadResult>('/api/v1/diagnostics/events', request, { signal, assertActive }),
 
   exportZip: (
     params: { deviceId?: string | null; platform?: string | null; days?: number },

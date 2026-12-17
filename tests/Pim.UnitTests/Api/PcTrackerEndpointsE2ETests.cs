@@ -458,24 +458,172 @@ public sealed class PcTrackerEndpointsE2ETests
 
     /// <summary>
     /// 创建带 Bearer 的客户端：/api/v1/pc 的读组自 2026-10 起要求鉴权（修复匿名可读），
-    /// 测试与真实客户端一致走 register 拿 token（内存库上 register 可用）。
+    /// 测试用隔离夹具落用户后走真实登录拿 token。
     /// </summary>
     private static async Task<HttpClient> CreateAuthedClientAsync(WebApplicationFactory<Program> factory)
     {
         var client = factory.CreateClient();
         var username = $"pc-e2e-{Guid.NewGuid():N}"[..24];
-        var resp = await client.PostAsJsonAsync("/api/v1/auth/register", new
-        {
-            username,
-            email = $"{username}@example.com",
-            password = "password123",
-            displayName = "pc-e2e"
-        });
-        resp.EnsureSuccessStatusCode();
-        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
-        var token = doc.RootElement.GetProperty("data").GetProperty("accessToken").GetString();
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        var session = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, username);
+        client.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue("Bearer", session.AccessToken);
         return client;
+    }
+
+    // ===== P03 电脑与浏览器活动验收接线首片（同版隔离读回）=====
+    // 本组用例锁定前端接线依赖的服务端语义（契约 blob
+    // 0bfb40659b2701da00391fb0931a715ae415b226 不变）：
+    // 1) 默认多设备累计：两台设备的窗口事件与浏览器站点数据在同一业务日汇总到同一结果；
+    // 2) 业务日窗口：日历日凌晨 00:00–03:59（上海）归前一业务日，summary 按业务日读回；
+    // 3) 浏览器断开读回：tracker/health/latest 与按设备健康查询返回 browserConnected /
+    //    browserHeartbeatAgeSeconds，供页面展示「最后心跳」。
+    // 单设备筛选（summary/aggr/browser 端点尚无 deviceId 参数）不在本组断言内：
+    // 该能力待最小契约变更获授权后另行验证，本组只钉住当前累计口径不被误读为单机结果。
+
+    [Fact]
+    public async Task P03_Summary_BusinessDayWindowIncludesNextCalendarEarlyMorning()
+    {
+        using var factory = CreateFactory();
+        var dayStart = PcTrackerService.GetBusinessDayStartForQuery(Day);
+        await SeedAsync(factory, db =>
+        {
+            // 业务日 2026-09-27 = 上海 [09-27 04:00, 09-28 04:00)。
+            db.Set<TrackerEventEntity>().Add(TrackerWindowEvent(dayStart.AddHours(1), 3600, "Early.exe"));
+            // 上海 09-28 02:00（日历日已翻页，业务日仍属 09-27）
+            db.Set<TrackerEventEntity>().Add(TrackerWindowEvent(dayStart.AddHours(22), 3600, "LateNight.exe"));
+        });
+        var client = await CreateAuthedClientAsync(factory);
+
+        var inWindow = await GetJsonAsync(client, "/api/v1/pc/summary?date=2026-09-27");
+        var apps = inWindow.GetProperty("data").GetProperty("timeline").EnumerateArray()
+            .Select(t => t.GetProperty("appName").GetString())
+            .ToList();
+        Assert.Contains("Early.exe", apps);
+        Assert.Contains("LateNight.exe", apps);
+
+        // 归到次一业务日查询时两条都不出现（窗口左闭右开，不重复计入）。
+        var nextDay = await GetJsonAsync(client, "/api/v1/pc/summary?date=2026-09-28");
+        var nextApps = nextDay.GetProperty("data").GetProperty("timeline").EnumerateArray()
+            .Select(t => t.GetProperty("appName").GetString())
+            .ToList();
+        Assert.DoesNotContain("Early.exe", nextApps);
+        Assert.DoesNotContain("LateNight.exe", nextApps);
+    }
+
+    [Fact]
+    public async Task P03_Summary_DefaultsToCumulativeAcrossDevices()
+    {
+        using var factory = CreateFactory();
+        var dayStart = PcTrackerService.GetBusinessDayStartForQuery(Day);
+        await SeedAsync(factory, db =>
+        {
+            db.Set<TrackerEventEntity>().Add(TrackerWindowEvent(dayStart.AddHours(2), 3600, "DeviceOneApp.exe"));
+            db.Set<TrackerEventEntity>().Add(TrackerWindowEventForDevice(dayStart.AddHours(5), 3600, "DeviceTwoApp.exe", "device-2"));
+        });
+        var client = await CreateAuthedClientAsync(factory);
+
+        // 无筛选参数即多设备累计：两台设备的应用同属 09-27 的时间线（钉住「默认累计」口径，
+        // 避免页面把该结果误标成单台设备读数）。
+        var summary = await GetJsonAsync(client, "/api/v1/pc/summary?date=2026-09-27");
+        var apps = summary.GetProperty("data").GetProperty("timeline").EnumerateArray()
+            .Select(t => t.GetProperty("appName").GetString())
+            .ToList();
+        Assert.Contains("DeviceOneApp.exe", apps);
+        Assert.Contains("DeviceTwoApp.exe", apps);
+    }
+
+    [Fact]
+    public async Task P03_BrowserUploadTwoDevices_SummaryTimelineDailyReadBackCumulative()
+    {
+        using var factory = CreateFactory();
+        var client = await CreateAuthedClientAsync(factory);
+        var startMs = new DateTimeOffset(2026, 9, 27, 2, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds();
+
+        // 两台设备分别经真实上传通道写入不同站点（真实路由 + 写入读回）。
+        var first = await PostJsonAsync(client, "/api/v1/pc/browser-tt/upload", new
+        {
+            deviceId = "device-a",
+            events = new object[]
+            {
+                new { kind = "focus", host = "a.example.com", startMs, endMs = startMs + 3_600_000L, date = "2026-09-27" },
+                new { kind = "tick", host = "a.example.com", startMs, durationMs = 1_800_000L, date = "2026-09-27" },
+            }
+        });
+        Assert.Equal(2, first.GetProperty("data").GetInt32());
+        var second = await PostJsonAsync(client, "/api/v1/pc/browser-tt/upload", new
+        {
+            deviceId = "device-b",
+            events = new object[]
+            {
+                new { kind = "focus", host = "b.example.com", startMs = startMs + 7_200_000L, endMs = startMs + 14_400_000L, date = "2026-09-27" },
+                new { kind = "tick", host = "b.example.com", startMs = startMs + 7_200_000L, durationMs = 3_600_000L, date = "2026-09-27" },
+            }
+        });
+        Assert.Equal(2, second.GetProperty("data").GetInt32());
+
+        var summary = await GetJsonAsync(client, "/api/v1/pc/browser-tt/summary?date=2026-09-27");
+        var data = summary.GetProperty("data");
+        Assert.Equal(3_600_000L + 7_200_000L, data.GetProperty("totalFocusMs").GetInt64());
+        Assert.Equal(2, data.GetProperty("siteCount").GetInt32());
+        var hosts = data.GetProperty("topHosts").EnumerateArray()
+            .Select(h => h.GetProperty("host").GetString())
+            .ToList();
+        Assert.Contains("a.example.com", hosts);
+        Assert.Contains("b.example.com", hosts);
+
+        var timeline = await GetJsonAsync(client, "/api/v1/pc/browser-tt/timeline?date=2026-09-27");
+        var timelineHosts = timeline.GetProperty("data").EnumerateArray()
+            .Select(t => t.GetProperty("host").GetString())
+            .ToList();
+        Assert.Contains("a.example.com", timelineHosts);
+        Assert.Contains("b.example.com", timelineHosts);
+
+        var daily = await GetJsonAsync(client, "/api/v1/pc/browser-tt/daily?from=2026-09-27&to=2026-09-27");
+        var dailyRows = daily.GetProperty("data").EnumerateArray().ToList();
+        Assert.Equal(2, dailyRows.Count);
+        Assert.Equal(10_800_000L, dailyRows.Sum(r => r.GetProperty("focusMs").GetInt64()));
+    }
+
+    [Fact]
+    public async Task P03_TrackerHealthLatestAndByDevice_ReadBackBrowserDisconnect()
+    {
+        using var factory = CreateFactory();
+        var reportedAt = new DateTimeOffset(2026, 9, 27, 10, 0, 0, TimeSpan.Zero);
+        await SeedAsync(factory, db =>
+        {
+            db.Set<TrackerHealthEntity>().Add(new TrackerHealthEntity
+            {
+                DeviceId = "device-a",
+                BrowserConnected = true,
+                BrowserHeartbeatAgeSeconds = 30,
+                ReportedAt = reportedAt.AddMinutes(-10),
+                CreatedAt = reportedAt.AddMinutes(-10),
+                UpdatedAt = reportedAt.AddMinutes(-10),
+            });
+            db.Set<TrackerHealthEntity>().Add(new TrackerHealthEntity
+            {
+                DeviceId = "device-b",
+                BrowserConnected = false,
+                BrowserHeartbeatAgeSeconds = 3600,
+                ReportedAt = reportedAt,
+                CreatedAt = reportedAt,
+                UpdatedAt = reportedAt,
+            });
+        });
+        var client = await CreateAuthedClientAsync(factory);
+
+        // latest 取最近上报的一台：断开状态与心跳年龄须原样读回，
+        // 页面据此算「最后心跳 = reportedAt − browserHeartbeatAgeSeconds」。
+        var latest = await GetJsonAsync(client, "/api/v1/pc/tracker/health/latest");
+        var latestData = latest.GetProperty("data");
+        Assert.Equal("device-b", latestData.GetProperty("deviceId").GetString());
+        Assert.False(latestData.GetProperty("browserConnected").GetBoolean());
+        Assert.Equal(3600, latestData.GetProperty("browserHeartbeatAgeSeconds").GetDouble());
+
+        var byDevice = await GetJsonAsync(client, "/api/v1/pc/tracker/health?deviceId=device-a");
+        var deviceData = byDevice.GetProperty("data");
+        Assert.Equal("device-a", deviceData.GetProperty("deviceId").GetString());
+        Assert.True(deviceData.GetProperty("browserConnected").GetBoolean());
     }
 
     /// <summary>每个 factory 绑定一个固定的内存库名（名字必须在所有 scope 间稳定，否则各 scope 各建一个库）。</summary>
@@ -486,9 +634,7 @@ public sealed class PcTrackerEndpointsE2ETests
         {
             b.UseSetting("DisableHangfire", "true").UseSetting("Database:Migrations:FailFast", "false");
             b.UseSetting("GitHub:Repo", "invalid/invalid-test-repo-xyz");
-            // WO-AUTH-REGISTER-20261014：公开注册默认关闭；本文件靠注册造号，
-            // 按决策记录 §2 在测试工厂里显式开启开关（不是删用例/跳用例换绿灯）。
-            b.UseSetting("Auth:AllowPublicRegistration", "true");
+            // Q01 / e377：公开注册已移除；本文件用隔离夹具落用户后走真实登录。
             b.ConfigureServices(services =>
             {
                 var descriptor = services.SingleOrDefault(d => d.ServiceType == typeof(DbContextOptions<PimDbContext>));
@@ -626,6 +772,18 @@ public sealed class PcTrackerEndpointsE2ETests
     {
         Id = Random.Shared.NextInt64(1, long.MaxValue),
         DeviceId = "device-1",
+        Timestamp = timestamp,
+        Duration = duration,
+        EventType = "window",
+        AppName = appName,
+        RawJson = "{}",
+        Date = timestamp.UtcDateTime.Date
+    };
+
+    private static TrackerEventEntity TrackerWindowEventForDevice(DateTimeOffset timestamp, double duration, string appName, string deviceId) => new()
+    {
+        Id = Random.Shared.NextInt64(1, long.MaxValue),
+        DeviceId = deviceId,
         Timestamp = timestamp,
         Duration = duration,
         EventType = "window",

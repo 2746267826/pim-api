@@ -218,6 +218,25 @@ public class FileAttachmentStoreTests
     }
 
     [Fact]
+    public async Task GetDirectLinkAsync_RejectsInsecureHttpUrl()
+    {
+        await using var db = CreateDb();
+        SeedProvider(db);
+        var graph = new FakeOneDriveGraphClient
+        {
+            DownloadUrl = "http://download.example.com/dl?tempauth=SECRET",
+        };
+        var store = CreateStore(db, graph);
+
+        var error = await Assert.ThrowsAsync<DomainException>(
+            () => store.GetDirectLinkAsync(UserId, new FileAttachmentRef("item-1", "onedrive", null)));
+
+        Assert.Equal(FileLinkSecurity.InsecureLinkCode, error.ErrorCode);
+        Assert.Contains("HTTPS", error.Message);
+        Assert.DoesNotContain("SECRET", error.Message);
+    }
+
+    [Fact]
     public async Task WithoutAnyBinding_UsesBuiltinLocalStorageWithoutOAuth()
     {
         await using var db = CreateDb();

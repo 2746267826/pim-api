@@ -96,10 +96,11 @@ public sealed class DiagnosticExportService
         string? deviceId,
         string? platform,
         int days,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Guid? ownerUserId = null)
     {
         var generatedAt = _timeProvider.GetUtcNow();
-        var events = await _events.GetExportEventsAsync(deviceId, platform, days, ct);
+        var events = await _events.GetExportEventsAsync(deviceId, platform, days, ct, ownerUserId);
         ct.ThrowIfCancellationRequested();
         var server = await BuildServerSummaryAsync(generatedAt, ct);
         var fileNames = new[]

@@ -16,6 +16,9 @@ import {
 } from '@/components/ui'
 import { downloadBlob } from '@/lib/download'
 import { formatTime } from '@/lib/datetime'
+import { useAuth } from '@/features/auth/auth-context'
+import { Link } from 'react-router'
+import { buildLocalDiagnosticZip, LOCAL_DIAGNOSTIC_FILES } from '../local-export'
 import { diagnosticsApi } from '../api'
 import { diagnosticQueue } from '../queue'
 import type { DiagnosticEvent, DiagnosticSeverity } from '../types'
@@ -62,8 +65,10 @@ function splitDeviceKey(key: string): { platform?: string; deviceId?: string } {
 }
 
 export function DiagnosticsPage() {
+  const { user } = useAuth()
   const queryClient = useQueryClient()
   const [selectedDeviceKey, setSelectedDeviceKey] = useState('')
+  const [ownerUserId, setOwnerUserId] = useState('')
   const [days, setDays] = useState(7)
   const [description, setDescription] = useState('')
   const [formMessage, setFormMessage] = useState<string | null>(null)
@@ -81,12 +86,13 @@ export function DiagnosticsPage() {
 
   const deviceFilter = splitDeviceKey(selectedDeviceKey)
   const overview = useQuery({
-    queryKey: ['diagnostics', 'overview', selectedDeviceKey],
+    queryKey: ['diagnostics', user?.id, ownerUserId, selectedDeviceKey],
     queryFn: ({ signal }) => diagnosticsApi.overview(
       {
         deviceId: deviceFilter.deviceId,
         platform: deviceFilter.platform,
         limit: 100,
+        ownerUserId: user?.role === 'admin' && ownerUserId ? ownerUserId : undefined,
       },
       signal,
     ),
@@ -136,10 +142,8 @@ export function DiagnosticsPage() {
     setExportNotice(null)
 
     try {
-      const blob = await diagnosticsApi.exportZip(
+      const blob = await buildLocalDiagnosticZip(
         {
-          deviceId: deviceFilter.deviceId,
-          platform: deviceFilter.platform,
           days,
         },
         controller.signal,
@@ -169,7 +173,7 @@ export function DiagnosticsPage() {
     <div className="space-y-5">
       <PageHeader
         title="诊断"
-        subtitle="查看本账号由 Android、Windows 与 Web 主动上报的错误，并一键导出已脱敏诊断包"
+        subtitle="查看诊断事件，导出此浏览器的诊断记录"
         actions={
           <Button
             variant="secondary"
@@ -186,6 +190,7 @@ export function DiagnosticsPage() {
         <Card className="p-4">
           <div className="flex flex-wrap items-center gap-2">
             <CardTitle>最近诊断事件</CardTitle>
+            <Link to="/diagnostics/client" className="text-xs text-primary">本机请求记录</Link>
             {overview.data && (
               <StatusBadge tone="neutral" dot={false} className="ml-auto">
                 近 24 小时 {overview.data.last24HoursCount} 条
@@ -193,8 +198,16 @@ export function DiagnosticsPage() {
             )}
           </div>
           <CardSubtitle className="mt-1">
-            事件按登录账号隔离；不同账号即使使用相同设备标识也不会互相可见。
+            最近 90 天收到的错误记录。
           </CardSubtitle>
+          {user?.role === 'admin' && (
+            <label className="mt-3 block text-xs text-text-3" htmlFor="diagnostic-owner">
+              查看账号 ID
+              <input id="diagnostic-owner" value={ownerUserId}
+                onChange={(event) => setOwnerUserId(event.target.value.trim())}
+                placeholder="留空查看当前账号" className="ml-2 h-8 rounded-ctl border border-border bg-bg px-2 text-xs text-text-1" />
+            </label>
+          )}
 
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <label className="text-xs text-text-3" htmlFor="diagnostic-device-filter">设备</label>
@@ -277,9 +290,11 @@ export function DiagnosticsPage() {
           <Card className="p-4">
             <CardTitle>导出诊断包</CardTitle>
             <CardSubtitle className="mt-1">
-              ZIP 只含当前账号可见事件和服务端白名单摘要：版本、运行环境、日志文件计数、任务计数与组件状态。
-              不导出日志正文、令牌、GraphEventId、ChangeKey、临时路径或 provider secret。
+              在此浏览器生成，包含页面版本、浏览器环境与路由、渲染错误和组件堆栈、失败请求状态与关联编号。凭据会自动遮盖。
             </CardSubtitle>
+            <ul className="mt-2 list-inside list-disc text-xs text-text-3">
+              {LOCAL_DIAGNOSTIC_FILES.map((file) => <li key={file}>{file}</li>)}
+            </ul>
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <label className="text-xs text-text-3" htmlFor="diagnostic-days">时间范围</label>
               <select
@@ -292,11 +307,7 @@ export function DiagnosticsPage() {
                   <option key={value} value={value}>{value} 天</option>
                 ))}
               </select>
-              <span className="text-xs text-text-4">
-                {deviceFilter.deviceId
-                  ? `${deviceFilter.deviceId} · ${selectedDevice?.platform ?? deviceFilter.platform ?? '设备'}`
-                  : '全部设备'}
-              </span>
+
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
               <Button
@@ -374,6 +385,13 @@ function EventRow({ event }: { event: DiagnosticEvent }) {
         </span>
       </div>
       <p className="mt-1.5 break-words text-[13px] text-text-2">{event.message}</p>
+      {(event.stackTrace || event.attributes) && (
+        <details className="mt-2 text-xs text-text-3">
+          <summary className="cursor-pointer">查看诊断</summary>
+          <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words">{event.stackTrace}</pre>
+          {event.attributes && <pre className="mt-2 overflow-auto whitespace-pre-wrap">{JSON.stringify(event.attributes, null, 2)}</pre>}
+        </details>
+      )}
       <p className="tnum mt-1 text-[11px] text-text-4">
         发生 {formatTime(event.occurredAtUtc)} · 接收 {formatTime(event.receivedAtUtc)} · 客户端 {event.appVersion || '未知'}
       </p>

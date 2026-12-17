@@ -1,5 +1,5 @@
 import type { PagedResult } from '@/api/types'
-import type { components, paths } from '@/api/generated'
+import type { components, paths } from '@/api/generated/calendar'
 import type { HabitCadence } from '@/lib/enums'
 
 /* ── 日历本 / 任务本 ─────────────────────────────────────── */
@@ -96,6 +96,16 @@ export interface EventResponse {
   displayTimeZoneId?: string | null
   displayLocalStart?: string | null
   displayLocalEnd?: string | null
+  /** R03：本次 Outlook 写回操作 ID（重放/撤销时使用） */
+  clientOperationId?: string | null
+  /** R03：是否需要额外确认（受控写回成功时为 false） */
+  requiresConfirmation?: boolean
+  /** R03：是否仍可撤销 */
+  undoAvailable?: boolean
+  /** R03：可直接展示给用户的回执 */
+  userMessage?: string | null
+  /** R03：是否命中幂等账本的重放结果 */
+  replayed?: boolean
 }
 
 /** Outlook 镜像事件（source 以 outlook 开头）走写回通道而非直接 PUT/DELETE */
@@ -306,6 +316,8 @@ export interface ReminderResponse {
   doNotDisturbEnd: string | null
   scheduledAt: string
   status: 'Open' | 'Snoozed' | 'Dismissed'
+  /** 恢复后原定时间已过：列表显式「已错过」，不补投，直到用户把时间改到未来。 */
+  isMissed: boolean
 }
 
 export interface ReminderDelivery {
@@ -377,6 +389,7 @@ export interface AiPlanPlaceholder {
 export interface GenerateAiPlanResponse {
   source: 'ai' | 'rule-engine' | 'none'
   placeholders: AiPlanPlaceholder[]
+  fallbackReason: string | null
 }
 
 /* ── Outlook 状态（工作台状态卡） ──────────────────────────── */
@@ -462,6 +475,12 @@ export interface OutlookWriteResult {
   latestEtag: string | null
   errorCode: string | null
   errorMessage: string | null
+  clientOperationId?: string | null
+  requiresConfirmation?: boolean
+  undoAvailable?: boolean
+  userMessage?: string | null
+  replayed?: boolean
+  noChangesApplied?: boolean
 }
 
 /* ── 查询参数 ─────────────────────────────────────────────── */
@@ -475,6 +494,7 @@ export interface TasksPagedParams {
   inbox?: boolean
   search?: string
   calendarId?: string
+  taskBookId?: string
   /** 生成契约：重复 status 查询参数，服务端按 OR 组合。 */
   status?: NonNullable<paths['/api/v1/calendar/tasks']['get']['parameters']['query']>['status']
   priority?: number

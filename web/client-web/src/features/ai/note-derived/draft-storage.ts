@@ -1,5 +1,5 @@
 import { apiUrl } from '@/lib/apiBase'
-import { getString, setString } from '@/lib/storage'
+import { getString, setString, storageKeys } from '@/lib/storage'
 import {
   createTextDraft,
   editTextDraft,
@@ -16,6 +16,10 @@ export interface NoteDerivedDraftScope {
   readonly artifactId: string
   readonly sourceVersionId: string
   readonly kind: NoteDerivedArtifactKind
+  /** Ordinary-user editing is scoped to the selected result version. */
+  readonly artifactVersionId?: string
+  /** `sourceVersionId` 所属笔记；仅用于导航，不参与草稿存储键。 */
+  readonly noteId?: string
 }
 
 export interface PendingMutationIntent {
@@ -69,6 +73,14 @@ const browserStorage: DraftStoragePort = { get: getString, set: setString }
 
 export const MAX_LOCAL_DRAFT_CHARACTERS = 1_000_000
 const STORAGE_PREFIX = 'pim.noteDerivedDraft.v1'
+
+export interface StoredAiDraftSummary {
+  readonly key: string
+  readonly binding: NoteDerivedDraftScope
+  readonly dirty: boolean
+  readonly pending: boolean
+  readonly updatedAt: string
+}
 
 function localRevisionOf(record: StoredNoteDerivedDraft): number {
   const revision = record.localRevision
@@ -141,18 +153,99 @@ export function isUsableDraftScope(scope: NoteDerivedDraftScope | null | undefin
 }
 
 export function sameDraftScope(left: NoteDerivedDraftScope, right: NoteDerivedDraftScope): boolean {
+  // noteId 是由 sourceVersionId 推导的导航元数据；旧记录没有该字段。
   return left.ownerId === right.ownerId &&
     left.serverBinding === right.serverBinding &&
     left.artifactId === right.artifactId &&
     left.sourceVersionId === right.sourceVersionId &&
-    left.kind === right.kind
+    left.kind === right.kind &&
+    left.artifactVersionId === right.artifactVersionId &&
+    (!left.noteId || !right.noteId || left.noteId === right.noteId)
 }
 
 export function noteDerivedDraftStorageKey(scope: NoteDerivedDraftScope): string | null {
   if (!isUsableDraftScope(scope)) return null
   const parts = [scope.ownerId, scope.serverBinding, scope.artifactId, scope.sourceVersionId, scope.kind]
-    .map((part) => encodeURIComponent(part))
-  return `${STORAGE_PREFIX}/${parts.join('/')}`
+  if (scope.artifactVersionId) parts.push(scope.artifactVersionId)
+  return `${STORAGE_PREFIX}/${parts.map((part) => encodeURIComponent(part)).join('/')}`
+}
+
+function legacyDraftScopeForResultVersion(scope: NoteDerivedDraftScope): NoteDerivedDraftScope | null {
+  if (!scope.artifactVersionId) return null
+  return {
+    ownerId: scope.ownerId,
+    serverBinding: scope.serverBinding,
+    artifactId: scope.artifactId,
+    sourceVersionId: scope.sourceVersionId,
+    kind: scope.kind,
+  }
+}
+
+function loadLegacyDraftForResultVersion(
+  scope: NoteDerivedDraftScope,
+  storage: DraftStoragePort,
+): DraftStorageResult<StoredNoteDerivedDraft | null> {
+  const legacy = legacyDraftScopeForResultVersion(scope)
+  if (!legacy) return { ok: true, value: null }
+  const legacyKey = noteDerivedDraftStorageKey(legacy)
+  if (!legacyKey) return { ok: true, value: null }
+  const raw = storage.get(legacyKey)
+  if (raw == null) return { ok: true, value: null }
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!isStoredDraft(parsed)) throw new Error('invalid draft shape')
+    const bindingMatches = parsed.binding.artifactVersionId
+      ? sameDraftScope(parsed.binding, scope)
+      : sameDraftScope(parsed.binding, legacy)
+    if (!bindingMatches) {
+      return { ok: false, error: { code: 'scope-mismatch', message: '本机草稿与当前账号、服务器或材料版本不一致，未载入。' } }
+    }
+    // A legacy draft has no result-version scope. Only adopt it for the exact version its
+    // base token points at; otherwise an old head draft would mask a newer result again.
+    if (parsed.draft.baseToken !== scope.artifactVersionId) return { ok: true, value: null }
+    return {
+      ok: true,
+      value: {
+        ...parsed,
+        binding: scope,
+        localRevision: localRevisionOf(parsed),
+        localWriteId: parsed.localWriteId ?? legacyWriteId(raw),
+      },
+    }
+  } catch {
+    return { ok: false, error: { code: 'corrupt', message: '本机草稿数据损坏，未载入；现有内容不会被静默替换。' } }
+  }
+}
+
+/**
+ * 只枚举指定 owner 的本机 AI 草稿元数据，供缓存清理页展示“需要先保存或明确处理”的对象。
+ * 不读取正文，也不暴露凭据；正文仍由 NoteDerivedPage 按作用域读取。
+ * ownerId 为空或记录无法解析时失败闭合：无法确认归属的草稿不进入当前账号的列表。
+ */
+export function listStoredAiDrafts(ownerId: string): StoredAiDraftSummary[] {
+  const normalizedOwnerId = ownerId.trim()
+  if (!normalizedOwnerId) return []
+  const summaries: StoredAiDraftSummary[] = []
+  for (const key of storageKeys(`${STORAGE_PREFIX}/`)) {
+    const raw = getString(key)
+    if (raw == null) continue
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (!isStoredDraft(parsed)) continue
+      if (parsed.binding.ownerId !== normalizedOwnerId) continue
+      if (!parsed.dirty && !parsed.pending) continue
+      summaries.push({
+        key,
+        binding: parsed.binding,
+        dirty: parsed.dirty,
+        pending: Boolean(parsed.pending),
+        updatedAt: parsed.updatedAt,
+      })
+    } catch {
+      // Ownership cannot be proven for a corrupted record; fail closed.
+    }
+  }
+  return summaries.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
 }
 
 export function createStoredDraft(
@@ -213,7 +306,9 @@ function isStoredDraft(value: unknown): value is StoredNoteDerivedDraft {
     typeof scope.serverBinding === 'string' &&
     typeof scope.artifactId === 'string' &&
     typeof scope.sourceVersionId === 'string' &&
-    (scope.kind === 'CompleteRecord' || scope.kind === 'IndependentAnalysis')
+    (scope.kind === 'CompleteRecord' || scope.kind === 'IndependentAnalysis') &&
+    (scope.artifactVersionId === undefined || typeof scope.artifactVersionId === 'string') &&
+    (scope.noteId === undefined || typeof scope.noteId === 'string')
 }
 
 export function loadStoredDraft(
@@ -225,18 +320,21 @@ export function loadStoredDraft(
   }
   const key = noteDerivedDraftStorageKey(scope)
   if (!key) return { ok: false, error: { code: 'unbound', message: '本机草稿作用域不完整。' } }
-  const raw = (options.storage ?? browserStorage).get(key)
-  if (raw == null) return { ok: true, value: null }
+  const storage = options.storage ?? browserStorage
+  const raw = storage.get(key)
+  if (raw == null) return loadLegacyDraftForResultVersion(scope, storage)
   try {
     const parsed: unknown = JSON.parse(raw)
     if (!isStoredDraft(parsed)) throw new Error('invalid draft shape')
     if (!sameDraftScope(parsed.binding, scope)) {
       return { ok: false, error: { code: 'scope-mismatch', message: '本机草稿与当前账号、服务器或材料版本不一致，未载入。' } }
     }
+    const binding = parsed.binding.noteId || !scope.noteId ? parsed.binding : { ...parsed.binding, noteId: scope.noteId }
     return {
       ok: true,
       value: {
         ...parsed,
+        binding,
         localRevision: localRevisionOf(parsed),
         localWriteId: parsed.localWriteId ?? legacyWriteId(raw),
       },

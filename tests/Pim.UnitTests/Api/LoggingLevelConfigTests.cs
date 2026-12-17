@@ -1,8 +1,4 @@
 using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Diagnostics.HealthChecks;
-using Microsoft.Extensions.Options;
-using Pim.Api.Health;
 using Pim.Api.Infrastructure;
 using Serilog.Events;
 using Xunit;
@@ -53,6 +49,42 @@ public class LoggingLevelConfigTests
         Assert.True(logger.IsEnabled(LogEventLevel.Warning));
         Assert.True(logger.IsEnabled(LogEventLevel.Error));
         Assert.True(logger.IsEnabled(LogEventLevel.Fatal));
+    }
+
+    [Fact]
+    public void LogDirectory_DefaultsToProductionPath_AndHonorsExplicitOverride()
+    {
+        Assert.Equal(LoggingConfig.DefaultLogDirectory, LoggingConfig.ResolveLogDirectory(null));
+        Assert.Equal(LoggingConfig.DefaultLogDirectory, LoggingConfig.ResolveLogDirectory("  "));
+        Assert.Equal("/tmp/pim-logs", LoggingConfig.ResolveLogDirectory(" /tmp/pim-logs "));
+        Assert.Equal(
+            Path.Combine("/tmp/pim-logs", "pim-api-.jsonl"),
+            LoggingConfig.ResolveLogFilePath("/tmp/pim-logs"));
+        Assert.Equal(LoggingConfig.DefaultLogFilePath, LoggingConfig.ResolveLogFilePath(null));
+    }
+
+    [Fact]
+    public void BootstrapLogPath_DefaultsToProductionPath_AndHonorsExplicitOverride()
+    {
+        Assert.Equal(
+            LoggingConfig.DefaultBootstrapLogFilePath,
+            LoggingConfig.ResolveBootstrapLogFilePath(null, useDefaultWhenUnset: true));
+        Assert.Null(LoggingConfig.ResolveBootstrapLogFilePath("  ", useDefaultWhenUnset: false));
+        Assert.Equal(
+            Path.GetFullPath("/tmp/pim-bootstrap/pim-api-bootstrap.jsonl"),
+            LoggingConfig.ResolveBootstrapLogFilePath(
+                " /tmp/pim-bootstrap/pim-api-bootstrap.jsonl ", useDefaultWhenUnset: false));
+    }
+
+    [Theory]
+    [InlineData("/data/pim/logs/pim-api-20261202.jsonl", "/data/pim/logs", true)]
+    [InlineData("/data/pim/logs", "/data/pim/logs", true)]
+    [InlineData("/data/pim/bootstrap/pim-api-bootstrap.jsonl", "/data/pim/logs", false)]
+    [InlineData("/data/pim/logs-backup/pim-api-20261202.jsonl", "/data/pim/logs", false)]
+    public void PrivateBootstrapLog_IsRejectedInsideOpsLogDirectory(
+        string filePath, string logDirectory, bool expected)
+    {
+        Assert.Equal(expected, LoggingConfig.IsPathWithinDirectory(filePath, logDirectory));
     }
 
     [Fact]
@@ -136,38 +168,4 @@ public class LoggingLevelConfigTests
             LoggingConfig.ResolveLevels(NewCfg(("Logging:LogLevel:Default", "Warning")), "Error").MinimumLevelSource);
     }
 
-    // ---- B2.3：Ai 未启用时不注册 litellm 健康检查（消除恒 Degraded 的周期噪声） ----
-
-    [Fact]
-    public void LiteLlmHealthCheck_IsNotRegistered_WhenAiDisabled()
-    {
-        var registrations = Registrations(("Ai:Enabled", "false"));
-        Assert.DoesNotContain(registrations, r => r.Name == "litellm");
-        // 核心与其它可选依赖照旧注册
-        Assert.Contains(registrations, r => r.Name == "database");
-        Assert.Contains(registrations, r => r.Name == "tika");
-    }
-
-    [Fact]
-    public void LiteLlmHealthCheck_IsRegistered_WhenAiEnabled_SoAnUnreachableDependencyIsStillReported()
-    {
-        var registrations = Registrations(("AI_ENABLED", "true"));
-        Assert.Contains(registrations, r => r.Name == "litellm");
-    }
-
-    private static IReadOnlyList<HealthCheckRegistration> Registrations(params (string Key, string? Value)[] pairs)
-    {
-        var services = new ServiceCollection();
-        services.AddLogging();
-        services.AddSingleton<IHttpClientFactory>(new HttpClientFactoryStub());
-        services.AddSingleton(NewCfg(pairs));
-        services.AddPimHealthChecks(NewCfg(pairs));
-        using var provider = services.BuildServiceProvider();
-        return provider.GetRequiredService<IOptions<HealthCheckServiceOptions>>().Value.Registrations.ToList();
-    }
-
-    private sealed class HttpClientFactoryStub : IHttpClientFactory
-    {
-        public HttpClient CreateClient(string name) => new();
-    }
 }

@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Button, Card, EmptyState, Input, Label, Select, Skeleton } from '@/components/ui'
 import { ApiError } from '@/api/client'
 import { STORAGE_KEYS, getJSON, setJSON } from '@/lib/storage'
+import { useCachedBlobUrl } from '@/lib/object-url-cache'
 import {
   aiApi,
   type AsrJobResult,
@@ -27,12 +28,20 @@ const terminalJobStatuses: AsrJobStatus[] = ['Succeeded', 'Incomplete', 'Failed'
 const GATEWAY_STATUSES = new Set([502, 503, 504, 524])
 const POLL_RETRY_DELAYS = [1500, 3000, 6000, 12000, 20000]
 
-function isJobTerminal(status: AsrJobStatus) {
-  return terminalJobStatuses.includes(status)
+function isWaitingForQuota(result: AsrJobResult) {
+  return result.status === 'Blocked' && (result.errorCode === 'usage_limit_reached' || result.errorCode === 'usage_limit_busy')
+    && result.finishedAt === null && !result.diagnostics.providerAttempted
+}
+
+function isJobTerminal(result: AsrJobResult) {
+  return terminalJobStatuses.includes(result.status) && !isWaitingForQuota(result)
 }
 
 function jobGuidance(result: AsrJobResult) {
   const d = result.diagnostics
+  if (isWaitingForQuota(result)) return result.errorMessage ?? (result.errorCode === 'usage_limit_busy'
+    ? '同一连接正在处理其他请求，本任务尚未发送，连接空闲且额度允许后自动继续'
+    : '因单项额度已达上限，本任务未发送；调整上限或进入新周期后自动继续')
   if (result.status === 'Queued') return '任务已持久化排队。关闭页面或停止轮询不会取消服务端任务。'
   if (result.status === 'Succeeded') return '后台转写已完成，结果已从持久记录读取。'
   if (result.status === 'Running') return '后台正在调用ASR服务商。浏览器连接已不再承担等待，离开页面不会切断模型调用。'
@@ -210,12 +219,13 @@ export function AsrCall({ userId, models, settings, changed, showDetail, renderS
     }
   }, [userId])
   useEffect(() => {
-    if (!submitted || (result && isJobTerminal(result.status))) return
+    if (!submitted || (result && isJobTerminal(result))) return
     let disposed = false
     let timer = 0
     const schedule = () => {
-      const delay = POLL_RETRY_DELAYS[Math.min(pollFailures.current,
-        POLL_RETRY_DELAYS.length - 1)]
+      const delay = result && isWaitingForQuota(result)
+        ? 15000
+        : POLL_RETRY_DELAYS[Math.min(pollFailures.current, POLL_RETRY_DELAYS.length - 1)]
       timer = window.setTimeout(() => { void poll() }, delay)
     }
     const poll = async () => {
@@ -227,7 +237,7 @@ export function AsrCall({ userId, models, settings, changed, showDetail, renderS
         if (disposed) return
         pollFailures.current = 0
         setResult(next)
-        if (isJobTerminal(next.status)) { changed(); return }
+        if (isJobTerminal(next)) { changed(); return }
       } catch (error) {
         if (disposed || (error instanceof DOMException && error.name === 'AbortError')) return
         pollFailures.current += 1
@@ -382,7 +392,7 @@ export function AsrCall({ userId, models, settings, changed, showDetail, renderS
   }
 
   async function cancelJob() {
-    if (!submitted || !result || isJobTerminal(result.status) || pending) return
+    if (!submitted || !result || isJobTerminal(result) || pending) return
     const epoch = ownerEpoch.current
     setPending(true)
     try {
@@ -483,7 +493,7 @@ export function AsrCall({ userId, models, settings, changed, showDetail, renderS
     </div>}
     <div className="flex flex-wrap gap-2"><Button variant="primary" loading={pending && result === null} disabled={locked || !ready || !canSend} onClick={() => void (sourceKind === 'file' ? send() : sendUrl())}>{sourceKind === 'file' ? '提交后台转写' : '确认发送URL并转写'}</Button>
       {pending && submitted && result === null && <Button variant="secondary" onClick={() => abort.current?.abort()}>停止等待提交</Button>}
-      {submitted && result && !isJobTerminal(result.status) && <Button variant="secondary" loading={pending} disabled={pending} onClick={() => void cancelJob()}>取消任务</Button>}
+      {submitted && result && !isJobTerminal(result) && <Button variant="secondary" loading={pending} disabled={pending} onClick={() => void cancelJob()}>取消任务</Button>}
       {submitted && !pending && <><Button variant="secondary" onClick={() => void lookupJob()}>核对ASR任务</Button>
         <Button variant="ghost" onClick={newCall}>新建一次ASR调用</Button></>}
       {resumeId && !submitted && <Button variant="secondary" loading={pending} disabled={pending} onClick={() => void resumeJob()}>恢复原ASR任务</Button>}
@@ -494,7 +504,7 @@ export function AsrCall({ userId, models, settings, changed, showDetail, renderS
     {message && <p role="alert" className="rounded-ctl bg-surface p-3 text-sm text-text-2">{message}</p>}
     {result && <div className="space-y-3 rounded-ctl border border-border p-4"><div className="flex flex-wrap items-center justify-between gap-2">{renderStatus(result.status)}<Button variant="ghost" size="sm" onClick={() => showDetail(result.logId)}>查看ASR完整记录</Button></div>
       <p role="status" className="rounded-ctl border border-border bg-surface p-3 text-xs leading-5 text-text-2">{jobGuidance(result)}</p>
-      {result.errorMessage && <p role="alert" className="text-sm text-text-2">{result.errorMessage}</p>}
+      {result.errorMessage && !isWaitingForQuota(result) && <p role="alert" className="text-sm text-text-2">{result.errorMessage}</p>}
       <div className="grid gap-1 text-xs text-text-3 sm:grid-cols-2">
         <span>中断来源：{result.diagnostics.abortSource}</span>
         <span>结果已知：{result.diagnostics.outcomeKnown ? '是' : '否'}</span>
@@ -537,26 +547,28 @@ export function AsrCall({ userId, models, settings, changed, showDetail, renderS
   </Card>
 }
 
-export function CallAudio({ logId, owner, viewer, running = false }: { logId: string; owner: string | null | undefined; viewer: string; running?: boolean }) {
+export function CallAudio({ logId, owner, viewer, running = false, label = '本次原音频' }: { logId: string; owner: string | null | undefined; viewer: string; running?: boolean; label?: string }) {
   const allowed = owner === viewer
   const source = useQuery({ queryKey: ['ai', viewer, 'audio', logId, running], queryFn: ({ signal }) => aiApi.audio(logId, signal), enabled: allowed, refetchInterval: running ? 3000 : false })
-  const [url, setUrl] = useState(''); const [error, setError] = useState(''); const [retry, setRetry] = useState(0)
-  useEffect(() => {
-    if (!allowed || !source.data?.stored) return
-    const cancel = new AbortController(); let link = ''
-    void aiApi.audioContent(logId, cancel.signal).then((blob) => { if (!cancel.signal.aborted) { link = URL.createObjectURL(blob); setUrl(link) } })
-      .catch((failure: unknown) => { if (!cancel.signal.aborted) setError(errorText(failure)) })
-    return () => { cancel.abort(); if (link) URL.revokeObjectURL(link) }
-  }, [allowed, logId, source.data?.stored, retry])
+  const cachedAudio = useCachedBlobUrl(
+    'player',
+    `asr-audio:${viewer}:${logId}`,
+    (signal) => aiApi.audioContent(logId, signal),
+    allowed && Boolean(source.data?.stored),
+  )
+  const decodeKey = `${logId}:${cachedAudio.url ?? ''}`
+  const [decodeFailure, setDecodeFailure] = useState<{ key: string; message: string } | null>(null)
+  const audioError = (decodeFailure?.key === decodeKey ? decodeFailure.message : '')
+    || (cachedAudio.error ? errorText(cachedAudio.error) : '')
   if (!allowed) return <p className="text-xs text-text-3">原音频仅调用发起账号可查看。</p>
   if (source.isLoading) return <Skeleton className="h-20" />
   if (source.isError) return <EmptyState title="音频清单读取失败" action={<Button onClick={() => void source.refetch()}>重试</Button>} />
   const audio = source.data
   if (!audio) return <p className="text-xs text-text-3">没有音频材料记录。</p>
-  return <div className="space-y-2 rounded-ctl border border-border p-3"><h3 className="text-sm font-medium text-text-1">本次原音频</h3><p className="break-all text-xs text-text-2">{audio.name} · {audio.sizeBytes} bytes</p>
-    {!audio.stored ? <p className="text-xs text-text-3">音频尚未保存，尚无完整输入的发送记录。</p> : error ? <div className="text-xs text-text-3"><p>原音频无法读取或播放，可能已移除、改动或来源不可用。{error}</p>
-      <Button size="sm" variant="ghost" onClick={() => { setUrl(''); setError(''); setRetry((value) => value + 1) }}>重试原音频</Button></div>
-      : url ? <audio src={url} controls preload="metadata" aria-label="本次原音频" className="w-full" onError={() => setError('音频解码失败')} /> : <Skeleton className="h-12" />}
-    <details className="text-xs text-text-3"><summary className="cursor-pointer">音频指纹</summary><p className="break-all font-mono">SHA256 {audio.sha256}</p></details>
+  return <div className="space-y-2 rounded-ctl border border-border p-3"><h3 className="text-sm font-medium text-text-1">{label}</h3><p className="break-all text-xs text-text-2">{audio.name} · {audio.contentType} · {audio.sizeBytes} bytes</p>
+    {!audio.stored ? <p className="text-xs text-text-3">清单中没有可读取的音频副本。</p> : audioError ? <div className="text-xs text-text-3"><p>原音频无法读取或播放，可能已移除、改动或来源不可用。{audioError}</p>
+      <Button size="sm" variant="ghost" onClick={cachedAudio.reload}>重试原音频</Button></div>
+      : cachedAudio.url ? <audio src={cachedAudio.url} controls preload="metadata" aria-label={label} className="w-full" onError={() => setDecodeFailure({ key: decodeKey, message: '音频解码失败' })} /> : <Skeleton className="h-12" />}
+    <details className="text-xs text-text-3"><summary className="cursor-pointer">音频指纹</summary><p className="break-all">材料标识 {audio.id}</p><p className="break-all font-mono">SHA256 {audio.sha256}</p></details>
   </div>
 }

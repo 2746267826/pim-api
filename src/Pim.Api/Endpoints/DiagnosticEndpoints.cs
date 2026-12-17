@@ -13,6 +13,11 @@ public static class DiagnosticEndpoints
     {
         var group = endpoints.MapGroup("/api/v1/diagnostics")
             .RequireAuthorization();
+        group.AddEndpointFilter(async (context, next) =>
+        {
+            context.HttpContext.Response.Headers.CacheControl = "no-store";
+            return await next(context);
+        });
 
         group.MapPost("/events", async (
             HttpContext httpContext,
@@ -45,10 +50,11 @@ public static class DiagnosticEndpoints
             [FromQuery] string? deviceId,
             [FromQuery] string? platform,
             [FromQuery] int? limit,
+            [FromQuery] Guid? ownerUserId,
             [FromServices] DiagnosticEventService service,
             CancellationToken ct) =>
             Results.Ok(ApiResponse<DiagnosticOverviewDto>.Ok(
-                await service.GetOverviewAsync(deviceId, platform, limit, ct))))
+                await service.GetOverviewAsync(deviceId, platform, limit, ct, ownerUserId))))
         .Produces<ApiResponse<DiagnosticOverviewDto>>(200)
         .Produces(401)
         .Produces<ApiResponse<string>>(400)
@@ -58,10 +64,11 @@ public static class DiagnosticEndpoints
             [FromQuery] string? deviceId,
             [FromQuery] string? platform,
             [FromQuery] int? days,
+            [FromQuery] Guid? ownerUserId,
             [FromServices] DiagnosticExportService service,
             CancellationToken ct) =>
         {
-            var bundle = await service.BuildAsync(deviceId, platform, days ?? 7, ct);
+            var bundle = await service.BuildAsync(deviceId, platform, days ?? 7, ct, ownerUserId);
             return Results.File(bundle.Content, "application/zip", bundle.FileName);
         })
         .Produces<byte[]>(200, "application/zip")
