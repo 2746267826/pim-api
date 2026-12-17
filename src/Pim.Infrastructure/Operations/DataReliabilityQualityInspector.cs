@@ -1409,7 +1409,7 @@ public sealed class DataReliabilityQualityInspector : IDataQualityInspector, IDa
             await using var mCmd = conn.CreateCommand();
             mCmd.CommandTimeout = 10;
             mCmd.CommandText = """
-                SELECT start_time_utc, local_date
+                SELECT start_utc, local_date
                 FROM mobile_timeline_blocks
                 WHERE local_date IS NOT NULL
                 ORDER BY id DESC
