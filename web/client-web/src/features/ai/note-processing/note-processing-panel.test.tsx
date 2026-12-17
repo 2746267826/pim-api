@@ -206,7 +206,7 @@ it('rejects a start response for another note or version and retries with the or
   page(true)
 
   await screen.findByRole('button', { name: '使用账号默认模型发起' })
-  await userEvent.click(screen.getByRole('checkbox', { name: /我已核对以上处理目标/ }))
+  await userEvent.click(await screen.findByRole('checkbox', { name: /我已核对以上处理目标/ }))
   await userEvent.click(screen.getByRole('button', { name: '使用账号默认模型发起' }))
   expect(await screen.findByText('发起未完成')).toBeTruthy()
   expect(screen.getByText('处理状态与所选笔记版本不一致，请刷新核对')).toBeTruthy()
@@ -246,7 +246,7 @@ it('N02_StartRetry_SuccessResponseUpdatesCacheAndProcessingState', async () => {
   page(true)
 
   await screen.findByRole('button', { name: '使用账号默认模型发起' })
-  await userEvent.click(screen.getByRole('checkbox', { name: /我已核对以上处理目标/ }))
+  await userEvent.click(await screen.findByRole('checkbox', { name: /我已核对以上处理目标/ }))
   await userEvent.click(screen.getByRole('button', { name: '使用账号默认模型发起' }))
   expect(await screen.findByText('发起未完成')).toBeTruthy()
   expect(screen.getByText('synthetic transient start failure')).toBeTruthy()
