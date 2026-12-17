@@ -49,6 +49,11 @@ describe('application route access', () => {
   })
 
   it('keeps the ordinary-user recycle bin outside the admin-only guard', () => {
+    const mainEntry = findRoutes(router.routes, 'recycle-bin')
+    expect(mainEntry).toHaveLength(1)
+    expect(mainEntry[0]?.ancestors.some((route) =>
+      isValidElement(route.element) && route.element.type === RequireAdmin)).toBe(false)
+
     const found = findRoutes(router.routes, 'settings/recycle-bin')
     expect(found).toHaveLength(1)
     expect(found[0]?.ancestors.some((route) =>
@@ -113,7 +118,7 @@ it('registers the complete route table from the mainline baseline', () => {
     'today', 'search', 'calendar', 'calendar-styles',
     'workbench', 'tasks', 'confirmations', 'pc-tracker',
     'pc-tracker/browser', 'mobile-records', 'location-history', 'quick-notes',
-    'native-notes', 'native-notes/processing', 'files', 'reminders',
+    'native-notes', 'native-notes/processing', 'files', 'recycle-bin', 'reminders',
     'reports', 'habits', 'data-center', 'audit/:objectType/:objectId',
     'status', 'diagnostics', 'diagnostics/client', 'settings', 'settings/server',
     'settings/storage', 'settings/microsoft', 'settings/google', 'settings/data-reliability',
