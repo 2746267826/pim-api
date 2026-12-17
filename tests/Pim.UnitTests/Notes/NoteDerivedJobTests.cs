@@ -439,7 +439,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task UnknownBatchCancelsClaimedParallelBatchBeforeProviderCall()
+    public async Task UnknownSiblingStateBlocksProviderSendAfterReceiptCreation()
     {
         var material = NoteDerivedFixture.CreateMaterial(audioSamples: 16_000 * 181);
         var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
@@ -455,9 +455,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFirstProvider = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously);
-        var secondBatchClaimed = new TaskCompletionSource<bool>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-        var secondBatchCancellationRequested = new TaskCompletionSource<bool>(
+        var secondReceiptCreated = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseSecondBatch = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -470,49 +468,140 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         _incompleteFirstAudioBatchOnce = true;
 
         using var scope = _factory.Services.CreateScope();
-        var job = CreateJob(scope.ServiceProvider, allowlist, afterSendClaimProbe: async (key, ct) =>
-        {
-            if (key != "audio-batch:0002") return;
-            using var registration = ct.Register(() =>
-                secondBatchCancellationRequested.TrySetResult(true));
-            secondBatchClaimed.TrySetResult(true);
-            await releaseSecondBatch.Task;
-        });
+        var job = CreateJob(scope.ServiceProvider, allowlist,
+            preProviderSendProbe: async (key, _) =>
+            {
+                if (key != "audio-batch:0002") return;
+                secondReceiptCreated.TrySetResult(true);
+                await releaseSecondBatch.Task;
+            });
         var run = job.RunAsync(_owner, task.TaskId, default);
 
-        await Task.WhenAll(firstProviderStarted.Task, secondBatchClaimed.Task)
-            .WaitAsync(TimeSpan.FromSeconds(10));
-        releaseFirstProvider.TrySetResult(true);
-        await secondBatchCancellationRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        try
+        {
+            await Task.WhenAll(firstProviderStarted.Task, secondReceiptCreated.Task)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            using (var dbScope = _factory.Services.CreateScope())
+            {
+                var db = dbScope.ServiceProvider.GetRequiredService<PimDbContext>();
+                Assert.Equal(2, await db.AiRequestLogs.CountAsync(x => x.UserId == _owner &&
+                    x.Purpose == NoteDerivedPrompts.AudioBatchPurpose));
+            }
+
+            var taskStore = _factory.Services.GetRequiredService<NoteDerivedStore>();
+            await taskStore.UpdateTaskAsync(_owner, task.TaskId, current =>
+            {
+                var firstBatch = current.Steps.Single(x => x.Key == "audio-batch:0001");
+                firstBatch.Current.Status = "Unknown";
+                firstBatch.Current.ErrorCode = "ai_outcome_unknown";
+                firstBatch.Current.ErrorMessage = "并发批次的执行结果尚未确认";
+            }, CancellationToken.None);
+            releaseSecondBatch.TrySetResult(true);
+            await WaitForTaskStepStatusAsync(task.TaskId, "audio-batch:0002", "Cancelled");
+            releaseFirstProvider.TrySetResult(true);
+            await run.WaitAsync(TimeSpan.FromSeconds(30));
+        }
+        finally
+        {
+            releaseFirstProvider.TrySetResult(true);
+            releaseSecondBatch.TrySetResult(true);
+        }
 
         var store = _factory.Services.GetRequiredService<NoteDerivedStore>();
-        var deadline = DateTime.UtcNow.AddSeconds(10);
-        NoteDerivedTaskState state;
-        do
-        {
-            state = await store.ReadTaskAsync(_owner, task.TaskId, default);
-            if (state.Steps.Single(x => x.Key == "audio-batch:0001").Current.Status == "Unknown")
-                break;
-            if (DateTime.UtcNow >= deadline)
-                throw new TimeoutException("The first batch did not reach an unknown outcome");
-            await Task.Delay(20);
-        } while (true);
-
-        Assert.Equal("Running", state.Steps.Single(x => x.Key == "audio-batch:0002").Current.Status);
-        releaseSecondBatch.TrySetResult(true);
-        await run.WaitAsync(TimeSpan.FromSeconds(10));
-
-        state = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        var state = await store.ReadTaskAsync(_owner, task.TaskId, default);
         Assert.Equal("Unknown", state.Steps.Single(x => x.Key == "audio-batch:0001").Current.Status);
-        Assert.Equal("Cancelled", state.Steps.Single(x => x.Key == "audio-batch:0002").Current.Status);
-        Assert.Equal("upstream_not_succeeded",
-            state.Steps.Single(x => x.Key == "audio-batch:0002").Current.ErrorCode);
+        var cancelledStep = state.Steps.Single(x => x.Key == "audio-batch:0002");
+        Assert.Equal("Cancelled", cancelledStep.Current.Status);
+
+        using var verifyScope = _factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<PimDbContext>();
+        var receipts = await verifyDb.AiRequestLogs.AsNoTracking()
+            .Where(x => x.UserId == _owner && x.Purpose == NoteDerivedPrompts.AudioBatchPurpose)
+            .ToListAsync();
+        var cancelledReceipt = receipts.Single(x => x.ClientRequestId == cancelledStep.Current.RequestId);
+        Assert.Equal("cancelled", cancelledReceipt.Status);
+        var metadata = JsonDocument.Parse(cancelledReceipt.MetadataJson!);
+        Assert.False(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
+        Assert.False(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());
         Assert.Equal(1, _audioBatchAttempts.GetValueOrDefault(1));
         Assert.False(_audioBatchAttempts.ContainsKey(2));
-        using var dbScope = _factory.Services.CreateScope();
-        var db = dbScope.ServiceProvider.GetRequiredService<PimDbContext>();
-        Assert.Equal(1, await db.AiRequestLogs.CountAsync(x => x.UserId == _owner &&
-            x.Purpose == NoteDerivedPrompts.AudioBatchPurpose));
+        Assert.Equal(1, _calls);
+    }
+
+    [Fact]
+    public async Task OwnerStateUpdateCannotSlipBetweenSendIntentAndHttpDispatch()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(audioSamples: 16_000 * 181);
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var allowlist = new NoteDerivedAudioContextOptions
+        {
+            ModelNames = ["derived-model"],
+            MaxBatchBytes = 2 * 1024 * 1024,
+            MaxParallelCalls = 2
+        };
+        var task = await StartWithAudioContextAsync(material, allowlist);
+        var firstProviderStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstProvider = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondSendIntentPersisted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondDispatch = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        _audioBatchHook = async batch =>
+        {
+            if (batch == 1)
+            {
+                firstProviderStarted.TrySetResult(true);
+                await releaseFirstProvider.Task;
+            }
+        };
+        _incompleteFirstAudioBatchOnce = true;
+
+        using var scope = _factory.Services.CreateScope();
+        var job = CreateJob(scope.ServiceProvider, allowlist,
+            beforeProviderDispatchProbe: async (key, _) =>
+            {
+                if (key != "audio-batch:0002") return;
+                secondSendIntentPersisted.TrySetResult(true);
+                await releaseSecondDispatch.Task;
+            });
+        var run = job.RunAsync(_owner, task.TaskId, default);
+
+        try
+        {
+            await Task.WhenAll(firstProviderStarted.Task, secondSendIntentPersisted.Task)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            var taskStore = _factory.Services.GetRequiredService<NoteDerivedStore>();
+            var blockedUpdate = taskStore.UpdateTaskAsync(_owner, task.TaskId, current =>
+            {
+                var firstBatch = current.Steps.Single(x => x.Key == "audio-batch:0001");
+                firstBatch.Current.Status = "Unknown";
+                firstBatch.Current.ErrorCode = "ai_outcome_unknown";
+                firstBatch.Current.ErrorMessage = "并发批次的执行结果尚未确认";
+            }, CancellationToken.None);
+            Assert.False(blockedUpdate.IsCompleted);
+
+            releaseSecondDispatch.TrySetResult(true);
+            await blockedUpdate.WaitAsync(TimeSpan.FromSeconds(10));
+            await WaitForTaskStepStatusAsync(task.TaskId, "audio-batch:0002", "Succeeded");
+            releaseFirstProvider.TrySetResult(true);
+            await run.WaitAsync(TimeSpan.FromSeconds(30));
+        }
+        finally
+        {
+            releaseFirstProvider.TrySetResult(true);
+            releaseSecondDispatch.TrySetResult(true);
+        }
+
+        var store = _factory.Services.GetRequiredService<NoteDerivedStore>();
+        var state = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        Assert.Equal("Unknown", state.Steps.Single(x => x.Key == "audio-batch:0001").Current.Status);
+        Assert.Equal("Succeeded", state.Steps.Single(x => x.Key == "audio-batch:0002").Current.Status);
+        Assert.Equal(1, _audioBatchAttempts.GetValueOrDefault(1));
+        Assert.Equal(1, _audioBatchAttempts.GetValueOrDefault(2));
+        Assert.Equal(2, _calls);
     }
 
     [Fact]
@@ -1215,7 +1304,9 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         NoteMaterialUploadStore? materials = null,
         Func<CancellationToken, Task>? publishProbe = null,
         Func<string, CancellationToken, Task>? beforeSendProbe = null,
-        Func<string, CancellationToken, Task>? afterSendClaimProbe = null) => new(
+        Func<string, CancellationToken, Task>? afterSendClaimProbe = null,
+        Func<string, CancellationToken, Task>? preProviderSendProbe = null,
+        Func<string, CancellationToken, Task>? beforeProviderDispatchProbe = null) => new(
         services.GetRequiredService<NoteDerivedStore>(),
         materials ?? services.GetRequiredService<NoteMaterialUploadStore>(),
         services.GetRequiredService<NoteAsrTaskStore>(),
@@ -1227,7 +1318,24 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         services.GetRequiredService<IServiceScopeFactory>(),
         publishProbe,
         beforeSendProbe,
-        afterSendClaimProbe);
+        afterSendClaimProbe,
+        preProviderSendProbe,
+        beforeProviderDispatchProbe);
+
+    private async Task<NoteDerivedTaskState> WaitForTaskStepStatusAsync(Guid taskId, string stepKey,
+        string status)
+    {
+        var store = _factory.Services.GetRequiredService<NoteDerivedStore>();
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (true)
+        {
+            var state = await store.ReadTaskAsync(_owner, taskId, default);
+            if (state.Steps.Single(x => x.Key == stepKey).Current.Status == status) return state;
+            if (DateTime.UtcNow >= deadline)
+                throw new TimeoutException($"Step {stepKey} did not reach {status}");
+            await Task.Delay(20);
+        }
+    }
 
     private async Task<NoteDerivedTaskDto> StartWithAudioContextAsync(
         NoteDerivedFixture.Material material, NoteDerivedAudioContextOptions audioContext)

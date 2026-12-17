@@ -1,6 +1,7 @@
 using System.Data.Common;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Nodes;
 using Hangfire;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -62,7 +63,9 @@ public sealed class NoteDerivedJob(
     IServiceScopeFactory? scopeFactory = null,
     Func<CancellationToken, Task>? publishBoundaryProbe = null,
     Func<string, CancellationToken, Task>? beforeSendProbe = null,
-    Func<string, CancellationToken, Task>? afterSendClaimProbe = null)
+    Func<string, CancellationToken, Task>? afterSendClaimProbe = null,
+    Func<string, CancellationToken, Task>? preProviderSendProbe = null,
+    Func<string, CancellationToken, Task>? beforeProviderDispatchProbe = null)
 {
     private static readonly TimeSpan UnknownWithoutReceiptAfter = TimeSpan.FromMinutes(15);
 
@@ -191,7 +194,9 @@ public sealed class NoteDerivedJob(
             scopeFactory: null,
             publishBoundaryProbe: publishBoundaryProbe,
             beforeSendProbe: beforeSendProbe,
-            afterSendClaimProbe: afterSendClaimProbe);
+            afterSendClaimProbe: afterSendClaimProbe,
+            preProviderSendProbe: preProviderSendProbe,
+            beforeProviderDispatchProbe: beforeProviderDispatchProbe);
         return await job.RunStepLockedAsync(owner, taskId, stepKey, ct);
     }
 
@@ -309,9 +314,12 @@ public sealed class NoteDerivedJob(
                 await afterSendClaimProbe(step.Key, ct);
             ct.ThrowIfCancellationRequested();
             var result = await SendAsync(owner, state, step, prepared, requestId, ct);
-            var receiptAfterSend = await FindReceiptAsync(owner, requestId, ct);
+            var checkpointToken = result.Status is AiRequestStatus.Cancelled or
+                AiRequestStatus.Incomplete or AiRequestStatus.TimedOut
+                ? CancellationToken.None : ct;
+            var receiptAfterSend = await FindReceiptAsync(owner, requestId, checkpointToken);
             return await ApplyResultAsync(owner, taskId, step.Key, requestId, result,
-                receiptAfterSend, ct);
+                receiptAfterSend, checkpointToken);
         }
         catch (OperationCanceledException) { throw; }
         catch (DomainException error)
@@ -925,6 +933,54 @@ public sealed class NoteDerivedJob(
     private async Task<AiTextCallResultDto> SendAsync(Guid owner, NoteDerivedTaskState state,
         NoteDerivedStepState step, PreparedCall prepared, Guid requestId, CancellationToken ct)
     {
+        async Task<HttpResponseMessage> CanSendAndDispatchAsync(CancellationToken transportToken,
+            Func<Task<HttpResponseMessage>> dispatch)
+        {
+            if (preProviderSendProbe is not null)
+                await preProviderSendProbe(step.Key, transportToken);
+            ct.ThrowIfCancellationRequested();
+            transportToken.ThrowIfCancellationRequested();
+
+            Task<HttpResponseMessage>? dispatchTask = null;
+            var dispatched = await tasks.WithOwnerLeaseAsync(owner, async () =>
+            {
+                var current = await tasks.ReadTaskAsync(owner, state.Request.TaskId,
+                    CancellationToken.None);
+                var currentStep = current.Steps.SingleOrDefault(x => x.Key == step.Key);
+                if (ct.IsCancellationRequested || transportToken.IsCancellationRequested ||
+                    current.StopRequested || current.Blocked ||
+                    current.Steps.Any(x => x.Current.Status is "Unknown" or "Blocked") ||
+                    currentStep is null || currentStep.Current.RequestId != requestId ||
+                    currentStep.Current.Status != "Running")
+                    throw new AiProviderSendRejectedException();
+
+                var receipt = await db.AiRequestLogs.SingleOrDefaultAsync(x =>
+                    x.UserId == owner && x.ClientRequestId == requestId, CancellationToken.None);
+                if (receipt?.Status != "running")
+                    throw new AiProviderSendRejectedException();
+
+                var metadata = JsonNode.Parse(receipt.MetadataJson ?? "{}")?.AsObject() ??
+                    new JsonObject();
+                metadata["providerAttempted"] = true;
+                receipt.MetadataJson = metadata.ToJsonString();
+                receipt.InitiatedAt = DateTimeOffset.UtcNow;
+                await db.SaveChangesAsync(CancellationToken.None);
+                if (beforeProviderDispatchProbe is not null)
+                    await beforeProviderDispatchProbe(step.Key, CancellationToken.None);
+                if (ct.IsCancellationRequested || transportToken.IsCancellationRequested)
+                    throw new AiProviderSendRejectedException();
+
+                // Start the HTTP pipeline while the owner lease still orders task-state changes.
+                // Await only the response after the lease is released to preserve batch parallelism.
+                dispatchTask = dispatch();
+                return true;
+            }, CancellationToken.None);
+
+            if (!dispatched || dispatchTask is null)
+                throw new InvalidOperationException("Provider dispatch was not started");
+            return await dispatchTask;
+        }
+
         var consent = state.Request.Consent;
         if (step.Kind == NoteDerivedStepKind.ImageEvidence)
         {
@@ -932,7 +988,8 @@ public sealed class NoteDerivedJob(
                 prepared.Images, new(consent.ModelId, consent.ModelRevision, consent.Endpoint, consent.Confirmed),
                 ModelId: consent.ModelId);
             return await calls.CallVisionForOwnerAsync(owner, request, NoteDerivedPrompts.SourceObjectType,
-                state.Request.TaskId.ToString("D"), NoteDerivedPrompts.VisionPurpose, ct);
+                state.Request.TaskId.ToString("D"), NoteDerivedPrompts.VisionPurpose, ct,
+                CanSendAndDispatchAsync);
         }
         var text = new AiTextCallRequest(requestId, owner, prepared.Prompt!, ModelId: consent.ModelId);
         var purpose = step.Kind switch
@@ -945,9 +1002,11 @@ public sealed class NoteDerivedJob(
             consent.Endpoint, consent.Confirmed);
         return prepared.Audio.Count > 0
             ? await calls.CallWithAudioForOwnerAsync(owner, text, prepared.Audio, destination,
-                NoteDerivedPrompts.SourceObjectType, state.Request.TaskId.ToString("D"), purpose, ct)
+                NoteDerivedPrompts.SourceObjectType, state.Request.TaskId.ToString("D"), purpose, ct,
+                CanSendAndDispatchAsync)
             : await calls.CallForOwnerAsync(owner, text, destination,
-                NoteDerivedPrompts.SourceObjectType, state.Request.TaskId.ToString("D"), purpose, ct);
+                NoteDerivedPrompts.SourceObjectType, state.Request.TaskId.ToString("D"), purpose, ct,
+                CanSendAndDispatchAsync);
     }
 
     private async Task<StepOutcome> ApplyResultAsync(Guid owner, Guid taskId, string stepKey, Guid requestId,
