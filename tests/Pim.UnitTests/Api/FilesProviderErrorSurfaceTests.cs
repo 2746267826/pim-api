@@ -48,9 +48,8 @@ public class FilesProviderErrorSurfaceTests
         CreateUserWithFileAsync(string dbName, ThrowingGraphClient graph)
     {
         var factory = OneDriveFilesEndpointsE2ETests.CreateFactory(dbName, graph);
-        var anon = factory.CreateClient();
         var username = ("files-err-" + Guid.NewGuid().ToString("N"))[..18];
-        var token = await OneDriveFilesEndpointsE2ETests.RegisterAndGetTokenAsync(anon, username);
+        var token = await OneDriveFilesEndpointsE2ETests.SeedAndLoginAsync(factory, username);
         var user = OneDriveFilesEndpointsE2ETests.Authed(factory, token);
 
         await user.PostAsJsonAsync("/api/v1/files/providers/onedrive", new { clientId = "cid-err" });
@@ -157,9 +156,8 @@ public class FilesProviderErrorSurfaceTests
         using var factory = OneDriveFilesEndpointsE2ETests.CreateFactory(
             $"files-err-google-{Guid.NewGuid():N}",
             new OneDriveFilesEndpointsE2ETests.E2EGraphClient());
-        var anon = factory.CreateClient();
-        var token = await OneDriveFilesEndpointsE2ETests.RegisterAndGetTokenAsync(
-            anon, ("files-g-" + Guid.NewGuid().ToString("N"))[..18]);
+        var token = await OneDriveFilesEndpointsE2ETests.SeedAndLoginAsync(
+            factory, ("files-g-" + Guid.NewGuid().ToString("N"))[..18]);
         var user = OneDriveFilesEndpointsE2ETests.Authed(factory, token);
 
         var response = await user.PostAsync("/api/v1/files/providers/google/authorize", null);
@@ -200,9 +198,8 @@ public class FilesProviderErrorSurfaceTests
         using var factory = OneDriveFilesEndpointsE2ETests.CreateFactory(
             $"files-err-onedrive-{Guid.NewGuid():N}",
             new OneDriveFilesEndpointsE2ETests.E2EGraphClient());
-        var anon = factory.CreateClient();
-        var token = await OneDriveFilesEndpointsE2ETests.RegisterAndGetTokenAsync(
-            anon, ("files-o-" + Guid.NewGuid().ToString("N"))[..18]);
+        var token = await OneDriveFilesEndpointsE2ETests.SeedAndLoginAsync(
+            factory, ("files-o-" + Guid.NewGuid().ToString("N"))[..18]);
         var user = OneDriveFilesEndpointsE2ETests.Authed(factory, token);
 
         var response = await user.PostAsJsonAsync("/api/v1/files/providers/onedrive", new { clientId = "  " });

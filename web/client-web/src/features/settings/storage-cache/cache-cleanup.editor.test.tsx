@@ -67,6 +67,7 @@ afterEach(() => {
   cleanup()
   client?.clear()
   resetUnsavedDraftsForTests()
+  localStorage.clear()
   vi.restoreAllMocks()
 })
 

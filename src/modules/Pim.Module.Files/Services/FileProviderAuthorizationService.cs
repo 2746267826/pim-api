@@ -3,10 +3,12 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Pim.Core.Exceptions;
+using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Secrets;
 using Pim.Module.Files.Entities;
 using Pim.Module.Files.Providers.Abstractions;
+using Pim.Module.Files.Providers.Local;
 
 namespace Pim.Module.Files.Services;
 
@@ -307,53 +309,130 @@ public sealed class FileProviderAuthorizationService
     /// <summary>切换附件/闪念图片的默认落点账号（F2 补充设计）。</summary>
     public async Task SetDefaultAsync(Guid userId, Guid providerId, CancellationToken ct = default)
     {
-        var provider = await LoadOwnedAsync(userId, providerId, ct);
-        if (provider.Status != "connected")
+        // 与 BuiltinLocalAccount 治愈同域串行（同键同锁）：显式选择与治愈不能交错成双默认；
+        // 锁内先清空现有默认再置新默认，至多一默认由序列化保证（无唯一约束依赖）。
+        await AdvisoryLock.RunAsync(_db, BuiltinLocalAccount.DefaultLockKey(userId), async () =>
         {
-            throw new DomainException(5321, "文件来源尚未完成绑定");
-        }
+            _db.ChangeTracker.Clear();
+            var provider = await LoadOwnedAsync(userId, providerId, ct);
+            if (provider.Status != "connected")
+            {
+                throw new DomainException(5321, "文件来源尚未完成绑定");
+            }
 
-        var all = await _db.Set<FileProviderEntity>()
-            .Where(row => row.UserId == userId && row.IsDefault)
-            .ToListAsync(ct);
-        foreach (var row in all)
-        {
-            row.IsDefault = false;
-            row.UpdatedAt = _clock.GetUtcNow();
-        }
+            var all = await _db.Set<FileProviderEntity>()
+                .Where(row => row.UserId == userId && row.IsDefault)
+                .ToListAsync(ct);
+            foreach (var row in all)
+            {
+                row.IsDefault = false;
+                row.UpdatedAt = _clock.GetUtcNow();
+            }
 
-        provider.IsDefault = true;
-        provider.UpdatedAt = _clock.GetUtcNow();
-        await _db.SaveChangesAsync(ct);
+            provider.IsDefault = true;
+            provider.UpdatedAt = _clock.GetUtcNow();
+            await _db.SaveChangesAsync(ct);
+            return true;
+        }, ct);
     }
 
     public async Task DisconnectAsync(Guid userId, Guid providerId, CancellationToken ct = default)
     {
-        var provider = await LoadOwnedAsync(userId, providerId, ct);
-        if (provider.Provider == "local") throw new DomainException(5323, "内置存储无需连接，不能断开；可在文件中管理内容");
-
-        var items = await _db.Set<FileItemEntity>()
-            .Where(item => item.ProviderId == providerId)
-            .ToListAsync(ct);
-        _db.Set<FileItemEntity>().RemoveRange(items);
-        var wasDefault = provider.IsDefault;
-        _db.Set<FileProviderEntity>().Remove(provider);
-        await _db.SaveChangesAsync(ct);
-
-        if (wasDefault)
+        // 删除与补位同在默认锁域内（评审 6312405692 Important 1）：锁外预读后直接写默认
+        // 可与锁内显式设默认交错成双默认。锁内先清空跟踪再重读归属与当前默认状态，
+        // 删除、补位选取与提交在同一事务内完成；显式选择先提交则补位让位（锁内重读可见）。
+        var providerKey = await AdvisoryLock.RunAsync(_db, BuiltinLocalAccount.DefaultLockKey(userId), async () =>
         {
-            // 默认账号被删掉后必须补位，否则附件/闪念会「没有落点」
-            var replacement = await FileProviderLookup.FindDefaultAsync(_db, userId, ct: ct);
-            if (replacement is not null)
+            _db.ChangeTracker.Clear();
+            var provider = await LoadOwnedAsync(userId, providerId, ct);
+            if (provider.Provider == "local") throw new DomainException(5323, "内置存储无需连接，不能断开；可在文件中管理内容");
+
+            var items = await _db.Set<FileItemEntity>()
+                .Where(item => item.ProviderId == providerId)
+                .ToListAsync(ct);
+            _db.Set<FileItemEntity>().RemoveRange(items);
+            var wasDefault = provider.IsDefault;
+            _db.Set<FileProviderEntity>().Remove(provider);
+            await _db.SaveChangesAsync(ct);
+
+            if (wasDefault)
             {
-                replacement.IsDefault = true;
-                replacement.UpdatedAt = _clock.GetUtcNow();
-                await _db.SaveChangesAsync(ct);
+                // 默认账号被删掉后必须有明确持久化落点（WO-K01 原默认不动的断开例外）：
+                // 先在锁内重读持久化默认——窗口内若已有显式默认（锁序列化下只能是本事务前
+                // 已提交者）则补位让位，不再额外提升，避免双默认；无默认时按既有顺序补位到
+                // 下一个已连接云盘；无其他已连接云盘时补回内置行持久化为默认
+                // （评审 6312714069 Important 1）。不得留零默认提交再靠后续 GET 治愈掩盖，
+                // 不得为此改走只读 FindDefault；补位与删除同锁同事务一并提交。
+                var hasDefault = await _db.Set<FileProviderEntity>()
+                    .AnyAsync(row => row.UserId == userId && row.IsDefault, ct);
+                if (!hasDefault)
+                {
+                    var replacement = await _db.Set<FileProviderEntity>()
+                        .Where(row => row.UserId == userId && row.Status == "connected" && row.Provider != "local")
+                        .OrderBy(row => row.CreatedAt)
+                        .FirstOrDefaultAsync(ct);
+                    if (replacement is not null)
+                    {
+                        replacement.IsDefault = true;
+                        replacement.UpdatedAt = _clock.GetUtcNow();
+                        await _db.SaveChangesAsync(ct);
+                    }
+                    else
+                    {
+                        var builtin = await _db.Set<FileProviderEntity>()
+                            .Where(row => row.UserId == userId && row.Provider == "local" && row.Status == "connected")
+                            .FirstOrDefaultAsync(ct);
+                        if (builtin is not null)
+                        {
+                            builtin.IsDefault = true;
+                            builtin.UpdatedAt = _clock.GetUtcNow();
+                            await _db.SaveChangesAsync(ct);
+                        }
+                        else
+                        {
+                            // 旧账户尚无内置行（评审 6312907471）：仍在同一锁与同一事务内，
+                            // 按 BuiltinLocalAccount 现有规则新建内置账户及根目录项并落为唯一默认。
+                            // 不得锁外另开独立上下文补写（会与等待同键锁的显式默认交错），
+                            // 不得只依赖后续 GET 的 EnsureAsync 治愈。IdFor 确定性主键 +
+                            // 同键串行保证并发/重复调用不产生第二内置行或第二根目录。
+                            var builtinId = LocalFileProvider.IdFor(userId);
+                            var existingBuiltin = await _db.Set<FileProviderEntity>()
+                                .AsNoTracking()
+                                .SingleOrDefaultAsync(row => row.Id == builtinId && row.UserId == userId, ct);
+                            if (existingBuiltin is null)
+                            {
+                                _db.Set<FileProviderEntity>().Add(new FileProviderEntity
+                                {
+                                    Id = builtinId, UserId = userId, Provider = LocalFileProvider.Key,
+                                    AccountId = "builtin", AccountName = "内置存储（服务器）",
+                                    Status = "connected", IsDefault = true,
+                                });
+                                _db.Set<FileItemEntity>().Add(new FileItemEntity
+                                {
+                                    ProviderId = builtinId, ExternalFileId = LocalFileStore.RootId,
+                                    Name = "内置存储", Path = "/", ItemType = "folder",
+                                });
+                                await _db.SaveChangesAsync(ct);
+                            }
+                            else if (existingBuiltin.Status == "connected" && !existingBuiltin.IsDefault)
+                            {
+                                // 已有但未连接判定的旧行（非本轮主分支）：锁内提升既有行，不新建第二行。
+                                var trackedBuiltin = await _db.Set<FileProviderEntity>()
+                                    .SingleAsync(row => row.Id == builtinId && row.UserId == userId, ct);
+                                trackedBuiltin.IsDefault = true;
+                                trackedBuiltin.UpdatedAt = _clock.GetUtcNow();
+                                await _db.SaveChangesAsync(ct);
+                            }
+                        }
+                    }
+                }
             }
-        }
+
+            return provider.Provider;
+        }, ct);
 
         _logger?.LogInformation(
-            "Files provider disconnected for user {UserId} ({ProviderKey})", userId, provider.Provider);
+            "Files provider disconnected for user {UserId} ({ProviderKey})", userId, providerKey);
     }
 
     /// <summary>
@@ -383,29 +462,41 @@ public sealed class FileProviderAuthorizationService
             // 与在途刷新串行：否则旧的刷新结果可能在重绑之后覆盖新凭据（复审 Important）。
             using var refreshScope = await _tokenCache.EnterRefreshAsync(existingSameAccount.Id, ct);
             await _db.Entry(existingSameAccount).ReloadAsync(ct);
-            ApplyConnection(existingSameAccount, result, now, resetSyncState: true);
-            // 换 clientId 重绑时必须一并更新客户端身份：新 refresh token 属于新的客户端，
-            // 继续用旧 clientId 刷新会直接 invalid_client（复审 Important）。
-            existingSameAccount.ClientId = provider.ClientId ?? existingSameAccount.ClientId;
 
-            // 复用的行可能不是默认落点（例如它在迁移回填时处于 expired、本来是 false）。
-            // 若整个用户没有任何默认账号，这里必须补上，否则附件/闪念会「没有落点」。
-            var userHasDefault = await _db.Set<FileProviderEntity>()
-                .AnyAsync(row => row.UserId == existingSameAccount.UserId
-                    && row.IsDefault
-                    && row.Id != existingSameAccount.Id, ct);
-            if (!userHasDefault)
+            // 补位判定与写入进默认锁域（评审 6312405692 Important 1）：锁外读到无默认、
+            // 锁内显式默认先行提交时不得再把复用行写为默认（双默认）。锁序固定为
+            // refreshScope(进程内) → advisory(库内)，与在途刷新路径一致，不引入反序死锁。
+            // AdvisoryLock 每次尝试先 Clear 跟踪，故凭据应用、补位判定与删 pending 行
+            // 全部在锁内按 Id 重取跟踪行后完成；复用行不新建（旧补位语义），
+            // WO-K01：已有默认（包括内置）时原默认不动，仅全用户无默认时才把复用行升为默认。
+            var canonical = await AdvisoryLock.RunAsync(_db, BuiltinLocalAccount.DefaultLockKey(existingSameAccount.UserId), async () =>
             {
-                existingSameAccount.IsDefault = true;
-            }
-
-            _db.Set<FileProviderEntity>().Remove(provider);
-            await _db.SaveChangesAsync(ct);
+                _db.ChangeTracker.Clear();
+                var tracked = await _db.Set<FileProviderEntity>()
+                    .SingleAsync(row => row.Id == existingSameAccount.Id, ct);
+                ApplyConnection(tracked, result, now, resetSyncState: true);
+                // 换 clientId 重绑时必须一并更新客户端身份：新 refresh token 属于新的客户端，
+                // 继续用旧 clientId 刷新会直接 invalid_client（复审 Important）。
+                var pending = await _db.Set<FileProviderEntity>()
+                    .SingleAsync(row => row.Id == provider.Id, ct);
+                tracked.ClientId = pending.ClientId ?? tracked.ClientId;
+                var userHasDefault = await _db.Set<FileProviderEntity>()
+                    .AnyAsync(row => row.UserId == tracked.UserId
+                        && row.IsDefault
+                        && row.Id != tracked.Id, ct);
+                if (!userHasDefault)
+                {
+                    tracked.IsDefault = true;
+                }
+                _db.Set<FileProviderEntity>().Remove(pending);
+                await _db.SaveChangesAsync(ct);
+                return tracked;
+            }, ct);
             _tokenCache.Invalidate(existingSameAccount.Id);
             _logger?.LogInformation(
                 "Files provider reconnected for user {UserId} ({ProviderKey}, account {AccountId}); existing row reused",
-                existingSameAccount.UserId, existingSameAccount.Provider, existingSameAccount.AccountId);
-            return existingSameAccount;
+                canonical.UserId, canonical.Provider, canonical.AccountId);
+            return canonical;
         }
 
         ApplyConnection(provider, result, now, resetSyncState: false);
@@ -414,8 +505,7 @@ public sealed class FileProviderAuthorizationService
             .AnyAsync(row => row.UserId == provider.UserId && row.IsDefault && row.Id != provider.Id, ct);
         if (!hasDefault)
         {
-            // 第一个连接成功的账号自动成为默认落点
-            provider.IsDefault = true;
+            await BuiltinLocalAccount.EnsureAsync(_db, provider.UserId, ct);
         }
 
         await _db.SaveChangesAsync(ct);

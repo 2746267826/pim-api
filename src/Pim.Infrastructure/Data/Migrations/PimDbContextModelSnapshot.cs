@@ -95,6 +95,35 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.ToTable("audit_versions");
                 });
 
+            modelBuilder.Entity("Pim.Infrastructure.Auth.FirstAdminBootstrapTokenEntity", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedNever()
+                        .HasColumnType("integer")
+                        .HasColumnName("id");
+
+                    b.Property<DateTimeOffset?>("ConsumedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("consumed_at");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("expires_at");
+
+                    b.Property<byte[]>("TokenHash")
+                        .IsRequired()
+                        .HasColumnType("bytea")
+                        .HasColumnName("token_hash");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("first_admin_bootstrap_tokens");
+                });
+
             modelBuilder.Entity("Pim.Infrastructure.Data.Entities.AiAsrJobEntity", b =>
                 {
                     b.Property<Guid>("Id")
@@ -2272,6 +2301,106 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.ToTable("note_asr_segment_evidence");
                 });
 
+            modelBuilder.Entity("Pim.Infrastructure.Data.Entities.NoteMcpOperationEntity", b =>
+                {
+                    b.Property<Guid>("OwnerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
+                    b.Property<Guid>("RequestId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("request_id");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("completed_at");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<int?>("ErrorCode")
+                        .HasColumnType("integer")
+                        .HasColumnName("error_code");
+
+                    b.Property<string>("ErrorMessage")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("error_message");
+
+                    b.Property<string>("Fingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("fingerprint");
+
+                    b.Property<string>("Message")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("message");
+
+                    b.Property<Guid>("NoteId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("note_id");
+
+                    b.Property<string>("Operation")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("operation");
+
+                    b.Property<string>("OperationId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("operation_id");
+
+                    b.Property<string>("ReceiptStatus")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("receipt_status");
+
+                    b.Property<string>("ResponseJson")
+                        .HasColumnType("text")
+                        .HasColumnName("response_json");
+
+                    b.Property<DateTimeOffset?>("ResponsePurgedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("response_purged_at");
+
+                    b.Property<Guid?>("Revision")
+                        .HasColumnType("uuid")
+                        .HasColumnName("revision");
+
+                    b.Property<string>("State")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("state");
+
+                    b.HasKey("OwnerId", "RequestId");
+
+                    b.HasIndex("OwnerId", "State", "CompletedAt");
+
+                    b.ToTable("note_mcp_operations");
+                });
+
+            modelBuilder.Entity("Pim.Infrastructure.Data.Entities.NoteMcpUsagePublishPendingEntity", b =>
+                {
+                    b.Property<Guid>("OwnerId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
+                    b.Property<DateTimeOffset>("RequestedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("requested_at");
+
+                    b.HasKey("OwnerId");
+
+                    b.ToTable("note_mcp_usage_publish_pending");
+                });
+
             modelBuilder.Entity("Pim.Infrastructure.Data.Entities.NoteProcessingPreferenceEntity", b =>
                 {
                     b.Property<Guid>("OwnerId")
@@ -4280,6 +4409,11 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("character varying(80)")
                         .HasColumnName("related_object_type");
 
+                    b.Property<string>("RestoreDeliveryState")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("restore_delivery_state");
+
                     b.Property<string>("RiskLevel")
                         .IsRequired()
                         .HasMaxLength(80)
@@ -4318,6 +4452,10 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnName("user_id");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("ScheduledAt")
+                        .HasDatabaseName("IX_reminders_restored_pending_due")
+                        .HasFilter("restore_delivery_state = 'Pending' AND deleted_at IS NULL AND status IN ('Open', 'Snoozed')");
 
                     b.HasIndex("RelatedObjectType", "RelatedObjectId");
 

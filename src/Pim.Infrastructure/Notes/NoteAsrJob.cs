@@ -17,7 +17,8 @@ using Pim.Infrastructure.Data.Entities;
 namespace Pim.Infrastructure.Notes;
 
 public sealed class NoteAsrDispatchJob(NoteAsrTaskStore tasks, NoteAsrService asr,
-    IBackgroundJobClient jobs, ILogger<NoteAsrDispatchJob> logger)
+    NoteMaterialUploadStore materials, IBackgroundJobClient jobs,
+    ILogger<NoteAsrDispatchJob> logger)
 {
     [AutomaticRetry(Attempts = 0)]
     public async Task RunAsync(CancellationToken ct)
@@ -36,6 +37,8 @@ public sealed class NoteAsrDispatchJob(NoteAsrTaskStore tasks, NoteAsrService as
                     await asr.RevokeNonCanonicalLeaseAsync(owner, state, ct);
                     continue;
                 }
+                if (await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) != "Active")
+                    continue;
                 if (state.Route is not null)
                     state = await asr.EnsureAttemptForOwnerAsync(owner, id,
                         state.Request.VersionId, ct);
@@ -73,6 +76,11 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             // Re-check every pass: a task may stop being the canonical initial chain while this
             // worker is running, and the job must never keep spending on a duplicate.
             if (!await EnsureCanonicalAsync(owner, id, state, ct)) return;
+            if (await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) == "Recycled")
+            {
+                await tasks.UpdateAsync(owner, id, current => current.StopRequested = true, ct);
+                return;
+            }
             if (!NoteAsrTaskStore.CloudPipeline(state)) return;
             if (state.Route is not null && state.AttemptId is null) return;
             if (state.AttemptId is { } routedAttempt)
@@ -87,6 +95,8 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 return;
             var step = state.Steps.FirstOrDefault(x => x.Current.Status == "Running")
                 ?? (!state.StopRequested ? state.Steps.FirstOrDefault(x => x.Current.Status == "Queued") : null);
+            if (step is null && NoteAsrTaskStore.RecoverableRoutedStep(state) is { } recoverable)
+                step = recoverable;
             if (step is null) return;
             var requestId = step.Current.RequestId;
             var executionEpoch = step.ExecutionEpoch;

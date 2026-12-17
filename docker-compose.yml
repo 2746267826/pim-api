@@ -14,6 +14,14 @@ services:
     environment:
       - ASPNETCORE_ENVIRONMENT=Production
       - ASPNETCORE_URLS=http://+:5000
+      # 本文件只用于本机开发：API 通过 127.0.0.1 发布端口访问，保留明文 HTTP。
+      # 公网部署请使用 docker-compose.prod.yml（默认强制 HTTPS，端口只绑定回环）。
+      - PIM_REQUIRE_HTTPS=${PIM_REQUIRE_HTTPS:-false}
+      - PIM_ALLOW_LOOPBACK_CLEARTEXT=${PIM_ALLOW_LOOPBACK_CLEARTEXT:-true}
+      - PIM_HSTS_MAX_AGE_SECONDS=${PIM_HSTS_MAX_AGE_SECONDS:-0}
+      # Production 环境按 fail-closed 规则要求显式可信代理；本机开发没有反代，
+      # 显式信任回环仅用于本地调试，避免 API 在启动阶段直接失败。
+      - PIM_TRUSTED_PROXIES=${PIM_TRUSTED_PROXIES:-127.0.0.1/32,::1/128}
       - TZ=Asia/Shanghai
       - ConnectionStrings__DefaultConnection=Host=postgres;Database=pim;Username=pim;Password=${PG_PASSWORD}
       - Kopia__RepositoryPath=/data/kopia-repo

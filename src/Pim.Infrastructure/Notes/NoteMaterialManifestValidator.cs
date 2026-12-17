@@ -56,6 +56,8 @@ internal static partial class NoteMaterialManifestValidator
                 if (kind == "photo")
                 {
                     var assetId = Id(block, "assetId");
+                    var placement = OptionalString(block, "placement") ?? "inline";
+                    Require(placement is "inline" or "materialOnly", "照片落点无效");
                     var extension = String(block, "mimeType") switch
                     {
                         "image/jpeg" => "jpg", "image/png" => "png", "image/webp" => "webp",
@@ -64,7 +66,7 @@ internal static partial class NoteMaterialManifestValidator
                     var path = $"assets/{assetId:D}.{extension}";
                     Require(expected.TryAdd(path, new("Photo", String(block, "sha256"), BlockId: blockId.ToString("D"))),
                         "原稿包含重复附件路径");
-                    markdown.Add($"![照片]({path})");
+                    if (placement == "inline") markdown.Add($"![照片]({path})");
                     continue;
                 }
                 Require(kind == "ink", "未知内容块不能被视为完整材料，请更新客户端后重试");
@@ -92,6 +94,7 @@ internal static partial class NoteMaterialManifestValidator
                     SizeBytes: Encoding.UTF8.GetByteCount(recording.GetRawText())));
                 long samples = 0;
                 var chunks = new HashSet<(int Segment, int Index)>();
+                var segmentSamples = new Dictionary<int, long>();
                 foreach (var chunk in recording.GetProperty("chunks").EnumerateArray())
                 {
                     var segment = Int(chunk, "segment"); var index = Int(chunk, "index"); var count = Long(chunk, "samples");
@@ -100,6 +103,9 @@ internal static partial class NoteMaterialManifestValidator
                         count is >= 0 and <= NoteAudioFormats.MaxSamplesPerChunk,
                         "录音分片信息无效");
                     Require(chunks.Add((segment, index)), "录音包含重复分片");
+                    var segmentTotal = checked(segmentSamples.GetValueOrDefault(segment) + count);
+                    Require(segmentTotal <= NoteAudioFormats.MaxSamplesPerSegment, "单个内部录音段超过三小时上限");
+                    segmentSamples[segment] = segmentTotal;
                     Require(format == NoteAudioFormat.Wav || count > 0, "Opus 录音分片必须包含有效音频");
                     var path = NoteAudioFormats.Path(recordingId, segment, index, format);
                     Require(expected.TryAdd(path, new("AudioChunk", RecordingId: recordingId.ToString("D"),

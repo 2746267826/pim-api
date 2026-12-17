@@ -3,17 +3,21 @@ import { Link } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Activity, Download, FileDown, RefreshCw, ScrollText, Trash2 } from 'lucide-react'
 import { ApiError, apiDelete, apiGet, apiPost, apiPut, apiUpload, fetchBlob } from '@/api/client'
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/admin'
 import { downloadCsv, downloadJson } from '@/lib/download'
 import { formatTime } from '@/lib/datetime'
 
 import { notifyError, notifySuccess } from '@/lib/notify'
+import { useAuth } from '@/features/auth/auth-context'
+import { apiUrl } from '@/lib/apiBase'
 import { Button, Card, CardTitle, Chip, ConfirmDialog, Dialog, DialogBody, DialogClose, DialogContent, DialogFooter, DialogHeader, EmptyState, InlineAlert, Input, Label, PageHeader, Segmented, Select, Skeleton, StatusBadge, Switch } from '@/components/ui'
 import { EventEditorDialog } from '@/features/calendar/components/event-editor-dialog'
 import { useCalendars } from '@/features/calendar/queries'
 import type { EventResponse } from '@/features/calendar/types'
 import { buildCalendarDataEventsPath, buildCalendarDataWindow } from '@/features/settings/calendar-data-window'
 import { cn } from '@/lib/utils'
+
+import { initialMcpPermissions } from './mcp-permission-state'
 
 /* ── /settings/data-reliability 数据可信度 ─────────────────── */
 
@@ -249,18 +253,35 @@ interface McpClient {
 }
 
 export function McpSettingsPage() {
+  const { user, booting } = useAuth()
+  if (!user || booting) return null
+  const server = new URL(apiUrl('/'), window.location.origin).href
+  return <McpSettingsList key={JSON.stringify([server, user.id])} server={server} userId={user.id} />
+}
+
+function McpSettingsList({ server, userId }: { server: string; userId: string }) {
   const qc = useQueryClient()
   /* 固定 10 秒轮询（规格） */
-  const clients = useQuery({ queryKey: ['mcp', 'clients'], queryFn: () => apiGet<McpClient[]>('/api/v1/mcp/clients'), refetchInterval: 10_000 })
-  const activity = useQuery({
-    queryKey: ['mcp', 'activity'],
-    queryFn: () => apiGet<McpActivityEntry[]>('/api/v1/mcp/activity'),
+  const clients = useQuery({
+    queryKey: ['mcp', 'clients', server, userId],
+    queryFn: ({ signal }) => apiGet<McpClient[]>('/api/v1/mcp/clients', { signal }),
     refetchInterval: 10_000,
+    refetchOnMount: 'always',
+    placeholderData: undefined,
+  })
+  const activity = useQuery({
+    queryKey: ['mcp', 'activity', server, userId],
+    queryFn: ({ signal }) => apiGet<McpActivityEntry[]>('/api/v1/mcp/activity', { signal }),
+    refetchInterval: 10_000,
+    refetchOnMount: 'always',
+    placeholderData: undefined,
   })
   const catalog = useQuery({
-    queryKey: ['mcp', 'catalog'],
-    queryFn: () => apiGet<{ read: { name: string; group: string; description: string }[]; write: { name: string; group: string; description: string }[] }>('/api/v1/mcp/catalog'),
+    queryKey: ['mcp', 'catalog', server, userId],
+    queryFn: ({ signal }) => apiGet<{ read: { name: string; group: string; description: string }[]; write: { name: string; group: string; description: string }[] }>('/api/v1/mcp/catalog', { signal }),
     staleTime: Infinity,
+    refetchOnMount: 'always',
+    placeholderData: undefined,
   })
   const [newOpen, setNewOpen] = useState(false)
   const [newName, setNewName] = useState('')
@@ -414,7 +435,7 @@ export function McpSettingsPage() {
       {/* 新建客户端抽屉（一次性 token） */}
       <Dialog open={newOpen} onOpenChange={setNewOpen}>
         <DialogContent className="max-w-[480px]">
-          <DialogHeader title="新建 MCP 客户端" description="新客户端默认读权限全开、写权限全关" />
+          <DialogHeader title="新建 MCP 客户端" description="新客户端默认普通读权限开启、原生笔记读权限关闭、写权限全关" />
           <DialogBody className="space-y-3">
             <div>
               <Label htmlFor="mcp-name">名称</Label>
@@ -541,12 +562,12 @@ function McpPermissionDialog({
   onSaved,
 }: {
   client: McpClient
-  catalog: { read: { name: string; group: string }[]; write: { name: string; group: string }[] }
+  catalog: { read: { name: string; group: string; defaultEnabled?: boolean }[]; write: { name: string; group: string }[] }
   onClose: () => void
   onSaved: () => void
 }) {
-  const [read, setRead] = useState<Record<string, boolean>>(() => ({ ...Object.fromEntries(catalog.read.map((t) => [t.name, true])), ...client.permissions.read }))
-  const [write, setWrite] = useState<Record<string, boolean>>(() => ({ ...Object.fromEntries(catalog.write.map((t) => [t.name, false])), ...client.permissions.write }))
+  const [read, setRead] = useState<Record<string, boolean>>(() => initialMcpPermissions(catalog.read, client.permissions.read))
+  const [write, setWrite] = useState<Record<string, boolean>>(() => initialMcpPermissions(catalog.write, client.permissions.write))
   const [tab, setTab] = useState<'read' | 'write'>('read')
 
   const tools = tab === 'read' ? catalog.read : catalog.write
@@ -894,6 +915,14 @@ interface RecycleItem {
 }
 
 export function RecycleBinPage() {
+  const { user, booting } = useAuth()
+  if (!user || booting) return null
+  const server = new URL(apiUrl('/'), window.location.origin).href
+  // Remount the list observer and its local preview when the owner changes.
+  return <RecycleBinList key={JSON.stringify([server, user.id])} server={server} userId={user.id} />
+}
+
+function RecycleBinList({ server, userId }: { server: string; userId: string }) {
   const qc = useQueryClient()
   const [type, setType] = useState('all')
   const [search, setSearch] = useState('')
@@ -903,8 +932,9 @@ export function RecycleBinPage() {
   const [previewLoading, setPreviewLoading] = useState(false)
 
   const list = useQuery({
-    queryKey: ['calendar', 'recycle-bin', type, search, page],
-    queryFn: () => apiGet<{ items: RecycleItem[]; totalCount: number; totalPages: number }>(`/api/v1/calendar/recycle-bin?type=${type}&page=${page}&pageSize=50${search ? `&search=${encodeURIComponent(search)}` : ''}`),
+    queryKey: ['calendar', 'recycle-bin', server, userId, type, search, page],
+    queryFn: ({ signal }) => apiGet<{ items: RecycleItem[]; totalCount: number; totalPages: number }>(`/api/v1/calendar/recycle-bin?type=${type}&page=${page}&pageSize=50${search ? `&search=${encodeURIComponent(search)}` : ''}`, { signal }),
+    refetchOnMount: 'always',
     placeholderData: (prev) => prev,
   })
 
@@ -1220,14 +1250,31 @@ const RESET_HINT = {
 } as const
 
 export function AdminUsersPage() {
+  const { user, booting } = useAuth()
+  if (!user || booting) return null
+  const server = new URL(apiUrl('/'), window.location.origin).href
+  return <AdminUsersList key={JSON.stringify([server, user.id])} server={server} userId={user.id} />
+}
+
+function AdminUsersList({ server, userId }: { server: string; userId: string }) {
   const qc = useQueryClient()
-  const me = useQuery({ queryKey: ['auth', 'me'], queryFn: () => apiGet<{ id: string }>('/api/v1/auth/me') })
-  const users = useQuery({ queryKey: ['admin', 'users'], queryFn: () => apiGet<AdminUser[]>('/api/v1/admin/users') })
+  const me = useQuery({
+    queryKey: ['auth', 'me', server, userId],
+    queryFn: ({ signal }) => apiGet<{ id: string }>('/api/v1/auth/me', { signal }),
+    refetchOnMount: 'always',
+    placeholderData: undefined,
+  })
+  const users = useQuery({
+    queryKey: ['admin', 'users', server, userId],
+    queryFn: ({ signal }) => apiGet<AdminUser[]>('/api/v1/admin/users', { signal }),
+    refetchOnMount: 'always',
+    placeholderData: undefined,
+  })
   const [error, setError] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
   const [resetTarget, setResetTarget] = useState<AdminUser | null>(null)
 
-  const invalidate = () => void qc.invalidateQueries({ queryKey: ['admin', 'users'] })
+  const invalidate = () => void qc.invalidateQueries({ queryKey: ['admin', 'users', server, userId] })
 
   async function run(fn: () => Promise<unknown>, okMessage: string) {
     setError(null)
@@ -1259,7 +1306,7 @@ export function AdminUsersPage() {
         <div className="mb-3 rounded-ctl border border-crit-border bg-crit-soft px-3 py-2 text-[13px] text-crit">{error}</div>
       )}
       <div className="space-y-2">
-        {users.isLoading
+        {users.isPending
           ? Array.from({ length: 3 }, (_, i) => <Skeleton key={i} className="h-16" />)
           : (users.data ?? []).map((u) => (
               <Card key={u.id} className="flex flex-wrap items-center gap-3 p-4">

@@ -1,4 +1,4 @@
-import { Link } from 'react-router'
+import { Link, useSearchParams } from 'react-router'
 import {
   Activity,
   BookOpen,
@@ -18,11 +18,10 @@ import {
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { useAuth } from '@/features/auth/auth-context'
-import { useVersionInfo } from '@/api/version'
+import { APP_VERSION, useVersionInfo } from '@/api/version'
 import { Card, CardSubtitle, CardTitle, Chip, PageHeader, StatusBadge } from '@/components/ui'
 import { getApiBase } from '@/lib/apiBase'
 import { notifySuccess } from '@/lib/notify'
-import { APP_VERSION } from '@/api/version'
 
 interface SettingCard {
   to: string
@@ -63,27 +62,27 @@ const SECTIONS: SettingSection[] = [
       {
         to: '/settings/server',
         title: '服务器',
-        description: 'API 地址、连接测试与最近连接',
+        description: '此浏览器的 API 地址、连接测试与最近连接',
         icon: Server,
       },
       {
-        to: '/settings/microsoft',
-        title: 'Microsoft 账户',
-        description: 'Outlook 日历同步与 OneDrive 文件绑定',
+        to: '/settings?view=cloud-accounts',
+        title: '云盘账户',
+        description: '管理 OneDrive 和 Google Drive 账户',
         icon: Cloud,
       },
       {
-        to: '/settings/google',
-        title: 'Google Drive',
-        description: '连接 Google 网盘账号（浏览器跳转授权）',
-        icon: HardDrive,
+        to: '/settings/microsoft?tab=outlook',
+        title: 'Outlook 日历同步',
+        description: '授权、同步操作与同步记录',
+        icon: CalendarCog,
       },
     ],
   },
   {
     label: '智能与自动化',
     cards: [
-      { to: '/settings/note-processing', title: '笔记处理', description: '结束后的自动处理与状态偏好', icon: Bot },
+      { to: '/settings/note-processing', title: '笔记处理', description: '本账号在服务器保存的自动处理偏好', icon: Bot },
       { to: '/settings/ai?tab=asr', title: 'AI 与 ASR', description: 'ASR 转写、模型与调用记录', icon: Bot, adminOnly: true },
       { to: '/settings/mcp', title: 'MCP 连接', description: '客户端、令牌与工具权限', icon: Plug },
     ],
@@ -91,16 +90,63 @@ const SECTIONS: SettingSection[] = [
   {
     label: '数据',
     cards: [
+      { to: '/files', title: '文件存储', description: '在文件页管理默认来源', icon: HardDrive },
       { to: '/settings/storage', title: '存储与缓存', description: '清理查询、缩略图、播放器与传输历史', icon: HardDrive },
       { to: '/settings/data-reliability', title: '数据可信度', description: '13 规则数据体检', icon: ShieldCheck },
       { to: '/settings/calendar-data', title: '日程数据管理', description: '事件批量管理与 ICS 导入导出', icon: CalendarCog },
-      { to: '/settings/recycle-bin', title: '回收站', description: '日历域回收站与恢复预览', icon: Trash2 },
+      { to: '/settings/recycle-bin', title: '日历与任务回收站', description: '预览并恢复已删除的日历、任务本及条目', icon: Trash2 },
       { to: '/settings/pc-data', title: 'PC 明细查询', description: 'PC 原始记录 14 字段明细', icon: Table },
     ],
   },
 ]
 
+function SettingTile({ card }: { card: SettingCard }) {
+  const Icon = card.icon
+  const content = (
+    <>
+      <div className="flex items-center gap-2.5">
+        <span className="grid size-8 shrink-0 place-items-center rounded-ctl bg-surface-2 text-text-2">
+          <Icon className="size-4" strokeWidth={1.75} aria-hidden />
+        </span>
+        <CardTitle className="truncate">{card.title}</CardTitle>
+        {card.badge && (
+          <StatusBadge tone="neutral" dot={false} className="ml-auto shrink-0">{card.badge}</StatusBadge>
+        )}
+      </div>
+      <CardSubtitle className="mt-2">{card.description}</CardSubtitle>
+    </>
+  )
+  if (card.badge) return <Card className="p-4 opacity-90">{content}</Card>
+  return (
+    <Link to={card.to} className="rounded-card border border-border bg-bg p-4 shadow-card transition-colors outline-none hover:border-border-strong focus-visible:outline-2 focus-visible:outline-primary-ring">
+      {content}
+    </Link>
+  )
+}
+
+function CloudAccountsPage() {
+  return (
+    <div className="max-w-[880px]">
+      <PageHeader
+        title="云盘账户"
+        actions={
+          <Link to="/settings" className="text-sm text-primary underline-offset-2 hover:underline">返回设置</Link>
+        }
+      />
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <SettingTile card={{ to: '/settings/microsoft?tab=onedrive', title: 'OneDrive', description: '绑定账户与文件同步', icon: Cloud }} />
+        <SettingTile card={{ to: '/settings/google', title: 'Google Drive', description: '网盘授权与账户管理', icon: HardDrive }} />
+      </div>
+    </div>
+  )
+}
+
 export function SettingsHubPage() {
+  const [params] = useSearchParams()
+  return params.get('view') === 'cloud-accounts' ? <CloudAccountsPage /> : <SettingsOverview />
+}
+
+function SettingsOverview() {
   const { user } = useAuth()
   const { data: version } = useVersionInfo()
 
@@ -135,38 +181,7 @@ export function SettingsHubPage() {
           <section key={section.label}>
             <h2 className="mb-2 text-xs font-medium text-text-3">{section.label}</h2>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {section.cards.map((card) => {
-                const Icon = card.icon
-                const inner = (
-                  <>
-                    <div className="flex items-center gap-2.5">
-                      <span className="grid size-8 shrink-0 place-items-center rounded-ctl bg-surface-2 text-text-2">
-                        <Icon className="size-4" strokeWidth={1.75} aria-hidden />
-                      </span>
-                      <CardTitle className="truncate">{card.title}</CardTitle>
-                      {card.badge && (
-                        <StatusBadge tone="neutral" dot={false} className="ml-auto shrink-0">
-                          {card.badge}
-                        </StatusBadge>
-                      )}
-                    </div>
-                    <CardSubtitle className="mt-2">{card.description}</CardSubtitle>
-                  </>
-                )
-                return card.badge ? (
-                  <Card key={card.to} className="p-4 opacity-90">
-                    {inner}
-                  </Card>
-                ) : (
-                  <Link
-                    key={card.to}
-                    to={card.to}
-                    className="rounded-card border border-border bg-bg shadow-card transition-colors outline-none hover:border-border-strong focus-visible:outline-2 focus-visible:outline-primary-ring"
-                  >
-                    <div className="p-4">{inner}</div>
-                  </Link>
-                )
-              })}
+              {section.cards.map((card) => <SettingTile key={card.to} card={card} />)}
             </div>
           </section>
         ))}
