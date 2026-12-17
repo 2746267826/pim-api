@@ -503,10 +503,10 @@ public sealed class NativeNoteMcpService(
                     throw new DomainException(40401, "材料版本不存在或不属于当前笔记");
                 var tasks = await derived.ListAsync(noteId, lockedCt);
                 var task = tasks
-                    .Where(item => item.SourceVersionId == versionId)
-                    .OrderByDescending(item => item.CreatedAt)
+                    .Where(item => item.SourceVersionId == versionId &&
+                        item.IsCanonicalInitial)
                     .FirstOrDefault()
-                    ?? throw new DomainException(40401, "该材料版本尚无处理任务可恢复");
+                    ?? throw new DomainException(40401, "该材料版本尚无当前整理任务可恢复");
                 if (request.ExpectedRevision is { } expectedRevision)
                 {
                     var matchesSnapshot = expectedRevision == snapshot.Revision;

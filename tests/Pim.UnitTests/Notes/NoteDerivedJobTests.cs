@@ -375,6 +375,63 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task CanonicalChainChangeAtSendBoundaryPreventsProviderDispatch()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        await NoteDerivedFixture.UploadAsync(
+            _factory.Services.GetRequiredService<NoteMaterialUploadStore>(), _owner, material);
+        var task = await StartWithAudioContextAsync(material,
+            new NoteDerivedAudioContextOptions { MaxParallelCalls = 2 });
+        var duplicateTaskId = Guid.NewGuid();
+        var ownerFolder = Path.Combine(_root, "materials", "derived", _owner.ToString("D"));
+        var tasksFolder = Path.Combine(ownerFolder, "tasks");
+        var sourcePath = Path.Combine(tasksFolder, task.TaskId.ToString("D") + ".json");
+        var duplicatePath = Path.Combine(tasksFolder, duplicateTaskId.ToString("D") + ".json");
+        var chainPath = Path.Combine(ownerFolder, "chains", material.VersionId.ToString("D") + ".json");
+        var switchStarted = 0;
+        var chainSwitch = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var scope = _factory.Services.CreateScope();
+        var job = CreateJob(scope.ServiceProvider, preProviderSendProbe: async (_, token) =>
+        {
+            if (Interlocked.Exchange(ref switchStarted, 1) == 0)
+            {
+                try
+                {
+                    var duplicate = JsonNode.Parse(await File.ReadAllTextAsync(sourcePath, token))!
+                        .AsObject();
+                    duplicate["request"]!["taskId"] = duplicateTaskId.ToString("D");
+                    await File.WriteAllTextAsync(duplicatePath, duplicate.ToJsonString(), token);
+                    await File.WriteAllTextAsync(chainPath,
+                        JsonSerializer.Serialize(new { taskId = duplicateTaskId }), token);
+                }
+                finally
+                {
+                    chainSwitch.TrySetResult(true);
+                }
+            }
+            else
+            {
+                await chainSwitch.Task.WaitAsync(token);
+            }
+        });
+
+        await job.RunAsync(_owner, task.TaskId, CancellationToken.None);
+
+        Assert.Equal(0, _calls);
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        var logs = await db.AiRequestLogs.AsNoTracking().Where(x => x.UserId == _owner &&
+            x.SourceObjectId == task.TaskId.ToString("D")).ToListAsync();
+        Assert.NotEmpty(logs);
+        Assert.All(logs, log =>
+        {
+            using var metadata = JsonDocument.Parse(log.MetadataJson!);
+            Assert.False(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
+        });
+    }
+
+    [Fact]
     public async Task JobRevalidatesTheAudioAllowlistBeforeSending()
     {
         var material = NoteDerivedFixture.CreateMaterial();

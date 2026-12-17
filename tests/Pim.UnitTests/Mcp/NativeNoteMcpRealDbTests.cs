@@ -2238,6 +2238,15 @@ public sealed class NativeNoteMcpRealDbTests
         }, default);
         Assert.Equal(startedOrganizationRevision, task.Revision);
         Assert.NotEqual(task.Revision, updated.Revision);
+        var duplicateTaskId = Guid.NewGuid();
+        var taskFolder = Path.Combine(host.NativeNotesRoot, "derived", host.UserA.ToString("D"),
+            "tasks");
+        var taskPath = Path.Combine(taskFolder, taskId.ToString("D") + ".json");
+        var duplicatePath = Path.Combine(taskFolder, duplicateTaskId.ToString("D") + ".json");
+        var duplicate = JsonNode.Parse(await File.ReadAllTextAsync(taskPath))!.AsObject();
+        duplicate["request"]!["taskId"] = duplicateTaskId.ToString("D");
+        duplicate["createdAt"] = DateTimeOffset.UtcNow.AddMinutes(5).ToString("O");
+        await File.WriteAllTextAsync(duplicatePath, duplicate.ToJsonString());
         var consent = updated.Request.Consent;
         var retryConsent = new
         {
@@ -2307,6 +2316,9 @@ public sealed class NativeNoteMcpRealDbTests
             .GetProperty("replayed").GetBoolean());
         var afterReplay = await host.DerivedStore.ReadTaskAsync(host.UserA, taskId, default);
         Assert.Equal(2, afterReplay.Steps.Single(step => step.Key == failedKey).Attempts.Count);
+        var duplicateAfterRetry = await host.DerivedStore.ReadTaskAsync(host.UserA,
+            duplicateTaskId, default);
+        Assert.Equal(updated.Revision, duplicateAfterRetry.Revision);
     }
 
     private static object Consent() => new
@@ -2751,6 +2763,7 @@ public sealed class NativeNoteMcpRealDbTests
         public HttpClient McpBWrite { get; }
         public Guid UserA { get; }
         public Guid UserB { get; }
+        public string NativeNotesRoot => Path.Combine(_root, "materials");
         public CapturingLoggerProvider Logs { get; }
         public PimDbContext Db => _database.Db;
         public string ConnectionString => _database.ConnectionString;

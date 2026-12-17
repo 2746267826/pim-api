@@ -726,6 +726,13 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
     public async Task<NoteAsrAttemptDetailDto> StopAttemptAsync(Guid attemptId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
+        return await StopAttemptForOwnerAsync(owner, attemptId, ct);
+    }
+
+    internal async Task<NoteAsrAttemptDetailDto> StopAttemptForOwnerAsync(Guid owner,
+        Guid attemptId, CancellationToken ct)
+    {
+        await RequireActiveOwnerAsync(owner, ct);
         var attempt = await db.NoteAsrAttempts.AsNoTracking()
             .SingleOrDefaultAsync(x => x.Id == attemptId && x.OwnerId == owner, ct)
             ?? throw new DomainException(40401, "转写 attempt 不存在");

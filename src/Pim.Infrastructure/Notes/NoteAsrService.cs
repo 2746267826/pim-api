@@ -257,7 +257,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                 .Select(x => x.Id)
                 .ToArrayAsync(lockedCt);
             foreach (var attemptId in attemptIds)
-                await routing.StopAttemptAsync(attemptId, lockedCt);
+                await routing.StopAttemptForOwnerAsync(owner, attemptId, lockedCt);
             return Describe(updated, canonicalId);
         }, ct);
     }
@@ -352,11 +352,19 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             retryAttempt = await db.NoteAsrAttempts.AsNoTracking()
                 .SingleOrDefaultAsync(x => x.Id == attemptId && x.OwnerId == owner, ct)
                 ?? throw new DomainException(40901, "任务缺少执行快照");
+        }
+        else if (before.Route is not null)
+        {
+            // A crash can persist the database attempt before the task file binds its id.
+            // Resolve that exact attempt by task identity so an acknowledged retry can converge it.
+            retryAttempt = await db.NoteAsrAttempts.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.OwnerId == owner && x.TaskId == id, ct);
+        }
+        if (retryAttempt is not null)
+        {
             var hasActiveLease = await db.NoteAsrLeases.AsNoTracking().AnyAsync(l =>
-                l.OwnerId == owner && l.AttemptId == attemptId && l.Status == "Active", ct);
-            if (retryAttempt.Route != before.Route || retryAttempt.TaskId != id ||
-                retryAttempt.VersionId != before.Request.VersionId ||
-                retryAttempt.InputSha256 != before.InputSha256 ||
+                l.OwnerId == owner && l.AttemptId == retryAttempt.Id && l.Status == "Active", ct);
+            if (!AttemptIdentityMatches(before, retryAttempt) ||
                 hasActiveLease || retryAttempt.State is not ("Failed" or "Unknown" or "Queued"))
                 throw new DomainException(40901, "执行快照未处于可人工恢复状态，原记录保留");
         }
@@ -391,7 +399,12 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                 step.ExecutionEpoch = Guid.NewGuid();
             }
             state.Retries.Add(request.RetryId, fingerprint); state.StopRequested = false;
-            if (retryIntent is not null) state.RetryIntents[request.RetryId] = retryIntent;
+            if (retryIntent is not null)
+            {
+                state.AttemptId = retryIntent.AttemptId;
+                state.ExecutionMode = retryAttempt?.ExecutionMode ?? state.ExecutionMode;
+                state.RetryIntents[request.RetryId] = retryIntent;
+            }
         }, ct);
         // A recycle can land between the pre-check and the task-file commit above. Re-check
         // after the write and restore the stop marker; the retry intent itself is left intact
@@ -799,6 +812,9 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
     }
 
     private static bool AttemptMatches(NoteAsrState state, NoteAsrAttemptEntity attempt) =>
+        AttemptIdentityMatches(state, attempt) && CanExecuteAttempt(attempt);
+
+    private static bool AttemptIdentityMatches(NoteAsrState state, NoteAsrAttemptEntity attempt) =>
         attempt.OwnerId == state.Owner &&
         attempt.TaskId == state.Request.TaskId &&
         attempt.NoteId == state.NoteId &&
@@ -809,7 +825,6 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         attempt.ConsentVersion == state.RouteConsentVersion &&
         attempt.ExpectedSegments == state.Steps.Count &&
         attempt.Language == state.Request.Language &&
-        CanExecuteAttempt(attempt) &&
         (state.Route == NoteAsrRoute.Local
             ? attempt.ModelId is null && attempt.LocalModelId is not null
             : state.Request.Consent is { } consent &&

@@ -181,7 +181,9 @@ public sealed class NoteDerivedService(
     internal async Task<NoteDerivedTaskDto> ResumeForOwnerAsync(Guid owner, Guid taskId,
         CancellationToken ct)
     {
-        var state = await store.UpdateTaskAsync(owner, taskId, current =>
+        var before = await store.ReadTaskAsync(owner, taskId, ct);
+        var state = await store.UpdateCanonicalInitialTaskAsync(owner, taskId,
+            before.Request.VersionId, current =>
         {
             current.StopRequested = false;
             foreach (var step in current.Steps.Where(step =>
@@ -210,6 +212,9 @@ public sealed class NoteDerivedService(
             throw Invalid("请选择待恢复步骤，核对原目标，并确认重试可能重复计费");
 
         var lifecycle = await store.ReadTaskAsync(owner, taskId, ct);
+        if (!await store.IsCanonicalInitialAsync(owner, taskId,
+                lifecycle.Request.VersionId, ct))
+            throw Conflict("该材料版本已有当前整理链；历史重复任务不能重试或外发");
         await RequireActiveNoteAsync(owner, lifecycle.NoteId, "恢复派生处理", ct);
         using var lease = store.TryRunLease(owner, taskId);
         if (lease is null)
@@ -229,7 +234,8 @@ public sealed class NoteDerivedService(
             throw Conflict("重试目标与固定任务不一致，请新建任务");
         await ValidateDestinationAsync(request.Consent, before.Plan.Input.Images.Count > 0, ct);
 
-        var updated = await store.UpdateTaskAsync(owner, taskId, state =>
+        var updated = await store.UpdateCanonicalInitialTaskAsync(owner, taskId,
+            before.Request.VersionId, state =>
         {
             if (state.Retries.TryGetValue(request.RetryId, out var already))
             {

@@ -91,8 +91,14 @@ public sealed class NoteProcessingService(
             NoteProcessingTaskKind.Asr);
         var derivedTaskId = NoteProcessingIdentity.Task(owner, versionId,
             NoteProcessingTaskKind.Derived);
-        var asrState = hasAudio ? await TryReadAsrAsync(owner, asrTaskId, ct) : null;
-        var derivedState = await TryReadDerivedAsync(owner, derivedTaskId, ct);
+        var asrState = hasAudio
+            ? await asrTasks.TryReadInitialForVersionAsync(owner, versionId, ct)
+                ?? await TryReadAsrAsync(owner, asrTaskId, ct)
+            : null;
+        var derivedState = await derivedTasks.TryReadInitialForVersionAsync(owner, versionId, ct)
+            ?? await TryReadDerivedAsync(owner, derivedTaskId, ct);
+        if (asrState is not null) asrTaskId = asrState.Request.TaskId;
+        if (derivedState is not null) derivedTaskId = derivedState.Request.TaskId;
         var asrChain = await DescribeAsrAsync(owner, asrState, hasAudio, version, state, ct);
         var derivedChain = await DescribeDerivedAsync(owner, derivedState, hasAudio, asrState,
             version, state, ct);
@@ -158,23 +164,14 @@ public sealed class NoteProcessingService(
                 return true;
             }, ct);
 
-            try
-            {
-                _ = await asr.StopForOwnerAsync(owner,
-                    NoteProcessingIdentity.Task(owner, versionId, NoteProcessingTaskKind.Asr), ct);
-            }
-            catch (DomainException error) when (error.ErrorCode == 40401)
-            {
-            }
-            try
-            {
-                _ = await derived.StopForOwnerAsync(owner,
-                    NoteProcessingIdentity.Task(owner, versionId,
-                        NoteProcessingTaskKind.Derived), ct);
-            }
-            catch (DomainException error) when (error.ErrorCode == 40401)
-            {
-            }
+            var asrState = await asrTasks.TryReadInitialForVersionAsync(owner, versionId, ct);
+            if (asrState is not null)
+                _ = await asr.StopForOwnerAsync(owner, asrState.Request.TaskId, ct);
+
+            var derivedState = await derivedTasks.TryReadInitialForVersionAsync(owner,
+                versionId, ct);
+            if (derivedState is not null)
+                _ = await derived.StopForOwnerAsync(owner, derivedState.Request.TaskId, ct);
         }
     }
 
@@ -201,26 +198,44 @@ public sealed class NoteProcessingService(
 
     private async Task ResumeChildTasksAsync(Guid owner, Guid versionId, CancellationToken ct)
     {
-        try
+        var asrState = await asrTasks.TryReadInitialForVersionAsync(owner, versionId, ct);
+        if (asrState is { Route: not null })
         {
-            _ = await derived.ResumeForOwnerAsync(owner,
-                NoteProcessingIdentity.Task(owner, versionId, NoteProcessingTaskKind.Derived), ct);
+            var attempt = await db.NoteAsrAttempts.AsNoTracking().SingleOrDefaultAsync(x =>
+                x.OwnerId == owner && x.TaskId == asrState.Request.TaskId &&
+                x.VersionId == versionId, ct);
+            if (attempt is null || (asrState.AttemptId is { } boundAttemptId &&
+                boundAttemptId != attempt.Id))
+                throw new DomainException(40901,
+                    "转写任务缺少匹配的持久执行记录；恢复不会自动重建或重新发送，请先核对任务状态");
+
+            var activeLease = await db.NoteAsrLeases.AsNoTracking().AnyAsync(x =>
+                x.OwnerId == owner && x.AttemptId == attempt.Id && x.Status == "Active" &&
+                x.ExpiresAt > DateTimeOffset.UtcNow, ct);
+            var terminalAttempt = attempt.State is "Succeeded" or "Failed" or "Cancelled";
+            if (activeLease || !terminalAttempt &&
+                (attempt.State != "Queued" || attempt.StopRequested))
+                throw new DomainException(40901,
+                    "转写执行仍处于停止、未知或租约状态；不会自动重发，请核对分片并明确确认可能重复计费后重试");
         }
-        catch (DomainException error) when (error.ErrorCode == 40401)
-        {
-        }
-        try
+
+        var derivedState = await derivedTasks.TryReadInitialForVersionAsync(owner, versionId, ct);
+        if (derivedState is not null)
+            _ = await derived.ResumeForOwnerAsync(owner, derivedState.Request.TaskId, ct);
+
+        if (asrState is not null)
         {
             await asrTasks.WithLockAsync(owner, async lockedCt =>
             {
+                if (!await asrTasks.IsCanonicalInitialUnlockedAsync(owner,
+                        asrState.Request.TaskId, versionId, lockedCt))
+                    throw new DomainException(40901,
+                        "该材料版本已有当前转写链；历史重复任务不能恢复");
                 _ = await asrTasks.UpdateLockedAsync(owner,
-                    NoteProcessingIdentity.Task(owner, versionId, NoteProcessingTaskKind.Asr),
+                    asrState.Request.TaskId,
                     state => state.StopRequested = false, lockedCt);
                 return true;
             }, ct);
-        }
-        catch (DomainException error) when (error.ErrorCode == 40401)
-        {
         }
     }
 

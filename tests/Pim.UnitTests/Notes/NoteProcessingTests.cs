@@ -972,6 +972,16 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         Assert.True(status.Derived.TaskCreated);
         Assert.False(status.ManualStartAvailable);
 
+        var duplicateState = await DerivedTaskAsync(owner.UserId, duplicateDerivedId);
+        var duplicateRetry = await client.PostAsJsonAsync(
+            $"/api/v1/native-notes/derived-tasks/{duplicateDerivedId}/retry",
+            new RetryNoteDerivedTaskRequest(Guid.NewGuid(), owner.UserId,
+                duplicateState.Revision, [duplicateState.Steps[0].Key],
+                duplicateState.Request.Consent!, AcknowledgePossibleDuplicateCharge: true));
+        Assert.Equal(HttpStatusCode.Conflict, duplicateRetry.StatusCode);
+        Assert.Equal(duplicateState.Revision,
+            (await DerivedTaskAsync(owner.UserId, duplicateDerivedId)).Revision);
+
         var replay = await StartAsync(client, material);
         Assert.Equal(asrId, replay.Asr.TaskId);
         Assert.Equal(derivedId, replay.Derived.TaskId);
@@ -1082,6 +1092,62 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         var derived = await DerivedTaskAsync(owner.UserId, started.Derived.TaskId!.Value);
         Assert.Equal(legacy.TaskId, derived.Request.AsrTaskId);
         Assert.Equal((Asr: 1, Derived: 1), TaskCounts(owner));
+        Assert.Equal(0, host.Models.Calls);
+    }
+
+    [Fact]
+    public async Task LegacyRandomChainsAppearInListSummaryAndRecycleResumeLifecycle()
+    {
+        var owner = await OwnerAsync("legacy-random-lifecycle");
+        using var client = AuthRegistrationTestHost.Authed(host.Factory, owner.AccessToken);
+        _ = await ConfigureAsync(client, auto: false);
+        var material = await CompleteMaterialAsync(owner, client, withAudio: true);
+
+        using var scope = host.Factory.Services.CreateScope();
+        var materials = scope.ServiceProvider.GetRequiredService<NoteMaterialUploadStore>();
+        var asrService = scope.ServiceProvider.GetRequiredService<NoteAsrService>();
+        var version = await materials.GetAsync(owner.UserId, material.VersionId,
+            CancellationToken.None);
+        var legacyRequest = await asrService.BuildDefaultRequestForProcessingAsync(owner.UserId,
+            version, confirmed: true, CancellationToken.None) with { TaskId = Guid.NewGuid() };
+        var legacyAsr = await Data<NoteAsrTaskDto>(await client.PostAsJsonAsync(
+            "/api/v1/native-notes/asr-tasks", legacyRequest));
+        var started = await StartAsync(client, material);
+
+        var duplicateDerivedId = Guid.NewGuid();
+        await AddLegacyDuplicateAsync(owner.UserId, started.Derived.TaskId!.Value,
+            duplicateDerivedId, material.VersionId, derived: true, minuteOffset: -30);
+        var uniqueUpdateTime = DateTimeOffset.UtcNow.AddYears(-1);
+        var derivedPath = Path.Combine(host.NativeNotesRoot, "derived",
+            owner.UserId.ToString("D"), "tasks", duplicateDerivedId.ToString("D") + ".json");
+        var derivedJson = JsonNode.Parse(await File.ReadAllTextAsync(derivedPath))!.AsObject();
+        derivedJson["updatedAt"] = uniqueUpdateTime.ToString("O");
+        await File.WriteAllTextAsync(derivedPath, derivedJson.ToJsonString(Json));
+
+        var canonicalDerived = await DerivedStore().TryReadInitialForVersionAsync(
+            owner.UserId, material.VersionId, CancellationToken.None);
+        Assert.Equal(duplicateDerivedId, canonicalDerived?.Request.TaskId);
+        var directory = await Data<NativeNoteDirectoryPageDto>(
+            await client.GetAsync("/api/v1/native-notes/directory?limit=100"));
+        var summary = Assert.Single(directory.Items,
+            item => item.NoteId == material.NoteId).Processing;
+        Assert.NotEqual(NoteProcessingChainState.PendingStart, summary.TranscriptionState);
+        Assert.Equal(uniqueUpdateTime, summary.OrganizationUpdatedAt);
+        Assert.Equal(legacyAsr.TaskId, started.Asr.TaskId);
+
+        var processing = scope.ServiceProvider.GetRequiredService<NoteProcessingService>();
+        await processing.StopForRecycleAsync(owner.UserId, material.NoteId,
+            [material.VersionId], CancellationToken.None);
+        Assert.True((await AsrTaskAsync(owner.UserId, legacyAsr.TaskId)).StopRequested);
+        Assert.True((await DerivedTaskAsync(owner.UserId, duplicateDerivedId)).StopRequested);
+
+        await processing.MarkRestoredAsync(owner.UserId, material.NoteId, CancellationToken.None);
+        var resumePlan = await PlanAsync(client, material);
+        _ = await Data<NoteProcessingStatusDto>(await client.PostAsJsonAsync(
+            Processing + "/start", new StartNoteProcessingRequest(material.NoteId,
+                material.VersionId, Consent(resumePlan))));
+        Assert.False((await AsrTaskAsync(owner.UserId, legacyAsr.TaskId)).StopRequested);
+        Assert.False((await DerivedTaskAsync(owner.UserId, duplicateDerivedId)).StopRequested);
         Assert.Equal(0, host.Models.Calls);
     }
 
@@ -1777,7 +1843,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
     {
         var owner = await OwnerAsync("recycle-stop");
         using var client = AuthRegistrationTestHost.Authed(host.Factory, owner.AccessToken);
-        _ = await ConfigureAsync(client, auto: true);
+        _ = await ConfigureAsync(client, auto: true, cloudRoute: true);
         host.Models.Reset();
         var material = await CompleteMaterialAsync(owner, client, withAudio: true);
         var started = await StatusAsync(client, material.NoteId, material.VersionId);
@@ -1792,6 +1858,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         using var scope = host.Factory.Services.CreateScope();
         var processing = scope.ServiceProvider.GetRequiredService<NoteProcessingService>();
         var processingStore = scope.ServiceProvider.GetRequiredService<NoteProcessingStore>();
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
         await processing.StopForRecycleAsync(owner.UserId, material.NoteId,
             [material.VersionId], CancellationToken.None);
 
@@ -1799,7 +1866,13 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
             started.ProcessingId, CancellationToken.None);
         Assert.True(stoppedRecord.RecycleStopped);
         Assert.False(stoppedRecord.ResumePending);
-        Assert.True((await AsrTaskAsync(owner.UserId, asrTaskId)).StopRequested);
+        var stoppedAsr = await AsrTaskAsync(owner.UserId, asrTaskId);
+        Assert.True(stoppedAsr.StopRequested);
+        Assert.NotNull(stoppedAsr.AttemptId);
+        var stoppedAttempt = await db.NoteAsrAttempts.AsNoTracking().SingleAsync(x =>
+            x.OwnerId == owner.UserId && x.Id == stoppedAsr.AttemptId);
+        Assert.True(stoppedAttempt.StopRequested);
+        Assert.Equal("Unknown", stoppedAttempt.State);
         var stoppedDerived = await DerivedTaskAsync(owner.UserId, derivedTaskId);
         Assert.True(stoppedDerived.StopRequested);
         Assert.DoesNotContain(stoppedDerived.Steps,
@@ -1879,14 +1952,43 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
                 jobOwner == owner.UserId);
 
         var resumePlan = await PlanAsync(client, material);
-        _ = await Data<NoteProcessingStatusDto>(await client.PostAsJsonAsync(Processing + "/start",
-            new StartNoteProcessingRequest(material.NoteId, material.VersionId, Consent(resumePlan))));
+        var resumeRequest = new StartNoteProcessingRequest(material.NoteId, material.VersionId,
+            Consent(resumePlan));
+        var asrTaskPath = Path.Combine(host.NativeNotesRoot, "asr-tasks",
+            owner.UserId.ToString("D"), asrTaskId.ToString("D") + ".json");
+        var interruptedAsr = JsonNode.Parse(await File.ReadAllTextAsync(asrTaskPath))!.AsObject();
+        interruptedAsr["attemptId"] = null;
+        await File.WriteAllTextAsync(asrTaskPath, interruptedAsr.ToJsonString(Json));
+        var blockedResume = await client.PostAsJsonAsync(Processing + "/start", resumeRequest);
+        Assert.Equal(HttpStatusCode.Conflict, blockedResume.StatusCode);
+        Assert.True((await StatusAsync(client, material.NoteId, material.VersionId)).ResumePending);
+        Assert.True((await AsrTaskAsync(owner.UserId, asrTaskId)).StopRequested);
+        Assert.True((await DerivedTaskAsync(owner.UserId, derivedTaskId)).StopRequested);
+        var blockedAttempt = await db.NoteAsrAttempts.AsNoTracking().SingleAsync(x =>
+            x.OwnerId == owner.UserId && x.Id == stoppedAsr.AttemptId);
+        Assert.Equal("Unknown", blockedAttempt.State);
+        Assert.True(blockedAttempt.StopRequested);
+
+        var retryAsr = await client.PostAsJsonAsync(
+            $"/api/v1/native-notes/asr-tasks/{asrTaskId}/retry",
+            new RetryNoteAsrRequest(Guid.NewGuid(), owner.UserId, stoppedAsr.Revision, [0],
+                stoppedAsr.Request.Consent, AcknowledgePossibleDuplicateCharge: true));
+        Assert.Equal(HttpStatusCode.OK, retryAsr.StatusCode);
+        var retryResult = await Data<NoteAsrTaskDto>(retryAsr);
+        Assert.False(retryResult.StopRequested);
+        Assert.Equal(stoppedAsr.AttemptId, retryResult.AttemptId);
+        _ = await Data<NoteProcessingStatusDto>(await client.PostAsJsonAsync(
+            Processing + "/start", resumeRequest));
         var resumed = await StatusAsync(client, material.NoteId, material.VersionId);
         Assert.False(resumed.ResumePending);
         Assert.False(resumed.RecycleStopped);
         Assert.False((await AsrTaskAsync(owner.UserId, asrTaskId)).StopRequested);
         var resumedDerived = await DerivedTaskAsync(owner.UserId, derivedTaskId);
         Assert.False(resumedDerived.StopRequested);
+        var resumedAttempt = await db.NoteAsrAttempts.AsNoTracking().SingleAsync(x =>
+            x.OwnerId == owner.UserId && x.Id == stoppedAsr.AttemptId);
+        Assert.Equal("Queued", resumedAttempt.State);
+        Assert.False(resumedAttempt.StopRequested);
         Assert.DoesNotContain(resumedDerived.Steps,
             step => step.Current.Status == "Cancelled" &&
                 step.Current.ErrorCode == "stopped_by_user");

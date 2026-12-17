@@ -128,6 +128,14 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         return initial?.Request.TaskId == taskId;
     }
 
+    /// <summary>Checks the initial chain while the caller already holds the owner-wide store lease.</summary>
+    internal async Task<bool> IsCanonicalInitialLockedAsync(Guid owner, Guid taskId,
+        Guid versionId, CancellationToken ct)
+    {
+        var initial = await TryReadInitialUnlockedAsync(owner, versionId, ct);
+        return initial?.Request.TaskId == taskId;
+    }
+
     private async Task<NoteDerivedTaskState?> TryReadInitialUnlockedAsync(Guid owner,
         Guid versionId, CancellationToken ct)
     {
@@ -214,6 +222,15 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         Action<NoteDerivedTaskState> update, CancellationToken ct)
     {
         await using var lease = await LockAsync(owner, ct);
+        return await UpdateTaskUnlockedAsync(owner, taskId, update, ct);
+    }
+
+    internal async Task<NoteDerivedTaskState> UpdateCanonicalInitialTaskAsync(Guid owner,
+        Guid taskId, Guid versionId, Action<NoteDerivedTaskState> update, CancellationToken ct)
+    {
+        await using var lease = await LockAsync(owner, ct);
+        if (!await IsCanonicalInitialLockedAsync(owner, taskId, versionId, ct))
+            throw Conflict("该材料版本已有当前整理链；历史重复任务不能重试或外发");
         return await UpdateTaskUnlockedAsync(owner, taskId, update, ct);
     }
 
