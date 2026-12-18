@@ -56,8 +56,8 @@ beforeEach(() => {
     receiptId: 'purge-receipt-1', operationId: 'stable-note-request', action: 'purge',
     succeeded: 1, failed: 0, sourcePending: 1,
     items: [
-      { domain: 'notes', id: note.id, title: note.title, status: 'success', message: '已永久删除' },
-      { domain: 'file', id: file.id, title: file.title, status: 'source_pending', message: '来源网盘待确认' },
+      { index: 0, domain: 'note', id: note.id, title: note.title, status: 'success', action: 'purge', source: 'builtin', message: '已永久删除', errorCode: null },
+      { index: 1, domain: 'file', id: file.id, title: file.title, status: 'source_pending', action: 'purge', source: 'onedrive', message: '来源网盘待确认', errorCode: null },
     ],
   })
   vi.mocked(getNativeNoteRestoreRetryState).mockResolvedValue({
@@ -243,7 +243,7 @@ describe('Q03 unified recycle bin', () => {
       .mockResolvedValueOnce({
         receiptId: 'purge-receipt-2', operationId: 'stable-note-request', action: 'purge',
         succeeded: 1, failed: 0, sourcePending: 0,
-        items: [{ domain: 'note', id: note.id, title: note.title, status: 'success', message: '已永久删除' }],
+        items: [{ index: 0, domain: 'note', id: note.id, title: note.title, status: 'success', action: 'purge', source: 'builtin', message: '已永久删除', errorCode: null }],
       })
 
     renderPage()

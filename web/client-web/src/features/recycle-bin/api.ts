@@ -7,26 +7,9 @@ export type UnifiedRecycleBinPage = components['schemas']['UnifiedRecycleBinPage
 export type UnifiedRecycleBinRestoreItem = components['schemas']['UnifiedRecycleBinRestoreItem']
 export type UnifiedRecycleBinRestoreResult = components['schemas']['UnifiedRecycleBinRestoreResultDto']
 export type UnifiedRecycleBinRestoreResponse = components['schemas']['UnifiedRecycleBinRestoreResponse']
-export type RecycleBinPurgeRequest = {
-  items: Array<{ domain: string; id: string; expectedDeletedAt: string }>
-  operationId: string
-}
-export type RecycleBinItemResult = {
-  domain: string
-  id: string
-  title: string
-  status: string
-  message?: string | null
-}
-export type RecycleBinBatchReceipt = {
-  receiptId: string
-  operationId?: string | null
-  action: string
-  succeeded: number
-  failed: number
-  sourcePending: number
-  items: RecycleBinItemResult[]
-}
+export type RecycleBinPurgeRequest = components['schemas']['RecycleBinPurgeRequest']
+export type RecycleBinItemResult = components['schemas']['RecycleBinItemResultDto']
+export type RecycleBinBatchReceipt = components['schemas']['RecycleBinBatchReceiptDto']
 export type NativeNoteRestoreRetryState = {
   note: NativeNoteComponents['schemas']['NativeNoteMcpDetailDto']
   operation: NativeNoteComponents['schemas']['NativeNoteMcpOperationStatusDto']
