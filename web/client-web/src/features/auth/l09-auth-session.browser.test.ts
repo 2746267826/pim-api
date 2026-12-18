@@ -498,6 +498,8 @@ describe.skipIf(!browserPath && !process.env.CI)('L09 Web 会话与账号隔离 
 
       await signIn(retained, harness.account('B', 'beta'))
       await waitForIdentity(retained, harness.account('B', 'beta').displayName)
+      // The signing-in tab gets its identity from /login. Only the peer confirms it via /me.
+      await waitForIdentity(peer, harness.account('B', 'beta').displayName)
       expect(requests('B').filter((request) =>
         request.path === '/api/v1/auth/me' && request.accessAccount === 'beta' &&
         request.status === 200)).toHaveLength(1)

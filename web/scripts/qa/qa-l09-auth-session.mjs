@@ -852,6 +852,7 @@ export async function runL09Acceptance({ webBase, outputDir, browser } = {}) {
 
         await signIn(retained, harness.account('B', 'beta'))
         await waitForIdentity(retained, harness.account('B', 'beta').displayName)
+        await waitForIdentity(peer, harness.account('B', 'beta').displayName)
         assert.equal(harness.requests('B').filter((request) =>
           request.path === '/api/v1/auth/me' && request.accessAccount === 'beta' &&
           request.status === 200).length, 1)
