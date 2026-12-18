@@ -221,7 +221,8 @@ describe('Q03 unified recycle bin', () => {
     expect(screen.getByText('将永久删除 2 项，成功后无法从 PIM 回收站恢复。')).toBeTruthy()
     const confirmationInput = screen.getAllByRole('textbox')[0]
     expect(confirmationInput).toBeTruthy()
-    expect(screen.getByRole('button', { name: '永久删除' })).toBeDisabled()
+    const confirmationButton = screen.getByRole('button', { name: '永久删除' })
+    expect((confirmationButton as HTMLButtonElement).disabled).toBe(true)
 
     fireEvent.change(confirmationInput, { target: { value: '永久删除' } })
     fireEvent.click(screen.getByRole('button', { name: '永久删除' }))
