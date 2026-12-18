@@ -2581,10 +2581,6 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("deleted_at");
 
-                    b.Property<Guid?>("DeleteGroupId")
-                        .HasColumnType("uuid")
-                        .HasColumnName("delete_group_id");
-
                     b.Property<string>("DisplayName")
                         .HasMaxLength(100)
                         .HasColumnType("character varying(100)")
@@ -5266,6 +5262,10 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.Property<DateTimeOffset?>("DeletedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("deleted_at");
+
+                    b.Property<Guid?>("DeleteGroupId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("delete_group_id");
 
                     b.Property<string>("Etag")
                         .HasMaxLength(255)
