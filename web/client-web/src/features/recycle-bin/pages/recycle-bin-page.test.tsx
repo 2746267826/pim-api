@@ -180,4 +180,22 @@ describe('Q03 unified recycle bin', () => {
     await waitFor(() => expect(getNativeNoteRestoreRetryState).toHaveBeenCalledTimes(1))
     expect(restoreUnifiedRecycleBin).toHaveBeenCalledTimes(1)
   })
+
+  it('shows folder restore as unverified without offering a retry', async () => {
+    const folder: UnifiedRecycleBinItem = {
+      domain: 'files', type: 'folder', id: 'folder-1', title: '资料夹', recycledAt: '2026-12-10T06:00:00Z',
+      location: '/资料夹', source: 'onedrive', affectedCount: 2, revision: null, sourceAccount: '工作账号', restoreScope: 'pim-soft-delete-only',
+    }
+    vi.mocked(getUnifiedRecycleBin).mockResolvedValueOnce({ page: 1, pageSize: 50, totalCount: 1, items: [folder] })
+    vi.mocked(restoreUnifiedRecycleBin).mockResolvedValueOnce({
+      results: [{ domain: 'files', type: 'folder', id: folder.id, status: 'not_verified', message: '无法安全恢复文件夹', replayed: false, restoreScope: 'pim-soft-delete-only' }],
+    })
+
+    renderPage()
+    await screen.findByText('资料夹')
+    fireEvent.click(screen.getByRole('button', { name: '恢复' }))
+    await waitFor(() => expect(restoreUnifiedRecycleBin).toHaveBeenCalledTimes(1))
+    expect(screen.getByText('暂未验证')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull()
+  })
 })

@@ -307,17 +307,18 @@ export function RecycleBinPage() {
               const pending = result.status === 'source_pending'
               const unknown = result.status === 'unknown'
               const conflict = result.status === 'conflict'
+              const notVerified = result.status === 'not_verified'
               const canRestoreAsCopy = conflict && (
                 (result.domain === 'calendar' && result.type === 'event')
                 || (result.domain === 'tasks' && result.type === 'task')
               )
               return (
                 <div key={recycleBinKey(result) + '-' + result.message} className="flex flex-wrap items-center gap-2 text-[13px]">
-                  <StatusBadge tone={succeeded ? 'ok' : pending || unknown || conflict ? 'warn' : 'crit'} dot={false} size="xs">
-                    {succeeded ? '已恢复' : pending ? '来源待处理' : unknown ? '状态待确认' : conflict ? '恢复冲突' : '失败'}
+                  <StatusBadge tone={succeeded ? 'ok' : pending || unknown || conflict || notVerified ? 'warn' : 'crit'} dot={false} size="xs">
+                    {succeeded ? '已恢复' : pending ? '来源待处理' : unknown ? '状态待确认' : conflict ? '恢复冲突' : notVerified ? '暂未验证' : '失败'}
                   </StatusBadge>
                   <span className="min-w-0 flex-1 truncate text-text-2">{result.message}</span>
-                  {!succeeded && (
+                  {!succeeded && !notVerified && (
                     conflict
                       ? canRestoreAsCopy && (
                         <Button variant="secondary" size="sm" disabled={restore.isPending} onClick={() => restoreConflictAsCopy(result)}>

@@ -207,6 +207,16 @@ public sealed class FileWriteService
                 "文件夹缺少删除时间，无法识别级联删除范围，文件夹及子项保持在回收站");
         }
 
+        if (item.ItemType == "folder")
+        {
+            // FileItemEntity currently has no stable delete-operation identity. DeletedAt
+            // alone cannot distinguish a child deleted independently at the same instant
+            // from a child marked by this folder deletion. Refuse before touching the
+            // provider so a folder restore can never resurrect an unrelated descendant.
+            throw new DomainException(5342,
+                "文件夹缺少稳定删除组标识，暂不能安全恢复；文件夹及子项保持在回收站");
+        }
+
         var session = await _sessions.OpenAsync(provider, ct);
         if (session.Writer is IRestorableFileItemWriter restorable) await restorable.RestoreItemAsync(item.ExternalFileId, ct);
         if (!await RemoteItemExistsAsync(session, item.ExternalFileId, ct))
@@ -214,84 +224,13 @@ public sealed class FileWriteService
             throw new DomainException(5340, "文件已在网盘端删除，无法恢复");
         }
 
-        // 目录的子孙是随父目录一起级联软删的，恢复时必须整树恢复，
-        // 否则会出现「父目录可见、子项仍是删除态」的残缺树。
-        // 只恢复 DeletedAt 与父目录**完全相同**的子孙：那是同一次级联的标记，
-        // 早先被单独删除的子项（DeletedAt 不同）不应被顺带复活。
-        // 历史数据若缺少 DeletedAt，会在访问 provider 前失败，避免只恢复父目录。
-        var cascadeDeletedAt = item.DeletedAt;
-        var restoredCount = 1;
-        if (item.ItemType == "folder" && cascadeDeletedAt is { } deletedAt)
-        {
-            restoredCount += await RestoreCascadeDescendantsAsync(
-                provider.Id, item.Path, deletedAt, session, ct);
-        }
-
         item.IsDeleted = false;
         item.DeletedAt = null;
         item.SyncedAt = _clock.GetUtcNow();
         await _db.SaveChangesAsync(ct);
         await RecordAuditAsync("files.restore", item.Id, ct);
-        _logger?.LogInformation(
-            "Files restore: item {ItemId} restored with {Descendants} cascade descendant(s)",
-            item.Id, restoredCount - 1);
+        _logger?.LogInformation("Files restore: item {ItemId} restored", item.Id);
         return new FileWriteResult(item.Id, item.Path);
-    }
-
-    /// <summary>
-    /// 恢复随 <paramref name="folderPath"/> 同一次级联删除的子孙。
-    ///
-    /// 只恢复 DeletedAt 与父目录级联删除时间完全匹配的子孙。缺失时间的历史数据
-    /// 没有足够信息识别同一删除组，保持子项删除态。恢复前也会逐个确认远端仍存在。
-    /// </summary>
-    private async Task<int> RestoreCascadeDescendantsAsync(
-        Guid providerId,
-        string folderPath,
-        DateTimeOffset cascadeDeletedAt,
-        IFileProviderSession session,
-        CancellationToken ct)
-    {
-        var prefix = folderPath.TrimEnd('/') + "/";
-        var query = _db.Set<FileItemEntity>()
-            .Where(row => row.ProviderId == providerId
-                && row.Path.StartsWith(prefix)
-                && row.IsDeleted
-                && row.DeletedAt == cascadeDeletedAt);
-
-        var descendants = await query.ToListAsync(ct);
-        if (descendants.Count == 0)
-        {
-            return 0;
-        }
-
-        // 目录内的项数量可观时会放大远端调用，但仍以正确性优先：
-        // 只有确认远端存在的项才恢复，其余保持删除态。
-        var missingRemote = new List<FileItemEntity>();
-        foreach (var descendant in descendants)
-        {
-            if (!await RemoteItemExistsAsync(session, descendant.ExternalFileId, ct))
-            {
-                missingRemote.Add(descendant);
-            }
-        }
-
-        var restorable = descendants.Except(missingRemote).ToList();
-        var now = _clock.GetUtcNow();
-        foreach (var descendant in restorable)
-        {
-            descendant.IsDeleted = false;
-            descendant.DeletedAt = null;
-            descendant.SyncedAt = now;
-        }
-
-        if (missingRemote.Count > 0)
-        {
-            _logger?.LogInformation(
-                "Files restore: {Missing} of {Total} descendants are gone remotely and stay deleted",
-                missingRemote.Count, descendants.Count);
-        }
-
-        return restorable.Count;
     }
 
     /// <summary>远端项是否仍存在。</summary>

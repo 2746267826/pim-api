@@ -112,8 +112,8 @@ public sealed class UnifiedRecycleBinService(
                     ? "failed"
                     : "unknown";
                 logger.LogWarning(
-                    "Recycle-bin note restore ended in {OperationStatus} with code {ErrorCode}",
-                    status, error.ErrorCode);
+                    "Recycle-bin note restore ended in {OperationStatus} with code {ErrorCode}: {FailureReason}",
+                    status, error.ErrorCode, SafeFailureReason(error.Message, error.ErrorCode));
                 results.Add(new UnifiedRecycleBinRestoreResultDto(
                     item.Domain, item.Type, item.Id, status, error.Message));
             }
@@ -122,12 +122,14 @@ public sealed class UnifiedRecycleBinService(
                 var status = error.ErrorCode switch
                 {
                     5340 => "source_pending",
+                    5341 or 5342 => "not_verified",
                     2020 => "conflict",
                     _ => "failed",
                 };
                 logger.LogWarning(
-                    "Recycle-bin restore failed for {Domain}/{ItemType} with code {ErrorCode}",
-                    item.Domain, item.Type, error.ErrorCode);
+                    "Recycle-bin restore failed for {Domain}/{ItemType} with code {ErrorCode}: {FailureReason}",
+                    item.Domain, item.Type, error.ErrorCode,
+                    SafeFailureReason(error.Message, error.ErrorCode));
                 results.Add(new UnifiedRecycleBinRestoreResultDto(
                     item.Domain, item.Type, item.Id,
                     status, error.Message));
@@ -135,8 +137,9 @@ public sealed class UnifiedRecycleBinService(
             catch (Exception error) when (error is not OperationCanceledException)
             {
                 logger.LogError(
-                    "Recycle-bin restore failed for {Domain}/{ItemType} ({FailureType})",
-                    item.Domain, item.Type, error.GetType().Name);
+                    "Recycle-bin restore failed for {Domain}/{ItemType} ({FailureType}): {FailureReason}",
+                    item.Domain, item.Type, error.GetType().Name,
+                    SafeFailureReason(error.Message, 500));
                 results.Add(new UnifiedRecycleBinRestoreResultDto(
                     item.Domain, item.Type, item.Id, "failed", "恢复失败，请稍后重试"));
             }
@@ -171,10 +174,15 @@ public sealed class UnifiedRecycleBinService(
                     : "pim-soft-delete-only";
                 if (!fileState.IsDeleted)
                 {
-                    var message = isPimLocal
-                        ? "该项已在 PIM 内置存储恢复，可能由文件夹恢复操作一并恢复"
-                        : "该项已不在 PIM 侧回收站；来源网盘状态仍需在来源网盘确认";
-                    return new(domain, type, item.Id, "succeeded", message, false, restoreScope);
+                    if (isPimLocal)
+                    {
+                        return new(domain, type, item.Id, "succeeded",
+                            "该项已在 PIM 内置存储恢复，可能由其他操作一并恢复", false, restoreScope);
+                    }
+
+                    return new(domain, type, item.Id, "source_pending",
+                        "该项已不在 PIM 侧回收站；OneDrive/Google Drive 来源回收站状态仍需在来源网盘确认",
+                        false, restoreScope);
                 }
 
                 if (!isPimLocal)
@@ -282,6 +290,16 @@ public sealed class UnifiedRecycleBinService(
         var normalized = domain.Trim().ToLowerInvariant();
         if (normalized is "notes" or "files" or "tasks" or "calendar") return normalized;
         throw new DomainException(40001, "domain 只支持 notes、files、tasks、calendar 或 all");
+    }
+
+    private static string SafeFailureReason(string? message, int errorCode)
+    {
+        var sanitized = string.IsNullOrWhiteSpace(message)
+            ? "未提供具体原因"
+            : NoteErrorSanitizer.SanitizeOperationMessage(message, errorCode);
+        var compact = string.Join(' ', sanitized.Split((char[]?)null,
+            StringSplitOptions.RemoveEmptyEntries));
+        return compact.Length <= 256 ? compact : compact[..256];
     }
 }
 
