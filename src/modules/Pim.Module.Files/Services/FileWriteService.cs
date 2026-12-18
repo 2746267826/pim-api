@@ -124,6 +124,47 @@ public sealed class FileWriteService
     public async Task DeleteToTrashAsync(Guid itemId, CancellationToken ct = default)
     {
         var (item, provider) = await LoadConnectedItemAsync(itemId, ct);
+        var deleteGroupId = Guid.NewGuid();
+        if (provider.Provider != LocalFileProvider.Key || !_db.Database.IsNpgsql())
+        {
+            await DeleteToTrashCoreAsync(item, provider, deleteGroupId, ct);
+            return;
+        }
+
+        // Take the same lock as the local snapshot before changing the catalog. Keep
+        // the caller's tracked folder and children on success (AdvisoryLock.RunAsync
+        // clears them even on the first attempt). Discard only a failed attempt.
+        var key = FileRecycleLock.KeyFor(UserId, provider.Id);
+        await _db.Database.CreateExecutionStrategy().ExecuteAsync(async token =>
+        {
+            await using var transaction = await _db.Database.BeginTransactionAsync(token);
+            await _db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock({key})", token);
+            var entry = _db.Entry(item);
+            await entry.ReloadAsync(token);
+            if (entry.State == EntityState.Detached || item.ProviderId != provider.Id)
+                throw new DomainException(5104, "文件不存在");
+            // A retry after a lost COMMIT response may already own this exact deletion.
+            if (item.IsDeleted && item.DeleteGroupId == deleteGroupId) return;
+            if (item.IsDeleted) throw new DomainException(5104, "文件不存在");
+            try
+            {
+                await DeleteToTrashCoreAsync(item, provider, deleteGroupId, token);
+                await transaction.CommitAsync(token);
+            }
+            catch
+            {
+                _db.ChangeTracker.Clear();
+                throw;
+            }
+        }, ct);
+    }
+
+    private async Task DeleteToTrashCoreAsync(
+        FileItemEntity item,
+        FileProviderEntity provider,
+        Guid deleteGroupId,
+        CancellationToken ct)
+    {
         // 删除根项会把整盘软删，且远端 DELETE 根没有任何意义
         if (item.Path == "/")
         {
@@ -134,7 +175,6 @@ public sealed class FileWriteService
         // 远端 DELETE 把文件移入网盘自身回收站；本地软删提供 PIM 回收站语义
         await session.Writer.DeleteItemAsync(item.ExternalFileId, ct);
         var now = _clock.GetUtcNow();
-        var deleteGroupId = Guid.NewGuid();
         item.IsDeleted = true;
         item.DeletedAt = now;
         item.DeleteGroupId = deleteGroupId;

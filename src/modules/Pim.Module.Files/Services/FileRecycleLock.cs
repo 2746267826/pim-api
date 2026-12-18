@@ -1,9 +1,9 @@
 namespace Pim.Module.Files.Services;
 
 /// <summary>
-/// Advisory-lock key shared by the direct file restore path and the unified
-/// recycle-bin purge path. Serializing by provider keeps a folder purge from
-/// racing a child restore while avoiding a global lock for every account.
+/// Provider-scoped advisory key for file restores and local sync, trash, file purge
+/// and note-attachment purge. Acquire it before files.lock and hold it through the
+/// index commit so old catalog snapshots cannot revive retired handles.
 /// </summary>
 public static class FileRecycleLock
 {
