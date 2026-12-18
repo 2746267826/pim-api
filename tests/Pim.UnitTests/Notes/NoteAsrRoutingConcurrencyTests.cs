@@ -98,6 +98,7 @@ public sealed class NoteAsrRoutingConcurrencyTests
         await NoteDerivedFixture.UploadAsync(materials, owner, material);
         var taskId = Guid.NewGuid();
         var attemptId = Guid.NewGuid();
+        var routeRevision = Guid.NewGuid();
         var inputSha = NoteMaterialManifestValidator.Hash(material.Request.InputJson);
         var now = DateTimeOffset.UtcNow;
         await using (var db = NewDb(owner))
@@ -110,7 +111,7 @@ public sealed class NoteAsrRoutingConcurrencyTests
                 Id = attemptId, OwnerId = owner, TaskId = taskId, NoteId = material.NoteId,
                 VersionId = material.Request.VersionId, InputSha256 = inputSha, Route = NoteAsrRoute.Local,
                 State = "Queued", Language = "zh", ExpectedSegments = 3, LocalModelId = "local-model",
-                LocalModelRevision = "r1", ConfigRevision = Guid.NewGuid(), ConsentVersion = "consent-local"
+                LocalModelRevision = "r1", ConfigRevision = routeRevision, ConsentVersion = "consent-local"
             });
             await db.SaveChangesAsync();
         }
@@ -120,7 +121,7 @@ public sealed class NoteAsrRoutingConcurrencyTests
             Request = new StartNoteAsrRequest(taskId, owner, material.Request.VersionId, null, "zh"),
             Fingerprint = new string('b', 64), NoteId = material.NoteId, InputSha256 = inputSha,
             ManifestSha256 = new string('c', 64), AttemptId = attemptId, Route = NoteAsrRoute.Local,
-            RouteConfigRevision = Guid.NewGuid(), RouteConsentVersion = "consent-local",
+            RouteConfigRevision = routeRevision, RouteConsentVersion = "consent-local",
             Steps = Enumerable.Range(0, 3).Select(i => new NoteAsrStep
             {
                 Index = i, RecordingId = material.RecordingId, RecordingSegment = 1, ChunkIndex = i,

@@ -1006,7 +1006,10 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         var owner = await OwnerAsync("auto-version-race");
         using var client = AuthRegistrationTestHost.Authed(host.Factory, owner.AccessToken);
         _ = await ConfigureAsync(client, auto: false);
-        var first = await CompleteMaterialAsync(owner, client, withAudio: true);
+        var first = NoteDerivedFixture.CreateMaterial(withAudio: true);
+        await NoteDerivedFixture.UploadAsync(
+            host.Factory.Services.GetRequiredService<NoteMaterialUploadStore>(),
+            owner.UserId, first);
         _ = await SetAutoProcessingAsync(client, true);
         var next = CreateNextMaterial(first);
         var processingStore = host.Factory.Services.GetRequiredService<NoteProcessingStore>();
@@ -1980,7 +1983,8 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
             $"/api/v1/native-notes/asr-tasks/{asrTaskId}/retry",
             new RetryNoteAsrRequest(Guid.NewGuid(), owner.UserId, stoppedAsr.Revision, [0],
                 stoppedAsr.Request.Consent, AcknowledgePossibleDuplicateCharge: true));
-        Assert.Equal(HttpStatusCode.OK, retryAsr.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, retryAsr.StatusCode,
+            await retryAsr.Content.ReadAsStringAsync());
         var retryResult = await Data<NoteAsrTaskDto>(retryAsr);
         Assert.False(retryResult.StopRequested);
         Assert.Equal(stoppedAsr.AttemptId, retryResult.AttemptId);
@@ -2750,7 +2754,10 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         var owner = await OwnerAsync("target-policy-plan-race");
         using var client = AuthRegistrationTestHost.Authed(host.Factory, owner.AccessToken);
         var defaults = await ConfigureAsync(client, auto: false);
-        var material = await CompleteMaterialAsync(owner, client, withAudio: true);
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: true);
+        await NoteDerivedFixture.UploadAsync(
+            host.Factory.Services.GetRequiredService<NoteMaterialUploadStore>(),
+            owner.UserId, material);
         _ = await SetAutoProcessingAsync(client, true);
 
         var service = host.Factory.Services.GetRequiredService<NoteProcessingService>();
