@@ -89,6 +89,67 @@ public sealed class RecycleBinEndpointsTests : IDisposable
     }
 
     [Fact]
+    public async Task CalendarImpactCountsOnlyMembersOfTheSelectedBookAndDeletionGroup()
+    {
+        PimDbContext.RegisterModuleAssembly(typeof(CalendarEntity).Assembly);
+        var session = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "q03-impact");
+        using var client = AuthRegistrationTestHost.Authed(_factory, session.AccessToken);
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        var deletedAt = DateTimeOffset.UtcNow;
+        var group = Guid.NewGuid();
+        var earlier = Guid.NewGuid();
+        CalendarEntity Book() => new()
+        {
+            UserId = session.UserId, Name = "同名日历", Kind = "calendar",
+            DeletedAt = deletedAt, DeletedByOperationId = group
+        };
+        EventEntity Member(CalendarEntity book, Guid operation) => new()
+        {
+            Calendar = book, CalendarId = book.Id, Uid = Guid.NewGuid().ToString("N"),
+            Title = "已回收日程", DtStart = deletedAt, DtEnd = deletedAt.AddHours(1),
+            DeletedAt = deletedAt, DeletedByOperationId = operation
+        };
+        TaskEntity DeletedTask() => new()
+        {
+            UserId = session.UserId, Uid = Guid.NewGuid().ToString("N"), Title = "批量回收任务",
+            DeletedAt = deletedAt, DeletedByOperationId = earlier
+        };
+        TaskEntity BookTask(CalendarEntity book, Guid operation) => new()
+        {
+            UserId = session.UserId, Calendar = book, CalendarId = book.Id,
+            Uid = Guid.NewGuid().ToString("N"), Title = "任务本成员",
+            DeletedAt = deletedAt, DeletedByOperationId = operation
+        };
+
+        // One deletion operation can contain multiple books and independent items.
+        var first = Book();
+        var second = Book();
+        var taskBook = new CalendarEntity
+        {
+            UserId = session.UserId, Name = "任务本", Kind = "task",
+            DeletedAt = deletedAt, DeletedByOperationId = group
+        };
+        var independent = new[] { Member(first, earlier), Member(first, earlier) };
+        var tasks = new[] { DeletedTask(), DeletedTask() };
+        db.AddRange(first, second, taskBook, Member(first, group), Member(second, group),
+            Member(second, group), BookTask(taskBook, group), BookTask(taskBook, group));
+        db.AddRange(independent);
+        db.AddRange(tasks);
+        await db.SaveChangesAsync();
+
+        var page = (await client.GetFromJsonAsync<ApiResponse<UnifiedRecycleBinPageDto>>(
+            "/api/v1/recycle-bin"))!.Data!;
+        Assert.Equal(7, page.TotalCount);
+        var counts = page.Items.ToDictionary(item => item.Id, item => item.AffectedCount);
+        Assert.Equal(2, counts[first.Id]);
+        Assert.Equal(3, counts[second.Id]);
+        Assert.Equal(3, counts[taskBook.Id]);
+        Assert.All(independent, item => Assert.Equal(1, counts[item.Id]));
+        Assert.All(tasks, item => Assert.Equal(1, counts[item.Id]));
+    }
+
+    [Fact]
     public async Task Purge_SameOperationIdReplaysReceiptAndDifferentPayloadIs409()
     {
         PimDbContext.RegisterModuleAssembly(typeof(CalendarEntity).Assembly);

@@ -85,7 +85,7 @@ public sealed class CalendarRecycleBinService
                     e.DtEnd,
                     e.Source,
                     DeleteGroupId(e.DeletedByOperationId),
-                    e.DeletedByOperationKind))
+                    e.DeletedByOperationKind) { BookId = e.CalendarId })
                 .ToListAsync(ct);
             items.AddRange(events);
         }
@@ -106,7 +106,7 @@ public sealed class CalendarRecycleBinService
                     t.PlannedEnd ?? t.Due,
                     "manual",
                     DeleteGroupId(t.DeletedByOperationId),
-                    t.DeletedByOperationKind))
+                    t.DeletedByOperationKind) { BookId = t.CalendarId })
                 .ToListAsync(ct);
             items.AddRange(tasks);
         }

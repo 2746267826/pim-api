@@ -273,15 +273,21 @@ public sealed class UnifiedRecycleBinService(
             calendarItems.AddRange(next.Items);
         }
 
-        var bookOperations = calendarItems
-            .Where(item => item.Type is "calendar" or "task-book")
-            .Where(item => item.DeletedByOperationId.HasValue)
-            .Select(item => item.DeletedByOperationId!.Value)
-            .ToHashSet();
+        // A sync can remove several books in one operation. Only a book absorbs
+        // its own members; independently listed series and batch items count once.
+        var bookCounts = calendarItems
+            .Where(item => (item.Type is "calendar" or "task-book")
+                && item.DeletedByOperationId.HasValue)
+            .ToDictionary(item => (item.Id, item.DeletedByOperationId), _ => 1);
+        foreach (var member in calendarItems)
+        {
+            if (member.BookId is { } bookId &&
+                bookCounts.TryGetValue((bookId, member.DeletedByOperationId), out var count))
+                bookCounts[(bookId, member.DeletedByOperationId)] = count + 1;
+        }
         return calendarItems
-            .Where(item => !((item.Type == "event" || item.Type == "task")
-                && item.DeletedByOperationId.HasValue
-                && bookOperations.Contains(item.DeletedByOperationId.Value)))
+            .Where(item => item.BookId is not { } bookId ||
+                !bookCounts.ContainsKey((bookId, item.DeletedByOperationId)))
             .Select(item =>
             {
                 var itemDomain = item.Type switch
@@ -290,12 +296,12 @@ public sealed class UnifiedRecycleBinService(
                     _ => "calendar",
                 };
                 if (domain is not null && domain != itemDomain) return null;
-                var affectedCount = item.DeletedByOperationId is { } operationId
-                    ? calendarItems.Count(candidate => candidate.DeletedByOperationId == operationId)
+                var affectedCount = (item.Type is "calendar" or "task-book")
+                    ? bookCounts.GetValueOrDefault((item.Id, item.DeletedByOperationId), 1)
                     : 1;
                 return new UnifiedRecycleBinItemDto(
                     itemDomain, item.Type, item.Id, item.Title, item.DeletedAt,
-                    item.BookName, item.Source, Math.Max(1, affectedCount), null,
+                    item.BookName, item.Source, affectedCount, null,
                     ExpectedDeletedAt: item.DeletedAt);
             })
             .Where(item => item is not null)
