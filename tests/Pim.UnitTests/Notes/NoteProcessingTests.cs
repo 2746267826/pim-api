@@ -1983,7 +1983,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
             $"/api/v1/native-notes/asr-tasks/{asrTaskId}/retry",
             new RetryNoteAsrRequest(Guid.NewGuid(), owner.UserId, stoppedAsr.Revision, [0],
                 stoppedAsr.Request.Consent, AcknowledgePossibleDuplicateCharge: true));
-        Assert.Equal(HttpStatusCode.OK, retryAsr.StatusCode,
+        Assert.True(retryAsr.StatusCode == HttpStatusCode.OK,
             await retryAsr.Content.ReadAsStringAsync());
         var retryResult = await Data<NoteAsrTaskDto>(retryAsr);
         Assert.False(retryResult.StopRequested);
