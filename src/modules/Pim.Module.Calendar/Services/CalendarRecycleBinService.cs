@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Pim.Core.Common;
 using Pim.Core.Exceptions;
+using Pim.Core.Operations;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;

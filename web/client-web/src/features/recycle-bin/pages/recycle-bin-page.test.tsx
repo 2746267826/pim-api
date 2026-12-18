@@ -56,6 +56,7 @@ beforeEach(() => {
   })
   vi.stubGlobal('crypto', { randomUUID: vi.fn()
     .mockReturnValueOnce('stable-note-request')
+    .mockReturnValueOnce('file-request')
     .mockReturnValueOnce('retry-note-request')
     .mockReturnValue('next-note-request'),
   })
