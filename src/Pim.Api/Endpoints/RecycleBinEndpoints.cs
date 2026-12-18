@@ -184,14 +184,14 @@ public sealed class UnifiedRecycleBinService(
                     }
 
                     return new(domain, type, item.Id, "source_pending",
-                        "该项已不在 PIM 侧回收站；OneDrive/Google Drive 来源回收站状态仍需在来源网盘确认",
+                        "该项已不在 PIM 侧回收站；OneDrive/Google Drive 来源状态仍需在来源网盘确认",
                         false, restoreScope);
                 }
 
                 if (!isPimLocal)
                 {
                     return new(domain, type, item.Id, "source_pending",
-                        "该项只代表 PIM 侧软删除；PIM 没有 OneDrive/Google Drive 来源回收站状态或恢复接口，请在来源网盘确认后重试",
+                        "该项只代表 PIM 侧软删除；OneDrive/Google Drive 来源状态与恢复结果需在来源网盘确认",
                         false, restoreScope);
                 }
 
