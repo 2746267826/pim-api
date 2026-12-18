@@ -112,8 +112,8 @@ public sealed class UnifiedRecycleBinService(
                     ? "failed"
                     : "unknown";
                 logger.LogWarning(
-                    "Recycle-bin note restore ended in {OperationStatus} with code {ErrorCode}",
-                    status, error.ErrorCode);
+                    "Recycle-bin note restore ended in {OperationStatus} with code {ErrorCode}: {FailureReason}",
+                    status, error.ErrorCode, error.Message);
                 results.Add(new UnifiedRecycleBinRestoreResultDto(
                     item.Domain, item.Type, item.Id, status, error.Message));
             }
@@ -126,8 +126,8 @@ public sealed class UnifiedRecycleBinService(
                     _ => "failed",
                 };
                 logger.LogWarning(
-                    "Recycle-bin restore failed for {Domain}/{ItemType} with code {ErrorCode}",
-                    item.Domain, item.Type, error.ErrorCode);
+                    "Recycle-bin restore failed for {Domain}/{ItemType} with code {ErrorCode}: {FailureReason}",
+                    item.Domain, item.Type, error.ErrorCode, error.Message);
                 results.Add(new UnifiedRecycleBinRestoreResultDto(
                     item.Domain, item.Type, item.Id,
                     status, error.Message));
@@ -135,8 +135,9 @@ public sealed class UnifiedRecycleBinService(
             catch (Exception error) when (error is not OperationCanceledException)
             {
                 logger.LogError(
-                    "Recycle-bin restore failed for {Domain}/{ItemType} ({FailureType})",
-                    item.Domain, item.Type, error.GetType().Name);
+                    error,
+                    "Recycle-bin restore failed for {Domain}/{ItemType} ({FailureType}): {FailureReason}",
+                    item.Domain, item.Type, error.GetType().Name, error.Message);
                 results.Add(new UnifiedRecycleBinRestoreResultDto(
                     item.Domain, item.Type, item.Id, "failed", "恢复失败，请稍后重试"));
             }
@@ -171,10 +172,16 @@ public sealed class UnifiedRecycleBinService(
                     : "pim-soft-delete-only";
                 if (!fileState.IsDeleted)
                 {
-                    var message = isPimLocal
-                        ? "该项已在 PIM 内置存储恢复，可能由文件夹恢复操作一并恢复"
-                        : "该项已不在 PIM 侧回收站；来源网盘状态仍需在来源网盘确认";
-                    return new(domain, type, item.Id, "succeeded", message, false, restoreScope);
+                    if (isPimLocal)
+                    {
+                        return new(domain, type, item.Id, "succeeded",
+                            "该项已在 PIM 内置存储恢复，可能由文件夹恢复操作一并恢复",
+                            false, restoreScope);
+                    }
+
+                    return new(domain, type, item.Id, "source_pending",
+                        "该项已不在 PIM 侧回收站，但来源网盘状态仍需在来源网盘确认",
+                        false, restoreScope);
                 }
 
                 if (!isPimLocal)
