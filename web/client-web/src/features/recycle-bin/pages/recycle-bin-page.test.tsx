@@ -235,7 +235,7 @@ describe('Q03 unified recycle bin', () => {
       { domain: 'file', id: file.id, expectedDeletedAt: file.recycledAt },
     ])
     expect(screen.getByText('永久删除结果')).toBeTruthy()
-    expect(screen.getByText('已永久删除')).toBeTruthy()
+    expect(screen.getAllByText('已永久删除').length).toBe(2)
     expect(screen.getByText('来源待处理')).toBeTruthy()
   })
 
