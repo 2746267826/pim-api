@@ -1,4 +1,4 @@
-import { ApiError, apiGet, apiPost } from '@/api/client'
+import { ApiError, apiGet, apiPost, type BrowserRequestSession, type FetchOptions } from '@/api/client'
 import type { components as FileComponents } from '@/api/generated/files'
 import type { components as NativeNoteComponents } from '@/api/generated/native-notes'
 import type { components } from '@/api/generated/workspace'
@@ -11,8 +11,9 @@ export type UnifiedRecycleBinRestoreResponse = components['schemas']['UnifiedRec
 export type RecycleBinPurgeRequest = components['schemas']['RecycleBinPurgeRequest']
 export type RecycleBinItemResult = components['schemas']['RecycleBinItemResultDto']
 export type RecycleBinBatchReceipt = components['schemas']['RecycleBinBatchReceiptDto']
+export type NativeNoteDetail = NativeNoteComponents['schemas']['NativeNoteMcpDetailDto']
 export type NativeNoteRestoreRetryState = {
-  note: NativeNoteComponents['schemas']['NativeNoteMcpDetailDto']
+  note: NativeNoteDetail
   operation: NativeNoteComponents['schemas']['NativeNoteMcpOperationStatusDto']
 }
 
@@ -21,10 +22,13 @@ export function getUnifiedRecycleBin(
   search: string,
   page: number,
   signal?: AbortSignal,
+  browserSession?: BrowserRequestSession,
 ): Promise<UnifiedRecycleBinPage> {
   const params = new URLSearchParams({ domain, page: String(page), pageSize: '50' })
   if (search.trim()) params.set('search', search.trim())
-  return apiGet<UnifiedRecycleBinPage>('/api/v1/recycle-bin?' + params.toString(), { signal })
+  return apiGet<UnifiedRecycleBinPage>('/api/v1/recycle-bin?' + params.toString(), {
+    signal, browserSession, cache: 'no-store',
+  })
 }
 
 export function restoreUnifiedRecycleBin(
@@ -51,6 +55,17 @@ export async function getSyncedFile(id: string, signal?: AbortSignal) {
   }
 }
 
+export function getNativeNoteDetail(
+  noteId: string,
+  includeResults: boolean,
+  options: Pick<FetchOptions, 'signal' | 'browserSession' | 'assertActive'> = {},
+): Promise<NativeNoteDetail> {
+  return apiGet<NativeNoteDetail>(
+    `/api/v1/native-notes/mcp/notes/${encodeURIComponent(noteId)}?includeResults=${includeResults}&versionLimit=1`,
+    { ...options, cache: 'no-store' },
+  )
+}
+
 export async function getNativeNoteRestoreRetryState(
   noteId: string,
   requestId: string,
@@ -58,9 +73,7 @@ export async function getNativeNoteRestoreRetryState(
   const encodedNoteId = encodeURIComponent(noteId)
   const encodedRequestId = encodeURIComponent(requestId)
   const [note, operation] = await Promise.all([
-    apiGet<NativeNoteComponents['schemas']['NativeNoteMcpDetailDto']>(
-      `/api/v1/native-notes/mcp/notes/${encodedNoteId}?includeResults=false&versionLimit=1`,
-    ),
+    getNativeNoteDetail(noteId, false),
     apiGet<NativeNoteComponents['schemas']['NativeNoteMcpOperationStatusDto']>(
       `/api/v1/native-notes/mcp/notes/${encodedNoteId}/operations/${encodedRequestId}`,
     ),

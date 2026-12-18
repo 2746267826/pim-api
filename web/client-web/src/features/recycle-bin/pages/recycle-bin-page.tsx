@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { RefreshCw, Trash2 } from 'lucide-react'
+import type { BrowserRequestSession } from '@/api/client'
 import {
   Button,
   Card,
@@ -14,11 +15,14 @@ import {
   Skeleton,
   StatusBadge,
 } from '@/components/ui'
+import { useAuth } from '@/features/auth/auth-context'
 import { providerLabel } from '@/features/files/types'
+import { getApiBase } from '@/lib/apiBase'
 import { formatTime } from '@/lib/datetime'
 import { notifyError } from '@/lib/notify'
 import { getUnifiedRecycleBin, recycleBinKey, type UnifiedRecycleBinItem } from '../api'
 import { canRetryRestore, purgeTarget, useRecycleBinActions } from '../use-recycle-bin-actions'
+import { RecycledNoteDialog } from './recycled-note-dialog'
 
 const PAGE_SIZE = 50
 const MAX_RESTORE_BATCH = 100
@@ -63,11 +67,31 @@ function ResultDescription({ item, message }: { item: UnifiedRecycleBinItem; mes
 }
 
 export function RecycleBinPage() {
+  const { user, browserSession, hostChannel } = useAuth()
+  if (!user) return null
+  const server = hostChannel === 'host' ? window.location.origin : getApiBase()
+  const scope = JSON.stringify([hostChannel, server, user.id, user.role])
+  return (
+    <RecycleBinWorkspace key={scope} scope={scope} session={browserSession}
+      ready={hostChannel === 'host' || !!browserSession?.isCurrent()} />
+  )
+}
+
+function RecycleBinWorkspace({ scope, session, ready }: {
+  scope: string
+  session: BrowserRequestSession | null
+  ready: boolean
+}) {
   const [domain, setDomain] = useState('all')
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
   const [selected, setSelected] = useState<SelectedItems>(() => new Map())
   const [purgeOpen, setPurgeOpen] = useState(false)
+  const [preview, setPreview] = useState<{
+    item: UnifiedRecycleBinItem
+    trigger: HTMLButtonElement
+    session: BrowserRequestSession | null
+  } | null>(null)
   const {
     busy, unknown, replayUnknown,
     purgeItems, purgeReceiptId, submitPurge, retryPurge,
@@ -76,14 +100,17 @@ export function RecycleBinPage() {
   const locked = !!busy || !!unknown
 
   const list = useQuery({
-    queryKey: ['unified-recycle-bin', domain, search, page],
-    queryFn: ({ signal }) => getUnifiedRecycleBin(domain, search, page, signal),
+    queryKey: ['unified-recycle-bin', scope, domain, search, page],
+    queryFn: ({ signal }) => getUnifiedRecycleBin(domain, search, page, signal, session ?? undefined),
+    enabled: ready,
+    gcTime: 0,
     placeholderData: (previous) => previous,
     refetchOnMount: 'always',
   })
 
   const items = list.data?.items ?? []
   const pageKeys = useMemo(() => items.map(recycleBinKey), [items])
+  if (!ready) return null
   const selectedOnPage = items.filter((item) => selected.has(recycleBinKey(item))).length
   const allPageSelected = items.length > 0 && selectedOnPage === items.length
   const selectedItems = [...selected.values()]
@@ -348,7 +375,14 @@ export function RecycleBinPage() {
                     </div>
                   </td>
                   <td className="tnum whitespace-nowrap px-3 py-2 text-text-3">{item.recycledAt ? formatTime(item.recycledAt) : '时间未知'}</td>
-                  <td className="px-3 py-2 text-right">
+                  <td className="whitespace-nowrap px-3 py-2 text-right">
+                    {item.domain === 'notes' && item.type === 'note' && (
+                      <Button variant="ghost" size="sm" className="min-h-11 min-w-11" disabled={locked || list.isPlaceholderData}
+                        aria-label={'查看 ' + item.title} aria-haspopup="dialog"
+                        onClick={(event) => setPreview({ item, trigger: event.currentTarget, session })}>
+                        查看
+                      </Button>
+                    )}
                     <Button variant="ghost" size="sm" disabled={locked} onClick={() => submitRestore([item])}>恢复</Button>
                   </td>
                 </tr>
@@ -367,6 +401,19 @@ export function RecycleBinPage() {
           <span className="tnum">{page} / {Math.ceil((list.data?.totalCount ?? 0) / PAGE_SIZE)}</span>
           <Button variant="secondary" size="sm" disabled={page >= Math.ceil((list.data?.totalCount ?? 0) / PAGE_SIZE)} onClick={() => setPage((current) => current + 1)}>下一页</Button>
         </div>
+      )}
+
+      {preview && preview.session === session && (
+        <RecycledNoteDialog
+          key={preview.item.id}
+          item={preview.item}
+          session={session}
+          scope={scope}
+          trigger={preview.trigger}
+          listed={items.some((item) => recycleBinKey(item) === recycleBinKey(preview.item)
+            && item.revision === preview.item.revision)}
+          onClose={() => setPreview(null)}
+        />
       )}
 
       <ConfirmDialog

@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clearTokens } from '@/api/client'
 import { setApiBase } from '@/lib/apiBase'
-import { getSyncedFile, getUnifiedRecycleBin, purgeUnifiedRecycleBin, restoreUnifiedRecycleBin } from './api'
+import {
+  getNativeNoteRestoreRetryState,
+  getSyncedFile,
+  getUnifiedRecycleBin,
+  purgeUnifiedRecycleBin,
+  restoreUnifiedRecycleBin,
+} from './api'
 
 const BASE = 'http://127.0.0.1:5858'
 let calls: { url: string; method: string; body: unknown }[] = []
@@ -74,6 +80,17 @@ describe('统一回收站请求形状', () => {
         requestId: '33333333-3333-4333-8333-333333333333',
       }],
     })
+  })
+
+  it('恢复重试仍仅读取笔记版本和原操作状态，跳过整理结果', async () => {
+    const noteId = '11111111-1111-4111-8111-111111111111'
+    const requestId = '22222222-2222-4222-8222-222222222222'
+    const path = BASE + '/api/v1/native-notes/mcp/notes/' + noteId
+    await getNativeNoteRestoreRetryState(noteId, requestId)
+    expect(calls).toEqual([
+      { url: path + '?includeResults=false&versionLimit=1', method: 'GET', body: null },
+      { url: path + '/operations/' + requestId, method: 'GET', body: null },
+    ])
   })
 
   it('永久清理走独立端点并保留同一 operationId', async () => {

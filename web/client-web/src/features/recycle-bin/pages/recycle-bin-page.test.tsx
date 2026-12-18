@@ -16,6 +16,10 @@ import {
 } from '../api'
 import { RecycleBinPage } from './recycle-bin-page'
 
+vi.mock('@/features/auth/auth-context', () => ({
+  useAuth: () => ({ user: { id: 'owner' }, hostChannel: 'host', browserSession: null }),
+}))
+
 vi.mock('@/features/files/api', () => ({
   filesApi: { startSync: vi.fn(), syncStatus: vi.fn() },
 }))
