@@ -2181,6 +2181,18 @@ public sealed class NativeNoteMcpRealDbTests
         var versions = await host.CallAsync(host.McpARead, "get_native_note_versions",
             new { noteId });
         var revision = versions.Payload.GetProperty("data").GetProperty("revision").GetGuid();
+        var blockedStart = await host.CallAsync(host.McpAWrite,
+            "start_native_note_processing", new
+            {
+                noteId,
+                requestId = Guid.NewGuid().ToString("D"),
+                versionId = fixture.Request.VersionId.ToString("D"),
+                expectedRevision = revision.ToString("D"),
+            });
+        Assert.True(blockedStart.IsError, blockedStart.Payload.GetRawText());
+        Assert.Equal(409, blockedStart.Payload.GetProperty("code").GetInt32());
+        Assert.Empty(await host.DerivedStore.ListTasksAsync(host.UserA, noteId, default));
+        await host.AuthorizeProcessingAsync();
 
         var startArgs = new
         {
@@ -2226,6 +2238,15 @@ public sealed class NativeNoteMcpRealDbTests
         }, default);
         Assert.Equal(startedOrganizationRevision, task.Revision);
         Assert.NotEqual(task.Revision, updated.Revision);
+        var duplicateTaskId = Guid.NewGuid();
+        var taskFolder = Path.Combine(host.NativeNotesRoot, "derived", host.UserA.ToString("D"),
+            "tasks");
+        var taskPath = Path.Combine(taskFolder, taskId.ToString("D") + ".json");
+        var duplicatePath = Path.Combine(taskFolder, duplicateTaskId.ToString("D") + ".json");
+        var duplicate = JsonNode.Parse(await File.ReadAllTextAsync(taskPath))!.AsObject();
+        duplicate["request"]!["taskId"] = duplicateTaskId.ToString("D");
+        duplicate["createdAt"] = DateTimeOffset.UtcNow.AddMinutes(5).ToString("O");
+        await File.WriteAllTextAsync(duplicatePath, duplicate.ToJsonString());
         var consent = updated.Request.Consent;
         var retryConsent = new
         {
@@ -2295,6 +2316,9 @@ public sealed class NativeNoteMcpRealDbTests
             .GetProperty("replayed").GetBoolean());
         var afterReplay = await host.DerivedStore.ReadTaskAsync(host.UserA, taskId, default);
         Assert.Equal(2, afterReplay.Steps.Single(step => step.Key == failedKey).Attempts.Count);
+        var duplicateAfterRetry = await host.DerivedStore.ReadTaskAsync(host.UserA,
+            duplicateTaskId, default);
+        Assert.Equal(updated.Revision, duplicateAfterRetry.Revision);
     }
 
     private static object Consent() => new
@@ -2739,6 +2763,7 @@ public sealed class NativeNoteMcpRealDbTests
         public HttpClient McpBWrite { get; }
         public Guid UserA { get; }
         public Guid UserB { get; }
+        public string NativeNotesRoot => Path.Combine(_root, "materials");
         public CapturingLoggerProvider Logs { get; }
         public PimDbContext Db => _database.Db;
         public string ConnectionString => _database.ConnectionString;
@@ -2842,6 +2867,21 @@ public sealed class NativeNoteMcpRealDbTests
                 new SaveAiModelSettingsRequest(settings.GetProperty("revision").GetGuid(), true,
                     modelId, null, null)));
             return modelId;
+        }
+
+        public async Task AuthorizeProcessingAsync()
+        {
+            var preferences = await SuccessAsync(await RestA.GetAsync(
+                "/api/v1/native-notes/processing/preferences"));
+            var targetRevision = preferences.GetProperty("currentDefaultTargetRevision")
+                .GetGuid();
+            var saved = await SuccessAsync(await RestA.PutAsJsonAsync(
+                "/api/v1/native-notes/processing/preferences",
+                new SaveNoteProcessingPreferencesRequest(
+                    preferences.GetProperty("revision").GetGuid(), true,
+                    ConfirmStandingAuthorization: true, AcknowledgePossibleCharge: true,
+                    DefaultTargetRevision: targetRevision)));
+            Assert.True(saved.GetProperty("standingAuthorizationValid").GetBoolean());
         }
 
         public async Task<NoteMaterialUploadStoreTests.Fixture> SeedNoteAsync(Guid owner,
