@@ -219,7 +219,7 @@ describe('Q03 unified recycle bin', () => {
     fireEvent.click(screen.getByRole('button', { name: '永久删除所选' }))
 
     expect(screen.getByText('将永久删除 2 项，成功后无法从 PIM 回收站恢复。')).toBeTruthy()
-    const confirmationInput = screen.getAllByRole('textbox')[1]
+    const confirmationInput = screen.getAllByRole('textbox')[0]
     expect(confirmationInput).toBeTruthy()
     expect(screen.getByRole('button', { name: '永久删除' })).toBeDisabled()
 
@@ -251,7 +251,7 @@ describe('Q03 unified recycle bin', () => {
     await screen.findByText('会议笔记')
     fireEvent.click(screen.getByRole('checkbox', { name: '选择 会议笔记' }))
     fireEvent.click(screen.getByRole('button', { name: '永久删除所选' }))
-    fireEvent.change(screen.getAllByRole('textbox')[1], { target: { value: '永久删除' } })
+    fireEvent.change(screen.getAllByRole('textbox')[0], { target: { value: '永久删除' } })
     fireEvent.click(screen.getByRole('button', { name: '永久删除' }))
     await waitFor(() => expect(purgeUnifiedRecycleBin).toHaveBeenCalledTimes(1))
     expect(screen.getByText(/结果未确认/)).toBeTruthy()
