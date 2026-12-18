@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { RefreshCw, Trash2 } from 'lucide-react'
 import {
   Button,
@@ -14,21 +14,11 @@ import {
   Skeleton,
   StatusBadge,
 } from '@/components/ui'
+import { providerLabel } from '@/features/files/types'
 import { formatTime } from '@/lib/datetime'
 import { notifyError } from '@/lib/notify'
-import {
-  getNativeNoteRestoreRetryState,
-  getUnifiedRecycleBin,
-  purgeUnifiedRecycleBin,
-  recycleBinKey,
-  restoreUnifiedRecycleBin,
-  type RecycleBinBatchReceipt,
-  type RecycleBinItemResult,
-  type RecycleBinPurgeRequest,
-  type UnifiedRecycleBinItem,
-  type UnifiedRecycleBinRestoreItem,
-  type UnifiedRecycleBinRestoreResult,
-} from '../api'
+import { getUnifiedRecycleBin, recycleBinKey, type UnifiedRecycleBinItem } from '../api'
+import { canRetryRestore, purgeTarget, useRecycleBinActions } from '../use-recycle-bin-actions'
 
 const PAGE_SIZE = 50
 const MAX_RESTORE_BATCH = 100
@@ -58,54 +48,32 @@ const TYPE_LABELS: Record<string, string> = {
 }
 
 type SelectedItems = Map<string, UnifiedRecycleBinItem>
-type RestoreSubmission = {
-  items: UnifiedRecycleBinRestoreItem[]
-  preserveFeedback: boolean
-}
-type PurgeItemRef = RecycleBinPurgeRequest['items'][number]
-type PurgeSubmission = {
-  request: RecycleBinPurgeRequest
-  preserveFeedback: boolean
-}
-type PurgeFeedbackEntry = {
-  result: RecycleBinItemResult
-  requestItem: PurgeItemRef
-  operationId: string
-}
-type UnknownPurge = {
-  submission: PurgeSubmission
-  message: string
-}
 
-function purgeDomainFor(item: Pick<UnifiedRecycleBinItem, 'domain'>): string | null {
-  switch (item.domain) {
-    case 'notes': return 'note'
-    case 'files': return 'file'
-    case 'tasks': return 'task'
-    case 'calendar': return 'calendar'
-    default: return null
-  }
-}
-
-function purgeResultKey(item: Pick<RecycleBinItemResult, 'domain' | 'id'>): string {
-  return item.domain + ':' + item.id
+function ResultDescription({ item, message }: { item: UnifiedRecycleBinItem; message?: string | null }) {
+  return (
+    <div className="min-w-0 flex-1 basis-40 text-text-2">
+      <div className="break-words text-text-1">
+        {item.title}
+        {item.domain === 'files' && ' · ' + providerLabel(item.source)}
+        {item.sourceAccount && ' · ' + item.sourceAccount}
+      </div>
+      <div aria-live="polite">{message}</div>
+    </div>
+  )
 }
 
 export function RecycleBinPage() {
-  const queryClient = useQueryClient()
   const [domain, setDomain] = useState('all')
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
   const [selected, setSelected] = useState<SelectedItems>(() => new Map())
-  const [feedback, setFeedback] = useState<UnifiedRecycleBinRestoreResult[]>([])
-  const [lastRestoreItems, setLastRestoreItems] = useState<UnifiedRecycleBinRestoreItem[]>([])
-  const [retryingKey, setRetryingKey] = useState<string | null>(null)
   const [purgeOpen, setPurgeOpen] = useState(false)
-  const [purgeFeedback, setPurgeFeedback] = useState<Map<string, PurgeFeedbackEntry>>(() => new Map())
-  const [purgeReceiptId, setPurgeReceiptId] = useState<string | null>(null)
-  const [unknownPurge, setUnknownPurge] = useState<UnknownPurge | null>(null)
-  const [retryingPurgeKey, setRetryingPurgeKey] = useState<string | null>(null)
-  const noteRequestIds = useState(() => new Map<string, string>())[0]
+  const {
+    busy, unknown, replayUnknown,
+    purgeItems, purgeReceiptId, submitPurge, retryPurge,
+    restoreItems, submitRestore, retryRestore, restoreConflictAsCopy, closeRestore,
+  } = useRecycleBinActions(setSelected)
+  const locked = !!busy || !!unknown
 
   const list = useQuery({
     queryKey: ['unified-recycle-bin', domain, search, page],
@@ -114,97 +82,23 @@ export function RecycleBinPage() {
     refetchOnMount: 'always',
   })
 
-  const restore = useMutation({
-    mutationFn: ({ items }: RestoreSubmission) => restoreUnifiedRecycleBin(items),
-    onSuccess: (result, submission) => {
-      setFeedback((current) => {
-        if (!submission.preserveFeedback) return result.results
-        const merged = new Map(current.map((item) => [recycleBinKey(item), item]))
-        for (const item of result.results) merged.set(recycleBinKey(item), item)
-        return [...merged.values()]
-      })
-      setLastRestoreItems((current) => {
-        if (!submission.preserveFeedback) return submission.items
-        const merged = new Map(current.map((item) => [recycleBinKey(item), item]))
-        for (const item of submission.items) merged.set(recycleBinKey(item), item)
-        return [...merged.values()]
-      })
-      for (const item of result.results) {
-        const key = recycleBinKey(item)
-        if (item.status === 'succeeded') {
-          noteRequestIds.delete(key)
-        } else if (item.domain === 'notes' && item.status === 'failed') {
-          // A durable failed operation is terminal for its requestId. A deliberate
-          // user retry is a new attempt, while transport retries keep the old id.
-          noteRequestIds.set(key, crypto.randomUUID())
-        }
-      }
-      const succeeded = new Set(
-        result.results
-          .filter((item) => item.status === 'succeeded')
-          .map(recycleBinKey),
-      )
-      setSelected((current) => {
-        const next = new Map(current)
-        for (const key of succeeded) next.delete(key)
-        return next
-      })
-      void queryClient.invalidateQueries({ queryKey: ['unified-recycle-bin'] })
-    },
-    onError: (error) => notifyError(error instanceof Error ? error.message : '恢复请求失败'),
-  })
-
-  const purge = useMutation({
-    mutationFn: (submission: PurgeSubmission) => purgeUnifiedRecycleBin(submission.request),
-    onSuccess: (receipt: RecycleBinBatchReceipt, submission) => {
-      setUnknownPurge(null)
-      setPurgeReceiptId(receipt.receiptId)
-      setPurgeFeedback((current) => {
-        const next = submission.preserveFeedback ? new Map(current) : new Map()
-        for (const result of receipt.items) {
-          const requestItem = submission.request.items.find((item) =>
-            item.domain === result.domain && item.id === result.id)
-          if (requestItem) next.set(purgeResultKey(result), {
-            result, requestItem, operationId: submission.request.operationId,
-          })
-        }
-        return next
-      })
-      const succeeded = new Set(receipt.items
-        .filter((item) => item.status === 'success')
-        .map(purgeResultKey))
-      setSelected((current) => {
-        const next = new Map(current)
-        for (const [key, item] of next) {
-          const domain = purgeDomainFor(item)
-          if (domain && succeeded.has(domain + ':' + item.id)) next.delete(key)
-        }
-        return next
-      })
-      void queryClient.invalidateQueries({ queryKey: ['unified-recycle-bin'] })
-    },
-    onError: (error, submission) => {
-      setUnknownPurge({
-        submission,
-        message: error instanceof Error ? error.message : '网络或服务器未返回回执',
-      })
-    },
-  })
-
   const items = list.data?.items ?? []
   const pageKeys = useMemo(() => items.map(recycleBinKey), [items])
   const selectedOnPage = items.filter((item) => selected.has(recycleBinKey(item))).length
   const allPageSelected = items.length > 0 && selectedOnPage === items.length
   const selectedItems = [...selected.values()]
-  const purgeItems = [...purgeFeedback.values()]
-  const unresolvedPurgeItems = purgeItems.filter((item) => item.result.status !== 'success')
+  const unresolvedPurgeItems = purgeItems.filter(({ result }) =>
+    result.status === 'failed' || result.status === 'source_pending')
+  const unresolvedRestoreItems = restoreItems.filter(canRetryRestore)
   const purgeCounts = {
     succeeded: purgeItems.filter((item) => item.result.status === 'success').length,
     failed: purgeItems.filter((item) => item.result.status === 'failed').length,
     sourcePending: purgeItems.filter((item) => item.result.status === 'source_pending').length,
   }
-  const hasMissingPurgeToken = selectedItems.some((item) =>
-    !purgeDomainFor(item) || !item.recycledAt)
+  const hasMissingPurgeToken = selectedItems.some((item) => !purgeTarget(item))
+  const replaySelectedRestore = unknown?.submission.action === 'restore'
+    && !unknown.submission.preserveFeedback && unknown.submission.targets.length === selectedItems.length
+    && unknown.submission.targets.every(({ item }) => selected.get(recycleBinKey(item)) === item)
 
   function setFilter(nextDomain: string) {
     setDomain(nextDomain)
@@ -238,141 +132,6 @@ export function RecycleBinPage() {
         for (const item of items) next.set(recycleBinKey(item), item)
       }
       return next
-    })
-  }
-
-  function requestIdFor(item: UnifiedRecycleBinItem): string {
-    const key = recycleBinKey(item)
-    const existing = noteRequestIds.get(key)
-    if (existing) return existing
-    const requestId = crypto.randomUUID()
-    noteRequestIds.set(key, requestId)
-    return requestId
-  }
-
-  function toRestoreRequest(item: UnifiedRecycleBinItem): UnifiedRecycleBinRestoreItem {
-    const request: UnifiedRecycleBinRestoreItem = {
-      domain: item.domain,
-      type: item.type,
-      id: item.id,
-    }
-    request.requestId = requestIdFor(item)
-    if (item.domain === 'notes') {
-      request.expectedRevision = item.revision ?? undefined
-    }
-    return request
-  }
-
-  function submitRestore(itemsToRestore: UnifiedRecycleBinItem[]) {
-    if (itemsToRestore.length === 0) return
-    restore.mutate({ items: itemsToRestore.map(toRestoreRequest), preserveFeedback: false })
-  }
-
-  function toPurgeRequest(itemsToPurge: UnifiedRecycleBinItem[], operationId = crypto.randomUUID()): RecycleBinPurgeRequest | null {
-    const items: PurgeItemRef[] = []
-    for (const item of itemsToPurge) {
-      const domain = purgeDomainFor(item)
-      if (!domain || !item.recycledAt) return null
-      items.push({ domain, id: item.id, expectedDeletedAt: item.recycledAt })
-    }
-    return { items, operationId }
-  }
-
-  function submitPurge(itemsToPurge: UnifiedRecycleBinItem[]) {
-    const request = toPurgeRequest(itemsToPurge)
-    if (!request || request.items.length === 0) {
-      setUnknownPurge({
-        submission: { request: { items: [], operationId: crypto.randomUUID() }, preserveFeedback: false },
-        message: '部分选中项缺少可确认的删除版本信息，请刷新回收站后重新选择。',
-      })
-      return
-    }
-    purge.mutate({ request, preserveFeedback: false })
-  }
-
-  function retryPurgeEntry(entry: PurgeFeedbackEntry) {
-    const operationId = entry.result.status === 'failed'
-      ? crypto.randomUUID()
-      : entry.operationId
-    const request: RecycleBinPurgeRequest = {
-      items: [entry.requestItem],
-      operationId,
-    }
-    setRetryingPurgeKey(purgeResultKey(entry.result))
-    purge.mutate({ request, preserveFeedback: true }, {
-      onSettled: () => setRetryingPurgeKey(null),
-    })
-  }
-
-  function retryUnknownPurge() {
-    if (!unknownPurge) return
-    purge.mutate(unknownPurge.submission)
-  }
-
-  async function retryResult(result: UnifiedRecycleBinRestoreResult) {
-    const key = recycleBinKey(result)
-    const previousRequest = lastRestoreItems.find((item) => recycleBinKey(item) === key)
-    if (!previousRequest) return
-
-    if (previousRequest.domain === 'notes') {
-      if (!previousRequest.requestId) {
-        notifyError('无法确认笔记恢复请求身份，请刷新回收站后重试')
-        return
-      }
-
-      setRetryingKey(key)
-      try {
-        const state = await getNativeNoteRestoreRetryState(result.id, previousRequest.requestId)
-        if (state.note.status === 'Active') {
-          setFeedback((current) => current.map((item) => recycleBinKey(item) === key
-            ? { ...item, status: 'succeeded', message: '已根据笔记状态确认恢复' }
-            : item))
-          setSelected((current) => {
-            const next = new Map(current)
-            next.delete(key)
-            return next
-          })
-          noteRequestIds.delete(key)
-          void queryClient.invalidateQueries({ queryKey: ['unified-recycle-bin'] })
-          return
-        }
-
-        if (state.note.status !== 'Recycled'
-          || state.operation.operation !== 'restore_native_note'
-          || state.operation.state !== 'failed') {
-          notifyError('笔记操作状态尚不能安全重试，请刷新回收站确认当前状态')
-          void queryClient.invalidateQueries({ queryKey: ['unified-recycle-bin'] })
-          return
-        }
-
-        const preparedRequestId = noteRequestIds.get(key)
-        const requestId = preparedRequestId && preparedRequestId !== previousRequest.requestId
-          ? preparedRequestId
-          : crypto.randomUUID()
-        noteRequestIds.set(key, requestId)
-        restore.mutate({ items: [{
-          ...previousRequest,
-          expectedRevision: state.note.revision,
-          requestId,
-        }], preserveFeedback: true })
-      } catch (error) {
-        notifyError(error instanceof Error ? error.message : '读取笔记恢复状态失败')
-      } finally {
-        setRetryingKey(null)
-      }
-      return
-    }
-
-    restore.mutate({ items: [previousRequest], preserveFeedback: true })
-  }
-
-  function restoreConflictAsCopy(result: UnifiedRecycleBinRestoreResult) {
-    const key = recycleBinKey(result)
-    const previousRequest = lastRestoreItems.find((item) => recycleBinKey(item) === key)
-    if (!previousRequest) return
-    restore.mutate({
-      items: [{ ...previousRequest, restoreAsCopy: true }],
-      preserveFeedback: true,
     })
   }
 
@@ -412,14 +171,20 @@ export function RecycleBinPage() {
       {selectedItems.length > 0 && (
         <div className="mt-3 flex flex-wrap items-center gap-2 rounded-ctl border border-primary-border bg-primary-soft px-3 py-2">
           <span className="text-[13px] text-text-1">已选择 {selectedItems.length} 项，可跨领域恢复或永久删除</span>
-          <Button variant="primary" size="sm" loading={restore.isPending} onClick={() => submitRestore(selectedItems)}>
+          <Button
+            variant="primary"
+            size="sm"
+            loading={busy === 'restore'}
+            disabled={locked && !replaySelectedRestore}
+            onClick={replaySelectedRestore ? replayUnknown : () => submitRestore(selectedItems)}
+          >
             恢复所选
           </Button>
           <Button
             variant="danger-soft"
             size="sm"
-            disabled={purge.isPending || hasMissingPurgeToken}
-            loading={purge.isPending}
+            disabled={locked || hasMissingPurgeToken}
+            loading={busy === 'purge'}
             onClick={() => setPurgeOpen(true)}
           >
             永久删除所选
@@ -429,10 +194,10 @@ export function RecycleBinPage() {
         </div>
       )}
 
-      {unknownPurge && (
-        <InlineAlert tone="crit" title="永久删除结果未确认">
-          {unknownPurge.message} 请求可能已经在服务器生效。请使用同一操作重试以读取原回执，或刷新回收站核对。
-          <Button variant="secondary" size="sm" className="mt-2" onClick={retryUnknownPurge} disabled={purge.isPending}>
+      {unknown && (
+        <InlineAlert tone="crit" title={unknown.submission.action === 'purge' ? '永久删除结果未确认' : '恢复结果未确认'}>
+          {unknown.message} 请求可能已经在服务器生效。请使用同一操作重试，核对原批次的 {unknown.submission.targets.length} 项。
+          <Button variant="secondary" size="sm" className="mt-2" onClick={replayUnknown} disabled={!!busy}>
             使用同一操作重试
           </Button>
         </InlineAlert>
@@ -453,17 +218,17 @@ export function RecycleBinPage() {
               const succeeded = result.status === 'success'
               const pending = result.status === 'source_pending'
               return (
-                <div key={purgeResultKey(result)} className="flex flex-wrap items-center gap-2 text-[13px]">
+                <div key={recycleBinKey(entry.item)} className="flex flex-wrap items-center gap-2 text-[13px]">
                   <StatusBadge tone={succeeded ? 'ok' : pending ? 'warn' : 'crit'} dot={false} size="xs">
-                    {succeeded ? '已永久删除' : pending ? '来源待处理' : '失败'}
+                    {succeeded ? '已永久删除' : pending ? '来源待处理' : result.status === 'failed' ? '失败' : '状态待确认'}
                   </StatusBadge>
-                  <span className="min-w-0 flex-1 truncate text-text-2">{result.message ?? result.title}</span>
-                  {!succeeded && (
+                  <ResultDescription item={entry.item} message={result.message} />
+                  {(pending || result.status === 'failed') && (
                     <Button
                       variant="secondary"
                       size="sm"
-                      disabled={purge.isPending || retryingPurgeKey === purgeResultKey(result)}
-                      onClick={() => retryPurgeEntry(entry)}
+                      disabled={locked}
+                      onClick={() => retryPurge([entry])}
                     >
                       {pending ? '重新查询来源' : '单项重试'}
                     </Button>
@@ -477,16 +242,8 @@ export function RecycleBinPage() {
               variant="secondary"
               size="sm"
               className="mt-3"
-              disabled={purge.isPending}
-              onClick={() => {
-                const request: RecycleBinPurgeRequest = {
-                  items: unresolvedPurgeItems.map((entry) => entry.requestItem),
-                  operationId: unresolvedPurgeItems.some((entry) => entry.result.status === 'failed')
-                    ? crypto.randomUUID()
-                    : unresolvedPurgeItems[0].operationId,
-                }
-                purge.mutate({ request, preserveFeedback: true })
-              }}
+              disabled={locked}
+              onClick={() => retryPurge(unresolvedPurgeItems)}
             >
               重试未完成项（{unresolvedPurgeItems.length}）
             </Button>
@@ -494,17 +251,18 @@ export function RecycleBinPage() {
         </Card>
       )}
 
-      {feedback.length > 0 && (
-        <Card className="mt-3 p-3">
+      {restoreItems.length > 0 && (
+        <Card className="mt-3 p-3" aria-label="恢复结果">
           <div className="mb-2 flex items-center justify-between gap-2">
             <div className="text-sm font-medium text-text-1">恢复结果</div>
-            <Button variant="ghost" size="sm" onClick={() => setFeedback([])}>关闭</Button>
+            <Button variant="ghost" size="sm" onClick={closeRestore} disabled={locked}>关闭</Button>
           </div>
           <div className="space-y-1.5">
-            {feedback.map((result) => {
+            {restoreItems.map((entry) => {
+              const result = entry.result
               const succeeded = result.status === 'succeeded'
               const pending = result.status === 'source_pending'
-              const unknown = result.status === 'unknown'
+              const statusUnknown = result.status === 'unknown'
               const conflict = result.status === 'conflict'
               const notVerified = result.status === 'not_verified'
               const canRestoreAsCopy = conflict && (
@@ -512,28 +270,36 @@ export function RecycleBinPage() {
                 || (result.domain === 'tasks' && result.type === 'task')
               )
               return (
-                <div key={recycleBinKey(result) + '-' + result.message} className="flex flex-wrap items-center gap-2 text-[13px]">
-                  <StatusBadge tone={succeeded ? 'ok' : pending || unknown || conflict || notVerified ? 'warn' : 'crit'} dot={false} size="xs">
-                    {succeeded ? '已恢复' : pending ? '来源待处理' : unknown ? '状态待确认' : conflict ? '恢复冲突' : notVerified ? '暂未验证' : '失败'}
+                <div key={recycleBinKey(result)} className="flex flex-wrap items-center gap-2 text-[13px]">
+                  <StatusBadge tone={succeeded ? 'ok' : pending || statusUnknown || conflict || notVerified ? 'warn' : 'crit'} dot={false} size="xs">
+                    {succeeded ? '已恢复' : pending ? '来源待处理' : statusUnknown ? '状态待确认' : conflict ? '恢复冲突' : notVerified ? '暂未验证' : '失败'}
                   </StatusBadge>
-                  <span className="min-w-0 flex-1 truncate text-text-2">{result.message}</span>
-                  {!succeeded && !notVerified && !pending && (
-                    conflict
-                      ? canRestoreAsCopy && (
-                        <Button variant="secondary" size="sm" disabled={restore.isPending} onClick={() => restoreConflictAsCopy(result)}>
-                          恢复为副本
-                        </Button>
-                      )
-                      : (
-                        <Button variant="secondary" size="sm" disabled={restore.isPending || retryingKey === recycleBinKey(result)} onClick={() => void retryResult(result)}>
-                          {result.domain === 'notes' ? '检查状态并继续' : '重试'}
-                        </Button>
-                      )
+                  <ResultDescription item={entry.item} message={result.message} />
+                  {canRestoreAsCopy && (
+                    <Button variant="secondary" size="sm" disabled={locked} onClick={() => restoreConflictAsCopy(entry)}>
+                      恢复为副本
+                    </Button>
+                  )}
+                  {canRetryRestore(entry) && (
+                    <Button variant="secondary" size="sm" disabled={locked} onClick={() => retryRestore([entry])}>
+                      {pending ? '重新查询来源' : result.domain === 'notes' ? '检查状态并继续' : '重试'}
+                    </Button>
                   )}
                 </div>
               )
             })}
           </div>
+          {unresolvedRestoreItems.length > 1 && (
+            <Button
+              variant="secondary"
+              size="sm"
+              className="mt-3"
+              disabled={locked}
+              onClick={() => retryRestore(unresolvedRestoreItems)}
+            >
+              重试未完成项（{unresolvedRestoreItems.length}）
+            </Button>
+          )}
         </Card>
       )}
 
@@ -583,7 +349,7 @@ export function RecycleBinPage() {
                   </td>
                   <td className="tnum whitespace-nowrap px-3 py-2 text-text-3">{item.recycledAt ? formatTime(item.recycledAt) : '时间未知'}</td>
                   <td className="px-3 py-2 text-right">
-                    <Button variant="ghost" size="sm" disabled={restore.isPending} onClick={() => submitRestore([item])}>恢复</Button>
+                    <Button variant="ghost" size="sm" disabled={locked} onClick={() => submitRestore([item])}>恢复</Button>
                   </td>
                 </tr>
               )
@@ -615,7 +381,7 @@ export function RecycleBinPage() {
         }}
         requireText="永久删除"
         confirmLabel="永久删除"
-        loading={purge.isPending}
+        loading={busy === 'purge'}
         onConfirm={() => {
           submitPurge(selectedItems)
           setPurgeOpen(false)

@@ -96,14 +96,16 @@ public sealed class FileOperationService(
                 item.Name,
                 item.Path,
                 item.DeletedAt,
+                item.ModifiedAt,
                 item.DeleteGroupId,
+                item.ProviderId,
                 item.Provider!.Provider,
                 item.Provider.AccountName))
             .ToListAsync(ct);
 
         var deleteGroupCounts = rows
             .Where(item => item.DeleteGroupId.HasValue)
-            .GroupBy(item => item.DeleteGroupId!.Value)
+            .GroupBy(item => (item.ProviderId, item.DeleteGroupId!.Value))
             .ToDictionary(group => group.Key, group => group.Count());
 
         return rows.Select(item => new FileRecycleBinItemDto(
@@ -114,8 +116,10 @@ public sealed class FileOperationService(
                 NormalizePath(item.Path),
                 item.Provider,
                 item.AccountName,
-                item.DeleteGroupId is { } groupId ? deleteGroupCounts[groupId] : 1,
-                item.Provider == "local" ? "pim-local-storage" : "pim-soft-delete-only"))
+                item.DeleteGroupId is { } groupId ? deleteGroupCounts[(item.ProviderId, groupId)] : 1,
+                item.Provider == "local" ? "pim-local-storage" : "pim-soft-delete-only",
+                item.ProviderId,
+                item.DeletedAt ?? item.ModifiedAt))
             .ToArray();
     }
 
@@ -141,7 +145,9 @@ public sealed class FileOperationService(
         string Name,
         string Path,
         DateTimeOffset? DeletedAt,
+        DateTimeOffset ModifiedAt,
         Guid? DeleteGroupId,
+        Guid ProviderId,
         string Provider,
         string? AccountName);
 

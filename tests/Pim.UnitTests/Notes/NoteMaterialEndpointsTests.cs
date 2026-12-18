@@ -481,16 +481,33 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         Assert.Equal(0, page!.Data!.Total);
         Assert.Equal(HttpStatusCode.Conflict,
             (await client.GetAsync($"{Root}/{noteId}/current")).StatusCode);
-        Assert.Equal(HttpStatusCode.Conflict,
-            (await client.GetAsync($"{Root}/versions/{versionId}")).StatusCode);
-        Assert.Equal(HttpStatusCode.Conflict,
-            (await client.GetAsync($"{Root}/versions/{versionId}/bundle")).StatusCode);
+        var saved = await client.GetFromJsonAsync<ApiResponse<NoteMaterialVersionDto>>(
+            $"{Root}/versions/{versionId}");
+        Assert.Equal(fixture.Request.InputJson, saved!.Data!.InputJson);
+        Assert.Equal(fixture.Request.ManifestJson, saved.Data.ManifestJson);
+        using var bundle = await client.GetAsync($"{Root}/versions/{versionId}/bundle");
+        Assert.Equal(HttpStatusCode.OK, bundle.StatusCode);
+        using var archive = new ZipArchive(await bundle.Content.ReadAsStreamAsync(), ZipArchiveMode.Read);
+        Assert.Equal(fixture.Request.InputJson, await ReadEntryAsync(archive.GetEntry("material-version.json")!));
+        Assert.Equal(fixture.Request.ManifestJson, await ReadEntryAsync(archive.GetEntry("materials.json")!));
+        Assert.Equal(fixture.Content[0], await ReadEntryBytesAsync(archive.Entries[2]));
         Assert.Equal(HttpStatusCode.Conflict,
             (await client.GetAsync($"{Root}/{noteId}/versions")).StatusCode);
-        Assert.Equal(HttpStatusCode.Conflict,
-            (await client.GetAsync($"{Root}/versions/{versionId}/files/0")).StatusCode);
-
         var firstFile = fixture.Content[0];
+        using var download = await client.GetAsync($"{Root}/versions/{versionId}/files/0");
+        Assert.Equal(HttpStatusCode.OK, download.StatusCode);
+        Assert.Equal(firstFile, await download.Content.ReadAsByteArrayAsync());
+        Assert.True(download.Headers.CacheControl?.NoStore);
+        var other = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
+            "notes-recycle-other-" + Guid.NewGuid().ToString("N"));
+        using var otherClient = AuthRegistrationTestHost.Authed(_factory, other.AccessToken);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await otherClient.GetAsync($"{Root}/versions/{versionId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await otherClient.GetAsync($"{Root}/versions/{versionId}/files/0")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await otherClient.GetAsync($"{Root}/versions/{versionId}/bundle")).StatusCode);
+
         var firstPart = firstFile.AsSpan(0,
             Math.Min(NoteMaterialUploadOptions.PartSizeBytes, firstFile.Length)).ToArray();
         using (var body = new ByteArrayContent(firstPart))

@@ -116,8 +116,7 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         Assert.Equal(RecycleBinItemStatuses.Failed, Assert.Single(receipt.Items).Status);
         var log = Assert.Single(_logger.Entries);
         Assert.Equal(LogLevel.Warning, log.Level);
-        Assert.Contains("FailureReason", log.Message);
-        Assert.Contains("文件不存在", log.Message);
+        Assert.Contains("restore item failed for file with code 40401: 文件不存在", log.Message);
         Assert.Null(log.Exception);
     }
 
@@ -272,7 +271,12 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         Assert.Equal(2, second.Items.Count);
         Assert.Equal("success", first.Items.Single(i => i.Id == note.NoteId).Status);
         Assert.Equal("success", second.Items.Single(i => i.Id == note.NoteId).Status);
-        Assert.Contains("无需重复", second.Items.Single(i => i.Id == note.NoteId).Message);
+        Assert.Equal(first.ReceiptId, second.ReceiptId);
+        Assert.Equal(first.Items, second.Items);
+        var freshAttempt = await _service.RestoreAsync(request with { OperationId = Guid.NewGuid() });
+        var alreadyRestored = freshAttempt.Items.Single(i => i.Id == note.NoteId);
+        Assert.Equal(RecycleBinItemStatuses.Success, alreadyRestored.Status);
+        Assert.Contains("无需重复", alreadyRestored.Message);
         Assert.Equal("failed", second.Items.Single(i => i.Id == missing).Status);
         var summaries = await _materials.ListMcpNotesAsync(_user, "active", 0, 50);
         Assert.Single(summaries.Items.Where(i => i.NoteId == note.NoteId));
@@ -511,6 +515,13 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         // without any purge receipt, so absence alone must not be reported as "purged".
         var noteOnly = await _service.PurgeAsync(Batch((RecycleBinDomains.Note, note.NoteId)));
         Assert.Equal(1, noteOnly.Succeeded);
+        var gone = await Assert.ThrowsAsync<DomainException>(() =>
+            _materials.GetCurrentAsync(_user, note.NoteId));
+        Assert.Equal(40401, gone.ErrorCode);
+        var stale = await _service.PurgeAsync(new RecycleBinBatchRequest(
+            [new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId, Now.AddSeconds(-1))],
+            Guid.NewGuid()));
+        Assert.Equal(40401, Assert.Single(stale.Items).ErrorCode);
         _db.Set<FileItemEntity>().Remove(
             await _db.Set<FileItemEntity>().SingleAsync(row => row.Id == localFile.Id));
         _db.Set<EventEntity>().Remove(
@@ -743,7 +754,8 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
 
         await _notes.SoftDeleteAsync(_user, note.NoteId);
 
-        Assert.NotNull(await _materials.GetAsync(_user, note.VersionId));
+        Assert.Equal(note.NoteId,
+            (await _materials.GetForReadOnlyAsync(_user, note.VersionId)).Upload.NoteId);
         Assert.True(File.Exists(Path.Combine(_root, "asr-tasks", _user.ToString("D"), asrTaskId + ".json")));
         Assert.True(File.Exists(Path.Combine(_root, "derived", _user.ToString("D"), "tasks", derivedTaskId + ".json")));
         Assert.NotNull(await _materials.GetDeletedAsync(_user, note.NoteId));
@@ -754,7 +766,9 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         var receipt = await _service.PurgeAsync(Batch((RecycleBinDomains.Note, note.NoteId)));
 
         Assert.Equal("success", Assert.Single(receipt.Items).Status);
-        await Assert.ThrowsAsync<DomainException>(() => _materials.GetAsync(_user, note.VersionId));
+        var missing = await Assert.ThrowsAsync<DomainException>(() =>
+            _materials.GetForReadOnlyAsync(_user, note.VersionId));
+        Assert.Equal(40401, missing.ErrorCode);
         Assert.False(File.Exists(Path.Combine(_root, "asr-tasks", _user.ToString("D"),
             asrTaskId.ToString("D") + ".json")));
         Assert.False(File.Exists(Path.Combine(_root, "derived", _user.ToString("D"), "tasks",
@@ -992,7 +1006,8 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         Assert.Equal(RecycleBinItemStatuses.Failed, blockedResult.Status);
         Assert.Equal(40901, blockedResult.ErrorCode);
         Assert.NotNull(await _materials.GetDeletedAsync(_user, note.NoteId));
-        Assert.NotNull(await _materials.GetAsync(_user, note.VersionId));
+        Assert.Equal(note.NoteId,
+            (await _materials.GetForReadOnlyAsync(_user, note.VersionId)).Upload.NoteId);
 
         await _notes.ReleaseIntentAsync(
             intent.Id, intent.LeaseToken!.Value, "synthetic failed purge", default);

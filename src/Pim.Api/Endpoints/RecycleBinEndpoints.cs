@@ -243,7 +243,8 @@ public sealed class UnifiedRecycleBinService(
             total = page.Total;
             items.AddRange(page.Items.Select(note => new UnifiedRecycleBinItemDto(
                 "notes", "note", note.NoteId, note.Title,
-                note.RecycledAt, null, "native", 1, note.Revision)));
+                note.RecycledAt, null, "native", 1, note.Revision,
+                ExpectedDeletedAt: note.RecycledAt)));
             offset += page.Items.Count;
         } while (offset < total);
 
@@ -256,7 +257,8 @@ public sealed class UnifiedRecycleBinService(
         var items = await fileOperations.ListRecycleBinItemsAsync(ct);
         return items.Select(item => new UnifiedRecycleBinItemDto(
             "files", item.Type, item.Id, item.Title, item.RecycledAt, item.Path,
-            item.Provider, item.AffectedCount, null, item.AccountName, item.RestoreScope)).ToArray();
+            item.Provider, item.AffectedCount, null, item.AccountName, item.RestoreScope,
+            item.ProviderId, item.ExpectedDeletedAt)).ToArray();
     }
 
     private async Task<IReadOnlyList<UnifiedRecycleBinItemDto>> ListCalendarAsync(
@@ -293,7 +295,8 @@ public sealed class UnifiedRecycleBinService(
                     : 1;
                 return new UnifiedRecycleBinItemDto(
                     itemDomain, item.Type, item.Id, item.Title, item.DeletedAt,
-                    item.BookName, item.Source, Math.Max(1, affectedCount), null);
+                    item.BookName, item.Source, Math.Max(1, affectedCount), null,
+                    ExpectedDeletedAt: item.DeletedAt);
             })
             .Where(item => item is not null)
             .Select(item => item!)
@@ -337,7 +340,9 @@ public sealed record UnifiedRecycleBinItemDto(
     int AffectedCount,
     Guid? Revision,
     string? SourceAccount = null,
-    string? RestoreScope = null);
+    string? RestoreScope = null,
+    Guid? ProviderId = null,
+    DateTimeOffset? ExpectedDeletedAt = null);
 
 public sealed record UnifiedRecycleBinRestoreRequest(
     IReadOnlyList<UnifiedRecycleBinRestoreItem> Items);

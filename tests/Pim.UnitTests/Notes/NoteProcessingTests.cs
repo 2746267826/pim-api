@@ -10,7 +10,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
-using Pim.Api.DTOs;
+using Pim.Api.Endpoints;
 using Pim.Core.Ai;
 using Pim.Core.Common;
 using Pim.Core.Exceptions;
@@ -1942,17 +1942,19 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         Assert.Equal(0, host.Models.Calls);
         Assert.Equal(0, await AiCallCountAsync(owner.UserId));
 
-        var recycleBinPage = await Data<RecycleBinPageDto>(await client.GetAsync(
-            "/api/v1/recycle-bin?domain=note"));
+        var recycleBinPage = await Data<UnifiedRecycleBinPageDto>(await client.GetAsync(
+            "/api/v1/recycle-bin?domain=notes"));
         var deletedNote = Assert.Single(recycleBinPage.Items, item => item.Id == material.NoteId);
+        Assert.NotNull(deletedNote.Revision);
         var restoreResponse = await client.PostAsJsonAsync(
             "/api/v1/recycle-bin/restore",
-            new RecycleBinBatchRequest(
-                [new RecycleBinItemRef(RecycleBinDomains.Note, material.NoteId, deletedNote.DeletedAt)],
-                Guid.NewGuid()));
+            new UnifiedRecycleBinRestoreRequest([
+                new UnifiedRecycleBinRestoreItem(deletedNote.Domain, deletedNote.Type,
+                    deletedNote.Id, deletedNote.Revision, Guid.NewGuid())
+            ]));
         Assert.Equal(HttpStatusCode.OK, restoreResponse.StatusCode);
-        var restoreReceipt = await Data<RecycleBinBatchReceiptDto>(restoreResponse);
-        Assert.Equal(RecycleBinItemStatuses.Success, Assert.Single(restoreReceipt.Items).Status);
+        var restoreReceipt = await Data<UnifiedRecycleBinRestoreResponse>(restoreResponse);
+        Assert.Equal("succeeded", Assert.Single(restoreReceipt.Results).Status);
         var restoredRecord = await processingStore.ReadAsync(owner.UserId,
             started.ProcessingId, CancellationToken.None);
         Assert.False(restoredRecord.RecycleStopped);

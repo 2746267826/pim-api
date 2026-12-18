@@ -192,10 +192,12 @@ public sealed class UnifiedRecycleBinRealDbTests : IAsyncLifetime
         await db.SaveChangesAsync();
 
         var evt = SeedEvent(calendar, "Outlook 已删日程", deleted: true);
+        evt.DeletedByOperationId = calendar.DeletedByOperationId;
         evt.OutlookCalendarBindingId = binding.Id;
         evt.OutlookConnectionId = connection.Id;
         evt.Source = "outlook";
         var task = SeedTask(calendar, "Outlook 已删任务", deleted: true);
+        task.DeletedByOperationId = calendar.DeletedByOperationId;
         await db.SaveChangesAsync();
 
         var operationId = Guid.NewGuid();

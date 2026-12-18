@@ -648,11 +648,21 @@
           "domain": {
             "type": "string"
           },
+          "expectedDeletedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "id": {
             "format": "uuid",
             "type": "string"
           },
           "location": {
+            "nullable": true,
+            "type": "string"
+          },
+          "providerId": {
+            "format": "uuid",
             "nullable": true,
             "type": "string"
           },

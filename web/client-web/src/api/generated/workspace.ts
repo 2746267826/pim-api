@@ -597,9 +597,13 @@ export interface components {
             /** Format: int32 */
             affectedCount: number;
             domain: string;
+            /** Format: date-time */
+            expectedDeletedAt?: string | null;
             /** Format: uuid */
             id: string;
             location?: string | null;
+            /** Format: uuid */
+            providerId?: string | null;
             /** Format: date-time */
             recycledAt?: string | null;
             restoreScope?: string | null;

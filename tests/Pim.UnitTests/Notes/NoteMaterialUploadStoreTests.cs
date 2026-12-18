@@ -1201,6 +1201,39 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task PermanentPurge_RemovesOnlyThisNotesAudioCacheAndKeepsInterruptedCleanupVisible()
+    {
+        var fixture = OpusFixture();
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+        var noteId = fixture.Request.NoteId;
+        var cacheRoot = Directory.CreateDirectory(Path.Combine(_root, "audio-cache")).FullName;
+        var pcm = Path.Combine(cacheRoot, Hash(fixture.Content[5]) + "-1600.pcm");
+        var otherPcm = Path.Combine(cacheRoot, Hash("other audio"u8.ToArray()) + "-1600.pcm");
+        await File.WriteAllBytesAsync(pcm, new byte[3200]);
+        await File.WriteAllBytesAsync(otherPcm, new byte[3200]);
+
+        var deleted = await store.SoftDeleteAsync(_user, noteId);
+        Assert.True(File.Exists(pcm));
+        await Error(40901, () => store.CompletePurgeAsync(_user, noteId, deleted.DeletedAt));
+        await store.PurgeDeletedAsync(_user, noteId, deleted.DeletedAt);
+        Assert.False(File.Exists(pcm));
+        Assert.True(File.Exists(otherPcm));
+
+        var reopened = Store();
+        var pending = Assert.Single((await reopened.ListMcpNotesAsync(_user, "Recycled", 0, 50)).Items);
+        Assert.Equal(noteId, pending.NoteId);
+        Assert.Equal(deleted.DeletedAt, pending.RecycledAt);
+        Assert.Null(pending.CurrentVersionId);
+        await Error(40901, () => reopened.RestoreAsync(_user, noteId, pending.Revision));
+        Assert.True(await reopened.CompletePurgeAsync(_user, noteId, deleted.DeletedAt));
+        Assert.Empty((await reopened.ListMcpNotesAsync(_user, "All", 0, 50)).Items);
+        await Error(40401, () => reopened.GetCurrentAsync(_user, noteId));
+    }
+
+    [Fact]
     public async Task Opus_upload_and_download_keep_the_original_ogg_container()
     {
         var fixture = OpusFixture();

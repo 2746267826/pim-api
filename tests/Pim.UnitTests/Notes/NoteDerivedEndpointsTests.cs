@@ -650,7 +650,7 @@ public sealed class NoteDerivedEndpointsTests : IDisposable
         Assert.NotNull(await materials.GetDeletedAsync(owner.UserId, material.NoteId, default));
         Assert.Equal(taskId, (await store.ReadTaskAsync(owner.UserId, taskId, default)).Request.TaskId);
         Assert.Equal(material.VersionId,
-            (await materials.GetAsync(owner.UserId, material.VersionId, default)).Upload.VersionId);
+            (await materials.GetForReadOnlyAsync(owner.UserId, material.VersionId, default)).Upload.VersionId);
         var artifacts = await store.ListArtifactsAsync(owner.UserId, material.NoteId, default);
         Assert.Equal(2, artifacts.Count);
         Assert.Contains(artifacts, artifact => artifact.ArtifactId == state.CompleteRecordArtifactId);

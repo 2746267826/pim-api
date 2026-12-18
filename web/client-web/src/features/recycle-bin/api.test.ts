@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clearTokens } from '@/api/client'
 import { setApiBase } from '@/lib/apiBase'
-import { getUnifiedRecycleBin, purgeUnifiedRecycleBin, restoreUnifiedRecycleBin } from './api'
+import { getSyncedFile, getUnifiedRecycleBin, purgeUnifiedRecycleBin, restoreUnifiedRecycleBin } from './api'
 
 const BASE = 'http://127.0.0.1:5858'
 let calls: { url: string; method: string; body: unknown }[] = []
@@ -46,6 +46,17 @@ describe('统一回收站请求形状', () => {
     expect(url.searchParams.get('search')).toBe('合同')
     expect(url.searchParams.get('page')).toBe('2')
     expect(url.searchParams.get('pageSize')).toBe('50')
+  })
+
+  it('按固定的文件身份回读同步后的正常条目，区分条目缺失和读取失败', async () => {
+    const id = '44444444-4444-4444-8444-444444444444'
+    await getSyncedFile(id)
+    expect(calls).toEqual([{ url: BASE + '/api/v1/files/items/' + id, method: 'GET', body: null }])
+
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ code: 5300, message: '文件不存在' }, { status: 404 }))
+    await expect(getSyncedFile(id)).resolves.toBeNull()
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ code: 5322, message: '账号授权失效' }, { status: 403 }))
+    await expect(getSyncedFile(id)).rejects.toMatchObject({ code: 5322 })
   })
 
   it('恢复请求保留笔记版本令牌和请求身份', async () => {

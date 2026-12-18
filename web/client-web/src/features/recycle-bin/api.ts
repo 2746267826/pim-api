@@ -1,4 +1,5 @@
-import { apiGet, apiPost } from '@/api/client'
+import { ApiError, apiGet, apiPost } from '@/api/client'
+import type { components as FileComponents } from '@/api/generated/files'
 import type { components as NativeNoteComponents } from '@/api/generated/native-notes'
 import type { components } from '@/api/generated/workspace'
 
@@ -36,6 +37,18 @@ export function purgeUnifiedRecycleBin(
   request: RecycleBinPurgeRequest,
 ): Promise<RecycleBinBatchReceipt> {
   return apiPost<RecycleBinBatchReceipt>('/api/v1/recycle-bin/purge', request)
+}
+
+/** The active item endpoint follows renames and moves. A missing row cannot prove a purge. */
+export async function getSyncedFile(id: string, signal?: AbortSignal) {
+  try {
+    return await apiGet<FileComponents['schemas']['FileItemDto']>(
+      '/api/v1/files/items/' + encodeURIComponent(id), { signal },
+    )
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 5300) return null
+    throw error
+  }
 }
 
 export async function getNativeNoteRestoreRetryState(

@@ -105,11 +105,13 @@ public sealed class GlobalSearchEndToEndTests : IDisposable
         Assert.DoesNotContain(afterRoot.GetProperty("data").GetProperty("items").EnumerateArray(),
             item => item.GetProperty("domain").GetString() == "note");
 
-        using var recycle = await client.GetAsync("/api/v1/recycle-bin?domain=note&page=1&pageSize=20");
+        using var recycle = await client.GetAsync("/api/v1/recycle-bin?domain=notes&page=1&pageSize=20");
         Assert.Equal(HttpStatusCode.OK, recycle.StatusCode);
         var recycleRoot = await AuthRegistrationTestHost.ReadJsonAsync(recycle);
         Assert.Contains(recycleRoot.GetProperty("data").GetProperty("items").EnumerateArray(),
-            item => item.GetProperty("id").GetGuid() == note.NoteId);
+            item => item.GetProperty("id").GetGuid() == note.NoteId
+                && item.GetProperty("domain").GetString() == "notes"
+                && item.GetProperty("title").GetString() == marker);
     }
 
     [Fact]

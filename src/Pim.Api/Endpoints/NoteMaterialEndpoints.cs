@@ -64,7 +64,7 @@ public static class NoteMaterialEndpoints
             .Produces<ApiResponse<string>>(409).Produces<ApiResponse<string>>(413);
         group.MapGet("/versions/{versionId:guid}", async (Guid versionId, NoteMaterialUploadStore store,
             ICurrentUserService user, CancellationToken ct) =>
-            Results.Ok(ApiResponse<NoteMaterialVersionDto>.Ok(await store.GetAsync(UserId(user), versionId, ct))))
+            Results.Ok(ApiResponse<NoteMaterialVersionDto>.Ok(await store.GetForReadOnlyAsync(UserId(user), versionId, ct))))
             .Produces<ApiResponse<NoteMaterialVersionDto>>().Produces(401).Produces<ApiResponse<string>>(404);
         group.MapGet("/versions/{versionId:guid}/bundle", (Guid versionId, HttpContext context,
             NoteMaterialUploadStore store, ICurrentUserService user) =>
@@ -135,14 +135,14 @@ public static class NoteMaterialEndpoints
             HttpContext context, NoteMaterialUploadStore store, ICurrentUserService user, CancellationToken ct) =>
         {
             var userId = UserId(user);
-            var version = await store.GetAsync(userId, versionId, ct);
+            var version = await store.GetForReadOnlyAsync(userId, versionId, ct);
             if (version.Upload.Phase == "Uploading") throw new DomainException(40901, "材料尚未提交完整");
             if (fileIndex < 0 || fileIndex >= version.Upload.Files.Count) throw new DomainException(40401, "材料文件不存在");
             var file = version.Upload.Files[fileIndex];
             context.Response.Headers.CacheControl = "private, no-store";
             context.Response.Headers["X-Content-SHA256"] = file.Sha256;
             context.Response.Headers["X-Content-Type-Options"] = "nosniff";
-            return Results.Stream(output => store.ReadFileAsync(userId, versionId, fileIndex, output, ct),
+            return Results.Stream(output => store.ReadFileForDownloadAsync(userId, versionId, fileIndex, output, ct),
                 NoteMaterialUploadStore.ContentType(file.Path), fileDownloadName: Path.GetFileName(file.Path));
         }).Produces(200, contentType: NoteMaterialUploadStore.DownloadContentTypes[0],
                 additionalContentTypes: NoteMaterialUploadStore.DownloadContentTypes.Skip(1).ToArray())

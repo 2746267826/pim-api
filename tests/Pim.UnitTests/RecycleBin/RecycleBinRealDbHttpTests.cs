@@ -6,11 +6,13 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Pim.Api.DTOs;
+using Pim.Api.Endpoints;
 using Pim.Core.Common;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Module.Calendar.Entities;
+using Pim.Module.Files.Entities;
 using Pim.UnitTests.Harness.RealDb;
 using Xunit;
 
@@ -29,6 +31,7 @@ public sealed class RecycleBinRealDbHttpTests
     {
         RealDbTestConnection.SkipIfUnavailable();
         PimDbContext.RegisterModuleAssembly(typeof(CalendarEntity).Assembly);
+        PimDbContext.RegisterModuleAssembly(typeof(FileProviderEntity).Assembly);
 
         await using var temp = await TempMigrationDatabase.CreateAsync("wo_q03_recycle_http");
         await temp.MigrateAsync();
@@ -82,17 +85,43 @@ public sealed class RecycleBinRealDbHttpTests
                 Role = "user",
                 IsActive = true
             });
-            temp.Db.AddRange(calendar, evt);
+            var provider = new FileProviderEntity
+            {
+                UserId = userId,
+                Provider = "onedrive",
+                AccountName = "历史文件来源"
+            };
+            var legacyFile = new FileItemEntity
+            {
+                Provider = provider,
+                ProviderId = provider.Id,
+                ExternalFileId = Guid.NewGuid().ToString("N"),
+                Name = "legacy.txt",
+                Path = "/legacy.txt",
+                IsDeleted = true,
+                DeletedAt = null,
+                ModifiedAt = deletedAt.AddDays(-1)
+            };
+            temp.Db.AddRange(calendar, evt, provider, legacyFile);
             await temp.Db.SaveChangesAsync();
 
             var jwt = factory.Services.GetRequiredService<JwtService>();
             using var client = factory.CreateClient();
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
                 "Bearer", jwt.GenerateAccessToken(userId, "q03-http-realdb", "user"));
+            var listing = await client.GetFromJsonAsync<ApiResponse<UnifiedRecycleBinPageDto>>(
+                "/api/v1/recycle-bin");
+            var listedFile = Assert.Single(listing!.Data!.Items, item => item.Id == legacyFile.Id);
+            var listedEvent = Assert.Single(listing.Data.Items, item => item.Id == evt.Id);
+            Assert.Null(listedFile.RecycledAt);
+            Assert.Equal(provider.Id, listedFile.ProviderId);
+            Assert.Equal(legacyFile.ModifiedAt, listedFile.ExpectedDeletedAt);
+            Assert.Equal(deletedAt, listedEvent.ExpectedDeletedAt);
             var operationId = Guid.NewGuid();
             var request = new RecycleBinPurgeRequest(
             [
-                new RecycleBinItemRef(RecycleBinDomains.Calendar, evt.Id, deletedAt)
+                new RecycleBinItemRef(RecycleBinDomains.Calendar, evt.Id, listedEvent.ExpectedDeletedAt!.Value),
+                new RecycleBinItemRef(RecycleBinDomains.File, legacyFile.Id, listedFile.ExpectedDeletedAt!.Value)
             ], operationId);
 
             var firstResponse = await client.PostAsJsonAsync(
@@ -101,7 +130,13 @@ public sealed class RecycleBinRealDbHttpTests
             var first = (await firstResponse.Content
                 .ReadFromJsonAsync<ApiResponse<RecycleBinBatchReceiptDto>>())!.Data!;
             Assert.Equal("purge", first.Action);
-            Assert.Equal(RecycleBinItemStatuses.Success, Assert.Single(first.Items).Status);
+            Assert.Equal(1, first.Succeeded);
+            Assert.Equal(1, first.SourcePending);
+            Assert.Equal(RecycleBinItemStatuses.Success, Assert.Single(first.Items, item => item.Id == evt.Id).Status);
+            Assert.Equal(RecycleBinItemStatuses.SourcePending,
+                Assert.Single(first.Items, item => item.Id == legacyFile.Id).Status);
+            Assert.True(await temp.Db.Set<FileItemEntity>().IgnoreQueryFilters().AsNoTracking()
+                .AnyAsync(item => item.Id == legacyFile.Id && item.IsDeleted));
             Assert.False(await temp.Db.Set<EventEntity>().IgnoreQueryFilters()
                 .AsNoTracking().AnyAsync(row => row.Id == evt.Id));
 
