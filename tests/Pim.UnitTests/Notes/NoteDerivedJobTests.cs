@@ -785,6 +785,13 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
 
         using var scope = _factory.Services.CreateScope();
         var job = CreateJob(scope.ServiceProvider, allowlist,
+            // Keep batch 2 outside the owner lease until batch 1 reaches the provider.
+            // This makes the dispatch ordering independent of thread-pool scheduling.
+            beforeSendProbe: async (key, token) =>
+            {
+                if (key == "audio-batch:0002")
+                    await firstProviderStarted.Task.WaitAsync(token);
+            },
             beforeProviderDispatchProbe: async (key, _) =>
             {
                 if (key != "audio-batch:0002") return;
