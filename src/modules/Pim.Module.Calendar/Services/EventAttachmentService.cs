@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Pim.Core.Exceptions;
 using Pim.Infrastructure.Data;
 using Pim.Module.Calendar.DTOs;

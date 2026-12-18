@@ -69,6 +69,9 @@ public sealed class FileCloudTrashLockRealDbTests
         await deleteEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
         var key = FileRecycleLock.KeyFor(owner, provider.Id);
+        await using var observerDb = new PimDbContext(new DbContextOptionsBuilder<PimDbContext>()
+            .UseNpgsql(temp.ConnectionString)
+            .Options);
         await using var waiterDb = new PimDbContext(new DbContextOptionsBuilder<PimDbContext>()
             .UseNpgsql(temp.ConnectionString, npgsql => npgsql.EnableRetryOnFailure(3))
             .Options);
@@ -83,7 +86,7 @@ public sealed class FileCloudTrashLockRealDbTests
         {
             await WaitForWaitersAsync(temp.ConnectionString, key, 1);
             Assert.False(waitingForRecycleLock.IsCompleted);
-            Assert.False(await temp.Db.Set<FileItemEntity>().AsNoTracking()
+            Assert.False(await observerDb.Set<FileItemEntity>().AsNoTracking()
                 .AnyAsync(row => row.Id == item.Id && row.IsDeleted));
         }
         finally
