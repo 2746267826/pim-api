@@ -18,19 +18,50 @@ public sealed class CalendarAuditWriter
         string resourceType,
         Guid resourceId,
         IReadOnlyDictionary<string, string>? metadata = null,
-        CancellationToken ct = default)
-        => _auditLog.RecordAsync(new CreateAuditLogRequest(
+        CancellationToken ct = default,
+        Guid? correlationId = null)
+        => _auditLog.RecordAsync(CreateRequest(
+            userId,
+            action,
+            resourceType,
+            resourceId.ToString(),
+            metadata,
+            correlationId), ct);
+
+    public AuditLogDto EnqueueSuccess(
+        Guid userId,
+        string action,
+        string resourceType,
+        Guid resourceId,
+        IReadOnlyDictionary<string, string>? metadata = null,
+        Guid? correlationId = null)
+        => _auditLog.Enqueue(CreateRequest(
+            userId,
+            action,
+            resourceType,
+            resourceId.ToString(),
+            metadata,
+            correlationId));
+
+    private static CreateAuditLogRequest CreateRequest(
+        Guid userId,
+        string action,
+        string resourceType,
+        string resourceId,
+        IReadOnlyDictionary<string, string>? metadata,
+        Guid? correlationId)
+        => new(
             userId,
             AuditActorType.User,
             action,
             resourceType,
-            resourceId.ToString(),
+            resourceId,
             Source,
             AuditResult.Success,
             null,
             null,
-            null,
+            correlationId?.ToString("D"),
             metadata,
             null,
-            null), ct);
+            null);
 }

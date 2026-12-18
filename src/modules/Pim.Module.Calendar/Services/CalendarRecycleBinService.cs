@@ -3,6 +3,7 @@ using Pim.Core.Common;
 using Pim.Core.Exceptions;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
+using Pim.Infrastructure.Data.Entities;
 using Pim.Module.Calendar.DTOs;
 using Pim.Module.Calendar.Entities;
 
@@ -139,40 +140,100 @@ public sealed class CalendarRecycleBinService
         string type,
         Guid id,
         CalendarRestoreRequest request,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Guid? requestId = null)
     {
         var normalizedType = NormalizeType(type);
         if (request.RestoreAsCopy && normalizedType is "calendar" or "task-book")
             throw new DomainException(02022, "仅日程和任务支持恢复为副本。");
+        if (requestId == Guid.Empty)
+            requestId = null;
 
-        var preview = await BuildPreviewAsync(normalizedType, id, ct);
-        if (preview.Conflicts.Count > 0 && !request.RestoreAsCopy)
-            throw new DomainException(02020, "恢复存在冲突");
-
-        var operationId = Guid.NewGuid();
         var operation = request.RestoreAsCopy
             ? "calendar.recycle_bin.restore_copy"
             : "calendar.recycle_bin.restore";
-        var now = DateTimeOffset.UtcNow;
-
-        var result = normalizedType switch
+        try
         {
-            "event" => await RestoreEventAsync(id, request.RestoreAsCopy, operation, operationId, now, ct),
-            "task" => await RestoreTaskAsync(id, request.RestoreAsCopy, operation, operationId, now, ct),
-            "calendar" or "task-book" => await RestoreCalendarAsync(normalizedType, id, operation, operationId, now, ct),
-            _ => throw new DomainException(02021, "不支持的回收站类型")
-        };
+            if (requestId.HasValue)
+            {
+                var replay = await FindSuccessfulReplayAsync(operation, normalizedType, id, requestId.Value, ct);
+                if (replay is not null)
+                    return replay;
+            }
 
-        await _db.SaveChangesAsync(ct);
-        await _audit.RecordSuccessAsync(
-            UserId,
+            var preview = await BuildPreviewAsync(normalizedType, id, ct);
+            if (preview.Conflicts.Count > 0 && !request.RestoreAsCopy)
+                throw new DomainException(02020, "恢复存在冲突");
+
+            var operationId = Guid.NewGuid();
+            var now = DateTimeOffset.UtcNow;
+
+            return normalizedType switch
+            {
+                "event" => await RestoreEventAsync(id, request.RestoreAsCopy, operation, operationId, now, requestId, ct),
+                "task" => await RestoreTaskAsync(id, request.RestoreAsCopy, operation, operationId, now, requestId, ct),
+                "calendar" or "task-book" => await RestoreCalendarAsync(normalizedType, id, operation, operationId, now, requestId, ct),
+                _ => throw new DomainException(02021, "不支持的回收站类型")
+            };
+        }
+        catch (DomainException) when (requestId.HasValue)
+        {
+            // A concurrent request with the same identity may have committed while this request
+            // waited for the resource lock. Read its receipt after the lock transaction ends.
+            var replay = await FindSuccessfulReplayAsync(operation, normalizedType, id, requestId.Value, ct);
+            if (replay is not null)
+                return replay;
+
+            throw;
+        }
+    }
+
+    private async Task<CalendarOperationResult?> FindSuccessfulReplayAsync(
+        string operation,
+        string resourceType,
+        Guid resourceId,
+        Guid requestId,
+        CancellationToken ct)
+    {
+        var receipt = await _db.AuditLogs
+            .AsNoTracking()
+            .Where(log => log.UserId == UserId
+                && log.Action == operation
+                && log.ResourceType == (resourceType == "task-book" ? "task_book" : resourceType)
+                && log.ResourceId == resourceId.ToString()
+                && log.CorrelationId == requestId.ToString("D")
+                && log.Result == nameof(AuditResult.Success))
+            .OrderByDescending(log => log.CreatedAt)
+            .FirstOrDefaultAsync(ct);
+        if (receipt is null)
+            return null;
+
+        var metadata = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(
+            receipt.MetadataJson) ?? new Dictionary<string, string>();
+        if (!metadata.TryGetValue("operationId", out var operationIdText)
+            || !Guid.TryParse(operationIdText, out var operationId))
+            return null;
+
+        var affectedIds = metadata.TryGetValue("affectedIds", out var ids)
+            ? ids.Split(',', StringSplitOptions.RemoveEmptyEntries)
+                .Select(value => Guid.TryParse(value, out var parsed) ? parsed : Guid.Empty)
+                .Where(value => value != Guid.Empty)
+                .ToArray()
+            : Array.Empty<Guid>();
+        var affectedCount = metadata.TryGetValue("affectedCount", out var countText)
+            && int.TryParse(countText, out var count)
+            ? count
+            : affectedIds.Length;
+        var message = metadata.TryGetValue("message", out var storedMessage)
+            ? storedMessage
+            : resourceType == "task-book" ? "Restored task book." : "Restored calendar.";
+        return new CalendarOperationResult(
             operation,
-            normalizedType == "task-book" ? "task_book" : normalizedType,
-            id,
-            Metadata(operationId, normalizedType, result.AffectedCount),
-            ct);
-
-        return result;
+            operationId,
+            affectedCount,
+            affectedIds,
+            Array.Empty<CalendarOperationSample>(),
+            message);
     }
 
     private async Task<CalendarRestorePreviewResponse> BuildPreviewAsync(string type, Guid id, CancellationToken ct)
@@ -238,11 +299,12 @@ public sealed class CalendarRecycleBinService
         string operation,
         Guid operationId,
         DateTimeOffset now,
+        Guid? requestId,
         CancellationToken ct)
     {
         // 与任务恢复同一个道理（工单 #17 / F1）：恢复日程会把它重新加进所属**日历**的活跃成员集合，
         // 必须与「整本删除该日历」互斥（删除方会先取该日历的簿锁）。日程所属日历不会变，故锁集合可先无锁读出。
-        return RestoreEventLockedAsync(id, restoreAsCopy, operation, operationId, now, ct);
+        return RestoreEventLockedAsync(id, restoreAsCopy, operation, operationId, now, requestId, ct);
     }
 
     private async Task<CalendarOperationResult> RestoreEventLockedAsync(
@@ -251,6 +313,7 @@ public sealed class CalendarRecycleBinService
         string operation,
         Guid operationId,
         DateTimeOffset now,
+        Guid? requestId,
         CancellationToken ct)
     {
         var calendarId = await _db.Set<EventEntity>()
@@ -275,16 +338,18 @@ public sealed class CalendarRecycleBinService
                 }
 
                 ClearDelete(evt, now);
-                // 同任务恢复：锁内提交，保护「校验父本 → 写库」整段。
-                await _db.SaveChangesAsync(ct);
-
-                return new CalendarOperationResult(
+                var result = new CalendarOperationResult(
                     operation,
                     operationId,
                     1,
                     new[] { evt.Id },
                     new[] { Sample(evt) },
                     "Restored event.");
+                EnqueueRestoreReceipt(operation, "event", id, operationId, result, requestId);
+                // 同一请求的业务状态和幂等回执在资源锁内一并提交。
+                await _db.SaveChangesAsync(ct);
+
+                return result;
             },
             ct);
     }
@@ -295,6 +360,7 @@ public sealed class CalendarRecycleBinService
         string operation,
         Guid operationId,
         DateTimeOffset now,
+        Guid? requestId,
         CancellationToken ct)
     {
         // 工单 #17 / F1：恢复任务会把它重新加进所属任务簿的**活跃成员集合**，
@@ -307,7 +373,7 @@ public sealed class CalendarRecycleBinService
         // 锁内再校验父簿有效性，并在锁内落库。
         // 锁内校验失败时抛的仍是既有的 02023「请先恢复所属本」（与用户晚一步操作时的表现一致，
         // 不新增产品语义）。
-        return RestoreTaskLockedAsync(id, restoreAsCopy, operation, operationId, now, ct);
+        return RestoreTaskLockedAsync(id, restoreAsCopy, operation, operationId, now, requestId, ct);
     }
 
     private async Task<CalendarOperationResult> RestoreTaskLockedAsync(
@@ -316,6 +382,7 @@ public sealed class CalendarRecycleBinService
         string operation,
         Guid operationId,
         DateTimeOffset now,
+        Guid? requestId,
         CancellationToken ct)
     {
         // 锁集合必须覆盖「任务实际所属的那本簿」，而这个 id 只能在锁内确定，因此这里做**有界重试**：
@@ -350,18 +417,18 @@ public sealed class CalendarRecycleBinService
                         task.Uid = $"{Guid.NewGuid()}@pim";
 
                     ClearDelete(task, now);
-                    // 在锁内提交：锁保护的是「校验父簿 → 写库」这一整段，不能只在锁内改内存。
+                    var result = new CalendarOperationResult(
+                        operation,
+                        operationId,
+                        1,
+                        new[] { task.Id },
+                        new[] { Sample(task) },
+                        "Restored task.");
+                    EnqueueRestoreReceipt(operation, "task", id, operationId, result, requestId);
+                    // 在锁内一并提交任务恢复和幂等回执。
                     await _db.SaveChangesAsync(ct);
 
-                    return new RestoreOutcome(
-                        new CalendarOperationResult(
-                            operation,
-                            operationId,
-                            1,
-                            new[] { task.Id },
-                            new[] { Sample(task) },
-                            "Restored task."),
-                        Stale: false);
+                    return new RestoreOutcome(result, Stale: false);
                 },
                 ct);
 
@@ -388,6 +455,21 @@ public sealed class CalendarRecycleBinService
         string operation,
         Guid operationId,
         DateTimeOffset now,
+        Guid? requestId,
+        CancellationToken ct)
+        => await TaskRowLock.WithCalendarLockAsync(
+            _db,
+            id,
+            () => RestoreCalendarLockedAsync(type, id, operation, operationId, now, requestId, ct),
+            ct);
+
+    private async Task<CalendarOperationResult> RestoreCalendarLockedAsync(
+        string type,
+        Guid id,
+        string operation,
+        Guid operationId,
+        DateTimeOffset now,
+        Guid? requestId,
         CancellationToken ct)
     {
         var calendar = await LoadDeletedCalendarAsync(type, id, ct);
@@ -452,14 +534,32 @@ public sealed class CalendarRecycleBinService
             }
         }
 
-        return new CalendarOperationResult(
+        var result = new CalendarOperationResult(
             operation,
             operationId,
             affectedIds.Count,
             affectedIds,
             samples,
-            $"Restored {calendar.Name}.");
+            type == "task-book" ? "Restored task book." : "Restored calendar.");
+        EnqueueRestoreReceipt(operation, type, id, operationId, result, requestId);
+        await _db.SaveChangesAsync(ct);
+        return result;
     }
+
+    private void EnqueueRestoreReceipt(
+        string operation,
+        string type,
+        Guid resourceId,
+        Guid operationId,
+        CalendarOperationResult result,
+        Guid? requestId)
+        => _audit.EnqueueSuccess(
+            UserId,
+            operation,
+            type == "task-book" ? "task_book" : type,
+            resourceId,
+            Metadata(operationId, type, result, requestId.HasValue),
+            requestId);
 
     private async Task<EventEntity> LoadDeletedEventAsync(Guid id, CancellationToken ct)
         => await _db.Set<EventEntity>()
@@ -665,13 +765,26 @@ public sealed class CalendarRecycleBinService
             throw new DomainException(02023, "请先恢复所属本。");
     }
 
-    private static IReadOnlyDictionary<string, string> Metadata(Guid operationId, string targetType, int affectedCount)
-        => new Dictionary<string, string>
+    private static IReadOnlyDictionary<string, string> Metadata(
+        Guid operationId,
+        string targetType,
+        CalendarOperationResult result,
+        bool includeReplayData)
+    {
+        var metadata = new Dictionary<string, string>
         {
             ["operationId"] = operationId.ToString(),
             ["targetType"] = targetType,
-            ["affectedCount"] = affectedCount.ToString()
+            ["affectedCount"] = result.AffectedCount.ToString()
         };
+        if (includeReplayData)
+        {
+            metadata["affectedIds"] = string.Join(",", result.AffectedIds);
+            metadata["message"] = result.Message;
+        }
+
+        return metadata;
+    }
 
     /// <summary>
     /// GC：清理超过保留期的软删数据。默认仅统计；当 <paramref name="executeDelete"/> 为 true 时执行物理删除。

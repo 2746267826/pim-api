@@ -90,7 +90,10 @@ public sealed class UnifiedRecycleBinService(
                 || string.IsNullOrWhiteSpace(item.Type) || item.Id == Guid.Empty
                 || (item.Domain.Equals("notes", StringComparison.OrdinalIgnoreCase)
                     && (!item.RequestId.HasValue || item.RequestId == Guid.Empty
-                        || !item.ExpectedRevision.HasValue || item.ExpectedRevision == Guid.Empty))))
+                        || !item.ExpectedRevision.HasValue || item.ExpectedRevision == Guid.Empty))
+                || (item.Domain.Equals("calendar", StringComparison.OrdinalIgnoreCase)
+                    || item.Domain.Equals("tasks", StringComparison.OrdinalIgnoreCase))
+                    && (!item.RequestId.HasValue || item.RequestId == Guid.Empty)))
             throw new DomainException(40001, "恢复操作需包含1至100个有效回收项");
 
         var identities = request.Items.Select(item =>
@@ -209,7 +212,7 @@ public sealed class UnifiedRecycleBinService(
             case "tasks" when type is "task" or "task-book":
             case "calendar" when type is "event" or "calendar":
                 var restored = await calendar.RestoreAsync(type, item.Id,
-                    new CalendarRestoreRequest(item.RestoreAsCopy), ct);
+                    new CalendarRestoreRequest(item.RestoreAsCopy), ct, item.RequestId);
                 return new(domain, type, item.Id, "succeeded", restored.Message);
 
             default:

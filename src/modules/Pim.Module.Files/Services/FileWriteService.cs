@@ -205,13 +205,53 @@ public sealed class FileWriteService
             throw new DomainException(5339, "该文件不在回收站中");
         }
 
-        if (item.ItemType == "folder" && item.DeleteGroupId is null)
+        if (item.ItemType == "folder"
+            && item.DeleteGroupId is null
+            && !string.Equals(provider.Provider, LocalFileProvider.Key, StringComparison.OrdinalIgnoreCase))
         {
             throw new DomainException(5341,
                 "文件夹缺少删除组标识，无法识别级联删除范围，文件夹及子项保持在回收站");
         }
 
         var session = await _sessions.OpenAsync(provider, ct);
+        Guid? deleteGroupId = item.DeleteGroupId;
+        IReadOnlyCollection<FileItemEntity>? verifiedLocalGroupMembers = null;
+        if (item.ItemType == "folder" && deleteGroupId is null)
+        {
+            if (session.Writer is not ILocalTrashGroupReader localTrashGroups)
+            {
+                throw new DomainException(5341,
+                    "内置文件夹缺少可核实的删除组标识，无法安全恢复子项，文件夹及子项保持在回收站");
+            }
+
+            var evidence = await localTrashGroups.GetTrashGroupEvidenceAsync(item.ExternalFileId, ct);
+            if (evidence is null
+                || !evidence.ExternalItemIds.Contains(item.ExternalFileId, StringComparer.Ordinal))
+            {
+                throw new DomainException(5341,
+                    "内置文件夹缺少可核实的删除组标识，无法安全恢复子项，文件夹及子项保持在回收站");
+            }
+
+            var memberIds = evidence.ExternalItemIds;
+            var deletedMembers = await _db.Set<FileItemEntity>()
+                .Where(row => row.ProviderId == provider.Id
+                    && row.IsDeleted
+                    && memberIds.Contains(row.ExternalFileId))
+                .ToListAsync(ct);
+            if (deletedMembers.All(row => row.Id != item.Id))
+            {
+                throw new DomainException(5341,
+                    "内置文件夹回收组与文件索引不一致，无法安全恢复子项，文件夹及子项保持在回收站");
+            }
+
+            deleteGroupId = evidence.GroupId;
+            foreach (var member in deletedMembers)
+            {
+                member.DeleteGroupId = deleteGroupId;
+            }
+            verifiedLocalGroupMembers = deletedMembers;
+        }
+
         if (session.Writer is IRestorableFileItemWriter restorable) await restorable.RestoreItemAsync(item.ExternalFileId, ct);
         if (!await RemoteItemExistsAsync(session, item.ExternalFileId, ct))
         {
@@ -222,12 +262,11 @@ public sealed class FileWriteService
         // 否则会出现「父目录可见、子项仍是删除态」的残缺树。
         // 只恢复与父目录共享删除组的子孙。时间戳只能描述发生时间，不能标识一次删除操作。
         // 历史数据若缺少删除组标识，会在访问 provider 前失败，避免只恢复父目录。
-        var deleteGroupId = item.DeleteGroupId;
         var restoredCount = 1;
         if (item.ItemType == "folder" && deleteGroupId is { } groupId)
         {
             restoredCount += await RestoreCascadeDescendantsAsync(
-                provider.Id, item.Path, groupId, session, ct);
+                provider.Id, item.Id, item.Path, groupId, session, ct, verifiedLocalGroupMembers);
         }
 
         item.IsDeleted = false;
@@ -250,19 +289,26 @@ public sealed class FileWriteService
     /// </summary>
     private async Task<int> RestoreCascadeDescendantsAsync(
         Guid providerId,
+        Guid folderItemId,
         string folderPath,
         Guid deleteGroupId,
         IFileProviderSession session,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlyCollection<FileItemEntity>? verifiedGroupMembers = null)
     {
         var prefix = folderPath.TrimEnd('/') + "/";
-        var query = _db.Set<FileItemEntity>()
-            .Where(row => row.ProviderId == providerId
-                && row.Path.StartsWith(prefix)
-                && row.IsDeleted
-                && row.DeleteGroupId == deleteGroupId);
-
-        var descendants = await query.ToListAsync(ct);
+        var descendants = verifiedGroupMembers is null
+            ? await _db.Set<FileItemEntity>()
+                .Where(row => row.ProviderId == providerId
+                    && row.Path.StartsWith(prefix)
+                    && row.IsDeleted
+                    && row.DeleteGroupId == deleteGroupId)
+                .ToListAsync(ct)
+            : verifiedGroupMembers
+                .Where(row => row.Id != folderItemId
+                    && row.IsDeleted
+                    && row.DeleteGroupId == deleteGroupId)
+                .ToList();
         if (descendants.Count == 0)
         {
             return 0;

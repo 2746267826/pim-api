@@ -92,11 +92,10 @@ export function RecycleBinPage() {
         return [...merged.values()]
       })
       for (const item of result.results) {
-        if (item.domain !== 'notes') continue
         const key = recycleBinKey(item)
         if (item.status === 'succeeded') {
           noteRequestIds.delete(key)
-        } else if (item.status === 'failed') {
+        } else if (item.domain === 'notes' && item.status === 'failed') {
           // A durable failed operation is terminal for its requestId. A deliberate
           // user retry is a new attempt, while transport retries keep the old id.
           noteRequestIds.set(key, crypto.randomUUID())
@@ -173,9 +172,9 @@ export function RecycleBinPage() {
       type: item.type,
       id: item.id,
     }
+    request.requestId = requestIdFor(item)
     if (item.domain === 'notes') {
       request.expectedRevision = item.revision ?? undefined
-      request.requestId = requestIdFor(item)
     }
     return request
   }

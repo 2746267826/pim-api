@@ -77,6 +77,47 @@ public class CalendarRecycleBinServiceTests
     }
 
     [Fact]
+    public async Task RestoreEvent_WithSameRequestId_ReplaysCommittedReceipt()
+    {
+        await using var db = CreateDb();
+        var calendar = SeedCalendar(db, "Work", "calendar");
+        var deleted = SeedEvent(db, calendar, "Standup", deletedAt: DateTimeOffset.UtcNow.AddHours(-1));
+        await db.SaveChangesAsync();
+        var service = CreateService(db);
+        var requestId = Guid.Parse("22222222-2222-2222-2222-222222222222");
+
+        var first = await service.RestoreAsync("event", deleted.Id, new CalendarRestoreRequest(), requestId: requestId);
+        var replay = await service.RestoreAsync("event", deleted.Id, new CalendarRestoreRequest(), requestId: requestId);
+
+        Assert.Equal(first.OperationId, replay.OperationId);
+        Assert.Equal(first.AffectedCount, replay.AffectedCount);
+        Assert.Equal(first.AffectedIds, replay.AffectedIds);
+        Assert.Equal(first.Message, replay.Message);
+        var receipt = await db.AuditLogs.SingleAsync();
+        Assert.Equal(requestId.ToString("D"), receipt.CorrelationId);
+        Assert.Null(receipt.IpAddress);
+    }
+
+    [Fact]
+    public async Task RestoreTask_WithSameRequestId_ReplaysCommittedReceipt()
+    {
+        await using var db = CreateDb();
+        var taskBook = SeedCalendar(db, "Tasks", "task");
+        var deleted = SeedTask(db, "Follow up", taskBook, deletedAt: DateTimeOffset.UtcNow.AddHours(-1));
+        await db.SaveChangesAsync();
+        var service = CreateService(db);
+        var requestId = Guid.Parse("33333333-3333-3333-3333-333333333333");
+
+        var first = await service.RestoreAsync("task", deleted.Id, new CalendarRestoreRequest(), requestId: requestId);
+        var replay = await service.RestoreAsync("task", deleted.Id, new CalendarRestoreRequest(), requestId: requestId);
+
+        Assert.Equal(first.OperationId, replay.OperationId);
+        Assert.Equal(first.AffectedCount, replay.AffectedCount);
+        Assert.Equal(first.AffectedIds, replay.AffectedIds);
+        Assert.Equal(first.Message, replay.Message);
+    }
+
+    [Fact]
     public async Task RestoreCalendar_RestoresOnlyChildrenFromSameOperation()
     {
         await using var db = CreateDb();
@@ -87,12 +128,19 @@ public class CalendarRecycleBinServiceTests
         var earlierDeletedChild = SeedEvent(db, calendar, "Earlier deleted", deletedAt: DateTimeOffset.UtcNow.AddDays(-1), operationId: earlierOperationId);
         await db.SaveChangesAsync();
         var service = CreateService(db);
+        var requestId = Guid.Parse("44444444-4444-4444-4444-444444444444");
 
-        var result = await service.RestoreAsync("calendar", calendar.Id, new CalendarRestoreRequest());
+        var result = await service.RestoreAsync("calendar", calendar.Id, new CalendarRestoreRequest(), requestId: requestId);
+        var replay = await service.RestoreAsync("calendar", calendar.Id, new CalendarRestoreRequest(), requestId: requestId);
 
         Assert.Equal(2, result.AffectedCount);
         Assert.Contains(calendar.Id, result.AffectedIds);
         Assert.Contains(sameOperationChild.Id, result.AffectedIds);
+        Assert.Equal(result.OperationId, replay.OperationId);
+        Assert.Equal(result.AffectedIds, replay.AffectedIds);
+        Assert.Equal(result.Message, replay.Message);
+        var audit = await db.AuditLogs.SingleAsync();
+        Assert.Equal(requestId.ToString("D"), audit.CorrelationId);
         var restoredCalendar = await db.Set<CalendarEntity>().SingleAsync(c => c.Id == calendar.Id);
         var restoredChild = await db.Set<EventEntity>().SingleAsync(e => e.Id == sameOperationChild.Id);
         var stillDeletedChild = await db.Set<EventEntity>().IgnoreQueryFilters().SingleAsync(e => e.Id == earlierDeletedChild.Id);
