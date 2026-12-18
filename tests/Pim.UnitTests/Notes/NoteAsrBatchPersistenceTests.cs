@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -26,7 +27,12 @@ namespace Pim.UnitTests.Notes;
 public sealed class NoteAsrBatchPersistenceTests
 {
     private static readonly Uri Origin = new("https://batch-api-cn.xiaomimimo.com/v1/");
-    private static string? ConnectionString => Environment.GetEnvironmentVariable("PIM_ASR516_PG");
+    // PIM_ASR516_PG remains the dedicated local/reviewer switch. CI provisions the same
+    // disposable PostgreSQL through PIM_TEST_CONN, so the Batch suite must run there rather
+    // than disappearing as skipped evidence. Both point at throwaway databases only.
+    private static string? ConnectionString =>
+        Environment.GetEnvironmentVariable("PIM_ASR516_PG") ??
+        Environment.GetEnvironmentVariable("PIM_TEST_CONN");
 
     [SkippableFact]
     public async Task Input_is_bounded_and_custom_ids_cannot_escape_attempt_segments()
@@ -64,6 +70,130 @@ public sealed class NoteAsrBatchPersistenceTests
                 service, seed, bytes, declaredLength));
             Assert.Equal(expectedCode, error.ErrorCode);
         }
+    }
+
+    [SkippableFact]
+    public async Task Route_consent_drift_at_batch_freeze_creates_no_job_or_provider_call()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var factory = new SyntheticFactory((_, _) =>
+            throw new InvalidOperationException("must not send"));
+
+        await using (var db = NewDb(seed.Owner))
+        {
+            var service = NewService(db, seed.Owner, factory);
+            service.BeforeFreezeForTests = async ct =>
+            {
+                await using var driftDb = NewDb(seed.Owner);
+                var config = await driftDb.NoteAsrRouteConfigs.SingleAsync(x =>
+                    x.OwnerId == seed.Owner, ct);
+                config.ConsentVersion = "consent-2";
+                await driftDb.SaveChangesAsync(ct);
+            };
+            var error = await Assert.ThrowsAsync<DomainException>(() => StartAsync(service, seed));
+            Assert.Equal(40901, error.ErrorCode);
+        }
+
+        Assert.Empty(factory.Requests);
+        await using (var check = NewDb(seed.Owner))
+        {
+            Assert.Equal(0, await check.NoteAsrBatchJobs.CountAsync(x => x.OwnerId == seed.Owner));
+            Assert.Equal(0, await check.NoteAsrLeases.CountAsync(x => x.OwnerId == seed.Owner));
+            var attempt = await check.NoteAsrAttempts.AsNoTracking()
+                .SingleAsync(x => x.Id == seed.AttemptId);
+            Assert.Equal("Queued", attempt.State);
+        }
+        await CleanupAsync(seed.Owner);
+    }
+
+    [SkippableFact]
+    public async Task Route_consent_drift_before_batch_upload_never_uploads_or_creates()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var factory = new SyntheticFactory((_, _) =>
+            throw new InvalidOperationException("must not send"));
+        NoteAsrBatchJobDto job;
+
+        await using (var db = NewDb(seed.Owner))
+        {
+            var service = NewService(db, seed.Owner, factory);
+            service.BeforeUploadForTests = async ct =>
+            {
+                await using var driftDb = NewDb(seed.Owner);
+                var config = await driftDb.NoteAsrRouteConfigs.SingleAsync(x =>
+                    x.OwnerId == seed.Owner, ct);
+                config.ConsentVersion = "consent-2";
+                await driftDb.SaveChangesAsync(ct);
+            };
+            job = await StartAsync(service, seed);
+        }
+
+        Assert.Equal("Failed", job.Status);
+        Assert.Equal("batch_route_consent_drift", job.LastErrorCode);
+        Assert.Null(job.BatchId);
+        Assert.Null(job.InputFileId);
+        Assert.Empty(factory.Requests);
+        await AssertBatchAttemptRevokedAsync(seed, expectUpload: false);
+        await CleanupAsync(seed.Owner);
+    }
+
+    [SkippableFact]
+    public async Task Route_consent_drift_before_batch_create_never_creates_paid_batch()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var factory = new SyntheticFactory((request, _) =>
+        {
+            if (request.Method == HttpMethod.Post &&
+                request.Path.EndsWith("/v1/files", StringComparison.Ordinal))
+                return Task.FromResult(UploadOk());
+            throw new InvalidOperationException("must not create a provider batch");
+        });
+        NoteAsrBatchJobDto job;
+
+        await using (var db = NewDb(seed.Owner))
+        {
+            var service = NewService(db, seed.Owner, factory);
+            service.BeforeCreateForTests = async ct =>
+            {
+                await using var driftDb = NewDb(seed.Owner);
+                var config = await driftDb.NoteAsrRouteConfigs.SingleAsync(x =>
+                    x.OwnerId == seed.Owner, ct);
+                config.ConsentVersion = "consent-2";
+                await driftDb.SaveChangesAsync(ct);
+            };
+            job = await StartAsync(service, seed);
+        }
+
+        Assert.Equal("Failed", job.Status);
+        Assert.Equal("batch_route_consent_drift", job.LastErrorCode);
+        Assert.Null(job.BatchId);
+        Assert.Equal("file-in-1", job.InputFileId);
+        Assert.Equal(1, factory.UploadCalls);
+        Assert.Equal(0, factory.CreateCalls);
+        await AssertBatchAttemptRevokedAsync(seed, expectUpload: true);
+        await CleanupAsync(seed.Owner);
+    }
+
+    private static async Task AssertBatchAttemptRevokedAsync(Seeded seed, bool expectUpload)
+    {
+        await using var check = NewDb(seed.Owner);
+        var attempt = await check.NoteAsrAttempts.AsNoTracking()
+            .SingleAsync(x => x.Id == seed.AttemptId);
+        Assert.Equal("Failed", attempt.State);
+        Assert.True(attempt.StopRequested);
+        Assert.Equal("route_consent_drift", attempt.LastErrorCode);
+        var job = await check.NoteAsrBatchJobs.AsNoTracking()
+            .SingleAsync(x => x.OwnerId == seed.Owner && x.AttemptId == seed.AttemptId);
+        Assert.Equal("Failed", job.Status);
+        Assert.Null(job.BatchId);
+        Assert.Equal(expectUpload ? "file-in-1" : null, job.InputFileId);
+        var task = await Tasks(seed.Owner).ReadAsync(seed.Owner, seed.TaskId,
+            CancellationToken.None);
+        Assert.True(task.StopRequested);
+        Assert.All(task.Steps, step => Assert.Equal("Blocked", step.Current.Status));
     }
 
     [SkippableFact]
@@ -1535,6 +1665,85 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     [SkippableFact]
+    public async Task Missing_ffmpeg_during_service_generation_keeps_child_queued_without_batch_or_provider()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var (owner, material, profile) = await SeedRealBatchOwnerAsync(NoteAsrPlan.SampleRate,
+            "ffmpeg-missing", opus: true);
+        var (source, routeConfig) = await StartViaRealServiceAsync(owner, material, Guid.NewGuid(), profile);
+        await Tasks(owner).UpdateAsync(owner, source.TaskId, current =>
+        {
+            foreach (var step in current.Steps) step.Current.Status = "Succeeded";
+            current.CompletionAcknowledged = true;
+        }, CancellationToken.None);
+        var terminal = NoteAsrTaskStore.Describe(await Tasks(owner)
+            .ReadAsync(owner, source.TaskId, CancellationToken.None));
+        Assert.Equal("Succeeded", terminal.Phase);
+
+        var childTaskId = Guid.NewGuid();
+        var factory = new SyntheticFactory((_, _) =>
+            throw new InvalidOperationException("missing FFmpeg must not call the provider"));
+        var options = new NoteMaterialUploadOptions
+        {
+            StorageRoot = StorageRoot(owner),
+            MaxVersionBytes = 32 * 1024 * 1024,
+            MaxUserReservedBytes = 64 * 1024 * 1024,
+            FfmpegPath = Path.Combine(StorageRoot(owner), "missing-ffmpeg")
+        };
+        await using (var db = NewDb(owner))
+        {
+            var service = NewService(db, owner, factory, noteAsr: RealNoteAsr(db, owner),
+                materialsOptions: options);
+            var error = await Assert.ThrowsAsync<DomainException>(() => service.StartFromTaskAsync(
+                ChildBatchRequest(owner, source.TaskId, terminal.Revision, childTaskId, routeConfig,
+                    profile, "consent-missing-ffmpeg"), CancellationToken.None));
+            Assert.Equal(50303, error.ErrorCode);
+            Assert.DoesNotContain(StorageRoot(owner), error.Message);
+            Assert.DoesNotContain("missing-ffmpeg", error.Message);
+        }
+        Assert.Empty(factory.Requests);
+        await AssertChildQueuedWithoutBatchAsync(owner, childTaskId);
+        await CleanupAsync(owner);
+    }
+
+    [SkippableFact]
+    public async Task Decode_failure_during_service_generation_keeps_child_queued_without_batch_or_provider()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        Skip.IfNot(FfmpegAvailable(),
+            "CI waiver: GitHub-hosted ubuntu-latest in this workflow does not install FFmpeg; " +
+            "service-level failure handling is covered by the missing-decoder test instead");
+        var samples = NoteAsrPlan.SampleRate;
+        var (owner, material, profile) = await SeedRealBatchOwnerAsync(samples, "decode-failure",
+            opus: true, opusAudio: UndecodableOpus(samples));
+        var (source, routeConfig) = await StartViaRealServiceAsync(owner, material, Guid.NewGuid(), profile);
+        await Tasks(owner).UpdateAsync(owner, source.TaskId, current =>
+        {
+            foreach (var step in current.Steps) step.Current.Status = "Succeeded";
+            current.CompletionAcknowledged = true;
+        }, CancellationToken.None);
+        var terminal = NoteAsrTaskStore.Describe(await Tasks(owner)
+            .ReadAsync(owner, source.TaskId, CancellationToken.None));
+        Assert.Equal("Succeeded", terminal.Phase);
+
+        var childTaskId = Guid.NewGuid();
+        var factory = new SyntheticFactory((_, _) =>
+            throw new InvalidOperationException("decode failure must not call the provider"));
+        await using (var db = NewDb(owner))
+        {
+            var service = NewService(db, owner, factory, noteAsr: RealNoteAsr(db, owner));
+            var error = await Assert.ThrowsAsync<DomainException>(() => service.StartFromTaskAsync(
+                ChildBatchRequest(owner, source.TaskId, terminal.Revision, childTaskId, routeConfig,
+                    profile, "consent-decode-failure"), CancellationToken.None));
+            Assert.Equal(40001, error.ErrorCode);
+            Assert.DoesNotContain(StorageRoot(owner), error.Message);
+        }
+        Assert.Empty(factory.Requests);
+        await AssertChildQueuedWithoutBatchAsync(owner, childTaskId);
+        await CleanupAsync(owner);
+    }
+
+    [SkippableFact]
     public async Task Distinct_full_child_is_rejected_for_queued_or_running_source()
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
@@ -1766,7 +1975,6 @@ public sealed class NoteAsrBatchPersistenceTests
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
         var seed = await SeedAsync();
-        var routeConfig = await AddRouteConfigAsync(seed.Owner, seed.ProfileId, "route-consent-1");
         var parentPolls = 0;
         var firstChildPolls = 0;
         var secondChildPolls = 0;
@@ -1815,6 +2023,9 @@ public sealed class NoteAsrBatchPersistenceTests
             await service.PollAsync(parent.Id, CancellationToken.None);
             await service.PollAsync(parent.Id, CancellationToken.None);
         }
+        // The retry route consent is frozen after the parent job already ran. Rotating the account
+        // route before Start would be a real consent drift, which the batch guard now rejects.
+        var routeConfig = await AddRouteConfigAsync(seed.Owner, seed.ProfileId, "route-consent-1");
         await using (var db = NewDb(seed.Owner))
         {
             var parent = await db.NoteAsrBatchJobs.AsNoTracking().SingleAsync(x => x.OwnerId == seed.Owner);
@@ -1974,11 +2185,11 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     private static async Task<(Guid Owner, NoteMaterialVersionDto Version, AiModelProfileEntity Profile)>
-        SeedRealBatchOwnerAsync(int samplesPerChunk, string tag)
+        SeedRealBatchOwnerAsync(int samplesPerChunk, string tag, bool opus = false, byte[]? opusAudio = null)
     {
         var owner = Guid.NewGuid();
         await CleanupAsync(owner);
-        var (material, _) = await SeedMaterialAsync(owner, samplesPerChunk);
+        var (material, _) = await SeedMaterialAsync(owner, samplesPerChunk, opus, opusAudio);
         await using var db = NewDb(owner);
         await db.Database.EnsureCreatedAsync();
         await db.NoteAsrBatchJobs.Where(x => x.OwnerId != owner).ExecuteDeleteAsync();
@@ -2015,6 +2226,65 @@ public sealed class NoteAsrBatchPersistenceTests
         }
         await db.SaveChangesAsync();
         return (owner, material, profile);
+    }
+
+    private static StartNoteAsrBatchFromTaskRequest ChildBatchRequest(Guid owner, Guid sourceTaskId,
+        Guid sourceRevision, Guid childTaskId, NoteAsrRouteConfigDto routeConfig,
+        AiModelProfileEntity profile, string consentRef) =>
+        new(childTaskId, sourceTaskId, sourceRevision, owner,
+            new NoteAsrReprocessRoute(NoteAsrRoute.CloudMultimodal, routeConfig.Revision,
+                routeConfig.ConsentVersion, NoteAsrExecutionMode.Batch, true, true),
+            new NoteAsrBatchTarget(profile.Id, profile.Revision, consentRef, true, true),
+            new NoteAsrReprocessReason(NoteAsrReprocessReasonKind.Manual, consentRef));
+
+    private static async Task AssertChildQueuedWithoutBatchAsync(Guid owner, Guid childTaskId)
+    {
+        await using (var db = NewDb(owner))
+        {
+            Assert.Equal(0, await db.NoteAsrBatchJobs.CountAsync(x => x.OwnerId == owner));
+            var attempt = await db.NoteAsrAttempts.AsNoTracking().SingleAsync(x =>
+                x.OwnerId == owner && x.TaskId == childTaskId);
+            Assert.Equal("Queued", attempt.State);
+        }
+        var state = await Tasks(owner).ReadAsync(owner, childTaskId, CancellationToken.None);
+        Assert.Equal("Queued", NoteAsrTaskStore.Describe(state).Phase);
+        Assert.All(state.Steps, step => Assert.Equal("Queued", step.Current.Status));
+    }
+
+    private static byte[] UndecodableOpus(int samples)
+    {
+        const uint serial = 0x12345678;
+        return OggOpusTestData.Concat([
+            OggOpusTestData.Page(0x02, serial, 0, 0, OggOpusTestData.OpusHead()),
+            OggOpusTestData.Page(0, serial, 1, 0, OggOpusTestData.OpusTags()),
+            OggOpusTestData.PageWithLacing(0x04, serial, 2,
+                312UL + (ulong)samples * 3, [1], [0xFF])
+        ]);
+    }
+
+    private static bool FfmpegAvailable()
+    {
+        try
+        {
+            var start = new ProcessStartInfo("ffmpeg")
+            {
+                UseShellExecute = false, RedirectStandardOutput = true,
+                RedirectStandardError = true, CreateNoWindow = true
+            };
+            start.ArgumentList.Add("-version");
+            using var process = Process.Start(start);
+            if (process is null) return false;
+            if (!process.WaitForExit(5000))
+            {
+                process.Kill(entireProcessTree: true);
+                return false;
+            }
+            return process.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static async Task<(NoteAsrTaskDto Task, NoteAsrRouteConfigDto Route)> StartViaRealServiceAsync(Guid owner,
@@ -2125,6 +2395,7 @@ public sealed class NoteAsrBatchPersistenceTests
         }
 
         var taskId = Guid.NewGuid();
+        var routeConfigRevision = Guid.NewGuid();
         var promptTemplate = AiAsrPromptTemplate.Normalize();
         var prompt = promptTemplate.Snapshot("zh");
         var attempt = new NoteAsrAttemptEntity
@@ -2132,7 +2403,8 @@ public sealed class NoteAsrBatchPersistenceTests
             Id = Guid.NewGuid(), OwnerId = owner, TaskId = taskId, NoteId = material.Version.Upload.NoteId,
             VersionId = material.Version.Upload.VersionId,
             InputSha256 = NoteMaterialManifestValidator.Hash(material.Version.InputJson),
-            Route = NoteAsrRoute.CloudMultimodal, State = "Queued", ConfigRevision = Guid.NewGuid(),
+            Route = NoteAsrRoute.CloudMultimodal, State = "Queued",
+            ConfigRevision = routeConfigRevision,
             ConsentVersion = "consent-1", ModelId = profile.Id, ModelRevision = profile.Revision,
             PresetId = MimoMultimodalPreset.PresetId, PresetVersion = "1", Model = profile.Model,
             Endpoint = "https://api.example.invalid/v1/chat/completions", ExecutionMode = "batch",
@@ -2142,6 +2414,15 @@ public sealed class NoteAsrBatchPersistenceTests
             FencingToken = 7, ExpectedSegments = 2, Language = "zh"
         };
         await db.NoteAsrAttempts.AddAsync(attempt);
+        await db.NoteAsrRouteConfigs.AddAsync(new NoteAsrRouteConfigEntity
+        {
+            OwnerId = owner,
+            Revision = routeConfigRevision,
+            DefaultRoute = NoteAsrRoute.CloudMultimodal,
+            CloudModelId = profile.Id,
+            ConsentVersion = "consent-1",
+            UpdatedAt = now
+        });
         await db.SaveChangesAsync();
         var consent = new AiAsrDestinationConsent(profile.Id, profile.Revision,
             "https://api.example.invalid/v1/chat/completions", MimoMultimodalPreset.PresetId, "1", true);
@@ -2168,7 +2449,7 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     private static async Task<(NoteMaterialVersionDto Version, List<byte[]> Content)> SeedMaterialAsync(
-        Guid owner, int samplesPerChunk = 160)
+        Guid owner, int samplesPerChunk = 160, bool opus = false, byte[]? opusAudio = null)
     {
         var versionId = Guid.NewGuid();
         var noteId = Guid.NewGuid();
@@ -2180,15 +2461,16 @@ public sealed class NoteAsrBatchPersistenceTests
             createdAtMillis = 1,
             blocks = new[] { new { id = Guid.NewGuid().ToString("D"), kind = "markdown", text } }
         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        object[] chunks = opus
+            ? [new { segment = 1, index = 1, samples = samplesPerChunk, format = "opus", mimeType = "audio/ogg" },
+                new { segment = 1, index = 2, samples = samplesPerChunk, format = "opus", mimeType = "audio/ogg" }]
+            : [new { segment = 1, index = 1, samples = samplesPerChunk },
+                new { segment = 1, index = 2, samples = samplesPerChunk }];
         var recordingJson = JsonSerializer.Serialize(new
         {
             id = recordingId.ToString("D"), schemaVersion = 1, createdAtMillis = 1,
             noteId = noteId.ToString("D"), phase = "Completed", currentSegment = 1, problem = (string?)null,
-            chunks = new[]
-            {
-                new { segment = 1, index = 1, samples = samplesPerChunk },
-                new { segment = 1, index = 2, samples = samplesPerChunk }
-            }
+            chunks
         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         using var noteDoc = JsonDocument.Parse(noteJson);
         using var recordingDoc = JsonDocument.Parse(recordingJson);
@@ -2197,20 +2479,22 @@ public sealed class NoteAsrBatchPersistenceTests
             schemaVersion = 1, id = versionId.ToString("D"), createdAtMillis = 1,
             note = noteDoc.RootElement.Clone(), recordings = new[] { recordingDoc.RootElement.Clone() }
         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
-        var chunks = new[]
+        var audioChunks = new[]
         {
-            SyntheticWav(samplesPerChunk, 2_000),
-            SyntheticWav(samplesPerChunk, 8_000)
+            opus ? opusAudio ?? OggOpusTestData.Valid(samplesPerChunk) : SyntheticWav(samplesPerChunk, 2_000),
+            opus ? opusAudio ?? OggOpusTestData.Valid(samplesPerChunk) : SyntheticWav(samplesPerChunk, 8_000)
         };
         var content = new List<byte[]>
         {
             Encoding.UTF8.GetBytes(noteJson), Encoding.UTF8.GetBytes(text),
-            Encoding.UTF8.GetBytes(recordingJson), chunks[0], chunks[1]
+            Encoding.UTF8.GetBytes(recordingJson), audioChunks[0], audioChunks[1]
         };
+        var extension = opus ? "opus" : "wav";
         var paths = new[]
         {
             "note.json", "document.md", $"recordings/{recordingId:D}/manifest.json",
-            $"recordings/{recordingId:D}/s0001-c000001.wav", $"recordings/{recordingId:D}/s0001-c000002.wav"
+            $"recordings/{recordingId:D}/s0001-c000001.{extension}",
+            $"recordings/{recordingId:D}/s0001-c000002.{extension}"
         };
         var kinds = new[] { "Document", "Markdown", "RecordingManifest", "AudioChunk", "AudioChunk" };
         var files = paths.Select((path, index) => new
@@ -2341,8 +2625,9 @@ public sealed class NoteAsrBatchPersistenceTests
     private static string StorageRoot(Guid owner) =>
         Path.Combine(Path.GetTempPath(), "pim-asr516-batch-tests", owner.ToString("D"));
 
-    private static NoteMaterialUploadStore Materials(Guid owner) => new(Options.Create(
-        new NoteMaterialUploadOptions
+    private static NoteMaterialUploadStore Materials(Guid owner,
+        NoteMaterialUploadOptions? options = null) => new(Options.Create(
+        options ?? new NoteMaterialUploadOptions
         {
             StorageRoot = StorageRoot(owner), MaxVersionBytes = 32 * 1024 * 1024,
             MaxUserReservedBytes = 64 * 1024 * 1024
@@ -2354,8 +2639,9 @@ public sealed class NoteAsrBatchPersistenceTests
     private static NoteAsrBatchService NewService(PimDbContext db, Guid owner,
         IMimoBatchClientFactory factory, IMimoBatchHandleSink? sink = null,
         INoteAsrEvidenceSink? evidence = null, NoteAsrService? noteAsr = null,
-        AiAsrPresetRegistry? presets = null, bool allowBatch = true) =>
-        new(db, new FixedUser(owner), Tasks(owner), Materials(owner),
+        AiAsrPresetRegistry? presets = null, bool allowBatch = true,
+        NoteMaterialUploadOptions? materialsOptions = null) =>
+        new(db, new FixedUser(owner), Tasks(owner), Materials(owner, materialsOptions),
             evidence ?? new NoteAsrEvidenceService(db, Tasks(owner), new FixedUser(owner)),
             sink ?? new EfMimoBatchHandleSink(db), factory,
             new PassthroughSecrets(),

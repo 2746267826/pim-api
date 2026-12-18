@@ -27,7 +27,6 @@ public sealed class CalendarEventTimezoneRealDbE2ETests
             builder.UseSetting("DisableHangfire", "true");
             builder.UseSetting("Database:Migrations:FailFast", "false");
             builder.UseSetting("GitHub:Repo", "invalid/invalid-test-repo-xyz");
-            builder.UseSetting("Auth:AllowPublicRegistration", "true");
             builder.UseSetting("ConnectionStrings:DefaultConnection", connectionString);
             builder.UseSetting(
                 "DataProtection:KeysPath",
@@ -67,7 +66,7 @@ public sealed class CalendarEventTimezoneRealDbE2ETests
     {
         var connectionString = RealDbTestConnection.Require();
         using var factory = CreateFactory(connectionString);
-        var owner = await AuthRegistrationTestHost.RegisterOkAsync(
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
             factory, $"r02tz_{Guid.NewGuid():N}"[..20]);
         using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
         var calendarId = await CreateCalendarAsync(client, "R02 timezone real db");
@@ -168,7 +167,7 @@ public sealed class CalendarEventTimezoneRealDbE2ETests
                 .CountAsync(item => item.CalendarId == calendarId && item.Title.StartsWith(prefix)));
         }
 
-        var other = await AuthRegistrationTestHost.RegisterOkAsync(
+        var other = await AuthRegistrationTestHost.SeedAndLoginAsync(
             factory, $"r02tz_{Guid.NewGuid():N}"[..20]);
         using var otherClient = AuthRegistrationTestHost.Authed(factory, other.AccessToken);
         var otherPage = await Success(await otherClient.GetAsync(Query("2026-11-01", "2026-11-12", prefix)));
@@ -180,7 +179,7 @@ public sealed class CalendarEventTimezoneRealDbE2ETests
     {
         var connectionString = RealDbTestConnection.Require();
         using var factory = CreateFactory(connectionString);
-        var owner = await AuthRegistrationTestHost.RegisterOkAsync(
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
             factory, $"r02tz_{Guid.NewGuid():N}"[..20]);
         using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
         var calendarId = await CreateCalendarAsync(client, "R02 timezone validation real db");
@@ -201,7 +200,7 @@ public sealed class CalendarEventTimezoneRealDbE2ETests
                          title = $"{prefix}-invalid-zone",
                          dtStart = "2026-11-01T01:30:00Z",
                          dtEnd = "2026-11-01T02:30:00Z",
-                         timeZoneId = "Mars/Olympus",
+                         timeZoneId = new string('x', 101),
                      },
                      new
                      {
@@ -306,7 +305,7 @@ public sealed class CalendarEventTimezoneRealDbE2ETests
         Assert.Null(legacyAllDay.GetProperty("localStart").GetString());
         Assert.Null(legacyAllDay.GetProperty("displayLocalStart").GetString());
 
-        var other = await AuthRegistrationTestHost.RegisterOkAsync(
+        var other = await AuthRegistrationTestHost.SeedAndLoginAsync(
             factory, $"r02tz_{Guid.NewGuid():N}"[..20]);
         using var otherClient = AuthRegistrationTestHost.Authed(factory, other.AccessToken);
         var otherPage = await Success(await otherClient.GetAsync(Query("2026-11-10", "2026-11-13", prefix)));
@@ -318,7 +317,7 @@ public sealed class CalendarEventTimezoneRealDbE2ETests
     {
         var connectionString = RealDbTestConnection.Require();
         using var factory = CreateFactory(connectionString);
-        var owner = await AuthRegistrationTestHost.RegisterOkAsync(
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
             factory, $"r02tz_{Guid.NewGuid():N}"[..20]);
         using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
         var calendarId = await CreateCalendarAsync(client, "R02 missing start real db");

@@ -50,9 +50,7 @@ public sealed class CalendarOffsetQueryParameterE2ETests
             builder.UseSetting("DisableHangfire", "true");
             builder.UseSetting("Database:Migrations:FailFast", "false");
             builder.UseSetting("GitHub:Repo", "invalid/invalid-test-repo-xyz");
-            // WO-AUTH-REGISTER-20261014：公开注册默认关闭；本文件靠注册造号，
-            // 按决策记录 §2 在测试工厂里显式开启开关（不是删用例/跳用例换绿灯）。
-            builder.UseSetting("Auth:AllowPublicRegistration", "true");
+            // Q01 / e377：公开注册已移除；本文件用隔离夹具落用户后走真实登录。
             // 走生产装配路径：AddPimInfrastructure 读这个键并装上拦截器。
             builder.UseSetting("ConnectionStrings:DefaultConnection", connectionString);
             // 生产装配会创建 DataProtection 密钥目录（默认 /data/keys/data-protection，
@@ -64,19 +62,9 @@ public sealed class CalendarOffsetQueryParameterE2ETests
             // Jwt:PrivateKeyPath 缺失时 Test 环境回退到进程内临时 RSA，无需真实密钥文件。
         });
 
-    private static async Task<string> RegisterAndGetTokenAsync(HttpClient client, string username)
-    {
-        var response = await client.PostAsJsonAsync("/api/v1/auth/register", new
-        {
-            username,
-            email = $"{username}@example.com",
-            password = "password123",
-            displayName = username
-        });
-        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
-        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        return document.RootElement.GetProperty("data").GetProperty("accessToken").GetString()!;
-    }
+    private static async Task<string> CreateUserAndGetTokenAsync(
+        WebApplicationFactory<Program> factory, string username)
+        => (await AuthRegistrationTestHost.SeedAndLoginAsync(factory, username)).AccessToken;
 
     private static HttpClient Authed(WebApplicationFactory<Program> factory, string token)
     {
@@ -133,7 +121,7 @@ public sealed class CalendarOffsetQueryParameterE2ETests
     {
         var connectionString = RealDbTestConnection.Require();
         using var factory = CreateFactory(connectionString);
-        var token = await RegisterAndGetTokenAsync(factory.CreateClient(), $"offlay_{Guid.NewGuid():N}"[..20]);
+        var token = await CreateUserAndGetTokenAsync(factory, $"offlay_{Guid.NewGuid():N}"[..20]);
         var client = Authed(factory, token);
 
         // 2026-09-27T00:00:00+08:00 与 2026-09-26T16:00:00Z 是同一时刻。
@@ -161,7 +149,7 @@ public sealed class CalendarOffsetQueryParameterE2ETests
         var connectionString = RealDbTestConnection.Require();
         using var factory = CreateFactory(connectionString);
         var username = $"offrow_{Guid.NewGuid():N}"[..20];
-        var token = await RegisterAndGetTokenAsync(factory.CreateClient(), username);
+        var token = await CreateUserAndGetTokenAsync(factory, username);
         var client = Authed(factory, token);
 
         // 窗口 = 2026-03-02T16:00Z ~ 2026-03-03T16:00Z（= 2026-03-03 00:00+08:00 起一整天）。
@@ -201,7 +189,7 @@ public sealed class CalendarOffsetQueryParameterE2ETests
     {
         var connectionString = RealDbTestConnection.Require();
         using var factory = CreateFactory(connectionString);
-        var token = await RegisterAndGetTokenAsync(factory.CreateClient(), $"offevt_{Guid.NewGuid():N}"[..20]);
+        var token = await CreateUserAndGetTokenAsync(factory, $"offevt_{Guid.NewGuid():N}"[..20]);
         var client = Authed(factory, token);
 
         var offsetResponse = await client.GetAsync(
@@ -231,7 +219,7 @@ public sealed class CalendarOffsetQueryParameterE2ETests
     {
         var connectionString = RealDbTestConnection.Require();
         using var factory = CreateFactory(connectionString);
-        var token = await RegisterAndGetTokenAsync(factory.CreateClient(), $"offany_{Guid.NewGuid():N}"[..20]);
+        var token = await CreateUserAndGetTokenAsync(factory, $"offany_{Guid.NewGuid():N}"[..20]);
         var client = Authed(factory, token);
 
         var encodedOffset = Uri.EscapeDataString(offset);

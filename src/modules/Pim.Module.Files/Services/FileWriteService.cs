@@ -6,6 +6,7 @@ using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Module.Files.Entities;
 using Pim.Module.Files.Providers.Abstractions;
+using Pim.Module.Files.Providers.Local;
 
 namespace Pim.Module.Files.Services;
 
@@ -133,11 +134,13 @@ public sealed class FileWriteService
         // 远端 DELETE 把文件移入网盘自身回收站；本地软删提供 PIM 回收站语义
         await session.Writer.DeleteItemAsync(item.ExternalFileId, ct);
         var now = _clock.GetUtcNow();
+        var deleteGroupId = Guid.NewGuid();
         item.IsDeleted = true;
         item.DeletedAt = now;
+        item.DeleteGroupId = deleteGroupId;
         // 目录被删时子孙在远端已随父项一起进回收站，本地必须一并软删，
         // 否则树里会留下「父目录已删、子项仍可见」的悬空节点
-        await MarkDescendantsDeletedAsync(provider.Id, item.Path, now, ct);
+        await MarkDescendantsDeletedAsync(provider.Id, item.Path, now, deleteGroupId, ct);
         await _db.SaveChangesAsync(ct);
         await RecordAuditAsync("files.delete_to_trash", item.Id, ct);
     }
@@ -173,6 +176,7 @@ public sealed class FileWriteService
         Guid providerId,
         string folderPath,
         DateTimeOffset now,
+        Guid deleteGroupId,
         CancellationToken ct)
     {
         var prefix = folderPath.TrimEnd('/') + "/";
@@ -185,6 +189,7 @@ public sealed class FileWriteService
         {
             descendant.IsDeleted = true;
             descendant.DeletedAt = now;
+            descendant.DeleteGroupId = deleteGroupId;
         }
     }
 
@@ -200,7 +205,53 @@ public sealed class FileWriteService
             throw new DomainException(5339, "该文件不在回收站中");
         }
 
+        if (item.ItemType == "folder"
+            && item.DeleteGroupId is null
+            && !string.Equals(provider.Provider, LocalFileProvider.Key, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new DomainException(5341,
+                "文件夹缺少删除组标识，无法识别级联删除范围，文件夹及子项保持在回收站");
+        }
+
         var session = await _sessions.OpenAsync(provider, ct);
+        Guid? deleteGroupId = item.DeleteGroupId;
+        IReadOnlyCollection<FileItemEntity>? verifiedLocalGroupMembers = null;
+        if (item.ItemType == "folder" && deleteGroupId is null)
+        {
+            if (session.Writer is not ILocalTrashGroupReader localTrashGroups)
+            {
+                throw new DomainException(5341,
+                    "内置文件夹缺少可核实的删除组标识，无法安全恢复子项，文件夹及子项保持在回收站");
+            }
+
+            var evidence = await localTrashGroups.GetTrashGroupEvidenceAsync(item.ExternalFileId, ct);
+            if (evidence is null
+                || !evidence.ExternalItemIds.Contains(item.ExternalFileId, StringComparer.Ordinal))
+            {
+                throw new DomainException(5341,
+                    "内置文件夹缺少可核实的删除组标识，无法安全恢复子项，文件夹及子项保持在回收站");
+            }
+
+            var memberIds = evidence.ExternalItemIds;
+            var deletedMembers = await _db.Set<FileItemEntity>()
+                .Where(row => row.ProviderId == provider.Id
+                    && row.IsDeleted
+                    && memberIds.Contains(row.ExternalFileId))
+                .ToListAsync(ct);
+            if (deletedMembers.All(row => row.Id != item.Id))
+            {
+                throw new DomainException(5341,
+                    "内置文件夹回收组与文件索引不一致，无法安全恢复子项，文件夹及子项保持在回收站");
+            }
+
+            deleteGroupId = evidence.GroupId;
+            foreach (var member in deletedMembers)
+            {
+                member.DeleteGroupId = deleteGroupId;
+            }
+            verifiedLocalGroupMembers = deletedMembers;
+        }
+
         if (session.Writer is IRestorableFileItemWriter restorable) await restorable.RestoreItemAsync(item.ExternalFileId, ct);
         if (!await RemoteItemExistsAsync(session, item.ExternalFileId, ct))
         {
@@ -209,20 +260,18 @@ public sealed class FileWriteService
 
         // 目录的子孙是随父目录一起级联软删的，恢复时必须整树恢复，
         // 否则会出现「父目录可见、子项仍是删除态」的残缺树。
-        // 只恢复 DeletedAt 与父目录**完全相同**的子孙：那是同一次级联的标记，
-        // 早先被单独删除的子项（DeletedAt 不同）不应被顺带复活。
-        // 父目录 DeletedAt 为 null（历史数据）时退回「整棵子树一起恢复」，
-        // 而不是静默什么都不做。
-        var cascadeDeletedAt = item.DeletedAt;
+        // 只恢复与父目录共享删除组的子孙。时间戳只能描述发生时间，不能标识一次删除操作。
+        // 历史数据若缺少删除组标识，会在访问 provider 前失败，避免只恢复父目录。
         var restoredCount = 1;
-        if (item.ItemType == "folder")
+        if (item.ItemType == "folder" && deleteGroupId is { } groupId)
         {
             restoredCount += await RestoreCascadeDescendantsAsync(
-                provider.Id, item.Path, cascadeDeletedAt, session, ct);
+                provider.Id, item.Id, item.Path, groupId, session, ct, verifiedLocalGroupMembers);
         }
 
         item.IsDeleted = false;
         item.DeletedAt = null;
+        item.DeleteGroupId = null;
         item.SyncedAt = _clock.GetUtcNow();
         await _db.SaveChangesAsync(ct);
         await RecordAuditAsync("files.restore", item.Id, ct);
@@ -235,30 +284,31 @@ public sealed class FileWriteService
     /// <summary>
     /// 恢复随 <paramref name="folderPath"/> 同一次级联删除的子孙。
     ///
-    /// 两条规则：
-    /// 1. <paramref name="cascadeDeletedAt"/> 有值时只恢复 DeletedAt 精确匹配的子孙；为 null
-    ///    （历史数据）时退回整棵子树，避免静默不恢复。
-    /// 2. 恢复前逐个校验子孙在远端仍在：远端已删除的项保持删除态，
-    ///    否则本地会「复活」一批访问即 404 的幽灵行。
+    /// 只恢复与父目录删除组标识完全匹配的子孙。缺失标识的历史数据
+    /// 没有足够信息识别同一删除组，保持子项删除态。恢复前也会逐个确认远端仍存在。
     /// </summary>
     private async Task<int> RestoreCascadeDescendantsAsync(
         Guid providerId,
+        Guid folderItemId,
         string folderPath,
-        DateTimeOffset? cascadeDeletedAt,
+        Guid deleteGroupId,
         IFileProviderSession session,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlyCollection<FileItemEntity>? verifiedGroupMembers = null)
     {
         var prefix = folderPath.TrimEnd('/') + "/";
-        var query = _db.Set<FileItemEntity>()
-            .Where(row => row.ProviderId == providerId
-                && row.Path.StartsWith(prefix)
-                && row.IsDeleted);
-        if (cascadeDeletedAt is { } cascadeAt)
-        {
-            query = query.Where(row => row.DeletedAt == cascadeAt);
-        }
-
-        var descendants = await query.ToListAsync(ct);
+        var descendants = verifiedGroupMembers is null
+            ? await _db.Set<FileItemEntity>()
+                .Where(row => row.ProviderId == providerId
+                    && row.Path.StartsWith(prefix)
+                    && row.IsDeleted
+                    && row.DeleteGroupId == deleteGroupId)
+                .ToListAsync(ct)
+            : verifiedGroupMembers
+                .Where(row => row.Id != folderItemId
+                    && row.IsDeleted
+                    && row.DeleteGroupId == deleteGroupId)
+                .ToList();
         if (descendants.Count == 0)
         {
             return 0;
@@ -281,6 +331,7 @@ public sealed class FileWriteService
         {
             descendant.IsDeleted = false;
             descendant.DeletedAt = null;
+            descendant.DeleteGroupId = null;
             descendant.SyncedAt = now;
         }
 
@@ -359,6 +410,7 @@ public sealed class FileWriteService
         item.Size = bytes.Length;
         item.IsDeleted = false;
         item.DeletedAt = null;
+        item.DeleteGroupId = null;
         item.LastSeenAt = now;
         item.ModifiedAt = now;
         item.SyncedAt = now;
@@ -380,7 +432,14 @@ public sealed class FileWriteService
         FileNameValidator.EnsureValidName(fileName);
         var (provider, session) = await LoadConnectedAccountAsync(providerId, ct);
         var folder = await ResolveFolderRefAsync(provider, session, destinationFolderPath, ct);
-        return await session.Writer.CreateUploadSessionAsync(folder, fileName, ct);
+        var upload = await session.Writer.CreateUploadSessionAsync(folder, fileName, ct);
+        var safeUrl = UploadUrlSecurity.EnsureSecure(
+            upload.UploadUrl,
+            provider.Provider,
+            fileName,
+            allowRelative: string.Equals(provider.Provider, LocalFileProvider.Key, StringComparison.OrdinalIgnoreCase),
+            _logger);
+        return upload with { UploadUrl = safeUrl };
     }
 
     /// <summary>
@@ -456,6 +515,7 @@ public sealed class FileWriteService
         row.Size = item.Size;
         row.IsDeleted = false;
         row.DeletedAt = null;
+        row.DeleteGroupId = null;
         row.LastSeenAt = now;
         row.ModifiedAt = now;
         row.SyncedAt = now;
@@ -502,6 +562,7 @@ public sealed class FileWriteService
         item.Size = null;
         item.IsDeleted = false;
         item.DeletedAt = null;
+        item.DeleteGroupId = null;
         item.LastSeenAt = now;
         item.ModifiedAt = now;
         item.SyncedAt = now;
@@ -519,7 +580,14 @@ public sealed class FileWriteService
         EnsureNotSensitive(item);
         var session = await _sessions.OpenAsync(provider, ct);
         var webUrl = await session.Content.GetWebUrlAsync(item.ExternalFileId, ct);
-        return webUrl ?? throw new DomainException(5333, "网盘暂未返回网页地址，请稍后重试");
+        return webUrl is null
+            ? throw new DomainException(5333, "网盘暂未返回网页地址，请稍后重试")
+            : FileLinkSecurity.EnsureSecure(
+                webUrl,
+                provider.Provider,
+                "网页链接",
+                string.Equals(provider.Provider, "local", StringComparison.OrdinalIgnoreCase),
+                _logger);
     }
 
     private void EnsureNotSensitive(FileItemEntity item)

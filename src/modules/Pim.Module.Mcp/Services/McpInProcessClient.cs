@@ -2,6 +2,7 @@ using System.Net;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection;
+using Pim.Core.Http;
 
 namespace Pim.Module.Mcp.Services;
 
@@ -41,6 +42,21 @@ public sealed class McpInProcessDispatcher : HttpMessageHandler
         using var scope = _rootServices.CreateScope();
         var context = new DefaultHttpContext();
         context.RequestServices = scope.ServiceProvider;
+        // Q04：进程内调用不经过网络，也没有可降级的传输；标记为 HTTPS 免得
+        // 生产环境的明文门禁把 MCP 工具自身对 /api/v1/* 的调用拒绝。
+        // 来源另行标记：HTTP 入口传播真实客户端地址，stdio 入口用独立来源键；
+        // 不再把所有调用伪装成 127.0.0.1，也不共用回环限流桶。
+        var source = request.Options.TryGetValue(McpInProcessRequestOptions.Source, out var marked)
+            ? marked
+            : McpInProcessSource.Stdio();
+        context.Features.Set<IMcpInProcessRequestFeature>(
+            new McpInProcessRequestFeature(source));
+        if (source.CallerAddress is { } caller
+            && IPAddress.TryParse(caller, out var callerAddress))
+        {
+            context.Connection.RemoteIpAddress = callerAddress;
+        }
+        context.Request.Scheme = Uri.UriSchemeHttps;
         context.Request.Method = request.Method.Method;
         // The server normally registers this feature; without it the JSON body binder in
         // RequestDelegateFactory skips reading the request body entirely.
@@ -141,14 +157,19 @@ public sealed class McpInProcessClient
 {
     private const int MaxRedirects = 10;
     private readonly HttpClient _client;
+    private readonly IHttpContextAccessor? _httpContextAccessor;
 
-    public McpInProcessClient(McpInProcessDispatcher dispatcher, TimeSpan? timeout = null)
+    public McpInProcessClient(
+        McpInProcessDispatcher dispatcher,
+        TimeSpan? timeout = null,
+        IHttpContextAccessor? httpContextAccessor = null)
     {
         _client = new HttpClient(dispatcher, disposeHandler: false)
         {
             BaseAddress = new Uri("http://pim-in-process", UriKind.Absolute),
             Timeout = timeout ?? TimeSpan.FromSeconds(60),
         };
+        _httpContextAccessor = httpContextAccessor;
     }
 
     /// <summary>
@@ -161,6 +182,8 @@ public sealed class McpInProcessClient
     {
         var current = request;
         var baseAddress = _client.BaseAddress ?? throw new InvalidOperationException("BaseAddress is required for in-process dispatch.");
+        var source = McpInProcessSource.FromHttpContext(_httpContextAccessor?.HttpContext);
+        current.Options.Set(McpInProcessRequestOptions.Source, source);
 
         for (var hop = 0; hop <= MaxRedirects; hop++)
         {
@@ -195,6 +218,7 @@ public sealed class McpInProcessClient
                 nextMethod = HttpMethod.Get;
 
             var next = new HttpRequestMessage(nextMethod, nextUri);
+            next.Options.Set(McpInProcessRequestOptions.Source, source);
             if (current.Content is not null)
             {
                 if (nextMethod == current.Method)

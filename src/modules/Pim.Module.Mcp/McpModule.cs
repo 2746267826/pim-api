@@ -180,9 +180,9 @@ public class McpModule : IModule
     }
 
     /// <summary>
-    /// Client IP for the /verify throttle. UseForwardedHeaders (KnownProxies=127.0.0.1/::1) has
-    /// already rewritten RemoteIpAddress when behind a trusted reverse proxy, so parsing a raw
-    /// X-Forwarded-For header here would only open the throttle to header spoofing.
+    /// Client IP for the /verify throttle. UseForwardedHeaders has already rewritten
+    /// RemoteIpAddress when the request came from a proxy listed in PIM_TRUSTED_PROXIES, so
+    /// parsing a raw X-Forwarded-For header here would only open the throttle to header spoofing.
     /// </summary>
     private static string ClientIp(HttpContext context)
         => context.Connection.RemoteIpAddress?.ToString() ?? "unknown";

@@ -14,7 +14,8 @@ internal static class NoteDerivedFixture
     internal static readonly byte[] PhotoBytes = CreateRgbaPng(214, 73, 52, 255);
     internal static readonly byte[] InkBytes = CreateRgbaPng(32, 91, 176, 255);
 
-    internal static Material CreateMaterial(bool withAudio = true, int audioSamples = 160)
+    internal static Material CreateMaterial(bool withAudio = true, int audioSamples = 160,
+        byte[]? audio = null, string audioFormat = "wav", bool withVisuals = true)
     {
         if (PhotoBytes.SequenceEqual(InkBytes))
             throw new InvalidOperationException("Fixture Photo and InkPreview bytes must differ");
@@ -37,14 +38,26 @@ internal static class NoteDerivedFixture
             title = "Derived fixture",
             revision = 1,
             createdAtMillis = 1,
-            blocks = new object[]
-            {
-                new { id = noteBlock.ToString("D"), kind = "markdown", text },
-                new { id = photoBlock.ToString("D"), kind = "photo", assetId = photoAsset.ToString("D"),
-                    mimeType = "image/png", sha256 = Digest(PhotoBytes) },
-                new { id = inkBlock.ToString("D"), kind = "ink", ink }
-            }
+            blocks = withVisuals
+                ? new object[]
+                {
+                    new { id = noteBlock.ToString("D"), kind = "markdown", text },
+                    new { id = photoBlock.ToString("D"), kind = "photo", assetId = photoAsset.ToString("D"),
+                        mimeType = "image/png", sha256 = Digest(PhotoBytes) },
+                    new { id = inkBlock.ToString("D"), kind = "ink", ink }
+                }
+                : new object[] { new { id = noteBlock.ToString("D"), kind = "markdown", text } }
         }, Json);
+        var opus = string.Equals(audioFormat, "opus", StringComparison.Ordinal);
+        var chunk = new Dictionary<string, object?>
+        {
+            ["segment"] = 1, ["index"] = 1, ["samples"] = audioSamples
+        };
+        if (opus)
+        {
+            chunk["format"] = "opus";
+            chunk["mimeType"] = "audio/ogg";
+        }
         var sessionJson = JsonSerializer.Serialize(new
         {
             id = recording.ToString("D"),
@@ -54,7 +67,7 @@ internal static class NoteDerivedFixture
             phase = "Completed",
             currentSegment = 1,
             problem = (string?)null,
-            chunks = new[] { new { segment = 1, index = 1, samples = audioSamples } }
+            chunks = new[] { chunk }
         }, Json);
         var input = JsonSerializer.Serialize(new
         {
@@ -66,22 +79,46 @@ internal static class NoteDerivedFixture
                 ? new[] { JsonSerializer.Deserialize<JsonElement>(sessionJson, Json) }
                 : []
         }, Json);
-        var markdown = $"{text}\n\n![照片]({photoPath})\n\n![手写卡片]({inkPath})" +
-            "\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->";
+        var markdown = withVisuals
+            ? $"{text}\n\n![照片]({photoPath})\n\n![手写卡片]({inkPath})" +
+                "\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->"
+            : text;
         var content = new List<byte[]>
         {
             Encoding.UTF8.GetBytes(noteJson),
-            Encoding.UTF8.GetBytes(markdown),
-            PhotoBytes.ToArray(),
-            InkBytes.ToArray()
+            Encoding.UTF8.GetBytes(markdown)
         };
-        var paths = new List<string> { "note.json", "document.md", photoPath, inkPath };
-        var kinds = new List<string> { "Document", "Markdown", "Photo", "InkPreview" };
-        var blockIds = new List<string?> { null, null, photoBlock.ToString("D"), inkBlock.ToString("D") };
-        var recordingIds = new List<string?> { null, null, null, null };
-        var segments = new List<int?> { null, null, null, null };
-        var chunkIndexes = new List<int?> { null, null, null, null };
-        var samples = new List<long?> { null, null, null, null };
+        var paths = new List<string> { "note.json", "document.md" };
+        var kinds = new List<string> { "Document", "Markdown" };
+        var blockIds = new List<string?> { null, null };
+        var recordingIds = new List<string?> { null, null };
+        var segments = new List<int?> { null, null };
+        var chunkIndexes = new List<int?> { null, null };
+        var samples = new List<long?> { null, null };
+        var photoIndex = -1;
+        var inkIndex = -1;
+        if (withVisuals)
+        {
+            photoIndex = content.Count;
+            content.Add(PhotoBytes.ToArray());
+            paths.Add(photoPath);
+            kinds.Add("Photo");
+            blockIds.Add(photoBlock.ToString("D"));
+            recordingIds.Add(null);
+            segments.Add(null);
+            chunkIndexes.Add(null);
+            samples.Add(null);
+
+            inkIndex = content.Count;
+            content.Add(InkBytes.ToArray());
+            paths.Add(inkPath);
+            kinds.Add("InkPreview");
+            blockIds.Add(inkBlock.ToString("D"));
+            recordingIds.Add(null);
+            segments.Add(null);
+            chunkIndexes.Add(null);
+            samples.Add(null);
+        }
         if (withAudio)
         {
             var wave = new byte[44 + audioSamples * 2];
@@ -97,10 +134,11 @@ internal static class NoteDerivedFixture
             BinaryPrimitives.WriteUInt16LittleEndian(wave.AsSpan(34), 16);
             "data"u8.CopyTo(wave.AsSpan(36));
             BinaryPrimitives.WriteUInt32LittleEndian(wave.AsSpan(40), (uint)(audioSamples * 2));
+            var audioBytes = audio ?? wave;
             content.Add(Encoding.UTF8.GetBytes(sessionJson));
-            content.Add(wave);
+            content.Add(audioBytes);
             paths.Add($"recordings/{recording:D}/manifest.json");
-            paths.Add($"recordings/{recording:D}/s0001-c000001.wav");
+            paths.Add($"recordings/{recording:D}/s0001-c000001{(opus ? ".opus" : ".wav")}");
             kinds.Add("RecordingManifest");
             kinds.Add("AudioChunk");
             blockIds.Add(null);
@@ -135,7 +173,7 @@ internal static class NoteDerivedFixture
             inputSha256 = Digest(Encoding.UTF8.GetBytes(input)),
             files
         }, Json);
-        return new(new(version, note, null, input, manifest, true), content, 2, 3,
+        return new(new(version, note, null, input, manifest, true), content, photoIndex, inkIndex,
             version, note, recording, markdown);
     }
 

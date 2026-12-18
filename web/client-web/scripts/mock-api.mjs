@@ -137,7 +137,30 @@ const server = createServer((req, res) => {
     req.on('end', () => cb(body ? JSON.parse(body) : {}))
   }
 
-  if (path === '/api/v1/auth/login' || path === '/api/v1/auth/register') { readBody(() => ok(res, TOKENS())); return }
+  if (path === '/api/setup/status') {
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'cache-control': 'no-store, no-cache, must-revalidate, max-age=0',
+    })
+    res.end(JSON.stringify({ needsSetup: process.env.MOCK_NEEDS_SETUP === 'true' }))
+    return
+  }
+  if (path === '/api/setup/initialize') {
+    readBody(() => {
+      if (process.env.MOCK_NEEDS_SETUP === 'true') {
+        ok(res, '管理员已创建')
+      } else {
+        json(res, 404, { code: 404, message: '接口不存在', data: null, timestamp: new Date().toISOString() })
+      }
+    })
+    return
+  }
+
+  if (path === '/api/v1/auth/login') { readBody(() => ok(res, TOKENS())); return }
+  if (path === '/api/v1/auth/register') {
+    json(res, 404, { code: 404, message: '接口不存在', data: null, timestamp: new Date().toISOString() })
+    return
+  }
   if (path === '/api/v1/auth/refresh') { ok(res, TOKENS()); return }
   if (path === '/api/v1/auth/me') { ok(res, USER); return }
   if (path === '/api/v1/status/summary') { ok(res, { status: 1, label: '正常', message: '全部组件健康（mock）', checkedAt: new Date().toISOString() }); return }

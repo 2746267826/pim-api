@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Pim.Core.Ai;
 using Pim.Core.Operations;
 using Pim.Infrastructure.Ai;
@@ -35,6 +36,20 @@ public static class ServiceCollectionExtensions
             // 使「外部传入带偏移的时间参数 → 500」这类缺陷在结构上不可能再出现
             // （#313 修在调用点、#352 又漏出六个端点，散点修复会持续漏）。
             .AddInterceptors(new UtcDateTimeOffsetParameterInterceptor()));
+        // Native-note MCP request-id identities are shared through PostgreSQL, not a
+        // process-local file, so concurrent API instances and restarts agree on replay/conflict.
+        services.AddOptions<Pim.Infrastructure.Notes.NoteMcpOperationOptions>()
+            .Bind(configuration.GetSection("NativeNotes:McpIdempotency"))
+            .Validate(options => options.IsValid(),
+                "NativeNotes MCP idempotency capacity configuration is invalid")
+            .ValidateOnStart();
+        services.AddScoped<Pim.Infrastructure.Notes.INoteMcpOperationLedger>(sp =>
+            new Pim.Infrastructure.Notes.PostgresNoteMcpOperationLedger(
+                sp.GetRequiredService<DbContextOptions<PimDbContext>>(),
+                sp.GetRequiredService<IOptions<Pim.Infrastructure.Notes.NoteMcpOperationOptions>>()
+                    .Value));
+        services.AddScoped(sp => Pim.Infrastructure.Notes.NoteMcpOperationStore.Create(sp));
+        services.AddHostedService<Pim.Infrastructure.Notes.NoteMcpOperationRetentionSweeper>();
         services.AddScoped<PimMigrationAdoptionService>();
         services.AddScoped<IAuditLogService, AuditLogService>();
         services.AddScoped<AuditVersionService>();
@@ -137,6 +152,9 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ICurrentUserService, CurrentUserService>();
         services.AddScoped<IAdminUserService, AdminUserService>();
         services.AddScoped<IUserPasswordService, UserPasswordService>();
+        services.AddSingleton<IFirstAdminBootstrapStartupLog, NullFirstAdminBootstrapStartupLog>();
+        services.AddScoped<IFirstAdminBootstrapTokenStore, FirstAdminBootstrapTokenStore>();
+        services.AddScoped<IFirstAdminSetupService, FirstAdminSetupService>();
 
         // Storage：MinIO 随 P4 退役（文件与附件线均改走 OneDrive），不再注册
         services.AddSingleton(sp => new KopiaService(

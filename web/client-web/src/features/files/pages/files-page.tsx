@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { Link } from 'react-router'
 import { createPortal } from 'react-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import {
@@ -36,6 +37,7 @@ import { uploadEngine } from '../upload-engine'
 import { formatBytes } from '../upload-chunk-plan'
 import { STORAGE_KEYS, getJSON, setJSON } from '@/lib/storage'
 import { notifySuccess, notifyError } from '@/lib/notify'
+import { useCachedBlobUrl } from '@/lib/object-url-cache'
 import { Button, Card, Chip, EmptyState, Input, PageHeader, Segmented, Skeleton } from '@/components/ui'
 import { cn } from '@/lib/utils'
 import { providerLabel, type FileItem } from '../types'
@@ -217,6 +219,14 @@ export function FilesPage() {
         subtitle={provider?.provider === 'local' ? '服务器持久化存储 · 无需连接云盘' : provider ? `${providerLabel(provider.provider)} · ${provider.accountName ?? '已连接'}` : '文件浏览器'}
         actions={
           <>
+            {memory.path === '/' && (
+              <Link
+                to="/recycle-bin"
+                className="inline-flex h-8 items-center gap-1.5 rounded-ctl px-3 text-[13px] font-medium text-text-2 transition-colors outline-none hover:bg-surface hover:text-text-1"
+              >
+                <Trash2 className="size-4" aria-hidden /> 回收站
+              </Link>
+            )}
             {/* 账号选择：两个及以上账号时必须能切换（工单 F2.3 / AC-5） */}
             {selectableAccounts.length > 1 && (
               <label className="flex min-w-0 max-w-full items-center gap-1.5 text-xs text-text-3">
@@ -573,31 +583,18 @@ function SortHeader({ label, active, order, onClick }: { label: string; active: 
 }
 
 function Thumbnail({ item }: { item: FileItem }) {
-  const [url, setUrl] = useState<string | null>(null)
   const isImage = item.mimeType?.startsWith('image/')
-
-  useEffect(() => {
-    if (!isImage || item.itemType === 'folder') return
-    let revoked: string | null = null
-    let cancelled = false
-    void fetchBlob(`/api/v1/files/items/${item.id}/thumbnail?size=medium`)
-      .then((blob) => {
-        if (cancelled) return
-        const u = URL.createObjectURL(blob)
-        revoked = u
-        setUrl(u)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-      if (revoked) URL.revokeObjectURL(revoked)
-    }
-  }, [item.id, isImage, item.itemType])
+  const imageUrl = useCachedBlobUrl(
+    'thumbnail',
+    `files-thumbnail:${item.id}`,
+    (signal) => fetchBlob(`/api/v1/files/items/${item.id}/thumbnail?size=medium`, signal),
+    Boolean(isImage && item.itemType !== 'folder'),
+  )
 
   if (item.itemType === 'folder') {
     return <span className="grid size-10 place-items-center rounded-ctl bg-surface-2 text-text-3"><FolderPlus className="size-5" aria-hidden /></span>
   }
-  if (url) return <img src={url} alt="" className="size-10 rounded-ctl object-cover" />
+  if (imageUrl.url) return <img src={imageUrl.url} alt="" className="size-10 rounded-ctl object-cover" />
   return <span className="grid size-10 place-items-center rounded-ctl bg-surface-2 text-text-3"><FileIcon className="size-5" aria-hidden /></span>
 }
 

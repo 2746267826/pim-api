@@ -688,6 +688,44 @@ public sealed class McpToolExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task GetTasks_ForwardsSharedFiltersToTheSameRestQuery()
+    {
+        CreateExecutor();
+        _routes["GET /api/v1/calendar/tasks"] = new(200, "{\"code\":0,\"data\":{\"items\":[],\"totalCount\":0}}");
+        var book = Guid.NewGuid();
+        await CallTool("get_tasks", new Dictionary<string, JsonElement>
+        {
+            ["statuses"] = Json("[\"NEEDS-ACTION\",\"IN-PROCESS\"]"),
+            ["search"] = Json("\"alpha\""),
+            ["taskBookId"] = Json($"\"{book}\""),
+            ["priority"] = Json("9"),
+            ["plannedFrom"] = Json("\"2026-12-21T00:00:00Z\""),
+            ["plannedTo"] = Json("\"2026-12-21T23:59:59Z\""),
+            ["dueFrom"] = Json("\"2026-12-20T00:00:00Z\""),
+            ["dueTo"] = Json("\"2026-12-20T23:59:59Z\""),
+            ["page"] = Json("2"),
+            ["pageSize"] = Json("10"),
+        });
+
+        var request = Assert.Single(_requests);
+        Assert.Equal("GET", request.Method);
+        Assert.Equal("/api/v1/calendar/tasks", request.Path);
+        var query = request.Query ?? string.Empty;
+        Assert.Contains("status=NEEDS-ACTION", query);
+        Assert.Contains("status=IN-PROCESS", query);
+        Assert.DoesNotContain("statuses=", query);
+        Assert.Contains("search=alpha", query);
+        Assert.Contains($"taskBookId={book}", query);
+        Assert.Contains("priority=9", query);
+        Assert.Contains("plannedFrom=2026-12-21T00%3A00%3A00Z", query);
+        Assert.Contains("plannedTo=2026-12-21T23%3A59%3A59Z", query);
+        Assert.Contains("dueFrom=2026-12-20T00%3A00%3A00Z", query);
+        Assert.Contains("dueTo=2026-12-20T23%3A59%3A59Z", query);
+        Assert.Contains("page=2", query);
+        Assert.Contains("pageSize=10", query);
+    }
+
+    [Fact]
     public async Task CreateEvent_PostBody()
     {
         CreateExecutor(withWritePermission: true);
@@ -709,6 +747,28 @@ public sealed class McpToolExecutorTests : IDisposable
         Assert.Equal("Demo", body["title"]!.GetValue<string>());
         Assert.False(body["isAllDay"]!.GetValue<bool>());
         Assert.Equal("Bearer ", request.Auth![..7]);
+    }
+
+    [Fact]
+    public async Task CreateEvent_ClientOperationIdGoesToQueryNotBody()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["POST /api/v1/calendar/events"] = new(200, "{\"code\":0,\"data\":{\"id\":\"e1\",\"clientOperationId\":\"op-1\"}}");
+        var operationId = Guid.NewGuid().ToString("D");
+
+        var result = await CallTool("create_event", new Dictionary<string, JsonElement>
+        {
+            ["calendarId"] = Json("\"cal-1\""),
+            ["title"] = Json("\"Demo\""),
+            ["dtStart"] = Json("\"2026-09-01T09:00:00Z\""),
+            ["dtEnd"] = Json("\"2026-09-01T10:00:00Z\""),
+            ["clientOperationId"] = Json($"\"{operationId}\"")
+        });
+
+        Assert.Equal(0, result!["code"]!.GetValue<int>());
+        var request = Assert.Single(_requests);
+        Assert.Contains($"clientOperationId={operationId}", request.Query);
+        Assert.DoesNotContain("clientOperationId", request.Body);
     }
 
     [Fact]
@@ -795,6 +855,152 @@ public sealed class McpToolExecutorTests : IDisposable
         Assert.Contains("scope=This", request.Query);
         Assert.DoesNotContain("scope", request.Body);
         Assert.Contains("\"title\":\"Renamed\"", request.Body);
+    }
+
+    [Fact]
+    public async Task UpdateEvent_ExpectedEtagAndClientOperationIdGoToQuery()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["PUT /api/v1/calendar/events/e1"] = new(200, "{\"code\":0,\"data\":{\"id\":\"e1\"}}");
+        var operationId = Guid.NewGuid().ToString("D");
+
+        await CallTool("update_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+            ["calendarId"] = Json("\"cal-1\""),
+            ["title"] = Json("\"Renamed\""),
+            ["dtStart"] = Json("\"2026-09-01T09:00:00Z\""),
+            ["dtEnd"] = Json("\"2026-09-01T10:00:00Z\""),
+            ["clientOperationId"] = Json($"\"{operationId}\""),
+            ["expectedEtag"] = Json("\"W/\\\"etag-1\\\"\"")
+        });
+
+        var request = Assert.Single(_requests);
+        Assert.Contains($"clientOperationId={operationId}", request.Query);
+        Assert.Contains("expectedEtag=", request.Query);
+        Assert.DoesNotContain("expectedEtag", request.Body);
+        Assert.DoesNotContain("clientOperationId", request.Body);
+    }
+
+    [Fact]
+    public async Task CreateEvent_Success_PreservesWritebackReceipt()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["POST /api/v1/calendar/events"] = new(201,
+            """
+            {
+              "code": 0,
+              "data": {
+                "id": "e1",
+                "outlookEtag": "W/\"etag-1\"",
+                "clientOperationId": "cccccccc-cccc-cccc-cccc-cccccccccccc",
+                "requiresConfirmation": false,
+                "undoAvailable": true,
+                "replayed": false,
+                "userMessage": "已在 Outlook 中创建。"
+              }
+            }
+            """);
+
+        var result = await CallTool("create_event", new Dictionary<string, JsonElement>
+        {
+            ["calendarId"] = Json("\"cal-1\""),
+            ["title"] = Json("\"Demo\""),
+            ["dtStart"] = Json("\"2026-09-01T09:00:00Z\""),
+            ["dtEnd"] = Json("\"2026-09-01T10:00:00Z\""),
+        });
+
+        Assert.Equal(0, result!["code"]!.GetValue<int>());
+        Assert.Equal("W/\"etag-1\"", result["data"]!["outlookEtag"]!.GetValue<string>());
+        Assert.True(result["data"]!["undoAvailable"]!.GetValue<bool>());
+        Assert.False(result["data"]!["requiresConfirmation"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public async Task UpdateEvent_409_ExposesLatestSnapshotDirectly()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["PUT /api/v1/calendar/events/e1"] = new(409,
+            """
+            {
+              "code": 0,
+              "message": "success",
+              "data": {
+                "status": "conflict",
+                "latestEvent": {"id": "e1", "title": "Latest Remote Subject"},
+                "latestEtag": "W/\"latest-etag\"",
+                "noChangesApplied": true,
+                "errorCode": "CONFLICT",
+                "errorMessage": "事件在 Outlook 中已被修改。",
+                "clientOperationId": "cccccccc-cccc-cccc-cccc-cccccccccccc",
+                "requiresConfirmation": false,
+                "undoAvailable": false,
+                "userMessage": "请刷新后重新编辑。",
+                "replayed": false
+              }
+            }
+            """);
+
+        var result = await CallTool("update_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+            ["calendarId"] = Json("\"cal-1\""),
+            ["title"] = Json("\"Renamed\""),
+            ["dtStart"] = Json("\"2026-09-01T09:00:00Z\""),
+            ["dtEnd"] = Json("\"2026-09-01T10:00:00Z\""),
+            ["expectedEtag"] = Json("\"W/\\\"stale-etag\\\"\""),
+        });
+
+        Assert.Equal(409, result!["code"]!.GetValue<int>());
+        Assert.Contains("HTTP 409", result["error"]!.GetValue<string>());
+        Assert.Equal("Latest Remote Subject",
+            result["latestEvent"]!["title"]!.GetValue<string>());
+        Assert.Equal("W/\"latest-etag\"", result["latestEtag"]!.GetValue<string>());
+        Assert.True(result["noChangesApplied"]!.GetValue<bool>());
+        Assert.Equal("CONFLICT", result["errorCode"]!.GetValue<string>());
+        Assert.Equal("cccccccc-cccc-cccc-cccc-cccccccccccc",
+            result["clientOperationId"]!.GetValue<string>());
+        Assert.Equal("Latest Remote Subject",
+            result["details"]!["data"]!["latestEvent"]!["title"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task CreateEvent_502_ExposesProviderFailureDirectly()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["POST /api/v1/calendar/events"] = new(502,
+            """
+            {
+              "code": 2099,
+              "message": "Outlook 服务暂时不可用，请使用同一 clientOperationId 稍后重试。",
+              "data": {
+                "status": "error",
+                "errorCode": "PROVIDER_UNAVAILABLE",
+                "errorMessage": "Outlook 服务暂时不可用，请使用同一 clientOperationId 稍后重试。",
+                "clientOperationId": "cccccccc-cccc-cccc-cccc-cccccccccccc",
+                "requiresConfirmation": false,
+                "undoAvailable": false,
+                "userMessage": "Outlook 服务暂时不可用，请使用同一 clientOperationId 稍后重试。",
+                "replayed": false,
+                "noChangesApplied": false
+              }
+            }
+            """);
+
+        var result = await CallTool("create_event", new Dictionary<string, JsonElement>
+        {
+            ["calendarId"] = Json("\"cal-1\""),
+            ["title"] = Json("\"Demo\""),
+            ["dtStart"] = Json("\"2026-09-01T09:00:00Z\""),
+            ["dtEnd"] = Json("\"2026-09-01T10:00:00Z\""),
+        });
+
+        Assert.Equal(502, result!["code"]!.GetValue<int>());
+        Assert.Equal("PROVIDER_UNAVAILABLE", result["errorCode"]!.GetValue<string>());
+        Assert.False(result["noChangesApplied"]!.GetValue<bool>());
+        Assert.Equal("cccccccc-cccc-cccc-cccc-cccccccccccc",
+            result["clientOperationId"]!.GetValue<string>());
+        Assert.Contains("clientOperationId", result["userMessage"]!.GetValue<string>());
     }
 
     [Fact]

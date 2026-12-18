@@ -8,7 +8,8 @@
  *   · 每分片最多重试 2 次
  * - >2GB：直接拒绝
  */
-import { STORAGE_KEYS, getJSON, setJSON } from '@/lib/storage'
+import { STORAGE_KEYS, getJSON, remove, setJSON } from '@/lib/storage'
+import { apiUrl } from '@/lib/apiBase'
 import { filesApi } from './api'
 import {
   contentRangeHeader,
@@ -48,17 +49,71 @@ interface PersistedTransfer {
   error?: string
   startedAt: number
   finishedAt?: number
+  /** 完成时的清理纪元；合并时丢弃早于当前纪元的记录。 */
+  clearEpoch?: number
 }
 
 type Listener = (items: TransferItem[]) => void
 
 const CHUNK_MAX_RETRY = 2
 
+function readPersistedHistory(): PersistedTransfer[] {
+  return getJSON<PersistedTransfer[]>(STORAGE_KEYS.transferHistory, [])
+}
+
+function readClearEpoch(): number {
+  const value = getJSON<number>(STORAGE_KEYS.transferHistoryClearEpoch, 0)
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0
+}
+
+interface SafeUploadTarget {
+  url: string
+  host: string
+}
+
+/**
+ * Q04：预授权直传地址必须是 HTTPS。浏览器直传不经 PIM API，因此必须在发出第一个
+ * 分片前自行拦住远程 HTTP；错误与日志只保留主机名，不包含签名查询参数。
+ */
+function resolveUploadTarget(raw: string): SafeUploadTarget {
+  if (!raw.trim()) {
+    throw new Error('云盘预授权上传地址为空，已停止上传')
+  }
+  const relative = !/^[a-z][a-z0-9+.-]*:/i.test(raw)
+  const resolutionBase = uploadResolutionBase()
+  let parsed: URL
+  try {
+    parsed = new URL(raw, resolutionBase)
+  } catch {
+    throw new Error('云盘预授权上传地址格式无效，已停止上传')
+  }
+  if (relative && parsed.origin !== new URL(resolutionBase).origin) {
+    throw new Error(`云盘预授权上传地址必须是同源相对地址或 HTTPS（${parsed.host}），已停止上传`)
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('云盘预授权上传地址包含账号或密码，已停止上传')
+  }
+  // 内置存储可返回同源相对地址；绝对预授权 URL 一律必须是 HTTPS。
+  if (!relative && parsed.protocol !== 'https:') {
+    throw new Error(`云盘预授权上传地址必须使用 HTTPS（${parsed.host}），已停止上传`)
+  }
+  // 签名 URL 必须原样发送，不能经 URL 序列化重写查询参数；相对地址按当前 API 源解析。
+  return { url: relative ? apiUrl(raw) : raw, host: parsed.host }
+}
+
+function uploadResolutionBase(): string {
+  const apiRoot = apiUrl('/')
+  return typeof window !== 'undefined'
+    ? new URL(apiRoot, window.location.href).href
+    : new URL(apiRoot, 'http://localhost/').href
+}
+
 export class UploadEngine {
   private queue: TransferItem[] = []
   private running = false
   private listeners = new Set<Listener>()
-  private history: PersistedTransfer[] = getJSON<PersistedTransfer[]>(STORAGE_KEYS.transferHistory, [])
+  /** 每个任务完成时的清理纪元，避免旧实例把已清理记录重新写回。 */
+  private completionEpochs = new Map<string, number>()
 
   subscribe(fn: Listener): () => void {
     this.listeners.add(fn)
@@ -76,12 +131,36 @@ export class UploadEngine {
   }
 
   historyList(): PersistedTransfer[] {
-    return this.history
+    const epoch = readClearEpoch()
+    return readPersistedHistory().filter((item) => (item.clearEpoch ?? 0) >= epoch)
+  }
+
+  historyCount(): number {
+    return this.historyList().length
+  }
+
+  /** 只清理普通文件传输历史；进行中的上传队列和内存中的 File 继续保留。 */
+  clearHistory(): number {
+    const cleared = this.historyList().length
+    const before = this.queue.length
+    const epoch = readClearEpoch() + 1
+    setJSON(STORAGE_KEYS.transferHistoryClearEpoch, epoch)
+    for (const item of this.queue) {
+      if (item.status === 'done' || item.status === 'failed' || item.status === 'rejected') {
+        this.completionEpochs.delete(item.id)
+      }
+    }
+    this.queue = this.queue.filter((item) => item.status === 'queued' || item.status === 'uploading')
+    remove(STORAGE_KEYS.transferHistory)
+    if (cleared > 0 || this.queue.length !== before) this.emit()
+    return cleared
   }
 
   private persist() {
+    const epoch = readClearEpoch()
     const done = this.queue
-      .filter((t) => t.status === 'done' || t.status === 'failed' || t.status === 'rejected')
+      .filter((t) => (t.status === 'done' || t.status === 'failed' || t.status === 'rejected') &&
+        (this.completionEpochs.get(t.id) ?? 0) >= epoch)
       .map<PersistedTransfer>((t) => ({
         id: t.id,
         fileName: t.fileName,
@@ -92,10 +171,20 @@ export class UploadEngine {
         error: t.error,
         startedAt: t.startedAt,
         finishedAt: t.finishedAt,
+        clearEpoch: this.completionEpochs.get(t.id) ?? epoch,
       }))
-    // 队列中未完成的也保留（页面刷新后仅作历史展示）
-    this.history = [...done, ...this.history].slice(0, 100)
-    setJSON(STORAGE_KEYS.transferHistory, this.history)
+    // 写前重读：另一标签页可能刚清理历史或新增了完成记录。
+    // 只合并当前清理纪元及之后的记录，旧纪元记录不会被重新写回。
+    const merged = new Map<string, PersistedTransfer>()
+    for (const item of done) merged.set(item.id, item)
+    for (const item of readPersistedHistory()) {
+      if ((item.clearEpoch ?? 0) >= epoch && !merged.has(item.id)) merged.set(item.id, item)
+    }
+    const next = [...merged.values()]
+      .sort((left, right) => right.startedAt - left.startedAt)
+      .slice(0, 100)
+    if (next.length) setJSON(STORAGE_KEYS.transferHistory, next)
+    else remove(STORAGE_KEYS.transferHistory)
   }
 
   /** 入队（唯一入口；>2GB 直接标 rejected） */
@@ -118,6 +207,7 @@ export class UploadEngine {
       item.status = 'rejected'
       item.error = `文件 ${formatBytes(file.size)} 超过 2GB 上限`
       item.finishedAt = Date.now()
+      this.completionEpochs.set(item.id, readClearEpoch())
     }
     this.queue.push(item)
     this.emit()
@@ -135,6 +225,9 @@ export class UploadEngine {
   }
 
   clearFinished() {
+    for (const item of this.queue) {
+      if (item.status !== 'queued' && item.status !== 'uploading') this.completionEpochs.delete(item.id)
+    }
     this.queue = this.queue.filter((t) => t.status === 'queued' || t.status === 'uploading')
     this.persist()
     this.emit()
@@ -159,6 +252,7 @@ export class UploadEngine {
           next.error = err instanceof Error ? err.message : String(err)
         }
         next.finishedAt = Date.now()
+        this.completionEpochs.set(next.id, readClearEpoch())
         this.persist()
         this.emit()
       }
@@ -180,6 +274,19 @@ export class UploadEngine {
   /** Provider 会话分片上传：云盘直传或内置存储；PUT 只使用返回的资源授权 URL。 */
   private async uploadBySession(item: TransferItem) {
     const session = await filesApi.createUploadSession(item.targetPath, item.fileName, item.providerId)
+    let target: SafeUploadTarget
+    try {
+      target = resolveUploadTarget(session.uploadUrl)
+    } catch (err) {
+      console.warn('[pim:upload] preauthorized upload URL blocked', {
+        providerId: item.providerId,
+        fileId: item.id,
+        stage: 'preauthorize-url',
+        host: safeHostForLog(session.uploadUrl),
+        reason: err instanceof Error ? err.message : String(err),
+      })
+      throw err
+    }
     let offset = 0
     let uploadedItemId: string | undefined
 
@@ -192,12 +299,30 @@ export class UploadEngine {
       let attempt = 0
       let handled = false
       for (;;) {
-        const res = await fetch(session.uploadUrl, {
-          method: 'PUT',
-          // 不带账号 Authorization；只向服务端返回的临时会话地址发送分片。
-          headers: { 'Content-Range': contentRangeHeader(item.fileSize, chunk), 'Content-Type': 'application/octet-stream' },
-          body: blob,
-        })
+        let res: Response
+        try {
+          res = await fetch(target.url, {
+            method: 'PUT',
+            // 不跟随服务端返回的重定向：初始地址即使为 HTTPS，也不能让 3xx
+            // 把分片带到 HTTP、其他主机或未知协议。
+            redirect: 'error',
+            // 不带账号 Authorization；只向服务端返回的临时会话地址发送分片。
+            headers: { 'Content-Range': contentRangeHeader(item.fileSize, chunk), 'Content-Type': 'application/octet-stream' },
+            body: blob,
+          })
+        } catch (err) {
+          console.warn('[pim:upload] preauthorized upload request failed', {
+            providerId: item.providerId,
+            fileId: item.id,
+            stage: 'chunk-put',
+            host: target.host,
+            reason: err instanceof Error ? err.name : 'unknown',
+          })
+          throw new Error(
+            `云盘直传失败（阶段：分片上传，主机 ${target.host}）：网络或 TLS 校验失败，`
+            + '浏览器未提供证书细节',
+          )
+        }
         if (res.status === 201 || res.status === 200) {
           const body = (await res.json().catch(() => null)) as { id?: string } | null
           uploadedItemId = body?.id
@@ -225,6 +350,14 @@ export class UploadEngine {
     await filesApi.completeUploadSession(item.targetPath, item.fileName, item.providerId, uploadedItemId)
     item.progress = 1
     this.emit()
+  }
+}
+
+function safeHostForLog(raw: string): string {
+  try {
+    return new URL(raw, uploadResolutionBase()).host
+  } catch {
+    return '<invalid>'
   }
 }
 

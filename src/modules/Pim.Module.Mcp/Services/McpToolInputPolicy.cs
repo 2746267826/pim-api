@@ -39,7 +39,12 @@ public static class McpToolInputPolicy
         foreach (var name in argumentNames)
         {
             if (RemovedLegacyAliases.TryGetValue(name, out var canonical))
-                return Error($"{name} is no longer supported; use {canonical} instead");
+            {
+                var error = Error($"{name} is no longer supported; use {canonical} instead");
+                error["parameter"] = name;
+                error["replacement"] = canonical;
+                return error;
+            }
         }
 
         return null;

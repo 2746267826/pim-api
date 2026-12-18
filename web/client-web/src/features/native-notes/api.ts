@@ -1,11 +1,32 @@
-import { apiGet, apiPost, apiPutBinary, fetchBlob, fetchBoundedDownload, MAX_BOUNDED_DOWNLOAD_BYTES } from '@/api/client'
-import type { components, paths } from '@/api/generated'
+import {
+  apiGet,
+  apiPatch,
+  apiPost,
+  apiPut,
+  apiPutBinary,
+  fetchBlob,
+  fetchBoundedDownload,
+  MAX_BOUNDED_DOWNLOAD_BYTES,
+  type BrowserRequestSession,
+} from '@/api/client'
+import type { components, paths } from '@/api/generated/native-notes'
 import type { NoteMaterialUpload, NoteMaterialVersion } from './material-model'
 
 export type NativeNoteSummary = components['schemas']['NativeNoteSummaryDto']
+// 契约已导出可空 nextCursor：新服务端显式返回 null 结束本轮，
+// 旧服务端完全没有该字段，客户端据此区分「末页」与「尚未部署游标」。
 export type NativeNotePage = components['schemas']['NativeNotePageDto']
+export type NativeNoteDirectoryPage = components['schemas']['NativeNoteDirectoryPageDto']
+export type NativeNoteDirectoryItem = components['schemas']['NativeNoteDirectoryItemDto']
+export type NativeNoteFolder = components['schemas']['NativeNoteFolderDto']
+export type NativeNoteFolderAssignment = components['schemas']['NativeNoteFolderAssignmentDto']
 export type NativeNoteVersion = components['schemas']['NoteMaterialVersionDto']
 export type NativeNoteUpload = components['schemas']['NoteMaterialUploadDto']
+export type NativeNoteUploadSource = components['schemas']['NoteAsrSourceDto']
+export type NativeNoteUploadSourcePage = components['schemas']['NoteAsrSourcesSnapshotDto']
+export type NoteProcessingStatus = components['schemas']['NoteProcessingStatusDto']
+export type NoteAsrTask = components['schemas']['NoteAsrTaskDto']
+export type NoteAsrSegments = components['schemas']['NoteAsrSegmentsDto']
 export type NoteLibrarySource = NativeNoteSummary
 export type NoteLibrarySources = NativeNotePage
 export type NoteMaterialLimits = components['schemas']['NoteMaterialUploadLimitsDto']
@@ -19,16 +40,53 @@ export interface NativeNotesRequestContext {
   getSignal?: () => AbortSignal | undefined
   /** Called at each request boundary, including a 401 refresh replay. */
   assertActive: () => void
+  /**
+   * The browser identity confirmed by /auth/me. While a replacement identity is
+   * pending this is null, so the old workspace cannot fall back to new
+   * credentials or a new API base.
+   */
+  getBrowserSession?: () => BrowserRequestSession | null | undefined
+  /** Browser channel requests must carry a confirmed session; host uses its own fence. */
+  requireBrowserSession?: boolean
 }
 
 function createNativeNotesApi(context: NativeNotesRequestContext) {
+  function requestSessionEnded(): Error {
+    const error = new Error('请求所属会话已结束')
+    error.name = 'AbortError'
+    return error
+  }
+
+  function confirmedBrowserSession(): BrowserRequestSession | undefined {
+    const session = context.getBrowserSession?.() ?? undefined
+    if (context.requireBrowserSession && (!session || !session.isCurrent())) {
+      throw requestSessionEnded()
+    }
+    return session
+  }
+
+  function assertRequestActive(): void {
+    context.assertActive()
+    confirmedBrowserSession()
+  }
+
   function scoped<T>(
     querySignal: AbortSignal | undefined,
-    action: (options: { signal?: AbortSignal; assertActive: () => void }) => Promise<T>,
+    action: (options: {
+      signal?: AbortSignal
+      assertActive: () => void
+      browserSession?: BrowserRequestSession
+    }) => Promise<T>,
   ): Promise<T> {
-    context.assertActive()
+    assertRequestActive()
+    const browserSession = confirmedBrowserSession()
     const merged = mergeAbortSignals(context.getSignal?.() ?? context.signal, querySignal)
-    return action({ signal: merged.signal, assertActive: context.assertActive })
+    return action({ signal: merged.signal, assertActive: context.assertActive, browserSession })
+      .then((value) => {
+        // A late success must not be written under the old owner/server key.
+        assertRequestActive()
+        return value
+      })
       .finally(merged.dispose)
   }
 
@@ -37,14 +95,118 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
       scoped(signal, (options) =>
         apiGet<NoteMaterialLimits>('/api/v1/native-notes/upload-limits', options)),
 
-    notes: (offset: number, limit = 50, signal?: AbortSignal) =>
+    notes: (
+      offset: number,
+      limit = 50,
+      order: 'recent_edited' | 'recent_created' = 'recent_edited',
+      cursor: string | null = null,
+      signal?: AbortSignal,
+    ) => {
+      const params = new URLSearchParams({
+        offset: String(offset),
+        limit: String(limit),
+        sort: order,
+      })
+      if (cursor) params.set('cursor', cursor)
+      return scoped(signal, (options) =>
+        apiGet<NativeNotePage>(`/api/v1/native-notes?${params.toString()}`, options))
+    },
+
+    directory: (
+      folderId: string | null,
+      includeDescendants: boolean,
+      offset: number,
+      limit = 50,
+      order: 'recent_edited' | 'recent_created' = 'recent_edited',
+      cursor: string | null = null,
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) => {
+      const query = new URLSearchParams({
+        includeDescendants: String(includeDescendants),
+        offset: String(offset),
+        limit: String(limit),
+        sort: order,
+      })
+      if (folderId) query.set('folderId', folderId)
+      if (cursor) query.set('cursor', cursor)
+      return apiGet<NativeNoteDirectoryPage>(
+        `/api/v1/native-notes/directory?${query.toString()}`,
+        options,
+      )
+    }),
+
+    folders: (signal?: AbortSignal) =>
       scoped(signal, (options) =>
-        apiGet<NativeNotePage>(`/api/v1/native-notes?offset=${offset}&limit=${limit}`, options)),
+        apiGet<NativeNoteFolder[]>('/api/v1/native-notes/folders', options)),
+
+    createFolder: (
+      body: components['schemas']['CreateNativeNoteFolderRequest'],
+      signal?: AbortSignal,
+    ) =>
+      scoped(signal, (options) =>
+        apiPost<NativeNoteFolder>('/api/v1/native-notes/folders', body, options)),
+
+    renameFolder: (
+      folderId: string,
+      body: components['schemas']['RenameNativeNoteFolderRequest'],
+      signal?: AbortSignal,
+    ) =>
+      scoped(signal, (options) =>
+        apiPatch<NativeNoteFolder>(
+          `/api/v1/native-notes/folders/${encodeURIComponent(folderId)}`,
+          body,
+          options,
+        )),
+
+    moveFolder: (
+      folderId: string,
+      parentFolderId: string | null,
+      signal?: AbortSignal,
+    ) =>
+      scoped(signal, (options) =>
+        apiPost<NativeNoteFolder>(
+          `/api/v1/native-notes/folders/${encodeURIComponent(folderId)}/move`,
+          { parentFolderId },
+          options,
+        )),
+
+    moveNote: (noteId: string, folderId: string | null, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiPut<NativeNoteFolderAssignment>(
+          `/api/v1/native-notes/${encodeURIComponent(noteId)}/folder`,
+          { folderId },
+          options,
+        )),
 
     current: (noteId: string, signal?: AbortSignal) =>
       scoped(signal, (options) =>
         apiGet<NativeNoteVersion>(
           `/api/v1/native-notes/${encodeURIComponent(noteId)}/current`,
+          options,
+        )),
+
+    processingStatus: (noteId: string, versionId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiGet<NoteProcessingStatus>(
+          `/api/v1/native-notes/processing?noteId=${encodeURIComponent(noteId)}&versionId=${encodeURIComponent(versionId)}`,
+          options,
+        )),
+
+    asrTasks: (signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiGet<NoteAsrTask[]>('/api/v1/native-notes/asr-tasks', options)),
+
+    asrTask: (taskId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiGet<NoteAsrTask>(
+          `/api/v1/native-notes/asr-tasks/${encodeURIComponent(taskId)}`,
+          options,
+        )),
+
+    asrSegments: (taskId: string, offset: number, limit = 20, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiGet<NoteAsrSegments>(
+          `/api/v1/native-notes/asr-tasks/${encodeURIComponent(taskId)}/segments?offset=${offset}&limit=${limit}`,
           options,
         )),
 
@@ -61,6 +223,23 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
           `/api/v1/native-notes/${encodeURIComponent(noteId)}/versions`,
           options,
         )),
+
+    uploadSources: (
+      offset: number,
+      limit = 50,
+      includeUploading = true,
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) => {
+      const query = new URLSearchParams({
+        offset: String(offset),
+        limit: String(limit),
+        includeUploading: String(includeUploading),
+      })
+      return apiGet<NativeNoteUploadSourcePage>(
+        `/api/v1/native-notes/asr-tasks/sources?${query.toString()}`,
+        options,
+      )
+    }),
 
     begin: (body: components['schemas']['BeginNoteMaterialUploadRequest'], signal?: AbortSignal) =>
       scoped(signal, (options) =>
@@ -106,6 +285,18 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
         apiPost<NoteMaterialUpload>(
           `/api/v1/native-notes/versions/${encodeURIComponent(versionId)}/promote`,
           { expectedCurrentVersionId },
+          options,
+        )),
+
+    resolveConflict: (
+      versionId: string,
+      expectedCurrentVersionId: string,
+      signal?: AbortSignal,
+    ) =>
+      scoped(signal, (options) =>
+        apiPost<NoteMaterialUpload>(
+          `/api/v1/native-notes/versions/${encodeURIComponent(versionId)}/resolve-conflict`,
+          { expectedCurrentVersionId } satisfies components['schemas']['ResolveNoteMaterialConflictRequest'],
           options,
         )),
 

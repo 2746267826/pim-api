@@ -35,8 +35,10 @@ public sealed class MobileAnalyticsQueryService
         if (rangeEndUtc < rangeStartUtc)
             throw new ArgumentException("start 不能晚于 end。");
 
-        var localStart = TimeZoneInfo.ConvertTime(rangeStartUtc, timeZoneInfo).Date;
-        var localEnd = TimeZoneInfo.ConvertTime(rangeEndUtc.AddTicks(-1), timeZoneInfo).Date;
+        // Important 5：日期标签按上海 04:00 业务日归属（[D 04:00, D+1 04:00)），
+        // 与 Web businessDay 及窗口逐刻一致；不得按自然日拆分单个业务日。
+        var localStart = BusinessDayOf(rangeStartUtc, timeZoneInfo);
+        var localEnd = BusinessDayOf(rangeEndUtc.AddTicks(-1), timeZoneInfo);
         var granularity = string.IsNullOrWhiteSpace(request.Granularity) || !Granularities.Contains(request.Granularity)
             ? "hour"
             : request.Granularity;
@@ -96,15 +98,38 @@ public sealed class MobileAnalyticsQueryService
         if (endUtc is not null)
             return (endUtc.Value.AddDays(-7), endUtc.Value);
 
-        var nowLocal = TimeZoneInfo.ConvertTime(_timeProvider.GetUtcNow(), timeZoneInfo).Date;
-        var startLocal = nowLocal.AddDays(-6);
-        var endExclusiveLocal = nowLocal.AddDays(1);
-        return (LocalDateStartUtc(startLocal, timeZoneInfo), LocalDateStartUtc(endExclusiveLocal, timeZoneInfo));
+        // 默认窗口以“当前业务日”为锚（BusinessDayOf，04:00 起算），而不是本地自然日：
+        // 上海 03:59 仍属于前一业务日，自然日锚点会漏掉当前业务日并多算未开始的下一业务日。
+        var todayBusinessDay = BusinessDayOf(_timeProvider.GetUtcNow(), timeZoneInfo);
+        var startBusinessDay = todayBusinessDay.AddDays(-6);
+        var endExclusiveBusinessDay = todayBusinessDay.AddDays(1);
+        return (
+            BusinessDayStartUtc(startBusinessDay, timeZoneInfo),
+            BusinessDayStartUtc(endExclusiveBusinessDay, timeZoneInfo));
     }
 
     private static DateTimeOffset LocalDateStartUtc(DateTime localDate, TimeZoneInfo timeZoneInfo)
     {
         var unspecified = DateTime.SpecifyKind(localDate.Date, DateTimeKind.Unspecified);
+        var utc = TimeZoneInfo.ConvertTimeToUtc(unspecified, timeZoneInfo);
+        return new DateTimeOffset(utc, TimeSpan.Zero);
+    }
+
+    /// <summary>某时刻所属业务日（04:00 起算）的日期部分，与 Web businessDayOf 同口径。</summary>
+    internal static DateTime BusinessDayOf(DateTimeOffset value, TimeZoneInfo timeZoneInfo)
+    {
+        var local = TimeZoneInfo.ConvertTime(value, timeZoneInfo);
+        var date = local.Date;
+        return local.Hour < 4 ? date.AddDays(-1) : date;
+    }
+
+    internal static string BusinessDayString(DateTimeOffset value, TimeZoneInfo timeZoneInfo)
+        => BusinessDayOf(value, timeZoneInfo).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+    /// <summary>业务日 D 的起点 UTC（D 04:00 本地时刻）。</summary>
+    internal static DateTimeOffset BusinessDayStartUtc(DateTime businessDay, TimeZoneInfo timeZoneInfo)
+    {
+        var unspecified = DateTime.SpecifyKind(businessDay.Date.AddHours(4), DateTimeKind.Unspecified);
         var utc = TimeZoneInfo.ConvertTimeToUtc(unspecified, timeZoneInfo);
         return new DateTimeOffset(utc, TimeSpan.Zero);
     }

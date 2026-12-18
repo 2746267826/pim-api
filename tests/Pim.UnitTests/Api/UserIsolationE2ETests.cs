@@ -22,9 +22,7 @@ public class UserIsolationE2ETests
         {
             b.UseSetting("DisableHangfire", "true").UseSetting("Database:Migrations:FailFast", "false");
             b.UseSetting("GitHub:Repo", "invalid/invalid-test-repo-xyz");
-            // WO-AUTH-REGISTER-20261014：公开注册默认关闭；本文件靠注册造号，
-            // 按决策记录 §2 在测试工厂里显式开启开关（不是删用例/跳用例换绿灯）。
-            b.UseSetting("Auth:AllowPublicRegistration", "true");
+            // Q01 / e377：公开注册已移除；本文件用隔离夹具落用户后走真实登录。
             b.ConfigureServices(services =>
             {
                 var descriptor = services.SingleOrDefault(
@@ -34,19 +32,9 @@ public class UserIsolationE2ETests
             });
         });
 
-    private static async Task<string> RegisterAndGetTokenAsync(HttpClient client, string username)
-    {
-        var resp = await client.PostAsJsonAsync("/api/v1/auth/register", new
-        {
-            username,
-            email = $"{username}@example.com",
-            password = "password123",
-            displayName = username
-        });
-        Assert.Equal(HttpStatusCode.Created, resp.StatusCode);
-        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
-        return doc.RootElement.GetProperty("data").GetProperty("accessToken").GetString()!;
-    }
+    private static async Task<string> CreateUserAndGetTokenAsync(
+        WebApplicationFactory<Program> factory, string username)
+        => (await AuthRegistrationTestHost.SeedAndLoginAsync(factory, username)).AccessToken;
 
     private static HttpClient Authed(WebApplicationFactory<Program> factory, string token)
     {
@@ -59,9 +47,8 @@ public class UserIsolationE2ETests
     public async Task QuickNotes_CrossUser_InvisibleInListAndGetById()
     {
         using var factory = CreateFactory($"iso-e2e-{Guid.NewGuid()}");
-        var anon = factory.CreateClient();
-        var tokenA = await RegisterAndGetTokenAsync(anon, "alice");
-        var tokenB = await RegisterAndGetTokenAsync(anon, "bob");
+        var tokenA = await CreateUserAndGetTokenAsync(factory, "alice");
+        var tokenB = await CreateUserAndGetTokenAsync(factory, "bob");
         var alice = Authed(factory, tokenA);
         var bob = Authed(factory, tokenB);
 

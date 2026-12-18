@@ -10,10 +10,9 @@ import { Button, EmptyState, Input, InlineAlert, Label } from '@/components/ui'
 /*
  * WO-AUTH-REGISTER-20261014 REQ-11：登录页只提供登录。
  *
- * 公开注册已关闭（后端 `/auth/register` 在库非空时返回 403/40304），
- * 因此这里**不再**有「登录 / 注册」模式切换、邮箱与显示名字段、注册提交；
- * 账号由管理员在「用户管理」里创建。
- * 全新部署（空库）的首个管理员引导见后端注册策略，不在前端提供入口。
+ * Q01 / e377：公开注册接口已移除，这里**没有**「登录 / 注册」模式切换、
+ * 邮箱与显示名字段、注册提交；账号由管理员在「用户管理」里创建。
+ * 全新空库的首个管理员由 FirstAdminGate 强制进入 `/first-admin` 初始化。
  */
 
 const loginSchema = z.object({

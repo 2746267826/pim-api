@@ -201,6 +201,33 @@ public class FileContentServiceTests
     }
 
     [Fact]
+    public async Task InsecureProviderLinks_AreRejectedForDownloadThumbnailAndPreview()
+    {
+        await using var db = CreateDb();
+        var (_, item) = SeedFile(db, mime: "image/png");
+        var graph = new FakeOneDriveGraphClient
+        {
+            DownloadUrl = "http://download.example.com/file?sig=SECRET-SIGNATURE",
+            ThumbnailUrl = "http://thumb.example.com/image?sig=SECRET-SIGNATURE",
+            PreviewUrl = "http://preview.example.com/embed?sig=SECRET-SIGNATURE",
+        };
+        var service = CreateService(db, graph);
+
+        foreach (var attempt in new Func<Task>[]
+                 {
+                     () => service.GetContentLinkAsync(item.Id),
+                     () => service.GetThumbnailLinkAsync(item.Id, "medium"),
+                     () => service.GetPreviewLinkAsync(item.Id),
+                 })
+        {
+            var error = await Assert.ThrowsAsync<DomainException>(attempt);
+            Assert.Equal(FileLinkSecurity.InsecureLinkCode, error.ErrorCode);
+            Assert.Contains("HTTPS", error.Message);
+            Assert.DoesNotContain("SECRET-SIGNATURE", error.Message);
+        }
+    }
+
+    [Fact]
     public async Task GetText_ReturnsContentWithMeta()
     {
         await using var db = CreateDb();

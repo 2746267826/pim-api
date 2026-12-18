@@ -1,7 +1,7 @@
 # MCP Server 使用文档 / MCP Server Guide
 
-> PIM MCP v3 — 99 只读 + 49 写入工具（HTTP 多客户端 + 工具级权限），给自家可信 AI Agent 专用。
-> PIM MCP v3 — 99 read-only + 49 write tools (HTTP multi-client + tool-level permissions), for trusted internal AI Agent.
+> PIM MCP v3 — 107 只读 + 60 写入工具（HTTP 多客户端 + 工具级权限），给自家可信 AI Agent 专用。
+> PIM MCP v3 — 107 read-only + 60 write tools (HTTP multi-client + tool-level permissions), for trusted internal AI Agent.
 
 ## 目录 / Table of Contents
 - [1. 概览 / Overview](#1-概览--overview)
@@ -15,7 +15,8 @@
   - [5.4 QuickNotes 3](#54-quicknotes-3)
   - [5.5 Files 7](#55-files-7)
   - [5.6 Core/Infra 13](#56-coreinfra-13)
-  - [5.7 写入工具 49 / Write Tools 49](#57-写入工具-49--write-tools-49)
+  - [5.7 NativeNotes 8](#57-nativenotes-8)
+  - [5.8 写入工具 60 / Write Tools 60](#58-写入工具-60--write-tools-60)
 - [6. HTTP 接入与 Token / HTTP Access & Tokens](#6-http-接入与-token--http-access--tokens)
 - [7. 典型调用流 / Recipes](#7-典型调用流--recipes)
 - [8. 脱敏与隐私 / Redaction](#8-脱敏与隐私--redaction)
@@ -28,8 +29,8 @@
 ### 是什么 / What it is
 - Python `FastMCP` 服务，地址 `scripts/mcp/pim_mcp_server.py`（**已退役**，仅作行为基准；线上 `/mcp` 是 .NET 进程内服务）。
 - 双传输：`stdio`（默认，兼容 v2）+ `Streamable HTTP`（Phase 3，多客户端远程并发）。
-- 线上 `/mcp`（.NET，`McpToolCatalog`）：**148 工具** = 读取 `99`（Calendar 31 + PcTracker 26 + Mobile 19 + QuickNotes 3 + Files 7 + Core/Infra 13）+ 写入 `49`（Calendar 30 + QuickNotes 8 + Files 5 + PcTracker 4 + Mobile 2）。
-- 退役的 Python 基准脚本：**147 工具** = 读取 `98` + 写入 `49`（比 .NET 少 `get_mobile_liveness_summary`；两者均随 J05 移除 `get_ai_status`，且 WO-PC-BACKEND-20261001 REQ-6 下线了 `get_pc_aw_heatmap`）。
+- 线上 `/mcp`（.NET，`McpToolCatalog`）：**167 工具** = 读取 `107`（Calendar 31 + PcTracker 26 + Mobile 19 + QuickNotes 3 + Files 7 + NativeNotes 8 + Core/Infra 13）+ 写入 `60`（Calendar 30 + QuickNotes 8 + Files 5 + PcTracker 4 + Mobile 2 + NativeNotes 11）。
+- 退役的 Python 基准脚本：**147 工具** = 读取 `98` + 写入 `49`（比 .NET 少 `get_mobile_liveness_summary`；两者均随 J05 移除 `get_ai_status`，且 WO-PC-BACKEND-20261001 REQ-6 下线了 `get_pc_aw_heatmap`；R05 的 19 个 native-note 工具只在 .NET 侧）。
   （计数按 `scripts/mcp/pim_mcp_server.py --check` 与 `McpToolCatalog` 实际目录核对。）
 - Python `FastMCP` service at `scripts/mcp/pim_mcp_server.py`. stdio (default) + Streamable HTTP.
 
@@ -40,7 +41,8 @@
 - 覆盖 AI 常用场景：今天有啥事 / 这周效率 / 人在哪在干啥 / 找文件笔记 / 顺手把日程任务排进去。
 
 ### 不能做什么 / What it cannot do
-- 写入仅限 49 个已开放工具；`batch/execute`、`/ops/*`、Outlook 写回、端侧采集上传、confirmations 等一律不开。
+- 写入仅限 60 个已开放工具；`batch/execute`、`/ops/*`、端侧采集上传、confirmations 等一律不开。Outlook 日程写回已封装进 `create_event` / `update_event` / `delete_event`，不需要单独调用 REST 写回端点。
+- Outlook 写回当前仅覆盖日历日程；仓库没有 Microsoft To Do / Outlook 任务 provider，任务写回尚未实现。
 - 文件二进制下载 `items/{id}/download` 等流式下载不开放，只给元数据与搜索。
 - `/ops/*` 运维接口不开放。第三方限流/OAuth 不做（自家可信）。
 
@@ -71,6 +73,9 @@ AI Agent --(MCP stdio 或 HTTP + Bearer)--> Pim.Api 进程内 MCP Server (.NET 8
 |---|---|---|
 | `MCP:Enabled` | `true` | `/mcp` 端点总开关 |
 | `MCP:Path` | `/mcp` | Streamable HTTP 端点路径 |
+| `NativeNotes:McpIdempotency:MaxIdentityRowsPerOwner` | `200000` | 每个 owner 的写入 requestId 身份总量硬上限（含折叠身份）；达到上限后新 requestId 在 mutation 前 fail closed |
+| `NativeNotes:McpIdempotency:MaxCompletedResponsesPerOwner` | `50000` | 每个 owner 保留完整响应体的最大身份数；超出后按时间/容量折叠为指纹与首次写入时间 |
+| `NativeNotes:McpIdempotency:ResponseRetentionDays` | `365` | 完整响应体保留天数；到期后折叠，身份与去重哈希继续保留 |
 | 环境变量 `PIM_ACCESS_TOKEN`/`PIM_TOKEN`/`MCP_BEARER_TOKEN` | - | stdio 模式 Bearer（选一）|
 | 环境变量 `PIM_TOKEN_FILE`/`PIM_TOKEN_PATH` | `<app>/.token` | stdio 刷新：token 文件（plain JWT 或 JSON `{accessToken, refreshToken}`），按 mtime 热重载 |
 | 环境变量 `PIM_REFRESH_TOKEN` | - | stdio 刷新：401 时自动 `POST /api/v1/auth/refresh` |
@@ -83,7 +88,7 @@ dotnet src/Pim.Api.dll --urls http://127.0.0.1:5858
 PIM_ACCESS_TOKEN=<jwt> dotnet src/Pim.Api.dll --mcp-stdio
 ```
 - `--mcp-stdio` 模式下 stdout 只承载 MCP 协议，日志走 stderr 与文件。
-- 自检：`dotnet test tests/Pim.UnitTests/Pim.UnitTests.csproj --filter "FullyQualifiedName~Pim.UnitTests.Mcp"` 覆盖 148 工具契约等价性。
+- 自检：`dotnet test tests/Pim.UnitTests/Pim.UnitTests.csproj --filter "FullyQualifiedName~Pim.UnitTests.Mcp"` 覆盖 167 工具契约等价性。
 - 生产部署（HTTP 模式）：见 §6「生产部署 / Production deployment」——Pim.Api 单容器直接对外。
 
 ### 客户端配置 / Client configs
@@ -116,7 +121,17 @@ PIM_ACCESS_TOKEN=<jwt> dotnet src/Pim.Api.dll --mcp-stdio
   }
 }
 ```
-- Token 获取：WebUI 设置 → **MCP 管理** → 新建客户端 → 生成一次性 Token（`pim_mcp_` 前缀，只显示一次）。默认权限：读取全开、写入全关。
+- Q04：远程 MCP/API 地址必须使用 HTTPS（例如上面的 `https://home.hsww.party:15858/mcp`）。
+  生产环境必须显式设置 `PIM_TRUSTED_PROXIES` 为实际反代 IP/CIDR；API 不会默认信任回环，
+  也不会从 `PIM_NETWORK_SUBNET` 推导可信网关。缺失时 API 启动失败。
+  仅本机回环（`127.0.0.1`、`::1`、`localhost`）允许 HTTP，用于本地开发；
+  `PIM_API_URL` 填远程 HTTP 会在 MCP 进程启动时被拒绝。生产 API 对未经过可信
+  `X-Forwarded-Proto: https` 的明文数据请求返回 `426`、`42600` 和
+  `X-Pim-Transport: https-required`；先修反代和 `PIM_TRUSTED_PROXIES`，不要降级为 HTTP。
+  已退役的 Python `scripts/mcp/pim_mcp_server.py` 若仍以 `PIM_MCP_TRANSPORT=http` 入站，
+  非回环 `PIM_MCP_HOST` 必须显式设置 `PIM_MCP_ALLOW_CLEARTEXT=true` 并由反代提供 HTTPS，
+  否则进程拒绝启动；它不在生产 API 容器内，不能替代 API 侧的 HTTPS 门禁。
+- Token 获取：WebUI 设置 → **MCP 管理** → 新建客户端 → 生成一次性 Token（`pim_mcp_` 前缀，只显示一次）。默认权限：普通读取开启、**原生笔记读取关闭（需显式勾选）**、写入全关。旧客户端缺少某个工具权限 key 时按该工具自身默认值处理，升级服务端不会自动获得 notes.read。
 
 **`claude_desktop_config.json`**
 ```json
@@ -686,13 +701,13 @@ async def get_events(start: str, end: str, calendarId: Optional[str] = None, red
 ```
 
 #### `get_tasks` — List tasks.
-- **API**: `GET /calendar/tasks?status&status&calendarId`（重复 `status` 即 OR 集合 / repeated `status` means OR）
-- **参数**: `statuses?: string[]`（当前口径；元素为 `NEEDS-ACTION` / `IN-PROCESS` / `COMPLETED` / `CANCELLED`，空数组表示不筛选，重复值去重，任意非法值整单 400）；`status?: string`（旧单值调用兼容，禁止与 `statuses` 同时使用）；`calendarId?,page/pageSize`
+- **API**: `GET /calendar/tasks?status&status&search&calendarId&taskBookId&priority&plannedFrom&plannedTo&dueFrom&dueTo&page&pageSize`（重复 `status` 即 OR 集合 / repeated `status` means OR）
+- **参数**: `statuses?: string[]`（当前口径；元素为 `NEEDS-ACTION` / `IN-PROCESS` / `COMPLETED` / `CANCELLED`，空数组表示不筛选，重复值去重，任意非法值整单 400）；`status?: string`（旧单值调用兼容，禁止与 `statuses` 同时使用）；`search?`、`priority?`、`plannedFrom?/plannedTo?`、`dueFrom?/dueTo?`、`taskBookId?` 与状态按 AND 组合，并在分页与 `totalCount` 之前生效；`calendarId?,page/pageSize`
 - **返回**: `PagedResult<TaskResponse>`
 
 **签名 / Signature**
 ```python
-async def get_tasks(page: int = 1, pageSize: int = 20, statuses?: list[str] = None) -> Any: ...
+async def get_tasks(page: int = 1, pageSize: int = 20, statuses?: list[str] = None, search: str | None = None, calendarId: str | None = None, taskBookId: str | None = None, priority: int | None = None, plannedFrom: str | None = None, plannedTo: str | None = None, dueFrom: str | None = None, dueTo: str | None = None) -> Any: ...
 ```
 
 **返回示例 / Success**
@@ -3078,7 +3093,50 @@ async def get_version(-) -> Any: ...
 }
 ```
 
-## 5.7 写入工具 49 / Write Tools 49
+## 5.7 NativeNotes 8
+
+> 原生笔记是服务器唯一事实源，按 MCP 用户隔离。**8 个读工具默认关闭**；旧客户端缺少对应权限 key 时同样按关闭处理，升级服务端不会自动获得 notes.read。读取 recycled 笔记是允许的，但写入、下载整包与处理都会被拒绝，直到先恢复。
+
+**只读 8**
+
+| 工具 | 方法 + 路径 | 说明 |
+|---|---|---|
+| `get_native_notes` | `GET /api/v1/native-notes/mcp/notes` | 列表；`status` 仅 `Active` / `Recycled` / `All` |
+| `get_native_note` | `GET /api/v1/native-notes/mcp/notes/{noteId}` | 聚合详情（当前版本、冲突候选、处理与回执） |
+| `get_native_note_versions` | `GET /api/v1/native-notes/mcp/notes/{noteId}/versions` | 版本与冲突候选 |
+| `get_native_note_results` | `GET /api/v1/native-notes/mcp/notes/{noteId}/results` | 外部处理状态与结果工件 |
+| `get_native_note_processing` | `GET /api/v1/native-notes/mcp/notes/{noteId}/processing` | 高层处理状态、逻辑步骤 key 与错误 |
+| `get_native_note_operation` | `GET /api/v1/native-notes/mcp/notes/{noteId}/operations/{requestId}` | 按 requestId 查询失败/未知/成功 operation |
+| `get_native_note_package` | `GET /api/v1/native-notes/mcp/notes/{noteId}/package` | 分段下载 ZIP（单次最多 16 MB base64） |
+| `get_native_note_suggestions` | `GET /api/v1/native-notes/mcp/notes/{noteId}/suggestions` | 任务/日程建议 |
+
+**写入 11**
+
+| 工具 | 方法 + 路径 | 说明 |
+|---|---|---|
+| `upload_native_note_package` | `POST /api/v1/native-notes/mcp/notes/{noteId}/package` | 上传 64 MB 以内 ZIP 包（JSON base64） |
+| `promote_native_note_version` | `POST .../{noteId}/promote` | 选择当前材料版本 |
+| `cancel_native_note_upload` | `POST .../{noteId}/cancel-upload` | 取消未完成上传 |
+| `delete_native_note` | `POST .../{noteId}/recycle` | 移入回收站；停止排队/在途处理 |
+| `restore_native_note` | `POST .../{noteId}/restore` | 从回收站恢复；处理保持停止，需手动继续 |
+| `start_native_note_processing` | `POST .../{noteId}/processing/start` | 发起高层处理 |
+| `retry_native_note_processing` | `POST .../{noteId}/processing/retry` | 按逻辑 `stepKeys` 重试整理步骤；可选 `expectedRevision` 校验笔记快照或 `organization.revision` |
+| `adopt_native_note_result` | `POST .../{noteId}/results/{artifactId}/adopt` | 采用结果版本 |
+| `extract_native_note_suggestions` | `POST .../{noteId}/suggestions/extractions` | 提取建议 |
+| `confirm_native_note_suggestion` | `POST .../{noteId}/suggestions/{suggestionId}/confirm` | 采用建议 |
+| `dismiss_native_note_suggestion` | `POST .../{noteId}/suggestions/{suggestionId}/dismiss` | 忽略建议 |
+
+> 原生笔记没有 archive/Archived 状态：文件夹用于日常归档，删除只进回收站。请求体上限：`/mcp` 为 96 MiB（覆盖 64 MB ZIP 的 base64 JSON-RPC），反向代理需同步放宽。整包 ZIP 条目数与 `NativeNotes:MaxFiles` 的默认上限 20,000 对齐，并在逐项解压前拒绝超限包；解压后总字节仍不得超过 64 MiB。所有写操作返回 `operationId`（`nop_...`）；失败/未知结果不猜测成功，可用 `get_native_note_operation` 按 requestId 对账。
+>
+> **幂等账本边界 / Ledger boundary**：写入 requestId 的身份与输入指纹持久保存在 PostgreSQL，按 owner + requestId 唯一，并由所有 API 实例共享。旧版本创建的身份行继续可读：迁移不删除任何身份、首次写入时间或已有响应体；旧行按新的时间/容量规则参与保留与折叠。
+>
+> 完整响应体默认保留 1 年或每个 owner 50,000 条，以先到者为准。成功写入的完成事务会在同一 PostgreSQL 事务内折叠超过 365 天或超出最近 50,000 条的响应体；完成或折叠提交时还会在同一事务内写入该 owner 的持久“待发布一级用量”标记。另有后台保留清理服务每 5 分钟扫描一次，每批最多处理 250 个 owner；候选既包含仍有到期完整响应的 owner，也包含尚有待发布标记的 owner。因此，没有后续 MCP 读写的静置账号，以及折叠后已无到期响应的账号，都会继续被重试，直到一级用量发布成功。清理复用每 owner 的 advisory transaction lock 与条件更新，多实例并发安全；单个 owner 失败只记日志并在下一轮重试。这是响应整理，不是身份行删除。折叠只清空 `response_json`，保留去重指纹和首次写入时间；之后重放原 requestId 仍会被判重，但返回 409 且提示原响应已超过保留期/不再保留，绝不会作为新操作执行。Get 返回 `state=succeeded` 和原始 receipt 状态，并说明响应不再可重放。pending/unknown/failed 身份不因时间或数量折叠，继续 fail closed。
+>
+> 身份总量按 owner 有 200,000 条绝对安全上限（含折叠身份）。达到上限后，新 requestId 会在业务 mutation 开始前以明确错误码 40901 和容量原因拒绝；响应不静默丢弃或降级。已有 requestId 的 replay/Get 不受影响。用量告警分两级：一级在保留完整响应体达到 40,000 条时写 warning 日志并更新 `pim_native_note_mcp_retained_responses` 与 `pim_native_note_mcp_capacity_warnings_total{level="retained_responses"}`；二级在全部身份（含折叠）达到 160,000 条时写 warning 日志、更新 `pim_native_note_mcp_identities` 与 `pim_native_note_mcp_capacity_warnings_total{level="identities"}`，并在受保护的 `GET /api/v1/admin/native-note-mcp-capacity`（admin 角色）返回人工介入提示。两级均不改变写入行为。一级 gauge 在每次成功写入提交后及每次到期/容量折叠提交后，按已提交的完整响应体数重读刷新；重读、gauge 设置与删除待发布标记在同一 per-owner PostgreSQL advisory transaction lock 内完成，因此多实例下较早提交但较晚执行的发布也会读到折叠后的最新计数，不会把 gauge 覆盖回旧值。发布超时或异常时标记保留，后台清理下一轮重试该 owner，即使在重试前账号一直静置且已没有到期响应；失败不会回滚或重复执行已提交的折叠与业务写入，成功重试也不会再次触发两档告警事件。只折叠时一级 gauge 随实际保留数下降，二级身份 gauge 与两档告警事件计数保持。这些 gauge/counter 由受保护的 `/metrics` 暴露（admin JWT 或 `PIM_OPS_KEY`）。
+>
+> 本切片未包含：笔记正文 create/update、文件夹/标签管理、彻底删除/清空回收站、ASR 片段级重试、按板块采用。
+
+## 5.8 写入工具 60 / Write Tools 60
 
 > 全部写入工具走 HTTP MCP（Phase 3）。每次调用需对应 `write` 权限；关闭时返回 `{"error":"permission denied: <tool>","code":403}`。请求体字段为 JSON；`import_ics`/`upload_*` 为 multipart。
 
@@ -3086,13 +3144,17 @@ async def get_version(-) -> Any: ...
 
 | 工具 | 方法 + 路径 | 主要参数 |
 |---|---|---|
-| `create_event` | `POST /api/v1/calendar/events` | calendarId,title,dtStart,dtEnd + 可选 description/location/rRule/attendees... |
-| `update_event` | `PUT /api/v1/calendar/events/{id}` | 同 create + query scope/recurrenceId/originalEventId |
-| `delete_event` | `DELETE /api/v1/calendar/events/{id}` | query scope/recurrenceId/originalEventId |
+| `create_event` | `POST /api/v1/calendar/events` | calendarId,title,dtStart,dtEnd + 可选 description/location/rRule/attendees...；query `clientOperationId`（UUID，幂等重试用） |
+| `update_event` | `PUT /api/v1/calendar/events/{id}` | 同 create + query scope/recurrenceId/originalEventId/clientOperationId/expectedEtag |
+| `delete_event` | `DELETE /api/v1/calendar/events/{id}` | query scope/recurrenceId/originalEventId/clientOperationId/expectedEtag |
 | `restore_event` | `POST /api/v1/calendar/events/{id}/restore` | restoreAsCopy? |
 | `batch_delete_events` | `POST /api/v1/calendar/events/batch-delete` | ids[] |
 
 写入 `create_event`/`update_event` 时，`dtStart`/`dtEnd` 必填且必须携带显式 UTC 偏移或 `Z`，例如 `2026-09-01T09:00:00Z` 或 `2026-09-01T17:00:00+08:00`。日期形式、无偏移值和机器本地时间都会被拒绝，工具不会替调用方猜测时区。`timeZoneId` 只接受有效 IANA ID（`UTC`、`GMT`、`Etc/UTC` 或带 `/` 的 IANA ID）；Windows ID 会被拒绝。`create_event` 省略或传 `null` 都表示来源未知；`update_event` 省略表示保留既有来源时区，显式 `null` 才清空为 `unknown`（两者都不表示 UTC）。全天事件的 `allDayStartDate`/`allDayEndDateExclusive` 是唯一日期来源，定时事件必须省略两者。
+
+> Outlook 绑定日历：上述 create/update/delete 会自动走受控写回（服务端判断，不新增工具）。写回结果带 `outlookEtag`、`clientOperationId`、`requiresConfirmation`、`undoAvailable` 与 `userMessage`；同一 `clientOperationId` 重放幂等，内容不一致返回 409；ETag 冲突返回 409 + `latestEvent`/`latestEtag`/`noChangesApplied`，不会静默覆盖。DELETE 成功也返回 `OutlookWriteResult`（含 `undoAvailable`、`clientOperationId`、`userMessage`、`noChangesApplied` 和按 scope 生成的提示），不再只返回字符串。MCP `tools/call` 会同时把这些可操作字段平铺到结果顶层，`details.data` 仍保留完整原始回执。重复事件 `scope=this` 会先解析并写入具体的 Graph occurrence/exception，找不到时拒绝请求，绝不回退到系列主事件；`originalEventId` 只允许用于展开 occurrence，服务端会校验它与 URL eventId、系列主事件和 recurrenceId 的对应关系，不一致返回 400，绝不写到另一条日程。单次删除不提供自动撤销；携带 RRule 的创建按 Graph 实际类型落为 seriesMaster，撤销时删除整个系列。撤销普通创建/更新/删除使用 `POST /api/v1/calendar/outlook/events/{clientOperationId}/undo`（API JWT）。`batch_delete_events` 仍只支持本地日程。
+
+> 失败按 Graph 状态分类，不再把所有错误都伪装成 provider unavailable：400/403/404 返回 400/403/404 的脱敏结构化回执（`GRAPH_BAD_REQUEST` / `GRAPH_FORBIDDEN` / `GRAPH_EVENT_NOT_FOUND`，`noChangesApplied=true`，不提供同 ID 重试指引）；409/412 返回 409 + 最新远端快照；429/5xx/网络/超时返回结构化 502（`noChangesApplied=false`，保留 `clientOperationId` 并提示同 ID 重试）。超时与调用方取消分开处理：超时返回 `PROVIDER_TIMEOUT`（`unknown`，可同 ID 重试或先核对），调用方取消只落账本后中止请求。若进程在 create/update 的 Graph 成功与本地提交之间中断，返回 `OPERATION_OUTCOME_UNKNOWN`（`unknown`，`noChangesApplied=false`，提示先到 Outlook 核对，不会盲目重放），不会落到丢失重试 ID 的通用 500。单次重复日程的 synthetic occurrence 预检若收到 malformed/partial 2xx（非法 JSON、缺字段、非法日期等），返回结构化 502 `GRAPH_INVALID_RESPONSE`（`noChangesApplied=true`），创建 failed batch 与 operation，且不写系列主事件。DELETE 不同：Graph DELETE 成功后，任何本地读库、occurrence 查找、构造、映射或保存失败都会收敛为 `LOCAL_STATE_PENDING`（`failed`，`noChangesApplied=false`）；同一 `clientOperationId` 重试只补做本地状态收敛，直接复用持久化的远端删除目标，不会再次调用 Graph DELETE。
 
 **Calendar 任务 14**
 
@@ -3184,8 +3246,8 @@ async def get_version(-) -> Any: ...
 
 ### 权限模型 / Permissions
 - 按**客户端连接**授权：一个客户端 = 一把 Token = 一套权限。
-- 默认模板：新建客户端「读取全开 / 写入全关」。
-- 粒度：读取 99 项 + 写入 49 项均可独立开关（WebUI 设置 → MCP 管理）。
+- 默认模板：新建客户端「普通读取开启 / 原生笔记读取关闭 / 写入全关」。缺失的权限 key 按工具自身默认值处理，不会把新工具自动放行给旧客户端。
+- 粒度：读取 107 项 + 写入 60 项均可独立开关（WebUI 设置 → MCP 管理）。
 - 保存即生效（每次调用实时经 `/verify` 校验，无需重启 MCP server）。
 - **写越权防护**：`/verify` 签发的短时 JWT（2 分钟）带 `mcp_tool` 声明，Pim.Api 中间件按工具端点限定用途：
   - 写工具 JWT 只能调用该工具对应的 REST 端点；
@@ -3230,7 +3292,7 @@ async def get_version(-) -> Any: ...
        proxy_set_header Host $host;
        proxy_read_timeout 300s;
        proxy_send_timeout 300s;
-       client_max_body_size 50m;   # 文件上传（QuickNotes/Files 工具）
+       client_max_body_size 100m;  # /mcp 请求体上限 96 MiB（64 MB ZIP 的 base64 JSON-RPC）
        # allow <可信 AI 客户端 IP 段>;  deny all;   # 建议限制访问来源
    }
    ```
@@ -3252,7 +3314,7 @@ async def get_version(-) -> Any: ...
      -H "Authorization: Bearer pim_mcp_<token>" \
      -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"verify","version":"1.0"}}}'
    ```
-   期望：`jsonrpc/result/serverInfo` 的 JSON-RPC 响应；`tools/list` 返回 148 个工具。
+   期望：`jsonrpc/result/serverInfo` 的 JSON-RPC 响应；`tools/list` 返回 167 个工具。
 
 ### 管理 API / Management API
 | 端点 | 方法 | 说明 |
@@ -3262,7 +3324,7 @@ async def get_version(-) -> Any: ...
 | `/api/v1/mcp/clients/{id}` | PUT | 改名/改权限 |
 | `/api/v1/mcp/clients/{id}/revoke` | POST | 吊销 Token |
 | `/api/v1/mcp/clients/{id}` | DELETE | 删除客户端 |
-| `/api/v1/mcp/catalog` | GET | 工具目录（读 99 + 写 49，供权限页渲染） |
+| `/api/v1/mcp/catalog` | GET | 工具目录（读 107 + 写 60，含各工具 defaultEnabled，供权限页渲染） |
 | `/api/v1/mcp/verify` | POST | 内部：Token 校验 + 权限鉴权 + 发短时 JWT（仅 MCP server 内网调用） |
 
 ## 7. 典型调用流 / Recipes
@@ -3496,7 +3558,7 @@ A: 事件可能被软删除进回收站，用 `get_recycle_bin(type='event')` �
 A: `>50KB` 自动加 `truncated`，用 `nextPage` 分页继续。或缩小时间范围、加 `calendarId` 过滤。
 
 **Q: 需要写入怎么办？ / Need writes?**
-A: 已支持：HTTP 模式（v3）提供 49 个写入工具（`create_*`/`update_*`/`delete_*` 等），需在 WebUI 设置 → MCP 管理 → 客户端权限中开启对应写权限；stdio 模式仍为只读（v2 兼容）。
+A: 已支持：HTTP 模式（v3）提供 60 个写入工具（`create_*`/`update_*`/`delete_*` 等），需在 WebUI 设置 → MCP 管理 → 客户端权限中开启对应写权限；stdio 模式仍为只读（v2 兼容）。
 
 **Q: 时区跨天不准？ / Timezone day cut?**
 A: 所有聚合按 `timezone` 切天，默认为 `Asia/Shanghai`。传入 `timezone=UTC` 可按 UTC 切天。
@@ -3514,6 +3576,8 @@ A: 所有聚合按 `timezone` 切天，默认为 `Asia/Shanghai`。传入 `timez
 | v5.1 | 2026-11-23 | MCP 参数统一为 camelCase；`task_id`/`file_id`/`from_time` 等旧名保留为 `deprecated` 兼容别名，双写法冲突值返回 400；`required` 仅声明 camelCase（WO-R01-CAMEL / #460） |
 | v5.2 | 2026-11-25 | R01 收口：移除 14 个 snake_case 兼容别名（`report_id`、`task_id`、`event_id`、`habit_id`、`calendar_id`、`note_id`、`attachment_id`、`file_id`、`from_time`）；旧名在鉴权与分发前直接返回 400 并给出 camelCase 替代名，契约不再声明旧属性 |
 | v5.3 | 2026-11-26 | J05：移除旧 AI 网关 `get_ai_status` 读工具（`GET /ai/status`），.NET 工具总数 149 → 148（读 100 → 99 / 写 49）；Python 参考服务同步移除该工具后为 147（读 98 / 写 49，仍少 `get_mobile_liveness_summary`），契约同步 .NET 148 |
+| v6.0 | 2026-11-27 | R05 原生笔记 MCP 切片：167 工具（读 107 / 写 60）；原生笔记读权限默认关闭且旧客户端缺失 key 不放行；GET 路由按工具逐条绑定；回收站替代 archive；处理停止/恢复后手动继续；失败/未知 operation 可按 requestId 对账；`/mcp` 请求体上限 96 MiB |
+| v6.1 | 2026-12-02 | R05-AC05 容量收口：完整响应体按 1 年或每 owner 50,000 条先到折叠；身份总量 200,000 条绝对上限；保留完整身份 40,000 条一级预警、全部身份 160,000 条二级预警；新增受保护的原生笔记 MCP 容量管理入口 |
 
 ---
 

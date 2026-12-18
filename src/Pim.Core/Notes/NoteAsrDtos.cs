@@ -13,9 +13,11 @@ public sealed record NoteAsrTaskDto(Guid TaskId, Guid Revision, Guid NoteId, Gui
     string InputSha256, string ManifestSha256, string Phase, string Language,
     AiAsrDestinationConsent? Destination, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt,
     int TotalSegments, int CompletedSegments, int FailedSegments, long TotalSamples, long CompletedSamples,
-    int SampleRate, bool StopRequested, bool BackgroundProcessingAvailable = false,
+    int SampleRate, bool StopRequested, bool IsCanonicalInitial,
+    bool BackgroundProcessingAvailable = false,
     string? Route = null, Guid? AttemptId = null, Guid RouteConfigRevision = default,
-    string RouteConsentVersion = "", string? ExecutionMode = null);
+    string RouteConsentVersion = "", string? ExecutionMode = null,
+    Guid? CanonicalInitialTaskId = null);
 
 public sealed record NoteAsrAttemptDto(Guid RequestId, Guid? LogId, string Status, string? ErrorMessage,
     Guid? EvidenceId = null, string? ReceiptKind = null, string? ProviderHandle = null);
@@ -29,8 +31,10 @@ public sealed record NoteAsrSegmentDto(int Index, Guid RecordingId, int Recordin
 public sealed record NoteAsrSegmentsDto(int Total, int Offset, IReadOnlyList<NoteAsrSegmentDto> Items);
 
 public sealed record NoteAsrSourceDto(Guid NoteId, Guid VersionId, string Title, DateTimeOffset CreatedAt,
-    bool IsCurrent, bool HasConflict, int Recordings, long TotalSamples, int SampleRate);
+    bool IsCurrent, bool HasConflict, int Recordings, long TotalSamples, int SampleRate, string Phase);
 public sealed record NoteAsrSourcesDto(int Total, int Offset, IReadOnlyList<NoteAsrSourceDto> Items);
+public sealed record NoteAsrSourcesSnapshotDto(int Total, int Offset, IReadOnlyList<NoteAsrSourceDto> Items,
+    string SnapshotId);
 
 public sealed record NoteAsrDestinationDto(Guid ModelId, Guid ModelRevision, string DisplayName, string Model,
     string Endpoint, string PresetId, string PresetVersion, IReadOnlyList<string> Languages,

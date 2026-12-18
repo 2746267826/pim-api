@@ -18,6 +18,11 @@ public sealed class FileItemEntity
     public string? Permissions { get; set; }
     public bool IsDeleted { get; set; }
     public DateTimeOffset? DeletedAt { get; set; }
+    /// <summary>
+    /// Identifies the delete operation that moved this item to the recycle bin.
+    /// A folder and descendants deleted by the same cascade share this value.
+    /// </summary>
+    public Guid? DeleteGroupId { get; set; }
     public DateTimeOffset? LastSeenAt { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset ModifiedAt { get; set; } = DateTimeOffset.UtcNow;

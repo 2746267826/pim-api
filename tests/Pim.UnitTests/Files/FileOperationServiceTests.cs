@@ -36,12 +36,20 @@ public class FileOperationServiceTests
         return new PimDbContext(options);
     }
 
-    private static FileProviderEntity SeedProvider(PimDbContext db, Guid userId)
+    private static FileProviderEntity SeedProvider(
+        PimDbContext db, Guid userId, string provider = "onedrive", string? accountName = null)
     {
-        var provider = new FileProviderEntity { UserId = userId, Provider = "onedrive", Status = "connected" };
-        db.Set<FileProviderEntity>().Add(provider);
+        var entity = new FileProviderEntity
+        {
+            UserId = userId,
+            Provider = provider,
+            AccountId = Guid.NewGuid().ToString("N"),
+            AccountName = accountName,
+            Status = "connected",
+        };
+        db.Set<FileProviderEntity>().Add(entity);
         db.SaveChanges();
-        return provider;
+        return entity;
     }
 
     private static FileItemEntity SeedItem(
@@ -154,6 +162,82 @@ public class FileOperationServiceTests
 
         Assert.Equal(5300, deletedError.ErrorCode);
         Assert.Equal(5300, foreignError.ErrorCode);
+    }
+
+    [Fact]
+    public async Task ListRecycleBinItemsAsync_CoversAllOwnerAccountsAndKeepsPimOnlyScope()
+    {
+        await using var db = CreateDb();
+        var oneDriveA = SeedProvider(db, UserId, "onedrive", "工作账号");
+        var oneDriveB = SeedProvider(db, UserId, "onedrive", "个人账号");
+        var google = SeedProvider(db, UserId, "google", "Google 账号");
+        var foreign = SeedProvider(db, OtherUserId, "google", "其他用户");
+        var first = SeedItem(db, oneDriveA, "/deleted.txt", "deleted.txt", deleted: true);
+        var second = SeedItem(db, oneDriveB, "/deleted.txt", "deleted.txt", deleted: true);
+        var cloud = SeedItem(db, google, "/cloud.txt", "cloud.txt", deleted: true);
+        var anotherUsersItem = SeedItem(db, foreign, "/private.txt", "private.txt", deleted: true);
+        await db.SaveChangesAsync();
+        var service = CreateService(db, UserId);
+
+        var items = await service.ListRecycleBinItemsAsync();
+
+        Assert.Equal(3, items.Count);
+        Assert.Contains(items, item => item.Id == first.Id && item.AccountName == "工作账号");
+        Assert.Contains(items, item => item.Id == second.Id && item.AccountName == "个人账号");
+        Assert.Contains(items, item => item.Id == cloud.Id
+            && item.Provider == "google" && item.RestoreScope == "pim-soft-delete-only");
+        Assert.DoesNotContain(items, item => item.Id == anotherUsersItem.Id);
+    }
+
+    [Fact]
+    public async Task GetRecycleBinRestoreStateAsync_ScopesItemsToOwnerAndReportsCurrentLifecycle()
+    {
+        await using var db = CreateDb();
+        var mine = SeedProvider(db, UserId, "local", "本机");
+        var foreign = SeedProvider(db, OtherUserId, "local", "其他用户");
+        var deleted = SeedItem(db, mine, "/deleted.txt", "deleted.txt", deleted: true);
+        var active = SeedItem(db, mine, "/active.txt", "active.txt");
+        var privateItem = SeedItem(db, foreign, "/private.txt", "private.txt", deleted: true);
+        await db.SaveChangesAsync();
+        var service = CreateService(db, UserId);
+
+        var deletedState = await service.GetRecycleBinRestoreStateAsync(deleted.Id);
+        var activeState = await service.GetRecycleBinRestoreStateAsync(active.Id);
+        var foreignError = await Assert.ThrowsAsync<DomainException>(
+            () => service.GetRecycleBinRestoreStateAsync(privateItem.Id));
+
+        Assert.Equal("local", deletedState.Provider);
+        Assert.True(deletedState.IsDeleted);
+        Assert.Equal("local", activeState.Provider);
+        Assert.False(activeState.IsDeleted);
+        Assert.Equal(5300, foreignError.ErrorCode);
+    }
+
+    [Fact]
+    public async Task ListRecycleBinItemsAsync_DoesNotHideChildrenBasedOnlyOnMatchingDeletedAt()
+    {
+        await using var db = CreateDb();
+        var provider = SeedProvider(db, UserId, "onedrive", "账号");
+        var sameDeletedAt = DateTimeOffset.Parse("2026-12-01T12:00:00Z");
+        var folder = SeedItem(db, provider, "/folder", "folder", "folder", deleted: true);
+        var cascadedChild = SeedItem(db, provider, "/folder/cascade.txt", "cascade.txt", deleted: true);
+        var independentChild = SeedItem(db, provider, "/folder/independent.txt", "independent.txt", deleted: true);
+        var legacyWithoutDeletedAt = SeedItem(db, provider, "/legacy.txt", "legacy.txt", deleted: true);
+        folder.DeletedAt = sameDeletedAt;
+        cascadedChild.DeletedAt = sameDeletedAt;
+        independentChild.DeletedAt = sameDeletedAt;
+        legacyWithoutDeletedAt.DeletedAt = null;
+        legacyWithoutDeletedAt.ModifiedAt = sameDeletedAt;
+        await db.SaveChangesAsync();
+        var service = CreateService(db, UserId);
+
+        var items = await service.ListRecycleBinItemsAsync();
+
+        Assert.Contains(items, item => item.Id == folder.Id);
+        Assert.Contains(items, item => item.Id == cascadedChild.Id);
+        Assert.Contains(items, item => item.Id == independentChild.Id);
+        Assert.Contains(items, item => item.Id == legacyWithoutDeletedAt.Id
+            && item.RecycledAt is null);
     }
 
     /// <summary>整理建议的归属校验：只能看到/操作自己的建议。</summary>

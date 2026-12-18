@@ -66,11 +66,13 @@ public class NoteResponsePrivacyTests
             [new NoteDerivedArtifactRefDto(ArtifactId, NoteDerivedArtifactKind.CompleteRecord, VersionId)],
             [issue],
             [
-                new NoteDerivedStepDto("image-batch:0001", NoteDerivedStepKind.ImageEvidence, "Failed",
+                new NoteDerivedStepDto("image-batch:0001", NoteDerivedStepDisplayKind.ImageEvidence, "Failed",
+                    [],
                     [new NoteDerivedAttemptDto(Guid.NewGuid(), Guid.NewGuid(), "Failed",
                         "provider_error", "https://internal.example/v1 返回 500")])
             ],
-            "plan-v1", DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, false);
+            "plan-v1", DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, false,
+            IsCanonicalInitial: true);
 
         var redacted = NoteResponsePrivacy.RedactTask(task, includeDiagnostics: false);
 
@@ -102,7 +104,7 @@ public class NoteResponsePrivacyTests
         var receipt = new NoteDerivedTaskReceiptDto(TaskId, Guid.NewGuid(), Guid.NewGuid(), null,
             "input-sha", "manifest-sha", "NeedsAttention", false,
             [
-                new NoteDerivedStepReceiptDto("image-batch:0001", NoteDerivedStepKind.ImageEvidence,
+                new NoteDerivedStepReceiptDto("image-batch:0001", NoteDerivedStepDisplayKind.ImageEvidence,
                     "Consumed", Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), binding, [issue])
             ],
             [

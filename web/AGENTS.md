@@ -5,8 +5,8 @@
 ## 路径
 
 - `web/client-web/`：前端源码；未特别说明时，命令均在此目录执行。
-- `contract/openapi.json`（仓库根）：唯一 OpenAPI 权威；`web/` 不保存副本。
-- `web/client-web/src/api/generated.ts`：生成物，禁止手工编辑。
+- `contract/modules/` 与 `contract/shared.json`（仓库根）：从 Test Swagger 导出的接口文档。
+- `web/client-web/src/api/generated/` 保存模块类型，由 `web/scripts/ci/update-contract.sh` 生成。
 
 ## 契约
 

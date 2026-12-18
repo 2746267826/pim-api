@@ -416,6 +416,7 @@ public sealed class FileTreeSyncEngine
             {
                 item.IsDeleted = true;
                 item.DeletedAt = now;
+                item.DeleteGroupId = Guid.NewGuid();
                 item.SyncedAt = now;
                 deleted++;
             }
@@ -535,6 +536,7 @@ public sealed class FileTreeSyncEngine
         item.Etag = change.ETag;
         item.IsDeleted = false;
         item.DeletedAt = null;
+        item.DeleteGroupId = null;
         item.LastSeenAt = now;
         item.ModifiedAt = change.ModifiedAt == DateTimeOffset.UnixEpoch ? item.CreatedAt : change.ModifiedAt;
         item.SyncedAt = now;
@@ -742,6 +744,7 @@ public sealed class FileTreeSyncEngine
         {
             item.IsDeleted = true;
             item.DeletedAt = syncStart;
+            item.DeleteGroupId = Guid.NewGuid();
             item.SyncedAt = syncStart;
         }
 

@@ -7,9 +7,21 @@ interface LsLike {
   getItem(key: string): string | null
   setItem(key: string, value: string): void
   removeItem(key: string): void
+  readonly length?: number
+  key?(index: number): string | null
 }
 
 const memory = new Map<string, string>()
+
+const memoryBackend: LsLike = {
+  getItem: (key) => memory.get(key) ?? null,
+  setItem: (key, value) => void memory.set(key, value),
+  removeItem: (key) => void memory.delete(key),
+  get length() {
+    return memory.size
+  },
+  key: (index) => [...memory.keys()][index] ?? null,
+}
 
 function ls(): LsLike {
   try {
@@ -20,11 +32,7 @@ function ls(): LsLike {
     s.removeItem(probe)
     return s
   } catch {
-    return {
-      getItem: (k) => memory.get(k) ?? null,
-      setItem: (k, v) => void memory.set(k, v),
-      removeItem: (k) => void memory.delete(k),
-    }
+    return memoryBackend
   }
 }
 
@@ -35,11 +43,13 @@ export const STORAGE_KEYS = {
   apiBase: 'pim.apiBase',
   apiBaseHistory: 'pim.apiBaseHistory',
   calendarLayerVisibility: 'pim.calendarLayers',
+  calendarTaskSort: 'pim.calendar.taskSort',
   asrJobReceipt: 'pim.asrJobReceipt',
   fileBrowserMemory: 'pim.fileBrowser',
   /** 文件页当前选中的网盘账号 id（多账号并存时记住选择） */
   fileAccountId: 'pim.fileAccountId',
   transferHistory: 'pim.transferHistory',
+  transferHistoryClearEpoch: 'pim.transferHistoryClearEpoch',
   labelingCustomCategories: 'pim.labelingCategories',
   quickNoteDialogPosition: 'pim.quickNoteDialog',
   exhibition: 'pim.exhibition',
@@ -47,6 +57,16 @@ export const STORAGE_KEYS = {
   calendarSkin: 'pim.calendarSkin',
   /** 手写画笔上次选择的颜色与粗细（本机偏好） */
   inkBrushPreference: 'pim.inkBrushPreference',
+  /** 原生笔记未提交草稿；动态键按 owner / server / note 隔离。 */
+  nativeNoteDraftPrefix: 'pim.nativeNoteDraft.v1',
+  /** 原生笔记已实际读取内容的离线检索缓存；动态键按 owner / server 隔离。 */
+  nativeNoteSearchCachePrefix: 'pim.nativeNoteSearchCache.v1',
+  /** 客户端失败诊断；只记录方法、路径、状态和关联编号，不记录正文或令牌。 */
+  diagnosticQueuePrefix: 'pim.diagnostics.queue.v1.',
+  diagnosticDevicePrefix: 'pim.diagnostics.device.v1.',
+  /** 本机渲染错误详情，按 API 服务与账号隔离。 */
+  localRenderDiagnosticsPrefix: 'pim.diagnostics.render.v1.',
+  clientDiagnosticLog: 'pim.clientDiagnostics.v1',
 } as const
 
 export function getString(key: string): string | null {
@@ -73,4 +93,17 @@ export function getJSON<T>(key: string, fallback: T): T {
 
 export function setJSON(key: string, value: unknown): void {
   ls().setItem(key, JSON.stringify(value))
+}
+
+/** 枚举以指定前缀开头的键；用于发现本机草稿，不读取或修改未列入前缀的数据。 */
+export function storageKeys(prefix = ''): string[] {
+  const backend = ls()
+  const keys: string[] = []
+  const length = backend.length ?? 0
+  if (typeof backend.key !== 'function') return keys
+  for (let index = 0; index < length; index += 1) {
+    const key = backend.key(index)
+    if (key != null && key.startsWith(prefix) && !keys.includes(key)) keys.push(key)
+  }
+  return keys
 }

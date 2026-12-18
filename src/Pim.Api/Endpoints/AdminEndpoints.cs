@@ -1,6 +1,8 @@
 using Microsoft.AspNetCore.Authorization;
 using Pim.Api.DTOs;
+using Pim.Api.Services;
 using Pim.Core.Common;
+using Pim.Core.Notes;
 using Pim.Infrastructure.Auth;
 
 namespace Pim.Api.Endpoints;
@@ -152,6 +154,16 @@ public static class AdminEndpoints
         .Produces(403)
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(404)
+        .Produces<ApiResponse<string>>(500);
+
+        group.MapGet("/native-note-mcp-capacity", async (
+            NoteMcpCapacityStatusService svc,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<NativeNoteMcpCapacityStatusDto>.Ok(
+                await svc.GetAsync(ct))))
+        .Produces<ApiResponse<NativeNoteMcpCapacityStatusDto>>(200)
+        .Produces(401)
+        .Produces(403)
         .Produces<ApiResponse<string>>(500);
     }
 }

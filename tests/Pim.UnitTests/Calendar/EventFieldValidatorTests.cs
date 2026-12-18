@@ -76,17 +76,15 @@ public sealed class EventFieldValidatorTests
     [Theory]
     [InlineData("Mars/Olympus")]
     [InlineData("not-a-timezone")]
-    public void UnknownTimeZoneId_IsRejectedInsteadOfBeingStoredAsSource(string value)
+    public void UnknownTimeZoneId_PreservesUnmappedSource(string value)
     {
         var request = new CreateEventRequest(
             Guid.NewGuid(), "Timed", null, null, Start, End, null,
             TimeZoneId: value);
 
-        var exception = Assert.Throws<DomainException>(() =>
-            EventFieldValidator.ValidateAndNormalize(request));
-
-        Assert.Equal(02009, exception.ErrorCode);
-        Assert.Contains("无法解析为有效时区", exception.Message);
+        var normalized = EventFieldValidator.ValidateAndNormalize(request);
+        Assert.Equal(value, normalized.TimeZoneId);
+        Assert.Equal("sourceOnly", EventTimeZoneResolver.Resolve(null, normalized.TimeZoneId).Resolution);
     }
 
     [Theory]
