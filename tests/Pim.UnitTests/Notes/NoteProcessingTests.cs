@@ -1866,6 +1866,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         var derivedTaskId = started.Derived.TaskId!.Value;
 
         using var scope = host.Factory.Services.CreateScope();
+        var materials = host.Factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         var processingStore = scope.ServiceProvider.GetRequiredService<NoteProcessingStore>();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
 
@@ -1889,7 +1890,14 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
             step => step.Current.Status == "Queued");
 
         var startWhileRecycled = await client.PostAsJsonAsync(Processing + "/start",
-            new StartNoteProcessingRequest(material.NoteId, material.VersionId, null!));
+            new StartNoteProcessingRequest(material.NoteId, material.VersionId,
+                new NoteProcessingConsent(
+                    NoteProcessingAuthorizationPurpose.NativeNoteProcessing,
+                    NoteProcessingAuthorizationPurpose.MaterialScope,
+                    NoteProcessingAuthorizationRules.CostNotice,
+                    PossibleChargeAcknowledged: true,
+                    Confirmed: true,
+                    AuthorizationRevision: Guid.NewGuid())));
         Assert.Equal(HttpStatusCode.Conflict, startWhileRecycled.StatusCode);
         Assert.Equal(40901, (await startWhileRecycled.Content.ReadFromJsonAsync<ApiResponse<string>>())!
             .Code);

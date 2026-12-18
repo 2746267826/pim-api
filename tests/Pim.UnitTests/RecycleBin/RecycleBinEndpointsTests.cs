@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Pim.Api.DTOs;
+using Pim.Api.Endpoints;
 using Pim.Core.Common;
 using Pim.Infrastructure.Data;
 using Pim.UnitTests.Api;

@@ -691,7 +691,14 @@ public sealed class NoteDerivedEndpointsTests : IDisposable
         Assert.Equal(40901, (await AuthRegistrationTestHost.ReadErrorAsync(derived)).Code);
 
         var processing = await client.PostAsJsonAsync("/api/v1/native-notes/processing/start",
-            new StartNoteProcessingRequest(material.NoteId, material.VersionId));
+            new StartNoteProcessingRequest(material.NoteId, material.VersionId,
+                new NoteProcessingConsent(
+                    NoteProcessingAuthorizationPurpose.NativeNoteProcessing,
+                    NoteProcessingAuthorizationPurpose.MaterialScope,
+                    NoteProcessingAuthorizationRules.CostNotice,
+                    PossibleChargeAcknowledged: true,
+                    Confirmed: true,
+                    AuthorizationRevision: Guid.NewGuid())));
         Assert.Equal(HttpStatusCode.Conflict, processing.StatusCode);
         Assert.Equal(40901, (await AuthRegistrationTestHost.ReadErrorAsync(processing)).Code);
     }

@@ -1856,8 +1856,8 @@ public sealed class NoteTaskSuggestionTests
             }));
             var calls = new AiTextCallService(db, secrets, new AiProfileChatClientFactory(wire),
                 currentUser, new AiTextCallGate());
-            Service = new NoteTaskSuggestionService(db, currentUser, source, materials, calendar,
-                TimeProvider.System, NullLogger<NoteTaskSuggestionService>.Instance, jobs);
+            Service = new NoteTaskSuggestionService(db, currentUser, source, calendar,
+                TimeProvider.System, NullLogger<NoteTaskSuggestionService>.Instance, jobs, materials);
             Job = new NoteTaskSuggestionExtractionJob(db, calendar,
                 new AiTextNoteTaskSuggestionModelClient(calls),
                 TimeProvider.System,
@@ -1982,11 +1982,11 @@ public sealed class NoteTaskSuggestionTests
                 db,
                 _currentUser,
                 Source,
-                materials,
                 CreateCalendarService(db),
                 TimeProvider.System,
                 NullLogger<NoteTaskSuggestionService>.Instance,
-                dispatchAvailable ? new RecordingJobs() : null);
+                dispatchAvailable ? new RecordingJobs() : null,
+                materials);
         }
 
         public async Task<NoteTaskSuggestionDto> CreateSuggestionAsync(

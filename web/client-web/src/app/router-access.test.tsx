@@ -111,8 +111,8 @@ describe('application route access', () => {
     expect(found[0]?.route.element).toBeTruthy()
     expect(found[0]?.ancestors.some((route) =>
       isValidElement(route.element) && route.element.type === RequireAdmin)).toBe(false)
-    const system = navGroupsForRole('user').find((group) => group.label === '系统')
-    expect(system?.items.find((item) => item.to === '/recycle-bin')?.label).toBe('回收站')
+    const collect = navGroupsForRole('user').find((group) => group.label === '收集')
+    expect(collect?.items.find((item) => item.to === '/recycle-bin')?.label).toBe('回收站')
   })
 })
 

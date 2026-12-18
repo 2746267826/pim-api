@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Pim.Api.DTOs;
@@ -273,7 +274,7 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         Assert.Equal("success", second.Items.Single(i => i.Id == note.NoteId).Status);
         Assert.Contains("无需重复", second.Items.Single(i => i.Id == note.NoteId).Message);
         Assert.Equal("failed", second.Items.Single(i => i.Id == missing).Status);
-        var summaries = await _materials.ListNativeNotesAsync(_user, 0, 50);
+        var summaries = await _materials.ListMcpNotesAsync(_user, "active", 0, 50);
         Assert.Single(summaries.Items.Where(i => i.NoteId == note.NoteId));
     }
 
@@ -746,7 +747,7 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         Assert.True(File.Exists(Path.Combine(_root, "asr-tasks", _user.ToString("D"), asrTaskId + ".json")));
         Assert.True(File.Exists(Path.Combine(_root, "derived", _user.ToString("D"), "tasks", derivedTaskId + ".json")));
         Assert.NotNull(await _materials.GetDeletedAsync(_user, note.NoteId));
-        Assert.DoesNotContain((await _materials.ListNativeNotesAsync(_user, 0, 50)).Items,
+        Assert.DoesNotContain((await _materials.ListMcpNotesAsync(_user, "active", 0, 50)).Items,
             item => item.NoteId == note.NoteId);
         await Assert.ThrowsAsync<DomainException>(() => _materials.GetCurrentAsync(_user, note.NoteId));
 
@@ -894,7 +895,7 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         var current = await _materials.GetCurrentAsync(_user, note.NoteId);
         Assert.Equal(note.VersionId, current.Upload.VersionId);
         Assert.NotNull(await _materials.GetAsync(_user, note.VersionId));
-        Assert.Contains((await _materials.ListNativeNotesAsync(_user, 0, 50)).Items,
+        Assert.Contains((await _materials.ListMcpNotesAsync(_user, "active", 0, 50)).Items,
             item => item.NoteId == note.NoteId);
         Assert.Empty(await _db.AuditLogs
             .Where(row => row.Action == "recycle_bin.note.purge"
