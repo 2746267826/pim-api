@@ -42,9 +42,10 @@ function formatParts(parts: Record<string, string>): string {
 }
 
 export function isValidTimeZoneId(timeZoneId: string): boolean {
-  if (!timeZoneId.trim()) return false
+  const zone = timeZoneId.trim()
+  if (!zone.includes('/') && zone !== 'UTC' && zone !== 'GMT') return false
   try {
-    formatter(timeZoneId.trim()).format(0)
+    formatter(zone).format(0)
     return true
   } catch {
     return false
@@ -113,8 +114,9 @@ export function resolveWallTime(value: string, timeZoneId: string): WallTimeReso
 export function findFoldChoice(value: string, timeZoneId: string, instant: string): string | null {
   const resolution = resolveWallTime(value, timeZoneId)
   if (resolution.status !== 'ambiguous') return null
-  const instantMs = Date.parse(instant)
-  return resolution.candidates.find((candidate) => Date.parse(candidate.instant) === instantMs)?.instant ?? null
+  // The datetime-local inputs have minute precision. Keep the original seconds in the baseline.
+  const minute = Math.floor(Date.parse(instant) / 60_000)
+  return resolution.candidates.find((candidate) => Math.floor(Date.parse(candidate.instant) / 60_000) === minute)?.instant ?? null
 }
 
 export function chooseWallTimeCandidate(

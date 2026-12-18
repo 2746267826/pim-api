@@ -3550,6 +3550,55 @@ public sealed class OutlookEventWriteServiceTests
         Assert.DoesNotContain("RAW-GRAPH-BODY-MARKER", result.UserMessage);
     }
 
+    [Theory]
+    [InlineData(false, "Eastern Standard Time", "2026-07-08T10:00:00.0000000")]
+    [InlineData(true, "UTC", "2026-07-08T14:00:00.0000000")]
+    public async Task Gateway_UpdateTimeZone_DistinguishesOmissionAndExplicitNull(
+        bool clear, string expectedZone, string expectedStart)
+    {
+        await using var db = CreateDb();
+        var (_, _, calendarId, eventId) = await SetupUpdateAsync(db, UserId);
+        var entity = await db.Set<EventEntity>().SingleAsync(e => e.Id == eventId);
+        entity.TimeZoneId = "America/New_York";
+        entity.SourceTimeZoneId = "Eastern Standard Time";
+        await db.SaveChangesAsync();
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, UpdatedEventJson());
+        var gateway = new OutlookCalendarWritebackGateway(db, CreateService(db, handler));
+        var json = JsonSerializer.SerializeToNode(new
+        {
+            calendarId,
+            title = "Updated Subject",
+            dtStart = "2026-07-08T14:00:00Z",
+            dtEnd = "2026-07-08T15:00:00Z",
+        })!.AsObject();
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var omitted = JsonSerializer.Deserialize<UpdateEventRequest>(json, options)!;
+        json["timeZoneId"] = null;
+        var explicitNull = JsonSerializer.Deserialize<UpdateEventRequest>(json, options)!;
+        var request = clear ? explicitNull : omitted;
+
+        var result = await gateway.UpdateAsync(
+            UserId, eventId, request, "instance", null, null, OpId, "W/\"original-etag\"", default);
+
+        Assert.Equal("updated", result?.Status);
+        var body = await Assert.Single(handler.Requests).Content!.ReadAsStringAsync();
+        using var payload = JsonDocument.Parse(body);
+        var start = payload.RootElement.GetProperty("start");
+        Assert.Equal(expectedZone, start.GetProperty("timeZone").GetString());
+        Assert.Equal(expectedStart, start.GetProperty("dateTime").GetString());
+
+        // A receipt must still distinguish clearing the zone from keeping it after the row is gone.
+        entity.DeletedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var conflict = await gateway.UpdateAsync(
+            UserId, eventId, clear ? omitted : explicitNull, "instance", null, null, OpId,
+            "W/\"original-etag\"", default);
+        Assert.Equal("IDEMPOTENCY_CONFLICT", conflict?.ErrorCode);
+        Assert.Single(handler.Requests);
+    }
+
     [Fact]
     public async Task Gateway_UpdateReplayWithoutEvent_ValidatesPayloadHash()
     {

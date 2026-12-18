@@ -4,6 +4,7 @@ import {
   calendarAxisRangeForToday,
   calendarAxisToInstant,
   chooseWallTimeCandidate,
+  findFoldChoice,
   formatInstantInZone,
   isValidTimeZoneId,
   resolveWallTime,
@@ -35,12 +36,16 @@ describe('calendar event timezone rules', () => {
     ])
     expect(chooseWallTimeCandidate(result, null)).toBeNull()
     expect(chooseWallTimeCandidate(result, result.candidates[1].instant)).toEqual(result.candidates[1])
+    expect(findFoldChoice('2026-11-01T01:30', 'America/New_York', '2026-11-01T06:30:15.123456Z'))
+      .toBe('2026-11-01T06:30:00.000Z')
   })
 
   it('accepts IANA ids and rejects Windows ids as event timezones', () => {
     expect(isValidTimeZoneId('Asia/Shanghai')).toBe(true)
     expect(isValidTimeZoneId('America/New_York')).toBe(true)
     expect(isValidTimeZoneId('UTC')).toBe(true)
+    expect(isValidTimeZoneId('GMT')).toBe(true)
+    expect(isValidTimeZoneId('CST')).toBe(false)
     expect(isValidTimeZoneId('Eastern Standard Time')).toBe(false)
     expect(isValidTimeZoneId('Mars/Olympus')).toBe(false)
   })

@@ -335,6 +335,58 @@ public sealed class McpBugJourneyTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task EventWindow_OverlappingHourlySeriesHasStableRestAndMcpPagesPastFiveHundred()
+    {
+        using var setup = await Setup.CreateAsync(writes: true);
+        var calendar = await Success(await setup.Rest.PostAsJsonAsync("/api/v1/calendar/calendars",
+            new { name = "R02 hourly", color = "#3B82F6" }));
+        var calendarId = calendar.GetProperty("id").GetGuid();
+        await setup.Call("create_event", new
+        {
+            calendarId,
+            title = "R02 hourly series",
+            dtStart = "2026-01-01T00:00:00Z",
+            dtEnd = "2026-01-01T00:30:00Z",
+            rRule = "FREQ=HOURLY",
+        });
+
+        const string start = "2026-01-01T00:15:00Z";
+        const string end = "2026-01-26T00:00:00Z";
+        var ids = new HashSet<Guid>();
+        var firstStart = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        for (var page = 1; page <= 6; page++)
+        {
+            var rest = await Success(await setup.Rest.GetAsync(
+                $"/api/v1/calendar/events?calendarId={calendarId}&start={start}&end={end}&page={page}&pageSize=100"));
+            var items = rest.GetProperty("items").EnumerateArray().ToArray();
+            Assert.Equal(600, rest.GetProperty("totalCount").GetInt32());
+            Assert.Equal(6, rest.GetProperty("totalPages").GetInt32());
+            Assert.Equal(100, items.Length);
+            foreach (var occurrence in items)
+            {
+                Assert.Equal(firstStart.AddHours(ids.Count), occurrence.GetProperty("dtStart").GetDateTimeOffset());
+                Assert.True(ids.Add(occurrence.GetProperty("id").GetGuid()));
+            }
+            if (page == 6)
+            {
+                var last = await setup.Call("get_events", new { calendarId, start, end, page, pageSize = 100 });
+                Assert.False(last.TryGetProperty("nextPage", out _));
+                Assert.Equal(600, last.GetProperty("data").GetProperty("totalCount").GetInt32());
+                Assert.Equal(items.Select(item => item.GetProperty("id").GetGuid()),
+                    last.GetProperty("data").GetProperty("items").EnumerateArray()
+                        .Select(item => item.GetProperty("id").GetGuid()));
+            }
+        }
+
+        var empty = await setup.Call("get_events", new { calendarId, start, end = start });
+        Assert.Equal(0, empty.GetProperty("data").GetProperty("totalCount").GetInt32());
+        var beyondLast = await Success(await setup.Rest.GetAsync(
+            $"/api/v1/calendar/events?calendarId={calendarId}&start={start}&end={end}&page={int.MaxValue}&pageSize=100"));
+        Assert.Equal(600, beyondLast.GetProperty("totalCount").GetInt32());
+        Assert.Empty(beyondLast.GetProperty("items").EnumerateArray());
+    }
+
+    [Fact]
     public async Task EventTimezone_ExplicitOffsetsIanaUnknownAndIsolationHoldAcrossRestAndMcp()
     {
         using var setup = await Setup.CreateAsync(writes: true);
@@ -471,6 +523,45 @@ public sealed class McpBugJourneyTests(ITestOutputHelper output)
             item.GetProperty("title").GetString() == $"{prefix}-mcp-valid"
             && item.GetProperty("timeZoneResolution").GetString() == "resolved"
             && item.GetProperty("localStart").GetString() == "2026-11-02T09:00:00");
+
+        var eventId = mcpEvent.GetProperty("id").GetGuid();
+        var kept = await setup.Call("update_event", new
+        {
+            eventId,
+            calendarId,
+            title = $"{prefix}-mcp-kept",
+            dtStart = "2026-11-02T01:00:00Z",
+            dtEnd = "2026-11-02T02:00:00Z",
+        });
+        Assert.Equal("Asia/Shanghai", kept.GetProperty("data").GetProperty("sourceTimeZoneId").GetString());
+
+        var cleared = await setup.Call("update_event", new
+        {
+            eventId,
+            calendarId,
+            title = $"{prefix}-mcp-cleared",
+            dtStart = "2026-11-02T09:00:00+08:00",
+            dtEnd = "2026-11-02T10:00:00+08:00",
+            timeZoneId = (string?)null,
+        });
+        Assert.Equal("unknown", cleared.GetProperty("data").GetProperty("timeZoneResolution").GetString());
+        var readBack = await Success(await setup.Rest.GetAsync($"/api/v1/calendar/events/{eventId}"));
+        Assert.Equal("2026-11-02T01:00:00+00:00", readBack.GetProperty("dtStart").GetString());
+        Assert.Null(readBack.GetProperty("timeZoneId").GetString());
+        Assert.Null(readBack.GetProperty("sourceTimeZoneId").GetString());
+        Assert.Null(readBack.GetProperty("localStart").GetString());
+        Assert.Equal("2026-11-02T09:00:00", readBack.GetProperty("displayLocalStart").GetString());
+
+        var allDayPage = await setup.Call("get_events", new
+        {
+            start = "2026-11-06T00:00:00+08:00",
+            end = "2026-11-07T00:00:00+08:00",
+        });
+        var listedDay = Assert.Single(allDayPage.GetProperty("data").GetProperty("items").EnumerateArray());
+        Assert.Equal(allDay.GetProperty("id").GetGuid(), listedDay.GetProperty("id").GetGuid());
+        Assert.Equal("2026-11-06", listedDay.GetProperty("allDayStartDate").GetString());
+        Assert.Equal("2026-11-07", listedDay.GetProperty("allDayEndDateExclusive").GetString());
+        Assert.Null(listedDay.GetProperty("displayLocalStart").GetString());
 
         using (var scope = setup.Factory.Services.CreateScope())
         {

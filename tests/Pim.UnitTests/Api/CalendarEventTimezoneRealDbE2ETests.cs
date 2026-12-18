@@ -155,6 +155,17 @@ public sealed class CalendarEventTimezoneRealDbE2ETests
         Assert.Equal("2026-11-06", allDayItem.GetProperty("allDayStartDate").GetString());
         Assert.Equal("2026-11-07", allDayItem.GetProperty("allDayEndDateExclusive").GetString());
 
+        var export = await client.GetStringAsync(
+            "/api/v1/calendar/export-ics?start=2026-11-05T16:00:00Z&end=2026-11-06T16:00:00Z");
+        Assert.Contains("DTSTART;VALUE=DATE:20261106", export);
+        Assert.Contains("DTEND;VALUE=DATE:20261107", export);
+        var before = await client.GetStringAsync(
+            "/api/v1/calendar/export-ics?start=2026-11-04T16:00:00Z&end=2026-11-05T16:00:00Z");
+        var after = await client.GetStringAsync(
+            "/api/v1/calendar/export-ics?start=2026-11-06T16:00:00Z&end=2026-11-07T16:00:00Z");
+        Assert.DoesNotContain("BEGIN:VEVENT", before);
+        Assert.DoesNotContain("BEGIN:VEVENT", after);
+
         // end 是排他边界：05:30Z 开始的 fold 不能在“恰好到 05:30Z”的窗口中出现。
         var boundaryPage = await Success(
             await client.GetAsync(Query("2026-11-01T00:00:00Z", "2026-11-01T05:30:00Z", prefix)));

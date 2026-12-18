@@ -140,7 +140,7 @@ export function CalendarPage() {
     return () => window.clearInterval(timer)
   }, [])
 
-  const eventsQuery = useEvents(range.start, range.end, layerToggles.events)
+  const eventsQuery = useEvents(range.start, range.end, layerToggles.events && view !== 'list', calendarId)
   const eventDetailQuery = useEventDetail(eventId)
   const layersQuery = useLayers(
     range.start,
@@ -519,7 +519,6 @@ export function CalendarPage() {
     )
   }
 
-  const truncated = (eventsQuery.data?.totalCount ?? 0) > (eventsQuery.data?.items.length ?? 0)
   const missingAllDayDateCount = (eventsQuery.data?.items ?? []).filter(
     (event) => event.isAllDay && (!event.allDayStartDate || !event.allDayEndDateExclusive),
   ).length
@@ -595,13 +594,12 @@ export function CalendarPage() {
         </div>
       </div>
 
-      {/* 截断横幅仅网格视图需要（列表视图走无限分页装填，无 100 条上限问题） */}
-      {view !== 'list' && truncated && (
+      {view !== 'list' && layerToggles.events && eventsQuery.isError && (
         <div className="mb-2 rounded-ctl border border-warn-border bg-warn-soft px-3 py-1.5 text-xs text-warn">
-          当前窗口事件超过 100 条，仅显示前 100 条（可缩小时间范围查看更多）。
+          日程加载失败。<button type="button" className="underline" onClick={() => void eventsQuery.refetch()}>重试</button>
         </div>
       )}
-      {view !== 'list' && missingAllDayDateCount > 0 && (
+      {view !== 'list' && layerToggles.events && missingAllDayDateCount > 0 && (
         <div className="mb-2 rounded-ctl border border-warn-border bg-warn-soft px-3 py-1.5 text-xs text-warn">
           {missingAllDayDateCount} 个全天日程缺少独立日期，未从绝对时刻推断，因此未放入网格。
         </div>

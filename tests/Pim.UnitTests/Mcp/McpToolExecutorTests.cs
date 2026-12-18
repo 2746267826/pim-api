@@ -1158,6 +1158,26 @@ public sealed class McpToolExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task Truncation_FinalEventPage_DoesNotInventNextPage()
+    {
+        CreateExecutor();
+        var big = new string('a', 55 * 1024);
+        _routes["GET /api/v1/calendar/events"] = new(200,
+            $"{{\"code\":0,\"data\":{{\"items\":[{{\"id\":\"e1\",\"blob\":\"{big}\"}}],\"page\":2,\"pageSize\":100,\"totalCount\":101,\"totalPages\":2}}}}");
+
+        var result = await CallTool("get_events", new Dictionary<string, JsonElement>
+        {
+            ["start"] = Json("\"2026-09-01\""),
+            ["end"] = Json("\"2026-09-02\""),
+            ["page"] = Json("2"),
+        });
+
+        Assert.True(result!["truncated"]!.GetValue<bool>());
+        Assert.Null(result["nextPage"]);
+        Assert.Contains("final page", result["_note"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task Truncation_SmallResponse_Untouched()
     {
         CreateExecutor();

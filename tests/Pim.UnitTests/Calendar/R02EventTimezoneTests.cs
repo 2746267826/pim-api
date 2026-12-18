@@ -411,6 +411,40 @@ public class R02EventTimezoneTests
     }
 
     [Fact]
+    public async Task ClearingAllDayZone_UsesDisplayDayBoundsInBothDetailAndList()
+    {
+        await using var db = CreateDb();
+        var calendar = new CalendarEntity { UserId = UserId, Name = "Default", IsDefault = true };
+        db.Add(calendar);
+        await db.SaveChangesAsync();
+        var service = CreateService(db);
+        var start = new DateTimeOffset(2026, 3, 8, 5, 0, 0, TimeSpan.Zero);
+        var created = await service.CreateEventAsync(new CreateEventRequest(
+            calendar.Id, "DST day", null, null, start, start.AddHours(23), null,
+            IsAllDay: true, TimeZoneId: "Eastern Standard Time",
+            AllDayStartDate: new DateOnly(2026, 3, 8),
+            AllDayEndDateExclusive: new DateOnly(2026, 3, 9)), CancellationToken.None);
+        Assert.Equal(TimeSpan.FromHours(23), created.DtEnd - created.DtStart);
+
+        var updated = await service.UpdateEventAsync(created.Id,
+            new UpdateEventRequest(calendar.Id, created.Title, null, null, created.DtStart, created.DtEnd, null)
+            {
+                TimeZoneIdProvided = true,
+            }, CancellationToken.None);
+
+        var displayStart = new DateTimeOffset(2026, 3, 7, 16, 0, 0, TimeSpan.Zero);
+        Assert.Equal("unknown", updated.TimeZoneResolution);
+        Assert.Equal(displayStart, updated.DtStart);
+        Assert.Equal(displayStart.AddDays(1), updated.DtEnd);
+        var listed = Assert.Single((await service.GetEventsPagedAsync(
+            null, calendar.Id, displayStart, displayStart.AddHours(1))).Items);
+        Assert.Equal(updated.DtStart, listed.DtStart);
+        Assert.Equal(updated.DtEnd, listed.DtEnd);
+        Assert.Equal(created.AllDayStartDate, listed.AllDayStartDate);
+        Assert.Equal(created.AllDayEndDateExclusive, listed.AllDayEndDateExclusive);
+    }
+
+    [Fact]
     public async Task UpdatingTimeZone_OmittedPreservesAndExplicitNullClearsToUnknown()
     {
         await using var db = CreateDb();

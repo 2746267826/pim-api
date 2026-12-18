@@ -71,6 +71,9 @@ public sealed class EventFieldValidatorTests
         var normalized = EventFieldValidator.ValidateAndNormalize(request);
 
         Assert.Equal(source, normalized.TimeZoneId);
+        var resolved = EventTimeZoneResolver.Resolve(null, normalized.TimeZoneId);
+        Assert.Equal(source, resolved.SourceId);
+        Assert.Equal("America/New_York", resolved.Id);
     }
 
     [Theory]

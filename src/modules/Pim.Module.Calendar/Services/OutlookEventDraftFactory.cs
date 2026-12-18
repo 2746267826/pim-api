@@ -20,7 +20,7 @@ public static class OutlookEventDraftFactory
         RRule: entity.RRule,
         Uid: entity.Uid,
         IsAllDay: entity.IsAllDay,
-        TimeZoneId: entity.TimeZoneId ?? entity.SourceTimeZoneId,
+        TimeZoneId: entity.TimeZoneId ?? entity.SourceTimeZoneId ?? entity.OriginalStartTimeZone,
         DescriptionFormat: entity.DescriptionFormat,
         ShowAs: entity.ShowAs,
         Importance: entity.Importance,
@@ -56,10 +56,9 @@ public static class OutlookEventDraftFactory
             RRule: request.RRule,
             Uid: request.Uid ?? entity.Uid,
             IsAllDay: isAllDay,
-            TimeZoneId: request.TimeZoneId
-                ?? entity.TimeZoneId
-                ?? entity.SourceTimeZoneId
-                ?? entity.OriginalStartTimeZone,
+            TimeZoneId: request.TimeZoneIdProvided || request.TimeZoneId is not null
+                ? ExplicitNullStringConverter.ToValue(request.TimeZoneId)
+                : entity.TimeZoneId ?? entity.SourceTimeZoneId ?? entity.OriginalStartTimeZone,
             DescriptionFormat: request.DescriptionFormat,
             ShowAs: request.ShowAs,
             Importance: request.Importance,

@@ -188,7 +188,7 @@ public static class EventTimeZoneResolver
     }
 
     private static string? FirstNonBlank(params string?[] values)
-        => values.FirstOrDefault(static value => !string.IsNullOrWhiteSpace(value))?.Trim();
+        => values.FirstOrDefault(static value => !string.IsNullOrWhiteSpace(value));
 
     private static TimeZoneInfo ResolveDisplayTimeZone()
     {

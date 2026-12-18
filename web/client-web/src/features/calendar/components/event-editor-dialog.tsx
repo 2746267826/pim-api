@@ -33,7 +33,7 @@ const schema = z.object({
   timeZoneId: z.string().max(100, '时区不能超过 100 个字符'),
   location: z.string().max(500, '最多 500 字符'),
   description: z.string(),
-  rrule: z.enum(['', 'FREQ=DAILY', 'FREQ=WEEKLY', 'FREQ=MONTHLY']),
+  rrule: z.string(),
   // 提醒
   isReminderOn: z.boolean(),
   reminderMinutesBeforeStart: z.string(),
@@ -128,6 +128,10 @@ export function EventEditorDialog({ open, onOpenChange, calendars, initial, even
   const isEdit = event != null
   const isOutlook = event != null && isOutlookEvent(event)
   const hasRecurrence = event != null && (isRepeatedEvent(event) || Boolean(event.seriesMasterId))
+  const originalRule = readEventRrule(event)
+  const recurrenceOptions: Array<{ value: string; label: string }> = [...RECURRENCE_OPTIONS]
+  if (originalRule && !recurrenceOptions.some((option) => option.value === originalRule))
+    recurrenceOptions.push({ value: originalRule, label: '原有重复规则' })
   const save = useSaveEvent()
   const remove = useDeleteEvent()
 
@@ -190,7 +194,7 @@ export function EventEditorDialog({ open, onOpenChange, calendars, initial, even
         timeZoneId: zoneInput,
         location: event.location ?? '',
         description: event.description ?? '',
-        rrule: (readEventRrule(event) as z.infer<typeof schema>['rrule']) ?? '',
+        rrule: originalRule ?? '',
         isReminderOn: event.isReminderOn ?? false,
         reminderMinutesBeforeStart: event.reminderMinutesBeforeStart != null ? String(event.reminderMinutesBeforeStart) : '',
         showAs: (event.showAs as z.infer<typeof schema>['showAs']) ?? '',
@@ -255,7 +259,7 @@ export function EventEditorDialog({ open, onOpenChange, calendars, initial, even
       lastValidTimeZone.current = CALENDAR_DISPLAY_TIME_ZONE
       setAttendees([])
     }
-  }, [open, event, initial, calendars, form])
+  }, [open, event, initial, calendars, form, originalRule])
 
   function resolveCurrentWallTime(value: string, side: 'start' | 'end'): string {
     const baseline = timeBaseline.current
@@ -276,15 +280,11 @@ export function EventEditorDialog({ open, onOpenChange, calendars, initial, even
   }
 
   function handleTimeZoneChange(rawValue: string) {
-    const nextZone = rawValue.trim()
+    const nextZone = rawValue.trim() || event?.displayTimeZoneId || CALENDAR_DISPLAY_TIME_ZONE
     const current = form.getValues()
-    if (!nextZone || !isValidTimeZoneId(nextZone)) {
+    if (!isValidTimeZoneId(nextZone)) {
       form.setValue('timeZoneId', rawValue, { shouldDirty: true })
-      if (nextZone) {
-        form.setError('timeZoneId', { type: 'validate', message: '请输入有效的 IANA 时区 ID。' })
-      } else {
-        form.clearErrors('timeZoneId')
-      }
+      form.setError('timeZoneId', { type: 'validate', message: '请输入有效的 IANA 时区 ID。' })
       return
     }
 
@@ -299,7 +299,7 @@ export function EventEditorDialog({ open, onOpenChange, calendars, initial, even
       form.setValue('dtStart', startValue, { shouldDirty: true })
       form.setValue('dtEnd', endValue, { shouldDirty: true })
       timeBaseline.current = {
-        zoneInput: rawValue,
+        zoneInput: rawValue.trim(),
         start: startValue,
         end: endValue,
         startInstant,
@@ -341,9 +341,15 @@ export function EventEditorDialog({ open, onOpenChange, calendars, initial, even
     let dtEnd: string
     let allDayStartDate: string | null = null
     let allDayEndDateExclusive: string | null = null
+    const zone = values.timeZoneId.trim()
+    // The wall-clock baseline moves on every zone switch. Only the persisted event
+    // tells us whether to send a new zone, omit the field or explicitly clear it.
+    const zoneUnchanged = event != null && zone === (event.timeZoneId ?? '')
+    if (zone && !zoneUnchanged && !isValidTimeZoneId(zone)) {
+      setError('请输入有效的 IANA 时区 ID。')
+      return
+    }
     if (values.isAllDay) {
-      const zoneUnchanged = isEdit
-        && values.timeZoneId.trim() === (timeBaseline.current?.zoneInput.trim() ?? '')
       const legacyAllDayMetadataOnly = isEdit
         && event?.isAllDay === true
         && !event.allDayStartDate
@@ -373,7 +379,6 @@ export function EventEditorDialog({ open, onOpenChange, calendars, initial, even
         dtEnd = event?.dtEnd ?? `${allDayEndDateExclusive}T00:00:00.000Z`
       }
     } else {
-      const zone = values.timeZoneId.trim()
       const baseline = timeBaseline.current
       const preserveUntouched = baseline
         && values.dtStart === baseline.start
@@ -399,14 +404,14 @@ export function EventEditorDialog({ open, onOpenChange, calendars, initial, even
           setError('时间格式或时区无效。')
           return
         }
-        const startCandidate = chooseWallTimeCandidate(startResult, startFold)
-        const endCandidate = chooseWallTimeCandidate(endResult, endFold)
-        if (!startCandidate || !endCandidate) {
+        const startInstant = previewInstant(values.dtStart, 'start', startResult, startFold)
+        const endInstant = previewInstant(values.dtEnd, 'end', endResult, endFold)
+        if (!startInstant || !endInstant) {
           setError('请选择回拨时段中实际发生的开始和结束时刻。')
           return
         }
-        dtStart = startCandidate.instant
-        dtEnd = endCandidate.instant
+        dtStart = startInstant
+        dtEnd = endInstant
       }
     }
     if (Date.parse(dtEnd) <= Date.parse(dtStart) && !values.isAllDay) {
@@ -439,9 +444,7 @@ export function EventEditorDialog({ open, onOpenChange, calendars, initial, even
       isAllDay: values.isAllDay,
       allDayStartDate,
       allDayEndDateExclusive,
-      ...(isEdit && timeBaseline.current?.zoneInput === values.timeZoneId.trim()
-        ? {}
-        : { timeZoneId: values.timeZoneId.trim() || null }),
+      ...(zoneUnchanged ? {} : { timeZoneId: zone || null }),
       rRule: values.rrule || null,
       // 后端只接受 'html'（'text' 报 2009 DescriptionFormat 值无效）；纯文本描述可省略该字段
       descriptionFormat: values.description ? 'html' : null,
@@ -499,7 +502,7 @@ export function EventEditorDialog({ open, onOpenChange, calendars, initial, even
               operation: 'update',
               calendarBindingId: event.outlookCalendarBindingId,
               eventId: event.id,
-              draft: { ...body, uid: event.uid },
+              draft: { timeZoneId: event.timeZoneId ?? event.sourceTimeZoneId, ...body, uid: event.uid },
               scope: hasRecurrence ? (scope === 'this' ? 'instance' : 'series') : 'instance',
               clientOperationId: crypto.randomUUID(),
               expectedEtag: event.outlookEtag ?? undefined,
@@ -649,8 +652,8 @@ export function EventEditorDialog({ open, onOpenChange, calendars, initial, even
               <Select
                 id="event-rrule"
                 value={values.rrule || ''}
-                onValueChange={(v) => form.setValue('rrule', v as z.infer<typeof schema>['rrule'])}
-                options={RECURRENCE_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+                onValueChange={(v) => form.setValue('rrule', v)}
+                options={recurrenceOptions}
               />
             </div>
           </div>
@@ -667,9 +670,9 @@ export function EventEditorDialog({ open, onOpenChange, calendars, initial, even
             {event?.sourceTimeZoneId && event.sourceTimeZoneId !== event.timeZoneId && (
               <p className="mt-1 text-[11px] text-text-4">来源时区：{event.sourceTimeZoneId}</p>
             )}
-            {event && event.timeZoneResolution !== 'resolved' && !isValidTimeZoneId(event.timeZoneId ?? '') && (
+            {!values.timeZoneId.trim() && (
               <p className="mt-1 text-[11px] text-warn">
-                来源时区未解析；下方时间仅按 {event.displayTimeZoneId ?? CALENDAR_DISPLAY_TIME_ZONE} 参考显示。改时间前请先选择有效时区。
+                时区未知，按 {event?.displayTimeZoneId ?? CALENDAR_DISPLAY_TIME_ZONE} 显示。改时间前请先选择有效时区。
               </p>
             )}
             {form.formState.errors.timeZoneId && (

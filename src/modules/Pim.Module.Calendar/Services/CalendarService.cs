@@ -294,6 +294,8 @@ public class CalendarService
 
         var totalCount = distinct.Count;
         var totalPages = (int)Math.Ceiling(totalCount / (double)pageSize);
+        if (page > totalPages)
+            return new PagedResult<EventResponse>([], page, pageSize, totalCount, totalPages);
 
         var items = distinct
             .OrderBy(x => x.OccurrenceStart)
@@ -685,24 +687,19 @@ public class CalendarService
 
         var timeZoneProvided = request.TimeZoneIdProvided;
         var requestedTimeZoneId = request.TimeZoneId;
-        var effectiveTimeZone = timeZoneProvided
-            ? requestedTimeZoneId
-            : entity.TimeZoneId
-              ?? entity.SourceTimeZoneId
-              ?? entity.OriginalStartTimeZone;
+        var normalizedTimeZone = timeZoneProvided
+            ? NormalizeEventTimeZone(requestedTimeZoneId, requestedTimeZoneId)
+            : NormalizeEventTimeZone(
+                entity.TimeZoneId,
+                entity.SourceTimeZoneId ?? entity.OriginalStartTimeZone);
         var (normalizedStart, normalizedEnd, allDayStart, allDayEnd) = NormalizeEventTimes(
             requestedIsAllDay,
             request.DtStart,
             request.DtEnd,
             request.AllDayStartDate,
             request.AllDayEndDateExclusive,
-            effectiveTimeZone,
+            normalizedTimeZone.Id ?? normalizedTimeZone.SourceId,
             entity);
-        var normalizedTimeZone = timeZoneProvided
-            ? NormalizeEventTimeZone(requestedTimeZoneId, requestedTimeZoneId)
-            : NormalizeEventTimeZone(
-                entity.TimeZoneId,
-                entity.SourceTimeZoneId ?? entity.OriginalStartTimeZone);
 
         var isHtml = string.Equals(request.DescriptionFormat, "html", StringComparison.OrdinalIgnoreCase);
         if (isHtml)
@@ -1023,9 +1020,13 @@ public class CalendarService
     public async Task<List<EventEntity>> GetEventEntitiesAsync(
         DateTimeOffset start, DateTimeOffset end, CancellationToken ct)
     {
+        if (start >= end)
+            return [];
+
         var minValidDate = DateTimeOffset.MinValue.AddYears(100);
         var (allDayStartDate, allDayEndDateExclusive) = EventQueryContract.GetAllDayDateCandidateWindow(start, end);
-        return await _db.Set<EventEntity>()
+        var candidates = await _db.Set<EventEntity>()
+            .AsNoTracking()
             .Where(e => e.Calendar.UserId == UserId
                         && (
                             (e.IsAllDay
@@ -1044,6 +1045,10 @@ public class CalendarService
                         ))
             .OrderBy(e => e.DtStart)
             .ToListAsync(ct);
+
+        // The SQL date window includes adjacent days for extreme source offsets.
+        // Export the original rows, using the same exact daily bounds as the calendar.
+        return candidates.Where(e => !e.IsAllDay || RecurrenceService.EventBoundsOverlap(e, start, end)).ToList();
     }
 
     public async Task DeleteEventAsync(Guid id, CancellationToken ct)
@@ -1892,10 +1897,10 @@ public class CalendarService
         if (preserveExistingBounds)
             return (existing!.DtStart, existing.DtEnd, startDate, endDate);
 
-        var resolvedZone = EventTimeZoneResolver.Resolve(
-            timeZoneId,
-            existing?.SourceTimeZoneId,
-            existing?.OriginalStartTimeZone).Zone ?? EventTimeZoneResolver.DisplayZone;
+        // The caller already applied omission semantics. A cleared or unmapped source
+        // must use the same display-day boundaries as the subsequent list query.
+        var resolvedZone = EventTimeZoneResolver.Resolve(timeZoneId, null).Zone
+            ?? EventTimeZoneResolver.DisplayZone;
         var normalizedStart = EventTimeZoneResolver.StartOfLocalDate(
             startDate, resolvedZone, resolvedZone.GetUtcOffset(startDate.ToDateTime(TimeOnly.MinValue)));
         var normalizedEnd = EventTimeZoneResolver.StartOfLocalDate(
