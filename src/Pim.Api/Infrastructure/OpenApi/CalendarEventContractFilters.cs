@@ -92,7 +92,7 @@ public sealed class CalendarEventSchemaFilter : ISchemaFilter
             Describe(schema, "displayLocalEnd", "按 displayTimeZoneId 展示的结束墙钟；全天事件为 null。 / End wall clock in displayTimeZoneId; null for all-day events.");
             Describe(schema, "allDayStartDate", "全天事件的独立开始日期；历史全天事件可能为 null（不从 dtStart 推断）。 / Independent all-day start date; legacy rows may be null.");
             Describe(schema, "allDayEndDateExclusive", "全天事件的独立排他结束日期；历史全天事件可能为 null（不从 dtEnd 推断）。 / Independent all-day end date (exclusive); legacy rows may be null.");
-            Describe(schema, "recurrenceId", "重复发生项对应原始发生时刻的 ISO-8601 值；仅例外行使用。 / ISO-8601 original occurrence instant for exception rows.");
+            Describe(schema, "recurrenceId", "重复发生项的原始发生时刻，采用 ISO-8601 表示。移动例外后仍标识原时刻。 / Original occurrence instant in ISO 8601, retained when an exception moves.");
         }
 
         if (context.Type == typeof(CreateEventRequest)
@@ -119,8 +119,8 @@ public sealed class CalendarEventSchemaFilter : ISchemaFilter
         if (context.Type == typeof(CreateEventRequest)
             || context.Type == typeof(UpdateEventRequest))
         {
-            Describe(schema, "recurrenceId", "重复发生项对应原始发生时刻的 ISO-8601 值；省略或 null 表示不是例外。 / ISO-8601 original occurrence instant for exception rows; omitted or null when not an exception.");
-            SetFormat(schema, "recurrenceId", "date-time");
+            // Released Android and Windows clients use a nullable string for this identity.
+            Describe(schema, "recurrenceId", "重复发生项的原始发生时刻，采用 ISO-8601 表示。编辑单次发生项时用于定位原时刻。 / Original occurrence instant in ISO 8601, used to identify the slot when editing one occurrence.");
         }
     }
 
@@ -128,11 +128,5 @@ public sealed class CalendarEventSchemaFilter : ISchemaFilter
     {
         if (schema.Properties.TryGetValue(property, out var target))
             target.Description = description;
-    }
-
-    private static void SetFormat(OpenApiSchema schema, string property, string format)
-    {
-        if (schema.Properties.TryGetValue(property, out var target))
-            target.Format = format;
     }
 }

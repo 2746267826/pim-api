@@ -1061,7 +1061,9 @@ public sealed class OpenApiContractShapeTests
             Assert.Contains("全天", allDayEnd.Description, StringComparison.Ordinal);
 
             var recurrenceId = Resolve(schema.Properties["recurrenceId"]);
-            Assert.Equal("date-time", recurrenceId.Format);
+            Assert.Equal("string", recurrenceId.Type);
+            Assert.True(recurrenceId.Nullable);
+            Assert.Null(recurrenceId.Format);
             Assert.Contains("原始发生", recurrenceId.Description, StringComparison.Ordinal);
         }
 
