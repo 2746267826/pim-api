@@ -186,6 +186,68 @@ public sealed class CalendarEventTimezoneRealDbE2ETests
     }
 
     [SkippableFact]
+    public async Task AllDaySeries_SearchAndIcsExportUseOverlappingOccurrencesAndMovedOverrides()
+    {
+        using var factory = CreateFactory(RealDbTestConnection.Require());
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            factory, $"r02tz_{Guid.NewGuid():N}"[..20]);
+        using var client = AuthRegistrationTestHost.Authed(factory, owner.AccessToken);
+        var calendarId = await CreateCalendarAsync(client, "R02 all-day series");
+        var master = await Success(await client.PostAsJsonAsync("/api/v1/calendar/events", new
+        {
+            calendarId,
+            title = "Original series",
+            dtStart = "2026-11-06T00:00:00+08:00",
+            dtEnd = "2026-11-07T00:00:00+08:00",
+            isAllDay = true,
+            allDayStartDate = "2026-11-06",
+            allDayEndDateExclusive = "2026-11-07",
+            timeZoneId = "Asia/Shanghai",
+            rRule = "FREQ=DAILY;COUNT=3",
+        }));
+        var masterId = master.GetProperty("id").GetGuid();
+        var moved = await Success(await client.PostAsJsonAsync("/api/v1/calendar/events", new
+        {
+            calendarId,
+            title = "Rescheduled day",
+            dtStart = "2026-11-20T00:00:00+08:00",
+            dtEnd = "2026-11-21T00:00:00+08:00",
+            isAllDay = true,
+            allDayStartDate = "2026-11-20",
+            allDayEndDateExclusive = "2026-11-21",
+            timeZoneId = "Asia/Shanghai",
+            isException = true,
+            seriesMasterId = masterId,
+            recurrenceId = "2026-11-08T00:00:00+08:00",
+        }));
+
+        var secondDay = await client.GetStringAsync(
+            "/api/v1/calendar/export-ics?start=2026-11-06T20:00:00Z&end=2026-11-07T04:00:00Z");
+        Assert.Contains("DTSTART;VALUE=DATE:20261106", secondDay);
+        Assert.Contains("RRULE:FREQ=DAILY", secondDay);
+        Assert.DoesNotContain("SUMMARY:Rescheduled day", secondDay);
+
+        var oldSlot = await client.GetStringAsync(
+            "/api/v1/calendar/export-ics?start=2026-11-07T16:00:00Z&end=2026-11-08T16:00:00Z");
+        Assert.DoesNotContain("BEGIN:VEVENT", oldSlot);
+        var oldSearch = await Success(await client.GetAsync(Query(
+            "2026-11-07T16:00:00Z", "2026-11-08T16:00:00Z", "Original series")));
+        Assert.Equal(0, oldSearch.GetProperty("totalCount").GetInt32());
+
+        var newSearch = await Success(await client.GetAsync(Query(
+            "2026-11-19T16:00:00Z", "2026-11-20T16:00:00Z", "Rescheduled day")));
+        var match = Assert.Single(newSearch.GetProperty("items").EnumerateArray());
+        Assert.Equal(moved.GetProperty("id").GetGuid(), match.GetProperty("id").GetGuid());
+        var newSlot = await client.GetStringAsync(
+            "/api/v1/calendar/export-ics?start=2026-11-19T16:00:00Z&end=2026-11-20T16:00:00Z");
+        Assert.Contains("SUMMARY:Original series", newSlot);
+        Assert.Contains("SUMMARY:Rescheduled day", newSlot);
+        Assert.Contains("RECURRENCE-ID;VALUE=DATE:20261108", newSlot);
+        Assert.Contains("DTSTART;VALUE=DATE:20261120", newSlot);
+        Assert.Contains("DTEND;VALUE=DATE:20261121", newSlot);
+    }
+
+    [SkippableFact]
     public async Task InvalidWritesAndWindows_Return400WithoutPersistence_AndLegacyRowsStayUnknown()
     {
         var connectionString = RealDbTestConnection.Require();

@@ -192,36 +192,29 @@ public class CalendarService
     }
 
     // --- Events ---
+    private IQueryable<EventEntity> QueryEventCandidates(DateTimeOffset? start, DateTimeOffset? end)
+    {
+        var minValidDate = DateTimeOffset.MinValue.AddYears(100);
+        var query = _db.Set<EventEntity>()
+            .AsNoTracking()
+            .Where(e => e.Calendar.UserId == UserId
+                        && (e.IsAllDay || (e.DtStart > minValidDate && e.DtEnd > minValidDate)));
+        if (start is not { } rangeStart || end is not { } rangeEnd)
+            return query;
+
+        // A series may start long before the window, and an override can move in or out.
+        // Only expansion can decide which occurrences survive both filters.
+        var (firstDate, endDate) = EventQueryContract.GetAllDayDateCandidateWindow(rangeStart, rangeEnd);
+        return query.Where(e => !string.IsNullOrEmpty(e.RRule) || e.IsException
+            || (e.IsAllDay && e.AllDayStartDate != null && e.AllDayEndDateExclusive != null
+                ? e.AllDayEndDateExclusive > firstDate && e.AllDayStartDate < endDate
+                : e.DtStart < rangeEnd && e.DtEnd > rangeStart));
+    }
+
     public virtual async Task<List<EventResponse>> GetEventsAsync(
         DateTimeOffset start, DateTimeOffset end, CancellationToken ct)
     {
-        var minValidDate = DateTimeOffset.MinValue.AddYears(100);
-        var (allDayStartDate, allDayEndDateExclusive) = EventQueryContract.GetAllDayDateCandidateWindow(start, end);
-        var entities = await _db.Set<EventEntity>()
-            .Where(e => e.Calendar.UserId == UserId
-                        && (
-                            (e.IsAllDay
-                             && (
-                                 (e.AllDayStartDate != null
-                                  && e.AllDayEndDateExclusive != null
-                                  && ((e.AllDayEndDateExclusive > allDayStartDate
-                                       && e.AllDayStartDate < allDayEndDateExclusive)
-                                      || !string.IsNullOrEmpty(e.RRule)
-                                      || e.IsException))
-                                 || ((e.AllDayStartDate == null || e.AllDayEndDateExclusive == null)
-                                     && ((e.DtStart < end && e.DtEnd > start)
-                                         || !string.IsNullOrEmpty(e.RRule)
-                                         || e.IsException))))
-                            || (!e.IsAllDay
-                                && e.DtStart > minValidDate
-                                && e.DtEnd > minValidDate
-                                && ((e.DtStart < end && e.DtEnd > start)
-                                    || !string.IsNullOrEmpty(e.RRule)
-                                    || e.IsException))
-                        ))
-            .AsNoTracking()
-            .ToListAsync(ct);
-
+        var entities = await QueryEventCandidates(start, end).ToListAsync(ct);
         var expanded = _recurrence.ExpandEventsV2(entities, start, end);
 
         return expanded
@@ -240,54 +233,25 @@ public class CalendarService
     {
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 1, 100);
-        var minValidDate = DateTimeOffset.MinValue.AddYears(100);
-        var hasWindow = start.HasValue && end.HasValue;
-        var query = _db.Set<EventEntity>()
-            .Where(e => e.Calendar.UserId == UserId);
-
-        if (hasWindow)
-        {
-            var s = start!.Value;
-            var e2 = end!.Value;
-            var (allDayStartDate, allDayEndDateExclusive) = EventQueryContract.GetAllDayDateCandidateWindow(s, e2);
-            query = query.Where(e =>
-                (e.IsAllDay
-                 && ((e.AllDayStartDate != null
-                      && e.AllDayEndDateExclusive != null
-                      && ((e.AllDayEndDateExclusive > allDayStartDate
-                           && e.AllDayStartDate < allDayEndDateExclusive)
-                          || !string.IsNullOrEmpty(e.RRule)
-                          || e.IsException))
-                     || ((e.AllDayStartDate == null || e.AllDayEndDateExclusive == null)
-                         && ((e.DtStart < e2 && e.DtEnd > s)
-                             || !string.IsNullOrEmpty(e.RRule)
-                             || e.IsException))))
-                || (!e.IsAllDay
-                    && e.DtStart > minValidDate
-                    && e.DtEnd > minValidDate
-                    && ((e.DtStart < e2 && e.DtEnd > s)
-                        || !string.IsNullOrEmpty(e.RRule)
-                        || e.IsException)));
-        }
-        else
-        {
-            query = query.Where(e => e.IsAllDay
-                                     || (e.DtStart > minValidDate
-                                         && e.DtEnd > minValidDate));
-        }
-
-        if (!string.IsNullOrEmpty(search))
-            query = query.Where(e => e.Title.Contains(search));
+        var query = QueryEventCandidates(start, end);
         if (calendarId.HasValue)
             query = query.Where(e => e.CalendarId == calendarId.Value);
+        if (!string.IsNullOrEmpty(search))
+        {
+            // A renamed override can match independently of the master, or hide a match.
+            var matchingMasters = query.Where(e => e.IsException && e.Title.Contains(search))
+                .Select(e => e.SeriesMasterId);
+            query = query.Where(e => e.IsException || e.Title.Contains(search) || matchingMasters.Contains(e.Id));
+        }
 
-        var entities = await query.AsNoTracking().ToListAsync(ct);
+        var entities = await query.ToListAsync(ct);
 
         var rangeStart = start ?? DateTimeOffset.MinValue;
         var rangeEnd = end ?? DateTimeOffset.MaxValue;
         var expanded = _recurrence.ExpandEventsV2(entities, rangeStart, rangeEnd);
 
         var distinct = expanded
+            .Where(x => string.IsNullOrEmpty(search) || x.Entity.Title.Contains(search, StringComparison.Ordinal))
             .GroupBy(x => x.OccurrenceId)
             .Select(g => g.First())
             .ToList();
@@ -1023,32 +987,24 @@ public class CalendarService
         if (start >= end)
             return [];
 
-        var minValidDate = DateTimeOffset.MinValue.AddYears(100);
-        var (allDayStartDate, allDayEndDateExclusive) = EventQueryContract.GetAllDayDateCandidateWindow(start, end);
-        var candidates = await _db.Set<EventEntity>()
-            .AsNoTracking()
-            .Where(e => e.Calendar.UserId == UserId
-                        && (
-                            (e.IsAllDay
-                             && ((e.AllDayStartDate != null
-                                  && e.AllDayEndDateExclusive != null
-                                  && e.AllDayEndDateExclusive > allDayStartDate
-                                  && e.AllDayStartDate < allDayEndDateExclusive)
-                                 || ((e.AllDayStartDate == null || e.AllDayEndDateExclusive == null)
-                                     && e.DtStart < end
-                                     && e.DtEnd > start)))
-                            || (!e.IsAllDay
-                                && e.DtStart > minValidDate
-                                && e.DtEnd > minValidDate
-                                && e.DtStart < end
-                                && e.DtEnd > start)
-                        ))
+        var candidates = await QueryEventCandidates(start, end)
             .OrderBy(e => e.DtStart)
             .ToListAsync(ct);
 
-        // The SQL date window includes adjacent days for extreme source offsets.
-        // Export the original rows, using the same exact daily bounds as the calendar.
-        return candidates.Where(e => !e.IsAllDay || RecurrenceService.EventBoundsOverlap(e, start, end)).ToList();
+        // Open-ended archive exports operate on stored rows without expanding infinite series.
+        if (start == DateTimeOffset.MinValue || end == DateTimeOffset.MaxValue)
+            return candidates.Where(e => RecurrenceService.EventBoundsOverlap(e, start, end)).ToList();
+
+        // A bounded export selects series by overlapping occurrences, then writes the
+        // original DTSTART/RRULE once, even when only a moved override is in the window.
+        var selected = new HashSet<Guid>();
+        foreach (var occurrence in _recurrence.ExpandEventsV2(candidates, start, end))
+        {
+            selected.Add(occurrence.Entity.Id);
+            if (occurrence.SeriesMasterId is { } masterId)
+                selected.Add(masterId);
+        }
+        return candidates.Where(e => selected.Contains(e.Id)).ToList();
     }
 
     public async Task DeleteEventAsync(Guid id, CancellationToken ct)
