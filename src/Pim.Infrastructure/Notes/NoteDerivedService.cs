@@ -59,6 +59,14 @@ public sealed class NoteDerivedService(
             var existing = await store.ReadTaskAsync(owner, request.TaskId, ct);
             if (existing.Fingerprint != fingerprint)
                 throw Conflict("任务标识已经绑定另一份派生输入，原任务保留");
+            var canonical = await store.TryReadInitialForVersionAsync(owner,
+                existing.Request.VersionId, ct);
+            if (canonical is not null && canonical.Request.TaskId != existing.Request.TaskId)
+            {
+                if (!NoteDerivedStore.SameInitialRequest(canonical.Request, request))
+                    throw Conflict("同一材料版本已有另一条整理任务链；原任务保留");
+                return await DescribeAsync(canonical, ct);
+            }
             return await DescribeAsync(existing, ct);
         }
         catch (DomainException error) when (error.ErrorCode == 40401)
@@ -78,7 +86,7 @@ public sealed class NoteDerivedService(
     }
 
     internal async Task<NoteDerivedGenerationConsent> ResolveDefaultConsentForProcessingAsync(
-        Guid owner, NoteMaterialVersionDto version, CancellationToken ct)
+        Guid owner, NoteMaterialVersionDto version, bool confirmed, CancellationToken ct)
     {
         var runtime = await db.AiModelRuntime.AsNoTracking().SingleOrDefaultAsync(ct);
         if (runtime is null || !runtime.Enabled)
@@ -96,8 +104,8 @@ public sealed class NoteDerivedService(
                 ? "笔记整理默认模型未声明视觉能力，无法处理含图片材料；请管理员调整用途默认模型"
                 : "笔记整理默认模型未声明文本能力，请管理员调整用途默认模型");
         var consent = new NoteDerivedGenerationConsent(profile.Id, profile.Revision,
-            profile.BaseUrl, true);
-        await ValidateDestinationAsync(consent, hasImages, ct);
+            profile.BaseUrl, confirmed);
+        await ValidateDestinationAsync(consent, hasImages, ct, requireConfirmed: false);
         return consent;
     }
 
@@ -173,7 +181,9 @@ public sealed class NoteDerivedService(
     internal async Task<NoteDerivedTaskDto> ResumeForOwnerAsync(Guid owner, Guid taskId,
         CancellationToken ct)
     {
-        var state = await store.UpdateTaskAsync(owner, taskId, current =>
+        var before = await store.ReadTaskAsync(owner, taskId, ct);
+        var state = await store.UpdateCanonicalInitialTaskAsync(owner, taskId,
+            before.Request.VersionId, current =>
         {
             current.StopRequested = false;
             foreach (var step in current.Steps.Where(step =>
@@ -202,6 +212,9 @@ public sealed class NoteDerivedService(
             throw Invalid("请选择待恢复步骤，核对原目标，并确认重试可能重复计费");
 
         var lifecycle = await store.ReadTaskAsync(owner, taskId, ct);
+        if (!await store.IsCanonicalInitialAsync(owner, taskId,
+                lifecycle.Request.VersionId, ct))
+            throw Conflict("该材料版本已有当前整理链；历史重复任务不能重试或外发");
         await RequireActiveNoteAsync(owner, lifecycle.NoteId, "恢复派生处理", ct);
         using var lease = store.TryRunLease(owner, taskId);
         if (lease is null)
@@ -221,7 +234,8 @@ public sealed class NoteDerivedService(
             throw Conflict("重试目标与固定任务不一致，请新建任务");
         await ValidateDestinationAsync(request.Consent, before.Plan.Input.Images.Count > 0, ct);
 
-        var updated = await store.UpdateTaskAsync(owner, taskId, state =>
+        var updated = await store.UpdateCanonicalInitialTaskAsync(owner, taskId,
+            before.Request.VersionId, state =>
         {
             if (state.Retries.TryGetValue(request.RetryId, out var already))
             {
@@ -600,9 +614,9 @@ public sealed class NoteDerivedService(
     }
 
     private async Task ValidateDestinationAsync(NoteDerivedGenerationConsent? consent, bool hasImages,
-        CancellationToken ct)
+        CancellationToken ct, bool requireConfirmed = true)
     {
-        if (consent?.Confirmed != true)
+        if (consent is null || (requireConfirmed && !consent.Confirmed))
             throw Invalid("请核对本次固定材料、派生目标与实际地址，并明确同意发送");
         var profile = await db.AiModelProfiles.AsNoTracking().SingleOrDefaultAsync(x => x.Id == consent.ModelId, ct);
         if (profile is null || !profile.Enabled ||
@@ -647,9 +661,13 @@ public sealed class NoteDerivedService(
 
     private async Task<NoteDerivedTaskDto> DescribeAsync(NoteDerivedTaskState state, CancellationToken ct)
     {
+        var canonical = await store.TryReadInitialForVersionAsync(state.Owner,
+            state.Request.VersionId, ct);
         var described = NoteDerivedStore.DescribeTask(state) with
         {
-            BackgroundProcessingAvailable = BackgroundProcessingAvailable
+            BackgroundProcessingAvailable = BackgroundProcessingAvailable,
+            IsCanonicalInitial = canonical?.Request.TaskId == state.Request.TaskId,
+            CanonicalInitialTaskId = canonical?.Request.TaskId
         };
         if (described.Coverage.Complete)
         {

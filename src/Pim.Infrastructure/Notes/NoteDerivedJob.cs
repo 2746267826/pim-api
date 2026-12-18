@@ -34,6 +34,9 @@ public sealed class NoteDerivedDispatchJob(
                 var state = await tasks.ReadTaskAsync(owner, taskId, ct);
                 if (await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) != "Active")
                     continue;
+                if (!await tasks.IsCanonicalInitialAsync(owner, taskId,
+                        state.Request.VersionId, ct))
+                    continue;
                 var needsStopCheckpoint = state.StopRequested &&
                     state.Steps.Any(step => step.Current.Status == "Queued");
                 if (!NoteDerivedStore.IsActive(state) && !needsStopCheckpoint) continue;
@@ -74,6 +77,10 @@ public sealed class NoteDerivedJob(
     {
         using var lease = tasks.TryRunLease(owner, taskId);
         if (lease is null) return;
+        var initial = await tasks.ReadTaskAsync(owner, taskId, ct);
+        if (!await tasks.IsCanonicalInitialAsync(owner, taskId,
+                initial.Request.VersionId, ct))
+            return;
 
         // Fairness bound mirrors ASR. Every exit is a durable checkpoint and never allocates a new attempt.
         var deferred = new HashSet<string>(StringComparer.Ordinal);
@@ -81,6 +88,9 @@ public sealed class NoteDerivedJob(
         {
             ct.ThrowIfCancellationRequested();
             var state = await tasks.ReadTaskAsync(owner, taskId, ct);
+            if (!await tasks.IsCanonicalInitialAsync(owner, taskId,
+                    state.Request.VersionId, ct))
+                return;
             if (await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) == "Recycled")
             {
                 await tasks.UpdateTaskAsync(owner, taskId,
@@ -948,6 +958,10 @@ public sealed class NoteDerivedJob(
             {
                 var current = await tasks.ReadTaskAsync(owner, state.Request.TaskId,
                     CancellationToken.None);
+                if (!await tasks.IsCanonicalInitialLockedAsync(owner,
+                        current.Request.TaskId, current.Request.VersionId,
+                        CancellationToken.None))
+                    throw new AiProviderSendRejectedException();
                 var currentStep = current.Steps.SingleOrDefault(x => x.Key == step.Key);
                 if (ct.IsCancellationRequested)
                     throw new AiProviderSendRejectedException();

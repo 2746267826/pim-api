@@ -241,6 +241,7 @@ builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NativeNoteMcpService>();
 builder.Services.AddScoped<Pim.Api.Endpoints.UnifiedRecycleBinService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingPreferencesService>();
+builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingTargetPolicyService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingDispatchJob>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteAsrJob>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteDerivedJob>();
