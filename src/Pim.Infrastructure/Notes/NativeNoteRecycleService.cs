@@ -79,6 +79,12 @@ public sealed class NativeNoteRecycleService(
             await db.SaveChangesAsync(ct);
         }
 
+        await StopQueuedWorkAsync(owner, noteId, ct);
+        return deleted;
+    }
+
+    private async Task StopQueuedWorkAsync(Guid owner, Guid noteId, CancellationToken ct)
+    {
         if (processingService is not null)
         {
             var versionIds = await materials.ListNoteVersionIdsAsync(owner, noteId, ct);
@@ -87,8 +93,6 @@ public sealed class NativeNoteRecycleService(
 
         foreach (var contributor in purgeContributors ?? [])
             await contributor.StopQueuedAsync(owner, noteId, ct);
-
-        return deleted;
     }
 
     public Task<NativeNoteRecycleResult> RestoreAsync(Guid owner, Guid noteId,
@@ -112,14 +116,8 @@ public sealed class NativeNoteRecycleService(
         var deleted = await materials.GetDeletedAsync(owner, noteId, expectedRevision, ct);
         if (deleted is null)
         {
-            try
-            {
-                _ = await materials.GetCurrentAsync(owner, noteId, ct);
-            }
-            catch (DomainException error) when (error.ErrorCode == 40401)
-            {
+            if (!await IsActiveNoteAsync(owner, noteId, ct))
                 throw new DomainException(40401, "笔记不存在或已永久删除");
-            }
 
             if (processingService is not null)
                 await processingService.MarkRestoredAsync(owner, noteId, ct);
@@ -133,19 +131,15 @@ public sealed class NativeNoteRecycleService(
         if (await materials.IsPurgeStartedAsync(owner, noteId, ct))
             throw new DomainException(40901, "笔记的永久删除已开始，不能恢复；请重试永久删除");
         await FenceRestoreAgainstActivePurgeAsync(owner, noteId, deleted.DeletedAt, ct);
+        // A crash can leave the ledger recycled before its queue stops are durable.
+        // Finish those stops while the note still rejects new work, then publish Active.
+        await StopQueuedWorkAsync(owner, noteId, ct);
         var restored = await materials.RestoreSoftDeletedAsync(
             owner, noteId, deleted.DeletedAt, expectedRevision, ct);
         if (!restored)
         {
-            try
-            {
-                _ = await materials.GetCurrentAsync(owner, noteId, ct);
-            }
-            catch (DomainException error) when (error.ErrorCode == 40401)
-            {
+            if (!await IsActiveNoteAsync(owner, noteId, ct))
                 throw new DomainException(40401, "笔记不存在或已永久删除");
-            }
-
         }
         else
         {
@@ -783,8 +777,9 @@ public sealed class NativeNoteRecycleService(
     {
         try
         {
-            _ = await materials.GetCurrentAsync(owner, noteId, ct);
-            return true;
+            // An in-progress first upload has a lifecycle but no published head.
+            var snapshot = await materials.GetMcpSnapshotAsync(owner, noteId, 1, ct);
+            return snapshot.Status == "Active";
         }
         catch (DomainException error) when (error.ErrorCode == 40401)
         {

@@ -160,9 +160,11 @@ public sealed class NoteProcessingStore(IOptions<NoteMaterialUploadOptions> opti
             state.UpdatedAt = existing.UpdatedAt;
             return state;
         }
-        // A stop can update an existing record, but cannot recreate a purged snapshot.
-        await using var lifecycle = existing is not null && state.RecycleStopped ? null :
-            await _materials.LockActiveNoteAsync(state.Owner, state.NoteId, ct);
+        // A first upload may need its first stop record after recycle. Purge fences
+        // both creation and updates under the same material ledger lock.
+        await using var lifecycle = state.RecycleStopped
+            ? await _materials.LockResultWriteAsync(state.Owner, state.NoteId, ct)
+            : await _materials.LockActiveNoteAsync(state.Owner, state.NoteId, ct);
         state.Revision = Guid.NewGuid();
         state.UpdatedAt = _clock.GetUtcNow();
         await WriteAsync(FilePath(state.Owner, state.ProcessingId), state, ct);
