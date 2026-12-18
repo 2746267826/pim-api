@@ -239,6 +239,7 @@ builder.Services.AddSingleton<Pim.Infrastructure.Ai.Asr.Mimo.IMimoBatchClientFac
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteDerivedService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NativeNoteMcpService>();
+builder.Services.AddScoped<Pim.Api.Endpoints.UnifiedRecycleBinService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingPreferencesService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingTargetPolicyService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingDispatchJob>();

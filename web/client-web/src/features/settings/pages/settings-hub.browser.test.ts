@@ -96,7 +96,7 @@ async function signOut(page: Page) {
 
 async function checkDestinations(page: Page, actor: Actor, screenshot = true) {
   const accountResources = new Set(['/api/v1/files/providers', '/api/v1/calendar/outlook/settings',
-    '/api/v1/mcp/clients', '/api/v1/calendar/recycle-bin'])
+    '/api/v1/mcp/clients', '/api/v1/recycle-bin'])
   const reads: Promise<{ path: string; server: string; status: number; sameSession: boolean }>[] = []
   const observe = (response: Response) => {
     const path = new URL(response.url()).pathname
@@ -122,7 +122,7 @@ async function checkDestinations(page: Page, actor: Actor, screenshot = true) {
     ['数据', '存储与缓存', '/settings/storage', '存储与缓存'],
     ['数据', '数据可信度', '/settings/data-reliability', '数据可信度'],
     ['数据', '日程数据管理', '/settings/calendar-data', '日程数据管理'],
-    ['数据', '日历与任务回收站', '/settings/recycle-bin', '回收站'],
+    ['数据', '统一回收站', '/settings/recycle-bin', '回收站'],
     ['数据', 'PC 明细查询', '/settings/pc-data', 'PC 明细查询'],
     ['板块入口', '状态', '/status', '状态'],
     ['板块入口', '设备管理', '/devices', '设备管理'],

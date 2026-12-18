@@ -121,7 +121,7 @@ describe('N03 设置首页导航', () => {
     expect(screen.getByRole('heading', { name: '云盘账户', level: 1 })).toBeTruthy()
   })
 
-  it.each(['user', 'admin'])('%s 从对应分组进入云盘账户、Outlook、文件存储和日历与任务回收站', (role) => {
+  it.each(['user', 'admin'])('%s 从对应分组进入云盘账户、Outlook、文件存储和统一回收站', (role) => {
     authState.user = { role }
     renderHub()
 
@@ -129,7 +129,7 @@ describe('N03 设置首页导航', () => {
       ['云盘账户', '连接', '/settings?view=cloud-accounts'],
       ['Outlook 日历同步', '连接', '/settings/microsoft?tab=outlook'],
       ['文件存储', '数据', '/files'],
-      ['日历与任务回收站', '数据', '/settings/recycle-bin'],
+      ['统一回收站', '数据', '/settings/recycle-bin'],
       ['笔记处理', '智能与自动化', '/settings/note-processing'],
     ]) {
       expect(sectionOf(label)).toBe(group)

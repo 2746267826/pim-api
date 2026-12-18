@@ -16,5 +16,6 @@ public partial class ModuleRegistry
         endpoints.MapNoteDerivedEndpoints();
         endpoints.MapNoteProcessingEndpoints();
         endpoints.MapNoteMcpEndpoints();
+        endpoints.MapRecycleBinEndpoints();
     }
 }

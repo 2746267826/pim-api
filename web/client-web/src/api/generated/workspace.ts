@@ -2,6 +2,117 @@
 import type { components as SharedComponents } from './shared'
 
 export interface paths {
+    "/api/v1/recycle-bin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: {
+                    domain?: string;
+                    search?: string;
+                    page?: number;
+                    pageSize?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["UnifiedRecycleBinPageDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/recycle-bin/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["UnifiedRecycleBinRestoreRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["UnifiedRecycleBinRestoreResponseApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/search": {
         parameters: {
             query?: never;
@@ -372,6 +483,75 @@ export interface components {
             kind: string;
             links: components["schemas"]["TodayLinkDto"][];
             status: string;
+        };
+        UnifiedRecycleBinItemDto: {
+            /** Format: int32 */
+            affectedCount: number;
+            domain: string;
+            /** Format: uuid */
+            id: string;
+            location?: string | null;
+            /** Format: date-time */
+            recycledAt?: string | null;
+            restoreScope?: string | null;
+            /** Format: uuid */
+            revision?: string | null;
+            source: string;
+            sourceAccount?: string | null;
+            title: string;
+            type: string;
+        };
+        UnifiedRecycleBinPageDto: {
+            items: components["schemas"]["UnifiedRecycleBinItemDto"][];
+            /** Format: int32 */
+            page: number;
+            /** Format: int32 */
+            pageSize: number;
+            /** Format: int32 */
+            totalCount: number;
+        };
+        UnifiedRecycleBinPageDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["UnifiedRecycleBinPageDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        UnifiedRecycleBinRestoreItem: {
+            domain: string;
+            /** Format: uuid */
+            expectedRevision?: string | null;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            requestId?: string | null;
+            restoreAsCopy?: boolean;
+            type: string;
+        };
+        UnifiedRecycleBinRestoreRequest: {
+            items: components["schemas"]["UnifiedRecycleBinRestoreItem"][];
+        };
+        UnifiedRecycleBinRestoreResponse: {
+            results: components["schemas"]["UnifiedRecycleBinRestoreResultDto"][];
+        };
+        UnifiedRecycleBinRestoreResponseApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["UnifiedRecycleBinRestoreResponse"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        UnifiedRecycleBinRestoreResultDto: {
+            domain: string;
+            /** Format: uuid */
+            id: string;
+            message: string;
+            replayed?: boolean;
+            restoreScope?: string | null;
+            status: string;
+            type: string;
         };
     };
     responses: {

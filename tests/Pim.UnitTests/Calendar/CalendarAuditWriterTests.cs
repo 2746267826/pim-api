@@ -15,6 +15,7 @@ public class CalendarAuditWriterTests
         var writer = new CalendarAuditWriter(new AuditLogService(db));
         var userId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
         var resourceId = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        var correlationId = Guid.Parse("33333333-3333-3333-3333-333333333333");
 
         await writer.RecordSuccessAsync(
             userId,
@@ -26,7 +27,8 @@ public class CalendarAuditWriterTests
                 ["title"] = "Focus block",
                 ["operationId"] = "22222222-2222-2222-2222-222222222222",
                 ["affectedCount"] = "1"
-            });
+            },
+            correlationId: correlationId);
 
         var audit = await db.AuditLogs.SingleAsync();
         Assert.Equal(userId, audit.UserId);
@@ -34,6 +36,8 @@ public class CalendarAuditWriterTests
         Assert.Equal("calendar_event", audit.ResourceType);
         Assert.Equal(resourceId.ToString(), audit.ResourceId);
         Assert.Equal("calendar", audit.Source);
+        Assert.Equal(correlationId.ToString("D"), audit.CorrelationId);
+        Assert.Null(audit.IpAddress);
         Assert.Contains("Focus block", audit.MetadataJson);
         Assert.Contains("affectedCount", audit.MetadataJson);
     }

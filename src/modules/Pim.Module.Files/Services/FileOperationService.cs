@@ -16,8 +16,8 @@ namespace Pim.Module.Files.Services;
 /// （见 <see cref="FileWriteService"/>、<see cref="FileContentService"/>）。
 /// 本服务只保留与 provider 无关的元数据能力：列表 / 单条 / 整理建议。
 ///
-/// F5 口径：**列表按账号**。列表必须带账号作用域（显式 <c>providerId</c>，或该用户只有一个
-/// 已连接账号时沿用），不跨账号合并 —— 理由见 <see cref="FileProviderLookup.ResolveListScopeAsync"/>。
+/// F5 口径：目录列表按账号。回收站列表是跨 provider account 的明确例外，仍由本模块在查询中
+/// 按当前用户过滤并返回来源账号，避免聚合层直接访问文件实体。
 /// </summary>
 public sealed class FileOperationService(
     PimDbContext db,
@@ -76,6 +76,67 @@ public sealed class FileOperationService(
             return result;
         }
     }
+
+    /// <summary>
+    /// Lists every PIM-side soft-deleted item for this user across all provider accounts.
+    /// FileItemEntity stores a stable delete-operation identity. The list still returns
+    /// every soft-deleted row and does not collapse descendants into a timestamp-based group.
+    /// </summary>
+    public async Task<IReadOnlyList<FileRecycleBinItemDto>> ListRecycleBinItemsAsync(
+        CancellationToken ct = default)
+    {
+        var userId = UserId;
+        var rows = await db.Set<FileItemEntity>()
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Where(item => item.IsDeleted && item.Provider != null && item.Provider.UserId == userId)
+            .Select(item => new DeletedFileRow(
+                item.Id,
+                item.ItemType,
+                item.Name,
+                item.Path,
+                item.DeletedAt,
+                item.Provider!.Provider,
+                item.Provider.AccountName))
+            .ToListAsync(ct);
+
+        return rows.Select(item => new FileRecycleBinItemDto(
+                item.Id,
+                item.Type == "folder" ? "folder" : "file",
+                item.Name,
+                item.DeletedAt,
+                NormalizePath(item.Path),
+                item.Provider,
+                item.AccountName,
+                1,
+                item.Provider == "local" ? "pim-local-storage" : "pim-soft-delete-only"))
+            .ToArray();
+    }
+
+    /// <summary>Returns the lifecycle state of an item owned by the current user.</summary>
+    public async Task<FileRecycleBinRestoreStateDto> GetRecycleBinRestoreStateAsync(
+        Guid id, CancellationToken ct = default)
+    {
+        var userId = UserId;
+        return await db.Set<FileItemEntity>()
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Where(item => item.Id == id && item.Provider != null
+                && item.Provider.UserId == userId)
+            .Select(item => new FileRecycleBinRestoreStateDto(
+                item.Provider!.Provider, item.IsDeleted))
+            .FirstOrDefaultAsync(ct)
+            ?? throw new DomainException(5300, "文件不存在或不在回收站中");
+    }
+
+    private sealed record DeletedFileRow(
+        Guid Id,
+        string Type,
+        string Name,
+        string Path,
+        DateTimeOffset? DeletedAt,
+        string Provider,
+        string? AccountName);
 
     private async Task<FileItemDtoPagedResult> ReadDirectoryPageAsync(
         Guid scopeProviderId, FileListQuery query, int page, int pageSize, CancellationToken ct)

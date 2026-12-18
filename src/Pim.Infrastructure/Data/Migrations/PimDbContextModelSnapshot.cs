@@ -5292,6 +5292,10 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("deleted_at");
 
+                    b.Property<Guid?>("DeleteGroupId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("delete_group_id");
+
                     b.Property<string>("Etag")
                         .HasMaxLength(255)
                         .HasColumnType("character varying(255)")
@@ -5373,6 +5377,8 @@ namespace Pim.Infrastructure.Data.Migrations
                         .IsUnique();
 
                     b.HasIndex("ProviderId", "IsDeleted");
+
+                    b.HasIndex("ProviderId", "DeleteGroupId");
 
                     b.HasIndex("ProviderId", "ParentExternalFileId");
 

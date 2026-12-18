@@ -9,6 +9,13 @@ namespace Pim.Module.Files.Providers.Local;
 public sealed record LocalFileEntry(string Id, string? ParentId, string Name, bool IsFolder,
     string? BlobKey, string? ContentType, long Size, string Etag, DateTimeOffset ModifiedAt, bool Trashed = false, string? UploadId = null, string? TrashGroup = null);
 
+public sealed record LocalTrashGroupEvidence(Guid GroupId, IReadOnlyList<string> ExternalItemIds);
+
+public interface ILocalTrashGroupReader
+{
+    Task<LocalTrashGroupEvidence?> GetTrashGroupEvidenceAsync(string id, CancellationToken ct = default);
+}
+
 public sealed class LocalFileStore(ManagedBinaryStore binaries)
 {
     public const string RootId = "root";
@@ -46,6 +53,29 @@ public sealed class LocalFileStore(ManagedBinaryStore binaries)
 
     public Task<LocalFileEntry> GetAsync(Guid userId, Guid providerId, string id, CancellationToken ct = default) =>
         TransactionAsync(userId, providerId, entries => Task.FromResult(Live(entries, id)), false, ct);
+
+    public Task<LocalTrashGroupEvidence?> GetTrashGroupEvidenceAsync(
+        Guid userId, Guid providerId, string id, CancellationToken ct = default) =>
+        TransactionAsync(userId, providerId, entries =>
+        {
+            if (!entries.TryGetValue(id, out var item)
+                || !Guid.TryParseExact(item.TrashGroup, "N", out var groupId))
+            {
+                return Task.FromResult<LocalTrashGroupEvidence?>(null);
+            }
+
+            var group = item.TrashGroup;
+            var memberIds = entries.Values
+                .Where(entry => string.Equals(entry.TrashGroup, group, StringComparison.Ordinal))
+                .Select(entry => entry.Id)
+                .ToArray();
+            if (!memberIds.Contains(id, StringComparer.Ordinal))
+            {
+                return Task.FromResult<LocalTrashGroupEvidence?>(null);
+            }
+
+            return Task.FromResult<LocalTrashGroupEvidence?>(new(groupId, memberIds));
+        }, false, ct);
 
     public Task<IReadOnlyList<LocalFileEntry>> ListAsync(Guid userId, Guid providerId, CancellationToken ct = default) =>
         TransactionAsync<IReadOnlyList<LocalFileEntry>>(userId, providerId,
@@ -109,6 +139,8 @@ public sealed class LocalFileStore(ManagedBinaryStore binaries)
         {
             if (id == RootId) throw new DomainException(5337, "不能删除内置存储根目录");
             if (!entries.TryGetValue(id, out var item)) return Task.FromResult(false);
+            if (!trashed && item.IsFolder && item.TrashGroup is null)
+                throw new DomainException(5341, "内置文件夹缺少可核实的删除组标识，无法安全恢复子项");
             if (!trashed)
             {
                 _ = Live(entries, item.ParentId!); EnsureAvailable(entries, item.ParentId!, item.Name, id);
@@ -126,7 +158,9 @@ public sealed class LocalFileStore(ManagedBinaryStore binaries)
             {
                 var candidate = entries[child];
                 if (trashed && candidate.Trashed || !trashed && candidate.TrashGroup != group) continue;
-                entries[child] = candidate with { Trashed = trashed, TrashGroup = trashed ? group : null, ModifiedAt = DateTimeOffset.UtcNow };
+                // 保留已恢复条目的组身份，直到调用方确认数据库提交完成。若本地目录事务
+                // 已成功而数据库提交失败，重试仍可识别同一批成员，而不会猜测子树范围。
+                entries[child] = candidate with { Trashed = trashed, TrashGroup = group, ModifiedAt = DateTimeOffset.UtcNow };
             }
             return Task.FromResult(true);
         }, true, ct);

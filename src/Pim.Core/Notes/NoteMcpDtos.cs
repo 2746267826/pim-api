@@ -47,7 +47,8 @@ public sealed record NativeNoteMcpNoteSummaryDto(
     bool HasConflict,
     int VersionCount,
     int ConflictCount,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    DateTimeOffset? RecycledAt = null);
 
 public sealed record NativeNoteMcpPageDto(
     int Total,

@@ -5,7 +5,7 @@ export type SettingsActor = { id: string; username: string; role: string; server
 type BinItem = { id: string; title: string }
 type AdminMember = { id: string; username: string; displayName: string | null; isActive: boolean }
 type MemberCard = { label: string; mine: boolean }
-const binPath = '/api/v1/calendar/recycle-bin'
+const binPath = '/api/v1/recycle-bin'
 const mePath = '/api/v1/auth/me'
 const usersPath = '/api/v1/admin/users'
 
@@ -15,9 +15,9 @@ function evidence(step: string, fields: Record<string, unknown>) {
 
 // Delay delivery only after the actual service has responded. Playwright still sees
 // the original HTTP response; the browser uses its own credentials and response body.
-export async function holdGet(page: Page, server: string, path: string, type?: string) {
+export async function holdGet(page: Page, server: string, path: string, queryName?: string, queryValue?: string) {
   if (new URL(server).hostname !== '127.0.0.1') throw new Error('Expected the disposable settings Test server')
-  const gate = await page.evaluateHandle(({ server, path, type }) => {
+  const gate = await page.evaluateHandle(({ server, path, queryName, queryValue }) => {
     const original = window.fetch
     let release!: () => void
     const wait = new Promise<void>(resolve => { release = resolve })
@@ -27,7 +27,7 @@ export async function holdGet(page: Page, server: string, path: string, type?: s
       const url = new URL(response.url)
       if ((args[1]?.method ?? 'GET') === 'GET' &&
         response.ok && url.origin === server && url.pathname === path &&
-        (!type || url.searchParams.get('type') === type)) {
+        (!queryName || url.searchParams.get(queryName) === queryValue)) {
         held++
         await wait
       }
@@ -38,7 +38,7 @@ export async function holdGet(page: Page, server: string, path: string, type?: s
       release()
       if (window.fetch === wrapped) window.fetch = original
     } }
-  }, { server, path, type })
+  }, { server, path, queryName, queryValue })
   return {
     wait: () => expect.poll(() => gate.evaluate(g => g.count()), { timeout: 10_000 }).toBeGreaterThan(0),
     release: async () => { await gate.evaluate(g => g.release()); await gate.dispose() },
@@ -90,7 +90,7 @@ export async function checkRecycleEntry(page: Page, actor: SettingsActor, author
     let firstPaint: string[] | undefined
     function sample() {
       if (location.pathname !== '/settings/recycle-bin' || document.querySelector('main h1')?.textContent !== '回收站') return
-      const rows = Array.from(document.querySelectorAll<HTMLElement>('main tbody tr td:nth-child(2)'))
+      const rows = Array.from(document.querySelectorAll<HTMLElement>('main tbody tr td:nth-child(3)'))
         .filter(cell => cell.getClientRects().length && getComputedStyle(cell).visibility === 'visible')
         .map(cell => cell.innerText.trim())
       if (JSON.stringify(states.at(-1)) !== JSON.stringify(rows)) states.push(rows)
@@ -110,10 +110,10 @@ export async function checkRecycleEntry(page: Page, actor: SettingsActor, author
     animation = requestAnimationFrame(frame)
     return { stop: () => { sample(); changes.disconnect(); cancelAnimationFrame(animation); return { states, paints, firstPaint } } }
   })
-  const gate = await holdGet(page, actor.server, binPath, 'all')
+  const gate = await holdGet(page, actor.server, binPath, 'domain', 'all')
   const [response] = await Promise.all([
-    page.waitForResponse(r => new URL(r.url()).pathname === binPath && new URL(r.url()).searchParams.get('type') === 'all'),
-    page.getByRole('main').getByRole('link', { name: /日历与任务回收站/ }).click(),
+    page.waitForResponse(r => new URL(r.url()).pathname === binPath && new URL(r.url()).searchParams.get('domain') === 'all'),
+    page.getByRole('main').getByRole('link', { name: /统一回收站/ }).click(),
   ])
   const items = await checkListResponse(response, actor, authorization, item)
   await gate.wait()
@@ -135,9 +135,9 @@ export async function checkRecycleEntry(page: Page, actor: SettingsActor, author
 }
 
 export async function holdCurrentCalendarFilter(page: Page, actor: SettingsActor, authorization: string, item: BinItem) {
-  const gate = await holdGet(page, actor.server, binPath, 'calendar')
+  const gate = await holdGet(page, actor.server, binPath, 'domain', 'calendar')
   const [response] = await Promise.all([
-    page.waitForResponse(r => new URL(r.url()).pathname === binPath && new URL(r.url()).searchParams.get('type') === 'calendar'),
+    page.waitForResponse(r => new URL(r.url()).pathname === binPath && new URL(r.url()).searchParams.get('domain') === 'calendar'),
     page.getByRole('button', { name: '日历', exact: true }).click(),
   ])
   const items = await checkListResponse(response, actor, authorization, item)

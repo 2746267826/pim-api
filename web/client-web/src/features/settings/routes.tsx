@@ -13,7 +13,7 @@ const AiSettingsPage = lazyPage(settingsPages, 'AiSettingsPage')
 const DataReliabilityPage = lazyPage(settingsPages, 'DataReliabilityPage')
 const McpSettingsPage = lazyPage(settingsPages, 'McpSettingsPage')
 const NoteProcessingSettingsPage = lazyPage(settingsPages, 'NoteProcessingSettingsPage')
-const RecycleBinPage = lazyPage(settingsPages, 'RecycleBinPage')
+const RecycleBinPage = lazyPage(() => import('@/features/recycle-bin/pages/recycle-bin-page'), 'RecycleBinPage')
 const AccountSecurityPage = lazyPage(() => import('@/features/settings/pages/account-security-page'), 'AccountSecurityPage')
 
 export const settingsRoutes = [
