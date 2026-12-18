@@ -29,6 +29,8 @@ public static class AiUsageCostBases
 {
     public const string ProviderActual = "provider_actual";
     public const string ConfiguredEstimate = "configured_estimate";
+    // A provider estimate is a separate reported fact, never a selectable threshold basis.
+    public const string ProviderEstimate = "provider_estimate";
     public const string Default = ConfiguredEstimate;
 
     public static readonly string[] All = [ConfiguredEstimate, ProviderActual];
@@ -95,7 +97,9 @@ public sealed record AiUsageLimitUsageDto(
     string TokenStatus,
     string CostStatus,
     string Status,
-    IReadOnlyList<string> CoverageNotes);
+    IReadOnlyList<string> CoverageNotes,
+    int CostPartialRequestCount,
+    IReadOnlyList<AiUsageCostTotalDto> CostTotals);
 
 public sealed record AiUsageLimitSnapshotDto(
     long? TotalTokens,
@@ -108,7 +112,9 @@ public sealed record AiUsageLimitSnapshotDto(
     int TokenUnknownRequestCount,
     int CostUnknownRequestCount,
     DateTimeOffset StartsAt,
-    DateTimeOffset EndsAt);
+    DateTimeOffset EndsAt,
+    int CostPartialRequestCount = 0,
+    int CostExcludedRequestCount = 0);
 
 public sealed record AiUsageReminderDto(
     Guid Id,

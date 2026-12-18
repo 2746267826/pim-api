@@ -91,6 +91,18 @@ public sealed class AiUsageReminderRealDbE2ETests
             new SaveAiModelRequest("J09 合成模型", "http://synthetic.j09/v1", "synthetic-model",
                 true, [AiModelCapability.Text], 30, 64, "synthetic-api-key",
                 ProviderConnectionId: connection.Id)));
+        var pricingPath = $"/api/v1/ai/models/{model.Id}/pricing";
+        var empty = await Data<AiModelPricingDto>(await admin.GetAsync(pricingPath));
+        Assert.Null(empty.Standard);
+        Assert.Null(empty.Batch);
+        var rate = new AiPriceRateDto("cny", AiPricingUnits.Tokens, 2m, 6m, true, .5m);
+        var save = new SaveAiModelPricingRequest(empty.Revision, model.Revision, rate, null);
+        Assert.Equal(HttpStatusCode.Forbidden, (await ordinary.GetAsync(pricingPath)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await ordinary.PutAsJsonAsync(pricingPath, save)).StatusCode);
+        var pricing = await Data<AiModelPricingDto>(await admin.PutAsJsonAsync(pricingPath, save));
+        Assert.Equal("CNY", pricing.Standard!.Currency);
+        Assert.Equal(pricing, await Data<AiModelPricingDto>(await admin.GetAsync(pricingPath)));
+        Assert.Equal(HttpStatusCode.Conflict, (await admin.PutAsJsonAsync(pricingPath, save)).StatusCode);
         var settings = await Data<AiModelSettingsDto>(await admin.GetAsync("/api/v1/ai/model-settings"));
         await Data<AiModelSettingsDto>(await admin.PutAsJsonAsync("/api/v1/ai/model-settings",
             new SaveAiModelSettingsRequest(settings.Revision, true, model.Id, null, null)));
@@ -103,6 +115,11 @@ public sealed class AiUsageReminderRealDbE2ETests
         Assert.Equal(AiRequestStatus.Succeeded, first.Status);
         Assert.Equal("J09 合成回执", first.ResponseText);
         Assert.Equal(1, provider.Calls);
+        var updated = await Data<AiModelPricingDto>(await admin.PutAsJsonAsync(pricingPath,
+            save with { ExpectedRevision = pricing.Revision, Standard = rate with { InputPerMillion = 4m } }));
+        Assert.NotEqual(pricing.Revision, updated.Revision);
+        var models = await Data<AiModelDto[]>(await admin.GetAsync("/api/v1/ai/models"));
+        Assert.Equal(model.Revision, Assert.Single(models, x => x.Id == model.Id).Revision);
 
         var replay = await Data<AiTextCallResultDto>(await admin.PostAsJsonAsync(
             "/api/v1/ai/text-calls", request));
@@ -119,6 +136,40 @@ public sealed class AiUsageReminderRealDbE2ETests
             $"/api/v1/ai/usage-reminders?connectionId={connection.Id}&limit=50")));
         Assert.True(after.Read);
         Assert.Equal(164, after.Snapshot.TotalTokens);
+        Assert.Contains("cost-CNY", after.Metrics);
+
+        // The notification link resolves a persisted event even after the current rule changes.
+        await Data<AiUsageLimitRuleDto>(await admin.PutAsJsonAsync(
+            $"/api/v1/ai/connections/{connection.Id}/usage-limit",
+            new SaveAiUsageLimitRuleRequest(rule.Revision, false, "day", 90, null, 10m, "USD", "UTC")));
+        var scope = $"period={reminder.Period}&cycleKey={reminder.CycleKey}&reminderId={reminder.Id}";
+        var usagePath = $"/api/v1/ai/connections/{connection.Id}/usage";
+        var original = await Data<AiUsageLimitUsageDto>(await admin.GetAsync($"{usagePath}?{scope}"));
+        Assert.Equal("Asia/Shanghai", original.TimeZoneId);
+        Assert.Equal("month", original.Period);
+        Assert.Equal(9m, original.EstimatedCost);
+        Assert.Equal(AiUsageCostBases.ProviderActual, original.CostBasis);
+        Assert.Contains(original.CostTotals, x => x is { Basis: "provider_estimate", Currency: "USD", Amount: 4m });
+        Assert.Contains(original.CostTotals, x => x is { Basis: "configured_estimate", Currency: "CNY", Amount: .000067m });
+        var detailPath = $"{usagePath}-requests?{scope}";
+        var page = await Data<AiUsageRequestPageDto>(await admin.GetAsync(detailPath));
+        var oldPrice = Assert.Single(page.Items, x => x.LogId == first.LogId);
+        var newPrice = Assert.Single(page.Items, x => x.LogId == next.LogId);
+        Assert.Equal(pricing.Revision, oldPrice.PricingRevision);
+        Assert.Equal(.0000325m, oldPrice.ConfiguredEstimate!.Amount);
+        Assert.Equal(.0000345m, newPrice.ConfiguredEstimate!.Amount);
+        Assert.Equal(1.25m, oldPrice.ProviderActual!.Amount);
+        Assert.Equal(2m, oldPrice.ProviderEstimate!.Amount);
+        Assert.Equal(7, page.TotalCount);
+        Assert.Equal(HttpStatusCode.Forbidden, (await ordinary.GetAsync(detailPath)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.GetAsync(
+            $"{usagePath}-requests?period=day&cycleKey=2026-11-24&reminderId={reminder.Id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await admin.GetAsync(
+            $"{usagePath}?reminderId={Guid.NewGuid()}")).StatusCode);
+        var other = await Data<AiProviderConnectionDto>(await admin.PostAsJsonAsync(
+            "/api/v1/ai/connections", new SaveAiProviderConnectionRequest("J09 另一连接")));
+        Assert.Equal(HttpStatusCode.NotFound, (await admin.GetAsync(
+            $"/api/v1/ai/connections/{other.Id}/usage-requests?{scope}")).StatusCode);
     }
 
     private static WebApplicationFactory<Program> CreateFactory(string connectionString,
@@ -158,13 +209,13 @@ public sealed class AiUsageReminderRealDbE2ETests
     {
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-        var at = now.AddSeconds(-1);
+        var at = now;
         db.AiRequestLogs.AddRange(
             Log(connectionId, adminId, at, 100, 6.5m, "CNY", true, 6.5m),
-            Log(connectionId, adminId, at.AddMinutes(1), 20, 0m, "CNY", true, 0m),
-            Log(connectionId, adminId, at.AddMinutes(2), null, null, null, true),
-            Log(connectionId, adminId, at.AddMinutes(3), 30, 9m, "USD", true, 9m),
-            Log(connectionId, adminId, at.AddMinutes(4), 7, 100m, "CNY", false, 100m));
+            Log(connectionId, adminId, at, 20, 0m, "CNY", true, 0m),
+            Log(connectionId, adminId, at, null, null, null, true),
+            Log(connectionId, adminId, at, 30, 9m, "USD", true, 9m),
+            Log(connectionId, adminId, at, 7, 100m, "CNY", false, 100m));
         await db.SaveChangesAsync();
     }
 
@@ -240,7 +291,13 @@ public sealed class AiUsageReminderRealDbE2ETests
                         message = new { role = "assistant", content = "J09 合成回执" }
                     }
                 },
-                usage = new { prompt_tokens = 2, completion_tokens = 5, total_tokens = 7 }
+                usage = new
+                {
+                    prompt_tokens = 2, completion_tokens = 5, total_tokens = 7,
+                    prompt_tokens_details = new { cached_tokens = 1 },
+                    actual_cost = new { amount = 1.25m, currency = "CNY" },
+                    estimated_cost = new { amount = 2m, currency = "USD" }
+                }
             });
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {

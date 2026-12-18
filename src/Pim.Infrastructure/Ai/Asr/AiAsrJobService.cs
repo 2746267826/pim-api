@@ -929,12 +929,14 @@ public sealed class AiAsrJobService(
                         CancellationToken.None);
                 if (jobUpdated == 0) return;
 
+                log.BillingJson = await AiPricingService.FreezeAsync(db, currentLog.ModelProfileId, false, CancellationToken.None);
                 sentAt = Now;
                 var logUpdated = await db.AiRequestLogs.Where(x => x.Id == log.Id &&
                         x.UserId == job.OwnerId &&
                         (x.Status == "running" || x.Status == "cancelling"))
                     .ExecuteUpdateAsync(update => update
                         .SetProperty(x => x.MetadataJson, metadata)
+                        .SetProperty(x => x.BillingJson, log.BillingJson)
                         .SetProperty(x => x.InitiatedAt, sentAt),
                         CancellationToken.None);
                 if (logUpdated != 1)
@@ -954,6 +956,8 @@ public sealed class AiAsrJobService(
             {
                 metadata = SetProviderAttemptedMetadata(currentLog.MetadataJson, true);
                 currentJob.ProviderAttempted = true;
+                log.BillingJson = await AiPricingService.FreezeAsync(db, currentLog.ModelProfileId, false, CancellationToken.None);
+                currentLog.BillingJson = log.BillingJson;
                 sentAt = Now;
                 currentLog.InitiatedAt = sentAt;
                 currentLog.MetadataJson = metadata;
@@ -1032,6 +1036,7 @@ public sealed class AiAsrJobService(
             }
             log.MetadataJson = JobMetadata(job, attempted, log.ResponseRawJson is not "{}",
                 log.RequestPayloadJson is not "{}", responseTooLarge, reportedSeconds);
+            if (attempted) AiRequestBilling.Record(log, log.ResponseRawJson, job.EstimatedAudioSeconds);
         }
 
         if (db.Database.IsNpgsql())
@@ -1078,6 +1083,8 @@ public sealed class AiAsrJobService(
                         .SetProperty(x => x.PromptTokens, log.PromptTokens)
                         .SetProperty(x => x.CompletionTokens, log.CompletionTokens)
                         .SetProperty(x => x.TotalTokens, log.TotalTokens)
+                        .SetProperty(x => x.BillingJson, log.BillingJson)
+                        .SetProperty(x => x.ReminderPendingId, log.ReminderPendingId)
                         .SetProperty(x => x.ErrorCode, log.ErrorCode)
                         .SetProperty(x => x.ErrorMessage, log.ErrorMessage)
                         .SetProperty(x => x.FinishedAt, log.FinishedAt)
@@ -1115,12 +1122,7 @@ public sealed class AiAsrJobService(
 
     private async Task EvaluateReminderAsync(AiRequestLogEntity log)
     {
-        if (usageLimits is null || log.ProviderConnectionId is not { } connectionId) return;
-        try { await usageLimits.EvaluateAsync(connectionId, CancellationToken.None, log.InitiatedAt); }
-        catch (Exception error)
-        {
-            logger.LogWarning(error, "AI usage reminder evaluation failed for {ConnectionId}", connectionId);
-        }
+        if (usageLimits is not null) await usageLimits.EvaluateReceiptAsync(log);
     }
 
     private async Task<AiAsrJobResultDto> FinishTerminalAsync(AiAsrJobEntity job, string status,

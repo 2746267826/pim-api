@@ -155,7 +155,6 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             CorrelationId = Guid.NewGuid().ToString("N"),
             Status = configurationError is null ? "running" : "blocked",
             StartedAt = now,
-            InitiatedAt = now,
             FinishedAt = configurationError is null ? null : now,
             ExecutionExpiresAt = now + leaseBudget,
             AttemptNumber = 1,
@@ -223,7 +222,11 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
         using var total = new CancellationTokenSource(operationBudget);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(total.Token, ct);
-        using var wire = new AiTextWireCapture();
+        using var wire = new AiTextWireCapture
+        {
+            BeforeFirstSend = () => AiPricingService.MarkSentAsync(db, row, DateTimeOffset.UtcNow, linked.Token)
+        };
+        string? providerReceipt = null;
         double? reportedSeconds = null;
         try
         {
@@ -257,6 +260,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     request.Language, prompt), fetched.IsRemote ? 512 * 1024 : RequestBudgetBytes(description.MaxAudioBytes));
             providerPhase = true;
             var response = await preset.TranscribeAsync(connection, fetched, request.Language, linked.Token, prompt);
+            providerReceipt = response.RawJson;
             row.ResponseText = SanitizeRemoteText(Safe(response.Text, key, out var redacted),
                 audio, out var textUrlRedacted);
             row.ContentRedacted = redacted || textUrlRedacted;
@@ -395,10 +399,13 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     abortSource = "response_too_large";
                     outcomeKnown = false;
                 }
+                if (wire.ProviderAttempted || providerReceipt is not null)
+                    AiRequestBilling.Record(row, providerReceipt ?? wire.ResponseBody,
+                        audio is null ? null : MimoMultimodalResponseParser.EstimateAudioSeconds(audio));
                 row.ErrorMessage = SanitizeRemoteText(row.ErrorMessage, audio, out _);
                 row.ResponseRawJson = UrlResponseAudit(row);
                 row.MetadataJson = UrlMetadata(audio, storedAudio?.ObjectKey is not null,
-                    !circuitBlocked && (wire.ProviderAttempted || providerPhase),
+                    !circuitBlocked && !wire.RequestRejected && (wire.ProviderAttempted || providerPhase),
                     wire.RequestBody is not null,
                     wire.ResponseBody is not null, reportedSeconds, wire.ResponseTooLarge,
                     abortSource, outcomeKnown, upstreamStatus);
@@ -521,7 +528,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                 Provider = description.Id, Model = profile.Model, ModelProfileId = profile.Id, ModelProfileName = profile.Name,
                 ProviderConnectionId = profile.ProviderConnectionId,
                 ModelRevision = profile.Revision, ModelEndpoint = operation, CorrelationId = Guid.NewGuid().ToString("N"),
-                Status = configurationError is null ? "running" : "blocked", StartedAt = now, InitiatedAt = now,
+                Status = configurationError is null ? "running" : "blocked", StartedAt = now,
                 FinishedAt = configurationError is null ? null : now,
                 ExecutionExpiresAt = now.AddSeconds(profile.TimeoutSeconds + 60), AttemptNumber = 1, MaxAttempts = 1,
                 ErrorCode = configurationError is null ? null : "configuration_unavailable", ErrorMessage = configurationError };
@@ -551,7 +558,10 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(profile.TimeoutSeconds));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct);
-            using var wire = new AiTextWireCapture();
+            using var wire = new AiTextWireCapture
+            {
+                BeforeFirstSend = () => AiPricingService.MarkSentAsync(db, row, DateTimeOffset.UtcNow, linked.Token)
+            };
             var prepared = false;
             var abortSource = "none";
             var outcomeKnown = false;
@@ -719,7 +729,9 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     abortSource = "response_too_large";
                     outcomeKnown = false;
                 }
-                row.MetadataJson = Metadata(storedAudio.ObjectKey is not null, wire.ProviderAttempted, wire.RequestBody is not null,
+                if (wire.ProviderAttempted || parsedResponse is not null)
+                    AiRequestBilling.Record(row, row.ResponseRawJson, MimoMultimodalResponseParser.EstimateAudioSeconds(audio));
+                row.MetadataJson = Metadata(storedAudio.ObjectKey is not null, wire.ProviderAttempted || parsedResponse is not null, wire.RequestBody is not null,
                     wire.ResponseBody is not null, reportedSeconds, wire.ResponseTooLarge,
                     abortSource, outcomeKnown, upstreamStatus);
                 result = await FinishAsync(row);
@@ -860,6 +872,8 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     .SetProperty(x => x.PromptTokens, row.PromptTokens)
                     .SetProperty(x => x.CompletionTokens, row.CompletionTokens)
                     .SetProperty(x => x.TotalTokens, row.TotalTokens)
+                    .SetProperty(x => x.BillingJson, row.BillingJson)
+                    .SetProperty(x => x.ReminderPendingId, row.ReminderPendingId)
                     .SetProperty(x => x.ErrorCode, row.ErrorCode)
                     .SetProperty(x => x.ErrorMessage, row.ErrorMessage)
                     .SetProperty(x => x.FinishedAt, row.FinishedAt)
@@ -891,9 +905,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
 
     private async Task EvaluateReminderAsync(AiRequestLogEntity row)
     {
-        if (usageLimits is null || row.ProviderConnectionId is not { } connectionId) return;
-        try { await usageLimits.EvaluateAsync(connectionId, CancellationToken.None, row.InitiatedAt); }
-        catch { /* Reminder evaluation is post-call and must never mask a persisted ASR result. */ }
+        if (usageLimits is not null) await usageLimits.EvaluateReceiptAsync(row);
     }
     private static string SanitizeRemoteText(string? value, AiAsrInput? audio, out bool redacted)
     {

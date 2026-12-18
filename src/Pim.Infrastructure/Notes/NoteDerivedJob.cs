@@ -978,12 +978,7 @@ public sealed class NoteDerivedJob(
                 if (receipt?.Status != "running")
                     throw new AiProviderSendRejectedException();
 
-                var metadata = JsonNode.Parse(receipt.MetadataJson ?? "{}")?.AsObject() ??
-                    new JsonObject();
-                metadata["providerAttempted"] = true;
-                receipt.MetadataJson = metadata.ToJsonString();
-                receipt.InitiatedAt = DateTimeOffset.UtcNow;
-                await db.SaveChangesAsync(CancellationToken.None);
+                await AiPricingService.MarkSentAsync(db, receipt, DateTimeOffset.UtcNow, CancellationToken.None);
                 if (beforeProviderDispatchProbe is not null)
                     await beforeProviderDispatchProbe(step.Key, transportToken);
                 if (ct.IsCancellationRequested)

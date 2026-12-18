@@ -183,7 +183,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             ProviderConnectionId = profile?.ProviderConnectionId,
             ModelRevision = profile?.Revision, ModelEndpoint = profile?.BaseUrl,
             CorrelationId = Guid.NewGuid().ToString("N"), Status = configurationError is null ? "running" : "blocked",
-            AttemptNumber = 1, MaxAttempts = 1, StartedAt = started, InitiatedAt = started,
+            AttemptNumber = 1, MaxAttempts = 1, StartedAt = started,
             ExecutionExpiresAt = started.AddSeconds((profile?.TimeoutSeconds ?? 60) + 60),
             RequestMessagesJson = capturedMessages, InputChars = request.Prompt.Length + (request.SystemPrompt?.Length ?? 0),
             RequestPayloadJson = JsonSerializer.Serialize(new { model = profile?.Model,
@@ -193,7 +193,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             ErrorCode = configurationError is null ? null : "configuration_unavailable",
             FinishedAt = configurationError is null ? null : started,
             MetadataJson = JsonSerializer.Serialize(new { recordFormat, transportRetries = 0, requestBodyCaptured = false,
-                providerAttempted = configurationError is not null ? false : (bool?)null,
+                providerAttempted = false,
                 imageEncoding = vision ? "sha256-reference" : null,
                 audioEncoding = audioMode ? "sha256-reference" : null,
                 audioInputsReferenced = audio?.Count ?? 0,
@@ -267,7 +267,12 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(activeProfile.TimeoutSeconds));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct);
             using var wire = new AiTextWireCapture(audio: audio,
-                beforeProviderDispatch: beforeProviderDispatch);
+                beforeProviderDispatch: beforeProviderDispatch)
+            {
+                // The note task's custom dispatch path persists the same marker under its owner lease.
+                BeforeFirstSend = beforeProviderDispatch is null
+                    ? () => AiPricingService.MarkSentAsync(db, row, Now, linked.Token) : null
+            };
             var materialsReady = !vision;
             try
             {
@@ -364,6 +369,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                         ? "SDK音频清单与固定材料不一致，本次未发送模型"
                         : "SDK图片清单与固定材料不一致，本次未发送模型";
                 }
+                if (wire.ProviderAttempted) AiRequestBilling.Record(row, wire.ResponseBody ?? row.ResponseRawJson);
                 row.MetadataJson = JsonSerializer.Serialize(new { recordFormat, transportRetries = 0,
                     requestBodyCaptured = wire.RequestBody is not null, responseBodyComplete = wire.ResponseBody is not null,
                     responseTooLarge = wire.ResponseTooLarge,
@@ -394,11 +400,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         try { await db.SaveChangesAsync(budget.Token); }
         catch (Exception error) when (error is DbUpdateException or OperationCanceledException)
         { throw new DomainException(50301, "请求已受理但结果记录未能确认保存；请先核对记录，不要自动重复调用"); }
-        if (usageLimits is not null && row.ProviderConnectionId is { } connectionId)
-        {
-            try { await usageLimits.EvaluateAsync(connectionId, CancellationToken.None, row.InitiatedAt); }
-            catch { /* Reminder evaluation is post-call and must never mask a persisted call result. */ }
-        }
+        if (usageLimits is not null) await usageLimits.EvaluateReceiptAsync(row);
         return Result(row, false);
     }
 

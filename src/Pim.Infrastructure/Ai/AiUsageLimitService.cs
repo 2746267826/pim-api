@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
@@ -10,19 +11,13 @@ using Pim.Infrastructure.Data.Entities;
 
 namespace Pim.Infrastructure.Ai;
 
-/// <summary>
-/// J09 connection-scoped usage and cost reminders. The thresholds are informational: reaching
-/// them never blocks a provider call or a task. Token facts come from persisted
-/// <c>TotalTokens</c>; provider-actual cost requires an explicit <c>costActual</c> (or
-/// <c>costSource=provider_actual</c>) marker plus currency; configured-estimate cost comes
-/// from the per-request <c>costEstimate</c> metadata snapshot. Missing values stay unknown
-/// and are never projected as zero.
-/// </summary>
+/// <summary>Connection reminders are evaluated after receipts commit and never participate in admission.</summary>
 public sealed class AiUsageLimitService(
     PimDbContext db,
     ICurrentUserService currentUser,
     TimeProvider? clock = null,
-    DbContextOptions<PimDbContext>? isolatedOptions = null)
+    DbContextOptions<PimDbContext>? isolatedOptions = null,
+    ILogger<AiUsageLimitService>? logger = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private const string DefaultTimeZone = "Asia/Shanghai";
@@ -110,10 +105,16 @@ public sealed class AiUsageLimitService(
         return Map(rule);
     }
 
-    public async Task<AiUsageLimitRuleDto> SaveRuleAsync(Guid connectionId,
+    public Task<AiUsageLimitRuleDto> SaveRuleAsync(Guid connectionId,
         SaveAiUsageLimitRuleRequest request, CancellationToken ct = default)
     {
         EnsureAdmin();
+        return AdvisoryLock.RunAsync(db, LockKey(connectionId), () => SaveRuleCoreAsync(connectionId, request, ct), ct);
+    }
+
+    private async Task<AiUsageLimitRuleDto> SaveRuleCoreAsync(Guid connectionId,
+        SaveAiUsageLimitRuleRequest request, CancellationToken ct)
+    {
         if (!await db.AiProviderConnections.AnyAsync(x => x.Id == connectionId, ct))
             throw new DomainException(40401, "AI服务连接不存在");
 
@@ -130,7 +131,8 @@ public sealed class AiUsageLimitService(
         var period = ValidatePeriod(request.Period);
         if (request.WarningPercent is < 1 or > 99) throw Invalid("提前提醒比例须为1–99的整数");
         if (request.TokenLimit is <= 0) throw Invalid("Token提醒值须为正整数");
-        if (request.CostLimit is <= 0) throw Invalid("费用提醒值须为正数");
+        if (request.CostLimit is { } limit && (limit is <= 0 or >= 10_000_000_000m || decimal.Round(limit, 8) != limit))
+            throw Invalid("费用提醒值须为小于 100 亿的正数，最多保留八位小数");
         if (request.Enabled && request.TokenLimit is null && request.CostLimit is null)
             throw Invalid("启用提醒时至少填写Token或费用提醒值");
         var timeZone = ValidateTimeZone(request.TimeZoneId);
@@ -154,22 +156,59 @@ public sealed class AiUsageLimitService(
         catch (DbUpdateConcurrencyException) { throw Stale(); }
         catch (DbUpdateException error) when (IsUniqueViolation(error)) { throw Stale(); }
 
-        if (rule.Enabled) await EvaluateAsync(connectionId, ct);
+        if (rule.Enabled) await EvaluateLockedAsync(db, rule, Now, Now, ct);
         return Map(rule);
     }
 
     public async Task<AiUsageLimitUsageDto> GetUsageAsync(Guid connectionId, string? period,
-        string? cycleKey, CancellationToken ct = default)
+        string? cycleKey, CancellationToken ct = default, Guid? reminderId = null)
+    {
+        var (connection, rule, scope) = await QueryScopeAsync(connectionId, period, cycleKey, reminderId, ct);
+        if (rule.Enabled && reminderId is null) await EvaluateAsync(connectionId, ct);
+        return await ComputeUsageAsync(db, connectionId, connection.Name, rule, scope, ct);
+    }
+
+    public async Task<AiUsageRequestPageDto> ListRequestsAsync(Guid connectionId, string? period,
+        string? cycleKey, Guid? reminderId, int offset, int limit, CancellationToken ct = default)
+    {
+        var (_, rule, scope) = await QueryScopeAsync(connectionId, period, cycleKey, reminderId, ct);
+        if (offset < 0 || limit is < 1 or > 100) throw Invalid("页码偏移须非负，每页可读取 1–100 条请求");
+        var query = UsageRows(db, connectionId, scope);
+        var count = await query.CountAsync(ct);
+        var rows = await query.OrderByDescending(x => x.InitiatedAt ?? x.StartedAt).ThenByDescending(x => x.Id)
+            .Skip(offset).Take(limit).ToListAsync(ct);
+        return new(scope.Period, scope.CycleKey, rule.TimeZoneId, offset, count,
+            rows.Select(AiRequestBilling.Describe).ToArray());
+    }
+
+    private async Task<(AiProviderConnectionEntity Connection, AiUsageLimitRuleEntity Rule, PeriodScope Scope)>
+        QueryScopeAsync(Guid connectionId, string? period, string? cycleKey, Guid? reminderId, CancellationToken ct)
     {
         EnsureAdmin();
-        var connection = await db.AiProviderConnections.AsNoTracking()
-            .SingleOrDefaultAsync(x => x.Id == connectionId, ct)
+        var connection = await db.AiProviderConnections.AsNoTracking().SingleOrDefaultAsync(x => x.Id == connectionId, ct)
             ?? throw new DomainException(40401, "AI服务连接不存在");
         var rule = await db.AiUsageLimitRules.AsNoTracking()
             .SingleOrDefaultAsync(x => x.ConnectionId == connectionId, ct) ?? DefaultRule(connectionId);
-        if (rule.Enabled) await EvaluateAsync(connectionId, ct);
-        var scope = ResolvePeriod(period ?? rule.Period, cycleKey, Now, rule.TimeZoneId);
-        return await ComputeUsageAsync(connection.Id, connection.Name, rule, scope, ct);
+        if (reminderId is null)
+            return (connection, rule, ResolvePeriod(period ?? rule.Period, cycleKey, Now, rule.TimeZoneId));
+
+        var reminder = await db.AiUsageReminderEvents.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == reminderId && x.ConnectionId == connectionId, ct)
+            ?? throw new DomainException(40401, "此连接下没有对应的提醒");
+        if (period is not null && period != reminder.Period || cycleKey is not null && cycleKey != reminder.CycleKey)
+            throw Invalid("查询周期与提醒原周期不一致");
+        var snapshot = ParseSnapshot(reminder.SnapshotJson);
+        rule.Period = reminder.Period;
+        rule.TimeZoneId = reminder.TimeZoneId;
+        rule.WarningPercent = reminder.WarningPercent;
+        rule.TokenLimit = snapshot.TokenLimit;
+        rule.CostLimit = snapshot.CostLimit;
+        rule.Currency = snapshot.Currency;
+        rule.CostBasis = snapshot.CostBasis;
+        var scope = snapshot.StartsAt < snapshot.EndsAt
+            ? new PeriodScope(reminder.Period, reminder.CycleKey, snapshot.StartsAt, snapshot.EndsAt)
+            : ResolvePeriod(reminder.Period, reminder.CycleKey, Now, reminder.TimeZoneId);
+        return (connection, rule, scope);
     }
 
     public async Task<IReadOnlyList<AiUsageReminderDto>> ListRemindersAsync(Guid? connectionId,
@@ -235,6 +274,17 @@ public sealed class AiUsageLimitService(
     public Task EndAsync(AiUsageLimitLease? lease, CancellationToken ct = default)
         => Task.CompletedTask;
 
+    internal async Task EvaluateReceiptAsync(AiRequestLogEntity row)
+    {
+        if (row.ProviderConnectionId is not { } connectionId || row.ReminderPendingId is null) return;
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        try { await EvaluateAsync(connectionId, budget.Token, row.InitiatedAt ?? row.StartedAt); }
+        catch (Exception error)
+        {
+            logger?.LogWarning(error, "AI reminder evaluation deferred for connection {ConnectionId}", connectionId);
+        }
+    }
+
     public async Task EvaluateAsync(Guid connectionId, CancellationToken ct = default,
         DateTimeOffset? initiatedAt = null)
     {
@@ -243,47 +293,60 @@ public sealed class AiUsageLimitService(
         {
             var rule = await lockDb.AiUsageLimitRules.AsNoTracking()
                 .SingleOrDefaultAsync(x => x.ConnectionId == connectionId, ct);
-            if (rule is null || !rule.Enabled) return true;
-            var scope = ResolvePeriod(rule.Period, null, initiatedAt ?? now, rule.TimeZoneId);
-            var usage = await ComputeUsageAsync(lockDb, connectionId, "", rule, scope, ct);
-            var tokenLevel = Level(usage.TotalTokens, rule.TokenLimit, rule.WarningPercent);
-            var costLevel = Level(usage.EstimatedCost, rule.CostLimit, rule.WarningPercent);
-            var highest = Highest(tokenLevel, costLevel);
-            if (highest is null) return true;
-
-            if (highest == AiUsageLimitLevels.Warning &&
-                await lockDb.AiUsageReminderEvents.AsNoTracking().AnyAsync(x =>
-                    x.ConnectionId == connectionId && x.Period == rule.Period &&
-                    x.CycleKey == usage.CycleKey && x.Level == AiUsageLimitLevels.Reached, ct))
-                return true;
-
-            var metrics = MetricsFor(highest, tokenLevel, costLevel, usage.Currency);
-            var snapshot = Snapshot(usage);
-            var existing = await lockDb.AiUsageReminderEvents.SingleOrDefaultAsync(x =>
-                x.ConnectionId == connectionId && x.Period == rule.Period &&
-                x.CycleKey == usage.CycleKey && x.Level == highest, ct);
-            if (existing is null)
+            // Capture receipt identities before summing. A concurrent backfill receives a new id
+            // and stays pending even if it updates the same original request during evaluation.
+            var pending = lockDb.AiRequestLogs.Where(x => x.ProviderConnectionId == connectionId &&
+                x.ReminderPendingId != null);
+            if (rule is { Enabled: true })
             {
-                var created = new AiUsageReminderEventEntity
-                {
-                    ConnectionId = connectionId, Period = rule.Period, CycleKey = usage.CycleKey,
-                    Level = highest, WarningPercent = rule.WarningPercent,
-                    TimeZoneId = rule.TimeZoneId, MetricsJson = JsonSerializer.Serialize(metrics, Json),
-                    SnapshotJson = JsonSerializer.Serialize(snapshot, Json), CreatedAt = now, UpdatedAt = now
-                };
-                lockDb.AiUsageReminderEvents.Add(created);
-                try { await lockDb.SaveChangesAsync(ct); }
-                catch (DbUpdateException error) when (IsUniqueViolation(error))
-                {
-                    // The unique index already holds the authoritative event. PostgreSQL aborts the
-                    // surrounding transaction on this error, so no follow-up query may run here.
-                    lockDb.Entry(created).State = EntityState.Detached;
-                }
-                return true;
+                var scope = ResolvePeriod(rule.Period, null, initiatedAt ?? now, rule.TimeZoneId);
+                pending = pending.Where(x => (x.InitiatedAt ?? x.StartedAt) >= scope.StartsAt &&
+                    (x.InitiatedAt ?? x.StartedAt) < scope.EndsAt);
             }
-            await MergeEventAsync(lockDb, existing, metrics, snapshot, now, ct);
+            var ids = await pending.Select(x => x.ReminderPendingId!.Value).ToArrayAsync(ct);
+            if (rule is { Enabled: true }) await EvaluateLockedAsync(lockDb, rule, initiatedAt ?? now, now, ct);
+            if (ids.Length == 0) return true;
+            var processed = pending.Where(x => ids.Contains(x.ReminderPendingId!.Value));
+            if (lockDb.Database.IsRelational())
+                await processed.ExecuteUpdateAsync(u => u.SetProperty(x => x.ReminderPendingId, (Guid?)null), ct);
+            else
+            {
+                foreach (var row in await processed.ToListAsync(ct)) row.ReminderPendingId = null;
+                await lockDb.SaveChangesAsync(ct);
+            }
             return true;
         }, ct));
+    }
+
+    private static async Task EvaluateLockedAsync(PimDbContext lockDb, AiUsageLimitRuleEntity rule,
+        DateTimeOffset initiatedAt, DateTimeOffset now, CancellationToken ct)
+    {
+        var connectionId = rule.ConnectionId;
+        var scope = ResolvePeriod(rule.Period, null, initiatedAt, rule.TimeZoneId);
+        var usage = await ComputeUsageAsync(lockDb, connectionId, "", rule, scope, ct);
+        var tokenLevel = Level(usage.TotalTokens, rule.TokenLimit, rule.WarningPercent);
+        var costLevel = Level(usage.EstimatedCost, rule.CostLimit, rule.WarningPercent);
+        var highest = Highest(tokenLevel, costLevel);
+        if (highest is null) return;
+        var events = await lockDb.AiUsageReminderEvents.Where(x => x.ConnectionId == connectionId &&
+            x.Period == rule.Period && x.CycleKey == scope.CycleKey).ToListAsync(ct);
+        var existing = events.SingleOrDefault(x => x.Level == highest);
+        var metrics = MetricsFor(highest, tokenLevel, costLevel, usage.Currency);
+        var snapshot = Snapshot(usage);
+        if (existing is not null)
+        {
+            await MergeEventAsync(lockDb, existing, metrics, snapshot, now, ct);
+            return;
+        }
+        if (highest == AiUsageLimitLevels.Warning && events.Any(x => x.Level == AiUsageLimitLevels.Reached)) return;
+        lockDb.AiUsageReminderEvents.Add(new AiUsageReminderEventEntity
+        {
+            ConnectionId = connectionId, Period = rule.Period, CycleKey = usage.CycleKey,
+            Level = highest, WarningPercent = rule.WarningPercent,
+            TimeZoneId = rule.TimeZoneId, MetricsJson = JsonSerializer.Serialize(metrics, Json),
+            SnapshotJson = JsonSerializer.Serialize(snapshot, Json), CreatedAt = now, UpdatedAt = now
+        });
+        await lockDb.SaveChangesAsync(ct);
     }
 
     internal async Task<AiProviderConnectionEntity> CreateDedicatedConnectionForModelAsync(
@@ -311,74 +374,87 @@ public sealed class AiUsageLimitService(
         return connection;
     }
 
-    private async Task<AiUsageLimitUsageDto> ComputeUsageAsync(Guid connectionId, string connectionName,
-        AiUsageLimitRuleEntity rule, PeriodScope scope, CancellationToken ct)
-        => await ComputeUsageAsync(db, connectionId, connectionName, rule, scope, ct);
+    // Exclude prompt, transcript, remote URL and response content from connection-wide queries.
+    private static IQueryable<AiRequestLogEntity> UsageRows(PimDbContext context, Guid connectionId, PeriodScope scope) =>
+        context.AiRequestLogs.AsNoTracking().Where(x => x.ProviderConnectionId == connectionId &&
+            (x.Status != "blocked" || x.BillingJson != null) &&
+            (x.InitiatedAt ?? x.StartedAt) >= scope.StartsAt && (x.InitiatedAt ?? x.StartedAt) < scope.EndsAt)
+        .Select(x => new AiRequestLogEntity
+        {
+            Id = x.Id, StartedAt = x.StartedAt, InitiatedAt = x.InitiatedAt, Model = x.Model,
+            ModelProfileName = x.ModelProfileName, Status = x.Status, PromptTokens = x.PromptTokens,
+            CompletionTokens = x.CompletionTokens, TotalTokens = x.TotalTokens, EstimatedCost = x.EstimatedCost,
+            Currency = x.Currency, MetadataJson = x.MetadataJson, BillingJson = x.BillingJson
+        });
 
     private static async Task<AiUsageLimitUsageDto> ComputeUsageAsync(PimDbContext usageDb, Guid connectionId,
         string connectionName, AiUsageLimitRuleEntity rule, PeriodScope scope, CancellationToken ct)
     {
-        var rows = await usageDb.AiRequestLogs.AsNoTracking()
-            .Where(x => x.ProviderConnectionId == connectionId && x.Status != "blocked" &&
-                        (x.InitiatedAt ?? x.StartedAt) >= scope.StartsAt &&
-                        (x.InitiatedAt ?? x.StartedAt) < scope.EndsAt)
-            .Select(x => new UsageRow(x.Status, x.TotalTokens, x.EstimatedCost, x.Currency, x.MetadataJson))
-            .ToListAsync(ct);
-
-        var providerRows = rows.Where(x => ProviderAttempted(x.MetadataJson) != false).ToList();
-        var tokenKnown = providerRows.Where(x => x.TotalTokens is not null).ToList();
-        var totalTokens = providerRows.Count == 0
-            ? 0
-            : tokenKnown.Count == 0 ? null : (long?)tokenKnown.Sum(x => (long)x.TotalTokens!);
-
-        var costKnown = new List<UsageRow>();
+        var requests = 0;
+        var running = 0;
+        var incomplete = 0;
+        var tokenKnown = 0;
+        var tokenUnknown = 0;
+        long tokens = 0;
         var costUnknown = 0;
         var costExcluded = 0;
-        if (rule.Currency is not null)
+        var totals = new Dictionary<(string Basis, string Currency), AiUsageCostTotalDto>();
+        await foreach (var row in UsageRows(usageDb, connectionId, scope).AsAsyncEnumerable().WithCancellation(ct))
         {
-            foreach (var row in providerRows)
+            requests++;
+            if (row.Status is "running" or "preparing" or "queued" or "cancelling") running++;
+            if (row.Status is "incomplete" or "timed_out" or "cancelled" or "unknown") incomplete++;
+            var request = AiRequestBilling.Describe(row);
+            if (request.ProviderAttempted == false) continue;
+            if (row.TotalTokens is { } total && total >= 0)
             {
-                var cost = CostFromBasis(row, rule.CostBasis);
-                if (cost is not { } amount)
-                {
-                    costUnknown++;
-                    continue;
-                }
-                if (!string.Equals(amount.Currency, rule.Currency, StringComparison.OrdinalIgnoreCase))
-                {
-                    costExcluded++;
-                    continue;
-                }
-                costKnown.Add(row);
+                tokenKnown++;
+                tokens += total;
             }
+            else tokenUnknown++;
+            Add(AiUsageCostBases.ConfiguredEstimate, request.ConfiguredEstimate, request.EstimatePartial);
+            Add(AiUsageCostBases.ProviderActual, request.ProviderActual, false);
+            Add(AiUsageCostBases.ProviderEstimate, request.ProviderEstimate, false);
+            if (rule.Currency is null) continue;
+            var selected = rule.CostBasis == AiUsageCostBases.ProviderActual
+                ? request.ProviderActual : request.ConfiguredEstimate;
+            if (selected is null) costUnknown++;
+            else if (selected.Currency != rule.Currency) costExcluded++;
         }
-        var costUsed = rule.CostLimit is null
-            ? null
-            : providerRows.Count == 0 ? 0 : costKnown.Count == 0 ? null
-            : (decimal?)costKnown.Sum(x => CostFromBasis(x, rule.CostBasis)!.Amount);
 
-        var running = rows.Count(x => x.Status is "running" or "preparing" or "queued" or "cancelling");
-        var incomplete = rows.Count(x => x.Status is "incomplete" or "timed_out" or "cancelled");
-        var tokenUnknown = providerRows.Count - tokenKnown.Count;
-        var tokenStatus = Status(totalTokens, rule.TokenLimit, rule.WarningPercent,
-            tokenUnknown);
-        var costStatus = Status(costUsed, rule.CostLimit, rule.WarningPercent, costUnknown);
+        long? totalTokens = tokenKnown == 0 && (tokenUnknown > 0 || running > 0) ? null : tokens;
+        var cost = totals.GetValueOrDefault((rule.CostBasis, rule.Currency ?? ""));
+        var partial = cost?.PartialRequestCount ?? 0;
+        var known = (cost?.CompleteRequestCount ?? 0) + partial;
+        decimal? costUsed = rule.CostLimit is null ? null : tokenKnown + tokenUnknown + running == 0 ? 0m : cost?.Amount;
+        var tokenStatus = Status(totalTokens, rule.TokenLimit, rule.WarningPercent, tokenUnknown);
+        var costStatus = Status(costUsed, rule.CostLimit, rule.WarningPercent, costUnknown + partial);
         var notes = new List<string>();
-        if (tokenUnknown > 0) notes.Add("部分请求未上报Token，累计仅包含已上报值");
-        if (costUnknown > 0) notes.Add("部分请求缺少所选币种和计价依据的费用，累计仅包含已知金额");
+        if (tokenUnknown > 0) notes.Add("部分请求未上报总 Token，累计仅包含已上报值");
+        if (costUnknown + partial > 0) notes.Add("费用有待确认项目，累计仅包含已知金额");
         if (running > 0) notes.Add("进行中或排队请求的用量尚待确认");
-        if (costExcluded > 0)
-            notes.Add("其他币种费用不计入" + rule.Currency);
+        if (costExcluded > 0) notes.Add("其他币种费用单独统计");
         notes.Add(rule.CostBasis == AiUsageCostBases.ConfiguredEstimate
-            ? "费用使用请求固定的配置费率估算快照，不混入服务商实际金额"
-            : "费用使用服务商实际金额，不混入配置费率估算");
-
-        return new AiUsageLimitUsageDto(
-            connectionId, connectionName, scope.Period, scope.CycleKey, scope.StartsAt, scope.EndsAt,
-            rule.TimeZoneId, rows.Count, running, incomplete, tokenKnown.Count, tokenUnknown, totalTokens,
-            costKnown.Count, costUnknown, costExcluded, costUsed, rule.Currency, rule.CostBasis,
+            ? "提醒按请求发起时固定的配置费率估算" : "提醒按服务商实际金额累计");
+        return new(connectionId, connectionName, scope.Period, scope.CycleKey, scope.StartsAt, scope.EndsAt,
+            rule.TimeZoneId, requests, running, incomplete, tokenKnown, tokenUnknown, totalTokens,
+            known, costUnknown, costExcluded, costUsed, rule.Currency, rule.CostBasis,
             rule.TokenLimit, rule.CostLimit, rule.WarningPercent, tokenStatus, costStatus,
-            HighestStatus(tokenStatus, costStatus), notes);
+            HighestStatus(tokenStatus, costStatus), notes, partial,
+            totals.Values.OrderBy(x => x.Basis, StringComparer.Ordinal).ThenBy(x => x.Currency, StringComparer.Ordinal).ToArray());
+
+        void Add(string basis, AiUsageAmountDto? amount, bool isPartial)
+        {
+            if (amount is null) return;
+            var key = (basis, amount.Currency);
+            var previous = totals.GetValueOrDefault(key) ?? new AiUsageCostTotalDto(basis, amount.Currency, 0, 0, 0);
+            totals[key] = previous with
+            {
+                Amount = previous.Amount + amount.Amount,
+                CompleteRequestCount = previous.CompleteRequestCount + (isPartial ? 0 : 1),
+                PartialRequestCount = previous.PartialRequestCount + (isPartial ? 1 : 0)
+            };
+        }
     }
 
     private static async Task MergeEventAsync(PimDbContext eventDb, AiUsageReminderEventEntity existing,
@@ -395,7 +471,9 @@ public sealed class AiUsageLimitService(
             {
                 Currency = original.Currency, CostBasis = original.CostBasis,
                 CostLimit = original.CostLimit, EstimatedCost = original.EstimatedCost,
-                CostUnknownRequestCount = original.CostUnknownRequestCount
+                CostUnknownRequestCount = original.CostUnknownRequestCount,
+                CostPartialRequestCount = original.CostPartialRequestCount,
+                CostExcludedRequestCount = original.CostExcludedRequestCount
             };
         }
         if (original.StartsAt != snapshot.StartsAt || original.EndsAt != snapshot.EndsAt) return;
@@ -507,85 +585,6 @@ public sealed class AiUsageLimitService(
         return AiUsageCostBases.IsKnown(basis) ? basis : throw Invalid("费用依据仅支持服务商实际金额或配置费率估算");
     }
 
-    private static UsageCost? CostFromBasis(UsageRow row, string costBasis)
-    {
-        if (costBasis == AiUsageCostBases.ProviderActual)
-        {
-            if (string.IsNullOrWhiteSpace(row.MetadataJson)) return null;
-            try
-            {
-                using var document = JsonDocument.Parse(row.MetadataJson);
-                if (document.RootElement.ValueKind != JsonValueKind.Object) return null;
-                if (document.RootElement.TryGetProperty("costActual", out var actual))
-                {
-                    if (actual.ValueKind != JsonValueKind.Object ||
-                        !actual.TryGetProperty("amount", out var actualAmount) ||
-                        actualAmount.ValueKind != JsonValueKind.Number ||
-                        !actualAmount.TryGetDecimal(out var amount) || amount < 0 ||
-                        !actual.TryGetProperty("currency", out var actualCurrency) ||
-                        actualCurrency.ValueKind != JsonValueKind.String)
-                        return null;
-                    var currency = actualCurrency.GetString();
-                    if (!ValidCurrency(currency)) return null;
-                    if (actual.TryGetProperty("source", out var source) &&
-                        (source.ValueKind != JsonValueKind.String ||
-                         !string.Equals(source.GetString(), AiUsageCostBases.ProviderActual,
-                             StringComparison.OrdinalIgnoreCase)))
-                        return null;
-                    return new UsageCost(amount, currency!);
-                }
-
-                // Legacy provider adapters may persist the amount in EstimatedCost, but only
-                // an explicit marker makes it a provider-actual fact for J09.
-                if (!document.RootElement.TryGetProperty("costSource", out var costSource) ||
-                    costSource.ValueKind != JsonValueKind.String ||
-                    !string.Equals(costSource.GetString(), AiUsageCostBases.ProviderActual,
-                        StringComparison.OrdinalIgnoreCase) ||
-                    row.EstimatedCost is not { } legacyAmount ||
-                    !ValidCurrency(row.Currency))
-                    return null;
-                return new UsageCost(legacyAmount, row.Currency!);
-            }
-            catch (JsonException)
-            {
-                return null;
-            }
-        }
-        if (costBasis != AiUsageCostBases.ConfiguredEstimate ||
-            string.IsNullOrWhiteSpace(row.MetadataJson))
-            return null;
-        try
-        {
-            using var document = JsonDocument.Parse(row.MetadataJson);
-            if (document.RootElement.ValueKind != JsonValueKind.Object ||
-                !document.RootElement.TryGetProperty("costEstimate", out var estimate) ||
-                estimate.ValueKind != JsonValueKind.Object ||
-                !estimate.TryGetProperty("amount", out var amountElement) ||
-                amountElement.ValueKind != JsonValueKind.Number ||
-                !amountElement.TryGetDecimal(out var amount) || amount < 0 ||
-                !estimate.TryGetProperty("currency", out var currencyElement) ||
-                currencyElement.ValueKind != JsonValueKind.String)
-                return null;
-            var currency = currencyElement.GetString();
-            if (!ValidCurrency(currency))
-                return null;
-            if (estimate.TryGetProperty("basis", out var basisElement) &&
-                (basisElement.ValueKind != JsonValueKind.String ||
-                 !string.Equals(basisElement.GetString(), AiUsageCostBases.ConfiguredEstimate,
-                     StringComparison.OrdinalIgnoreCase)))
-                return null;
-            return new UsageCost(amount, currency!);
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
-    }
-
-    private static bool ValidCurrency(string? currency) =>
-        !string.IsNullOrWhiteSpace(currency) && currency.Length == 3 &&
-        currency.All(c => c is >= 'A' and <= 'Z');
-
     private static string CleanName(string? value)
     {
         if (string.IsNullOrWhiteSpace(value) || value.Trim().Length > 120 || value.Any(char.IsControl))
@@ -666,7 +665,7 @@ public sealed class AiUsageLimitService(
         usage.TotalTokens, usage.TokenLimit, usage.EstimatedCost, usage.CostLimit, usage.Currency,
         usage.CostBasis,
         usage.RequestCount, usage.TokenUnknownRequestCount, usage.CostUnknownRequestCount,
-        usage.StartsAt, usage.EndsAt);
+        usage.StartsAt, usage.EndsAt, usage.CostPartialRequestCount, usage.CostExcludedRequestCount);
 
     private static AiProviderConnectionDto Map(AiProviderConnectionEntity connection,
         AiUsageLimitRuleEntity rule, int modelCount) => new(
@@ -705,28 +704,6 @@ public sealed class AiUsageLimitService(
     private static AiUsageLimitSnapshotDto EmptySnapshot() =>
         new(null, null, null, null, null, AiUsageCostBases.Default, 0, 0, 0, default, default);
 
-    private static bool? ProviderAttempted(string? metadata)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(metadata ?? "{}");
-            if (document.RootElement.ValueKind != JsonValueKind.Object)
-                return null;
-            if (!document.RootElement.TryGetProperty("providerAttempted", out var value))
-                return null;
-            return value.ValueKind switch
-            {
-                JsonValueKind.True => true,
-                JsonValueKind.False => false,
-                _ => null
-            };
-        }
-        catch (Exception error) when (error is JsonException or InvalidOperationException)
-        {
-            return null;
-        }
-    }
-
     private static AiUsageLimitRuleEntity DefaultRule(Guid connectionId) => new()
     {
         ConnectionId = connectionId, Revision = Guid.Empty, Enabled = false,
@@ -748,7 +725,4 @@ public sealed class AiUsageLimitService(
     private static DomainException Stale() => new(40901, "用量设置已被修改，请刷新核对后再保存");
 
     private sealed record PeriodScope(string Period, string CycleKey, DateTimeOffset StartsAt, DateTimeOffset EndsAt);
-    private sealed record UsageRow(string Status, int? TotalTokens, decimal? EstimatedCost, string? Currency,
-        string MetadataJson);
-    private sealed record UsageCost(decimal Amount, string Currency);
 }

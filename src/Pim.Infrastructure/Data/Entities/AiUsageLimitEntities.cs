@@ -5,6 +5,15 @@ using Pim.Core.Data;
 
 namespace Pim.Infrastructure.Data.Entities;
 
+[Table("ai_model_pricing")]
+public sealed class AiModelPricingEntity
+{
+    [Key, Column("model_id")] public Guid ModelId { get; set; }
+    [Column("revision")] public Guid Revision { get; set; } = Guid.NewGuid();
+    [Column("standard_json", TypeName = "jsonb")] public string? StandardJson { get; set; }
+    [Column("batch_json", TypeName = "jsonb")] public string? BatchJson { get; set; }
+}
+
 [Table("ai_provider_connections")]
 public sealed class AiProviderConnectionEntity
 {

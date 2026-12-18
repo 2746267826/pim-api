@@ -60,6 +60,16 @@ public static class AiModelEndpoints
         group.MapGet("/models", async ([FromServices] AiModelSettingsService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<IReadOnlyList<AiModelDto>>.Ok(await service.ListAsync(ct))))
             .Produces<ApiResponse<IReadOnlyList<AiModelDto>>>(200).Produces(401).Produces(403);
+        group.MapGet("/models/{id:guid}/pricing", async (Guid id,
+            [FromServices] AiPricingService service, CancellationToken ct) =>
+            Results.Ok(ApiResponse<AiModelPricingDto>.Ok(await service.GetAsync(id, ct))))
+            .Produces<ApiResponse<AiModelPricingDto>>(200).Produces(401).Produces(403).Produces(404);
+        group.MapPut("/models/{id:guid}/pricing", async (Guid id, SaveAiModelPricingRequest request,
+            [FromServices] AiPricingService service, CancellationToken ct) =>
+            Results.Ok(ApiResponse<AiModelPricingDto>.Ok(await service.SaveAsync(id, request, ct))))
+            .WithMetadata(new RequestSizeLimitAttribute(16 * 1024))
+            .Produces<ApiResponse<AiModelPricingDto>>(200).Produces(400).Produces(401).Produces(403)
+            .Produces(404).Produces(409).Produces(413);
         group.MapPost("/models", async (SaveAiModelRequest request, [FromServices] AiModelSettingsService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<AiModelDto>.Ok(await service.SaveAsync(null, request, ct))))
             .Produces<ApiResponse<AiModelDto>>(200).Produces(400).Produces(401).Produces(403).Produces(409);
@@ -123,9 +133,14 @@ public static class AiModelEndpoints
             .WithMetadata(new RequestSizeLimitAttribute(16 * 1024))
             .Produces<ApiResponse<AiUsageLimitRuleDto>>(200).Produces(400).Produces(401).Produces(403).Produces(404).Produces(409).Produces(413);
         group.MapGet("/connections/{id:guid}/usage", async (Guid id, string? period, string? cycleKey,
-            [FromServices] AiUsageLimitService service, CancellationToken ct) =>
-            Results.Ok(ApiResponse<AiUsageLimitUsageDto>.Ok(await service.GetUsageAsync(id, period, cycleKey, ct))))
+            Guid? reminderId, [FromServices] AiUsageLimitService service, CancellationToken ct) =>
+            Results.Ok(ApiResponse<AiUsageLimitUsageDto>.Ok(await service.GetUsageAsync(id, period, cycleKey, ct, reminderId))))
             .Produces<ApiResponse<AiUsageLimitUsageDto>>(200).Produces(400).Produces(401).Produces(403).Produces(404);
+        group.MapGet("/connections/{id:guid}/usage-requests", async (Guid id, string? period, string? cycleKey,
+            Guid? reminderId, int? offset, int? limit, [FromServices] AiUsageLimitService service, CancellationToken ct) =>
+            Results.Ok(ApiResponse<AiUsageRequestPageDto>.Ok(await service.ListRequestsAsync(id, period, cycleKey,
+                reminderId, offset ?? 0, limit ?? 25, ct))))
+            .Produces<ApiResponse<AiUsageRequestPageDto>>(200).Produces(400).Produces(401).Produces(403).Produces(404);
         group.MapGet("/usage-reminders", async (Guid? connectionId, bool? unreadOnly, int? limit,
             [FromServices] AiUsageLimitService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<IReadOnlyList<AiUsageReminderDto>>.Ok(
