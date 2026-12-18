@@ -11,7 +11,6 @@ using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Notes;
-using Pim.Infrastructure.Storage;
 using Pim.Module.Calendar.DTOs;
 using Pim.Module.Calendar.Entities;
 using Pim.Module.Calendar.Services;
@@ -89,8 +88,12 @@ public sealed class RecycleBinPurgeService(
                 && row.Provider.UserId == UserId)
             .OrderByDescending(row => row.DeletedAt)
             .ToListAsync(ct);
+        var localProvider = LocalFileProvider.IdFor(UserId);
+        var purging = fileRows.Any(row => row.ProviderId == localProvider)
+            ? await localFiles.GetPendingPurgeIdsAsync(UserId, localProvider, ct)
+            : null;
         all.AddRange(fileRows
-            .Select(row => FileItem(row))
+            .Select(row => FileItem(row, row.ProviderId == localProvider && purging?.Contains(row.ExternalFileId) == true))
             .Where(item => Matches(term, item.Title, item.Location))
             .Where(item => InRange(item.DeletedAt, deletedFrom, deletedTo)));
 
@@ -575,6 +578,7 @@ public sealed class RecycleBinPurgeService(
     {
         var id = item.Id;
         var row = await db.Set<FileItemEntity>()
+            .AsNoTracking()
             .Include(entity => entity.Provider)
             .SingleOrDefaultAsync(entity => entity.Id == id
                 && entity.Provider != null
@@ -585,9 +589,10 @@ public sealed class RecycleBinPurgeService(
                 && await FindCommittedPurgeAsync(
                     RecycleBinPurgeDomains.File, id, item.ExpectedDeletedAt, ct) is { } receipt)
             {
-                // A crash after the catalog commit but before the batch receipt was written
-                // leaves the row gone and the durable per-item receipt behind. That receipt is
-                // the only thing that makes "already purged" truthful here.
+                // A crash just after the database commit can leave the marked source
+                // handles behind. Only the matching per-generation receipt may retire them.
+                await localFiles.CompletePurgeAsync(
+                    UserId, LocalFileProvider.IdFor(UserId), id, item.ExpectedDeletedAt, ct);
                 return Success(
                     index,
                     RecycleBinDomains.File,
@@ -637,11 +642,13 @@ public sealed class RecycleBinPurgeService(
         if (provider.Provider != LocalFileProvider.Key)
             throw new DomainException(40901, "只能永久清理内置存储文件");
 
-        return await AdvisoryLock.RunAsync(
+        var result = await AdvisoryLock.RunAsync(
             db,
             FileRecycleLock.KeyFor(UserId, provider.Id),
             () => PurgeBuiltinFileAsync(index, action, id, item.ExpectedDeletedAt, ct),
             ct);
+        await localFiles.CompletePurgeAsync(UserId, provider.Id, id, item.ExpectedDeletedAt, ct);
+        return result;
     }
 
     private async Task<RecycleBinItemResultDto> PurgeBuiltinFileAsync(
@@ -652,12 +659,18 @@ public sealed class RecycleBinPurgeService(
         CancellationToken ct)
     {
         var row = await db.Set<FileItemEntity>()
+            .AsNoTracking()
             .Include(entity => entity.Provider)
             .SingleOrDefaultAsync(entity => entity.Id == id
                 && entity.Provider != null
                 && entity.Provider.UserId == UserId, ct);
         if (row is null)
-            throw new DomainException(40401, "文件不存在或已永久删除");
+        {
+            // The execution strategy can retry after losing the response to COMMIT.
+            var receipt = await FindCommittedPurgeAsync(RecycleBinPurgeDomains.File, id, expectedDeletedAt, ct)
+                ?? throw new DomainException(40401, "文件不存在或已永久删除");
+            return Success(index, RecycleBinDomains.File, id, receipt.Title, action, "builtin", "文件已永久删除，无需重复提交");
+        }
         var provider = row.Provider ?? throw new DomainException(40401, "文件来源不存在");
         if (provider.Provider != LocalFileProvider.Key)
             throw new DomainException(40901, "只能永久清理内置存储文件");
@@ -665,35 +678,10 @@ public sealed class RecycleBinPurgeService(
             throw new DomainException(40901, "文件不在回收站，不能永久删除");
         EnsureExpectedDeletedAt(row.DeletedAt ?? row.ModifiedAt, expectedDeletedAt, "文件");
 
-        // Blob removal is idempotent and runs while the catalog lock is held, before the
-        // catalog mutation. If it fails, the catalog and recycle-bin row remain so the
-        // user can retry; if a later step fails, retrying recomputes the same keys.
-        var blobKeys = await localFiles.PurgeTrashedAsync(
-            UserId,
-            provider.Id,
-            row.ExternalFileId,
-            async (keys, token) =>
-            {
-                foreach (var blobKey in keys)
-                {
-                    await localFiles.Binaries.DeleteAsync(
-                        UserId,
-                        ManagedBinaryStore.Files,
-                        provider.Id,
-                        blobKey,
-                        token);
-                }
-            },
-            ct);
-
-        var prefix = row.Path.TrimEnd('/') + "/";
-        var metadataRows = await db.Set<FileItemEntity>()
-            .Where(candidate => candidate.ProviderId == provider.Id
-                && candidate.IsDeleted
-                && (candidate.Id == row.Id
-                    || candidate.Path == row.Path
-                    || candidate.Path.StartsWith(prefix)))
-            .ToListAsync(ct);
+        var scope = new RecycleBinFilePurgeScope(db, UserId, row);
+        var blobKeys = await localFiles.StagePurgeAsync(
+            UserId, provider.Id, row.ExternalFileId, scope.ValidateAsync, ct);
+        var metadataRows = scope.MetadataRows;
 
         // PostgreSQL enforces two RESTRICT edges inside the files schema:
         //   file_items.current_version_id -> file_versions(file_item_id,id)
@@ -730,9 +718,8 @@ public sealed class RecycleBinPurgeService(
             }
         }
 
-        // The catalog delete and the per-generation receipts commit together, so a retry after
-        // a crash between commit and batch-receipt write can prove this exact trash generation
-        // was purged instead of reporting it as failed.
+        // Metadata and per-generation receipts commit together. The source keeps its
+        // recovery handles until this transaction has actually committed.
         await WritePurgeReceiptsAsync(
             RecycleBinPurgeDomains.File,
             metadataRows
@@ -960,7 +947,7 @@ public sealed class RecycleBinPurgeService(
             null);
     }
 
-    private static RecycleBinItemDto FileItem(FileItemEntity row)
+    private static RecycleBinItemDto FileItem(FileItemEntity row, bool purging)
     {
         var source = SourceOf(row.Provider?.Provider);
         var pending = source != "builtin";
@@ -973,9 +960,9 @@ public sealed class RecycleBinPurgeService(
             source,
             row.Path,
             row.Size,
-            !pending,
+            !pending && !purging,
             pending,
-            pending
+            purging ? "待完成清理，请继续永久清理原回收项" : pending
                 ? $"{ProviderLabel(row.Provider?.Provider)} 的恢复与永久清理需由外部来源确认"
                 : null);
     }

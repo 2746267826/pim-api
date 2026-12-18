@@ -140,7 +140,8 @@ public sealed class FileWriteService
         item.DeleteGroupId = deleteGroupId;
         // 目录被删时子孙在远端已随父项一起进回收站，本地必须一并软删，
         // 否则树里会留下「父目录已删、子项仍可见」的悬空节点
-        await MarkDescendantsDeletedAsync(provider.Id, item.Path, now, deleteGroupId, ct);
+        if (item.ItemType == "folder")
+            await MarkDescendantsDeletedAsync(item, session, now, deleteGroupId, ct);
         await _db.SaveChangesAsync(ct);
         await RecordAuditAsync("files.delete_to_trash", item.Id, ct);
     }
@@ -171,21 +172,29 @@ public sealed class FileWriteService
         }
     }
 
-    /// <summary>软删 folderPath 下的全部子孙（目录删除后调用）。</summary>
+    /// <summary>内置目录按来源实际回收的成员更新索引，避免误标同路径重建的文件。</summary>
     private async Task MarkDescendantsDeletedAsync(
-        Guid providerId,
-        string folderPath,
+        FileItemEntity folder,
+        IFileProviderSession session,
         DateTimeOffset now,
         Guid deleteGroupId,
         CancellationToken ct)
     {
-        var prefix = folderPath.TrimEnd('/') + "/";
-        var descendants = await _db.Set<FileItemEntity>()
-            .Where(row => row.ProviderId == providerId
-                && row.Path.StartsWith(prefix)
-                && !row.IsDeleted)
-            .ToListAsync(ct);
-        foreach (var descendant in descendants)
+        var descendants = _db.Set<FileItemEntity>()
+            .Where(row => row.ProviderId == folder.ProviderId && row.Id != folder.Id && !row.IsDeleted);
+        if (session.Writer is ILocalTrashGroupReader local)
+        {
+            var evidence = await local.GetTrashGroupEvidenceAsync(folder.ExternalFileId, ct)
+                ?? throw new DomainException(5341, "无法核实内置文件夹的回收范围，请同步文件后重试");
+            var ids = evidence.ExternalItemIds.ToArray();
+            descendants = descendants.Where(row => ids.Contains(row.ExternalFileId));
+        }
+        else
+        {
+            var prefix = folder.Path.TrimEnd('/') + "/";
+            descendants = descendants.Where(row => row.Path.StartsWith(prefix));
+        }
+        foreach (var descendant in await descendants.ToListAsync(ct))
         {
             descendant.IsDeleted = true;
             descendant.DeletedAt = now;
@@ -245,7 +254,7 @@ public sealed class FileWriteService
         var session = await _sessions.OpenAsync(provider, ct);
         Guid? deleteGroupId = item.DeleteGroupId;
         IReadOnlyCollection<FileItemEntity>? verifiedLocalGroupMembers = null;
-        if (item.ItemType == "folder" && deleteGroupId is null)
+        if (item.ItemType == "folder" && (deleteGroupId is null || session.Writer is ILocalTrashGroupReader))
         {
             if (session.Writer is not ILocalTrashGroupReader localTrashGroups)
             {
@@ -261,19 +270,22 @@ public sealed class FileWriteService
                     "内置文件夹缺少可核实的删除组标识，无法安全恢复子项，文件夹及子项保持在回收站");
             }
 
-            var memberIds = evidence.ExternalItemIds;
+            var memberIds = evidence.ExternalItemIds.ToArray();
             var deletedMembers = await _db.Set<FileItemEntity>()
                 .Where(row => row.ProviderId == provider.Id
-                    && row.IsDeleted
-                    && memberIds.Contains(row.ExternalFileId))
+                    && (memberIds.Contains(row.ExternalFileId)
+                        || row.DeleteGroupId != null && row.DeleteGroupId == deleteGroupId))
                 .ToListAsync(ct);
-            if (deletedMembers.All(row => row.Id != item.Id))
+            var sourceIds = memberIds.ToHashSet(StringComparer.Ordinal);
+            if (deletedMembers.All(row => row.Id != item.Id)
+                || deletedMembers.Any(row => !row.IsDeleted || row.DeleteGroupId != deleteGroupId
+                    || !sourceIds.Contains(row.ExternalFileId)))
             {
                 throw new DomainException(5341,
                     "内置文件夹回收组与文件索引不一致，无法安全恢复子项，文件夹及子项保持在回收站");
             }
 
-            deleteGroupId = evidence.GroupId;
+            deleteGroupId ??= evidence.GroupId;
             foreach (var member in deletedMembers)
             {
                 member.DeleteGroupId = deleteGroupId;
@@ -282,7 +294,7 @@ public sealed class FileWriteService
         }
 
         if (session.Writer is IRestorableFileItemWriter restorable) await restorable.RestoreItemAsync(item.ExternalFileId, ct);
-        if (!await RemoteItemExistsAsync(session, item.ExternalFileId, ct))
+        if (!await ReadRestoredItemAsync(session, item, ct))
         {
             throw new DomainException(5340, "文件已在网盘端删除，无法恢复");
         }
@@ -348,7 +360,7 @@ public sealed class FileWriteService
         var missingRemote = new List<FileItemEntity>();
         foreach (var descendant in descendants)
         {
-            if (!await RemoteItemExistsAsync(session, descendant.ExternalFileId, ct))
+            if (!await ReadRestoredItemAsync(session, descendant, ct))
             {
                 missingRemote.Add(descendant);
             }
@@ -374,16 +386,25 @@ public sealed class FileWriteService
         return restorable.Count;
     }
 
-    /// <summary>远端项是否仍存在。</summary>
-    private static async Task<bool> RemoteItemExistsAsync(
+    /// <summary>内置恢复后按实际父目录回写路径和身份，原目录已清理时跟随来源回退到根目录。</summary>
+    private static async Task<bool> ReadRestoredItemAsync(
         IFileProviderSession session,
-        string externalFileId,
+        FileItemEntity item,
         CancellationToken ct)
     {
         try
         {
-            if (session.Writer is IRestorableFileItemWriter) return await session.Content.GetItemAsync(externalFileId, ct) is not null;
-            return await session.Content.GetDownloadUrlAsync(externalFileId, ct) is not null;
+            if (session.Writer is not IRestorableFileItemWriter)
+                return await session.Content.GetDownloadUrlAsync(item.ExternalFileId, ct) is not null;
+            var restored = await session.Content.GetItemAsync(item.ExternalFileId, ct);
+            if (restored is null) return false;
+            if (session.Writer is ILocalTrashGroupReader && restored.Path is not null)
+            {
+                item.Path = restored.Path;
+                item.Name = restored.Name;
+                item.ParentExternalFileId = restored.ParentExternalId;
+            }
+            return true;
         }
         catch (ProviderItemNotFoundException)
         {
@@ -788,6 +809,7 @@ public sealed class FileWriteService
         var existing = await _db.Set<FileItemEntity>()
             .AsNoTracking()
             .Where(item => item.ProviderId == provider.Id
+                && !item.IsDeleted
                 && item.ItemType == "folder"
                 && (item.Path == normalized || item.Path == normalized.TrimEnd('/')))
             .Select(item => new { item.ExternalFileId, item.Path })
@@ -808,6 +830,7 @@ public sealed class FileWriteService
 
         return await _db.Set<FileItemEntity>()
             .FirstOrDefaultAsync(item => item.ProviderId == providerId
+                && !item.IsDeleted
                 && item.ItemType == "folder"
                 && item.Path == normalized, ct);
     }
