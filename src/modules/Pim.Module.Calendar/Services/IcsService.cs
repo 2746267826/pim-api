@@ -91,7 +91,7 @@ public class IcsService
                         ? new CalDateTime(originalLocal, zone.Id)
                         : new CalDateTime(originalStart.UtcDateTime);
                 calEvent.Uid = master.Uid;
-                calEvent.RecurrenceId = new RecurrenceIdentifier(slot);
+                calEvent.RecurrenceIdentifier = new RecurrenceIdentifier(slot);
             }
 
             calendar.Events.Add(calEvent);
