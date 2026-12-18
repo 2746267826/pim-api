@@ -318,7 +318,7 @@ export function RecycleBinPage() {
                     {succeeded ? '已恢复' : pending ? '来源待处理' : unknown ? '状态待确认' : conflict ? '恢复冲突' : notVerified ? '暂未验证' : '失败'}
                   </StatusBadge>
                   <span className="min-w-0 flex-1 truncate text-text-2">{result.message}</span>
-                  {!succeeded && !notVerified && (
+                  {!succeeded && !notVerified && !pending && (
                     conflict
                       ? canRestoreAsCopy && (
                         <Button variant="secondary" size="sm" disabled={restore.isPending} onClick={() => restoreConflictAsCopy(result)}>

@@ -14,6 +14,9 @@ public partial class AddFileDeleteGroupIdentity : Migration
             type: "uuid",
             nullable: true);
 
+        // Leave existing rows null. Their original cascade membership cannot be
+        // reconstructed safely, so folder restore remains fail-closed until a
+        // new delete operation writes a stable shared group identity.
         migrationBuilder.CreateIndex(
             name: "IX_file_items_provider_id_delete_group_id",
             table: "file_items",

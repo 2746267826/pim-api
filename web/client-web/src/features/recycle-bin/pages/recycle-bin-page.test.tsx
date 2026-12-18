@@ -100,6 +100,7 @@ describe('Q03 unified recycle bin', () => {
     expect(firstRequest.find((item) => item.domain === 'notes')?.requestId).toBe('stable-note-request')
     expect(await screen.findByText('失败')).toBeTruthy()
     expect(screen.getByText('来源待处理')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull()
 
     vi.mocked(restoreUnifiedRecycleBin).mockResolvedValueOnce({
       results: [{ domain: 'notes', type: 'note', id: note.id, status: 'failed', message: '仍待处理', replayed: false, restoreScope: null }],
