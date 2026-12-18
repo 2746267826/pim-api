@@ -1978,10 +1978,13 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
             x.OwnerId == owner.UserId && x.Id == stoppedAsr.AttemptId);
         Assert.Equal("Unknown", blockedAttempt.State);
         Assert.True(blockedAttempt.StopRequested);
+        var retryableAsr = await AsrTaskAsync(owner.UserId, asrTaskId);
+        Assert.True(retryableAsr.StopRequested);
+        Assert.Null(retryableAsr.AttemptId);
 
         var retryAsr = await client.PostAsJsonAsync(
             $"/api/v1/native-notes/asr-tasks/{asrTaskId}/retry",
-            new RetryNoteAsrRequest(Guid.NewGuid(), owner.UserId, stoppedAsr.Revision, [0],
+            new RetryNoteAsrRequest(Guid.NewGuid(), owner.UserId, retryableAsr.Revision, [0],
                 stoppedAsr.Request.Consent, AcknowledgePossibleDuplicateCharge: true));
         Assert.True(retryAsr.StatusCode == HttpStatusCode.OK,
             await retryAsr.Content.ReadAsStringAsync());
