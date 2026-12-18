@@ -361,7 +361,7 @@ public sealed class NativeNoteMcpService(
                 var before = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
                 CheckRevision(before, request.ExpectedRevision);
                 var status = before.Status;
-                await recycle.SoftDeleteAsync(owner, noteId, lockedCt);
+                await recycle.SoftDeleteAsync(owner, noteId, request.ExpectedRevision, lockedCt);
                 var after = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
                 var result = new NativeNoteMcpRecycleDto(
                     after.Status,
@@ -400,7 +400,8 @@ public sealed class NativeNoteMcpService(
                 var before = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
                 CheckRevision(before, request.ExpectedRevision);
                 var deleted = await materials.GetDeletedAsync(owner, noteId, lockedCt);
-                await recycle.RestoreAsync(owner, noteId, deleted?.DeletedAt, lockedCt);
+                await recycle.RestoreAsync(
+                    owner, noteId, deleted?.DeletedAt, request.ExpectedRevision, lockedCt);
                 var after = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
                 var result = new NativeNoteMcpRecycleDto(
                     after.Status,

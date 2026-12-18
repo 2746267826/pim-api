@@ -878,6 +878,38 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task LifecycleWriteComparesTheOriginalRevisionEvenWhenTheClockHasNotAdvanced()
+    {
+        var note = await SeedNoteAsync(_user, "同一时钟下的两次回收");
+        var original = await _materials.GetMcpSnapshotAsync(_user, note.NoteId, 1);
+        var first = await _notes.SoftDeleteAsync(_user, note.NoteId, original.Revision, default);
+        var firstSnapshot = await _materials.GetMcpSnapshotAsync(_user, note.NoteId, 1);
+        await _notes.RestoreAsync(_user, note.NoteId, first.DeletedAt, firstSnapshot.Revision, default);
+        var active = await _materials.GetMcpSnapshotAsync(_user, note.NoteId, 1);
+        Assert.NotEqual(original.Revision, active.Revision);
+        var lateDelete = await Assert.ThrowsAsync<DomainException>(() =>
+            _notes.SoftDeleteAsync(_user, note.NoteId, original.Revision, default));
+        Assert.Equal(40901, lateDelete.ErrorCode);
+        var second = await _notes.SoftDeleteAsync(_user, note.NoteId, active.Revision, default);
+        var secondSnapshot = await _materials.GetMcpSnapshotAsync(_user, note.NoteId, 1);
+        Assert.True(second.DeletedAt > first.DeletedAt);
+        Assert.NotEqual(firstSnapshot.Revision, secondSnapshot.Revision);
+
+        // The old request has read G2's timestamp following its earlier G1 revision check.
+        var lateRestore = await Assert.ThrowsAsync<DomainException>(() =>
+            _notes.RestoreAsync(_user, note.NoteId, second.DeletedAt, firstSnapshot.Revision, default));
+        Assert.Equal(40901, lateRestore.ErrorCode);
+        var stalePurge = await Assert.ThrowsAsync<DomainException>(() =>
+            _notes.PurgeAsync(_user, note.NoteId, first.DeletedAt));
+        Assert.Equal(40901, stalePurge.ErrorCode);
+        var current = await _materials.GetMcpSnapshotAsync(_user, note.NoteId, 1);
+        Assert.Equal(secondSnapshot.Revision, current.Revision);
+        Assert.Equal("Recycled", current.Status);
+        Assert.Equal(second.DeletedAt, (await _materials.GetDeletedAsync(_user, note.NoteId))!.DeletedAt);
+        Assert.Empty(await _db.RecycleBinPurgeIntents.ToListAsync());
+    }
+
+    [Fact]
     public async Task Purge_DoesNotPermanentlyDeleteAnActiveNote()
     {
         var note = await SeedNoteAsync(_user, "仍在使用的笔记");

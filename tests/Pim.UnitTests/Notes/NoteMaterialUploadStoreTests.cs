@@ -1032,6 +1032,83 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task ResultWritesAreAllowedDuringRecycleAndFencedAcrossPurgeAndRestart()
+    {
+        var fixture = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+        var noteId = fixture.Request.NoteId;
+        var deleted = await store.SoftDeleteAsync(_user, noteId);
+        await using (await store.LockResultWriteAsync(_user, noteId, default)) { }
+        await Error(40901, () => store.EnsureNoteActiveAsync(_user, noteId));
+
+        await store.MarkPurgeStartedAsync(_user, noteId, deleted.DeletedAt);
+        await Error(40901, () => Store().LockResultWriteAsync(_user, noteId, default));
+        await store.PurgeDeletedAsync(_user, noteId, deleted.DeletedAt);
+        Assert.True(await store.CompletePurgeAsync(_user, noteId, deleted.DeletedAt));
+        var reopened = Store();
+        await Error(40901, () => reopened.LockResultWriteAsync(_user, noteId, default));
+        await Error(40901, () => reopened.EnsureNoteActiveAsync(_user, noteId));
+        await Error(40901, () => reopened.BeginAsync(_user, fixture.Request));
+        await Error(40401, () => reopened.GetCurrentAsync(_user, noteId));
+        Assert.Empty((await reopened.ListMcpNotesAsync(_user, "All", 0, 50)).Items);
+        await using var otherOwner = await reopened.LockActiveNoteAsync(Guid.NewGuid(), noteId, default);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecyclePausesExpirationOfPartiallyUploadedAudioUntilManualResume(bool viaMcp)
+    {
+        var time = new MutableTime();
+        var store = Store(time);
+        var saved = Fixture.Create(audioSamples: 16_000 * 40);
+        var noteId = saved.Request.NoteId;
+        await store.BeginAsync(_user, saved.Request);
+        await UploadAll(store, saved);
+        await store.CompleteAsync(_user, saved.Request.VersionId);
+        var pending = CloneFixture(saved);
+        var initial = await store.BeginAsync(_user, pending.Request);
+        await UploadPart(store, pending, 5, 0);
+        time.Now = time.Now.AddHours(1);
+        var pause = TimeSpan.FromHours(_options.UploadExpiryHours + 24);
+        if (viaMcp)
+            await store.RecycleAsync(_user, noteId, null);
+        else
+            await store.SoftDeleteAsync(_user, noteId);
+
+        time.Now += pause;
+        var reopened = Store(time);
+        var item = Assert.Single((await reopened.ListMcpNotesAsync(_user, "Recycled", 0, 50)).Items);
+        var readOnly = await reopened.GetForReadOnlyAsync(_user, pending.Request.VersionId);
+        Assert.Equal(new[] { 0 }, readOnly.Upload.Files[5].UploadedParts);
+        await Error(40901, () => UploadPart(reopened, pending, 5, 1));
+        if (viaMcp)
+            await reopened.RestoreAsync(_user, noteId, item.Revision);
+        else
+            Assert.True(await reopened.RestoreSoftDeletedAsync(_user, noteId, item.RecycledAt));
+
+        var resumed = await Store(time).BeginAsync(_user, pending.Request);
+        Assert.Equal(initial.ExpiresAt + pause, resumed.ExpiresAt);
+        Assert.Equal(saved.Request.VersionId, resumed.CurrentVersionId);
+        Assert.Equal(new[] { 0 }, resumed.Files[5].UploadedParts);
+        foreach (var file in resumed.Files)
+        {
+            foreach (var part in Enumerable.Range(0, file.PartCount).Except(file.UploadedParts))
+                await UploadPart(reopened, pending, file.Index, part);
+        }
+        var completed = await reopened.CompleteAsync(_user, pending.Request.VersionId);
+        Assert.True(completed.IsCurrent);
+        using var audio = new MemoryStream();
+        await reopened.ReadFileAsync(_user, pending.Request.VersionId, 5, audio);
+        Assert.Equal(pending.Content[5], audio.ToArray());
+        Assert.Equal(saved.Request.InputJson,
+            (await reopened.GetAsync(_user, saved.Request.VersionId)).InputJson);
+    }
+
+    [Fact]
     public async Task ConcurrentReservationsCannotExceedTheAccountQuota()
     {
         var a = Fixture.Create(); var b = Fixture.Create();

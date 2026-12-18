@@ -42,17 +42,21 @@ public sealed class NativeNoteRecycleService(
 
     public Task<NativeNoteDeletedItem> SoftDeleteAsync(Guid owner, Guid noteId,
         CancellationToken ct = default)
+        => SoftDeleteAsync(owner, noteId, null, ct);
+
+    internal Task<NativeNoteDeletedItem> SoftDeleteAsync(Guid owner, Guid noteId,
+        Guid? expectedRevision, CancellationToken ct)
         => AdvisoryLock.RunAsync(
             db,
             LockKey(owner, noteId),
-            () => SoftDeleteCoreAsync(owner, noteId, ct),
+            () => SoftDeleteCoreAsync(owner, noteId, expectedRevision, ct),
             ct);
 
     private async Task<NativeNoteDeletedItem> SoftDeleteCoreAsync(Guid owner, Guid noteId,
-        CancellationToken ct)
+        Guid? expectedRevision, CancellationToken ct)
     {
         var before = await materials.GetMcpSnapshotAsync(owner, noteId, 1, ct);
-        var deleted = await materials.SoftDeleteAsync(owner, noteId, ct);
+        var deleted = await materials.SoftDeleteAsync(owner, noteId, expectedRevision, ct);
         if (!string.Equals(before.Status, "Recycled", StringComparison.Ordinal))
         {
             audit.Enqueue(new CreateAuditLogRequest(
@@ -87,17 +91,22 @@ public sealed class NativeNoteRecycleService(
     public Task<NativeNoteRecycleResult> RestoreAsync(Guid owner, Guid noteId,
         DateTimeOffset? expectedDeletedAt = null,
         CancellationToken ct = default)
+        => RestoreAsync(owner, noteId, expectedDeletedAt, null, ct);
+
+    internal Task<NativeNoteRecycleResult> RestoreAsync(Guid owner, Guid noteId,
+        DateTimeOffset? expectedDeletedAt, Guid? expectedRevision, CancellationToken ct)
         => AdvisoryLock.RunAsync(
             db,
             LockKey(owner, noteId),
-            () => RestoreCoreAsync(owner, noteId, expectedDeletedAt, ct),
+            () => RestoreCoreAsync(owner, noteId, expectedDeletedAt, expectedRevision, ct),
             ct);
 
     private async Task<NativeNoteRecycleResult> RestoreCoreAsync(Guid owner, Guid noteId,
         DateTimeOffset? expectedDeletedAt,
+        Guid? expectedRevision,
         CancellationToken ct)
     {
-        var deleted = await materials.GetDeletedAsync(owner, noteId, ct);
+        var deleted = await materials.GetDeletedAsync(owner, noteId, expectedRevision, ct);
         if (deleted is null)
         {
             try
@@ -109,7 +118,6 @@ public sealed class NativeNoteRecycleService(
                 throw new DomainException(40401, "笔记不存在或已永久删除");
             }
 
-            await AbandonPendingIntentsAsync(owner, noteId, null, ct);
             if (processingService is not null)
                 await processingService.MarkRestoredAsync(owner, noteId, ct);
             return new NativeNoteRecycleResult(noteId, "笔记", false, "笔记已在笔记库中，无需重复恢复");
@@ -118,8 +126,12 @@ public sealed class NativeNoteRecycleService(
         // A purge worker may have claimed the intent but not yet marked the ledger. Refuse
         // to restore while its lease is live; an expired lease is reclaimed conditionally
         // so that worker cannot renew or complete after the restore wins.
+        EnsureExpectedDeletedAt(deleted.DeletedAt, expectedDeletedAt);
+        if (await materials.IsPurgeStartedAsync(owner, noteId, ct))
+            throw new DomainException(40901, "笔记的永久删除已开始，不能恢复；请重试永久删除");
         await FenceRestoreAgainstActivePurgeAsync(owner, noteId, deleted.DeletedAt, ct);
-        var restored = await materials.RestoreSoftDeletedAsync(owner, noteId, expectedDeletedAt, ct);
+        var restored = await materials.RestoreSoftDeletedAsync(
+            owner, noteId, deleted.DeletedAt, expectedRevision, ct);
         if (!restored)
         {
             try
@@ -131,11 +143,9 @@ public sealed class NativeNoteRecycleService(
                 throw new DomainException(40401, "笔记不存在或已永久删除");
             }
 
-            await AbandonPendingIntentsAsync(owner, noteId, deleted.DeletedAt, ct);
         }
         else
         {
-            await AbandonPendingIntentsAsync(owner, noteId, deleted.DeletedAt, ct);
             audit.Enqueue(new CreateAuditLogRequest(
                 owner,
                 AuditActorType.User,
@@ -153,6 +163,7 @@ public sealed class NativeNoteRecycleService(
             await db.SaveChangesAsync(ct);
         }
 
+        await AbandonPendingIntentAsync(owner, noteId, deleted.DeletedAt, ct);
         if (processingService is not null)
             await processingService.MarkRestoredAsync(owner, noteId, ct);
 
@@ -183,21 +194,15 @@ public sealed class NativeNoteRecycleService(
 
         if (deleted is null)
         {
+            // Only a restore holding the note lock may abandon its own generation.
+            // This lookup may race a newer recycle and must never revoke its lease.
             if (await IsActiveNoteAsync(owner, noteId, ct))
-            {
-                // A failed precheck can leave a pending intent after the user has already
-                // restored the note. Never let that stale intent become a destructive
-                // allowMissingTombstone purge of the active note.
-                await AbandonPendingIntentsAsync(owner, noteId, null, ct);
                 throw new DomainException(40901, "笔记已在笔记库中，不能永久删除；请刷新回收站后重试");
-            }
 
             if (existing is { Phase: RecycleBinPurgePhases.Completed }
                 or { Phase: RecycleBinPurgePhases.DbCommitted })
                 return NoWorkPurgeResult;
 
-            if (existing is { Phase: RecycleBinPurgePhases.Pending })
-                await AbandonPendingIntentsAsync(owner, noteId, existing.ExpectedDeletedAt, ct);
             throw new DomainException(40401, "笔记不存在或已永久删除");
         }
 
@@ -826,19 +831,19 @@ public sealed class NativeNoteRecycleService(
         await db.SaveChangesAsync(ct);
     }
 
-    private async Task AbandonPendingIntentsAsync(
-        Guid owner, Guid noteId, DateTimeOffset? deletionAt, CancellationToken ct)
+    private async Task AbandonPendingIntentAsync(
+        Guid owner, Guid noteId, DateTimeOffset deletionAt, CancellationToken ct)
     {
         try
         {
-            var generation = deletionAt.HasValue ? GenerationKey(deletionAt.Value) : null;
+            var generation = GenerationKey(deletionAt);
             var query = db.RecycleBinPurgeIntents.Where(row =>
                 row.UserId == owner
                 && row.Domain == NoteDomain
                 && row.ItemId == noteId
+                && row.Generation == generation
+                && row.LeaseToken == null
                 && row.Phase == RecycleBinPurgePhases.Pending);
-            if (generation is not null)
-                query = query.Where(row => row.Generation == generation);
 
             var now = DateTimeOffset.UtcNow;
             const string reason = "笔记已恢复；旧永久清理意图已废弃";
