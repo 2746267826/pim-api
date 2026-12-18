@@ -125,15 +125,16 @@ public sealed class FileWriteService
     {
         var (item, provider) = await LoadConnectedItemAsync(itemId, ct);
         var deleteGroupId = Guid.NewGuid();
-        if (provider.Provider != LocalFileProvider.Key || !_db.Database.IsNpgsql())
+        if (!_db.Database.IsNpgsql())
         {
             await DeleteToTrashCoreAsync(item, provider, deleteGroupId, ct);
             return;
         }
 
-        // Take the same lock as the local snapshot before changing the catalog. Keep
-        // the caller's tracked folder and children on success (AdvisoryLock.RunAsync
-        // clears them even on the first attempt). Discard only a failed attempt.
+        // Hold the same provider-scoped lock used by attachment writes, sync and purge
+        // across both the remote trash request and the local catalog commit. Otherwise a
+        // calendar attachment can be saved after the provider accepts the delete but
+        // before the local row records that the item is in trash.
         var key = FileRecycleLock.KeyFor(UserId, provider.Id);
         await _db.Database.CreateExecutionStrategy().ExecuteAsync(async token =>
         {
