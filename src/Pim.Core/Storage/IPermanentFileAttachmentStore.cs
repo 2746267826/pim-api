@@ -6,6 +6,13 @@ namespace Pim.Core.Storage;
 /// </summary>
 public interface IPermanentFileAttachmentStore
 {
+    /// <summary>核实当前引用、来源能力和原件，供调用方在进入不可恢复阶段前检查全部附件。</summary>
+    Task ValidatePurgeAsync(
+        Guid userId,
+        FileAttachmentRef reference,
+        IReadOnlyCollection<Guid> purgingLogIds,
+        CancellationToken ct = default);
+
     Task PurgeAsync(
         Guid userId,
         FileAttachmentRef reference,

@@ -2392,12 +2392,17 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         await SaveLedgerAsync(userId, ledger, ct);
     }
 
-    private async Task<FileStream> LockAsync(Guid userId, CancellationToken ct)
+    // This lock spans attachment reference checks through the final database commit. It
+    // must be distinct from the ledger lock, which is acquired during that same work.
+    internal Task<FileStream> LockAttachmentPurgeAsync(Guid userId, CancellationToken ct) =>
+        LockAsync(userId, ct, "attachment-purge.lock");
+
+    private async Task<FileStream> LockAsync(Guid userId, CancellationToken ct, string lockName = "transaction.lock")
     {
         if (!_options.IsValid()) throw new DomainException(50301, "笔记存储配置无效，请联系管理员");
         var folder = UserFolder(userId);
         Directory.CreateDirectory(folder);
-        var path = Path.Combine(folder, "transaction.lock");
+        var path = Path.Combine(folder, lockName);
         for (var attempt = 0; ; attempt++)
         {
             ct.ThrowIfCancellationRequested();

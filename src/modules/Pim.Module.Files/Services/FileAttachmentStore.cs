@@ -178,8 +178,16 @@ public sealed class FileAttachmentStore(
         }
     }
 
-    public async Task PurgeAsync(Guid userId, FileAttachmentRef reference,
-        IReadOnlyCollection<Guid> purgingLogIds, CancellationToken ct = default)
+    public Task ValidatePurgeAsync(Guid userId, FileAttachmentRef reference,
+        IReadOnlyCollection<Guid> purgingLogIds, CancellationToken ct = default) =>
+        ProcessPurgeAsync(userId, reference, purgingLogIds, validateOnly: true, ct);
+
+    public Task PurgeAsync(Guid userId, FileAttachmentRef reference,
+        IReadOnlyCollection<Guid> purgingLogIds, CancellationToken ct = default) =>
+        ProcessPurgeAsync(userId, reference, purgingLogIds, validateOnly: false, ct);
+
+    private async Task ProcessPurgeAsync(Guid userId, FileAttachmentRef reference,
+        IReadOnlyCollection<Guid> purgingLogIds, bool validateOnly, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         if (userId == Guid.Empty || db.CurrentUserId is { } current && current != userId)
@@ -221,7 +229,7 @@ public sealed class FileAttachmentStore(
                     _ => "外部文件来源"
                 };
                 throw new DomainException(40901,
-                    $"{source} 尚未提供笔记附件的永久清理回执，请在原账号的来源回收站核实后重试");
+                    $"{source} 尚未提供笔记附件的永久清理回执，无法确认清理，已保留笔记和附件记录");
             }
 
             if (provider.Id != LocalFileProvider.IdFor(userId)
@@ -236,7 +244,8 @@ public sealed class FileAttachmentStore(
             var stamp = await AdvisoryLock.RunAsync(files, FileRecycleLock.KeyFor(userId, provider.Id), async () =>
             {
                 var scope = CreateScope();
-                var staged = await local.StageAttachmentPurgeAsync(reference.ObjectKey, scope.InspectAsync, ct);
+                var staged = await local.StageAttachmentPurgeAsync(
+                    reference.ObjectKey, scope.InspectAsync, validateOnly, ct);
                 if (staged is not null) await scope.DeleteIndexAsync(ct);
                 return staged;
             }, ct);

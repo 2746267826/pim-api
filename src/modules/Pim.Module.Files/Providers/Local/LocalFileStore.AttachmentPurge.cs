@@ -8,7 +8,7 @@ internal sealed record LocalAttachmentEvidence(string? Sha256, bool Indexed);
 internal interface ILocalAttachmentPurger
 {
     Task<LocalFilePurgeStamp?> StageAttachmentPurgeAsync(string id,
-        Func<CancellationToken, Task<LocalAttachmentEvidence?>> inspect, CancellationToken ct);
+        Func<CancellationToken, Task<LocalAttachmentEvidence?>> inspect, bool validateOnly, CancellationToken ct);
     Task CompleteAttachmentPurgeAsync(string id, LocalFilePurgeStamp stamp, CancellationToken ct);
 }
 
@@ -17,7 +17,7 @@ public sealed partial class LocalFileStore
     // AI attachments can be live or already trashed. Their stable handle authorizes one
     // file only, even if a containing folder was subsequently moved to the recycle bin.
     internal Task<LocalFilePurgeStamp?> StageAttachmentPurgeAsync(Guid userId, Guid providerId, string id,
-        Func<CancellationToken, Task<LocalAttachmentEvidence?>> inspect, CancellationToken ct) =>
+        Func<CancellationToken, Task<LocalAttachmentEvidence?>> inspect, bool validateOnly, CancellationToken ct) =>
         TransactionAsync<LocalFilePurgeStamp?>(userId, providerId, async entries =>
         {
             if (!Guid.TryParseExact(id, "N", out var handle) || handle.ToString("N") != id || handle == Guid.Empty)
@@ -55,6 +55,8 @@ public sealed partial class LocalFileStore
             var stamp = AttachmentStamp(item);
             if (item.PendingPurge is not null && (!item.Trashed || item.PendingPurge != stamp))
                 throw new DomainException(40901, "笔记附件已在其他文件清理任务中，请在该任务完成后重试");
+            if (validateOnly) return null;
+
             var shared = await IsSharedAsync(entries, id, userId, digest, ct);
             if (item.PendingPurge is null)
             {

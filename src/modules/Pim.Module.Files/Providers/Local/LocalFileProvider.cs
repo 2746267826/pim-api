@@ -77,8 +77,8 @@ public sealed class LocalFileProvider(LocalFileStore store, LocalFileGrants gran
         public Task<LocalTrashGroupEvidence?> GetTrashGroupEvidenceAsync(string id, CancellationToken ct = default) =>
             store.GetTrashGroupEvidenceAsync(User, Provider, id, ct);
         public Task<LocalFilePurgeStamp?> StageAttachmentPurgeAsync(string id,
-            Func<CancellationToken, Task<LocalAttachmentEvidence?>> inspect, CancellationToken ct) =>
-            store.StageAttachmentPurgeAsync(User, Provider, id, inspect, ct);
+            Func<CancellationToken, Task<LocalAttachmentEvidence?>> inspect, bool validateOnly, CancellationToken ct) =>
+            store.StageAttachmentPurgeAsync(User, Provider, id, inspect, validateOnly, ct);
         public Task CompleteAttachmentPurgeAsync(string id, LocalFilePurgeStamp stamp, CancellationToken ct) =>
             store.CompleteAttachmentPurgeAsync(User, Provider, id, stamp, ct);
         public async Task<string> CreateFolderAsync(RemoteFolderRef parent, string name, CancellationToken ct = default) =>

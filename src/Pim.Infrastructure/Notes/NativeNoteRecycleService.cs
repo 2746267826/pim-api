@@ -333,6 +333,22 @@ public sealed class NativeNoteRecycleService(
             if (inventory.Any(log => log.Status == "running" && log.ExecutionExpiresAt > now))
                 throw new DomainException(40901, "笔记的模型调用仍在进行，请等待调用结束后重试永久删除");
             var logIdSet = inventory.Select(log => log.Id).ToArray();
+            var images = logIdSet.Length == 0
+                ? new List<AiCallImageEntity>()
+                : await db.AiCallImages.Where(row => logIdSet.Contains(row.LogId)).ToListAsync(ct);
+            var audio = logIdSet.Length == 0
+                ? new List<AiCallAudioEntity>()
+                : await db.AiCallAudio.Where(row => logIdSet.Contains(row.LogId)).ToListAsync(ct);
+            var references = AttachmentReferences(images, audio);
+
+            // Two notes can consume the same handle. Serialize their reference checks
+            // until the first note's attachment rows have actually been removed in SQL.
+            await using var attachmentLock = references.Count == 0
+                ? null : await materials.LockAttachmentPurgeAsync(owner, ct);
+            // Check the entire inventory before marking the note or committing staged
+            // suggestions. An unsupported source must leave the note restorable.
+            foreach (var reference in references)
+                await PermanentAttachments.ValidatePurgeAsync(owner, reference, logIdSet, ct);
 
             // Persist inventory and every cleanup handle before any destructive step. If the
             // PostgreSQL commit below rolls back, the retry still knows which task/log rows
@@ -365,30 +381,9 @@ public sealed class NativeNoteRecycleService(
                 : await db.AiRequestLogs
                     .Where(log => log.UserId == owner && logIdSet.Contains(log.Id))
                     .ToListAsync(ct);
-            var images = logIdSet.Length == 0
-                ? new List<AiCallImageEntity>()
-                : await db.AiCallImages.Where(row => logIdSet.Contains(row.LogId)).ToListAsync(ct);
-            var audio = logIdSet.Length == 0
-                ? new List<AiCallAudioEntity>()
-                : await db.AiCallAudio.Where(row => logIdSet.Contains(row.LogId)).ToListAsync(ct);
-
-            if (attachments is not null)
-            {
-                foreach (var row in images.Where(row => row.ObjectKey is not null && row.ProviderKey is not null))
-                {
-                    await attachments.DeleteAsync(
-                        owner,
-                        new FileAttachmentRef(row.ObjectKey!, row.ProviderKey!, row.ProviderId),
-                        ct);
-                }
-                foreach (var row in audio.Where(row => row.ObjectKey is not null && row.ProviderKey is not null))
-                {
-                    await attachments.DeleteAsync(
-                        owner,
-                        new FileAttachmentRef(row.ObjectKey!, row.ProviderKey!, row.ProviderId),
-                        ct);
-                }
-            }
+            // Recheck under each provider's own lock when retiring the actual object.
+            foreach (var reference in references)
+                await PermanentAttachments.PurgeAsync(owner, reference, logIdSet, ct);
 
             await asr.DeleteForNoteAsync(owner, noteId, ct);
             await derived.DeleteNoteAsync(owner, noteId, ct);
@@ -502,6 +497,29 @@ public sealed class NativeNoteRecycleService(
                 intent.Id, leaseToken, error.Message, CancellationToken.None);
             throw;
         }
+    }
+
+    private IPermanentFileAttachmentStore PermanentAttachments =>
+        attachments as IPermanentFileAttachmentStore
+        ?? throw new DomainException(50301, "笔记附件永久清理服务暂不可用，请稍后重试");
+
+    private static HashSet<FileAttachmentRef> AttachmentReferences(
+        List<AiCallImageEntity> images, List<AiCallAudioEntity> audio)
+    {
+        // AI calls describe inputs before storing them. Only an entirely empty handle
+        // means there is no stored object. An incomplete binding cannot authorize deletion.
+        var handles = images.Select(row => (row.ObjectKey, row.ProviderKey, row.ProviderId))
+            .Concat(audio.Select(row => (row.ObjectKey, row.ProviderKey, row.ProviderId)));
+        var references = new HashSet<FileAttachmentRef>();
+        foreach (var (key, provider, account) in handles)
+        {
+            if (key is null && provider is null && account is null) continue;
+            if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(provider)
+                || account is null || account == Guid.Empty)
+                throw new DomainException(40901, "笔记附件缺少原文件账号或条目标识，无法核实永久清理范围");
+            references.Add(new FileAttachmentRef(key, provider, account));
+        }
+        return references;
     }
 
     private Task<RecycleBinPurgeIntentEntity?> FindIntentAsync(

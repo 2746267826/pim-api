@@ -221,7 +221,7 @@ public sealed class PermanentFileAttachmentStoreTests : IDisposable
         Assert.Equal(image.BlobPath, audio.BlobPath);
         var entry = await _local.GetAsync(_owner, Account, image.Reference.ObjectKey);
         var stamp = await _local.StageAttachmentPurgeAsync(_owner, Account, entry.Id,
-            _ => Task.FromResult<LocalAttachmentEvidence?>(new(entry.BlobKey, false)), default);
+            _ => Task.FromResult<LocalAttachmentEvidence?>(new(entry.BlobKey, false)), validateOnly: false, default);
 
         await PurgeAsync(audio);
         Assert.True(File.Exists(image.BlobPath));

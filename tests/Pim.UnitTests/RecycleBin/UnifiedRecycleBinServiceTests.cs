@@ -44,6 +44,7 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
     private readonly Guid _user = Guid.Parse("aaaaaaaa-1111-2222-3333-444444444444");
     private readonly Guid _other = Guid.Parse("bbbbbbbb-1111-2222-3333-444444444444");
     private readonly string _root = Path.Combine(Path.GetTempPath(), "pim-q03-tests", Guid.NewGuid().ToString("N"));
+    private readonly DbContextOptions<PimDbContext> _dbOptions;
     private readonly PimDbContext _db;
     private readonly NoteMaterialUploadStore _materials;
     private readonly NoteDerivedStore _derived;
@@ -64,9 +65,10 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         PimDbContext.RegisterModuleAssembly(typeof(CalendarEntity).Assembly);
         PimDbContext.RegisterModuleAssembly(typeof(FileProviderEntity).Assembly);
         PimDbContext.RegisterModuleAssembly(typeof(NoteTaskSuggestionExtractionEntity).Assembly);
-        _db = new PimDbContext(new DbContextOptionsBuilder<PimDbContext>()
+        _dbOptions = new DbContextOptionsBuilder<PimDbContext>()
             .UseInMemoryDatabase("q03-" + Guid.NewGuid())
-            .Options);
+            .Options;
+        _db = new PimDbContext(_dbOptions);
         var noteOptions = Options.Create(new NoteMaterialUploadOptions
         {
             StorageRoot = _root,
@@ -784,6 +786,206 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
             .ToListAsync());
         Assert.Equal("System", log.ActorType);
         Assert.DoesNotContain("保留原稿的笔记", log.MetadataJson);
+    }
+
+    [Fact]
+    public async Task NotePurge_RetriesStoredImageAndAudioWithAllOwningLogsBeforeRemovingTheirHandles()
+    {
+        var note = await SeedNoteAsync(_user, "含图音频的笔记");
+        var asrLog = SeedAiLog("native-note-asr-task", SeedAsrTask(note));
+        var derivedLog = SeedAiLog("native-note-derived-task", SeedDerivedTask(note));
+        await _db.SaveChangesAsync();
+        var account = LocalFileProvider.IdFor(_user);
+        var gate = _providerHarness.Get<FileProviderSyncGate>();
+        var attachments = new FileAttachmentStore(_db, _providerHarness.Sessions, syncGate: gate);
+        var notes = new NativeNoteRecycleService(_db, _materials, _derived, _asr, _audit, attachments);
+        var image = await attachments.StoreAsync(_user, $"ai-calls/{derivedLog.Id:D}/frame.png",
+            new MemoryStream([1, 2]), "image/png", 2);
+        var audio = await attachments.StoreAsync(_user, $"ai-calls/{asrLog.Id:D}/clip.wav",
+            new MemoryStream([3, 4]), "audio/wav", 2);
+        var imageHash = (await _localStore.GetAsync(_user, account, image.ObjectKey)).BlobKey!;
+        var audioHash = (await _localStore.GetAsync(_user, account, audio.ObjectKey)).BlobKey!;
+        var imagePath = _binaries.ObjectPath(_user, ManagedBinaryStore.Files, account, imageHash);
+        var audioPath = _binaries.ObjectPath(_user, ManagedBinaryStore.Files, account, audioHash);
+        foreach (var logId in new[] { asrLog.Id, derivedLog.Id })
+            _db.AiCallImages.Add(new AiCallImageEntity
+            {
+                LogId = logId, ObjectKey = image.ObjectKey, ProviderId = image.ProviderId,
+                ProviderKey = image.ProviderKey, Sha256 = imageHash
+            });
+        _db.AiCallAudio.Add(new AiCallAudioEntity
+        {
+            LogId = asrLog.Id, ObjectKey = audio.ObjectKey, ProviderId = audio.ProviderId,
+            ProviderKey = audio.ProviderKey, Sha256 = audioHash
+        });
+        await _db.SaveChangesAsync();
+        var deleted = await notes.SoftDeleteAsync(_user, note.NoteId);
+
+        Assert.True(gate.TryEnter(account));
+        try
+        {
+            var busy = await Assert.ThrowsAsync<DomainException>(() =>
+                notes.PurgeAsync(_user, note.NoteId, deleted.DeletedAt));
+            Assert.Equal(5335, busy.ErrorCode);
+        }
+        finally { gate.Exit(account); }
+
+        Assert.True(File.Exists(imagePath));
+        Assert.True(File.Exists(audioPath));
+        Assert.Equal(2, await _db.AiCallImages.CountAsync(row => row.ObjectKey == image.ObjectKey));
+        Assert.Equal(audio.ObjectKey, (await _db.AiCallAudio.SingleAsync()).ObjectKey);
+        Assert.Equal(2, await _db.AiRequestLogs.CountAsync());
+        Assert.False(await _db.AuditLogs.AnyAsync(row => row.Action == "recycle_bin.note.purge"));
+        var pending = await _db.RecycleBinPurgeIntents.AsNoTracking().SingleAsync();
+        Assert.Equal(RecycleBinPurgePhases.Pending, pending.Phase);
+        Assert.Null(pending.LeaseToken);
+        Assert.False(await _materials.IsPurgeStartedAsync(_user, note.NoteId));
+
+        var result = await notes.PurgeAsync(_user, note.NoteId, deleted.DeletedAt);
+        Assert.Equal(2, result.AiImages);
+        Assert.Equal(1, result.AiAudio);
+        Assert.False(File.Exists(imagePath));
+        Assert.False(File.Exists(audioPath));
+        Assert.False(await _localStore.TransactionAsync(_user, account, entries =>
+            Task.FromResult(entries.ContainsKey(image.ObjectKey) || entries.ContainsKey(audio.ObjectKey)), false, default));
+        Assert.Empty(await _db.AiCallImages.ToListAsync());
+        Assert.Empty(await _db.AiCallAudio.ToListAsync());
+        Assert.Empty(await _db.AiRequestLogs.ToListAsync());
+        var complete = await _db.RecycleBinPurgeIntents.AsNoTracking().SingleAsync();
+        Assert.Equal(pending.Id, complete.Id);
+        Assert.Equal(RecycleBinPurgePhases.Completed, complete.Phase);
+        Assert.Equal(1, await _db.AuditLogs.CountAsync(row => row.Action == "recycle_bin.note.purge"));
+    }
+
+    [Fact]
+    public async Task NotePurge_RequiresPermanentStorageForRecordedHandles()
+    {
+        var note = await SeedNoteAsync(_user, "未能核实附件来源的笔记");
+        var log = SeedAiLog("native-note-asr-task", SeedAsrTask(note));
+        var row = new AiCallAudioEntity
+        {
+            LogId = log.Id, ObjectKey = "clip", ProviderKey = "google", ProviderId = Guid.NewGuid()
+        };
+        _db.AiCallAudio.Add(row);
+        await _db.SaveChangesAsync();
+        var deleted = await _notes.SoftDeleteAsync(_user, note.NoteId);
+
+        var error = await Assert.ThrowsAsync<DomainException>(() =>
+            _notes.PurgeAsync(_user, note.NoteId, deleted.DeletedAt));
+
+        Assert.Equal(50301, error.ErrorCode);
+        Assert.Equal(row.Id, (await _db.AiCallAudio.SingleAsync()).Id);
+        Assert.Equal(log.Id, (await _db.AiRequestLogs.SingleAsync()).Id);
+        Assert.NotNull(await _materials.GetDeletedAsync(_user, note.NoteId));
+        Assert.False(await _materials.IsPurgeStartedAsync(_user, note.NoteId));
+        Assert.True((await _notes.RestoreAsync(_user, note.NoteId, deleted.DeletedAt)).Changed);
+    }
+
+    [Theory]
+    [InlineData("onedrive")]
+    [InlineData("google")]
+    public async Task NotePurge_VerifiesAllSourcesBeforeDeletingSuggestionsOrLocalBytes(string source)
+    {
+        var note = await SeedNoteAsync(_user, "含多来源附件的笔记");
+        var log = SeedAiLog("native-note-asr-task", SeedAsrTask(note));
+        var attachments = new FileAttachmentStore(_db, _providerHarness.Sessions);
+        var image = await attachments.StoreAsync(_user, $"ai-calls/{log.Id:D}/image.png",
+            new MemoryStream([1, 2]), "image/png", 2);
+        var account = LocalFileProvider.IdFor(_user);
+        var hash = (await _localStore.GetAsync(_user, account, image.ObjectKey)).BlobKey!;
+        var cloud = new FileProviderEntity { UserId = _user, Provider = source, Status = "connected" };
+        var extraction = new NoteTaskSuggestionExtractionEntity
+        {
+            UserId = _user, RequestId = Guid.NewGuid(), NoteId = note.NoteId,
+            ArtifactId = Guid.NewGuid(), ArtifactVersionId = Guid.NewGuid(),
+            Status = NoteTaskSuggestionExtractionStatuses.Succeeded, SourceContentMarkdown = "待保留的正文"
+        };
+        var suggestion = new NoteTaskSuggestionEntity
+        {
+            UserId = _user, ExtractionId = extraction.Id, NoteId = note.NoteId,
+            ArtifactId = extraction.ArtifactId, ArtifactVersionId = extraction.ArtifactVersionId,
+            Title = "待保留的建议"
+        };
+        var audio = new AiCallAudioEntity
+        {
+            LogId = log.Id, ObjectKey = "cloud-clip", ProviderKey = source, ProviderId = cloud.Id
+        };
+        _db.AddRange(cloud, extraction, suggestion, audio, new AiCallImageEntity
+        {
+            LogId = log.Id, ObjectKey = image.ObjectKey, ProviderKey = image.ProviderKey,
+            ProviderId = account, Sha256 = hash
+        });
+        await _db.SaveChangesAsync();
+        var notes = new NativeNoteRecycleService(_db, _materials, _derived, _asr, _audit, attachments,
+            purgeContributors: [new NoteTaskSuggestionPurgeContributor(_db)]);
+        var deleted = await notes.SoftDeleteAsync(_user, note.NoteId);
+
+        var failure = await Assert.ThrowsAsync<DomainException>(() =>
+            notes.PurgeAsync(_user, note.NoteId, deleted.DeletedAt));
+
+        Assert.Contains("永久清理回执", failure.Message);
+        Assert.False(await _materials.IsPurgeStartedAsync(_user, note.NoteId));
+        Assert.True(File.Exists(_binaries.ObjectPath(_user, ManagedBinaryStore.Files, account, hash)));
+        Assert.False((await _localStore.GetAsync(_user, account, image.ObjectKey)).Trashed);
+        Assert.Equal(suggestion.Id, (await _db.Set<NoteTaskSuggestionEntity>().SingleAsync()).Id);
+        Assert.Equal(extraction.Id, (await _db.Set<NoteTaskSuggestionExtractionEntity>().SingleAsync()).Id);
+        Assert.Equal(audio.Id, (await _db.AiCallAudio.SingleAsync()).Id);
+        Assert.Equal(image.ObjectKey, (await _db.AiCallImages.SingleAsync()).ObjectKey);
+        Assert.Equal(log.Id, (await _db.AiRequestLogs.SingleAsync()).Id);
+        Assert.True((await notes.RestoreAsync(_user, note.NoteId, deleted.DeletedAt)).Changed);
+        Assert.Equal(note.NoteId, (await _materials.GetAsync(_user, note.VersionId)).Upload.NoteId);
+    }
+
+    [Fact]
+    public async Task NotePurge_ReleasesSharedHandleOnlyAfterTheOtherNotesReferenceCommit()
+    {
+        var first = await SeedNoteAsync(_user, "第一篇");
+        var second = await SeedNoteAsync(_user, "第二篇");
+        var firstLog = SeedAiLog("native-note-asr-task", SeedAsrTask(first));
+        var secondLog = SeedAiLog("native-note-asr-task", SeedAsrTask(second));
+        var attachments = new FileAttachmentStore(_db, _providerHarness.Sessions);
+        var image = await attachments.StoreAsync(_user, $"ai-calls/{firstLog.Id:D}/shared.png",
+            new MemoryStream([1, 2]), "image/png", 2);
+        var account = LocalFileProvider.IdFor(_user);
+        var digest = (await _localStore.GetAsync(_user, account, image.ObjectKey)).BlobKey!;
+        var blob = _binaries.ObjectPath(_user, ManagedBinaryStore.Files, account, digest);
+        foreach (var log in new[] { firstLog, secondLog })
+            _db.Add(new AiCallImageEntity
+            {
+                LogId = log.Id, ObjectKey = image.ObjectKey, ProviderKey = image.ProviderKey,
+                ProviderId = account, Sha256 = digest
+            });
+        await _db.SaveChangesAsync();
+        var firstDeleted = await _notes.SoftDeleteAsync(_user, first.NoteId);
+        var secondDeleted = await _notes.SoftDeleteAsync(_user, second.NoteId);
+        _db.ChangeTracker.Clear();
+        var secondInventory = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _db.ChangeTracker.Tracked += (_, args) =>
+        {
+            if (args.Entry.Entity is AiCallImageEntity row && row.LogId == secondLog.Id)
+                secondInventory.TrySetResult();
+        };
+        await using var firstDb = new PauseBeforeAttachmentCommit(_dbOptions);
+        var firstNotes = new NativeNoteRecycleService(firstDb, _materials, _derived, _asr,
+            new AuditLogService(firstDb), new FileAttachmentStore(firstDb, _providerHarness.Sessions));
+        var secondNotes = new NativeNoteRecycleService(_db, _materials, _derived, _asr, _audit, attachments);
+        var purging = firstNotes.PurgeAsync(_user, first.NoteId, firstDeleted.DeletedAt);
+        await firstDb.BeforeCommit.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Task<NativeNotePurgeResult> last;
+        try
+        {
+            Assert.True(File.Exists(blob));
+            Assert.Equal(2, await _db.AiCallImages.CountAsync());
+            last = secondNotes.PurgeAsync(_user, second.NoteId, secondDeleted.DeletedAt);
+            // The second request reaches attachment discovery while the first transaction
+            // still owns its reference. It must re-check after the first commit.
+            await secondInventory.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally { firstDb.AllowCommit.TrySetResult(); }
+        await Task.WhenAll(purging, last);
+        Assert.False(File.Exists(blob));
+        Assert.Empty(await _db.AiCallImages.AsNoTracking().ToListAsync());
+        Assert.Equal(2, await _db.AuditLogs.CountAsync(row => row.Action == "recycle_bin.note.purge"));
     }
 
     [Fact]
@@ -1581,6 +1783,22 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
     private sealed class FixedClock(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    private sealed class PauseBeforeAttachmentCommit(DbContextOptions<PimDbContext> options) : PimDbContext(options)
+    {
+        public TaskCompletionSource BeforeCommit { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource AllowCommit { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
+        {
+            if (ChangeTracker.Entries<AiCallImageEntity>().Any(entry => entry.State == EntityState.Deleted))
+            {
+                BeforeCommit.TrySetResult();
+                await AllowCommit.Task.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken);
+            }
+            return await base.SaveChangesAsync(cancellationToken);
+        }
     }
 
     private sealed class ThrowingPurgeContributor : INotePurgeContributor
