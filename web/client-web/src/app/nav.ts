@@ -1,4 +1,5 @@
 import {
+  Activity,
   Bell,
   Calendar,
   CheckSquare,
@@ -62,6 +63,7 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       { to: '/native-notes', label: '笔记', icon: NotebookPen },
       { to: '/files', label: '文件', icon: FolderClosed },
+      { to: '/recycle-bin', label: '回收站', icon: Trash2 },
     ],
   },
   {
@@ -76,7 +78,7 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     label: '系统',
     items: [
-      { to: '/recycle-bin', label: '回收站', icon: Trash2 },
+      { to: '/diagnostics', label: '诊断', icon: Activity },
       { to: '/settings', label: '设置', icon: Settings },
     ],
   },

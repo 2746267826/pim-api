@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Pim.Api.DTOs;
 using Pim.Core.Exceptions;
+using Pim.Core.Notes;
 using Pim.Core.Operations;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
@@ -26,7 +27,7 @@ namespace Pim.Api.Services;
 /// <see cref="FileWriteService"/> / <see cref="LocalFileStore"/>, and calendar items
 /// reuse <see cref="CalendarRecycleBinService"/> restore rules.
 /// </summary>
-public sealed class UnifiedRecycleBinService(
+public sealed class RecycleBinPurgeService(
     PimDbContext db,
     ICurrentUserService currentUser,
     CalendarRecycleBinService calendar,
@@ -34,7 +35,7 @@ public sealed class UnifiedRecycleBinService(
     FileWriteService files,
     LocalFileStore localFiles,
     IAuditLogService audit,
-    ILogger<UnifiedRecycleBinService>? logger = null)
+    ILogger<RecycleBinPurgeService>? logger = null)
 {
     private static readonly TimeSpan OperationLease = TimeSpan.FromMinutes(5);
     private static readonly JsonSerializerOptions ReceiptJson = new(JsonSerializerDefaults.Web);
@@ -129,6 +130,12 @@ public sealed class UnifiedRecycleBinService(
         CancellationToken ct = default) =>
         ExecuteBatchAsync("purge", request, restore: false, ct);
 
+    public Task<RecycleBinBatchReceiptDto> PurgeAsync(
+        RecycleBinPurgeRequest request,
+        CancellationToken ct = default) =>
+        ExecuteBatchAsync("purge", new RecycleBinBatchRequest(request.Items, request.OperationId),
+            restore: false, ct);
+
     private async Task<RecycleBinBatchReceiptDto> ExecuteBatchAsync(
         string action,
         RecycleBinBatchRequest request,
@@ -136,27 +143,27 @@ public sealed class UnifiedRecycleBinService(
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(request);
-        var unique = (request.Items ?? [])
+        var requestItems = request.Items ?? [];
+        var unique = requestItems
             .Where(item => item is not null)
             .Select(item => new RecycleBinItemRef(
                 item.Domain?.Trim().ToLowerInvariant() ?? string.Empty,
                 item.Id,
-                item.ExpectedDeletedAt?.ToUniversalTime()))
+                item.ExpectedDeletedAt.ToUniversalTime()))
             .DistinctBy(item => (item.Domain, item.Id))
             .ToArray();
         if (unique.Length == 0)
             throw new DomainException(40001, "请选择至少一个回收站项目");
         if (unique.Length > 200)
             throw new DomainException(40001, "单次最多处理 200 个回收站项目，请分批提交");
-
-        if (request.OperationId is not { } operationId || operationId == Guid.Empty)
-        {
-            return await RunBatchAsync(
-                action, request, restore, unique, Guid.NewGuid(), null, null, null, ct);
-        }
+        if (requestItems.Any(item => item is null
+                || item.ExpectedDeletedAt == default))
+            throw new DomainException(40001, "每个回收站项目都必须提供 deletedAt 版本令牌");
+        if (request.OperationId == Guid.Empty)
+            throw new DomainException(40001, "批量操作必须提供有效的 operationId");
 
         var payloadHash = PayloadHash(action, request.RestoreAsCopy, unique);
-        var claim = await ClaimOperationAsync(operationId, action, payloadHash, ct);
+        var claim = await ClaimOperationAsync(request.OperationId, action, payloadHash, ct);
         if (claim.Replay is not null)
             return claim.Replay;
 
@@ -169,7 +176,7 @@ public sealed class UnifiedRecycleBinService(
                 restore,
                 unique,
                 claim.Operation.Id,
-                operationId,
+                request.OperationId,
                 claim.Operation.Id,
                 processingToken,
                 ct);
@@ -226,6 +233,12 @@ public sealed class UnifiedRecycleBinService(
             }
             catch (DomainException error)
             {
+                logger?.LogWarning(
+                    "Unified recycle-bin {Action} item failed for {Domain} with code {ErrorCode}: {FailureReason}",
+                    action,
+                    item.Domain,
+                    error.ErrorCode,
+                    SafeFailureReason(error.Message, error.ErrorCode));
                 results.Add(Failed(index, item, action, await TitleAsync(item, ct), error.ErrorCode, error.Message));
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -235,10 +248,11 @@ public sealed class UnifiedRecycleBinService(
             catch (Exception error)
             {
                 logger?.LogWarning(
-                    error,
-                    "Unified recycle-bin item did not reach a confirmed result: {Domain}/{Id}",
+                    "Unified recycle-bin {Action} item did not reach a confirmed result for {Domain} ({FailureType}): {FailureReason}",
+                    action,
                     item.Domain,
-                    item.Id);
+                    error.GetType().Name,
+                    SafeFailureReason(error.Message, 500));
                 results.Add(Failed(
                     index,
                     item,
@@ -467,14 +481,12 @@ public sealed class UnifiedRecycleBinService(
         foreach (var item in items
                      .OrderBy(value => value.Domain, StringComparer.Ordinal)
                      .ThenBy(value => value.Id)
-                     .ThenBy(value => value.ExpectedDeletedAt?.UtcTicks ?? 0))
+                     .ThenBy(value => value.ExpectedDeletedAt.UtcTicks))
         {
             canonical
                 .Append(item.Domain).Append('|')
                 .Append(item.Id.ToString("D")).Append('|')
-                .Append(item.ExpectedDeletedAt is { } expected
-                    ? expected.UtcTicks.ToString(CultureInfo.InvariantCulture)
-                    : string.Empty)
+                .Append(item.ExpectedDeletedAt.UtcTicks.ToString(CultureInfo.InvariantCulture))
                 .Append('\n');
         }
 
@@ -1123,6 +1135,16 @@ public sealed class UnifiedRecycleBinService(
         string message) =>
         new(index, item.Domain, item.Id, title, RecycleBinItemStatuses.Failed,
             action, null, message, errorCode);
+
+    private static string SafeFailureReason(string? message, int errorCode)
+    {
+        var sanitized = string.IsNullOrWhiteSpace(message)
+            ? "未提供具体原因"
+            : NoteErrorSanitizer.SanitizeOperationMessage(message, errorCode);
+        var compact = string.Join(' ', sanitized.Split((char[]?)null,
+            StringSplitOptions.RemoveEmptyEntries));
+        return compact.Length <= 256 ? compact : compact[..256];
+    }
 
     private sealed record CalendarTarget(
         string Type,

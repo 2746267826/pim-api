@@ -25,12 +25,13 @@ using Pim.Module.Files.Providers.Local;
 using Pim.Module.Files.Services;
 using Pim.Module.NoteTaskSuggestions.Entities;
 using Pim.Module.NoteTaskSuggestions.Services;
+using Pim.UnitTests.Api;
 using Pim.UnitTests.Files;
 using Xunit;
 
 namespace Pim.UnitTests.RecycleBin;
 
-public sealed class UnifiedRecycleBinServiceTests : IDisposable
+public sealed class RecycleBinPurgeServiceTests : IDisposable
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -53,9 +54,10 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
     private readonly LocalFileProvider _localProvider;
     private readonly ManagedBinaryStore _binaries;
     private readonly FilesProviderHarness _providerHarness;
-    private readonly UnifiedRecycleBinService _service;
+    private readonly RecycleBinPurgeService _service;
+    private readonly ListLogger<RecycleBinPurgeService> _logger = new();
 
-    public UnifiedRecycleBinServiceTests()
+    public RecycleBinPurgeServiceTests()
     {
         PimDbContext.RegisterModuleAssembly(typeof(CalendarEntity).Assembly);
         PimDbContext.RegisterModuleAssembly(typeof(FileProviderEntity).Assembly);
@@ -99,9 +101,41 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
             new SensitivePathPolicy(null),
             NullLogger<FileWriteService>.Instance,
             clock);
-        _service = new UnifiedRecycleBinService(
+        _service = new RecycleBinPurgeService(
             _db, user, _calendar, _notes, _files, _localStore, _audit,
-            NullLogger<UnifiedRecycleBinService>.Instance);
+            _logger);
+    }
+
+    [Fact]
+    public async Task BatchRestore_LogsSanitizedReasonForPerItemDomainFailure()
+    {
+        var receipt = await _service.RestoreAsync(Batch(
+            (RecycleBinDomains.File, Guid.NewGuid())));
+
+        Assert.Equal(RecycleBinItemStatuses.Failed, Assert.Single(receipt.Items).Status);
+        var log = Assert.Single(_logger.Entries);
+        Assert.Equal(LogLevel.Warning, log.Level);
+        Assert.Contains("FailureReason", log.Message);
+        Assert.Contains("文件不存在", log.Message);
+        Assert.Null(log.Exception);
+    }
+
+    [Fact]
+    public async Task BatchActionsRequireOperationIdentityAndDeletedAtCasTokens()
+    {
+        var noteId = Guid.NewGuid();
+        var missingOperationId = await Assert.ThrowsAsync<DomainException>(() =>
+            _service.RestoreAsync(new RecycleBinBatchRequest(
+                [new RecycleBinItemRef(RecycleBinDomains.Note, noteId, Now)],
+                OperationId: Guid.Empty)));
+        Assert.Equal(40001, missingOperationId.ErrorCode);
+
+        var missingDeletedAt = await Assert.ThrowsAsync<DomainException>(() =>
+            _service.RestoreAsync(new RecycleBinBatchRequest(
+                [new RecycleBinItemRef(RecycleBinDomains.Note, noteId, default)],
+                OperationId: Guid.NewGuid())));
+        Assert.Equal(40001, missingDeletedAt.ErrorCode);
+
     }
 
     [Fact]
@@ -216,7 +250,7 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
     public async Task EmptyBatchIsRejectedInsteadOfReturningAConfusingReceipt()
     {
         await Assert.ThrowsAsync<DomainException>(() =>
-            _service.RestoreAsync(new RecycleBinBatchRequest([])));
+            _service.RestoreAsync(new RecycleBinBatchRequest([], Guid.NewGuid())));
     }
 
     [Fact]
@@ -249,8 +283,9 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
         var note = await SeedNoteAsync(_user, "持久幂等回执笔记");
         await _notes.SoftDeleteAsync(_user, note.NoteId);
         var operationId = Guid.NewGuid();
+        var deleted = await _materials.GetDeletedAsync(_user, note.NoteId);
         var request = new RecycleBinBatchRequest(
-            [new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId)],
+            [new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId, deleted!.DeletedAt)],
             operationId);
 
         var first = await _service.RestoreAsync(request);
@@ -272,10 +307,11 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
         var note = await SeedNoteAsync(_user, "冲突载荷笔记");
         await _notes.SoftDeleteAsync(_user, note.NoteId);
         var operationId = Guid.NewGuid();
+        var deleted = await _materials.GetDeletedAsync(_user, note.NoteId);
 
         var first = await _service.RestoreAsync(new RecycleBinBatchRequest(
         [
-            new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId)
+            new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId, deleted!.DeletedAt)
         ], operationId));
         Assert.Equal(RecycleBinItemStatuses.Success, Assert.Single(first.Items).Status);
 
@@ -290,21 +326,6 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
 
         Assert.Equal(40902, conflict.ErrorCode);
         Assert.Single(await _db.RecycleBinOperations.ToListAsync());
-    }
-
-    [Fact]
-    public async Task BatchRestore_WithoutOperationIdStillMintsANewReceiptPerRequest()
-    {
-        var note = await SeedNoteAsync(_user, "无幂等键笔记");
-        await _notes.SoftDeleteAsync(_user, note.NoteId);
-
-        var first = await _service.RestoreAsync(Batch((RecycleBinDomains.Note, note.NoteId)));
-        var second = await _service.RestoreAsync(Batch((RecycleBinDomains.Note, note.NoteId)));
-
-        Assert.NotEqual(first.ReceiptId, second.ReceiptId);
-        Assert.Null(first.OperationId);
-        Assert.Null(second.OperationId);
-        Assert.Empty(await _db.RecycleBinOperations.ToListAsync());
     }
 
     [Fact]
@@ -372,7 +393,7 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
         [
             new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId, deletedNote!.DeletedAt.AddSeconds(-1)),
             new RecycleBinItemRef(RecycleBinDomains.File, localFile.Id, fileRow.DeletedAt!.Value.AddSeconds(-1))
-        ]));
+        ], Guid.NewGuid()));
 
         Assert.Equal(2, receipt.Failed);
         Assert.All(receipt.Items, item => Assert.Equal(40901, item.ErrorCode));
@@ -396,7 +417,7 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
         var receipt = await _service.RestoreAsync(new RecycleBinBatchRequest(
         [
             new RecycleBinItemRef(RecycleBinDomains.File, localFile.Id, listed.DeletedAt)
-        ]));
+        ], Guid.NewGuid()));
 
         Assert.Equal(RecycleBinItemStatuses.Success, Assert.Single(receipt.Items).Status);
         Assert.False((await _db.Set<FileItemEntity>().SingleAsync(candidate => candidate.Id == localFile.Id)).IsDeleted);
@@ -416,7 +437,7 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
                 RecycleBinDomains.Calendar,
                 evt.Id,
                 evt.DeletedAt!.Value.AddSeconds(-1))
-        ]));
+        ], Guid.NewGuid()));
 
         var result = Assert.Single(receipt.Items);
         Assert.Equal(RecycleBinItemStatuses.Failed, result.Status);
@@ -435,9 +456,9 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
 
         var receipt = await _service.RestoreAsync(new RecycleBinBatchRequest(
         [
-            new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId),
-            new RecycleBinItemRef(RecycleBinDomains.File, localFile.Id)
-        ], RestoreAsCopy: true));
+            new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId, Now),
+            new RecycleBinItemRef(RecycleBinDomains.File, localFile.Id, Now)
+        ], Guid.NewGuid(), RestoreAsCopy: true));
 
         Assert.Equal(2, receipt.Failed);
         Assert.All(receipt.Items, item => Assert.Equal(40001, item.ErrorCode));
@@ -461,8 +482,8 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
         var request = new RecycleBinBatchRequest(
         [
             new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId, deletedNote!.DeletedAt),
-            new RecycleBinItemRef(RecycleBinDomains.File, localFile.Id, fileRow.DeletedAt),
-            new RecycleBinItemRef(RecycleBinDomains.Calendar, evt.Id, evt.DeletedAt)
+            new RecycleBinItemRef(RecycleBinDomains.File, localFile.Id, fileRow.DeletedAt!.Value),
+            new RecycleBinItemRef(RecycleBinDomains.Calendar, evt.Id, evt.DeletedAt!.Value)
         ], Guid.NewGuid());
 
         var first = await _service.PurgeAsync(request);
@@ -529,9 +550,9 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
         var operationId = Guid.NewGuid();
         var request = new RecycleBinBatchRequest(
         [
-            new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId),
-            new RecycleBinItemRef(RecycleBinDomains.File, localFile.Id),
-            new RecycleBinItemRef(RecycleBinDomains.Calendar, evt.Id)
+            new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId, Now),
+            new RecycleBinItemRef(RecycleBinDomains.File, localFile.Id, Now),
+            new RecycleBinItemRef(RecycleBinDomains.Calendar, evt.Id, Now)
         ], operationId);
 
         // Commit every item's destructive work, then rewind the operation row to exactly the
@@ -612,7 +633,7 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
             new RecycleBinItemRef(RecycleBinDomains.Note, foreignNote.NoteId, foreignDeleted!.DeletedAt),
             new RecycleBinItemRef(RecycleBinDomains.File, missingFile, expected),
             new RecycleBinItemRef(RecycleBinDomains.Calendar, missingCalendar, expected)
-        ]));
+        ], Guid.NewGuid()));
 
         Assert.Equal(5, receipt.Failed);
         Assert.All(receipt.Items, item => Assert.Equal(RecycleBinItemStatuses.Failed, item.Status));
@@ -692,7 +713,7 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
                 RecycleBinDomains.File,
                 local.Id,
                 row.DeletedAt!.Value.AddSeconds(-1))
-        ]));
+        ], Guid.NewGuid()));
 
         Assert.Equal("failed", Assert.Single(receipt.Items).Status);
         Assert.NotNull(await _db.Set<FileItemEntity>().SingleOrDefaultAsync(candidate => candidate.Id == local.Id));
@@ -801,7 +822,7 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
                 RecycleBinDomains.Note,
                 note.NoteId,
                 deleted!.DeletedAt)
-        ]));
+        ], Guid.NewGuid()));
         var noTokenRetry = await _service.PurgeAsync(
             Batch((RecycleBinDomains.Note, note.NoteId)));
 
@@ -860,7 +881,7 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
         var withOldToken = await _service.PurgeAsync(new RecycleBinBatchRequest(
         [
             new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId, deleted.DeletedAt)
-        ]));
+        ], Guid.NewGuid()));
         var withoutToken = await _service.PurgeAsync(
             Batch((RecycleBinDomains.Note, note.NoteId)));
         var oldTokenResult = Assert.Single(withOldToken.Items);
@@ -965,7 +986,7 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
         var blocked = await _service.RestoreAsync(new RecycleBinBatchRequest(
         [
             new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId, deleted.DeletedAt)
-        ]));
+        ], Guid.NewGuid()));
         var blockedResult = Assert.Single(blocked.Items);
         Assert.Equal(RecycleBinItemStatuses.Failed, blockedResult.Status);
         Assert.Equal(40901, blockedResult.ErrorCode);
@@ -977,7 +998,7 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
         var restored = await _service.RestoreAsync(new RecycleBinBatchRequest(
         [
             new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId, deleted.DeletedAt)
-        ]));
+        ], Guid.NewGuid()));
         Assert.Equal(RecycleBinItemStatuses.Success, Assert.Single(restored.Items).Status);
         Assert.Equal(note.VersionId,
             (await _materials.GetCurrentAsync(_user, note.NoteId)).Upload.VersionId);
@@ -998,7 +1019,7 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
         var restored = await _service.RestoreAsync(new RecycleBinBatchRequest(
         [
             new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId, deleted.DeletedAt)
-        ]));
+        ], Guid.NewGuid()));
         Assert.Equal(RecycleBinItemStatuses.Success, Assert.Single(restored.Items).Status);
         Assert.Equal(note.VersionId,
             (await _materials.GetCurrentAsync(_user, note.NoteId)).Upload.VersionId);
@@ -1029,7 +1050,7 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
         var purge = await _service.PurgeAsync(new RecycleBinBatchRequest(
         [
             new RecycleBinItemRef(RecycleBinDomains.Note, note.NoteId, deleted.DeletedAt)
-        ]));
+        ], Guid.NewGuid()));
         Assert.Equal(RecycleBinItemStatuses.Success, Assert.Single(purge.Items).Status);
         Assert.Null(await _materials.GetDeletedAsync(_user, note.NoteId));
         await Assert.ThrowsAsync<DomainException>(() => _materials.GetAsync(_user, note.VersionId));
@@ -1177,7 +1198,8 @@ public sealed class UnifiedRecycleBinServiceTests : IDisposable
     }
 
     private RecycleBinBatchRequest Batch(params (string Domain, Guid Id)[] items)
-        => new(items.Select(item => new RecycleBinItemRef(item.Domain, item.Id)).ToArray());
+        => new(items.Select(item => new RecycleBinItemRef(item.Domain, item.Id, Now)).ToArray(),
+            Guid.NewGuid());
 
     private async Task<(Guid NoteId, Guid VersionId)> SeedNoteAsync(Guid owner, string title)
     {

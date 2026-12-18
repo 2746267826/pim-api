@@ -31,11 +31,10 @@ internal sealed class NoteTaskSuggestionExtractionJob(
             extraction.Status is NoteTaskSuggestionExtractionStatuses.Succeeded or
                 NoteTaskSuggestionExtractionStatuses.Failed)
             return;
-        if (materials is not null &&
-            !await materials.IsNoteActiveAsync(owner, extraction.NoteId, ct))
+        if (await IsRecycledAsync(owner, extraction.NoteId, ct))
         {
-            await FailAsync(owner, extractionId, extraction.NoteId, null, "note_deleted",
-                "笔记在回收站中，任务建议不会继续生成；恢复笔记后可重新发起",
+            await FailAsync(owner, extractionId, extraction.NoteId, null, "note_recycled",
+                "笔记在回收站，任务建议提取已停止；恢复后需手动重新发起",
                 extraction.Revision, ct);
             return;
         }
@@ -64,14 +63,6 @@ internal sealed class NoteTaskSuggestionExtractionJob(
 
         try
         {
-            if (materials is not null &&
-                !await materials.IsNoteActiveAsync(owner, extraction.NoteId, ct))
-            {
-                await FailAsync(owner, extractionId, extraction.NoteId, null, "note_deleted",
-                    "笔记在回收站中，任务建议不会继续生成；恢复笔记后可重新发起",
-                    extraction.Revision, ct);
-                return;
-            }
             var result = await model.ExtractAsync(owner, extraction, ct);
             if (result.Status == AiRequestStatus.Running)
                 return;
@@ -80,6 +71,14 @@ internal sealed class NoteTaskSuggestionExtractionJob(
                 await FailAsync(owner, extractionId, extraction.NoteId, result.LogId,
                     "ai_" + result.Status.ToString().ToLowerInvariant(),
                     result.ErrorMessage ?? "文本模型未返回可用的任务建议；不会自动重发",
+                    extraction.Revision, ct);
+                return;
+            }
+            if (await IsRecycledAsync(owner, extraction.NoteId, ct))
+            {
+                await FailAsync(owner, extractionId, extraction.NoteId, result.LogId,
+                    "note_recycled",
+                    "笔记在回收站，任务建议提取已停止；恢复后需手动重新发起",
                     extraction.Revision, ct);
                 return;
             }
@@ -346,4 +345,18 @@ internal sealed class NoteTaskSuggestionExtractionJob(
 
     private static string Trim(string value, int max) =>
         value.Length <= max ? value : value[..max];
+
+    private async Task<bool> IsRecycledAsync(Guid owner, Guid noteId, CancellationToken ct)
+    {
+        if (materials is null) return false;
+        try
+        {
+            return string.Equals(await materials.GetMcpNoteStatusAsync(owner, noteId, ct),
+                "Recycled", StringComparison.Ordinal);
+        }
+        catch (DomainException error) when (error.ErrorCode == 40401)
+        {
+            return false;
+        }
+    }
 }

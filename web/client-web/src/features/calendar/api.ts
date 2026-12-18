@@ -1,5 +1,5 @@
 import { apiDelete, apiGet, apiPost, apiPut, type FetchOptions } from '@/api/client'
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/calendar'
 import { normalizeHabitCadence } from '@/lib/enums'
 import type { PagedResult } from '@/api/types'
 import type {
@@ -100,12 +100,17 @@ function buildTasksQuery(params: TasksPagedParams): string {
   if (params.inbox !== undefined) q.set('inbox', String(params.inbox))
   if (params.search) q.set('search', params.search)
   if (params.calendarId) q.set('calendarId', params.calendarId)
+  if (params.taskBookId) q.set('taskBookId', params.taskBookId)
+  if (params.withoutTaskBook !== undefined) q.set('withoutTaskBook', String(params.withoutTaskBook))
   for (const status of params.status ?? []) q.append('status', status)
   if (params.priority !== undefined) q.set('priority', String(params.priority))
   if (params.plannedFrom) q.set('plannedFrom', params.plannedFrom)
   if (params.plannedTo) q.set('plannedTo', params.plannedTo)
   if (params.dueFrom) q.set('dueFrom', params.dueFrom)
   if (params.dueTo) q.set('dueTo', params.dueTo)
+  if (params.dueToday !== undefined) q.set('dueToday', String(params.dueToday))
+  if (params.plannedToday !== undefined) q.set('plannedToday', String(params.plannedToday))
+  if (params.sortBy) q.set('sortBy', params.sortBy)
   if (params.page) q.set('page', String(params.page))
   if (params.pageSize) q.set('pageSize', String(params.pageSize))
   return q.toString()
@@ -114,9 +119,9 @@ function buildTasksQuery(params: TasksPagedParams): string {
 export const tasksApi = {
   get: (id: string, options?: FetchOptions) =>
     apiGet<TaskResponse>(`/api/v1/calendar/tasks/${id}`, options),
-  listPaged: (params: TasksPagedParams) => {
+  listPaged: (params: TasksPagedParams, options?: FetchOptions) => {
     const q = buildTasksQuery(params)
-    return apiGet<PagedResult<TaskResponse>>(`/api/v1/calendar/tasks${q ? `?${q}` : ''}`)
+    return apiGet<PagedResult<TaskResponse>>(`/api/v1/calendar/tasks${q ? `?${q}` : ''}`, options)
   },
   /** 旧版全量（收件箱侧板用全量+客户端过滤） */
   listAll: (params: { inbox?: boolean } = {}) => {
@@ -212,17 +217,22 @@ export const scheduleApi = {
 /* ── 提醒 ─────────────────────────────────────────────────── */
 
 export const remindersApi = {
-  list: () => apiGet<import('./types').ReminderResponse[]>('/api/v1/calendar/reminders'),
-  snooze: (id: string, scheduledAt?: string) =>
+  list: (options?: FetchOptions) =>
+    apiGet<import('./types').ReminderResponse[]>('/api/v1/calendar/reminders', options),
+  snooze: (id: string, scheduledAt?: string, options?: FetchOptions) =>
     apiPost<import('./types').ReminderResponse>(
       `/api/v1/calendar/reminders/${id}/snooze${scheduledAt ? `?scheduledAt=${encodeURIComponent(scheduledAt)}` : ''}`,
       {},
+      options,
     ),
-  dismiss: (id: string) =>
-    apiPost<import('./types').ReminderResponse>(`/api/v1/calendar/reminders/${id}/dismiss`, {}),
-  action: (id: string, action: string) =>
-    apiPost<import('./types').ReminderActionResponse>(`/api/v1/calendar/reminders/${id}/actions/${action}`, {}),
-  deliveryLog: () => apiGet<import('./types').ReminderDelivery[]>('/api/v1/calendar/reminders/delivery-log'),
+  dismiss: (id: string, options?: FetchOptions) =>
+    apiPost<import('./types').ReminderResponse>(`/api/v1/calendar/reminders/${id}/dismiss`, {}, options),
+  restore: (id: string, options?: FetchOptions) =>
+    apiPost<import('./types').ReminderResponse>(`/api/v1/calendar/reminders/${id}/restore`, {}, options),
+  action: (id: string, action: string, options?: FetchOptions) =>
+    apiPost<import('./types').ReminderActionResponse>(`/api/v1/calendar/reminders/${id}/actions/${action}`, {}, options),
+  deliveryLog: (options?: FetchOptions) =>
+    apiGet<import('./types').ReminderDelivery[]>('/api/v1/calendar/reminders/delivery-log', options),
 }
 
 /* ── 报告 ─────────────────────────────────────────────────── */

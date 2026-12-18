@@ -26,9 +26,18 @@ public class ReminderEntity : ISoftDeletable, IUserOwnedEntity
     [Column("dnd_end")][MaxLength(16)] public string? DoNotDisturbEnd { get; set; }
     [Column("scheduled_at")] public DateTimeOffset ScheduledAt { get; set; }
     [Column("status")][MaxLength(40)] public string Status { get; set; } = "Open";
+    [Column("restore_delivery_state")][MaxLength(16)]
+    public RestoredReminderDeliveryState? RestoreDeliveryState { get; set; }
     [Column("created_at")] public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     [Column("updated_at")] public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
     [Column("deleted_at")] public DateTimeOffset? DeletedAt { get; set; }
 
     public ICollection<ReminderDeliveryEntity> Deliveries { get; set; } = new List<ReminderDeliveryEntity>();
+}
+
+public enum RestoredReminderDeliveryState
+{
+    Pending,
+    Missed,
+    Recorded
 }

@@ -1,11 +1,13 @@
 using Hangfire;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.EntityFrameworkCore;
 using Pim.Api;
 using Pim.Api.Endpoints;
 using Pim.Api.Health;
 using Pim.Api.Infrastructure;
+using Pim.Api.Infrastructure.Http;
 using Pim.Api.Infrastructure.Ops;
 using Pim.Api.Middleware;
 using Pim.Api.Modules.ClientShell;
@@ -16,12 +18,15 @@ using Pim.Api.Tiles;
 using Pim.Core.Caching;
 using Pim.Core.Common;
 using Pim.Core.Today;
+using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Extensions;
 using Pim.Infrastructure.Metrics;
 using Pim.Infrastructure.Operations;
 using Pim.Module.Mcp.Services;
 using Prometheus;
 using Serilog;
+using System.Globalization;
+using System.Threading.RateLimiting;
 
 // --mcp-stdio: dedicated local-process MCP stdio server. Stdout carries ONLY the MCP
 // protocol, so console logs must go to stderr (serilog text writer sink) in that mode.
@@ -41,6 +46,9 @@ var fileSizeLimitBytes = LoggingConfig.ResolveFileSizeLimitBytes(
     Environment.GetEnvironmentVariable("PIM_LOG_FILE_SIZE_LIMIT_BYTES"));
 var rollOnFileSizeLimit = LoggingConfig.ResolveRollOnFileSizeLimit(
     Environment.GetEnvironmentVariable("PIM_LOG_ROLL_ON_FILE_SIZE_LIMIT"), fileSizeLimitBytes);
+var logDirectory = LoggingConfig.ResolveLogDirectory(
+    builder.Configuration["Logging:LogDir"]
+    ?? Environment.GetEnvironmentVariable(LoggingConfig.LogDirectoryEnvironmentVariable));
 
 // 日志级别不再硬编码：PIM_LOG_LEVEL > Logging:LogLevel:Default > Information（默认生产可用档），
 // EF 内务类别（ChangeTracking / Database.Command）默认抬到 Warning 且可配置覆盖。
@@ -50,7 +58,7 @@ var loggingLevels = LoggingConfig.ResolveLevels(builder.Configuration);
 Log.Logger = LoggingConfig.CreateLoggerConfiguration(
         loggingLevels,
         new LoggingConfig.LoggingSinkOptions(
-            LoggingConfig.DefaultLogFilePath,
+            LoggingConfig.ResolveLogFilePath(logDirectory),
             retainedFiles,
             fileSizeLimitBytes,
             rollOnFileSizeLimit,
@@ -104,6 +112,9 @@ builder.Services.AddSwaggerGen(c =>
     // Native-note material download streams immutable source bytes with an integrity header.
     // Document the actual binary schema and headers so generated Windows clients can consume it.
     c.OperationFilter<Pim.Api.Infrastructure.OpenApi.NoteMaterialFileContentOperationFilter>();
+    // Native-note MCP packages are range-capable ZIP streams; 206/416 and integrity headers
+    // cannot be inferred from Results.File.
+    c.OperationFilter<Pim.Api.Infrastructure.OpenApi.NoteMcpPackageContentOperationFilter>();
     // Batch upload binds a real [FromForm] StartNoteAsrBatchForm; flatten its typed fields and
     // binary file into the multipart root rather than emitting one nested "form" part.
     c.OperationFilter<Pim.Api.Infrastructure.OpenApi.NoteAsrBatchFormOperationFilter>();
@@ -111,6 +122,10 @@ builder.Services.AddSwaggerGen(c =>
     c.OperationFilter<Pim.Api.Infrastructure.OpenApi.MobileProcessingResponseOperationFilter>();
     // R04：任务列表的重复 status 查询参数（OR 集合 + 四值 enum）超出 Swashbuckle 推断能力。
     c.OperationFilter<Pim.Api.Infrastructure.OpenApi.TaskStatusQueryOperationFilter>();
+    // Q04：传输门禁由中间件统一执行，这里把手写契约与运行时实际返回对齐：
+    // 非豁免操作显式声明 426/42600，文档级扩展记录全局传输头与豁免路径。
+    c.OperationFilter<Pim.Api.Infrastructure.OpenApi.TransportSecurityOperationFilter>();
+    c.DocumentFilter<Pim.Api.Infrastructure.OpenApi.TransportSecurityDocumentFilter>();
     c.DocumentFilter<Pim.Api.Infrastructure.OpenApi.SecuritySchemesDocumentFilter>();
 });
 
@@ -120,6 +135,46 @@ builder.Services.AddHostedService<Pim.Infrastructure.Metrics.MetricsRefreshServi
 
 // Infrastructure
 builder.Services.AddPimInfrastructure(builder.Configuration);
+
+// Q01 / e377：一次性 bootstrap token 只写独立私有启动日志，不进入 OpsLogsService
+// 可读的 PIM_LOG_DIR 文件 sink。显式路径优先；未显式设置时只有生产环境使用默认路径，
+// 测试/开发环境默认关闭，避免测试宿主把凭据写到宿主机固定目录。
+var bootstrapLogPath = LoggingConfig.ResolveBootstrapLogFilePath(
+    Environment.GetEnvironmentVariable(LoggingConfig.BootstrapLogPathEnvironmentVariable),
+    useDefaultWhenUnset: builder.Environment.IsProduction());
+var logBootstrapToken = builder.Configuration.GetValue(
+    "Auth:Setup:LogBootstrapToken", true) && bootstrapLogPath is not null;
+if (logBootstrapToken)
+{
+    // 不能只比较路径字符串：符号链接、目录联接或绑定挂载都可能让两个不同写法
+    // 指向同一实际目录。真实路径解析 + 同目录探针任一失败都拒绝启动。
+    var isolation = BootstrapLogIsolation.Validate(bootstrapLogPath!, logDirectory);
+    if (!isolation.IsIsolated)
+    {
+        Log.Fatal(
+            "PIM_BOOTSTRAP_LOG_PATH 真实文件系统隔离校验失败（{Code}）：{Detail}；私有路径 {BootstrapLogPath}，OpsLogs 目录 {LogDirectory}",
+            isolation.Code,
+            isolation.Detail,
+            bootstrapLogPath,
+            logDirectory);
+        await Log.CloseAndFlushAsync();
+        return 1;
+    }
+    Log.Information(
+        "bootstrap 私有启动日志真实路径隔离校验通过：{RealBootstrapPath}",
+        isolation.RealBootstrapPath);
+}
+builder.Services.AddSingleton<IFirstAdminBootstrapStartupLog>(
+    logBootstrapToken
+        ? new FileFirstAdminBootstrapStartupLog(bootstrapLogPath!)
+        : NullFirstAdminBootstrapStartupLog.Instance);
+if (logBootstrapToken)
+{
+    Log.Information(
+        "首次管理员 bootstrap token 将写入私有启动日志：{BootstrapLogPath}",
+        bootstrapLogPath);
+}
+builder.Services.AddScoped<Pim.Api.Services.NoteMcpCapacityStatusService>();
 builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(options =>
 {
     // Raised only as a parser ceiling. Every endpoint keeps its own finite RequestSizeLimit,
@@ -127,6 +182,33 @@ builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(optio
     options.MultipartBodyLengthLimit = 132L * 1024 * 1024;
 });
 builder.Services.AddPimAuth();
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy(SetupEndpoints.InitializeRateLimitPolicy, httpContext =>
+    {
+        var partitionKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(partitionKey, _ => new FixedWindowRateLimiterOptions
+        {
+            // 一次性 256-bit token 本身不可爆破；限流用于兜住错误配置/脚本重试。
+            PermitLimit = builder.Configuration.GetValue("Auth:Setup:RateLimit:PermitLimit", 10),
+            Window = TimeSpan.FromMinutes(builder.Configuration.GetValue("Auth:Setup:RateLimit:WindowMinutes", 15)),
+            QueueLimit = 0,
+            AutoReplenishment = true
+        });
+    });
+    options.OnRejected = async (context, ct) =>
+    {
+        context.HttpContext.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+        if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+        {
+            context.HttpContext.Response.Headers.RetryAfter =
+                ((int)retryAfter.TotalSeconds).ToString(CultureInfo.InvariantCulture);
+        }
+        await context.HttpContext.Response.WriteAsJsonAsync(
+            ApiResponse<string>.Error(42900, "请求过于频繁，请稍后再试"), ct);
+    };
+});
 builder.Services.AddOptions<Pim.Infrastructure.Notes.NoteMaterialUploadOptions>()
     .Bind(builder.Configuration.GetSection("NativeNotes"))
     .Validate(options => options.IsValid(), "NativeNotes storage configuration is invalid")
@@ -156,12 +238,15 @@ builder.Services.AddSingleton<Pim.Infrastructure.Ai.Asr.Mimo.IMimoBatchClientFac
     Pim.Infrastructure.Ai.Asr.Mimo.MimoBatchClientFactory>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteDerivedService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingService>();
+builder.Services.AddScoped<Pim.Infrastructure.Notes.NativeNoteMcpService>();
+builder.Services.AddScoped<Pim.Infrastructure.Notes.NativeNoteRecycleService>();
+builder.Services.AddScoped<Pim.Api.Endpoints.UnifiedRecycleBinService>();
+builder.Services.AddScoped<Pim.Api.Services.RecycleBinPurgeService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingPreferencesService>();
+builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingTargetPolicyService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingDispatchJob>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteAsrJob>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteDerivedJob>();
-builder.Services.AddScoped<Pim.Infrastructure.Notes.NativeNoteRecycleService>();
-builder.Services.AddScoped<Pim.Api.Services.UnifiedRecycleBinService>();
 builder.Services.AddAggregateResultCaching();
 builder.Services.Configure<OpsOptions>(o =>
 {
@@ -201,11 +286,14 @@ builder.Services.AddCors(options =>
             raw = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5858,http://127.0.0.1:5858";
         }
 
-        var allowedOrigins = raw
-            .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries)
-            .Select(o => o.Trim())
-            .Where(o => !string.IsNullOrWhiteSpace(o))
-            .ToArray();
+        var filteredOrigins = CorsOriginPolicy.Filter(raw);
+        if (filteredOrigins.RejectedOrigins.Count > 0)
+        {
+            // 原始白名单项可能误带账号密码/查询串，日志只记录数量。
+            Log.Warning("CORS 白名单忽略了 {RejectedCount} 个非 HTTPS 或无效来源", filteredOrigins.RejectedOrigins.Count);
+        }
+
+        var allowedOrigins = filteredOrigins.AllowedOrigins.ToArray();
 
         if (allowedOrigins.Length > 0)
         {
@@ -255,9 +343,13 @@ builder.Services.AddScoped<ITodaySectionProvider, PcActivityTodaySectionProvider
 builder.Services.AddScoped<ITodaySectionProvider, PcQualityTodaySectionProvider>();
 builder.Services.AddScoped<ITodaySectionProvider, OperationsHealthTodaySectionProvider>();
 builder.Services.AddScoped<ITodaySectionProvider, ClassificationSuggestionsTodaySectionProvider>();
-builder.Services.AddSingleton<OpsLogsService>();
+// OpsLogsService 即使被误配置为可枚举私有目录，也按真实路径排除私有启动日志；
+// 这是启动校验之外的同进程读取兜底。
+builder.Services.AddSingleton(_ => new OpsLogsService(logDirectory, bootstrapLogPath));
 builder.Services.AddSingleton<SqlAstValidator>();
 builder.Services.AddScoped<OpsDbService>();
+builder.Services.AddScoped<DiagnosticExportService>();
+builder.Services.AddScoped<Pim.Module.Mobile.Diagnostics.DiagnosticRetentionJob>();
 builder.Services.AddSingleton<OpsRateLimiter>();
 builder.Services.AddClientShell(builder.Configuration);
 builder.Services.AddTileServices(builder.Configuration);
@@ -297,12 +389,20 @@ builder.Services.AddSingleton(sp =>
 
 var app = builder.Build();
 
-app.UseForwardedHeaders(new ForwardedHeadersOptions
-{
-    ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
-    KnownProxies = { System.Net.IPAddress.Parse("127.0.0.1"), System.Net.IPAddress.Parse("::1") },
-    KnownNetworks = { new Microsoft.AspNetCore.HttpOverrides.IPNetwork(System.Net.IPAddress.Parse("127.0.0.1"), 32), new Microsoft.AspNetCore.HttpOverrides.IPNetwork(System.Net.IPAddress.Parse("::1"), 128) }
-});
+var forwardedHeadersOptions = ForwardedHeadersConfigurator.Create(
+    builder.Configuration[ForwardedHeadersConfigurator.ConfigurationKey]
+    ?? Environment.GetEnvironmentVariable(ForwardedHeadersConfigurator.EnvironmentVariable),
+    app.Environment.EnvironmentName);
+var transportSecurityOptions = TransportSecurityOptions.FromConfiguration(
+    builder.Configuration,
+    app.Environment);
+Log.Information(
+    "传输安全门禁：EnforceHttps={EnforceHttps}, AllowLoopbackCleartext={AllowLoopbackCleartext}, HstsMaxAgeSeconds={HstsMaxAgeSeconds}",
+    transportSecurityOptions.EnforceHttps,
+    transportSecurityOptions.AllowLoopbackCleartext,
+    transportSecurityOptions.HstsMaxAgeSeconds);
+app.UseForwardedHeaders(forwardedHeadersOptions);
+app.UseMiddleware<RequestSchemeHeaderMiddleware>();
 app.UseMiddleware<CorrelationIdMiddleware>();
 // 指标中间件必须挂在 ExceptionMiddleware 外侧（此处）：它在请求结束时按响应上的
 // StatusCode 打标签，而异常是在 ExceptionMiddleware 里才被转成 502/500 的。
@@ -316,12 +416,18 @@ app.UseSerilogRequestLogging(options =>
     options.MessageTemplate = "{RemoteIpAddress} {RequestMethod} {RequestPath} responded {StatusCode} in {Elapsed:0.000} ms";
 });
 app.UseMiddleware<ExceptionMiddleware>();
+app.UseMiddleware<TransportSecurityMiddleware>(transportSecurityOptions);
 app.UseCors();
 app.UseAuthentication();
 app.UseMiddleware<OpsRateLimitMiddleware>();
 app.UseMiddleware<OpsKeyMiddleware>();
 app.UseMiddleware<McpScopedTokenMiddleware>();
 app.UseAuthorization();
+app.UseMiddleware<DiagnosticRequestSizeMiddleware>();
+// Q01 / e377：关闭判断必须先于限流。库非空时即使同一限流分区配额耗尽，
+// POST /api/setup/initialize 也应返回 404，而不是 429。
+app.UseMiddleware<FirstAdminSetupMiddleware>();
+app.UseRateLimiter();
 try
 {
     app.UseHangfireDashboard("/hangfire", new DashboardOptions
@@ -406,78 +512,29 @@ catch (Exception ex)
     Log.Warning(ex, "Admin bootstrap failed; the API will start but admin-only endpoints may be unreachable.");
 }
 
-// Health check endpoint
-app.MapGet("/health", () => Results.Ok(new HealthResponse("healthy", DateTimeOffset.UtcNow)))
-    .AllowAnonymous()
-    .Produces<HealthResponse>(200)
-    .Produces<ApiResponse<string>>(500);
-
-// Liveness（进程存活）与 Readiness（依赖可用；可选依赖仅 Degraded）
-app.MapHealthChecks("/health/live", new Microsoft.AspNetCore.Diagnostics.HealthChecks.HealthCheckOptions
+// Q01 / e377：空库首次管理员初始化的一次性 token。
+// 只在启动阶段写入私有启动日志，24 小时有效；库非空时不生成，重启且仍为空则轮换并使旧 token 失效。
+// 常规 Serilog / OpsLogs 文件 sink 只记录不含 token 的状态行。
+try
 {
-    Predicate = _ => false
-}).AllowAnonymous();
-app.MapHealthChecks("/health/ready", new Microsoft.AspNetCore.Diagnostics.HealthChecks.HealthCheckOptions
-{
-    Predicate = r => r.Tags.Contains("ready"),
-    ResponseWriter = Pim.Api.Health.PimHealthChecks.WriteReadyResponse
-}).AllowAnonymous();
-
-// Prometheus 指标端点：admin JWT 或 OpsKey（X-PIM-Ops-Key / Bearer）鉴权，不公开
-app.MapMetrics("/metrics").AddEndpointFilter(async (context, next) =>
-{
-    var http = context.HttpContext;
-    if (http.User.IsInRole("admin"))
-        return await next(context);
-
-    var cfg = http.RequestServices.GetRequiredService<IConfiguration>();
-    var validator = new OpsKeyValidator(cfg["PIM_OPS_KEY"] ?? cfg["Ops:Key"]);
-    var key = http.Request.Headers["X-PIM-Ops-Key"].FirstOrDefault();
-    if (string.IsNullOrWhiteSpace(key))
+    using (var scope = app.Services.CreateScope())
     {
-        var auth = http.Request.Headers.Authorization.FirstOrDefault();
-        if (auth?.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) == true)
-            key = auth["Bearer ".Length..];
+        var tokenStore = scope.ServiceProvider
+            .GetRequiredService<Pim.Infrastructure.Auth.IFirstAdminBootstrapTokenStore>();
+        var bootstrapToken = await tokenStore.RotateIfDatabaseEmptyAsync(CancellationToken.None);
+        if (bootstrapToken is not null && logBootstrapToken)
+        {
+            Log.Warning(
+                "首次管理员 bootstrap token 已生成并写入私有启动日志 {BootstrapLogPath}（24 小时有效；库仍为空时重启会重新生成，旧 token 立即作废）。",
+                bootstrapLogPath);
+        }
     }
-    if (validator.HasKeys && validator.IsValid(key))
-        return await next(context);
+}
+catch (Exception ex)
+{
+    Log.Error(ex, "首次管理员 bootstrap token 生成失败；空库将无法完成初始化。");
+}
 
-    return Results.Text("{\"code\":40101,\"message\":\"MetricsAuthRequired\"}", "application/json", statusCode: 401);
-});
-
-// Ops endpoints
-app.MapOpsLogsEndpoints();
-app.MapOpsDbEndpoints();
-app.MapOpsHealthEndpoints();
-
-// Version endpoint — reads AssemblyInformationalVersion at runtime
-app.MapVersionEndpoints();
-
-// Auth endpoints (before modules so they're not auth-protected)
-app.MapAuthEndpoints();
-app.MapAdminEndpoints();
-
-// Search endpoint (uses ISearchProvider from modules)
-app.MapSearchEndpoints();
-app.MapStatusEndpoints();
-app.MapDaemonEndpoints();
-app.MapEndpointEndpoints();
-app.MapOperationsEndpoints();
-app.MapDataReliabilityEndpoints();
-app.MapTodayEndpoints();
-app.MapAiEndpoints();
-app.MapNoteMaterialEndpoints();
-app.MapUnifiedRecycleBinEndpoints();
-app.MapNoteAsrEndpoints();
-app.MapNoteAsrBatchSubmissionEndpoints();
-app.MapNoteAsrReprocessEndpoints();
-app.MapNoteAsrRoutingEndpoints();
-app.MapNoteDerivedEndpoints();
-app.MapNoteProcessingEndpoints();
-app.MapClientShell();
-app.MapTileEndpoints();
-
-// Module endpoints
 moduleRegistry.MapAllEndpoints(app);
 
 // Init modules
@@ -501,6 +558,8 @@ else
 {
     try
     {
+        RecurringJob.AddOrUpdate<Pim.Module.Mobile.Diagnostics.DiagnosticRetentionJob>(
+            "diagnostic-retention", job => job.RunAsync(CancellationToken.None), Cron.Daily);
         RecurringJob.AddOrUpdate<Stage0DiagnosticJob>(
             "stage0-diagnostic",
             job => job.RunAsync(CancellationToken.None),

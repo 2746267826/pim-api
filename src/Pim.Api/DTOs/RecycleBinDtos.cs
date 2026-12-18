@@ -42,12 +42,16 @@ public sealed record RecycleBinPageDto(
 public sealed record RecycleBinItemRef(
     string Domain,
     Guid Id,
-    DateTimeOffset? ExpectedDeletedAt = null);
+    DateTimeOffset ExpectedDeletedAt);
 
 public sealed record RecycleBinBatchRequest(
     IReadOnlyList<RecycleBinItemRef> Items,
-    Guid? OperationId = null,
+    Guid OperationId,
     bool RestoreAsCopy = false);
+
+public sealed record RecycleBinPurgeRequest(
+    IReadOnlyList<RecycleBinItemRef> Items,
+    Guid OperationId);
 
 public sealed record RecycleBinItemResultDto(
     int Index,

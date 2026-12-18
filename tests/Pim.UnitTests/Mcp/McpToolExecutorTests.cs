@@ -688,6 +688,44 @@ public sealed class McpToolExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task GetTasks_ForwardsSharedFiltersToTheSameRestQuery()
+    {
+        CreateExecutor();
+        _routes["GET /api/v1/calendar/tasks"] = new(200, "{\"code\":0,\"data\":{\"items\":[],\"totalCount\":0}}");
+        var book = Guid.NewGuid();
+        await CallTool("get_tasks", new Dictionary<string, JsonElement>
+        {
+            ["statuses"] = Json("[\"NEEDS-ACTION\",\"IN-PROCESS\"]"),
+            ["search"] = Json("\"alpha\""),
+            ["taskBookId"] = Json($"\"{book}\""),
+            ["priority"] = Json("9"),
+            ["plannedFrom"] = Json("\"2026-12-21T00:00:00Z\""),
+            ["plannedTo"] = Json("\"2026-12-21T23:59:59Z\""),
+            ["dueFrom"] = Json("\"2026-12-20T00:00:00Z\""),
+            ["dueTo"] = Json("\"2026-12-20T23:59:59Z\""),
+            ["page"] = Json("2"),
+            ["pageSize"] = Json("10"),
+        });
+
+        var request = Assert.Single(_requests);
+        Assert.Equal("GET", request.Method);
+        Assert.Equal("/api/v1/calendar/tasks", request.Path);
+        var query = request.Query ?? string.Empty;
+        Assert.Contains("status=NEEDS-ACTION", query);
+        Assert.Contains("status=IN-PROCESS", query);
+        Assert.DoesNotContain("statuses=", query);
+        Assert.Contains("search=alpha", query);
+        Assert.Contains($"taskBookId={book}", query);
+        Assert.Contains("priority=9", query);
+        Assert.Contains("plannedFrom=2026-12-21T00%3A00%3A00Z", query);
+        Assert.Contains("plannedTo=2026-12-21T23%3A59%3A59Z", query);
+        Assert.Contains("dueFrom=2026-12-20T00%3A00%3A00Z", query);
+        Assert.Contains("dueTo=2026-12-20T23%3A59%3A59Z", query);
+        Assert.Contains("page=2", query);
+        Assert.Contains("pageSize=10", query);
+    }
+
+    [Fact]
     public async Task CreateEvent_PostBody()
     {
         CreateExecutor(withWritePermission: true);

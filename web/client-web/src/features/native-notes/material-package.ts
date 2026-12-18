@@ -4,6 +4,7 @@ import {
   sha256Hex,
   type MaterialBundle,
   type MaterialDraftBlock,
+  type PhotoPlacement,
   type SupportedPhotoMime,
 } from './material-model'
 
@@ -120,6 +121,11 @@ export async function importAndroidNotePackage(archive: Uint8Array): Promise<Imp
           typeof raw.sha256 !== 'string' || !HASH_PATTERN.test(raw.sha256)) {
         throw new Error('照片块缺少有效 assetId、MIME 或 SHA-256')
       }
+      const placementValue = raw.placement ?? 'inline'
+      if (placementValue !== 'inline' && placementValue !== 'materialOnly') {
+        throw new Error('照片块 placement 无效')
+      }
+      const placement: PhotoPlacement = placementValue
       const path = `assets/${raw.assetId}.${photoExtension(raw.mimeType)}`
       const bytes = requireEntry(entryMap, path)
       if (!bytes.length || bytes.length > MAX_PHOTO_BYTES || await sha256Hex(bytes) !== raw.sha256) {
@@ -127,9 +133,9 @@ export async function importAndroidNotePackage(archive: Uint8Array): Promise<Imp
       }
       if (!hasImageSignature(bytes, raw.mimeType)) throw new Error(`照片文件签名与 MIME 不匹配：${path}`)
       expectedPaths.add(path)
-      const photo = { id: raw.id, kind: 'photo' as const, assetId: raw.assetId, mimeType: raw.mimeType, bytes }
+      const photo = { id: raw.id, kind: 'photo' as const, assetId: raw.assetId, mimeType: raw.mimeType, bytes, placement }
       blocks.push(photo)
-      rendered.push(`![照片](${path})`)
+      if (placement === 'inline') rendered.push(`![照片](${path})`)
       continue
     }
     if (raw.kind === 'ink') {

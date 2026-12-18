@@ -135,7 +135,12 @@ public sealed class FileAttachmentStore(
             var link = await session.Content.GetDownloadUrlAsync(reference.ObjectKey, ct);
             if (link is not null)
             {
-                return link;
+                return FileLinkSecurity.EnsureSecure(
+                    link,
+                    provider.Provider,
+                    "附件直链",
+                    allowRelative: string.Equals(provider.Provider, "local", StringComparison.OrdinalIgnoreCase),
+                    logger);
             }
         }
 

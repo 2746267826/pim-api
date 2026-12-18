@@ -60,6 +60,7 @@ public class CalendarModule : IModule
         services.AddScoped<DataCenterQueryService>();
         services.AddScoped<DataCenterGovernanceService>();
         services.AddScoped<ReminderService>();
+        services.AddScoped<RestoredReminderDeliveryJob>();
         services.AddScoped<ReportService>();
 
         services.AddScoped<ISearchProvider, TaskSearchProvider>();
@@ -354,6 +355,19 @@ public class CalendarModule : IModule
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(500);
 
+        group.MapGet("/habits/{id:guid}/occurrences", async (
+            Guid id,
+            [FromQuery] DateTimeOffset start,
+            [FromQuery] DateTimeOffset end,
+            [FromServices] PlanningModelService svc,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<IReadOnlyList<HabitOccurrenceDto>>.Ok(
+                await svc.ListHabitOccurrencesAsync(id, start, end, ct))))
+        .Produces<ApiResponse<IReadOnlyList<HabitOccurrenceDto>>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(500);
+
         group.MapPost("/habits/{id:guid}/occurrences", async (
             Guid id,
             [FromBody] CreateHabitOccurrenceRequest req,
@@ -464,7 +478,7 @@ public class CalendarModule : IModule
             CancellationToken ct) =>
             Results.Ok(ApiResponse<ReminderResponse>.Ok(await svc.SnoozeAsync(
                 id,
-                scheduledAt ?? DateTimeOffset.UtcNow.AddMinutes(15),
+                scheduledAt,
                 ct))))
         .Produces<ApiResponse<ReminderResponse>>(200)
         .Produces(401)
@@ -476,6 +490,19 @@ public class CalendarModule : IModule
             [FromServices] ReminderService svc,
             CancellationToken ct) =>
             Results.Ok(ApiResponse<ReminderResponse>.Ok(await svc.DismissAsync(id, ct))))
+        .Produces<ApiResponse<ReminderResponse>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(500);
+
+        group.MapPost("/reminders/{id:guid}/restore", async (
+            Guid id,
+            [FromServices] ReminderService svc,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<ReminderResponse>.Ok(await svc.RestoreAsync(id, ct))))
+        .WithSummary("Restore a dismissed reminder in place")
+        .WithDescription("Keeps the ID and scheduled time. Only Dismissed transitions to Open. "
+            + "An expired time is marked isMissed and is excluded from due delivery until rescheduled into the future.")
         .Produces<ApiResponse<ReminderResponse>>(200)
         .Produces(401)
         .Produces<ApiResponse<string>>(400)
@@ -877,14 +904,29 @@ public class CalendarModule : IModule
             [FromQuery] DateTimeOffset? plannedTo,
             [FromQuery] DateTimeOffset? dueFrom,
             [FromQuery] DateTimeOffset? dueTo,
+            [FromQuery] Guid? taskBookId,
+            [FromQuery] bool? withoutTaskBook,
+            [FromQuery] bool? dueToday,
+            [FromQuery] bool? plannedToday,
+            [FromQuery] string? sortBy,
             [FromQuery] int? page,
             [FromQuery] int? pageSize,
             [FromServices] CalendarService svc,
             CancellationToken ct) =>
         {
+            // R04：REST 多选只认重复 status。未声明的旧 statuses 参数单独出现时继续按
+            // 未知参数忽略（兼容对照），但与 status 同时出现必须整单拒绝，不能静默选一个。
+            if (request.Query.ContainsKey("status") && request.Query.ContainsKey("statuses"))
+            {
+                throw new DomainException(
+                    CalendarService.InvalidTaskStatusErrorCode,
+                    "status 与 statuses 不能同时提供；REST 多选请重复 status 参数。");
+            }
+
             if (string.IsNullOrWhiteSpace(search) && calendarId is null && !request.Query.ContainsKey("status") && priority is null
                 && plannedFrom is null && plannedTo is null && dueFrom is null && dueTo is null
-                && page is null && pageSize is null)
+                && taskBookId is null && withoutTaskBook is null && dueToday is null && plannedToday is null
+                && sortBy is null && page is null && pageSize is null)
             {
                 return Results.Ok(ApiResponse<List<TaskResponse>>.Ok(await svc.GetTasksAsync(inbox, ct)));
             }
@@ -899,9 +941,14 @@ public class CalendarModule : IModule
                 plannedTo,
                 dueFrom,
                 dueTo,
+                taskBookId,
                 page ?? 1,
                 pageSize ?? 50,
-                ct);
+                ct,
+                sortBy: sortBy,
+                withoutTaskBook: withoutTaskBook == true,
+                dueToday: dueToday == true,
+                plannedToday: plannedToday == true);
             return Results.Ok(ApiResponse<PagedResult<TaskResponse>>.Ok(result));
         })
         // 双形态 200：同 /events，标注 PagedResult<TaskResponse>（规范形态）。
@@ -1841,13 +1888,22 @@ public class CalendarModule : IModule
                 "Interrupted batch cleanup was skipped because the database is unavailable.");
         }
 
+        var logger = serviceProvider.GetService<ILogger<CalendarModule>>();
+        try
+        {
+            serviceProvider.GetService<IRecurringJobManager>()?.AddOrUpdate<RestoredReminderDeliveryJob>(
+                RestoredReminderDeliveryJob.RecurringId, job => job.RunAsync(CancellationToken.None), Cron.Minutely);
+        }
+        catch (Exception exception)
+        {
+            logger?.LogWarning(exception, "Failed to schedule restored reminder delivery.");
+        }
+
         // Schedule recurring job
         try
         {
             var jobClient = serviceProvider.GetService<IBackgroundJobClient>();
             var recurringJobs = serviceProvider.GetService<IRecurringJobManager>();
-            var logger = serviceProvider.GetService<ILogger<CalendarModule>>();
-
             if (jobClient is null || recurringJobs is null)
             {
                 logger?.LogWarning(

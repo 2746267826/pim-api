@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Pim.Core.Common;
+using Pim.Core.Modules;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Notes;
 using Pim.UnitTests.Api;
@@ -135,11 +136,68 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         var item = Assert.Single(page!.Data!.Items);
         Assert.Equal(fixture.Request.NoteId, item.NoteId);
         Assert.Equal(fixture.Request.VersionId, item.CurrentVersionId);
+        Assert.Equal("研究方法", item.Title);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1), item.CreatedAt);
+        // The fixture only carries a note creation time, so the edit time is unknown.
+        Assert.Null(item.LastModifiedAt);
+        Assert.Equal(1, item.Audio.RecordingCount);
+        Assert.Equal(160, item.Audio.TotalSamples);
+        Assert.Equal(16_000, item.Audio.SampleRate);
+        Assert.Equal(10, item.Audio.TotalDurationMilliseconds);
+        Assert.Equal("Uploaded", item.Processing.UploadPhase);
         var current = await client.GetFromJsonAsync<ApiResponse<NoteMaterialVersionDto>>(
             $"{Root}/{fixture.Request.NoteId}/current");
+        Assert.Equal(current!.Data!.Upload.CreatedAt, item.Processing.UploadCreatedAt);
+        Assert.Equal(NoteProcessingState.PendingProcessing, item.Processing.State);
+        Assert.Equal(NoteProcessingChainState.PendingStart, item.Processing.TranscriptionState);
+        Assert.Equal(NoteProcessingChainState.PendingStart, item.Processing.OrganizationState);
+        var otherPage = await otherClient.GetFromJsonAsync<ApiResponse<NativeNotePageDto>>(
+            Root + "?offset=0&limit=20");
+        Assert.Empty(otherPage!.Data!.Items);
         Assert.Equal(fixture.Request.InputJson, current!.Data!.InputJson);
         Assert.Equal(HttpStatusCode.NotFound,
             (await otherClient.GetAsync($"{Root}/{fixture.Request.NoteId}/current")).StatusCode);
+    }
+
+    [Fact]
+    public async Task ListFallsBackToNoteCreationForNotesWithoutATrustedEditClock()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "notes-list-order");
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var older = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteCreatedAtMillis: 100, inputCreatedAtMillis: 300);
+        var newer = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteCreatedAtMillis: 200, inputCreatedAtMillis: 400);
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        foreach (var fixture in new[] { older, newer })
+        {
+            await store.BeginAsync(owner.UserId, fixture.Request);
+            for (var file = 0; file < fixture.Content.Count; file++)
+            {
+                var bytes = fixture.Content[file];
+                for (var part = 0; part < (bytes.Length + NoteMaterialUploadOptions.PartSizeBytes - 1) /
+                     NoteMaterialUploadOptions.PartSizeBytes; part++)
+                {
+                    var start = part * NoteMaterialUploadOptions.PartSizeBytes;
+                    var chunk = bytes.AsSpan(start,
+                        Math.Min(NoteMaterialUploadOptions.PartSizeBytes, bytes.Length - start)).ToArray();
+                    var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(chunk)).ToLowerInvariant();
+                    await store.UploadPartAsync(owner.UserId, fixture.Request.VersionId, file, part, hash,
+                        new MemoryStream(chunk));
+                }
+            }
+            await store.CompleteAsync(owner.UserId, fixture.Request.VersionId);
+        }
+
+        var page = await client.GetFromJsonAsync<ApiResponse<NativeNotePageDto>>(Root + "?offset=0&limit=20");
+        Assert.Equal(new[] { newer.Request.NoteId, older.Request.NoteId },
+            page!.Data!.Items.Select(item => item.NoteId));
+        // No trustworthy content save clock: the row reads back unknown and the note's own
+        // creation time is used only for the recent-edited comparison.
+        Assert.Null(page.Data.Items[0].LastModifiedAt);
+        Assert.Null(page.Data.Items[1].LastModifiedAt);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(200), page.Data.Items[0].CreatedAt);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(100), page.Data.Items[1].CreatedAt);
     }
 
     [Fact]
@@ -218,6 +276,26 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         huge.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
         response = await client.PutAsync($"{Root}/versions/{fixture.Request.VersionId}/files/0/parts/0?sha256={new string('0', 64)}", huge);
         Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task ActualBeginEndpointRejectsOneSegmentOverThreeHoursBeforeAnyBinaryUpload()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "notes-segment-limit");
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var request = NoteSegmentSampleLimitFixture.Create(
+            NoteSegmentSampleLimitFixture.NewRecording(Guid.NewGuid(), 1,
+                new NoteSegmentSampleLimitFixture.Chunk(1, 1, 86_400_000),
+                new NoteSegmentSampleLimitFixture.Chunk(1, 2, 86_400_001)));
+
+        var response = await client.PostAsJsonAsync(Root + "/versions", request);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var (code, message) = await AuthRegistrationTestHost.ReadErrorAsync(response);
+        Assert.Equal(40001, code);
+        Assert.Equal("单个内部录音段超过三小时上限", message);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await client.GetAsync($"{Root}/versions/{request.VersionId}")).StatusCode);
     }
 
     [Fact]
@@ -376,6 +454,88 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         _ = _factory.Services.GetRequiredService<ISwaggerProvider>();
     }
 
+    [Fact]
+    public async Task RecycledNoteIsReadOnlyAcrossRestSearchAndProcessingSources()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
+            "notes-recycle-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(audioSamples: 16_000);
+        await UploadAllAsync(store, owner.UserId, fixture);
+        var noteId = fixture.Request.NoteId;
+        var versionId = fixture.Request.VersionId;
+
+        var beforeSearch = await SearchNotesAsync(client);
+        Assert.Equal(1, beforeSearch.TotalCount);
+        Assert.Equal(noteId.ToString("D"), Assert.Single(beforeSearch.Items).Id);
+        Assert.Equal(1, await SourceCountAsync(client,
+            "/api/v1/native-notes/asr-tasks/sources"));
+        Assert.Equal(1, await SourceCountAsync(client,
+            "/api/v1/native-notes/derived-tasks/sources"));
+
+        var snapshot = await store.GetMcpSnapshotAsync(owner.UserId, noteId, 1);
+        await store.RecycleAsync(owner.UserId, noteId, snapshot.Revision);
+
+        var page = await client.GetFromJsonAsync<ApiResponse<NativeNotePageDto>>(Root);
+        Assert.Equal(0, page!.Data!.Total);
+        Assert.Equal(HttpStatusCode.Conflict,
+            (await client.GetAsync($"{Root}/{noteId}/current")).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict,
+            (await client.GetAsync($"{Root}/versions/{versionId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict,
+            (await client.GetAsync($"{Root}/versions/{versionId}/bundle")).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict,
+            (await client.GetAsync($"{Root}/{noteId}/versions")).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict,
+            (await client.GetAsync($"{Root}/versions/{versionId}/files/0")).StatusCode);
+
+        var firstFile = fixture.Content[0];
+        var firstPart = firstFile.AsSpan(0,
+            Math.Min(NoteMaterialUploadOptions.PartSizeBytes, firstFile.Length)).ToArray();
+        using (var body = new ByteArrayContent(firstPart))
+        {
+            body.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+            var hash = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(firstPart)).ToLowerInvariant();
+            Assert.Equal(HttpStatusCode.Conflict,
+                (await client.PutAsync(
+                    $"{Root}/versions/{versionId}/files/0/parts/0?sha256={hash}", body)).StatusCode);
+        }
+
+        Assert.Equal(HttpStatusCode.Conflict,
+            (await client.PostAsync($"{Root}/versions/{versionId}/complete", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict,
+            (await client.PostAsJsonAsync($"{Root}/versions/{versionId}/promote",
+                new PromoteNoteMaterialVersionRequest(null))).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict,
+            (await client.PostAsJsonAsync($"{Root}/versions",
+                NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId).Request)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict,
+            (await client.PostAsJsonAsync($"{Root}/versions/{versionId}/clone",
+                new CloneNoteMaterialVersionRequest(null,
+                    NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId).Request))).StatusCode);
+
+        var whileRecycled = await SearchNotesAsync(client);
+        Assert.Equal(0, whileRecycled.TotalCount);
+        Assert.Empty(whileRecycled.Items);
+        Assert.Equal(0, await SourceCountAsync(client,
+            "/api/v1/native-notes/asr-tasks/sources"));
+        Assert.Equal(0, await SourceCountAsync(client,
+            "/api/v1/native-notes/derived-tasks/sources"));
+
+        await store.RestoreAsync(owner.UserId, noteId, null);
+        Assert.Equal(HttpStatusCode.OK,
+            (await client.GetAsync($"{Root}/{noteId}/current")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK,
+            (await client.GetAsync($"{Root}/versions/{versionId}/files/0")).StatusCode);
+        Assert.Equal(1, (await client.GetFromJsonAsync<ApiResponse<NativeNotePageDto>>(Root))!
+            .Data!.Total);
+        Assert.Equal(1, (await SearchNotesAsync(client)).TotalCount);
+        Assert.Equal(1, await SourceCountAsync(client,
+            "/api/v1/native-notes/asr-tasks/sources"));
+    }
+
     public void Dispose()
     {
         _factory.Dispose();
@@ -395,5 +555,43 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         using var output = new MemoryStream();
         await stream.CopyToAsync(output);
         return output.ToArray();
+    }
+
+    private static async Task UploadAllAsync(NoteMaterialUploadStore store, Guid owner,
+        NoteMaterialUploadStoreTests.Fixture fixture)
+    {
+        await store.BeginAsync(owner, fixture.Request);
+        for (var file = 0; file < fixture.Content.Count; file++)
+        {
+            var bytes = fixture.Content[file];
+            for (var offset = 0; offset < bytes.Length;
+                 offset += NoteMaterialUploadOptions.PartSizeBytes)
+            {
+                var chunk = bytes.AsSpan(offset,
+                    Math.Min(NoteMaterialUploadOptions.PartSizeBytes, bytes.Length - offset))
+                    .ToArray();
+                var hash = Convert.ToHexString(
+                    System.Security.Cryptography.SHA256.HashData(chunk)).ToLowerInvariant();
+                await store.UploadPartAsync(owner, fixture.Request.VersionId, file,
+                    offset / NoteMaterialUploadOptions.PartSizeBytes, hash,
+                    new MemoryStream(chunk, writable: false));
+            }
+        }
+        await store.CompleteAsync(owner, fixture.Request.VersionId);
+    }
+
+    private static async Task<GlobalSearchResult> SearchNotesAsync(HttpClient client)
+    {
+        var response = await client.GetFromJsonAsync<ApiResponse<GlobalSearchResult>>(
+            "/api/v1/search/?q=%E7%A0%94%E7%A9%B6%E6%96%B9%E6%B3%95&scope=note");
+        Assert.Equal(0, response!.Code);
+        return response.Data!;
+    }
+
+    private static async Task<int> SourceCountAsync(HttpClient client, string path)
+    {
+        var response = await client.GetFromJsonAsync<ApiResponse<JsonElement>>(path);
+        Assert.Equal(0, response!.Code);
+        return response.Data.GetProperty("total").GetInt32();
     }
 }

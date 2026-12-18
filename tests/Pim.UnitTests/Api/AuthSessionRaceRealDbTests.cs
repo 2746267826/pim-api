@@ -41,13 +41,11 @@ public sealed class AuthSessionRaceRealDbTests
 
     private static WebApplicationFactory<Program> CreateFactory(
         string connectionString,
-        bool allowPublicRegistration = false,
         DbCommandInterceptor? interceptor = null)
         => new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
         {
             b.UseSetting("DisableHangfire", "true").UseSetting("Database:Migrations:FailFast", "false");
             b.UseSetting("GitHub:Repo", "invalid/invalid-test-repo-xyz");
-            b.UseSetting("Auth:AllowPublicRegistration", allowPublicRegistration ? "true" : "false");
             b.ConfigureServices(services =>
             {
                 var descriptor = services.SingleOrDefault(d => d.ServiceType == typeof(DbContextOptions<PimDbContext>));
@@ -132,20 +130,14 @@ public sealed class AuthSessionRaceRealDbTests
             => new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    private static async Task<(Guid UserId, string RefreshToken)> RegisterAsync(HttpClient client, string username)
+    /// <summary>隔离夹具落用户，再走真实登录拿会话（Q01 后不再有公开注册）。</summary>
+    private static async Task<(Guid UserId, string RefreshToken)> CreateUserAndLoginAsync(
+        WebApplicationFactory<Program> factory, string username, string role = "user")
     {
-        var response = await client.PostAsJsonAsync("/api/v1/auth/register", new
-        {
-            username,
-            email = $"{username}@example.com",
-            password = Password
-        });
-        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        var data = doc.RootElement.GetProperty("data");
-        return (
-            Guid.Parse(data.GetProperty("user").GetProperty("id").GetString()!),
-            data.GetProperty("refreshToken").GetString()!);
+        var userId = await AuthRegistrationTestHost.SeedUserAsync(factory, username, role);
+        var session = await AuthRegistrationTestHost.LoginOkAsync(factory, username);
+        Assert.Equal(userId, session.UserId);
+        return (session.UserId, session.RefreshToken);
     }
 
     private static async Task<string> LoginAsync(HttpClient client, string username)
@@ -228,6 +220,24 @@ public sealed class AuthSessionRaceRealDbTests
         return Convert.ToInt32(await command.ExecuteScalarAsync());
     }
 
+    private static async Task<int> CountAdminsAsync(string connectionString)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "SELECT count(*) FROM users WHERE role = 'admin'", connection);
+        return Convert.ToInt32(await command.ExecuteScalarAsync());
+    }
+
+    private static async Task<int> CountConsumedBootstrapTokensAsync(string connectionString)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "SELECT count(*) FROM first_admin_bootstrap_tokens WHERE consumed_at IS NOT NULL", connection);
+        return Convert.ToInt32(await command.ExecuteScalarAsync());
+    }
+
     /// <summary>在不阻塞的前提下确认 blocker 仍持有引导锁。</summary>
     private static async Task<bool> TryAcquireBootstrapLockAsync(string connectionString, long key)
     {
@@ -243,15 +253,15 @@ public sealed class AuthSessionRaceRealDbTests
     }
 
     /// <summary>
-    /// 先打一发必然 400 的注册请求，把路由、JSON 绑定、EF 查询等首次请求开销挡在
+    /// 先打一发必然 400 的初始化请求，把路由、JSON 绑定、EF 查询等首次请求开销挡在
     /// 锁观察窗口之外。载荷只在参数校验阶段失败，不写库，也不改变空库引导语义。
     /// </summary>
-    private static async Task WarmUpRegistrationRouteAsync(HttpClient client)
+    private static async Task WarmUpInitializeRouteAsync(HttpClient client)
     {
-        var response = await client.PostAsJsonAsync("/api/v1/auth/register", new
+        var response = await client.PostAsJsonAsync("/api/setup/initialize", new
         {
+            token = "warmup",
             username = "warmup",
-            email = "warmup@example.com",
             password = "short"
         });
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
@@ -275,83 +285,128 @@ public sealed class AuthSessionRaceRealDbTests
     }
 
     /// <summary>
-    /// 空库引导的并发首注册：两个匿名请求同时看到空库时，**只允许一个**建号。
-    /// 关闭判定是「库非空 → 403」，若第二个请求在第一个提交之后仍建号，
-    /// 核心验收口径（库非空时未登录第三方无法通过公开端点创建账号）就被绕过了。
-    /// 用引导锁做确定性交错：另一条连接先持锁并提交"第一个注册者"，再释放。
+    /// 空库初始化的并发交错：另一个请求先完成建号并提交，等锁的初始化必须按
+    /// 「库已非空 → 404」关闭，绝不能建第二个号。用引导锁做确定性交错。
     /// </summary>
     [SkippableFact]
-    public async Task Bootstrap_SecondConcurrentRegistration_MustBeRefusedWhenRegistrationIsClosed()
+    public async Task Bootstrap_SecondConcurrentInitialization_MustBeRefused()
     {
         RealDbTestConnection.SkipIfUnavailable();
         await using var temp = await TempMigrationDatabase.CreateAsync("auth-race-boot-closed");
+        await temp.MigrateAsync();
         var lockObserver = new AdvisoryLockAttemptObserver(AdvisoryLock.BootstrapRegistrationKey);
-        using var factory = CreateFactory(temp.ConnectionString, interceptor: lockObserver); // 开关缺省＝关闭
+        using var factory = CreateFactory(temp.ConnectionString, interceptor: lockObserver);
         var anon = factory.CreateClient();
-        await WarmUpRegistrationRouteAsync(anon);
+        var token = await AuthRegistrationTestHost.RotateBootstrapTokenAsync(factory);
+        await WarmUpInitializeRouteAsync(anon);
 
         await using var blocker = new NpgsqlConnection(temp.ConnectionString);
         await blocker.OpenAsync();
         await using var tx = await LockKeyAsync(blocker, AdvisoryLock.BootstrapRegistrationKey);
 
         lockObserver.Arm();
-        var registerTask = anon.PostAsJsonAsync("/api/v1/auth/register", new
+        var initializeTask = anon.PostAsJsonAsync("/api/setup/initialize", new
         {
+            token,
             username = "latecomer",
-            email = "latecomer@example.com",
             password = Password
         });
 
-        await AwaitBootstrapLockAttemptAsync(temp.ConnectionString, lockObserver, registerTask);
+        await AwaitBootstrapLockAttemptAsync(temp.ConnectionString, lockObserver, initializeTask);
 
         // 另一个请求刚刚完成引导并提交
         await InsertUserAsync(blocker, tx, "first-admin", "admin");
         await tx.CommitAsync();
 
-        var response = await registerTask;
-        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        Assert.Equal(40304, doc.RootElement.GetProperty("code").GetInt32());
+        var response = await initializeTask;
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
         Assert.Equal(1, await CountUsersAsync(temp.ConnectionString));
     }
 
     /// <summary>
-    /// 同一个交错，但开关为 true：后到的请求应当按「库已非空」处理 ——
-    /// 建号成功但角色是普通 <c>user</c>，**不能**因为"它看到的是空库"而拿到 admin。
+    /// 共享同库的两个进程实例：后启动的实例轮换 token 后，旧 token 必须立即失效；
+    /// 新 token 可跨实例完成初始化（token 状态在数据库，不在进程内）。
     /// </summary>
     [SkippableFact]
-    public async Task Bootstrap_SecondConcurrentRegistration_WithSwitchOn_BecomesPlainUser()
+    public async Task Bootstrap_RestartRotatesToken_AndSharedDatabaseRejectsOldToken()
     {
         RealDbTestConnection.SkipIfUnavailable();
-        await using var temp = await TempMigrationDatabase.CreateAsync("auth-race-boot-open");
-        var lockObserver = new AdvisoryLockAttemptObserver(AdvisoryLock.BootstrapRegistrationKey);
-        using var factory = CreateFactory(
-            temp.ConnectionString, allowPublicRegistration: true, interceptor: lockObserver);
-        var anon = factory.CreateClient();
-        await WarmUpRegistrationRouteAsync(anon);
+        await using var temp = await TempMigrationDatabase.CreateAsync("auth-race-boot-restart");
+        await temp.MigrateAsync();
+        using var factoryA = CreateFactory(temp.ConnectionString);
+        var oldToken = await AuthRegistrationTestHost.RotateBootstrapTokenAsync(factoryA);
 
-        await using var blocker = new NpgsqlConnection(temp.ConnectionString);
-        await blocker.OpenAsync();
-        await using var tx = await LockKeyAsync(blocker, AdvisoryLock.BootstrapRegistrationKey);
+        // 第二个进程启动：空库仍为空 → 启动流程轮换 token；旧 token 不能再被使用。
+        using var factoryB = CreateFactory(temp.ConnectionString);
+        var newToken = await AuthRegistrationTestHost.RotateBootstrapTokenAsync(factoryB);
+        Assert.NotEqual(oldToken, newToken);
 
-        lockObserver.Arm();
-        var registerTask = anon.PostAsJsonAsync("/api/v1/auth/register", new
+        var stale = await factoryA.CreateClient().PostAsJsonAsync("/api/setup/initialize", new
         {
-            username = "latecomer",
-            email = "latecomer@example.com",
+            token = oldToken,
+            username = "stale-admin",
             password = Password
         });
+        Assert.Equal(HttpStatusCode.BadRequest, stale.StatusCode);
+        Assert.Equal(0, await CountUsersAsync(temp.ConnectionString));
 
-        await AwaitBootstrapLockAttemptAsync(temp.ConnectionString, lockObserver, registerTask);
+        var created = await factoryB.CreateClient().PostAsJsonAsync("/api/setup/initialize", new
+        {
+            token = newToken,
+            username = "first-admin",
+            password = Password
+        });
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        Assert.Equal(1, await CountUsersAsync(temp.ConnectionString));
 
-        await InsertUserAsync(blocker, tx, "first-admin", "admin");
-        await tx.CommitAsync();
+        // 另一个进程立刻看到关闭状态；复用新 token 也只能得到 404。
+        var status = await factoryA.CreateClient().GetStringAsync("/api/setup/status");
+        Assert.Contains("\"needsSetup\":false", status, StringComparison.Ordinal);
+        var replay = await factoryB.CreateClient().PostAsJsonAsync("/api/setup/initialize", new
+        {
+            token = newToken,
+            username = "second-admin",
+            password = Password
+        });
+        Assert.Equal(HttpStatusCode.NotFound, replay.StatusCode);
+        Assert.Equal(1, await CountUsersAsync(temp.ConnectionString));
+    }
 
-        var response = await registerTask;
-        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        Assert.Equal("user", doc.RootElement.GetProperty("data").GetProperty("user").GetProperty("role").GetString());
-        Assert.Equal(2, await CountUsersAsync(temp.ConnectionString));
+    /// <summary>真实 PostgreSQL 上并发初始化：同一 token 只能建出一个管理员。</summary>
+    [SkippableFact]
+    public async Task Bootstrap_ConcurrentInitialization_CreatesExactlyOneAdmin()
+    {
+        RealDbTestConnection.SkipIfUnavailable();
+        await using var temp = await TempMigrationDatabase.CreateAsync("auth-race-boot-concurrent");
+        await temp.MigrateAsync();
+        using var factoryA = CreateFactory(temp.ConnectionString);
+        using var factoryB = CreateFactory(temp.ConnectionString);
+        // 两个宿主都先完成启动（启动时各会轮换一次 token），再统一取最终 token；
+        // 否则 factoryB 在并发请求里首次 CreateClient 时才启动，会把刚取的 token 换掉。
+        using var warmA = factoryA.CreateClient();
+        using var warmB = factoryB.CreateClient();
+        var token = await AuthRegistrationTestHost.RotateBootstrapTokenAsync(factoryA);
+
+        var requests = Enumerable.Range(0, 8).Select(async index =>
+        {
+            var client = (index % 2 == 0 ? factoryA : factoryB).CreateClient();
+            var response = await client.PostAsJsonAsync("/api/setup/initialize", new
+            {
+                token,
+                username = $"concurrent-admin-{index}",
+                password = Password
+            });
+            return response.StatusCode;
+        });
+        var statuses = await Task.WhenAll(requests);
+
+        Assert.Equal(1, statuses.Count(status => status == HttpStatusCode.Created));
+        Assert.All(statuses.Where(status => status != HttpStatusCode.Created),
+            status => Assert.True(status is HttpStatusCode.NotFound or HttpStatusCode.BadRequest,
+                $"unexpected status {status}"));
+        Assert.Equal(1, await CountUsersAsync(temp.ConnectionString));
+        Assert.Equal(1, await CountAdminsAsync(temp.ConnectionString));
+        Assert.Equal(1, await CountConsumedBootstrapTokensAsync(temp.ConnectionString));
     }
 
     /// <summary>
@@ -369,7 +424,7 @@ public sealed class AuthSessionRaceRealDbTests
         {
             var response = await registerTask;
             Assert.Fail(
-                $"注册请求在进入引导锁前已完成：HTTP {(int)response.StatusCode} " +
+                $"初始化请求在进入引导锁前已完成：HTTP {(int)response.StatusCode} " +
                 await response.Content.ReadAsStringAsync());
         }
 
@@ -380,7 +435,7 @@ public sealed class AuthSessionRaceRealDbTests
             "端点已执行引导锁命令，但 blocker 并未持有该锁");
         Assert.False(
             registerTask.IsCompleted,
-            "注册请求在引导锁仍被占用时已经完成：端点没有等待引导锁");
+            "初始化请求在引导锁仍被占用时已经完成：端点没有等待引导锁");
     }
 
     [SkippableFact]
@@ -391,7 +446,7 @@ public sealed class AuthSessionRaceRealDbTests
         using var factory = CreateFactory(temp.ConnectionString);
         var anon = factory.CreateClient();
 
-        var user = await RegisterAsync(anon, "race-refresh");
+        var user = await CreateUserAndLoginAsync(factory, "race-refresh");
         var deviceB = await LoginAsync(anon, "race-refresh");
         Assert.Equal(2, await CountLiveSessionsAsync(temp.ConnectionString, user.UserId));
 
@@ -427,7 +482,7 @@ public sealed class AuthSessionRaceRealDbTests
         using var factory = CreateFactory(temp.ConnectionString);
         var anon = factory.CreateClient();
 
-        var user = await RegisterAsync(anon, "race-login");
+        var user = await CreateUserAndLoginAsync(factory, "race-login");
         Assert.Equal(1, await CountLiveSessionsAsync(temp.ConnectionString, user.UserId));
 
         await using var blocker = new NpgsqlConnection(temp.ConnectionString);

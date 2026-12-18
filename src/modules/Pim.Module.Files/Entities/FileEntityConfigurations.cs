@@ -66,6 +66,7 @@ public sealed class FileItemEntityConfiguration : IEntityTypeConfiguration<FileI
         builder.Property(e => e.Permissions).HasColumnName("permissions").HasMaxLength(64);
         builder.Property(e => e.IsDeleted).HasColumnName("is_deleted");
         builder.Property(e => e.DeletedAt).HasColumnName("deleted_at");
+        builder.Property(e => e.DeleteGroupId).HasColumnName("delete_group_id");
         builder.Property(e => e.LastSeenAt).HasColumnName("last_seen_at");
         builder.Property(e => e.CreatedAt).HasColumnName("created_at").HasDefaultValueSql("now()");
         builder.Property(e => e.ModifiedAt).HasColumnName("modified_at").HasDefaultValueSql("now()");
@@ -80,6 +81,7 @@ public sealed class FileItemEntityConfiguration : IEntityTypeConfiguration<FileI
         builder.HasIndex(e => new { e.ProviderId, e.Path });
         builder.HasIndex(e => new { e.ProviderId, e.ParentExternalFileId });
         builder.HasIndex(e => new { e.ProviderId, e.IsDeleted });
+        builder.HasIndex(e => new { e.ProviderId, e.DeleteGroupId });
         // 另有一条不在本模型里的索引：ix_file_items_provider_id_path_pattern
         // (provider_id, path text_pattern_ops)，由迁移 20260923140137_AddFileItemPathPatternIndex
         // 用原生 SQL 建。EF 的模型 API 表达不了 opclass；列表的 path LIKE 'prefix%' 判据在非 C

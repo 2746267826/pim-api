@@ -18,14 +18,14 @@ namespace Pim.UnitTests.RecycleBin;
 
 /// <summary>
 /// Real HTTP host (routing, JSON binding, JWT authorization) on a disposable PostgreSQL
-/// database. Proves the durable operationId receipt replay and 409 payload conflict through
-/// the same endpoint the Web client calls; it is not a browser test.
+/// database. Proves durable purge receipt replay and 409 payload conflict through the same
+/// endpoint the Web client calls; it is not a browser test.
 /// </summary>
 [Trait("DataSource", "RealDb")]
 public sealed class RecycleBinRealDbHttpTests
 {
     [SkippableFact]
-    public async Task Restore_SameOperationIdOverRealHttpAndPostgres_ReplaysReceipt()
+    public async Task Purge_SameOperationIdOverRealHttpAndPostgres_ReplaysReceipt()
     {
         RealDbTestConnection.SkipIfUnavailable();
         PimDbContext.RegisterModuleAssembly(typeof(CalendarEntity).Assembly);
@@ -90,22 +90,23 @@ public sealed class RecycleBinRealDbHttpTests
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
                 "Bearer", jwt.GenerateAccessToken(userId, "q03-http-realdb", "user"));
             var operationId = Guid.NewGuid();
-            var request = new RecycleBinBatchRequest(
+            var request = new RecycleBinPurgeRequest(
             [
                 new RecycleBinItemRef(RecycleBinDomains.Calendar, evt.Id, deletedAt)
             ], operationId);
 
             var firstResponse = await client.PostAsJsonAsync(
-                "/api/v1/recycle-bin/restore", request);
+                "/api/v1/recycle-bin/purge", request);
             Assert.Equal(HttpStatusCode.OK, firstResponse.StatusCode);
             var first = (await firstResponse.Content
                 .ReadFromJsonAsync<ApiResponse<RecycleBinBatchReceiptDto>>())!.Data!;
+            Assert.Equal("purge", first.Action);
             Assert.Equal(RecycleBinItemStatuses.Success, Assert.Single(first.Items).Status);
-            Assert.Null((await temp.Db.Set<EventEntity>().IgnoreQueryFilters()
-                .AsNoTracking().SingleAsync(row => row.Id == evt.Id)).DeletedAt);
+            Assert.False(await temp.Db.Set<EventEntity>().IgnoreQueryFilters()
+                .AsNoTracking().AnyAsync(row => row.Id == evt.Id));
 
             var replayResponse = await client.PostAsJsonAsync(
-                "/api/v1/recycle-bin/restore", request);
+                "/api/v1/recycle-bin/purge", request);
             Assert.Equal(HttpStatusCode.OK, replayResponse.StatusCode);
             var replay = (await replayResponse.Content
                 .ReadFromJsonAsync<ApiResponse<RecycleBinBatchReceiptDto>>())!.Data!;
@@ -116,8 +117,8 @@ public sealed class RecycleBinRealDbHttpTests
                 .CountAsync(row => row.UserId == userId && row.OperationId == operationId));
 
             var conflictResponse = await client.PostAsJsonAsync(
-                "/api/v1/recycle-bin/restore",
-                new RecycleBinBatchRequest(
+                "/api/v1/recycle-bin/purge",
+                new RecycleBinPurgeRequest(
                 [
                     new RecycleBinItemRef(
                         RecycleBinDomains.Calendar,

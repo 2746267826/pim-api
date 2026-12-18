@@ -202,6 +202,29 @@ describe('ASR预设和调用', () => {
     expect(api.asrJobSubmit).not.toHaveBeenCalled()
   }, 10000)
 
+  it.each([
+    ['usage_limit_reached', null, false, true],
+    ['usage_limit_busy', null, false, true],
+    ['usage_limit_busy', '2026-11-01T00:00:01Z', false, false],
+    ['usage_limit_busy', null, true, false],
+    ['usage_limit_unknown', '2026-11-01T00:00:01Z', false, false],
+    ['usage_limit_reached', '2026-11-01T00:00:01Z', false, false],
+    ['upstream_http', '2026-11-01T00:00:01Z', true, false],
+  ] as const)('按原任务回执展示额度等待状态 %s / %s', async (errorCode, finishedAt, attempted, waiting) => {
+    const result = { ...jobResult('Blocked', true, { providerAttempted: attempted }), errorCode, finishedAt }
+    localStorage.setItem(STORAGE_KEYS.asrJobReceipt, JSON.stringify({ owner, clientRequestId: result.clientRequestId }))
+    api.asrJobLookup.mockResolvedValue(result)
+    render(wrap(page()))
+    await screen.findByText('Blocked', {}, { timeout: 6000 })
+    const message = screen.queryByText('因单项额度已达上限，本任务未发送；调整上限或进入新周期后自动继续')
+    expect(Boolean(message)).toBe(waiting && errorCode === 'usage_limit_reached')
+    const leaseMessage = screen.queryByText('同一连接正在处理其他请求，本任务尚未发送，连接空闲且额度允许后自动继续')
+    expect(Boolean(leaseMessage)).toBe(waiting && errorCode === 'usage_limit_busy')
+    expect(Boolean(screen.queryByRole('button', { name: '取消任务' }))).toBe(waiting)
+    expect(api.asrJobLookup).toHaveBeenCalledWith(result.clientRequestId, expect.any(AbortSignal))
+    expect(api.asrJobSubmit).not.toHaveBeenCalled()
+  }, 10000)
+
   it('切换到其他账号会中止旧提交并清除旧账号音频与结果状态', async () => {
     let releaseSubmit: ((value: unknown) => void) | undefined
     api.asrJobSubmit.mockImplementationOnce(() => new Promise((resolve) => { releaseSubmit = resolve }))

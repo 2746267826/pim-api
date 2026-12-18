@@ -231,6 +231,96 @@ public class CalendarTaskPlanningTests
     }
 
     [Fact]
+    public async Task GetTasksPagedAsync_TaskBookFiltersBeforePagingAndCombinesStatusOrWithOwner()
+    {
+        await using var db = CreateDb();
+        var otherUser = Guid.NewGuid();
+        var a1 = new TaskBookEntity { UserId = UserId, Name = "A1" };
+        var a2 = new TaskBookEntity { UserId = UserId, Name = "A2" };
+        var foreignBook = new TaskBookEntity { UserId = otherUser, Name = "B1" };
+        db.AddRange(a1, a2, foreignBook);
+
+        var due = new DateTimeOffset(2026, 11, 24, 8, 0, 0, TimeSpan.Zero);
+        var ids = new[]
+        {
+            Guid.Parse("00000000-0000-0000-0000-000000000001"),
+            Guid.Parse("00000000-0000-0000-0000-000000000002"),
+            Guid.Parse("00000000-0000-0000-0000-000000000003"),
+            Guid.Parse("00000000-0000-0000-0000-000000000004"),
+        };
+        for (var i = 0; i < ids.Length; i++)
+            db.Set<TaskEntity>().Add(new TaskEntity
+            {
+                Id = ids[i], UserId = UserId, Uid = $"a1-{i}@pim", Title = $"A1 open {i}",
+                Status = "NEEDS-ACTION", TaskBookId = a1.Id, Due = due, SortOrder = 0,
+            });
+        db.Set<TaskEntity>().AddRange(
+            new TaskEntity
+            {
+                UserId = UserId, Uid = "a1-done@pim", Title = "A1 done", Status = "COMPLETED",
+                TaskBookId = a1.Id, Due = due, SortOrder = 0,
+            },
+            new TaskEntity
+            {
+                UserId = UserId, Uid = "a2-open@pim", Title = "A2 open", Status = "NEEDS-ACTION",
+                TaskBookId = a2.Id, Due = due, SortOrder = 0,
+            },
+            new TaskEntity
+            {
+                // 同一个任务本 ID 挂在他人任务上：owner 条件仍必须先胜出，不能串号。
+                UserId = otherUser, Uid = "foreign@pim", Title = "Foreign", Status = "NEEDS-ACTION",
+                TaskBookId = a1.Id, Due = due, SortOrder = 0,
+            });
+        await db.SaveChangesAsync();
+        var service = CreateCalendarService(db);
+
+        var first = await service.GetTasksPagedAsync(
+            null, null, null, ["NEEDS-ACTION"], null, null, null, null, null,
+            taskBookId: a1.Id, page: 1, pageSize: 2);
+        var second = await service.GetTasksPagedAsync(
+            null, null, null, ["NEEDS-ACTION"], null, null, null, null, null,
+            taskBookId: a1.Id, page: 2, pageSize: 2);
+
+        Assert.Equal(4, first.TotalCount);
+        Assert.Equal(2, first.TotalPages);
+        Assert.Equal(2, first.Items.Count);
+        Assert.Equal(2, second.Items.Count);
+        Assert.All(first.Items.Concat(second.Items), item =>
+        {
+            Assert.Equal(a1.Id, item.TaskBookId);
+            Assert.Equal("NEEDS-ACTION", item.Status);
+        });
+        Assert.Equal(
+            ids,
+            first.Items.Concat(second.Items).Select(item => item.Id).ToArray());
+
+        var twoStatuses = await service.GetTasksPagedAsync(
+            null, null, null, ["NEEDS-ACTION", "COMPLETED"], null, null, null, null, null,
+            taskBookId: a1.Id, page: 1, pageSize: 100);
+        Assert.Equal(5, twoStatuses.TotalCount);
+        Assert.DoesNotContain(twoStatuses.Items, item => item.Title == "A2 open" || item.Title == "Foreign");
+
+        var foreign = await service.GetTasksPagedAsync(
+            null, null, null, ["NEEDS-ACTION"], null, null, null, null, null,
+            taskBookId: foreignBook.Id, page: 1, pageSize: 100);
+        Assert.Equal(0, foreign.TotalCount);
+        Assert.Empty(foreign.Items);
+    }
+
+    [Fact]
+    public async Task GetTasksPagedAsync_TaskBookStillRejectsInvalidStatus()
+    {
+        await using var db = CreateDb();
+        var service = CreateCalendarService(db);
+
+        var error = await Assert.ThrowsAsync<DomainException>(() => service.GetTasksPagedAsync(
+            null, null, null, ["UNKNOWN"], null, null, null, null, null,
+            taskBookId: Guid.NewGuid()));
+
+        Assert.Equal(CalendarService.InvalidTaskStatusErrorCode, error.ErrorCode);
+    }
+
+    [Fact]
     public async Task BatchUpdateTasksAsync_UpdatesStatusForRequestedTasksOnly()
     {
         await using var db = CreateDb();

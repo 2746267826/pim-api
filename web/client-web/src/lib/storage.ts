@@ -43,6 +43,7 @@ export const STORAGE_KEYS = {
   apiBase: 'pim.apiBase',
   apiBaseHistory: 'pim.apiBaseHistory',
   calendarLayerVisibility: 'pim.calendarLayers',
+  calendarTaskSort: 'pim.calendar.taskSort',
   asrJobReceipt: 'pim.asrJobReceipt',
   fileBrowserMemory: 'pim.fileBrowser',
   /** 文件页当前选中的网盘账号 id（多账号并存时记住选择） */
@@ -56,6 +57,16 @@ export const STORAGE_KEYS = {
   calendarSkin: 'pim.calendarSkin',
   /** 手写画笔上次选择的颜色与粗细（本机偏好） */
   inkBrushPreference: 'pim.inkBrushPreference',
+  /** 原生笔记未提交草稿；动态键按 owner / server / note 隔离。 */
+  nativeNoteDraftPrefix: 'pim.nativeNoteDraft.v1',
+  /** 原生笔记已实际读取内容的离线检索缓存；动态键按 owner / server 隔离。 */
+  nativeNoteSearchCachePrefix: 'pim.nativeNoteSearchCache.v1',
+  /** 客户端失败诊断；只记录方法、路径、状态和关联编号，不记录正文或令牌。 */
+  diagnosticQueuePrefix: 'pim.diagnostics.queue.v1.',
+  diagnosticDevicePrefix: 'pim.diagnostics.device.v1.',
+  /** 本机渲染错误详情，按 API 服务与账号隔离。 */
+  localRenderDiagnosticsPrefix: 'pim.diagnostics.render.v1.',
+  clientDiagnosticLog: 'pim.clientDiagnostics.v1',
 } as const
 
 export function getString(key: string): string | null {

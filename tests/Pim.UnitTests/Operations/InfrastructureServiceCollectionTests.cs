@@ -2,8 +2,10 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.DataProtection.KeyManagement;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using Pim.Infrastructure.Extensions;
+using Pim.Infrastructure.Notes;
 using Xunit;
 
 namespace Pim.UnitTests.Operations;
@@ -33,6 +35,9 @@ public class InfrastructureServiceCollectionTests
 
             services.AddPimInfrastructure(configuration);
 
+            Assert.Contains(services, descriptor =>
+                descriptor.ServiceType == typeof(IHostedService) &&
+                descriptor.ImplementationType == typeof(NoteMcpOperationRetentionSweeper));
             Assert.True(Directory.Exists(keysPath));
 
             using var provider = services.BuildServiceProvider();

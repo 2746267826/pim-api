@@ -95,6 +95,35 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.ToTable("audit_versions");
                 });
 
+            modelBuilder.Entity("Pim.Infrastructure.Auth.FirstAdminBootstrapTokenEntity", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedNever()
+                        .HasColumnType("integer")
+                        .HasColumnName("id");
+
+                    b.Property<DateTimeOffset?>("ConsumedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("consumed_at");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("expires_at");
+
+                    b.Property<byte[]>("TokenHash")
+                        .IsRequired()
+                        .HasColumnType("bytea")
+                        .HasColumnName("token_hash");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("first_admin_bootstrap_tokens");
+                });
+
             modelBuilder.Entity("Pim.Infrastructure.Data.Entities.AiAsrJobEntity", b =>
                 {
                     b.Property<Guid>("Id")
@@ -2272,6 +2301,106 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.ToTable("note_asr_segment_evidence");
                 });
 
+            modelBuilder.Entity("Pim.Infrastructure.Data.Entities.NoteMcpOperationEntity", b =>
+                {
+                    b.Property<Guid>("OwnerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
+                    b.Property<Guid>("RequestId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("request_id");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("completed_at");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<int?>("ErrorCode")
+                        .HasColumnType("integer")
+                        .HasColumnName("error_code");
+
+                    b.Property<string>("ErrorMessage")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("error_message");
+
+                    b.Property<string>("Fingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("fingerprint");
+
+                    b.Property<string>("Message")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("message");
+
+                    b.Property<Guid>("NoteId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("note_id");
+
+                    b.Property<string>("Operation")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("operation");
+
+                    b.Property<string>("OperationId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("operation_id");
+
+                    b.Property<string>("ReceiptStatus")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("receipt_status");
+
+                    b.Property<string>("ResponseJson")
+                        .HasColumnType("text")
+                        .HasColumnName("response_json");
+
+                    b.Property<DateTimeOffset?>("ResponsePurgedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("response_purged_at");
+
+                    b.Property<Guid?>("Revision")
+                        .HasColumnType("uuid")
+                        .HasColumnName("revision");
+
+                    b.Property<string>("State")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("state");
+
+                    b.HasKey("OwnerId", "RequestId");
+
+                    b.HasIndex("OwnerId", "State", "CompletedAt");
+
+                    b.ToTable("note_mcp_operations");
+                });
+
+            modelBuilder.Entity("Pim.Infrastructure.Data.Entities.NoteMcpUsagePublishPendingEntity", b =>
+                {
+                    b.Property<Guid>("OwnerId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
+                    b.Property<DateTimeOffset>("RequestedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("requested_at");
+
+                    b.HasKey("OwnerId");
+
+                    b.ToTable("note_mcp_usage_publish_pending");
+                });
+
             modelBuilder.Entity("Pim.Infrastructure.Data.Entities.NoteProcessingPreferenceEntity", b =>
                 {
                     b.Property<Guid>("OwnerId")
@@ -2289,6 +2418,35 @@ namespace Pim.Infrastructure.Data.Migrations
                         .IsConcurrencyToken()
                         .HasColumnType("uuid")
                         .HasColumnName("revision");
+
+                    b.Property<string>("StandingAuthorizationCostNotice")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)")
+                        .HasColumnName("standing_authorization_cost_notice");
+
+                    b.Property<string>("StandingAuthorizationMaterialScope")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("standing_authorization_material_scope");
+
+                    b.Property<bool>("StandingAuthorizationPossibleChargeAcknowledged")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false)
+                        .HasColumnName("standing_authorization_possible_charge_acknowledged");
+
+                    b.Property<string>("StandingAuthorizationPurpose")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("standing_authorization_purpose");
+
+                    b.Property<Guid?>("StandingAuthorizationRevision")
+                        .HasColumnType("uuid")
+                        .HasColumnName("standing_authorization_revision");
+
+                    b.Property<Guid?>("StandingAuthorizationTargetRevision")
+                        .HasColumnType("uuid")
+                        .HasColumnName("standing_authorization_target_revision");
 
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("timestamp with time zone")
@@ -4453,6 +4611,11 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("character varying(80)")
                         .HasColumnName("related_object_type");
 
+                    b.Property<string>("RestoreDeliveryState")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("restore_delivery_state");
+
                     b.Property<string>("RiskLevel")
                         .IsRequired()
                         .HasMaxLength(80)
@@ -4491,6 +4654,10 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnName("user_id");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("ScheduledAt")
+                        .HasDatabaseName("IX_reminders_restored_pending_due")
+                        .HasFilter("restore_delivery_state = 'Pending' AND deleted_at IS NULL AND status IN ('Open', 'Snoozed')");
 
                     b.HasIndex("RelatedObjectType", "RelatedObjectId");
 
@@ -5327,6 +5494,10 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("deleted_at");
 
+                    b.Property<Guid?>("DeleteGroupId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("delete_group_id");
+
                     b.Property<string>("Etag")
                         .HasMaxLength(255)
                         .HasColumnType("character varying(255)")
@@ -5408,6 +5579,8 @@ namespace Pim.Infrastructure.Data.Migrations
                         .IsUnique();
 
                     b.HasIndex("ProviderId", "IsDeleted");
+
+                    b.HasIndex("ProviderId", "DeleteGroupId");
 
                     b.HasIndex("ProviderId", "ParentExternalFileId");
 
@@ -5838,6 +6011,109 @@ namespace Pim.Infrastructure.Data.Migrations
                         .IsUnique();
 
                     b.ToTable("mcp_clients", (string)null);
+                });
+
+            modelBuilder.Entity("Pim.Module.Mobile.Entities.DiagnosticEventEntity", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<string>("AppVersion")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("app_version");
+
+                    b.Property<string>("AttributesJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("jsonb")
+                        .HasDefaultValue("{}")
+                        .HasColumnName("attributes_json");
+
+                    b.Property<string>("ClientBatchId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("client_batch_id");
+
+                    b.Property<string>("ClientEventId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("client_event_id");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at")
+                        .HasDefaultValueSql("now()");
+
+                    b.Property<string>("DeviceId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("device_id");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("kind");
+
+                    b.Property<string>("Message")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("message");
+
+                    b.Property<DateTimeOffset>("OccurredAtUtc")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("occurred_at_utc");
+
+                    b.Property<string>("OsVersion")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("os_version");
+
+                    b.Property<string>("Platform")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("platform");
+
+                    b.Property<DateTimeOffset>("ReceivedAtUtc")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("received_at_utc")
+                        .HasDefaultValueSql("now()");
+
+                    b.Property<string>("Severity")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("severity");
+
+                    b.Property<string>("StackTrace")
+                        .HasColumnType("text")
+                        .HasColumnName("stack_trace");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserId", "ReceivedAtUtc");
+
+                    b.HasIndex("UserId", "DeviceId", "ClientEventId")
+                        .IsUnique();
+
+                    b.HasIndex("UserId", "DeviceId", "OccurredAtUtc");
+
+                    b.ToTable("diagnostic_events");
                 });
 
             modelBuilder.Entity("Pim.Module.Mobile.Entities.MobileAnalyticsMaterializationEntity", b =>
@@ -6374,16 +6650,36 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnName("created_at")
                         .HasDefaultValueSql("now()");
 
+                    b.Property<DateTimeOffset?>("DeletedAtUtc")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("deleted_at_utc");
+
+                    b.Property<Guid?>("DeletedByUserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("deleted_by_user_id");
+
                     b.Property<string>("DeviceId")
                         .IsRequired()
                         .HasMaxLength(128)
                         .HasColumnType("character varying(128)")
                         .HasColumnName("device_id");
 
+                    b.Property<DateTimeOffset?>("ExcludedAtUtc")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("excluded_at_utc");
+
+                    b.Property<Guid?>("ExcludedByUserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("excluded_by_user_id");
+
                     b.Property<decimal>("HorizontalAccuracyMeters")
                         .HasPrecision(9, 2)
                         .HasColumnType("numeric(9,2)")
                         .HasColumnName("horizontal_accuracy_meters");
+
+                    b.Property<bool>("IsExcluded")
+                        .HasColumnType("boolean")
+                        .HasColumnName("is_excluded");
 
                     b.Property<bool>("IsMock")
                         .HasColumnType("boolean")
@@ -6398,6 +6694,16 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasPrecision(10, 7)
                         .HasColumnType("numeric(10,7)")
                         .HasColumnName("longitude");
+
+                    b.Property<decimal?>("OriginalLatitude")
+                        .HasPrecision(10, 7)
+                        .HasColumnType("numeric(10,7)")
+                        .HasColumnName("original_latitude");
+
+                    b.Property<decimal?>("OriginalLongitude")
+                        .HasPrecision(10, 7)
+                        .HasColumnType("numeric(10,7)")
+                        .HasColumnName("original_longitude");
 
                     b.Property<string>("Provider")
                         .IsRequired()
@@ -6424,6 +6730,13 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("recorded_at_utc");
 
+                    b.Property<int>("Revision")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0)
+                        .HasColumnName("revision");
+
                     b.Property<string>("Source")
                         .IsRequired()
                         .HasMaxLength(64)
@@ -6440,6 +6753,10 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("numeric(9,2)")
                         .HasColumnName("speed_meters_per_second");
 
+                    b.Property<DateTimeOffset?>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
                     b.Property<Guid>("UserId")
                         .HasColumnType("uuid")
                         .HasColumnName("user_id");
@@ -6453,12 +6770,232 @@ namespace Pim.Infrastructure.Data.Migrations
 
                     b.HasIndex("UserId", "DeviceId", "RecordedAtUtc");
 
+                    b.HasIndex("UserId", "IsExcluded", "RecordedAtUtc");
+
                     b.HasIndex("UserId", "Quality", "RecordedAtUtc");
 
                     b.HasIndex("UserId", "DeviceId", "RecordedAtUtc", "Latitude", "Longitude")
                         .IsUnique();
 
                     b.ToTable("mobile_location_points");
+                });
+
+            modelBuilder.Entity("Pim.Module.Mobile.Entities.MobileLocationPointRevisionEntity", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<Guid>("ActorUserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("actor_user_id");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at")
+                        .HasDefaultValueSql("now()");
+
+                    b.Property<string>("DeviceId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("device_id");
+
+                    b.Property<bool?>("ExcludedAfter")
+                        .HasColumnType("boolean")
+                        .HasColumnName("excluded_after");
+
+                    b.Property<bool?>("ExcludedBefore")
+                        .HasColumnType("boolean")
+                        .HasColumnName("excluded_before");
+
+                    b.Property<decimal?>("NewLatitude")
+                        .HasPrecision(10, 7)
+                        .HasColumnType("numeric(10,7)")
+                        .HasColumnName("new_latitude");
+
+                    b.Property<decimal?>("NewLongitude")
+                        .HasPrecision(10, 7)
+                        .HasColumnType("numeric(10,7)")
+                        .HasColumnName("new_longitude");
+
+                    b.Property<string>("Operation")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("operation");
+
+                    b.Property<decimal?>("OriginalLatitude")
+                        .HasPrecision(10, 7)
+                        .HasColumnType("numeric(10,7)")
+                        .HasColumnName("original_latitude");
+
+                    b.Property<decimal?>("OriginalLongitude")
+                        .HasPrecision(10, 7)
+                        .HasColumnType("numeric(10,7)")
+                        .HasColumnName("original_longitude");
+
+                    b.Property<Guid>("PointId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("point_id");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("reason");
+
+                    b.Property<int>("RevisionAfter")
+                        .HasColumnType("integer")
+                        .HasColumnName("revision_after");
+
+                    b.Property<int>("RevisionBefore")
+                        .HasColumnType("integer")
+                        .HasColumnName("revision_before");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserId", "CreatedAt");
+
+                    b.HasIndex("UserId", "PointId", "CreatedAt");
+
+                    b.ToTable("mobile_location_point_revisions");
+                });
+
+            modelBuilder.Entity("Pim.Module.Mobile.Entities.MobileLocationSegmentMergeEntity", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<Guid>("ActorUserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("actor_user_id");
+
+                    b.Property<Guid>("AfterPointId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("after_point_id");
+
+                    b.Property<Guid>("BeforePointId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("before_point_id");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at")
+                        .HasDefaultValueSql("now()");
+
+                    b.Property<string>("DeviceId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("device_id");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasDefaultValue("move")
+                        .HasColumnName("kind");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserId", "DeviceId");
+
+                    b.HasIndex("UserId", "DeviceId", "BeforePointId", "AfterPointId")
+                        .IsUnique();
+
+                    b.ToTable("mobile_location_segment_merges");
+                });
+
+            modelBuilder.Entity("Pim.Module.Mobile.Entities.MobileSavedPlaceEntity", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<decimal>("CenterLatitude")
+                        .HasPrecision(10, 7)
+                        .HasColumnType("numeric(10,7)")
+                        .HasColumnName("center_latitude");
+
+                    b.Property<decimal>("CenterLongitude")
+                        .HasPrecision(10, 7)
+                        .HasColumnType("numeric(10,7)")
+                        .HasColumnName("center_longitude");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at")
+                        .HasDefaultValueSql("now()");
+
+                    b.Property<bool>("IsEnabled")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(true)
+                        .HasColumnName("is_enabled");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)")
+                        .HasColumnName("name");
+
+                    b.Property<string>("PlaceType")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasDefaultValue("other")
+                        .HasColumnName("place_type");
+
+                    b.Property<decimal>("RadiusMeters")
+                        .HasPrecision(9, 2)
+                        .HasColumnType("numeric(9,2)")
+                        .HasColumnName("radius_meters");
+
+                    b.Property<int>("Revision")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1)
+                        .HasColumnName("revision");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at")
+                        .HasDefaultValueSql("now()");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserId", "IsEnabled");
+
+                    b.HasIndex("UserId", "CenterLatitude", "CenterLongitude");
+
+                    b.HasIndex("UserId", "Name", "PlaceType", "CenterLatitude", "CenterLongitude", "RadiusMeters")
+                        .IsUnique()
+                        .HasDatabaseName("IX_mobile_saved_places_user_id_content");
+
+                    b.ToTable("mobile_saved_places");
                 });
 
             modelBuilder.Entity("Pim.Module.Mobile.Entities.MobileSyncBatchEntity", b =>

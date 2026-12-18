@@ -81,7 +81,7 @@ public sealed class UnifiedRecycleBinRealDbTests : IAsyncLifetime
                 RecycleBinDomains.Calendar,
                 deletedEvent.Id,
                 deletedEvent.DeletedAt!.Value.AddSeconds(-1))
-        ]));
+        ], Guid.NewGuid()));
         Assert.Equal(1, stale.Failed);
         Assert.Equal(40901, Assert.Single(stale.Items).ErrorCode);
         Assert.NotNull((await db.Set<EventEntity>().IgnoreQueryFilters()
@@ -92,8 +92,8 @@ public sealed class UnifiedRecycleBinRealDbTests : IAsyncLifetime
             new RecycleBinItemRef(
                 RecycleBinDomains.Calendar,
                 deletedEvent.Id,
-                deletedEvent.DeletedAt)
-        ]));
+                deletedEvent.DeletedAt!.Value)
+        ], Guid.NewGuid()));
         Assert.Equal(1, purged.Succeeded);
         Assert.Null(await db.Set<EventEntity>().IgnoreQueryFilters()
             .SingleOrDefaultAsync(row => row.Id == deletedEvent.Id));
@@ -145,7 +145,7 @@ public sealed class UnifiedRecycleBinRealDbTests : IAsyncLifetime
         var provenGone = await service.PurgeAsync(new RecycleBinBatchRequest(
         [
             new RecycleBinItemRef(RecycleBinDomains.Task, task.Id, Now)
-        ]));
+        ], Guid.NewGuid()));
         var provenItem = Assert.Single(provenGone.Items);
         Assert.Equal(RecycleBinItemStatuses.Success, provenItem.Status);
         Assert.Contains("无需重复", provenItem.Message);
@@ -156,7 +156,7 @@ public sealed class UnifiedRecycleBinRealDbTests : IAsyncLifetime
         var neverExisted = await service.PurgeAsync(new RecycleBinBatchRequest(
         [
             new RecycleBinItemRef(RecycleBinDomains.Task, Guid.NewGuid(), Now)
-        ]));
+        ], Guid.NewGuid()));
         var missingItem = Assert.Single(neverExisted.Items);
         Assert.Equal(RecycleBinItemStatuses.Failed, missingItem.Status);
         Assert.Equal(40401, missingItem.ErrorCode);
@@ -343,8 +343,8 @@ public sealed class UnifiedRecycleBinRealDbTests : IAsyncLifetime
         var receipt = await service.PurgeAsync(new RecycleBinBatchRequest(
         [
             new RecycleBinItemRef(
-                RecycleBinDomains.File, folder.Id, deletedFolder.DeletedAt)
-        ]));
+                RecycleBinDomains.File, folder.Id, deletedFolder.DeletedAt!.Value)
+        ], Guid.NewGuid()));
 
         Assert.Equal(1, receipt.Succeeded);
         Assert.Empty(await db.Set<FileItemEntity>().IgnoreQueryFilters()
@@ -389,7 +389,7 @@ public sealed class UnifiedRecycleBinRealDbTests : IAsyncLifetime
         var operationId = Guid.NewGuid();
         var request = new RecycleBinBatchRequest(
         [
-            new RecycleBinItemRef(RecycleBinDomains.Calendar, evt.Id, evt.DeletedAt)
+            new RecycleBinItemRef(RecycleBinDomains.Calendar, evt.Id, evt.DeletedAt!.Value)
         ], operationId);
 
         // Commit the calendar purge, then rewind only the operation row to the crash state:
@@ -496,7 +496,7 @@ public sealed class UnifiedRecycleBinRealDbTests : IAsyncLifetime
         Assert.NotNull(final.ReceiptJson);
     }
 
-    private async Task<UnifiedRecycleBinService> CreateServiceAsync(string prefix)
+    private async Task<RecycleBinPurgeService> CreateServiceAsync(string prefix)
     {
         RealDbTestConnection.SkipIfUnavailable();
         PimDbContext.RegisterModuleAssembly(typeof(CalendarEntity).Assembly);
@@ -538,9 +538,9 @@ public sealed class UnifiedRecycleBinRealDbTests : IAsyncLifetime
         _localStore = localStore;
         _localProvider = localProvider;
         _files = files;
-        return new UnifiedRecycleBinService(
+        return new RecycleBinPurgeService(
             db, user, calendar, notes, files, localStore, audit,
-            NullLogger<UnifiedRecycleBinService>.Instance);
+            NullLogger<RecycleBinPurgeService>.Instance);
     }
 
     private void SeedUsers(PimDbContext db)

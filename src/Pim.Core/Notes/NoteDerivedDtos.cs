@@ -21,6 +21,15 @@ public enum NoteDerivedVersionAuthor
 public enum NoteDerivedStepKind
 {
     ImageEvidence,
+    AudioBatchEvidence,
+    RecordSynthesis,
+    AnalysisSynthesis
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum NoteDerivedStepDisplayKind
+{
+    ImageEvidence,
     RecordSynthesis,
     AnalysisSynthesis
 }
@@ -83,7 +92,8 @@ public enum NoteDerivedSourceKind
     TextBlock,
     TranscriptSegment,
     Photo,
-    InkPreview
+    InkPreview,
+    AudioSegment
 }
 
 public sealed record NoteDerivedReceiptBindingDto(
@@ -105,7 +115,7 @@ public sealed record NoteDerivedReceiptBindingDto(
 
 public sealed record NoteDerivedStepReceiptDto(
     string StepKey,
-    NoteDerivedStepKind Kind,
+    NoteDerivedStepDisplayKind Kind,
     string Status,
     Guid? RequestId,
     Guid? AiCallLogId,
@@ -165,8 +175,9 @@ public sealed record NoteDerivedAttemptDto(
 
 public sealed record NoteDerivedStepDto(
     string Key,
-    NoteDerivedStepKind Kind,
+    NoteDerivedStepDisplayKind Kind,
     string Status,
+    IReadOnlyList<string> DependsOn,
     IReadOnlyList<NoteDerivedAttemptDto> Attempts);
 
 public sealed record NoteDerivedStepsDto(
@@ -193,8 +204,10 @@ public sealed record NoteDerivedTaskDto(
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
     bool StopRequested,
+    bool IsCanonicalInitial,
     bool BackgroundProcessingAvailable = false,
-    bool AwaitingAsr = false);
+    bool AwaitingAsr = false,
+    Guid? CanonicalInitialTaskId = null);
 
 public sealed record NoteDerivedVersionSummaryDto(
     Guid VersionId,

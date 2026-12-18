@@ -1,5 +1,5 @@
+using System.Data;
 using Microsoft.EntityFrameworkCore;
-using Pim.Core.Common;
 using Pim.Core.Exceptions;
 using Pim.Core.Operations;
 using Pim.Infrastructure.Auth;
@@ -16,8 +16,8 @@ namespace Pim.Module.Files.Services;
 /// （见 <see cref="FileWriteService"/>、<see cref="FileContentService"/>）。
 /// 本服务只保留与 provider 无关的元数据能力：列表 / 单条 / 整理建议。
 ///
-/// F5 口径：**列表按账号**。列表必须带账号作用域（显式 <c>providerId</c>，或该用户只有一个
-/// 已连接账号时沿用），不跨账号合并 —— 理由见 <see cref="FileProviderLookup.ResolveListScopeAsync"/>。
+/// F5 口径：目录列表按账号。回收站列表是跨 provider account 的明确例外，仍由本模块在查询中
+/// 按当前用户过滤并返回来源账号，避免聚合层直接访问文件实体。
 /// </summary>
 public sealed class FileOperationService(
     PimDbContext db,
@@ -43,20 +43,134 @@ public sealed class FileOperationService(
     /// 树上要物化 12 万个带 Include 的实体（实测 3044ms），且时间随全树规模线性增长。
     /// 这里改成纯 SQL 谓词 + LIMIT/OFFSET，物化量恒为**一页**。
     /// </summary>
-    public async Task<PagedResult<FileItemDto>> ListItemsAsync(
+    public Task<FileItemDtoPagedResult> ListItemsAsync(
         FileListQuery query,
         int page = 1,
         int pageSize = DefaultPageSize,
         Guid? providerId = null,
         CancellationToken ct = default)
     {
-        page = Math.Max(1, page);
-        pageSize = Math.Clamp(pageSize, 1, MaxPageSize);
         var userId = UserId;
-        var parentPath = NormalizePath(query.Path);
-        var scopeProviderId = await FileProviderLookup.ResolveListScopeAsync(db, userId, providerId, ct);
+        return db.Database.CreateExecutionStrategy().ExecuteAsync(async token =>
+        {
+            var result = await TryReadPageAsync(token);
+            if (result is not null) return result;
 
+            // The first implicit local listing can create its source and root in an independent context.
+            // Start a fresh snapshot after that commit so the very first page can return its root ID.
+            await BuiltinLocalAccount.EnsureAsync(db, userId, token);
+            return await TryReadPageAsync(token) ?? throw new DomainException(5320, "文件来源绑定不存在");
+        }, ct);
+
+        async Task<FileItemDtoPagedResult?> TryReadPageAsync(CancellationToken token)
+        {
+            await using var snapshot = db.Database.IsRelational()
+                ? await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token)
+                : null;
+            var scope = await FileProviderLookup.FindListScopeAsync(db, userId, providerId, token);
+            if (scope is null) return null;
+
+            var result = await ReadDirectoryPageAsync(scope.Value, query, Math.Max(1, page),
+                Math.Clamp(pageSize, 1, MaxPageSize), token);
+            if (snapshot is not null) await snapshot.CommitAsync(token);
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// Lists every PIM-side soft-deleted item for this user across all provider accounts.
+    /// FileItemEntity stores a stable delete-operation identity. The list still returns
+    /// every soft-deleted row and does not collapse descendants into a timestamp-based group.
+    /// </summary>
+    public async Task<IReadOnlyList<FileRecycleBinItemDto>> ListRecycleBinItemsAsync(
+        CancellationToken ct = default)
+    {
+        var userId = UserId;
+        var rows = await db.Set<FileItemEntity>()
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Where(item => item.IsDeleted && item.Provider != null && item.Provider.UserId == userId)
+            .Select(item => new DeletedFileRow(
+                item.Id,
+                item.ItemType,
+                item.Name,
+                item.Path,
+                item.DeletedAt,
+                item.DeleteGroupId,
+                item.Provider!.Provider,
+                item.Provider.AccountName))
+            .ToListAsync(ct);
+
+        var deleteGroupCounts = rows
+            .Where(item => item.DeleteGroupId.HasValue)
+            .GroupBy(item => item.DeleteGroupId!.Value)
+            .ToDictionary(group => group.Key, group => group.Count());
+
+        return rows.Select(item => new FileRecycleBinItemDto(
+                item.Id,
+                item.Type == "folder" ? "folder" : "file",
+                item.Name,
+                item.DeletedAt,
+                NormalizePath(item.Path),
+                item.Provider,
+                item.AccountName,
+                item.DeleteGroupId is { } groupId ? deleteGroupCounts[groupId] : 1,
+                item.Provider == "local" ? "pim-local-storage" : "pim-soft-delete-only"))
+            .ToArray();
+    }
+
+    /// <summary>Returns the lifecycle state of an item owned by the current user.</summary>
+    public async Task<FileRecycleBinRestoreStateDto> GetRecycleBinRestoreStateAsync(
+        Guid id, CancellationToken ct = default)
+    {
+        var userId = UserId;
+        return await db.Set<FileItemEntity>()
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Where(item => item.Id == id && item.Provider != null
+                && item.Provider.UserId == userId)
+            .Select(item => new FileRecycleBinRestoreStateDto(
+                item.Provider!.Provider, item.IsDeleted))
+            .FirstOrDefaultAsync(ct)
+            ?? throw new DomainException(5300, "文件不存在或不在回收站中");
+    }
+
+    private sealed record DeletedFileRow(
+        Guid Id,
+        string Type,
+        string Name,
+        string Path,
+        DateTimeOffset? DeletedAt,
+        Guid? DeleteGroupId,
+        string Provider,
+        string? AccountName);
+
+    private async Task<FileItemDtoPagedResult> ReadDirectoryPageAsync(
+        Guid scopeProviderId, FileListQuery query, int page, int pageSize, CancellationToken ct)
+    {
+        var parentPath = NormalizePath(query.Path);
+        var folders = db.Set<FileItemEntity>().AsNoTracking()
+            .Where(item => item.ProviderId == scopeProviderId && !item.IsDeleted && item.ItemType == "folder");
+        var matches = await folders.Where(item => item.Path == parentPath || item.Path == parentPath + "/")
+            .OrderByDescending(item => item.Id == query.ExpectedFolderId)
+            .Select(item => new { item.Id, item.ExternalFileId }).Take(2).ToListAsync(ct);
         var items = DirectChildren(db, scopeProviderId, parentPath);
+
+        // Legacy path-only indexes can lack a folder row or contain same-name folders.
+        // Keep those listings readable without attributing an ambiguous path to an arbitrary ID.
+        Guid? folderId = matches.Count == 1 ? matches[0].Id : null;
+        if (query.ExpectedFolderId is { } expected)
+        {
+            var selected = matches.FirstOrDefault();
+            if (selected?.Id != expected)
+            {
+                if (selected is null || !await folders.AnyAsync(item => item.Id == expected, ct))
+                    throw new DomainException(5304, "目标目录不存在");
+                throw new DomainException(40901, "此路径已对应其他目录，请重新选择");
+            }
+            folderId = expected;
+            items = items.Where(item => item.ParentExternalFileId == selected.ExternalFileId);
+        }
 
         // REQ-4：树只要目录；REQ-9/AC-9.2：类型过滤与排序都要在分页之前生效
         var itemType = NormalizeItemType(query.Type);
@@ -74,6 +188,14 @@ public sealed class FileOperationService(
         }
 
         var totalCount = await items.CountAsync(ct);
+        if (query.ExpectedFolderId is null && folderId.HasValue && totalCount > 0)
+        {
+            // A path-only page can name the folder only if every row counted belongs to it.
+            var parentId = matches[0].ExternalFileId;
+            if (string.IsNullOrEmpty(parentId) ||
+                await items.AnyAsync(item => item.ParentExternalFileId == null || item.ParentExternalFileId != parentId, ct))
+                folderId = null;
+        }
         var totalPages = totalCount == 0 ? 0 : (int)Math.Ceiling(totalCount / (double)pageSize);
 
         var rows = await ApplySort(items, query.Sort, query.Order)
@@ -82,12 +204,13 @@ public sealed class FileOperationService(
             .Include(item => item.IndexJobs)
             .ToListAsync(ct);
 
-        return new PagedResult<FileItemDto>(
+        return new FileItemDtoPagedResult(
             rows.Select(FileItemMapper.Map).ToList(),
             page,
             pageSize,
             totalCount,
-            totalPages);
+            totalPages,
+            folderId);
     }
 
     /// <summary>
@@ -121,7 +244,7 @@ public sealed class FileOperationService(
     /// <param name="providerId">
     /// **账号行 id**（不是 user id）：F2 之后同一用户可挂多个账号，
     /// 只按 user 过滤会把两个盘的同名路径混在一起。归属由调用方
-    /// （<see cref="FileProviderLookup.ResolveListScopeAsync"/>）先行校验。
+    /// （<see cref="FileProviderLookup.FindListScopeAsync"/>）在同一快照中校验。
     /// </param>
     internal static IQueryable<FileItemEntity> DirectChildren(
         PimDbContext db,

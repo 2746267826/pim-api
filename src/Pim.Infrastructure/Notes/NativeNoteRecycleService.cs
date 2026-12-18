@@ -26,7 +26,8 @@ public sealed class NativeNoteRecycleService(
     IFileAttachmentStore? attachments = null,
     ILogger<NativeNoteRecycleService>? logger = null,
     NoteProcessingStore? processing = null,
-    IEnumerable<INotePurgeContributor>? purgeContributors = null)
+    IEnumerable<INotePurgeContributor>? purgeContributors = null,
+    NoteProcessingService? processingService = null)
 {
     private const string AsrSourceType = "native-note-asr-task";
     private const string DerivedSourceType = "native-note-derived-task";
@@ -50,25 +51,36 @@ public sealed class NativeNoteRecycleService(
     private async Task<NativeNoteDeletedItem> SoftDeleteCoreAsync(Guid owner, Guid noteId,
         CancellationToken ct)
     {
+        var before = await materials.GetMcpSnapshotAsync(owner, noteId, 1, ct);
         var deleted = await materials.SoftDeleteAsync(owner, noteId, ct);
-        audit.Enqueue(new CreateAuditLogRequest(
-            owner,
-            AuditActorType.User,
-            "recycle_bin.note.soft_delete",
-            "native_note",
-            noteId.ToString("D"),
-            "recycle-bin",
-            AuditResult.Success,
-            null,
-            null,
-            null,
-            new Dictionary<string, string>
-            {
-                ["retained"] = "materials,asr,derived"
-            },
-            null,
-            null));
-        await db.SaveChangesAsync(ct);
+        if (!string.Equals(before.Status, "Recycled", StringComparison.Ordinal))
+        {
+            audit.Enqueue(new CreateAuditLogRequest(
+                owner,
+                AuditActorType.User,
+                "recycle_bin.note.soft_delete",
+                "native_note",
+                noteId.ToString("D"),
+                "recycle-bin",
+                AuditResult.Success,
+                null,
+                null,
+                null,
+                new Dictionary<string, string>
+                {
+                    ["retained"] = "materials,asr,derived"
+                },
+                null,
+                null));
+            await db.SaveChangesAsync(ct);
+        }
+
+        if (processingService is not null)
+        {
+            var versionIds = await materials.ListNoteVersionIdsAsync(owner, noteId, ct);
+            await processingService.StopForRecycleAsync(owner, noteId, versionIds, ct);
+        }
+
         return deleted;
     }
 
@@ -98,6 +110,8 @@ public sealed class NativeNoteRecycleService(
             }
 
             await AbandonPendingIntentsAsync(owner, noteId, null, ct);
+            if (processingService is not null)
+                await processingService.MarkRestoredAsync(owner, noteId, ct);
             return new NativeNoteRecycleResult(noteId, "笔记", false, "笔记已在笔记库中，无需重复恢复");
         }
 
@@ -138,6 +152,9 @@ public sealed class NativeNoteRecycleService(
                 null));
             await db.SaveChangesAsync(ct);
         }
+
+        if (processingService is not null)
+            await processingService.MarkRestoredAsync(owner, noteId, ct);
 
         return new NativeNoteRecycleResult(
             noteId,

@@ -543,6 +543,252 @@ public sealed class OutlookWritebackEndpointE2ETests
     }
 
     [SkippableFact]
+    public async Task McpCreateEvent_OutlookRouteReplayAndPayloadConflict_RunThroughRealHost()
+    {
+        AssertSensitiveScannerSelfTest();
+        var graph = new GraphQueueHandler();
+        var (temp, factory) = await NewIsolatedHostAsync(graph);
+        await using var _ = temp;
+        using var factoryScope = factory;
+        var seed = await SeedAsync(temp);
+        var rest = Authed(factory, seed.UserId);
+        var mcpToken = await CreateMcpWriteClientAsync(rest);
+        var mcp = factory.CreateClient();
+        mcp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+            "Bearer", mcpToken);
+
+        var operationId = Guid.NewGuid();
+        var createArguments = new
+        {
+            calendarId = seed.CalendarId,
+            title = "Created Subject",
+            dtStart = "2026-11-30T09:00:00Z",
+            dtEnd = "2026-11-30T10:00:00Z",
+            clientOperationId = operationId,
+        };
+
+        graph.Enqueue(HttpStatusCode.Created, GraphEventJson);
+        graph.ObservationPhase = "create";
+        var created = await CallMcpToolRawAsync(mcp, "create_event", createArguments);
+        var earlyMarkers = BuildSensitiveMarkers(mcpToken, "", "");
+        AssertNoSensitiveMarkersBeforeValueAssertions(created, earlyMarkers, "create-before-value-assertions");
+        Assert.False(created.IsError);
+        Assert.Equal(HttpStatusCode.OK, created.StatusCode);
+        Assert.Equal(0, created.Payload.GetProperty("code").GetInt32());
+        var createdData = created.Payload.GetProperty("data");
+        var eventId = createdData.GetProperty("id").GetGuid();
+        Assert.NotEqual(Guid.Empty, eventId);
+        Assert.Equal(seed.CalendarId, createdData.GetProperty("calendarId").GetGuid());
+        Assert.Equal("Created Subject", createdData.GetProperty("title").GetString());
+        Assert.Equal("graph-event-1",
+            createdData.GetProperty("outlookEventId").GetString());
+        Assert.Equal("W/\"etag-1\"",
+            createdData.GetProperty("outlookEtag").GetString());
+        Assert.Equal(operationId,
+            createdData.GetProperty("clientOperationId").GetGuid());
+        Assert.True(createdData.GetProperty("undoAvailable").GetBoolean());
+        Assert.False(createdData.GetProperty("requiresConfirmation").GetBoolean());
+        Assert.False(createdData.GetProperty("replayed").GetBoolean());
+
+        var createGraphRequests = graph.Requests;
+        var graphCreate = Assert.Single(createGraphRequests);
+        AssertCreateGraphRequest(graphCreate, "create", "Created Subject", operationId);
+        Assert.All(
+            createGraphRequests,
+            request => Assert.False(
+                request.Uri.Contains("/attachments", StringComparison.Ordinal)));
+        var createdState = await ReadPersistentSnapshotAsync(temp, seed);
+        Assert.Equal(1, createdState.EventCount);
+        Assert.Equal(1, createdState.OperationCount);
+        AssertSnapshotCoversAllMappedScalars<EventEntity>(
+            temp, createdState.Events, "create-events");
+        AssertSnapshotCoversAllMappedScalars<OutlookWritebackOperationEntity>(
+            temp, createdState.Operations, "create-operations");
+        AssertRequiredEventColumns(Assert.Single(createdState.Events));
+        AssertPersistentContent(
+            createdState, seed, eventId, "Created Subject");
+        AssertProviderSuccessResult(
+            Assert.Single(createdState.Operations), operationId, eventId);
+
+        graph.ObservationPhase = "replay";
+        var replayed = await CallMcpToolRawAsync(mcp, "create_event", createArguments);
+        AssertNoSensitiveMarkersBeforeValueAssertions(replayed, earlyMarkers, "replay-before-value-assertions");
+        Assert.False(replayed.IsError);
+        Assert.Equal(HttpStatusCode.OK, replayed.StatusCode);
+        Assert.Equal(0, replayed.Payload.GetProperty("code").GetInt32());
+        var replayData = replayed.Payload.GetProperty("data");
+        Assert.Equal(eventId, replayData.GetProperty("id").GetGuid());
+        Assert.Equal("graph-event-1",
+            replayData.GetProperty("outlookEventId").GetString());
+        Assert.Equal("W/\"etag-1\"",
+            replayData.GetProperty("outlookEtag").GetString());
+        Assert.Equal(operationId,
+            replayData.GetProperty("clientOperationId").GetGuid());
+        Assert.True(replayData.GetProperty("undoAvailable").GetBoolean());
+        Assert.True(replayData.GetProperty("replayed").GetBoolean());
+        var replayGraphRequests = graph.Requests;
+        Assert.Equal<GraphRequest>(createGraphRequests, replayGraphRequests);
+        var replayedState = await ReadPersistentSnapshotAsync(temp, seed);
+        AssertPersistentUnchanged("replay", createdState, replayedState);
+
+        graph.ObservationPhase = "conflict";
+        var conflict = await CallMcpToolRawAsync(mcp, "create_event", new
+        {
+            calendarId = seed.CalendarId,
+            title = "Conflicting Subject",
+            dtStart = "2026-11-30T11:00:00Z",
+            dtEnd = "2026-11-30T12:00:00Z",
+            clientOperationId = operationId,
+        });
+        AssertNoSensitiveMarkersBeforeValueAssertions(conflict, earlyMarkers, "conflict-before-value-assertions");
+        Assert.True(conflict.IsError);
+        Assert.Equal(HttpStatusCode.OK, conflict.StatusCode);
+        Assert.Equal(409, conflict.Payload.GetProperty("code").GetInt32());
+        Assert.Equal("conflict", conflict.Payload.GetProperty("status").GetString());
+        Assert.Equal("IDEMPOTENCY_CONFLICT",
+            conflict.Payload.GetProperty("errorCode").GetString());
+        Assert.True(conflict.Payload.GetProperty("noChangesApplied").GetBoolean());
+        Assert.Equal(operationId,
+            conflict.Payload.GetProperty("clientOperationId").GetGuid());
+        var conflictGraphRequests = graph.Requests;
+        Assert.Equal<GraphRequest>(replayGraphRequests, conflictGraphRequests);
+        var conflictState = await ReadPersistentSnapshotAsync(temp, seed);
+        AssertPersistentUnchanged("conflict", createdState, conflictState);
+
+        var graphFailureBodyMarker = $"R03-GRAPH-HTTP-BODY-{Guid.NewGuid():N}";
+        var graphFailureBody = $$"""
+        {
+          "error": {
+            "code": "synthetic_provider_error",
+            "message": "{{graphFailureBodyMarker}}",
+            "innerError": {
+              "@odata.etag": "W/\"http-secret-etag\"",
+              "changeKey": "http-secret-change-key",
+              "token": "Bearer e2e-access-token"
+            }
+          }
+        }
+        """;
+        graph.Enqueue(HttpStatusCode.BadGateway, graphFailureBody);
+        graph.ObservationPhase = "graph-http-failure";
+        var graphFailureOperationId = Guid.NewGuid();
+        var graphFailure = await CallMcpToolRawAsync(mcp, "create_event", new
+        {
+            calendarId = seed.CalendarId,
+            title = "Graph HTTP failure",
+            dtStart = "2026-11-30T09:00:00Z",
+            dtEnd = "2026-11-30T10:00:00Z",
+            clientOperationId = graphFailureOperationId,
+        });
+        AssertNoSensitiveMarkersBeforeValueAssertions(
+            graphFailure,
+            BuildSensitiveMarkers(mcpToken, graphFailureBodyMarker, ""),
+            "graph-http-failure-before-value-assertions");
+        Assert.True(graphFailure.IsError);
+        Assert.Equal(HttpStatusCode.OK, graphFailure.StatusCode);
+        Assert.Equal(502, graphFailure.Payload.GetProperty("code").GetInt32());
+        Assert.Equal("PROVIDER_UNAVAILABLE",
+            graphFailure.Payload.GetProperty("errorCode").GetString());
+        Assert.Equal(graphFailureOperationId,
+            graphFailure.Payload.GetProperty("clientOperationId").GetGuid());
+        Assert.False(graphFailure.Payload.GetProperty("noChangesApplied").GetBoolean());
+        var graphRequestsAfterHttpFailure = graph.Requests;
+        Assert.Equal(2, graphRequestsAfterHttpFailure.Count);
+        Assert.Equal<GraphRequest>(
+            conflictGraphRequests,
+            graphRequestsAfterHttpFailure.Take(1).ToList());
+        AssertCreateGraphRequest(
+            graphRequestsAfterHttpFailure[1], "graph-http-failure",
+            "Graph HTTP failure", graphFailureOperationId);
+        var afterGraphFailure = await ReadPersistentSnapshotAsync(temp, seed);
+        Assert.Equal(1, afterGraphFailure.EventCount);
+        Assert.Equal(2, afterGraphFailure.OperationCount);
+        AssertRowsEqual(
+            "graph-http-failure",
+            "events",
+            createdState.Events,
+            afterGraphFailure.Events);
+        AssertAddsSingleOperation(
+            "graph-http-failure",
+            createdState.Operations,
+            afterGraphFailure.Operations,
+            expectedCount: 2,
+            expectedNewClientOperationId: graphFailureOperationId);
+        AssertProviderFailureOperation(
+            FindOperation(afterGraphFailure, graphFailureOperationId),
+            graphFailureOperationId,
+            seed.BindingId);
+
+        var transportBodyMarker = $"R03-TRANSPORT-BODY-{Guid.NewGuid():N}";
+        graph.EnqueueException(new HttpRequestException(
+            $"Bearer e2e-access-token RAW-GRAPH-BODY {transportBodyMarker}"));
+        graph.ObservationPhase = "graph-transport-failure";
+        var transportFailureOperationId = Guid.NewGuid();
+        var providerFailure = await CallMcpToolRawAsync(mcp, "create_event", new
+        {
+            calendarId = seed.CalendarId,
+            title = "Graph transport failure",
+            dtStart = "2026-11-30T09:00:00Z",
+            dtEnd = "2026-11-30T10:00:00Z",
+            clientOperationId = transportFailureOperationId,
+        });
+        AssertNoSensitiveMarkersBeforeValueAssertions(
+            providerFailure,
+            BuildSensitiveMarkers(
+                mcpToken, graphFailureBodyMarker, transportBodyMarker),
+            "graph-transport-failure-before-value-assertions");
+        Assert.True(providerFailure.IsError);
+        Assert.Equal(HttpStatusCode.OK, providerFailure.StatusCode);
+        Assert.Equal(502, providerFailure.Payload.GetProperty("code").GetInt32());
+        Assert.Equal("PROVIDER_UNAVAILABLE",
+            providerFailure.Payload.GetProperty("errorCode").GetString());
+        Assert.Equal(transportFailureOperationId,
+            providerFailure.Payload.GetProperty("clientOperationId").GetGuid());
+        Assert.False(providerFailure.Payload.GetProperty("noChangesApplied").GetBoolean());
+        var graphRequestsAfterTransportFailure = graph.Requests;
+        Assert.Equal(3, graphRequestsAfterTransportFailure.Count);
+        Assert.Equal<GraphRequest>(
+            graphRequestsAfterHttpFailure,
+            graphRequestsAfterTransportFailure.Take(2).ToList());
+        AssertCreateGraphRequest(
+            graphRequestsAfterTransportFailure[2], "graph-transport-failure",
+            "Graph transport failure", transportFailureOperationId);
+        var afterTransportFailure = await ReadPersistentSnapshotAsync(temp, seed);
+        Assert.Equal(1, afterTransportFailure.EventCount);
+        Assert.Equal(3, afterTransportFailure.OperationCount);
+        AssertRowsEqual(
+            "graph-transport-failure",
+            "events",
+            createdState.Events,
+            afterTransportFailure.Events);
+        AssertAddsSingleOperation(
+            "graph-transport-failure",
+            afterGraphFailure.Operations,
+            afterTransportFailure.Operations,
+            expectedCount: 3,
+            expectedNewClientOperationId: transportFailureOperationId);
+        AssertProviderFailureOperation(
+            FindOperation(afterTransportFailure, transportFailureOperationId),
+            transportFailureOperationId,
+            seed.BindingId);
+
+        var markers = BuildSensitiveMarkers(
+            mcpToken, graphFailureBodyMarker, transportBodyMarker);
+        AssertNoSensitiveMarkers("create", created, markers);
+        AssertNoSensitiveMarkers("replay", replayed, markers);
+        AssertNoSensitiveMarkers("conflict", conflict, markers);
+        AssertNoSensitiveMarkers("graph-http-failure", graphFailure, markers);
+        AssertNoSensitiveMarkers("graph-transport-failure", providerFailure, markers);
+        Assert.All(
+            graph.Requests,
+            request => Assert.False(
+                request.Uri.Contains("/attachments", StringComparison.Ordinal)));
+
+        _output.WriteLine(
+            "MCP create_event ran through the real /mcp, JWT and PostgreSQL pipeline: every stage captured the full event/operation snapshot and complete Graph request list immediately after its call; only one Graph POST targeted graph-cal-1; create returned the local id/outlookEtag/undoAvailable and persisted the full row; replay returned replayed=true with no Graph or persistent change; a changed payload with the same clientOperationId returned 409 IDEMPOTENCY_CONFLICT/noChangesApplied=true with the same full snapshot; Graph HTTP 502 and transport exception both returned sanitized 502 PROVIDER_UNAVAILABLE receipts while the original event and operation stayed unchanged; complete JSON-RPC/SSE response bodies and every parsed content/structuredContent/error value were scanned for secrets.");
+    }
+
+    [SkippableFact]
     public async Task OriginalEventIdMismatch_RejectsUpdateAndDeleteWithoutGraphOrLocalChange()
     {
         var graph = new GraphQueueHandler();
@@ -1647,6 +1893,878 @@ public sealed class OutlookWritebackEndpointE2ETests
         return (isError, payload.RootElement.Clone());
     }
 
+    private sealed record McpToolResponse(
+        HttpStatusCode StatusCode,
+        string RawBody,
+        IReadOnlyList<JsonElement> JsonRpcBodies,
+        JsonElement Payload,
+        bool IsError)
+    {
+        public override string ToString()
+            => $"McpToolResponse {{ StatusCode = {StatusCode}, RawBodyLength = {RawBody.Length}, JsonRpcBodies = {JsonRpcBodies.Count}, IsError = {IsError} }}";
+    }
+
+    private static async Task<McpToolResponse> CallMcpToolRawAsync(
+        HttpClient mcp, string name, object arguments)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/mcp")
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(new
+                {
+                    jsonrpc = "2.0",
+                    id = 1,
+                    method = "tools/call",
+                    @params = new { name, arguments }
+                }),
+                Encoding.UTF8,
+                "application/json")
+        };
+        request.Headers.Accept.ParseAdd("application/json, text/event-stream");
+
+        using var response = await mcp.SendAsync(request);
+        var raw = await response.Content.ReadAsStringAsync();
+        Assert.True(
+            response.IsSuccessStatusCode,
+            $"MCP tools/call returned HTTP {(int)response.StatusCode}.");
+
+        var jsonRpcBodies = ParseMcpResponseBodies(raw);
+        Assert.True(jsonRpcBodies.Count > 0,
+            "MCP response did not contain any JSON-RPC body.");
+        var responseRoot = jsonRpcBodies.FirstOrDefault(
+            body => body.ValueKind == JsonValueKind.Object
+                && body.TryGetProperty("result", out _));
+        Assert.True(responseRoot.ValueKind == JsonValueKind.Object,
+            "MCP response did not contain a JSON-RPC result.");
+        Assert.False(responseRoot.TryGetProperty("error", out _),
+            "MCP response contained a JSON-RPC error.");
+
+        var result = responseRoot.GetProperty("result");
+        var isError = result.TryGetProperty("isError", out var flag)
+            && flag.GetBoolean();
+        var text = result.GetProperty("content").EnumerateArray()
+            .Where(block => block.TryGetProperty("type", out var type)
+                && type.GetString() == "text")
+            .Select(block => block.GetProperty("text").GetString())
+            .FirstOrDefault(value => value is not null
+                && (value.TrimStart().StartsWith('{')
+                    || value.TrimStart().StartsWith('[')));
+        Assert.False(string.IsNullOrWhiteSpace(text),
+            "MCP response contained no JSON business payload.");
+
+        using var payloadDocument = JsonDocument.Parse(text!);
+        return new McpToolResponse(
+            response.StatusCode,
+            raw,
+            jsonRpcBodies,
+            payloadDocument.RootElement.Clone(),
+            isError);
+    }
+
+    private static IReadOnlyList<JsonElement> ParseMcpResponseBodies(string raw)
+    {
+        var bodies = new List<JsonElement>();
+        var trimmed = raw.TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
+        if (trimmed.StartsWith('{') || trimmed.StartsWith('['))
+        {
+            bodies.Add(ParseJsonElement(trimmed));
+            return bodies;
+        }
+
+        var data = new StringBuilder();
+        void Flush()
+        {
+            if (data.Length == 0)
+                return;
+            var payload = data.ToString().Trim();
+            data.Clear();
+            if (payload.Length > 0)
+                bodies.Add(ParseJsonElement(payload));
+        }
+
+        foreach (var line in raw
+                     .Replace("\r\n", "\n", StringComparison.Ordinal)
+                     .Replace('\r', '\n')
+                     .Split('\n'))
+        {
+            if (line.Length == 0)
+            {
+                Flush();
+                continue;
+            }
+            if (!line.StartsWith("data:", StringComparison.Ordinal))
+                continue;
+            var value = line["data:".Length..];
+            if (value.StartsWith(' '))
+                value = value[1..];
+            if (data.Length > 0)
+                data.Append('\n');
+            data.Append(value);
+        }
+        Flush();
+        return bodies;
+    }
+
+    private static JsonElement ParseJsonElement(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        return document.RootElement.Clone();
+    }
+
+    private sealed record SensitiveMarker(string Name, string Value)
+    {
+        public override string ToString() => $"SensitiveMarker {{ Name = {Name} }}";
+    }
+
+    private static void AssertSensitiveScannerSelfTest()
+    {
+        var valueMarker = $"SELFTEST-VALUE-{Guid.NewGuid():N}";
+        AssertNestedObjectScannerSelfTest(valueMarker);
+        AssertStringValueScannerSelfTest(valueMarker);
+    }
+
+    private static void AssertNestedObjectScannerSelfTest(string valueMarker)
+    {
+        var nameMarker = $"SELFTEST-NAME-{Guid.NewGuid():N}";
+        var escapedValue = EscapeAsJsonUnicode(valueMarker);
+        var escapedName = EscapeAsJsonUnicode(nameMarker);
+        var escapedEtagName = EscapeAsJsonUnicode("@odata.etag");
+        var nestedJson = "{\"nested\":{\""
+            + escapedName + "\":\"" + escapedValue + "\",\""
+            + escapedEtagName + "\":\"nested-value\"}}";
+        var jsonRpcRaw = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 1,
+            result = new
+            {
+                content = new[]
+                {
+                    new { type = "text", text = nestedJson },
+                },
+                structuredContent = new { wrapper = nestedJson },
+            },
+            error = new { detail = nestedJson },
+        });
+        var payloadRaw = JsonSerializer.Serialize(
+            new { wrapper = nestedJson });
+        AssertEscapedFormAbsent(jsonRpcRaw, valueMarker, "selftest-object-json-rpc-value");
+        AssertEscapedFormAbsent(jsonRpcRaw, nameMarker, "selftest-object-json-rpc-name");
+        AssertEscapedFormAbsent(jsonRpcRaw, "@odata.etag", "selftest-object-json-rpc-etag-name");
+        AssertEscapedFormAbsent(payloadRaw, valueMarker, "selftest-object-payload-value");
+        AssertEscapedFormAbsent(payloadRaw, nameMarker, "selftest-object-payload-name");
+        AssertEscapedFormAbsent(payloadRaw, "@odata.etag", "selftest-object-payload-etag-name");
+
+        var response = NewSelfTestResponse(jsonRpcRaw, payloadRaw);
+        var markers = new[]
+        {
+            new SensitiveMarker("selftest-value", valueMarker),
+            new SensitiveMarker("selftest-name", nameMarker),
+            new SensitiveMarker("odata-etag-field", "@odata.etag"),
+        };
+        AssertSelfTestHits(
+            "selftest-object",
+            response,
+            markers,
+            new[] { "selftest-value", "selftest-name", "odata-etag-field" },
+            new[] { valueMarker, nameMarker, "@odata.etag", escapedValue, escapedName, escapedEtagName });
+    }
+
+    private static void AssertStringValueScannerSelfTest(string valueMarker)
+    {
+        var escapedValue = EscapeAsJsonUnicode(valueMarker);
+        var stringJson = "\"" + escapedValue + "\"";
+        var jsonRpcRaw = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 1,
+            result = new
+            {
+                content = new[]
+                {
+                    new { type = "text", text = stringJson },
+                },
+                structuredContent = new { wrapper = stringJson },
+            },
+        });
+        var payloadRaw = JsonSerializer.Serialize(
+            new { wrapper = stringJson });
+        AssertEscapedFormAbsent(jsonRpcRaw, valueMarker, "selftest-string-json-rpc-value");
+        AssertEscapedFormAbsent(payloadRaw, valueMarker, "selftest-string-payload-value");
+        var parsedText = ParseJsonElement(jsonRpcRaw)
+            .GetProperty("result")
+            .GetProperty("content")[0]
+            .GetProperty("text")
+            .GetString();
+        Assert.Equal(stringJson, parsedText);
+        Assert.True(
+            parsedText!.Contains(escapedValue, StringComparison.Ordinal),
+            "selftest-string: decoded text did not contain the escaped marker form.");
+        Assert.False(
+            parsedText.Contains(valueMarker, StringComparison.Ordinal),
+            "selftest-string: decoded text unexpectedly contained the literal marker.");
+        var parsedWrapper = ParseJsonElement(payloadRaw)
+            .GetProperty("wrapper")
+            .GetString();
+        Assert.Equal(stringJson, parsedWrapper);
+
+        var response = NewSelfTestResponse(jsonRpcRaw, payloadRaw);
+        var markers = new[]
+        {
+            new SensitiveMarker("selftest-value", valueMarker),
+        };
+        AssertSelfTestHits(
+            "selftest-string",
+            response,
+            markers,
+            new[] { "selftest-value" },
+            new[] { valueMarker, escapedValue });
+    }
+
+    private static McpToolResponse NewSelfTestResponse(
+        string jsonRpcRaw, string payloadRaw)
+        => new(
+            HttpStatusCode.OK,
+            jsonRpcRaw,
+            new[] { ParseJsonElement(jsonRpcRaw) },
+            ParseJsonElement(payloadRaw),
+            false);
+
+    private static void AssertEscapedFormAbsent(
+        string raw, string marker, string label)
+    {
+        Assert.False(
+            raw.Contains(marker, StringComparison.Ordinal),
+            $"{label}: raw self-test unexpectedly contained the literal marker.");
+    }
+
+    private static void AssertSelfTestHits(
+        string phase,
+        McpToolResponse response,
+        IReadOnlyList<SensitiveMarker> markers,
+        IReadOnlyList<string> expectedMarkerNames,
+        IReadOnlyList<string> forbiddenFragments)
+    {
+        var hits = FindSensitiveMarkerHits(response, markers);
+        foreach (var expected in expectedMarkerNames)
+        {
+            Assert.Contains(expected, FormatSensitiveHitMessage(phase, hits));
+        }
+        var message = FormatSensitiveHitMessage(phase, hits);
+        foreach (var fragment in forbiddenFragments)
+        {
+            Assert.False(
+                message.Contains(fragment, StringComparison.Ordinal),
+                $"{phase}: diagnostic leaked a classified fragment.");
+        }
+    }
+
+    private static string EscapeAsJsonUnicode(string value)
+        => string.Concat(value.Select(character
+            => "\\u" + ((int)character).ToString(
+                "X4", CultureInfo.InvariantCulture)));
+
+    private static IReadOnlyList<string> FindSensitiveMarkerHits(
+        McpToolResponse response,
+        IReadOnlyList<SensitiveMarker> markers)
+    {
+        var hits = new List<string>();
+        foreach (var marker in markers)
+        {
+            if (ContainsMarkerForm(response.RawBody, marker.Value)
+                || ContainsMarkerForm(response.RawBody,
+                    JsonSerializer.Serialize(marker.Value)))
+            {
+                hits.Add(FormatSensitiveHit(marker.Name, "$raw"));
+            }
+            for (var index = 0;
+                 index < response.JsonRpcBodies.Count;
+                 index++)
+            {
+                ScanJsonForMarker(
+                    response.JsonRpcBodies[index],
+                    $"$jsonrpc[{index}]",
+                    marker,
+                    hits,
+                    depth: 0);
+            }
+            ScanJsonForMarker(
+                response.Payload,
+                "$payload",
+                marker,
+                hits,
+                depth: 0);
+        }
+        return hits
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static bool ContainsMarkerForm(
+        string haystack, string marker)
+        => !string.IsNullOrEmpty(marker)
+            && haystack.Contains(marker, StringComparison.Ordinal);
+
+    private static IReadOnlyList<SensitiveMarker> BuildSensitiveMarkers(
+        string mcpToken,
+        string graphFailureBodyMarker,
+        string transportBodyMarker)
+        => new[]
+        {
+            new SensitiveMarker("graph-token", "e2e-access-token"),
+            new SensitiveMarker("mcp-token", mcpToken),
+            new SensitiveMarker("graph-http-body", graphFailureBodyMarker),
+            new SensitiveMarker("graph-transport-body", transportBodyMarker),
+            new SensitiveMarker("raw-graph-body", "RAW-GRAPH-BODY"),
+            new SensitiveMarker("odata-etag-field", "@odata.etag"),
+            new SensitiveMarker("change-key-field", "changeKey"),
+            new SensitiveMarker(
+                "success-change-key", "change-1"),
+            new SensitiveMarker(
+                "provider-http-etag", "W/\"http-secret-etag\""),
+            new SensitiveMarker(
+                "provider-http-change-key", "http-secret-change-key"),
+            new SensitiveMarker("bearer-prefix", "Bearer "),
+        }
+        .Where(marker => !string.IsNullOrEmpty(marker.Value))
+        .ToArray();
+
+    private static void AssertNoSensitiveMarkersBeforeValueAssertions(
+        McpToolResponse response,
+        IReadOnlyList<SensitiveMarker> markers,
+        string phase)
+    {
+        AssertNoSensitiveMarkers(phase, response, markers);
+    }
+
+    private static void AssertNoSensitiveMarkers(
+        string phase,
+        McpToolResponse response,
+        IReadOnlyList<SensitiveMarker> markers)
+    {
+        Assert.False(
+            string.IsNullOrWhiteSpace(response.RawBody),
+            $"{phase}: raw HTTP response body was empty.");
+        Assert.True(
+            response.JsonRpcBodies.Count > 0,
+            $"{phase}: no JSON-RPC/SSE bodies were parsed.");
+        var hits = FindSensitiveMarkerHits(response, markers);
+        Assert.True(
+            hits.Count == 0,
+            FormatSensitiveHitMessage(phase, hits));
+    }
+
+    private static string FormatSensitiveHitMessage(
+        string phase, IReadOnlyList<string> hits)
+        => $"{phase}: classified sensitive hits [{string.Join(", ", hits)}].";
+
+    private static string FormatSensitiveHit(string markerName, string path)
+        => $"{markerName}@{path}";
+
+    private static void ScanJsonForMarker(
+        JsonElement element,
+        string path,
+        SensitiveMarker marker,
+        ICollection<string> hits,
+        int depth)
+    {
+        if (depth > 64)
+            return;
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                var memberIndex = 0;
+                foreach (var property in element.EnumerateObject())
+                {
+                    if (property.Name.Contains(
+                            marker.Value, StringComparison.Ordinal))
+                    {
+                        hits.Add(FormatSensitiveHit(
+                            marker.Name,
+                            $"{path}.object[{memberIndex}].name"));
+                    }
+                    ScanJsonForMarker(
+                        property.Value,
+                        $"{path}.object[{memberIndex}].value",
+                        marker,
+                        hits,
+                        depth);
+                    memberIndex++;
+                }
+                break;
+            case JsonValueKind.Array:
+                var index = 0;
+                foreach (var item in element.EnumerateArray())
+                {
+                    ScanJsonForMarker(
+                        item,
+                        $"{path}.array[{index}]",
+                        marker,
+                        hits,
+                        depth);
+                    index++;
+                }
+                break;
+            case JsonValueKind.String:
+                var value = element.GetString();
+                if (value is null)
+                    return;
+                if (ContainsMarkerForm(value, marker.Value)
+                    || ContainsMarkerForm(value,
+                        JsonSerializer.Serialize(marker.Value)))
+                {
+                    hits.Add(FormatSensitiveHit(
+                        marker.Name, $"{path}.string"));
+                }
+                if (TryParseJsonString(value, out var nested))
+                {
+                    ScanJsonForMarker(
+                        nested,
+                        $"{path}.string-json",
+                        marker,
+                        hits,
+                        depth + 1);
+                }
+                if (TryParseJsonStringValue(value, out var decodedValue))
+                {
+                    ScanJsonStringValue(
+                        decodedValue,
+                        $"{path}.string-json-value",
+                        marker,
+                        hits,
+                        depth + 1);
+                }
+                break;
+        }
+    }
+
+    private static void ScanJsonStringValue(
+        string value,
+        string path,
+        SensitiveMarker marker,
+        ICollection<string> hits,
+        int depth)
+    {
+        if (depth > 64)
+            return;
+        if (value.Contains(marker.Value, StringComparison.Ordinal))
+        {
+            hits.Add(FormatSensitiveHit(marker.Name, $"{path}.string"));
+        }
+        if (TryParseJsonString(value, out var nested))
+        {
+            ScanJsonForMarker(
+                nested,
+                $"{path}.object",
+                marker,
+                hits,
+                depth + 1);
+        }
+        if (TryParseJsonStringValue(value, out var decodedValue))
+        {
+            ScanJsonStringValue(
+                decodedValue,
+                $"{path}.string-json-value",
+                marker,
+                hits,
+                depth + 1);
+        }
+    }
+
+    private static bool TryParseJsonString(
+        string value, out JsonElement parsed)
+    {
+        parsed = default;
+        var trimmed = value.Trim();
+        if (trimmed.Length == 0
+            || (trimmed[0] != '{' && trimmed[0] != '['))
+        {
+            return false;
+        }
+        try
+        {
+            using var document = JsonDocument.Parse(trimmed);
+            parsed = document.RootElement.Clone();
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryParseJsonStringValue(
+        string value, out string decodedValue)
+    {
+        decodedValue = string.Empty;
+        var trimmed = value.Trim();
+        if (trimmed.Length < 2 || trimmed[0] != '"')
+        {
+            return false;
+        }
+        try
+        {
+            using var document = JsonDocument.Parse(trimmed);
+            if (document.RootElement.ValueKind != JsonValueKind.String)
+            {
+                return false;
+            }
+            decodedValue = document.RootElement.GetString() ?? string.Empty;
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private sealed record PersistentCell(string Name, object? Value)
+    {
+        public override string ToString() => Name;
+    }
+
+    private sealed record PersistentRowSnapshot(
+        string EntityName,
+        IReadOnlyList<PersistentCell> Cells)
+    {
+        public object? Value(string name)
+            => Cells.Single(cell => cell.Name == name).Value;
+
+        public T Get<T>(string name) => (T)Value(name)!;
+
+        public override string ToString() => EntityName;
+    }
+
+    private sealed record PersistentSnapshot(
+        IReadOnlyList<PersistentRowSnapshot> Events,
+        IReadOnlyList<PersistentRowSnapshot> Operations)
+    {
+        public int EventCount => Events.Count;
+
+        public int OperationCount => Operations.Count;
+    }
+
+    private static async Task<PersistentSnapshot> ReadPersistentSnapshotAsync(
+        TempMigrationDatabase temp, Seed seed)
+    {
+        var events = await ReadPersistentRowsAsync<EventEntity>(
+            temp,
+            query => query
+                .IgnoreQueryFilters()
+                .Where(entity => entity.CalendarId == seed.CalendarId)
+                .OrderBy(entity => entity.Id));
+        var operations = await ReadPersistentRowsAsync<
+            OutlookWritebackOperationEntity>(
+            temp,
+            query => query
+                .Where(entity => entity.UserId == seed.UserId)
+                .OrderBy(entity => entity.Id));
+        return new PersistentSnapshot(events, operations);
+    }
+
+    private static async Task<IReadOnlyList<PersistentRowSnapshot>>
+        ReadPersistentRowsAsync<TEntity>(
+            TempMigrationDatabase temp,
+            Func<IQueryable<TEntity>, IQueryable<TEntity>> filter)
+        where TEntity : class
+    {
+        temp.Db.ChangeTracker.Clear();
+        var rows = await filter(temp.Db.Set<TEntity>().AsNoTracking())
+            .ToListAsync();
+        var entityType = temp.Db.Model.FindEntityType(typeof(TEntity));
+        Assert.True(entityType is not null,
+            $"EF metadata missing for {typeof(TEntity).Name}.");
+        var properties = entityType!.GetProperties()
+            .OrderBy(property => property.Name, StringComparer.Ordinal)
+            .ToList();
+        var snapshots = new List<PersistentRowSnapshot>(rows.Count);
+        foreach (var row in rows)
+        {
+            var cells = new List<PersistentCell>(properties.Count);
+            foreach (var property in properties)
+            {
+                var getter = property.PropertyInfo?.GetMethod;
+                Assert.True(getter is not null,
+                    $"Mapped scalar {typeof(TEntity).Name}.{property.Name} "
+                    + "has no readable CLR property.");
+                cells.Add(new PersistentCell(
+                    property.Name, getter!.Invoke(row, null)));
+            }
+            snapshots.Add(new PersistentRowSnapshot(
+                typeof(TEntity).Name, cells));
+        }
+        return snapshots;
+    }
+
+    private static void AssertSnapshotCoversAllMappedScalars<TEntity>(
+        TempMigrationDatabase temp,
+        IReadOnlyList<PersistentRowSnapshot> rows,
+        string phase)
+    {
+        var entityType = temp.Db.Model.FindEntityType(typeof(TEntity));
+        Assert.True(entityType is not null,
+            $"{phase}: EF metadata missing for {typeof(TEntity).Name}.");
+        var mapped = entityType!.GetProperties()
+            .Select(property => property.Name)
+            .OrderBy(name => name, StringComparer.Ordinal)
+            .ToList();
+        Assert.NotEmpty(rows);
+        var captured = rows[0].Cells
+            .Select(cell => cell.Name)
+            .ToList();
+        Assert.Equal(mapped, captured);
+    }
+
+    private static void AssertRequiredEventColumns(PersistentRowSnapshot row)
+    {
+        var names = row.Cells
+            .Select(cell => cell.Name)
+            .ToHashSet(StringComparer.Ordinal);
+        string[] required =
+        [
+            "OutlookChangeKey",
+            "IsAllDay",
+            "TimeZoneId",
+            "SourceTimeZoneId",
+            "OriginalStartTimeZone",
+            "OriginalEndTimeZone",
+            "AllDayStartDate",
+            "AllDayEndDateExclusive",
+            "AttachmentReferencesJson",
+            "RRule",
+            "DtStamp",
+            "LastSeenSyncGeneration",
+            "OutlookSyncState",
+            "Source",
+            "DeletedByOperationId",
+            "DeletedByOperationKind",
+        ];
+        foreach (var name in required)
+        {
+            Assert.True(names.Contains(name),
+                $"Event snapshot missing required column {name}.");
+        }
+    }
+
+    private static PersistentRowSnapshot FindOperation(
+        PersistentSnapshot snapshot, Guid clientOperationId)
+        => Assert.Single(snapshot.Operations.Where(
+            operation => operation.Get<Guid>("ClientOperationId")
+                == clientOperationId));
+
+    private static void AssertPersistentUnchanged(
+        string phase,
+        PersistentSnapshot baseline,
+        PersistentSnapshot current)
+    {
+        Assert.Equal(baseline.EventCount, current.EventCount);
+        Assert.Equal(baseline.OperationCount, current.OperationCount);
+        AssertRowsEqual(
+            phase, "events", baseline.Events, current.Events);
+        AssertRowsEqual(
+            phase, "operations", baseline.Operations, current.Operations);
+    }
+
+    private static void AssertAddsSingleOperation(
+        string phase,
+        IReadOnlyList<PersistentRowSnapshot> baseline,
+        IReadOnlyList<PersistentRowSnapshot> current,
+        int expectedCount,
+        Guid expectedNewClientOperationId)
+    {
+        Assert.Equal(expectedCount, current.Count);
+        Assert.Equal(baseline.Count + 1, current.Count);
+        var baselineIds = baseline
+            .Select(operation => operation.Get<Guid>("Id"))
+            .ToHashSet();
+        Assert.Equal(baseline.Count, baselineIds.Count);
+        var currentIds = current
+            .Select(operation => operation.Get<Guid>("Id"))
+            .ToList();
+        Assert.Equal(current.Count, currentIds.Distinct().Count());
+        var currentById = current.ToDictionary(
+            operation => operation.Get<Guid>("Id"));
+        foreach (var expected in baseline)
+        {
+            var id = expected.Get<Guid>("Id");
+            Assert.True(
+                currentById.TryGetValue(id, out var actual),
+                $"{phase}: baseline operation {id} disappeared.");
+            AssertRowsEqual(
+                phase,
+                $"operations[{id}]",
+                new[] { expected },
+                new[] { actual! });
+        }
+        var added = current
+            .Where(operation
+                => !baselineIds.Contains(operation.Get<Guid>("Id")))
+            .ToList();
+        var newOperation = Assert.Single(added);
+        Assert.Equal(
+            expectedNewClientOperationId,
+            newOperation.Get<Guid>("ClientOperationId"));
+    }
+
+    private static void AssertRowsEqual(
+        string phase,
+        string label,
+        IReadOnlyList<PersistentRowSnapshot> baseline,
+        IReadOnlyList<PersistentRowSnapshot> current)
+    {
+        Assert.Equal(baseline.Count, current.Count);
+        for (var rowIndex = 0; rowIndex < baseline.Count; rowIndex++)
+        {
+            var expected = baseline[rowIndex];
+            var actual = current[rowIndex];
+            Assert.Equal(expected.EntityName, actual.EntityName);
+            Assert.Equal(expected.Cells.Count, actual.Cells.Count);
+            var differences = new List<string>();
+            for (var cellIndex = 0;
+                 cellIndex < expected.Cells.Count;
+                 cellIndex++)
+            {
+                var expectedCell = expected.Cells[cellIndex];
+                var actualCell = actual.Cells[cellIndex];
+                Assert.Equal(expectedCell.Name, actualCell.Name);
+                if (!Equals(expectedCell.Value, actualCell.Value))
+                {
+                    differences.Add(
+                        $"{label}[{rowIndex}].{expectedCell.Name}");
+                }
+            }
+            Assert.True(
+                differences.Count == 0,
+                $"{phase}: persistent differences at "
+                + string.Join(", ", differences));
+        }
+    }
+
+    private static void AssertPersistentContent(
+        PersistentSnapshot snapshot,
+        Seed seed,
+        Guid eventId,
+        string expectedTitle)
+    {
+        var storedEvent = Assert.Single(snapshot.Events);
+        Assert.Equal(eventId, storedEvent.Get<Guid>("Id"));
+        Assert.Equal(seed.CalendarId, storedEvent.Get<Guid>("CalendarId"));
+        Assert.Equal("ical-e2e", storedEvent.Get<string>("Uid"));
+        Assert.Equal(seed.BindingId,
+            storedEvent.Get<Guid?>("OutlookCalendarBindingId"));
+        Assert.NotNull(storedEvent.Get<Guid?>("OutlookConnectionId"));
+        Assert.Equal("graph-event-1",
+            storedEvent.Get<string?>("OutlookEventId"));
+        Assert.Equal("W/\"etag-1\"", storedEvent.Get<string?>("OutlookEtag"));
+        Assert.Equal(expectedTitle, storedEvent.Get<string>("Title"));
+        Assert.Equal("outlook", storedEvent.Get<string>("Source"));
+        Assert.Equal("CONFIRMED", storedEvent.Get<string>("Status"));
+        Assert.Equal("Created description",
+            storedEvent.Get<string?>("Description"));
+        Assert.Equal("Room A", storedEvent.Get<string?>("Location"));
+        Assert.Equal(
+            new DateTimeOffset(2026, 11, 30, 9, 0, 0, TimeSpan.Zero),
+            storedEvent.Get<DateTimeOffset>("DtStart"));
+        Assert.Equal(
+            new DateTimeOffset(2026, 11, 30, 10, 0, 0, TimeSpan.Zero),
+            storedEvent.Get<DateTimeOffset>("DtEnd"));
+        Assert.Null(storedEvent.Get<DateTimeOffset?>("DeletedAt"));
+
+        var operation = Assert.Single(snapshot.Operations);
+        Assert.Equal(seed.UserId, operation.Get<Guid>("UserId"));
+        Assert.Equal(seed.BindingId,
+            operation.Get<Guid>("CalendarBindingId"));
+        Assert.Equal("create", operation.Get<string>("Operation"));
+        Assert.Equal("instance", operation.Get<string>("Scope"));
+        Assert.Null(operation.Get<Guid?>("RequestEventId"));
+        Assert.Equal(eventId, operation.Get<Guid?>("EventId"));
+        Assert.False(string.IsNullOrWhiteSpace(
+            operation.Get<string>("PayloadHash")));
+        Assert.False(string.IsNullOrWhiteSpace(
+            operation.Get<string?>("RequestHash")));
+        Assert.Null(operation.Get<Guid?>("UndoOfOperationId"));
+        Assert.Null(operation.Get<string?>("ErrorCode"));
+        Assert.Null(operation.Get<string?>("ErrorMessage"));
+        Assert.NotNull(operation.Get<DateTimeOffset?>("CompletedAt"));
+        Assert.False(string.IsNullOrWhiteSpace(
+            operation.Get<string?>("ResultJson")));
+    }
+
+    private static void AssertProviderSuccessResult(
+        PersistentRowSnapshot operation,
+        Guid clientOperationId,
+        Guid eventId)
+    {
+        Assert.Equal(clientOperationId,
+            operation.Get<Guid>("ClientOperationId"));
+        Assert.Equal("completed", operation.Get<string>("State"));
+        Assert.Equal("created", operation.Get<string?>("ResultStatus"));
+        Assert.Equal("available", operation.Get<string>("UndoState"));
+        Assert.Equal(1, operation.Get<int>("AttemptCount"));
+        Assert.Equal(eventId, operation.Get<Guid?>("EventId"));
+        Assert.Equal(eventId, operation.Get<Guid?>("ResultEventId"));
+        Assert.Null(operation.Get<Guid?>("RequestEventId"));
+        Assert.Null(operation.Get<string?>("ErrorCode"));
+        Assert.Null(operation.Get<string?>("ErrorMessage"));
+        Assert.NotNull(operation.Get<DateTimeOffset?>("CompletedAt"));
+        var resultJson = operation.Get<string?>("ResultJson");
+        Assert.False(string.IsNullOrWhiteSpace(resultJson));
+        using var result = JsonDocument.Parse(resultJson!);
+        var root = result.RootElement;
+        Assert.Equal("created", root.GetProperty("status").GetString());
+        Assert.Equal(clientOperationId,
+            root.GetProperty("clientOperationId").GetGuid());
+        Assert.True(root.GetProperty("undoAvailable").GetBoolean());
+        Assert.False(root.GetProperty("replayed").GetBoolean());
+        var resultEvent = root.GetProperty("event");
+        Assert.Equal(eventId, resultEvent.GetProperty("id").GetGuid());
+        Assert.Equal(clientOperationId,
+            resultEvent.GetProperty("clientOperationId").GetGuid());
+        Assert.Equal("graph-event-1",
+            resultEvent.GetProperty("outlookEventId").GetString());
+        Assert.Equal("W/\"etag-1\"",
+            resultEvent.GetProperty("outlookEtag").GetString());
+    }
+
+    private static void AssertProviderFailureOperation(
+        PersistentRowSnapshot operation,
+        Guid clientOperationId,
+        Guid bindingId)
+    {
+        Assert.Equal(clientOperationId,
+            operation.Get<Guid>("ClientOperationId"));
+        Assert.Equal("create", operation.Get<string>("Operation"));
+        Assert.Equal(bindingId, operation.Get<Guid>("CalendarBindingId"));
+        Assert.Equal("instance", operation.Get<string>("Scope"));
+        Assert.Equal("failed", operation.Get<string>("State"));
+        Assert.Equal("PROVIDER_UNAVAILABLE",
+            operation.Get<string?>("ErrorCode"));
+        Assert.False(string.IsNullOrWhiteSpace(
+            operation.Get<string?>("ErrorMessage")));
+        Assert.Equal(1, operation.Get<int>("AttemptCount"));
+        Assert.Equal("available", operation.Get<string>("UndoState"));
+        Assert.Null(operation.Get<Guid?>("UndoOfOperationId"));
+        Assert.Null(operation.Get<Guid?>("RequestEventId"));
+        Assert.Null(operation.Get<Guid?>("EventId"));
+        Assert.Null(operation.Get<Guid?>("ResultEventId"));
+        Assert.Null(operation.Get<string?>("ResultStatus"));
+        Assert.Null(operation.Get<DateTimeOffset?>("CompletedAt"));
+        Assert.False(string.IsNullOrWhiteSpace(
+            operation.Get<string>("PayloadHash")));
+        Assert.False(string.IsNullOrWhiteSpace(
+            operation.Get<string?>("RequestHash")));
+        var resultJson = operation.Get<string?>("ResultJson");
+        Assert.False(string.IsNullOrWhiteSpace(resultJson));
+        using var result = JsonDocument.Parse(resultJson!);
+        var root = result.RootElement;
+        Assert.Equal("error", root.GetProperty("status").GetString());
+        Assert.Equal("PROVIDER_UNAVAILABLE",
+            root.GetProperty("errorCode").GetString());
+        Assert.False(root.GetProperty("noChangesApplied").GetBoolean());
+        Assert.Equal(clientOperationId,
+            root.GetProperty("clientOperationId").GetGuid());
+    }
+
     private static async Task<Seed> SeedAsync(TempMigrationDatabase temp)
     {
         var userId = Guid.NewGuid();
@@ -1829,7 +2947,67 @@ public sealed class OutlookWritebackEndpointE2ETests
             => Task.FromResult("e2e-access-token");
     }
 
-    private sealed record GraphRequest(string Method, string Uri, string? IfMatch);
+    private static void AssertCreateGraphRequest(
+        GraphRequest request,
+        string expectedPhase,
+        string expectedTitle,
+        Guid clientOperationId)
+    {
+        Assert.Equal(expectedPhase, request.Phase);
+        Assert.Equal("POST", request.Method);
+        Assert.Equal(
+            "https://graph.microsoft.com/v1.0/me/calendars/graph-cal-1/events",
+            request.Uri);
+        Assert.True(
+            string.Equals(
+                request.Authorization,
+                "Bearer e2e-access-token",
+                StringComparison.Ordinal),
+            "Graph request Authorization did not match the synthetic token.");
+        Assert.True(string.IsNullOrEmpty(request.IfMatch));
+        Assert.False(string.IsNullOrWhiteSpace(request.Body));
+
+        using var body = JsonDocument.Parse(request.Body!);
+        var root = body.RootElement;
+        Assert.Equal(expectedTitle, root.GetProperty("subject").GetString());
+        Assert.Equal(clientOperationId.ToString("D"),
+            root.GetProperty("transactionId").GetString());
+        Assert.Equal("UTC",
+            root.GetProperty("start").GetProperty("timeZone").GetString());
+        Assert.Equal("UTC",
+            root.GetProperty("end").GetProperty("timeZone").GetString());
+        AssertGraphDateTime(
+            root.GetProperty("start").GetProperty("dateTime").GetString(),
+            new DateTimeOffset(2026, 11, 30, 9, 0, 0, TimeSpan.Zero));
+        AssertGraphDateTime(
+            root.GetProperty("end").GetProperty("dateTime").GetString(),
+            new DateTimeOffset(2026, 11, 30, 10, 0, 0, TimeSpan.Zero));
+    }
+
+    private static void AssertGraphDateTime(
+        string? value, DateTimeOffset expected)
+    {
+        Assert.False(string.IsNullOrWhiteSpace(value));
+        Assert.Equal(
+            expected,
+            DateTimeOffset.Parse(
+                value!,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal
+                | DateTimeStyles.AdjustToUniversal));
+    }
+
+    private sealed record GraphRequest(
+        string Method,
+        string Uri,
+        string? IfMatch,
+        string? Authorization,
+        string? Body,
+        string? Phase)
+    {
+        public override string ToString()
+            => $"GraphRequest {{ Method = {Method}, Uri = {Uri}, IfMatch = {IfMatch}, HasAuthorization = {Authorization is not null}, HasBody = {Body is not null}, Phase = {Phase} }}";
+    }
 
     private sealed class GraphQueueHandler : HttpMessageHandler
     {
@@ -1838,6 +3016,7 @@ public sealed class OutlookWritebackEndpointE2ETests
 
         public bool EnforceIfMatch { get; set; }
         public string? CurrentEtag { get; set; }
+        public string? ObservationPhase { get; set; }
         public Func<GraphRequest, Task>? AfterResponse { get; set; }
 
         public IReadOnlyList<GraphRequest> Requests
@@ -1878,10 +3057,16 @@ public sealed class OutlookWritebackEndpointE2ETests
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            var body = request.Content is null
+                ? null
+                : await request.Content.ReadAsStringAsync(cancellationToken);
             var snapshot = new GraphRequest(
                 request.Method.Method,
                 request.RequestUri!.ToString(),
-                request.Headers.IfMatch.ToString());
+                request.Headers.IfMatch.ToString(),
+                request.Headers.Authorization?.ToString(),
+                body,
+                ObservationPhase);
             lock (_requests)
                 _requests.Add(snapshot);
 

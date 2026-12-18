@@ -14,6 +14,7 @@ public class CalendarService
     /// <summary>工单 03 D1.1：任务状态集合外的值一律明确拒绝（400 + ApiResponse 包络）。</summary>
     internal const int InvalidTaskStatusErrorCode = 02057;
     internal const int InvalidTaskUpdateErrorCode = 02061;
+    internal const int InvalidTaskQueryErrorCode = 02062;
 
     private readonly PimDbContext _db;
     private readonly ICurrentUserService _currentUser;
@@ -1297,17 +1298,41 @@ public class CalendarService
         DateTimeOffset? plannedTo,
         DateTimeOffset? dueFrom,
         DateTimeOffset? dueTo,
+        Guid? taskBookId = null,
         int page = 1,
         int pageSize = 50,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? sortBy = null,
+        bool withoutTaskBook = false,
+        bool dueToday = false,
+        bool plannedToday = false)
     {
         var statusFilter = NormalizeTaskStatusFilter(statuses);
+        if (sortBy is not (null or TaskListSort.Due or TaskListSort.Priority))
+            throw new DomainException(InvalidTaskQueryErrorCode, "任务排序方式只支持 due 或 priority");
+        if (withoutTaskBook && taskBookId.HasValue)
+            throw new DomainException(InvalidTaskQueryErrorCode, "未指定任务本与指定任务本不能同时筛选");
 
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 1, 100);
 
+        var userId = UserId;
+        // 今日已安排需要读取已删除的段。IgnoreQueryFilters 可作用于整条查询，
+        // 因此对任务和关联本显式限定账号与有效记录。
         var query = _db.Set<TaskEntity>()
-            .Where(t => t.UserId == UserId);
+            .Where(t => t.UserId == userId && t.DeletedAt == null);
+
+        // 独立本优先。兼容旧任务簿链接，保留原始 calendarId 查询及响应里的两个来源 ID。
+        if (taskBookId.HasValue)
+            query = query.Where(t =>
+                (t.TaskBookId == taskBookId.Value && t.TaskBook != null
+                    && t.TaskBook.UserId == userId && t.TaskBook.DeletedAt == null)
+                || (t.TaskBookId == null && t.CalendarId == taskBookId.Value && t.Calendar != null
+                    && t.Calendar.UserId == userId && t.Calendar.DeletedAt == null && t.Calendar.Kind == "task"));
+        if (withoutTaskBook)
+            query = query.Where(t => t.TaskBookId == null && (t.CalendarId == null
+                || (t.Calendar != null && t.Calendar.UserId == userId && t.Calendar.DeletedAt == null
+                    && t.Calendar.Kind == "calendar")));
 
         if (inbox.HasValue)
             query = query.Where(t => t.IsInbox == inbox.Value);
@@ -1328,13 +1353,32 @@ public class CalendarService
         if (dueTo.HasValue)
             query = query.Where(t => t.Due <= dueTo.Value);
 
+        if (dueToday || plannedToday)
+        {
+            var day = BusinessDay.GetBusinessDate(_timeProvider.GetUtcNow());
+            var (start, end) = BusinessDay.GetRangeUtc(day);
+            if (dueToday)
+                query = query.Where(t => t.Due >= start && t.Due < end);
+            if (plannedToday)
+                query = WithPlanInWindow(query, userId, start, end);
+        }
+
         var totalCount = await query.CountAsync(ct);
         var totalPages = (int)Math.Ceiling(totalCount / (double)pageSize);
-        var tasks = await query
-            .OrderBy(t => t.Status == "COMPLETED")
-            .ThenBy(t => t.Due == null)
-            .ThenBy(t => t.Due)
-            .ThenBy(t => t.SortOrder)
+        if (page > totalPages)
+            return new PagedResult<TaskResponse>([], page, pageSize, totalCount, totalPages);
+
+        var ordered = sortBy switch
+        {
+            TaskListSort.Due => query.OrderBy(t => t.Due == null).ThenBy(t => t.Due)
+                .ThenByDescending(t => t.Priority),
+            TaskListSort.Priority => query.OrderByDescending(t => t.Priority)
+                .ThenBy(t => t.Due == null).ThenBy(t => t.Due),
+            // 旧版分页请求仍按完成状态、截止及手动顺序排列。
+            _ => query.OrderBy(t => t.Status == TaskStatuses.Completed)
+                .ThenBy(t => t.Due == null).ThenBy(t => t.Due).ThenBy(t => t.SortOrder),
+        };
+        var tasks = await ordered
             .ThenBy(t => t.Id)
             .Skip((page - 1) * pageSize)
             .Take(pageSize)
@@ -1346,6 +1390,23 @@ public class CalendarService
             pageSize,
             totalCount,
             totalPages);
+    }
+
+    private IQueryable<TaskEntity> WithPlanInWindow(
+        IQueryable<TaskEntity> tasks, Guid userId, DateTimeOffset start, DateTimeOffset end)
+    {
+        var history = _db.Set<TaskExecutionSegmentEntity>().IgnoreQueryFilters()
+            .Where(s => s.UserId == userId);
+
+        // EXISTS 保持一任务一行。仅历史主计划可回退，删除最后一段后不可重新命中；
+        // CreateSegmentAsync 也会把补录的实际段回填到主时间，需排除该副本。
+        return tasks.Where(t => history.Any(s => s.TaskId == t.Id && s.DeletedAt == null
+                && s.Status == TaskSegmentStatuses.Planned && s.EndsAt > s.StartsAt
+                && s.StartsAt < end && s.EndsAt > start)
+            || (t.DtStart < end
+                && (t.PlannedEnd == null ? t.DtStart >= start : t.PlannedEnd > start && t.PlannedEnd > t.DtStart)
+                && !history.Any(s => s.TaskId == t.Id && (s.Status == TaskSegmentStatuses.Planned
+                    || (s.StartsAt == t.DtStart && s.EndsAt == t.PlannedEnd)))));
     }
 
     public Task<TaskResponse> CreateTaskAsync(CreateTaskRequest request, CancellationToken ct)
