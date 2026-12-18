@@ -134,11 +134,13 @@ public sealed class FileWriteService
         // 远端 DELETE 把文件移入网盘自身回收站；本地软删提供 PIM 回收站语义
         await session.Writer.DeleteItemAsync(item.ExternalFileId, ct);
         var now = _clock.GetUtcNow();
+        var deleteGroupId = Guid.NewGuid();
         item.IsDeleted = true;
         item.DeletedAt = now;
+        item.DeleteGroupId = deleteGroupId;
         // 目录被删时子孙在远端已随父项一起进回收站，本地必须一并软删，
         // 否则树里会留下「父目录已删、子项仍可见」的悬空节点
-        await MarkDescendantsDeletedAsync(provider.Id, item.Path, now, ct);
+        await MarkDescendantsDeletedAsync(provider.Id, item.Path, now, deleteGroupId, ct);
         await _db.SaveChangesAsync(ct);
         await RecordAuditAsync("files.delete_to_trash", item.Id, ct);
     }
@@ -174,6 +176,7 @@ public sealed class FileWriteService
         Guid providerId,
         string folderPath,
         DateTimeOffset now,
+        Guid deleteGroupId,
         CancellationToken ct)
     {
         var prefix = folderPath.TrimEnd('/') + "/";
@@ -186,6 +189,7 @@ public sealed class FileWriteService
         {
             descendant.IsDeleted = true;
             descendant.DeletedAt = now;
+            descendant.DeleteGroupId = deleteGroupId;
         }
     }
 
@@ -201,20 +205,10 @@ public sealed class FileWriteService
             throw new DomainException(5339, "该文件不在回收站中");
         }
 
-        if (item.ItemType == "folder" && item.DeletedAt is null)
+        if (item.ItemType == "folder" && item.DeleteGroupId is null)
         {
             throw new DomainException(5341,
-                "文件夹缺少删除时间，无法识别级联删除范围，文件夹及子项保持在回收站");
-        }
-
-        if (item.ItemType == "folder")
-        {
-            // FileItemEntity currently has no stable delete-operation identity. DeletedAt
-            // alone cannot distinguish a child deleted independently at the same instant
-            // from a child marked by this folder deletion. Refuse before touching the
-            // provider so a folder restore can never resurrect an unrelated descendant.
-            throw new DomainException(5342,
-                "文件夹缺少稳定删除组标识，暂不能安全恢复；文件夹及子项保持在回收站");
+                "文件夹缺少删除组标识，无法识别级联删除范围，文件夹及子项保持在回收站");
         }
 
         var session = await _sessions.OpenAsync(provider, ct);
@@ -224,13 +218,85 @@ public sealed class FileWriteService
             throw new DomainException(5340, "文件已在网盘端删除，无法恢复");
         }
 
+        // 目录的子孙是随父目录一起级联软删的，恢复时必须整树恢复，
+        // 否则会出现「父目录可见、子项仍是删除态」的残缺树。
+        // 只恢复与父目录共享删除组的子孙。时间戳只能描述发生时间，不能标识一次删除操作。
+        // 历史数据若缺少删除组标识，会在访问 provider 前失败，避免只恢复父目录。
+        var deleteGroupId = item.DeleteGroupId;
+        var restoredCount = 1;
+        if (item.ItemType == "folder" && deleteGroupId is { } groupId)
+        {
+            restoredCount += await RestoreCascadeDescendantsAsync(
+                provider.Id, item.Path, groupId, session, ct);
+        }
+
         item.IsDeleted = false;
         item.DeletedAt = null;
+        item.DeleteGroupId = null;
         item.SyncedAt = _clock.GetUtcNow();
         await _db.SaveChangesAsync(ct);
         await RecordAuditAsync("files.restore", item.Id, ct);
-        _logger?.LogInformation("Files restore: item {ItemId} restored", item.Id);
+        _logger?.LogInformation(
+            "Files restore: item {ItemId} restored with {Descendants} cascade descendant(s)",
+            item.Id, restoredCount - 1);
         return new FileWriteResult(item.Id, item.Path);
+    }
+
+    /// <summary>
+    /// 恢复随 <paramref name="folderPath"/> 同一次级联删除的子孙。
+    ///
+    /// 只恢复与父目录删除组标识完全匹配的子孙。缺失标识的历史数据
+    /// 没有足够信息识别同一删除组，保持子项删除态。恢复前也会逐个确认远端仍存在。
+    /// </summary>
+    private async Task<int> RestoreCascadeDescendantsAsync(
+        Guid providerId,
+        string folderPath,
+        Guid deleteGroupId,
+        IFileProviderSession session,
+        CancellationToken ct)
+    {
+        var prefix = folderPath.TrimEnd('/') + "/";
+        var query = _db.Set<FileItemEntity>()
+            .Where(row => row.ProviderId == providerId
+                && row.Path.StartsWith(prefix)
+                && row.IsDeleted
+                && row.DeleteGroupId == deleteGroupId);
+
+        var descendants = await query.ToListAsync(ct);
+        if (descendants.Count == 0)
+        {
+            return 0;
+        }
+
+        // 目录内的项数量可观时会放大远端调用，但仍以正确性优先：
+        // 只有确认远端存在的项才恢复，其余保持删除态。
+        var missingRemote = new List<FileItemEntity>();
+        foreach (var descendant in descendants)
+        {
+            if (!await RemoteItemExistsAsync(session, descendant.ExternalFileId, ct))
+            {
+                missingRemote.Add(descendant);
+            }
+        }
+
+        var restorable = descendants.Except(missingRemote).ToList();
+        var now = _clock.GetUtcNow();
+        foreach (var descendant in restorable)
+        {
+            descendant.IsDeleted = false;
+            descendant.DeletedAt = null;
+            descendant.DeleteGroupId = null;
+            descendant.SyncedAt = now;
+        }
+
+        if (missingRemote.Count > 0)
+        {
+            _logger?.LogInformation(
+                "Files restore: {Missing} of {Total} descendants are gone remotely and stay deleted",
+                missingRemote.Count, descendants.Count);
+        }
+
+        return restorable.Count;
     }
 
     /// <summary>远端项是否仍存在。</summary>
@@ -298,6 +364,7 @@ public sealed class FileWriteService
         item.Size = bytes.Length;
         item.IsDeleted = false;
         item.DeletedAt = null;
+        item.DeleteGroupId = null;
         item.LastSeenAt = now;
         item.ModifiedAt = now;
         item.SyncedAt = now;
@@ -402,6 +469,7 @@ public sealed class FileWriteService
         row.Size = item.Size;
         row.IsDeleted = false;
         row.DeletedAt = null;
+        row.DeleteGroupId = null;
         row.LastSeenAt = now;
         row.ModifiedAt = now;
         row.SyncedAt = now;
@@ -448,6 +516,7 @@ public sealed class FileWriteService
         item.Size = null;
         item.IsDeleted = false;
         item.DeletedAt = null;
+        item.DeleteGroupId = null;
         item.LastSeenAt = now;
         item.ModifiedAt = now;
         item.SyncedAt = now;

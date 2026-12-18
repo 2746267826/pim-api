@@ -28,8 +28,7 @@ public class FileWriteServiceTests
     }
 
     /// <summary>
-    /// 每次读取都前进 1 秒的时钟：级联恢复依赖「同一次删除的子孙 DeletedAt 完全相同」，
-    /// 用恒定时钟无法区分两次独立删除，会掩盖/伪造时序相关的行为（仓库 B1 纪律）。
+    /// 用于覆盖调用方显式控制时间的删除与恢复场景。
     /// </summary>
     private sealed class AdvancingClock(DateTimeOffset start) : TimeProvider
     {
@@ -241,10 +240,11 @@ public class FileWriteServiceTests
     }
 
     /// <summary>
-    /// 没有稳定删除组标识时，目录恢复应在访问 provider 前失败并保持原状。
+    /// 目录恢复时某个子孙的远端校验遇到非 404 故障：整次操作应失败并保持原状，
+    /// 不能把部分子孙标记成已恢复、其余仍为删除态。
     /// </summary>
     [Fact]
-    public async Task RestoreFolder_WithoutStableDeleteGroup_FailsBeforeRemoteAccess()
+    public async Task RestoreFolder_WhenDescendantCheckFails_PropagatesAndKeepsState()
     {
         await using var db = CreateDb();
         var (provider, _, folder) = SeedTree(db);
@@ -253,14 +253,16 @@ public class FileWriteServiceTests
         var service = CreateService(db, graph, clock: new AdvancingClock(Now));
 
         await service.DeleteToTrashAsync(folder.Id);
-        var error = await Assert.ThrowsAsync<DomainException>(() => service.RestoreAsync(folder.Id));
+        // 父目录可正常校验，但某个子孙的校验遇到限流——用于真正走到子孙循环
+        graph.ItemExceptions[file.ExternalFileId] = new OneDriveGraphException(429, 30, "throttled");
 
+        await Assert.ThrowsAsync<OneDriveGraphException>(() => service.RestoreAsync(folder.Id));
+
+        // 未被 SaveChanges：内存中的实体不应被标记为已恢复
         var rows = await db.Set<FileItemEntity>().AsNoTracking()
             .Where(i => new[] { folder.Id, sub.Id, file.Id }.Contains(i.Id))
             .ToListAsync();
-        Assert.Equal(5342, error.ErrorCode);
-        Assert.Empty(graph.DownloadUrlCalls);
-        Assert.All(rows, row => Assert.True(row.IsDeleted, "无法识别删除组时所有项都应保持删除态"));
+        Assert.All(rows, row => Assert.True(row.IsDeleted, "故障时所有项都应保持删除态"));
     }
 
     [Fact]
@@ -621,31 +623,38 @@ public class FileWriteServiceTests
     // ===================== P4a 复审：目录级联恢复 =====================
 
     /// <summary>
-    /// 目录的子孙是随父目录级联软删的，但当前模型没有稳定删除组标识，
-    /// 因此恢复必须 fail closed，避免只恢复父目录或误恢复其他子项。
+    /// 目录的子孙是随父目录级联软删的，恢复目录必须整树恢复，
+    /// 否则出现「父目录可见、子项仍是删除态」的残缺树（复审 NEW-4）。
     /// </summary>
     [Fact]
-    public async Task RestoreFolder_WithoutStableDeleteGroup_FailsClosed()
+    public async Task RestoreFolder_RestoresCascadeDeletedDescendants()
     {
         await using var db = CreateDb();
         var (provider, _, folder) = SeedTree(db);
         var (sub, file) = SeedDescendants(db, provider, folder);
-        var graph = new FakeOneDriveGraphClient();
-        var service = CreateService(db, graph);
+        var service = CreateService(db, new FakeOneDriveGraphClient());
 
         await service.DeleteToTrashAsync(folder.Id);
         Assert.True(sub.IsDeleted);
         Assert.True(file.IsDeleted);
+        Assert.NotNull(folder.DeleteGroupId);
+        Assert.Equal(folder.DeleteGroupId, sub.DeleteGroupId);
+        Assert.Equal(folder.DeleteGroupId, file.DeleteGroupId);
 
-        var error = await Assert.ThrowsAsync<DomainException>(() => service.RestoreAsync(folder.Id));
+        await service.RestoreAsync(folder.Id);
 
-        Assert.Equal(5342, error.ErrorCode);
-        Assert.Empty(graph.DownloadUrlCalls);
-        Assert.All(new[] { folder, sub, file }, item => Assert.True(item.IsDeleted));
+        Assert.False(folder.IsDeleted);
+        Assert.False(sub.IsDeleted, "级联删除的子目录应随父目录一起恢复");
+        Assert.False(file.IsDeleted, "级联删除的子文件应随父目录一起恢复");
+        Assert.Null(sub.DeletedAt);
+        Assert.Null(file.DeletedAt);
+        Assert.Null(folder.DeleteGroupId);
+        Assert.Null(sub.DeleteGroupId);
+        Assert.Null(file.DeleteGroupId);
     }
 
     /// <summary>
-    /// 独立删除的子项即使与父目录级联删除碰巧拥有相同 DeletedAt，也不能被误恢复。
+    /// 即使独立删除与父目录级联发生在同一时间戳，独立子项也不能被父目录恢复顺带复活。
     /// </summary>
     [Fact]
     public async Task RestoreFolder_DoesNotResurrectIndependentlyDeletedDescendant()
@@ -653,18 +662,23 @@ public class FileWriteServiceTests
         await using var db = CreateDb();
         var (provider, _, folder) = SeedTree(db);
         var (sub, file) = SeedDescendants(db, provider, folder);
-        var graph = new FakeOneDriveGraphClient();
-        var service = CreateService(db, graph, clock: new FixedClock(Now));
+        var service = CreateService(db, new FakeOneDriveGraphClient(), clock: new FixedClock(Now));
 
-        // 先把子文件单独删掉，再删除父目录。固定时钟模拟时间戳碰撞。
+        // 先把子文件单独删掉，再删除父目录。两次删除共享 DeletedAt，但删除组不同。
         await service.DeleteToTrashAsync(file.Id);
+        var independentDeletedAt = file.DeletedAt;
+        var independentDeleteGroupId = file.DeleteGroupId;
+
+        // 再删父目录（级联软删剩余的 sub）
         await service.DeleteToTrashAsync(folder.Id);
+        Assert.Equal(independentDeletedAt, sub.DeletedAt);
+        Assert.NotEqual(independentDeleteGroupId, sub.DeleteGroupId);
 
-        var error = await Assert.ThrowsAsync<DomainException>(() => service.RestoreAsync(folder.Id));
+        await service.RestoreAsync(folder.Id);
 
-        Assert.Equal(5342, error.ErrorCode);
-        Assert.Empty(graph.DownloadUrlCalls);
-        Assert.All(new[] { folder, sub, file }, item => Assert.True(item.IsDeleted));
+        Assert.False(folder.IsDeleted);
+        Assert.False(sub.IsDeleted, "级联删除的子目录应恢复");
+        Assert.True(file.IsDeleted, "早先被单独删除的子文件不应被顺带复活");
     }
 
     /// <summary>
@@ -684,21 +698,19 @@ public class FileWriteServiceTests
         // 远端：父目录仍在，但子文件已被真删
         graph.MissingItemIds.Add(file.ExternalFileId);
 
-        var error = await Assert.ThrowsAsync<DomainException>(() => service.RestoreAsync(folder.Id));
+        await service.RestoreAsync(folder.Id);
 
-        Assert.Equal(5342, error.ErrorCode);
-        Assert.Empty(graph.DownloadUrlCalls);
-        Assert.True(folder.IsDeleted);
-        Assert.True(sub.IsDeleted, "无法证明删除组时子目录必须保持删除态");
+        Assert.False(folder.IsDeleted);
+        Assert.False(sub.IsDeleted, "远端仍存在的子目录应恢复");
         Assert.True(file.IsDeleted, "远端已消失的子文件必须保持删除态，不能复活");
         Assert.NotNull(file.DeletedAt);
     }
 
     /// <summary>
-    /// 历史数据缺少级联删除时间时，不能仅凭路径推断子项属于同一删除组。
+    /// 历史数据缺少删除组标识时，即使时间戳相同，也不能仅凭路径推断级联范围。
     /// </summary>
     [Fact]
-    public async Task RestoreFolder_WithLegacyNullDeletedAt_FailsWithoutChangingFolderOrDescendants()
+    public async Task RestoreFolder_WithLegacyNullDeleteGroupId_FailsWithoutChangingFolderOrDescendants()
     {
         await using var db = CreateDb();
         var (provider, _, folder) = SeedTree(db);
@@ -706,13 +718,16 @@ public class FileWriteServiceTests
         var graph = new FakeOneDriveGraphClient();
         var service = CreateService(db, graph);
 
-        // 模拟历史行：父子都是删除态，但 DeletedAt 为 null（早于该字段落库）
+        // 模拟历史行：父子都有删除时间，但删除组标识缺失（早于该标识落库）。
         folder.IsDeleted = true;
-        folder.DeletedAt = null;
+        folder.DeletedAt = Now;
+        folder.DeleteGroupId = null;
         sub.IsDeleted = true;
-        sub.DeletedAt = null;
+        sub.DeletedAt = Now;
+        sub.DeleteGroupId = null;
         file.IsDeleted = true;
-        file.DeletedAt = null;
+        file.DeletedAt = Now;
+        file.DeleteGroupId = null;
         await db.SaveChangesAsync();
 
         var error = await Assert.ThrowsAsync<DomainException>(() => service.RestoreAsync(folder.Id));
@@ -720,7 +735,8 @@ public class FileWriteServiceTests
         Assert.Equal(5341, error.ErrorCode);
         Assert.Empty(graph.DownloadUrlCalls);
         Assert.All(new[] { folder, sub, file }, item => Assert.True(item.IsDeleted));
-        Assert.All(new[] { folder, sub, file }, item => Assert.Null(item.DeletedAt));
+        Assert.All(new[] { folder, sub, file }, item => Assert.Equal(Now, item.DeletedAt));
+        Assert.All(new[] { folder, sub, file }, item => Assert.Null(item.DeleteGroupId));
     }
 }
 

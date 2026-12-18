@@ -79,8 +79,8 @@ public sealed class FileOperationService(
 
     /// <summary>
     /// Lists every PIM-side soft-deleted item for this user across all provider accounts.
-    /// FileItemEntity has no stable delete-operation identity, so this list does not hide
-    /// descendants based only on matching timestamps.
+    /// FileItemEntity stores a stable delete-operation identity. The list still returns
+    /// every soft-deleted row and does not collapse descendants into a timestamp-based group.
     /// </summary>
     public async Task<IReadOnlyList<FileRecycleBinItemDto>> ListRecycleBinItemsAsync(
         CancellationToken ct = default)
