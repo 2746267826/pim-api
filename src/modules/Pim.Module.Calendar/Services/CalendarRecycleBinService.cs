@@ -614,12 +614,27 @@ public sealed class CalendarRecycleBinService
             Metadata(operationId, type, result, requestId.HasValue),
             requestId);
 
-    private async Task<EventEntity> LoadDeletedEventAsync(Guid id, CancellationToken ct)
-        => await _db.Set<EventEntity>()
+    private async Task<EventEntity> LoadDeletedEventAsync(Guid id, CancellationToken ct, Guid? purgeCalendarId = null)
+    {
+        var events = _db.Set<EventEntity>();
+        if (purgeCalendarId is { } calendarId && _db.Database.IsNpgsql())
+        {
+            var locked = await events.FromSqlInterpolated($"""
+                SELECT e.* FROM events AS e
+                WHERE e.id = {id} AND e.calendar_id = {calendarId} AND e.deleted_at IS NOT NULL
+                    AND EXISTS (SELECT 1 FROM calendars AS c
+                        WHERE c.id = e.calendar_id AND c.user_id = {UserId})
+                FOR UPDATE OF e
+                """).IgnoreQueryFilters().ToListAsync(ct);
+            return locked.SingleOrDefault() ?? throw new DomainException(02001, "日程不存在");
+        }
+
+        return await events
             .IgnoreQueryFilters()
             .Include(e => e.Calendar)
             .FirstOrDefaultAsync(e => e.Id == id && e.DeletedAt != null && e.Calendar.UserId == UserId, ct)
             ?? throw new DomainException(02001, "日程不存在");
+    }
 
     private async Task<TaskEntity> LoadDeletedTaskAsync(Guid id, CancellationToken ct)
         => await _db.Set<TaskEntity>()
@@ -897,8 +912,9 @@ public sealed class CalendarRecycleBinService
             calendarId,
             async () =>
             {
-                var evt = await LoadDeletedEventAsync(id, ct);
+                var evt = await LoadDeletedEventAsync(id, ct, purgeCalendarId: calendarId);
                 EnsureExpectedDeletedAt(evt.DeletedAt, expectedDeletedAt, "日程");
+                await EnsureSeriesReferencesInScopeAsync([id], ct);
                 _db.Set<EventEntity>().Remove(evt);
                 await WritePurgeReceiptsAsync(
                     [(RecycleBinPurgeDomains.Calendar, id, evt.DeletedAt, evt.Title)], ct);
@@ -994,6 +1010,7 @@ public sealed class CalendarRecycleBinService
                 var group = DeleteGroupId(calendar.DeletedByOperationId);
                 EnsurePurgeGroup(group, events.Select(e => e.DeletedByOperationId), "日程");
                 EnsurePurgeGroup(group, tasks.Select(t => t.DeletedByOperationId), "任务");
+                await EnsureSeriesReferencesInScopeAsync(events.Select(e => e.Id).ToArray(), ct);
                 // Outlook 重新发现来源日历时可能将绑定迁至新本，锁内确认绑定仍指向待删本。
                 var bindingRows = _db.Set<OutlookCalendarBindingEntity>();
                 var bindings = await (postgres
@@ -1039,6 +1056,25 @@ public sealed class CalendarRecycleBinService
                 return affected;
             },
             ct);
+
+    private async Task EnsureSeriesReferencesInScopeAsync(Guid[] eventIds, CancellationToken ct)
+    {
+        if (eventIds.Length == 0) return;
+
+        // 目标行已持有 FOR UPDATE，阻止并发外键检查取得 FOR KEY SHARE。另起查询才能看见
+        // 等锁期间提交的例外。SET NULL 也会改写已回收、跨本或旧标记异常的行，故只按实际外键判断。
+        var dependent = await _db.Set<EventEntity>().IgnoreQueryFilters()
+            .Where(e => e.SeriesMasterId.HasValue && eventIds.Contains(e.SeriesMasterId.Value)
+                && !eventIds.Contains(e.Id))
+            .OrderBy(e => e.DeletedAt != null)
+            .Select(e => new { Recycled = e.DeletedAt != null })
+            .FirstOrDefaultAsync(ct);
+        if (dependent is null) return;
+
+        throw new DomainException(40901, dependent.Recycled
+            ? "系列主日程仍关联其他回收项，请先在回收站单独永久删除例外日程，再清理主日程。"
+            : "系列主日程仍关联未回收的例外日程，请先处理这些例外日程，再清理主日程。");
+    }
 
     private static void EnsurePurgeGroup(Guid? bookGroup, IEnumerable<Guid?> members, string itemLabel)
     {
