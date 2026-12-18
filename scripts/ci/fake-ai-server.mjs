@@ -19,6 +19,7 @@
  *   POST /control/delay             {audioDelayMs, textDelayMs} 控制响应延迟
  *   POST /v1/chat/completions       模拟 Chat Completions
  *        - 请求体含 input_audio → 当作 ASR 请求，返回转写文本
+ *        - 请求体含 image_url → 当作视觉请求，按提示中的图片名逐图回文
  *        - 其余 → 当作普通文本补全
  *   GET  /__calls                   返回调用日志（JSON 数组），便于断言
  *   POST /__reset                   清空调用日志与计数
@@ -45,6 +46,7 @@ const state = {
   audioDelayMs: 50,
   textDelayMs: 50,
   audioCalls: 0,
+  visionCalls: 0,
   textCalls: 0,
   otherCalls: 0,
 }
@@ -95,6 +97,51 @@ function isAudioRequest(body) {
   )
 }
 
+/** 判断一次 chat 请求是不是视觉请求（含 image_url part） */
+function isVisionRequest(body) {
+  const messages = Array.isArray(body.messages) ? body.messages : []
+  return messages.some(
+    (m) =>
+      Array.isArray(m?.content) &&
+      m.content.some((p) => p?.type === 'image_url'),
+  )
+}
+
+function messageText(body) {
+  const messages = Array.isArray(body.messages) ? body.messages : []
+  return messages
+    .flatMap((message) => {
+      if (typeof message?.content === 'string') return [message.content]
+      if (!Array.isArray(message?.content)) return []
+      return message.content
+        .filter((part) => part?.type === 'text' && typeof part.text === 'string')
+        .map((part) => part.text)
+    })
+    .join('\n')
+}
+
+function visionImageNames(body) {
+  const names = []
+  for (const line of messageText(body).split(/\r?\n/)) {
+    const match = line.match(
+      /^\s*-\s+(\d{4}-[0-9a-f]{12}-(?:photo|ink)\.[a-z0-9]+)\s*\|/i,
+    )
+    if (match && !names.includes(match[1])) names.push(match[1])
+  }
+  return names
+}
+
+function visionEvidence(body) {
+  const names = visionImageNames(body)
+  if (names.length === 0) return '视觉证据：已逐图读取本批图片。'
+  return names
+    .map((name) => {
+      const handwriting = /-ink\./i.test(name)
+      return `${name}\n${handwriting ? '手写文字：姓名林岚。' : '图片文字：编号 R27。'}`
+    })
+    .join('\n\n')
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     // ── 健康检查 ──
@@ -130,6 +177,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && req.url === '/__reset') {
       calls.length = 0
       state.audioCalls = 0
+      state.visionCalls = 0
       state.textCalls = 0
       state.otherCalls = 0
       return sendJson(res, 200, { ok: true })
@@ -152,10 +200,13 @@ const server = http.createServer(async (req, res) => {
     }
 
     const audio = isAudioRequest(body)
+    const vision = !audio && isVisionRequest(body)
     record({
       kind: audio ? 'audio' : 'text',
       model: body.model,
       bytes: raw.length,
+      vision: vision || undefined,
+      imageInputs: vision ? visionImageNames(body).length : undefined,
       audioFail: audio ? state.audioFail : undefined,
     })
 
@@ -193,6 +244,26 @@ const server = http.createServer(async (req, res) => {
           prompt_tokens_details: { audio_tokens: 96 },
           seconds: 3.0,
         },
+      })
+    }
+
+    if (vision) {
+      state.visionCalls++
+      state.textCalls++
+      await sleep(state.textDelayMs)
+      return sendJson(res, 200, {
+        id: 'chatcmpl-fake-vision-' + state.visionCalls,
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model: body.model || 'fake-vision',
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: visionEvidence(body) },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: { prompt_tokens: 90, completion_tokens: 30, total_tokens: 120 },
       })
     }
 

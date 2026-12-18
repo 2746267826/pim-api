@@ -3,6 +3,7 @@ using System.ClientModel.Primitives;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.AI;
 using OpenAI.Chat;
@@ -38,7 +39,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
     public Task<AiTextCallResultDto> CallAsync(AiTextCallRequest request, CancellationToken ct)
     {
         var owner = currentUser.UserId ?? throw new DomainException(1002, "请先登录");
-        return CallCoreAsync(owner, request, null, null, null, null, null, ct);
+        return CallCoreAsync(owner, request, null, null, null, null, null, ct, null);
     }
 
     /// <summary>
@@ -51,7 +52,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         var owner = currentUser.UserId ?? throw new DomainException(1002, "请先登录");
         if (request.ExpectedUserId != owner)
             throw new DomainException(40301, "会话已改变，本次未发送模型");
-        return CallCoreAsync(owner, request, null, null, null, null, purpose, ct);
+        return CallCoreAsync(owner, request, null, null, null, null, purpose, ct, null);
     }
 
     public Task<AiTextCallResultDto> CallVisionAsync(AiVisionCallRequest request, CancellationToken ct)
@@ -61,17 +62,20 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             throw new DomainException(40001, "请先核对本次图片、模型与目标地址，并明确同意发送图片");
         return CallCoreAsync(currentUser.UserId!.Value,
             new(request.ClientRequestId, request.ExpectedUserId, request.Prompt, request.SystemPrompt, request.ModelId),
-            AiVisionMaterialService.Decode(request), null, request.Consent, null, null, ct);
+            AiVisionMaterialService.Decode(request), null, request.Consent, null, null, ct, null);
     }
 
     // Background callers must supply the durable owner from their persisted task. This never impersonates an HTTP user.
     internal async Task<AiTextCallResultDto> CallForOwnerAsync(Guid owner, AiTextCallRequest request,
         AiVisionDestinationConsent destination, string sourceObjectType, string sourceObjectId, string purpose,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
+            beforeProviderDispatch = null)
     {
         var scope = RequireOwnerCallScope(sourceObjectType, sourceObjectId, purpose);
         await RequireActiveOwnerAsync(owner, ct);
-        return await CallCoreAsync(owner, request, null, null, destination, scope, null, ct);
+        return await CallCoreAsync(owner, request, null, null, destination, scope, null, ct,
+            beforeProviderDispatch);
     }
 
     /// <summary>
@@ -80,16 +84,21 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
     /// </summary>
     internal async Task<AiTextCallResultDto> CallWithAudioForOwnerAsync(Guid owner, AiTextCallRequest request,
         IReadOnlyList<AiAudioContextInput> audio, AiVisionDestinationConsent destination,
-        string sourceObjectType, string sourceObjectId, string purpose, CancellationToken ct)
+        string sourceObjectType, string sourceObjectId, string purpose, CancellationToken ct,
+        Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
+            beforeProviderDispatch = null)
     {
         var scope = RequireOwnerCallScope(sourceObjectType, sourceObjectId, purpose);
         await RequireActiveOwnerAsync(owner, ct);
         ValidateAudioContext(owner, audio);
-        return await CallCoreAsync(owner, request, null, audio, destination, scope, null, ct);
+        return await CallCoreAsync(owner, request, null, audio, destination, scope, null, ct,
+            beforeProviderDispatch);
     }
 
     internal async Task<AiTextCallResultDto> CallVisionForOwnerAsync(Guid owner, AiVisionCallRequest request,
-        string sourceObjectType, string sourceObjectId, string purpose, CancellationToken ct)
+        string sourceObjectType, string sourceObjectId, string purpose, CancellationToken ct,
+        Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
+            beforeProviderDispatch = null)
     {
         var scope = RequireOwnerCallScope(sourceObjectType, sourceObjectId, purpose);
         await RequireActiveOwnerAsync(owner, ct);
@@ -98,13 +107,16 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             throw new DomainException(40001, "请先核对本次图片、模型与目标地址，并明确同意发送图片");
         return await CallCoreAsync(owner,
             new(request.ClientRequestId, request.ExpectedUserId, request.Prompt, request.SystemPrompt, request.ModelId),
-            AiVisionMaterialService.Decode(request), null, request.Consent, scope, null, ct);
+            AiVisionMaterialService.Decode(request), null, request.Consent, scope, null, ct,
+            beforeProviderDispatch);
     }
 
     private async Task<AiTextCallResultDto> CallCoreAsync(Guid userId, AiTextCallRequest request,
         IReadOnlyList<AiVisionInput>? images, IReadOnlyList<AiAudioContextInput>? audio,
         AiVisionDestinationConsent? consent, OwnerCallScope? scope, AiPurpose? purpose,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
+            beforeProviderDispatch)
     {
         var vision = images is not null;
         var audioMode = audio is not null;
@@ -184,8 +196,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 providerAttempted = configurationError is not null ? false : (bool?)null,
                 imageEncoding = vision ? "sha256-reference" : null,
                 audioEncoding = audioMode ? "sha256-reference" : null,
-                audioInputsReferenced = audio?.Count,
-                audioInputsSha256 = audio?.Select(x => x.SourceSha256).ToArray(),
+                audioInputsReferenced = audio?.Count ?? 0,
+                audioInputsSha256 = audio?.Select(x => x.SourceSha256).ToArray() ?? [],
                 audioContextOwnerId = audio?.FirstOrDefault()?.OwnerId,
                 audioContextNoteId = audio?.FirstOrDefault()?.NoteId,
                 audioContextSourceVersionId = audio?.FirstOrDefault()?.SourceVersionId,
@@ -238,7 +250,6 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         if (configurationError is not null) return Result(row, false);
         var activeProfile = profile!;
 
-        AiUsageLimitLease? usageLease = null;
         var gateEntered = false;
         try
         {
@@ -247,29 +258,16 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 row.Status = "blocked";
                 row.ErrorCode = "busy";
                 row.ErrorMessage = "同时最多4个SDK调用，其中视觉最多2个，请稍后发起新调用";
+                MarkProviderNotAttempted(row);
                 return await FinishAsync(row);
             }
             gateEntered = true;
 
-            if (usageLimits is not null && profile?.ProviderConnectionId is { } connectionId)
-            {
-                var leaseTtl = TimeSpan.FromSeconds(activeProfile.TimeoutSeconds + 60);
-                var decision = await usageLimits.TryBeginAsync(connectionId, row.CorrelationId,
-                    row.Purpose, leaseTtl, ct);
-                if (!decision.Allowed)
-                {
-                    row.Status = "blocked";
-                    row.ErrorCode = decision.ErrorCode ?? "usage_limit_blocked";
-                    row.ErrorMessage = decision.Message ?? "AI用量限制拒绝本次调用";
-                    return await FinishAsync(row);
-                }
-                usageLease = decision.Lease;
-            }
-
             using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(activeProfile.TimeoutSeconds));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct);
-            using var wire = new AiTextWireCapture(audio: audio);
+            using var wire = new AiTextWireCapture(audio: audio,
+                beforeProviderDispatch: beforeProviderDispatch);
             var materialsReady = !vision;
             try
             {
@@ -298,11 +296,27 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 else
                 { row.Status = "incomplete"; row.ErrorCode = "incomplete_output"; row.ErrorMessage = "模型未正常结束或未返回文本，请核对实际回复和结束原因"; }
             }
+            catch (AiProviderSendRejectedException)
+            {
+                wire.DiscardRequestBody();
+                row.Status = "cancelled";
+                row.ErrorCode = "cancelled";
+                row.ErrorMessage = "处理状态已变化，本次未启动供应商请求";
+            }
             catch (OperationCanceledException)
             {
-                row.Status = ct.IsCancellationRequested ? "cancelled" : "timed_out";
-                row.ErrorCode = row.Status; row.ErrorMessage = ct.IsCancellationRequested ? "调用已取消，上游是否计费以其记录为准" : "模型调用超时，结果未确认；请核对记录后再发起新调用";
-                if (!materialsReady) row.ErrorMessage = "图片材料保存已取消或超时，本次未发送模型";
+                var providerMayHaveReceivedRequest = wire.ProviderAttempted;
+                if (!providerMayHaveReceivedRequest) wire.DiscardRequestBody();
+                row.Status = ct.IsCancellationRequested && !providerMayHaveReceivedRequest
+                    ? "cancelled" : ct.IsCancellationRequested ? "incomplete" : "timed_out";
+                row.ErrorCode = row.Status == "incomplete" ? "provider_outcome_unknown" : row.Status;
+                if (providerMayHaveReceivedRequest)
+                    row.ErrorMessage = "请求已进入供应商调用，取消后结果无法确认；请核对调用记录后再决定是否重试";
+                else if (ct.IsCancellationRequested)
+                    row.ErrorMessage = "调用在供应商请求前被取消，模型请求尚未发送";
+                else
+                    row.ErrorMessage = "模型请求在发送前超时，本次未发送供应商请求";
+                if (!materialsReady && vision) row.ErrorMessage = "图片材料保存已取消或超时，本次未发送模型";
             }
             catch (ClientResultException error)
             {
@@ -352,28 +366,18 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 }
                 row.MetadataJson = JsonSerializer.Serialize(new { recordFormat, transportRetries = 0,
                     requestBodyCaptured = wire.RequestBody is not null, responseBodyComplete = wire.ResponseBody is not null,
-                    responseTooLarge = wire.ResponseTooLarge, providerAttempted = wire.ProviderAttempted,
+                    responseTooLarge = wire.ResponseTooLarge,
+                    providerAttempted = wire.ProviderAttempted,
                     imageEncoding = vision ? "sha256-reference" : null, destinationConsent = consent,
                     imageInputsStored = vision ? imageRows.All(x => x.ObjectKey is not null) : (bool?)null,
                     audioEncoding = audioMode ? "sha256-reference" : null,
-                    audioInputsReferenced = audio?.Count,
-                    audioInputsSha256 = audio?.Select(x => x.SourceSha256).ToArray(),
+                    audioInputsReferenced = audio?.Count ?? 0,
+                    audioInputsSha256 = audio?.Select(x => x.SourceSha256).ToArray() ?? [],
                     audioContextOwnerId = audio?.FirstOrDefault()?.OwnerId,
                     audioContextNoteId = audio?.FirstOrDefault()?.NoteId,
                     audioContextSourceVersionId = audio?.FirstOrDefault()?.SourceVersionId }, Json);
             }
-            try
-            {
-                return await FinishAsync(row);
-            }
-            finally
-            {
-                if (usageLease is not null)
-                {
-                    try { await usageLimits!.EndAsync(usageLease, CancellationToken.None); }
-                    catch { /* The durable TTL still expires; never mask the actual call outcome. */ }
-                }
-            }
+            return await FinishAsync(row);
         }
         finally
         {
@@ -392,10 +396,18 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         { throw new DomainException(50301, "请求已受理但结果记录未能确认保存；请先核对记录，不要自动重复调用"); }
         if (usageLimits is not null && row.ProviderConnectionId is { } connectionId)
         {
-            try { await usageLimits.EvaluateAsync(connectionId, CancellationToken.None); }
+            try { await usageLimits.EvaluateAsync(connectionId, CancellationToken.None, row.InitiatedAt); }
             catch { /* Reminder evaluation is post-call and must never mask a persisted call result. */ }
         }
         return Result(row, false);
+    }
+
+    private static void MarkProviderNotAttempted(AiRequestLogEntity row)
+    {
+        var metadata = JsonNode.Parse(row.MetadataJson ?? "{}")?.AsObject() ?? new JsonObject();
+        metadata["requestBodyCaptured"] = false;
+        metadata["providerAttempted"] = false;
+        row.MetadataJson = metadata.ToJsonString(Json);
     }
 
     private Task<AiRequestLogEntity?> FindAsync(Guid user, Guid request, CancellationToken ct) =>

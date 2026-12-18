@@ -28,8 +28,7 @@ public class FileWriteServiceTests
     }
 
     /// <summary>
-    /// 每次读取都前进 1 秒的时钟：级联恢复依赖「同一次删除的子孙 DeletedAt 完全相同」，
-    /// 用恒定时钟无法区分两次独立删除，会掩盖/伪造时序相关的行为（仓库 B1 纪律）。
+    /// 用于覆盖调用方显式控制时间的删除与恢复场景。
     /// </summary>
     private sealed class AdvancingClock(DateTimeOffset start) : TimeProvider
     {
@@ -638,6 +637,9 @@ public class FileWriteServiceTests
         await service.DeleteToTrashAsync(folder.Id);
         Assert.True(sub.IsDeleted);
         Assert.True(file.IsDeleted);
+        Assert.NotNull(folder.DeleteGroupId);
+        Assert.Equal(folder.DeleteGroupId, sub.DeleteGroupId);
+        Assert.Equal(folder.DeleteGroupId, file.DeleteGroupId);
 
         await service.RestoreAsync(folder.Id);
 
@@ -646,10 +648,13 @@ public class FileWriteServiceTests
         Assert.False(file.IsDeleted, "级联删除的子文件应随父目录一起恢复");
         Assert.Null(sub.DeletedAt);
         Assert.Null(file.DeletedAt);
+        Assert.Null(folder.DeleteGroupId);
+        Assert.Null(sub.DeleteGroupId);
+        Assert.Null(file.DeleteGroupId);
     }
 
     /// <summary>
-    /// 早先被单独删除的子项（DeletedAt 与父目录级联时间不同）不应被父目录恢复顺带复活。
+    /// 即使独立删除与父目录级联发生在同一时间戳，独立子项也不能被父目录恢复顺带复活。
     /// </summary>
     [Fact]
     public async Task RestoreFolder_DoesNotResurrectIndependentlyDeletedDescendant()
@@ -657,16 +662,17 @@ public class FileWriteServiceTests
         await using var db = CreateDb();
         var (provider, _, folder) = SeedTree(db);
         var (sub, file) = SeedDescendants(db, provider, folder);
-        // 用前进时钟：两次删除才能拿到不同的 DeletedAt，本用例才有区分能力
-        var service = CreateService(db, new FakeOneDriveGraphClient(), clock: new AdvancingClock(Now));
+        var service = CreateService(db, new FakeOneDriveGraphClient(), clock: new FixedClock(Now));
 
-        // 先把子文件单独删掉（时间戳与随后的目录级联删除不同）
+        // 先把子文件单独删掉，再删除父目录。两次删除共享 DeletedAt，但删除组不同。
         await service.DeleteToTrashAsync(file.Id);
         var independentDeletedAt = file.DeletedAt;
+        var independentDeleteGroupId = file.DeleteGroupId;
 
         // 再删父目录（级联软删剩余的 sub）
         await service.DeleteToTrashAsync(folder.Id);
-        Assert.NotEqual(independentDeletedAt, sub.DeletedAt);
+        Assert.Equal(independentDeletedAt, sub.DeletedAt);
+        Assert.NotEqual(independentDeleteGroupId, sub.DeleteGroupId);
 
         await service.RestoreAsync(folder.Id);
 
@@ -701,31 +707,36 @@ public class FileWriteServiceTests
     }
 
     /// <summary>
-    /// 历史数据（父目录 IsDeleted=true 但 DeletedAt=null）恢复目录时，
-    /// 不能静默跳过整棵子树——否则用户看到父目录可见、子项永久消失（复审 N3-2）。
+    /// 历史数据缺少删除组标识时，即使时间戳相同，也不能仅凭路径推断级联范围。
     /// </summary>
     [Fact]
-    public async Task RestoreFolder_WithLegacyNullDeletedAt_StillRestoresDescendants()
+    public async Task RestoreFolder_WithLegacyNullDeleteGroupId_FailsWithoutChangingFolderOrDescendants()
     {
         await using var db = CreateDb();
         var (provider, _, folder) = SeedTree(db);
         var (sub, file) = SeedDescendants(db, provider, folder);
-        var service = CreateService(db, new FakeOneDriveGraphClient());
+        var graph = new FakeOneDriveGraphClient();
+        var service = CreateService(db, graph);
 
-        // 模拟历史行：父子都是删除态，但 DeletedAt 为 null（早于该字段落库）
+        // 模拟历史行：父子都有删除时间，但删除组标识缺失（早于该标识落库）。
         folder.IsDeleted = true;
-        folder.DeletedAt = null;
+        folder.DeletedAt = Now;
+        folder.DeleteGroupId = null;
         sub.IsDeleted = true;
-        sub.DeletedAt = null;
+        sub.DeletedAt = Now;
+        sub.DeleteGroupId = null;
         file.IsDeleted = true;
-        file.DeletedAt = null;
+        file.DeletedAt = Now;
+        file.DeleteGroupId = null;
         await db.SaveChangesAsync();
 
-        await service.RestoreAsync(folder.Id);
+        var error = await Assert.ThrowsAsync<DomainException>(() => service.RestoreAsync(folder.Id));
 
-        Assert.False(folder.IsDeleted);
-        Assert.False(sub.IsDeleted, "历史数据也应整树恢复，不能静默跳过");
-        Assert.False(file.IsDeleted);
+        Assert.Equal(5341, error.ErrorCode);
+        Assert.Empty(graph.DownloadUrlCalls);
+        Assert.All(new[] { folder, sub, file }, item => Assert.True(item.IsDeleted));
+        Assert.All(new[] { folder, sub, file }, item => Assert.Equal(Now, item.DeletedAt));
+        Assert.All(new[] { folder, sub, file }, item => Assert.Null(item.DeleteGroupId));
     }
 }
 

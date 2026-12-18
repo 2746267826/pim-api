@@ -202,6 +202,12 @@ public record SetCalendarMutePolicyRequest(
 /// <summary>日历本静音策略的批量设定结果。</summary>
 public record CalendarMutePolicyResponse(Guid CalendarId, bool DefaultMuted, int AffectedEventCount);
 
+public static class TaskListSort
+{
+    public const string Due = "due";
+    public const string Priority = "priority";
+}
+
 public record CreateTaskRequest(
     Guid? CalendarId,
     [property:Required][property:MaxLength(255)] string Title,
@@ -713,6 +719,7 @@ public record CreateReminderRequest(
 /// 提醒响应。【已废弃 / Deprecated，工单 04】<c>doNotDisturbStart</c> / <c>doNotDisturbEnd</c> 同上，
 /// 无消费方；日程静音见 Events 的 <c>isMuted</c>。
 /// </summary>
+/// <param name="IsMissed">恢复时原定时间已到或已过，显示「已错过」且不补投。主动改到未来时间后清除此标记。</param>
 public record ReminderResponse(
     Guid Id,
     string RelatedObjectType,
@@ -725,7 +732,8 @@ public record ReminderResponse(
     string? DoNotDisturbStart,
     string? DoNotDisturbEnd,
     DateTimeOffset ScheduledAt,
-    string Status
+    string Status,
+    bool IsMissed
 );
 
 public record ReminderActionResponse(

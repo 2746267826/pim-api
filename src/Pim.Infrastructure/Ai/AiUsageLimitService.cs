@@ -235,7 +235,8 @@ public sealed class AiUsageLimitService(
     public Task EndAsync(AiUsageLimitLease? lease, CancellationToken ct = default)
         => Task.CompletedTask;
 
-    public async Task EvaluateAsync(Guid connectionId, CancellationToken ct = default)
+    public async Task EvaluateAsync(Guid connectionId, CancellationToken ct = default,
+        DateTimeOffset? initiatedAt = null)
     {
         var now = Now;
         await WithIsolatedContextAsync(lockDb => AdvisoryLock.RunAsync(lockDb, LockKey(connectionId), async () =>
@@ -243,8 +244,8 @@ public sealed class AiUsageLimitService(
             var rule = await lockDb.AiUsageLimitRules.AsNoTracking()
                 .SingleOrDefaultAsync(x => x.ConnectionId == connectionId, ct);
             if (rule is null || !rule.Enabled) return true;
-            var scope = ResolvePeriod(rule.Period, null, now, rule.TimeZoneId);
-            var usage = await ComputeUsageAsync(lockDb, connectionId, "", rule, scope, null, ct);
+            var scope = ResolvePeriod(rule.Period, null, initiatedAt ?? now, rule.TimeZoneId);
+            var usage = await ComputeUsageAsync(lockDb, connectionId, "", rule, scope, ct);
             var tokenLevel = Level(usage.TotalTokens, rule.TokenLimit, rule.WarningPercent);
             var costLevel = Level(usage.EstimatedCost, rule.CostLimit, rule.WarningPercent);
             var highest = Highest(tokenLevel, costLevel);
@@ -312,15 +313,13 @@ public sealed class AiUsageLimitService(
 
     private async Task<AiUsageLimitUsageDto> ComputeUsageAsync(Guid connectionId, string connectionName,
         AiUsageLimitRuleEntity rule, PeriodScope scope, CancellationToken ct)
-        => await ComputeUsageAsync(db, connectionId, connectionName, rule, scope, null, ct);
+        => await ComputeUsageAsync(db, connectionId, connectionName, rule, scope, ct);
 
     private static async Task<AiUsageLimitUsageDto> ComputeUsageAsync(PimDbContext usageDb, Guid connectionId,
-        string connectionName, AiUsageLimitRuleEntity rule, PeriodScope scope, string? excludedRequestKey,
-        CancellationToken ct)
+        string connectionName, AiUsageLimitRuleEntity rule, PeriodScope scope, CancellationToken ct)
     {
         var rows = await usageDb.AiRequestLogs.AsNoTracking()
             .Where(x => x.ProviderConnectionId == connectionId && x.Status != "blocked" &&
-                        (excludedRequestKey == null || x.CorrelationId != excludedRequestKey) &&
                         (x.InitiatedAt ?? x.StartedAt) >= scope.StartsAt &&
                         (x.InitiatedAt ?? x.StartedAt) < scope.EndsAt)
             .Select(x => new UsageRow(x.Status, x.TotalTokens, x.EstimatedCost, x.Currency, x.MetadataJson))
@@ -386,6 +385,20 @@ public sealed class AiUsageLimitService(
         IReadOnlyList<string> metrics, AiUsageLimitSnapshotDto snapshot, DateTimeOffset now,
         CancellationToken ct)
     {
+        var original = ParseSnapshot(existing.SnapshotJson);
+        var sameBasis = original.Currency == snapshot.Currency && original.CostBasis == snapshot.CostBasis;
+        if (!sameBasis)
+        {
+            // The event belongs to its original pricing choice, even when the rule changes.
+            metrics = metrics.Where(metric => metric == "tokens").ToArray();
+            snapshot = snapshot with
+            {
+                Currency = original.Currency, CostBasis = original.CostBasis,
+                CostLimit = original.CostLimit, EstimatedCost = original.EstimatedCost,
+                CostUnknownRequestCount = original.CostUnknownRequestCount
+            };
+        }
+        if (original.StartsAt != snapshot.StartsAt || original.EndsAt != snapshot.EndsAt) return;
         var merged = ParseMetrics(existing.MetricsJson).ToList();
         foreach (var metric in metrics)
             if (!merged.Contains(metric, StringComparer.Ordinal)) merged.Add(metric);
@@ -643,14 +656,8 @@ public sealed class AiUsageLimitService(
         string? costLevel, string? currency)
     {
         var metrics = new List<string>();
-        var tokenTriggered = level == AiUsageLimitLevels.Reached
-            ? tokenLevel is AiUsageLimitLevels.Warning or AiUsageLimitLevels.Reached
-            : tokenLevel == AiUsageLimitLevels.Warning;
-        var costTriggered = level == AiUsageLimitLevels.Reached
-            ? costLevel is AiUsageLimitLevels.Warning or AiUsageLimitLevels.Reached
-            : costLevel == AiUsageLimitLevels.Warning;
-        if (tokenTriggered) metrics.Add("tokens");
-        if (costTriggered && currency is not null) metrics.Add("cost-" + currency);
+        if (tokenLevel == level) metrics.Add("tokens");
+        if (costLevel == level && currency is not null) metrics.Add("cost-" + currency);
         metrics.Sort(StringComparer.Ordinal);
         return metrics;
     }

@@ -9,11 +9,11 @@ import { Button, Card, Chip, Dialog, DialogBody, DialogContent, DialogFooter, Di
 import { aiApi, type AsrPreset, type CallRequest, type CallResult, type ConnectionTestSummary, type Model, type ModelSettings, type SaveSettings } from './api'
 import { createAiRequestId } from './request-id'
 import { capabilities, capabilityNames, ModelEditor } from './model-editor'
-import { CallImages, VisionCall } from './vision-call'
-import { AsrCall, CallAudio } from './asr-call'
+import { VisionCall } from './vision-call'
+import { AsrCall } from './asr-call'
 import { NoteAsrTasks } from './note-asr-tasks'
 import { isMimoPro } from './asr-model-guidance'
-import { AsrResultInsights } from './asr-result-insights'
+import { CallRecordContent } from './call-record-content'
 import { NoteAsrRoutingView } from './note-asr-routing-view'
 import { AiUsageLimits } from './ai-usage-limits'
 import { ConnectionTestDialog, connectionTestStatusNames } from './connection-test'
@@ -33,6 +33,49 @@ function State({ value }: { value: string }) {
   return <StatusBadge dot={false} tone={value === 'Succeeded' ? 'ok' : ['Running', 'Queued', 'Cancelling'].includes(value) ? 'info' : ['Blocked', 'Cancelled', 'Incomplete', 'TimedOut'].includes(value) ? 'warn' : 'crit'}>{states[value as keyof typeof states] ?? value}</StatusBadge>
 }
 const errorText = (error: unknown) => error instanceof Error ? error.message : '请求失败，请稍后重试'
+const publicDiagnosticReasons = new Set([
+  'AI 服务拒绝了本次调用。',
+  'AI 服务未找到本次调用所需的资源。',
+  'AI 服务响应超时，请稍后重试。',
+  'AI 服务当前限流，请稍后重试。',
+  'AI 服务暂时不可用，请稍后重试。',
+  'AI 服务未能处理本次调用。',
+  'AI 调用未成功，请稍后重试。',
+  'AI 调用超时，结果可能未确认。',
+  'AI 服务未能返回完整结果。',
+  'AI 模型配置当前不可用。',
+  'AI 服务繁忙，请稍后重试。',
+  'AI 服务暂时熔断，请稍后重试。',
+  '已达到 AI 用量限制。',
+  '调用已取消。',
+  'AI 调用结果未确认。',
+  'AI 调用被阻止。',
+  'AI 返回内容未通过校验。',
+])
+const publicDiagnosticReason = (value: string | null | undefined) =>
+  value && publicDiagnosticReasons.has(value) ? value : null
+// Cross-account error codes: only the server-confirmed public set may show.
+// Keep this in step with AiUsageService.PublicDiagnosticErrorCode: the
+// named public codes plus the upstream_http_<3-digit status> family. Any
+// other code (older server, unknown upstream or historical internal code)
+// is dropped entirely so it is never rendered for another account.
+const publicDiagnosticCodes = new Set([
+  'provider_timeout', 'provider_timeout_unknown', 'provider_timeout_outcome_unknown',
+  'worker_timeout', 'worker_timeout_before_send', 'url_preflight_timeout', 'timeout',
+  'provider_error', 'provider_incomplete', 'incomplete_output', 'output_limit_reached',
+  'response_too_large', 'asr_request_mismatch', 'audio_manifest_mismatch', 'image_manifest_mismatch',
+  'configuration_unavailable', 'busy', 'circuit_open',
+  'usage_limit_blocked', 'usage_limit_reached', 'usage_limit_unknown', 'usage_limit_busy',
+  'user_cancelled', 'user_cancelled_before_send', 'user_cancel_requested',
+  'user_cancel_outcome_unknown', 'user_cancel_late', 'caller_disconnect',
+  'outcome_unknown', 'preparation_interrupted', 'worker_lost_outcome_unknown',
+])
+const publicDiagnosticCode = (value: string | null | undefined) => {
+  if (!value) return null
+  const code = value.trim().toLowerCase()
+  if (/^upstream_http_\d{3}$/.test(code)) return code
+  return publicDiagnosticCodes.has(code) ? code : null
+}
 
 function ConnectionTestBadge({ model, tests }: { model: Model; tests: ConnectionTestSummary[] }) {
   const latest = tests.filter((test) => test.modelId === model.id)
@@ -303,26 +346,53 @@ function Statistics({ prefix }: { prefix: string[] }) {
 }
 
 function Detail({ id, prefix, close }: { id: string; prefix: string[]; close: () => void }) {
-  const data = useQuery({ queryKey: [...prefix, 'detail', id], queryFn: ({ signal }) => aiApi.detail(id, signal), refetchInterval: (q) => q.state.data?.status === 'Running' ? 3000 : false })
+  const viewer = prefix[1]!
+  const data = useQuery({
+    queryKey: [...prefix, 'detail', id],
+    queryFn: async ({ signal }) => {
+      const row = await aiApi.detail(id, signal)
+      if (row.id !== id) throw new Error('返回的调用标识与所选记录不符。')
+      const owned = row.userId === viewer
+      // Cross-account data is already server-projected. Keep the local allowlist and
+      // reject unknown free text so an older or misconfigured server cannot leak it.
+      return { id: row.id, model: owned ? row.modelProfileName ?? row.model : row.model,
+        status: row.status, startedAt: row.startedAt, durationMs: row.durationMs, usage: row.usage,
+        purpose: row.purpose, userId: row.userId, initiatedAt: row.initiatedAt, finishedAt: row.finishedAt,
+        errorCode: owned ? row.errorCode : publicDiagnosticCode(row.errorCode),
+        errorMessage: owned ? row.errorMessage : publicDiagnosticReason(row.errorMessage),
+        content: owned ? row : null, owned }
+    },
+    refetchInterval: q => q.state.data?.status === 'Running' ? 3000 : false,
+  })
   const row = data.data
-  return <Dialog open onOpenChange={(open) => { if (!open) close() }}><DialogContent className="max-w-[760px]"><DialogHeader title="调用详情" description={row ? `${row.modelProfileName ?? row.model} · ${formatTime(row.startedAt)}` : '正在读取记录'} />
-    <DialogBody className="space-y-4">{data.isLoading ? <Skeleton className="h-40" /> : data.isError || !row ? <EmptyState title="详情读取失败" description={errorText(data.error)} action={<Button onClick={() => void data.refetch()}>重试</Button>} /> : <>
-      <div className="flex flex-wrap items-center gap-3"><State value={row.status} /><Chip>{row.purpose === 'ai.asr-call' || row.purpose === 'ai.asr-job' ? 'ASR 调用记录' : row.purpose === 'ai.vision-call' ? 'SDK 视觉调用' : row.purpose === 'ai.text-call' ? 'SDK 调用记录' : '旧链路记录'}</Chip><span className="text-xs text-text-3">结束原因：{row.finishReason ?? '未提供'} · Token：{row.usage?.totalTokens ?? '未上报'}</span></div>
-      <p className="text-xs text-text-3">输入 Token {row.usage?.promptTokens ?? '未上报'} · 输出 Token {row.usage?.completionTokens ?? '未上报'} · 耗时 {row.durationMs == null ? '未记录' : `${row.durationMs}ms`} · 费用 {row.usage?.estimatedCost == null ? '未知' : `${row.usage.estimatedCost} ${row.usage.currency ?? '（币种未提供）'}（估算）`}</p>
-      {row.errorMessage && <p role="alert" className="rounded-ctl bg-surface p-3 text-sm text-text-2">{row.errorMessage}</p>}
-      {row.contentRedacted && <p className="text-xs text-text-3">本条内容中出现的认证凭据已遮盖，并作此标记。</p>}
-      <div><Label htmlFor="ai-record-messages">实际请求消息／上下文</Label><Textarea id="ai-record-messages" className="font-mono text-xs" readOnly rows={8} value={pretty(row.requestMessagesJson)} /></div>
-      <div><Label htmlFor="ai-record-reply">实际回复</Label><Textarea id="ai-record-reply" readOnly rows={8} value={row.responseText ?? '未收到普通文本回复；可查看下方SDK/错误快照。'} /></div>
-      {row.purpose === 'ai.vision-call' && <><p className="text-xs text-text-3">SDK消息中的图片按指纹引用到下方材料，正文和回复按原内容保留；未执行或准备失败的记录不代表图片已发送。</p><CallImages logId={id} owner={row.userId} viewer={prefix[1]!} running={row.status === 'Running'} /></>}
-      {(row.purpose === 'ai.asr-call' || row.purpose === 'ai.asr-job') && <><AsrInfo metadata={row.metadataJson} /><AsrResultInsights rawJson={row.responseRawJson} metadataJson={row.metadataJson} /><CallAudio key={`${id}/${row.status === 'Running'}`} logId={id} owner={row.userId} viewer={prefix[1]!} running={row.status === 'Running'} /></>}
-      <details className="text-xs text-text-3"><summary className="cursor-pointer">配置与 SDK／错误结果快照</summary><div className="mt-3 space-y-2"><p className="break-all">{row.modelEndpoint ?? '旧链路未记录地址'} · 模型 {row.model}</p><pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words">{pretty(row.requestPayloadJson)}</pre><pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words">{pretty(row.responseRawJson)}</pre><p>请求标识：{row.clientRequestId ?? '旧记录未提供'}</p></div></details>
-    </>}</DialogBody><DialogFooter><Button variant="secondary" onClick={close}>关闭</Button></DialogFooter>
-  </DialogContent></Dialog>
-}
-function pretty(value: string) { try { return JSON.stringify(JSON.parse(value), null, 2) } catch { return value } }
-function AsrInfo({ metadata }: { metadata: string }) {
-  let value: Record<string, unknown>
-  try { const parsed: unknown = JSON.parse(metadata); if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null; value = parsed as Record<string, unknown> } catch { return null }
-  return <div className="space-y-1 text-xs text-text-3"><p>ASR预设 {String(value.asrPresetId ?? '未提供')} · v{String(value.asrPresetVersion ?? '—')} · 语言 {String(value.language ?? '—')} · 服务商报告音频 {typeof value.reportedAudioSeconds === 'number' ? `${value.reportedAudioSeconds}秒` : '时长未知'}；音频按指纹引用保存。</p>
-    <p>中断来源 {String(value.abortSource ?? '未提供')} · 结果已知 {value.outcomeKnown === true ? '是' : '否'} · 网关状态 {String(value.gatewayStatus ?? '未提供')} · 服务商状态 {String(value.upstreamStatus ?? '未提供')} · 输出上限 {String(value.maxOutputTokens ?? '未提供')} token</p></div>
+  return <Dialog open onOpenChange={open => { if (!open) close() }}>
+    <DialogContent className="max-w-[760px]">
+      <DialogHeader title="调用详情" description={row ? `${row.model} · ${formatTime(row.startedAt)}` : '读取调用记录'} />
+      <DialogBody className="space-y-4">
+        {data.isLoading ? <Skeleton className="h-40" /> : data.isError || !row ? <EmptyState title="详情读取失败"
+          description={errorText(data.error)} action={<Button onClick={() => void data.refetch()}>重试</Button>} /> : <>
+          <div className="flex flex-wrap items-center gap-3"><State value={row.status} />
+            <span className="break-all text-xs text-text-3">调用标识：{row.id}</span></div>
+          <p className="text-xs text-text-3">输入 Token {row.usage?.promptTokens ?? '未上报'} · 输出 Token {row.usage?.completionTokens ?? '未上报'} · 总 Token {row.usage?.totalTokens ?? '未上报'} · 耗时 {row.durationMs == null ? '未记录' : `${row.durationMs}ms`} · 费用 {row.usage?.estimatedCost == null ? '未知' : `${row.usage.estimatedCost} ${row.usage.currency ?? '（币种未提供）'}（估算）`}</p>
+          <p className="break-all text-xs text-text-3">用途 {row.purpose} · 模型 {row.model} · 归属 {row.userId ?? '—'}</p>
+          <p className="break-all text-xs text-text-3">发起 {row.initiatedAt ? formatTime(row.initiatedAt) : '—'} · 完成 {row.finishedAt ? formatTime(row.finishedAt) : '—'} · 耗时 {row.durationMs == null ? '—' : `${row.durationMs}ms`}</p>
+          {row.errorCode && <p className="break-all text-xs text-text-3">错误代码：{row.errorCode}</p>}
+          {row.content ? <CallRecordContent row={row.content} viewer={viewer} /> : <section aria-label="仅显示排障信息" className="space-y-3 rounded-ctl border border-border p-4">
+            <p className="text-sm font-medium text-text-1">仅显示排障信息</p>
+            <p className="text-xs leading-5 text-text-3">当前账号不是该调用的归属账号，仅展示公开排障字段；本人内容与材料不会读取。</p>
+            {row.errorMessage && <p role="alert" className="rounded-ctl bg-surface p-3 text-sm text-text-2">{row.errorMessage}</p>}
+            <dl className="grid gap-2 text-xs text-text-3 sm:grid-cols-2">
+              <div><dt>提示词与材料</dt><dd>—</dd></div>
+              <div><dt>模型回复</dt><dd>—</dd></div>
+              <div><dt>请求与回复快照</dt><dd>—</dd></div>
+              <div><dt>解析结果、Schema 与元数据</dt><dd>—</dd></div>
+              <div><dt>来源对象</dt><dd>—</dd></div>
+              <div><dt>材料请求</dt><dd>未发起</dd></div>
+            </dl>
+          </section>}
+        </>}
+      </DialogBody>
+      <DialogFooter><Button variant="secondary" onClick={close}>关闭</Button></DialogFooter>
+    </DialogContent>
+  </Dialog>
 }

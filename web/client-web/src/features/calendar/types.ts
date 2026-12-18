@@ -1,5 +1,5 @@
 import type { PagedResult } from '@/api/types'
-import type { components, paths } from '@/api/generated'
+import type { components, paths } from '@/api/generated/calendar'
 import type { HabitCadence } from '@/lib/enums'
 
 /* ── 日历本 / 任务本 ─────────────────────────────────────── */
@@ -28,6 +28,14 @@ export interface TaskBook {
   kind: string
   status: string
   taskCount: number
+}
+
+/** 旧任务簿使用 calendarId，旧日历的 eventCount 不是任务数。 */
+export interface TaskBookChoice {
+  id: string
+  name: string
+  taskCount?: number
+  legacy?: boolean
 }
 
 /* ── 日程事件（EventResponse，字段按 05/calendar.md §日程事件） ── */
@@ -316,6 +324,8 @@ export interface ReminderResponse {
   doNotDisturbEnd: string | null
   scheduledAt: string
   status: 'Open' | 'Snoozed' | 'Dismissed'
+  /** 恢复后原定时间已过：列表显式「已错过」，不补投，直到用户把时间改到未来。 */
+  isMissed: boolean
 }
 
 export interface ReminderDelivery {
@@ -488,20 +498,9 @@ export interface EventsRangeParams {
   end: string
 }
 
-export interface TasksPagedParams {
-  inbox?: boolean
-  search?: string
-  calendarId?: string
-  /** 生成契约：重复 status 查询参数，服务端按 OR 组合。 */
-  status?: NonNullable<paths['/api/v1/calendar/tasks']['get']['parameters']['query']>['status']
-  priority?: number
-  plannedFrom?: string
-  plannedTo?: string
-  dueFrom?: string
-  dueTo?: string
-  page?: number
-  pageSize?: number
-}
+/** 直接使用生成契约，包括重复 status 参数和 sortBy 枚举。 */
+export type TasksPagedParams = NonNullable<paths['/api/v1/calendar/tasks']['get']['parameters']['query']>
+export type TaskListSort = NonNullable<TasksPagedParams['sortBy']>
 
 export type { PagedResult }
 

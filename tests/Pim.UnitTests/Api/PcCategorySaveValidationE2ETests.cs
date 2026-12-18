@@ -35,7 +35,7 @@ namespace Pim.UnitTests.Api;
 ///
 /// <para><b>认证边界（如实说明）</b>：带 token 的用例从宿主 DI 取
 /// <see cref="JwtService"/> <b>直接签发</b> access token（<c>GenerateAccessToken</c>），
-/// 绕开了 <c>/auth/register</c> 与登录流程，因此它<b>不能</b>证明「注册/登录/发号」链路正确；
+/// 绕开了登录流程直接签发 token，因此它<b>不能</b>证明「登录/发号」链路正确；
 /// 它只证明「请求带着本宿主认可的签名能进入受保护 handler」。
 /// 鉴权拒绝侧由独立的无 Authorization 用例证明。</para>
 /// </summary>
@@ -104,9 +104,7 @@ public sealed class PcCategorySaveValidationE2ETests
             builder.UseSetting("DisableHangfire", "true");
             builder.UseSetting("Database:Migrations:FailFast", "false");
             builder.UseSetting("GitHub:Repo", "invalid/invalid-test-repo-xyz");
-            // WO-AUTH-REGISTER-20261014：公开注册默认关闭；本文件靠注册造号，
-            // 按决策记录 §2 在测试工厂里显式开启开关（不是删用例/跳用例换绿灯）。
-            builder.UseSetting("Auth:AllowPublicRegistration", "true");
+            // Q01 / e377：公开注册已移除；本文件用隔离夹具落用户后走真实登录。
             builder.UseSetting("ConnectionStrings:DefaultConnection", temp.ConnectionString);
             // appsettings.json 默认指向 /data/keys/data-protection，本机不可写
             builder.UseSetting(

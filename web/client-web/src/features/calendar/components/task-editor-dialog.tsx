@@ -4,10 +4,10 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import { Check, Plus, Trash2 } from 'lucide-react'
 import { ApiError } from '@/api/client'
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/calendar'
 import { useChecklistMutations, useDeleteTask, useSaveTask } from '../queries'
 import { TASK_STATUS, TASK_STATUS_OPTIONS, TASK_STATUS_VALUES, isKnownTaskStatus, normalizeTaskStatus } from '../types'
-import type { TaskBook, TaskResponse } from '../types'
+import type { TaskBookChoice, TaskResponse } from '../types'
 import { fromLocalInputValue, toLocalInputValue } from '@/lib/datetime'
 import { InlineAlert, Button, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, Input, Label, Select, Textarea } from '@/components/ui'
 
@@ -15,7 +15,7 @@ import { InlineAlert, Button, Dialog, DialogBody, DialogContent, DialogFooter, D
 const schema = z
   .object({
     title: z.string().min(1, '请输入标题').max(255, '最多 255 字符'),
-    taskBookId: z.string(),
+    taskBookId: z.string().optional(),
     priority: z.string(),
     estimatedDuration: z.string(),
     minimumSegment: z.string(),
@@ -44,15 +44,19 @@ const DURATION_HINT = 'hh:mm:ss，如 01:30:00'
 export interface TaskEditorProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  taskBooks: TaskBook[]
+  taskBooks: TaskBookChoice[]
+  initialTaskBookId?: string
   task?: TaskResponse | null
   /** 新建时的预填计划开始（拖放场景） */
   initialPlannedStart?: Date | null
 }
 
 /** 任务编辑弹窗：属性 + 清单（时间段在独立面板 TaskSegmentsDialog） */
-export function TaskEditorDialog({ open, onOpenChange, taskBooks, task, initialPlannedStart }: TaskEditorProps) {
+export function TaskEditorDialog({ open, onOpenChange, taskBooks, task, initialTaskBookId, initialPlannedStart }: TaskEditorProps) {
   const isEdit = task != null
+  const legacyBook = taskBooks.find((book) => book.legacy && book.id === task?.calendarId)
+  // 本列表可在打开弹窗后到达。未操作时随归属解析，主动选空则保留空值。
+  const originalBookId = task ? task.taskBookId ?? legacyBook?.id ?? '' : initialTaskBookId ?? ''
   const save = useSaveTask()
   const remove = useDeleteTask()
   const checklist = useChecklistMutations()
@@ -65,7 +69,7 @@ export function TaskEditorDialog({ open, onOpenChange, taskBooks, task, initialP
   const form = useForm<z.infer<typeof schema>>({
     resolver: zodResolver(schema),
     defaultValues: {
-      title: '', taskBookId: '', priority: '5', estimatedDuration: '', minimumSegment: '',
+      title: '', priority: '5', estimatedDuration: '', minimumSegment: '',
       due: '', dtStart: '', plannedEnd: '', status: TASK_STATUS.needsAction, percentComplete: '0', description: '',
     },
   })
@@ -77,7 +81,6 @@ export function TaskEditorDialog({ open, onOpenChange, taskBooks, task, initialP
     if (task) {
       form.reset({
         title: task.title,
-        taskBookId: task.taskBookId ?? '',
         priority: String(task.priority),
         estimatedDuration: task.estimatedDuration ?? '',
         minimumSegment: task.minimumSegment ?? '',
@@ -93,15 +96,29 @@ export function TaskEditorDialog({ open, onOpenChange, taskBooks, task, initialP
       })
     } else {
       form.reset({
-        title: '', taskBookId: '', priority: '5', estimatedDuration: '', minimumSegment: '',
+        title: '', priority: '5', estimatedDuration: '', minimumSegment: '',
         due: '', dtStart: initialPlannedStart ? toLocalInputValue(initialPlannedStart.toISOString()) : '',
         plannedEnd: '', status: TASK_STATUS.needsAction, percentComplete: '0', description: '',
       })
     }
   }, [open, task, initialPlannedStart, form])
 
+  const { dirtyFields } = form.formState
+
   async function submit(values: z.infer<typeof schema>) {
     setError(null)
+    const bookId = values.taskBookId ?? originalBookId
+    const membership: Pick<components['schemas']['UpdateTaskRequest'], 'taskBookId' | 'calendarId'> = {}
+    if (!task || bookId !== originalBookId) {
+      const book = taskBooks.find((option) => option.id === bookId)
+      if (bookId && !book) {
+        setError('任务本尚未加载或已不可用，请重新选择。')
+        return
+      }
+      membership.taskBookId = book?.legacy ? null : book?.id ?? null
+      if (book?.legacy) membership.calendarId = book.id
+      else if (legacyBook) membership.calendarId = null
+    }
     const due = fromLocalInputValue(values.due)
     const dtStart = fromLocalInputValue(values.dtStart)
     const plannedEnd = fromLocalInputValue(values.plannedEnd)
@@ -117,10 +134,15 @@ export function TaskEditorDialog({ open, onOpenChange, taskBooks, task, initialP
       plannedEnd,
       status: values.status,
       percentComplete: Number(values.percentComplete) || 0,
-      taskBookId: values.taskBookId || null,
     } satisfies components['schemas']['CreateTaskRequest'] & components['schemas']['UpdateTaskRequest']
     try {
-      await save.mutateAsync(task ? { id: task.id, body } : { body })
+      if (task) {
+        // 仅换本时只提交归属，避免把列表快照中的状态和时间回写到任务上。
+        const changed = Object.fromEntries(Object.entries(body).filter(([key]) => Object.hasOwn(dirtyFields, key)))
+        await save.mutateAsync({ id: task.id, body: { ...changed, ...membership } })
+      } else {
+        await save.mutateAsync({ body: { ...body, ...membership } })
+      }
       onOpenChange(false)
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '保存失败，请稍后重试')
@@ -149,10 +171,14 @@ export function TaskEditorDialog({ open, onOpenChange, taskBooks, task, initialP
               <Label htmlFor="task-book">任务本</Label>
               <Select
                 id="task-book"
-                value={values.taskBookId || undefined}
+                className="w-full min-w-0 [&>span:first-child]:truncate"
+                value={values.taskBookId ?? originalBookId}
                 onValueChange={(v) => form.setValue('taskBookId', v)}
-                options={taskBooks.map((b) => ({ value: b.id, label: b.name }))}
-                placeholder="无（收集箱）"
+                options={[
+                  { value: '', label: '不指定任务本' },
+                  ...taskBooks.map((b) => ({ value: b.id, label: b.name })),
+                ]}
+                placeholder="任务本待确认"
               />
             </div>
             <div>
@@ -160,7 +186,7 @@ export function TaskEditorDialog({ open, onOpenChange, taskBooks, task, initialP
               <Select
                 id="task-priority"
                 value={values.priority}
-                onValueChange={(v) => form.setValue('priority', v)}
+                onValueChange={(v) => form.setValue('priority', v, { shouldDirty: true })}
                 options={PRIORITY_OPTIONS}
               />
             </div>
@@ -169,12 +195,12 @@ export function TaskEditorDialog({ open, onOpenChange, taskBooks, task, initialP
               <Select
                 id="task-status"
                 value={values.status}
-                onValueChange={(v) => form.setValue('status', v as z.infer<typeof schema>['status'])}
+                onValueChange={(v) => form.setValue('status', v as z.infer<typeof schema>['status'], { shouldDirty: true })}
                 options={[...TASK_STATUS_OPTIONS]}
               />
               {legacyStatus && (
                 <p className="mt-1 text-[11px] text-warn">
-                  该任务是收紧状态值域之前写入的「{legacyStatus}」，不在当前可选状态内；保存后会变为「待办」。
+                  原状态「{legacyStatus}」已停用，请选择新的任务状态。
                 </p>
               )}
             </div>
@@ -218,7 +244,7 @@ export function TaskEditorDialog({ open, onOpenChange, taskBooks, task, initialP
               max={100}
               step={5}
               value={values.percentComplete}
-              onChange={(e) => form.setValue('percentComplete', e.target.value)}
+              onChange={(e) => form.setValue('percentComplete', e.target.value, { shouldDirty: true })}
               className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-surface-2 accent-primary outline-none"
             />
           </div>

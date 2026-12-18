@@ -11,7 +11,7 @@ PIM 的后端服务：数据接入、确定性处理、结论输出。**所有�
 | `src/Pim.Infrastructure` | 基础设施：数据库、鉴权、文件、外部集成 |
 | `src/modules/` | 业务模块 ×6：Calendar / Files / Mcp / Mobile / PcTracker / QuickNotes |
 | `tests/Pim.UnitTests` | 单元测试 |
-| `contract/` | **唯一契约出口**：`openapi.json`，同仓 Web 与外部 Android/Windows 据此生成类型 |
+| `contract/` | [OpenAPI 模块、共享组件和聚合发布](contract/README.md) |
 | `web/client-web/` | 原 pim-web 前端，内部应用结构保持不变 |
 | `sql/`、`deploy/`、`examples/` | 运维脚本、Grafana 看板、MCP 调用示例 |
 | `docs/mcp.md` | MCP 协议规范 |
@@ -84,7 +84,7 @@ Web 构建、契约类型检查、镜像内容检查、启动健康检查和实�
 删除了 `web_dist_ref`、`rebuild_image_only` 两个跨仓输入；重跑完整构建可使用 `force_all=true`。
 
 **同仓开发**：前端源码位置与内部结构不变，见 `web/README.md`。
-`contract/openapi.json` 是唯一契约；API 形状变更后，在同一 PR 导出契约并运行
+API 形状变更后，在同一 PR 从 Test Swagger 重新导出模块契约并运行
 `bash web/scripts/ci/update-contract.sh` 更新 Web 类型。Android/Windows 仍通过独立仓接收通知。
 
 **迁移与回滚**：原始 Web 提交 `8bef21245a28da85fb16846d6d8c3c5a18730449` 及其历史未改写，
@@ -108,6 +108,19 @@ Web 构建、契约类型检查、镜像内容检查、启动健康检查和实�
 `--mcp-stdio` 模式与 HTTP 模式共用同一套级别配置，只是控制台输出改到 stderr（stdout 只走 MCP 协议）。
 
 启动日志里会有一条 `日志级别生效：MinimumLevel=… （来源：…）；类别覆盖：…`，用来核对实际生效值。
+
+## 首次管理员 bootstrap token
+
+空库启动时的一次性首次管理员 token 只写入容器内私有文件
+`/data/pim/bootstrap/pim-api-bootstrap.jsonl`（目录 0700、文件 0600，位于持久卷 `pim_data`），
+不进入 `/data/pim/logs` 下的 Serilog 文件，也不由 `/api/v1/ops/logs` 读取。授权运维可在服务启动后读取：
+
+```bash
+docker exec pim-pim-1 cat /data/pim/bootstrap/pim-api-bootstrap.jsonl
+```
+
+token 24 小时有效、首次成功初始化即作废；库仍为空时重启会覆盖为新的 token，旧值立即失效。
+读取后不要把原值写入工单、PR、聊天记录或上传工件。
 
 ## 开发
 

@@ -74,7 +74,7 @@ public sealed class AiUsageReminderRealDbE2ETests
         var reminder = Assert.Single(reminders);
         Assert.Equal(AiUsageLimitLevels.Reached, reminder.Level);
         Assert.Contains("tokens", reminder.Metrics);
-        Assert.Contains("cost-CNY", reminder.Metrics);
+        Assert.DoesNotContain("cost-CNY", reminder.Metrics); // A warning is not a reached metric.
         Assert.False(reminder.Read);
         Assert.True(await Data<bool>(await admin.PostAsJsonAsync(
             $"/api/v1/ai/usage-reminders/{reminder.Id}/read", new { })));

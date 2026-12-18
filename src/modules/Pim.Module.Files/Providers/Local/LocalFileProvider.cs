@@ -22,7 +22,7 @@ public sealed class LocalFileProvider(LocalFileStore store, LocalFileGrants gran
     }
 
     private sealed class Session(FileProviderContext owner, LocalFileStore store, LocalFileGrants grants) :
-        IFileProviderSession, IFileContentReader, IFileItemWriter, IIncrementalChangeSource, IRestorableFileItemWriter
+        IFileProviderSession, IFileContentReader, IFileItemWriter, IIncrementalChangeSource, IRestorableFileItemWriter, ILocalTrashGroupReader
     {
         public FileProviderAccount Account => new(Key, "builtin", "内置存储（服务器）", null, LocalFileStore.RootId);
         public IFileContentReader Content => this;
@@ -73,6 +73,8 @@ public sealed class LocalFileProvider(LocalFileStore store, LocalFileGrants gran
         public Task<string> PatchItemAsync(string id, string? name, string? parent, CancellationToken ct = default) => store.MoveAsync(User, Provider, id, name, parent, ct);
         public Task DeleteItemAsync(string id, CancellationToken ct = default) => store.SetTrashedAsync(User, Provider, id, true, ct);
         public Task RestoreItemAsync(string id, CancellationToken ct) => store.SetTrashedAsync(User, Provider, id, false, ct);
+        public Task<LocalTrashGroupEvidence?> GetTrashGroupEvidenceAsync(string id, CancellationToken ct = default) =>
+            store.GetTrashGroupEvidenceAsync(User, Provider, id, ct);
         public async Task<string> CreateFolderAsync(RemoteFolderRef parent, string name, CancellationToken ct = default) =>
             (await store.CreateAsync(User, Provider, parent.ExternalId, parent.Path, name, true, null, null, 0, ct)).Id;
         public Task<RemoteUploadSession> CreateUploadSessionAsync(RemoteFolderRef parent, string name, CancellationToken ct = default) =>

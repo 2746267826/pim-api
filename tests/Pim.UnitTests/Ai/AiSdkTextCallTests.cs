@@ -258,10 +258,10 @@ public sealed class AiSdkTextCallTests : IDisposable
     {
         var model = await Model(1); await Enable(model); _wire.WaitForCancellation = true;
         using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(80));
-        Assert.Equal(AiRequestStatus.Cancelled, (await Caller.CallAsync(Request(), cancel.Token)).Status);
+        Assert.Equal(AiRequestStatus.Incomplete, (await Caller.CallAsync(Request(), cancel.Token)).Status);
         Assert.Equal(AiRequestStatus.TimedOut, (await Caller.CallAsync(Request(), default)).Status);
         var rows = await _db.AiRequestLogs.AsNoTracking().ToListAsync();
-        Assert.Contains(rows, r => r.Status == "cancelled"); Assert.Contains(rows, r => r.Status == "timed_out");
+        Assert.Contains(rows, r => r.Status == "incomplete"); Assert.Contains(rows, r => r.Status == "timed_out");
         Assert.All(rows, r => Assert.NotNull(r.FinishedAt));
     }
 

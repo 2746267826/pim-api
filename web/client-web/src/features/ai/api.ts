@@ -1,18 +1,19 @@
 import { ApiError, apiDelete, apiGet, apiPost, apiPut, fetchBlob } from '@/api/client'
-import type { components } from '@/api/generated'
+import type { components as AiComponents } from '@/api/generated/ai'
+import type { components as NativeNotesComponents } from '@/api/generated/native-notes'
 import type { PagedResult } from '@/api/types'
 
-export type Model = components['schemas']['AiModelDto']
-export type ModelSettings = components['schemas']['AiModelSettingsDto']
-export type SaveModel = components['schemas']['SaveAiModelRequest']
-export type SaveSettings = components['schemas']['SaveAiModelSettingsRequest']
-export type Capability = components['schemas']['AiModelCapability']
-export type CallRequest = components['schemas']['AiTextCallRequest']
-export type CallResult = components['schemas']['AiTextCallResultDto']
-export type VisionRequest = components['schemas']['AiVisionCallRequest']
-export type CallImage = components['schemas']['AiCallImageDto']
-export type AsrPreset = components['schemas']['AiAsrPresetDto']
-export type AsrRequest = components['schemas']['AiAsrCallRequest'] & { explicitCancel?: boolean }
+export type Model = AiComponents['schemas']['AiModelDto']
+export type ModelSettings = AiComponents['schemas']['AiModelSettingsDto']
+export type SaveModel = AiComponents['schemas']['SaveAiModelRequest']
+export type SaveSettings = AiComponents['schemas']['SaveAiModelSettingsRequest']
+export type Capability = AiComponents['schemas']['AiModelCapability']
+export type CallRequest = AiComponents['schemas']['AiTextCallRequest']
+export type CallResult = AiComponents['schemas']['AiTextCallResultDto']
+export type VisionRequest = AiComponents['schemas']['AiVisionCallRequest']
+export type CallImage = AiComponents['schemas']['AiCallImageDto']
+export type AsrPreset = AiComponents['schemas']['AiAsrPresetDto']
+export type AsrRequest = AiComponents['schemas']['AiAsrCallRequest'] & { explicitCancel?: boolean }
 export type AsrJobStatus = 'Queued' | 'Running' | 'Cancelling' | 'Succeeded' | 'Incomplete' | 'Failed' | 'Cancelled' | 'Blocked' | 'TimedOut'
 export type AsrJobDiagnostics = {
   abortSource: string
@@ -64,45 +65,45 @@ export type AsrTransportObservation = {
   gatewayName: string | null
   observedAt: string
 }
-export type CallAudio = components['schemas']['AiCallAudioDto']
-export type AsrUrlRequest = components['schemas']['AiAsrUrlCallRequest']
-export type AsrUrlResult = components['schemas']['AiAsrUrlCallResultDto'] & {
+export type CallAudio = AiComponents['schemas']['AiCallAudioDto']
+export type AsrUrlRequest = AiComponents['schemas']['AiAsrUrlCallRequest']
+export type AsrUrlResult = AiComponents['schemas']['AiAsrUrlCallResultDto'] & {
   diagnostics?: AsrJobDiagnostics
 }
-export type NoteAsrTask = components['schemas']['NoteAsrTaskDto']
-export type NoteAsrStart = components['schemas']['StartNoteAsrRequest']
-export type NoteAsrRetry = components['schemas']['RetryNoteAsrRequest']
-export type NoteAsrSegments = components['schemas']['NoteAsrSegmentsDto']
-export type NoteAsrSources = components['schemas']['NoteAsrSourcesDto']
-export type NoteAsrDestinations = components['schemas']['NoteAsrDestinationsDto']
-export type NoteAsrDestination = components['schemas']['NoteAsrDestinationDto']
-export type NoteAsrRouteConfig = components['schemas']['NoteAsrRouteConfigDto']
-export type NoteAsrRouteConfigSave = components['schemas']['UpdateNoteAsrRouteConfigRequest']
-export type NoteAsrAttemptDetail = components['schemas']['NoteAsrAttemptDetailDto']
-export type NoteAsrNode = components['schemas']['NoteAsrNodeDto']
-export type NoteAsrBatchJob = components['schemas']['NoteAsrBatchJobDto']
-export type NoteAsrReprocessHistory = components['schemas']['NoteAsrReprocessHistoryDto']
-export type NoteAsrReprocessRequest = components['schemas']['ReprocessNoteAsrRequest']
-export type NoteAsrReprocessResult = components['schemas']['NoteAsrReprocessResultDto']
-export type NoteAsrBatchFromTaskRequest = components['schemas']['StartNoteAsrBatchFromTaskRequest']
-export type NoteAsrBatchRetryFailedRequest = components['schemas']['RetryFailedNoteAsrBatchRequest']
-export type NoteAsrBatchTarget = components['schemas']['NoteAsrBatchTarget']
-export type NoteAsrBatchSubmission = components['schemas']['NoteAsrBatchSubmissionResultDto']
-export type NoteAsrReprocessReason = components['schemas']['NoteAsrReprocessReason']
-export type NoteAsrReprocessRoute = components['schemas']['NoteAsrReprocessRoute']
-export type CallItem = components['schemas']['AiRequestLogListItemDto']
-export type CallDetail = components['schemas']['AiRequestLogDetailDto']
-export type Usage = components['schemas']['AiUsageSummaryDto']
-export type AiProviderConnection = components['schemas']['AiProviderConnectionDto']
-export type SaveAiProviderConnection = components['schemas']['SaveAiProviderConnectionRequest']
-export type AiUsageLimitRule = components['schemas']['AiUsageLimitRuleDto']
-export type SaveAiUsageLimitRule = components['schemas']['SaveAiUsageLimitRuleRequest']
-export type AiUsageLimitUsage = components['schemas']['AiUsageLimitUsageDto']
-export type AiUsageReminder = components['schemas']['AiUsageReminderDto']
-export type ConnectionTestRequest = components['schemas']['AiConnectionTestRequest']
-export type ConnectionTestResult = components['schemas']['AiConnectionTestResultDto']
-export type ConnectionTestSummary = components['schemas']['AiConnectionTestSummaryDto']
-export type AiPurpose = components['schemas']['AiPurpose']
+export type NoteAsrTask = NativeNotesComponents['schemas']['NoteAsrTaskDto']
+export type NoteAsrStart = NativeNotesComponents['schemas']['StartNoteAsrRequest']
+export type NoteAsrRetry = NativeNotesComponents['schemas']['RetryNoteAsrRequest']
+export type NoteAsrSegments = NativeNotesComponents['schemas']['NoteAsrSegmentsDto']
+export type NoteAsrSources = NativeNotesComponents['schemas']['NoteAsrSourcesDto']
+export type NoteAsrDestinations = NativeNotesComponents['schemas']['NoteAsrDestinationsDto']
+export type NoteAsrDestination = NativeNotesComponents['schemas']['NoteAsrDestinationDto']
+export type NoteAsrRouteConfig = NativeNotesComponents['schemas']['NoteAsrRouteConfigDto']
+export type NoteAsrRouteConfigSave = NativeNotesComponents['schemas']['UpdateNoteAsrRouteConfigRequest']
+export type NoteAsrAttemptDetail = NativeNotesComponents['schemas']['NoteAsrAttemptDetailDto']
+export type NoteAsrNode = NativeNotesComponents['schemas']['NoteAsrNodeDto']
+export type NoteAsrBatchJob = NativeNotesComponents['schemas']['NoteAsrBatchJobDto']
+export type NoteAsrReprocessHistory = NativeNotesComponents['schemas']['NoteAsrReprocessHistoryDto']
+export type NoteAsrReprocessRequest = NativeNotesComponents['schemas']['ReprocessNoteAsrRequest']
+export type NoteAsrReprocessResult = NativeNotesComponents['schemas']['NoteAsrReprocessResultDto']
+export type NoteAsrBatchFromTaskRequest = NativeNotesComponents['schemas']['StartNoteAsrBatchFromTaskRequest']
+export type NoteAsrBatchRetryFailedRequest = NativeNotesComponents['schemas']['RetryFailedNoteAsrBatchRequest']
+export type NoteAsrBatchTarget = NativeNotesComponents['schemas']['NoteAsrBatchTarget']
+export type NoteAsrBatchSubmission = NativeNotesComponents['schemas']['NoteAsrBatchSubmissionResultDto']
+export type NoteAsrReprocessReason = NativeNotesComponents['schemas']['NoteAsrReprocessReason']
+export type NoteAsrReprocessRoute = NativeNotesComponents['schemas']['NoteAsrReprocessRoute']
+export type CallItem = AiComponents['schemas']['AiRequestLogListItemDto']
+export type CallDetail = AiComponents['schemas']['AiRequestLogDetailDto']
+export type Usage = AiComponents['schemas']['AiUsageSummaryDto']
+export type AiProviderConnection = AiComponents['schemas']['AiProviderConnectionDto']
+export type SaveAiProviderConnection = AiComponents['schemas']['SaveAiProviderConnectionRequest']
+export type AiUsageLimitRule = AiComponents['schemas']['AiUsageLimitRuleDto']
+export type SaveAiUsageLimitRule = AiComponents['schemas']['SaveAiUsageLimitRuleRequest']
+export type AiUsageLimitUsage = AiComponents['schemas']['AiUsageLimitUsageDto']
+export type AiUsageReminder = AiComponents['schemas']['AiUsageReminderDto']
+export type ConnectionTestRequest = AiComponents['schemas']['AiConnectionTestRequest']
+export type ConnectionTestResult = AiComponents['schemas']['AiConnectionTestResultDto']
+export type ConnectionTestSummary = AiComponents['schemas']['AiConnectionTestSummaryDto']
+export type AiPurpose = NativeNotesComponents['schemas']['AiPurpose']
 
 export const aiApi = {
   noteAsrSources: (offset: number, signal?: AbortSignal) => apiGet<NoteAsrSources>(`/api/v1/native-notes/asr-tasks/sources?offset=${offset}&limit=20`, { signal }),

@@ -40,15 +40,16 @@ public sealed class AiAsrJob(AiAsrJobService service)
 /// cannot cause a second provider request.
 /// </summary>
 public sealed class AiAsrJobDispatchJob(PimDbContext db, IAsrJobDispatcher dispatcher,
-    ILogger<AiAsrJobDispatchJob> logger)
+    ILogger<AiAsrJobDispatchJob> logger, AiAsrJobService service)
 {
     [AutomaticRetry(Attempts = 0)]
     public async Task RunAsync(CancellationToken ct)
     {
         if (!dispatcher.IsAvailable) return;
-        await AiAsrJobRecovery.RecoverExpiredAsync(db, ct);
+        await service.RecoverExpiredAsync(ct);
+        await service.ResumeQuotaWaitersAsync(ct);
         var candidates = await db.AiAsrJobs.AsNoTracking()
-            .Where(x => x.Status == "queued")
+            .Where(x => x.Status == "queued" || x.Status == AiAsrJobService.QueuedAfterQuota)
             .OrderBy(x => x.CreatedAt).ThenBy(x => x.Id)
             .Select(x => new { x.OwnerId, x.ClientRequestId })
             .Take(200)

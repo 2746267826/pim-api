@@ -3,17 +3,21 @@ import { Link } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Activity, Download, FileDown, RefreshCw, ScrollText, Trash2 } from 'lucide-react'
 import { ApiError, apiDelete, apiGet, apiPost, apiPut, apiUpload, fetchBlob } from '@/api/client'
-import type { components } from '@/api/generated'
+import type { components } from '@/api/generated/admin'
 import { downloadCsv, downloadJson } from '@/lib/download'
 import { formatTime } from '@/lib/datetime'
 
 import { notifyError, notifySuccess } from '@/lib/notify'
-import { Button, Card, CardTitle, Chip, ConfirmDialog, Dialog, DialogBody, DialogClose, DialogContent, DialogFooter, DialogHeader, EmptyState, InlineAlert, Input, Label, PageHeader, Segmented, Select, Skeleton, StatusBadge, Switch } from '@/components/ui'
+import { useAuth } from '@/features/auth/auth-context'
+import { apiUrl } from '@/lib/apiBase'
+import { Button, Card, CardTitle, ConfirmDialog, Dialog, DialogBody, DialogClose, DialogContent, DialogFooter, DialogHeader, EmptyState, InlineAlert, Input, Label, PageHeader, Segmented, Select, Skeleton, StatusBadge, Switch } from '@/components/ui'
 import { EventEditorDialog } from '@/features/calendar/components/event-editor-dialog'
 import { useCalendars } from '@/features/calendar/queries'
 import type { EventResponse } from '@/features/calendar/types'
 import { buildCalendarDataEventsPath, buildCalendarDataWindow } from '@/features/settings/calendar-data-window'
 import { cn } from '@/lib/utils'
+
+import { initialMcpPermissions } from './mcp-permission-state'
 
 /* ── /settings/data-reliability 数据可信度 ─────────────────── */
 
@@ -249,18 +253,35 @@ interface McpClient {
 }
 
 export function McpSettingsPage() {
+  const { user, booting } = useAuth()
+  if (!user || booting) return null
+  const server = new URL(apiUrl('/'), window.location.origin).href
+  return <McpSettingsList key={JSON.stringify([server, user.id])} server={server} userId={user.id} />
+}
+
+function McpSettingsList({ server, userId }: { server: string; userId: string }) {
   const qc = useQueryClient()
   /* 固定 10 秒轮询（规格） */
-  const clients = useQuery({ queryKey: ['mcp', 'clients'], queryFn: () => apiGet<McpClient[]>('/api/v1/mcp/clients'), refetchInterval: 10_000 })
-  const activity = useQuery({
-    queryKey: ['mcp', 'activity'],
-    queryFn: () => apiGet<McpActivityEntry[]>('/api/v1/mcp/activity'),
+  const clients = useQuery({
+    queryKey: ['mcp', 'clients', server, userId],
+    queryFn: ({ signal }) => apiGet<McpClient[]>('/api/v1/mcp/clients', { signal }),
     refetchInterval: 10_000,
+    refetchOnMount: 'always',
+    placeholderData: undefined,
+  })
+  const activity = useQuery({
+    queryKey: ['mcp', 'activity', server, userId],
+    queryFn: ({ signal }) => apiGet<McpActivityEntry[]>('/api/v1/mcp/activity', { signal }),
+    refetchInterval: 10_000,
+    refetchOnMount: 'always',
+    placeholderData: undefined,
   })
   const catalog = useQuery({
-    queryKey: ['mcp', 'catalog'],
-    queryFn: () => apiGet<{ read: { name: string; group: string; description: string }[]; write: { name: string; group: string; description: string }[] }>('/api/v1/mcp/catalog'),
+    queryKey: ['mcp', 'catalog', server, userId],
+    queryFn: ({ signal }) => apiGet<{ read: { name: string; group: string; description: string }[]; write: { name: string; group: string; description: string }[] }>('/api/v1/mcp/catalog', { signal }),
     staleTime: Infinity,
+    refetchOnMount: 'always',
+    placeholderData: undefined,
   })
   const [newOpen, setNewOpen] = useState(false)
   const [newName, setNewName] = useState('')
@@ -414,7 +435,7 @@ export function McpSettingsPage() {
       {/* 新建客户端抽屉（一次性 token） */}
       <Dialog open={newOpen} onOpenChange={setNewOpen}>
         <DialogContent className="max-w-[480px]">
-          <DialogHeader title="新建 MCP 客户端" description="新客户端默认读权限全开、写权限全关" />
+          <DialogHeader title="新建 MCP 客户端" description="新客户端默认普通读权限开启、原生笔记读权限关闭、写权限全关" />
           <DialogBody className="space-y-3">
             <div>
               <Label htmlFor="mcp-name">名称</Label>
@@ -541,12 +562,12 @@ function McpPermissionDialog({
   onSaved,
 }: {
   client: McpClient
-  catalog: { read: { name: string; group: string }[]; write: { name: string; group: string }[] }
+  catalog: { read: { name: string; group: string; defaultEnabled?: boolean }[]; write: { name: string; group: string }[] }
   onClose: () => void
   onSaved: () => void
 }) {
-  const [read, setRead] = useState<Record<string, boolean>>(() => ({ ...Object.fromEntries(catalog.read.map((t) => [t.name, true])), ...client.permissions.read }))
-  const [write, setWrite] = useState<Record<string, boolean>>(() => ({ ...Object.fromEntries(catalog.write.map((t) => [t.name, false])), ...client.permissions.write }))
+  const [read, setRead] = useState<Record<string, boolean>>(() => initialMcpPermissions(catalog.read, client.permissions.read))
+  const [write, setWrite] = useState<Record<string, boolean>>(() => initialMcpPermissions(catalog.write, client.permissions.write))
   const [tab, setTab] = useState<'read' | 'write'>('read')
 
   const tools = tab === 'read' ? catalog.read : catalog.write
@@ -881,176 +902,6 @@ function useEffectImport() {
   }
 }
 
-/* ── /settings/recycle-bin 回收站 ──────────────────────────── */
-
-interface RecycleItem {
-  id: string
-  type: string
-  title: string
-  deletedAt: string
-  bookName: string | null
-  start: string | null
-  end: string | null
-}
-
-export function RecycleBinPage() {
-  const qc = useQueryClient()
-  const [type, setType] = useState('all')
-  const [search, setSearch] = useState('')
-  const [page, setPage] = useState(1)
-  const [restoreTarget, setRestoreTarget] = useState<RecycleItem | null>(null)
-  const [preview, setPreview] = useState<{ restoreCount: number; samples: string[]; conflicts: { reason: string; title: string }[]; canRestoreWithoutConflict: boolean } | null>(null)
-  const [previewLoading, setPreviewLoading] = useState(false)
-
-  const list = useQuery({
-    queryKey: ['calendar', 'recycle-bin', type, search, page],
-    queryFn: () => apiGet<{ items: RecycleItem[]; totalCount: number; totalPages: number }>(`/api/v1/calendar/recycle-bin?type=${type}&page=${page}&pageSize=50${search ? `&search=${encodeURIComponent(search)}` : ''}`),
-    placeholderData: (prev) => prev,
-  })
-
-  const typeLabel: Record<string, string> = { calendar: '日历', 'task-book': '任务本', event: '日程', task: '任务' }
-
-  async function openRestore(item: RecycleItem) {
-    setRestoreTarget(item)
-    setPreview(null)
-    setPreviewLoading(true)
-    try {
-      const res = await apiPost<{ restoreCount: number; samples: { title: string }[]; conflicts: { reason: string; title: string }[]; canRestoreWithoutConflict: boolean }>(
-        `/api/v1/calendar/recycle-bin/${item.type}/${item.id}/restore-preview`,
-        {},
-      )
-      setPreview({ restoreCount: res.restoreCount, samples: res.samples.map((s) => s.title), conflicts: res.conflicts, canRestoreWithoutConflict: res.canRestoreWithoutConflict })
-    } catch (err) {
-      notifyError(err instanceof Error ? err.message : '预览失败')
-    } finally {
-      setPreviewLoading(false)
-    }
-  }
-
-  const canRestoreAsCopy = restoreTarget?.type === 'event' || restoreTarget?.type === 'task'
-
-  return (
-    <div>
-      <PageHeader title="回收站" subtitle={`共 ${list.data?.totalCount ?? 0} 条`} />
-
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <div className="flex gap-1.5">
-          {['all', 'event', 'task', 'calendar', 'task-book'].map((t) => (
-            <Chip key={t} active={type === t} onClick={() => { setType(t); setPage(1) }}>{t === 'all' ? '全部' : typeLabel[t]}</Chip>
-          ))}
-        </div>
-        <Input className="ml-auto w-56" placeholder="搜索标题或所属本…" value={search} onChange={(e) => { setSearch(e.target.value); setPage(1) }} />
-      </div>
-
-      <Card className="overflow-x-auto">
-        <table className="w-full text-[13px]">
-          <thead>
-            <tr className="bg-surface text-left text-xs text-text-3">
-              <th className="px-3 py-2 font-medium">类型</th>
-              <th className="px-3 py-2 font-medium">标题</th>
-              <th className="px-3 py-2 font-medium">原属</th>
-              <th className="px-3 py-2 font-medium">删除时间</th>
-              <th className="px-3 py-2" />
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-divider">
-            {(list.data?.items ?? []).map((item) => (
-              <tr key={`${item.type}-${item.id}`} className="transition-colors hover:bg-surface">
-                <td className="px-3 py-1.5"><StatusBadge tone="neutral" dot={false}>{typeLabel[item.type] ?? item.type}</StatusBadge></td>
-                <td className="px-3 py-1.5 text-text-1">
-                  {item.title}
-                  {item.start && <span className="tnum ml-2 text-[11px] text-text-4">{new Date(item.start).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>}
-                </td>
-                <td className="px-3 py-1.5 text-text-3">{item.bookName ?? '—'}</td>
-                <td className="tnum px-3 py-1.5 text-text-3">{formatTime(item.deletedAt)}</td>
-                <td className="px-3 py-1.5 text-right">
-                  <Button variant="ghost" size="sm" onClick={() => void openRestore(item)}>恢复…</Button>
-                </td>
-              </tr>
-            ))}
-            {(list.data?.items.length ?? 0) === 0 && <tr><td colSpan={5}><EmptyState size="sm" title="回收站是空的" /></td></tr>}
-          </tbody>
-        </table>
-      </Card>
-
-      {(list.data?.totalPages ?? 0) > 1 && (
-        <div className="mt-3 flex items-center justify-end gap-2 text-[13px] text-text-3">
-          <Button variant="secondary" size="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>上一页</Button>
-          <span className="tnum">{page} / {list.data!.totalPages}</span>
-          <Button variant="secondary" size="sm" disabled={page >= list.data!.totalPages} onClick={() => setPage((p) => p + 1)}>下一页</Button>
-        </div>
-      )}
-
-      {/* 恢复预览弹窗 */}
-      <Dialog open={restoreTarget != null} onOpenChange={(o) => !o && setRestoreTarget(null)}>
-        <DialogContent className="max-w-[520px]">
-          <DialogHeader title="恢复预览" description={restoreTarget?.title} />
-          <DialogBody className="space-y-3">
-            {previewLoading ? (
-              <Skeleton className="h-24" />
-            ) : preview ? (
-              <>
-                <div className={cn('rounded-ctl border px-3 py-2.5 text-[13px]', preview.canRestoreWithoutConflict ? 'border-ok-border bg-ok-soft text-ok' : 'border-warn-border bg-warn-soft text-warn')}>
-                  {preview.canRestoreWithoutConflict ? `可直接恢复：将恢复 ${preview.restoreCount} 条` : `存在 ${preview.conflicts.length} 个冲突，需恢复为副本`}
-                </div>
-                {preview.samples.length > 0 && (
-                  <div>
-                    <Label>恢复样例</Label>
-                    <ul className="space-y-0.5 text-xs text-text-3">
-                      {preview.samples.slice(0, 5).map((s, i) => <li key={i}>· {s}</li>)}
-                    </ul>
-                  </div>
-                )}
-                {preview.conflicts.length > 0 && (
-                  <div>
-                    <Label>冲突明细</Label>
-                    <ul className="space-y-0.5 text-xs text-warn">
-                      {preview.conflicts.map((c, i) => <li key={i}>· {c.reason}：{c.title}</li>)}
-                    </ul>
-                  </div>
-                )}
-              </>
-            ) : (
-              <p className="text-[13px] text-text-4">预览失败</p>
-            )}
-          </DialogBody>
-          <div className="flex justify-end gap-2 px-5 py-3.5">
-            <Button variant="secondary" size="sm" onClick={() => setRestoreTarget(null)}>取消</Button>
-            {canRestoreAsCopy && (
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={previewLoading || !restoreTarget}
-                onClick={async () => {
-                  await apiPost(`/api/v1/calendar/recycle-bin/${restoreTarget!.type}/${restoreTarget!.id}/restore`, { restoreAsCopy: true })
-                  notifySuccess('已恢复为副本')
-                  setRestoreTarget(null)
-                  void qc.invalidateQueries({ queryKey: ['calendar'] })
-                }}
-              >
-                恢复为副本
-              </Button>
-            )}
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={previewLoading || !preview?.canRestoreWithoutConflict}
-              onClick={async () => {
-                await apiPost(`/api/v1/calendar/recycle-bin/${restoreTarget!.type}/${restoreTarget!.id}/restore`, { restoreAsCopy: false })
-                notifySuccess('已恢复')
-                setRestoreTarget(null)
-                void qc.invalidateQueries({ queryKey: ['calendar'] })
-              }}
-            >
-              恢复
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
-    </div>
-  )
-}
-
 /* ── /settings/pc-data PC 明细查询 ────────────────────────── */
 
 interface PcDetailRecord {
@@ -1220,14 +1071,31 @@ const RESET_HINT = {
 } as const
 
 export function AdminUsersPage() {
+  const { user, booting } = useAuth()
+  if (!user || booting) return null
+  const server = new URL(apiUrl('/'), window.location.origin).href
+  return <AdminUsersList key={JSON.stringify([server, user.id])} server={server} userId={user.id} />
+}
+
+function AdminUsersList({ server, userId }: { server: string; userId: string }) {
   const qc = useQueryClient()
-  const me = useQuery({ queryKey: ['auth', 'me'], queryFn: () => apiGet<{ id: string }>('/api/v1/auth/me') })
-  const users = useQuery({ queryKey: ['admin', 'users'], queryFn: () => apiGet<AdminUser[]>('/api/v1/admin/users') })
+  const me = useQuery({
+    queryKey: ['auth', 'me', server, userId],
+    queryFn: ({ signal }) => apiGet<{ id: string }>('/api/v1/auth/me', { signal }),
+    refetchOnMount: 'always',
+    placeholderData: undefined,
+  })
+  const users = useQuery({
+    queryKey: ['admin', 'users', server, userId],
+    queryFn: ({ signal }) => apiGet<AdminUser[]>('/api/v1/admin/users', { signal }),
+    refetchOnMount: 'always',
+    placeholderData: undefined,
+  })
   const [error, setError] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
   const [resetTarget, setResetTarget] = useState<AdminUser | null>(null)
 
-  const invalidate = () => void qc.invalidateQueries({ queryKey: ['admin', 'users'] })
+  const invalidate = () => void qc.invalidateQueries({ queryKey: ['admin', 'users', server, userId] })
 
   async function run(fn: () => Promise<unknown>, okMessage: string) {
     setError(null)
@@ -1259,7 +1127,7 @@ export function AdminUsersPage() {
         <div className="mb-3 rounded-ctl border border-crit-border bg-crit-soft px-3 py-2 text-[13px] text-crit">{error}</div>
       )}
       <div className="space-y-2">
-        {users.isLoading
+        {users.isPending
           ? Array.from({ length: 3 }, (_, i) => <Skeleton key={i} className="h-16" />)
           : (users.data ?? []).map((u) => (
               <Card key={u.id} className="flex flex-wrap items-center gap-3 p-4">

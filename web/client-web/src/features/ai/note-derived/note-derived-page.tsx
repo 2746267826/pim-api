@@ -56,6 +56,7 @@ const phaseNames: Record<string, string> = {
 }
 const stepNames: Record<string, string> = {
   ImageEvidence: '图片证据',
+  AudioBatchEvidence: '录音批次整理',
   RecordSynthesis: '完整记录整理',
   AnalysisSynthesis: '独立分析',
 }
@@ -68,8 +69,9 @@ const failureText = (error: unknown, showVersionDetails: boolean, fallback: stri
   showVersionDetails && error instanceof Error && error.message.trim() ? error.message : fallback
 const phaseLabel = (value: string, showVersionDetails: boolean) =>
   phaseNames[value] ?? (showVersionDetails ? value : '处理状态待核对')
-const stepLabel = (value: string, showVersionDetails: boolean) =>
-  stepNames[value] ?? (showVersionDetails ? value : '处理步骤')
+const stepLabel = (value: string, showVersionDetails: boolean, key?: string) =>
+  key?.startsWith('audio-batch:') ? '录音批次整理' :
+    stepNames[value] ?? (showVersionDetails ? value : '处理步骤')
 const time = (value: string) => formatTime(value)
 
 function tone(value: string) {
@@ -328,8 +330,8 @@ function Workspace({ ownerId, serverBinding, role }: { ownerId: string; serverBi
           <div><h2 className="text-base font-semibold text-text-1">{source.recordings > 0 ? '2 · 整理并生成' : '1 · 整理并生成'}</h2><p className="mt-1 text-sm text-text-3">{canViewVersions ? '生成完整记录与独立分析；原笔记和已选版本保持不变。' : '生成完整记录与独立分析；原笔记和当前内容保持不变。'}</p></div>
           {source.recordings > 0 && <p className="rounded-ctl bg-surface p-3 text-sm text-text-2">
             {canViewVersions
-              ? '仅使用当前固定版本已成功的转写。若转写仍在处理中，可稍后返回；不会自动启动生成。'
-              : '仅使用当前内容已成功的转写。若转写仍在处理中，可稍后返回；不会自动启动生成。'}
+              ? '仅使用当前固定版本已成功的转写。若转写仍在处理中，可稍后返回；本页不会自动启动生成。若账号已开启自动笔记处理，材料完成事件可能已按持续授权创建任务，可在处理状态中核对。'
+              : '仅使用当前内容已成功的转写。若转写仍在处理中，可稍后返回；本页不会自动启动生成。若账号已开启自动笔记处理，材料完成事件可能已按持续授权创建任务，可在处理状态中核对。'}
           </p>}
           <StartTaskCard key={source.versionId} ownerId={ownerId} serverBinding={serverBinding} role={role} source={source}
           destinations={destinations.data?.items ?? []} defaultModelId={destinations.data?.defaultModelId ?? null}
@@ -569,7 +571,7 @@ function TaskDetailCard({ taskId, ownerId, serverBinding, showVersionDetails, on
     {steps.isPending ? <Skeleton className="h-28" /> : steps.isError ? <p role="alert" className="text-sm text-text-2">步骤读取失败：{failureText(steps.error, showVersionDetails, '请刷新核对。')}</p>
       : !steps.data?.items.length ? <p className="text-sm text-text-3">当前没有可显示的步骤。</p>
         : <div className="space-y-2">{steps.data.items.map((step) => <div key={step.key} className="space-y-2 rounded-ctl border border-border p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2"><div><p className="text-sm text-text-1">{stepLabel(step.kind, showVersionDetails)}</p>{showVersionDetails && <p className="mt-1 break-all text-xs text-text-3">{step.key}</p>}</div><State value={step.status} showVersionDetails={showVersionDetails} /></div>
+          <div className="flex flex-wrap items-center justify-between gap-2"><div><p className="text-sm text-text-1">{stepLabel(step.kind, showVersionDetails, step.key)}</p>{showVersionDetails && <p className="mt-1 break-all text-xs text-text-3">{step.key}</p>}</div><State value={step.status} showVersionDetails={showVersionDetails} /></div>
           {step.attempts.length > 0 && <div className="space-y-1">{step.attempts.map((attempt, index) => <p key={attempt.requestId} className="break-all text-xs text-text-3">第 {index + 1} 次 · {phaseLabel(attempt.status, showVersionDetails)}{showVersionDetails && attempt.errorCode ? ` · ${attempt.errorCode}` : ''}{attempt.errorMessage ? ` · ${showVersionDetails ? attempt.errorMessage : '处理记录需核对'}` : ''}{showVersionDetails && attempt.logId ? ` · 调用 ${attempt.logId}` : ''}</p>)}</div>}
         </div>)}</div>}
     </details>
@@ -591,12 +593,30 @@ function RetryControls({ task, steps, ownerId, serverBinding, showVersionDetails
   const initial = loadLocalRecord(scope)
   const [stored, setStored] = useState(initial.record)
   const [selected, setSelected] = useState<string[]>([])
-  const [ack, setAck] = useState(false)
+  const [approved, setApproved] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState(initial.error ?? '')
   const pending = stored.pending
   const candidates = steps?.items.filter((step) => step.status !== 'Succeeded' && step.status !== 'Running') ?? []
-  const approval = `${task.revision}/${selected.join(',')}/${ack}`
+  const restorable = new Set(candidates.map((step) => step.key))
+  const effective = retryScope(selected, steps?.items ?? [], restorable)
+  const downstream = effective.filter((key) => !selected.includes(key))
+  const approval = `${task.revision}/${effective.join(',')}`
+  const acknowledged = approved === approval
+  const stepName = (key: string) => {
+    const step = steps?.items.find((item) => item.key === key)
+    return step ? `${stepLabel(step.kind, showVersionDetails, step.key)}${showVersionDetails ? ` · ${step.key}` : ''}` : key
+  }
+
+  const effectiveSet = new Set(effective)
+  const blockedPrerequisites = [...new Set((steps?.items ?? []).flatMap((step) => {
+    if (!restorable.has(step.key) || effectiveSet.has(step.key) ||
+        !step.dependsOn.some((key) => effectiveSet.has(key))) return []
+    return step.dependsOn.filter((key) => {
+      const dependency = steps?.items.find((item) => item.key === key)
+      return dependency && dependency.status !== 'Succeeded' && !effectiveSet.has(key)
+    })
+  }))]
 
   async function submit(body: RetryNoteDerived) {
     const reserved = reserveAndPersistIntent(stored, 'retry', body.retryId, {}, JSON.stringify(body))
@@ -606,8 +626,8 @@ function RetryControls({ task, steps, ownerId, serverBinding, showVersionDetails
     return reserved.value
   }
   async function retry() {
-    if (busy || !selected.length || !ack || pending) return
-    const body: RetryNoteDerived = { retryId: createAiRequestId(), expectedUserId: ownerId, expectedRevision: task.revision, stepKeys: selected, consent: task.destination, acknowledgePossibleDuplicateCharge: true }
+    if (busy || !effective.length || !acknowledged || pending) return
+    const body: RetryNoteDerived = { retryId: createAiRequestId(), expectedUserId: ownerId, expectedRevision: task.revision, stepKeys: effective, consent: task.destination, acknowledgePossibleDuplicateCharge: true }
     const reserved = await submit(body)
     if (!reserved) return
     setBusy(true)
@@ -615,7 +635,7 @@ function RetryControls({ task, steps, ownerId, serverBinding, showVersionDetails
       await noteDerivedApi.retry(task.taskId, body)
       const cleared = clearStoredIntent(reserved.record, body.retryId)
       if (cleared.ok) setStored(cleared.value)
-      setSelected([]); setAck(false); onChanged()
+      setSelected([]); setApproved(''); onChanged()
     } catch (error) {
       setMessage(failureText(error, showVersionDetails, '恢复状态未确认，请刷新核对') + '。恢复意图已保存，必须用同一标识核对。')
     }
@@ -640,12 +660,41 @@ function RetryControls({ task, steps, ownerId, serverBinding, showVersionDetails
   return <div className="space-y-3 rounded-ctl border border-warn-border p-3">
     <h3 className="text-xs font-medium text-text-2">显式恢复</h3>
     {!pending && candidates.map((step) => <label key={step.key} className="flex items-center gap-2 text-xs text-text-2"><input type="checkbox" checked={selected.includes(step.key)}
-      onChange={(event) => setSelected((current) => event.target.checked ? [...current, step.key] : current.filter((key) => key !== step.key))} disabled={busy} />{stepLabel(step.kind, showVersionDetails)}{showVersionDetails ? ` · ${step.key}` : ''}</label>)}
+      onChange={(event) => setSelected((current) => event.target.checked ? [...current, step.key] : current.filter((key) => key !== step.key))} disabled={busy || step.dependsOn.some((key) => {
+        const dependency = steps?.items.find((item) => item.key === key)
+        return dependency?.status !== 'Succeeded' && !effectiveSet.has(key)
+      })} />{stepLabel(step.kind, showVersionDetails, step.key)}{showVersionDetails ? ` · ${step.key}` : ''}</label>)}
     {pending && <div className="space-y-2 text-xs leading-5 text-text-2"><p>已有恢复意图{showVersionDetails ? ` ${pending.intentId}` : ''}，不会分配新标识。</p><Button size="sm" disabled={busy || !pending.requestJson} onClick={() => void replay()}>核对原恢复提交</Button></div>}
-    {!pending && selected.length > 0 && <><label className="flex items-start gap-2 text-xs leading-5 text-text-2"><input type="checkbox" checked={ack} onChange={(event) => setAck(event.target.checked)} /><span>确认恢复 {selected.length} 个步骤，理解未知结果可能重复计费；成功步骤不重跑。</span></label>
-      <Button size="sm" disabled={busy || !ack || approval === ''} onClick={() => void retry()}>恢复所选步骤</Button></>}
+    {!pending && selected.length > 0 && <>
+      <p className="text-xs leading-5 text-text-2">本次将重发 {effective.length} 个步骤：{effective.map(stepName).join('、')}。{downstream.length > 0 ? `其中 ${downstream.length} 个下游缺口会一并恢复；` : ''}服务端不会隐式追加未列出的步骤。</p>
+      {blockedPrerequisites.length > 0 && <p className="text-xs leading-5 text-text-2">
+        要恢复下游步骤，还需选择未成功的前序：{blockedPrerequisites.map(stepName).join('、')}。
+      </p>}
+      <label className="flex items-start gap-2 text-xs leading-5 text-text-2"><input type="checkbox" checked={acknowledged} onChange={(event) => setApproved(event.target.checked ? approval : '')} /><span>确认恢复以上 {effective.length} 个步骤，理解它们都可能产生服务商调用与费用；成功或执行中步骤不重跑。</span></label>
+      <Button size="sm" disabled={busy || !acknowledged} onClick={() => void retry()}>恢复已确认步骤</Button></>}
     {message && <p role="alert" className="text-xs leading-5 text-text-2">{message}</p>}
   </div>
+}
+
+function retryScope(selected: string[], items: NoteDerivedSteps['items'],
+  restorable: ReadonlySet<string>): string[] {
+  const included = new Set(selected.filter((key) => restorable.has(key)))
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const step of items) {
+      if (included.has(step.key) || !restorable.has(step.key)) continue
+      if (!step.dependsOn.some((key) => included.has(key))) continue
+      const dependenciesSatisfied = step.dependsOn.every((key) => {
+        const dependency = items.find((item) => item.key === key)
+        return dependency?.status === 'Succeeded' || included.has(key)
+      })
+      if (!dependenciesSatisfied) continue
+      included.add(step.key)
+      changed = true
+    }
+  }
+  return items.filter((step) => included.has(step.key)).map((step) => step.key)
 }
 
 function ArtifactCard({ artifact, ownerId, serverBinding, showVersionDetails, onChanged, focusedVersionId }: {

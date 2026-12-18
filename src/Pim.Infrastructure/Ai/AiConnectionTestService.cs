@@ -162,23 +162,9 @@ public sealed class AiConnectionTestService(
                 AiConnectionTestStatus.Blocked, null, "busy",
                 "当前并发已达上限，本次测试未发送服务商；请稍后明确重试", providerAttempted: false);
 
-        AiUsageLimitLease? usageLease = null;
         var providerAttempted = false;
         try
         {
-            if (usageLimits is not null && profile.ProviderConnectionId is { } connectionId)
-            {
-                var decision = await usageLimits.TryBeginAsync(connectionId, row.CorrelationId, PurposeKey,
-                    TimeSpan.FromSeconds(profile.TimeoutSeconds + 60), ct);
-                if (!decision.Allowed)
-                    return await FinishAsync(row, profile, probe, request.Capability,
-                        AiConnectionTestStatus.Blocked, null,
-                        decision.ErrorCode ?? "usage_limit_blocked",
-                        decision.Message ?? "AI用量限制拒绝本次测试",
-                        providerAttempted: false);
-                usageLease = decision.Lease;
-            }
-
             using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(profile.TimeoutSeconds));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct);
@@ -337,11 +323,6 @@ public sealed class AiConnectionTestService(
         finally
         {
             gate.Exit(vision: isVision, asr: isAsr);
-            if (usageLease is not null)
-            {
-                try { await usageLimits!.EndAsync(usageLease, CancellationToken.None); }
-                catch { /* The durable lease TTL still expires. */ }
-            }
         }
     }
 
@@ -417,7 +398,7 @@ public sealed class AiConnectionTestService(
         }
         if (usageLimits is not null && row.ProviderConnectionId is { } connectionId)
         {
-            try { await usageLimits.EvaluateAsync(connectionId, CancellationToken.None); }
+            try { await usageLimits.EvaluateAsync(connectionId, CancellationToken.None, row.InitiatedAt); }
             catch { /* Reminder evaluation is post-test and must never mask a persisted test result. */ }
         }
         return new AiConnectionTestResultDto(row.ClientRequestId!.Value, profile.Id, profile.Revision,

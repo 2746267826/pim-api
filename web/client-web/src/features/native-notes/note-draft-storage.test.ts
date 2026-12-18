@@ -113,6 +113,47 @@ describe('原生笔记本机草稿存储', () => {
       .toEqual(['owner-a 的草稿'])
   })
 
+  it('根草稿显式写入 folderId:null，命名目录草稿保留目录身份', () => {
+    const root = saveNoteDraft(scope, { ...snapshot('根草稿'), folderId: null }, undefined, now)
+    expect(root.ok).toBe(true)
+    const rootRaw = getString(noteDraftStorageKey(scope)!)
+    expect(rootRaw).toBeTruthy()
+    expect(JSON.parse(rootRaw!)).toMatchObject({ folderId: null })
+    expect(loadNoteDraft(scope, now)).toMatchObject({
+      status: 'ok',
+      draft: { folderId: null },
+    })
+
+    const named = saveNoteDraft(scope, {
+      ...snapshot('目录草稿'),
+      folderId: 'folder-a',
+    }, 1, now)
+    expect(named.ok).toBe(true)
+    expect(loadNoteDraft(scope, now)).toMatchObject({
+      status: 'ok',
+      draft: { folderId: 'folder-a' },
+    })
+  })
+
+  it('旧草稿缺少 folderId 时按根归属恢复，不从当前目录补缺', () => {
+    const key = noteDraftStorageKey(scope)!
+    setString(key, JSON.stringify({
+      schemaVersion: 1,
+      binding: scope,
+      title: '旧根草稿',
+      blocks: [markdown],
+      baseVersionId: 'version-1',
+      updatedAt: now.toISOString(),
+      localRevision: 1,
+      localWriteId: 'legacy-without-folder',
+    }))
+
+    expect(loadNoteDraft(scope, now)).toMatchObject({
+      status: 'ok',
+      draft: { folderId: null },
+    })
+  })
+
   it('已保存附件从固定版本回填，缺失附件计数但从未保存的附件仍在本机草稿内', () => {
     const saved = saveNoteDraft(scope, snapshot('附件草稿', [markdown, newPhoto, savedPhoto]), undefined, now)
     expect(saved.ok).toBe(true)
@@ -139,6 +180,42 @@ describe('原生笔记本机草稿存储', () => {
     expect(restored.missingBlockCount).toBe(0)
     expect(restored.blocks.map((block) => block.id)).toEqual(['text-1', 'photo-new', 'ink-new'])
     expect(draftRestoreWarning(loaded.draft, restored.missingBlockCount)).toBe('')
+  })
+
+  it('保留新照片的 materialOnly 落点，并让旧草稿缺省为 inline', () => {
+    const materialOnlyPhoto: MaterialDraftBlock = {
+      kind: 'photo',
+      id: 'photo-material-only',
+      assetId: 'asset-material-only',
+      mimeType: 'image/png',
+      bytes: new Uint8Array([9, 9, 9]),
+      placement: 'materialOnly',
+    }
+    expect(saveNoteDraft(scope, snapshot('材料照片草稿', [markdown, materialOnlyPhoto]), undefined, now).ok)
+      .toBe(true)
+    const loaded = loadNoteDraft(scope, now)
+    if (loaded.status !== 'ok') throw new Error('draft should load')
+    const restored = restoreStoredBlocks(loaded.draft, [])
+    expect(restored.blocks[1]).toMatchObject({
+      kind: 'photo',
+      id: 'photo-material-only',
+      assetId: 'asset-material-only',
+      placement: 'materialOnly',
+      bytes: new Uint8Array([9, 9, 9]),
+    })
+
+    const key = noteDraftStorageKey(scope)!
+    const legacy = JSON.parse(getString(key) ?? '{}') as {
+      blocks: Array<Record<string, unknown>>
+    }
+    delete legacy.blocks[1]!.placement
+    setString(key, JSON.stringify(legacy))
+    const legacyLoaded = loadNoteDraft(scope, now)
+    if (legacyLoaded.status !== 'ok') throw new Error('legacy draft should load')
+    expect(restoreStoredBlocks(legacyLoaded.draft, []).blocks[1]).toMatchObject({
+      kind: 'photo',
+      placement: 'inline',
+    })
   })
 
   it('可恢复的新附件与缺失的原版本附件并存时，只警告缺失的原版本附件', () => {

@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.DataProtection;
@@ -25,7 +26,15 @@ public sealed partial class LocalFileGrants(IDataProtectionProvider protection, 
     private readonly IDataProtector _uploads = protection.CreateProtector("PIM.Files.Local.Upload.v1");
     private DateTimeOffset Now => (clock ?? TimeProvider.System).GetUtcNow();
     private string Prefix => http.HttpContext?.Request.PathBase.Value ?? "";
-    public static bool CanPreview(string? mime) => mime is "image/png" or "image/jpeg" or "image/webp" or "image/gif" or "application/pdf" or "text/plain";
+    public static bool CanPreview(string? mime) =>
+        mime is "image/png" or "image/jpeg" or "image/webp" or "image/gif" or "application/pdf"
+        || (mime is not null && Ascii.IsValid(mime) && PlainTextPreviewType().IsMatch(mime));
+
+    // Only the UTF-8 charset parameter is supported. Match the whole field, including quoted values and MIME whitespace.
+    [GeneratedRegex("""\A[ \t]*text/plain(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*\z""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PlainTextPreviewType();
+
     public string Read(Guid userId, Guid providerId, RemoteItem item, bool preview) => Prefix +
         "/api/v1/files/local/content?ticket=" + Uri.EscapeDataString(_reads.Protect(JsonSerializer.Serialize(
             new LocalReadGrant(userId, providerId, item.Id, item.Path!, item.ETag!, preview, Now.AddMinutes(5).ToUnixTimeSeconds()), Json)));

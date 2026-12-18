@@ -59,6 +59,14 @@ public sealed class NoteDerivedService(
             var existing = await store.ReadTaskAsync(owner, request.TaskId, ct);
             if (existing.Fingerprint != fingerprint)
                 throw Conflict("任务标识已经绑定另一份派生输入，原任务保留");
+            var canonical = await store.TryReadInitialForVersionAsync(owner,
+                existing.Request.VersionId, ct);
+            if (canonical is not null && canonical.Request.TaskId != existing.Request.TaskId)
+            {
+                if (!NoteDerivedStore.SameInitialRequest(canonical.Request, request))
+                    throw Conflict("同一材料版本已有另一条整理任务链；原任务保留");
+                return await DescribeAsync(canonical, ct);
+            }
             return await DescribeAsync(existing, ct);
         }
         catch (DomainException error) when (error.ErrorCode == 40401)
@@ -71,14 +79,14 @@ public sealed class NoteDerivedService(
         var built = await snapshots.BuildAsync(owner, version, inputSha, manifestSha,
             request.AsrTaskId, waitForAsr, allowIncompleteAsr, ct, allowAudioContext);
         var snapshot = built.Snapshot;
-        var plan = new NoteDerivedPlanner().Build(snapshot);
+        var plan = new NoteDerivedPlanner(audioContext.Value).Build(snapshot);
         var state = await store.CreateTaskAsync(owner, request, plan, fingerprint, ct,
             built.AwaitingAsr);
         return await DescribeAsync(state, ct);
     }
 
     internal async Task<NoteDerivedGenerationConsent> ResolveDefaultConsentForProcessingAsync(
-        Guid owner, NoteMaterialVersionDto version, CancellationToken ct)
+        Guid owner, NoteMaterialVersionDto version, bool confirmed, CancellationToken ct)
     {
         var runtime = await db.AiModelRuntime.AsNoTracking().SingleOrDefaultAsync(ct);
         if (runtime is null || !runtime.Enabled)
@@ -96,8 +104,8 @@ public sealed class NoteDerivedService(
                 ? "笔记整理默认模型未声明视觉能力，无法处理含图片材料；请管理员调整用途默认模型"
                 : "笔记整理默认模型未声明文本能力，请管理员调整用途默认模型");
         var consent = new NoteDerivedGenerationConsent(profile.Id, profile.Revision,
-            profile.BaseUrl, true);
-        await ValidateDestinationAsync(consent, hasImages, ct);
+            profile.BaseUrl, confirmed);
+        await ValidateDestinationAsync(consent, hasImages, ct, requireConfirmed: false);
         return consent;
     }
 
@@ -113,14 +121,18 @@ public sealed class NoteDerivedService(
     public async Task<NoteDerivedTaskDto> GetAsync(Guid taskId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        await job.ReconcileAsync(owner, taskId, ct);
+        var before = await store.ReadTaskAsync(owner, taskId, ct);
+        if (await materials.GetMcpNoteStatusAsync(owner, before.NoteId, ct) == "Active")
+            await job.ReconcileAsync(owner, taskId, ct);
         return await DescribeAsync(await store.ReadTaskAsync(owner, taskId, ct), ct);
     }
 
     public async Task<NoteDerivedTaskReceiptDto> ReceiptAsync(Guid taskId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        await job.ReconcileAsync(owner, taskId, ct);
+        var before = await store.ReadTaskAsync(owner, taskId, ct);
+        if (await materials.GetMcpNoteStatusAsync(owner, before.NoteId, ct) == "Active")
+            await job.ReconcileAsync(owner, taskId, ct);
         return NoteResponsePrivacy.RedactReceipt(
             await job.ReceiptAsync(owner, taskId, ct), _includeDiagnostics);
     }
@@ -128,8 +140,8 @@ public sealed class NoteDerivedService(
     public async Task<NoteDerivedStepsDto> StepsAsync(Guid taskId, int offset, int limit, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        if (offset < 0 || limit is < 1 or > 20)
-            throw Invalid("派生步骤分页范围无效，单页最多20步");
+        if (offset < 0 || limit is < 1 or > 100)
+            throw Invalid("派生步骤分页范围无效，单页最多100步");
         var state = await store.ReadTaskAsync(owner, taskId, ct);
         var steps = new NoteDerivedStepsDto(state.Steps.Count, offset, state.Steps.Skip(offset).Take(limit)
             .Select(NoteDerivedStore.DescribeStep).ToArray());
@@ -139,7 +151,50 @@ public sealed class NoteDerivedService(
     public async Task<NoteDerivedTaskDto> StopAsync(Guid taskId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        var state = await store.UpdateTaskAsync(owner, taskId, current => current.StopRequested = true, ct);
+        return await StopForOwnerAsync(owner, taskId, ct);
+    }
+
+    internal async Task<NoteDerivedTaskDto> StopForOwnerAsync(Guid owner, Guid taskId,
+        CancellationToken ct)
+    {
+        var state = await store.UpdateTaskAsync(owner, taskId, current =>
+        {
+            current.StopRequested = true;
+            // Stop is a durable checkpoint, not just a queue hint. Cancel work that has not
+            // started so no dispatcher can enqueue it after a restore; an in-flight step is
+            // stopped by the job's post-call checkpoint.
+            foreach (var step in current.Steps.Where(step => step.Current.Status == "Queued"))
+            {
+                step.Current.Status = "Cancelled";
+                step.Current.ErrorCode = "stopped_by_user";
+                step.Current.ErrorMessage = "任务已停止，此步骤尚未发送";
+            }
+        }, ct);
+        return await DescribeAsync(state, ct);
+    }
+
+    /// <summary>
+    /// Clears the stop marker only when the user explicitly resumes processing after a restore.
+    /// Queued steps that were cancelled by the stop checkpoint are put back in the queue; failed
+    /// steps keep their failure history and remain visible for an explicit retry.
+    /// </summary>
+    internal async Task<NoteDerivedTaskDto> ResumeForOwnerAsync(Guid owner, Guid taskId,
+        CancellationToken ct)
+    {
+        var before = await store.ReadTaskAsync(owner, taskId, ct);
+        var state = await store.UpdateCanonicalInitialTaskAsync(owner, taskId,
+            before.Request.VersionId, current =>
+        {
+            current.StopRequested = false;
+            foreach (var step in current.Steps.Where(step =>
+                         step.Current.Status == "Cancelled" &&
+                         step.Current.ErrorCode == "stopped_by_user"))
+            {
+                step.Current.Status = "Queued";
+                step.Current.ErrorCode = null;
+                step.Current.ErrorMessage = null;
+            }
+        }, ct);
         return await DescribeAsync(state, ct);
     }
 
@@ -151,11 +206,16 @@ public sealed class NoteDerivedService(
             throw new DomainException(40301, "账号已改变，请重新核对");
         if (request.RetryId == Guid.Empty || request.Consent?.Confirmed != true ||
             !request.AcknowledgePossibleDuplicateCharge ||
-            request.StepKeys is not { Count: > 0 and <= 20 } ||
+            request.StepKeys is not { Count: > 0 and <= 100 } ||
             request.StepKeys.Distinct(StringComparer.Ordinal).Count() != request.StepKeys.Count ||
             request.StepKeys.Any(string.IsNullOrWhiteSpace))
             throw Invalid("请选择待恢复步骤，核对原目标，并确认重试可能重复计费");
 
+        var lifecycle = await store.ReadTaskAsync(owner, taskId, ct);
+        if (!await store.IsCanonicalInitialAsync(owner, taskId,
+                lifecycle.Request.VersionId, ct))
+            throw Conflict("该材料版本已有当前整理链；历史重复任务不能重试或外发");
+        await RequireActiveNoteAsync(owner, lifecycle.NoteId, "恢复派生处理", ct);
         using var lease = store.TryRunLease(owner, taskId);
         if (lease is null)
             throw Conflict("派生任务正在执行，请先核对当前回执状态");
@@ -168,13 +228,14 @@ public sealed class NoteDerivedService(
             if (previous != fingerprint) throw Conflict("恢复标识已经绑定另一组步骤，原恢复记录保留");
             return await DescribeAsync(before, ct);
         }
-        if (before.Blocked || before.Plan.Steps.Count == 0)
+        if (before.Blocked || before.Plan is null || before.Plan.Steps.Count == 0)
             throw Conflict("当前任务存在输入级阻断，不能按步骤重试");
         if (request.Consent != before.Request.Consent)
             throw Conflict("重试目标与固定任务不一致，请新建任务");
         await ValidateDestinationAsync(request.Consent, before.Plan.Input.Images.Count > 0, ct);
 
-        var updated = await store.UpdateTaskAsync(owner, taskId, state =>
+        var updated = await store.UpdateCanonicalInitialTaskAsync(owner, taskId,
+            before.Request.VersionId, state =>
         {
             if (state.Retries.TryGetValue(request.RetryId, out var already))
             {
@@ -183,6 +244,7 @@ public sealed class NoteDerivedService(
             }
             if (state.Revision != request.ExpectedRevision)
                 throw Conflict("任务进度已变化，请刷新后核对");
+            var selected = request.StepKeys.ToHashSet(StringComparer.Ordinal);
             foreach (var key in request.StepKeys)
             {
                 var step = state.Steps.SingleOrDefault(x => x.Key == key)
@@ -191,7 +253,16 @@ public sealed class NoteDerivedService(
                     throw Conflict("不能重跑成功或执行中的步骤");
                 if (step.Attempts.Count >= 10)
                     throw new DomainException(41301, "单步尝试次数已达10次，原结果保留");
+                var unmet = step.DependsOn.Where(dependency => !selected.Contains(dependency) &&
+                    state.Steps.SingleOrDefault(x => x.Key == dependency)?.Current.Status !=
+                    "Succeeded").ToArray();
+                if (unmet.Length > 0)
+                    throw Conflict($"所选步骤 {key} 的前序步骤尚未成功，请同时显式选择：{string.Join("、", unmet)}");
             }
+            // Retry only replays the steps explicitly listed by the client. A selected step
+            // whose prerequisite is still failed must name that prerequisite too; the server
+            // never adds provider calls behind the user's back. The Web client expands
+            // cancelled downstream steps into the same request before confirmation.
             foreach (var key in request.StepKeys)
             {
                 var step = state.Steps.Single(x => x.Key == key);
@@ -263,6 +334,8 @@ public sealed class NoteDerivedService(
         SaveNoteDerivedManualRevisionRequest request, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
+        var artifact = await store.DescribeArtifactAsync(owner, artifactId, ct);
+        await RequireActiveNoteAsync(owner, artifact.NoteId, "创建人工修订", ct);
         var mutation = await store.AppendManualAsync(owner, artifactId, request, ct);
         return NoteResponsePrivacy.RedactMutation(mutation with
         {
@@ -274,8 +347,17 @@ public sealed class NoteDerivedService(
         SelectNoteDerivedVersionRequest request, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
+        var artifact = await store.DescribeArtifactAsync(owner, artifactId, ct);
+        await RequireActiveNoteAsync(owner, artifact.NoteId, "选择派生结果版本", ct);
         return NoteResponsePrivacy.RedactArtifact(
             await store.SelectHeadAsync(owner, artifactId, request, ct), _includeDiagnostics);
+    }
+
+    private async Task RequireActiveNoteAsync(Guid owner, Guid noteId, string action,
+        CancellationToken ct)
+    {
+        if (await materials.GetMcpNoteStatusAsync(owner, noteId, ct) != "Active")
+            throw Conflict($"笔记在回收站，请先恢复后再{action}");
     }
 
     private async Task<NoteDerivedInputSnapshot> BuildSnapshotAsync(Guid owner, NoteMaterialVersionDto version,
@@ -532,9 +614,9 @@ public sealed class NoteDerivedService(
     }
 
     private async Task ValidateDestinationAsync(NoteDerivedGenerationConsent? consent, bool hasImages,
-        CancellationToken ct)
+        CancellationToken ct, bool requireConfirmed = true)
     {
-        if (consent?.Confirmed != true)
+        if (consent is null || (requireConfirmed && !consent.Confirmed))
             throw Invalid("请核对本次固定材料、派生目标与实际地址，并明确同意发送");
         var profile = await db.AiModelProfiles.AsNoTracking().SingleOrDefaultAsync(x => x.Id == consent.ModelId, ct);
         if (profile is null || !profile.Enabled ||
@@ -579,9 +661,13 @@ public sealed class NoteDerivedService(
 
     private async Task<NoteDerivedTaskDto> DescribeAsync(NoteDerivedTaskState state, CancellationToken ct)
     {
+        var canonical = await store.TryReadInitialForVersionAsync(state.Owner,
+            state.Request.VersionId, ct);
         var described = NoteDerivedStore.DescribeTask(state) with
         {
-            BackgroundProcessingAvailable = BackgroundProcessingAvailable
+            BackgroundProcessingAvailable = BackgroundProcessingAvailable,
+            IsCanonicalInitial = canonical?.Request.TaskId == state.Request.TaskId,
+            CanonicalInitialTaskId = canonical?.Request.TaskId
         };
         if (described.Coverage.Complete)
         {

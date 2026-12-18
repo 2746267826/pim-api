@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "clients": [
+    {
+      "repo": "pim-android",
+      "release": "android-v26.12.1808",
+      "commit": "4c0189f2b2c4dd592639cfe005d6a0ab1840ebe9",
+      "acceptsUnknownResponseFields": true
+    },
+    {
+      "repo": "pim-windows",
+      "release": "windows-v26.12.1703",
+      "commit": "732e89c263ed3cbbf11a8a1ecf19a0b5d79fa70d",
+      "acceptsUnknownResponseFields": true
+    }
+  ]
+}

@@ -1,10 +1,10 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { type InfiniteData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { deferredIntervalMs, standardIntervalMs } from '@/lib/polling'
 import { useApiBaseBinding } from '@/lib/use-api-base-binding'
 import { useAuth } from '@/features/auth/auth-context'
-import { calendarsApi, checklistApi, domainProjectsApi, eventsApi, layersApi, reportsApi, segmentsApi, taskBooksApi, taskTimerApi, tasksApi } from './api'
-import type { components } from '@/api/generated'
-import type { TaskResponse, TasksPagedParams } from './types'
+import { calendarsApi, checklistApi, domainProjectsApi, eventsApi, layersApi, remindersApi, reportsApi, segmentsApi, taskBooksApi, taskTimerApi, tasksApi } from './api'
+import type { components } from '@/api/generated/calendar'
+import type { PagedResult, TaskResponse, TasksPagedParams } from './types'
 import { TASK_STATUS } from './types'
 
 /* ── queryKey 工厂（CONVENTIONS §4：禁止散写字符串数组） ───── */
@@ -147,10 +147,38 @@ export function useTaskTimer(taskId: string | null, running: boolean) {
   })
 }
 
-export function useTasksPaged(params: TasksPagedParams) {
+function useTaskListKey(params: TasksPagedParams, businessDay?: string) {
+  const { user } = useAuth()
+  const serverBinding = useApiBaseBinding()
+  return [...calendarKeys.tasks(params), user?.id, serverBinding, businessDay] as const
+}
+
+export function useTasksPaged(params: TasksPagedParams, businessDay?: string) {
   return useQuery({
-    queryKey: calendarKeys.tasks(params),
-    queryFn: () => tasksApi.listPaged(params),
+    queryKey: useTaskListKey(params, businessDay),
+    queryFn: ({ signal }) => tasksApi.listPaged(params, { signal }),
+  })
+}
+
+function collectTaskPages({ pages }: InfiniteData<PagedResult<TaskResponse>>) {
+  // 保留服务端顺序。翻页间数据变化导致 ID 重复时，用新值更新原位置。
+  const byId = new Map<string, TaskResponse>()
+  for (const page of pages) {
+    for (const task of page.items) byId.set(task.id, task)
+  }
+  return { items: [...byId.values()], totalCount: pages.at(-1)?.totalCount ?? 0 }
+}
+
+export function useTasksInfinite(params: Omit<TasksPagedParams, 'page'>, businessDay?: string) {
+  const key = useTaskListKey(params, businessDay)
+  return useInfiniteQuery({
+    queryKey: [...key, 'infinite'],
+    queryFn: ({ pageParam, signal }) => tasksApi.listPaged({ ...params, page: pageParam }, { signal }),
+    initialPageParam: 1,
+    getNextPageParam: (last) => last.page * last.pageSize < last.totalCount ? last.page + 1 : undefined,
+    select: collectTaskPages,
+    // 切换条件时丢弃旧范围，详情和编辑弹窗持续挂载当前列表。
+    gcTime: 0,
   })
 }
 
@@ -356,7 +384,10 @@ export function useTaskTimerActions() {
 
 export const calendarExtraKeys = {
   reminders: ['calendar', 'reminders'] as const,
-  deliveryLog: ['calendar', 'reminders', 'delivery-log'] as const,
+  reminderList: (ownerId: string, serverBinding: string) =>
+    [...calendarExtraKeys.reminders, ownerId, serverBinding] as const,
+  deliveryLog: (ownerId: string, serverBinding: string) =>
+    [...calendarExtraKeys.reminderList(ownerId, serverBinding), 'delivery-log'] as const,
   reports: ['calendar', 'reports'] as const,
   domainProjects: ['calendar', 'domain-projects'] as const,
   habits: ['calendar', 'habits'] as const,
@@ -369,23 +400,34 @@ export const calendarExtraKeys = {
     [...calendarExtraKeys.dataCenterScope(ownerId, serverBinding), params] as const,
 }
 
+function useReminderSession() {
+  const { user, hostChannel, browserSession } = useAuth()
+  const enabled = user != null && (hostChannel === 'host' || browserSession != null)
+  return {
+    ownerId: enabled ? user.id : '',
+    server: browserSession?.server ?? '',
+    enabled,
+    options: { browserSession: browserSession ?? undefined },
+  }
+}
+
 export function useReminders() {
+  const { ownerId, server, enabled, options } = useReminderSession()
   return useQuery({
-    queryKey: calendarExtraKeys.reminders,
-    queryFn: remindersApiList,
+    queryKey: calendarExtraKeys.reminderList(ownerId, server),
+    queryFn: ({ signal }) => remindersApi.list({ ...options, signal, cache: 'no-store' }),
+    enabled,
+    refetchOnMount: 'always',
     refetchInterval: () => standardIntervalMs(),
   })
 }
 
-function remindersApiList() {
-  return import('./api').then((m) => m.remindersApi.list())
-}
-
 export function useDeliveryLog(enabled: boolean) {
+  const session = useReminderSession()
   return useQuery({
-    queryKey: calendarExtraKeys.deliveryLog,
-    queryFn: () => import('./api').then((m) => m.remindersApi.deliveryLog()),
-    enabled,
+    queryKey: calendarExtraKeys.deliveryLog(session.ownerId, session.server),
+    queryFn: ({ signal }) => remindersApi.deliveryLog({ ...session.options, signal, cache: 'no-store' }),
+    enabled: enabled && session.enabled,
   })
 }
 
@@ -444,22 +486,32 @@ export function useAiActions() {
 
 export function useReminderActions() {
   const qc = useQueryClient()
+  const { ownerId, server, enabled, options } = useReminderSession()
+  const requestOptions = {
+    ...options,
+    assertActive: () => {
+      if (!enabled) throw new DOMException('请求所属会话已结束', 'AbortError')
+    },
+  }
   const invalidate = () => {
-    void qc.invalidateQueries({ queryKey: ['calendar', 'reminders'] })
+    void qc.invalidateQueries({ queryKey: calendarExtraKeys.reminderList(ownerId, server) })
     void qc.invalidateQueries({ queryKey: ['today'] })
   }
   return {
     snooze: useMutation({
-      mutationFn: ({ id, at }: { id: string; at?: string }) => import('./api').then((m) => m.remindersApi.snooze(id, at)),
+      mutationFn: ({ id, at }: { id: string; at?: string }) => remindersApi.snooze(id, at, requestOptions),
       onSuccess: invalidate,
     }),
     dismiss: useMutation({
-      mutationFn: (id: string) => import('./api').then((m) => m.remindersApi.dismiss(id)),
+      mutationFn: (id: string) => remindersApi.dismiss(id, requestOptions),
+      onSuccess: invalidate,
+    }),
+    restore: useMutation({
+      mutationFn: (id: string) => remindersApi.restore(id, requestOptions),
       onSuccess: invalidate,
     }),
     action: useMutation({
-      mutationFn: ({ id, action }: { id: string; action: string }) =>
-        import('./api').then((m) => m.remindersApi.action(id, action)),
+      mutationFn: ({ id, action }: { id: string; action: string }) => remindersApi.action(id, action, requestOptions),
       onSuccess: invalidate,
     }),
   }

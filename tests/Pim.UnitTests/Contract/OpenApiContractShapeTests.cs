@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
@@ -56,6 +58,32 @@ public sealed class OpenApiContractShapeTests
 
     private static OpenApiSchema Resolve(OpenApiSchema schema)
         => schema.Reference is null ? schema : Schema(schema.Reference.Id);
+
+
+    [Fact]
+    public void SwaggerOperationSetMatchesExportedContract()
+    {
+        var contract = new DirectoryInfo(AppContext.BaseDirectory);
+        while (contract is not null && !File.Exists(Path.Combine(contract.FullName, "Pim.sln")))
+            contract = contract.Parent;
+        Assert.NotNull(contract);
+        var directory = Path.Combine(contract!.FullName, "contract");
+        var moduleFiles = Path.Combine(directory, "modules");
+        var files = Directory.Exists(moduleFiles)
+            ? Directory.EnumerateFiles(moduleFiles, "*.json").Append(Path.Combine(directory, "fallback.json"))
+            : new[] { Path.Combine(directory, "openapi.json") };
+        var methods = Enum.GetNames<OperationType>().Select(method => method.ToLowerInvariant()).ToHashSet();
+        var expected = files.SelectMany(file =>
+        {
+            using var snapshot = System.Text.Json.JsonDocument.Parse(File.ReadAllText(file));
+            return snapshot.RootElement.GetProperty("paths").EnumerateObject()
+                .SelectMany(path => path.Value.EnumerateObject().Where(op => methods.Contains(op.Name))
+                    .Select(op => $"{op.Name.ToUpperInvariant()} {path.Name}")).ToArray();
+        });
+        var actual = Document.Paths.SelectMany(path => path.Value.Operations.Keys
+            .Select(method => $"{method.ToString().ToUpperInvariant()} {path.Key}"));
+        Assert.Equal(expected.Order(StringComparer.Ordinal), actual.Order(StringComparer.Ordinal));
+    }
 
     // ===== C1：readOnly 的字段不得进 required =====
 
@@ -126,6 +154,17 @@ public sealed class OpenApiContractShapeTests
         Assert.True(Document.Components.Headers.ContainsKey("X-Pim-Request-Scheme"));
         Assert.True(Document.Components.Headers.ContainsKey("X-Pim-Transport"));
         Assert.True(Document.Components.Headers.ContainsKey("Strict-Transport-Security"));
+    }
+
+    [Fact]
+    public void BeginNoteMaterialUploadDocumentsFolderNotFound()
+    {
+        var operation = Document.Paths["/api/v1/native-notes/versions"].Operations[OperationType.Post];
+
+        Assert.True(operation.Responses.TryGetValue("404", out var response));
+        Assert.Equal(
+            "#/components/schemas/StringApiResponse",
+            response!.Content["application/json"].Schema.Reference?.ReferenceV3);
     }
 
     [Theory]
@@ -244,6 +283,49 @@ public sealed class OpenApiContractShapeTests
         Assert.Equal("string", response.Headers["X-Content-Type-Options"].Schema.Type);
         Assert.Equal("string", response.Headers["Cache-Control"].Schema.Type);
         Assert.Equal("string", response.Headers["Content-Disposition"].Schema.Type);
+    }
+
+    [Fact]
+    public void NativeNoteMcpPackageDocumentsRangeResponsesAndBindingHeaders()
+    {
+        var operation = Document.Paths[
+            "/api/v1/native-notes/mcp/notes/{noteId}/package"]
+            .Operations[OperationType.Get];
+        Assert.NotEmpty(operation.Security);
+
+        foreach (var status in new[] { "200", "206" })
+        {
+            var response = operation.Responses[status];
+            var content = Assert.Single(response.Content);
+            Assert.Equal("application/zip", content.Key);
+            Assert.Equal("string", content.Value.Schema.Type);
+            Assert.Equal("binary", content.Value.Schema.Format);
+            foreach (var header in new[]
+                     {
+                         "Accept-Ranges", "Content-Disposition", "Cache-Control",
+                         "X-PIM-Note-Id", "X-PIM-Version-Id", "X-PIM-Package-Sha256",
+                         "X-PIM-Package-Byte-Length",
+                     })
+                Assert.True(response.Headers.ContainsKey(header),
+                    $"{status} package response header missing: {header}");
+            Assert.Equal("^[0-9a-f]{64}$",
+                response.Headers["X-PIM-Package-Sha256"].Schema.Pattern);
+            Assert.Equal("int64",
+                response.Headers["X-PIM-Package-Byte-Length"].Schema.Format);
+            if (status == "206")
+                Assert.True(response.Headers.ContainsKey("Content-Range"));
+        }
+
+        var unsatisfiable = operation.Responses["416"];
+        Assert.True(unsatisfiable.Headers.ContainsKey("Content-Range"));
+        foreach (var header in new[]
+                 {
+                     "Accept-Ranges", "Content-Disposition", "Cache-Control",
+                     "X-PIM-Note-Id", "X-PIM-Version-Id", "X-PIM-Package-Sha256",
+                     "X-PIM-Package-Byte-Length",
+                 })
+            Assert.True(unsatisfiable.Headers.ContainsKey(header),
+                $"416 package response header missing: {header}");
     }
 
     [Fact]
@@ -540,6 +622,222 @@ public sealed class OpenApiContractShapeTests
     }
 
     [Fact]
+    public void AiRequestDetailPrivateFieldsAreOptionalWithoutChangingTheirTypes()
+    {
+        var schema = Schema("AiRequestLogDetailDto");
+        var expectedTypes = new Dictionary<string, (string? Type, string? Format, string? Reference)>
+        {
+            ["attemptNumber"] = ("integer", "int32", null),
+            ["correlationId"] = ("string", null, null),
+            ["id"] = ("string", "uuid", null),
+            ["maxAttempts"] = ("integer", "int32", null),
+            ["metadataJson"] = ("string", null, null),
+            ["model"] = ("string", null, null),
+            ["module"] = ("string", null, null),
+            ["provider"] = ("string", null, null),
+            ["purpose"] = ("string", null, null),
+            ["requestMessagesJson"] = ("string", null, null),
+            ["requestPayloadJson"] = ("string", null, null),
+            ["responseRawJson"] = ("string", null, null),
+            ["schemaValidationErrorsJson"] = ("string", null, null),
+            ["sourceObjectId"] = ("string", null, null),
+            ["sourceObjectType"] = ("string", null, null),
+            ["startedAt"] = ("string", "date-time", null),
+            ["status"] = (null, null, "AiRequestStatus"),
+            ["usage"] = (null, null, "AiTokenUsage")
+        };
+        string[] ownerOnlyFields =
+        [
+            "attemptNumber", "correlationId", "maxAttempts", "metadataJson", "module", "provider",
+            "requestMessagesJson", "requestPayloadJson", "responseRawJson",
+            "schemaValidationErrorsJson", "sourceObjectId", "sourceObjectType"
+        ];
+        string[] diagnosticFields = ["id", "model", "purpose", "startedAt", "status", "usage"];
+
+        Assert.Equal(
+            diagnosticFields.Order(StringComparer.Ordinal),
+            RequiredOf(schema).Order(StringComparer.Ordinal));
+        foreach (var (field, expected) in expectedTypes)
+        {
+            Assert.True(schema.Properties.TryGetValue(field, out var property), $"契约缺少字段：{field}");
+            Assert.Equal(expected.Type, property!.Type);
+            Assert.Equal(expected.Format, property.Format);
+            Assert.Equal(expected.Reference, property.Reference?.Id);
+            Assert.False(property.Nullable, $"{field} 只允许省略，不能改成 nullable");
+        }
+        foreach (var field in ownerOnlyFields)
+            Assert.DoesNotContain(field, RequiredOf(schema));
+        Assert.False(schema.AdditionalPropertiesAllowed,
+            "J03 单 DTO 仍必须拒绝白名单外的属性");
+    }
+
+    [Fact]
+    public void AiRequestDetailCompleteAndOmittedEnvelopesPassTheExportedContract()
+    {
+        using var complete = JsonDocument.Parse(J03CompleteResponseJson);
+        using var omitted = JsonDocument.Parse(J03OmittedResponseJson);
+        Assert.Empty(ValidateJ03Response(complete.RootElement));
+        Assert.Empty(ValidateJ03Response(omitted.RootElement));
+
+        string[] ownerOnlyFields =
+        [
+            "attemptNumber", "correlationId", "maxAttempts", "metadataJson", "module", "provider",
+            "requestMessagesJson", "requestPayloadJson", "responseRawJson",
+            "schemaValidationErrorsJson", "sourceObjectId", "sourceObjectType"
+        ];
+        string[] diagnosticFields = ["id", "model", "purpose", "startedAt", "status", "usage"];
+        var completeFields = complete.RootElement.GetProperty("data").EnumerateObject()
+            .Select(property => property.Name).Order(StringComparer.Ordinal).ToArray();
+        var omittedFields = omitted.RootElement.GetProperty("data").EnumerateObject()
+            .Select(property => property.Name).Order(StringComparer.Ordinal).ToArray();
+
+        Assert.Equal(ownerOnlyFields.Concat(diagnosticFields).Order(StringComparer.Ordinal), completeFields);
+        Assert.Equal(diagnosticFields.Order(StringComparer.Ordinal), omittedFields);
+        Assert.All(omitted.RootElement.GetProperty("data").EnumerateObject(),
+            property => Assert.NotEqual(JsonValueKind.Null, property.Value.ValueKind));
+    }
+
+    private static List<string> ValidateJ03Response(JsonElement envelope)
+    {
+        var errors = new List<string>();
+        ValidateSchemaValue(envelope, Schema("AiRequestLogDetailDtoApiResponse"), "$", errors);
+        return errors;
+    }
+
+    private static void ValidateSchemaValue(JsonElement value, OpenApiSchema schema, string path, List<string> errors)
+    {
+        schema = Resolve(schema);
+        if (value.ValueKind == JsonValueKind.Null)
+        {
+            if (!schema.Nullable) errors.Add($"{path}: null 不被契约允许");
+            return;
+        }
+
+        switch (schema.Type)
+        {
+            case "object":
+                if (value.ValueKind != JsonValueKind.Object)
+                {
+                    errors.Add($"{path}: 应为 object，实际为 {value.ValueKind}");
+                    return;
+                }
+                foreach (var required in schema.Required ?? new HashSet<string>())
+                    if (!value.TryGetProperty(required, out _))
+                        errors.Add($"{path}.{required}: 缺少 required 属性");
+                foreach (var property in value.EnumerateObject())
+                {
+                    if (schema.Properties.TryGetValue(property.Name, out var propertySchema))
+                        ValidateSchemaValue(property.Value, propertySchema, $"{path}.{property.Name}", errors);
+                    else if (!schema.AdditionalPropertiesAllowed)
+                        errors.Add($"{path}.{property.Name}: additionalProperties=false");
+                }
+                return;
+            case "array":
+                if (value.ValueKind != JsonValueKind.Array)
+                {
+                    errors.Add($"{path}: 应为 array，实际为 {value.ValueKind}");
+                    return;
+                }
+                var index = 0;
+                foreach (var item in value.EnumerateArray())
+                    ValidateSchemaValue(item, schema.Items, $"{path}[{index++}]", errors);
+                return;
+            case "string":
+                if (value.ValueKind != JsonValueKind.String)
+                {
+                    errors.Add($"{path}: 应为 string，实际为 {value.ValueKind}");
+                    return;
+                }
+                var text = value.GetString() ?? string.Empty;
+                if (schema.Format == "uuid" && !Guid.TryParse(text, out _))
+                    errors.Add($"{path}: 不是合法 uuid");
+                if (schema.Format == "date-time" &&
+                    !DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out _))
+                    errors.Add($"{path}: 不是合法 date-time");
+                var allowed = schema.Enum.OfType<OpenApiString>().Select(item => item.Value).ToHashSet(StringComparer.Ordinal);
+                if (allowed.Count > 0 && !allowed.Contains(text))
+                    errors.Add($"{path}: {text} 不在固定枚举内");
+                return;
+            case "integer":
+                if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt64(out var integer))
+                {
+                    errors.Add($"{path}: 应为 integer，实际为 {value.ValueKind}");
+                    return;
+                }
+                if (schema.Format == "int32" && (integer < int.MinValue || integer > int.MaxValue))
+                    errors.Add($"{path}: 超出 int32 范围");
+                return;
+            case "number":
+                if (value.ValueKind != JsonValueKind.Number || !value.TryGetDecimal(out _))
+                    errors.Add($"{path}: 应为 number，实际为 {value.ValueKind}");
+                return;
+            case "boolean":
+                if (value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                    errors.Add($"{path}: 应为 boolean，实际为 {value.ValueKind}");
+                return;
+            default:
+                errors.Add($"{path}: 契约未声明可校验的类型");
+                return;
+        }
+    }
+
+    private const string J03CompleteResponseJson = """
+        {
+          "code": 0,
+          "message": "success",
+          "data": {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "model": "synthetic-model",
+            "purpose": "ai.text-call",
+            "startedAt": "2026-12-11T05:00:00+00:00",
+            "status": "Succeeded",
+            "usage": {
+              "promptTokens": 7,
+              "completionTokens": 11,
+              "totalTokens": 18,
+              "estimatedCost": 0.000123,
+              "currency": "USD"
+            },
+            "attemptNumber": 1,
+            "correlationId": "j03-correlation",
+            "maxAttempts": 3,
+            "metadataJson": "{\"synthetic\":true}",
+            "module": "system",
+            "provider": "fixture-provider",
+            "requestMessagesJson": "[{\"role\":\"user\",\"content\":\"synthetic\"}]",
+            "requestPayloadJson": "{\"model\":\"synthetic-model\"}",
+            "responseRawJson": "{\"ok\":true}",
+            "schemaValidationErrorsJson": "[]",
+            "sourceObjectId": "synthetic-note",
+            "sourceObjectType": "note"
+          },
+          "timestamp": "2026-12-11T05:00:00+00:00"
+        }
+        """;
+
+    private const string J03OmittedResponseJson = """
+        {
+          "code": 0,
+          "message": "success",
+          "data": {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "model": "synthetic-model",
+            "purpose": "ai.text-call",
+            "startedAt": "2026-12-11T05:00:00+00:00",
+            "status": "Succeeded",
+            "usage": {
+              "promptTokens": 7,
+              "completionTokens": 11,
+              "totalTokens": 18,
+              "estimatedCost": 0.000123,
+              "currency": "USD"
+            }
+          },
+          "timestamp": "2026-12-11T05:00:00+00:00"
+        }
+        """;
+
+    [Fact]
     public void LocalOnlyAsrDestinationsAreOptionalAndNullableWithoutWeakeningOtherProperties()
     {
         var start = Schema("StartNoteAsrRequest");
@@ -578,6 +876,72 @@ public sealed class OpenApiContractShapeTests
                 Assert.False(property.Nullable,
                     $"{schemaName}.{propertyName} 不在真实ASR可空范围，不能被全局放宽");
             }
+    }
+
+    [Fact]
+    public void NoteProcessingPlanAndConsentCaptureTheVisibleAuthorizationSnapshot()
+    {
+        var operation = Document.Paths["/api/v1/native-notes/processing/plan"]
+            .Operations[OperationType.Get];
+        Assert.NotEmpty(operation.Security);
+        Assert.Equal(2, operation.Parameters.Count(parameter =>
+            parameter.In == ParameterLocation.Query && parameter.Required &&
+            parameter.Name is "noteId" or "versionId"));
+
+        var plan = Schema("NoteProcessingPlanDto");
+        foreach (var property in new[]
+                 {
+                     "purpose", "purposeText", "materialScope", "materialScopeText", "costNotice",
+                     "possibleCharge", "authorizationRevision", "standingAuthorizationValid",
+                     "asrRequired", "targets"
+                 })
+            Assert.Contains(property, RequiredOf(plan));
+        Assert.DoesNotContain("standingAuthorizationRevision", RequiredOf(plan));
+
+        var start = Schema("StartNoteProcessingRequest");
+        Assert.Contains("noteId", RequiredOf(start));
+        Assert.Contains("versionId", RequiredOf(start));
+        Assert.Contains("consent", RequiredOf(start));
+        var consent = start.Properties["consent"];
+        Assert.Equal("NoteProcessingConsent", consent.Reference?.Id);
+        Assert.False(consent.Nullable);
+
+        var consentSchema = Schema("NoteProcessingConsent");
+        foreach (var property in new[]
+                 {
+                     "purpose", "materialScope", "costNotice", "possibleChargeAcknowledged",
+                     "confirmed", "authorizationRevision"
+                 })
+            Assert.Contains(property, RequiredOf(consentSchema));
+        Assert.DoesNotContain("standingAuthorizationRevision", RequiredOf(consentSchema));
+
+        var targetSchema = Schema("NoteProcessingTargetDto");
+        Assert.Contains("routeConfigRevision", targetSchema.Properties.Keys);
+        Assert.Contains("routeConsentVersion", targetSchema.Properties.Keys);
+        Assert.DoesNotContain("routeConfigRevision", RequiredOf(targetSchema));
+        Assert.DoesNotContain("routeConsentVersion", RequiredOf(targetSchema));
+        Assert.True(targetSchema.Properties["routeConfigRevision"].Nullable);
+        Assert.True(targetSchema.Properties["routeConsentVersion"].Nullable);
+
+        var status = Schema("NoteProcessingStatusDto");
+        Assert.DoesNotContain("authorization", RequiredOf(status));
+        var authorization = status.Properties["authorization"];
+        Assert.Equal("NoteProcessingAuthorizationDto",
+            Assert.Single(authorization.AllOf).Reference?.Id);
+        Assert.True(authorization.Nullable);
+        Assert.Contains("authorizationRevision", RequiredOf(
+            Schema("NoteProcessingAuthorizationDto")));
+
+        var preferences = Schema("NoteProcessingPreferencesDto");
+        Assert.Contains("currentDefaultTargetRevision", RequiredOf(preferences));
+        Assert.Contains("defaultTargets", RequiredOf(preferences));
+        Assert.DoesNotContain("standingAuthorizationTargetRevision",
+            RequiredOf(preferences));
+
+        Assert.Contains("isCanonicalInitial", RequiredOf(Schema("NoteAsrTaskDto")));
+        Assert.DoesNotContain("canonicalInitialTaskId", RequiredOf(Schema("NoteAsrTaskDto")));
+        Assert.Contains("isCanonicalInitial", RequiredOf(Schema("NoteDerivedTaskDto")));
+        Assert.DoesNotContain("canonicalInitialTaskId", RequiredOf(Schema("NoteDerivedTaskDto")));
     }
 
     private static void AssertNullableConsentWrapper(OpenApiSchema property, string label)
