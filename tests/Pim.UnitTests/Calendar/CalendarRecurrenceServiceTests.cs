@@ -210,6 +210,38 @@ public class CalendarRecurrenceServiceTests
         Assert.Equal(0, await db.Set<EventEntity>().CountAsync(e => e.IsException));
     }
 
+    [Fact]
+    public async Task EditSeries_FromSyntheticOccurrence_ChangesMetadataWithoutMovingMaster()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+        var masterStart = D(2026, 1, 5);
+        var master = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Weekly", null, null, masterStart, masterStart.AddHours(1),
+            "FREQ=WEEKLY;COUNT=4"), default);
+        var occurrenceStart = D(2026, 1, 12);
+        var syntheticId = RecurrenceService.DeriveOccurrenceId(master.Id, occurrenceStart);
+
+        var updated = await svc.UpdateEventAsync(
+            syntheticId,
+            new UpdateEventRequest(
+                cal.Id, "Renamed weekly", null, null,
+                occurrenceStart, occurrenceStart.AddHours(1),
+                "FREQ=WEEKLY;COUNT=4",
+                RecurrenceId: occurrenceStart.ToString("O")),
+            "series",
+            master.Id,
+            default);
+
+        Assert.Equal(master.Id, updated.Id);
+        var persisted = await db.Set<EventEntity>().SingleAsync(e => e.Id == master.Id);
+        Assert.Equal("Renamed weekly", persisted.Title);
+        Assert.Equal(masterStart, persisted.DtStart);
+        Assert.Equal(masterStart.AddHours(1), persisted.DtEnd);
+    }
+
     // delete single -> cancelled exception (scope=this)
     [Fact]
     public async Task DeleteSingle_ScopeThis_CreatesCancelledException()

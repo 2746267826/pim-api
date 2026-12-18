@@ -624,6 +624,11 @@ public class CalendarService
             ?? throw new DomainException(02001, "日程不存在");
         // Fallback: if requested id is synthetic (not found) but originalEventId is master, entity already resolved
         // Normalize recurrenceId from request / query if needed will be handled by caller
+        var syntheticSeriesOccurrence = string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase)
+            && originalEventId == entity.Id
+            && id != entity.Id
+            ? ResolveSeriesOccurrence(entity, request.RecurrenceId)
+            : null;
 
         if (entity.OutlookCalendarBindingId != null)
             throw new DomainException(02009, "Microsoft 日程必须通过确认写回流程修改。");
@@ -933,8 +938,40 @@ public class CalendarService
         entity.Title = request.Title;
         entity.Description = request.Description;
         entity.Location = request.Location;
-        entity.DtStart = normalizedStart;
-        entity.DtEnd = normalizedEnd;
+        if (syntheticSeriesOccurrence is not null && !requestedIsAllDay && !entity.IsAllDay)
+        {
+            var startDelta = normalizedStart - syntheticSeriesOccurrence.OccurrenceStart;
+            var requestedDuration = normalizedEnd - normalizedStart;
+            entity.DtStart += startDelta;
+            entity.DtEnd = entity.DtStart + requestedDuration;
+        }
+        else if (syntheticSeriesOccurrence is not null && requestedIsAllDay && entity.IsAllDay)
+        {
+            var occurrenceStartDate = syntheticSeriesOccurrence.AllDayStartDate;
+            var requestedStartDate = allDayStart ?? occurrenceStartDate;
+            var requestedEndDate = allDayEnd ?? syntheticSeriesOccurrence.AllDayEndDateExclusive;
+            if (!occurrenceStartDate.HasValue || !requestedStartDate.HasValue || !requestedEndDate.HasValue)
+                throw new DomainException(02009, "重复全天事件缺少有效的独立日期范围。");
+
+            var dayDelta = requestedStartDate.Value.DayNumber - occurrenceStartDate.Value.DayNumber;
+            var durationDays = requestedEndDate.Value.DayNumber - requestedStartDate.Value.DayNumber;
+            var masterStartDate = (entity.AllDayStartDate ?? requestedStartDate.Value).AddDays(dayDelta);
+            var masterEndDate = masterStartDate.AddDays(durationDays);
+            var zone = EventTimeZoneResolver.Resolve(
+                    normalizedTimeZone.Id, normalizedTimeZone.SourceId).Zone
+                ?? EventTimeZoneResolver.DisplayZone;
+            entity.DtStart = EventTimeZoneResolver.StartOfLocalDate(
+                masterStartDate, zone, zone.GetUtcOffset(masterStartDate.ToDateTime(TimeOnly.MinValue)));
+            entity.DtEnd = EventTimeZoneResolver.StartOfLocalDate(
+                masterEndDate, zone, zone.GetUtcOffset(masterEndDate.ToDateTime(TimeOnly.MinValue)));
+            allDayStart = masterStartDate;
+            allDayEnd = masterEndDate;
+        }
+        else
+        {
+            entity.DtStart = normalizedStart;
+            entity.DtEnd = normalizedEnd;
+        }
 
         entity.RRule = request.RRule;
         ApplyAllDayFields(entity, requestedIsAllDay, allDayStart, allDayEnd);
@@ -979,6 +1016,25 @@ public class CalendarService
 
         await _db.SaveChangesAsync(ct);
         return EventResponseMapper.Map(entity);
+    }
+
+    private ExpandedEvent? ResolveSeriesOccurrence(EventEntity master, string? recurrenceId)
+    {
+        if (string.IsNullOrWhiteSpace(recurrenceId)
+            || !DateTimeOffset.TryParse(
+                recurrenceId,
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AllowWhiteSpaces | System.Globalization.DateTimeStyles.AdjustToUniversal,
+                out var occurrenceStart))
+        {
+            return null;
+        }
+
+        var duration = master.DtEnd - master.DtStart;
+        var windowStart = occurrenceStart.AddTicks(-1);
+        var windowEnd = occurrenceStart.Add(duration).AddTicks(1);
+        return _recurrence.ExpandEventsV2([master], windowStart, windowEnd)
+            .FirstOrDefault(item => string.Equals(item.RecurrenceId, occurrenceStart.ToString("O"), StringComparison.Ordinal));
     }
 
     public async Task<List<EventEntity>> GetEventEntitiesAsync(
