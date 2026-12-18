@@ -140,6 +140,14 @@ public sealed class FileWriteService
             await using var transaction = await _db.Database.BeginTransactionAsync(token);
             await _db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock({key})", token);
             var entry = _db.Entry(item);
+            if (entry.State == EntityState.Detached)
+            {
+                // A failed attempt clears the tracker before the execution strategy retries.
+                // Reattach before reloading so the retry reads committed database state instead
+                // of trusting the entity values changed by the rolled-back attempt.
+                _db.Attach(item);
+                entry = _db.Entry(item);
+            }
             await entry.ReloadAsync(token);
             if (entry.State == EntityState.Detached || item.ProviderId != provider.Id)
                 throw new DomainException(5104, "文件不存在");
