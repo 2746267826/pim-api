@@ -31,15 +31,16 @@ const versionPath = root + '/versions/' + versionId
 const resultPath = root + '/derived-artifacts/record/versions/manual'
 const taskPath = root + '/asr-tasks'
 const segmentPath = (offset: number) => taskPath + '/current/segments?offset=' + offset + '&limit=20'
+const resultMarkdown = '手动校对的完整记录'
 const manual = {
   versionId: 'manual', author: 'User', sourceVersionId: versionId, isHead: true,
-  contentSha256: 'a'.repeat(64), hasConflict: false,
+  contentSha256: createHash('sha256').update(resultMarkdown).digest('hex'), hasConflict: false,
 }
 const record = {
   artifactId: 'record', kind: 'CompleteRecord', headVersionId: 'manual',
   versions: [{ ...manual, author: 'Model', versionId: 'newer', isHead: false }, manual],
 }
-const result = { ...manual, artifactId: 'record', kind: 'CompleteRecord', contentMarkdown: '手动校对的完整记录' }
+const result = { ...manual, artifactId: 'record', kind: 'CompleteRecord', contentMarkdown: resultMarkdown }
 const task = { noteId: note.id, versionId, taskId: 'current', isCanonicalInitial: true, phase: 'Stopped' }
 const files = [
   { kind: 'Document', path: 'note.json', body: 'document' },
@@ -304,7 +305,11 @@ describe('回收站笔记只读查看', () => {
   })
 
   it('一个结果身份变化时独立显示另一个来源匹配的已生成结果', async () => {
-    const candidate = { ...manual, author: 'Model', versionId: 'draft', isHead: false }
+    const candidateMarkdown = '待核对的独立分析'
+    const candidate = {
+      ...manual, author: 'Model', versionId: 'draft', isHead: false,
+      contentSha256: createHash('sha256').update(candidateMarkdown).digest('hex'),
+    }
     const analysis = {
       artifactId: 'analysis', kind: 'IndependentAnalysis', headVersionId: null,
       versions: [
@@ -315,7 +320,7 @@ describe('回收站笔记只读查看', () => {
     const analysisPath = root + '/derived-artifacts/analysis/versions/draft'
     reply(detailPath(note.id), { ...detail, derivedArtifacts: [record, analysis] })
     reply(resultPath, { ...result, versionId: 'unrelated', contentMarkdown: '其他版本的正文' })
-    reply(analysisPath, { ...candidate, artifactId: 'analysis', kind: analysis.kind, contentMarkdown: '待核对的独立分析' })
+    reply(analysisPath, { ...candidate, artifactId: 'analysis', kind: analysis.kind, contentMarkdown: candidateMarkdown })
     render(page())
     const dialog = await open()
     await dialog.findByText('三月交付原稿')
@@ -325,6 +330,17 @@ describe('回收站笔记只读查看', () => {
     expect(await dialog.findByText('完整记录暂时无法读取。')).toBeTruthy()
     expect(dialog.queryByText('其他版本的正文')).toBeNull()
     expect(paths().slice(3).sort()).toEqual([resultPath, analysisPath].sort())
+  })
+
+  it('整理正文与服务器摘要不一致时不显示该正文', async () => {
+    reply(resultPath, { ...result, contentMarkdown: '被替换的整理正文' })
+    render(page())
+    const dialog = await open()
+    await dialog.findByText('三月交付原稿')
+    await tab('整理结果')
+    expect(await dialog.findByText('完整记录暂时无法读取。')).toBeTruthy()
+    expect(dialog.queryByText('被替换的整理正文')).toBeNull()
+    expect(paths()).toEqual([listPath, detailPath(note.id), versionPath, resultPath])
   })
 
   it.each([404, 409, 410])('清理中或已丢失的回收项返回 %i 时停止后续请求', async (status) => {

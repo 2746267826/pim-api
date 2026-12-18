@@ -89,6 +89,10 @@ export function bindRecycledNoteReader(item: UnifiedRecycleBinItem, session: Bro
         || result.author !== version.author || result.hasConflict !== version.hasConflict) {
         throw new Error('整理结果已变化')
       }
+      if (await sha256Hex(new TextEncoder().encode(result.contentMarkdown)) !== result.contentSha256.toLowerCase()) {
+        throw new Error('整理结果校验失败')
+      }
+      assertActive()
       return result.contentMarkdown
     },
 
