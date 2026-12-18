@@ -59,12 +59,8 @@ public sealed partial class LocalFileStore
                 || entries.Values.Any(entry => entry.PendingPurge == stamp && !ids.Contains(entry.Id)))
                 throw new DomainException(40901, "待清理的文件范围已变化，请核实原回收组");
 
-            var referenced = entries.Values
-                .Where(entry => !ids.Contains(entry.Id) && entry.BlobKey is not null)
-                .Select(entry => entry.BlobKey!)
-                .ToHashSet(StringComparer.Ordinal);
-            await LocalFileGrants.AddPendingUploadReferencesAsync(
-                Binaries, userId, referenced, _clock.GetUtcNow(), ct);
+            var referenced = await ReferencedBlobsAsync(userId,
+                entries.Values.Where(entry => !ids.Contains(entry.Id)), ct);
             var keys = members.Where(entry => entry.BlobKey is not null)
                 .Select(entry => entry.BlobKey!)
                 .Except(referenced, StringComparer.Ordinal)
@@ -87,6 +83,17 @@ public sealed partial class LocalFileStore
             }
             return keys;
         }, false, ct);
+
+    private async Task<HashSet<string>> ReferencedBlobsAsync(Guid userId,
+        IEnumerable<LocalFileEntry> retained, CancellationToken ct)
+    {
+        var referenced = retained.Where(entry => entry.BlobKey is not null)
+            .Select(entry => entry.BlobKey!)
+            .ToHashSet(StringComparer.Ordinal);
+        await LocalFileGrants.AddPendingUploadReferencesAsync(
+            Binaries, userId, referenced, _clock.GetUtcNow(), ct);
+        return referenced;
+    }
 
     /// <summary>Only a committed receipt for this root and generation may retire its handles.</summary>
     public Task CompletePurgeAsync(Guid userId, Guid providerId, Guid itemId, DateTimeOffset deletedAt,
