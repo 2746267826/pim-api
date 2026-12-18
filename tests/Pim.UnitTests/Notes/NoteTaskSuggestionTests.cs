@@ -1,9 +1,11 @@
+using System.Data.Common;
 using System.Net;
 using System.Text;
 using System.Text.Json;
 using Hangfire;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Pim.Core.Ai;
@@ -13,6 +15,7 @@ using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Notes;
+using Pim.Infrastructure.Operations;
 using Pim.Infrastructure.Secrets;
 using Pim.Module.Calendar.Entities;
 using Pim.Module.Calendar.Services;
@@ -131,10 +134,10 @@ public sealed class NoteTaskSuggestionTests
     public async Task RecycleDuringSourceReadPreventsPersistingTheExtractionSnapshot()
     {
         await using var harness = await Harness.CreateAsync("test_note_suggestion_recycle_read");
-        var material = NoteDerivedFixture.CreateMaterial(withAudio: false, withVisuals: false);
-        await NoteDerivedFixture.UploadAsync(harness.Materials, harness.Owner, material);
-        harness.Source.NoteId = material.NoteId;
-        harness.Source.BeforeReturn = () => harness.Materials.SoftDeleteAsync(harness.Owner, material.NoteId);
+        var noteId = await harness.UploadNoteAsync();
+        await using var other = harness.NewContext();
+        var recycle = harness.NewRecycleService(other);
+        harness.Source.BeforeReturn = () => recycle.SoftDeleteAsync(harness.Owner, noteId);
 
         var error = await Assert.ThrowsAsync<DomainException>(() =>
             harness.Service.StartExtractionAsync(harness.Request(), default));
@@ -146,32 +149,334 @@ public sealed class NoteTaskSuggestionTests
     }
 
     [SkippableFact]
-    public async Task RecycleDuringExtractionKeepsTheCallReceiptWithoutPublishingDrafts()
+    public async Task PurgeDuringSourceReadCannotResurrectAnExtractionAfterTheLedgerIsRemoved()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_suggestion_purge_read");
+        var noteId = await harness.UploadNoteAsync();
+        await using var other = harness.NewContext();
+        var recycle = harness.NewRecycleService(other);
+        harness.Source.BeforeReturn = async () =>
+        {
+            var deleted = await recycle.SoftDeleteAsync(harness.Owner, noteId);
+            await recycle.PurgeAsync(harness.Owner, noteId, deleted.DeletedAt);
+        };
+
+        var error = await Assert.ThrowsAsync<DomainException>(() =>
+            harness.Service.StartExtractionAsync(harness.Request(), default));
+
+        Assert.Equal(40901, error.ErrorCode);
+        Assert.Equal(RecycleBinPurgePhases.Completed,
+            (await harness.AdminDb.RecycleBinPurgeIntents.AsNoTracking().SingleAsync()).Phase);
+        Assert.Empty(await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>().ToListAsync());
+        Assert.Equal(0, harness.Wire.Calls);
+    }
+
+    [SkippableFact]
+    public async Task RecycleWaitsForAnUncommittedEnqueueWithoutHoldingTheMaterialLedger()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_suggestion_enqueue");
+        var noteId = await harness.UploadNoteAsync();
+        var pause = new PauseEnqueueCommit();
+        await using var writing = harness.NewContext(pause);
+        await using var other = harness.NewContext();
+        var recycle = harness.NewRecycleService(other);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = timeout.Token;
+        var enqueue = harness.NewService(writing).StartExtractionAsync(harness.Request(), ct);
+        await pause.Ready.Task.WaitAsync(ct);
+        var deleting = recycle.SoftDeleteAsync(harness.Owner, noteId, ct);
+        try
+        {
+            while (await harness.Materials.GetMcpNoteStatusAsync(harness.Owner, noteId, ct) != "Recycled")
+                await Task.Delay(10, ct);
+            Assert.False(deleting.IsCompleted);
+        }
+        finally
+        {
+            pause.Resume.TrySetResult();
+        }
+
+        var extraction = await enqueue;
+        var deleted = await deleting;
+        await recycle.RestoreAsync(harness.Owner, noteId, deleted.DeletedAt, ct);
+        await harness.Job.RunQueuedAsync(ct);
+        var stopped = await harness.Service.GetExtractionAsync(extraction.Id, ct);
+        Assert.Equal(NoteTaskSuggestionExtractionStatusDto.Failed, stopped.Status);
+        Assert.Equal("note_recycled", stopped.ErrorCode);
+        Assert.Equal(0, harness.Wire.Calls);
+    }
+
+    [SkippableFact]
+    public async Task RecycleThenImmediateRestoreStopsQueuedAndUnsentStaleWorkUntilANewRequest()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_suggestion_stop_queue");
+        var noteId = await harness.UploadNoteAsync();
+        var request = harness.Request();
+        var queued = await harness.Service.StartExtractionAsync(request, default);
+        var orphan = await harness.Service.StartExtractionAsync(harness.Request(), default);
+        var stale = await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>()
+            .SingleAsync(x => x.Id == orphan.Id);
+        stale.Status = NoteTaskSuggestionExtractionStatuses.Running;
+        stale.UpdatedAt = DateTimeOffset.UtcNow.AddMinutes(-6);
+        await harness.AdminDb.SaveChangesAsync();
+
+        await using var other = harness.NewContext();
+        var recycle = harness.NewRecycleService(other);
+        var deleted = await recycle.SoftDeleteAsync(harness.Owner, noteId);
+        var stopped = await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking()
+            .SingleAsync(x => x.Id == queued.Id);
+        Assert.Equal(NoteTaskSuggestionExtractionStatuses.Failed, stopped.Status);
+        Assert.Equal("note_recycled", stopped.ErrorCode);
+        Assert.NotNull(stopped.FinishedAt);
+        Assert.NotEqual(queued.Revision, stopped.Revision);
+        Assert.Equal(0, stopped.AttemptCount);
+        Assert.Equal(40901, (await Assert.ThrowsAsync<DomainException>(() =>
+            harness.Service.StartExtractionAsync(request, default))).ErrorCode);
+        Assert.Equal(40901, (await Assert.ThrowsAsync<DomainException>(() =>
+            harness.Service.StartExtractionAsync(harness.Request(), default))).ErrorCode);
+        await recycle.RestoreAsync(harness.Owner, noteId, deleted.DeletedAt);
+
+        await using var restarted = harness.NewContext();
+        var job = harness.NewJob(restarted);
+        await job.RunAsync(harness.Owner, queued.Id, default);
+        await job.RunQueuedAsync(default);
+        var replay = await harness.Service.StartExtractionAsync(request, default);
+        Assert.Equal(queued.Id, replay.Id);
+        Assert.Equal(NoteTaskSuggestionExtractionStatusDto.Failed, replay.Status);
+        var recovered = await harness.Service.GetExtractionAsync(orphan.Id, default);
+        Assert.Equal("note_recycled", recovered.ErrorCode);
+        Assert.Equal(NoteTaskSuggestionExtractionStatusDto.Failed, recovered.Status);
+        Assert.Empty(await harness.AdminDb.AiRequestLogs.ToListAsync());
+        Assert.Equal(0, harness.Wire.Calls);
+
+        var manual = await harness.Service.StartExtractionAsync(harness.Request(), default);
+        await job.RunQueuedAsync(default);
+        Assert.Equal(NoteTaskSuggestionExtractionStatusDto.Succeeded,
+            (await harness.Service.GetExtractionAsync(manual.Id, default)).Status);
+        Assert.Equal(1, harness.Wire.Calls);
+    }
+
+    [SkippableFact]
+    public async Task RecycleAndRestoreAfterClaimBeforeProviderDispatchRejectsTheOriginalSend()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_suggestion_stop_dispatch");
+        var noteId = await harness.UploadNoteAsync();
+        var extraction = await harness.Service.StartExtractionAsync(harness.Request(), default);
+        await using var other = harness.NewContext();
+        var recycle = harness.NewRecycleService(other);
+
+        await harness.RunPausedAsync(extraction.Id, async ct =>
+        {
+            var deleted = await recycle.SoftDeleteAsync(harness.Owner, noteId, ct);
+            await recycle.RestoreAsync(harness.Owner, noteId, deleted.DeletedAt, ct);
+            Assert.Equal("Active", await harness.Materials.GetMcpNoteStatusAsync(harness.Owner, noteId, ct));
+        }, beforeDispatch: true);
+
+        await harness.Job.RunQueuedAsync(default);
+        var stopped = await harness.Service.GetExtractionAsync(extraction.Id, default);
+        Assert.Equal(NoteTaskSuggestionExtractionStatusDto.Failed, stopped.Status);
+        Assert.Equal("note_recycled", stopped.ErrorCode);
+        var log = await harness.AdminDb.AiRequestLogs.AsNoTracking().SingleAsync();
+        Assert.Equal(log.Id, stopped.AiCallLogId);
+        Assert.Equal("cancelled", log.Status);
+        using var metadata = JsonDocument.Parse(log.MetadataJson!);
+        Assert.False(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
+        Assert.Equal(0, harness.Wire.Calls);
+    }
+
+    [SkippableFact]
+    public async Task RecycleDuringExtractionKeepsTheSuccessfulLateReplyOnTheOriginalNote()
     {
         await using var harness = await Harness.CreateAsync("test_note_suggestion_recycle_result");
-        var material = NoteDerivedFixture.CreateMaterial(withAudio: false, withVisuals: false);
-        await NoteDerivedFixture.UploadAsync(harness.Materials, harness.Owner, material);
-        harness.Source.NoteId = material.NoteId;
+        var noteId = await harness.UploadNoteAsync();
         var extraction = await harness.Service.StartExtractionAsync(harness.Request(), default);
         harness.Wire.Reply =
             """{"suggestions":[{"title":"迟到的建议","description":null,"priority":5,"due":null}]}""";
-        harness.Wire.BeforeReply = async () =>
+        await using var other = harness.NewContext();
+        var recycle = harness.NewRecycleService(other);
+        await harness.RunPausedAsync(extraction.Id, async ct =>
         {
-            await harness.Materials.SoftDeleteAsync(harness.Owner, material.NoteId);
-            await using var other = harness.NewContext();
-            await harness.NewJob(other).RunAsync(harness.Owner, extraction.Id, default);
-            var active = await other.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking().SingleAsync();
+            var deleted = await recycle.SoftDeleteAsync(harness.Owner, noteId, ct);
+            var blocked = await Assert.ThrowsAsync<DomainException>(() =>
+                recycle.PurgeAsync(harness.Owner, noteId, deleted.DeletedAt, ct));
+            Assert.Equal(40901, blocked.ErrorCode);
+            Assert.Contains("任务建议", blocked.Message);
+            await harness.NewJob(other).RunAsync(harness.Owner, extraction.Id, ct);
+            var active = await other.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking().SingleAsync(ct);
             Assert.Equal(NoteTaskSuggestionExtractionStatuses.Running, active.Status);
-        };
-
-        await harness.Job.RunAsync(harness.Owner, extraction.Id, default);
+            Assert.Equal(1, active.AttemptCount);
+            // A stale dispatcher may reconcile the same receipt while the original call is still live.
+            await other.Set<NoteTaskSuggestionExtractionEntity>().Where(x => x.Id == extraction.Id)
+                .ExecuteUpdateAsync(update => update.SetProperty(x => x.UpdatedAt,
+                    DateTimeOffset.UtcNow.AddMinutes(-6)), ct);
+            await harness.NewJob(other).RunQueuedAsync(ct);
+            var reconciled = await other.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking().SingleAsync(ct);
+            Assert.Equal(2, reconciled.AttemptCount);
+            Assert.Equal(active.Revision, reconciled.Revision);
+        });
 
         var stored = await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking().SingleAsync();
-        Assert.Equal(NoteTaskSuggestionExtractionStatuses.Failed, stored.Status);
-        Assert.Equal("note_recycled", stored.ErrorCode);
+        Assert.Equal(NoteTaskSuggestionExtractionStatuses.Succeeded, stored.Status);
+        Assert.Null(stored.ErrorCode);
+        Assert.Equal(1, stored.SuggestionCount);
         Assert.Equal((await harness.AdminDb.AiRequestLogs.SingleAsync()).Id, stored.AiCallLogId);
-        Assert.Empty(await harness.AdminDb.Set<NoteTaskSuggestionEntity>().ToListAsync());
+        var draft = await harness.AdminDb.Set<NoteTaskSuggestionEntity>().AsNoTracking().SingleAsync();
+        Assert.Equal(extraction.Id, draft.ExtractionId);
+        Assert.Equal(noteId, draft.NoteId);
+        Assert.Equal("Recycled", await harness.Materials.GetMcpNoteStatusAsync(harness.Owner, noteId));
+        Assert.Empty((await harness.Service.ListAsync(null, null, default)).Items);
+        Assert.Empty((await harness.Service.ListAsync(noteId, null, default)).Items);
+        Assert.Equal(40401, (await Assert.ThrowsAsync<DomainException>(() =>
+            harness.Service.GetExtractionAsync(extraction.Id, default))).ErrorCode);
+        Assert.Equal(40401, (await Assert.ThrowsAsync<DomainException>(() =>
+            harness.Service.GetAsync(draft.Id, default))).ErrorCode);
+
+        await recycle.RestoreAsync(harness.Owner, noteId);
+        Assert.Equal("迟到的建议", (await harness.Service.GetAsync(draft.Id, default)).Title);
+        Assert.Equal(NoteTaskSuggestionExtractionStatusDto.Succeeded,
+            (await harness.Service.GetExtractionAsync(extraction.Id, default)).Status);
+        Assert.Equal(draft.Id, Assert.Single((await harness.Service.ListAsync(noteId,
+            NoteTaskSuggestionStatusDto.Draft, default)).Items).Id);
+        await harness.Job.RunQueuedAsync(default);
         Assert.Equal(1, harness.Wire.Calls);
+    }
+
+    [SkippableFact]
+    public async Task RestartReconcilesTheSuccessfulReceiptOnARecycledNoteWithoutAnotherSend()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_suggestion_reconcile");
+        var noteId = await harness.UploadNoteAsync();
+        var extraction = await harness.Service.StartExtractionAsync(harness.Request(), default);
+        await using var other = harness.NewContext();
+        var recycle = harness.NewRecycleService(other);
+        using var stopWorker = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await using (var worker = harness.NewContext(new CancelDraftWrite(stopWorker)))
+        {
+            harness.Wire.Reply = """{"suggestions":[{"title":"核对成功回执","priority":5}]}""";
+            harness.Wire.BeforeReply = () => recycle.SoftDeleteAsync(harness.Owner, noteId, stopWorker.Token);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                harness.NewJob(worker).RunAsync(harness.Owner, extraction.Id, stopWorker.Token));
+            harness.Wire.BeforeReply = null;
+        }
+
+        var log = await harness.AdminDb.AiRequestLogs.AsNoTracking().SingleAsync();
+        Assert.Equal("succeeded", log.Status);
+        Assert.Empty(await harness.AdminDb.Set<NoteTaskSuggestionEntity>().ToListAsync());
+        var stale = await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>().SingleAsync();
+        Assert.Equal(NoteTaskSuggestionExtractionStatuses.Running, stale.Status);
+        Assert.Equal("note_recycled", stale.ErrorCode);
+        stale.UpdatedAt = DateTimeOffset.UtcNow.AddMinutes(-6);
+        await harness.AdminDb.SaveChangesAsync();
+
+        await using var restarted = harness.NewContext();
+        await harness.NewJob(restarted).RunQueuedAsync(default);
+        var recovered = await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking().SingleAsync();
+        Assert.Equal(NoteTaskSuggestionExtractionStatuses.Succeeded, recovered.Status);
+        Assert.Equal(log.Id, recovered.AiCallLogId);
+        Assert.Single(await harness.AdminDb.AiRequestLogs.ToListAsync());
+        Assert.Equal(1, harness.Wire.Calls);
+        Assert.Empty((await harness.Service.ListAsync(null, null, default)).Items);
+        await recycle.RestoreAsync(harness.Owner, noteId);
+        var draft = Assert.Single((await harness.Service.ListAsync(null, null, default)).Items);
+        Assert.Equal("核对成功回执", draft.Title);
+        Assert.Equal(extraction.Id, draft.ExtractionId);
+    }
+
+    [SkippableFact]
+    public async Task PermanentCleanupFenceRejectsBothLateDraftsAndFailureCheckpoints()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_suggestion_purge_fence");
+        await using var other = harness.NewContext();
+        var recycle = harness.NewRecycleService(other);
+        foreach (var reply in new[] { """{"suggestions":[{"title":"清理后的建议","priority":5}]}""", "not-json" })
+        {
+            var noteId = await harness.UploadNoteAsync();
+            var extraction = await harness.Service.StartExtractionAsync(harness.Request(), default);
+            harness.Wire.Reply = reply;
+            await harness.RunPausedAsync(extraction.Id, async ct =>
+            {
+                var deleted = await recycle.SoftDeleteAsync(harness.Owner, noteId, ct);
+                // Simulate a cleanup that already owns the ledger when a worker returns.
+                await harness.Materials.MarkPurgeStartedAsync(harness.Owner, noteId, deleted.DeletedAt, ct);
+                var blocked = await Assert.ThrowsAsync<DomainException>(() =>
+                    recycle.PurgeAsync(harness.Owner, noteId, deleted.DeletedAt, ct));
+                Assert.Equal(40901, blocked.ErrorCode);
+                Assert.Contains("模型调用", blocked.Message);
+            });
+
+            var stored = await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking()
+                .SingleAsync(x => x.Id == extraction.Id);
+            Assert.Equal(NoteTaskSuggestionExtractionStatuses.Running, stored.Status);
+            Assert.Equal("note_recycled", stored.ErrorCode);
+            Assert.Null(stored.AiCallLogId);
+            Assert.Null(stored.FinishedAt);
+            Assert.Empty(await harness.AdminDb.Set<NoteTaskSuggestionEntity>().ToListAsync());
+
+            await recycle.PurgeAsync(harness.Owner, noteId);
+            Assert.Empty(await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>().ToListAsync());
+            Assert.Empty(await harness.AdminDb.AiRequestLogs.ToListAsync());
+        }
+        Assert.Equal(2, harness.Wire.Calls);
+    }
+
+    [SkippableFact]
+    public async Task RecycleHidesSuggestionsAndBlocksEditsButAdoptedTasksAndEventsSurvivePurge()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_suggestion_recycle_adoption");
+        var unrelated = await harness.CreateSuggestionAsync("其他笔记的建议");
+        var noteId = await harness.UploadNoteAsync();
+        var extraction = await harness.Service.StartExtractionAsync(harness.Request(), default);
+        harness.Wire.Reply = """
+            {"suggestions":[
+              {"kind":"Task","title":"已采用任务","priority":5},
+              {"kind":"Event","title":"已采用日程","priority":5,"start":"2026-12-03T09:00:00Z",
+               "end":"2026-12-03T10:00:00Z","timeZoneId":"UTC"},
+              {"kind":"Task","title":"待处理建议","priority":5}
+            ]}
+            """;
+        await harness.Job.RunAsync(harness.Owner, extraction.Id, default);
+        var items = (await harness.Service.ListAsync(noteId, null, default)).Items;
+        Assert.Equal(3, items.Count);
+        var confirm = new ConfirmNoteTaskSuggestionRequest(Guid.NewGuid(), items[0].Revision);
+        var task = await harness.Service.ConfirmAsync(items[0].Id, confirm, default);
+        var calendarEvent = await harness.Service.ConfirmAsync(items[1].Id,
+            new(Guid.NewGuid(), items[1].Revision), default);
+        var draft = items[2];
+        await using var other = harness.NewContext();
+        var recycle = harness.NewRecycleService(other);
+        var deleted = await recycle.SoftDeleteAsync(harness.Owner, noteId);
+
+        var visible = await harness.Service.ListAsync(null, NoteTaskSuggestionStatusDto.Draft, default);
+        Assert.Equal(1, visible.Total);
+        Assert.Equal(unrelated.Id, Assert.Single(visible.Items).Id);
+        Assert.Empty((await harness.Service.ListAsync(null, NoteTaskSuggestionStatusDto.Confirmed, default)).Items);
+        Assert.Empty((await harness.Service.ListAsync(noteId, null, default)).Items);
+        Assert.Equal(40401, (await Assert.ThrowsAsync<DomainException>(() =>
+            harness.Service.GetAsync(task.Id, default))).ErrorCode);
+        Assert.Equal(40901, (await Assert.ThrowsAsync<DomainException>(() => harness.Service.UpdateAsync(
+            draft.Id, new(draft.Revision, "越过回收状态", null, 5, null, null, null), default))).ErrorCode);
+        Assert.Equal(40901, (await Assert.ThrowsAsync<DomainException>(() =>
+            harness.Service.DismissAsync(draft.Id, new(draft.Revision), default))).ErrorCode);
+        Assert.Equal(40901, (await Assert.ThrowsAsync<DomainException>(() => harness.Service.ConfirmAsync(
+            draft.Id, new(Guid.NewGuid(), draft.Revision), default))).ErrorCode);
+        Assert.Equal(40901, (await Assert.ThrowsAsync<DomainException>(() =>
+            harness.Service.ConfirmAsync(task.Id, confirm, default))).ErrorCode);
+
+        await recycle.RestoreAsync(harness.Owner, noteId, deleted.DeletedAt);
+        Assert.Equal(draft.Revision, (await harness.Service.GetAsync(draft.Id, default)).Revision);
+        Assert.Equal(task.TaskId, (await harness.Service.GetAsync(task.Id, default)).TaskId);
+        Assert.Equal(calendarEvent.EventId, (await harness.Service.GetAsync(calendarEvent.Id, default)).EventId);
+        deleted = await recycle.SoftDeleteAsync(harness.Owner, noteId);
+        await recycle.PurgeAsync(harness.Owner, noteId, deleted.DeletedAt);
+
+        Assert.Equal(task.TaskId, (await harness.AdminDb.Set<TaskEntity>().AsNoTracking().SingleAsync()).Id);
+        Assert.Equal(calendarEvent.EventId, (await harness.AdminDb.Set<EventEntity>().AsNoTracking().SingleAsync()).Id);
+        Assert.Equal(unrelated.Id, (await harness.AdminDb.Set<NoteTaskSuggestionEntity>()
+            .AsNoTracking().SingleAsync()).Id);
+        Assert.Equal(unrelated.ExtractionId, (await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>()
+            .AsNoTracking().SingleAsync()).Id);
+        Assert.Equal(unrelated.ExtractionId, (await harness.AdminDb.AiRequestLogs.AsNoTracking()
+            .SingleAsync()).ClientRequestId);
     }
 
     [SkippableFact]
@@ -1897,19 +2202,13 @@ public sealed class NoteTaskSuggestionTests
             Source = source;
             Wire = wire;
             Profile = profile;
-            var calendar = CreateCalendarService(db);
             Materials = new NoteMaterialUploadStore(Options.Create(new NoteMaterialUploadOptions
             {
                 StorageRoot = _storageRoot
             }));
-            var calls = new AiTextCallService(db, secrets, new AiProfileChatClientFactory(wire),
-                currentUser, new AiTextCallGate());
-            Service = new NoteTaskSuggestionService(db, currentUser, source, calendar,
-                TimeProvider.System, NullLogger<NoteTaskSuggestionService>.Instance, jobs, Materials);
-            Job = new NoteTaskSuggestionExtractionJob(db, calendar,
-                new AiTextNoteTaskSuggestionModelClient(calls),
-                TimeProvider.System,
-                NullLogger<NoteTaskSuggestionExtractionJob>.Instance, Materials);
+            Service = new NoteTaskSuggestionService(db, currentUser, source, CreateCalendarService(db),
+                TimeProvider.System, NullLogger<NoteTaskSuggestionService>.Instance, Materials, jobs);
+            Job = NewJob(db);
         }
 
         public Guid Owner { get; }
@@ -2010,7 +2309,29 @@ public sealed class NoteTaskSuggestionTests
 
         public PimDbContext NewContext() => new(_options, _currentUser);
 
+        public PimDbContext NewContext(IInterceptor interceptor) => new(
+            new DbContextOptionsBuilder<PimDbContext>(_options).AddInterceptors(interceptor).Options,
+            _currentUser);
+
         public PimDbContext NewContextFor(Guid owner) => new(_options, new FakeUser(owner));
+
+        public async Task<Guid> UploadNoteAsync()
+        {
+            var material = NoteDerivedFixture.CreateMaterial(withAudio: false, withVisuals: false);
+            await NoteDerivedFixture.UploadAsync(Materials, Owner, material);
+            Source.NoteId = material.NoteId;
+            Source.ArtifactId = Guid.NewGuid();
+            Source.ArtifactVersionId = Guid.NewGuid();
+            return material.NoteId;
+        }
+
+        public NativeNoteRecycleService NewRecycleService(PimDbContext db)
+        {
+            var options = Options.Create(new NoteMaterialUploadOptions { StorageRoot = _storageRoot });
+            return new NativeNoteRecycleService(db, Materials,
+                new NoteDerivedStore(options, materials: Materials), new NoteAsrTaskStore(options, Materials),
+                new AuditLogService(db), purgeContributors: [new NoteTaskSuggestionPurgeContributor(db, Materials)]);
+        }
 
         public CalendarService NewCalendarService(PimDbContext db, Guid owner) => new(
             db,
@@ -2029,8 +2350,8 @@ public sealed class NoteTaskSuggestionTests
                 CreateCalendarService(db),
                 TimeProvider.System,
                 NullLogger<NoteTaskSuggestionService>.Instance,
-                dispatchAvailable ? new RecordingJobs() : null,
-                Materials);
+                Materials,
+                dispatchAvailable ? new RecordingJobs() : null);
         }
 
         public async Task<NoteTaskSuggestionDto> CreateSuggestionAsync(
@@ -2085,12 +2406,41 @@ public sealed class NoteTaskSuggestionTests
             throw new TimeoutException("Extraction job did not claim before the test deadline");
         }
 
+        public async Task RunPausedAsync(Guid extractionId, Func<CancellationToken, Task> whilePaused,
+            bool beforeDispatch = false)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task Pause()
+            {
+                paused.TrySetResult();
+                return resume.Task.WaitAsync(timeout.Token);
+            }
+
+            if (beforeDispatch) Wire.BeforeDispatch = Pause;
+            else Wire.BeforeReply = Pause;
+            var run = Job.RunAsync(Owner, extractionId, timeout.Token);
+            try
+            {
+                await paused.Task.WaitAsync(timeout.Token);
+                await whilePaused(timeout.Token);
+            }
+            finally
+            {
+                Wire.BeforeDispatch = null;
+                Wire.BeforeReply = null;
+                resume.TrySetResult();
+                await run;
+            }
+        }
+
         public NoteTaskSuggestionExtractionJob NewJob(PimDbContext db)
         {
             var calls = new AiTextCallService(db, _secrets, new AiProfileChatClientFactory(Wire),
                 _currentUser, new AiTextCallGate());
             return new NoteTaskSuggestionExtractionJob(db, CreateCalendarService(db),
-                new AiTextNoteTaskSuggestionModelClient(calls),
+                new AiTextNoteTaskSuggestionModelClient(calls, db, Materials),
                 TimeProvider.System,
                 NullLogger<NoteTaskSuggestionExtractionJob>.Instance, Materials);
         }
@@ -2114,6 +2464,36 @@ public sealed class NoteTaskSuggestionTests
             await Db.DisposeAsync();
             await _database.DisposeAsync();
             if (Directory.Exists(_storageRoot)) Directory.Delete(_storageRoot, recursive: true);
+        }
+    }
+
+    private sealed class PauseEnqueueCommit : DbTransactionInterceptor
+    {
+        public TaskCompletionSource Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<InterceptionResult> TransactionCommittingAsync(
+            DbTransaction transaction, TransactionEventData eventData, InterceptionResult result,
+            CancellationToken cancellationToken = default)
+        {
+            Ready.TrySetResult();
+            await Resume.Task.WaitAsync(cancellationToken);
+            return result;
+        }
+    }
+
+    private sealed class CancelDraftWrite(CancellationTokenSource stopWorker) : SaveChangesInterceptor
+    {
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context!.ChangeTracker.Entries<NoteTaskSuggestionEntity>()
+                .Any(entry => entry.State == EntityState.Added))
+            {
+                stopWorker.Cancel();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            return ValueTask.FromResult(result);
         }
     }
 
@@ -2165,12 +2545,28 @@ public sealed class NoteTaskSuggestionTests
     {
         public string Reply { get; set; } = """{"suggestions":[]}""";
         public TimeSpan Delay { get; set; }
+        public Func<Task>? BeforeDispatch { get; set; }
         public Func<Task>? BeforeReply { get; set; }
         public int Calls => Volatile.Read(ref _calls);
         public string? LastRequestBody { get; private set; }
 
-        public HttpClient CreateClient(string name) =>
-            new(new AiTextResponseLimitHandler { InnerHandler = new Handler(this) });
+        public HttpClient CreateClient(string name)
+        {
+            var transport = new AiTextResponseLimitHandler { InnerHandler = new Handler(this) };
+            return BeforeDispatch is { } pause
+                ? new HttpClient(new BeforeDispatchHandler(pause) { InnerHandler = transport })
+                : new HttpClient(transport);
+        }
+
+        private sealed class BeforeDispatchHandler(Func<Task> pause) : DelegatingHandler
+        {
+            protected override async Task<HttpResponseMessage> SendAsync(
+                HttpRequestMessage request, CancellationToken ct)
+            {
+                await pause();
+                return await base.SendAsync(request, ct);
+            }
+        }
 
         private sealed class Handler(Wire owner) : HttpMessageHandler
         {

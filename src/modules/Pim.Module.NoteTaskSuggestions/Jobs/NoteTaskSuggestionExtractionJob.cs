@@ -20,26 +20,31 @@ internal sealed class NoteTaskSuggestionExtractionJob(
     INoteTaskSuggestionModelClient model,
     TimeProvider timeProvider,
     ILogger<NoteTaskSuggestionExtractionJob> logger,
-    NoteMaterialUploadStore? materials = null)
+    NoteMaterialUploadStore materials)
 {
+    private static readonly TimeSpan ClaimLifetime = TimeSpan.FromMinutes(5);
+
+    private IQueryable<NoteTaskSuggestionExtractionEntity> PendingExtractions(DateTimeOffset staleBefore) =>
+        db.Set<NoteTaskSuggestionExtractionEntity>()
+            .Where(x => x.Status == NoteTaskSuggestionExtractionStatuses.Queued ||
+                (x.Status == NoteTaskSuggestionExtractionStatuses.Running && x.UpdatedAt < staleBefore));
+
     [AutomaticRetry(Attempts = 0)]
     public async Task RunAsync(Guid owner, Guid extractionId, CancellationToken ct)
     {
-        var extraction = await db.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking()
-            .SingleOrDefaultAsync(x => x.Id == extractionId && x.UserId == owner, ct);
-        if (extraction is null ||
-            extraction.Status is NoteTaskSuggestionExtractionStatuses.Succeeded or
-                NoteTaskSuggestionExtractionStatuses.Failed)
-            return;
+        var staleBefore = timeProvider.GetUtcNow() - ClaimLifetime;
+        var pending = await PendingExtractions(staleBefore).AsNoTracking()
+            .Where(x => x.Id == extractionId && x.UserId == owner)
+            .Select(x => new { x.NoteId, x.Revision })
+            .SingleOrDefaultAsync(ct);
+        if (pending is null) return;
+        var revision = pending.Revision;
         Guid? logId = null;
         try
         {
-            if (!await TryClaimAsync(extraction, ct)) return;
-            var claimed = await db.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking()
-                .SingleOrDefaultAsync(x => x.Id == extractionId && x.UserId == owner, ct);
-            if (claimed is null || claimed.Status != NoteTaskSuggestionExtractionStatuses.Running)
-                return;
-            extraction = claimed;
+            var extraction = await TryClaimAsync(owner, extractionId, pending.NoteId, revision, staleBefore, ct);
+            if (extraction is null) return;
+            revision = extraction.Revision;
             var result = await model.ExtractAsync(owner, extraction, ct);
             logId = result.LogId;
             if (result.Status == AiRequestStatus.Running)
@@ -65,8 +70,6 @@ internal sealed class NoteTaskSuggestionExtractionJob(
                 return;
             }
 
-            await using var lifecycle = materials is null ? null :
-                await materials.LockActiveNoteAsync(owner, extraction.NoteId, ct);
             await PersistSuccessAsync(
                 owner, extractionId, extraction.NoteId, extraction.Revision,
                 result.LogId, drafts, ct);
@@ -77,16 +80,9 @@ internal sealed class NoteTaskSuggestionExtractionJob(
         }
         catch (DomainException error)
         {
-            if (error.ErrorCode == 40901 && await IsRecycledAsync(owner, extraction.NoteId, ct))
-            {
-                await FailAsync(owner, extractionId, extraction.NoteId, logId, "note_recycled",
-                    "笔记在回收站，任务建议提取已停止；恢复后需手动重新发起",
-                    extraction.Revision, ct);
-                return;
-            }
-            await FailAsync(owner, extractionId, extraction.NoteId, logId,
+            await FailAsync(owner, extractionId, pending.NoteId, logId,
                 error.ErrorCode == 40901 ? "destination_changed" : "extraction_blocked",
-                error.Message, extraction.Revision, ct);
+                error.Message, revision, ct);
         }
         catch (Exception error) when (
             error is DbUpdateException or IOException or InvalidDataException or
@@ -94,44 +90,58 @@ internal sealed class NoteTaskSuggestionExtractionJob(
         {
             logger.LogWarning(error,
                 "Task suggestion extraction {ExtractionId} failed at a durable checkpoint", extractionId);
-            await FailAsync(owner, extractionId, extraction.NoteId, null, "checkpoint_failed",
+            await FailAsync(owner, extractionId, pending.NoteId, logId, "checkpoint_failed",
                 "任务建议提取检查点写入失败；不会自动重发，请核对后新建请求",
-                extraction.Revision, ct);
+                revision, ct);
         }
     }
 
-    private async Task<bool> TryClaimAsync(NoteTaskSuggestionExtractionEntity extraction, CancellationToken ct)
-    {
-        var now = timeProvider.GetUtcNow();
-        var staleRunningBefore = now.AddMinutes(-5);
-        // A second dispatcher must not mark someone else's live call as failed on recycle.
-        if (extraction.Status == NoteTaskSuggestionExtractionStatuses.Running &&
-            extraction.UpdatedAt >= staleRunningBefore) return false;
-        // Purge may remove a queued row, but must see a running claim before it can
-        // inventory the note. Release the ledger lock before calling the model.
-        await using var lifecycle = materials is null ? null :
-            await materials.LockActiveNoteAsync(extraction.UserId, extraction.NoteId, ct);
-        var claimed = await db.Set<NoteTaskSuggestionExtractionEntity>()
-            .Where(x => x.Id == extraction.Id && x.UserId == extraction.UserId &&
-                x.Revision == extraction.Revision &&
-                (x.Status == NoteTaskSuggestionExtractionStatuses.Queued ||
-                 (x.Status == NoteTaskSuggestionExtractionStatuses.Running &&
-                  x.UpdatedAt < staleRunningBefore)))
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(x => x.Status, NoteTaskSuggestionExtractionStatuses.Running)
-                .SetProperty(x => x.AttemptCount, x => x.AttemptCount + 1)
-                .SetProperty(x => x.StartedAt, x => x.StartedAt ?? now)
-                .SetProperty(x => x.UpdatedAt, now)
-                .SetProperty(x => x.Revision, Guid.NewGuid()), ct);
-        return claimed == 1;
-    }
+    private Task<NoteTaskSuggestionExtractionEntity?> TryClaimAsync(Guid owner, Guid extractionId,
+        Guid noteId, Guid revision, DateTimeOffset staleBefore, CancellationToken ct) =>
+        AdvisoryLock.RunAsync<NoteTaskSuggestionExtractionEntity?>(db,
+            NoteTaskSuggestionService.NoteKey(noteId), async () =>
+        {
+            var row = await PendingExtractions(staleBefore)
+                .SingleOrDefaultAsync(x => x.UserId == owner && x.NoteId == noteId &&
+                    x.Id == extractionId && x.Revision == revision, ct);
+            if (row is null) return null;
+
+            // A stale running worker can reconcile the original request by its immutable id.
+            // Preserve its revision so a slow, still-live worker can deliver the same reply.
+            var replay = row.Status == NoteTaskSuggestionExtractionStatuses.Running &&
+                await db.AiRequestLogs.AsNoTracking().AnyAsync(log =>
+                    log.UserId == owner && log.ClientRequestId == extractionId, ct);
+            var stopped = row.ErrorCode == NoteTaskSuggestionPurgeContributor.RecycledCode;
+            await using var lifecycle = replay || stopped
+                ? await TryLockResultWriteAsync(owner, noteId, ct)
+                : await materials.LockActiveNoteAsync(owner, noteId, ct);
+            if (lifecycle is null) return null;
+
+            var now = timeProvider.GetUtcNow();
+            if (stopped && !replay)
+            {
+                NoteTaskSuggestionPurgeContributor.MarkStopped(row, now);
+                await db.SaveChangesAsync(ct);
+                return null;
+            }
+
+            row.Status = NoteTaskSuggestionExtractionStatuses.Running;
+            row.AttemptCount++;
+            row.StartedAt ??= now;
+            row.UpdatedAt = now;
+            if (!replay) row.Revision = Guid.NewGuid();
+            await db.SaveChangesAsync(ct);
+            // Treat the claim as a snapshot. Recycle can update the durable stop marker
+            // through a different context before this worker settles the receipt.
+            db.Entry(row).State = EntityState.Detached;
+            return row;
+        }, ct);
 
     [AutomaticRetry(Attempts = 0)]
     public async Task RunQueuedAsync(CancellationToken ct)
     {
-        var pending = await db.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking()
-            .Where(x => x.Status == NoteTaskSuggestionExtractionStatuses.Queued ||
-                        x.Status == NoteTaskSuggestionExtractionStatuses.Running)
+        var staleBefore = timeProvider.GetUtcNow() - ClaimLifetime;
+        var pending = await PendingExtractions(staleBefore).AsNoTracking()
             .OrderBy(x => x.CreatedAt)
             .Take(20)
             .Select(x => new { x.UserId, x.Id })
@@ -167,15 +177,14 @@ internal sealed class NoteTaskSuggestionExtractionJob(
     {
         await AdvisoryLock.RunAsync(db, NoteTaskSuggestionService.NoteKey(noteId), async () =>
         {
+            await using var lifecycle = await TryLockResultWriteAsync(owner, noteId, ct);
+            if (lifecycle is null) return 0;
             var extraction = await db.Set<NoteTaskSuggestionExtractionEntity>()
                 .SingleOrDefaultAsync(x => x.Id == extractionId && x.UserId == owner &&
-                    x.NoteId == noteId, ct)
-                ?? throw new DomainException(40401, "任务建议提取记录不存在");
-            if (extraction.Status == NoteTaskSuggestionExtractionStatuses.Succeeded ||
+                    x.NoteId == noteId, ct);
+            if (extraction is null || extraction.Status != NoteTaskSuggestionExtractionStatuses.Running ||
                 extraction.Revision != expectedRevision)
                 return 0;
-            if (extraction.Status != NoteTaskSuggestionExtractionStatuses.Running)
-                throw new DomainException(40901, "任务建议提取状态已改变");
 
             var existing = await db.Set<NoteTaskSuggestionEntity>()
                 .Where(x => x.ExtractionId == extractionId && x.UserId == owner)
@@ -186,6 +195,8 @@ internal sealed class NoteTaskSuggestionExtractionJob(
                 extraction.SuggestionCount = existing.Count;
                 extraction.Status = NoteTaskSuggestionExtractionStatuses.Succeeded;
                 extraction.AiCallLogId = logId == Guid.Empty ? null : logId;
+                extraction.ErrorCode = null;
+                extraction.ErrorMessage = null;
                 extraction.FinishedAt = timeProvider.GetUtcNow();
                 extraction.UpdatedAt = extraction.FinishedAt.Value;
                 extraction.Revision = Guid.NewGuid();
@@ -327,22 +338,36 @@ internal sealed class NoteTaskSuggestionExtractionJob(
         CancellationToken ct)
         => AdvisoryLock.RunAsync(db, NoteTaskSuggestionService.NoteKey(noteId), async () =>
         {
+            // The ledger changes before the queue transaction commits. Conversely, a fast
+            // restore can make the ledger active again while the stop marker still applies.
+            var sendBlocked = code is "ai_cancelled" or "destination_changed";
+            var recycled = sendBlocked && await materials.GetMcpNoteStatusAsync(owner, noteId, ct) == "Recycled";
+            await using var lifecycle = await TryLockResultWriteAsync(owner, noteId, ct);
+            if (lifecycle is null) return false;
             var extraction = await db.Set<NoteTaskSuggestionExtractionEntity>()
                 .SingleOrDefaultAsync(x => x.Id == extractionId && x.UserId == owner &&
                     x.NoteId == noteId, ct);
             if (extraction is null ||
-                extraction.Status == NoteTaskSuggestionExtractionStatuses.Succeeded ||
+                extraction.Status is NoteTaskSuggestionExtractionStatuses.Succeeded or
+                    NoteTaskSuggestionExtractionStatuses.Failed ||
                 extraction.Revision != expectedRevision)
                 return false;
 
             var now = timeProvider.GetUtcNow();
-            extraction.Status = NoteTaskSuggestionExtractionStatuses.Failed;
             extraction.AiCallLogId = logId is { } id && id != Guid.Empty ? id : extraction.AiCallLogId;
-            extraction.ErrorCode = Trim(code, 80);
-            extraction.ErrorMessage = Trim(message, 2000);
-            extraction.FinishedAt = now;
-            extraction.UpdatedAt = now;
-            extraction.Revision = Guid.NewGuid();
+            if (sendBlocked && (recycled || extraction.ErrorCode == NoteTaskSuggestionPurgeContributor.RecycledCode))
+            {
+                NoteTaskSuggestionPurgeContributor.MarkStopped(extraction, now);
+            }
+            else
+            {
+                extraction.Status = NoteTaskSuggestionExtractionStatuses.Failed;
+                extraction.ErrorCode = Trim(code, 80);
+                extraction.ErrorMessage = Trim(message, 2000);
+                extraction.FinishedAt = now;
+                extraction.UpdatedAt = now;
+                extraction.Revision = Guid.NewGuid();
+            }
             await db.SaveChangesAsync(ct);
             return true;
         }, ct);
@@ -350,17 +375,16 @@ internal sealed class NoteTaskSuggestionExtractionJob(
     private static string Trim(string value, int max) =>
         value.Length <= max ? value : value[..max];
 
-    private async Task<bool> IsRecycledAsync(Guid owner, Guid noteId, CancellationToken ct)
+    private async Task<IAsyncDisposable?> TryLockResultWriteAsync(Guid owner, Guid noteId, CancellationToken ct)
     {
-        if (materials is null) return false;
         try
         {
-            return string.Equals(await materials.GetMcpNoteStatusAsync(owner, noteId, ct),
-                "Recycled", StringComparison.Ordinal);
+            return await materials.LockResultWriteAsync(owner, noteId, ct);
         }
-        catch (DomainException error) when (error.ErrorCode == 40401)
+        catch (DomainException error) when (error.ErrorCode is 40401 or 40901)
         {
-            return false;
+            // Once permanent cleanup owns the note, even a failure checkpoint is a late write.
+            return null;
         }
     }
 }

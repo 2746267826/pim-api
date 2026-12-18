@@ -1,12 +1,14 @@
 namespace Pim.Core.Notes;
 
 /// <summary>
-/// A domain module contributes note-owned derived rows to the native-note permanent purge.
-/// Implementations remove the rows from the shared <c>PimDbContext</c> change tracker and
-/// return AI call log ids that still have to be removed by the note purge transaction.
+/// A domain module coordinates note-owned work with recycling and permanent deletion.
 /// </summary>
 public interface INotePurgeContributor
 {
+    /// <summary>Stop pending work durably, leaving in-flight receipts available for reconciliation.</summary>
+    Task StopQueuedAsync(Guid owner, Guid noteId, CancellationToken ct) => Task.CompletedTask;
+
+    /// <summary>Stage row deletions in the shared context and return AI log ids for the purge.</summary>
     Task<NotePurgeContribution> StagePurgeAsync(Guid owner, Guid noteId, CancellationToken ct);
 }
 
