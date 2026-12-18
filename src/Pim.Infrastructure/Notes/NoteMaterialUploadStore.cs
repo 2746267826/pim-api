@@ -1667,19 +1667,15 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     {
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
+        await PruneAsync(userId, ledger, ct);
         CheckLifecycleRevision(ledger, noteId, expectedRevision);
         if (IsRecycled(ledger, noteId))
             return await DeletedItemAsync(userId, noteId, ledger, ct)
                 ?? throw new DomainException(40401, "笔记不存在或已永久删除");
 
-        var versionId = Current(ledger, noteId)
-            ?? throw new DomainException(40401, "当前完整笔记不存在");
-        var entry = Find(ledger, versionId);
-        if (entry.NoteId != noteId || entry.Phase != "Uploaded")
-            throw new DomainException(40401, "当前完整笔记不存在");
-        var request = await RequestAsync(userId, versionId, ct);
         var now = NextLifecycleTime(ledger, noteId);
-        var stored = new StoredNoteDeletion(noteId, ReadTitle(request.InputJson), now, versionId);
+        var stored = await ReadDeletionAsync(userId, noteId, ledger, now, ct)
+            ?? throw new DomainException(40401, "笔记不存在或上传已过期");
         ledger.Notes[Key(noteId)] = new StoredNoteState("Recycled", now, now);
         ledger.DeletedNotes[Key(noteId)] = stored;
         await SaveLedgerAsync(userId, ledger, ct);
@@ -1700,12 +1696,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             return false;
         var currentDeletedAt = state.RecycledAt ?? state.UpdatedAt;
         EnsureExpectedDeletedAt(currentDeletedAt, expectedDeletedAt);
-        if (ledger.DeletedNotes.TryGetValue(Key(noteId), out var marker)
-            && marker.DeletedAt == currentDeletedAt
-            && marker.PurgeStartedAt.HasValue)
-            throw new DomainException(40901, "笔记的永久删除已开始，不能恢复；请重试永久删除");
-        if (!ledger.Versions.Values.Any(item => item.NoteId == noteId && item.Phase == "Uploaded"))
-            throw new DomainException(40901, "笔记材料已清理，不能恢复");
+        EnsureRestorableVersion(ledger, noteId, currentDeletedAt);
 
         var now = NextLifecycleTime(ledger, noteId);
         ResumeUploadExpiry(ledger, noteId, currentDeletedAt, now);
@@ -1715,7 +1706,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             UpdatedAt = now,
             RecycledAt = null,
         };
-        ledger.DeletedNotes?.Remove(Key(noteId));
+        ledger.DeletedNotes.Remove(Key(noteId));
         await SaveLedgerAsync(userId, ledger, ct);
         return true;
     }
@@ -1788,50 +1779,77 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         return true;
     }
 
+    private static Guid? RecycleVersionId(Ledger ledger, Guid noteId)
+    {
+        if (Current(ledger, noteId) is { } head)
+        {
+            return ledger.Versions.TryGetValue(Key(head), out var entry) &&
+                entry.NoteId == noteId && entry.Phase == "Uploaded" ? head : null;
+        }
+
+        // A first upload has a frozen request before it has a published head. Use the
+        // same title precedence as the MCP list without promoting the selected version.
+        return ledger.Versions
+            .Where(item => item.Value.NoteId == noteId && item.Value.Phase is "Uploaded" or "Uploading")
+            .OrderByDescending(item => item.Value.Phase == "Uploaded")
+            .ThenByDescending(item => item.Value.CreatedAt)
+            .ThenBy(item => item.Key, StringComparer.Ordinal)
+            .Select(item => (Guid?)Guid.ParseExact(item.Key, "D"))
+            .FirstOrDefault();
+    }
+
+    private static StoredNoteDeletion? CurrentDeletionMarker(Ledger ledger, Guid noteId, DateTimeOffset deletedAt)
+    {
+        if (!ledger.DeletedNotes.TryGetValue(Key(noteId), out var marker)) return null;
+        // After purge starts the material may already be gone. The durable marker
+        // then identifies the same deletion for a retry across process restarts.
+        if (marker.NoteId != noteId || marker.DeletedAt != deletedAt ||
+            (marker.PurgeStartedAt is null && marker.CurrentVersionId != RecycleVersionId(ledger, noteId)))
+            throw Conflict("笔记回收记录与材料版本不一致，请刷新回收站后重试");
+        return marker;
+    }
+
+    private static void EnsureRestorableVersion(Ledger ledger, Guid noteId, DateTimeOffset deletedAt)
+    {
+        var marker = CurrentDeletionMarker(ledger, noteId, deletedAt);
+        if (marker?.PurgeStartedAt is not null)
+            throw Conflict("笔记的永久删除已开始，不能恢复；请重试永久删除");
+        if (marker is null && RecycleVersionId(ledger, noteId) is null)
+            throw Conflict("笔记材料已清理，不能恢复");
+    }
+
+    private async Task<StoredNoteDeletion?> ReadDeletionAsync(Guid userId, Guid noteId,
+        Ledger ledger, DateTimeOffset deletedAt, CancellationToken ct)
+    {
+        if (CurrentDeletionMarker(ledger, noteId, deletedAt) is { } marker) return marker;
+        // Older MCP deletions saved only the lifecycle state. Reconstruct their
+        // material reference in the same way as for a new deletion.
+        if (RecycleVersionId(ledger, noteId) is not { } versionId) return null;
+        var request = await RequestAsync(userId, versionId, ct);
+        if (request.NoteId != noteId || request.VersionId != versionId)
+            throw new InvalidDataException("Native note material identity is inconsistent.");
+        return new StoredNoteDeletion(noteId, ReadTitle(request.InputJson), deletedAt, versionId);
+    }
+
     private async Task<NativeNoteDeletedItem?> DeletedItemAsync(
         Guid userId, Guid noteId, Ledger ledger, CancellationToken ct)
     {
-        if (!ledger.Notes.TryGetValue(Key(noteId), out var state) || state.Status != "Recycled")
-            return null;
-        var versionId = Current(ledger, noteId);
-        var version = versionId is { } current
-            ? ledger.Versions.GetValueOrDefault(Key(current))
-            : null;
-        if (versionId is null || version is null || version.NoteId != noteId || version.Phase != "Uploaded")
-        {
-            if (ledger.DeletedNotes is { } markers
-                && markers.TryGetValue(Key(noteId), out var marker))
-                return Public(marker);
-            return null;
-        }
-        var request = await RequestAsync(userId, versionId.Value, ct);
-        var deletedAt = state.RecycledAt ?? state.UpdatedAt;
-        var title = ReadTitle(request.InputJson);
-        return new NativeNoteDeletedItem(noteId, title, deletedAt, versionId.Value);
+        if (NoteDeletedAt(ledger, noteId) is not { } deletedAt) return null;
+        var deletion = await ReadDeletionAsync(userId, noteId, ledger, deletedAt, ct);
+        return deletion is null ? null : Public(deletion);
     }
 
     private async Task<StoredNoteDeletion> EnsurePurgeMarkerAsync(
         Guid userId, Guid noteId, Ledger ledger, DateTimeOffset? expectedDeletedAt,
         CancellationToken ct)
     {
-        if (!ledger.Notes.TryGetValue(Key(noteId), out var state) || state.Status != "Recycled")
+        if (NoteDeletedAt(ledger, noteId) is not { } deletedAt)
             throw new DomainException(40901, "笔记不在回收站，不能永久删除");
-        var deletedAt = state.RecycledAt ?? state.UpdatedAt;
         EnsureExpectedDeletedAt(deletedAt, expectedDeletedAt);
-        if (ledger.DeletedNotes is { } markers
-            && markers.TryGetValue(Key(noteId), out var existing)
-            && existing.DeletedAt == deletedAt)
-            return existing;
-        var versionId = Current(ledger, noteId);
-        var version = versionId is { } current
-            ? ledger.Versions.GetValueOrDefault(Key(current))
-            : null;
-        if (versionId is null || version is null || version.NoteId != noteId)
-            throw new DomainException(40901, "笔记材料已清理，不能继续永久删除");
-        var request = await RequestAsync(userId, versionId.Value, ct);
-        var created = new StoredNoteDeletion(noteId, ReadTitle(request.InputJson), deletedAt, versionId.Value);
-        ledger.DeletedNotes[Key(noteId)] = created;
-        return created;
+        var marker = await ReadDeletionAsync(userId, noteId, ledger, deletedAt, ct)
+            ?? throw new DomainException(40901, "笔记材料已清理，不能继续永久删除");
+        ledger.DeletedNotes[Key(noteId)] = marker;
+        return marker;
     }
 
     private static void EnsureExpectedDeletedAt(DateTimeOffset? actual, DateTimeOffset? expected)
@@ -1863,12 +1881,11 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             return new NativeNoteMcpRecycleDto(currentStatus, RevisionOf(ledger, noteId), UpdatedAtOf(ledger, noteId));
 
         var now = NextLifecycleTime(ledger, noteId);
-        if (!recycled)
+        if (!recycled && NoteDeletedAt(ledger, noteId) is { } deletedAt)
         {
-            if (ledger.DeletedNotes.TryGetValue(Key(noteId), out var deletion) && deletion.PurgeStartedAt.HasValue)
-                throw Conflict("笔记的永久删除已开始，不能恢复；请重试永久删除");
-            if (NoteDeletedAt(ledger, noteId) is { } deletedAt)
-                ResumeUploadExpiry(ledger, noteId, deletedAt, now);
+            if (ledger.DeletedNotes.ContainsKey(Key(noteId)))
+                EnsureRestorableVersion(ledger, noteId, deletedAt);
+            ResumeUploadExpiry(ledger, noteId, deletedAt, now);
             ledger.DeletedNotes.Remove(Key(noteId));
         }
 
