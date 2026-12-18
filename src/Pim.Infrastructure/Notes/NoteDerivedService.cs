@@ -122,18 +122,14 @@ public sealed class NoteDerivedService(
     public async Task<NoteDerivedTaskDto> GetAsync(Guid taskId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        var before = await store.ReadTaskAsync(owner, taskId, ct);
-        if (await materials.GetMcpNoteStatusAsync(owner, before.NoteId, ct) == "Active")
-            await job.ReconcileAsync(owner, taskId, ct);
+        await job.ReconcileAsync(owner, taskId, ct);
         return await DescribeAsync(await store.ReadTaskAsync(owner, taskId, ct), ct);
     }
 
     public async Task<NoteDerivedTaskReceiptDto> ReceiptAsync(Guid taskId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        var before = await store.ReadTaskAsync(owner, taskId, ct);
-        if (await materials.GetMcpNoteStatusAsync(owner, before.NoteId, ct) == "Active")
-            await job.ReconcileAsync(owner, taskId, ct);
+        await job.ReconcileAsync(owner, taskId, ct);
         return NoteResponsePrivacy.RedactReceipt(
             await job.ReceiptAsync(owner, taskId, ct), _includeDiagnostics);
     }
@@ -170,15 +166,31 @@ public sealed class NoteDerivedService(
     internal async Task<NoteDerivedTaskDto> ResumeForOwnerAsync(Guid owner, Guid taskId,
         CancellationToken ct)
     {
+        using var lease = store.TryRunLease(owner, taskId)
+            ?? throw Conflict("派生任务仍在执行，请等待原请求核对完成后再继续");
         var before = await store.ReadTaskAsync(owner, taskId, ct);
+        await materials.EnsureNoteActiveAsync(owner, before.NoteId, ct);
+        if (before.Steps.Any(step => step.Current.Status is "Running" or "Unknown"))
+            await job.ReconcileLockedAsync(owner, taskId, ct);
         var state = await store.UpdateCanonicalInitialTaskAsync(owner, taskId,
             before.Request.VersionId, current =>
         {
+            if (current.Steps.Any(step => step.Current.Status is "Running" or "Unknown"))
+                throw Conflict("派生请求结果尚未确认，请核对原回执后再继续或明确重试");
             current.StopRequested = false;
             foreach (var step in current.Steps.Where(step =>
                          step.Current.Status == "Cancelled" &&
                          step.Current.ErrorCode == "stopped_by_user"))
             {
+                // A rejected dispatch can already have a durable cancelled receipt. Reusing
+                // that request ID would replay the cancellation instead of sending the step.
+                if (step.Current.LogId.HasValue)
+                {
+                    if (step.Attempts.Count >= 10)
+                        throw new DomainException(41301, "单步尝试次数已达10次，原结果保留");
+                    step.Attempts.Add(new());
+                    continue;
+                }
                 step.Current.Status = "Queued";
                 step.Current.ErrorCode = null;
                 step.Current.ErrorMessage = null;
@@ -235,6 +247,8 @@ public sealed class NoteDerivedService(
             }
             if (state.Revision != request.ExpectedRevision)
                 throw Conflict("任务进度已变化，请刷新后核对");
+            if (state.StopRequested && state.Steps.Any(step => step.Current.Status == "Running"))
+                throw Conflict("派生任务仍在执行，请等待原请求核对完成后再继续");
             var selected = request.StepKeys.ToHashSet(StringComparer.Ordinal);
             foreach (var key in request.StepKeys)
             {

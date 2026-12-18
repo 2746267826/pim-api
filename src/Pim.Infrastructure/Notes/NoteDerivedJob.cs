@@ -85,7 +85,7 @@ public sealed class NoteDerivedJob(
         catch (DomainException error) when (error.ErrorCode == 40901)
         {
             if (await materials.GetMcpNoteStatusAsync(owner, initial.NoteId, ct) != "Recycled") throw;
-            await tasks.StopTaskAsync(owner, taskId, ct);
+            await StopAndReconcileAsync(owner, taskId, initial.NoteId, ct);
         }
     }
 
@@ -100,9 +100,9 @@ public sealed class NoteDerivedJob(
             if (!await tasks.IsCanonicalInitialAsync(owner, taskId,
                     state.Request.VersionId, ct))
                 return;
-            if (await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) == "Recycled")
+            if (await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) != "Active")
             {
-                await tasks.StopTaskAsync(owner, taskId, ct);
+                await StopAndReconcileAsync(owner, taskId, state.NoteId, ct);
                 return;
             }
             if (state.AwaitingAsr || NoteDerivedStore.NeedsAsrRecovery(state))
@@ -111,13 +111,9 @@ public sealed class NoteDerivedJob(
                 state = await tasks.ReadTaskAsync(owner, taskId, ct);
             }
             if (state.Blocked) return;
-            if (state.StopRequested && state.Steps.All(x => x.Current.Status != "Running"))
+            if (state.StopRequested)
             {
-                if (state.Steps.Any(x => x.Current.Status == "Queued"))
-                {
-                    await CancelQueuedAfterStopAsync(owner, taskId, ct);
-                    await ReconcileCoverageAsync(owner, taskId, ct);
-                }
+                await StopAndReconcileAsync(owner, taskId, state.NoteId, ct);
                 return;
             }
 
@@ -167,14 +163,18 @@ public sealed class NoteDerivedJob(
         }
     }
 
-    private async Task ReconcileCoverageAsync(Guid owner, Guid taskId, CancellationToken ct)
+    private async Task ReconcileCoverageAsync(Guid owner, Guid taskId, CancellationToken ct,
+        bool includePending = false)
     {
         var latest = await tasks.ReadTaskAsync(owner, taskId, ct);
-        if (latest.Steps.Any(x => x.Current.Status is "Queued" or "Running")) return;
+        if (latest.Plan is null || latest.AwaitingAsr) return;
+        if (!includePending && latest.Steps.Any(x => x.Current.Status is "Queued" or "Running")) return;
         var coverage = await BuildCoverageAsync(latest, ct);
         if (SameCoverage(coverage.Coverage, latest.Coverage)) return;
-        await tasks.UpdateTaskAsync(owner, taskId, current =>
+        await tasks.UpdateResultAsync(owner, taskId, current =>
         {
+            // A parallel batch may have settled while its sibling was verifying evidence.
+            if (current.Revision != latest.Revision) return;
             current.Coverage = coverage.Coverage;
             current.Issues = coverage.Coverage.Issues.ToList();
         }, ct);
@@ -218,15 +218,13 @@ public sealed class NoteDerivedJob(
         return await job.RunStepLockedAsync(owner, taskId, stepKey, ct);
     }
 
-    private async Task<StepOutcome> RunStepLockedAsync(Guid owner, Guid taskId, string stepKey,
-        CancellationToken ct)
+    // This path only inspects an existing request. A missing receipt never authorizes a send.
+    private async Task<StepOutcome?> RecoverAttemptAsync(NoteDerivedTaskState state,
+        NoteDerivedStepState step, CancellationToken ct, bool successOnly = false)
     {
-        var state = await tasks.ReadTaskAsync(owner, taskId, ct);
-        var step = state.Steps.SingleOrDefault(x => x.Key == stepKey);
-        if (step is null) return StepOutcome.Stop;
+        var owner = state.Owner;
+        var taskId = state.Request.TaskId;
         var requestId = step.Current.RequestId;
-
-        await AiCallRecovery.RecoverExpiredAsync(db, ct);
         var synthesis = step.Kind is NoteDerivedStepKind.RecordSynthesis or
             NoteDerivedStepKind.AnalysisSynthesis;
         var boundLogId = step.Current.LogId;
@@ -235,6 +233,7 @@ public sealed class NoteDerivedJob(
             : await FindReceiptAsync(owner, requestId, ct);
         if (receipt is not null)
         {
+            if (successOnly && receipt.Status != "succeeded") return StepOutcome.Deferred;
             if (boundLogId is not null && synthesis)
             {
                 var identity = NoteDerivedReceipts.ValidateSynthesisReceiptIdentity(
@@ -249,6 +248,8 @@ public sealed class NoteDerivedJob(
             }
             else if (!ReceiptMatches(step, receipt, state, out var bindingError))
             {
+                // An unrelated receipt cannot resolve an unbound unknown attempt on a read.
+                if (successOnly) return StepOutcome.Deferred;
                 await StopWithIssueAsync(owner, taskId, step.Key, "ai_receipt_source_mismatch",
                     bindingError, "Blocked", ct);
                 return StepOutcome.Stop;
@@ -274,7 +275,7 @@ public sealed class NoteDerivedJob(
                     "恢复时找不到检查点绑定的合成回执；不生成候选版本", "Blocked", ct);
                 return StepOutcome.Stop;
             }
-            if (await IsStaleWithoutReceiptAsync(state, step, ct))
+            if (!successOnly && await IsStaleWithoutReceiptAsync(state, step, ct))
             {
                 await StopWithIssueAsync(owner, taskId, step.Key, "ai_outcome_unknown",
                     "已持久化发送意图但未找到调用回执，结果无法确认；不会自动重发，请显式确认可能重复收费后重试",
@@ -283,11 +284,31 @@ public sealed class NoteDerivedJob(
             }
             return StepOutcome.Deferred;
         }
+        return null;
+    }
+
+    private async Task<StepOutcome> RunStepLockedAsync(Guid owner, Guid taskId, string stepKey,
+        CancellationToken ct)
+    {
+        var state = await tasks.ReadTaskAsync(owner, taskId, ct);
+        var step = state.Steps.SingleOrDefault(x => x.Key == stepKey);
+        if (step is null) return StepOutcome.Stop;
+        var requestId = step.Current.RequestId;
+
+        await AiCallRecovery.RecoverExpiredAsync(db, ct);
+        if (await RecoverAttemptAsync(state, step, ct) is { } recovered) return recovered;
         if (state.StopRequested || step.Current.Status != "Queued") return StepOutcome.Deferred;
 
         var prepared = await PrepareAsync(state, step, ct);
         if (prepared.Issue is not null)
         {
+            // Recycle can make a previously readable input unavailable mid-preparation.
+            // This is a stopped, unsent step. Let sibling requests already in flight settle.
+            if (await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) != "Active")
+            {
+                await tasks.StopTaskAsync(owner, taskId, ct);
+                return StepOutcome.Deferred;
+            }
             await StopWithIssueAsync(owner, taskId, step.Key, prepared.Issue.Code,
                 prepared.Issue.Message, "Blocked", ct);
             return StepOutcome.Stop;
@@ -311,28 +332,22 @@ public sealed class NoteDerivedJob(
         if (!claimedSend)
             return StepOutcome.Deferred;
 
-        var afterClaim = await tasks.ReadTaskAsync(owner, taskId, ct);
-        if (afterClaim.StopRequested)
-        {
-            await tasks.UpdateTaskAsync(owner, taskId, current =>
-            {
-                var stored = current.Steps.Single(x => x.Key == step.Key);
-                if (!current.StopRequested || stored.Current.RequestId != requestId ||
-                    stored.Current.Status != "Running") return;
-                stored.Current.Status = "Cancelled";
-                stored.Current.ErrorCode = "stopped_by_user";
-                stored.Current.ErrorMessage = "任务已停止，此步骤尚未发送";
-            }, ct);
-            return StepOutcome.Deferred;
-        }
-
         try
         {
             if (afterSendClaimProbe is not null)
                 await afterSendClaimProbe(step.Key, ct);
             ct.ThrowIfCancellationRequested();
+            var afterClaim = await tasks.ReadTaskAsync(owner, taskId, ct);
+            if (afterClaim.StopRequested ||
+                await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) != "Active")
+            {
+                await tasks.StopTaskAsync(owner, taskId, ct, requestId);
+                return StepOutcome.Deferred;
+            }
             var result = await SendAsync(owner, state, step, prepared, requestId, ct);
-            var checkpointToken = result.Status is AiRequestStatus.Cancelled or
+            // A sibling can stop the wave after this request has already succeeded.
+            // Finish the receipt checkpoint before observing cancellation at the next step.
+            var checkpointToken = result.Status is AiRequestStatus.Succeeded or AiRequestStatus.Cancelled or
                 AiRequestStatus.Incomplete or AiRequestStatus.TimedOut
                 ? CancellationToken.None : ct;
             var receiptAfterSend = await FindReceiptAsync(owner, requestId, checkpointToken);
@@ -371,7 +386,7 @@ public sealed class NoteDerivedJob(
             return;
 
         var requestId = step.Current.RequestId;
-        await tasks.UpdateTaskAsync(owner, taskId, current =>
+        await tasks.UpdateResultAsync(owner, taskId, current =>
         {
             var stored = current.Steps.Single(x => x.Key == stepKey);
             if (stored.Current.RequestId != requestId || stored.Current.Status != "Running") return;
@@ -528,8 +543,7 @@ public sealed class NoteDerivedJob(
         var state = await tasks.ReadTaskAsync(owner, taskId, ct);
         if (await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) != "Active")
         {
-            if (!state.StopRequested)
-                await tasks.StopTaskAsync(owner, taskId, ct);
+            await StopAndReconcileAsync(owner, taskId, state.NoteId, ct);
             return;
         }
         if (NoteDerivedStore.NeedsAsrRecovery(state))
@@ -537,6 +551,20 @@ public sealed class NoteDerivedJob(
             _ = await MaterializeAsrInputsAsync(owner, taskId, ct);
             state = await tasks.ReadTaskAsync(owner, taskId, ct);
         }
+        await ReconcileReceiptsAsync(owner, taskId, state, ct);
+    }
+
+    private async Task StopAndReconcileAsync(Guid owner, Guid taskId, Guid noteId, CancellationToken ct)
+    {
+        if (await materials.IsPurgeStartedAsync(owner, noteId, ct)) return;
+        var stopped = await tasks.StopTaskAsync(owner, taskId, ct);
+        if (stopped.Plan is not null && !stopped.AwaitingAsr)
+            await ReconcileReceiptsAsync(owner, taskId, stopped, ct);
+    }
+
+    private async Task ReconcileReceiptsAsync(Guid owner, Guid taskId, NoteDerivedTaskState state,
+        CancellationToken ct)
+    {
         var candidates = state.Steps
             .Where(x => x.Current.RequestId != Guid.Empty &&
                 x.Current.Status is "Running" or "Unknown")
@@ -552,41 +580,10 @@ public sealed class NoteDerivedJob(
                 step.Current.Status is not ("Running" or "Unknown"))
                 continue;
 
-            var synthesis = step.Kind is NoteDerivedStepKind.RecordSynthesis or
-                NoteDerivedStepKind.AnalysisSynthesis;
-            var boundLogId = step.Current.LogId;
-            var receipt = boundLogId is { } logId && synthesis
-                ? await FindReceiptByIdAsync(owner, logId, ct)
-                : await FindReceiptAsync(owner, candidate.RequestId, ct);
-            if (receipt is null)
-            {
-                if (boundLogId is not null && synthesis)
-                {
-                    await StopWithIssueAsync(owner, taskId, step.Key,
-                        "synthesis_receipt_missing",
-                        "恢复时找不到检查点绑定的合成回执；不生成候选版本", "Blocked", ct);
-                    continue;
-                }
-                continue;
-            }
-            if (boundLogId is not null && synthesis)
-            {
-                if (receipt.Status != "succeeded") continue;
-                var identity = NoteDerivedReceipts.ValidateSynthesisReceiptIdentity(
-                    state, step, receipt, boundLogId);
-                if (identity.Count > 0)
-                {
-                    await StopWithIssueAsync(owner, taskId, step.Key, identity[0].Code,
-                        identity[0].Message, "Blocked", ct);
-                    continue;
-                }
-            }
-            else if (receipt.Status != "succeeded" ||
-                !ReceiptMatches(step, receipt, state, out _))
-                continue;
-
-            var result = AiCallAudit.Result(receipt, true);
-            _ = await ApplyResultAsync(owner, taskId, step.Key, candidate.RequestId, result, receipt, ct);
+            // A stopped running attempt has no future dispatch to settle its cancellation,
+            // failure or expired claim. Unknown outcomes still need an explicit retry.
+            var settleStoppedClaim = state.StopRequested && step.Current.Status == "Running";
+            _ = await RecoverAttemptAsync(state, step, ct, successOnly: !settleStoppedClaim);
         }
         // Coverage and revision must converge even when the stop/recovery path has no more
         // running receipt candidates; otherwise a stopped task can remain "complete" or keep
@@ -598,7 +595,7 @@ public sealed class NoteDerivedJob(
         CancellationToken ct)
     {
         var state = await tasks.ReadTaskAsync(owner, taskId, ct);
-        var source = await ValidateSourcesAsync(state, ct);
+        var source = await ValidateSourcesAsync(state, ct, readOnly: true);
         var actual = await ReadActualImagesAsync(state, ct);
         var receiptContext = await LoadReceiptContextAsync(state, ct);
         var issues = NoteDerivedCoverage.DistinctIssues(source.Issues
@@ -1000,8 +997,15 @@ public sealed class NoteDerivedJob(
 
                 // Start the HTTP pipeline while the owner lease still orders task-state changes.
                 // Await only the response after the lease is released to preserve batch parallelism.
-                await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, transportToken);
-                dispatchTask = dispatch();
+                try
+                {
+                    await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, transportToken);
+                    dispatchTask = dispatch();
+                }
+                catch (DomainException error) when (error.ErrorCode == 40901)
+                {
+                    throw new AiProviderSendRejectedException();
+                }
                 return true;
             }, transportToken);
 
@@ -1046,6 +1050,8 @@ public sealed class NoteDerivedJob(
         var step = state.Steps.Single(x => x.Key == stepKey);
         if (step.Current.RequestId != requestId)
             throw new InvalidDataException("Derived attempt changed while applying its result");
+        if (state.StopRequested && step.Current.Status is not ("Running" or "Unknown"))
+            return StepOutcome.Deferred;
 
         if (result.Status == AiRequestStatus.Succeeded)
         {
@@ -1080,6 +1086,7 @@ public sealed class NoteDerivedJob(
                     stopTask: false, cancelDependentsOnly: true);
                 return StepOutcome.Continue;
             }
+            var resultHash = Digest(result.ResponseText);
             if (step.Kind == NoteDerivedStepKind.AudioBatchEvidence)
             {
                 if (step.MaxOutputCharacters > 0 &&
@@ -1100,7 +1107,8 @@ public sealed class NoteDerivedJob(
                     return StepOutcome.Continue;
                 }
                 if (!string.Equals(receipt.ResponseText, result.ResponseText, StringComparison.Ordinal) ||
-                    receipt.OutputHash != Digest(result.ResponseText))
+                    receipt.OutputHash != resultHash ||
+                    step.Current.ResultSha256 is { } savedHash && savedHash != resultHash)
                 {
                     await StopWithIssueAsync(owner, taskId, stepKey, "audio_batch_output_mismatch",
                         "录音批次成功回执正文或输出摘要与本次结果不一致；未标记成功，也不会触发下游合成",
@@ -1143,10 +1151,17 @@ public sealed class NoteDerivedJob(
                         stopTask: false, cancelDependentsOnly: true);
                     return StepOutcome.Continue;
                 }
+                var issues = NoteDerivedReceipts.ValidateImageReceipt(state, step, receipt,
+                    result.LogId, resultHash);
+                if (issues.Count > 0)
+                {
+                    await StopWithIssueAsync(owner, taskId, stepKey, issues[0].Code,
+                        issues[0].Message, "Failed", ct, stopTask: false, cancelDependentsOnly: true);
+                    return StepOutcome.Continue;
+                }
             }
             else if (step.Kind != NoteDerivedStepKind.AudioBatchEvidence)
             {
-                var resultHash = Digest(result.ResponseText);
                 if (step.Current.ResultSha256 is { } checkpoint)
                 {
                     if (checkpoint != resultHash)
@@ -1162,7 +1177,7 @@ public sealed class NoteDerivedJob(
                 {
                     // Persist the provider result digest before publication so a recovery
                     // cannot rewrite both the receipt body and OutputHash consistently.
-                    await tasks.UpdateTaskAsync(owner, taskId, current =>
+                    await tasks.UpdateResultAsync(owner, taskId, current =>
                     {
                         var stored = current.Steps.Single(x => x.Key == stepKey);
                         if (stored.Current.RequestId != requestId)
@@ -1181,7 +1196,7 @@ public sealed class NoteDerivedJob(
                 }
             }
 
-            await tasks.UpdateTaskAsync(owner, taskId, current =>
+            await tasks.UpdateResultAsync(owner, taskId, current =>
             {
                 var stored = current.Steps.Single(x => x.Key == stepKey);
                 if (stored.Current.RequestId != requestId)
@@ -1190,16 +1205,17 @@ public sealed class NoteDerivedJob(
                 stored.Current.Status = "Succeeded";
                 stored.Current.ErrorCode = null;
                 stored.Current.ErrorMessage = null;
-                stored.Current.ResultSha256 = Digest(result.ResponseText);
+                stored.Current.ResultSha256 = resultHash;
             }, ct);
-            var latest = await tasks.ReadTaskAsync(owner, taskId, ct);
-            var coverageAfter = await BuildCoverageAsync(latest, ct);
-            await tasks.UpdateTaskAsync(owner, taskId, current =>
-            {
-                current.Coverage = coverageAfter.Coverage;
-                current.Issues = coverageAfter.Coverage.Issues.ToList();
-            }, ct);
+            await ReconcileCoverageAsync(owner, taskId, ct, includePending: true);
             return StepOutcome.Continue;
+        }
+
+        if (result.Status == AiRequestStatus.Cancelled && ReadProviderAttempted(receipt) == false &&
+            (state.StopRequested || await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) != "Active"))
+        {
+            await tasks.StopTaskAsync(owner, taskId, ct, requestId, result.LogId);
+            return StepOutcome.Deferred;
         }
 
         var timedOutBeforeSend = result.Status == AiRequestStatus.TimedOut &&
@@ -1296,7 +1312,9 @@ public sealed class NoteDerivedJob(
         if (finalStep is null || finalStep.Current.RequestId != requestId)
             return Issue("publish_attempt_changed",
                 "发布前派生尝试已变化；未生成候选版本", stepKey);
-        if (finalState.StopRequested)
+        // Stop cancels queued work. A matching attempt that already reached the provider
+        // still owns its verified result, including after an early restore.
+        if (finalState.StopRequested && finalStep.Current.Status is not ("Running" or "Unknown"))
             return Issue("publish_stopped", "任务已停止，未生成候选版本", stepKey);
         var final = await ValidatePublishEvidenceAsync(finalState, finalStep, synthesisLogId,
             requestId, resultText, lockRows: false, ct);
@@ -1497,7 +1515,8 @@ public sealed class NoteDerivedJob(
         _ = await tasks.AppendGeneratedLockedAsync(state.Owner, artifactId, draft, ct);
     }
 
-    private async Task<SourceCheck> ValidateSourcesAsync(NoteDerivedTaskState state, CancellationToken ct)
+    private async Task<SourceCheck> ValidateSourcesAsync(NoteDerivedTaskState state, CancellationToken ct,
+        bool readOnly = false)
     {
         var issues = new List<NoteDerivedIssueDto>();
         if (!await db.Users.AsNoTracking().AnyAsync(x => x.Id == state.Owner && x.IsActive, ct))
@@ -1516,7 +1535,12 @@ public sealed class NoteDerivedJob(
             issues.Add(Issue("destination_changed", "生成模型 revision 或目标地址已变化；未发送"));
 
         NoteMaterialVersionDto version;
-        try { version = await materials.GetAsync(state.Owner, state.Request.VersionId, ct); }
+        try
+        {
+            version = readOnly
+                ? await materials.GetForReadOnlyAsync(state.Owner, state.Request.VersionId, ct)
+                : await materials.GetAsync(state.Owner, state.Request.VersionId, ct);
+        }
         catch (DomainException error)
         {
             issues.Add(Issue("material_unavailable", error.Message));
@@ -1686,10 +1710,13 @@ public sealed class NoteDerivedJob(
     private async Task<ActualImageCheck> ReadActualImagesAsync(NoteDerivedTaskState state,
         CancellationToken ct, Guid? pendingLogId = null)
     {
-        var stepLogIds = state.Steps.Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence &&
-                x.Current.LogId is not null)
-            .Select(x => x.Current.LogId!.Value).ToHashSet();
-        if (pendingLogId is { } pending) stepLogIds.Add(pending);
+        // A sibling may have a cancelled receipt from the dispatch boundary. Verify an
+        // incoming batch independently, then count only successful batches for coverage.
+        var stepLogIds = pendingLogId is { } pending
+            ? new HashSet<Guid> { pending }
+            : state.Steps.Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence &&
+                    x.Current.Status == "Succeeded" && x.Current.LogId is not null)
+                .Select(x => x.Current.LogId!.Value).ToHashSet();
         if (stepLogIds.Count == 0) return new([], []);
         var logs = await db.AiRequestLogs.AsNoTracking()
             .Where(x => x.UserId == state.Owner && stepLogIds.Contains(x.Id) &&
@@ -1887,9 +1914,10 @@ public sealed class NoteDerivedJob(
         bool stopTask = true, bool cancelDependentsOnly = false)
     {
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        await tasks.UpdateTaskAsync(owner, taskId, current =>
+        await tasks.UpdateResultAsync(owner, taskId, current =>
         {
             var step = current.Steps.Single(x => x.Key == stepKey);
+            if (current.StopRequested && step.Current.Status == "Cancelled") return;
             if (logId is { } receiptId) step.Current.LogId = receiptId;
             if (status != "Running") step.Current.Status = status;
             step.Current.ErrorCode = code;
@@ -1931,20 +1959,6 @@ public sealed class NoteDerivedJob(
             current.Issues = issues;
             current.Coverage = current.Coverage with { Complete = false, Issues = issues };
             if (status == "Blocked" && stopTask) current.StopRequested = true;
-        }, budget.Token);
-    }
-
-    private async Task CancelQueuedAfterStopAsync(Guid owner, Guid taskId, CancellationToken ct)
-    {
-        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        await tasks.UpdateTaskAsync(owner, taskId, current =>
-        {
-            foreach (var step in current.Steps.Where(x => x.Current.Status == "Queued"))
-            {
-                step.Current.Status = "Cancelled";
-                step.Current.ErrorCode = "stopped_by_user";
-                step.Current.ErrorMessage = "任务已停止，此步骤尚未发送";
-            }
         }, budget.Token);
     }
 

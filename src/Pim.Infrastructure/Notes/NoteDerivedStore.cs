@@ -43,7 +43,8 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
                 await WriteChainUnlockedAsync(owner, request.VersionId, request.TaskId, ct);
             return existing;
         }
-        var chained = await TryReadInitialUnlockedAsync(owner, request.VersionId, ct);
+        var chained = await TryReadInitialUnlockedAsync(owner, request.VersionId, ct,
+            lifecycleLocked: true);
         if (chained is not null && chained.Request.TaskId != request.TaskId)
         {
             if (!SameInitialRequest(chained.Request, request))
@@ -140,7 +141,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
     }
 
     private async Task<NoteDerivedTaskState?> TryReadInitialUnlockedAsync(Guid owner,
-        Guid versionId, CancellationToken ct)
+        Guid versionId, CancellationToken ct, bool lifecycleLocked = false)
     {
         var path = ChainPath(owner, versionId);
         if (File.Exists(path))
@@ -167,6 +168,10 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
                 earliest = state;
         }
         if (earliest is null) return null;
+        // A legacy chain lookup also repairs the index. Creation already holds the ledger
+        // lease, while a read or a late runner must first fence this write against purge.
+        await using var lifecycle = lifecycleLocked ? null :
+            await _materials.LockResultWriteAsync(owner, earliest.NoteId, ct);
         await WriteChainUnlockedAsync(owner, versionId, earliest.Request.TaskId, ct);
         return earliest;
     }
@@ -228,21 +233,33 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         return await UpdateTaskUnlockedAsync(owner, taskId, update, ct);
     }
 
-    internal async Task<NoteDerivedTaskState> StopTaskAsync(Guid owner, Guid taskId, CancellationToken ct)
+    // Stop checkpoints and the results of existing attempts may settle while recycled.
+    // Creating a plan, claiming a send, retrying and resuming still require an active note.
+    internal async Task<NoteDerivedTaskState> UpdateResultAsync(Guid owner, Guid taskId,
+        Action<NoteDerivedTaskState> update, CancellationToken ct)
     {
         await using var lease = await LockAsync(owner, ct);
-        // The recycle transition may only stop the current file, never publish a plan or result.
-        return await UpdateTaskUnlockedAsync(owner, taskId, current =>
+        return await UpdateTaskUnlockedAsync(owner, taskId, update, ct, allowRecycled: true);
+    }
+
+    internal Task<NoteDerivedTaskState> StopTaskAsync(Guid owner, Guid taskId, CancellationToken ct,
+        Guid? unsentRequestId = null, Guid? logId = null) =>
+        UpdateResultAsync(owner, taskId, current =>
         {
             current.StopRequested = true;
-            foreach (var step in current.Steps.Where(step => step.Current.Status == "Queued"))
+            foreach (var step in current.Steps)
             {
-                step.Current.Status = "Cancelled";
-                step.Current.ErrorCode = "stopped_by_user";
-                step.Current.ErrorMessage = "任务已停止，此步骤尚未发送";
+                // A running claim might have reached the provider. Only its worker can
+                // identify an attempt rejected before dispatch and cancel that claim.
+                var attempt = step.Current;
+                var rejected = attempt.Status == "Running" && attempt.RequestId == unsentRequestId;
+                if (!rejected && attempt.Status != "Queued") continue;
+                if (rejected) attempt.LogId = logId;
+                attempt.Status = "Cancelled";
+                attempt.ErrorCode = "stopped_by_user";
+                attempt.ErrorMessage = "任务已停止，此步骤尚未发送";
             }
-        }, ct, stopping: true);
-    }
+        }, ct);
 
     internal async Task<NoteDerivedTaskState> UpdateCanonicalInitialTaskAsync(Guid owner,
         Guid taskId, Guid versionId, Action<NoteDerivedTaskState> update, CancellationToken ct)
@@ -254,14 +271,16 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
     }
 
     private async Task<NoteDerivedTaskState> UpdateTaskUnlockedAsync(Guid owner, Guid taskId,
-        Action<NoteDerivedTaskState> update, CancellationToken ct, bool stopping = false)
+        Action<NoteDerivedTaskState> update, CancellationToken ct, bool allowRecycled = false)
     {
         var state = await ReadTaskAsync(owner, taskId, ct);
         var before = JsonSerializer.Serialize(state, Json);
         update(state);
         var after = JsonSerializer.Serialize(state, Json);
         if (before == after) return state;
-        await using var lifecycle = stopping ? null : await _materials.LockActiveNoteAsync(owner, state.NoteId, ct);
+        await using var lifecycle = allowRecycled
+            ? await _materials.LockResultWriteAsync(owner, state.NoteId, ct)
+            : await _materials.LockActiveNoteAsync(owner, state.NoteId, ct);
         state.Revision = Guid.NewGuid();
         state.UpdatedAt = _clock.GetUtcNow();
         await SaveTaskAsync(state, ct);
@@ -350,7 +369,11 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             }
 
             foreach (var state in matching)
+            {
+                var chain = ChainPath(owner, state.Request.VersionId);
+                if (File.Exists(chain)) File.Delete(chain);
                 File.Delete(TaskPath(owner, state.Request.TaskId));
+            }
             var artifactFolder = Path.Combine(ArtifactsFolder(owner), Id(noteId));
             if (Directory.Exists(artifactFolder)) Directory.Delete(artifactFolder, recursive: true);
             foreach (var artifactId in artifactIds)
@@ -363,16 +386,24 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         {
             foreach (var lease in runLeases) await lease.DisposeAsync();
         }
+        foreach (var state in matching)
+            File.Delete(TaskPath(owner, state.Request.TaskId) + ".running");
     }
 
     internal FileStream? TryRunLease(Guid owner, Guid taskId)
     {
         if (taskId == Guid.Empty) return null;
-        Directory.CreateDirectory(TasksFolder(owner));
+        var path = TaskPath(owner, taskId);
+        if (!File.Exists(path)) return null;
         try
         {
-            return new(TaskPath(owner, taskId) + ".running", FileMode.OpenOrCreate,
+            var lease = new FileStream(path + ".running", FileMode.OpenOrCreate,
                 FileAccess.ReadWrite, FileShare.None);
+            // Purge may have removed the task between the lookup and taking this lease.
+            if (File.Exists(path)) return lease;
+            lease.Dispose();
+            File.Delete(path + ".running");
+            return null;
         }
         catch (IOException)
         {
@@ -447,7 +478,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         NoteDerivedVersionDraft draft, CancellationToken ct)
     {
         await using var lease = await LockAsync(owner, ct);
-        return await AppendGeneratedUnlockedAsync(owner, artifactId, draft, ct);
+        return await AppendGeneratedUnlockedAsync(owner, artifactId, draft, ct, verifiedReceipt: false);
     }
 
     /// <summary>
@@ -464,10 +495,10 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
 
     internal async Task<NoteDerivedVersionState> AppendGeneratedLockedAsync(Guid owner,
         Guid artifactId, NoteDerivedVersionDraft draft, CancellationToken ct) =>
-        await AppendGeneratedUnlockedAsync(owner, artifactId, draft, ct);
+        await AppendGeneratedUnlockedAsync(owner, artifactId, draft, ct, verifiedReceipt: true);
 
     private async Task<NoteDerivedVersionState> AppendGeneratedUnlockedAsync(Guid owner,
-        Guid artifactId, NoteDerivedVersionDraft draft, CancellationToken ct)
+        Guid artifactId, NoteDerivedVersionDraft draft, CancellationToken ct, bool verifiedReceipt)
     {
         var artifact = await ReadArtifactByIdAsync(owner, artifactId, ct);
         if (draft.VersionId == Guid.Empty) throw Invalid("派生版本标识无效");
@@ -482,7 +513,9 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             return existing;
         }
 
-        await using var lifecycle = await _materials.LockActiveNoteAsync(owner, artifact.NoteId, ct);
+        await using var lifecycle = verifiedReceipt
+            ? await _materials.LockResultWriteAsync(owner, artifact.NoteId, ct)
+            : await _materials.LockActiveNoteAsync(owner, artifact.NoteId, ct);
         var contentHash = Hash(draft.ContentMarkdown);
         var version = new NoteDerivedVersionState
         {
@@ -798,6 +831,9 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
                 var expectedPath = ArtifactPath(owner, artifact.NoteId, artifact.Kind);
                 if (!string.Equals(Path.GetFullPath(path), Path.GetFullPath(expectedPath), StringComparison.OrdinalIgnoreCase))
                     continue;
+                // A read-side repair must not recreate the index after permanent cleanup.
+                await using var lifecycle = await _materials.LockResultWriteAsync(owner, artifact.NoteId, ct);
+                if (!File.Exists(expectedPath)) continue;
                 await WriteLocatorAsync(artifact, ct);
                 return artifact;
             }
