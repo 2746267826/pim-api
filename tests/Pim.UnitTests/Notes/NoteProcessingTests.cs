@@ -20,6 +20,7 @@ using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Notes;
 using Pim.UnitTests.Api;
+using Pim.UnitTests.Mcp;
 using Xunit;
 
 namespace Pim.UnitTests.Notes;
@@ -40,6 +41,10 @@ public sealed class NoteProcessingFixture : IDisposable
                 .UseSetting("ManagedStorage:Root", Path.Combine(_root, "managed"))
                 .UseSetting("DataProtection:KeysPath", Path.Combine(_root, "keys"))
                 .ConfigureServices(services => services
+                    // The HTTP fixture uses EF InMemory. Share the request ledger across
+                    // scopes so restore and replay exercise the normal operation store.
+                    .AddSingleton<INoteMcpOperationLedger>(
+                        new NoteMcpOperationStoreTests.MemoryLedger(new NoteMcpOperationOptions()))
                     .AddHttpClient(AiProfileChatClientFactory.ClientName)
                     .ConfigurePrimaryHttpMessageHandler(() => Models)));
 
@@ -1992,15 +1997,24 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
             "/api/v1/recycle-bin?domain=notes"));
         var deletedNote = Assert.Single(recycleBinPage.Items, item => item.Id == material.NoteId);
         Assert.NotNull(deletedNote.Revision);
-        var restoreResponse = await client.PostAsJsonAsync(
-            "/api/v1/recycle-bin/restore",
-            new UnifiedRecycleBinRestoreRequest([
-                new UnifiedRecycleBinRestoreItem(deletedNote.Domain, deletedNote.Type,
-                    deletedNote.Id, deletedNote.Revision, Guid.NewGuid())
-            ]));
+        var restoreRequest = new UnifiedRecycleBinRestoreRequest([
+            new UnifiedRecycleBinRestoreItem(deletedNote.Domain, deletedNote.Type,
+                deletedNote.Id, deletedNote.Revision, Guid.NewGuid())
+        ]);
+        var restoreResponse = await client.PostAsJsonAsync("/api/v1/recycle-bin/restore", restoreRequest);
         Assert.Equal(HttpStatusCode.OK, restoreResponse.StatusCode);
         var restoreReceipt = await Data<UnifiedRecycleBinRestoreResponse>(restoreResponse);
-        Assert.Equal("succeeded", Assert.Single(restoreReceipt.Results).Status);
+        var restoreResult = Assert.Single(restoreReceipt.Results);
+        Assert.True(restoreResult.Status == "succeeded",
+            $"Restore status was '{restoreResult.Status}': {restoreResult.Message}");
+        Assert.False(restoreResult.Replayed);
+        var replayReceipt = await Data<UnifiedRecycleBinRestoreResponse>(
+            await client.PostAsJsonAsync("/api/v1/recycle-bin/restore", restoreRequest));
+        var replayResult = Assert.Single(replayReceipt.Results);
+        Assert.True(replayResult.Replayed);
+        Assert.Equal(deletedNote.Id, replayResult.Id);
+        Assert.Equal("succeeded", replayResult.Status);
+        Assert.StartsWith(restoreResult.Message, replayResult.Message);
         var restoredRecord = await processingStore.ReadAsync(owner.UserId,
             started.ProcessingId, CancellationToken.None);
         Assert.False(restoredRecord.RecycleStopped);

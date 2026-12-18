@@ -682,7 +682,7 @@ public sealed class NoteMcpOperationStoreTests
     /// Contract-compatible in-memory ledger. PostgreSQL is the production authority; this fake
     /// only proves the store never skips the claim, conflict and fail-closed branches.
     /// </summary>
-    private sealed class MemoryLedger : INoteMcpOperationLedger
+    internal sealed class MemoryLedger : INoteMcpOperationLedger
     {
         private readonly object _gate = new();
         private readonly Dictionary<(Guid Owner, Guid RequestId), NoteMcpOperationRow> _rows = new();

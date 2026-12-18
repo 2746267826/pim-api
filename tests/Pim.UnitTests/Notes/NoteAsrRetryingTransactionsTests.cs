@@ -418,7 +418,7 @@ public sealed class NoteAsrRetryingTransactionsTests
 
         CleanupStorage(owner);
         var store = Materials(owner);
-        await store.BeginAsync(owner, new BeginNoteMaterialUploadRequest(versionId, noteId, Guid.NewGuid(),
+        await store.BeginAsync(owner, new BeginNoteMaterialUploadRequest(versionId, noteId, null,
             inputJson, manifestJson, true));
         for (var file = 0; file < content.Count; file++)
         {
