@@ -122,6 +122,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         await PruneAsync(userId, ledger, ct);
         var entry = Find(ledger, versionId);
         if (!allowRecycled) RequireActive(ledger, entry.NoteId, "读取材料版本");
+        else RejectPurgedNote(ledger, entry.NoteId);
         if (!entry.ContentClockResolved)
         {
             entry = await ResolveContentClockAsync(userId, ledger, versionId, ct);
@@ -907,25 +908,34 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
 
     public async Task WriteBundleAsync(Guid userId, Guid versionId, Stream output, CancellationToken ct = default)
     {
-        var version = await GetForReadOnlyAsync(userId, versionId, ct);
-        if (version.Upload.Phase is not ("Uploaded" or "Conflict"))
+        // Keep the lifecycle lock for the whole export. A per-file check would allow a purge to
+        // begin after the manifest was written and leave a partial archive containing old data.
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        await PruneAsync(userId, ledger, ct);
+        var versionEntry = Find(ledger, versionId);
+        RejectPurgedNote(ledger, versionEntry.NoteId);
+        if (versionEntry.Phase is not ("Uploaded" or "Conflict"))
             throw Conflict("未完成的材料版本不能导出");
+        var request = await RequestAsync(userId, versionId, ct);
+        var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
 
         using var archive = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true, Encoding.UTF8);
         // The package digest is part of the MCP chunking contract. Derive every entry timestamp
         // from the immutable version instead of ZipArchive's current-time default, so exporting
         // the same version twice produces byte-identical archives.
-        var timestamp = version.Upload.CreatedAt;
-        await WriteMetadataAsync(archive, "material-version.json", version.InputJson,
+        var timestamp = versionEntry.CreatedAt;
+        await WriteMetadataAsync(archive, "material-version.json", request.InputJson,
             timestamp, ct);
-        await WriteMetadataAsync(archive, "materials.json", version.ManifestJson, timestamp, ct);
-        foreach (var file in version.Upload.Files)
+        await WriteMetadataAsync(archive, "materials.json", request.ManifestJson, timestamp, ct);
+        for (var index = 0; index < files.Count; index++)
         {
             ct.ThrowIfCancellationRequested();
+            var file = files[index];
             var entry = archive.CreateEntry(file.Path, CompressionLevel.Optimal);
             entry.LastWriteTime = timestamp;
             await using var entryStream = entry.Open();
-            await ReadFileForDownloadAsync(userId, versionId, file.Index, entryStream, ct);
+            await CopyVerifiedFileAsync(userId, versionId, index, file, entryStream, ct);
         }
     }
 
@@ -1179,9 +1189,16 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var ledger = await LoadLedgerAsync(userId, ct);
         var entry = Find(ledger, versionId);
         if (!allowRecycled) RequireActive(ledger, entry.NoteId, "读取材料文件");
+        else RejectPurgedNote(ledger, entry.NoteId);
         if (entry.Phase == "Uploading") throw Conflict("材料尚未提交完整");
-        var files = NoteMaterialManifestValidator.Validate(await RequestAsync(userId, versionId, ct), ReadLimits);
-        var file = FileAt(files, fileIndex);
+        var request = await RequestAsync(userId, versionId, ct);
+        var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+        await CopyVerifiedFileAsync(userId, versionId, fileIndex, FileAt(files, fileIndex), output, ct);
+    }
+
+    private async Task CopyVerifiedFileAsync(Guid userId, Guid versionId, int fileIndex,
+        NoteUploadedMaterial file, Stream output, CancellationToken ct)
+    {
         await VerifyFileAsync(userId, versionId, fileIndex, file, ct);
         for (var part = 0; part < PartCount(file); part++)
         {
@@ -1465,6 +1482,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             .ThenBy(item => item.Key, StringComparer.Ordinal)
             .ToArray();
         if (entries.Length == 0) throw new DomainException(40401, "笔记不存在");
+        RejectPurgedNote(ledger, noteId);
 
         var currentVersionId = Current(ledger, noteId);
         if (currentVersionId is { } currentId &&
@@ -1605,14 +1623,29 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     // Recycle uses this same lock. Never re-enter the material store or await a provider
     // while holding it. A missing lifecycle entry is still valid for pre-ledger notes.
     internal Task<IAsyncDisposable> LockActiveNoteAsync(Guid userId, Guid noteId, CancellationToken ct) =>
-        LockNoteWriteAsync(userId, noteId, allowRecycled: false, ct);
+        LockNoteAsync(userId, noteId, allowRecycled: false, ct);
 
     // Only checkpoints for calls already in flight may be saved after recycle. Neither
     // kind of write may recreate content once the destructive phase has started.
     internal Task<IAsyncDisposable> LockResultWriteAsync(Guid userId, Guid noteId, CancellationToken ct) =>
-        LockNoteWriteAsync(userId, noteId, allowRecycled: true, ct);
+        LockNoteAsync(userId, noteId, allowRecycled: true, ct);
 
-    private async Task<IAsyncDisposable> LockNoteWriteAsync(Guid userId, Guid noteId,
+    // Read-only viewers can show previously saved results until irreversible cleanup starts.
+    internal Task<IAsyncDisposable> LockReadableNoteAsync(Guid userId, Guid noteId, CancellationToken ct) =>
+        LockNoteAsync(userId, noteId, allowRecycled: true, ct);
+
+    // Task descriptors may take task-store locks and read more materials. Check their final
+    // snapshot together, after those locks are released, so a purge cannot leak a stale row.
+    internal async Task<IReadOnlyList<T>> FilterReadableTasksAsync<T>(Guid userId,
+        IReadOnlyList<T> tasks, Func<T, Guid> noteId, CancellationToken ct)
+    {
+        if (tasks.Count == 0) return tasks;
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct, readOnly: true);
+        return tasks.Where(task => !IsPurgingOrPurged(ledger, noteId(task))).ToArray();
+    }
+
+    private async Task<IAsyncDisposable> LockNoteAsync(Guid userId, Guid noteId,
         bool allowRecycled, CancellationToken ct)
     {
         var lease = await LockAsync(userId, ct);
@@ -1939,11 +1972,14 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             throw Conflict("笔记版本已变化，请先重新读取 get_native_note_versions 后再试");
     }
 
+    private static bool IsPurgingOrPurged(Ledger ledger, Guid noteId) =>
+        ledger.PurgedNoteIds.Contains(noteId) ||
+        ledger.DeletedNotes.TryGetValue(Key(noteId), out var marker) && marker.PurgeStartedAt.HasValue;
+
     private static void RejectPurgedNote(Ledger ledger, Guid noteId)
     {
-        if (ledger.PurgedNoteIds.Contains(noteId) ||
-            ledger.DeletedNotes.TryGetValue(Key(noteId), out var marker) && marker.PurgeStartedAt.HasValue)
-            throw Conflict("笔记已进入永久清理，不能继续写入");
+        if (IsPurgingOrPurged(ledger, noteId))
+            throw Conflict("笔记已进入永久清理，无法继续访问内容");
     }
 
     // A rapid restore and recycle must advance the generation even with a coarse

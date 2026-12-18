@@ -180,6 +180,49 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task RecycledNoteResultsRemainReadableOnlyUntilPermanentCleanupStarts()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var asr = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(AsrRoute,
+            new StartNoteAsrRequest(Guid.NewGuid(), _owner, material.VersionId, _asrConsent, "zh")));
+        using (var scope = _factory.Services.CreateScope())
+            await scope.ServiceProvider.GetRequiredService<NoteAsrJob>().RunAsync(_owner, asr.TaskId, default);
+        var task = await Data<NoteDerivedTaskDto>(await _client.PostAsJsonAsync(DerivedRoute,
+            new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId, asr.TaskId, _consent)));
+        await Run(task.TaskId);
+        var deleted = await Data<NativeNoteDeletedItem>(await _client.DeleteAsync(
+            $"/api/v1/native-notes/{material.NoteId}"));
+
+        const string artifacts = "/api/v1/native-notes/derived-artifacts";
+        var list = await Data<NoteDerivedArtifactDto[]>(await _client.GetAsync($"{artifacts}?noteId={material.NoteId}"));
+        var artifact = list.Single(item => item.Kind == NoteDerivedArtifactKind.CompleteRecord);
+        var versionId = Assert.Single(artifact.Versions).VersionId;
+        var recordUrl = $"{artifacts}/{artifact.ArtifactId}/versions/{versionId}";
+        var segmentsUrl = $"{AsrRoute}/{asr.TaskId}/segments";
+        var record = await Data<NoteDerivedVersionDto>(await _client.GetAsync(recordUrl));
+        Assert.Equal(RecordCompletion(), record.ContentMarkdown);
+        var segments = await Data<NoteAsrSegmentsDto>(await _client.GetAsync(segmentsUrl));
+        Assert.Equal("Successful ASR transcript for derived fixture", Assert.Single(segments.Items).Transcript);
+
+        // Simulate interruption after the durable marker but before the task files are removed.
+        await materials.MarkPurgeStartedAsync(_owner, material.NoteId, deleted.DeletedAt);
+        foreach (var url in new[]
+                 {
+                     $"{AsrRoute}/{asr.TaskId}", segmentsUrl, $"{DerivedRoute}/{task.TaskId}",
+                     $"{DerivedRoute}/{task.TaskId}/steps", $"{DerivedRoute}/{task.TaskId}/receipt",
+                     $"{artifacts}?noteId={material.NoteId}", $"{artifacts}/{artifact.ArtifactId}", recordUrl
+                 })
+        {
+            using var response = await _client.GetAsync(url);
+            Assert.True(response.StatusCode == HttpStatusCode.Conflict, $"{url}: {response.StatusCode}");
+        }
+        Assert.Empty(await Data<NoteAsrTaskDto[]>(await _client.GetAsync(AsrRoute)));
+        Assert.Empty(await Data<NoteDerivedTaskDto[]>(await _client.GetAsync(DerivedRoute)));
+    }
+
+    [Fact]
     public async Task RealLoopbackReceivesExactPhotoAndInkBytesAndPublishesTwoIndependentCandidates()
     {
         var material = NoteDerivedFixture.CreateMaterial();

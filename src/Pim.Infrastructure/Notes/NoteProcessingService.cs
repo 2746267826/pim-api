@@ -64,7 +64,9 @@ public sealed class NoteProcessingService(
         CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        return await GetForOwnerAsync(owner, noteId, versionId, allowRecycled: true, ct);
+        var status = await GetForOwnerAsync(owner, noteId, versionId, allowRecycled: true, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, noteId, ct);
+        return status;
     }
 
     public async Task<NoteProcessingStatusDto> GetByProcessingIdAsync(Guid processingId,

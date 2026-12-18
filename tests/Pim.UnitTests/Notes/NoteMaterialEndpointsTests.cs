@@ -455,6 +455,45 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
     }
 
     [Fact]
+    public async Task PurgeMarkerBlocksContentDownloadsAndMcpDetailsWhileCleanupCanStillBeRetried()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "notes-purging");
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create();
+        await UploadAllAsync(store, owner.UserId, fixture);
+        var noteId = fixture.Request.NoteId;
+        var versionUrl = $"{Root}/versions/{fixture.Request.VersionId}";
+        var noteUrl = $"{Root}/mcp/notes/{noteId}";
+        var deleted = await store.SoftDeleteAsync(owner.UserId, noteId);
+        var urls = new[] { versionUrl, $"{versionUrl}/files/0", $"{versionUrl}/bundle",
+            noteUrl, $"{noteUrl}/versions", $"{noteUrl}/results", $"{noteUrl}/processing" };
+        foreach (var url in urls)
+        {
+            using var response = await client.GetAsync(url);
+            Assert.True(response.StatusCode == HttpStatusCode.OK, $"{url}: {response.StatusCode}");
+        }
+
+        await store.MarkPurgeStartedAsync(owner.UserId, noteId, deleted.DeletedAt);
+        Assert.Equal(deleted.DeletedAt, Assert.Single(await store.ListDeletedAsync(owner.UserId)).DeletedAt);
+        foreach (var url in urls)
+        {
+            using var response = await client.GetAsync(url);
+            Assert.True(response.StatusCode == HttpStatusCode.Conflict, $"{url}: {response.StatusCode}");
+            Assert.DoesNotContain(fixture.Request.InputJson, await response.Content.ReadAsStringAsync());
+        }
+
+        await store.PurgeDeletedAsync(owner.UserId, noteId, deleted.DeletedAt);
+        Assert.True(await store.CompletePurgeAsync(owner.UserId, noteId, deleted.DeletedAt));
+        Assert.Empty(await store.ListDeletedAsync(owner.UserId));
+        foreach (var url in urls)
+        {
+            using var response = await client.GetAsync(url);
+            Assert.True(response.StatusCode == HttpStatusCode.NotFound, $"{url}: {response.StatusCode}");
+        }
+    }
+
+    [Fact]
     public async Task RecycledNoteIsReadOnlyAcrossRestSearchAndProcessingSources()
     {
         var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,

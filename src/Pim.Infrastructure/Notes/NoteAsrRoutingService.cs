@@ -1149,21 +1149,26 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
         var owner = await RequireActiveOwnerAsync(ct);
         var attempt = await db.NoteAsrAttempts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == attemptId && x.OwnerId == owner, ct)
             ?? throw new DomainException(40401, "转写 attempt 不存在");
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, attempt.NoteId, ct);
         return DescribeAttempt(attempt);
     }
 
     public async Task<IReadOnlyList<NoteAsrAttemptDetailDto>> ListAttemptsAsync(Guid taskId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        return (await db.NoteAsrAttempts.AsNoTracking().Where(x => x.OwnerId == owner && x.TaskId == taskId)
-            .OrderByDescending(x => x.CreatedAt).Take(100).ToListAsync(ct)).Select(DescribeAttempt).ToArray();
+        var attempts = await db.NoteAsrAttempts.AsNoTracking().Where(x => x.OwnerId == owner && x.TaskId == taskId)
+            .OrderByDescending(x => x.CreatedAt).Take(100).ToListAsync(ct);
+        var readable = await materials.FilterReadableTasksAsync(owner, attempts, item => item.NoteId, ct);
+        return readable.Select(DescribeAttempt).ToArray();
     }
 
     public async Task<IReadOnlyList<NoteAsrAttemptDetailDto>> ListRecentAttemptsAsync(CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        return (await db.NoteAsrAttempts.AsNoTracking().Where(x => x.OwnerId == owner)
-            .OrderByDescending(x => x.CreatedAt).Take(50).ToListAsync(ct)).Select(DescribeAttempt).ToArray();
+        var attempts = await db.NoteAsrAttempts.AsNoTracking().Where(x => x.OwnerId == owner)
+            .OrderByDescending(x => x.CreatedAt).Take(50).ToListAsync(ct);
+        var readable = await materials.FilterReadableTasksAsync(owner, attempts, item => item.NoteId, ct);
+        return readable.Select(DescribeAttempt).ToArray();
     }
 
     /// <summary>

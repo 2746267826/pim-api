@@ -570,6 +570,40 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     [SkippableFact]
+    public async Task Batch_transcripts_are_hidden_while_purge_is_waiting_for_database_cleanup()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        try
+        {
+            var (jobId, _) = await SeedPendingJobAsync(seed);
+            await using var db = NewDb(seed.Owner);
+            var job = await db.NoteAsrBatchJobs.SingleAsync(item => item.Id == jobId);
+            job.Status = "Completed";
+            job.ResultJson = "{\"content\":\"stored transcript\"}";
+            await db.SaveChangesAsync();
+            var materials = Materials(seed.Owner);
+            var noteId = (await materials.PromoteAsync(seed.Owner, seed.VersionId, null)).NoteId;
+            var deleted = await materials.SoftDeleteAsync(seed.Owner, noteId);
+            var factory = new SyntheticFactory((_, _) => throw new InvalidOperationException("unexpected provider call"));
+            var service = NewService(db, seed.Owner, factory);
+            Assert.Equal(job.ResultJson, (await service.GetAsync(jobId, default)).ResultJson);
+            Assert.Equal(jobId, Assert.Single(await service.ListAsync(default)).Id);
+
+            await materials.MarkPurgeStartedAsync(seed.Owner, noteId, deleted.DeletedAt);
+            Assert.Empty(await service.ListAsync(default));
+            var error = await Assert.ThrowsAsync<DomainException>(() => service.GetAsync(jobId, default));
+            Assert.Equal(40901, error.ErrorCode);
+            var poll = await Assert.ThrowsAsync<DomainException>(() => service.PollAsync(jobId, default));
+            Assert.Equal(40901, poll.ErrorCode);
+        }
+        finally
+        {
+            await CleanupAsync(seed.Owner);
+        }
+    }
+
+    [SkippableFact]
     public async Task Known_handle_survives_canceled_caller_and_sink_rejects_wrong_binding()
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");

@@ -161,7 +161,8 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             }
             result.Add(Describe(state, canonicalId));
         }
-        return result.OrderByDescending(x => x.CreatedAt).ToArray();
+        var readable = await materials.FilterReadableTasksAsync(owner, result, task => task.NoteId, ct);
+        return readable.OrderByDescending(x => x.CreatedAt).ToArray();
     }
     public async Task<NoteAsrSourcesSnapshotDto> SourcesAsync(int offset, int limit, bool includeUploading,
         CancellationToken ct)
@@ -183,10 +184,10 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
     public async Task<NoteAsrTaskDto> GetAsync(Guid id, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        var state = await tasks.ReadAsync(owner, id, ct);
-        if (await IsActiveNoteAsync(owner, state.NoteId, ct))
-            state = await ReconcileAsync(owner, id, ct);
-        return await DescribeAsync(owner, state, ct);
+        var state = await ReconcileAsync(owner, id, ct);
+        var task = await DescribeAsync(owner, state, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, state.NoteId, ct);
+        return task;
     }
 
     /// <summary>
@@ -210,9 +211,8 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
     {
         var owner = await RequireActiveOwnerAsync(ct);
         if (offset < 0 || limit is < 1 or > 20) throw new DomainException(40001, "分片分页范围无效，单页最多20片");
-        var state = await tasks.ReadAsync(owner, id, ct);
-        if (await IsActiveNoteAsync(owner, state.NoteId, ct))
-            state = await ReconcileAsync(owner, id, ct);
+        var state = await ReconcileAsync(owner, id, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, state.NoteId, ct);
         IReadOnlyList<NoteAsrStep> steps = recordingId is { } selected
             ? state.Steps.Where(x => x.RecordingId == selected).ToArray()
             : state.Steps;

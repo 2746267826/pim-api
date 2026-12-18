@@ -642,6 +642,12 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         CancellationToken ct)
     {
         var artifact = await ReadArtifactByIdAsync(owner, artifactId, ct);
+        return await GetVersionAsync(owner, artifact, versionId, ct);
+    }
+
+    internal async Task<NoteDerivedVersionDto> GetVersionAsync(Guid owner, NoteDerivedArtifactState artifact,
+        Guid versionId, CancellationToken ct)
+    {
         var version = await TryReadVersionAsync(owner, artifact, versionId, ct)
             ?? throw new DomainException(40401, "派生版本不存在");
         return DescribeVersion(artifact, version);
@@ -860,7 +866,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
     private Task SaveVersionAsync(NoteDerivedVersionState version, CancellationToken ct) =>
         WriteAsync(VersionPath(version.Owner, version.NoteId, version.Kind, version.VersionId), version, ct);
 
-    private async Task<NoteDerivedArtifactDto> DescribeArtifactAsync(Guid owner,
+    internal async Task<NoteDerivedArtifactDto> DescribeArtifactAsync(Guid owner,
         NoteDerivedArtifactState artifact, CancellationToken ct)
     {
         var versions = new List<NoteDerivedVersionState>();

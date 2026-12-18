@@ -113,25 +113,29 @@ public sealed class NoteDerivedService(
     public async Task<IReadOnlyList<NoteDerivedTaskDto>> ListAsync(Guid? noteId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        var states = await store.ListTasksAsync(owner, noteId, ct);
+        var states = await materials.FilterReadableTasksAsync(owner,
+            await store.ListTasksAsync(owner, noteId, ct), task => task.NoteId, ct);
         var result = new List<NoteDerivedTaskDto>(states.Count);
         foreach (var state in states) result.Add(await DescribeAsync(state, ct));
-        return result;
+        return await materials.FilterReadableTasksAsync(owner, result, task => task.NoteId, ct);
     }
 
     public async Task<NoteDerivedTaskDto> GetAsync(Guid taskId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
         await job.ReconcileAsync(owner, taskId, ct);
-        return await DescribeAsync(await store.ReadTaskAsync(owner, taskId, ct), ct);
+        var task = await DescribeAsync(await store.ReadTaskAsync(owner, taskId, ct), ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, task.NoteId, ct);
+        return task;
     }
 
     public async Task<NoteDerivedTaskReceiptDto> ReceiptAsync(Guid taskId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
         await job.ReconcileAsync(owner, taskId, ct);
-        return NoteResponsePrivacy.RedactReceipt(
-            await job.ReceiptAsync(owner, taskId, ct), _includeDiagnostics);
+        var receipt = await job.ReceiptAsync(owner, taskId, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, receipt.NoteId, ct);
+        return NoteResponsePrivacy.RedactReceipt(receipt, _includeDiagnostics);
     }
 
     public async Task<NoteDerivedStepsDto> StepsAsync(Guid taskId, int offset, int limit, CancellationToken ct)
@@ -140,6 +144,7 @@ public sealed class NoteDerivedService(
         if (offset < 0 || limit is < 1 or > 100)
             throw Invalid("派生步骤分页范围无效，单页最多100步");
         var state = await store.ReadTaskAsync(owner, taskId, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, state.NoteId, ct);
         var steps = new NoteDerivedStepsDto(state.Steps.Count, offset, state.Steps.Skip(offset).Take(limit)
             .Select(NoteDerivedStore.DescribeStep).ToArray());
         return NoteResponsePrivacy.RedactSteps(steps, _includeDiagnostics);
@@ -313,26 +318,30 @@ public sealed class NoteDerivedService(
     {
         var owner = await RequireActiveOwnerAsync(ct);
         if (noteId == Guid.Empty) throw Invalid("笔记标识无效");
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, noteId, ct);
         var artifacts = await store.ListArtifactsAsync(owner, noteId, ct);
         var result = new List<NoteDerivedArtifactDto>(artifacts.Count);
         foreach (var artifact in artifacts)
             result.Add(NoteResponsePrivacy.RedactArtifact(
-                await store.DescribeArtifactAsync(owner, artifact.ArtifactId, ct), _includeDiagnostics));
+                await store.DescribeArtifactAsync(owner, artifact, ct), _includeDiagnostics));
         return result;
     }
 
     public async Task<NoteDerivedArtifactDto> GetArtifactAsync(Guid artifactId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        return NoteResponsePrivacy.RedactArtifact(
-            await store.DescribeArtifactAsync(owner, artifactId, ct), _includeDiagnostics);
+        var artifact = await store.DescribeArtifactAsync(owner, artifactId, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, artifact.NoteId, ct);
+        return NoteResponsePrivacy.RedactArtifact(artifact, _includeDiagnostics);
     }
 
     public async Task<NoteDerivedVersionDto> GetVersionAsync(Guid artifactId, Guid versionId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
+        var artifact = await store.GetArtifactAsync(owner, artifactId, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, artifact.NoteId, ct);
         return NoteResponsePrivacy.RedactVersion(
-            await store.GetVersionAsync(owner, artifactId, versionId, ct), _includeDiagnostics);
+            await store.GetVersionAsync(owner, artifact, versionId, ct), _includeDiagnostics);
     }
 
     public async Task<NoteDerivedMutationDto> SaveManualRevisionAsync(Guid artifactId,
