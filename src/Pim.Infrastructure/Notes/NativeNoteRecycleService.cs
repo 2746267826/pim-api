@@ -85,6 +85,9 @@ public sealed class NativeNoteRecycleService(
             await processingService.StopForRecycleAsync(owner, noteId, versionIds, ct);
         }
 
+        foreach (var contributor in purgeContributors ?? [])
+            await contributor.StopQueuedAsync(owner, noteId, ct);
+
         return deleted;
     }
 
