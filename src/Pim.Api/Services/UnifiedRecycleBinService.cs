@@ -835,68 +835,33 @@ public sealed class RecycleBinPurgeService(
         DateTimeOffset? deletedTo,
         CancellationToken ct)
     {
-        var result = new List<RecycleBinItemDto>();
-        var page = 1;
-        while (true)
-        {
-            var batch = await calendar.ListAsync(
-                "all",
-                search,
-                deletedFrom,
-                deletedTo,
-                page,
-                100,
-                ct);
-            result.AddRange(batch.Items.Select(CalendarItem));
-            if (page >= batch.TotalPages || batch.Items.Count == 0) break;
-            page++;
-        }
-        return result;
+        var snapshot = await calendar.ListSnapshotAsync("all", search, deletedFrom, deletedTo, ct);
+        return snapshot.Select(CalendarItem).ToArray();
     }
 
     private async Task<CalendarTarget?> CalendarTargetAsync(string domain, Guid id,
         CancellationToken ct)
     {
-        var task = await db.Set<TaskEntity>()
-            .IgnoreQueryFilters()
-            .AsNoTracking()
-            .Where(row => row.Id == id && row.UserId == UserId)
-            .Select(row => new { row.Title, row.DeletedAt })
-            .SingleOrDefaultAsync(ct);
-        if (task is not null)
-        {
-            return domain == RecycleBinDomains.Task
-                ? new CalendarTarget("task", task.Title, task.DeletedAt is null, task.DeletedAt)
-                : null;
-        }
+        var isTask = domain == RecycleBinDomains.Task;
+        var entry = isTask
+            ? db.Set<TaskEntity>().IgnoreQueryFilters()
+                .Where(row => row.Id == id && row.UserId == UserId)
+                .Select(row => new { Type = "task", row.Title, row.DeletedAt })
+            : db.Set<EventEntity>().IgnoreQueryFilters()
+                .Where(row => row.Id == id && row.Calendar.UserId == UserId)
+                .Select(row => new { Type = "event", row.Title, row.DeletedAt });
+        var book = db.Set<CalendarEntity>().IgnoreQueryFilters()
+            .Where(row => row.Id == id && row.UserId == UserId && (row.Kind == "task") == isTask)
+            .Select(row => new { Type = isTask ? "task-book" : "calendar", Title = row.Name, row.DeletedAt });
 
-        var evt = await db.Set<EventEntity>()
-            .IgnoreQueryFilters()
-            .AsNoTracking()
-            .Where(row => row.Id == id && row.Calendar.UserId == UserId)
-            .Select(row => new { row.Title, row.DeletedAt })
-            .SingleOrDefaultAsync(ct);
-        if (evt is not null)
-        {
-            return domain == RecycleBinDomains.Calendar
-                ? new CalendarTarget("event", evt.Title, evt.DeletedAt is null, evt.DeletedAt)
-                : null;
-        }
-
-        var book = await db.Set<CalendarEntity>()
-            .IgnoreQueryFilters()
-            .AsNoTracking()
-            .Where(row => row.Id == id && row.UserId == UserId)
-            .Select(row => new { row.Name, row.Kind, row.DeletedAt })
-            .SingleOrDefaultAsync(ct);
-        if (book is null) return null;
-        var expectedDomain = book.Kind == "task" ? RecycleBinDomains.Task : RecycleBinDomains.Calendar;
-        if (domain != expectedDomain) return null;
-        return new CalendarTarget(
-            book.Kind == "task" ? "task-book" : "calendar",
-            book.Name,
-            book.DeletedAt is null,
-            book.DeletedAt);
+        // A book and an independent item have distinct primary-key spaces. Never guess which
+        // one the client meant if the untyped purge reference matches both in the same domain.
+        var candidates = await entry.Concat(book).ToListAsync(ct);
+        if (candidates.Count > 1)
+            throw new DomainException(40901, "回收项与所属领域的本共用标识，无法唯一确定清理对象");
+        var target = candidates.SingleOrDefault();
+        return target is null ? null : new CalendarTarget(
+            target.Type, target.Title, target.DeletedAt is null, target.DeletedAt);
     }
 
     private async Task<string> TitleAsync(RecycleBinItemRef item, CancellationToken ct)

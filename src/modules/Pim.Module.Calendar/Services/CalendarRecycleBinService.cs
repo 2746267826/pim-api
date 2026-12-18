@@ -1,3 +1,4 @@
+using System.Data;
 using Microsoft.EntityFrameworkCore;
 using Pim.Core.Common;
 using Pim.Core.Exceptions;
@@ -40,15 +41,43 @@ public sealed class CalendarRecycleBinService
         int pageSize,
         CancellationToken ct = default)
     {
-        var normalizedType = NormalizeListType(type);
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 1, 100);
+        var items = await ListSnapshotAsync(type, search, deletedFrom, deletedTo, ct);
+        var totalPages = (int)Math.Ceiling(items.Count / (double)pageSize);
+        var offset = (long)(page - 1) * pageSize;
+        var pageItems = items.Skip((int)Math.Min(offset, items.Count)).Take(pageSize).ToList();
+        return new PagedResult<CalendarRecycleBinItem>(pageItems, page, pageSize, items.Count, totalPages);
+    }
+
+    // Both recycle-bin views group and page the same owner snapshot. The book and its members
+    // must be read from one database generation, even when a restore commits between queries.
+    public Task<IReadOnlyList<CalendarRecycleBinItem>> ListSnapshotAsync(string? type,
+        string? search, DateTimeOffset? deletedFrom, DateTimeOffset? deletedTo, CancellationToken ct)
+    {
+        var normalizedType = NormalizeListType(type);
+        if (!_db.Database.IsNpgsql() || _db.Database.CurrentTransaction is not null)
+            return ReadItemsAsync(normalizedType, search, deletedFrom, deletedTo, ct);
+
+        return _db.Database.CreateExecutionStrategy().ExecuteAsync(async token =>
+        {
+            await using var snapshot = await _db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
+            var items = await ReadItemsAsync(normalizedType, search, deletedFrom, deletedTo, token);
+            await snapshot.CommitAsync(token);
+            return items;
+        }, ct);
+    }
+
+    private async Task<IReadOnlyList<CalendarRecycleBinItem>> ReadItemsAsync(string normalizedType,
+        string? search, DateTimeOffset? deletedFrom, DateTimeOffset? deletedTo, CancellationToken ct)
+    {
         var items = new List<CalendarRecycleBinItem>();
 
         if (normalizedType is "all" or "calendar" or "task-book")
         {
             var calendars = await _db.Set<CalendarEntity>()
                 .IgnoreQueryFilters()
+                .AsNoTracking()
                 .Where(c => c.UserId == UserId && c.DeletedAt != null)
                 .ToListAsync(ct);
 
@@ -125,15 +154,12 @@ public sealed class CalendarRecycleBinService
         if (deletedTo.HasValue)
             items = items.Where(i => i.DeletedAt <= deletedTo.Value).ToList();
 
-        var totalCount = items.Count;
-        var totalPages = (int)Math.Ceiling(totalCount / (double)pageSize);
-        var pageItems = items
+        return items
             .OrderByDescending(i => i.DeletedAt)
-            .Skip((page - 1) * pageSize)
-            .Take(pageSize)
-            .ToList();
-
-        return new PagedResult<CalendarRecycleBinItem>(pageItems, page, pageSize, totalCount, totalPages);
+            .ThenBy(i => i.Type, StringComparer.Ordinal)
+            .ThenBy(i => i.Id)
+            .DistinctBy(i => (i.Type, i.Id))
+            .ToArray();
     }
 
     public async Task<CalendarRestorePreviewResponse> PreviewRestoreAsync(string type, Guid id, CancellationToken ct = default)

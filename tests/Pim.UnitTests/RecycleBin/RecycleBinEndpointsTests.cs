@@ -150,6 +150,73 @@ public sealed class RecycleBinEndpointsTests : IDisposable
     }
 
     [Fact]
+    public async Task CalendarImpactUsesCompleteGroupsBeforePagingAndKeepsIndependentIdentities()
+    {
+        PimDbContext.RegisterModuleAssembly(typeof(CalendarEntity).Assembly);
+        var session = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "q03-calendar-pages");
+        using var client = AuthRegistrationTestHost.Authed(_factory, session.AccessToken);
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        var deletedAt = DateTimeOffset.UtcNow;
+        var group = Guid.NewGuid();
+        var book = new CalendarEntity
+        {
+            UserId = session.UserId, Name = "跨页回收", Kind = "calendar",
+            DeletedAt = deletedAt, DeletedByOperationId = group
+        };
+        db.Add(book);
+        var independent = new List<Guid>();
+        for (var index = 0; index < 218; index++)
+        {
+            var belongsToBook = index < 113;
+            var entry = new EventEntity
+            {
+                Id = index == 113 ? book.Id : Guid.NewGuid(), Calendar = book, CalendarId = book.Id,
+                Uid = Guid.NewGuid().ToString("N"), Title = $"日程 {index}",
+                DtStart = deletedAt, DtEnd = deletedAt.AddHours(1), DeletedAt = deletedAt,
+                DeletedByOperationId = belongsToBook ? group : Guid.Empty
+            };
+            db.Add(entry);
+            if (!belongsToBook) independent.Add(entry.Id);
+        }
+        // A legacy task linked to a calendar of the wrong kind must stay separately visible.
+        var misplaced = new TaskEntity
+        {
+            UserId = session.UserId, Calendar = book, CalendarId = book.Id,
+            Uid = Guid.NewGuid().ToString("N"), Title = "单独回收的任务",
+            DeletedAt = deletedAt, DeletedByOperationId = group
+        };
+        db.Add(misplaced);
+        await db.SaveChangesAsync();
+
+        var items = new List<UnifiedRecycleBinItemDto>();
+        for (var pageNumber = 1; pageNumber <= 3; pageNumber++)
+        {
+            var page = (await client.GetFromJsonAsync<ApiResponse<UnifiedRecycleBinPageDto>>(
+                $"/api/v1/recycle-bin?page={pageNumber}&pageSize=50"))!.Data!;
+            Assert.Equal(107, page.TotalCount);
+            items.AddRange(page.Items);
+        }
+        Assert.Equal(107, items.DistinctBy(item => (item.Type, item.Id)).Count());
+        Assert.Equal(114, Assert.Single(items, item => item.Type == "calendar" && item.Id == book.Id).AffectedCount);
+        Assert.Equal(1, Assert.Single(items, item => item.Type == "task" && item.Id == misplaced.Id).AffectedCount);
+        var events = items.Where(item => item.Type == "event").ToArray();
+        Assert.Equal(independent.OrderBy(id => id), events.Select(item => item.Id));
+        Assert.All(events, item => Assert.Equal(1, item.AffectedCount));
+
+        // The current purge contract identifies an item by domain, id and deletion time.
+        // It cannot disambiguate this pair, so neither object may be removed.
+        using var purge = await client.PostAsJsonAsync("/api/v1/recycle-bin/purge",
+            new RecycleBinPurgeRequest([new(RecycleBinDomains.Calendar, book.Id, deletedAt)], Guid.NewGuid()));
+        var result = (await purge.Content.ReadFromJsonAsync<ApiResponse<RecycleBinBatchReceiptDto>>())!.Data!;
+        var refused = Assert.Single(result.Items);
+        Assert.Equal(RecycleBinItemStatuses.Failed, refused.Status);
+        Assert.Equal(40901, refused.ErrorCode);
+        Assert.True(await db.Set<CalendarEntity>().IgnoreQueryFilters().AnyAsync(row => row.Id == book.Id));
+        Assert.True(await db.Set<EventEntity>().IgnoreQueryFilters().AnyAsync(row => row.Id == book.Id));
+    }
+
+    [Fact]
     public async Task Purge_SameOperationIdReplaysReceiptAndDifferentPayloadIs409()
     {
         PimDbContext.RegisterModuleAssembly(typeof(CalendarEntity).Assembly);
@@ -181,7 +248,12 @@ public sealed class RecycleBinEndpointsTests : IDisposable
                 DeletedByOperationId = Guid.NewGuid(),
                 DeletedByOperationKind = "single"
             };
-            db.AddRange(calendar, evt);
+            var otherDomain = new TaskEntity
+            {
+                Id = evt.Id, UserId = session.UserId, Uid = Guid.NewGuid().ToString("N"),
+                Title = "与日程同标识的任务", DeletedAt = deletedAt, DeletedByOperationId = Guid.NewGuid()
+            };
+            db.AddRange(calendar, evt, otherDomain);
             await db.SaveChangesAsync();
             eventId = evt.Id;
         }
@@ -200,6 +272,12 @@ public sealed class RecycleBinEndpointsTests : IDisposable
         Assert.Equal("purge", first.Action);
         Assert.Equal(1, first.Succeeded);
         Assert.Equal(RecycleBinItemStatuses.Success, Assert.Single(first.Items).Status);
+        using (var verify = _factory.Services.CreateScope())
+        {
+            var db = verify.ServiceProvider.GetRequiredService<PimDbContext>();
+            Assert.False(await db.Set<EventEntity>().IgnoreQueryFilters().AnyAsync(row => row.Id == eventId));
+            Assert.True(await db.Set<TaskEntity>().IgnoreQueryFilters().AnyAsync(row => row.Id == eventId));
+        }
 
         var replayResponse = await client.PostAsJsonAsync("/api/v1/recycle-bin/purge", request);
         Assert.Equal(HttpStatusCode.OK, replayResponse.StatusCode);
