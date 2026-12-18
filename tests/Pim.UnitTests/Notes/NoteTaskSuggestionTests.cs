@@ -128,6 +128,53 @@ public sealed class NoteTaskSuggestionTests
     }
 
     [SkippableFact]
+    public async Task RecycleDuringSourceReadPreventsPersistingTheExtractionSnapshot()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_suggestion_recycle_read");
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false, withVisuals: false);
+        await NoteDerivedFixture.UploadAsync(harness.Materials, harness.Owner, material);
+        harness.Source.NoteId = material.NoteId;
+        harness.Source.BeforeReturn = () => harness.Materials.SoftDeleteAsync(harness.Owner, material.NoteId);
+
+        var error = await Assert.ThrowsAsync<DomainException>(() =>
+            harness.Service.StartExtractionAsync(harness.Request(), default));
+
+        Assert.Equal(40901, error.ErrorCode);
+        Assert.Equal(1, harness.Source.ReadCount);
+        Assert.Empty(await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>().ToListAsync());
+        Assert.Equal(0, harness.Wire.Calls);
+    }
+
+    [SkippableFact]
+    public async Task RecycleDuringExtractionKeepsTheCallReceiptWithoutPublishingDrafts()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_suggestion_recycle_result");
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false, withVisuals: false);
+        await NoteDerivedFixture.UploadAsync(harness.Materials, harness.Owner, material);
+        harness.Source.NoteId = material.NoteId;
+        var extraction = await harness.Service.StartExtractionAsync(harness.Request(), default);
+        harness.Wire.Reply =
+            """{"suggestions":[{"title":"迟到的建议","description":null,"priority":5,"due":null}]}""";
+        harness.Wire.BeforeReply = async () =>
+        {
+            await harness.Materials.SoftDeleteAsync(harness.Owner, material.NoteId);
+            await using var other = harness.NewContext();
+            await harness.NewJob(other).RunAsync(harness.Owner, extraction.Id, default);
+            var active = await other.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking().SingleAsync();
+            Assert.Equal(NoteTaskSuggestionExtractionStatuses.Running, active.Status);
+        };
+
+        await harness.Job.RunAsync(harness.Owner, extraction.Id, default);
+
+        var stored = await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking().SingleAsync();
+        Assert.Equal(NoteTaskSuggestionExtractionStatuses.Failed, stored.Status);
+        Assert.Equal("note_recycled", stored.ErrorCode);
+        Assert.Equal((await harness.AdminDb.AiRequestLogs.SingleAsync()).Id, stored.AiCallLogId);
+        Assert.Empty(await harness.AdminDb.Set<NoteTaskSuggestionEntity>().ToListAsync());
+        Assert.Equal(1, harness.Wire.Calls);
+    }
+
+    [SkippableFact]
     public async Task ExtractionJobPersistsOrderedSuggestionsAndAuditsControlledWireCall()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_job");
@@ -1826,6 +1873,8 @@ public sealed class NoteTaskSuggestionTests
         private readonly ISecretProtector _secrets;
         private readonly DbContextOptions<PimDbContext> _options;
         private readonly FakeUser _currentUser;
+        private readonly string _storageRoot = Path.Combine(Path.GetTempPath(),
+            "pim-task-suggestion-materials", Guid.NewGuid().ToString("N"));
 
         private Harness(
             TempMigrationDatabase database,
@@ -1849,19 +1898,18 @@ public sealed class NoteTaskSuggestionTests
             Wire = wire;
             Profile = profile;
             var calendar = CreateCalendarService(db);
-            var materials = new NoteMaterialUploadStore(Options.Create(new NoteMaterialUploadOptions
+            Materials = new NoteMaterialUploadStore(Options.Create(new NoteMaterialUploadOptions
             {
-                StorageRoot = Path.Combine(Path.GetTempPath(), "pim-task-suggestion-materials",
-                    Guid.NewGuid().ToString("N"))
+                StorageRoot = _storageRoot
             }));
             var calls = new AiTextCallService(db, secrets, new AiProfileChatClientFactory(wire),
                 currentUser, new AiTextCallGate());
             Service = new NoteTaskSuggestionService(db, currentUser, source, calendar,
-                TimeProvider.System, NullLogger<NoteTaskSuggestionService>.Instance, jobs, materials);
+                TimeProvider.System, NullLogger<NoteTaskSuggestionService>.Instance, jobs, Materials);
             Job = new NoteTaskSuggestionExtractionJob(db, calendar,
                 new AiTextNoteTaskSuggestionModelClient(calls),
                 TimeProvider.System,
-                NullLogger<NoteTaskSuggestionExtractionJob>.Instance);
+                NullLogger<NoteTaskSuggestionExtractionJob>.Instance, Materials);
         }
 
         public Guid Owner { get; }
@@ -1871,6 +1919,7 @@ public sealed class NoteTaskSuggestionTests
         public PimDbContext Db { get; }
         public PimDbContext AdminDb => _database.Db;
         public FakeSourceReader Source { get; }
+        public NoteMaterialUploadStore Materials { get; }
         public Wire Wire { get; }
         public AiModelProfileEntity Profile { get; }
         public NoteTaskSuggestionService Service { get; }
@@ -1973,11 +2022,6 @@ public sealed class NoteTaskSuggestionTests
         public NoteTaskSuggestionService NewService(
             PimDbContext db, bool dispatchAvailable = true)
         {
-            var materials = new NoteMaterialUploadStore(Options.Create(new NoteMaterialUploadOptions
-            {
-                StorageRoot = Path.Combine(Path.GetTempPath(), "pim-task-suggestion-materials",
-                    Guid.NewGuid().ToString("N"))
-            }));
             return new(
                 db,
                 _currentUser,
@@ -1986,7 +2030,7 @@ public sealed class NoteTaskSuggestionTests
                 TimeProvider.System,
                 NullLogger<NoteTaskSuggestionService>.Instance,
                 dispatchAvailable ? new RecordingJobs() : null,
-                materials);
+                Materials);
         }
 
         public async Task<NoteTaskSuggestionDto> CreateSuggestionAsync(
@@ -2048,7 +2092,7 @@ public sealed class NoteTaskSuggestionTests
             return new NoteTaskSuggestionExtractionJob(db, CreateCalendarService(db),
                 new AiTextNoteTaskSuggestionModelClient(calls),
                 TimeProvider.System,
-                NullLogger<NoteTaskSuggestionExtractionJob>.Instance);
+                NullLogger<NoteTaskSuggestionExtractionJob>.Instance, Materials);
         }
 
         public async Task DeleteTaskAsync(Guid id)
@@ -2069,6 +2113,7 @@ public sealed class NoteTaskSuggestionTests
         {
             await Db.DisposeAsync();
             await _database.DisposeAsync();
+            if (Directory.Exists(_storageRoot)) Directory.Delete(_storageRoot, recursive: true);
         }
     }
 
@@ -2098,11 +2143,13 @@ public sealed class NoteTaskSuggestionTests
         public string ManifestSha256 { get; set; } = "";
         public Guid? GenerationTaskId { get; set; }
         public int ReadCount { get; private set; }
+        public Func<Task>? BeforeReturn { get; set; }
 
-        public Task<NoteTaskSuggestionSource> ReadAsync(Guid artifactId, Guid versionId, CancellationToken ct)
+        public async Task<NoteTaskSuggestionSource> ReadAsync(Guid artifactId, Guid versionId, CancellationToken ct)
         {
             ReadCount++;
-            return Task.FromResult(new NoteTaskSuggestionSource(
+            if (BeforeReturn is { } beforeReturn) await beforeReturn();
+            return new NoteTaskSuggestionSource(
                 NoteId,
                 ArtifactId,
                 ArtifactVersionId,
@@ -2110,7 +2157,7 @@ public sealed class NoteTaskSuggestionTests
                 ContentSha256,
                 InputSha256,
                 ManifestSha256,
-                GenerationTaskId));
+                GenerationTaskId);
         }
     }
 
@@ -2118,6 +2165,7 @@ public sealed class NoteTaskSuggestionTests
     {
         public string Reply { get; set; } = """{"suggestions":[]}""";
         public TimeSpan Delay { get; set; }
+        public Func<Task>? BeforeReply { get; set; }
         public int Calls => Volatile.Read(ref _calls);
         public string? LastRequestBody { get; private set; }
 
@@ -2130,6 +2178,7 @@ public sealed class NoteTaskSuggestionTests
                 HttpRequestMessage request, CancellationToken ct)
             {
                 Interlocked.Increment(ref owner._calls);
+                if (owner.BeforeReply is { } beforeReply) await beforeReply();
                 if (owner.Delay > TimeSpan.Zero)
                     await Task.Delay(owner.Delay, ct);
                 owner.LastRequestBody = await request.Content!.ReadAsStringAsync(ct);

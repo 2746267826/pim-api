@@ -1593,9 +1593,27 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     internal async Task EnsureNoteActiveAsync(Guid userId, Guid noteId,
         CancellationToken ct = default)
     {
-        await using var lease = await LockAsync(userId, ct);
-        var ledger = await LoadLedgerAsync(userId, ct);
-        RequireActive(ledger, noteId, "执行操作");
+        await using var lease = await LockActiveNoteAsync(userId, noteId, ct);
+    }
+
+    // Take the task-store lock first, then hold the ledger lock through the final write.
+    // Recycle uses this same lock. Never re-enter the material store or await a provider
+    // while holding it. A missing lifecycle entry is still valid for pre-ledger notes.
+    internal async Task<IAsyncDisposable> LockActiveNoteAsync(Guid userId, Guid noteId,
+        CancellationToken ct)
+    {
+        var lease = await LockAsync(userId, ct);
+        try
+        {
+            var ledger = await LoadLedgerAsync(userId, ct, readOnly: true);
+            RequireActive(ledger, noteId, "执行操作");
+            return lease;
+        }
+        catch
+        {
+            await lease.DisposeAsync();
+            throw;
+        }
     }
 
     internal async Task EnsureVersionNoteActiveAsync(Guid userId, Guid versionId,

@@ -481,7 +481,10 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
     }
 
     // Only the durable task runner supplies this identity, read from its persisted owner-bound intent.
-    internal async Task<AiTextCallResultDto> CallForOwnerAsync(Guid owner, AiAsrCallRequest request, Guid? taskId, CancellationToken ct)
+    internal async Task<AiTextCallResultDto> CallForOwnerAsync(Guid owner, AiAsrCallRequest request,
+        Guid? taskId, CancellationToken ct,
+        Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
+            beforeProviderDispatch = null)
     {
         if (request.ExpectedUserId != owner) throw new DomainException(40301, "会话已改变，音频未发送，请重新核对账号");
         if (!await db.Users.AsNoTracking().AnyAsync(x => x.Id == owner && x.IsActive, ct))
@@ -585,7 +588,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(profile.TimeoutSeconds));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct);
-            using var wire = new AiTextWireCapture();
+            using var wire = new AiTextWireCapture(beforeProviderDispatch: beforeProviderDispatch);
             var prepared = false;
             var abortSource = "none";
             var outcomeKnown = false;
@@ -624,6 +627,14 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     abortSource = row.ErrorCode == "output_limit_reached" ? "output_limit" : "provider_incomplete";
                     outcomeKnown = true;
                 }
+            }
+            catch (AiProviderSendRejectedException)
+            {
+                row.Status = "blocked";
+                row.ErrorCode = "send_rejected";
+                row.ErrorMessage = "处理状态已变化，本次未启动转写请求";
+                abortSource = "request_rejected";
+                outcomeKnown = true;
             }
             catch (OperationCanceledException)
             {

@@ -284,40 +284,47 @@ public sealed class NativeNoteRecycleService(
             if (!recovery && batchJobs.Any(row => !TerminalBatchStatuses.Contains(row.Status)))
                 throw new DomainException(40901, "笔记的 Batch 任务仍在进行，请等待任务结束或取消后重试永久删除");
 
-            if (!recovery)
+            // A recycle stop can leave the last in-flight step marked Running. Its worker
+            // owns the run lease until the provider has returned, even after StopRequested.
+            // Check before deleting attachments as well as at the eventual task file delete.
+            foreach (var taskId in discoveredAsrTaskIds)
             {
-                foreach (var taskId in discoveredAsrTaskIds)
-                {
-                    if (NoteAsrTaskStore.Active(await asr.ReadAsync(owner, taskId, ct)))
-                        throw new DomainException(40901, "笔记的转写任务正在执行，请等待任务结束或停止后重试永久删除");
-                }
-                if (discoveredDerivedTasks.Any(NoteDerivedStore.IsActive))
-                    throw new DomainException(40901, "笔记的派生任务正在执行，请等待任务结束或停止后重试永久删除");
+                using var runner = asr.TryRunLease(owner, taskId);
+                var state = await asr.ReadAsync(owner, taskId, ct);
+                if (runner is null || !recovery && !state.StopRequested && NoteAsrTaskStore.Active(state))
+                    throw new DomainException(40901, "笔记的转写任务正在执行，请等待任务结束或停止后重试永久删除");
             }
-
-            var sourceIds = asrTaskIds.Concat(derivedTaskIds)
-                .Select(id => id.ToString("D"))
-                .ToHashSet(StringComparer.Ordinal);
-
-            var logIds = ReadIds(intent.AiLogIdsJson);
-            if (sourceIds.Count > 0)
+            foreach (var task in discoveredDerivedTasks)
             {
-                var sourceLogIds = await db.AiRequestLogs
-                    .Where(log => log.UserId == owner
-                        && sourceIds.Contains(log.SourceObjectId)
-                        && (log.SourceObjectType == AsrSourceType || log.SourceObjectType == DerivedSourceType))
-                    .Select(log => log.Id)
-                    .ToListAsync(ct);
-                logIds.UnionWith(sourceLogIds);
+                using var runner = derived.TryRunLease(owner, task.Request.TaskId);
+                if (runner is null || !recovery && NoteDerivedStore.IsActive(task))
+                    throw new DomainException(40901, "笔记的派生任务正在执行，请等待任务结束或停止后重试永久删除");
             }
 
             // Refresh the lease before the potentially slow inventory/contributor work.
             await RenewIntentLeaseAsync(intent.Id, leaseToken, ct);
+            var savedLogIds = ReadIds(intent.AiLogIdsJson);
             if (purgeContributors is not null)
             {
                 foreach (var contributor in purgeContributors)
-                    logIds.UnionWith((await contributor.StagePurgeAsync(owner, noteId, ct)).AiLogIds);
+                    savedLogIds.UnionWith((await contributor.StagePurgeAsync(owner, noteId, ct)).AiLogIds);
             }
+
+            // ASR and derived task ids occupy independent namespaces. Revalidate even saved
+            // handles: an interrupted purge from an older build may have mixed the two sets.
+            var asrSourceIds = asrTaskIds.Select(id => id.ToString("D")).ToArray();
+            var derivedSourceIds = derivedTaskIds.Select(id => id.ToString("D")).ToArray();
+            var inventory = await db.AiRequestLogs
+                .Where(log => log.UserId == owner && (
+                    (log.SourceObjectType == AsrSourceType && asrSourceIds.Contains(log.SourceObjectId)) ||
+                    (log.SourceObjectType == DerivedSourceType && derivedSourceIds.Contains(log.SourceObjectId)) ||
+                    (log.SourceObjectType != AsrSourceType && log.SourceObjectType != DerivedSourceType &&
+                        savedLogIds.Contains(log.Id))))
+                .Select(log => new { log.Id, log.Status, log.ExecutionExpiresAt })
+                .ToListAsync(ct);
+            if (inventory.Any(log => log.Status == "running" && log.ExecutionExpiresAt > now))
+                throw new DomainException(40901, "笔记的模型调用仍在进行，请等待调用结束后重试永久删除");
+            var logIdSet = inventory.Select(log => log.Id).ToArray();
 
             // Persist inventory and every cleanup handle before any destructive step. If the
             // PostgreSQL commit below rolls back, the retry still knows which task/log rows
@@ -325,13 +332,13 @@ public sealed class NativeNoteRecycleService(
             var materialVersionCount = await materials.CountVersionsForNoteAsync(owner, noteId, ct);
             intent.AsrTaskIdsJson = WriteIds(asrTaskIds);
             intent.DerivedTaskIdsJson = WriteIds(derivedTaskIds);
-            intent.AiLogIdsJson = WriteIds(logIds);
+            intent.AiLogIdsJson = WriteIds(logIdSet);
             intent.MaterialVersions = Math.Max(
                 intent.MaterialVersions,
                 materialVersionCount);
             intent.AsrTasks = Math.Max(intent.AsrTasks, asrTaskIds.Count);
             intent.DerivedTasks = Math.Max(intent.DerivedTasks, derivedTaskIds.Count);
-            intent.AiCalls = Math.Max(intent.AiCalls, logIds.Count);
+            intent.AiCalls = logIdSet.Length;
             intent.UpdatedAt = now;
 
             // Mark the ledger before committing staged deletions. If a restore won the race,
@@ -345,7 +352,6 @@ public sealed class NativeNoteRecycleService(
             // the inventory commit and re-check the token again before the final PostgreSQL
             // commit, whose intent update is itself fenced by the LeaseToken concurrency token.
             await RenewIntentLeaseAsync(intent.Id, leaseToken, ct);
-            var logIdSet = logIds.ToArray();
             var logs = logIdSet.Length == 0
                 ? new List<AiRequestLogEntity>()
                 : await db.AiRequestLogs
@@ -381,10 +387,10 @@ public sealed class NativeNoteRecycleService(
             if (processing is not null)
                 await processing.DeleteForNoteAsync(owner, noteId, ct);
 
+            db.NoteAsrSegmentEvidence.RemoveRange(evidence);
             if (attempts.Count > 0)
             {
                 db.NoteAsrAckReceipts.RemoveRange(receipts);
-                db.NoteAsrSegmentEvidence.RemoveRange(evidence);
                 db.NoteAsrLeases.RemoveRange(leases);
                 db.NoteAsrAttempts.RemoveRange(attempts);
             }

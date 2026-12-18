@@ -839,6 +839,53 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task LegacyAsrRechecksRecycleAfterReadingAudioBeforeCallingProvider()
+    {
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create();
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        Assert.Null(task.Route);
+        using var scope = _factory.Services.CreateScope();
+        var job = scope.ServiceProvider.GetRequiredService<NoteAsrJob>();
+        var materials = scope.ServiceProvider.GetRequiredService<NoteMaterialUploadStore>();
+        job.BeforeProviderCallForTests = ct => materials.SoftDeleteAsync(_owner, fixture.Request.NoteId, ct);
+
+        await job.RunAsync(_owner, task.TaskId, default);
+
+        Assert.NotNull(await materials.GetDeletedAsync(_owner, fixture.Request.NoteId));
+        Assert.Equal(0, _calls);
+        Assert.True((await Get(task.TaskId)).StopRequested);
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        Assert.False(await db.AiRequestLogs.AnyAsync(log => log.UserId == _owner &&
+            log.SourceObjectType == "native-note-asr-task" && log.SourceObjectId == task.TaskId.ToString()));
+    }
+
+    [Fact]
+    public async Task RecycleDuringLegacyAsrKeepsReceiptWithoutOverwritingStoppedCheckpoint()
+    {
+        _block = true;
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 61);
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        var running = Run(task.TaskId);
+        await _started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var deleted = await _client.DeleteAsync($"/api/v1/native-notes/{fixture.Request.NoteId}");
+        Assert.Equal(HttpStatusCode.OK, deleted.StatusCode);
+        var stopped = await File.ReadAllTextAsync(TaskPath(task.TaskId));
+        _release.TrySetResult();
+        await running;
+
+        Assert.Equal(1, _calls);
+        Assert.Equal(stopped, await File.ReadAllTextAsync(TaskPath(task.TaskId)));
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        var log = await db.AiRequestLogs.AsNoTracking().SingleAsync(row => row.UserId == _owner &&
+            row.SourceObjectType == "native-note-asr-task" && row.SourceObjectId == task.TaskId.ToString());
+        Assert.Equal("succeeded", log.Status);
+        Assert.Empty(await db.NoteAsrSegmentEvidence.Where(row => row.TaskId == task.TaskId).ToListAsync());
+    }
+
+    [Fact]
     public async Task NormalAccountOwnsTaskLifecycleAndOnlyReceivesSafeDestinationsWhileAdminSettingsStayProtected()
     {
         var adminFixture = NoteMaterialUploadStoreTests.Fixture.Create(); await Upload(adminFixture);

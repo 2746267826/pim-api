@@ -417,8 +417,7 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
                     return (null, null, "stopped");
                 if (!await IsActiveNoteAsync(owner, candidate.NoteId, lockedCt))
                 {
-                    await legacyTasks.UpdateLockedAsync(owner, candidate.TaskId,
-                        current => current.StopRequested = true, lockedCt);
+                    await legacyTasks.StopLockedAsync(owner, candidate.TaskId, lockedCt);
                     await MarkAttemptStopRequestedAsync(owner, candidate.Id,
                         DateTimeOffset.UtcNow, lockedCt);
                     return (null, null, "recycled");
@@ -519,8 +518,7 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
                     return true;
                 if (!await IsActiveNoteAsync(owner, candidate.NoteId, lockedCt))
                 {
-                    await legacyTasks.UpdateLockedAsync(owner, candidate.TaskId,
-                        current => current.StopRequested = true, lockedCt);
+                    await legacyTasks.StopLockedAsync(owner, candidate.TaskId, lockedCt);
                     await MarkAttemptStopRequestedAsync(owner, candidate.Id,
                         DateTimeOffset.UtcNow, lockedCt);
                     return true;
@@ -879,8 +877,9 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
         var pendingLease = await db.NoteAsrLeases.AsNoTracking().SingleOrDefaultAsync(x =>
             x.Id == request.LeaseId && x.OwnerId == owner && x.AttemptId == attemptId, ct);
         var pendingAttempt = await db.NoteAsrAttempts.AsNoTracking().SingleOrDefaultAsync(x =>
-            x.Id == attemptId && x.OwnerId == owner, ct);
-        if (pendingLease is not null && pendingAttempt is not null &&
+            x.Id == attemptId && x.OwnerId == owner, ct)
+            ?? throw new DomainException(40401, "执行快照不存在");
+        if (pendingLease is not null &&
             pendingLease.LeaseToken == request.LeaseToken &&
             pendingLease.FencingToken == request.FencingToken &&
             pendingAttempt.FencingToken == request.FencingToken &&
@@ -889,14 +888,19 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
         AckOutcome outcome;
         try
         {
+            // The receipt and local transcript commit in the same transaction. A stopped
+            // worker can still release its lease with a failure that carries no result.
+            await using var lifecycle = request.Kind == "fail" && request.ResultText is null &&
+                request.CoverageJson is null ? null :
+                await materials.LockActiveNoteAsync(owner, pendingAttempt.NoteId, ct);
             outcome = await ExecuteDbTransactionAsync(async token =>
             {
                 var lease = await LockLeaseForAckAsync(owner, attemptId, request.LeaseId, token)
                     ?? throw new DomainException(40401, "租约不存在");
                 var attempt = await db.NoteAsrAttempts.AsNoTracking()
                     .SingleAsync(x => x.Id == attemptId && x.OwnerId == owner, token);
-                if (!await IsActiveNoteAsync(owner, attempt.NoteId, token) && request.Kind != "fail")
-                    throw new DomainException(40901, "笔记在回收站，不能继续写入转写结果");
+                if (attempt.NoteId != pendingAttempt.NoteId)
+                    throw new DomainException(40901, "执行快照与笔记不一致，结果未写入");
                 // Identity is checked before duplicate handling: another lease/attempt/fence is never a replay.
                 if (lease.LeaseToken != request.LeaseToken || lease.FencingToken != request.FencingToken ||
                     attempt.FencingToken != request.FencingToken)
@@ -1066,6 +1070,7 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
     private async Task ApplyAckToTaskAsync(Guid owner, NoteAsrAttemptEntity attempt,
         NoteAsrAckRequest request, CancellationToken ct)
     {
+        if (request.Kind == "fail" && !await IsActiveNoteAsync(owner, attempt.NoteId, ct)) return;
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, budget.Token);
         await legacyTasks.UpdateAsync(owner, attempt.TaskId, state =>
@@ -1313,6 +1318,7 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
             attempt.PromptSha256 = prompt.Sha256;
             attempt.PromptRevision = prompt.Revision;
         }
+        await using var lifecycle = await materials.LockActiveNoteAsync(owner, attempt.NoteId, ct);
         db.NoteAsrAttempts.Add(attempt);
         try { await db.SaveChangesAsync(ct); }
         catch (DbUpdateException error) when (IsUniqueViolation(error))

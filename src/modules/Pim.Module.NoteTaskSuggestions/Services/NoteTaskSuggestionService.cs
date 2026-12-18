@@ -65,6 +65,10 @@ internal sealed class NoteTaskSuggestionService(
         NoteTaskSuggestionExtractionEntity extraction;
         try
         {
+            // The source can outlive its note while it is being read. Keep the ledger
+            // locked until the advisory-lock transaction has committed the source copy.
+            await using var lifecycle = materials is null ? null :
+                await materials.LockActiveNoteAsync(owner, source.NoteId, ct);
             var outcome = await AdvisoryLock.RunAsync(db, Key(request.RequestId), async () =>
             {
                 var before = await FindExtractionByRequestAsync(owner, request.RequestId, ct);

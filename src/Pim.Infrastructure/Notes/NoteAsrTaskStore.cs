@@ -6,9 +6,11 @@ using Pim.Core.Notes;
 namespace Pim.Infrastructure.Notes;
 
 /// <summary>Task intents/checkpoints share the material store's persistent local-filesystem deployment boundary.</summary>
-public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options)
+public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options,
+    NoteMaterialUploadStore? materials = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    internal NoteMaterialUploadStore Materials { get; } = materials ?? new(options);
     // Test seam for the evidence/checkpoint failure window. Production leaves this null.
     internal Func<NoteAsrState, Exception?>? CheckpointWriteFailureForTests { get; set; }
     private string Root => Path.Combine(Path.GetFullPath(options.Value.StorageRoot), "asr-tasks");
@@ -29,6 +31,7 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         string? executionMode, int samplesPerCall, CancellationToken ct)
     {
         await using var lease = await LockAsync(owner, ct);
+        await using var lifecycle = await Materials.LockActiveNoteAsync(owner, version.Upload.NoteId, ct);
         var hash = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(request, Json));
         var path = FilePath(owner, request.TaskId);
         var initial = request.ParentTaskId is null;
@@ -212,7 +215,24 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         Action<NoteAsrState> update, CancellationToken ct)
     {
         var state = await ReadAsync(owner, id, ct);
+        await using var lifecycle = await Materials.LockActiveNoteAsync(owner, state.NoteId, ct);
         update(state);
+        return await SaveCheckpointLockedAsync(state, ct);
+    }
+
+    // Recycle itself must still be able to stop an existing task. Never accept a caller's
+    // snapshot here: the owner lock and a fresh read exclude a writer racing permanent purge.
+    internal async Task<NoteAsrState> StopLockedAsync(Guid owner, Guid id, CancellationToken ct)
+    {
+        var state = await ReadAsync(owner, id, ct);
+        if (state.StopRequested) return state;
+        state.StopRequested = true;
+        return await SaveCheckpointLockedAsync(state, ct);
+    }
+
+    // The caller holds the task lock and, for result writes, the note lifecycle lock.
+    internal async Task<NoteAsrState> SaveCheckpointLockedAsync(NoteAsrState state, CancellationToken ct)
+    {
         state.Revision = Guid.NewGuid(); state.UpdatedAt = DateTimeOffset.UtcNow;
         await SaveAsync(state, ct); return state;
     }

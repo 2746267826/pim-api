@@ -11,11 +11,13 @@ namespace Pim.Infrastructure.Notes;
 /// Immutable derived versions plus per-artifact head pointers on the persistent NativeNotes volume.
 /// Generated versions never advance a head; only explicit manual revisions/selections do.
 /// </summary>
-public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options, TimeProvider? clock = null)
+public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options, TimeProvider? clock = null,
+    NoteMaterialUploadStore? materials = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private const int MaxArtifactScan = 8192;
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+    private readonly NoteMaterialUploadStore _materials = materials ?? new(options, clock);
 
     private string Root => Path.Combine(Path.GetFullPath(options.Value.StorageRoot), "derived");
 
@@ -23,6 +25,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         NoteDerivedPlan plan, string fingerprint, CancellationToken ct, bool awaitingAsr = false)
     {
         await using var lease = await LockAsync(owner, ct);
+        await using var lifecycle = await _materials.LockActiveNoteAsync(owner, plan.Input.NoteId, ct);
         var existing = await TryReadTaskAsync(owner, request.TaskId, ct);
         if (existing is not null)
         {
@@ -225,6 +228,22 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         return await UpdateTaskUnlockedAsync(owner, taskId, update, ct);
     }
 
+    internal async Task<NoteDerivedTaskState> StopTaskAsync(Guid owner, Guid taskId, CancellationToken ct)
+    {
+        await using var lease = await LockAsync(owner, ct);
+        // The recycle transition may only stop the current file, never publish a plan or result.
+        return await UpdateTaskUnlockedAsync(owner, taskId, current =>
+        {
+            current.StopRequested = true;
+            foreach (var step in current.Steps.Where(step => step.Current.Status == "Queued"))
+            {
+                step.Current.Status = "Cancelled";
+                step.Current.ErrorCode = "stopped_by_user";
+                step.Current.ErrorMessage = "任务已停止，此步骤尚未发送";
+            }
+        }, ct, stopping: true);
+    }
+
     internal async Task<NoteDerivedTaskState> UpdateCanonicalInitialTaskAsync(Guid owner,
         Guid taskId, Guid versionId, Action<NoteDerivedTaskState> update, CancellationToken ct)
     {
@@ -235,13 +254,14 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
     }
 
     private async Task<NoteDerivedTaskState> UpdateTaskUnlockedAsync(Guid owner, Guid taskId,
-        Action<NoteDerivedTaskState> update, CancellationToken ct)
+        Action<NoteDerivedTaskState> update, CancellationToken ct, bool stopping = false)
     {
         var state = await ReadTaskAsync(owner, taskId, ct);
         var before = JsonSerializer.Serialize(state, Json);
         update(state);
         var after = JsonSerializer.Serialize(state, Json);
         if (before == after) return state;
+        await using var lifecycle = stopping ? null : await _materials.LockActiveNoteAsync(owner, state.NoteId, ct);
         state.Revision = Guid.NewGuid();
         state.UpdatedAt = _clock.GetUtcNow();
         await SaveTaskAsync(state, ct);
@@ -364,6 +384,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         NoteDerivedArtifactKind kind, CancellationToken ct)
     {
         await using var lease = await LockAsync(owner, ct);
+        await using var lifecycle = await _materials.LockActiveNoteAsync(owner, noteId, ct);
         return await EnsureArtifactUnlockedAsync(owner, noteId, kind, ct);
     }
 
@@ -461,6 +482,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             return existing;
         }
 
+        await using var lifecycle = await _materials.LockActiveNoteAsync(owner, artifact.NoteId, ct);
         var contentHash = Hash(draft.ContentMarkdown);
         var version = new NoteDerivedVersionState
         {
@@ -523,6 +545,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         var parent = await TryReadVersionAsync(owner, artifact, request.ExpectedHeadVersionId.Value, ct)
             ?? throw Conflict("提交所基于的派生版本不存在，请刷新后重试");
 
+        await using var lifecycle = await _materials.LockActiveNoteAsync(owner, artifact.NoteId, ct);
         var matches = artifact.HeadRevision == request.ExpectedHeadRevision &&
             artifact.HeadVersionId == request.ExpectedHeadVersionId;
         var contentHash = Hash(request.ContentMarkdown);
@@ -573,6 +596,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             throw Conflict("派生产物 head 已变化，请重新比较后选择；当前版本保留");
         if (artifact.HeadVersionId != version.VersionId)
         {
+            await using var lifecycle = await _materials.LockActiveNoteAsync(owner, artifact.NoteId, ct);
             artifact.HeadVersionId = version.VersionId;
             artifact.HeadRevision = Guid.NewGuid();
             artifact.UpdatedAt = _clock.GetUtcNow();

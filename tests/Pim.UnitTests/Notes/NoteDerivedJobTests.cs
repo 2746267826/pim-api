@@ -1268,6 +1268,27 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task RecycleInsidePublicationBoundaryBlocksTheCandidateAndLaterSteps()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var allowlist = new NoteDerivedAudioContextOptions { ModelNames = ["derived-model"] };
+        var task = await StartWithAudioContextAsync(material, allowlist);
+
+        await Run(task.TaskId, allowlist, publishProbe: ct =>
+            materials.SoftDeleteAsync(_owner, material.NoteId, ct));
+
+        Assert.NotNull(await materials.GetDeletedAsync(_owner, material.NoteId));
+        var state = await _factory.Services.GetRequiredService<NoteDerivedStore>()
+            .ReadTaskAsync(_owner, task.TaskId, default);
+        Assert.True(state.StopRequested);
+        Assert.NotEqual("Succeeded", state.Steps.Single(x => x.Key == "record-synthesis").Current.Status);
+        Assert.Empty(_analysisBodies);
+        await AssertNoDerivedVersionsAsync(task.TaskId);
+    }
+
+    [Fact]
     public async Task RecordPublicationHoldsOwnerLeaseUntilCandidateAppend()
     {
         var material = NoteDerivedFixture.CreateMaterial(withAudio: false);

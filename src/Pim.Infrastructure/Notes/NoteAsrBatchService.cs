@@ -524,6 +524,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         if (BeforeFreezeForTests is { } beforeFreeze) await beforeFreeze(ct);
         var frozen = await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, state.NoteId, ct);
             db.ChangeTracker.Clear();
             var candidate = NewJob();
             await using var tx = await db.Database.BeginTransactionAsync(ct);

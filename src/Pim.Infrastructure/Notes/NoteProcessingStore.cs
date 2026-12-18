@@ -65,10 +65,12 @@ internal sealed class NoteProcessingRecord
 /// Durable high-level orchestration record. Child task files remain authoritative for execution;
 /// this record only freezes the start decision, pending explanation and exact request snapshots.
 /// </summary>
-public sealed class NoteProcessingStore(IOptions<NoteMaterialUploadOptions> options, TimeProvider? clock = null)
+public sealed class NoteProcessingStore(IOptions<NoteMaterialUploadOptions> options, TimeProvider? clock = null,
+    NoteMaterialUploadStore? materials = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+    private readonly NoteMaterialUploadStore _materials = materials ?? new(options, clock);
     private string Root => Path.Combine(Path.GetFullPath(options.Value.StorageRoot), "processing");
 
     internal async Task<NoteProcessingRecord?> TryReadAsync(Guid owner, Guid processingId,
@@ -136,6 +138,7 @@ public sealed class NoteProcessingStore(IOptions<NoteMaterialUploadOptions> opti
         var existing = await TryReadAsync(state.Owner, state.ProcessingId, ct);
         if (existing is not null && existing.Revision != state.Revision)
             throw new DomainException(40901, "处理编排记录已变化，请刷新后重试");
+        await using var lifecycle = await _materials.LockActiveNoteAsync(state.Owner, state.NoteId, ct);
         state.Revision = Guid.NewGuid();
         state.UpdatedAt = _clock.GetUtcNow();
         await WriteAsync(FilePath(state.Owner, state.ProcessingId), state, ct);
@@ -157,6 +160,9 @@ public sealed class NoteProcessingStore(IOptions<NoteMaterialUploadOptions> opti
             state.UpdatedAt = existing.UpdatedAt;
             return state;
         }
+        // A stop can update an existing record, but cannot recreate a purged snapshot.
+        await using var lifecycle = existing is not null && state.RecycleStopped ? null :
+            await _materials.LockActiveNoteAsync(state.Owner, state.NoteId, ct);
         state.Revision = Guid.NewGuid();
         state.UpdatedAt = _clock.GetUtcNow();
         await WriteAsync(FilePath(state.Owner, state.ProcessingId), state, ct);

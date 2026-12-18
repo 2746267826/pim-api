@@ -78,10 +78,19 @@ public sealed class NoteDerivedJob(
         using var lease = tasks.TryRunLease(owner, taskId);
         if (lease is null) return;
         var initial = await tasks.ReadTaskAsync(owner, taskId, ct);
-        if (!await tasks.IsCanonicalInitialAsync(owner, taskId,
-                initial.Request.VersionId, ct))
-            return;
+        try
+        {
+            await RunLockedAsync(owner, taskId, ct);
+        }
+        catch (DomainException error) when (error.ErrorCode == 40901)
+        {
+            if (await materials.GetMcpNoteStatusAsync(owner, initial.NoteId, ct) != "Recycled") throw;
+            await tasks.StopTaskAsync(owner, taskId, ct);
+        }
+    }
 
+    private async Task RunLockedAsync(Guid owner, Guid taskId, CancellationToken ct)
+    {
         // Fairness bound mirrors ASR. Every exit is a durable checkpoint and never allocates a new attempt.
         var deferred = new HashSet<string>(StringComparer.Ordinal);
         for (var processed = 0; processed < 256; processed++)
@@ -93,8 +102,7 @@ public sealed class NoteDerivedJob(
                 return;
             if (await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) == "Recycled")
             {
-                await tasks.UpdateTaskAsync(owner, taskId,
-                    current => current.StopRequested = true, ct);
+                await tasks.StopTaskAsync(owner, taskId, ct);
                 return;
             }
             if (state.AwaitingAsr || NoteDerivedStore.NeedsAsrRecovery(state))
@@ -521,8 +529,7 @@ public sealed class NoteDerivedJob(
         if (await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) != "Active")
         {
             if (!state.StopRequested)
-                await tasks.UpdateTaskAsync(owner, taskId,
-                    current => current.StopRequested = true, ct);
+                await tasks.StopTaskAsync(owner, taskId, ct);
             return;
         }
         if (NoteDerivedStore.NeedsAsrRecovery(state))
@@ -993,6 +1000,7 @@ public sealed class NoteDerivedJob(
 
                 // Start the HTTP pipeline while the owner lease still orders task-state changes.
                 // Await only the response after the lease is released to preserve batch parallelism.
+                await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, transportToken);
                 dispatchTask = dispatch();
                 return true;
             }, transportToken);

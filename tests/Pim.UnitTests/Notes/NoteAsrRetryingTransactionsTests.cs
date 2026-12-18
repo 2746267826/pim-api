@@ -8,6 +8,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using Pim.Core.Ai;
+using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Ai.Asr;
 using Pim.Infrastructure.Ai.Asr.Mimo;
@@ -138,6 +139,36 @@ public sealed class NoteAsrRetryingTransactionsTests
         var attempt = await verify.NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == seed.AttemptId);
         Assert.Equal(1, attempt.CompletedSegments);
         CleanupStorage(seed.Owner);
+    }
+
+    [Fact]
+    public async Task RecycledBatchCannotInsertTranscriptOrAdvanceTaskCheckpoint()
+    {
+        var owner = Guid.NewGuid();
+        var options = new DbContextOptionsBuilder<PimDbContext>()
+            .UseInMemoryDatabase("asr-evidence-recycle-" + owner.ToString("N"))
+            .Options;
+        try
+        {
+            await using var db = new PimDbContext(options, new FixedUser(owner));
+            var seed = await SeedInMemoryAsync(db, owner);
+            var tasks = Tasks(owner);
+            var before = await tasks.ReadAsync(owner, seed.TaskId, default);
+            await Materials(owner).SoftDeleteAsync(owner, before.NoteId);
+            var service = new NoteAsrEvidenceService(db, tasks, new FixedUser(owner));
+
+            var error = await Assert.ThrowsAsync<DomainException>(() =>
+                service.WriteForPersistedOwnerAsync(owner, seed.AttemptId, 0, "batch", "late-handle",
+                    "late transcript", null, true, default));
+
+            Assert.Equal(40901, error.ErrorCode);
+            Assert.Empty(await db.NoteAsrSegmentEvidence.ToListAsync());
+            Assert.Equal(before.Revision, (await tasks.ReadAsync(owner, seed.TaskId, default)).Revision);
+        }
+        finally
+        {
+            CleanupStorage(owner);
+        }
     }
 
     [Fact]

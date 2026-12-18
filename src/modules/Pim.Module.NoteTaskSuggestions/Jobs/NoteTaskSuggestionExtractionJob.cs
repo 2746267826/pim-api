@@ -31,39 +31,17 @@ internal sealed class NoteTaskSuggestionExtractionJob(
             extraction.Status is NoteTaskSuggestionExtractionStatuses.Succeeded or
                 NoteTaskSuggestionExtractionStatuses.Failed)
             return;
-        if (await IsRecycledAsync(owner, extraction.NoteId, ct))
-        {
-            await FailAsync(owner, extractionId, extraction.NoteId, null, "note_recycled",
-                "笔记在回收站，任务建议提取已停止；恢复后需手动重新发起",
-                extraction.Revision, ct);
-            return;
-        }
-
-        var now = timeProvider.GetUtcNow();
-        var staleRunningBefore = now.AddMinutes(-5);
-        var claimed = await db.Set<NoteTaskSuggestionExtractionEntity>()
-            .Where(x => x.Id == extractionId && x.UserId == owner &&
-                x.Revision == extraction.Revision &&
-                (x.Status == NoteTaskSuggestionExtractionStatuses.Queued ||
-                 (x.Status == NoteTaskSuggestionExtractionStatuses.Running &&
-                  x.UpdatedAt < staleRunningBefore)))
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(x => x.Status, NoteTaskSuggestionExtractionStatuses.Running)
-                .SetProperty(x => x.AttemptCount, x => x.AttemptCount + 1)
-                .SetProperty(x => x.StartedAt, x => x.StartedAt ?? now)
-                .SetProperty(x => x.UpdatedAt, now)
-                .SetProperty(x => x.Revision, Guid.NewGuid()), ct);
-        if (claimed != 1)
-            return;
-
-        extraction = await db.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking()
-            .SingleOrDefaultAsync(x => x.Id == extractionId && x.UserId == owner, ct);
-        if (extraction is null || extraction.Status != NoteTaskSuggestionExtractionStatuses.Running)
-            return;
-
+        Guid? logId = null;
         try
         {
+            if (!await TryClaimAsync(extraction, ct)) return;
+            var claimed = await db.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == extractionId && x.UserId == owner, ct);
+            if (claimed is null || claimed.Status != NoteTaskSuggestionExtractionStatuses.Running)
+                return;
+            extraction = claimed;
             var result = await model.ExtractAsync(owner, extraction, ct);
+            logId = result.LogId;
             if (result.Status == AiRequestStatus.Running)
                 return;
             if (result.Status != AiRequestStatus.Succeeded || string.IsNullOrWhiteSpace(result.ResponseText))
@@ -74,15 +52,6 @@ internal sealed class NoteTaskSuggestionExtractionJob(
                     extraction.Revision, ct);
                 return;
             }
-            if (await IsRecycledAsync(owner, extraction.NoteId, ct))
-            {
-                await FailAsync(owner, extractionId, extraction.NoteId, result.LogId,
-                    "note_recycled",
-                    "笔记在回收站，任务建议提取已停止；恢复后需手动重新发起",
-                    extraction.Revision, ct);
-                return;
-            }
-
             IReadOnlyList<NoteTaskSuggestionDraft> drafts;
             try
             {
@@ -96,6 +65,8 @@ internal sealed class NoteTaskSuggestionExtractionJob(
                 return;
             }
 
+            await using var lifecycle = materials is null ? null :
+                await materials.LockActiveNoteAsync(owner, extraction.NoteId, ct);
             await PersistSuccessAsync(
                 owner, extractionId, extraction.NoteId, extraction.Revision,
                 result.LogId, drafts, ct);
@@ -106,7 +77,14 @@ internal sealed class NoteTaskSuggestionExtractionJob(
         }
         catch (DomainException error)
         {
-            await FailAsync(owner, extractionId, extraction.NoteId, null,
+            if (error.ErrorCode == 40901 && await IsRecycledAsync(owner, extraction.NoteId, ct))
+            {
+                await FailAsync(owner, extractionId, extraction.NoteId, logId, "note_recycled",
+                    "笔记在回收站，任务建议提取已停止；恢复后需手动重新发起",
+                    extraction.Revision, ct);
+                return;
+            }
+            await FailAsync(owner, extractionId, extraction.NoteId, logId,
                 error.ErrorCode == 40901 ? "destination_changed" : "extraction_blocked",
                 error.Message, extraction.Revision, ct);
         }
@@ -120,6 +98,32 @@ internal sealed class NoteTaskSuggestionExtractionJob(
                 "任务建议提取检查点写入失败；不会自动重发，请核对后新建请求",
                 extraction.Revision, ct);
         }
+    }
+
+    private async Task<bool> TryClaimAsync(NoteTaskSuggestionExtractionEntity extraction, CancellationToken ct)
+    {
+        var now = timeProvider.GetUtcNow();
+        var staleRunningBefore = now.AddMinutes(-5);
+        // A second dispatcher must not mark someone else's live call as failed on recycle.
+        if (extraction.Status == NoteTaskSuggestionExtractionStatuses.Running &&
+            extraction.UpdatedAt >= staleRunningBefore) return false;
+        // Purge may remove a queued row, but must see a running claim before it can
+        // inventory the note. Release the ledger lock before calling the model.
+        await using var lifecycle = materials is null ? null :
+            await materials.LockActiveNoteAsync(extraction.UserId, extraction.NoteId, ct);
+        var claimed = await db.Set<NoteTaskSuggestionExtractionEntity>()
+            .Where(x => x.Id == extraction.Id && x.UserId == extraction.UserId &&
+                x.Revision == extraction.Revision &&
+                (x.Status == NoteTaskSuggestionExtractionStatuses.Queued ||
+                 (x.Status == NoteTaskSuggestionExtractionStatuses.Running &&
+                  x.UpdatedAt < staleRunningBefore)))
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.Status, NoteTaskSuggestionExtractionStatuses.Running)
+                .SetProperty(x => x.AttemptCount, x => x.AttemptCount + 1)
+                .SetProperty(x => x.StartedAt, x => x.StartedAt ?? now)
+                .SetProperty(x => x.UpdatedAt, now)
+                .SetProperty(x => x.Revision, Guid.NewGuid()), ct);
+        return claimed == 1;
     }
 
     [AutomaticRetry(Attempts = 0)]

@@ -249,8 +249,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             before.Request.VersionId, ct))?.Request.TaskId;
         return await tasks.WithLockAsync(owner, async lockedCt =>
         {
-            var updated = await tasks.UpdateLockedAsync(owner, id,
-                state => state.StopRequested = true, lockedCt);
+            var updated = await tasks.StopLockedAsync(owner, id, lockedCt);
             var attemptIds = await db.NoteAsrAttempts.AsNoTracking()
                 .Where(x => x.OwnerId == owner && x.TaskId == id &&
                     x.State != "Succeeded" && x.State != "Failed" && x.State != "Cancelled")

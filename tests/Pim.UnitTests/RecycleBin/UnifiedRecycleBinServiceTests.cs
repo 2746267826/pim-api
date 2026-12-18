@@ -28,6 +28,7 @@ using Pim.Module.NoteTaskSuggestions.Entities;
 using Pim.Module.NoteTaskSuggestions.Services;
 using Pim.UnitTests.Api;
 using Pim.UnitTests.Files;
+using Pim.UnitTests.Notes;
 using Xunit;
 
 namespace Pim.UnitTests.RecycleBin;
@@ -756,6 +757,7 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
 
         Assert.Equal(note.NoteId,
             (await _materials.GetForReadOnlyAsync(_user, note.VersionId)).Upload.NoteId);
+        Assert.NotNull(await _materials.GetForMcpAsync(_user, note.VersionId));
         Assert.True(File.Exists(Path.Combine(_root, "asr-tasks", _user.ToString("D"), asrTaskId + ".json")));
         Assert.True(File.Exists(Path.Combine(_root, "derived", _user.ToString("D"), "tasks", derivedTaskId + ".json")));
         Assert.NotNull(await _materials.GetDeletedAsync(_user, note.NoteId));
@@ -782,6 +784,97 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
             .ToListAsync());
         Assert.Equal("System", log.ActorType);
         Assert.DoesNotContain("保留原稿的笔记", log.MetadataJson);
+    }
+
+    [Fact]
+    public async Task NotePurge_RefusesAnInFlightRunnerBeforeStartingDestructiveWork()
+    {
+        var note = await SeedNoteAsync(_user, "正在核对的笔记");
+        var taskId = SeedAsrTask(note);
+        var deleted = await _notes.SoftDeleteAsync(_user, note.NoteId);
+        using (var runner = _asr.TryRunLease(_user, taskId))
+        {
+            Assert.NotNull(runner);
+            var error = await Assert.ThrowsAsync<DomainException>(() =>
+                _notes.PurgeAsync(_user, note.NoteId, deleted.DeletedAt));
+            Assert.Equal(40901, error.ErrorCode);
+            Assert.False(await _materials.IsPurgeStartedAsync(_user, note.NoteId, default));
+        }
+        var purged = await _notes.PurgeAsync(_user, note.NoteId, deleted.DeletedAt);
+        Assert.Equal(1, purged.AsrTasks);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NotePurge_MatchesLogTypeAndIdEvenWhenRetryingAnOldMixedInventory(bool retry)
+    {
+        var removed = await SeedNoteAsync(_user, "要彻底删除的笔记");
+        var kept = await SeedNoteAsync(_user, "任务标识碰巧相同的另一篇笔记");
+        var asrId = SeedAsrTask(removed);
+        var derivedId = SeedDerivedTask(removed);
+        SeedDerivedTask(kept, asrId);
+        SeedAsrTask(kept, derivedId);
+        var removedAsr = SeedAiLog("native-note-asr-task", asrId);
+        var removedDerived = SeedAiLog("native-note-derived-task", derivedId);
+        var keptAsr = SeedAiLog("native-note-asr-task", derivedId);
+        var keptDerived = SeedAiLog("native-note-derived-task", asrId);
+        _db.AddRange(
+            new AiCallAudioEntity { LogId = keptAsr.Id, Name = "keep.wav", Format = "wav", SizeBytes = 4, Sha256 = "a" },
+            new AiCallImageEntity { LogId = keptDerived.Id, Name = "keep.png", ContentType = "image/png", SizeBytes = 4, Sha256 = "b" });
+        await _db.SaveChangesAsync();
+        var deleted = await _notes.SoftDeleteAsync(_user, removed.NoteId);
+        if (retry)
+        {
+            var intent = await _notes.ClaimIntentAsync(_user, removed.NoteId, deleted.DeletedAt, deleted.Title, default);
+            intent.AsrTaskIdsJson = JsonSerializer.Serialize(new[] { asrId });
+            intent.DerivedTaskIdsJson = JsonSerializer.Serialize(new[] { derivedId });
+            intent.AiLogIdsJson = JsonSerializer.Serialize(new[] { removedAsr.Id, removedDerived.Id, keptAsr.Id, keptDerived.Id });
+            intent.AiCalls = 4;
+            intent.LeaseExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1);
+            await _db.SaveChangesAsync();
+            await _materials.MarkPurgeStartedAsync(_user, removed.NoteId, deleted.DeletedAt);
+            await _asr.DeleteForNoteAsync(_user, removed.NoteId, default);
+            await _derived.DeleteNoteAsync(_user, removed.NoteId);
+        }
+
+        var result = await _notes.PurgeAsync(_user, removed.NoteId, deleted.DeletedAt);
+
+        Assert.Equal(2, result.AiCalls);
+        var remaining = await _db.AiRequestLogs.Select(log => log.Id).ToListAsync();
+        Assert.Equal(2, remaining.Count);
+        Assert.Contains(keptAsr.Id, remaining);
+        Assert.Contains(keptDerived.Id, remaining);
+        Assert.Equal(keptAsr.Id, (await _db.AiCallAudio.SingleAsync()).LogId);
+        Assert.Equal(keptDerived.Id, (await _db.AiCallImages.SingleAsync()).LogId);
+        Assert.Equal(kept.NoteId, (await _asr.ReadAsync(_user, derivedId, default)).NoteId);
+        Assert.Equal(kept.NoteId, (await _derived.ReadTaskAsync(_user, asrId, default)).NoteId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LateTaskCreationCannotRepublishPreparedInputsAfterRecycleOrPurge(bool purge)
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withVisuals: false);
+        await NoteDerivedFixture.UploadAsync(_materials, _user, material);
+        var version = await _materials.GetAsync(_user, material.VersionId);
+        var steps = NoteAsrPlan.Build(version);
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material));
+        var deleted = await _notes.SoftDeleteAsync(_user, material.NoteId);
+        if (purge) await _notes.PurgeAsync(_user, material.NoteId, deleted.DeletedAt);
+
+        var asrError = await Assert.ThrowsAsync<DomainException>(() => _asr.CreateAsync(_user,
+            new(Guid.NewGuid(), _user, material.VersionId, null, "zh"), version, steps, default));
+        var derivedError = await Assert.ThrowsAsync<DomainException>(() => _derived.CreateTaskAsync(_user,
+            new(Guid.NewGuid(), _user, material.VersionId, null,
+                new(Guid.NewGuid(), Guid.NewGuid(), "https://synthetic.invalid/v1/", true)),
+            plan, "late-derived-task", default));
+
+        Assert.Equal(40901, asrError.ErrorCode);
+        Assert.Equal(40901, derivedError.ErrorCode);
+        Assert.Empty(await _asr.ListForNoteAsync(_user, material.NoteId, default));
+        Assert.Empty(await _derived.ListTasksAsync(_user, material.NoteId, default));
     }
 
     [Fact]
@@ -1261,9 +1354,9 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         return (noteId, versionId);
     }
 
-    private Guid SeedAsrTask((Guid NoteId, Guid VersionId) note)
+    private Guid SeedAsrTask((Guid NoteId, Guid VersionId) note, Guid? id = null)
     {
-        var taskId = Guid.NewGuid();
+        var taskId = id ?? Guid.NewGuid();
         var folder = Path.Combine(_root, "asr-tasks", _user.ToString("D"));
         Directory.CreateDirectory(folder);
         var json = JsonSerializer.Serialize(new
@@ -1288,9 +1381,9 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         return taskId;
     }
 
-    private Guid SeedDerivedTask((Guid NoteId, Guid VersionId) note)
+    private Guid SeedDerivedTask((Guid NoteId, Guid VersionId) note, Guid? id = null)
     {
-        var taskId = Guid.NewGuid();
+        var taskId = id ?? Guid.NewGuid();
         var folder = Path.Combine(_root, "derived", _user.ToString("D"), "tasks");
         Directory.CreateDirectory(folder);
         var json = JsonSerializer.Serialize(new
