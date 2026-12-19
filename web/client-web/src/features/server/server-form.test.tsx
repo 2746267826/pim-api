@@ -75,6 +75,39 @@ afterEach(() => {
 })
 
 describe('服务器切换', () => {
+  it('保存归一化后相同的服务器地址时保留会话与页面缓存', async () => {
+    const user = userEvent.setup()
+    const transferHistory = [{
+      id: 'h1',
+      fileName: 'a.txt',
+      fileSize: 1,
+      targetPath: '/',
+      fullPath: '/a.txt',
+      status: 'done',
+      startedAt: 1,
+      finishedAt: 2,
+    }]
+    localStorage.setItem(STORAGE_KEYS.apiBase, 'https://pim-a.example')
+    localStorage.setItem(STORAGE_KEYS.accessToken, 'current-access')
+    localStorage.setItem(STORAGE_KEYS.refreshToken, 'current-refresh')
+    localStorage.setItem(STORAGE_KEYS.transferHistory, JSON.stringify(transferHistory))
+
+    renderForm()
+    client.setQueryData(['retained'], { value: 'current-server-data' })
+
+    const input = screen.getByLabelText('API 地址')
+    await user.clear(input)
+    await user.type(input, 'https://pim-a.example/api/v1/')
+    await user.click(screen.getByRole('button', { name: '保存并重新登录' }))
+
+    expect(screen.getByLabelText('API 地址')).toBeTruthy()
+    expect(localStorage.getItem(STORAGE_KEYS.apiBase)).toBe('https://pim-a.example')
+    expect(localStorage.getItem(STORAGE_KEYS.accessToken)).toBe('current-access')
+    expect(localStorage.getItem(STORAGE_KEYS.refreshToken)).toBe('current-refresh')
+    expect(localStorage.getItem(STORAGE_KEYS.transferHistory)).toBe(JSON.stringify(transferHistory))
+    expect(client.getQueryData(['retained'])).toEqual({ value: 'current-server-data' })
+  }, 30_000)
+
   it('清理上一服务器的临时缓存并要求重新登录，同时保留 AI 草稿和未保存编辑', async () => {
     const user = userEvent.setup()
     localStorage.setItem(STORAGE_KEYS.apiBase, 'https://pim-a.example')

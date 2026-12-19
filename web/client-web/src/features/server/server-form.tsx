@@ -121,6 +121,10 @@ export function ServerForm({ mode }: { mode: 'setup' | 'settings' }) {
       setResult({ ok: false, message: candidate.message })
       return
     }
+    if (mode === 'settings' && candidate.value === getEditableApiBase()) {
+      notifySuccess('服务器地址未变化，会话保持不变')
+      return
+    }
     setSaving(true)
     try {
       setApiBase(candidate.value)
