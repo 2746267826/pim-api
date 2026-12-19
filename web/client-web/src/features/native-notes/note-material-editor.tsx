@@ -2020,10 +2020,7 @@ function LoadedEditor({
       className="fixed inset-x-0 z-40 border-t border-divider bg-bg/95 px-3 py-2 shadow-overlay backdrop-blur lg:hidden"
       style={{ bottom: mobileDockBottom, paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}
     >
-      <div className="mx-auto flex max-w-3xl items-center gap-2">
-        <span className="min-w-0 flex-1 truncate text-xs text-text-3">
-          {dirty ? '有未保存更改' : baseVersionId ? '已从服务器载入' : '尚未保存'}
-        </span>
+      <div className="mx-auto flex max-w-3xl justify-end">
         <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save()}>
           <Save className="size-4" aria-hidden />{busy ? '正在保存…' : '保存笔记'}
         </Button>
