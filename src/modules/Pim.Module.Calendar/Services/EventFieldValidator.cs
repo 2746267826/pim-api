@@ -158,7 +158,7 @@ public static class EventFieldValidator
             throw new DomainException(02009, "dtEnd 必填：事件结束时间不能缺失。");
     }
 
-    private static string? NormalizeRecurrenceId(string? value)
+    internal static string? NormalizeRecurrenceId(string? value)
     {
         var normalized = NormalizeString(value);
         if (normalized is null)
@@ -170,7 +170,7 @@ public static class EventFieldValidator
         if (!DateTimeOffset.TryParse(
                 normalized,
                 CultureInfo.InvariantCulture,
-                DateTimeStyles.AllowWhiteSpaces | DateTimeStyles.AdjustToUniversal,
+                DateTimeStyles.AllowWhiteSpaces | DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
                 out var parsed))
         {
             throw new DomainException(02009, "RecurrenceId 必须是原始发生时刻的 ISO-8601 值。");

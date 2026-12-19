@@ -700,7 +700,11 @@ public class CalendarService
                 // Validate SeriesMasterId / RecurrenceId belongs to same series if provided
                 if (request.SeriesMasterId.HasValue && request.SeriesMasterId.Value != entity.SeriesMasterId)
                     throw new DomainException(02009, "例外与系列主事件不匹配");
-                if (!string.IsNullOrEmpty(request.RecurrenceId) && !string.Equals(request.RecurrenceId, entity.RecurrenceId, StringComparison.Ordinal))
+                if (!string.IsNullOrEmpty(request.RecurrenceId)
+                    && !string.Equals(
+                        RecurrenceService.StoredRecurrenceKey(request.RecurrenceId),
+                        RecurrenceService.StoredRecurrenceKey(entity.RecurrenceId),
+                        StringComparison.Ordinal))
                     throw new DomainException(02009, "例外 RecurrenceId 与目标不一致");
                 var prevStatus = entity.Status;
                 entity.Title = request.Title;
@@ -736,8 +740,13 @@ public class CalendarService
                 if (request.SeriesMasterId.HasValue && request.SeriesMasterId.Value != entity.Id)
                     throw new DomainException(02009, "例外与系列主事件不匹配");
 
-                var existingException = await _db.Set<EventEntity>()
-                    .FirstOrDefaultAsync(e => e.SeriesMasterId == entity.Id && e.RecurrenceId == request.RecurrenceId && e.IsException && e.DeletedAt == null, ct);
+                var existingException = (await _db.Set<EventEntity>()
+                    .Where(e => e.SeriesMasterId == entity.Id && e.IsException && e.DeletedAt == null)
+                    .ToListAsync(ct))
+                    .FirstOrDefault(e => string.Equals(
+                        RecurrenceService.StoredRecurrenceKey(e.RecurrenceId),
+                        request.RecurrenceId,
+                        StringComparison.Ordinal));
 
                 if (existingException != null)
                 {
@@ -1024,7 +1033,9 @@ public class CalendarService
             || !DateTimeOffset.TryParse(
                 recurrenceId,
                 System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.AllowWhiteSpaces | System.Globalization.DateTimeStyles.AdjustToUniversal,
+                System.Globalization.DateTimeStyles.AllowWhiteSpaces
+                | System.Globalization.DateTimeStyles.AssumeUniversal
+                | System.Globalization.DateTimeStyles.AdjustToUniversal,
                 out var occurrenceStart))
         {
             return null;
@@ -1088,15 +1099,7 @@ public class CalendarService
         if (entity.DeletedAt != null)
             return;
 
-        // Normalize recurrenceId to O format when needed
-        string? normalizedRecurrenceId = recurrenceId;
-        if (!string.IsNullOrEmpty(recurrenceId))
-        {
-            if (DateTimeOffset.TryParse(recurrenceId, out var parsed))
-                normalizedRecurrenceId = parsed.ToUniversalTime().ToString("O");
-            else
-                throw new DomainException(02009, "RecurrenceId 格式无效");
-        }
+        var normalizedRecurrenceId = EventFieldValidator.NormalizeRecurrenceId(recurrenceId);
 
         var isScopeThis = string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase);
         var isScopeSeries = string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase);
@@ -1148,8 +1151,13 @@ public class CalendarService
             {
                 if (string.IsNullOrEmpty(recId))
                     throw new DomainException(02009, "删除单次需指定 RecurrenceId");
-                var existing = await _db.Set<EventEntity>()
-                    .FirstOrDefaultAsync(e => e.SeriesMasterId == entity.Id && e.RecurrenceId == recId && e.IsException && e.DeletedAt == null, ct);
+                var existing = (await _db.Set<EventEntity>()
+                    .Where(e => e.SeriesMasterId == entity.Id && e.IsException && e.DeletedAt == null)
+                    .ToListAsync(ct))
+                    .FirstOrDefault(e => string.Equals(
+                        RecurrenceService.StoredRecurrenceKey(e.RecurrenceId),
+                        recId,
+                        StringComparison.Ordinal));
                 if (existing != null)
                 {
                     existing.Status = "CANCELLED";
