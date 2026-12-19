@@ -340,6 +340,32 @@ public class CalendarRecurrenceServiceTests
             .CountAsync(e => e.IsException && e.SeriesMasterId == master.Id));
     }
 
+    [Fact]
+    public async Task DeleteSingle_OffsetRecurrenceId_MatchesLegacyStoredOffsetException()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+
+        var master = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=4"), default);
+        var legacy = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Legacy", null, null, D(2026, 1, 12, 11), D(2026, 1, 12, 12), null,
+            IsException: true, SeriesMasterId: master.Id,
+            RecurrenceId: "2026-01-12T18:00:00+08:00"), default);
+        var legacyEntity = await db.Set<EventEntity>().SingleAsync(e => e.Id == legacy.Id);
+        legacyEntity.RecurrenceId = "2026-01-12T18:00:00+08:00";
+        await db.SaveChangesAsync();
+
+        await svc.DeleteEventAsync(master.Id, "this", "2026-01-12T10:00:00.0000000Z", default);
+
+        var updated = await db.Set<EventEntity>().SingleAsync(e => e.Id == legacy.Id);
+        Assert.Equal("CANCELLED", updated.Status);
+        Assert.Equal(1, await db.Set<EventEntity>()
+            .CountAsync(e => e.IsException && e.SeriesMasterId == master.Id));
+    }
+
     // delete series -> soft-delete master + exceptions
     [Fact]
     public async Task DeleteSeries_SoftDeletesMasterAndExceptions()
