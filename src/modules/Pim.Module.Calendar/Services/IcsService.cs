@@ -13,8 +13,10 @@ public class IcsService
     {
         var calendar = new IcalCalendar();
         var timeZoneIds = new HashSet<string>(StringComparer.Ordinal);
+        var rows = events.ToList();
+        var masters = rows.Where(e => !string.IsNullOrEmpty(e.RRule)).ToDictionary(e => e.Id);
 
-        foreach (var evt in events)
+        foreach (var evt in rows)
         {
             if (evt.IsAllDay
                 && (!evt.AllDayStartDate.HasValue || !evt.AllDayEndDateExclusive.HasValue
@@ -72,6 +74,25 @@ public class IcsService
 #pragma warning disable CS0618
                 calEvent.RecurrenceRules.Add(new RecurrencePattern(evt.RRule));
 #pragma warning restore CS0618
+
+            if (evt.IsException && evt.SeriesMasterId is { } masterId
+                && masters.TryGetValue(masterId, out var master)
+                && EventQueryContract.TryParseQueryInstant(evt.RecurrenceId, out var originalStart))
+            {
+                // RECURRENCE-ID identifies the original slot in the master's value type
+                // and zone, even when the override has moved to another day or zone.
+                var zone = EventTimeZoneResolver.Resolve(
+                    master.TimeZoneId, master.SourceTimeZoneId, master.OriginalStartTimeZone);
+                var originalLocal = TimeZoneInfo.ConvertTime(
+                    originalStart, zone.Zone ?? EventTimeZoneResolver.DisplayZone).DateTime;
+                var slot = master.IsAllDay
+                    ? new CalDateTime(DateOnly.FromDateTime(originalLocal))
+                    : zone.IsResolved && zone.Id != "UTC"
+                        ? new CalDateTime(originalLocal, zone.Id)
+                        : new CalDateTime(originalStart.UtcDateTime);
+                calEvent.Uid = master.Uid;
+                calEvent.RecurrenceIdentifier = new RecurrenceIdentifier(slot);
+            }
 
             calendar.Events.Add(calEvent);
         }

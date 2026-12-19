@@ -188,7 +188,7 @@ public static class EventTimeZoneResolver
     }
 
     private static string? FirstNonBlank(params string?[] values)
-        => values.FirstOrDefault(static value => !string.IsNullOrWhiteSpace(value))?.Trim();
+        => values.FirstOrDefault(static value => !string.IsNullOrWhiteSpace(value));
 
     private static TimeZoneInfo ResolveDisplayTimeZone()
     {
@@ -229,6 +229,6 @@ public sealed record EventTimeZoneInfo(
             sourceId is null ? EventTimeZoneResolver.Unknown : EventTimeZoneResolver.SourceOnly,
             null,
             sourceId,
-            sourceId is null ? null : EventTimeZoneResolver.UnknownSourceType,
+            EventTimeZoneResolver.UnknownSourceType,
             null);
 }

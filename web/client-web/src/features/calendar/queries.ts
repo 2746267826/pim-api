@@ -12,7 +12,8 @@ import { TASK_STATUS } from './types'
 export const calendarKeys = {
   calendars: (kind?: string) => ['calendar', 'calendars', kind ?? 'all'] as const,
   taskBooks: ['calendar', 'task-books'] as const,
-  events: (start: string, end: string) => ['calendar', 'events', start, end] as const,
+  events: (ownerId: string, serverBinding: string, start: string, end: string, calendarId?: string) =>
+    ['calendar', 'events', 'window', ownerId, serverBinding, start, end, calendarId ?? 'all'] as const,
   eventDetail: (ownerId: string, serverBinding: string, eventId: string) =>
     ['calendar', 'events', 'detail', ownerId, serverBinding, eventId] as const,
   tasks: (params: TasksPagedParams) => ['calendar', 'tasks', 'paged', params] as const,
@@ -64,12 +65,27 @@ export function useTaskBooks() {
   })
 }
 
-/** 日历网格事件（范围+分页分支；延迟轮询） */
-export function useEvents(start: string, end: string, enabled = true) {
+/** 网格需要整个窗口。等所有页到齐再替换缓存，避免切换日期后显示旧窗口的尾页。 */
+export function useEvents(start: string, end: string, enabled = true, calendarId?: string) {
+  const { user } = useAuth()
+  const serverBinding = useApiBaseBinding()
   return useQuery({
-    queryKey: calendarKeys.events(start, end),
-    queryFn: () => eventsApi.listPaged({ start, end, page: 1, pageSize: 100 }),
-    enabled,
+    queryKey: calendarKeys.events(user?.id ?? '', serverBinding, start, end, calendarId),
+    queryFn: async ({ signal }) => {
+      const params = { start, end, calendarId, pageSize: 100 }
+      const first = await eventsApi.listPaged({ ...params, page: 1 }, { signal })
+      const items = [...first.items]
+      for (let page = 2; page <= first.totalPages; page++) {
+        const next = await eventsApi.listPaged({ ...params, page }, { signal })
+        if (next.page !== page || next.totalCount !== first.totalCount || next.totalPages !== first.totalPages)
+          throw new Error('加载期间日程有变化，请刷新日历。')
+        items.push(...next.items)
+      }
+      if (items.length !== first.totalCount || new Set(items.map((event) => event.id)).size !== items.length)
+        throw new Error('日程分页结果不完整，请刷新日历。')
+      return { items, totalCount: first.totalCount }
+    },
+    enabled: enabled && user != null,
     refetchInterval: () => deferredIntervalMs(),
   })
 }
@@ -85,20 +101,17 @@ export function useEventDetail(eventId: string | null) {
   })
 }
 
-/*
- * 列表视图（自定义无限下滑）：固定大窗口 [start, end]（最多 366 天）内按页装填，
- * totalCount 到顶即 hasMore=false——「确实没有更多」由 totalCount 证明，
- * 不需要「连续空窗口」这类启发式。注意后端不保证按开始时间排序，由
- * event-list-model 统一排序分组。
- */
-export function useEventsInfinite(start: string, end: string, enabled = true) {
+/** 连续列表在服务端按日历本筛选后分页，首屏和后续页使用同一窗口。 */
+export function useEventsInfinite(start: string, end: string, enabled = true, calendarId?: string) {
+  const { user } = useAuth()
+  const serverBinding = useApiBaseBinding()
   return useInfiniteQuery({
-    queryKey: [...calendarKeys.events(start, end), 'infinite'],
-    queryFn: ({ pageParam }) => eventsApi.listPaged({ start, end, page: pageParam, pageSize: 100 }),
+    queryKey: [...calendarKeys.events(user?.id ?? '', serverBinding, start, end, calendarId), 'infinite'],
+    queryFn: ({ pageParam, signal }) =>
+      eventsApi.listPaged({ start, end, calendarId, page: pageParam, pageSize: 100 }, { signal }),
     initialPageParam: 1,
-    getNextPageParam: (last, _all, lastPage) =>
-      last.totalCount > lastPage * last.pageSize ? lastPage + 1 : undefined,
-    enabled,
+    getNextPageParam: (last) => last.page < last.totalPages ? last.page + 1 : undefined,
+    enabled: enabled && user != null,
   })
 }
 

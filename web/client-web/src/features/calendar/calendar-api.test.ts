@@ -56,7 +56,7 @@ describe('calendar 域真实请求形状', () => {
     expect(call.body).toEqual({ isMuted: false })
   })
 
-  it('eventsApi.listPaged：必须带 start/end 与 page/pageSize（双态端点的分页分支）', async () => {
+  it('eventsApi.listPaged：必须带 start/end 与 page/pageSize', async () => {
     await eventsApi.listPaged({ start: '2026-10-01T00:00:00Z', end: '2026-10-02T00:00:00Z' })
     const q = new URL(calls.at(-1)!.url).searchParams
     expect(calls.at(-1)!.url.startsWith(`${BASE}/api/v1/calendar/events?`)).toBe(true)
@@ -64,6 +64,14 @@ describe('calendar 域真实请求形状', () => {
     expect(q.get('end')).toBe('2026-10-02T00:00:00Z')
     expect(q.get('page')).toBe('1')
     expect(q.get('pageSize')).toBe('100')
+    expect(q.has('calendarId')).toBe(false)
+
+    await eventsApi.listPaged({
+      start: '2026-10-01T00:00:00Z', end: '2026-10-02T00:00:00Z', calendarId: 'cal-1', page: 6,
+    })
+    const filtered = new URL(calls.at(-1)!.url).searchParams
+    expect(filtered.get('calendarId')).toBe('cal-1')
+    expect(filtered.get('page')).toBe('6')
   })
 
   it('eventsApi.get / tasksApi.get：搜索深链接使用稳定的对象详情端点', async () => {

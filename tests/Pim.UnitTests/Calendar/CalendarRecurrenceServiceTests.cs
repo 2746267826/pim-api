@@ -210,6 +210,38 @@ public class CalendarRecurrenceServiceTests
         Assert.Equal(0, await db.Set<EventEntity>().CountAsync(e => e.IsException));
     }
 
+    [Fact]
+    public async Task EditSeries_FromSyntheticOccurrence_ChangesMetadataWithoutMovingMaster()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+        var masterStart = D(2026, 1, 5);
+        var master = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Weekly", null, null, masterStart, masterStart.AddHours(1),
+            "FREQ=WEEKLY;COUNT=4"), default);
+        var occurrenceStart = D(2026, 1, 12);
+        var syntheticId = RecurrenceService.DeriveOccurrenceId(master.Id, occurrenceStart);
+
+        var updated = await svc.UpdateEventAsync(
+            syntheticId,
+            new UpdateEventRequest(
+                cal.Id, "Renamed weekly", null, null,
+                occurrenceStart, occurrenceStart.AddHours(1),
+                "FREQ=WEEKLY;COUNT=4",
+                RecurrenceId: occurrenceStart.ToString("O")),
+            "series",
+            master.Id,
+            default);
+
+        Assert.Equal(master.Id, updated.Id);
+        var persisted = await db.Set<EventEntity>().SingleAsync(e => e.Id == master.Id);
+        Assert.Equal("Renamed weekly", persisted.Title);
+        Assert.Equal(masterStart, persisted.DtStart);
+        Assert.Equal(masterStart.AddHours(1), persisted.DtEnd);
+    }
+
     // delete single -> cancelled exception (scope=this)
     [Fact]
     public async Task DeleteSingle_ScopeThis_CreatesCancelledException()
@@ -255,6 +287,83 @@ public class CalendarRecurrenceServiceTests
         await svc.DeleteEventAsync(master.Id, "this", recId, default);
         var updatedEx = await db.Set<EventEntity>().FirstAsync(e => e.Id == ex.Id);
         Assert.Equal("CANCELLED", updatedEx.Status);
+    }
+
+    [Fact]
+    public async Task DeleteSingle_OffsetRecurrenceId_MatchesStoredUtcException()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+
+        var master = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=4"), default);
+        var recId = D(2026, 1, 12).ToString("O");
+        var ex = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Ex", null, null, D(2026, 1, 12, 11), D(2026, 1, 12, 12), null,
+            IsException: true, SeriesMasterId: master.Id, RecurrenceId: recId), default);
+
+        await svc.DeleteEventAsync(master.Id, "this", "2026-01-12T18:00:00+08:00", default);
+
+        var updatedEx = await db.Set<EventEntity>().FirstAsync(e => e.Id == ex.Id);
+        Assert.Equal("CANCELLED", updatedEx.Status);
+        Assert.Equal(1, await db.Set<EventEntity>()
+            .CountAsync(e => e.IsException && e.SeriesMasterId == master.Id));
+    }
+
+    [Fact]
+    public async Task UpdateSingle_OffsetRecurrenceId_MatchesLegacyStoredOffsetException()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+
+        var master = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=4"), default);
+        var legacy = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Legacy", null, null, D(2026, 1, 12, 11), D(2026, 1, 12, 12), null,
+            IsException: true, SeriesMasterId: master.Id,
+            RecurrenceId: "2026-01-12T18:00:00+08:00"), default);
+        var legacyEntity = await db.Set<EventEntity>().SingleAsync(e => e.Id == legacy.Id);
+        legacyEntity.RecurrenceId = "2026-01-12T18:00:00+08:00";
+        await db.SaveChangesAsync();
+
+        var updated = await svc.UpdateEventAsync(master.Id, new UpdateEventRequest(
+            cal.Id, "Updated", null, null, D(2026, 1, 12, 12), D(2026, 1, 12, 13), null,
+            RecurrenceId: "2026-01-12T10:00:00.0000000Z"), "this", default);
+
+        Assert.Equal(legacy.Id, updated.Id);
+        Assert.Equal("Updated", updated.Title);
+        Assert.Equal(1, await db.Set<EventEntity>()
+            .CountAsync(e => e.IsException && e.SeriesMasterId == master.Id));
+    }
+
+    [Fact]
+    public async Task DeleteSingle_OffsetRecurrenceId_MatchesLegacyStoredOffsetException()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+
+        var master = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=4"), default);
+        var legacy = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Legacy", null, null, D(2026, 1, 12, 11), D(2026, 1, 12, 12), null,
+            IsException: true, SeriesMasterId: master.Id,
+            RecurrenceId: "2026-01-12T18:00:00+08:00"), default);
+        var legacyEntity = await db.Set<EventEntity>().SingleAsync(e => e.Id == legacy.Id);
+        legacyEntity.RecurrenceId = "2026-01-12T18:00:00+08:00";
+        await db.SaveChangesAsync();
+
+        await svc.DeleteEventAsync(master.Id, "this", "2026-01-12T10:00:00.0000000Z", default);
+
+        var updated = await db.Set<EventEntity>().SingleAsync(e => e.Id == legacy.Id);
+        Assert.Equal("CANCELLED", updated.Status);
+        Assert.Equal(1, await db.Set<EventEntity>()
+            .CountAsync(e => e.IsException && e.SeriesMasterId == master.Id));
     }
 
     // delete series -> soft-delete master + exceptions

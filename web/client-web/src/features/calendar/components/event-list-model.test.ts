@@ -122,6 +122,13 @@ describe('buildEventListSections（分组 + 排序 + 过滤）', () => {
     expect(sections[0].items[0].layer).toBe('habits')
   })
 
+  it('隐藏日程图层后不再显示已经缓存的日程页', () => {
+    const sections = buildEventListSections([ev({ id: 'cached' })], [layer({ layer: 'habits' })], {
+      layerToggles: { events: false, habits: true },
+    })
+    expect(sections.flatMap((section) => section.items.map((item) => item.kind))).toEqual(['layer'])
+  })
+
   it('坏时间戳跳过；空输入返回空数组', () => {
     expect(buildEventListSections([ev({ dtStart: 'bad' })], [layer({ startsAt: 'bad' })])).toEqual([])
     expect(buildEventListSections(undefined, undefined)).toEqual([])

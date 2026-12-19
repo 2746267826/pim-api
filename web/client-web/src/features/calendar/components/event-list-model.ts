@@ -4,7 +4,7 @@
  * 为什么不用 FullCalendar 的 listWeek 做无限加载：
  * - listWeek 只渲染自身可见日期窗口内的事件，没有「向前增长窗口」的 API；
  * - 后端 /calendar/events 支持大窗口 + page/pageSize（PagedResult.totalCount 可靠），
- *   且实测不按开始时间排序 —— 正好由这里统一归一、排序、按 +08:00 业务日分组。
+ *   全天日期与定时事件统一在这里按北京时间排序和分组。
  *
  * 时刻一律按 +08:00 墙钟解释（UTC 毫秒 + 固定偏移），不使用浏览器本地时区。
  */
@@ -92,7 +92,7 @@ export function buildEventListSections(
   const rows: ListRowItem[] = []
   const toggles = opts.layerToggles
 
-  for (const ev of events ?? []) {
+  for (const ev of toggles?.events === false ? [] : events ?? []) {
     if (opts.calendarId && ev.calendarId !== opts.calendarId) continue
     const allDay = Boolean(ev.isAllDay)
     const hasAllDayDates = Boolean(ev.allDayStartDate && ev.allDayEndDateExclusive)

@@ -192,36 +192,29 @@ public class CalendarService
     }
 
     // --- Events ---
+    private IQueryable<EventEntity> QueryEventCandidates(DateTimeOffset? start, DateTimeOffset? end)
+    {
+        var minValidDate = DateTimeOffset.MinValue.AddYears(100);
+        var query = _db.Set<EventEntity>()
+            .AsNoTracking()
+            .Where(e => e.Calendar.UserId == UserId
+                        && (e.IsAllDay || (e.DtStart > minValidDate && e.DtEnd > minValidDate)));
+        if (start is not { } rangeStart || end is not { } rangeEnd)
+            return query;
+
+        // A series may start long before the window, and an override can move in or out.
+        // Only expansion can decide which occurrences survive both filters.
+        var (firstDate, endDate) = EventQueryContract.GetAllDayDateCandidateWindow(rangeStart, rangeEnd);
+        return query.Where(e => !string.IsNullOrEmpty(e.RRule) || e.IsException
+            || (e.IsAllDay && e.AllDayStartDate != null && e.AllDayEndDateExclusive != null
+                ? e.AllDayEndDateExclusive > firstDate && e.AllDayStartDate < endDate
+                : e.DtStart < rangeEnd && e.DtEnd > rangeStart));
+    }
+
     public virtual async Task<List<EventResponse>> GetEventsAsync(
         DateTimeOffset start, DateTimeOffset end, CancellationToken ct)
     {
-        var minValidDate = DateTimeOffset.MinValue.AddYears(100);
-        var (allDayStartDate, allDayEndDateExclusive) = EventQueryContract.GetAllDayDateCandidateWindow(start, end);
-        var entities = await _db.Set<EventEntity>()
-            .Where(e => e.Calendar.UserId == UserId
-                        && (
-                            (e.IsAllDay
-                             && (
-                                 (e.AllDayStartDate != null
-                                  && e.AllDayEndDateExclusive != null
-                                  && ((e.AllDayEndDateExclusive > allDayStartDate
-                                       && e.AllDayStartDate < allDayEndDateExclusive)
-                                      || !string.IsNullOrEmpty(e.RRule)
-                                      || e.IsException))
-                                 || ((e.AllDayStartDate == null || e.AllDayEndDateExclusive == null)
-                                     && ((e.DtStart < end && e.DtEnd > start)
-                                         || !string.IsNullOrEmpty(e.RRule)
-                                         || e.IsException))))
-                            || (!e.IsAllDay
-                                && e.DtStart > minValidDate
-                                && e.DtEnd > minValidDate
-                                && ((e.DtStart < end && e.DtEnd > start)
-                                    || !string.IsNullOrEmpty(e.RRule)
-                                    || e.IsException))
-                        ))
-            .AsNoTracking()
-            .ToListAsync(ct);
-
+        var entities = await QueryEventCandidates(start, end).ToListAsync(ct);
         var expanded = _recurrence.ExpandEventsV2(entities, start, end);
 
         return expanded
@@ -240,60 +233,33 @@ public class CalendarService
     {
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 1, 100);
-        var minValidDate = DateTimeOffset.MinValue.AddYears(100);
-        var hasWindow = start.HasValue && end.HasValue;
-        var query = _db.Set<EventEntity>()
-            .Where(e => e.Calendar.UserId == UserId);
-
-        if (hasWindow)
-        {
-            var s = start!.Value;
-            var e2 = end!.Value;
-            var (allDayStartDate, allDayEndDateExclusive) = EventQueryContract.GetAllDayDateCandidateWindow(s, e2);
-            query = query.Where(e =>
-                (e.IsAllDay
-                 && ((e.AllDayStartDate != null
-                      && e.AllDayEndDateExclusive != null
-                      && ((e.AllDayEndDateExclusive > allDayStartDate
-                           && e.AllDayStartDate < allDayEndDateExclusive)
-                          || !string.IsNullOrEmpty(e.RRule)
-                          || e.IsException))
-                     || ((e.AllDayStartDate == null || e.AllDayEndDateExclusive == null)
-                         && ((e.DtStart < e2 && e.DtEnd > s)
-                             || !string.IsNullOrEmpty(e.RRule)
-                             || e.IsException))))
-                || (!e.IsAllDay
-                    && e.DtStart > minValidDate
-                    && e.DtEnd > minValidDate
-                    && ((e.DtStart < e2 && e.DtEnd > s)
-                        || !string.IsNullOrEmpty(e.RRule)
-                        || e.IsException)));
-        }
-        else
-        {
-            query = query.Where(e => e.IsAllDay
-                                     || (e.DtStart > minValidDate
-                                         && e.DtEnd > minValidDate));
-        }
-
-        if (!string.IsNullOrEmpty(search))
-            query = query.Where(e => e.Title.Contains(search));
+        var query = QueryEventCandidates(start, end);
         if (calendarId.HasValue)
             query = query.Where(e => e.CalendarId == calendarId.Value);
+        if (!string.IsNullOrEmpty(search))
+        {
+            // A renamed override can match independently of the master, or hide a match.
+            var matchingMasters = query.Where(e => e.IsException && e.Title.Contains(search))
+                .Select(e => e.SeriesMasterId);
+            query = query.Where(e => e.IsException || e.Title.Contains(search) || matchingMasters.Contains(e.Id));
+        }
 
-        var entities = await query.AsNoTracking().ToListAsync(ct);
+        var entities = await query.ToListAsync(ct);
 
         var rangeStart = start ?? DateTimeOffset.MinValue;
         var rangeEnd = end ?? DateTimeOffset.MaxValue;
         var expanded = _recurrence.ExpandEventsV2(entities, rangeStart, rangeEnd);
 
         var distinct = expanded
+            .Where(x => string.IsNullOrEmpty(search) || x.Entity.Title.Contains(search, StringComparison.Ordinal))
             .GroupBy(x => x.OccurrenceId)
             .Select(g => g.First())
             .ToList();
 
         var totalCount = distinct.Count;
         var totalPages = (int)Math.Ceiling(totalCount / (double)pageSize);
+        if (page > totalPages)
+            return new PagedResult<EventResponse>([], page, pageSize, totalCount, totalPages);
 
         var items = distinct
             .OrderBy(x => x.OccurrenceStart)
@@ -656,6 +622,11 @@ public class CalendarService
             ?? throw new DomainException(02001, "日程不存在");
         // Fallback: if requested id is synthetic (not found) but originalEventId is master, entity already resolved
         // Normalize recurrenceId from request / query if needed will be handled by caller
+        var syntheticSeriesOccurrence = string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase)
+            && originalEventId == entity.Id
+            && id != entity.Id
+            ? ResolveSeriesOccurrence(entity, request.RecurrenceId)
+            : null;
 
         if (entity.OutlookCalendarBindingId != null)
             throw new DomainException(02009, "Microsoft 日程必须通过确认写回流程修改。");
@@ -681,23 +652,21 @@ public class CalendarService
             && (request.AllDayStartDate is not null || request.AllDayEndDateExclusive is not null))
             throw new DomainException(02009, "非全天事件不能提供 allDayStartDate/allDayEndDateExclusive。");
 
-        var effectiveTimeZone = request.TimeZoneId
-            ?? entity.TimeZoneId
-            ?? entity.SourceTimeZoneId
-            ?? entity.OriginalStartTimeZone;
+        var timeZoneProvided = request.TimeZoneIdProvided;
+        var requestedTimeZoneId = request.TimeZoneId;
+        var normalizedTimeZone = timeZoneProvided
+            ? NormalizeEventTimeZone(requestedTimeZoneId, requestedTimeZoneId)
+            : NormalizeEventTimeZone(
+                entity.TimeZoneId,
+                entity.SourceTimeZoneId ?? entity.OriginalStartTimeZone);
         var (normalizedStart, normalizedEnd, allDayStart, allDayEnd) = NormalizeEventTimes(
             requestedIsAllDay,
             request.DtStart,
             request.DtEnd,
             request.AllDayStartDate,
             request.AllDayEndDateExclusive,
-            effectiveTimeZone,
+            normalizedTimeZone.Id ?? normalizedTimeZone.SourceId,
             entity);
-        var normalizedTimeZone = request.TimeZoneId is null
-            ? NormalizeEventTimeZone(
-                entity.TimeZoneId,
-                entity.SourceTimeZoneId ?? entity.OriginalStartTimeZone)
-            : NormalizeEventTimeZone(request.TimeZoneId, request.TimeZoneId);
 
         var isHtml = string.Equals(request.DescriptionFormat, "html", StringComparison.OrdinalIgnoreCase);
         if (isHtml)
@@ -729,7 +698,11 @@ public class CalendarService
                 // Validate SeriesMasterId / RecurrenceId belongs to same series if provided
                 if (request.SeriesMasterId.HasValue && request.SeriesMasterId.Value != entity.SeriesMasterId)
                     throw new DomainException(02009, "例外与系列主事件不匹配");
-                if (!string.IsNullOrEmpty(request.RecurrenceId) && !string.Equals(request.RecurrenceId, entity.RecurrenceId, StringComparison.Ordinal))
+                if (!string.IsNullOrEmpty(request.RecurrenceId)
+                    && !string.Equals(
+                        RecurrenceService.StoredRecurrenceKey(request.RecurrenceId),
+                        RecurrenceService.StoredRecurrenceKey(entity.RecurrenceId),
+                        StringComparison.Ordinal))
                     throw new DomainException(02009, "例外 RecurrenceId 与目标不一致");
                 var prevStatus = entity.Status;
                 entity.Title = request.Title;
@@ -764,9 +737,14 @@ public class CalendarService
                 if (request.SeriesMasterId.HasValue && request.SeriesMasterId.Value != entity.Id)
                     throw new DomainException(02009, "例外与系列主事件不匹配");
 
-                var existingException = await _db.Set<EventEntity>()
-                    .FirstOrDefaultAsync(e => e.SeriesMasterId == entity.Id && e.RecurrenceId == request.RecurrenceId
-                        && e.IsException && e.DeletedAt == null && e.Calendar.UserId == UserId, ct);
+                var existingException = (await _db.Set<EventEntity>()
+                    .Where(e => e.SeriesMasterId == entity.Id && e.IsException && e.DeletedAt == null
+                        && e.Calendar.UserId == UserId)
+                    .ToListAsync(ct))
+                    .FirstOrDefault(e => string.Equals(
+                        RecurrenceService.StoredRecurrenceKey(e.RecurrenceId),
+                        request.RecurrenceId,
+                        StringComparison.Ordinal));
 
                 if (existingException != null)
                 {
@@ -843,10 +821,10 @@ public class CalendarService
             masterEntity.Description = request.Description;
             masterEntity.Location = request.Location;
 
-            var sourceTimeZoneChanged = request.TimeZoneId is not null
-                && !SameResolvedTimeZone(request.TimeZoneId, entity);
+            var sourceTimeZoneChanged = timeZoneProvided
+                && !SameResolvedTimeZone(requestedTimeZoneId, entity);
             var seriesTimeZone = sourceTimeZoneChanged
-                ? NormalizeEventTimeZone(request.TimeZoneId, request.TimeZoneId)
+                ? NormalizeEventTimeZone(requestedTimeZoneId, requestedTimeZoneId)
                 : NormalizeEventTimeZone(
                     masterEntity.TimeZoneId,
                     masterEntity.SourceTimeZoneId ?? masterEntity.OriginalStartTimeZone);
@@ -973,8 +951,40 @@ public class CalendarService
         entity.Title = request.Title;
         entity.Description = request.Description;
         entity.Location = request.Location;
-        entity.DtStart = normalizedStart;
-        entity.DtEnd = normalizedEnd;
+        if (syntheticSeriesOccurrence is not null && !requestedIsAllDay && !entity.IsAllDay)
+        {
+            var startDelta = normalizedStart - syntheticSeriesOccurrence.OccurrenceStart;
+            var requestedDuration = normalizedEnd - normalizedStart;
+            entity.DtStart += startDelta;
+            entity.DtEnd = entity.DtStart + requestedDuration;
+        }
+        else if (syntheticSeriesOccurrence is not null && requestedIsAllDay && entity.IsAllDay)
+        {
+            var occurrenceStartDate = syntheticSeriesOccurrence.AllDayStartDate;
+            var requestedStartDate = allDayStart ?? occurrenceStartDate;
+            var requestedEndDate = allDayEnd ?? syntheticSeriesOccurrence.AllDayEndDateExclusive;
+            if (!occurrenceStartDate.HasValue || !requestedStartDate.HasValue || !requestedEndDate.HasValue)
+                throw new DomainException(02009, "重复全天事件缺少有效的独立日期范围。");
+
+            var dayDelta = requestedStartDate.Value.DayNumber - occurrenceStartDate.Value.DayNumber;
+            var durationDays = requestedEndDate.Value.DayNumber - requestedStartDate.Value.DayNumber;
+            var masterStartDate = (entity.AllDayStartDate ?? requestedStartDate.Value).AddDays(dayDelta);
+            var masterEndDate = masterStartDate.AddDays(durationDays);
+            var zone = EventTimeZoneResolver.Resolve(
+                    normalizedTimeZone.Id, normalizedTimeZone.SourceId).Zone
+                ?? EventTimeZoneResolver.DisplayZone;
+            entity.DtStart = EventTimeZoneResolver.StartOfLocalDate(
+                masterStartDate, zone, zone.GetUtcOffset(masterStartDate.ToDateTime(TimeOnly.MinValue)));
+            entity.DtEnd = EventTimeZoneResolver.StartOfLocalDate(
+                masterEndDate, zone, zone.GetUtcOffset(masterEndDate.ToDateTime(TimeOnly.MinValue)));
+            allDayStart = masterStartDate;
+            allDayEnd = masterEndDate;
+        }
+        else
+        {
+            entity.DtStart = normalizedStart;
+            entity.DtEnd = normalizedEnd;
+        }
 
         entity.RRule = request.RRule;
         ApplyAllDayFields(entity, requestedIsAllDay, allDayStart, allDayEnd);
@@ -1015,30 +1025,51 @@ public class CalendarService
         return await SaveEventAsync(entity, ct);
     }
 
+    private ExpandedEvent? ResolveSeriesOccurrence(EventEntity master, string? recurrenceId)
+    {
+        if (string.IsNullOrWhiteSpace(recurrenceId)
+            || !DateTimeOffset.TryParse(
+                recurrenceId,
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AllowWhiteSpaces
+                | System.Globalization.DateTimeStyles.AssumeUniversal
+                | System.Globalization.DateTimeStyles.AdjustToUniversal,
+                out var occurrenceStart))
+        {
+            return null;
+        }
+
+        var duration = master.DtEnd - master.DtStart;
+        var windowStart = occurrenceStart.AddTicks(-1);
+        var windowEnd = occurrenceStart.Add(duration).AddTicks(1);
+        return _recurrence.ExpandEventsV2([master], windowStart, windowEnd)
+            .FirstOrDefault(item => string.Equals(item.RecurrenceId, occurrenceStart.ToString("O"), StringComparison.Ordinal));
+    }
+
     public async Task<List<EventEntity>> GetEventEntitiesAsync(
         DateTimeOffset start, DateTimeOffset end, CancellationToken ct)
     {
-        var minValidDate = DateTimeOffset.MinValue.AddYears(100);
-        var (allDayStartDate, allDayEndDateExclusive) = EventQueryContract.GetAllDayDateCandidateWindow(start, end);
-        return await _db.Set<EventEntity>()
-            .Where(e => e.Calendar.UserId == UserId
-                        && (
-                            (e.IsAllDay
-                             && ((e.AllDayStartDate != null
-                                  && e.AllDayEndDateExclusive != null
-                                  && e.AllDayEndDateExclusive > allDayStartDate
-                                  && e.AllDayStartDate < allDayEndDateExclusive)
-                                 || ((e.AllDayStartDate == null || e.AllDayEndDateExclusive == null)
-                                     && e.DtStart < end
-                                     && e.DtEnd > start)))
-                            || (!e.IsAllDay
-                                && e.DtStart > minValidDate
-                                && e.DtEnd > minValidDate
-                                && e.DtStart < end
-                                && e.DtEnd > start)
-                        ))
+        if (start >= end)
+            return [];
+
+        var candidates = await QueryEventCandidates(start, end)
             .OrderBy(e => e.DtStart)
             .ToListAsync(ct);
+
+        // Open-ended archive exports operate on stored rows without expanding infinite series.
+        if (start == DateTimeOffset.MinValue || end == DateTimeOffset.MaxValue)
+            return candidates.Where(e => RecurrenceService.EventBoundsOverlap(e, start, end)).ToList();
+
+        // A bounded export selects series by overlapping occurrences, then writes the
+        // original DTSTART/RRULE once, even when only a moved override is in the window.
+        var selected = new HashSet<Guid>();
+        foreach (var occurrence in _recurrence.ExpandEventsV2(candidates, start, end))
+        {
+            selected.Add(occurrence.Entity.Id);
+            if (occurrence.SeriesMasterId is { } masterId)
+                selected.Add(masterId);
+        }
+        return candidates.Where(e => selected.Contains(e.Id)).ToList();
     }
 
     public async Task DeleteEventAsync(Guid id, CancellationToken ct)
@@ -1066,15 +1097,7 @@ public class CalendarService
         if (entity.DeletedAt != null)
             return;
 
-        // Normalize recurrenceId to O format when needed
-        string? normalizedRecurrenceId = recurrenceId;
-        if (!string.IsNullOrEmpty(recurrenceId))
-        {
-            if (DateTimeOffset.TryParse(recurrenceId, out var parsed))
-                normalizedRecurrenceId = parsed.ToString("O");
-            else
-                throw new DomainException(02009, "RecurrenceId 格式无效");
-        }
+        var normalizedRecurrenceId = EventFieldValidator.NormalizeRecurrenceId(recurrenceId);
 
         var isScopeThis = string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase);
         var isScopeSeries = string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase);
@@ -1126,9 +1149,14 @@ public class CalendarService
             {
                 if (string.IsNullOrEmpty(recId))
                     throw new DomainException(02009, "删除单次需指定 RecurrenceId");
-                var existing = await _db.Set<EventEntity>()
-                    .FirstOrDefaultAsync(e => e.SeriesMasterId == entity.Id && e.RecurrenceId == recId
-                        && e.IsException && e.DeletedAt == null && e.Calendar.UserId == UserId, ct);
+                var existing = (await _db.Set<EventEntity>()
+                    .Where(e => e.SeriesMasterId == entity.Id && e.IsException && e.DeletedAt == null
+                        && e.Calendar.UserId == UserId)
+                    .ToListAsync(ct))
+                    .FirstOrDefault(e => string.Equals(
+                        RecurrenceService.StoredRecurrenceKey(e.RecurrenceId),
+                        recId,
+                        StringComparison.Ordinal));
                 if (existing != null)
                 {
                     existing.Status = "CANCELLED";
@@ -1890,10 +1918,10 @@ public class CalendarService
         if (preserveExistingBounds)
             return (existing!.DtStart, existing.DtEnd, startDate, endDate);
 
-        var resolvedZone = EventTimeZoneResolver.Resolve(
-            timeZoneId,
-            existing?.SourceTimeZoneId,
-            existing?.OriginalStartTimeZone).Zone ?? EventTimeZoneResolver.DisplayZone;
+        // The caller already applied omission semantics. A cleared or unmapped source
+        // must use the same display-day boundaries as the subsequent list query.
+        var resolvedZone = EventTimeZoneResolver.Resolve(timeZoneId, null).Zone
+            ?? EventTimeZoneResolver.DisplayZone;
         var normalizedStart = EventTimeZoneResolver.StartOfLocalDate(
             startDate, resolvedZone, resolvedZone.GetUtcOffset(startDate.ToDateTime(TimeOnly.MinValue)));
         var normalizedEnd = EventTimeZoneResolver.StartOfLocalDate(

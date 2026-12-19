@@ -189,8 +189,8 @@ public static class McpToolCatalog
         var tools = new List<McpToolInfo>();
 
         // Calendar 事件 5
-        AddW(tools, "calendar.events", "create_event", "Create a calendar event. Outlook-bound calendars are transparently written through controlled Outlook writeback; pass clientOperationId for idempotent retries.");
-        AddW(tools, "calendar.events", "update_event", "Update an event (scope/recurrenceId for series). Outlook-bound events use controlled writeback with automatic ETag; conflicts return 409 plus the latest snapshot.");
+        AddW(tools, "calendar.events", "create_event", "Create a calendar event. dtStart/dtEnd require an explicit UTC offset; timeZoneId must be a valid IANA id, or omitted/null when unknown. Outlook-bound calendars are transparently written through controlled Outlook writeback; pass clientOperationId for idempotent retries.");
+        AddW(tools, "calendar.events", "update_event", "Update an event (scope/recurrenceId for series). dtStart/dtEnd require an explicit UTC offset; omit timeZoneId to keep the current zone, pass an IANA id to change it or null to clear it. Outlook-bound events use controlled writeback with automatic ETag; conflicts return 409 plus the latest snapshot.");
         AddW(tools, "calendar.events", "delete_event", "Delete an event. Outlook-bound events use controlled writeback with automatic ETag; conflicts return 409 plus the latest snapshot.");
         AddW(tools, "calendar.events", "restore_event", "Restore a deleted event from recycle bin.");
         AddW(tools, "calendar.events", "batch_delete_events", "Batch delete local events. Outlook-bound events require confirmed writeback, not supported by this tool.");

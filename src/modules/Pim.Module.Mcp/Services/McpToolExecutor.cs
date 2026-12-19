@@ -71,7 +71,7 @@ public sealed class McpToolExecutor
     {
         var startedAt = Stopwatch.GetTimestamp();
         var toolName = requestParams.Name;
-        var args = ToJsonObject(requestParams.Arguments);
+        var args = ToJsonObject(toolName, requestParams.Arguments);
         var spec = McpToolTable.TryGet(toolName);
         if (spec is null)
         {
@@ -575,13 +575,11 @@ public sealed class McpToolExecutor
             var bodyObject = new JsonObject();
             foreach (var property in args)
             {
-                if (property.Value is null)
-                    continue;
                 if (spec.QueryParams.Any(q => SplitRename(q).Src == property.Key))
                     continue;
                 if (spec.Route.Contains($"{{{property.Key}}}", StringComparison.Ordinal))
                     continue;
-                bodyObject[property.Key] = property.Value.DeepClone();
+                bodyObject[property.Key] = property.Value?.DeepClone();
             }
             if (spec.Kind == McpToolKind.SchedulePreview)
             {
@@ -773,9 +771,22 @@ public sealed class McpToolExecutor
         var copy = obj.DeepClone().AsObject();
         copy["truncated"] = true;
         var pageParam = GetInt(paramsNode, "page");
+        var page = GetInt(copy, "page");
+        var totalPages = GetInt(copy, "totalPages");
+        if (copy["data"] is JsonObject pagedData)
+        {
+            page ??= GetInt(pagedData, "page");
+            totalPages ??= GetInt(pagedData, "totalPages");
+        }
 
-        if (GetInt(copy, "page") is { } page)
-            copy["nextPage"] = page + 1;
+        if (page is { } finalPage && totalPages is { } finalTotalPages && finalPage >= finalTotalPages)
+        {
+            copy["_note"] = "response >50KB, final page exceeds inline limit; no more pages";
+            return copy;
+        }
+
+        if (GetInt(copy, "page") is { } rootPage)
+            copy["nextPage"] = rootPage + 1;
         else if (copy.TryGetPropertyValue("data", out var inner) && inner is JsonObject innerObj && GetInt(innerObj, "page") is { } innerPage)
             copy["nextPage"] = innerPage + 1;
         else if (copy.TryGetPropertyValue("data", out inner) && inner is JsonArray)
@@ -1325,14 +1336,17 @@ public sealed class McpToolExecutor
 
     // ===================== helpers =====================
 
-    private static JsonObject ToJsonObject(IDictionary<string, JsonElement>? arguments)
+    private static JsonObject ToJsonObject(string toolName, IDictionary<string, JsonElement>? arguments)
     {
         var result = new JsonObject();
         if (arguments is null)
             return result;
         foreach (var (key, value) in arguments)
         {
-            if (value.ValueKind == JsonValueKind.Null || value.ValueKind == JsonValueKind.Undefined)
+            // update_event distinguishes an omitted zone (preserve) from explicit null (clear).
+            if (value.ValueKind == JsonValueKind.Undefined)
+                continue;
+            if (value.ValueKind == JsonValueKind.Null && !(toolName == "update_event" && key == "timeZoneId"))
                 continue;
             result[key] = JsonNode.Parse(value.GetRawText());
         }

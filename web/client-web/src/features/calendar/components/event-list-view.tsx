@@ -45,7 +45,7 @@ export function EventListView({
   onOpenEvent: (ev: EventResponse) => void
 }) {
   const horizon = useMemo(() => buildEventListHorizon(anchorStart), [anchorStart])
-  const eventsQ = useEventsInfinite(horizon.start, horizon.end)
+  const eventsQ = useEventsInfinite(horizon.start, horizon.end, layerToggles.events, calendarId)
   const { data: layersData } = useLayers(
     anchorStart,
     addDaysIso(anchorStart, LAYER_WINDOW_DAYS),
@@ -60,7 +60,7 @@ export function EventListView({
   )
   const totalCount = eventsQ.data?.pages[0]?.totalCount ?? 0
   const loadedCount = eventsQ.data?.pages.reduce((a, p) => a + p.items.length, 0) ?? 0
-  const hasMore = Boolean(eventsQ.hasNextPage)
+  const hasMore = layerToggles.events && eventsQ.hasNextPage
   const initialLoading = eventsQ.isLoading
 
   /* 行入场 stagger 的全局序号（跨日分组连续计数，封顶逻辑在 StaggerItem 内） */
@@ -79,10 +79,10 @@ export function EventListView({
   useEffect(() => {
     const scroller = scrollRef.current
     const sentinel = sentinelRef.current
-    if (!scroller || !sentinel) return
+    if (!scroller || !sentinel || !hasMore || eventsQ.isFetchingNextPage || eventsQ.isError) return
     const io = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting) && eventsQ.hasNextPage && !eventsQ.isFetchingNextPage) {
+        if (entries.some((e) => e.isIntersecting)) {
           void eventsQ.fetchNextPage()
         }
       },
@@ -90,7 +90,7 @@ export function EventListView({
     )
     io.observe(sentinel)
     return () => io.disconnect()
-  }, [eventsQ.hasNextPage, eventsQ.isFetchingNextPage, eventsQ.fetchNextPage])
+  }, [hasMore, eventsQ.isFetchingNextPage, eventsQ.isError, eventsQ.fetchNextPage, loadedCount])
 
   return (
     <div ref={scrollRef} className="skin-gcal min-w-0 flex-1 overflow-y-auto select-none">
@@ -101,7 +101,7 @@ export function EventListView({
               <Skeleton key={i} className="h-16" />
             ))}
           </div>
-        ) : sections.length === 0 ? (
+        ) : sections.length === 0 && !hasMore && !eventsQ.isError ? (
           <div className="py-16">
             <EmptyState
               icon={Inbox}
@@ -127,7 +127,7 @@ export function EventListView({
           ))
         )}
 
-        {!initialLoading && sections.length > 0 && (
+        {layerToggles.events && !initialLoading && !eventsQ.isError && (sections.length > 0 || hasMore) && (
           <div
             ref={sentinelRef}
             className="flex items-center justify-center gap-2 px-4 py-4 text-xs text-text-4"
@@ -142,9 +142,13 @@ export function EventListView({
           </div>
         )}
       </div>
-      {eventsQ.isError && (
+      {layerToggles.events && eventsQ.isError && (
         <p className="px-4 py-3 text-xs text-crit">
           加载日程失败：{eventsQ.error instanceof Error ? eventsQ.error.message : '网络异常'}
+          <button type="button" className="ml-2 underline" onClick={() => {
+            if (eventsQ.isFetchNextPageError) void eventsQ.fetchNextPage()
+            else void eventsQ.refetch()
+          }}>重试</button>
         </p>
       )}
     </div>
