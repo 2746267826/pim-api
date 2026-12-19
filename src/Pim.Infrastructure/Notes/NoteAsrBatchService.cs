@@ -525,6 +525,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         if (BeforeFreezeForTests is { } beforeFreeze) await beforeFreeze(ct);
         var frozen = await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, state.NoteId, ct);
             db.ChangeTracker.Clear();
             var candidate = NewJob();
             await using var tx = await db.Database.BeginTransactionAsync(ct);
@@ -692,26 +693,48 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
     public async Task<IReadOnlyList<NoteAsrBatchJobDto>> ListAsync(CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        return (await db.NoteAsrBatchJobs.AsNoTracking().Where(x => x.OwnerId == owner)
-            .OrderByDescending(x => x.CreatedAt).Take(50).ToListAsync(ct)).Select(Describe).ToArray();
+        var jobs = await WithNote(db.NoteAsrBatchJobs.AsNoTracking().Where(x => x.OwnerId == owner)
+            .OrderByDescending(x => x.CreatedAt).Take(50)).ToListAsync(ct);
+        var readable = await materials.FilterReadableTasksAsync(owner, jobs, item => item.NoteId, ct);
+        return readable.Select(item => Describe(item.Job)).ToArray();
     }
+
+    private sealed record JobWithNote(NoteAsrBatchJobEntity Job, Guid NoteId);
+
+    // ResultJson contains the transcript. Resolve its note in the same snapshot as the job,
+    // even after the ASR task file has already been removed by a failed purge attempt.
+    private IQueryable<JobWithNote> WithNote(IQueryable<NoteAsrBatchJobEntity> jobs) =>
+        jobs.Select(job => new JobWithNote(job, db.NoteAsrAttempts
+            .Where(attempt => attempt.OwnerId == job.OwnerId && attempt.TaskId == job.TaskId &&
+                (!job.AttemptId.HasValue || attempt.Id == job.AttemptId))
+            .OrderByDescending(attempt => attempt.CreatedAt)
+            .Select(attempt => attempt.NoteId).FirstOrDefault()));
 
     public async Task<NoteAsrBatchJobDto> GetAsync(Guid id, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
+        return Describe((await ReadJobAsync(owner, id, ct)).Job);
+    }
+
+    private async Task<JobWithNote> ReadJobAsync(Guid owner, Guid id, CancellationToken ct)
+    {
         // Read the persisted row: a verified handle may have been written through
         // an independent sink context while this context still tracks "Creating".
-        var job = await db.NoteAsrBatchJobs.AsNoTracking()
-            .SingleOrDefaultAsync(x => x.Id == id && x.OwnerId == owner, ct)
+        var item = await WithNote(db.NoteAsrBatchJobs.AsNoTracking()
+            .Where(x => x.Id == id && x.OwnerId == owner)).SingleOrDefaultAsync(ct)
             ?? throw new DomainException(40401, "Batch 任务不存在");
-        return Describe(job);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, item.NoteId, ct);
+        return item;
     }
 
     /// <summary>Polling is explicit and idempotent; status and both file handles come from one bounded GET.</summary>
     public async Task<NoteAsrBatchJobDto> PollAsync(Guid id, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        return await PollCoreAsync(owner, id, ct);
+        var item = await ReadJobAsync(owner, id, ct);
+        var result = await PollCoreAsync(owner, id, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, item.NoteId, ct);
+        return result;
     }
 
     /// <summary>

@@ -1,10 +1,16 @@
+using System.Data.Common;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Logging;
 using Pim.Core.Exceptions;
 using Pim.Core.Storage;
+using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Module.Files.Entities;
 using Pim.Module.Files.Providers.Abstractions;
+using Pim.Module.Files.Providers.Local;
 
 namespace Pim.Module.Files.Services;
 
@@ -20,7 +26,8 @@ namespace Pim.Module.Files.Services;
 public sealed class FileAttachmentStore(
     PimDbContext db,
     FileProviderSessionFactory sessions,
-    ILogger<FileAttachmentStore>? logger = null) : IFileAttachmentStore, IBoundedFileAttachmentStore
+    ILogger<FileAttachmentStore>? logger = null,
+    FileProviderSyncGate? syncGate = null) : IFileAttachmentStore, IBoundedFileAttachmentStore, IPermanentFileAttachmentStore
 {
     /// <summary>附件在网盘中的根目录（与用户文件树区分开）。</summary>
     public const string AttachmentRoot = "/PIM";
@@ -171,6 +178,95 @@ public sealed class FileAttachmentStore(
         }
     }
 
+    public Task ValidatePurgeAsync(Guid userId, FileAttachmentRef reference,
+        IReadOnlyCollection<Guid> purgingLogIds, CancellationToken ct = default) =>
+        ProcessPurgeAsync(userId, reference, purgingLogIds, validateOnly: true, ct);
+
+    public Task PurgeAsync(Guid userId, FileAttachmentRef reference,
+        IReadOnlyCollection<Guid> purgingLogIds, CancellationToken ct = default) =>
+        ProcessPurgeAsync(userId, reference, purgingLogIds, validateOnly: false, ct);
+
+    private async Task ProcessPurgeAsync(Guid userId, FileAttachmentRef reference,
+        IReadOnlyCollection<Guid> purgingLogIds, bool validateOnly, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (userId == Guid.Empty || db.CurrentUserId is { } current && current != userId)
+            throw new DomainException(40301, "笔记附件的所属用户不匹配");
+        if (reference.ProviderId is not { } providerId || providerId == Guid.Empty
+            || string.IsNullOrWhiteSpace(reference.ProviderKey) || string.IsNullOrWhiteSpace(reference.ObjectKey))
+            throw new DomainException(40901, "笔记附件缺少原文件账号或条目标识，无法核实永久清理范围");
+
+        var gateHeld = false;
+        try
+        {
+            // AdvisoryLock clears its tracker on every attempt. The caller still needs its
+            // tracked note intent, log rows and attachment handles for the final commit.
+            await using var files = new PimDbContext((DbContextOptions<PimDbContext>)db.GetService<IDbContextOptions>());
+            // Account lookup for deletion is exact. The other connected IDs are only
+            // needed to decide whether a legacy reader can fall back to this account.
+            var connected = await files.Set<FileProviderEntity>().AsNoTracking()
+                .Where(row => row.UserId == userId && row.Status == "connected")
+                .Select(row => new FileProviderEntity
+                {
+                    Id = row.Id, UserId = row.UserId, Provider = row.Provider, Status = row.Status
+                }).ToListAsync(ct);
+            var provider = connected.SingleOrDefault(row => row.Id == providerId);
+            if (provider is null)
+                throw new DomainException(5322, "笔记附件的原文件账号已断开或授权失效，请重新连接原账号后重试");
+            if (!string.Equals(provider.Provider, reference.ProviderKey, StringComparison.OrdinalIgnoreCase))
+                throw new DomainException(40901, "笔记附件的原账号与文件来源不匹配，请核实绑定后重试");
+
+            FileAttachmentPurgeScope CreateScope() => new(files, provider, connected, reference.ObjectKey, purgingLogIds);
+            if (provider.Provider != LocalFileProvider.Key)
+            {
+                if (await CreateScope().InspectAsync(ct) is null) return;
+                // Both cloud writers move items to source trash and can treat 404 as success.
+                // Neither that response nor an absent sync row proves permanent removal.
+                var source = provider.Provider switch
+                {
+                    "onedrive" => "OneDrive",
+                    "google" => "Google Drive",
+                    _ => "外部文件来源"
+                };
+                throw new DomainException(40901,
+                    $"{source} 尚未提供笔记附件的永久清理回执，无法确认清理，已保留笔记和附件记录");
+            }
+
+            if (provider.Id != LocalFileProvider.IdFor(userId)
+                || await sessions.OpenAsync(provider, ct) is not ILocalAttachmentPurger local)
+                throw new DomainException(40901, "无法核实笔记附件的内置存储账号，请核对来源后重试");
+            if (syncGate is not null)
+            {
+                gateHeld = syncGate.TryEnter(providerId);
+                if (!gateHeld) throw new DomainException(5335, "附件所在的文件账号正在同步或清理，请稍后重试");
+            }
+
+            var stamp = await AdvisoryLock.RunAsync(files, FileRecycleLock.KeyFor(userId, provider.Id), async () =>
+            {
+                var scope = CreateScope();
+                var staged = await local.StageAttachmentPurgeAsync(
+                    reference.ObjectKey, scope.InspectAsync, validateOnly, ct);
+                if (staged is not null) await scope.DeleteIndexAsync(ct);
+                return staged;
+            }, ct);
+            if (stamp is not null)
+                await local.CompleteAttachmentPurgeAsync(reference.ObjectKey, stamp, ct);
+        }
+        catch (Exception error) when (error is DbException or DbUpdateException or RetryLimitExceededException or TimeoutException)
+        {
+            throw new DomainException(50301, "笔记附件的引用核对或文件索引清理未能提交，请稍后重试");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
+            or JsonException or ProviderCapabilityNotSupportedException)
+        {
+            throw new DomainException(50301, "内置存储的笔记附件目录或文件读写失败，请检查存储后重试");
+        }
+        finally
+        {
+            if (gateHeld) syncGate!.Exit(providerId);
+        }
+    }
+
     /// <summary>objectKey（<c>quick-notes/{userId}/{id}/{name}</c>）映射为网盘路径 <c>/PIM/{objectKey}</c>。</summary>
     public static string AttachmentPath(string objectKey)
         => AttachmentRoot + "/" + objectKey.TrimStart('/');
@@ -194,25 +290,18 @@ public sealed class FileAttachmentStore(
             .ThenBy(row => row.CreatedAt)
             .ToListAsync(ct);
 
-        var sameProvider = connected
-            .Where(row => string.IsNullOrWhiteSpace(reference.ProviderKey)
-                || string.Equals(row.Provider, reference.ProviderKey, StringComparison.OrdinalIgnoreCase))
-            .ToList();
+        return ReadCandidates(connected, reference.ProviderId, reference.ProviderKey);
+    }
 
-        if (reference.ProviderId is { } providerId)
-        {
-            var exact = connected.FirstOrDefault(row => row.Id == providerId);
-            if (exact is not null)
-            {
-                return [exact];
-            }
+    internal static IReadOnlyList<FileProviderEntity> ReadCandidates(
+        IReadOnlyList<FileProviderEntity> connected, Guid? accountId, string? providerKey)
+    {
+        if (accountId is { } id && connected.FirstOrDefault(row => row.Id == id) is { } exact)
+            return [exact];
 
-            // 句柄记的账号已经不存在（断开后重绑会产生新的账号行）：回退到该用户同 provider 的
-            // 其余已连接账号继续找，而不是直接判定「附件不存在」——
-            // 远端文件还在，用户不该因为重绑过就永远读不回自己的附件（复审 Important）。
-            return sameProvider;
-        }
-
-        return sameProvider;
+        // Missing bindings and pre-account handles both fall back to the connected
+        // accounts of this provider. An empty provider name can match any account.
+        return connected.Where(row => string.IsNullOrWhiteSpace(providerKey)
+            || string.Equals(row.Provider, providerKey, StringComparison.OrdinalIgnoreCase)).ToList();
     }
 }

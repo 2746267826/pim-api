@@ -6571,6 +6571,69 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/native-notes/{noteId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    noteId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NativeNoteDeletedItemApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/native-notes/{noteId}/current": {
         parameters: {
             query?: never;
@@ -6815,6 +6878,23 @@ export interface components {
         MoveNativeNoteToFolderRequest: {
             /** Format: uuid */
             folderId?: string | null;
+        };
+        NativeNoteDeletedItem: {
+            /** Format: uuid */
+            currentVersionId: string;
+            /** Format: date-time */
+            deletedAt: string;
+            /** Format: uuid */
+            noteId: string;
+            title: string;
+        };
+        NativeNoteDeletedItemApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NativeNoteDeletedItem"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
         };
         NativeNoteDirectoryItemDto: {
             audio: components["schemas"]["NativeNoteRecordingSummaryDto"];

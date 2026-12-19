@@ -1,3 +1,4 @@
+using System.Data;
 using Microsoft.EntityFrameworkCore;
 using Pim.Core.Common;
 using Pim.Core.Exceptions;
@@ -12,8 +13,7 @@ namespace Pim.Module.Calendar.Services;
 
 public sealed class CalendarRecycleBinService
 {
-    // GC 策略：回收站仅软删，不提供永久删除接口；过期数据由运维定期清理。
-    // 默认保留期 30 天，可通过 PurgeExpiredSoftDeletedAsync 定时调用（Hangfire/运维脚本）。
+    // 运维清理的默认保留期。统一回收站的手动永久删除走 PurgeAsync。
     public static readonly TimeSpan DefaultRetention = TimeSpan.FromDays(30);
 
     private readonly PimDbContext _db;
@@ -29,6 +29,9 @@ public sealed class CalendarRecycleBinService
 
     private Guid UserId => _currentUser.UserId ?? throw new DomainException(1002, "未登录");
 
+    // 旧数据的全零 ID 不能把无关回收项合并成一组，否则用户无法单独处理它们。
+    private static Guid? DeleteGroupId(Guid? operationId) => operationId == Guid.Empty ? null : operationId;
+
     public async Task<PagedResult<CalendarRecycleBinItem>> ListAsync(
         string? type,
         string? search,
@@ -38,15 +41,43 @@ public sealed class CalendarRecycleBinService
         int pageSize,
         CancellationToken ct = default)
     {
-        var normalizedType = NormalizeListType(type);
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 1, 100);
+        var items = await ListSnapshotAsync(type, search, deletedFrom, deletedTo, ct);
+        var totalPages = (int)Math.Ceiling(items.Count / (double)pageSize);
+        var offset = (long)(page - 1) * pageSize;
+        var pageItems = items.Skip((int)Math.Min(offset, items.Count)).Take(pageSize).ToList();
+        return new PagedResult<CalendarRecycleBinItem>(pageItems, page, pageSize, items.Count, totalPages);
+    }
+
+    // Both recycle-bin views group and page the same owner snapshot. The book and its members
+    // must be read from one database generation, even when a restore commits between queries.
+    public Task<IReadOnlyList<CalendarRecycleBinItem>> ListSnapshotAsync(string? type,
+        string? search, DateTimeOffset? deletedFrom, DateTimeOffset? deletedTo, CancellationToken ct)
+    {
+        var normalizedType = NormalizeListType(type);
+        if (!_db.Database.IsNpgsql() || _db.Database.CurrentTransaction is not null)
+            return ReadItemsAsync(normalizedType, search, deletedFrom, deletedTo, ct);
+
+        return _db.Database.CreateExecutionStrategy().ExecuteAsync(async token =>
+        {
+            await using var snapshot = await _db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
+            var items = await ReadItemsAsync(normalizedType, search, deletedFrom, deletedTo, token);
+            await snapshot.CommitAsync(token);
+            return items;
+        }, ct);
+    }
+
+    private async Task<IReadOnlyList<CalendarRecycleBinItem>> ReadItemsAsync(string normalizedType,
+        string? search, DateTimeOffset? deletedFrom, DateTimeOffset? deletedTo, CancellationToken ct)
+    {
         var items = new List<CalendarRecycleBinItem>();
 
         if (normalizedType is "all" or "calendar" or "task-book")
         {
             var calendars = await _db.Set<CalendarEntity>()
                 .IgnoreQueryFilters()
+                .AsNoTracking()
                 .Where(c => c.UserId == UserId && c.DeletedAt != null)
                 .ToListAsync(ct);
 
@@ -63,7 +94,7 @@ public sealed class CalendarRecycleBinService
                     null,
                     null,
                     "manual",
-                    c.DeletedByOperationId,
+                    DeleteGroupId(c.DeletedByOperationId),
                     c.DeletedByOperationKind)));
         }
 
@@ -82,8 +113,8 @@ public sealed class CalendarRecycleBinService
                     e.DtStart,
                     e.DtEnd,
                     e.Source,
-                    e.DeletedByOperationId,
-                    e.DeletedByOperationKind))
+                    DeleteGroupId(e.DeletedByOperationId),
+                    e.DeletedByOperationKind) { BookId = e.CalendarId })
                 .ToListAsync(ct);
             items.AddRange(events);
         }
@@ -103,8 +134,8 @@ public sealed class CalendarRecycleBinService
                     t.DtStart,
                     t.PlannedEnd ?? t.Due,
                     "manual",
-                    t.DeletedByOperationId,
-                    t.DeletedByOperationKind))
+                    DeleteGroupId(t.DeletedByOperationId),
+                    t.DeletedByOperationKind) { BookId = t.CalendarId })
                 .ToListAsync(ct);
             items.AddRange(tasks);
         }
@@ -123,15 +154,12 @@ public sealed class CalendarRecycleBinService
         if (deletedTo.HasValue)
             items = items.Where(i => i.DeletedAt <= deletedTo.Value).ToList();
 
-        var totalCount = items.Count;
-        var totalPages = (int)Math.Ceiling(totalCount / (double)pageSize);
-        var pageItems = items
+        return items
             .OrderByDescending(i => i.DeletedAt)
-            .Skip((page - 1) * pageSize)
-            .Take(pageSize)
-            .ToList();
-
-        return new PagedResult<CalendarRecycleBinItem>(pageItems, page, pageSize, totalCount, totalPages);
+            .ThenBy(i => i.Type, StringComparer.Ordinal)
+            .ThenBy(i => i.Id)
+            .DistinctBy(i => (i.Type, i.Id))
+            .ToArray();
     }
 
     public async Task<CalendarRestorePreviewResponse> PreviewRestoreAsync(string type, Guid id, CancellationToken ct = default)
@@ -141,6 +169,18 @@ public sealed class CalendarRecycleBinService
         string type,
         Guid id,
         CalendarRestoreRequest request,
+        CancellationToken ct = default,
+        Guid? requestId = null)
+        => await RestoreWithCasAsync(type, id, request, null, ct, requestId);
+
+    /// <summary>
+    /// Restores a calendar item with the optional recycle-bin CAS token and request identity.
+    /// </summary>
+    public async Task<CalendarOperationResult> RestoreWithCasAsync(
+        string type,
+        Guid id,
+        CalendarRestoreRequest request,
+        DateTimeOffset? expectedDeletedAt,
         CancellationToken ct = default,
         Guid? requestId = null)
     {
@@ -171,9 +211,9 @@ public sealed class CalendarRecycleBinService
 
             return normalizedType switch
             {
-                "event" => await RestoreEventAsync(id, request.RestoreAsCopy, operation, operationId, now, requestId, ct),
-                "task" => await RestoreTaskAsync(id, request.RestoreAsCopy, operation, operationId, now, requestId, ct),
-                "calendar" or "task-book" => await RestoreCalendarAsync(normalizedType, id, operation, operationId, now, requestId, ct),
+                "event" => await RestoreEventAsync(id, request.RestoreAsCopy, operation, operationId, now, expectedDeletedAt, requestId, ct),
+                "task" => await RestoreTaskAsync(id, request.RestoreAsCopy, operation, operationId, now, expectedDeletedAt, requestId, ct),
+                "calendar" or "task-book" => await RestoreCalendarAsync(normalizedType, id, operation, operationId, now, expectedDeletedAt, requestId, ct),
                 _ => throw new DomainException(02021, "不支持的回收站类型")
             };
         }
@@ -300,12 +340,14 @@ public sealed class CalendarRecycleBinService
         string operation,
         Guid operationId,
         DateTimeOffset now,
+        DateTimeOffset? expectedDeletedAt,
         Guid? requestId,
         CancellationToken ct)
     {
         // 与任务恢复同一个道理（工单 #17 / F1）：恢复日程会把它重新加进所属**日历**的活跃成员集合，
         // 必须与「整本删除该日历」互斥（删除方会先取该日历的簿锁）。日程所属日历不会变，故锁集合可先无锁读出。
-        return RestoreEventLockedAsync(id, restoreAsCopy, operation, operationId, now, requestId, ct);
+        return RestoreEventLockedAsync(
+            id, restoreAsCopy, operation, operationId, now, expectedDeletedAt, requestId, ct);
     }
 
     private async Task<CalendarOperationResult> RestoreEventLockedAsync(
@@ -314,6 +356,7 @@ public sealed class CalendarRecycleBinService
         string operation,
         Guid operationId,
         DateTimeOffset now,
+        DateTimeOffset? expectedDeletedAt,
         Guid? requestId,
         CancellationToken ct)
     {
@@ -330,6 +373,7 @@ public sealed class CalendarRecycleBinService
             async () =>
             {
                 var evt = await LoadDeletedEventAsync(id, ct);
+                EnsureExpectedDeletedAt(evt.DeletedAt, expectedDeletedAt, "日程");
                 EnsureParentBookActive(evt.Calendar);
 
                 if (restoreAsCopy)
@@ -361,6 +405,7 @@ public sealed class CalendarRecycleBinService
         string operation,
         Guid operationId,
         DateTimeOffset now,
+        DateTimeOffset? expectedDeletedAt,
         Guid? requestId,
         CancellationToken ct)
     {
@@ -374,7 +419,8 @@ public sealed class CalendarRecycleBinService
         // 锁内再校验父簿有效性，并在锁内落库。
         // 锁内校验失败时抛的仍是既有的 02023「请先恢复所属本」（与用户晚一步操作时的表现一致，
         // 不新增产品语义）。
-        return RestoreTaskLockedAsync(id, restoreAsCopy, operation, operationId, now, requestId, ct);
+        return RestoreTaskLockedAsync(
+            id, restoreAsCopy, operation, operationId, now, expectedDeletedAt, requestId, ct);
     }
 
     private async Task<CalendarOperationResult> RestoreTaskLockedAsync(
@@ -383,6 +429,7 @@ public sealed class CalendarRecycleBinService
         string operation,
         Guid operationId,
         DateTimeOffset now,
+        DateTimeOffset? expectedDeletedAt,
         Guid? requestId,
         CancellationToken ct)
     {
@@ -408,6 +455,7 @@ public sealed class CalendarRecycleBinService
                 async () =>
                 {
                     var task = await LoadDeletedTaskAsync(id, ct);
+                    EnsureExpectedDeletedAt(task.DeletedAt, expectedDeletedAt, "任务");
                     if (task.CalendarId != bookId)
                         return new RestoreOutcome(null, Stale: true);
 
@@ -456,12 +504,14 @@ public sealed class CalendarRecycleBinService
         string operation,
         Guid operationId,
         DateTimeOffset now,
+        DateTimeOffset? expectedDeletedAt,
         Guid? requestId,
         CancellationToken ct)
         => await TaskRowLock.WithCalendarLockAsync(
             _db,
             id,
-            () => RestoreCalendarLockedAsync(type, id, operation, operationId, now, requestId, ct),
+            () => RestoreCalendarLockedAsync(
+                type, id, operation, operationId, now, expectedDeletedAt, requestId, ct),
             ct);
 
     private async Task<CalendarOperationResult> RestoreCalendarLockedAsync(
@@ -470,11 +520,13 @@ public sealed class CalendarRecycleBinService
         string operation,
         Guid operationId,
         DateTimeOffset now,
+        DateTimeOffset? expectedDeletedAt,
         Guid? requestId,
         CancellationToken ct)
     {
         var calendar = await LoadDeletedCalendarAsync(type, id, ct);
-        var deletedOperationId = calendar.DeletedByOperationId;
+        EnsureExpectedDeletedAt(calendar.DeletedAt, expectedDeletedAt, "日历");
+        var deletedOperationId = DeleteGroupId(calendar.DeletedByOperationId);
         var samples = await BuildBookRestoreSamplesAsync(calendar, 5, ct);
         var affectedIds = new List<Guid> { calendar.Id };
 
@@ -562,12 +614,27 @@ public sealed class CalendarRecycleBinService
             Metadata(operationId, type, result, requestId.HasValue),
             requestId);
 
-    private async Task<EventEntity> LoadDeletedEventAsync(Guid id, CancellationToken ct)
-        => await _db.Set<EventEntity>()
+    private async Task<EventEntity> LoadDeletedEventAsync(Guid id, CancellationToken ct, Guid? purgeCalendarId = null)
+    {
+        var events = _db.Set<EventEntity>();
+        if (purgeCalendarId is { } calendarId && _db.Database.IsNpgsql())
+        {
+            var locked = await events.FromSqlInterpolated($"""
+                SELECT e.* FROM events AS e
+                WHERE e.id = {id} AND e.calendar_id = {calendarId} AND e.deleted_at IS NOT NULL
+                    AND EXISTS (SELECT 1 FROM calendars AS c
+                        WHERE c.id = e.calendar_id AND c.user_id = {UserId})
+                FOR UPDATE OF e
+                """).IgnoreQueryFilters().ToListAsync(ct);
+            return locked.SingleOrDefault() ?? throw new DomainException(02001, "日程不存在");
+        }
+
+        return await events
             .IgnoreQueryFilters()
             .Include(e => e.Calendar)
             .FirstOrDefaultAsync(e => e.Id == id && e.DeletedAt != null && e.Calendar.UserId == UserId, ct)
             ?? throw new DomainException(02001, "日程不存在");
+    }
 
     private async Task<TaskEntity> LoadDeletedTaskAsync(Guid id, CancellationToken ct)
         => await _db.Set<TaskEntity>()
@@ -576,11 +643,18 @@ public sealed class CalendarRecycleBinService
             .FirstOrDefaultAsync(t => t.Id == id && t.DeletedAt != null && t.UserId == UserId, ct)
             ?? throw new DomainException(02004, "任务不存在");
 
-    private async Task<CalendarEntity> LoadDeletedCalendarAsync(string type, Guid id, CancellationToken ct)
+    private async Task<CalendarEntity> LoadDeletedCalendarAsync(
+        string type, Guid id, CancellationToken ct, bool lockForPurge = false)
     {
-        var calendar = await _db.Set<CalendarEntity>()
-            .IgnoreQueryFilters()
-            .FirstOrDefaultAsync(c => c.Id == id && c.DeletedAt != null && c.UserId == UserId, ct)
+        var calendars = _db.Set<CalendarEntity>();
+        var query = lockForPurge && _db.Database.IsNpgsql()
+            ? calendars.FromSqlInterpolated($"""
+                SELECT * FROM calendars
+                WHERE id = {id} AND user_id = {UserId} AND deleted_at IS NOT NULL
+                FOR UPDATE
+                """)
+            : calendars.Where(c => c.Id == id && c.DeletedAt != null && c.UserId == UserId);
+        var calendar = await query.IgnoreQueryFilters().FirstOrDefaultAsync(ct)
             ?? throw new DomainException(02002, "日历不存在");
 
         if (type == "task-book" && calendar.Kind != "task")
@@ -639,7 +713,7 @@ public sealed class CalendarRecycleBinService
         int take,
         CancellationToken ct)
     {
-        if (!calendar.DeletedByOperationId.HasValue)
+        if (DeleteGroupId(calendar.DeletedByOperationId) is null)
             return Array.Empty<CalendarOperationSample>();
 
         if (calendar.Kind == "task")
@@ -684,7 +758,7 @@ public sealed class CalendarRecycleBinService
 
     private async Task<int> CountBookRestoreAsync(CalendarEntity calendar, CancellationToken ct)
     {
-        if (!calendar.DeletedByOperationId.HasValue)
+        if (DeleteGroupId(calendar.DeletedByOperationId) is null)
             return 0;
 
         if (calendar.Kind == "task")
@@ -788,6 +862,296 @@ public sealed class CalendarRecycleBinService
     }
 
     /// <summary>
+    /// Permanently deletes one soft-deleted calendar-domain item owned by the current user.
+    /// This is the unified recycle-bin path; the existing restore/GC methods remain the
+    /// source of truth for calendar rules.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The delete rows and a durable per-generation purge receipt are committed in the same
+    /// <c>SaveChanges</c>. If the process dies after the commit but before the batch operation
+    /// receipt is written, a retry with the same <c>operationId</c> finds the item gone and the
+    /// receipt present, so it can truthfully report "already purged" instead of reporting the
+    /// item as failed. The receipt is keyed by <c>(owner, domain, item, generation)</c>: a
+    /// different trash cycle of the same id will not match it.
+    /// </para>
+    /// <para>
+    /// Without a matching receipt, a missing item still fails closed (never a fake success).
+    /// </para>
+    /// </remarks>
+    public async Task<int> PurgeAsync(
+        string type,
+        Guid id,
+        DateTimeOffset? expectedDeletedAt = null,
+        CancellationToken ct = default)
+    {
+        var normalizedType = NormalizeType(type);
+        return normalizedType switch
+        {
+            "event" => await PurgeEventAsync(id, expectedDeletedAt, ct),
+            "task" => await PurgeTaskAsync(id, expectedDeletedAt, ct),
+            "calendar" or "task-book" => await PurgeCalendarAsync(normalizedType, id, expectedDeletedAt, ct),
+            _ => throw new DomainException(02021, "不支持的回收站类型")
+        };
+    }
+
+    private async Task<int> PurgeEventAsync(
+        Guid id,
+        DateTimeOffset? expectedDeletedAt,
+        CancellationToken ct)
+    {
+        var calendarId = await _db.Set<EventEntity>()
+            .IgnoreQueryFilters()
+            .Where(e => e.Id == id && e.Calendar.UserId == UserId)
+            .Select(e => (Guid?)e.CalendarId)
+            .FirstOrDefaultAsync(ct)
+            ?? throw new DomainException(02001, "日程不存在");
+
+        return await TaskRowLock.WithCalendarLockAsync(
+            _db,
+            calendarId,
+            async () =>
+            {
+                var evt = await LoadDeletedEventAsync(id, ct, purgeCalendarId: calendarId);
+                EnsureExpectedDeletedAt(evt.DeletedAt, expectedDeletedAt, "日程");
+                await EnsureSeriesReferencesInScopeAsync([id], ct);
+                _db.Set<EventEntity>().Remove(evt);
+                await WritePurgeReceiptsAsync(
+                    [(RecycleBinPurgeDomains.Calendar, id, evt.DeletedAt, evt.Title)], ct);
+                await _db.SaveChangesAsync(ct);
+                await _audit.RecordSuccessAsync(
+                    UserId,
+                    "calendar.recycle_bin.purge",
+                    "calendar_event",
+                    id,
+                    Metadata(Guid.NewGuid(), "event", new CalendarOperationResult(
+                        "calendar.recycle_bin.purge", Guid.Empty, 1, [id], [], "Purged event."),
+                        includeReplayData: false),
+                    ct);
+                return 1;
+            },
+            ct);
+    }
+
+    private async Task<int> PurgeTaskAsync(
+        Guid id,
+        DateTimeOffset? expectedDeletedAt,
+        CancellationToken ct)
+    {
+        var target = await _db.Set<TaskEntity>()
+            .IgnoreQueryFilters()
+            .Where(t => t.Id == id && t.UserId == UserId)
+            .Select(t => new { t.CalendarId })
+            .FirstOrDefaultAsync(ct);
+        if (target is null) throw new DomainException(02004, "任务不存在");
+        var bookId = target.CalendarId;
+
+        return await TaskRowLock.WithTaskAndCalendarLocksAsync(
+            _db,
+            new[] { id },
+            bookId,
+            async () =>
+            {
+                var task = await LoadDeletedTaskAsync(id, ct);
+                EnsureExpectedDeletedAt(task.DeletedAt, expectedDeletedAt, "任务");
+                _db.Set<TaskEntity>().Remove(task);
+                await WritePurgeReceiptsAsync(
+                    [(RecycleBinPurgeDomains.Task, id, task.DeletedAt, task.Title)], ct);
+                await _db.SaveChangesAsync(ct);
+                await _audit.RecordSuccessAsync(
+                    UserId,
+                    "calendar.recycle_bin.purge",
+                    "calendar_task",
+                    id,
+                    Metadata(Guid.NewGuid(), "task", new CalendarOperationResult(
+                        "calendar.recycle_bin.purge", Guid.Empty, 1, [id], [], "Purged task."),
+                        includeReplayData: false),
+                    ct);
+                return 1;
+            },
+            ct);
+    }
+
+    private async Task<int> PurgeCalendarAsync(
+        string type,
+        Guid id,
+        DateTimeOffset? expectedDeletedAt,
+        CancellationToken ct)
+        => await TaskRowLock.WithCalendarLockAsync(
+            _db,
+            id,
+            async () =>
+            {
+                // 先锁父行，与新成员外键检查的 FOR KEY SHARE 互斥。部分写入路径不取簿咨询锁，
+                // 因此也锁住现有成员，检查所有删除组。只查询同组日程会漏掉外键级联删除的独立项。
+                var calendar = await LoadDeletedCalendarAsync(type, id, ct, lockForPurge: true);
+                var bookLabel = type == "task-book" ? "任务本" : "日历本";
+                EnsureExpectedDeletedAt(calendar.DeletedAt, expectedDeletedAt, bookLabel);
+                var postgres = _db.Database.IsNpgsql();
+                var eventRows = _db.Set<EventEntity>();
+                var events = await (postgres
+                    ? eventRows.FromSqlInterpolated($"SELECT * FROM events WHERE calendar_id = {id} ORDER BY id FOR UPDATE")
+                    : eventRows.Where(e => e.CalendarId == id))
+                    .IgnoreQueryFilters().ToListAsync(ct);
+                var taskRows = _db.Set<TaskEntity>();
+                var tasks = await (postgres
+                    ? taskRows.FromSqlInterpolated($"""
+                        SELECT * FROM tasks
+                        WHERE calendar_id = {id} AND user_id = {calendar.UserId}
+                        ORDER BY id FOR UPDATE
+                        """)
+                    : taskRows.Where(t => t.CalendarId == id && t.UserId == calendar.UserId))
+                    .IgnoreQueryFilters().ToListAsync(ct);
+                if (await taskRows.IgnoreQueryFilters().AnyAsync(
+                        t => t.CalendarId == id && t.UserId != calendar.UserId, ct))
+                    throw new DomainException(40901, $"{bookLabel}中存在归属异常的任务，无法安全清理整本。");
+                if (events.Any(e => e.DeletedAt is null) || tasks.Any(t => t.DeletedAt is null))
+                    throw new DomainException(40901, $"该{bookLabel}仍有未删除内容，请先恢复并处理后重试永久清理");
+                var group = DeleteGroupId(calendar.DeletedByOperationId);
+                EnsurePurgeGroup(group, events.Select(e => e.DeletedByOperationId), "日程");
+                EnsurePurgeGroup(group, tasks.Select(t => t.DeletedByOperationId), "任务");
+                await EnsureSeriesReferencesInScopeAsync(events.Select(e => e.Id).ToArray(), ct);
+                // Outlook 重新发现来源日历时可能将绑定迁至新本，锁内确认绑定仍指向待删本。
+                var bindingRows = _db.Set<OutlookCalendarBindingEntity>();
+                var bindings = await (postgres
+                    ? bindingRows.FromSqlInterpolated($"SELECT * FROM outlook_calendar_bindings WHERE pim_calendar_id = {id} FOR UPDATE")
+                    : bindingRows.Where(binding => binding.PimCalendarId == id))
+                    .ToListAsync(ct);
+                _db.Set<EventEntity>().RemoveRange(events);
+                _db.Set<TaskEntity>().RemoveRange(tasks);
+                _db.Set<OutlookCalendarBindingEntity>().RemoveRange(bindings);
+                _db.Set<CalendarEntity>().Remove(calendar);
+                // Cascaded children get their own receipts in the same commit. A batch that
+                // also listed one of them (or a retry after a crash) can then prove that the
+                // child disappeared because this purge removed it, not because it never existed.
+                await WritePurgeReceiptsAsync(
+                    events
+                        .Select(evt => (
+                            RecycleBinPurgeDomains.Calendar, evt.Id, evt.DeletedAt, evt.Title))
+                        .Concat(tasks.Select(task => (
+                            RecycleBinPurgeDomains.Task, task.Id, task.DeletedAt, task.Title)))
+                        .Append((
+                            type == "task-book"
+                                ? RecycleBinPurgeDomains.Task
+                                : RecycleBinPurgeDomains.Calendar,
+                            id,
+                            calendar.DeletedAt,
+                            calendar.Name))
+                        .ToArray(),
+                    ct);
+                // 影响范围按回收项计数，与逐项回执一致。Outlook 绑定是清理本时解除的外键。
+                var affected = 1 + events.Count + tasks.Count;
+                await _db.SaveChangesAsync(ct);
+                await _audit.RecordSuccessAsync(
+                    UserId,
+                    "calendar.recycle_bin.purge",
+                    type == "task-book" ? "task_book" : "calendar_book",
+                    id,
+                    Metadata(Guid.NewGuid(), type, new CalendarOperationResult(
+                        "calendar.recycle_bin.purge", Guid.Empty, affected,
+                        [id, .. events.Select(evt => evt.Id), .. tasks.Select(task => task.Id)],
+                        [], type == "task-book" ? "Purged task book." : "Purged calendar."),
+                        includeReplayData: false),
+                    ct);
+                return affected;
+            },
+            ct);
+
+    private async Task EnsureSeriesReferencesInScopeAsync(Guid[] eventIds, CancellationToken ct)
+    {
+        if (eventIds.Length == 0) return;
+
+        // 目标行已持有 FOR UPDATE，阻止并发外键检查取得 FOR KEY SHARE。另起查询才能看见
+        // 等锁期间提交的例外。SET NULL 也会改写已回收、跨本或旧标记异常的行，故只按实际外键判断。
+        var dependent = await _db.Set<EventEntity>().IgnoreQueryFilters()
+            .Where(e => e.SeriesMasterId.HasValue && eventIds.Contains(e.SeriesMasterId.Value)
+                && !eventIds.Contains(e.Id))
+            .OrderBy(e => e.DeletedAt != null)
+            .Select(e => new { Recycled = e.DeletedAt != null })
+            .FirstOrDefaultAsync(ct);
+        if (dependent is null) return;
+
+        throw new DomainException(40901, dependent.Recycled
+            ? "系列主日程仍关联其他回收项，请先在回收站单独永久删除例外日程，再清理主日程。"
+            : "系列主日程仍关联未回收的例外日程，请先处理这些例外日程，再清理主日程。");
+    }
+
+    private static void EnsurePurgeGroup(Guid? bookGroup, IEnumerable<Guid?> members, string itemLabel)
+    {
+        // 空本没有级联范围，即使历史记录缺少删除组也能单独清理。
+        foreach (var member in members)
+        {
+            if (bookGroup is null || DeleteGroupId(member) is null)
+                throw new DomainException(40901, $"无法确认{itemLabel}与所属本的删除组，请先在回收站单独处理这些{itemLabel}。");
+            if (member != bookGroup)
+                throw new DomainException(40901, $"该本包含其他删除组的{itemLabel}，请先在回收站单独处理这些{itemLabel}，再清理整本。");
+        }
+    }
+
+    private static void EnsureExpectedDeletedAt(
+        DateTimeOffset? actual,
+        DateTimeOffset? expected,
+        string label)
+    {
+        if (expected.HasValue && actual != expected)
+            throw new DomainException(40901, $"{label}状态已变化，请刷新回收站后重试");
+    }
+
+    /// <summary>
+    /// Adds completed per-generation receipts for rows this purge is deleting, in the same
+    /// <c>SaveChanges</c> as the deletion. Existing receipts are left untouched so a retried
+    /// purge cannot violate the (owner, domain, item, generation) unique key.
+    /// </summary>
+    private async Task WritePurgeReceiptsAsync(
+        IReadOnlyList<(string Domain, Guid Id, DateTimeOffset? DeletedAt, string Title)> items,
+        CancellationToken ct)
+    {
+        var planned = items
+            .Where(item => item.DeletedAt is not null)
+            .Select(item => (
+                item.Domain,
+                item.Id,
+                Generation: RecycleBinPurgeGenerations.FromDeletedAt(item.DeletedAt!.Value),
+                DeletedAt: item.DeletedAt!.Value,
+                item.Title))
+            .DistinctBy(item => (item.Domain, item.Id, item.Generation))
+            .ToArray();
+        if (planned.Length == 0) return;
+
+        var itemIds = planned.Select(item => item.Id).Distinct().ToArray();
+        var existing = await _db.RecycleBinPurgeIntents
+            .Where(row => row.UserId == UserId
+                && itemIds.Contains(row.ItemId))
+            .Select(row => new { row.Domain, row.ItemId, row.Generation })
+            .ToListAsync(ct);
+        var known = existing
+            .Select(row => (row.Domain, row.ItemId, row.Generation))
+            .ToHashSet();
+
+        var now = DateTimeOffset.UtcNow;
+        foreach (var receipt in planned)
+        {
+            if (!known.Add((receipt.Domain, receipt.Id, receipt.Generation))) continue;
+            _db.RecycleBinPurgeIntents.Add(new RecycleBinPurgeIntentEntity
+            {
+                UserId = UserId,
+                Domain = receipt.Domain,
+                ItemId = receipt.Id,
+                Generation = receipt.Generation,
+                ExpectedDeletedAt = receipt.DeletedAt,
+                Title = receipt.Title.Length > 500 ? receipt.Title[..500] : receipt.Title,
+                Phase = RecycleBinPurgePhases.Completed,
+                LeaseToken = null,
+                LeaseExpiresAt = null,
+                AttemptCount = 1,
+                CreatedAt = now,
+                UpdatedAt = now,
+                CompletedAt = now
+            });
+        }
+    }
+
+    /// <summary>
     /// GC：清理超过保留期的软删数据。默认仅统计；当 <paramref name="executeDelete"/> 为 true 时执行物理删除。
     /// 建议通过 Hangfire 定时任务调用 executeDelete:true，或由运维脚本确认后启用。
     /// </summary>
@@ -803,9 +1167,16 @@ public sealed class CalendarRecycleBinService
         var expiredTasks = await _db.Set<TaskEntity>().IgnoreQueryFilters()
             .Where(t => t.UserId == UserId && t.DeletedAt != null && t.DeletedAt < cutoff)
             .ToListAsync(ct);
+        var expiredCalendarIds = expiredCalendars.Select(c => c.Id).ToArray();
+        var expiredBindings = expiredCalendarIds.Length == 0
+            ? new List<OutlookCalendarBindingEntity>()
+            : await _db.Set<OutlookCalendarBindingEntity>()
+                .Where(binding => expiredCalendarIds.Contains(binding.PimCalendarId))
+                .ToListAsync(ct);
         var count = expiredCalendars.Count + expiredEvents.Count + expiredTasks.Count;
         if (executeDelete && count > 0)
         {
+            _db.RemoveRange(expiredBindings);
             _db.RemoveRange(expiredEvents);
             _db.RemoveRange(expiredTasks);
             _db.RemoveRange(expiredCalendars);

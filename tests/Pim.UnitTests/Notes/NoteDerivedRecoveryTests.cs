@@ -12,6 +12,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Pim.Core.Ai;
 using Pim.Core.Common;
+using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Data;
@@ -213,6 +214,173 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecycleDuringVisionSettlesTheOriginalRequestBeforeManualContinuation(
+        bool restoreWhileRunning)
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        await UploadAsync(material);
+        var task = await StartDerivedAsync(material);
+        _blockVision = true;
+        var running = RunDerivedAsync(task.TaskId);
+        using var scope = _factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var materials = services.GetRequiredService<NoteMaterialUploadStore>();
+        var store = services.GetRequiredService<NoteDerivedStore>();
+        var recycle = services.GetRequiredService<NativeNoteRecycleService>();
+        var derived = services.GetRequiredService<NoteDerivedService>();
+        NativeNoteDeletedItem deletion;
+        try
+        {
+            await _visionStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            deletion = await Data<NativeNoteDeletedItem>(await _client.DeleteAsync(
+                $"/api/v1/native-notes/{material.NoteId}"));
+            var stopping = await store.ReadTaskAsync(_owner, task.TaskId, default);
+            Assert.True(stopping.StopRequested);
+            Assert.Equal("Running", stopping.Steps.Single(x => x.Key == "image-batch:0001").Current.Status);
+            Assert.All(stopping.Steps.Where(x => x.Key != "image-batch:0001"),
+                step => Assert.Equal("Cancelled", step.Current.Status));
+            if (restoreWhileRunning)
+            {
+                Assert.True((await recycle.RestoreAsync(_owner, material.NoteId, deletion.DeletedAt)).Changed);
+                var error = await Assert.ThrowsAsync<DomainException>(() =>
+                    derived.ResumeForOwnerAsync(_owner, task.TaskId, default));
+                Assert.Equal(40901, error.ErrorCode);
+            }
+            else
+            {
+                var error = await Assert.ThrowsAsync<DomainException>(() =>
+                    recycle.PurgeAsync(_owner, material.NoteId, deletion.DeletedAt));
+                Assert.Equal(40901, error.ErrorCode);
+                Assert.False(await materials.IsPurgeStartedAsync(_owner, material.NoteId));
+            }
+        }
+        finally
+        {
+            _visionRelease.TrySetResult(true);
+            await running.WaitAsync(TimeSpan.FromSeconds(15));
+        }
+
+        // Inspect the durable checkpoint before a read or manual resume can reconcile it.
+        var settled = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        Assert.True(settled.StopRequested);
+        var vision = settled.Steps.Single(x => x.Key == "image-batch:0001").Current;
+        Assert.Equal("Succeeded", vision.Status);
+        Assert.Equal(task.Steps.Single(x => x.Key == "image-batch:0001").Attempts[0].RequestId,
+            vision.RequestId);
+        Assert.NotNull(vision.LogId);
+        var db = services.GetRequiredService<PimDbContext>();
+        var log = await db.AiRequestLogs.AsNoTracking().SingleAsync(row => row.Id == vision.LogId);
+        Assert.Equal("succeeded", log.Status);
+        Assert.Equal("VISION_EVIDENCE_1", log.ResponseText);
+        Assert.Equal(log.OutputHash, vision.ResultSha256);
+        Assert.Equal(1, settled.Coverage.CompletedPhotos);
+        Assert.Equal(1, settled.Coverage.CompletedInkPreviews);
+        Assert.Equal(1, settled.Coverage.CompletedVisionBatches);
+        Assert.False(settled.Coverage.Complete);
+        var receipt = await Data<NoteDerivedTaskReceiptDto>(
+            await _client.GetAsync($"{DerivedRoute}/{task.TaskId}/receipt"));
+        var batch = Assert.Single(receipt.Batches);
+        Assert.Equal("Consumed", batch.Status);
+        Assert.Equal(2, batch.ActualImages);
+        Assert.Equal(vision.LogId, batch.Binding?.AiCallLogId);
+        Assert.DoesNotContain(receipt.Issues, issue => issue.Code == "material_unavailable");
+        await AssertNoVersionsAsync(task);
+        if (!restoreWhileRunning)
+        {
+            Assert.Equal("Recycled", await materials.GetMcpNoteStatusAsync(_owner, material.NoteId));
+            await RunDerivedAsync(task.TaskId);
+            Assert.Equal(settled.Revision, (await GetDerivedAsync(task.TaskId)).Revision);
+            Assert.True((await recycle.RestoreAsync(_owner, material.NoteId, deletion.DeletedAt)).Changed);
+        }
+
+        await RunDerivedAsync(task.TaskId);
+        Assert.True((await GetDerivedAsync(task.TaskId)).StopRequested);
+        Assert.Equal((1, 0, 0), (_visionCalls, _recordCalls, _analysisCalls));
+        await derived.ResumeForOwnerAsync(_owner, task.TaskId, default);
+        await RunDerivedAsync(task.TaskId);
+        var completed = await GetDerivedAsync(task.TaskId);
+        Assert.Equal("Succeeded", completed.Phase);
+        Assert.True(completed.Coverage.Complete, TaskJson(completed));
+        Assert.Equal(vision.LogId, Assert.Single(completed.Steps.Single(x =>
+            x.Key == "image-batch:0001").Attempts).LogId);
+        Assert.Contains("VISION_EVIDENCE_1", _lastRecordPrompt, StringComparison.Ordinal);
+        Assert.Equal((1, 1, 1), (_visionCalls, _recordCalls, _analysisCalls));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PurgeWaitsForTheStoppedTaskLeaseAndLateWorkersCannotRecreateTheNote(
+        bool interruptedPurge)
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        await UploadAsync(material);
+        var task = await StartDerivedAsync(material);
+        using var scope = _factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var materials = services.GetRequiredService<NoteMaterialUploadStore>();
+        var store = services.GetRequiredService<NoteDerivedStore>();
+        var recycle = services.GetRequiredService<NativeNoteRecycleService>();
+        var deletion = await recycle.SoftDeleteAsync(_owner, material.NoteId);
+        var stopped = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        Assert.True(stopped.StopRequested);
+        Assert.All(stopped.Steps, step => Assert.Equal("Cancelled", step.Current.Status));
+
+        // No running model log can mask a missing lease check on an already stopped task.
+        using (var runner = store.TryRunLease(_owner, task.TaskId))
+        {
+            Assert.NotNull(runner);
+            var storeConflict = await Assert.ThrowsAsync<DomainException>(() =>
+                store.DeleteNoteAsync(_owner, material.NoteId));
+            Assert.Equal(40901, storeConflict.ErrorCode);
+            var blocked = await Assert.ThrowsAsync<DomainException>(() =>
+                recycle.PurgeAsync(_owner, material.NoteId, deletion.DeletedAt));
+            Assert.Equal(40901, blocked.ErrorCode);
+            Assert.False(await materials.IsPurgeStartedAsync(_owner, material.NoteId));
+            Assert.Equal(2, (await store.ListArtifactsAsync(_owner, material.NoteId, default)).Count);
+            Assert.Equal(material.NoteId,
+                (await materials.GetForReadOnlyAsync(_owner, material.VersionId)).Upload.NoteId);
+        }
+
+        var folder = Path.Combine(_root, "materials", "derived", _owner.ToString("D"));
+        var chain = Path.Combine(folder, "chains", $"{material.VersionId:D}.json");
+        Assert.True(File.Exists(chain));
+        if (interruptedPurge)
+        {
+            await materials.MarkPurgeStartedAsync(_owner, material.NoteId, deletion.DeletedAt);
+            var rejected = await Assert.ThrowsAsync<DomainException>(() => store.UpdateResultAsync(
+                _owner, task.TaskId, current => current.Steps[0].Current.ResultSha256 = "late", default));
+            Assert.Equal(40901, rejected.ErrorCode);
+            File.Delete(chain);
+            await RunDerivedAsync(task.TaskId);
+            Assert.False(File.Exists(chain));
+            Assert.Equal(stopped.Revision, (await store.ReadTaskAsync(_owner, task.TaskId, default)).Revision);
+        }
+
+        var purged = await recycle.PurgeAsync(_owner, material.NoteId, deletion.DeletedAt);
+        Assert.Equal(1, purged.DerivedTasks);
+        Assert.Equal(1, purged.MaterialVersions);
+        await RunDerivedAsync(task.TaskId);
+        await services.GetRequiredService<NoteDerivedJob>().ReconcileAsync(_owner, task.TaskId, default);
+        using var lateLease = store.TryRunLease(_owner, task.TaskId);
+        Assert.Null(lateLease);
+        var missingTask = await Assert.ThrowsAsync<DomainException>(() => store.UpdateResultAsync(
+            _owner, task.TaskId, current => current.Steps[0].Current.Status = "Succeeded", default));
+        Assert.Equal(40401, missingTask.ErrorCode);
+        Assert.Null(await store.TryReadInitialForVersionAsync(_owner, material.VersionId, default));
+        Assert.Empty(await store.ListTasksAsync(_owner, material.NoteId, default));
+        Assert.Empty(await store.ListArtifactsAsync(_owner, material.NoteId, default));
+        var missing = await Assert.ThrowsAsync<DomainException>(() =>
+            materials.GetForReadOnlyAsync(_owner, material.VersionId));
+        Assert.Equal(40401, missing.ErrorCode);
+        Assert.False(File.Exists(chain));
+        Assert.False(File.Exists(Path.Combine(folder, "tasks", $"{task.TaskId:D}.json.running")));
+        Assert.Equal((0, 0, 0), (_visionCalls, _recordCalls, _analysisCalls));
+    }
+
+    [Theory]
     [InlineData("failed")]
     [InlineData("incomplete")]
     public async Task TerminalOrUnknownRecordReceiptReplaysWithoutResendAndRetryAddsOnlyOneAttempt(
@@ -293,8 +461,12 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
         Assert.Equal(stableCalls, (_visionCalls, _recordCalls, _analysisCalls));
     }
 
-    [Fact]
-    public async Task GetRecoversUnknownRecordCheckpointFromRealReceiptWithoutResendOrDuplicateCandidate()
+    [Theory]
+    [InlineData("Unknown", false, false)]
+    [InlineData("Unknown", true, false)]
+    [InlineData("Running", true, true)]
+    public async Task GetRecoversLostRecordCheckpointFromRealReceiptWithoutResendOrDuplicateCandidate(
+        string checkpointStatus, bool recycleBeforeRead, bool receiptFirst)
     {
         var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
         await UploadAsync(material);
@@ -315,10 +487,19 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
             var damaged = await store.UpdateTaskAsync(_owner, task.TaskId, current =>
             {
                 var step = current.Steps.Single(x => x.Key == record.Key);
-                step.Current.Status = "Unknown";
+                step.Current.Status = checkpointStatus;
                 step.Current.LogId = null;
-                step.Current.ErrorCode = "checkpoint_unknown";
-                step.Current.ErrorMessage = "Synthetic lost checkpoint";
+                if (checkpointStatus == "Running")
+                {
+                    // A recycle between the real response and its first task-file write
+                    // leaves only the send claim and the provider's durable receipt.
+                    step.Current.ResultSha256 = null;
+                }
+                else
+                {
+                    step.Current.ErrorCode = "checkpoint_unknown";
+                    step.Current.ErrorMessage = "Synthetic lost checkpoint";
+                }
                 current.Steps.Single(x => x.Key == "analysis-synthesis").Current.Status = "Queued";
             }, default);
             damagedRevision = damaged.Revision;
@@ -327,11 +508,30 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
         var versionPath = Assert.Single(Directory.GetFiles(_root, versionId.ToString("D") + ".json",
             SearchOption.AllDirectories));
         File.Delete(versionPath);
+        if (recycleBeforeRead)
+        {
+            _ = await Data<NativeNoteDeletedItem>(await _client.DeleteAsync(
+                $"/api/v1/native-notes/{material.NoteId}"));
+            var stopped = await _factory.Services.GetRequiredService<NoteDerivedStore>()
+                .ReadTaskAsync(_owner, task.TaskId, default);
+            Assert.Equal(checkpointStatus, stopped.Steps.Single(x => x.Key == "record-synthesis").Current.Status);
+            damagedRevision = stopped.Revision;
+        }
         var calls = (_visionCalls, _recordCalls, _analysisCalls);
 
+        if (receiptFirst)
+        {
+            var receipt = await Data<NoteDerivedTaskReceiptDto>(
+                await _client.GetAsync($"{DerivedRoute}/{task.TaskId}/receipt"));
+            var record = receipt.Steps.Single(step => step.StepKey == "record-synthesis");
+            Assert.Equal("Consumed", record.Status);
+            Assert.True(record.Binding?.Verified);
+        }
         var recovered = await GetDerivedAsync(task.TaskId);
         Assert.Equal("Succeeded", recovered.Steps.Single(x => x.Key == "record-synthesis").Status);
-        Assert.Equal("Queued", recovered.Steps.Single(x => x.Key == "analysis-synthesis").Status);
+        Assert.Equal(recycleBeforeRead, recovered.StopRequested);
+        var analysisStatus = recycleBeforeRead ? "Cancelled" : "Queued";
+        Assert.Equal(analysisStatus, recovered.Steps.Single(x => x.Key == "analysis-synthesis").Status);
         Assert.NotEqual(damagedRevision, recovered.Revision);
         Assert.Equal(calls, (_visionCalls, _recordCalls, _analysisCalls));
 
@@ -345,7 +545,7 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
 
         var repeated = await GetDerivedAsync(task.TaskId);
         Assert.Equal(recovered.Revision, repeated.Revision);
-        Assert.Equal("Queued", repeated.Steps.Single(x => x.Key == "analysis-synthesis").Status);
+        Assert.Equal(analysisStatus, repeated.Steps.Single(x => x.Key == "analysis-synthesis").Status);
         Assert.Equal(calls, (_visionCalls, _recordCalls, _analysisCalls));
         using (var scope = _factory.Services.CreateScope())
         {
@@ -395,11 +595,12 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData("owner")]
-    [InlineData("source")]
-    [InlineData("request")]
-    [InlineData("target")]
-    public async Task MismatchedReceiptCannotRecoverUnknownCheckpoint(string defect)
+    [InlineData("owner", false)]
+    [InlineData("source", false)]
+    [InlineData("request", false)]
+    [InlineData("target", false)]
+    [InlineData("source", true)]
+    public async Task MismatchedReceiptCannotRecoverUnknownCheckpoint(string defect, bool recycle)
     {
         var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
         await UploadAsync(material);
@@ -441,11 +642,28 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
         }
         var calls = (_visionCalls, _recordCalls, _analysisCalls);
 
+        var deletion = recycle
+            ? await Data<NativeNoteDeletedItem>(await _client.DeleteAsync(
+                $"/api/v1/native-notes/{material.NoteId}"))
+            : null;
         var current = await GetDerivedAsync(task.TaskId);
         Assert.Equal("Unknown", current.Steps.Single(x => x.Key == "record-synthesis").Status);
         Assert.False(current.Coverage.Complete);
         var repeated = await GetDerivedAsync(task.TaskId);
         Assert.Equal(current.Revision, repeated.Revision);
+        if (deletion is not null)
+        {
+            using var scope = _factory.Services.CreateScope();
+            var services = scope.ServiceProvider;
+            await services.GetRequiredService<NativeNoteRecycleService>()
+                .RestoreAsync(_owner, material.NoteId, deletion.DeletedAt);
+            var error = await Assert.ThrowsAsync<DomainException>(() =>
+                services.GetRequiredService<NoteDerivedService>()
+                    .ResumeForOwnerAsync(_owner, task.TaskId, default));
+            Assert.Equal(40901, error.ErrorCode);
+            await RunDerivedAsync(task.TaskId);
+            Assert.True((await GetDerivedAsync(task.TaskId)).StopRequested);
+        }
         Assert.Equal(calls, (_visionCalls, _recordCalls, _analysisCalls));
     }
 

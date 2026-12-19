@@ -6,9 +6,11 @@ using Pim.Core.Notes;
 namespace Pim.Infrastructure.Notes;
 
 /// <summary>Task intents/checkpoints share the material store's persistent local-filesystem deployment boundary.</summary>
-public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options)
+public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options,
+    NoteMaterialUploadStore? materials = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    internal NoteMaterialUploadStore Materials { get; } = materials ?? new(options);
     // Test seam for the evidence/checkpoint failure window. Production leaves this null.
     internal Func<NoteAsrState, Exception?>? CheckpointWriteFailureForTests { get; set; }
     private string Root => Path.Combine(Path.GetFullPath(options.Value.StorageRoot), "asr-tasks");
@@ -29,6 +31,7 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         string? executionMode, int samplesPerCall, CancellationToken ct)
     {
         await using var lease = await LockAsync(owner, ct);
+        await using var lifecycle = await Materials.LockActiveNoteAsync(owner, version.Upload.NoteId, ct);
         var hash = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(request, Json));
         var path = FilePath(owner, request.TaskId);
         var initial = request.ParentTaskId is null;
@@ -212,7 +215,24 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         Action<NoteAsrState> update, CancellationToken ct)
     {
         var state = await ReadAsync(owner, id, ct);
+        await using var lifecycle = await Materials.LockActiveNoteAsync(owner, state.NoteId, ct);
         update(state);
+        return await SaveCheckpointLockedAsync(state, ct);
+    }
+
+    // Recycle itself must still be able to stop an existing task. Never accept a caller's
+    // snapshot here: the owner lock and a fresh read exclude a writer racing permanent purge.
+    internal async Task<NoteAsrState> StopLockedAsync(Guid owner, Guid id, CancellationToken ct)
+    {
+        var state = await ReadAsync(owner, id, ct);
+        if (state.StopRequested) return state;
+        state.StopRequested = true;
+        return await SaveCheckpointLockedAsync(state, ct);
+    }
+
+    // The caller holds the task lock and, for result writes, the note lifecycle lock.
+    internal async Task<NoteAsrState> SaveCheckpointLockedAsync(NoteAsrState state, CancellationToken ct)
+    {
         state.Revision = Guid.NewGuid(); state.UpdatedAt = DateTimeOffset.UtcNow;
         await SaveAsync(state, ct); return state;
     }
@@ -253,6 +273,65 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         (state.Steps.Any(x => x.Current.Status == "Running" ||
              !state.StopRequested && x.Current.Status == "Queued") ||
          AwaitingRoutedCommit(state));
+
+    internal async Task<IReadOnlyList<Guid>> ListForNoteAsync(Guid owner, Guid noteId,
+        CancellationToken ct)
+    {
+        if (noteId == Guid.Empty) throw new DomainException(40001, "笔记标识无效");
+        await using var ownerLease = await LockAsync(owner, ct);
+        if (!Directory.Exists(Folder(owner))) return [];
+
+        var result = new List<Guid>();
+        foreach (var path in Directory.EnumerateFiles(Folder(owner), "*.json"))
+        {
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "D", out var id)) continue;
+            var state = await ReadAsync(owner, id, ct);
+            if (state.NoteId == noteId) result.Add(id);
+        }
+
+        return result;
+    }
+
+    internal async Task<IReadOnlyList<Guid>> DeleteForNoteAsync(Guid owner, Guid noteId,
+        CancellationToken ct)
+    {
+        if (noteId == Guid.Empty) throw new DomainException(40001, "笔记标识无效");
+        await using var ownerLease = await LockAsync(owner, ct);
+        if (!Directory.Exists(Folder(owner))) return [];
+
+        var matching = new List<(Guid Id, string Path)>();
+        foreach (var path in Directory.EnumerateFiles(Folder(owner), "*.json"))
+        {
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "D", out var id)) continue;
+            var state = await ReadAsync(owner, id, ct);
+            if (state.NoteId == noteId) matching.Add((id, path));
+        }
+        var runLeases = new List<FileStream>();
+        try
+        {
+            foreach (var item in matching)
+            {
+                var lease = TryRunLease(owner, item.Id);
+                if (lease is null)
+                    throw new DomainException(40901, "笔记的转写任务正在执行，请等待任务结束或停止后重试永久删除");
+                runLeases.Add(lease);
+            }
+
+            foreach (var item in matching) File.Delete(item.Path);
+        }
+        finally
+        {
+            foreach (var lease in runLeases) await lease.DisposeAsync();
+        }
+
+        foreach (var item in matching)
+        {
+            var running = item.Path + ".running";
+            if (File.Exists(running)) File.Delete(running);
+        }
+
+        return matching.Select(item => item.Id).ToArray();
+    }
     internal static NoteAsrStep? RecoverableRoutedStep(NoteAsrState state) =>
         state.Route is not null &&
         NoteAsrRoute.IsCloud(state.Route) &&

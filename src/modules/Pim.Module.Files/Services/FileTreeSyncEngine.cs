@@ -1,9 +1,11 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Pim.Core.Exceptions;
+using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Module.Files.Entities;
 using Pim.Module.Files.Providers.Abstractions;
+using Pim.Module.Files.Providers.Local;
 
 namespace Pim.Module.Files.Services;
 
@@ -74,12 +76,7 @@ public sealed class FileTreeSyncEngine
             throw new DomainException(5323, $"该文件来源（{provider.Provider}）不受支持，请重新选择");
         }
 
-        if (provider.Status != "connected")
-        {
-            throw provider.Status == "expired"
-                ? new DomainException(5322, "网盘授权已失效，请到设置页重新连接该账号")
-                : new DomainException(5321, "文件来源尚未完成绑定");
-        }
+        EnsureConnected(provider);
 
         if (!_gate.TryEnter(providerId))
         {
@@ -96,6 +93,16 @@ public sealed class FileTreeSyncEngine
         }
     }
 
+    private static void EnsureConnected(FileProviderEntity provider)
+    {
+        if (provider.Status != "connected")
+        {
+            throw provider.Status == "expired"
+                ? new DomainException(5322, "网盘授权已失效，请到设置页重新连接该账号")
+                : new DomainException(5321, "文件来源尚未完成绑定");
+        }
+    }
+
     private async Task<FileSyncResult> SyncCoreAsync(FileProviderEntity provider, CancellationToken ct)
     {
         var now = _clock.GetUtcNow();
@@ -107,6 +114,67 @@ public sealed class FileTreeSyncEngine
         provider.LastError = null;
         await _db.SaveChangesAsync(ct);
 
+        var local = provider.Provider == LocalFileProvider.Key;
+        try
+        {
+            if (!local)
+                return await SyncPagesAsync(provider, session, source, now, ct);
+
+            // The local session reads one full catalog page under files.lock. Take the same
+            // advisory lock as recycle/restore and purge first, through the stale-row sweep
+            // and commit. Each database retry needs a fresh provider, page and path caches.
+            return await AdvisoryLock.RunAsync(_db, FileRecycleLock.KeyFor(provider.UserId, provider.Id), async () =>
+            {
+                var current = await ReadLocalProviderAsync()
+                    ?? throw new DomainException(5320, "文件来源绑定不存在");
+                EnsureConnected(current);
+                return await SyncPagesAsync(current, session, source, _clock.GetUtcNow(), ct);
+            }, ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            // provider 已被断开删除：原异常已无意义，向上报明确的领域错误
+            if (local) _db.ChangeTracker.Clear();
+            throw new DomainException(5320, "文件来源绑定不存在");
+        }
+        catch (Exception exception)
+        {
+            try
+            {
+                if (local)
+                {
+                    // The transaction has rolled back. Never flush pending index changes
+                    // from the failed attempt while reporting the error outside the lock.
+                    _db.ChangeTracker.Clear();
+                    var current = await ReadLocalProviderAsync();
+                    if (current is null) throw;
+                    provider = current;
+                }
+                provider.SyncStatus = "error";
+                provider.LastError = exception.Message;
+                provider.UpdatedAt = _clock.GetUtcNow();
+                await _db.SaveChangesAsync(ct);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                // 写回失败同样源于绑定已删除
+            }
+
+            throw;
+        }
+
+        Task<FileProviderEntity?> ReadLocalProviderAsync() => _db.Set<FileProviderEntity>()
+            .SingleOrDefaultAsync(row => row.Id == provider.Id && row.UserId == provider.UserId
+                && row.Provider == LocalFileProvider.Key, ct);
+    }
+
+    private async Task<FileSyncResult> SyncPagesAsync(
+        FileProviderEntity provider,
+        IFileProviderSession session,
+        IIncrementalChangeSource source,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
         var cursor = string.IsNullOrEmpty(provider.DeltaLink) ? null : provider.DeltaLink;
         // 起点没有游标就是一次全量：包括首扫，也包括**重绑后清空游标**的情况。
         // 只在「游标失效异常」时才置 fullRecrawl 会漏掉后者，导致授权离线期间远端已删的文件
@@ -124,190 +192,165 @@ public sealed class FileTreeSyncEngine
         long itemsDeleted = 0;
         string? finalCursor = null;
         var itemsDeferred = 0;
-        var deferredChanges = new List<FileChange>();
         var throttleRetries = 0;
         string? droppedMessage = null;
         var parentPathCache = new Dictionary<string, string>(StringComparer.Ordinal);
 
-        try
+        while (pagesProcessed < MaxPages)
         {
-            while (pagesProcessed < MaxPages)
+            FileChangePage page;
+            try
             {
-                FileChangePage page;
-                try
+                page = await source.GetChangesPageAsync(cursor, ct);
+                throttleRetries = 0;
+            }
+            catch (ProviderCursorExpiredException)
+            {
+                // 游标失效：从头全量重扫，重扫结束后按 LastSeenAt 清理缺失项。
+                // 护栏：本来就在全量重扫（或首次就是 null 游标）还失效，说明远端行为异常，
+                // 直接失败而不是无限循环。
+                if (fullRecrawl || cursor is null)
                 {
-                    page = await source.GetChangesPageAsync(cursor, ct);
-                    throttleRetries = 0;
-                }
-                catch (ProviderCursorExpiredException)
-                {
-                    // 游标失效：从头全量重扫，重扫结束后按 LastSeenAt 清理缺失项。
-                    // 护栏：本来就在全量重扫（或首次就是 null 游标）还失效，说明远端行为异常，
-                    // 直接失败而不是无限循环。
-                    if (fullRecrawl || cursor is null)
-                    {
-                        throw;
-                    }
-
-                    cursor = null;
-                    fullRecrawl = true;
-                    provider.DeltaResetAt = now;
-                    continue;
-                }
-                catch (ProviderUnauthorizedException) when (authRefreshes < MaxAuthRefreshes)
-                {
-                    // 首次全量可能爬取超过 token 有效期：失效缓存并重新刷新后重试当前页
-                    authRefreshes++;
-                    _tokens.InvalidateCached(provider.Id);
-                    await _tokens.GetAccessTokenAsync(provider.Id, ct);
-                    continue;
-                }
-                catch (ProviderTransientException exception)
-                {
-                    throttleRetries++;
-                    if (throttleRetries >= ThrottleRetryBudget)
-                    {
-                        throw;
-                    }
-
-                    var delaySeconds = Math.Max(1, exception.RetryAfterSeconds ?? throttleRetries);
-                    await Task.Delay(TimeSpan.FromSeconds(delaySeconds), ct);
-                    continue; // 同一游标重试
+                    throw;
                 }
 
-                pagesProcessed++;
-                var applied = await ApplyPageAsync(
-                    provider, session, parentPathCache, page.Changes, appliedPathsThisRun, now, ct);
-                foreach (var change in page.Changes)
+                cursor = null;
+                fullRecrawl = true;
+                provider.DeltaResetAt = now;
+                continue;
+            }
+            catch (ProviderUnauthorizedException) when (authRefreshes < MaxAuthRefreshes)
+            {
+                // 首次全量可能爬取超过 token 有效期：失效缓存并重新刷新后重试当前页
+                authRefreshes++;
+                _tokens.InvalidateCached(provider.Id);
+                await _tokens.GetAccessTokenAsync(provider.Id, ct);
+                continue;
+            }
+            catch (ProviderTransientException exception)
+            {
+                throttleRetries++;
+                if (throttleRetries >= ThrottleRetryBudget)
                 {
-                    lastEventById[change.ExternalId] = change;
-                    if (change.IsRemoved)
-                    {
-                        // 后到的删除取消先前对同一 id 的延迟 upsert
-                        deferredById.Remove(change.ExternalId);
-                    }
+                    throw;
                 }
 
-                foreach (var change in applied.Deferred)
-                {
-                    deferredById[change.ExternalId] = change;
-                }
-                itemsDeleted += applied.Deleted;
-                itemsApplied += applied.Applied;
-
-                provider.SyncedItemCount = itemsApplied;
-                provider.UpdatedAt = now;
-                await _db.SaveChangesAsync(ct);
-
-                if (page.HasMore)
-                {
-                    cursor = page.NextCursor;
-                    if (cursor is null)
-                    {
-                        break;
-                    }
-
-                    continue;
-                }
-
-                finalCursor = page.NextCursor;
-                break;
+                var delaySeconds = Math.Max(1, exception.RetryAfterSeconds ?? throttleRetries);
+                await Task.Delay(TimeSpan.FromSeconds(delaySeconds), ct);
+                continue; // 同一游标重试
             }
 
-            // 全部页面落库后再补解析一轮：此时本地索引已含整棵树，
-            // 「父在后面的页里」这种情况才解得开。
-            // 补解析用的是「按 id 去重后的**最后事件**」，而不是当初被延迟的那一条：
-            // 同一 id 可能在后面某一页带着新名字/新父目录再次出现（甚至已成功应用），
-            // 拿旧事件去补解析会把已经落好的新状态覆盖回旧状态（复审 Important）。
-            // 用最后事件即使重复应用也是幂等的（同样的值写同样的结果）。
-            var drainInput = deferredById.Keys
-                .Select(id => lastEventById.TryGetValue(id, out var last) ? last : null)
-                .Where(change => change is not null && !change.IsRemoved)
-                .Select(change => change!)
-                .ToList();
-            var drained = await DrainDeferredAsync(
-                provider, session, parentPathCache, appliedPathsThisRun, drainInput, now, ct);
-            itemsApplied += drained.Applied;
-            itemsDeleted += drained.Deleted;
-            itemsDeferred = drained.Deferred.Count;
-
-            if (itemsDeferred > 0)
+            pagesProcessed++;
+            var applied = await ApplyPageAsync(
+                provider, session, parentPathCache, page.Changes, appliedPathsThisRun, now, ct);
+            foreach (var change in page.Changes)
             {
-                provider.DeferredBlockCount++;
-                if (provider.DeferredBlockCount <= MaxDeferredBlockedSyncs)
+                lastEventById[change.ExternalId] = change;
+                if (change.IsRemoved)
                 {
-                    // 还有条目没落地：**不能推进游标**，否则这些变化再也不会被投递（永久漏项）。
-                    // 保留旧游标，下一轮从原处重放；同时不做缺失项清理 —— 这些条目对应的既有行
-                    // 本轮没有更新 LastSeenAt，清理会把它们误删（复审 Important）。
-                    provider.SyncStatus = "error";
-                    provider.LastError =
-                        $"有 {itemsDeferred} 项因父目录尚未索引而未落地（第 {provider.DeferredBlockCount} 次），将在下次同步重试";
-                    provider.LastSyncAt = now;
-                    provider.SyncedItemCount = itemsApplied;
-                    provider.UpdatedAt = now;
-                    await _db.SaveChangesAsync(ct);
-                    _logger?.LogWarning(
-                        "Files sync for provider {ProviderId} kept its cursor because {Deferred} item(s) could not be resolved (attempt {Attempt})",
-                        provider.Id, itemsDeferred, provider.DeferredBlockCount);
-                    return new FileSyncResult(pagesProcessed, (int)itemsApplied, (int)itemsDeleted, fullRecrawl, itemsDeferred);
-                }
-
-                // 连续多轮都解析不出来（例如父目录在别人盘里、本就不可见）：
-                // 明确放弃并**正常推进**，否则这个条目会把同步永久钉死在这里。
-                // 放弃不是静默的：计数进日志，原因写进 LastError 供同步状态接口展示。
-                _logger?.LogWarning(
-                    "Files sync for provider {ProviderId} gave up on {Deferred} item(s) after {Attempt} blocked attempts",
-                    provider.Id, itemsDeferred, provider.DeferredBlockCount);
-                droppedMessage = $"有 {itemsDeferred} 项因父目录不可见已跳过（连续 {provider.DeferredBlockCount} 次无法定位）";
-            }
-
-            provider.DeferredBlockCount = 0;
-
-            if (fullRecrawl)
-            {
-                itemsDeleted += await SoftDeleteStaleAsync(provider.Id, now, ct);
-                if (finalCursor is null)
-                {
-                    // 旧游标已被证明失效：重扫未走到新游标时不能保留，否则下轮从头再扫
-                    provider.DeltaLink = null;
+                    // 后到的删除取消先前对同一 id 的延迟 upsert
+                    deferredById.Remove(change.ExternalId);
                 }
             }
 
-            provider.DeltaLink = finalCursor ?? provider.DeltaLink;
-            provider.LastSyncAt = now;
+            foreach (var change in applied.Deferred)
+            {
+                deferredById[change.ExternalId] = change;
+            }
+            itemsDeleted += applied.Deleted;
+            itemsApplied += applied.Applied;
+
             provider.SyncedItemCount = itemsApplied;
-            provider.SyncStatus = "idle";
-            // 放弃过条目时保留原因，让同步状态接口能如实显示，而不是静默吞掉
-            provider.LastError = droppedMessage;
             provider.UpdatedAt = now;
             await _db.SaveChangesAsync(ct);
 
-            _logger?.LogInformation(
-                "Files sync done for provider {ProviderId} ({ProviderKey}): pages={Pages} applied={Applied} deleted={Deleted} deferred={Deferred} fullRecrawl={FullRecrawl}",
-                provider.Id, provider.Provider, pagesProcessed, itemsApplied, itemsDeleted, itemsDeferred, fullRecrawl);
-            return new FileSyncResult(pagesProcessed, (int)itemsApplied, (int)itemsDeleted, fullRecrawl, itemsDeferred);
-        }
-        catch (DbUpdateConcurrencyException)
-        {
-            // provider 已被断开删除：原异常已无意义，向上报明确的领域错误
-            throw new DomainException(5320, "文件来源绑定不存在");
-        }
-        catch (Exception exception)
-        {
-            try
+            if (page.HasMore)
             {
-                provider.SyncStatus = "error";
-                provider.LastError = exception.Message;
-                provider.UpdatedAt = _clock.GetUtcNow();
-                await _db.SaveChangesAsync(ct);
-            }
-            catch (DbUpdateConcurrencyException)
-            {
-                // 写回失败同样源于绑定已删除
+                cursor = page.NextCursor;
+                if (cursor is null)
+                {
+                    break;
+                }
+
+                continue;
             }
 
-            throw;
+            finalCursor = page.NextCursor;
+            break;
         }
+
+        // 全部页面落库后再补解析一轮：此时本地索引已含整棵树，
+        // 「父在后面的页里」这种情况才解得开。
+        // 补解析用的是「按 id 去重后的**最后事件**」，而不是当初被延迟的那一条：
+        // 同一 id 可能在后面某一页带着新名字/新父目录再次出现（甚至已成功应用），
+        // 拿旧事件去补解析会把已经落好的新状态覆盖回旧状态（复审 Important）。
+        // 用最后事件即使重复应用也是幂等的（同样的值写同样的结果）。
+        var drainInput = deferredById.Keys
+            .Select(id => lastEventById.TryGetValue(id, out var last) ? last : null)
+            .Where(change => change is not null && !change.IsRemoved)
+            .Select(change => change!)
+            .ToList();
+        var drained = await DrainDeferredAsync(
+            provider, session, parentPathCache, appliedPathsThisRun, drainInput, now, ct);
+        itemsApplied += drained.Applied;
+        itemsDeleted += drained.Deleted;
+        itemsDeferred = drained.Deferred.Count;
+
+        if (itemsDeferred > 0)
+        {
+            provider.DeferredBlockCount++;
+            if (provider.DeferredBlockCount <= MaxDeferredBlockedSyncs)
+            {
+                // 还有条目没落地：**不能推进游标**，否则这些变化再也不会被投递（永久漏项）。
+                // 保留旧游标，下一轮从原处重放；同时不做缺失项清理 —— 这些条目对应的既有行
+                // 本轮没有更新 LastSeenAt，清理会把它们误删（复审 Important）。
+                provider.SyncStatus = "error";
+                provider.LastError =
+                    $"有 {itemsDeferred} 项因父目录尚未索引而未落地（第 {provider.DeferredBlockCount} 次），将在下次同步重试";
+                provider.LastSyncAt = now;
+                provider.SyncedItemCount = itemsApplied;
+                provider.UpdatedAt = now;
+                await _db.SaveChangesAsync(ct);
+                _logger?.LogWarning(
+                    "Files sync for provider {ProviderId} kept its cursor because {Deferred} item(s) could not be resolved (attempt {Attempt})",
+                    provider.Id, itemsDeferred, provider.DeferredBlockCount);
+                return new FileSyncResult(pagesProcessed, (int)itemsApplied, (int)itemsDeleted, fullRecrawl, itemsDeferred);
+            }
+
+            // 连续多轮都解析不出来（例如父目录在别人盘里、本就不可见）：
+            // 明确放弃并**正常推进**，否则这个条目会把同步永久钉死在这里。
+            // 放弃不是静默的：计数进日志，原因写进 LastError 供同步状态接口展示。
+            _logger?.LogWarning(
+                "Files sync for provider {ProviderId} gave up on {Deferred} item(s) after {Attempt} blocked attempts",
+                provider.Id, itemsDeferred, provider.DeferredBlockCount);
+            droppedMessage = $"有 {itemsDeferred} 项因父目录不可见已跳过（连续 {provider.DeferredBlockCount} 次无法定位）";
+        }
+
+        provider.DeferredBlockCount = 0;
+
+        if (fullRecrawl)
+        {
+            itemsDeleted += await SoftDeleteStaleAsync(provider.Id, now, ct);
+            if (finalCursor is null)
+            {
+                // 旧游标已被证明失效：重扫未走到新游标时不能保留，否则下轮从头再扫
+                provider.DeltaLink = null;
+            }
+        }
+
+        provider.DeltaLink = finalCursor ?? provider.DeltaLink;
+        provider.LastSyncAt = now;
+        provider.SyncedItemCount = itemsApplied;
+        provider.SyncStatus = "idle";
+        // 放弃过条目时保留原因，让同步状态接口能如实显示，而不是静默吞掉
+        provider.LastError = droppedMessage;
+        provider.UpdatedAt = now;
+        await _db.SaveChangesAsync(ct);
+
+        _logger?.LogInformation(
+            "Files sync done for provider {ProviderId} ({ProviderKey}): pages={Pages} applied={Applied} deleted={Deleted} deferred={Deferred} fullRecrawl={FullRecrawl}",
+            provider.Id, provider.Provider, pagesProcessed, itemsApplied, itemsDeleted, itemsDeferred, fullRecrawl);
+        return new FileSyncResult(pagesProcessed, (int)itemsApplied, (int)itemsDeleted, fullRecrawl, itemsDeferred);
     }
 
     private sealed record ApplyOutcome(long Applied, long Deleted, List<FileChange> Deferred);

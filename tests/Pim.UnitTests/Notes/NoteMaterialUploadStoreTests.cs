@@ -1026,9 +1026,182 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         await store.CompleteAsync(_user, saved.Request.VersionId);
         var pending = Fixture.Create(); await store.BeginAsync(_user, pending.Request); await UploadPart(store, pending, 0, 0);
         time.Now = time.Now.AddHours(_options.UploadExpiryHours + 1);
+        await Error(40401, () => store.SoftDeleteAsync(_user, pending.Request.NoteId));
         await Error(40401, () => store.GetAsync(_user, pending.Request.VersionId));
         Assert.True((await store.GetAsync(_user, saved.Request.VersionId)).Upload.IsCurrent);
         Assert.False(Directory.Exists(Path.Combine(_root, _user.ToString("D"), pending.Request.VersionId.ToString("D"))));
+    }
+
+    [Fact]
+    public async Task ResultWritesAreAllowedDuringRecycleAndFencedAcrossPurgeAndRestart()
+    {
+        var fixture = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+        var noteId = fixture.Request.NoteId;
+        var deleted = await store.SoftDeleteAsync(_user, noteId);
+        await using (await store.LockResultWriteAsync(_user, noteId, default)) { }
+        await Error(40901, () => store.EnsureNoteActiveAsync(_user, noteId));
+
+        await store.MarkPurgeStartedAsync(_user, noteId, deleted.DeletedAt);
+        await Error(40901, () => Store().LockResultWriteAsync(_user, noteId, default));
+        await store.PurgeDeletedAsync(_user, noteId, deleted.DeletedAt);
+        Assert.True(await store.CompletePurgeAsync(_user, noteId, deleted.DeletedAt));
+        var reopened = Store();
+        await Error(40901, () => reopened.LockResultWriteAsync(_user, noteId, default));
+        await Error(40901, () => reopened.EnsureNoteActiveAsync(_user, noteId));
+        await Error(40901, () => reopened.BeginAsync(_user, fixture.Request));
+        await Error(40401, () => reopened.GetCurrentAsync(_user, noteId));
+        Assert.Empty((await reopened.ListMcpNotesAsync(_user, "All", 0, 50)).Items);
+        await using var otherOwner = await reopened.LockActiveNoteAsync(Guid.NewGuid(), noteId, default);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RecyclePausesExpirationOfPartiallyUploadedAudioUntilManualResume(
+        bool viaMcp, bool hasPublishedHead)
+    {
+        var time = new MutableTime();
+        var store = Store(time);
+        var first = Fixture.Create(audioSamples: 16_000 * 40);
+        var noteId = first.Request.NoteId;
+        Guid? head = null;
+        if (hasPublishedHead)
+        {
+            await store.BeginAsync(_user, first.Request);
+            await UploadAll(store, first);
+            head = (await store.CompleteAsync(_user, first.Request.VersionId)).CurrentVersionId;
+            Assert.Equal(first.Request.VersionId, head);
+        }
+        var pending = hasPublishedHead ? CloneFixture(first) : first;
+        var initial = await store.BeginAsync(_user, pending.Request);
+        await UploadPart(store, pending, 5, 0);
+        time.Now = time.Now.AddHours(1);
+        var pause = TimeSpan.FromHours(_options.UploadExpiryHours + 24);
+        if (viaMcp)
+            await store.RecycleAsync(_user, noteId, null);
+        else
+            await store.SoftDeleteAsync(_user, noteId);
+
+        time.Now += pause;
+        var reopened = Store(time);
+        var item = Assert.Single((await reopened.ListMcpNotesAsync(_user, "Recycled", 0, 50)).Items);
+        var deleted = Assert.Single(await reopened.ListDeletedAsync(_user));
+        Assert.Equal(head, item.CurrentVersionId);
+        Assert.Equal(head ?? pending.Request.VersionId, deleted.CurrentVersionId);
+        Assert.Equal("研究方法", deleted.Title);
+        Assert.Equal(deleted.Title, item.Title);
+        Assert.Equal(deleted.DeletedAt, item.RecycledAt);
+        var readOnly = await reopened.GetForReadOnlyAsync(_user, pending.Request.VersionId);
+        Assert.Equal("Uploading", readOnly.Upload.Phase);
+        Assert.False(readOnly.Upload.IsCurrent);
+        Assert.Equal(new[] { 0 }, readOnly.Upload.Files[5].UploadedParts);
+        await Error(40901, () => UploadPart(reopened, pending, 5, 1));
+        if (viaMcp)
+            await reopened.RestoreAsync(_user, noteId, item.Revision);
+        else
+            Assert.True(await reopened.RestoreSoftDeletedAsync(_user, noteId, item.RecycledAt));
+
+        var resumed = await Store(time).BeginAsync(_user, pending.Request);
+        Assert.Equal(initial.ExpiresAt + pause, resumed.ExpiresAt);
+        Assert.Equal(head, resumed.CurrentVersionId);
+        Assert.Equal("Uploading", resumed.Phase);
+        Assert.Equal(new[] { 0 }, resumed.Files[5].UploadedParts);
+        foreach (var file in resumed.Files)
+        {
+            foreach (var part in Enumerable.Range(0, file.PartCount).Except(file.UploadedParts))
+                await UploadPart(reopened, pending, file.Index, part);
+        }
+        var completed = await reopened.CompleteAsync(_user, pending.Request.VersionId);
+        Assert.True(completed.IsCurrent);
+        using var audio = new MemoryStream();
+        await reopened.ReadFileAsync(_user, pending.Request.VersionId, 5, audio);
+        Assert.Equal(pending.Content[5], audio.ToArray());
+        Assert.Equal(first.Request.InputJson,
+            (await reopened.GetAsync(_user, first.Request.VersionId)).InputJson);
+    }
+
+    [Fact]
+    public async Task FirstUploadRejectsStaleRecycleAndRestoreAndFencesPurgeAcrossRestart()
+    {
+        var time = new MutableTime();
+        var store = Store(time);
+        var fixture = Fixture.Create();
+        var noteId = fixture.Request.NoteId;
+        var versionId = fixture.Request.VersionId;
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadPart(store, fixture, 0, 0);
+        var parts = Path.Combine(_root, "binary", _user.ToString("D"), "note-parts", versionId.ToString("D"));
+        Assert.True(Directory.Exists(parts));
+        var other = Guid.NewGuid();
+        await Error(40401, () => store.SoftDeleteAsync(other, noteId));
+        await store.BeginAsync(other, fixture.Request);
+        var original = await store.GetMcpSnapshotAsync(_user, noteId, 1);
+        var first = await store.SoftDeleteAsync(_user, noteId, original.Revision, default);
+        Assert.Equal(first, await store.SoftDeleteAsync(_user, noteId));
+        var recycled = await store.GetMcpSnapshotAsync(_user, noteId, 1);
+        Assert.Null(recycled.CurrentVersionId);
+        Assert.True(await store.RestoreSoftDeletedAsync(_user, noteId, first.DeletedAt, recycled.Revision, default));
+        await Error(40401, () => store.GetCurrentAsync(_user, noteId));
+        await Error(40901, () => store.SoftDeleteAsync(_user, noteId, original.Revision, default));
+
+        // The older MCP path stored just the lifecycle state. A purge must be able to
+        // recover a marker for that generation, even when no version was published.
+        var active = await store.GetMcpSnapshotAsync(_user, noteId, 1);
+        var second = await store.RecycleAsync(_user, noteId, active.Revision);
+        var deleted = Assert.Single(await Store(time).ListDeletedAsync(_user));
+        Assert.True(deleted.DeletedAt > first.DeletedAt);
+        Assert.Equal(versionId, deleted.CurrentVersionId);
+        await Error(40901, () => store.RestoreSoftDeletedAsync(_user, noteId, first.DeletedAt));
+        await Error(40901, () => store.RestoreSoftDeletedAsync(
+            _user, noteId, deleted.DeletedAt, recycled.Revision, default));
+        await Error(40901, () => store.MarkPurgeStartedAsync(_user, noteId, first.DeletedAt));
+        await store.MarkPurgeStartedAsync(_user, noteId, deleted.DeletedAt);
+        var reopened = Store(time);
+        await Error(40901, () => reopened.RestoreSoftDeletedAsync(_user, noteId, deleted.DeletedAt));
+        await Error(40901, () => reopened.RestoreAsync(_user, noteId, second.Revision));
+        var purged = await reopened.PurgeDeletedAsync(_user, noteId, deleted.DeletedAt);
+        Assert.Equal(1, purged.MaterialVersions);
+        Assert.False(Directory.Exists(parts));
+        Assert.Equal(deleted, await Store(time).GetDeletedAsync(_user, noteId));
+        Assert.Equal(purged, await Store(time).PurgeDeletedAsync(_user, noteId, deleted.DeletedAt));
+        Assert.True(await reopened.CompletePurgeAsync(_user, noteId, deleted.DeletedAt));
+        Assert.Empty(await reopened.ListDeletedAsync(_user));
+        await Error(40401, () => reopened.GetForReadOnlyAsync(_user, versionId));
+        await Error(40901, () => reopened.BeginAsync(_user, fixture.Request));
+        Assert.Equal("Uploading", (await reopened.GetAsync(other, versionId)).Upload.Phase);
+    }
+
+    [Fact]
+    public async Task FirstUploadRejectsADeletionMarkerPointingToAnotherNote()
+    {
+        var store = Store();
+        var first = Fixture.Create();
+        var other = Fixture.Create();
+        await store.BeginAsync(_user, first.Request);
+        await store.BeginAsync(_user, other.Request);
+        var noteId = first.Request.NoteId;
+        var deleted = await store.SoftDeleteAsync(_user, noteId);
+        Assert.Equal(first.Request.VersionId, deleted.CurrentVersionId);
+        var recycled = await store.GetMcpSnapshotAsync(_user, noteId, 1);
+
+        var path = Path.Combine(_root, _user.ToString("D"), "ledger.json");
+        var ledger = JsonNode.Parse(await File.ReadAllTextAsync(path))!.AsObject();
+        ledger["deletedNotes"]![noteId.ToString("D")]!["currentVersionId"] = other.Request.VersionId.ToString("D");
+        await File.WriteAllTextAsync(path, ledger.ToJsonString(Json));
+
+        var reopened = Store();
+        await Error(40901, () => reopened.GetDeletedAsync(_user, noteId));
+        await Error(40901, () => reopened.RestoreSoftDeletedAsync(_user, noteId, deleted.DeletedAt));
+        await Error(40901, () => reopened.RestoreAsync(_user, noteId, recycled.Revision));
+        await Error(40901, () => reopened.MarkPurgeStartedAsync(_user, noteId, deleted.DeletedAt));
+        Assert.Equal("Recycled", await reopened.GetMcpNoteStatusAsync(_user, noteId));
+        Assert.Equal("Uploading", (await reopened.GetAsync(_user, other.Request.VersionId)).Upload.Phase);
     }
 
     [Fact]
@@ -1198,6 +1371,39 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             fixture.Request.VersionId, 5, 0, 160, CancellationToken.None);
 
         Assert.Equal(fixture.Content[5], slice);
+    }
+
+    [Fact]
+    public async Task PermanentPurge_RemovesOnlyThisNotesAudioCacheAndKeepsInterruptedCleanupVisible()
+    {
+        var fixture = OpusFixture();
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+        var noteId = fixture.Request.NoteId;
+        var cacheRoot = Directory.CreateDirectory(Path.Combine(_root, "audio-cache")).FullName;
+        var pcm = Path.Combine(cacheRoot, Hash(fixture.Content[5]) + "-1600.pcm");
+        var otherPcm = Path.Combine(cacheRoot, Hash("other audio"u8.ToArray()) + "-1600.pcm");
+        await File.WriteAllBytesAsync(pcm, new byte[3200]);
+        await File.WriteAllBytesAsync(otherPcm, new byte[3200]);
+
+        var deleted = await store.SoftDeleteAsync(_user, noteId);
+        Assert.True(File.Exists(pcm));
+        await Error(40901, () => store.CompletePurgeAsync(_user, noteId, deleted.DeletedAt));
+        await store.PurgeDeletedAsync(_user, noteId, deleted.DeletedAt);
+        Assert.False(File.Exists(pcm));
+        Assert.True(File.Exists(otherPcm));
+
+        var reopened = Store();
+        var pending = Assert.Single((await reopened.ListMcpNotesAsync(_user, "Recycled", 0, 50)).Items);
+        Assert.Equal(noteId, pending.NoteId);
+        Assert.Equal(deleted.DeletedAt, pending.RecycledAt);
+        Assert.Null(pending.CurrentVersionId);
+        await Error(40901, () => reopened.RestoreAsync(_user, noteId, pending.Revision));
+        Assert.True(await reopened.CompletePurgeAsync(_user, noteId, deleted.DeletedAt));
+        Assert.Empty((await reopened.ListMcpNotesAsync(_user, "All", 0, 50)).Items);
+        await Error(40401, () => reopened.GetCurrentAsync(_user, noteId));
     }
 
     [Fact]

@@ -117,7 +117,8 @@ public sealed class MimoMultimodalPreset(Func<HttpMessageHandler?, HttpClient> i
             var raw = await ReadBoundedAsync(response, timeout.Token);
             return MimoMultimodalResponseParser.Parse(raw, audio, connection.Model);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException error) when (error is not AiProviderSendRejectedException &&
+            !ct.IsCancellationRequested)
         {
             throw new DomainException(50401, "MiMo多模态请求超时，结果未确认，本次未自动重试");
         }

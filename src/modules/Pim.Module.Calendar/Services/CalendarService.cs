@@ -357,7 +357,7 @@ public class CalendarService
                 request = request with { Description = null, DescriptionFormat = null };
         }
 
-        await ValidatePimFileReferencesAsync(request.AttachmentReferences, ct);
+        ValidateNativeAttachmentKinds(request.AttachmentReferences);
 
         var entity = new EventEntity
         {
@@ -408,9 +408,7 @@ public class CalendarService
         }
 
         _db.Set<EventEntity>().Add(entity);
-        await _db.SaveChangesAsync(ct);
-
-        return EventResponseMapper.Map(entity);
+        return await SaveEventAsync(entity, ct);
     }
 
     public async Task<ImportReport> ImportOutlookIcsAsync(
@@ -718,7 +716,7 @@ public class CalendarService
                 request = request with { Description = null, DescriptionFormat = null };
         }
 
-        await ValidatePimFileReferencesAsync(request.AttachmentReferences, ct);
+        ValidateNativeAttachmentKinds(request.AttachmentReferences);
 
         var isScopeThis = string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase);
 
@@ -749,8 +747,7 @@ public class CalendarService
                 // Preserve CANCELLED status — do not auto-revert to CONFIRMED
                 if (string.Equals(prevStatus, "CANCELLED", StringComparison.OrdinalIgnoreCase))
                     entity.Status = prevStatus;
-                await _db.SaveChangesAsync(ct);
-                return EventResponseMapper.Map(entity);
+                return await SaveEventAsync(entity, ct);
             }
 
             // Target is master (or regular) -> create or update exception for given RecurrenceId
@@ -768,7 +765,8 @@ public class CalendarService
                     throw new DomainException(02009, "例外与系列主事件不匹配");
 
                 var existingException = await _db.Set<EventEntity>()
-                    .FirstOrDefaultAsync(e => e.SeriesMasterId == entity.Id && e.RecurrenceId == request.RecurrenceId && e.IsException && e.DeletedAt == null, ct);
+                    .FirstOrDefaultAsync(e => e.SeriesMasterId == entity.Id && e.RecurrenceId == request.RecurrenceId
+                        && e.IsException && e.DeletedAt == null && e.Calendar.UserId == UserId, ct);
 
                 if (existingException != null)
                 {
@@ -787,8 +785,7 @@ public class CalendarService
                     // Preserve CANCELLED — do not auto-revert
                     if (string.Equals(prevStatus, "CANCELLED", StringComparison.OrdinalIgnoreCase))
                         existingException.Status = prevStatus;
-                    await _db.SaveChangesAsync(ct);
-                    return EventResponseMapper.Map(existingException);
+                    return await SaveEventAsync(existingException, ct);
                 }
 
                 var exceptionEntity = new EventEntity
@@ -821,8 +818,7 @@ public class CalendarService
                 exceptionEntity.RecurrenceId = request.RecurrenceId;
                 exceptionEntity.RRule = null;
                 _db.Set<EventEntity>().Add(exceptionEntity);
-                await _db.SaveChangesAsync(ct);
-                return EventResponseMapper.Map(exceptionEntity);
+                return await SaveEventAsync(exceptionEntity, ct);
             }
         }
 
@@ -961,11 +957,19 @@ public class CalendarService
                 masterEntity.SeriesMasterId = null;
             }
 
-            await _db.SaveChangesAsync(ct);
-            return EventResponseMapper.Map(masterEntity);
+            return await SaveEventAsync(masterEntity, ct);
         }
 
         // Default: series/master update path
+        if (request.IsException == true)
+        {
+            if (!request.SeriesMasterId.HasValue || string.IsNullOrEmpty(request.RecurrenceId))
+                throw new DomainException(02009, "例外必须指定系列主事件和原始发生时间");
+            if (!await _db.Set<EventEntity>().AnyAsync(m => m.Id == request.SeriesMasterId.Value
+                    && m.Calendar.UserId == UserId, ct))
+                throw new DomainException(02001, "系列主事件不存在");
+        }
+
         entity.Title = request.Title;
         entity.Description = request.Description;
         entity.Location = request.Location;
@@ -982,11 +986,6 @@ public class CalendarService
         // PR3: Series / exception handling for updates (bool? handling)
         if (request.IsException == true)
         {
-            if (!request.SeriesMasterId.HasValue || string.IsNullOrEmpty(request.RecurrenceId))
-                throw new DomainException(02009, "例外必须指定系列主事件和原始发生时间");
-            var master = await _db.Set<EventEntity>()
-                .FirstOrDefaultAsync(m => m.Id == request.SeriesMasterId.Value && m.Calendar.UserId == UserId, ct)
-                ?? throw new DomainException(02001, "系列主事件不存在");
             entity.IsException = true;
             entity.SeriesMasterId = request.SeriesMasterId;
             entity.RecurrenceId = request.RecurrenceId;
@@ -1013,8 +1012,7 @@ public class CalendarService
         if (request.IsException == true && !string.IsNullOrEmpty(request.RecurrenceId))
             entity.RecurrenceId = request.RecurrenceId;
 
-        await _db.SaveChangesAsync(ct);
-        return EventResponseMapper.Map(entity);
+        return await SaveEventAsync(entity, ct);
     }
 
     public async Task<List<EventEntity>> GetEventEntitiesAsync(
@@ -1129,7 +1127,8 @@ public class CalendarService
                 if (string.IsNullOrEmpty(recId))
                     throw new DomainException(02009, "删除单次需指定 RecurrenceId");
                 var existing = await _db.Set<EventEntity>()
-                    .FirstOrDefaultAsync(e => e.SeriesMasterId == entity.Id && e.RecurrenceId == recId && e.IsException && e.DeletedAt == null, ct);
+                    .FirstOrDefaultAsync(e => e.SeriesMasterId == entity.Id && e.RecurrenceId == recId
+                        && e.IsException && e.DeletedAt == null && e.Calendar.UserId == UserId, ct);
                 if (existing != null)
                 {
                     existing.Status = "CANCELLED";
@@ -1211,7 +1210,8 @@ public class CalendarService
                 {
                     MarkDeleted(master);
                     var exceptions = await _db.Set<EventEntity>()
-                        .Where(e => e.SeriesMasterId == master.Id && e.IsException && e.DeletedAt == null)
+                        .Where(e => e.SeriesMasterId == master.Id && e.IsException && e.DeletedAt == null
+                            && e.Calendar.UserId == UserId)
                         .ToListAsync(ct);
                     foreach (var ex in exceptions) MarkDeleted(ex);
                     if (entity.DeletedAt == null) MarkDeleted(entity);
@@ -1234,7 +1234,8 @@ public class CalendarService
         if (entity.IsSeriesMaster)
         {
             var exceptions = await _db.Set<EventEntity>()
-                .Where(e => e.SeriesMasterId == entity.Id && e.IsException && e.DeletedAt == null)
+                .Where(e => e.SeriesMasterId == entity.Id && e.IsException && e.DeletedAt == null
+                    && e.Calendar.UserId == UserId)
                 .ToListAsync(ct);
             foreach (var ex in exceptions) MarkDeleted(ex);
             await _db.SaveChangesAsync(ct);
@@ -1954,23 +1955,25 @@ public class CalendarService
         entity.SourceTimeZoneId = sourceTimeZoneId;
     }
 
-    private async Task ValidatePimFileReferencesAsync(
-        IReadOnlyList<EventAttachmentReferenceDto>? references,
-        CancellationToken ct)
+    private static void ValidateNativeAttachmentKinds(IReadOnlyList<EventAttachmentReferenceDto>? references)
     {
-        if (references is null)
-            return;
+        if (references?.Any(reference => !string.Equals(reference.Kind, "pimFile", StringComparison.OrdinalIgnoreCase)) == true)
+            throw new DomainException(02009, "Outlook 附件引用只能由服务器同步写入。");
+    }
 
-        foreach (var reference in references)
+    private async Task<EventResponse> SaveEventAsync(EventEntity target, CancellationToken ct)
+    {
+        try
         {
-            // Native calendar CRUD is the only writer of pimFile references.
-            // Outlook references are server-authoritative (sync hydration) and
-            // must never be accepted from client requests through this path.
-            if (!string.Equals(reference.Kind, "pimFile", StringComparison.OrdinalIgnoreCase))
-                throw new DomainException(02009, "Outlook 附件引用只能由服务器同步写入。");
-
-            await _attachments.ValidatePimFileReferenceAsync(UserId, reference, ct);
+            await _attachments.SaveEventChangesAsync(UserId, ct);
         }
+        catch
+        {
+            // 校验针对实际落库的主项或例外。失败的草稿不能随同一上下文的下一次保存写入。
+            _db.Entry(target).State = EntityState.Detached;
+            throw;
+        }
+        return EventResponseMapper.Map(target);
     }
 
     private static void ApplyUnifiedFields(EventEntity entity, CreateEventRequest request)

@@ -28,8 +28,8 @@ internal sealed class NoteTaskSuggestionService(
     CalendarService calendar,
     TimeProvider timeProvider,
     ILogger<NoteTaskSuggestionService> logger,
-    IBackgroundJobClient? jobs = null,
-    NoteMaterialUploadStore? materials = null)
+    NoteMaterialUploadStore materials,
+    IBackgroundJobClient? jobs = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private Guid Owner => currentUser.UserId ?? throw new DomainException(40101, "请先登录");
@@ -41,9 +41,9 @@ internal sealed class NoteTaskSuggestionService(
         ValidateStartRequest(request, owner);
         var fingerprint = Fingerprint(request);
         var existing = await FindExtractionByRequestAsync(owner, request.RequestId, ct);
+        await materials.EnsureNoteActiveAsync(owner, request.NoteId, ct);
         if (existing is not null)
             return ReplayExtraction(existing, fingerprint);
-        await RequireActiveNoteAsync(owner, request.NoteId, "提取任务建议", ct);
         if (jobs is null)
             throw new DomainException(50301,
                 "任务建议后台处理未配置；本次未创建提取记录，请稍后重试");
@@ -65,8 +65,11 @@ internal sealed class NoteTaskSuggestionService(
         NoteTaskSuggestionExtractionEntity extraction;
         try
         {
-            var outcome = await AdvisoryLock.RunAsync(db, Key(request.RequestId), async () =>
+            // All suggestion writers take the note lock before the material ledger. Recycle
+            // joins this same lock before stopping the queue, including an uncommitted insert.
+            var outcome = await AdvisoryLock.RunAsync(db, NoteKey(source.NoteId), async () =>
             {
+                await using var lifecycle = await materials.LockActiveNoteAsync(owner, source.NoteId, ct);
                 var before = await FindExtractionByRequestAsync(owner, request.RequestId, ct);
                 if (before is not null) return (ReplayEntity(before, fingerprint), false);
 
@@ -100,8 +103,10 @@ internal sealed class NoteTaskSuggestionService(
         }
         catch (DbUpdateException)
         {
+            db.ChangeTracker.Clear();
             existing = await FindExtractionByRequestAsync(owner, request.RequestId, ct);
             if (existing is null) throw;
+            await materials.EnsureNoteActiveAsync(owner, request.NoteId, ct);
             extraction = ReplayEntity(existing, fingerprint);
             created = false;
         }
@@ -131,6 +136,8 @@ internal sealed class NoteTaskSuggestionService(
         var entity = await db.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking()
             .SingleOrDefaultAsync(x => x.Id == id && x.UserId == owner, ct)
             ?? throw new DomainException(40401, "任务建议提取记录不存在");
+        if (!await IsVisibleAsync(owner, entity.NoteId, ct))
+            throw new DomainException(40401, "任务建议提取记录不存在");
         return Map(entity);
     }
 
@@ -141,7 +148,17 @@ internal sealed class NoteTaskSuggestionService(
         var query = db.Set<NoteTaskSuggestionEntity>().AsNoTracking()
             .Where(x => x.UserId == owner);
         if (noteId is { } note)
+        {
+            if (!await IsVisibleAsync(owner, note, ct))
+                return new(0, []);
             query = query.Where(x => x.NoteId == note);
+        }
+        else
+        {
+            var deleted = (await materials.ListDeletedAsync(owner, ct)).Select(x => x.NoteId).ToArray();
+            if (deleted.Length != 0)
+                query = query.Where(x => !deleted.Contains(x.NoteId));
+        }
         if (status is { } wanted)
             query = query.Where(x => x.Status == wanted.ToString());
 
@@ -159,6 +176,8 @@ internal sealed class NoteTaskSuggestionService(
         var entity = await db.Set<NoteTaskSuggestionEntity>().AsNoTracking()
             .SingleOrDefaultAsync(x => x.Id == id && x.UserId == owner, ct)
             ?? throw new DomainException(40401, "任务建议不存在");
+        if (!await IsVisibleAsync(owner, entity.NoteId, ct))
+            throw new DomainException(40401, "任务建议不存在");
         return Map(entity);
     }
 
@@ -167,9 +186,9 @@ internal sealed class NoteTaskSuggestionService(
     {
         var owner = Owner;
         var noteId = await RequireNoteIdAsync(owner, id, ct);
-        await RequireActiveNoteAsync(owner, noteId, "修改任务建议", ct);
         return await AdvisoryLock.RunAsync(db, NoteKey(noteId), async () =>
         {
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, noteId, ct);
             var entity = await RequireSuggestionAsync(owner, id, ct);
             RequireDraft(entity);
             var eventTimes = ValidateEditableFields(request, entity.Kind);
@@ -209,9 +228,9 @@ internal sealed class NoteTaskSuggestionService(
     {
         var owner = Owner;
         var noteId = await RequireNoteIdAsync(owner, id, ct);
-        await RequireActiveNoteAsync(owner, noteId, "忽略任务建议", ct);
         return await AdvisoryLock.RunAsync(db, NoteKey(noteId), async () =>
         {
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, noteId, ct);
             var entity = await RequireSuggestionAsync(owner, id, ct);
             if (entity.Status == NoteTaskSuggestionStatuses.Dismissed)
                 return Map(entity);
@@ -237,7 +256,6 @@ internal sealed class NoteTaskSuggestionService(
 
         var owner = Owner;
         var noteId = await RequireNoteIdAsync(owner, id, ct);
-        await RequireActiveNoteAsync(owner, noteId, "采用任务建议", ct);
         return await ConfirmCoreAsync(owner, noteId, id, request, ct);
     }
 
@@ -248,6 +266,7 @@ internal sealed class NoteTaskSuggestionService(
         {
             return await AdvisoryLock.RunAsync(db, NoteKey(noteId), async () =>
             {
+                await using var lifecycle = await materials.LockActiveNoteAsync(owner, noteId, ct);
                 var entity = await RequireSuggestionAsync(owner, id, ct);
 
                 if (entity.Status == NoteTaskSuggestionStatuses.Confirmed)
@@ -335,6 +354,7 @@ internal sealed class NoteTaskSuggestionService(
         catch (DbUpdateException)
         {
             db.ChangeTracker.Clear();
+            await materials.EnsureNoteActiveAsync(owner, noteId, ct);
             if (await db.Set<NoteTaskSuggestionEntity>().AsNoTracking().AnyAsync(x =>
                     x.UserId == owner && x.ConfirmRequestId == request.RequestId && x.Id != id, ct))
                 throw new DomainException(40901, "确认请求标识已绑定另一条任务建议，原结果保留");
@@ -429,27 +449,17 @@ internal sealed class NoteTaskSuggestionService(
             .SingleOrDefaultAsync(ct)
         ?? throw new DomainException(40401, "任务建议不存在");
 
-    /// <summary>
-    /// Suggestion mutations are native-note writes. A recycled note stays readable through the
-    /// MCP read tools, but every REST mutation must stop until the note is restored. A missing
-    /// material-ledger entry predates this module's lifecycle integration and is not treated as
-    /// recycled.
-    /// </summary>
-    private async Task RequireActiveNoteAsync(Guid owner, Guid noteId, string action,
-        CancellationToken ct)
+    private async Task<bool> IsVisibleAsync(Guid owner, Guid noteId, CancellationToken ct)
     {
-        if (materials is null) return;
-        string status;
         try
         {
-            status = await materials.GetMcpNoteStatusAsync(owner, noteId, ct);
+            await materials.EnsureNoteActiveAsync(owner, noteId, ct);
+            return true;
         }
-        catch (DomainException error) when (error.ErrorCode == 40401)
+        catch (DomainException error) when (error.ErrorCode is 40401 or 40901)
         {
-            return;
+            return false;
         }
-        if (!string.Equals(status, "Active", StringComparison.Ordinal))
-            throw new DomainException(40901, $"笔记在回收站，请先恢复后再{action}");
     }
 
     private async Task<NoteTaskSuggestionExtractionEntity?> FindExtractionByRequestAsync(
@@ -857,8 +867,6 @@ internal sealed class NoteTaskSuggestionService(
         return true;
     }
 
-    internal static long NoteKey(Guid noteId) => Key(noteId);
-
-    internal static long Key(Guid id) =>
-        BitConverter.ToInt64(id.ToByteArray(), 0) ^ 0x4E4F544553554747L;
+    internal static long NoteKey(Guid noteId) =>
+        BitConverter.ToInt64(noteId.ToByteArray(), 0) ^ 0x4E4F544553554747L;
 }
