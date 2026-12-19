@@ -1208,9 +1208,10 @@ function LoadedEditor({
       const reveal = () => {
         frame = null
         if (!target.isConnected) return
-        const viewportHeight = window.visualViewport?.height ?? window.innerHeight
+        const viewport = window.visualViewport
+        const viewportHeight = viewport?.height ?? window.innerHeight
         const dockHeight = mobileActionDockRef.current?.getBoundingClientRect().height ?? 0
-        const visibleBottom = viewportHeight - dockHeight - 8
+        const visibleBottom = viewportHeight + (viewport?.offsetTop ?? 0) - dockHeight - 8
         if (target.getBoundingClientRect().bottom > visibleBottom) {
           target.scrollIntoView({ block: 'center', behavior: 'auto' })
         }
