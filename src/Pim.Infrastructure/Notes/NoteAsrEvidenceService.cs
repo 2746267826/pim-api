@@ -103,6 +103,7 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
         NoteAsrEvidenceWriteResult written;
         if (ownsTransaction)
         {
+            await using var lifecycle = await tasks.Materials.LockActiveNoteAsync(owner, state.NoteId, ct);
             // Production uses EnableRetryOnFailure(3). Only the DB-only evidence unit may be
             // replayed; task-store writes happen after commit and are never part of this retry.
             written = await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
@@ -139,6 +140,9 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
         }
         else if (relational)
         {
+            // Local acknowledgements hold the ledger until their enclosing transaction commits.
+            await using var lifecycle = receiptKind == "local" ? null :
+                await tasks.Materials.LockActiveNoteAsync(owner, state.NoteId, ct);
             // Routing already owns a retrying execution strategy/transaction. Never open a nested
             // retry unit here; a savepoint keeps a unique-race recoverable inside that transaction.
             const string savepoint = "note_asr_evidence_write";
@@ -164,6 +168,8 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
         }
         else
         {
+            await using var lifecycle = receiptKind == "local" && !updateAttemptCounters ? null :
+                await tasks.Materials.LockActiveNoteAsync(owner, state.NoteId, ct);
             // InMemory and other nonrelational test providers do not support SQL savepoints or
             // ExecuteUpdate. Preserve the original single-context semantics without transaction APIs.
             var evidence = NewEvidence();

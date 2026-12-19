@@ -55,6 +55,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     private bool _failFirstAudioBatchOnce;
     private bool _incompleteFirstAudioBatchOnce;
     private Func<int, Task>? _audioBatchHook;
+    private Func<Task>? _visionHook;
     private bool _failFirstRecordOnce;
     private Func<Task>? _recordHook;
     private readonly Dictionary<int, int> _audioBatchAttempts = [];
@@ -78,6 +79,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 content.EnumerateArray().Any(part => part.TryGetProperty("image_url", out _)))
             {
                 lock (_visionBodies) _visionBodies.Add(root.GetRawText());
+                if (_visionHook is { } visionHook) await visionHook();
                 return Completion(call, "视觉证据：照片与手写预览均已逐图读取。");
             }
 
@@ -175,6 +177,49 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         _consent = new(_generationModel.Id, _generationModel.Revision, _generationModel.BaseUrl, true);
         _asrConsent = new(_asrModel.Id, _asrModel.Revision,
             _asrModel.BaseUrl + "chat/completions", "mimo-asr", "1", true);
+    }
+
+    [Fact]
+    public async Task RecycledNoteResultsRemainReadableOnlyUntilPermanentCleanupStarts()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var asr = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(AsrRoute,
+            new StartNoteAsrRequest(Guid.NewGuid(), _owner, material.VersionId, _asrConsent, "zh")));
+        using (var scope = _factory.Services.CreateScope())
+            await scope.ServiceProvider.GetRequiredService<NoteAsrJob>().RunAsync(_owner, asr.TaskId, default);
+        var task = await Data<NoteDerivedTaskDto>(await _client.PostAsJsonAsync(DerivedRoute,
+            new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId, asr.TaskId, _consent)));
+        await Run(task.TaskId);
+        var deleted = await Data<NativeNoteDeletedItem>(await _client.DeleteAsync(
+            $"/api/v1/native-notes/{material.NoteId}"));
+
+        const string artifacts = "/api/v1/native-notes/derived-artifacts";
+        var list = await Data<NoteDerivedArtifactDto[]>(await _client.GetAsync($"{artifacts}?noteId={material.NoteId}"));
+        var artifact = list.Single(item => item.Kind == NoteDerivedArtifactKind.CompleteRecord);
+        var versionId = Assert.Single(artifact.Versions).VersionId;
+        var recordUrl = $"{artifacts}/{artifact.ArtifactId}/versions/{versionId}";
+        var segmentsUrl = $"{AsrRoute}/{asr.TaskId}/segments";
+        var record = await Data<NoteDerivedVersionDto>(await _client.GetAsync(recordUrl));
+        Assert.Equal(RecordCompletion(), record.ContentMarkdown);
+        var segments = await Data<NoteAsrSegmentsDto>(await _client.GetAsync(segmentsUrl));
+        Assert.Equal("Successful ASR transcript for derived fixture", Assert.Single(segments.Items).Transcript);
+
+        // Simulate interruption after the durable marker but before the task files are removed.
+        await materials.MarkPurgeStartedAsync(_owner, material.NoteId, deleted.DeletedAt);
+        foreach (var url in new[]
+                 {
+                     $"{AsrRoute}/{asr.TaskId}", segmentsUrl, $"{DerivedRoute}/{task.TaskId}",
+                     $"{DerivedRoute}/{task.TaskId}/steps", $"{DerivedRoute}/{task.TaskId}/receipt",
+                     $"{artifacts}?noteId={material.NoteId}", $"{artifacts}/{artifact.ArtifactId}", recordUrl
+                 })
+        {
+            using var response = await _client.GetAsync(url);
+            Assert.True(response.StatusCode == HttpStatusCode.Conflict, $"{url}: {response.StatusCode}");
+        }
+        Assert.Empty(await Data<NoteAsrTaskDto[]>(await _client.GetAsync(AsrRoute)));
+        Assert.Empty(await Data<NoteDerivedTaskDto[]>(await _client.GetAsync(DerivedRoute)));
     }
 
     [Fact]
@@ -659,6 +704,110 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         Assert.Empty(_analysisBodies);
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
         Assert.False(await db.AiRequestLogs.AsNoTracking().AnyAsync(x => x.UserId == _owner));
+    }
+
+    [Fact]
+    public async Task RecycleAfterClaimCancelsTheUnsentStepWithoutCreatingAReceipt()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var task = await StartWithAudioContextAsync(material, new());
+
+        using var scope = _factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var job = CreateJob(services, afterSendClaimProbe: (_, ct) =>
+            materials.SoftDeleteAsync(_owner, material.NoteId, ct));
+        await job.RunAsync(_owner, task.TaskId, default);
+
+        var store = services.GetRequiredService<NoteDerivedStore>();
+        var stopped = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        Assert.True(stopped.StopRequested);
+        Assert.All(stopped.Steps, step =>
+        {
+            Assert.Equal("Cancelled", step.Current.Status);
+            Assert.Equal("stopped_by_user", step.Current.ErrorCode);
+            Assert.Null(step.Current.LogId);
+        });
+        Assert.False(await services.GetRequiredService<PimDbContext>().AiRequestLogs
+            .AnyAsync(log => log.SourceObjectId == task.TaskId.ToString("D")));
+        Assert.Equal(0, _calls);
+    }
+
+    [Fact]
+    public async Task RecycleAtFinalDispatchPreservesTheInFlightBatchAndResumesOnlyTheRejectedBatch()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false, photoCount: 4);
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var task = await StartWithAudioContextAsync(material, new());
+        using var scope = _factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var firstReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _visionHook = () =>
+        {
+            firstReceived.TrySetResult(true);
+            return releaseFirst.Task;
+        };
+        const string secondKey = "image-batch:0002";
+        var job = CreateJob(services,
+            preProviderSendProbe: (key, ct) => key == secondKey
+                ? firstReceived.Task.WaitAsync(ct) : Task.CompletedTask,
+            beforeProviderDispatchProbe: (key, ct) => key == secondKey
+                ? materials.SoftDeleteAsync(_owner, material.NoteId, ct) : Task.CompletedTask);
+        var running = job.RunAsync(_owner, task.TaskId, default);
+        try
+        {
+            var stopping = await WaitForTaskStepStatusAsync(task.TaskId, secondKey, "Cancelled");
+            Assert.Equal("Running", stopping.Steps.Single(x => x.Key == "image-batch:0001").Current.Status);
+        }
+        finally
+        {
+            releaseFirst.TrySetResult(true);
+            await running.WaitAsync(TimeSpan.FromSeconds(15));
+        }
+
+        var store = services.GetRequiredService<NoteDerivedStore>();
+        var stopped = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        Assert.True(stopped.StopRequested);
+        var first = stopped.Steps.Single(step => step.Key == "image-batch:0001").Current;
+        Assert.Equal("Succeeded", first.Status);
+        Assert.NotNull(first.LogId);
+        Assert.Equal(4, stopped.Coverage.CompletedPhotos);
+        Assert.Equal(0, stopped.Coverage.CompletedInkPreviews);
+        Assert.Equal(1, stopped.Coverage.CompletedVisionBatches);
+        Assert.All(stopped.Steps.Where(step => step.Key != "image-batch:0001"),
+            step => Assert.Equal("Cancelled", step.Current.Status));
+        var rejected = stopped.Steps.Single(step => step.Key == secondKey).Current;
+        Assert.Equal("stopped_by_user", rejected.ErrorCode);
+        var log = await services.GetRequiredService<PimDbContext>().AiRequestLogs.AsNoTracking()
+            .SingleAsync(row => row.UserId == _owner && row.ClientRequestId == rejected.RequestId);
+        Assert.Equal(log.Id, rejected.LogId);
+        Assert.Equal("cancelled", log.Status);
+        using var metadata = JsonDocument.Parse(log.MetadataJson);
+        Assert.False(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
+        Assert.False(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());
+        Assert.True(await materials.RestoreSoftDeletedAsync(_owner, material.NoteId));
+        await Run(task.TaskId);
+        Assert.Equal(1, _calls);
+
+        await services.GetRequiredService<NoteDerivedService>()
+            .ResumeForOwnerAsync(_owner, task.TaskId, default);
+        await Run(task.TaskId);
+        var completed = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        Assert.Equal("Succeeded", NoteDerivedStore.DescribePhase(completed));
+        Assert.Equal(first.LogId, Assert.Single(completed.Steps.Single(step =>
+            step.Key == "image-batch:0001").Attempts).LogId);
+        var vision = completed.Steps.Single(step => step.Key == secondKey);
+        Assert.Equal(2, vision.Attempts.Count);
+        Assert.Equal(rejected.RequestId, vision.Attempts[0].RequestId);
+        Assert.NotEqual(rejected.RequestId, vision.Current.RequestId);
+        Assert.Equal(2, completed.Coverage.CompletedVisionBatches);
+        Assert.Equal(1, completed.Coverage.CompletedInkPreviews);
+        Assert.Equal(2, _visionBodies.Count);
+        Assert.Single(_recordBodies);
+        Assert.Single(_analysisBodies);
     }
 
     [Fact]
@@ -1267,6 +1416,85 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         await AssertNoDerivedVersionsAsync(task.TaskId);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecycleDuringSynthesisKeepsTheVerifiedCandidateAndCancelsAnalysis(
+        bool recycleAtPublication)
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: !recycleAtPublication);
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var allowlist = new NoteDerivedAudioContextOptions { ModelNames = ["derived-model"] };
+        var task = await StartWithAudioContextAsync(material, allowlist);
+
+        if (recycleAtPublication)
+        {
+            // The owner lease is held here. Move only the ledger before the final append.
+            await Run(task.TaskId, allowlist, publishProbe: ct =>
+                materials.SoftDeleteAsync(_owner, material.NoteId, ct));
+        }
+        else
+        {
+            // The real recycle endpoint also checkpoints StopRequested before the reply.
+            _recordHook = async () =>
+            {
+                var deleted = await Data<NativeNoteDeletedItem>(await _client.DeleteAsync(
+                    $"/api/v1/native-notes/{material.NoteId}"));
+                Assert.Equal(material.NoteId, deleted.NoteId);
+            };
+            await Run(task.TaskId, allowlist);
+        }
+
+        var deletion = await materials.GetDeletedAsync(_owner, material.NoteId);
+        Assert.NotNull(deletion);
+        var store = _factory.Services.GetRequiredService<NoteDerivedStore>();
+        var state = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        Assert.True(state.StopRequested);
+        var record = state.Steps.Single(x => x.Key == "record-synthesis").Current;
+        Assert.Equal("Succeeded", record.Status);
+        Assert.NotNull(record.LogId);
+        Assert.Equal("Cancelled", state.Steps.Single(x => x.Key == "analysis-synthesis").Current.Status);
+        var artifact = await store.DescribeArtifactAsync(_owner, state.CompleteRecordArtifactId, default);
+        Assert.Null(artifact.HeadVersionId);
+        var candidate = Assert.Single(artifact.Versions);
+        var version = await store.GetVersionAsync(_owner, artifact.ArtifactId, candidate.VersionId, default);
+        Assert.Equal(task.TaskId, version.GenerationTaskId);
+        Assert.Equal(record.LogId, version.AiCallLogId);
+        Assert.Equal(record.ResultSha256, version.ContentSha256);
+        Assert.Equal(RecordCompletion(), version.ContentMarkdown);
+        Assert.Empty((await store.DescribeArtifactAsync(_owner,
+            state.IndependentAnalysisArtifactId, default)).Versions);
+
+        await Run(task.TaskId, allowlist);
+        Assert.Equal(state.Revision, (await store.ReadTaskAsync(_owner, task.TaskId, default)).Revision);
+        Assert.Single((await store.DescribeArtifactAsync(_owner, artifact.ArtifactId, default)).Versions);
+        Assert.Single(_visionBodies);
+        var requestBody = Assert.Single(_recordBodies);
+        if (!recycleAtPublication) Assert.Single(AudioPayloads(requestBody));
+        Assert.Empty(_analysisBodies);
+        Assert.Equal(2, _calls);
+
+        using var scope = _factory.Services.CreateScope();
+        var recycle = scope.ServiceProvider.GetRequiredService<NativeNoteRecycleService>();
+        Assert.True((await recycle.RestoreAsync(_owner, material.NoteId, deletion.DeletedAt)).Changed);
+        var restored = await Data<NoteDerivedVersionDto>(await _client.GetAsync(
+            $"/api/v1/native-notes/derived-artifacts/{artifact.ArtifactId}/versions/{version.VersionId}"));
+        Assert.Equal(RecordCompletion(), restored.ContentMarkdown);
+        await Run(task.TaskId, allowlist);
+        Assert.Equal(2, _calls);
+
+        await scope.ServiceProvider.GetRequiredService<NoteDerivedService>()
+            .ResumeForOwnerAsync(_owner, task.TaskId, default);
+        await Run(task.TaskId, allowlist);
+        var analysis = await store.DescribeArtifactAsync(_owner, state.IndependentAnalysisArtifactId, default);
+        Assert.Equal(version.VersionId, Assert.Single(analysis.Versions).SourceCompleteRecordVersionId);
+        Assert.Single((await store.DescribeArtifactAsync(_owner, artifact.ArtifactId, default)).Versions);
+        Assert.Single(_recordBodies);
+        Assert.Single(_analysisBodies);
+        Assert.Equal(3, _calls);
+    }
+
     [Fact]
     public async Task RecordPublicationHoldsOwnerLeaseUntilCandidateAppend()
     {
@@ -1281,14 +1509,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         await Run(task.TaskId, allowlist, publishProbe: async ct =>
         {
             if (Interlocked.Increment(ref probes) != 1) return;
-            // StopAsync persists StopRequested through UpdateTaskAsync, which takes the same
-            // owner lease as publication. It must block until the candidate append commits.
+            // StopTaskAsync must wait for the same owner lease as the candidate append.
             concurrentStop = Task.Run(async () =>
             {
                 using var scope = _factory.Services.CreateScope();
                 return await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
-                    .UpdateTaskAsync(_owner, task.TaskId,
-                        current => current.StopRequested = true, CancellationToken.None);
+                    .StopTaskAsync(_owner, task.TaskId, CancellationToken.None);
             });
             await Task.WhenAny(concurrentStop, Task.Delay(300, ct));
             Assert.False(concurrentStop.IsCompleted,

@@ -423,13 +423,12 @@ internal static class NoteDerivedReceipts
     }
 
     /// <summary>
-    /// Validates a supposedly successful vision receipt immediately before publication. The
-    /// publish gate re-reads the receipt after the provider call, so a row rewritten in the
-    /// send/apply window must fail here instead of feeding the synthesis candidate.
+    /// Check the incoming result against the receipt and any existing checkpoint. Publication
+    /// repeats the verification using the durable checkpoint alone.
     /// </summary>
     internal static IReadOnlyList<NoteDerivedIssueDto> ValidateImageReceipt(
         NoteDerivedTaskState state, NoteDerivedStepState step, AiRequestLogEntity log,
-        Guid? pendingLogId = null)
+        Guid? pendingLogId = null, string? pendingResultSha256 = null)
     {
         var issues = new List<NoteDerivedIssueDto>();
         var expectedPrompt = NoteDerivedPrompts.ImageEvidence(step.Key, step.Images);
@@ -454,7 +453,8 @@ internal static class NoteDerivedReceipts
             if (log.OutputHash != responseHash)
                 AddIssue(issues, "vision_output_mismatch",
                     "视觉回执的输出摘要与保存正文不一致", stepKey: step.Key);
-            if (step.Current.ResultSha256 != responseHash)
+            if ((pendingResultSha256 ?? step.Current.ResultSha256) != responseHash ||
+                step.Current.ResultSha256 is { } checkpoint && checkpoint != responseHash)
                 AddIssue(issues, "vision_result_mismatch",
                     "视觉步骤保存的结果摘要与实际回执正文不一致", stepKey: step.Key);
         }

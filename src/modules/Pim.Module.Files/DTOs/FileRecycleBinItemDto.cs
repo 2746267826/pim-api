@@ -13,7 +13,9 @@ public sealed record FileRecycleBinItemDto(
     string Provider,
     string? AccountName,
     int AffectedCount,
-    string RestoreScope);
+    string RestoreScope,
+    Guid ProviderId,
+    DateTimeOffset ExpectedDeletedAt);
 
 public sealed record FileRecycleBinRestoreStateDto(
     string Provider,

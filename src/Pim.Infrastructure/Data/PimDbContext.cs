@@ -91,6 +91,9 @@ public class PimDbContext : DbContext
     public DbSet<NoteMcpOperationEntity> NoteMcpOperations => Set<NoteMcpOperationEntity>();
     public DbSet<NoteMcpUsagePublishPendingEntity> NoteMcpUsagePublishPending =>
         Set<NoteMcpUsagePublishPendingEntity>();
+    public DbSet<RecycleBinOperationEntity> RecycleBinOperations => Set<RecycleBinOperationEntity>();
+    public DbSet<RecycleBinPurgeIntentEntity> RecycleBinPurgeIntents =>
+        Set<RecycleBinPurgeIntentEntity>();
 
     public override int SaveChanges()
     {
@@ -396,6 +399,22 @@ public class PimDbContext : DbContext
             e.HasIndex(x => new { x.OwnerId, x.TaskId }).IsUnique();
             e.HasIndex(x => new { x.OwnerId, x.Status, x.UpdatedAt });
             e.HasIndex(x => x.BatchId).IsUnique().HasFilter("\"batch_id\" IS NOT NULL");
+        });
+        modelBuilder.Entity<RecycleBinOperationEntity>(e =>
+        {
+            e.HasIndex(x => new { x.UserId, x.OperationId }).IsUnique();
+            e.HasIndex(x => new { x.UserId, x.Status, x.LeaseExpiresAt });
+            e.Property(x => x.ProcessingToken).IsConcurrencyToken();
+            e.Property(x => x.CreatedAt).HasDefaultValueSql("now()");
+            e.Property(x => x.UpdatedAt).HasDefaultValueSql("now()");
+        });
+        modelBuilder.Entity<RecycleBinPurgeIntentEntity>(e =>
+        {
+            e.HasIndex(x => new { x.UserId, x.Domain, x.ItemId, x.Generation }).IsUnique();
+            e.HasIndex(x => new { x.UserId, x.Phase, x.LeaseExpiresAt });
+            e.Property(x => x.LeaseToken).IsConcurrencyToken();
+            e.Property(x => x.CreatedAt).HasDefaultValueSql("now()");
+            e.Property(x => x.UpdatedAt).HasDefaultValueSql("now()");
         });
 
         Assembly[] moduleAssemblies;
