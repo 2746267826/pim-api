@@ -134,6 +134,7 @@ internal sealed class FakeOneDriveGraphClient : IOneDriveGraphClient
 
     public List<(string AccessToken, string ItemId, string? NewName, string? NewParentId)> PatchCalls { get; } = [];
     public List<(string AccessToken, string ItemId)> DeleteCalls { get; } = [];
+    public Func<CancellationToken, Task>? OnDeleteAsync { get; set; }
     public string? WebUrl { get; set; } = "https://onedrive.live.com/redir?resid=x";
     public string NewItemId { get; set; } = "new-item-id";
     public Exception? DownloadUrlException { get; set; }
@@ -145,10 +146,13 @@ internal sealed class FakeOneDriveGraphClient : IOneDriveGraphClient
         return Task.FromResult(itemId);
     }
 
-    public Task DeleteItemAsync(string accessToken, string itemId, CancellationToken ct = default)
+    public async Task DeleteItemAsync(string accessToken, string itemId, CancellationToken ct = default)
     {
         DeleteCalls.Add((accessToken, itemId));
-        return Task.CompletedTask;
+        if (OnDeleteAsync is { } callback)
+        {
+            await callback(ct);
+        }
     }
 
     public Task<string> PutNewFileByPathAsync(string accessToken, string itemPath, byte[] bytes, string contentType, CancellationToken ct = default)

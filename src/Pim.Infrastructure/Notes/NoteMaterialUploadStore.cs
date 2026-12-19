@@ -63,6 +63,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
+        RejectPurgedNote(ledger, request.NoteId);
         RequireActive(ledger, request.NoteId, "创建材料版本");
         var key = Key(request.VersionId);
         if (ledger.Versions.TryGetValue(key, out var existing))
@@ -104,10 +105,14 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         CancellationToken ct = default) =>
         GetCoreAsync(userId, versionId, allowRecycled: false, ct);
 
-    /// <summary>MCP reads may inspect a recycled note; REST material reads must not.</summary>
-    public Task<NoteMaterialVersionDto> GetForMcpAsync(Guid userId, Guid versionId,
+    /// <summary>Reads a known version for its owner. Processing and mutation paths use GetAsync.</summary>
+    public Task<NoteMaterialVersionDto> GetForReadOnlyAsync(Guid userId, Guid versionId,
         CancellationToken ct = default) =>
         GetCoreAsync(userId, versionId, allowRecycled: true, ct);
+
+    public Task<NoteMaterialVersionDto> GetForMcpAsync(Guid userId, Guid versionId,
+        CancellationToken ct = default) =>
+        GetForReadOnlyAsync(userId, versionId, ct);
 
     private async Task<NoteMaterialVersionDto> GetCoreAsync(Guid userId, Guid versionId,
         bool allowRecycled, CancellationToken ct)
@@ -117,6 +122,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         await PruneAsync(userId, ledger, ct);
         var entry = Find(ledger, versionId);
         if (!allowRecycled) RequireActive(ledger, entry.NoteId, "读取材料版本");
+        else RejectPurgedNote(ledger, entry.NoteId);
         if (!entry.ContentClockResolved)
         {
             entry = await ResolveContentClockAsync(userId, ledger, versionId, ct);
@@ -902,25 +908,34 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
 
     public async Task WriteBundleAsync(Guid userId, Guid versionId, Stream output, CancellationToken ct = default)
     {
-        var version = await GetAsync(userId, versionId, ct);
-        if (version.Upload.Phase is not ("Uploaded" or "Conflict"))
+        // Keep the lifecycle lock for the whole export. A per-file check would allow a purge to
+        // begin after the manifest was written and leave a partial archive containing old data.
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        await PruneAsync(userId, ledger, ct);
+        var versionEntry = Find(ledger, versionId);
+        RejectPurgedNote(ledger, versionEntry.NoteId);
+        if (versionEntry.Phase is not ("Uploaded" or "Conflict"))
             throw Conflict("未完成的材料版本不能导出");
+        var request = await RequestAsync(userId, versionId, ct);
+        var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
 
         using var archive = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true, Encoding.UTF8);
         // The package digest is part of the MCP chunking contract. Derive every entry timestamp
         // from the immutable version instead of ZipArchive's current-time default, so exporting
         // the same version twice produces byte-identical archives.
-        var timestamp = version.Upload.CreatedAt;
-        await WriteMetadataAsync(archive, "material-version.json", version.InputJson,
+        var timestamp = versionEntry.CreatedAt;
+        await WriteMetadataAsync(archive, "material-version.json", request.InputJson,
             timestamp, ct);
-        await WriteMetadataAsync(archive, "materials.json", version.ManifestJson, timestamp, ct);
-        foreach (var file in version.Upload.Files)
+        await WriteMetadataAsync(archive, "materials.json", request.ManifestJson, timestamp, ct);
+        for (var index = 0; index < files.Count; index++)
         {
             ct.ThrowIfCancellationRequested();
+            var file = files[index];
             var entry = archive.CreateEntry(file.Path, CompressionLevel.Optimal);
             entry.LastWriteTime = timestamp;
             await using var entryStream = entry.Open();
-            await ReadFileAsync(userId, versionId, file.Index, entryStream, ct);
+            await CopyVerifiedFileAsync(userId, versionId, index, file, entryStream, ct);
         }
     }
 
@@ -1159,15 +1174,31 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         return await DescribeAsync(userId, versionId, entry, ledger, files, ct);
     }
 
-    public async Task ReadFileAsync(Guid userId, Guid versionId, int fileIndex, Stream output, CancellationToken ct = default)
+    public Task ReadFileAsync(Guid userId, Guid versionId, int fileIndex, Stream output,
+        CancellationToken ct = default) =>
+        ReadFileCoreAsync(userId, versionId, fileIndex, output, allowRecycled: false, ct);
+
+    public Task ReadFileForDownloadAsync(Guid userId, Guid versionId, int fileIndex, Stream output,
+        CancellationToken ct = default) =>
+        ReadFileCoreAsync(userId, versionId, fileIndex, output, allowRecycled: true, ct);
+
+    private async Task ReadFileCoreAsync(Guid userId, Guid versionId, int fileIndex, Stream output,
+        bool allowRecycled, CancellationToken ct)
     {
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
         var entry = Find(ledger, versionId);
-        RequireActive(ledger, entry.NoteId, "读取材料文件");
+        if (!allowRecycled) RequireActive(ledger, entry.NoteId, "读取材料文件");
+        else RejectPurgedNote(ledger, entry.NoteId);
         if (entry.Phase == "Uploading") throw Conflict("材料尚未提交完整");
-        var files = NoteMaterialManifestValidator.Validate(await RequestAsync(userId, versionId, ct), ReadLimits);
-        var file = FileAt(files, fileIndex);
+        var request = await RequestAsync(userId, versionId, ct);
+        var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+        await CopyVerifiedFileAsync(userId, versionId, fileIndex, FileAt(files, fileIndex), output, ct);
+    }
+
+    private async Task CopyVerifiedFileAsync(Guid userId, Guid versionId, int fileIndex,
+        NoteUploadedMaterial file, Stream output, CancellationToken ct)
+    {
         await VerifyFileAsync(userId, versionId, fileIndex, file, ct);
         for (var part = 0; part < PartCount(file); part++)
         {
@@ -1325,7 +1356,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     /// PCM cache entries are derived, content-addressed data, so dropping them cannot lose source
     /// audio; a later read simply decodes again. Only this note's own audio keys are removed.
     /// </summary>
-    private async Task DeleteAudioCacheAsync(Guid userId, string versionKey, CancellationToken ct)
+    private async Task DeleteAudioCacheAsync(Guid userId, string versionKey, CancellationToken ct,
+        bool requireCleanup = false)
     {
         try
         {
@@ -1337,12 +1369,17 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 var file = files[index];
                 if (file.Kind != "AudioChunk" ||
                     (file.AudioFormat ?? NoteAudioFormat.Wav) != NoteAudioFormat.Opus) continue;
-                TryDelete(AudioCachePath(file));
+                if (requireCleanup)
+                {
+                    try { File.Delete(AudioCachePath(file)); }
+                    catch (DirectoryNotFoundException) { }
+                }
+                else TryDelete(AudioCachePath(file));
                 _verifiedFiles.RemoveWhere(key => key == VerifyKey(userId, versionId, index));
             }
         }
-        catch (Exception error) when (error is IOException or InvalidDataException or
-            JsonException or DomainException)
+        catch (Exception error) when (!requireCleanup && error is (IOException or InvalidDataException or
+            JsonException or DomainException))
         {
             // The version may already be partially gone; its cache stays bounded by TTL/byte quota.
         }
@@ -1385,7 +1422,15 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 .ThenBy(item => item.Key, StringComparer.Ordinal)
                 .ToArray();
             if (versions.Length == 0)
+            {
+                // A failed database commit may leave only the durable purge marker. Keep
+                // this generation visible so a fresh client can retry the unfinished work.
+                if (noteStatus == "Recycled" && ledger.DeletedNotes.TryGetValue(Key(noteId), out var pending)
+                    && pending.PurgeStartedAt.HasValue)
+                    items.Add(new NativeNoteMcpNoteSummaryDto(noteId, pending.Title, null,
+                        RevisionOf(ledger, noteId), noteStatus, false, 0, 0, pending.DeletedAt, pending.DeletedAt));
                 continue;
+            }
             var headVersionId = Current(ledger, noteId);
             if (headVersionId is { } candidate &&
                 (!ledger.Versions.TryGetValue(Key(candidate), out var headEntry) ||
@@ -1410,9 +1455,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 versions.Length,
                 conflicts,
                 UpdatedAtOf(ledger, noteId),
-                ledger.Notes.TryGetValue(Key(noteId), out var noteState)
-                    ? noteState.RecycledAt
-                    : null));
+                NoteDeletedAt(ledger, noteId)));
         }
 
         var ordered = items
@@ -1439,6 +1482,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             .ThenBy(item => item.Key, StringComparer.Ordinal)
             .ToArray();
         if (entries.Length == 0) throw new DomainException(40401, "笔记不存在");
+        RejectPurgedNote(ledger, noteId);
 
         var currentVersionId = Current(ledger, noteId);
         if (currentVersionId is { } currentId &&
@@ -1536,6 +1580,326 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             .ToArray();
     }
 
+    public async Task<IReadOnlyList<NativeNoteDeletedItem>> ListDeletedAsync(
+        Guid userId, CancellationToken ct = default)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        await PruneAsync(userId, ledger, ct);
+        var result = new List<NativeNoteDeletedItem>();
+        foreach (var entry in ledger.Notes
+                     .Where(item => string.Equals(item.Value.Status, "Recycled", StringComparison.Ordinal))
+                     .OrderByDescending(item => item.Value.RecycledAt ?? item.Value.UpdatedAt)
+                     .ThenBy(item => item.Key, StringComparer.Ordinal))
+        {
+            if (!Guid.TryParseExact(entry.Key, "D", out var noteId)) continue;
+            var deleted = await DeletedItemAsync(userId, noteId, ledger, ct);
+            if (deleted is not null) result.Add(deleted);
+        }
+        return result;
+    }
+
+    public Task<NativeNoteDeletedItem?> GetDeletedAsync(Guid userId, Guid noteId,
+        CancellationToken ct = default) => GetDeletedAsync(userId, noteId, null, ct);
+
+    internal async Task<NativeNoteDeletedItem?> GetDeletedAsync(
+        Guid userId, Guid noteId, Guid? expectedRevision, CancellationToken ct)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        await PruneAsync(userId, ledger, ct);
+        CheckLifecycleRevision(ledger, noteId, expectedRevision);
+        if (!IsRecycled(ledger, noteId)) return null;
+        return await DeletedItemAsync(userId, noteId, ledger, ct);
+    }
+
+    internal async Task EnsureNoteActiveAsync(Guid userId, Guid noteId,
+        CancellationToken ct = default)
+    {
+        await using var lease = await LockActiveNoteAsync(userId, noteId, ct);
+    }
+
+    // Take the task-store lock first, then hold the ledger lock through the final write.
+    // Recycle uses this same lock. Never re-enter the material store or await a provider
+    // while holding it. A missing lifecycle entry is still valid for pre-ledger notes.
+    internal Task<IAsyncDisposable> LockActiveNoteAsync(Guid userId, Guid noteId, CancellationToken ct) =>
+        LockNoteAsync(userId, noteId, allowRecycled: false, ct);
+
+    // Only checkpoints for calls already in flight may be saved after recycle. Neither
+    // kind of write may recreate content once the destructive phase has started.
+    internal Task<IAsyncDisposable> LockResultWriteAsync(Guid userId, Guid noteId, CancellationToken ct) =>
+        LockNoteAsync(userId, noteId, allowRecycled: true, ct);
+
+    // Read-only viewers can show previously saved results until irreversible cleanup starts.
+    internal Task<IAsyncDisposable> LockReadableNoteAsync(Guid userId, Guid noteId, CancellationToken ct) =>
+        LockNoteAsync(userId, noteId, allowRecycled: true, ct);
+
+    // Task descriptors may take task-store locks and read more materials. Check their final
+    // snapshot together, after those locks are released, so a purge cannot leak a stale row.
+    internal async Task<IReadOnlyList<T>> FilterReadableTasksAsync<T>(Guid userId,
+        IReadOnlyList<T> tasks, Func<T, Guid> noteId, CancellationToken ct)
+    {
+        if (tasks.Count == 0) return tasks;
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct, readOnly: true);
+        return tasks.Where(task => !IsPurgingOrPurged(ledger, noteId(task))).ToArray();
+    }
+
+    private async Task<IAsyncDisposable> LockNoteAsync(Guid userId, Guid noteId,
+        bool allowRecycled, CancellationToken ct)
+    {
+        var lease = await LockAsync(userId, ct);
+        try
+        {
+            var ledger = await LoadLedgerAsync(userId, ct, readOnly: true);
+            RejectPurgedNote(ledger, noteId);
+            if (!allowRecycled) RequireActive(ledger, noteId, "执行操作");
+            return lease;
+        }
+        catch
+        {
+            await lease.DisposeAsync();
+            throw;
+        }
+    }
+
+    internal async Task EnsureVersionNoteActiveAsync(Guid userId, Guid versionId,
+        CancellationToken ct = default)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        var entry = Find(ledger, versionId);
+        RequireActive(ledger, entry.NoteId, "执行操作");
+    }
+
+    internal async Task<bool> IsPurgeStartedAsync(
+        Guid userId, Guid noteId, CancellationToken ct = default)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        var currentDeletedAt = NoteDeletedAt(ledger, noteId);
+        return currentDeletedAt.HasValue
+            && ledger.DeletedNotes.TryGetValue(Key(noteId), out var item)
+            && item.DeletedAt == currentDeletedAt.Value
+            && item.PurgeStartedAt.HasValue;
+    }
+
+    internal async Task<int> CountVersionsForNoteAsync(
+        Guid userId, Guid noteId, CancellationToken ct = default)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        return ledger.Versions.Count(item => item.Value.NoteId == noteId);
+    }
+
+    public Task<NativeNoteDeletedItem> SoftDeleteAsync(Guid userId, Guid noteId,
+        CancellationToken ct = default) => SoftDeleteAsync(userId, noteId, null, ct);
+
+    internal async Task<NativeNoteDeletedItem> SoftDeleteAsync(
+        Guid userId, Guid noteId, Guid? expectedRevision, CancellationToken ct)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        await PruneAsync(userId, ledger, ct);
+        CheckLifecycleRevision(ledger, noteId, expectedRevision);
+        if (IsRecycled(ledger, noteId))
+            return await DeletedItemAsync(userId, noteId, ledger, ct)
+                ?? throw new DomainException(40401, "笔记不存在或已永久删除");
+
+        var now = NextLifecycleTime(ledger, noteId);
+        var stored = await ReadDeletionAsync(userId, noteId, ledger, now, ct)
+            ?? throw new DomainException(40401, "笔记不存在或上传已过期");
+        ledger.Notes[Key(noteId)] = new StoredNoteState("Recycled", now, now);
+        ledger.DeletedNotes[Key(noteId)] = stored;
+        await SaveLedgerAsync(userId, ledger, ct);
+        return Public(stored);
+    }
+
+    public Task<bool> RestoreSoftDeletedAsync(
+        Guid userId, Guid noteId, DateTimeOffset? expectedDeletedAt = null,
+        CancellationToken ct = default) => RestoreSoftDeletedAsync(userId, noteId, expectedDeletedAt, null, ct);
+
+    internal async Task<bool> RestoreSoftDeletedAsync(
+        Guid userId, Guid noteId, DateTimeOffset? expectedDeletedAt, Guid? expectedRevision, CancellationToken ct)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        CheckLifecycleRevision(ledger, noteId, expectedRevision);
+        if (!ledger.Notes.TryGetValue(Key(noteId), out var state) || state.Status != "Recycled")
+            return false;
+        var currentDeletedAt = state.RecycledAt ?? state.UpdatedAt;
+        EnsureExpectedDeletedAt(currentDeletedAt, expectedDeletedAt);
+        EnsureRestorableVersion(ledger, noteId, currentDeletedAt);
+
+        var now = NextLifecycleTime(ledger, noteId);
+        ResumeUploadExpiry(ledger, noteId, currentDeletedAt, now);
+        ledger.Notes[Key(noteId)] = state with
+        {
+            Status = "Active",
+            UpdatedAt = now,
+            RecycledAt = null,
+        };
+        ledger.DeletedNotes.Remove(Key(noteId));
+        await SaveLedgerAsync(userId, ledger, ct);
+        return true;
+    }
+
+    internal async Task MarkPurgeStartedAsync(
+        Guid userId, Guid noteId, DateTimeOffset? expectedDeletedAt = null,
+        CancellationToken ct = default)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        var deleted = await EnsurePurgeMarkerAsync(userId, noteId, ledger, expectedDeletedAt, ct);
+        if (deleted.PurgeStartedAt.HasValue) return;
+        ledger.DeletedNotes![Key(noteId)] = deleted with
+        {
+            PurgeStartedAt = _clock.GetUtcNow(),
+            MaterialVersionCount = Math.Max(deleted.MaterialVersionCount,
+                ledger.Versions.Count(item => item.Value.NoteId == noteId)),
+        };
+        await SaveLedgerAsync(userId, ledger, ct);
+    }
+
+    public async Task<NativeNotePurgeResult> PurgeDeletedAsync(
+        Guid userId, Guid noteId, DateTimeOffset? expectedDeletedAt = null,
+        CancellationToken ct = default)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        var deleted = await EnsurePurgeMarkerAsync(userId, noteId, ledger, expectedDeletedAt, ct);
+        var versions = ledger.Versions.Where(item => item.Value.NoteId == noteId)
+            .Select(item => item.Key).ToArray();
+        var updated = deleted with
+        {
+            PurgeStartedAt = deleted.PurgeStartedAt ?? _clock.GetUtcNow(),
+            MaterialVersionCount = Math.Max(deleted.MaterialVersionCount, versions.Length),
+        };
+        ledger.DeletedNotes[Key(noteId)] = updated;
+        foreach (var key in versions)
+        {
+            await DeleteAudioCacheAsync(userId, key, ct, requireCleanup: true);
+            ledger.Versions.Remove(key);
+            ledger.Deletions.Add(key);
+        }
+        var headChanged = ledger.Heads.Remove(Key(noteId));
+        if (versions.Length > 0 || headChanged || updated != deleted)
+            await SaveLedgerAsync(userId, ledger, ct);
+
+        await PurgeAsync(userId, ledger, ct);
+        return new NativeNotePurgeResult(updated.MaterialVersionCount, 0, 0, 0, 0, 0);
+    }
+
+    public async Task<bool> CompletePurgeAsync(
+        Guid userId, Guid noteId, DateTimeOffset? expectedDeletedAt = null,
+        CancellationToken ct = default)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        var key = Key(noteId);
+        if (!ledger.DeletedNotes.TryGetValue(key, out var deleted)) return false;
+        EnsureExpectedDeletedAt(deleted.DeletedAt, expectedDeletedAt);
+        if (!deleted.PurgeStartedAt.HasValue || NoteDeletedAt(ledger, noteId) != deleted.DeletedAt
+            || ledger.Heads.ContainsKey(key) || ledger.Versions.Values.Any(entry => entry.NoteId == noteId))
+            throw Conflict("笔记状态已变化或材料尚未清理，不能完成永久删除");
+        ledger.DeletedNotes.Remove(key);
+        ledger.Notes.Remove(key);
+        ledger.NoteFolders.Remove(key);
+        // Retain only the stable identity. A pre-lifecycle note and a purged note
+        // otherwise both look like an absent member of Notes to late task writers.
+        ledger.PurgedNoteIds.Add(noteId);
+        await SaveLedgerAsync(userId, ledger, ct);
+        return true;
+    }
+
+    private static Guid? RecycleVersionId(Ledger ledger, Guid noteId)
+    {
+        if (Current(ledger, noteId) is { } head)
+        {
+            return ledger.Versions.TryGetValue(Key(head), out var entry) &&
+                entry.NoteId == noteId && entry.Phase == "Uploaded" ? head : null;
+        }
+
+        // A first upload has a frozen request before it has a published head. Use the
+        // same title precedence as the MCP list without promoting the selected version.
+        return ledger.Versions
+            .Where(item => item.Value.NoteId == noteId && item.Value.Phase is "Uploaded" or "Uploading")
+            .OrderByDescending(item => item.Value.Phase == "Uploaded")
+            .ThenByDescending(item => item.Value.CreatedAt)
+            .ThenBy(item => item.Key, StringComparer.Ordinal)
+            .Select(item => (Guid?)Guid.ParseExact(item.Key, "D"))
+            .FirstOrDefault();
+    }
+
+    private static StoredNoteDeletion? CurrentDeletionMarker(Ledger ledger, Guid noteId, DateTimeOffset deletedAt)
+    {
+        if (!ledger.DeletedNotes.TryGetValue(Key(noteId), out var marker)) return null;
+        // After purge starts the material may already be gone. The durable marker
+        // then identifies the same deletion for a retry across process restarts.
+        if (marker.NoteId != noteId || marker.DeletedAt != deletedAt ||
+            (marker.PurgeStartedAt is null && marker.CurrentVersionId != RecycleVersionId(ledger, noteId)))
+            throw Conflict("笔记回收记录与材料版本不一致，请刷新回收站后重试");
+        return marker;
+    }
+
+    private static void EnsureRestorableVersion(Ledger ledger, Guid noteId, DateTimeOffset deletedAt)
+    {
+        var marker = CurrentDeletionMarker(ledger, noteId, deletedAt);
+        if (marker?.PurgeStartedAt is not null)
+            throw Conflict("笔记的永久删除已开始，不能恢复；请重试永久删除");
+        if (marker is null && RecycleVersionId(ledger, noteId) is null)
+            throw Conflict("笔记材料已清理，不能恢复");
+    }
+
+    private async Task<StoredNoteDeletion?> ReadDeletionAsync(Guid userId, Guid noteId,
+        Ledger ledger, DateTimeOffset deletedAt, CancellationToken ct)
+    {
+        if (CurrentDeletionMarker(ledger, noteId, deletedAt) is { } marker) return marker;
+        // Older MCP deletions saved only the lifecycle state. Reconstruct their
+        // material reference in the same way as for a new deletion.
+        if (RecycleVersionId(ledger, noteId) is not { } versionId) return null;
+        var request = await RequestAsync(userId, versionId, ct);
+        if (request.NoteId != noteId || request.VersionId != versionId)
+            throw new InvalidDataException("Native note material identity is inconsistent.");
+        return new StoredNoteDeletion(noteId, ReadTitle(request.InputJson), deletedAt, versionId);
+    }
+
+    private async Task<NativeNoteDeletedItem?> DeletedItemAsync(
+        Guid userId, Guid noteId, Ledger ledger, CancellationToken ct)
+    {
+        if (NoteDeletedAt(ledger, noteId) is not { } deletedAt) return null;
+        var deletion = await ReadDeletionAsync(userId, noteId, ledger, deletedAt, ct);
+        return deletion is null ? null : Public(deletion);
+    }
+
+    private async Task<StoredNoteDeletion> EnsurePurgeMarkerAsync(
+        Guid userId, Guid noteId, Ledger ledger, DateTimeOffset? expectedDeletedAt,
+        CancellationToken ct)
+    {
+        if (NoteDeletedAt(ledger, noteId) is not { } deletedAt)
+            throw new DomainException(40901, "笔记不在回收站，不能永久删除");
+        EnsureExpectedDeletedAt(deletedAt, expectedDeletedAt);
+        var marker = await ReadDeletionAsync(userId, noteId, ledger, deletedAt, ct)
+            ?? throw new DomainException(40901, "笔记材料已清理，不能继续永久删除");
+        ledger.DeletedNotes[Key(noteId)] = marker;
+        return marker;
+    }
+
+    private static void EnsureExpectedDeletedAt(DateTimeOffset? actual, DateTimeOffset? expected)
+    {
+        if (expected.HasValue && actual != expected)
+            throw new DomainException(40901, "笔记状态已变化，请刷新回收站后重试");
+    }
+
+    private static DateTimeOffset? NoteDeletedAt(Ledger ledger, Guid noteId)
+        => ledger.Notes.TryGetValue(Key(noteId), out var state)
+           && string.Equals(state.Status, "Recycled", StringComparison.Ordinal)
+            ? state.RecycledAt ?? state.UpdatedAt
+            : null;
+
+    private static NativeNoteDeletedItem Public(StoredNoteDeletion item)
+        => new(item.NoteId, item.Title, item.DeletedAt, item.CurrentVersionId);
+
     private async Task<NativeNoteMcpRecycleDto> SetRecycledAsync(Guid userId, Guid noteId,
         bool recycled, Guid? expectedRevision, CancellationToken ct)
     {
@@ -1544,14 +1908,20 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         await PruneAsync(userId, ledger, ct);
         RequireNote(ledger, noteId);
         var currentStatus = NoteStatus(ledger, noteId);
-        var revision = RevisionOf(ledger, noteId);
-        if (expectedRevision is { } expected && expected != revision)
-            throw Conflict("笔记版本已变化，请先重新读取 get_native_note_versions 后再试");
+        CheckLifecycleRevision(ledger, noteId, expectedRevision);
         var targetStatus = recycled ? "Recycled" : "Active";
         if (currentStatus == targetStatus)
-            return new NativeNoteMcpRecycleDto(currentStatus, revision, UpdatedAtOf(ledger, noteId));
+            return new NativeNoteMcpRecycleDto(currentStatus, RevisionOf(ledger, noteId), UpdatedAtOf(ledger, noteId));
 
-        var now = _clock.GetUtcNow();
+        var now = NextLifecycleTime(ledger, noteId);
+        if (!recycled && NoteDeletedAt(ledger, noteId) is { } deletedAt)
+        {
+            if (ledger.DeletedNotes.ContainsKey(Key(noteId)))
+                EnsureRestorableVersion(ledger, noteId, deletedAt);
+            ResumeUploadExpiry(ledger, noteId, deletedAt, now);
+            ledger.DeletedNotes.Remove(Key(noteId));
+        }
+
         var state = ledger.Notes.TryGetValue(Key(noteId), out var existing)
             ? existing
             : new StoredNoteState(currentStatus, now);
@@ -1596,6 +1966,44 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     private static string NoteStatus(Ledger ledger, Guid noteId)
         => ledger.Notes.TryGetValue(Key(noteId), out var state) ? state.Status : "Active";
 
+    private static void CheckLifecycleRevision(Ledger ledger, Guid noteId, Guid? expectedRevision)
+    {
+        if (expectedRevision.HasValue && expectedRevision.Value != RevisionOf(ledger, noteId))
+            throw Conflict("笔记版本已变化，请先重新读取 get_native_note_versions 后再试");
+    }
+
+    private static bool IsPurgingOrPurged(Ledger ledger, Guid noteId) =>
+        ledger.PurgedNoteIds.Contains(noteId) ||
+        ledger.DeletedNotes.TryGetValue(Key(noteId), out var marker) && marker.PurgeStartedAt.HasValue;
+
+    private static void RejectPurgedNote(Ledger ledger, Guid noteId)
+    {
+        if (IsPurgingOrPurged(ledger, noteId))
+            throw Conflict("笔记已进入永久清理，无法继续访问内容");
+    }
+
+    // A rapid restore and recycle must advance the generation even with a coarse
+    // clock. One microsecond is the precision retained by the PostgreSQL timestamp.
+    private DateTimeOffset NextLifecycleTime(Ledger ledger, Guid noteId)
+    {
+        var now = _clock.GetUtcNow();
+        return ledger.Notes.TryGetValue(Key(noteId), out var previous) && previous.UpdatedAt >= now
+            ? previous.UpdatedAt.AddTicks(TimeSpan.TicksPerMicrosecond)
+            : now;
+    }
+
+    private static void ResumeUploadExpiry(Ledger ledger, Guid noteId,
+        DateTimeOffset deletedAt, DateTimeOffset restoredAt)
+    {
+        var paused = restoredAt - deletedAt;
+        if (paused <= TimeSpan.Zero) return;
+        foreach (var (key, entry) in ledger.Versions)
+        {
+            if (entry.NoteId == noteId && entry.Phase == "Uploading")
+                ledger.Versions[key] = entry with { ExpiresAt = entry.ExpiresAt + paused };
+        }
+    }
+
     private static DateTimeOffset UpdatedAtOf(Ledger ledger, Guid noteId)
     {
         var latest = ledger.Versions
@@ -1617,6 +2025,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 ? noteState.RecycledAt?.UtcTicks.ToString(CultureInfo.InvariantCulture) ?? "-"
                 : "-")
             .Append("|head:").Append(Current(ledger, noteId)?.ToString("D") ?? "-");
+        if (noteState is { Status: "Active" })
+            builder.Append("|restored:").Append(noteState.UpdatedAt.UtcTicks);
         foreach (var (key, entry) in ledger.Versions
                      .Where(item => item.Value.NoteId == noteId)
                      .OrderBy(item => item.Key, StringComparer.Ordinal))
@@ -1774,6 +2184,12 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 }
                 if (new FileInfo(pcmTemp).Length != expectedBytes)
                     throw Invalid("Ogg Opus 录音解码后的样本数与固定材料不一致，未发送至转写服务");
+                // Decoding ran outside the account lock. A purge can have removed this
+                // version in the meantime. Publish only while it is still active.
+                await using var publishLease = await LockAsync(owner, ct);
+                var current = await LoadLedgerAsync(owner, ct);
+                var version = Find(current, versionId);
+                RequireActive(current, version.NoteId, "保存录音缓存");
                 EnsurePrivateDirectory(AudioCacheFolder);
                 // Content-addressed entries are identical by construction, so replacing a file
                 // created by another process is safe and avoids a non-deterministic IOException.
@@ -2005,7 +2421,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         PruneAudioStorage();
         // Only this account's transaction can create a temporary file; leftovers belong to interrupted writes.
         foreach (var temp in Directory.EnumerateFiles(UserFolder(userId), "*.tmp", SearchOption.AllDirectories)) File.Delete(temp);
-        var expired = ledger.Versions.Where(item => item.Value.Phase == "Uploading" && item.Value.ExpiresAt <= _clock.GetUtcNow())
+        var now = _clock.GetUtcNow();
+        var expired = ledger.Versions.Where(item => item.Value.Phase == "Uploading" &&
+                item.Value.ExpiresAt <= now && !IsRecycled(ledger, item.Value.NoteId))
             .Select(item => item.Key).ToArray();
         foreach (var key in expired) { ledger.Versions.Remove(key); ledger.Deletions.Add(key); }
         if (expired.Length > 0) await SaveLedgerAsync(userId, ledger, ct);
@@ -2027,12 +2445,17 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         await SaveLedgerAsync(userId, ledger, ct);
     }
 
-    private async Task<FileStream> LockAsync(Guid userId, CancellationToken ct)
+    // This lock spans attachment reference checks through the final database commit. It
+    // must be distinct from the ledger lock, which is acquired during that same work.
+    internal Task<FileStream> LockAttachmentPurgeAsync(Guid userId, CancellationToken ct) =>
+        LockAsync(userId, ct, "attachment-purge.lock");
+
+    private async Task<FileStream> LockAsync(Guid userId, CancellationToken ct, string lockName = "transaction.lock")
     {
         if (!_options.IsValid()) throw new DomainException(50301, "笔记存储配置无效，请联系管理员");
         var folder = UserFolder(userId);
         Directory.CreateDirectory(folder);
-        var path = Path.Combine(folder, "transaction.lock");
+        var path = Path.Combine(folder, lockName);
         for (var attempt = 0; ; attempt++)
         {
             ct.ThrowIfCancellationRequested();
@@ -2082,6 +2505,40 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             if (!readOnly) await SaveLedgerAsync(userId, ledger, ct);
         }
         if (ledger.SchemaVersion != 2) throw new InvalidDataException("Unsupported note storage metadata");
+        var legacyLifecycleMigrated = false;
+        foreach (var (key, deletion) in ledger.DeletedNotes.ToArray())
+        {
+            if (!ledger.Notes.TryGetValue(key, out var state))
+            {
+                ledger.Notes[key] = new StoredNoteState(
+                    "Recycled", deletion.DeletedAt, deletion.DeletedAt);
+                legacyLifecycleMigrated = true;
+                continue;
+            }
+
+            if (string.Equals(state.Status, "Recycled", StringComparison.Ordinal)
+                && (state.RecycledAt ?? state.UpdatedAt) == deletion.DeletedAt)
+            {
+                continue;
+            }
+
+            if (string.Equals(state.Status, "Active", StringComparison.Ordinal)
+                && deletion.PurgeStartedAt is null)
+            {
+                // Older MCP restore code could clear Notes.Status without removing this
+                // non-purge marker. Preserve the canonical active state and discard only
+                // that stale marker. A marker tied to an active purge is ambiguous and
+                // fails closed below.
+                ledger.DeletedNotes.Remove(key);
+                legacyLifecycleMigrated = true;
+                continue;
+            }
+
+            throw new InvalidDataException(
+                "Native note lifecycle metadata is inconsistent; refusing automatic recovery.");
+        }
+        if (legacyLifecycleMigrated && !readOnly)
+            await SaveLedgerAsync(userId, ledger, ct);
         if (!readOnly) await PurgeAsync(userId, ledger, ct);
         return ledger;
     }
@@ -2250,6 +2707,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         public Dictionary<string, StoredFolder> Folders { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, Guid> NoteFolders { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredNoteState> Notes { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, StoredNoteDeletion> DeletedNotes { get; init; } = new(StringComparer.Ordinal);
+        public HashSet<Guid> PurgedNoteIds { get; init; } = [];
         public int SchemaVersion { get; init; } = 2;
     }
 
@@ -2267,6 +2726,14 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
 
     private sealed record StoredNoteState(string Status, DateTimeOffset UpdatedAt,
         DateTimeOffset? RecycledAt = null);
+
+    private sealed record StoredNoteDeletion(
+        Guid NoteId,
+        string Title,
+        DateTimeOffset DeletedAt,
+        Guid CurrentVersionId,
+        DateTimeOffset? PurgeStartedAt = null,
+        int MaterialVersionCount = 0);
 
     internal sealed record NativeNoteMetadata(string Title, DateTimeOffset CreatedAt,
         DateTimeOffset? LastModifiedAt, long? ContentSavedAtMillis, string ContentFingerprint,

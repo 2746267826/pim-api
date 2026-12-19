@@ -354,7 +354,12 @@ public record CalendarRecycleBinItem(
     string Source,
     Guid? DeletedByOperationId,
     string? DeletedByOperationKind
-);
+)
+{
+    // Internal grouping key for unified listings. A sync operation can delete several books.
+    [JsonIgnore]
+    public Guid? BookId { get; init; }
+}
 
 public record CalendarRecycleBinDetail(
     CalendarRecycleBinItem Item,

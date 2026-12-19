@@ -1,4 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
+using Pim.Api.DTOs;
+using Pim.Api.Services;
 using Pim.Core.Common;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
@@ -40,6 +42,15 @@ public static class RecycleBinEndpoints
                 await service.RestoreAsync(request, ct))))
             .Produces<ApiResponse<UnifiedRecycleBinRestoreResponse>>()
             .Produces(400).Produces(401);
+
+        group.MapPost("/purge", async (
+            RecycleBinPurgeRequest request,
+            RecycleBinPurgeService service,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<RecycleBinBatchReceiptDto>.Ok(
+                await service.PurgeAsync(request, ct))))
+            .Produces<ApiResponse<RecycleBinBatchReceiptDto>>()
+            .Produces(400).Produces(401).Produces(409);
 
         return endpoints;
     }
@@ -232,7 +243,8 @@ public sealed class UnifiedRecycleBinService(
             total = page.Total;
             items.AddRange(page.Items.Select(note => new UnifiedRecycleBinItemDto(
                 "notes", "note", note.NoteId, note.Title,
-                note.RecycledAt, null, "native", 1, note.Revision)));
+                note.RecycledAt, null, "native", 1, note.Revision,
+                ExpectedDeletedAt: note.RecycledAt)));
             offset += page.Items.Count;
         } while (offset < total);
 
@@ -245,30 +257,36 @@ public sealed class UnifiedRecycleBinService(
         var items = await fileOperations.ListRecycleBinItemsAsync(ct);
         return items.Select(item => new UnifiedRecycleBinItemDto(
             "files", item.Type, item.Id, item.Title, item.RecycledAt, item.Path,
-            item.Provider, 1, null, item.AccountName, item.RestoreScope)).ToArray();
+            item.Provider, item.AffectedCount, null, item.AccountName, item.RestoreScope,
+            item.ProviderId, item.ExpectedDeletedAt)).ToArray();
     }
 
     private async Task<IReadOnlyList<UnifiedRecycleBinItemDto>> ListCalendarAsync(
         string? domain, CancellationToken ct)
     {
-        var page = await calendar.ListAsync("all", null, null, null, 1, MaxPageSize, ct);
-        var calendarItems = page.Items.ToList();
-        for (var currentPage = 2; currentPage <= page.TotalPages; currentPage++)
-        {
-            var next = await calendar.ListAsync("all", null, null, null,
-                currentPage, MaxPageSize, ct);
-            calendarItems.AddRange(next.Items);
-        }
+        var calendarItems = await calendar.ListSnapshotAsync("all", null, null, null, ct);
 
-        var bookOperations = calendarItems
-            .Where(item => item.Type is "calendar" or "task-book")
-            .Where(item => item.DeletedByOperationId.HasValue)
-            .Select(item => item.DeletedByOperationId!.Value)
-            .ToHashSet();
-        return calendarItems
-            .Where(item => !((item.Type == "event" || item.Type == "task")
-                && item.DeletedByOperationId.HasValue
-                && bookOperations.Contains(item.DeletedByOperationId.Value)))
+        // A sync can remove several books in one operation. Only a book absorbs
+        // its own members; independently listed series and batch items count once.
+        var bookCounts = calendarItems
+            .Where(item => (item.Type is "calendar" or "task-book")
+                && item.DeletedByOperationId.HasValue)
+            .ToDictionary(item => (item.Type, item.Id, item.DeletedByOperationId), _ => 1);
+        var visible = new List<CalendarRecycleBinItem>(calendarItems.Count);
+        foreach (var item in calendarItems)
+        {
+            if (item.BookId is { } bookId)
+            {
+                var parent = (item.Type == "task" ? "task-book" : "calendar", bookId, item.DeletedByOperationId);
+                if (bookCounts.TryGetValue(parent, out var count))
+                {
+                    bookCounts[parent] = count + 1;
+                    continue;
+                }
+            }
+            visible.Add(item);
+        }
+        return visible
             .Select(item =>
             {
                 var itemDomain = item.Type switch
@@ -277,12 +295,11 @@ public sealed class UnifiedRecycleBinService(
                     _ => "calendar",
                 };
                 if (domain is not null && domain != itemDomain) return null;
-                var affectedCount = item.DeletedByOperationId is { } operationId
-                    ? calendarItems.Count(candidate => candidate.DeletedByOperationId == operationId)
-                    : 1;
+                var affectedCount = bookCounts.GetValueOrDefault((item.Type, item.Id, item.DeletedByOperationId), 1);
                 return new UnifiedRecycleBinItemDto(
                     itemDomain, item.Type, item.Id, item.Title, item.DeletedAt,
-                    item.BookName, item.Source, Math.Max(1, affectedCount), null);
+                    item.BookName, item.Source, affectedCount, null,
+                    ExpectedDeletedAt: item.DeletedAt);
             })
             .Where(item => item is not null)
             .Select(item => item!)
@@ -326,7 +343,9 @@ public sealed record UnifiedRecycleBinItemDto(
     int AffectedCount,
     Guid? Revision,
     string? SourceAccount = null,
-    string? RestoreScope = null);
+    string? RestoreScope = null,
+    Guid? ProviderId = null,
+    DateTimeOffset? ExpectedDeletedAt = null);
 
 public sealed record UnifiedRecycleBinRestoreRequest(
     IReadOnlyList<UnifiedRecycleBinRestoreItem> Items);
@@ -360,6 +379,7 @@ internal static class UnifiedRecycleBinPaging
             .OrderByDescending(item => item.RecycledAt ?? DateTimeOffset.MinValue)
             .ThenBy(item => item.Domain, StringComparer.Ordinal)
             .ThenBy(item => item.Id)
+            .ThenBy(item => item.Type, StringComparer.Ordinal)
             .ToArray();
         var offset = (long)(page - 1) * pageSize;
         var pageItems = offset >= ordered.LongLength

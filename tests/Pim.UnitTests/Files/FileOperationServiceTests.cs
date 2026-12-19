@@ -182,8 +182,10 @@ public class FileOperationServiceTests
         var items = await service.ListRecycleBinItemsAsync();
 
         Assert.Equal(3, items.Count);
-        Assert.Contains(items, item => item.Id == first.Id && item.AccountName == "工作账号");
-        Assert.Contains(items, item => item.Id == second.Id && item.AccountName == "个人账号");
+        Assert.Contains(items, item => item.Id == first.Id && item.AccountName == "工作账号"
+            && item.ProviderId == oneDriveA.Id && item.ExpectedDeletedAt == first.DeletedAt);
+        Assert.Contains(items, item => item.Id == second.Id && item.AccountName == "个人账号"
+            && item.ProviderId == oneDriveB.Id && item.ExpectedDeletedAt == second.DeletedAt);
         Assert.Contains(items, item => item.Id == cloud.Id
             && item.Provider == "google" && item.RestoreScope == "pim-soft-delete-only");
         Assert.DoesNotContain(items, item => item.Id == anotherUsersItem.Id);
@@ -223,6 +225,10 @@ public class FileOperationServiceTests
         var cascadedChild = SeedItem(db, provider, "/folder/cascade.txt", "cascade.txt", deleted: true);
         var independentChild = SeedItem(db, provider, "/folder/independent.txt", "independent.txt", deleted: true);
         var legacyWithoutDeletedAt = SeedItem(db, provider, "/legacy.txt", "legacy.txt", deleted: true);
+        var deleteGroupId = Guid.NewGuid();
+        folder.DeleteGroupId = deleteGroupId;
+        cascadedChild.DeleteGroupId = deleteGroupId;
+        independentChild.DeleteGroupId = Guid.NewGuid();
         folder.DeletedAt = sameDeletedAt;
         cascadedChild.DeletedAt = sameDeletedAt;
         independentChild.DeletedAt = sameDeletedAt;
@@ -237,7 +243,11 @@ public class FileOperationServiceTests
         Assert.Contains(items, item => item.Id == cascadedChild.Id);
         Assert.Contains(items, item => item.Id == independentChild.Id);
         Assert.Contains(items, item => item.Id == legacyWithoutDeletedAt.Id
-            && item.RecycledAt is null);
+            && item.RecycledAt is null && item.ExpectedDeletedAt == sameDeletedAt);
+        Assert.Equal(2, items.Single(item => item.Id == folder.Id).AffectedCount);
+        Assert.Equal(2, items.Single(item => item.Id == cascadedChild.Id).AffectedCount);
+        Assert.Equal(1, items.Single(item => item.Id == independentChild.Id).AffectedCount);
+        Assert.Equal(1, items.Single(item => item.Id == legacyWithoutDeletedAt.Id).AffectedCount);
     }
 
     /// <summary>整理建议的归属校验：只能看到/操作自己的建议。</summary>

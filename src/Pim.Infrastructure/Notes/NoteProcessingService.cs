@@ -64,7 +64,9 @@ public sealed class NoteProcessingService(
         CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        return await GetForOwnerAsync(owner, noteId, versionId, allowRecycled: true, ct);
+        var status = await GetForOwnerAsync(owner, noteId, versionId, allowRecycled: true, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, noteId, ct);
+        return status;
     }
 
     public async Task<NoteProcessingStatusDto> GetByProcessingIdAsync(Guid processingId,
@@ -149,9 +151,8 @@ public sealed class NoteProcessingService(
     }
 
     /// <summary>
-    /// Stops every known processing record and child task for a note before it enters the
-    /// recycle bin. The marker is persisted first so a concurrent automatic start cannot pass
-    /// between the stop and the lifecycle status write.
+    /// Persist a stop for every material version, including uploads that have never
+    /// started processing. Completing a restored upload must still require manual consent.
     /// </summary>
     public async Task StopForRecycleAsync(Guid owner, Guid noteId,
         IReadOnlyList<Guid> versionIds, CancellationToken ct)
@@ -161,9 +162,17 @@ public sealed class NoteProcessingService(
             ct.ThrowIfCancellationRequested();
             await processing.WithLockAsync(owner, async lockedCt =>
             {
-                var state = await processing.TryReadAsync(owner,
-                    NoteProcessingIdentity.Processing(owner, versionId), lockedCt);
-                if (state is null) return true;
+                var processingId = NoteProcessingIdentity.Processing(owner, versionId);
+                var state = await processing.TryReadAsync(owner, processingId, lockedCt)
+                    ?? new NoteProcessingRecord
+                    {
+                        Owner = owner,
+                        ProcessingId = processingId,
+                        NoteId = noteId,
+                        VersionId = versionId
+                    };
+                if (state.NoteId != noteId || state.VersionId != versionId)
+                    throw new DomainException(40901, "处理编排身份与材料版本不一致");
                 state.RecycleStopped = true;
                 state.ResumePending = false;
                 state.PendingReason = "笔记在回收站，处理已停止；恢复后需由用户手动继续";
@@ -192,19 +201,22 @@ public sealed class NoteProcessingService(
     /// </summary>
     public async Task MarkRestoredAsync(Guid owner, Guid noteId, CancellationToken ct)
     {
-        var records = await processing.ListForNoteAsync(owner, noteId, ct);
-        foreach (var state in records.Where(state => state.RecycleStopped))
+        await processing.WithLockAsync(owner, async lockedCt =>
         {
-            ct.ThrowIfCancellationRequested();
-            state.RecycleStopped = false;
-            state.ResumePending = true;
-            state.PendingReason = "笔记已恢复；此前停止的处理不会自动继续，请手动确认后继续";
-            state.Issues =
-            [
-                new("processing_resume_pending", state.PendingReason, null)
-            ];
-            _ = await processing.SaveAsync(state, ct);
-        }
+            var records = await processing.ListForNoteAsync(owner, noteId, lockedCt);
+            foreach (var state in records.Where(state => state.RecycleStopped))
+            {
+                state.RecycleStopped = false;
+                state.ResumePending = true;
+                state.PendingReason = "笔记已恢复；此前停止的处理不会自动继续，请手动确认后继续";
+                state.Issues =
+                [
+                    new("processing_resume_pending", state.PendingReason, null)
+                ];
+                _ = await processing.SaveLockedAsync(state, lockedCt);
+            }
+            return true;
+        }, ct);
     }
 
     private async Task ResumeChildTasksAsync(Guid owner, Guid versionId, CancellationToken ct)

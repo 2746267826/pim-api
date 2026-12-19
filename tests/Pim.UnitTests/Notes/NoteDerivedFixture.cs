@@ -15,7 +15,7 @@ internal static class NoteDerivedFixture
     internal static readonly byte[] InkBytes = CreateRgbaPng(32, 91, 176, 255);
 
     internal static Material CreateMaterial(bool withAudio = true, int audioSamples = 160,
-        byte[]? audio = null, string audioFormat = "wav", bool withVisuals = true)
+        byte[]? audio = null, string audioFormat = "wav", bool withVisuals = true, int photoCount = 1)
     {
         if (PhotoBytes.SequenceEqual(InkBytes))
             throw new InvalidOperationException("Fixture Photo and InkPreview bytes must differ");
@@ -23,14 +23,21 @@ internal static class NoteDerivedFixture
         var note = Guid.NewGuid();
         var recording = Guid.NewGuid();
         var noteBlock = Guid.NewGuid();
-        var photoBlock = Guid.NewGuid();
-        var photoAsset = Guid.NewGuid();
+        var photos = Enumerable.Range(0, photoCount).Select(_ => new
+        {
+            id = Guid.NewGuid().ToString("D"), kind = "photo", assetId = Guid.NewGuid().ToString("D"),
+            mimeType = "image/png", sha256 = Digest(PhotoBytes)
+        }).ToArray();
         var inkBlock = Guid.NewGuid();
         var text = "## Complete markdown\n\nEvery source line must remain visible.";
         var ink = new { width = 320.0, height = 180.0, strokes = Array.Empty<object>() };
         var inkJson = JsonSerializer.Serialize(ink, Json);
         var inkPath = $"assets/{inkBlock:D}-{Digest(Encoding.UTF8.GetBytes(inkJson))}.png";
-        var photoPath = $"assets/{photoAsset:D}.png";
+        var photoPaths = photos.Select(photo => $"assets/{photo.assetId}.png").ToArray();
+        object[] blocks = withVisuals
+            ? [new { id = noteBlock.ToString("D"), kind = "markdown", text }, .. photos,
+                new { id = inkBlock.ToString("D"), kind = "ink", ink }]
+            : [new { id = noteBlock.ToString("D"), kind = "markdown", text }];
         var noteJson = JsonSerializer.Serialize(new
         {
             schemaVersion = 1,
@@ -38,15 +45,7 @@ internal static class NoteDerivedFixture
             title = "Derived fixture",
             revision = 1,
             createdAtMillis = 1,
-            blocks = withVisuals
-                ? new object[]
-                {
-                    new { id = noteBlock.ToString("D"), kind = "markdown", text },
-                    new { id = photoBlock.ToString("D"), kind = "photo", assetId = photoAsset.ToString("D"),
-                        mimeType = "image/png", sha256 = Digest(PhotoBytes) },
-                    new { id = inkBlock.ToString("D"), kind = "ink", ink }
-                }
-                : new object[] { new { id = noteBlock.ToString("D"), kind = "markdown", text } }
+            blocks
         }, Json);
         var opus = string.Equals(audioFormat, "opus", StringComparison.Ordinal);
         var chunk = new Dictionary<string, object?>
@@ -79,8 +78,9 @@ internal static class NoteDerivedFixture
                 ? new[] { JsonSerializer.Deserialize<JsonElement>(sessionJson, Json) }
                 : []
         }, Json);
+        var photoMarkdown = string.Concat(photoPaths.Select(path => $"\n\n![照片]({path})"));
         var markdown = withVisuals
-            ? $"{text}\n\n![照片]({photoPath})\n\n![手写卡片]({inkPath})" +
+            ? $"{text}{photoMarkdown}\n\n![手写卡片]({inkPath})" +
                 "\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->"
             : text;
         var content = new List<byte[]>
@@ -100,14 +100,17 @@ internal static class NoteDerivedFixture
         if (withVisuals)
         {
             photoIndex = content.Count;
-            content.Add(PhotoBytes.ToArray());
-            paths.Add(photoPath);
-            kinds.Add("Photo");
-            blockIds.Add(photoBlock.ToString("D"));
-            recordingIds.Add(null);
-            segments.Add(null);
-            chunkIndexes.Add(null);
-            samples.Add(null);
+            for (var index = 0; index < photos.Length; index++)
+            {
+                content.Add(PhotoBytes.ToArray());
+                paths.Add(photoPaths[index]);
+                kinds.Add("Photo");
+                blockIds.Add(photos[index].id);
+                recordingIds.Add(null);
+                segments.Add(null);
+                chunkIndexes.Add(null);
+                samples.Add(null);
+            }
 
             inkIndex = content.Count;
             content.Add(InkBytes.ToArray());

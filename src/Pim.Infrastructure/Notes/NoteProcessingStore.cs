@@ -65,10 +65,12 @@ internal sealed class NoteProcessingRecord
 /// Durable high-level orchestration record. Child task files remain authoritative for execution;
 /// this record only freezes the start decision, pending explanation and exact request snapshots.
 /// </summary>
-public sealed class NoteProcessingStore(IOptions<NoteMaterialUploadOptions> options, TimeProvider? clock = null)
+public sealed class NoteProcessingStore(IOptions<NoteMaterialUploadOptions> options, TimeProvider? clock = null,
+    NoteMaterialUploadStore? materials = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+    private readonly NoteMaterialUploadStore _materials = materials ?? new(options, clock);
     private string Root => Path.Combine(Path.GetFullPath(options.Value.StorageRoot), "processing");
 
     internal async Task<NoteProcessingRecord?> TryReadAsync(Guid owner, Guid processingId,
@@ -105,6 +107,23 @@ public sealed class NoteProcessingStore(IOptions<NoteMaterialUploadOptions> opti
         return result;
     }
 
+    internal async Task DeleteForNoteAsync(Guid owner, Guid noteId, CancellationToken ct)
+    {
+        if (noteId == Guid.Empty) throw new DomainException(40001, "笔记标识无效");
+        await using var lease = await LockAsync(owner, ct);
+        var folder = Folder(owner);
+        if (!Directory.Exists(folder)) return;
+
+        foreach (var path in Directory.EnumerateFiles(folder, "*.json"))
+        {
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "D", out var id))
+                continue;
+            var state = await TryReadAsync(owner, id, ct);
+            if (state is null || state.NoteId != noteId) continue;
+            File.Delete(path);
+        }
+    }
+
     internal async Task<T> WithLockAsync<T>(Guid owner,
         Func<CancellationToken, Task<T>> action, CancellationToken ct)
     {
@@ -119,6 +138,7 @@ public sealed class NoteProcessingStore(IOptions<NoteMaterialUploadOptions> opti
         var existing = await TryReadAsync(state.Owner, state.ProcessingId, ct);
         if (existing is not null && existing.Revision != state.Revision)
             throw new DomainException(40901, "处理编排记录已变化，请刷新后重试");
+        await using var lifecycle = await _materials.LockActiveNoteAsync(state.Owner, state.NoteId, ct);
         state.Revision = Guid.NewGuid();
         state.UpdatedAt = _clock.GetUtcNow();
         await WriteAsync(FilePath(state.Owner, state.ProcessingId), state, ct);
@@ -140,6 +160,11 @@ public sealed class NoteProcessingStore(IOptions<NoteMaterialUploadOptions> opti
             state.UpdatedAt = existing.UpdatedAt;
             return state;
         }
+        // A first upload may need its first stop record after recycle. Purge fences
+        // both creation and updates under the same material ledger lock.
+        await using var lifecycle = state.RecycleStopped
+            ? await _materials.LockResultWriteAsync(state.Owner, state.NoteId, ct)
+            : await _materials.LockActiveNoteAsync(state.Owner, state.NoteId, ct);
         state.Revision = Guid.NewGuid();
         state.UpdatedAt = _clock.GetUtcNow();
         await WriteAsync(FilePath(state.Owner, state.ProcessingId), state, ct);

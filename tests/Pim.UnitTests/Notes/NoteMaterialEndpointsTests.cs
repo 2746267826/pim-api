@@ -442,9 +442,55 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         Assert.True(bundleContent.TryGetProperty("application/zip", out var zipContent), bundleResponse.GetRawText());
         Assert.Equal("string", zipContent.GetProperty("schema").GetProperty("type").GetString());
         Assert.Equal("binary", zipContent.GetProperty("schema").GetProperty("format").GetString());
-        Assert.False(paths.TryGetProperty(Root + "/{noteId}", out _));
+        Assert.True(paths.TryGetProperty(Root + "/{noteId}", out var deletion));
+        Assert.True(deletion.TryGetProperty("delete", out var deleteOperation));
+        Assert.True(deleteOperation.TryGetProperty("security", out var deleteSecurity)
+            && deleteSecurity.GetArrayLength() > 0);
+        var deleteSchema = deleteOperation.GetProperty("responses").GetProperty("200")
+            .GetProperty("content").GetProperty("application/json").GetProperty("schema");
+        Assert.Equal("#/components/schemas/NativeNoteDeletedItemApiResponse",
+            deleteSchema.GetProperty("$ref").GetString());
         Assert.True(document.RootElement.GetProperty("components").GetProperty("schemas").TryGetProperty("BeginNoteMaterialUploadRequest", out _));
         _ = _factory.Services.GetRequiredService<ISwaggerProvider>();
+    }
+
+    [Fact]
+    public async Task PurgeMarkerBlocksContentDownloadsAndMcpDetailsWhileCleanupCanStillBeRetried()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "notes-purging");
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create();
+        await UploadAllAsync(store, owner.UserId, fixture);
+        var noteId = fixture.Request.NoteId;
+        var versionUrl = $"{Root}/versions/{fixture.Request.VersionId}";
+        var noteUrl = $"{Root}/mcp/notes/{noteId}";
+        var deleted = await store.SoftDeleteAsync(owner.UserId, noteId);
+        var urls = new[] { versionUrl, $"{versionUrl}/files/0", $"{versionUrl}/bundle",
+            noteUrl, $"{noteUrl}/versions", $"{noteUrl}/results", $"{noteUrl}/processing" };
+        foreach (var url in urls)
+        {
+            using var response = await client.GetAsync(url);
+            Assert.True(response.StatusCode == HttpStatusCode.OK, $"{url}: {response.StatusCode}");
+        }
+
+        await store.MarkPurgeStartedAsync(owner.UserId, noteId, deleted.DeletedAt);
+        Assert.Equal(deleted.DeletedAt, Assert.Single(await store.ListDeletedAsync(owner.UserId)).DeletedAt);
+        foreach (var url in urls)
+        {
+            using var response = await client.GetAsync(url);
+            Assert.True(response.StatusCode == HttpStatusCode.Conflict, $"{url}: {response.StatusCode}");
+            Assert.DoesNotContain(fixture.Request.InputJson, await response.Content.ReadAsStringAsync());
+        }
+
+        await store.PurgeDeletedAsync(owner.UserId, noteId, deleted.DeletedAt);
+        Assert.True(await store.CompletePurgeAsync(owner.UserId, noteId, deleted.DeletedAt));
+        Assert.Empty(await store.ListDeletedAsync(owner.UserId));
+        foreach (var url in urls)
+        {
+            using var response = await client.GetAsync(url);
+            Assert.True(response.StatusCode == HttpStatusCode.NotFound, $"{url}: {response.StatusCode}");
+        }
     }
 
     [Fact]
@@ -474,16 +520,33 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
         Assert.Equal(0, page!.Data!.Total);
         Assert.Equal(HttpStatusCode.Conflict,
             (await client.GetAsync($"{Root}/{noteId}/current")).StatusCode);
-        Assert.Equal(HttpStatusCode.Conflict,
-            (await client.GetAsync($"{Root}/versions/{versionId}")).StatusCode);
-        Assert.Equal(HttpStatusCode.Conflict,
-            (await client.GetAsync($"{Root}/versions/{versionId}/bundle")).StatusCode);
+        var saved = await client.GetFromJsonAsync<ApiResponse<NoteMaterialVersionDto>>(
+            $"{Root}/versions/{versionId}");
+        Assert.Equal(fixture.Request.InputJson, saved!.Data!.InputJson);
+        Assert.Equal(fixture.Request.ManifestJson, saved.Data.ManifestJson);
+        using var bundle = await client.GetAsync($"{Root}/versions/{versionId}/bundle");
+        Assert.Equal(HttpStatusCode.OK, bundle.StatusCode);
+        using var archive = new ZipArchive(await bundle.Content.ReadAsStreamAsync(), ZipArchiveMode.Read);
+        Assert.Equal(fixture.Request.InputJson, await ReadEntryAsync(archive.GetEntry("material-version.json")!));
+        Assert.Equal(fixture.Request.ManifestJson, await ReadEntryAsync(archive.GetEntry("materials.json")!));
+        Assert.Equal(fixture.Content[0], await ReadEntryBytesAsync(archive.Entries[2]));
         Assert.Equal(HttpStatusCode.Conflict,
             (await client.GetAsync($"{Root}/{noteId}/versions")).StatusCode);
-        Assert.Equal(HttpStatusCode.Conflict,
-            (await client.GetAsync($"{Root}/versions/{versionId}/files/0")).StatusCode);
-
         var firstFile = fixture.Content[0];
+        using var download = await client.GetAsync($"{Root}/versions/{versionId}/files/0");
+        Assert.Equal(HttpStatusCode.OK, download.StatusCode);
+        Assert.Equal(firstFile, await download.Content.ReadAsByteArrayAsync());
+        Assert.True(download.Headers.CacheControl?.NoStore);
+        var other = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
+            "notes-recycle-other-" + Guid.NewGuid().ToString("N"));
+        using var otherClient = AuthRegistrationTestHost.Authed(_factory, other.AccessToken);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await otherClient.GetAsync($"{Root}/versions/{versionId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await otherClient.GetAsync($"{Root}/versions/{versionId}/files/0")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await otherClient.GetAsync($"{Root}/versions/{versionId}/bundle")).StatusCode);
+
         var firstPart = firstFile.AsSpan(0,
             Math.Min(NoteMaterialUploadOptions.PartSizeBytes, firstFile.Length)).ToArray();
         using (var body = new ByteArrayContent(firstPart))

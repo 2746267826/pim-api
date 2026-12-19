@@ -114,14 +114,18 @@ public sealed class NoteDerivedStoreTests : IDisposable
     public async Task MissingLocatorIsRepairedFromAuthoritativeArtifactOnEnsureAndByIdRead()
     {
         var store = Store;
-        var artifact = await store.EnsureArtifactAsync(_owner, _noteId,
+        var materials = new NoteMaterialUploadStore(Options.Create(new NoteMaterialUploadOptions
+            { StorageRoot = _root }));
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var artifact = await store.EnsureArtifactAsync(_owner, material.NoteId,
             NoteDerivedArtifactKind.CompleteRecord, default);
         var locator = Path.Combine(_root, "derived", _owner.ToString("D"), "artifact-index",
             artifact.ArtifactId.ToString("D") + ".json");
         Assert.True(File.Exists(locator));
         File.Delete(locator);
 
-        var repaired = await store.EnsureArtifactAsync(_owner, _noteId,
+        var repaired = await store.EnsureArtifactAsync(_owner, material.NoteId,
             NoteDerivedArtifactKind.CompleteRecord, default);
         Assert.Equal(artifact.ArtifactId, repaired.ArtifactId);
         Assert.True(File.Exists(locator));
@@ -130,6 +134,19 @@ public sealed class NoteDerivedStoreTests : IDisposable
         var byId = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
         Assert.Equal(artifact.ArtifactId, byId.ArtifactId);
         Assert.True(File.Exists(locator));
+
+        var deleted = await materials.SoftDeleteAsync(_owner, material.NoteId);
+        File.Delete(locator);
+        Assert.Equal(artifact.ArtifactId,
+            (await store.GetArtifactAsync(_owner, artifact.ArtifactId, default)).ArtifactId);
+        Assert.True(File.Exists(locator));
+
+        File.Delete(locator);
+        await materials.MarkPurgeStartedAsync(_owner, material.NoteId, deleted.DeletedAt);
+        var error = await Assert.ThrowsAsync<DomainException>(() =>
+            store.GetArtifactAsync(_owner, artifact.ArtifactId, default));
+        Assert.Equal(40901, error.ErrorCode);
+        Assert.False(File.Exists(locator));
     }
 
     [Fact]

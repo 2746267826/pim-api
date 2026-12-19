@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -57,7 +58,7 @@ public sealed partial class LocalFileGrants(IDataProtectionProvider protection, 
             if (await CleanupUploadsAsync(userId, ct) >= 10) throw new DomainException(41301, "未完成上传会话达到 10 个，请完成或等待过期后重试");
             var uploadId = Guid.NewGuid(); var expiry = Now.AddHours(24);
             var directory = UploadDirectory(userId, uploadId); Directory.CreateDirectory(directory);
-            await SaveAsync(Path.Combine(directory, "state.json"), new UploadState(resolved.Id, parent.Path, name, expiry.ToUnixTimeSeconds()), ct);
+            await LocalFileStore.SaveJsonAsync(Path.Combine(directory, "state.json"), new UploadState(resolved.Id, parent.Path, name, expiry.ToUnixTimeSeconds()), ct);
             var token = _uploads.Protect(JsonSerializer.Serialize(new LocalUploadGrant(userId, providerId, uploadId, expiry.ToUnixTimeSeconds()), Json));
             return new RemoteUploadSession(Prefix + "/api/v1/files/local/uploads/" + uploadId.ToString("D") + "?ticket=" + Uri.EscapeDataString(token), expiry);
         }, false, ct);
@@ -110,20 +111,27 @@ public sealed partial class LocalFileGrants(IDataProtectionProvider protection, 
         state = state with { Total = total };
         if (state.SealedHash is null)
         {
-            await SaveAsync(statePath, state, ct);
+            await LocalFileStore.SaveJsonAsync(statePath, state, ct);
             var received = await store.Binaries.AppendUploadAsync(grant.UserId, grant.UploadId, start, buffer.ToArray(), ct);
             if (received < total) return new(null, [$"{received}-"]);
             var source = store.Binaries.ObjectPath(grant.UserId, ManagedBinaryStore.Uploads, grant.UploadId, ManagedBinaryStore.UploadKey);
             await using var stream = File.OpenRead(source);
             state = state with { SealedHash = Convert.ToHexString(await SHA256.HashDataAsync(stream, ct)).ToLowerInvariant() };
-            await SaveAsync(statePath, state, ct);
         }
-        var blob = await store.Binaries.SealUploadAsync(grant.UserId, grant.UploadId, grant.ProviderId, state.SealedHash!, total, ct);
         var mimeTypes = new FileExtensionContentTypeProvider();
         var mime = mimeTypes.TryGetContentType(state.Name, out var detected) ? detected : "application/octet-stream";
-        var item = await store.PublishUploadAsync(grant.UserId, grant.ProviderId, grant.UploadId,
-            state.ParentId, state.ParentPath, state.Name, mime, blob, ct);
-        await SaveAsync(statePath, state with { CompletedId = item.Id }, ct);
+        // Persist the reference before sealing can consume the last staged copy. Purge
+        // takes the same files.lock, then binary.lock, through the catalog publication.
+        var item = await store.TransactionAsync(grant.UserId, grant.ProviderId, async entries =>
+        {
+            if (state.Expires <= Now.ToUnixTimeSeconds()) throw InvalidGrant();
+            await LocalFileStore.SaveJsonAsync(statePath, state, ct);
+            var blob = await store.Binaries.SealUploadAsync(
+                grant.UserId, grant.UploadId, grant.ProviderId, state.SealedHash!, total, ct);
+            return LocalFileStore.PublishUpload(entries, grant.UploadId,
+                state.ParentId, state.ParentPath, state.Name, mime, blob);
+        }, true, ct);
+        await LocalFileStore.SaveJsonAsync(statePath, state with { CompletedId = item.Id }, ct);
         return new(item.Id, null);
     }
 
@@ -133,19 +141,40 @@ public sealed partial class LocalFileGrants(IDataProtectionProvider protection, 
         foreach (var name in new[] { "state.json", "session.lock" }) store.Binaries.CheckPath(Path.Combine(path, name));
         return path;
     }
-    private async Task<int> CleanupUploadsAsync(Guid userId, CancellationToken ct)
+    private static async IAsyncEnumerable<(Guid Id, string Directory, UploadState State)> UploadsAsync(
+        ManagedBinaryStore binaries, Guid userId, [EnumeratorCancellation] CancellationToken ct)
     {
-        var root = Path.Combine(store.Binaries.AccountDirectory(userId), "uploads");
-        store.Binaries.CheckPath(root);
-        if (!Directory.Exists(root)) return 0;
-        var pending = 0;
+        var root = Path.Combine(binaries.AccountDirectory(userId), "uploads");
+        binaries.CheckPath(root);
+        if (!Directory.Exists(root)) yield break;
         foreach (var directory in Directory.EnumerateDirectories(root))
         {
             if (!Guid.TryParseExact(Path.GetFileName(directory), "D", out var id)) continue;
-            var statePath = Path.Combine(UploadDirectory(userId, id), "state.json");
+            var statePath = Path.Combine(directory, "state.json");
+            binaries.CheckPath(statePath);
             if (!File.Exists(statePath)) continue;
             var state = JsonSerializer.Deserialize<UploadState>(await File.ReadAllTextAsync(statePath, ct), Json) ?? throw new InvalidDataException("Invalid upload state");
+            yield return (id, directory, state);
+        }
+    }
+
+    internal static async Task AddPendingUploadReferencesAsync(ManagedBinaryStore binaries,
+        Guid userId, HashSet<string> references, DateTimeOffset now, CancellationToken ct)
+    {
+        await foreach (var (_, _, state) in UploadsAsync(binaries, userId, ct))
+        {
+            if (state.CompletedId is null && state.SealedHash is not null && state.Expires > now.ToUnixTimeSeconds())
+                references.Add(state.SealedHash);
+        }
+    }
+
+    private async Task<int> CleanupUploadsAsync(Guid userId, CancellationToken ct)
+    {
+        var pending = 0;
+        await foreach (var (id, directory, state) in UploadsAsync(store.Binaries, userId, ct))
+        {
             if (state.Expires > Now.ToUnixTimeSeconds()) { if (state.CompletedId is null) pending++; continue; }
+            store.Binaries.CheckPath(Path.Combine(directory, "session.lock"));
             FileStream lease;
             try { lease = new FileStream(Path.Combine(directory, "session.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
             catch (IOException) { continue; }
@@ -164,17 +193,6 @@ public sealed partial class LocalFileGrants(IDataProtectionProvider protection, 
         catch (Exception error) when (error is CryptographicException or JsonException or FormatException or ArgumentException) { throw InvalidGrant(); }
     }
     private static DomainException InvalidGrant() => new(40301, "文件授权已失效，请重新获取链接");
-    private static async Task SaveAsync<T>(string path, T value, CancellationToken ct)
-    {
-        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            { await JsonSerializer.SerializeAsync(stream, value, Json, ct); await stream.FlushAsync(ct); stream.Flush(true); }
-            File.Move(temp, path, true);
-        }
-        finally { if (File.Exists(temp)) File.Delete(temp); }
-    }
     private static async Task<FileStream> LockAsync(string path, CancellationToken ct)
     {
         if (!Directory.Exists(Path.GetDirectoryName(path))) throw new DomainException(40401, "上传会话不存在");

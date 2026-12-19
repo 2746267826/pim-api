@@ -1168,6 +1168,7 @@ public sealed class OutlookCalendarSyncService
     {
         var pageAdded = new List<EventEntity>();
         var pageModified = new List<EventEntity>();
+        var pendingReferences = new Dictionary<EventEntity, string>();
         var pageRead = 0;
         var pageCreated = 0;
         var pageUpdated = 0;
@@ -1197,7 +1198,6 @@ public sealed class OutlookCalendarSyncService
                 var isNew = existing is null;
                 var target = existing ?? new EventEntity();
                 var oldChangeKey = target.OutlookChangeKey;
-                var oldReferencesJson = target.AttachmentReferencesJson;
 
                 // Track existing targets for page rollback before any field
                 // mutation (ApplyGraphEvent / hydration) so an escaped exception
@@ -1246,7 +1246,7 @@ public sealed class OutlookCalendarSyncService
                 }
                 await HydrateAttachmentReferencesAsync(
                     connection, binding, state, target, graphEvent, eventId,
-                    isNew, oldChangeKey, oldReferencesJson, now, ct);
+                    isNew, oldChangeKey, pendingReferences, now, ct);
 
                 if (isNew)
                 {
@@ -1270,7 +1270,7 @@ public sealed class OutlookCalendarSyncService
                     isNew ? "created" : "updated"));
             }
 
-            await _db.SaveChangesAsync(ct);
+            await SaveHydratedEventsAsync(connection.UserId, pendingReferences, ct);
         }
         catch
         {
@@ -1294,6 +1294,16 @@ public sealed class OutlookCalendarSyncService
         state.ProgressMade = true;
     }
 
+    private Task SaveHydratedEventsAsync(Guid userId, Dictionary<EventEntity, string> pendingReferences,
+        CancellationToken ct)
+    {
+        // 后续 Graph 读取可能在同一 DbContext 保存授权状态。附件合并结果留到本页最后
+        // 一次性应用，避免它们绕开日程快照检查，被中途的 SaveChanges 提前提交。
+        foreach (var (target, json) in pendingReferences)
+            target.AttachmentReferencesJson = json;
+        return _attachments.SaveEventChangesAsync(userId, ct);
+    }
+
     private async Task HydrateAttachmentReferencesAsync(
         OutlookConnectionEntity connection,
         OutlookCalendarBindingEntity binding,
@@ -1303,7 +1313,7 @@ public sealed class OutlookCalendarSyncService
         string eventId,
         bool isNew,
         string? oldChangeKey,
-        string oldReferencesJson,
+        Dictionary<EventEntity, string> pendingReferences,
         DateTimeOffset now,
         CancellationToken ct)
     {
@@ -1311,6 +1321,7 @@ public sealed class OutlookCalendarSyncService
             && hasAttachmentsValue.ValueKind is JsonValueKind.True or JsonValueKind.False;
         var hasAttachments = hasAttachmentsProperty && hasAttachmentsValue.ValueKind == JsonValueKind.True;
 
+        var oldReferencesJson = pendingReferences.GetValueOrDefault(target, target.AttachmentReferencesJson);
         var existingReferences = EventFieldCodec.DeserializeAttachments(oldReferencesJson);
         var pimFileReferences = existingReferences
             .Where(reference => string.Equals(reference.Kind, "pimFile", StringComparison.OrdinalIgnoreCase))
@@ -1320,7 +1331,7 @@ public sealed class OutlookCalendarSyncService
         // references, drop outlook ones, and never issue an attachment list request.
         if (hasAttachmentsProperty && !hasAttachments)
         {
-            target.AttachmentReferencesJson = EventFieldCodec.SerializeAttachments(pimFileReferences);
+            pendingReferences[target] = EventFieldCodec.SerializeAttachments(pimFileReferences);
             if (target.OutlookSyncState is AttachmentHydrationPendingState or AttachmentHydratedEmptyState)
                 target.OutlookSyncState = null;
             return;
@@ -1345,7 +1356,7 @@ public sealed class OutlookCalendarSyncService
             var references = await _attachments.GetOutlookAttachmentReferencesAsync(
                 connection.Id, binding.GraphCalendarId, eventId, ct);
             var merged = pimFileReferences.Concat(references).ToList();
-            target.AttachmentReferencesJson = EventFieldCodec.SerializeAttachments(merged);
+            pendingReferences[target] = EventFieldCodec.SerializeAttachments(merged);
             // A successful run owns the attachment state: an empty result is
             // authoritative too, so later unchanged syncs do not refetch.
             if (target.OutlookSyncState != "legacy-unbound")
@@ -1363,7 +1374,6 @@ public sealed class OutlookCalendarSyncService
         }
         catch (Exception ex)
         {
-            target.AttachmentReferencesJson = oldReferencesJson;
             if (target.OutlookSyncState != "legacy-unbound")
                 target.OutlookSyncState = AttachmentHydrationPendingState;
             var (code, message) = ex is GraphRequestException graphException
@@ -1514,6 +1524,7 @@ public sealed class OutlookCalendarSyncService
             .ToListAsync(ct);
 
         var modified = new List<EventEntity>();
+        var pendingReferences = new Dictionary<EventEntity, string>();
         var pendingDeleted = 0;
         var pendingUpdated = 0;
         var pendingChanges = new List<EventChangeSummary>();
@@ -1581,12 +1592,11 @@ public sealed class OutlookCalendarSyncService
                 else
                 {
                     var oldChangeKey = local.OutlookChangeKey;
-                    var oldReferencesJson = local.AttachmentReferencesJson;
                     OutlookEventMapper.ApplyGraphEvent(
                         local, remote.Value, binding.Id, binding.PimCalendarId, connection.Id, generation);
                     await HydrateAttachmentReferencesAsync(
                         connection, binding, state, local, remote.Value, local.OutlookEventId!,
-                        isNew: false, oldChangeKey, oldReferencesJson, now, ct);
+                        isNew: false, oldChangeKey, pendingReferences, now, ct);
                     local.UpdatedAt = now;
                     pendingUpdated++;
                     pendingChanges.Add(new EventChangeSummary(local.OutlookEventId, local.Title, "restored"));
@@ -1594,7 +1604,7 @@ public sealed class OutlookCalendarSyncService
             }
 
             if (modified.Count > 0)
-                await _db.SaveChangesAsync(ct);
+                await SaveHydratedEventsAsync(connection.UserId, pendingReferences, ct);
         }
         catch
         {

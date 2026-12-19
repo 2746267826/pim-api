@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Pim.Api.Endpoints;
 using Pim.Core.Ai;
 using Pim.Core.Common;
 using Pim.Core.Exceptions;
@@ -19,6 +20,7 @@ using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Notes;
 using Pim.UnitTests.Api;
+using Pim.UnitTests.Mcp;
 using Xunit;
 
 namespace Pim.UnitTests.Notes;
@@ -39,6 +41,10 @@ public sealed class NoteProcessingFixture : IDisposable
                 .UseSetting("ManagedStorage:Root", Path.Combine(_root, "managed"))
                 .UseSetting("DataProtection:KeysPath", Path.Combine(_root, "keys"))
                 .ConfigureServices(services => services
+                    // The HTTP fixture uses EF InMemory. Share the request ledger across
+                    // scopes so restore and replay exercise the normal operation store.
+                    .AddSingleton<INoteMcpOperationLedger>(
+                        new NoteMcpOperationStoreTests.MemoryLedger(new NoteMcpOperationOptions()))
                     .AddHttpClient(AiProfileChatClientFactory.ClientName)
                     .ConfigurePrimaryHttpMessageHandler(() => Models)));
 
@@ -1848,6 +1854,52 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         Assert.Equal((Asr: 1, Derived: 1), TaskCounts(owner));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RestoredFirstUploadRequiresManualStartEvenWhenRecycleWasInterrupted(
+        bool interrupted)
+    {
+        var owner = await OwnerAsync("first-upload-recycle");
+        using var client = AuthRegistrationTestHost.Authed(host.Factory, owner.AccessToken);
+        _ = await ConfigureAsync(client, auto: true);
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: true);
+        using var scope = host.Factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var materials = services.GetRequiredService<NoteMaterialUploadStore>();
+        var recycle = services.GetRequiredService<NativeNoteRecycleService>();
+        var processing = services.GetRequiredService<NoteProcessingStore>();
+        var processingId = NoteProcessingIdentity.Processing(owner.UserId, material.VersionId);
+        await materials.BeginAsync(owner.UserId, material.Request);
+        Assert.Null(await processing.TryReadAsync(owner.UserId, processingId, CancellationToken.None));
+
+        // A crash after the ledger write can leave the first upload without a stop record.
+        var deleted = interrupted
+            ? await materials.SoftDeleteAsync(owner.UserId, material.NoteId)
+            : await recycle.SoftDeleteAsync(owner.UserId, material.NoteId);
+        if (!interrupted)
+            Assert.True((await processing.ReadAsync(owner.UserId, processingId, CancellationToken.None)).RecycleStopped);
+
+        Assert.True((await recycle.RestoreAsync(owner.UserId, material.NoteId, deleted.DeletedAt)).Changed);
+        Assert.False((await recycle.RestoreAsync(owner.UserId, material.NoteId)).Changed);
+        var stalePurge = await Assert.ThrowsAsync<DomainException>(() =>
+            recycle.PurgeAsync(owner.UserId, material.NoteId, deleted.DeletedAt));
+        Assert.Equal(40901, stalePurge.ErrorCode);
+        await NoteDerivedFixture.UploadAsync(materials, owner.UserId, material);
+        await CompleteMaterialAsync(owner, client, withAudio: true, existing: material);
+        await services.GetRequiredService<NoteProcessingDispatchJob>().RunAsync(CancellationToken.None);
+
+        var pending = await StatusAsync(client, material.NoteId, material.VersionId);
+        Assert.True(pending.ResumePending);
+        Assert.True(pending.ManualStartAvailable);
+        Assert.False(pending.AutoStarted);
+        Assert.Equal((Asr: 0, Derived: 0), TaskCounts(owner));
+        Assert.Equal(0, await AiCallCountAsync(owner.UserId));
+        var started = await StartAsync(client, material);
+        Assert.False(started.ResumePending);
+        Assert.Equal((Asr: 1, Derived: 1), TaskCounts(owner));
+    }
+
     [Fact]
     public async Task RecycleStopsQueuedProcessing_AndRestoreRequiresExplicitManualResume()
     {
@@ -1864,13 +1916,13 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         var asrTaskId = started.Asr.TaskId!.Value;
         var derivedTaskId = started.Derived.TaskId!.Value;
 
-        var materials = host.Factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         using var scope = host.Factory.Services.CreateScope();
-        var processing = scope.ServiceProvider.GetRequiredService<NoteProcessingService>();
+        var materials = host.Factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         var processingStore = scope.ServiceProvider.GetRequiredService<NoteProcessingStore>();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-        await processing.StopForRecycleAsync(owner.UserId, material.NoteId,
-            [material.VersionId], CancellationToken.None);
+
+        var recycleResponse = await client.DeleteAsync($"/api/v1/native-notes/{material.NoteId}");
+        Assert.Equal(HttpStatusCode.OK, recycleResponse.StatusCode);
 
         var stoppedRecord = await processingStore.ReadAsync(owner.UserId,
             started.ProcessingId, CancellationToken.None);
@@ -1888,9 +1940,15 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         Assert.DoesNotContain(stoppedDerived.Steps,
             step => step.Current.Status == "Queued");
 
-        await materials.RecycleAsync(owner.UserId, material.NoteId, null);
         var startWhileRecycled = await client.PostAsJsonAsync(Processing + "/start",
-            new StartNoteProcessingRequest(material.NoteId, material.VersionId, null!));
+            new StartNoteProcessingRequest(material.NoteId, material.VersionId,
+                new NoteProcessingConsent(
+                    NoteProcessingAuthorizationPurpose.NativeNoteProcessing,
+                    NoteProcessingAuthorizationPurpose.MaterialScope,
+                    NoteProcessingAuthorizationRules.CostNotice,
+                    PossibleChargeAcknowledged: true,
+                    Confirmed: true,
+                    AuthorizationRevision: Guid.NewGuid())));
         Assert.Equal(HttpStatusCode.Conflict, startWhileRecycled.StatusCode);
         Assert.Equal(40901, (await startWhileRecycled.Content.ReadFromJsonAsync<ApiResponse<string>>())!
             .Code);
@@ -1935,8 +1993,28 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         Assert.Equal(0, host.Models.Calls);
         Assert.Equal(0, await AiCallCountAsync(owner.UserId));
 
-        await materials.RestoreAsync(owner.UserId, material.NoteId, null);
-        await processing.MarkRestoredAsync(owner.UserId, material.NoteId, CancellationToken.None);
+        var recycleBinPage = await Data<UnifiedRecycleBinPageDto>(await client.GetAsync(
+            "/api/v1/recycle-bin?domain=notes"));
+        var deletedNote = Assert.Single(recycleBinPage.Items, item => item.Id == material.NoteId);
+        Assert.NotNull(deletedNote.Revision);
+        var restoreRequest = new UnifiedRecycleBinRestoreRequest([
+            new UnifiedRecycleBinRestoreItem(deletedNote.Domain, deletedNote.Type,
+                deletedNote.Id, deletedNote.Revision, Guid.NewGuid())
+        ]);
+        var restoreResponse = await client.PostAsJsonAsync("/api/v1/recycle-bin/restore", restoreRequest);
+        Assert.Equal(HttpStatusCode.OK, restoreResponse.StatusCode);
+        var restoreReceipt = await Data<UnifiedRecycleBinRestoreResponse>(restoreResponse);
+        var restoreResult = Assert.Single(restoreReceipt.Results);
+        Assert.True(restoreResult.Status == "succeeded",
+            $"Restore status was '{restoreResult.Status}': {restoreResult.Message}");
+        Assert.False(restoreResult.Replayed);
+        var replayReceipt = await Data<UnifiedRecycleBinRestoreResponse>(
+            await client.PostAsJsonAsync("/api/v1/recycle-bin/restore", restoreRequest));
+        var replayResult = Assert.Single(replayReceipt.Results);
+        Assert.True(replayResult.Replayed);
+        Assert.Equal(deletedNote.Id, replayResult.Id);
+        Assert.Equal("succeeded", replayResult.Status);
+        Assert.StartsWith(restoreResult.Message, replayResult.Message);
         var restoredRecord = await processingStore.ReadAsync(owner.UserId,
             started.ProcessingId, CancellationToken.None);
         Assert.False(restoredRecord.RecycleStopped);

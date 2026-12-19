@@ -59,6 +59,67 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/recycle-bin/purge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["RecycleBinPurgeRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["RecycleBinBatchReceiptDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/recycle-bin/restore": {
         parameters: {
             query?: never;
@@ -375,6 +436,54 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        RecycleBinBatchReceiptDto: {
+            action: string;
+            /** Format: int32 */
+            failed: number;
+            items: components["schemas"]["RecycleBinItemResultDto"][];
+            /** Format: uuid */
+            operationId?: string | null;
+            /** Format: uuid */
+            receiptId: string;
+            /** Format: int32 */
+            sourcePending: number;
+            /** Format: int32 */
+            succeeded: number;
+        };
+        RecycleBinBatchReceiptDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["RecycleBinBatchReceiptDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        RecycleBinItemRef: {
+            domain: string;
+            /** Format: date-time */
+            expectedDeletedAt: string;
+            /** Format: uuid */
+            id: string;
+        };
+        RecycleBinItemResultDto: {
+            action: string;
+            domain: string;
+            /** Format: int32 */
+            errorCode?: number | null;
+            /** Format: uuid */
+            id: string;
+            /** Format: int32 */
+            index: number;
+            message?: string | null;
+            source?: string | null;
+            status: string;
+            title: string;
+        };
+        RecycleBinPurgeRequest: {
+            items: components["schemas"]["RecycleBinItemRef"][];
+            /** Format: uuid */
+            operationId: string;
+        };
         SearchEventOccurrence: {
             /** Format: uuid */
             eventId: string;
@@ -488,9 +597,13 @@ export interface components {
             /** Format: int32 */
             affectedCount: number;
             domain: string;
+            /** Format: date-time */
+            expectedDeletedAt?: string | null;
             /** Format: uuid */
             id: string;
             location?: string | null;
+            /** Format: uuid */
+            providerId?: string | null;
             /** Format: date-time */
             recycledAt?: string | null;
             restoreScope?: string | null;

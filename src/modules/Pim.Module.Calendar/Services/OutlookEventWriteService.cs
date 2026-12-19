@@ -475,7 +475,7 @@ public sealed class OutlookEventWriteService
             throw new DomainException(02009, "日历不匹配。");
 
         var draftPimFileReferences = await ValidateDraftPimFileReferencesAsync(
-            userId, request.Draft.AttachmentReferences, ct);
+            userId, request.Draft.AttachmentReferences, originalJson: null, ct);
 
         var batch = NewBatch(userId, connection.Id, binding.Id, binding.Name, "create");
         _db.Set<OutlookSyncBatchEntity>().Add(batch);
@@ -577,7 +577,7 @@ public sealed class OutlookEventWriteService
             operation.UpdatedAt = now;
             SetBatchSummary(batch, binding.Name, "create", "completed", localEvent.Id, localEvent.Title,
                 1, 0, 0, 0, binding.Id, steps);
-            await _db.SaveChangesAsync(CancellationToken.None);
+            await _attachments.SaveEventChangesAsync(userId, CancellationToken.None);
         }
         catch (Exception ex)
         {
@@ -604,9 +604,6 @@ public sealed class OutlookEventWriteService
             throw new DomainException(02009, "日历不匹配。");
         if (request.Scope is not ("instance" or "series"))
             throw new DomainException(02009, "Scope 必须是 instance 或 series。");
-
-        var draftPimFileReferences = await ValidateDraftPimFileReferencesAsync(
-            userId, request.Draft.AttachmentReferences, ct);
 
         WriteTarget target;
         try
@@ -639,6 +636,11 @@ public sealed class OutlookEventWriteService
                 remoteWriteAttempted: false);
         }
         var localEvent = target.LocalEvent;
+        var originalAttachmentReferences = request.Scope == "series"
+            ? await FindSeriesWriteTargetAttachmentReferencesAsync(binding.Id, target.GraphTargetId, ct)
+            : target.ValidationEntity.AttachmentReferencesJson;
+        var draftPimFileReferences = await ValidateDraftPimFileReferencesAsync(
+            userId, request.Draft.AttachmentReferences, originalAttachmentReferences, ct);
         ValidateUpdateAllDayDates(target.ValidationEntity, request.Draft);
 
         operation.EventId = localEvent.Id;
@@ -862,7 +864,7 @@ public sealed class OutlookEventWriteService
             operation.UpdatedAt = operation.CompletedAt.Value;
             SetBatchSummary(batch, binding.Name, "update", "completed",
                 targetEntity.Id, targetEntity.Title, 0, 1, 0, 0, binding.Id, steps);
-            await _db.SaveChangesAsync(CancellationToken.None);
+            await _attachments.SaveEventChangesAsync(userId, CancellationToken.None);
 
             await AuditSuccessAsync(
                 userId, operation.UndoOfOperationId is null ? "outlook.event.update" : "outlook.event.undo",
@@ -1887,6 +1889,7 @@ public sealed class OutlookEventWriteService
     private async Task<IReadOnlyList<EventAttachmentReferenceDto>?> ValidateDraftPimFileReferencesAsync(
         Guid userId,
         IReadOnlyList<EventAttachmentReferenceDto>? references,
+        string? originalJson,
         CancellationToken ct)
     {
         if (references is null)
@@ -1894,10 +1897,16 @@ public sealed class OutlookEventWriteService
         var pimFileReferences = references
             .Where(reference => string.Equals(reference.Kind, "pimFile", StringComparison.OrdinalIgnoreCase))
             .ToList();
-        foreach (var reference in pimFileReferences)
-            await _attachments.ValidatePimFileReferenceAsync(userId, reference, ct);
+        await _attachments.ValidateNewPimFilesAsync(userId, pimFileReferences, originalJson, ct);
         return pimFileReferences;
     }
+
+    private Task<string?> FindSeriesWriteTargetAttachmentReferencesAsync(
+        Guid bindingId, string graphEventId, CancellationToken ct)
+        => _db.Set<EventEntity>().IgnoreQueryFilters()
+            .Where(evt => evt.OutlookCalendarBindingId == bindingId && evt.OutlookEventId == graphEventId)
+            .Select(evt => evt.AttachmentReferencesJson)
+            .FirstOrDefaultAsync(ct);
 
     private static string MergeAttachmentReferences(
         IReadOnlyList<EventAttachmentReferenceDto>? pimFileReferences,
@@ -2518,6 +2527,12 @@ public sealed class OutlookEventWriteService
             _db.ChangeTracker.Clear();
             var persistedOperation = await _db.Set<OutlookWritebackOperationEntity>()
                 .FirstOrDefaultAsync(o => o.Id == operationRecord.Id, CancellationToken.None);
+            if (persistedOperation is { State: "completed" })
+            {
+                // The local transaction may have committed even if its acknowledgement
+                // was lost. Its durable completed ledger is the writeback commit marker.
+                return ReplayCached(persistedOperation);
+            }
             var persistedBatch = await _db.Set<OutlookSyncBatchEntity>()
                 .FirstOrDefaultAsync(b => b.Id == batch.Id, CancellationToken.None);
             if (persistedOperation is not null)

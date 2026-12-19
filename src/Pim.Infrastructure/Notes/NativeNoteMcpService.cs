@@ -19,6 +19,7 @@ public sealed class NativeNoteMcpService(
     NoteProcessingService processing,
     NoteDerivedService derived,
     NoteMcpOperationStore operations,
+    NativeNoteRecycleService recycle,
     ICurrentUserService user,
     TimeProvider? clock = null)
 {
@@ -360,13 +361,12 @@ public sealed class NativeNoteMcpService(
                 var before = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
                 CheckRevision(before, request.ExpectedRevision);
                 var status = before.Status;
-                if (status != "Recycled")
-                {
-                    var versionIds = await materials.ListNoteVersionIdsAsync(owner, noteId, lockedCt);
-                    await processing.StopForRecycleAsync(owner, noteId, versionIds, lockedCt);
-                }
-                var result = await materials.RecycleAsync(owner, noteId,
-                    request.ExpectedRevision, lockedCt);
+                await recycle.SoftDeleteAsync(owner, noteId, request.ExpectedRevision, lockedCt);
+                var after = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
+                var result = new NativeNoteMcpRecycleDto(
+                    after.Status,
+                    after.Revision,
+                    after.UpdatedAt);
                 return new NativeNoteMcpOperationResultDto<NativeNoteMcpRecycleDto>(
                     new NativeNoteMcpReceiptDto(
                         NoteMcpOperationStore.BuildOperationId(owner, operation, request.RequestId),
@@ -397,9 +397,19 @@ public sealed class NativeNoteMcpService(
             new { noteId, ExpectedRevision = request.ExpectedRevision },
             async lockedCt =>
             {
-                var result = await materials.RestoreAsync(owner, noteId,
-                    request.ExpectedRevision, lockedCt);
-                await processing.MarkRestoredAsync(owner, noteId, lockedCt);
+                var before = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
+                CheckRevision(before, request.ExpectedRevision);
+                var deleted = await materials.GetDeletedAsync(owner, noteId, lockedCt);
+                await recycle.RestoreAsync(
+                    owner, noteId, deleted?.DeletedAt, request.ExpectedRevision, lockedCt);
+                var after = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
+                var message = after.CurrentVersionId is null && after.Versions.Any(item => item.Phase == "Uploading")
+                    ? "笔记已恢复，上传进度已保留，请手动继续上传"
+                    : "笔记已恢复为可用状态；此前停止的处理不会自动继续，请手动确认后继续";
+                var result = new NativeNoteMcpRecycleDto(
+                    after.Status,
+                    after.Revision,
+                    after.UpdatedAt);
                 return new NativeNoteMcpOperationResultDto<NativeNoteMcpRecycleDto>(
                     new NativeNoteMcpReceiptDto(
                         NoteMcpOperationStore.BuildOperationId(owner, operation, request.RequestId),
@@ -409,7 +419,7 @@ public sealed class NativeNoteMcpService(
                         "applied",
                         false,
                         _clock.GetUtcNow(),
-                        "笔记已恢复为可用状态；此前停止的处理不会自动继续，请手动确认后继续"),
+                        message),
                     result);
             },
             ct);

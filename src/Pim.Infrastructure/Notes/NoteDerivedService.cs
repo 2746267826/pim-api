@@ -47,6 +47,7 @@ public sealed class NoteDerivedService(
             throw Invalid("派生任务或材料版本标识无效");
         if (request.ExpectedUserId != owner)
             throw new DomainException(40301, "账号已改变，请重新核对材料和目标");
+        await materials.EnsureVersionNoteActiveAsync(owner, request.VersionId, ct);
         var version = await materials.GetAsync(owner, request.VersionId, ct);
         if (version.Upload.Phase == "Uploading")
             throw Conflict("请先上传完整固定材料，再生成派生稿");
@@ -112,29 +113,29 @@ public sealed class NoteDerivedService(
     public async Task<IReadOnlyList<NoteDerivedTaskDto>> ListAsync(Guid? noteId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        var states = await store.ListTasksAsync(owner, noteId, ct);
+        var states = await materials.FilterReadableTasksAsync(owner,
+            await store.ListTasksAsync(owner, noteId, ct), task => task.NoteId, ct);
         var result = new List<NoteDerivedTaskDto>(states.Count);
         foreach (var state in states) result.Add(await DescribeAsync(state, ct));
-        return result;
+        return await materials.FilterReadableTasksAsync(owner, result, task => task.NoteId, ct);
     }
 
     public async Task<NoteDerivedTaskDto> GetAsync(Guid taskId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        var before = await store.ReadTaskAsync(owner, taskId, ct);
-        if (await materials.GetMcpNoteStatusAsync(owner, before.NoteId, ct) == "Active")
-            await job.ReconcileAsync(owner, taskId, ct);
-        return await DescribeAsync(await store.ReadTaskAsync(owner, taskId, ct), ct);
+        await job.ReconcileAsync(owner, taskId, ct);
+        var task = await DescribeAsync(await store.ReadTaskAsync(owner, taskId, ct), ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, task.NoteId, ct);
+        return task;
     }
 
     public async Task<NoteDerivedTaskReceiptDto> ReceiptAsync(Guid taskId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        var before = await store.ReadTaskAsync(owner, taskId, ct);
-        if (await materials.GetMcpNoteStatusAsync(owner, before.NoteId, ct) == "Active")
-            await job.ReconcileAsync(owner, taskId, ct);
-        return NoteResponsePrivacy.RedactReceipt(
-            await job.ReceiptAsync(owner, taskId, ct), _includeDiagnostics);
+        await job.ReconcileAsync(owner, taskId, ct);
+        var receipt = await job.ReceiptAsync(owner, taskId, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, receipt.NoteId, ct);
+        return NoteResponsePrivacy.RedactReceipt(receipt, _includeDiagnostics);
     }
 
     public async Task<NoteDerivedStepsDto> StepsAsync(Guid taskId, int offset, int limit, CancellationToken ct)
@@ -143,6 +144,7 @@ public sealed class NoteDerivedService(
         if (offset < 0 || limit is < 1 or > 100)
             throw Invalid("派生步骤分页范围无效，单页最多100步");
         var state = await store.ReadTaskAsync(owner, taskId, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, state.NoteId, ct);
         var steps = new NoteDerivedStepsDto(state.Steps.Count, offset, state.Steps.Skip(offset).Take(limit)
             .Select(NoteDerivedStore.DescribeStep).ToArray());
         return NoteResponsePrivacy.RedactSteps(steps, _includeDiagnostics);
@@ -157,19 +159,7 @@ public sealed class NoteDerivedService(
     internal async Task<NoteDerivedTaskDto> StopForOwnerAsync(Guid owner, Guid taskId,
         CancellationToken ct)
     {
-        var state = await store.UpdateTaskAsync(owner, taskId, current =>
-        {
-            current.StopRequested = true;
-            // Stop is a durable checkpoint, not just a queue hint. Cancel work that has not
-            // started so no dispatcher can enqueue it after a restore; an in-flight step is
-            // stopped by the job's post-call checkpoint.
-            foreach (var step in current.Steps.Where(step => step.Current.Status == "Queued"))
-            {
-                step.Current.Status = "Cancelled";
-                step.Current.ErrorCode = "stopped_by_user";
-                step.Current.ErrorMessage = "任务已停止，此步骤尚未发送";
-            }
-        }, ct);
+        var state = await store.StopTaskAsync(owner, taskId, ct);
         return await DescribeAsync(state, ct);
     }
 
@@ -181,15 +171,31 @@ public sealed class NoteDerivedService(
     internal async Task<NoteDerivedTaskDto> ResumeForOwnerAsync(Guid owner, Guid taskId,
         CancellationToken ct)
     {
+        using var lease = store.TryRunLease(owner, taskId)
+            ?? throw Conflict("派生任务仍在执行，请等待原请求核对完成后再继续");
         var before = await store.ReadTaskAsync(owner, taskId, ct);
+        await materials.EnsureNoteActiveAsync(owner, before.NoteId, ct);
+        if (before.Steps.Any(step => step.Current.Status is "Running" or "Unknown"))
+            await job.ReconcileLockedAsync(owner, taskId, ct);
         var state = await store.UpdateCanonicalInitialTaskAsync(owner, taskId,
             before.Request.VersionId, current =>
         {
+            if (current.Steps.Any(step => step.Current.Status is "Running" or "Unknown"))
+                throw Conflict("派生请求结果尚未确认，请核对原回执后再继续或明确重试");
             current.StopRequested = false;
             foreach (var step in current.Steps.Where(step =>
                          step.Current.Status == "Cancelled" &&
                          step.Current.ErrorCode == "stopped_by_user"))
             {
+                // A rejected dispatch can already have a durable cancelled receipt. Reusing
+                // that request ID would replay the cancellation instead of sending the step.
+                if (step.Current.LogId.HasValue)
+                {
+                    if (step.Attempts.Count >= 10)
+                        throw new DomainException(41301, "单步尝试次数已达10次，原结果保留");
+                    step.Attempts.Add(new());
+                    continue;
+                }
                 step.Current.Status = "Queued";
                 step.Current.ErrorCode = null;
                 step.Current.ErrorMessage = null;
@@ -219,6 +225,8 @@ public sealed class NoteDerivedService(
         using var lease = store.TryRunLease(owner, taskId);
         if (lease is null)
             throw Conflict("派生任务正在执行，请先核对当前回执状态");
+        var observed = await store.ReadTaskAsync(owner, taskId, ct);
+        await materials.EnsureNoteActiveAsync(owner, observed.NoteId, ct);
         await job.ReconcileLockedAsync(owner, taskId, ct);
 
         var before = await store.ReadTaskAsync(owner, taskId, ct);
@@ -244,6 +252,8 @@ public sealed class NoteDerivedService(
             }
             if (state.Revision != request.ExpectedRevision)
                 throw Conflict("任务进度已变化，请刷新后核对");
+            if (state.StopRequested && state.Steps.Any(step => step.Current.Status == "Running"))
+                throw Conflict("派生任务仍在执行，请等待原请求核对完成后再继续");
             var selected = request.StepKeys.ToHashSet(StringComparer.Ordinal);
             foreach (var key in request.StepKeys)
             {
@@ -308,26 +318,30 @@ public sealed class NoteDerivedService(
     {
         var owner = await RequireActiveOwnerAsync(ct);
         if (noteId == Guid.Empty) throw Invalid("笔记标识无效");
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, noteId, ct);
         var artifacts = await store.ListArtifactsAsync(owner, noteId, ct);
         var result = new List<NoteDerivedArtifactDto>(artifacts.Count);
         foreach (var artifact in artifacts)
             result.Add(NoteResponsePrivacy.RedactArtifact(
-                await store.DescribeArtifactAsync(owner, artifact.ArtifactId, ct), _includeDiagnostics));
+                await store.DescribeArtifactAsync(owner, artifact, ct), _includeDiagnostics));
         return result;
     }
 
     public async Task<NoteDerivedArtifactDto> GetArtifactAsync(Guid artifactId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        return NoteResponsePrivacy.RedactArtifact(
-            await store.DescribeArtifactAsync(owner, artifactId, ct), _includeDiagnostics);
+        var artifact = await store.DescribeArtifactAsync(owner, artifactId, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, artifact.NoteId, ct);
+        return NoteResponsePrivacy.RedactArtifact(artifact, _includeDiagnostics);
     }
 
     public async Task<NoteDerivedVersionDto> GetVersionAsync(Guid artifactId, Guid versionId, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
+        var artifact = await store.GetArtifactAsync(owner, artifactId, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, artifact.NoteId, ct);
         return NoteResponsePrivacy.RedactVersion(
-            await store.GetVersionAsync(owner, artifactId, versionId, ct), _includeDiagnostics);
+            await store.GetVersionAsync(owner, artifact, versionId, ct), _includeDiagnostics);
     }
 
     public async Task<NoteDerivedMutationDto> SaveManualRevisionAsync(Guid artifactId,
