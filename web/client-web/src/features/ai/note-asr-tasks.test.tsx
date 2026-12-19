@@ -92,7 +92,7 @@ it('groups transcript pages by recording and joins later segments into the same 
   expect((await screen.findByLabelText('录音2转写')).textContent).toContain('另一段录音的内容')
 
   await userEvent.click(screen.getByRole('button', { name: '加载更多转写' }))
-  expect(await screen.findByText('第一段录音的后续内容')).toBeTruthy()
+  await waitFor(() => expect(screen.getByLabelText('录音1转写').textContent).toContain('第一段录音的后续内容'))
   expect(screen.getByLabelText('录音1转写').textContent).toContain('录音内容1')
 
   const refreshedNextPage = { ...nextPage, transcript: '第一段录音刷新后的内容' }
@@ -102,7 +102,7 @@ it('groups transcript pages by recording and joins later segments into the same 
     items: offset === 0 ? firstPage : [refreshedNextPage],
   }))
   await qc.invalidateQueries({ queryKey: ['ai', owner, 'note-asr-owner', task.taskId, 'segments'] })
-  expect(await screen.findByText('第一段录音刷新后的内容')).toBeTruthy()
+  await waitFor(() => expect(screen.getByLabelText('录音1转写').textContent).toContain('第一段录音刷新后的内容'))
   expect(api.noteAsrSegments.mock.calls.some(([taskId, offset]) => taskId === task.taskId && offset === 10)).toBe(true)
 })
 
