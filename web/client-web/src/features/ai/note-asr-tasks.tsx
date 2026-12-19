@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query'
 import { Button, Card, EmptyState, Label, Select, Skeleton, StatusBadge } from '@/components/ui'
 import { formatTime } from '@/lib/datetime'
 import { aiApi, type Model, type ModelSettings, type NoteAsrSegments, type NoteAsrStart, type NoteAsrTask } from './api'
@@ -125,33 +125,47 @@ export function TaskDetail({ id, userId, serverBinding, prefix, showDetail, show
   showDetail?: (id: string) => void
   showVersionDetails?: boolean
 }) {
-  const qc = useQueryClient(), [loadedSegments, setLoadedSegments] = useState<NoteAsrSegment[]>([]), [selected, setSelected] = useState<number[]>([]), [approved, setApproved] = useState(''), [busy, setBusy] = useState(false), [loadingMore, setLoadingMore] = useState(false), [message, setMessage] = useState('')
+  const qc = useQueryClient(), [selected, setSelected] = useState<number[]>([]), [approved, setApproved] = useState(''), [busy, setBusy] = useState(false), [message, setMessage] = useState('')
   const task = useQuery({ queryKey: [...prefix, id], queryFn: ({ signal }) => aiApi.noteAsrTask(id, signal), refetchInterval: 5000 })
-  const segments = useQuery({ queryKey: [...prefix, id, 'segments', 0], queryFn: ({ signal }) => aiApi.noteAsrSegments(id, 0, signal), refetchInterval: 5000 })
-  const displayedSegments = mergeSegments(loadedSegments, segments.data?.items ?? [])
+  const segmentQueryKey = [...prefix, id, 'segments']
+  const segments = useInfiniteQuery({
+    queryKey: segmentQueryKey,
+    queryFn: ({ pageParam, signal }) => aiApi.noteAsrSegments(id, pageParam, signal),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage) => {
+      const nextOffset = lastPage.offset + lastPage.items.length
+      return nextOffset < lastPage.total ? nextOffset : undefined
+    },
+    refetchInterval: 5000,
+  })
+  const displayedSegments = mergeSegments(...(segments.data?.pages.map((page) => page.items) ?? []))
   const recordings = groupSegmentsByRecording(displayedSegments)
   const approvalKey = `${task.data?.revision}/${selected.join(',')}`
   async function change(action: (task: NoteAsrTask) => Promise<NoteAsrTask>) {
     if (!task.data || busy) return
     setBusy(true); setMessage('')
-    try { await action(task.data); setSelected([]); setApproved(''); setLoadedSegments([]); await qc.invalidateQueries({ queryKey: prefix }) }
+    try { await action(task.data); setSelected([]); setApproved(''); await qc.invalidateQueries({ queryKey: prefix }) }
     catch (error) { setMessage((showVersionDetails ? errorText(error) : '操作状态未确认，请刷新核对') + '。请先刷新核对，恢复操作不会自动重发。') }
     finally { setBusy(false) }
   }
   async function loadMoreSegments() {
-    if (!segments.data || loadingMore || displayedSegments.length >= segments.data.total) return
-    setLoadingMore(true); setMessage('')
+    if (!segments.hasNextPage || segments.isFetchingNextPage) return
+    setMessage('')
     try {
-      const page = await aiApi.noteAsrSegments(id, displayedSegments.length)
-      if (!page.items.length && displayedSegments.length < page.total) {
-        setMessage('后续转写暂时无法读取，请重试加载。')
+      const result = await segments.fetchNextPage({ cancelRefetch: false })
+      if (result.isFetchNextPageError) {
+        setMessage((showVersionDetails ? errorText(result.error) : '转写暂时无法读取') + '。请重试加载，页面不会重新发送转写任务。')
         return
       }
-      setLoadedSegments((current) => mergeSegments(current, page.items))
+      const page = result.data?.pages.at(-1)
+      if (page && !page.items.length && displayedSegments.length < page.total) {
+        qc.setQueryData<InfiniteData<NoteAsrSegments, number>>(segmentQueryKey, (current) => current
+          ? { pages: current.pages.slice(0, -1), pageParams: current.pageParams.slice(0, -1) }
+          : current)
+        setMessage('后续转写暂时无法读取，请重试加载。')
+      }
     } catch (error) {
       setMessage((showVersionDetails ? errorText(error) : '转写暂时无法读取') + '。请重试加载，页面不会重新发送转写任务。')
-    } finally {
-      setLoadingMore(false)
     }
   }
   return <Card className="space-y-4 p-5"><h2 className="text-sm font-semibold text-text-1">录音转写结果与恢复</h2>
@@ -188,9 +202,9 @@ export function TaskDetail({ id, userId, serverBinding, prefix, showDetail, show
           </div></details>
         </section>
       })}</div>
-      {segments.data && displayedSegments.length < segments.data.total && <div className="space-y-2">
+      {segments.hasNextPage && <div className="space-y-2">
         <p className="text-xs text-text-3">还有转写内容未显示。继续加载后，会自动合并到对应录音。</p>
-        <Button size="sm" variant="secondary" disabled={loadingMore} onClick={() => void loadMoreSegments()}>{loadingMore ? '正在加载转写…' : '加载更多转写'}</Button>
+        <Button size="sm" variant="secondary" disabled={segments.isFetchingNextPage} onClick={() => void loadMoreSegments()}>{segments.isFetchingNextPage ? '正在加载转写…' : '加载更多转写'}</Button>
       </div>}
       {selected.length > 0 && <div className="space-y-3 rounded-ctl border border-border p-3"><p className="break-all text-xs text-text-2">
         {task.data.destination

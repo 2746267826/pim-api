@@ -94,7 +94,16 @@ it('groups transcript pages by recording and joins later segments into the same 
   await userEvent.click(screen.getByRole('button', { name: '加载更多转写' }))
   expect(await screen.findByText('第一段录音的后续内容')).toBeTruthy()
   expect(screen.getByLabelText('录音1转写').textContent).toContain('录音内容1')
-  expect(api.noteAsrSegments).toHaveBeenCalledWith(task.taskId, 10)
+
+  const refreshedNextPage = { ...nextPage, transcript: '第一段录音刷新后的内容' }
+  api.noteAsrSegments.mockImplementation(async (_taskId: string, offset: number) => ({
+    total: 11,
+    offset,
+    items: offset === 0 ? firstPage : [refreshedNextPage],
+  }))
+  await qc.invalidateQueries({ queryKey: ['ai', owner, 'note-asr-owner', task.taskId, 'segments'] })
+  expect(await screen.findByText('第一段录音刷新后的内容')).toBeTruthy()
+  expect(api.noteAsrSegments.mock.calls.some(([taskId, offset]) => taskId === task.taskId && offset === 10)).toBe(true)
 })
 
 it('keeps a lost start intent and looks it up without allocating another call', async () => {
