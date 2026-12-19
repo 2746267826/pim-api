@@ -4,7 +4,7 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { NoteAsrTasks, TaskDetail } from './note-asr-tasks'
-import type { AsrPreset, Model, ModelSettings, NoteAsrTask } from './api'
+import type { AsrPreset, Model, ModelSettings, NoteAsrSegments, NoteAsrTask } from './api'
 
 const api = vi.hoisted(() => ({
   noteAsrSources: vi.fn(), noteAsrTasks: vi.fn(), asrPresets: vi.fn(), noteAsrStart: vi.fn(),
@@ -57,10 +57,44 @@ it('binds fixed material, identity and destination consent, with no sending befo
   expect((screen.getByRole('button', { name: '开始后台转写' }) as HTMLButtonElement).disabled).toBe(true)
   await userEvent.click(screen.getByRole('checkbox', { name: '确认将该固定版本的全部录音发送至上述模型' }))
   await userEvent.click(screen.getByRole('button', { name: '开始后台转写' }))
-  await screen.findByLabelText('第1片转写')
+  await screen.findByLabelText('录音1转写')
   expect(api.noteAsrStart).toHaveBeenCalledOnce()
   expect(api.noteAsrStart.mock.calls[0]?.[0]).toEqual(expect.objectContaining({ expectedUserId: owner, versionId: version, consent: task.destination }))
   expect(screen.getByText('保留成功分片原文')).toBeTruthy()
+})
+
+it('groups transcript pages by recording and joins later segments into the same transcript', async () => {
+  const makeSegment = (index: number, recordingId: string, transcript: string): NoteAsrSegments['items'][number] => ({
+    index, recordingId, recordingSegment: 1, chunkIndex: index + 1, sourceFileIndex: index,
+    sourcePath: 'recordings/source-' + index + '.wav', sourceSha256: 'a'.repeat(64), sourceOffsetSamples: 0,
+    recordingOffsetSamples: index * 960000, timelineOffsetSamples: index * 960000, samples: 960000,
+    status: 'Succeeded', transcript, attempts: [],
+  })
+  const firstPage = Array.from({ length: 10 }, (_, index) => makeSegment(
+    index,
+    index === 9 ? version : id,
+    index === 9 ? '另一段录音的内容' : '录音内容' + (index + 1),
+  ))
+  const nextPage = makeSegment(10, id, '第一段录音的后续内容')
+  api.noteAsrSegments.mockImplementation(async (_taskId: string, offset: number) => ({
+    total: 11,
+    offset,
+    items: offset === 0 ? firstPage : [nextPage],
+  }))
+
+  render(<QueryClientProvider client={qc}>
+    <TaskDetail id={task.taskId} userId={owner} serverBinding="https://synthetic.invalid" prefix={['ai', owner, 'note-asr-owner']} />
+  </QueryClientProvider>)
+
+  const firstTranscript = await screen.findByLabelText('录音1转写')
+  expect(firstTranscript.textContent).toContain('录音内容1')
+  expect(firstTranscript.textContent).toContain('录音内容9')
+  expect((await screen.findByLabelText('录音2转写')).textContent).toContain('另一段录音的内容')
+
+  await userEvent.click(screen.getByRole('button', { name: '加载更多转写' }))
+  expect(await screen.findByText('第一段录音的后续内容')).toBeTruthy()
+  expect(screen.getByLabelText('录音1转写').textContent).toContain('录音内容1')
+  expect(api.noteAsrSegments).toHaveBeenCalledWith(task.taskId, 10)
 })
 
 it('keeps a lost start intent and looks it up without allocating another call', async () => {
@@ -68,7 +102,7 @@ it('keeps a lost start intent and looks it up without allocating another call', 
   page(); await choose(); await userEvent.click(screen.getByRole('checkbox', { name: '确认将该固定版本的全部录音发送至上述模型' }))
   await userEvent.click(screen.getByRole('button', { name: '开始后台转写' })); await screen.findByRole('button', { name: '核对已提交任务' })
   const intent = api.noteAsrStart.mock.calls[0]?.[0]
-  await userEvent.click(screen.getByRole('button', { name: '核对已提交任务' })); await screen.findByLabelText('第1片转写')
+  await userEvent.click(screen.getByRole('button', { name: '核对已提交任务' })); await screen.findByLabelText('录音1转写')
   expect(api.noteAsrTask).toHaveBeenCalledWith(intent.taskId)
   expect(api.noteAsrStart).toHaveBeenCalledOnce()
 })
@@ -76,9 +110,9 @@ it('keeps a lost start intent and looks it up without allocating another call', 
 it('offers only failed or queued segments for explicit recovery and preserves successful receipts', async () => {
   api.noteAsrTasks.mockResolvedValue([task]); page()
   await userEvent.click(await screen.findByRole('button', { name: /1\/2 片/ }))
-  await screen.findByLabelText('第1片转写')
+  await screen.findByLabelText('录音1转写')
   expect(screen.queryByRole('checkbox', { name: '恢复第1片' })).toBeNull()
-  await userEvent.click(screen.getAllByText('分片核对与恢复')[1]!)
+  await userEvent.click(screen.getByText('分片核对与恢复'))
   await userEvent.click(screen.getByRole('checkbox', { name: '恢复第2片' }))
   expect((screen.getByRole('button', { name: '恢复所选分片' }) as HTMLButtonElement).disabled).toBe(true)
   await userEvent.click(screen.getByRole('checkbox', { name: '确认分片恢复和可能重复计费' }))
@@ -94,7 +128,7 @@ it('retries a nullable local task with null consent and no cloud target', async 
   page()
   await userEvent.click(await screen.findByRole('button', { name: /1\/2 片/ }))
   expect(await screen.findByText('本机排队转写 · 未发送云端')).toBeTruthy()
-  await userEvent.click(screen.getAllByText('分片核对与恢复')[1]!)
+  await userEvent.click(screen.getByText('分片核对与恢复'))
   await userEvent.click(screen.getByRole('checkbox', { name: '恢复第2片' }))
   await userEvent.click(screen.getByRole('checkbox', { name: '确认分片恢复和可能重复计费' }))
   await userEvent.click(screen.getByRole('button', { name: '恢复所选分片' }))
@@ -110,7 +144,7 @@ it('shows immutable history for the chosen version and opens old results without
   page(); await choose()
   await screen.findByText(/该版本已有 1 条转写记录/)
   await userEvent.click(screen.getByRole('button', { name: /历史任务/ }))
-  await screen.findByLabelText('第1片转写')
+  await screen.findByLabelText('录音1转写')
   expect(api.noteAsrStart).not.toHaveBeenCalled()
 })
 
@@ -147,7 +181,7 @@ it('hides the service endpoint and internal execution identity from ordinary tas
     <TaskDetail id={task.taskId} userId={owner} serverBinding="https://synthetic.invalid" prefix={['ai', owner, 'note-asr-owner']}
       showVersionDetails={false} />
   </QueryClientProvider>)
-  expect(await screen.findByText('逐片进度与恢复')).toBeTruthy()
+  expect(await screen.findByText('录音转写结果与恢复')).toBeTruthy()
   expect(await screen.findByText('本任务使用已确认的云端目标')).toBeTruthy()
   expect((await screen.findAllByText('处理状态待核对')).length).toBeGreaterThan(0)
   expect(screen.getByText(/处理记录需核对/)).toBeTruthy()
