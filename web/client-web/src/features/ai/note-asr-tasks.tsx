@@ -1,13 +1,34 @@
 import { useMemo, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query'
 import { Button, Card, EmptyState, Label, Select, Skeleton, StatusBadge } from '@/components/ui'
 import { formatTime } from '@/lib/datetime'
-import { aiApi, type Model, type ModelSettings, type NoteAsrStart, type NoteAsrTask } from './api'
+import { aiApi, type Model, type ModelSettings, type NoteAsrSegments, type NoteAsrStart, type NoteAsrTask } from './api'
 import { createAiRequestId } from './request-id'
 import { NoteAsrReprocessPanel } from './note-asr-reprocess-panel'
 import { canonicalServerBinding } from './note-derived/draft-storage'
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : '请求失败，请刷新核对'
+type NoteAsrSegment = NoteAsrSegments['items'][number]
+
+function mergeSegments(...pages: NoteAsrSegment[][]) {
+  const byIndex = new Map<number, NoteAsrSegment>()
+  for (const page of pages) {
+    for (const segment of page) byIndex.set(segment.index, segment)
+  }
+  return [...byIndex.values()].sort((left, right) => left.index - right.index)
+}
+
+function groupSegmentsByRecording(segments: NoteAsrSegment[]) {
+  const recordings = new Map<string, { key: string; segments: NoteAsrSegment[] }>()
+  for (const segment of segments) {
+    const key = segment.recordingId ? 'recording:' + segment.recordingId : 'segment:' + segment.index
+    const recording = recordings.get(key) ?? { key, segments: [] }
+    recording.segments.push(segment)
+    recordings.set(key, recording)
+  }
+  return [...recordings.values()]
+}
+
 const names: Record<string, string> = { Queued: '等待处理', Running: '转写中', Succeeded: '转写完成', NeedsAttention: '有分片需处理', Stopped: '已停止',
   Failed: '失败', Blocked: '未发送', Cancelled: '已取消', Incomplete: '结果未完整确认', TimedOut: '超时', Unknown: '结果待核对' }
 const time = (samples: number, rate = 16000) => `${Math.floor(samples / rate / 60)}:${String(Math.floor(samples / rate) % 60).padStart(2, '0')}`
@@ -104,9 +125,21 @@ export function TaskDetail({ id, userId, serverBinding, prefix, showDetail, show
   showDetail?: (id: string) => void
   showVersionDetails?: boolean
 }) {
-  const qc = useQueryClient(), [offset, setOffset] = useState(0), [selected, setSelected] = useState<number[]>([]), [approved, setApproved] = useState(''), [busy, setBusy] = useState(false), [message, setMessage] = useState('')
+  const qc = useQueryClient(), [selected, setSelected] = useState<number[]>([]), [approved, setApproved] = useState(''), [busy, setBusy] = useState(false), [message, setMessage] = useState('')
   const task = useQuery({ queryKey: [...prefix, id], queryFn: ({ signal }) => aiApi.noteAsrTask(id, signal), refetchInterval: 5000 })
-  const segments = useQuery({ queryKey: [...prefix, id, 'segments', offset], queryFn: ({ signal }) => aiApi.noteAsrSegments(id, offset, signal), refetchInterval: 5000 })
+  const segmentQueryKey = [...prefix, id, 'segments']
+  const segments = useInfiniteQuery({
+    queryKey: segmentQueryKey,
+    queryFn: ({ pageParam, signal }) => aiApi.noteAsrSegments(id, pageParam, signal),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage) => {
+      const nextOffset = lastPage.offset + lastPage.items.length
+      return nextOffset < lastPage.total ? nextOffset : undefined
+    },
+    refetchInterval: 5000,
+  })
+  const displayedSegments = mergeSegments(...(segments.data?.pages.map((page) => page.items) ?? []))
+  const recordings = groupSegmentsByRecording(displayedSegments)
   const approvalKey = `${task.data?.revision}/${selected.join(',')}`
   async function change(action: (task: NoteAsrTask) => Promise<NoteAsrTask>) {
     if (!task.data || busy) return
@@ -115,7 +148,27 @@ export function TaskDetail({ id, userId, serverBinding, prefix, showDetail, show
     catch (error) { setMessage((showVersionDetails ? errorText(error) : '操作状态未确认，请刷新核对') + '。请先刷新核对，恢复操作不会自动重发。') }
     finally { setBusy(false) }
   }
-  return <Card className="space-y-4 p-5"><h2 className="text-sm font-semibold text-text-1">逐片进度与恢复</h2>
+  async function loadMoreSegments() {
+    if (!segments.hasNextPage || segments.isFetchingNextPage) return
+    setMessage('')
+    try {
+      const result = await segments.fetchNextPage({ cancelRefetch: false })
+      if (result.isFetchNextPageError) {
+        setMessage((showVersionDetails ? errorText(result.error) : '转写暂时无法读取') + '。请重试加载，页面不会重新发送转写任务。')
+        return
+      }
+      const page = result.data?.pages.at(-1)
+      if (page && !page.items.length && displayedSegments.length < page.total) {
+        qc.setQueryData<InfiniteData<NoteAsrSegments, number>>(segmentQueryKey, (current) => current
+          ? { pages: current.pages.slice(0, -1), pageParams: current.pageParams.slice(0, -1) }
+          : current)
+        setMessage('后续转写暂时无法读取，请重试加载。')
+      }
+    } catch (error) {
+      setMessage((showVersionDetails ? errorText(error) : '转写暂时无法读取') + '。请重试加载，页面不会重新发送转写任务。')
+    }
+  }
+  return <Card className="space-y-4 p-5"><h2 className="text-sm font-semibold text-text-1">录音转写结果与恢复</h2>
     {!task.data ? task.isError ? <p role="alert">任务读取失败，请刷新核对。</p> : <Skeleton className="h-20" /> : <>
       <div className="flex flex-wrap items-center justify-between gap-2"><State value={task.data.phase} showVersionDetails={showVersionDetails} /><span className="text-xs text-text-3">{task.data.completedSegments}/{task.data.totalSegments} 片 · 已覆盖 {time(task.data.completedSamples, task.data.sampleRate)} / {time(task.data.totalSamples, task.data.sampleRate)}</span></div>
       <progress aria-label="成功转写覆盖进度" className="h-2 w-full accent-primary" max={task.data.totalSamples} value={task.data.completedSamples} />
@@ -124,19 +177,35 @@ export function TaskDetail({ id, userId, serverBinding, prefix, showDetail, show
       {task.data.destination && showVersionDetails && <details className="text-xs text-text-3"><summary className="cursor-pointer">处理详情：服务地址</summary><p className="mt-1 break-all font-mono">{task.data.destination.endpoint}</p></details>}
       <p className="text-xs text-text-3">停止后不再发送下一片，当前已发送分片会先核对结果。未知结果不会自动重试；成功分片不会重跑。</p>
       {!task.data.stopRequested && task.data.phase !== 'Succeeded' && <Button size="sm" variant="secondary" disabled={busy} onClick={() => void change(() => aiApi.noteAsrStop(id))}>停止后续转写</Button>}
-      {segments.isError && <p role="alert">分片结果加载失败，请刷新核对。</p>}
-      <div className="space-y-3">{segments.data?.items.map((part) => {
-        const retryable = !['Succeeded', 'Running'].includes(part.status)
-        return <div key={part.index} className="space-y-2 rounded-ctl border border-border p-3"><div className="flex flex-wrap items-center justify-between gap-2"><span className="text-sm">第 {part.index + 1} 片 · {time(part.timelineOffsetSamples)}–{time(part.timelineOffsetSamples + part.samples)}</span><State value={part.status} showVersionDetails={showVersionDetails} /></div>
-          {part.transcript != null && <pre aria-label={`第${part.index + 1}片转写`} className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-sm text-text-1">{part.transcript || '空转写，请试听原音频核对。'}</pre>}
-          <details className="text-xs text-text-3"><summary className="cursor-pointer">分片核对与恢复</summary><div className="mt-2 space-y-2"><p>{showVersionDetails ? `第 ${part.recordingSegment} 段 · 原始分块 ${part.chunkIndex}` : '本段录音'} · {part.attempts.length} 次记录</p>
-          {part.attempts.map((attempt, index) => <div key={attempt.requestId} className="flex flex-wrap items-center gap-2 text-xs text-text-3"><span>第 {index + 1} 次 · {stateLabel(attempt.status, showVersionDetails)}{attempt.errorMessage ? ` · ${showVersionDetails ? attempt.errorMessage : '处理记录需核对'}` : ''}</span>
-            {attempt.logId && showDetail && <Button size="sm" variant="ghost" onClick={() => showDetail(attempt.logId!)}>查看分片调用记录</Button>}</div>)}
-          {retryable && <label className="flex items-center gap-2 text-xs text-text-2"><input type="checkbox" aria-label={`恢复第${part.index + 1}片`} checked={selected.includes(part.index)} disabled={busy}
-            onChange={(event) => { setSelected((s) => event.target.checked ? [...s, part.index] : s.filter((i) => i !== part.index)); setApproved('') }} />选择恢复该片</label>}</div></details>
-        </div>
+      {segments.isError && <div className="flex flex-wrap items-center gap-2"><p role="alert">转写结果加载失败，请刷新核对。</p><Button size="sm" variant="secondary" onClick={() => void segments.refetch()}>重试加载转写</Button></div>}
+      <div className="space-y-4">{recordings.map((recording, recordingIndex) => {
+        const transcript = recording.segments.map((part) => part.transcript?.trim() ?? '').filter(Boolean).join('\n\n')
+        const hasMissingTranscript = recording.segments.some((part) => !part.transcript?.trim())
+        return <section key={recording.key} aria-label={'录音' + (recordingIndex + 1)} className="space-y-3 rounded-ctl border border-border p-4">
+          <h3 className="text-sm font-semibold text-text-1">录音 {recordingIndex + 1}</h3>
+          {transcript
+            ? <pre aria-label={'录音' + (recordingIndex + 1) + '转写'} className="max-h-96 overflow-auto whitespace-pre-wrap break-words text-sm text-text-1">{transcript}</pre>
+            : <p className="text-sm text-text-3">暂无可读转写，请展开状态核对。</p>}
+          {hasMissingTranscript && transcript && <p className="text-xs text-text-3">部分转写尚未返回，展开状态核对后可按需恢复。</p>}
+          <details className="text-xs text-text-3"><summary className="cursor-pointer">分片核对与恢复</summary><div className="mt-2 space-y-3">
+            {recording.segments.map((part) => {
+              const retryable = !['Succeeded', 'Running'].includes(part.status)
+              return <div key={part.index} className="space-y-2 rounded-ctl bg-surface p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2"><span className="text-sm">第 {part.index + 1} 片 · {time(part.timelineOffsetSamples)}–{time(part.timelineOffsetSamples + part.samples)}</span><State value={part.status} showVersionDetails={showVersionDetails} /></div>
+                <p>{showVersionDetails ? '第 ' + part.recordingSegment + ' 段 · 原始分块 ' + part.chunkIndex : '本段录音'} · {part.attempts.length} 次记录</p>
+                {part.attempts.map((attempt, index) => <div key={attempt.requestId} className="flex flex-wrap items-center gap-2 text-xs text-text-3"><span>第 {index + 1} 次 · {stateLabel(attempt.status, showVersionDetails)}{attempt.errorMessage ? ' · ' + (showVersionDetails ? attempt.errorMessage : '处理记录需核对') : ''}</span>
+                  {attempt.logId && showDetail && <Button size="sm" variant="ghost" onClick={() => showDetail(attempt.logId!)}>查看分片调用记录</Button>}</div>)}
+                {retryable && <label className="flex items-center gap-2 text-xs text-text-2"><input type="checkbox" aria-label={'恢复第' + (part.index + 1) + '片'} checked={selected.includes(part.index)} disabled={busy}
+                  onChange={(event) => { setSelected((current) => event.target.checked ? [...current, part.index] : current.filter((index) => index !== part.index)); setApproved('') }} />选择恢复该片</label>}
+              </div>
+            })}
+          </div></details>
+        </section>
       })}</div>
-      {segments.data && segments.data.total > 10 && <div className="flex gap-2"><Button size="sm" disabled={offset === 0} onClick={() => setOffset((p) => p - 10)}>上一页分片</Button><Button size="sm" disabled={offset + 10 >= segments.data.total} onClick={() => setOffset((p) => p + 10)}>下一页分片</Button></div>}
+      {segments.hasNextPage && <div className="space-y-2">
+        <p className="text-xs text-text-3">还有转写内容未显示。继续加载后，会自动合并到对应录音。</p>
+        <Button size="sm" variant="secondary" disabled={segments.isFetchingNextPage} onClick={() => void loadMoreSegments()}>{segments.isFetchingNextPage ? '正在加载转写…' : '加载更多转写'}</Button>
+      </div>}
       {selected.length > 0 && <div className="space-y-3 rounded-ctl border border-border p-3"><p className="break-all text-xs text-text-2">
         {task.data.destination
           ? showVersionDetails
