@@ -540,6 +540,30 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.ToTable("ai_call_images");
                 });
 
+            modelBuilder.Entity("Pim.Infrastructure.Data.Entities.AiModelPricingEntity", b =>
+                {
+                    b.Property<Guid>("ModelId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("model_id");
+
+                    b.Property<string>("BatchJson")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("batch_json");
+
+                    b.Property<Guid>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid")
+                        .HasColumnName("revision");
+
+                    b.Property<string>("StandardJson")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("standard_json");
+
+                    b.HasKey("ModelId");
+
+                    b.ToTable("ai_model_pricing");
+                });
+
             modelBuilder.Entity("Pim.Infrastructure.Data.Entities.AiModelProfileEntity", b =>
                 {
                     b.Property<Guid>("Id")
@@ -812,6 +836,10 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("integer")
                         .HasColumnName("attempt_number");
 
+                    b.Property<string>("BillingJson")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("billing_json");
+
                     b.Property<Guid?>("ClientRequestId")
                         .HasColumnType("uuid")
                         .HasColumnName("client_request_id");
@@ -962,6 +990,10 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("character varying(128)")
                         .HasColumnName("purpose");
 
+                    b.Property<Guid?>("ReminderPendingId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("reminder_pending_id");
+
                     b.Property<string>("RequestMessagesJson")
                         .IsRequired()
                         .ValueGeneratedOnAdd()
@@ -1048,6 +1080,9 @@ namespace Pim.Infrastructure.Data.Migrations
 
                     b.HasIndex("Purpose");
 
+                    b.HasIndex("ReminderPendingId")
+                        .HasFilter("reminder_pending_id IS NOT NULL");
+
                     b.HasIndex("StartedAt");
 
                     b.HasIndex("Status");
@@ -1115,6 +1150,12 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.Property<Guid>("ConnectionId")
                         .HasColumnType("uuid")
                         .HasColumnName("connection_id");
+
+                    b.Property<string>("CostBasis")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("cost_basis");
 
                     b.Property<decimal?>("CostLimit")
                         .HasPrecision(18, 8)
@@ -9978,6 +10019,15 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.HasOne("Pim.Infrastructure.Data.Entities.AiRequestLogEntity", null)
                         .WithMany()
                         .HasForeignKey("LogId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Pim.Infrastructure.Data.Entities.AiModelPricingEntity", b =>
+                {
+                    b.HasOne("Pim.Infrastructure.Data.Entities.AiModelProfileEntity", null)
+                        .WithOne()
+                        .HasForeignKey("Pim.Infrastructure.Data.Entities.AiModelPricingEntity", "ModelId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
