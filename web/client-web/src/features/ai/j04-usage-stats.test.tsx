@@ -80,5 +80,17 @@ describe('J04 AI usage statistics query', () => {
     expect(requestUrl.searchParams.get('from')).toBe(new Date(2026, 11, 1, 0, 0, 0, 0).toISOString())
     expect(requestUrl.searchParams.get('to')).toBe(new Date(2026, 11, 7, 23, 59, 59, 999).toISOString().replace('.999Z', '.999999Z'))
     expect(screen.getByText('当前范围：2026-12-01 至 2026-12-07')).toBeTruthy()
+
+    fireEvent.change(screen.getByLabelText('开始日期'), { target: { value: '' } })
+    fireEvent.change(screen.getByLabelText('结束日期'), { target: { value: '' } })
+    const clearButton = screen.getByRole('button', { name: '清除日期' })
+    expect(clearButton.hasAttribute('disabled')).toBe(false)
+    fireEvent.click(clearButton)
+
+    expect((screen.getByLabelText('开始日期') as HTMLInputElement).value).toBe('')
+    expect((screen.getByLabelText('结束日期') as HTMLInputElement).value).toBe('')
+    expect(screen.getByText('当前范围：全部历史')).toBeTruthy()
+    await waitFor(() => expect(apiGet).toHaveBeenCalledTimes(3))
+    expect(apiGet.mock.calls[2]![0]).toBe('/api/v1/ai/usage/summary')
   })
 })

@@ -357,7 +357,7 @@ export function Statistics({ prefix }: { prefix: string[] }) {
         <div className="w-44"><Label htmlFor="ai-usage-from">开始日期</Label><Input id="ai-usage-from" type="date" value={draftFrom} onChange={(event) => setDraftFrom(event.target.value)} /></div>
         <div className="w-44"><Label htmlFor="ai-usage-to">结束日期</Label><Input id="ai-usage-to" type="date" value={draftTo} onChange={(event) => setDraftTo(event.target.value)} /></div>
         <Button variant="secondary" disabled={invalidRange || (draftFrom === range.from && draftTo === range.to)} onClick={() => setRange({ from: draftFrom, to: draftTo })}>应用筛选</Button>
-        <Button variant="ghost" disabled={draftFrom === '' && draftTo === ''} onClick={() => { setDraftFrom(''); setDraftTo(''); setRange({ from: '', to: '' }) }}>清除日期</Button>
+        <Button variant="ghost" disabled={draftFrom === '' && draftTo === '' && range.from === '' && range.to === ''} onClick={() => { setDraftFrom(''); setDraftTo(''); setRange({ from: '', to: '' }) }}>清除日期</Button>
       </div>
       {invalidRange && <p role="alert" className="text-sm text-text-2">结束日期不能早于开始日期。</p>}
       <p className="text-xs text-text-3">当前范围：{range.from || range.to ? (range.from || '最早') + ' 至 ' + (range.to || '最新') : '全部历史'}</p>
