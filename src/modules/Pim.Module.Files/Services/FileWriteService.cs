@@ -144,9 +144,9 @@ public sealed class FileWriteService
             if (entry.State == EntityState.Detached)
             {
                 // A failed attempt clears the tracker before the execution strategy retries.
-                // Reattach before reloading so the retry reads committed database state instead
-                // of trusting the entity values changed by the rolled-back attempt.
-                _db.Attach(item);
+                // Attach only this row. DbContext.Attach traverses the loaded Provider.Items graph,
+                // which can reattach descendants with values from the rolled-back attempt.
+                entry.State = EntityState.Unchanged;
                 entry = _db.Entry(item);
             }
             await entry.ReloadAsync(token);

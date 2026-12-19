@@ -190,7 +190,7 @@ public sealed class LocalFileSyncRecycleRaceRealDbTests : IDisposable
         Assert.Equal(2, group.Count);
         Assert.All(group, row =>
         {
-            Assert.True(row.IsDeleted);
+            Assert.True(row.IsDeleted, $"File item {row.Id} ({row.Name}) remained active after retry");
             Assert.Equal(firstGroup, row.DeleteGroupId);
         });
         Assert.Equal(1, await temp.Db.AuditLogs.CountAsync(row => row.Action == "files.delete_to_trash"));
