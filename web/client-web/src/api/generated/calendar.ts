@@ -6694,10 +6694,7 @@ export interface components {
             onlineMeetingUrl?: string | null;
             organizer?: components["schemas"]["EventPersonDto"];
             rRule?: string | null;
-            /**
-             * Format: date-time
-             * @description 重复发生项对应原始发生时刻的 ISO-8601 值；省略或 null 表示不是例外。 / ISO-8601 original occurrence instant for exception rows; omitted or null when not an exception.
-             */
+            /** @description 重复发生项的原始发生时刻，采用 ISO-8601 表示。编辑单次发生项时用于定位原时刻。 / Original occurrence instant in ISO 8601, used to identify the slot when editing one occurrence. */
             recurrenceId?: string | null;
             /** Format: int32 */
             reminderMinutesBeforeStart?: number | null;
@@ -6987,7 +6984,7 @@ export interface components {
             outlookEventId?: string | null;
             outlookEventType?: string | null;
             rRule?: string | null;
-            /** @description 重复发生项对应原始发生时刻的 ISO-8601 值；仅例外行使用。 / ISO-8601 original occurrence instant for exception rows. */
+            /** @description 重复发生项的原始发生时刻，采用 ISO-8601 表示。移动例外后仍标识原时刻。 / Original occurrence instant in ISO 8601, retained when an exception moves. */
             recurrenceId?: string | null;
             recurrenceMetadataJson?: string;
             /** Format: int32 */
@@ -7740,10 +7737,7 @@ export interface components {
             onlineMeetingUrl?: string | null;
             organizer?: components["schemas"]["EventPersonDto"];
             rRule?: string | null;
-            /**
-             * Format: date-time
-             * @description 重复发生项对应原始发生时刻的 ISO-8601 值；省略或 null 表示不是例外。 / ISO-8601 original occurrence instant for exception rows; omitted or null when not an exception.
-             */
+            /** @description 重复发生项的原始发生时刻，采用 ISO-8601 表示。编辑单次发生项时用于定位原时刻。 / Original occurrence instant in ISO 8601, used to identify the slot when editing one occurrence. */
             recurrenceId?: string | null;
             /** Format: int32 */
             reminderMinutesBeforeStart?: number | null;
