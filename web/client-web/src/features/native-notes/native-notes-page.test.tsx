@@ -3381,6 +3381,30 @@ describe('NativeNotesPage', () => {
     await waitFor(() => expect(localStorage.getItem(key)).toBeNull())
   })
 
+  it('keeps editing enabled and preserves changes made while upload is pending', async () => {
+    let resolveComplete!: (upload: NoteMaterialUpload) => void
+    nativeApi.complete.mockImplementationOnce(() => new Promise<NoteMaterialUpload>((resolve) => {
+      resolveComplete = resolve
+    }))
+    page()
+    await userEvent.click((await screen.findByText('课堂笔记')).closest('button')!)
+    const title = await screen.findByLabelText('笔记标题') as HTMLInputElement
+    await userEvent.clear(title)
+    await userEvent.type(title, '上传前的标题')
+    await consentToStorage()
+    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
+    await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
+
+    expect(title.disabled).toBe(false)
+    await userEvent.clear(title)
+    await userEvent.type(title, '上传期间继续编辑')
+    resolveComplete(completeMaterialUpload(nativeApi.complete.mock.calls[0]![0] as string))
+
+    await waitFor(() => expect(screen.getByText('本次内容已保存，上传期间的新修改仍保留在页面中，请再次点击保存。')).toBeTruthy())
+    expect((screen.getByLabelText('笔记标题') as HTMLInputElement).value).toBe('上传期间继续编辑')
+    expect((screen.getAllByRole('button', { name: '保存笔记' })[0]! as HTMLButtonElement).disabled).toBe(false)
+  })
+
   it('recovers an unsaved new-note draft from the library after refresh', async () => {
     const view = page()
     await userEvent.click(await screen.findByRole('button', { name: /新建笔记/ }))

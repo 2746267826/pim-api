@@ -524,7 +524,7 @@ function LoadedEditor({
   blocks: initialBlocks,
   revision,
   noteCreatedAtMillis,
-  baseVersionId,
+  baseVersionId: initialBaseVersionId,
   isCurrent,
   preservedRecordings = [],
   preservedFiles = [],
@@ -555,6 +555,7 @@ function LoadedEditor({
   folderId,
 }: LoadedEditorProps) {
   const initialRestoredDraft = initialDraftGate.kind === 'restored' ? initialDraftGate.draft : null
+  const [baseVersionId, setBaseVersionId] = useState(initialBaseVersionId)
   const [title, setTitle] = useState(initialTitle)
   const [blocks, setBlocks] = useState<MaterialDraftBlock[]>(initialBlocks)
   const [versionId, setVersionId] = useState(createMaterialId)
@@ -589,7 +590,11 @@ function LoadedEditor({
   const draftGateRef = useRef<DraftGate>(initialDraftGate)
   const draftWritesBlockedRef = useRef(false)
   const draftDiscardEpochAtMountRef = useRef(draftScope ? noteDraftDiscardEpoch(draftScope) : 0)
-  const editable = !busy && !exporting && !frozen && isCurrent
+  const editGenerationRef = useRef(0)
+  const recordEdit = useCallback(() => {
+    editGenerationRef.current += 1
+  }, [])
+  const editable = !exporting && isCurrent && (!frozen || busy)
   const editableRef = useRef(editable)
   useEffect(() => {
     editableRef.current = editable
@@ -1322,12 +1327,13 @@ function LoadedEditor({
 
   const lockedReason = !isCurrent
     ? '这是一份历史版本，仅供查看。请从当前版本继续编辑。'
-    : frozen
+    : frozen && !busy
       ? '保存尚未确认完成。重试会继续核对同一次保存，不会另建一份。'
       : ''
 
   async function save() {
     if (busy || inkEditor || inkPending || !isCurrent || !blocks.length || !storageConsent) return
+    const submittedGeneration = editGenerationRef.current
     let session: EditorUploadSession
     try {
       session = requireUploadSession()
@@ -1418,6 +1424,26 @@ function LoadedEditor({
           tags: derivedTags,
         })
       }
+      if (editGenerationRef.current !== submittedGeneration) {
+        const nextBaseVersionId = upload.isCurrent ? upload.versionId : baseVersionId
+        const currentSnapshot = {
+          ...draftSnapshotRef.current,
+          baseVersionId: nextBaseVersionId,
+        }
+        setBaseVersionId(nextBaseVersionId)
+        setVersionId(createMaterialId())
+        setFrozen(null)
+        setProgress(null)
+        draftWritesBlockedRef.current = false
+        draftDirtyRef.current = true
+        persistDraftRef.current(currentSnapshot, true)
+        setMessage(upload.hasConflict
+          ? '本次内容已保存，但服务器存在冲突；上传期间的新修改仍保留在页面中，请先处理冲突再保存。'
+          : '本次内容已保存，上传期间的新修改仍保留在页面中，请再次点击保存。')
+        setDirty(true)
+        setBusy(false)
+        return
+      }
       setMessage(upload.hasConflict
         ? '内容已完整保存，但另一端也保存了修改；两份内容均已保留，请选择采用哪一份。'
         : '正文已同步。')
@@ -1427,10 +1453,20 @@ function LoadedEditor({
     } catch (failure) {
       if (!isUploadSessionActive(session)) return
       draftWritesBlockedRef.current = false
-      persistDraftRef.current({ title, blocks, baseVersionId, folderId: folderId ?? null }, true)
       const reason = errorText(failure)
+      const changedDuringUpload = editGenerationRef.current !== submittedGeneration
+      const failureSnapshot = changedDuringUpload
+        ? draftSnapshotRef.current
+        : { title, blocks, baseVersionId, folderId: folderId ?? null }
+      persistDraftRef.current(failureSnapshot, true)
       setError(`${reason}。本次提交状态已保留，可在本页重试。`)
       onSaveFailed?.(noteId, reason)
+      if (changedDuringUpload) {
+        setFrozen(null)
+        setProgress(null)
+        setVersionId(createMaterialId())
+        setMessage('保存失败，但上传期间的新修改仍保留在页面中；请重新保存当前内容。')
+      }
     } finally {
       if (isUploadSessionActive(session)) setBusy(false)
     }
@@ -1557,6 +1593,7 @@ function LoadedEditor({
     }
     if (!isUploadSessionActive(session)) return
     if (accepted.length) {
+      recordEdit()
       setBlocks((current) => [...current, ...accepted])
       setDirty(true)
     }
@@ -1564,6 +1601,7 @@ function LoadedEditor({
 
   function editMarkdown(id: string, text: string) {
     if (!editable) return
+    recordEdit()
     setBlocks((current) => current.map((block) => block.id === id && block.kind === 'markdown'
       ? { ...block, text }
       : block))
@@ -1720,6 +1758,7 @@ function LoadedEditor({
           className={targetTitle && targetStatus === 'found' ? 'mt-1 ring-2 ring-primary/50' : 'mt-1'}
           maxLength={500} value={title}
           disabled={!editable} onChange={(event) => {
+            recordEdit()
             setTitle(event.target.value)
             setTextDirty(true)
             setDirty(true)
@@ -1737,11 +1776,15 @@ function LoadedEditor({
             if (inkSessionIdRef.current === inkEditor.sessionId) setInkPending(pending)
           }}
           onDirty={() => {
-            if (isInkSessionActive(inkEditor.sessionId)) setDirty(true)
+            if (isInkSessionActive(inkEditor.sessionId)) {
+              recordEdit()
+              setDirty(true)
+            }
           }}
           onCancel={() => closeInkEditor(inkEditor.sessionId)}
           onSave={(ink, bytes) => {
             if (!isInkSessionActive(inkEditor.sessionId)) return
+            recordEdit()
             const inkBlockId = inkEditor.id
             const next = { id: inkBlockId, kind: 'ink' as const, ink, bytes }
             setBlocks((current) => current.some((block) => block.kind === 'ink' && block.id === inkBlockId)
@@ -1794,6 +1837,7 @@ function LoadedEditor({
             onEdit={block.kind === 'ink' && !('sha256' in block) ? () => openInkEditor(block.id, block.ink) : undefined}
             onRemove={block.kind === 'photo' && !('sha256' in block)
               ? () => {
+                recordEdit()
                 setBlocks((current) => current.filter((item) => item.id !== block.id))
                 setDirty(true)
               }
@@ -1802,6 +1846,7 @@ function LoadedEditor({
 
       <div className="flex flex-wrap items-center gap-2 rounded-ctl bg-surface p-3">
         <Button size="sm" disabled={!editable} onClick={() => {
+          recordEdit()
           setBlocks((current) => [
             ...current,
             { id: createMaterialId(), kind: 'markdown', text: '' },
