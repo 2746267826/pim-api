@@ -602,6 +602,9 @@ function LoadedEditor({
   const titleRef = useRef<HTMLInputElement>(null)
   const blockRefs = useRef(new Map<string, HTMLTextAreaElement>())
   const materialRefs = useRef(new Map<string, HTMLDivElement>())
+  const editorSurfaceRef = useRef<HTMLDivElement>(null)
+  const mobileActionDockRef = useRef<HTMLDivElement>(null)
+  const [keyboardInset, setKeyboardInset] = useState(0)
   const targetNoticeRef = useRef<HTMLDivElement>(null)
   const revealFrameRef = useRef<number | null>(null)
   const revealGenerationRef = useRef(0)
@@ -1179,6 +1182,48 @@ function LoadedEditor({
   }, [persistOnUnmount])
   const canSubmit = !busy && !exporting && isCurrent &&
     blocks.length > 0 && storageConsent && !inkEditor && !inkPending
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const viewport = window.visualViewport
+    if (!viewport) return
+    const updateKeyboardInset = () => {
+      const visibleBottom = viewport.height + viewport.offsetTop
+      setKeyboardInset(Math.max(0, Math.round(window.innerHeight - visibleBottom)))
+    }
+    updateKeyboardInset()
+    viewport.addEventListener('resize', updateKeyboardInset)
+    viewport.addEventListener('scroll', updateKeyboardInset)
+    return () => {
+      viewport.removeEventListener('resize', updateKeyboardInset)
+      viewport.removeEventListener('scroll', updateKeyboardInset)
+    }
+  }, [])
+  useEffect(() => {
+    const surface = editorSurfaceRef.current
+    if (!surface || typeof window === 'undefined') return
+    let frame: number | null = null
+    const keepFocusedControlVisible = (event: FocusEvent) => {
+      const target = event.target
+      if (!(target instanceof HTMLElement)) return
+      const reveal = () => {
+        frame = null
+        if (!target.isConnected) return
+        const viewportHeight = window.visualViewport?.height ?? window.innerHeight
+        const dockHeight = mobileActionDockRef.current?.getBoundingClientRect().height ?? 0
+        const visibleBottom = viewportHeight - dockHeight - 8
+        if (target.getBoundingClientRect().bottom > visibleBottom) {
+          target.scrollIntoView({ block: 'center', behavior: 'auto' })
+        }
+      }
+      if (window.requestAnimationFrame) frame = window.requestAnimationFrame(reveal)
+      else reveal()
+    }
+    surface.addEventListener('focusin', keepFocusedControlVisible)
+    return () => {
+      surface.removeEventListener('focusin', keepFocusedControlVisible)
+      if (frame !== null && window.cancelAnimationFrame) window.cancelAnimationFrame(frame)
+    }
+  }, [])
   const noteDrafts = noteDraftRegistrations({
     noteId,
     title,
@@ -1618,7 +1663,13 @@ function LoadedEditor({
     setMessage('已放弃本页的提交尝试；部分未完成上传会由服务端按策略过期清理。再次保存会重新提交。')
   }
 
-  return <Card className="overflow-hidden">
+  const mobileDockBottom = `calc(${keyboardInset}px + env(safe-area-inset-bottom))`
+  const editorPaddingBottom = keyboardInset > 0
+    ? `calc(6rem + ${keyboardInset}px + env(safe-area-inset-bottom))`
+    : undefined
+
+  return <div ref={editorSurfaceRef} className="relative">
+    <Card className="overflow-hidden">
     <div className="border-b border-divider bg-[linear-gradient(120deg,var(--color-surface),var(--color-bg))] px-5 py-4">
       <PageHeader className="mb-0" title={baseVersionId ? '继续写这篇笔记' : '新建笔记'} subtitle={baseVersionId ? '标题、正文、照片与手写内容按原顺序编辑。' : '先写下内容，再决定是否保存到当前服务器。'} actions={
         <div className="flex items-center gap-2">
@@ -1630,7 +1681,10 @@ function LoadedEditor({
       } />
     </div>
 
-    <div className="space-y-4 p-5">
+    <div
+      className="space-y-4 p-5 pb-24 lg:pb-5"
+      style={editorPaddingBottom ? { paddingBottom: editorPaddingBottom } : undefined}
+    >
       {legacyNotice && <InlineAlert tone="warn" title="旧闪念兼容副本">{legacyNotice}</InlineAlert>}
       {draftGate.kind === 'restored' && <InlineAlert tone="warn" title="已恢复本机未提交草稿">
         <p>
@@ -1957,7 +2011,22 @@ function LoadedEditor({
         <p className="mt-2">正文、照片、手写和已有录音材料保持在同一顺序。</p>
       </details>
     </div>
-  </Card>
+    </Card>
+    <div
+      ref={mobileActionDockRef}
+      role="toolbar"
+      aria-label="笔记编辑操作"
+      data-native-note-keyboard-dock
+      className="fixed inset-x-0 z-40 border-t border-divider bg-bg/95 px-3 py-2 shadow-overlay backdrop-blur lg:hidden"
+      style={{ bottom: mobileDockBottom, paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}
+    >
+      <div className="mx-auto flex max-w-3xl justify-end">
+        <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save()}>
+          <Save className="size-4" aria-hidden />{busy ? '正在保存…' : '保存笔记'}
+        </Button>
+      </div>
+    </div>
+  </div>
 }
 
 function MaterialImageBlock({
