@@ -201,14 +201,19 @@ export const aiApi = {
   },
   detail: (id: string, signal?: AbortSignal) => apiGet<CallDetail>(`/api/v1/ai/requests/${encodeURIComponent(id)}`, { signal }),
   usage: (optionsOrSignal: UsageQuery | AbortSignal = {}, signal?: AbortSignal) => {
-    const legacySignal = typeof AbortSignal !== 'undefined' && optionsOrSignal instanceof AbortSignal
-      ? optionsOrSignal : undefined
-    const options = legacySignal ? {} : optionsOrSignal
+    let options: UsageQuery
+    let requestSignal = signal
+    if ('aborted' in optionsOrSignal) {
+      options = {}
+      requestSignal = optionsOrSignal
+    } else {
+      options = optionsOrSignal
+    }
     const query = new URLSearchParams()
     if (options.from) query.set('from', options.from)
     if (options.to) query.set('to', options.to)
     const suffix = query.toString() ? '?' + query.toString() : ''
-    return apiGet<Usage>('/api/v1/ai/usage/summary' + suffix, { signal: legacySignal ?? signal })
+    return apiGet<Usage>('/api/v1/ai/usage/summary' + suffix, { signal: requestSignal })
   },
   testConnection: (id: string, body: ConnectionTestRequest) =>
     apiPost<ConnectionTestResult>(`/api/v1/ai/models/${encodeURIComponent(id)}/connection-test`, body),
