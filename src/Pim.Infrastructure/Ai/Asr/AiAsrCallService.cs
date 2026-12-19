@@ -155,7 +155,6 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             CorrelationId = Guid.NewGuid().ToString("N"),
             Status = configurationError is null ? "running" : "blocked",
             StartedAt = now,
-            InitiatedAt = now,
             FinishedAt = configurationError is null ? null : now,
             ExecutionExpiresAt = now + leaseBudget,
             AttemptNumber = 1,
@@ -220,28 +219,17 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         var abortSource = "none";
         var outcomeKnown = false;
         int? upstreamStatus = null;
-        AiUsageLimitLease? usageLease = null;
         using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
         using var total = new CancellationTokenSource(operationBudget);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(total.Token, ct);
-        using var wire = new AiTextWireCapture();
+        using var wire = new AiTextWireCapture
+        {
+            BeforeFirstSend = () => AiPricingService.MarkSentAsync(db, row, DateTimeOffset.UtcNow, linked.Token)
+        };
+        string? providerReceipt = null;
         double? reportedSeconds = null;
         try
         {
-            if (usageLimits is not null && row.ProviderConnectionId is { } connectionId)
-            {
-                var decision = await usageLimits.TryBeginAsync(connectionId, row.CorrelationId,
-                    row.Purpose, leaseBudget, ct);
-                if (!decision.Allowed)
-                {
-                    row.Status = "blocked";
-                    row.ErrorCode = decision.ErrorCode ?? "usage_limit_blocked";
-                    row.ErrorMessage = decision.Message ?? "AI用量限制拒绝本次调用";
-                    return await FinishUrlAsync(row);
-                }
-                usageLease = decision.Lease;
-            }
-
             var download = await fetcher.FetchAsync(sourceUrl,
                 new RemoteAudioExpectation(request.Audio.Format, expectedSha256), linked.Token);
             var fetched = AiAsrMaterialService.AcceptRemote(safeName, request.Audio.Format,
@@ -272,6 +260,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     request.Language, prompt), fetched.IsRemote ? 512 * 1024 : RequestBudgetBytes(description.MaxAudioBytes));
             providerPhase = true;
             var response = await preset.TranscribeAsync(connection, fetched, request.Language, linked.Token, prompt);
+            providerReceipt = response.RawJson;
             row.ResponseText = SanitizeRemoteText(Safe(response.Text, key, out var redacted),
                 audio, out var textUrlRedacted);
             row.ContentRedacted = redacted || textUrlRedacted;
@@ -410,21 +399,19 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     abortSource = "response_too_large";
                     outcomeKnown = false;
                 }
+                if (wire.ProviderAttempted || providerReceipt is not null)
+                    AiRequestBilling.Record(row, providerReceipt ?? wire.ResponseBody,
+                        audio is null ? null : MimoMultimodalResponseParser.EstimateAudioSeconds(audio));
                 row.ErrorMessage = SanitizeRemoteText(row.ErrorMessage, audio, out _);
                 row.ResponseRawJson = UrlResponseAudit(row);
                 row.MetadataJson = UrlMetadata(audio, storedAudio?.ObjectKey is not null,
-                    !circuitBlocked && (wire.ProviderAttempted || providerPhase),
+                    !circuitBlocked && !wire.RequestRejected && (wire.ProviderAttempted || providerPhase),
                     wire.RequestBody is not null,
                     wire.ResponseBody is not null, reportedSeconds, wire.ResponseTooLarge,
                     abortSource, outcomeKnown, upstreamStatus);
             }
             finally
             {
-                if (usageLease is not null)
-                {
-                    try { await usageLimits!.EndAsync(usageLease, CancellationToken.None); }
-                    catch { /* The durable TTL still expires; never mask the actual call outcome. */ }
-                }
                 if (gateEntered) gate.Exit(asr: true);
             }
         }
@@ -544,7 +531,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                 Provider = description.Id, Model = profile.Model, ModelProfileId = profile.Id, ModelProfileName = profile.Name,
                 ProviderConnectionId = profile.ProviderConnectionId,
                 ModelRevision = profile.Revision, ModelEndpoint = operation, CorrelationId = Guid.NewGuid().ToString("N"),
-                Status = configurationError is null ? "running" : "blocked", StartedAt = now, InitiatedAt = now,
+                Status = configurationError is null ? "running" : "blocked", StartedAt = now,
                 FinishedAt = configurationError is null ? null : now,
                 ExecutionExpiresAt = now.AddSeconds(profile.TimeoutSeconds + 60), AttemptNumber = 1, MaxAttempts = 1,
                 ErrorCode = configurationError is null ? null : "configuration_unavailable", ErrorMessage = configurationError };
@@ -571,24 +558,13 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             if (!gateEntered && !gate.TryEnter(asr: true))
             { row.Status = "blocked"; row.ErrorCode = "busy"; row.ErrorMessage = "ASR并发已达上限，请稍后明确新建调用"; row.MetadataJson = Metadata(false, false, false, false, null, false); return await FinishAsync(row); }
             gateEntered = true;
-            AiUsageLimitLease? usageLease = null;
-            if (usageLimits is not null && row.ProviderConnectionId is { } connectionId)
-            {
-                var decision = await usageLimits.TryBeginAsync(connectionId, row.CorrelationId,
-                    row.Purpose, TimeSpan.FromSeconds(profile.TimeoutSeconds + 60), ct);
-                if (!decision.Allowed)
-                {
-                    row.Status = "blocked";
-                    row.ErrorCode = decision.ErrorCode ?? "usage_limit_blocked";
-                    row.ErrorMessage = decision.Message ?? "AI用量限制拒绝本次调用";
-                    return await FinishAsync(row);
-                }
-                usageLease = decision.Lease;
-            }
             using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(profile.TimeoutSeconds));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct);
-            using var wire = new AiTextWireCapture(beforeProviderDispatch: beforeProviderDispatch);
+            using var wire = new AiTextWireCapture(beforeProviderDispatch: beforeProviderDispatch)
+            {
+                BeforeFirstSend = () => AiPricingService.MarkSentAsync(db, row, DateTimeOffset.UtcNow, linked.Token)
+            };
             var prepared = false;
             var abortSource = "none";
             var outcomeKnown = false;
@@ -731,54 +707,45 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             }
             finally
             {
-                try
+                if (wire.RequestBody is { } sent)
                 {
-                    if (wire.RequestBody is { } sent)
-                    {
-                        row.RequestPayloadJson = SafeJson(sent, key, out var redacted);
-                        using var json = JsonDocument.Parse(sent); var messageRedacted = false;
-                        if (json.RootElement.TryGetProperty("messages", out var messages)) row.RequestMessagesJson = SafeJson(messages.GetRawText(), key, out messageRedacted);
-                        row.ContentRedacted = row.ContentRedacted == true || redacted || messageRedacted;
-                    }
-                    if (wire.ResponseBody is { } received || parsedResponse is not null)
-                    {
-                        string? wireJson = null;
-                        if (wire.ResponseBody is { } responseBody)
-                        {
-                            wireJson = SafeJson(ValidJson(responseBody), key, out var responseRedacted);
-                            row.ContentRedacted = row.ContentRedacted == true || responseRedacted;
-                        }
-                        row.ResponseRawJson = ComposeResponseAudit(parsedResponse, wireJson);
-                    }
-                    if (wire.RequestRejected)
-                    {
-                        row.Status = "failed";
-                        row.ErrorCode = "asr_request_mismatch";
-                        row.ErrorMessage = "SDK请求与固定音频/模型/语言不一致，本次未发送";
-                        abortSource = "request_rejected";
-                        outcomeKnown = true;
-                    }
-                    if (wire.ResponseTooLarge)
-                    {
-                        row.Status = "failed";
-                        row.ErrorCode = "response_too_large";
-                        row.ErrorMessage = "ASR响应超过4MiB，未保存为完整结果";
-                        abortSource = "response_too_large";
-                        outcomeKnown = false;
-                    }
-                    row.MetadataJson = Metadata(storedAudio.ObjectKey is not null, wire.ProviderAttempted, wire.RequestBody is not null,
-                        wire.ResponseBody is not null, reportedSeconds, wire.ResponseTooLarge,
-                        abortSource, outcomeKnown, upstreamStatus);
-                    result = await FinishAsync(row);
+                    row.RequestPayloadJson = SafeJson(sent, key, out var redacted);
+                    using var json = JsonDocument.Parse(sent); var messageRedacted = false;
+                    if (json.RootElement.TryGetProperty("messages", out var messages)) row.RequestMessagesJson = SafeJson(messages.GetRawText(), key, out messageRedacted);
+                    row.ContentRedacted = row.ContentRedacted == true || redacted || messageRedacted;
                 }
-                finally
+                if (wire.ResponseBody is { } received || parsedResponse is not null)
                 {
-                    if (usageLease is not null)
+                    string? wireJson = null;
+                    if (wire.ResponseBody is { } responseBody)
                     {
-                        try { await usageLimits!.EndAsync(usageLease, CancellationToken.None); }
-                        catch { /* The durable TTL still expires; never mask the actual call outcome. */ }
+                        wireJson = SafeJson(ValidJson(responseBody), key, out var responseRedacted);
+                        row.ContentRedacted = row.ContentRedacted == true || responseRedacted;
                     }
+                    row.ResponseRawJson = ComposeResponseAudit(parsedResponse, wireJson);
                 }
+                if (wire.RequestRejected)
+                {
+                    row.Status = "failed";
+                    row.ErrorCode = "asr_request_mismatch";
+                    row.ErrorMessage = "SDK请求与固定音频/模型/语言不一致，本次未发送";
+                    abortSource = "request_rejected";
+                    outcomeKnown = true;
+                }
+                if (wire.ResponseTooLarge)
+                {
+                    row.Status = "failed";
+                    row.ErrorCode = "response_too_large";
+                    row.ErrorMessage = "ASR响应超过4MiB，未保存为完整结果";
+                    abortSource = "response_too_large";
+                    outcomeKnown = false;
+                }
+                if (wire.ProviderAttempted || parsedResponse is not null)
+                    AiRequestBilling.Record(row, row.ResponseRawJson, MimoMultimodalResponseParser.EstimateAudioSeconds(audio));
+                row.MetadataJson = Metadata(storedAudio.ObjectKey is not null, wire.ProviderAttempted || parsedResponse is not null, wire.RequestBody is not null,
+                    wire.ResponseBody is not null, reportedSeconds, wire.ResponseTooLarge,
+                    abortSource, outcomeKnown, upstreamStatus);
+                result = await FinishAsync(row);
             }
             return result!;
         }
@@ -916,6 +883,8 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     .SetProperty(x => x.PromptTokens, row.PromptTokens)
                     .SetProperty(x => x.CompletionTokens, row.CompletionTokens)
                     .SetProperty(x => x.TotalTokens, row.TotalTokens)
+                    .SetProperty(x => x.BillingJson, row.BillingJson)
+                    .SetProperty(x => x.ReminderPendingId, row.ReminderPendingId)
                     .SetProperty(x => x.ErrorCode, row.ErrorCode)
                     .SetProperty(x => x.ErrorMessage, row.ErrorMessage)
                     .SetProperty(x => x.FinishedAt, row.FinishedAt)
@@ -925,12 +894,14 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     .SetProperty(x => x.MetadataJson, row.MetadataJson));
             db.Entry(row).State = EntityState.Detached;
             var current = await db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == row.Id);
+            await EvaluateReminderAsync(current);
             return UrlResult(current, false);
         }
         if (activeStatus != "running" || activeExpiry is null || activeExpiry <= now)
         {
             db.Entry(row).State = EntityState.Detached;
             var current = await db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == row.Id);
+            await EvaluateReminderAsync(current);
             return UrlResult(current, false);
         }
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -939,7 +910,13 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         {
             throw new DomainException(50301, "URL ASR结果记录未能确认保存；请先核对记录，不要自动重发");
         }
+        await EvaluateReminderAsync(row);
         return UrlResult(row, false);
+    }
+
+    private async Task EvaluateReminderAsync(AiRequestLogEntity row)
+    {
+        if (usageLimits is not null) await usageLimits.EvaluateReceiptAsync(row);
     }
     private static string SanitizeRemoteText(string? value, AiAsrInput? audio, out bool redacted)
     {
@@ -1041,6 +1018,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         try { await db.SaveChangesAsync(budget.Token); }
         catch (Exception error) when (error is DbUpdateException or OperationCanceledException)
         { throw new DomainException(50301, "ASR结果记录未能确认保存；请先核对记录，不要自动重发"); }
+        await EvaluateReminderAsync(row);
         return Result(row, false);
     }
 }

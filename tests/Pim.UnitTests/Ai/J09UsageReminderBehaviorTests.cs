@@ -132,7 +132,7 @@ public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host, 
     [Theory]
     [InlineData(100, 7, "tokens", "00000000-0000-4000-8000-000000000101")]
     [InlineData(79, 10, "cost-CNY", "00000000-0000-4000-8000-000000000102")]
-    public async Task QueuedTranscriptionWaitsAtLimitAndAutomaticallyResumesOnce(
+    public async Task QueuedTranscriptionContinuesAtEitherThresholdAndSendsOnlyOnce(
         int tokens, int amount, string reachedMetric, string clientRequestId)
     {
         var calls = host.ProviderCalls;
@@ -144,43 +144,13 @@ public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host, 
         Assert.Equal(AiUsageLimitLevels.Reached, reached.Level);
         Assert.Equal(reachedMetric, Assert.Single(reached.Metrics));
 
-        Assert.Equal(1, await host.DeliverAsync());
-        var blocked = await ReadSameJobAsync(queued);
-        Assert.Equal((AiAsrJobStatus.Blocked, "usage_limit_reached", false),
-            (blocked.Status, blocked.ErrorCode, blocked.Diagnostics.ProviderAttempted));
-        Assert.Null(blocked.ResponseText);
-        Assert.Null(blocked.FinishedAt);
-        Assert.Equal("因单项额度已达上限，本任务未发送；调整上限或进入新周期后自动继续",
-            blocked.ErrorMessage);
-        Assert.Equal(calls, host.ProviderCalls);
-        await ReportReadbackAsync(tokens, amount, reached, blocked, host.ProviderCalls - calls);
-
-        if (reachedMetric == "cost-CNY")
-        {
-            var cycle = await host.UsageAsync(rule.ConnectionId);
-            // The Shanghai calendar boundary is 16:00 UTC on the previous UTC date.
-            Assert.Equal(16, cycle.EndsAt.UtcDateTime.Hour);
-            host.SetTime(cycle.EndsAt.AddSeconds(-1));
-            await host.ScanAsync();
-            Assert.Equal(0, await host.DeliverAsync());
-            host.SetTime(cycle.EndsAt);
-            Assert.NotEqual(cycle.CycleKey, (await host.UsageAsync(rule.ConnectionId)).CycleKey);
-        }
-        else
-        {
-            await host.ScanAsync();
-            Assert.Equal(0, await host.DeliverAsync());
-            await host.SaveRuleAsync(rule, "CNY", tokenLimit: 101);
-        }
-
-        Assert.Equal(calls, host.ProviderCalls);
-        await host.ScanAsync();
+        // Re-deliver the queued identity while the threshold still applies.
         await host.ScanAsync();
         Assert.Equal(2, await host.DeliverAsync());
-        var resumed = await ReadSameJobAsync(queued);
-        AssertSucceeded(resumed);
+        var result = await ReadSameJobAsync(queued);
+        AssertSucceeded(result);
         Assert.Equal(calls + 1, host.ProviderCalls);
-        await ReportReadbackAsync(tokens, amount, reached, resumed, host.ProviderCalls - calls);
+        await ReportReadbackAsync(tokens, amount, reached, result, host.ProviderCalls - calls);
         Assert.Equal(reached.Id, Assert.Single(await host.RemindersAsync(rule.ConnectionId)).Id);
         await host.ScanAsync();
         Assert.Equal(0, await host.DeliverAsync());
@@ -219,11 +189,6 @@ public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host, 
         var oldReminder = Assert.Single(await host.RemindersAsync(rule.ConnectionId));
         Assert.Equal((oldMonth.CycleKey, "reached", "tokens"),
             (oldReminder.CycleKey, oldReminder.Level, Assert.Single(oldReminder.Metrics)));
-        await host.DeliverAsync();
-        var blocked = await ReadSameJobAsync(a);
-        Assert.Equal((AiAsrJobStatus.Blocked, "usage_limit_reached", false),
-            (blocked.Status, blocked.ErrorCode, blocked.Diagnostics.ProviderAttempted));
-        Assert.Equal(calls, host.ProviderCalls);
         var unsentAt = (await host.DetailAsync(a.LogId)).InitiatedAt;
 
         var readyAt = oldMonth.EndsAt;
@@ -257,13 +222,11 @@ public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host, 
         var sendUsage = await host.UsageAsync(rule.ConnectionId, sendMonth.CycleKey);
         var receiptUsage = await host.UsageAsync(rule.ConnectionId);
 
-        // Exercise real admission while the clock still shows the receipt period.
+        // The next task can run even when the delayed receipt reached the threshold.
         var next = await host.QueueTranscriptionAsync(rule.ConnectionId);
         await host.DeliverAsync();
         var nextResult = await ReadSameJobAsync(next);
         var nextCalls = host.ProviderCalls - calls - 1;
-        if (nextResult.Status == AiAsrJobStatus.Blocked)
-            await host.CancelJobAsync(next.ClientRequestId);
 
         await J09UsageReminderFixture.ReportAsync(output, new { scenario = "first-send-period", lateReceipt, a.ClientRequestId, a.LogId,
             queuedAt, a.AcceptedAt, beforeFirstSend = unsentAt, claimedAt = inFlight.StartedAt,
@@ -287,58 +250,42 @@ public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host, 
         if (lateReceipt)
         {
             Assert.NotEqual(sendMonth.CycleKey, receiptUsage.CycleKey);
-            Assert.Null(receiptUsage.TotalTokens);
-            AssertSucceeded(nextResult);
-            Assert.Equal(1, nextCalls);
+            Assert.Equal(0L, receiptUsage.TotalTokens);
         }
         else
-        {
             Assert.Equal(sendMonth.CycleKey, receiptUsage.CycleKey);
-            Assert.Equal((AiAsrJobStatus.Blocked, "usage_limit_reached", false, 0),
-                (nextResult.Status, nextResult.ErrorCode, nextResult.Diagnostics.ProviderAttempted, nextCalls));
-        }
+        AssertSucceeded(nextResult);
+        Assert.Equal(1, nextCalls);
+        var reminders = await host.RemindersAsync(rule.ConnectionId);
+        Assert.Single(reminders, x => x.CycleKey == sendMonth.CycleKey && x.Level == AiUsageLimitLevels.Reached);
     }
 
     [Fact]
-    public async Task NewerQueuedWorkDoesNotPreventAnOlderQuotaWaiterFromResuming()
+    public async Task QueuedRequestsOnOneConnectionAreNotSerializedByTheThreshold()
     {
         var calls = host.ProviderCalls;
         var rule = await host.CreateRuleAsync();
         var older = await host.QueueTranscriptionAsync(rule.ConnectionId);
         await host.RecordAsync(rule.ConnectionId, 100, 7m);
-        Assert.Equal(1, await host.DeliverAsync());
-        Assert.Equal("usage_limit_reached", (await ReadSameJobAsync(older)).ErrorCode);
-
         host.SetTime(older.AcceptedAt.AddSeconds(1));
         var newer = await host.QueueTranscriptionAsync(rule.ConnectionId);
-        Assert.Equal(AiAsrJobStatus.Queued, newer.Status);
-        await host.SaveRuleAsync(rule, "CNY", tokenLimit: 101);
-        await host.ScanAsync();
-        Assert.Equal(AiAsrJobStatus.Queued, (await ReadSameJobAsync(older)).Status);
-        Assert.Equal(calls, host.ProviderCalls);
-
-        // The earlier job is already back on the queue. Keep the later job's provider
-        // usage out of this check and deliver every message the scheduler produced.
-        Assert.Equal(AiAsrJobStatus.Cancelled, (await host.CancelJobAsync(newer.ClientRequestId)).Status);
-        await host.DeliverAsync();
+        Assert.Equal(2, await host.DeliverAsync());
         AssertSucceeded(await ReadSameJobAsync(older));
-        Assert.Equal(calls + 1, host.ProviderCalls);
+        AssertSucceeded(await ReadSameJobAsync(newer));
+        Assert.Equal(calls + 2, host.ProviderCalls);
     }
 
     [Fact]
-    public async Task CancellingWhileWaitingPreventsRecovery()
+    public async Task ExplicitCancellationAtThresholdPreventsDispatchAndRecovery()
     {
         var calls = host.ProviderCalls;
         var rule = await host.CreateRuleAsync();
         var queued = await host.QueueTranscriptionAsync(rule.ConnectionId);
         await host.RecordAsync(rule.ConnectionId, 100, 7m);
-        Assert.Equal(1, await host.DeliverAsync());
-        Assert.Equal("usage_limit_reached", (await ReadSameJobAsync(queued)).ErrorCode);
         var cancelled = await host.CancelJobAsync(queued.ClientRequestId);
         Assert.Equal(AiAsrJobStatus.Cancelled, cancelled.Status);
-        await host.SaveRuleAsync(rule, "CNY", tokenLimit: 101);
         await host.ScanAsync();
-        Assert.Equal(0, await host.DeliverAsync());
+        Assert.Equal(1, await host.DeliverAsync());
         var result = await ReadSameJobAsync(queued);
         Assert.Equal((AiAsrJobStatus.Cancelled, "user_cancelled_before_send", false),
             (result.Status, result.ErrorCode, result.Diagnostics.ProviderAttempted));
@@ -346,22 +293,21 @@ public sealed class J09UsageReminderBehaviorTests(J09UsageReminderFixture host, 
     }
 
     [Fact]
-    public async Task UnknownCostRemainsBlockedAfterPeriodChange()
+    public async Task UnknownCostIsVisibleAndTheTaskCompletesInItsOriginalPeriod()
     {
         var calls = host.ProviderCalls;
         var rule = await host.CreateRuleAsync();
         var queued = await host.QueueTranscriptionAsync(rule.ConnectionId);
         await host.RecordAsync(rule.ConnectionId, 1, null);
+        var usage = await host.UsageAsync(rule.ConnectionId);
+        Assert.Equal(AiUsageLimitStatuses.Unknown, usage.CostStatus);
+        Assert.Null(usage.EstimatedCost);
         Assert.Equal(1, await host.DeliverAsync());
-        var blocked = await ReadSameJobAsync(queued);
-        Assert.Equal((AiAsrJobStatus.Blocked, "usage_limit_unknown", false),
-            (blocked.Status, blocked.ErrorCode, blocked.Diagnostics.ProviderAttempted));
-        Assert.NotNull(blocked.FinishedAt);
-        host.SetTime((await host.UsageAsync(rule.ConnectionId)).EndsAt);
+        AssertSucceeded(await ReadSameJobAsync(queued));
+        host.SetTime(usage.EndsAt);
         await host.ScanAsync();
         Assert.Equal(0, await host.DeliverAsync());
-        Assert.Equal("usage_limit_unknown", (await ReadSameJobAsync(queued)).ErrorCode);
-        Assert.Equal(calls, host.ProviderCalls);
+        Assert.Equal(calls + 1, host.ProviderCalls);
     }
 
     [Fact]

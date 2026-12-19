@@ -10,8 +10,9 @@ import type { AiProviderConnection, AsrPreset, CallDetail, Model, ModelSettings 
 const fixture = vi.hoisted(() => ({
   user: { id: '11111111-1111-4111-8111-111111111111', role: 'admin' },
   api: { models: vi.fn(), settings: vi.fn(), connections: vi.fn(), createConnection: vi.fn(), updateConnection: vi.fn(),
-    connectionUsageLimit: vi.fn(), saveConnectionUsageLimit: vi.fn(), connectionUsage: vi.fn(), usageReminders: vi.fn(),
-    markUsageReminderRead: vi.fn(), saveModel: vi.fn(), removeModel: vi.fn(), saveSettings: vi.fn(),
+    connectionUsageLimit: vi.fn(), saveConnectionUsageLimit: vi.fn(), connectionUsage: vi.fn(), connectionUsageRequests: vi.fn(), usageReminders: vi.fn(),
+    markUsageReminderRead: vi.fn(), modelPricing: vi.fn(), saveModelPricing: vi.fn(),
+    saveModel: vi.fn(), removeModel: vi.fn(), saveSettings: vi.fn(),
     call: vi.fn(), lookup: vi.fn(), history: vi.fn(), detail: vi.fn(), usage: vi.fn(), legacy: vi.fn(), asrPresets: vi.fn(),
     testConnection: vi.fn(), connectionTestLatest: vi.fn(), connectionTests: vi.fn() },
 }))
@@ -54,7 +55,7 @@ beforeEach(() => {
   settings = { revision, enabled: true, textModelId: id, visionModelId: null, transcriptionModelId: null }
   connections = [{ id: '88888888-8888-4888-8888-888888888888', revision, name: '共享模型连接', modelCount: 1,
     limit: { connectionId: '88888888-8888-4888-8888-888888888888', revision, enabled: false, period: 'month', warningPercent: 80,
-      tokenLimit: null, costLimit: null, currency: null, timeZoneId: 'Asia/Shanghai' },
+      tokenLimit: null, costLimit: null, currency: null, costBasis: 'configured_estimate', timeZoneId: 'Asia/Shanghai' },
     updatedAt: '2026-10-27T00:00:00Z' }]
   fixture.api.models.mockImplementation(async () => [...models])
   fixture.api.settings.mockImplementation(async () => ({ ...settings }))
@@ -80,9 +81,14 @@ beforeEach(() => {
     period: 'month', cycleKey: '2026-11', startsAt: '2026-11-01T00:00:00Z', endsAt: '2026-12-01T00:00:00Z',
     timeZoneId: 'Asia/Shanghai', requestCount: 0, runningRequestCount: 0, incompleteRequestCount: 0,
     tokenReportedRequestCount: 0, tokenUnknownRequestCount: 0, totalTokens: 0, costKnownRequestCount: 0,
-    costUnknownRequestCount: 0, estimatedCost: 0, currency: null, tokenLimit: null, costLimit: null,
-    warningPercent: 80, tokenStatus: 'unknown', costStatus: 'unknown', status: 'unknown', coverageNotes: [] })
+    costUnknownRequestCount: 0, costExcludedRequestCount: 0, estimatedCost: null, currency: null,
+    costBasis: 'configured_estimate', tokenLimit: null, costLimit: null,
+    warningPercent: 80, tokenStatus: 'not_configured', costStatus: 'not_configured',
+    status: 'not_configured', coverageNotes: [] })
+  fixture.api.connectionUsageRequests.mockResolvedValue({ period: 'month', cycleKey: '2026-11',
+    timeZoneId: 'Asia/Shanghai', offset: 0, totalCount: 0, items: [] })
   fixture.api.usageReminders.mockResolvedValue([])
+  fixture.api.modelPricing.mockResolvedValue({ modelId: id, revision: '00000000-0000-0000-0000-000000000000' })
 })
 afterEach(() => { cleanup(); client?.clear() })
 
@@ -102,7 +108,7 @@ describe('AI文字调用完整页面', () => {
     expect(screen.queryByDisplayValue('fake-ui-key')).toBeNull()
   })
 
-  it('新模型可以绑定已有AI服务连接，保存后纳入连接级用量限制', async () => {
+  it('新模型可以绑定已有AI服务连接，保存后纳入连接级用量提醒', async () => {
     open(); await screen.findByRole('button', { name: '编辑 文字主模型' })
     await userEvent.click(screen.getByRole('button', { name: '添加模型' }))
     const dialog = screen.getByRole('dialog')
@@ -117,6 +123,46 @@ describe('AI文字调用完整页面', () => {
     expect(fixture.api.saveModel).toHaveBeenCalledWith(undefined, expect.objectContaining({
       providerConnectionId: connections[0].id,
     }))
+  })
+
+  it('普通和 Batch 费率独立保存，失败时保留原稿、零价与缺省单价', async () => {
+    const pricingRevision = '99999999-9999-4999-8999-999999999999'
+    const saved = {
+      modelId: id, revision: pricingRevision,
+      standard: { currency: 'CNY', billing: 'tokens', inputPerMillion: 0, outputPerMillion: null },
+      batch: { currency: 'USD', billing: 'tokens', inputPerMillion: 1.25, outputPerMillion: 3 },
+    }
+    fixture.api.saveModelPricing.mockRejectedValueOnce(new Error('费率暂时无法保存')).mockResolvedValueOnce(saved)
+    open()
+    const trigger = await screen.findByRole('button', { name: '设置费率 文字主模型' })
+    expect(fixture.api.modelPricing).not.toHaveBeenCalled()
+    await userEvent.click(trigger)
+    expect(await screen.findByText('普通费率')).toBeTruthy()
+    expect(fixture.api.modelPricing).toHaveBeenCalledWith(id, expect.any(AbortSignal))
+    for (const name of ['普通', 'Batch']) {
+      await userEvent.click(screen.getByRole('combobox', { name: name + '计价方式' }))
+      await userEvent.click(await screen.findByRole('option', { name: '按 Token 计价' }))
+    }
+    await userEvent.type(screen.getByLabelText('普通币种'), 'cny')
+    await userEvent.type(screen.getByLabelText('普通每百万输入 Token'), '0')
+    await userEvent.type(screen.getByLabelText('Batch币种'), 'USD')
+    await userEvent.type(screen.getByLabelText('Batch每百万输入 Token'), '1.25')
+    await userEvent.type(screen.getByLabelText('Batch每百万输出 Token'), '3')
+    await userEvent.click(screen.getByRole('button', { name: '保存费率' }))
+    expect(await screen.findByText('费率暂时无法保存')).toBeTruthy()
+    expect((screen.getByLabelText('Batch每百万输入 Token') as HTMLInputElement).value).toBe('1.25')
+    await userEvent.click(screen.getByRole('button', { name: '保存费率' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(fixture.api.saveModelPricing).toHaveBeenCalledTimes(2)
+    expect(fixture.api.saveModelPricing).toHaveBeenLastCalledWith(id, {
+      expectedModelRevision: revision, expectedRevision: '00000000-0000-0000-0000-000000000000',
+      standard: expect.objectContaining(saved.standard), batch: expect.objectContaining(saved.batch),
+    })
+    expect(fixture.api.saveModel).not.toHaveBeenCalled()
+    await userEvent.click(trigger)
+    expect((await screen.findByLabelText('普通每百万输入 Token') as HTMLInputElement).value).toBe('0')
+    expect((screen.getByLabelText('普通每百万输出 Token') as HTMLInputElement).value).toBe('')
+    expect((screen.getByLabelText('Batch每百万输出 Token') as HTMLInputElement).value).toBe('3')
   })
 
   it('编辑不回显或伪造凭据，留空保留旧密钥并携带版本', async () => {
@@ -430,7 +476,7 @@ describe('AI文字调用完整页面', () => {
 
   it('统计页展示连接级限制、周期用量与提醒入口', async () => {
     open('/settings/ai?tab=usage')
-    expect(await screen.findByText('连接级用量限制')).toBeTruthy()
+    expect(await screen.findByText('连接级用量提醒')).toBeTruthy()
     expect(await screen.findByText('共享模型连接')).toBeTruthy()
     expect(await screen.findByText('当前周期用量')).toBeTruthy()
     expect(fixture.api.connectionUsage).toHaveBeenCalledWith(
@@ -439,6 +485,152 @@ describe('AI文字调用完整页面', () => {
     expect(fixture.api.usageReminders).toHaveBeenCalledWith(
       { connectionId: connections[0].id, limit: 50 }, expect.any(AbortSignal),
     )
+  })
+
+  it('reminder link opens its persisted original period and keeps each billing basis distinct', async () => {
+    const reminderId = '99999999-9999-4999-8999-999999999999'
+    fixture.api.usageReminders.mockResolvedValue([{
+      id: reminderId, connectionId: connections[0].id, connectionName: connections[0].name,
+      period: 'month', cycleKey: '2026-11', level: 'warning', warningPercent: 80, timeZoneId: 'Asia/Shanghai',
+      metrics: ['cost-CNY'], snapshot: { totalTokens: 12, tokenLimit: null, estimatedCost: 8, costLimit: 10,
+        currency: 'CNY', costBasis: 'configured_estimate', requestCount: 1, tokenUnknownRequestCount: 0,
+        costUnknownRequestCount: 0, startsAt: '2026-11-01T00:00:00Z', endsAt: '2026-12-01T00:00:00Z' },
+      createdAt: '2026-11-20T00:00:00Z', updatedAt: '2026-11-20T00:00:00Z', read: false,
+    }])
+    fixture.api.connectionUsage.mockResolvedValue({ connectionId: connections[0].id,
+      connectionName: connections[0].name, period: 'month', cycleKey: '2026-11',
+      startsAt: '2026-11-01T00:00:00Z', endsAt: '2026-12-01T00:00:00Z', timeZoneId: 'Asia/Shanghai',
+      requestCount: 1, runningRequestCount: 0, incompleteRequestCount: 0, tokenReportedRequestCount: 1,
+      tokenUnknownRequestCount: 0, totalTokens: 12, costKnownRequestCount: 1, costUnknownRequestCount: 0,
+      costExcludedRequestCount: 0, estimatedCost: 0, currency: 'CNY', costBasis: 'configured_estimate',
+      tokenLimit: null, costLimit: 10, warningPercent: 80, tokenStatus: 'not_configured', costStatus: 'normal',
+      status: 'normal', coverageNotes: [], costPartialRequestCount: 0, costTotals: [] })
+    fixture.api.connectionUsageRequests.mockResolvedValue({ period: 'month', cycleKey: '2026-11',
+      timeZoneId: 'Asia/Shanghai', offset: 0, totalCount: 1, items: [{
+        logId, initiatedAt: '2026-11-20T00:00:00Z', model: 'synthetic-model', status: 'succeeded',
+        batch: false, providerAttempted: true, inputTokens: 10, outputTokens: 2, totalTokens: 12,
+        cachedInputTokens: null, audioInputTokens: null, cachedAudioInputTokens: null,
+        pricingRevision: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        rate: { currency: 'CNY', billing: 'tokens', inputPerMillion: 2, outputPerMillion: 6 },
+        processingSeconds: null, sourceSeconds: null, transcribedSeconds: null, billedSeconds: null,
+        billedSecondsSource: null, configuredEstimate: { amount: 0, currency: 'CNY' }, estimatePartial: false,
+        providerActual: { amount: 1.25, currency: 'CNY' }, providerEstimate: { amount: 0.75, currency: 'USD' },
+        lines: [{ component: 'input', quantity: 10, unit: 'per_million', unitPrice: 2, amount: 0 }],
+      }] })
+    open('/settings/ai?tab=usage')
+
+    await userEvent.click(await screen.findByRole('link', { name: '查看原周期明细' }))
+    expect(await screen.findByText('提醒原周期明细')).toBeTruthy()
+    expect(screen.getByTestId('location').textContent).toBe(
+      '/settings/ai?tab=history&connectionId=' + connections[0].id + '&period=month&cycleKey=2026-11&reminderId=' + reminderId,
+    )
+    await screen.findByText('配置费率计算明细')
+    const request = within(screen.getByRole('article'))
+    expect(request.getByText('0 CNY', { selector: 'dd' })).toBeTruthy()
+    expect(screen.getByText('1.25 CNY')).toBeTruthy()
+    expect(screen.getByText('0.75 USD')).toBeTruthy()
+    expect(fixture.api.connectionUsage).toHaveBeenCalledWith(
+      connections[0].id, 'month', '2026-11', expect.any(AbortSignal), reminderId,
+    )
+    expect(fixture.api.connectionUsageRequests).toHaveBeenCalledWith(
+      connections[0].id, { period: 'month', cycleKey: '2026-11', reminderId }, 0, 25, expect.any(AbortSignal),
+    )
+  })
+
+  it.each([
+    'period=month&cycleKey=2026-11',
+    'period=month&cycleKey=2026-13&reminderId=' + logId,
+    'period=month&cycleKey=1999-12&reminderId=' + logId,
+    'period=month&cycleKey=2201-01&reminderId=' + logId,
+    'period=day&cycleKey=2026-02-29&reminderId=' + logId,
+    'period=month&cycleKey=2026-11&reminderId=' + logId + '&reminderId=' + asrId,
+    'period=day&cycleKey=2026-11-01&reminderId=not-an-event',
+  ])('拒绝不完整或有歧义的提醒定位 %s', async (query) => {
+    open('/settings/ai?tab=history&connectionId=' + connections[0].id + '&' + query)
+
+    expect(await screen.findByText('提醒定位信息不完整')).toBeTruthy()
+    expect(fixture.api.connectionUsage).not.toHaveBeenCalled()
+    expect(fixture.api.connectionUsageRequests).not.toHaveBeenCalled()
+  })
+
+  it('跨连接提醒被服务端拒绝后保留错误，返回时清除定位参数', async () => {
+    fixture.api.connectionUsage.mockRejectedValue(new Error('此连接下没有对应的提醒'))
+    open('/settings/ai?tab=history&connectionId=' + connections[0].id + '&period=month&cycleKey=2026-11&reminderId=' + logId)
+    expect(await screen.findByText('此连接下没有对应的提醒')).toBeTruthy()
+    expect(fixture.api.connectionUsageRequests).not.toHaveBeenCalled()
+    expect(fixture.api.history).not.toHaveBeenCalled()
+    await userEvent.click(screen.getByRole('button', { name: '返回全部调用记录' }))
+    expect(screen.getByTestId('location').textContent).toBe('/settings/ai?tab=history')
+    await waitFor(() => expect(fixture.api.history).toHaveBeenCalled())
+  })
+
+  it('普通账号打开有效提醒链接时只显示管理员权限提示', async () => {
+    fixture.user.role = 'user'
+    open('/settings/ai?tab=history&connectionId=' + connections[0].id + '&period=month&cycleKey=2026-11&reminderId=' + logId)
+    expect(await screen.findByText('需要管理员权限')).toBeTruthy()
+    expect(fixture.api.connectionUsage).not.toHaveBeenCalled()
+    expect(fixture.api.connectionUsageRequests).not.toHaveBeenCalled()
+    expect(fixture.api.history).not.toHaveBeenCalled()
+  })
+
+  it('用量提醒保存失败时保留草稿并显示具体错误', async () => {
+    fixture.api.saveConnectionUsageLimit.mockRejectedValue(new Error('用量设置已被修改，请刷新核对后再保存'))
+    open('/settings/ai?tab=usage')
+    await screen.findByText('当前周期用量')
+    await userEvent.type(screen.getByLabelText('Token 提醒值（可选）'), '12500')
+    await userEvent.click(screen.getByRole('button', { name: '保存用量提醒' }))
+    expect(await screen.findByText('用量设置已被修改，请刷新核对后再保存')).toBeTruthy()
+    expect((screen.getByLabelText('Token 提醒值（可选）') as HTMLInputElement).value).toBe('12500')
+  })
+
+  it('shows cost basis and distinguishes not configured, pending and zero values', async () => {
+    connections = [{ ...connections[0], limit: { ...connections[0].limit, enabled: true,
+      tokenLimit: 100, costLimit: 10, currency: 'CNY', costBasis: 'provider_actual' } }]
+    fixture.api.connectionUsage.mockResolvedValue({
+      connectionId: connections[0].id, connectionName: connections[0].name,
+      period: 'month', cycleKey: '2026-11', startsAt: '2026-11-01T00:00:00Z', endsAt: '2026-12-01T00:00:00Z',
+      timeZoneId: 'Asia/Shanghai', requestCount: 3, runningRequestCount: 0, incompleteRequestCount: 0,
+      tokenReportedRequestCount: 2, tokenUnknownRequestCount: 1, totalTokens: 0,
+      costKnownRequestCount: 1, costUnknownRequestCount: 1, costExcludedRequestCount: 2,
+      estimatedCost: 0, currency: 'CNY', costBasis: 'provider_actual', tokenLimit: 100, costLimit: 10,
+      warningPercent: 80, tokenStatus: 'unknown', costStatus: 'unknown', status: 'unknown',
+      coverageNotes: ['其他币种费用不计入CNY'],
+    })
+    open('/settings/ai?tab=usage')
+
+    expect(await screen.findByText('当前周期用量')).toBeTruthy()
+    expect(screen.getByText(/费用依据 服务商实际金额/)).toBeTruthy()
+    expect(screen.getByText(/其他币种 2 条/)).toBeTruthy()
+    expect(screen.getByText(/Token 状态 用量待确认/)).toBeTruthy()
+    expect(screen.getByText(/待确认费用 1 条/)).toBeTruthy()
+    expect(screen.getByText('0 CNY')).toBeTruthy()
+  })
+
+  it('saves the selected cost basis and marks a reminder read', async () => {
+    connections = [{ ...connections[0], limit: { ...connections[0].limit, enabled: true,
+      tokenLimit: null, costLimit: 10, currency: 'CNY', costBasis: 'configured_estimate' } }]
+    fixture.api.usageReminders.mockResolvedValue([{
+      id: '99999999-9999-4999-8999-999999999999', connectionId: connections[0].id,
+      connectionName: connections[0].name, period: 'month', cycleKey: '2026-11', level: 'warning',
+      warningPercent: 80, timeZoneId: 'Asia/Shanghai', metrics: ['cost-CNY'],
+      snapshot: { totalTokens: null, tokenLimit: null, estimatedCost: 8, costLimit: 10, currency: 'CNY',
+        costBasis: 'configured_estimate', requestCount: 2, tokenUnknownRequestCount: 0,
+        costUnknownRequestCount: 0, startsAt: '2026-11-01T00:00:00Z', endsAt: '2026-12-01T00:00:00Z' },
+      createdAt: '2026-11-20T00:00:00Z', updatedAt: '2026-11-20T00:00:00Z', read: false,
+    }])
+    open('/settings/ai?tab=usage')
+
+    await screen.findByText('当前周期用量')
+    await userEvent.click(screen.getByRole('combobox', { name: '费用依据' }))
+    await userEvent.click(await screen.findByRole('option', { name: '服务商实际金额' }))
+    await userEvent.click(screen.getByRole('button', { name: '保存用量提醒' }))
+    await waitFor(() => expect(fixture.api.saveConnectionUsageLimit).toHaveBeenCalledWith(
+      connections[0].id,
+      expect.objectContaining({ costBasis: 'provider_actual', costLimit: 10, currency: 'CNY' }),
+    ))
+
+    await userEvent.click(await screen.findByRole('button', { name: '标记已读' }))
+    expect(fixture.api.markUsageReminderRead).toHaveBeenCalledWith('99999999-9999-4999-8999-999999999999')
   })
 
   it('marks ASR readiness as undetermined while presets load or fail', async () => {

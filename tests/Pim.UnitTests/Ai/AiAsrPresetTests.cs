@@ -77,7 +77,7 @@ public sealed class AiAsrPresetTests : IDisposable
     }
 
     [Fact]
-    public async Task UsageLimitRejectionReleasesSynchronousAsrGate()
+    public async Task UsageLimitReachedDoesNotBlockSynchronousAsr()
     {
         var (request, model) = await Setup(useUsageLimits: true);
         var profile = await _db.AiModelProfiles.AsNoTracking().SingleAsync(x => x.Id == model.Id);
@@ -100,20 +100,15 @@ public sealed class AiAsrPresetTests : IDisposable
         });
         await _db.SaveChangesAsync();
 
-        var blocked = await LimitedCaller.CallAsync(request, default);
-        Assert.Equal(AiRequestStatus.Blocked, blocked.Status);
-        Assert.Equal("usage_limit_reached",
-            (await _db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == blocked.LogId)).ErrorCode);
-        Assert.Equal(0, _wire.Calls);
-
-        var current = await UsageLimits.GetRuleAsync(connectionId, default);
-        await UsageLimits.SaveRuleAsync(connectionId,
-            new(current.Revision, false, current.Period, current.WarningPercent,
-                current.TokenLimit, current.CostLimit, current.Currency, current.TimeZoneId), default);
-
-        var allowed = await LimitedCaller.CallAsync(request with { ClientRequestId = Guid.NewGuid() }, default);
+        var allowed = await LimitedCaller.CallAsync(request, default);
         Assert.Equal(AiRequestStatus.Succeeded, allowed.Status);
         Assert.Equal(1, _wire.Calls);
+        Assert.Equal(AiUsageLimitLevels.Reached,
+            Assert.Single(await UsageLimits.ListRemindersAsync(connectionId, false, 50, default)).Level);
+
+        var next = await LimitedCaller.CallAsync(request with { ClientRequestId = Guid.NewGuid() }, default);
+        Assert.Equal(AiRequestStatus.Succeeded, next.Status);
+        Assert.Equal(2, _wire.Calls);
     }
 
     [Theory]

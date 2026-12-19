@@ -1098,6 +1098,55 @@
         ],
         "type": "object"
       },
+      "AiModelPricingDto": {
+        "additionalProperties": false,
+        "properties": {
+          "batch": {
+            "$ref": "#/components/schemas/AiPriceRateDto"
+          },
+          "modelId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "revision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "standard": {
+            "$ref": "#/components/schemas/AiPriceRateDto"
+          }
+        },
+        "required": [
+          "modelId",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "AiModelPricingDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/AiModelPricingDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
       "AiModelSettingsDto": {
         "additionalProperties": false,
         "properties": {
@@ -1167,6 +1216,64 @@
           "code",
           "message",
           "timestamp"
+        ],
+        "type": "object"
+      },
+      "AiPriceRateDto": {
+        "additionalProperties": false,
+        "properties": {
+          "audioInputPerMillion": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "billing": {
+            "enum": [
+              "tokens",
+              "duration"
+            ],
+            "type": "string"
+          },
+          "cachedInputPerMillion": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "inputPerMillion": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "outputPerMillion": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "perMinute": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "rounding": {
+            "enum": [
+              "seconds",
+              "minute"
+            ],
+            "type": "string"
+          },
+          "separateAudioInput": {
+            "type": "boolean"
+          },
+          "separateCachedInput": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "billing",
+          "currency"
         ],
         "type": "object"
       },
@@ -1714,6 +1821,54 @@
         },
         "type": "object"
       },
+      "AiUsageAmountDto": {
+        "additionalProperties": false,
+        "properties": {
+          "amount": {
+            "format": "double",
+            "type": "number"
+          },
+          "currency": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "amount",
+          "currency"
+        ],
+        "type": "object"
+      },
+      "AiUsageCostTotalDto": {
+        "additionalProperties": false,
+        "properties": {
+          "amount": {
+            "format": "double",
+            "type": "number"
+          },
+          "basis": {
+            "type": "string"
+          },
+          "completeRequestCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "partialRequestCount": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "amount",
+          "basis",
+          "completeRequestCount",
+          "currency",
+          "partialRequestCount"
+        ],
+        "type": "object"
+      },
       "AiUsageGroupDto": {
         "additionalProperties": false,
         "properties": {
@@ -1785,6 +1940,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "costBasis": {
+            "enum": [
+              "configured_estimate",
+              "provider_actual"
+            ],
+            "type": "string"
+          },
           "costLimit": {
             "format": "double",
             "nullable": true,
@@ -1823,6 +1985,7 @@
         },
         "required": [
           "connectionId",
+          "costBasis",
           "enabled",
           "period",
           "revision",
@@ -1859,10 +2022,25 @@
       "AiUsageLimitSnapshotDto": {
         "additionalProperties": false,
         "properties": {
+          "costBasis": {
+            "enum": [
+              "configured_estimate",
+              "provider_actual"
+            ],
+            "type": "string"
+          },
+          "costExcludedRequestCount": {
+            "format": "int32",
+            "type": "integer"
+          },
           "costLimit": {
             "format": "double",
             "nullable": true,
             "type": "number"
+          },
+          "costPartialRequestCount": {
+            "format": "int32",
+            "type": "integer"
           },
           "costUnknownRequestCount": {
             "format": "int32",
@@ -1905,6 +2083,7 @@
           }
         },
         "required": [
+          "costBasis",
           "costUnknownRequestCount",
           "endsAt",
           "requestCount",
@@ -1923,6 +2102,17 @@
           "connectionName": {
             "type": "string"
           },
+          "costBasis": {
+            "enum": [
+              "configured_estimate",
+              "provider_actual"
+            ],
+            "type": "string"
+          },
+          "costExcludedRequestCount": {
+            "format": "int32",
+            "type": "integer"
+          },
           "costKnownRequestCount": {
             "format": "int32",
             "type": "integer"
@@ -1932,8 +2122,18 @@
             "nullable": true,
             "type": "number"
           },
+          "costPartialRequestCount": {
+            "format": "int32",
+            "type": "integer"
+          },
           "costStatus": {
             "type": "string"
+          },
+          "costTotals": {
+            "items": {
+              "$ref": "#/components/schemas/AiUsageCostTotalDto"
+            },
+            "type": "array"
           },
           "costUnknownRequestCount": {
             "format": "int32",
@@ -2019,8 +2219,12 @@
         "required": [
           "connectionId",
           "connectionName",
+          "costBasis",
+          "costExcludedRequestCount",
           "costKnownRequestCount",
+          "costPartialRequestCount",
           "costStatus",
+          "costTotals",
           "costUnknownRequestCount",
           "coverageNotes",
           "cycleKey",
@@ -2061,6 +2265,37 @@
           "code",
           "message",
           "timestamp"
+        ],
+        "type": "object"
+      },
+      "AiUsagePriceLineDto": {
+        "additionalProperties": false,
+        "properties": {
+          "amount": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "component": {
+            "type": "string"
+          },
+          "quantity": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "unit": {
+            "type": "string"
+          },
+          "unitPrice": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          }
+        },
+        "required": [
+          "component",
+          "unit"
         ],
         "type": "object"
       },
@@ -2149,6 +2384,188 @@
             },
             "nullable": true,
             "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "AiUsageRequestDto": {
+        "additionalProperties": false,
+        "properties": {
+          "audioInputTokens": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "batch": {
+            "type": "boolean"
+          },
+          "billedSeconds": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "billedSecondsSource": {
+            "nullable": true,
+            "type": "string"
+          },
+          "cachedAudioInputTokens": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "cachedInputTokens": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "configuredEstimate": {
+            "$ref": "#/components/schemas/AiUsageAmountDto"
+          },
+          "estimatePartial": {
+            "type": "boolean"
+          },
+          "initiatedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "inputTokens": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/AiUsagePriceLineDto"
+            },
+            "type": "array"
+          },
+          "logId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "outputTokens": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "pricingRevision": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "processingSeconds": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "providerActual": {
+            "$ref": "#/components/schemas/AiUsageAmountDto"
+          },
+          "providerAttempted": {
+            "nullable": true,
+            "type": "boolean"
+          },
+          "providerEstimate": {
+            "$ref": "#/components/schemas/AiUsageAmountDto"
+          },
+          "rate": {
+            "$ref": "#/components/schemas/AiPriceRateDto"
+          },
+          "sourceSeconds": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "status": {
+            "type": "string"
+          },
+          "totalTokens": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "transcribedSeconds": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          }
+        },
+        "required": [
+          "batch",
+          "estimatePartial",
+          "initiatedAt",
+          "lines",
+          "logId",
+          "model",
+          "status"
+        ],
+        "type": "object"
+      },
+      "AiUsageRequestPageDto": {
+        "additionalProperties": false,
+        "properties": {
+          "cycleKey": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AiUsageRequestDto"
+            },
+            "type": "array"
+          },
+          "offset": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "period": {
+            "enum": [
+              "day",
+              "month"
+            ],
+            "type": "string"
+          },
+          "timeZoneId": {
+            "type": "string"
+          },
+          "totalCount": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cycleKey",
+          "items",
+          "offset",
+          "period",
+          "timeZoneId",
+          "totalCount"
+        ],
+        "type": "object"
+      },
+      "AiUsageRequestPageDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/AiUsageRequestPageDto"
           },
           "message": {
             "type": "string"
@@ -2371,6 +2788,30 @@
         ],
         "type": "object"
       },
+      "SaveAiModelPricingRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "batch": {
+            "$ref": "#/components/schemas/AiPriceRateDto"
+          },
+          "expectedModelRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "standard": {
+            "$ref": "#/components/schemas/AiPriceRateDto"
+          }
+        },
+        "required": [
+          "expectedModelRevision",
+          "expectedRevision"
+        ],
+        "type": "object"
+      },
       "SaveAiModelRequest": {
         "additionalProperties": false,
         "properties": {
@@ -2503,6 +2944,14 @@
       "SaveAiUsageLimitRuleRequest": {
         "additionalProperties": false,
         "properties": {
+          "costBasis": {
+            "enum": [
+              "configured_estimate",
+              "provider_actual"
+            ],
+            "nullable": true,
+            "type": "string"
+          },
           "costLimit": {
             "format": "double",
             "nullable": true,
@@ -3168,6 +3617,14 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "reminderId",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -3303,6 +3760,94 @@
           },
           "413": {
             "description": "Content Too Large"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
+    "/api/v1/ai/connections/{id}/usage-requests": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "period",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cycleKey",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "reminderId",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiUsageRequestPageDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
           },
           "426": {
             "$ref": "../shared.json#/components/responses/PimHttpsRequired"
@@ -3767,6 +4312,117 @@
               }
             },
             "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
+    "/api/v1/ai/models/{id}/pricing": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiModelPricingDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      },
+      "put": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveAiModelPricingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiModelPricingDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Content Too Large"
           },
           "426": {
             "$ref": "../shared.json#/components/responses/PimHttpsRequired"

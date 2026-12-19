@@ -68,7 +68,7 @@ public sealed class AiRequestLogEntity
     public DateTimeOffset StartedAt { get; set; } = DateTimeOffset.UtcNow;
 
     /// <summary>
-    /// Stable period attribution captured when the caller first submitted the request.
+    /// Stable period attribution captured at the first provider send or original batch submission.
     /// Background queue claims must never overwrite it. Legacy rows leave it null and
     /// usage queries fall back to <see cref="StartedAt"/>.
     /// </summary>
@@ -125,6 +125,12 @@ public sealed class AiRequestLogEntity
     [Column("currency")]
     [MaxLength(16)]
     public string? Currency { get; set; }
+
+    // Only the frozen rate and allowlisted metering facts survive here, independently of raw content.
+    [Column("billing_json", TypeName = "jsonb")] public string? BillingJson { get; set; }
+
+    // A receipt and its retryable reminder work are committed together. A newer receipt gets a new id.
+    [Column("reminder_pending_id")] public Guid? ReminderPendingId { get; set; }
 
     [Column("input_chars")]
     public int InputChars { get; set; }

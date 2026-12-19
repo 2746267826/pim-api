@@ -59,11 +59,13 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ISystemStatusService, SystemStatusService>();
         services.AddScoped<IAiUsageService, AiUsageService>();
         services.AddScoped<AiModelSettingsService>();
+        services.AddScoped<AiPricingService>();
         services.AddScoped<AiUsageLimitService>(sp => new AiUsageLimitService(
             sp.GetRequiredService<PimDbContext>(),
             sp.GetRequiredService<ICurrentUserService>(),
             sp.GetService<TimeProvider>(),
-            sp.GetRequiredService<DbContextOptions<PimDbContext>>()));
+            sp.GetRequiredService<DbContextOptions<PimDbContext>>(),
+            sp.GetService<ILogger<AiUsageLimitService>>()));
         services.AddSingleton<IAiAsrPreset, MimoAsrPreset>();
         services.AddSingleton<IAiAsrPreset>(sp => new Pim.Infrastructure.Ai.Asr.Mimo.MimoMultimodalPreset(
             _ => sp.GetRequiredService<IHttpClientFactory>().CreateClient(AiProfileChatClientFactory.ClientName)));
@@ -115,6 +117,7 @@ public static class ServiceCollectionExtensions
             services.AddScoped<Pim.Infrastructure.Notes.NoteAsrDispatchJob>();
             services.AddScoped<AiAsrJob>();
             services.AddScoped<AiAsrJobDispatchJob>();
+            services.AddScoped<AiUsageReminderJob>();
             services.AddScoped<IAsrJobDispatcher, HangfireAsrJobDispatcher>();
             services.AddScoped<IHangfireMonitoringClient, HangfireMonitoringClient>();
         }

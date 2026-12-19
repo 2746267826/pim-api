@@ -791,6 +791,7 @@ export interface paths {
                 query?: {
                     period?: string;
                     cycleKey?: string;
+                    reminderId?: string;
                 };
                 header?: never;
                 path: {
@@ -968,6 +969,78 @@ export interface paths {
                 426: components["responses"]["PimHttpsRequired"];
             };
         };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ai/connections/{id}/usage-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: {
+                    period?: string;
+                    cycleKey?: string;
+                    reminderId?: string;
+                    offset?: number;
+                    limit?: number;
+                };
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AiUsageRequestPageDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -1514,6 +1587,133 @@ export interface paths {
             };
         };
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ai/models/{id}/pricing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AiModelPricingDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["SaveAiModelPricingRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AiModelPricingDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Content Too Large */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
         post?: never;
         delete?: never;
         options?: never;
@@ -2718,6 +2918,22 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        AiModelPricingDto: {
+            batch?: components["schemas"]["AiPriceRateDto"];
+            /** Format: uuid */
+            modelId: string;
+            /** Format: uuid */
+            revision: string;
+            standard?: components["schemas"]["AiPriceRateDto"];
+        };
+        AiModelPricingDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["AiModelPricingDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
         AiModelSettingsDto: {
             /** Format: uuid */
             calendarPlanningModelId?: string | null;
@@ -2742,6 +2958,25 @@ export interface components {
             message: string;
             /** Format: date-time */
             timestamp: string;
+        };
+        AiPriceRateDto: {
+            /** Format: double */
+            audioInputPerMillion?: number | null;
+            /** @enum {string} */
+            billing: "tokens" | "duration";
+            /** Format: double */
+            cachedInputPerMillion?: number | null;
+            currency: string;
+            /** Format: double */
+            inputPerMillion?: number | null;
+            /** Format: double */
+            outputPerMillion?: number | null;
+            /** Format: double */
+            perMinute?: number | null;
+            /** @enum {string} */
+            rounding?: "seconds" | "minute";
+            separateAudioInput?: boolean;
+            separateCachedInput?: boolean;
         };
         AiProviderConnectionDto: {
             /** Format: uuid */
@@ -2914,6 +3149,21 @@ export interface components {
             /** Format: int32 */
             totalTokens?: number | null;
         };
+        AiUsageAmountDto: {
+            /** Format: double */
+            amount: number;
+            currency: string;
+        };
+        AiUsageCostTotalDto: {
+            /** Format: double */
+            amount: number;
+            basis: string;
+            /** Format: int32 */
+            completeRequestCount: number;
+            currency: string;
+            /** Format: int32 */
+            partialRequestCount: number;
+        };
         AiUsageGroupDto: {
             /** Format: double */
             averageDurationMs?: number | null;
@@ -2942,6 +3192,8 @@ export interface components {
         AiUsageLimitRuleDto: {
             /** Format: uuid */
             connectionId: string;
+            /** @enum {string} */
+            costBasis: "configured_estimate" | "provider_actual";
             /** Format: double */
             costLimit?: number | null;
             currency?: string | null;
@@ -2965,8 +3217,14 @@ export interface components {
             timestamp: string;
         };
         AiUsageLimitSnapshotDto: {
+            /** @enum {string} */
+            costBasis: "configured_estimate" | "provider_actual";
+            /** Format: int32 */
+            costExcludedRequestCount?: number;
             /** Format: double */
             costLimit?: number | null;
+            /** Format: int32 */
+            costPartialRequestCount?: number;
             /** Format: int32 */
             costUnknownRequestCount: number;
             currency?: string | null;
@@ -2989,11 +3247,18 @@ export interface components {
             /** Format: uuid */
             connectionId: string;
             connectionName: string;
+            /** @enum {string} */
+            costBasis: "configured_estimate" | "provider_actual";
+            /** Format: int32 */
+            costExcludedRequestCount: number;
             /** Format: int32 */
             costKnownRequestCount: number;
             /** Format: double */
             costLimit?: number | null;
+            /** Format: int32 */
+            costPartialRequestCount: number;
             costStatus: string;
+            costTotals: components["schemas"]["AiUsageCostTotalDto"][];
             /** Format: int32 */
             costUnknownRequestCount: number;
             coverageNotes: string[];
@@ -3035,6 +3300,16 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        AiUsagePriceLineDto: {
+            /** Format: double */
+            amount?: number | null;
+            component: string;
+            /** Format: double */
+            quantity?: number | null;
+            unit: string;
+            /** Format: double */
+            unitPrice?: number | null;
+        };
         AiUsageReminderDto: {
             /** Format: uuid */
             connectionId: string;
@@ -3060,6 +3335,64 @@ export interface components {
             /** Format: int32 */
             code: number;
             data?: components["schemas"]["AiUsageReminderDto"][] | null;
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        AiUsageRequestDto: {
+            /** Format: int32 */
+            audioInputTokens?: number | null;
+            batch: boolean;
+            /** Format: double */
+            billedSeconds?: number | null;
+            billedSecondsSource?: string | null;
+            /** Format: int32 */
+            cachedAudioInputTokens?: number | null;
+            /** Format: int32 */
+            cachedInputTokens?: number | null;
+            configuredEstimate?: components["schemas"]["AiUsageAmountDto"];
+            estimatePartial: boolean;
+            /** Format: date-time */
+            initiatedAt: string;
+            /** Format: int32 */
+            inputTokens?: number | null;
+            lines: components["schemas"]["AiUsagePriceLineDto"][];
+            /** Format: uuid */
+            logId: string;
+            model: string;
+            /** Format: int32 */
+            outputTokens?: number | null;
+            /** Format: uuid */
+            pricingRevision?: string | null;
+            /** Format: double */
+            processingSeconds?: number | null;
+            providerActual?: components["schemas"]["AiUsageAmountDto"];
+            providerAttempted?: boolean | null;
+            providerEstimate?: components["schemas"]["AiUsageAmountDto"];
+            rate?: components["schemas"]["AiPriceRateDto"];
+            /** Format: double */
+            sourceSeconds?: number | null;
+            status: string;
+            /** Format: int32 */
+            totalTokens?: number | null;
+            /** Format: double */
+            transcribedSeconds?: number | null;
+        };
+        AiUsageRequestPageDto: {
+            cycleKey: string;
+            items: components["schemas"]["AiUsageRequestDto"][];
+            /** Format: int32 */
+            offset: number;
+            /** @enum {string} */
+            period: "day" | "month";
+            timeZoneId: string;
+            /** Format: int32 */
+            totalCount: number;
+        };
+        AiUsageRequestPageDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["AiUsageRequestPageDto"];
             message: string;
             /** Format: date-time */
             timestamp: string;
@@ -3128,6 +3461,14 @@ export interface components {
             name: string;
         };
         BooleanApiResponse: SharedComponents["schemas"]["BooleanApiResponse"];
+        SaveAiModelPricingRequest: {
+            batch?: components["schemas"]["AiPriceRateDto"];
+            /** Format: uuid */
+            expectedModelRevision: string;
+            /** Format: uuid */
+            expectedRevision: string;
+            standard?: components["schemas"]["AiPriceRateDto"];
+        };
         SaveAiModelRequest: {
             apiKey?: string | null;
             asrBatchBaseUrl?: string | null;
@@ -3170,6 +3511,8 @@ export interface components {
             name: string;
         };
         SaveAiUsageLimitRuleRequest: {
+            /** @enum {string|null} */
+            costBasis?: "configured_estimate" | "provider_actual" | null;
             /** Format: double */
             costLimit?: number | null;
             currency?: string | null;

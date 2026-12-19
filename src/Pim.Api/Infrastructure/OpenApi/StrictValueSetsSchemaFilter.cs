@@ -45,8 +45,15 @@ public sealed class StrictValueSetsSchemaFilter : ISchemaFilter
         // AiUsageLimitService.ValidatePeriod accepts exactly these two values (others → 40001).
         // Response period values are service-generated and therefore from the same closed set.
         ["SaveAiUsageLimitRuleRequest.Period"] = AiUsageLimitPeriods.All,
+        ["SaveAiUsageLimitRuleRequest.CostBasis"] = AiUsageCostBases.All,
         ["AiUsageLimitRuleDto.Period"] = AiUsageLimitPeriods.All,
+        ["AiUsageLimitRuleDto.CostBasis"] = AiUsageCostBases.All,
         ["AiUsageLimitUsageDto.Period"] = AiUsageLimitPeriods.All,
+        ["AiUsageLimitUsageDto.CostBasis"] = AiUsageCostBases.All,
+        ["AiUsageLimitSnapshotDto.CostBasis"] = AiUsageCostBases.All,
+        ["AiPriceRateDto.Billing"] = [AiPricingUnits.Tokens, AiPricingUnits.Duration],
+        ["AiPriceRateDto.Rounding"] = [AiPricingUnits.Seconds, AiPricingUnits.RoundUpMinute],
+        ["AiUsageRequestPageDto.Period"] = AiUsageLimitPeriods.All,
         ["AiUsageReminderDto.Period"] = AiUsageLimitPeriods.All,
     };
 

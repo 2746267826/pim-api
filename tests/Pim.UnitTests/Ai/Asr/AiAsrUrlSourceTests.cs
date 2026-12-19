@@ -68,7 +68,7 @@ public sealed class AiAsrUrlSourceTests
     }
 
     [Fact]
-    public async Task UsageLimitRejectionReleasesUrlAsrGate()
+    public async Task UsageLimitReachedDoesNotBlockUrlAsr()
     {
         var handler = new CountingHandler((_, _) => Task.FromResult(JsonResponse(new
         {
@@ -111,22 +111,16 @@ public sealed class AiAsrUrlSourceTests
         var gate = new AiTextCallGate();
         var service = Service(fixture, registry, fetcher, limits, gate);
         var blocked = await service.CallUrlAsync(Request(fixture, preset.Descriptor), CancellationToken.None);
-        Assert.Equal(AiRequestStatus.Blocked, blocked.Status);
-        Assert.Equal("usage_limit_reached",
-            (await fixture.Db.AiRequestLogs.AsNoTracking()
-                .SingleAsync(x => x.Id == blocked.LogId)).ErrorCode);
-        Assert.Equal(0, handler.Calls);
-        Assert.Equal(0, fetcher.Calls);
-
-        var current = await limits.GetRuleAsync(connectionId, default);
-        await limits.SaveRuleAsync(connectionId,
-            new(current.Revision, false, current.Period, current.WarningPercent,
-                current.TokenLimit, current.CostLimit, current.Currency, current.TimeZoneId), default);
-
-        var allowed = await service.CallUrlAsync(Request(fixture, preset.Descriptor), CancellationToken.None);
-        Assert.Equal(AiRequestStatus.Succeeded, allowed.Status);
+        Assert.Equal(AiRequestStatus.Succeeded, blocked.Status);
         Assert.Equal(1, handler.Calls);
         Assert.Equal(1, fetcher.Calls);
+
+        var next = await service.CallUrlAsync(Request(fixture, preset.Descriptor), CancellationToken.None);
+        Assert.Equal(AiRequestStatus.Succeeded, next.Status);
+        Assert.Equal(2, handler.Calls);
+        Assert.Equal(2, fetcher.Calls);
+        Assert.Equal(AiUsageLimitLevels.Reached,
+            Assert.Single(await limits.ListRemindersAsync(connectionId, false, 50, default)).Level);
     }
 
     [Fact]

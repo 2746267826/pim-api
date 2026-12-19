@@ -95,7 +95,6 @@ public sealed class AiConnectionTestService(
             AttemptNumber = 1,
             MaxAttempts = 1,
             StartedAt = started,
-            InitiatedAt = started,
             FinishedAt = configurationError is null ? null : started,
             ExecutionExpiresAt = started.AddSeconds(profile.TimeoutSeconds + 60),
             RequestMessagesJson = RequestSnapshot(request.Capability),
@@ -162,27 +161,16 @@ public sealed class AiConnectionTestService(
                 AiConnectionTestStatus.Blocked, null, "busy",
                 "当前并发已达上限，本次测试未发送服务商；请稍后明确重试", providerAttempted: false);
 
-        AiUsageLimitLease? usageLease = null;
         var providerAttempted = false;
         try
         {
-            if (usageLimits is not null && profile.ProviderConnectionId is { } connectionId)
-            {
-                var decision = await usageLimits.TryBeginAsync(connectionId, row.CorrelationId, PurposeKey,
-                    TimeSpan.FromSeconds(profile.TimeoutSeconds + 60), ct);
-                if (!decision.Allowed)
-                    return await FinishAsync(row, profile, probe, request.Capability,
-                        AiConnectionTestStatus.Blocked, null,
-                        decision.ErrorCode ?? "usage_limit_blocked",
-                        decision.Message ?? "AI用量限制拒绝本次测试",
-                        providerAttempted: false);
-                usageLease = decision.Lease;
-            }
-
             using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(profile.TimeoutSeconds));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct);
-            using var wire = new AiTextWireCapture();
+            using var wire = new AiTextWireCapture
+            {
+                BeforeFirstSend = () => AiPricingService.MarkSentAsync(db, row, DateTimeOffset.UtcNow, linked.Token)
+            };
             try
             {
                 if (isAsr)
@@ -337,11 +325,6 @@ public sealed class AiConnectionTestService(
         finally
         {
             gate.Exit(vision: isVision, asr: isAsr);
-            if (usageLease is not null)
-            {
-                try { await usageLimits!.EndAsync(usageLease, CancellationToken.None); }
-                catch { /* The durable lease TTL still expires. */ }
-            }
         }
     }
 
@@ -392,6 +375,8 @@ public sealed class AiConnectionTestService(
         row.DurationMs = Math.Max(0, (long)(row.FinishedAt.Value - row.StartedAt).TotalMilliseconds);
         row.OutputChars = row.ResponseText?.Length ?? 0;
         row.OutputHash = Hash(row.ResponseText ?? row.ResponseRawJson);
+        if (providerAttempted)
+            AiRequestBilling.Record(row, AiTextWireCapture.Current?.ResponseBody ?? row.ResponseRawJson);
         if (row.ResponseRawJson.Length > 512 * 1024)
             row.ResponseRawJson = JsonSerializer.Serialize(new
             {
@@ -415,6 +400,7 @@ public sealed class AiConnectionTestService(
         {
             throw new DomainException(50301, "测试已受理但结果记录未能确认保存；请先核对记录，不要自动重复调用");
         }
+        if (usageLimits is not null) await usageLimits.EvaluateReceiptAsync(row);
         return new AiConnectionTestResultDto(row.ClientRequestId!.Value, profile.Id, profile.Revision,
             capability, status, probe, preview, row.ErrorCode, row.ErrorMessage, row.Id,
             row.DurationMs ?? 0, false, row.FinishedAt.Value, providerAttempted);

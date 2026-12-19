@@ -88,7 +88,11 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
             Module = "system", Purpose = "ai.text-call", SourceObjectType = "ai-model",
             SourceObjectId = "j09-fixture", Provider = "synthetic", Model = "fixture",
             Status = "succeeded", AttemptNumber = 1, MaxAttempts = 1,
-            MetadataJson = """{"providerAttempted":true}""",
+            MetadataJson = JsonSerializer.Serialize(new
+            {
+                providerAttempted = true,
+                costEstimate = new { amount = estimate, currency, basis = AiUsageCostBases.ConfiguredEstimate }
+            }),
             TotalTokens = tokens, EstimatedCost = estimate, Currency = currency
         });
         await db.SaveChangesAsync();
@@ -221,7 +225,7 @@ public sealed class J09UsageReminderFixture : IAsyncLifetime
     }
 
     // Simulate time spent preparing an SDK request after the worker has claimed it and
-    // checked its quota. The production handler still validates, marks and forwards the send.
+    // before dispatch. The production handler still validates, marks and forwards the send.
     private sealed class TransportClock(TestClock clock) : DelegatingHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)

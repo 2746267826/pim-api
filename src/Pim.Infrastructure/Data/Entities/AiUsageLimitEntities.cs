@@ -1,8 +1,18 @@
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
+using Pim.Core.Ai;
 using Pim.Core.Data;
 
 namespace Pim.Infrastructure.Data.Entities;
+
+[Table("ai_model_pricing")]
+public sealed class AiModelPricingEntity
+{
+    [Key, Column("model_id")] public Guid ModelId { get; set; }
+    [Column("revision")] public Guid Revision { get; set; } = Guid.NewGuid();
+    [Column("standard_json", TypeName = "jsonb")] public string? StandardJson { get; set; }
+    [Column("batch_json", TypeName = "jsonb")] public string? BatchJson { get; set; }
+}
 
 [Table("ai_provider_connections")]
 public sealed class AiProviderConnectionEntity
@@ -26,6 +36,7 @@ public sealed class AiUsageLimitRuleEntity
     [Column("token_limit")] public long? TokenLimit { get; set; }
     [Column("cost_limit")] public decimal? CostLimit { get; set; }
     [Column("currency"), MaxLength(3)] public string? Currency { get; set; }
+    [Column("cost_basis"), MaxLength(32)] public string CostBasis { get; set; } = AiUsageCostBases.Default;
     [Column("time_zone_id"), MaxLength(128)] public string TimeZoneId { get; set; } = "Asia/Shanghai";
     [Column("updated_at")] public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
 }

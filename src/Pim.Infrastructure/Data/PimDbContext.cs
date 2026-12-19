@@ -75,6 +75,7 @@ public class PimDbContext : DbContext
     public DbSet<AiModelProfileEntity> AiModelProfiles => Set<AiModelProfileEntity>();
     public DbSet<AiModelRuntimeEntity> AiModelRuntime => Set<AiModelRuntimeEntity>();
     public DbSet<AiProviderConnectionEntity> AiProviderConnections => Set<AiProviderConnectionEntity>();
+    public DbSet<AiModelPricingEntity> AiModelPricing => Set<AiModelPricingEntity>();
     public DbSet<AiUsageLimitRuleEntity> AiUsageLimitRules => Set<AiUsageLimitRuleEntity>();
     public DbSet<AiUsageLimitLeaseEntity> AiUsageLimitLeases => Set<AiUsageLimitLeaseEntity>();
     public DbSet<AiUsageReminderEventEntity> AiUsageReminderEvents => Set<AiUsageReminderEventEntity>();
@@ -239,6 +240,7 @@ public class PimDbContext : DbContext
             e.HasIndex(a => a.StartedAt);
             e.HasIndex(a => new { a.ProviderConnectionId, a.InitiatedAt });
             e.HasIndex(a => new { a.ProviderConnectionId, a.StartedAt });
+            e.HasIndex(a => a.ReminderPendingId).HasFilter("reminder_pending_id IS NOT NULL");
             e.HasIndex(a => new { a.SourceObjectType, a.SourceObjectId });
             e.HasIndex(a => a.CorrelationId);
             e.HasOne<AiProviderConnectionEntity>().WithMany()
@@ -277,6 +279,12 @@ public class PimDbContext : DbContext
             e.Property(a => a.Revision).IsConcurrencyToken();
             e.HasOne<AiProviderConnectionEntity>().WithMany()
                 .HasForeignKey(a => a.ProviderConnectionId).OnDelete(DeleteBehavior.SetNull);
+        });
+        modelBuilder.Entity<AiModelPricingEntity>(e =>
+        {
+            e.Property(x => x.Revision).IsConcurrencyToken();
+            e.HasOne<AiModelProfileEntity>().WithOne()
+                .HasForeignKey<AiModelPricingEntity>(x => x.ModelId).OnDelete(DeleteBehavior.Cascade);
         });
         modelBuilder.Entity<AiProviderConnectionEntity>(e =>
         {

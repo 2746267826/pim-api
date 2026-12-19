@@ -574,6 +574,8 @@ else
             "native-note-asr-batch-poll", job => job.RunAsync(CancellationToken.None), Cron.Minutely);
         RecurringJob.AddOrUpdate<Pim.Infrastructure.Ai.Asr.AiAsrJobDispatchJob>(
             "ai-asr-job-dispatch", job => job.RunAsync(CancellationToken.None), Cron.Minutely);
+        RecurringJob.AddOrUpdate<Pim.Infrastructure.Ai.AiUsageReminderJob>(
+            "ai-usage-reminders", job => job.RunAsync(CancellationToken.None), Cron.Minutely);
         RecurringJob.AddOrUpdate<Pim.Infrastructure.Notes.NoteDerivedDispatchJob>(
             "native-note-derived-dispatch", job => job.RunAsync(CancellationToken.None), Cron.Minutely);
         RecurringJob.AddOrUpdate<Pim.Infrastructure.Notes.NoteProcessingDispatchJob>(

@@ -21,11 +21,12 @@ namespace Pim.Infrastructure.Ai;
 
 public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets, IAiProfileChatClientFactory clients,
     ICurrentUserService currentUser, AiTextCallGate gate, AiVisionMaterialService? visionMaterials = null,
-    AiUsageLimitService? usageLimits = null) : IAiPurposeTextCallService
+    AiUsageLimitService? usageLimits = null, TimeProvider? clock = null) : IAiPurposeTextCallService
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     internal const int MaxAudioContextBytes = 8 * 1024 * 1024;
     private sealed record OwnerCallScope(string SourceObjectType, string SourceObjectId, string Purpose);
+    private DateTimeOffset Now => (clock ?? TimeProvider.System).GetUtcNow();
 
     public async Task<AiTextCallResultDto> GetAsync(Guid clientRequestId, CancellationToken ct)
     {
@@ -164,7 +165,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             catch (Exception error) when (error is CryptographicException or FormatException) { configurationError = "模型凭据无法读取，请重新保存"; }
         }
         var capturedMessages = SafeJson(JsonSerializer.Serialize(finalMessages, Json), key, out var requestRedacted);
-        var started = DateTimeOffset.UtcNow;
+        var started = Now;
         var row = new AiRequestLogEntity
         {
             UserId = userId, ClientRequestId = request.ClientRequestId, InputHash = fingerprint,
@@ -182,7 +183,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             ProviderConnectionId = profile?.ProviderConnectionId,
             ModelRevision = profile?.Revision, ModelEndpoint = profile?.BaseUrl,
             CorrelationId = Guid.NewGuid().ToString("N"), Status = configurationError is null ? "running" : "blocked",
-            AttemptNumber = 1, MaxAttempts = 1, StartedAt = started, InitiatedAt = started,
+            AttemptNumber = 1, MaxAttempts = 1, StartedAt = started,
             ExecutionExpiresAt = started.AddSeconds((profile?.TimeoutSeconds ?? 60) + 60),
             RequestMessagesJson = capturedMessages, InputChars = request.Prompt.Length + (request.SystemPrompt?.Length ?? 0),
             RequestPayloadJson = JsonSerializer.Serialize(new { model = profile?.Model,
@@ -192,7 +193,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             ErrorCode = configurationError is null ? null : "configuration_unavailable",
             FinishedAt = configurationError is null ? null : started,
             MetadataJson = JsonSerializer.Serialize(new { recordFormat, transportRetries = 0, requestBodyCaptured = false,
-                providerAttempted = configurationError is not null ? false : (bool?)null,
+                providerAttempted = false,
                 imageEncoding = vision ? "sha256-reference" : null,
                 audioEncoding = audioMode ? "sha256-reference" : null,
                 audioInputsReferenced = audio?.Count ?? 0,
@@ -249,7 +250,6 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         if (configurationError is not null) return Result(row, false);
         var activeProfile = profile!;
 
-        AiUsageLimitLease? usageLease = null;
         var gateEntered = false;
         try
         {
@@ -263,39 +263,16 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             }
             gateEntered = true;
 
-            if (usageLimits is not null && profile?.ProviderConnectionId is { } connectionId)
-            {
-                var leaseTtl = TimeSpan.FromSeconds(activeProfile.TimeoutSeconds + 60);
-                AiUsageLimitDecision decision;
-                try
-                {
-                    decision = await usageLimits.TryBeginAsync(connectionId, row.CorrelationId,
-                        row.Purpose, leaseTtl, ct);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    row.Status = "cancelled";
-                    row.ErrorCode = "cancelled";
-                    row.ErrorMessage = "调用在供应商请求前被取消，模型请求尚未发送";
-                    MarkProviderNotAttempted(row);
-                    return await FinishAsync(row);
-                }
-                if (!decision.Allowed)
-                {
-                    row.Status = "blocked";
-                    row.ErrorCode = decision.ErrorCode ?? "usage_limit_blocked";
-                    row.ErrorMessage = decision.Message ?? "AI用量限制拒绝本次调用";
-                    MarkProviderNotAttempted(row);
-                    return await FinishAsync(row);
-                }
-                usageLease = decision.Lease;
-            }
-
             using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(activeProfile.TimeoutSeconds));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct);
             using var wire = new AiTextWireCapture(audio: audio,
-                beforeProviderDispatch: beforeProviderDispatch);
+                beforeProviderDispatch: beforeProviderDispatch)
+            {
+                // The note task's custom dispatch path persists the same marker under its owner lease.
+                BeforeFirstSend = beforeProviderDispatch is null
+                    ? () => AiPricingService.MarkSentAsync(db, row, Now, linked.Token) : null
+            };
             var materialsReady = !vision;
             try
             {
@@ -392,6 +369,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                         ? "SDK音频清单与固定材料不一致，本次未发送模型"
                         : "SDK图片清单与固定材料不一致，本次未发送模型";
                 }
+                if (wire.ProviderAttempted) AiRequestBilling.Record(row, wire.ResponseBody ?? row.ResponseRawJson);
                 row.MetadataJson = JsonSerializer.Serialize(new { recordFormat, transportRetries = 0,
                     requestBodyCaptured = wire.RequestBody is not null, responseBodyComplete = wire.ResponseBody is not null,
                     responseTooLarge = wire.ResponseTooLarge,
@@ -405,18 +383,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                     audioContextNoteId = audio?.FirstOrDefault()?.NoteId,
                     audioContextSourceVersionId = audio?.FirstOrDefault()?.SourceVersionId }, Json);
             }
-            try
-            {
-                return await FinishAsync(row);
-            }
-            finally
-            {
-                if (usageLease is not null)
-                {
-                    try { await usageLimits!.EndAsync(usageLease, CancellationToken.None); }
-                    catch { /* The durable TTL still expires; never mask the actual call outcome. */ }
-                }
-            }
+            return await FinishAsync(row);
         }
         finally
         {
@@ -426,13 +393,14 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
 
     private async Task<AiTextCallResultDto> FinishAsync(AiRequestLogEntity row)
     {
-        row.FinishedAt = DateTimeOffset.UtcNow; row.DurationMs = (long)(row.FinishedAt.Value - row.StartedAt).TotalMilliseconds;
+        row.FinishedAt = Now; row.DurationMs = (long)(row.FinishedAt.Value - row.StartedAt).TotalMilliseconds;
         row.OutputChars = row.ResponseText?.Length ?? 0; row.OutputHash = Hash(row.ResponseText ?? row.ResponseRawJson);
         // Persist cancellation/error outcomes even after the browser request was aborted.
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         try { await db.SaveChangesAsync(budget.Token); }
         catch (Exception error) when (error is DbUpdateException or OperationCanceledException)
         { throw new DomainException(50301, "请求已受理但结果记录未能确认保存；请先核对记录，不要自动重复调用"); }
+        if (usageLimits is not null) await usageLimits.EvaluateReceiptAsync(row);
         return Result(row, false);
     }
 
