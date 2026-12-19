@@ -349,16 +349,42 @@ function History({ prefix, showDetail }: { prefix: string[]; showDetail: (id: st
   </Card>
 }
 
-function Statistics({ prefix }: { prefix: string[] }) {
-  const usage = useQuery({ queryKey: [...prefix, 'usage'], queryFn: ({ signal }) => aiApi.usage(signal),
+function usageBoundary(date: string, endOfDay: boolean) {
+  const [year, month, day] = date.split('-').map(Number)
+  const iso = new Date(year, month - 1, day, endOfDay ? 23 : 0, endOfDay ? 59 : 0, endOfDay ? 59 : 0, endOfDay ? 999 : 0).toISOString()
+  return endOfDay ? iso.replace('.999Z', '.999999Z') : iso
+}
+
+export function Statistics({ prefix }: { prefix: string[] }) {
+  const [draftFrom, setDraftFrom] = useState('')
+  const [draftTo, setDraftTo] = useState('')
+  const [range, setRange] = useState({ from: '', to: '' })
+  const invalidRange = draftFrom !== '' && draftTo !== '' && draftFrom > draftTo
+  const usage = useQuery({ queryKey: [...prefix, 'usage', range.from, range.to], queryFn: ({ signal }) => aiApi.usage({
+    from: range.from ? usageBoundary(range.from, false) : undefined,
+    to: range.to ? usageBoundary(range.to, true) : undefined,
+  }, signal),
     refetchInterval: (query) => (query.state.data?.runningCount ?? 0) > 0 ? 3000 : false })
-  if (usage.isLoading) return <Skeleton className="h-48" />
-  if (usage.isError || !usage.data) return <EmptyState title="统计读取失败" description={errorText(usage.error)} action={<Button onClick={() => void usage.refetch()}>重试</Button>} />
-  const u = usage.data; const finished = u.requestCount - (u.runningCount ?? 0)
-  return <div className="space-y-4"><div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
-    {[['记录数', u.requestCount], ['记录成功率（已结束）', finished > 0 ? `${(u.successCount / finished * 100).toFixed(1)}%` : '—'], ['输入 Token（已上报）', u.promptTokens], ['输出 Token（已上报）', u.completionTokens], ['总 Token（已上报）', u.totalTokens], ['平均耗时', u.averageDurationMs == null ? '—' : `${Math.round(u.averageDurationMs)}ms`]].map(([label, value]) => <Card key={String(label)} className="p-4"><p className="text-xs text-text-3">{label}</p><p className="mt-2 text-xl font-semibold text-text-1">{value}</p></Card>)}
-  </div><p className="text-xs text-text-3">进行中 {u.runningCount ?? 0} 条，已结束未成功 {u.failureCount} 条。Token 汇总仅含服务商上报数据，{u.unknownTokenUsageCount ?? 0} 条未完整上报；费用{(u.knownCostRequestCount ?? 0) === 0 ? '未提供，不能按零费用解释' : '按每条记录的币种查看，不跨币种合计'}。</p>
-    <Card className="space-y-3 p-5"><h2 className="text-sm font-semibold text-text-1">按模型标识</h2>{u.byModel.length === 0 ? <EmptyState title="暂无统计" /> : u.byModel.map((group) => <div key={group.groupKey} className="flex flex-wrap justify-between gap-2 border-b border-divider py-2 text-sm"><span className="break-all text-text-1">{group.groupKey}</span><span className="text-text-3">{group.requestCount} 条 · 成功 {group.successCount} · 进行中 {group.runningCount ?? 0} · {group.totalTokens} 已上报 token</span></div>)}</Card>
+  const u = usage.data
+  const finished = u ? u.requestCount - (u.runningCount ?? 0) : 0
+  return <div className="space-y-4">
+    <Card className="space-y-3 p-5">
+      <div><h2 className="text-sm font-semibold text-text-1">时间范围</h2><p className="mt-1 text-xs text-text-3">按当前浏览器本地日期对应的调用开始时间筛选统计，留空查看全部历史。</p></div>
+      <div className="flex flex-wrap items-end gap-3">
+        <div className="w-44"><Label htmlFor="ai-usage-from">开始日期</Label><Input id="ai-usage-from" type="date" value={draftFrom} onChange={(event) => setDraftFrom(event.target.value)} /></div>
+        <div className="w-44"><Label htmlFor="ai-usage-to">结束日期</Label><Input id="ai-usage-to" type="date" value={draftTo} onChange={(event) => setDraftTo(event.target.value)} /></div>
+        <Button variant="secondary" disabled={invalidRange || (draftFrom === range.from && draftTo === range.to)} onClick={() => setRange({ from: draftFrom, to: draftTo })}>应用筛选</Button>
+        <Button variant="ghost" disabled={draftFrom === '' && draftTo === '' && range.from === '' && range.to === ''} onClick={() => { setDraftFrom(''); setDraftTo(''); setRange({ from: '', to: '' }) }}>清除日期</Button>
+      </div>
+      {invalidRange && <p role="alert" className="text-sm text-text-2">结束日期不能早于开始日期。</p>}
+      <p className="text-xs text-text-3">当前范围：{range.from || range.to ? (range.from || '最早') + ' 至 ' + (range.to || '最新') : '全部历史'}</p>
+    </Card>
+    {usage.isLoading ? <Skeleton className="h-48" /> : usage.isError || !u ? <EmptyState title="统计读取失败" description={errorText(usage.error)} action={<Button onClick={() => void usage.refetch()}>重试</Button>} /> : <>
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
+        {[['记录数', u.requestCount], ['记录成功率（已结束）', finished > 0 ? (u.successCount / finished * 100).toFixed(1) + '%' : '—'], ['输入 Token（已上报）', u.promptTokens], ['输出 Token（已上报）', u.completionTokens], ['总 Token（已上报）', u.totalTokens], ['平均耗时', u.averageDurationMs == null ? '—' : Math.round(u.averageDurationMs) + 'ms']].map(([label, value]) => <Card key={String(label)} className="p-4"><p className="text-xs text-text-3">{label}</p><p className="mt-2 text-xl font-semibold text-text-1">{value}</p></Card>)}
+      </div><p className="text-xs text-text-3">进行中 {u.runningCount ?? 0} 条，已结束未成功 {u.failureCount} 条。Token 汇总仅含服务商上报数据，{u.unknownTokenUsageCount ?? 0} 条未完整上报；费用{(u.knownCostRequestCount ?? 0) === 0 ? '未提供，不能按零费用解释' : '按每条记录的币种查看，不跨币种合计'}。</p>
+      <Card className="space-y-3 p-5"><h2 className="text-sm font-semibold text-text-1">按模型标识</h2>{u.byModel.length === 0 ? <EmptyState title="暂无统计" /> : u.byModel.map((group) => <div key={group.groupKey} className="flex flex-wrap justify-between gap-2 border-b border-divider py-2 text-sm"><span className="break-all text-text-1">{group.groupKey}</span><span className="text-text-3">{group.requestCount} 条 · 成功 {group.successCount} · 进行中 {group.runningCount ?? 0} · {group.totalTokens} 已上报 token</span></div>)}</Card>
+    </>}
   </div>
 }
 
