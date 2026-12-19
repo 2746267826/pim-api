@@ -4,6 +4,9 @@ import type { components as NativeNotesComponents } from '@/api/generated/native
 import type { PagedResult } from '@/api/types'
 
 export type Model = AiComponents['schemas']['AiModelDto']
+export type AiPriceRate = AiComponents['schemas']['AiPriceRateDto']
+export type AiModelPricing = AiComponents['schemas']['AiModelPricingDto']
+export type SaveAiModelPricing = AiComponents['schemas']['SaveAiModelPricingRequest']
 export type ModelSettings = AiComponents['schemas']['AiModelSettingsDto']
 export type SaveModel = AiComponents['schemas']['SaveAiModelRequest']
 export type SaveSettings = AiComponents['schemas']['SaveAiModelSettingsRequest']
@@ -100,6 +103,9 @@ export type AiUsageLimitRule = AiComponents['schemas']['AiUsageLimitRuleDto']
 export type SaveAiUsageLimitRule = AiComponents['schemas']['SaveAiUsageLimitRuleRequest']
 export type AiUsageLimitUsage = AiComponents['schemas']['AiUsageLimitUsageDto']
 export type AiUsageReminder = AiComponents['schemas']['AiUsageReminderDto']
+export type AiUsageRequest = AiComponents['schemas']['AiUsageRequestDto']
+export type AiUsageRequestPage = AiComponents['schemas']['AiUsageRequestPageDto']
+export type UsagePeriod = Pick<AiUsageLimitUsage, 'period' | 'cycleKey'> & { reminderId?: string }
 export type ConnectionTestRequest = AiComponents['schemas']['AiConnectionTestRequest']
 export type ConnectionTestResult = AiComponents['schemas']['AiConnectionTestResultDto']
 export type ConnectionTestSummary = AiComponents['schemas']['AiConnectionTestSummaryDto']
@@ -155,6 +161,10 @@ export const aiApi = {
   audio: (id: string, signal?: AbortSignal) => apiGet<CallAudio | null>(`/api/v1/ai/requests/${encodeURIComponent(id)}/audio`, { signal }),
   audioContent: (id: string, signal: AbortSignal) => fetchBlob(`/api/v1/ai/requests/${encodeURIComponent(id)}/audio/content`, signal, { refreshOn401: true }),
   models: (signal?: AbortSignal) => apiGet<Model[]>('/api/v1/ai/models', { signal }),
+  modelPricing: (id: string, signal?: AbortSignal) =>
+    apiGet<AiModelPricing>(`/api/v1/ai/models/${encodeURIComponent(id)}/pricing`, { signal }),
+  saveModelPricing: (id: string, body: SaveAiModelPricing) =>
+    apiPut<AiModelPricing>(`/api/v1/ai/models/${encodeURIComponent(id)}/pricing`, body),
   settings: (signal?: AbortSignal) => apiGet<ModelSettings>('/api/v1/ai/model-settings', { signal }),
   saveModel: (id: string | undefined, body: SaveModel) => id
     ? apiPut<Model>(`/api/v1/ai/models/${encodeURIComponent(id)}`, body)
@@ -169,12 +179,19 @@ export const aiApi = {
     apiGet<AiUsageLimitRule>(`/api/v1/ai/connections/${encodeURIComponent(id)}/usage-limit`, { signal }),
   saveConnectionUsageLimit: (id: string, body: SaveAiUsageLimitRule) =>
     apiPut<AiUsageLimitRule>(`/api/v1/ai/connections/${encodeURIComponent(id)}/usage-limit`, body),
-  connectionUsage: (id: string, period?: string, cycleKey?: string, signal?: AbortSignal) => {
+  connectionUsage: (id: string, period?: string, cycleKey?: string, signal?: AbortSignal, reminderId?: string) => {
     const query = new URLSearchParams()
     if (period) query.set('period', period)
     if (cycleKey) query.set('cycleKey', cycleKey)
+    if (reminderId) query.set('reminderId', reminderId)
     const suffix = query.toString() ? `?${query.toString()}` : ''
     return apiGet<AiUsageLimitUsage>(`/api/v1/ai/connections/${encodeURIComponent(id)}/usage${suffix}`, { signal })
+  },
+  connectionUsageRequests: (id: string, scope: UsagePeriod, offset: number, limit: number, signal?: AbortSignal) => {
+    const query = new URLSearchParams({ period: scope.period, cycleKey: scope.cycleKey,
+      offset: String(offset), limit: String(limit) })
+    if (scope.reminderId) query.set('reminderId', scope.reminderId)
+    return apiGet<AiUsageRequestPage>(`/api/v1/ai/connections/${encodeURIComponent(id)}/usage-requests?${query}`, { signal })
   },
   usageReminders: (options: { connectionId?: string; unreadOnly?: boolean; limit?: number } = {}, signal?: AbortSignal) => {
     const query = new URLSearchParams()

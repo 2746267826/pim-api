@@ -95,11 +95,13 @@ public sealed class AiPricingService(PimDbContext db, ICurrentUserService curren
     }
 
     internal static async Task MarkSentAsync(PimDbContext db, AiRequestLogEntity row, DateTimeOffset now,
-        CancellationToken ct)
+        CancellationToken ct, bool? providerAttempted = null)
     {
         row.BillingJson ??= await FreezeAsync(db, row.ModelProfileId, false, ct);
-        row.InitiatedAt = now;
-        row.MetadataJson = Asr.AiAsrJobService.SetProviderAttemptedMetadata(row.MetadataJson, true);
+        row.InitiatedAt ??= now;
+        // Ordinary transports can still disconnect between this write and the first byte.
+        // Only a durable dispatch claim (e.g. a note owner lease) can assert the attempt here.
+        row.MetadataJson = Asr.AiAsrJobService.SetProviderAttemptedMetadata(row.MetadataJson, providerAttempted);
         await db.SaveChangesAsync(ct);
     }
 

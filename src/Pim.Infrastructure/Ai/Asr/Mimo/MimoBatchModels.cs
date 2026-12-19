@@ -75,7 +75,11 @@ public enum MimoBatchItemDisposition
 
 public sealed record MimoBatchItemOutcome(string CustomId, MimoBatchItemDisposition Disposition,
     int? StatusCode, string? Content, string? RawBody, string? ErrorCode, string? ErrorMessage,
-    bool AsrValidated, string? AsrErrorCode, int Occurrences);
+    bool AsrValidated, string? AsrErrorCode, int Occurrences)
+{
+    // Failed responses can still report usage. Keep the transient envelope out of ResultJson.
+    internal string? FailureUsageJson { get; init; }
+}
 
 public sealed record MimoBatchReconciliation(IReadOnlyList<MimoBatchItemOutcome> Items,
     IReadOnlyList<string> MissingCustomIds, IReadOnlyList<string> DuplicateCustomIds,

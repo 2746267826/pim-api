@@ -9,13 +9,14 @@ import { Button, Card, Chip, Dialog, DialogBody, DialogContent, DialogFooter, Di
 import { aiApi, type AsrPreset, type CallRequest, type CallResult, type ConnectionTestSummary, type Model, type ModelSettings, type SaveSettings } from './api'
 import { createAiRequestId } from './request-id'
 import { capabilities, capabilityNames, ModelEditor } from './model-editor'
+import { ModelPricingButton } from './model-pricing'
 import { VisionCall } from './vision-call'
 import { AsrCall } from './asr-call'
 import { NoteAsrTasks } from './note-asr-tasks'
 import { isMimoPro } from './asr-model-guidance'
 import { CallRecordContent } from './call-record-content'
 import { NoteAsrRoutingView } from './note-asr-routing-view'
-import { AiUsageLimits } from './ai-usage-limits'
+import { AiUsageLimits, UsageReminderHistory } from './ai-usage-limits'
 import { ConnectionTestDialog, connectionTestStatusNames } from './connection-test'
 
 const states = { Queued: '排队中', Cancelling: '取消中', Succeeded: '成功', Failed: '失败', Blocked: '未执行', TimedOut: '超时', FailedValidation: '结构不符', Running: '进行中', Cancelled: '已取消', Incomplete: '未完整/未确认' }
@@ -101,8 +102,11 @@ function Workspace({ userId }: { userId: string }) {
   const prefix = ['ai', userId]
   const [searchParams, setSearchParams] = useSearchParams()
   const tab = pageTab(searchParams.get('tab'))
+  const usageKeys = ['connectionId', 'period', 'cycleKey', 'reminderId']
+  const scopedHistory = usageKeys.some((key) => searchParams.has(key))
   const setTab = (nextTab: PageTab) => {
     const next = new URLSearchParams(searchParams)
+    for (const key of usageKeys) next.delete(key)
     next.set('tab', nextTab)
     setSearchParams(next, { replace: true })
   }
@@ -184,7 +188,15 @@ function Workspace({ userId }: { userId: string }) {
                 <div className="flex flex-wrap items-center gap-2"><span className="font-medium text-text-1">{model.name}</span><StatusBadge tone={model.enabled ? 'ok' : 'neutral'} dot={false}>{model.enabled ? '已启用' : '已停用'}</StatusBadge><ConnectionTestBadge model={model} tests={connectionTests.data ?? []} /></div>
                 <p className="break-all font-mono text-xs text-text-2">{model.model}</p><p className="break-all text-xs text-text-3">{model.baseUrl}</p>
                 <div className="flex flex-wrap gap-1">{model.capabilities.map((cap) => <Chip key={cap}>{capabilityNames[cap]}</Chip>)}</div>
-                <div className="flex flex-wrap items-center justify-between gap-2"><span className="text-xs text-text-3">凭据{model.hasApiKey ? '已保存' : '未设置'} · {model.timeoutSeconds}秒 · {model.asrPresetId ? `ASR预设 ${model.asrPresetId}` : `${model.maxOutputTokens}输出上限`}</span><div className="flex flex-wrap gap-1"><Button size="sm" variant="ghost" onClick={() => setTesting(model)} aria-label={`测试连接 ${model.name}`}>测试连接</Button><Button size="sm" variant="ghost" onClick={() => setEditing(model)} aria-label={`编辑 ${model.name}`}>编辑</Button><Button size="sm" variant="ghost" onClick={() => setDeleting(model)} aria-label={`删除 ${model.name}`}>删除</Button></div></div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs text-text-3">凭据{model.hasApiKey ? '已保存' : '未设置'} · {model.timeoutSeconds}秒 · {model.asrPresetId ? `ASR预设 ${model.asrPresetId}` : `${model.maxOutputTokens}输出上限`}</span>
+                  <div className="flex flex-wrap gap-1">
+                    <ModelPricingButton model={model} userId={userId} />
+                    <Button size="sm" variant="ghost" onClick={() => setTesting(model)} aria-label={`测试连接 ${model.name}`}>测试连接</Button>
+                    <Button size="sm" variant="ghost" onClick={() => setEditing(model)} aria-label={`编辑 ${model.name}`}>编辑</Button>
+                    <Button size="sm" variant="ghost" onClick={() => setDeleting(model)} aria-label={`删除 ${model.name}`}>删除</Button>
+                  </div>
+                </div>
               </div>)}</div>}
           </Card>
           <Segmented className="flex-wrap rounded-2xl" value={callMode} onValueChange={(value) => { setCallMode(value); if (value === 'asr') setAsrOpened(true); if (value === 'note-asr') setNoteAsrOpened(true) }} options={[{ value: 'text', label: '文字调用' }, { value: 'vision', label: '图片与正文' }, { value: 'asr', label: '音频转写' }, { value: 'note-asr', label: '笔记录音任务' }]} />
@@ -194,7 +206,9 @@ function Workspace({ userId }: { userId: string }) {
           {noteAsrOpened && <div hidden={callMode !== 'note-asr'}><NoteAsrTasks userId={userId} models={models.data} settings={settings.data} showDetail={setDetailId} /></div>}
         </>}
     </div>
-    {tab === 'history' && <History prefix={prefix} showDetail={setDetailId} />}
+    {tab === 'history' && (scopedHistory
+      ? <UsageReminderHistory userId={userId} params={searchParams} clear={() => setTab('history')} />
+      : <History prefix={prefix} showDetail={setDetailId} />)}
     {tab === 'usage' && <div className="space-y-4"><AiUsageLimits userId={userId} /><Statistics prefix={prefix} /></div>}
     {editing !== undefined && <ModelEditor key={editing?.id ?? (creatingAsr ? 'new-asr' : 'new')} model={editing}
       connections={connections.data ?? []} connectionsLoading={connections.isLoading}
@@ -269,7 +283,10 @@ function AsrSettings({ userId, models, settings, presets, presetsLoading, preset
               {isMimoPro(model.model) && <StatusBadge tone="warn" dot={false}>Pro 不推荐长音频</StatusBadge>}</div>
             <p className="break-all text-xs text-text-2">{model.model} · {preset ? `${preset.name} v${preset.version}` : `预设 ${model.asrPresetId ?? '未绑定'}`}</p>
             <p className="break-all text-xs text-text-3">{model.baseUrl}</p>
-            <div className="flex justify-end"><Button size="sm" variant="ghost" onClick={() => edit(model)} aria-label={`编辑 ASR ${model.name}`}>编辑</Button></div>
+            <div className="flex justify-end">
+              <ModelPricingButton model={model} userId={userId} />
+              <Button size="sm" variant="ghost" onClick={() => edit(model)} aria-label={`编辑 ASR ${model.name}`}>编辑</Button>
+            </div>
           </div>
         })}</div>}
     </Card>

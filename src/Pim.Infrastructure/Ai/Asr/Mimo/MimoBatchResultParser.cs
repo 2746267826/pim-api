@@ -103,7 +103,8 @@ public static class MimoBatchResultParser
                 continue;
             }
             items.Add(new(customId, first.Disposition, first.StatusCode, first.Content, first.RawBody,
-                first.ErrorCode, first.ErrorMessage, first.AsrValidated, first.AsrErrorCode, 1));
+                first.ErrorCode, first.ErrorMessage, first.AsrValidated, first.AsrErrorCode, 1)
+                { FailureUsageJson = first.FailureUsageJson });
         }
 
         foreach (var customId in order)
@@ -145,7 +146,7 @@ public static class MimoBatchResultParser
                 var message = error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out var m)
                     ? m.ToString() : error.ToString();
                 return new(customId, MimoBatchItemDisposition.Failed, null, null, null,
-                    code, message, false, null);
+                    code, message, false, null, FailureUsage(root));
             }
 
             if (!root.TryGetProperty("response", out var response) || response.ValueKind != JsonValueKind.Object)
@@ -158,7 +159,8 @@ public static class MimoBatchResultParser
                 status = parsedStatus;
             if (status is not 200)
                 return new(customId, MimoBatchItemDisposition.NonSuccessStatus, status, null, null,
-                    "upstream_http_" + (status?.ToString() ?? "missing"), "上游请求未返回HTTP 200", false, null);
+                    "upstream_http_" + (status?.ToString() ?? "missing"), "上游请求未返回HTTP 200", false, null,
+                    FailureUsage(root));
 
             if (!response.TryGetProperty("body", out var body) ||
                 body.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
@@ -184,9 +186,17 @@ public static class MimoBatchResultParser
         }
     }
 
+    private static string? FailureUsage(JsonElement root)
+    {
+        if (!root.TryGetProperty("response", out var response) || response.ValueKind != JsonValueKind.Object ||
+            !response.TryGetProperty("body", out var body) || body.ValueKind != JsonValueKind.Object ||
+            !body.TryGetProperty("usage", out var usage) || usage.ValueKind != JsonValueKind.Object) return null;
+        return JsonSerializer.Serialize(new { usage });
+    }
+
     private sealed record ParsedLine(string CustomId, MimoBatchItemDisposition Disposition,
         int? StatusCode, string? Content, string? RawBody, string? ErrorCode, string? ErrorMessage,
-        bool AsrValidated, string? AsrErrorCode);
+        bool AsrValidated, string? AsrErrorCode, string? FailureUsageJson = null);
 
     /// <summary>Reads one line at a time with hard char caps, without splitting/allocating the whole file.</summary>
     private sealed class CharBudget(long max)

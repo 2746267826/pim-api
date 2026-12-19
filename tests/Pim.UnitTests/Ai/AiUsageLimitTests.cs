@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
 using Pim.Infrastructure.Ai;
+using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
@@ -245,6 +246,121 @@ public sealed class AiUsageLimitTests
         var reached = Assert.Single(events, x => x.Level == AiUsageLimitLevels.Reached);
         Assert.Equal(AiUsageLimitLevels.Reached, reached.Level);
         Assert.Equal(120, reached.Snapshot.TotalTokens);
+    }
+
+    [Fact]
+    public async Task BatchAmbiguousItemsStayUnknownAndLateReceiptsAmendOnlyTheOriginalSubmission()
+    {
+        await using var db = Db();
+        var admin = new AdminUser();
+        var service = Service(db, admin);
+        var connection = await service.CreateConnectionAsync("Batch 用量");
+        await service.SaveRuleAsync(connection.Id, new(connection.Limit.Revision, true,
+            "month", 80, 100, 10m, "CNY", "Asia/Shanghai", AiUsageCostBases.ProviderActual));
+        var profile = new AiModelProfileEntity { ProviderConnectionId = connection.Id, Model = "synthetic-model" };
+        var job = new NoteAsrBatchJobEntity
+        {
+            OwnerId = Guid.NewGuid(), Model = profile.Model, ProfileRevision = profile.Revision
+        };
+        string[] expected = ["seg-0", "seg-1"];
+        var rows = await AiBatchUsage.SubmitAsync(db, job, profile, expected, default);
+        var submittedAt = new DateTimeOffset(2026, 10, 31, 15, 59, 59, TimeSpan.Zero);
+        foreach (var row in rows) row.InitiatedAt = row.StartedAt = submittedAt;
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        const string success = """
+            {"custom_id":"seg-0","response":{"status_code":200,"body":{"choices":[{"message":{"content":"synthetic"},"finish_reason":"stop"}],"usage":{"total_tokens":90,"prompt_tokens_details":{"audio_tokens":5}}}}}
+            """;
+        const string unknown = """
+            {"custom_id":"not-submitted","response":{"status_code":500,"body":{"usage":{"total_tokens":999}}}}
+            """;
+        var ambiguous = MimoBatchResultParser.Reconcile(expected, success, success + "\n" + unknown);
+        await AiBatchUsage.RecordAsync(db, job, ambiguous, service, default);
+        var pending = await service.GetUsageAsync(connection.Id, "month", "2026-10");
+        Assert.Equal(2, pending.RequestCount);
+        Assert.Equal(2, pending.IncompleteRequestCount);
+        Assert.Equal(2, pending.TokenUnknownRequestCount);
+        Assert.Null(pending.TotalTokens);
+        Assert.Null(pending.EstimatedCost);
+        Assert.Empty(await service.ListRemindersAsync(connection.Id, false, 10));
+
+        const string failure = """
+            {"custom_id":"seg-1","response":{"status_code":500,"body":{"usage":{"total_tokens":10,"cost_actual":{"amount":10,"currency":"CNY"}}}}}
+            """;
+        var corrected = MimoBatchResultParser.Reconcile(expected, success, failure);
+        await AiBatchUsage.RecordAsync(db, job, corrected, service, default);
+        db.ChangeTracker.Clear();
+        await AiBatchUsage.RecordAsync(db, job, corrected, service, default);
+        var original = await service.GetUsageAsync(connection.Id, "month", "2026-10");
+        Assert.Equal(2, original.RequestCount);
+        Assert.Equal(0, original.IncompleteRequestCount);
+        Assert.Equal(100, original.TotalTokens);
+        Assert.Equal(10m, original.EstimatedCost);
+        Assert.Equal(1, original.CostUnknownRequestCount);
+        Assert.Equal(0, (await service.GetUsageAsync(connection.Id, "month", "2026-11")).RequestCount);
+        var reminder = Assert.Single(await service.ListRemindersAsync(connection.Id, false, 10));
+        Assert.Equal("2026-10", reminder.CycleKey);
+        Assert.Equal(AiUsageLimitLevels.Reached, reminder.Level);
+        Assert.Equal(new[] { "cost-CNY", "tokens" }, reminder.Metrics);
+        var detail = await service.ListRequestsAsync(connection.Id, "month", reminder.CycleKey, reminder.Id, 0, 25);
+        Assert.Equal(rows.Select(x => x.Id).Order(), detail.Items.Select(x => x.LogId).Order());
+        Assert.All(detail.Items, item => Assert.Equal(submittedAt, item.InitiatedAt));
+        Assert.Equal(10, Assert.Single(detail.Items, item => item.Status == "failed").TotalTokens);
+    }
+
+    [Fact]
+    public async Task ReminderLookupUsesPersistedOriginalCycleAfterRuleChangesAndRemainsAdminOnly()
+    {
+        await using var db = Db();
+        var admin = Service(db, new AdminUser());
+        var connection = await admin.CreateConnectionAsync("历史提醒连接");
+        var originalRule = await admin.SaveRuleAsync(connection.Id, new(connection.Limit.Revision, true,
+            AiUsageLimitPeriods.Month, 80, 100, 10m, "CNY", "Asia/Shanghai",
+            AiUsageCostBases.ConfiguredEstimate));
+        var initiatedAt = new DateTimeOffset(2026, 10, 31, 15, 59, 59, TimeSpan.Zero);
+        db.AiRequestLogs.Add(Log(connection.Id, initiatedAt, 90, null, initiatedAt: initiatedAt,
+            configuredEstimate: 7m));
+        await db.SaveChangesAsync();
+        await admin.EvaluateAsync(connection.Id, default, initiatedAt);
+        var reminder = Assert.Single(await admin.ListRemindersAsync(connection.Id, false, 10));
+        Assert.Equal((AiUsageLimitPeriods.Month, "2026-10", AiUsageLimitLevels.Warning),
+            (reminder.Period, reminder.CycleKey, reminder.Level));
+
+        var ordinary = Service(db, new OrdinaryUser());
+        Assert.Equal(40301, (await Assert.ThrowsAsync<DomainException>(() => ordinary.GetUsageAsync(
+            connection.Id, reminder.Period, reminder.CycleKey, default, reminder.Id))).ErrorCode);
+        Assert.Equal(40301, (await Assert.ThrowsAsync<DomainException>(() => ordinary.ListRequestsAsync(
+            connection.Id, reminder.Period, reminder.CycleKey, reminder.Id, 0, 25))).ErrorCode);
+
+        await admin.SaveRuleAsync(connection.Id, new(originalRule.Revision, true,
+            AiUsageLimitPeriods.Day, 75, 200, 20m, "USD", "America/New_York",
+            AiUsageCostBases.ProviderActual));
+
+        var historical = await admin.GetUsageAsync(connection.Id, reminder.Period, reminder.CycleKey,
+            default, reminder.Id);
+        Assert.Equal(90, historical.TotalTokens);
+        Assert.Equal(7m, historical.EstimatedCost);
+        Assert.Equal(100, historical.TokenLimit);
+        Assert.Equal(10m, historical.CostLimit);
+        Assert.Equal("CNY", historical.Currency);
+        Assert.Equal(AiUsageCostBases.ConfiguredEstimate, historical.CostBasis);
+        Assert.Equal("Asia/Shanghai", historical.TimeZoneId);
+        Assert.Equal(reminder.Snapshot.StartsAt, historical.StartsAt);
+        Assert.Equal(reminder.Snapshot.EndsAt, historical.EndsAt);
+
+        var details = await admin.ListRequestsAsync(connection.Id, reminder.Period, reminder.CycleKey,
+            reminder.Id, 0, 25);
+        Assert.Equal(reminder.CycleKey, details.CycleKey);
+        Assert.Equal("Asia/Shanghai", details.TimeZoneId);
+        Assert.Equal(initiatedAt, Assert.Single(details.Items).InitiatedAt);
+
+        var wrongPeriod = await Assert.ThrowsAsync<DomainException>(() => admin.GetUsageAsync(connection.Id,
+            AiUsageLimitPeriods.Month, "2026-11", default, reminder.Id));
+        Assert.Equal(40001, wrongPeriod.ErrorCode);
+        var wrongConnection = await admin.CreateConnectionAsync("另一个连接");
+        Assert.Equal(40401, (await Assert.ThrowsAsync<DomainException>(() => admin.GetUsageAsync(
+            wrongConnection.Id, reminder.Period, reminder.CycleKey, default, reminder.Id))).ErrorCode);
     }
 
     [Fact]

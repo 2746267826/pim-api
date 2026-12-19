@@ -87,7 +87,7 @@ export function ModelEditor({ model, save, close, initialAsr = false, connection
               options={[{ value: '', label: model ? '保留当前连接' : '自动创建独立连接' },
                 ...connections.map((connection) => ({ value: connection.id, label: `${connection.name} · ${connection.modelCount} 个模型` }))]}
               onValueChange={setProviderConnectionId} />
-            <p className="mt-1 text-xs text-text-3">{connectionsLoading ? '正在读取连接配置…' : connections.length ? '同一连接下的文字、视觉和 ASR 调用共享用量限制。' : '暂无共享连接，留空会为新模型自动创建独立连接；也可先在统计页新建连接。'}</p>
+            <p className="mt-1 text-xs text-text-3">{connectionsLoading ? '正在读取连接配置…' : connections.length ? '同一连接下的文字、视觉、ASR、Batch 和连接测试共享用量提醒。' : '暂无共享连接，留空会为新模型自动创建独立连接；也可先在统计页新建连接。'}</p>
           </div>}
           <div><Label htmlFor="ai-model-key">API Key{model?.hasApiKey ? '（已保存）' : ''}</Label><Input id="ai-model-key" required={keyRequired} type="password" autoComplete="new-password" maxLength={4096} value={key} onChange={(e) => setKey(e.target.value)} />
             <p className="mt-1 text-xs text-text-3">{endpointChanged ? 'API 地址已变化，必须重新输入 API Key；不会沿用旧地址的凭据。' : '保存后不再回显；地址不变时编辑可留空保留原凭据。无鉴权的本地服务可填写非空占位值。'}</p></div>

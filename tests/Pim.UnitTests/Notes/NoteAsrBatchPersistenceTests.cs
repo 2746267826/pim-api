@@ -11,6 +11,7 @@ using Microsoft.Extensions.Options;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
+using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Ai.Asr;
 using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Auth;
@@ -190,6 +191,7 @@ public sealed class NoteAsrBatchPersistenceTests
         Assert.Equal("Failed", job.Status);
         Assert.Null(job.BatchId);
         Assert.Equal(expectUpload ? "file-in-1" : null, job.InputFileId);
+        Assert.False(await check.AiRequestLogs.AnyAsync(x => x.UserId == seed.Owner));
         var task = await Tasks(seed.Owner).ReadAsync(seed.Owner, seed.TaskId,
             CancellationToken.None);
         Assert.True(task.StopRequested);
@@ -519,6 +521,18 @@ public sealed class NoteAsrBatchPersistenceTests
         Assert.Null(job.BatchId);
         Assert.Equal(surface == "upload" ? 0 : 1, factory.CreateCalls);
         Assert.Equal(1, factory.UploadCalls);
+        await using (var check = NewDb(seed.Owner))
+        {
+            var logs = await check.AiRequestLogs.AsNoTracking().Where(x => x.UserId == seed.Owner).ToListAsync();
+            Assert.Equal(surface == "upload" ? 0 : seed.ExpectedSegments, logs.Count);
+            Assert.All(logs, row =>
+            {
+                Assert.Equal(expectedStatus == "Failed" ? "failed" : "incomplete", row.Status);
+                Assert.NotNull(row.FinishedAt);
+                Assert.Null(row.TotalTokens);
+                Assert.Null(AiRequestBilling.Describe(row).ConfiguredEstimate);
+            });
+        }
         await CleanupAsync(seed.Owner);
     }
 
@@ -630,12 +644,37 @@ public sealed class NoteAsrBatchPersistenceTests
         });
 
         Guid jobId;
+        var pricing = new AiModelPricingEntity
+        {
+            ModelId = seed.ProfileId,
+            StandardJson = JsonSerializer.Serialize(new AiPriceRateDto("USD", AiPricingUnits.Tokens, 9m, 12m)),
+            BatchJson = JsonSerializer.Serialize(new AiPriceRateDto("CNY", AiPricingUnits.Tokens, 1m, 3m))
+        };
+        var rateRevision = pricing.Revision;
+        Dictionary<Guid, DateTimeOffset?> submitted;
         await using (var db = NewDb(seed.Owner))
         {
+            db.AiModelPricing.Add(pricing);
+            await db.SaveChangesAsync();
             var job = await StartAsync(NewService(db, seed.Owner, factory), seed);
             jobId = job.Id;
             Assert.Equal("Validating", job.Status);
             Assert.Equal("file-in-1", job.InputFileId);
+            var pending = await db.AiRequestLogs.AsNoTracking().Where(x => x.UserId == seed.Owner).ToListAsync();
+            Assert.Equal(seed.ExpectedSegments, pending.Count);
+            submitted = pending.ToDictionary(x => x.Id, x => x.InitiatedAt);
+            Assert.NotNull(Assert.Single(submitted.Values.Distinct()));
+            Assert.All(pending, row =>
+            {
+                Assert.Equal("running", row.Status);
+                Assert.Equal(jobId.ToString("D"), row.SourceObjectId);
+                Assert.Null(row.TotalTokens);
+                Assert.True(AiRequestBilling.Describe(row).Batch);
+            });
+            var changed = await db.AiModelPricing.SingleAsync(x => x.ModelId == seed.ProfileId);
+            changed.BatchJson = null;
+            changed.Revision = Guid.NewGuid();
+            await db.SaveChangesAsync();
         }
 
         await UpdateProfileAsync(seed, profile =>
@@ -673,6 +712,19 @@ public sealed class NoteAsrBatchPersistenceTests
             var service = NewService(db, seed.Owner, factory);
             var replayed = await service.PollAsync(jobId, CancellationToken.None);
             Assert.True(replayed.OutputImported);
+            var logs = await db.AiRequestLogs.AsNoTracking().Where(x => x.UserId == seed.Owner).ToListAsync();
+            Assert.Equal(submitted.Count, logs.Count);
+            Assert.All(logs, row =>
+            {
+                Assert.Equal(submitted[row.Id], row.InitiatedAt);
+                Assert.Equal(rateRevision, AiRequestBilling.Describe(row).PricingRevision);
+            });
+            var success = Assert.Single(logs, x => x.Status == "succeeded");
+            Assert.Equal(12, success.TotalTokens);
+            Assert.Equal(new AiUsageAmountDto(.000016m, "CNY"), AiRequestBilling.Describe(success).ConfiguredEstimate);
+            var failed = Assert.Single(logs, x => x.Status == "failed");
+            Assert.Null(failed.TotalTokens);
+            Assert.Null(AiRequestBilling.Describe(failed).ConfiguredEstimate);
         }
         Assert.Equal(downloadCount, factory.ContentCalls);
         Assert.All(factory.Origins, value => Assert.Equal(Origin, value));
@@ -827,6 +879,9 @@ public sealed class NoteAsrBatchPersistenceTests
         await using (var db = NewDb(seed.Owner))
         {
             Assert.Equal(1, await db.NoteAsrBatchJobs.CountAsync(x => x.OwnerId == seed.Owner));
+            var rows = await db.AiRequestLogs.AsNoTracking().Where(x => x.UserId == seed.Owner).ToListAsync();
+            Assert.Equal(seed.ExpectedSegments, rows.Count);
+            Assert.Equal(seed.ExpectedSegments, rows.Select(x => x.CorrelationId).Distinct().Count());
             Assert.Equal("Creating", await db.NoteAsrAttempts.Where(x => x.Id == seed.AttemptId)
                 .Select(x => x.State).SingleAsync());
         }
@@ -2677,6 +2732,8 @@ public sealed class NoteAsrBatchPersistenceTests
             }
             await db.NoteAsrBatchJobs.Where(x => x.OwnerId == owner).ExecuteDeleteAsync();
             await db.NoteAsrAttempts.Where(x => x.OwnerId == owner).ExecuteDeleteAsync();
+            await db.AiRequestLogs.Where(x => x.UserId == owner && x.SourceObjectType == AiBatchUsage.SourceType)
+                .ExecuteDeleteAsync();
             await db.AiModelProfiles.Where(x => x.Name.StartsWith(prefix)).ExecuteDeleteAsync();
             await db.Users.Where(x => x.Id == owner).ExecuteDeleteAsync();
         }

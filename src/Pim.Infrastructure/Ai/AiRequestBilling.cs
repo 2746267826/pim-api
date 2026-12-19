@@ -19,7 +19,8 @@ internal sealed record AiRequestBilling(
     string? BilledSecondsSource = null,
     AiUsageAmountDto? ProviderActual = null,
     AiUsageAmountDto? ProviderEstimate = null,
-    bool ReceiptRecorded = false)
+    bool ReceiptRecorded = false,
+    bool UnmappedInput = false)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     internal string Serialize() => JsonSerializer.Serialize(this, Json);
@@ -97,6 +98,8 @@ internal sealed record AiRequestBilling(
             CachedInput = Count(details, "cached_tokens") ?? CachedInput,
             AudioInput = Count(details, "audio_tokens") ?? AudioInput,
             CachedAudioInput = Count(details, "cached_audio_tokens") ?? CachedAudioInput,
+            UnmappedInput = Count(details, "image_tokens") > 0 || Count(details, "video_tokens") > 0 ||
+                Count(usage, "image_tokens") > 0 || Count(usage, "video_tokens") > 0 || UnmappedInput,
             ProcessingSeconds = seconds ?? ProcessingSeconds,
             TranscribedSeconds = Number(Property(parsed, "transcript"), "coverageSeconds") ?? TranscribedSeconds,
             BilledSeconds = billed ?? BilledSeconds,
@@ -176,21 +179,25 @@ internal sealed record AiRequestBilling(
 
         // Both categories are subsets of input. Cached audio is priced at the cache rate once.
         // Without an explicit intersection two positive subset counts cannot be assumed disjoint.
-        int? input = row.PromptTokens;
-        int? cached = rate.SeparateCachedInput ? CachedInput : 0;
-        int? audio = rate.SeparateAudioInput ? AudioInput : 0;
+        // If two prices are equal a missing subset cannot change the amount. Compare decimals,
+        // not the original strings. Keep the intersection when cached audio has another price.
+        var splitAudio = rate.SeparateAudioInput && rate.AudioInputPerMillion != rate.InputPerMillion;
+        var splitCache = rate.SeparateCachedInput && (rate.CachedInputPerMillion != rate.InputPerMillion || splitAudio);
+        int? input = UnmappedInput ? null : row.PromptTokens;
+        int? cached = splitCache ? CachedInput : 0;
+        int? audio = splitAudio ? AudioInput : 0;
         int? overlap = cached == 0 || audio == 0 ? 0 : CachedAudioInput;
         if (input == 0 && (cached is null or 0) && (audio is null or 0)) cached = audio = overlap = 0;
-        if (cached > input || audio > input || overlap > cached || overlap > audio ||
+        if (input is null || input < 0 || cached > input || audio > input || overlap > cached || overlap > audio ||
             (long?)cached + audio - overlap > input)
         {
             input = cached = audio = overlap = null;
         }
         var uncachedAudio = audio - overlap;
         AddTokens("input", input - cached - uncachedAudio, rate.InputPerMillion);
-        if (rate.SeparateCachedInput) AddTokens("cached_input", cached, rate.CachedInputPerMillion);
-        if (rate.SeparateAudioInput) AddTokens("audio_input", uncachedAudio, rate.AudioInputPerMillion);
-        AddTokens("output", row.CompletionTokens, rate.OutputPerMillion);
+        if (splitCache) AddTokens("cached_input", cached, rate.CachedInputPerMillion);
+        if (splitAudio) AddTokens("audio_input", uncachedAudio, rate.AudioInputPerMillion);
+        AddTokens("output", row.CompletionTokens >= 0 ? row.CompletionTokens : null, rate.OutputPerMillion);
 
         void AddTokens(string component, int? quantity, decimal? price) =>
             lines.Add(new(component, quantity, "per_million", price, quantity == 0 ? 0 : quantity * price / 1_000_000m));

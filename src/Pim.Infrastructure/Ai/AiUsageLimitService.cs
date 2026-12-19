@@ -477,15 +477,16 @@ public sealed class AiUsageLimitService(
             };
         }
         if (original.StartsAt != snapshot.StartsAt || original.EndsAt != snapshot.EndsAt) return;
-        var merged = ParseMetrics(existing.MetricsJson).ToList();
+        var previousMetrics = ParseMetrics(existing.MetricsJson);
+        var merged = previousMetrics.ToList();
         foreach (var metric in metrics)
             if (!merged.Contains(metric, StringComparer.Ordinal)) merged.Add(metric);
         merged.Sort(StringComparer.Ordinal);
-        var metricsJson = JsonSerializer.Serialize(merged, Json);
-        var snapshotJson = JsonSerializer.Serialize(snapshot, Json);
-        if (existing.MetricsJson == metricsJson && existing.SnapshotJson == snapshotJson) return;
-        existing.MetricsJson = metricsJson;
-        existing.SnapshotJson = snapshotJson;
+        // PostgreSQL jsonb normalizes whitespace and property order. Re-reading the same
+        // facts must not change the event's update timestamp or create delivery work.
+        if (original == snapshot && previousMetrics.SequenceEqual(merged, StringComparer.Ordinal)) return;
+        existing.MetricsJson = JsonSerializer.Serialize(merged, Json);
+        existing.SnapshotJson = JsonSerializer.Serialize(snapshot, Json);
         existing.UpdatedAt = now;
         await eventDb.SaveChangesAsync(ct);
     }

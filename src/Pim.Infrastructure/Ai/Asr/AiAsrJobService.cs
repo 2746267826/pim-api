@@ -972,7 +972,7 @@ public sealed class AiAsrJobService(
         log.MetadataJson = metadata ?? SetProviderAttemptedMetadata(log.MetadataJson, true);
     }
 
-    internal static string SetProviderAttemptedMetadata(string? metadata, bool attempted)
+    internal static string SetProviderAttemptedMetadata(string? metadata, bool? attempted)
     {
         JsonObject root;
         try

@@ -978,7 +978,8 @@ public sealed class NoteDerivedJob(
                 if (receipt?.Status != "running")
                     throw new AiProviderSendRejectedException();
 
-                await AiPricingService.MarkSentAsync(db, receipt, DateTimeOffset.UtcNow, CancellationToken.None);
+                await AiPricingService.MarkSentAsync(db, receipt, DateTimeOffset.UtcNow, CancellationToken.None,
+                    providerAttempted: true);
                 if (beforeProviderDispatchProbe is not null)
                     await beforeProviderDispatchProbe(step.Key, transportToken);
                 if (ct.IsCancellationRequested)

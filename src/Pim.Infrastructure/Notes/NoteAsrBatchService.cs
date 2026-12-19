@@ -5,6 +5,7 @@ using Microsoft.Extensions.Options;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
+using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Ai.Asr;
 using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Auth;
@@ -21,7 +22,7 @@ namespace Pim.Infrastructure.Notes;
 public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService user, NoteAsrTaskStore tasks,
     NoteMaterialUploadStore materials, INoteAsrEvidenceSink evidence, IMimoBatchHandleSink sink,
     IMimoBatchClientFactory clients, ISecretProtector secrets, IOptions<NoteAsrBatchOptions> options,
-    NoteAsrService? noteAsr = null, AiAsrPresetRegistry? presets = null)
+    NoteAsrService? noteAsr = null, AiAsrPresetRegistry? presets = null, AiUsageLimitService? usageLimits = null)
 {
     private static readonly string[] SupportedModels = ["mimo-v2.6-pro", "mimo-v2.6-flash"];
     private static readonly TimeSpan PersistenceBudget = TimeSpan.FromSeconds(10);
@@ -612,15 +613,20 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         if (BeforeCreateForTests is { } beforeCreate) await beforeCreate(ct);
         if (!await RecheckBatchRouteConsentAsync(owner, attempt, job, ct)) return Describe(job);
 
+        var usageRows = await AiBatchUsage.SubmitAsync(db, job, profile, input.CustomIds, ct);
         try
         {
             using var createHttp = clients.Create(baseUri, apiKey);
             var outcome = await createHttp.Client.CreateBatchAsync(job.InputFileId!,
                 MimoBatchDefaults.ChatCompletionsEndpoint, $"pim-{job.Id:N}", request.CompletionWindow,
                 containsAudio: true, ct);
+            if (outcome is MimoBatchCreateOutcome.Unknown) AiBatchUsage.FinishUnconfirmed(usageRows);
             try
             {
-                await sink.SaveAsync(outcome, intent, CancellationToken.None);
+                await sink.SaveAsync(outcome, intent with { ProviderHandle = job.Id.ToString("D") }, CancellationToken.None);
+                // A sink may have committed the handle in another DbContext.
+                if (outcome is MimoBatchCreateOutcome.Unknown)
+                    await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: false, CancellationToken.None);
             }
             catch (Exception saveError) when (saveError is not OutOfMemoryException)
             {
@@ -628,26 +634,33 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 if (outcome is MimoBatchCreateOutcome.Known known)
                     await PersistKnownAsync(job, known.Batch);
                 else
+                {
                     await PersistUnknownAsync(job, "batch_create_unknown",
                         "Batch 创建结果未确认；不得自动重发");
+                    await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: false,
+                        CancellationToken.None);
+                }
             }
             using var readBudget = new CancellationTokenSource(PersistenceBudget);
             return await GetAsync(job.Id, readBudget.Token);
         }
         catch (OperationCanceledException)
         {
+            AiBatchUsage.FinishUnconfirmed(usageRows);
             await PersistUnknownAsync(job, "batch_create_unknown",
                 "Batch 创建期间请求取消，结果未确认；不得自动重发");
             return Describe(job);
         }
         catch (Exception error) when (IsDefiniteRejection(error))
         {
+            AiBatchUsage.FinishUnconfirmed(usageRows, rejected: true);
             await PersistFailedAsync(job, "batch_create_rejected",
                 "供应商明确拒绝创建 Batch；本次未取得 batch id，请核对后新建 attempt");
             return Describe(job);
         }
         catch (Exception error) when (IsUncertainTransport(error))
         {
+            AiBatchUsage.FinishUnconfirmed(usageRows);
             await PersistUnknownAsync(job, "batch_create_unknown",
                 "Batch 创建结果未确认；不得自动重发，请平台侧按 attempt 人工核对");
             return Describe(job);
@@ -725,6 +738,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         {
             if (job.Status == "Creating")
             {
+                AiBatchUsage.FinishUnconfirmed(await AiBatchUsage.Rows(db, job).ToListAsync(ct));
                 job.Status = "Unknown";
                 job.StatusRaw = null;
                 job.LastErrorCode = "batch_create_unknown";
@@ -844,6 +858,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         var reconciliation = MimoBatchResultParser.Reconcile(expected, output, errors);
         if (job.AttemptId is not { } attemptId || string.IsNullOrWhiteSpace(job.BatchId))
             throw new DomainException(40901, "Batch 结果缺少持久化 attempt 或 provider handle");
+        await AiBatchUsage.RecordAsync(db, job, reconciliation, usageLimits, ct);
         foreach (var item in reconciliation.Items.Where(x => x.Disposition == MimoBatchItemDisposition.AsrSucceeded))
         {
             var segmentIndex = SegmentIndex(item.CustomId);
@@ -884,6 +899,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             return;
         if (job.OutputFileId is null && job.ErrorFileId is null)
         {
+            AiBatchUsage.FinishUnconfirmed(await AiBatchUsage.Rows(db, job).ToListAsync(ct));
             job.LastErrorCode = "result_files_missing";
             job.LastErrorMessage = "Batch 已终态但未返回成功或错误文件句柄；保留状态等待人工核对";
             return;
