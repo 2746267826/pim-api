@@ -1,8 +1,34 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import * as apiClient from '@/api/client'
 import type { CalendarBook, EventResponse } from '../types'
 import { EventEditorDialog } from './event-editor-dialog'
+
+// Radix Select 在 jsdom 里不会响应 fireEvent.change；这里只替换 Select 的呈现层，
+// 让测试仍走组件真实的 fold 状态与提交逻辑。
+vi.mock('@/components/ui/select', () => ({
+  Select: ({
+    id,
+    value,
+    onValueChange,
+    options,
+    placeholder,
+  }: {
+    id?: string
+    value?: string
+    onValueChange: (value: string) => void
+    options: Array<{ value: string; label: string }>
+    placeholder?: string
+  }) => (
+    <select id={id} value={value ?? ''} onChange={(event) => onValueChange(event.target.value)}>
+      {value === '' && placeholder ? <option value="">{placeholder}</option> : null}
+      {options.map((option) => (
+        <option key={option.value} value={option.value}>{option.label}</option>
+      ))}
+    </select>
+  ),
+}))
 
 type SaveEventInput = {
   id?: string
@@ -102,7 +128,10 @@ beforeEach(() => {
   saveMock.mockResolvedValue()
 })
 
-afterEach(() => cleanup())
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
 
 describe('日程编辑器时区', () => {
   it('只改标题时保留原始绝对时刻，并省略未变更的时区字段', async () => {
@@ -116,6 +145,58 @@ describe('日程编辑器时区', () => {
     expect(body.dtStart).toBe('2026-11-01T05:30:00+00:00')
     expect(body.dtEnd).toBe('2026-11-01T07:30:00+00:00')
     expect(body).not.toHaveProperty('timeZoneId')
+  })
+
+  it('编辑已有日程时提交新时区，原始秒和小数秒不丢失', async () => {
+    const event = existingEvent({
+      dtStart: '2026-11-01T05:30:15.123456+00:00',
+      dtEnd: '2026-11-01T07:30:45.654321+00:00',
+    })
+    render(<EventEditorDialog open onOpenChange={vi.fn()} calendars={CALENDARS} event={event} />)
+    fireEvent.change(input('事件时区（IANA）'), { target: { value: 'Asia/Tokyo' } })
+    expect(input('开始（Asia/Tokyo）*').value).toBe('2026-11-01T14:30')
+    save()
+    await settle()
+
+    expect(saveMock).toHaveBeenCalledTimes(1)
+    expect(saveMock.mock.calls[0][0].body).toMatchObject({
+      timeZoneId: 'Asia/Tokyo', dtStart: event.dtStart, dtEnd: event.dtEnd,
+    })
+  })
+
+  it('清空时区后按北京回显，提交显式 null 并保留绝对时刻', async () => {
+    const event = existingEvent()
+    render(<EventEditorDialog open onOpenChange={vi.fn()} calendars={CALENDARS} event={event} />)
+    fireEvent.change(input('事件时区（IANA）'), { target: { value: '' } })
+    expect(input('开始（Asia/Shanghai）*').value).toBe('2026-11-01T13:30')
+    save()
+    await settle()
+
+    expect(saveMock).toHaveBeenCalledTimes(1)
+    expect(saveMock.mock.calls[0][0].body).toMatchObject({
+      timeZoneId: null, dtStart: event.dtStart, dtEnd: event.dtEnd,
+    })
+  })
+
+  it('Outlook 改标题时完整草稿带回时区、重复规则和原始时刻', async () => {
+    const writeback = vi.spyOn(apiClient, 'apiPost').mockResolvedValue({ status: 'updated' })
+    const event = existingEvent({
+      source: 'outlook', outlookCalendarBindingId: 'binding-1', rRule: 'FREQ=DAILY;COUNT=7',
+    })
+    render(<EventEditorDialog open onOpenChange={vi.fn()} calendars={CALENDARS} event={event} />)
+    fireEvent.change(input('标题 *'), { target: { value: '只改标题' } })
+    save()
+    await settle()
+
+    expect(writeback).toHaveBeenCalledTimes(1)
+    expect(writeback.mock.calls[0][0]).toBe('/api/v1/calendar/outlook/events/writeback')
+    expect(writeback.mock.calls[0][1]).toMatchObject({
+      operation: 'update',
+      draft: {
+        title: '只改标题', timeZoneId: 'America/New_York', rRule: 'FREQ=DAILY;COUNT=7',
+        dtStart: event.dtStart, dtEnd: event.dtEnd,
+      },
+    })
   })
 
   it('切换事件时区只改变墙钟输入，不改变绝对时刻', async () => {
@@ -164,6 +245,22 @@ describe('日程编辑器时区', () => {
     await settle()
     expect(saveMock).not.toHaveBeenCalled()
     expect(screen.getByText('请选择回拨时段中实际发生的开始和结束时刻。')).toBeTruthy()
+  })
+
+  it('回拨时段选择第二个 fold 时提交对应的绝对时刻', async () => {
+    const event = existingEvent({ dtEnd: '2026-11-01T07:30:17.123456+00:00' })
+    render(<EventEditorDialog open onOpenChange={vi.fn()} calendars={CALENDARS} event={event} />)
+
+    fireEvent.change(screen.getByLabelText<HTMLSelectElement>('开始时刻'), {
+      target: { value: '2026-11-01T06:30:00.000Z' },
+    })
+    save()
+    await settle()
+
+    expect(saveMock).toHaveBeenCalledTimes(1)
+    const body = saveMock.mock.calls[0][0].body
+    expect(body.dtStart).toBe('2026-11-01T06:30:00.000Z')
+    expect(body.dtEnd).toBe(event.dtEnd)
   })
 
   it('不从绝对时刻推断全天日期，并拒绝非法日期', async () => {

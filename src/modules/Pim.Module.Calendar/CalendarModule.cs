@@ -649,9 +649,8 @@ public class CalendarModule : IModule
 
         // Events — R02：start/end 必填、最长 366 天，且始终返回统一分页结构。
         group.MapGet("/events", async (
-            HttpRequest request,
-            [FromQuery] DateTimeOffset start,
-            [FromQuery] DateTimeOffset end,
+            [FromQuery] string? start,
+            [FromQuery] string? end,
             [FromQuery] string? search,
             [FromQuery] Guid? calendarId,
             [FromQuery] int? page,
@@ -659,9 +658,7 @@ public class CalendarModule : IModule
             [FromServices] CalendarService svc,
             CancellationToken ct) =>
         {
-            var requestedStart = request.Query.ContainsKey("start") ? start : (DateTimeOffset?)null;
-            var requestedEnd = request.Query.ContainsKey("end") ? end : (DateTimeOffset?)null;
-            var (rangeStart, rangeEnd) = EventQueryContract.Validate(requestedStart, requestedEnd);
+            var (rangeStart, rangeEnd) = EventQueryContract.ParseQueryRange(start, end);
             var result = await svc.GetEventsPagedAsync(
                 search, calendarId, rangeStart, rangeEnd, page ?? 1, pageSize ?? 20, ct);
             return Results.Ok(ApiResponse<PagedResult<EventResponse>>.Ok(result));
@@ -735,27 +732,12 @@ public class CalendarModule : IModule
                 : Guid.NewGuid();
             try
             {
-                string? normalizedRecurrenceId = recurrenceId;
-                if (!string.IsNullOrEmpty(recurrenceId))
-                {
-                    if (!DateTimeOffset.TryParse(recurrenceId, out var parsed))
-                        throw new DomainException(02009, "RecurrenceId 格式无效");
-                    normalizedRecurrenceId = parsed.ToString("O");
-                    if (!string.IsNullOrEmpty(req.RecurrenceId) && !string.Equals(req.RecurrenceId, normalizedRecurrenceId, StringComparison.Ordinal) && !string.Equals(req.RecurrenceId, recurrenceId, StringComparison.Ordinal))
-                        throw new DomainException(02009, "RecurrenceId 与查询参数不一致");
-                    if (string.IsNullOrEmpty(req.RecurrenceId))
-                        req = req with { RecurrenceId = normalizedRecurrenceId };
-                    else if (!DateTimeOffset.TryParse(req.RecurrenceId, out var bodyParsed))
-                        throw new DomainException(02009, "RecurrenceId 格式无效");
-                    else
-                        req = req with { RecurrenceId = bodyParsed.ToString("O") };
-                }
-                else if (!string.IsNullOrEmpty(req.RecurrenceId))
-                {
-                    if (!DateTimeOffset.TryParse(req.RecurrenceId, out var bodyParsed2))
-                        throw new DomainException(02009, "RecurrenceId 格式无效");
-                    req = req with { RecurrenceId = bodyParsed2.ToString("O") };
-                }
+                var normalizedRecurrenceId = EventFieldValidator.NormalizeRecurrenceId(recurrenceId);
+                var bodyRecurrenceId = EventFieldValidator.NormalizeRecurrenceId(req.RecurrenceId);
+                if (normalizedRecurrenceId is not null && bodyRecurrenceId is not null
+                    && normalizedRecurrenceId != bodyRecurrenceId)
+                    throw new DomainException(02009, "RecurrenceId 与查询参数不一致");
+                req = req with { RecurrenceId = normalizedRecurrenceId ?? bodyRecurrenceId };
 
                 var outlookResult = await outlookWriteback.UpdateAsync(
                     currentUser.UserId!.Value,

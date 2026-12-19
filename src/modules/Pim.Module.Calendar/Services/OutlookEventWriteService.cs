@@ -2945,6 +2945,11 @@ public sealed class OutlookEventWriteService
         string? recurrenceId,
         string? expectedEtag)
     {
+        // Omission keeps the zone. Only tag explicit clears so older receipts still replay.
+        if (body is UpdateEventRequest { TimeZoneIdProvided: true } update
+            && ExplicitNullStringConverter.ToValue(update.TimeZoneId) is null)
+            body = new { update, clearTimeZoneId = true };
+
         var canonical = JsonSerializer.Serialize(new
         {
             operation,

@@ -3025,7 +3025,7 @@
   },
   {
     "name": "create_event",
-    "description": "Create a calendar event. Requires write permission create_event. Returns the created EventResponse including id, outlookEtag and clientOperationId. Outlook-bound calendars are transparently written through the controlled Outlook writeback path; no separate confirmation step is required. Pass an optional clientOperationId (UUID) to make retries idempotent; the same ID with different content is rejected with 409. All-day events must provide allDayStartDate and allDayEndDateExclusive; timed events must omit both.",
+    "description": "Create a calendar event. Requires write permission create_event. Returns the created EventResponse including id, outlookEtag and clientOperationId. dtStart/dtEnd must be ISO 8601 strings with an explicit UTC offset or Z (for example 2026-09-01T09:00:00Z or 2026-09-01T17:00:00+08:00); date-only and offset-less values are rejected because MCP never guesses a server or device timezone for writes. timeZoneId is source metadata, must be a valid IANA id when supplied (UTC/GMT/Etc/UTC are accepted); omit it or send null when unknown, and Windows ids are not accepted. Outlook-bound calendars are transparently written through the controlled Outlook writeback path; no separate confirmation step is required. Pass an optional clientOperationId (UUID) to make retries idempotent; the same ID with different content is rejected with 409. All-day events must provide allDayStartDate and allDayEndDateExclusive; timed events must omit both.",
     "inputSchema": {
       "properties": {
         "calendarId": {
@@ -3038,11 +3038,13 @@
         },
         "dtStart": {
           "title": "Dtstart",
-          "type": "string"
+          "type": "string",
+          "description": "ISO 8601 absolute start with an explicit offset or Z. Date-only or offset-less values are rejected; MCP does not guess a timezone."
         },
         "dtEnd": {
           "title": "Dtend",
-          "type": "string"
+          "type": "string",
+          "description": "ISO 8601 absolute end with an explicit offset or Z. Must be later than dtStart; date-only or offset-less values are rejected."
         },
         "description": {
           "anyOf": [
@@ -3133,7 +3135,8 @@
             }
           ],
           "default": null,
-          "title": "Timezoneid"
+          "title": "Timezoneid",
+          "description": "Event source timezone as a valid IANA id (for example Asia/Shanghai; UTC/GMT/Etc/UTC accepted). Omit or send null when unknown. Windows ids are rejected; null means unknown, not UTC."
         },
         "showAs": {
           "anyOf": [
@@ -3298,7 +3301,7 @@
   },
   {
     "name": "update_event",
-    "description": "Update a calendar event. scope=This/Series with recurrenceId updates repeating events. Requires write permission update_event. Outlook-bound events are transparently written through the controlled Outlook writeback path using the latest known outlookEtag; pass expectedEtag to require an exact version. A stale ETag returns 409 with latestEvent and is never silently retried. Pass an optional clientOperationId (UUID) to make retries idempotent. All-day writes validate allDayStartDate/allDayEndDateExclusive as a pair; timed events must omit both.",
+    "description": "Update a calendar event. scope=This/Series with recurrenceId updates repeating events. Requires write permission update_event. dtStart/dtEnd must be ISO 8601 strings with an explicit UTC offset or Z; date-only and offset-less values are rejected because MCP never guesses a server or device timezone for writes. timeZoneId is source metadata and must be a valid IANA id when supplied (UTC/GMT/Etc/UTC are accepted); omit it to preserve the existing source zone, or send null to clear it to unknown. Windows ids are not accepted. Outlook-bound events are transparently written through the controlled Outlook writeback path using the latest known outlookEtag; pass expectedEtag to require an exact version. A stale ETag returns 409 with latestEvent and is never silently retried. Pass an optional clientOperationId (UUID) to make retries idempotent. All-day writes validate allDayStartDate/allDayEndDateExclusive as a pair; timed events must omit both.",
     "inputSchema": {
       "properties": {
         "eventId": {
@@ -3315,11 +3318,13 @@
         },
         "dtStart": {
           "title": "Dtstart",
-          "type": "string"
+          "type": "string",
+          "description": "ISO 8601 absolute start with an explicit offset or Z. Date-only or offset-less values are rejected; MCP does not guess a timezone."
         },
         "dtEnd": {
           "title": "Dtend",
-          "type": "string"
+          "type": "string",
+          "description": "ISO 8601 absolute end with an explicit offset or Z. Must be later than dtStart; date-only or offset-less values are rejected."
         },
         "scope": {
           "anyOf": [
@@ -3441,7 +3446,8 @@
             }
           ],
           "default": null,
-          "title": "Timezoneid"
+          "title": "Timezoneid",
+          "description": "Event source timezone as a valid IANA id (for example Asia/Shanghai; UTC/GMT/Etc/UTC accepted). Omit to preserve the existing source zone; send null to clear it to unknown. Windows ids are rejected; null means unknown, not UTC."
         },
         "showAs": {
           "anyOf": [

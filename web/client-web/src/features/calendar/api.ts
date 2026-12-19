@@ -47,19 +47,22 @@ export const domainProjectsApi = {
 }
 
 /* ── 日程事件 ─────────────────────────────────────────────── */
-/* 双态端点：固定带 page/pageSize 命中 PagedResult 分支（02 §日历网格） */
 
 export const eventsApi = {
   get: (id: string, options?: FetchOptions) =>
     apiGet<EventResponse>(`/api/v1/calendar/events/${id}`, options),
-  listPaged: (params: { start: string; end: string; page?: number; pageSize?: number }) => {
+  listPaged: (
+    params: { start: string; end: string; calendarId?: string; page?: number; pageSize?: number },
+    options?: FetchOptions,
+  ) => {
     const q = new URLSearchParams({
       start: params.start,
       end: params.end,
       page: String(params.page ?? 1),
       pageSize: String(params.pageSize ?? 100),
     })
-    return apiGet<PagedResult<EventResponse>>(`/api/v1/calendar/events?${q}`)
+    if (params.calendarId) q.set('calendarId', params.calendarId)
+    return apiGet<PagedResult<EventResponse>>(`/api/v1/calendar/events?${q}`, options)
   },
   create: (body: components['schemas']['CreateEventRequest']) =>
     apiPost<EventResponse>('/api/v1/calendar/events', body),

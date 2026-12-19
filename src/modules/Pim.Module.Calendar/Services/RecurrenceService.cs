@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -66,23 +67,18 @@ public class RecurrenceService
         DateTimeOffset rangeStart,
         DateTimeOffset rangeEnd)
     {
+        if (rangeStart >= rangeEnd)
+            return [];
+
         var effectiveRangeEnd = GetEffectiveRangeEnd(rangeStart, rangeEnd);
         var capUnbounded = rangeEnd == DateTimeOffset.MaxValue || rangeStart == DateTimeOffset.MinValue;
-        var displayDateStart = EventTimeZoneResolver.DisplayDate(rangeStart);
-        var displayDateEndExclusive = EventTimeZoneResolver.DisplayDateEndExclusive(effectiveRangeEnd);
         var all = events.ToList();
-        // normalize RecurrenceId to O format for stable matching
-        string Normalize(string? v)
-        {
-            if (string.IsNullOrEmpty(v)) return v ?? string.Empty;
-            return DateTimeOffset.TryParse(v, out var parsed) ? parsed.ToString("O") : v;
-        }
         var exceptionsByMaster = all
             .Where(e => e.IsException && e.SeriesMasterId.HasValue && !string.IsNullOrEmpty(e.RecurrenceId))
             .GroupBy(e => e.SeriesMasterId!.Value)
             .ToDictionary(g => g.Key, g =>
             {
-                var deduped = g.GroupBy(x => Normalize(x.RecurrenceId)!, StringComparer.Ordinal)
+                return g.GroupBy(x => StoredRecurrenceKey(x.RecurrenceId), StringComparer.Ordinal)
                     .ToDictionary(
                         grp => grp.Key,
                         grp =>
@@ -94,24 +90,8 @@ public class RecurrenceService
                             return grp.OrderByDescending(x => x.UpdatedAt).ThenByDescending(x => x.CreatedAt).First();
                         },
                         StringComparer.Ordinal);
-                // ensure stored key is normalized and entity RecurrenceId normalized for overlay
-                var normalized = new Dictionary<string, EventEntity>(StringComparer.Ordinal);
-                foreach (var kv in deduped)
-                {
-                    var entity = kv.Value;
-                    // normalize stored entity's RecurrenceId for consistency (in-memory only)
-                    if (!string.IsNullOrEmpty(entity.RecurrenceId))
-                    {
-                        var n = Normalize(entity.RecurrenceId);
-                        if (n != entity.RecurrenceId)
-                            entity.RecurrenceId = n;
-                    }
-                    normalized[kv.Key] = entity;
-                }
-                return normalized;
             });
 
-        var masterIds = new HashSet<Guid>(exceptionsByMaster.Keys);
         var results = new List<ExpandedEvent>();
         int recurring = 0, simple = 0, errors = 0, exceptionsApplied = 0;
 
@@ -130,7 +110,7 @@ public class RecurrenceService
             {
                 simple++;
                 var simpleEvent = BuildSimpleExpandedEvent(entity);
-                if (OccursInWindow(simpleEvent, rangeStart, effectiveRangeEnd, displayDateStart, displayDateEndExclusive))
+                if (OccursInWindow(simpleEvent, rangeStart, effectiveRangeEnd))
                     results.Add(simpleEvent);
                 continue;
             }
@@ -142,8 +122,6 @@ public class RecurrenceService
                 entity,
                 rangeStart,
                 effectiveRangeEnd,
-                displayDateStart,
-                displayDateEndExclusive,
                 exDates,
                 capUnbounded);
             if (expanded.Count == 0 && entity.RRule is not null)
@@ -162,14 +140,20 @@ public class RecurrenceService
                         // Use exception entity's own time and status; keep original recurrenceId.
                         // A moved exception outside the query window must not leak into the page.
                         var exceptionEvent = BuildSimpleExpandedEvent(exception);
-                        if (OccursInWindow(
-                                exceptionEvent,
-                                rangeStart,
-                                effectiveRangeEnd,
-                                displayDateStart,
-                                displayDateEndExclusive))
+                        if (OccursInWindow(exceptionEvent, rangeStart, effectiveRangeEnd))
                         {
-                            overlaid.Add(exceptionEvent);
+                            overlaid.Add(new ExpandedEvent(
+                                exception,
+                                exceptionEvent.OccurrenceId,
+                                exceptionEvent.OccurrenceStart,
+                                exceptionEvent.OccurrenceEnd,
+                                recurrenceId,
+                                false,
+                                true,
+                                entity.Id,
+                                exceptionEvent.IsCancelled,
+                                exceptionEvent.AllDayStartDate,
+                                exceptionEvent.AllDayEndDateExclusive));
                         }
                     }
                     else
@@ -196,13 +180,21 @@ public class RecurrenceService
                     {
                         var ex = kv.Value;
                         var exceptionEvent = BuildSimpleExpandedEvent(ex);
-                        if (OccursInWindow(
-                                exceptionEvent,
-                                rangeStart,
-                                effectiveRangeEnd,
-                                displayDateStart,
-                                displayDateEndExclusive))
-                            overlaid.Add(exceptionEvent);
+                        if (OccursInWindow(exceptionEvent, rangeStart, effectiveRangeEnd))
+                        {
+                            overlaid.Add(new ExpandedEvent(
+                                ex,
+                                exceptionEvent.OccurrenceId,
+                                exceptionEvent.OccurrenceStart,
+                                exceptionEvent.OccurrenceEnd,
+                                kv.Key,
+                                false,
+                                true,
+                                entity.Id,
+                                exceptionEvent.IsCancelled,
+                                exceptionEvent.AllDayStartDate,
+                                exceptionEvent.AllDayEndDateExclusive));
+                        }
                     }
                 }
                 results.AddRange(overlaid);
@@ -234,6 +226,15 @@ public class RecurrenceService
         return results;
     }
 
+    // Old exception rows can store the same slot with a non-zero offset. Reads and
+    // writes must match the same row, even before it is next saved in UTC form.
+    internal static string StoredRecurrenceKey(string? value)
+        => DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture,
+            DateTimeStyles.AllowWhiteSpaces | DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+            out var parsed)
+            ? parsed.ToString("O")
+            : value ?? string.Empty;
+
     private static HashSet<string> ParseExDates(string exDatesJson)
     {
         try
@@ -252,8 +253,6 @@ public class RecurrenceService
         EventEntity entity,
         DateTimeOffset rangeStart,
         DateTimeOffset rangeEnd,
-        DateOnly displayDateStart,
-        DateOnly displayDateEndExclusive,
         HashSet<string>? exDates = null,
         bool capUnbounded = true)
     {
@@ -400,7 +399,7 @@ public class RecurrenceService
         catch
         {
             var fallback = BuildSimpleExpandedEvent(entity);
-            if (OccursInWindow(fallback, rangeStart, rangeEnd, displayDateStart, displayDateEndExclusive))
+            if (OccursInWindow(fallback, rangeStart, rangeEnd))
                 results.Add(fallback);
         }
 
@@ -446,12 +445,13 @@ public class RecurrenceService
             endDate);
     }
 
+    internal static bool EventBoundsOverlap(EventEntity entity, DateTimeOffset rangeStart, DateTimeOffset rangeEnd)
+        => OccursInWindow(BuildSimpleExpandedEvent(entity), rangeStart, rangeEnd);
+
     private static bool OccursInWindow(
         ExpandedEvent expanded,
         DateTimeOffset rangeStart,
-        DateTimeOffset rangeEnd,
-        DateOnly displayDateStart,
-        DateOnly displayDateEndExclusive)
+        DateTimeOffset rangeEnd)
     {
         return expanded.OccurrenceStart < rangeEnd && expanded.OccurrenceEnd > rangeStart;
     }

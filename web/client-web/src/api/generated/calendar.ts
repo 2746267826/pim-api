@@ -1340,11 +1340,17 @@ export interface paths {
         get: {
             parameters: {
                 query: {
+                    /** @description 查询窗口起点（含）。ISO-8601；日期或省略偏移的时间按 UTC 解释，显式偏移（Z/±HH:MM）标识绝对时刻，最长 366 天。 Window start (inclusive). ISO 8601; dates and offset-less values are UTC, explicit offsets are absolute instants; max 366 days. */
                     start: string;
+                    /** @description 查询窗口终点（不含）。与 start 使用同一 UTC/显式偏移规则；start/end 必填且跨度不超过 366 天。 Window end (exclusive). Same UTC/explicit-offset rule as start; both are required and the span must not exceed 366 days. */
                     end: string;
+                    /** @description 按标题包含匹配。 / Case-sensitive title contains match. */
                     search?: string;
+                    /** @description 仅返回该日历本下的事件；结果始终限定为当前账号。 / Restrict to one calendar owned by the current account. */
                     calendarId?: string;
+                    /** @description 页码，从 1 开始；默认 1。 / Page number starting at 1; defaults to 1. */
                     page?: number;
+                    /** @description 每页条数，1-100；默认 20。 / Page size 1-100; defaults to 20. */
                     pageSize?: number;
                 };
                 header?: never;
@@ -6648,9 +6654,15 @@ export interface components {
             status?: string | null;
         };
         CreateEventRequest: {
-            /** Format: date */
+            /**
+             * Format: date
+             * @description 全天事件的独立排他结束日期（format=date），全天事件必填；定时事件必须省略。更新时省略表示保留既有值。 / All-day end date (exclusive); required for all-day events, omitted for timed events. Omission on update preserves the existing value.
+             */
             allDayEndDateExclusive?: string | null;
-            /** Format: date */
+            /**
+             * Format: date
+             * @description 全天事件的独立开始日期（format=date），全天事件必填；定时事件必须省略。更新时省略表示保留既有值。 / All-day start date; required for all-day events, omitted for timed events. Omission on update preserves the existing value.
+             */
             allDayStartDate?: string | null;
             attachmentReferences?: components["schemas"]["EventAttachmentReferenceDto"][] | null;
             attendees?: components["schemas"]["EventAttendeeDto"][] | null;
@@ -6659,9 +6671,15 @@ export interface components {
             categories?: string[] | null;
             description?: string | null;
             descriptionFormat?: string | null;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description ISO-8601 绝对结束时刻，必须携带显式 UTC 偏移且不能缺失；缺失、null 或无偏移值会被 400 拒绝。 / ISO-8601 end with an explicit UTC offset; missing, null, or offset-less values are rejected.
+             */
             dtEnd: string;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description ISO-8601 绝对开始时刻，必须携带显式 UTC 偏移且不能缺失；缺失、null 或无偏移值会被 400 拒绝。 / ISO-8601 start with an explicit UTC offset; missing, null, or offset-less values are rejected.
+             */
             dtStart: string;
             externalLink?: string | null;
             importance?: string | null;
@@ -6676,6 +6694,7 @@ export interface components {
             onlineMeetingUrl?: string | null;
             organizer?: components["schemas"]["EventPersonDto"];
             rRule?: string | null;
+            /** @description 重复发生项的原始发生时刻，采用 ISO-8601 表示。编辑单次发生项时用于定位原时刻。 / Original occurrence instant in ISO 8601, used to identify the slot when editing one occurrence. */
             recurrenceId?: string | null;
             /** Format: int32 */
             reminderMinutesBeforeStart?: number | null;
@@ -6683,6 +6702,7 @@ export interface components {
             /** Format: uuid */
             seriesMasterId?: string | null;
             showAs?: string | null;
+            /** @description 可解析的 IANA/Windows 时区 ID；响应会规范化为 IANA。省略或显式 null 表示来源未知，不代表 UTC。 / Resolvable IANA/Windows id, normalized to IANA in responses; omitted or explicit null means unknown, not UTC. */
             timeZoneId?: string | null;
             title: string;
             uid?: string | null;
@@ -6900,9 +6920,15 @@ export interface components {
             name?: string | null;
         };
         EventResponse: {
-            /** Format: date */
+            /**
+             * Format: date
+             * @description 全天事件的独立排他结束日期；历史全天事件可能为 null（不从 dtEnd 推断）。 / Independent all-day end date (exclusive); legacy rows may be null.
+             */
             allDayEndDateExclusive?: string | null;
-            /** Format: date */
+            /**
+             * Format: date
+             * @description 全天事件的独立开始日期；历史全天事件可能为 null（不从 dtStart 推断）。 / Independent all-day start date; legacy rows may be null.
+             */
             allDayStartDate?: string | null;
             attachmentReferences?: components["schemas"]["EventAttachmentReferenceDto"][] | null;
             attendees?: components["schemas"]["EventAttendeeDto"][] | null;
@@ -6913,12 +6939,21 @@ export interface components {
             clientOperationId?: string | null;
             description?: string | null;
             descriptionFormat?: string | null;
+            /** @description 按 displayTimeZoneId 展示的结束墙钟；全天事件为 null。 / End wall clock in displayTimeZoneId; null for all-day events. */
             displayLocalEnd?: string | null;
+            /** @description 按 displayTimeZoneId 展示的开始墙钟；全天事件为 null。 / Start wall clock in displayTimeZoneId; null for all-day events. */
             displayLocalStart?: string | null;
+            /** @description 展示时区（当前为 Asia/Shanghai）。 / Display zone (currently Asia/Shanghai). */
             displayTimeZoneId?: string | null;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description 绝对结束时刻（ISO-8601，含显式偏移）。 / Absolute end instant with explicit offset.
+             */
             dtEnd: string;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description 绝对开始时刻（ISO-8601，含显式偏移）。 / Absolute start instant with explicit offset.
+             */
             dtStart: string;
             exDatesJson?: string;
             externalLink?: string | null;
@@ -6932,7 +6967,9 @@ export interface components {
             isOnlineMeeting?: boolean | null;
             isReminderOn?: boolean | null;
             isSeriesMaster?: boolean;
+            /** @description 事件当地时间墙钟，格式 yyyy-MM-ddTHH:mm:ss；仅 resolved 且非全天时返回，需与 timeZoneId 一起解释。 / Event-local wall clock; only when resolved and timed. */
             localEnd?: string | null;
+            /** @description 事件当地时间墙钟，格式 yyyy-MM-ddTHH:mm:ss；仅 resolved 且非全天时返回，需与 timeZoneId 一起解释。 / Event-local wall clock; only when resolved and timed. */
             localStart?: string | null;
             location?: string | null;
             onlineMeetingProvider?: string | null;
@@ -6947,6 +6984,7 @@ export interface components {
             outlookEventId?: string | null;
             outlookEventType?: string | null;
             rRule?: string | null;
+            /** @description 重复发生项的原始发生时刻，采用 ISO-8601 表示。移动例外后仍标识原时刻。 / Original occurrence instant in ISO 8601, retained when an exception moves. */
             recurrenceId?: string | null;
             recurrenceMetadataJson?: string;
             /** Format: int32 */
@@ -6958,12 +6996,17 @@ export interface components {
             seriesMasterId?: string | null;
             showAs?: string | null;
             source: string;
+            /** @description 来源时区原值（可能是 Windows ID）；null 表示来源未提供。 / Original source zone id (may be Windows); null when unavailable. */
             sourceTimeZoneId?: string | null;
             sourceUid?: string | null;
             status: string;
+            /** @description 规范化后的 IANA 时区；null 表示未知，不代表 UTC。 / Normalized IANA zone; null means unknown, not UTC. */
             timeZoneId?: string | null;
+            /** @description timeZoneId 的类型；当前为 iana。 / Type of timeZoneId; currently iana. */
             timeZoneIdType?: string | null;
+            /** @description resolved=已解析为 IANA；sourceOnly=仅保留来源值；unknown=无来源信息。 / resolved, sourceOnly, or unknown. */
             timeZoneResolution?: string | null;
+            /** @description 来源类型：windows / iana / unknown。 / Source type: windows, iana, or unknown. */
             timeZoneSourceType?: string | null;
             title: string;
             uid: string;
@@ -7654,9 +7697,15 @@ export interface components {
             selectedBindingIds: string[];
         };
         UpdateEventRequest: {
-            /** Format: date */
+            /**
+             * Format: date
+             * @description 全天事件的独立排他结束日期（format=date），全天事件必填；定时事件必须省略。更新时省略表示保留既有值。 / All-day end date (exclusive); required for all-day events, omitted for timed events. Omission on update preserves the existing value.
+             */
             allDayEndDateExclusive?: string | null;
-            /** Format: date */
+            /**
+             * Format: date
+             * @description 全天事件的独立开始日期（format=date），全天事件必填；定时事件必须省略。更新时省略表示保留既有值。 / All-day start date; required for all-day events, omitted for timed events. Omission on update preserves the existing value.
+             */
             allDayStartDate?: string | null;
             attachmentReferences?: components["schemas"]["EventAttachmentReferenceDto"][] | null;
             attendees?: components["schemas"]["EventAttendeeDto"][] | null;
@@ -7665,9 +7714,15 @@ export interface components {
             categories?: string[] | null;
             description?: string | null;
             descriptionFormat?: string | null;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description ISO-8601 绝对结束时刻，必须携带显式 UTC 偏移且不能缺失；缺失、null 或无偏移值会被 400 拒绝。 / ISO-8601 end with an explicit UTC offset; missing, null, or offset-less values are rejected.
+             */
             dtEnd: string;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description ISO-8601 绝对开始时刻，必须携带显式 UTC 偏移且不能缺失；缺失、null 或无偏移值会被 400 拒绝。 / ISO-8601 start with an explicit UTC offset; missing, null, or offset-less values are rejected.
+             */
             dtStart: string;
             externalLink?: string | null;
             importance?: string | null;
@@ -7682,6 +7737,7 @@ export interface components {
             onlineMeetingUrl?: string | null;
             organizer?: components["schemas"]["EventPersonDto"];
             rRule?: string | null;
+            /** @description 重复发生项的原始发生时刻，采用 ISO-8601 表示。编辑单次发生项时用于定位原时刻。 / Original occurrence instant in ISO 8601, used to identify the slot when editing one occurrence. */
             recurrenceId?: string | null;
             /** Format: int32 */
             reminderMinutesBeforeStart?: number | null;
@@ -7689,6 +7745,7 @@ export interface components {
             /** Format: uuid */
             seriesMasterId?: string | null;
             showAs?: string | null;
+            /** @description 可解析的 IANA/Windows 时区 ID；响应会规范化为 IANA。省略表示保留既有来源时区；显式 null 清空为 unknown，不代表 UTC。 / Resolvable IANA/Windows id; omitted preserves the existing source zone, explicit null clears it to unknown, not UTC. */
             timeZoneId?: string | null;
             title: string;
             uid?: string | null;
