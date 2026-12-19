@@ -3405,6 +3405,52 @@ describe('NativeNotesPage', () => {
     expect((screen.getAllByRole('button', { name: '保存笔记' })[0]! as HTMLButtonElement).disabled).toBe(false)
   })
 
+  it('moves the mobile editor dock above the visual viewport keyboard and reveals focused text', async () => {
+    const visualViewportDescriptor = Object.getOwnPropertyDescriptor(window, 'visualViewport')
+    const innerHeightDescriptor = Object.getOwnPropertyDescriptor(window, 'innerHeight')
+    const viewport = Object.assign(new EventTarget(), { height: 500, offsetTop: 0 }) as VisualViewport
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: viewport })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 })
+
+    try {
+      page()
+      await userEvent.click((await screen.findByText('课堂笔记')).closest('button')!)
+      const dock = await screen.findByRole('toolbar', { name: '笔记编辑操作' })
+      await waitFor(() => expect(dock.style.bottom).toContain('300px'))
+
+      const body = await screen.findByLabelText('正文块 1') as HTMLTextAreaElement
+      vi.spyOn(body, 'getBoundingClientRect').mockReturnValue({
+        bottom: 490,
+        height: 64,
+        left: 0,
+        right: 320,
+        top: 426,
+        width: 320,
+        x: 0,
+        y: 426,
+        toJSON: () => ({}),
+      })
+      vi.spyOn(dock, 'getBoundingClientRect').mockReturnValue({
+        bottom: 500,
+        height: 56,
+        left: 0,
+        right: 320,
+        top: 444,
+        width: 320,
+        x: 0,
+        y: 444,
+        toJSON: () => ({}),
+      })
+      const scrollIntoView = vi.spyOn(body, 'scrollIntoView')
+      await userEvent.click(body)
+      await waitFor(() => expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center', behavior: 'auto' }))
+    } finally {
+      if (visualViewportDescriptor) Object.defineProperty(window, 'visualViewport', visualViewportDescriptor)
+      else Reflect.deleteProperty(window, 'visualViewport')
+      if (innerHeightDescriptor) Object.defineProperty(window, 'innerHeight', innerHeightDescriptor)
+    }
+  })
+
   it('recovers an unsaved new-note draft from the library after refresh', async () => {
     const view = page()
     await userEvent.click(await screen.findByRole('button', { name: /新建笔记/ }))
