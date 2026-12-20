@@ -10,12 +10,12 @@ import {
 } from './note-asr-recording-player'
 import { sha256Hex, type NoteMaterialVersion } from '../native-notes/material-model'
 
-const nativeNotesApi = vi.hoisted(() => ({ version: vi.fn() }))
+const aiApi = vi.hoisted(() => ({ noteAsrVersion: vi.fn() }))
 const boundedDownload = vi.hoisted(() => ({ fetch: vi.fn() }))
 const session = vi.hoisted(() => ({ binding: 'https://synthetic.invalid' }))
 const playingMedia = new WeakSet<HTMLMediaElement>()
 
-vi.mock('../native-notes/api', () => ({ nativeNotesApi }))
+vi.mock('./api', () => ({ aiApi }))
 vi.mock('@/api/client', () => ({ fetchBoundedDownload: boundedDownload.fetch }))
 vi.mock('./note-derived/draft-storage', () => ({ canonicalServerBinding: () => session.binding }))
 
@@ -221,7 +221,7 @@ it('loads only the selected fixed-version audio file, preserves playback through
     samples: 8_000,
   })
   const payloads = new Map([[1, firstBytes], [2, secondBytes]])
-  nativeNotesApi.version.mockResolvedValue(fixture.material)
+  aiApi.noteAsrVersion.mockResolvedValue(fixture.material)
   boundedDownload.fetch.mockImplementation(async (path: string) => {
     const fileIndex = Number(path.split('/').at(-1))
     const bytes = payloads.get(fileIndex)!
@@ -238,7 +238,7 @@ it('loads only the selected fixed-version audio file, preserves playback through
   const audioElements = [...document.querySelectorAll('audio')]
   const audio = audioElements[0]!
   await waitFor(() => expect(audio.currentTime).toBe(0.25))
-  expect(nativeNotesApi.version).toHaveBeenCalledOnce()
+  expect(aiApi.noteAsrVersion).toHaveBeenCalledOnce()
   await waitFor(() => expect(boundedDownload.fetch).toHaveBeenCalledTimes(2))
   expect(boundedDownload.fetch.mock.calls[0]?.[0]).toContain('/files/1')
   expect(boundedDownload.fetch.mock.calls[1]?.[0]).toContain('/files/2')
@@ -247,7 +247,7 @@ it('loads only the selected fixed-version audio file, preserves playback through
   view.rerender(<NoteAsrRecordingPlayer task={{ ...fixture.task, phase: 'Succeeded' } as NoteAsrTask}
     segment={{ ...segment, transcript: '轮询后的相同样本范围' }} recordingNumber={1}
     serverBinding={session.binding} requestKey={1} onClose={vi.fn()} />)
-  expect(nativeNotesApi.version).toHaveBeenCalledOnce()
+  expect(aiApi.noteAsrVersion).toHaveBeenCalledOnce()
   expect(boundedDownload.fetch).toHaveBeenCalledTimes(2)
   expect(audio.paused).toBe(false)
 
@@ -265,7 +265,7 @@ it('keeps a user-initiated play action available when the browser blocks automat
   const chunk: ChunkFixture = { index: 1, samples: 16_000, format: 'opus', sha256: await sha256Hex(bytes), sizeBytes: bytes.length }
   const fixture = await makeFixture([chunk])
   const segment = segmentFor(1, chunk, { sourceOffsetSamples: 0, recordingOffsetSamples: 0, samples: 8_000 })
-  nativeNotesApi.version.mockResolvedValue(fixture.material)
+  aiApi.noteAsrVersion.mockResolvedValue(fixture.material)
   boundedDownload.fetch.mockResolvedValue({
     blob: { size: bytes.length, arrayBuffer: async () => bytes.slice().buffer as ArrayBuffer } as Blob,
   })
@@ -275,6 +275,6 @@ it('keeps a user-initiated play action available when the browser blocks automat
     serverBinding={session.binding} requestKey={1} onClose={vi.fn()} />)
 
   const playButton = await screen.findByRole('button', { name: '播放录音' })
-  await userEvent.click(playButton)
+  fireEvent.click(playButton)
   await waitFor(() => expect(screen.getByRole('button', { name: '暂停' })).toBeTruthy())
 })

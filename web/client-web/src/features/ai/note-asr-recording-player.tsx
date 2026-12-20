@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { fetchBoundedDownload } from '@/api/client'
 import { Button, Select } from '@/components/ui'
-import type { NoteAsrSegments, NoteAsrTask } from './api'
+import { aiApi, type NoteAsrSegments, type NoteAsrTask } from './api'
 import { canonicalServerBinding } from './note-derived/draft-storage'
-import { nativeNotesApi } from '../native-notes/api'
 import { parseMaterialVersion, sha256Hex, type NoteMaterialVersion } from '../native-notes/material-model'
 
 type NoteAsrSegment = NoteAsrSegments['items'][number]
@@ -562,7 +561,7 @@ export function NoteAsrRecordingPlayer({ task, segment, recordingNumber, serverB
     async function prepare() {
       try {
         if (canonicalServerBinding() !== serverBinding) throw new Error('服务器或登录会话已改变，请重新打开转写任务。')
-        const material = await nativeNotesApi.version(playbackTask.versionId, controller.signal)
+        const material = await aiApi.noteAsrVersion(playbackTask.versionId, controller.signal)
         if (!isCurrent()) return
         const playbackPlan = await buildNoteAsrRecordingPlaybackPlan(playbackTask, playbackSegment, material)
         if (!isCurrent()) return

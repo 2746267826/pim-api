@@ -116,6 +116,11 @@ export const aiApi = {
   noteAsrSources: (offset: number, signal?: AbortSignal) => apiGet<NoteAsrSources>(`/api/v1/native-notes/asr-tasks/sources?offset=${offset}&limit=20`, { signal }),
   noteAsrDestinations: (signal?: AbortSignal) => apiGet<NoteAsrDestinations>('/api/v1/native-notes/asr-tasks/destinations', { signal }),
   noteAsrTasks: (signal?: AbortSignal) => apiGet<NoteAsrTask[]>('/api/v1/native-notes/asr-tasks', { signal }),
+  noteAsrVersion: (versionId: string, signal?: AbortSignal) =>
+    apiGet<NativeNotesComponents['schemas']['NoteMaterialVersionDto']>(
+      `/api/v1/native-notes/versions/${encodeURIComponent(versionId)}`,
+      { signal },
+    ),
   noteAsrStart: (body: NoteAsrStart) => apiPost<NoteAsrTask>('/api/v1/native-notes/asr-tasks', body),
   noteAsrTask: (id: string, signal?: AbortSignal) => apiGet<NoteAsrTask>(`/api/v1/native-notes/asr-tasks/${encodeURIComponent(id)}`, { signal }),
   noteAsrTaskOrNull: async (id: string, signal?: AbortSignal): Promise<NoteAsrTask | null> => {
