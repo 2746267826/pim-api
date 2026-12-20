@@ -211,7 +211,7 @@
 | C14 | APPROVED-EXCEPTION | 保留交付包决议：由 C12 直接采集 Opus/Ogg 取代“结束后合成”，随 C12 验收，不单独立项 | 随 C12 |
 | C15 | NOT-VERIFIED | Android 结束后可补录；Windows 可再次录音；云端恢复例外、真实设备流程未验 | WO-C-ACCEPT |
 | C16 | FAIL | Android 逐 WAV 播放/停止，无暂停/拖动/倍速；Windows 交系统播放器；Web 无笔记播放器 | WO-C-PLAYBACK |
-| C17 | FAIL | Android 转写片段仅显示时间，点击不跳播；Web 无播放器；Windows 无同等定位 | WO-C-PLAYBACK |
+| C17 | NOT-VERIFIED | Android #183、Web #729 与 Windows #119 已接入转写片段样本定位和空转写试听；对应 Android、Web、Windows CI 均通过。真实浏览器与设备播放流程未验 | WO-C-PLAYBACK |
 | C18 | FAIL | Android #96 已补麦克风/通知/渠道/设置入口；Windows 仍无麦克风隐私预检和“打开隐私设置”入口 | WO-C-WIN-REC |
 | C19 | FAIL | Android 开始 64 MiB 门禁，但录音中每 1 秒检查 16 MiB，与“只开始前检查一次”不符；Windows 开始前无空间检查 | WO-C19-STORAGE |
 | C20 | FAIL | 契约无 marker/bookmark 字段，无标记 API/通知/托盘入口/时间轴列表 | WO-C-PLAYBACK |
@@ -250,7 +250,7 @@
 | 编号 | 状态 | 当前证据 | 下一工单 / 边界 |
 | --- | --- | --- | --- |
 | G01 | NOT-VERIFIED | master 已有材料完成后自动触发和补偿扫描；在没有原始音频白名单时，含录音的整理仍 `waitForAsr`；真实 provider、Hangfire 与客户端状态闭环未验，#620 持续授权待决 | WO-G01-AUTO-PROCESSING-E2E |
-| G02 | FAIL | Web 平铺“第 N 片”、每页 10 片；Android 按录音分组但组内仍是内部片卡片；Windows 无逐段转写视图 | WO-G02-H-G-UX |
+| G02 | NOT-VERIFIED | Web #725/#729、Android #183 与 Windows #119 已接入按录音连续阅读、片段状态与恢复入口；对应 CI 已通过，真实浏览器和设备用户流程未验 | WO-G02-H-G-UX |
 | G03 | NOT-VERIFIED | 后端有 ASR 预设注册表和 MiMo ASR/多模态预设；Web 可选内置预设，新增厂商仍需写 C# 并注册；真实 MiMo 未验 | WO-G03-G05-PROVIDER |
 | G04 | FAIL | `AllowUnverifiedAudioBatch` 默认 false，`NoteAsrBatchService` 提交前直接拒绝；真实 Batch 上游、24 小时窗口、计费/失败恢复未验 | WO-G03-G05-PROVIDER |
 | G05 | NOT-VERIFIED | Web 已有 ASR 配置、默认模型、执行位置、Batch 监控和本机节点入口；真实 Test API + provider 保存/调用/错误恢复未验 | WO-G03-G05-PROVIDER |
@@ -430,8 +430,8 @@
 | 状态 | 数量 | 编号 |
 | --- | ---: | --- |
 | PASS | 0 | 无 |
-| FAIL | 100 | A01 A03 A04 A05 A06 A07 A08 A09 B05 B06 B07 B08 B09 B13 B16 C05 C06 C07 C08 C09 C10 C11 C12 C13 C16 C17 C18 C19 C20 C22 D04 D05 E01 E02 F01 F02 F03 F04 F06 F07 F08 F09 G02 G04 G06 G07 G08 G09 G10 G12 G13 H02 H03 H04 H05 H07 H08 H09 H10 H11 I01 I03 I04 J01 J03 J04 J05 J06 J07 J08 J09 K02 K03 K04 L01 L07 L08 L10 L11 L13 M02 M03 M06 N01 N02 N03 O02 O03 O05 O06 P05 Q03 Q04 Q05 Q06 Q08 R02 R03 R05 Z01 |
-| NOT-VERIFIED | 52 | A02 A10 B01 B02 B03 B04 B10 B11 B12 B14 C01 C02 C03 C04 C15 D01 D02 D03 D06 D07 D08 F05 F10 F11 G01 G03 G05 G11 H01 H06 I02 J02 K01 L02 L03 L04 L05 L06 L09 L12 L14 M01 M04 M05 O01 P01 P02 P03 P04 R01 R04 Z02 |
+| FAIL | 98 | A01 A03 A04 A05 A06 A07 A08 A09 B05 B06 B07 B08 B09 B13 B16 C05 C06 C07 C08 C09 C10 C11 C12 C13 C16 C18 C19 C20 C22 D04 D05 E01 E02 F01 F02 F03 F04 F06 F07 F08 F09 G04 G06 G07 G08 G09 G10 G12 G13 H02 H03 H04 H05 H07 H08 H09 H10 H11 I01 I03 I04 J01 J03 J04 J05 J06 J07 J08 J09 K02 K03 K04 L01 L07 L08 L10 L11 L13 M02 M03 M06 N01 N02 N03 O02 O03 O05 O06 P05 Q03 Q04 Q05 Q06 Q08 R02 R03 R05 Z01 |
+| NOT-VERIFIED | 54 | A02 A10 B01 B02 B03 B04 B10 B11 B12 B14 C01 C02 C03 C04 C15 C17 D01 D02 D03 D06 D07 D08 F05 F10 F11 G01 G02 G03 G05 G11 H01 H06 I02 J02 K01 L02 L03 L04 L05 L06 L09 L12 L14 M01 M04 M05 O01 P01 P02 P03 P04 R01 R04 Z02 |
 | BLOCKED | 2 | Q01 Q07 |
 | APPROVED-EXCEPTION | 6 | B15 C14 C21 E03 O04 Q02 |
 | **合计** | **160** | A–R、Z（不含 S01） |
@@ -440,11 +440,11 @@
 | --- | ---: | ---: | ---: | ---: | ---: |
 | A 笔记列表与组织 | 0 | 8 | 2 | 0 | 0 |
 | B 编辑器 | 0 | 7 | 8 | 0 | 1 |
-| C 录音 | 0 | 15 | 5 | 0 | 2 |
+| C 录音 | 0 | 14 | 6 | 0 | 2 |
 | D 手写 | 0 | 2 | 6 | 0 | 0 |
 | E 材料与文件输入 | 0 | 2 | 0 | 0 | 1 |
 | F 上传与同步 | 0 | 8 | 3 | 0 | 0 |
-| G ASR 与转写 | 0 | 9 | 4 | 0 | 0 |
+| G ASR 与转写 | 0 | 8 | 5 | 0 | 0 |
 | H 多模态整理 | 0 | 9 | 2 | 0 | 0 |
 | I 任务与日程建议 | 0 | 3 | 1 | 0 | 0 |
 | J AI 配置与调用 | 0 | 8 | 1 | 0 | 0 |
@@ -457,7 +457,7 @@
 | Q 基础服务 | 0 | 5 | 0 | 2 | 1 |
 | R MCP / API | 0 | 3 | 2 | 0 | 0 |
 | Z 反向要求 | 0 | 1 | 1 | 0 | 0 |
-| **合计** | **0** | **100** | **52** | **2** | **6** |
+| **合计** | **0** | **98** | **54** | **2** | **6** |
 
 ### S01 补充项（Release / 版本与发布安全，不计入 A–R、Z 160 项）
 
@@ -565,7 +565,7 @@
 | C14 | Android；Windows | 原决议：由 C12 直接采集 Opus/Ogg 取代“结束后 WAV 合成 Opus 再删除”；随 C12 验收。 | 历史基线：三个仓库都没有 OPUS 编码（搜不到 opus、MediaCodec、Concentus、ffmpeg）。点「结束」时每个 60 秒 WAV 原样逐个上传，服务端和云端恢复也只认 .wav。录音 WAV 从不自动删除，材料面板原话「暂无自动清理」。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 01-讨论记录/C12-压缩录音格式与处理链路.md（README 标注“并入 C12，无独立讨论”）；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | APPROVED-EXCEPTION | 保留范围决议，不排期。 |
 | C15 | Android；Windows（Web 仅查看/回放） | 按交付包 C15 的最终确认完成「结束后可在同篇继续补录新段」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：「结束」后录音按钮恢复可用，完成页写明「可以继续编辑或补录」；再点「结束」会生成新版本，包含旧录音和新录音。从云端恢复到本机的笔记是例外，见额外发现 4。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 01-讨论记录/C08-一篇笔记支持多段录音.md（README 标注“并入 C08，无独立讨论”）；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
 | C16 | Android；Windows（Web 仅查看/回放） | 按交付包 C16 的最终确认完成「录音回放：播放/暂停、拖动进度、倍速」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓只能按段「播放/停止回放」（MediaPlayer 把 60 秒的 WAV 一个接一个放），没有暂停、进度条拖动和倍速；录音进行中回放按钮不可用，切到后台就停。Web 和 Windows 都没有笔记录音回放。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C16 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
-| C17 | Android；Windows（Web 仅查看/回放） | 按交付包 C17 的最终确认完成「点转写文字跳到对应录音位置」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：转写片段只用文字显示「录音内 时:分:秒 · 全篇 时:分:秒」，点了没反应；空文字片段提示「请试听」，却没有播放按钮。Web 也没有。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C17 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
+| C17 | Android；Windows；Web | 按交付包 C17 的最终确认完成「点转写文字跳到对应录音位置」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | Android #183、Web #729 和 Windows #119 均已接入按 RecordingId 与录音内样本位置定位播放，并为无文字片段提供试听入口。自动化 CI 已通过；真实浏览器和设备播放流程未验。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | [pim-api #729](https://github.com/2746267826/pim-api/pull/729)；[pim-android #183](https://github.com/2746267826/pim-android/pull/183)；[pim-windows #119](https://github.com/2746267826/pim-windows/pull/119) | Web run 50646974150、Android run 50659195426、Windows run 50660690675 的播放器相关 build/test 和 required CI Gate 均通过。未执行真实客户端跳播流程。 | NOT-VERIFIED | 在真实 Web、Android、Windows 客户端验证所选 RecordingId、片段起始样本、空转写试听及材料/身份变化时的停止行为。 |
 | C18 | Android；Windows（Web 仅查看/回放） | 按交付包 C18 的最终确认完成「首次使用引导麦克风、通知、电池优化白名单权限」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：没有首次引导：第一次点「开始录音」才弹麦克风和通知权限，拒绝后只提示一句，不带去设置页。电池优化豁免只在通用「权限」列表里有一行，录音流程从不提；那个列表里也没有麦克风。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C18 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | C19 | Android；Windows（Web 仅查看/回放） | 按交付包 C19 的最终确认完成「存储空间不足时提前提醒」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：只有硬门槛：剩余不足 64 MiB（约 35 分钟录音）不让开始；录音中每秒检查一次，不足 16 MiB（约 9 分钟）直接中止。没有「还能录多久」的提前提醒，拒绝开始时文案是「本地写入失败…请检查存储空间」，没直说空间不够。点「结束」时还要再复制一份同样大的 WAV，空间不够会准备失败，事先也不提醒。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C19 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | C20 | Android；Windows（Web 仅查看/回放） | 按交付包 C20 的最终确认完成「录音中打时间点标记」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：录音数据结构里没有时间点标记字段，悬浮条和录音面板也没有打标记的按钮。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C20 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
@@ -614,7 +614,7 @@
 | 编号 | 平台 | 验收条件（摘要） | 历史/既有验收文本（基线 2026-11-25，含后续回填） | 依赖 | 负责 Agent | PR/HEAD | 证据 | 状态 | 下一批/阻塞 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | G01 | API；Web；Android；Windows | 按交付包 G01 的最终确认完成「服务器收到录音后交给 ASR 处理」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：服务器转写链路是通的，但上传完不会自动开始：要客户端手动点「逐段转写」、选目标、勾同意才跑。按「上传后全由 API 负责」的设计，应改为 API 收齐材料后自动排队转写，客户端只显示进度；当前 head 未发现该编号的完成变更。 | ASR provider、服务端任务编排、转写/时间轴 DTO | API/Web + Android/Windows Agent | 待创建 | 交付包 G01 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | WO-G01-AUTO-PROCESSING-E2E：master 已有自动触发/补偿；没有原始音频白名单时，含录音仍等 ASR；补真实 provider、Hangfire 与客户端状态闭环。 |
-| G02 | API；Web；Android；Windows | 按交付包 G02 的最终确认完成「每段录音的转写可以单独查看」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓能按「录音 1、录音 2」分组分开看，但每组下面是一张张 60 秒的「内部片」卡片（带样本数、分块号、尝试次数），不是一段连续文字，要进 ASR 任务详情再点「加载逐段结果」才出现，笔记正文里看不到；Web 是不分组的「第 N 片」平铺列表，每页 10 片，还折叠在「更多：转写任务与恢复」里；Windows 没有逐段转写视图。；当前 head 未发现该编号的完成变更。 | ASR provider、服务端任务编排、转写/时间轴 DTO | API/Web + Android/Windows Agent | 待创建 | 交付包 G02 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
+| G02 | API；Web；Android；Windows | 按交付包 G02 的最终确认完成「每段录音的转写可以单独查看」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | Web #725/#729 按 recordingId 归组分页片段并呈现连续正文；Android #183 按固定材料录音顺序呈现转写，兼容旧任务映射；Windows #119 提供按录音连续正文、片段状态和失败原因。三端 CI 通过；真实浏览器和设备流程未验。 | ASR provider、服务端任务编排、转写/时间轴 DTO | API/Web + Android/Windows Agent | [pim-api #725](https://github.com/2746267826/pim-api/pull/725)；[pim-api #729](https://github.com/2746267826/pim-api/pull/729)；[pim-android #183](https://github.com/2746267826/pim-android/pull/183)；[pim-windows #119](https://github.com/2746267826/pim-windows/pull/119) | Web runs 50528125960、50646974150，Android run 50659195426，Windows run 50660690675 的对应 build/test 和 required CI Gate 均通过。未执行真实浏览器、Android 或 Windows 用户流程。 | NOT-VERIFIED | 在三端真实客户端验收录音级连续阅读、跨页/旧映射、片段边界与状态、失败原因及只重试所选失败片。 |
 | G03 | API；Web；Android；Windows | 按交付包 G03 的最终确认完成「ASR 厂商做成可添加的预设模板，先放 mimo」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：后端有 IAiAsrPreset 策略接口和注册表，内置两个预设：「MiMo 语音识别」mimo-asr（模型 mimo-v2.5-asr，wav/mp3，单片≤4 MiB）和「MiMo 多模态」mimo-multimodal（v2.6-flash/pro，5 种格式，≤50 MiB）；Web「添加 ASR 配置」选预设后自动带出地址和模型；加新厂商要写一个 C# 预设类并在 DI 注册一行，界面上不能新建模板。；当前 head 未发现该编号的完成变更。 | ASR provider、服务端任务编排、转写/时间轴 DTO | API/Web + Android/Windows Agent | 待创建 | 交付包 G03 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
 | G04 | API；Web；Android；Windows | 按交付包 G04 的最终确认完成「mimo 批量推理 provider（#516）」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：后端和 Web 设置都写了，但开关 AllowUnverifiedAudioBatch 默认 false，仓库配置都没打开，提交一律被拒（40901）；Web 发起后被拒的任务会一直挂在排队里。客户端不需要接 Batch，由 API 按配置选用；当前 head 未发现该编号的完成变更。 | ASR provider、服务端任务编排、转写/时间轴 DTO | API/Web + Android/Windows Agent | 待创建 | 交付包 G04 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | G05 | API；Web；Android；Windows | 按交付包 G05 的最终确认完成「Web 端能配置 ASR」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：Web「AI 设置 → ASR 配置」可以添加、编辑 ASR 配置（预设、地址、模型、Key、超时、输出上限、提示词、Batch 地址），能开全局开关、选默认转写模型，下面还有执行位置（本机/云端）、Batch 监控和本机节点列表；安卓只读取 Web 配好的目标列表。；当前 head 未发现该编号的完成变更。 | ASR provider、服务端任务编排、转写/时间轴 DTO | API/Web + Android/Windows Agent | 待创建 | 交付包 G05 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
