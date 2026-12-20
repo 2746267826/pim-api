@@ -343,7 +343,7 @@ it('keeps raw execution states and attempt errors for admins', async () => {
   </QueryClientProvider>)
 
   expect(await screen.findByText('VendorTaskState')).toBeTruthy()
-  expect(await screen.findByText('VendorSegmentState')).toBeTruthy()
+  expect(await screen.findAllByText('VendorSegmentState')).toHaveLength(2)
   expect(await screen.findByText(/VendorAttemptState/)).toBeTruthy()
   expect(await screen.findByText(/provider attempt diagnostic/)).toBeTruthy()
 })
