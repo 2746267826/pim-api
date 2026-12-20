@@ -11,12 +11,20 @@ const api = vi.hoisted(() => ({
   noteAsrTask: vi.fn(), noteAsrSegments: vi.fn(), noteAsrRetry: vi.fn(), noteAsrStop: vi.fn(),
   asrRouteConfig: vi.fn(), noteAsrDestinations: vi.fn(), asrReprocessHistory: vi.fn(), asrRoutingAttempts: vi.fn(),
 }))
+const recordingPlayer = vi.hoisted(() => ({ render: vi.fn<(props: unknown) => void>() }))
 vi.mock('./api', () => ({ aiApi: api }))
+vi.mock('./note-asr-recording-player', () => ({
+  NoteAsrRecordingPlayer: (props: unknown) => {
+    recordingPlayer.render(props)
+    return null
+  },
+}))
 const owner = '11111111-1111-4111-8111-111111111111', version = '22222222-2222-4222-8222-222222222222', id = '33333333-3333-4333-8333-333333333333'
 let qc: QueryClient, model: Model, settings: ModelSettings, task: NoteAsrTask
 const showDetail = vi.fn()
 beforeEach(() => {
   vi.resetAllMocks()
+  recordingPlayer.render.mockClear()
   Object.defineProperties(HTMLElement.prototype, { hasPointerCapture: { configurable: true, value: () => false }, setPointerCapture: { configurable: true, value: () => undefined },
     releasePointerCapture: { configurable: true, value: () => undefined }, scrollIntoView: { configurable: true, value: () => undefined } })
   qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
@@ -106,6 +114,51 @@ it('groups transcript pages by recording and joins later segments into the same 
   expect(api.noteAsrSegments.mock.calls.some(([taskId, offset]) => taskId === task.taskId && offset === 10)).toBe(true)
 })
 
+it('opens the fixed-version player at a clicked transcript segment and can request the same location again', async () => {
+  const segment = {
+    index: 0, recordingId: id, recordingSegment: 1, chunkIndex: 1, sourceFileIndex: 0,
+    sourcePath: 'recordings/source-0.wav', sourceSha256: 'a'.repeat(64), sourceOffsetSamples: 321,
+    recordingOffsetSamples: 321, timelineOffsetSamples: 321, samples: 960000,
+    status: 'Succeeded', transcript: '可以直接播放的正文', attempts: [],
+  } satisfies NoteAsrSegments['items'][number]
+  api.noteAsrSegments.mockResolvedValue({ total: 1, offset: 0, items: [segment] })
+  render(<QueryClientProvider client={qc}>
+    <TaskDetail id={task.taskId} userId={owner} serverBinding="https://synthetic.invalid" prefix={['ai', owner, 'note-asr-owner']} />
+  </QueryClientProvider>)
+
+  const transcript = await screen.findByRole('button', { name: /播放转写片段：可以直接播放的正文/ })
+  await userEvent.click(transcript)
+  await waitFor(() => expect(recordingPlayer.render.mock.calls.at(-1)?.[0]).toMatchObject({
+    task,
+    segment,
+    recordingNumber: 1,
+    requestKey: 1,
+  }))
+
+  await userEvent.click(transcript)
+  await waitFor(() => expect(recordingPlayer.render.mock.calls.at(-1)?.[0]).toMatchObject({ requestKey: 2 }))
+})
+
+it('keeps audition available for a successful empty transcript', async () => {
+  const segment = {
+    index: 0, recordingId: id, recordingSegment: 1, chunkIndex: 1, sourceFileIndex: 0,
+    sourcePath: 'recordings/source-0.wav', sourceSha256: 'a'.repeat(64), sourceOffsetSamples: 16000,
+    recordingOffsetSamples: 16000, timelineOffsetSamples: 16000, samples: 960000,
+    status: 'Succeeded', transcript: null, attempts: [],
+  } satisfies NoteAsrSegments['items'][number]
+  api.noteAsrSegments.mockResolvedValue({ total: 1, offset: 0, items: [segment] })
+  render(<QueryClientProvider client={qc}>
+    <TaskDetail id={task.taskId} userId={owner} serverBinding="https://synthetic.invalid" prefix={['ai', owner, 'note-asr-owner']} />
+  </QueryClientProvider>)
+
+  await userEvent.click(await screen.findByRole('button', { name: '试听原音频 · 0:01' }))
+  await waitFor(() => expect(recordingPlayer.render.mock.calls.at(-1)?.[0]).toMatchObject({
+    segment,
+    recordingNumber: 1,
+    requestKey: 1,
+  }))
+})
+
 it('keeps a lost start intent and looks it up without allocating another call', async () => {
   api.noteAsrStart.mockRejectedValue(new Error('连接中断'))
   page(); await choose(); await userEvent.click(screen.getByRole('checkbox', { name: '确认将该固定版本的全部录音发送至上述模型' }))
@@ -116,18 +169,82 @@ it('keeps a lost start intent and looks it up without allocating another call', 
   expect(api.noteAsrStart).toHaveBeenCalledOnce()
 })
 
-it('offers only failed or queued segments for explicit recovery and preserves successful receipts', async () => {
+it('offers inline recovery for a failed segment and preserves successful receipts until confirmation', async () => {
   api.noteAsrTasks.mockResolvedValue([task]); page()
   await userEvent.click(await screen.findByRole('button', { name: /1\/2 片/ }))
   await screen.findByLabelText('录音1转写')
-  expect(screen.queryByRole('checkbox', { name: '恢复第1片' })).toBeNull()
-  await userEvent.click(screen.getByText('分片核对与恢复'))
-  await userEvent.click(screen.getByRole('checkbox', { name: '恢复第2片' }))
+  expect(screen.queryByRole('button', { name: '重试此段' })).not.toBeNull()
+  expect(screen.queryByRole('button', { name: '取消重试此段' })).toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: '重试此段' }))
+  expect(screen.getByRole('button', { name: '取消重试此段' })).toBeTruthy()
   expect((screen.getByRole('button', { name: '恢复所选分片' }) as HTMLButtonElement).disabled).toBe(true)
   await userEvent.click(screen.getByRole('checkbox', { name: '确认分片恢复和可能重复计费' }))
   await userEvent.click(screen.getByRole('button', { name: '恢复所选分片' }))
   await waitFor(() => expect(api.noteAsrRetry).toHaveBeenCalledOnce())
   expect(api.noteAsrRetry.mock.calls[0]?.[1]).toEqual(expect.objectContaining({ expectedUserId: owner, expectedRevision: task.revision, segmentIndexes: [1], consent: task.destination, acknowledgePossibleDuplicateCharge: true }))
+})
+
+it('offers recovery only for eligible failed statuses without treating flattened calls as segment retry count', async () => {
+  const statuses = ['Succeeded', 'Running', 'Queued', 'Failed', 'Blocked', 'TimedOut', 'FailedValidation', 'Cancelled', 'Incomplete', 'Unknown', 'Failed']
+  api.noteAsrSegments.mockResolvedValue({
+    total: statuses.length,
+    offset: 0,
+    items: statuses.map((status, index) => ({
+      index, recordingId: id, recordingSegment: 1, chunkIndex: index + 1, sourceFileIndex: index,
+      sourcePath: `recordings/source-${index}.wav`, sourceSha256: 'a'.repeat(64),
+      sourceOffsetSamples: index * 100, recordingOffsetSamples: index * 100, timelineOffsetSamples: index * 100,
+      samples: 100, status, transcript: null,
+      attempts: Array.from({ length: index === 10 ? 10 : 1 }, (_, attemptIndex) => ({
+        requestId: `request-${index}-${attemptIndex}`, logId: null, status,
+        errorMessage: index === 3 && attemptIndex === 0 ? '服务商响应格式不完整' : null,
+      })),
+    })),
+  })
+
+  render(<QueryClientProvider client={qc}>
+    <TaskDetail id={task.taskId} userId={owner} serverBinding="https://synthetic.invalid" prefix={['ai', owner, 'note-asr-owner']} />
+  </QueryClientProvider>)
+
+  await screen.findByLabelText('录音1转写')
+  expect(screen.getAllByRole('button', { name: '重试此段' })).toHaveLength(8)
+  expect(screen.queryByText('Queued')).toBeNull()
+  expect(screen.getByText('服务商响应格式不完整')).toBeTruthy()
+  expect(screen.getByText('本段仍在队列中，尚未开始。')).toBeTruthy()
+})
+
+it('keeps cancellation available when a selected segment becomes successful during polling', async () => {
+  render(<QueryClientProvider client={qc}>
+    <TaskDetail id={task.taskId} userId={owner} serverBinding="https://synthetic.invalid" prefix={['ai', owner, 'note-asr-owner']} />
+  </QueryClientProvider>)
+
+  await screen.findByLabelText('录音1转写')
+  await userEvent.click(screen.getByRole('button', { name: '重试此段' }))
+  expect(screen.getByRole('button', { name: '取消重试此段' })).toBeTruthy()
+
+  api.noteAsrSegments.mockResolvedValue({
+    total: 2,
+    offset: 0,
+    items: [
+      {
+        index: 0, recordingId: id, recordingSegment: 1, chunkIndex: 1, sourceFileIndex: 0,
+        sourcePath: 'recordings/source-0.wav', sourceSha256: 'a'.repeat(64), sourceOffsetSamples: 0,
+        recordingOffsetSamples: 0, timelineOffsetSamples: 0, samples: 960000,
+        status: 'Succeeded', transcript: '原成功片段', attempts: [],
+      },
+      {
+        index: 1, recordingId: id, recordingSegment: 1, chunkIndex: 2, sourceFileIndex: 1,
+        sourcePath: 'recordings/source-1.wav', sourceSha256: 'a'.repeat(64), sourceOffsetSamples: 0,
+        recordingOffsetSamples: 960000, timelineOffsetSamples: 960000, samples: 960000,
+        status: 'Succeeded', transcript: '轮询后完成的片段', attempts: [],
+      },
+    ],
+  })
+  await qc.invalidateQueries({ queryKey: ['ai', owner, 'note-asr-owner', task.taskId, 'segments'] })
+
+  await screen.findByRole('button', { name: /轮询后完成的片段/ })
+  await userEvent.click(screen.getByRole('button', { name: '取消重试此段' }))
+  await waitFor(() => expect(screen.queryByRole('button', { name: '取消重试此段' })).toBeNull())
+  expect(screen.queryByRole('button', { name: '恢复所选分片' })).toBeNull()
 })
 
 it('retries a nullable local task with null consent and no cloud target', async () => {
@@ -137,8 +254,7 @@ it('retries a nullable local task with null consent and no cloud target', async 
   page()
   await userEvent.click(await screen.findByRole('button', { name: /1\/2 片/ }))
   expect(await screen.findByText('本机排队转写 · 未发送云端')).toBeTruthy()
-  await userEvent.click(screen.getByText('分片核对与恢复'))
-  await userEvent.click(screen.getByRole('checkbox', { name: '恢复第2片' }))
+  await userEvent.click(screen.getByRole('button', { name: '重试此段' }))
   await userEvent.click(screen.getByRole('checkbox', { name: '确认分片恢复和可能重复计费' }))
   await userEvent.click(screen.getByRole('button', { name: '恢复所选分片' }))
   await waitFor(() => expect(api.noteAsrRetry).toHaveBeenCalledOnce())
@@ -227,7 +343,7 @@ it('keeps raw execution states and attempt errors for admins', async () => {
   </QueryClientProvider>)
 
   expect(await screen.findByText('VendorTaskState')).toBeTruthy()
-  expect(await screen.findByText('VendorSegmentState')).toBeTruthy()
+  expect(await screen.findAllByText('VendorSegmentState')).toHaveLength(2)
   expect(await screen.findByText(/VendorAttemptState/)).toBeTruthy()
-  expect(await screen.findByText(/provider attempt diagnostic/)).toBeTruthy()
+  expect(await screen.findAllByText(/provider attempt diagnostic/)).toHaveLength(2)
 })
