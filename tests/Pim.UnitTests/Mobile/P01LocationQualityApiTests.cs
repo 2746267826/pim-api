@@ -132,6 +132,161 @@ public sealed class P01LocationQualityApiTests
     }
 
     [SkippableFact]
+    public async Task LateOutOfOrderUploads_EvictAnalyticsAndReadBackByTimestamp()
+    {
+        var (db, factory) = await NewIsolatedHostAsync();
+        await using var _ = db;
+        using var factoryScope = factory;
+        var userId = await SeedUserAsync(factory);
+        var client = Authed(factory, userId);
+        const string deviceId = "p01-late-upload-device";
+        var firstAt = Base.AddMinutes(10);
+        var middleAt = firstAt.AddSeconds(30);
+        var lastAt = firstAt.AddMinutes(1);
+        const string walking = "{\"motionSignal\":\"Walking\",\"samplingProfile\":\"standard\"}";
+
+        // Warm the normal cached read paths before any points exist.
+        Assert.Empty((await GetAnalyticsAsync(
+            client, "tracks", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false))
+            .EnumerateArray());
+        Assert.Equal(0d, (await GetAnalyticsAsync(
+            client, "overview", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false))
+            .GetProperty("distanceMeters").GetDouble());
+        Assert.Equal(0d, (await GetAnalyticsAsync(
+            client, "movement-stats", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false))
+            .GetProperty("distanceMeters").GetDouble());
+
+        // Submit the newer sample first to model queued, delayed batch delivery.
+        var upload = await SubmitBatchAsync(client,
+            Point(deviceId, lastAt, 12, 31.231916, 121.473701, 2.78, walking, bearingDegrees: 0),
+            Point(deviceId, firstAt, 12, 31.230416, 121.473701, 2.78, walking, bearingDegrees: 0));
+        Assert.Equal(2, upload.GetProperty("acceptedCount").GetInt32());
+
+        var firstRead = await GetAnalyticsAsync(
+            client, "tracks", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false);
+        var track = Assert.Single(firstRead.EnumerateArray());
+        var firstPathTimes = AllSegments(firstRead)
+            .SelectMany(PathTimes)
+            .ToList();
+        Assert.Equal(new[] { firstAt, lastAt }, firstPathTimes);
+        Assert.Equal(2, track.GetProperty("pointCount").GetInt32());
+        Assert.InRange(track.GetProperty("distanceMeters").GetDouble(), 150, 180);
+        Assert.InRange((await GetAnalyticsAsync(
+            client, "overview", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false))
+            .GetProperty("distanceMeters").GetDouble(), 150, 180);
+        Assert.InRange((await GetAnalyticsAsync(
+            client, "movement-stats", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false))
+            .GetProperty("distanceMeters").GetDouble(), 150, 180);
+
+        // Add an older point after the populated response is cached. Readback must rebuild
+        // the affected path and metrics, with no dependence on upload order.
+        var lateUpload = await SubmitBatchAsync(client,
+            Point(deviceId, middleAt, 12, 31.231166, 121.473701, 2.78, walking, bearingDegrees: 0));
+        Assert.Equal(1, lateUpload.GetProperty("acceptedCount").GetInt32());
+
+        var refreshedTracks = await GetAnalyticsAsync(
+            client, "tracks", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false);
+        var refreshedTrack = Assert.Single(refreshedTracks.EnumerateArray());
+        var refreshedTimes = AllSegments(refreshedTracks)
+            .SelectMany(PathTimes)
+            .ToList();
+        Assert.Equal(new[] { firstAt, middleAt, lastAt }, refreshedTimes);
+        Assert.Equal(3, refreshedTrack.GetProperty("pointCount").GetInt32());
+        Assert.InRange(refreshedTrack.GetProperty("distanceMeters").GetDouble(), 150, 180);
+
+        var overview = await GetAnalyticsAsync(
+            client, "overview", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false);
+        Assert.InRange(overview.GetProperty("distanceMeters").GetDouble(), 150, 180);
+        var movement = await GetAnalyticsAsync(
+            client, "movement-stats", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false);
+        Assert.InRange(movement.GetProperty("distanceMeters").GetDouble(), 150, 180);
+        Assert.InRange(NullableDouble(movement.GetProperty("maxSpeedMetersPerSecond")) ?? 0, 2.5, 3.1);
+
+        var singlePointAt = firstAt.AddSeconds(15);
+        var singleResponse = await client.PostAsJsonAsync(
+            "/api/v1/mobile/location/points",
+            Point(deviceId, singlePointAt, 12, 31.230791, 121.473701, 2.78, walking, bearingDegrees: 0));
+        Assert.Equal(HttpStatusCode.OK, singleResponse.StatusCode);
+        await ReadDataAsync(singleResponse);
+
+        var finalTracks = await GetAnalyticsAsync(
+            client, "tracks", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false);
+        var finalTrack = Assert.Single(finalTracks.EnumerateArray());
+        var finalTimes = AllSegments(finalTracks)
+            .SelectMany(PathTimes)
+            .ToList();
+        Assert.Equal(new[] { firstAt, singlePointAt, middleAt, lastAt }, finalTimes);
+        Assert.Equal(4, finalTrack.GetProperty("pointCount").GetInt32());
+        Assert.InRange(finalTrack.GetProperty("distanceMeters").GetDouble(), 150, 180);
+        Assert.InRange((await GetAnalyticsAsync(
+            client, "overview", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false))
+            .GetProperty("distanceMeters").GetDouble(), 150, 180);
+        Assert.InRange((await GetAnalyticsAsync(
+            client, "movement-stats", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false))
+            .GetProperty("distanceMeters").GetDouble(), 150, 180);
+    }
+
+    [SkippableFact]
+    public async Task LateDriftPoint_ReclassifiesCachedPathAndRemainsAvailableForForensics()
+    {
+        var (db, factory) = await NewIsolatedHostAsync();
+        await using var _ = db;
+        using var factoryScope = factory;
+        var userId = await SeedUserAsync(factory);
+        var client = Authed(factory, userId);
+        const string deviceId = "p01-late-drift-device";
+        var firstAt = Base.AddMinutes(10);
+        var driftAt = firstAt.AddSeconds(10);
+        var lastAt = firstAt.AddSeconds(20);
+        var first = Point(deviceId, firstAt, 12, 31.230416, 121.473701, 7.3,
+            "{\"motionSignal\":\"InVehicle\",\"samplingProfile\":\"high-frequency\"}",
+            bearingDegrees: 45);
+        var last = Point(deviceId, lastAt, 12, 31.231416, 121.474701, 7.3,
+            "{\"motionSignal\":\"InVehicle\",\"samplingProfile\":\"high-frequency\"}",
+            bearingDegrees: 45);
+
+        await SubmitBatchAsync(client, first, last);
+        var cachedTracks = await GetAnalyticsAsync(
+            client, "tracks", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false);
+        var cachedTrack = Assert.Single(cachedTracks.EnumerateArray());
+        Assert.Equal(2, cachedTrack.GetProperty("pointCount").GetInt32());
+        Assert.Equal(new[] { firstAt, lastAt }, AllSegments(cachedTracks).SelectMany(PathTimes));
+        await GetAnalyticsAsync(
+            client, "overview", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false);
+        await GetAnalyticsAsync(
+            client, "movement-stats", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false);
+
+        var lateUpload = await SubmitBatchAsync(client,
+            Point(deviceId, driftAt, 12, 31.250416, 121.473701, 45,
+                "{\"motionSignal\":\"Moving\",\"p01\":\"late-drift\"}",
+                bearingDegrees: 0));
+        Assert.Equal(1, lateUpload.GetProperty("acceptedCount").GetInt32());
+
+        var tracks = await GetAnalyticsAsync(
+            client, "tracks", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false);
+        var track = Assert.Single(tracks.EnumerateArray());
+        var mainPathTimes = AllSegments(tracks).SelectMany(PathTimes).ToList();
+        Assert.Equal(new[] { firstAt, lastAt }, mainPathTimes);
+        Assert.Equal(2, track.GetProperty("pointCount").GetInt32());
+        Assert.InRange(track.GetProperty("distanceMeters").GetDouble(), 140, 180);
+
+        var overview = await GetAnalyticsAsync(
+            client, "overview", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false);
+        Assert.InRange(overview.GetProperty("distanceMeters").GetDouble(), 140, 180);
+        var movement = await GetAnalyticsAsync(
+            client, "movement-stats", deviceId, Base, Base.AddHours(1), includeRejected: false, force: false);
+        Assert.InRange(movement.GetProperty("distanceMeters").GetDouble(), 140, 180);
+        Assert.InRange(NullableDouble(movement.GetProperty("maxSpeedMetersPerSecond")) ?? 0, 7, 7.6);
+
+        var segment = RequireSegmentSpanning(tracks, driftAt);
+        var points = await GetSegmentPointsAsync(
+            client, segment.GetProperty("id").GetString()!, deviceId, Base, Base.AddHours(1), includeRejected: true);
+        var drift = RequireItemAt(points, driftAt);
+        Assert.Equal("suspected-drift", drift.GetProperty("quality").GetString());
+        Assert.Equal(45d, drift.GetProperty("speedMetersPerSecond").GetDouble());
+    }
+
+    [SkippableFact]
     public async Task IsolatedDrift_RemainsVisibleInForensics()
     {
         var (db, factory) = await NewIsolatedHostAsync();
@@ -877,10 +1032,11 @@ public sealed class P01LocationQualityApiTests
         string deviceId,
         DateTimeOffset start,
         DateTimeOffset end,
-        bool includeRejected)
+        bool includeRejected,
+        bool force = true)
     {
         var url = $"/api/v1/mobile/location/analytics/{route}?"
-            + AnalyticsQuery(deviceId, start, end, includeRejected);
+            + AnalyticsQuery(deviceId, start, end, includeRejected, force);
         var response = await client.GetAsync(url);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         return await ReadDataAsync(response);
@@ -917,13 +1073,13 @@ public sealed class P01LocationQualityApiTests
     }
 
     private static string AnalyticsQuery(
-        string deviceId, DateTimeOffset start, DateTimeOffset end, bool includeRejected)
+        string deviceId, DateTimeOffset start, DateTimeOffset end, bool includeRejected, bool force = true)
         => $"rangeStartUtc={Uri.EscapeDataString(start.ToString("O"))}"
             + $"&rangeEndUtc={Uri.EscapeDataString(end.ToString("O"))}"
             + $"&timezone={Uri.EscapeDataString("Asia/Shanghai")}"
             + $"&deviceId={Uri.EscapeDataString(deviceId)}"
             + $"&includeRejected={(includeRejected ? "true" : "false")}"
-            + "&force=true";
+            + (force ? "&force=true" : string.Empty);
 
     private static async Task<JsonElement> ReadDataAsync(HttpResponseMessage response)
     {

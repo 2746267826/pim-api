@@ -165,6 +165,7 @@ export interface LocationTrack {
     durationSeconds: number
     distanceMeters: number
     pointCount: number
+    qualityFlags: string[]
     path: { id: string; recordedAtUtc: string; latitude: number; longitude: number; horizontalAccuracyMeters: number }[]
   }[]
 }

@@ -70,6 +70,7 @@ const state = vi.hoisted(() => ({
             durationSeconds: 600,
             distanceMeters: 560,
             pointCount: 2,
+            qualityFlags: [] as string[],
             path: [
               {
                 id: '00000000-0000-0000-0000-000000000001',
@@ -203,7 +204,18 @@ afterEach(() => {
   client?.clear()
 })
 
-describe('历史位置手动纠正（真实页面，API 边界为隔离 fixture）', () => {
+describe('历史位置页面（真实页面，API 边界为隔离 fixture）', () => {
+  it('展示服务端回读的定位缺失时长', () => {
+    const segment = state.tracks.data[0]!.segments[0]!
+    segment.qualityFlags = ['large-gap', 'large-gap:2400']
+    try {
+      renderPage()
+      expect(screen.getByText('定位缺失 40 分钟')).toBeTruthy()
+    } finally {
+      segment.qualityFlags = []
+    }
+  })
+
   it('修改经纬度后按当前 revision 保存并重新查询', async () => {
     const user = userEvent.setup()
     renderPage()
