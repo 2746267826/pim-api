@@ -196,7 +196,7 @@
 | B15 | APPROVED-EXCEPTION | 交付包原决议不做 100 分钟长笔记性能验收，仅登记性能风险 | 不排期 |
 | B16 | FAIL | Android 分段 Tiptap/ProseMirror；Web/Windows 仍是普通文本框，未接成熟编辑器核心 | WO-B08-B09-B16-EDITOR |
 | C01 | NOT-VERIFIED | Android/Windows 手动开始/停止存在，Web 只查看；真实设备开始/结束未验 | WO-C-ACCEPT |
-| C02 | FAIL | Windows 录音服务只有 StartAsync/StopAsync，无暂停/继续；Android 有，交付包确认 Windows 必须补齐 | WO-C-WIN-REC |
+| C02 | NOT-VERIFIED | Windows 原生窗口和托盘已接入暂停/继续。Pause 停止采集并封口当前内部段、冻结按 PCM 样本计算的累计时长；TryContinue 按原 recordingId 续录。Windows #68 的 exact-head test-client-app 211 项通过，required CI Gate 通过；真实 Windows 界面、麦克风和完整恢复流程尚未实测 | WO-C-WIN-REC |
 | C03 | NOT-VERIFIED | Android 前台服务+唤醒锁；Windows 进程内单例/最小化继续；OPPO/ColorOS、划除任务、睡眠恢复未验 | WO-C-ACCEPT |
 | C04 | NOT-VERIFIED | Android #89 已合并，但 Android 16 QPR1+ 实况胶囊、锁屏隐私、拒绝权限未真机验 | WO-C-ACCEPT |
 | C05 | FAIL | Android 通知有暂停/继续/结束；Windows 托盘只有开始/停止，无暂停/继续/直接结束 | WO-C-WIN-REC |
@@ -430,8 +430,8 @@
 | 状态 | 数量 | 编号 |
 | --- | ---: | --- |
 | PASS | 0 | 无 |
-| FAIL | 101 | A01 A03 A04 A05 A06 A07 A08 A09 B05 B06 B07 B08 B09 B13 B16 C02 C05 C06 C07 C08 C09 C10 C11 C12 C13 C16 C17 C18 C19 C20 C22 D04 D05 E01 E02 F01 F02 F03 F04 F06 F07 F08 F09 G02 G04 G06 G07 G08 G09 G10 G12 G13 H02 H03 H04 H05 H07 H08 H09 H10 H11 I01 I03 I04 J01 J03 J04 J05 J06 J07 J08 J09 K02 K03 K04 L01 L07 L08 L10 L11 L13 M02 M03 M06 N01 N02 N03 O02 O03 O05 O06 P05 Q03 Q04 Q05 Q06 Q08 R02 R03 R05 Z01 |
-| NOT-VERIFIED | 51 | A02 A10 B01 B02 B03 B04 B10 B11 B12 B14 C01 C03 C04 C15 D01 D02 D03 D06 D07 D08 F05 F10 F11 G01 G03 G05 G11 H01 H06 I02 J02 K01 L02 L03 L04 L05 L06 L09 L12 L14 M01 M04 M05 O01 P01 P02 P03 P04 R01 R04 Z02 |
+| FAIL | 100 | A01 A03 A04 A05 A06 A07 A08 A09 B05 B06 B07 B08 B09 B13 B16 C05 C06 C07 C08 C09 C10 C11 C12 C13 C16 C17 C18 C19 C20 C22 D04 D05 E01 E02 F01 F02 F03 F04 F06 F07 F08 F09 G02 G04 G06 G07 G08 G09 G10 G12 G13 H02 H03 H04 H05 H07 H08 H09 H10 H11 I01 I03 I04 J01 J03 J04 J05 J06 J07 J08 J09 K02 K03 K04 L01 L07 L08 L10 L11 L13 M02 M03 M06 N01 N02 N03 O02 O03 O05 O06 P05 Q03 Q04 Q05 Q06 Q08 R02 R03 R05 Z01 |
+| NOT-VERIFIED | 52 | A02 A10 B01 B02 B03 B04 B10 B11 B12 B14 C01 C02 C03 C04 C15 D01 D02 D03 D06 D07 D08 F05 F10 F11 G01 G03 G05 G11 H01 H06 I02 J02 K01 L02 L03 L04 L05 L06 L09 L12 L14 M01 M04 M05 O01 P01 P02 P03 P04 R01 R04 Z02 |
 | BLOCKED | 2 | Q01 Q07 |
 | APPROVED-EXCEPTION | 6 | B15 C14 C21 E03 O04 Q02 |
 | **合计** | **160** | A–R、Z（不含 S01） |
@@ -440,7 +440,7 @@
 | --- | ---: | ---: | ---: | ---: | ---: |
 | A 笔记列表与组织 | 0 | 8 | 2 | 0 | 0 |
 | B 编辑器 | 0 | 7 | 8 | 0 | 1 |
-| C 录音 | 0 | 16 | 4 | 0 | 2 |
+| C 录音 | 0 | 15 | 5 | 0 | 2 |
 | D 手写 | 0 | 2 | 6 | 0 | 0 |
 | E 材料与文件输入 | 0 | 2 | 0 | 0 | 1 |
 | F 上传与同步 | 0 | 8 | 3 | 0 | 0 |
@@ -457,7 +457,7 @@
 | Q 基础服务 | 0 | 5 | 0 | 2 | 1 |
 | R MCP / API | 0 | 3 | 2 | 0 | 0 |
 | Z 反向要求 | 0 | 1 | 1 | 0 | 0 |
-| **合计** | **0** | **101** | **51** | **2** | **6** |
+| **合计** | **0** | **100** | **52** | **2** | **6** |
 
 ### S01 补充项（Release / 版本与发布安全，不计入 A–R、Z 160 项）
 
@@ -550,7 +550,7 @@
 | 编号 | 平台 | 验收条件（摘要） | 历史/既有验收文本（基线 2026-11-25，含后续回填） | 依赖 | 负责 Agent | PR/HEAD | 证据 | 状态 | 下一批/阻塞 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | C01 | Android；Windows（Web 仅查看/回放） | 按交付包 C01 的最终确认完成「手动开始、结束录音」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓编辑页左下角「开始录音」开始；「本篇录音」面板「停止这次录音」、通知「结束录音」、右上角「结束」都能停。Windows 笔记窗口有开始/停止按钮；Web 不能录音。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C01 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
-| C02 | Android；Windows（Web 仅查看/回放） | 按交付包 C02 的最终确认完成「暂停/继续」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓悬浮条、通知、录音面板都能暂停/继续，暂停时真的停麦并释放唤醒锁。Windows 录音服务只有开始/停止，没有暂停；Web 无录音。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C02 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | WO-C-WIN-REC：Windows 补暂停/继续与计时冻结。 |
+| C02 | Android；Windows（Web 仅查看/回放） | 按交付包 C02 的最终确认完成「暂停/继续」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | Windows WindowsRecordingService.Pause 停止采集并封口当前内部段，暂停期间按 PCM 样本累计的时长冻结；TryContinue 在原 recordingId 下追加续录。原生笔记窗口和托盘均提供暂停/继续控件。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | pim-windows #68（merged，head f0d101d7659eb926fc8ddc6e877b1498256d46b7） | [#68 exact-head CI run](https://github.com/2746267826/pim-windows/actions/runs/46226928140) 的 test-client-app 211 项通过，required CI Gate 和其余报告检查通过；自动化覆盖窗口累计时长冻结、同一录音身份续接与暂停/恢复状态。未执行真实 Windows GUI、麦克风权限/设备异常或完整用户恢复流程。 | NOT-VERIFIED | 在真实 Windows 桌面验收窗口与托盘暂停/继续、暂停不采集且计时冻结、同一录音续接，以及封口失败和权限/设备恢复路径。 |
 | C03 | Android；Windows（Web 仅查看/回放） | 按交付包 C03 的最终确认完成「锁屏、切换应用后继续录音（前台服务）」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：录音是 microphone 类型前台服务，从最近任务划掉也不停（stopWithTask=false），录音时持有 CPU 唤醒锁，离开编辑页不停。OPPO/ColorOS 后台会不会杀，需实测。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C03 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
 | C04 | Android；Windows（Web 仅查看/回放） | Android 后台录音持续显示状态；Android 16 支持时显示实况胶囊；锁屏不泄露笔记标题/ID；停止/暂停仍绑定原录音会话。 | Android 8–15 保持低优先级静默常驻通知；PR #89 已合并，Android 16 QPR1+ 且系统允许时增加 promoted ongoing 实况胶囊，锁屏公开版本只显示通用状态、时长和段号，不暴露笔记标题/ID、session ID、token 或 GraphEventId；停止/暂停/结束仍绑定原录音会话。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | pim-android #89（merged，head `a0a980c0`，merge `629e4c5`） | PR #89 最终 head required CI `45500141959` 全绿；合并后 master CI `45502883654` 全绿；JVM/emulator 自动化不证明 Android 16 QPR1+ 实机策略、胶囊视觉、锁屏渲染与通知拒绝权限。 | NOT-VERIFIED | 在 Android 16 QPR1+ 真机验证实况胶囊、锁屏隐私与拒绝权限；自动化 CI 不得写成真机 PASS。 |
 | C05 | Android；Windows（Web 仅查看/回放） | 按交付包 C05 的最终确认完成「通知里可暂停/停止」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：通知里有「暂停/继续」和「结束录音」两个按钮，按录音 ID 绑定，旧通知的按钮控制不了后来的录音。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C05 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | WO-C-WIN-REC：Windows 托盘/通知补暂停、继续与结束。 |
