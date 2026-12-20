@@ -584,6 +584,15 @@ export function LocationHistoryPage() {
                 <span className="truncate font-medium text-text-1">
                   {s.kind === 'stay' ? '停留' : s.kind === 'move' ? '移动' : s.kind}
                 </span>
+                {s.qualityFlags
+                  .filter((flag) => flag.startsWith('large-gap:'))
+                  .map((flag) => Number(flag.slice('large-gap:'.length)))
+                  .filter(Number.isFinite)
+                  .map((seconds) => (
+                    <span key={seconds} className="shrink-0 text-[11px] text-warn">
+                      定位缺失 {formatDuration(seconds)}
+                    </span>
+                  ))}
                 <span className="tnum ml-auto shrink-0 text-xs text-text-3">{formatDuration(s.durationSeconds)}</span>
                 <span className="tnum shrink-0 text-[11px] text-text-4">{s.distanceMeters > 0 ? `${(s.distanceMeters / 1000).toFixed(1)}km` : ''}</span>
               </button>

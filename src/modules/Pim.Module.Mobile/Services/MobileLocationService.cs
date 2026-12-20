@@ -2,6 +2,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
+using Pim.Core.Caching;
 using Pim.Core.Exceptions;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
@@ -34,12 +35,18 @@ public sealed class MobileLocationService
     private readonly PimDbContext _db;
     private readonly ICurrentUserService _currentUser;
     private readonly TimeProvider _timeProvider;
+    private readonly IAggregateResultCache? _aggregateCache;
 
-    public MobileLocationService(PimDbContext db, ICurrentUserService currentUser, TimeProvider timeProvider)
+    public MobileLocationService(
+        PimDbContext db,
+        ICurrentUserService currentUser,
+        TimeProvider timeProvider,
+        IAggregateResultCache? aggregateCache = null)
     {
         _db = db;
         _currentUser = currentUser;
         _timeProvider = timeProvider;
+        _aggregateCache = aggregateCache;
     }
 
     public async Task<MobileLocationPointDto> SubmitAsync(MobileLocationPointRequest request, CancellationToken ct = default)
@@ -55,6 +62,8 @@ public sealed class MobileLocationService
             request,
             usable ? UsableQuality : RejectedQuality,
             ct);
+        if (upsert.Changed)
+            _aggregateCache?.EvictByPrefix("/api/v1/mobile/location/analytics/");
 
         if (!usable)
             throw new DomainException(6202, "Mobile location accuracy is not usable.");
@@ -162,7 +171,9 @@ public sealed class MobileLocationService
                 : Item(clientItemKey, "rejected", "unusable-accuracy", "Mobile location accuracy is not usable."));
         }
 
-        await _db.SaveChangesAsync(ct);
+        var savedRows = await _db.SaveChangesAsync(ct);
+        if (savedRows > 0)
+            _aggregateCache?.EvictByPrefix("/api/v1/mobile/location/analytics/");
 
         return new MobileLocationPointsUploadResult(
             itemResults.Count(item => item.Outcome == "accepted"),
@@ -242,15 +253,15 @@ public sealed class MobileLocationService
         {
             // 永久删除是用户可见终态：旧队列迟到重传只返回 duplicate，不恢复、不升级。
             if (existing.DeletedAtUtc is not null)
-                return new LocationUpsert(existing, "duplicate");
+                return new LocationUpsert(existing, "duplicate", false);
 
             if (UpsertRejectedToUsable(existing, request, string.Equals(quality, UsableQuality, StringComparison.Ordinal)))
             {
                 await _db.SaveChangesAsync(ct);
-                return new LocationUpsert(existing, "accepted");
+                return new LocationUpsert(existing, "accepted", true);
             }
 
-            return new LocationUpsert(existing, "duplicate");
+            return new LocationUpsert(existing, "duplicate", false);
         }
 
         var entity = BuildEntity(userId, request, quality, _timeProvider.GetUtcNow());
@@ -270,12 +281,15 @@ public sealed class MobileLocationService
             // 并发"胜者"也可能是坏精度点：本次既然是好精度样本，仍要把它升级，
             // 否则同一点永远停在 rejected（与串行路径的语义不一致，评审 #3）。
             if (UpsertRejectedToUsable(existing: winner, request, usable: string.Equals(quality, UsableQuality, StringComparison.Ordinal)))
+            {
                 await _db.SaveChangesAsync(ct);
+                return new LocationUpsert(winner, "duplicate", true);
+            }
 
-            return new LocationUpsert(winner, "duplicate");
+            return new LocationUpsert(winner, "duplicate", false);
         }
 
-        return new LocationUpsert(entity, "accepted");
+        return new LocationUpsert(entity, "accepted", true);
     }
 
     private async Task<MobileLocationPointEntity?> FindExistingAsync(LocationKey key, CancellationToken ct)
@@ -448,7 +462,7 @@ public sealed class MobileLocationService
             .ToLowerInvariant();
     }
 
-    private sealed record LocationUpsert(MobileLocationPointEntity Entity, string Outcome);
+    private sealed record LocationUpsert(MobileLocationPointEntity Entity, string Outcome, bool Changed);
 
     /// <summary>定位点的天然键：(用户, 设备, 记录时刻, 经纬度)。与唯一索引保持一致。</summary>
     private sealed record LocationKey(
