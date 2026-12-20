@@ -170,7 +170,7 @@
 | 编号 | 状态 | 当前证据 | 下一工单 / 边界 |
 | --- | --- | --- | --- |
 | A01 | FAIL | Android #96 已合并，但只覆盖权限门禁、新建进编辑页、录音归属选择；完整离线新篇、重接连同身份发布、双端冲突、进程死亡和 OPPO 真机未交付；A01 文案与“新建后手动开录”不一致 | WO-A01-FULL |
-| A02 | FAIL | 三端列表仍缺累计录音时长与逐篇上传/转写/整理统一状态；Android #102 仅部分改善且仍 OPEN | WO-A02-LIBRARY |
+| A02 | NOT-VERIFIED | 旧基线描述已过时：Android、Windows、Web 主干均有逐篇录音摘要和上传/转写/整理状态实现，Web/API 列表契约也提供创建/最后编辑时间与逐篇处理摘要；Android #118、Windows #70、API/Web #625 的 A02 CI 证据通过，当前 API/Web #729 CI 也通过。三端完整错误、重试、权限/冲突与恢复用户流程尚未作为同一真实用户流程闭环验收 | WO-A02-LIBRARY |
 | A03 | FAIL | Android #102 OPEN；A03-07 正文同步写入受当前契约阻塞，OPPO/平板/断网/多窗口未验 | WO-A03-BODY-SYNC |
 | A04 | FAIL | API #600 已合并 API/Web 全文搜索；Android/Windows 未消费，字段级定位和真实浏览器双账号未验 | WO-A04-CLIENTS |
 | A05 | FAIL | 契约无笔记 folder/tag/folderId，三端无文件夹/分类/标签模型与入口；Windows 应用知识与分类不能替代 | WO-A05-A06-ORG |
@@ -430,15 +430,15 @@
 | 状态 | 数量 | 编号 |
 | --- | ---: | --- |
 | PASS | 0 | 无 |
-| FAIL | 102 | A01 A02 A03 A04 A05 A06 A07 A08 A09 B05 B06 B07 B08 B09 B13 B16 C02 C05 C06 C07 C08 C09 C10 C11 C12 C13 C16 C17 C18 C19 C20 C22 D04 D05 E01 E02 F01 F02 F03 F04 F06 F07 F08 F09 G02 G04 G06 G07 G08 G09 G10 G12 G13 H02 H03 H04 H05 H07 H08 H09 H10 H11 I01 I03 I04 J01 J03 J04 J05 J06 J07 J08 J09 K02 K03 K04 L01 L07 L08 L10 L11 L13 M02 M03 M06 N01 N02 N03 O02 O03 O05 O06 P05 Q03 Q04 Q05 Q06 Q08 R02 R03 R05 Z01 |
-| NOT-VERIFIED | 50 | A10 B01 B02 B03 B04 B10 B11 B12 B14 C01 C03 C04 C15 D01 D02 D03 D06 D07 D08 F05 F10 F11 G01 G03 G05 G11 H01 H06 I02 J02 K01 L02 L03 L04 L05 L06 L09 L12 L14 M01 M04 M05 O01 P01 P02 P03 P04 R01 R04 Z02 |
+| FAIL | 101 | A01 A03 A04 A05 A06 A07 A08 A09 B05 B06 B07 B08 B09 B13 B16 C02 C05 C06 C07 C08 C09 C10 C11 C12 C13 C16 C17 C18 C19 C20 C22 D04 D05 E01 E02 F01 F02 F03 F04 F06 F07 F08 F09 G02 G04 G06 G07 G08 G09 G10 G12 G13 H02 H03 H04 H05 H07 H08 H09 H10 H11 I01 I03 I04 J01 J03 J04 J05 J06 J07 J08 J09 K02 K03 K04 L01 L07 L08 L10 L11 L13 M02 M03 M06 N01 N02 N03 O02 O03 O05 O06 P05 Q03 Q04 Q05 Q06 Q08 R02 R03 R05 Z01 |
+| NOT-VERIFIED | 51 | A02 A10 B01 B02 B03 B04 B10 B11 B12 B14 C01 C03 C04 C15 D01 D02 D03 D06 D07 D08 F05 F10 F11 G01 G03 G05 G11 H01 H06 I02 J02 K01 L02 L03 L04 L05 L06 L09 L12 L14 M01 M04 M05 O01 P01 P02 P03 P04 R01 R04 Z02 |
 | BLOCKED | 2 | Q01 Q07 |
 | APPROVED-EXCEPTION | 6 | B15 C14 C21 E03 O04 Q02 |
 | **合计** | **160** | A–R、Z（不含 S01） |
 
 | 分组 | PASS | FAIL | NOT-VERIFIED | BLOCKED | APPROVED-EXCEPTION |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| A 笔记列表与组织 | 0 | 9 | 1 | 0 | 0 |
+| A 笔记列表与组织 | 0 | 8 | 2 | 0 | 0 |
 | B 编辑器 | 0 | 7 | 8 | 0 | 1 |
 | C 录音 | 0 | 16 | 4 | 0 | 2 |
 | D 手写 | 0 | 2 | 6 | 0 | 0 |
@@ -453,11 +453,11 @@
 | M Windows 原生客户端 | 0 | 3 | 3 | 0 | 0 |
 | N Web 客户端 | 0 | 3 | 0 | 0 | 0 |
 | O 视觉与体验 | 0 | 4 | 1 | 0 | 1 |
-| P 采集与定位 | 0 | 2 | 3 | 0 | 0 |
+| P 采集与定位 | 0 | 1 | 4 | 0 | 0 |
 | Q 基础服务 | 0 | 5 | 0 | 2 | 1 |
 | R MCP / API | 0 | 3 | 2 | 0 | 0 |
 | Z 反向要求 | 0 | 1 | 1 | 0 | 0 |
-| **合计** | **0** | **103** | **49** | **2** | **6** |
+| **合计** | **0** | **101** | **51** | **2** | **6** |
 
 ### S01 补充项（Release / 版本与发布安全，不计入 A–R、Z 160 项）
 
@@ -514,7 +514,7 @@
 | 编号 | 平台 | 验收条件（摘要） | 历史/既有验收文本（基线 2026-11-25，含后续回填） | 依赖 | 负责 Agent | PR/HEAD | 证据 | 状态 | 下一批/阻塞 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | A01 | Android；Windows；Web | 按交付包 A01 的最终确认完成「上课/开会开始时一键新建笔记并开始录音」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓没有一键：先点「新建记录」进编辑页，等本机保存完成后「开始录音」才可点，再点一次并授权麦克风/通知才开录，至少两步；Windows 托盘「开始笔记录音」一下就建笔记并开录；Web 不能录音；当前 head 未发现该编号的完成变更。 | native-note 数据模型、服务器同步、三端列表/编辑 UI | Android/Windows/Web Agent；API/Web 协调 | 待创建 | 交付包 A01 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
-| A02 | Android；Windows；Web | 按交付包 A02 的最终确认完成「笔记列表按时间排列，显示标题、时间、录音时长、处理状态」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓列表按最后修改排序，卡片只有标题、摘要、创建时间、照片/手写张数，没有录音时长，也没有上传/转写/整理状态（上传进度单独列在顶部，只写「r版本号 · 状态」，看不出是哪篇）；Web 列表只有标题和「当前版/冲突候选」，没有时间；Windows 列表只显示标题；当前 head 未发现该编号的完成变更。 | native-note 数据模型、服务器同步、三端列表/编辑 UI | Android/Windows/Web Agent；API/Web 协调 | 待创建 | 交付包 A02 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
+| A02 | Android；Windows；Web | 按交付包 A02 的最终确认完成「笔记列表按时间排列，显示标题、时间、录音时长、处理状态」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 旧源码核对描述仅保留为历史事实。Android `NoteRecordingSummary` 按稳定录音会话身份逐篇累计，去重实时会话与归档，并区分无录音、读取中、读取失败、暂停和录制中；`NoteLibraryScreen` 已接入。Web/API `NativeNoteSummaryDto` 返回创建时间、可空最后编辑时间、逐篇录音摘要及处理摘要；Web `NoteLibraryCard` 展示双时间、录音时长、同步及处理状态，并可展开任务各自时间。Windows `LocalNoteSummary` 保留可空累计录音时长，主列表展示时间、录音与逐篇处理状态。 | native-note summary DTO、Android NoteLibraryScreen、Web NoteLibraryCard、Windows NativeNotesWindow list template | Android/Windows/Web Agent；API/Web 协调 | Android #118、Windows #70、API/Web #625 | A02 确认记录；Android #118 合并 head 的 [run 46939203055](https://github.com/2746267826/pim-android/actions/runs/46939203055) 中 Android build、stable API 34 connected tests 和 CI Gate 通过，PR 映射列出 A02 双时间/排序、累计录音、无录音与读取失败区分、行内状态和读取重试回归。Windows #70 的 [run 46928034688](https://github.com/2746267826/pim-windows/actions/runs/46928034688) 中 app/core tests、Windows build 和 CI Gate 通过，覆盖 A02 双时间、录音时长和逐篇状态。API/Web #625 的 A02 验收映射及 [run 46212733366](https://github.com/2746267826/pim-api/actions/runs/46212733366) 记录 API、Web、Docker 与 CI Gate 通过；当前 API/Web 主干在 [run 50649811603](https://github.com/2746267826/pim-api/actions/runs/50649811603) 的 web-build、Docker build 与 CI Gate 通过。上述 CI 证明相关实现进入可构建与自动化测试路径，不证明三端错误、重试、权限/冲突和恢复流程已作为真实跨端用户流程闭环。 | NOT-VERIFIED | 复核跨端逐篇状态优先级、未知编辑时间与分页一致性；以隔离 API fixture 覆盖错误/重试、权限/冲突及恢复的端到端读回。 |
 | A03 | Android | 按交付包 A03 的最终确认完成「安卓笔记页去掉「笔记」「本机·离线记录」等多余文字和提示」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓笔记页右上仍有「本机 · 离线记录」，还有大标题「笔记」和「N 篇记录，保存在这台设备」，下面一条长提示「笔记和原始材料保存在本机……需单独核对 ASR 目标并明确同意」；编辑页还有「· 本机原稿」「正文支持 Markdown · 右下角插入照片与手写」，宽屏侧栏写着已过时的「云端处理尚未接入」；当前 head 未发现该编号的完成变更。 | native-note 数据模型、服务器同步、三端列表/编辑 UI | Android/Windows/Web Agent；API/Web 协调 | 待创建 | 交付包 01-讨论记录/A03-E02-页面清理与上传入口.md；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | A04 | Android；Windows；Web | 按交付包 A04 的最终确认完成「笔记全文搜索（标题、正文、转写、整理结果）」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓只搜本机笔记的标题和正文文字，搜不到转写和整理结果，也不搜云端笔记；Web 只搜标题（输入框就写「搜索标题…」）；Windows 搜标题和正文；服务器笔记列表接口没有搜索参数；当前 head 未发现该编号的完成变更。 | native-note 数据模型、服务器同步、三端列表/编辑 UI | Android/Windows/Web Agent；API/Web 协调 | 待创建 | 交付包 A04 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | A05 | Android；Windows；Web | 按交付包 A05 的最终确认完成「文件夹/分类/标签整理笔记」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：三端都没有文件夹、分类或标签；笔记数据只有 id、标题、版本号、创建时间和正文块，服务器列表只返回 id、标题、当前版本、是否冲突；当前 head 未发现该编号的完成变更。 | native-note 数据模型、服务器同步、三端列表/编辑 UI | Android/Windows/Web Agent；API/Web 协调 | 待创建 | 交付包 A05 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
