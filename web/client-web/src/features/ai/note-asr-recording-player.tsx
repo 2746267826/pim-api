@@ -228,6 +228,10 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : '请求失败，请刷新核对'
 }
 
+function isNotAllowedError(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && 'name' in error && error.name === 'NotAllowedError'
+}
+
 type AudioSlot = 0 | 1
 
 interface AudioPrefetch {
@@ -508,7 +512,7 @@ export function NoteAsrRecordingPlayer({ task, segment, recordingNumber, serverB
           setNeedsPlayGesture(false)
         } catch (failure) {
           if (!isCurrent()) return
-          if (failure instanceof Error && failure.name === 'NotAllowedError') {
+          if (isNotAllowedError(failure)) {
             isPlayingRef.current = false
             setIsPlaying(false)
             setNeedsPlayGesture(true)
@@ -600,7 +604,7 @@ export function NoteAsrRecordingPlayer({ task, segment, recordingNumber, serverB
       setNeedsPlayGesture(false)
       setError('')
     } catch (failure) {
-      if (failure instanceof Error && failure.name === 'NotAllowedError') {
+      if (isNotAllowedError(failure)) {
         setNeedsPlayGesture(true)
         return
       }

@@ -126,7 +126,7 @@ it('opens the fixed-version player at a clicked transcript segment and can reque
     <TaskDetail id={task.taskId} userId={owner} serverBinding="https://synthetic.invalid" prefix={['ai', owner, 'note-asr-owner']} />
   </QueryClientProvider>)
 
-  const transcript = await screen.findByRole('button', { name: /从录音1内 0:00\.02006 开始播放/ })
+  const transcript = await screen.findByRole('button', { name: /播放转写片段：可以直接播放的正文/ })
   await userEvent.click(transcript)
   await waitFor(() => expect(recordingPlayer.render.mock.calls.at(-1)?.[0]).toMatchObject({
     task,
@@ -345,5 +345,5 @@ it('keeps raw execution states and attempt errors for admins', async () => {
   expect(await screen.findByText('VendorTaskState')).toBeTruthy()
   expect(await screen.findAllByText('VendorSegmentState')).toHaveLength(2)
   expect(await screen.findByText(/VendorAttemptState/)).toBeTruthy()
-  expect(await screen.findByText(/provider attempt diagnostic/)).toBeTruthy()
+  expect(await screen.findAllByText(/provider attempt diagnostic/)).toHaveLength(2)
 })
