@@ -6,6 +6,7 @@ import { aiApi, type Model, type ModelSettings, type NoteAsrSegments, type NoteA
 import { createAiRequestId } from './request-id'
 import { NoteAsrReprocessPanel } from './note-asr-reprocess-panel'
 import { canonicalServerBinding } from './note-derived/draft-storage'
+import { NoteAsrRecordingPlayer } from './note-asr-recording-player'
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : '请求失败，请刷新核对'
 type NoteAsrSegment = NoteAsrSegments['items'][number]
@@ -31,7 +32,26 @@ function groupSegmentsByRecording(segments: NoteAsrSegment[]) {
 
 const names: Record<string, string> = { Queued: '等待处理', Running: '转写中', Succeeded: '转写完成', NeedsAttention: '有分片需处理', Stopped: '已停止',
   Failed: '失败', Blocked: '未发送', Cancelled: '已取消', Incomplete: '结果未完整确认', TimedOut: '超时', Unknown: '结果待核对' }
+const recoveryReasons: Record<string, string> = { Queued: '本段仍在队列中，尚未开始。',
+  Running: '本段仍在处理中。',
+  Failed: '本段处理失败，可单独重试。',
+  NeedsAttention: '结果仍需核对，确认后可恢复。',
+  Blocked: '本段尚未发送，请核对处理设置。',
+  Cancelled: '本段已取消，可重新提交此片。',
+  FailedValidation: '本段结果校验未通过，可重新提交此片。',
+  Stopped: '任务停止时本段未完成，可单片恢复。',
+  Incomplete: '服务商未返回完整转写，可按原录音片恢复。',
+  TimedOut: '等待结果超时，状态仍需核对。',
+  Unknown: '无法确认服务商是否处理，重试可能重复计费。' }
+const retryableSegmentStatuses = new Set(['Failed', 'Blocked', 'TimedOut', 'FailedValidation', 'Cancelled', 'Incomplete', 'Unknown'])
 const time = (samples: number, rate = 16000) => `${Math.floor(samples / rate / 60)}:${String(Math.floor(samples / rate) % 60).padStart(2, '0')}`
+function canRetrySegment(segment: NoteAsrSegment) {
+  return retryableSegmentStatuses.has(segment.status)
+}
+const preciseTime = (samples: number, rate: number) => {
+  const seconds = samples / rate
+  return `${Math.floor(seconds / 60)}:${(seconds % 60).toFixed(5).padStart(8, '0')}`
+}
 function stateLabel(value: string, showVersionDetails: boolean) {
   return names[value] ?? (showVersionDetails ? value : '处理状态待核对')
 }
@@ -126,6 +146,7 @@ export function TaskDetail({ id, userId, serverBinding, prefix, showDetail, show
   showVersionDetails?: boolean
 }) {
   const qc = useQueryClient(), [selected, setSelected] = useState<number[]>([]), [approved, setApproved] = useState(''), [busy, setBusy] = useState(false), [message, setMessage] = useState('')
+  const [playback, setPlayback] = useState<{ segment: NoteAsrSegment; recordingNumber: number; requestKey: number } | null>(null)
   const task = useQuery({ queryKey: [...prefix, id], queryFn: ({ signal }) => aiApi.noteAsrTask(id, signal), refetchInterval: 5000 })
   const segmentQueryKey = [...prefix, id, 'segments']
   const segments = useInfiniteQuery({
@@ -140,12 +161,18 @@ export function TaskDetail({ id, userId, serverBinding, prefix, showDetail, show
   })
   const displayedSegments = mergeSegments(...(segments.data?.pages.map((page) => page.items) ?? []))
   const recordings = groupSegmentsByRecording(displayedSegments)
-  const approvalKey = `${task.data?.revision}/${selected.join(',')}`
+  const selectedSegments = displayedSegments.filter((segment) => selected.includes(segment.index))
+  const selectedSegmentsAreRetryable = selectedSegments.length === selected.length
+    && selectedSegments.every(canRetrySegment)
+  const selectedState = selectedSegments
+    .map((segment) => `${segment.index}:${segment.status}:${segment.attempts.length}`)
+    .join(',')
+  const approvalKey = `${task.data?.revision}/${selected.join(',')}/${selectedState}`
   async function change(action: (task: NoteAsrTask) => Promise<NoteAsrTask>) {
     if (!task.data || busy) return
     setBusy(true); setMessage('')
     try { await action(task.data); setSelected([]); setApproved(''); await qc.invalidateQueries({ queryKey: prefix }) }
-    catch (error) { setMessage((showVersionDetails ? errorText(error) : '操作状态未确认，请刷新核对') + '。请先刷新核对，恢复操作不会自动重发。') }
+    catch (error) { setApproved(''); setMessage((showVersionDetails ? errorText(error) : '操作状态未确认，请刷新核对') + '。请先刷新核对，恢复操作不会自动重发。') }
     finally { setBusy(false) }
   }
   async function loadMoreSegments() {
@@ -179,29 +206,70 @@ export function TaskDetail({ id, userId, serverBinding, prefix, showDetail, show
       {!task.data.stopRequested && task.data.phase !== 'Succeeded' && <Button size="sm" variant="secondary" disabled={busy} onClick={() => void change(() => aiApi.noteAsrStop(id))}>停止后续转写</Button>}
       {segments.isError && <div className="flex flex-wrap items-center gap-2"><p role="alert">转写结果加载失败，请刷新核对。</p><Button size="sm" variant="secondary" onClick={() => void segments.refetch()}>重试加载转写</Button></div>}
       <div className="space-y-4">{recordings.map((recording, recordingIndex) => {
-        const transcript = recording.segments.map((part) => part.transcript?.trim() ?? '').filter(Boolean).join('\n\n')
-        const hasMissingTranscript = recording.segments.some((part) => !part.transcript?.trim())
         return <section key={recording.key} aria-label={'录音' + (recordingIndex + 1)} className="space-y-3 rounded-ctl border border-border p-4">
           <h3 className="text-sm font-semibold text-text-1">录音 {recordingIndex + 1}</h3>
-          {transcript
-            ? <pre aria-label={'录音' + (recordingIndex + 1) + '转写'} className="max-h-96 overflow-auto whitespace-pre-wrap break-words text-sm text-text-1">{transcript}</pre>
-            : <p className="text-sm text-text-3">暂无可读转写，请展开状态核对。</p>}
-          {hasMissingTranscript && transcript && <p className="text-xs text-text-3">部分转写尚未返回，展开状态核对后可按需恢复。</p>}
-          <details className="text-xs text-text-3"><summary className="cursor-pointer">分片核对与恢复</summary><div className="mt-2 space-y-3">
+          <div aria-label={'录音' + (recordingIndex + 1) + '转写'} className="space-y-3 whitespace-pre-wrap break-words text-sm text-text-1">
             {recording.segments.map((part) => {
-              const retryable = !['Succeeded', 'Running'].includes(part.status)
+              const transcript = part.transcript?.trim() ?? ''
+              const retryable = canRetrySegment(part)
+              const selectedForRetry = selected.includes(part.index)
+              const latestAttemptError = part.attempts.at(-1)?.errorMessage?.trim()
+              const recoveryReason = showVersionDetails && latestAttemptError
+                ? latestAttemptError
+                : recoveryReasons[part.status] ?? '本段尚未完成，结果需要核对。'
+              const toggleRetrySelection = () => {
+                setSelected((current) => current.includes(part.index)
+                  ? current.filter((index) => index !== part.index)
+                  : [...current, part.index])
+                setApproved('')
+              }
+              const recordingEnd = part.recordingOffsetSamples + part.samples
+              const timelineEnd = part.timelineOffsetSamples + part.samples
+              const from = preciseTime(part.recordingOffsetSamples, task.data!.sampleRate)
+              const recordingRange = '录音内 ' + time(part.recordingOffsetSamples, task.data!.sampleRate) + '–' + time(recordingEnd, task.data!.sampleRate)
+              const timelineRange = '全篇 ' + time(part.timelineOffsetSamples, task.data!.sampleRate) + '–' + time(timelineEnd, task.data!.sampleRate)
+              return <div key={part.index} className="space-y-1">
+                <p className="text-xs text-text-3">{recordingRange} · {timelineRange}</p>
+                {transcript
+                  ? <><button type="button" className="block w-full rounded-ctl px-2 py-1 text-left hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary" aria-label={'播放转写片段：' + transcript + '，录音' + (recordingIndex + 1) + '内 ' + from} onClick={() => setPlayback((current) => ({ segment: part, recordingNumber: recordingIndex + 1, requestKey: (current?.requestKey ?? 0) + 1 }))}>{transcript}</button>
+                    {part.status !== 'Succeeded' && <div className="flex flex-wrap items-center gap-2 px-2 text-xs text-text-2">
+                      <State value={part.status} showVersionDetails={showVersionDetails} />
+                      <span>{recoveryReason}</span>
+                      {(retryable || selectedForRetry) && <Button size="sm" variant="secondary" disabled={busy} onClick={toggleRetrySelection}>
+                        {selectedForRetry ? '取消重试此段' : '重试此段'}
+                      </Button>}
+                    </div>}
+                    {part.status === 'Succeeded' && selectedForRetry && <div className="px-2">
+                      <Button size="sm" variant="secondary" disabled={busy} onClick={toggleRetrySelection}>取消重试此段</Button>
+                    </div>}</>
+                  : <div className="flex flex-wrap items-center gap-2 rounded-ctl bg-surface px-2 py-2">
+                    <State value={part.status} showVersionDetails={showVersionDetails} />
+                    <span>{part.status === 'Succeeded' ? '空转写' : '此处转写尚未返回'}</span>
+                    {part.status !== 'Succeeded' && <span className="text-xs text-text-2">{recoveryReason}</span>}
+                    <Button size="sm" variant="secondary" onClick={() => setPlayback((current) => ({ segment: part, recordingNumber: recordingIndex + 1, requestKey: (current?.requestKey ?? 0) + 1 }))}>试听原音频 · {time(part.recordingOffsetSamples, task.data!.sampleRate)}</Button>
+                    {(retryable || selectedForRetry) && <Button size="sm" variant="secondary" disabled={busy} onClick={toggleRetrySelection}>
+                      {selectedForRetry ? '取消重试此段' : '重试此段'}
+                    </Button>}
+                  </div>}
+              </div>
+            })}
+            {!recording.segments.length && <p className="text-sm text-text-3">暂无转写结果。</p>}
+          </div>
+          <details className="text-xs text-text-3"><summary className="cursor-pointer">分片处理详情</summary><div className="mt-2 space-y-3">
+            {recording.segments.map((part) => {
               return <div key={part.index} className="space-y-2 rounded-ctl bg-surface p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2"><span className="text-sm">第 {part.index + 1} 片 · {time(part.timelineOffsetSamples)}–{time(part.timelineOffsetSamples + part.samples)}</span><State value={part.status} showVersionDetails={showVersionDetails} /></div>
                 <p>{showVersionDetails ? '第 ' + part.recordingSegment + ' 段 · 原始分块 ' + part.chunkIndex : '本段录音'} · {part.attempts.length} 次记录</p>
                 {part.attempts.map((attempt, index) => <div key={attempt.requestId} className="flex flex-wrap items-center gap-2 text-xs text-text-3"><span>第 {index + 1} 次 · {stateLabel(attempt.status, showVersionDetails)}{attempt.errorMessage ? ' · ' + (showVersionDetails ? attempt.errorMessage : '处理记录需核对') : ''}</span>
                   {attempt.logId && showDetail && <Button size="sm" variant="ghost" onClick={() => showDetail(attempt.logId!)}>查看分片调用记录</Button>}</div>)}
-                {retryable && <label className="flex items-center gap-2 text-xs text-text-2"><input type="checkbox" aria-label={'恢复第' + (part.index + 1) + '片'} checked={selected.includes(part.index)} disabled={busy}
-                  onChange={(event) => { setSelected((current) => event.target.checked ? [...current, part.index] : current.filter((index) => index !== part.index)); setApproved('') }} />选择恢复该片</label>}
               </div>
             })}
           </div></details>
         </section>
       })}</div>
+      {task.data && playback && <NoteAsrRecordingPlayer key={playback.requestKey} task={task.data} segment={playback.segment}
+        recordingNumber={playback.recordingNumber} serverBinding={serverBinding} requestKey={playback.requestKey}
+        showVersionDetails={showVersionDetails} onClose={() => setPlayback(null)} />}
       {segments.hasNextPage && <div className="space-y-2">
         <p className="text-xs text-text-3">还有转写内容未显示。继续加载后，会自动合并到对应录音。</p>
         <Button size="sm" variant="secondary" disabled={segments.isFetchingNextPage} onClick={() => void loadMoreSegments()}>{segments.isFetchingNextPage ? '正在加载转写…' : '加载更多转写'}</Button>
@@ -213,8 +281,9 @@ export function TaskDetail({ id, userId, serverBinding, prefix, showDetail, show
             : `恢复 ${selected.length} 片，仍发送至已确认的云端目标。原调用记录和成功转写保留。`
           : `恢复 ${selected.length} 片，仍在本机执行；不需要云端凭据，本机不可用时只排队。原调用记录和成功转写保留。`}
       </p>
+        {!selectedSegmentsAreRetryable && <p role="status" className="text-xs text-text-2">所选片段状态已变化，请刷新核对后重新选择。</p>}
         <label className="flex items-start gap-2 text-xs text-text-2"><input type="checkbox" aria-label="确认分片恢复和可能重复计费" checked={approved === approvalKey} onChange={(event) => setApproved(event.target.checked ? approvalKey : '')} /><span>已核对原目标和记录，确认恢复，理解未知结果的重试可能重复计费</span></label>
-        <Button disabled={busy || approved !== approvalKey} onClick={() => void change((value) => aiApi.noteAsrRetry(id, { retryId: createAiRequestId(), expectedUserId: userId, expectedRevision: value.revision,
+        <Button disabled={busy || approved !== approvalKey || !selectedSegmentsAreRetryable} onClick={() => void change((value) => aiApi.noteAsrRetry(id, { retryId: createAiRequestId(), expectedUserId: userId, expectedRevision: value.revision,
           segmentIndexes: selected, consent: value.destination ?? null, acknowledgePossibleDuplicateCharge: true }))}>恢复所选分片</Button></div>}
       <details className="text-xs text-text-3"><summary className="cursor-pointer">高级选项：重处理与历史</summary><div className="mt-3"><NoteAsrReprocessPanel task={task.data} userId={userId} serverBinding={serverBinding} showVersionDetails={showVersionDetails} /></div></details>
       {message && <p role="alert" className="text-sm text-text-2">{message}</p>}
