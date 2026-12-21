@@ -164,6 +164,6 @@ public static partial class AiRedactor
     [GeneratedRegex(@"(?i)(bearer\s+[a-z0-9._\-+/=]+|sk-[a-z0-9_\-]{8,}|eyJ[a-z0-9_\-]+\.[a-z0-9_\-]+\.[a-z0-9_\-]+)")]
     private static partial Regex TokenLikeValueRegex();
 
-    [GeneratedRegex(@"(?i)(?<boundary>^|[\s,{[(])(?<prefix>[""']?(?<key>[a-z0-9_.\-]*(?:api[_\-.]?key|token|secret|password|authorization|private[_\-.]?key)[a-z0-9_.\-]*)[""']?\s*(?:=|:)\s*(?<quote>[""']?))(?<value>[^\s,""'}]+)(?<endquote>[""']?)")]
+    [GeneratedRegex(@"(?i)(?<boundary>^|[\s,{[(?&])(?<prefix>[""']?(?<key>[a-z0-9_.\-]*(?:api[_\-.]?key|token|secret|password|authorization|private[_\-.]?key)[a-z0-9_.\-]*)[""']?\s*(?:=|:)\s*(?<quote>[""']?))(?<value>[^\s,""'}&#]+)(?<endquote>[""']?)")]
     private static partial Regex SensitiveKeyValueRegex();
 }

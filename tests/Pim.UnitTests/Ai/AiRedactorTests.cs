@@ -152,4 +152,16 @@ public class AiRedactorTests
         Assert.Contains("LiteLLM error: client_secret=[REDACTED]", redacted);
         Assert.Contains("provider said api_key=[REDACTED]", redacted);
     }
+
+    [Fact]
+    public void RedactPlainText_RemovesCredentialsFromUrlQueryParameters()
+    {
+        const string text = "request failed https://example.test/upload?api_key=query-api-secret&mode=fast&access_token=query-token-secret#fragment";
+
+        var redacted = AiRedactor.RedactPlainText(text);
+
+        Assert.DoesNotContain("query-api-secret", redacted);
+        Assert.DoesNotContain("query-token-secret", redacted);
+        Assert.Contains("mode=fast", redacted);
+    }
 }

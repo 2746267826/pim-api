@@ -784,6 +784,32 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task RepeatingACloneResumesFailedTargetAndPreservesItsAcknowledgedParts()
+    {
+        var original = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, original.Request);
+        await UploadAll(store, original);
+        await store.CompleteAsync(_user, original.Request.VersionId);
+
+        var next = CloneFixture(original);
+        var clone = new CloneNoteMaterialVersionRequest(original.Request.VersionId, next.Request);
+        await store.CloneAsync(_user, original.Request.VersionId, clone);
+        await UploadPart(store, next, 0, 0);
+        await store.FailAsync(_user, next.Request.VersionId, "服务器容量不足");
+
+        var resumed = await store.CloneAsync(_user, original.Request.VersionId, clone);
+
+        Assert.Equal("Uploading", resumed.Phase);
+        Assert.Null(resumed.FailureReason);
+        Assert.Null(resumed.FailedAt);
+        Assert.Contains(0, resumed.Files[0].UploadedParts);
+
+        await UploadAll(store, next);
+        Assert.Equal("Uploaded", (await store.CompleteAsync(_user, next.Request.VersionId)).Phase);
+    }
+
+    [Fact]
     public async Task RawMaterialJsonPreservesUnknownFieldsAcrossCurrentReadAndClone()
     {
         var fixture = Fixture.Create();

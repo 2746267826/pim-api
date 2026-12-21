@@ -921,6 +921,22 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         }
         else if (targetEntry.Fingerprint != fingerprint)
             throw Conflict("同一材料版本已经绑定到另一份固定输入，原版本保留");
+        else if (targetEntry.Phase == "Failed")
+        {
+            if (ledger.Versions.Values.Count(item => item.Phase == "Uploading") >=
+                _options.MaxPendingVersions)
+                throw new DomainException(41301, "服务器待上传数量已达上限，请稍后重试；本机原稿保留");
+
+            targetEntry = targetEntry with
+            {
+                Phase = "Uploading",
+                ExpiresAt = _clock.GetUtcNow().AddHours(_options.UploadExpiryHours),
+                FailureReason = null,
+                FailedAt = null,
+            };
+            ledger.Versions[key] = targetEntry;
+            await SaveLedgerAsync(userId, ledger, ct);
+        }
 
         for (var targetIndex = 0; targetIndex < files.Count; targetIndex++)
         {
