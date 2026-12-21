@@ -140,7 +140,7 @@ export async function uploadMaterialBundle(
           options.signal,
         )
       } catch (failure) {
-        await markTerminalUploadFailure(bundle, api, options, failure)
+        await markTerminalUploadFailure(bundle, api, options, failure, 'part')
         throw failure
       }
       assertUploadActive(options)
@@ -158,7 +158,7 @@ export async function uploadMaterialBundle(
     try {
       complete = await recoverCompletedIntent(bundle, api, options, failure)
     } catch (recoveryFailure) {
-      await markTerminalUploadFailure(bundle, api, options, failure)
+      await markTerminalUploadFailure(bundle, api, options, failure, 'complete')
       throw recoveryFailure
     }
   }
@@ -186,9 +186,10 @@ async function markTerminalUploadFailure(
   api: NoteMaterialUploadApi,
   options: MaterialUploadOptions,
   failure: unknown,
+  operation: 'part' | 'complete',
 ): Promise<void> {
   if (!api.fail) return
-  const reason = terminalFailureReason(failure)
+  const reason = terminalFailureReason(failure, operation)
   if (!reason) return
   assertUploadActive(options)
   try {
@@ -198,22 +199,25 @@ async function markTerminalUploadFailure(
   }
 }
 
-function terminalFailureReason(failure: unknown): string | null {
-  if (!(failure instanceof ApiError) || failure.status < 400 || failure.status >= 500 ||
-      [408, 409, 425, 429].includes(failure.status)) return null
+function terminalFailureReason(failure: unknown, operation: 'part' | 'complete'): string | null {
+  if (!(failure instanceof ApiError)) return null
   const categories: Record<number, string> = {
-    400: '材料格式或完整性校验失败',
-    401: '登录已失效',
-    403: '账号权限不足',
-    413: '服务器容量或材料大小超限',
-    422: '材料格式或完整性校验失败',
+    40001: '材料格式或完整性校验失败',
+    40101: '登录已失效',
+    40301: '账号权限不足',
+    41301: '服务器容量或材料大小超限',
   }
+  const category = categories[failure.code]
+    ?? (operation === 'part' && failure.status === 409 && failure.code === 40901
+      ? '材料分块完整性冲突'
+      : null)
+  if (!category) return null
   const diagnostics = [
     'HTTP ' + failure.status,
     failure.code >= 0 ? '错误码 ' + failure.code : null,
     failure.correlationId ? '关联编号 ' + failure.correlationId : null,
   ].filter((value): value is string => value !== null)
-  return (categories[failure.status] ?? '服务器拒绝本次上传') + '（' + diagnostics.join(' · ') + '）'
+  return category + '（' + diagnostics.join(' · ') + '）'
 }
 
 async function recoverCompletedIntent(

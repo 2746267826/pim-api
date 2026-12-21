@@ -156,12 +156,14 @@ public class AiRedactorTests
     [Fact]
     public void RedactPlainText_RemovesCredentialsFromUrlQueryParameters()
     {
-        const string text = "request failed https://example.test/upload?api_key=query-api-secret&mode=fast&access_token=query-token-secret#fragment";
+        const string text = "request failed https://upload-user:url-basic-secret@example.test/upload?api_key=query-api-secret&mode=fast&access_token=query-token-secret#fragment";
 
         var redacted = AiRedactor.RedactPlainText(text);
 
         Assert.DoesNotContain("query-api-secret", redacted);
         Assert.DoesNotContain("query-token-secret", redacted);
+        Assert.DoesNotContain("url-basic-secret", redacted);
+        Assert.Contains("https://upload-user:[REDACTED]@example.test", redacted);
         Assert.Contains("mode=fast", redacted);
     }
 }

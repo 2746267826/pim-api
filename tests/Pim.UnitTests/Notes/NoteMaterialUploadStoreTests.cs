@@ -125,11 +125,14 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         await UploadAll(store, fixture);
 
         var failed = await store.FailAsync(_user, fixture.Request.VersionId,
-            "HTTP 401 bearer eyJheader.payload.signature 登录失效");
+            "HTTP 401 bearer eyJheader.payload.signature 登录失效；请求 https://upload-user:url-basic-secret@example.test/upload?access_token=url-token&mode=fast");
 
         Assert.Equal("Failed", failed.Phase);
         Assert.Contains("登录失效", failed.FailureReason);
         Assert.DoesNotContain("eyJheader", failed.FailureReason);
+        Assert.DoesNotContain("url-basic-secret", failed.FailureReason);
+        Assert.DoesNotContain("url-token", failed.FailureReason);
+        Assert.Contains("https://upload-user:[REDACTED]@example.test", failed.FailureReason);
         Assert.Equal(time.Now, failed.FailedAt);
         Assert.All(failed.Files, file => Assert.Equal(file.PartCount, file.UploadedParts.Count));
 
@@ -784,7 +787,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task RepeatingACloneResumesFailedTargetAndPreservesItsAcknowledgedParts()
+    public async Task SameFingerprintFailedCloneResumesAndPreservesItsAcknowledgedParts()
     {
         var original = Fixture.Create();
         var store = Store();
@@ -796,7 +799,9 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         var clone = new CloneNoteMaterialVersionRequest(original.Request.VersionId, next.Request);
         await store.CloneAsync(_user, original.Request.VersionId, clone);
         await UploadPart(store, next, 0, 0);
-        await store.FailAsync(_user, next.Request.VersionId, "服务器容量不足");
+        var failed = await store.FailAsync(_user, next.Request.VersionId, "服务器容量不足");
+        Assert.Equal("Failed", failed.Phase);
+        Assert.Contains(0, failed.Files[0].UploadedParts);
 
         var resumed = await store.CloneAsync(_user, original.Request.VersionId, clone);
 

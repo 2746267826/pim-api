@@ -88,6 +88,53 @@ describe('native note upload engine', () => {
     expect(transientApi.fail).not.toHaveBeenCalled()
   })
 
+  it('only records a known chunk-integrity conflict and keeps unknown 4xx retryable', async () => {
+    const bundle = await testBundle()
+    const pending = remoteFrom(bundle, 8)
+    const integrityFailure = new ApiError('chunk conflict', 40901, 409)
+    const integrityApi = {
+      begin: vi.fn(async () => pending),
+      uploadPart: vi.fn(async () => { throw integrityFailure }),
+      complete: vi.fn(async () => pending),
+      fail: vi.fn(async () => pending),
+    } satisfies NoteMaterialUploadApi
+
+    await expect(uploadMaterialBundle(bundle, integrityApi, { storageConsent: true }))
+      .rejects.toBe(integrityFailure)
+    expect(integrityApi.fail).toHaveBeenCalledWith(
+      versionId, '材料分块完整性冲突（HTTP 409 · 错误码 40901）', undefined,
+    )
+
+    const unknownFailure = new ApiError('deployment route mismatch', -1, 404)
+    const unknownApi = {
+      begin: vi.fn(async () => pending),
+      uploadPart: vi.fn(async () => { throw unknownFailure }),
+      complete: vi.fn(async () => pending),
+      fail: vi.fn(async () => pending),
+    } satisfies NoteMaterialUploadApi
+
+    await expect(uploadMaterialBundle(bundle, unknownApi, { storageConsent: true }))
+      .rejects.toBe(unknownFailure)
+    expect(unknownApi.fail).not.toHaveBeenCalled()
+  })
+
+  it('keeps a completed version conflict selectable instead of recording upload failure', async () => {
+    const bundle = await testBundle()
+    const conflict = { ...completeReceipt(bundle, 8), phase: 'Conflict' as const, hasConflict: true }
+    const api = {
+      begin: vi.fn(async () => remoteFrom(bundle, 8)),
+      uploadPart: vi.fn(async () => 'ok'),
+      complete: vi.fn(async () => conflict),
+      fail: vi.fn(async () => conflict),
+    } satisfies NoteMaterialUploadApi
+
+    const result = await uploadMaterialBundle(bundle, api, { storageConsent: true })
+
+    expect(result.phase).toBe('Conflict')
+    expect(result.hasConflict).toBe(true)
+    expect(api.fail).not.toHaveBeenCalled()
+  })
+
   it('resumes from server-recorded parts and posts exact binary hashes before completion', async () => {
     const bundle = await buildMaterialBundle({
       versionId,
