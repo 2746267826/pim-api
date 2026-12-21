@@ -81,6 +81,10 @@ public sealed class ManagedStorageCapacityE2ETests : IDisposable
         using var response = await strangerClient.GetAsync($"/api/v1/files/providers/{ownerLocal.Id}/capacity");
 
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+
+        using var nonManagedProvider = await ownerClient.GetAsync($"/api/v1/files/providers/{Guid.NewGuid()}/capacity");
+
+        Assert.Equal(HttpStatusCode.NotFound, nonManagedProvider.StatusCode);
     }
 
     [Fact]

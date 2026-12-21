@@ -1007,6 +1007,90 @@
         },
         "type": "object"
       },
+      "ManagedStorageCapacityDto": {
+        "additionalProperties": false,
+        "properties": {
+          "excludedScopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "measurementScope": {
+            "type": "string"
+          },
+          "objectCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "objectQuota": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "objectQuotaRemaining": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "providerId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "quotaBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "quotaRemainingBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "refreshedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "usedBytes": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "excludedScopes",
+          "measurementScope",
+          "objectCount",
+          "objectQuota",
+          "objectQuotaRemaining",
+          "providerId",
+          "quotaBytes",
+          "quotaRemainingBytes",
+          "refreshedAt",
+          "usedBytes"
+        ],
+        "type": "object"
+      },
+      "ManagedStorageCapacityDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/ManagedStorageCapacityDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
       "MoveFileRequest": {
         "additionalProperties": false,
         "properties": {
@@ -4052,6 +4136,68 @@
               }
             },
             "description": "Bad Gateway"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "FilesModule"
+        ]
+      }
+    },
+    "/api/v1/files/providers/{id}/capacity": {
+      "get": {
+        "description": "仅返回当前用户内置存储的 managed-blob-objects 快照，不包含旧 .part、未接收预留、目录/数据库元数据、服务器分享副本或物理卷可用量。",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedStorageCapacityDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
           }
         },
         "security": [

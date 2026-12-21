@@ -74,18 +74,27 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
 
   it('没有第三方云盘时可直接在内置存储上传', async () => {
     api.providers.mockResolvedValue([{ ...account('builtin', 'onedrive'), provider: 'local', accountName: '内置存储（服务器）', isDefault: true }])
+    api.capacity.mockImplementation(async () => ({
+      providerId: 'builtin', measurementScope: 'managed-blob-objects',
+      usedBytes: stored.reduce((total, file) => total + (file.size ?? 0), 0), quotaBytes: 10,
+      quotaRemainingBytes: 10, objectCount: stored.length, objectQuota: 10,
+      objectQuotaRemaining: 10 - stored.length, refreshedAt: new Date().toISOString(), excludedScopes: [],
+    }))
     await openPage()
     expect(screen.getByText('服务器持久化存储 · 无需连接云盘')).toBeTruthy()
-    fireEvent.change(picker(), { target: { files: [new File(['本地附件'], 'note.txt', { type: 'text/plain' })] } })
+    const file = new File(['本地附件'], 'note.txt', { type: 'text/plain' })
+    fireEvent.change(picker(), { target: { files: [file] } })
     await waitFor(() => expect(api.uploadSimple).toHaveBeenCalled())
     expect(api.uploadSimple.mock.calls.at(-1)?.[0]).toBe('builtin')
     await waitFor(() => expect(screen.getByText('note.txt')).toBeTruthy())
+    await waitFor(() => expect(api.capacity.mock.calls.length).toBeGreaterThan(1))
+    expect(await screen.findByText(`${file.size} B / 10 B`)).toBeTruthy()
   })
 
   it('内置来源显示受限容量、超额值和明确的排除范围', async () => {
     api.providers.mockResolvedValue([{ ...account('builtin', 'onedrive'), provider: 'local', accountName: '内置存储（服务器）', isDefault: true }])
     api.capacity.mockResolvedValue({
-      providerId: 'builtin', measurementScope: 'managed-blob-objects', usedBytes: 12, quotaBytes: 10,
+      providerId: 'builtin', measurementScope: 'managed-blob-objects', usedBytes: 20 * 1024 ** 3 + 2, quotaBytes: 20 * 1024 ** 3,
       quotaRemainingBytes: 0, objectCount: 2, objectQuota: 1, objectQuotaRemaining: 0,
       refreshedAt: new Date().toISOString(), excludedScopes: [
         'legacy-note-parts', 'unreceived-reservations', 'directory-and-database-metadata',
@@ -96,6 +105,7 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
     await openPage()
 
     expect(await screen.findByText('范围 managed-blob-objects')).toBeTruthy()
+    expect(screen.getByText('20.00 GiB / 20.00 GiB')).toBeTruthy()
     expect(screen.getByText('已超出 2 B')).toBeTruthy()
     expect(screen.getByText('对象 2 / 1，剩余 0')).toBeTruthy()
     expect(screen.getByText(/不含旧 \.part 材料、未接收预留、目录\/数据库元数据、服务器分享副本、物理卷可用量/)).toBeTruthy()
@@ -126,9 +136,32 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
 
     await openPage()
 
+    expect(await screen.findByText('暂无已确认数据。')).toBeTruthy()
     expect(await screen.findByText('容量暂时不可用')).toBeTruthy()
     expect(await screen.findByRole('button', { name: 'readme.txt' })).toBeTruthy()
     expect(api.listItems).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'builtin', path: '/' }))
+  })
+
+  it('手动刷新失败时保留上次成功的用量和时间', async () => {
+    api.providers.mockResolvedValue([{ ...account('builtin', 'onedrive'), provider: 'local', accountName: '内置存储（服务器）', isDefault: true }])
+    const refreshedAt = '2026-11-20T12:34:00.000Z'
+    api.capacity
+      .mockResolvedValueOnce({
+        providerId: 'builtin', measurementScope: 'managed-blob-objects', usedBytes: 2_048, quotaBytes: 10_240,
+        quotaRemainingBytes: 8_192, objectCount: 2, objectQuota: 10, objectQuotaRemaining: 8,
+        refreshedAt, excludedScopes: [],
+      })
+      .mockRejectedValueOnce(new Error('fixture: 刷新请求失败'))
+
+    await openPage()
+    expect(await screen.findByText('2.00 KiB / 10.00 KiB')).toBeTruthy()
+    const displayedAt = new Date(refreshedAt).toLocaleString('zh-CN')
+
+    await userEvent.click(screen.getByRole('button', { name: '刷新' }))
+
+    expect(await screen.findByText('刷新请求失败')).toBeTruthy()
+    expect(screen.getByText('2.00 KiB / 10.00 KiB')).toBeTruthy()
+    expect(screen.getByText(`刷新于 ${displayedAt}`)).toBeTruthy()
   })
 
   it('默认云盘失效时保留选择，只有手动切换后才允许上传到内置盘', async () => {

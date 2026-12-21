@@ -582,7 +582,18 @@ const CAPACITY_EXCLUSION_LABELS: Record<string, string> = {
 }
 
 function capacityMetric(value: number | null | undefined): string {
-  return value == null ? '未知' : formatBytes(value)
+  if (value == null || !Number.isFinite(value) || value < 0) return '未知'
+  if (value < 1024) return `${value} B`
+
+  const units = ['KiB', 'MiB', 'GiB', 'TiB', 'PiB']
+  let scaled = value
+  let unitIndex = -1
+  do {
+    scaled /= 1024
+    unitIndex += 1
+  } while (scaled >= 1024 && unitIndex < units.length - 1)
+
+  return `${scaled.toFixed(2)} ${units[unitIndex]}`
 }
 
 function capacityCount(value: number | null | undefined): string {
@@ -626,6 +637,7 @@ function ManagedCapacitySummary({ query }: { query: ReturnType<typeof useManaged
       {query.isError && (
         <InlineAlert tone="crit" title="容量读取失败" className="mt-2">
           <div className="flex flex-wrap items-center gap-2">
+            {!data && <span>暂无已确认数据。</span>}
             <span>{query.error instanceof Error ? query.error.message : '无法取得当前容量快照'}</span>
             <Button variant="ghost" size="sm" onClick={() => void query.refetch()}>重试</Button>
           </div>
@@ -652,7 +664,7 @@ function ManagedCapacitySummary({ query }: { query: ReturnType<typeof useManaged
               <div className={cn('h-full rounded-full', overage != null ? 'bg-crit' : 'bg-primary')} style={{ width: String(percent) + '%' }} />
             </div>
           )}
-          {overage != null && <p className="mt-1 text-xs text-crit">已超出 {formatBytes(overage)}</p>}
+          {overage != null && <p className="mt-1 text-xs text-crit">已超出 {capacityMetric(overage)}</p>}
           <p className="mt-2 text-xs text-text-3">
             这是受限的 managed-blob-objects 统计，不代表完整服务器容量。当前不含{' '}
             {excludedScopes.map((scope) => CAPACITY_EXCLUSION_LABELS[scope] ?? scope).join('、') || '未知范围'}。

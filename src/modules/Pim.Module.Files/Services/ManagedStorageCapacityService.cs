@@ -17,7 +17,8 @@ namespace Pim.Module.Files.Services;
 public sealed class ManagedStorageCapacityService(
     PimDbContext db,
     ICurrentUserService currentUser,
-    ManagedBinaryStore binaries)
+    ManagedBinaryStore binaries,
+    ILogger<ManagedStorageCapacityService> logger)
 {
     public async Task<ManagedStorageCapacityDto> GetAsync(Guid providerId, CancellationToken ct = default)
     {
@@ -28,7 +29,36 @@ public sealed class ManagedStorageCapacityService(
         if (providerId != LocalFileProvider.IdFor(userId))
             throw new DomainException(5104, "文件来源不存在");
 
-        await BuiltinLocalAccount.EnsureAsync(db, userId, ct);
-        return ManagedStorageCapacityDto.From(providerId, await binaries.GetUsageAsync(userId, ct));
+        var phase = "provider-account";
+        try
+        {
+            await BuiltinLocalAccount.EnsureAsync(db, userId, ct);
+            phase = "managed-blob-scan";
+            return ManagedStorageCapacityDto.From(providerId, await binaries.GetUsageAsync(userId, ct));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (DomainException exception)
+        {
+            logger.LogWarning(
+                "Managed capacity query failed at {Phase} for user {UserId} and provider {ProviderId} with error code {ErrorCode}",
+                phase,
+                userId,
+                providerId,
+                exception.ErrorCode);
+            throw;
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(
+                "Managed capacity query failed at {Phase} for user {UserId} and provider {ProviderId} with failure type {FailureType}",
+                phase,
+                userId,
+                providerId,
+                exception.GetType().Name);
+            throw;
+        }
     }
 }
