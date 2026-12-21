@@ -108,7 +108,7 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
     expect(screen.getByText('20.00 GiB / 20.00 GiB')).toBeTruthy()
     expect(screen.getByText('已超出 2 B')).toBeTruthy()
     expect(screen.getByText('对象 2 / 1，剩余 0')).toBeTruthy()
-    expect(screen.getByText(/不含旧 \.part 材料、未接收预留、目录\/数据库元数据、服务器分享副本、物理卷可用量/)).toBeTruthy()
+    expect(screen.getByText(/不含\s*旧 \.part 材料、未接收预留、目录\/数据库元数据、服务器分享副本、物理卷可用量/)).toBeTruthy()
     expect(screen.getByRole('progressbar', { name: '内置存储容量使用比例' })).toBeTruthy()
   })
 
@@ -137,7 +137,7 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
     await openPage()
 
     expect(await screen.findByText('暂无已确认数据。')).toBeTruthy()
-    expect(await screen.findByText('容量暂时不可用')).toBeTruthy()
+    expect(await screen.findByText('fixture: 容量暂时不可用')).toBeTruthy()
     expect(await screen.findByRole('button', { name: 'readme.txt' })).toBeTruthy()
     expect(api.listItems).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'builtin', path: '/' }))
   })
@@ -159,7 +159,7 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
 
     await userEvent.click(screen.getByRole('button', { name: '刷新' }))
 
-    expect(await screen.findByText('刷新请求失败')).toBeTruthy()
+    expect(await screen.findByText('fixture: 刷新请求失败')).toBeTruthy()
     expect(screen.getByText('2.00 KiB / 10.00 KiB')).toBeTruthy()
     expect(screen.getByText(`刷新于 ${displayedAt}`)).toBeTruthy()
   })

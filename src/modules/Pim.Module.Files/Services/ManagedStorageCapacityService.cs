@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using Pim.Core.Exceptions;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
