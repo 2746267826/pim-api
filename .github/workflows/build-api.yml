@@ -120,10 +120,14 @@ jobs:
           export PATH="$PATH:$HOME/.dotnet/tools"
 
           echo "==> 1/2 迁移链"
-          dotnet ef database update \
+          if ! dotnet ef database update \
             --project src/Pim.Infrastructure/Pim.Infrastructure.csproj \
             --startup-project src/Pim.Api/Pim.Api.csproj \
-            --connection "$PIM_TEST_CONN"
+            --connection "$PIM_TEST_CONN"; then
+            echo "==> EF 迁移失败，输出 API 编译诊断"
+            dotnet build src/Pim.Api/Pim.Api.csproj --no-restore --verbosity minimal
+            exit 1
+          fi
 
           echo "==> 2/2 启动 API 触发运行时模块初始化器"
           openssl genrsa -out "$RUNNER_TEMP/jwt.pem" 2048
