@@ -138,7 +138,8 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
 
     expect(await screen.findByText('暂无已确认数据。')).toBeTruthy()
     expect(await screen.findByText('fixture: 容量暂时不可用')).toBeTruthy()
-    expect(await screen.findByRole('button', { name: 'readme.txt' })).toBeTruthy()
+    const fileList = screen.getByRole('region', { name: '文件列表，可拖放或粘贴文件上传' })
+    expect(within(within(fileList).getByRole('table')).getByRole('button', { name: 'readme.txt' })).toBeTruthy()
     expect(api.listItems).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'builtin', path: '/' }))
   })
 
