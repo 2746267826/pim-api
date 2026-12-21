@@ -1,4 +1,5 @@
 using Pim.Core.Common;
+using Pim.Infrastructure.Storage;
 
 namespace Pim.Module.Files.DTOs;
 
@@ -32,6 +33,44 @@ public sealed record FileProviderDto(
     long TotalIndexedCount = 0,
     /// <summary>是否是附件/闪念图片的默认落点账号（F2 补充设计）。</summary>
     bool IsDefault = false);
+
+/// <summary>
+/// 内置存储的受限容量快照。
+///
+/// The measurement deliberately exposes only the existing ManagedBinaryStore
+/// snapshot. It is not a complete account or physical-volume usage report.
+/// </summary>
+public sealed record ManagedStorageCapacityDto(
+    Guid ProviderId,
+    string MeasurementScope,
+    long UsedBytes,
+    long QuotaBytes,
+    long QuotaRemainingBytes,
+    int ObjectCount,
+    int ObjectQuota,
+    int ObjectQuotaRemaining,
+    DateTimeOffset RefreshedAt,
+    IReadOnlyList<string> ExcludedScopes)
+{
+    public static ManagedStorageCapacityDto From(Guid providerId, ManagedBinaryUsage usage)
+        => new(
+            providerId,
+            ManagedBinaryUsage.ManagedBlobObjectsScope,
+            usage.UsedBytes,
+            usage.QuotaBytes,
+            usage.QuotaRemainingBytes,
+            usage.ObjectCount,
+            usage.ObjectQuota,
+            usage.ObjectQuotaRemaining,
+            usage.RefreshedAt,
+            [
+                "legacy-note-parts",
+                "unreceived-reservations",
+                "directory-and-database-metadata",
+                "server-share-copies",
+                "physical-volume-availability",
+            ]);
+}
 
 public sealed record FileItemDto(
     Guid Id,

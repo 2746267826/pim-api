@@ -36,6 +36,7 @@ public sealed class FilesModule : IModule
     {
         PimDbContext.RegisterModuleAssembly(Assembly.GetExecutingAssembly());
         services.AddScoped<FileProviderBindingService>();
+        services.AddScoped<ManagedStorageCapacityService>();
         services.Configure<ManagedBinaryOptions>(configuration.GetSection("ManagedStorage"));
         services.AddSingleton<ManagedBinaryStore>();
         services.AddSingleton<LocalFileStore>();
@@ -122,6 +123,13 @@ public sealed class FilesModule : IModule
             Results.Ok(ApiResponse<IReadOnlyList<FileProviderDto>>.Ok(await service.ListProvidersAsync(ct))))
         .Produces<ApiResponse<IReadOnlyList<FileProviderDto>>>(200)
         .Produces(401)
+        .Produces<ApiResponse<string>>(500);
+
+        group.MapGet("/providers/{id:guid}/capacity", GetCapacityAsync)
+        .WithDescription("仅返回当前用户内置存储的 managed-blob-objects 快照，不包含旧 .part、未接收预留、目录/数据库元数据、服务器分享副本或物理卷可用量。")
+        .Produces<ApiResponse<ManagedStorageCapacityDto>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(404)
         .Produces<ApiResponse<string>>(500);
 
         // OneDrive：设备码流（用户在浏览器输入 user code 同意，无回调端点）
@@ -666,6 +674,12 @@ public sealed class FilesModule : IModule
         CancellationToken ct)
         => Results.Ok(ApiResponse<ProviderBindingStatusDto>.Ok(ProviderBindingStatusDto.From(
             await service.GetStatusAsync(RequireUserId(currentUser), id, ct))));
+
+    private static async Task<IResult> GetCapacityAsync(
+        Guid id,
+        [FromServices] ManagedStorageCapacityService service,
+        CancellationToken ct)
+        => Results.Ok(ApiResponse<ManagedStorageCapacityDto>.Ok(await service.GetAsync(id, ct)));
 
     private static async Task<IResult> SetDefaultProviderAsync(
         Guid id,

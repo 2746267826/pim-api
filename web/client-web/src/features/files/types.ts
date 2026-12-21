@@ -1,5 +1,7 @@
 /* 文件域（05/files.md，多网盘三栏浏览器） */
 
+import type { components } from '@/api/generated/files'
+
 /** 已支持的网盘类型。与后端 file_providers.provider 同域。 */
 export type ProviderKey = 'onedrive' | 'google' | 'local'
 
@@ -32,6 +34,8 @@ export interface FileProvider {
   /** 是否是附件与闪念图片的默认落点账号（同一用户至多一个） */
   isDefault: boolean
 }
+
+export type ManagedStorageCapacity = components['schemas']['ManagedStorageCapacityDto']
 
 export interface FileItem {
   id: string

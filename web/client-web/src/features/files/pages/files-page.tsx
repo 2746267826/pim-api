@@ -29,6 +29,7 @@ import {
   useFileItems,
   useFileMutations,
   useFileSearch,
+  useManagedCapacity,
   useProviders,
   useSyncStatus,
   useTransferQueue,
@@ -38,7 +39,7 @@ import { formatBytes } from '../upload-chunk-plan'
 import { STORAGE_KEYS, getJSON, setJSON } from '@/lib/storage'
 import { notifySuccess, notifyError } from '@/lib/notify'
 import { useCachedBlobUrl } from '@/lib/object-url-cache'
-import { Button, Card, Chip, EmptyState, Input, PageHeader, Segmented, Skeleton } from '@/components/ui'
+import { Button, Card, Chip, EmptyState, InlineAlert, Input, PageHeader, Segmented, Skeleton } from '@/components/ui'
 import { cn } from '@/lib/utils'
 import { providerLabel, type FileItem } from '../types'
 
@@ -121,6 +122,7 @@ export function FilesPage() {
   const total = isGlobalSearch ? (globalQuery.data?.totalCount ?? 0) : (folderQuery.data?.result.totalCount ?? 0)
 
   const syncStatus = useSyncStatus(providerId)
+  const managedCapacity = useManagedCapacity(providerId, provider?.provider === 'local')
   const mutations = useFileMutations()
 
   /* 持久化浏览器记忆 */
@@ -292,7 +294,7 @@ export function FilesPage() {
       {provider && !providerReady && <div role="alert" className="mx-3 mb-3 rounded-card border border-border bg-surface px-3 py-2 text-sm text-text-2">
         当前文件来源不可用。请重新连接，或手动选择内置存储；不会自动更换上传位置。
       </div>}
-      {provider?.provider === 'local' && <div className="px-3 pb-2 text-xs text-text-3">内容保存在 PIM 服务器。支持文件与附件，不提供对外分享；存储容量受服务器配额限制。</div>}
+      {provider?.provider === 'local' && providerReady && <ManagedCapacitySummary query={managedCapacity} />}
 
       {/* 同步状态横幅（条件轮询） */}
       {syncStatus.data?.syncStatus === 'syncing' && (
@@ -568,6 +570,96 @@ export function FilesPage() {
       {shareDialog && <ShareDialog item={shareDialog} onClose={() => setShareDialog(null)} />}
       {mySharesOpen && <MySharesDialog onClose={() => setMySharesOpen(false)} />}
     </div>
+  )
+}
+
+const CAPACITY_EXCLUSION_LABELS: Record<string, string> = {
+  'legacy-note-parts': '旧 .part 材料',
+  'unreceived-reservations': '未接收预留',
+  'directory-and-database-metadata': '目录/数据库元数据',
+  'server-share-copies': '服务器分享副本',
+  'physical-volume-availability': '物理卷可用量',
+}
+
+function capacityMetric(value: number | null | undefined): string {
+  return value == null ? '未知' : formatBytes(value)
+}
+
+function capacityCount(value: number | null | undefined): string {
+  return value == null ? '未知' : new Intl.NumberFormat('zh-CN').format(value)
+}
+
+function capacityPercent(used: number | null | undefined, quota: number | null | undefined): number | null {
+  if (used == null || quota == null || !Number.isFinite(used) || !Number.isFinite(quota) || quota <= 0) return null
+  return Math.min(100, Math.max(0, (used / quota) * 100))
+}
+
+function ManagedCapacitySummary({ query }: { query: ReturnType<typeof useManagedCapacity> }) {
+  const data = query.data
+  const percent = capacityPercent(data?.usedBytes, data?.quotaBytes)
+  const overage = data?.usedBytes != null && data.quotaBytes != null && data.usedBytes > data.quotaBytes
+    ? data.usedBytes - data.quotaBytes
+    : null
+  const excludedScopes = data?.excludedScopes ?? []
+
+  return (
+    <section aria-label="内置存储容量" className="mx-3 mb-3 rounded-card border border-border bg-surface px-3 py-2.5">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
+        <span className="font-medium text-text-1">已核实的托管对象用量</span>
+        {query.isLoading && <span className="text-text-3">正在读取…</span>}
+        {data && (
+          <span className="tnum text-text-2">
+            {capacityMetric(data.usedBytes)} / {capacityMetric(data.quotaBytes)}
+          </span>
+        )}
+        <Button
+          variant="ghost"
+          size="sm"
+          className="ml-auto"
+          loading={query.isFetching}
+          onClick={() => void query.refetch()}
+        >
+          <RefreshCw className="size-3.5" aria-hidden /> 刷新
+        </Button>
+      </div>
+
+      {query.isError && (
+        <InlineAlert tone="crit" title="容量读取失败" className="mt-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span>{query.error instanceof Error ? query.error.message : '无法取得当前容量快照'}</span>
+            <Button variant="ghost" size="sm" onClick={() => void query.refetch()}>重试</Button>
+          </div>
+        </InlineAlert>
+      )}
+
+      {data && (
+        <>
+          <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-text-3 sm:grid-cols-4">
+            <span>剩余 {capacityMetric(data.quotaRemainingBytes)}</span>
+            <span>对象 {capacityCount(data.objectCount)} / {capacityCount(data.objectQuota)}，剩余 {capacityCount(data.objectQuotaRemaining)}</span>
+            <span>刷新于 {data.refreshedAt ? new Date(data.refreshedAt).toLocaleString('zh-CN') : '未知'}</span>
+            <span>范围 {data.measurementScope || '未知'}</span>
+          </div>
+          {percent != null && (
+            <div
+              className="mt-2 h-1.5 overflow-hidden rounded-full bg-surface-2"
+              role="progressbar"
+              aria-label="内置存储容量使用比例"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={percent}
+            >
+              <div className={cn('h-full rounded-full', overage != null ? 'bg-crit' : 'bg-primary')} style={{ width: String(percent) + '%' }} />
+            </div>
+          )}
+          {overage != null && <p className="mt-1 text-xs text-crit">已超出 {formatBytes(overage)}</p>}
+          <p className="mt-2 text-xs text-text-3">
+            这是受限的 managed-blob-objects 统计，不代表完整服务器容量。当前不含{' '}
+            {excludedScopes.map((scope) => CAPACITY_EXCLUSION_LABELS[scope] ?? scope).join('、') || '未知范围'}。
+          </p>
+        </>
+      )}
+    </section>
   )
 }
 

@@ -8,7 +8,7 @@ import type { FileItem, FileProvider } from '../types'
 import { STORAGE_KEYS } from '@/lib/storage'
 
 const api = vi.hoisted(() => ({
-  providers: vi.fn(), listItems: vi.fn(), syncStatus: vi.fn(), search: vi.fn(),
+  providers: vi.fn(), capacity: vi.fn(), listItems: vi.fn(), syncStatus: vi.fn(), search: vi.fn(),
   uploadSimple: vi.fn(), createUploadSession: vi.fn(), completeUploadSession: vi.fn(), setDefault: vi.fn(),
 }))
 vi.mock('../api', () => ({ filesApi: api }))
@@ -51,6 +51,14 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
     uploadEngine.clearFinished()
     stored = []
     api.providers.mockResolvedValue(accounts)
+    api.capacity.mockResolvedValue({
+      providerId: 'builtin', measurementScope: 'managed-blob-objects', usedBytes: 3, quotaBytes: 10,
+      quotaRemainingBytes: 7, objectCount: 1, objectQuota: 10, objectQuotaRemaining: 9,
+      refreshedAt: new Date().toISOString(), excludedScopes: [
+        'legacy-note-parts', 'unreceived-reservations', 'directory-and-database-metadata',
+        'server-share-copies', 'physical-volume-availability',
+      ],
+    })
     api.syncStatus.mockResolvedValue({ syncStatus: 'idle', syncedItemCount: 0 })
     api.listItems.mockImplementation(async ({ providerId, path, type }) => {
       const items = type === 'folder' ? [] : stored.filter((i) => i.providerId === providerId && i.path.slice(0, i.path.lastIndexOf('/')) === (path === '/' ? '' : path))
@@ -72,6 +80,55 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
     await waitFor(() => expect(api.uploadSimple).toHaveBeenCalled())
     expect(api.uploadSimple.mock.calls.at(-1)?.[0]).toBe('builtin')
     await waitFor(() => expect(screen.getByText('note.txt')).toBeTruthy())
+  })
+
+  it('内置来源显示受限容量、超额值和明确的排除范围', async () => {
+    api.providers.mockResolvedValue([{ ...account('builtin', 'onedrive'), provider: 'local', accountName: '内置存储（服务器）', isDefault: true }])
+    api.capacity.mockResolvedValue({
+      providerId: 'builtin', measurementScope: 'managed-blob-objects', usedBytes: 12, quotaBytes: 10,
+      quotaRemainingBytes: 0, objectCount: 2, objectQuota: 1, objectQuotaRemaining: 0,
+      refreshedAt: new Date().toISOString(), excludedScopes: [
+        'legacy-note-parts', 'unreceived-reservations', 'directory-and-database-metadata',
+        'server-share-copies', 'physical-volume-availability',
+      ],
+    })
+
+    await openPage()
+
+    expect(await screen.findByText('范围 managed-blob-objects')).toBeTruthy()
+    expect(screen.getByText('已超出 2 B')).toBeTruthy()
+    expect(screen.getByText('对象 2 / 1，剩余 0')).toBeTruthy()
+    expect(screen.getByText(/不含旧 \.part 材料、未接收预留、目录\/数据库元数据、服务器分享副本、物理卷可用量/)).toBeTruthy()
+    expect(screen.getByRole('progressbar', { name: '内置存储容量使用比例' })).toBeTruthy()
+  })
+
+  it('容量字段未知时保持未知且不绘制比例条', async () => {
+    api.providers.mockResolvedValue([{ ...account('builtin', 'onedrive'), provider: 'local', accountName: '内置存储（服务器）', isDefault: true }])
+    api.capacity.mockResolvedValue({
+      providerId: 'builtin', measurementScope: 'managed-blob-objects', usedBytes: null, quotaBytes: null,
+      quotaRemainingBytes: null, objectCount: null, objectQuota: null, objectQuotaRemaining: null,
+      refreshedAt: null, excludedScopes: [],
+    })
+
+    await openPage()
+
+    expect(await screen.findByText('未知 / 未知')).toBeTruthy()
+    expect(screen.getByText('对象 未知 / 未知，剩余 未知')).toBeTruthy()
+    expect(screen.queryByRole('progressbar', { name: '内置存储容量使用比例' })).toBeNull()
+    expect(screen.getByText('剩余 未知')).toBeTruthy()
+  })
+
+  it('容量读取失败时目录仍然可浏览', async () => {
+    api.providers.mockResolvedValue([{ ...account('builtin', 'onedrive'), provider: 'local', accountName: '内置存储（服务器）', isDefault: true }])
+    api.capacity.mockRejectedValue(new Error('fixture: 容量暂时不可用'))
+    const visible = item('builtin', '/readme.txt', 5)
+    api.listItems.mockResolvedValue({ result: { items: [visible], totalCount: 1, totalPages: 1, page: 1, pageSize: 100 } })
+
+    await openPage()
+
+    expect(await screen.findByText('容量暂时不可用')).toBeTruthy()
+    expect(await screen.findByRole('button', { name: 'readme.txt' })).toBeTruthy()
+    expect(api.listItems).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'builtin', path: '/' }))
   })
 
   it('默认云盘失效时保留选择，只有手动切换后才允许上传到内置盘', async () => {

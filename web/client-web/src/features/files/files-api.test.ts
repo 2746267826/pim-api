@@ -48,6 +48,14 @@ describe('files 域真实请求形状', () => {
     })
   })
 
+  it('capacity：按内置来源 ID 读取独立容量快照', async () => {
+    await filesApi.capacity('local-1')
+    expect(calls.at(-1)).toMatchObject({
+      method: 'GET',
+      url: `${BASE}/api/v1/files/providers/local-1/capacity`,
+    })
+  })
+
   it('openLink：只发契约内的路径，不带契约外的 mode=view（PW-N1）', async () => {
     await filesApi.openLink('f-1')
     expect(calls.at(-1)!.url).toBe(`${BASE}/api/v1/files/items/f-1/open-link`)
