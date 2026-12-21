@@ -1,3 +1,4 @@
+import { ApiError } from '@/api/client'
 import type { components } from '@/api/generated/native-notes'
 import type { MaterialBundle, MaterialFileSpec, NoteMaterialUpload, NoteMaterialVersion } from './material-model'
 import { sha256Hex } from './material-model'
@@ -16,6 +17,7 @@ export interface NoteMaterialUploadApi {
     signal?: AbortSignal,
   ): Promise<unknown>
   complete(versionId: string, signal?: AbortSignal): Promise<NoteMaterialUpload>
+  fail?(versionId: string, reason: string, signal?: AbortSignal): Promise<NoteMaterialUpload>
   clone?(sourceVersionId: string, body: components['schemas']['CloneNoteMaterialVersionRequest'], signal?: AbortSignal): Promise<NoteMaterialUpload>
   version?(versionId: string, signal?: AbortSignal): Promise<NoteMaterialVersion>
 }
@@ -128,14 +130,19 @@ export async function uploadMaterialBundle(
       if (bytes.length !== end - start) throw new Error(`材料分块读取不完整：${file.path}`)
       const partHash = await sha256Hex(bytes)
       assertUploadActive(options)
-      await api.uploadPart(
-        bundle.versionId,
-        fileIndex,
-        partIndex,
-        new Blob([bytes], { type: 'application/octet-stream' }),
-        partHash,
-        options.signal,
-      )
+      try {
+        await api.uploadPart(
+          bundle.versionId,
+          fileIndex,
+          partIndex,
+          new Blob([bytes], { type: 'application/octet-stream' }),
+          partHash,
+          options.signal,
+        )
+      } catch (failure) {
+        await markTerminalUploadFailure(bundle, api, options, failure)
+        throw failure
+      }
       assertUploadActive(options)
       completedParts++
       onProgress?.({ completedParts, totalParts, currentPath: file.path })
@@ -148,7 +155,12 @@ export async function uploadMaterialBundle(
     complete = await api.complete(bundle.versionId, options.signal)
   } catch (failure) {
     assertUploadActive(options)
-    complete = await recoverCompletedIntent(bundle, api, options, failure)
+    try {
+      complete = await recoverCompletedIntent(bundle, api, options, failure)
+    } catch (recoveryFailure) {
+      await markTerminalUploadFailure(bundle, api, options, failure)
+      throw recoveryFailure
+    }
   }
   assertUploadActive(options)
   if (complete.versionId !== bundle.versionId || complete.noteId !== bundle.noteId) {
@@ -167,6 +179,41 @@ export async function uploadMaterialBundle(
 function requireClone(api: NoteMaterialUploadApi) {
   if (!api.clone) throw new Error('服务器已提供续写能力，但当前 API 客户端缺少 clone 支持')
   return api.clone.bind(api)
+}
+
+async function markTerminalUploadFailure(
+  bundle: MaterialBundle,
+  api: NoteMaterialUploadApi,
+  options: MaterialUploadOptions,
+  failure: unknown,
+): Promise<void> {
+  if (!api.fail) return
+  const reason = terminalFailureReason(failure)
+  if (!reason) return
+  assertUploadActive(options)
+  try {
+    await api.fail(bundle.versionId, reason, options.signal)
+  } catch {
+    // Keep the original upload error and local draft as the user-visible outcome.
+  }
+}
+
+function terminalFailureReason(failure: unknown): string | null {
+  if (!(failure instanceof ApiError) || failure.status < 400 || failure.status >= 500 ||
+      [408, 409, 425, 429].includes(failure.status)) return null
+  const categories: Record<number, string> = {
+    400: '材料格式或完整性校验失败',
+    401: '登录已失效',
+    403: '账号权限不足',
+    413: '服务器容量或材料大小超限',
+    422: '材料格式或完整性校验失败',
+  }
+  const diagnostics = [
+    'HTTP ' + failure.status,
+    failure.code >= 0 ? '错误码 ' + failure.code : null,
+    failure.correlationId ? '关联编号 ' + failure.correlationId : null,
+  ].filter((value): value is string => value !== null)
+  return (categories[failure.status] ?? '服务器拒绝本次上传') + '（' + diagnostics.join(' · ') + '）'
 }
 
 async function recoverCompletedIntent(

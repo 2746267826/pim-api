@@ -35,6 +35,7 @@ const nativeApi = vi.hoisted(() => ({
   clone: vi.fn(),
   uploadPart: vi.fn(),
   complete: vi.fn(),
+  fail: vi.fn(),
   promote: vi.fn(),
   resolveConflict: vi.fn(),
   fileBytes: vi.fn(),
@@ -551,6 +552,8 @@ function uploadSource({
   totalSamples = 0,
   noteId: sourceNoteId = noteId,
   createdAt = '2026-11-01T10:00:00Z',
+  failureReason = null,
+  failedAt = null,
 }: {
   versionId: string
   title: string
@@ -561,6 +564,8 @@ function uploadSource({
   totalSamples?: number
   noteId?: string
   createdAt?: string
+  failureReason?: string | null
+  failedAt?: string | null
 }): NativeNoteUploadSource {
   return {
     noteId: sourceNoteId,
@@ -573,6 +578,8 @@ function uploadSource({
     totalSamples,
     sampleRate: 16_000,
     phase,
+    failureReason,
+    failedAt,
   }
 }
 
@@ -808,6 +815,27 @@ describe('NativeNotesPage', () => {
     expect([...dialog.querySelectorAll<HTMLElement>('[data-upload-record]')]
       .every((row) => row.dataset.uploadRecord?.startsWith(`${noteId}/`))).toBe(true)
     expect(nativeApi.uploadSources).not.toHaveBeenCalled()
+  })
+
+  it('shows the persisted upload failure reason and server time', async () => {
+    nativeApi.uploadSources.mockResolvedValue({
+      total: 1,
+      offset: 0,
+      items: [uploadSource({
+        versionId,
+        title: '需要处理的笔记',
+        phase: 'Failed',
+        failureReason: '登录已失效（HTTP 401 · 错误码 40101）',
+        failedAt: '2026-11-01T10:05:00Z',
+      })],
+      snapshotId: 'failed-upload',
+    })
+
+    page()
+    await screen.findByText('课堂笔记')
+    const dialog = await openAccountUploads()
+    expect(await within(dialog).findByText('失败原因：登录已失效（HTTP 401 · 错误码 40101）')).toBeTruthy()
+    expect(within(dialog).getByText(/失败时间/)).toBeTruthy()
   })
 
   it('keeps the first and exhausted failures reviewable after a successful manual retry', async () => {

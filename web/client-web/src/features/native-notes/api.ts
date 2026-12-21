@@ -280,6 +280,14 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
           options,
         )),
 
+    fail: (versionId: string, reason: string, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiPost<NoteMaterialUpload>(
+          `/api/v1/native-notes/versions/${encodeURIComponent(versionId)}/fail`,
+          { reason },
+          options,
+        )),
+
     promote: (versionId: string, expectedCurrentVersionId: string | null, signal?: AbortSignal) =>
       scoped(signal, (options) =>
         apiPost<NoteMaterialUpload>(

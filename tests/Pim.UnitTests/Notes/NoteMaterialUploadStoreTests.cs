@@ -116,6 +116,53 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task FailedUploadKeepsPartsAndReasonUntilTheSameFixedVersionResumes()
+    {
+        var time = new MutableTime();
+        var fixture = Fixture.Create();
+        var store = Store(time);
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+
+        var failed = await store.FailAsync(_user, fixture.Request.VersionId,
+            "HTTP 401 bearer eyJheader.payload.signature 登录失效");
+
+        Assert.Equal("Failed", failed.Phase);
+        Assert.Contains("登录失效", failed.FailureReason);
+        Assert.DoesNotContain("eyJheader", failed.FailureReason);
+        Assert.Equal(time.Now, failed.FailedAt);
+        Assert.All(failed.Files, file => Assert.Equal(file.PartCount, file.UploadedParts.Count));
+
+        var repeatedFailure = await Store(time).FailAsync(_user, fixture.Request.VersionId,
+            "另一条失败原因不能覆盖首次记录");
+        Assert.Equal(failed.FailureReason, repeatedFailure.FailureReason);
+        Assert.Equal(failed.FailedAt, repeatedFailure.FailedAt);
+        await Error(40901, () => Store(time).CompleteAsync(_user, fixture.Request.VersionId));
+
+        var source = Assert.Single((await Store(time).ListAsrSourcesAsync(
+            _user, 0, 50, CancellationToken.None)).Items);
+        Assert.Equal("Failed", source.Phase);
+        Assert.Equal(failed.FailureReason, source.FailureReason);
+        Assert.Equal(failed.FailedAt, source.FailedAt);
+        await Error(40401, () => Store(time).FailAsync(Guid.NewGuid(), fixture.Request.VersionId,
+            "另一个账号不能修改"));
+
+        time.Now = time.Now.AddHours(2);
+        var resumed = await Store(time).BeginAsync(_user, fixture.Request);
+        Assert.Equal("Uploading", resumed.Phase);
+        Assert.Null(resumed.FailureReason);
+        Assert.Null(resumed.FailedAt);
+        Assert.Equal(time.Now.AddHours(_options.UploadExpiryHours), resumed.ExpiresAt);
+        Assert.All(resumed.Files, file => Assert.Equal(file.PartCount, file.UploadedParts.Count));
+
+        var completed = await Store(time).CompleteAsync(_user, fixture.Request.VersionId);
+        Assert.Equal("Uploaded", completed.Phase);
+        Assert.Null(completed.FailureReason);
+        Assert.Null(completed.FailedAt);
+        await Error(40901, () => Store(time).FailAsync(_user, fixture.Request.VersionId, "不能覆盖已提交状态"));
+    }
+
+    [Fact]
     public async Task MissingOrCorruptedMaterialCannotPublishOrReplaceTheCurrentVersion()
     {
         var fixture = Fixture.Create(); var store = Store();

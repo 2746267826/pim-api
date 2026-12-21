@@ -103,6 +103,33 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
     }
 
     [Fact]
+    public async Task FailEndpointPersistsReasonForOwnerAndRejectsOtherAccounts()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "notes-fail-owner");
+        var other = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "notes-fail-other");
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        using var otherClient = AuthRegistrationTestHost.Authed(_factory, other.AccessToken);
+        using var anonymous = _factory.CreateClient();
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create();
+
+        Assert.Equal(HttpStatusCode.OK,
+            (await client.PostAsJsonAsync(Root + "/versions", fixture.Request)).StatusCode);
+        var path = $"{Root}/versions/{fixture.Request.VersionId}/fail";
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await anonymous.PostAsJsonAsync(path, new FailNoteMaterialUploadRequest("网络失败"))).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await otherClient.PostAsJsonAsync(path, new FailNoteMaterialUploadRequest("网络失败"))).StatusCode);
+
+        var response = await client.PostAsJsonAsync(path,
+            new FailNoteMaterialUploadRequest("HTTP 413：服务器配额不足"));
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var upload = (await response.Content.ReadFromJsonAsync<ApiResponse<NoteMaterialUploadDto>>())!.Data!;
+        Assert.Equal("Failed", upload.Phase);
+        Assert.Equal("HTTP 413：服务器配额不足", upload.FailureReason);
+        Assert.NotNull(upload.FailedAt);
+    }
+
+    [Fact]
     public async Task AuthenticatedOwnerCanDiscoverAndReadCurrentNoteButOtherOwnerCannot()
     {
         var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "notes-discovery-owner");

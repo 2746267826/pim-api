@@ -69,6 +69,22 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         if (ledger.Versions.TryGetValue(key, out var existing))
         {
             if (existing.Fingerprint != fingerprint) throw Conflict("同一材料版本已经绑定到另一份固定输入，原版本保留");
+            if (existing.Phase == "Failed")
+            {
+                if (ledger.Versions.Values.Count(item => item.Phase == "Uploading") >=
+                    _options.MaxPendingVersions)
+                    throw new DomainException(41301, "服务器待上传数量已达上限，请稍后重试；本机原稿保留");
+
+                existing = existing with
+                {
+                    Phase = "Uploading",
+                    ExpiresAt = _clock.GetUtcNow().AddHours(_options.UploadExpiryHours),
+                    FailureReason = null,
+                    FailedAt = null,
+                };
+                ledger.Versions[key] = existing;
+                await SaveLedgerAsync(userId, ledger, ct);
+            }
             return await DescribeAsync(userId, request.VersionId, existing, ledger, files, ct);
         }
         if (request.FolderId is { } requestedFolder && requestedFolder != Guid.Empty &&
@@ -99,6 +115,40 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         ledger.Versions.Add(key, entry);
         await SaveLedgerAsync(userId, ledger, ct);
         return await DescribeAsync(userId, request.VersionId, entry, ledger, files, ct);
+    }
+
+    public async Task<NoteMaterialUploadDto> FailAsync(Guid userId, Guid versionId, string? reason,
+        CancellationToken ct = default)
+    {
+        if (reason is { Length: > 2048 }) throw Invalid("上传失败原因超过长度上限");
+
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        await PruneAsync(userId, ledger, ct);
+        var entry = Find(ledger, versionId);
+        RequireActive(ledger, entry.NoteId, "标记材料上传失败");
+        if (entry.Phase == "Failed")
+            return await DescribeCurrentVersionAsync(userId, versionId, entry, ledger, ct);
+        if (entry.Phase != "Uploading")
+            throw Conflict("完整材料版本不能标记为上传失败");
+
+        var failed = entry with
+        {
+            Phase = "Failed",
+            FailureReason = NormalizeFailureReason(reason),
+            FailedAt = _clock.GetUtcNow(),
+        };
+        ledger.Versions[Key(versionId)] = failed;
+        await SaveLedgerAsync(userId, ledger, ct);
+        return await DescribeCurrentVersionAsync(userId, versionId, failed, ledger, ct);
+    }
+
+    private async Task<NoteMaterialUploadDto> DescribeCurrentVersionAsync(Guid userId, Guid versionId,
+        StoredVersion entry, Ledger ledger, CancellationToken ct)
+    {
+        var request = await RequestAsync(userId, versionId, ct);
+        var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+        return await DescribeAsync(userId, versionId, entry, ledger, files, ct);
     }
 
     public Task<NoteMaterialVersionDto> GetAsync(Guid userId, Guid versionId,
@@ -1006,7 +1056,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             var source = new NoteAsrSourceDto(entry.NoteId, versionId,
                 input.RootElement.GetProperty("note").GetProperty("title").GetString() ?? "未命名笔记",
                 entry.CreatedAt, Current(ledger, entry.NoteId) == versionId, entry.Phase == "Conflict",
-                recordings.GetArrayLength(), samples, NoteAsrPlan.SampleRate, entry.Phase);
+                recordings.GetArrayLength(), samples, NoteAsrPlan.SampleRate, entry.Phase,
+                entry.FailureReason, entry.FailedAt);
             // Hash every visible row in response order, even when it falls outside the requested page.
             snapshot?.AppendData(JsonSerializer.SerializeToUtf8Bytes(source, Json));
             if (total >= offset && page.Count < limit) page.Add(source);
@@ -1071,6 +1122,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         await PruneAsync(userId, ledger, ct);
         var entry = Find(ledger, versionId);
         RequireActive(ledger, entry.NoteId, "完成材料上传");
+        if (entry.Phase == "Failed")
+            throw Conflict("失败版本必须重新开始上传后才能完成");
         var request = await RequestAsync(userId, versionId, ct);
         var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);
         for (var fileIndex = 0; fileIndex < files.Count; fileIndex++)
@@ -2413,6 +2466,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             LastModifiedAt = entry.ContentSavedAtMillis is { } millis
                 ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
                 : null,
+            FailureReason = entry.FailureReason,
+            FailedAt = entry.FailedAt,
         });
     }
 
@@ -2699,6 +2754,17 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     private static async Task<string> HashAsync(Stream stream, CancellationToken ct) => Convert.ToHexString(await SHA256.HashDataAsync(stream, ct)).ToLowerInvariant();
     private static DomainException Invalid(string message) => new(40001, message);
     private static DomainException Conflict(string message) => new(40901, message);
+    private static string NormalizeFailureReason(string? reason)
+    {
+        var redacted = AiRedactor.RedactPlainText(reason?.Trim()) ?? string.Empty;
+        var normalizedWhitespace = new string(redacted
+            .Select(character => char.IsControl(character) ? ' ' : character)
+            .ToArray());
+        var normalized = string.Join(" ", normalizedWhitespace
+            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        if (normalized.Length == 0) return "未提供失败原因";
+        return normalized.Length <= 512 ? normalized : normalized[..512].TrimEnd();
+    }
     private sealed record Ledger
     {
         public Dictionary<string, StoredVersion> Versions { get; init; } = new(StringComparer.Ordinal);
@@ -2719,7 +2785,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         long? ContentSavedAtMillis = null,
         string? ContentFingerprint = null,
         bool ContentClockResolved = false,
-        long? NoteCreatedAtMillis = null);
+        long? NoteCreatedAtMillis = null,
+        string? FailureReason = null,
+        DateTimeOffset? FailedAt = null);
 
     private sealed record StoredFolder(Guid FolderId, Guid? ParentFolderId, string Name,
         DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);

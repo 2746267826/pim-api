@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
+import { ApiError } from '@/api/client'
 import { buildMaterialBundle, sha256Hex, type NoteMaterialUpload } from './material-model'
 import { uploadMaterialBundle, type NoteMaterialUploadApi } from './upload-engine'
 
@@ -49,6 +50,44 @@ function completeReceipt(bundle: Awaited<ReturnType<typeof buildMaterialBundle>>
 }
 
 describe('native note upload engine', () => {
+  it('records permanent material errors but leaves transient service failures retryable', async () => {
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '上传失败诊断',
+      noteCreatedAtMillis: 1,
+      createdAtMillis: 2,
+      blocks: [{ id: '33333333-3333-4333-8333-333333333333', kind: 'markdown', text: '正文'.repeat(20) }],
+    })
+    const pending = remoteFrom(bundle, 8)
+    const terminalFailure = new ApiError('quota', 41301, 413, null, null, 'request-123')
+    const terminalApi = {
+      begin: vi.fn(async () => pending),
+      uploadPart: vi.fn(async () => { throw terminalFailure }),
+      complete: vi.fn(async () => pending),
+      fail: vi.fn(async () => pending),
+    } satisfies NoteMaterialUploadApi
+
+    await expect(uploadMaterialBundle(bundle, terminalApi, { storageConsent: true }))
+      .rejects.toBe(terminalFailure)
+    expect(terminalApi.fail).toHaveBeenCalledWith(versionId,
+      '服务器容量或材料大小超限（HTTP 413 · 错误码 41301 · 关联编号 request-123）', undefined)
+
+    const transientFailure = new ApiError('service unavailable', -1, 503)
+    const transientApi = {
+      begin: vi.fn(async () => pending),
+      uploadPart: vi.fn(async () => { throw transientFailure }),
+      complete: vi.fn(async () => pending),
+      fail: vi.fn(async () => pending),
+    } satisfies NoteMaterialUploadApi
+
+    await expect(uploadMaterialBundle(bundle, transientApi, { storageConsent: true }))
+      .rejects.toBe(transientFailure)
+    expect(transientApi.fail).not.toHaveBeenCalled()
+  })
+
   it('resumes from server-recorded parts and posts exact binary hashes before completion', async () => {
     const bundle = await buildMaterialBundle({
       versionId,
