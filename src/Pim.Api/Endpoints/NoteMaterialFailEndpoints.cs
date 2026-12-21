@@ -2,6 +2,7 @@ using Pim.Core.Common;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Auth;
+using Pim.Infrastructure.Notes;
 
 namespace Pim.Api.Endpoints;
 
