@@ -2728,6 +2728,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/files/providers/{id}/capacity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description 仅返回当前用户内置存储的 managed-blob-objects 快照，不包含旧 .part、未接收预留、目录/数据库元数据、服务器分享副本或物理卷可用量。 */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ManagedStorageCapacityDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/files/providers/{id}/default": {
         parameters: {
             query?: never;
@@ -3589,6 +3653,34 @@ export interface components {
         LocalUploadReply: {
             id?: string | null;
             nextExpectedRanges?: string[] | null;
+        };
+        ManagedStorageCapacityDto: {
+            excludedScopes: string[];
+            measurementScope: string;
+            /** Format: int32 */
+            objectCount: number;
+            /** Format: int32 */
+            objectQuota: number;
+            /** Format: int32 */
+            objectQuotaRemaining: number;
+            /** Format: uuid */
+            providerId: string;
+            /** Format: int64 */
+            quotaBytes: number;
+            /** Format: int64 */
+            quotaRemainingBytes: number;
+            /** Format: date-time */
+            refreshedAt: string;
+            /** Format: int64 */
+            usedBytes: number;
+        };
+        ManagedStorageCapacityDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["ManagedStorageCapacityDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
         };
         MoveFileRequest: {
             destinationPath: string;

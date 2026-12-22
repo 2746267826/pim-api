@@ -6,6 +6,7 @@ import { uploadEngine, type TransferItem } from './upload-engine'
 
 export const filesKeys = {
   providers: ['files', 'providers'] as const,
+  capacity: (providerId: string) => ['files', 'capacity', providerId] as const,
   items: (providerId: string, path: string, q: string, sort: string, order: string) =>
     ['files', 'items', providerId, path, q, sort, order] as const,
   search: (q: string, providerId?: string) => ['files', 'search', providerId ?? 'all', q] as const,
@@ -17,6 +18,18 @@ export const filesKeys = {
 
 export function useProviders() {
   return useQuery({ queryKey: filesKeys.providers, queryFn: filesApi.providers })
+}
+
+/**
+ * Built-in capacity is an independent read. A failure here must not change the
+ * directory query state or make the directory unavailable.
+ */
+export function useManagedCapacity(providerId: string | undefined, enabled: boolean) {
+  return useQuery({
+    queryKey: filesKeys.capacity(providerId ?? ''),
+    queryFn: () => filesApi.capacity(providerId!),
+    enabled: enabled && providerId != null,
+  })
 }
 
 /**

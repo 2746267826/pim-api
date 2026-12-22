@@ -64,6 +64,7 @@ public class FileEndpointPathTests
         var expected = new (string Method, string Route)[]
         {
             ("GET", "/api/v1/files/providers"),
+            ("GET", "/api/v1/files/providers/{id:guid}/capacity"),
             ("POST", "/api/v1/files/providers/onedrive"),
             ("GET", "/api/v1/files/providers/{id:guid}/binding-status"),
             ("DELETE", "/api/v1/files/providers/{id:guid}"),
@@ -162,6 +163,7 @@ public class FileEndpointPathTests
         var expected = new (string Method, string Route, string Handler)[]
         {
             ("POST", "/api/v1/files/providers/{id:guid}/sync", "SyncProviderAsync"),
+            ("GET", "/api/v1/files/providers/{id:guid}/capacity", "GetCapacityAsync"),
             ("GET", "/api/v1/files/items", "ListItemsAsync"),
             ("GET", "/api/v1/files/items/{id:guid}", "GetItemAsync"),
             ("POST", "/api/v1/files/items/upload", "UploadItemAsync"),
