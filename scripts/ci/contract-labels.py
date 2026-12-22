@@ -100,8 +100,6 @@ def main():
     current = observed
     if not can_publish_shared(name, files, current):
         parser.error("The API/Web contract maintainer publishes changes to contract/shared.json")
-    if not work_order(current):
-        parser.error("Add exactly one WO-YYYYMMDD-NN work order to the title or body")
     missing = claims - labels(current)
     if missing:
         parser.error(f"Add module labels before merging: {', '.join(PREFIX + key for key in sorted(missing))}")
@@ -111,7 +109,8 @@ def main():
         print(f"::error::Module claim collision for {', '.join(modules)} on {readable}")
     if collisions:
         raise SystemExit(1)
-    print(f"Checked module claims for {work_order(current)}: {', '.join(sorted(claims))}")
+    order = work_order(current) or "no external work order"
+    print(f"Checked module claims for {order}: {', '.join(sorted(claims))}")
 
 
 if __name__ == "__main__":

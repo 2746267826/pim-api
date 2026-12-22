@@ -29,6 +29,8 @@ interface UploadRecordRow {
   phase: string
   fileCount: number | null
   recordings: number | null
+  failureReason: string | null
+  failedAt: string | null
 }
 
 interface CapturedFailure {
@@ -346,6 +348,12 @@ function UploadRecordItem({ row }: { row: UploadRecordRow }) {
       {row.recordings != null && <span>{row.recordings} 段录音</span>}
     </p>
     <p className="mt-1 text-xs leading-5 text-text-3">{status.detail}</p>
+    {row.phase === 'Failed' && (row.failureReason || row.failedAt) && <p
+      className="mt-1 text-xs leading-5 text-text-3"
+    >
+      {row.failureReason && <span className="block break-words">失败原因：{row.failureReason}</span>}
+      {row.failedAt && <span className="block">失败时间 {formatTime(row.failedAt)}</span>}
+    </p>}
   </li>
 }
 
@@ -453,6 +461,8 @@ function noteUploadRecord(upload: NoteMaterialUpload, title: string, noteId: str
     phase: upload.hasConflict ? 'Conflict' : upload.phase,
     fileCount: upload.files.length,
     recordings: null,
+    failureReason: upload.failureReason ?? null,
+    failedAt: upload.failedAt ?? null,
   }
 }
 
@@ -471,6 +481,8 @@ function sourceUploadRecord(
     phase: source.phase,
     fileCount: null,
     recordings: source.recordings,
+    failureReason: source.failureReason ?? null,
+    failedAt: source.failedAt ?? null,
   }
 }
 

@@ -8074,6 +8074,9 @@ export interface components {
         NoteAsrSourceDto: {
             /** Format: date-time */
             createdAt: string;
+            /** Format: date-time */
+            failedAt?: string | null;
+            failureReason?: string | null;
             hasConflict: boolean;
             isCurrent: boolean;
             /** Format: uuid */
@@ -8569,6 +8572,9 @@ export interface components {
             currentVersionId?: string | null;
             /** Format: date-time */
             expiresAt: string;
+            /** Format: date-time */
+            failedAt?: string | null;
+            failureReason?: string | null;
             files: components["schemas"]["NoteMaterialUploadFileDto"][];
             hasConflict: boolean;
             isCurrent: boolean;

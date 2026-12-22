@@ -50,6 +50,12 @@ public sealed record NoteMaterialUploadDto(
     /// an edit time; clients must not substitute the upload/package timestamp.
     /// </summary>
     public DateTimeOffset? LastModifiedAt { get; init; }
+
+    /// <summary>Sanitized short reason supplied when an incomplete upload was stopped.</summary>
+    public string? FailureReason { get; init; }
+
+    /// <summary>Server time at which the incomplete upload entered Failed.</summary>
+    public DateTimeOffset? FailedAt { get; init; }
 }
 
 public sealed record NoteMaterialVersionDto(

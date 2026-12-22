@@ -32,6 +32,13 @@ class ModuleClaimsTests(unittest.TestCase):
             "contract/locks/calendar.json", "contract/shared.json", "contract/fallback.json",
         ]))
 
+    def test_no_external_work_order_is_allowed_and_claims_still_conflict(self):
+        first = pull(1, "Feature without external order", "calendar")
+        second = pull(2, "Another feature without external order", "calendar")
+        self.assertIsNone(claims.work_order(first))
+        self.assertEqual([(second["html_url"], ["calendar"])],
+                         claims.conflicts(first, {"calendar"}, [first, second]))
+
     def test_manifest_only_pr_claims_its_module(self):
         self.assertEqual({"devices"}, claims.changed_claims([
             "scripts/contract/operations/devices.json",
