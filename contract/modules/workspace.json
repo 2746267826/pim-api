@@ -168,11 +168,26 @@
       "RecycleBinItemRef": {
         "additionalProperties": false,
         "properties": {
+          "confirmRootFallback": {
+            "type": "boolean"
+          },
+          "confirmTagReuse": {
+            "type": "boolean"
+          },
           "domain": {
             "type": "string"
           },
           "expectedDeletedAt": {
             "format": "date-time",
+            "type": "string"
+          },
+          "expectedExistingTagId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "expectedRestoredName": {
+            "nullable": true,
             "type": "string"
           },
           "id": {
@@ -762,7 +777,27 @@
       "UnifiedRecycleBinRestoreItem": {
         "additionalProperties": false,
         "properties": {
+          "confirmRootFallback": {
+            "type": "boolean"
+          },
+          "confirmTagReuse": {
+            "type": "boolean"
+          },
           "domain": {
+            "type": "string"
+          },
+          "expectedDeletedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "expectedExistingTagId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "expectedRestoredName": {
+            "nullable": true,
             "type": "string"
           },
           "expectedRevision": {

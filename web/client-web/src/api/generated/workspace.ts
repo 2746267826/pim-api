@@ -459,9 +459,14 @@ export interface components {
             timestamp: string;
         };
         RecycleBinItemRef: {
+            confirmRootFallback?: boolean;
+            confirmTagReuse?: boolean;
             domain: string;
             /** Format: date-time */
             expectedDeletedAt: string;
+            /** Format: uuid */
+            expectedExistingTagId?: string | null;
+            expectedRestoredName?: string | null;
             /** Format: uuid */
             id: string;
         };
@@ -632,7 +637,14 @@ export interface components {
             timestamp: string;
         };
         UnifiedRecycleBinRestoreItem: {
+            confirmRootFallback?: boolean;
+            confirmTagReuse?: boolean;
             domain: string;
+            /** Format: date-time */
+            expectedDeletedAt?: string | null;
+            /** Format: uuid */
+            expectedExistingTagId?: string | null;
+            expectedRestoredName?: string | null;
             /** Format: uuid */
             expectedRevision?: string | null;
             /** Format: uuid */
