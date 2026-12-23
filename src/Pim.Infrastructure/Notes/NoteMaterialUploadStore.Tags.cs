@@ -217,12 +217,12 @@ public sealed partial class NoteMaterialUploadStore
                 alias.SourceDeletedAt is { } sourceDeletedAt)
             {
                 EnsureTagGeneration(sourceDeletedAt, expectedDeletedAt);
-                var target = ResolveActiveTagAlias(ledger, tagId)
+                var aliasTarget = ResolveActiveTagAlias(ledger, tagId)
                     ?? throw Conflict("标签合并目标已变化，请刷新回收站后重试");
-                return new NativeNoteTagRestorePreviewDto(tagId, target.Name,
+                return new NativeNoteTagRestorePreviewDto(tagId, aliasTarget.Name,
                     alias.AssociatedNoteCount, alias.AssociatedNoteCount,
-                    RecycledNoteCount(ledger, target.TagId), 0,
-                    target.TagId, target.Name, false);
+                    RecycledNoteCount(ledger, aliasTarget.TagId), 0,
+                    aliasTarget.TagId, aliasTarget.Name, false);
             }
             throw new DomainException(40401, "回收的标签不存在或已彻底删除");
         }
@@ -258,9 +258,9 @@ public sealed partial class NoteMaterialUploadStore
                 alias.SourceDeletedAt is { } sourceDeletedAt)
             {
                 EnsureTagGeneration(sourceDeletedAt, expectedDeletedAt);
-                var target = ResolveActiveTagAlias(ledger, tagId)
+                var aliasTarget = ResolveActiveTagAlias(ledger, tagId)
                     ?? throw Conflict("标签合并目标已变化，请刷新回收站后重试");
-                return new NativeNoteTagRecycleDto(target.TagId, target.Name,
+                return new NativeNoteTagRecycleDto(aliasTarget.TagId, aliasTarget.Name,
                     sourceDeletedAt, alias.AssociatedNoteCount, false);
             }
             throw new DomainException(40401, "回收的标签不存在或已彻底删除");

@@ -2580,7 +2580,7 @@ describe('NativeNotesPage', () => {
     page()
     await screen.findByText('课堂笔记')
     await userEvent.click(screen.getByRole('button', { name: '按标签浏览' }))
-    await userEvent.click(await screen.findByRole('button', { name: tag.name }))
+    await userEvent.click(await screen.findByRole('button', { name: new RegExp(tag.name) }))
 
     expect(await screen.findByRole('heading', { name: '标签：课程复习' })).toBeTruthy()
     expect(await screen.findByText('实际位置：课程 / 第一章')).toBeTruthy()
