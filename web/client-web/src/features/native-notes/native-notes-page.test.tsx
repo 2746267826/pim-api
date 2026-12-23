@@ -421,7 +421,6 @@ beforeEach(() => {
     return {
       tag: { tagId, name: '合成标签', noteCount: page.total, recycledNoteCount: 0, createdAt: '2026-11-01T10:00:00Z', updatedAt: '2026-11-01T10:00:00Z' },
       ...page,
-      folder: null,
       path: [],
       folders: [],
     }
@@ -2572,7 +2571,6 @@ describe('NativeNotesPage', () => {
         folderPath: [course, lesson],
         tags: [{ tagId, name: tag.name }],
       }],
-      folder: null,
       path: [],
       folders: [],
     })

@@ -46,15 +46,9 @@ export type NativeNoteTagAssignment = { noteId: string; tags: NativeNoteTagSumma
 export type NativeNoteDirectoryItemWithTags = NativeNoteDirectoryItem & {
   tags?: NativeNoteTagSummary[] | null
 }
-export type NativeNoteTagBrowsePage = {
+export type NativeNoteTagBrowsePage = Omit<NativeNoteDirectoryPage, 'items'> & {
   tag: NativeNoteTag
-  total: number
-  offset: number
   items: NativeNoteDirectoryItemWithTags[]
-  folder: null
-  path: []
-  folders: []
-  nextCursor?: string | null
 }
 export type NativeNoteFolderDeletePreview = {
   folderId: string
@@ -298,7 +292,7 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
       const path = "/api/v1/native-notes/tags/" + encodeURIComponent(tagId) +
         "/directory?" + query.toString()
       return apiGet<Omit<NativeNoteTagBrowsePage, 'folder' | 'path' | 'folders'>>(path, options)
-        .then((page) => ({ ...page, folder: null, path: [], folders: [] }))
+        .then((page) => ({ ...page, path: [], folders: [] }))
     }),
 
     folderDeletePreview: (folderId: string, signal?: AbortSignal) =>
