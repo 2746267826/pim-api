@@ -176,7 +176,7 @@ public sealed class RecycleBinPurgeService(
             .Select(item => new RecycleBinItemRef(
                 item.Domain?.Trim().ToLowerInvariant() ?? string.Empty,
                 item.Id,
-                item.ExpectedDeletedAt?.ToUniversalTime() ?? DateTimeOffset.MinValue,
+                item.ExpectedDeletedAt.ToUniversalTime(),
                 item.ConfirmRootFallback,
                 item.ExpectedRestoredName,
                 item.ConfirmTagReuse,
