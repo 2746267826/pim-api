@@ -34,13 +34,16 @@ public sealed class RecycleBinPurgeService(
     FileWriteService files,
     LocalFileStore localFiles,
     IAuditLogService audit,
-    ILogger<RecycleBinPurgeService>? logger = null)
+    ILogger<RecycleBinPurgeService>? logger = null,
+    NoteMaterialUploadStore? materials = null)
 {
     private static readonly TimeSpan OperationLease = TimeSpan.FromMinutes(5);
     private static readonly JsonSerializerOptions ReceiptJson = new(JsonSerializerDefaults.Web);
     private static readonly string[] Domains =
     [
         RecycleBinDomains.Note,
+        RecycleBinDomains.NoteTag,
+        RecycleBinDomains.NoteFolder,
         RecycleBinDomains.File,
         RecycleBinDomains.Task,
         RecycleBinDomains.Calendar
@@ -78,6 +81,27 @@ public sealed class RecycleBinPurgeService(
                 true,
                 false,
                 null)));
+        if (materials is not null)
+        {
+            all.AddRange((await materials.ListDeletedTagsAsync(UserId, ct))
+                .Where(item => Matches(term, item.Name,
+                    $"{item.AssociatedNoteCount}篇笔记"))
+                .Where(item => InRange(item.DeletedAt, deletedFrom, deletedTo))
+                .Select(item => new RecycleBinItemDto(
+                    item.TagId, RecycleBinDomains.NoteTag, "tag", item.Name,
+                    item.DeletedAt, "builtin", $"{item.AssociatedNoteCount}篇关联笔记",
+                    null, true, false, null)));
+            all.AddRange((await materials.ListDeletedFoldersAsync(UserId, ct))
+                .Where(item => Matches(term, item.Name,
+                    $"{item.FolderCount}个目录 {item.NoteCount}篇笔记"))
+                .Where(item => InRange(item.DeletedAt, deletedFrom, deletedTo))
+                .Select(item => new RecycleBinItemDto(
+                    item.FolderId, RecycleBinDomains.NoteFolder, "folder", item.Name,
+                    item.DeletedAt, "builtin",
+                    $"{item.FolderCount}个目录，{item.NoteCount}篇笔记",
+                    null, true, item.Pending,
+                    item.Pending ? "文件夹删除仍在完成，请重试" : null)));
+        }
 
         var fileRows = await db.Set<FileItemEntity>()
             .AsNoTracking()
@@ -152,7 +176,11 @@ public sealed class RecycleBinPurgeService(
             .Select(item => new RecycleBinItemRef(
                 item.Domain?.Trim().ToLowerInvariant() ?? string.Empty,
                 item.Id,
-                item.ExpectedDeletedAt.ToUniversalTime()))
+                item.ExpectedDeletedAt?.ToUniversalTime() ?? DateTimeOffset.MinValue,
+                item.ConfirmRootFallback,
+                item.ExpectedRestoredName,
+                item.ConfirmTagReuse,
+                item.ExpectedExistingTagId))
             .DistinctBy(item => (item.Domain, item.Id))
             .ToArray();
         if (unique.Length == 0)
@@ -489,8 +517,21 @@ public sealed class RecycleBinPurgeService(
             canonical
                 .Append(item.Domain).Append('|')
                 .Append(item.Id.ToString("D")).Append('|')
-                .Append(item.ExpectedDeletedAt.UtcTicks.ToString(CultureInfo.InvariantCulture))
-                .Append('\n');
+                .Append(item.ExpectedDeletedAt.UtcTicks.ToString(CultureInfo.InvariantCulture));
+            if (item.ConfirmRootFallback || item.ExpectedRestoredName is not null
+                || item.ConfirmTagReuse || item.ExpectedExistingTagId is not null)
+            {
+                canonical
+                    .Append("|restore-options|")
+                    .Append(item.ConfirmRootFallback ? '1' : '0').Append('|')
+                    .Append(item.ConfirmTagReuse ? '1' : '0').Append('|')
+                    .Append(item.ExpectedRestoredName is null
+                        ? "-"
+                        : Convert.ToBase64String(Encoding.UTF8.GetBytes(item.ExpectedRestoredName)))
+                    .Append('|')
+                    .Append(item.ExpectedExistingTagId?.ToString("D") ?? "-");
+            }
+            canonical.Append('\n');
         }
 
         return Convert.ToHexString(SHA256.HashData(
@@ -521,11 +562,51 @@ public sealed class RecycleBinPurgeService(
         return item.Domain switch
         {
             RecycleBinDomains.Note => await ExecuteNoteAsync(action, restore, restoreAsCopy, index, item, ct),
+            RecycleBinDomains.NoteTag => await ExecuteNoteTagAsync(action, restore, index, item, ct),
+            RecycleBinDomains.NoteFolder => await ExecuteNoteFolderAsync(action, restore, index, item, ct),
             RecycleBinDomains.File => await ExecuteFileAsync(action, restore, restoreAsCopy, index, item, ct),
             RecycleBinDomains.Task or RecycleBinDomains.Calendar =>
                 await ExecuteCalendarAsync(action, restore, restoreAsCopy, index, item, ct),
             _ => throw new DomainException(40001, "不支持的回收站领域")
         };
+    }
+
+    private async Task<RecycleBinItemResultDto> ExecuteNoteTagAsync(
+        string action, bool restore, int index, RecycleBinItemRef item, CancellationToken ct)
+    {
+        if (materials is null)
+            throw new DomainException(50301, "标签存储当前不可用");
+        var title = await TagTitleAsync(item.Id, ct);
+        if (restore)
+        {
+            var restored = await materials.RestoreTagAsync(UserId, item.Id,
+                item.ExpectedDeletedAt, ct, item.ConfirmTagReuse,
+                item.ExpectedExistingTagId);
+            return Success(index, RecycleBinDomains.NoteTag, restored.TagId,
+                restored.Name, action, "builtin", "标签及仍存在笔记的关系已恢复");
+        }
+        var deleted = await materials.PurgeTagAsync(UserId, item.Id,
+            item.ExpectedDeletedAt, ct);
+        return Success(index, RecycleBinDomains.NoteTag, item.Id, title, action,
+            "builtin", deleted ? "标签及回收关系清单已永久删除" : "标签已永久删除，无需重复提交");
+    }
+
+    private async Task<RecycleBinItemResultDto> ExecuteNoteFolderAsync(
+        string action, bool restore, int index, RecycleBinItemRef item, CancellationToken ct)
+    {
+        var title = await FolderTitleAsync(item.Id, ct);
+        if (restore)
+        {
+            var restored = await notes.RestoreFolderAsync(UserId, item.Id,
+                item.ExpectedDeletedAt, item.ConfirmRootFallback, ct: ct,
+                expectedRestoredName: item.ExpectedRestoredName);
+            return Success(index, RecycleBinDomains.NoteFolder, restored.FolderId,
+                restored.Name, action, "builtin", "文件夹子树及笔记已恢复");
+        }
+        var deleted = await notes.PurgeFolderAsync(UserId, item.Id,
+            item.ExpectedDeletedAt, ct);
+        return Success(index, RecycleBinDomains.NoteFolder, item.Id, title, action,
+            "builtin", deleted ? "文件夹子树及其中回收笔记已永久删除" : "文件夹已永久删除，无需重复提交");
     }
 
     private async Task<RecycleBinItemResultDto> ExecuteNoteAsync(
@@ -871,6 +952,8 @@ public sealed class RecycleBinPurgeService(
             return item.Domain switch
             {
                 RecycleBinDomains.Note => await NoteTitleAsync(item.Id, ct),
+                RecycleBinDomains.NoteTag => await TagTitleAsync(item.Id, ct),
+                RecycleBinDomains.NoteFolder => await FolderTitleAsync(item.Id, ct),
                 RecycleBinDomains.File => await db.Set<FileItemEntity>()
                     .Where(row => row.Id == item.Id && row.Provider != null && row.Provider.UserId == UserId)
                     .Select(row => row.Name)
@@ -892,6 +975,18 @@ public sealed class RecycleBinPurgeService(
         (await notes.ListDeletedAsync(UserId, ct))
             .FirstOrDefault(item => item.NoteId == id)?.Title
         ?? "未知笔记";
+
+    private async Task<string> TagTitleAsync(Guid id, CancellationToken ct) =>
+        materials is null
+            ? "未知标签"
+            : (await materials.ListDeletedTagsAsync(UserId, ct))
+                .FirstOrDefault(item => item.TagId == id)?.Name ?? "未知标签";
+
+    private async Task<string> FolderTitleAsync(Guid id, CancellationToken ct) =>
+        materials is null
+            ? "未知文件夹"
+            : (await materials.ListDeletedFoldersAsync(UserId, ct))
+                .FirstOrDefault(item => item.FolderId == id)?.Name ?? "未知文件夹";
 
     private static RecycleBinItemDto CalendarItem(CalendarRecycleBinItem item)
     {
@@ -966,6 +1061,8 @@ public sealed class RecycleBinPurgeService(
         var value = domain.Trim().ToLowerInvariant();
         return value is RecycleBinDomains.All
             or RecycleBinDomains.Note
+            or RecycleBinDomains.NoteTag
+            or RecycleBinDomains.NoteFolder
             or RecycleBinDomains.File
             or RecycleBinDomains.Task
             or RecycleBinDomains.Calendar

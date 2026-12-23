@@ -40,6 +40,131 @@ public sealed class NativeNoteRecycleService(
     public Task<IReadOnlyList<NativeNoteDeletedItem>> ListDeletedAsync(Guid owner,
         CancellationToken ct = default) => materials.ListDeletedAsync(owner, ct);
 
+    public async Task ResumePendingFolderDeletesAsync(Guid owner,
+        CancellationToken ct = default)
+    {
+        var pendingFolders = (await materials.ListDeletedFoldersAsync(owner, ct))
+            .Where(folder => folder.Pending)
+            .Select(folder => folder.FolderId)
+            .ToArray();
+        foreach (var folderId in pendingFolders)
+        {
+            try
+            {
+                await SoftDeleteFolderAsync(owner, folderId, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception error)
+            {
+                logger?.LogWarning(error,
+                    "Unable to resume pending native-note folder deletion {FolderId}", folderId);
+            }
+        }
+    }
+
+    public async Task<NativeNoteFolderRecycleDto> SoftDeleteFolderAsync(Guid owner,
+        Guid folderId, CancellationToken ct = default,
+        string? expectedPreviewToken = null)
+    {
+        var folder = await materials.DeleteFolderTreeAsync(owner, folderId, ct,
+            expectedPreviewToken);
+        var noteIds = await materials.GetDeletedFolderNoteIdsAsync(owner, folderId,
+            folder.DeletedAt, ct);
+        foreach (var noteId in noteIds)
+        {
+            try
+            {
+                await SoftDeleteAsync(owner, noteId, ct);
+            }
+            catch (DomainException error) when (error.ErrorCode == 40401)
+            {
+                // A note permanently deleted after the folder snapshot no longer has work to stop.
+            }
+        }
+        return await materials.CompleteFolderDeleteAsync(owner, folderId,
+            folder.DeletedAt, ct);
+    }
+
+    public Task<NativeNoteFolderRestorePreviewDto> GetFolderRestorePreviewAsync(
+        Guid owner, Guid folderId, DateTimeOffset expectedDeletedAt,
+        CancellationToken ct = default) =>
+        materials.GetFolderRestorePreviewAsync(owner, folderId, expectedDeletedAt, ct);
+
+    public async Task<NativeNoteFolderRecycleDto> RestoreFolderAsync(Guid owner,
+        Guid folderId, DateTimeOffset expectedDeletedAt, bool confirmRootFallback,
+        CancellationToken ct = default, string? expectedRestoredName = null)
+    {
+        NativeNoteFolderRestorePreviewDto preview;
+        try
+        {
+            preview = await materials.GetFolderRestorePreviewAsync(owner, folderId,
+                expectedDeletedAt, ct);
+        }
+        catch (DomainException error) when (error.ErrorCode == 40401)
+        {
+            // A retry after a successful restore reaches the active folder. Let the store
+            // return its idempotent result while still rejecting a purged folder.
+            return await materials.RestoreFolderTreeAsync(owner, folderId,
+                expectedDeletedAt, confirmRootFallback, ct, expectedRestoredName);
+        }
+        if (preview.ParentMissing && !confirmRootFallback)
+            throw new DomainException(40901, "原上级目录已不存在，请确认恢复到根目录");
+        if (!preview.ParentMissing && confirmRootFallback)
+            throw new DomainException(40901, "原上级目录状态已变化，请刷新恢复预览后重试");
+        var proposedName = preview.ProposedName ?? preview.Name;
+        if (preview.NameWillChange && expectedRestoredName is null)
+            throw new DomainException(40901, "目标目录名称冲突，请确认恢复后名称");
+        if (expectedRestoredName is not null &&
+            !string.Equals(expectedRestoredName, proposedName, StringComparison.Ordinal))
+            throw new DomainException(40901, "目标目录名称已变化，请刷新预览后重新确认");
+
+        var noteIds = await materials.GetDeletedFolderNoteIdsAsync(owner, folderId,
+            expectedDeletedAt, ct);
+        var deleted = (await materials.ListDeletedAsync(owner, ct))
+            .Where(item => noteIds.Contains(item.NoteId))
+            .ToDictionary(item => item.NoteId, item => item.DeletedAt);
+        foreach (var noteId in noteIds)
+        {
+            try
+            {
+                await RestoreFolderNoteAsync(owner, noteId,
+                    deleted.GetValueOrDefault(noteId), ct);
+            }
+            catch (DomainException error) when (error.ErrorCode == 40401)
+            {
+                // Permanently purged notes are intentionally omitted from the restored tree.
+            }
+        }
+        return await materials.RestoreFolderTreeAsync(owner, folderId,
+            expectedDeletedAt, confirmRootFallback, ct, expectedRestoredName);
+    }
+
+    public async Task<bool> PurgeFolderAsync(Guid owner, Guid folderId,
+        DateTimeOffset expectedDeletedAt, CancellationToken ct = default)
+    {
+        var folder = (await materials.ListDeletedFoldersAsync(owner, ct))
+            .FirstOrDefault(item => item.FolderId == folderId);
+        if (folder?.Pending == true)
+            throw new DomainException(40901,
+                "文件夹删除仍在完成，请稍后刷新回收站再永久删除");
+
+        var noteIds = await materials.GetDeletedFolderNoteIdsAsync(owner, folderId,
+            expectedDeletedAt, ct);
+        var deleted = (await materials.ListDeletedAsync(owner, ct))
+            .Where(item => noteIds.Contains(item.NoteId))
+            .ToDictionary(item => item.NoteId, item => item.DeletedAt);
+        foreach (var noteId in noteIds)
+        {
+            if (deleted.TryGetValue(noteId, out var deletedAt))
+                await PurgeAsync(owner, noteId, deletedAt, ct);
+        }
+        return await materials.PurgeFolderTreeAsync(owner, folderId,
+            expectedDeletedAt, ct);
+    }
+
     public Task<NativeNoteDeletedItem> SoftDeleteAsync(Guid owner, Guid noteId,
         CancellationToken ct = default)
         => SoftDeleteAsync(owner, noteId, null, ct);
@@ -98,19 +223,33 @@ public sealed class NativeNoteRecycleService(
     public Task<NativeNoteRecycleResult> RestoreAsync(Guid owner, Guid noteId,
         DateTimeOffset? expectedDeletedAt = null,
         CancellationToken ct = default)
-        => RestoreAsync(owner, noteId, expectedDeletedAt, null, ct);
+        => RestoreAsync(owner, noteId, expectedDeletedAt, null, ct,
+            preserveFolderAssignment: false);
 
     internal Task<NativeNoteRecycleResult> RestoreAsync(Guid owner, Guid noteId,
         DateTimeOffset? expectedDeletedAt, Guid? expectedRevision, CancellationToken ct)
+        => RestoreAsync(owner, noteId, expectedDeletedAt, expectedRevision, ct,
+            preserveFolderAssignment: false);
+
+    private Task<NativeNoteRecycleResult> RestoreFolderNoteAsync(Guid owner, Guid noteId,
+        DateTimeOffset? expectedDeletedAt, CancellationToken ct)
+        => RestoreAsync(owner, noteId, expectedDeletedAt, null, ct,
+            preserveFolderAssignment: true);
+
+    private Task<NativeNoteRecycleResult> RestoreAsync(Guid owner, Guid noteId,
+        DateTimeOffset? expectedDeletedAt, Guid? expectedRevision, CancellationToken ct,
+        bool preserveFolderAssignment)
         => AdvisoryLock.RunAsync(
             db,
             LockKey(owner, noteId),
-            () => RestoreCoreAsync(owner, noteId, expectedDeletedAt, expectedRevision, ct),
+            () => RestoreCoreAsync(owner, noteId, expectedDeletedAt, expectedRevision,
+                preserveFolderAssignment, ct),
             ct);
 
     private async Task<NativeNoteRecycleResult> RestoreCoreAsync(Guid owner, Guid noteId,
         DateTimeOffset? expectedDeletedAt,
         Guid? expectedRevision,
+        bool preserveFolderAssignment,
         CancellationToken ct)
     {
         var deleted = await materials.GetDeletedAsync(owner, noteId, expectedRevision, ct);
@@ -119,6 +258,8 @@ public sealed class NativeNoteRecycleService(
             if (!await IsActiveNoteAsync(owner, noteId, ct))
                 throw new DomainException(40401, "笔记不存在或已永久删除");
 
+            if (!preserveFolderAssignment)
+                await materials.DetachRestoredNoteFromDeletedFolderAsync(owner, noteId, ct);
             if (processingService is not null)
                 await processingService.MarkRestoredAsync(owner, noteId, ct);
             return new NativeNoteRecycleResult(noteId, "笔记", false, "笔记已在笔记库中，无需重复恢复");
@@ -159,6 +300,9 @@ public sealed class NativeNoteRecycleService(
                 null));
             await db.SaveChangesAsync(ct);
         }
+
+        if (!preserveFolderAssignment)
+            await materials.DetachRestoredNoteFromDeletedFolderAsync(owner, noteId, ct);
 
         await AbandonPendingIntentAsync(owner, noteId, deleted.DeletedAt, ct);
         if (processingService is not null)

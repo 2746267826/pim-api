@@ -5,6 +5,7 @@ using Pim.Core.Common;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Notes;
+using Pim.Infrastructure.Auth;
 using Pim.Module.Calendar.DTOs;
 using Pim.Module.Calendar.Services;
 using Pim.Module.Files.Providers.Local;
@@ -61,10 +62,14 @@ public sealed class UnifiedRecycleBinService(
     CalendarRecycleBinService calendar,
     FileOperationService fileOperations,
     FileWriteService files,
-    ILogger<UnifiedRecycleBinService> logger)
+    ILogger<UnifiedRecycleBinService> logger,
+    NativeNoteRecycleService noteRecycle,
+    NoteMaterialUploadStore materials,
+    ICurrentUserService currentUser)
 {
     private const int MaxPageSize = 100;
     private const int NotePageSize = 50;
+    private Guid UserId => currentUser.UserId ?? throw new DomainException(40101, "请先登录");
 
     public async Task<UnifiedRecycleBinPageDto> ListAsync(string? domain, string? search,
         int page, int pageSize, CancellationToken ct)
@@ -100,8 +105,13 @@ public sealed class UnifiedRecycleBinService(
             || request.Items.Any(item => item is null || string.IsNullOrWhiteSpace(item.Domain)
                 || string.IsNullOrWhiteSpace(item.Type) || item.Id == Guid.Empty
                 || (item.Domain.Equals("notes", StringComparison.OrdinalIgnoreCase)
+                    && item.Type.Equals("note", StringComparison.OrdinalIgnoreCase)
                     && (!item.RequestId.HasValue || item.RequestId == Guid.Empty
                         || !item.ExpectedRevision.HasValue || item.ExpectedRevision == Guid.Empty))
+                || (item.Domain.Equals("notes", StringComparison.OrdinalIgnoreCase)
+                    && (item.Type.Equals("tag", StringComparison.OrdinalIgnoreCase)
+                        || item.Type.Equals("folder", StringComparison.OrdinalIgnoreCase))
+                    && !item.ExpectedDeletedAt.HasValue)
                 || (item.Domain.Equals("calendar", StringComparison.OrdinalIgnoreCase)
                     || item.Domain.Equals("tasks", StringComparison.OrdinalIgnoreCase))
                     && (!item.RequestId.HasValue || item.RequestId == Guid.Empty)))
@@ -112,13 +122,18 @@ public sealed class UnifiedRecycleBinService(
         if (identities.Distinct(StringComparer.Ordinal).Count() != identities.Length)
             throw new DomainException(40001, "同一批恢复请求不能重复包含相同回收项");
 
-        var results = new List<UnifiedRecycleBinRestoreResultDto>(request.Items.Count);
-        foreach (var item in request.Items)
+        var executionOrder = request.Items
+            .Select((item, index) => (Item: item, Index: index))
+            .OrderBy(entry => IsFolderRestore(entry.Item) ? 0 : 1)
+            .ThenBy(entry => entry.Index)
+            .ToArray();
+        var results = new UnifiedRecycleBinRestoreResultDto[request.Items.Count];
+        foreach (var (item, index) in executionOrder)
         {
             ct.ThrowIfCancellationRequested();
             try
             {
-                results.Add(await RestoreOneAsync(item, ct));
+                results[index] = await RestoreOneAsync(item, ct);
             }
             catch (NativeNoteMcpOperationException error)
             {
@@ -128,8 +143,8 @@ public sealed class UnifiedRecycleBinService(
                 logger.LogWarning(
                     "Recycle-bin note restore ended in {OperationStatus} with code {ErrorCode}: {FailureReason}",
                     status, error.ErrorCode, SafeFailureReason(error.Message, error.ErrorCode));
-                results.Add(new UnifiedRecycleBinRestoreResultDto(
-                    item.Domain, item.Type, item.Id, status, error.Message));
+                results[index] = new UnifiedRecycleBinRestoreResultDto(
+                    item.Domain, item.Type, item.Id, status, error.Message);
             }
             catch (DomainException error)
             {
@@ -147,9 +162,9 @@ public sealed class UnifiedRecycleBinService(
                     "Recycle-bin restore failed for {Domain}/{ItemType} with code {ErrorCode}: {FailureReason}",
                     item.Domain, item.Type, error.ErrorCode,
                     SafeFailureReason(error.Message, error.ErrorCode));
-                results.Add(new UnifiedRecycleBinRestoreResultDto(
+                results[index] = new UnifiedRecycleBinRestoreResultDto(
                     item.Domain, item.Type, item.Id,
-                    status, error.Message));
+                    status, error.Message);
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
@@ -157,13 +172,17 @@ public sealed class UnifiedRecycleBinService(
                     "Recycle-bin restore failed for {Domain}/{ItemType} ({FailureType}): {FailureReason}",
                     item.Domain, item.Type, error.GetType().Name,
                     SafeFailureReason(error.Message, 500));
-                results.Add(new UnifiedRecycleBinRestoreResultDto(
-                    item.Domain, item.Type, item.Id, "failed", "恢复失败，请稍后重试"));
+                results[index] = new UnifiedRecycleBinRestoreResultDto(
+                    item.Domain, item.Type, item.Id, "failed", "恢复失败，请稍后重试");
             }
         }
 
         return new UnifiedRecycleBinRestoreResponse(results);
     }
+
+    private static bool IsFolderRestore(UnifiedRecycleBinRestoreItem item) =>
+        item.Domain.Equals("notes", StringComparison.OrdinalIgnoreCase) &&
+        item.Type.Equals("folder", StringComparison.OrdinalIgnoreCase);
 
     private async Task<UnifiedRecycleBinRestoreResultDto> RestoreOneAsync(
         UnifiedRecycleBinRestoreItem item, CancellationToken ct)
@@ -172,6 +191,20 @@ public sealed class UnifiedRecycleBinService(
         var type = item.Type.Trim().ToLowerInvariant();
         switch (domain)
         {
+            case "notes" when type == "tag":
+                var restoredTag = await materials.RestoreTagAsync(UserId, item.Id,
+                    item.ExpectedDeletedAt, ct, item.ConfirmTagReuse,
+                    item.ExpectedExistingTagId);
+                return new(domain, type, item.Id, "succeeded",
+                    $"标签已恢复，补回{restoredTag.AssociatedNoteCount}篇笔记的关系");
+
+            case "notes" when type == "folder":
+                var restoredFolder = await noteRecycle.RestoreFolderAsync(UserId,
+                    item.Id, item.ExpectedDeletedAt!.Value, item.ConfirmRootFallback, ct,
+                    item.ExpectedRestoredName);
+                return new(domain, type, item.Id, "succeeded",
+                    $"文件夹“{restoredFolder.Name}”及其子目录已恢复");
+
             case "notes" when type == "note":
                 if (item.RequestId is not { } requestId || requestId == Guid.Empty)
                     throw new DomainException(40001, "恢复笔记需要稳定的 requestId");
@@ -234,6 +267,7 @@ public sealed class UnifiedRecycleBinService(
     private async Task<IReadOnlyList<UnifiedRecycleBinItemDto>> ListNotesAsync(
         CancellationToken ct)
     {
+        await noteRecycle.ResumePendingFolderDeletesAsync(UserId, ct);
         var items = new List<UnifiedRecycleBinItemDto>();
         var offset = 0;
         int total;
@@ -247,6 +281,17 @@ public sealed class UnifiedRecycleBinService(
                 ExpectedDeletedAt: note.RecycledAt)));
             offset += page.Items.Count;
         } while (offset < total);
+
+        items.AddRange((await materials.ListDeletedTagsAsync(UserId, ct))
+            .Select(tag => new UnifiedRecycleBinItemDto(
+                "notes", "tag", tag.TagId, tag.Name, tag.DeletedAt, null,
+                "native", tag.AssociatedNoteCount, null,
+                ExpectedDeletedAt: tag.DeletedAt)));
+        items.AddRange((await materials.ListDeletedFoldersAsync(UserId, ct))
+            .Select(folder => new UnifiedRecycleBinItemDto(
+                "notes", "folder", folder.FolderId, folder.Name, folder.DeletedAt,
+                null, "native", folder.FolderCount + folder.NoteCount, null,
+                ExpectedDeletedAt: folder.DeletedAt)));
 
         return items;
     }
@@ -356,7 +401,12 @@ public sealed record UnifiedRecycleBinRestoreItem(
     Guid Id,
     Guid? ExpectedRevision = null,
     Guid? RequestId = null,
-    bool RestoreAsCopy = false);
+    bool RestoreAsCopy = false,
+    DateTimeOffset? ExpectedDeletedAt = null,
+    bool ConfirmRootFallback = false,
+    bool ConfirmTagReuse = false,
+    string? ExpectedRestoredName = null,
+    Guid? ExpectedExistingTagId = null);
 
 public sealed record UnifiedRecycleBinRestoreResponse(
     IReadOnlyList<UnifiedRecycleBinRestoreResultDto> Results);

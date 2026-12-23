@@ -5,7 +5,35 @@ import type { components } from '@/api/generated/workspace'
 
 export type UnifiedRecycleBinItem = components['schemas']['UnifiedRecycleBinItemDto']
 export type UnifiedRecycleBinPage = components['schemas']['UnifiedRecycleBinPageDto']
-export type UnifiedRecycleBinRestoreItem = components['schemas']['UnifiedRecycleBinRestoreItem']
+export type UnifiedRecycleBinRestoreItem = components['schemas']['UnifiedRecycleBinRestoreItem'] & {
+  expectedDeletedAt?: string
+  confirmRootFallback?: boolean
+  confirmTagReuse?: boolean
+  expectedRestoredName?: string | null
+  expectedExistingTagId?: string | null
+}
+export type NativeNoteFolderRestorePreview = {
+  folderId: string
+  name: string
+  targetParentFolderId: string | null
+  targetPath: Array<{ folderId: string; name: string }>
+  folderCount: number
+  noteCount: number
+  parentMissing: boolean
+  nameWillChange: boolean
+  proposedName: string | null
+}
+export type NativeNoteTagRestorePreview = {
+  tagId: string
+  name: string
+  associatedNoteCount: number
+  remainingNoteCount: number
+  recycledNoteCount: number
+  additionalAssociationCount: number
+  existingTagId: string | null
+  existingTagName: string | null
+  requiresReuseConfirmation: boolean
+}
 export type UnifiedRecycleBinRestoreResult = components['schemas']['UnifiedRecycleBinRestoreResultDto']
 export type UnifiedRecycleBinRestoreResponse = components['schemas']['UnifiedRecycleBinRestoreResponse']
 export type RecycleBinPurgeRequest = components['schemas']['RecycleBinPurgeRequest']
@@ -35,6 +63,34 @@ export function restoreUnifiedRecycleBin(
   items: UnifiedRecycleBinRestoreItem[],
 ): Promise<UnifiedRecycleBinRestoreResponse> {
   return apiPost<UnifiedRecycleBinRestoreResponse>('/api/v1/recycle-bin/restore', { items })
+}
+
+export function getNativeNoteFolderRestorePreview(
+  folderId: string,
+  expectedDeletedAt: string,
+  signal?: AbortSignal,
+  browserSession?: BrowserRequestSession,
+): Promise<NativeNoteFolderRestorePreview> {
+  const query = new URLSearchParams({ expectedDeletedAt })
+  return apiGet<NativeNoteFolderRestorePreview>(
+    '/api/v1/native-notes/folders/' + encodeURIComponent(folderId) +
+      '/restore-preview?' + query.toString(),
+    { signal, browserSession, cache: 'no-store' },
+  )
+}
+
+export function getNativeNoteTagRestorePreview(
+  tagId: string,
+  expectedDeletedAt: string,
+  signal?: AbortSignal,
+  browserSession?: BrowserRequestSession,
+): Promise<NativeNoteTagRestorePreview> {
+  const query = new URLSearchParams({ expectedDeletedAt })
+  return apiGet<NativeNoteTagRestorePreview>(
+    '/api/v1/native-notes/tags/' + encodeURIComponent(tagId) +
+      '/restore-preview?' + query.toString(),
+    { signal, browserSession, cache: 'no-store' },
+  )
 }
 
 export function purgeUnifiedRecycleBin(

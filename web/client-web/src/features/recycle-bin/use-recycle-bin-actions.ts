@@ -19,6 +19,12 @@ type RestoreTarget = { item: UnifiedRecycleBinItem; request: UnifiedRecycleBinRe
 type PurgeTarget = { item: UnifiedRecycleBinItem; request: RecycleBinPurgeRequest['items'][number] }
 type RestoreEntry = RestoreTarget & { result: UnifiedRecycleBinRestoreResult }
 type PurgeEntry = PurgeTarget & { result: RecycleBinItemResult }
+type RestoreOptions = {
+  confirmRootFallbackIds?: ReadonlySet<string>
+  confirmTagReuseIds?: ReadonlySet<string>
+  expectedRestoredNames?: ReadonlyMap<string, string>
+  expectedExistingTagIds?: ReadonlyMap<string, string>
+}
 type Submission =
   | { action: 'restore'; targets: RestoreTarget[]; preserveFeedback: boolean }
   | { action: 'purge'; targets: PurgeTarget[]; operationId: string; preserveFeedback: boolean }
@@ -33,7 +39,11 @@ function sameDeletion(a: UnifiedRecycleBinItem, b: UnifiedRecycleBinItem) {
 }
 
 export function purgeTarget(item: UnifiedRecycleBinItem): PurgeTarget | null {
-  const domain = purgeDomains[item.domain]
+  const domain = item.domain === 'notes' && item.type === 'tag'
+    ? 'note_tag'
+    : item.domain === 'notes' && item.type === 'folder'
+      ? 'note_folder'
+      : purgeDomains[item.domain]
   const expectedDeletedAt = item.expectedDeletedAt ?? item.recycledAt
   if (!domain || !expectedDeletedAt) return null
   return { item, request: { domain, id: item.id, expectedDeletedAt } }
@@ -141,7 +151,7 @@ export function useRecycleBinActions(setSelected: Dispatch<SetStateAction<Map<st
     void run('purge', () => send({ action: 'purge', targets, operationId: crypto.randomUUID(), preserveFeedback: false }))
   }
 
-  function submitRestore(items: UnifiedRecycleBinItem[]) {
+  function submitRestore(items: UnifiedRecycleBinItem[], options: RestoreOptions = {}) {
     if (active.current || unknown || !items.length) return
     const targets: RestoreTarget[] = []
     const retries: RestoreEntry[] = []
@@ -159,6 +169,17 @@ export function useRecycleBinActions(setSelected: Dispatch<SetStateAction<Map<st
         domain: item.domain, type: item.type, id: item.id, requestId: crypto.randomUUID(),
       }
       if (item.domain === 'notes') request.expectedRevision = item.revision ?? undefined
+      if (item.domain === 'notes' && (item.type === 'tag' || item.type === 'folder')) {
+        request.expectedDeletedAt = item.expectedDeletedAt ?? item.recycledAt ?? undefined
+      }
+      if (item.domain === 'notes' && item.type === 'tag')
+        request.confirmTagReuse = options.confirmTagReuseIds?.has(item.id) ?? false
+      if (item.domain === 'notes' && item.type === 'tag')
+        request.expectedExistingTagId = options.expectedExistingTagIds?.get(item.id)
+      if (item.domain === 'notes' && item.type === 'folder') {
+        request.confirmRootFallback = options.confirmRootFallbackIds?.has(item.id) ?? false
+        request.expectedRestoredName = options.expectedRestoredNames?.get(item.id)
+      }
       targets.push({ item, request })
     }
     setRestoreBatch(items)
@@ -235,7 +256,7 @@ export function useRecycleBinActions(setSelected: Dispatch<SetStateAction<Map<st
     for (const entry of entries) {
       if (signal.aborted) return
       if (entry.result.status === 'source_pending' || !canRetryRestore(entry)) continue
-      const request = entry.item.domain === 'notes'
+      const request = entry.item.domain === 'notes' && entry.item.type === 'note'
         ? await prepareNoteRetry(entry)
         : { ...entry.request, requestId: crypto.randomUUID() }
       if (request) targets.push({ item: entry.item, request })

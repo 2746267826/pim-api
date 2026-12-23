@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useBlocker, useNavigate, useSearchParams } from 'react-router'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
-import { ChevronRight, FilePlus2, FolderPlus, Home, Mic, MoreHorizontal, RefreshCw, Search, Sparkles, Upload } from 'lucide-react'
+import { ChevronRight, FilePlus2, FolderPlus, Home, Mic, MoreHorizontal, RefreshCw, Search, Sparkles, Tag, Upload } from 'lucide-react'
 import { Button, Card, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, EmptyState, InlineAlert, Input, PageHeader, Segmented, Skeleton } from '@/components/ui'
 import { ApiError, type BrowserRequestSession } from '@/api/client'
 import { getApiBase } from '@/lib/apiBase'
@@ -18,7 +18,12 @@ import {
   type NoteSearchTargetStatus,
 } from '@/features/search/note-result-target'
 import { groupNoteLibrary, type NoteLibraryEntry, type NoteLibraryOrder } from './library-model'
-import { bindNativeNotesApi, type NativeNoteFolder } from './api'
+import {
+  bindNativeNotesApi,
+  type NativeNoteFolder,
+  type NativeNoteTag,
+  type NativeNoteTagRenamePreview,
+} from './api'
 import { allowedFolderParents, folderPathLabel } from './folder-model'
 import { createMaterialId, type NoteMaterialUpload } from './material-model'
 import { assertAndroidNotePackageSize, importAndroidNotePackage } from './material-package'
@@ -115,6 +120,13 @@ type DirectoryDialogInit =
   | { kind: 'move-folder'; folder: NativeNoteFolder }
   | { kind: 'move-note'; note: NoteLibraryEntry }
 
+type OrganizationDialogState =
+  | { kind: 'tags' }
+  | { kind: 'note-tags'; note: NoteLibraryEntry }
+  | { kind: 'folder-delete'; folder: NativeNoteFolder }
+  | { kind: 'tag-rename'; tag: NativeNoteTag }
+  | { kind: 'tag-delete'; tag: NativeNoteTag }
+
 function isUsableDirectoryFocusTarget(element: HTMLElement | null): element is HTMLElement {
   if (!element || !element.isConnected) return false
   if (element.hasAttribute('disabled') || element.getAttribute('aria-disabled') === 'true') return false
@@ -161,7 +173,8 @@ function Workspace({
   const qc = useQueryClient()
   const [params, setParams] = useSearchParams()
   const [search, setSearch] = useState('')
-  const [order, setOrder] = useState<NoteLibraryOrder>('modified')
+  const [directoryOrder, setDirectoryOrder] = useState<NoteLibraryOrder>('modified')
+  const [tagOrder, setTagOrder] = useState<NoteLibraryOrder>('modified')
   const [expandedStatus, setExpandedStatus] = useState<string[]>([])
   const [newFolderName, setNewFolderName] = useState('')
   const [newFolderId, setNewFolderId] = useState('')
@@ -172,6 +185,11 @@ function Workspace({
   const [directoryDialog, setDirectoryDialog] = useState<DirectoryDialogState | null>(null)
   const [dialogError, setDialogError] = useState('')
   const [objectMenu, setObjectMenu] = useState<ObjectMenuState | null>(null)
+  const [organizationDialog, setOrganizationDialog] = useState<OrganizationDialogState | null>(null)
+  const [tagNamesDraft, setTagNamesDraft] = useState('')
+  const [tagNameDraft, setTagNameDraft] = useState('')
+  const [mergeTagConfirmed, setMergeTagConfirmed] = useState(false)
+  const [mergeTagPreview, setMergeTagPreview] = useState<NativeNoteTagRenamePreview | null>(null)
   const [uploadRecordsTarget, setUploadRecordsTarget] = useState<UploadRecordsTarget | null>(null)
   const objectMenuRef = useRef<HTMLDivElement>(null)
   const directoryDialogSequenceRef = useRef(0)
@@ -217,6 +235,8 @@ function Workspace({
   const selectedNoteId = params.get('note') ?? compatibleNoteId
   const selectedVersionId = canViewVersions ? params.get('version') ?? '' : ''
   const currentFolderId = params.get('folder') ?? ''
+  const currentTagId = params.get('tag') ?? ''
+  const order = currentTagId ? tagOrder : directoryOrder
   const includeDescendants = !params.has('subtree') || params.get('subtree') !== '0'
   const noteSearchTarget = useMemo(() => parseNoteSearchTarget(params), [params])
   const [searchTargetStatus, setSearchTargetStatus] = useState<NoteSearchTargetStatus>('idle')
@@ -241,6 +261,7 @@ function Workspace({
       next.set('folder', folderId)
       if (!descendants) next.set('subtree', '0')
     }
+    if (currentTagId) next.set('tag', currentTagId)
     return next
   }
 
@@ -345,10 +366,18 @@ function Workspace({
   const sources = useInfiniteQuery({
     // 目录接口同样按所选顺序在整组可见笔记上排好后分页；切换排序必须重新取页，
     // 不能只重排已加载集合。
-    queryKey: ['native-notes', ownerId, serverBinding, 'directory', currentFolderId, includeDescendants, order],
+    queryKey: ['native-notes', ownerId, serverBinding, 'directory', currentFolderId, includeDescendants, currentTagId, order],
     // 首屏无游标；后页沿服务端 nextCursor 续读（旧服务端无游标时才退回 offset）。
-    queryFn: ({ pageParam, signal }) =>
-      requestApi.directory(
+    queryFn: ({ pageParam, signal }) => currentTagId
+      ? requestApi.taggedNotes(
+        currentTagId,
+        pageParam.offset,
+        50,
+        order === 'created' ? 'recent_created' : 'recent_edited',
+        pageParam.cursor,
+        signal,
+      )
+      : requestApi.directory(
         currentFolderId || null,
         currentFolderId ? includeDescendants : false,
         pageParam.offset,
@@ -385,6 +414,18 @@ function Workspace({
     queryKey: ['native-notes', ownerId, serverBinding, 'folders'],
     queryFn: ({ signal }) => requestApi.folders(signal),
   })
+  const tagIndex = useQuery({
+    queryKey: ['native-notes', ownerId, serverBinding, 'tags'],
+    queryFn: ({ signal }) => requestApi.tags(signal),
+  })
+  const deletingFolderId = organizationDialog?.kind === 'folder-delete'
+    ? organizationDialog.folder.folderId
+    : ''
+  const folderDeletePreview = useQuery({
+    queryKey: ['native-notes', ownerId, serverBinding, 'folder-delete-preview', deletingFolderId],
+    queryFn: ({ signal }) => requestApi.folderDeletePreview(deletingFolderId, signal),
+    enabled: Boolean(deletingFolderId),
+  })
   const selectedCurrent = useQuery({
     queryKey: ['native-notes', ownerId, serverBinding, 'current', selectedNoteId],
     queryFn: ({ signal }) => requestApi.current(selectedNoteId, signal),
@@ -420,14 +461,16 @@ function Workspace({
     ? sources.error
     : null
   const allFolders = useMemo(() => folderIndex.data ?? [], [folderIndex.data])
+  const allTags = useMemo(() => tagIndex.data ?? [], [tagIndex.data])
+  const currentTag = allTags.find((tag) => tag.tagId === currentTagId) ?? null
   const directoryFolder = sources.data?.pages[0]?.folder ?? null
   const directoryFolders = useMemo(
-    () => sources.data?.pages[0]?.folders ?? [],
-    [sources.data],
+    () => currentTagId ? [] : sources.data?.pages[0]?.folders ?? [],
+    [currentTagId, sources.data],
   )
   const directoryPath = useMemo(
-    () => sources.data?.pages[0]?.path ?? [],
-    [sources.data],
+    () => currentTagId ? [] : sources.data?.pages[0]?.path ?? [],
+    [currentTagId, sources.data],
   )
   const currentFolder = directoryFolder ??
     allFolders.find((folder) => folder.folderId === currentFolderId) ?? null
@@ -625,6 +668,41 @@ function Workspace({
     setError('')
   }
 
+  function openNoteTagsDialog(note: NoteLibraryEntry) {
+    setObjectMenu(null)
+    setTagNamesDraft(note.tags.map((tag) => tag.name).join(', '))
+    setDialogError('')
+    setOrganizationDialog({ kind: 'note-tags', note })
+  }
+
+  function browseTag(tagId: string) {
+    if (blockNavigationWhilePromoting() || !confirmDiscardEditor('继续查看该标签下的笔记。')) return
+    updateEditorDirty(false)
+    setSeed(null)
+    setOrganizationDialog(null)
+    setMessage('')
+    setError('')
+    const next = directoryParams()
+    next.delete('note')
+    next.delete('version')
+    next.set('tag', tagId)
+    changeInternalNavigation(() => setParams(next))
+  }
+
+  function returnToDirectory() {
+    const next = directoryParams()
+    next.delete('tag')
+    next.delete('note')
+    next.delete('version')
+    changeInternalNavigation(() => setParams(next))
+  }
+
+  function openFolderDeleteDialog(folder: NativeNoteFolder) {
+    setObjectMenu(null)
+    setDialogError('')
+    setOrganizationDialog({ kind: 'folder-delete', folder })
+  }
+
   function closeDirectoryDialog(instanceId?: number) {
     if (instanceId !== undefined && activeDirectoryDialogRef.current !== instanceId) return
     const target = directoryDialogTriggerRef.current
@@ -682,11 +760,13 @@ function Workspace({
     if (menu.kind === 'folder') {
       if (selection === 'open') navigateDirectory(menu.folder.folderId, true)
       else if (selection === 'rename') openRenameFolderDialog(menu.folder, menu.trigger)
-      else openMoveFolderDialog(menu.folder, menu.trigger)
+      else if (selection === 'move') openMoveFolderDialog(menu.folder, menu.trigger)
+      else openFolderDeleteDialog(menu.folder)
       return
     }
     if (selection === 'open') openVersion(menu.note)
     else if (selection === 'move') openMoveNoteDialog(menu.note, menu.trigger)
+    else openNoteTagsDialog(menu.note)
   }
 
   function beginNew(initial?: NoteEditorSeed): boolean {
@@ -694,13 +774,16 @@ function Workspace({
     if (!confirmDiscardEditor(initial?.blocks ? '继续将用笔记包内容替换当前编辑器。' : '继续将切换到一份新的空白材料。')) return false
     updateEditorDirty(false)
     setObjectMenu(null)
-    const folderId = currentFolderId || null
-    setSeed(initial
+    const folderId = currentTagId ? null : currentFolderId || null
+    const nextSeed = initial
       ? { ...initial, folderId: initial.folderId === undefined ? folderId : initial.folderId }
-      : { noteId: createMaterialId(), title: '', body: '', folderId })
+      : { noteId: createMaterialId(), title: '', body: '', folderId }
+    setSeed(nextSeed)
     setMessage('')
     setError('')
-    changeInternalNavigation(() => setParams(directoryParams(), { replace: true }))
+    const next = directoryParams(nextSeed.folderId ?? '')
+    next.delete('tag')
+    changeInternalNavigation(() => setParams(next, { replace: true }))
     return true
   }
 
@@ -793,7 +876,9 @@ function Workspace({
     discardDirectoryDialog()
     setMessage('')
     setError('')
-    changeInternalNavigation(() => setParams(directoryParams(folderId, descendants)))
+    const next = directoryParams(folderId, descendants)
+    next.delete('tag')
+    changeInternalNavigation(() => setParams(next))
   }
 
   function toggleDescendants() {
@@ -931,6 +1016,123 @@ function Workspace({
     }
   }
 
+  async function saveNoteTags() {
+    if (organizationDialog?.kind !== 'note-tags' || folderBusy) return
+    const note = organizationDialog.note
+    const names = tagNamesDraft.replaceAll('，', ',').split(String.fromCharCode(10))
+      .flatMap((line) => line.split(',')).map((name) => name.trim()).filter(Boolean)
+    setFolderBusy('note-tags')
+    setDialogError('')
+    try {
+      await requestApi.setNoteTags(note.noteId, names, getSessionSignal())
+      assertSessionActive()
+      await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
+      setOrganizationDialog(null)
+      setMessage('已更新“' + note.title + '”的标签；笔记正文和材料未更改。')
+    } catch (failure) {
+      if (!isAbortError(failure) && sessionIsActive()) setDialogError(errorText(failure))
+    } finally {
+      setFolderBusy('')
+    }
+  }
+
+  async function deleteFolderFromDialog() {
+    if (organizationDialog?.kind !== 'folder-delete' || folderBusy || !folderDeletePreview.data) return
+    const folder = organizationDialog.folder
+    const preview = folderDeletePreview.data
+    setFolderBusy('delete-folder')
+    setDialogError('')
+    try {
+      const result = await requestApi.deleteFolder(
+        folder.folderId, preview.previewToken, getSessionSignal())
+      assertSessionActive()
+      await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
+      setOrganizationDialog(null)
+      setMessage('已将“' + result.name + '”的整个目录树（含 ' + result.folderCount +
+        ' 个目录、' + result.noteCount + ' 篇笔记）送入回收站。')
+    } catch (failure) {
+      if (!isAbortError(failure) && sessionIsActive()) setDialogError(errorText(failure))
+    } finally {
+      setFolderBusy('')
+    }
+  }
+
+  function openRenameTag(tag: NativeNoteTag) {
+    setTagNameDraft(tag.name)
+    setMergeTagConfirmed(false)
+    setMergeTagPreview(null)
+    setDialogError('')
+    setOrganizationDialog({ kind: 'tag-rename', tag })
+  }
+
+  async function renameTagFromDialog() {
+    if (organizationDialog?.kind !== 'tag-rename' || folderBusy) return
+    setFolderBusy('rename-tag')
+    setDialogError('')
+    try {
+      const preview = await requestApi.tagRenamePreview(
+        organizationDialog.tag.tagId,
+        tagNameDraft.trim(),
+        getSessionSignal(),
+      )
+      assertSessionActive()
+      if (preview.requiresMergeConfirmation && !mergeTagConfirmed) {
+        setMergeTagPreview(preview)
+        setMergeTagConfirmed(true)
+        return
+      }
+      if (preview.requiresMergeConfirmation && mergeTagPreview?.previewToken !== preview.previewToken) {
+        setMergeTagPreview(preview)
+        setDialogError('标签身份或关联在预览后发生变化。请核对最新影响后再次确认合并。')
+        return
+      }
+      if (!preview.requiresMergeConfirmation && mergeTagConfirmed) {
+        setMergeTagPreview(null)
+        setMergeTagConfirmed(false)
+        setDialogError('同名目标标签已变化。请重新核对改名操作。')
+        return
+      }
+      const renamed = await requestApi.renameTag(
+        organizationDialog.tag.tagId,
+        tagNameDraft.trim(),
+        preview.requiresMergeConfirmation,
+        preview.targetTagId ?? undefined,
+        preview.previewToken || undefined,
+        getSessionSignal(),
+      )
+      assertSessionActive()
+      await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
+      setOrganizationDialog(null)
+      setMergeTagConfirmed(false)
+      setMergeTagPreview(null)
+      setMessage('标签已统一更新为“' + renamed.name + '”。')
+    } catch (failure) {
+      if (!isAbortError(failure) && sessionIsActive()) {
+        setDialogError(errorText(failure))
+      }
+    } finally {
+      setFolderBusy('')
+    }
+  }
+
+  async function deleteTagFromDialog() {
+    if (organizationDialog?.kind !== 'tag-delete' || folderBusy) return
+    setFolderBusy('delete-tag')
+    setDialogError('')
+    try {
+      const result = await requestApi.deleteTag(organizationDialog.tag.tagId, getSessionSignal())
+      assertSessionActive()
+      await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
+      setOrganizationDialog(null)
+      setMessage('已移除 ' + result.associatedNoteCount + ' 篇笔记与“' + result.name +
+        '”的关联，并送入回收站。')
+    } catch (failure) {
+      if (!isAbortError(failure) && sessionIsActive()) setDialogError(errorText(failure))
+    } finally {
+      setFolderBusy('')
+    }
+  }
+
   function openVersionId(versionId: string) {
     if (blockNavigationWhilePromoting()) return
     if (!confirmDiscardEditor('继续查看另一版笔记。')) return
@@ -1005,7 +1207,7 @@ function Workspace({
       // the active infinite query re-reads the first page with cursor=null.
       await qc.resetQueries({
         queryKey: ['native-notes', ownerId, serverBinding, 'directory',
-          currentFolderId, includeDescendants, order],
+          currentFolderId, includeDescendants, currentTagId, order],
       })
     } finally {
       setReloadingList(false)
@@ -1237,6 +1439,7 @@ function Workspace({
       setSeed(null)
       setMessage('正在打开本机草稿对应的服务器版本；未提交内容仍只在本机，直到保存成功。')
       const next = directoryParams(draftFolderId ?? '')
+      next.delete('tag')
       next.set('note', draft.binding.noteId)
       changeInternalNavigation(() => setParams(next))
       return
@@ -1254,8 +1457,9 @@ function Workspace({
       setMessage(`本机草稿有 ${restored.missingBlockCount} 个原版本附件无法还原；请核对后再保存。`)
     }
     setLocalDraftLibraryVersion((current) => current + 1)
-    changeInternalNavigation(() => setParams(
-      directoryParams(draftFolderId ?? ''), { replace: true }))
+    const next = directoryParams(draftFolderId ?? '')
+    next.delete('tag')
+    changeInternalNavigation(() => setParams(next, { replace: true }))
   }
 
   return <div className="space-y-4">
@@ -1263,6 +1467,9 @@ function Workspace({
       title="笔记库"
       subtitle="写下、找回并继续处理你的笔记"
       actions={<>
+        <Button size="sm" variant="ghost" onClick={() => setOrganizationDialog({ kind: 'tags' })}>
+          <Tag className="size-4" aria-hidden />按标签浏览
+        </Button>
         <Button size="sm" variant="primary" onClick={() => beginNew()}><FilePlus2 className="size-4" aria-hidden />新建笔记</Button>
         <input ref={packageInputRef} className="hidden" type="file" accept=".zip,application/zip" aria-label="选择 Android 笔记包"
           onChange={(event) => { void importPackage(event.currentTarget.files?.[0]); event.currentTarget.value = '' }} />
@@ -1340,10 +1547,11 @@ function Workspace({
             <div className="mt-2 flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <h2 className="truncate text-sm font-semibold text-text-1">
-                  {currentFolderId ? currentFolder?.name ?? '当前文件夹' : '根目录'}
+                  {currentTagId ? '标签：' + (currentTag?.name ?? '当前标签') :
+                    currentFolderId ? currentFolder?.name ?? '当前文件夹' : '根目录'}
                 </h2>
                 <p className="mt-1 text-xs text-text-3">
-                  {currentFolderId
+                  {currentTagId ? '跨文件夹显示正常笔记，并保留每篇实际路径' : currentFolderId
                     ? includeDescendants ? '包含各级子文件夹笔记' : '仅显示本层笔记'
                     : '仅显示顶层文件夹与直属笔记'}
                   {sources.data?.pages[0] ? ` · 共 ${sources.data.pages[0].total} 篇` : ''}
@@ -1354,10 +1562,10 @@ function Workspace({
                 <p className="mt-0.5 text-[11px] text-text-4">长按或右键目录或笔记可管理</p>
               </div>
               <div className="flex shrink-0 items-center gap-1">
-                <Button ref={directoryToolbarFallbackRef} size="sm" variant="ghost" aria-label="新建文件夹"
+                {!currentTagId && <Button ref={directoryToolbarFallbackRef} size="sm" variant="ghost" aria-label="新建文件夹"
                   onClick={(event) => openCreateFolderDialog(event.currentTarget)}>
                   <FolderPlus className="size-4" aria-hidden />新建文件夹
-                </Button>
+                </Button>}
                 <Button size="sm" variant="ghost" aria-label="刷新笔记库" loading={sources.isFetching}
                   onClick={() => void sources.refetch()}><RefreshCw className="size-4" aria-hidden /></Button>
                 <DropdownMenu.Root>
@@ -1383,7 +1591,11 @@ function Workspace({
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <Segmented
                 value={order}
-                onValueChange={(value) => setOrder(value as NoteLibraryOrder)}
+                onValueChange={(value) => {
+                  const nextOrder = value as NoteLibraryOrder
+                  if (currentTagId) setTagOrder(nextOrder)
+                  else setDirectoryOrder(nextOrder)
+                }}
                 label="笔记排序"
                 size="sm"
                 options={[
@@ -1395,7 +1607,10 @@ function Workspace({
                 {order === 'created' ? '最近创建在前' : '最近编辑在前'}
               </span>
             </div>
-            {currentFolderId && <div className="mt-2 flex flex-wrap items-center gap-2">
+            {currentTagId && <div className="mt-2">
+              <Button size="sm" variant="ghost" onClick={returnToDirectory}>返回原目录</Button>
+            </div>}
+            {currentFolderId && !currentTagId && <div className="mt-2 flex flex-wrap items-center gap-2">
               <Button size="sm" variant="ghost" onClick={() => navigateDirectory('')}>返回根目录</Button>
               <label className="flex items-center gap-1.5 text-xs text-text-2">
                 <input type="checkbox" checked={includeDescendants} onChange={toggleDescendants}
@@ -1437,9 +1652,11 @@ function Workspace({
                   />)}
                   {!filtered.length && !directoryFolders.length
                     ? <EmptyState
-                      title={search ? '没有匹配标题' : currentFolderId ? '这个文件夹还没有笔记' : '还没有原生笔记'}
+                      title={search ? '没有匹配标题' : currentTagId ? '这个标签下没有笔记' : currentFolderId ? '这个文件夹还没有笔记' : '还没有原生笔记'}
                       description={search
                         ? '清空搜索可查看全部笔记。当前列表已经成功读取。'
+                        : currentTagId
+                          ? '仅显示当前账号中正常笔记的跨目录结果。'
                         : currentFolderId
                           ? '可以在此新建笔记，保存后会实际归入当前文件夹。'
                           : '从“新建笔记”开始；无目录上下文的新笔记会落到根目录。'}
@@ -1460,6 +1677,8 @@ function Workspace({
                         onOpen={() => openVersion(item)}
                         onOpenUploads={() => setUploadRecordsTarget({ noteId: item.noteId, noteTitle: item.title })}
                         onManage={(x, y, trigger) => setObjectMenu({ kind: 'note', note: item, x, y, trigger })}
+                        onEditTags={() => openNoteTagsDialog(item)}
+                        onBrowseTag={browseTag}
                         onToggleStatus={() => setExpandedStatus((current) =>
                           current.includes(item.noteId)
                             ? current.filter((id) => id !== item.noteId)
@@ -1780,6 +1999,141 @@ function Workspace({
             <Button size="sm" type="submit" loading={folderBusy === `move-note:${directoryDialog.note.noteId}`}>移动笔记</Button>
           </DialogFooter>
         </form>}
+      </DialogContent>
+    </Dialog>
+    <Dialog open={organizationDialog !== null} onOpenChange={(open) => {
+      if (!open) {
+        setOrganizationDialog(null)
+        setDialogError('')
+        setMergeTagConfirmed(false)
+        setMergeTagPreview(null)
+      }
+    }}>
+      <DialogContent className="max-w-[520px]">
+        {organizationDialog?.kind === 'tags' && <>
+          <DialogHeader title="按标签浏览" description="选择标签可跨文件夹查看正常笔记，回收站内容单独保留。" />
+          <DialogBody className="space-y-2">
+            {tagIndex.isPending && <p className="text-sm text-text-3">正在读取账号标签…</p>}
+            {tagIndex.isError && <InlineAlert tone="crit" title="标签读取失败">
+              {errorText(tagIndex.error)}
+            </InlineAlert>}
+            {!tagIndex.isPending && !tagIndex.isError && !allTags.length &&
+              <EmptyState title="还没有标签" description="可以从单篇笔记添加标签。" />}
+            <div className="max-h-[55vh] space-y-1 overflow-y-auto">
+              {allTags.map((tag) => <div key={tag.tagId}
+                className="flex items-center gap-2 rounded-ctl border border-divider px-3 py-2">
+                <button type="button" className="min-w-0 flex-1 text-left"
+                  onClick={() => browseTag(tag.tagId)}>
+                  <span className="block truncate text-sm font-medium text-text-1">{tag.name}</span>
+                  <span className="text-[11px] text-text-4">
+                    {tag.noteCount} 篇关联笔记，其中 {tag.recycledNoteCount} 篇在回收站
+                  </span>
+                </button>
+                <Button size="sm" variant="ghost" onClick={() => openRenameTag(tag)}>改名</Button>
+                <Button size="sm" variant="ghost" onClick={() => {
+                  setDialogError('')
+                  setOrganizationDialog({ kind: 'tag-delete', tag })
+                }}>删除</Button>
+              </div>)}
+            </div>
+          </DialogBody>
+          <DialogFooter>
+            <Button size="sm" variant="ghost" onClick={() => setOrganizationDialog(null)}>关闭</Button>
+          </DialogFooter>
+        </>}
+        {organizationDialog?.kind === 'note-tags' && <form className="flex min-h-0 flex-col" onSubmit={(event) => {
+          event.preventDefault()
+          void saveNoteTags()
+        }}>
+          <DialogHeader title="编辑笔记标签" description={'为“' + organizationDialog.note.title + '”设置多个主题标签'} />
+          <DialogBody className="space-y-3">
+            <label className="block text-xs text-text-2">
+              <span className="mb-1 block">标签名称，以逗号分隔；取消名称即可移除本篇关联</span>
+              <Input autoFocus aria-label="笔记标签名称" value={tagNamesDraft}
+                onChange={(event) => setTagNamesDraft(event.target.value)} />
+            </label>
+            {!!allTags.length && <div className="space-y-1">
+              <p className="text-[11px] text-text-4">已有标签</p>
+              <div className="flex flex-wrap gap-1.5">
+                {allTags.map((tag) => <button key={tag.tagId} type="button"
+                  className={'rounded-full border px-2 py-1 text-xs ' +
+                    (tagNamesDraft.replaceAll('，', ',').split(',').some((name) => name.trim() === tag.name)
+                      ? 'border-primary bg-primary/5 text-primary' : 'border-divider text-text-3')}
+                  onClick={() => setTagNamesDraft((current) => {
+                    const names = current.replaceAll('，', ',').split(',').map((name) => name.trim()).filter(Boolean)
+                    const existing = names.findIndex((name) => name.toLocaleLowerCase() === tag.name.toLocaleLowerCase())
+                    if (existing >= 0) names.splice(existing, 1)
+                    else names.push(tag.name)
+                    return names.join(', ')
+                  })}>{tag.name}</button>)}
+              </div>
+            </div>}
+            {dialogError && <InlineAlert tone="crit">{dialogError}</InlineAlert>}
+          </DialogBody>
+          <DialogFooter>
+            <Button size="sm" variant="ghost" type="button" onClick={() => setOrganizationDialog(null)}>取消</Button>
+            <Button size="sm" type="submit" loading={folderBusy === 'note-tags'}>保存标签</Button>
+          </DialogFooter>
+        </form>}
+        {organizationDialog?.kind === 'folder-delete' && <>
+          <DialogHeader title="删除文件夹及内容" description="子文件夹与其中笔记会一起送入回收站，笔记身份和材料会保留。" />
+          <DialogBody className="space-y-3">
+            {folderDeletePreview.isPending && <p className="text-sm text-text-3">正在核对目录影响范围…</p>}
+            {folderDeletePreview.isError && <InlineAlert tone="crit" title="影响范围读取失败">
+              {errorText(folderDeletePreview.error)}
+            </InlineAlert>}
+            {folderDeletePreview.data && <div className="rounded-ctl border border-divider bg-surface p-3 text-sm text-text-2">
+              <p>将删除“{folderDeletePreview.data.name}”及其全部子目录。</p>
+              <p className="mt-1">目录总数 {folderDeletePreview.data.folderCount}，笔记总数 {folderDeletePreview.data.noteCount}。</p>
+            </div>}
+            {dialogError && <InlineAlert tone="crit">{dialogError}</InlineAlert>}
+          </DialogBody>
+          <DialogFooter>
+            <Button size="sm" variant="ghost" onClick={() => setOrganizationDialog(null)}>取消</Button>
+            <Button size="sm" variant="danger" loading={folderBusy === 'delete-folder'}
+              disabled={!folderDeletePreview.data || folderDeletePreview.isError}
+              onClick={() => void deleteFolderFromDialog()}>送入回收站</Button>
+          </DialogFooter>
+        </>}
+        {organizationDialog?.kind === 'tag-rename' && <form className="flex min-h-0 flex-col" onSubmit={(event) => {
+          event.preventDefault()
+          void renameTagFromDialog()
+        }}>
+          <DialogHeader title="统一改名标签" description={'更新账号中所有“' + organizationDialog.tag.name + '”关联笔记的显示名称'} />
+          <DialogBody className="space-y-3">
+            <Input autoFocus aria-label="新标签名称" value={tagNameDraft}
+              onChange={(event) => {
+                setTagNameDraft(event.target.value)
+                setMergeTagConfirmed(false)
+                setMergeTagPreview(null)
+                setDialogError('')
+              }} />
+            {mergeTagConfirmed && mergeTagPreview && <div className="rounded-ctl border border-warn-border bg-warn-soft p-3 text-sm text-text-2">
+              <p>确认将“{mergeTagPreview.sourceName}”合并到“{mergeTagPreview.targetName}”。</p>
+              <p className="mt-1">源标签影响 {mergeTagPreview.sourceNoteCount} 篇笔记，其中回收站 {mergeTagPreview.sourceRecycledNoteCount} 篇。</p>
+              <p className="mt-1">目标标签已有 {mergeTagPreview.targetNoteCount} 篇笔记，其中回收站 {mergeTagPreview.targetRecycledNoteCount} 篇；同一篇只保留一个关联。</p>
+            </div>}
+            {dialogError && <InlineAlert tone="warn">{dialogError}</InlineAlert>}
+          </DialogBody>
+          <DialogFooter>
+            <Button size="sm" variant="ghost" type="button" onClick={() => setOrganizationDialog(null)}>取消</Button>
+            <Button size="sm" type="submit" loading={folderBusy === 'rename-tag'}>
+              {mergeTagConfirmed ? '确认合并并改名' : '保存名称'}
+            </Button>
+          </DialogFooter>
+        </form>}
+        {organizationDialog?.kind === 'tag-delete' && <>
+          <DialogHeader title="删除标签" description="删除会移除所有笔记与该标签的关联，并把关联清单送入回收站。" />
+          <DialogBody className="space-y-3">
+            <p className="text-sm text-text-2">将删除“{organizationDialog.tag.name}”，影响 {organizationDialog.tag.noteCount} 篇关联笔记，其中回收站 {organizationDialog.tag.recycledNoteCount} 篇。正文、材料和其他标签会保留。</p>
+            {dialogError && <InlineAlert tone="crit">{dialogError}</InlineAlert>}
+          </DialogBody>
+          <DialogFooter>
+            <Button size="sm" variant="ghost" onClick={() => setOrganizationDialog(null)}>取消</Button>
+            <Button size="sm" variant="danger" loading={folderBusy === 'delete-tag'}
+              onClick={() => void deleteTagFromDialog()}>送入回收站</Button>
+          </DialogFooter>
+        </>}
       </DialogContent>
     </Dialog>
   </div>

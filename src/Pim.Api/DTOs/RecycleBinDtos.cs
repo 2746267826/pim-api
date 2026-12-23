@@ -4,6 +4,8 @@ public static class RecycleBinDomains
 {
     public const string All = "all";
     public const string Note = "note";
+    public const string NoteTag = "note_tag";
+    public const string NoteFolder = "note_folder";
     public const string File = "file";
     public const string Task = "task";
     public const string Calendar = "calendar";
@@ -42,7 +44,11 @@ public sealed record RecycleBinPageDto(
 public sealed record RecycleBinItemRef(
     string Domain,
     Guid Id,
-    DateTimeOffset ExpectedDeletedAt);
+    DateTimeOffset ExpectedDeletedAt,
+    bool ConfirmRootFallback = false,
+    string? ExpectedRestoredName = null,
+    bool ConfirmTagReuse = false,
+    Guid? ExpectedExistingTagId = null);
 
 public sealed record RecycleBinBatchRequest(
     IReadOnlyList<RecycleBinItemRef> Items,

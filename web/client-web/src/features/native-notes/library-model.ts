@@ -1,5 +1,5 @@
 import type { components } from '@/api/generated/native-notes'
-import type { NoteLibrarySource } from './api'
+import type { NativeNoteTagSummary, NoteLibrarySource } from './api'
 import type { NoteFolderPathSegment } from './folder-model'
 
 export interface NoteLibraryEntry {
@@ -11,6 +11,7 @@ export interface NoteLibraryEntry {
   lastModifiedAt: string | null
   folderId: string | null
   folderPath: NoteFolderPathSegment[]
+  tags: NativeNoteTagSummary[]
   audio: NoteLibraryAudio
   processing: NoteLibraryProcessing
 }
@@ -49,9 +50,23 @@ export function groupNoteLibrary(items: NoteLibrarySource[]): NoteLibraryEntry[]
     lastModifiedAt: validTimestamp(item.lastModifiedAt),
     folderId: folderId(item),
     folderPath: folderPath(item),
+    tags: noteTags(item),
     audio: mapAudio(item.audio),
     processing: mapProcessing(item.processing),
   }) satisfies NoteLibraryEntry)
+}
+
+function noteTags(item: NoteLibrarySource): NativeNoteTagSummary[] {
+  const value = (item as { tags?: unknown }).tags
+  if (!Array.isArray(value)) return []
+  return value.flatMap((tag) => {
+    if (!tag || typeof tag !== 'object') return []
+    const candidate = tag as { tagId?: unknown; name?: unknown }
+    return typeof candidate.tagId === 'string' && candidate.tagId.length > 0 &&
+      typeof candidate.name === 'string' && candidate.name.length > 0
+      ? [{ tagId: candidate.tagId, name: candidate.name }]
+      : []
+  })
 }
 
 function folderId(item: NoteLibrarySource): string | null {

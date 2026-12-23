@@ -13,7 +13,7 @@ export type ObjectMenuState =
   | { kind: 'folder'; folder: NativeNoteFolder; x: number; y: number; trigger: HTMLElement }
   | { kind: 'note'; note: NoteLibraryEntry; x: number; y: number; trigger: HTMLElement }
 
-export type ObjectMenuSelection = 'open' | 'rename' | 'move'
+export type ObjectMenuSelection = 'open' | 'rename' | 'move' | 'delete-folder' | 'edit-tags'
 
 export function FolderRow({
   folder,
@@ -59,10 +59,12 @@ export function ObjectMenu({
         { selection: 'open', label: '打开文件夹' },
         { selection: 'rename', label: '文件夹改名' },
         { selection: 'move', label: '移动文件夹' },
+        { selection: 'delete-folder', label: '删除文件夹及内容' },
       ]
       : [
         { selection: 'open', label: '打开笔记' },
         { selection: 'move', label: '移动笔记' },
+        { selection: 'edit-tags', label: '编辑标签' },
       ]
 
   useEffect(() => {
@@ -211,6 +213,8 @@ export function NoteLibraryCard({
   onOpenUploads,
   onManage,
   onToggleStatus,
+  onEditTags,
+  onBrowseTag,
 }: {
   item: NoteLibraryEntry
   canViewVersions: boolean
@@ -223,6 +227,8 @@ export function NoteLibraryCard({
   onOpenUploads: () => void
   onManage: (x: number, y: number, trigger: HTMLElement) => void
   onToggleStatus: () => void
+  onEditTags: () => void
+  onBrowseTag: (tagId: string) => void
 }) {
   const sync = librarySyncStatus(item, offline, pending, saveFailure)
   const processing = libraryProcessingStatus(item.processing)
@@ -285,6 +291,19 @@ export function NoteLibraryCard({
     </div>
     <div className="mt-3 flex flex-wrap gap-1.5">
       {tags.map((tag) => <StatusBadge key={tag.key} tone={tag.tone} dot={false} size="xs">{tag.label}</StatusBadge>)}
+    </div>
+    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+      {item.tags.map((tag) => <button
+        key={tag.tagId}
+        type="button"
+        className="rounded-full border border-primary/20 bg-primary/5 px-2 py-0.5 text-[11px] text-primary hover:bg-primary/10"
+        onClick={(event) => { event.stopPropagation(); onBrowseTag(tag.tagId) }}
+      >{tag.name}</button>)}
+      <button
+        type="button"
+        className="rounded-full border border-divider px-2 py-0.5 text-[11px] text-text-3 hover:bg-surface-2"
+        onClick={(event) => { event.stopPropagation(); onEditTags() }}
+      >{item.tags.length ? '编辑标签' : '添加标签'}</button>
     </div>
     <p className="mt-2 border-t border-divider pt-2 text-[11px] text-text-4">长按或右键移动笔记</p>
     {expanded && <div className="mt-3 rounded-ctl border border-divider bg-surface px-3 py-2 text-[11px] leading-5 text-text-3">

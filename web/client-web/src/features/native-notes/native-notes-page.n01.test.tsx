@@ -35,6 +35,15 @@ const nativeApi = vi.hoisted(() => ({
   renameFolder: vi.fn(),
   moveFolder: vi.fn(),
   moveNote: vi.fn(),
+  tags: vi.fn(),
+  taggedNotes: vi.fn(),
+  noteTags: vi.fn(),
+  setNoteTags: vi.fn(),
+  tagRenamePreview: vi.fn(),
+  renameTag: vi.fn(),
+  deleteTag: vi.fn(),
+  folderDeletePreview: vi.fn(),
+  deleteFolder: vi.fn(),
   current: vi.fn(),
   processingStatus: vi.fn(),
   asrTasks: vi.fn(),
@@ -259,6 +268,39 @@ beforeEach(() => {
     return { folder: null, path: [], folders: [], ...read }
   })
   nativeApi.folders.mockResolvedValue([])
+  nativeApi.tags.mockResolvedValue([])
+  nativeApi.taggedNotes.mockImplementation(async (tagId: string, offset: number, limit: number, order: string, cursor: string | null) => {
+    const page = await nativeApi.notes(offset, limit, order, cursor)
+    return {
+      tag: { tagId, name: '合成标签', noteCount: page.total, recycledNoteCount: 0, createdAt: '2026-11-01T10:00:00Z', updatedAt: '2026-11-01T10:00:00Z' },
+      ...page,
+      folder: null,
+      path: [],
+      folders: [],
+    }
+  })
+  nativeApi.noteTags.mockImplementation(async (id: string) => ({ noteId: id, tags: [] }))
+  nativeApi.setNoteTags.mockImplementation(async (id: string, names: string[]) => ({
+    noteId: id,
+    tags: names.map((name, index) => ({ tagId: '66666666-6666-4666-8666-' + String(index + 1).padStart(12, '0'), name })),
+  }))
+  nativeApi.tagRenamePreview.mockImplementation(async (tagId: string, name: string) => ({
+    sourceTagId: tagId, sourceName: '合成标签', targetTagId: null, targetName: null,
+    sourceNoteCount: 1, sourceRecycledNoteCount: 0, targetNoteCount: 0, targetRecycledNoteCount: 0,
+    requiresMergeConfirmation: false, previewToken: 'synthetic-preview', proposedName: name,
+  }))
+  nativeApi.renameTag.mockImplementation(async (tagId: string, name: string) => ({
+    tagId, name, noteCount: 1, recycledNoteCount: 0, createdAt: '2026-11-01T10:00:00Z', updatedAt: '2026-11-01T10:00:00Z',
+  }))
+  nativeApi.deleteTag.mockImplementation(async (tagId: string) => ({
+    tagId, name: '合成标签', deletedAt: '2026-11-01T10:00:00Z', associatedNoteCount: 1, changed: true,
+  }))
+  nativeApi.folderDeletePreview.mockImplementation(async (folderId: string) => ({
+    folderId, name: '项目', path: [{ folderId, name: '项目' }], folderCount: 1, noteCount: 1, previewToken: 'synthetic-folder-preview',
+  }))
+  nativeApi.deleteFolder.mockImplementation(async (folderId: string) => ({
+    folderId, name: '项目', deletedAt: '2026-11-01T10:00:00Z', folderCount: 1, noteCount: 1, changed: true,
+  }))
   nativeApi.createFolder.mockResolvedValue({
     folderId: '55555555-5555-4555-8555-555555555555',
     parentFolderId: null,
