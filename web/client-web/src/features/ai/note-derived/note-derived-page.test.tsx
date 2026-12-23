@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes } from 'react-router'
@@ -800,6 +800,24 @@ it('shows generated candidates and requires an explicit head selection before ma
   await userEvent.click(history)
   await userEvent.click(await screen.findByRole('button', { name: '明确设为当前版本' }))
   await waitFor(() => expect(derived.select).toHaveBeenCalledWith(artifactId, expect.objectContaining({ expectedHeadRevision: artifact.revision, versionId })))
+})
+
+it('refreshes an initially empty result list when its task completes', async () => {
+  derived.artifacts.mockResolvedValueOnce([]).mockResolvedValue([artifact])
+
+  page(); await chooseSource()
+  await waitFor(() => expect(derived.artifacts).toHaveBeenCalledTimes(1))
+
+  const tasksKey = ['note-derived', owner, canonicalServerBinding(), 'tasks', noteId] as const
+  act(() => {
+    client.setQueryData(tasksKey, [{ ...task, phase: 'Running' }])
+  })
+  act(() => {
+    client.setQueryData(tasksKey, [{ ...task, phase: 'Succeeded' }])
+  })
+
+  expect(await screen.findByText('等待明确选择')).toBeTruthy()
+  await waitFor(() => expect(derived.artifacts).toHaveBeenCalledTimes(2))
 })
 
 it('keeps version history and internal processing identifiers out of the ordinary-user derived page', async () => {

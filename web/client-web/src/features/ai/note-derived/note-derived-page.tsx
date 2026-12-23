@@ -213,6 +213,15 @@ function Workspace({ ownerId, serverBinding, role }: { ownerId: string; serverBi
     enabled: Boolean(noteId),
     refetchInterval: (query) => query.state.data?.some((item) => item.versions.some((version) => !version.isHead)) ? 5000 : false,
   })
+  const refreshedSuccessfulTaskIds = useRef(new Set<string>())
+  useEffect(() => {
+    if (!noteId) return
+    const completedTasks = (tasks.data ?? []).filter((item) =>
+      item.noteId === noteId && item.phase === 'Succeeded' && !refreshedSuccessfulTaskIds.current.has(item.taskId))
+    if (!completedTasks.length) return
+    for (const item of completedTasks) refreshedSuccessfulTaskIds.current.add(item.taskId)
+    void qc.invalidateQueries({ queryKey: ['note-derived', ownerId, serverBinding, 'artifacts', noteId] })
+  }, [noteId, ownerId, qc, serverBinding, tasks.data])
   const linkedArtifactVersionAvailable = Boolean(requestedArtifactVersionId) &&
     Boolean(artifacts.data?.some((item) => item.versions.some((version) => version.versionId === requestedArtifactVersionId)))
   const missingArtifactVersionId = Boolean(requestedArtifactVersionId) && Boolean(noteId) &&
