@@ -89,7 +89,7 @@ describe('continuous native-note material editor', () => {
     render(<Harness />)
 
     expect(await screen.findByLabelText('笔记正文')).toBeTruthy()
-    expect(screen.queryByLabelText('正文块 1')).toBeNull()
+    expect(screen.getByLabelText('正文块 1')).toHaveValue('# 第一段\n\n照片之前')
     await userEvent.click(screen.getByRole('button', { name: '读取正文原稿' }))
     await waitFor(() => expect(screen.getByTestId('read-blocks').textContent).not.toBe('[]'))
 
