@@ -26,6 +26,11 @@ vi.mock('@/api/client', () => {
   }
   return {
     ApiError,
+    bindBrowserRequestSession: () => ({
+      server: '',
+      isCurrent: () => true,
+      invalidate: vi.fn(),
+    }),
     getAccessToken: () => fixture.token,
     clearTokens: fixture.clearTokens,
     setTokens: fixture.setTokens,
