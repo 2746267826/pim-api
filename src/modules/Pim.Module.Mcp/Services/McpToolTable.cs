@@ -249,7 +249,7 @@ public static class McpToolTable
 
             // ===================== Calendar writes (30) =====================
             W("create_event", "POST", "/api/v1/calendar/events", query: Q("clientOperationId"), req: R("calendarId", "title", "dtStart", "dtEnd")),
-            W("update_event", "PUT", "/api/v1/calendar/events/{eventId}", query: Q("scope", "recurrenceId", "originalEventId", "clientOperationId", "expectedEtag"), req: R("eventId")),
+            W("update_event", "PUT", "/api/v1/calendar/events/{eventId}", query: Q("scope", "recurrenceId", "originalEventId", "clientOperationId", "expectedEtag"), req: R("eventId", "calendarId", "title", "dtStart", "dtEnd")),
             W("delete_event", "DELETE", "/api/v1/calendar/events/{eventId}", query: Q("scope", "recurrenceId", "originalEventId", "clientOperationId", "expectedEtag"), req: R("eventId")),
             W("restore_event", "POST", "/api/v1/calendar/events/{eventId}/restore", req: R("eventId")),
             W("batch_delete_events", "POST", "/api/v1/calendar/events/batch-delete", req: R("ids")),

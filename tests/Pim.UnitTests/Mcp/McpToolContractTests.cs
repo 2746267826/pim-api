@@ -66,6 +66,21 @@ public sealed class McpToolContractTests
     }
 
     [Fact]
+    public void Contract_RequiredArgumentsMatchRuntimeValidation()
+    {
+        foreach (var tool in McpToolExecutor.ToolContract)
+        {
+            var contractRequired = tool.InputSchema.TryGetProperty("required", out var required)
+                && required.ValueKind == JsonValueKind.Array
+                    ? required.EnumerateArray().Select(value => value.GetString()).ToArray()
+                    : Array.Empty<string?>();
+            var runtimeRequired = McpToolTable.TryGet(tool.Name)!.Required;
+
+            Assert.Equal(runtimeRequired, contractRequired);
+        }
+    }
+
+    [Fact]
     public void Contract_WriteToolsHaveWriteCatalogEntries()
     {
         var writeNames = McpToolCatalog.WriteTools.Select(t => t.Name).ToHashSet(StringComparer.Ordinal);

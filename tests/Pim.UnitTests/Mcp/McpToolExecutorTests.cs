@@ -515,6 +515,23 @@ public sealed class McpToolExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task UpdateEvent_MissingCanonicalRequired_Returns400BeforeDispatch()
+    {
+        CreateExecutor(withWritePermission: true);
+        var result = await CallTool("update_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+            ["calendarId"] = Json("\"cal-1\""),
+            ["title"] = Json("\"Renamed\""),
+            ["dtStart"] = Json("\"2026-09-01T09:00:00Z\""),
+        });
+
+        Assert.Equal(400, result!["code"]!.GetValue<int>());
+        Assert.Equal("dtEnd is required", result["error"]!.GetValue<string>());
+        Assert.Empty(_requests);
+    }
+
+    [Fact]
     public async Task BatchUpdateTasks_NoUpdateField_Returns400()
     {
         CreateExecutor(withWritePermission: true);
