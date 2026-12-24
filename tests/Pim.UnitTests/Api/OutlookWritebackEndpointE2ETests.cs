@@ -437,13 +437,21 @@ public sealed class OutlookWritebackEndpointE2ETests
 
         graph.Enqueue(HttpStatusCode.OK, SeriesOccurrenceListJson);
         graph.Enqueue(HttpStatusCode.NoContent);
+        var paddedRecurrenceId = $"  {recurrenceId}  ";
         var delete = await client.DeleteAsync(
+            $"/api/v1/calendar/events/{SyntheticOccurrenceId(masterId, recurrenceId):D}" +
+            $"?scope=instance&originalEventId={masterId:D}" +
+            $"&recurrenceId={Uri.EscapeDataString(paddedRecurrenceId)}" +
+            $"&clientOperationId={operationId:D}");
+
+        Assert.Equal(HttpStatusCode.OK, delete.StatusCode);
+        var replay = await client.DeleteAsync(
             $"/api/v1/calendar/events/{SyntheticOccurrenceId(masterId, recurrenceId):D}" +
             $"?scope=instance&originalEventId={masterId:D}" +
             $"&recurrenceId={Uri.EscapeDataString(recurrenceId)}" +
             $"&clientOperationId={operationId:D}");
-
-        Assert.Equal(HttpStatusCode.OK, delete.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
+        Assert.True((await ReadDataAsync(replay)).GetProperty("replayed").GetBoolean());
         var receipt = await ReadDataAsync(delete);
         Assert.Equal(operationId, receipt.GetProperty("clientOperationId").GetGuid());
         Assert.Equal("deleted", receipt.GetProperty("status").GetString());
@@ -580,8 +588,8 @@ public sealed class OutlookWritebackEndpointE2ETests
         Assert.NotEqual(Guid.Empty, eventId);
         Assert.Equal(seed.CalendarId, createdData.GetProperty("calendarId").GetGuid());
         Assert.Equal("Created Subject", createdData.GetProperty("title").GetString());
-        Assert.Equal("graph-event-1",
-            createdData.GetProperty("outlookEventId").GetString());
+        Assert.False(createdData.TryGetProperty("outlookEventId", out _));
+        Assert.False(createdData.TryGetProperty("outlookCalendarBindingId", out _));
         Assert.Equal("W/\"etag-1\"",
             createdData.GetProperty("outlookEtag").GetString());
         Assert.Equal(operationId,
@@ -618,8 +626,8 @@ public sealed class OutlookWritebackEndpointE2ETests
         Assert.Equal(0, replayed.Payload.GetProperty("code").GetInt32());
         var replayData = replayed.Payload.GetProperty("data");
         Assert.Equal(eventId, replayData.GetProperty("id").GetGuid());
-        Assert.Equal("graph-event-1",
-            replayData.GetProperty("outlookEventId").GetString());
+        Assert.False(replayData.TryGetProperty("outlookEventId", out _));
+        Assert.False(replayData.TryGetProperty("outlookCalendarBindingId", out _));
         Assert.Equal("W/\"etag-1\"",
             replayData.GetProperty("outlookEtag").GetString());
         Assert.Equal(operationId,
