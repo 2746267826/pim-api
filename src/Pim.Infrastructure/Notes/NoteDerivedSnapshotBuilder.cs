@@ -368,8 +368,9 @@ public sealed class NoteDerivedSnapshotBuilder(
             var sourceSpans = NoteAsrPlan.ToSourceSpans(step);
             var filesMatch = sources.All(source => files.TryGetValue(source.Path, out var file) &&
                 file.Index == source.FileIndex && file.Kind == "AudioChunk" &&
-                file.Sha256 == source.Sha256 && (file.AudioFormat ?? NoteAudioFormat.Wav) == source.Format &&
-                file.Samples is { } declaredSamples && declaredSamples >= source.SourceOffset + source.Samples &&
+                file.Sha256 == source.Sha256 &&
+                System.IO.Path.GetExtension(file.Path).Equals(NoteAudioFormats.Extension(source.Format),
+                    StringComparison.OrdinalIgnoreCase) &&
                 NoteMaterialManifestValidator.IsDigest(file.Sha256));
             if (!filesMatch || sourceSpans.Count == 0)
             {
