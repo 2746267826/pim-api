@@ -221,7 +221,7 @@ const MaterialNode = TiptapNode.create<MaterialNodeOptions>({
 function MaterialNodeView({ node, extension, editor, deleteNode, updateAttributes, selected }: NodeViewProps) {
   const options = extension.options as MaterialNodeOptions
   const [, refreshSearch] = useState(0)
-  useEffect(() => options.subscribeMaterialSearch(() => refreshSearch((value) => value + 1)), [options])
+  useLayoutEffect(() => options.subscribeMaterialSearch(() => refreshSearch((value) => value + 1)), [options])
   const blockId = String(node.attrs.blockId ?? '')
   const block = options.resolveBlock(blockId)
   const search = options.resolveMaterialSearch(blockId)
@@ -427,7 +427,7 @@ export const ContinuousMaterialEditor = forwardRef<
   useEffect(() => {
     recordingsRef.current = recordings
   }, [recordings])
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (sameMaterialSearch(materialSearchRef.current, searchMaterial)) return
     materialSearchRef.current = searchMaterial
     materialSearchListenersRef.current.forEach((listener) => listener())
