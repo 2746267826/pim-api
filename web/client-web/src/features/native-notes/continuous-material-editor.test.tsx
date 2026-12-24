@@ -143,7 +143,7 @@ describe('continuous native-note material editor', () => {
     render(<Harness initial={initial} recordings={[{ id: recordingId, phase: 'Completed', chunks: [{ index: 1 }] }]} />)
 
     const body = await screen.findByLabelText('笔记正文')
-    expect(body.querySelector('[data-pim-material-id="' + audioId + '"]')).toHaveAttribute('data-pim-material-kind', 'audio')
+    expect(body.querySelector('[data-pim-material-id="' + audioId + '"]')?.getAttribute('data-pim-material-kind')).toBe('audio')
     await userEvent.click(screen.getByRole('button', { name: '读取正文原稿' }))
     await waitFor(() => expect(screen.getByTestId('read-blocks').textContent).not.toBe('[]'))
 
