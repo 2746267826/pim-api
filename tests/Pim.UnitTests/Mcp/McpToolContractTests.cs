@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Pim.Module.Mcp.Services;
 using Xunit;
 
@@ -63,6 +64,44 @@ public sealed class McpToolContractTests
         var contractNames = McpToolExecutor.ToolContract.Select(t => t.Name).ToHashSet(StringComparer.Ordinal);
         var tableNames = McpToolTable.All.Keys.ToHashSet(StringComparer.Ordinal);
         Assert.Equal(contractNames, tableNames);
+    }
+
+    [Fact]
+    public void Contract_RequiredAndMappedParametersMatchToolTable()
+    {
+        foreach (var tool in McpToolExecutor.ToolContract)
+        {
+            var spec = McpToolTable.TryGet(tool.Name)!;
+            var properties = tool.InputSchema.GetProperty("properties");
+            var required = tool.InputSchema.TryGetProperty("required", out var requiredProperty)
+                && requiredProperty.ValueKind == JsonValueKind.Array
+                    ? requiredProperty.EnumerateArray()
+                        .Select(item => item.GetString()!)
+                        .OrderBy(item => item, StringComparer.Ordinal)
+                        .ToArray()
+                    : Array.Empty<string>();
+
+            Assert.Equal(
+                spec.Required.OrderBy(item => item, StringComparer.Ordinal),
+                required);
+
+            foreach (var entry in spec.QueryParams)
+            {
+                var source = entry.Split('=', 2)[0];
+                Assert.True(
+                    properties.TryGetProperty(source, out _),
+                    $"{tool.Name} query parameter {source} is missing from the MCP schema");
+                Assert.DoesNotContain("_", source, StringComparison.Ordinal);
+            }
+
+            foreach (Match match in Regex.Matches(spec.Route, @"\{(?<name>[A-Za-z][A-Za-z0-9]*)\}"))
+            {
+                var name = match.Groups["name"].Value;
+                Assert.True(
+                    properties.TryGetProperty(name, out _),
+                    $"{tool.Name} route parameter {name} is missing from the MCP schema");
+            }
+        }
     }
 
     [Fact]
