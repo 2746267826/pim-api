@@ -21,6 +21,14 @@ public partial class AddProviderDispatchScheduling : Migration
         migrationBuilder.AddColumn<string>(
             name: "last_dispatch_group", table: "ai_provider_connections",
             type: "character varying(200)", maxLength: 200, nullable: true);
+        migrationBuilder.AddCheckConstraint(
+            name: "CK_ai_provider_connections_standard_concurrency_limit_positive",
+            table: "ai_provider_connections",
+            sql: "standard_concurrency_limit > 0");
+        migrationBuilder.AddCheckConstraint(
+            name: "CK_ai_provider_connections_batch_concurrency_limit_positive",
+            table: "ai_provider_connections",
+            sql: "batch_concurrency_limit > 0");
 
         migrationBuilder.CreateTable(
             name: "ai_provider_dispatch_leases",
@@ -62,6 +70,12 @@ public partial class AddProviderDispatchScheduling : Migration
     protected override void Down(MigrationBuilder migrationBuilder)
     {
         migrationBuilder.DropTable(name: "ai_provider_dispatch_leases");
+        migrationBuilder.DropCheckConstraint(
+            name: "CK_ai_provider_connections_standard_concurrency_limit_positive",
+            table: "ai_provider_connections");
+        migrationBuilder.DropCheckConstraint(
+            name: "CK_ai_provider_connections_batch_concurrency_limit_positive",
+            table: "ai_provider_connections");
         migrationBuilder.DropColumn(name: "standard_concurrency_limit", table: "ai_provider_connections");
         migrationBuilder.DropColumn(name: "batch_concurrency_limit", table: "ai_provider_connections");
         migrationBuilder.DropColumn(name: "scheduling_revision", table: "ai_provider_connections");
