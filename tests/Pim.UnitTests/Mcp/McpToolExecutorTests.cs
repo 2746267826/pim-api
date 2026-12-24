@@ -907,7 +907,7 @@ public sealed class McpToolExecutorTests : IDisposable
         Assert.Equal("11111111-1111-4111-8111-111111111111", query["originalEventId"]);
         Assert.Equal("22222222-2222-4222-8222-222222222222", query["clientOperationId"]);
         Assert.Equal("W/\"etag-1\"", query["expectedEtag"]);
-        Assert.Null(request.Body);
+        Assert.Empty(request.Body);
     }
 
     [Fact]
