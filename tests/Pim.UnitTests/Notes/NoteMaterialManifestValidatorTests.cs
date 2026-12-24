@@ -48,6 +48,49 @@ public sealed class NoteMaterialManifestValidatorTests
     }
 
     [Fact]
+    public void AcceptsAudioBlockAndKeepsTheRecordingFilesInTheFixedMaterial()
+    {
+        var recordingId = Guid.NewGuid();
+        var blockId = Guid.NewGuid();
+        var request = NoteSegmentSampleLimitFixture.CreateWithBlocks(
+            new object[]
+            {
+                new { id = Guid.NewGuid().ToString("D"), kind = "markdown", text = "前文" },
+                new { id = blockId.ToString("D"), kind = "audio", recordingId = recordingId.ToString("D") },
+                new { id = Guid.NewGuid().ToString("D"), kind = "markdown", text = "后文" },
+            },
+            "前文\n\n<!-- audio-block:" + blockId.ToString("D") + ":" + recordingId.ToString("D") + " -->\n\n后文",
+            NoteSegmentSampleLimitFixture.NewRecording(
+                recordingId, 1, new NoteSegmentSampleLimitFixture.Chunk(1, 1, 16_000)));
+
+        var files = NoteMaterialManifestValidator.Validate(request, Options);
+
+        Assert.Contains(files, file => file.Path == "document.md" && file.Kind == "Markdown");
+        Assert.Contains(files, file => file.RecordingId == recordingId.ToString("D") && file.Kind == "RecordingManifest");
+        Assert.Contains(files, file => file.RecordingId == recordingId.ToString("D") && file.Kind == "AudioChunk");
+    }
+
+    [Fact]
+    public void RejectsAudioBlockThatReferencesAnAbsentRecording()
+    {
+        var missingRecordingId = Guid.NewGuid();
+        var blockId = Guid.NewGuid();
+        var request = NoteSegmentSampleLimitFixture.CreateWithBlocks(
+            new object[]
+            {
+                new { id = Guid.NewGuid().ToString("D"), kind = "markdown", text = "正文" },
+                new { id = blockId.ToString("D"), kind = "audio", recordingId = missingRecordingId.ToString("D") },
+            },
+            "正文\n\n<!-- audio-block:" + blockId.ToString("D") + ":" + missingRecordingId.ToString("D") + " -->");
+
+        var error = Assert.Throws<DomainException>(() =>
+            NoteMaterialManifestValidator.Validate(request, Options));
+
+        Assert.Equal(40001, error.ErrorCode);
+        Assert.Equal("录音块引用的录音不存在", error.Message);
+    }
+
+    [Fact]
     public void AcceptsCanonicalInkStylesIdsAndDefaults()
     {
         var strokeId = Guid.NewGuid().ToString("D");

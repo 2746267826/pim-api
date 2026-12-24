@@ -43,6 +43,12 @@ type SavedInkDraftBlock = {
   readonly saved: true
 }
 
+type AudioDraftBlock = {
+  readonly kind: 'audio'
+  readonly id: string
+  readonly recordingId: string
+}
+
 type NewInkDraftBlock = {
   readonly kind: 'ink'
   readonly id: string
@@ -57,6 +63,7 @@ export type StoredNoteDraftBlock =
   | NewPhotoDraftBlock
   | SavedInkDraftBlock
   | NewInkDraftBlock
+  | AudioDraftBlock
 
 export interface StoredNoteDraft {
   readonly schemaVersion: 1
@@ -213,6 +220,7 @@ function isStoredBlock(value: unknown): value is StoredNoteDraftBlock {
     if (value.saved) return true
     return isRecord(value.ink) && isBase64(value.bytesBase64)
   }
+  if (value.kind === 'audio') return typeof value.recordingId === 'string' && value.recordingId.length > 0
   return false
 }
 
@@ -401,6 +409,9 @@ function serializeBlock(
 ): StoredNoteDraftBlock | null {
   if (block.kind === 'markdown') {
     return { kind: 'markdown', id: block.id, text: block.text }
+  }
+  if (block.kind === 'audio') {
+    return { kind: 'audio', id: block.id, recordingId: block.recordingId }
   }
   if ('sha256' in block) {
     return { kind: block.kind, id: block.id, saved: true }
@@ -672,6 +683,10 @@ export function restoreStoredBlocks(
         text: stored.text,
         ...(source?.kind === 'markdown' && source.source ? { source: source.source } : {}),
       })
+      continue
+    }
+    if (stored.kind === 'audio') {
+      blocks.push({ kind: 'audio', id: stored.id, recordingId: stored.recordingId })
       continue
     }
     if (stored.saved) {

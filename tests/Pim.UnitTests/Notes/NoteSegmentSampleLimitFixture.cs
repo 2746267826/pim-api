@@ -26,10 +26,19 @@ internal static class NoteSegmentSampleLimitFixture
 
     internal static BeginNoteMaterialUploadRequest Create(params Recording[] recordings)
     {
+        const string text = "## 三小时内部段";
+        var blockId = Guid.NewGuid();
+        return CreateWithBlocks(
+            new object[] { new { id = blockId.ToString("D"), kind = "markdown", text } },
+            text,
+            recordings);
+    }
+
+    internal static BeginNoteMaterialUploadRequest CreateWithBlocks(
+        IReadOnlyList<object> blocks, string markdown, params Recording[] recordings)
+    {
         var versionId = Guid.NewGuid();
         var noteId = Guid.NewGuid();
-        var blockId = Guid.NewGuid();
-        const string text = "## 三小时内部段";
         var noteJson = JsonSerializer.Serialize(new
         {
             schemaVersion = 1,
@@ -37,10 +46,7 @@ internal static class NoteSegmentSampleLimitFixture
             title = "三小时内部段",
             revision = 1,
             createdAtMillis = 1,
-            blocks = new object[]
-            {
-                new { id = blockId.ToString("D"), kind = "markdown", text },
-            },
+            blocks,
         }, Json);
         var recordingJsons = recordings.Select(recording => JsonSerializer.Serialize(new
         {
@@ -81,8 +87,8 @@ internal static class NoteSegmentSampleLimitFixture
             {
                 path = "document.md",
                 kind = "Markdown",
-                sha256 = NoteMaterialManifestValidator.Hash(text),
-                sizeBytes = Encoding.UTF8.GetByteCount(text),
+                sha256 = NoteMaterialManifestValidator.Hash(markdown),
+                sizeBytes = Encoding.UTF8.GetByteCount(markdown),
             },
         };
         for (var index = 0; index < recordings.Length; index++)

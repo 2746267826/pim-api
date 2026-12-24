@@ -1588,7 +1588,9 @@ describe('NativeNotesPage', () => {
     const status = await screen.findByRole('status', { name: '全文搜索定位' })
     await waitFor(() => expect(status.getAttribute('data-search-target-status')).toBe('found'))
     expect(await screen.findByAltText(/手写卡片/)).toBeTruthy()
-    const card = document.querySelector(`[data-search-source-id="handwriting:${inkBlockId}"]`)
+    const sourceCardSelector = `[data-search-source-id="handwriting:${inkBlockId}"]`
+    await waitFor(() => expect(document.querySelector(sourceCardSelector)).toBeTruthy())
+    const card = document.querySelector(sourceCardSelector)
     expect(card).toBeTruthy()
     expect(card?.getAttribute('data-search-hit')).toBe('handwriting')
     expect(card?.getAttribute('data-search-highlight')).toBe('material')

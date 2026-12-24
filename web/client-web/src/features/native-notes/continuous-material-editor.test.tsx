@@ -16,6 +16,8 @@ const markdownA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const photoId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 const markdownB = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
 const inkId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+const audioId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+const recordingId = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
 
 const blocks: MaterialDraftBlock[] = [
   {
@@ -56,8 +58,9 @@ beforeEach(() => {
   installProseMirrorLayoutStubs()
 })
 
-function Harness({ initial = blocks, onDirty = () => undefined }: {
+function Harness({ initial = blocks, recordings = [], onDirty = () => undefined }: {
   initial?: MaterialDraftBlock[]
+  recordings?: unknown[]
   onDirty?: () => void
 }) {
   const ref = useRef<ContinuousMaterialEditorHandle>(null)
@@ -73,6 +76,7 @@ function Harness({ initial = blocks, onDirty = () => undefined }: {
       onContentStateChange={() => undefined}
       onInkEditorChange={() => undefined}
       onInkPendingChange={() => undefined}
+      recordings={recordings}
       onError={() => undefined}
     />
     <button type="button" onClick={() => setRead(ref.current?.getBlocks() ?? [])}>读取正文原稿</button>
@@ -128,6 +132,46 @@ describe('continuous native-note material editor', () => {
     const projection = projectMaterialMarkdown(blocks)
     expect(projection.indexOf('照片之前')).toBeLessThan(projection.indexOf('assets/'))
     expect(projection.indexOf('assets/')).toBeLessThan(projection.indexOf('照片之后'))
+  })
+
+  it('keeps an audio block identity and recording reference in order', async () => {
+    const initial: MaterialDraftBlock[] = [
+      { id: markdownA, kind: 'markdown', text: '录音之前' },
+      { id: audioId, kind: 'audio', recordingId },
+      { id: markdownB, kind: 'markdown', text: '录音之后' },
+    ]
+    render(<Harness initial={initial} recordings={[{ id: recordingId, phase: 'Completed', chunks: [{ index: 1 }] }]} />)
+
+    const body = await screen.findByLabelText('笔记正文')
+    expect(body.querySelector('[data-pim-material-id="' + audioId + '"]')?.getAttribute('data-pim-material-kind')).toBe('audio')
+    await userEvent.click(screen.getByRole('button', { name: '读取正文原稿' }))
+    await waitFor(() => expect(screen.getByTestId('read-blocks').textContent).not.toBe('[]'))
+
+    const result = JSON.parse(screen.getByTestId('read-blocks').textContent ?? '[]') as MaterialDraftBlock[]
+    expect(result.map((block) => [block.kind, block.id])).toEqual([
+      ['markdown', markdownA],
+      ['audio', audioId],
+      ['markdown', markdownB],
+    ])
+    expect(result[1]).toMatchObject({ kind: 'audio', id: audioId, recordingId })
+    expect(projectMaterialMarkdown(result)).toContain('<!-- audio-block:' + audioId + ':' + recordingId + ' -->')
+  })
+
+  it('inserts a selected recording at the current caret and keeps its identity', async () => {
+    render(<Harness recordings={[{ id: recordingId, phase: 'Completed', chunks: [{ index: 1 }] }]} />)
+
+    const body = await screen.findByLabelText('笔记正文')
+    body.focus()
+    await userEvent.keyboard('{ArrowRight}{ArrowRight}{ArrowRight}')
+    await userEvent.selectOptions(screen.getByLabelText('插入录音材料'), recordingId)
+    await waitFor(() => expect(body.querySelectorAll('[data-pim-material-kind="audio"]')).toHaveLength(1))
+
+    await userEvent.click(screen.getByRole('button', { name: '读取正文原稿' }))
+    await waitFor(() => expect(screen.getByTestId('read-blocks').textContent).not.toBe('[]'))
+    const result = JSON.parse(screen.getByTestId('read-blocks').textContent ?? '[]') as MaterialDraftBlock[]
+    const inserted = result.find((block) => block.kind === 'audio')
+    expect(inserted).toMatchObject({ kind: 'audio', recordingId })
+    expect(result.findIndex((block) => block.id === inserted?.id)).toBeGreaterThan(0)
   })
 
   it('keeps nested Markdown intact when a material boundary splits a list', async () => {

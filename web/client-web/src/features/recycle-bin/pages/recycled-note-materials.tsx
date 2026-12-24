@@ -14,6 +14,9 @@ export function RecycledNoteOriginal({ material, onPreview }: {
       {parsed.tags.length > 0 && <p className="text-xs text-text-3">标签 · {parsed.tags.join('、')}</p>}
       {blocks.map((block, index) => {
         if (block.kind === 'markdown') return <p key={block.id}>{block.text}</p>
+        if (block.kind === 'audio') {
+          return <p key={block.id}>录音材料 · 第 {index + 1} 块</p>
+        }
         const name = block.kind === 'photo' ? '照片' : '手写卡片'
         return (
           <Button className="min-h-11" key={block.id} disabled={upload.phase === 'Uploading'}

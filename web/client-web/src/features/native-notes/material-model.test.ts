@@ -145,6 +145,55 @@ describe('native note material model', () => {
     expect(new TextDecoder().decode(markdownFile?.bytes)).toBe(`# 第一节\n\n![照片](assets/${assetId}.png)`)
   })
 
+  it('saves and reloads an audio block with stable identity and ordered marker', async () => {
+    const blockId = '66666666-6666-4666-8666-666666666666'
+    const recordingId = '77777777-7777-4777-8777-777777777777'
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '录音块',
+      noteCreatedAtMillis: 100,
+      createdAtMillis: 200,
+      blocks: [
+        { id: '44444444-4444-4444-8444-444444444444', kind: 'markdown', text: '前文' },
+        { id: blockId, kind: 'audio', recordingId },
+        { id: '55555555-5555-4555-8555-555555555555', kind: 'markdown', text: '后文' },
+      ],
+      recordings: [{ id: recordingId, phase: 'Completed', chunks: [{ index: 1 }] }],
+    })
+
+    const input = JSON.parse(bundle.inputJson) as {
+      note: { blocks: Array<Record<string, unknown>> }
+    }
+    expect(input.note.blocks[1]).toMatchObject({ id: blockId, kind: 'audio', recordingId })
+    expect(new TextDecoder().decode(bundle.files.find((file) => file.path === 'document.md')!.bytes))
+      .toBe('前文\n\n<!-- audio-block:' + blockId + ':' + recordingId + ' -->\n\n后文')
+
+    const material = asMaterialVersion(bundle)
+    const parsed = parseMaterialVersion(material)
+    expect(parsed.blocks[1]).toMatchObject({ id: blockId, kind: 'audio', recordingId })
+    const hydrated = await hydrateParsedPhotos(parsed, material, async () => {
+      throw new Error('audio blocks must not read an attachment file')
+    })
+    expect(hydrated[1]).toMatchObject({ id: blockId, kind: 'audio', recordingId })
+  })
+
+  it('rejects an audio block whose recording is absent from the fixed material', async () => {
+    await expect(buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '无录音引用',
+      noteCreatedAtMillis: 100,
+      createdAtMillis: 200,
+      blocks: [{ id: '44444444-4444-4444-8444-444444444444', kind: 'audio', recordingId: '88888888-8888-4888-8888-888888888888' }],
+      recordings: [],
+    })).rejects.toThrow('录音块引用的录音不在当前固定材料中')
+  })
+
   it('writes a materialOnly photo without a document.md link and keeps its identity on continuation', async () => {
     const photoId = '55555555-5555-4555-8555-555555555555'
     const photoBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 8, 7])
