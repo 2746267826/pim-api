@@ -58,6 +58,7 @@ import {
 const PHOTO_MIMES = new Set<string>(['image/jpeg', 'image/png', 'image/webp'])
 const MAX_PHOTO_BYTES = 32 * 1024 * 1024
 const BODY_LABEL = '笔记正文'
+const EMPTY_MATERIAL_PREVIEW = 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs='
 
 const NoteDocument = TiptapNode.create({
   name: 'doc',
@@ -252,10 +253,11 @@ function MaterialNodeView({ node, extension, editor, deleteNode, updateAttribute
     data-search-material-status={search?.status}
     contentEditable={false}
   >
-    {imageUrl
+    {block.bytes.length > 0
       ? <img
-          src={imageUrl}
+          src={imageUrl || EMPTY_MATERIAL_PREVIEW}
           alt={`${block.kind === 'photo' ? '正文照片' : '手写卡片'}${documentOrdinal === null ? '' : ` ${documentOrdinal}`}`}
+          aria-busy={!imageUrl}
           className="mx-auto max-h-[min(58vh,34rem)] w-full object-contain"
         />
       : <div className="grid min-h-32 place-items-center bg-surface text-xs text-text-3">材料预览不可用，原稿仍保留</div>}
