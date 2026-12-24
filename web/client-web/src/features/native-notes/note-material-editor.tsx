@@ -602,7 +602,7 @@ function LoadedEditor({
   const recordEdit = useCallback(() => {
     editGenerationRef.current += 1
   }, [])
-  const editable = !exporting && isCurrent && !frozen
+  const editable = !exporting && isCurrent && (!frozen || busy)
   const titleRef = useRef<HTMLInputElement>(null)
   const editorSurfaceRef = useRef<HTMLDivElement>(null)
   const mobileActionDockRef = useRef<HTMLDivElement>(null)
