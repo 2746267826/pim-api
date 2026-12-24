@@ -113,8 +113,6 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             checked((int)maxBytes), expectedCustomIds, profile.MaxOutputTokens, ct);
         if (input.CustomIds.Length > attempt.ExpectedSegments)
             throw new DomainException(40901, "Batch 分片范围与 attempt 快照不一致");
-        await PersistProviderAudioAsync(owner, attempt.Id, state, input.ProviderAudio, ct);
-        state = await tasks.ReadAsync(owner, attempt.TaskId, ct);
         var intent = new MimoBatchIntent(owner, attempt.VersionId.ToString("D"), attempt.TaskId.ToString("D"),
             checked((int)attempt.FencingToken), "", profile.Id.ToString("D"),
             profile.Revision.ToString("D"),
@@ -360,8 +358,6 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             ValidateFrozenPrompt(attempt).Text, materials,
             checked((int)Math.Min(options.Value.MaxJsonlBytes, MimoBatchDefaults.MaxJsonlBytes)),
             ExpectedCustomIds(child.State.Steps.Count), retryIndexes, profile.MaxOutputTokens, ct);
-        var auditState = await tasks.ReadAsync(owner, attempt.TaskId, ct);
-        await PersistProviderAudioAsync(owner, attempt.Id, auditState, generated.ProviderAudio, ct);
         var request = new StartNoteAsrBatchRequest(child.State.Request.TaskId, attempt.Id, attempt.ModelId!.Value,
             consentRef, true, completionWindow);
         using var budget = new CancellationTokenSource(PersistenceBudget);
@@ -615,6 +611,17 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
 
         var job = frozen.Job;
         if (!frozen.Created) return Describe(job);
+
+        try
+        {
+            await PersistProviderAudioAsync(owner, attempt.Id, state, input.ProviderAudio, ct);
+        }
+        catch (Exception error) when (error is DomainException or IOException or InvalidDataException)
+        {
+            await PersistFailedAsync(job, "batch_audio_audit_persist_failed",
+                "Batch Provider WAV 来源审计未能持久化；未上传输入文件，也未调用供应商");
+            return Describe(job);
+        }
 
         if (BeforeUploadForTests is { } beforeUpload) await beforeUpload(ct);
         if (!await RecheckBatchRouteConsentAsync(owner, attempt, job, ct)) return Describe(job);

@@ -412,25 +412,35 @@ public sealed class NoteDerivedSnapshotBuilder(
         // Only read the fixed files after the metadata budget is known to be admissible.
         if (issues.Count == 0)
         {
-            foreach (var path in items.SelectMany(x => x.SourceSpans ?? [])
-                         .Select(x => x.SourcePath).Distinct(StringComparer.Ordinal))
+            for (var index = 0; index < items.Count; index++)
             {
-                var file = files[path];
+                var item = items[index];
                 try
                 {
-                    await materials.VerifyAudioFileAsync(owner, version.Upload.VersionId,
-                        file.Index, ct);
+                    var bytes = await materials.ReadAudioRangeAsync(owner, version.Upload.VersionId,
+                        item.SourceSpans ?? [], 0, item.Samples, ct,
+                        NoteAsrPlan.MaxSamplesPerSlice);
+                    if (bytes.Length != item.SizeBytes)
+                    {
+                        issues.Add(new("audio_context_invalid",
+                            "固定原始录音片段实际大小与计划不一致", item.Path));
+                        continue;
+                    }
+                    items[index] = item with
+                    {
+                        Sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant()
+                    };
                 }
                 catch (DomainException error)
                 {
                     issues.Add(new("audio_context_unreadable",
-                        "无法读取固定原始录音，未发送音频上下文：" + error.Message, path));
+                        "无法读取固定原始录音，未发送音频上下文：" + error.Message, item.Path));
                 }
                 catch (Exception error) when (error is IOException or InvalidDataException or
                     UnauthorizedAccessException)
                 {
                     issues.Add(new("audio_context_unreadable",
-                        "无法读取固定原始录音，未发送音频上下文", path));
+                        "无法读取固定原始录音，未发送音频上下文", item.Path));
                 }
             }
         }

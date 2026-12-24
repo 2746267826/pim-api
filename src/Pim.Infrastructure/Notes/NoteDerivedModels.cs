@@ -69,7 +69,8 @@ internal sealed record NoteDerivedAudioInput(
     string Name,
     long RecordingOffsetSamples = 0,
     long TimelineOffsetSamples = 0,
-    IReadOnlyList<NoteAsrSourceSpanDto>? SourceSpans = null);
+    IReadOnlyList<NoteAsrSourceSpanDto>? SourceSpans = null,
+    string? Sha256 = null);
 
 internal sealed record NoteDerivedInputSnapshot(
     Guid Owner,

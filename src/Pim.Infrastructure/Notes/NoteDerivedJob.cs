@@ -918,6 +918,11 @@ public sealed class NoteDerivedJob(
                     "固定原始录音片段实际大小与计划不一致，未发送音频上下文",
                     stepKey, audio.Path));
             var digest = Digest(bytes);
+            if (audio.Sha256 is { } expectedSha256 &&
+                !string.Equals(expectedSha256, digest, StringComparison.Ordinal))
+                return new([], Issue("audio_context_fingerprint_mismatch",
+                    "固定录音片段摘要与实际 Provider WAV 不一致，未发送音频上下文",
+                    stepKey, audio.Path));
             total = checked(total + bytes.Length);
             if (total > NoteDerivedAudioContext.MaxBytes)
                 return new([], Issue("audio_context_too_large",

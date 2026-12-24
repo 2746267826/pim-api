@@ -27,6 +27,9 @@ internal static class NoteAsrPlan
         foreach (var recording in doc.RootElement.GetProperty("recordings").EnumerateArray())
         {
             var recordingId = recording.GetProperty("id").GetGuid();
+            var recordingSchemaVersion = recording.TryGetProperty("schemaVersion", out var schemaVersion)
+                ? schemaVersion.GetInt32()
+                : 1;
             long position = 0;
             long pendingSamples = 0;
             var pendingSources = new List<NoteAsrSourceSlice>();
@@ -36,6 +39,7 @@ internal static class NoteAsrPlan
                 var index = chunk.GetProperty("index").GetInt32();
                 var count = chunk.GetProperty("samples").GetInt64();
                 var format = NoteAudioFormats.Parse(chunk);
+                var requiresSourceAudit = recordingSchemaVersion == 2 && format == NoteAudioFormat.Opus;
                 var file = files[NoteAudioFormats.Path(recordingId, segment, index, format)];
                 long sourceOffset = 0;
                 while (sourceOffset < count)
@@ -43,7 +47,8 @@ internal static class NoteAsrPlan
                     var take = Math.Min(samplesPerCall - pendingSamples, count - sourceOffset);
                     pendingSources.Add(new(file.Index, file.Path, file.Sha256, format, segment, index,
                         sourceOffset, pendingSamples, position + sourceOffset,
-                        timeline + position + sourceOffset, take, ReadAudioMetadata(chunk)));
+                        timeline + position + sourceOffset, take, ReadAudioMetadata(chunk),
+                        requiresSourceAudit));
                     sourceOffset = checked(sourceOffset + take);
                     pendingSamples = checked(pendingSamples + take);
                     if (pendingSamples == samplesPerCall) CommitStep();
@@ -152,8 +157,12 @@ internal static class NoteAsrPlan
                 step.RecordingOffset, step.TimelineOffset, step.Samples, null)];
 
     internal static bool RequiresSourceAudit(NoteAsrStep step) =>
-        step.Sources.Any(source => source.Format == NoteAudioFormat.Opus &&
-            source.AudioMetadata is not null);
+        step.Sources.Any(source => source.RequiresSourceAudit ||
+            source.Format == NoteAudioFormat.Opus && source.AudioMetadata is not null);
+
+    internal static bool HasCompleteSourceAuditMetadata(NoteAsrStep step) =>
+        step.Sources.All(source => !source.RequiresSourceAudit ||
+            source.Format == NoteAudioFormat.Opus && source.AudioMetadata is not null);
 
     internal static bool SameSources(NoteAsrStep left, NoteAsrStep right) =>
         SourcesOrLegacy(left).SequenceEqual(SourcesOrLegacy(right));
@@ -250,7 +259,7 @@ internal sealed record NoteAsrAudioCallProvenance(Guid VersionId, string InputSh
 internal sealed record NoteAsrSourceSlice(int FileIndex, string Path, string Sha256,
     NoteAudioFormat Format, int RecordingSegment, int ChunkIndex, long SourceOffset, long StepOffset,
     long RecordingOffset, long TimelineOffset, long Samples,
-    NoteRecordingAudioMetadata? AudioMetadata);
+    NoteRecordingAudioMetadata? AudioMetadata, bool RequiresSourceAudit = false);
 
 internal sealed class NoteAsrState
 {

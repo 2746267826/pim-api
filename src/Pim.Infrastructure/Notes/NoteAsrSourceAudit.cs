@@ -55,6 +55,7 @@ internal static class NoteAsrSourceAudit
     internal static bool MatchesStep(string? coverageJson, NoteAsrStep step)
     {
         var requiresSourceAudit = NoteAsrPlan.RequiresSourceAudit(step);
+        if (requiresSourceAudit && !NoteAsrPlan.HasCompleteSourceAuditMetadata(step)) return false;
         if (string.IsNullOrWhiteSpace(coverageJson))
             return !requiresSourceAudit && NoteAsrPlan.SourcesOrLegacy(step).Count == 1;
 

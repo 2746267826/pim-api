@@ -707,6 +707,25 @@ public sealed class NoteAudioFormatTests
     }
 
     [Fact]
+    public void Source_audit_requirement_distinguishes_legacy_opus_from_schema_v2_opus()
+    {
+        var legacyStep = Assert.Single(NoteAsrPlan.Build(Version((960_000, "opus"))));
+        Assert.False(NoteAsrPlan.RequiresSourceAudit(legacyStep));
+        Assert.True(NoteAsrSourceAudit.MatchesStep(null, legacyStep));
+
+        var c12Step = Assert.Single(NoteAsrPlan.Build(VersionWithSchema(2,
+            (960_000, "opus"))));
+        Assert.True(NoteAsrPlan.RequiresSourceAudit(c12Step));
+        Assert.True(NoteAsrPlan.HasCompleteSourceAuditMetadata(c12Step));
+
+        c12Step.Sources[0] = c12Step.Sources[0] with { AudioMetadata = null };
+        Assert.True(NoteAsrPlan.RequiresSourceAudit(c12Step));
+        Assert.False(NoteAsrPlan.HasCompleteSourceAuditMetadata(c12Step));
+        Assert.False(NoteAsrSourceAudit.MatchesStep(null, c12Step));
+        Assert.False(NoteAsrSourceAudit.MatchesStep("{}", c12Step));
+    }
+
+    [Fact]
     public void Source_audit_rejects_case_variant_duplicate_properties()
     {
         var step = Assert.Single(NoteAsrPlan.Build(Version((960_000, "opus"))));
@@ -839,11 +858,19 @@ public sealed class NoteAudioFormatTests
         return document.RootElement.Clone();
     }
 
-    private static NoteMaterialVersionDto Version(params (long Samples, string? Format)[] chunks)
+    private static NoteMaterialVersionDto Version(params (long Samples, string? Format)[] chunks) =>
+        Version(chunks, recordingSchemaVersion: 1);
+
+    private static NoteMaterialVersionDto VersionWithSchema(int recordingSchemaVersion,
+        params (long Samples, string? Format)[] chunks) => Version(chunks, recordingSchemaVersion);
+
+    private static NoteMaterialVersionDto Version((long Samples, string? Format)[] chunks,
+        int recordingSchemaVersion)
     {
         var recordingId = Guid.NewGuid();
         var noteId = Guid.NewGuid();
         var versionId = Guid.NewGuid();
+        long sampleOffset = 0;
         var chunkJson = chunks.Select((chunk, index) =>
         {
             var value = new Dictionary<string, object?>
@@ -855,6 +882,21 @@ public sealed class NoteAudioFormatTests
                 value["format"] = chunk.Format;
                 value["mimeType"] = chunk.Format == "opus" ? "audio/ogg" : "audio/wav";
             }
+            if (recordingSchemaVersion == 2 && chunk.Format == "opus")
+            {
+                value["codec"] = "opus";
+                value["container"] = "ogg";
+                value["sampleRateHz"] = NoteAudioFormats.RecordingSampleRateHz;
+                value["channels"] = NoteAudioFormats.RecordingChannels;
+                value["bitrateBps"] = NoteAudioFormats.RecordingBitrateBps;
+                value["encoderVersion"] = "test-libopus-v1";
+                value["sampleOffsetSamples"] = sampleOffset;
+                value["preSkip48kSamples"] = 312;
+                value["granulePosition48kSamples"] = 312 + chunk.Samples * 3;
+                value["tailPadding48kSamples"] = 0;
+                value["sha256"] = new string('a', 64);
+            }
+            sampleOffset = checked(sampleOffset + chunk.Samples);
             return value;
         }).ToArray();
         var inputJson = JsonSerializer.Serialize(new
@@ -864,7 +906,7 @@ public sealed class NoteAudioFormatTests
             {
                 new
                 {
-                    id = recordingId, noteId, schemaVersion = 1, currentSegment = 1,
+                    id = recordingId, noteId, schemaVersion = recordingSchemaVersion, currentSegment = 1,
                     phase = "Completed", chunks = chunkJson
                 }
             }

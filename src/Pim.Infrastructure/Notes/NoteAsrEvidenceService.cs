@@ -82,6 +82,9 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
         var step = state.Steps[segmentIndex];
         if (step.Index != segmentIndex)
             throw new DomainException(40901, "分片索引与固定计划不一致");
+        if (NoteAsrPlan.RequiresSourceAudit(step) &&
+            !NoteAsrPlan.HasCompleteSourceAuditMetadata(step))
+            throw new DomainException(40901, "C12 Ogg/Opus 来源审计元数据不完整");
         var hasProviderAudioAudit = step.ProviderAudioSha256 is { } providerAudioSha256 &&
             NoteMaterialManifestValidator.IsDigest(providerAudioSha256) &&
             !string.IsNullOrWhiteSpace(step.DecoderVersion) &&
