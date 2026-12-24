@@ -803,11 +803,13 @@ function LoadedEditor({
         const block = rawBlock?.kind === 'markdown' ? rawBlock : null
         const element = block
           ? editorSurfaceRef.current?.querySelector<HTMLElement>(
-            '[data-pim-markdown-block-id="' + block.id + '"]',
+            'textarea[data-pim-markdown-block-id="' + block.id + '"], [data-pim-markdown-block-id="' + block.id + '"]',
           ) ?? null
           : null
         if (!element) return false
-        const elementText = element.textContent ?? ''
+        const elementText = element instanceof HTMLTextAreaElement
+          ? element.value
+          : element.textContent ?? ''
         const found = noteSearchTextMatches(
           elementText,
           targetQuery,
@@ -818,6 +820,10 @@ function LoadedEditor({
           setTargetBlockId(block!.id)
           setTargetExcerpt(noteSearchExcerpt(elementText, targetQuery))
           focusElement(element)
+          const term = firstNoteSearchTermPosition(elementText, targetQuery)
+          if (term && (element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement)) {
+            element.setSelectionRange(term.at, term.at + term.term.length)
+          }
           onTargetBlockResolved?.(block!.id)
         } else if (!rememberedTargetBlockId) {
           revealAfterCommit(targetNoticeRef.current)
@@ -1823,6 +1829,7 @@ function LoadedEditor({
           onContentStateChange={setHasEditorContent}
           onInkEditorChange={setContinuousInkOpen}
           onInkPendingChange={setInkPending}
+          searchHitBlockId={targetField === 'body' && targetStatus === 'found' ? targetBlockId : null}
           onBlocksChange={(nextBlocks) => {
             setBlocks(nextBlocks)
             draftSnapshotRef.current = {

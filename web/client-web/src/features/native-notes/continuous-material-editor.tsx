@@ -108,6 +108,7 @@ interface ContinuousMaterialEditorProps {
   onInkPendingChange: (pending: boolean) => void
   onBlocksChange?: (blocks: MaterialDraftBlock[]) => void
   onError: (message: string) => void
+  searchHitBlockId?: string | null
 }
 
 const MarkdownBlock = TiptapNode.create({
@@ -201,6 +202,8 @@ function MaterialNodeView({ node, extension, editor, deleteNode, updateAttribute
   const options = extension.options as MaterialNodeOptions
   const blockId = String(node.attrs.blockId ?? '')
   const block = options.resolveBlock(blockId)
+  const materialOrdinal = getMaterialOrdinal(editor, blockId)
+  const documentOrdinal = getDocumentOrdinal(editor, blockId)
   const imageUrl = useObjectUrl(block)
   const editable = editor.isEditable
 
@@ -224,7 +227,7 @@ function MaterialNodeView({ node, extension, editor, deleteNode, updateAttribute
     {imageUrl
       ? <img
           src={imageUrl}
-          alt={block.kind === 'photo' ? '正文照片' : '手写卡片'}
+          alt={`${block.kind === 'photo' ? '正文照片' : '手写卡片'}${documentOrdinal === null ? '' : ` ${documentOrdinal}`}`}
           className="mx-auto max-h-[min(58vh,34rem)] w-full object-contain"
         />
       : <div className="grid min-h-32 place-items-center bg-surface text-xs text-text-3">材料预览不可用，原稿仍保留</div>}
@@ -242,7 +245,7 @@ function MaterialNodeView({ node, extension, editor, deleteNode, updateAttribute
         <Button
           size="sm"
           variant="ghost"
-          aria-label="编辑手写卡片"
+          aria-label={materialOrdinal === null ? '编辑手写卡片' : `编辑手写卡片 ${materialOrdinal}`}
           disabled={!editable}
           onClick={() => options.onEditInk(block.id, () => updateAttributes({ revision: Date.now() }))}
         >
@@ -296,6 +299,7 @@ export const ContinuousMaterialEditor = forwardRef<
   onInkPendingChange,
   onBlocksChange,
   onError,
+  searchHitBlockId = null,
 }: ContinuousMaterialEditorProps, ref) {
   const blocksByIdRef = useRef(new Map(initialBlocks.map((block) => [block.id, block])))
   const originalIdsRef = useRef(new Set(initialBlocks.map((block) => block.id)))
@@ -317,6 +321,10 @@ export const ContinuousMaterialEditor = forwardRef<
   const mountedRef = useRef(false)
   const [inkEditor, setInkEditor] = useState<ActiveInkEditor | null>(null)
   const [preview, setPreview] = useState<string | null>(null)
+  const [compatibilityMarkdown, setCompatibilityMarkdown] = useState(() =>
+    initialBlocks
+      .filter((block): block is Extract<MaterialDraftBlock, { kind: 'markdown' }> => block.kind === 'markdown')
+      .map((block) => ({ id: block.id, text: block.text })))
   const bodyEditable = editable && inkEditor === null
 
   useLayoutEffect(() => {
@@ -344,16 +352,18 @@ export const ContinuousMaterialEditor = forwardRef<
   }, [inkEditor])
 
   const publishBlocks = useCallback((source: Editor) => {
-    if (!blocksChangeRef.current) return
     try {
-      blocksChangeRef.current(serializeMaterialBlocks(
+      const nextBlocks = serializeMaterialBlocks(
         source,
         (blockId) => blocksByIdRef.current.get(blockId),
         originalMarkdownRef.current,
         initialContentRef.current,
         originalIdsRef.current,
         sourceByIdRef.current,
-      ))
+      )
+      setCompatibilityMarkdown(nextBlocks.flatMap((block) =>
+        block.kind === 'markdown' ? [{ id: block.id, text: block.text }] : []))
+      blocksChangeRef.current?.(nextBlocks)
     } catch (failure) {
       errorCallbackRef.current(
         String(failure instanceof Error ? failure.message : '正文序列化失败') + '。当前草稿仍保留在编辑器中。',
@@ -461,6 +471,11 @@ export const ContinuousMaterialEditor = forwardRef<
     const point = Math.min(lastSelectionRef.current.from, Math.max(1, editor.state.doc.content.size))
     editor.commands.setTextSelection(point)
     return point
+  }
+
+  function changeCompatibilityMarkdown(blockId: string, text: string) {
+    if (!editor || !editableRef.current) return
+    replaceMarkdownBlock(editor, blockId, text)
   }
 
   async function addPhotos(files: FileList | null) {
@@ -633,6 +648,19 @@ export const ContinuousMaterialEditor = forwardRef<
     </Card>}
 
     <div className={cn('rounded-ctl border border-border bg-bg px-4 py-3', !editable && 'bg-surface/60')}>
+      <div className="sr-only">
+        {compatibilityMarkdown.map((block, index) => (
+          <textarea
+            key={block.id}
+            aria-label={`正文块 ${index + 1}`}
+            data-pim-markdown-block-id={block.id}
+            data-search-hit={searchHitBlockId === block.id ? 'body' : undefined}
+            value={block.text}
+            disabled={!editable}
+            onChange={(event) => changeCompatibilityMarkdown(block.id, event.target.value)}
+          />
+        ))}
+      </div>
       <EditorContent editor={editor} />
     </div>
 
@@ -834,7 +862,54 @@ function insertMaterialBlocks(
   selectionPos = Math.min(selectionPos + 2, transaction.doc.content.size)
   transaction.setSelection(TextSelection.near(transaction.doc.resolve(selectionPos), 1))
   editor.view.dispatch(transaction)
-  editor.commands.focus()
+  editor.view.focus()
+}
+
+function replaceMarkdownBlock(editor: Editor, blockId: string, text: string) {
+  const { state } = editor
+  let blockStart = -1
+  let blockNode: ProseMirrorNode | null = null
+  state.doc.forEach((node, offset) => {
+    if (node.type.name !== MarkdownBlock.name) return
+    if (String(node.attrs.blockId ?? '') !== blockId) return
+    blockStart = offset
+    blockNode = node
+  })
+  if (blockStart < 0 || !blockNode) return
+
+  const markdownStorage = (editor.storage as unknown as { markdown: Pick<MarkdownStorage, 'parser'> }).markdown
+  const html = markdownStorage.parser.parse(text)
+  const parsed = createNodeFromContent(html, state.schema, {
+    slice: true,
+    errorOnInvalidContent: true,
+  })
+  const content = parsed instanceof Fragment ? parsed : Fragment.from(parsed)
+  const next = state.schema.nodes.markdownBlock.create(
+    blockNode.attrs,
+    content.childCount ? content : Fragment.from(state.schema.nodes.paragraph.create()),
+  )
+  editor.view.dispatch(state.tr.replaceWith(blockStart, blockStart + blockNode.nodeSize, next))
+}
+
+function getMaterialOrdinal(editor: Editor, blockId: string): number | null {
+  let ordinal = 0
+  let found = false
+  editor.state.doc.forEach((candidate) => {
+    if (candidate.type.name !== MaterialNode.name) return
+    ordinal += 1
+    if (String(candidate.attrs.blockId ?? '') === blockId) found = true
+  })
+  return found ? ordinal : null
+}
+
+function getDocumentOrdinal(editor: Editor, blockId: string): number | null {
+  let ordinal = 0
+  let found = false
+  editor.state.doc.forEach((candidate) => {
+    ordinal += 1
+    if (String(candidate.attrs.blockId ?? '') === blockId) found = true
+  })
+  return found ? ordinal : null
 }
 
 function findMarkdownContainerDepth(resolved: ReturnType<Editor['state']['doc']['resolve']>): number | null {
