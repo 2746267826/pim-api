@@ -23,6 +23,15 @@ const nativeApi = vi.hoisted(() => ({
   renameFolder: vi.fn(),
   moveFolder: vi.fn(),
   moveNote: vi.fn(),
+  tags: vi.fn(),
+  taggedNotes: vi.fn(),
+  noteTags: vi.fn(),
+  setNoteTags: vi.fn(),
+  tagRenamePreview: vi.fn(),
+  renameTag: vi.fn(),
+  deleteTag: vi.fn(),
+  folderDeletePreview: vi.fn(),
+  deleteFolder: vi.fn(),
   current: vi.fn(),
   processingStatus: vi.fn(),
   asrTasks: vi.fn(),
@@ -406,6 +415,38 @@ beforeEach(() => {
     return { folder: null, path: [], folders: [], ...page }
   })
   nativeApi.folders.mockResolvedValue([])
+  nativeApi.tags.mockResolvedValue([])
+  nativeApi.taggedNotes.mockImplementation(async (tagId: string, offset: number, limit: number, order: string, cursor: string | null) => {
+    const page = await nativeApi.notes(offset, limit, order, cursor)
+    return {
+      tag: { tagId, name: '合成标签', noteCount: page.total, recycledNoteCount: 0, createdAt: '2026-11-01T10:00:00Z', updatedAt: '2026-11-01T10:00:00Z' },
+      ...page,
+      path: [],
+      folders: [],
+    }
+  })
+  nativeApi.noteTags.mockImplementation(async (id: string) => ({ noteId: id, tags: [] }))
+  nativeApi.setNoteTags.mockImplementation(async (id: string, names: string[]) => ({
+    noteId: id,
+    tags: names.map((name, index) => ({ tagId: '66666666-6666-4666-8666-' + String(index + 1).padStart(12, '0'), name })),
+  }))
+  nativeApi.tagRenamePreview.mockImplementation(async (tagId: string, name: string) => ({
+    sourceTagId: tagId, sourceName: '合成标签', targetTagId: null, targetName: null,
+    sourceNoteCount: 1, sourceRecycledNoteCount: 0, targetNoteCount: 0, targetRecycledNoteCount: 0,
+    requiresMergeConfirmation: false, previewToken: 'synthetic-preview', proposedName: name,
+  }))
+  nativeApi.renameTag.mockImplementation(async (tagId: string, name: string) => ({
+    tagId, name, noteCount: 1, recycledNoteCount: 0, createdAt: '2026-11-01T10:00:00Z', updatedAt: '2026-11-01T10:00:00Z',
+  }))
+  nativeApi.deleteTag.mockImplementation(async (tagId: string) => ({
+    tagId, name: '合成标签', deletedAt: '2026-11-01T10:00:00Z', associatedNoteCount: 1, changed: true,
+  }))
+  nativeApi.folderDeletePreview.mockImplementation(async (folderId: string) => ({
+    folderId, name: '项目', path: [{ folderId, name: '项目' }], folderCount: 1, noteCount: 1, previewToken: 'synthetic-folder-preview',
+  }))
+  nativeApi.deleteFolder.mockImplementation(async (folderId: string) => ({
+    folderId, name: '项目', deletedAt: '2026-11-01T10:00:00Z', folderCount: 1, noteCount: 1, changed: true,
+  }))
   nativeApi.createFolder.mockImplementation(async (body: {
     name: string
     parentFolderId: string | null
@@ -2499,6 +2540,67 @@ describe('NativeNotesPage', () => {
       Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
   })
 
+  it('browses tag results from the server and keeps each result actual path', async () => {
+    const tagId = '77777777-7777-4777-8777-777777777777'
+    const courseId = '55555555-5555-4555-8555-555555555555'
+    const lessonId = '66666666-6666-4666-8666-666666666666'
+    const tag = {
+      tagId,
+      name: '课程复习',
+      noteCount: 1,
+      recycledNoteCount: 0,
+      createdAt: '2026-11-01T10:00:00Z',
+      updatedAt: '2026-11-01T10:00:00Z',
+    }
+    const course = {
+      folderId: courseId,
+      parentFolderId: null,
+      name: '课程',
+      createdAt: '2026-11-01T10:00:00Z',
+      updatedAt: '2026-11-01T10:00:00Z',
+    }
+    const lesson = { ...course, folderId: lessonId, parentFolderId: courseId, name: '第一章' }
+    nativeApi.tags.mockResolvedValue([tag])
+    nativeApi.taggedNotes.mockResolvedValue({
+      tag,
+      total: 1,
+      offset: 0,
+      items: [{
+        ...source,
+        folderId: lessonId,
+        folderPath: [course, lesson],
+        tags: [{ tagId, name: tag.name }],
+      }],
+      path: [],
+      folders: [],
+    })
+
+    page()
+    await screen.findByText('课堂笔记')
+    await userEvent.click(screen.getByRole('button', { name: '按标签浏览' }))
+    await userEvent.click(await screen.findByRole('button', { name: new RegExp(tag.name) }))
+
+    expect(await screen.findByRole('heading', { name: '标签：课程复习' })).toBeTruthy()
+    expect(await screen.findByText('实际位置：课程 / 第一章')).toBeTruthy()
+    await waitFor(() => expect(nativeApi.taggedNotes).toHaveBeenCalledWith(
+      tagId, 0, 50, 'recent_edited', null, expect.any(AbortSignal),
+    ))
+  })
+
+  it('saves note tags through the server endpoint', async () => {
+    page()
+    await screen.findByText('课堂笔记')
+    await userEvent.click(screen.getByRole('button', { name: '添加标签' }))
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText('笔记标签名称'), '重点, 待复习')
+    await userEvent.click(within(dialog).getByRole('button', { name: '保存标签' }))
+
+    await waitFor(() => expect(nativeApi.setNoteTags).toHaveBeenCalledWith(
+      noteId, ['重点', '待复习'], expect.any(AbortSignal),
+    ))
+    expect(await screen.findByText('已更新“课堂笔记”的标签；笔记正文和材料未更改。')).toBeTruthy()
+  })
+
   it('keeps the current folder when creating a note and moves a listed note by its stable id', async () => {
     const folderId = '55555555-5555-4555-8555-555555555555'
     const targetId = '66666666-6666-4666-8666-666666666666'
@@ -4338,7 +4440,7 @@ describe('NativeNotesPage', () => {
     const oldOwner = authState.userId
     const origin = window.location.origin
     expect(client.getQueryData([
-      'native-notes', oldOwner, origin, 'directory', '', true, 'modified',
+      'native-notes', oldOwner, origin, 'directory', '', true, '', 'modified',
     ])).toBeTruthy()
 
     let releaseOther!: (value: { total: number; offset: number; items: typeof source[] }) => void
@@ -4370,6 +4472,7 @@ describe('NativeNotesPage', () => {
       'directory',
       '',
       true,
+      '',
       'modified',
     ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记')
 
@@ -4383,6 +4486,7 @@ describe('NativeNotesPage', () => {
       'directory',
       '',
       true,
+      '',
       'modified',
     ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记'))
     expect(nativeApi.notes).toHaveBeenCalledTimes(3)

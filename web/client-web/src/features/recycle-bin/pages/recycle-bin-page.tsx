@@ -8,6 +8,11 @@ import {
   Chip,
   Checkbox,
   ConfirmDialog,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
   EmptyState,
   InlineAlert,
   Input,
@@ -20,7 +25,15 @@ import { providerLabel } from '@/features/files/types'
 import { getApiBase } from '@/lib/apiBase'
 import { formatTime } from '@/lib/datetime'
 import { notifyError } from '@/lib/notify'
-import { getUnifiedRecycleBin, recycleBinKey, type UnifiedRecycleBinItem } from '../api'
+import {
+  getNativeNoteFolderRestorePreview,
+  getNativeNoteTagRestorePreview,
+  getUnifiedRecycleBin,
+  recycleBinKey,
+  type NativeNoteFolderRestorePreview,
+  type NativeNoteTagRestorePreview,
+  type UnifiedRecycleBinItem,
+} from '../api'
 import { canRetryRestore, purgeTarget, useRecycleBinActions } from '../use-recycle-bin-actions'
 import { RecycledNoteDialog } from './recycled-note-dialog'
 
@@ -49,9 +62,17 @@ const TYPE_LABELS: Record<string, string> = {
   event: '日程',
   'task-book': '任务本',
   task: '任务',
+  tag: '标签',
 }
 
 type SelectedItems = Map<string, UnifiedRecycleBinItem>
+type FolderRestoreConfirmation = { item: UnifiedRecycleBinItem; preview: NativeNoteFolderRestorePreview }
+type TagRestoreConfirmation = { item: UnifiedRecycleBinItem; preview: NativeNoteTagRestorePreview }
+type RestoreConfirmation = {
+  items: UnifiedRecycleBinItem[]
+  folders: FolderRestoreConfirmation[]
+  tags: TagRestoreConfirmation[]
+}
 
 function ResultDescription({ item, message }: { item: UnifiedRecycleBinItem; message?: string | null }) {
   return (
@@ -87,6 +108,8 @@ function RecycleBinWorkspace({ scope, session, ready }: {
   const [page, setPage] = useState(1)
   const [selected, setSelected] = useState<SelectedItems>(() => new Map())
   const [purgeOpen, setPurgeOpen] = useState(false)
+  const [restorePreparing, setRestorePreparing] = useState(false)
+  const [restoreConfirmation, setRestoreConfirmation] = useState<RestoreConfirmation | null>(null)
   const [preview, setPreview] = useState<{
     item: UnifiedRecycleBinItem
     trigger: HTMLButtonElement
@@ -97,7 +120,7 @@ function RecycleBinWorkspace({ scope, session, ready }: {
     purgeItems, purgeReceiptId, submitPurge, retryPurge,
     restoreItems, submitRestore, retryRestore, restoreConflictAsCopy, closeRestore,
   } = useRecycleBinActions(setSelected)
-  const locked = !!busy || !!unknown
+  const locked = !!busy || !!unknown || restorePreparing
 
   const list = useQuery({
     queryKey: ['unified-recycle-bin', scope, domain, search, page],
@@ -162,6 +185,71 @@ function RecycleBinWorkspace({ scope, session, ready }: {
     })
   }
 
+  async function prepareRestore(itemsToRestore: UnifiedRecycleBinItem[]) {
+    if (locked || !itemsToRestore.length) return
+    const folderItems = itemsToRestore.filter((item) => item.domain === 'notes' && item.type === 'folder')
+    const tagItems = itemsToRestore.filter((item) => item.domain === 'notes' && item.type === 'tag')
+    if (!folderItems.length && !tagItems.length) {
+      submitRestore(itemsToRestore)
+      return
+    }
+
+    setRestorePreparing(true)
+    try {
+      const [folders, tags] = await Promise.all([
+        Promise.all(folderItems.map(async (item) => {
+          const expectedDeletedAt = item.expectedDeletedAt ?? item.recycledAt
+          if (!expectedDeletedAt) throw new Error('文件夹缺少删除版本信息，请刷新回收站后重试')
+          return {
+            item,
+            preview: await getNativeNoteFolderRestorePreview(
+              item.id, expectedDeletedAt, undefined, session ?? undefined),
+          }
+        })),
+        Promise.all(tagItems.map(async (item) => {
+          const expectedDeletedAt = item.expectedDeletedAt ?? item.recycledAt
+          if (!expectedDeletedAt) throw new Error('标签缺少删除版本信息，请刷新回收站后重试')
+          return {
+            item,
+            preview: await getNativeNoteTagRestorePreview(
+              item.id, expectedDeletedAt, undefined, session ?? undefined),
+          }
+        })),
+      ])
+      const requiresConfirmation = folders.some(({ preview }) =>
+        preview.parentMissing || preview.nameWillChange) || tags.some(({ preview }) =>
+        preview.requiresReuseConfirmation)
+      if (requiresConfirmation) setRestoreConfirmation({ items: itemsToRestore, folders, tags })
+      else submitRestore(itemsToRestore)
+    } catch (error) {
+      notifyError(error instanceof Error ? error.message : '读取恢复预览失败，请刷新回收站后重试')
+    } finally {
+      setRestorePreparing(false)
+    }
+  }
+
+  function confirmRestorePreview() {
+    if (!restoreConfirmation) return
+    const expectedRestoredNames = new Map(restoreConfirmation.folders.map(({ item, preview }) =>
+      [item.id, preview.proposedName ?? preview.name]))
+    const confirmRootFallbackIds = new Set(restoreConfirmation.folders
+      .filter(({ preview }) => preview.parentMissing)
+      .map(({ item }) => item.id))
+    const confirmTagReuseIds = new Set(restoreConfirmation.tags
+      .filter(({ preview }) => preview.requiresReuseConfirmation)
+      .map(({ item }) => item.id))
+    const expectedExistingTagIds = new Map(restoreConfirmation.tags
+      .filter(({ preview }) => preview.requiresReuseConfirmation && preview.existingTagId)
+      .map(({ item, preview }) => [item.id, preview.existingTagId!]))
+    submitRestore(restoreConfirmation.items, {
+      confirmRootFallbackIds,
+      confirmTagReuseIds,
+      expectedRestoredNames,
+      expectedExistingTagIds,
+    })
+    setRestoreConfirmation(null)
+  }
+
   return (
     <div>
       <PageHeader
@@ -203,7 +291,7 @@ function RecycleBinWorkspace({ scope, session, ready }: {
             size="sm"
             loading={busy === 'restore'}
             disabled={locked && !replaySelectedRestore}
-            onClick={replaySelectedRestore ? replayUnknown : () => submitRestore(selectedItems)}
+            onClick={replaySelectedRestore ? replayUnknown : () => void prepareRestore(selectedItems)}
           >
             恢复所选
           </Button>
@@ -365,7 +453,14 @@ function RecycleBinWorkspace({ scope, session, ready }: {
                   </td>
                   <td className="max-w-[240px] px-3 py-2 text-text-1">
                     <div className="truncate">{item.title}</div>
-                    {item.affectedCount > 1 && <div className="text-[11px] text-text-4">同一操作影响 {item.affectedCount} 项</div>}
+                    {(item.type === 'tag' || item.type === 'folder') &&
+                      <div className="text-[11px] text-text-4">
+                        {item.type === 'tag'
+                          ? item.affectedCount + ' 篇关联笔记'
+                          : '子树共 ' + item.affectedCount + ' 个目录与笔记'}
+                      </div>}
+                    {item.type !== 'tag' && item.type !== 'folder' && item.affectedCount > 1 &&
+                      <div className="text-[11px] text-text-4">同一操作影响 {item.affectedCount} 项</div>}
                   </td>
                   <td className="max-w-[280px] px-3 py-2 text-text-3">
                     <div className="truncate">{item.location ?? '—'}</div>
@@ -383,7 +478,9 @@ function RecycleBinWorkspace({ scope, session, ready }: {
                         查看
                       </Button>
                     )}
-                    <Button variant="ghost" size="sm" disabled={locked} onClick={() => submitRestore([item])}>恢复</Button>
+                    <Button variant="ghost" size="sm" disabled={locked} onClick={() => void prepareRestore([item])}>
+                      {restorePreparing ? '读取预览…' : '恢复'}
+                    </Button>
                   </td>
                 </tr>
               )
@@ -434,6 +531,52 @@ function RecycleBinWorkspace({ scope, session, ready }: {
           setPurgeOpen(false)
         }}
       />
+
+      <Dialog open={restoreConfirmation !== null} onOpenChange={(open) => {
+        if (!open) setRestoreConfirmation(null)
+      }}>
+        <DialogContent className="max-w-[560px]">
+          <DialogHeader
+            title="确认恢复位置与标签"
+            description="服务器会在提交时再次核对目录状态和恢复名称。"
+          />
+          <DialogBody className="space-y-4">
+            {restoreConfirmation?.folders.map(({ item, preview: folder }) => (
+              <section key={recycleBinKey(item)} className="space-y-1 rounded-ctl border border-divider p-3 text-[13px]">
+                <div className="font-medium text-text-1">文件夹：{item.title}</div>
+                <div className="text-text-3">
+                  恢复路径：{folder.parentMissing
+                    ? '根目录'
+                    : [...folder.targetPath.map((segment) => segment.name), folder.proposedName ?? folder.name].join(' / ')}
+                </div>
+                {folder.parentMissing && (
+                  <div className="text-warn">原上级目录已不存在，将恢复到根目录。</div>
+                )}
+                {folder.nameWillChange && (
+                  <div className="text-text-3">名称冲突，恢复后名称为「{folder.proposedName ?? folder.name}」。</div>
+                )}
+                <div className="text-text-3">包含 {folder.folderCount} 个文件夹和 {folder.noteCount} 篇笔记。</div>
+              </section>
+            ))}
+            {restoreConfirmation?.tags.map(({ item, preview: tag }) => (
+              <section key={recycleBinKey(item)} className="space-y-1 rounded-ctl border border-divider p-3 text-[13px]">
+                <div className="font-medium text-text-1">标签：{item.title}</div>
+                {tag.requiresReuseConfirmation && (
+                  <div className="text-text-3">将复用现有标签「{tag.existingTagName ?? tag.name}」。</div>
+                )}
+                <div className="text-text-3">原关联 {tag.associatedNoteCount} 篇笔记，其中 {tag.remainingNoteCount} 篇仍存在、{tag.recycledNoteCount} 篇位于回收站。</div>
+                {tag.additionalAssociationCount > 0 && (
+                  <div className="text-text-3">恢复后会补回 {tag.additionalAssociationCount} 条仍有效的关联。</div>
+                )}
+              </section>
+            ))}
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setRestoreConfirmation(null)}>取消</Button>
+            <Button variant="primary" onClick={confirmRestorePreview}>确认恢复</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

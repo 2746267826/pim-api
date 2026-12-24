@@ -39,6 +39,10 @@ public sealed partial class NoteMaterialUploadStore
                     return DescribeFolder(existing);
                 throw Conflict("同一目录标识已经用于其他目录");
             }
+            if (FolderIdIsRecycled(ledger, requestedId))
+                throw Conflict("该目录标识仍保留在回收站中，不能用于新目录");
+            if (ledger.PurgedFolderIds.Contains(requestedId))
+                throw Conflict("该目录标识已彻底删除，不能重新用于其他目录");
             if (FolderNameTaken(ledger, parentFolderId, name))
                 throw Conflict("同一层已有同名目录");
             var now = _clock.GetUtcNow();
@@ -73,7 +77,7 @@ public sealed partial class NoteMaterialUploadStore
         var parentFolderId = NormalizeParent(folder.ParentFolderId);
         if (FolderNameTaken(ledger, parentFolderId, name, folderId))
             throw Conflict("同一层已有同名目录");
-        var renamed = folder with { Name = name, UpdatedAt = _clock.GetUtcNow() };
+        var renamed = folder with { Name = name, UpdatedAt = NextFolderUpdateAt(folder.UpdatedAt) };
         ledger.Folders[Key(folderId)] = renamed;
         await SaveLedgerAsync(userId, ledger, ct);
         return DescribeFolder(renamed);
@@ -96,7 +100,11 @@ public sealed partial class NoteMaterialUploadStore
             return DescribeFolder(folder);
         if (FolderNameTaken(ledger, parentFolderId, folder.Name, folderId))
             throw Conflict("目标层已有同名目录");
-        var moved = folder with { ParentFolderId = parentFolderId, UpdatedAt = _clock.GetUtcNow() };
+        var moved = folder with
+        {
+            ParentFolderId = parentFolderId,
+            UpdatedAt = NextFolderUpdateAt(folder.UpdatedAt)
+        };
         ledger.Folders[Key(folderId)] = moved;
         await SaveLedgerAsync(userId, ledger, ct);
         return DescribeFolder(moved);
@@ -110,6 +118,8 @@ public sealed partial class NoteMaterialUploadStore
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
         RequireActive(ledger, noteId, "移动笔记");
+        if (IsInDeletedFolder(ledger, noteId))
+            throw Conflict("笔记所在文件夹正在回收，请刷新后重试");
         var currentVersionId = Current(ledger, noteId);
         if (currentVersionId is null ||
             !ledger.Versions.TryGetValue(Key(currentVersionId.Value), out var currentVersion) ||
@@ -144,7 +154,8 @@ public sealed partial class NoteMaterialUploadStore
         var page = new List<(Guid NoteId, string Title, Guid VersionId, bool HasConflict,
             DateTimeOffset CreatedAt, DateTimeOffset? LastModifiedAt,
             NativeNoteRecordingSummaryDto Audio, Guid? FolderId,
-            IReadOnlyList<NativeNoteFolderPathSegmentDto> FolderPath)>();
+            IReadOnlyList<NativeNoteFolderPathSegmentDto> FolderPath,
+            IReadOnlyList<NativeNoteTagSummaryDto> Tags)>();
         var total = 0;
         string? nextCursor = null;
         await using (var lease = await LockAsync(userId, ct))
@@ -176,7 +187,8 @@ public sealed partial class NoteMaterialUploadStore
                 .Where(item => item.Parsed != Guid.Empty &&
                     ledger.Versions.TryGetValue(Key(item.Head.Value), out var version) &&
                     version.NoteId == item.Parsed && version.Phase == "Uploaded" &&
-                    !IsRecycled(ledger, item.Parsed))
+                    !IsRecycled(ledger, item.Parsed) &&
+                    !IsInDeletedFolder(ledger, item.Parsed))
                 .Select(item => (NoteId: item.Parsed, VersionId: item.Head.Value,
                     Entry: ledger.Versions[Key(item.Head.Value)], HasConflict: conflicts.Contains(item.Parsed),
                     FolderId: NoteFolderId(ledger, item.Parsed)))
@@ -213,10 +225,12 @@ public sealed partial class NoteMaterialUploadStore
             var window = NoteListPaging.Read(order, userId, fingerprint, rows, offset, limit, cursor);
             total = window.Total;
             nextCursor = window.NextCursor;
+            var tagsChanged = false;
             foreach (var item in window.Items)
             {
                 var request = await RequestAsync(userId, item.VersionId, ct);
                 _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
+                tagsChanged |= ApplyGeneratedTags(ledger, item.NoteId, request.InputJson);
                 var value = ReadMetadata(request.InputJson);
                 page.Add((item.NoteId, value.Title, item.VersionId, item.HasConflict,
                     value.CreatedAt,
@@ -224,8 +238,9 @@ public sealed partial class NoteMaterialUploadStore
                         ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
                         : null,
                     value.Audio, item.FolderId,
-                    FolderPath(ledger, item.FolderId)));
+                    FolderPath(ledger, item.FolderId), TagSummaries(ledger, item.NoteId)));
             }
+            if (tagsChanged) await SaveLedgerAsync(userId, ledger, ct);
             currentFolder = storedFolder is null ? null : DescribeFolder(storedFolder);
             path = FolderPath(ledger, currentFolderId);
             folders = DirectChildFolders(ledger, currentFolderId).Select(DescribeFolder).ToArray();
@@ -237,7 +252,7 @@ public sealed partial class NoteMaterialUploadStore
             var status = await processing(userId, item.NoteId, item.VersionId, ct);
             items.Add(new NativeNoteDirectoryItemDto(item.NoteId, item.Title, item.VersionId,
                 item.HasConflict, item.CreatedAt, item.LastModifiedAt, item.Audio, status,
-                item.FolderId, item.FolderPath));
+                item.FolderId, item.FolderPath, item.Tags));
         }
         return new NativeNoteDirectoryPageDto(currentFolder, path, folders, total, offset, items,
             nextCursor);
@@ -247,10 +262,11 @@ public sealed partial class NoteMaterialUploadStore
     {
         var noteKey = Key(noteId);
         if (ledger.NoteFolders.ContainsKey(noteKey)) return;
-        var folderId = requestedFolderId is { } requested &&
-            requested != Guid.Empty && ledger.Folders.ContainsKey(Key(requested))
+        var folderId = requestedFolderId is { } requested && requested != Guid.Empty
             ? requested
             : Guid.Empty;
+        if (folderId != Guid.Empty && !ledger.Folders.ContainsKey(Key(folderId)))
+            throw Conflict("新笔记的目标目录已删除或正在回收，请重新选择目录后上传");
         ledger.NoteFolders[noteKey] = folderId;
     }
 
@@ -347,4 +363,10 @@ public sealed partial class NoteMaterialUploadStore
 
     private static Guid? NormalizeParent(Guid? parentFolderId) =>
         parentFolderId is null || parentFolderId == Guid.Empty ? null : parentFolderId;
+
+    private DateTimeOffset NextFolderUpdateAt(DateTimeOffset previous)
+    {
+        var now = _clock.GetUtcNow();
+        return now > previous ? now : previous.AddTicks(1);
+    }
 }

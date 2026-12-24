@@ -433,7 +433,11 @@ public sealed class NoteSearchProvider(
         AddOptionalText(note, fields, "body", "正文", 58);
         AddOptionalText(note, fields, "summary", "总结", 46);
         AddOptionalText(note, fields, "overview", "概览", 44);
-        if (note.TryGetProperty("tags", out var tags))
+        if (source.OrganizationTags is { } organizationTags)
+        {
+            AddField(fields, "tags", "标签", string.Join(' ', organizationTags), 38);
+        }
+        else if (note.TryGetProperty("tags", out var tags))
         {
             var value = tags.ValueKind switch
             {

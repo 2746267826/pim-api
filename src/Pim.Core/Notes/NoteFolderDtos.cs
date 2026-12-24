@@ -19,7 +19,8 @@ public sealed record NativeNoteDirectoryItemDto(
     NativeNoteRecordingSummaryDto Audio,
     NativeNoteProcessingSummaryDto Processing,
     Guid? FolderId,
-    IReadOnlyList<NativeNoteFolderPathSegmentDto> FolderPath);
+    IReadOnlyList<NativeNoteFolderPathSegmentDto> FolderPath,
+    IReadOnlyList<NativeNoteTagSummaryDto>? Tags = null);
 
 public sealed record NativeNoteDirectoryPageDto(
     NativeNoteFolderDto? Folder,
@@ -40,6 +41,39 @@ public sealed record RenameNativeNoteFolderRequest(string Name);
 public sealed record MoveNativeNoteFolderRequest(Guid? ParentFolderId);
 
 public sealed record MoveNativeNoteToFolderRequest(Guid? FolderId);
+
+public sealed record NativeNoteFolderRecycleDto(
+    Guid FolderId,
+    string Name,
+    DateTimeOffset DeletedAt,
+    int FolderCount,
+    int NoteCount,
+    bool Changed,
+    bool Pending = false);
+
+public sealed record NativeNoteFolderRestorePreviewDto(
+    Guid FolderId,
+    string Name,
+    Guid? TargetParentFolderId,
+    IReadOnlyList<NativeNoteFolderPathSegmentDto> TargetPath,
+    int FolderCount,
+    int NoteCount,
+    bool ParentMissing,
+    bool NameWillChange,
+    string? ProposedName);
+
+public sealed record NativeNoteFolderDeletePreviewDto(
+    Guid FolderId,
+    string Name,
+    IReadOnlyList<NativeNoteFolderPathSegmentDto> Path,
+    int FolderCount,
+    int NoteCount,
+    string PreviewToken);
+
+public sealed record RestoreNativeNoteFolderRequest(
+    DateTimeOffset ExpectedDeletedAt,
+    bool ConfirmRootFallback = false,
+    string? ExpectedRestoredName = null);
 
 public sealed record NativeNoteFolderAssignmentDto(
     Guid NoteId,

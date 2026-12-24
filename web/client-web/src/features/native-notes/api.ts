@@ -1,4 +1,5 @@
 import {
+  apiDelete,
   apiGet,
   apiPatch,
   apiPost,
@@ -20,6 +21,63 @@ export type NativeNoteDirectoryPage = components['schemas']['NativeNoteDirectory
 export type NativeNoteDirectoryItem = components['schemas']['NativeNoteDirectoryItemDto']
 export type NativeNoteFolder = components['schemas']['NativeNoteFolderDto']
 export type NativeNoteFolderAssignment = components['schemas']['NativeNoteFolderAssignmentDto']
+export type NativeNoteTag = {
+  tagId: string
+  name: string
+  noteCount: number
+  createdAt: string
+  updatedAt: string
+  recycledNoteCount: number
+}
+export type NativeNoteTagRenamePreview = {
+  sourceTagId: string
+  sourceName: string
+  targetTagId: string | null
+  targetName: string | null
+  sourceNoteCount: number
+  sourceRecycledNoteCount: number
+  targetNoteCount: number
+  targetRecycledNoteCount: number
+  requiresMergeConfirmation: boolean
+  previewToken: string
+}
+export type NativeNoteTagSummary = { tagId: string; name: string }
+export type NativeNoteTagAssignment = { noteId: string; tags: NativeNoteTagSummary[] }
+export type NativeNoteDirectoryItemWithTags = NativeNoteDirectoryItem & {
+  tags?: NativeNoteTagSummary[] | null
+}
+export type NativeNoteTagBrowsePage = Omit<NativeNoteDirectoryPage, 'items'> & {
+  tag: NativeNoteTag
+  items: NativeNoteDirectoryItemWithTags[]
+}
+export type NativeNoteFolderDeletePreview = {
+  folderId: string
+  name: string
+  path: Array<{ folderId: string; name: string }>
+  folderCount: number
+  noteCount: number
+  previewToken: string
+}
+export type NativeNoteFolderRestorePreview = {
+  folderId: string
+  name: string
+  targetParentFolderId: string | null
+  targetPath: Array<{ folderId: string; name: string }>
+  folderCount: number
+  noteCount: number
+  parentMissing: boolean
+  nameWillChange: boolean
+  proposedName: string | null
+}
+export type NativeNoteFolderRecycle = {
+  folderId: string
+  name: string
+  deletedAt: string
+  folderCount: number
+  noteCount: number
+  changed: boolean
+  pending?: boolean
+}
 export type NativeNoteVersion = components['schemas']['NoteMaterialVersionDto']
 export type NativeNoteUpload = components['schemas']['NoteMaterialUploadDto']
 export type NativeNoteUploadSource = components['schemas']['NoteAsrSourceDto']
@@ -177,6 +235,89 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
           { folderId },
           options,
         )),
+
+    tags: (signal?: AbortSignal) =>
+      scoped(signal, (options) => apiGet<NativeNoteTag[]>("/api/v1/native-notes/tags", options)),
+
+    noteTags: (noteId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) => apiGet<NativeNoteTagAssignment>(
+        "/api/v1/native-notes/" + encodeURIComponent(noteId) + "/tags", options,
+      )),
+
+    setNoteTags: (noteId: string, names: string[], signal?: AbortSignal) =>
+      scoped(signal, (options) => apiPut<NativeNoteTagAssignment>(
+        "/api/v1/native-notes/" + encodeURIComponent(noteId) + "/tags", { names }, options,
+      )),
+
+    tagRenamePreview: (tagId: string, name: string, signal?: AbortSignal) => {
+      const query = new URLSearchParams({ name })
+      return scoped(signal, (options) => apiGet<NativeNoteTagRenamePreview>(
+        "/api/v1/native-notes/tags/" + encodeURIComponent(tagId) +
+          "/rename-preview?" + query.toString(), options,
+      ))
+    },
+
+    renameTag: (
+      tagId: string,
+      name: string,
+      mergeExisting = false,
+      expectedTargetTagId?: string,
+      expectedPreviewToken?: string,
+      signal?: AbortSignal,
+    ) =>
+      scoped(signal, (options) => apiPatch<NativeNoteTag>(
+        "/api/v1/native-notes/tags/" + encodeURIComponent(tagId),
+        { name, mergeExisting, expectedTargetTagId, expectedPreviewToken }, options,
+      )),
+
+    deleteTag: (tagId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) => apiDelete<{
+        tagId: string
+        name: string
+        deletedAt: string
+        associatedNoteCount: number
+        changed: boolean
+      }>("/api/v1/native-notes/tags/" + encodeURIComponent(tagId), options)),
+
+    taggedNotes: (
+      tagId: string,
+      offset: number,
+      limit = 50,
+      order: "recent_edited" | "recent_created" = "recent_edited",
+      cursor: string | null = null,
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) => {
+      const query = new URLSearchParams({ offset: String(offset), limit: String(limit), sort: order })
+      if (cursor) query.set("cursor", cursor)
+      const path = "/api/v1/native-notes/tags/" + encodeURIComponent(tagId) +
+        "/directory?" + query.toString()
+      return apiGet<Omit<NativeNoteTagBrowsePage, 'folder' | 'path' | 'folders'>>(path, options)
+        .then((page) => ({ ...page, path: [], folders: [] }))
+    }),
+
+    folderDeletePreview: (folderId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) => apiGet<NativeNoteFolderDeletePreview>(
+        "/api/v1/native-notes/folders/" + encodeURIComponent(folderId) + "/delete-preview",
+        options,
+      )),
+
+    deleteFolder: (folderId: string, previewToken: string, signal?: AbortSignal) =>
+      scoped(signal, (options) => apiDelete<NativeNoteFolderRecycle>(
+        "/api/v1/native-notes/folders/" + encodeURIComponent(folderId) +
+          "?expectedPreviewToken=" + encodeURIComponent(previewToken), options,
+      )),
+
+    folderRestorePreview: (
+      folderId: string,
+      expectedDeletedAt: string,
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) => {
+      const query = new URLSearchParams({ expectedDeletedAt })
+      return apiGet<NativeNoteFolderRestorePreview>(
+        "/api/v1/native-notes/folders/" + encodeURIComponent(folderId) +
+          "/restore-preview?" + query.toString(), options,
+      )
+    }),
 
     current: (noteId: string, signal?: AbortSignal) =>
       scoped(signal, (options) =>

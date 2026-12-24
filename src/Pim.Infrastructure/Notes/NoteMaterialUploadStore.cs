@@ -310,7 +310,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         foreach (var head in ledger.Heads)
         {
             if (!Guid.TryParseExact(head.Key, "D", out var noteId)) continue;
-            if (IsRecycled(ledger, noteId)) continue;
+            if (IsRecycled(ledger, noteId) || IsInDeletedFolder(ledger, noteId)) continue;
             if (!ledger.Versions.TryGetValue(Key(head.Value), out var version) ||
                 version.NoteId != noteId || version.Phase != "Uploaded")
                 continue;
@@ -320,8 +320,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 ledgerChanged = true;
             }
             var request = await RequestAsync(userId, head.Value, ct);
+            ledgerChanged |= ApplyGeneratedTags(ledger, noteId, request.InputJson);
             result.Add(new NativeNoteSearchSource(noteId, head.Value, request.InputJson,
-                version.ContentSavedAtMillis, version.CreatedAt, true, false));
+                version.ContentSavedAtMillis, version.CreatedAt, true, false,
+                TagSummaries(ledger, noteId).Select(tag => tag.Name).ToArray()));
             // A conflict version is a pending candidate that the user can still search. It is
             // never the note's current content and never replaces the head for display metadata.
             foreach (var (pendingKey, conflict) in ledger.Versions
@@ -340,7 +342,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 var pendingRequest = await RequestAsync(userId, pendingVersionId, ct);
                 result.Add(new NativeNoteSearchSource(noteId, pendingVersionId,
                     pendingRequest.InputJson, pending.ContentSavedAtMillis,
-                    pending.CreatedAt, false, true));
+                    pending.CreatedAt, false, true,
+                    TagSummaries(ledger, noteId).Select(tag => tag.Name).ToArray()));
             }
         }
         if (ledgerChanged) await SaveLedgerAsync(userId, ledger, ct);
@@ -1154,6 +1157,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             if (!conflict && makeCurrent)
             {
                 ledger.Heads[Key(entry.NoteId)] = versionId;
+                ApplyGeneratedTags(ledger, entry.NoteId, request.InputJson);
                 if (firstCurrent)
                     AssignInitialNoteFolder(ledger, entry.NoteId, request.FolderId);
             }
@@ -1186,6 +1190,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         ledger.Heads[Key(entry.NoteId)] = versionId;
         entry = entry with { Phase = "Uploaded", HasConflict = false };
         ledger.Versions[Key(versionId)] = entry;
+        ApplyGeneratedTags(ledger, entry.NoteId, request.InputJson);
         if (firstCurrent && !HasNoteFolder(ledger, entry.NoteId))
             AssignInitialNoteFolder(ledger, entry.NoteId, request.FolderId);
         if (!entry.ContentClockResolved)
@@ -1227,6 +1232,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             {
                 ledger.Versions[Key(created.VersionId)] = created.Entry;
                 ledger.Heads[Key(entry.NoteId)] = created.VersionId;
+                var mergedRequest = await RequestAsync(userId, created.VersionId, ct);
+                ApplyGeneratedTags(ledger, entry.NoteId, mergedRequest.InputJson);
             }
             entry = entry with { Phase = "Uploaded", HasConflict = false };
             ledger.Versions[Key(versionId)] = entry;
@@ -1415,7 +1422,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             await DeleteAudioCacheAsync(userId, key, ct);
         }
         ledger.Heads.Remove(Key(noteId));
-        ledger.NoteFolders.Remove(Key(noteId));
+        RemovePurgedNoteOrganizationState(ledger, noteId);
         ledger.Notes.Remove(Key(noteId));
         await SaveLedgerAsync(userId, ledger, ct);
         await PurgeAsync(userId, ledger, ct);
@@ -1873,7 +1880,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             throw Conflict("笔记状态已变化或材料尚未清理，不能完成永久删除");
         ledger.DeletedNotes.Remove(key);
         ledger.Notes.Remove(key);
-        ledger.NoteFolders.Remove(key);
+        RemovePurgedNoteOrganizationState(ledger, noteId);
         // Retain only the stable identity. A pre-lifecycle note and a purged note
         // otherwise both look like an absent member of Notes to late task writers.
         ledger.PurgedNoteIds.Add(noteId);
@@ -2787,7 +2794,15 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         public Dictionary<string, Guid> Heads { get; init; } = new(StringComparer.Ordinal);
         public HashSet<string> Deletions { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredFolder> Folders { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, StoredDeletedFolder> DeletedFolders { get; init; } = new(StringComparer.Ordinal);
+        public HashSet<Guid> PurgedFolderIds { get; init; } = [];
         public Dictionary<string, Guid> NoteFolders { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, StoredTag> Tags { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, Guid[]> NoteTags { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, StoredDeletedTag> DeletedTags { get; init; } = new(StringComparer.Ordinal);
+        public HashSet<string> ManualTagAssignments { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> ManualTagAssignmentFingerprints { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, StoredTagAlias> TagAliases { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredNoteState> Notes { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredNoteDeletion> DeletedNotes { get; init; } = new(StringComparer.Ordinal);
         public HashSet<Guid> PurgedNoteIds { get; init; } = [];
@@ -2807,6 +2822,20 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
 
     private sealed record StoredFolder(Guid FolderId, Guid? ParentFolderId, string Name,
         DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
+
+    private sealed record StoredDeletedFolder(Guid RootFolderId, DateTimeOffset DeletedAt,
+        StoredFolder[] Folders, Dictionary<string, Guid> NoteFolders, bool Pending = true);
+
+    private sealed record StoredTag(Guid TagId, string Name, DateTimeOffset CreatedAt,
+        DateTimeOffset UpdatedAt, DateTimeOffset? DeletedAt = null);
+
+    private sealed record StoredDeletedTag(Guid TagId, DateTimeOffset DeletedAt,
+        Guid[] NoteIds);
+
+    private sealed record StoredTagAlias(
+        Guid TargetTagId,
+        DateTimeOffset? SourceDeletedAt,
+        int AssociatedNoteCount);
 
     private sealed record StoredNoteState(string Status, DateTimeOffset UpdatedAt,
         DateTimeOffset? RecycledAt = null);
@@ -2831,4 +2860,5 @@ internal sealed record NativeNoteSearchSource(
     long? ContentSavedAtMillis,
     DateTimeOffset CreatedAt,
     bool IsCurrent,
-    bool Pending);
+    bool Pending,
+    IReadOnlyList<string>? OrganizationTags = null);
