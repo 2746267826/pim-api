@@ -686,14 +686,16 @@ export async function hydrateParsedPhotos(
       result.push(block)
       continue
     }
-    const bytes = await readFile(material.upload.versionId, block.fileIndex)
     if (block.kind === 'photo') {
+      const bytes = await readFile(material.upload.versionId, block.fileIndex)
       if (await sha256Hex(bytes) !== block.sha256) {
         throw new Error('已保存照片的原字节摘要不匹配，未进入编辑')
       }
       result.push({ ...block, kind: 'photo', bytes })
       continue
     }
+    if (block.kind !== 'ink') throw new Error('固定材料包含未知正文块')
+    const bytes = await readFile(material.upload.versionId, block.fileIndex)
     const rawInk = rawBlocksById.get(block.id)
     const rawInkKind = rawInk ? (JSON.parse(rawInk) as { kind?: string }).kind : undefined
     const rawInkJson = rawInkKind === 'ink' && rawInk ? extractJsonValue(rawInk, ['ink']) : undefined
