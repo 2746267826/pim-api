@@ -114,6 +114,8 @@ export class UploadEngine {
   private listeners = new Set<Listener>()
   /** 每个任务完成时的清理纪元，避免旧实例把已清理记录重新写回。 */
   private completionEpochs = new Map<string, number>()
+  /** 站点重置后，旧上传完成时不得再写回本机状态或继续处理新队列。 */
+  private resetGeneration = 0
 
   subscribe(fn: Listener): () => void {
     this.listeners.add(fn)
@@ -154,6 +156,17 @@ export class UploadEngine {
     remove(STORAGE_KEYS.transferHistory)
     if (cleared > 0 || this.queue.length !== before) this.emit()
     return cleared
+  }
+
+  /** 清除站点重置范围内的全部传输状态，包括进行中和排队中的本机条目。 */
+  reset(): void {
+    const hadItems = this.queue.length > 0 || this.historyCount() > 0
+    this.resetGeneration += 1
+    this.queue = []
+    this.completionEpochs.clear()
+    setJSON(STORAGE_KEYS.transferHistoryClearEpoch, readClearEpoch() + 1)
+    remove(STORAGE_KEYS.transferHistory)
+    if (hadItems) this.emit()
   }
 
   private persist() {
@@ -237,17 +250,21 @@ export class UploadEngine {
   private async drain() {
     if (this.running) return
     this.running = true
+    const generation = this.resetGeneration
     try {
       for (;;) {
+        if (generation !== this.resetGeneration) break
         const next = this.queue.find((t) => t.status === 'queued')
         if (!next) break
         next.status = 'uploading'
         this.emit()
         try {
           await this.uploadOne(next)
+          if (generation !== this.resetGeneration) break
           next.status = 'done'
           next.progress = 1
         } catch (err) {
+          if (generation !== this.resetGeneration) break
           next.status = 'failed'
           next.error = err instanceof Error ? err.message : String(err)
         }
@@ -258,6 +275,7 @@ export class UploadEngine {
       }
     } finally {
       this.running = false
+      if (this.queue.some((item) => item.status === 'queued')) void this.drain()
     }
   }
 

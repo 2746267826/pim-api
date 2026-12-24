@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Link } from 'react-router'
+import { Link, useNavigate } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   FileClock,
@@ -17,6 +17,7 @@ import {
   CardSubtitle,
   CardTitle,
   Checkbox,
+  ConfirmDialog,
   Dialog,
   DialogBody,
   DialogContent,
@@ -37,6 +38,7 @@ import {
   type TemporaryCacheClearResult,
 } from '../storage-cache/cache-cleanup'
 import { belongsToOtherServer, ordinaryDraftProcessingHref, serverLabel } from '../storage-cache/display'
+import { resetWebSiteData } from '../storage-cache/site-data-reset'
 
 function CountCard({
   icon: Icon,
@@ -68,7 +70,7 @@ function CountCard({
 }
 
 export function StorageCachePage() {
-  const { user } = useAuth()
+  const { user, logout } = useAuth()
   const ownerId = user?.id ?? ''
   const canViewVersionDrafts = user?.role === 'admin'
   const queryClient = useQueryClient()
@@ -80,6 +82,10 @@ export function StorageCachePage() {
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<TemporaryCacheClearResult | null>(null)
   const [error, setError] = useState('')
+  const [siteResetError, setSiteResetError] = useState('')
+  const [siteResetOpen, setSiteResetOpen] = useState(false)
+  const [siteResetBusy, setSiteResetBusy] = useState(false)
+  const navigate = useNavigate()
 
   const snapshot = snapshotTemporaryCache(queryClient, ownerId)
   const protectedCount = snapshot.unsavedDrafts.length + snapshot.aiDrafts.length
@@ -110,6 +116,22 @@ export function StorageCachePage() {
       notifyError('清理临时缓存失败')
     } finally {
       setBusy(false)
+    }
+  }
+
+  async function resetSiteData() {
+    setSiteResetBusy(true)
+    setSiteResetError('')
+    try {
+      await resetWebSiteData(queryClient)
+      logout()
+      notifySuccess('站点数据已重置', '请重新配置服务器并登录')
+      navigate('/login', { replace: true })
+    } catch (failure) {
+      setSiteResetError(failure instanceof Error ? failure.message : '重置站点数据失败，请稍后重试')
+      notifyError('重置站点数据失败')
+    } finally {
+      setSiteResetBusy(false)
     }
   }
 
@@ -287,6 +309,30 @@ export function StorageCachePage() {
         )}
 
         {error && <InlineAlert tone="crit" title="清理未完成">{error}</InlineAlert>}
+
+        <section aria-labelledby="site-data-reset-heading">
+          <Card className="border-crit-border bg-crit-soft/30 p-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <Trash2 className="size-4 shrink-0 text-crit" aria-hidden />
+                  <CardTitle id="site-data-reset-heading">重置站点数据</CardTitle>
+                  <StatusBadge tone="crit" dot={false}>高影响</StatusBadge>
+                </div>
+                <CardSubtitle className="mt-2">
+                  清除当前浏览器保存的 PIM Web 登录令牌、服务器地址、草稿、查询缓存、传输状态、诊断记录和页面偏好，然后返回登录页。
+                </CardSubtitle>
+              </div>
+              <Button variant="danger-soft" size="sm" onClick={() => setSiteResetOpen(true)}>
+                <Trash2 className="size-4" aria-hidden /> 重置站点数据
+              </Button>
+            </div>
+            <p className="mt-3 text-xs leading-5 text-text-3">
+              云端笔记、文件和账号数据继续保存在服务器。重置完成后需要重新填写服务器地址并登录。
+            </p>
+            {siteResetError && <InlineAlert className="mt-3" tone="crit" title="重置未完成">{siteResetError}</InlineAlert>}
+          </Card>
+        </section>
       </div>
 
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
@@ -391,6 +437,21 @@ export function StorageCachePage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        open={siteResetOpen}
+        onOpenChange={setSiteResetOpen}
+        title="重置站点数据？"
+        description="此操作会清除当前浏览器中的 PIM Web 本机数据并退出登录。"
+        tone="danger"
+        impact={{
+          summary: '将清除登录令牌、服务器地址、查询缓存、对象 URL、传输状态、草稿、诊断记录和页面偏好。',
+        }}
+        requireText="重置站点数据"
+        confirmLabel="确认重置站点数据"
+        onConfirm={() => resetSiteData()}
+        loading={siteResetBusy}
+      />
     </div>
   )
 }
