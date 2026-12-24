@@ -694,16 +694,19 @@ export async function hydrateParsedPhotos(
       result.push({ ...block, kind: 'photo', bytes })
       continue
     }
-    if (block.kind !== 'ink') throw new Error('固定材料包含未知正文块')
-    const bytes = await readFile(material.upload.versionId, block.fileIndex)
-    const rawInk = rawBlocksById.get(block.id)
-    const rawInkKind = rawInk ? (JSON.parse(rawInk) as { kind?: string }).kind : undefined
-    const rawInkJson = rawInkKind === 'ink' && rawInk ? extractJsonValue(rawInk, ['ink']) : undefined
-    const actual = await sha256Hex(encoder.encode(rawInkJson ?? JSON.stringify(block.ink)))
-    const expectedPath = `assets/${block.id}-${actual}.png`
-    if (block.path !== expectedPath) throw new Error('手写卡片原始笔迹与预览图路径不一致，未进入编辑')
-    if (await sha256Hex(bytes) !== block.previewSha256) throw new Error('手写预览图原字节摘要不匹配，未进入编辑')
-    result.push({ ...block, kind: 'ink', sha256: actual, bytes })
+    if (block.kind === 'ink') {
+      const bytes = await readFile(material.upload.versionId, block.fileIndex)
+      const rawInk = rawBlocksById.get(block.id)
+      const rawInkKind = rawInk ? (JSON.parse(rawInk) as { kind?: string }).kind : undefined
+      const rawInkJson = rawInkKind === 'ink' && rawInk ? extractJsonValue(rawInk, ['ink']) : undefined
+      const actual = await sha256Hex(encoder.encode(rawInkJson ?? JSON.stringify(block.ink)))
+      const expectedPath = `assets/${block.id}-${actual}.png`
+      if (block.path !== expectedPath) throw new Error('手写卡片原始笔迹与预览图路径不一致，未进入编辑')
+      if (await sha256Hex(bytes) !== block.previewSha256) throw new Error('手写预览图原字节摘要不匹配，未进入编辑')
+      result.push({ ...block, kind: 'ink', sha256: actual, bytes })
+      continue
+    }
+    throw new Error('固定材料包含未知正文块')
   }
   return result
 }
