@@ -215,12 +215,14 @@ public sealed class UnifiedRecycleBinService(
                 if (item.ExpectedRevision is not { } revision || revision == Guid.Empty)
                     throw new DomainException(40001, "恢复笔记需要回收站列表中的版本令牌，请刷新后重试");
                 // Folder restore already restored these notes and advanced their lifecycle
-                // revision. Replay the note restore idempotently without the stale CAS token.
-                Guid? expectedRevision = folderRestoredNoteIds.Contains(item.Id)
-                    ? null
-                    : revision;
+                // revision. Return the per-item success directly instead of replaying the
+                // native-note operation with the stale recycle-bin revision token.
+                if (folderRestoredNoteIds.Contains(item.Id))
+                    return new(domain, type, item.Id, "succeeded",
+                        "笔记已随文件夹恢复到笔记库", true);
+
                 var note = await nativeNotes.RestoreAsync(item.Id,
-                    new NativeNoteMcpRecycleRequest(requestId, expectedRevision), ct);
+                    new NativeNoteMcpRecycleRequest(requestId, revision), ct);
                 return new(domain, type, item.Id, "succeeded", note.Receipt.Message,
                     note.Receipt.Replayed);
 
