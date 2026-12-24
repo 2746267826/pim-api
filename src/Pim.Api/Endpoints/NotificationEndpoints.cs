@@ -99,7 +99,7 @@ public static class NotificationEndpoints
             [FromServices] NotificationQueryService query,
             CancellationToken ct) =>
             Results.Ok(ApiResponse<NotificationListResponse>.Ok(
-                await query.ListAsync(limit ?? 50, before, ct, DeviceId(http))))
+                await query.ListAsync(limit ?? 50, before, ct, DeviceId(http)))))
         .Produces<ApiResponse<NotificationListResponse>>(200)
         .Produces(401);
 
