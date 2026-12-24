@@ -936,6 +936,7 @@ function replaceMarkdownBlock(editor: Editor, blockId: string, text: string) {
     blockNode = node
   })
   if (blockStart < 0 || !blockNode) return
+  const originalBlock = blockNode
 
   const markdownStorage = (editor.storage as unknown as { markdown: Pick<MarkdownStorage, 'parser'> }).markdown
   const html = markdownStorage.parser.parse(text)
@@ -945,10 +946,10 @@ function replaceMarkdownBlock(editor: Editor, blockId: string, text: string) {
   })
   const content = parsed instanceof Fragment ? parsed : Fragment.from(parsed)
   const next = state.schema.nodes.markdownBlock.create(
-    blockNode.attrs,
+    originalBlock.attrs,
     content.childCount ? content : Fragment.from(state.schema.nodes.paragraph.create()),
   )
-  editor.view.dispatch(state.tr.replaceWith(blockStart, blockStart + blockNode.nodeSize, next))
+  editor.view.dispatch(state.tr.replaceWith(blockStart, blockStart + originalBlock.nodeSize, next))
 }
 
 function getMaterialOrdinal(editor: Editor, blockId: string): number | null {
