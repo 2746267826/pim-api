@@ -87,6 +87,7 @@ public class ExceptionMiddlewareTests
 
     [Theory]
     [InlineData(40901)]
+    [InlineData(40906)]
     [InlineData(MobileSyncErrorCodes.PayloadConflict)]
     [InlineData(MobileSyncErrorCodes.RetryExhausted)]
     [InlineData(MobileSyncErrorCodes.LeaseLost)]

@@ -1,12 +1,14 @@
 using System.Reflection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 using Pim.Core.Data;
 using Pim.Core.Operations;
 using Pim.Infrastructure.Audit;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Endpoints;
+using Pim.Infrastructure.Notifications;
 
 namespace Pim.Infrastructure.Data;
 
@@ -89,6 +91,13 @@ public class PimDbContext : DbContext
     public DbSet<NoteAsrAckReceiptEntity> NoteAsrAckReceipts => Set<NoteAsrAckReceiptEntity>();
     public DbSet<NoteAsrSegmentEvidenceEntity> NoteAsrSegmentEvidence => Set<NoteAsrSegmentEvidenceEntity>();
     public DbSet<NoteAsrBatchJobEntity> NoteAsrBatchJobs => Set<NoteAsrBatchJobEntity>();
+    public DbSet<NotificationPreferenceEntity> NotificationPreferences => Set<NotificationPreferenceEntity>();
+    public DbSet<NotificationDevicePreferenceEntity> NotificationDevicePreferences => Set<NotificationDevicePreferenceEntity>();
+    public DbSet<NotificationCategoryPreferenceEntity> NotificationCategoryPreferences => Set<NotificationCategoryPreferenceEntity>();
+    public DbSet<NotificationSubscriptionEntity> NotificationSubscriptions => Set<NotificationSubscriptionEntity>();
+    public DbSet<NotificationEventEntity> NotificationEvents => Set<NotificationEventEntity>();
+    public DbSet<NotificationEventDeviceStateEntity> NotificationEventDeviceStates => Set<NotificationEventDeviceStateEntity>();
+    public DbSet<NotificationDeliveryEntity> NotificationDeliveries => Set<NotificationDeliveryEntity>();
     public DbSet<NoteMcpOperationEntity> NoteMcpOperations => Set<NoteMcpOperationEntity>();
     public DbSet<NoteMcpUsagePublishPendingEntity> NoteMcpUsagePublishPending =>
         Set<NoteMcpUsagePublishPendingEntity>();
@@ -208,6 +217,76 @@ public class PimDbContext : DbContext
             e.HasIndex(a => a.DeviceId);
             e.HasIndex(a => a.CreatedAt);
             e.HasIndex(a => a.ConfirmationId);
+        });
+
+        modelBuilder.Entity<NotificationDevicePreferenceEntity>(e =>
+        {
+            e.HasIndex(x => new { x.UserId, x.DeviceId }).IsUnique();
+            e.HasIndex(x => new { x.UserId, x.UpdatedAt });
+            e.Property(x => x.DndScheduleJson).HasDefaultValue("[]");
+            e.Property(x => x.TimeZoneId).HasDefaultValue("UTC");
+            e.Property(x => x.CreatedAt).HasDefaultValueSql("now()");
+            e.Property(x => x.UpdatedAt).HasDefaultValueSql("now()");
+        });
+
+        modelBuilder.Entity<NotificationPreferenceEntity>(e =>
+        {
+            e.Property(x => x.DeviceOverridesJson).HasDefaultValue("{}");
+            e.Property(x => x.CreatedAt).HasDefaultValueSql("now()");
+            e.Property(x => x.UpdatedAt).HasDefaultValueSql("now()");
+        });
+
+        modelBuilder.Entity<NotificationSubscriptionEntity>(e =>
+        {
+            e.Property(x => x.CreatedAt).HasDefaultValueSql("now()");
+            e.Property(x => x.UpdatedAt).HasDefaultValueSql("now()");
+            e.HasIndex(x => new { x.Channel, x.EndpointHash }).IsUnique();
+            e.HasIndex(x => new { x.UserId, x.Status });
+        });
+
+        modelBuilder.Entity<NotificationEventEntity>(e =>
+        {
+            e.Property(x => x.Sequence).UseIdentityAlwaysColumn();
+            e.Property(x => x.CreatedAt).HasDefaultValueSql("now()");
+            e.Property(x => x.UpdatedAt).HasDefaultValueSql("now()");
+            e.HasIndex(x => x.Sequence).IsUnique();
+            e.HasIndex(x => new { x.FanoutStatus, x.NextFanoutAt });
+            e.HasIndex(x => new { x.UserId, x.CreatedAt });
+            e.HasIndex(x => new { x.UserId, x.DedupeKey }).IsUnique();
+        });
+
+        modelBuilder.Entity<NotificationDeliveryEntity>(e =>
+        {
+            e.Property(x => x.CreatedAt).HasDefaultValueSql("now()");
+            e.Property(x => x.UpdatedAt).HasDefaultValueSql("now()");
+            e.HasIndex(x => new { x.EventId, x.SubscriptionId }).IsUnique();
+            e.HasIndex(x => new { x.Status, x.NextAttemptAt });
+            e.HasIndex(x => x.SubscriptionId);
+            e.HasIndex(x => new { x.UserId, x.CreatedAt });
+            e.HasOne(x => x.Event).WithMany().HasForeignKey(x => x.EventId)
+                .OnDelete(DeleteBehavior.Cascade);
+            e.HasOne<NotificationSubscriptionEntity>().WithMany()
+                .HasForeignKey(x => x.SubscriptionId).OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<NotificationCategoryPreferenceEntity>(e =>
+        {
+            e.HasIndex(x => new { x.UserId, x.DeviceId, x.CategoryKey }).IsUnique();
+            e.HasIndex(x => new { x.UserId, x.DeviceId });
+            e.Property(x => x.CreatedAt).HasDefaultValueSql("now()");
+            e.Property(x => x.UpdatedAt).HasDefaultValueSql("now()");
+        });
+
+        modelBuilder.Entity<NotificationEventDeviceStateEntity>(e =>
+        {
+            e.HasIndex(x => new { x.EventId, x.DeviceId }).IsUnique();
+            e.HasIndex(x => new { x.UserId, x.DeviceId, x.UpdatedAt });
+            e.Property(x => x.CreatedAt).HasDefaultValueSql("now()");
+            e.Property(x => x.UpdatedAt).HasDefaultValueSql("now()");
+            e.HasOne<NotificationEventEntity>()
+                .WithMany()
+                .HasForeignKey(x => x.EventId)
+                .OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<AiProviderSettingEntity>(e =>
