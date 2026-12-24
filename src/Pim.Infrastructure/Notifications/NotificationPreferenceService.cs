@@ -35,6 +35,19 @@ public sealed class NotificationPreferenceService(
         CancellationToken ct)
     {
         var userId = UserId;
+        return await UserSessionLock.RunAsync(
+            db,
+            userId,
+            () => UpdateCoreAsync(userId, request, deviceId, ct),
+            ct);
+    }
+
+    private async Task<NotificationPreferenceDto> UpdateCoreAsync(
+        Guid userId,
+        UpdateNotificationPreferencesRequest request,
+        string? deviceId,
+        CancellationToken ct)
+    {
         var normalizedDeviceId = NotificationDeviceId.NormalizeOptional(deviceId);
         var now = clock.GetUtcNow();
         if (normalizedDeviceId.Length == 0)
@@ -58,6 +71,8 @@ public sealed class NotificationPreferenceService(
             {
                 UserId = userId,
                 DeviceId = normalizedDeviceId,
+                NotificationsEnabled = accountEntity.PushEnabled,
+                InAppEnabled = accountEntity.InAppEnabled,
                 CreatedAt = now,
                 UpdatedAt = now
             };

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -126,7 +127,8 @@ public sealed class NotificationEventScanner(
             }
             catch (Exception error)
                 when (error is IOException or InvalidDataException
-                    or UnauthorizedAccessException or DomainException or JsonException)
+                    or UnauthorizedAccessException or DomainException or JsonException
+                    or DbException)
             {
                 failed = true;
                 logger.LogWarning(
@@ -148,7 +150,8 @@ public sealed class NotificationEventScanner(
             }
             catch (Exception error)
                 when (error is IOException or InvalidDataException
-                    or UnauthorizedAccessException or DomainException or JsonException)
+                    or UnauthorizedAccessException or DomainException or JsonException
+                    or DbException)
             {
                 failed = true;
                 logger.LogWarning(

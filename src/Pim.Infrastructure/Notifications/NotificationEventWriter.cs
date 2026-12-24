@@ -171,8 +171,13 @@ public sealed class NotificationEventWriter(
             throw new ArgumentException("Notification dedupe key is invalid", nameof(draft));
 
         var now = clock.GetUtcNow();
+        var accountPreferences = await NotificationDevicePreferences.LoadAsync(
+            db, userId, string.Empty, ct);
         var eligibleSubscriptionIds = await EligibleSubscriptionIdsAsync(userId, draft.EventType, ct);
         var shouldFanout = eligibleSubscriptionIds.Count > 0;
+        var shouldShowInApp = accountPreferences.InAppEnabled &&
+                              accountPreferences.AllowsCategory(draft.EventType);
+        var isDisabled = !shouldShowInApp && !shouldFanout;
         var entity = new NotificationEventEntity
         {
             UserId = userId,
@@ -188,8 +193,8 @@ public sealed class NotificationEventWriter(
             SourceObjectId = draft.SourceObjectId,
             // The account inbox is the durable source of truth. Device preferences are
             // evaluated when selecting delivery targets and never erase history.
-            InAppVisible = true,
-            PushEligible = true,
+            InAppVisible = shouldShowInApp,
+            PushEligible = shouldFanout,
             EligibleSubscriptionIdsJson = NotificationEventSnapshot.Write(eligibleSubscriptionIds),
             FanoutStatus = shouldFanout ? "Pending" : "Completed",
             NextFanoutAt = now,
@@ -203,7 +208,7 @@ public sealed class NotificationEventWriter(
         try
         {
             await db.SaveChangesAsync(ct);
-            return NotificationEnqueueOutcome.Enqueued;
+            return isDisabled ? NotificationEnqueueOutcome.Disabled : NotificationEnqueueOutcome.Enqueued;
         }
         catch (DbUpdateException error) when (IsUniqueViolation(error))
         {

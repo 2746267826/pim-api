@@ -17,9 +17,8 @@ internal static class NotificationScanPolicy
         var phase = NoteAsrTaskStore.Describe(state).Phase;
         return phase switch
         {
-            // H08 treats ASR completion as a silent update to the summary-ready
-            // notification. It must never create an independent completion toast.
-            "Succeeded" => null,
+            "Succeeded" => NotificationEventDrafts.NoteTranscriptionCompleted(
+                state.Request.TaskId, state.NoteId, state.Request.VersionId),
             "NeedsAttention" => NotificationEventDrafts.NoteTranscriptionAttention(
                 state.Request.TaskId, state.NoteId, state.Revision),
             _ => null
@@ -32,8 +31,6 @@ internal static class NotificationScanPolicy
     {
         if (state.UpdatedAt <= watermark) return null;
         var phase = NoteDerivedStore.DescribePhase(state);
-        if (phase == "Succeeded" && !state.Coverage.Complete)
-            return null;
         return phase switch
         {
             "Succeeded" => NotificationEventDrafts.NoteDerivedCompleted(

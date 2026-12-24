@@ -73,6 +73,7 @@ internal static class NotificationDevicePreferences
     {
         var defaults = NotificationCategoryKeys.Required
             .ToDictionary(key => key, _ => true, StringComparer.Ordinal);
+        defaults[NotificationCategoryKeys.CalendarTaskCompleted] = account?.TaskCompleted ?? true;
         defaults[NotificationCategoryKeys.CalendarReminderDue] =
             account?.CalendarReminder ?? true;
         defaults[NotificationCategoryKeys.NotesTranscriptionAttention] =
@@ -139,7 +140,7 @@ internal static class NotificationDevicePreferences
             deviceId,
             device?.NotificationsEnabled ?? true,
             device?.InAppEnabled ?? account?.InAppEnabled ?? true,
-            device?.NotificationsEnabled == false ? false : account?.PushEnabled ?? true,
+            device?.NotificationsEnabled ?? account?.PushEnabled ?? true,
             device?.SystemPermissionGranted ?? true,
             NotificationDndSchedule.NormalizeTimeZone(device?.TimeZoneId),
             categories,
