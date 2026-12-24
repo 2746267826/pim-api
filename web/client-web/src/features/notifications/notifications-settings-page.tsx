@@ -51,7 +51,7 @@ const DEFAULT_PREFERENCES: Omit<NotificationPreferences, 'updatedAt'> = {
   },
 }
 
-type PreferenceToggleKey = 'inAppEnabled' | 'pushEnabled' | 'taskCompleted' | 'noteTranscriptionCompleted' | 'noteDerivedCompleted' | 'calendarReminder'
+type PreferenceToggleKey = 'inAppEnabled' | 'pushEnabled'
 
 const PREFERENCE_ROWS: Array<{
   key: PreferenceToggleKey
@@ -60,10 +60,6 @@ const PREFERENCE_ROWS: Array<{
 }> = [
   { key: 'inAppEnabled', title: '站内通知', description: '账号级通知中心（所有设备共享）' },
   { key: 'pushEnabled', title: '浏览器推送', description: '本设备通过浏览器接收系统通知' },
-  { key: 'taskCompleted', title: '任务完成', description: '本设备接收任务标记为 COMPLETED 的推送' },
-  { key: 'noteTranscriptionCompleted', title: '转写完成', description: '本设备接收笔记语音转写完成的推送' },
-  { key: 'noteDerivedCompleted', title: '整理完成', description: '本设备接收完整记录与独立分析生成的推送' },
-  { key: 'calendarReminder', title: '日历提醒', description: '本设备接收提醒到达预定时间的推送' },
 ]
 
 const CATEGORY_ROWS = [

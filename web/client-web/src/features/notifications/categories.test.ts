@@ -27,8 +27,8 @@ describe('notification categories', () => {
       .toBe('uploads.attention_digest')
   })
 
-  it('keeps the event type as a stable key for categories without a Q06 alias', () => {
-    expect(notificationCategoryKey('calendar.task.completed')).toBe('calendar.task.completed')
+  it('maps legacy calendar event types to the stable Q06 category key', () => {
+    expect(notificationCategoryKey('calendar.task.completed')).toBe('calendar.task_completed')
     expect(notificationCategoryLabel('calendar.task.completed')).toBe('任务完成')
     expect(notificationCategoryLabel('notes.transcription_attention')).toBe('转写需处理')
     expect(notificationCategoryLabel('unknown.category')).toBe('unknown.category')

@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
 const fixture = vi.hoisted(() => ({
   token: 'token-account-a',
@@ -52,6 +53,19 @@ function Probe() {
   )
 }
 
+function renderAuth() {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <AuthProvider>
+        <Probe />
+      </AuthProvider>
+    </QueryClientProvider>,
+  )
+}
+
 describe('AuthProvider browser logout', () => {
   const originalServiceWorker = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker')
   const unsubscribe = vi.fn()
@@ -98,11 +112,7 @@ describe('AuthProvider browser logout', () => {
 
   it('unsubscribes the browser endpoint and revokes it through the shared auth channel', async () => {
     const user = userEvent.setup()
-    render(
-      <AuthProvider>
-        <Probe />
-      </AuthProvider>,
-    )
+    renderAuth()
 
     expect(await screen.findByText('alice')).toBeTruthy()
     await user.click(screen.getByRole('button', { name: '退出登录' }))
@@ -121,11 +131,7 @@ describe('AuthProvider browser logout', () => {
   it('keeps a retry marker when server revocation fails and still clears local tokens', async () => {
     const user = userEvent.setup()
     fixture.revokeCurrent.mockRejectedValue(new Error('network'))
-    render(
-      <AuthProvider>
-        <Probe />
-      </AuthProvider>,
-    )
+    renderAuth()
 
     expect(await screen.findByText('alice')).toBeTruthy()
     await user.click(screen.getByRole('button', { name: '退出登录' }))

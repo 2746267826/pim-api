@@ -162,7 +162,7 @@ describe('NotificationsSettingsPage', () => {
 
     await waitFor(() =>
       expect(fixture.api.updatePreferences).toHaveBeenCalledWith(
-        { taskCompleted: false },
+        { categories: { 'calendar.task_completed': false } },
         expect.any(String),
       ),
     )
@@ -192,15 +192,15 @@ describe('NotificationsSettingsPage', () => {
     await waitFor(() => expect(fixture.api.updatePreferences).toHaveBeenCalledTimes(1))
     expect(fixture.api.updatePreferences).toHaveBeenNthCalledWith(
       1,
-      { taskCompleted: false },
+      { categories: { 'calendar.task_completed': false } },
       expect.any(String),
     )
 
-    resolveFirst({ ...preferences, taskCompleted: false })
+    resolveFirst({ ...preferences, categories: { 'calendar.task_completed': false } })
     await waitFor(() => expect(fixture.api.updatePreferences).toHaveBeenCalledTimes(2))
     expect(fixture.api.updatePreferences).toHaveBeenNthCalledWith(
       2,
-      { calendarReminder: false },
+      { categories: { 'calendar.reminder_due': false } },
       expect.any(String),
     )
     await waitFor(() => {
@@ -353,6 +353,7 @@ describe('NotificationsSettingsPage', () => {
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
             controller.enqueue(encoder.encode(': keep-alive\n\n'))
+            controller.enqueue(encoder.encode('retry: 10\n\n'))
             setTimeout(() => controller.close(), 0)
           },
         })

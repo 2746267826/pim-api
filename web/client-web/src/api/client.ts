@@ -768,6 +768,36 @@ export async function apiFetch<T>(
   }
 }
 
+/**
+ * 读取长连接响应而不解包 JSON。它复用普通 API 请求的认证、共享刷新和会话
+ * 保护语义，但把成功的 Response 交给 SSE 解析器消费。
+ */
+export async function fetchEventStream(
+  path: string,
+  opts: FetchOptions & { headers?: Record<string, string> } = {},
+): Promise<Response> {
+  const requestSession = (opts.auth ?? true) ? captureAuthSession(opts.browserSession) : undefined
+  const init: RawInit = { method: 'GET', headers: opts.headers }
+  let response = await rawFetch(path, init, opts)
+  assertRequestActive(opts)
+
+  if (response.status === 401 && (opts.auth ?? true)) {
+    discardDownloadBody(response)
+    const refreshed = await refreshOnce(requestSession ?? captureAuthSession(), opts.signal)
+    assertRequestActive(opts)
+    if (refreshed.status !== 'ok') throwRefreshFailure(refreshed)
+    if (!sessionStillCurrent(refreshed.session)) throwRefreshFailure(refreshed)
+    response = await rawFetch(path, init, opts)
+    assertRequestActive(opts)
+  }
+
+  if (!response.ok) {
+    discardDownloadBody(response)
+    throw new ApiError('请求失败（HTTP ' + response.status + '）', -1, response.status)
+  }
+  return response
+}
+
 export function apiGet<T>(path: string, opts?: FetchOptions): Promise<T> {
   return apiFetch<T>(path, {}, opts)
 }

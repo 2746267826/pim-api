@@ -478,7 +478,7 @@ public sealed class NotificationQueryService(
             .OrderBy(e => e.Sequence)
             .Take(limit)
             .ToListAsync(ct);
-        if (normalizedDeviceId.Length == 0) return entities.Select(Map).ToList();
+        if (normalizedDeviceId.Length == 0) return entities.Select(entity => Map(entity)).ToList();
         var hidden = await db.NotificationEventDeviceStates
             .AsNoTracking()
             .Where(x => x.UserId == userId && x.DeviceId == normalizedDeviceId &&
@@ -486,7 +486,7 @@ public sealed class NotificationQueryService(
                         (x.DismissedAt != null || x.SuppressedAt != null))
             .Select(x => x.EventId)
             .ToListAsync(ct);
-        return entities.Where(x => !hidden.Contains(x.Id)).Select(Map).ToList();
+        return entities.Where(x => !hidden.Contains(x.Id)).Select(entity => Map(entity)).ToList();
     }
 
     public async Task<long> LatestCursorAsync(Guid userId, CancellationToken ct) =>
