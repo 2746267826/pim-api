@@ -4,12 +4,38 @@ namespace Pim.Module.Mcp.Services;
 
 public static class McpToolResponseProjection
 {
+    private static readonly HashSet<string> OutlookWritebackTools = new(StringComparer.Ordinal)
+    {
+        "create_event",
+        "update_event",
+        "delete_event"
+    };
+
+    // MCP write receipts may contain the local event id and ETag needed for
+    // idempotent retries and optimistic concurrency. Graph object ids, binding
+    // ids and change keys are provider internals and must not cross the MCP
+    // boundary, including inside latestEvent or details.data.
+    private static readonly HashSet<string> SensitiveOutlookPropertyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "outlookEventId",
+        "outlookCalendarBindingId",
+        "outlookChangeKey",
+        "graphEventId",
+        "graphCalendarId",
+        "changeKey",
+        "@odata.etag"
+    };
+
     public static JsonNode? Apply(string toolName, JsonNode? response)
     {
-        if (response is not JsonObject envelope || envelope.ContainsKey("error")
+        var projected = OutlookWritebackTools.Contains(toolName) && response is not null
+            ? RemoveSensitiveOutlookProperties(response.DeepClone())
+            : response;
+
+        if (projected is not JsonObject envelope || envelope.ContainsKey("error")
             || envelope["code"] is not JsonValue code || !code.TryGetValue<int>(out var status) || status != 0
             || envelope["data"] is not JsonObject data)
-            return response;
+            return projected;
 
         if (toolName == "get_mobile_timeline" && IsCompletePartition(data))
         {
@@ -28,7 +54,33 @@ public static class McpToolResponseProjection
             return copy;
         }
 
-        return response;
+        return projected;
+    }
+
+    private static JsonNode RemoveSensitiveOutlookProperties(JsonNode node)
+    {
+        switch (node)
+        {
+            case JsonObject obj:
+                foreach (var propertyName in obj.Select(property => property.Key).ToArray())
+                {
+                    if (SensitiveOutlookPropertyNames.Contains(propertyName))
+                        obj.Remove(propertyName);
+                    else if (obj[propertyName] is { } child)
+                        RemoveSensitiveOutlookProperties(child);
+                }
+                break;
+
+            case JsonArray array:
+                foreach (var child in array)
+                {
+                    if (child is not null)
+                        RemoveSensitiveOutlookProperties(child);
+                }
+                break;
+        }
+
+        return node;
     }
 
     private static bool IsCompletePartition(JsonObject data)

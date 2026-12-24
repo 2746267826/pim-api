@@ -788,11 +788,12 @@ public class CalendarModule : IModule
                 : Guid.NewGuid();
             try
             {
+                var normalizedRecurrenceId = EventFieldValidator.NormalizeRecurrenceId(recurrenceId);
                 var outlookResult = await outlookWriteback.DeleteAsync(
                     currentUser.UserId!.Value,
                     id,
                     scope,
-                    recurrenceId,
+                    normalizedRecurrenceId,
                     originalEventId,
                     operationId,
                     expectedEtag,
@@ -800,7 +801,7 @@ public class CalendarModule : IModule
                 if (outlookResult is not null)
                     return MapOutlookOperationResult(outlookResult);
 
-                await svc.DeleteEventAsync(id, scope, recurrenceId, originalEventId, ct);
+                await svc.DeleteEventAsync(id, scope, normalizedRecurrenceId, originalEventId, ct);
                 return Results.Ok(ApiResponse<OutlookWriteResult>.Ok(new OutlookWriteResult(
                     "deleted",
                     ClientOperationId: operationId,
