@@ -1032,6 +1032,8 @@ export interface paths {
                         /** @description Immutable routing identity/binding metadata for the returned segment. */
                         "X-Pim-Attempt-Id"?: string;
                         /** @description Immutable routing identity/binding metadata for the returned segment. */
+                        "X-Pim-Decoder-Version"?: string;
+                        /** @description Immutable routing identity/binding metadata for the returned segment. */
                         "X-Pim-Fencing-Token"?: number;
                         /** @description Immutable routing identity/binding metadata for the returned segment. */
                         "X-Pim-Lease-Id"?: string;
@@ -1039,6 +1041,8 @@ export interface paths {
                         "X-Pim-Node-Id"?: string;
                         /** @description Immutable routing identity/binding metadata for the returned segment. */
                         "X-Pim-Owner-Id"?: string;
+                        /** @description Immutable routing identity/binding metadata for the returned segment. */
+                        "X-Pim-Provider-Audio-Format"?: string;
                         /** @description Immutable routing identity/binding metadata for the returned segment. */
                         "X-Pim-Samples"?: number;
                         /** @description Immutable routing identity/binding metadata for the returned segment. */
@@ -8562,11 +8566,14 @@ export interface components {
             timestamp: string;
         };
         NoteAsrAttemptDto: {
+            decoderVersion?: string | null;
             errorMessage?: string | null;
             /** Format: uuid */
             evidenceId?: string | null;
             /** Format: uuid */
             logId?: string | null;
+            providerAudioFormat?: string | null;
+            providerAudioSha256?: string | null;
             providerHandle?: string | null;
             receiptKind?: string | null;
             /** Format: uuid */
@@ -8929,10 +8936,13 @@ export interface components {
             /** Format: int32 */
             chunkIndex: number;
             coverageJson?: string | null;
+            decoderVersion?: string | null;
             /** Format: uuid */
             evidenceId?: string | null;
             /** Format: int32 */
             index: number;
+            providerAudioFormat?: string | null;
+            providerAudioSha256?: string | null;
             providerHandle?: string | null;
             receiptKind?: string | null;
             /** Format: uuid */
@@ -8949,6 +8959,7 @@ export interface components {
             sourceOffsetSamples: number;
             sourcePath: string;
             sourceSha256: string;
+            sourceSpans?: components["schemas"]["NoteAsrSourceSpanDto"][] | null;
             status: string;
             /** Format: int64 */
             timelineOffsetSamples: number;
@@ -8958,8 +8969,11 @@ export interface components {
             /** Format: int32 */
             chunkIndex: number;
             contentEndpoint: string;
+            decoderVersion?: string | null;
             /** Format: int32 */
             index: number;
+            providerAudioFormat?: string | null;
+            providerAudioSha256?: string | null;
             /** Format: uuid */
             recordingId: string;
             /** Format: int32 */
@@ -8971,6 +8985,7 @@ export interface components {
             /** Format: int64 */
             sourceOffsetSamples: number;
             sourceSha256: string;
+            sourceSpans?: components["schemas"]["NoteAsrSourceSpanDto"][] | null;
         };
         NoteAsrSegmentsDto: {
             items: components["schemas"]["NoteAsrSegmentDto"][];
@@ -9007,6 +9022,42 @@ export interface components {
             totalSamples: number;
             /** Format: uuid */
             versionId: string;
+        };
+        NoteAsrSourceSpanDto: {
+            /** Format: int32 */
+            bitrateBps?: number | null;
+            /** Format: int32 */
+            channels?: number | null;
+            /** Format: int32 */
+            chunkIndex: number;
+            codec?: string | null;
+            container?: string | null;
+            encoderVersion?: string | null;
+            /** Format: int64 */
+            granulePosition48kSamples?: number | null;
+            /** Format: int32 */
+            preSkip48kSamples?: number | null;
+            /** Format: int64 */
+            recordingOffsetSamples: number;
+            /** Format: int32 */
+            recordingSegment: number;
+            /** Format: int32 */
+            sampleRateHz?: number | null;
+            /** Format: int64 */
+            samples: number;
+            /** Format: int32 */
+            sourceFileIndex: number;
+            sourceFormat: string;
+            /** Format: int64 */
+            sourceOffsetSamples: number;
+            sourcePath: string;
+            sourceSha256: string;
+            /** Format: int64 */
+            stepOffsetSamples: number;
+            /** Format: int32 */
+            tailPadding48kSamples?: number | null;
+            /** Format: int64 */
+            timelineOffsetSamples: number;
         };
         NoteAsrSourcesDto: {
             items: components["schemas"]["NoteAsrSourceDto"][];
