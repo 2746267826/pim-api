@@ -319,12 +319,24 @@ public sealed class NoteDerivedJob(
 
         // The durable attempt is marked Running before the only possible external send.
         var claimedSend = false;
+        var providerAudioDigests = prepared.Audio.ToDictionary(
+            audio => audio.Name, audio => audio.Sha256, StringComparer.Ordinal);
         await tasks.UpdateTaskAsync(owner, taskId, current =>
         {
             var stored = current.Steps.Single(x => x.Key == step.Key);
             if (stored.Current.RequestId != requestId)
                 throw new InvalidDataException("Derived attempt changed during execution");
             if (current.StopRequested || stored.Current.Status != "Queued") return;
+            if (providerAudioDigests.Count > 0)
+            {
+                var input = current.Plan.Input with
+                {
+                    Audio = BindProviderAudioDigests(current.Plan.Input.Audio, providerAudioDigests)
+                };
+                current.Plan = current.Plan with { Input = input };
+                foreach (var plannedStep in current.Steps)
+                    plannedStep.Audio = BindProviderAudioDigests(plannedStep.Audio, providerAudioDigests);
+            }
             stored.InputCharacters = prepared.InputCharacters;
             stored.Current.Status = "Running";
             claimedSend = true;
@@ -935,6 +947,28 @@ public sealed class NoteDerivedJob(
                 audio.RecordingOffsetSamples, audio.TimelineOffsetSamples, audio.SourceSpans));
         }
         return new(items, null);
+    }
+
+    private static IReadOnlyList<NoteDerivedAudioInput> BindProviderAudioDigests(
+        IReadOnlyList<NoteDerivedAudioInput> planned,
+        IReadOnlyDictionary<string, string> providerAudioDigests)
+    {
+        if (planned.Count == 0) return planned;
+        var result = new NoteDerivedAudioInput[planned.Count];
+        for (var index = 0; index < planned.Count; index++)
+        {
+            var audio = planned[index];
+            if (!providerAudioDigests.TryGetValue(audio.Name, out var digest))
+            {
+                result[index] = audio;
+                continue;
+            }
+            if (audio.Sha256 is { } expected && expected != digest)
+                throw new InvalidDataException(
+                    "Derived provider audio digest changed after its fixed source was verified");
+            result[index] = audio with { Sha256 = digest };
+        }
+        return result;
     }
 
     private async Task<NoteDerivedIssueDto?> AudioContextDeniedAsync(NoteDerivedTaskState state,
