@@ -69,8 +69,6 @@ public static class NoteAsrRoutingEndpoints
             response.Headers["X-Content-Type-Options"] = "nosniff";
             response.Headers["X-Content-SHA256"] = content.Sha256;
             response.Headers["X-Pim-Source-SHA256"] = content.SourceSha256;
-            response.Headers["X-Pim-Decoder-Version"] = content.DecoderVersion;
-            response.Headers["X-Pim-Provider-Audio-Format"] = content.ProviderAudioFormat;
             response.Headers["X-Pim-Owner-Id"] = content.OwnerId.ToString("D");
             response.Headers["X-Pim-Node-Id"] = content.NodeId.ToString("D");
             response.Headers["X-Pim-Lease-Id"] = content.LeaseId.ToString("D");

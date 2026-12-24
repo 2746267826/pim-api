@@ -160,7 +160,7 @@ public sealed class NoteAudioFormatTests
         var info = NoteOggOpus.Validate(stream, 1_600, requireTimingMetadata: true);
 
         Assert.Equal(312, info.PreSkip48kSamples);
-        Assert.Equal(48_000, info.InputSampleRateHz);
+        Assert.Equal(48_000U, info.InputSampleRateHz);
         Assert.Equal(5_112UL, info.GranulePosition48kSamples);
         Assert.Equal(648UL, info.TailPadding48kSamples);
     }

@@ -22,10 +22,9 @@ public sealed class NoteAsrRoutingOptions
     public int? MaxAutomaticResourceFailures { get; set; }
 }
 
-public sealed record NoteAsrSegmentContent(byte[] Bytes, string Sha256, string SourceSha256, string DecoderVersion, Guid OwnerId,
+public sealed record NoteAsrSegmentContent(byte[] Bytes, string Sha256, string SourceSha256, Guid OwnerId,
     Guid NodeId, Guid LeaseId, Guid AttemptId, Guid VersionId, long FencingToken, int SegmentIndex,
-    int SourceFileIndex, long SourceOffsetSamples, long Samples, string ContentType = "audio/wav",
-    string ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat);
+    int SourceFileIndex, long SourceOffsetSamples, long Samples, string ContentType = "audio/wav");
 
 /// <summary>
 /// Durable #516 phase-1 routing and pull-claim authority. It never executes a model or provider call.
@@ -652,9 +651,8 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
             currentStep.Current.ProviderAudioSha256 = sliceSha;
             currentStep.Current.DecoderVersion = decoderVersion;
         }, ct);
-        return new(bytes, sliceSha, step.Sha256, decoderVersion, owner, lease.NodeId, lease.Id, lease.AttemptId,
-            attempt.VersionId, lease.FencingToken, segmentIndex, step.FileIndex, step.SourceOffset, step.Samples,
-            ProviderAudioFormat: NoteAsrPlan.ProviderAudioFormat);
+        return new(bytes, sliceSha, step.Sha256, owner, lease.NodeId, lease.Id, lease.AttemptId,
+            attempt.VersionId, lease.FencingToken, segmentIndex, step.FileIndex, step.SourceOffset, step.Samples);
     }
 
     /// <summary>

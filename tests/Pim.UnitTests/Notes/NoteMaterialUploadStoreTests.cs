@@ -2138,7 +2138,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         var inputJson = input.ToJsonString(Json);
         var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
         var files = manifest["files"]!.AsArray();
-        var content = fixture.Content.ToArray();
+        var content = fixture.Content.ToList();
         foreach (var recording in input["recordings"]!.AsArray())
         {
             var recordingId = recording!["id"]!.GetValue<string>();

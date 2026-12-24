@@ -253,7 +253,7 @@ public sealed class OpenApiContractShapeTests
                      "X-Content-SHA256", "X-Pim-Source-SHA256", "X-Pim-Owner-Id", "X-Pim-Node-Id",
                      "X-Pim-Lease-Id", "X-Pim-Attempt-Id", "X-Pim-Version-Id", "X-Pim-Fencing-Token",
                      "X-Pim-Segment-Index", "X-Pim-Source-File-Index", "X-Pim-Source-Offset-Samples",
-                     "X-Pim-Samples", "X-Pim-Decoder-Version", "X-Pim-Provider-Audio-Format"
+                     "X-Pim-Samples"
                  })
             Assert.True(response.Headers.ContainsKey(name), $"segment response header 未导出：{name}");
     }
