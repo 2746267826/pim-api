@@ -1670,8 +1670,8 @@ public sealed class NoteAsrBatchPersistenceTests
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
         var owner = Guid.NewGuid();
         await CleanupAsync(owner);
-        // Two one-minute chunks: more than one minute of real audio, while each slice stays within
-        // the material store's per-read boundary. The plan is still the 10-minute multimodal plan.
+        // Two one-minute recordings exercise separate logical slices while each read stays within
+        // the material store's per-read boundary.
         var (material, _) = await SeedMaterialAsync(owner, NoteAsrPlan.SampleRate * 60);
         await using var db = NewDb(owner);
         await db.Database.EnsureCreatedAsync();
@@ -1710,9 +1710,9 @@ public sealed class NoteAsrBatchPersistenceTests
         await db.SaveChangesAsync();
 
         var (source, routeConfig) = await StartViaRealServiceAsync(owner, material, Guid.NewGuid(), profile);
-        Assert.True(source.TotalSegments > 1, "the 90s source must produce more than one multimodal slice");
+        Assert.True(source.TotalSegments > 1, "the 120s source must produce more than one multimodal slice");
         var sourceState = await Tasks(owner).ReadAsync(owner, source.TaskId, CancellationToken.None);
-        Assert.Equal(NoteAsrPlan.SampleRate * 60 * 10, sourceState.SamplesPerCall);
+        Assert.Equal(NoteAsrPlan.SamplesPerCall, sourceState.SamplesPerCall);
         Assert.All(sourceState.Steps, step => Assert.Equal(NoteAsrPlan.SamplesPerCall, step.Samples));
 
         // A distinct full reprocess is only valid from a finished source, so close this synthetic
@@ -2530,9 +2530,23 @@ public sealed class NoteAsrBatchPersistenceTests
         var audioSlices = new List<byte[]>();
         foreach (var step in state.Steps)
         {
-            audioSlices.Add(await Materials(owner).ReadAudioSliceAsync(owner, attempt.VersionId,
-                step.FileIndex, step.SourceOffset, step.Samples, CancellationToken.None));
+            audioSlices.Add(await Materials(owner).ReadAudioRangeAsync(owner, attempt.VersionId,
+                NoteAsrPlan.SourcesOrLegacy(step), 0, step.Samples, CancellationToken.None,
+                NoteAsrPlan.BudgetOrDefault(state.SamplesPerCall)));
         }
+        await tasks.UpdateAsync(owner, taskId, current =>
+        {
+            foreach (var step in current.Steps)
+            {
+                var audio = audioSlices[step.Index];
+                step.ProviderAudioSha256 = Convert.ToHexString(SHA256.HashData(audio)).ToLowerInvariant();
+                step.ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat;
+                step.DecoderVersion = NoteAsrPlan.DecoderVersionFor(NoteAsrPlan.ToSourceSpans(step));
+                step.Current.ProviderAudioFormat = step.ProviderAudioFormat;
+                step.Current.ProviderAudioSha256 = step.ProviderAudioSha256;
+                step.Current.DecoderVersion = step.DecoderVersion;
+            }
+        }, CancellationToken.None);
         return new Seeded(owner, profile.Id, profile.Revision, taskId, attempt.Id, attempt.VersionId,
             attempt.ExpectedSegments, prompt.Text, audioSlices, profile.MaxOutputTokens);
     }
@@ -2543,6 +2557,7 @@ public sealed class NoteAsrBatchPersistenceTests
         var versionId = Guid.NewGuid();
         var noteId = Guid.NewGuid();
         var recordingId = Guid.NewGuid();
+        var secondRecordingId = Guid.NewGuid();
         const string text = "合成 Batch 安全测试材料";
         var noteJson = JsonSerializer.Serialize(new
         {
@@ -2559,14 +2574,22 @@ public sealed class NoteAsrBatchPersistenceTests
         {
             id = recordingId.ToString("D"), schemaVersion = 1, createdAtMillis = 1,
             noteId = noteId.ToString("D"), phase = "Completed", currentSegment = 1, problem = (string?)null,
-            chunks
+            chunks = new[] { chunks[0] }
+        }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var secondRecordingJson = JsonSerializer.Serialize(new
+        {
+            id = secondRecordingId.ToString("D"), schemaVersion = 1, createdAtMillis = 1,
+            noteId = noteId.ToString("D"), phase = "Completed", currentSegment = 1, problem = (string?)null,
+            chunks = new[] { chunks[1] }
         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         using var noteDoc = JsonDocument.Parse(noteJson);
         using var recordingDoc = JsonDocument.Parse(recordingJson);
+        using var secondRecordingDoc = JsonDocument.Parse(secondRecordingJson);
         var inputJson = JsonSerializer.Serialize(new
         {
             schemaVersion = 1, id = versionId.ToString("D"), createdAtMillis = 1,
-            note = noteDoc.RootElement.Clone(), recordings = new[] { recordingDoc.RootElement.Clone() }
+            note = noteDoc.RootElement.Clone(), recordings = new[]
+            { recordingDoc.RootElement.Clone(), secondRecordingDoc.RootElement.Clone() }
         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         var audioChunks = new[]
         {
@@ -2576,22 +2599,26 @@ public sealed class NoteAsrBatchPersistenceTests
         var content = new List<byte[]>
         {
             Encoding.UTF8.GetBytes(noteJson), Encoding.UTF8.GetBytes(text),
-            Encoding.UTF8.GetBytes(recordingJson), audioChunks[0], audioChunks[1]
+            Encoding.UTF8.GetBytes(recordingJson), audioChunks[0],
+            Encoding.UTF8.GetBytes(secondRecordingJson), audioChunks[1]
         };
         var extension = opus ? "opus" : "wav";
         var paths = new[]
         {
             "note.json", "document.md", $"recordings/{recordingId:D}/manifest.json",
             $"recordings/{recordingId:D}/s0001-c000001.{extension}",
-            $"recordings/{recordingId:D}/s0001-c000002.{extension}"
+            $"recordings/{secondRecordingId:D}/manifest.json",
+            $"recordings/{secondRecordingId:D}/s0001-c000001.{extension}"
         };
-        var kinds = new[] { "Document", "Markdown", "RecordingManifest", "AudioChunk", "AudioChunk" };
+        var kinds = new[] { "Document", "Markdown", "RecordingManifest", "AudioChunk", "RecordingManifest", "AudioChunk" };
         var files = paths.Select((path, index) => new
         {
             path, kind = kinds[index], sha256 = Hash(content[index]), sizeBytes = content[index].Length,
-            blockId = (string?)null, recordingId = index >= 2 ? recordingId.ToString("D") : null,
-            segment = index >= 3 ? (int?)1 : null, chunkIndex = index >= 3 ? (int?)(index - 2) : null,
-            samples = index >= 3 ? (long?)samplesPerChunk : null
+            blockId = (string?)null, recordingId = index is >= 2 and <= 3
+                ? recordingId.ToString("D") : index >= 4 ? secondRecordingId.ToString("D") : null,
+            segment = index is 3 or 5 ? (int?)1 : null,
+            chunkIndex = index is 3 or 5 ? (int?)1 : null,
+            samples = index is 3 or 5 ? (long?)samplesPerChunk : null
         }).ToArray();
         var manifestJson = JsonSerializer.Serialize(new
         {

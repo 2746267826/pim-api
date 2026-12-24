@@ -82,6 +82,24 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
         var step = state.Steps[segmentIndex];
         if (step.Index != segmentIndex)
             throw new DomainException(40901, "分片索引与固定计划不一致");
+        var hasProviderAudioAudit = step.ProviderAudioSha256 is { } providerAudioSha256 &&
+            NoteMaterialManifestValidator.IsDigest(providerAudioSha256) &&
+            !string.IsNullOrWhiteSpace(step.DecoderVersion) &&
+            step.ProviderAudioFormat == NoteAsrPlan.ProviderAudioFormat;
+        var hasAdaptiveAudioAudit = NoteAsrAcceptedEvidence.AdaptiveCoverageMatches(coverageJson, step);
+        if (step.Sources.Count > 0 && !hasProviderAudioAudit && !hasAdaptiveAudioAudit)
+            throw new DomainException(40901, "ASR 分片缺少已生成 Provider 音频的来源审计");
+        string trustedCoverageJson;
+        try
+        {
+            trustedCoverageJson = NoteAsrSourceAudit.BindEvidenceCoverage(coverageJson, step);
+        }
+        catch (JsonException)
+        {
+            throw new DomainException(40001, "分片覆盖范围不是有效 JSON");
+        }
+        if (trustedCoverageJson.Length > MaxCoverageChars)
+            throw new DomainException(41301, "分片来源审计超过存储上限");
 
         var resultSha = Sha256(resultText);
         var exact = await db.NoteAsrSegmentEvidence.AsNoTracking()
@@ -95,7 +113,8 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
                 await SyncAttemptCounterAsync(owner, attempt, ct);
                 await RecoverTaskEvidenceAsync(owner, state, attempt, ct);
             }
-            return ExactOrConflict(exact, providerHandle, resultSha, coverageJson);
+            return ExactOrConflict(exact, providerHandle, resultSha, coverageJson,
+                trustedCoverageJson, step);
         }
 
         var relational = db.Database.IsRelational();
@@ -115,7 +134,8 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
                 {
                     if (updateAttemptCounters) await SyncAttemptCounterCoreAsync(owner, attempt, ct);
                     await tx.CommitAsync(ct);
-                    return ExactOrConflict(replay, providerHandle, resultSha, coverageJson);
+                    return ExactOrConflict(replay, providerHandle, resultSha, coverageJson,
+                        trustedCoverageJson, step);
                 }
 
                 var evidence = NewEvidence();
@@ -130,7 +150,8 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
                     db.Entry(evidence).State = EntityState.Detached;
                     var winner = await ExactEvidenceAsync();
                     if (winner is null) throw;
-                    return ExactOrConflict(winner, providerHandle, resultSha, coverageJson);
+                    return ExactOrConflict(winner, providerHandle, resultSha, coverageJson,
+                        trustedCoverageJson, step);
                 }
 
                 if (updateAttemptCounters) await SyncAttemptCounterCoreAsync(owner, attempt, ct);
@@ -163,7 +184,8 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
                 db.Entry(evidence).State = EntityState.Detached;
                 exact = await ExactEvidenceAsync();
                 if (exact is null) throw;
-                written = ExactOrConflict(exact, providerHandle, resultSha, coverageJson);
+                written = ExactOrConflict(exact, providerHandle, resultSha, coverageJson,
+                    trustedCoverageJson, step);
             }
         }
         else
@@ -186,7 +208,8 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
                 exact = await ExactEvidenceAsync();
                 if (exact is null) throw;
                 if (updateAttemptCounters) await SyncAttemptCounterCoreAsync(owner, attempt, ct);
-                written = ExactOrConflict(exact, providerHandle, resultSha, coverageJson);
+                written = ExactOrConflict(exact, providerHandle, resultSha, coverageJson,
+                    trustedCoverageJson, step);
             }
         }
 
@@ -201,7 +224,7 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
             RecordingId = step.RecordingId, RecordingSegment = step.RecordingSegment, ChunkIndex = step.ChunkIndex,
             SourceFileIndex = step.FileIndex, SourceSha256 = step.Sha256, SourceOffsetSamples = step.SourceOffset,
             Samples = step.Samples, ReceiptKind = receiptKind, ProviderHandle = providerHandle.Trim(),
-            ResultText = resultText, ResultSha256 = resultSha, CoverageJson = coverageJson
+            ResultText = resultText, ResultSha256 = resultSha, CoverageJson = trustedCoverageJson
         };
         Task<NoteAsrSegmentEvidenceEntity?> ExactEvidenceAsync() =>
             db.NoteAsrSegmentEvidence.AsNoTracking()
@@ -235,7 +258,11 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
         var evidence = await db.NoteAsrSegmentEvidence.AsNoTracking().Where(x => x.OwnerId == owner &&
             x.AttemptId == attemptId && x.FencingToken == attempt.FencingToken && x.ReceiptKind == "batch")
             .OrderBy(x => x.SegmentIndex).ToListAsync(ct);
-        var indexes = evidence.Select(x => x.SegmentIndex).Distinct().OrderBy(x => x).ToArray();
+        var state = await tasks.ReadAsync(owner, attempt.TaskId, ct);
+        var acceptedEvidence = evidence.Where(row => row.SegmentIndex >= 0 &&
+            row.SegmentIndex < state.Steps.Count &&
+            NoteAsrAcceptedEvidence.MatchesStep(row, state.Steps[row.SegmentIndex])).ToArray();
+        var indexes = acceptedEvidence.Select(x => x.SegmentIndex).Distinct().OrderBy(x => x).ToArray();
         var complete = providerTerminalSuccess && indexes.Length == attempt.ExpectedSegments &&
             indexes.SequenceEqual(Enumerable.Range(0, attempt.ExpectedSegments));
         var now = DateTimeOffset.UtcNow;
@@ -249,7 +276,6 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
                 .SetProperty(x => x.LastErrorMessage, complete ? null :
                     "Batch 未覆盖全部固定分片或供应商任务失败；已成功结果保留，未生成整篇成功")
                 .SetProperty(x => x.UpdatedAt, now), ct);
-        var state = await tasks.ReadAsync(owner, attempt.TaskId, ct);
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, budget.Token);
         await tasks.UpdateAsync(owner, attempt.TaskId, current =>
@@ -257,7 +283,7 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
             if (current.AttemptId != attempt.Id) return;
             foreach (var step in current.Steps)
             {
-                var row = evidence.LastOrDefault(x => x.SegmentIndex == step.Index);
+                var row = acceptedEvidence.LastOrDefault(x => x.SegmentIndex == step.Index);
                 if (row is not null)
                 {
                     step.Current.Status = "Succeeded";
@@ -293,9 +319,13 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
 
     private async Task SyncAttemptCounterCoreAsync(Guid owner, NoteAsrAttemptEntity attempt, CancellationToken ct)
     {
-        var count = await db.NoteAsrSegmentEvidence.AsNoTracking().Where(x => x.OwnerId == owner &&
+        var state = await tasks.ReadAsync(owner, attempt.TaskId, ct);
+        var rows = await db.NoteAsrSegmentEvidence.AsNoTracking().Where(x => x.OwnerId == owner &&
                 x.AttemptId == attempt.Id && x.FencingToken == attempt.FencingToken)
-            .Select(x => x.SegmentIndex).Distinct().CountAsync(ct);
+            .ToListAsync(ct);
+        var count = rows.Where(row => row.SegmentIndex >= 0 && row.SegmentIndex < state.Steps.Count &&
+                NoteAsrAcceptedEvidence.MatchesStep(row, state.Steps[row.SegmentIndex]))
+            .Select(x => x.SegmentIndex).Distinct().Count();
         if (!db.Database.IsRelational())
         {
             var tracked = await db.NoteAsrAttempts.SingleOrDefaultAsync(x => x.Id == attempt.Id &&
@@ -320,6 +350,11 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
             x.AttemptId == attempt.Id && x.FencingToken == attempt.FencingToken)
             .OrderBy(x => x.CreatedAt).ToListAsync(ct);
         if (evidence.Count == 0) return;
+        evidence = evidence.Where(row => row.SegmentIndex >= 0 && row.SegmentIndex < state.Steps.Count &&
+            row.TaskId == attempt.TaskId && row.VersionId == attempt.VersionId &&
+            row.Route == attempt.Route && row.FencingToken == attempt.FencingToken &&
+            NoteAsrAcceptedEvidence.MatchesStep(row, state.Steps[row.SegmentIndex])).ToList();
+        if (evidence.Count == 0) return;
         await tasks.UpdateAsync(owner, state.Request.TaskId, current =>
         {
             foreach (var row in evidence.GroupBy(x => x.SegmentIndex).Select(x => x.Last()))
@@ -341,9 +376,12 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
     }
 
     private static NoteAsrEvidenceWriteResult ExactOrConflict(NoteAsrSegmentEvidenceEntity row,
-        string providerHandle, string resultSha, string? coverageJson) =>
+        string providerHandle, string resultSha, string? suppliedCoverage,
+        string trustedCoverage, NoteAsrStep step) =>
         row.ProviderHandle == providerHandle.Trim() && row.ResultSha256 == resultSha &&
-        string.Equals(row.CoverageJson, coverageJson, StringComparison.Ordinal)
+        (string.Equals(row.CoverageJson, trustedCoverage, StringComparison.Ordinal) ||
+         string.Equals(row.CoverageJson, suppliedCoverage, StringComparison.Ordinal) &&
+         NoteAsrSourceAudit.IsLegacyUnboundCoverage(row.CoverageJson, step))
             ? new(row.Id, true)
             : throw new DomainException(40901, "同一分片已有不同成功回执，原证据保留");
 

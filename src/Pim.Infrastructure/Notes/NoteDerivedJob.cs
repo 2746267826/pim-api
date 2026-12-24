@@ -894,9 +894,12 @@ public sealed class NoteDerivedJob(
             byte[] bytes;
             try
             {
-                bytes = await materials.ReadAudioSliceAsync(state.Owner, state.Request.VersionId,
-                    audio.FileIndex, audio.SourceOffsetSamples, audio.Samples, ct,
-                    NoteDerivedAudioContext.MaxSamplesPerSlice);
+                bytes = audio.SourceSpans is { Count: > 0 } sourceSpans
+                    ? await materials.ReadAudioRangeAsync(state.Owner, state.Request.VersionId,
+                        sourceSpans, 0, audio.Samples, ct, NoteDerivedAudioContext.MaxSamplesPerSlice)
+                    : await materials.ReadAudioSliceAsync(state.Owner, state.Request.VersionId,
+                        audio.FileIndex, audio.SourceOffsetSamples, audio.Samples, ct,
+                        NoteDerivedAudioContext.MaxSamplesPerSlice);
             }
             catch (DomainException error)
             {
@@ -923,7 +926,8 @@ public sealed class NoteDerivedJob(
             items.Add(new AiAudioContextInput(audio.Name, "audio/wav", audio.SourceSha256,
                 digest, bytes.Length, state.Owner, state.NoteId, state.Request.VersionId,
                 audio.RecordingId, audio.RecordingSegment, audio.ChunkIndex, audio.FileIndex,
-                audio.SourceOffsetSamples, audio.Samples, audio.Path, bytes));
+                audio.SourceOffsetSamples, audio.Samples, audio.Path, bytes,
+                audio.RecordingOffsetSamples, audio.TimelineOffsetSamples, audio.SourceSpans));
         }
         return new(items, null);
     }
@@ -1500,7 +1504,7 @@ public sealed class NoteDerivedJob(
             state.InputSha256,
             state.ManifestSha256,
             state.Plan.PlanVersion,
-            NoteDerivedPrompts.PromptVersion,
+            NoteDerivedPrompts.PromptVersionForPlan(state.Plan.PlanVersion),
             receipt.Id,
             state.Request.Consent.ModelId,
             state.Request.Consent.ModelRevision,

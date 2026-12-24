@@ -10,7 +10,7 @@ namespace Pim.Infrastructure.Notes;
 internal sealed record NoteUploadedMaterial(
     string Path, string Kind, string Sha256, long SizeBytes,
     string? BlockId, string? RecordingId, int? Segment, int? ChunkIndex, long? Samples,
-    NoteAudioFormat? AudioFormat = null);
+    NoteAudioFormat? AudioFormat = null, NoteRecordingAudioMetadata? AudioMetadata = null);
 
 internal static partial class NoteMaterialManifestValidator
 {
@@ -84,8 +84,9 @@ internal static partial class NoteMaterialManifestValidator
                 var recordingId = Id(recording, "id");
                 var currentSegment = Int(recording, "currentSegment");
                 Require(Long(recording, "createdAtMillis") >= 0, "录音时间无效");
+                var recordingSchemaVersion = Int(recording, "schemaVersion");
                 Require(recordings.Add(recordingId) && Id(recording, "noteId") == request.NoteId &&
-                    Int(recording, "schemaVersion") == 1 && currentSegment > 0 &&
+                    recordingSchemaVersion is 1 or 2 && currentSegment > 0 &&
                     String(recording, "phase") is "Completed" or "Interrupted", "录音尚未结束或归属无效");
                 var problem = OptionalString(recording, "problem");
                 Require(problem is not ("Damaged" or "Storage" or "Empty"), "录音缺损，不能提交为完整材料");
@@ -95,6 +96,8 @@ internal static partial class NoteMaterialManifestValidator
                 long samples = 0;
                 var chunks = new HashSet<(int Segment, int Index)>();
                 var segmentSamples = new Dictionary<int, long>();
+                long recordingSampleOffset = 0;
+                (int Segment, int Index)? previousChunk = null;
                 foreach (var chunk in recording.GetProperty("chunks").EnumerateArray())
                 {
                     var segment = Int(chunk, "segment"); var index = Int(chunk, "index"); var count = Long(chunk, "samples");
@@ -103,15 +106,30 @@ internal static partial class NoteMaterialManifestValidator
                         count is >= 0 and <= NoteAudioFormats.MaxSamplesPerChunk,
                         "录音分片信息无效");
                     Require(chunks.Add((segment, index)), "录音包含重复分片");
+                    if (recordingSchemaVersion == 2)
+                    {
+                        Require(format == NoteAudioFormat.Opus &&
+                            count <= NoteAudioFormats.MaxOpusSamplesPerChunk,
+                            "新录音仅支持不超过60秒的 Ogg Opus 文件");
+                        Require(previousChunk is null || segment > previousChunk.Value.Segment ||
+                            segment == previousChunk.Value.Segment && index > previousChunk.Value.Index,
+                            "新录音分片必须按内部段号和索引递增");
+                    }
                     var segmentTotal = checked(segmentSamples.GetValueOrDefault(segment) + count);
                     Require(segmentTotal <= NoteAudioFormats.MaxSamplesPerSegment, "单个内部录音段超过三小时上限");
                     segmentSamples[segment] = segmentTotal;
                     Require(format == NoteAudioFormat.Wav || count > 0, "Opus 录音分片必须包含有效音频");
+                    var audioMetadata = recordingSchemaVersion == 2
+                        ? ReadAudioMetadata(chunk, format, recordingSampleOffset, count)
+                        : null;
+                    previousChunk = (segment, index);
                     var path = NoteAudioFormats.Path(recordingId, segment, index, format);
                     Require(expected.TryAdd(path, new("AudioChunk", RecordingId: recordingId.ToString("D"),
-                        Segment: segment, ChunkIndex: index, Samples: count, AudioFormat: format)),
+                        Segment: segment, ChunkIndex: index, Samples: count, AudioFormat: format,
+                        AudioMetadata: audioMetadata)),
                         "录音包含重复分片");
                     samples = checked(samples + count);
+                    recordingSampleOffset = checked(recordingSampleOffset + count);
                 }
                 Require(samples > 0, "录音没有有效音频");
             }
@@ -126,6 +144,7 @@ internal static partial class NoteMaterialManifestValidator
                 var hash = String(file, "sha256"); var size = Long(file, "sizeBytes");
                 Require(IsDigest(hash) && size >= 0 && size <= options.MaxVersionBytes, "材料文件大小或摘要无效");
                 Require(String(file, "kind") == source!.Kind && (source.Hash is null || source.Hash == hash) &&
+                    (source.AudioMetadata is null || source.AudioMetadata.Sha256 == hash) &&
                     (source.SizeBytes is null || source.SizeBytes == size) &&
                     OptionalString(file, "blockId") == source.BlockId && OptionalString(file, "recordingId") == source.RecordingId &&
                     OptionalInt(file, "segment") == source.Segment && OptionalInt(file, "chunkIndex") == source.ChunkIndex &&
@@ -140,7 +159,7 @@ internal static partial class NoteMaterialManifestValidator
                 total = checked(total + size);
                 Require(total <= options.MaxVersionBytes, "本次材料超过服务器单版本容量上限");
                 result.Add(new(path, source.Kind, hash, size, source.BlockId, source.RecordingId,
-                    source.Segment, source.ChunkIndex, source.Samples, source.AudioFormat));
+                    source.Segment, source.ChunkIndex, source.Samples, source.AudioFormat, source.AudioMetadata));
             }
             Require(expected.Count == 0, "缺少固定原稿所需的材料");
             return result;
@@ -163,6 +182,31 @@ internal static partial class NoteMaterialManifestValidator
         return value;
     }
     private static string? OptionalString(JsonElement node, string key) => node.TryGetProperty(key, out var item) && item.ValueKind != JsonValueKind.Null ? item.GetString() : null;
+    private static NoteRecordingAudioMetadata ReadAudioMetadata(JsonElement chunk, NoteAudioFormat format,
+        long expectedSampleOffset, long samples)
+    {
+        var codec = String(chunk, "codec");
+        var container = String(chunk, "container");
+        var sampleRate = Int(chunk, "sampleRateHz");
+        var channels = Int(chunk, "channels");
+        var bitrate = Int(chunk, "bitrateBps");
+        var encoderVersion = String(chunk, "encoderVersion");
+        var sampleOffset = Long(chunk, "sampleOffsetSamples");
+        var preSkip = Int(chunk, "preSkip48kSamples");
+        var granule = Long(chunk, "granulePosition48kSamples");
+        var tailPadding = Int(chunk, "tailPadding48kSamples");
+        var sha256 = String(chunk, "sha256");
+        Require(format == NoteAudioFormat.Opus && codec == "opus" && container == "ogg" &&
+            sampleRate == NoteAudioFormats.RecordingSampleRateHz &&
+            channels == NoteAudioFormats.RecordingChannels && bitrate == NoteAudioFormats.RecordingBitrateBps &&
+            encoderVersion.Length is > 0 and <= 64 && !encoderVersion.Any(char.IsControl) &&
+            sampleOffset == expectedSampleOffset && preSkip is >= 0 and <= ushort.MaxValue &&
+            granule >= preSkip && granule - preSkip == checked(samples * 3) &&
+            tailPadding is >= 0 and <= 5_760 && IsDigest(sha256),
+            "新录音 Opus 参数、样本范围或 SHA-256 无效");
+        return new(codec, container, sampleRate, channels, bitrate, encoderVersion, sampleOffset,
+            preSkip, granule, tailPadding, sha256);
+    }
     private static int? OptionalInt(JsonElement node, string key) => node.TryGetProperty(key, out var item) && item.ValueKind != JsonValueKind.Null ? item.GetInt32() : null;
     private static long? OptionalLong(JsonElement node, string key) => node.TryGetProperty(key, out var item) && item.ValueKind != JsonValueKind.Null ? item.GetInt64() : null;
     private static void UniqueProperties(JsonElement node)
@@ -290,7 +334,8 @@ internal static partial class NoteMaterialManifestValidator
     private static DomainException Invalid(string message) => new(40001, message);
     private sealed record ExpectedMaterial(string Kind, string? Hash = null, string? BlockId = null,
         string? RecordingId = null, int? Segment = null, int? ChunkIndex = null, long? Samples = null,
-        long? SizeBytes = null, NoteAudioFormat? AudioFormat = null);
+        long? SizeBytes = null, NoteAudioFormat? AudioFormat = null,
+        NoteRecordingAudioMetadata? AudioMetadata = null);
     [GeneratedRegex("^[0-9a-f]{64}$", RegexOptions.CultureInvariant)] private static partial Regex DigestPattern();
     [GeneratedRegex("^#[0-9A-Fa-f]{6}$", RegexOptions.CultureInvariant)] private static partial Regex InkColorPattern();
 }

@@ -113,6 +113,8 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             checked((int)maxBytes), expectedCustomIds, profile.MaxOutputTokens, ct);
         if (input.CustomIds.Length > attempt.ExpectedSegments)
             throw new DomainException(40901, "Batch 分片范围与 attempt 快照不一致");
+        await PersistProviderAudioAsync(owner, attempt.Id, state, input.ProviderAudio, ct);
+        state = await tasks.ReadAsync(owner, attempt.TaskId, ct);
         var intent = new MimoBatchIntent(owner, attempt.VersionId.ToString("D"), attempt.TaskId.ToString("D"),
             checked((int)attempt.FencingToken), "", profile.Id.ToString("D"),
             profile.Revision.ToString("D"),
@@ -358,6 +360,8 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             ValidateFrozenPrompt(attempt).Text, materials,
             checked((int)Math.Min(options.Value.MaxJsonlBytes, MimoBatchDefaults.MaxJsonlBytes)),
             ExpectedCustomIds(child.State.Steps.Count), retryIndexes, profile.MaxOutputTokens, ct);
+        var auditState = await tasks.ReadAsync(owner, attempt.TaskId, ct);
+        await PersistProviderAudioAsync(owner, attempt.Id, auditState, generated.ProviderAudio, ct);
         var request = new StartNoteAsrBatchRequest(child.State.Request.TaskId, attempt.Id, attempt.ModelId!.Value,
             consentRef, true, completionWindow);
         using var budget = new CancellationTokenSource(PersistenceBudget);
@@ -492,7 +496,39 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         left.Index == right.Index && left.RecordingId == right.RecordingId &&
         left.RecordingSegment == right.RecordingSegment && left.ChunkIndex == right.ChunkIndex &&
         left.FileIndex == right.FileIndex && left.Path == right.Path && left.Sha256 == right.Sha256 &&
-        left.SourceOffset == right.SourceOffset && left.Samples == right.Samples;
+        left.SourceOffset == right.SourceOffset && left.RecordingOffset == right.RecordingOffset &&
+        left.TimelineOffset == right.TimelineOffset && left.Samples == right.Samples &&
+        NoteAsrPlan.SameSources(left, right);
+
+    private async Task PersistProviderAudioAsync(Guid owner, Guid attemptId, NoteAsrState observed,
+        IReadOnlyDictionary<int, NoteAsrProviderAudioDigest> providerAudio, CancellationToken ct)
+    {
+        await tasks.UpdateAsync(owner, observed.Request.TaskId, current =>
+        {
+            if (current.AttemptId != attemptId || current.Revision != observed.Revision ||
+                current.Steps.Count != observed.Steps.Count)
+                throw new DomainException(40901, "Batch 固定任务在音频校验期间已变化");
+            foreach (var (index, digest) in providerAudio)
+            {
+                if (index < 0 || index >= current.Steps.Count ||
+                    !NoteAsrPlan.SameSources(current.Steps[index], observed.Steps[index]))
+                    throw new DomainException(40901, "Batch provider 音频来源与固定逻辑分片不一致");
+                var step = current.Steps[index];
+                if (step.ProviderAudioSha256 is { } priorSha && priorSha != digest.Sha256)
+                    throw new DomainException(40901, "固定 Ogg 原件重建的 Batch WAV 摘要发生变化，本片未发送");
+                if (step.DecoderVersion is { } priorDecoder && priorDecoder != digest.DecoderVersion)
+                    throw new DomainException(40901, "固定 Ogg 原件重建的 Batch WAV 解码器版本发生变化，本片未发送");
+                if (step.ProviderAudioFormat is { } priorFormat && priorFormat != digest.Format)
+                    throw new DomainException(40901, "固定 Ogg 原件重建的 Batch Provider 音频格式发生变化，本片未发送");
+                step.ProviderAudioFormat = digest.Format;
+                step.ProviderAudioSha256 = digest.Sha256;
+                step.DecoderVersion = digest.DecoderVersion;
+                step.Current.ProviderAudioFormat = digest.Format;
+                step.Current.ProviderAudioSha256 = digest.Sha256;
+                step.Current.DecoderVersion = digest.DecoderVersion;
+            }
+        }, ct);
+    }
 
     private async Task<NoteAsrBatchJobDto> SubmitFrozenAsync(Guid owner, NoteAsrAttemptEntity attempt,
         NoteAsrState state, NoteMaterialVersionDto material, AiModelProfileEntity profile, Uri baseUri,

@@ -20,13 +20,23 @@ public sealed record NoteAsrTaskDto(Guid TaskId, Guid Revision, Guid NoteId, Gui
     Guid? CanonicalInitialTaskId = null);
 
 public sealed record NoteAsrAttemptDto(Guid RequestId, Guid? LogId, string Status, string? ErrorMessage,
-    Guid? EvidenceId = null, string? ReceiptKind = null, string? ProviderHandle = null);
+    Guid? EvidenceId = null, string? ReceiptKind = null, string? ProviderHandle = null,
+    string? ProviderAudioSha256 = null, string? DecoderVersion = null, string? ProviderAudioFormat = null);
 
 public sealed record NoteAsrSegmentDto(int Index, Guid RecordingId, int RecordingSegment, int ChunkIndex,
     int SourceFileIndex, string SourcePath, string SourceSha256, long SourceOffsetSamples,
     long RecordingOffsetSamples, long TimelineOffsetSamples, long Samples, string Status,
     string? Transcript, IReadOnlyList<NoteAsrAttemptDto> Attempts, Guid? EvidenceId = null,
-    string? ReceiptKind = null, string? ProviderHandle = null, string? CoverageJson = null);
+    string? ReceiptKind = null, string? ProviderHandle = null, string? CoverageJson = null,
+    IReadOnlyList<NoteAsrSourceSpanDto>? SourceSpans = null, string? ProviderAudioSha256 = null,
+    string? DecoderVersion = null, string? ProviderAudioFormat = null);
+
+public sealed record NoteAsrSourceSpanDto(int RecordingSegment, int ChunkIndex, int SourceFileIndex,
+    string SourcePath, string SourceSha256, string SourceFormat, long SourceOffsetSamples,
+    long StepOffsetSamples, long RecordingOffsetSamples, long TimelineOffsetSamples, long Samples,
+    string? Codec = null, string? Container = null, int? SampleRateHz = null, int? Channels = null,
+    int? BitrateBps = null, string? EncoderVersion = null, int? PreSkip48kSamples = null,
+    long? GranulePosition48kSamples = null, int? TailPadding48kSamples = null);
 
 public sealed record NoteAsrSegmentsDto(int Total, int Offset, IReadOnlyList<NoteAsrSegmentDto> Items);
 

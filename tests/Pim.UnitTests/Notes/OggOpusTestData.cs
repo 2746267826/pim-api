@@ -35,6 +35,29 @@ internal static class OggOpusTestData
         return Concat(pages);
     }
 
+    internal static byte[] Timed(int samples = 1600, uint serial = 0x12345678)
+    {
+        const int preSkip = 312;
+        var head = OpusHead();
+        BinaryPrimitives.WriteUInt16LittleEndian(head.AsSpan(10), preSkip);
+        BinaryPrimitives.WriteUInt32LittleEndian(head.AsSpan(12), 48_000);
+        var packets = Enumerable.Repeat(new byte[] { 0x08, 0x00 }, 6).ToArray();
+        return Concat([
+            Page(0x02, serial, 0, 0, head),
+            Page(0, serial, 1, 0, OpusTags()),
+            PageWithPackets(0x04, serial, 2, (ulong)(preSkip + samples * 3), packets)
+        ]);
+    }
+
+    internal static byte[] PageWithPackets(byte flags, uint serial, uint sequence, ulong granule,
+        IReadOnlyList<byte[]> packets)
+    {
+        if (packets.Any(packet => packet.Length is <= 0 or >= 255))
+            throw new ArgumentException("Test packets must fit in one Ogg lacing value", nameof(packets));
+        var lacing = packets.Select(packet => (byte)packet.Length).ToArray();
+        return PageWithLacing(flags, serial, sequence, granule, lacing, Concat(packets));
+    }
+
     internal static byte[] Page(byte flags, uint serial, uint sequence, ulong granule,
         byte[] body)
     {

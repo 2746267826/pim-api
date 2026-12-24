@@ -1192,7 +1192,10 @@ internal static class NoteDerivedReceipts
                     x.FileIndex,
                     x.SourceOffsetSamples,
                     x.Samples,
-                    SourcePath = x.Path
+                    SourcePath = x.Path,
+                    x.RecordingOffsetSamples,
+                    x.TimelineOffsetSamples,
+                    x.SourceSpans
                 })
             }, Json));
         return Hash(JsonSerializer.Serialize(new
@@ -1464,7 +1467,7 @@ internal static class NoteDerivedReceipts
     private static string ImageSourceId(NoteDerivedImageInput image) => $"image:{image.Ordinal:D4}";
     private static string AudioSourceId(NoteDerivedAudioInput audio) =>
         $"audio:{audio.RecordingId:D}:s{audio.RecordingSegment:D4}:c{audio.ChunkIndex:D6}:" +
-        $"o{audio.SourceOffsetSamples:D012}:n{audio.Samples}";
+        $"o{audio.RecordingOffsetSamples:D012}:t{audio.TimelineOffsetSamples:D012}:n{audio.Samples}";
     private static string Digest(string value) => Hash(value);
     private static string Hash(string value) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();

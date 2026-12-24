@@ -208,12 +208,53 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
     }
 
     private static bool Overlaps(NoteDerivedTranscriptInput transcript,
-        NoteDerivedAudioInput slice) =>
-        slice.RecordingId == transcript.RecordingId &&
-        slice.RecordingSegment == transcript.RecordingSegment &&
-        slice.ChunkIndex == transcript.ChunkIndex &&
-        transcript.SourceOffsetSamples < slice.SourceOffsetSamples + slice.Samples &&
-        slice.SourceOffsetSamples < transcript.SourceOffsetSamples + transcript.Samples;
+        NoteDerivedAudioInput slice)
+    {
+        if (slice.RecordingId != transcript.RecordingId) return false;
+        var transcriptSources = SourceSpans(transcript);
+        var audioSources = SourceSpans(slice);
+        return transcriptSources.Any(transcriptSource => audioSources.Any(audioSource =>
+            transcriptSource.RecordingSegment == audioSource.RecordingSegment &&
+            transcriptSource.ChunkIndex == audioSource.ChunkIndex &&
+            transcriptSource.SourceFileIndex == audioSource.SourceFileIndex &&
+            transcriptSource.SourcePath == audioSource.SourcePath &&
+            transcriptSource.SourceSha256 == audioSource.SourceSha256 &&
+            transcriptSource.SourceOffsetSamples < audioSource.SourceOffsetSamples + audioSource.Samples &&
+            audioSource.SourceOffsetSamples < transcriptSource.SourceOffsetSamples + transcriptSource.Samples));
+    }
+
+    private static IReadOnlyList<NoteAsrSourceSpanDto> SourceSpans(NoteDerivedTranscriptInput transcript) =>
+        transcript.SourceSpans is { Count: > 0 } spans ? spans :
+        [new(transcript.RecordingSegment, transcript.ChunkIndex, transcript.SourceFileIndex,
+            transcript.SourcePath, transcript.SourceSha256, "wav", transcript.SourceOffsetSamples,
+            0, transcript.RecordingOffsetSamples, transcript.TimelineOffsetSamples, transcript.Samples)];
+
+    private static IReadOnlyList<NoteAsrSourceSpanDto> SourceSpans(NoteDerivedAudioInput audio) =>
+        audio.SourceSpans is { Count: > 0 } spans ? spans :
+        [new(audio.RecordingSegment, audio.ChunkIndex, audio.FileIndex, audio.Path,
+            audio.SourceSha256, "wav", audio.SourceOffsetSamples, 0,
+            audio.RecordingOffsetSamples, audio.TimelineOffsetSamples, audio.Samples)];
+
+    private static bool SourceSpansValid(IReadOnlyList<NoteAsrSourceSpanDto>? sourceSpans,
+        long samples)
+    {
+        if (sourceSpans is null) return true;
+        if (sourceSpans.Count == 0) return false;
+        long coveredUntil = 0;
+        foreach (var source in sourceSpans)
+        {
+            if (source.SourceFileIndex < 0 || source.RecordingSegment <= 0 ||
+                source.ChunkIndex <= 0 || source.SourceOffsetSamples < 0 ||
+                source.StepOffsetSamples != coveredUntil || source.Samples <= 0 ||
+                source.Samples > samples - coveredUntil ||
+                string.IsNullOrWhiteSpace(source.SourcePath) ||
+                !NoteMaterialManifestValidator.IsDigest(source.SourceSha256) ||
+                source.SourceFormat is not ("wav" or "opus"))
+                return false;
+            coveredUntil = checked(coveredUntil + source.Samples);
+        }
+        return coveredUntil == samples;
+    }
 
     private static List<IReadOnlyList<NoteDerivedImageInput>> BuildImageBatches(
         IReadOnlyList<NoteDerivedImageInput> source, List<NoteDerivedIssueDto> issues)
@@ -302,7 +343,9 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
                 transcript.RecordingSegment <= 0 ||
                 transcript.ChunkIndex <= 0 || transcript.SourceFileIndex < 0 || transcript.LogId == Guid.Empty ||
                 transcript.SourceOffsetSamples < 0 || transcript.Samples <= 0 ||
-                string.IsNullOrWhiteSpace(transcript.SourcePath) || transcript.SourceSha256 is not { Length: 64 })
+                transcript.RecordingOffsetSamples < 0 || transcript.TimelineOffsetSamples < 0 ||
+                string.IsNullOrWhiteSpace(transcript.SourcePath) || transcript.SourceSha256 is not { Length: 64 } ||
+                !SourceSpansValid(transcript.SourceSpans, transcript.Samples))
                 issues.Add(new("transcript_source_invalid", "ASR 转写缺少 owner、版本、来源或回执身份", transcript.SourcePath));
         }
     }
@@ -317,7 +360,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
                 $"原始录音上下文包含 {audio.Count} 个片段，超过总上限 {maxSlices}；未截断"));
 
         var ordinals = new HashSet<int>();
-        var identities = new HashSet<(Guid RecordingId, int Segment, int Chunk, long Offset)>();
+        var identities = new HashSet<(Guid RecordingId, long Offset, long Samples, string Path)>();
         long total = 0;
         foreach (var item in audio.OrderBy(x => x.Ordinal))
         {
@@ -326,19 +369,22 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             if (item.RecordingId == Guid.Empty || item.RecordingSegment <= 0 ||
                 item.ChunkIndex <= 0 || item.FileIndex < 0 ||
                 item.SourceOffsetSamples < 0 || item.Samples <= 0 ||
+                item.RecordingOffsetSamples < 0 || item.TimelineOffsetSamples < 0 ||
                 item.SizeBytes != NoteDerivedAudioContext.ByteSize(item.Samples) ||
                 string.IsNullOrWhiteSpace(item.Path) ||
                 string.IsNullOrWhiteSpace(item.Name) ||
                 item.Name.Any(char.IsControl) ||
                 item.Name.Contains('/') || item.Name.Contains('\\') ||
-                !NoteMaterialManifestValidator.IsDigest(item.SourceSha256))
+                !NoteMaterialManifestValidator.IsDigest(item.SourceSha256) ||
+                !SourceSpansValid(item.SourceSpans, item.Samples))
             {
                 issues.Add(new("audio_context_invalid",
                     "原始录音上下文缺少固定录音、材料文件或摘要身份", item.Path));
                 continue;
             }
-            if (!identities.Add((item.RecordingId, item.RecordingSegment, item.ChunkIndex,
-                    item.SourceOffsetSamples)))
+            var offset = item.SourceSpans is { Count: > 0 }
+                ? item.TimelineOffsetSamples : item.SourceOffsetSamples;
+            if (!identities.Add((item.RecordingId, offset, item.Samples, item.Path)))
                 issues.Add(new("audio_context_duplicate",
                     "原始录音上下文包含重复片段", item.Path));
             if (item.SizeBytes > NoteDerivedAudioContext.MaxBytes)
@@ -381,7 +427,10 @@ internal static class NoteDerivedPrompts
     internal const string AudioBatchPurpose = "note.derived.audio-batch";
     internal const string RecordPurpose = "note.derived.record-synthesis";
     internal const string AnalysisPurpose = "note.derived.analysis-synthesis";
-    internal const string PromptVersion = "note-derived-prompts-v2";
+    internal const string PromptVersion = "note-derived-prompts-v3";
+
+    internal static string PromptVersionForPlan(string planVersion) =>
+        planVersion == "note-derived-v2" ? "note-derived-prompts-v2" : PromptVersion;
 
     private const string VisionSystem =
         "你是教材笔记材料的视觉证据提取器。逐张查看输入原图，准确记录文字、图表、公式、手写内容和版面关系。" +
@@ -478,12 +527,30 @@ internal static class NoteDerivedPrompts
         text.AppendLine($"本批 WAV 分片：{audio.Count} 个；会按下列清单顺序作为同一请求的音频内容发送。");
         foreach (var item in audio.OrderBy(x => x.Ordinal))
         {
-            var start = item.SourceOffsetSamples / 16_000m;
-            var end = (item.SourceOffsetSamples + item.Samples) / 16_000m;
+            if (item.SourceSpans is not { Count: > 0 })
+            {
+                var legacyStart = item.SourceOffsetSamples / 16_000m;
+                var legacyEnd = (item.SourceOffsetSamples + item.Samples) / 16_000m;
+                text.AppendLine($"- {item.Name} | recording={item.RecordingId:D} | " +
+                    $"segment={item.RecordingSegment} | chunk={item.ChunkIndex} | " +
+                    $"sourceOffsetSamples={item.SourceOffsetSamples} | samples={item.Samples} | " +
+                    $"time={legacyStart:0.000}-{legacyEnd:0.000}s | sourceSha256={item.SourceSha256}");
+                continue;
+            }
+
+            var sourceSpans = item.SourceSpans!;
+            var start = item.RecordingOffsetSamples / 16_000m;
+            var end = (item.RecordingOffsetSamples + item.Samples) / 16_000m;
             text.AppendLine($"- {item.Name} | recording={item.RecordingId:D} | " +
                 $"segment={item.RecordingSegment} | chunk={item.ChunkIndex} | " +
-                $"sourceOffsetSamples={item.SourceOffsetSamples} | samples={item.Samples} | " +
-                $"time={start:0.000}-{end:0.000}s | sourceSha256={item.SourceSha256}");
+                $"recordingOffsetSamples={item.RecordingOffsetSamples} | " +
+                $"timelineOffsetSamples={item.TimelineOffsetSamples} | samples={item.Samples} | " +
+                $"recordingTime={start:0.000}-{end:0.000}s | " +
+                $"sourceSpans={item.SourceSpans?.Count ?? 1}");
+            foreach (var source in sourceSpans)
+                text.AppendLine($"  source={source.SourcePath} | sourceOffsetSamples={source.SourceOffsetSamples} | " +
+                    $"stepOffsetSamples={source.StepOffsetSamples} | samples={source.Samples} | " +
+                    $"sha256={source.SourceSha256}");
         }
         text.AppendLine();
         text.AppendLine("## 本批时间范围重叠的成功 ASR 转写");

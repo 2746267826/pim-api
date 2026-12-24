@@ -10,13 +10,22 @@ internal enum NoteAudioFormat
     Opus
 }
 
+internal sealed record NoteRecordingAudioMetadata(
+    string Codec, string Container, int SampleRateHz, int Channels, int BitrateBps,
+    string EncoderVersion, long SampleOffsetSamples, int PreSkip48kSamples,
+    long GranulePosition48kSamples, int TailPadding48kSamples, string Sha256);
+
 internal static class NoteAudioFormats
 {
     internal const long MaxOpusFileBytes = 64L * 1024 * 1024;
     internal const long MaxSamplesPerChunk = 172_800_000;
+    internal const long MaxOpusSamplesPerChunk = NoteAsrPlan.SampleRate * 60L;
     internal const long MaxSamplesPerSegment = 3L * 60 * 60 * NoteAsrPlan.SampleRate;
     internal const long MaxDecodedOpusFileBytes = checked(MaxSamplesPerChunk * 2);
     internal const int MaxMimeCharacters = 200;
+    internal const int RecordingSampleRateHz = 16_000;
+    internal const int RecordingChannels = 1;
+    internal const int RecordingBitrateBps = 24_000;
 
     internal static NoteAudioFormat Parse(JsonElement chunk)
     {

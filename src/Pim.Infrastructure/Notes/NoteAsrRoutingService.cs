@@ -22,9 +22,10 @@ public sealed class NoteAsrRoutingOptions
     public int? MaxAutomaticResourceFailures { get; set; }
 }
 
-public sealed record NoteAsrSegmentContent(byte[] Bytes, string Sha256, string SourceSha256, Guid OwnerId,
+public sealed record NoteAsrSegmentContent(byte[] Bytes, string Sha256, string SourceSha256, string DecoderVersion, Guid OwnerId,
     Guid NodeId, Guid LeaseId, Guid AttemptId, Guid VersionId, long FencingToken, int SegmentIndex,
-    int SourceFileIndex, long SourceOffsetSamples, long Samples, string ContentType = "audio/wav");
+    int SourceFileIndex, long SourceOffsetSamples, long Samples, string ContentType = "audio/wav",
+    string ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat);
 
 /// <summary>
 /// Durable #516 phase-1 routing and pull-claim authority. It never executes a model or provider call.
@@ -596,7 +597,9 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
         var proven = (await AcceptedEvidenceAsync(owner, attempt, state, ct)).Keys.ToList();
         var segments = state.Steps.Where(x => !proven.Contains(x.Index)).Select(x => new NoteAsrSegmentInputDto(x.Index, x.RecordingId,
             x.RecordingSegment, x.ChunkIndex, x.FileIndex, x.Sha256, x.SourceOffset, x.Samples,
-            $"/api/v1/native-notes/asr-routing/leases/{lease.Id:D}/segments/{x.Index}/content")).ToArray();
+            $"/api/v1/native-notes/asr-routing/leases/{lease.Id:D}/segments/{x.Index}/content",
+            NoteAsrPlan.ToSourceSpans(x), x.ProviderAudioSha256, x.DecoderVersion,
+            x.ProviderAudioFormat ?? NoteAsrPlan.ProviderAudioFormat)).ToArray();
         var execution = new NoteAsrExecutionDto(attempt.Id, owner, attempt.TaskId, attempt.VersionId, attempt.NoteId,
             attempt.InputSha256, attempt.Route, attempt.Language, "", attempt.ConfigRevision, attempt.ConsentVersion,
             attempt.LocalModelId, attempt.LocalModelRevision, attempt.ExpectedSegments, segments, DateTimeOffset.UtcNow);
@@ -622,12 +625,36 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
             segmentIndex < 0 || segmentIndex >= state.Steps.Count)
             throw new DomainException(40901, "固定输入快照不匹配或分片不存在");
         var step = state.Steps[segmentIndex];
-        var bytes = await materials.ReadAudioSliceAsync(owner, attempt.VersionId, step.FileIndex,
-            step.SourceOffset, step.Samples, ct,
+        var sources = NoteAsrPlan.SourcesOrLegacy(step);
+        var bytes = await materials.ReadAudioRangeAsync(owner, attempt.VersionId, sources, 0,
+            step.Samples, ct,
             NoteAsrPlan.BudgetOrDefault(state.SamplesPerCall));
         var sliceSha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-        return new(bytes, sliceSha, step.Sha256, owner, lease.NodeId, lease.Id, lease.AttemptId,
-            attempt.VersionId, lease.FencingToken, segmentIndex, step.FileIndex, step.SourceOffset, step.Samples);
+        var decoderVersion = NoteAsrPlan.DecoderVersionFor(sources);
+        await legacyTasks.UpdateAsync(owner, attempt.TaskId, current =>
+        {
+            if (current.AttemptId != attempt.Id || current.StopRequested ||
+                segmentIndex >= current.Steps.Count ||
+                current.Steps[segmentIndex].ExecutionEpoch != step.ExecutionEpoch)
+                throw new DomainException(40901, "ASR 任务已改变，不能继续读取本片输入");
+            var currentStep = current.Steps[segmentIndex];
+            if (currentStep.ProviderAudioSha256 is { } priorSha && priorSha != sliceSha)
+                throw new DomainException(40901, "固定 Ogg 原件重建的 Provider WAV 摘要发生变化，本片未发送");
+            if (currentStep.DecoderVersion is { } priorDecoder && priorDecoder != decoderVersion)
+                throw new DomainException(40901, "固定 Ogg 原件重建的 Provider WAV 解码器版本发生变化，本片未发送");
+            if (currentStep.ProviderAudioFormat is { } priorFormat &&
+                priorFormat != NoteAsrPlan.ProviderAudioFormat)
+                throw new DomainException(40901, "固定 Ogg 原件重建的 Provider 音频格式发生变化，本片未发送");
+            currentStep.ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat;
+            currentStep.ProviderAudioSha256 = sliceSha;
+            currentStep.DecoderVersion = decoderVersion;
+            currentStep.Current.ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat;
+            currentStep.Current.ProviderAudioSha256 = sliceSha;
+            currentStep.Current.DecoderVersion = decoderVersion;
+        }, ct);
+        return new(bytes, sliceSha, step.Sha256, decoderVersion, owner, lease.NodeId, lease.Id, lease.AttemptId,
+            attempt.VersionId, lease.FencingToken, segmentIndex, step.FileIndex, step.SourceOffset, step.Samples,
+            ProviderAudioFormat: NoteAsrPlan.ProviderAudioFormat);
     }
 
     /// <summary>
@@ -1620,6 +1647,8 @@ internal static class NoteAsrAcceptedEvidence
         proof.RecordingSegment == step.RecordingSegment && proof.ChunkIndex == step.ChunkIndex &&
         proof.SourceFileIndex == step.FileIndex && proof.SourceSha256 == step.Sha256 &&
         proof.SourceOffsetSamples == step.SourceOffset && proof.Samples == step.Samples &&
+        NoteAsrSourceAudit.MatchesStep(proof.CoverageJson, step) &&
+        (proof.ReceiptKind != "adaptive" || AdaptiveCoverageMatches(proof.CoverageJson, step)) &&
         !string.IsNullOrWhiteSpace(proof.ProviderHandle) && !string.IsNullOrWhiteSpace(proof.ResultText) &&
         proof.ResultSha256 == Convert.ToHexString(SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes(proof.ResultText))).ToLowerInvariant();
@@ -1629,12 +1658,14 @@ internal static class NoteAsrAcceptedEvidence
 
     internal static bool AdaptiveCoverageMatches(string? coverageJson, NoteAsrStep step)
     {
-        if (string.IsNullOrWhiteSpace(coverageJson))
+        if (string.IsNullOrWhiteSpace(coverageJson) ||
+            step.Attempts is not { Count: > 0 } || step.Attempts[^1] is not { } currentAttempt)
             return false;
         try
         {
             using var document = JsonDocument.Parse(coverageJson);
             var root = document.RootElement;
+            NoteAsrSourceAudit.RequireUniqueProperties(root);
             return root.ValueKind == JsonValueKind.Object &&
                 root.TryGetProperty("recordFormat", out var format) &&
                 format.ValueKind == JsonValueKind.String &&
@@ -1642,10 +1673,14 @@ internal static class NoteAsrAcceptedEvidence
                 root.TryGetProperty("rootRequestId", out var request) &&
                 request.ValueKind == JsonValueKind.String &&
                 Guid.TryParse(request.GetString(), out var requestId) &&
-                requestId == step.Current.RequestId &&
-                MatchesEpoch(root, step.ExecutionEpoch);
+                requestId == currentAttempt.RequestId &&
+                MatchesEpoch(root, step.ExecutionEpoch) &&
+                MatchesAdaptiveChildren(root, step, currentAttempt);
         }
-        catch (JsonException) { return false; }
+        catch (Exception error) when (error is JsonException or DomainException or
+            InvalidOperationException or ArgumentException or OverflowException or
+            IndexOutOfRangeException or NullReferenceException)
+        { return false; }
 
         // Steps created before executionEpoch existed can only be settled by a legacy row that also
         // has no epoch; new steps always carry one, and a row without it is a failed-pre-upgrade
@@ -1658,6 +1693,117 @@ internal static class NoteAsrAcceptedEvidence
             return hasEpoch && node.ValueKind == JsonValueKind.String &&
                 Guid.TryParse(node.GetString(), out var actual) && actual == expected;
         }
+    }
+
+    private static bool MatchesAdaptiveChildren(JsonElement root, NoteAsrStep step,
+        NoteAsrAttempt currentAttempt)
+    {
+        if (step.Samples <= 0) return false;
+        if (!root.TryGetProperty("children", out var children) ||
+            children.ValueKind != JsonValueKind.Array || children.GetArrayLength() == 0)
+            return false;
+
+        // Adaptive receipts written before source auditing remain readable for their historical
+        // one-file steps. New logical multi-file steps always require complete per-child proofs.
+        var hasSourceAudit = root.TryGetProperty("sourceSpans", out var rootSpans);
+        if (!hasSourceAudit)
+        {
+            if (step.Sources.Count != 0) return false;
+            return LegacyChildrenCoverStep(children, step);
+        }
+        if (!NoteAsrSourceAudit.MatchesSourceSpans(rootSpans, NoteAsrPlan.ToSourceSpans(step)) ||
+            !root.TryGetProperty("sourceAuditVersion", out var auditVersion) ||
+            auditVersion.ValueKind != JsonValueKind.Number || !auditVersion.TryGetInt32(out var version) ||
+            version != 1)
+            return false;
+        var decoderVersion = step.DecoderVersion ??
+            NoteAsrPlan.DecoderVersionFor(NoteAsrPlan.ToSourceSpans(step));
+        if (!root.TryGetProperty("decoderVersion", out var rootDecoder) ||
+            rootDecoder.ValueKind != JsonValueKind.String || rootDecoder.GetString() != decoderVersion ||
+            !root.TryGetProperty("providerAudioFormat", out var rootFormat) ||
+            rootFormat.ValueKind != JsonValueKind.String ||
+            rootFormat.GetString() != (step.ProviderAudioFormat ?? NoteAsrPlan.ProviderAudioFormat) ||
+            !root.TryGetProperty("providerAudioSha256", out var rootAudioSha) ||
+            rootAudioSha.ValueKind is not (JsonValueKind.Null or JsonValueKind.String) ||
+            rootAudioSha.ValueKind == JsonValueKind.String &&
+                rootAudioSha.GetString() != step.ProviderAudioSha256)
+            return false;
+
+        if (!TryCollectAttempts([currentAttempt], out var persisted)) return false;
+        var seen = new HashSet<Guid>();
+        long coveredUntil = 0;
+        foreach (var child in children.EnumerateArray())
+        {
+            if (child.ValueKind != JsonValueKind.Object ||
+                !child.TryGetProperty("requestId", out var requestIdNode) ||
+                requestIdNode.ValueKind != JsonValueKind.String ||
+                !Guid.TryParse(requestIdNode.GetString(), out var requestId) || !seen.Add(requestId) ||
+                !child.TryGetProperty("offsetSamples", out var offsetNode) ||
+                !offsetNode.TryGetInt64(out var offset) || offset != coveredUntil ||
+                !child.TryGetProperty("samples", out var samplesNode) ||
+                !samplesNode.TryGetInt64(out var samples) || samples <= 0 ||
+                samples > step.Samples - offset ||
+                !child.TryGetProperty("providerAudioSha256", out var shaNode) ||
+                shaNode.ValueKind != JsonValueKind.String ||
+                !NoteMaterialManifestValidator.IsDigest(shaNode.GetString()) ||
+                !child.TryGetProperty("providerAudioFormat", out var formatNode) ||
+                formatNode.ValueKind != JsonValueKind.String ||
+                !child.TryGetProperty("decoderVersion", out var decoderNode) ||
+                decoderNode.ValueKind != JsonValueKind.String ||
+                !child.TryGetProperty("sourceSpans", out var sourceSpans) ||
+                !child.TryGetProperty("textSha256", out var textSha) ||
+                textSha.ValueKind != JsonValueKind.String ||
+                !NoteMaterialManifestValidator.IsDigest(textSha.GetString()))
+                return false;
+
+            var expectedSpans = NoteAsrPlan.ToSourceSpans(step, offset, samples);
+            var expectedDecoder = NoteAsrPlan.DecoderVersionFor(expectedSpans);
+            if (!NoteAsrSourceAudit.MatchesSourceSpans(sourceSpans, expectedSpans) ||
+                formatNode.GetString() != NoteAsrPlan.ProviderAudioFormat ||
+                decoderNode.GetString() != expectedDecoder ||
+                !persisted.TryGetValue(requestId, out var attempt) ||
+                attempt.ProviderAudioFormat != formatNode.GetString() ||
+                attempt.ProviderAudioSha256 != shaNode.GetString() ||
+                attempt.DecoderVersion != expectedDecoder ||
+                !attempt.SourceSpans.SequenceEqual(expectedSpans))
+                return false;
+
+            coveredUntil = checked(offset + samples);
+        }
+        return coveredUntil == step.Samples;
+    }
+
+    private static bool LegacyChildrenCoverStep(JsonElement children, NoteAsrStep step)
+    {
+        long coveredUntil = 0;
+        foreach (var child in children.EnumerateArray())
+        {
+            if (!child.TryGetProperty("offsetSamples", out var offsetNode) ||
+                !offsetNode.TryGetInt64(out var offset) || offset != coveredUntil ||
+                !child.TryGetProperty("samples", out var samplesNode) ||
+                !samplesNode.TryGetInt64(out var samples) || samples <= 0 ||
+                samples > step.Samples - offset)
+                return false;
+            coveredUntil = checked(offset + samples);
+        }
+        return coveredUntil == step.Samples;
+    }
+
+    private static bool TryCollectAttempts(IEnumerable<NoteAsrAttempt>? attempts,
+        out Dictionary<Guid, NoteAsrAttempt> result)
+    {
+        result = [];
+        if (attempts is null) return false;
+        foreach (var attempt in attempts)
+        {
+            if (attempt is null || attempt.RequestId == Guid.Empty ||
+                !result.TryAdd(attempt.RequestId, attempt) ||
+                !TryCollectAttempts(attempt.Children, out var nested))
+                return false;
+            foreach (var (requestId, child) in nested)
+                if (!result.TryAdd(requestId, child)) return false;
+        }
+        return true;
     }
 
     internal static async Task<Dictionary<int, NoteAsrSegmentEvidenceEntity>> LoadAsync(PimDbContext db,
