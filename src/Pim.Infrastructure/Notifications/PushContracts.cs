@@ -12,7 +12,8 @@ public sealed record PushNotificationMessage(
     string Body,
     string? DetailUrl,
     Guid NotificationId,
-    string EventType)
+    string EventType,
+    string? DeviceId = null)
 {
     /// <summary>Stable Q06 category key clients may filter on; never contains secrets.</summary>
     public string CategoryKey => NotificationCategories.ForEventType(EventType);

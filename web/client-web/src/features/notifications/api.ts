@@ -135,7 +135,7 @@ export const notificationApi = {
     ),
   clicked: (id: string) =>
     apiPost<{ id: string; deviceId: string; clickedAt: string }>(
-      "/api/v1/notifications/${encodeURIComponent(id)}/clicked",
+      `/api/v1/notifications/${encodeURIComponent(id)}/clicked`,
       {},
       deviceOptions(notificationDeviceId()),
     ),

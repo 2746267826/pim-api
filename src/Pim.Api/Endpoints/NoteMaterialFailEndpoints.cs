@@ -28,7 +28,7 @@ public static class NoteMaterialFailEndpoints
                 await notifications.TryEnqueueAsync(
                     owner,
                     NotificationEventDrafts.UploadAttention(
-                        failed.VersionId, failed.NoteId, failed.FailureReason, failedAt),
+                        failed.VersionId, failed.NoteId, failed.FailureReason, failedAt, owner),
                     ct);
             }
             return Results.Ok(ApiResponse<NoteMaterialUploadDto>.Ok(

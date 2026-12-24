@@ -177,6 +177,17 @@ public static class NotificationEndpoints
         .Produces<ApiResponse<string>>(409)
         .Produces(401);
 
+        group.MapPost("/events/{id:guid}/retry", async (
+            Guid id,
+            [FromServices] NotificationQueryService query,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<NotificationDto>.Ok(
+                await query.RetryEventAsync(id, ct))))
+        .Produces<ApiResponse<NotificationDto>>(200)
+        .Produces<ApiResponse<string>>(404)
+        .Produces<ApiResponse<string>>(409)
+        .Produces(401);
+
         group.MapPost("/test", async (
             [FromServices] NotificationEventWriter writer,
             [FromServices] ICurrentUserService currentUser,
@@ -260,6 +271,10 @@ public static class NotificationEndpoints
                     else if (DateTimeOffset.UtcNow >= nextHeartbeat)
                     {
                         await http.Response.WriteAsync(": keep-alive\n\n", ct);
+                        var syncCursor = await query.LatestCursorAsync(userId.Value, ct);
+                        await http.Response.WriteAsync(
+                            $"event: notification-sync\ndata: {JsonSerializer.Serialize(new { cursor = syncCursor })}\n\n",
+                            ct);
                         await http.Response.Body.FlushAsync(ct);
                         nextHeartbeat = DateTimeOffset.UtcNow.AddSeconds(10);
                     }

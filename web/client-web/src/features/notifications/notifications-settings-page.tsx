@@ -256,6 +256,13 @@ export function NotificationsSettingsPage() {
             const { value, done } = await reader.read()
             if (done) break
             for (const frame of parser.push(decoder.decode(value, { stream: true }))) {
+              if (frame.event === 'notification-sync') {
+                await Promise.all([
+                  qc.invalidateQueries({ queryKey: ['notifications', 'list'] }),
+                  qc.invalidateQueries({ queryKey: ['notifications', 'deliveries'] }),
+                ])
+                continue
+              }
               if (frame.event !== 'notification') continue
               try {
                 const item = JSON.parse(frame.data) as NotificationItem

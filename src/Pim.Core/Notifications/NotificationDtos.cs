@@ -61,7 +61,7 @@ public static class NotificationCategories
             [NotificationEventTypes.TaskCompleted] =
                 NotificationCategoryKeys.CalendarTaskCompleted,
             [NotificationEventTypes.NoteTranscriptionCompleted] =
-                NotificationCategoryKeys.NotesTranscriptionAttention,
+                NotificationCategoryKeys.NotesSummaryReady,
             [NotificationEventTypes.NoteDerivedCompleted] =
                 NotificationCategoryKeys.NotesSummaryReady,
             [NotificationEventTypes.NoteTranscriptionAttention] =

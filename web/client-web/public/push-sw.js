@@ -23,12 +23,31 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close()
+  const eventId =
+    event.notification.data && typeof event.notification.data.eventId === 'string'
+      ? event.notification.data.eventId
+      : null
+  const deviceId =
+    event.notification.data && typeof event.notification.data.deviceId === 'string'
+      ? event.notification.data.deviceId
+      : null
   const url =
     event.notification.data && typeof event.notification.data.url === 'string'
       ? event.notification.data.url
       : '/settings/notifications'
+  const clicked = eventId
+    ? fetch(`/api/v1/notifications/${encodeURIComponent(eventId)}/clicked`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(deviceId ? { 'X-Pim-Device-Id': deviceId } : {}),
+        },
+        body: '{}',
+      }).catch(() => undefined)
+    : Promise.resolve()
   event.waitUntil(
-    self.clients
+    clicked.then(() => self.clients
       .matchAll({ type: 'window', includeUncontrolled: true })
       .then((clients) => {
         for (const client of clients) {
@@ -38,6 +57,6 @@ self.addEventListener('notificationclick', (event) => {
           }
         }
         return self.clients.openWindow(url)
-      }),
+      })),
   )
 })

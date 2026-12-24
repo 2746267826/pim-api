@@ -12,7 +12,11 @@ public sealed record NotificationEventDraft(
     string DedupeKey,
     string Title,
     string Body,
-    string? DetailUrl);
+    string? DetailUrl,
+    Guid? SourceNoteId = null,
+    Guid? SourceRunId = null,
+    Guid? SourceVersionId = null,
+    Guid? SourceObjectId = null);
 
 public enum NotificationEnqueueOutcome
 {
@@ -33,7 +37,8 @@ public static class NotificationEventDrafts
             $"calendar-task-completed:{taskId:D}:{completedAt.UtcTicks}",
             $"任务已完成：{title}",
             "任务已标记为完成。",
-            "/tasks");
+            "/tasks",
+            SourceObjectId: taskId);
 
     public static NotificationEventDraft ReminderDue(
         Guid reminderId,
@@ -48,7 +53,8 @@ public static class NotificationEventDrafts
             string.IsNullOrWhiteSpace(body) ? "提醒时间已到。" : body,
             relatedObjectType.Equals("confirmation", StringComparison.OrdinalIgnoreCase)
                 ? "/confirmations"
-                : "/reminders");
+                : "/reminders",
+            SourceObjectId: reminderId);
 
     public static NotificationEventDraft NoteTranscriptionCompleted(
         Guid taskId,
@@ -59,7 +65,10 @@ public static class NotificationEventDrafts
             $"note-transcription-completed:{taskId:D}",
             "转写已完成",
             "笔记材料的语音转写已完成，可查看逐字稿与后续整理状态。",
-            $"/native-notes/processing?noteId={noteId:D}");
+            $"/native-notes/processing?noteId={noteId:D}",
+            SourceNoteId: noteId,
+            SourceRunId: taskId,
+            SourceVersionId: versionId);
 
     public static NotificationEventDraft NoteTranscriptionAttention(
         Guid taskId,
@@ -70,7 +79,9 @@ public static class NotificationEventDrafts
             $"note-transcription-attention:{taskId:D}:{revision:D}",
             "转写需要处理",
             "笔记材料有转写片段失败或停止，请打开处理页检查并重试。",
-            $"/native-notes/processing?noteId={noteId:D}");
+            $"/native-notes/processing?noteId={noteId:D}",
+            SourceNoteId: noteId,
+            SourceRunId: taskId);
 
     public static NotificationEventDraft NoteDerivedCompleted(
         Guid taskId,
@@ -81,7 +92,10 @@ public static class NotificationEventDrafts
             $"note-derived-completed:{taskId:D}",
             "整理已完成",
             "笔记材料的完整记录与独立分析已生成，可打开处理页查看。",
-            $"/native-notes/processing?noteId={noteId:D}");
+            $"/native-notes/processing?noteId={noteId:D}",
+            SourceNoteId: noteId,
+            SourceRunId: taskId,
+            SourceVersionId: versionId);
 
     public static NotificationEventDraft NoteDerivedAttention(
         Guid taskId,
@@ -92,21 +106,28 @@ public static class NotificationEventDrafts
             $"note-derived-attention:{taskId:D}:{revision:D}",
             "整理需要复核",
             "笔记整理结果不完整或需要人工复核，请打开处理页查看。",
-            $"/native-notes/processing?noteId={noteId:D}");
+            $"/native-notes/processing?noteId={noteId:D}",
+            SourceNoteId: noteId,
+            SourceRunId: taskId);
 
     public static NotificationEventDraft UploadAttention(
         Guid versionId,
         Guid noteId,
         string? reason,
-        DateTimeOffset occurredAt) =>
+        DateTimeOffset occurredAt,
+        Guid? digestUserId = null) =>
         new(
             NotificationEventTypes.UploadAttentionDigest,
-            $"upload-attention:{versionId:D}:{occurredAt.UtcTicks}",
+            digestUserId is { } userId
+                ? $"upload-attention-digest:{userId:D}"
+                : $"upload-attention:{versionId:D}:{occurredAt.UtcTicks}",
             "上传需要处理",
             string.IsNullOrWhiteSpace(reason)
                 ? "有笔记材料上传需要人工处理。"
                 : $"笔记材料上传需要处理：{NormalizeDraftText(reason)}",
-            $"/native-notes/processing?noteId={noteId:D}");
+            $"/native-notes/processing?noteId={noteId:D}",
+            SourceNoteId: noteId,
+            SourceVersionId: versionId);
 
     private static string NormalizeDraftText(string value)
     {
@@ -120,6 +141,24 @@ public sealed class NotificationEventWriter(
     TimeProvider clock,
     ILogger<NotificationEventWriter> logger)
 {
+    public async Task<bool> UpdateSummaryAfterTranscriptionAsync(
+        Guid userId,
+        Guid noteId,
+        CancellationToken ct)
+    {
+        var now = clock.GetUtcNow();
+        var updated = await db.NotificationEvents
+            .Where(x => x.UserId == userId &&
+                        x.EventType == NotificationEventTypes.NoteDerivedCompleted &&
+                        x.SourceNoteId == noteId &&
+                        x.InvalidatedAt == null)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.Title, "笔记处理完成")
+                .SetProperty(x => x.Body, "整理结果和语音转写均已完成，可打开处理页查看。")
+                .SetProperty(x => x.UpdatedAt, now), ct);
+        return updated > 0;
+    }
+
     public async Task<NotificationEnqueueOutcome> TryEnqueueAsync(
         Guid userId,
         NotificationEventDraft draft,
@@ -143,6 +182,10 @@ public sealed class NotificationEventWriter(
             Title = NormalizeText(draft.Title, 255, "PIM 通知"),
             Body = NormalizeText(draft.Body, 1000, string.Empty),
             DetailUrl = NormalizeDetailUrl(draft.DetailUrl),
+            SourceNoteId = draft.SourceNoteId,
+            SourceRunId = draft.SourceRunId,
+            SourceVersionId = draft.SourceVersionId,
+            SourceObjectId = draft.SourceObjectId,
             // The account inbox is the durable source of truth. Device preferences are
             // evaluated when selecting delivery targets and never erase history.
             InAppVisible = true,
@@ -168,6 +211,15 @@ public sealed class NotificationEventWriter(
             foreach (var entry in db.ChangeTracker.Entries<NotificationEventDeviceStateEntity>()
                          .Where(x => x.Entity.EventId == entity.Id).ToList())
                 entry.State = EntityState.Detached;
+            if (draft.EventType == NotificationEventTypes.UploadAttentionDigest)
+            {
+                await db.NotificationEvents
+                    .Where(x => x.UserId == userId && x.DedupeKey == entity.DedupeKey)
+                    .ExecuteUpdateAsync(setters => setters
+                        .SetProperty(x => x.Title, "上传需要处理")
+                        .SetProperty(x => x.Body, "账号有一个或多个笔记材料上传问题需要处理，请打开上传记录。")
+                        .SetProperty(x => x.UpdatedAt, now), ct);
+            }
             return NotificationEnqueueOutcome.Duplicate;
         }
         catch (Exception error) when (error is not OperationCanceledException)
@@ -209,7 +261,10 @@ public sealed class NotificationEventWriter(
                 EventId = entity.Id,
                 UserId = entity.UserId,
                 DeviceId = deviceId,
-                DismissedAt = now,
+                SuppressedAt = now,
+                SuppressionReason = snapshot.InAppEnabled
+                    ? "category_disabled"
+                    : "device_notifications_disabled",
                 CreatedAt = now,
                 UpdatedAt = now
             });

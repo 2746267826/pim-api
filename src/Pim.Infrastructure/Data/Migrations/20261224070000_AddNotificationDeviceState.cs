@@ -1,10 +1,15 @@
 ﻿using System;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Pim.Infrastructure.Data;
 
 #nullable disable
 
 namespace Pim.Infrastructure.Data.Migrations;
 
+[DbContext(typeof(PimDbContext))]
+[Migration("20261224070000_AddNotificationDeviceState")]
 public partial class AddNotificationDeviceState : Migration
 {
     protected override void Up(MigrationBuilder migrationBuilder)
@@ -37,6 +42,10 @@ public partial class AddNotificationDeviceState : Migration
             table: "notification_events",
             type: "timestamp with time zone",
             nullable: true);
+        migrationBuilder.AddColumn<Guid>(name: "source_note_id", table: "notification_events", type: "uuid", nullable: true);
+        migrationBuilder.AddColumn<Guid>(name: "source_run_id", table: "notification_events", type: "uuid", nullable: true);
+        migrationBuilder.AddColumn<Guid>(name: "source_version_id", table: "notification_events", type: "uuid", nullable: true);
+        migrationBuilder.AddColumn<Guid>(name: "source_object_id", table: "notification_events", type: "uuid", nullable: true);
 
         migrationBuilder.CreateTable(
             name: "notification_device_preferences",
@@ -86,6 +95,8 @@ public partial class AddNotificationDeviceState : Migration
                 delivered_at = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
                 clicked_at = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
                 dismissed_at = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
+                suppressed_at = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
+                suppression_reason = table.Column<string>(type: "character varying(80)", maxLength: 80, nullable: true),
                 last_seen_at = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
                 created_at = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false, defaultValueSql: "now()"),
                 updated_at = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false, defaultValueSql: "now()")

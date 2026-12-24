@@ -81,6 +81,10 @@ public sealed class NotificationEventEntity : IUserOwnedEntity
     [Key][Column("id")] public Guid Id { get; set; } = Guid.NewGuid();
     [Column("sequence")] public long Sequence { get; set; }
     [Column("user_id")] public Guid UserId { get; set; }
+    [Column("source_note_id")] public Guid? SourceNoteId { get; set; }
+    [Column("source_run_id")] public Guid? SourceRunId { get; set; }
+    [Column("source_version_id")] public Guid? SourceVersionId { get; set; }
+    [Column("source_object_id")] public Guid? SourceObjectId { get; set; }
     [Column("event_type")][MaxLength(80)] public string EventType { get; set; } = string.Empty;
     [Column("category_key")][MaxLength(120)] public string CategoryKey { get; set; } = string.Empty;
     [Column("dedupe_key")][MaxLength(200)] public string DedupeKey { get; set; } = string.Empty;
@@ -115,6 +119,8 @@ public sealed class NotificationEventDeviceStateEntity : IUserOwnedEntity
     [Column("delivered_at")] public DateTimeOffset? DeliveredAt { get; set; }
     [Column("clicked_at")] public DateTimeOffset? ClickedAt { get; set; }
     [Column("dismissed_at")] public DateTimeOffset? DismissedAt { get; set; }
+    [Column("suppressed_at")] public DateTimeOffset? SuppressedAt { get; set; }
+    [Column("suppression_reason")][MaxLength(80)] public string? SuppressionReason { get; set; }
     [Column("last_seen_at")] public DateTimeOffset? LastSeenAt { get; set; }
     [Column("created_at")] public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     [Column("updated_at")] public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;

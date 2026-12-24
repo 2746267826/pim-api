@@ -117,6 +117,8 @@ public sealed class NotificationEventScanner(
             try
             {
                 var state = await asrTasks.ReadAsync(owner, taskId, ct);
+                if (NoteAsrTaskStore.Describe(state).Phase == "Succeeded")
+                    await writer.UpdateSummaryAfterTranscriptionAsync(owner, state.NoteId, ct);
                 var draft = NotificationScanPolicy.ForTranscription(state, watermark);
                 if (draft is null) continue;
                 var outcome = await writer.TryEnqueueAsync(owner, draft, ct);

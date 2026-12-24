@@ -47,9 +47,13 @@ public sealed class NotificationQueryService(
                 .Where(x => x.UserId == userId && x.DeviceId == normalizedDeviceId &&
                             entities.Select(e => e.Id).Contains(x.EventId))
                 .ToDictionaryAsync(x => x.EventId, ct);
-        var items = entities.Select(entity => Map(
-            entity,
-            states.TryGetValue(entity.Id, out var state) && state.DismissedAt is not null)).ToList();
+        var items = entities
+            .Where(entity => !states.TryGetValue(entity.Id, out var state) ||
+                             (state.DismissedAt is null && state.SuppressedAt is null))
+            .Select(entity => Map(
+                entity,
+                states.TryGetValue(entity.Id, out var state) && state.DismissedAt is not null))
+            .ToList();
         var unread = await db.NotificationEvents
             .AsNoTracking()
             .CountAsync(e => e.UserId == userId && e.InAppVisible && e.ReadAt == null &&
@@ -184,10 +188,9 @@ public sealed class NotificationQueryService(
     {
         var userId = UserId;
         var normalizedDeviceId = NotificationDeviceId.NormalizeRequired(deviceId);
-        var exists = await db.NotificationEvents
-            .AsNoTracking()
-            .AnyAsync(x => x.Id == id && x.UserId == userId, ct);
-        if (!exists)
+        var notification = await db.NotificationEvents
+            .SingleOrDefaultAsync(x => x.Id == id && x.UserId == userId, ct);
+        if (notification is null)
             throw new DomainException(40401, "通知不存在");
 
         var now = clock.GetUtcNow();
@@ -209,7 +212,18 @@ public sealed class NotificationQueryService(
 
         state.ClickedAt ??= now;
         state.UpdatedAt = now;
+        if (notification.EventType == NotificationEventTypes.NoteDerivedCompleted &&
+            notification.ReadAt is null)
+        {
+            notification.ReadAt = now;
+        }
         await db.SaveChangesAsync(ct);
+        if (notification.ReadAt is not null &&
+            notification.EventType == NotificationEventTypes.NoteDerivedCompleted)
+        {
+            await SuppressPendingDeliveriesAsync(
+                userId, [notification.Id], "account_read", "账号已读，其他设备不再弹出", ct);
+        }
         return new NotificationClickedResponse(id, normalizedDeviceId, state.ClickedAt.Value);
     }
 
@@ -353,6 +367,28 @@ public sealed class NotificationQueryService(
         });
     }
 
+    public async Task<NotificationDto> RetryEventAsync(Guid id, CancellationToken ct)
+    {
+        var userId = UserId;
+        var eventEntity = await db.NotificationEvents
+            .SingleOrDefaultAsync(x => x.Id == id && x.UserId == userId, ct)
+            ?? throw new DomainException(40401, "通知不存在");
+        if (eventEntity.FanoutStatus is not ("DeadLetter" or "Failed"))
+            throw new DomainException(40901, "仅分发死信可以重试");
+        if (eventEntity.ReadAt is not null || eventEntity.InvalidatedAt is not null)
+            throw new DomainException(40901, "已读或失效通知不能重新投递");
+        eventEntity.FanoutStatus = "Pending";
+        eventEntity.FanoutAttempts = 0;
+        eventEntity.NextFanoutAt = clock.GetUtcNow();
+        eventEntity.LockedUntil = null;
+        eventEntity.LastErrorCode = null;
+        eventEntity.LastErrorMessage = null;
+        eventEntity.FanoutCompletedAt = null;
+        eventEntity.UpdatedAt = clock.GetUtcNow();
+        await db.SaveChangesAsync(ct);
+        return Map(eventEntity);
+    }
+
     private async Task<NotificationDeliveryDto> CommitAndLoadAsync(
         IDbContextTransaction transaction,
         Guid id,
@@ -442,7 +478,15 @@ public sealed class NotificationQueryService(
             .OrderBy(e => e.Sequence)
             .Take(limit)
             .ToListAsync(ct);
-        return entities.Select(Map).ToList();
+        if (normalizedDeviceId.Length == 0) return entities.Select(Map).ToList();
+        var hidden = await db.NotificationEventDeviceStates
+            .AsNoTracking()
+            .Where(x => x.UserId == userId && x.DeviceId == normalizedDeviceId &&
+                        entities.Select(e => e.Id).Contains(x.EventId) &&
+                        (x.DismissedAt != null || x.SuppressedAt != null))
+            .Select(x => x.EventId)
+            .ToListAsync(ct);
+        return entities.Where(x => !hidden.Contains(x.Id)).Select(Map).ToList();
     }
 
     public async Task<long> LatestCursorAsync(Guid userId, CancellationToken ct) =>

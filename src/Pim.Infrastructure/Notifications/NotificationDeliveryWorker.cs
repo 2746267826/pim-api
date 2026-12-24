@@ -318,7 +318,8 @@ public sealed class NotificationDeliveryWorker(
                         delivery.Event.Body,
                         delivery.Event.DetailUrl,
                         delivery.Event.Id,
-                        delivery.Event.EventType),
+                        delivery.Event.EventType,
+                        delivery.DeviceId),
                     sendBudget.Token);
                 result = await sendTask.WaitAsync(sendTimeout, ct);
             }
@@ -679,7 +680,7 @@ public sealed class NotificationDeliveryWorker(
             .SingleOrDefaultAsync(e => e.Id == eventId, ct);
         if (entity is null) return;
         var exhausted = entity.FanoutAttempts >= Math.Max(1, Options.MaxAttempts);
-        entity.FanoutStatus = exhausted ? "Failed" : "Retrying";
+        entity.FanoutStatus = exhausted ? "DeadLetter" : "Retrying";
         entity.NextFanoutAt = now.Add(Backoff(entity.FanoutAttempts, entity.Id));
         entity.LockedUntil = null;
         entity.LastErrorCode = "fanout_failed";

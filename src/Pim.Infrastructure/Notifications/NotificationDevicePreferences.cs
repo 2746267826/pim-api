@@ -318,9 +318,9 @@ internal static class NotificationDndSchedule
             {
                 var start = TimeOnly.ParseExact(window.Start, "HH:mm");
                 var end = TimeOnly.ParseExact(window.End, "HH:mm");
-                var startAt = new DateTimeOffset(date.Add(start.ToTimeSpan()), local.Offset);
+                var startAt = At(zone, date, start);
                 var endDate = end <= start ? date.AddDays(1) : date;
-                var endAt = new DateTimeOffset(endDate.Add(end.ToTimeSpan()), local.Offset);
+                var endAt = At(zone, endDate, end);
                 if (local >= startAt && local < endAt)
                 {
                     var utc = endAt.ToUniversalTime();
@@ -348,12 +348,18 @@ internal static class NotificationDndSchedule
             {
                 var start = TimeOnly.ParseExact(window.Start, "HH:mm");
                 var end = TimeOnly.ParseExact(window.End, "HH:mm");
-                var startAt = new DateTimeOffset(date.Add(start.ToTimeSpan()), local.Offset);
+                var startAt = At(zone, date, start);
                 var endDate = end <= start ? date.AddDays(1) : date;
-                var endAt = new DateTimeOffset(endDate.Add(end.ToTimeSpan()), local.Offset);
+                var endAt = At(zone, endDate, end);
                 if (local >= startAt && local < endAt) return endAt.ToUniversalTime();
             }
         }
         return null;
+    }
+
+    private static DateTimeOffset At(TimeZoneInfo zone, DateTime date, TimeOnly time)
+    {
+        var local = DateTime.SpecifyKind(date.Add(time.ToTimeSpan()), DateTimeKind.Unspecified);
+        return new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(local, zone), TimeSpan.Zero);
     }
 }

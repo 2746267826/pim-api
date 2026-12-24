@@ -3302,6 +3302,11 @@ namespace Pim.Infrastructure.Data.Migrations
 
                     NpgsqlPropertyBuilderExtensions.UseIdentityAlwaysColumn(b.Property<long>("Sequence"));
 
+                    b.Property<Guid?>("SourceNoteId").HasColumnType("uuid").HasColumnName("source_note_id");
+                    b.Property<Guid?>("SourceRunId").HasColumnType("uuid").HasColumnName("source_run_id");
+                    b.Property<Guid?>("SourceVersionId").HasColumnType("uuid").HasColumnName("source_version_id");
+                    b.Property<Guid?>("SourceObjectId").HasColumnType("uuid").HasColumnName("source_object_id");
+
                     b.Property<string>("Title")
                         .IsRequired()
                         .HasMaxLength(255)
@@ -3341,6 +3346,8 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.Property<DateTimeOffset?>("DeliveredAt").HasColumnType("timestamp with time zone").HasColumnName("delivered_at");
                     b.Property<DateTimeOffset?>("ClickedAt").HasColumnType("timestamp with time zone").HasColumnName("clicked_at");
                     b.Property<DateTimeOffset?>("DismissedAt").HasColumnType("timestamp with time zone").HasColumnName("dismissed_at");
+                    b.Property<DateTimeOffset?>("SuppressedAt").HasColumnType("timestamp with time zone").HasColumnName("suppressed_at");
+                    b.Property<string>("SuppressionReason").HasMaxLength(80).HasColumnType("character varying(80)").HasColumnName("suppression_reason");
                     b.Property<DateTimeOffset?>("LastSeenAt").HasColumnType("timestamp with time zone").HasColumnName("last_seen_at");
                     b.Property<DateTimeOffset>("CreatedAt").ValueGeneratedOnAdd().HasColumnType("timestamp with time zone").HasDefaultValueSql("now()").HasColumnName("created_at");
                     b.Property<DateTimeOffset>("UpdatedAt").ValueGeneratedOnAdd().HasColumnType("timestamp with time zone").HasDefaultValueSql("now()").HasColumnName("updated_at");

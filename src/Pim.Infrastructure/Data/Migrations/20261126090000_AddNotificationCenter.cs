@@ -1,5 +1,8 @@
 using System;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Pim.Infrastructure.Data;
 using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 
 #nullable disable
@@ -7,6 +10,8 @@ using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 namespace Pim.Infrastructure.Data.Migrations
 {
     /// <inheritdoc />
+    [DbContext(typeof(PimDbContext))]
+    [Migration("20261126090000_AddNotificationCenter")]
     public partial class AddNotificationCenter : Migration
     {
         /// <inheritdoc />

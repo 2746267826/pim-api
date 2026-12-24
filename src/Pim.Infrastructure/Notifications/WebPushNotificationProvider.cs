@@ -56,7 +56,8 @@ public sealed class WebPushNotificationProvider : IWebPushTransport
                         : message.DetailUrl,
                     eventId = message.NotificationId.ToString("D"),
                     eventType = message.EventType,
-                    categoryKey = message.CategoryKey
+                    categoryKey = message.CategoryKey,
+                    deviceId = message.DeviceId
                 }
             }, Json);
             body = WebPushCrypto.Encrypt(
