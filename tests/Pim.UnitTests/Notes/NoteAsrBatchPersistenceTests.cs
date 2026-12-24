@@ -2580,7 +2580,10 @@ public sealed class NoteAsrBatchPersistenceTests
         {
             id = secondRecordingId.ToString("D"), schemaVersion = 1, createdAtMillis = 1,
             noteId = noteId.ToString("D"), phase = "Completed", currentSegment = 1, problem = (string?)null,
-            chunks = new[] { chunks[1] }
+            // Each synthetic recording owns a single c000001 chunk. Keeping the
+            // second recording's chunk index at 2 makes the strict manifest
+            // validator reject this fixture before the ASR behavior is reached.
+            chunks = new[] { chunks[0] }
         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         using var noteDoc = JsonDocument.Parse(noteJson);
         using var recordingDoc = JsonDocument.Parse(recordingJson);

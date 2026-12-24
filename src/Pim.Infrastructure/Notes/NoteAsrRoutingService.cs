@@ -1706,7 +1706,7 @@ internal static class NoteAsrAcceptedEvidence
         var hasSourceAudit = root.TryGetProperty("sourceSpans", out var rootSpans);
         if (!hasSourceAudit)
         {
-            if (step.Sources.Count != 0) return false;
+            if (NoteAsrPlan.RequiresSourceAudit(step)) return false;
             return LegacyChildrenCoverStep(children, step);
         }
         if (!NoteAsrSourceAudit.MatchesSourceSpans(rootSpans, NoteAsrPlan.ToSourceSpans(step)) ||

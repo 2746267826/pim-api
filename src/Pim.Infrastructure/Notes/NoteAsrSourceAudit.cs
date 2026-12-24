@@ -54,8 +54,9 @@ internal static class NoteAsrSourceAudit
 
     internal static bool MatchesStep(string? coverageJson, NoteAsrStep step)
     {
+        var requiresSourceAudit = NoteAsrPlan.RequiresSourceAudit(step);
         if (string.IsNullOrWhiteSpace(coverageJson))
-            return step.Sources.Count == 0 && NoteAsrPlan.SourcesOrLegacy(step).Count == 1;
+            return !requiresSourceAudit && NoteAsrPlan.SourcesOrLegacy(step).Count == 1;
 
         try
         {
@@ -64,7 +65,7 @@ internal static class NoteAsrSourceAudit
             RequireUniqueProperties(root);
             if (root.ValueKind != JsonValueKind.Object ||
                 !root.TryGetProperty("sourceSpans", out var spans))
-                return step.Sources.Count == 0 && NoteAsrPlan.SourcesOrLegacy(step).Count == 1;
+                return !requiresSourceAudit && NoteAsrPlan.SourcesOrLegacy(step).Count == 1;
             if (!MatchesSourceSpans(spans, NoteAsrPlan.ToSourceSpans(step))) return false;
             if (root.TryGetProperty("sourceAuditVersion", out var auditVersion))
             {
@@ -72,7 +73,7 @@ internal static class NoteAsrSourceAudit
                     !auditVersion.TryGetInt32(out var version) || version != 1)
                     return false;
             }
-            else if (step.Sources.Count > 0) return false;
+            else if (requiresSourceAudit) return false;
 
             var hasCurrentAudit = root.TryGetProperty("sourceAuditVersion", out _);
             if (step.ProviderAudioFormat is not null || hasCurrentAudit)
@@ -101,7 +102,7 @@ internal static class NoteAsrSourceAudit
                  decoder.GetString() != (step.DecoderVersion ??
                     NoteAsrPlan.DecoderVersionFor(NoteAsrPlan.ToSourceSpans(step)))))
                 return false;
-            if (step.Sources.Count > 0 && !root.TryGetProperty("decoderVersion", out _))
+            if (requiresSourceAudit && !root.TryGetProperty("decoderVersion", out _))
                 return false;
             return true;
         }
@@ -127,7 +128,8 @@ internal static class NoteAsrSourceAudit
 
     internal static bool IsLegacyUnboundCoverage(string? coverageJson, NoteAsrStep step)
     {
-        if (step.Sources.Count != 0 || NoteAsrPlan.SourcesOrLegacy(step).Count != 1) return false;
+        if (NoteAsrPlan.RequiresSourceAudit(step) || NoteAsrPlan.SourcesOrLegacy(step).Count != 1)
+            return false;
         if (coverageJson is null) return true;
         try
         {

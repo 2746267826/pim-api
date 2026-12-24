@@ -1655,7 +1655,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal("Uploaded", (await store.GetAsync(_user, fixture.Request.VersionId)).Upload.Phase);
 
         var wrongPadding = RewriteInput(fixture, input =>
-            AudioChunk(input)["tailPadding48kSamples"] = 647);
+            AudioChunk(input)["tailPadding48kSamples"] = 647, Guid.NewGuid());
         var rejectedStore = Store();
         await rejectedStore.BeginAsync(_user, wrongPadding.Request);
         await UploadAll(rejectedStore, wrongPadding);
@@ -2131,12 +2131,17 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
 
     private static byte[] TinyOpus() => OggOpusTestData.TinyOpus();
 
-    private static Fixture RewriteInput(Fixture fixture, Action<JsonObject> edit)
+    private static Fixture RewriteInput(Fixture fixture, Action<JsonObject> edit,
+        Guid? newVersionId = null)
     {
         var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        if (newVersionId.HasValue)
+            input["id"] = newVersionId.Value.ToString("D");
         edit(input);
         var inputJson = input.ToJsonString(Json);
         var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        if (newVersionId.HasValue)
+            manifest["versionId"] = newVersionId.Value.ToString("D");
         var files = manifest["files"]!.AsArray();
         var content = fixture.Content.ToList();
         foreach (var recording in input["recordings"]!.AsArray())
@@ -2161,6 +2166,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         {
             Request = fixture.Request with
             {
+                VersionId = newVersionId ?? fixture.Request.VersionId,
                 InputJson = inputJson, ManifestJson = manifest.ToJsonString(Json)
             },
             Content = content

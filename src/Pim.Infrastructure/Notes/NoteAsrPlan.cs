@@ -151,6 +151,10 @@ internal static class NoteAsrPlan
                 step.RecordingSegment, step.ChunkIndex, step.SourceOffset, 0,
                 step.RecordingOffset, step.TimelineOffset, step.Samples, null)];
 
+    internal static bool RequiresSourceAudit(NoteAsrStep step) =>
+        step.Sources.Any(source => source.Format == NoteAudioFormat.Opus &&
+            source.AudioMetadata is not null);
+
     internal static bool SameSources(NoteAsrStep left, NoteAsrStep right) =>
         SourcesOrLegacy(left).SequenceEqual(SourcesOrLegacy(right));
 

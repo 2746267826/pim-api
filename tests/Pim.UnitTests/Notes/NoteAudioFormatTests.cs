@@ -176,7 +176,7 @@ public sealed class NoteAudioFormatTests
             OggOpusTestData.PageWithPackets(0x04, serial, 2, 840, packets.ToArray())
         ]);
 
-        AssertRejected(stream, 176);
+        AssertRejected(stream, 176, requireTimingMetadata: true);
     }
 
     [Fact]
@@ -761,9 +761,10 @@ public sealed class NoteAudioFormatTests
         NoteOggOpus.Validate(bytes, samples);
     }
 
-    private static void AssertRejected(byte[] bytes, long samples)
+    private static void AssertRejected(byte[] bytes, long samples, bool requireTimingMetadata = false)
     {
-        var error = Assert.Throws<DomainException>(() => Validate(bytes, samples));
+        var error = Assert.Throws<DomainException>(() =>
+            NoteOggOpus.Validate(bytes, samples, requireTimingMetadata));
         Assert.Equal(40001, error.ErrorCode);
     }
 
