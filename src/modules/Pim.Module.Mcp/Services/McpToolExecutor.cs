@@ -82,7 +82,7 @@ public sealed class McpToolExecutor
         JsonNode? result;
         try
         {
-            if (McpToolInputPolicy.RejectLegacyAliases(requestParams.Arguments?.Keys) is { } aliasError)
+            if (McpToolInputPolicy.RejectLegacyAliases(toolName, requestParams.Arguments?.Keys) is { } aliasError)
             {
                 var requestId = Guid.NewGuid().ToString("N");
                 aliasError["requestId"] = requestId;

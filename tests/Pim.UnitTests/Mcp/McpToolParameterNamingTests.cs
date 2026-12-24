@@ -138,18 +138,18 @@ public sealed class McpToolParameterNamingTests
     }
 
     [Theory]
-    [InlineData("report_id", "reportId")]
-    [InlineData("task_id", "taskId")]
-    [InlineData("event_id", "eventId")]
-    [InlineData("habit_id", "habitId")]
-    [InlineData("calendar_id", "calendarId")]
-    [InlineData("note_id", "noteId")]
-    [InlineData("attachment_id", "attachmentId")]
-    [InlineData("file_id", "fileId")]
-    [InlineData("from_time", "fromTime")]
-    public void RemovedAlias_IsRejectedWithCamelCaseReplacement(string legacy, string canonical)
+    [InlineData("get_report", "report_id", "reportId")]
+    [InlineData("get_task_by_id", "task_id", "taskId")]
+    [InlineData("get_event_by_id", "event_id", "eventId")]
+    [InlineData("get_habit_occurrences", "habit_id", "habitId")]
+    [InlineData("get_calendar_by_id", "calendar_id", "calendarId")]
+    [InlineData("get_quick_note", "note_id", "noteId")]
+    [InlineData("get_quick_note_attachment_meta", "attachment_id", "attachmentId")]
+    [InlineData("get_file", "file_id", "fileId")]
+    [InlineData("get_ai_requests", "from_time", "fromTime")]
+    public void RemovedAlias_IsRejectedWithCamelCaseReplacement(string tool, string legacy, string canonical)
     {
-        var error = McpToolInputPolicy.RejectLegacyAliases([legacy]);
+        var error = McpToolInputPolicy.RejectLegacyAliases(tool, [legacy]);
 
         Assert.Equal(400, error!["code"]!.GetValue<int>());
         Assert.Equal(legacy, (string?)error["parameter"]);
@@ -157,6 +157,15 @@ public sealed class McpToolParameterNamingTests
         var message = error["error"]!.GetValue<string>();
         Assert.Contains(legacy, message);
         Assert.Contains(canonical, message);
+    }
+
+    [Fact]
+    public void RemovedAlias_IsScopedToThePublishedTool()
+    {
+        Assert.Null(McpToolInputPolicy.RejectLegacyAliases("get_task_by_id", ["report_id"]));
+        Assert.Null(McpToolInputPolicy.RejectLegacyAliases("get_report", ["task_id"]));
+        Assert.Null(McpToolInputPolicy.RejectLegacyAliases("get_ai_requests", ["file_id"]));
+        Assert.Null(McpToolInputPolicy.RejectLegacyAliases("get_events", ["from_time"]));
     }
 
     [Fact]

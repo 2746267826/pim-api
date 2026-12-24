@@ -158,17 +158,24 @@ _http_request_headers: contextvars.ContextVar[Optional[Dict[str, str]]] = contex
     "pim_mcp_http_headers", default=None
 )
 
-# R01: these names are recognized only to report the supported spelling.
-_REMOVED_PARAMETERS = {
-    "report_id": "reportId",
-    "task_id": "taskId",
-    "event_id": "eventId",
-    "habit_id": "habitId",
-    "calendar_id": "calendarId",
-    "note_id": "noteId",
-    "attachment_id": "attachmentId",
-    "file_id": "fileId",
-    "from_time": "fromTime",
+# R01: these names are recognized only to report the supported spelling. Keep the
+# mapping scoped to each tool because a historical name can be unrelated to another
+# tool's canonical argument.
+_REMOVED_PARAMETERS_BY_TOOL = {
+    "get_report": {"report_id": "reportId"},
+    "get_task_segments": {"task_id": "taskId"},
+    "get_event_by_id": {"event_id": "eventId"},
+    "get_task_by_id": {"task_id": "taskId"},
+    "get_habit_occurrences": {"habit_id": "habitId"},
+    "get_calendar_by_id": {"calendar_id": "calendarId"},
+    "get_task_checklist": {"task_id": "taskId"},
+    "get_quick_note": {"note_id": "noteId"},
+    "get_quick_note_attachment_meta": {"attachment_id": "attachmentId"},
+    "get_file": {"file_id": "fileId"},
+    "read_file_text": {"file_id": "fileId"},
+    "get_file_open_link": {"file_id": "fileId"},
+    "get_ai_requests": {"from_time": "fromTime"},
+    "get_ai_usage_summary": {"from_time": "fromTime"},
 }
 _LOGGER = logging.getLogger("pim_mcp_server")
 
@@ -205,8 +212,9 @@ class PimMcpServer(FastMCP):
     async def call_tool(self, name: str, arguments: Dict[str, Any], *args: Any, **kwargs: Any) -> Any:
         # Check raw keys before the SDK can drop unknown fields or reject a
         # missing required field. SDK 2.x also passes its request context here.
+        removed_parameters = _REMOVED_PARAMETERS_BY_TOOL.get(name, {})
         for parameter in arguments:
-            replacement = _REMOVED_PARAMETERS.get(parameter)
+            replacement = removed_parameters.get(parameter)
             if replacement and self._tool_manager.get_tool(name) is not None:
                 return _removed_parameter_result(name, parameter, replacement)
         return await super().call_tool(name, arguments, *args, **kwargs)
