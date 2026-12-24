@@ -66,6 +66,19 @@ public sealed partial class NoteMaterialUploadStore
             .OrderBy(value => value).ToArray();
     }
 
+    public async Task<IReadOnlyList<Guid>> GetFolderNoteIdsAsync(
+        Guid userId, Guid folderId, CancellationToken ct = default)
+    {
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct);
+        if (!ledger.Folders.ContainsKey(Key(folderId))) return [];
+        var subtreeIds = DescendantFolderIds(ledger, folderId);
+        return ledger.NoteFolders
+            .Where(pair => subtreeIds.Contains(pair.Value))
+            .Select(pair => Guid.ParseExact(pair.Key, "D"))
+            .OrderBy(value => value).ToArray();
+    }
+
     public async Task<bool> DetachRestoredNoteFromDeletedFolderAsync(
         Guid userId, Guid noteId, CancellationToken ct = default)
     {

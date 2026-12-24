@@ -128,12 +128,13 @@ public sealed class UnifiedRecycleBinService(
             .ThenBy(entry => entry.Index)
             .ToArray();
         var results = new UnifiedRecycleBinRestoreResultDto[request.Items.Count];
+        var folderRestoredNoteIds = new HashSet<Guid>();
         foreach (var (item, index) in executionOrder)
         {
             ct.ThrowIfCancellationRequested();
             try
             {
-                results[index] = await RestoreOneAsync(item, ct);
+                results[index] = await RestoreOneAsync(item, folderRestoredNoteIds, ct);
             }
             catch (NativeNoteMcpOperationException error)
             {
@@ -185,7 +186,8 @@ public sealed class UnifiedRecycleBinService(
         item.Type.Equals("folder", StringComparison.OrdinalIgnoreCase);
 
     private async Task<UnifiedRecycleBinRestoreResultDto> RestoreOneAsync(
-        UnifiedRecycleBinRestoreItem item, CancellationToken ct)
+        UnifiedRecycleBinRestoreItem item, HashSet<Guid> folderRestoredNoteIds,
+        CancellationToken ct)
     {
         var domain = item.Domain.Trim().ToLowerInvariant();
         var type = item.Type.Trim().ToLowerInvariant();
@@ -202,6 +204,8 @@ public sealed class UnifiedRecycleBinService(
                 var restoredFolder = await noteRecycle.RestoreFolderAsync(UserId,
                     item.Id, item.ExpectedDeletedAt!.Value, item.ConfirmRootFallback, ct,
                     item.ExpectedRestoredName);
+                folderRestoredNoteIds.UnionWith(
+                    await noteRecycle.GetFolderNoteIdsAsync(UserId, item.Id, ct));
                 return new(domain, type, item.Id, "succeeded",
                     $"文件夹“{restoredFolder.Name}”及其子目录已恢复");
 
@@ -210,8 +214,13 @@ public sealed class UnifiedRecycleBinService(
                     throw new DomainException(40001, "恢复笔记需要稳定的 requestId");
                 if (item.ExpectedRevision is not { } revision || revision == Guid.Empty)
                     throw new DomainException(40001, "恢复笔记需要回收站列表中的版本令牌，请刷新后重试");
+                // Folder restore already restored these notes and advanced their lifecycle
+                // revision. Replay the note restore idempotently without the stale CAS token.
+                var expectedRevision = folderRestoredNoteIds.Contains(item.Id)
+                    ? null
+                    : revision;
                 var note = await nativeNotes.RestoreAsync(item.Id,
-                    new NativeNoteMcpRecycleRequest(requestId, revision), ct);
+                    new NativeNoteMcpRecycleRequest(requestId, expectedRevision), ct);
                 return new(domain, type, item.Id, "succeeded", note.Receipt.Message,
                     note.Receipt.Replayed);
 

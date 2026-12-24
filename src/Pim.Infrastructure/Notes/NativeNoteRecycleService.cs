@@ -93,6 +93,10 @@ public sealed class NativeNoteRecycleService(
         CancellationToken ct = default) =>
         materials.GetFolderRestorePreviewAsync(owner, folderId, expectedDeletedAt, ct);
 
+    public Task<IReadOnlyList<Guid>> GetFolderNoteIdsAsync(
+        Guid owner, Guid folderId, CancellationToken ct = default) =>
+        materials.GetFolderNoteIdsAsync(owner, folderId, ct);
+
     public async Task<NativeNoteFolderRecycleDto> RestoreFolderAsync(Guid owner,
         Guid folderId, DateTimeOffset expectedDeletedAt, bool confirmRootFallback,
         CancellationToken ct = default, string? expectedRestoredName = null)

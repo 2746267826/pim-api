@@ -142,7 +142,7 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task ListAsync_GroupsFourDomains_AndKeepsSourcesAndUsersIsolated()
+    public async Task ListAsync_GroupsSixDomains_AndKeepsSourcesAndUsersIsolated()
     {
         var note = await SeedNoteAsync(_user, "回收站里的笔记");
         await _notes.SoftDeleteAsync(_user, note.NoteId);
@@ -164,8 +164,10 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         var page = await _service.ListAsync(null, null, null, null, 1, 100);
 
         Assert.Equal(8, page.TotalCount);
-        Assert.Equal(4, page.Groups.Count);
+        Assert.Equal(6, page.Groups.Count);
         Assert.Equal(1, page.Groups.Single(g => g.Domain == RecycleBinDomains.Note).TotalCount);
+        Assert.Equal(0, page.Groups.Single(g => g.Domain == RecycleBinDomains.NoteTag).TotalCount);
+        Assert.Equal(0, page.Groups.Single(g => g.Domain == RecycleBinDomains.NoteFolder).TotalCount);
         Assert.Equal(3, page.Groups.Single(g => g.Domain == RecycleBinDomains.File).TotalCount);
         Assert.Equal(2, page.Groups.Single(g => g.Domain == RecycleBinDomains.Task).TotalCount);
         Assert.Equal(2, page.Groups.Single(g => g.Domain == RecycleBinDomains.Calendar).TotalCount);

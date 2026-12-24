@@ -237,13 +237,16 @@ public sealed class NoteOrganizationEndpointsTests : IDisposable
         var folder = await store.CreateFolderAsync(owner.UserId, new("批量恢复目录"));
         var note = await CreateNoteAsync(store, owner.UserId, folder.FolderId);
         var deletedFolder = await recycle.SoftDeleteFolderAsync(owner.UserId, folder.FolderId);
-        var deletedNote = Assert.Single((await recycle.ListDeletedAsync(owner.UserId))
-            .Where(item => item.NoteId == note.NoteId));
+        var recycleBinPage = (await client.GetFromJsonAsync<ApiResponse<UnifiedRecycleBinPageDto>>(
+            "/api/v1/recycle-bin?domain=notes"))!.Data!;
+        var deletedNote = Assert.Single(recycleBinPage.Items,
+            item => item.Type == "note" && item.Id == note.NoteId);
+        Assert.NotNull(deletedNote.Revision);
 
         var response = await client.PostAsJsonAsync("/api/v1/recycle-bin/restore",
             new UnifiedRecycleBinRestoreRequest([
                 new UnifiedRecycleBinRestoreItem("notes", "note", note.NoteId,
-                    deletedNote.CurrentVersionId, Guid.NewGuid()),
+                    deletedNote.Revision!.Value, Guid.NewGuid()),
                 new UnifiedRecycleBinRestoreItem("notes", "folder", folder.FolderId,
                     ExpectedDeletedAt: deletedFolder.DeletedAt),
             ]));
