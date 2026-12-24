@@ -223,7 +223,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             row.ErrorMessage = "ASR并发已达上限，请稍后明确新建URL调用";
             return await FinishUrlAsync(row);
         }
-        gateEntered = true;
+        if (dispatchLease is null) gateEntered = true;
 
         AiAsrInput? audio = null;
         AiCallAudioEntity? storedAudio = null;

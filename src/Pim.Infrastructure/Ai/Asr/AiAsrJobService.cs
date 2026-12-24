@@ -391,6 +391,7 @@ public sealed class AiAsrJobService(
         AiProviderDispatchLease? dispatchLease = null;
         if (profile.ProviderConnectionId is { } connectionId && dispatchScheduler is not null)
         {
+            if (gate.IsAsrAtCapacity) return;
             dispatchLease = await dispatchScheduler.AcquireAsync(connectionId, job.LogId,
                 job.ClientRequestId.ToString("N"), "task:" + job.Id.ToString("N"),
                 AiProviderDispatchKinds.Standard, TimeSpan.FromSeconds(job.TimeoutSeconds + 120), ct,
