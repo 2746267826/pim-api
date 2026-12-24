@@ -71,6 +71,7 @@ public static class ServiceCollectionExtensions
             _ => sp.GetRequiredService<IHttpClientFactory>().CreateClient(AiProfileChatClientFactory.ClientName)));
         services.AddSingleton<AiAsrPresetRegistry>();
         services.AddScoped<AiTextCallService>();
+        services.AddScoped<AiProviderDispatchScheduler>();
         services.AddScoped<IAiPurposeTextCallService>(sp => sp.GetRequiredService<AiTextCallService>());
         services.AddScoped<AiVisionMaterialService>();
         services.AddScoped<AiAsrMaterialService>();
