@@ -277,7 +277,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 MarkProviderNotAttempted(row);
                 return await FinishAsync(row);
             }
-            gateEntered = true;
+            if (dispatchLease is null) gateEntered = true;
 
             using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(activeProfile.TimeoutSeconds));

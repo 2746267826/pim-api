@@ -66,7 +66,7 @@ public sealed class AiProviderDispatchScheduler(
                             throw new DomainException(40901, "请求标识已绑定其他Provider调度意图，请先核对原调用记录");
                         if (existing.Status is "unknown" or "released" or "cancelled")
                             throw new DomainException(40901, "本次请求已有终结调度记录，请先核对原调用结果");
-                        return;
+                        return false;
                     }
 
                     db.AiProviderDispatchLeases.Add(new AiProviderDispatchLeaseEntity
@@ -100,7 +100,7 @@ public sealed class AiProviderDispatchScheduler(
             await AdvisoryLock.RunAsync(db, LockKey(lease.ConnectionId), async () =>
             {
                 var row = await db.AiProviderDispatchLeases.SingleOrDefaultAsync(x => x.Id == lease.Id, ct);
-                if (row is null || row.Status != "running") return;
+                if (row is null || row.Status != "running") return false;
                 row.Status = "released";
                 row.ReleasedAt = Now;
                 await db.SaveChangesAsync(ct);
@@ -182,7 +182,7 @@ public sealed class AiProviderDispatchScheduler(
                 {
                     var row = await db.AiProviderDispatchLeases.SingleOrDefaultAsync(
                         x => x.ConnectionId == connectionId && x.RequestKey == requestKey, CancellationToken.None);
-                    if (row is null || row.Status != "queued") return;
+                    if (row is null || row.Status != "queued") return false;
                     row.Status = "cancelled";
                     row.ReleasedAt = Now;
                     if (row.RequestLogId is { } logId)
