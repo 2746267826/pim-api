@@ -216,7 +216,7 @@ public sealed class UnifiedRecycleBinService(
                     throw new DomainException(40001, "恢复笔记需要回收站列表中的版本令牌，请刷新后重试");
                 // Folder restore already restored these notes and advanced their lifecycle
                 // revision. Replay the note restore idempotently without the stale CAS token.
-                var expectedRevision = folderRestoredNoteIds.Contains(item.Id)
+                Guid? expectedRevision = folderRestoredNoteIds.Contains(item.Id)
                     ? null
                     : revision;
                 var note = await nativeNotes.RestoreAsync(item.Id,
