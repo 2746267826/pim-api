@@ -382,7 +382,12 @@ public sealed class McpToolExecutorTests : IDisposable
     public async Task Pagination_PageBelowOne_Returns400()
     {
         CreateExecutor();
-        var result = await CallTool("get_events", new Dictionary<string, JsonElement> { ["page"] = Json("0") });
+        var result = await CallTool("get_events", new Dictionary<string, JsonElement>
+        {
+            ["start"] = Json("\"2026-09-01T00:00:00Z\""),
+            ["end"] = Json("\"2026-09-02T00:00:00Z\""),
+            ["page"] = Json("0"),
+        });
         Assert.Equal(400, result!["code"]!.GetValue<int>());
         Assert.Equal("page must be >=1", result!["error"]!.GetValue<string>());
     }
@@ -391,7 +396,13 @@ public sealed class McpToolExecutorTests : IDisposable
     public async Task Pagination_PageSizeAbove100_Returns400()
     {
         CreateExecutor();
-        var result = await CallTool("get_events", new Dictionary<string, JsonElement> { ["pageSize"] = Json("101") });
+        var result = await CallTool("get_events", new Dictionary<string, JsonElement>
+        {
+            ["start"] = Json("\"2026-09-01T00:00:00Z\""),
+            ["end"] = Json("\"2026-09-02T00:00:00Z\""),
+            ["pageSize"] = Json("101"),
+        });
+        Assert.Equal(400, result!["code"]!.GetValue<int>());
         Assert.Equal("pageSize must be between 1 and 100", result!["error"]!.GetValue<string>());
     }
 

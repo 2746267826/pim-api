@@ -46,6 +46,10 @@ public static class McpToolInputPolicy
             {
                 ["task_id"] = "taskId",
             },
+            ["create_task"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["calendar_id"] = "calendarId",
+            },
             ["get_quick_note"] = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["note_id"] = "noteId",
@@ -63,6 +67,10 @@ public static class McpToolInputPolicy
                 ["file_id"] = "fileId",
             },
             ["get_file_open_link"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["file_id"] = "fileId",
+            },
+            ["upload_file"] = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["file_id"] = "fileId",
             },
