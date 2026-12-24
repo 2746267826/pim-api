@@ -556,7 +556,7 @@ public sealed class OutlookWritebackEndpointE2ETests
         AssertSensitiveScannerSelfTest();
         var graph = new GraphQueueHandler();
         var (temp, factory) = await NewIsolatedHostAsync(graph);
-        await using var _ = temp;
+        await using var tempScope = temp;
         using var factoryScope = factory;
         var seed = await SeedAsync(temp);
         var rest = Authed(factory, seed.UserId);
