@@ -1834,6 +1834,7 @@ function LoadedEditor({
           }}
           onError={setError}
         />
+      </div>
 
       <section className="space-y-3 rounded-card border border-border bg-surface p-4" aria-labelledby="note-save-heading">
         <div>
