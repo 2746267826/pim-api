@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { MemoryRouter } from 'react-router'
+import { MemoryRouter, useLocation } from 'react-router'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -19,6 +19,7 @@ vi.mock('@/lib/notify', () => ({ notifySuccess: vi.fn(), notifyError: vi.fn() })
 
 const authState = vi.hoisted(() => ({
   user: { id: '11111111-1111-4111-8111-111111111111', role: 'admin' } as { id: string; role: 'admin' | 'user' } | null,
+  logout: vi.fn(),
 }))
 vi.mock('@/features/auth/auth-context', () => ({ useAuth: () => authState }))
 
@@ -54,13 +55,19 @@ function renderPage() {
     <QueryClientProvider client={client}>
       <MemoryRouter>
         <StorageCachePage />
+        <LocationProbe />
       </MemoryRouter>
     </QueryClientProvider>,
   )
 }
 
+function LocationProbe() {
+  return <output aria-label="current route">{useLocation().pathname}</output>
+}
+
 beforeEach(() => {
   authState.user = { id: scope.ownerId, role: 'admin' }
+  authState.logout.mockReset()
   localStorage.clear()
   resetUnsavedDraftsForTests()
   nextUrl = 0
@@ -170,4 +177,34 @@ describe('存储与缓存页面', () => {
     expect(screen.queryByText('去保存')).toBeNull()
     expect(screen.queryByText(/来源版本/)).toBeNull()
   })
+
+  it('站点数据重置需要输入确认短语，确认后清除令牌、服务器地址和 Web 临时数据并返回登录页', async () => {
+    const user = userEvent.setup()
+    localStorage.setItem('pim.apiBase', 'https://pim-a.example')
+    localStorage.setItem('pim.accessToken', 'access-secret')
+    localStorage.setItem('pim.refreshToken', 'refresh-secret')
+    localStorage.setItem('other-app.preference', 'keep')
+    sessionStorage.setItem('pim:site-session', 'temporary')
+    renderPage()
+
+    await user.click(screen.getByRole('button', { name: '重置站点数据' }))
+    const confirm = screen.getByRole('button', { name: '确认重置站点数据' }) as HTMLButtonElement
+    expect(confirm.disabled).toBe(true)
+    expect(localStorage.getItem('pim.accessToken')).toBe('access-secret')
+    expect(localStorage.getItem('pim.apiBase')).toBe('https://pim-a.example')
+    expect(authState.logout).not.toHaveBeenCalled()
+
+    await user.type(screen.getByPlaceholderText('重置站点数据'), '重置站点数据')
+    expect(confirm.disabled).toBe(false)
+    await user.click(confirm)
+
+    await waitFor(() => expect(screen.getByLabelText('current route').textContent).toBe('/login'))
+    expect(authState.logout).toHaveBeenCalledTimes(1)
+    expect(localStorage.getItem('pim.accessToken')).toBeNull()
+    expect(localStorage.getItem('pim.refreshToken')).toBeNull()
+    expect(localStorage.getItem('pim.apiBase')).toBeNull()
+    expect(sessionStorage.getItem('pim:site-session')).toBeNull()
+    expect(localStorage.getItem('other-app.preference')).toBe('keep')
+    expect(client.getQueryCache().getAll()).toHaveLength(0)
+  }, 30_000)
 })
