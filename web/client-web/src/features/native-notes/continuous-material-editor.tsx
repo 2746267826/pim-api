@@ -67,9 +67,21 @@ const NoteDocument = TiptapNode.create({
 
 interface MaterialNodeOptions {
   resolveBlock: (blockId: string) => MaterialDraftBlock | undefined
+  resolveMaterialSearch: (blockId: string) => MaterialSearchDecoration | null
+  subscribeMaterialSearch: (listener: () => void) => () => void
   onEditInk: (blockId: string, revision: () => void) => void
   onChange: () => void
   showTechnicalDetails: () => boolean
+}
+
+interface MaterialSearchDecoration {
+  field: 'image' | 'handwriting'
+  sourceId: string
+  versionId: string | null
+  evidenceId: string | null
+  status: 'found' | 'unavailable'
+  excerpt: Array<{ text: string; hit: boolean }> | null
+  indexLabel: string
 }
 
 interface EditorSelectionPoint {
@@ -109,6 +121,7 @@ interface ContinuousMaterialEditorProps {
   onBlocksChange?: (blocks: MaterialDraftBlock[]) => void
   onError: (message: string) => void
   searchHitBlockId?: string | null
+  searchMaterial?: MaterialSearchDecoration | null
 }
 
 const MarkdownBlock = TiptapNode.create({
@@ -155,6 +168,8 @@ const MaterialNode = TiptapNode.create<MaterialNodeOptions>({
   addOptions() {
     return {
       resolveBlock: () => undefined,
+      resolveMaterialSearch: () => null,
+      subscribeMaterialSearch: () => () => undefined,
       onEditInk: () => undefined,
       onChange: () => undefined,
       showTechnicalDetails: () => false,
@@ -200,8 +215,11 @@ const MaterialNode = TiptapNode.create<MaterialNodeOptions>({
 
 function MaterialNodeView({ node, extension, editor, deleteNode, updateAttributes, selected }: NodeViewProps) {
   const options = extension.options as MaterialNodeOptions
+  const [, refreshSearch] = useState(0)
+  useEffect(() => options.subscribeMaterialSearch(() => refreshSearch((value) => value + 1)), [options])
   const blockId = String(node.attrs.blockId ?? '')
   const block = options.resolveBlock(blockId)
+  const search = options.resolveMaterialSearch(blockId)
   const materialOrdinal = getMaterialOrdinal(editor, blockId)
   const documentOrdinal = getDocumentOrdinal(editor, blockId)
   const imageUrl = useObjectUrl(block)
@@ -217,11 +235,21 @@ function MaterialNodeView({ node, extension, editor, deleteNode, updateAttribute
   return <NodeViewWrapper
     className={cn(
       'my-4 overflow-hidden rounded-ctl border bg-bg',
-      selected ? 'border-primary ring-2 ring-primary-ring' : 'border-border',
+      selected || search?.status === 'found' ? 'border-primary ring-2 ring-primary-ring' : 'border-border',
     )}
     data-pim-material-id={block.id}
     data-pim-material-kind={block.kind}
     data-material-block-id={block.id}
+    tabIndex={search ? -1 : undefined}
+    data-photo-placement={block.kind === 'photo' ? block.placement ?? 'inline' : undefined}
+    data-photo-block-id={block.kind === 'photo' ? block.id : undefined}
+    data-photo-asset-id={block.kind === 'photo' ? block.assetId : undefined}
+    data-search-source-id={search?.sourceId}
+    data-search-source-version={search?.versionId ?? undefined}
+    data-search-source-evidence={search?.evidenceId ?? undefined}
+    data-search-hit={search?.status === 'found' ? search.field : undefined}
+    data-search-highlight={search?.status === 'found' ? 'material' : undefined}
+    data-search-material-status={search?.status}
     contentEditable={false}
   >
     {imageUrl
@@ -266,6 +294,19 @@ function MaterialNodeView({ node, extension, editor, deleteNode, updateAttribute
         </Button>
       )}
     </div>
+    {search?.status === 'found' && search.excerpt && (
+      <div data-search-material-excerpt className="border-t border-divider bg-primary/5 px-3 py-2">
+        <p className="text-[11px] font-medium text-text-2">
+          搜索命中的{search.field === 'image' ? '图片文字' : '手写文字'}
+          {search.indexLabel ? ` · ${search.indexLabel}` : ''}
+        </p>
+        <p className="mt-1 whitespace-pre-wrap text-xs leading-5 text-text-2">
+          {search.excerpt.map((segment, index) => segment.hit
+            ? <mark key={index} data-search-highlight-term={segment.text} className="rounded-[3px] bg-warn-soft px-0.5 font-semibold text-text-1">{segment.text}</mark>
+            : <span key={index}>{segment.text}</span>)}
+        </p>
+      </div>
+    )}
   </NodeViewWrapper>
 }
 
@@ -300,6 +341,7 @@ export const ContinuousMaterialEditor = forwardRef<
   onBlocksChange,
   onError,
   searchHitBlockId = null,
+  searchMaterial = null,
 }: ContinuousMaterialEditorProps, ref) {
   const blocksByIdRef = useRef(new Map(initialBlocks.map((block) => [block.id, block])))
   const originalIdsRef = useRef(new Set(initialBlocks.map((block) => block.id)))
@@ -317,6 +359,8 @@ export const ContinuousMaterialEditor = forwardRef<
   const contentStateCallbackRef = useRef(onContentStateChange)
   const inkEditorChangeRef = useRef(onInkEditorChange)
   const blocksChangeRef = useRef(onBlocksChange)
+  const materialSearchRef = useRef<MaterialSearchDecoration | null>(searchMaterial)
+  const materialSearchListenersRef = useRef(new Set<() => void>())
   const lastSelectionRef = useRef<EditorSelectionPoint>({ from: 1, to: 1 })
   const mountedRef = useRef(false)
   const [inkEditor, setInkEditor] = useState<ActiveInkEditor | null>(null)
@@ -347,6 +391,11 @@ export const ContinuousMaterialEditor = forwardRef<
     inkEditorChangeRef.current = onInkEditorChange
     blocksChangeRef.current = onBlocksChange
   }, [isSessionActive, onDirty, onError, onContentStateChange, onInkEditorChange, onBlocksChange])
+  useEffect(() => {
+    if (sameMaterialSearch(materialSearchRef.current, searchMaterial)) return
+    materialSearchRef.current = searchMaterial
+    materialSearchListenersRef.current.forEach((listener) => listener())
+  }, [searchMaterial])
   useEffect(() => {
     inkEditorChangeRef.current(Boolean(inkEditor))
   }, [inkEditor])
@@ -380,6 +429,17 @@ export const ContinuousMaterialEditor = forwardRef<
       MarkdownBlock,
       MaterialNode.configure({
         resolveBlock: (blockId: string) => blocksByIdRef.current.get(blockId),
+        resolveMaterialSearch: (blockId: string) =>
+          materialSearchRef.current && (
+            materialSearchRef.current.sourceId === `image:${blockId}` ||
+            materialSearchRef.current.sourceId === `handwriting:${blockId}`
+          )
+            ? materialSearchRef.current
+            : null,
+        subscribeMaterialSearch: (listener: () => void) => {
+          materialSearchListenersRef.current.add(listener)
+          return () => materialSearchListenersRef.current.delete(listener)
+        },
         showTechnicalDetails: () => showTechnicalDetailsRef.current,
         onChange: () => dirtyCallbackRef.current(),
         onEditInk: (blockId: string, revision: () => void) => {
@@ -910,6 +970,21 @@ function getDocumentOrdinal(editor: Editor, blockId: string): number | null {
     if (String(candidate.attrs.blockId ?? '') === blockId) found = true
   })
   return found ? ordinal : null
+}
+
+function sameMaterialSearch(
+  left: MaterialSearchDecoration | null,
+  right: MaterialSearchDecoration | null | undefined,
+): boolean {
+  if (left === right) return true
+  if (!left || !right) return false
+  return left.field === right.field &&
+    left.sourceId === right.sourceId &&
+    left.versionId === right.versionId &&
+    left.evidenceId === right.evidenceId &&
+    left.status === right.status &&
+    left.indexLabel === right.indexLabel &&
+    left.excerpt === right.excerpt
 }
 
 function findMarkdownContainerDepth(resolved: ReturnType<Editor['state']['doc']['resolve']>): number | null {

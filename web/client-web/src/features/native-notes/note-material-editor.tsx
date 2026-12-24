@@ -602,7 +602,7 @@ function LoadedEditor({
   const recordEdit = useCallback(() => {
     editGenerationRef.current += 1
   }, [])
-  const editable = !exporting && isCurrent && !busy && !frozen
+  const editable = !exporting && isCurrent && !frozen
   const titleRef = useRef<HTMLInputElement>(null)
   const editorSurfaceRef = useRef<HTMLDivElement>(null)
   const mobileActionDockRef = useRef<HTMLDivElement>(null)
@@ -1830,6 +1830,18 @@ function LoadedEditor({
           onInkEditorChange={setContinuousInkOpen}
           onInkPendingChange={setInkPending}
           searchHitBlockId={targetField === 'body' && targetStatus === 'found' ? targetBlockId : null}
+          searchMaterial={targetMaterialBlockId &&
+            (targetField === 'image' || targetField === 'handwriting') && searchTarget?.sourceMaterialId
+            ? {
+              field: targetField,
+              sourceId: searchTarget.sourceMaterialId,
+              versionId: searchTarget.sourceVersionId ?? null,
+              evidenceId: searchTarget.sourceEvidenceId ?? null,
+              status: targetStatus === 'found' ? 'found' : 'unavailable',
+              excerpt: targetExcerpt,
+              indexLabel: noteSearchIndexLabel(targetField, targetIndex),
+            }
+            : null}
           onBlocksChange={(nextBlocks) => {
             setBlocks(nextBlocks)
             draftSnapshotRef.current = {
