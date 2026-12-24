@@ -1814,7 +1814,7 @@ function LoadedEditor({
       </div>
 
       <div className="space-y-3">
-        {baseVersionId && <InlineAlert tone="info">已有录音、照片和手写材料会完整保留。当前支持续写正文及追加照片/手写；已有照片或手写原件不能替换或删除。</InlineAlert>}
+        {baseVersionId && <InlineAlert tone="info">已有录音、照片和手写材料会完整保留。当前支持在光标处续写正文并插入录音、照片或手写；已有照片或手写原件不能替换或删除。</InlineAlert>}
         <ContinuousMaterialEditor
           ref={continuousEditorRef}
           initialBlocks={blocks}
@@ -1829,6 +1829,7 @@ function LoadedEditor({
           onContentStateChange={setHasEditorContent}
           onInkEditorChange={setContinuousInkOpen}
           onInkPendingChange={setInkPending}
+          recordings={preservedRecordings}
           searchHitBlockId={targetField === 'body' && targetStatus === 'found' ? targetBlockId : null}
           searchMaterial={targetMaterialBlockId &&
             (targetField === 'image' || targetField === 'handwriting') && searchTarget?.sourceMaterialId

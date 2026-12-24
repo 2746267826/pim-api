@@ -40,6 +40,7 @@ import {
   Italic,
   List,
   ListOrdered,
+  Mic,
   PenLine,
   Redo2,
   Quote,
@@ -68,6 +69,7 @@ const NoteDocument = TiptapNode.create({
 
 interface MaterialNodeOptions {
   resolveBlock: (blockId: string) => MaterialDraftBlock | undefined
+  resolveRecording: (recordingId: string) => unknown | undefined
   resolveMaterialSearch: (blockId: string) => MaterialSearchDecoration | null
   subscribeMaterialSearch: (listener: () => void) => () => void
   onEditInk: (blockId: string, revision: () => void) => void
@@ -120,6 +122,7 @@ interface ContinuousMaterialEditorProps {
   onInkEditorChange: (open: boolean) => void
   onInkPendingChange: (pending: boolean) => void
   onBlocksChange?: (blocks: MaterialDraftBlock[]) => void
+  recordings?: unknown[]
   onError: (message: string) => void
   searchHitBlockId?: string | null
   searchMaterial?: MaterialSearchDecoration | null
@@ -169,6 +172,7 @@ const MaterialNode = TiptapNode.create<MaterialNodeOptions>({
   addOptions() {
     return {
       resolveBlock: () => undefined,
+      resolveRecording: () => undefined,
       resolveMaterialSearch: () => null,
       subscribeMaterialSearch: () => () => undefined,
       onEditInk: () => undefined,
@@ -229,6 +233,31 @@ function MaterialNodeView({ node, extension, editor, deleteNode, updateAttribute
   if (!block || block.kind === 'markdown') {
     return <NodeViewWrapper className="my-4 rounded-ctl border border-crit-border bg-crit-soft p-3 text-xs text-crit" contentEditable={false}>
       正文材料未载入，已停止静默丢弃。请刷新后重试。
+    </NodeViewWrapper>
+  }
+
+  if (block.kind === 'audio') {
+    const recording = options.resolveRecording(block.recordingId)
+    return <NodeViewWrapper
+      className={cn(
+        'my-4 flex items-center gap-3 rounded-ctl border bg-bg px-4 py-3',
+        selected ? 'border-primary ring-2 ring-primary-ring' : 'border-border',
+      )}
+      data-pim-material-id={block.id}
+      data-pim-material-kind="audio"
+      data-material-block-id={block.id}
+      data-audio-recording-id={block.recordingId}
+      contentEditable={false}
+    >
+      <span className="grid size-10 shrink-0 place-items-center rounded-full bg-primary-soft text-primary">
+        <Mic className="size-5" aria-hidden />
+      </span>
+      <div className="min-w-0">
+        <p className="text-sm font-medium text-text-1">录音材料</p>
+        <p className="mt-0.5 truncate text-xs text-text-3">{getRecordingLabel(recording, block.recordingId)}</p>
+        {options.showTechnicalDetails() && <p className="mono mt-0.5 break-all text-[10px] text-text-4">{block.id}</p>}
+      </div>
+      <StatusBadge className="ml-auto shrink-0" tone="info" dot={false}>原始录音</StatusBadge>
     </NodeViewWrapper>
   }
 
@@ -315,7 +344,7 @@ function MaterialNodeView({ node, extension, editor, deleteNode, updateAttribute
 function useObjectUrl(block: MaterialDraftBlock | undefined) {
   const [url, setUrl] = useState('')
   useEffect(() => {
-    if (!block || block.kind === 'markdown' || !block.bytes.length) {
+    if (!block || block.kind === 'markdown' || block.kind === 'audio' || !block.bytes.length) {
       setUrl('')
       return
     }
@@ -341,11 +370,13 @@ export const ContinuousMaterialEditor = forwardRef<
   onInkEditorChange,
   onInkPendingChange,
   onBlocksChange,
+  recordings = [],
   onError,
   searchHitBlockId = null,
   searchMaterial = null,
 }: ContinuousMaterialEditorProps, ref) {
   const blocksByIdRef = useRef(new Map(initialBlocks.map((block) => [block.id, block])))
+  const recordingsRef = useRef(recordings)
   const originalIdsRef = useRef(new Set(initialBlocks.map((block) => block.id)))
   const sourceByIdRef = useRef(new Map(initialBlocks.flatMap((block) =>
     block.kind === 'markdown' && block.source ? [[block.id, block.source] as const] : [])))
@@ -394,6 +425,9 @@ export const ContinuousMaterialEditor = forwardRef<
     blocksChangeRef.current = onBlocksChange
   }, [isSessionActive, onDirty, onError, onContentStateChange, onInkEditorChange, onBlocksChange])
   useEffect(() => {
+    recordingsRef.current = recordings
+  }, [recordings])
+  useEffect(() => {
     if (sameMaterialSearch(materialSearchRef.current, searchMaterial)) return
     materialSearchRef.current = searchMaterial
     materialSearchListenersRef.current.forEach((listener) => listener())
@@ -431,6 +465,8 @@ export const ContinuousMaterialEditor = forwardRef<
       MarkdownBlock,
       MaterialNode.configure({
         resolveBlock: (blockId: string) => blocksByIdRef.current.get(blockId),
+        resolveRecording: (recordingId: string) => recordingsRef.current.find((recording) =>
+          recordingIdOf(recording) === recordingId),
         resolveMaterialSearch: (blockId: string) =>
           materialSearchRef.current && (
             materialSearchRef.current.sourceId === `image:${blockId}` ||
@@ -567,6 +603,18 @@ export const ContinuousMaterialEditor = forwardRef<
     insertMaterialBlocks(editor, accepted, insertionPoint)
   }
 
+  function addAudio(recordingId: string) {
+    if (!recordingId || !editable || !editor) return
+    const recording = recordingsRef.current.find((candidate) => recordingIdOf(candidate) === recordingId)
+    if (!recording) {
+      errorCallbackRef.current('所选录音不在当前固定材料中，未插入录音块。')
+      return
+    }
+    const block: MaterialDraftBlock = { kind: 'audio', id: createMaterialId(), recordingId }
+    blocksByIdRef.current.set(block.id, block)
+    insertMaterialBlocks(editor, [block], restoreInsertionPoint())
+  }
+
   function openNewInkEditor() {
     if (!editable || !editor) return
     const insertionPoint = restoreInsertionPoint()
@@ -666,6 +714,26 @@ export const ContinuousMaterialEditor = forwardRef<
             event.currentTarget.value = ''
           }}
         />
+      </label>
+      <label className={toolbarSelectClass(bodyEditable)}>
+        <Mic className="size-4" aria-hidden />录音
+        <select
+          aria-label="插入录音材料"
+          className="absolute size-px overflow-hidden opacity-0"
+          disabled={!bodyEditable || recordings.length === 0}
+          value=""
+          onChange={(event) => {
+            addAudio(event.currentTarget.value)
+            event.currentTarget.value = ''
+          }}
+        >
+          <option value="">选择录音</option>
+          {recordings.map((recording) => {
+            const id = recordingIdOf(recording)
+            if (!id) return null
+            return <option key={id} value={id}>{getRecordingLabel(recording, id)}</option>
+          })}
+        </select>
       </label>
       <label className={toolbarFileClass(bodyEditable)}>
         <Camera className="size-4" aria-hidden />拍照
@@ -777,6 +845,7 @@ export function buildMaterialDocument(editor: Editor, blocks: MaterialDraftBlock
 export function projectMaterialMarkdown(blocks: MaterialDraftBlock[]): string {
   return blocks.map((block) => {
     if (block.kind === 'markdown') return block.text
+    if (block.kind === 'audio') return '<!-- audio-block:' + block.id + ':' + block.recordingId + ' -->'
     if (block.kind === 'photo') {
       const extension = block.mimeType === 'image/jpeg' ? 'jpg' : block.mimeType === 'image/webp' ? 'webp' : 'png'
       return `![照片](assets/${block.assetId}.${extension})`
@@ -1054,4 +1123,25 @@ function toolbarFileClass(editable: boolean) {
     'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-ctl px-2 text-xs font-medium text-text-2 transition-colors hover:bg-surface focus-within:outline-2 focus-within:outline-primary-ring',
     !editable && 'pointer-events-none opacity-50',
   )
+}
+
+function toolbarSelectClass(editable: boolean) {
+  return cn(
+    'relative inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-ctl px-2 text-xs font-medium text-text-2 transition-colors hover:bg-surface focus-within:outline-2 focus-within:outline-primary-ring',
+    !editable && 'pointer-events-none opacity-50',
+  )
+}
+
+function recordingIdOf(recording: unknown): string | null {
+  if (!recording || typeof recording !== 'object' || Array.isArray(recording)) return null
+  const id = (recording as Record<string, unknown>).id
+  return typeof id === 'string' && id ? id : null
+}
+
+function getRecordingLabel(recording: unknown, fallbackId: string): string {
+  if (!recording || typeof recording !== 'object' || Array.isArray(recording)) return '录音 ' + fallbackId
+  const value = recording as Record<string, unknown>
+  const phase = typeof value.phase === 'string' ? value.phase : ''
+  const chunks = Array.isArray(value.chunks) ? value.chunks.length : 0
+  return phase || chunks ? (phase || '已保存') + ' · ' + chunks + ' 个音频分片' : '录音 ' + fallbackId
 }

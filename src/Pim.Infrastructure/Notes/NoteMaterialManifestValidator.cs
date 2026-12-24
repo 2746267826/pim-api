@@ -45,6 +45,7 @@ internal static partial class NoteMaterialManifestValidator
             };
             var markdown = new List<string>();
             var ids = new HashSet<Guid>();
+            var audioBlockRecordings = new List<(Guid BlockId, Guid RecordingId)>();
             var blocks = note.GetProperty("blocks");
             Require(blocks.GetArrayLength() is > 0 && blocks.GetArrayLength() <= options.MaxFiles, "正文块数量超过上限");
             foreach (var block in blocks.EnumerateArray())
@@ -67,6 +68,13 @@ internal static partial class NoteMaterialManifestValidator
                     Require(expected.TryAdd(path, new("Photo", String(block, "sha256"), BlockId: blockId.ToString("D"))),
                         "原稿包含重复附件路径");
                     if (placement == "inline") markdown.Add($"![照片]({path})");
+                    continue;
+                }
+                if (kind == "audio")
+                {
+                    var recordingId = Id(block, "recordingId");
+                    audioBlockRecordings.Add((blockId, recordingId));
+                    markdown.Add($"<!-- audio-block:{blockId:D}:{recordingId:D} -->");
                     continue;
                 }
                 Require(kind == "ink", "未知内容块不能被视为完整材料，请更新客户端后重试");
@@ -115,6 +123,8 @@ internal static partial class NoteMaterialManifestValidator
                 }
                 Require(samples > 0, "录音没有有效音频");
             }
+            Require(audioBlockRecordings.All(reference => recordings.Contains(reference.RecordingId)),
+                "录音块引用的录音不存在");
             var files = manifest.GetProperty("files");
             Require(files.GetArrayLength() == expected.Count && expected.Count <= options.MaxFiles, "材料清单不完整或超过数量上限");
             var result = new List<NoteUploadedMaterial>();

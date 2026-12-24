@@ -43,10 +43,17 @@ export interface NewInkInput {
   source?: Record<string, unknown>
 }
 
+export interface AudioBlockInput {
+  id: string
+  recordingId: string
+  source?: Record<string, unknown>
+}
+
 export type MaterialDraftBlock =
   | { kind: 'markdown'; id: string; text: string; source?: Record<string, unknown> }
   | ({ kind: 'photo' } & (NewPhotoInput | ExistingPhotoInput))
   | ({ kind: 'ink' } & (ExistingInkInput | NewInkInput))
+  | ({ kind: 'audio' } & AudioBlockInput)
 
 export interface ParsedPhotoBlock {
   id: string
@@ -70,10 +77,18 @@ export interface ParsedInkBlock {
   source: Record<string, unknown>
 }
 
+export interface ParsedAudioBlock {
+  id: string
+  kind: 'audio'
+  recordingId: string
+  source: Record<string, unknown>
+}
+
 export type ParsedMaterialBlock =
   | { id: string; kind: 'markdown'; text: string; source: Record<string, unknown> }
   | ParsedPhotoBlock
   | ParsedInkBlock
+  | ParsedAudioBlock
 
 export interface ParsedNoteMaterial {
   versionId: string
@@ -186,6 +201,12 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
   if (!input.blocks.length) throw new Error('笔记至少需要一个正文块')
 
   const sourceInput = input.sourceInputJson
+  const recordings = input.preservedRecordings ?? input.recordings ?? []
+  const recordingIds = new Set(recordings.flatMap((recording) => {
+    if (!recording || typeof recording !== 'object' || Array.isArray(recording)) return []
+    const id = (recording as Record<string, unknown>).id
+    return typeof id === 'string' && id ? [id] : []
+  }))
   const sourceNoteJson = sourceInput ? extractJsonValue(sourceInput, ['note']) : undefined
   const sourceBlockJsonById = new Map<string, string>()
   if (sourceNoteJson) {
@@ -209,6 +230,19 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
       noteBlocks.push(next)
       rawNoteBlocks.push(replaceJsonObjectProperties(sourceBlockJsonById.get(block.id) ?? JSON.stringify(block.source ?? {}), { id: JSON.stringify(block.id), kind: '"markdown"', text: JSON.stringify(block.text) }))
       rendered.push(block.text)
+      continue
+    }
+    if (block.kind === 'audio') {
+      if (!recordingIds.has(block.recordingId)) {
+        throw new Error('录音块引用的录音不在当前固定材料中')
+      }
+      const next = { ...(block.source ?? {}), id: block.id, kind: 'audio', recordingId: block.recordingId }
+      noteBlocks.push(next)
+      rawNoteBlocks.push(replaceJsonObjectProperties(
+        sourceBlockJsonById.get(block.id) ?? JSON.stringify(block.source ?? {}),
+        { id: JSON.stringify(block.id), kind: '"audio"', recordingId: JSON.stringify(block.recordingId) },
+      ))
+      rendered.push('<!-- audio-block:' + block.id + ':' + block.recordingId + ' -->')
       continue
     }
     if (block.kind === 'photo') {
@@ -322,7 +356,6 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
       blocks: `[${rawNoteBlocks.join(',')}]`,
     })
     : JSON.stringify(note)
-  const recordings = input.preservedRecordings ?? input.recordings ?? []
   const sourceRecordingsJson = sourceInput ? extractJsonValue(sourceInput, ['recordings']) : undefined
   const recordingsJson = sourceRecordingsJson && JSON.stringify(JSON.parse(sourceRecordingsJson)) === JSON.stringify(recordings)
     ? sourceRecordingsJson : JSON.stringify(recordings)
@@ -522,6 +555,17 @@ export function parseMaterialVersion(material: NoteMaterialVersion): ParsedNoteM
         source: { ...raw },
       }
     }
+    if (kind === 'audio') {
+      const recordingId = String(raw.recordingId ?? '')
+      if (!recordingId) throw new Error('固定材料包含无效录音块')
+      if (!Array.isArray(input.recordings) || !input.recordings.some((recording) => {
+        if (!recording || typeof recording !== 'object' || Array.isArray(recording)) return false
+        return (recording as Record<string, unknown>).id === recordingId
+      })) {
+        throw new Error('固定材料录音块没有对应录音')
+      }
+      return { id, kind, recordingId, source: { ...raw } }
+    }
     throw new Error(`Web 暂不能编辑未知正文块：${kind || 'unknown'}`)
   })
 
@@ -635,6 +679,10 @@ export async function hydrateParsedPhotos(
   const result: MaterialDraftBlock[] = []
   for (const block of parsed.blocks) {
     if (block.kind === 'markdown') {
+      result.push(block)
+      continue
+    }
+    if (block.kind === 'audio') {
       result.push(block)
       continue
     }
