@@ -9474,12 +9474,6 @@
                   "type": "string"
                 }
               },
-              "X-Pim-Decoder-Version": {
-                "description": "Immutable routing identity/binding metadata for the returned segment.",
-                "schema": {
-                  "type": "string"
-                }
-              },
               "X-Pim-Fencing-Token": {
                 "description": "Immutable routing identity/binding metadata for the returned segment.",
                 "schema": {
@@ -9500,12 +9494,6 @@
                 }
               },
               "X-Pim-Owner-Id": {
-                "description": "Immutable routing identity/binding metadata for the returned segment.",
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "X-Pim-Provider-Audio-Format": {
                 "description": "Immutable routing identity/binding metadata for the returned segment.",
                 "schema": {
                   "type": "string"

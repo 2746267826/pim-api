@@ -1032,8 +1032,6 @@ export interface paths {
                         /** @description Immutable routing identity/binding metadata for the returned segment. */
                         "X-Pim-Attempt-Id"?: string;
                         /** @description Immutable routing identity/binding metadata for the returned segment. */
-                        "X-Pim-Decoder-Version"?: string;
-                        /** @description Immutable routing identity/binding metadata for the returned segment. */
                         "X-Pim-Fencing-Token"?: number;
                         /** @description Immutable routing identity/binding metadata for the returned segment. */
                         "X-Pim-Lease-Id"?: string;
@@ -1041,8 +1039,6 @@ export interface paths {
                         "X-Pim-Node-Id"?: string;
                         /** @description Immutable routing identity/binding metadata for the returned segment. */
                         "X-Pim-Owner-Id"?: string;
-                        /** @description Immutable routing identity/binding metadata for the returned segment. */
-                        "X-Pim-Provider-Audio-Format"?: string;
                         /** @description Immutable routing identity/binding metadata for the returned segment. */
                         "X-Pim-Samples"?: number;
                         /** @description Immutable routing identity/binding metadata for the returned segment. */
