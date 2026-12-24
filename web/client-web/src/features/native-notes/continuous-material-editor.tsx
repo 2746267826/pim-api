@@ -938,7 +938,7 @@ function replaceMarkdownBlock(editor: Editor, blockId: string, text: string) {
     blockNode = node
   })
   if (blockStart < 0 || !blockNode) return
-  const originalBlock = blockNode
+  const originalBlock = blockNode as ProseMirrorNode
 
   const markdownStorage = (editor.storage as unknown as { markdown: Pick<MarkdownStorage, 'parser'> }).markdown
   const html = markdownStorage.parser.parse(text)
