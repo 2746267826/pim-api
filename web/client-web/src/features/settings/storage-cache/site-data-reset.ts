@@ -2,7 +2,7 @@ import type { QueryClient } from '@tanstack/react-query'
 import { clearTokens } from '@/api/client'
 import { uploadEngine } from '@/features/files/upload-engine'
 import { clearObjectUrlCache, objectUrlCacheCounts } from '@/lib/object-url-cache'
-import { remove, storageKeys } from '@/lib/storage'
+import { remove, storageKeys, STORAGE_KEYS } from '@/lib/storage'
 
 const WEB_STORAGE_PREFIXES = ['pim.', 'pim:'] as const
 
@@ -75,7 +75,11 @@ export async function resetWebSiteData(queryClient: QueryClient): Promise<SiteDa
   uploadEngine.reset()
   const localKeys = [...new Set([...initialLocalKeys, ...storageKeys().filter(isWebStorageKey)])]
   const currentSessionKeys = [...new Set([...sessionKeys, ...sessionStorageKeys()])]
-  for (const key of localKeys) remove(key)
+  for (const key of localKeys) {
+    // Keep the epoch written by uploadEngine.reset() so an older upload in
+    // another tab cannot persist its completed history after this reset.
+    if (key !== STORAGE_KEYS.transferHistoryClearEpoch) remove(key)
+  }
   removeSessionStorageKeys(currentSessionKeys)
   notifyApiBaseCleared()
 
