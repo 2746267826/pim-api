@@ -84,32 +84,50 @@ public sealed class NotificationQueryService(
         var now = clock.GetUtcNow();
         if (db.Database.IsNpgsql())
         {
-            var updated = await db.Database.SqlQuery<int>($"""
+            var connection = db.Database.GetDbConnection();
+            await db.Database.OpenConnectionAsync(ct);
+            try
+            {
+                await using var command = connection.CreateCommand();
+                command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction();
+                command.CommandText = $"""
                 WITH marked AS (
                     UPDATE notification_events
-                    SET read_at = {now}
-                    WHERE user_id = {userId}
+                    SET read_at = @now
+                    WHERE user_id = @user_id
                       AND in_app_visible
                       AND read_at IS NULL
                     RETURNING id
                 ), suppressed AS (
                     UPDATE notification_deliveries AS delivery
-                    SET status = {NotificationDeliveryStatuses.Suppressed},
-                        last_error_code = {"account_read"},
-                        last_error_message = {"账号已读，其他设备不再弹出"},
-                        updated_at = {now}
+                    SET status = @suppressed_status,
+                        last_error_code = @error_code,
+                        last_error_message = @error_message,
+                        updated_at = @now
                     FROM marked
-                    WHERE delivery.user_id = {userId}
+                    WHERE delivery.user_id = @user_id
                       AND delivery.event_id = marked.id
-                      AND delivery.status IN (
-                          {NotificationDeliveryStatuses.Pending},
-                          {NotificationDeliveryStatuses.Retrying})
+                      AND delivery.status IN (@pending_status, @retrying_status)
                     RETURNING delivery.id
                 )
-                SELECT COUNT(*)::integer AS "Value"
+                SELECT COUNT(*)::integer
                 FROM marked
-                """).SingleAsync(ct);
-            return new NotificationReadAllResponse(updated);
+                """;
+                AddParameter(command, "now", now);
+                AddParameter(command, "user_id", userId);
+                AddParameter(command, "suppressed_status", NotificationDeliveryStatuses.Suppressed);
+                AddParameter(command, "error_code", "account_read");
+                AddParameter(command, "error_message", "账号已读，其他设备不再弹出");
+                AddParameter(command, "pending_status", NotificationDeliveryStatuses.Pending);
+                AddParameter(command, "retrying_status", NotificationDeliveryStatuses.Retrying);
+
+                var result = await command.ExecuteScalarAsync(ct);
+                return new NotificationReadAllResponse(Convert.ToInt32(result));
+            }
+            finally
+            {
+                await db.Database.CloseConnectionAsync();
+            }
         }
 
         if (db.Database.IsRelational())
@@ -142,6 +160,14 @@ public sealed class NotificationQueryService(
             "账号已读，其他设备不再弹出",
             ct);
         return new NotificationReadAllResponse(items.Count);
+    }
+
+    private static void AddParameter(System.Data.Common.DbCommand command, string name, object value)
+    {
+        var parameter = command.CreateParameter();
+        parameter.ParameterName = name;
+        parameter.Value = value;
+        command.Parameters.Add(parameter);
     }
 
     private async Task SuppressPendingDeliveriesAsync(
