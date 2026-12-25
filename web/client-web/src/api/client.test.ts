@@ -69,6 +69,21 @@ afterEach(() => {
 })
 
 describe('apiFetch 基础行为', () => {
+  it('透传附加设备请求头并保留 Bearer 认证头', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      jsonResponse({ code: 0, data: {} }))
+    vi.stubGlobal('fetch', fetchMock)
+    setTokens('fixture-access', 'fixture-refresh')
+
+    await apiFetch('/api/v1/notifications/preferences', {}, {
+      headers: { 'X-Pim-Device-Id': 'browser-a' },
+    })
+
+    const headers = new Headers(fetchMock.mock.calls[0]?.[1]?.headers)
+    expect(headers.get('X-Pim-Device-Id')).toBe('browser-a')
+    expect(headers.get('Authorization')).toBe('Bearer fixture-access')
+  })
+
   it('请求超时先写持久诊断，错误信封带同一关联编号', async () => {
     vi.useFakeTimers()
     try {

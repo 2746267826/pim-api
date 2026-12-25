@@ -174,6 +174,8 @@ export function broadcastUnauthorized(): void {
 }
 
 export interface FetchOptions {
+  /** Additional request headers merged with the generated JSON and auth headers. */
+  headers?: HeadersInit
   /** 是否携带 Bearer（默认 true；匿名端点可显式 false） */
   auth?: boolean
   /** Require this browser request to stay on the service and credential source that owns it. */
@@ -273,6 +275,7 @@ async function rawFetch(path: string, init: RawInit, opts: FetchOptions): Promis
     await waitForCompleteCredentialPair(opts.browserSession, opts.signal)
   }
   const headers = new Headers(init.headers)
+  new Headers(opts.headers).forEach((value, name) => headers.set(name, value))
   const isForm = init.bodyKind === 'form' ||
     (init.bodyKind == null && typeof FormData !== 'undefined' && init.body instanceof FormData)
   const isBinary = init.bodyKind === 'binary'
