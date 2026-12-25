@@ -12,6 +12,7 @@ import { authSessionRevision, subscribeToSharedSession } from '@/lib/auth-sessio
 import { detectHostChannel, type HostChannel } from '@/lib/host-channel'
 import { getHostSession, type HostHandshake, type HostStatus } from '@/lib/host-session'
 import { notifyError } from '@/lib/notify'
+import { flushPendingPushRevocations, revokeBrowserPushOnLogout } from '@/features/notifications/logout'
 
 interface AuthContextValue {
   user: UserInfo | null
@@ -155,6 +156,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     browserIdentity.current = next
     setBrowserSession(next?.session ?? null)
     setUser(nextUser)
+    if (nextUser) void flushPendingPushRevocations(nextUser.id)
   }, [discardBrowserQueries])
 
   const cancelBrowserConfirmation = useCallback(() => {
@@ -430,9 +432,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
       return
     }
+    void revokeBrowserPushOnLogout(user?.id)
     clearTokens()
     resetBrowserSession()
-  }, [hostChannel, resetBrowserSession])
+  }, [hostChannel, resetBrowserSession, user?.id])
 
   const value = useMemo(
     () => ({

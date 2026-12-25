@@ -21,6 +21,7 @@ using Pim.Core.Today;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Extensions;
 using Pim.Infrastructure.Metrics;
+using Pim.Infrastructure.Notifications;
 using Pim.Infrastructure.Operations;
 using Pim.Module.Mcp.Services;
 using Prometheus;
@@ -138,6 +139,28 @@ builder.Services.AddHostedService<Pim.Infrastructure.Metrics.MetricsRefreshServi
 
 // Infrastructure
 builder.Services.AddPimInfrastructure(builder.Configuration);
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.Configure<NotificationDispatcherOptions>(
+    builder.Configuration.GetSection("Notifications:Dispatcher"));
+builder.Services.Configure<WebPushOptions>(
+    builder.Configuration.GetSection("Notifications:WebPush"));
+builder.Services.AddScoped<NotificationEventWriter>();
+builder.Services.AddScoped<NotificationPreferenceService>();
+builder.Services.AddScoped<NotificationSubscriptionService>();
+builder.Services.AddScoped<NotificationQueryService>();
+builder.Services.AddScoped<NotificationDeliveryWorker>();
+builder.Services.AddScoped<NotificationEventScanner>();
+builder.Services.AddHttpClient("web-push", client =>
+    {
+        client.Timeout = TimeSpan.FromSeconds(30);
+    })
+    .RemoveAllLoggers()
+    .ConfigurePrimaryHttpMessageHandler(() => WebPushNotificationProvider.CreateHttpHandler());
+builder.Services.AddSingleton<IWebPushTransport>(sp => new WebPushNotificationProvider(
+    sp.GetRequiredService<IHttpClientFactory>().CreateClient("web-push"),
+    sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<WebPushOptions>>(),
+    sp.GetRequiredService<ILogger<WebPushNotificationProvider>>()));
+builder.Services.AddHostedService<NotificationDispatchBackgroundService>();
 
 // Q01 / e377：一次性 bootstrap token 只写独立私有启动日志，不进入 OpsLogsService
 // 可读的 PIM_LOG_DIR 文件 sink。显式路径优先；未显式设置时只有生产环境使用默认路径，
@@ -539,6 +562,7 @@ catch (Exception ex)
 }
 
 moduleRegistry.MapAllEndpoints(app);
+app.MapNotificationEndpoints();
 
 // Init modules
 try
