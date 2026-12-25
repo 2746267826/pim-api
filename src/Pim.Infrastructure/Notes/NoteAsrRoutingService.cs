@@ -777,7 +777,7 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
             .Where(x => x.Id == attemptId && x.OwnerId == owner)
             .Select(x => (Guid?)x.TaskId).SingleOrDefaultAsync(ct)
             ?? throw new DomainException(40401, "转写 attempt 不存在");
-        return await tasks.WithLockAsync(owner,
+        return await legacyTasks.WithLockAsync(owner,
             lockedCt => StopAttemptForOwnerLockedAsync(owner, taskId, attemptId, lockedCt), ct);
     }
 

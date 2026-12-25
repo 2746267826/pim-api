@@ -933,7 +933,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         try
         {
             using var uploadHttp = clients.Create(baseUri, apiKey);
-            uploadGate = await tasks.WithLockAsync(owner, async lockedCt =>
+            uploadGate = await tasks.WithLockAsync<BatchSubmissionGate>(owner, async lockedCt =>
             {
                 var gate = await CheckBatchSubmissionGateAsync(owner, attempt, state, input, job, lockedCt);
                 if (gate != BatchSubmissionGate.Ready) return gate;
@@ -1005,7 +1005,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         {
             if (BeforeCreateForTests is { } beforeCreate) await beforeCreate(ct);
             using var createHttp = clients.Create(baseUri, apiKey);
-            var createGate = await tasks.WithLockAsync(owner, async lockedCt =>
+            var createGate = await tasks.WithLockAsync<BatchSubmissionGate>(owner, async lockedCt =>
             {
                 var gate = await CheckBatchSubmissionGateAsync(owner, attempt, state, input, job, lockedCt);
                 if (gate != BatchSubmissionGate.Ready) return gate;
