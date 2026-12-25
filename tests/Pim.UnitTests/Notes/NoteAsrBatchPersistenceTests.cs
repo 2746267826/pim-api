@@ -634,6 +634,111 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     [SkippableFact]
+    public async Task Uploaded_input_file_reference_survives_a_batch_revision_conflict()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var injected = 0;
+        var factory = new SyntheticFactory(async (request, _) =>
+        {
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/files", StringComparison.Ordinal))
+            {
+                if (Interlocked.Exchange(ref injected, 1) == 0)
+                {
+                    await using var competing = NewDb(seed.Owner);
+                    var revision = Guid.NewGuid();
+                    await competing.NoteAsrBatchJobs.Where(x => x.OwnerId == seed.Owner &&
+                                                                  x.AttemptId == seed.AttemptId)
+                        .ExecuteUpdateAsync(update => update.SetProperty(x => x.Revision, revision));
+                }
+                return UploadOk();
+            }
+
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/batches", StringComparison.Ordinal))
+                return BatchOk("batch-upload-reference-retry");
+
+            throw new InvalidOperationException("unexpected synthetic request " + request.Path);
+        });
+
+        try
+        {
+            await using var db = NewDb(seed.Owner);
+            var job = await StartAsync(NewService(db, seed.Owner, factory), seed);
+            Assert.Equal("batch-upload-reference-retry", job.BatchId);
+            Assert.Equal("file-in-1", job.InputFileId);
+            Assert.Equal(1, factory.UploadCalls);
+            Assert.Equal(1, factory.CreateCalls);
+
+            await using var verify = NewDb(seed.Owner);
+            var persisted = await verify.NoteAsrBatchJobs.AsNoTracking().SingleAsync(x => x.Id == job.Id);
+            Assert.Equal("file-in-1", persisted.InputFileId);
+            Assert.Equal("batch-upload-reference-retry", persisted.BatchId);
+        }
+        finally
+        {
+            await CleanupAsync(seed.Owner);
+        }
+    }
+
+    [SkippableFact]
+    public async Task Unknown_create_reconciles_a_failed_terminal_task_checkpoint()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var taskStore = Tasks(seed.Owner);
+        var injected = 0;
+        taskStore.CheckpointWriteFailureForTests = state =>
+            state.Steps.Any(step => step.Current.Status == "Unknown") &&
+            Interlocked.Exchange(ref injected, 1) == 0
+                ? new IOException("synthetic batch terminal checkpoint failure")
+                : null;
+        var factory = new SyntheticFactory((request, _) =>
+        {
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/files", StringComparison.Ordinal))
+                return Task.FromResult(UploadOk());
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/batches", StringComparison.Ordinal))
+                return Task.FromResult(JsonResponse(HttpStatusCode.InternalServerError,
+                    new { error = "synthetic uncertain create" }));
+            throw new InvalidOperationException("unexpected synthetic request " + request.Path);
+        });
+
+        await using (var db = NewDb(seed.Owner))
+        {
+            var service = NewService(db, seed.Owner, factory, taskStore: taskStore);
+            var job = await StartAsync(service, seed);
+            Assert.Equal("Unknown", job.Status);
+            Assert.Equal("batch_create_unknown", job.LastErrorCode);
+            Assert.Equal(1, factory.CreateCalls);
+
+            await using var check = NewDb(seed.Owner);
+            var attempt = await check.NoteAsrAttempts.AsNoTracking()
+                .SingleAsync(x => x.Id == seed.AttemptId);
+            Assert.Equal("Unknown", attempt.State);
+            Assert.Equal("batch_task_checkpoint_pending", attempt.LastErrorCode);
+
+            taskStore.CheckpointWriteFailureForTests = null;
+            await using (var stopDb = NewDb(seed.Owner))
+                await RealNoteAsr(stopDb, seed.Owner).StopForOwnerAsync(
+                    seed.Owner, seed.TaskId, CancellationToken.None);
+            await service.ReconcileTerminalBatchAttemptsAsync(CancellationToken.None);
+        }
+
+        await using (var check = NewDb(seed.Owner))
+        {
+            var attempt = await check.NoteAsrAttempts.AsNoTracking()
+                .SingleAsync(x => x.Id == seed.AttemptId);
+            Assert.Equal("Unknown", attempt.State);
+            Assert.Equal("batch_create_unknown", attempt.LastErrorCode);
+            Assert.True(attempt.StopRequested);
+            var task = await taskStore.ReadAsync(seed.Owner, seed.TaskId, CancellationToken.None);
+            Assert.All(task.Steps, step => Assert.Equal("Unknown", step.Current.Status));
+        }
+        Assert.Equal(1, injected);
+        Assert.Equal(1, factory.CreateCalls);
+        await CleanupAsync(seed.Owner);
+    }
+
+    [SkippableFact]
     public async Task Batch_dispatch_waits_for_batch_capacity_without_uploading_provider_input()
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
@@ -739,6 +844,46 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     [SkippableFact]
+    public async Task Cancellation_after_verified_batch_handle_preserves_handle_and_dispatch_capacity()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var connectionId = await ConfigureDispatchAsync(seed);
+        var scheduler = NewScheduler(seed.Owner);
+        var factory = new SyntheticFactory((request, _) =>
+        {
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/files", StringComparison.Ordinal))
+                return Task.FromResult(UploadOk());
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/batches", StringComparison.Ordinal))
+                return Task.FromResult(BatchOk("batch-known-after-cancel", "validating"));
+            throw new InvalidOperationException("unexpected synthetic request " + request.Path);
+        });
+
+        NoteAsrBatchJobDto result;
+        await using (var db = NewDb(seed.Owner))
+        {
+            var service = NewService(db, seed.Owner, factory, dispatchScheduler: scheduler);
+            service.AfterCreateHandleForTests = _ =>
+                throw new OperationCanceledException("synthetic cancellation after verified Batch handle");
+            result = await StartAsync(service, seed);
+        }
+
+        Assert.Equal("Validating", result.Status);
+        Assert.Equal("validating", result.StatusRaw);
+        Assert.Equal("batch-known-after-cancel", result.BatchId);
+        Assert.Equal(1, factory.CreateCalls);
+        await using var read = NewDb(seed.Owner);
+        var attempt = await read.NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == seed.AttemptId);
+        Assert.NotEqual("Unknown", attempt.State);
+        var dispatch = await read.AiProviderDispatchLeases.AsNoTracking().SingleAsync(x =>
+            x.RequestKey == $"note-asr-batch:{result.Id:N}" && x.Kind == AiProviderDispatchKinds.Batch);
+        Assert.Equal(connectionId, dispatch.ConnectionId);
+        Assert.Equal("running", dispatch.Status);
+        Assert.Null(dispatch.LeaseExpiresAt);
+        await CleanupAsync(seed.Owner);
+    }
+
+    [SkippableFact]
     public async Task Terminal_batch_poll_releases_dispatch_and_deleted_cleanup_is_idempotent()
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
@@ -773,7 +918,8 @@ public sealed class NoteAsrBatchPersistenceTests
         }
 
         await using var read = NewDb(seed.Owner);
-        var dispatch = await read.AiProviderDispatchLeases.AsNoTracking().SingleAsync();
+        var dispatch = await read.AiProviderDispatchLeases.AsNoTracking().SingleAsync(x =>
+            x.RequestKey == $"note-asr-batch:{jobId:N}" && x.Kind == AiProviderDispatchKinds.Batch);
         Assert.Equal("released", dispatch.Status);
         Assert.Equal(AiProviderDispatchKinds.Batch, dispatch.Kind);
         Assert.Equal($"note-asr-batch:{jobId:N}", dispatch.RequestKey);
@@ -1163,9 +1309,57 @@ public sealed class NoteAsrBatchPersistenceTests
             var rows = await db.AiRequestLogs.AsNoTracking().Where(x => x.UserId == seed.Owner).ToListAsync();
             Assert.Equal(seed.ExpectedSegments, rows.Count);
             Assert.Equal(seed.ExpectedSegments, rows.Select(x => x.CorrelationId).Distinct().Count());
-            Assert.Equal("Creating", await db.NoteAsrAttempts.Where(x => x.Id == seed.AttemptId)
+            Assert.Equal("Running", await db.NoteAsrAttempts.Where(x => x.Id == seed.AttemptId)
                 .Select(x => x.State).SingleAsync());
         }
+        await CleanupAsync(seed.Owner);
+    }
+
+    [SkippableFact]
+    public async Task Stop_waiting_after_create_gate_is_serialized_after_the_provider_handle_is_saved()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var factory = new SyntheticFactory((request, _) =>
+        {
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/files", StringComparison.Ordinal))
+                return Task.FromResult(UploadOk());
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/batches", StringComparison.Ordinal))
+                return Task.FromResult(BatchOk("batch-stop-fence"));
+            throw new InvalidOperationException("unexpected synthetic request " + request.Path);
+        });
+        var gateReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var submitDb = NewDb(seed.Owner);
+        var service = NewService(submitDb, seed.Owner, factory);
+        service.AfterCreateGateForTests = async token =>
+        {
+            gateReached.TrySetResult();
+            await releaseGate.Task.WaitAsync(token);
+        };
+        var start = StartAsync(service, seed);
+        await using var stopDb = NewDb(seed.Owner);
+        Task<NoteAsrTaskDto>? stop = null;
+        try
+        {
+            await gateReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            stop = RealNoteAsr(stopDb, seed.Owner).StopForOwnerAsync(
+                seed.Owner, seed.TaskId, CancellationToken.None);
+        }
+        finally
+        {
+            releaseGate.TrySetResult();
+        }
+        var job = await start;
+        if (stop is not null) await stop;
+        Assert.Equal("batch-stop-fence", job.BatchId);
+        Assert.Equal(1, factory.CreateCalls);
+        await using var check = NewDb(seed.Owner);
+        var persisted = await check.NoteAsrBatchJobs.AsNoTracking().SingleAsync(x => x.Id == job.Id);
+        Assert.Equal("batch-stop-fence", persisted.BatchId);
+        var attempt = await check.NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == seed.AttemptId);
+        Assert.True(attempt.StopRequested);
         await CleanupAsync(seed.Owner);
     }
 
@@ -1363,6 +1557,131 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     [SkippableFact]
+    public async Task Import_checkpoint_failure_after_evidence_write_is_persisted_and_retried()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var taskStore = Tasks(seed.Owner);
+        var injected = 0;
+        taskStore.CheckpointWriteFailureForTests = state =>
+            state.Steps.Any(step => step.Current.Status == "Succeeded") &&
+            Interlocked.Exchange(ref injected, 1) == 0
+                ? new IOException("synthetic imported evidence checkpoint failure")
+                : null;
+        var factory = new SyntheticFactory((request, _) =>
+        {
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/files", StringComparison.Ordinal))
+                return Task.FromResult(UploadOk());
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/batches", StringComparison.Ordinal))
+                return Task.FromResult(BatchOk("batch-1"));
+            if (request.Method == HttpMethod.Get && request.Path == "/v1/batches/batch-1")
+                return Task.FromResult(BatchOk("batch-1", "completed", "file-out", null, 2, 2, 0));
+            if (request.Method == HttpMethod.Get && request.Path == "/v1/files/file-out/content")
+                return Task.FromResult(FileContent(SuccessJsonl("seg-0", "seg-1")));
+            throw new InvalidOperationException("unexpected synthetic request " + request.Path);
+        });
+
+        try
+        {
+            await using var db = NewDb(seed.Owner);
+            var service = NewService(db, seed.Owner, factory, taskStore: taskStore);
+            var jobId = (await StartAsync(service, seed)).Id;
+            var failedImport = await service.PollAsync(jobId, CancellationToken.None);
+            Assert.False(failedImport.OutputImported);
+            Assert.Equal("result_import_failed", failedImport.LastErrorCode);
+            Assert.Equal(1, injected);
+
+            taskStore.CheckpointWriteFailureForTests = null;
+            var retriedImport = await service.PollAsync(jobId, CancellationToken.None);
+            Assert.True(retriedImport.OutputImported);
+            Assert.Null(retriedImport.LastErrorCode);
+            Assert.Equal(1, factory.CreateCalls);
+            Assert.Equal(2, factory.ContentCalls);
+        }
+        finally
+        {
+            taskStore.CheckpointWriteFailureForTests = null;
+            await CleanupAsync(seed.Owner);
+        }
+    }
+
+    [SkippableFact]
+    public async Task Terminal_attempt_checkpoint_failure_with_known_handle_is_reconciled()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var taskStore = Tasks(seed.Owner);
+        var injected = 0;
+        taskStore.CheckpointWriteFailureForTests = state =>
+            state.Steps.Any(step => step.Current.Status == "Failed") &&
+            Interlocked.Exchange(ref injected, 1) == 0
+                ? new IOException("synthetic terminal task checkpoint failure")
+                : null;
+        var factory = new SyntheticFactory((request, _) =>
+        {
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/files", StringComparison.Ordinal))
+                return Task.FromResult(UploadOk());
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/batches", StringComparison.Ordinal))
+                return Task.FromResult(BatchOk("batch-terminal-without-files", "validating"));
+            if (request.Method == HttpMethod.Get && request.Path == "/v1/batches/batch-terminal-without-files")
+                return Task.FromResult(BatchOk("batch-terminal-without-files", "completed", null, null, 2, 2, 0));
+            throw new InvalidOperationException("unexpected synthetic request " + request.Path);
+        });
+
+        try
+        {
+            await using var db = NewDb(seed.Owner);
+            var service = NewService(db, seed.Owner, factory, taskStore: taskStore);
+            var jobId = (await StartAsync(service, seed)).Id;
+            var terminal = await service.PollAsync(jobId, CancellationToken.None);
+            Assert.Equal("Completed", terminal.Status);
+            Assert.Equal("result_files_missing", terminal.LastErrorCode);
+            Assert.Equal(1, injected);
+            await db.NoteAsrBatchJobs.Where(x => x.Id == jobId)
+                .ExecuteUpdateAsync(update => update.SetProperty(x => x.LastPolledAt,
+                    DateTimeOffset.UtcNow.AddHours(-1)));
+            var pollSettings = new NoteAsrBatchPollOptions
+            {
+                PageSize = 10,
+                PollBackoff = TimeSpan.Zero
+            };
+            var backgroundPoll = NewPollJob(service, db, pollSettings);
+            Assert.Equal(0, await backgroundPoll.RunPageAsync(
+                DateTimeOffset.UtcNow, pollSettings, CancellationToken.None));
+            Assert.Single(factory.Requests.Where(x =>
+                x.Method == HttpMethod.Get && x.Path == "/v1/batches/batch-terminal-without-files"));
+
+            await using (var check = NewDb(seed.Owner))
+            {
+                var job = await check.NoteAsrBatchJobs.AsNoTracking().SingleAsync(x => x.Id == jobId);
+                Assert.Equal("batch-terminal-without-files", job.BatchId);
+                var attempt = await check.NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == seed.AttemptId);
+                Assert.Equal("Failed", attempt.State);
+                Assert.Equal("batch_task_checkpoint_pending", attempt.LastErrorCode);
+            }
+
+            taskStore.CheckpointWriteFailureForTests = null;
+            await service.ReconcileTerminalBatchAttemptsAsync(CancellationToken.None);
+
+            var task = await taskStore.ReadAsync(seed.Owner, seed.TaskId, CancellationToken.None);
+            Assert.All(task.Steps, step => Assert.Equal("Failed", step.Current.Status));
+            await using var final = NewDb(seed.Owner);
+            var finalAttempt = await final.NoteAsrAttempts.AsNoTracking()
+                .SingleAsync(x => x.Id == seed.AttemptId);
+            Assert.Equal("Failed", finalAttempt.State);
+            Assert.Equal("result_files_missing", finalAttempt.LastErrorCode);
+            Assert.Equal(1, factory.CreateCalls);
+            Assert.Equal(1, factory.Requests.Count(x =>
+                x.Path == "/v1/batches/batch-terminal-without-files"));
+        }
+        finally
+        {
+            taskStore.CheckpointWriteFailureForTests = null;
+            await CleanupAsync(seed.Owner);
+        }
+    }
+
+    [SkippableFact]
     public async Task Fresh_creating_job_stays_creating_until_stale_recovery()
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
@@ -1402,7 +1721,7 @@ public sealed class NoteAsrBatchPersistenceTests
             throw new InvalidOperationException("unexpected synthetic request " + request.Path);
         });
 
-        Guid jobId;
+        Guid jobId = Guid.Empty;
         await using (var db = NewDb(seed.Owner))
         {
             var started = await StartAsync(NewService(db, seed.Owner, factory), seed);
@@ -1410,6 +1729,10 @@ public sealed class NoteAsrBatchPersistenceTests
             Assert.Equal("Unknown", started.Status);
             Assert.Equal("batch-1", started.BatchId);
             Assert.Equal("mystery", started.StatusRaw);
+            var lease = await db.AiProviderDispatchLeases.AsNoTracking().SingleAsync(x =>
+                x.RequestKey == $"note-asr-batch:{started.Id:N}" &&
+                x.Kind == AiProviderDispatchKinds.Batch);
+            Assert.Equal("running", lease.Status);
         }
         await using (var db = NewDb(seed.Owner))
         {
@@ -1664,6 +1987,60 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     [SkippableFact]
+    public async Task Route_consent_change_while_waiting_for_batch_capacity_prevents_upload()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var connectionId = await ConfigureDispatchAsync(seed);
+        var scheduler = NewScheduler(seed.Owner);
+        var occupied = await scheduler.AcquireAsync(connectionId, null, "route-drift-capacity-holder",
+            "other-batch", AiProviderDispatchKinds.Batch, TimeSpan.FromMinutes(2),
+            holdUntilReleased: true);
+        var factory = new SyntheticFactory((_, _) =>
+            throw new InvalidOperationException("provider must not be reached after route consent changes"));
+        var preparationReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var continuePreparation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Guid? jobId = null;
+        try
+        {
+            await using (var db = NewDb(seed.Owner))
+            {
+                var service = NewService(db, seed.Owner, factory, dispatchScheduler: scheduler);
+                service.BeforeProviderAudioForTests = async token =>
+                {
+                    jobId = await db.NoteAsrBatchJobs.AsNoTracking()
+                        .Where(x => x.OwnerId == seed.Owner && x.AttemptId == seed.AttemptId)
+                        .Select(x => x.Id).SingleAsync(token);
+                    preparationReached.TrySetResult();
+                    await continuePreparation.Task.WaitAsync(token);
+                };
+                var start = StartAsync(service, seed);
+                await preparationReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                continuePreparation.TrySetResult();
+                var frozenJobId = jobId ?? throw new InvalidOperationException("Batch placeholder was not frozen");
+                await WaitForQueuedBatchLeaseAsync(seed.Owner, frozenJobId);
+
+                await AddRouteConfigAsync(seed.Owner, seed.ProfileId, "consent-changed-while-queued");
+                await scheduler.ReleaseAsync(occupied);
+                var failed = await start;
+                Assert.Equal("Failed", failed.Status);
+                Assert.Equal("batch_route_consent_drift", failed.LastErrorCode);
+                Assert.Null(failed.InputFileId);
+                Assert.Null(failed.BatchId);
+            }
+
+            Assert.Empty(factory.Requests);
+            await AssertBatchAttemptRevokedAsync(seed, expectUpload: false);
+        }
+        finally
+        {
+            continuePreparation.TrySetResult();
+            await scheduler.ReleaseAsync(occupied);
+            await CleanupAsync(seed.Owner);
+        }
+    }
+
+    [SkippableFact]
     public async Task Background_job_leases_attempts_so_failures_and_inactive_owners_do_not_starve_later_pages()
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
@@ -1847,6 +2224,7 @@ public sealed class NoteAsrBatchPersistenceTests
             job.StatusRaw = "completed";
             job.CompletedItems = seed.ExpectedSegments;
             job.OutputFileId = "file-out";
+            job.OutputImportedAt = DateTimeOffset.UtcNow;
             await db.SaveChangesAsync();
         }
         var arrivals = 0;
@@ -2136,6 +2514,74 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     [SkippableFact]
+    public async Task No_content_disposition_is_rejected_while_batch_placeholder_is_creating()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var (owner, material, profile) = await SeedRealBatchOwnerAsync(NoteAsrPlan.SampleRate,
+            "no-content-while-batch-creating");
+        try
+        {
+            var (source, route) = await StartViaRealServiceAsync(owner, material, Guid.NewGuid(), profile);
+            var factory = new SyntheticFactory((request, _) => Task.FromResult((request.Method.Method, request.Path) switch
+            {
+                ("POST", "/v1/files") => UploadOk(),
+                ("POST", "/v1/batches") => BatchOk("batch-creating-fence", total: source.TotalSegments),
+                _ => throw new InvalidOperationException("Unexpected Batch request " + request.Path)
+            }));
+            var placeholderReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releasePlaceholder = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var batchDb = NewDb(owner);
+            var asr = RealNoteAsr(batchDb, owner);
+            var batch = NewService(batchDb, owner, factory, noteAsr: asr);
+            batch.BeforeProviderAudioForTests = async token =>
+            {
+                placeholderReached.TrySetResult();
+                await releasePlaceholder.Task.WaitAsync(token);
+            };
+            var current = await Tasks(owner).ReadAsync(owner, source.TaskId, CancellationToken.None);
+            var submit = batch.StartFromTaskAsync(new StartNoteAsrBatchFromTaskRequest(
+                source.TaskId, source.TaskId, current.Revision, owner,
+                new NoteAsrReprocessRoute(NoteAsrRoute.CloudMultimodal, route.Revision,
+                    route.ConsentVersion, NoteAsrExecutionMode.Batch, true, true),
+                new NoteAsrBatchTarget(profile.Id, profile.Revision, "consent-creating-fence", true, true),
+                new NoteAsrReprocessReason(NoteAsrReprocessReasonKind.Manual, "guard in-flight submission")),
+                CancellationToken.None);
+
+            DomainException? dispositionError = null;
+            try
+            {
+                await placeholderReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await using var dispositionDb = NewDb(owner);
+                var dispositionAsr = RealNoteAsr(dispositionDb, owner);
+                var currentTask = await Tasks(owner).ReadAsync(owner, source.TaskId, CancellationToken.None);
+                try
+                {
+                    await dispositionAsr.MarkNoContentAsync(source.TaskId, 0,
+                        new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), owner, currentTask.Revision),
+                        CancellationToken.None);
+                }
+                catch (DomainException error)
+                {
+                    dispositionError = error;
+                }
+            }
+            finally
+            {
+                releasePlaceholder.TrySetResult();
+            }
+
+            Assert.Equal(40901, dispositionError?.ErrorCode);
+            var result = await submit;
+            Assert.Equal(source.TaskId, result.Task.TaskId);
+            Assert.Equal(1, factory.UploadCalls);
+            Assert.Equal(1, factory.CreateCalls);
+            var after = await Tasks(owner).ReadAsync(owner, source.TaskId, CancellationToken.None);
+            Assert.False(after.Steps[0].NoContentMarked);
+        }
+        finally { await CleanupAsync(owner); }
+    }
+
+    [SkippableFact]
     public async Task Initial_batch_submission_excludes_segments_marked_no_content()
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
@@ -2209,15 +2655,45 @@ public sealed class NoteAsrBatchPersistenceTests
                 ("POST", "/v1/batches") => BatchOk("batch-full-no-content", total: 1),
                 _ => throw new InvalidOperationException("Unexpected Batch request " + request.Path)
             })) { CaptureUploads = true };
+            var gateReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var batch = NewService(db, owner, factory, noteAsr: asr);
-            var result = await batch.StartFromTaskAsync(new StartNoteAsrBatchFromTaskRequest(
+            batch.AfterUploadGateForTests = async token =>
+            {
+                gateReached.TrySetResult();
+                await releaseGate.Task.WaitAsync(token);
+            };
+            var start = batch.StartFromTaskAsync(new StartNoteAsrBatchFromTaskRequest(
                 Guid.NewGuid(), source.TaskId, finished.Revision, owner,
                 new NoteAsrReprocessRoute(NoteAsrRoute.CloudMultimodal, route.Revision,
                     route.ConsentVersion, NoteAsrExecutionMode.Batch, true, true),
                 new NoteAsrBatchTarget(profile.Id, profile.Revision, "consent-full-no-content", true, true),
                 new NoteAsrReprocessReason(NoteAsrReprocessReasonKind.Manual, "reprocess remaining content")),
                 CancellationToken.None);
-
+            await using var dispositionDb = NewDb(owner);
+            Task<NoteAsrTaskDto>? markNoContent = null;
+            try
+            {
+                await gateReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var currentParent = await Tasks(owner).ReadAsync(owner, source.TaskId, CancellationToken.None);
+                markNoContent = RealNoteAsr(dispositionDb, owner).MarkNoContentAsync(source.TaskId, 1,
+                    new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), owner, currentParent.Revision),
+                    CancellationToken.None);
+            }
+            finally
+            {
+                releaseGate.TrySetResult();
+            }
+            var result = await start;
+            DomainException? dispositionError = null;
+            if (markNoContent is not null)
+            {
+                try { await markNoContent; }
+                catch (DomainException error) { dispositionError = error; }
+            }
+            Assert.Equal(40901, dispositionError?.ErrorCode);
+            Assert.Equal(1, factory.UploadCalls);
+            Assert.Equal(1, factory.CreateCalls);
             Assert.Equal(1, result.Job.TotalItems);
             var line = JsonDocument.Parse(Assert.Single(factory.Requests.Single(x => x.Path == "/v1/files")
                 .Jsonl!.Split('\n', StringSplitOptions.RemoveEmptyEntries)));
@@ -2231,9 +2707,84 @@ public sealed class NoteAsrBatchPersistenceTests
             var child = await Tasks(owner).ReadAsync(owner, result.Task.TaskId, CancellationToken.None);
             Assert.True(child.Steps[0].NoContentMarked);
             Assert.Equal("NoContent", child.Steps[0].Current.Status);
-            Assert.Equal("Queued", child.Steps[1].Current.Status);
+            Assert.Equal("Running", child.Steps[1].Current.Status);
         }
         finally { await CleanupAsync(owner); }
+    }
+
+    [SkippableFact]
+    public async Task No_content_disposition_checks_nested_full_reprocess_descendants()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var (owner, material, profile) = await SeedRealBatchOwnerAsync(NoteAsrPlan.SampleRate,
+            "nested-reprocess-no-content");
+        try
+        {
+            var (source, _) = await StartViaRealServiceAsync(owner, material, Guid.NewGuid(), profile);
+            var store = Tasks(owner);
+            var completedSource = await store.UpdateAsync(owner, source.TaskId, state =>
+            {
+                foreach (var step in state.Steps)
+                {
+                    step.Current.Status = "Succeeded";
+                    step.AdoptTranscript("existing transcript");
+                }
+                state.CompletionAcknowledged = true;
+            }, CancellationToken.None);
+
+            var childTaskId = Guid.NewGuid();
+            var childRequest = completedSource.Request with
+            {
+                TaskId = childTaskId,
+                ParentTaskId = source.TaskId,
+                ReprocessReason = "nested no-content fencing"
+            };
+            var version = await Materials(owner).GetAsync(owner, completedSource.Request.VersionId,
+                CancellationToken.None);
+            var child = await store.CreateAsync(owner, childRequest, version, CloneSteps(completedSource.Steps),
+                completedSource.Request.Route, NoteAsrExecutionMode.Batch, completedSource.SamplesPerCall,
+                CancellationToken.None);
+            var completedChild = await store.UpdateAsync(owner, childTaskId, state =>
+            {
+                foreach (var step in state.Steps)
+                {
+                    step.Current.Status = "Succeeded";
+                    step.AdoptTranscript("child transcript");
+                }
+                state.CompletionAcknowledged = true;
+            }, CancellationToken.None);
+
+            var grandchildTaskId = Guid.NewGuid();
+            var grandchildRequest = completedChild.Request with
+            {
+                TaskId = grandchildTaskId,
+                ParentTaskId = childTaskId,
+                ReprocessReason = "nested no-content fencing"
+            };
+            await store.CreateAsync(owner, grandchildRequest, version, CloneSteps(completedChild.Steps),
+                completedChild.Request.Route, NoteAsrExecutionMode.Batch, completedChild.SamplesPerCall,
+                CancellationToken.None);
+
+            await using var db = NewDb(owner);
+            await db.NoteAsrAttempts.Where(x => x.Id == source.AttemptId)
+                .ExecuteUpdateAsync(update => update
+                    .SetProperty(x => x.TaskId, grandchildTaskId)
+                    .SetProperty(x => x.State, "Creating"));
+            var current = await store.ReadAsync(owner, source.TaskId, CancellationToken.None);
+            var error = await Assert.ThrowsAsync<DomainException>(() =>
+                RealNoteAsr(db, owner).MarkNoContentAsync(source.TaskId, 0,
+                    new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), owner, current.Revision),
+                    CancellationToken.None));
+
+            Assert.Equal(40901, error.ErrorCode);
+            Assert.Equal(source.TaskId, child.Request.ParentTaskId);
+            Assert.Equal(childTaskId, grandchildRequest.ParentTaskId);
+        }
+        finally { await CleanupAsync(owner); }
+
+        static List<NoteAsrStep> CloneSteps(List<NoteAsrStep> steps) =>
+            JsonSerializer.Deserialize<List<NoteAsrStep>>(JsonSerializer.Serialize(steps))
+            ?? throw new InvalidDataException("Could not clone ASR task steps for the test");
     }
 
     [SkippableFact]
@@ -2628,7 +3179,7 @@ public sealed class NoteAsrBatchPersistenceTests
             var child = await Tasks(seed.Owner).ReadAsync(seed.Owner, firstChildTaskId, CancellationToken.None);
             Assert.Equal(seed.TaskId, child.ParentTaskId);
             Assert.Equal("Succeeded", child.Steps[0].Current.Status);
-            Assert.Equal("Queued", child.Steps[1].Current.Status);
+            Assert.Equal("Running", child.Steps[1].Current.Status);
             var attempts = await db.NoteAsrAttempts.AsNoTracking()
                 .Where(x => x.OwnerId == seed.Owner && x.TaskId == firstChildTaskId).ToListAsync();
             Assert.Single(attempts);
@@ -3265,6 +3816,23 @@ public sealed class NoteAsrBatchPersistenceTests
         new DbContextOptionsBuilder<PimDbContext>().UseNpgsql(ConnectionString!).Options,
         new FixedUser(owner));
 
+    private static async Task WaitForQueuedBatchLeaseAsync(Guid owner, Guid jobId)
+    {
+        var requestKey = $"note-asr-batch:{jobId:N}";
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            await using var db = NewDb(owner);
+            if (await db.AiProviderDispatchLeases.AsNoTracking().AnyAsync(x =>
+                    x.RequestKey == requestKey && x.Kind == AiProviderDispatchKinds.Batch &&
+                    x.Status == "queued"))
+                return;
+            await Task.Delay(TimeSpan.FromMilliseconds(20));
+        }
+
+        throw new TimeoutException("Batch dispatch lease did not enter the queued state");
+    }
+
     private static async Task<Guid> ConfigureDispatchAsync(Seeded seed)
     {
         await using var db = NewDb(seed.Owner);
@@ -3305,9 +3873,12 @@ public sealed class NoteAsrBatchPersistenceTests
         INoteAsrEvidenceSink? evidence = null, NoteAsrService? noteAsr = null,
         AiAsrPresetRegistry? presets = null, bool allowBatch = true,
         NoteMaterialUploadOptions? materialsOptions = null,
-        AiProviderDispatchScheduler? dispatchScheduler = null, bool disableDispatch = false) =>
-        new(db, new FixedUser(owner), Tasks(owner), Materials(owner, materialsOptions),
-            evidence ?? new NoteAsrEvidenceService(db, Tasks(owner), new FixedUser(owner)),
+        AiProviderDispatchScheduler? dispatchScheduler = null, bool disableDispatch = false,
+        NoteAsrTaskStore? taskStore = null)
+    {
+        var taskStoreForService = taskStore ?? Tasks(owner);
+        return new(db, new FixedUser(owner), taskStoreForService, Materials(owner, materialsOptions),
+            evidence ?? new NoteAsrEvidenceService(db, taskStoreForService, new FixedUser(owner)),
             sink ?? new EfMimoBatchHandleSink(db), factory,
             new PassthroughSecrets(),
             Options.Create(new NoteAsrBatchOptions
@@ -3316,6 +3887,7 @@ public sealed class NoteAsrBatchPersistenceTests
                 MaxJsonlBytes = checked((int)MimoBatchDefaults.MaxJsonlBytes)
             }), noteAsr, presets ?? new AiAsrPresetRegistry([new MimoMultimodalPreset(_ => new HttpClient())]),
             dispatchScheduler: dispatchScheduler ?? (disableDispatch ? null : NewScheduler(owner)));
+    }
 
     private static async Task CleanupAsync(Guid owner)
     {

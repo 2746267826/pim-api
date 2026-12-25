@@ -65,6 +65,7 @@ public sealed class NoteAsrBatchPollJob(
         var due = now - settings.PollBackoff;
         var candidates = await db.NoteAsrBatchJobs.AsNoTracking()
             .Where(x => x.BatchId != null && x.Status != "Deleted" && x.OutputImportedAt == null &&
+                        (x.LastErrorCode == null || x.LastErrorCode != "result_files_missing") &&
                         (x.LastPolledAt == null || x.LastPolledAt < due))
             .OrderBy(x => x.LastPolledAt ?? DateTimeOffset.MinValue)
             .ThenBy(x => x.UpdatedAt)
@@ -84,6 +85,7 @@ public sealed class NoteAsrBatchPollJob(
             var claimed = await db.NoteAsrBatchJobs
                 .Where(x => x.Id == candidate.Id && x.OwnerId == candidate.OwnerId &&
                             x.BatchId != null && x.Status != "Deleted" && x.OutputImportedAt == null &&
+                            (x.LastErrorCode == null || x.LastErrorCode != "result_files_missing") &&
                             (x.LastPolledAt == null || x.LastPolledAt < claimDue))
                 .ExecuteUpdateAsync(update => update
                     .SetProperty(x => x.LastPolledAt, claimedAt)

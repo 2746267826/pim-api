@@ -289,7 +289,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                 .Select(x => x.Id)
                 .ToArrayAsync(lockedCt);
             foreach (var attemptId in attemptIds)
-                await routing.StopAttemptForOwnerAsync(owner, attemptId, lockedCt);
+                await routing.StopAttemptForOwnerLockedAsync(owner, id, attemptId, lockedCt);
             return Describe(updated, canonicalId);
         }, ct);
     }
@@ -458,17 +458,48 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         NoteAsrStep step, CancellationToken ct)
     {
         var taskIds = new HashSet<Guid> { state.Request.TaskId };
+        var descendantTaskIds = new HashSet<Guid> { state.Request.TaskId };
         if (state.Request.ParentTaskId is { } parentId)
             taskIds.Add(parentId);
-        else if (step.SegmentRetryTaskId is { } childTaskId)
+        if (step.SegmentRetryTaskId is { } childTaskId)
+        {
             taskIds.Add(childTaskId);
+            descendantTaskIds.Add(childTaskId);
+        }
+
+        var candidates = new List<(Guid TaskId, Guid? ParentTaskId)>();
+        foreach (var (_, candidateTaskId) in tasks.Enumerate(owner))
+        {
+            if (candidateTaskId == state.Request.TaskId)
+                continue;
+
+            var candidate = await tasks.ReadAsync(owner, candidateTaskId, ct);
+            candidates.Add((candidateTaskId, candidate.Request.ParentTaskId));
+        }
+
+        var foundDescendant = true;
+        while (foundDescendant)
+        {
+            foundDescendant = false;
+            foreach (var candidate in candidates)
+            {
+                if (candidate.ParentTaskId is not { } candidateParentId ||
+                    !descendantTaskIds.Contains(candidateParentId) ||
+                    !descendantTaskIds.Add(candidate.TaskId))
+                    continue;
+
+                taskIds.Add(candidate.TaskId);
+                foundDescendant = true;
+            }
+        }
 
         var dispatching = await db.NoteAsrAttempts.AsNoTracking().AnyAsync(attempt =>
             attempt.OwnerId == owner && taskIds.Contains(attempt.TaskId) &&
-            attempt.ExecutionMode == NoteAsrExecutionMode.Batch && attempt.State == "Running", ct);
+            attempt.ExecutionMode == NoteAsrExecutionMode.Batch &&
+            (attempt.State == "Creating" || attempt.State == "Running" || attempt.State == "Unknown"), ct);
         if (dispatching)
             throw new DomainException(40901,
-                "本片正在提交 Batch，当前外发操作结束后才能标记或撤销无内容");
+                "本片存在未完成或结果未确认的 Batch 外发，当前不能标记或撤销无内容");
     }
 
     public async Task<NoteAsrTaskDto> EditSegmentTranscriptAsync(Guid id, int segmentIndex,
